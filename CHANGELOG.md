@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-physics` lets a body walk on a `TriangleSet` ([guide](crates/sgl-physics/README.md#surfaces)): the set finds each triangle's neighbours when built, and `move_and_slide`, `slide`, `snap_to_ground` and `move_and_collide` take a contact on a seam or a valley as the triangle's face, so a body no longer catches on the seams between a mesh's triangles; a ridge (a ledge's top, a step's nose) is met as a box's edge is. Casts, rays and `HeightField` are unchanged. No game-code changes are needed.
+
 ## 0.14.0 — 2026-11-27
 
 Move every SGL crate to `0.14.0` together and commit the updated `Cargo.lock`.

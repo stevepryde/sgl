@@ -326,12 +326,16 @@ the body moves nothing.
 
 ## Surfaces
 
-Two 3D worlds hold geometry a game gives once, for queries: walking on
-them is not offered, and the mover's floors are still authored as boxes,
-ramps and convex shapes. The mover accepts a surface world and meets each
-triangle as a solid convex collider, returning finite state from every
-step, but a body can catch on a seam between two flat triangles and stop,
-and one whose centre is below a triangle is pushed out beneath it.
+Two 3D worlds hold geometry a game gives once, for queries and for
+walking. The mover meets each triangle as a solid convex collider. A
+`TriangleSet` knows each triangle's neighbours, so a body crosses the seams
+of a floor cut into triangles of any shape as it crosses one face, climbs
+ramps and (with a step height) stairs, and slides along walls and under
+ceilings; a step's nose or a ledge's top is an edge it meets as it meets a
+box's. A `HeightField`'s seams can still catch a body. A triangle has no
+inside: one whose centre is below a triangle is pushed out beneath it, and
+a hole in a mesh is a hole in the world. Pair a set with a `ColliderSet`
+of the things that move to ask both as one world.
 
 - `TriangleSet::new(positions, indices, ids)` takes triangles, three
   indices each, with an id per triangle or one for all (the surface kind a

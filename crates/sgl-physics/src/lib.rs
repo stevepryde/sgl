@@ -18,8 +18,10 @@
 //! In 3D, triangles a game gives once (a [`TriangleSet`], from a model's
 //! positions and indices) and ground given as heights (a [`HeightField`])
 //! are worlds too: what a camera's ball cast, a line of sight or
-//! [`ground_under`] a wheel meets. Nothing walks on them; the mover's
-//! floors are authored as simple shapes.
+//! [`ground_under`] a wheel meets, and what a body walks on. A level's own
+//! mesh, its floors, ramps, stairs, walls and ceilings cut into triangles,
+//! is a world [`move_and_slide`] walks, and a pair of it and a
+//! [`ColliderSet`] of the things that move is one world.
 //!
 //! A body or a collider is a [`Shape`]: a box, a ball, a capsule, or a
 //! [`Convex`] polygon (2D) or hull (3D) turned as the game chose. Box

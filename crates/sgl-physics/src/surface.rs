@@ -64,6 +64,84 @@ impl std::error::Error for SurfaceError {}
 pub(crate) struct Triangle {
     corners: [Vec3; 3],
     pub id: u64,
+    /// How it meets its neighbour along each edge, edge `i` from corner `i`
+    /// to corner `i + 1`, once a [`TriangleSet`](crate::TriangleSet) has
+    /// found its neighbours; `None` until then, and in a
+    /// [`HeightField`](crate::HeightField).
+    pub edges: Option<[Edge; 3]>,
+}
+
+/// Most a neighbour may bend away from a triangle's plane, as the tangent
+/// of the angle, for their shared edge still to be flat: 5 degrees (Jolt's
+/// active-edge threshold). A level's floor exported with rounding in its
+/// heights, or terrain gently rolling, is one surface to a body crossing it.
+pub(crate) const FLAT_BEND: f32 = 0.087_488_66;
+
+/// How a triangle meets its neighbour along one edge, which decides
+/// whether a contact the kernel finds on that edge (or a corner at its end)
+/// is a ridge the body meets or the triangle's own face.
+///
+/// A seam between two triangles of one flat floor is no ridge, nor is the
+/// crease at the foot of a wall seen from the floor: either way, the body
+/// meets the faces either side of it. The crease at the top of a ledge,
+/// seen from above, is a ridge, as a box's edge is. This is how Jolt's
+/// active edges and `Box3D`'s triangle edge flags keep a body from catching
+/// on the seams between a mesh's triangles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Edge {
+    /// A ridge from both sides: no neighbour, more than one, or a
+    /// neighbour folded back onto the triangle.
+    Ridge,
+    /// The neighbour continues the triangle's plane, within [`FLAT_BEND`].
+    Flat,
+    /// The neighbour bends toward the side the triangle's normal points to:
+    /// a valley from that side, a ridge from the other. The normal is
+    /// `(b - a) × (c - a)` of the corners in order.
+    ValleyAbove,
+    /// The neighbour bends away from the side the normal points to.
+    ValleyBelow,
+}
+
+impl Edge {
+    /// Whether a contact on this edge, made from the side the triangle's
+    /// normal points to (`above`) or the other, is the triangle's face.
+    pub(crate) fn is_face(self, above: bool) -> bool {
+        match self {
+            Self::Ridge => false,
+            Self::Flat => true,
+            Self::ValleyAbove => above,
+            Self::ValleyBelow => !above,
+        }
+    }
+
+    /// How the triangle `own`, along its edge from corner `at` to the next,
+    /// meets the neighbour whose third corner is `other`.
+    pub(crate) fn between(own: &[Vec3; 3], at: usize, other: Vec3) -> Self {
+        let (a, b, c) = (own[at], own[(at + 1) % 3], own[(at + 2) % 3]);
+        let along = b - a;
+        let across = |p: Vec3| {
+            let v = p - a;
+            v - along * (dot(v, along) / dot(along, along))
+        };
+        // The triangle's own third corner and the neighbour's, each across
+        // the edge from it, and the triangle's normal.
+        let (inward, outward) = (across(c), across(other));
+        let normal = cross(own[1] - own[0], own[2] - own[0]);
+        let (rise, run) = (dot(outward, normal), -dot(outward, inward));
+        let (normal_length, inward_length) =
+            (dot(normal, normal).sqrt(), dot(inward, inward).sqrt());
+        // `rise / |normal|` is how far the neighbour leaves the plane and
+        // `run / |inward|` how far it carries on across the edge.
+        if run > 0.0 && rise.abs() * inward_length <= FLAT_BEND * run * normal_length {
+            Self::Flat
+        } else if rise > 0.0 {
+            Self::ValleyAbove
+        } else if rise < 0.0 {
+            Self::ValleyBelow
+        } else {
+            Self::Ridge
+        }
+    }
 }
 
 impl Triangle {
@@ -74,7 +152,11 @@ impl Triangle {
     pub fn new(a: Vec3, b: Vec3, c: Vec3, id: u64) -> Option<Self> {
         let mut corners = [a, b, c];
         corners.sort_by(|p, q| space::compare(*p, *q));
-        let out = Self { corners, id };
+        let out = Self {
+            corners,
+            id,
+            edges: None,
+        };
         let collider = out.collider();
         let Shape::Convex(hull) = collider.shape else {
             return None;
@@ -82,6 +164,11 @@ impl Triangle {
         let sound = space::is_finite(collider.position)
             && hull.points().iter().all(|&point| space::is_finite(point));
         (sound && has_area(corners)).then_some(out)
+    }
+
+    /// The corners, in their fixed order.
+    pub fn corners(&self) -> [Vec3; 3] {
+        self.corners
     }
 
     /// A fixed total order over the corners, x first: with the id, the
@@ -104,7 +191,7 @@ impl Triangle {
         let lo = space::min_each(space::min_each(a, b), c);
         let hi = space::max_each(space::max_each(a, b), c);
         let position = (lo + hi) * 0.5;
-        let hull = Convex::triangle([a - position, b - position, c - position]);
+        let hull = Convex::triangle([a - position, b - position, c - position], self.edges);
         Collider::new(self.id, Shape::Convex(hull), position)
     }
 

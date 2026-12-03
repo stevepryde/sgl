@@ -16,7 +16,7 @@ use sgl_core::math::Vec3;
 
 use crate::shape::Collider;
 use crate::space;
-use crate::surface::{SurfaceError, Triangle, box_meets_along, boxes_meet};
+use crate::surface::{Edge, SurfaceError, Triangle, box_meets_along, boxes_meet};
 use crate::world::{Unanswered, World};
 
 /// Most triangles one [`TriangleSet`] holds: about a million, more than a
@@ -58,8 +58,13 @@ const _: () = assert!(MAX_TRIANGLES <= TRIANGLES_PER_LEAF << (MAX_TREE_DEPTH - M
 /// shape with extent, to within the kernel's slop, a hundredth of the
 /// smaller shape's extent (`specs/physics.md`). Triangles are two-sided: a
 /// ray or a cast meets one from either side, whichever way it is wound.
-/// Nothing walks on them: the mover's floors are still authored as simple
-/// shapes.
+/// A body walks on them as on any collider: [`move_and_slide`] crosses the
+/// seams of a floor cut into many triangles as it crosses one face, climbs
+/// ramps and stairs, and slides along walls and under ceilings. The body
+/// rests on a triangle within the kernel's slop of
+/// where it rests on a box's face.
+///
+/// [`move_and_slide`]: crate::move_and_slide
 ///
 /// The set is immutable. Results never depend on the order the triangles
 /// were given in or on how each was wound: the set keeps every triangle's
@@ -150,6 +155,7 @@ impl TriangleSet {
         // gave: the id, then the corners. Equal triangles are the same
         // collider, so their order among themselves cannot show.
         triangles.sort_unstable_by(|a, b| a.id.cmp(&b.id).then_with(|| a.corners_order(b)));
+        find_edges(&mut triangles);
         Ok(Self::built(&triangles, degenerate))
     }
 
@@ -322,6 +328,54 @@ impl World<Vec3> for TriangleSet {
     }
 }
 
+/// Sets how each triangle meets its neighbour along each edge
+/// ([`Edge::between`]). Two triangles are neighbours along an edge when
+/// they share both its corners to the bit, as the triangles of one model
+/// that share its vertices do; an edge with no neighbour, or with more than
+/// one (where three or more triangles meet), is a [`Edge::Ridge`].
+fn find_edges(triangles: &mut [Triangle]) {
+    // Every edge by its two corners, in their fixed order, as bits (`-0`
+    // as `0`), with the triangle and which of its edges it is.
+    let bits = |p: Vec3| [p.x + 0.0, p.y + 0.0, p.z + 0.0].map(f32::to_bits);
+    let mut edges: Vec<([u32; 6], usize, usize)> = Vec::with_capacity(3 * triangles.len());
+    for (at, triangle) in triangles.iter().enumerate() {
+        let corners = triangle.corners();
+        for edge in 0..3 {
+            // The corners are in their fixed order, so the edge's first
+            // corner in that order is the lower index of the two.
+            let (start, end) = (corners[edge], corners[(edge + 1) % 3]);
+            let (lo, hi) = if edge == 2 {
+                (end, start)
+            } else {
+                (start, end)
+            };
+            let mut key = [0; 6];
+            key[..3].copy_from_slice(&bits(lo));
+            key[3..].copy_from_slice(&bits(hi));
+            edges.push((key, at, edge));
+        }
+    }
+    edges.sort_unstable();
+    for triangle in triangles.iter_mut() {
+        triangle.edges = Some([Edge::Ridge; 3]);
+    }
+    for shared in edges.chunk_by(|a, b| a.0 == b.0) {
+        let &[(_, first, first_edge), (_, second, second_edge)] = shared else {
+            continue;
+        };
+        for (own, edge, theirs, their_edge) in [
+            (first, first_edge, second, second_edge),
+            (second, second_edge, first, first_edge),
+        ] {
+            let other = triangles[theirs].corners()[(their_edge + 2) % 3];
+            let corners = triangles[own].corners();
+            if let Some(edges) = &mut triangles[own].edges {
+                edges[edge] = Edge::between(&corners, edge, other);
+            }
+        }
+    }
+}
+
 /// A `u32` the set stored as an index.
 fn index(value: u32) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
@@ -409,6 +463,9 @@ fn split_median(primitives: &mut [Primitive]) -> usize {
         i1
     }
 }
+
+#[cfg(test)]
+mod walk;
 
 #[cfg(test)]
 mod tests {

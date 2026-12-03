@@ -8,6 +8,7 @@ use sgl_core::{CanonicalWrite, StateHasher};
 
 use crate::convex::{d2, d3};
 use crate::space::{self, Vector};
+use crate::surface::Edge;
 
 /// Every collision layer: a collider on it, or a query masking it, meets
 /// everything.
@@ -213,6 +214,12 @@ pub struct Convex<V> {
     /// The points in use, then zeros.
     points: [V; CONVEX_STORAGE],
     count: usize,
+    /// For a triangle a [`TriangleSet`](crate::TriangleSet) offers, how it
+    /// meets its neighbour along each edge (edge `i` runs from point `i` to
+    /// point `i + 1`): which contacts on its edges and corners are its own
+    /// face. `None` for every other shape. It is the set's own and is not
+    /// part of the shape's encoding.
+    edges: Option<[Edge; 3]>,
 }
 
 /// Why a convex shape was refused.
@@ -264,6 +271,12 @@ impl<V: Vector> Convex<V> {
         &self.points[..self.count]
     }
 
+    /// How a [`TriangleSet`](crate::TriangleSet)'s triangle meets its
+    /// neighbours, or `None` for any other shape.
+    pub(crate) fn edges(&self) -> Option<[Edge; 3]> {
+        self.edges
+    }
+
     /// The turned points, checked: finite, as many as the dimension holds
     /// and, in 2D, the vertices of a strictly convex polygon in
     /// counter-clockwise order.
@@ -281,6 +294,7 @@ impl<V: Vector> Convex<V> {
         let mut out = Self {
             points: [V::ZERO; CONVEX_STORAGE],
             count: points.len(),
+            edges: None,
         };
         out.points[..points.len()].copy_from_slice(points);
         Ok(out)
@@ -400,12 +414,15 @@ impl Convex<Vec3> {
     /// [`HeightField`](crate::HeightField) offers a triangle. Its callers
     /// built the corners from finite positions and kept only finite ones,
     /// and three is within the count a hull holds, so the public
-    /// constructor's checks are not repeated.
-    pub(crate) fn triangle(corners: [Vec3; 3]) -> Self {
+    /// constructor's checks are not repeated. `edges` is how a
+    /// [`TriangleSet`](crate::TriangleSet)'s triangle meets its neighbours,
+    /// edge `i` from corner `i` to corner `i + 1`.
+    pub(crate) fn triangle(corners: [Vec3; 3], edges: Option<[Edge; 3]>) -> Self {
         debug_assert!(corners.iter().all(|&point| space::is_finite(point)));
         let mut out = Self {
             points: [Vec3::ZERO; CONVEX_STORAGE],
             count: 3,
+            edges,
         };
         out.points[..3].copy_from_slice(&corners);
         out

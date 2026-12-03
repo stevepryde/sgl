@@ -811,16 +811,35 @@ surfaces (#922) is planned in #914 and is not available until it lands.
       walks into (Box2D's `PushBodies`), and Box2D's `b2ClipVector`.
 22. **Surfaces (3D).** Two worlds hold geometry a game gives once, from
     positions and indices it supplies (never GPU data), immutable once
-    built: what a ray, a cast, an overlap or `ground_under` meets. Walking
-    on them is not offered (#922): the mover's floors are authored as
-    simple shapes. Given a surface world, `move_and_slide`, `slide`,
-    `snap_to_ground` and `move_and_collide` meet each triangle as the solid
-    convex collider it is offered as, through the kernel, and every step
-    returns finite state, or is `Unanswered` and leaves the state as it
-    was; nothing more is promised. A body can catch on the seam between two
-    coplanar triangles as on a corner and stop there, and a triangle has
-    no inside, so a body overlapping one is pushed out to the nearer side,
-    beneath the surface when its centre is below it.
+    built: what a ray, a cast, an overlap or `ground_under` meets, and
+    what a body walks on. `move_and_slide`, `slide`, `snap_to_ground` and
+    `move_and_collide` meet each triangle as the solid convex collider it
+    is offered as, through the kernel, and every step returns finite state,
+    or is `Unanswered` and leaves the state as it was. A triangle has no
+    inside, so a body overlapping one is pushed out to the nearer side,
+    beneath the surface when its centre is below it; a mesh with a hole is
+    a hole in the world.
+    - **Edges (`TriangleSet`).** The set finds each triangle's neighbour
+      along each edge: the triangle sharing both its corners to the bit,
+      as a model's triangles sharing its vertices do. Seen from one side,
+      an edge is the triangle's face when the neighbour carries the plane
+      on within 5 degrees (a seam in a floor, terrain gently rolling), or
+      bends toward that side (a valley: the crease at a wall's foot, seen
+      from the floor); it is a ridge when the neighbour bends away beyond
+      that (a ledge's top, a step's nose) and, from both sides, when it has
+      no neighbour or more than one, or its neighbour folds back onto it.
+      A mover's contact lies on the triangle's corners furthest along the
+      kernel's normal (within a thousandth of its longest edge): three are
+      the face, two an edge, one a corner, which is the face when both its
+      edges are. A contact on the face is taken with the face's own normal,
+      toward the body, and blocks only motion into it; one on a ridge
+      stands as the kernel found it, as at a box's edge. So a body crosses
+      a floor of many triangles of any shape, touching it or a rounding step
+      inside it, as it crosses one face, and climbs a step's nose as it
+      climbs a box's (Jolt's active edges; `Box3D`'s triangle edge flags).
+      A `HeightField`'s triangles carry no edges: every contact stands as
+      the kernel found it, and a body can catch on a seam between its
+      cells. A ray and a cast meet triangles as before.
     - **Triangles as colliders.** Each triangle is offered to a query as a
       solid convex collider of its three corners on every layer
       (`Shape::Convex`), carrying the game's id, so it is met by the same

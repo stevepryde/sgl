@@ -382,7 +382,70 @@ fn contact<V: Vector>(
     if one_way && !contact.meets(blocks_one_way) {
         return None;
     }
-    Some(contact)
+    on_surface(contact, target, delta)
+}
+
+/// A mover's `contact` with `target` as a surface's triangle makes it: on
+/// the triangle's face, or on an edge or a corner it shares with neighbours
+/// that carry its surface on (a seam in a flat floor, the crease at a
+/// wall's foot seen from the floor; [`Edge`](crate::surface::Edge)), the
+/// contact is with the face, and blocks only motion into it. On a ridge (a
+/// ledge's top edge, a mesh's open border) it stands as the kernel found
+/// it, as a box's edge does. Every other shape's contact is returned as it
+/// is.
+///
+/// The feature the contact lies on is the triangle's corners furthest along
+/// the contact normal: all three on the face, two on an edge, one at a
+/// corner, which is on the face only when both its edges are.
+fn on_surface<V: Vector>(contact: Contact<V>, target: &Shape<V>, delta: V) -> Option<Contact<V>> {
+    let Shape::Convex(hull) = target else {
+        return Some(contact);
+    };
+    let (Some(edges), &[first, second, third]) = (hull.edges(), hull.points()) else {
+        return Some(contact);
+    };
+    let corners = [first, second, third];
+    let sides = [second - first, third - second, first - third];
+    // `(second - first) × (third - first)`, as `Edge` reads the normal.
+    let (along, across) = (sides[0], third - first);
+    let mut normal = V::ZERO;
+    normal[0] = along[1] * across[2] - along[2] * across[1];
+    normal[1] = along[2] * across[0] - along[0] * across[2];
+    normal[2] = along[0] * across[1] - along[1] * across[0];
+    let Some((normal, _)) = space::direction(normal) else {
+        return Some(contact);
+    };
+    let above = space::dot(contact.normal, normal) >= 0.0;
+    let heights = corners.map(|corner| space::dot(corner, contact.normal));
+    let top = space::max(space::max(heights[0], heights[1]), heights[2]);
+    // A thousandth of the longest edge: a kernel normal is that close to
+    // square to the edge it lies on.
+    let longest = sides
+        .map(|edge| space::dot(edge, edge))
+        .into_iter()
+        .fold(0.0, space::max)
+        .sqrt();
+    let on = heights.map(|height| top - height <= 1e-3 * longest);
+    let face = match on {
+        [true, true, true] => true,
+        [true, true, false] => edges[0].is_face(above),
+        [false, true, true] => edges[1].is_face(above),
+        [true, false, true] => edges[2].is_face(above),
+        // A corner: on the face when both edges meeting there are.
+        _ => {
+            let corner = on.iter().position(|&on| on).unwrap_or(0);
+            edges[corner].is_face(above) && edges[(corner + 2) % 3].is_face(above)
+        }
+    };
+    if !face {
+        return Some(contact);
+    }
+    let normal = if above { normal } else { -normal };
+    (space::dot(delta, normal) < 0.0).then_some(Contact {
+        normal,
+        faces: 0,
+        ..contact
+    })
 }
 
 /// Whether `collider`'s box, grown by its rounding allowance, meets the box

@@ -69,8 +69,8 @@ physics, see [Physics](README.md#physics). A chase camera kept out of walls,
 a line of sight and the ground under a vehicle are `sgl-physics` queries
 (`cast` with a ball, `ray`, `ground_under`) against a `TriangleSet` the game
 fills from a loaded model's `CpuMesh` positions and indices, in world units,
-or a `HeightField`; collision for walking is still authored as simple
-shapes.
+or a `HeightField`. A character walks on a `TriangleSet` with
+`move_and_slide`.
 
 Persist `settings::Settings` inside the game's own settings record. Keep an
 explicit value separate from `Preset` and resolve it without rewriting the saved

@@ -102,12 +102,10 @@ Choose by what the game is.
   keeps out of `advance` with its `collide` filter. Camera obstruction
   (a chase camera's ball `cast`), sight lines (`ray`) and the ground under
   a vehicle (`ground_under`) have an SGL answer in 3D: a `TriangleSet` the
-  game builds from a model's positions and indices, or a `HeightField`;
-  collision for walking is still authored as simple shapes. SGL3D's
+  game builds from a model's positions and indices, or a `HeightField`,
+  and a character walks on a `TriangleSet` with the same mover. SGL3D's
   ray queries serve rendering only; keep gameplay queries in the simulation,
-  which a headless server runs without a GPU. A query library such as
-  [parry3d](https://parry.rs) suits a game that must walk on arbitrary
-  meshes.
+  which a headless server runs without a GPU.
 - Use a rigid-body engine only when simulated physics is the game: stacking,
   destruction, physics puzzles or sandboxes. Add [Rapier](https://rapier.rs)
   (`rapier3d` or `rapier2d`) for its rigid bodies. Its vectors and
