@@ -409,6 +409,7 @@ fn blocked<V: Vector>(delta: V) -> Option<Contact<V>> {
         t: 0.0,
         normal: -along,
         faces: 0,
+        blind: true,
     })
 }
 
@@ -437,7 +438,12 @@ fn contact<V: Vector>(
             }
         }
     }
-    Contact { t, normal, faces }
+    Contact {
+        t,
+        normal,
+        faces,
+        blind: false,
+    }
 }
 
 /// [`super::sweep`] for a kernel pair the body does not overlap.
@@ -518,6 +524,7 @@ fn respond<V: Vector>(
                     t: found.fraction,
                     normal: found.normal,
                     faces: 0,
+                    blind: false,
                 })
             } else {
                 blocked(delta).map(|stop| Contact {
@@ -534,6 +541,7 @@ fn respond<V: Vector>(
                     t: 0.0,
                     normal: found.normal,
                     faces: 0,
+                    blind: false,
                 })
             } else {
                 blocked(delta)
@@ -680,6 +688,7 @@ mod tests {
             t,
             normal,
             faces: 0,
+            blind: false,
         }
     }
 

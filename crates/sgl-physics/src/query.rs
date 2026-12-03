@@ -401,7 +401,10 @@ fn on_surface<V: Vector>(contact: Contact<V>, target: &Shape<V>, delta: V) -> Op
     let Shape::Convex(hull) = target else {
         return Some(contact);
     };
-    let (Some(edges), &[first, second, third]) = (hull.edges(), hull.points()) else {
+    // A blind contact names no feature: the body stays put, as anywhere.
+    let (Some(edges), &[first, second, third], false) =
+        (hull.edges(), hull.points(), contact.blind)
+    else {
         return Some(contact);
     };
     let corners = [first, second, third];
@@ -412,20 +415,23 @@ fn on_surface<V: Vector>(contact: Contact<V>, target: &Shape<V>, delta: V) -> Op
     normal[0] = along[1] * across[2] - along[2] * across[1];
     normal[1] = along[2] * across[0] - along[0] * across[2];
     normal[2] = along[0] * across[1] - along[1] * across[0];
-    let Some((normal, _)) = space::direction(normal) else {
-        return Some(contact);
-    };
     let above = space::dot(contact.normal, normal) >= 0.0;
     let heights = corners.map(|corner| space::dot(corner, contact.normal));
     let top = space::max(space::max(heights[0], heights[1]), heights[2]);
-    // A thousandth of the longest edge: a kernel normal is that close to
-    // square to the edge it lies on.
+    // A thousandth of the triangle's least altitude (twice its area over its
+    // longest edge): a kernel normal is that close to square to the edge it
+    // lies on, and a corner off that edge, however thin the triangle, is
+    // further below. Reading a face or an edge as a corner is safe: a corner
+    // is the face only when both its edges are.
     let longest = sides
         .map(|edge| space::dot(edge, edge))
         .into_iter()
         .fold(0.0, space::max)
         .sqrt();
-    let on = heights.map(|height| top - height <= 1e-3 * longest);
+    let Some((normal, twice_area)) = space::direction(normal) else {
+        return Some(contact);
+    };
+    let on = heights.map(|height| top - height <= 1e-3 * twice_area / longest);
     let face = match on {
         [true, true, true] => true,
         [true, true, false] => edges[0].is_face(above),

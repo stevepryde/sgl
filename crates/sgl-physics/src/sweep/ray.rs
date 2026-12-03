@@ -141,6 +141,7 @@ pub(super) fn sweep<V: Vector>(target: Target<'_, V>, delta: V, rel: V) -> Optio
         t: t + 0.0,
         normal,
         faces: 0,
+        blind: false,
     })
 }
 
@@ -175,6 +176,7 @@ pub(super) fn resting<V: Vector>(
         t: 0.0,
         normal,
         faces: 0,
+        blind: false,
     })
 }
 

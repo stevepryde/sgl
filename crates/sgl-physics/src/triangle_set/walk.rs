@@ -749,11 +749,75 @@ fn a_capsule_inside_an_irregular_ramp_walks_up_it_from_anywhere() {
                 "start {k}, {run:?}: {moved:?}"
             );
             let end = start + moved;
+            // It started with its feet on the plane, so its round bottom
+            // inside it; it may come out, never go deeper.
             let feet = end.y - height * 0.5;
             assert!(
-                feet >= end.x * slope - radius,
+                feet >= end.x * slope - 1e-3,
                 "start {k}, {run:?}: sank to {feet}"
             );
         }
     }
+}
+
+/// Defect: on a sliver triangle (its third corner a hair from its long
+/// edge), every corner reads as level with a contact on that edge, so a
+/// ridge on it is taken for the face and the body passes the mesh's open
+/// border. Oracle: the border's plane. A shelf at a capsule's waist, 10 m
+/// wide, whose border is the long edge of a triangle 5 mm deep, stops a
+/// capsule walking into it a radius and a skin short of x = 0.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_sliver_triangle_at_a_mesh_border_still_stops_a_body() {
+    // A fan about a point 5 mm in from the border x = 0.
+    let hub = Vec3::new(0.005, 1.0, 0.0);
+    let corners = [
+        Vec3::new(0.0, 1.0, -5.0),
+        Vec3::new(10.0, 1.0, -5.0),
+        Vec3::new(10.0, 1.0, 5.0),
+        Vec3::new(0.0, 1.0, 5.0),
+    ];
+    let mut positions = vec![hub];
+    positions.extend(corners);
+    let indices = [0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1];
+    let world = TriangleSet::new(&positions, &indices, &[WALL_ID]).unwrap();
+    let config = config();
+    let body = capsule(HEIGHT);
+    let start = Vec3::new(-1.0, 1.0, 0.3);
+    let (moved, contacts) = slide(
+        &body,
+        start,
+        Vec3::new(2.0, 0.0, 0.0),
+        &world,
+        ALL_LAYERS,
+        &config,
+    )
+    .unwrap();
+    assert!(contacts.wall, "{moved:?}");
+    let gap = -(start.x + moved.x + RADIUS);
+    assert!(
+        (SKIN * 0.5..=SKIN * 1.1).contains(&gap),
+        "gap to the border {gap}"
+    );
+}
+
+/// Defect: where the kernel knows no way out (a body sunk to its centre in
+/// a floor) it answers against the motion so the body stays put; read as a
+/// contact with the floor's face, motion along the floor slips through.
+/// Oracle: the rule for a body whose way out is unknown: it does not move.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_body_sunk_into_a_mesh_floor_stays_put() {
+    let world = irregular_floor();
+    let config = config();
+    let body = capsule(HEIGHT);
+    let start = Vec3::new(0.31, 0.0, -0.27);
+    let (moved, contacts) = slide(
+        &body,
+        start,
+        Vec3::new(2.0, 0.0, 0.0),
+        &world,
+        ALL_LAYERS,
+        &config,
+    )
+    .unwrap();
+    assert_eq!(moved, Vec3::ZERO, "{contacts:?}");
 }

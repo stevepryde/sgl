@@ -57,6 +57,9 @@ pub(crate) struct Contact<V> {
     /// `2 * axis + 1` toward `+axis`. Several at an edge or a corner; zero
     /// for every other contact, whose face is its normal's.
     pub faces: u8,
+    /// The kernel knew no way out and answered against the motion itself,
+    /// so the body does not move: the normal names no surface.
+    pub blind: bool,
 }
 
 impl<V: Vector> Contact<V> {
@@ -247,6 +250,7 @@ pub(crate) fn embedded<V: Vector>(
                 t: 0.0,
                 normal: space::unit(axis, along < 0.0),
                 faces: 0,
+                blind: false,
             })
         }
         _ => kernel::embedded(body, delta, target, cut, rel, tolerance),
@@ -288,6 +292,7 @@ pub(crate) fn resting<V: Vector>(
                     t: 0.0,
                     normal,
                     faces: 0,
+                    blind: false,
                 })
         }
         _ => kernel::resting(body, delta, target, cut, rel, allowance, tolerance, blocks),
@@ -362,6 +367,7 @@ fn box_sweep<V: Vector>(
         // The entering axis has motion: parallel axes never enter last.
         normal: space::unit(axis, delta[axis] < 0.0),
         faces: 0,
+        blind: false,
     })
 }
 
@@ -463,6 +469,7 @@ impl<V: Vector> CutBox<V> {
                 t: 0.0,
                 normal: self.normal,
                 faces: 0,
+                blind: false,
             });
         }
         // Compare signs directly, as the box does: a product of tiny values
@@ -473,6 +480,7 @@ impl<V: Vector> CutBox<V> {
             t: 0.0,
             normal: space::unit(axis, side > 0),
             faces: 0,
+            blind: false,
         })
     }
 
@@ -500,6 +508,7 @@ impl<V: Vector> CutBox<V> {
                 t: 0.0,
                 normal,
                 faces: 0,
+                blind: false,
             })
     }
 }
@@ -573,6 +582,7 @@ fn cut_box_sweep<V: Vector>(
         t: entry + 0.0,
         normal,
         faces: 0,
+        blind: false,
     })
 }
 

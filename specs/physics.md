@@ -829,9 +829,11 @@ surfaces (#922) is planned in #914 and is not available until it lands.
       that (a ledge's top, a step's nose) and, from both sides, when it has
       no neighbour or more than one, or its neighbour folds back onto it.
       A mover's contact lies on the triangle's corners furthest along the
-      kernel's normal (within a thousandth of its longest edge): three are
-      the face, two an edge, one a corner, which is the face when both its
-      edges are. A contact on the face is taken with the face's own normal,
+      kernel's normal (within a thousandth of its least altitude, so a
+      sliver's corner off a ridge never reads as on it): three are the
+      face, two an edge, one a corner, which is the face when both its edges
+      are. A contact the kernel answered blind (no known way out: the body
+      stays put) is left as it is. A contact on the face is taken with the face's own normal,
       toward the body, and blocks only motion into it by more than a
       hundred-thousandth of the motion's length (a slide turned along a
       floor it is a rounding step inside goes along it); one on a ridge

@@ -218,7 +218,8 @@ pub struct Convex<V> {
     /// meets its neighbour along each edge (edge `i` runs from point `i` to
     /// point `i + 1`): which contacts on its edges and corners are its own
     /// face. `None` for every other shape. It is the set's own and is not
-    /// part of the shape's encoding.
+    /// part of the shape's encoding; a copy of the collider put in another
+    /// world still carries it.
     edges: Option<[Edge; 3]>,
 }
 
