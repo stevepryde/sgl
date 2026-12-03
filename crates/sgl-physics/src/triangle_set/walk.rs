@@ -551,6 +551,11 @@ fn a_triangle_set_and_a_collider_set_are_one_world() {
 /// diagonal, from a fixed seed, so triangles of every shape meet at seams
 /// at every angle.
 fn irregular_floor() -> TriangleSet {
+    irregular_surface(0.0)
+}
+
+/// [`irregular_floor`] sheared to rise `slope` (a tangent) along x.
+fn irregular_surface(slope: f32) -> TriangleSet {
     let mut seed = 0x2545_f491_4f6c_dd1d_u64;
     let mut random = move || {
         seed ^= seed << 13;
@@ -577,7 +582,7 @@ fn irregular_floor() -> TriangleSet {
                 column as f32 * cell - 10.0 + dx,
                 row as f32 * cell - 10.0 + dz,
             );
-            positions.push(Vec3::new(x, 0.0, z));
+            positions.push(Vec3::new(x, x * slope, z));
         }
     }
     let mut indices = Vec::new();
@@ -703,5 +708,52 @@ fn a_fast_body_never_ends_beyond_a_surface() {
             state.position.x + RADIUS < 2.0,
             "ran through the wall at {speed} m/s"
         );
+    }
+}
+
+/// Defect: a body a rounding step or more inside a ramp of irregular
+/// triangles (its feet set to the ramp's height under its centre, as a game
+/// snapping to [`ground_under`] sets them, which puts a capsule's round
+/// bottom `r (1 - cos θ)` into the slope) cannot walk up it: its slide,
+/// turned along the face, still reads as going into it at a seam. Oracle:
+/// the ramp's plane and the motion asked: from 120 such starts, a slide of
+/// half a metre uphill, downhill or across covers all of its run across
+/// `up` and ends above the plane.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_capsule_inside_an_irregular_ramp_walks_up_it_from_anywhere() {
+    let slope = 25f32.to_radians().tan();
+    let world = irregular_surface(slope);
+    let config = MoverConfig::new(MoverSettings {
+        up: Vec3::Y,
+        skin: 0.005,
+        snap_distance: 0.0,
+        normal_threshold: 0.7,
+        block_epsilon: 1e-4,
+    });
+    let (radius, height) = (0.26, 1.65);
+    let body = Shape::Capsule {
+        half_axis: Vec3::new(0.0, height * 0.5 - radius, 0.0),
+        radius,
+    };
+    for k in 0..40u16 {
+        let (x, z) = (f32::from(k % 8) * 0.37 - 1.5, f32::from(k / 8) * 0.41 - 1.0);
+        let start = Vec3::new(x, x * slope + height * 0.5, z);
+        for run in [Vec3::X, -Vec3::X, Vec3::Z] {
+            let delta = run * 0.5;
+            let (moved, contacts) =
+                slide(&body, start, delta, &world, ALL_LAYERS, &config).unwrap();
+            assert!(!contacts.wall, "start {k}, {run:?}: met a wall");
+            let across = Vec3::new(moved.x, 0.0, moved.z);
+            assert!(
+                (across - delta).abs().max_element() < 1e-4,
+                "start {k}, {run:?}: {moved:?}"
+            );
+            let end = start + moved;
+            let feet = end.y - height * 0.5;
+            assert!(
+                feet >= end.x * slope - radius,
+                "start {k}, {run:?}: sank to {feet}"
+            );
+        }
     }
 }

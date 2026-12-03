@@ -832,7 +832,9 @@ surfaces (#922) is planned in #914 and is not available until it lands.
       kernel's normal (within a thousandth of its longest edge): three are
       the face, two an edge, one a corner, which is the face when both its
       edges are. A contact on the face is taken with the face's own normal,
-      toward the body, and blocks only motion into it; one on a ridge
+      toward the body, and blocks only motion into it by more than a
+      hundred-thousandth of the motion's length (a slide turned along a
+      floor it is a rounding step inside goes along it); one on a ridge
       stands as the kernel found it, as at a box's edge. So a body crosses
       a floor of many triangles of any shape, touching it or a rounding step
       inside it, as it crosses one face, and climbs a step's nose as it

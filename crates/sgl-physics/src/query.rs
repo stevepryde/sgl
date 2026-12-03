@@ -441,7 +441,10 @@ fn on_surface<V: Vector>(contact: Contact<V>, target: &Shape<V>, delta: V) -> Op
         return Some(contact);
     }
     let normal = if above { normal } else { -normal };
-    (space::dot(delta, normal) < 0.0).then_some(Contact {
+    // Motion along the face to rounding (a slide's motion turned along a
+    // floor it is a rounding step inside) does not go into it.
+    let into = space::dot(delta, normal);
+    (into < -1e-5 * space::dot(delta, delta).sqrt()).then_some(Contact {
         normal,
         faces: 0,
         ..contact
