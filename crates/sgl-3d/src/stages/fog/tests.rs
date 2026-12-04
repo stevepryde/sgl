@@ -7,8 +7,9 @@
 //! light in the medium and nowhere else; fog volumes add their medium to
 //! every froxel they reach; the sky takes its sky affect of the fog; and a
 //! light's shadow opacity blends its shadow toward unshadowed on surfaces
-//! and in the medium alike; and the frame's medium begins `Fog::start` from
-//! the eye while fog volumes nearer still fog.
+//! and in the medium alike; the frame's medium begins `Fog::start` from
+//! the eye while fog volumes nearer still fog; and nearer than the first
+//! aerial slice the air fades as the aerial volume's does.
 use super::froxels;
 use crate::renderer::test_frame::TestRenderer;
 use crate::settings::{self, FogQuality, Settings};
@@ -2137,6 +2138,108 @@ fn aerial_slices_past_the_fogs_length_hold_the_air_to_their_depth() {
             (through / expected - 1.).abs() < 0.01,
             "channel {channel}: the square shows {through}, the closed form of {metres} m of air {expected}"
         );
+    }
+}
+
+// Defect: a surface nearer than the volume's first slice takes that slice
+// whole, so with the fog off the air hazes a surface 0.1 m from the eye as
+// much as one 7.8 m out (the first aerial slice: 32 km × (0.5 / 32)²), or
+// fades it by another law than the air's. The oracle is the aerial
+// volume's own near field (shading/sky.wgsl sample_aerial_volume, Bevy's
+// and Wicked Engine's practice): along a ray, what lies within the aerial
+// volume's first 31.25 m is that slice's air faded linearly by distance,
+// and that slice's transmittance is the closed form of ground-level air,
+// as in aerial_slices_past_the_fogs_length_hold_the_air_to_their_depth.
+// At a strength of 640, unlit squares at view depths of 0.1 m, 3.906 25 m
+// (half the first aerial slice's) and 7.8125 m (its own) each take a share
+// distance / 31.25 m of 20 km of air, whose transmittance, the channels'
+// mean of exp(-σ 20 km), is 0.66. A white square less a black one shows
+// the transmittance, 1 - share × (1 - 0.66), to within 1 % (the closed
+// form's own); a black square shows the air's in-scatter, lit by a sun,
+// which over one ray is linear in distance: the near squares show depth /
+// 7.8125 m of what a square at 7.8125 m on their ray shows, to within 1 %
+// (half-float rounding). Unfaded, the near squares show 0.92, the slice's
+// transmittance, and its whole in-scatter.
+#[test]
+fn air_nearer_than_the_first_aerial_slice_fades_as_the_aerial_volume_does() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let strength = 640.;
+    let mut frame = input(Fog::default());
+    frame.camera.projection = crate::perspective(1., SIZE[0] as f32 / SIZE[1] as f32, 0.01);
+    frame.environment = crate::FrameEnvironment::Sky(crate::Sky {
+        aerial_perspective: strength,
+        ..crate::Sky::default()
+    });
+    frame.directional_lights[0] = Some(DirectionalLight {
+        direction: -Vec3::new(0., 0.6, 0.8),
+        illuminance: 1000.,
+        ..DirectionalLight::default()
+    });
+    let slice_depth = 7.8125;
+    let placed = [
+        ([40, SIZE[1] / 2], 0.1),
+        ([80, SIZE[1] / 2], slice_depth / 2.),
+        ([120, SIZE[1] / 2], slice_depth),
+    ];
+    // Each square's pixel, its view ray and the texels of a frame of unlit
+    // squares of `colour` at `depths` along the rays. The fog does not run
+    // (`Settings::atmosphere` off), so the volume holds the air alone.
+    let pixels = placed.map(|(column, _)| (column[1] * SIZE[0] + column[0]) as usize);
+    let rays = placed.map(|(column, _)| {
+        let (ndc, _) = froxel_ray(&frame, [SIZE[0], SIZE[1], 1], column, 0);
+        view_ray(&frame, ndc)
+    });
+    let shown = |colour: f32, depths: [f32; 3]| {
+        let mut scene = Scene::new(&device, &queue);
+        for (ray, depth) in rays.iter().zip(depths) {
+            test_support::add_static(
+                &device,
+                &queue,
+                &mut scene,
+                unlit_square(*ray * depth, 0.03 * depth, [colour, colour, colour, 1.]),
+            );
+        }
+        let renderer = render(&device, &queue, &mut scene, &frame, &settings(false), 1);
+        let composite = texels(&read(&device, &queue, &renderer.targets().composite));
+        pixels.map(|at| composite[at])
+    };
+    let depths = placed.map(|(_, depth)| depth);
+    let (black, white) = (shown(0., depths), shown(1., depths));
+    let at_slice = shown(0., [slice_depth; 3]);
+    // The aerial volume's first slice: 31.25 m along the ray, times the
+    // strength, of ground-level air (Rayleigh's scattering and Mie's
+    // extinction at sea level).
+    let first_slice = 31.25;
+    let metres = f64::from(first_slice * strength);
+    let slice_through = [
+        5.802e-6 + 4.440e-6,
+        13.558e-6 + 4.440e-6,
+        33.1e-6 + 4.440e-6,
+    ]
+    .map(|sigma: f64| (-sigma * metres).exp())
+    .iter()
+    .sum::<f64>()
+        / 3.;
+    for (square, depth) in depths.into_iter().enumerate() {
+        let share = f64::from(depth * rays[square].length() / first_slice);
+        let expected = 1. - share * (1. - slice_through);
+        for c in 0..3 {
+            let through = f64::from(white[square][c] - black[square][c]);
+            assert!(
+                (through / expected - 1.).abs() < 0.01,
+                "{depth} m channel {c}: the square shows {through}, {share} of the first aerial slice's air {expected}"
+            );
+            let slice_light = f64::from(at_slice[square][c]);
+            assert!(slice_light > 0.01, "the sun lights no air: {at_slice:?}");
+            let light = f64::from(black[square][c]) / slice_light;
+            let expected_light = f64::from(depth / slice_depth);
+            assert!(
+                (light / expected_light - 1.).abs() < 0.01,
+                "{depth} m channel {c}: {light} of the in-scatter 7.8125 m deep, the air's {expected_light}"
+            );
+        }
     }
 }
 

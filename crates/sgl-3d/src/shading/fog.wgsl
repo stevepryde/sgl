@@ -97,6 +97,38 @@ fn fog_volume_coordinate(uv:vec2<f32>,view_depth:f32,volume_layout:FogLayout)->v
  }
  return vec3(uv,(fog_volume_slice(view_depth,volume_layout)+.5)/f32(fog_volume_slices(volume_layout)));
 }
+// The view depth of the volume's first slice's centre: the fog's first
+// slice, else the first aerial slice (7.8 m), and 0 for no volume. A point
+// nearer samples that slice, the medium to its depth.
+fn fog_volume_first_depth(volume_layout:FogLayout)->f32 {
+ if volume_layout.fog_slices>0u {
+  return fog_slice_depth(.5/f32(volume_layout.fog_slices),fog_layout_length(volume_layout),1./volume_layout.inverse_detail_spread);
+ }
+ if volume_layout.aerial_slices>0u {
+  return fog_layout_aerial_depth(0u,volume_layout);
+ }
+ return 0.;
+}
+// The frame's fog volume `volume` through `volume_sampler` at a point at
+// `uv` on the frame and `view_depth` metres deep (fog_volume_coordinate):
+// what every draw and source completion fogs a point with. A point nearer
+// than the first slice, which holds what lies to its depth, takes its share
+// of it, view_depth over the slice's: that share of its in-scatter and its
+// transmittance mixed that far from 1, so the fog fades to none at the eye
+// and meets the slice at its depth. It is the linear fade the sky's aerial
+// volume gives its own first slice (shading/sky.wgsl sample_aerial_volume,
+// as Bevy and Wicked Engine fade theirs), which the first aerial slice,
+// 7.8 m into that one's 31.25 m, already holds, so without the fog the
+// volume shows the air as the aerial volume does at every depth nearer.
+fn fog_volume_sample(volume:texture_3d<f32>,volume_sampler:sampler,uv:vec2<f32>,view_depth:f32,volume_layout:FogLayout)->vec4<f32> {
+ let sampled=textureSampleLevel(volume,volume_sampler,fog_volume_coordinate(uv,view_depth,volume_layout),0.);
+ let first_depth=fog_volume_first_depth(volume_layout);
+ if !(view_depth<first_depth) {
+  return sampled;
+ }
+ let share=max(view_depth,0.)/first_depth;
+ return vec4(sampled.rgb*share,mix(1.,sampled.a,share));
+}
 // The volume coordinate the sky takes: the last slice, which holds the fog
 // alone (the sky-view table already holds the air), or, without aerial
 // slices, the fog's last.

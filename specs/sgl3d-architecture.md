@@ -2152,8 +2152,13 @@ last, after everything it may use, and refuses a directive in it.
   whole fog over the air from the fog's length to the aerial reach. Where
   there are aerial slices a last slice holds the fog alone, which the sky
   takes by `Fog::sky_affect`: its sky-view table already holds the air.
-  `shading/fog.wgsl` owns the layout (`FogLayout`, in `Frame`) and the one
-  function that maps a depth to a slice. The aerial volume keeps no history.
+  `shading/fog.wgsl` owns the layout (`FogLayout`, in `Frame`), the one
+  function that maps a depth to a slice and the one sample of the volume
+  (`fog_volume_sample`): a point nearer than the first slice takes its
+  share of it, view depth over the slice's, linearly, as the aerial volume
+  fades its own first 31.25 m (Bevy's and Wicked Engine's practice), so
+  without the fog the near field shows the air as that does (#969). The
+  aerial volume keeps no history.
   Without a sky, or at strength 0, the volume is the fog's alone and the
   frame is unchanged. Probe captures and ray hits take no aerial
   perspective, as they take no fog. Its transmittance on a horizontal ray at

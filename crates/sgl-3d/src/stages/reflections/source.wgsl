@@ -68,8 +68,7 @@ fn source_fog(view_depth:f32,id:vec2<u32>,size:vec2<u32>,camera:SourceCamera)->v
   return vec4(0.,0.,0.,1.);
  }
  let uv=(vec2<f32>(id)+vec2(.5))/vec2<f32>(size);
- let coordinate=fog_volume_coordinate(uv,view_depth,camera.fog);
- return textureSampleLevel(source_fog_volume,source_fog_sampler,coordinate,0.);
+ return fog_volume_sample(source_fog_volume,source_fog_sampler,uv,view_depth,camera.fog);
 }
 // The fog over the sky at pixel `id` of `size`: the volume's fog alone,
 // never the air's aerial perspective, which the sky-view table already holds,
