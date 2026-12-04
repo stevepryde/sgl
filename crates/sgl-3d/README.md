@@ -364,7 +364,7 @@ frame.color_grading = ColorGrading {
   device's widest texture instead), 13-tap downsamples (the first with a
   Karis average against fireflies, which weighs light as the frame's
   exposure shows it, automatic exposure included, and keeps a bright area's
-  light whole: D-109), 3×3 tent upsamples blended level by level, and the
+  light whole: D-113), 3×3 tent upsamples blended level by level, and the
   result mixed into the scene.
   `intensity` is how much light scatters, 0 none; SGL3D shapes the halo with
   Bevy's `Bloom::NATURAL` low-frequency boost and high-pass. Light only
