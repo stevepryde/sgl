@@ -84,7 +84,15 @@ fn ComputeWeightRayLength(PixelCoord: vec2<i32>, V: vec3<f32>, N: vec3<f32>, Rou
         let AlphaRoughness = Roughness * Roughness;
 
         let L = RayDirection;
-        let H = normalize(L + V);
+        // PROVENANCE.md DFX-66: a ray straight along the view direction
+        // (L == -V) has no half vector, and normalize(0) is NaN. pbrt-v4's
+        // microfacet BxDFs reflect nothing there, so neither does this.
+        let HalfSum = L + V;
+        if (!(dot(HalfSum, HalfSum) > 0.0))
+        {
+            return vec2<f32>(1e-6, RayLength);
+        }
+        let H = normalize(HalfSum);
 
         let NdotH = saturate(dot(N, H));
         let NdotL = saturate(dot(N, L));
@@ -131,6 +139,18 @@ fn ScreenSpaceToWorldSpace(ScreenCoordUV: vec3<f32>) -> vec3<f32>
     return InvProjectPosition(ScreenCoordUV, g_Camera.mViewProjInv);
 }
 
+// The ray texel a tap `Offset` pixels from the pixel at `Position` reads.
+fn ReconstructionTapCoord(Position: vec2<f32>, Offset: vec2<f32>) -> vec2<i32>
+{
+#if SSR_OPTION_HALF_RESOLUTION
+    // DFX-55: the block containing the displaced pixel centre. Upstream
+    // adds half a ray texel after scaling, advancing odd pixels a block.
+    return ClampScreenCoord(vec2<i32>(floor(0.5 * (Position + Offset))), vec2<i32>(textureDimensions(g_TextureIntersectSpecular)));
+#else
+    return ClampScreenCoord(vec2<i32>(Position + Offset), vec2<i32>(g_Camera.f4ViewportSize.xy));
+#endif
+}
+
 @fragment
 fn ComputeSpatialReconstructionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
 {
@@ -163,6 +183,29 @@ fn ComputeSpatialReconstructionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let NdotV = clamp(dot(NormalWS, ViewWS), 1e-4, 1.0);
 
     let Roughness = LoadRoughness(PixelCoord);
+    // PROVENANCE.md DFX-66: a mirror's kernel radius is under 0.4 px (at
+    // most SSR_SPATIAL_RECONSTRUCTION_MAX_RADIUS times saturate(5 * 0.01))
+    // and its Poisson taps lie within 0.955 of its centre, so every tap
+    // reads the pixel's own ray texel and their weighted mean is that
+    // texel. Read it once.
+    if (IsMirrorReflection(Roughness))
+    {
+        let CenterCoord = ReconstructionTapCoord(Position.xy, vec2<f32>(0.0));
+        let Center = HlslLoad(g_TextureIntersectSpecular, CenterCoord, 0);
+        var CenterDisagreement = 0.0;
+        var CenterHitDistance = 0.0;
+        if (Center.a > 0.0)
+        {
+            CenterDisagreement = saturate(textureLoad(g_SourceMotionDisagreement, CenterCoord, 0).r);
+            // The centre's spatial weight, at distance 0, is 1.
+            let WeightLength = ComputeWeightRayLength(CenterCoord, ViewWS, NormalWS, Roughness, NdotV, 1.0);
+            if (WeightLength.x > 1.0e-6)
+            {
+                CenterHitDistance = WeightLength.y;
+            }
+        }
+        return PSOutput(min(Center, vec4<f32>(HALF_MAX)), vec2<f32>(0.0, CenterDisagreement), ComputeResolvedDepth(PositionWS, Depth, CenterHitDistance));
+    }
     let RoughnessFactor = saturate(f32(SSR_SPATIAL_RECONSTRUCTION_ROUGHNESS_FACTOR) * Roughness);
     let Radius = mix(0.0, min(g_SSRAttribs.SpatialReconstructionRadius, f32(SSR_SPATIAL_RECONSTRUCTION_MAX_RADIUS)), RoughnessFactor);
     let Rotator = ComputeBlurKernelRotation(vec2<u32>(PixelCoord), g_Camera.uiFrameIndex);
@@ -180,13 +223,7 @@ fn ComputeSpatialReconstructionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     for (var SampleIdx = 0; SampleIdx < SSR_SPATIAL_RECONSTRUCTION_SAMPLES; SampleIdx++)
     {
         let Xi = RotateVector(Rotator, Poisson[SampleIdx].xy);
-#if SSR_OPTION_HALF_RESOLUTION
-        // DFX-55: the block containing the displaced pixel centre. Upstream
-        // adds half a ray texel after scaling, advancing odd pixels a block.
-        let SampleCoord = ClampScreenCoord(vec2<i32>(floor(0.5 * (Position.xy + Radius * Xi))), vec2<i32>(textureDimensions(g_TextureIntersectSpecular)));
-#else
-        let SampleCoord = ClampScreenCoord(vec2<i32>(Position.xy + Radius * Xi), vec2<i32>(g_Camera.f4ViewportSize.xy));
-#endif
+        let SampleCoord = ReconstructionTapCoord(Position.xy, Radius * Xi);
         let WeightS = ComputeSpatialWeight(Poisson[SampleIdx].z * Poisson[SampleIdx].z, SSR_SPATIAL_RECONSTRUCTION_SIGMA);
         let WeightLength = ComputeWeightRayLength(SampleCoord, ViewWS, NormalWS, Roughness, NdotV, WeightS);
         var SampleColor = HlslLoad(g_TextureIntersectSpecular, SampleCoord, 0);

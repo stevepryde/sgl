@@ -6,8 +6,9 @@
 //!
 //! A technique is one graphics pipeline and the layout of its shader
 //! resources. Diligent binds resources through a shader resource binding
-//! (SRB) that outlives frames; wgpu bind groups are cheap, so each pass
-//! builds its group when it draws.
+//! (SRB) that outlives frames; `bind_group` makes a group for the technique's
+//! layout, which SSR keeps across frames (PROVENANCE.md DFX-66) and the other
+//! effects make when they draw.
 use crate::shaders::shader_source;
 use std::any::Any;
 use std::sync::{Arc, OnceLock};

@@ -150,8 +150,89 @@ struct Resources {
     output: wgpu::TextureView,
 }
 
+/// PROVENANCE.md DFX-66: the passes' bind groups, kept across executions
+/// while what they bind is unchanged, as Diligent's shader resource bindings
+/// outlive frames. A group is found again by its layout and the resources
+/// it binds, by identity; the key holds them, so none is freed and its
+/// identity reused while its group is kept.
+#[derive(Default)]
+struct BindGroups {
+    groups: HashMap<BindGroupKey, CachedBindGroup>,
+    /// Executions so far, which age the groups.
+    execution: u64,
+}
+
+struct CachedBindGroup {
+    group: wgpu::BindGroup,
+    /// The last execution that used it.
+    used: u64,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct BindGroupKey {
+    layout: wgpu::BindGroupLayout,
+    entries: Vec<(u32, Bound)>,
+}
+
+/// A bound resource, by identity.
+#[derive(PartialEq, Eq, Hash)]
+enum Bound {
+    Buffer(wgpu::Buffer, wgpu::BufferAddress, Option<wgpu::BufferSize>),
+    View(wgpu::TextureView),
+    Sampler(wgpu::Sampler),
+}
+
+impl Bound {
+    fn of(resource: &wgpu::BindingResource<'_>) -> Self {
+        match resource {
+            wgpu::BindingResource::Buffer(binding) => {
+                Self::Buffer(binding.buffer.clone(), binding.offset, binding.size)
+            }
+            wgpu::BindingResource::TextureView(view) => Self::View((*view).clone()),
+            wgpu::BindingResource::Sampler(sampler) => Self::Sampler((*sampler).clone()),
+            _ => unreachable!("SSR binds buffers, texture views and samplers"),
+        }
+    }
+}
+
+impl BindGroups {
+    /// Starts an execution, dropping the groups neither it nor the previous
+    /// one may use: a frame's ping-pong resources (the histories, a caller's
+    /// alternating depth buffers) return every other execution.
+    fn begin_execution(&mut self) {
+        self.execution += 1;
+        let execution = self.execution;
+        self.groups.retain(|_, cached| cached.used + 2 >= execution);
+    }
+
+    /// `tech`'s group of `entries`, created if no kept group binds them.
+    fn get(
+        &mut self,
+        device: &wgpu::Device,
+        tech: &PostFXRenderTechnique,
+        label: &str,
+        entries: &[wgpu::BindGroupEntry<'_>],
+    ) -> wgpu::BindGroup {
+        let key = BindGroupKey {
+            layout: tech.layout.clone().expect("initialized technique"),
+            entries: entries
+                .iter()
+                .map(|entry| (entry.binding, Bound::of(&entry.resource)))
+                .collect(),
+        };
+        let execution = self.execution;
+        let cached = self.groups.entry(key).or_insert_with(|| CachedBindGroup {
+            group: tech.bind_group(device, label, entries),
+            used: execution,
+        });
+        cached.used = execution;
+        cached.group.clone()
+    }
+}
+
 pub struct ScreenSpaceReflection {
     render_tech: HashMap<RenderTechniqueKey, PostFXRenderTechnique>,
+    bind_groups: BindGroups,
     /// Who creates the techniques' pipelines.
     pipelines: Pipelines,
     ssr_attribs: ScreenSpaceReflectionAttribs,
@@ -214,6 +295,14 @@ fn texture_2d(
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
+}
+
+/// The resources `prepare_resources` created. A free function, so a pass
+/// can borrow them beside its kept bind groups (DFX-66).
+fn prepared(resources: &Option<Resources>) -> &Resources {
+    resources
+        .as_ref()
+        .expect("ScreenSpaceReflection::PrepareResources")
 }
 
 fn view(texture: &wgpu::Texture) -> wgpu::TextureView {
@@ -302,6 +391,7 @@ impl ScreenSpaceReflection {
         };
         Self {
             render_tech: HashMap::new(),
+            bind_groups: BindGroups::default(),
             pipelines: Arc::new(InPlace),
             ssr_attribs,
             constant_buffer,
@@ -380,6 +470,9 @@ impl ScreenSpaceReflection {
         // DFX-49: the histories created below hold no history, so the next
         // execution is a reset, as the first is.
         self.last_frame_idx = None;
+        // DFX-66: no kept group binds what is created below; release what
+        // they hold.
+        self.bind_groups.groups.clear();
 
         let (width, height) = (self.back_buffer_width, self.back_buffer_height);
         let half_res = feature_flags.contains(FeatureFlags::HALF_RESOLUTION);
@@ -579,6 +672,7 @@ impl ScreenSpaceReflection {
         self.update_constant_buffer(render_attribs, !all_psos_ready);
         self.reset_history(render_attribs);
         if all_psos_ready {
+            self.bind_groups.begin_execution();
             self.compute_hierarchical_depth_buffer(render_attribs);
             self.compute_stencil_mask_and_extract_roughness(render_attribs);
             self.compute_downsampled_stencil_mask(render_attribs);
@@ -615,9 +709,7 @@ impl ScreenSpaceReflection {
     }
 
     fn resources(&self) -> &Resources {
-        self.resources
-            .as_ref()
-            .expect("ScreenSpaceReflection::PrepareResources")
+        prepared(&self.resources)
     }
 
     // DFX-59: conventional device depths cluster near 1, where binary16
@@ -632,23 +724,17 @@ impl ScreenSpaceReflection {
     }
 
     fn render_technique(&mut self, render_tech: RenderTech) -> &mut PostFXRenderTechnique {
-        self.render_tech
-            .entry(RenderTechniqueKey {
-                render_tech,
-                feature_flags: self.feature_flags,
-                use_reverse_depth: self.use_reverse_depth,
-                half_precision_depth: self.half_precision_depth,
-            })
-            .or_default()
+        let key = self.technique_key(render_tech);
+        self.render_tech.entry(key).or_default()
     }
 
-    fn technique(&self, render_tech: RenderTech) -> &PostFXRenderTechnique {
-        &self.render_tech[&RenderTechniqueKey {
+    fn technique_key(&self, render_tech: RenderTech) -> RenderTechniqueKey {
+        RenderTechniqueKey {
             render_tech,
             feature_flags: self.feature_flags,
             use_reverse_depth: self.use_reverse_depth,
             half_precision_depth: self.half_precision_depth,
-        }]
+        }
     }
 
     fn prepare_shaders_and_pso(&mut self, device: &wgpu::Device) -> bool {
@@ -1018,10 +1104,12 @@ impl ScreenSpaceReflection {
             DEPTH_HIERARCHY_FORMAT,
         );
 
-        let tech = self.technique(RenderTech::ComputeHierarchicalDepthBuffer);
+        let tech =
+            &self.render_tech[&self.technique_key(RenderTech::ComputeHierarchicalDepthBuffer)];
         for mip_level in 1..self.hierarchical_depth_mip_map_rtv.len() {
-            let group = tech.bind_group(
+            let group = self.bind_groups.get(
                 render_attribs.device,
+                tech,
                 "ComputeHierarchicalDepthBuffer",
                 &[wgpu::BindGroupEntry {
                     binding: 0,
@@ -1047,10 +1135,12 @@ impl ScreenSpaceReflection {
         &mut self,
         render_attribs: &mut RenderAttributes<'_, '_>,
     ) {
-        let tech = self.technique(RenderTech::ComputeStencilMaskAndExtractRoughness);
-        let r = self.resources();
-        let group = tech.bind_group(
+        let tech = &self.render_tech
+            [&self.technique_key(RenderTech::ComputeStencilMaskAndExtractRoughness)];
+        let r = prepared(&self.resources);
+        let group = self.bind_groups.get(
             render_attribs.device,
+            tech,
             "ComputeStencilMaskAndExtractRoughness",
             &[
                 wgpu::BindGroupEntry {
@@ -1088,10 +1178,12 @@ impl ScreenSpaceReflection {
             return;
         }
 
-        let tech = self.technique(RenderTech::ComputeDownsampledStencilMask);
-        let r = self.resources();
-        let group = tech.bind_group(
+        let tech =
+            &self.render_tech[&self.technique_key(RenderTech::ComputeDownsampledStencilMask)];
+        let r = prepared(&self.resources);
+        let group = self.bind_groups.get(
             render_attribs.device,
+            tech,
             "ComputeDownsampledStencilMask",
             &[wgpu::BindGroupEntry {
                 binding: 1,
@@ -1116,8 +1208,8 @@ impl ScreenSpaceReflection {
     }
 
     fn compute_intersection(&mut self, render_attribs: &mut RenderAttributes<'_, '_>) {
-        let tech = self.technique(RenderTech::ComputeIntersection);
-        let r = self.resources();
+        let tech = &self.render_tech[&self.technique_key(RenderTech::ComputeIntersection)];
+        let r = prepared(&self.resources);
         let ctx = &*render_attribs.post_fx_context;
         let mut entries = vec![
             wgpu::BindGroupEntry {
@@ -1163,7 +1255,9 @@ impl ScreenSpaceReflection {
                 resource: texture(&r.depth_stencil_mask),
             });
         }
-        let group = tech.bind_group(render_attribs.device, "ComputeIntersection", &entries);
+        let group =
+            self.bind_groups
+                .get(render_attribs.device, tech, "ComputeIntersection", &entries);
         let dsv = if self.feature_flags.contains(FeatureFlags::HALF_RESOLUTION) {
             r.depth_stencil_mask_half_res.as_ref().unwrap()
         } else {
@@ -1191,7 +1285,7 @@ impl ScreenSpaceReflection {
     /// lists them. Timed with spatial reconstruction, the first pass to use
     /// them.
     fn classify_denoiser_tiles(&mut self, render_attribs: &mut RenderAttributes<'_, '_>) {
-        let r = self.resources();
+        let r = prepared(&self.resources);
         let sampler = wgpu::BindGroupEntry {
             binding: 3,
             resource: wgpu::BindingResource::Sampler(&self.linear_clamp),
@@ -1224,8 +1318,10 @@ impl ScreenSpaceReflection {
                 &r.denoiser_tiles,
             ),
         ] {
-            let tech = self.technique(render_tech);
-            let group = tech.bind_group(render_attribs.device, "DenoiserTiles", &entries);
+            let tech = &self.render_tech[&self.technique_key(render_tech)];
+            let group =
+                self.bind_groups
+                    .get(render_attribs.device, tech, "DenoiserTiles", &entries);
             draw_pass(
                 render_attribs.device_context,
                 "DenoiserTiles",
@@ -1242,11 +1338,12 @@ impl ScreenSpaceReflection {
     }
 
     fn compute_spatial_reconstruction(&mut self, render_attribs: &mut RenderAttributes<'_, '_>) {
-        let tech = self.technique(RenderTech::ComputeSpatialReconstruction);
-        let r = self.resources();
+        let tech = &self.render_tech[&self.technique_key(RenderTech::ComputeSpatialReconstruction)];
+        let r = prepared(&self.resources);
         let ctx = &*render_attribs.post_fx_context;
-        let group = tech.bind_group(
+        let group = self.bind_groups.get(
             render_attribs.device,
+            tech,
             "SpatialReconstruction",
             &[
                 wgpu::BindGroupEntry {
@@ -1316,14 +1413,15 @@ impl ScreenSpaceReflection {
             "SSR's temporal pass reads depth motion from the motion vectors' Z and W, \
              which {motion_format:?} lacks"
         );
-        let tech = self.technique(RenderTech::ComputeTemporalAccumulation);
-        let r = self.resources();
+        let tech = &self.render_tech[&self.technique_key(RenderTech::ComputeTemporalAccumulation)];
+        let r = prepared(&self.resources);
         let ctx = &*render_attribs.post_fx_context;
         let frame_index = ctx.get_frame_desc().index;
         let curr_frame_idx = (frame_index & 0x01) as usize;
         let prev_frame_idx = (frame_index.wrapping_add(1) & 0x01) as usize;
-        let group = tech.bind_group(
+        let group = self.bind_groups.get(
             render_attribs.device,
+            tech,
             "ComputeTemporalAccumulation",
             &[
                 wgpu::BindGroupEntry {
@@ -1414,12 +1512,13 @@ impl ScreenSpaceReflection {
     }
 
     fn compute_bilateral_cleanup(&mut self, render_attribs: &mut RenderAttributes<'_, '_>) {
-        let tech = self.technique(RenderTech::ComputeBilateralCleanup);
-        let r = self.resources();
+        let tech = &self.render_tech[&self.technique_key(RenderTech::ComputeBilateralCleanup)];
+        let r = prepared(&self.resources);
         let ctx = &*render_attribs.post_fx_context;
         let curr_frame_idx = (ctx.get_frame_desc().index & 0x1) as usize;
-        let group = tech.bind_group(
+        let group = self.bind_groups.get(
             render_attribs.device,
+            tech,
             "ComputeBilateralCleanup",
             &[
                 wgpu::BindGroupEntry {

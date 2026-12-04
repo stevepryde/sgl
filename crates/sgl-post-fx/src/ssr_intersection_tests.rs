@@ -800,3 +800,332 @@ fn a_wall_appearing_over_infinite_sky_lights_its_reflection() {
         }
     }
 }
+
+// PROVENANCE.md DFX-66: a ray along the view direction (L == -V exactly)
+// has no half vector, and microfacet BRDFs reflect nothing there (pbrt-v4
+// returns no reflection where wi + wo is zero). The production
+// reconstruction weight must then be its documented floor, 1e-6, and keep
+// the ray's length, whichever side of the surface the normal faces.
+#[test]
+fn a_ray_along_the_view_direction_takes_the_weight_floor() {
+    use wgpu::util::DeviceExt;
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    // Each texel is a direction scaled by its length (exact in binary16),
+    // PDF 1. The shader takes V as the negated direction it normalizes.
+    let rays: [[f32; 4]; 4] = [
+        [0., 0., 2., 1.],
+        [0., -3., 0., 1.],
+        [1., 2., 2., 1.],
+        [-4., 0., 3., 1.],
+    ];
+    let lengths = [2.0f32, 3.0, 3.0, 5.0];
+    let width = rays.len() as u32;
+    let ray_texture = device
+        .create_texture_with_data(
+            &queue,
+            &wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &rays.iter().flat_map(|ray| half(ray)).collect::<Vec<_>>(),
+        )
+        .create_view(&Default::default());
+    let mut source = crate::shaders::shader_source(
+        "SSR_ComputeSpatialReconstruction.fx",
+        &[
+            ("SUPPORTED_SHADER_SRV", "1"),
+            ("SSR_OPTION_INVERTED_DEPTH", "1"),
+            ("SSR_OPTION_PREVIOUS_FRAME", "0"),
+            ("SSR_OPTION_HALF_RESOLUTION", "0"),
+            ("SSR_DENOISER_TILE_SIZE", "8"),
+        ],
+    );
+    // Per ray: the normal facing the viewer (N = V), facing away (N = -V,
+    // so N·L = 1) and perpendicular to it, at a glossy and a rough
+    // roughness. NdotV is clamped as the pass clamps it.
+    source.push_str(
+        r#"
+@group(0) @binding(9) var<storage, read_write> measured: array<vec2<f32>>;
+@compute @workgroup_size(1)
+fn measure_weight(@builtin(global_invocation_id) id: vec3<u32>) {
+    let Ray = textureLoad(g_TextureRayDirectionPDF, vec2<i32>(i32(id.x), 0), 0).xyz;
+    let V = -(Ray / length(Ray));
+    let Side = normalize(cross(V, select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(V.x) > 0.5)));
+    var Normals = array<vec3<f32>, 3>(V, -V, Side);
+    var Roughness = array<f32, 2>(17.0 / 255.0, 0.5);
+    for (var n = 0u; n < 3u; n++) {
+        for (var r = 0u; r < 2u; r++) {
+            let N = Normals[n];
+            let NdotV = clamp(dot(N, V), 1e-4, 1.0);
+            measured[(id.x * 3u + n) * 2u + r] = ComputeWeightRayLength(vec2<i32>(i32(id.x), 0), V, N, Roughness[r], NdotV, 1.0);
+        }
+    }
+}
+"#,
+    );
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("L == -V reconstruction weights"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &shader,
+        entry_point: Some("measure_weight"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let count = width as usize * 3 * 2;
+    let size = (count * 8) as u64;
+    let output = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&ray_texture),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: output.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(width, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
+    queue.submit([encoder.finish()]);
+    readback.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let bytes = readback.get_mapped_range(..).unwrap();
+    let measured: &[[f32; 2]] = bytemuck::cast_slice(&bytes);
+    for (at, [weight, length]) in measured.iter().copied().enumerate() {
+        let ray = at / 6;
+        assert!(
+            weight == 1e-6 && length == lengths[ray],
+            "ray {:?}, normal {}, roughness {}: weight {weight}, length {length}",
+            rays[ray],
+            ["N = V", "N = -V", "N ⊥ V"][(at / 2) % 3],
+            ["17/255", "0.5"][at % 2],
+        );
+    }
+}
+
+// PROVENANCE.md DFX-66: the passes keep their bind groups across frames
+// while the views they bind are unchanged, and a changed view takes effect
+// at once. A still camera looks over a mirror floor at a wall lit at 1; its
+// depth buffers alternate frame to frame, as SGL3D's do. From the third
+// frame every group is one already kept. Then the colour view is replaced
+// by one of the wall lit at 2: the intersection must read it at once, and
+// the groups of the replaced view are released two frames later.
+#[test]
+fn kept_bind_groups_follow_the_views_they_bind() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let camera = infinite_reversed_camera();
+    let wall_z = 8.0f32;
+    let pixels = || (0..SIZE[1]).flat_map(|y| (0..SIZE[0]).map(move |x| (x, y)));
+    let floor = |y: u32| (pixel_ray(0, y)[1] as f32) < -1. / wall_z;
+    let depths: Vec<f32> = pixels()
+        .map(|(_, y)| {
+            if floor(y) {
+                -NEAR * pixel_ray(0, y)[1] as f32
+            } else {
+                NEAR / wall_z
+            }
+        })
+        .collect();
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let normal = texels(
+        &device,
+        &queue,
+        format,
+        &pixels()
+            .flat_map(|(_, y)| {
+                half(&if floor(y) {
+                    [0., 1., 0., 0.]
+                } else {
+                    [0., 0., -1., 0.]
+                })
+            })
+            .collect::<Vec<_>>(),
+    );
+    let material = texels(
+        &device,
+        &queue,
+        wgpu::TextureFormat::R8Unorm,
+        &pixels()
+            .map(|(_, y)| if floor(y) { 0 } else { 255 })
+            .collect::<Vec<_>>(),
+    );
+    let motion = texture(&device, &queue, format, &half(&[0., 0., 0., 1.]));
+    let color = |light: f32| {
+        texels(
+            &device,
+            &queue,
+            format,
+            &pixels()
+                .flat_map(|(_, y)| {
+                    let light = if floor(y) { 0. } else { light };
+                    half(&[light, light, light, 1.])
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let depth_buffers = [
+        depth_values(&device, &queue, &mut encoder, &depths),
+        depth_values(&device, &queue, &mut encoder, &depths),
+    ];
+    queue.submit([encoder.finish()]);
+    let mut ssr = ScreenSpaceReflection::new(&device);
+    let mut context = PostFXContext::new(
+        &device,
+        &queue,
+        post_fx_context::CreateInfo {
+            transition_duration: 0.,
+        },
+    );
+    let mut frame = |ssr: &mut ScreenSpaceReflection, index: u32, color: &wgpu::TextureView| {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        context.prepare_resources(
+            &device,
+            &FrameDesc {
+                index,
+                width: SIZE[0],
+                height: SIZE[1],
+                output_width: SIZE[0],
+                output_height: SIZE[1],
+            },
+            post_fx_context::FeatureFlags::REVERSED_DEPTH,
+        );
+        ssr.prepare_resources(&device, &mut encoder, &mut context, FeatureFlags::NONE);
+        let current = &depth_buffers[(index & 1) as usize];
+        let camera = CameraAttribs {
+            ui_frame_index: index,
+            ..camera
+        };
+        context.execute(&mut post_fx_context::RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            curr_depth_buffer_srv: current,
+            prev_depth_buffer_srv: &depth_buffers[((index + 1) & 1) as usize],
+            curr_camera: Some(&camera),
+            prev_camera: Some(&camera),
+            camera_attribs_cb: None,
+            pass_timestamps: None,
+        });
+        ssr.execute(&mut RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            post_fx_context: &mut context,
+            color_buffer_srv: color,
+            depth_buffer_srv: current,
+            normal_buffer_srv: &normal,
+            material_buffer_srv: &material,
+            motion_vectors_srv: &motion,
+            ssr_attribs: &ScreenSpaceReflectionAttribs::default(),
+            pass_timestamps: None,
+            reset_accumulation: false,
+            frame_time: 1. / 60.,
+        });
+        queue.submit([encoder.finish()]);
+        // The kept groups, by identity.
+        let mut groups: Vec<wgpu::BindGroup> = ssr
+            .bind_groups
+            .groups
+            .values()
+            .map(|kept| kept.group.clone())
+            .collect();
+        groups.sort();
+        groups
+    };
+    // The wall's light, divided out of the premultiplied hits of the
+    // intersection's own output.
+    let reflected = |ssr: &ScreenSpaceReflection| {
+        let hits: Vec<f32> = read_rgba16f(&device, &queue, &ssr.resources().radiance)
+            .into_iter()
+            .filter(|texel| texel[3] > 0.5)
+            .map(|texel| texel[0] / texel[3])
+            .collect();
+        assert!(hits.len() > 100, "only {} rays hit the wall", hits.len());
+        hits
+    };
+
+    let dim = color(1.);
+    let mut kept = Vec::new();
+    for index in 0..5 {
+        kept.push(frame(&mut ssr, index, &dim));
+    }
+    assert!(!kept[0].is_empty() && kept[1].len() > kept[0].len());
+    for index in 3..5 {
+        assert!(
+            kept[index] == kept[2],
+            "frame {index} made {} bind groups its views already had",
+            kept[index]
+                .iter()
+                .filter(|group| !kept[2].contains(group))
+                .count()
+        );
+    }
+    assert!(
+        reflected(&ssr)
+            .iter()
+            .all(|light| (light - 1.).abs() < 0.01)
+    );
+
+    let bright = color(2.);
+    let changed = frame(&mut ssr, 5, &bright);
+    assert!(
+        changed.len() > kept[4].len(),
+        "the new colour view made no bind group"
+    );
+    let lights = reflected(&ssr);
+    assert!(
+        lights.iter().all(|light| (light - 2.).abs() < 0.01),
+        "the intersection read a replaced colour view: {:?}",
+        lights.iter().find(|light| (*light - 2.).abs() >= 0.01)
+    );
+    let mut last = changed;
+    for index in 6..9 {
+        last = frame(&mut ssr, index, &bright);
+    }
+    assert_eq!(
+        last.len(),
+        kept[4].len(),
+        "groups of the replaced colour view were kept"
+    );
+}

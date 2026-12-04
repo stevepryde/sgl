@@ -284,7 +284,11 @@ pub(super) fn read_rgba16f(
     view: &wgpu::TextureView,
 ) -> Vec<[f32; 4]> {
     let texture = view.texture();
-    let stride = (texture.width() * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    // Rgba16Float, or Rg16Float with its other channels read as zero.
+    let channels = usize::from(texture.format().components());
+    let texel_bytes = 2 * channels as u32;
+    let stride =
+        (texture.width() * texel_bytes).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: u64::from(stride * texture.height()),
@@ -325,13 +329,17 @@ pub(super) fn read_rgba16f(
         }
     };
     (0..texture.height())
-        .flat_map(|y| (0..texture.width()).map(move |x| (y * stride + x * 8) as usize))
+        .flat_map(|y| (0..texture.width()).map(move |x| (y * stride + x * texel_bytes) as usize))
         .map(|at| {
             std::array::from_fn(|c| {
-                half(u16::from_le_bytes([
-                    bytes[at + 2 * c],
-                    bytes[at + 2 * c + 1],
-                ]))
+                if c < channels {
+                    half(u16::from_le_bytes([
+                        bytes[at + 2 * c],
+                        bytes[at + 2 * c + 1],
+                    ]))
+                } else {
+                    0.0
+                }
             })
         })
         .collect()
@@ -1034,6 +1042,221 @@ fn missed_rays_do_not_move_the_reflections_virtual_point() {
                 radiance.iter().all(|c| c.abs() < 0.001),
                 "{flags:?}: a miss supplied radiance"
             );
+        }
+    }
+}
+
+// PROVENANCE.md DFX-66: a mirror's spatial reconstruction is its own ray
+// texel. Every ray texel here differs from its neighbours in radiance,
+// confidence, source disagreement and length, and the production stencil
+// and reconstruction passes run over a mirror plane at the perceptual
+// roughnesses below the mirror threshold (0 and 2/255) and both radii,
+// at full and half resolution. Each pixel must resolve exactly its own
+// texel (its 2×2 block's at half resolution): that radiance, no variance,
+// that disagreement where it hit, and the depth of the virtual point its
+// ray length places along its view ray.
+#[test]
+fn a_mirror_reconstructs_its_own_ray_texel() {
+    use wgpu::util::DeviceExt;
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let camera = camera(true, 0);
+    let project = |point: [f32; 3]| {
+        let clip = |row: usize| {
+            camera.m_proj[row] * point[0]
+                + camera.m_proj[4 + row] * point[1]
+                + camera.m_proj[8 + row] * point[2]
+                + camera.m_proj[12 + row]
+        };
+        clip(2) / clip(3)
+    };
+    let surface = |x: u32, y: u32| {
+        [
+            (2. * (x as f32 + 0.5) / SIZE[0] as f32 - 1.) * 2. / camera.m_proj[0],
+            (1. - 2. * (y as f32 + 0.5) / SIZE[1] as f32) * 2. / camera.m_proj[5],
+            2.,
+        ]
+    };
+    let normal = texture(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba16Float,
+        &half(&[0., 0., -1., 0.]),
+    );
+    let motion = texture(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba16Float,
+        &half(&[0., 0., 0., 1.]),
+    );
+    // Values exact in binary16; a quarter of the rays missed (confidence 0).
+    let confidence = |x: u32, y: u32| [1., 0.5, 0.25, 0.][((5 * x + 3 * y) % 4) as usize];
+    let radiance = |x: u32, y: u32| {
+        let a = confidence(x, y);
+        [
+            ((7 * x + 13 * y) % 16) as f32 / 8. * a,
+            ((3 * x + 5 * y) % 11) as f32 / 4. * a,
+            ((x + 2 * y) % 5) as f32 / 2. * a,
+            a,
+        ]
+    };
+    let length = |x: u32, y: u32| 1. + ((x + 3 * y) % 7) as f32 * 0.5;
+    let disagreement = |x: u32, y: u32| ((11 * x + 7 * y) % 256) as u8;
+    for flags in [FeatureFlags::NONE, FeatureFlags::HALF_RESOLUTION] {
+        let scale = if flags.contains(FeatureFlags::HALF_RESOLUTION) {
+            2
+        } else {
+            1
+        };
+        let [width, height] = SIZE.map(|side| side / scale);
+        let grid = |texel: &dyn Fn(u32, u32) -> Vec<u8>| -> Vec<u8> {
+            (0..height)
+                .flat_map(|y| (0..width).flat_map(move |x| texel(x, y)))
+                .collect()
+        };
+        let ray_texture = |format: wgpu::TextureFormat, data: &[u8]| {
+            device
+                .create_texture_with_data(
+                    &queue,
+                    &wgpu::TextureDescriptor {
+                        label: None,
+                        size: wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    },
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    data,
+                )
+                .create_view(&Default::default())
+        };
+        // Each ray leaves its texel's first pixel in the mirror direction
+        // off the plane (normal -z), PDF 1.
+        let rays = grid(&|x, y| {
+            let point = surface(x * scale, y * scale);
+            let distance = point.iter().map(|c| c * c).sum::<f32>().sqrt();
+            let mirror = [point[0], point[1], -point[2]].map(|c| c / distance);
+            half(&[
+                mirror[0] * length(x, y),
+                mirror[1] * length(x, y),
+                mirror[2] * length(x, y),
+                1.,
+            ])
+        });
+        for roughness in [0u8, 2] {
+            for radius in [4., 8.] {
+                let mut ssr = ScreenSpaceReflection::new(&device);
+                let mut context = PostFXContext::new(&device, &queue, Default::default());
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let plane_depth = project([0., 0., 2.]);
+                let scene_depth = depth(&device, &mut encoder, plane_depth);
+                let material = texture(&device, &queue, wgpu::TextureFormat::R8Unorm, &[roughness]);
+                context.prepare_resources(
+                    &device,
+                    &FrameDesc {
+                        index: 0,
+                        width: SIZE[0],
+                        height: SIZE[1],
+                        output_width: SIZE[0],
+                        output_height: SIZE[1],
+                    },
+                    post_fx_context::FeatureFlags::REVERSED_DEPTH,
+                );
+                ssr.prepare_resources(&device, &mut encoder, &mut context, flags);
+                ssr.prepare_shaders_and_pso(&device);
+                context.execute(&mut post_fx_context::RenderAttributes {
+                    device: &device,
+                    queue: &queue,
+                    device_context: &mut encoder,
+                    curr_depth_buffer_srv: &scene_depth,
+                    prev_depth_buffer_srv: &scene_depth,
+                    curr_camera: Some(&camera),
+                    prev_camera: Some(&camera),
+                    camera_attribs_cb: None,
+                    pass_timestamps: None,
+                });
+                let resources = ssr.resources.as_mut().unwrap();
+                resources.ray_direction_pdf = ray_texture(wgpu::TextureFormat::Rgba16Float, &rays);
+                resources.radiance = ray_texture(
+                    wgpu::TextureFormat::Rgba16Float,
+                    &grid(&|x, y| half(&radiance(x, y))),
+                );
+                resources.source_motion_disagreement = ray_texture(
+                    wgpu::TextureFormat::R8Unorm,
+                    &grid(&|x, y| vec![disagreement(x, y)]),
+                );
+                resources.denoiser_tiles =
+                    texture(&device, &queue, wgpu::TextureFormat::R8Unorm, &[255]);
+                let attribs = ScreenSpaceReflectionAttribs {
+                    spatial_reconstruction_radius: radius,
+                    ..Default::default()
+                };
+                let mut render = RenderAttributes {
+                    device: &device,
+                    queue: &queue,
+                    device_context: &mut encoder,
+                    post_fx_context: &mut context,
+                    color_buffer_srv: &normal,
+                    depth_buffer_srv: &scene_depth,
+                    normal_buffer_srv: &normal,
+                    material_buffer_srv: &material,
+                    motion_vectors_srv: &motion,
+                    ssr_attribs: &attribs,
+                    pass_timestamps: None,
+                    reset_accumulation: false,
+                    frame_time: 1. / 60.,
+                };
+                ssr.update_constant_buffer(&render, false);
+                ssr.compute_stencil_mask_and_extract_roughness(&mut render);
+                ssr.compute_spatial_reconstruction(&mut render);
+                queue.submit([encoder.finish()]);
+                let r = ssr.resources();
+                let resolved = read_rgba16f(&device, &queue, &r.resolved_radiance);
+                let variance = read_rgba16f(&device, &queue, &r.resolved_variance);
+                let depths = read_scalar(&device, &queue, &r.resolved_depth);
+                let case = format!("{flags:?}, roughness {roughness}/255, radius {radius}");
+                for (x, y) in (0..SIZE[1]).flat_map(|y| (0..SIZE[0]).map(move |x| (x, y))) {
+                    let at = (y * SIZE[0] + x) as usize;
+                    let (tx, ty) = (x / scale, y / scale);
+                    let hit = confidence(tx, ty) > 0.;
+                    assert_eq!(
+                        resolved[at],
+                        radiance(tx, ty),
+                        "{case}: ({x}, {y}) did not resolve its own ray texel"
+                    );
+                    let expected_disagreement = if hit {
+                        f32::from(disagreement(tx, ty)) / 255.
+                    } else {
+                        0.
+                    };
+                    assert!(
+                        variance[at][0] == 0.
+                            && (variance[at][1] - expected_disagreement).abs() < 1e-3,
+                        "{case}: ({x}, {y}) variance and disagreement {:?}, expected 0 and {expected_disagreement}",
+                        &variance[at][..2]
+                    );
+                    let expected_depth = if hit {
+                        let point = surface(x, y);
+                        let distance = point.iter().map(|c| c * c).sum::<f32>().sqrt();
+                        project(point.map(|c| c + length(tx, ty) * c / distance))
+                    } else {
+                        plane_depth
+                    };
+                    assert!(
+                        (depths[at] - expected_depth).abs() < 0.01 * expected_depth,
+                        "{case}: ({x}, {y}) depth {}, its ray's virtual point {expected_depth}",
+                        depths[at]
+                    );
+                }
+            }
         }
     }
 }

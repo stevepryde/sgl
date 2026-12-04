@@ -160,7 +160,8 @@ fn ComputePixelStatistic(PixelCoord: vec2<i32>) -> PixelStatistic
     return Desc;
 }
 
-fn ComputeReprojection(PrevPos: vec2<f32>, CurrDepth: f32) -> ProjectionDesc
+// PrevColor is the history already sampled at PrevPos (PROVENANCE.md DFX-66).
+fn ComputeReprojection(PrevPos: vec2<f32>, PrevColor: vec4<f32>, CurrDepth: f32) -> ProjectionDesc
 {
     // DFX-43, DFX-63: CurrDepth is the surface's expected depth in the
     // previous camera (LoadExpectedPrevDepth).
@@ -171,7 +172,7 @@ fn ComputeReprojection(PrevPos: vec2<f32>, CurrDepth: f32) -> ProjectionDesc
     {
         let PrevCamZ = DepthToCameraZ(LoadPrevDepth(vec2<i32>(PrevPos)), cbCameraAttribs.g_PrevCamera.mProj);
         Desc.PrevCoord = PrevPos;
-        Desc.Color     = SamplePrevRadianceLinear(Desc.PrevCoord);
+        Desc.Color     = PrevColor;
         Desc.IsSuccess = ComputeDisocclusion(CurrCamZ, PrevCamZ) > SSR_DISOCCLUSION_THRESHOLD;
     }
 
@@ -320,8 +321,9 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
 #endif
     let UseIncidentPoint = !HitInside || (IncidentInside && (!HasSeparateHit || PrevDistanceIncidentPoint < PrevDistanceReflectionHit));
     let PrevCoord = select(PrevReflectionHit, PrevIncidentPoint, UseIncidentPoint);
+    let PrevColor = select(PrevColorReflectionHit, PrevColorIncidentPoint, UseIncidentPoint);
     let ExpectedPrevDepth = LoadExpectedPrevDepth(Pixel);
-    let Reprojection = ComputeReprojection(PrevCoord, ExpectedPrevDepth);
+    let Reprojection = ComputeReprojection(PrevCoord, PrevColor, ExpectedPrevDepth);
 
     var Output: PSOutput;
     // PROVENANCE.md DFX-49: a reset history is no history, as where reprojection fails: the
