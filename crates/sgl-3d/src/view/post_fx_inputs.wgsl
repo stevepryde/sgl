@@ -10,6 +10,10 @@
 @group(0) @binding(5) var<uniform> planes:vec4<f32>;
 @group(0) @binding(6) var opaque_depth:texture_depth_2d;
 @group(0) @binding(7) var surface_receivers:texture_2d<f32>;
+// The planar coverage mask (planar_coverage.wgsl): where a planar
+// reflector's surface is the surface, its reflection is the reflector's
+// picture, which the planar method writes over the effect's result.
+@group(0) @binding(8) var reflector_coverage:texture_2d<f32>;
 // A frame Crystal SSR runs in (fs_main).
 struct Inputs {
  // Depth under the effect's finite-far reversed projection (pDepthBufferSRV).
@@ -50,7 +54,10 @@ fn inputs_motion(p:vec2<i32>)->vec4<f32> {
  // perceptual roughness on an unlit surface, 1, is never traced
  // (IsReflectionSample: roughness <= RoughnessThreshold < 1).
  let lobe=gbuffer_surface_lobe(d,textureLoad(opaque_depth,p,0),textureLoad(surface_receivers,p,0),textureLoad(stable_normal,p,0),textureLoad(stable_material,p,0),textureLoad(stable_f0,p,0));
- return Inputs(inputs_depth(d),vec4(lobe.normal,0.),vec4(lobe.roughness),inputs_motion(p));
+ // A planar reflector's surface is not traced either: it takes that
+ // roughness.
+ let roughness=select(lobe.roughness,1.,planar_coverage_place(reflector_coverage,p)!=0u);
+ return Inputs(inputs_depth(d),vec4(lobe.normal,0.),vec4(roughness),inputs_motion(p));
 }
 @fragment fn fs_temporal(@builtin(position) position:vec4<f32>)->TemporalInputs {
  let p=vec2<i32>(position.xy);

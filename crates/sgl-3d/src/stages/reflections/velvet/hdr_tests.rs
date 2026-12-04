@@ -79,63 +79,7 @@ pub(super) fn dispatch(
     pass.set_bind_group(0, &group, &[]);
     pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
 }
-pub(super) fn read(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    source: &wgpu::TextureView,
-    size: [u32; 2],
-) -> Vec<[f32; 4]> {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("HDR readback"),
-        source: wgpu::ShaderSource::Wgsl(
-            r#"
-@group(0) @binding(0) var source: texture_2d<f32>;
-@group(0) @binding(1) var<storage, read_write> pixels: array<vec4<f32>>;
-@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id:vec3<u32>) {
- let size=textureDimensions(source); if any(id.xy>=size) {return;}
- pixels[id.y*size.x+id.x]=textureLoad(source,vec2<i32>(id.xy),0);
-}"#
-            .into(),
-        ),
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: None,
-        layout: None,
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    let buffer_size = u64::from(size[0] * size[1] * 16);
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: buffer_size,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let mapped = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: buffer_size,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    dispatch(
-        device,
-        &mut encoder,
-        &pipeline,
-        &[
-            (0, wgpu::BindingResource::TextureView(source)),
-            (1, buffer.as_entire_binding()),
-        ],
-        size,
-    );
-    encoder.copy_buffer_to_buffer(&buffer, 0, &mapped, 0, buffer_size);
-    queue.submit([encoder.finish()]);
-    mapped.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    bytemuck::cast_slice(&mapped.get_mapped_range(..).unwrap()).to_vec()
-}
+pub(super) use crate::test_support::read_view as read;
 
 #[test]
 fn finite_hdr_survives_trace_filter_storage_and_both_resolves() {

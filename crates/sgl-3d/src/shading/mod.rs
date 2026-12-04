@@ -38,6 +38,7 @@ mod micro_shadow_tests;
 pub(crate) mod motion_tiles;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod occlusion_tests;
+pub(crate) mod planar_coverage;
 pub(crate) mod pmrem_filter;
 pub(crate) mod tiers;
 pub(crate) use tiers::{
@@ -226,6 +227,13 @@ pub(crate) static MATERIAL_RASTER: Module = Module {
 pub(crate) static LUMINANCE: Module = Module {
     name: "luminance",
     source: sgl_post_fx::embed_wgsl!("luminance.wgsl"),
+    deps: &[],
+};
+/// The planar coverage mask's lookup (`planar_coverage`): the place of the
+/// planar reflector whose surface is the surface at a pixel.
+pub(crate) static PLANAR_COVERAGE: Module = Module {
+    name: "planar_coverage",
+    source: sgl_post_fx::embed_wgsl!("planar_coverage.wgsl"),
     deps: &[],
 };
 /// The bound the passes after composition read the scene colour within, and

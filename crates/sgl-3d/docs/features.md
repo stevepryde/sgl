@@ -205,11 +205,15 @@ them through unrefracted. A probe captured on an
   (`Scene::add_planar_reflector`) and name it in the surface's opaque or
   masked material (`SurfaceMaterial::planar_reflector`). Each view that
   shows the surface renders the scene again from the mirrored eye, over
-  the surface's bounds on screen, at `Settings::planar_reflections`
+  the surface's bounds on screen and a guard band about them, at
+  `Settings::planar_reflections`
   (`Quarter`, `Half` by default, `Full`; `Off` for none), on both binding
   tiers and in the browser. Out of view it renders nothing, and two
   seconds out of view it holds nothing; every reflector in view costs that
-  view a render, occluded or not. Normal maps bend the
+  view a render, occluded or not, up to 255 a view. Normal maps bend the
+  picture, which fades to the surface's environment and probe specular
+  where they bend it past its guard band or the screen's edge.
+  Screen-space reflections trace nothing on a surface that shows its
   picture. Limits: perspective cameras only, one level deep (a mirror in a
   mirror shows its environment specular), no blur for roughness, no
   blended materials, the picture is not antialiased. Fog and aerial

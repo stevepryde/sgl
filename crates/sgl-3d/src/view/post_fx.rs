@@ -385,7 +385,10 @@ impl PostFx {
 
     /// After `prepare`, the G-buffer and the receivers: converts the
     /// `surface` over the G-buffer into DiligentFX's inputs and executes the
-    /// post-effect context. `view` is right-handed and `projection` is
+    /// post-effect context. Where `covered`, the frame's planar coverage
+    /// mask (`shading::planar_coverage`), holds a reflector's surface, the
+    /// material Crystal SSR traces from reports the surface as untraced:
+    /// its reflection is the reflector's picture. `view` is right-handed and `projection` is
     /// `perspective`'s infinite reversed-Z form with the frame's jitter
     /// applied; `previous` is the view's camera history, the previous
     /// camera. `traced` is whether Crystal SSR runs this frame
@@ -398,7 +401,7 @@ impl PostFx {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         t: &SharedTargets,
-        surface: Surface<'_>,
+        (surface, covered): (Surface<'_>, &wgpu::TextureView),
         size: [u32; 2],
         view: Mat4,
         projection: Mat4,
@@ -453,6 +456,7 @@ impl PostFx {
                     resource(2, &t.f0),
                     resource(6, &t.depth),
                     resource(7, surface.receivers),
+                    resource(8, covered),
                 ]);
             }
             let group = pass
@@ -602,6 +606,14 @@ impl PostFx {
             frame_time,
         });
         ssr.get_ssr_radiance_srv()
+    }
+
+    /// What Crystal SSR's last frame traced from, the material (perceptual
+    /// roughness in red), and its result.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn traced_from_and_result(&self) -> Option<[&wgpu::TextureView; 2]> {
+        let traced = self.inputs.as_ref()?.traced.as_ref()?;
+        Some([&traced.material, self.ssr.as_ref()?.get_ssr_radiance_srv()])
     }
 
     /// The anti-aliased frame of the last `temporal_anti_aliasing`.

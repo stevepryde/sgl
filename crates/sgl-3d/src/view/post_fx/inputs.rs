@@ -8,7 +8,11 @@ use crate::shading;
 pub(crate) static INPUTS: shading::Module = shading::Module {
     name: "post_fx_inputs",
     source: sgl_post_fx::embed_wgsl!("../post_fx_inputs.wgsl"),
-    deps: &[&shading::GBUFFER, &shading::FULLSCREEN_VS],
+    deps: &[
+        &shading::GBUFFER,
+        &shading::PLANAR_COVERAGE,
+        &shading::FULLSCREEN_VS,
+    ],
 };
 /// The entry points the inputs' pipelines are created with, beside
 /// `shading::FULLSCREEN_VS_ENTRY`: a frame Crystal SSR runs in, and one it

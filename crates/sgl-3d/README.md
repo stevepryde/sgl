@@ -3381,18 +3381,24 @@ scene.set_material(&queue, marble, SurfaceMaterial {
   `base` is a mirror; a dark dielectric with a low `roughness` is water,
   bright at grazing angles; a coated floor reflects in its coat. A normal
   map, moving `normal_layers` among them, bends the picture by the angle it
-  turns the reflected ray, less where the reflected thing is near. The
-  picture is not blurred for roughness: a lobe at or above the selected
+  turns the reflected ray, less where the reflected thing is near; the
+  picture holds a guard band about the surface for that, and where a
+  normal bends the lookup past it, or past the screen's edge, the surface
+  fades to its environment and probe specular (and world-space rays, where
+  they run). The picture is not blurred for roughness: a lobe at or above the selected
   `Settings::reflection_method`'s cutoff (0.2 for `Crystal`, 0.7 for
   `Velvet`) keeps its environment specular, fading in below it, whether or
-  not screen-space reflections run. A blended material cannot name a
+  not screen-space reflections run, and a screen-space method traces
+  nothing on a surface that shows its picture. A blended material cannot name a
   reflector (`SceneError::BlendedPlanarReflector`).
 - **What it costs.** Each view that shows a reflector renders the scene
   again for it, from the mirrored eye: its own shadows (at `Low`'s sizes
   below `Full`), opaque, fog and transparent passes, lit as the view is,
   without antialiasing, ambient occlusion, screen-space effects, exposure
   or post. That picture covers
-  only the reflector's bounds on screen, at `Settings::planar_reflections`
+  only the reflector's bounds on screen and a guard band about them (a
+  sixteenth of the level's full size on each side, within the screen), at
+  `Settings::planar_reflections`
   texels per render pixel a side (`Quarter`, `Half`, the default, or
   `Full`), is clipped at the plane and culls what lies behind it. A view
   that does not show the reflector (it is out of the frustum or the
@@ -3403,9 +3409,9 @@ scene.set_material(&queue, marble, SurfaceMaterial {
   it last showed it, so a camera sweeping off a mirror and back costs a
   fraction of a millisecond, not a new render's setup; then, at `Off`, or
   when the reflector is removed or the view resized, it holds nothing for
-  it. Occlusion is not tested and nothing caps the count: every reflector
-  in a view's frustum costs that view a render, however small it is on
-  screen, so keep them few and use `visibility_group` for the views that
+  it. Occlusion is not tested: every reflector in a view's frustum costs
+  that view a render, however small it is on screen, up to 255 a view (a
+  256th shows its environment and probe specular), so keep them few and use `visibility_group` for the views that
   should not show one. `View::planar_reflections` reports each picture's
   size and what its reflected view drew.
 - **Each viewer its own.** Two views that see one mirror each render their

@@ -28,7 +28,7 @@ use targets::Targets;
 static INPUTS: Module = Module {
     name: "godot_reflections_inputs",
     source: sgl_post_fx::embed_wgsl!("velvet/godot_reflections_inputs.wgsl"),
-    deps: &[&crate::shading::GBUFFER],
+    deps: &[&crate::shading::GBUFFER, &crate::shading::PLANAR_COVERAGE],
 };
 static DOWNSAMPLE: Module = Module {
     name: "godot_reflections_downsample",
@@ -113,6 +113,9 @@ pub(crate) struct Inputs<'a> {
     pub normal: &'a wgpu::TextureView,
     pub material: &'a wgpu::TextureView,
     pub f0: &'a wgpu::TextureView,
+    /// The frame's planar coverage mask (`shading::planar_coverage`): a
+    /// planar reflector's surface is not traced.
+    pub covered: &'a wgpu::TextureView,
     /// This frame's radiance: what the rays reflect.
     pub radiance: &'a wgpu::TextureView,
     /// SGL3D's motion vectors (current minus previous UV) at full resolution.
@@ -331,6 +334,14 @@ impl Velvet {
         self.history.settle(finished);
     }
 
+    /// What its last frame traced from, the normal-roughness buffer at full
+    /// resolution (perceptual roughness in alpha), and its result.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn traced_from_and_result(&self) -> Option<[&wgpu::TextureView; 2]> {
+        let targets = self.targets.as_ref()?;
+        Some([&targets.normal_roughness, &targets.output])
+    }
+
     /// Empty groups for targets with `mipmaps` mips, at half resolution with
     /// `half`.
     fn groups(&self, mipmaps: u32, half: bool) -> Groups {
@@ -466,6 +477,7 @@ impl Velvet {
             (5, view(&t.normal_roughness)),
             (7, view(input.opaque_depth)),
             (8, view(input.receivers)),
+            (9, view(input.covered)),
             (6, view(&t.hiz_mips[0])),
         ];
         let (inputs_pipeline, inputs) = if t.half {

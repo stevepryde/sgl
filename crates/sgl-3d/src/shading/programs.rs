@@ -136,6 +136,7 @@ pub(crate) const BLENDED_FS_ENTRY: &str = "blended_fs";
 pub(crate) const BLENDED_MASKED_FS_ENTRY: &str = "blended_masked_fs";
 pub(crate) const RECEIVER_FS_ENTRY: &str = "receiver_fs";
 pub(crate) const TEMPORAL_COMPOSITION_FS_ENTRY: &str = "temporal_composition_fs";
+pub(crate) const PLANAR_COVERAGE_FS_ENTRY: &str = "planar_coverage_fs";
 /// The volume layers' fragments, each keeping one side
 /// (`view::pipelines::GeometryPass::VolumeEntry` and its siblings).
 pub(crate) const VOLUME_ENTRY_FS_ENTRY: &str = "volume_entry_fs";

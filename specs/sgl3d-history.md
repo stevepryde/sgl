@@ -247,11 +247,11 @@ Each view keeps its camera history (`View`, `view/history.rs`, `CameraHistory`):
 
 #### F-17 A reflected view keeps no screen-space history
 
-- **Rule.** A planar reflector's reflected view (the architecture's Frame, "Planar reflections") runs without antialiasing, screen-space reflections, ambient occlusion, screen-space indirect light, occlusion culling and motion blur, so it accumulates nothing in screen space and its picture is each frame's own: nothing of it is rejected or restored. It is not jittered. What it does keep is a view's: its camera history (F-1), from which its G-buffer writes motion nothing reads, its local-light shadow cache and, while the frame's fog runs, the fog's froxel history (V-2 to V-8), all of which restart with it. It restarts, as any view (F-1, F-2, F-12): with its consumer's `camera_cut`, which its frame input carries; when its picture's size changes, the reflector's bounds on screen having crossed a step of an eighth of the level's full size or the consumer having been resized or the level changed; and when its consumer shows the reflector again after a finished frame in which it did not, since the reflected view was dropped with everything it held. Its fog's medium begins at the reflector's plane (#887): a froxel wholly behind the plane (its box's farthest corner behind it, `fog_froxel_behind`) stores nothing and takes no history (V-6), and a froxel whose jittered sample lies behind it takes no medium at that sample but blends its history as any froxel does, so a froxel the plane crosses takes its share through the temporal blend, as at `Fog::start`. A froxel that crosses from wholly behind to in front, as the viewer or the reflector moves the plane through the reflected view's froxel grid, starts from that zero and fades its medium in over the blend (V-7), with no rejection; the slice filter spreads the medium across the plane's edge by up to three froxels of the slice, which at a shallow plane (water seen from low) smears where the medium begins by metres, as it does at `Fog::start`.
+- **Rule.** A planar reflector's reflected view (the architecture's Frame, "Planar reflections") runs without antialiasing, screen-space reflections, ambient occlusion, screen-space indirect light, occlusion culling and motion blur, so it accumulates nothing in screen space and its picture is each frame's own: nothing of it is rejected or restored. It is not jittered. What it does keep is a view's: its camera history (F-1), from which its G-buffer writes motion nothing reads, its local-light shadow cache and, while the frame's fog runs, the fog's froxel history (V-2 to V-8), all of which restart with it. It restarts, as any view (F-1, F-2, F-12): with its consumer's `camera_cut`, which its frame input carries; when its picture's size changes, the reflector's bounds on screen, with their guard band (D-128), having crossed a step of an eighth of the level's full size or the consumer having been resized or the level changed; and when its consumer shows the reflector again after a finished frame in which it did not, since the reflected view was dropped with everything it held. Its fog's medium begins at the reflector's plane (#887): a froxel wholly behind the plane (its box's farthest corner behind it, `fog_froxel_behind`) stores nothing and takes no history (V-6), and a froxel whose jittered sample lies behind it takes no medium at that sample but blends its history as any froxel does, so a froxel the plane crosses takes its share through the temporal blend, as at `Fog::start`. A froxel that crosses from wholly behind to in front, as the viewer or the reflector moves the plane through the reflected view's froxel grid, starts from that zero and fades its medium in over the blend (V-7), with no rejection; the slice filter spreads the medium across the plane's edge by up to three froxels of the slice, which at a shallow plane (water seen from low) smears where the medium begins by metres, as it does at `Fog::start`.
 - **Raised by.** Turning away from a mirror and back (a reflected view kept while its reflector is away renders nothing and restarts when it returns, F-12, whether it was kept or made again: kept, it releases its targets and shadow maps the first frame it is not shown, and its local-light shadow cache and fog history with them); walking toward or away from one (a crop step); crossing its plane; changing `Settings::planar_reflections`; a camera cut; and, with fog, any motion of the viewer or the reflector, which moves the plane through the reflected view's froxel grid (the edge froxels re-converge over the blend).
 - **Stays triggered while.** The mirror's size on screen keeps crossing steps (walking toward or away from it): each restart redraws the local-light shadow cache's static layers, a cost, and, with fog, begins the froxel history again, so the fog seen in the mirror is that frame's unfiltered froxels until it accumulates (V-2). Without fog nothing visible: the picture itself has no history to lose.
 - **Source.** SGL3D's own; three.js r187 `ReflectorNode` and Wicked Engine 2ff1d9e render their planar reflections without temporal accumulation. Code: `renderer/reflected.rs` (`settings`, `keep`), `renderer/frame.rs`, `view/reflected_camera.rs` (`crop`), `stages/fog.wgsl` (`inject`, `integrate`), `shading/fog.wgsl` (`fog_in_medium`, `fog_froxel_behind`, `fog_medium_begins`).
-- **Guard.** `a_reflection_is_fogged_once_along_its_path`, `a_fog_volume_behind_the_mirror_does_not_fog_its_reflection`, `a_reflection_takes_the_air_once_along_its_path` (`tests/sgl-3d/tests/scenario_planar_reflections.rs`) and `a_froxel_is_behind_the_plane_exactly_where_all_its_corners_are` (`shading/fog_plane_tests.rs`) for the fog; the fade of froxels the plane uncovers is V-7's, under its guard. `a_reflected_view_restarts_when_its_reflector_returns`, `a_view_holds_a_reflected_view_only_while_it_shows_the_reflector`, `a_reflector_that_returns_within_the_idle_period_makes_nothing`, `a_reflector_away_past_the_idle_period_is_released` (`renderer/planar_reflection_tests.rs`); `a_reflector_out_of_view_has_no_reflected_view`, `the_eye_crosses_the_plane`, `the_picture_follows_the_level_and_a_resize` (`tests/sgl-3d/tests/scenario_planar_reflections.rs`); `a_crop_holds_what_is_needed_in_eighths` (`view/reflected_camera.rs`).
+- **Guard.** `a_reflection_is_fogged_once_along_its_path`, `a_fog_volume_behind_the_mirror_does_not_fog_its_reflection`, `a_reflection_takes_the_air_once_along_its_path` (`tests/sgl-3d/tests/scenario_planar_reflections.rs`) and `a_froxel_is_behind_the_plane_exactly_where_all_its_corners_are` (`shading/fog_plane_tests.rs`) for the fog; the fade of froxels the plane uncovers is V-7's, under its guard. `a_reflected_view_restarts_when_its_reflector_returns`, `a_view_holds_a_reflected_view_only_while_it_shows_the_reflector`, `a_reflector_that_returns_within_the_idle_period_makes_nothing`, `a_reflector_away_past_the_idle_period_is_released` (`renderer/planar_reflection_tests.rs`); `a_reflector_out_of_view_has_no_reflected_view`, `the_eye_crosses_the_plane`, `the_picture_follows_the_level_and_a_resize` (`tests/sgl-3d/tests/scenario_planar_reflections.rs`); `a_crop_holds_what_is_needed_in_eighths`, `a_crop_holds_a_guard_band_within_the_image_and_fades_its_outer_half` (`view/reflected_camera.rs`).
 - **Status.** Rule.
 
 ### Culling and targets
@@ -2201,9 +2201,15 @@ rejection repeats (R-16, R-29).
   so a pixel outside it holds no history. A pixel that re-enters reprojects bilinearly into those
   zero texels; if its depth test passes, the zero history is accepted, clamped up to
   mean − 2σ (R-15), and variance 1 starts the cleanup blur (R-16). Per pixel (2×2 footprint).
-  Radiance recovers with time constant 20 frames, variance in about 65.
+  Radiance recovers with time constant 20 frames, variance in about 65. A pixel where a planar
+  reflector the view shows is the surface is outside the mask whatever its roughness: SGL3D's
+  input conversion gives it roughness 1 (the planar coverage mask, D-128), its reflection being
+  the reflector's picture, which keeps no history (F-17).
 - **Raised by.** Roughness textures or animation near 0.2, receivers appearing or leaving,
-  sky silhouettes of moving objects.
+  sky silhouettes of moving objects; a planar reflector's surface under the threshold in the
+  frame its view stops showing the picture (the eye crosses its plane, the level turns `Off`,
+  the reflector is removed), which re-enters, and in the frame it shows it
+  again, which leaves.
 - **Stays triggered while.** Textured roughness straddling 0.2 under TAA or FSR jitter puts
   pixels in and out of the mask from frame to frame, each exit zeroing their history: in a
   jittered still view of a mirror floor whose roughness alternates 0.1 and 0.3 or varies
@@ -2213,6 +2219,9 @@ rejection repeats (R-16, R-29).
   history across its exit instead flickered as much or more (mean second difference 0.024 and
   0.028, 0.023 and 0.028, 0.051 and 0.104 on three roughness textures, zeroed and kept): the
   flicker that remains is the jittered roughness crossing the fade, which TAA resolves.
+  A reflector's surface re-enters once, when its picture stops showing, not from frame to
+  frame: the mask is drawn from the frame's own geometry at the surface depth, so jitter moves
+  its edge with the surface's own.
 - **Source.** Threshold faithful to DiligentFX and AMD SSSR; the per-frame clear is SGL3D's
   (DFX-51) in place of upstream's stale history, equivalent to AMD's environment history for
   pixels without a ray (premultiplied radiance 0 is the environment in composition); eligibility
@@ -2220,10 +2229,12 @@ rejection repeats (R-16, R-29).
   Godot, which keep no reflection history, fade at the cutoff as SGL3D does. Code:
   `sgl-post-fx/shaders/wgsl/PostProcess/ScreenSpaceReflection/private/SSR_ComputeStencilMaskAndExtractRoughness.wgsl`,
   `sgl-post-fx/src/screen_space_reflection.rs` (`compute_temporal_accumulation`),
-  `sgl-3d/src/shading/specular_lobes.wgsl` (`specular_trace_fade`).
+  `sgl-3d/src/shading/specular_lobes.wgsl` (`specular_trace_fade`),
+  `sgl-3d/src/view/post_fx_inputs.wgsl` and `sgl-3d/src/shading/planar_coverage.wgsl` (a reflector's surface).
 - **Guard.** `pixels_returning_to_the_mask_keep_no_old_radiance`
   (`sgl-post-fx/src/ssr_temporal_neighborhood_tests.rs`); `texels_outside_the_mask_do_not_change_their_neighbours`;
-  `reflections_are_continuous_across_the_roughness_cutoff` (`tests/sgl-3d/tests/screen_space_reflections.rs`, the fade).
+  `reflections_are_continuous_across_the_roughness_cutoff` (`tests/sgl-3d/tests/screen_space_reflections.rs`, the fade);
+  `a_screen_space_method_leaves_a_reflectors_surface_untraced` (`sgl-3d/src/renderer/planar_reflection_tests.rs`).
 - **Status.** Rule.
 
 #### R-7 Denoiser tiles without a confident hit
@@ -2586,8 +2597,13 @@ rejection repeats (R-16, R-29).
   `ROUGHNESS_CUTOFF` (0.7), Velvet's temporal pass writes this frame's value (0) to its
   history. A pixel that becomes traceable reprojects into that zero; depth is stored for every
   pixel, so the depth test can pass and the zero is accepted, clamped up to mean − 2σ. Per pixel;
-  time constant 20 frames.
-- **Raised by.** Roughness textures or animation near 0.7; sky silhouettes.
+  time constant 20 frames. A pixel where a planar reflector the view shows is the surface is
+  untraced whatever its roughness: Velvet's input conversion gives it roughness 1 (the planar
+  coverage mask, D-128), and the planar method writes its picture over Velvet's resolved
+  result, which is not the history.
+- **Raised by.** Roughness textures or animation near 0.7; sky silhouettes; a planar
+  reflector's surface under the cutoff in the frame its view stops showing the picture, which
+  becomes traceable, and in the frame it shows it again (R-6 lists the causes).
 - **Stays triggered while.** Textured roughness straddling 0.7 under jitter alternates pixels
   between pass-through and accumulation. Composition fades Velvet out over 0.6–0.7 (Godot's
   forward-pass fade), so they show little of it; measured through SGL3D's composite under TAA
@@ -2597,12 +2613,16 @@ rejection repeats (R-16, R-29).
 - **Source.** Wicked's pass-through where no reflection is needed; the fade is Godot's
   (`scene_forward_clustered.glsl`). Code: `godot_reflections_temporal.wgsl`,
   `godot_reflections_cutoff.wgsl`, `godot_reflections_trace.wgsl`,
-  `sgl-3d/src/shading/specular_lobes.wgsl` (`specular_trace_fade`).
+  `sgl-3d/src/shading/specular_lobes.wgsl` (`specular_trace_fade`),
+  `godot_reflections_inputs.wgsl` and `sgl-3d/src/shading/planar_coverage.wgsl` (a reflector's
+  surface).
 - **Guard.** `pixels_returning_to_the_traced_set_keep_no_old_radiance`
   (`sgl-3d/src/stages/reflections/velvet/history_tests.rs`: two runs that differ only in the
   history before half the plane leaves the traced set for a frame give equal output where it
   returns; with the old history kept, all 480 checked pixels differed);
-  `reflections_are_continuous_across_the_roughness_cutoff` (the fade).
+  `reflections_are_continuous_across_the_roughness_cutoff` (the fade);
+  `a_screen_space_method_leaves_a_reflectors_surface_untraced`
+  (`sgl-3d/src/renderer/planar_reflection_tests.rs`).
 - **Status.** Rule.
 
 #### R-26 Velvet hit validity

@@ -199,7 +199,8 @@ impl PipelineKey {
         // every pass that samples every map but those whose outputs take
         // neither occlusion nor F0 (the receivers' traced lobe, which takes
         // only the G-buffer's lit bit of them, the temporal composition's
-        // coverage and the anisotropy target), unless a game's shader, which
+        // and the planar reflectors' coverage and the anisotropy target),
+        // unless a game's shader, which
         // may read them for coverage, runs there; never the volume layers,
         // which evaluate no material. Where they are not read, their
         // bindings are no binding the pass samples, so they key none of its
@@ -211,6 +212,7 @@ impl PipelineKey {
                     pass,
                     GeometryPass::Receivers
                         | GeometryPass::TemporalComposition { .. }
+                        | GeometryPass::PlanarCoverage
                         | GeometryPass::GBufferAnisotropy
                 ));
         let sampled = if reads_occlusion_specular {
@@ -294,8 +296,8 @@ impl PipelineKey {
     /// material_raster.wgsl), for the pulled passes deformed vertices, and
     /// for the camera and probe passes the layers and the lit constants and
     /// whether they write motion (`motion_vertices`, material_shader.wgsl:
-    /// not the blended draws, the temporal composition mask or the volume
-    /// layers), and for the
+    /// not the blended draws, the temporal composition mask, the planar
+    /// coverage mask or the volume layers), and for the
     /// blended passes whether transmission is compiled in.
     pub(super) fn constants(self) -> Vec<(&'static str, f64)> {
         // The temporal composition's footprint marks cut-out texels too.
@@ -315,7 +317,9 @@ impl PipelineKey {
             constants.extend(self.lit.constants());
             let motion = !matches!(
                 self.pass,
-                GeometryPass::Blended { .. } | GeometryPass::TemporalComposition { .. }
+                GeometryPass::Blended { .. }
+                    | GeometryPass::TemporalComposition { .. }
+                    | GeometryPass::PlanarCoverage
             ) && !self.pass.volume();
             constants.push(("motion_vertices", f64::from(u8::from(motion))));
         }

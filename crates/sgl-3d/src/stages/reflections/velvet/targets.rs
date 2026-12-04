@@ -37,7 +37,8 @@ pub(super) struct Targets {
     pub(super) filter_params: Vec<wgpu::Buffer>,
     /// `RB_MIP_LEVEL`.
     pub(super) mip_level: wgpu::TextureView,
-    /// The resolved reflections at full resolution (`RB_FINAL`).
+    /// The resolved reflections at full resolution (`RB_FINAL`), which the
+    /// resolve writes whole every frame.
     pub(super) output: wgpu::TextureView,
     /// This frame's traced hits, before temporal accumulation.
     pub(super) traced: wgpu::TextureView,
@@ -84,6 +85,24 @@ impl Targets {
             })
         };
         let view = |texture: wgpu::Texture| texture.create_view(&Default::default());
+        // The planar method writes its pictures into the resolved
+        // reflections, in place (`stages::reflections::planar`).
+        let resolved = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Godot SSR resolved"),
+            size: wgpu::Extent3d {
+                width: full[0],
+                height: full[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: crate::shading::gbuffer::COLOR,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
         let normal_roughness_format = wgpu::TextureFormat::Rgba16Float;
         let hiz = texture(
             "Godot SSR hi-z",
@@ -150,12 +169,7 @@ impl Targets {
                 wgpu::TextureFormat::R32Float,
                 1,
             )),
-            output: view(texture(
-                "Godot SSR resolved",
-                full,
-                crate::shading::gbuffer::COLOR,
-                1,
-            )),
+            output: view(resolved),
             traced: view(texture(
                 "Godot SSR traced",
                 size,

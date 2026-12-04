@@ -410,3 +410,13 @@ struct BlendedMasked {
  material_alpha_discard(raster_material(i,object_front_face(i,raster_front)).base_color.a);
  return 1.;
 }
+// The planar coverage mask over an opaque or masked surface whose material
+// names a planar reflector the view shows (shading/planar_coverage.rs;
+// view::pipelines::GeometryPass::PlanarCoverage), drawn at the surface
+// depth: 1, which the target's blend scales to the reflector's place among
+// those the view shows. A masked material's cut-out texels are not its
+// surface.
+@fragment fn planar_coverage_fs(i:Fragment,@builtin(front_facing) raster_front:bool)->@location(0) f32 {
+ material_alpha_discard(raster_material(i,object_front_face(i,raster_front)).base_color.a);
+ return 1.;
+}

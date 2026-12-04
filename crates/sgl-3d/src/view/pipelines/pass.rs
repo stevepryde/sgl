@@ -66,6 +66,13 @@ pub(crate) enum GeometryPass {
     TemporalComposition {
         footprint: bool,
     },
+    /// The planar coverage mask (`shading::planar_coverage`): 1 over the
+    /// surfaces of the opaque and masked materials that name a planar
+    /// reflector the view shows, at the surface depth, tested equal, so
+    /// where the reflector's is the surface; a masked material's cut-out
+    /// texels discarded. Its one target scales that by the draw's blend
+    /// constant, the reflector's place among those the view shows.
+    PlanarCoverage,
     /// The volume layers (`stages::transparent::volumes`): the depth of the
     /// nearest faces of the blended materials whose shader reads its volume
     /// path, over the far value, tested strictly nearer and written, with
@@ -184,7 +191,8 @@ pub(crate) fn depth(pass: GeometryPass) -> (bool, wgpu::CompareFunction) {
         GeometryPass::GBuffer | GeometryPass::Fused { .. } => (true, GreaterEqual),
         GeometryPass::GBufferAnisotropy
         | GeometryPass::Lighting { .. }
-        | GeometryPass::TemporalComposition { footprint: false } => (false, Equal),
+        | GeometryPass::TemporalComposition { footprint: false }
+        | GeometryPass::PlanarCoverage => (false, Equal),
         GeometryPass::Blended { .. } | GeometryPass::TemporalComposition { footprint: true } => {
             (false, GreaterEqual)
         }
@@ -229,7 +237,11 @@ pub(super) fn targets(pass: GeometryPass, anisotropy_inline: bool) -> Vec<wgpu::
         DirectionalShadow | PairedShadow | CaptureShadow | LocalShadow => Vec::new(),
         Blended { .. } => vec![gbuffer::COLOR],
         Receivers => vec![gbuffer::RECEIVER, gbuffer::MOTION],
-        TemporalComposition { .. } | VolumeEntry | VolumeExit | VolumeSecondExit => Vec::new(),
+        TemporalComposition { .. }
+        | PlanarCoverage
+        | VolumeEntry
+        | VolumeExit
+        | VolumeSecondExit => Vec::new(),
     }
 }
 

@@ -436,9 +436,11 @@ fn the_eye_crosses_the_plane() {
 /// each level at the suite's size and then at another aspect. The oracle is
 /// analytic: the object's image holds its colour at every size and level,
 /// and the picture holds the mirror's bounds on screen at the level's
-/// scale (the level's texels per render pixel, a side) and no more than a
-/// step beyond them: an eighth of the level's full side, plus the texels
-/// of padding and rounding (4).
+/// scale (the level's texels per render pixel, a side) with its guard
+/// band, a sixteenth of the level's full side on each side of them
+/// (D-128; the mirror stands clear of the image's edges), and no more
+/// than a step beyond that: an eighth of the level's full side, plus the
+/// texels of rounding (4).
 #[test]
 fn the_picture_follows_the_level_and_a_resize() {
     let Some(gpu) = gpu() else { return };
@@ -473,8 +475,9 @@ fn the_picture_follows_the_level_and_a_resize() {
             failures.check(
                 (0..2).all(|axis| {
                     let step = full[axis].div_ceil(8) as f32;
-                    picture[axis] as f32 >= span[axis]
-                        && picture[axis] as f32 <= span[axis] + step + 4.
+                    let band = 2. * full[axis] as f32 / 16.;
+                    picture[axis] as f32 >= span[axis] + band
+                        && picture[axis] as f32 <= span[axis] + band + step + 4.
                         && picture[axis] <= full[axis]
                 }),
                 || {

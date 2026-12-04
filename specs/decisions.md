@@ -3795,3 +3795,95 @@ Use the [current specs](README.md) for implementation and the
   bandwidth taken by the denoise.
   Rationale: AMD's RCAS as AMD ships it in the upscalers D-61 replaced, and
   the same image from fewer and smaller output-size passes.
+- **D-128** Decision, 2026-12-05 (#966): a view marks the planar
+  reflectors it shows in one coverage mask before its screen-space method
+  runs, that method traces nothing the mask covers, the pictures are
+  written over the method's own result, and a picture holds a guard band
+  whose outer half its lookup fades across. Amends D-77 (4), (9) and (12).
+  Four findings of the #966 audit of the planar method.
+  *Wasted traces.* The planar method ran after the screen-space method and
+  overwrote its result on every reflector pixel, so Crystal and Velvet
+  classified, traced, resolved and accumulated those pixels for nothing: a
+  mirror or water plane is the smoothest surface in view, so it was always
+  inside either method's cutoff. The mask is now drawn first, and each
+  method's input conversion hands it a covered pixel at roughness 1, which
+  is outside both cutoffs (Crystal's 0.2, Velvet's 0.7): no ray, no resolve
+  tap of its own and no history there (the register's R-6 and R-25, which
+  such a pixel now falls under while its reflector shows). Rejected: a
+  stencil or a variant of each method's pipelines, which adds programs to
+  two ports for what their own roughness test already does; marking after
+  the method, which is what was.
+  *One mask.* Coverage was drawn per reflector by the temporal
+  composition's pipeline, whose signature is two R8 targets (the reactive
+  mask and the composition mask), so the method held one R8 target it
+  never read, and cleared and redrew the mask for each reflector. The mask
+  is one R8 target that holds the reflector's place among those the view
+  shows, written in one pass by one pipeline whose fragments write 1 and
+  whose blend constant scales it to the place
+  (`GeometryPass::PlanarCoverage`, `shading::planar_coverage`). A place is
+  1 to 255, so a view shows at most 255 reflectors, the first in the
+  scene's order, where D-77 (12) capped nothing; each is a whole render of
+  the scene, so the count is past any a frame could draw. An R16 mask was
+  rejected for that reason.
+  *No copy.* The method held a full-size RGBA16F result, cleared it, copied
+  the screen-space method's result into it and drew the pictures over
+  that. Neither method's result is a history (Crystal's last pass, the
+  bilateral cleanup, clears and writes its output each frame and nothing
+  of Crystal reads it; Velvet's `output` is its resolve's, its history a
+  separate pair), so the pictures are drawn over it in place,
+  the reflector's bounds scissored, the mask selecting the pixels; the
+  planar method holds a result of its own only when no screen-space method
+  runs. Velvet's resolved target gains the render-attachment usage.
+  *Guard band and fade.* A surface whose normal leans from the plane's
+  reads the picture away from its own texel (D-77 (8)), and the picture was
+  cropped to the reflector's bounds with one texel of padding, so at the
+  reflector's edge the lookup left the picture and the sampler clamped it:
+  the edge texels smeared inward in streaks, at full confidence. The crop
+  now holds a guard band on each side of the bounds, within the mirrored
+  image: a sixteenth of the level's full side, half a crop step and at
+  least a texel, which is what a lean of about 0.03 rad reads of a distant
+  scene under a 60° field of view, and more of a near one. Past it there is
+  nothing to show, so the lookup's confidence falls from 1 to 0 by a
+  smoothstep across the band's outer half and the surface takes its
+  fallback (environment and probe specular, world-space rays where they
+  run) for the rest: Godot's screen-edge fade for its screen-space
+  reflections (`margin_blend`, a smoothstep over a margin of the screen;
+  4.7.2-stable `screen_space_reflection.glsl`, Velvet's trace here), over a
+  margin that is the picture's own. Unreal's planar reflection component
+  renders extra field of view for the same reason (`ExtraFOV`, documented
+  as for normal distortion that reads outside the reflection texture;
+  practice only). The band cannot reach past the mirrored image, which is
+  the viewer's frustum, so a reflector the screen's edge cuts has none
+  there: the confidence is taken as a share of the same measure at the
+  surface point's own texel, so a flat mirror at the screen's edge is not
+  dimmed along it and only a lookup that moves outward fades. Rejected: a
+  wider picture than the mirrored image, which is a second projection and a
+  larger target for every reflector; a mirrored or repeating sampler,
+  which shows a wrong reflection at full confidence; fading by the
+  distance from the reflector's edge on screen, which dims flat mirrors.
+  Costs, in the `planar_reflections` example at 1280×720: at `Half` the
+  wall mirror's picture is 240×180 texels where it was 160×135 and the
+  pond's 400×225 where it was 400×180 (D-77 (4)), and the mirror's
+  reflected view makes 6 draws where it made 3, its frustum being wider.
+  The viewer's planar targets are 1 byte a viewer pixel beside a
+  screen-space method (0.9 MB) and 9 without one, where they were 10
+  (9.2 MB; D-77 (9)). The frame's timed passes are 44 where they were 46,
+  and their GPU time, the median of 240 frames in each of two interleaved
+  runs of the old and the new build without a screen-space method: 4.47
+  and 4.52 ms to 3.91 and 3.19 at `Quarter`, 5.89 and 4.19 to 3.61 and
+  3.29 at `Half`, 4.20 and 3.49 to 3.48 and 3.50 at `Full`, with `Off` at
+  2.82 and 2.74 against 2.80 and 2.73 (Apple M5, shared machine,
+  provisional: the runs differ among themselves by as much as the change
+  at `Full`, so this shows the larger pictures cost no more than the
+  passes saved, not a gain). The screen-space methods' saving is their
+  trace over the reflectors' pixels; it was not timed, the example running
+  without one.
+  Accepted limits: the faded border and a lean past the band show the
+  fallback, not a screen-space reflection, since the method no longer
+  traces there (D-77 (7): a reflector looks the same with screen-space
+  reflections on or off); a flat reflector's picture is larger by its
+  band, which it does not read; a view's 256th reflector draws with its
+  fallback.
+  Rationale: no work for a result that is thrown away, one owner for the
+  mask's encoding, and a lookup that says how much of what it read is the
+  picture.

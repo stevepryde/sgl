@@ -321,7 +321,8 @@ pub(super) fn begin_view(
 /// output: shadows, volumetric fog, opaque (with the cull stage's late
 /// phase and pyramid while occlusion culling runs, and the ray-traced
 /// shadows between its G-buffer and lighting while they run), the
-/// transparent stage's receivers and volume layers, reflections with the
+/// transparent stage's receivers and volume layers, the planar coverage
+/// mask of the reflectors it shows, reflections with the
 /// transparent stage drawn into their input (while a screen-space method
 /// traces it) and onto their result, heat, exposure, antialiasing, the HDR
 /// effect, depth of field, motion blur, post, then the outline. A planar reflector's
@@ -463,6 +464,9 @@ pub(super) fn finish_view(
     transparent.encode_volumes(&mut ctx);
     transparent.order_mist(&ctx);
     transparent.order_sprites(&ctx);
+    // The surfaces of the planar reflectors the view shows, which the
+    // screen-space method's inputs leave untraced.
+    let covered = reflections.mark(&mut ctx, (pictures, keeps_pictures));
     // Every reflection producer initializes composite before reading it.
     if let Some(post_fx) = post_fx.as_mut() {
         let camera = ctx.views.reflection_camera;
@@ -471,7 +475,7 @@ pub(super) fn finish_view(
             queue,
             ctx.encoder,
             targets,
-            ctx.surface,
+            (ctx.surface, &covered),
             sizes.render,
             glam::Mat4::from_cols_array_2d(&camera.view),
             glam::Mat4::from_cols_array_2d(&camera.proj),
@@ -498,7 +502,7 @@ pub(super) fn finish_view(
         &mut ctx,
         post_fx.as_deref_mut(),
         ambient_occlusion,
-        (pictures, keeps_pictures),
+        (pictures, &covered),
     );
     transparent.encode(
         &mut ctx,

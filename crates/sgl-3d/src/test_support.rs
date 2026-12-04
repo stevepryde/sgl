@@ -45,6 +45,68 @@ pub(crate) fn read(
     }
     pixels
 }
+/// The texels of `source`, `size` texels of a float format that a pass may
+/// sample but nothing can copy from, as a compute pass loads them: linear
+/// f32, rows from the top.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    source: &wgpu::TextureView,
+    size: [u32; 2],
+) -> Vec<[f32; 4]> {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("view readback"),
+        source: wgpu::ShaderSource::Wgsl(
+            r#"
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> pixels: array<vec4<f32>>;
+@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id:vec3<u32>) {
+ let size=textureDimensions(source); if any(id.xy>=size) {return;}
+ pixels[id.y*size.x+id.x]=textureLoad(source,vec2<i32>(id.xy),0);
+}"#
+            .into(),
+        ),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(size[0] * size[1] * 16),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(source),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: buffer.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+    }
+    queue.submit([encoder.finish()]);
+    bytemuck::cast_slice(&read_words(device, queue, &buffer)).to_vec()
+}
+
 /// The words of `buffer`, which can be copied from.
 pub(crate) fn read_words(
     device: &wgpu::Device,

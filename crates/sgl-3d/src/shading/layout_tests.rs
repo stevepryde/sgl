@@ -40,8 +40,9 @@ pub(crate) use mirror;
 
 /// Every program the crate composes, by its root module's name.
 fn programs() -> Vec<(&'static str, String)> {
-    let roots: [&'static super::Module; 45] = [
+    let roots: [&'static super::Module; 46] = [
         &crate::shading::PACKED_VERTEX,
+        &crate::stages::reflections::planar::PLANAR,
         &crate::stages::opaque::backdrop::BACKDROP,
         &crate::stages::sky::TRANSMITTANCE,
         &crate::stages::sky::MULTISCATTERING,
@@ -276,6 +277,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         view::BLENDED_MASKED_FS_ENTRY,
         view::RECEIVER_FS_ENTRY,
         view::TEMPORAL_COMPOSITION_FS_ENTRY,
+        view::PLANAR_COVERAGE_FS_ENTRY,
         view::VOLUME_ENTRY_FS_ENTRY,
         view::VOLUME_EXIT_FS_ENTRY,
         view::VOLUME_SECOND_EXIT_FS_ENTRY,
@@ -431,6 +433,13 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 FULLSCREEN_VS_ENTRY,
                 post_fx::FS_MAIN_ENTRY,
                 post_fx::FS_TEMPORAL_ENTRY,
+            ],
+        ),
+        (
+            crate::stages::reflections::planar::PLANAR.name,
+            vec![
+                FULLSCREEN_VS_ENTRY,
+                crate::stages::reflections::planar::PICTURE_ENTRY,
             ],
         ),
         (
@@ -1032,6 +1041,7 @@ fn rust_mirrors_match_wgsl_layouts() {
     .chain(crate::stages::reflections::world::mirrors())
     .chain(crate::stages::reflections::world::classify::mirrors())
     .chain(crate::stages::reflections::velvet::mirrors())
+    .chain(crate::stages::reflections::planar::mirrors())
     .chain(crate::stages::opaque::ambient_occlusion::mirrors())
     .chain(crate::stages::opaque::screen_indirect::mirrors())
     .chain(crate::stages::exposure::mirrors())

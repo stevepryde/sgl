@@ -5,12 +5,14 @@
 //! temporal composition mask holds over a reflector's surface (M-16).
 use super::{Renderer, View, ViewFrame, ViewOutput};
 use crate::asset::Asset;
-use crate::settings::{Antialiasing, Bloom, PlanarReflections, Settings};
+use crate::settings::{
+    Antialiasing, Bloom, PlanarReflections, ReflectionMethod, ScreenSpaceReflections, Settings,
+};
 use crate::{
     Camera, FrameInput, InstanceState, Mobility, PlanarReflector, Scene, SurfaceMaterial,
     test_support,
 };
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 
 const SIZE: [u32; 2] = [64, 64];
 
@@ -38,19 +40,19 @@ fn input(back: bool) -> FrameInput {
     })
 }
 
-/// A metal square 0.8 m wide, 3 m before the origin, facing it: 15.6
-/// texels about the centre of a 64-texel view from the origin.
-fn mirror() -> Asset {
+/// A quad of the corners `(position, normal)`, anticlockwise from its
+/// front, drawn with `material`.
+fn quad(corners: [(Vec3, Vec3); 4], material: crate::asset::Material) -> Asset {
     let mut asset = test_support::cube();
     asset.meshes[0] = crate::asset::CpuMesh {
-        vertices: [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)]
-            .map(|(x, y): (f32, f32)| crate::asset::Vertex {
+        vertices: corners
+            .map(|(position, normal)| crate::asset::Vertex {
                 uv1: [0.0; 2],
                 tangent: [1., 0., 0., 1.],
                 lightmap_bounds: [0., 0., 1., 1.],
                 lightmap_uv: [0.; 2],
-                position: [x * 0.4, y * 0.4, -3.],
-                normal: [0., 0., 1.],
+                position: position.to_array(),
+                normal: normal.to_array(),
                 uv: [0.; 2],
                 color: [1.; 4],
             })
@@ -59,10 +61,33 @@ fn mirror() -> Asset {
         material: 0,
         deformation: Default::default(),
     };
-    asset.materials[0].base = [1.; 4];
-    asset.materials[0].metallic = 1.;
-    asset.materials[0].roughness = 0.;
+    asset.materials[0] = material;
     asset
+}
+
+/// A smooth white metal: a mirror's material.
+fn metal() -> crate::asset::Material {
+    crate::asset::Material {
+        base: [1.; 4],
+        metallic: 1.,
+        roughness: 0.,
+        ..test_support::cube().materials.remove(0)
+    }
+}
+
+/// A metal square 0.8 m wide, 3 m before the origin, facing it: 15.6
+/// texels about the centre of a 64-texel view from the origin.
+fn mirror() -> Asset {
+    let corner = |x: f32, y: f32| (Vec3::new(x * 0.4, y * 0.4, -3.), Vec3::Z);
+    quad(
+        [
+            corner(-1., -1.),
+            corner(1., -1.),
+            corner(1., 1.),
+            corner(-1., 1.),
+        ],
+        metal(),
+    )
 }
 
 /// A main view at the origin before a mirror; `reflects` names the
@@ -74,8 +99,8 @@ struct Stage {
     renderer: Renderer,
     main: View,
     output: wgpu::TextureView,
-    /// The antialiasing the main view takes.
-    antialiasing: Antialiasing,
+    /// The main view's settings, but for its planar reflections' level.
+    settings: Settings,
     /// The reflector, where the mirror's material names it.
     reflector: Option<crate::PlanarReflectorId>,
     /// The mirror's material.
@@ -99,25 +124,49 @@ impl Stage {
     }
 
     fn on(
-        (device, queue, instance): (wgpu::Device, wgpu::Queue, Option<wgpu::Instance>),
+        gpu: (wgpu::Device, wgpu::Queue, Option<wgpu::Instance>),
         reflects: bool,
         antialiasing: Antialiasing,
     ) -> Option<Stage> {
+        let settings = Settings {
+            antialiasing,
+            ..settings()
+        };
+        Stage::of(gpu, vec![(mirror(), reflects)], SIZE, settings)
+    }
+
+    /// A main view of `size` at the origin with `settings`, before
+    /// `parts`: each an asset, placed as it is, and whether its material
+    /// names the reflector, a plane 3 m before the origin that faces it.
+    /// The first part is the mirror.
+    fn of(
+        (device, queue, instance): (wgpu::Device, wgpu::Queue, Option<wgpu::Instance>),
+        parts: Vec<(Asset, bool)>,
+        size: [u32; 2],
+        settings: Settings,
+    ) -> Option<Stage> {
         let mut scene = Scene::new(&device, &queue);
-        let ids = scene.add_asset(&device, &queue, mirror()).unwrap();
-        scene
-            .add_instance(
-                &device,
-                &queue,
-                InstanceState::new(ids.model),
-                Mobility::Static,
-            )
-            .unwrap();
         let mut named = None;
-        if reflects {
-            let reflector = scene
-                .add_planar_reflector(PlanarReflector::new(Vec3::new(0., 0., -3.), Vec3::Z))
+        let mut material = None;
+        for (asset, reflects) in parts {
+            let ids = scene.add_asset(&device, &queue, asset).unwrap();
+            scene
+                .add_instance(
+                    &device,
+                    &queue,
+                    InstanceState::new(ids.model),
+                    Mobility::Static,
+                )
                 .unwrap();
+            material.get_or_insert(ids.materials[0]);
+            if !reflects {
+                continue;
+            }
+            let reflector = *named.get_or_insert_with(|| {
+                scene
+                    .add_planar_reflector(PlanarReflector::new(Vec3::new(0., 0., -3.), Vec3::Z))
+                    .unwrap()
+            });
             let values = scene.material(ids.materials[0]).unwrap();
             scene
                 .set_material(
@@ -129,29 +178,24 @@ impl Stage {
                     },
                 )
                 .unwrap();
-            named = Some(reflector);
         }
         let renderer = Renderer::new(&device);
         let format = crate::shading::gbuffer::COLOR;
-        let settings = Settings {
-            antialiasing,
-            ..settings()
-        };
-        let main = View::new(&renderer, &device, &queue, format, SIZE, 1., &settings).unwrap();
-        if main.antialiasing_in_effect(&settings) != antialiasing {
-            eprintln!("skipping: {antialiasing:?} does not run here");
+        let main = View::new(&renderer, &device, &queue, format, size, 1., &settings).unwrap();
+        if main.antialiasing_in_effect(&settings) != settings.antialiasing {
+            eprintln!("skipping: {:?} does not run here", settings.antialiasing);
             return None;
         }
         Some(Stage {
-            output: crate::view::targets::target(&device, "planar reflection frame", SIZE, format),
+            output: crate::view::targets::target(&device, "planar reflection frame", size, format),
             main,
             renderer,
             scene,
             device,
             queue,
-            antialiasing,
+            settings,
             reflector: named,
-            material: ids.materials[0],
+            material: material.expect("a stage has a part"),
             instance,
         })
     }
@@ -197,8 +241,7 @@ impl Stage {
     fn frame_seen(&mut self, input: &FrameInput, level: PlanarReflections) {
         let settings = Settings {
             planar_reflections: level,
-            antialiasing: self.antialiasing,
-            ..settings()
+            ..self.settings
         };
         self.main
             .resize(&self.device, self.main.sizes.output, 1., &settings);
@@ -227,6 +270,40 @@ impl Stage {
         let masks = self.main.targets.temporal_masks().unwrap();
         let texels = test_support::read(&self.device, &self.queue, masks[1].texture(), 1);
         f32::from(texels[(row * SIZE[0] + column) as usize]) / 255.
+    }
+
+    /// The texels of `view`, a target of the main view's render size, rows
+    /// from the top.
+    fn texels(&self, view: &wgpu::TextureView) -> Vec<[f32; 4]> {
+        test_support::read_view(&self.device, &self.queue, view, self.main.sizes.render)
+    }
+
+    /// The main view's composite.
+    fn composite(&self) -> Vec<[f32; 4]> {
+        self.texels(&self.main.targets.composite)
+    }
+
+    /// The planar method's result, premultiplied radiance and confidence,
+    /// in a frame without a screen-space method.
+    fn planar_result(&self) -> Vec<[f32; 4]> {
+        self.texels(self.main.reflections.planar_result().unwrap())
+    }
+
+    /// What the frame's screen-space method traced from, as its traced
+    /// lobe's perceptual roughness per texel, and its result.
+    fn method(&self) -> (Vec<f32>, Vec<[f32; 4]>) {
+        let (roughness, [from, result]) = match self.settings.reflection_method {
+            ReflectionMethod::Crystal => {
+                let post_fx = self.main.post_fx.as_ref().unwrap();
+                (0, post_fx.traced_from_and_result().unwrap())
+            }
+            ReflectionMethod::Velvet => {
+                let velvet = self.main.reflections.velvet().unwrap();
+                (3, velvet.traced_from_and_result().unwrap())
+            }
+        };
+        let from = self.texels(from).iter().map(|t| t[roughness]).collect();
+        (from, self.texels(result))
     }
 
     /// What the main view holds for a planar reflection: its reflected
@@ -652,4 +729,364 @@ fn a_map_on_the_second_set_through_a_transform_holds_in_a_mirror() {
         "the kept half in the mirror: {kept}, {kept_green}"
     );
     assert!(cut < 0.1, "the cut-out half in the mirror: {cut}");
+}
+
+/// tan of half the stages' vertical field of view, 1 rad, at aspect 1.
+fn half_field() -> f32 {
+    0.5f32.tan()
+}
+
+/// An unlit, double-sided square of `colour`, `half` metres from its centre
+/// `at` to each side, in a plane of constant z.
+fn card(at: Vec3, half: f32, colour: [f32; 3]) -> Asset {
+    let corner = |x: f32, y: f32| (at + Vec3::new(x * half, y * half, 0.), Vec3::NEG_Z);
+    let [r, g, b] = colour;
+    quad(
+        [
+            corner(-1., -1.),
+            corner(1., -1.),
+            corner(1., 1.),
+            corner(-1., 1.),
+        ],
+        crate::asset::Material {
+            base: [r, g, b, 1.],
+            unlit: true,
+            double_sided: true,
+            ..test_support::cube().materials.remove(0)
+        },
+    )
+}
+
+/// The mirror law, and D-77's lookup, for a point `at` of a reflector in
+/// the stages' plane (z = -3, facing +Z) whose shading normal is `normal`,
+/// seen from the origin, before a wall at z = `wall` behind the viewer:
+/// where the reflected ray meets the wall, and where in the viewer's image,
+/// seen through the plane (NDC, the mirror image unflipped), the picture is
+/// read: the reflected ray followed as far as the mirror direction reaches
+/// the wall (D-77 (8)), mirrored in the plane and projected.
+fn reflected(at: Vec3, normal: Vec3, wall: f32) -> (Vec3, Vec2) {
+    let incoming = at.normalize();
+    let ray = incoming - 2. * incoming.dot(normal) * normal;
+    let hit = at + ray * ((wall - at.z) / ray.z);
+    let mirror_ray = incoming * Vec3::new(1., 1., -1.);
+    let reach = (wall - at.z) / mirror_ray.z;
+    let read = at + ray * reach;
+    // Mirrored in z = -3, then seen from the origin looking down -Z.
+    let image = Vec3::new(read.x, read.y, -6. - read.z);
+    (hit, image.truncate() / -image.z / half_field())
+}
+
+// #966, D-128: the border fade. Plausible defects: a lookup that a
+// surface's own normal sends out of its reflector's picture reads the
+// picture's border texel at full confidence, so the border is smeared over
+// the reflector; the confidence is cut to 0 at the picture's edge in one
+// step; a reflector that runs off the screen, whose picture has no guard
+// band there, loses its picture near the edge where its normal does not
+// lean. The fixture: a 256-pixel view before a mirror that runs off the
+// right of the screen (x from 0.3 m to 1.9 m, 3 m ahead, where the screen
+// ends at 1.64 m), whose shading normal leans toward +X from 0 at its left
+// edge to 0.09 rad at its right; a bright wall 50 m behind the viewer, so
+// the picture is bright wherever it is read, where the reflector's
+// fallback, the dark environment, is not. The oracle is the mirror law
+// (`reflected`), computed here per pixel of the middle row: where the
+// picture is read a quarter of the image inside its edge, the method's
+// result is the picture at confidence 1; where it is read beyond the
+// image's edge, which no picture reaches past, confidence is 0 and the
+// composite is the one the same frame gives with planar reflections off;
+// between them confidence falls monotonically, through at least three
+// pixels strictly between, by under 0.45 a pixel. Before #966 every pixel
+// held confidence 1 and the wall's radiance.
+#[test]
+fn a_lookup_that_leaves_the_picture_fades_to_the_fallback() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    const SIDE: u32 = 256;
+    let (left, right, lean, wall) = (0.3, 1.9, 0.09f32, 50.);
+    let leaning = Vec3::new(lean.sin(), 0., lean.cos());
+    let mirror = quad(
+        [
+            (Vec3::new(left, -0.5, -3.), Vec3::Z),
+            (Vec3::new(right, -0.5, -3.), leaning),
+            (Vec3::new(right, 0.5, -3.), leaning),
+            (Vec3::new(left, 0.5, -3.), Vec3::Z),
+        ],
+        metal(),
+    );
+    let bright = card(Vec3::new(0., 0., wall), 400., [1.; 3]);
+    let Some(mut stage) = Stage::of(
+        (device, queue, None),
+        vec![(mirror, true), (bright, false)],
+        [SIDE; 2],
+        Settings {
+            antialiasing: Antialiasing::Off,
+            ..settings()
+        },
+    ) else {
+        return;
+    };
+    stage.frame(false, PlanarReflections::Full);
+    let (result, shown) = (stage.planar_result(), stage.composite());
+    stage.frame(false, PlanarReflections::Off);
+    let fallback = stage.composite();
+    let row = SIDE / 2;
+    let (mut whole, mut gone, mut between) = (0, 0, 0);
+    let mut last = 1f32;
+    for column in 0..SIDE {
+        // The pixel's centre on the mirror's plane.
+        let ndc = |texel: u32| (texel as f32 + 0.5) / SIDE as f32 * 2. - 1.;
+        let at = Vec3::new(
+            ndc(column) * half_field() * 3.,
+            -ndc(row) * half_field() * 3.,
+            -3.,
+        );
+        // Within the mirror, a pixel clear of its left edge.
+        if at.x < left + 0.03 {
+            continue;
+        }
+        let share = (at.x - left) / (right - left);
+        let normal = Vec3::Z.lerp(leaning, share).normalize();
+        let (_, read) = reflected(at, normal, wall);
+        let index = (row * SIDE + column) as usize;
+        let confidence = result[index][3];
+        let differs = (shown[index][0] - fallback[index][0]).abs();
+        if read.x < 0.75 {
+            whole += 1;
+            assert!(
+                confidence > 0.998 && result[index][0] > 0.5 && differs > 0.5,
+                "column {column}, read at {read}: {:?}, {differs} from the fallback",
+                result[index]
+            );
+        } else if read.x > 1.03 {
+            gone += 1;
+            assert!(
+                confidence < 0.002 && differs < 0.02,
+                "column {column}, read at {read}: {:?}, {differs} from the fallback",
+                result[index]
+            );
+        }
+        between += u32::from(confidence > 0.02 && confidence < 0.98);
+        assert!(
+            confidence <= last + 1e-3 && last - confidence < 0.45,
+            "column {column}: confidence {confidence} after {last}"
+        );
+        last = confidence;
+    }
+    assert!(
+        whole > 20 && gone > 20 && between >= 3,
+        "{whole} pixels read inside, {gone} beyond the image, {between} between"
+    );
+}
+
+// #966, D-128: the guard band. Plausible defects: a picture cropped to its
+// reflector's bounds, so what a leaning surface reads beside them is not in
+// it; a guard band that fades from its first texel, so what it holds shows
+// dimmed. The fixture: a 256-pixel view before a mirror 0.8 m wide whose
+// shading normal leans 0.02 rad toward +X, or not at all; a green wall
+// 20 m behind the viewer with a red marker 0.3 m wide on it where the
+// mirror law (`reflected`) sends the ray from a point of the mirror 5 cm
+// inside its right edge. The marker's image through the plane lies beside
+// the mirror's bounds, within the inner half of the guard band (a
+// thirty-second of the image: 8 texels), which the fixture asserts. The
+// oracle: the leaning mirror shows the marker at that point, red, at
+// confidence 1; the flat mirror shows the wall there, green. Before #966
+// the picture ended a texel beside the bounds and the point read its
+// border texel, the wall.
+#[test]
+fn a_leaning_reflector_reads_the_guard_band_beside_its_bounds() {
+    const SIDE: u32 = 256;
+    let (wall, half_width) = (20., 0.4);
+    let at = Vec3::new(half_width - 0.05, 0., -3.);
+    for (lean, marker_shows) in [(0.02f32, true), (0., false)] {
+        let Some((device, queue)) = test_support::device() else {
+            return;
+        };
+        let leaning = Vec3::new(0.02f32.sin(), 0., 0.02f32.cos());
+        let (hit, read) = reflected(at, leaning, wall);
+        // In texels of the image beyond the mirror's right bound.
+        let beside = (read.x - half_width / 3. / half_field()) * SIDE as f32 / 2.;
+        assert!(
+            (2.5..5.5).contains(&beside),
+            "the fixture reads the guard band's inner half: {beside} texels beside the bounds"
+        );
+        let normal = Vec3::new(lean.sin(), 0., lean.cos());
+        let corner = |x: f32, y: f32| (Vec3::new(x * half_width, y * half_width, -3.), normal);
+        let mirror = quad(
+            [
+                corner(-1., -1.),
+                corner(1., -1.),
+                corner(1., 1.),
+                corner(-1., 1.),
+            ],
+            metal(),
+        );
+        let green = card(Vec3::new(0., 0., wall), 200., [0., 1., 0.]);
+        let marker = card(hit - Vec3::Z * 0.01, 0.15, [1., 0., 0.]);
+        let Some(mut stage) = Stage::of(
+            (device, queue, None),
+            vec![(mirror, true), (green, false), (marker, false)],
+            [SIDE; 2],
+            Settings {
+                antialiasing: Antialiasing::Off,
+                ..settings()
+            },
+        ) else {
+            return;
+        };
+        stage.frame(false, PlanarReflections::Full);
+        let column = ((at.x / 3. / half_field() * 0.5 + 0.5) * SIDE as f32) as u32;
+        let index = (SIDE / 2 * SIDE + column) as usize;
+        let [red, green, _, confidence] = stage.planar_result()[index];
+        assert!(
+            confidence > 0.998,
+            "leaning {lean}: confidence {confidence}"
+        );
+        assert_eq!(
+            red > 0.5 && green < 0.2,
+            marker_shows,
+            "leaning {lean}: the mirror reads ({red}, {green}) at column {column}"
+        );
+        assert_eq!(
+            green > 0.5 && red < 0.2,
+            !marker_shows,
+            "leaning {lean}: the mirror reads ({red}, {green}) at column {column}"
+        );
+    }
+}
+
+// #966. Plausible defect: the planar method holding a result of its own
+// beside a screen-space method's, with a pass that copies one into the
+// other. The fixture: a view without antialiasing before a mirror, with
+// and without each screen-space method, showing the mirror's picture and
+// with planar reflections off. The oracle is wgpu's own count of the
+// device's textures, once it has freed what earlier frames let go of: what
+// showing the picture adds to the view (the reflected view, the same
+// whatever the viewer's method, and the planar method's targets) is one
+// texture more without a method, the planar method's own result, than
+// beside one, whose result takes the pictures in place. Before #966 the
+// planar method held the same three targets in both.
+#[test]
+fn the_planar_method_holds_a_result_only_without_a_screen_space_method() {
+    use PlanarReflections::{Half, Off as Hidden};
+    use ScreenSpaceReflections::{Full, Off};
+    for method in [ReflectionMethod::Crystal, ReflectionMethod::Velvet] {
+        let Some((instance, device, queue)) = test_support::counted_device() else {
+            return;
+        };
+        let Some(mut stage) = Stage::of(
+            (device, queue, Some(instance)),
+            vec![(mirror(), true)],
+            SIZE,
+            Settings {
+                antialiasing: Antialiasing::Off,
+                reflection_method: method,
+                ..settings()
+            },
+        ) else {
+            return;
+        };
+        let mut textures = |traced, planar| {
+            stage.settings.screen_space_reflections = traced;
+            for _ in 0..3 {
+                stage.frame(false, planar);
+                stage
+                    .device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .unwrap();
+            }
+            stage.held().1[0] as i64
+        };
+        let without_method = textures(Off, Half) - textures(Off, Hidden);
+        let beside_method = textures(Full, Half) - textures(Full, Hidden);
+        assert_eq!(
+            without_method - beside_method,
+            1,
+            "{method:?}: showing the picture adds {without_method} textures without a \
+             screen-space method and {beside_method} beside one"
+        );
+    }
+}
+
+// #966. Plausible defects: the screen-space method tracing a reflector's
+// surface, whose result the picture then replaces; leaving untraced a
+// blended receiver over a reflector, whose result is the method's own; the
+// picture written to a result other than the method's, or over a receiver.
+// The fixture: a view with each method at full resolution before the
+// mirror (texels 25 to 39 of 64), with a blended receiver, smooth metal,
+// 2 m ahead over the mirror's right half and the sky beside it (texels 34
+// to 49). The oracle is each method's own contract: it traces a surface
+// whose traced lobe's perceptual roughness is below its cutoff, and never
+// one of roughness 1 (R-6, R-25). So, read from what each method traces
+// from: while the view shows the reflector, its bare surface is roughness
+// 1 and with planar reflections off its own, under the cutoff; the
+// receiver's lobe, over the mirror and beside it, and the sky are the same
+// in both. And, read from the method's own result: the bare mirror holds
+// the picture at confidence 1 while it shows and the method's miss
+// without; under the receiver it never holds a picture.
+#[test]
+fn a_screen_space_method_leaves_a_reflectors_surface_untraced() {
+    for method in [ReflectionMethod::Crystal, ReflectionMethod::Velvet] {
+        let Some((device, queue)) = test_support::device() else {
+            return;
+        };
+        let pane = |x: f32, y: f32| (Vec3::new(0.325 + x * 0.275, y * 0.6, -2.), Vec3::Z);
+        let receiver = quad(
+            [pane(-1., -1.), pane(1., -1.), pane(1., 1.), pane(-1., 1.)],
+            crate::asset::Material {
+                base: [1., 1., 1., 0.5],
+                metallic: 1.,
+                roughness: 0.05,
+                alpha: crate::AlphaMode::Blend {
+                    receives_screen_space_reflections: true,
+                    keeps_specular: false,
+                },
+                ..test_support::cube().materials.remove(0)
+            },
+        );
+        let Some(mut stage) = Stage::of(
+            (device, queue, None),
+            vec![(mirror(), true), (receiver, false)],
+            SIZE,
+            Settings {
+                antialiasing: Antialiasing::Off,
+                screen_space_reflections: ScreenSpaceReflections::Full,
+                reflection_method: method,
+                ..settings()
+            },
+        ) else {
+            return;
+        };
+        let texel = |column: u32| (32 * SIZE[0] + column) as usize;
+        let (bare, covered, beside, sky) = (texel(28), texel(37), texel(45), texel(4));
+        stage.frame(false, PlanarReflections::Half);
+        let (shown, shown_result) = stage.method();
+        stage.frame(false, PlanarReflections::Off);
+        let (plain, plain_result) = stage.method();
+        assert_eq!(shown[bare], 1., "{method:?}: the mirror while it shows");
+        assert!(
+            plain[bare] < 0.2,
+            "{method:?}: the mirror without its picture: {}",
+            plain[bare]
+        );
+        for (name, at) in [("under", covered), ("beside", beside), ("sky", sky)] {
+            assert_eq!(shown[at], plain[at], "{method:?}: {name} the receiver");
+        }
+        assert!(
+            plain[covered] < 0.2 && plain[beside] < 0.2,
+            "{method:?}: the receiver is traced: {} {}",
+            plain[covered],
+            plain[beside]
+        );
+        assert_eq!(shown_result[bare][3], 1., "{method:?}: the picture");
+        assert!(
+            plain_result[bare][3] < 0.5,
+            "{method:?}: the method's own result on the mirror: {:?}",
+            plain_result[bare]
+        );
+        assert!(
+            shown_result[covered][3] < 0.5,
+            "{method:?}: under the receiver: {:?}",
+            shown_result[covered]
+        );
+    }
 }

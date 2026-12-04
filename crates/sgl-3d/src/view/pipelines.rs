@@ -338,6 +338,11 @@ impl GeometryPipelines {
                 &self.lit,
                 "temporal composition of moving surfaces",
             ),
+            PlanarCoverage => (
+                Program::Geometry(GeometryForm::Plain),
+                &self.lit,
+                "planar reflector coverage",
+            ),
             VolumeEntry | VolumeExit => (
                 Program::Geometry(GeometryForm::Plain),
                 &self.lit,
@@ -464,6 +469,7 @@ impl GeometryPipelines {
             } => (SOURCE_VS_ENTRY, Some(BLENDED_MASKED_FS_ENTRY)),
             Receivers => (SOURCE_VS_ENTRY, Some(RECEIVER_FS_ENTRY)),
             TemporalComposition { .. } => (SOURCE_VS_ENTRY, Some(TEMPORAL_COMPOSITION_FS_ENTRY)),
+            PlanarCoverage => (SOURCE_VS_ENTRY, Some(PLANAR_COVERAGE_FS_ENTRY)),
             VolumeEntry => (SOURCE_VS_ENTRY, Some(VOLUME_ENTRY_FS_ENTRY)),
             VolumeExit => (SOURCE_VS_ENTRY, Some(VOLUME_EXIT_FS_ENTRY)),
             VolumeSecondExit => (SOURCE_VS_ENTRY, Some(VOLUME_SECOND_EXIT_FS_ENTRY)),
@@ -497,6 +503,9 @@ impl GeometryPipelines {
         }
         if matches!(key.pass, TemporalComposition { .. }) {
             targets.extend(composition_targets());
+        }
+        if key.pass == PlanarCoverage {
+            targets.push(shading::planar_coverage::target());
         }
         let constants = key.constants();
         let (depth_write, depth_compare) = depth(key.pass);

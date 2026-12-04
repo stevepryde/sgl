@@ -104,6 +104,7 @@ impl Shown {
             world_from_picture: (raster * camera.view).inverse(),
             plane: self.plane,
             bounds: self.bounds,
+            fade: self.crop.fade,
         }
     }
 }
@@ -155,7 +156,8 @@ fn in_front(plane: Vec4, eye: Vec3) -> bool {
 /// the scene lists them, each whose plane the eye is in front of and one of
 /// whose surfaces lies in the view's visibility mask and in its frustum,
 /// widened by a render pixel as a screen's is (`view::culling::widening`).
-/// Each reflector is tested once, against all its surfaces. A view whose
+/// Each reflector is tested once, against all its surfaces, and a view
+/// shows the first 255 that pass (`planar_coverage::PLACES`). A view whose
 /// projection is not a perspective one shows none: the picture's lookup
 /// and its clip take a view ray from the eye. `held` gives the size of the
 /// picture the view holds for a reflector.
@@ -180,6 +182,10 @@ pub(super) fn shown(
     let widened = Mat4::from_scale(widen.extend(1.)) * camera.projection * camera.view;
     let mut tested: Vec<PlanarReflectorId> = Vec::new();
     for mirror in mirrors {
+        // The places the planar coverage mask holds.
+        if shown.len() == crate::shading::planar_coverage::PLACES {
+            break;
+        }
         if tested.contains(&mirror.name) {
             continue;
         }

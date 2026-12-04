@@ -141,13 +141,14 @@ fn gbuffer(device: &wgpu::Device, queue: &wgpu::Queue, mirrored: bool) -> Shared
     targets
 }
 
-/// Frame `index` of the effects up to the inputs pass, over `targets`,
+/// Frame `index` of the effects up to the inputs pass, over `targets` and
+/// `uncovered`, the planar coverage mask of a view that shows no reflector,
 /// finished.
 fn frame(
     fx: &mut PostFx,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    targets: &SharedTargets,
+    (targets, uncovered): (&SharedTargets, &wgpu::TextureView),
     index: u32,
     traced: bool,
 ) {
@@ -158,7 +159,7 @@ fn frame(
         queue,
         &mut encoder,
         targets,
-        targets.surface(false),
+        (targets.surface(false), uncovered),
         SIZE,
         Mat4::IDENTITY,
         projection(),
@@ -284,6 +285,7 @@ fn only_a_frame_crystal_ssr_runs_in_holds_its_normal_and_material() {
     };
     let targets = gbuffer(&device, &queue, false);
     let mut fx = PostFx::new(&device, &queue, true, &Compiler::new(&device));
+    let uncovered = crate::shading::planar_coverage::none(&device, &queue);
     let mut made = |index: u32, traced: bool| {
         let mut encoder = device.create_command_encoder(&Default::default());
         fx.prepare(&device, &mut encoder, SIZE, index, index > 0);
@@ -293,7 +295,7 @@ fn only_a_frame_crystal_ssr_runs_in_holds_its_normal_and_material() {
             &queue,
             &mut encoder,
             &targets,
-            targets.surface(false),
+            (targets.surface(false), &uncovered),
             SIZE,
             Mat4::IDENTITY,
             projection(),
@@ -336,7 +338,15 @@ fn the_inputs_are_the_surfaces_depth_and_motion_under_the_effects_camera() {
         for (index, mirrored) in [false, true].into_iter().enumerate() {
             let index = index as u32;
             let targets = gbuffer(&device, &queue, mirrored);
-            frame(&mut fx, &device, &queue, &targets, index, traced);
+            let uncovered = crate::shading::planar_coverage::none(&device, &queue);
+            frame(
+                &mut fx,
+                &device,
+                &queue,
+                (&targets, &uncovered),
+                index,
+                traced,
+            );
             let (motions, depths) = written(&fx, &device, &queue, index);
             for y in 0..SIZE[1] {
                 for x in 0..SIZE[0] {
@@ -370,10 +380,18 @@ fn the_inputs_group_is_kept_while_its_targets_are() {
         return;
     };
     let targets = gbuffer(&device, &queue, false);
+    let uncovered = crate::shading::planar_coverage::none(&device, &queue);
     for traced in [false, true] {
         let mut fx = PostFx::new(&device, &queue, true, &Compiler::new(&device));
         let mut group = |index| {
-            frame(&mut fx, &device, &queue, &targets, index, traced);
+            frame(
+                &mut fx,
+                &device,
+                &queue,
+                (&targets, &uncovered),
+                index,
+                traced,
+            );
             let pass = if traced {
                 &fx.traced_pass
             } else {

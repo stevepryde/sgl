@@ -33,16 +33,20 @@ static TEMPORAL_REPROJECTION: crate::shading::Module = crate::shading::Module {
     deps: &[&crate::shading::LUMINANCE, &crate::shading::DEPTH],
 };
 
-/// Reflections, in two operations with the transparent stage drawn between
-/// them. `complete` culls the probe collection per tile, takes the share of
+/// Reflections, in three operations. `mark` draws the planar coverage mask
+/// of the reflectors the view shows, before the screen-space method's
+/// inputs are made; the transparent stage draws between the other two.
+/// `complete` culls the probe collection per tile, takes the share of
 /// each receiver's ambient light its ambient visibility hides out of the
 /// opaque beauty, and adds its environment and probe specular, writing the
 /// composite and, while a screen-space method runs, the incident
 /// radiance. `resolve` runs the screen-space method over the surface and
 /// the incident radiance, which returns premultiplied radiance and
 /// confidence (Crystal through the lent post-effect context, or Velvet);
-/// world-space rays fill its misses with what they reach (moving objects,
-/// or everything), from opaque surfaces not under a receiver; one
+/// the planar method writes each reflector's picture over its surfaces,
+/// which the method left untraced, in that result; world-space rays fill
+/// the result's misses with what they reach (moving objects, or
+/// everything), from opaque surfaces not under a receiver; one
 /// composition adds both to the composite's opaque
 /// lobes, giving a lobe under a receiver its fallback alone, since the
 /// result there is the receiver's, which `resolve` returns for the blended
@@ -55,13 +59,15 @@ static TEMPORAL_REPROJECTION: crate::shading::Module = crate::shading::Module {
 /// environment, probes and DFG table, the lent post-effect context
 /// (Crystal), the ray-hit lit group 0 and the scene's group 1 (world rays).
 /// Writes: the composite; its own incident radiance and probe tiles, and
-/// each method's own targets.
+/// each method's own targets, the planar method its pictures into the
+/// screen-space method's result.
 /// Honours: ambient occlusion (whether it ran), screen-space reflections
 /// (method and half resolution), world-space reflections, the fog
 /// (completion fogs from its volume), the source-environment diagnostics
 /// layer.
 /// Timing groups: `probe culling`, `reflection source completion`, `SSR *`
-/// (Crystal, through the context), `Godot SSR *` (Velvet), `world reflection
+/// (Crystal, through the context), `Godot SSR *` (Velvet), `planar
+/// reflection`, `world reflection
 /// classify`, `world reflection rays`, `world reflection denoise`,
 /// `reflection composition`.
 /// History: Velvet's and world rays' accumulation, each continuing from the
@@ -81,6 +87,9 @@ pub(crate) struct Reflections {
     /// Full ambient visibility, which completion and composition read in
     /// frames without ambient occlusion.
     full_visibility: wgpu::TextureView,
+    /// The planar coverage mask of a view that shows no reflector: one
+    /// texel that marks none (`shading::planar_coverage`).
+    uncovered: wgpu::TextureView,
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -88,6 +97,17 @@ impl Reflections {
     /// Whether it holds the planar method, with its targets.
     pub(crate) fn holds_planar(&self) -> bool {
         self.planar.is_some()
+    }
+
+    /// The planar method's own result, in a frame without a screen-space
+    /// method.
+    pub(crate) fn planar_result(&self) -> Option<&wgpu::TextureView> {
+        self.planar.as_ref()?.own_result()
+    }
+
+    /// Velvet, once a frame ran it.
+    pub(crate) fn velvet(&self) -> Option<&velvet::Velvet> {
+        self.velvet.ready()
     }
 
     /// The world-space reflection stage, once a frame ran it.
@@ -133,6 +153,7 @@ impl Reflections {
                 bytemuck::bytes_of(&1f32),
             )
             .create_view(&Default::default()),
+            uncovered: crate::shading::planar_coverage::none(device, queue),
         }
     }
 
@@ -209,6 +230,35 @@ impl Reflections {
         );
     }
 
+    /// Before the screen-space method's inputs are made (`PostFx::begin`,
+    /// Crystal's; `resolve`, Velvet's), after the receivers: the planar
+    /// coverage mask of `pictures`, the planar reflectors' the view shows
+    /// (the planar method kept with its targets while `keep`), which those
+    /// inputs read to leave a reflector's surface untraced and `resolve`
+    /// takes back; a view that shows none gets a mask that marks nothing.
+    pub fn mark(
+        &mut self,
+        ctx: &mut FrameContext<'_>,
+        (pictures, keep): (&[planar::Picture], bool),
+    ) -> wgpu::TextureView {
+        // The planar method lives while the view holds a reflected view,
+        // shown or kept, so a reflector that returns makes no pipeline; its
+        // targets only while it shows a picture.
+        if !keep {
+            self.planar = None;
+        }
+        if pictures.is_empty() {
+            if let Some(planar) = &mut self.planar {
+                planar.release_targets();
+            }
+            return self.uncovered.clone();
+        }
+        self.planar
+            .get_or_insert_with(|| planar::Planar::new(ctx.device))
+            .mark(ctx, pictures)
+            .clone()
+    }
+
     /// Settles the last render's histories: see `Kept::settle`.
     pub fn settle(&mut self, finished: bool) {
         if let Some(velvet) = self.velvet.ready_mut() {
@@ -220,11 +270,12 @@ impl Reflections {
     }
 
     /// After the transparent stage drew into the incident radiance: the
-    /// screen-space method over the surface, each of `pictures`, the
-    /// planar reflectors' the view shows, over its reflector's surfaces
-    /// (the planar method kept with its targets while `keep`),
-    /// world-space rays filling the method's misses on opaque surfaces,
-    /// and their composition into the composite. Returns the frame's method
+    /// screen-space method over the surface but where `covered`, the
+    /// frame's planar coverage mask (`mark`), holds a reflector's surface,
+    /// each of `pictures`, the planar reflectors' the view shows, over its
+    /// reflector's surfaces in the method's result, world-space rays
+    /// filling that result's misses on opaque surfaces, and their
+    /// composition into the composite. Returns the frame's method
     /// result, which receivers that are the surface compose; `None` while
     /// no method runs and no picture shows.
     pub fn resolve(
@@ -232,7 +283,7 @@ impl Reflections {
         ctx: &mut FrameContext<'_>,
         post_fx: Option<&mut PostFx>,
         ambient_occlusion: Option<AmbientVisibility<'_>>,
-        (pictures, keep): (&[planar::Picture], bool),
+        (pictures, covered): (&[planar::Picture], &wgpu::TextureView),
     ) -> Option<wgpu::TextureView> {
         let screen_space = ctx.effective.screen_space;
         // A method that does not run keeps no history.
@@ -242,16 +293,6 @@ impl Reflections {
         let reach = ctx.effective.world_space;
         if reach == WorldSpaceReflections::Off {
             self.world = None;
-        }
-        // The planar method lives while the view holds a reflected view,
-        // shown or kept, so a reflector that returns makes no pipeline; its
-        // targets only while it shows a picture.
-        if !keep {
-            self.planar = None;
-        } else if pictures.is_empty()
-            && let Some(planar) = &mut self.planar
-        {
-            planar.release_targets();
         }
         let (traced, fade) = traced(ctx);
         // World-space rays are asked for before the screen-space method,
@@ -313,6 +354,7 @@ impl Reflections {
                             normal: &t.normal,
                             material: &t.material,
                             f0: &t.f0,
+                            covered,
                             radiance: &self.source.incident,
                             motion: &t.motion,
                             camera,
@@ -326,14 +368,14 @@ impl Reflections {
             None
         };
         // The frame's method result: the screen-space method's, with each
-        // planar reflector's picture over its surfaces.
+        // planar reflector's picture written over its surfaces in it.
         let reflected = if pictures.is_empty() {
             traced_screen?
         } else {
-            let planar = self
-                .planar
-                .get_or_insert_with(|| planar::Planar::new(ctx.device));
-            planar.encode(ctx, pictures, traced_screen.as_ref())
+            self.planar
+                .as_mut()
+                .expect("`mark` made the planar method")
+                .encode(ctx, pictures, traced_screen.as_ref())
         };
         let reflected = &reflected;
         let world_space = if reach != WorldSpaceReflections::Off {

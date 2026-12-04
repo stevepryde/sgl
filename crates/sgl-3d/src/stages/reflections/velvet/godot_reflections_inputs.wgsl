@@ -16,6 +16,10 @@
 @group(0) @binding(6) var depth:texture_storage_2d<r32float,write>;
 @group(0) @binding(7) var opaque_depth:texture_depth_2d;
 @group(0) @binding(8) var surface_receivers:texture_2d<f32>;
+// The planar coverage mask (planar_coverage.wgsl): where a planar
+// reflector's surface is the surface, its reflection is the reflector's
+// picture, which the planar method writes over Velvet's result.
+@group(0) @binding(9) var reflector_coverage:texture_2d<f32>;
 
 // Writes pixel `p`'s normal-roughness and returns its surface depth.
 fn write_normal_roughness(p:vec2<i32>)->f32 {
@@ -24,7 +28,10 @@ fn write_normal_roughness(p:vec2<i32>)->f32 {
  // is never traced.
  let lobe=gbuffer_surface_lobe(d,textureLoad(opaque_depth,p,0),textureLoad(surface_receivers,p,0),textureLoad(stable_normal,p,0),textureLoad(stable_material,p,0),textureLoad(stable_f0,p,0));
  let normal_view=normalize((view*vec4(lobe.normal,0.)).xyz);
- textureStore(normal_roughness,p,vec4(normal_view*.5+.5,lobe.roughness));
+ // A planar reflector's surface is not traced either: it takes that
+ // roughness.
+ let roughness=select(lobe.roughness,1.,planar_coverage_place(reflector_coverage,p)!=0u);
+ textureStore(normal_roughness,p,vec4(normal_view*.5+.5,roughness));
  return d;
 }
 @compute @workgroup_size(8,8) fn inputs_full(@builtin(global_invocation_id) id:vec3<u32>) {
