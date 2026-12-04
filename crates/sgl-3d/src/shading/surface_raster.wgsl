@@ -8,7 +8,9 @@ fn raster_position_dy(i:Fragment)->vec3<f32> {
  return dpdy(i.world)*exp2(view.mip_bias);
 }
 // A rasterized fragment's Surface: its evaluated material, decals and
-// geometry-filtered roughness, shared by every camera and capture pass.
+// geometry-filtered roughness, shared by every camera and capture pass. The
+// geometry normal's variance is taken once, in uniform control flow, and
+// filters the base's, the coat's and the sheen's roughness alike.
 // Its decals are those of `clusters`, the cluster that holds it; its
 // material `m` (raster_material).
 fn raster_surface(i:Fragment,front:bool,m:MaterialSurface,clusters:ClusterRange)->Surface {
@@ -17,6 +19,7 @@ fn raster_surface(i:Fragment,front:bool,m:MaterialSurface,clusters:ClusterRange)
  let unlit=(material.flags&MATERIAL_UNLIT)!=0u;
  let position_dx=raster_position_dx(i);
  let position_dy=raster_position_dy(i);
+ let kernel_roughness=surface_kernel_roughness(i);
  var decaled=DecalSurface(m.base_color.rgb,m.normal,m.roughness,m.metallic);
  if !unlit {
   decaled=decal_surface(decaled,clusters,i.world,geometry_normal,position_dx,position_dy);
@@ -39,7 +42,7 @@ fn raster_surface(i:Fragment,front:bool,m:MaterialSurface,clusters:ClusterRange)
  let specular_color=material_specular_color_texel(i.uv,i.uv1);
  s.dielectric_f0=material_surface_f0(material,specular_color,m.ior,m.specular);
  s.specular=m.specular;
- s.roughness=surface_roughness(decaled.roughness,n,i);
+ s.roughness=pbr_filtered_roughness(decaled.roughness,kernel_roughness);
  // The coat's normal is the record's coat's, taken only where the record
  // has a coat: a uniform branch, since its frame takes derivatives
  // (surface_map_frame), which WGSL allows only in uniform control flow.
@@ -54,7 +57,7 @@ fn raster_surface(i:Fragment,front:bool,m:MaterialSurface,clusters:ClusterRange)
  if material.coat<=0. && s.coat<=0. {
   s.coat_normal=n;
  }
- s.coat_roughness=surface_roughness(m.coat_roughness,n,i);
+ s.coat_roughness=pbr_filtered_roughness(m.coat_roughness,kernel_roughness);
  // The sheen's and the diffuse transmission's maps are sampled only where
  // their factor leaves them anything to scale. The sheen's roughness is
  // filtered as the base's is, as Filament ef1a133 filters it
@@ -64,7 +67,7 @@ fn raster_surface(i:Fragment,front:bool,m:MaterialSurface,clusters:ClusterRange)
   s.sheen=material_sheen(material,material_sheen_color_texel(i.uv,i.uv1));
   sheen_roughness=material_sheen_roughness(material,material_sheen_roughness_texel(i.uv,i.uv1));
  }
- s.sheen_roughness=surface_roughness(sheen_roughness,n,i);
+ s.sheen_roughness=pbr_filtered_roughness(sheen_roughness,kernel_roughness);
  s.diffuse_transmission_color=material.diffuse_transmission_color;
  if material.diffuse_transmission>0. {
   s.diffuse_transmission=material_diffuse_transmission(material,material_diffuse_transmission_texel(i.uv,i.uv1));

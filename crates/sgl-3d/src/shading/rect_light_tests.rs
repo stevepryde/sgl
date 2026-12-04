@@ -6,7 +6,9 @@
 //! dielectric Fresnel at V.H and GGX with height-correlated Smith masking
 //! and Schlick Fresnel (the BRDF selfshadow/ltc_code fits), the base lobe
 //! scaled by the surface's multiple-scattering gain, layered under a coat as
-//! `surface_direct_brdf` layers it, over the rectangle the light's
+//! `surface_direct_brdf` layers it, and a diffusely transmitting surface's
+//! Lambertian about its reversed normal under the same Fresnel at the
+//! mirrored light, over the rectangle the light's
 //! description gives and faded by its range window. It uses no LTC table,
 //! fitted matrix or edge formula.
 use crate::{Light, LightShape, Scene};
@@ -109,10 +111,23 @@ fn reference(light: &Light, receiver: &Receiver, steps: usize) -> f64 {
             let l = offset / distance2.sqrt();
             let emitted = (-l).dot(light_normal);
             let nl = n.dot(l);
-            if emitted <= 0. || nl <= 0. {
+            if emitted <= 0. {
                 continue;
             }
             let solid_angle = emitted * (area / (steps * steps) as f64) / distance2;
+            if nl <= 0. {
+                // KHR_materials_diffuse_transmission's diffuse BTDF: a
+                // Lambertian about the reversed normal, under the
+                // dielectric's Fresnel at V.H for the light mirrored to the
+                // receiver's side.
+                let mirrored = l - n * (2. * nl);
+                let h = (receiver.view + mirrored).normalize();
+                let coupling = 1.
+                    - (receiver.f0
+                        + (1. - receiver.f0) * (1. - receiver.view.dot(h)).clamp(0., 1.).powi(5));
+                sum += receiver.transmitted / PI * -nl * coupling * solid_angle;
+                continue;
+            }
             // glTF's dielectric BRDF: the diffuse base under the specular
             // layer's Fresnel at V.H, its F0 the receiver's and F90 1.
             let h = (receiver.view + l).normalize();
@@ -340,6 +355,105 @@ fn rect_lights_match_numerical_integration() {
         );
     }
     eprintln!("rect lights: worst error over its bounds {worst:?}");
+}
+
+// Plausible defects: the transmitted lobe of a surface that passes diffuse
+// light to its other side clips the face at the front normal's horizon, or
+// takes its form factor with the sign of the front's, so a face behind the
+// surface lights it not at all, or lights the wrong side; or it loses the
+// part of the face a tilted receiver still sees above its back's horizon.
+// The oracle is the same midpoint quadrature as the front's, of Lambert
+// about the reversed normal under the dielectric's Fresnel at the mirrored
+// light, the BRDF KHR_materials_diffuse_transmission defines, with no LTC
+// table or form-factor formula. Unlike the front's, the lobe takes no fit
+// but the horizon's, so its bounds are tighter: 1% where the face lies
+// wholly behind the receiver and the view is away from grazing (the
+// Fresnel is taken toward the face's centre alone), else 10% plus 0.2% of
+// the face's luminance for the sphere that stands in for the horizon's
+// clipping.
+#[test]
+fn rect_lights_transmit_as_integrated_through_the_reversed_normal() {
+    let lights = [
+        rect(Vec3::new(0., 3., 0.), Vec3::NEG_Y, Vec3::X, 2., 0.5),
+        rect(
+            Vec3::new(0.4, 2.5, -0.3),
+            Vec3::new(0.3, -1., 0.2),
+            Vec3::new(0.1, 0.2, 1.),
+            4.,
+            0.3,
+        ),
+        rect(
+            Vec3::new(0., 1.2, 0.),
+            Vec3::new(0., -1., 0.1),
+            Vec3::Z,
+            3.,
+            3.,
+        ),
+    ];
+    let mut receivers = Vec::new();
+    for light in 0..lights.len() {
+        for position in [DVec3::ZERO, DVec3::new(1.5, 0., 0.8)] {
+            // Facing away from the faces overhead, and tilted until a face
+            // rises over the back's horizon into the front's.
+            for tilt in [0., 0.5, 1.2] {
+                let normal = tilted(DVec3::NEG_Y, DVec3::new(1., 0., 0.3), tilt);
+                for view_angle in [0., 0.6, 1.2] {
+                    receivers.push(Receiver {
+                        light,
+                        position,
+                        normal,
+                        view: tilted(normal, DVec3::new(-0.4, 0., 1.), view_angle),
+                        rough: 0.5,
+                        f0: 0.04,
+                        diffuse: 0.8,
+                        coat: 0.,
+                        coat_rough: 0.3,
+                        coat_fresnel: 0.,
+                        transmitted: 0.6,
+                    });
+                }
+            }
+        }
+    }
+    let Some(observed) = observe(&lights, &receivers) else {
+        return;
+    };
+    let mut worst = [0f64; 2];
+    let mut behind = 0;
+    for (receiver, observed) in receivers.iter().zip(observed) {
+        let light = &lights[receiver.light];
+        let expected = reference(light, receiver, 160);
+        let (center, _, half_width, half_height) = rectangle(light);
+        let wholly_behind = [(1., 1.), (1., -1.), (-1., 1.), (-1., -1.)]
+            .into_iter()
+            .all(|(s, t)| {
+                let corner = center + half_width * s + half_height * t;
+                receiver.normal.dot(corner - receiver.position) < 0.
+            });
+        behind += usize::from(wholly_behind);
+        let error = (observed - expected).abs();
+        let luminance = light.intensity as f64 / area(light);
+        let bounds = [
+            if wholly_behind && receiver.view.angle_between(receiver.normal) < 0.7 {
+                0.01 * expected
+            } else {
+                f64::INFINITY
+            },
+            0.1 * expected + 0.002 * luminance,
+        ];
+        for (worst, bound) in worst.iter_mut().zip(bounds) {
+            *worst = worst.max(error / bound);
+        }
+        assert!(expected > 0., "{receiver:?}: the face lights the receiver");
+        assert!(
+            error <= bounds[0] && error <= bounds[1],
+            "{receiver:?}: observed {observed}, expected {expected}"
+        );
+    }
+    assert!(behind > 0, "some face lies wholly behind a receiver");
+    eprintln!(
+        "transmitted rect lights: {behind} wholly behind, worst error over its bounds {worst:?}"
+    );
 }
 
 // Plausible defect: a diffuse-only rectangle (`Light::specular` 0) dims a

@@ -13,9 +13,10 @@ fn surface_tangent_frame(i:Fragment,front:bool)->mat3x3<f32> {
  let side=select(-1.,1.,front);
  return mat3x3(f[0]*side,f[1]*side,f[2]*side);
 }
-fn surface_roughness(rough:f32,n:vec3<f32>,i:Fragment)->f32 {
- let geometry_normal=normalize((view.view*vec4(i.normal,0.)).xyz);
- return pbr_filtered_roughness(rough,geometry_normal);
+// The roughness the geometry normal's screen variance adds to every lobe
+// the fragment filters (pbr_kernel_roughness), taken once per fragment.
+fn surface_kernel_roughness(i:Fragment)->f32 {
+ return pbr_kernel_roughness(normalize(i.normal));
 }
 fn surface_geometry_normal(i:Fragment,front:bool)->vec3<f32> {
  return side_normal(i.normal,front);
@@ -134,7 +135,9 @@ fn raster_emission(i:Fragment,emission:vec3<f32>)->vec3<f32> {
 // anything to scale, the occlusion and specular maps only by programs that
 // compose their sampling provider (material_occlusion_specular.wgsl) and
 // where their bits put them in effect, so a material without them takes no
-// sample for them.
+// sample for them. The base, metallic-roughness and emission maps are
+// sampled unconditionally, their white fallback standing in for a map the
+// material lacks: a branch around them made the opaque pass slower (D-133).
 fn raster_material(i:Fragment,front:bool)->MaterialSurface {
  let mr=material_map_sample(mr_map,MATERIAL_SLOT_METALLIC_ROUGHNESS,surface_map_uv(i,MATERIAL_SLOT_METALLIC_ROUGHNESS),view.mip_bias);
  let emission=material_map_sample(emission_map,MATERIAL_SLOT_EMISSION,surface_map_uv(i,MATERIAL_SLOT_EMISSION),view.mip_bias).rgb;

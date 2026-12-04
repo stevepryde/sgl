@@ -17,16 +17,23 @@ const PBR_MIN_PERCEPTUAL_ROUGHNESS:f32=.045;
 // normalFiltering with its material defaults (variance 0.15, threshold 0.2,
 // libs/filamat/include/filamat/MaterialBuilder.h) and desktop
 // MIN_PERCEPTUAL_ROUGHNESS (surface_material.fs); Apache-2.0, see
-// LICENSE-filament.txt. Modified: translated to WGSL, derivatives scale of 1.
-// The filtered roughness is what the G-buffer holds, as in Filament, HDRP and
-// Unreal.
-fn pbr_filtered_roughness(rough:f32,geometry_normal:vec3<f32>)->f32 {
- let perceptual=clamp(rough,PBR_MIN_PERCEPTUAL_ROUGHNESS,1.);
+// LICENSE-filament.txt. Modified: translated to WGSL, derivatives scale of 1,
+// split in two: the kernel's roughness, from the unit geometry normal's
+// screen derivatives, which a fragment takes once in uniform control flow
+// and every lobe it filters shares (D-133); and a lobe's perceptual
+// roughness filtered by it. The derivatives' squared lengths are the same
+// in any orthonormal frame, so a world-space normal serves as Filament's
+// own. The filtered roughness is what the G-buffer holds, as in Filament,
+// HDRP and Unreal.
+fn pbr_kernel_roughness(geometry_normal:vec3<f32>)->f32 {
  let du=dpdx(geometry_normal);
  let dv=dpdy(geometry_normal);
  let variance=0.15*(dot(du,du)+dot(dv,dv));
+ return min(2.*variance,0.2);
+}
+fn pbr_filtered_roughness(rough:f32,kernel_roughness:f32)->f32 {
+ let perceptual=clamp(rough,PBR_MIN_PERCEPTUAL_ROUGHNESS,1.);
  let roughness=perceptual*perceptual;
- let kernel_roughness=min(2.*variance,0.2);
  let square_roughness=saturate(roughness*roughness+kernel_roughness);
  return sqrt(sqrt(square_roughness));
 }

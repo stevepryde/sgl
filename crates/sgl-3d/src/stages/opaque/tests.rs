@@ -258,6 +258,120 @@ fn masked_surfaces_are_cut_out_in_both_opaque_forms() {
     }
 }
 
+// Plausible defects: geometric specular antialiasing filters the base's
+// roughness but not the coat's (or the reverse), takes the geometry
+// normal's variance from an unnormalized normal, scales the kernel wrongly,
+// or measures it in a frame in which the camera's orientation changes it. The oracle is Filament ef1a133's normalFiltering
+// (Kaplanyan 2016: kernel min(2 · 0.15 (|∂n/∂x|² + |∂n/∂y|²), 0.2) added
+// to α²) applied in f64 to the derivatives of the geometry's own normal: a
+// square square to the view at constant depth, whose vertex normals turn
+// ±1.3 rad about the view's vertical across it, so the interpolated normal
+// before normalizing is linear in each pixel's x and constant in y, and the
+// screen derivative a 2×2 quad takes is the normalized normal's difference
+// between its two columns' pixel centres. The scene and camera are turned
+// together off every axis, which leaves that oracle as it is. The bound,
+// 1e-3, takes the G-buffer's binary16 and the vertex normals' packing
+// (2.5e-4 seen); either lobe unfiltered, the kernel doubled or the normal
+// left unnormalized misses it.
+#[test]
+fn specular_antialiasing_filters_base_and_coat_by_the_geometry_normals_variance() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    const DEPTH: f64 = 2.;
+    const TURN: f64 = 1.3;
+    const ROUGH: f64 = 0.1;
+    const COAT_ROUGH: f64 = 0.2;
+    let turn = Mat4::from_rotation_y(0.7) * Mat4::from_rotation_x(0.3) * Mat4::from_rotation_z(0.2);
+    let edge_normal = |side: f64| glam::DVec3::new((side * TURN).sin(), 0., (side * TURN).cos());
+    let mut asset = test_support::cube();
+    asset.meshes = vec![CpuMesh {
+        vertices: [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)]
+            .map(|(x, y): (f32, f32)| Vertex {
+                position: turn
+                    .transform_point3(Vec3::new(x, y, -DEPTH as f32))
+                    .to_array(),
+                normal: turn
+                    .transform_vector3(edge_normal(f64::from(x)).as_vec3())
+                    .to_array(),
+                uv: [(x + 1.) / 2., (1. - y) / 2.],
+                color: [1.; 4],
+                lightmap_bounds: [0., 0., 1., 1.],
+                ..bytemuck::Zeroable::zeroed()
+            })
+            .to_vec(),
+        indices: vec![0, 1, 2, 0, 2, 3],
+        material: 0,
+        deformation: Default::default(),
+    }];
+    asset.materials[0].roughness = ROUGH as f32;
+    asset.materials[0].clearcoat = 1.;
+    asset.materials[0].coat_roughness = COAT_ROUGH as f32;
+    let mut scene = Scene::new(&device, &queue);
+    test_support::add_static(&device, &queue, &mut scene, asset);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &Settings::default());
+    let fov_y = 1f32;
+    let input = FrameInput::new(Camera {
+        view: turn.inverse(),
+        projection: perspective(fov_y, 1., 0.1),
+        eye: Vec3::ZERO,
+    });
+    let settings = Settings {
+        ambient_occlusion: AmbientOcclusionQuality::Off,
+        antialiasing: Antialiasing::Off,
+        ..Settings::default()
+    };
+    let mut frame = renderer.prepare_test_frame(&device, &queue, &mut scene, &input, &settings);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let fused = renderer.test_fused_supported();
+    renderer.encode_test_opaque(&device, &queue, &mut encoder, &scene, &mut frame, fused);
+    queue.submit([encoder.finish()]);
+    let material = test_support::read(&device, &queue, renderer.targets().material.texture(), 8);
+    // The camera-space x a pixel column's centre sees on the square, and
+    // the normalized geometry normal there.
+    let half_extent = DEPTH * (f64::from(fov_y) / 2.).tan();
+    let x_at =
+        |column: u32| ((f64::from(column) + 0.5) / f64::from(SIZE[0]) * 2. - 1.) * half_extent;
+    let normal_at = |column: u32| {
+        let u = (x_at(column) + 1.) / 2.;
+        (edge_normal(-1.) * (1. - u) + edge_normal(1.) * u).normalize()
+    };
+    let filtered = |rough: f64, kernel: f64| (rough.powi(4) + kernel).clamp(0., 1.).sqrt().sqrt();
+    let mut checked = 0;
+    let mut worst = 0f64;
+    // Quads wholly on the square, its sides at x = ±1.
+    for row in SIZE[1] / 2 - 8..SIZE[1] / 2 + 8 {
+        for column in 0..SIZE[0] {
+            let first = column & !1;
+            if x_at(first) - half_extent / f64::from(SIZE[0]) < -1.
+                || x_at(first + 1) + half_extent / f64::from(SIZE[0]) > 1.
+            {
+                continue;
+            }
+            let du = normal_at(first + 1) - normal_at(first);
+            let kernel = (2. * 0.15 * du.length_squared()).min(0.2);
+            let at = ((row * SIZE[0] + column) * 8) as usize;
+            for (channel, rough) in [(0, COAT_ROUGH), (1, ROUGH)] {
+                let observed = f64::from(test_support::half(&material[at + channel * 2..]));
+                let expected = filtered(rough, kernel);
+                let error = (observed - expected).abs();
+                worst = worst.max(error);
+                assert!(
+                    error < 1e-3,
+                    "pixel ({column}, {row}) channel {channel}: roughness {observed}, \
+                     expected {expected} (kernel {kernel})"
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 16 * 40,
+        "only {checked} pixels lie on the square"
+    );
+    eprintln!("specular antialiasing: {checked} pixels, worst error {worst}");
+}
+
 /// An odd size, so the middle pixel looks straight down the camera's axis.
 const TURN_SIZE: [u32; 2] = [63, 63];
 

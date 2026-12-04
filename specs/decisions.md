@@ -4037,3 +4037,48 @@ Use the [current specs](README.md) for implementation and the
   GPU-built lists are still culled in the cull stage's early phase.
   Rationale: the maps' passes are the shadow stage's whole cost, and on an
   opaque frame under ray-traced shadows nothing sees them.
+- **D-133** Decision, 2026-12-05 (#946): a raster fragment takes geometric
+  specular antialiasing's kernel (Filament's `normalFiltering`) once,
+  from the world-space geometry normal, and filters its base's, coat's and
+  sheen's roughness by it; a rectangle light's transmitted lobe takes its
+  face's form factor from the world-space vector form factor about the
+  reversed normal, as the front's diffuse lobe does (D-125), with no
+  frame. The base, metallic-roughness and emission maps stay sampled
+  without a test of their bits, and the base and coat specular lobes each
+  build their own LTC frame.
+  Before. Each of the three lobes took the kernel itself, transforming the
+  interpolated normal to view space and taking its derivatives again; the
+  transmitted lobe built a frame about the reversed normal and integrated
+  the face through an identity matrix.
+  Now. The derivatives' squared lengths are the same in any orthonormal
+  frame, so the world-space normal serves. A square turned off every axis
+  with the camera, its normals turning 2.6 rad across it, wrote the same
+  material and lit colour bits with both, and its roughness matches the
+  kernel taken in f64 from the geometry's normals to within 2.5e-4. The
+  transmitted lobe matches a midpoint quadrature of
+  KHR_materials_diffuse_transmission's BTDF to within 0.15% where the
+  face is wholly behind the receiver, as the frame's did.
+  Measured on an Apple M5 (Metal), Bistro at 1920×1080 with its rectangle
+  light, 90 frames (82 timed), the opaque pass's median, builds alternated
+  each round. Street: 8.160–8.168 ms before, 8.154–8.156 after; overview:
+  7.067–7.074 before, 7.042–7.044 after. Chrome was not measured: the
+  change takes arithmetic and a transform out of the fragment shader and
+  adds none.
+  Not taken: gating each map's sample on its bit in the record's `maps`
+  word (a uniform branch, legal in WGSL since each draw binds one record),
+  which gives the same bits, white being the fallback's texel. Gating the
+  base, metallic-roughness, emission and Extended maps measured 8.341–8.350
+  ms in the street view and 7.207–7.209 in the overview, 2% slower; the
+  emission map alone, on its bit or on its bit and a nonzero factor,
+  8.333–8.355. One branch cost what all of them did, so it is the branch
+  in the shader, not the samples, and Bistro's materials nearly all have
+  their base and metallic-roughness maps; the Extended maps were already
+  sampled only where their factors leave them anything to scale. A render
+  texture's picture fills the emission binding without the emission map's
+  bit, so an emission gate would also have to set that bit for it. Not
+  taken either: sharing the base's LTC frame with the coat where their
+  normals coincide, which saves a normalize, a cross product and three
+  matrix products on coated surfaces under rectangle lights only, at the
+  price of a test on every coated lobe; it was not measured.
+  Rationale: the same image for less, and a setting-free change is only
+  taken where every case measured gains or holds (RD-2).

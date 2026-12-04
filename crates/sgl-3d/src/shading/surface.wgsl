@@ -586,15 +586,14 @@ fn surface_rect_micro_shadow(surface:Surface,form:vec3<f32>,n:vec3<f32>)->f32 {
 // that passes diffuse light to its other side (surface_transmitted_brdf) per
 // unit of its luminance: the face's form factor about the reversed normal,
 // as Bevy 9d12036 shades its second Lambertian lobe under rect_light
-// (pbr_functions.wesl 664–668), coupled toward the mirrored centre,
-// beneath the coat as a light whose specular lobes `specular` scales sees
-// it (surface_coat_dimming).
+// (pbr_functions.wesl 664–668), clipped from its world-space vector form
+// factor (rect_light_form) as the front's diffuse lobe is, with no frame,
+// coupled toward the mirrored centre, beneath the coat as a light whose
+// specular lobes `specular` scales sees it (surface_coat_dimming).
 fn surface_rect_light_transmitted(surface:Surface,reflectance:SurfaceReflectance,rect:Light,center_direction:vec3<f32>,specular:f32)->vec3<f32> {
- let center=rect.position-surface.position;
- let identity=mat3x3(vec3(1.,0.,0.),vec3(0.,1.,0.),vec3(0.,0.,1.));
- let frame=rect_light_frame(-surface.normal,-surface.view,center,rect.half_width,light_rect_half_height(rect));
+ let form=rect_light_form(rect.position-surface.position,rect.half_width,light_rect_half_height(rect));
  let coupling=surface_diffuse_coupling(surface,reflectance,surface_mirrored(surface,center_direction));
- return reflectance.transmitted*coupling*ltc_integrate_quad(frame,identity)*surface_coat_dimming(reflectance,specular);
+ return reflectance.transmitted*coupling*ltc_horizon_clip(form,-dot(surface.normal,form))*surface_coat_dimming(reflectance,specular);
 }
 // Directional light `index` (Frame.directional_lights) as it reaches a
 // surface at `position` with `normal`, `coat_normal` and `geometry_normal`
