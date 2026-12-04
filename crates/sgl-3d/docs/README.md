@@ -149,9 +149,9 @@ if compilation.ready() { /* `render` with these arguments creates nothing */ }
   parallel.
 - FSR is the exception: its upscaler creates its own pipelines on the
   calling thread, its passes' in the `View::new` or `View::resize` that
-  selects FSR (or changes its version or the view's scene size), and a few
-  small helpers in the first frame after. Select FSR while the loading
-  screen is up.
+  selects FSR (or changes its version, its quality or the view's scene
+  size), and a few small helpers in the first frame after. Select FSR
+  while the loading screen is up.
 - A `View` stays on the thread that created it; `compile` runs there and
   only plans.
 - It readies each live probe's first refresh too

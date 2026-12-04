@@ -20,9 +20,14 @@
 //! - Placement (docs 281–301): every pass up to and including heat distortion
 //!   renders at the render size; FSR2 upscales the linear HDR frame to the
 //!   scene size; bloom and tone mapping follow at the scene size.
-//! - Context: created for the scene size with it as the maximum render size,
-//!   and recreated when that changes, as the sample's `UpdateFSRContext`
-//!   does; a quality change only changes the dispatch's render size.
+//! - Context: created for the scene size, with the render size the quality
+//!   gives as its maximum render size (docs 364–365:
+//!   `contextDescription.maxRenderSize` is the render size), and recreated
+//!   when either changes, as the sample's `UpdateFSRContext` does. FSR sizes
+//!   its render-resolution targets by the maximum render size, so the scene
+//!   size there would hold them 2.25 (Quality) to 9 (Ultra Performance)
+//!   times too large. A quality change restarts every history in any case
+//!   (the register's F-16).
 //! - Jitter: `ffxFsr2GetJitterOffset` over `ffxFsr2GetJitterPhaseCount`
 //!   phases, counted by frame as the sample's `m_JitterIndex`; the projection
 //!   offset is `(2 x / width, -2 y / height)` in NDC and the dispatch gets the
@@ -48,7 +53,9 @@
 //!   The input is not pre-exposed: `preExposure` is 1.
 //! - `FFX_FSR2_ENABLE_HIGH_DYNAMIC_RANGE`: linear HDR input (docs 478–482).
 //! - `frameTimeDelta` in milliseconds from the frame's `frame_time_ms`
-//!   (docs 472–476).
+//!   (docs 472–476), made finite and non-negative first
+//!   (`frame_time_delta`): the SDK's clamp to a second passes a NaN on to
+//!   its luminance pyramid's temporal blend.
 //! - Sharpening: dispatched with `enableSharpening` false, so FSR's
 //!   accumulate pass writes the output and its RCAS never runs; post
 //!   sharpens the frame instead, once, after tone mapping, as it does every
@@ -60,7 +67,12 @@
 //!   frame, the sharpening would differ between FSR and the other modes,
 //!   and a frame also upscaled spatially would be sharpened twice (D-61).
 //! - Reactive and transparency-and-composition masks (docs 222–242) at the
-//!   render size, written as AMD's FSR sample writes them from its
+//!   render size, bound in the frames a writer marks them (the register's
+//!   F-15); in any other the dispatch names none and the SDK binds its own
+//!   1×1 zero texture in their place (`ffxFsr2ContextDispatch`: a null
+//!   reactive or transparency-and-composition resource takes
+//!   `INTERNAL_DEFAULT_REACTIVITY`), which reads as a cleared mask does.
+//!   They are written as AMD's FSR sample writes them from its
 //!   translucency pass (`view::targets::mask_targets`): cleared before the camera's
 //!   transparent draws, additive effects marking reactivity as its reactive
 //!   particles do, at the frame's exposure, a pixel's reactivity at most 0.9
@@ -223,6 +235,18 @@ fn ready(pending: &mut PendingError) -> std::task::Poll<Option<wgpu::Error>> {
         .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
 }
 
+/// `frameTimeDelta` for a frame of `frame_time_ms`: that time where it is
+/// finite, no less than zero, and a 60 Hz frame's where it is not. The SDK
+/// clamps to [0, 1000] ms with comparisons a NaN passes
+/// (`ffxFsr2ContextDispatch`, `ffxFsr3UpscalerContextDispatch`).
+fn frame_time_delta(frame_time_ms: f32) -> f32 {
+    if frame_time_ms.is_finite() {
+        frame_time_ms.max(0.)
+    } else {
+        1000. / 60.
+    }
+}
+
 /// What FSR's accumulation continues from: the render size of a frame it
 /// ran in.
 struct FsrRun {
@@ -235,8 +259,9 @@ pub(crate) struct Inputs<'a> {
     pub color: &'a wgpu::TextureView,
     pub depth: &'a wgpu::TextureView,
     pub motion: &'a wgpu::TextureView,
-    /// The reactive and transparency-and-composition masks.
-    pub masks: &'a [wgpu::TextureView; 2],
+    /// The reactive and transparency-and-composition masks, where the frame
+    /// binds them (the register's F-15); else the SDK's zero default.
+    pub masks: Option<&'a [wgpu::TextureView; 2]>,
     /// `perspective`'s infinite reversed-Z projection, unjittered.
     pub projection: glam::Mat4,
     pub frame_time_ms: f32,
@@ -255,17 +280,24 @@ pub(crate) struct Fsr {
     jitter_index: i32,
     /// This frame's jitter in render pixels, as `jitterOffset` takes it.
     jitter: [f32; 2],
+    /// The context's maximum render size, which every dispatch renders at.
     render_size: [u32; 2],
+    /// Stands in for the frame's encoder while the backend, which takes its
+    /// command list by value, records into it: made at the first dispatch,
+    /// never recorded into and kept, so no frame makes an encoder to drop.
+    placeholder: Option<wgpu::CommandEncoder>,
     reset: bool,
     /// The run of the view's last finished frame, where FSR ran in it.
     history: Kept<FsrRun>,
 }
 
 impl Fsr {
-    /// A context upscaling to `display_size`, or why FSR2 cannot run.
+    /// A context upscaling frames of `render_size` to `display_size`, or
+    /// why FSR cannot run.
     pub fn new(
         device: &wgpu::Device,
         display_size: [u32; 2],
+        render_size: [u32; 2],
         version: FsrVersion,
     ) -> Result<Self, String> {
         if !device.features().contains(required_features()) {
@@ -293,10 +325,8 @@ impl Fsr {
         }
         let scope = ValidationScope::push(device);
         let (backend, interface) = ffx_get_interface_wgpu(device);
-        let size = FfxDimensions2D {
-            width: display_size[0],
-            height: display_size[1],
-        };
+        let dimensions = |[width, height]: [u32; 2]| FfxDimensions2D { width, height };
+        let (size, max_render_size) = (dimensions(display_size), dimensions(render_size));
         let (context, created) = match version {
             FsrVersion::Fsr2 => {
                 let mut context = FfxFsr2Context::default();
@@ -306,7 +336,7 @@ impl Fsr {
                         flags: FFX_FSR2_ENABLE_HIGH_DYNAMIC_RANGE
                             | FFX_FSR2_ENABLE_DEPTH_INVERTED
                             | FFX_FSR2_ENABLE_DEPTH_INFINITE,
-                        max_render_size: size,
+                        max_render_size,
                         display_size: size,
                         fp_message: None,
                         backend_interface: interface,
@@ -322,7 +352,7 @@ impl Fsr {
                         flags: FFX_FSR3UPSCALER_ENABLE_HIGH_DYNAMIC_RANGE
                             | FFX_FSR3UPSCALER_ENABLE_DEPTH_INVERTED
                             | FFX_FSR3UPSCALER_ENABLE_DEPTH_INFINITE,
-                        max_render_size: size,
+                        max_render_size,
                         max_upscale_size: size,
                         fp_message: None,
                         backend_interface: interface,
@@ -404,7 +434,8 @@ impl Fsr {
             output,
             jitter_index: 0,
             jitter: [0.; 2],
-            render_size: display_size,
+            render_size,
+            placeholder: None,
             reset: true,
             history: Kept::default(),
         };
@@ -432,6 +463,18 @@ impl Fsr {
         self.display_size
     }
 
+    /// The render size the context was created for.
+    pub fn render_size(&self) -> [u32; 2] {
+        self.render_size
+    }
+
+    /// Calls `observer` around every GPU job the context's dispatches
+    /// record, with the textures and constants each binds.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub fn observe_jobs(&self, observer: sp_fidelity_wgpu::FfxWgpuJobObserver) {
+        self.backend.borrow_mut().set_job_observer(Some(observer));
+    }
+
     /// The upscaled frame of the last successful `dispatch`.
     pub fn output(&self) -> &wgpu::TextureView {
         &self.output
@@ -452,7 +495,8 @@ impl Fsr {
         }
     }
 
-    /// Before the frame's geometry: decides whether history continues and
+    /// Before the frame's geometry, which renders at `render_size`, the
+    /// context's: decides whether history continues and
     /// returns the frame's projection jitter in NDC. It continues from the
     /// view's last finished frame where FSR ran at this render size, unless
     /// `history_valid` is false. A planning pass (`Renderer::compile`)
@@ -464,6 +508,10 @@ impl Fsr {
         history_valid: bool,
         planning: bool,
     ) -> [f32; 2] {
+        debug_assert_eq!(
+            render_size, self.render_size,
+            "the context's maximum render size is the frame's"
+        );
         if !planning {
             self.reset = !history_valid
                 || self
@@ -471,7 +519,6 @@ impl Fsr {
                     .last()
                     .is_none_or(|history| history.render_size != render_size);
             self.history.leave(FsrRun { render_size });
-            self.render_size = render_size;
         }
         let [width, height] = render_size.map(|v| i32::try_from(v).unwrap_or(i32::MAX));
         let display_width = i32::try_from(self.display_size[0]).unwrap_or(i32::MAX);
@@ -530,12 +577,12 @@ impl Fsr {
         let scope = ValidationScope::push(device);
         // The backend records into an encoder it owns while it dispatches;
         // lend it the frame's encoder and take it back afterwards.
-        let recorded = std::mem::replace(
-            encoder,
+        let placeholder = self.placeholder.take().unwrap_or_else(|| {
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("frame after FSR"),
-            }),
-        );
+                label: Some("FSR placeholder"),
+            })
+        });
+        let recorded = std::mem::replace(encoder, placeholder);
         let mut description = Dispatch {
             jitter_offset: FfxFloatCoords2D {
                 x: self.jitter[0],
@@ -549,7 +596,7 @@ impl Fsr {
                 width: self.render_size[0],
                 height: self.render_size[1],
             },
-            frame_time_delta: inputs.frame_time_ms,
+            frame_time_delta: frame_time_delta(inputs.frame_time_ms),
             pre_exposure: 1.,
             reset: self.reset,
             camera_near: f32::MAX,
@@ -584,14 +631,17 @@ impl Fsr {
             );
             description.exposure =
                 backend.ffx_get_resource_wgpu(inputs.exposure, "FSR_InputExposure", read);
-            let [reactive, composition] = inputs.masks;
-            description.reactive =
-                backend.ffx_get_resource_wgpu(reactive.texture(), "FSR_InputReactiveMap", read);
-            description.transparency_and_composition = backend.ffx_get_resource_wgpu(
-                composition.texture(),
-                "FSR_TransparencyAndCompositionMap",
-                read,
-            );
+            // Without them both stay the null resource `Dispatch` begins
+            // with, for which the SDK binds its 1×1 zero default.
+            if let Some([reactive, composition]) = inputs.masks {
+                description.reactive =
+                    backend.ffx_get_resource_wgpu(reactive.texture(), "FSR_InputReactiveMap", read);
+                description.transparency_and_composition = backend.ffx_get_resource_wgpu(
+                    composition.texture(),
+                    "FSR_TransparencyAndCompositionMap",
+                    read,
+                );
+            }
             description.output = backend.ffx_get_resource_wgpu(
                 self.output.texture(),
                 "FSR_OutputUpscaledColor",
@@ -605,9 +655,10 @@ impl Fsr {
         if let (Some(timing), Some(pool)) = (timing, backend.set_pass_timestamps(None)) {
             timing.release_unused(pool.count - pool.used.get());
         }
-        *encoder = backend
+        let recorded = backend
             .ffx_take_command_list_wgpu(description.command_list)
             .expect("the FSR command list");
+        self.placeholder = Some(std::mem::replace(encoder, recorded));
         // `ffxFsr2ContextDispatch` ignores its jobs' result, as AMD's does.
         let job_error = backend.take_job_error();
         drop(backend);

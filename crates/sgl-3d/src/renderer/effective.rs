@@ -45,13 +45,13 @@ pub(super) fn shadow_stages(
 
 /// `effective` for a view's frame whose draws that mark the temporal masks
 /// are `composite`, which prepare's lists settle
-/// (`stages::transparent::writers`): the frame binds them where FSR runs,
-/// whose dispatch binds them every frame, and where TAA runs and anything
-/// marks them (the register's F-15).
+/// (`stages::transparent::writers`): the frame binds them where TAA or FSR
+/// runs and anything marks them (the register's F-15). An FSR dispatch
+/// without them reads its own zero default.
 pub(super) fn temporal_masks(effective: Effective, composite: CompositeDraws) -> Effective {
     Effective {
         composite,
-        temporal_masks: effective.fsr || effective.taa && composite.any(),
+        temporal_masks: (effective.taa || effective.fsr) && composite.any(),
         ..effective
     }
 }
@@ -655,10 +655,11 @@ mod temporal_mask_tests {
     // of its input draws into them, or not when glow, mist or heat alone
     // draws; one counted although its own draw is off (glow with effects
     // disabled, mist without the frame's atmosphere, heat with the setting
-    // off); FSR frames left without the masks their dispatch binds. The
+    // off); an FSR frame nothing marks binds them, as every FSR frame did
+    // (#975), or one a writer marks is left without them. The
     // oracle is the register's F-15 as a table for the writers the frame's
     // input decides (the view's lists decide the rest after prepare): the
-    // masks are bound in every FSR frame, and in a TAA frame exactly when
+    // masks are bound in a TAA or FSR frame exactly when
     // glow, mist or heat that draws marks them.
     #[wasm_bindgen_test(unsupported = test)]
     fn the_frame_wide_writers_bind_the_masks_only_where_they_draw() {
@@ -714,7 +715,18 @@ mod temporal_mask_tests {
             antialiasing: Antialiasing::Fsr2,
             ..taa
         };
-        assert!(held(&fsr, none), "an FSR frame, whose dispatch binds them");
+        assert!(!held(&fsr, none), "an FSR frame nothing can mark");
+        for content in alone {
+            assert!(held(&fsr, content), "one writer alone, under FSR");
+        }
+        let fsr_no_heat = Settings {
+            heat_distortion: false,
+            ..fsr
+        };
+        assert!(
+            !held(&fsr_no_heat, alone[2]),
+            "FSR, heat with the setting off"
+        );
         let off = Settings {
             antialiasing: Antialiasing::Off,
             ..taa

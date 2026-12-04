@@ -123,7 +123,8 @@ pub struct FrameInput {
     /// their animation smooth.
     pub elapsed_seconds: f64,
     /// Milliseconds since the previous frame: FSR's `frameTimeDelta` and
-    /// auto exposure's time step.
+    /// auto exposure's time step. Both take a negative time as zero; FSR
+    /// takes one that is NaN or infinite as a 60 Hz frame's.
     pub frame_time_ms: f32,
     /// Enabled material visibility groups: a material draws while every bit
     /// of its `visibility_group` is set here.

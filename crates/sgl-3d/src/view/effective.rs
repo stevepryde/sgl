@@ -150,8 +150,8 @@ pub(crate) struct Effective {
     pub antialiasing: Antialiasing,
     pub taa: bool,
     pub fsr: bool,
-    /// The frame binds the temporal masks: while FSR runs, and while TAA
-    /// runs and something marks them in the view's frame (`composite`, Frame
+    /// The frame binds the temporal masks: while TAA or FSR runs and
+    /// something marks them in the view's frame (`composite`, Frame
     /// item 9), settled once prepare has built the view's lists
     /// (`renderer::effective::temporal_masks`); false before.
     pub temporal_masks: bool,

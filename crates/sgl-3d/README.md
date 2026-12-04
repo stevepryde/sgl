@@ -1546,7 +1546,8 @@ SMAA on Low. They antialias like TAA while upscaling:
 - The frame renders with FSR's jitter sequence and a texture mip bias of
   `log2(render / scene) - 1`. FSR reads the linear HDR frame, the unjittered
   motion vectors and depth, the frame's exposure, and
-  `FrameInput::frame_time_ms`. FSR does not sharpen: post sharpens its
+  `FrameInput::frame_time_ms` (a negative time as zero, and one that is
+  NaN or infinite as a 60 Hz frame's). FSR does not sharpen: post sharpens its
   frame as any other ([Sharpening](#sharpening)).
   The camera's blended surfaces, additive effects and mist also write the
   reactive and transparency-and-composition masks, as AMD's FSR documentation
@@ -1568,11 +1569,16 @@ SMAA on Low. They antialias like TAA while upscaling:
   materials' surfaces once more, at their depth, before its blended
   surfaces (timing group `temporal composition`; nothing in a scene without
   a moving or shaded material). A shader that reads no time, with inputs
-  written unchanged, marks nothing.
+  written unchanged, marks nothing. A frame in which none of these draws
+  holds no masks and runs no pass for them: FSR reads its own zero default,
+  which upscales as cleared masks do.
 - Request `graphics_device::fsr_features(&adapter)` when creating the device.
   `antialiasing` and `fsr_quality` take effect at the next `View::resize`,
-  which creates the selected FSR context. Switching versions destroys the
-  previous context and resets temporal history, even at the same resolution.
+  which creates the selected FSR context for the scene size and the render
+  size, by which FSR sizes its render-resolution targets. Switching versions
+  or quality destroys the previous context, creates another with its
+  programs and resets temporal history, so change them from a menu, not
+  from frame to frame.
   A failure is retained per version; switching to the other remains possible.
   Where the device lacks the features or the storage textures a stage FSR
   needs ([Browser](#browser-wasm--webgpu)), or the

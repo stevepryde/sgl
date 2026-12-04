@@ -132,7 +132,7 @@ Each view keeps its camera history (`View`, `view/history.rs`, `CameraHistory`):
 
 #### F-2 Pending reset from `View::resize`
 
-- **Rule.** When `View::resize` recreates or drops the view's FSR context (FSR selected with no context, a context of another display size or version, or FSR deselected while one exists), or when the view's render, scene or output size changes, or bloom's target size changes (`RenderPreset::High` against `Low`), the view recreates its shared targets and raises a pending reset (F-1) for every one of its stages; other views are untouched. The pending reset clears only when a frame rendered with the current targets is finished.
+- **Rule.** When `View::resize` recreates or drops the view's FSR context (FSR selected with no context, a context of another display size, render size or version, or FSR deselected while one exists), or when the view's render, scene or output size changes, or bloom's target size changes (`RenderPreset::High` against `Low`), the view recreates its shared targets and raises a pending reset (F-1) for every one of its stages; other views are untouched. The pending reset clears only when a frame rendered with the current targets is finished.
 - **Raised by.** Window resizes, device scale, `SceneResolution`, FSR mode, version or quality, the preset.
 - **Stays triggered while.** Nothing: it needs a size or setting change. A preset change at an unchanged render size restarts every history although no stage's history lives in the shared targets.
 - **Source.** SGL3D's own. Code: `renderer/view.rs` (`View::resize`, `View::settle`), `stages/antialiasing/mod.rs` (`Antialiasing::resize`).
@@ -266,12 +266,12 @@ Each view keeps its camera history (`View`, `view/history.rs`, `CameraHistory`):
 
 #### F-15 The temporal masks are bound only in frames a writer marks them
 
-- **Rule.** A view's frame binds the reactive and transparency-and-composition masks (R8, render size) when FSR runs, or when TAA runs and a writer marks them in that frame for that view (`Effective::temporal_masks`, settled after prepare from the view's lists, `stages::transparent::writers`): its blended list holds a surface (M-11); its camera list holds a set of a material whose shading changes in this frame, or it shows a planar reflector's picture (M-16); it draws glow, mist or heat (M-17a–c); it lists a blended sprite batch, a masked one that changed, or the footprint of one (M-21, M-22); or it lists an instance footprint (M-23), which it builds whenever TAA or FSR runs and the frame continues its history. Only a frame that binds them runs the temporal composition pass and TAA's resolve with them. TAA needs them in no frame after a mark: the mask hold travels in its history (T-25). The targets are made in the view's first frame that binds them and kept, unbound, while TAA or FSR runs at that render size: 2 bytes a render pixel, 1.8 MB at 1280×720 and 16.6 MB at 3840×2160. They are released when neither runs or a resize replaces the targets. The masks keep no history: the first writer of each frame that binds them clears them. A TAA view's first frame, planned (`Renderer::compile`) or not, makes its resolve with the masks and without, and, for TAA and FSR alike, the footprints' programs, so no later frame creates a program as the masks come and go.
+- **Rule.** A view's frame binds the reactive and transparency-and-composition masks (R8, render size) when TAA or FSR runs and a writer marks them in that frame for that view (`Effective::temporal_masks`, settled after prepare from the view's lists, `stages::transparent::writers`): its blended list holds a surface (M-11); its camera list holds a set of a material whose shading changes in this frame, or it shows a planar reflector's picture (M-16); it draws glow, mist or heat (M-17a–c); it lists a blended sprite batch, a masked one that changed, or the footprint of one (M-21, M-22); or it lists an instance footprint (M-23), which it builds whenever TAA or FSR runs and the frame continues its history. Only a frame that binds them runs the temporal composition pass and TAA's resolve with them. An FSR frame that binds none names none to its dispatch, for which AMD's context binds its own 1×1 zero texture as both (`ffxFsr2ContextDispatch`, `ffxFsr3UpscalerContextDispatch`: a null reactive or transparency-and-composition resource takes `INTERNAL_DEFAULT_REACTIVITY`), so FSR upscales as with masks cleared and nothing drawn into them, and the frame makes no targets and runs no pass to clear them (#975). TAA needs them in no frame after a mark: the mask hold travels in its history (T-25). FSR's frames after one read the zero default, as they read masks cleared before. The targets are made in the view's first frame that binds them and kept, unbound, while TAA or FSR runs at that render size: 2 bytes a render pixel, 1.8 MB at 1280×720 and 16.6 MB at 3840×2160. They are released when neither runs or a resize replaces the targets. The masks keep no history: the first writer of each frame that binds them clears them. A TAA view's first frame, planned (`Renderer::compile`) or not, makes its resolve with the masks and without, and, for TAA and FSR alike, the footprints' programs, so no later frame creates a program as the masks come and go.
 - **Raised by.** What the view's frame draws.
 - **Stays triggered while.** Nothing: no history lives in the masks.
 - **Known limits.** The camera list is culled on the GPU, so a material whose shading changes counts in every view whose visibility mask enables it, in its frustum or not; glow, mist and heat count wherever the scene holds them, since each draws as one list the view does not cull.
-- **Source.** AMD's FSR sample for formats and blends; when they are bound and kept is SGL3D's own (#877). Code: `stages/transparent/mod.rs` (`writers`, `Transparent::encode`), `renderer/effective.rs` (`temporal_masks`), `renderer/view_stages.rs` (`begin_view`), `view/targets.rs` (`SharedTargets::set_temporal_masks`).
-- **Guard.** `a_game_shader_binds_the_masks_only_in_frames_its_shading_changes`, `moving_normal_layers_bind_the_masks_and_still_ones_do_not`, `a_blended_surface_binds_the_masks_only_while_the_view_draws_it` (`stages/transparent/writers_tests.rs`), each reading per frame whether it binds the masks, runs the temporal composition pass and holds the targets; `sprites_bind_the_masks_only_in_frames_they_mark` (`stages/transparent/sprites_tests.rs`); `a_screen_is_marked_in_the_frames_its_producer_draws_and_the_next` (`renderer/render_texture_tests.rs`); `a_view_holds_a_reflected_view_only_while_it_shows_the_reflector` (`renderer/planar_reflection_tests.rs`); `a_changed_instance_marks_where_it_stood_and_stands_and_nothing_else` (`stages/transparent/footprints_tests.rs`), a TAA frame without a change binding none; `the_frame_wide_writers_bind_the_masks_only_where_they_draw` (`renderer/effective.rs`); `temporal_masks_are_kept_once_made_and_bound_per_frame` (`view/targets.rs`); `the_mask_targets_are_made_once_however_often_spawns_come_and_go`, `a_compiled_level_whose_masks_come_and_go_creates_no_program`, `a_compiled_level_whose_masks_follow_its_footprints_creates_no_program_as_they_come_and_go` (`renderer/compile_tests.rs`); `fsrs_masks_start_clear_each_frame_with_moving_surfaces` (`stages/transparent/composition_tests.rs`).
+- **Source.** AMD's FSR sample for formats and blends; when they are bound and kept is SGL3D's own (#877, and #975 for FSR, which bound them in every frame before). Code: `stages/transparent/mod.rs` (`writers`, `Transparent::encode`), `renderer/effective.rs` (`temporal_masks`), `renderer/view_stages.rs` (`begin_view`), `view/targets.rs` (`SharedTargets::set_temporal_masks`), `stages/antialiasing/fsr.rs` (`Fsr::dispatch`).
+- **Guard.** `a_game_shader_binds_the_masks_only_in_frames_its_shading_changes`, `moving_normal_layers_bind_the_masks_and_still_ones_do_not`, `a_blended_surface_binds_the_masks_only_while_the_view_draws_it` (`stages/transparent/writers_tests.rs`), each reading per frame whether it binds the masks, runs the temporal composition pass and holds the targets; `sprites_bind_the_masks_only_in_frames_they_mark` (`stages/transparent/sprites_tests.rs`); `a_screen_is_marked_in_the_frames_its_producer_draws_and_the_next` (`renderer/render_texture_tests.rs`); `a_view_holds_a_reflected_view_only_while_it_shows_the_reflector` (`renderer/planar_reflection_tests.rs`); `a_changed_instance_marks_where_it_stood_and_stands_and_nothing_else` (`stages/transparent/footprints_tests.rs`), a TAA or FSR frame without a change binding none; `the_frame_wide_writers_bind_the_masks_only_where_they_draw` (`renderer/effective.rs`); `temporal_masks_are_kept_once_made_and_bound_per_frame` (`view/targets.rs`); `the_mask_targets_are_made_once_however_often_spawns_come_and_go`, `a_compiled_level_whose_masks_come_and_go_creates_no_program`, `a_compiled_level_whose_masks_follow_its_footprints_creates_no_program_as_they_come_and_go` (`renderer/compile_tests.rs`); `fsrs_masks_start_clear_each_frame_with_moving_surfaces` (`stages/transparent/composition_tests.rs`); `an_fsr_frame_nothing_marks_binds_no_masks_and_upscales_as_with_clear_ones`, which reads the masks FSR's jobs bind, the passes the GPU ran and the upscaled image beside that of clear masks, and `additive_effects_mark_fsr_reactivity_for_their_frame_only` (`stages/antialiasing/fsr/tests.rs`).
 - **Status.** Rule.
 
 #### F-16 Settings changes that restart history
@@ -1399,18 +1399,25 @@ units, with `view_space_to_meters_factor` 1. AMD file names abbreviate
 
 #### U-4 Reset on a new render size, scene size or version
 
-- **Rule.** When the render size differs from the last FSR frame's, the adapter resets; when the scene size or the
-  FSR version changes, the stage destroys the context and creates a new one, whose first dispatch is AMD's first
-  execution, and the view resets every history. A version change resets even at equal sizes. Recovery as U-1.
+- **Rule.** When the render size, the scene size or the FSR version changes, the stage destroys the context and
+  creates a new one, whose first dispatch is AMD's first execution, and the view resets every history. The
+  context's maximum render size is the render size, as AMD's documentation creates it, so its render-resolution
+  targets hold no more texels than the frame renders; a quality change therefore makes a context as a resize
+  does (#975: it kept one made for the scene size, whose targets were 2.25 to 9 times too large). A version change
+  resets even at equal sizes. Recovery as U-1.
 - **Raised by.** `Settings::fsr_quality`, the output size, device scale, `SceneResolution`, the preset's scene
   cap, `Antialiasing::Fsr2`/`Fsr3`.
 - **Stays triggered while.** Nothing, unless a game changes resolution every frame: there is no dynamic-resolution
   path, and every render-size change resets.
-- **Source.** SGL3D's own, as AMD's sample recreates its context (`UpdateFSRContext`).
+- **Source.** SGL3D's own, as AMD's sample recreates its context (`UpdateFSRContext`); AMD FidelityFX SDK 1.1.4
+  `super-resolution-temporal.md` 364–365 (`contextDescription.maxRenderSize` is the render size).
   Code: `crates/sgl-3d/src/stages/antialiasing/mod.rs` (`Antialiasing::resize`),
+  `crates/sgl-3d/src/stages/antialiasing/fsr.rs` (`Fsr::new`),
   `crates/sgl-3d/src/renderer/view.rs` (`View::resize`).
 - **Guard.** `restarts::fsr2`, `restarts::fsr3` (`upscaled_restarts`, quality changes) in
-  `tests/sgl-3d/tests/scenario_fsr_upscaling.rs`.
+  `tests/sgl-3d/tests/scenario_fsr_upscaling.rs`;
+  `fsrs_render_targets_follow_the_render_size_through_quality_changes` in
+  `crates/sgl-3d/src/stages/antialiasing/fsr/tests.rs`, which reads the extents of the targets FSR's jobs bind.
 - **Status.** Rule.
 
 #### U-5 Failure falls back to TAA
@@ -1424,7 +1431,7 @@ units, with `view_space_to_meters_factor` 1. AMD file names abbreviate
 - **Source.** SGL3D's own. Code: `crates/sgl-3d/src/stages/antialiasing/mod.rs` (`Antialiasing::resize`,
   `Antialiasing::encode`), `crates/sgl-3d/src/renderer/effective.rs` (`antialiasing`).
 - **Guard.** `a_failed_fsr_dispatch_completes_the_frame_and_taa_takes_over` and
-  `fsr_renders_each_quality_or_falls_back_to_taa` in `crates/sgl-3d/src/stages/antialiasing/fsr/tests.rs`.
+  `fsr_chosen_without_its_features_falls_back_to_taa` in `crates/sgl-3d/src/stages/antialiasing/fsr/tests.rs`.
 - **Status.** Rule.
 
 #### U-6 No FSR and no jitter without a `perspective` camera
@@ -1470,11 +1477,15 @@ units, with `view_space_to_meters_factor` 1. AMD file names abbreviate
 - **Rule.** FSR reads the frame's one exposure, the tone map's, with `preExposure` 1 and AMD's automatic exposure
   off. FSR2's lock and shading-change luma scale with it (U-31); FSR3 multiplies current and previous luma by the
   current exposure, so an exposure change is no shading change there. The frame time feeds only AMD's internal
-  automatic exposure, which SGL3D does not bind, and changes no rejection.
+  automatic exposure, which SGL3D does not bind, and changes no rejection. It reaches the dispatch finite and
+  no less than zero: a `FrameInput::frame_time_ms` that is NaN or infinite is taken as a 60 Hz frame's, since
+  AMD's clamp to a second passes a NaN on to that blend (#975).
 - **Raised by.** Automatic exposure.
 - **Stays triggered while.** See U-31.
 - **Source.** SGL3D's own choice of input. Code: `crates/sgl-3d/src/stages/antialiasing/fsr.rs` (`Fsr::dispatch`).
-- **Guard.** None beyond every FSR scenario's fixed exposure.
+- **Guard.** For the exposure, none beyond every FSR scenario's fixed exposure; for the frame time,
+  `fsr_dispatches_a_frame_time_that_is_no_time_as_a_60_hz_frames` and
+  `fsrs_frame_time_is_finite_and_never_negative` in `crates/sgl-3d/src/stages/antialiasing/fsr/tests.rs`.
 - **Status.** Rule.
 
 ### What the masks do in each version
@@ -1485,7 +1496,8 @@ channel holds T&C and motion divergence, and the game's reactive mask feeds the 
 
 #### U-9 Masks start clear every frame
 
-See M-11, M-16, M-17a to M-17c and M-23 (the first writer of a frame clears both masks; FSR binds them in every frame).
+See M-11, M-16, M-17a to M-17c and M-23 (the first writer of a frame clears both masks). A frame no writer marks
+binds none, and FSR reads AMD's zero default for both, which is the same input (F-15).
 
 #### U-10 Overlapping writers combine within 0.9
 

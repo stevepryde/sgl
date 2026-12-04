@@ -136,8 +136,8 @@ pub(super) fn temporal_renderer(
 
 /// One frame of `scene` from the origin looking down -Z, and the reactive
 /// and transparency and composition masks after it, each texel in 0..=1:
-/// all 0 where the frame binds none, as TAA's resolve then reads none (the
-/// register's F-15).
+/// all 0 where the frame binds none, as TAA's resolve then reads none and
+/// FSR's dispatch its zero default (the register's F-15).
 fn masks(
     device: &wgpu::Device,
     queue: &wgpu::Queue,

@@ -52,8 +52,11 @@ impl Antialiasing {
             .and_then(|version| self.errors[version.index()].as_deref())
     }
 
-    /// Recreate the one context on version or output-size changes. A failed
-    /// version stays unavailable for this renderer; the other can still run.
+    /// Recreate the one context on version, output-size or render-size
+    /// changes, the last a change of quality: its maximum render size is
+    /// the render size. A failed version stays unavailable for this
+    /// renderer; the other can still run. Returns the render size and
+    /// whether the context was dropped or made.
     pub fn resize(
         &mut self,
         device: &wgpu::Device,
@@ -67,15 +70,16 @@ impl Antialiasing {
             let dropped = self.fsr.take().is_some();
             return (scene_size, dropped);
         };
+        let render_size = fsr::render_size(scene_size, quality, version);
         let mut restarted = false;
-        if self
-            .fsr
-            .as_ref()
-            .is_none_or(|fsr| fsr.display_size() != scene_size || fsr.version() != version)
-        {
+        if self.fsr.as_ref().is_none_or(|fsr| {
+            fsr.display_size() != scene_size
+                || fsr.render_size() != render_size
+                || fsr.version() != version
+        }) {
             self.fsr = None;
             restarted = true;
-            match fsr::Fsr::new(device, scene_size, version) {
+            match fsr::Fsr::new(device, scene_size, render_size, version) {
                 Ok(fsr) => self.fsr = Some(fsr),
                 Err(error) => {
                     self.errors[version.index()] = Some(error);
@@ -83,7 +87,7 @@ impl Antialiasing {
                 }
             }
         }
-        (fsr::render_size(scene_size, quality, version), restarted)
+        (render_size, restarted)
     }
 
     /// Before the frame's geometry, after the lent post-effect context's
@@ -177,7 +181,7 @@ impl Antialiasing {
                 color,
                 depth: ctx.surface.depth,
                 motion: &ctx.targets.motion,
-                masks: ctx.targets.temporal_masks().expect("FSR frame masks"),
+                masks: ctx.targets.temporal_masks(),
                 projection: glam::Mat4::from_cols_array_2d(&ctx.values.view.projection),
                 frame_time_ms: ctx.input.frame_time_ms,
                 exposure,

@@ -646,13 +646,14 @@ Stages run in one order, written in one place in `renderer`:
    the last rendered frame, since this frame's is metered from the frame
    glow draws onto); mist marks its alpha as transparency and composition.
    A frame binds those masks only where its antialiasing reads them and a
-   writer marks them in it: every FSR frame, whose dispatch binds them, and
-   a TAA frame whose view's blended list holds a surface, whose camera list
+   writer marks them in it: a TAA or FSR frame whose view's blended list
+   holds a surface, whose camera list
    holds a set of a material whose shading changes in this frame, that
    shows a planar reflector's picture, draws glow, mist or heat, or lists a
    blended sprite batch, a changed masked one, a sprite footprint or an
    instance footprint, settled after prepare from the view's lists
-   (`stages::transparent::writers`, the register's F-15). The shared
+   (`stages::transparent::writers`, the register's F-15). An FSR frame
+   that binds none reads AMD's own 1×1 zero default for both. The shared
    targets make them in the first frame that binds them and keep them,
    unbound, while TAA or FSR runs at that size (2 bytes a render pixel), so
    content that marks them now and then makes no targets each time. A TAA
