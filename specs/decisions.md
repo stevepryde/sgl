@@ -3494,3 +3494,27 @@ Use the [current specs](README.md) for implementation and the
   Rationale: one set of weights for everything averaged together, no
   arithmetic left to a backend's NaN rules, and no target that holds what
   another already does.
+- **D-121** Decision, 2026-12-05 (#949): SGL3D's contact shadows depart
+  from Godot b130438's dispatch (`ss_effects.cpp` 1794–1876, from Bend's
+  `BuildDispatchList`) in three degenerate cases, each of which left
+  pixels of the mask unwritten, so they kept an earlier frame's value.
+  The light's rays converge on its screen position (or diverge from it)
+  only where that position lies within 2^20 pixels of the screen's
+  centre along either axis; farther, they are parallel on screen. Godot
+  takes a clip w above 1e-6, which at a 45° field of view on a 4K screen
+  puts the position up to 2.6e9 pixels away: the shader's f32 positions
+  then lose the pixel (the waves' i32 offsets overflow past 2^31), and
+  with the sun's clip w 1.5e-6, 8,260,080 of the 8,294,400 pixels went
+  unwritten; on a 640×360 screen every pixel was written with the
+  position 3.5e6 pixels away and half at 3.5e7. Within 2^20 pixels, rays
+  across a 4K screen's diagonal differ in direction by at most 4.2e-3
+  radians, under a pixel over the 191-pixel reach, so parallel rays
+  beyond it are no coarser.
+  Parallel rays exactly along a diagonal start the first wave one early
+  toward +x, as for any x shorter than y: the shader takes y as the march's
+  axis at the tie, which Godot's strict test missed (10,860 of a 640×360
+  screen's pixels unwritten).
+  The wave at the light's own pixel, which has no march (and divides 0 by
+  0 where the light lies on a pixel's centre), writes that pixel lit and
+  nothing else: nothing on screen lies between it and the light, and no
+  other wave reaches it.

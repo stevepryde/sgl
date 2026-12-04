@@ -1562,11 +1562,14 @@ last, after everything it may use, and refuses a directive in it.
   threshold takes as an edge casts nothing: Bend's `IgnoreEdgePixels`,
   which Godot leaves out and SGL3D takes from `bend_sss_gpu.h`, always on,
   so a plane seen near edge-on and the frame's outermost pixels, which
-  read as edges, do not shadow the plane (D-69). The surface thickness,
-  the edge threshold, that edge rule and the hard and fading sample counts
-  are Godot's, Bend's and SGL3D's, never the game's, and the dither turns
-  each frame only while temporal antialiasing resolves it. The stage keeps
-  no history and holds its mask only while it runs. Only the directional
+  read as edges, do not shadow the plane (D-69). The light's rays converge
+  on its screen position only within 2^20 pixels of the screen's centre,
+  beyond which they are parallel on screen, and the pixel under the light
+  is lit, so every pixel the depth holds is written (D-121). The surface
+  thickness, the edge threshold, that edge rule and the hard and fading
+  sample counts are Godot's, Bend's and SGL3D's, never the game's, and the
+  dither turns each frame only while temporal antialiasing resolves it.
+  The stage keeps no history and holds its mask only while it runs. Only the directional
   light takes it: one light is one pass, where each local light would be a
   pass and a mask of its own, as Godot leaves positional lights out.
 - **Opaque and masked surfaces.** Direct, baked and ambient light are computed

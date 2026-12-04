@@ -20,7 +20,9 @@
 // opacity; `blur` is 1 only while temporal antialiasing resolves the
 // dither, which SGL3D's interleaved gradient noise turns by the frame
 // (noise.wgsl); the surface thickness is Godot's default, a constant; a
-// texel outside the target is not written; the debug edge flag is dropped;
+// texel outside the target is not written; the wave at the light's own
+// pixel, which has no march, writes that pixel lit and nothing else (#949);
+// the debug edge flag is dropped;
 // and the averaged and fading tests are one loop of four tests a step, a
 // bucket each, with the same results: Godot's per-test loops, whose bucket
 // is a dynamic index into a vector, cost twice as much through Metal (5.3
@@ -156,6 +158,20 @@ fn contact_shadows(@builtin(workgroup_id) workgroup_id:vec3<u32>,@builtin(local_
  let light=params.light_coordinate;
 
  let converging=-(light.w); // 1 converging rays, -1 diverging rays, 0 parrella rays (orthogonal)
+
+ // The wave at the light's own pixel (`xy` 0 in organise_groups, where
+ // every one of its waves starts) has no march: it would interpolate over
+ // no distance, 0 by 0 where the light lies on a pixel's centre. Nothing
+ // on screen lies between that pixel and the light, so it is lit, and no
+ // other wave reaches it. Its first invocation writes it; the condition is
+ // the workgroup's, so the barrier below stays in uniform control flow.
+ if converging!=0.0 && all(group_offset*WAVE_SIZE+params.light_offset==vec2(0)) {
+  let light_pixel=vec2<i32>(floor(light.xy));
+  if group_id==0 && thread_id==0 && all(light_pixel>=vec2(0)) && all(light_pixel<params.screen_size) {
+   textureStore(output_shadow,light_pixel,vec4(1.0,0.0,0.0,1.0));
+  }
+  return;
+ }
  var group_start:vec2<f32>;
  var group_end:vec2<f32>;
  var pixel_pos:vec2<f32>;
