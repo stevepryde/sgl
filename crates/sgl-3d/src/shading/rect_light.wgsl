@@ -71,18 +71,58 @@ fn rect_light_frame(n:vec3<f32>,v:vec3<f32>,center:vec3<f32>,half_width:vec3<f32
 // from the fit's table (ltc_code's LTC_Evaluate; Hill and Heitz 2016,
 // slides 87-102).
 fn ltc_integrate_quad(frame:RectLightFrame,inverse:mat3x3<f32>)->f32 {
- let c=inverse*frame.center;
- let w=inverse*frame.half_width;
- let h=inverse*frame.half_height;
+ let form=ltc_quad_form(inverse*frame.center,inverse*frame.half_width,inverse*frame.half_height);
+ return ltc_horizon_clip(form,form.z);
+}
+// The unclipped vector form factor of the rectangle of centre `c` and half
+// extents `w` and `h`, relative to the point it lights, in the winding
+// ltc_integrate_quad's frame gives it: toward the face when that frame's
+// basis (rect_light_frame, a reflection) maps it.
+fn ltc_quad_form(c:vec3<f32>,w:vec3<f32>,h:vec3<f32>)->vec3<f32> {
  let l0=normalize(c+w-h);
  let l1=normalize(c-w-h);
  let l2=normalize(c-w+h);
  let l3=normalize(c+w+h);
- let form=ltc_integrate_edge_vec(l0,l1)+ltc_integrate_edge_vec(l1,l2)+ltc_integrate_edge_vec(l2,l3)+ltc_integrate_edge_vec(l3,l0);
+ return ltc_integrate_edge_vec(l0,l1)+ltc_integrate_edge_vec(l1,l2)+ltc_integrate_edge_vec(l2,l3)+ltc_integrate_edge_vec(l3,l0);
+}
+// The form factor of a light of vector form factor `form` whose component
+// along the receiving normal is `z`: the horizon-clipped sphere of that
+// vector form factor, from the fit's table.
+fn ltc_horizon_clip(form:vec3<f32>,z:f32)->f32 {
  let size=length(form);
  if size<=0. {
   return 0.;
  }
- let uv=vec2(form.z/size*.5+.5,size)*LTC_LUT_SCALE+LTC_LUT_BIAS;
+ let uv=vec2(z/size*.5+.5,size)*LTC_LUT_SCALE+LTC_LUT_BIAS;
  return size*textureSampleLevel(lookup_tables,environment_sampler,uv,LOOKUP_LTC_WEIGHTS_LAYER,0.).w;
+}
+// A rectangle's vector form factor at a receiver: its face's, of centre
+// `center` and half extents `half_width` and `half_height` relative to the
+// receiver, in world space, toward the face, which no receiving normal
+// clips; for any unit normal n, ltc_horizon_clip(form, n·form) is the
+// face's form factor about n, as ltc_integrate_quad gives it in n's frame.
+fn rect_light_form(center:vec3<f32>,half_width:vec3<f32>,half_height:vec3<f32>)->vec3<f32> {
+ // rect_light_frame's basis is a reflection, which reverses the cross
+ // products the edges sum, so world space takes the sum reversed.
+ return -ltc_quad_form(center,half_width,half_height);
+}
+// The cosine at unit normal `n` of the direction from which a rectangle of
+// vector form factor `form` (rect_light_form) lights it on average: the
+// sphere of that vector form factor, which ltc_horizon_clip clips, of
+// angular radius asin(√|form|) about the form's direction (Hill and Heitz
+// 2016), shows above n's horizon the band of polar angles from its nearest
+// edge to its farthest or the horizon, whichever is nearer, and this is the
+// cosine at that band's middle. A face whole above the horizon gives the
+// form's own direction, its vector irradiance; one that sinks below it
+// gives a cosine that falls to 0 as the last of the sphere sets, where its
+// clipped form factor does; one wholly below gives 0 (D-125).
+fn rect_light_cosine(form:vec3<f32>,n:vec3<f32>)->f32 {
+ let size=length(form);
+ if size<=0. {
+  return 0.;
+ }
+ let polar=acos(clamp(dot(n,form)/size,-1.,1.));
+ let radius=asin(sqrt(min(size,1.)));
+ let middle=(polar-radius+min(polar+radius,1.57079632679))*.5;
+ return saturate(cos(middle));
 }

@@ -135,20 +135,23 @@ fn occlusion_multiscatter(nv:f32,roughness:f32,visibility:f32,f0:vec3<f32>)->vec
  return specular_occlusion(nv,roughness,false,visibility,f0);
 }
 // The share of a direct light that a surface's material occlusion
-// `visibility` lets reach it, at cosine `nl` between its mapped normal and
-// the direction to the light: Filament ef1a133's computeMicroShadowing
-// (shaders/src/surface_lighting.fs 86-91; Apache-2.0, see
-// LICENSE-filament.txt. Modified: translated to WGSL, and full visibility
-// returns 1 unevaluated), Chan 2018, "Material Advances in Call of Duty:
-// WWII". A cosine-weighted cone of visibility v has cos² of its half-angle
-// 1 − v, so a light reaches the surface where N·L exceeds √(1 − v), fading
-// in quadratically below that. glTF's occlusion leaves direct light alone;
-// SGL3D departs from it as Filament does, for every light (D-66).
+// `visibility` lets reach a lobe, at cosine `nl` between that lobe's normal
+// and the direction it takes the light from: Filament ef1a133's
+// computeMicroShadowing (shaders/src/surface_lighting.fs 86-91; Apache-2.0,
+// see LICENSE-filament.txt. Modified: translated to WGSL, full visibility
+// returns 1 unevaluated, and visibility below 1 is not clamped to 0.9999,
+// so the share tends to 1 as visibility does at every N·L above 0, D-125),
+// Chan 2018, "Material Advances in Call of Duty: WWII". A cosine-weighted
+// cone of visibility v has cos² of its half-angle 1 − v, so a light
+// reaches the surface where N·L exceeds √(1 − v), fading in quadratically
+// below that. glTF's occlusion leaves direct light alone; SGL3D departs
+// from it as Filament does, for every light (D-66). Below 1, 1 − v in f32
+// is at least 2⁻²⁴, so the aperture stays finite.
 fn occlusion_micro_shadow(nl:f32,visibility:f32)->f32 {
  if visibility>=1. {
   return 1.;
  }
- let aperture=inverseSqrt(1.-min(visibility,.9999));
+ let aperture=inverseSqrt(1.-visibility);
  let micro_shadow=saturate(nl*aperture);
  return micro_shadow*micro_shadow;
 }

@@ -350,16 +350,14 @@ fn surface_ibl_weights(surface:Surface,reflectance:SurfaceReflectance)->PbrIblWe
 }
 // The light one sample brings to a surface, as Filament's
 // surfaceShading(PixelParams, Light), its front lobes at the sample's
-// visibility times the micro-shadowing its material's occlusion casts at
-// the direction to the light (occlusion_micro_shadow, on the mapped normal,
-// toward a rectangle's centre), as Filament scales its whole visibility,
-// and its transmitted lobe, lit from the other side, at its back side's
-// visibility alone (LightSample.transmitted_visibility); a rectangle's
-// integrated over its face (surface_rect_light,
-// surface_rect_light_transmitted).
+// visibility, each micro-shadowed by its material's occlusion at its own
+// cosine (surface_direct_brdf, surface_rect_light; D-66, D-125), and its
+// transmitted lobe, lit from the other side, at its back side's visibility
+// alone (LightSample.transmitted_visibility); a rectangle's integrated over
+// its face (surface_rect_light, surface_rect_light_transmitted).
 fn surface_direct_light(surface:Surface,reflectance:SurfaceReflectance,light:LightSample)->vec3<f32> {
  var lit=vec3(0.);
- let front=light.visibility*occlusion_micro_shadow(saturate(dot(surface.normal,light.direction)),surface.occlusion);
+ let front=light.visibility;
  if light.rect!=NO_RECT_LIGHT {
   let rect=lights[light.rect];
   if front>0. {
@@ -475,10 +473,16 @@ fn surface_diffuse_coupling(surface:Surface,reflectance:SurfaceReflectance,direc
 // specular lobes, base, sheen and coat, as Godot's light_compute applies
 // light_specular, and the sheen's and coat's dimming of the base
 // (surface_sheen_dimming, surface_coat_dimming); a diffuse-only light (0)
-// evaluates none of them and lights the base whole.
+// evaluates none of them and lights the base whole. Each lobe takes the
+// micro-shadowing the surface's occlusion casts (occlusion_micro_shadow) at
+// the cosine it takes the light at, on its own normal: the diffuse and
+// sheen at the centre's, the base specular at its representative point's,
+// the coat's on the coat normal (D-66, D-125), so a lobe a light reaches
+// is shadowed less as the occlusion nears 1, and whole at 1.
 fn surface_direct_brdf(surface:Surface,reflectance:SurfaceReflectance,light_direction:vec3<f32>,size:f32,specular:f32)->vec3<f32> {
  let cosine=clamp(dot(surface.normal,light_direction),0.,1.);
- var base=reflectance.diffuse/3.14159265359*surface_diffuse_coupling(surface,reflectance,light_direction)*cosine;
+ let shadowed_cosine=cosine*occlusion_micro_shadow(cosine,surface.occlusion);
+ var base=reflectance.diffuse/3.14159265359*surface_diffuse_coupling(surface,reflectance,light_direction)*shadowed_cosine;
  if specular>0. {
   var reflected=reflect(-surface.view,surface.normal);
   if surface.anisotropy.w>0. {
@@ -487,11 +491,11 @@ fn surface_direct_brdf(surface:Surface,reflectance:SurfaceReflectance,light_dire
   let sized=pbr_sized_light(light_direction,size,reflected,surface.view,surface.roughness);
   let lobe=pbr_anisotropic_specular(surface.normal,surface.view,sized.direction,surface.roughness,reflectance.f0,reflectance.f90,surface.anisotropy);
   let lobe_cosine=clamp(dot(surface.normal,sized.direction),0.,1.);
-  base+=lobe*reflectance.multiscatter*sized.intensity*lobe_cosine*specular;
+  base+=lobe*reflectance.multiscatter*sized.intensity*lobe_cosine*occlusion_micro_shadow(lobe_cosine,surface.occlusion)*specular;
  }
  if sheens_enabled && any(surface.sheen>vec3(0.)) {
   let sheen=sheen_lobe(surface.sheen,surface.sheen_roughness,surface.normal,surface.view,light_direction);
-  base=base*surface_sheen_dimming(reflectance,specular)+sheen*cosine*specular;
+  base=base*surface_sheen_dimming(reflectance,specular)+sheen*shadowed_cosine*specular;
  }
  if surface.coat<=0. {
   return base;
@@ -502,18 +506,19 @@ fn surface_direct_brdf(surface:Surface,reflectance:SurfaceReflectance,light_dire
   let sized=pbr_sized_light(light_direction,size,reflect(-surface.view,coat_normal),surface.view,surface.coat_roughness);
   let coat_specular=pbr_ggx_specular(coat_normal,surface.view,sized.direction,surface.coat_roughness,vec3(.04),1.);
   let coat_cosine=clamp(dot(coat_normal,sized.direction),0.,1.);
-  coat=surface.coat*coat_specular*sized.intensity*coat_cosine*specular;
+  coat=surface.coat*coat_specular*sized.intensity*coat_cosine*occlusion_micro_shadow(coat_cosine,surface.occlusion)*specular;
  }
  return base*surface_coat_dimming(reflectance,specular)+coat;
 }
-// The most lobes a rectangle light evaluates: the diffuse, the base
-// specular and a coat's.
-const RECT_LIGHT_LOBES:i32=3;
+// The most specular lobes a rectangle light evaluates: the base's and a
+// coat's.
+const RECT_LIGHT_SPECULAR_LOBES:i32=2;
 // What rectangle `rect`'s face brings to a surface per unit of its luminance:
 // Bevy 9d12036's rect_light (crates/bevy_pbr/src/render/pbr_lighting.wesl,
 // MIT OR Apache-2.0, src/LICENSE-bevy.txt), its lobes layered as
 // surface_direct_brdf layers a punctual light's. Lambertian diffuse is the
-// face's form factor, coupled to the specular toward the face's centre,
+// face's form factor (rect_light_form, clipped at the base normal's
+// horizon), coupled to the specular toward the face's centre,
 // `center_direction` (surface_diffuse_coupling); the base GGX lobe and the
 // coat's integrate the fit at their roughness and N.V (rect_light.wgsl),
 // weighted by its magnitude and Fresnel, the base with its multiple
@@ -523,42 +528,51 @@ const RECT_LIGHT_LOBES:i32=3;
 // `specular` weights it (surface_coat_dimming). A
 // rectangle neither lights a sheen nor dims the base beneath one, as
 // three.js r185's directRectArea (2431a09 PhysicalLightingModel.js
-// 637–689) takes none, Filament having no rectangle lights.
+// 637–689) takes none, Filament having no rectangle lights. The base's
+// lobes take the micro-shadowing the surface's occlusion casts at the
+// cosine the face lights the base normal from on average
+// (rect_light_cosine), the coat's at the coat normal's, so a face partly
+// above a normal's horizon is shadowed by the part it shows (D-125).
 fn surface_rect_light(surface:Surface,reflectance:SurfaceReflectance,rect:Light,center_direction:vec3<f32>,specular:f32)->vec3<f32> {
  let center=rect.position-surface.position;
  let half_height=light_rect_half_height(rect);
- // Lobes in turn: diffuse, then with specular the base GGX lobe, then a
- // coat's.
- var lobes=1;
- if specular>0. {
-  lobes=select(2,3,surface.coat>0.);
- }
- var base=vec3(0.);
+ let form=rect_light_form(center,rect.half_width,half_height);
+ var base=reflectance.diffuse*surface_diffuse_coupling(surface,reflectance,center_direction)*ltc_horizon_clip(form,dot(surface.normal,form));
  var coat=vec3(0.);
- let diffuse=reflectance.diffuse*surface_diffuse_coupling(surface,reflectance,center_direction);
- for (var lobe=0;lobe<min(lobes,RECT_LIGHT_LOBES);lobe++) {
-  let coat_lobe=lobe==2;
+ // Specular lobes in turn: the base GGX lobe, then a coat's.
+ var lobes=0;
+ if specular>0. {
+  lobes=select(1,2,surface.coat>0.);
+ }
+ for (var lobe=0;lobe<min(lobes,RECT_LIGHT_SPECULAR_LOBES);lobe++) {
+  let coat_lobe=lobe==1;
   let n=select(surface.normal,surface.coat_normal,coat_lobe);
-  var inverse=mat3x3(vec3(1.,0.,0.),vec3(0.,1.,0.),vec3(0.,0.,1.));
-  var weight=diffuse;
-  if lobe>0 {
-   // Three.js LTC_Uv saturates N.V before sqrt(1-N.V); unit vectors can round above 1.
-   let fit=rect_light_fit(select(surface.roughness,surface.coat_roughness,coat_lobe),saturate(dot(n,surface.view)));
-   inverse=fit.inverse;
-   let scattering=select(reflectance.multiscatter,vec3(1.),coat_lobe);
-   weight=rect_light_specular_weight(fit,select(reflectance.f0,vec3(.04),coat_lobe),select(reflectance.f90,1.,coat_lobe))*scattering*specular;
-  }
-  let value=weight*ltc_integrate_quad(rect_light_frame(n,surface.view,center,rect.half_width,half_height),inverse);
+  // Three.js LTC_Uv saturates N.V before sqrt(1-N.V); unit vectors can round above 1.
+  let fit=rect_light_fit(select(surface.roughness,surface.coat_roughness,coat_lobe),saturate(dot(n,surface.view)));
+  let scattering=select(reflectance.multiscatter,vec3(1.),coat_lobe);
+  let weight=rect_light_specular_weight(fit,select(reflectance.f0,vec3(.04),coat_lobe),select(reflectance.f90,1.,coat_lobe))*scattering*specular;
+  let value=weight*ltc_integrate_quad(rect_light_frame(n,surface.view,center,rect.half_width,half_height),fit.inverse);
   if coat_lobe {
    coat=surface.coat*value;
   } else {
    base+=value;
   }
  }
+ base*=surface_rect_micro_shadow(surface,form,surface.normal);
  if surface.coat<=0. {
   return base;
  }
- return base*surface_coat_dimming(reflectance,specular)+coat;
+ return base*surface_coat_dimming(reflectance,specular)+coat*surface_rect_micro_shadow(surface,form,surface.coat_normal);
+}
+// The micro-shadowing a surface's occlusion casts (occlusion_micro_shadow)
+// on its lobes about normal `n` under a rectangle of vector form factor
+// `form`, at the cosine the face lights `n` from on average
+// (rect_light_cosine), which full visibility does not evaluate.
+fn surface_rect_micro_shadow(surface:Surface,form:vec3<f32>,n:vec3<f32>)->f32 {
+ if surface.occlusion>=1. {
+  return 1.;
+ }
+ return occlusion_micro_shadow(rect_light_cosine(form,n),surface.occlusion);
 }
 // What rectangle `rect`'s face brings to the transmitted lobe of a surface
 // that passes diffuse light to its other side (surface_transmitted_brdf) per

@@ -1215,6 +1215,7 @@ Use the [current specs](README.md) for implementation and the
   2016, saturate(|N·L| + 2·occlusion² − 1)) was not taken: it is an artist's
   fit that returns N·L itself at an occlusion of 0.71 and black below N·L 0.5
   at 0.5, where Chan's follows from the cone the occlusion value stands for.
+  D-125 amends which cosine each lobe takes and drops Filament's clamp.
 - **D-67** Decision, 2026-11-19 (#825): Bend Studio's screen-space shadows
   sample joins RD-2's allowed sources. Both its files state Apache-2.0
   (© 2023 Sony Interactive Entertainment), the licence Filament and Diligent
@@ -3661,3 +3662,36 @@ Use the [current specs](README.md) for implementation and the
   and Filament share one kernel; so does SGL3D.
   Rationale: the clamp is exact geometry the search had dropped; the other
   two changes showed no defect to fix and cost or lost accuracy.
+- **D-125** Decision, 2026-12-05 (#941): micro-shadowing (D-66) scales each
+  front lobe at the cosine that lobe takes the light at, on its own normal,
+  where Filament ef1a133 scales the whole surface at the base normal's
+  cosine toward the light, and it leaves the occlusion unclamped below 1.
+  A punctual or sized light's diffuse and sheen take its centre's cosine on
+  the mapped normal, its base specular its representative point's
+  (`pbr_sized_light`), its coat its cosine on the coat normal. A
+  rectangle's base lobes take the cosine its face lights the mapped normal
+  from on average, its coat's the coat normal's: the face's vector form
+  factor stands for a sphere of angular radius asin(√|F|) about its
+  direction, the sphere its integral's horizon clip already takes (Hill
+  and Heitz 2016), and the cosine is at the middle of the band of polar
+  angles that sphere shows above the normal's horizon, which is the
+  vector irradiance's direction for a face whole above it and falls to 0
+  as the last of the face sets.
+  Why. A light reaches a surface where either normal faces it
+  (`light_faces`), and a sized light's specular and a rectangle's face
+  can lie above the base's horizon while its centre lies below; Filament
+  returns early there, but SGL3D lights a coat that faces it and the part
+  of a face that rises. At the base normal's cosine toward the centre,
+  clamped to 0, those lobes took 0 at any occlusion below 1 and their
+  whole light at 1, a step at an occlusion map's white. Filament's clamp
+  of the occlusion to 0.9999 also held the share there up to 1, where
+  SGL3D's full visibility returns 1, a step of up to 1 at a cosine below
+  0.01 (to a quarter at 0.005); unclamped, 1 − v is at least 2⁻²⁴ below 1,
+  so the aperture stays finite and the share tends to 1 with the
+  occlusion at every cosine above 0. Chan 2018 and Filament define the
+  term for one direction, and neither layers a coat or integrates an area
+  light under it, so this extends it rather than departing from a
+  reference's layering. Each lobe is lit in proportion to its own cosine,
+  so the share now follows the light each lobe takes.
+  Rationale: a material is lit continuously as its occlusion nears 1,
+  and each lobe is shadowed by the cone about its own normal.
