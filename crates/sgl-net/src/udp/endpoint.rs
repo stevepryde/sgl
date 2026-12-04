@@ -422,6 +422,11 @@ impl<T: DatagramTransport> Endpoint<T> {
         &self.transport
     }
 
+    #[cfg(test)]
+    pub(crate) const fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
     /// Returns the number of allocated peers. Handshake requests never change it.
     #[must_use]
     pub fn peer_count(&self) -> usize {
@@ -777,6 +782,87 @@ impl<T: DatagramTransport> Endpoint<T> {
         self.accepting_connections = false;
     }
 
+    /// The earliest time at which [`Self::poll`] or [`Self::flush`] would
+    /// do something with no datagram arriving and nothing new from the
+    /// caller: an event to report, a retransmission, keepalive, owed
+    /// acknowledgement or handshake retry to send, a held message to offer
+    /// again, a timeout or a close falling due, or work a flush left for
+    /// the next. A time not after the last poll or flush means at once;
+    /// `None` that nothing is pending, as on a server with no peers. An
+    /// event-driven caller sleeps until then, or until its socket is
+    /// readable.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub(crate) fn next_deadline_ms(&self) -> Option<u64> {
+        if !self.pending_events.is_empty() || !self.pending_disconnects.is_empty() {
+            return Some(self.now_ms);
+        }
+        self.peers
+            .values()
+            .map(|peer| self.peer_deadline_ms(peer))
+            .min()
+    }
+
+    /// [`Self::next_deadline_ms`] for one peer, which always has a
+    /// handshake retry or a keepalive ahead.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    fn peer_deadline_ms(&self, peer: &Peer) -> u64 {
+        let now_ms = self.now_ms;
+        let timeout = peer.last_receive_ms.saturating_add(self.config.timeout_ms);
+        if peer.handshake != Handshake::Connected {
+            let retry = if peer.handshake_send_blocked {
+                now_ms
+            } else {
+                peer.last_handshake_send_ms
+                    .saturating_add(self.config.handshake_retry_ms)
+            };
+            return retry.min(timeout);
+        }
+        let max_retransmits = peer.is_closing().then_some(self.config.close_retransmits);
+        let rto_ms = peer.rto_ms();
+        // What the next poll or flush takes as things stand: a held message
+        // offered again, an acknowledgement owed, and whatever a flush would
+        // send, which is what the last one left for its budget or a refused
+        // send.
+        let waiting = peer.ack_dirty()
+            || peer.latest.is_queued()
+            || (0..RELIABLE_LANES).any(|lane| {
+                peer.reliable[lane].holding()
+                    || peer
+                        .peek(lane, now_ms, rto_ms, max_retransmits, &[])
+                        .is_some()
+            });
+        if waiting {
+            return now_ms;
+        }
+        let resend = peer
+            .reliable
+            .iter()
+            .filter_map(|lane| lane.next_due_ms(rto_ms, max_retransmits))
+            .min();
+        let keepalive = peer.last_send_ms.saturating_add(self.config.keepalive_ms);
+        let sends = resend.map_or(keepalive, |resend| resend.min(keepalive));
+        if let Some(grace) = peer.close_grace {
+            return sends.min(grace.deadline_ms);
+        }
+        let stall_bound_ms = self.stall_bound_ms();
+        let stall = peer
+            .reliable
+            .iter()
+            .filter_map(|lane| lane.stall_deadline_ms(stall_bound_ms))
+            .min();
+        stall.map_or(sends, |stall| stall.min(sends)).min(timeout)
+    }
+
+    /// How long a lane's unheld fragment may go without anything of the
+    /// lane newly acknowledged before its peer is closed. Generous, as
+    /// `ENet`'s limits are: a stall `timeout_ms` tolerates ends within
+    /// `timeout_ms` of the fragment's first send, leaving more than
+    /// `timeout_ms + 2 * MAX_RTO_MS` for the peer to take it once it
+    /// answers again, so only a peer that never takes it is closed.
+    const fn stall_bound_ms(&self) -> u64 {
+        2 * (self.config.timeout_ms + MAX_RTO_MS)
+    }
+
     fn flush_peer(&mut self, id: u64, now_ms: u64) {
         let Some(handshake) = self.peers.get(&id).map(|peer| peer.handshake) else {
             return;
@@ -786,12 +872,7 @@ impl<T: DatagramTransport> Endpoint<T> {
             return;
         }
 
-        // Generous, as ENet's limits are: a stall `timeout_ms` tolerates
-        // ends within `timeout_ms` of the fragment's first send, leaving
-        // more than `timeout_ms + 2 * MAX_RTO_MS` for the peer to take it
-        // once it answers again, so only a peer that never takes it is
-        // closed.
-        let bound_ms = 2 * (self.config.timeout_ms + MAX_RTO_MS);
+        let bound_ms = self.stall_bound_ms();
         if self
             .peers
             .get(&id)
@@ -1273,13 +1354,12 @@ impl<T: DatagramTransport> Endpoint<T> {
         }
         peer.last_receive_ms = now_ms;
         let held = peer.held();
-        let samples = peer.acknowledge(acks, now_ms);
+        peer.acknowledge(acks, now_ms);
         let still_held = peer.held();
         self.outbound = (
             self.outbound.0 - (held.0 - still_held.0),
             self.outbound.1 - (held.1 - still_held.1),
         );
-        peer.update_rtt(&samples);
         let limits = InboundLimits {
             reliable: &self.config.reliable,
             global_messages: self.config.global_reliable_inbound_messages,
@@ -4129,6 +4209,114 @@ mod tests {
                 reason: DisconnectReason::TimedOut,
             }]
         );
+    }
+
+    /// Defect: a caller that sleeps until [`Endpoint::next_deadline_ms`]
+    /// missing a resend, a keepalive or the stall bound, or never sleeping.
+    /// Oracle: the resend times of RFC 6298 backoff from the unmeasured
+    /// 200 ms timeout (10, 210, 610 and 1,410 ms, then every second) and
+    /// netcode.md 12's stall bound, 22 s after the first send at the default
+    /// timeout, as the two tests above have them; and the same script
+    /// polled and flushed every millisecond. An endpoint polled and flushed
+    /// only when its peer's keepalive arrives (every 500 ms) or its own
+    /// deadline is due sends the same datagrams at the same times, closes
+    /// the peer at 22,010 ms and reports it at once, in at most one step
+    /// per keepalive either way and per resend.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn an_endpoint_woken_only_at_its_deadlines_keeps_its_timers() {
+        const CLOSED_AT_MS: u64 = 22_010;
+        const PEER_KEEPALIVE_MS: u64 = 500;
+        // The sent datagrams, when the close was reported, and the steps.
+        let run = |every_millisecond: bool| {
+            // A keepalive interval that puts none at the stall bound.
+            let config = EndpointConfig {
+                keepalive_ms: 270,
+                ..EndpointConfig::default()
+            };
+            let own_keepalive_ms = config.keepalive_ms;
+            let (mut server, source, nonces) = connected_server(config);
+            server
+                .send(1, Delivery::RELIABLE_ORDERED, b"never-acked")
+                .unwrap();
+            let (mut now, mut steps) = (10, 0_u64);
+            loop {
+                assert!(now < 2 * CLOSED_AT_MS, "never closed");
+                if now % PEER_KEEPALIVE_MS == 0 {
+                    server
+                        .transport
+                        .receive_acks(source, nonces, &[None; RELIABLE_LANES]);
+                }
+                let events = server.poll(now);
+                if !events.is_empty() {
+                    assert_eq!(
+                        events,
+                        [EndpointEvent::Disconnected {
+                            peer: 1,
+                            reason: DisconnectReason::TimedOut,
+                        }]
+                    );
+                    assert_eq!(server.next_deadline_ms(), None, "nothing is left");
+                    let sent: Vec<_> = server
+                        .transport
+                        .sent
+                        .iter()
+                        .map(|datagram| (datagram.now_ms, datagram.bytes.clone()))
+                        .collect();
+                    return (sent, now, steps, own_keepalive_ms);
+                }
+                server.flush(now);
+                steps += 1;
+                let arrival = (now / PEER_KEEPALIVE_MS + 1) * PEER_KEEPALIVE_MS;
+                let due = server
+                    .next_deadline_ms()
+                    .expect("a peer has a keepalive ahead");
+                now = if every_millisecond {
+                    now + 1
+                } else {
+                    due.min(arrival).max(now + 1)
+                };
+            }
+        };
+        let (reference, reference_closed, ..) = run(true);
+        let (sent, closed, steps, own_keepalive_ms) = run(false);
+        assert_eq!(sent, reference);
+        // The flush at the bound closes the peer; the next poll reports it.
+        assert_eq!(
+            (closed, reference_closed),
+            (CLOSED_AT_MS + 1, CLOSED_AT_MS + 1)
+        );
+        let resends: Vec<_> = sent
+            .iter()
+            .filter(|(_, bytes)| match packet::parse(bytes, MAGIC) {
+                Some(Parsed::Payload { mut items, .. }) => items.next().is_some(),
+                _ => false,
+            })
+            .map(|(now_ms, _)| *now_ms)
+            .collect();
+        let expected: Vec<u64> = [10, 210, 610]
+            .into_iter()
+            .chain((1_410..CLOSED_AT_MS).step_by(1_000))
+            .collect();
+        assert_eq!(resends, expected);
+        let disconnects: Vec<_> = sent
+            .iter()
+            .filter(|(_, bytes)| {
+                matches!(
+                    packet::parse(bytes, MAGIC),
+                    Some(Parsed::Control {
+                        kind: Kind::Disconnect,
+                        ..
+                    })
+                )
+            })
+            .map(|(now_ms, _)| *now_ms)
+            .collect();
+        assert_eq!(disconnects, [CLOSED_AT_MS; DISCONNECT_SENDS]);
+        let bound = CLOSED_AT_MS / PEER_KEEPALIVE_MS
+            + CLOSED_AT_MS / own_keepalive_ms
+            + expected.len() as u64
+            + 2;
+        assert!(steps <= bound, "{steps} steps, at most {bound}");
     }
 
     #[wasm_bindgen_test(unsupported = test)]

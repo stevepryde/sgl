@@ -3,6 +3,15 @@
 //! The worker owns [`UdpServer`] and its socket. The simulation interacts only
 //! with bounded queues, matching the WebSocket worker ownership model.
 //!
+//! The worker sleeps on its socket's readiness (mio) until a datagram
+//! arrives, the caller queues a command (a send, a disconnect, stopping
+//! admission), or the endpoint's next timer is due
+//! ([`Endpoint::next_deadline_ms`]: a retransmission, a keepalive, a
+//! timeout, a close), and then takes a turn. Turns are never closer
+//! together than [`ThreadedUdpConfig::poll_interval`], which is also how
+//! long work one turn leaves for the next waits, so the endpoint's
+//! per-poll and per-flush bounds stay rates.
+//!
 //! The command queue is the only admission point the caller sees: `send`
 //! refuses with [`SendError::WouldBlock`] once a lane's allowance is full,
 //! and the worker moves a message to the endpoint only when the endpoint
@@ -45,8 +54,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use mio::{Events, Poll, Token, Waker};
+
 use super::session::server_events;
-use super::{DatagramTransport, Endpoint, EndpointConfig, UdpServer};
+use super::{DatagramTransport, Endpoint, EndpointConfig, UdpServer, UdpSocketTransport};
 use crate::lanes::InboundUsage;
 use crate::{
     ConnectionId, Delivery, DisconnectReason, Lane, RELIABLE_LANES, ReliableCapacity,
@@ -57,7 +68,15 @@ use crate::{
 /// [`ReliableConfig`].
 #[derive(Debug, Clone, Copy)]
 pub struct ThreadedUdpConfig {
-    /// How long the worker sleeps between turns.
+    /// The least time between two worker turns. The worker sleeps until a
+    /// datagram arrives, the caller queues a command or an endpoint timer
+    /// is due, and then takes a turn at once if the last began at least
+    /// this long ago, or as soon as it has. Work a turn leaves for the next
+    /// (sends past a per-flush budget, an acknowledgement's repeat, a
+    /// message its lane has no room for) waits this long too. One turn is
+    /// one endpoint poll and flush, so `EndpointConfig`'s per-poll and
+    /// per-flush bounds are at most that many in each interval. Zero takes
+    /// a turn for every wake and retries left-over work without pause.
     pub poll_interval: Duration,
 }
 
@@ -551,6 +570,16 @@ impl CommandQueue {
         self.caller_lock().stop_admission = true;
     }
 
+    /// Whether the next turn has commands to move, begin or finish: what
+    /// the last turn's endpoint refused, and what the caller queued since.
+    fn pending(&self) -> bool {
+        let state = self.lock();
+        state.stop_admission
+            || !state.peers.is_empty()
+            || !state.disconnects.is_empty()
+            || !state.closing.is_empty()
+    }
+
     /// Moves queued commands to `endpoint` and returns the disconnected
     /// connections with nothing left to move, or whose deadline has passed,
     /// each with its deadline, for the worker to close after the lock is
@@ -685,9 +714,22 @@ pub struct ThreadedUdpServer {
     local_addr: SocketAddr,
     commands: Arc<CommandQueue>,
     ingress: Arc<IngressHub>,
-    shutdown: Arc<AtomicBool>,
+    signal: Arc<Signal>,
+    waker: Waker,
     worker: Option<JoinHandle<()>>,
 }
+
+/// What a server and its worker share besides the queues.
+#[derive(Default)]
+struct Signal {
+    /// A wake is in flight; the worker clears it before each turn.
+    woken: AtomicBool,
+    /// The server is shutting down: close the endpoint and exit.
+    stop: AtomicBool,
+}
+
+const SOCKET: Token = Token(0);
+const WAKER: Token = Token(1);
 
 impl ThreadedUdpServer {
     /// Bind synchronously so startup failure remains fatal to the caller.
@@ -713,14 +755,18 @@ impl ThreadedUdpServer {
     ) -> io::Result<Self> {
         let reliable = net_config.reliable.clone();
         let close_grace_ms = net_config.close_grace_ms;
-        let endpoint = UdpServer::bind(addr, net_config)?;
+        let poll = Poll::new()?;
+        let waker = Waker::new(poll.registry(), WAKER)?;
+        let mut transport = UdpSocketTransport::bind(addr)?;
+        transport.register(poll.registry(), SOCKET)?;
+        let endpoint = UdpServer::over(transport, net_config)?;
         let local_addr = endpoint.local_addr()?;
         let commands = Arc::new(CommandQueue::new(&reliable, close_grace_ms));
         let worker_commands = Arc::clone(&commands);
         let ingress = Arc::new(IngressHub::new(&reliable));
         let worker_ingress = Arc::clone(&ingress);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let worker_shutdown = Arc::clone(&shutdown);
+        let signal = Arc::new(Signal::default());
+        let worker_signal = Arc::clone(&signal);
         let worker = thread::Builder::new()
             .name("sgl-udp-server".into())
             .spawn(move || {
@@ -728,7 +774,8 @@ impl ThreadedUdpServer {
                     endpoint,
                     &worker_commands,
                     &worker_ingress,
-                    &worker_shutdown,
+                    &worker_signal,
+                    poll,
                     worker_config.poll_interval,
                 );
             })?;
@@ -736,7 +783,8 @@ impl ThreadedUdpServer {
             local_addr,
             commands,
             ingress,
-            shutdown,
+            signal,
+            waker,
             worker: Some(worker),
         })
     }
@@ -749,8 +797,18 @@ impl ThreadedUdpServer {
     /// Stops the worker, abandons queued sends and notifies its peers. Poll
     /// afterwards to receive the remaining messages and local ends.
     pub fn shutdown(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.signal.stop.store(true, Ordering::SeqCst);
+        let _ = self.waker.wake();
         self.join_worker();
+    }
+
+    /// Wakes the worker for a command just queued. A wake already in
+    /// flight covers this one: the worker clears it before the turn that
+    /// reads the queue.
+    fn wake_worker(&self) {
+        if !self.signal.woken.swap(true, Ordering::SeqCst) && self.waker.wake().is_err() {
+            self.signal.woken.store(false, Ordering::SeqCst);
+        }
     }
 
     fn join_worker(&mut self) {
@@ -776,7 +834,9 @@ impl ServerIo for ThreadedUdpServer {
         delivery: Delivery,
         payload: &[u8],
     ) -> Result<(), SendError> {
-        self.commands.send(conn, delivery, payload)
+        self.commands.send(conn, delivery, payload)?;
+        self.wake_worker();
+        Ok(())
     }
 
     fn capacity(&self, conn: ConnectionId, lane: Lane) -> ReliableCapacity {
@@ -787,10 +847,12 @@ impl ServerIo for ThreadedUdpServer {
 
     fn disconnect(&mut self, conn: ConnectionId, _now_ms: u64) {
         disconnect_by_caller(&self.commands, &self.ingress, conn);
+        self.wake_worker();
     }
 
     fn stop_admission(&mut self) {
         self.commands.stop_admission();
+        self.wake_worker();
     }
 }
 
@@ -814,15 +876,63 @@ fn run_worker(
     mut endpoint: UdpServer,
     commands: &CommandQueue,
     ingress: &IngressHub,
-    shutdown: &AtomicBool,
+    signal: &Signal,
+    mut poll: Poll,
     poll_interval: Duration,
 ) {
     let started = Instant::now();
-    while !shutdown.load(Ordering::Acquire) {
-        let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut events = Events::with_capacity(4);
+    while !signal.stop.load(Ordering::SeqCst) {
+        // A command queued from here on may miss this turn, so its wake
+        // must reach the wait below.
+        signal.woken.store(false, Ordering::SeqCst);
+        let turn = Instant::now();
+        let now_ms = u64::try_from(turn.duration_since(started).as_millis()).unwrap_or(u64::MAX);
         worker_tick(&mut endpoint, commands, ingress, now_ms);
-        thread::sleep(poll_interval);
+        // A poll that stopped at its datagram bound left datagrams whose
+        // readiness was already reported.
+        let deadline_ms = if endpoint.endpoint().transport().drained() {
+            next_turn_ms(endpoint.endpoint(), commands)
+        } else {
+            Some(now_ms)
+        };
+        // No turn begins before `earliest`; an interval past the clock's
+        // range never elapses.
+        let earliest = turn.checked_add(poll_interval);
+        let reached = |earliest: Option<Instant>| earliest.is_some_and(|at| Instant::now() >= at);
+        // The next turn: when the deadline is due, or at the first wake
+        // before it, and in either case no sooner than `earliest`.
+        let mut wake_at = deadline_ms
+            .and_then(|ms| started.checked_add(Duration::from_millis(ms)))
+            .and_then(|due| earliest.map(|earliest| due.max(earliest)));
+        loop {
+            let timeout = wake_at.map(|at| at.saturating_duration_since(Instant::now()));
+            if let Err(error) = poll.poll(&mut events, timeout)
+                && error.kind() != io::ErrorKind::Interrupted
+            {
+                // Readiness itself failed: nothing can be served, and
+                // dropping the endpoint ends every peer.
+                return;
+            }
+            if signal.stop.load(Ordering::SeqCst) || reached(earliest) {
+                break;
+            }
+            wake_at = earliest;
+        }
     }
+}
+
+/// When the worker's next turn is due with no datagram arriving and no
+/// wake from the caller: at once (a time not after now) while commands wait
+/// for the endpoint, else at the endpoint's next deadline.
+fn next_turn_ms<T: DatagramTransport>(
+    endpoint: &Endpoint<T>,
+    commands: &CommandQueue,
+) -> Option<u64> {
+    if commands.pending() {
+        return Some(0);
+    }
+    endpoint.next_deadline_ms()
 }
 
 /// One worker turn at `now_ms`: surface the endpoint's events into the
@@ -878,6 +988,7 @@ fn worker_tick<S: WorkerEndpoint>(
 mod tests {
     use super::*;
     use crate::memory::{SOLO_CONNECTION, memory_duplex};
+    use crate::udp::packet::{self, Kind, Nonces, Parsed};
     use crate::udp::simulated::{SimulatedConfig, SimulatedNetwork};
     use crate::udp::{ClientEndpoint, ServerEndpoint};
     use crate::{ClientEvent, ClientIo};
@@ -945,6 +1056,198 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         panic!("peer received no disconnect before the 10 s timeout");
+    }
+
+    /// A worker interval long enough to tell a wake from a scheduled turn.
+    const SLOW_INTERVAL: Duration = Duration::from_millis(600);
+    /// The time between probes: longer than the interval, so the worker is
+    /// idle and owes no spacing, and 200 ms further round a 600 ms cycle
+    /// each time, so three probes fall 200 ms apart in it.
+    const PROBE_GAP: Duration = Duration::from_millis(800);
+    /// A wake's allowance on a busy machine; under the 200 ms between the
+    /// probes' places in a cycle, so a worker that turns on a fixed 600 ms
+    /// cycle answers at most one probe of three this fast.
+    const PROMPT: Duration = Duration::from_millis(150);
+
+    /// Defect (#994): a worker that sleeps `poll_interval` between turns
+    /// whatever arrives, so a datagram waits up to that long to be read
+    /// and answered. Oracle: netcode.md 2, the worker wakes for its
+    /// socket's readiness. Over real loopback, with a 600 ms interval, each
+    /// of three connect requests sent 800 ms apart to an idle worker is
+    /// answered with its challenge within 150 ms.
+    #[test]
+    fn an_idle_worker_answers_a_datagram_at_once() {
+        let config = EndpointConfig::default();
+        let server = ThreadedUdpServer::bind_addr(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            config.clone(),
+            ThreadedUdpConfig {
+                poll_interval: SLOW_INTERVAL,
+            },
+        )
+        .unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        for nonce in 1..=3 {
+            thread::sleep(PROBE_GAP);
+            let mut request = Vec::new();
+            packet::control(
+                &mut request,
+                config.magic,
+                Kind::ConnectRequest,
+                Nonces {
+                    client: nonce,
+                    server: 0,
+                },
+            );
+            let sent = Instant::now();
+            socket.send_to(&request, server.local_addr()).unwrap();
+            let mut answer = [0; 64];
+            let (length, _) = socket.recv_from(&mut answer).expect("a challenge");
+            let waited = sent.elapsed();
+            assert!(matches!(
+                packet::parse(&answer[..length], config.magic),
+                Some(Parsed::Control { kind: Kind::ConnectChallenge, nonces })
+                    if nonces.client == nonce
+            ));
+            assert!(waited <= PROMPT, "request {nonce} waited {waited:?}");
+        }
+    }
+
+    /// Defect: a worker that waits for readiness with datagrams still
+    /// unread. Readiness is reported once per arrival, so a datagram left
+    /// by a poll that stopped at `max_datagrams_per_poll` raises none, and
+    /// would wait for the next arrival. Oracle: netcode.md 2 and 8, a poll
+    /// reads a bounded number of datagrams and the worker's turns are
+    /// `poll_interval` apart. Over real loopback, with one datagram a poll
+    /// and a 600 ms interval, two requests sent together to an idle worker
+    /// are both answered: the first within 150 ms, the second by the next
+    /// turn, no sooner than 600 ms after it was sent.
+    #[test]
+    fn a_datagram_past_the_poll_bound_is_read_on_the_next_turn() {
+        let config = EndpointConfig {
+            max_datagrams_per_poll: 1,
+            ..EndpointConfig::default()
+        };
+        let server = ThreadedUdpServer::bind_addr(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            config.clone(),
+            ThreadedUdpConfig {
+                poll_interval: SLOW_INTERVAL,
+            },
+        )
+        .unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        thread::sleep(PROBE_GAP);
+        let sent = Instant::now();
+        for nonce in [1, 2] {
+            let mut request = Vec::new();
+            packet::control(
+                &mut request,
+                config.magic,
+                Kind::ConnectRequest,
+                Nonces {
+                    client: nonce,
+                    server: 0,
+                },
+            );
+            socket.send_to(&request, server.local_addr()).unwrap();
+        }
+        let mut answer = [0; 64];
+        let mut waits = [Duration::ZERO; 2];
+        for (nonce, waited) in (1..).zip(&mut waits) {
+            let (length, _) = socket.recv_from(&mut answer).expect("a challenge");
+            *waited = sent.elapsed();
+            assert!(matches!(
+                packet::parse(&answer[..length], config.magic),
+                Some(Parsed::Control { kind: Kind::ConnectChallenge, nonces })
+                    if nonces.client == nonce
+            ));
+        }
+        assert!(waits[0] <= PROMPT, "the first waited {:?}", waits[0]);
+        assert!(waits[1] >= SLOW_INTERVAL, "the second took {:?}", waits[1]);
+    }
+
+    /// Defect (#994): a worker that leaves a queued message until its next
+    /// scheduled turn; or one that, woken by every datagram, takes turns
+    /// closer together than `poll_interval`, so the endpoint's per-poll and
+    /// per-flush bounds stop being rates. Oracle: netcode.md 2, the worker
+    /// wakes for the caller's commands and keeps its turns `poll_interval`
+    /// apart. Over real loopback, with a 600 ms interval and keepalives a
+    /// minute apart: the handshake's two server turns (the request's and
+    /// the confirm's) take at least 600 ms, and each of three unreliable
+    /// messages queued 800 ms apart on the idle connection reaches the
+    /// client within 150 ms.
+    #[test]
+    fn an_idle_worker_sends_a_queued_message_at_once_and_keeps_its_turns_apart() {
+        let config = EndpointConfig {
+            keepalive_ms: 60_000,
+            timeout_ms: 120_000,
+            ..EndpointConfig::default()
+        };
+        let mut server = ThreadedUdpServer::bind_addr(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            config.clone(),
+            ThreadedUdpConfig {
+                poll_interval: SLOW_INTERVAL,
+            },
+        )
+        .unwrap();
+        let started = Instant::now();
+        let now = || u64::try_from(started.elapsed().as_millis()).unwrap();
+        let mut client =
+            super::super::UdpClient::connect_with_nonce(server.local_addr(), config, 0, 73)
+                .unwrap();
+        let (mut conn, mut client_connected) = (None, false);
+        while conn.is_none() || !client_connected {
+            assert!(started.elapsed() < Duration::from_secs(5), "no handshake");
+            for event in server.poll(now()) {
+                if let ServerEvent::Connected { conn: connected } = event {
+                    conn = Some(connected);
+                }
+            }
+            client_connected |= client.poll(now()).contains(&ClientEvent::Connected);
+            client.flush(now());
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            started.elapsed() >= SLOW_INTERVAL,
+            "connected after {:?}",
+            started.elapsed()
+        );
+        let conn = conn.expect("connected");
+
+        // A confirm the client repeated may still be answered, one interval
+        // after the turn that connected it.
+        thread::sleep(SLOW_INTERVAL);
+        for number in 0..3_u8 {
+            thread::sleep(PROBE_GAP);
+            let sent = Instant::now();
+            server
+                .send(conn, Delivery::Unreliable(Lane::DEFAULT), &[number])
+                .unwrap();
+            let waited = loop {
+                let events = client.poll(now());
+                if !events.is_empty() {
+                    assert_eq!(
+                        events,
+                        [ClientEvent::Message {
+                            delivery: Delivery::Unreliable(Lane::DEFAULT),
+                            payload: vec![number],
+                        }]
+                    );
+                    break sent.elapsed();
+                }
+                assert!(sent.elapsed() < Duration::from_secs(3), "never arrived");
+                thread::sleep(Duration::from_millis(1));
+            };
+            assert!(waited <= PROMPT, "message {number} waited {waited:?}");
+        }
     }
 
     #[test]
@@ -1770,6 +2073,440 @@ mod tests {
 
     /// Defect: a peer's full allowance refusing another peer, or a refusal
     /// that schedules a disconnect. Oracle: per-peer bounds (netcode.md 11).
+    /// Defect: an event-driven worker sleeping on a command its endpoint
+    /// had no room for, when the turn's own flush made the room: nothing
+    /// arrives to wake it. Oracle: netcode.md 11, the worker moves a
+    /// message to its endpoint when the endpoint has room and never drops
+    /// an accepted one. With one unreliable message a lane, one already in
+    /// the endpoint and one queued behind it, a turn sends the first and
+    /// leaves the second with the next turn due at once; that turn sends
+    /// it, and the next is then the endpoint's own timer.
+    #[test]
+    fn a_command_the_endpoint_refused_is_due_at_the_next_turn() {
+        let config = EndpointConfig {
+            reliable: lanes(|lane| lane.unreliable_messages = 1),
+            ..EndpointConfig::default()
+        };
+        let (mut server, mut client, commands, ingress, conn, mut now) = loopback(&config);
+        let delivery = Delivery::Unreliable(Lane::DEFAULT);
+        // Let the handshake's acknowledgements settle.
+        for _ in 0..3 {
+            now += 1;
+            client.poll(now);
+            client.flush(now);
+            worker_tick(&mut server, &commands, &ingress, now);
+        }
+        assert!(
+            next_turn_ms(server.endpoint(), &commands).is_some_and(|due| due > now),
+            "idle but for its keepalive"
+        );
+
+        server.send(conn, delivery, b"first").unwrap();
+        commands.send(conn, delivery, b"second").unwrap();
+        now += 1;
+        worker_tick(&mut server, &commands, &ingress, now);
+        assert!(
+            next_turn_ms(server.endpoint(), &commands).is_some_and(|due| due <= now),
+            "the refused message waits for the next turn"
+        );
+        now += 1;
+        worker_tick(&mut server, &commands, &ingress, now);
+        assert!(
+            next_turn_ms(server.endpoint(), &commands).is_some_and(|due| due > now),
+            "nothing is left but the keepalive"
+        );
+        let mut received = Vec::new();
+        for _ in 0..100 {
+            received.extend(payloads(&client.poll(now), delivery));
+            if received.len() == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(received, [b"first".to_vec(), b"second".to_vec()]);
+    }
+
+    /// A transport that records what its endpoint sends and reports, as a
+    /// socket's readiness does, whether a datagram waits to be read.
+    struct Watched<T> {
+        inner: T,
+        sent: Vec<(u64, SocketAddr, Vec<u8>)>,
+        waiting: VecDeque<(Vec<u8>, SocketAddr)>,
+    }
+
+    impl<T: DatagramTransport> Watched<T> {
+        fn readable(&mut self, now_ms: u64) -> bool {
+            let mut buffer = [0; crate::udp::MAX_DATAGRAM_BYTES + 1];
+            if self.waiting.is_empty()
+                && let Ok(Some((length, source))) = self.inner.receive(&mut buffer, now_ms)
+            {
+                self.waiting.push_back((buffer[..length].to_vec(), source));
+            }
+            !self.waiting.is_empty()
+        }
+    }
+
+    impl<T: DatagramTransport> DatagramTransport for Watched<T> {
+        fn send(&mut self, destination: SocketAddr, payload: &[u8], now_ms: u64) -> io::Result<()> {
+            self.sent.push((now_ms, destination, payload.to_vec()));
+            self.inner.send(destination, payload, now_ms)
+        }
+
+        fn receive(
+            &mut self,
+            output: &mut [u8],
+            now_ms: u64,
+        ) -> io::Result<Option<(usize, SocketAddr)>> {
+            if let Some((bytes, source)) = self.waiting.pop_front() {
+                output[..bytes.len()].copy_from_slice(&bytes);
+                return Ok(Some((bytes.len(), source)));
+            }
+            self.inner.receive(output, now_ms)
+        }
+    }
+
+    /// What a session did, as its peers and its caller can observe it.
+    #[derive(Debug, PartialEq)]
+    struct Session {
+        /// Every datagram the server sent, with its time.
+        sent: Vec<(u64, SocketAddr, Vec<u8>)>,
+        /// The server caller's events, with the poll that returned them.
+        server: Vec<(u64, ServerEvent)>,
+        /// Each client's events, with the poll that returned them.
+        clients: Vec<(u64, u8, ClientEvent)>,
+        /// The server endpoint's peer count at each turn that changed it.
+        peers: Vec<(u64, usize)>,
+        /// Worker turns taken while only keepalives were due.
+        idle_turns: usize,
+        turns: usize,
+    }
+
+    const SESSION_IDLE_MS: std::ops::Range<u64> = 2_100..2_900;
+    const SESSION_KEEPALIVE_MS: u64 = 200;
+    /// When the session's caller disconnects the client that fell silent.
+    const CLOSE_SILENT_MS: u64 = 3_712;
+    /// Not a multiple of the keepalive interval, so no keepalive falls on
+    /// the grace deadline.
+    const SESSION_CLOSE_GRACE_MS: u64 = 1_030;
+
+    /// Runs one scripted session over a lossy seeded network, the worker
+    /// taking a turn every millisecond, or, `event_driven`, only when a
+    /// datagram waits, the caller has queued a command, or
+    /// [`next_turn_ms`] is due.
+    ///
+    /// Three clients connect. Until 1.5 s the server and client `A`
+    /// exchange latest state, small reliable and unreliable messages, one
+    /// message of many fragments each way (at two datagrams a flush, so
+    /// every flush leaves work for the next), and a burst the server's lane
+    /// cannot hold (so commands wait in the worker). Then nothing is sent
+    /// until 3 s but keepalives. Client `B` falls silent at 1 s and is
+    /// timed out meanwhile. From 3 s the server's caller stops polling for 600 ms
+    /// while `A` sends past the lane's ingress room, so its fragments are
+    /// held. Client `C` falls silent at 3 s; at 3.7 s the caller sends it a
+    /// message and disconnects it, a close that runs to its grace deadline.
+    /// At 4.2 s the caller queues three messages and disconnects `A`.
+    #[allow(clippy::too_many_lines)]
+    fn scripted_session(event_driven: bool) -> Session {
+        const CALLER_MS: u64 = 16;
+        const STALL_MS: std::ops::Range<u64> = 3_000..3_600;
+        const DISCONNECT_MS: u64 = 4_208;
+        let server_addr = SocketAddr::from(([10, 0, 0, 1], 7_000));
+        let mut config = EndpointConfig {
+            timeout_ms: 1_500,
+            keepalive_ms: SESSION_KEEPALIVE_MS,
+            close_grace_ms: SESSION_CLOSE_GRACE_MS,
+            max_packets_per_peer_flush: 2,
+            ..EndpointConfig::new(*b"EVT")
+        };
+        let bounds = &mut config.reliable.lanes[1];
+        bounds.inbound_messages = 4;
+        bounds.outbound_messages = 4;
+        let network = SimulatedNetwork::new(
+            SimulatedConfig {
+                one_way_latency_ms: 20,
+                jitter_ms: 5,
+                loss_per_10k: 500,
+                duplicate_per_10k: 100,
+                reorder_per_10k: 500,
+                reorder_extra_ms: 20,
+                ..SimulatedConfig::default()
+            },
+            0xE7E7,
+        )
+        .unwrap();
+        let watched = Watched {
+            inner: network.transport(server_addr),
+            sent: Vec::new(),
+            waiting: VecDeque::new(),
+        };
+        let mut server = ServerEndpoint::new(watched, config.clone(), [9; 32]).unwrap();
+        let commands = CommandQueue::new(&config.reliable, config.close_grace_ms);
+        let ingress = IngressHub::new(&config.reliable);
+        // Each client's tag, host, phase in the caller's interval, and when
+        // it falls silent.
+        let mut clients: Vec<_> = [
+            (b'A', 2, 5, u64::MAX),
+            (b'B', 3, 9, 1_000),
+            (b'C', 4, 13, 3_000),
+        ]
+        .into_iter()
+        .map(|(tag, host, phase, silent_from)| {
+            let addr = SocketAddr::from(([10, 0, 0, host], 40_000));
+            let client = ClientEndpoint::connect(
+                network.transport(addr),
+                server_addr,
+                config.clone(),
+                0,
+                u64::from(tag),
+            )
+            .unwrap();
+            (tag, phase, silent_from, client)
+        })
+        .collect();
+
+        let mut session = Session {
+            sent: Vec::new(),
+            server: Vec::new(),
+            clients: Vec::new(),
+            peers: Vec::new(),
+            idle_turns: 0,
+            turns: 0,
+        };
+        // What each side has still to hand its transport, in order.
+        let mut from_server: VecDeque<(Delivery, Vec<u8>)> = VecDeque::new();
+        let mut from_client: VecDeque<(Delivery, Vec<u8>)> = VecDeque::new();
+        let (mut conn_a, mut conn_c) = (None, None);
+        let mut client_connected = false;
+        let mut woken = false;
+        let mut deadline_ms = Some(0);
+        let mut peer_count = 0;
+        for now in 0..6_000_u64 {
+            let tick = u32::try_from(now / CALLER_MS).unwrap();
+            for (tag, phase, silent_from, client) in &mut clients {
+                if now % CALLER_MS != *phase || now >= *silent_from {
+                    continue;
+                }
+                for event in client.poll(now) {
+                    client_connected |= *tag == b'A' && event == ClientEvent::Connected;
+                    session.clients.push((now, *tag, event));
+                }
+                if *tag == b'A' && client_connected {
+                    if now < 1_500 {
+                        from_client
+                            .push_back((Delivery::LatestState, paced_message(b'l', tick, 8)));
+                        if tick % 3 == 0 {
+                            from_client.push_back((
+                                Delivery::RELIABLE_ORDERED,
+                                paced_message(b'r', tick, 40),
+                            ));
+                        }
+                    }
+                    if now / CALLER_MS == 700 / CALLER_MS {
+                        from_client.push_back((
+                            Delivery::Reliable(lane(3)),
+                            paced_message(b'b', 0, 30_000),
+                        ));
+                    }
+                    if STALL_MS.contains(&now) {
+                        from_client.push_back((
+                            Delivery::Reliable(lane(1)),
+                            paced_message(b'h', tick, 60),
+                        ));
+                    }
+                    while let Some((delivery, payload)) = from_client.front() {
+                        match client.send(*delivery, payload) {
+                            Ok(()) => from_client.pop_front(),
+                            Err(SendError::WouldBlock) => break,
+                            Err(error) => panic!("client refused with {error:?} at {now}"),
+                        };
+                    }
+                }
+                client.flush(now);
+            }
+
+            if now % CALLER_MS == 0 && !STALL_MS.contains(&now) {
+                for event in ingress.drain() {
+                    if let ServerEvent::Connected { conn } = event {
+                        match server.endpoint().peer_addr(conn.raw()) {
+                            Some(SocketAddr::V4(addr)) if addr.ip().octets()[3] == 2 => {
+                                conn_a = Some(conn);
+                            }
+                            Some(SocketAddr::V4(addr)) if addr.ip().octets()[3] == 4 => {
+                                conn_c = Some(conn);
+                            }
+                            _ => {}
+                        }
+                    }
+                    session.server.push((now, event));
+                }
+            }
+            if now == CLOSE_SILENT_MS {
+                let conn = conn_c.expect("C connected");
+                commands
+                    .send(conn, Delivery::RELIABLE_ORDERED, b"never taken")
+                    .unwrap();
+                disconnect_by_caller(&commands, &ingress, conn);
+                woken = true;
+            }
+            if now % CALLER_MS == 0
+                && let Some(conn) = conn_a
+                && now <= DISCONNECT_MS
+            {
+                if now < 1_500 {
+                    from_server.push_back((Delivery::LatestState, paced_message(b'L', tick, 8)));
+                    if tick % 4 == 0 {
+                        from_server
+                            .push_back((Delivery::RELIABLE_ORDERED, paced_message(b'R', tick, 40)));
+                    }
+                    if tick % 5 == 0 {
+                        from_server.push_back((
+                            Delivery::Unreliable(lane(0)),
+                            paced_message(b'U', tick, 40),
+                        ));
+                    }
+                }
+                if now / CALLER_MS == 600 / CALLER_MS {
+                    from_server
+                        .push_back((Delivery::Reliable(lane(2)), paced_message(b'B', 0, 20_000)));
+                }
+                if now / CALLER_MS == 1_000 / CALLER_MS {
+                    from_server.extend((0..12).map(|index| {
+                        (Delivery::Reliable(lane(1)), paced_message(b'Q', index, 60))
+                    }));
+                }
+                if now == DISCONNECT_MS {
+                    from_server.extend(
+                        (0..3).map(|index| {
+                            (Delivery::RELIABLE_ORDERED, paced_message(b'Z', index, 60))
+                        }),
+                    );
+                }
+                while let Some((delivery, payload)) = from_server.front() {
+                    match commands.send(conn, *delivery, payload) {
+                        Ok(()) => from_server.pop_front(),
+                        Err(SendError::WouldBlock) => break,
+                        Err(error) => panic!("server refused with {error:?} at {now}"),
+                    };
+                    woken = true;
+                }
+                if now == DISCONNECT_MS {
+                    assert!(from_server.is_empty(), "the last messages were admitted");
+                    disconnect_by_caller(&commands, &ingress, conn);
+                    woken = true;
+                }
+            }
+
+            let readable = server.endpoint_mut().transport_mut().readable(now);
+            if event_driven && !woken && !readable && deadline_ms.is_none_or(|due| now < due) {
+                continue;
+            }
+            woken = false;
+            worker_tick(&mut server, &commands, &ingress, now);
+            deadline_ms = next_turn_ms(server.endpoint(), &commands);
+            session.turns += 1;
+            session.idle_turns += usize::from(SESSION_IDLE_MS.contains(&now));
+            if server.endpoint().peer_count() != peer_count {
+                peer_count = server.endpoint().peer_count();
+                session.peers.push((now, peer_count));
+            }
+        }
+        session.sent = std::mem::take(&mut server.endpoint_mut().transport_mut().sent);
+        session
+    }
+
+    /// Defect: an event-driven worker that sleeps past something the
+    /// endpoint does on its own clock (a retransmission, an
+    /// acknowledgement's repeat, a keepalive, a held message's release, a
+    /// timeout, a close, work a flush left for the next, a command its
+    /// endpoint had no room for), so a peer waits for the next datagram or
+    /// command instead; or one that does not sleep at all. Oracle: the
+    /// worker that takes a turn every millisecond, which misses nothing by
+    /// construction. The event-driven worker's session is identical to it,
+    /// datagram for datagram and millisecond for millisecond, and so are
+    /// both callers' events, the silent client's timeout and the grace
+    /// deadline of the close that cannot drain (netcode.md 11:
+    /// `close_grace_ms` after the disconnect) included; and while only
+    /// keepalives are due it takes at most ten turns per keepalive interval
+    /// (its own keepalive to each of three clients and two clients' to it,
+    /// doubled for duplicated and reordered datagrams) where the reference
+    /// takes one a millisecond.
+    #[test]
+    fn an_event_driven_worker_matches_one_that_turns_every_millisecond() {
+        let reference = scripted_session(false);
+        let event_driven = scripted_session(true);
+        assert_eq!(reference.turns, 6_000);
+
+        // The script reached what it means to cover.
+        let from_a = |wanted: Delivery| {
+            reference
+                .server
+                .iter()
+                .filter(|(_, event)| {
+                    matches!(event, ServerEvent::Message { delivery, .. } if *delivery == wanted)
+                })
+                .count()
+        };
+        assert_eq!(from_a(Delivery::Reliable(lane(3))), 1, "the long message");
+        assert!(from_a(Delivery::Reliable(lane(1))) > 4, "past a held lane");
+        let to_a: Vec<_> = reference
+            .clients
+            .iter()
+            .filter(|(_, tag, _)| *tag == b'A')
+            .map(|(_, _, event)| event)
+            .collect();
+        for (wanted, count) in [(lane(2), 1), (lane(1), 12)] {
+            assert_eq!(
+                to_a.iter()
+                    .filter(|event| matches!(
+                        event,
+                        ClientEvent::Message { delivery, .. } if *delivery == Delivery::Reliable(wanted)
+                    ))
+                    .count(),
+                count
+            );
+        }
+        assert!(matches!(
+            to_a[to_a.len() - 4..],
+            [
+                ClientEvent::Message { .. },
+                ClientEvent::Message { .. },
+                ClientEvent::Message { .. },
+                ClientEvent::Disconnected {
+                    reason: DisconnectReason::Peer
+                }
+            ]
+        ));
+        assert!(
+            reference.server.iter().any(|(_, event)| matches!(
+                event,
+                ServerEvent::Disconnected {
+                    reason: DisconnectReason::TimedOut,
+                    ..
+                }
+            )),
+            "the silent client timed out"
+        );
+        assert_eq!(
+            reference.peers.last(),
+            Some(&(CLOSE_SILENT_MS + SESSION_CLOSE_GRACE_MS, 0)),
+            "the close that cannot drain ends at its grace deadline, last"
+        );
+
+        assert_eq!(event_driven.sent, reference.sent);
+        assert_eq!(event_driven.server, reference.server);
+        assert_eq!(event_driven.clients, reference.clients);
+        assert_eq!(event_driven.peers, reference.peers);
+        let intervals = usize::try_from(
+            (SESSION_IDLE_MS.end - SESSION_IDLE_MS.start).div_ceil(SESSION_KEEPALIVE_MS),
+        )
+        .unwrap();
+        assert!(
+            event_driven.idle_turns <= 10 * intervals,
+            "{} turns while idle",
+            event_driven.idle_turns
+        );
+    }
+
     #[test]
     fn a_full_command_allowance_refuses_only_its_own_peer_and_lane() {
         let config = lanes(|lane| {

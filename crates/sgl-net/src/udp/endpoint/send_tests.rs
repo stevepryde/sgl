@@ -427,6 +427,60 @@ fn a_locally_refused_initial_handshake_retries_on_the_next_flush() {
     assert_eq!(client.poll(1), [EndpointEvent::Connected { peer }]);
 }
 
+// Defect: an event-driven caller sleeping on work a refused send left
+// queued, or on an event it has yet to report. Oracle: netcode.md 14 (a
+// refused datagram's work stays queued for the next flush, a refused
+// request or disconnect copy included) and netcode.md 2 (a disconnect is
+// reported at a later poll): after each, the endpoint's next deadline is the
+// present, and once the retry is accepted or the event taken it is the next
+// timer (the handshake retry, the keepalive) or nothing.
+#[wasm_bindgen_test(unsupported = test)]
+fn refused_work_and_unreported_events_are_due_at_once() {
+    let net = network();
+    let config = EndpointConfig::default();
+    let (mut server, _) = server(&net, &config);
+    let (mut client, faults, peer, server_peer) = connect(&mut server, &net, 3000, &config);
+    let (_other, _, _, other_peer) = connect(&mut server, &net, 4000, &config);
+
+    let (unconnected, unconnected_faults) = transport(&net, 2000);
+    refuse(&unconnected_faults, 0, 1);
+    let mut unconnected = Endpoint::client(unconnected, config.clone()).unwrap();
+    unconnected.start_connect(addr(1000), 5, 2000).unwrap();
+    assert_eq!(unconnected.next_deadline_ms(), Some(5), "a refused request");
+    unconnected.flush(6);
+    assert_eq!(
+        unconnected.next_deadline_ms(),
+        Some(6 + config.handshake_retry_ms)
+    );
+
+    client.send(peer, Delivery::LatestState, b"state").unwrap();
+    refuse(&faults, 0, 1);
+    client.flush(10);
+    assert_eq!(client.next_deadline_ms(), Some(10), "a refused state");
+    client.flush(11);
+    assert_eq!(client.next_deadline_ms(), Some(11 + config.keepalive_ms));
+
+    refuse(&faults, 1, 1);
+    client.disconnect(peer, 20);
+    assert_eq!(client.poll(20).len(), 1, "the local end");
+    assert_eq!(client.next_deadline_ms(), Some(20), "a refused copy");
+    client.flush(21);
+    assert_eq!(client.next_deadline_ms(), None);
+    assert!(matches!(
+        server.poll(21).last(),
+        Some(EndpointEvent::Disconnected { peer, reason: DisconnectReason::Peer })
+            if *peer == server_peer
+    ));
+
+    // A close with nothing to be acknowledged ends at once; only its
+    // report is left.
+    server.disconnect(other_peer, 30);
+    assert_eq!(server.peer_count(), 0);
+    assert_eq!(server.next_deadline_ms(), Some(30), "an unreported end");
+    assert_eq!(server.poll(30).len(), 1);
+    assert_eq!(server.next_deadline_ms(), None);
+}
+
 // Permanent per-datagram errors keep the existing network-loss policy;
 // retrying an invalid destination indefinitely would stall later messages.
 #[wasm_bindgen_test(unsupported = test)]

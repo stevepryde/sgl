@@ -34,6 +34,8 @@ use crate::{
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    #[cfg(test)]
+    tests::LOCKS.with(|locks| locks.set(locks.get() + 1));
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -619,83 +621,76 @@ impl NativeWebSocketServer {
 impl ServerIo for NativeWebSocketServer {
     fn poll(&mut self, now_ms: u64) -> Vec<ServerEvent> {
         let mut registry = lock(&self.registry);
-        let mut connections: Vec<_> = registry.keys().map(|&conn| (conn, false)).collect();
-        if connections.is_empty() {
+        let count = registry.len();
+        if count == 0 {
             self.poll_cursor = 0;
             return Vec::new();
         }
-        let count = connections.len();
-        connections.rotate_left(self.poll_cursor % count);
+        let first = self.poll_cursor % count;
         self.poll_cursor = (self.poll_cursor + 1) % count;
-        let mut events = Vec::with_capacity(self.max_events_per_poll);
+        // Each peer still taking turns, with whether its latest state was
+        // sampled: the registry's order, starting one peer later each poll.
+        let mut active: VecDeque<(ConnectionId, &mut ServerPeer, bool)> = registry
+            .iter_mut()
+            .map(|(&conn, peer)| {
+                peer.shared.advance(now_ms);
+                (conn, peer, false)
+            })
+            .collect();
+        active.rotate_left(first);
+        let mut events = Vec::new();
         let mut remove = Vec::new();
-        let mut wake = false;
-        for (conn, _) in &connections {
-            registry
-                .get(conn)
-                .expect("connection key came from registry")
-                .shared
-                .advance(now_ms);
-        }
 
         // Drain in rounds so every active peer gets one turn before any peer
-        // gets a second. Rotate the starting peer between polls as well.
+        // gets a second. A peer whose turn reports nothing leaves the
+        // rotation for the rest of this poll, so the turns taken (one lock
+        // each) are at most the peers plus the events returned, however
+        // unevenly the events are spread; what such a peer receives
+        // meanwhile waits for the next poll.
         // Sample latest state on the first message turn, regardless of lane
         // backlog. A state arriving after that sample waits for the next poll.
-        let mut progressed = true;
-        while events.len() < self.max_events_per_poll && progressed {
-            progressed = false;
-            for (conn, latest_polled) in &mut connections {
-                let conn = *conn;
-                if events.len() >= self.max_events_per_poll {
-                    break;
-                }
-                let peer = registry
-                    .get_mut(&conn)
-                    .expect("connection key came from registry");
-                let event = if peer.connected_announced {
-                    let mut state = lock(&peer.shared.state);
-                    let latest = if *latest_polled {
-                        None
-                    } else {
-                        *latest_polled = true;
-                        state.pop_inbound_latest()
-                    };
-                    if let Some((delivery, payload)) = latest.or_else(|| state.pop_inbound_lane()) {
-                        Some(ServerEvent::Message {
-                            conn,
-                            delivery,
-                            payload,
-                        })
-                    } else if let Some(reason) = state.terminal()
-                        && !peer.disconnected_announced
-                        && state.inbound_is_empty()
-                    {
-                        // Under the same lock as the empty queue: a closed
-                        // peer takes no more messages, so none follows this.
-                        peer.disconnected_announced = true;
-                        peer.shared.shutdown.store(true, Ordering::Release);
-                        remove.push(conn);
-                        Some(ServerEvent::Disconnected { conn, reason })
-                    } else {
-                        None
-                    }
-                } else {
-                    peer.connected_announced = true;
-                    Some(ServerEvent::Connected { conn })
-                };
-                if let Some(event) = event {
-                    events.push(event);
-                    progressed = true;
-                }
+        while events.len() < self.max_events_per_poll
+            && let Some((conn, peer, mut latest_polled)) = active.pop_front()
+        {
+            if !peer.connected_announced {
+                peer.connected_announced = true;
+                events.push(ServerEvent::Connected { conn });
+                active.push_back((conn, peer, latest_polled));
+                continue;
+            }
+            let mut state = lock(&peer.shared.state);
+            let latest = if latest_polled {
+                None
+            } else {
+                latest_polled = true;
+                state.pop_inbound_latest()
+            };
+            if let Some((delivery, payload)) = latest.or_else(|| state.pop_inbound_lane()) {
+                drop(state);
+                events.push(ServerEvent::Message {
+                    conn,
+                    delivery,
+                    payload,
+                });
+                active.push_back((conn, peer, latest_polled));
+            } else if let Some(reason) = state.terminal()
+                && !peer.disconnected_announced
+                && state.inbound_is_empty()
+            {
+                // Under the same lock as the empty queue: a closed peer
+                // takes no more messages, so none follows this, and the
+                // peer takes no further turn.
+                peer.disconnected_announced = true;
+                peer.shared.shutdown.store(true, Ordering::Release);
+                remove.push(conn);
+                events.push(ServerEvent::Disconnected { conn, reason });
             }
         }
+        drop(active);
         // After the drain, so a peer whose held frame now fits resumes
         // reading.
-        for (conn, _) in &connections {
-            let peer = registry
-                .get(conn)
-                .expect("connection key came from registry");
+        let mut wake = false;
+        for peer in registry.values() {
             wake |= peer.shared.request_turn();
         }
         for conn in remove {
@@ -1366,7 +1361,13 @@ where
 mod tests {
     use super::*;
     use crate::websocket::{Fragment, WEBSOCKET_FRAGMENT_BYTES};
+    use std::cell::Cell;
     use tungstenite::protocol::Role;
+
+    thread_local! {
+        /// Locks this thread has taken through [`lock`].
+        pub(super) static LOCKS: Cell<usize> = const { Cell::new(0) };
+    }
 
     #[test]
     fn connecting_socket_disables_nagle_before_upgrade() {
@@ -2306,6 +2307,130 @@ mod tests {
                 && *first_conn == first
                 && first_payload == b"a2"
         ));
+    }
+
+    /// Defect (#994): each event returned cost a pass over every
+    /// connection, so one busy peer among many idle ones cost
+    /// connections x events locks in a poll. Oracle: netcode.md 10 bounds a
+    /// poll's turns by the peers plus the events returned; with at most
+    /// seven locks a peer outside its turns (liveness and the turn request)
+    /// and one a turn, a poll over 500 idle peers and one that fills the
+    /// largest event budget stays under 8 x (501 + 4,096) locks, where a
+    /// pass per event takes over two million. The idle peers cost the busy
+    /// one nothing, a peer with a little to say is heard in the first
+    /// round, and a closed peer's end follows its last message.
+    #[test]
+    fn one_busy_peer_among_many_idle_ones_costs_a_poll_peers_plus_events() {
+        const IDLE: usize = 500;
+        const BUDGET: usize = MAX_NATIVE_WEBSOCKET_EVENTS_PER_POLL;
+        fn peer(messages: usize) -> ServerPeer {
+            let mut config = ReliableConfig::DEFAULT;
+            config.lanes[0].inbound_messages = BUDGET + 8;
+            let shared = SharedPeer::new(MAGIC, 0, 0, &config);
+            for number in 0..messages {
+                lock(&shared.state)
+                    .receive(crate::websocket::Envelope {
+                        delivery: Delivery::RELIABLE_ORDERED,
+                        sequence: 0,
+                        fragment: crate::websocket::Fragment::Whole,
+                        payload: &u32::try_from(number).unwrap().to_le_bytes(),
+                    })
+                    .unwrap();
+            }
+            ServerPeer {
+                shared,
+                connected_announced: true,
+                disconnected_announced: false,
+            }
+        }
+
+        let mut ids = vec![ConnectionId::MIN];
+        for _ in 1..IDLE + 3 {
+            ids.push(ids.last().unwrap().checked_next().unwrap());
+        }
+        // Among the idle peers: one with more than the budget, one with
+        // two messages, and one that closed after sending one.
+        let (busy, light, closed) = (ids[250], ids[10], ids[400]);
+        let registry: BTreeMap<_, _> = ids
+            .iter()
+            .map(|&conn| {
+                let messages = match conn {
+                    conn if conn == busy => BUDGET + 4,
+                    conn if conn == light => 2,
+                    conn if conn == closed => 1,
+                    _ => 0,
+                };
+                (conn, peer(messages))
+            })
+            .collect();
+        registry[&closed].shared.close(DisconnectReason::Peer);
+        let mut server = NativeWebSocketServer {
+            local_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            registry: Arc::new(Mutex::new(registry)),
+            accepting: Arc::new(AtomicBool::new(true)),
+            occupancy: Arc::new(AtomicUsize::new(ids.len())),
+            worker: None,
+            max_events_per_poll: BUDGET,
+            poll_cursor: 0,
+        };
+
+        LOCKS.with(|locks| locks.set(0));
+        let events = server.poll(0);
+        let locks = LOCKS.with(Cell::take);
+        assert!(
+            locks <= 8 * (ids.len() + BUDGET),
+            "{locks} locks for {} peers and {BUDGET} events",
+            ids.len()
+        );
+
+        assert_eq!(events.len(), BUDGET, "the busy peer fills the budget");
+        let position = |wanted: &dyn Fn(&ServerEvent) -> bool| {
+            events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| wanted(event))
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        };
+        let from = |peer: ConnectionId| {
+            position(&|event| matches!(event, ServerEvent::Message { conn, .. } if *conn == peer))
+        };
+        // Registry order from the first id: light, busy, closed share
+        // round one; light and the closed peer's end share round two with
+        // the busy peer; everything after is the busy peer's alone.
+        assert_eq!(from(light), [0, 3]);
+        assert_eq!(from(closed), [2]);
+        assert_eq!(
+            position(&|event| matches!(
+                event,
+                ServerEvent::Disconnected { conn, reason: DisconnectReason::Peer } if *conn == closed
+            )),
+            [5]
+        );
+        let busy_payloads: Vec<u32> = events
+            .iter()
+            .filter_map(|event| match event {
+                ServerEvent::Message { conn, payload, .. } if *conn == busy => {
+                    Some(u32::from_le_bytes(payload[..].try_into().unwrap()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            busy_payloads,
+            (0..u32::try_from(BUDGET - 4).unwrap()).collect::<Vec<_>>(),
+            "the busy peer's messages, in order, take every other event"
+        );
+        assert_eq!(from(busy)[..3], [1, 4, 6]);
+        assert!(!lock(&server.registry).contains_key(&closed));
+
+        // What the budget left is the next poll's, the first peer one on.
+        let rest = server.poll(0);
+        assert_eq!(rest.len(), 8, "the busy peer's last eight messages");
+        assert!(
+            rest.iter()
+                .all(|event| matches!(event, ServerEvent::Message { conn, .. } if *conn == busy))
+        );
     }
 
     #[test]

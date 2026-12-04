@@ -107,12 +107,6 @@ impl Peer {
         }
     }
 
-    pub fn update_rtt(&mut self, samples: &[u64]) {
-        for &sample in samples {
-            self.rtt.sample(u32::try_from(sample).unwrap_or(u32::MAX));
-        }
-    }
-
     pub fn rto_ms(&self) -> u64 {
         if !self.rtt.is_seeded() {
             return 200;
@@ -127,21 +121,23 @@ impl Peer {
         self.rtt.estimate()
     }
 
-    /// Applies one datagram's acknowledgements, returning the round trips
-    /// they sample. Anything newly acknowledged on any lane returns every
+    /// Applies one datagram's acknowledgements, sampling the round trips
+    /// they measure. Anything newly acknowledged on any lane returns every
     /// lane's backoff to the round-trip estimate (RFC 9002 §6.2.1).
-    pub fn acknowledge(&mut self, acks: &Acks, now_ms: u64) -> Vec<u64> {
-        let mut samples = Vec::new();
+    pub fn acknowledge(&mut self, acks: &Acks, now_ms: u64) {
+        let rtt = &mut self.rtt;
+        let mut sample = |elapsed_ms: u64| {
+            rtt.sample(u32::try_from(elapsed_ms).unwrap_or(u32::MAX));
+        };
         let mut progressed = false;
         for (lane, ack) in self.reliable.iter_mut().zip(acks) {
             if let Some(ack) = ack {
-                progressed |= lane.acknowledge(*ack, now_ms, &mut samples);
+                progressed |= lane.acknowledge(*ack, now_ms, &mut sample);
             }
         }
         if progressed {
             self.reliable.iter_mut().for_each(Reliable::reset_backoff);
         }
-        samples
     }
 
     /// Whether a lane has waited `bound_ms` for an acknowledgement with no
@@ -315,7 +311,7 @@ mod tests {
     fn a_zero_ms_first_sample_seeds_the_retransmission_floor() {
         let mut unmeasured = peer();
         assert_eq!(unmeasured.rto_ms(), 200);
-        unmeasured.update_rtt(&[0]);
+        unmeasured.rtt.sample(0);
         assert_eq!(unmeasured.rto_ms(), 50);
     }
 }

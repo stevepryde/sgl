@@ -21,6 +21,12 @@ impl Latest {
         Some((sequence, payload))
     }
 
+    /// Whether a state waits to be sent.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub const fn is_queued(&self) -> bool {
+        self.queued.is_some()
+    }
+
     pub fn restore(&mut self, sequence: u16, payload: Vec<u8>) {
         self.next_sequence = sequence;
         self.queued = Some(payload);

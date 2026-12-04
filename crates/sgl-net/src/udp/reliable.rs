@@ -19,7 +19,7 @@
 //! is resent however many times it takes; a lane whose unheld fragment has
 //! waited [`Reliable::stalled`]'s bound with no progress closes the peer.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 use super::packet::{Ack, TOTAL_LEN};
 use super::sequence;
@@ -27,6 +27,11 @@ use crate::lanes::{Fragment, FramingViolation, Reassembly};
 
 /// Fragments in flight per lane; the receiver buffers the same span.
 pub const WINDOW: u16 = 32;
+/// The receive window's slots. A fragment's slot is its sequence modulo
+/// `WINDOW`, which is one slot per fragment of any window only while the
+/// sequence space wraps on a multiple of it.
+const SLOTS: usize = WINDOW as usize;
+const _: () = assert!((u16::MAX as usize + 1).is_multiple_of(SLOTS));
 /// Flushes that carry a lane's acknowledgement after a fragment arrives: the
 /// next and the one after, so one lost acknowledgement does not leave a
 /// sender whose whole window rode one datagram waiting for its timeout.
@@ -39,9 +44,14 @@ pub const MAX_RTO_MS: u64 = 1_000;
 
 /// A received fragment waiting for the gap before it, or for room.
 #[derive(Debug)]
-pub struct Slot {
-    pub fragment: Fragment,
-    pub bytes: Vec<u8>,
+struct Slot {
+    fragment: Fragment,
+    bytes: Vec<u8>,
+}
+
+/// The slot of the receive window that holds `sequence`.
+const fn slot(sequence: u16) -> usize {
+    sequence as usize % SLOTS
 }
 
 #[derive(Debug)]
@@ -74,6 +84,34 @@ impl InFlight {
     const fn ends_message(&self) -> bool {
         matches!(self.fragment, Fragment::Whole | Fragment::Last)
     }
+
+    /// Whether it is still to be sent again when due: not arrived, and,
+    /// given a `max_retransmits`, resent fewer times since admission or
+    /// [`Reliable::begin_close`].
+    fn resendable(&self, max_retransmits: Option<u8>) -> bool {
+        !self.acknowledged
+            && !self.peer_holds
+            && max_retransmits.is_none_or(|maximum| self.retransmits < maximum)
+    }
+
+    /// When it is due for transmission: at once until first sent, then
+    /// `rto_ms` after its last transmission, doubled for each resend since
+    /// the peer last acknowledged anything new, up to [`MAX_RTO_MS`].
+    fn due_ms(&self, rto_ms: u64) -> u64 {
+        let interval = rto_ms
+            .saturating_mul(1 << self.backoff.min(16))
+            .min(MAX_RTO_MS.max(rto_ms));
+        self.sent_at.map_or(0, |sent| sent.saturating_add(interval))
+    }
+
+    /// When an unheld, unacknowledged fragment has gone `bound_ms` since it
+    /// was first sent with nothing of its lane newly acknowledged since
+    /// `progressed_at`.
+    fn stall_ms(&self, progressed_at: u64, bound_ms: u64) -> Option<u64> {
+        let first = self.first_sent_at?;
+        (!self.acknowledged && !self.peer_holds)
+            .then(|| first.max(progressed_at).saturating_add(bound_ms))
+    }
 }
 
 #[derive(Debug)]
@@ -92,7 +130,11 @@ pub struct Reliable {
     held_messages: usize,
     held_bytes: usize,
     receive_next: u16,
-    receive_buffer: BTreeMap<u16, Slot>,
+    /// The receive window, `receive_next` and the `WINDOW - 1` fragments
+    /// after it, each in the slot of its sequence: a fixed ring, so
+    /// buffering a fragment allocates nothing but its bytes. Every other
+    /// slot is empty.
+    receive_window: [Option<Slot>; SLOTS],
     buffered_bytes: usize,
     reassembly: Reassembly,
     max_message_bytes: usize,
@@ -118,7 +160,7 @@ impl Reliable {
             held_messages: 0,
             held_bytes: 0,
             receive_next: 0,
-            receive_buffer: BTreeMap::new(),
+            receive_window: [const { None }; SLOTS],
             buffered_bytes: 0,
             reassembly: Reassembly::default(),
             max_message_bytes,
@@ -231,18 +273,22 @@ impl Reliable {
         staged: &[u16],
     ) -> Option<u16> {
         self.in_flight.iter().find_map(|item| {
-            let interval = rto_ms
-                .saturating_mul(1 << item.backoff.min(16))
-                .min(MAX_RTO_MS.max(rto_ms));
             (!staged.contains(&item.sequence)
-                && !item.acknowledged
-                && !item.peer_holds
-                && max_retransmits.is_none_or(|maximum| item.retransmits < maximum)
-                && item
-                    .sent_at
-                    .is_none_or(|sent| now_ms.saturating_sub(sent) >= interval))
+                && item.resendable(max_retransmits)
+                && now_ms >= item.due_ms(rto_ms))
             .then_some(item.sequence)
         })
+    }
+
+    /// When [`Self::first_due`] next has a fragment, as things stand: the
+    /// earliest time a fragment still to be resent falls due.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub fn next_due_ms(&self, rto_ms: u64, max_retransmits: Option<u8>) -> Option<u64> {
+        self.in_flight
+            .iter()
+            .filter(|item| item.resendable(max_retransmits))
+            .map(|item| item.due_ms(rto_ms))
+            .min()
     }
 
     /// Reverses a newly staged admission, newest first. No receive or
@@ -296,7 +342,7 @@ impl Reliable {
     /// peer's own window, so it never reaches past it: a fragment the peer
     /// buffered out of order may later be the one it holds. Returns whether
     /// it acknowledged a fragment for the first time.
-    pub fn acknowledge(&mut self, ack: Ack, now_ms: u64, rtt_samples: &mut Vec<u64>) -> bool {
+    pub fn acknowledge(&mut self, ack: Ack, now_ms: u64, rtt_sample: &mut impl FnMut(u64)) -> bool {
         if sequence::newer(ack.next, self.next_sequence) {
             return false;
         }
@@ -314,7 +360,7 @@ impl Reliable {
                     && !item.peer_holds
                     && let Some(sent_at) = item.sent_at
                 {
-                    rtt_samples.push(now_ms.saturating_sub(sent_at));
+                    rtt_sample(now_ms.saturating_sub(sent_at));
                 }
             } else if ack.held && distance == 0 {
                 // Arrival is final: a later acknowledgement that predates
@@ -354,13 +400,16 @@ impl Reliable {
     /// unacknowledged since it was first sent, with no fragment of the lane
     /// newly acknowledged meanwhile.
     pub fn stalled(&self, now_ms: u64, bound_ms: u64) -> bool {
-        self.in_flight.iter().any(|item| {
-            !item.acknowledged
-                && !item.peer_holds
-                && item.first_sent_at.is_some_and(|first| {
-                    now_ms.saturating_sub(first.max(self.progressed_at)) >= bound_ms
-                })
-        })
+        self.stall_deadline_ms(bound_ms)
+            .is_some_and(|deadline| now_ms >= deadline)
+    }
+
+    /// When [`Self::stalled`] turns true, as things stand.
+    pub fn stall_deadline_ms(&self, bound_ms: u64) -> Option<u64> {
+        self.in_flight
+            .iter()
+            .filter_map(|item| item.stall_ms(self.progressed_at, bound_ms))
+            .min()
     }
 
     #[must_use]
@@ -369,10 +418,12 @@ impl Reliable {
     }
 
     /// Applies one received fragment: one in the window (the next expected
-    /// sequence and the `WINDOW - 1` after it) is buffered once, then the
-    /// window is consumed as far as `admit` allows ([`Self::consume`]). A
-    /// first fragment declaring more than the message cap is refused on
-    /// arrival.
+    /// sequence and the `WINDOW - 1` after it) is taken once, then the
+    /// window is consumed as far as `admit` allows ([`Self::consume`]). The
+    /// next expected fragment is consumed where it arrives, without being
+    /// copied into the window, unless `admit` refuses the message it
+    /// completes; any other waits in its slot. A first fragment declaring
+    /// more than the message cap is refused on arrival.
     pub fn receive(
         &mut self,
         sequence: u16,
@@ -390,16 +441,30 @@ impl Reliable {
             return Err(FramingViolation);
         }
         if sequence::diff(sequence, self.receive_next) < WINDOW
-            && !self.receive_buffer.contains_key(&sequence)
+            && self.receive_window[slot(sequence)].is_none()
         {
-            self.buffered_bytes += payload.len();
-            self.receive_buffer.insert(
-                sequence,
-                Slot {
+            let held = sequence == self.receive_next
+                && self
+                    .reassembly
+                    .completes(fragment, payload.len())
+                    .is_some_and(|len| !admit(len));
+            if sequence != self.receive_next || held {
+                self.buffered_bytes += payload.len();
+                self.receive_window[slot(sequence)] = Some(Slot {
                     fragment,
                     bytes: payload.to_vec(),
-                },
-            );
+                });
+            } else {
+                self.receive_next = self.receive_next.wrapping_add(1);
+                output.extend(
+                    self.reassembly
+                        .push(fragment, payload, self.max_message_bytes)?,
+                );
+            }
+            if held {
+                // `admit` has just refused the front; nothing follows it.
+                return Ok(());
+            }
         }
         self.consume(admit, output)
     }
@@ -414,24 +479,23 @@ impl Reliable {
         admit: &mut impl FnMut(usize) -> bool,
         output: &mut Vec<Vec<u8>>,
     ) -> Result<(), FramingViolation> {
-        while let Some(slot) = self.receive_buffer.get(&self.receive_next) {
+        while let Some(front) = &self.receive_window[slot(self.receive_next)] {
             if self
                 .reassembly
-                .completes(slot.fragment, slot.bytes.len())
+                .completes(front.fragment, front.bytes.len())
                 .is_some_and(|len| !admit(len))
             {
                 break;
             }
-            let slot = self
-                .receive_buffer
-                .remove(&self.receive_next)
+            let front = self.receive_window[slot(self.receive_next)]
+                .take()
                 .expect("the front slot is buffered");
-            self.buffered_bytes -= slot.bytes.len();
+            self.buffered_bytes -= front.bytes.len();
             self.receive_next = self.receive_next.wrapping_add(1);
             self.acks_owed = ACK_FLUSHES;
             output.extend(self.reassembly.push(
-                slot.fragment,
-                &slot.bytes,
+                front.fragment,
+                &front.bytes,
                 self.max_message_bytes,
             )?);
         }
@@ -447,7 +511,7 @@ impl Reliable {
     /// Whether the window's front fragment waits for room: buffered at the
     /// front only while `admit` refuses it.
     pub fn holding(&self) -> bool {
-        self.receive_buffer.contains_key(&self.receive_next)
+        self.receive_window[slot(self.receive_next)].is_some()
     }
 
     /// Whether this lane has received anything, so its acknowledgement
@@ -459,10 +523,7 @@ impl Reliable {
     pub fn ack(&self) -> Ack {
         let mut bits = 0_u32;
         for offset in 0..WINDOW - 1 {
-            if self
-                .receive_buffer
-                .contains_key(&self.receive_next.wrapping_add(1 + offset))
-            {
+            if self.receive_window[slot(self.receive_next.wrapping_add(1 + offset))].is_some() {
                 bits |= 1_u32 << offset;
             }
         }
@@ -551,7 +612,7 @@ mod tests {
                 held: false,
             },
             40,
-            &mut samples,
+            &mut |sample| samples.push(sample),
         );
         assert_eq!(samples, vec![30]);
         assert_eq!(reliable.held(), (3, 10));
@@ -563,7 +624,7 @@ mod tests {
                 held: false,
             },
             60,
-            &mut samples,
+            &mut |sample| samples.push(sample),
         );
         assert_eq!(samples, vec![30, 50]);
         assert!(reliable.outbound_is_idle());
@@ -608,13 +669,13 @@ mod tests {
             }
         );
         let mut samples = Vec::new();
-        sender.acknowledge(held, 10, &mut samples);
+        sender.acknowledge(held, 10, &mut |sample| samples.push(sample));
         let stale = Ack {
             next: 0,
             bits: 0,
             held: false,
         };
-        sender.acknowledge(stale, 11, &mut samples);
+        sender.acknowledge(stale, 11, &mut |sample| samples.push(sample));
         for now_ms in [200, 5_000, 60_000] {
             assert_eq!(sender.next_sendable(now_ms, 100, None), None, "at {now_ms}");
             assert!(!sender.stalled(now_ms, 1_000), "at {now_ms}");
@@ -631,7 +692,7 @@ mod tests {
                 held: false,
             }
         );
-        sender.acknowledge(released, 60_010, &mut samples);
+        sender.acknowledge(released, 60_010, &mut |sample| samples.push(sample));
         assert!(sender.outbound_is_idle());
         assert_eq!(samples, vec![10], "only the second fragment's round trip");
     }
@@ -656,7 +717,7 @@ mod tests {
                 held: false,
             },
             1,
-            &mut Vec::new(),
+            &mut |_| {},
         );
         assert!(reliable.outbound_is_idle());
 
@@ -718,6 +779,87 @@ mod properties {
                     room,
                 },
             )
+    }
+
+    /// One step of the receive-window model: a fragment arriving `offset`
+    /// sequences from eight before the next expected one, or the caller
+    /// taking what waits; `room` is whether the caller takes messages now.
+    #[derive(Debug, Clone, Copy)]
+    struct Step {
+        arrival: Option<u64>,
+        room: bool,
+    }
+
+    /// Defect: a receive window kept in a fixed ring that files a fragment
+    /// under the wrong slot, mistakes a slot's earlier occupant for a later
+    /// sequence once the window has gone round, breaks where the 16-bit
+    /// sequence wraps, or reports acknowledgement bits for the wrong
+    /// fragments. Oracle: netcode.md 12 on unwrapped integers and a set: a
+    /// fragment is kept once if it is the next expected or one of the 31
+    /// after it; the window is consumed in order up to the first gap while
+    /// the caller takes messages; the acknowledgement names the next
+    /// expected fragment, marks exactly the kept fragments after it, and
+    /// reports the front held when it is kept. Runs start below the wrap
+    /// and consume several windows, so every slot is reused across it.
+    #[test]
+    fn the_receive_window_matches_a_set_of_unwrapped_sequences() {
+        let step = (
+            prop::option::weighted(0.9, 0..48_u64),
+            prop::bool::weighted(0.8),
+        )
+            .prop_map(|(arrival, room)| Step { arrival, room });
+        let strategy = (
+            prop::sample::select(vec![0_u64, 65_400, 65_504, 65_535, 131_000]),
+            prop::collection::vec(step, 1..400),
+        );
+        check(strategy, |(base, steps)| {
+            let wire = |sequence: u64| u16::try_from(sequence % 65_536).unwrap();
+            let payload = |sequence: u64| sequence.to_le_bytes().to_vec();
+            let mut lane = Reliable::new(64, 64);
+            lane.receive_next = wire(base);
+            let mut next = base;
+            let mut kept = std::collections::BTreeSet::new();
+            let mut expected = Vec::new();
+            let mut delivered = Vec::new();
+            for step in steps {
+                let mut admit = |_: usize| step.room;
+                if let Some(offset) = step.arrival {
+                    let sequence = (next + offset).saturating_sub(8);
+                    if (next..next + u64::from(WINDOW)).contains(&sequence) {
+                        kept.insert(sequence);
+                    }
+                    lane.receive(
+                        wire(sequence),
+                        Fragment::Whole,
+                        &payload(sequence),
+                        &mut admit,
+                        &mut delivered,
+                    )
+                    .expect("whole messages under the cap are valid");
+                } else {
+                    lane.consume(&mut admit, &mut delivered)
+                        .expect("whole messages under the cap are valid");
+                }
+                while step.room && kept.remove(&next) {
+                    expected.push(payload(next));
+                    next += 1;
+                }
+                prop_assert_eq!(&delivered, &expected);
+                let bits = (0..31)
+                    .filter(|bit| kept.contains(&(next + 1 + bit)))
+                    .fold(0_u32, |bits, bit| bits | 1 << bit);
+                prop_assert_eq!(
+                    lane.ack(),
+                    Ack {
+                        next: wire(next),
+                        bits,
+                        held: kept.contains(&next),
+                    }
+                );
+                prop_assert_eq!(lane.retained_bytes(), 8 * kept.len());
+            }
+            Ok(())
+        });
     }
 
     type Datagram = (u16, Fragment, Vec<u8>);
@@ -817,8 +959,7 @@ mod properties {
                     }
                 }
                 if !round.drop_ack {
-                    let mut samples = Vec::new();
-                    sender.acknowledge(receiver.ack(), now_ms, &mut samples);
+                    sender.acknowledge(receiver.ack(), now_ms, &mut |_| {});
                 }
                 prop_assert!(
                     sent.starts_with(&delivered),
@@ -833,8 +974,7 @@ mod properties {
                 receiver
                     .consume(&mut |_| true, &mut delivered)
                     .expect("the sender only sends valid fragments");
-                let mut samples = Vec::new();
-                sender.acknowledge(receiver.ack(), now_ms, &mut samples);
+                sender.acknowledge(receiver.ack(), now_ms, &mut |_| {});
                 if sender.outbound_is_idle() {
                     break;
                 }

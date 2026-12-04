@@ -142,7 +142,9 @@ effort: a platform that refuses `TCP_NODELAY` still keeps the connection.
 
 Use `memory_duplex` for a local session and the simulated UDP network for
 repeatable loss/reordering scenarios. Native UDP may run on the caller's
-thread or a bounded worker. Native WebSocket uses an I/O worker; browser
+thread or a bounded worker, which wakes for a datagram, a queued command or
+its next timer and takes turns at least `ThreadedUdpConfig::poll_interval`
+apart. Native WebSocket uses an I/O worker; browser
 WebSocket uses the browser API. Native socket turns bound completed messages
 and raw bytes read, so unfinished fragment floods yield to outbound work and
 other peers, including during graceful close. The caller still owns gameplay timing.

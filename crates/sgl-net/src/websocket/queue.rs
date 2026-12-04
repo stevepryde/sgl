@@ -196,14 +196,14 @@ impl OutboundLane {
         }
     }
 
-    /// Whether it queues a message staged after generation `after`, up to
-    /// `through`.
-    fn queues_between(&self, after: u64, through: u64) -> bool {
-        self.reliable
-            .items
-            .iter()
-            .chain(&self.unreliable.items)
-            .any(|message| message.generation > after && message.generation <= through)
+    /// Whether it queues a message staged after generation `after`. A queue
+    /// takes messages in staging order, so its newest decides.
+    fn queues_after(&self, after: u64) -> bool {
+        [&self.reliable, &self.unreliable].into_iter().any(|fifo| {
+            fifo.items
+                .back()
+                .is_some_and(|message| message.generation > after)
+        })
     }
 }
 
@@ -538,12 +538,12 @@ impl PeerState {
         if let Some(frame) = self.staged_latest.take() {
             let released = self.released_generation;
             // A state with nothing flushed after it would leave together
-            // with this newer one.
+            // with this newer one. Nothing is staged past `released` yet.
             while self.released_latest.back().is_some_and(|&(generation, _)| {
                 !self
                     .outbound
                     .iter()
-                    .any(|lane| lane.queues_between(generation, released))
+                    .any(|lane| lane.queues_after(generation))
             }) {
                 self.released_latest.pop_back();
             }

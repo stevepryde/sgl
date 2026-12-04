@@ -10,21 +10,45 @@ use crate::{
     RttEstimate, SendError, ServerEvent, ServerIo,
 };
 
-/// `std` UDP socket used by the clockless endpoint.
+/// Nonblocking UDP socket used by the clockless endpoint.
 #[derive(Debug)]
 pub struct UdpSocketTransport {
-    socket: std::net::UdpSocket,
+    /// A mio socket so [`ThreadedUdpServer`](super::ThreadedUdpServer)'s
+    /// worker can wait on its readiness; a caller-polled endpoint only
+    /// sends and receives on it.
+    socket: mio::net::UdpSocket,
+    /// The last receive found the socket empty. Readiness is reported once
+    /// per arrival, so a worker waits for the next only then.
+    drained: bool,
 }
 
 impl UdpSocketTransport {
     pub fn bind(addr: SocketAddr) -> io::Result<Self> {
         let socket = std::net::UdpSocket::bind(addr)?;
         socket.set_nonblocking(true)?;
-        Ok(Self { socket })
+        Ok(Self {
+            socket: mio::net::UdpSocket::from_std(socket),
+            drained: false,
+        })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
+    }
+
+    /// Reports the socket's read readiness to `registry` under `token`.
+    pub(super) fn register(
+        &mut self,
+        registry: &mio::Registry,
+        token: mio::Token,
+    ) -> io::Result<()> {
+        registry.register(&mut self.socket, token, mio::Interest::READABLE)
+    }
+
+    /// Whether the last receive found the socket empty, so its next
+    /// datagram raises readiness again.
+    pub(super) const fn drained(&self) -> bool {
+        self.drained
     }
 }
 
@@ -45,11 +69,13 @@ impl DatagramTransport for UdpSocketTransport {
         output: &mut [u8],
         _now_ms: u64,
     ) -> io::Result<Option<(usize, SocketAddr)>> {
-        match self.socket.recv_from(output) {
+        let received = match self.socket.recv_from(output) {
             Ok(received) => Ok(Some(received)),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(error),
-        }
+        };
+        self.drained = matches!(received, Ok(None));
+        received
     }
 }
 
@@ -99,9 +125,17 @@ pub struct UdpServer {
 
 impl UdpServer {
     pub fn bind(address: SocketAddr, endpoint_config: EndpointConfig) -> io::Result<Self> {
+        Self::over(UdpSocketTransport::bind(address)?, endpoint_config)
+    }
+
+    /// [`Self::bind`] over a socket already bound.
+    pub(super) fn over(
+        transport: UdpSocketTransport,
+        endpoint_config: EndpointConfig,
+    ) -> io::Result<Self> {
         let mut key = [0_u8; 32];
         getrandom::fill(&mut key).map_err(|error| io::Error::other(error.to_string()))?;
-        Self::bind_with_key(address, endpoint_config, key)
+        Self::over_with_key(transport, endpoint_config, key)
     }
 
     pub fn bind_with_key(
@@ -109,7 +143,18 @@ impl UdpServer {
         endpoint_config: EndpointConfig,
         cookie_key: [u8; 32],
     ) -> io::Result<Self> {
-        let transport = UdpSocketTransport::bind(address)?;
+        Self::over_with_key(
+            UdpSocketTransport::bind(address)?,
+            endpoint_config,
+            cookie_key,
+        )
+    }
+
+    fn over_with_key(
+        transport: UdpSocketTransport,
+        endpoint_config: EndpointConfig,
+        cookie_key: [u8; 32],
+    ) -> io::Result<Self> {
         Ok(Self {
             endpoint: Endpoint::server(transport, endpoint_config, cookie_key)
                 .map_err(io::Error::other)?,
@@ -118,6 +163,10 @@ impl UdpServer {
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.endpoint.transport().local_addr()
+    }
+
+    pub(crate) const fn endpoint(&self) -> &Endpoint<UdpSocketTransport> {
+        &self.endpoint
     }
 
     pub(crate) const fn endpoint_mut(&mut self) -> &mut Endpoint<UdpSocketTransport> {

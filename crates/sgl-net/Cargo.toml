@@ -19,7 +19,7 @@ workspace = true
 
 [features]
 default = ["udp", "websocket"]
-udp = ["dep:blake3", "dep:getrandom"]
+udp = ["dep:blake3", "dep:getrandom", "dep:mio"]
 websocket = ["dep:mio", "dep:tungstenite", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
 
 [dependencies]

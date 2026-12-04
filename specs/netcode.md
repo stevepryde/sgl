@@ -21,7 +21,13 @@ The UDP endpoint and simulated datagrams are available on either target.
    included, before connecting; TLS terminates at the deployment edge.
 2. Every transport exposes connect/disconnect events, bounded receive polling,
    send, flush, and close. Native UDP can be caller-polled or owned by a bounded
-   worker; a native WebSocket server or client owns one I/O worker thread that
+   worker. That worker sleeps until its socket is readable, the caller queues
+   a send, disconnect or admission stop, or the endpoint's next timer is due
+   (a resend, keepalive, handshake retry, timeout, or work a bounded turn
+   left over), and takes its turns at least `ThreadedUdpConfig::poll_interval`
+   apart, so each per-poll and per-flush bound stays a rate; an idle worker
+   answers within scheduling delay. A native WebSocket server or client owns
+   one I/O worker thread that
    serves all its connections and wakes only for socket readiness, caller work
    (released frames, a due ping, a close), a handshake deadline or an accept
    retry. A server stops accepting only when admission stops. After an
@@ -77,7 +83,9 @@ The UDP endpoint and simulated datagrams are available on either target.
 10. Latest-state delivery coalesces: a poll observes the newest payload and
     never a stale one. A native WebSocket server polls peers in rounds,
     rotating the first peer between polls, within `max_events_per_poll`
-    lifecycle and message events overall. On a peer's first message turn
+    lifecycle and message events overall. A peer with nothing to report at
+    its turn leaves that poll's rounds, so a poll takes at most one turn per
+    peer and one per event. On a peer's first message turn
     it takes the newest pending latest state ahead of any lane backlog,
     at most once per poll; a state arriving after that turn waits for the
     next poll. If the budget runs out before a peer's turn, that peer's

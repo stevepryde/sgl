@@ -273,16 +273,17 @@ pub fn parse(bytes: &[u8], magic: [u8; 3]) -> Option<Parsed<'_>> {
             });
         }
     }
-    let mut decoded = Vec::new();
+    // Every item is checked before any is applied, so a datagram with a
+    // malformed item delivers nothing; the iterator decodes them again as
+    // they are taken, which keeps a datagram's parse off the heap.
+    let items = rest;
     while !rest.is_empty() {
-        decoded.push(item(&mut rest)?);
+        item(&mut rest)?;
     }
     Some(Parsed::Payload {
         nonces,
         acks,
-        items: ItemIter {
-            items: decoded.into_iter(),
-        },
+        items: ItemIter { rest: items },
     })
 }
 
@@ -296,16 +297,21 @@ pub fn nonces(bytes: &[u8], magic: [u8; 3]) -> Option<Nonces> {
     })
 }
 
+/// A payload datagram's items in order, each decoded as it is taken from
+/// the bytes [`parse`] checked.
 #[derive(Debug)]
 pub struct ItemIter<'a> {
-    items: std::vec::IntoIter<Item<'a>>,
+    rest: &'a [u8],
 }
 
 impl<'a> Iterator for ItemIter<'a> {
     type Item = Item<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.items.next()
+        if self.rest.is_empty() {
+            return None;
+        }
+        item(&mut self.rest)
     }
 }
 
