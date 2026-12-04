@@ -154,7 +154,7 @@ fn sample_directional_cascade(light_id:u32,cascade_index:u32,frag_position:vec3<
  if light_local.w==0.0 {
   return 1.0;
  }
- let disc_radius=frame.directional_lights[light_id].disc_radius;
+ let disc_radius=frame.directional_lights[light_id].disc_radius*frame.shadow_softness;
  if shadow_filtering==SHADOW_FILTER_SOFT && disc_radius>0. {
   let toward_light=normalize(frame.directional_lights[light_id].direction_to_light);
   return sample_directional_soft(cascade_index,light_local.xyz,receiver_plane_normal(surface_normal,toward_light),frag_coord_xy,disc_radius);

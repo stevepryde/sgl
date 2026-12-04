@@ -908,6 +908,7 @@ fn rust_mirrors_match_wgsl_layouts() {
                 shadow_cascade_count,
                 frame_count,
                 animation_phase,
+                shadow_softness,
                 lightmap_chart,
                 dynamic_gi_origin,
                 dynamic_gi_spacing,

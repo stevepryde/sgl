@@ -262,11 +262,11 @@ fn sample_shadow_map_jimenez_fourteen(shadow_map:texture_depth_2d_array,comparis
 // frame for TAA or FSR to resolve, which the soft filter is without a
 // penumbra.
 fn sample_shadow_map(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,array_index:i32,bounds:vec4<f32>,frag_coord_xy:vec2<f32>,texel_size:f32,shadow_filtering:u32)->f32 {
- if shadow_filtering==SHADOW_FILTER_HARDWARE_2X2 {
+ if shadow_filtering==SHADOW_FILTER_HARDWARE_2X2 || frame.shadow_softness<=0.0 {
   return sample_shadow_map_hardware(shadow_map,comparison,light_local,depth,array_index,bounds);
  }
  if shadow_filtering==SHADOW_FILTER_TEMPORAL || shadow_filtering==SHADOW_FILTER_SOFT {
-  return sample_shadow_map_jimenez_fourteen(shadow_map,comparison,light_local,depth,vec2(0.),array_index,bounds,frag_coord_xy,calculate_uv_offset_scale_jimenez_fourteen(shadow_map,texel_size,1.0),true);
+  return sample_shadow_map_jimenez_fourteen(shadow_map,comparison,light_local,depth,vec2(0.),array_index,bounds,frag_coord_xy,calculate_uv_offset_scale_jimenez_fourteen(shadow_map,texel_size,frame.shadow_softness),true);
  }
  return sample_shadow_map_castano_thirteen(shadow_map,comparison,light_local,depth,array_index,bounds);
 }
@@ -276,7 +276,10 @@ fn sample_shadow_map(shadow_map:texture_depth_2d_array,comparison:sampler_compar
 // penumbra's radius in UV, along the receiver's plane (`slope`). A
 // penumbra of 0, for no blocker, is the fixed temporal filter's radius.
 fn sample_shadow_map_soft(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,slope:vec2<f32>,array_index:i32,bounds:vec4<f32>,frag_coord_xy:vec2<f32>,texel_size:f32,penumbra:vec2<f32>)->f32 {
- let fixed=calculate_uv_offset_scale_jimenez_fourteen(shadow_map,texel_size,1.0);
+ if frame.shadow_softness<=0.0 {
+  return sample_shadow_map_hardware(shadow_map,comparison,light_local,depth,array_index,bounds);
+ }
+ let fixed=calculate_uv_offset_scale_jimenez_fourteen(shadow_map,texel_size,frame.shadow_softness);
  return sample_shadow_map_jimenez_fourteen(shadow_map,comparison,light_local,depth,slope,array_index,bounds,frag_coord_xy,soft_shadow_radius(fixed,penumbra),true);
 }
 // The soft filter's radius: the penumbra's, never below the fixed

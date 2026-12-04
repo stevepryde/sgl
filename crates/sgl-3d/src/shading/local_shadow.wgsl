@@ -193,7 +193,7 @@ fn local_shadow_cube_soft(shadow:LocalShadow,range:f32,frag_ls:vec3<f32>,normal:
  }
  // The radii in metres at the receiver.
  let metres_per_uv=shadow.texel_scale*local_shadow_distance(shadow,range,lookup.depth)*f32(textureDimensions(local_shadow_atlas).x);
- let fixed=calculate_uv_offset_scale_jimenez_fourteen(local_shadow_atlas,SPOT_SHADOW_TEXEL_SIZE,1.).x*metres_per_uv;
+ let fixed=calculate_uv_offset_scale_jimenez_fourteen(local_shadow_atlas,SPOT_SHADOW_TEXEL_SIZE,frame.shadow_softness).x*metres_per_uv;
  var penumbra=0.;
  if fraction.y>0. {
   let blocker=fraction.x/fraction.y;
@@ -230,7 +230,8 @@ fn local_shadow_visibility(index:u32,light_position:vec3<f32>,light_radius:f32,r
  let surface_to_light=light_position-world;
  let toward_light=normalize(surface_to_light);
  let shadow_filtering=shadow_filter(receiver);
- let soft=shadow_filtering==SHADOW_FILTER_SOFT && light_radius>0.;
+ let soft_radius=light_radius*frame.shadow_softness;
+ let soft=shadow_filtering==SHADOW_FILTER_SOFT && soft_radius>0.;
  var lookup:LocalShadowLookup;
  if shadow.kind==LOCAL_SHADOW_CUBE {
   // The texel size grows with the distance along the face's axis.
@@ -244,7 +245,7 @@ fn local_shadow_visibility(index:u32,light_position:vec3<f32>,light_radius:f32,r
   }
   lookup=local_shadow_cube_lookup(shadow,range,frag_ls);
   if soft {
-   return local_shadow_cube_soft(shadow,range,frag_ls,receiver_plane_normal(normal,toward_light),lookup,pixel,light_radius);
+   return local_shadow_cube_soft(shadow,range,frag_ls,receiver_plane_normal(normal,toward_light),lookup,pixel,soft_radius);
   }
  } else {
   // The spot face's w is the distance along the spot's direction.
@@ -259,7 +260,7 @@ fn local_shadow_visibility(index:u32,light_position:vec3<f32>,light_radius:f32,r
   let corner=local_shadow_corner(shadow,0u);
   lookup=LocalShadowLookup(corner+face_uv*shadow.size,ndc.z,local_shadow_bounds(shadow,corner));
   if soft {
-   return local_shadow_spot_soft(shadow,range,lookup,local_shadow_spot_plane_slope(shadow,clip,receiver_plane_normal(normal,toward_light)),pixel,light_radius);
+   return local_shadow_spot_soft(shadow,range,lookup,local_shadow_spot_plane_slope(shadow,clip,receiver_plane_normal(normal,toward_light)),pixel,soft_radius);
   }
  }
  return sample_shadow_map(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,0,lookup.bounds,pixel,SPOT_SHADOW_TEXEL_SIZE,shadow_filtering);

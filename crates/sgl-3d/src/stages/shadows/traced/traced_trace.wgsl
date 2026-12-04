@@ -175,7 +175,7 @@ fn traced_visible(key:u32,untraced:bool,position:vec3<f32>,normal:vec3<f32>,coat
   if !light_faces(normal,coat_normal,to_light,light.disc_radius) {
    return false;
   }
-  let direction=directional_ray_direction(to_light,light.disc_radius,random);
+  let direction=directional_ray_direction(to_light,light.disc_radius*frame.shadow_softness,random);
   let origin=traced_ray_origin(position,normal,coat_normal,direction);
   return scene_segment_visible(origin,direction,TRACED_T_MIN,TRACED_FAR,SCENE_SIDES_SHADOW);
  }

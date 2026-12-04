@@ -125,8 +125,10 @@ pub(crate) struct FrameUniform {
     pub frame_count: u32,
     /// `shading::material::animation_phase` of the frame's time.
     pub animation_phase: f32,
+    /// `FrameInput::shadow_softness`, sanitized to finite and nonnegative.
+    pub shadow_softness: f32,
     /// WGSL aligns `lightmap_chart` to 16 bytes.
-    pub padding_chart: [f32; 2],
+    pub padding_chart: f32,
     pub lightmap_chart: [f32; 4],
     /// With `FRAME_DYNAMIC_GI`, the scene's dynamic GI volume: its first
     /// probe's position, its probes' spacing and their count on each axis,

@@ -106,6 +106,8 @@ struct Frame {
  // repeats, as a fraction of it (shading::material::animation_phase): a
  // normal layer moves its whole repeats per period times it (material.wgsl).
  animation_phase:f32,
+ // Multiplies shadow filter blur radius and PCSS penumbra width (FrameInput::shadow_softness).
+ shadow_softness:f32,
  // The lightmap's chart transform: chart UV = material UV * xy + zw.
  lightmap_chart:vec4<f32>,
  // With FRAME_DYNAMIC_GI, the scene's dynamic GI volume (dynamic_gi.wgsl):

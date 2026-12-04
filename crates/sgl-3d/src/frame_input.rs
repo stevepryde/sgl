@@ -182,6 +182,13 @@ pub struct FrameInput {
     /// clamped to 1..=25 (NaN to 5). `Settings::screen_space_indirect`
     /// turns it on.
     pub screen_space_indirect_radius: f32,
+    /// Scales shadow-edge softness and contact-hardening penumbrae across
+    /// directional and local shadows without changing specular light size.
+    /// `0` gives crisp 2×2 hardware PCF edges; `1` (the default) uses the
+    /// physical penumbra and default temporal filter; values above `1` widen
+    /// the penumbra further. Negative values clamp to `0`; non-finite values
+    /// fall back to `1`.
+    pub shadow_softness: f32,
 }
 
 impl FrameInput {
@@ -222,6 +229,7 @@ impl FrameInput {
             color_grading: ColorGrading::default(),
             ambient_occlusion_radius: 0.5,
             screen_space_indirect_radius: 5.,
+            shadow_softness: 1.,
         }
     }
 }

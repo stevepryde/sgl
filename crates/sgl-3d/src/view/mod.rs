@@ -352,7 +352,12 @@ pub(crate) fn frame_uniform(
         elapsed_seconds: input.elapsed_seconds as f32,
         fixed_irradiance_scale: baked.atlas_scale,
         visibility_mask: input.visibility_mask,
-        padding_chart: [0.; 2],
+        shadow_softness: if input.shadow_softness.is_finite() {
+            input.shadow_softness.max(0.)
+        } else {
+            1.
+        },
+        padding_chart: 0.,
         lightmap_chart: baked.lightmap_chart,
         flags: flag(fog.is_some(), FRAME_FOG)
             | flag(input.baked_lighting, FRAME_BAKED_LIGHTING)

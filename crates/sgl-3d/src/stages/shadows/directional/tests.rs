@@ -1612,6 +1612,28 @@ fn a_directional_penumbra_widens_with_the_casters_height() {
     }
 }
 
+#[test]
+fn shadow_softness_scales_directional_penumbra_and_crispness() {
+    for (softness, offsets, zones) in [
+        (0.0, [0.15, -0.15], [1., 0.]),
+        (1.0, [0.15, -0.15], [0.5, 0.5]),
+        (2.0, [0.45, -0.45], [0.5, 0.5]),
+    ] {
+        let Some(device) = test_support::device() else {
+            return;
+        };
+        let mut fixture = soft_fixture(device, true, 4.);
+        let mut input = sun_frame(Vec3::ZERO, 10.);
+        input.shadow_softness = softness;
+        let observed = camera_sun(&mut fixture, &input, &across_the_edge(&offsets, SOFT_DEPTH));
+        expect_zones(
+            &observed,
+            &zones,
+            &format!("shadow_softness={softness}, offsets={offsets:?}"),
+        );
+    }
+}
+
 // A light of no size keeps the fixed filter. Plausible defects: the soft
 // filter's floor not restoring the fixed filter for a zero penumbra, which
 // a sun of no angular diameter gives (its search, of no size, finds no
