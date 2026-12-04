@@ -1,21 +1,19 @@
 //! Retained audio engine supporting live native playback, browser Web Audio
 //! playback (`wasm32`), and deterministic headless mode.
 
+#[cfg(feature = "playback")]
+use crate::spatial::has_place;
 use crate::spatial::{Listener3d, SpatialMix, spatialize};
 use core::fmt;
 use glam::Vec3;
 use std::collections::{HashMap, HashSet};
 
 #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-use crate::source::{StereoGains, StereoPannedSource};
+use crate::native::{NativeBackend as LiveBackend, NativeVoice as Voice};
+#[cfg(feature = "playback")]
+use crate::voice::{VoiceMix, VoiceStart};
 #[cfg(all(feature = "playback", target_arch = "wasm32"))]
-use crate::web::{DecodedClipLookup, WebAudioBackend, WebVoice};
-#[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
-#[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-use std::io::Cursor;
-#[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-use std::sync::Arc;
+use crate::web::{WebAudioBackend as LiveBackend, WebVoice as Voice};
 
 /// Error returned when audio initialization or playback fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,13 +40,17 @@ pub struct EmitterState {
     pub clip: String,
     /// Optional 3D world position; `None` plays as centered non-attenuated 2D audio.
     pub position: Option<Vec3>,
-    /// Maximum audible distance in world units (`<= 0.0` disables attenuation).
+    /// Maximum audible distance in world units. `<= 0.0` or infinite plays
+    /// the emitter as centered non-attenuated 2D audio; a range that is not
+    /// a number silences it.
     pub range: f32,
     /// Emitter linear volume multiplier (`>= 0.0`).
     pub volume: f32,
     /// Whether the emitter should be actively playing.
     pub playing: bool,
-    /// Whether the emitter loops continuously while playing.
+    /// Whether the emitter loops continuously while playing. A non-looping
+    /// emitter plays its clip once and then stays silent until `playing`
+    /// goes `false` and `true` again, or its clip changes.
     pub looping: bool,
 }
 
@@ -65,70 +67,190 @@ impl Default for EmitterState {
     }
 }
 
-struct ClipEntry {
-    #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-    bytes: Arc<[u8]>,
-    #[cfg_attr(not(feature = "playback"), allow(dead_code))]
+impl EmitterState {
+    fn spatial(&self) -> Option<(Vec3, f32)> {
+        self.position.map(|position| (position, self.range))
+    }
+}
+
+/// One-shots that may sound at once. More than a busy scene layers audibly:
+/// past it the quietest are masked by the rest, and a caller that never stops
+/// triggering them cannot grow the mix without bound.
+#[cfg(feature = "playback")]
+const MAX_ONESHOTS: usize = 64;
+
+/// What an emitter is playing, or played to its end.
+#[cfg(feature = "playback")]
+struct Playback {
+    clip: String,
     revision: u64,
-}
-
-#[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-struct ActiveVoice {
-    player: Player,
-    gains: StereoGains,
-    clip: String,
-    clip_revision: u64,
     looping: bool,
-}
-
-#[cfg(all(feature = "playback", target_arch = "wasm32"))]
-struct ActiveWebVoice {
-    voice: WebVoice,
-    clip: String,
-    clip_revision: u64,
-    looping: bool,
+    /// `None` once a non-looping clip has played to its end.
+    voice: Option<Voice>,
 }
 
 struct TrackedEmitter {
     state: EmitterState,
     mix: SpatialMix,
-    #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-    voice: Option<ActiveVoice>,
-    #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-    failed_decode: Option<(String, u64)>,
-    #[cfg(all(feature = "playback", target_arch = "wasm32"))]
-    web_voice: Option<ActiveWebVoice>,
+    #[cfg(feature = "playback")]
+    playback: Option<Playback>,
 }
 
-#[cfg(all(feature = "playback", target_arch = "wasm32"))]
-enum WebOneshotState {
-    Pending { clip: String, clip_revision: u64 },
-    Playing(WebVoice),
+#[cfg(feature = "playback")]
+impl TrackedEmitter {
+    /// Starts, updates, releases or stops this emitter's voice to match its
+    /// state and mix.
+    fn sync_voice(&mut self, clips: &HashMap<String, u64>, live: &LiveBackend) {
+        let revision = if self.state.playing {
+            clips.get(&self.state.clip).copied()
+        } else {
+            None
+        };
+        let Some(revision) = revision else {
+            self.playback = None;
+            return;
+        };
+        let mix = VoiceMix::new(&self.mix, is_positional(self.state.spatial()));
+
+        if let Some(playback) = &mut self.playback
+            && playback.clip == self.state.clip
+            && playback.revision == revision
+            && playback.looping == self.state.looping
+        {
+            if playback.voice.as_ref().is_some_and(Voice::has_ended) {
+                playback.voice = None;
+            } else if let Some(voice) = &playback.voice {
+                voice.set_mix(mix);
+            }
+            return;
+        }
+
+        // Stop the voice of the clip or looping mode being left before its
+        // successor starts.
+        self.playback = None;
+        if let VoiceStart::Started(voice) =
+            live.start(&self.state.clip, revision, self.state.looping, mix, false)
+        {
+            self.playback = Some(Playback {
+                clip: self.state.clip.clone(),
+                revision,
+                looping: self.state.looping,
+                voice: Some(voice),
+            });
+        }
+    }
 }
 
-struct ActiveOneshot {
+#[cfg(feature = "playback")]
+enum OneshotState {
+    /// Waiting for its clip to decode or for the output to resume.
+    Pending {
+        clip: String,
+        revision: u64,
+    },
+    Playing(Voice),
+}
+
+#[cfg(feature = "playback")]
+struct Oneshot {
     volume: f32,
     spatial: Option<(Vec3, f32)>,
-    #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-    player: Player,
-    #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-    gains: StereoGains,
-    #[cfg(all(feature = "playback", target_arch = "wasm32"))]
-    web: Option<WebOneshotState>,
+    /// The gain of its last computed mix, by which the quietest is found.
+    gain: f32,
+    state: OneshotState,
+}
+
+#[cfg(feature = "playback")]
+impl Oneshot {
+    fn has_ended(&self) -> bool {
+        matches!(&self.state, OneshotState::Playing(voice) if voice.has_ended())
+    }
+
+    /// Brings the one-shot's voice in line with `mixer`, starting it if it
+    /// was waiting. Returns `false` once it has nothing more to play.
+    fn advance(
+        &mut self,
+        mixer: &MixInputs,
+        clips: &HashMap<String, u64>,
+        live: &LiveBackend,
+    ) -> bool {
+        let mix = mixer.mix(self.spatial, self.volume);
+        self.gain = mix.gain;
+        let mix = VoiceMix::new(&mix, is_positional(self.spatial));
+        let voice = match &self.state {
+            OneshotState::Playing(voice) => {
+                if voice.has_ended() {
+                    return false;
+                }
+                voice.set_mix(mix);
+                return true;
+            }
+            OneshotState::Pending { clip, revision } => {
+                if clips.get(clip) != Some(revision) {
+                    return false;
+                }
+                match live.start(clip, *revision, false, mix, true) {
+                    VoiceStart::Started(voice) => voice,
+                    VoiceStart::Pending => return true,
+                    VoiceStart::Unavailable => return false,
+                }
+            }
+        };
+        self.state = OneshotState::Playing(voice);
+        true
+    }
+}
+
+/// Where a new one-shot goes.
+#[cfg(feature = "playback")]
+enum Slot {
+    Free,
+    /// In place of the one-shot at this index, the quietest.
+    Replace(usize),
+}
+
+/// Finds room for a one-shot of `gain` among at most [`MAX_ONESHOTS`]: a free
+/// place, or the quietest one's when the new one is louder. `None` when it is
+/// no louder than any that is sounding.
+#[cfg(feature = "playback")]
+fn oneshot_slot(oneshots: &mut Vec<Oneshot>, gain: f32) -> Option<Slot> {
+    if oneshots.len() >= MAX_ONESHOTS {
+        oneshots.retain(|oneshot| !oneshot.has_ended());
+    }
+    if oneshots.len() < MAX_ONESHOTS {
+        return Some(Slot::Free);
+    }
+    let (index, quietest) = oneshots
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.gain.total_cmp(&b.1.gain))?;
+    (quietest.gain < gain).then_some(Slot::Replace(index))
+}
+
+/// Whether a source at `spatial` has a place in the world, so that its clip
+/// plays folded to mono and panned.
+#[cfg(feature = "playback")]
+pub(crate) fn is_positional(spatial: Option<(Vec3, f32)>) -> bool {
+    spatial.is_some_and(|(_, range)| has_place(range))
 }
 
 enum Backend {
     Headless,
-    #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-    Native(MixerDeviceSink),
-    #[cfg(all(feature = "playback", target_arch = "wasm32"))]
-    Web(WebAudioBackend),
+    #[cfg(feature = "playback")]
+    Live(LiveBackend),
 }
 
 /// Spatial audio engine with live native/Web Audio playback and deterministic
 /// headless mode.
+///
+/// A live engine's voices follow every call at once: [`Self::set_paused`],
+/// [`Self::set_muted`], [`Self::set_master_volume`], [`Self::sync_emitter`]
+/// and [`Self::play_oneshot`] need no [`Self::update`] to be heard.
+/// [`Self::update`] applies the listener's pose and releases what has
+/// finished; call it once a frame.
 pub struct AudioEngine {
-    clips: HashMap<String, ClipEntry>,
+    /// Loaded clip identifiers, each with the revision of its bytes.
+    clips: HashMap<String, u64>,
     next_clip_revision: u64,
     listener: Listener3d,
     master_volume: f32,
@@ -137,7 +259,8 @@ pub struct AudioEngine {
     // Keep voices before `backend` so they stop and disconnect before the
     // output device or Web Audio `AudioContext` is dropped.
     emitters: HashMap<u64, TrackedEmitter>,
-    oneshots: Vec<ActiveOneshot>,
+    #[cfg(feature = "playback")]
+    oneshots: Vec<Oneshot>,
     backend: Backend,
 }
 
@@ -146,17 +269,11 @@ impl AudioEngine {
     /// enabled (the default native output device via `rodio`, or a browser Web
     /// Audio `AudioContext` on `wasm32`); otherwise returns [`Self::headless`].
     pub fn open() -> Result<Self, AudioError> {
-        #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
+        #[cfg(feature = "playback")]
         {
-            let mut sink = DeviceSinkBuilder::open_default_sink()
-                .map_err(|err| AudioError::DeviceOpen(err.to_string()))?;
-            sink.log_on_drop(false);
-            Ok(Self::with_backend(Backend::Native(sink)))
-        }
-        #[cfg(all(feature = "playback", target_arch = "wasm32"))]
-        {
-            let web = WebAudioBackend::open().map_err(AudioError::DeviceOpen)?;
-            Ok(Self::with_backend(Backend::Web(web)))
+            LiveBackend::open()
+                .map(|live| Self::with_backend(Backend::Live(live)))
+                .map_err(AudioError::DeviceOpen)
         }
         #[cfg(not(feature = "playback"))]
         {
@@ -167,7 +284,8 @@ impl AudioEngine {
     /// Creates a headless audio engine that never touches audio hardware.
     ///
     /// Tracks clips, listener pose, master volume, mute/pause state, emitters,
-    /// and computed [`SpatialMix`] values deterministically.
+    /// and computed [`SpatialMix`] values deterministically. It decodes
+    /// nothing and keeps no clip bytes.
     #[must_use]
     pub fn headless() -> Self {
         Self::with_backend(Backend::Headless)
@@ -182,6 +300,7 @@ impl AudioEngine {
             muted: false,
             paused: false,
             emitters: HashMap::new(),
+            #[cfg(feature = "playback")]
             oneshots: Vec::new(),
             backend,
         }
@@ -209,40 +328,31 @@ impl AudioEngine {
     pub fn resume(&mut self) {
         #[cfg(all(feature = "playback", target_arch = "wasm32"))]
         if !self.paused
-            && let Backend::Web(web) = &self.backend
+            && let Backend::Live(live) = &self.backend
         {
-            web.resume_now();
+            live.resume_now();
         }
     }
 
     /// Loads or replaces encoded audio bytes (e.g., WAV or MP3) for `id`.
     ///
-    /// On `wasm32` with live Web Audio playback, decoding runs asynchronously
-    /// via `AudioContext::decodeAudioData`; emitters and one-shots triggered
-    /// immediately on the same tick start automatically on [`Self::update`]
-    /// once decoding finishes.
-    #[cfg_attr(
-        not(all(feature = "playback", not(target_arch = "wasm32"))),
-        allow(clippy::needless_pass_by_value)
-    )]
+    /// A live engine decodes the clip once, here, and every play reads the
+    /// decoded samples: natively before this returns, so load long clips
+    /// outside gameplay; on `wasm32` asynchronously via
+    /// `AudioContext::decodeAudioData`, with emitters and one-shots triggered
+    /// before decoding finishes starting on [`Self::update`] once it has.
+    #[cfg_attr(not(feature = "playback"), allow(clippy::needless_pass_by_value))]
     pub fn load_clip(&mut self, id: impl Into<String>, bytes: Vec<u8>) {
         let id = id.into();
         let revision = self.next_clip_revision;
         self.next_clip_revision = self.next_clip_revision.wrapping_add(1).max(1);
-        #[cfg(all(feature = "playback", target_arch = "wasm32"))]
-        if let Backend::Web(web) = &self.backend {
-            web.decode_clip(&id, revision, &bytes);
+        #[cfg(feature = "playback")]
+        if let Backend::Live(live) = &mut self.backend {
+            live.load_clip(&id, revision, bytes);
         }
-        #[cfg(not(all(feature = "playback", not(target_arch = "wasm32"))))]
+        #[cfg(not(feature = "playback"))]
         let _ = bytes;
-        self.clips.insert(
-            id,
-            ClipEntry {
-                #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-                bytes: Arc::from(bytes),
-                revision,
-            },
-        );
+        self.clips.insert(id, revision);
     }
 
     /// Returns whether a clip with `id` is currently loaded.
@@ -254,13 +364,14 @@ impl AudioEngine {
     /// Removes a loaded clip from the cache.
     pub fn remove_clip(&mut self, id: &str) {
         self.clips.remove(id);
-        #[cfg(all(feature = "playback", target_arch = "wasm32"))]
-        if let Backend::Web(web) = &self.backend {
-            web.remove_clip(id);
+        #[cfg(feature = "playback")]
+        if let Backend::Live(live) = &mut self.backend {
+            live.remove_clip(id);
         }
     }
 
-    /// Updates the 3D listener pose used for spatialization.
+    /// Updates the 3D listener pose used for spatialization, which the next
+    /// [`Self::update`] applies.
     pub fn set_listener(&mut self, listener: Listener3d) {
         self.listener = listener;
     }
@@ -274,78 +385,46 @@ impl AudioEngine {
     /// Sets the master linear volume multiplier (`>= 0.0`).
     pub fn set_master_volume(&mut self, volume: f32) {
         self.master_volume = sanitize_volume(volume);
+        self.refresh();
     }
 
     /// Mutes or unmutes all output without losing emitter state.
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
+        self.refresh();
     }
 
-    /// Pauses or resumes all active playback.
+    /// Pauses or resumes all active playback, at once: every voice fades out
+    /// and holds its place in its clip until resumed.
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
-
-        #[cfg(all(feature = "playback", target_arch = "wasm32"))]
-        if let Backend::Web(web) = &self.backend {
-            if paused {
-                for emitter in self.emitters.values() {
-                    if let Some(active) = &emitter.web_voice {
-                        active.voice.set_mix(SpatialMix::SILENT);
-                    }
-                }
-                for oneshot in &self.oneshots {
-                    if let Some(WebOneshotState::Playing(voice)) = &oneshot.web {
-                        voice.set_mix(SpatialMix::SILENT);
-                    }
-                }
-                web.suspend();
-            } else {
-                let listener = self.listener;
-                let master = self.effective_master();
-                for emitter in self.emitters.values() {
-                    if let Some(active) = &emitter.web_voice {
-                        let mix = if emitter.state.playing {
-                            compute_mix_with(
-                                &listener,
-                                emitter.state.position.map(|pos| (pos, emitter.state.range)),
-                                emitter.state.volume,
-                                master,
-                            )
-                        } else {
-                            SpatialMix::SILENT
-                        };
-                        active.voice.set_mix(mix);
-                    }
-                }
-                for oneshot in &self.oneshots {
-                    if let Some(WebOneshotState::Playing(voice)) = &oneshot.web {
-                        let mix =
-                            compute_mix_with(&listener, oneshot.spatial, oneshot.volume, master);
-                        voice.set_mix(mix);
-                    }
-                }
-                web.resume_now();
-            }
+        self.refresh();
+        #[cfg(feature = "playback")]
+        if let Backend::Live(live) = &self.backend {
+            live.set_paused(paused);
         }
     }
 
     /// Creates, updates, restarts (if the clip or looping mode changed), or
     /// stops the emitter identified by `id`.
     pub fn sync_emitter(&mut self, id: u64, state: EmitterState) {
-        let mix = self.compute_emitter_mix(&state);
-        let entry = self.emitters.entry(id).or_insert_with(|| TrackedEmitter {
-            state: state.clone(),
+        let mixer = self.mix_inputs();
+        let mix = mixer.emitter(&state);
+        let emitter = self.emitters.entry(id).or_insert_with(|| TrackedEmitter {
+            state: EmitterState::default(),
             mix,
-            #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-            voice: None,
-            #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-            failed_decode: None,
-            #[cfg(all(feature = "playback", target_arch = "wasm32"))]
-            web_voice: None,
+            #[cfg(feature = "playback")]
+            playback: None,
         });
-        entry.state = state;
-        entry.mix = mix;
-        self.sync_emitter_playback(id);
+        emitter.state = state;
+        emitter.mix = mix;
+        #[cfg(feature = "playback")]
+        if let Backend::Live(live) = &self.backend {
+            emitter.sync_voice(&self.clips, live);
+            if emitter.state.playing && !self.paused {
+                live.wake();
+            }
+        }
     }
 
     /// Stops and removes emitter `id`.
@@ -361,185 +440,70 @@ impl AudioEngine {
     /// Plays a one-shot clip from the loaded clip cache, optionally spatialized
     /// at `(position, range)`.
     ///
-    /// Returns `true` if the clip was found (and decoded or queued for async
-    /// decoding on live playback), or `false` if the clip is missing or failed
-    /// to decode.
+    /// Returns `true` if the one-shot will be heard (it is playing, or queued
+    /// until its clip finishes decoding or the engine is resumed), and always
+    /// for a loaded clip in headless mode. Returns `false` if the clip is
+    /// missing or failed to decode, if 64 one-shots are already sounding and
+    /// none is quieter than this one (a louder one replaces the quietest), or
+    /// if a browser has not yet let the page play audio: a one-shot triggered
+    /// then is dropped, not kept to play late.
+    #[cfg_attr(not(feature = "playback"), allow(clippy::unused_self))]
     pub fn play_oneshot(&mut self, clip: &str, volume: f32, spatial: Option<(Vec3, f32)>) -> bool {
-        let Some(entry) = self.clips.get(clip) else {
+        let Some(&revision) = self.clips.get(clip) else {
             return false;
         };
-        let volume = sanitize_volume(volume);
-        let mix = self.compute_mix(spatial, volume);
 
-        #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-        if let Backend::Native(sink) = &self.backend {
-            let Ok(decoder) = Decoder::new(Cursor::new(Arc::clone(&entry.bytes))) else {
+        #[cfg(feature = "playback")]
+        if let Backend::Live(live) = &self.backend {
+            if !self.paused {
+                live.wake();
+                if live.is_locked() {
+                    return false;
+                }
+            }
+            let mix = self.mix_inputs().mix(spatial, volume);
+            let Some(slot) = oneshot_slot(&mut self.oneshots, mix.gain) else {
                 return false;
             };
-            let gains = StereoGains::new(mix.left_gain, mix.right_gain);
-            let source = StereoPannedSource::new(decoder, gains.clone());
-            let player = Player::connect_new(sink.mixer());
-            if self.paused {
-                player.pause();
-            }
-            player.append(source);
-            self.oneshots.push(ActiveOneshot {
-                volume,
-                spatial,
-                player,
-                gains,
-            });
-            return true;
-        }
-
-        #[cfg(all(feature = "playback", target_arch = "wasm32"))]
-        if let Backend::Web(web) = &self.backend {
-            let state = match web.lookup_clip(clip, entry.revision) {
-                DecodedClipLookup::Ready(buffer) if !self.paused => {
-                    let Ok(voice) = WebVoice::start(web.context(), &buffer, false, mix, true)
-                    else {
-                        return false;
-                    };
-                    WebOneshotState::Playing(voice)
-                }
-                DecodedClipLookup::Ready(_) | DecodedClipLookup::Decoding => {
-                    WebOneshotState::Pending {
-                        clip: clip.to_owned(),
-                        clip_revision: entry.revision,
-                    }
-                }
-                DecodedClipLookup::Failed | DecodedClipLookup::Missing => return false,
+            let voice_mix = VoiceMix::new(&mix, is_positional(spatial));
+            let state = match live.start(clip, revision, false, voice_mix, true) {
+                VoiceStart::Started(voice) => OneshotState::Playing(voice),
+                VoiceStart::Pending => OneshotState::Pending {
+                    clip: clip.to_owned(),
+                    revision,
+                },
+                VoiceStart::Unavailable => return false,
             };
-            if !self.paused {
-                web.resume_if_suspended();
+            if let Slot::Replace(index) = slot {
+                self.oneshots.swap_remove(index);
             }
-            self.oneshots.push(ActiveOneshot {
+            self.oneshots.push(Oneshot {
                 volume,
                 spatial,
-                web: Some(state),
+                gain: mix.gain,
+                state,
             });
             return true;
         }
 
-        // Headless mode: clip exists in cache.
-        let _ = (entry, mix);
-        self.oneshots.push(ActiveOneshot {
-            volume,
-            spatial,
-            #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-            player: Player::new().0,
-            #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-            gains: StereoGains::new(mix.left_gain, mix.right_gain),
-            #[cfg(all(feature = "playback", target_arch = "wasm32"))]
-            web: None,
-        });
+        // Headless mode: the clip is loaded, and there is nothing to play it.
+        let _ = (revision, volume, spatial);
         true
     }
 
     /// Recomputes spatial gains for all active emitters and one-shots against
     /// the current listener, master volume, mute, and pause state, starts any
-    /// queued voices whose browser decode finished, and prunes finished
-    /// one-shots.
+    /// queued voices whose browser decode finished, and releases one-shots
+    /// and non-looping emitter voices that have played to their end.
     pub fn update(&mut self) {
-        let emitter_ids: Vec<u64> = self.emitters.keys().copied().collect();
-        for id in emitter_ids {
-            if let Some(emitter) = self.emitters.get(&id) {
-                let mix = self.compute_emitter_mix(&emitter.state);
-                if let Some(emitter_mut) = self.emitters.get_mut(&id) {
-                    emitter_mut.mix = mix;
-                }
-            }
-            self.sync_emitter_playback(id);
-        }
-
-        let listener = self.listener;
-        let master = self.effective_master();
-        let paused = self.paused;
-        let headless = self.is_headless();
-        #[cfg(all(feature = "playback", target_arch = "wasm32"))]
-        let clips = &self.clips;
-        #[cfg(all(feature = "playback", target_arch = "wasm32"))]
-        let backend = &self.backend;
-
-        self.oneshots.retain_mut(|oneshot| {
-            let mix = compute_mix_with(&listener, oneshot.spatial, oneshot.volume, master);
-            #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-            {
-                if headless {
-                    let _ = mix;
-                    return false;
-                }
-                if oneshot.player.empty() {
-                    return false;
-                }
-                oneshot.gains.set(mix.left_gain, mix.right_gain);
-                if paused {
-                    oneshot.player.pause();
-                } else {
-                    oneshot.player.play();
-                }
-                true
-            }
-            #[cfg(all(feature = "playback", target_arch = "wasm32"))]
-            {
-                let _ = headless;
-                let Backend::Web(web) = backend else {
-                    let _ = mix;
-                    return false;
-                };
-                match &mut oneshot.web {
-                    None => false,
-                    Some(WebOneshotState::Playing(voice)) => {
-                        if voice.has_ended() {
-                            return false;
-                        }
-                        voice.set_mix(mix);
-                        true
-                    }
-                    Some(state @ WebOneshotState::Pending { .. }) => {
-                        let WebOneshotState::Pending {
-                            clip,
-                            clip_revision,
-                        } = state
-                        else {
-                            return false;
-                        };
-                        if clips
-                            .get(clip.as_str())
-                            .is_none_or(|entry| entry.revision != *clip_revision)
-                        {
-                            return false;
-                        }
-                        match web.lookup_clip(clip, *clip_revision) {
-                            DecodedClipLookup::Decoding => true,
-                            DecodedClipLookup::Ready(_) if paused => true,
-                            DecodedClipLookup::Ready(buffer) => {
-                                let Ok(voice) =
-                                    WebVoice::start(web.context(), &buffer, false, mix, true)
-                                else {
-                                    return false;
-                                };
-                                *state = WebOneshotState::Playing(voice);
-                                true
-                            }
-                            DecodedClipLookup::Failed | DecodedClipLookup::Missing => false,
-                        }
-                    }
-                }
-            }
-            #[cfg(not(feature = "playback"))]
-            {
-                let _ = (mix, paused, headless);
-                false
-            }
-        });
-
-        #[cfg(all(feature = "playback", target_arch = "wasm32"))]
+        self.refresh();
+        #[cfg(feature = "playback")]
         if !self.paused
-            && !self.oneshots.is_empty()
-            && let Backend::Web(web) = &self.backend
+            && let Backend::Live(live) = &self.backend
+            && (!self.oneshots.is_empty()
+                || self.emitters.values().any(|emitter| emitter.state.playing))
         {
-            web.resume_if_suspended();
+            live.wake();
         }
     }
 
@@ -549,171 +513,57 @@ impl AudioEngine {
         self.emitters.get(&id).map(|emitter| emitter.mix)
     }
 
-    fn effective_master(&self) -> f32 {
-        if self.muted || self.paused {
-            0.0
-        } else {
-            self.master_volume
-        }
-    }
-
-    fn compute_emitter_mix(&self, state: &EmitterState) -> SpatialMix {
-        if !state.playing {
-            return SpatialMix::SILENT;
-        }
-        let spatial = state.position.map(|pos| (pos, state.range));
-        self.compute_mix(spatial, state.volume)
-    }
-
-    fn compute_mix(&self, spatial: Option<(Vec3, f32)>, volume: f32) -> SpatialMix {
-        compute_mix_with(&self.listener, spatial, volume, self.effective_master())
-    }
-
-    #[cfg_attr(not(feature = "playback"), allow(clippy::unused_self))]
-    fn sync_emitter_playback(&mut self, id: u64) {
-        #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-        self.sync_emitter_playback_native(id);
-        #[cfg(all(feature = "playback", target_arch = "wasm32"))]
-        self.sync_emitter_playback_web(id);
-        #[cfg(not(feature = "playback"))]
-        {
-            let _ = id;
-        }
-    }
-
-    #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-    fn sync_emitter_playback_native(&mut self, id: u64) {
-        let Backend::Native(sink) = &self.backend else {
-            return;
-        };
-        let Some(emitter) = self.emitters.get_mut(&id) else {
-            return;
-        };
-        if !emitter.state.playing {
-            emitter.voice = None;
-            return;
-        }
-        let Some(clip_entry) = self.clips.get(&emitter.state.clip) else {
-            emitter.voice = None;
-            return;
-        };
-
-        let needs_start = match &emitter.voice {
-            None => true,
-            Some(voice) => {
-                voice.clip != emitter.state.clip
-                    || voice.clip_revision != clip_entry.revision
-                    || voice.looping != emitter.state.looping
-            }
-        };
-
-        if needs_start {
-            if emitter.failed_decode.as_ref().is_some_and(|(clip, rev)| {
-                *clip == emitter.state.clip && *rev == clip_entry.revision
-            }) {
-                return;
-            }
-            if let Ok(decoder) = Decoder::new(Cursor::new(Arc::clone(&clip_entry.bytes))) {
-                emitter.failed_decode = None;
-                let gains = StereoGains::new(emitter.mix.left_gain, emitter.mix.right_gain);
-                let player = Player::connect_new(sink.mixer());
-                if self.paused {
-                    player.pause();
-                }
-                if emitter.state.looping {
-                    let source = StereoPannedSource::new(decoder.repeat_infinite(), gains.clone());
-                    player.append(source);
-                } else {
-                    let source = StereoPannedSource::new(decoder, gains.clone());
-                    player.append(source);
-                }
-                emitter.voice = Some(ActiveVoice {
-                    player,
-                    gains,
-                    clip: emitter.state.clip.clone(),
-                    clip_revision: clip_entry.revision,
-                    looping: emitter.state.looping,
-                });
+    fn mix_inputs(&self) -> MixInputs {
+        MixInputs {
+            listener: self.listener,
+            master: if self.muted || self.paused {
+                0.0
             } else {
-                emitter.voice = None;
-                emitter.failed_decode = Some((emitter.state.clip.clone(), clip_entry.revision));
-            }
-        } else if let Some(voice) = &emitter.voice {
-            voice
-                .gains
-                .set(emitter.mix.left_gain, emitter.mix.right_gain);
-            if self.paused {
-                voice.player.pause();
-            } else {
-                voice.player.play();
-            }
+                self.master_volume
+            },
         }
     }
 
-    #[cfg(all(feature = "playback", target_arch = "wasm32"))]
-    fn sync_emitter_playback_web(&mut self, id: u64) {
-        let Backend::Web(web) = &self.backend else {
-            return;
-        };
-        let Some(emitter) = self.emitters.get_mut(&id) else {
-            return;
-        };
-        if !emitter.state.playing {
-            emitter.web_voice = None;
-            return;
-        }
-        let Some(clip_entry) = self.clips.get(&emitter.state.clip) else {
-            emitter.web_voice = None;
-            return;
-        };
-
-        let needs_start = match &emitter.web_voice {
-            None => true,
-            Some(active) => {
-                active.clip != emitter.state.clip
-                    || active.clip_revision != clip_entry.revision
-                    || active.looping != emitter.state.looping
-            }
-        };
-
-        if needs_start {
-            emitter.web_voice = None;
-            if self.paused {
-                return;
-            }
-            match web.lookup_clip(&emitter.state.clip, clip_entry.revision) {
-                DecodedClipLookup::Ready(buffer) => {
-                    if let Ok(voice) = WebVoice::start(
-                        web.context(),
-                        &buffer,
-                        emitter.state.looping,
-                        emitter.mix,
-                        false,
-                    ) {
-                        emitter.web_voice = Some(ActiveWebVoice {
-                            voice,
-                            clip: emitter.state.clip.clone(),
-                            clip_revision: clip_entry.revision,
-                            looping: emitter.state.looping,
-                        });
-                    }
-                    if !self.paused {
-                        web.resume_if_suspended();
-                    }
-                }
-                DecodedClipLookup::Decoding => {
-                    if !self.paused {
-                        web.resume_if_suspended();
-                    }
-                }
-                DecodedClipLookup::Failed | DecodedClipLookup::Missing => {}
-            }
-        } else if let Some(active) = &emitter.web_voice {
-            active.voice.set_mix(emitter.mix);
-            if !self.paused {
-                web.resume_if_suspended();
+    /// Recomputes every mix and brings the live voices in line with them.
+    fn refresh(&mut self) {
+        let mixer = self.mix_inputs();
+        for emitter in self.emitters.values_mut() {
+            emitter.mix = mixer.emitter(&emitter.state);
+            #[cfg(feature = "playback")]
+            if let Backend::Live(live) = &self.backend {
+                emitter.sync_voice(&self.clips, live);
             }
         }
+        #[cfg(feature = "playback")]
+        if let Backend::Live(live) = &self.backend {
+            let clips = &self.clips;
+            self.oneshots
+                .retain_mut(|oneshot| oneshot.advance(&mixer, clips, live));
+        }
+    }
+}
+
+#[cfg(all(test, feature = "playback", not(target_arch = "wasm32")))]
+impl AudioEngine {
+    /// A live engine whose mixer the test pulls, in place of a device.
+    pub(crate) fn offline(sample_rate: u32) -> (Self, crate::native::testing::OfflineOutput) {
+        let (live, output) = LiveBackend::offline(sample_rate);
+        (Self::with_backend(Backend::Live(live)), output)
+    }
+
+    /// Voices the engine holds: playing emitters' and one-shots'.
+    pub(crate) fn held_voices(&self) -> usize {
+        let emitters = self
+            .emitters
+            .values()
+            .filter(|emitter| {
+                emitter
+                    .playback
+                    .as_ref()
+                    .is_some_and(|playback| playback.voice.is_some())
+            })
+            .count();
+        emitters + self.oneshots.len()
     }
 }
 
@@ -725,18 +575,30 @@ fn sanitize_volume(volume: f32) -> f32 {
     }
 }
 
-fn compute_mix_with(
-    listener: &Listener3d,
-    spatial: Option<(Vec3, f32)>,
-    volume: f32,
-    effective_master: f32,
-) -> SpatialMix {
-    let scaled_volume = sanitize_volume(volume) * effective_master;
-    if scaled_volume == 0.0 {
-        return SpatialMix::SILENT;
+/// What every mix is computed against.
+#[derive(Clone, Copy)]
+struct MixInputs {
+    listener: Listener3d,
+    /// The master volume, or zero while muted or paused.
+    master: f32,
+}
+
+impl MixInputs {
+    fn mix(&self, spatial: Option<(Vec3, f32)>, volume: f32) -> SpatialMix {
+        let scaled_volume = sanitize_volume(volume) * self.master;
+        if scaled_volume == 0.0 {
+            return SpatialMix::SILENT;
+        }
+        match spatial {
+            Some((position, range)) => spatialize(&self.listener, position, range, scaled_volume),
+            None => SpatialMix::centered(scaled_volume),
+        }
     }
-    match spatial {
-        Some((position, range)) => spatialize(listener, position, range, scaled_volume),
-        None => SpatialMix::centered(scaled_volume),
+
+    fn emitter(&self, state: &EmitterState) -> SpatialMix {
+        if !state.playing {
+            return SpatialMix::SILENT;
+        }
+        self.mix(state.spatial(), state.volume)
     }
 }

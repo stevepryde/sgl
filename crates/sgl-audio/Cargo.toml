@@ -52,7 +52,9 @@ web-sys = { workspace = true, optional = true, features = [
     "AudioParam",
     "AudioScheduledSourceNode",
     "BaseAudioContext",
+    "ChannelCountMode",
+    "ChannelMergerNode",
+    "ChannelSplitterNode",
     "Event",
     "GainNode",
-    "StereoPannerNode",
 ] }

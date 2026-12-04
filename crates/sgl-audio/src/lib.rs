@@ -3,21 +3,21 @@
 //! - [`Listener3d`], [`SpatialMix`], and [`spatialize`] provide deterministic
 //!   distance attenuation and constant-power stereo panning on every target
 //!   (including `wasm32` and headless builds with `--no-default-features`).
-//! - [`AudioEngine`] manages cached audio clips, tracked looping/one-shot
-//!   emitters, and live stereo-panned playback on native targets (`rodio` with
-//!   lock-free atomic gain updates) and browsers (`wasm32` Web Audio API),
-//!   with zero `unsafe` code.
+//! - [`AudioEngine`] manages audio clips decoded once, tracked looping and
+//!   one-shot emitters, and live playback on native targets (`rodio`'s mixer)
+//!   and browsers (`wasm32` Web Audio API), with the same gains on both and
+//!   zero `unsafe` code.
 
 mod engine;
 #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-mod source;
+mod native;
 mod spatial;
+#[cfg(feature = "playback")]
+mod voice;
 #[cfg(all(feature = "playback", target_arch = "wasm32"))]
 mod web;
 
 pub use engine::{AudioEngine, AudioError, EmitterState};
-#[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-pub use source::StereoPannedSource;
 pub use spatial::{Listener3d, SpatialMix, spatialize};
 
 #[cfg(test)]
@@ -79,6 +79,64 @@ mod tests {
         assert_close(neg_range.pan, 0.0, 1e-6);
         assert_close(neg_range.left_gain, 0.5, 1e-6);
         assert_close(neg_range.right_gain, 0.5, 1e-6);
+    }
+
+    #[test]
+    fn range_that_is_not_a_number_is_silent_and_an_infinite_one_is_2d() {
+        let listener = Listener3d::default();
+        for position in [Vec3::ZERO, Vec3::new(3.0, 0.0, -4.0)] {
+            assert_eq!(
+                spatialize(&listener, position, f32::NAN, 1.0),
+                SpatialMix::SILENT
+            );
+            let unbounded = spatialize(&listener, position, f32::INFINITY, 0.8);
+            assert_eq!(
+                (unbounded.pan, unbounded.left_gain, unbounded.right_gain),
+                (0.0, 0.8, 0.8)
+            );
+        }
+
+        let mut engine = AudioEngine::headless();
+        engine.load_clip("torch", vec![1, 2, 3]);
+        engine.sync_emitter(
+            1,
+            EmitterState {
+                clip: "torch".to_owned(),
+                position: Some(Vec3::new(1.0, 0.0, 0.0)),
+                range: f32::NAN,
+                volume: 1.0,
+                playing: true,
+                looping: true,
+            },
+        );
+        assert_eq!(engine.emitter_mix(1), Some(SpatialMix::SILENT));
+    }
+
+    #[test]
+    fn master_volume_mute_and_pause_show_in_the_mix_without_update() {
+        let mut engine = AudioEngine::headless();
+        engine.load_clip("music", vec![1, 2, 3]);
+        engine.sync_emitter(
+            1,
+            EmitterState {
+                clip: "music".to_owned(),
+                playing: true,
+                ..EmitterState::default()
+            },
+        );
+        let gain = |engine: &AudioEngine| engine.emitter_mix(1).map(|mix| mix.gain);
+        assert_eq!(gain(&engine), Some(1.0));
+
+        engine.set_master_volume(0.5);
+        assert_eq!(gain(&engine), Some(0.5));
+        engine.set_muted(true);
+        assert_eq!(gain(&engine), Some(0.0));
+        engine.set_muted(false);
+        assert_eq!(gain(&engine), Some(0.5));
+        engine.set_paused(true);
+        assert_eq!(gain(&engine), Some(0.0));
+        engine.set_paused(false);
+        assert_eq!(gain(&engine), Some(0.5));
     }
 
     #[test]
@@ -241,64 +299,5 @@ mod tests {
 
         engine.remove_clip("torch");
         assert!(!engine.has_clip("torch"));
-    }
-
-    #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-    fn synthesize_mono_pcm_wav(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
-        let data_bytes = u32::try_from(samples.len() * 2).expect("small test wav");
-        let riff_size = 36 + data_bytes;
-        let byte_rate = sample_rate * 2;
-        let mut wav = Vec::with_capacity((44 + data_bytes) as usize);
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&riff_size.to_le_bytes());
-        wav.extend_from_slice(b"WAVE");
-        wav.extend_from_slice(b"fmt ");
-        wav.extend_from_slice(&16_u32.to_le_bytes()); // PCM chunk size
-        wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM format
-        wav.extend_from_slice(&1_u16.to_le_bytes()); // Mono
-        wav.extend_from_slice(&sample_rate.to_le_bytes());
-        wav.extend_from_slice(&byte_rate.to_le_bytes());
-        wav.extend_from_slice(&2_u16.to_le_bytes()); // Block align
-        wav.extend_from_slice(&16_u16.to_le_bytes()); // Bits per sample
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&data_bytes.to_le_bytes());
-        for &sample in samples {
-            wav.extend_from_slice(&sample.to_le_bytes());
-        }
-        wav
-    }
-
-    #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
-    #[test]
-    fn wav_decode_and_live_stereo_panning_smoke() {
-        use crate::source::StereoGains;
-        use rodio::{Decoder, Source};
-        use std::io::Cursor;
-
-        let pcm: Vec<i16> = vec![16_384; 32];
-        let wav = synthesize_mono_pcm_wav(44_100, &pcm);
-        let decoder = Decoder::new(Cursor::new(wav)).expect("valid 16-bit PCM WAV decodes");
-
-        let gains = StereoGains::new(1.0, 0.0);
-        let mut panned = StereoPannedSource::new(decoder, gains.clone());
-        assert_eq!(panned.channels().get(), 2);
-        assert_eq!(panned.sample_rate().get(), 44_100);
-
-        // First frame: hard left
-        let l0 = panned.next().expect("left sample");
-        let r0 = panned.next().expect("right sample");
-        assert!(l0 > 0.4 && l0 < 0.6, "expected ~0.5 left, got {l0}");
-        assert_close(r0, 0.0, 1e-6);
-
-        // Live gain update without recreating stream: hard right
-        gains.set(0.0, 0.5);
-        let l1 = panned.next().expect("left sample");
-        let r1 = panned.next().expect("right sample");
-        assert_close(l1, 0.0, 1e-6);
-        assert!(r1 > 0.2 && r1 < 0.3, "expected ~0.25 right, got {r1}");
-
-        // Remaining frames drain cleanly
-        let remaining: Vec<f32> = panned.collect();
-        assert_eq!(remaining.len(), (pcm.len() - 2) * 2);
     }
 }

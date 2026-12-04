@@ -46,6 +46,11 @@ impl Listener3d {
 /// `left_gain * left_gain + right_gain * right_gain == gain * gain` for all
 /// pan values in `-1.0..=1.0`, with center pan (`pan == 0.0`) producing
 /// `left_gain == right_gain == gain * FRAC_1_SQRT_2`.
+///
+/// [`crate::AudioEngine`] plays a source that has a place in the world as one
+/// point: its clip's channels are averaged to mono, which `left_gain` and
+/// `right_gain` then scale. A non-positional source keeps its clip's stereo
+/// image, `left_gain` scaling the left channel and `right_gain` the right.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SpatialMix {
     /// Overall linear gain after volume and distance attenuation.
@@ -110,13 +115,22 @@ impl SpatialMix {
     }
 }
 
+/// Whether `range` gives a source a place in the world, so that it is
+/// attenuated by distance and panned. Any other range plays it as centered
+/// 2D audio, or not at all when the range is not a number.
+pub(crate) fn has_place(range: f32) -> bool {
+    range.is_finite() && range > 0.0
+}
+
 /// Computes deterministic 3D distance attenuation and constant-power stereo
 /// panning for a source relative to `listener`.
 ///
 /// - **Attenuation**: smooth quadratic rolloff `t = clamp(1 - d / range, 0, 1)`,
 ///   `atten = t * t`, yielding `1.0` at `d == 0` and exact `0.0` for `d >= range`.
-/// - **Non-attenuated 2D**: when `range <= 0.0`, attenuation is bypassed
-///   (`gain = volume.max(0.0)`) and the mix is centered (`pan = 0.0`).
+/// - **Non-attenuated 2D**: when `range <= 0.0` or `range` is infinite,
+///   attenuation is bypassed (`gain = volume.max(0.0)`) and the mix is
+///   centered (`pan = 0.0`), as [`SpatialMix::centered`] gives it.
+/// - **No range**: a `range` that is not a number is silent.
 /// - **Constant-power stereo panning**: `pan = clamp(dir.dot(listener.right()), -1, 1)`
 ///   (`0.0` when `d < 1e-4`), with `theta = (pan + 1) * FRAC_PI_4`,
 ///   `left_gain = gain * cos(theta)`, `right_gain = gain * sin(theta)`,
@@ -136,7 +150,10 @@ pub fn spatialize(
     if volume == 0.0 {
         return SpatialMix::SILENT;
     }
-    if !range.is_finite() || range <= 0.0 {
+    if range.is_nan() {
+        return SpatialMix::SILENT;
+    }
+    if !has_place(range) {
         return SpatialMix::centered(volume);
     }
 

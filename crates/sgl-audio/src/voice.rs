@@ -1,0 +1,107 @@
+//! How a computed mix is applied to a clip's channels.
+//!
+//! Both live backends (the native mixer and the browser's Web Audio graph)
+//! take their gains from here, so a clip sounds the same on each.
+//!
+//! A voice reduces every frame of its clip to a pair `(x0, x1)`: a one-channel
+//! clip gives its sample twice, a two-channel clip its left and right, and a
+//! clip with more channels the mean of them twice. [`VoiceGains`] then gives
+//! the two outputs:
+//!
+//! ```text
+//! out_left  = ll * x0 + lr * x1
+//! out_right = rl * x0 + rr * x1
+//! ```
+
+#![cfg(feature = "playback")]
+
+use crate::spatial::SpatialMix;
+
+/// Time a voice takes to reach newly set gains, so a moving source, a volume
+/// change, a pause or a stop never steps the signal. The native voice ramps
+/// linearly over it; the browser approaches its target exponentially and is
+/// within 5% of it by then.
+pub(crate) const GAIN_RAMP_MICROS: u32 = 5_000;
+
+/// What a voice is asked to play at: a mix's two output gains, and whether
+/// its source has a place in the world.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct VoiceMix {
+    /// Left output gain, finite and not negative.
+    pub left: f32,
+    /// Right output gain, finite and not negative.
+    pub right: f32,
+    /// A positional source is one point in space: its clip is folded to mono
+    /// and panned. A non-positional one keeps its clip's own stereo image.
+    pub positional: bool,
+}
+
+impl VoiceMix {
+    pub(crate) fn new(mix: &SpatialMix, positional: bool) -> Self {
+        let gain = |value: f32| {
+            if value.is_finite() && value > 0.0 {
+                value
+            } else {
+                0.0
+            }
+        };
+        Self {
+            left: gain(mix.left_gain),
+            right: gain(mix.right_gain),
+            positional,
+        }
+    }
+
+    pub(crate) fn gains(self) -> VoiceGains {
+        if self.positional {
+            let left = self.left * 0.5;
+            let right = self.right * 0.5;
+            VoiceGains {
+                ll: left,
+                lr: left,
+                rl: right,
+                rr: right,
+            }
+        } else {
+            VoiceGains {
+                ll: self.left,
+                lr: 0.0,
+                rl: 0.0,
+                rr: self.right,
+            }
+        }
+    }
+}
+
+/// The gains from a clip's pair `(x0, x1)` to the two outputs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct VoiceGains {
+    /// `x0` to the left output.
+    pub ll: f32,
+    /// `x1` to the left output.
+    pub lr: f32,
+    /// `x0` to the right output.
+    pub rl: f32,
+    /// `x1` to the right output.
+    pub rr: f32,
+}
+
+impl VoiceGains {
+    /// The left and right gains of a signal that is the same in both halves
+    /// of its pair (`x0 == x1`): a one-channel clip, or a folded one.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn mono(self) -> (f32, f32) {
+        (self.ll + self.lr, self.rl + self.rr)
+    }
+}
+
+/// What a backend answers when asked to start a voice.
+pub(crate) enum VoiceStart<V> {
+    /// The voice is playing.
+    Started(V),
+    /// The clip is still decoding, or the output is paused: ask again later.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    Pending,
+    /// The clip is missing, replaced, or could not be decoded.
+    Unavailable,
+}

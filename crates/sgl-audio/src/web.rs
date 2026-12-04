@@ -2,7 +2,7 @@
 
 #![cfg(all(feature = "playback", target_arch = "wasm32"))]
 
-use crate::spatial::SpatialMix;
+use crate::voice::{GAIN_RAMP_MICROS, VoiceMix, VoiceStart};
 use core::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -10,8 +10,8 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
-    AudioBuffer, AudioBufferSourceNode, AudioContext, AudioContextState, AudioScheduledSourceNode,
-    Event, GainNode, StereoPannerNode,
+    AudioBuffer, AudioBufferSourceNode, AudioContext, AudioContextState, AudioNode, AudioParam,
+    AudioScheduledSourceNode, ChannelCountMode, ChannelMergerNode, Event, GainNode,
 };
 
 struct DecodedClipEntry {
@@ -25,80 +25,159 @@ enum DecodedClipState {
     Failed,
 }
 
-pub(crate) enum DecodedClipLookup {
-    Decoding,
-    Ready(AudioBuffer),
-    Failed,
-    Missing,
+/// The gain nodes that carry a clip's pair `(x0, x1)` to the two outputs
+/// (see [`crate::voice`]).
+enum Routes {
+    /// A clip whose pair is one signal twice (one channel, or more than two
+    /// folded to their mean): a gain to each output.
+    Mono { left: GainNode, right: GainNode },
+    /// A two-channel clip: a gain from each channel to each output.
+    Stereo {
+        ll: GainNode,
+        lr: GainNode,
+        rl: GainNode,
+        rr: GainNode,
+    },
 }
 
-/// Active Web Audio voice graph:
-/// `AudioBufferSourceNode -> StereoPannerNode -> GainNode -> destination`.
+/// Active Web Audio voice graph: an `AudioBufferSourceNode`, split into its
+/// channels where it has more than one, through [`Routes`] into the two inputs
+/// of a `ChannelMergerNode`, to the destination.
 pub(crate) struct WebVoice {
+    context: AudioContext,
     source: AudioBufferSourceNode,
-    panner: StereoPannerNode,
-    gain: GainNode,
+    /// Every node after `source`, to disconnect when the voice is dropped.
+    nodes: Vec<AudioNode>,
+    routes: Routes,
     ended: Rc<Cell<bool>>,
-    _onended: Option<Closure<dyn FnMut(Event)>>,
+    _onended: Closure<dyn FnMut(Event)>,
+}
+
+/// Creates a gain node at `gain` from output `output` of `from` to input
+/// `input` of `merger`.
+fn route(
+    context: &AudioContext,
+    from: &AudioNode,
+    output: u32,
+    merger: &ChannelMergerNode,
+    input: u32,
+    gain: f32,
+) -> Result<GainNode, JsValue> {
+    let node = context.create_gain()?;
+    node.gain().set_value(gain);
+    from.connect_with_audio_node_and_output(&node, output)?;
+    node.connect_with_audio_node_and_output_and_input(merger, 0, input)?;
+    Ok(node)
 }
 
 impl WebVoice {
-    pub(crate) fn start(
+    fn start(
         context: &AudioContext,
         buffer: &AudioBuffer,
         looping: bool,
-        mix: SpatialMix,
-        track_ended: bool,
+        mix: VoiceMix,
     ) -> Result<Self, JsValue> {
         let source = context.create_buffer_source()?;
-        let panner = context.create_stereo_panner()?;
-        let gain = context.create_gain()?;
-
         source.set_buffer(Some(buffer));
         source.set_loop(looping);
 
         let ended = Rc::new(Cell::new(false));
-        let onended = if track_ended {
-            let ended_flag = Rc::clone(&ended);
-            let closure = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
-                ended_flag.set(true);
-            });
-            AudioScheduledSourceNode::set_onended(&source, Some(closure.as_ref().unchecked_ref()));
-            Some(closure)
+        let ended_flag = Rc::clone(&ended);
+        let onended = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+            ended_flag.set(true);
+        });
+        AudioScheduledSourceNode::set_onended(&source, Some(onended.as_ref().unchecked_ref()));
+
+        let merger = context.create_channel_merger_with_number_of_inputs(2)?;
+        let gains = mix.gains();
+        let channels = buffer.number_of_channels();
+        let mut nodes: Vec<AudioNode> = Vec::new();
+        let routes = if channels == 2 {
+            let splitter = context.create_channel_splitter_with_number_of_outputs(2)?;
+            source.connect_with_audio_node(&splitter)?;
+            let routes = Routes::Stereo {
+                ll: route(context, &splitter, 0, &merger, 0, gains.ll)?,
+                lr: route(context, &splitter, 1, &merger, 0, gains.lr)?,
+                rl: route(context, &splitter, 0, &merger, 1, gains.rl)?,
+                rr: route(context, &splitter, 1, &merger, 1, gains.rr)?,
+            };
+            nodes.push(splitter.into());
+            routes
         } else {
-            None
+            let (left, right) = gains.mono();
+            if channels == 1 {
+                Routes::Mono {
+                    left: route(context, &source, 0, &merger, 0, left)?,
+                    right: route(context, &source, 0, &merger, 1, right)?,
+                }
+            } else {
+                // The mean of the clip's channels: each one into a single
+                // one-channel gain of `1 / channels`, whose input sums them.
+                let splitter = context.create_channel_splitter_with_number_of_outputs(channels)?;
+                source.connect_with_audio_node(&splitter)?;
+                let fold = context.create_gain()?;
+                fold.set_channel_count(1);
+                fold.set_channel_count_mode(ChannelCountMode::Explicit);
+                fold.gain()
+                    .set_value(1.0 / f32::from(u16::try_from(channels).unwrap_or(u16::MAX)));
+                for channel in 0..channels {
+                    splitter.connect_with_audio_node_and_output(&fold, channel)?;
+                }
+                let routes = Routes::Mono {
+                    left: route(context, &fold, 0, &merger, 0, left)?,
+                    right: route(context, &fold, 0, &merger, 1, right)?,
+                };
+                nodes.push(splitter.into());
+                nodes.push(fold.into());
+                routes
+            }
         };
+        match &routes {
+            Routes::Mono { left, right } => {
+                nodes.extend([left, right].map(|node| AudioNode::from(node.clone())));
+            }
+            Routes::Stereo { ll, lr, rl, rr } => {
+                nodes.extend([ll, lr, rl, rr].map(|node| AudioNode::from(node.clone())));
+            }
+        }
+        merger.connect_with_audio_node(&context.destination())?;
+        nodes.push(merger.into());
 
         let voice = Self {
+            context: context.clone(),
             source,
-            panner,
-            gain,
+            nodes,
+            routes,
             ended,
             _onended: onended,
         };
-        voice.set_mix(mix);
-
-        voice.source.connect_with_audio_node(&voice.panner)?;
-        voice.panner.connect_with_audio_node(&voice.gain)?;
-        voice.gain.connect_with_audio_node(&context.destination())?;
         voice.source.start()?;
-
         Ok(voice)
     }
 
-    pub(crate) fn set_mix(&self, mix: SpatialMix) {
-        let pan = if mix.pan.is_finite() {
-            mix.pan.clamp(-1.0, 1.0)
-        } else {
-            0.0
+    /// Moves the voice's gains towards `mix`, smoothly.
+    pub(crate) fn set_mix(&self, mix: VoiceMix) {
+        // `setTargetAtTime` is within 5% of its target after three time
+        // constants.
+        let time_constant = f64::from(GAIN_RAMP_MICROS) / 1e6 / 3.0;
+        let now = self.context.current_time();
+        let approach = |param: AudioParam, gain: f32| {
+            let _ = param.set_target_at_time(gain, now, time_constant);
         };
-        let gain = if mix.gain.is_finite() {
-            mix.gain.max(0.0)
-        } else {
-            0.0
-        };
-        self.panner.pan().set_value(pan);
-        self.gain.gain().set_value(gain);
+        let gains = mix.gains();
+        match &self.routes {
+            Routes::Mono { left, right } => {
+                let (left_gain, right_gain) = gains.mono();
+                approach(left.gain(), left_gain);
+                approach(right.gain(), right_gain);
+            }
+            Routes::Stereo { ll, lr, rl, rr } => {
+                approach(ll.gain(), gains.ll);
+                approach(lr.gain(), gains.lr);
+                approach(rl.gain(), gains.rl);
+                approach(rr.gain(), gains.rr);
+            }
+        }
     }
 
     #[must_use]
@@ -112,8 +191,9 @@ impl Drop for WebVoice {
         AudioScheduledSourceNode::set_onended(&self.source, None);
         let _ = AudioScheduledSourceNode::stop(&self.source);
         let _ = self.source.disconnect();
-        let _ = self.panner.disconnect();
-        let _ = self.gain.disconnect();
+        for node in &self.nodes {
+            let _ = node.disconnect();
+        }
     }
 }
 
@@ -136,14 +216,59 @@ impl WebAudioBackend {
         })
     }
 
-    pub(crate) fn context(&self) -> &AudioContext {
-        &self.context
+    /// Starts a voice playing `(clip, revision)`.
+    ///
+    /// Nothing starts while the engine is paused. A `transient` voice (a
+    /// one-shot) does not start while the context is suspended either: its
+    /// clock stands still then, so the voice would wait and play late, with
+    /// every other one started meanwhile.
+    pub(crate) fn start(
+        &self,
+        clip: &str,
+        revision: u64,
+        looping: bool,
+        mix: VoiceMix,
+        transient: bool,
+    ) -> VoiceStart<WebVoice> {
+        let map = self.decoded_clips.borrow();
+        let Some(entry) = map.get(clip).filter(|entry| entry.revision == revision) else {
+            return VoiceStart::Unavailable;
+        };
+        let buffer = match &entry.state {
+            DecodedClipState::Decoding => return VoiceStart::Pending,
+            DecodedClipState::Failed => return VoiceStart::Unavailable,
+            DecodedClipState::Ready(buffer) => buffer,
+        };
+        if self.desired_paused.get()
+            || (transient && self.context.state() == AudioContextState::Suspended)
+        {
+            return VoiceStart::Pending;
+        }
+        match WebVoice::start(&self.context, buffer, looping, mix) {
+            Ok(voice) => VoiceStart::Started(voice),
+            Err(_) => VoiceStart::Unavailable,
+        }
+    }
+
+    /// Suspends or resumes the context with the engine.
+    pub(crate) fn set_paused(&self, paused: bool) {
+        if paused {
+            self.suspend();
+        } else {
+            self.resume_now();
+        }
+    }
+
+    /// Whether the context is suspended though the engine is not paused: the
+    /// browser has not yet let the page play audio.
+    pub(crate) fn is_locked(&self) -> bool {
+        !self.desired_paused.get() && self.context.state() == AudioContextState::Suspended
     }
 
     /// Best-effort automatic resume during playback/update, throttled so a
     /// pre-gesture pending promise does not spam `context.resume()` every tick.
     /// Never suppresses explicit [`Self::resume_now`] calls.
-    pub(crate) fn resume_if_suspended(&self) {
+    pub(crate) fn wake(&self) {
         if self.desired_paused.get()
             || self.context.state() != AudioContextState::Suspended
             || self.auto_resume_in_flight.get()
@@ -185,7 +310,7 @@ impl WebAudioBackend {
 
     /// Suspends the `AudioContext` and reconciles if rapid pause/resume toggles
     /// overlap while promises are settling.
-    pub(crate) fn suspend(&self) {
+    fn suspend(&self) {
         self.desired_paused.set(true);
         if self.context.state() == AudioContextState::Closed {
             return;
@@ -203,7 +328,8 @@ impl WebAudioBackend {
 
     /// Starts asynchronous decoding of `bytes` for `(id, revision)` into the
     /// per-engine cache.
-    pub(crate) fn decode_clip(&self, id: &str, revision: u64, bytes: &[u8]) {
+    #[allow(clippy::needless_pass_by_value)] // The native backend keeps the bytes.
+    pub(crate) fn load_clip(&self, id: &str, revision: u64, bytes: Vec<u8>) {
         self.decoded_clips.borrow_mut().insert(
             id.to_owned(),
             DecodedClipEntry {
@@ -212,7 +338,7 @@ impl WebAudioBackend {
             },
         );
 
-        let array_buffer = js_sys::Uint8Array::from(bytes).buffer();
+        let array_buffer = js_sys::Uint8Array::from(bytes.as_slice()).buffer();
         let Ok(promise) = self.context.decode_audio_data(&array_buffer) else {
             if let Some(entry) = self.decoded_clips.borrow_mut().get_mut(id)
                 && entry.revision == revision
@@ -242,22 +368,6 @@ impl WebAudioBackend {
 
     pub(crate) fn remove_clip(&self, id: &str) {
         self.decoded_clips.borrow_mut().remove(id);
-    }
-
-    #[must_use]
-    pub(crate) fn lookup_clip(&self, id: &str, revision: u64) -> DecodedClipLookup {
-        let map = self.decoded_clips.borrow();
-        let Some(entry) = map.get(id) else {
-            return DecodedClipLookup::Missing;
-        };
-        if entry.revision != revision {
-            return DecodedClipLookup::Missing;
-        }
-        match &entry.state {
-            DecodedClipState::Decoding => DecodedClipLookup::Decoding,
-            DecodedClipState::Ready(buffer) => DecodedClipLookup::Ready(buffer.clone()),
-            DecodedClipState::Failed => DecodedClipLookup::Failed,
-        }
     }
 }
 
