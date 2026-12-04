@@ -284,7 +284,8 @@ pub struct ColorGradingGlobal {
     /// Saturation after tone mapping: 0 is greyscale, 1 unchanged.
     pub post_saturation: f32,
     /// Where midtones start and end, as the exposed scene's mean of R, G and
-    /// B; sections blend over 0.1 either side.
+    /// B; sections blend over 0.1 either side, or half the range where it is
+    /// narrower than 0.2, so the two blends meet at its middle.
     pub midtones_start: f32,
     pub midtones_end: f32,
 }
@@ -310,6 +311,7 @@ pub struct ColorGradingSection {
     pub saturation: f32,
     /// Spread about 0.5: 1 unchanged.
     pub contrast: f32,
+    /// Taken as at least 1e-4.
     pub gamma: f32,
     pub gain: f32,
     pub lift: f32,

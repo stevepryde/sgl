@@ -29,6 +29,7 @@ pub(crate) static HDR_EFFECT_PASS: Module = Module {
         &super::FULLSCREEN_VS,
         &super::SCENE_COLOR,
         &super::FINITE,
+        &super::SCENE_COLOR_FILTER,
     ],
 };
 /// The pass's fragment entry point.

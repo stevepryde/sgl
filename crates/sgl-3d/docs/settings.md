@@ -132,7 +132,8 @@ is done (its algorithm and internal parameters) is SGL3D's.
   selection covering much of the frame 0.06 ms and 0.20 ms); `None` runs no
   pass and holds nothing.
 - `color_grading`: white balance, hue, post-saturation, the midtone range,
-  each section's saturation, contrast, gamma, gain and lift, and the AgX
+  each section's saturation, contrast, gamma (at least 1e-4), gain and
+  lift, and the AgX
   look (`AgxLook::None` by default, `Punchy` or `Golden`), applied only
   when `Settings::tone_mapping` is `Agx`. Hue is in radians,
   wrapping either direction every 2π (0 by default).

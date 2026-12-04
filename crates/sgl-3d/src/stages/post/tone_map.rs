@@ -85,6 +85,10 @@ pub(crate) struct ColorGradingUniform {
     _padding5: [u32; 3],
 }
 
+/// The least gamma a section takes: `sectional_color_grading` raises to
+/// 1 / gamma, so a gamma of 0 would be an infinite power (NaN at 1).
+const GAMMA_MIN: f32 = 1e-4;
+
 /// Bevy's `RGB_TO_LMS`, `LMS_TO_RGB`, `D65_XY` and `D65_LMS`
 /// (`crates/bevy_render/src/view/mod.rs`).
 const RGB_TO_LMS: Mat3 = Mat3::from_cols(
@@ -103,7 +107,8 @@ const D65_LMS: Vec3 = vec3(0.975538, 1.01648, 1.08475);
 impl ColorGradingUniform {
     /// Bevy's `From<ColorGrading> for ColorGradingUniform`: the white
     /// balance as one matrix (sRGB to LMS, the white point scaled to D65's,
-    /// back to sRGB) and the sections' values by section; and the tone mapper.
+    /// back to sRGB) and the sections' values by section, each gamma at least
+    /// `GAMMA_MIN`; and the tone mapper.
     pub fn new(grading: &ColorGrading, tone_mapping: ToneMapping) -> Self {
         let global = &grading.global;
         let white_point_xy = D65_XY + vec2(-global.temperature, global.tint);
@@ -121,7 +126,7 @@ impl ColorGradingUniform {
             balance: balance.to_cols_array_2d().map(|[x, y, z]| [x, y, z, 0.]),
             saturation: by_section(|section| section.saturation),
             contrast: by_section(|section| section.contrast),
-            gamma: by_section(|section| section.gamma),
+            gamma: by_section(|section| section.gamma.max(GAMMA_MIN)),
             gain: by_section(|section| section.gain),
             lift: by_section(|section| section.lift),
             midtone_range: [global.midtones_start, global.midtones_end],

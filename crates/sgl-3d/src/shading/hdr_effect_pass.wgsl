@@ -28,8 +28,13 @@ struct HdrEffectFrame {
 @group(0) @binding(4) var effect_exposure:texture_2d<f32>;
 // Linear filtering, clamped to the edge.
 @group(0) @binding(5) var effect_sampler:sampler;
+// The frame's bilinear filter at `uv` within its bound: a texel of
+// +infinity filtered by the sampler gives infinity or NaN before any bound
+// acts, so such a read is taken again from the bounded texels
+// (finite_filtered, scene_color_filter.wgsl).
 fn effect_color(uv:vec2<f32>)->vec3<f32> {
- return finite_scene_color(textureSampleLevel(effect_scene,effect_sampler,uv,0.)).rgb;
+ let sampled=textureSampleLevel(effect_scene,effect_sampler,uv,0.);
+ return finite_filtered(effect_scene,sampled,uv,vec2(0)).rgb;
 }
 // The device depth of the render-size texel under `uv`, clamped to the
 // target: `uv` spans the same view at the scene and the render size.

@@ -21,7 +21,8 @@
 // pixel can change from frame to frame.
 //
 //   fn effect_color(uv:vec2<f32>)->vec3<f32>
-//     The antialiased frame at `uv`, bilinear, clamped to its edge.
+//     The antialiased frame at `uv`, bilinear, clamped to its edge, each
+//     texel within SCENE_COLOR_MAX.
 //   fn effect_view_depth(uv:vec2<f32>)->f32
 //     The view depth in metres, along the camera's forward axis, of the
 //     surface (opaque, or a blended receiver of screen-space reflections)

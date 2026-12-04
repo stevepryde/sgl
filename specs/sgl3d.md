@@ -461,7 +461,9 @@ current capabilities and limits.
 - **Image (6):** tone mapping, exposure, local exposure, colour grading, and bloom.
   Sectional grading blends shadows with midtones around `midtones_start`
   and midtones with highlights around `midtones_end`, over 0.1 either side
-  in the exposed RGB mean; highlights never contribute to the dark transition.
+  in the exposed RGB mean, or half the midtone range where it is narrower,
+  so the two never overlap; highlights never contribute to the dark
+  transition.
   Colour grading's hue is a rotation in radians, periodic every 2π in either
   direction, including angles beyond one turn.
   See [image controls](../crates/sgl-3d/README.md#exposure-bloom-and-colour-grading).

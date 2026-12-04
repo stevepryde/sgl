@@ -9,7 +9,7 @@
 //
 // Colour grading ports Bevy 9d12036
 // crates/bevy_core_pipeline/src/tonemapping.wesl (LEVEL_MARGIN,
-// LEVEL_MARGIN_DIV, saturation, sectional_color_grading and tone_mapping's
+// saturation, sectional_color_grading and tone_mapping's
 // grading), crates/bevy_render/src/color_operations.wesl (rgb_to_hsv,
 // hsv_to_rgb) and crates/bevy_render/src/maths.wesl (powsafe), MIT OR
 // Apache-2.0 (src/LICENSE-bevy.txt). Changes: the frame's one exposure
@@ -18,7 +18,10 @@
 // by its zero chroma; a negative hue remainder is shifted into [0, 2π),
 // hsv_to_rgb's input range, instead of retaining Bevy's signed remainder;
 // the dark crossfade's residual weights shadows, fixing Bevy 9d12036's
-// highlights residual (sectional_color_grading, line 306).
+// highlights residual (sectional_color_grading, line 306); the crossfades
+// narrow to meet where the midtone range is narrower than both, where
+// Bevy's overlap and jump; and the graded colour is held within the
+// scene's bound, as a section's ASC CDL can overflow it.
 //
 // AgX ports Filament ef1a133 filament/src/ToneMapper.cpp (AgxToneMapper with
 // its looks, agxLook) as filament/src/details/ColorGrading.cpp applies a
@@ -27,7 +30,8 @@
 // the tone mapper, back to sRGB and saturated (hdrColorAt, 1068-1088);
 // Apache-2.0, see LICENSE-filament.txt. Modified: translated to WGSL; the colour space
 // matrices and AgXOutsetMatrix (the inverse of AgXOutsetMatrixInv) are
-// evaluated; the looks' zero CDL offset is left out.
+// evaluated; the looks' zero CDL offset is left out; a look saturates about
+// the luminance after its slope and power (agx_look, D-117).
 //
 // The deband dither ports Bevy 9d12036's DebandDither::Enabled
 // (crates/bevy_core_pipeline/src/tonemapping.wesl screen_space_dither, after
@@ -35,7 +39,8 @@
 // tonemapping/tonemapping_frag.wesl), MIT OR Apache-2.0
 // (src/LICENSE-bevy.txt). Changes: it dithers the output, not the
 // tone-mapped target, so diagnostics capture the undithered scene and the
-// copy from it dithers as the direct path does.
+// copy from it dithers as the direct path does; and in the exact sRGB
+// encoding, not a 2.2 power (D-117).
 struct ColorGrading {
  balance:mat3x3<f32>,
  saturation:vec3<f32>,
@@ -60,9 +65,8 @@ struct ColorGrading {
 const FRAC_PI_3:f32=1.0471975512;
 const PI_2:f32=6.283185307179586;
 // Half the crossfade between shadows and midtones and between midtones and
-// highlights.
+// highlights, where the midtone range spans both.
 const LEVEL_MARGIN:f32=.1;
-const LEVEL_MARGIN_DIV:f32=.5/LEVEL_MARGIN;
 fn powsafe(color:vec3<f32>,power:f32)->vec3<f32> {
  return pow(abs(color),vec3(power))*sign(color);
 }
@@ -104,20 +108,27 @@ fn saturation(color:vec3<f32>,saturation_amount:f32)->vec3<f32> {
 // Reference consulted (no code copied): Blender c31386f6's
 // source/blender/compositor/shaders/library/gpu_shader_compositor_color_correction.glsl,
 // node_composite_color_correction, whose dark crossfade weights shadows.
+// Each crossfade is half the midtone range wide either side where that is
+// under LEVEL_MARGIN, so the two meet at its middle and never overlap,
+// where Bevy's fixed margins overlap and highlights jump from none to half
+// at its end; a range that is empty or reversed has no crossfades.
+// Each section's gamma is at least 1e-4 (ColorGradingUniform::new).
 fn sectional_color_grading(in:vec3<f32>)->vec3<f32> {
  var color=in;
  let level=(color.r+color.g+color.b)/3.;
  var levels=vec3(0.);
  let midtone_range=grading.midtone_range;
- if level<midtone_range.x-LEVEL_MARGIN {
+ let margin=min(LEVEL_MARGIN,.5*max(midtone_range.y-midtone_range.x,0.));
+ // Each crossfade's branch runs only where its margin is above 0.
+ if level<midtone_range.x-margin {
   levels.x=1.;
- } else if level<midtone_range.x+LEVEL_MARGIN {
-  levels.y=((level-midtone_range.x)*LEVEL_MARGIN_DIV)+.5;
+ } else if level<midtone_range.x+margin {
+  levels.y=(level-midtone_range.x)*.5/margin+.5;
   levels.x=1.-levels.y;
- } else if level<midtone_range.y-LEVEL_MARGIN {
+ } else if level<midtone_range.y-margin {
   levels.y=1.;
- } else if level<midtone_range.y+LEVEL_MARGIN {
-  levels.z=((level-midtone_range.y)*LEVEL_MARGIN_DIV)+.5;
+ } else if level<midtone_range.y+margin {
+  levels.z=(level-midtone_range.y)*.5/margin+.5;
   levels.y=1.-levels.z;
  } else {
   levels.z=1.;
@@ -130,9 +141,11 @@ fn sectional_color_grading(in:vec3<f32>)->vec3<f32> {
  let luma=luminance(color);
  color=luma+saturation*(color-luma);
  color=.5+(color-.5)*contrast;
- // ASC CDL: (i × gain + lift)^(1 / gamma).
+ // ASC CDL: (i × gain + lift)^(1 / gamma), which can overflow to
+ // infinity: held within the scene's bound, which the curves take to
+ // their white, as they take an infinite scene texel (finite_filtered).
  color=powsafe(color*gain+lift,1./gamma);
- return max(color,vec3(0.));
+ return clamp(color,vec3(0.),vec3(SCENE_COLOR_MAX));
 }
 const SRGB_TO_REC2020=mat3x3<f32>(
  vec3(.627507389,.069107726,.016396480),
@@ -169,13 +182,14 @@ const AGX_LOOK_NONE:u32=2u;
 const AGX_LOOK_PUNCHY:u32=3u;
 const AGX_LOOK_GOLDEN:u32=4u;
 // Filament's agxLook of the sigmoid's output: an ASC CDL slope and power,
-// then saturation about Rec. 709 luminance.
+// then saturation about the Rec. 709 luminance of their result, as ASC CDL
+// 1.2 saturates; Filament takes the luminance before the slope and power
+// (D-117).
 fn agx_look(in:vec3<f32>)->vec3<f32> {
  let look=grading.tone_mapping;
  if look==AGX_LOOK_NONE {
   return in;
  }
- let luma=luminance(in);
  var slope=vec3(1.);
  var power=vec3(1.);
  var sat=1.;
@@ -189,6 +203,7 @@ fn agx_look(in:vec3<f32>)->vec3<f32> {
   sat=1.4;
  }
  let v=pow(in*slope,power);
+ let luma=luminance(v);
  return luma+sat*(v-luma);
 }
 // Filament's AgX of linear Rec. 2020 colour.
@@ -287,13 +302,16 @@ override OUTPUT_ENCODES_SRGB:bool=false;
 // pixel `frag_coord` as Bevy's tonemapping_frag.wesl does, against banding
 // where it quantizes to 8 bits: in the sRGB encoding written here where the
 // output stores what is written (OUTPUT_ENCODES_SRGB), as sgl-2d's blit
-// encodes for such a surface; else linear, dithered in a 2.2 gamma
-// approximation of the encoding its attachment then performs.
+// encodes for such a surface; else linear, dithered in the sRGB encoding
+// its attachment then performs, where Bevy dithers in a 2.2 power
+// approximation of it, a fifth to two thirds as far in the dark toe
+// (D-117).
 fn dither(color:vec3<f32>,frag_coord:vec2<f32>)->vec3<f32> {
+ let encoded=linear_to_srgb(max(color,vec3(0.)))+screen_space_dither(frag_coord);
  if OUTPUT_ENCODES_SRGB {
-  return linear_to_srgb(max(color,vec3(0.)))+screen_space_dither(frag_coord);
+  return encoded;
  }
- return powsafe(powsafe(color,1./2.2)+screen_space_dither(frag_coord),2.2);
+ return srgb_to_linear(max(encoded,vec3(0.)));
 }
 // The tone-mapped target is already at output resolution: the copy dithers
 // each texel as the direct path does, encoded for the output alike.

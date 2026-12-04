@@ -379,14 +379,16 @@ frame.color_grading = ColorGrading {
   below its highlight knee; `AcesFilmic` is Three.js's ACES fit, including its
   standard viewing scale, with stronger contrast; `Agx` is Filament's AgX
   in Rec. 2020, with `ColorGrading::agx_look` (`None`, base contrast;
-  `Punchy`, more contrast and saturation; `Golden`, a golden tint). These
+  `Punchy`, more contrast and saturation; `Golden`, a golden tint), whose
+  saturation pivots on the graded luminance as ASC CDL's does (D-117). These
   are standard transforms, with no additional saturation or exposure boosts.
   Their ports and reference-vector tests live in `src/stages/post/tone_map`
   ([Khronos](https://github.com/KhronosGroup/ToneMapping/tree/180b1a7bddec33f73fe41712a2963cc3ad8e5547/PBR_Neutral),
   [Three.js r185](https://github.com/mrdoob/three.js/blob/2431a09f46f34c560bc8e44b33be0e567723d5b9/src/renderers/shaders/ShaderChunk/tonemapping_pars_fragment.glsl.js),
   [Filament](https://github.com/google/filament/blob/ef1a133d6777299ad971a0f9612adf4aad281f46/filament/src/ToneMapper.cpp)). Sections crossfade over 0.1 either side of
   `midtones_start` (shadows with midtones) and `midtones_end` (midtones with
-  highlights), using the exposed RGB mean. Highlights do not affect the
+  highlights), using the exposed RGB mean, or over half the midtone range
+  where it is narrower than 0.2. A section's gamma is at least 1e-4. Highlights do not affect the
   shadows-to-midtones transition. The default grading changes nothing. The output
   is dithered with Bevy's deband dither, up to half an 8-bit step per
   channel, so smooth gradients do not band on an 8-bit surface; the
@@ -437,7 +439,7 @@ frame.hdr_effect = Some(scene.hdr_effect(effect, bytemuck::bytes_of(&water))?);
   and `phase` (where it falls in the hour material animation repeats over,
   0..1, precise however long a session runs).
 - It may call `effect_color(uv)` (the frame, bilinear, clamped to its
-  edge), `effect_view_depth(uv)` and `effect_distance(uv)` at any `uv`,
+  edge, each texel within `SCENE_COLOR_MAX`), `effect_view_depth(uv)` and `effect_distance(uv)` at any `uv`,
   for a distortion or a blur. SGL3D maps `uv` to the render-size depth
   under it, so under FSR or another scale an effect needs no sizes of its
   own. The depth is the surface's: opaque, or a blended receiver of

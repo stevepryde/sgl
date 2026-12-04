@@ -3199,3 +3199,32 @@ Use the [current specs](README.md) for implementation and the
   foreground object's texels into a sample beside it within about six
   texels at an IOR of 1.5.
   Rationale: what a pane shows is what lies behind it.
+- **D-117** Decision, 2026-12-05 (#982): an AgX look saturates about the
+  luminance of its slope and power's result, and the dither for an output
+  whose attachment encodes sRGB itself is taken through the sRGB transfer.
+  Filament ef1a133's `agxLook` (`filament/src/ToneMapper.cpp`) takes the
+  luminance it saturates about from its input, before the look's slope and
+  power. ASC CDL 1.2 saturates the slope, offset and power's output about
+  that output's own Rec. 709 luminance, so a neutral grey stays neutral and
+  only the power acts on it; Filament's order pulls a grey toward its value
+  before the power. Filament's own C++, evaluated before and after the one
+  change: scene grey 1 under `Punchy` gave 0.445 and now gives 0.483, the
+  no-look 0.583 to the power 1.35; grey 0.1875 gave 0.102 and now 0.131;
+  `Golden` shifts by up to 0.05. The reference table
+  (`tone_map/tests.rs`, `FILAMENT_AGX`) is that changed C++'s output.
+  Bevy 9d12036 dithers an output whose attachment encodes sRGB in a 2.2
+  power (`tonemapping_frag.wesl`). Where the sRGB transfer is linear, below
+  linear 0.0031308, the power's half code either way is a fifth (at linear
+  0.0001) to two thirds (at 0.001) of half an sRGB code: at 0.0001, a third of a
+  code, the dither spanned 0.18 of a code where it now spans 0.82, all of
+  its reach above black, and above a code it spans 0.98. It is now encoded,
+  offset and decoded through `shading::srgb`, as the path for an output
+  that stores what is written already was. Kept: Bevy's uniform dither of
+  half a code either way, which the triangular one, a code either way,
+  would double in amplitude; and dithering float outputs, whose compositor
+  quantises for the display at a depth SGL3D does not see. Apple M-series
+  sRGB attachments (measured on an M5) quantise the toe to steps of about
+  0.8 of a code before rounding, so there the deepest shadows keep
+  hardware banding the dither cannot remove.
+  Rationale: each is the standard's own definition, one statement each,
+  at no cost.
