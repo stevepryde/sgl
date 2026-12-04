@@ -154,7 +154,10 @@ fn allocated<T>(device: &wgpu::Device, create: impl FnOnce() -> T) -> Option<T> 
 /// when it holds none (wgpu-core 30 sizes its scratch from the capacity,
 /// `device/ray_tracing.rs` 242–255, and skips only a build with nothing at
 /// all to build, `command/ray_tracing.rs` 303–308). Bevy's flags
-/// (`binder.rs` 74–81).
+/// (`binder.rs` 74–81): `PREFER_FAST_BUILD`, Wicked Engine's for a TLAS it
+/// rebuilds every frame (4323a33c `wiScene.cpp` 487), built no faster on
+/// Metal at 4,000 instances, and at 30,000 saved 5.6 ms a frame's build
+/// for 4 ms more on each million rays (D-122).
 fn tlas(device: &wgpu::Device, capacity: usize) -> Option<wgpu::Tlas> {
     allocated(device, || {
         device.create_tlas(&wgpu::CreateTlasDescriptor {

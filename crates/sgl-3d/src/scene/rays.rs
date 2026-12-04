@@ -507,6 +507,8 @@ mod tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod portable_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod walk_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod normal_probe;

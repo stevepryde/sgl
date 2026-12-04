@@ -3518,3 +3518,66 @@ Use the [current specs](README.md) for implementation and the
   0 where the light lies on a pixel's centre), writes that pixel lit and
   nothing else: nothing on screen lies between it and the light, and no
   other wave reaches it.
+- **D-122** Decision, 2026-12-05 (#965): the portable walk tests boxes by
+  a reciprocal direction, takes the nearer child first for a nearest hit,
+  and reads eight-word nodes; a BC7 block cache and a fast-build TLAS were
+  measured and not taken.
+  Before. The walk took every interior node's first child first, whatever
+  the ray's direction, by the nodes' escape links, so a ray travelling
+  down a split axis met the farthest geometry first and pruned little; it
+  divided by the direction six times a node; and a node was twelve words,
+  one naming where a leaf's records start, which is the word after the
+  leaf, and two of padding.
+  Now. A node is eight words (bounds, escape, and a shape word: a leaf's
+  count, or an interior node's split axis). A walk makes the ray's
+  reciprocal once and multiplies, as Wicked Engine's software traversal
+  does (2ff1d9e `raytracingHF.hlsli`, `rcpDirection`) and PBRT (4e
+  §6.8.2), with the interval's end widened by 1+2^-20: an endpoint
+  carries a difference, a quotient and a product, and WGSL allows the
+  quotient 2.5 ULP (§15.7.4.1), so PBRT's bound for correctly rounded
+  arithmetic is not enough. An axis whose direction is zero, of either
+  sign, or below the least normal float takes no quotient: the box is
+  tested by where the ray lies. A nearest-hit walk takes the nearer child
+  first by the sign of the direction along the node's split axis, as PBRT
+  orders them (4e §7.3.5), over the escape links instead of a node stack:
+  in the links' order it needs nothing, and a reversed node puts off its
+  first child, and what follows the node, as stretches on a list of 64, at
+  most one for each interior node above the walk, shared by the instance
+  walk and the model walks inside it. A full list costs the order, never a
+  hit: that node's children are taken as the links give them, where
+  Wicked's traversal ends a ray whose stack of 32 overflows.
+  Measured on an Apple M5 (Metal), 1,048,576 rays from 4 to 12 m above the
+  ground in every direction over [0, 1000], the median of seven
+  dispatches, the builds alternated twice; before to after, nearest hit
+  then any hit, every hit and summed distance equal. A 259,000-triangle
+  terrain: 17.1 to 10.8 ms and 11.8 to 7.5; a city of 12,000 boxes
+  (144,000 triangles): 76.9 to 19.6 and 16.8 to 10.4; a forest of 3,000
+  instances of a 3,000-triangle tree: 360 to 129 and 191 to 100. Nodes
+  visited a nearest-hit ray: 23.6 to 21.6, 82.7 to 50.9 and 136.5 to
+  97.1; the worst ray's: 460 to 338, 1,700 to 226 and 4,563 to 991. The
+  source's words in use fell 15%, 15% and 12%. Of the gain, the
+  reciprocal and the smaller node without the order gave 13.3, 64.5 and
+  220 ms nearest; eight-word nodes over twelve under the same walk, 0.5%
+  to 2.5%.
+  Any-hit rays keep the links' order. Ordered, they visited as many nodes
+  and took 9.9, 14.4 and 120 ms where the links' order takes 7.5, 10.4
+  and 100: the first hit ends the ray, so no farther subtree is pruned.
+  The list. 16, 32 and 64 stretches visited the same nodes on these
+  scenes and 8 slightly more; 64, PBRT's stack size, holds an instance BVH
+  and a model BVH of about 64 levels between them, where Hyperdrive's
+  world alone reaches 25.
+  Not taken: caching decoded BC7 blocks across a bilinear sample's four
+  taps. Over 4.2 million linear samples of a 512 x 512 BC7 image the
+  texel-by-texel decode took 6.3 ms; a decode split into a block's header
+  and endpoints, shared by the taps of a block, 12.7, and the same split
+  decoding all four blocks unconditionally 13.2, each bit-equal: the
+  shader compiler does not skip the shared decodes, and the split costs
+  more than the one-texel decode's early outs save.
+  Not taken: `PREFER_FAST_BUILD` on the TLAS rebuilt every traced frame,
+  Wicked's flag (`wiScene.cpp` 487) where Bevy's is `PREFER_FAST_TRACE`.
+  On Metal, moving instances of a 3,000-triangle tree, a debug build: at
+  4,000 instances the frame's build took 11.2 ms either way; at 30,000,
+  88.4 ms against 94.0, and a million rays then took 4 ms longer, 13%.
+  Rationale: every traced effect on the software path pays the walk, so
+  its order is worth a list; a setting-free change is only taken where
+  every case measured gains.

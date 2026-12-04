@@ -175,6 +175,13 @@ impl Fixture {
             .update(device, queue, &self.rays, None, &mut moving);
     }
 
+    /// Hangs fixture model `model` on the BVH at source word `root`, which
+    /// a test wrote there: a tree the node contract allows and no build of
+    /// SGL's makes.
+    pub fn set_bvh_root(&mut self, model: usize, root: u32) {
+        self.models[model].0.bvh_root = root;
+    }
+
     /// Group 1 over the object records, the source, the entries and the
     /// instances' shader data.
     pub fn scene_group(&self, device: &wgpu::Device) -> wgpu::BindGroup {

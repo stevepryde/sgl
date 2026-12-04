@@ -338,6 +338,8 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
                     "SCENE_BVH_LEAF_PRIMITIVES",
                     bvh::LEAF_PRIMITIVES as u32,
                 ),
+                ("world_reflections", "SCENE_BVH_COUNT_MASK", bvh::COUNT_MASK),
+                ("world_reflections", "SCENE_BVH_AXIS_SHIFT", bvh::AXIS_SHIFT),
                 // The kinds' bits, the TLAS instance masks the scene builds
                 // with and a ray's cull mask selects.
                 (

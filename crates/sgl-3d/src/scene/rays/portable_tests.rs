@@ -13,6 +13,26 @@ fn query(
     poses: &[Pose],
     rays: &[[f32; 8]],
 ) -> Vec<[u32; 8]> {
+    query_through(
+        device,
+        queue,
+        scene,
+        (None, super::query::Function::Nearest),
+        poses,
+        rays,
+    )
+}
+
+/// `rays` through `function` of `dispatch`, the fixture's own for none,
+/// over `poses`, as raster sides them: a hit record a ray.
+pub(super) fn query_through(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &mut Fixture,
+    (dispatch, function): (Option<&super::query::Query>, super::query::Function),
+    poses: &[Pose],
+    rays: &[[f32; 8]],
+) -> Vec<[u32; 8]> {
     let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("portable independent fixture rays"),
         contents: bytemuck::cast_slice(rays),
@@ -30,13 +50,12 @@ fn query(
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let bindings = scene.query.ray_bind_group(device, &input, &hits);
-    let mut encoder = device.create_command_encoder(&Default::default());
     scene.update(device, queue, poses);
+    let dispatch = dispatch.unwrap_or(&scene.query);
+    let bindings = dispatch.bind(device, (&input, &hits), (function, 0, [0; 2]), None);
+    let mut encoder = device.create_command_encoder(&Default::default());
     let group = scene.scene_group(device);
-    scene
-        .query
-        .trace(&mut encoder, &group, &bindings, rays.len() as u32);
+    dispatch.trace(&mut encoder, &group, &bindings, rays.len() as u32);
     encoder.copy_buffer_to_buffer(&hits, 0, &readback, 0, hits.size());
     // Drop application handles before completion: the encoded GPU work and bind
     // groups must retain the allocations actually used by the dispatch.

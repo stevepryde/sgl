@@ -1,10 +1,14 @@
-//! Bounding volume hierarchies flattened depth first with escape links
-//! instead of a traversal stack. Each primitive occurs in exactly one leaf.
-//! Node and leaf words are absolute addresses in the source: a model's BVH
-//! is built from zero when it is prepared and rebased where it is placed
-//! (`rebase`). One builder and node record serve both levels of the source:
-//! a model's BVH, whose leaf records name its triangles, and the instance
-//! BVHs (`instances`), whose leaf records name instance entries.
+//! Bounding volume hierarchies flattened depth first with escape links, so
+//! a walk in their own order needs no traversal stack. Each primitive occurs
+//! in exactly one leaf, whose records follow its node. A node's escape is an
+//! absolute address in the source: a model's BVH is built from zero when it
+//! is prepared and rebased where it is placed (`rebase`). An interior node
+//! records the axis it split along, its first child the side lower along
+//! it, so a ray travelling down that axis takes its second child first
+//! (`SCENE_BVH_AXIS_SHIFT`, `scene_rays_walk.wgsl`). One builder and node
+//! record serve both levels of the source: a model's BVH, whose leaf records
+//! name its triangles, and the instance BVHs (`instances`), whose leaf
+//! records name instance entries.
 //!
 //! Each level splits as Wicked Engine builds its acceleration structures
 //! (`Split`; 4323a33c `wiScene.cpp` 487, its TLAS `FLAG_PREFER_FAST_BUILD`,
@@ -18,8 +22,10 @@
 use super::RayMesh;
 use glam::Vec3;
 
-/// A node's record in the source. An interior node's first child follows it;
-/// a leaf's primitive records start at `first`.
+/// A node's record in the source: eight words, a third fewer than the
+/// twelve it took while it also stored where a leaf's records start, which
+/// is the word after the leaf, and padding (sgl#965). An interior node's
+/// first child follows it, and a leaf's primitive records follow the leaf.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Node {
@@ -27,14 +33,20 @@ struct Node {
     /// The word after this node's subtree: its next sibling or an ancestor's.
     escape: u32,
     max: [f32; 3],
-    /// Primitives in a leaf, zero for an interior node.
-    count: u32,
-    first: u32,
-    padding: [u32; 3],
+    /// A leaf's primitives in its low bits (`COUNT_MASK`), one to
+    /// `LEAF_PRIMITIVES`; zero there for an interior node, whose split axis
+    /// (0 to 2) lies above them (`AXIS_SHIFT`).
+    shape: u32,
 }
 
 /// A node record's words.
 const NODE_WORDS: usize = std::mem::size_of::<Node>() / 4;
+/// The bits of `Node::shape` that count a leaf's primitives
+/// (`SCENE_BVH_COUNT_MASK`).
+pub(super) const COUNT_MASK: u32 = 0xff;
+/// The bit of `Node::shape` an interior node's split axis starts at
+/// (`SCENE_BVH_AXIS_SHIFT`).
+pub(super) const AXIS_SHIFT: u32 = 8;
 /// The most primitives a leaf holds, which a walk on the GPU trusts no leaf
 /// beyond (`SCENE_BVH_LEAF_PRIMITIVES`).
 pub(super) const LEAF_PRIMITIVES: usize = 4;
@@ -141,9 +153,10 @@ impl Bounds {
     }
 }
 
-/// A node's split: how many of its reordered primitives go left, and the
-/// bounds of each side.
-type Halves = (usize, Bounds, Bounds);
+/// A node's split: how many of its reordered primitives go left, the bounds
+/// of each side, and the axis it split along, the left side's centroids no
+/// higher along it than the right's.
+type Halves = (usize, Bounds, Bounds, usize);
 
 /// Splits `primitives`, bounded by `bounds`, at their median by centroid
 /// along its longest axis (EqualCounts), or None for a leaf.
@@ -152,7 +165,7 @@ fn split_median<T>(primitives: &mut [Primitive<T>], bounds: &Bounds) -> Option<H
     let axis = (bounds.max - bounds.min).max_position();
     primitives.select_nth_unstable_by(middle, |a, b| a.centroid[axis].total_cmp(&b.centroid[axis]));
     let (left, right) = primitives.split_at(middle);
-    Some((middle, Bounds::of(left), Bounds::of(right)))
+    Some((middle, Bounds::of(left), Bounds::of(right), axis))
 }
 
 /// Where a node of `primitives`, bounded by `bounds`, splits them by the
@@ -230,14 +243,13 @@ fn split_surface_area<T>(primitives: &mut [Primitive<T>], bounds: &Bounds) -> Op
             right.add(p);
         }
     }
-    Some((middle, left, right))
+    Some((middle, left, right, axis))
 }
 
 /// Adds `by` to every word of the BVH `words` holds, as `append` laid it
-/// out from its first word, that addresses the source: each node's escape
-/// and a leaf's first primitive. Nodes follow each other depth first, a
-/// leaf's primitive records after it, so one pass over the words visits
-/// every node once.
+/// out from its first word, that addresses the source: each node's escape.
+/// Nodes follow each other depth first, a leaf's primitive records after
+/// it, so one pass over the words visits every node once.
 pub(super) fn rebase(words: &mut [u32], by: u32) {
     let leaf_words = std::mem::size_of::<LeafPrimitive>() / 4;
     let mut at = 0;
@@ -245,11 +257,7 @@ pub(super) fn rebase(words: &mut [u32], by: u32) {
         let node: &mut Node =
             bytemuck::from_bytes_mut(bytemuck::cast_slice_mut(&mut words[at..at + NODE_WORDS]));
         node.escape += by;
-        let count = node.count as usize;
-        if count > 0 {
-            node.first += by;
-        }
-        at += NODE_WORDS + count * leaf_words;
+        at += NODE_WORDS + (node.shape & COUNT_MASK) as usize * leaf_words;
     }
 }
 
@@ -339,17 +347,16 @@ fn build<T: bytemuck::Pod>(
         Split::SurfaceArea if depth < MOST_SAH_DEPTH => split_surface_area(primitives, bounds),
         _ => split_median(primitives, bounds),
     };
-    let (count, first) = if let Some((middle, left_bounds, right_bounds)) = halves {
+    let shape = if let Some((middle, left_bounds, right_bounds, axis)) = halves {
         let (left, right) = primitives.split_at_mut(middle);
         build(left, &left_bounds, split, depth + 1, words, base);
         build(right, &right_bounds, split, depth + 1, words, base);
-        (0, 0)
+        (axis as u32) << AXIS_SHIFT
     } else {
-        let first = base + words.len() as u32;
         for p in primitives.iter() {
             words.extend_from_slice(bytemuck::cast_slice(&[p.leaf]));
         }
-        (primitives.len() as u32, first)
+        primitives.len() as u32
     };
     let node = Node {
         // Outward rounded bounds compensate representational rounding only;
@@ -357,27 +364,24 @@ fn build<T: bytemuck::Pod>(
         min: bounds.min.to_array().map(|v| v.next_down().max(f32::MIN)),
         max: bounds.max.to_array().map(|v| v.next_up().min(f32::MAX)),
         // Exclusive subtree end is also the next sibling/ancestor sibling. A
-        // root's escape is the traversal bound, so there is no fixed-depth
-        // stack.
+        // root's escape is the traversal bound, so a walk is right at any
+        // depth, whatever its stack holds.
         escape: base + words.len() as u32,
-        count,
-        first,
-        padding: [0; 3],
+        shape,
     };
     words[at..at + NODE_WORDS].copy_from_slice(bytemuck::cast_slice(&[node]));
 }
 
 /// The WGSL twins of the node and leaf primitive records, in bytes.
 #[cfg(test)]
-pub(super) fn layout() -> [(&'static str, usize); 9] {
+pub(super) fn layout() -> [(&'static str, usize); 8] {
     use std::mem::{offset_of, size_of};
     [
         ("SCENE_BVH_NODE_WORDS", size_of::<Node>()),
         ("SCENE_BVH_NODE_MIN", offset_of!(Node, min)),
         ("SCENE_BVH_NODE_ESCAPE", offset_of!(Node, escape)),
         ("SCENE_BVH_NODE_MAX", offset_of!(Node, max)),
-        ("SCENE_BVH_NODE_COUNT", offset_of!(Node, count)),
-        ("SCENE_BVH_NODE_FIRST", offset_of!(Node, first)),
+        ("SCENE_BVH_NODE_SHAPE", offset_of!(Node, shape)),
         ("SCENE_BVH_PRIMITIVE_WORDS", size_of::<LeafPrimitive>()),
         ("SCENE_BVH_PRIMITIVE_MESH", offset_of!(LeafPrimitive, mesh)),
         (
@@ -390,24 +394,26 @@ pub(super) fn layout() -> [(&'static str, usize); 9] {
 #[cfg(test)]
 mod tests {
     use super::{
-        LEAF_PRIMITIVES, NODE_WORDS, Node, Primitive, RayMesh, Split, append, append_primitives,
-        rebase,
+        AXIS_SHIFT, COUNT_MASK, LEAF_PRIMITIVES, NODE_WORDS, Node, Primitive, RayMesh, Split,
+        append, append_primitives, rebase,
     };
     use crate::asset::Vertex;
     use crate::scene::mesh_ranges::MeshRanges;
     use glam::Vec3;
     use wasm_bindgen_test::wasm_bindgen_test;
 
-    /// Checks the subtree at word `at` of `words` lies within `bounds` and
-    /// counts each leaf record of `primitives` it names in `seen`; returns
-    /// the word after it.
+    /// Checks the subtree at word `at` of `words` lies within `bounds`,
+    /// counts each leaf record of `primitives` it names in `seen`, and
+    /// checks each interior node's first child holds the primitives lower
+    /// along the axis it records; returns the word after it and the least
+    /// and greatest of its primitives' centres.
     fn check_subtree(
         words: &[u32],
         at: usize,
         bounds: [Vec3; 2],
         primitives: &[[Vec3; 2]],
         seen: &mut [u32],
-    ) -> usize {
+    ) -> (usize, [Vec3; 2]) {
         let node: Node = *bytemuck::from_bytes(bytemuck::cast_slice(&words[at..at + NODE_WORDS]));
         let [min, max] = [Vec3::from(node.min), Vec3::from(node.max)];
         assert!(
@@ -416,20 +422,33 @@ mod tests {
         );
         let escape = node.escape as usize;
         assert!(escape > at, "node at {at} escapes forward");
-        if node.count == 0 {
-            let right = check_subtree(words, at + NODE_WORDS, [min, max], primitives, seen);
-            let end = check_subtree(words, right, [min, max], primitives, seen);
+        let count = (node.shape & COUNT_MASK) as usize;
+        if count == 0 {
+            let (right, first) =
+                check_subtree(words, at + NODE_WORDS, [min, max], primitives, seen);
+            let (end, second) = check_subtree(words, right, [min, max], primitives, seen);
             assert_eq!(end, escape, "node at {at} escapes past its children");
-            return escape;
+            let axis = (node.shape >> AXIS_SHIFT) as usize;
+            assert!(axis < 3, "node at {at} splits along axis {axis}");
+            assert!(
+                first[1][axis] <= second[0][axis],
+                "node at {at}: its first child reaches {} along axis {axis}, past its second's {}",
+                first[1][axis],
+                second[0][axis]
+            );
+            return (escape, [first[0].min(second[0]), first[1].max(second[1])]);
         }
-        let count = node.count as usize;
         assert!(count <= LEAF_PRIMITIVES, "leaf at {at} holds {count}");
-        for &index in &words[node.first as usize..node.first as usize + count] {
+        assert_eq!(node.shape as usize, count, "leaf at {at} records no axis");
+        let mut centres = [Vec3::INFINITY, Vec3::NEG_INFINITY];
+        for &index in &words[at + NODE_WORDS..at + NODE_WORDS + count] {
             let [p_min, p_max] = primitives[index as usize];
             assert!(
                 p_min.cmpge(min).all() && p_max.cmple(max).all(),
                 "leaf at {at} bounds primitive {index}"
             );
+            let centre = p_min * 0.5 + p_max * 0.5;
+            centres = [centres[0].min(centre), centres[1].max(centre)];
             seen[index as usize] += 1;
         }
         assert_eq!(
@@ -437,7 +456,7 @@ mod tests {
             at + NODE_WORDS + count,
             "leaf at {at} escapes past its records"
         );
-        escape
+        (escape, centres)
     }
 
     // Plausible defects: a split's partition that drops or repeats a
@@ -445,12 +464,16 @@ mod tests {
     // LEAF_PRIMITIVES, which the GPU walk does not trust, as a surface area
     // split that keeps coincident centroids together would make; a node
     // whose bounds miss what lies beneath it, which hides it from a ray; an
-    // escape that does not lead past its subtree; and an EqualCounts BVH
-    // larger than `words` says, which would write an instance BVH past its
-    // range. The oracle is the input: each primitive's own bounds, named
-    // once. Long, thin primitives as a road's, small ones, and a cluster of
-    // coincident centroids no bin separates. CPU only: nothing reaches a
-    // GPU walk.
+    // escape that does not lead past its subtree; an interior node that
+    // records another axis than it split along, or whose children are
+    // swapped, so a ray travelling down that axis would take the farther
+    // child first and prune nothing; and an EqualCounts BVH larger than
+    // `words` says, which would write an instance BVH past its range. The
+    // oracle is the input: each primitive's own bounds, named once, and
+    // their centres, the first child's no higher along the node's axis than
+    // the second's. Long, thin primitives as a road's, small ones, and a
+    // cluster of coincident centroids no bin separates. CPU only: nothing
+    // reaches a GPU walk.
     #[wasm_bindgen_test(unsupported = test)]
     fn a_bvh_names_each_primitive_once_within_its_bounds() {
         let mut seed = 0x2468_ace1_u32;
@@ -494,7 +517,7 @@ mod tests {
             }
             let mut seen = vec![0; count];
             let everything = [Vec3::splat(f32::MIN), Vec3::splat(f32::MAX)];
-            let end = check_subtree(&words, 0, everything, &bounds, &mut seen);
+            let (end, _) = check_subtree(&words, 0, everything, &bounds, &mut seen);
             assert_eq!(
                 end,
                 words.len(),
@@ -504,10 +527,9 @@ mod tests {
         }
     }
 
-    // Plausible defects: a rebase that misses a node's escape or a leaf's
-    // first primitive, adds to an interior node's unused first word, or
-    // steps over a leaf's records by the wrong stride and so rebases
-    // primitive records as nodes. The oracle is the builder itself, given
+    // Plausible defects: a rebase that misses a node's escape, adds to a
+    // node's count and axis word, or steps over a leaf's records by the
+    // wrong stride and so rebases primitive records as nodes. The oracle is the builder itself, given
     // the final base where the scene used to build models: the words built
     // from zero and rebased must be the words built at the base. CPU only:
     // no rebased words reach a GPU traversal here.

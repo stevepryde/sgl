@@ -35,6 +35,10 @@ pub(crate) enum Function {
     Decoded = 4,
     /// `scene_trace_nearest_except_receiver`, leaving the bound receiver.
     NearestExceptReceiver = 5,
+    /// `scene_trace_nearest`: its hit, and as its last coordinate the BVH
+    /// nodes its walks visited, which only an observing dispatch counts
+    /// (`Query::observing`).
+    NearestVisits = 6,
 }
 
 /// The tests' standalone dispatch over one path.
@@ -58,9 +62,24 @@ impl Query {
         Self::with_path(device, None)
     }
 
+    /// The portable path's dispatch, counting the nodes its rays' walks
+    /// visit (`ray_observation_enabled`), which `Function::NearestVisits`
+    /// reports.
+    pub fn observing(device: &wgpu::Device) -> Self {
+        Self::build(device, None, true)
+    }
+
     /// The dispatch over the path `form` takes: the hardware form's, or the
     /// portable path's for none.
     pub fn with_path(device: &wgpu::Device, form: Option<crate::shading::RayQueryForm>) -> Self {
+        Self::build(device, form, false)
+    }
+
+    fn build(
+        device: &wgpu::Device,
+        form: Option<crate::shading::RayQueryForm>,
+        observing: bool,
+    ) -> Self {
         let scene = crate::shading::bind::scene(device);
         let storage = |read_only| wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Storage { read_only },
@@ -109,7 +128,10 @@ impl Query {
             ),
             module: &shader,
             entry_point: Some(SCENE_INTERSECT_ENTRY),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[("ray_observation_enabled", f64::from(u8::from(observing)))],
+                ..Default::default()
+            },
             cache: None,
         });
         Self {

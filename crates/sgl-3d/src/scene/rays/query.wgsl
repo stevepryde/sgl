@@ -31,6 +31,11 @@ fn query_visible(visible:bool)->RawSceneHit {
   case 5u: {
    query_hits[pixel]=scene_trace_nearest_except_receiver(ray,receiver);
   }
+  case 6u: {
+   let before=scene_ray_walks.visits;
+   let hit=scene_trace_nearest(ray,sides);
+   query_hits[pixel]=RawSceneHit(hit.intersection,vec4(hit.coords.xyz,f32(scene_ray_walks.visits-before)));
+  }
   default: {
    query_hits[pixel]=scene_trace_nearest(ray,sides);
   }
