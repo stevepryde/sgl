@@ -8,7 +8,7 @@
 
 mod audit_support;
 
-use audit_support::{bits, config, set_of, up};
+use audit_support::{Rng, bits, config, set_of, up};
 use sgl_core::math::{Quat, Vec2, Vec3};
 use sgl_physics::{
     ALL_LAYERS, CellColliders, CellWorld, Collider, Contacts, Convex, Cut, Floor, MoverConfig,
@@ -859,4 +859,190 @@ fn a_ledge_is_found_toward_a_very_short_direction() {
     let ledge = find(Vec2::X);
     assert!(ledge.is_some_and(|ledge| ledge.id == 2), "{ledge:?}");
     assert_eq!(find(Vec2::new(1e-30, 0.0)), ledge);
+}
+
+// ------------------------------------------------- a face met again (#990)
+
+type Wide = [f64; 3];
+
+fn wide(v: Vec3) -> Wide {
+    [f64::from(v.x), f64::from(v.y), f64::from(v.z)]
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn narrow(v: Wide) -> Vec3 {
+    Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32)
+}
+
+fn dot64(a: Wide, b: Wide) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross64(a: Wide, b: Wide) -> Wide {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// `a * p + b * q`.
+fn mix64(a: Wide, p: f64, b: Wide, q: f64) -> Wide {
+    [0, 1, 2].map(|i| a[i] * p + b[i] * q)
+}
+
+/// How far `a` is from `b`.
+fn apart64(a: Vec3, b: Wide) -> f64 {
+    let apart = mix64(wide(a), 1.0, b, -1.0);
+    dot64(apart, apart).sqrt()
+}
+
+/// `v` turned by `degrees` about the unit `axis` (Rodrigues).
+fn turned64(v: Wide, axis: Wide, degrees: f64) -> Wide {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let kept = mix64(v, cos, cross64(axis, v), sin);
+    mix64(kept, 1.0, axis, dot64(axis, v) * (1.0 - cos))
+}
+
+/// A slab 6 by 6 by 1 whose broad face, of unit normal `normal`, lies
+/// `reach` from the origin, facing it: the slab is beyond that face.
+fn tilted_slab(id: u64, normal: Vec3, reach: f32) -> Collider<Vec3> {
+    let half = Vec3::new(3.0, 3.0, 0.5);
+    let corners: Vec<Vec3> = (0u8..8)
+        .map(|i| {
+            let sign = |bit: u8, h: f32| if i >> bit & 1 == 0 { -h } else { h };
+            Vec3::new(sign(0, half.x), sign(1, half.y), sign(2, half.z))
+        })
+        .collect();
+    let turn = Quat::from_rotation_arc(Vec3::Z, -normal);
+    Collider::new(
+        id,
+        Shape::Convex(Convex::hull(&corners, turn)),
+        -normal * (reach + 0.5),
+    )
+}
+
+/// Defect (#990): a body walking along a wall loses all its velocity on
+/// some steps when the world is turned, so `up` and its faces lie along no
+/// axis. A step meets its floor in the move and again in the ground probe,
+/// with the wall between; under a tilted `up` rounding leaves a hair of the
+/// velocity along `up`, which the second floor took for motion into the
+/// first and, with the wall's own hair, for a corner of three faces.
+/// Oracle: physics.md 16 and 17, worked in `f64` for a crease whose faces
+/// are square to each other. The world is a y-up one turned `turn_z` about
+/// z, then `turn_x` about x: a wall 25° round from `-x`, and a floor that
+/// is level or a 20° ramp running along the wall. A ball or a box held in
+/// their crease is given, every step, a velocity `run` along the crease,
+/// against `up` (faster than the ramp climbs) and into the wall. Each step
+/// after the one that lands it, it meets both faces, moves `run * dt` along
+/// the crease, keeps of its velocity exactly the crease's part across `up`
+/// times `run`, and comes no nearer either face than it started.
+///
+/// A body rests between `skin` and `skin * 65 / 64` from a face (physics.md
+/// 19), and starts at the far end of that band. So it is held to within
+/// `skin / 32` of where it started toward each face (the band, and as much
+/// again for the kernel's rounding at this world's size), and its move to
+/// `skin / 32` (it may settle across the band against each of the two).
+/// The velocity is held to 0.02, a twenty-fifth of the slowest run, which a
+/// stopped velocity misses whole. Before the fix 75 of the 12,000 steps
+/// checked here stopped.
+fn a_walker_in_a_turned_crease_keeps_its_velocity(turn_z: f64, turn_x: f64) {
+    const DT: f32 = 1.0 / 16.0;
+    let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let world_turn = |v: Wide| turned64(turned64(v, z, turn_z), x, turn_x);
+    let up = world_turn(y);
+    let wall = world_turn(turned64(mix64(x, -1.0, x, 0.0), y, 25.0));
+    // Level along the wall.
+    let level = cross64(up, wall);
+    let config = MoverConfig::new(MoverSettings {
+        up: narrow(up),
+        skin: SKIN,
+        snap_distance: 0.1,
+        normal_threshold: 0.7,
+        block_epsilon: 1e-4,
+    });
+    let rest = SKIN * 65.0 / 64.0;
+    let box_half = Vec3::new(0.3, 0.4, 0.3);
+    let bodies = [Shape::Ball { radius: 0.3 }, Shape::Box { half: box_half }];
+    let mut rng = Rng::new(0x0990_C4EA);
+    for slope in [0.0, 20.0] {
+        // The floor: `up` turned about the wall's normal, so square to it.
+        let floor = turned64(up, wall, slope);
+        // Their crease, the way `level` runs, and its part across `up`.
+        let crease = mix64(
+            level,
+            slope.to_radians().cos(),
+            up,
+            slope.to_radians().sin(),
+        );
+        assert!(dot64(crease, floor).abs() < 1e-12 && dot64(crease, wall).abs() < 1e-12);
+        let across = mix64(crease, 1.0, up, -dot64(crease, up));
+        for body in &bodies {
+            // How far the body reaches toward each face from its centre.
+            let reach = |normal: Vec3| match body {
+                Shape::Box { half } => half.dot(normal.abs()),
+                _ => 0.3,
+            };
+            let faces = [narrow(floor), narrow(wall)];
+            let world = [
+                tilted_slab(1, faces[0], reach(faces[0]) + rest),
+                tilted_slab(2, faces[1], reach(faces[1]) + rest),
+            ];
+            for walk in 0..300 {
+                let toward = if rng.chance(50) { 1.0 } else { -1.0 };
+                let run = f64::from(rng.range(0.5, 3.0)) * toward;
+                let fall = f64::from(rng.range(1.5, 5.0));
+                let press = f64::from(rng.range(0.3, 5.0));
+                let pushed = narrow(mix64(mix64(crease, run, up, -fall), 1.0, wall, -press));
+                let mut state = MoverState::<Vec3>::default();
+                for step in 0..6 {
+                    let from = state.position;
+                    state.velocity = pushed;
+                    let contacts = move_and_slide(
+                        &mut state,
+                        body,
+                        DT,
+                        &world[..],
+                        &config,
+                        &MoverOptions::default(),
+                    )
+                    .unwrap();
+                    let at = format!(
+                        "turned {turn_z}/{turn_x}, slope {slope}, {body:?}, walk {walk}, \
+                         step {step}: pushed {pushed}, {state:?}"
+                    );
+                    for normal in [floor, wall] {
+                        let nearer = -dot64(wide(state.position), normal);
+                        assert!(nearer <= f64::from(SKIN) / 32.0, "{at}");
+                    }
+                    if step == 0 {
+                        // The step that lands it.
+                        continue;
+                    }
+                    assert!(contacts.floor && contacts.wall, "{at}: {contacts:?}");
+                    let moved = state.position - from;
+                    let asked = mix64(crease, run * f64::from(DT), crease, 0.0);
+                    assert!(
+                        apart64(moved, asked) <= f64::from(SKIN) / 32.0,
+                        "{at}: moved {moved}, expected {asked:?}"
+                    );
+                    let kept = mix64(across, run, across, 0.0);
+                    assert!(
+                        apart64(state.velocity, kept) <= 0.02,
+                        "{at}: expected to keep {kept:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn a_walker_in_a_crease_turned_17_and_33_degrees_keeps_its_velocity() {
+    a_walker_in_a_turned_crease_keeps_its_velocity(17.0, 33.0);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn a_walker_in_a_crease_turned_23_and_minus_41_degrees_keeps_its_velocity() {
+    a_walker_in_a_turned_crease_keeps_its_velocity(23.0, -41.0);
 }

@@ -363,7 +363,11 @@ surfaces (#922) is planned in #914 and is not available until it lands.
       one falling onto it slides down it. A slide never moves a body into a
       face it has
       already touched in the same move: between two such faces the
-      remaining motion follows their crease, and among three it stops.
+      remaining motion follows their crease, and among three it stops. A
+      face met again is one face: normals whose dot product is over
+      `1 - 1e-4` (under 0.81° apart, well over the rounding between two
+      readings of a face) are one face's, and what rounding leaves of the
+      motion along a face it was just slid along is not motion into it.
     - "Motion left" after a floor is everything the pass did not apply,
       the skin back-off included, so a body walking or landing on any floor
       covers exactly its motion across `up` when nothing else stops it. Its

@@ -40,7 +40,8 @@ const fn max_slides<V: Vector>() -> usize {
 /// a body pushed at its foot stops there. A slide never moves the body into a
 /// face it has already touched in the same move: between two such faces it
 /// follows their crease (in 2D, where two faces meet at a point, it stops),
-/// and among three it stops. A move slides at most a fixed number of times:
+/// and among three it stops; a face met again counts once. A move slides at
+/// most a fixed number of times:
 /// [`MAX_SLIDES_2D`] in 2D, [`MAX_SLIDES_3D`] in 3D. Sensors and soft
 /// colliders ([`Push::Soft`](crate::Push::Soft)) never block; a one-way
 /// platform blocks only motion into its floor face. Every collider is taken
@@ -281,19 +282,42 @@ fn without_climb<V: Vector>(slid: V, unspent: V, normal: V, up: V) -> V {
     level - across * (space::dot(level, normal) / facing)
 }
 
+/// How far below one the dot product of two unit normals may fall for them
+/// to be one face's. A face met again is read again: bit for bit the same
+/// from a box, a ramp or `up`, and a unit in the last place off from the
+/// convex kernel, which calls a normal unit when its squared length is
+/// within `100 * f32::EPSILON` (1.2e-5) of one. This is eight times that,
+/// and 0.81 degrees between two faces: a slide takes faces nearer than that
+/// for one, and the sweep still stops the body at each.
+const SAME_FACE: f32 = 1e-4;
+
+/// Whether the unit normals `a` and `b` are one face's ([`SAME_FACE`]). A
+/// face and one that faces it (a floor and a ceiling) are two.
+fn same_face<V: Vector>(a: V, b: V) -> bool {
+    space::dot(a, b) > 1.0 - SAME_FACE
+}
+
 /// `motion`, slid along the face of unit normal `latest`, kept out of the
 /// faces met earlier in the move (`earlier`). Moving into one of them, it
 /// follows that face's crease with `latest`; moving into two, or along a
-/// crease into a third, it stops. A face parallel to one already met
-/// (the same floor twice, or a floor and a ceiling) adds no constraint.
+/// crease into a third, it stops. A face met again ([`same_face`]: the same
+/// floor twice, a wall before and after a ramp) adds no constraint: what
+/// rounding leaves of `motion` along the normal it was just slid along is
+/// not motion into that face, so an earlier copy of `latest` is never the
+/// face `motion` turns from, and a copy of either face of a crease never
+/// the third. Nor does a face opposite one already met (a floor and a
+/// ceiling), whose crease is every line ([`crease`]).
 fn clear_of<V: Vector>(motion: V, latest: V, earlier: &[V]) -> V {
-    let Some(first) = earlier.iter().position(|&n| space::dot(motion, n) < 0.0) else {
+    let Some(first) = earlier
+        .iter()
+        .position(|&n| !same_face(n, latest) && space::dot(motion, n) < 0.0)
+    else {
         return motion;
     };
     let along = crease(motion, earlier[first], latest);
-    let blocked = earlier
-        .iter()
-        .any(|&n| n != earlier[first] && n != latest && space::dot(along, n) < 0.0);
+    let blocked = earlier.iter().any(|&n| {
+        !same_face(n, earlier[first]) && !same_face(n, latest) && space::dot(along, n) < 0.0
+    });
     if blocked { V::ZERO } else { along }
 }
 
@@ -389,6 +413,7 @@ mod tests {
     use crate::collider_set::ColliderSet;
     use crate::config::MoverSettings;
     use crate::shape::{ALL_LAYERS, Collider, ColliderKind};
+    use sgl_core::SplitMix64;
     use sgl_core::math::{Vec2, Vec3};
     use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -1227,6 +1252,245 @@ mod tests {
                 position.x + 0.5 <= 1.0 && position.y - 0.5 >= -0.5,
                 "step {step}"
             );
+        }
+    }
+
+    // ----------------------------------------------- a face met again (#990)
+
+    type Wide = [f64; 3];
+
+    fn wide(v: Vec3) -> Wide {
+        [f64::from(v.x), f64::from(v.y), f64::from(v.z)]
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn narrow(v: Wide) -> Vec3 {
+        Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32)
+    }
+
+    fn dot64(a: Wide, b: Wide) -> f64 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+
+    fn cross64(a: Wide, b: Wide) -> Wide {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    }
+
+    /// `a * p + b * q`.
+    fn mix64(a: Wide, p: f64, b: Wide, q: f64) -> Wide {
+        [0, 1, 2].map(|i| a[i] * p + b[i] * q)
+    }
+
+    fn unit64(v: Wide) -> Wide {
+        mix64(v, 1.0 / dot64(v, v).sqrt(), v, 0.0)
+    }
+
+    /// `v` projected onto the line two faces of normals `a` and `b` meet
+    /// in, `a × b`: the crease of physics.md 16, worked in `f64`.
+    fn on_crease64(v: Wide, a: Wide, b: Wide) -> Wide {
+        let line = cross64(a, b);
+        mix64(line, dot64(v, line) / dot64(line, line), line, 0.0)
+    }
+
+    fn distance64(a: Vec3, b: Wide) -> f64 {
+        let a = wide(a);
+        let apart = mix64(a, 1.0, b, -1.0);
+        dot64(apart, apart).sqrt()
+    }
+
+    /// A uniform draw in `[-1, 1)` from 24 bits of the stream.
+    #[allow(clippy::cast_precision_loss)]
+    fn signed(rng: &mut SplitMix64) -> f32 {
+        (rng.next_u64() >> 40) as f32 / 8_388_608.0 - 1.0
+    }
+
+    /// A draw in `[lo, hi)`.
+    fn between(rng: &mut SplitMix64, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * (signed(rng) * 0.5 + 0.5)
+    }
+
+    /// A direction uniform over the sphere, so tilted on every axis.
+    fn tilted(rng: &mut SplitMix64) -> Wide {
+        loop {
+            let v = wide(Vec3::new(signed(rng), signed(rng), signed(rng)));
+            let length = dot64(v, v);
+            if (0.01..=1.0).contains(&length) {
+                return unit64(v);
+            }
+        }
+    }
+
+    /// `n` a unit in the last place off on two axes, as the convex kernel
+    /// reads a face's normal again from another place.
+    fn reread(n: Vec3) -> Vec3 {
+        Vec3::new(n.x.next_up(), n.y.next_down(), n.z)
+    }
+
+    /// #990: a face met again adds no constraint to a slide. Defect: a copy
+    /// of the latest face among the earlier ones taken for a face the motion
+    /// turns into. Sliding along a tilted face leaves a rounding's worth of
+    /// the motion along its normal (along an axis-aligned one, exactly
+    /// none), and a face has no crease with itself, so motion that also
+    /// pointed into another face stopped instead of following their crease;
+    /// and a copy a unit in the last place off gave a crease along a line
+    /// rounding chose. Oracles, both physics.md 16. (1) A face met again
+    /// adds nothing: with a copy of the latest face before, after and around
+    /// another face, or a copy of that other face after it, each the same to
+    /// the bit and a unit in the last place off, the motion left is bit for
+    /// bit what it is without the copy. (2) The crease worked here in `f64`:
+    /// motion into the other face becomes its part along `latest × other`,
+    /// and motion out of it is unchanged. The pairs are at least 13° apart
+    /// (`|latest × other|² ≥ 0.05`), which bounds the rounding of (2) well
+    /// under its `1e-5` of the motion's length. A tenth of the pairs at
+    /// least must have what the defect needs, a slide whose rounding points
+    /// into its own face while it points into the other (3,935 do).
+    #[wasm_bindgen_test(unsupported = test)]
+    fn a_face_met_again_adds_no_constraint() {
+        const PAIRS: u32 = 20_000;
+        let mut rng = SplitMix64::new(0x0990_C1EA);
+        let mut exposed = 0;
+        for pair in 0..PAIRS {
+            let latest64 = tilted(&mut rng);
+            let other64 = loop {
+                let other = tilted(&mut rng);
+                let line = cross64(latest64, other);
+                if dot64(line, line) >= 0.05 {
+                    break other;
+                }
+            };
+            let (latest, other) = (narrow(latest64), narrow(other64));
+            let motion = Vec3::new(signed(&mut rng), signed(&mut rng), signed(&mut rng));
+            // The motion a pass hands on: slid along the face it met.
+            let slid = space::reject(motion, latest);
+            let length = f64::from(slid.length());
+            let into = dot64(wide(slid), wide(other));
+            if into.abs() < 1e-5 * length {
+                // Too near the other face's plane for `f32` to say which
+                // side: either answer is right.
+                continue;
+            }
+
+            let alone = clear_of(slid, latest, &[other]);
+            if into < 0.0 {
+                let expected = on_crease64(wide(slid), wide(latest), wide(other));
+                assert!(
+                    distance64(alone, expected) <= 1e-5 * length,
+                    "pair {pair}: {slid} along {latest} into {other} left {alone}, \
+                     expected {expected:?}"
+                );
+                exposed += u32::from(space::dot(slid, latest) < 0.0);
+            } else {
+                assert_eq!(alone, slid, "pair {pair}: nothing to turn from");
+            }
+
+            for (again, what) in [(latest, "the same"), (reread(latest), "read again")] {
+                for earlier in [&[again, other][..], &[other, again], &[again, other, again]] {
+                    assert_eq!(
+                        clear_of(slid, latest, earlier),
+                        alone,
+                        "pair {pair}: the latest face {latest}, {what} among {earlier:?}, \
+                         constrained {slid}"
+                    );
+                }
+            }
+            for again in [other, reread(other)] {
+                assert_eq!(
+                    clear_of(slid, latest, &[other, again]),
+                    alone,
+                    "pair {pair}: {other} met again as {again} constrained {slid}"
+                );
+            }
+        }
+        assert!(
+            exposed > PAIRS / 10,
+            "only {exposed} pairs expose the defect"
+        );
+    }
+
+    /// The other side of [`SAME_FACE`]: faces two degrees apart are two
+    /// faces (physics.md 16 takes normals for one face's within `1e-4` by
+    /// their dot product, 0.81°), so motion slid along one and into the
+    /// other follows their crease. Defect: a tolerance so wide that a
+    /// shallow corner is taken for one face and the motion left runs into
+    /// its other side. Oracle: geometry. `other` is `latest` turned two
+    /// degrees about `across`, so the faces meet along `across`, and of a
+    /// motion along `latest`'s face, `run` along `across` and one unit
+    /// toward the other face (`sin 2° = 0.035` into it), `across * run` is
+    /// left. The faces meet at `sin² 2° = 1.2e-3`, which costs the
+    /// projection three digits, so it is held to `1e-3` of the motion's
+    /// length; left unturned it is off by the whole unit.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn faces_two_degrees_apart_still_have_a_crease() {
+        let latest64 = unit64([0.3, 0.8, 0.52]);
+        let across = unit64(cross64(latest64, [1.0, 0.0, 0.0]));
+        // Along `latest`'s face, square to the crease.
+        let toward = cross64(across, latest64);
+        let (sin, cos) = 2.0f64.to_radians().sin_cos();
+        let other64 = mix64(latest64, cos, toward, sin);
+        let (latest, other) = (narrow(latest64), narrow(other64));
+        for run in [0.5, -0.25] {
+            let motion = narrow(mix64(mix64(across, run, toward, -1.0), 1.0, latest64, -0.7));
+            let slid = space::reject(motion, latest);
+            let length = f64::from(slid.length());
+            let left = clear_of(slid, latest, &[other]);
+            let expected = mix64(across, run, across, 0.0);
+            assert!(
+                distance64(left, expected) <= 1e-3 * length,
+                "run {run}: {slid} left {left}, expected {expected:?}"
+            );
+        }
+    }
+
+    /// #990: the velocity of a body walking along a wall survives the
+    /// ground under it, whichever way the world is turned. Defect: a mover
+    /// step meets its floor in the move and again in the ground probe, with
+    /// a wall between; the floor counts as `up`, and under a tilted `up`
+    /// removing the part along it leaves a rounding's worth, which the
+    /// second floor took for motion into the first and, with the wall's
+    /// own rounding, for a corner of three faces: the velocity stopped
+    /// dead. Oracle: physics.md 17 (a floor removes the part of the velocity
+    /// against `up`, a wall its part into the wall, and a later face never
+    /// turns it into an earlier one), worked in `f64` for a wall square to
+    /// `up`: of a velocity `run` along the wall, into the wall and against
+    /// `up`, exactly `run` is left. The floor is level or a 20° ramp along
+    /// the wall, met before the wall or after it.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn a_velocity_along_a_wall_survives_the_ground_met_again_under_any_up() {
+        let mut rng = SplitMix64::new(0x0990_C11F);
+        let (sin, cos) = 20.0f64.to_radians().sin_cos();
+        for world in 0..20_000 {
+            let up = tilted(&mut rng);
+            let wall = loop {
+                let draw = tilted(&mut rng);
+                let level = mix64(draw, 1.0, up, -dot64(draw, up));
+                if dot64(level, level) >= 0.05 {
+                    break unit64(level);
+                }
+            };
+            let along = cross64(up, wall);
+            let ramp = mix64(up, cos, along, -sin);
+            let run =
+                f64::from(between(&mut rng, 0.5, 3.0)) * if world % 2 == 0 { 1.0 } else { -1.0 };
+            let fall = f64::from(between(&mut rng, 0.5, 5.0));
+            let press = f64::from(between(&mut rng, 0.3, 5.0));
+            let velocity = narrow(mix64(mix64(along, run, up, -fall), 1.0, wall, -press));
+            let expected = mix64(along, run, along, 0.0);
+            let config = settings(narrow(up), SKIN, SNAP, 0.7, 1e-4);
+            let (wall, level, ramp) = (narrow(wall), narrow(up), narrow(ramp));
+            for floor in [level, ramp] {
+                for faces in [[floor, wall, floor], [wall, floor, floor]] {
+                    let left = clip_velocity(velocity, &faces, &config);
+                    assert!(
+                        distance64(left, expected) <= 1e-5 * f64::from(velocity.length()),
+                        "world {world}: {velocity} met {faces:?} under {level} and kept {left}, \
+                         expected {expected:?}"
+                    );
+                }
+            }
         }
     }
 }
