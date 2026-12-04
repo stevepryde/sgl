@@ -20,8 +20,10 @@ const EMPTY: LodChain = LodChain {
         bounds_max: [0.; 3],
         mesh: 0,
     }; MAX_MESH_LODS],
+    bounds_min: [0.; 3],
     count: 0,
-    padding: [0; 3],
+    bounds_max: [0.; 3],
+    padding: 0,
 };
 
 impl Chains {
@@ -42,7 +44,8 @@ impl Chains {
     }
 
     /// Sets mesh `mesh` of `model`'s alternatives to `levels`, detailed to
-    /// coarse, at most `MAX_MESH_LODS`; none removes its chain.
+    /// coarse, at most `MAX_MESH_LODS`, with the union of their bounds; none
+    /// removes its chain.
     pub fn set(&mut self, model: ModelId, mesh: usize, levels: &[ChainLevel]) {
         if levels.is_empty() {
             if let Some(index) = self.by_mesh.remove(&(model, mesh)) {
@@ -61,6 +64,14 @@ impl Chains {
         let mut chain = EMPTY;
         chain.levels[..levels.len()].copy_from_slice(levels);
         chain.count = levels.len() as u32;
+        chain.bounds_min = [f32::INFINITY; 3];
+        chain.bounds_max = [f32::NEG_INFINITY; 3];
+        for level in levels {
+            for axis in 0..3 {
+                chain.bounds_min[axis] = chain.bounds_min[axis].min(level.bounds_min[axis]);
+                chain.bounds_max[axis] = chain.bounds_max[axis].max(level.bounds_max[axis]);
+            }
+        }
         self.records.set(index, chain, EMPTY);
     }
 

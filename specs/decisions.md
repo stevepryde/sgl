@@ -3581,3 +3581,46 @@ Use the [current specs](README.md) for implementation and the
   Rationale: every traced effect on the software path pays the walk, so
   its order is worth a list; a setting-free change is only taken where
   every case measured gains.
+- **D-123** Decision, 2026-12-05 (#985): the cull departs from Bevy
+  9d12036's in three places: a candidate with a level chain is tested
+  against the frustum by the union of its chain's and its own bounds before
+  its level is chosen; the late list carries the level the early phase
+  chose, which the late instance cull takes rather than choosing again; and
+  a visible candidate of one section takes a thread of the section cull,
+  not a workgroup.
+  The union. Choosing a level evaluates the projected error bound of up to
+  `MAX_MESH_LODS` levels, coarsest first; a candidate outside the view
+  then failed the frustum test with its level's bounds anyway. Each chain
+  record holds the union of its levels' bounds, set with the chain, and the
+  instance cull joins it with the candidate's own and tests it first: every
+  level's bounds lie within it, so what it rejects the chosen level's test
+  would have rejected (in exact arithmetic the box's reach toward a plane
+  and the test's tolerance both grow with the box, and f32 rounding lies
+  within that tolerance). The
+  chosen level's own test stays, since the union may reach the view where
+  that level does not.
+  The late level. The late instance cull chose the level again, which
+  chooses the same: the view and the pose are the frame's in both phases.
+  The late list's second word, the mesh word the late cull never read,
+  now holds the level's index in its chain (or none, for the candidate's
+  own mesh), from which the late cull reads the level's mesh and bounds in
+  O(1).
+  The single-section lane. The section cull dispatched a workgroup of 64
+  threads per visible candidate, which strided its level's sections, so a
+  candidate of one section kept 63 threads idle. The instance cull now
+  appends a candidate whose level has at most one section from the back of
+  its visible list, and the section cull's dispatch gives those a thread
+  each after the workgroups of the others, as the late section cull already
+  gives its queue's sections; both reach the same per-section test and
+  append, so what is drawn is unchanged. Bevy's `cull_clusters.wesl` takes
+  a thread per cluster after a prefix over instances, which a section cull
+  that strides a candidate's sections from its mesh record does not need.
+  Measured on the owner's Mac with `instances --passes` (camera and two
+  cascades, nearly every candidate a single section), interleaved runs of
+  the build before and after: the `cull` group from 0.73 to 0.25 ms at
+  20,000 props and from 11.9 to 2.7 ms at 100,000, and the whole frame at
+  100,000 from 43.4 to 40.7 ms in each of three pairs (at 20,000 the frame's
+  total varies by more than the saving). The union and the late level have
+  no example with level chains to time them; they remove work without
+  adding any for a candidate in view but one frustum test.
+  Rationale: the same draws for less GPU work, and no second path.

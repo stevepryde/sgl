@@ -143,13 +143,17 @@ pub(crate) struct ChainLevel {
     pub mesh: u32,
 }
 
-/// A mesh's alternatives, detailed to coarse (`LodChain` in culling.wgsl).
+/// A mesh's alternatives, detailed to coarse, and the union of their
+/// bounds, which the instance cull tests, joined with its candidate's own,
+/// before it walks them (`LodChain` in culling.wgsl).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct LodChain {
     pub levels: [ChainLevel; MAX_MESH_LODS],
+    pub bounds_min: [f32; 3],
     pub count: u32,
-    pub padding: [u32; 3],
+    pub bounds_max: [f32; 3],
+    pub padding: u32,
 }
 
 /// What draws with one pipeline and one material (`DrawSet` in
@@ -231,23 +235,29 @@ pub(crate) struct CullOcclusion {
 /// the appends its producer made, the count its consumer runs over, which a
 /// finalize clamped to the list's capacity, and that dispatch's workgroups
 /// along x, from which the consumer linearises its index: the early visible
-/// list (the early section cull's), the late list (the late instance
-/// cull's), the late visible list and the late section queue (the late
-/// section cull's, one dispatch over both). The entries follow, two words
-/// each: of a view's candidate count N, the early visible list at
-/// [0, N), the late list at [N, 2N), the late visible list at [2N, 3N) and
-/// the queue after them (`late_entries`).
+/// list (the early section cull's: its candidates of more than one section
+/// from its front, then those of at most one from its back, which share its
+/// dispatch), the late list (the late instance cull's), the late visible
+/// list (as the early one) and the late section queue (the late section
+/// cull's, one dispatch over both). The entries follow, two words each: of
+/// a view's candidate count N, the early visible list at [0, N), the late
+/// list at [N, 2N), the late visible list at [2N, 3N) and the queue after
+/// them (`late_entries`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct CullListsHeader {
     pub visible_count: u32,
     pub visible_dispatched: u32,
     pub visible_side: u32,
+    pub single_count: u32,
+    pub single_dispatched: u32,
     pub late_count: u32,
     pub late_dispatched: u32,
     pub late_side: u32,
     pub late_visible_count: u32,
     pub late_visible_dispatched: u32,
+    pub late_single_count: u32,
+    pub late_single_dispatched: u32,
     pub queue_count: u32,
     pub queue_dispatched: u32,
     pub late_sections_side: u32,
@@ -397,7 +407,12 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 7] {
             ChainLevel,
             [bounds_min, error, bounds_max, mesh]
         ),
-        mirror!("cull", "LodChain", LodChain, [levels, count]),
+        mirror!(
+            "cull",
+            "LodChain",
+            LodChain,
+            [levels, bounds_min, count, bounds_max]
+        ),
         mirror!(
             "cull",
             "DrawSet",
@@ -445,11 +460,15 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 7] {
                 visible_count,
                 visible_dispatched,
                 visible_side,
+                single_count,
+                single_dispatched,
                 late_count,
                 late_dispatched,
                 late_side,
                 late_visible_count,
                 late_visible_dispatched,
+                late_single_count,
+                late_single_dispatched,
                 queue_count,
                 queue_dispatched,
                 late_sections_side,

@@ -15,6 +15,7 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` GPU culling: a mesh of one section takes a thread of the section cull rather than a workgroup, and a mesh with `Scene::set_mesh_lods` levels outside the view no longer chooses its level, so the `cull` pass costs less (about a third at 20,000 one-section instances); what is drawn is unchanged ([D-123](specs/decisions.md)). No game-code changes are needed.
 - `sgl-3d` software ray tracing (world-space reflections, dynamic GI and ray-traced shadows where `Settings::hardware_ray_tracing` does not trace them) takes the nearer BVH child first for a nearest hit and tests boxes by a reciprocal direction, so its rays cost about a third to three quarters less GPU time, and a BVH node holds 8 words, down from 12 ([D-122](specs/decisions.md)). No game-code changes are needed.
 - `sgl-3d` contact shadows (`Settings::contact_shadows`): with the sun almost square to the view direction, its rays exactly along a screen diagonal, or the pixel right under the sun, every pixel of the contact mask is written, where some or most kept an earlier frame's shadow; the pixel under the sun is lit ([D-121](specs/decisions.md)). No game-code changes are needed.
 - `sgl-3d` procedural sky (`FrameEnvironment::Sky`): its marches evaluate the air once a sample and skip a directional light that is off, where they evaluated it up to four times and worked through every light slot, so the sky-view table and aerial perspective cost less; their values are unchanged to within half-float rounding. No game-code changes are needed.

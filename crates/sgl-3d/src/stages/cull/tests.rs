@@ -451,6 +451,230 @@ fn gpu_lod_is_never_coarser_than_the_cpu_admits() {
     }
 }
 
+/// A quad a metre square in the XY plane, centred at `x` on the X axis.
+fn quad_at(x: f32) -> CpuMesh {
+    let corner = |dx: f32, dy: f32| Vec3::new(x + dx, dy, 0.);
+    mesh([
+        [corner(-0.5, -0.5), corner(0.5, -0.5), corner(0.5, 0.5)],
+        [corner(-0.5, -0.5), corner(0.5, 0.5), corner(-0.5, 0.5)],
+    ])
+}
+
+// Plausible defects: the bounds the instance cull tests before it walks a
+// candidate's chain leaving out one of its levels or the candidate's own
+// mesh, so a candidate whose drawn level lies in view is culled because the
+// rest of its chain lies outside it. The oracles are independent of the
+// cull: the CPU builder's level selection (`view::lod::LodSelector`), and
+// the view's geometry: at 50 m its half-width is 50 tan(0.5) 16/9, about
+// 49 m, so a quad at x = 0 lies in view and quads at x = 200 or 300 lie
+// outside it, as does any box that holds only them. Errors are a hundredth
+// of a millimetre (admissible by orders of magnitude) or a kilometre
+// (inadmissible by as many). Each instance is drawn, at its selected
+// level: one whose own quad and other levels lie outside the view, at a
+// middle level of its chain in view; one at its own quad in view, its
+// levels outside.
+#[test]
+fn a_level_in_view_is_drawn_whatever_the_rest_of_its_chain() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let mut scene = Scene::new(&device, &queue);
+    let (inside, outside, further) = (0., 200., 300.);
+    let mut quad = |x: f32| {
+        scene
+            .add_asset(&device, &queue, asset(vec![quad_at(x)]))
+            .unwrap()
+            .model
+    };
+    // (Own quad, levels detailed to coarse as (quad, error).)
+    let cases = [
+        (
+            quad(outside),
+            vec![
+                (quad(further), 1e-5),
+                (quad(inside), 1e-5),
+                (quad(outside), 1e3),
+            ],
+        ),
+        (
+            quad(inside),
+            vec![(quad(outside), 1e3), (quad(further), 1e3)],
+        ),
+    ];
+    let pose = Mat4::from_translation(Vec3::new(0., 0., -50.));
+    let mut placed = Vec::new();
+    for (base, levels) in &cases {
+        let lods = levels
+            .iter()
+            .map(|&(model, max_error)| MeshLod {
+                model,
+                mesh: 0,
+                max_error,
+            })
+            .collect();
+        scene.set_mesh_lods(*base, 0, lods).unwrap();
+        let instance = place(gpu, &mut scene, *base, pose, (true, true, Mobility::Static));
+        placed.push((instance, *base));
+    }
+    let (view, projection, size) = (
+        Mat4::IDENTITY,
+        crate::perspective(1., 16. / 9., 0.1),
+        [1920, 1080],
+    );
+    let culled = cull(
+        gpu,
+        &mut scene,
+        (camera_view(view, projection, [0.; 2]), size),
+        &[],
+        u32::MAX,
+        true,
+    );
+    let selector = crate::view::lod::LodSelector::new(view, projection, size).unwrap();
+    for (instance, base) in placed {
+        let selected = selector
+            .select(&scene.drawn_model(base).meshes[0], &scene.models, pose)
+            .map_or(base, |lod| lod.model);
+        let drawn: Vec<u32> = culled.views[0]
+            .iter()
+            .filter(|drawn| drawn.object == instance.index() as u32)
+            .map(|drawn| drawn.mesh)
+            .collect();
+        assert_eq!(
+            drawn,
+            [scene.drawn_model(selected).ray.mesh_word(0)],
+            "the level drawn of {base:?}'s instance"
+        );
+    }
+}
+
+// Plausible defects in the section cull's two kinds of workgroup (a
+// workgroup a candidate of more than one section, a thread a candidate of
+// one): the threads' workgroups rounded down, so the last candidates of a
+// partial workgroup are lost; a single-section candidate's entry read from
+// the wrong end of the visible list or one slot off, so one is drawn twice
+// and another never; the two ends of the list overlapping; a candidate of
+// several sections taken for one of a single section, so only its first
+// is drawn. The oracle is the scene: every instance lies in the view of
+// the camera and of a cascade that holds 40 m across, so each view draws
+// each of its meshes' sections exactly once, a mesh of T triangles being
+// ceil(T / 128) sections whose triangles sum to T; and the camera's
+// statistics count them. 130 single-section quads take three workgroups'
+// threads, the last partial, beside grids of three sections, alone and
+// in a model with a quad; quads behind the camera are culled from it.
+#[test]
+fn single_and_multi_section_candidates_draw_each_section_once() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let mut scene = Scene::new(&device, &queue);
+    let grid = mesh((0..300).map(|cell| {
+        let p = Vec3::new((cell % 20) as f32 * 0.1, (cell / 20) as f32 * 0.1, 0.);
+        [p, p + Vec3::new(0.1, 0., 0.), p + Vec3::new(0., 0.1, 0.)]
+    }));
+    let models = [
+        vec![square(0.5)],
+        vec![grid.clone()],
+        vec![square(0.5), grid.clone()],
+    ];
+    let triangles: Vec<Vec<u32>> = models
+        .iter()
+        .map(|meshes| {
+            meshes
+                .iter()
+                .map(|mesh| mesh.indices.len() as u32 / 3)
+                .collect()
+        })
+        .collect();
+    let models: Vec<ModelId> = models
+        .into_iter()
+        .map(|meshes| {
+            scene
+                .add_asset(&device, &queue, asset(meshes))
+                .unwrap()
+                .model
+        })
+        .collect();
+    let mut placed = Vec::new();
+    let mut place_at = |scene: &mut Scene, kind: usize, at: Vec3| {
+        let pose = Mat4::from_translation(at);
+        let instance = place(
+            gpu,
+            scene,
+            models[kind],
+            pose,
+            (true, true, Mobility::Static),
+        );
+        placed.push((instance, kind, at.z < 0.));
+    };
+    for index in 0..130 {
+        let at = Vec3::new((index % 13) as f32 - 6.5, (index / 13) as f32 - 5., -15.);
+        place_at(&mut scene, 0, at);
+    }
+    for index in 0..4 {
+        place_at(&mut scene, 0, Vec3::new(index as f32 * 2. - 4., 0., 15.));
+    }
+    for index in 0..3 {
+        place_at(&mut scene, 1, Vec3::new(index as f32 * 3. - 4., 6., -15.));
+    }
+    for index in 0..2 {
+        place_at(&mut scene, 2, Vec3::new(index as f32 * 3. - 4., -7., -15.));
+    }
+    let cascade = camera::rh::proj::directx::orthographic(-20., 20., -20., 20., 20., -20.);
+    let culled = cull(
+        gpu,
+        &mut scene,
+        (
+            camera_view(Mat4::IDENTITY, crate::perspective(1.4, 1., 0.1), [0.; 2]),
+            [256, 256],
+        ),
+        &[cascade],
+        u32::MAX,
+        true,
+    );
+    for (view, drawn) in culled.views.iter().enumerate() {
+        let mut expected = (0, 0);
+        for &(instance, kind, ahead) in &placed {
+            let model = scene.drawn_model(models[kind]);
+            for (mesh, &total) in triangles[kind].iter().enumerate() {
+                let word = model.ray.mesh_word(mesh);
+                let sections: Vec<&DrawInstance> = drawn
+                    .iter()
+                    .filter(|drawn| drawn.object == instance.index() as u32 && drawn.mesh == word)
+                    .collect();
+                let firsts: BTreeSet<u32> =
+                    sections.iter().map(|drawn| drawn.first_index).collect();
+                let summed: u32 = sections.iter().map(|drawn| drawn.triangles).sum();
+                let shown = view == 1 || ahead;
+                let wanted = if shown { total.div_ceil(128) } else { 0 };
+                assert_eq!(
+                    (sections.len() as u32, firsts.len() as u32, summed),
+                    (wanted, wanted, if shown { total } else { 0 }),
+                    "view {view}'s sections of mesh {mesh} of an instance of kind {kind}"
+                );
+                expected.0 += wanted;
+                expected.1 += summed;
+            }
+        }
+        assert_eq!(
+            drawn.len() as u32,
+            expected.0,
+            "view {view} draws nothing else"
+        );
+        if view == 0 {
+            assert_eq!(
+                [
+                    culled.camera_statistics.static_sections,
+                    culled.camera_statistics.static_triangles,
+                ],
+                [expected.0, expected.1],
+                "the camera's statistics count what it appended"
+            );
+        }
+    }
+}
+
 // Plausible defects: the camera's or a cascade's population read from the
 // wrong bits (`visible` for a cascade, `capture_visible` for the camera),
 // a material's group or casting ignored, a blended mesh drawn, a free

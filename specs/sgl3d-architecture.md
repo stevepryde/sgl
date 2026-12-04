@@ -3453,7 +3453,11 @@ last, after everything it may use, and refuses a directive in it.
   population by the object's and the set's bits against
   the view's kind and the frame's mask (the camera: `visible` and the
   material's group enabled; a cascade: `capture_visible` and the material
-  casting in its group); chooses the level, the last admissible alternative
+  casting in its group); where the view chooses a level from the
+  candidate's chain, tests the frustum first with the union of the chain's
+  levels' bounds (its record's, set with the chain) and the candidate's own,
+  so a candidate outside the view walks no chain, every level's bounds
+  lying within the union (D-123); chooses the level, the last admissible alternative
   by the projected error bound SGL3D evaluates for the CPU builder, which
   moves to `shading` beside its WGSL twin (Bevy's preprocessing has
   visibility ranges only, `mesh_preprocess.wesl` 212-234; the bound is
@@ -3476,13 +3480,21 @@ last, after everything it may use, and refuses a directive in it.
   jitter to the previous ones (`crates/bevy_render/src/view/mod.rs`
   1214-1226, `crates/bevy_pbr/src/prepass/mod.rs` 782-799). A candidate that
   passes joins the phase's visible list as (candidate, mesh word), the
-  chosen level's mesh; one the early phase finds occluded joins the late
-  list, which the late instance cull runs over; each list's capacity is the
-  candidate count, so an append always has a slot. The section cull takes a
-  mesh's section count and table from the mesh record it reads, so it binds
-  no chain. The section cull, one workgroup per visible candidate
-  by indirect dispatch, its threads striding the chosen level's sections,
-  tests each section's bounds as the instance's were (frustum; the camera's
+  chosen level's mesh, one whose level has more than one section from the
+  list's front and one of at most one from its back; one the early phase
+  finds occluded joins the late list as (candidate, its level's index in
+  its chain, or none for its own mesh), which the late instance cull runs
+  over, taking that level in O(1) rather than choosing again, which would
+  choose the same, since the view and pose are the frame's; each list's
+  capacity is the candidate count, and a candidate appends at most once a
+  phase, so an append always has a slot and the two ends never meet. The
+  section cull takes a mesh's section count and table from the mesh record
+  it reads, so it binds no chain. The section cull, by indirect dispatch,
+  has two kinds of workgroup: one per visible candidate of more than one
+  section, its threads striding the chosen level's sections, then one per
+  64 visible candidates of at most one, a thread each, so a single-section
+  candidate holds one lane, not a workgroup of 64 with 63 idle (D-123).
+  Each thread tests its section's bounds as the instance's were (frustum; the camera's
   phases' occlusion): one that passes has its draw instance (Scene records:
   object, mesh word, mesh-relative first index, triangle count, and the
   candidate's first vertex in its positions slab where it draws the
@@ -3513,9 +3525,9 @@ last, after everything it may use, and refuses a directive in it.
   count it reads, so a wrong capacity loses a list entry and never a bound
   (AR-12), except the queue's: an occluded section that finds no slot there
   is appended to the early set, drawn rather than lost. The late section cull is one
-  dispatch whose workgroups the late finalize derives from both counts: one
-  per candidate the late instance cull passed, striding its sections as the
-  early cull does, then one per 64 queue entries, a thread each, so no
+  dispatch whose workgroups the late finalize derives from the late
+  visible list's two counts and the queue's: the late visible list's as the
+  early section cull's, then one per 64 queue entries, a thread each, so no
   invocation walks a mesh's sections serially. The view writes its commands
   whole in its per-frame reset, from the scene's set table, each early,
   late and paired command one five-word `DrawCommand` that reads as either

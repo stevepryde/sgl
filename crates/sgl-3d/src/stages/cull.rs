@@ -85,6 +85,7 @@ const INSTANCE_CULL: &[u32] = &[
     binding::OBJECTS,
     binding::SETS,
     binding::LISTS,
+    binding::SOURCE,
     binding::PYRAMID,
     binding::OCCLUSION,
 ];

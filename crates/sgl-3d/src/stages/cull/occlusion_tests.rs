@@ -283,6 +283,137 @@ fn an_object_that_comes_into_view_is_drawn_in_that_frame() {
     );
 }
 
+// Plausible defects: the late instance cull taking a level other than the
+// one the early phase chose (its index in the chain read one off, its own
+// mesh taken for its chain's first level or the reverse, the late list's
+// word read as a mesh where it holds a level); the late visible list's
+// single-section candidates read from the wrong end or list, or their
+// threads' workgroups not dispatched, or its candidates of several
+// sections drawn as one. The oracle is the geometry and the CPU builder's
+// level selection: behind the wall at 20 m, from the camera, stand a box
+// with a chain whose middle level is admissible and its coarsest not (an
+// error of a hundredth of a millimetre, or of a kilometre, against a
+// pixel's 0.17 m there), a box whose chain admits no level, and a grid of
+// four sections. The frame the wall moves away, the early phase still
+// finds them behind the last frame's wall, and the late phase draws each
+// at the level `LodSelector` selects, every section of it once.
+#[test]
+fn the_late_phase_draws_each_hidden_candidate_at_its_level_and_every_section() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let Some(mut frames) = Frames::new(&device, &queue) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let [wall_id, _, _] = wall_and_boxes(gpu, &mut scene);
+    let mut model = |asset: Asset| scene.add_asset(&device, &queue, asset).unwrap().model;
+    let chosen = model(test_support::cube());
+    let chosen_levels = [
+        (model(test_support::cube()), 1e-5),
+        (model(test_support::cube()), 1e-5),
+        (model(test_support::cube()), 1e3),
+    ];
+    let own = model(test_support::cube());
+    let own_levels = [
+        (model(test_support::cube()), 1e3),
+        (model(test_support::cube()), 1e3),
+    ];
+    let mut grid = test_support::cube();
+    grid.meshes = vec![mesh((0..400).map(|cell| {
+        let p = Vec3::new(
+            (cell % 20) as f32 * 0.1 - 1.,
+            (cell / 20) as f32 * 0.1 - 1.,
+            0.,
+        );
+        [p, p + Vec3::new(0.1, 0., 0.), p + Vec3::new(0., 0.1, 0.)]
+    }))];
+    // Its sections: 128 triangles each.
+    let grid_sections = (grid.meshes[0].indices.len() / 3).div_ceil(128);
+    let grid = model(grid);
+    for (base, levels) in [(chosen, &chosen_levels[..]), (own, &own_levels[..])] {
+        let lods = levels
+            .iter()
+            .map(|&(model, max_error)| crate::lod::MeshLod {
+                model,
+                mesh: 0,
+                max_error,
+            })
+            .collect();
+        scene.set_mesh_lods(base, 0, lods).unwrap();
+    }
+    // The cube's twelve triangles are one section.
+    let hidden: Vec<_> = [(chosen, -2., 1), (own, 0., 1), (grid, 2., grid_sections)]
+        .into_iter()
+        .map(|(model, x, sections)| {
+            let pose = Mat4::from_translation(Vec3::new(x, 0., -20.));
+            let id = scene
+                .add_instance(
+                    &device,
+                    &queue,
+                    InstanceState {
+                        pose,
+                        ..InstanceState::new(model)
+                    },
+                    Mobility::Static,
+                )
+                .unwrap();
+            (object(id), model, pose, sections)
+        })
+        .collect();
+    for frame in 0..2 {
+        let [early, late] = frames.frame(gpu, &mut scene, &input());
+        if frame == 1 {
+            let drawn = objects(&early).union(&objects(&late)).copied().collect();
+            for &(object, ..) in &hidden {
+                assert!(
+                    !BTreeSet::contains(&drawn, &object),
+                    "the wall hides {object}"
+                );
+            }
+        }
+    }
+    let state = InstanceState {
+        pose: Mat4::from_translation(Vec3::new(100., 0., -10.)),
+        ..*scene.instance(wall_id).unwrap()
+    };
+    scene.set_instance(&queue, wall_id, state).unwrap();
+    let [early, late] = frames.frame(gpu, &mut scene, &input());
+    let camera = input().camera;
+    let selector =
+        crate::view::lod::LodSelector::new(camera.view, camera.projection, SIZE).unwrap();
+    for (object, model, pose, count) in hidden {
+        assert!(
+            !objects(&early).contains(&object),
+            "the early phase finds {object} behind the last frame's wall"
+        );
+        let selected = selector
+            .select(&scene.drawn_model(model).meshes[0], &scene.models, pose)
+            .map_or(model, |lod| lod.model);
+        let word = scene.drawn_model(selected).ray.mesh_word(0);
+        let mut sections: Vec<(u32, u32)> = late
+            .iter()
+            .filter(|drawn| drawn.object == object)
+            .map(|drawn| (drawn.mesh, drawn.first_index))
+            .collect();
+        sections.sort_unstable();
+        sections.dedup();
+        assert_eq!(
+            (
+                late.iter().filter(|drawn| drawn.object == object).count(),
+                sections.len()
+            ),
+            (count, count),
+            "the late phase draws each of {object}'s sections once"
+        );
+        assert!(
+            sections.iter().all(|&(mesh, _)| mesh == word),
+            "the late phase draws {object} at its selected level"
+        );
+    }
+}
+
 // Plausible defect: the occlusion test projecting a box that reaches the
 // camera's near plane (its corners behind the camera flip sign through the
 // divide), or a near-plane test reversed or dropped, so such a box takes a

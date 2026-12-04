@@ -19,6 +19,9 @@ const CULL_MAX_WORKGROUPS:u32=65535u;
 // without alternatives.
 const NO_SET:u32=4294967295u;
 const NO_CHAIN:u32=4294967295u;
+// A late list entry's level of a candidate drawn at its own mesh, rather
+// than at an alternative of its chain.
+const NO_LEVEL:u32=4294967295u;
 // DrawSet.flags: its material casts the directional shadow; it is opaque,
 // so a cascade draws its paired sections indexed.
 const SET_CASTS_DIRECTIONAL_SHADOW:u32=1u;
@@ -76,10 +79,13 @@ struct ChainLevel {
  bounds_max:vec3<f32>,
  mesh:u32,
 }
-// A mesh's alternatives, detailed to coarse.
+// A mesh's alternatives, detailed to coarse, and the union of their bounds,
+// which the instance cull tests before it walks them.
 struct LodChain {
  levels:array<ChainLevel,MAX_MESH_LODS>,
+ bounds_min:vec3<f32>,
  count:u32,
+ bounds_max:vec3<f32>,
 }
 // What draws with one pipeline and one material: its region of each
 // GPU-built view's cluster list, its material's visibility group and
@@ -132,21 +138,28 @@ struct CullOcclusion {
 // (clamped to the list's capacity by a finalize) and that dispatch's
 // workgroups along x, then the entries. Of a view's candidate count N: the
 // early visible list at [0, N), a candidate and its chosen level's mesh
-// record word each; the late list at [N, 2N), the candidates the early
-// phase found occluded; the late visible list at [2N, 3N), those the late
-// instance cull passed; the late section queue at [3N, 3N + queue
-// capacity), each section the early phase found occluded as its early
-// visible entry's index and the section's. Only a view that culls a late
-// phase holds more than the early visible list.
+// record word each, those whose level has more than one section from the
+// front (visible_count) and those of at most one from the back
+// (single_count); the late list at [N, 2N), the candidates the early phase
+// found occluded, each with its level's index in its chain (NO_LEVEL, its
+// own mesh); the late visible list at [2N, 3N), those the late instance
+// cull passed, as the early visible list holds them; the late section
+// queue at [3N, 3N + queue capacity), each section the early phase found
+// occluded as its early visible entry's position and the section's. Only a
+// view that culls a late phase holds more than the early visible list.
 struct CullLists {
  visible_count:atomic<u32>,
  visible_dispatched:u32,
  visible_side:u32,
+ single_count:atomic<u32>,
+ single_dispatched:u32,
  late_count:atomic<u32>,
  late_dispatched:u32,
  late_side:u32,
  late_visible_count:atomic<u32>,
  late_visible_dispatched:u32,
+ late_single_count:atomic<u32>,
+ late_single_dispatched:u32,
  queue_count:atomic<u32>,
  queue_dispatched:u32,
  late_sections_side:u32,
