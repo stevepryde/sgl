@@ -1008,6 +1008,77 @@ fn the_kept_result_survives_an_unfinished_frame() {
     );
 }
 
+// Defect: without neighborhood variance clamping, removing or moving an
+// occluder beside a still receiver leaves its old coverage and bounce light
+// decaying at 15/16 per frame (a dark ghost trail behind moving characters).
+// Oracle: after settling 16 frames with the red wall beside the plane and
+// then rendering one frame of the open plane alone (identical receiver depth
+// and normal), the plane beside where the wall stood clears its stale
+// coverage and bounce light immediately instead of retaining 15/16 of it.
+#[test]
+fn removing_an_occluder_clears_its_stale_coverage_and_bounce() {
+    let Some(mut pass) = Pass::new() else {
+        return;
+    };
+    let still = crate::test_support::hdr_texture(
+        &pass.device,
+        &pass.queue,
+        SIZE,
+        &vec![[0., 0., 0., 1.]; (SIZE[0] * SIZE[1]) as usize],
+    );
+    let saved_motion = std::mem::replace(&mut pass.motion, still);
+    let wall = red_wall(Wall::Facing([1., 0., 0.]));
+    let plane = PlaneAndWall::plane();
+    let settings = (ScreenSpaceIndirect::High, RADIUS);
+    let mut with_wall = None;
+    for frame in 0..SETTLED_FRAMES {
+        let h = HistoryFrame {
+            frames: frame,
+            ..history(frame > 0, false)
+        };
+        with_wall = Some(pass.frame(&wall, settings, &h, true).0);
+    }
+    let with_wall = with_wall.unwrap();
+    let h = HistoryFrame {
+        frames: SETTLED_FRAMES,
+        ..history(true, false)
+    };
+    let cleared = pass.frame(&plane, settings, &h, true).0;
+    pass.motion = saved_motion;
+
+    let receivers = beside_wall();
+    let mean_before: f64 = receivers
+        .iter()
+        .map(|&([x, y], _)| f64::from(with_wall.at(x, y)[3]))
+        .sum::<f64>()
+        / receivers.len() as f64;
+    let mean_after: f64 = receivers
+        .iter()
+        .map(|&([x, y], _)| f64::from(cleared.at(x, y)[3]))
+        .sum::<f64>()
+        / receivers.len() as f64;
+    let bounce_after: f64 = receivers
+        .iter()
+        .map(|&([x, y], _)| f64::from(cleared.at(x, y)[0]))
+        .sum::<f64>()
+        / receivers.len() as f64;
+    println!(
+        "SSIL occluder removal: coverage before={mean_before:.4}, after={mean_after:.4}, bounce_after={bounce_after:.4}"
+    );
+    assert!(
+        mean_before > 0.10,
+        "expected strong coverage with wall present, got {mean_before}"
+    );
+    assert!(
+        mean_after < 0.03,
+        "stale SSIL coverage ghosted on open plane: before={mean_before:.4}, after={mean_after:.4}"
+    );
+    assert!(
+        bounce_after < 0.01,
+        "stale SSIL bounce light ghosted on open plane: {bounce_after:.4}"
+    );
+}
+
 // Defect: turning the setting off leaves what it made allocated: its own
 // targets, the groups that bind its kept result (which keep that and the
 // last frame's G-buffer inputs alive), the lighting pipelines that read it,
