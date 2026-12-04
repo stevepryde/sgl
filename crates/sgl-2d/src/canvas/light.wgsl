@@ -119,15 +119,20 @@ fn fs_light(in: LightVsOut) -> @location(0) vec4<f32> {
     }
     let factor = mix(1.0, dotf, msk.a);
 
-    // Occluder shadow: 3×3 box tap for a soft, PCF-ish edge.
-    var lit = 0.0;
-    for (var dy = -SHADOW_TAP_RADIUS; dy <= SHADOW_TAP_RADIUS; dy = dy + 1) {
-        for (var dx = -SHADOW_TAP_RADIUS; dx <= SHADOW_TAP_RADIUS; dx = dx + 1) {
-            let p = clamp(pix + vec2<i32>(dx, dy), vec2<i32>(0, 0), bounds);
-            lit = lit + textureLoad(shadow_tex, p, 0).r;
+    // Occluder shadow: 3×3 box tap for a soft, PCF-ish edge. Shadowless
+    // lights (flag 0, uniform per draw) skip the taps: mix(1, x, 0) = 1.
+    // textureLoad needs no derivatives, so the branch is safe.
+    var shadow = 1.0;
+    if (light.params.y > 0.0) {
+        var lit = 0.0;
+        for (var dy = -SHADOW_TAP_RADIUS; dy <= SHADOW_TAP_RADIUS; dy = dy + 1) {
+            for (var dx = -SHADOW_TAP_RADIUS; dx <= SHADOW_TAP_RADIUS; dx = dx + 1) {
+                let p = clamp(pix + vec2<i32>(dx, dy), vec2<i32>(0, 0), bounds);
+                lit = lit + textureLoad(shadow_tex, p, 0).r;
+            }
         }
+        shadow = mix(1.0, lit / f32(SHADOW_TAP_COUNT), light.params.y);
     }
-    let shadow = mix(1.0, lit / f32(SHADOW_TAP_COUNT), light.params.y);
 
     // Intensity: the cookie (the shipped cookies carry the falloff in alpha
     // over a constant color) or, for analytic lights, the radial falloff.

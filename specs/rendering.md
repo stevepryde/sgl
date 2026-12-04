@@ -94,7 +94,11 @@ Their CPU-side contracts are in [client](client.md).
    channel over what the target holds, ignoring the world channel and
    lighting, and `Renderer::blit_scene` letterboxes the target into a
    swapchain frame as `render_lit` does. `read_scene_async` returns that
-   same composed picture, with or without a surface frame.
+   same composed picture, with or without a surface frame. Such a renderer
+   holds the composited target only: the five world-channel and light
+   targets (albedo, normal, light mask, light accumulation, shadow mask) are
+   allocated at the current target size by the first `render_scene` or
+   `render_lit`, and follow `set_target_size` from then on.
 
 ## Acceptance
 

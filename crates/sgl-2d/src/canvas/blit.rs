@@ -89,6 +89,13 @@ pub fn composite_linear(albedo: [f32; 3], modulate: [f32; 3], accum: [f32; 3]) -
 /// Owns the offscreen targets, the sprite + light passes, the composite, and
 /// the letterbox blit.
 ///
+/// The composited target exists from construction. The world channel's MRT
+/// targets (albedo, normal, light mask) and the light targets (accumulation,
+/// shadow mask) are allocated on the first [`render_scene`](Self::render_scene)
+/// or [`render_lit`](Self::render_lit), so a renderer that only draws the
+/// screen channel over a game's own picture
+/// ([`render_screen`](Self::render_screen)) never holds them.
+///
 /// **Per-scene resolution (D-26)**: game scenes render at the fixed logical
 /// resolution and letterbox-blit up (PR-1, parity-locked). The editor scene
 /// calls [`set_target_size`](Self::set_target_size) with the surface size
@@ -113,10 +120,8 @@ pub struct Renderer {
     /// The scene clear color in the albedo target's space (as given in
     /// `Gamma`, converted to linear in `Linear`).
     clear_color: wgpu::Color,
-    /// Base scene target (world channel, full-bright — PR-4).
-    albedo_view: wgpu::TextureView,
-    normal_view: wgpu::TextureView,
-    mask_view: wgpu::TextureView,
+    /// The world channel's MRT targets, from the first world frame.
+    world: Option<WorldTargets>,
     /// Lit scene + UI; what the blit and [`Self::capture_scene`] read.
     composited_texture: wgpu::Texture,
     composited_view: wgpu::TextureView,
@@ -129,61 +134,77 @@ pub struct Renderer {
     blit_bind_group: wgpu::BindGroup,
 }
 
-/// The offscreen scene targets at one pixel size.
-struct SceneTargets {
-    albedo_view: wgpu::TextureView,
-    normal_view: wgpu::TextureView,
-    mask_view: wgpu::TextureView,
-    composited_texture: wgpu::Texture,
-    composited_view: wgpu::TextureView,
+/// The world channel's MRT targets at one pixel size.
+struct WorldTargets {
+    /// Base scene target (world channel, full-bright — PR-4).
+    albedo: wgpu::TextureView,
+    normal: wgpu::TextureView,
+    mask: wgpu::TextureView,
 }
 
-/// Create the four offscreen scene targets at `width × height`; the albedo
-/// target takes the lighting `space`'s format.
-fn scene_targets(
+/// A `width × height` render target, also bindable, with `extra` usages.
+fn scene_target(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    label: &str,
+    format: wgpu::TextureFormat,
+    extra: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | extra,
+        view_formats: &[],
+    })
+}
+
+/// The composited target (lit scene + UI) at `width × height`. Screenshot
+/// readback happens from it (AR-9).
+fn composited_target(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+    scene_target(
+        device,
+        width,
+        height,
+        "composited target (sRGB-encoded)",
+        SCENE_FORMAT,
+        wgpu::TextureUsages::COPY_SRC,
+    )
+}
+
+/// The world channel's MRT targets at `width × height`; the albedo target
+/// takes the lighting `space`'s format.
+fn world_targets(
     device: &wgpu::Device,
     width: u32,
     height: u32,
     space: LightingSpace,
-) -> SceneTargets {
-    let target = |label: &str, format: wgpu::TextureFormat, extra: wgpu::TextureUsages| {
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+) -> WorldTargets {
+    let view = |label: &str, format: wgpu::TextureFormat| {
+        scene_target(
+            device,
+            width,
+            height,
+            label,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | extra,
-            view_formats: &[],
-        })
+            wgpu::TextureUsages::empty(),
+        )
+        .create_view(&wgpu::TextureViewDescriptor::default())
     };
-    let none = wgpu::TextureUsages::empty();
-    let albedo_view = target("scene albedo target", albedo_format(space), none)
-        .create_view(&wgpu::TextureViewDescriptor::default());
-    let normal_view = target("scene normal target", NORMAL_FORMAT, none)
-        .create_view(&wgpu::TextureViewDescriptor::default());
-    let mask_view = target("scene light-mask target", MASK_FORMAT, none)
-        .create_view(&wgpu::TextureViewDescriptor::default());
-    // Screenshot readback happens from the composited target (AR-9).
-    let composited_texture = target(
-        "composited target (sRGB-encoded)",
-        SCENE_FORMAT,
-        wgpu::TextureUsages::COPY_SRC,
-    );
-    let composited_view = composited_texture.create_view(&wgpu::TextureViewDescriptor::default());
-    SceneTargets {
-        albedo_view,
-        normal_view,
-        mask_view,
-        composited_texture,
-        composited_view,
+    WorldTargets {
+        albedo: view("scene albedo target", albedo_format(space)),
+        normal: view("scene normal target", NORMAL_FORMAT),
+        mask: view("scene light-mask target", MASK_FORMAT),
     }
 }
 
@@ -217,8 +238,8 @@ struct CompositePass {
     uniform: wgpu::Buffer,
     /// Layout of `bind_group` (kept for [`CompositePass::rebind`]).
     bgl: wgpu::BindGroupLayout,
-    /// Uniform + albedo + light accumulation.
-    bind_group: wgpu::BindGroup,
+    /// Uniform + albedo + light accumulation, once the world targets exist.
+    bind_group: Option<wgpu::BindGroup>,
 }
 
 /// The composite's group-0 bind group over the given albedo/accum views.
@@ -253,13 +274,8 @@ impl CompositePass {
     /// Build the composite pipeline for `space` (its albedo format is read
     /// with `textureLoad`, so one bind group layout — `Float { filterable }`
     /// covers both `Rgba8Unorm` and the filterable `Rgba16Float` — serves
-    /// both modes) and bind `albedo_view` / `accum_view`.
-    fn new(
-        device: &wgpu::Device,
-        space: LightingSpace,
-        albedo_view: &wgpu::TextureView,
-        accum_view: &wgpu::TextureView,
-    ) -> Self {
+    /// both modes). [`rebind`](Self::rebind) binds its inputs.
+    fn new(device: &wgpu::Device, space: LightingSpace) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("composite shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("composite.wgsl").into()),
@@ -297,7 +313,6 @@ impl CompositePass {
                 tex_entry(2),
             ],
         });
-        let bind_group = composite_bind_group(device, &bgl, &uniform, albedo_view, accum_view);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("composite pipeline layout"),
             bind_group_layouts: &[Some(&bgl)],
@@ -338,19 +353,24 @@ impl CompositePass {
             pipeline,
             uniform,
             bgl,
-            bind_group,
+            bind_group: None,
         }
     }
 
-    /// Rebind freshly (re)created albedo/accum views (target resize).
+    /// Bind freshly (re)created albedo/accum views.
     fn rebind(
         &mut self,
         device: &wgpu::Device,
         albedo_view: &wgpu::TextureView,
         accum_view: &wgpu::TextureView,
     ) {
-        self.bind_group =
-            composite_bind_group(device, &self.bgl, &self.uniform, albedo_view, accum_view);
+        self.bind_group = Some(composite_bind_group(
+            device,
+            &self.bgl,
+            &self.uniform,
+            albedo_view,
+            accum_view,
+        ));
     }
 
     /// Upload the canvas modulate (as given — sRGB in `Gamma`, linear in
@@ -359,8 +379,12 @@ impl CompositePass {
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&modulate));
     }
 
-    /// Encode the composite into `target` (fully overwritten).
+    /// Encode the composite into `target` (fully overwritten); nothing
+    /// before [`rebind`](Self::rebind).
     fn run(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        let Some(bind_group) = &self.bind_group else {
+            return;
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("composite pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -379,15 +403,17 @@ impl CompositePass {
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
 }
 
 /// Pixel-area budget for the offscreen scene targets (16.7 Mpx = 4096²).
-/// The renderer owns six full-size targets (albedo/normal/mask/composited
-/// at 4 B/px — the albedo 8 B/px under `LightingSpace::Linear` — fp16
-/// light accumulation at 8 B/px, R8 shadow mask — ~29–33 B/px total), so
+/// A renderer that draws the world channel owns six full-size targets
+/// (albedo/normal/mask/composited at 4 B/px — the albedo 8 B/px under
+/// `LightingSpace::Linear` — fp16 light accumulation at 8 B/px, R8 shadow
+/// mask — ~29–33 B/px total; one that only draws the screen channel owns
+/// the composited target alone), so
 /// unbounded native-res rendering scales quadratically:
 /// a 5K surface (~14.7 Mpx, ~425 MiB) still fits the budget, an 8K one
 /// (~33 Mpx, ~950 MiB) does not. See [`clamp_target_size`].
@@ -438,8 +464,9 @@ fn ui_layout(requested: (u32, u32), target: (u32, u32), ui_scale: f32) -> (glam:
 }
 
 impl Renderer {
-    /// Build the offscreen targets (`logical_width × logical_height`, under
-    /// the same size policy as [`set_target_size`](Self::set_target_size)),
+    /// Build the composited target (`logical_width × logical_height`, under
+    /// the same size policy as [`set_target_size`](Self::set_target_size);
+    /// the world and light targets follow on the first world frame),
     /// the sprite/light passes, the composite, and the blit pipeline
     /// targeting `ctx`'s swapchain format, lit in the default gamma space
     /// ([`LightingSpace::Gamma`], Godot parity). `clear_color_srgb` is the
@@ -520,14 +547,9 @@ impl Renderer {
         let (logical_width, logical_height) =
             clamp_target_size(logical_width, logical_height, max_texture_dim);
 
-        let targets = scene_targets(device, logical_width, logical_height, lighting_space);
-        let SceneTargets {
-            albedo_view,
-            normal_view,
-            mask_view,
-            composited_texture,
-            composited_view,
-        } = targets;
+        let composited_texture = composited_target(device, logical_width, logical_height);
+        let composited_view =
+            composited_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let sprites = SpritePass::new(
             device,
@@ -536,16 +558,8 @@ impl Renderer {
             SCENE_FORMAT,
             lighting_space,
         );
-        let lights = LightPass::new(
-            device,
-            &gpu.queue,
-            &normal_view,
-            &mask_view,
-            logical_width,
-            logical_height,
-        );
-        let composite =
-            CompositePass::new(device, lighting_space, &albedo_view, lights.accum_view());
+        let lights = LightPass::new(device, &gpu.queue);
+        let composite = CompositePass::new(device, lighting_space);
 
         // --- Letterbox blit.
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -655,9 +669,7 @@ impl Renderer {
                 b: channel(clear_color_srgb[2]),
                 a: 1.0,
             },
-            albedo_view,
-            normal_view,
-            mask_view,
+            world: None,
             composited_texture,
             composited_view,
             sprites,
@@ -695,7 +707,7 @@ impl Renderer {
     /// Resize the offscreen scene targets to a caller-selected resolution.
     /// No-op when the size is unchanged. Uploaded sprite
     /// pages, light cookies, and every pipeline survive — only the render
-    /// targets and their bind groups are rebuilt.
+    /// targets the renderer holds and their bind groups are rebuilt.
     ///
     /// Requested dimensions pass through the target-size policy (device
     /// max-texture clamp + proportional scale-down above the pixel-area
@@ -709,23 +721,16 @@ impl Renderer {
             return;
         }
         let device = &gpu.device;
-        let targets = scene_targets(device, width, height, self.lighting_space);
-        self.lights.resize(
-            device,
-            &targets.normal_view,
-            &targets.mask_view,
-            width,
-            height,
-        );
-        self.composite
-            .rebind(device, &targets.albedo_view, self.lights.accum_view());
+        let composited_texture = composited_target(device, width, height);
+        let composited_view =
+            composited_texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("blit bind group"),
             layout: &self.blit_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&targets.composited_view),
+                    resource: wgpu::BindingResource::TextureView(&composited_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -733,13 +738,27 @@ impl Renderer {
                 },
             ],
         });
-        self.albedo_view = targets.albedo_view;
-        self.normal_view = targets.normal_view;
-        self.mask_view = targets.mask_view;
-        self.composited_texture = targets.composited_texture;
-        self.composited_view = targets.composited_view;
+        self.composited_texture = composited_texture;
+        self.composited_view = composited_view;
         self.logical_width = width;
         self.logical_height = height;
+        if self.world.is_some() {
+            self.attach_world_targets(device);
+        }
+    }
+
+    /// Allocate the world channel's MRT targets and the light targets at the
+    /// target size, replacing any earlier ones, and bind them to the light
+    /// pass and the composite.
+    fn attach_world_targets(&mut self, device: &wgpu::Device) {
+        let (width, height) = (self.logical_width, self.logical_height);
+        let world = world_targets(device, width, height, self.lighting_space);
+        self.lights
+            .set_targets(device, &world.normal, &world.mask, width, height);
+        if let Some(accum_view) = self.lights.accum_view() {
+            self.composite.rebind(device, &world.albedo, accum_view);
+        }
+        self.world = Some(world);
     }
 
     /// Set the physical-pixels-per-UI-point factor for the screen channel
@@ -988,6 +1007,9 @@ impl Renderer {
         lighting: &LightFrame,
     ) {
         list.sort();
+        if self.world.is_none() {
+            self.attach_world_targets(&gpu.device);
+        }
 
         let world_vp = camera.view_proj();
         let (screen_vp, ui_scale) = self.screen_view_proj();
@@ -1019,7 +1041,7 @@ impl Renderer {
             .set_modulate(&gpu.queue, lighting.canvas_modulate);
 
         // --- Scene pass (world channel, MRT): albedo + normal + mask.
-        {
+        if let Some(world) = &self.world {
             fn attachment(
                 view: &wgpu::TextureView,
                 clear: wgpu::Color,
@@ -1037,10 +1059,10 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene pass (MRT)"),
                 color_attachments: &[
-                    Some(attachment(&self.albedo_view, self.clear_color)),
+                    Some(attachment(&world.albedo, self.clear_color)),
                     // Flat +Z normal encoding under everything.
                     Some(attachment(
-                        &self.normal_view,
+                        &world.normal,
                         wgpu::Color {
                             r: 0.5,
                             g: 0.5,
@@ -1049,7 +1071,7 @@ impl Renderer {
                         },
                     )),
                     // The background receives no light and has no normal map.
-                    Some(attachment(&self.mask_view, wgpu::Color::TRANSPARENT)),
+                    Some(attachment(&world.mask, wgpu::Color::TRANSPARENT)),
                 ],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -1735,7 +1757,8 @@ mod gpu_tests {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let composite = CompositePass::new(&device, space, &albedo, &accum);
+        let mut composite = CompositePass::new(&device, space);
+        composite.rebind(&device, &albedo, &accum);
         composite.set_modulate(&queue, modulate);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         composite.run(
@@ -1882,6 +1905,62 @@ mod gpu_tests {
         );
         renderer.render_screen(gpu, &mut list);
         renderer
+    }
+
+    /// #996 (rendering.md 8): a renderer that only draws the screen channel
+    /// holds no world or light target. wgpu's own live-texture count does
+    /// not move across `render_screen` frames; the first world frame adds
+    /// the five world and light targets, and later ones add none.
+    #[test]
+    fn screen_only_renderer_allocates_no_world_or_light_targets() {
+        let Some(gpu) = gpu() else { return };
+        let textures = || gpu.device.get_internal_counters().hal.textures.read();
+        let mut renderer = compose(&gpu, (64, 32), Rect::new(8.0, 4.0, 20.0, 12.0));
+        let screen_only = textures();
+        let mut hud = DrawList::new();
+        for _ in 0..3 {
+            renderer.render_screen(&gpu, &mut hud);
+        }
+        assert_eq!(textures(), screen_only, "render_screen allocated a texture");
+        let camera = Camera::new(64, 32);
+        renderer.render_scene(&gpu, &mut DrawList::new(), &camera, &LightFrame::default());
+        let lit = textures();
+        assert_eq!(lit - screen_only, 5, "the first world frame's targets");
+        renderer.render_scene(&gpu, &mut DrawList::new(), &camera, &LightFrame::default());
+        assert_eq!(textures(), lit, "a later world frame allocated");
+    }
+
+    /// #996: world and light targets allocated after `set_target_size`
+    /// take the current size, and resize with it once they exist: each
+    /// frame shows the world fill (white) over the left `w / 2` columns
+    /// and the red clear elsewhere, at the size last set.
+    #[test]
+    fn world_targets_take_the_current_target_size() {
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = Renderer::headless(&gpu, 16, 16, [1.0, 0.0, 0.0], LightingSpace::Gamma);
+        let mut assets: Assets<Texture> = Assets::new();
+        let white = renderer.white_texture(&gpu, &mut assets);
+        renderer.render_screen(&gpu, &mut DrawList::new());
+        for (w, h) in [(24, 10), (8, 12)] {
+            renderer.set_target_size(&gpu, w, h);
+            let mut list = DrawList::new();
+            Overlay::new(white).fill_rect(
+                &mut list.world,
+                Rect::new(0.0, 0.0, (w / 2) as f32, h as f32),
+            );
+            renderer.render_scene(&gpu, &mut list, &Camera::new(w, h), &LightFrame::default());
+            let pixels = renderer.read_scene(&gpu).unwrap();
+            assert_eq!(pixels.len(), (w * h * 4) as usize);
+            for (i, px) in pixels.chunks_exact(4).enumerate() {
+                let x = i as u32 % w;
+                let expected = if x < w / 2 {
+                    [255, 255, 255, 255]
+                } else {
+                    [255, 0, 0, 255]
+                };
+                assert_eq!(px, expected, "{w}x{h} pixel {x},{}", i as u32 / w);
+            }
+        }
     }
 
     /// #926: `render_screen` draws the screen channel over the picture the

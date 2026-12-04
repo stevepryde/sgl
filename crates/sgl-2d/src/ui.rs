@@ -294,21 +294,31 @@ impl Ui {
     /// queue). Call [`UiFrame::end`] when done, then `text.end_frame(..)`.
     /// A release and press in one frame with the button held count as
     /// release then press: the release ends any drag or held widget first.
+    /// A frame with the button up and no release ends a scrollbar-thumb or
+    /// numeric drag too (the release was missed), so a stale drag cannot
+    /// keep the pointer.
     pub fn begin<'a>(
         &'a mut self,
         text: &'a mut TextRenderer,
         list: &'a mut DrawList,
         input: UiInput,
     ) -> UiFrame<'a> {
-        self.clock = (self.clock + input.dt) % CARET_BLINK;
+        // A non-finite or negative frame time would poison or reverse the
+        // blink clock; such a frame leaves it where it was.
+        if input.dt.is_finite() && input.dt > 0.0 {
+            self.clock = (self.clock + input.dt) % CARET_BLINK;
+        }
         // A release and press in one frame with the button held count as
         // release then press: the release ends any capture first, so the
         // press re-arms only what it hits.
-        if input.mouse_pressed && input.mouse_released && input.mouse_down {
+        let release_then_press = input.mouse_pressed && input.mouse_released && input.mouse_down;
+        if release_then_press {
             self.active = None;
+            self.splitter_drag = None;
+        }
+        if release_then_press || !(input.mouse_down || input.mouse_released) {
             self.thumb_drag = None;
             self.number_drag = None;
-            self.splitter_drag = None;
         }
         self.pointer_consumed = self.splitter_drag.is_some();
         self.keyboard_captured =
@@ -439,10 +449,14 @@ impl UiFrame<'_> {
     /// Pointer blockers follow ownership: panel content bypasses panel
     /// regions, while only the open modal/popover's contents bypass its gate.
     /// A modal's contents take the pointer only once it was shown last
-    /// frame, so the press that opens it cannot also resolve it.
+    /// frame, so the press that opens it cannot also resolve it. While a
+    /// splitter, scrollbar thumb or numeric scrub owns the pointer, nothing
+    /// else hovers or takes a press.
     fn hit(&self, rect: &Rect) -> bool {
         let p = self.input.mouse_pos;
         self.ui.splitter_drag.is_none()
+            && self.ui.thumb_drag.is_none()
+            && self.ui.number_drag.is_none()
             && contains(rect, p)
             && self.clip.is_none_or(|c| contains(&c, p))
             && if self.modal_scope.is_some() {
@@ -642,8 +656,88 @@ impl UiFrame<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::test_ui::{BTN, fixture, press_at};
+    use crate::ui::test_ui::{BTN, ROW, fixture, hover_at, press_at, release_at};
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    /// #996: while a scrollbar thumb or a numeric scrub holds the pointer,
+    /// through its release frame, a widget the pointer crosses neither
+    /// hovers nor fires. A frame with the button up ends the drag even when
+    /// its release was missed. The button is submitted before the dragged
+    /// widgets, so only the drag state carried into the frame gates it.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn pointer_drags_suppress_hover_on_other_widgets() {
+        let area = Rect::new(200.0, 100.0, 200.0, 100.0);
+        // Thumb of 400 px content in a 100 px view: x 392..400, y 100..125.
+        for (drag, press) in [
+            ("thumb", Vec2::new(396.0, 110.0)),
+            ("number", Vec2::new(100.0, 116.0)),
+        ] {
+            for missed_release in [false, true] {
+                let (mut ui, mut text, _assets) = fixture();
+                let (mut offset, mut value) = (0.0, 5.0);
+                let mut frame = |ui: &mut Ui, input: UiInput| {
+                    let mut list = DrawList::new();
+                    let mut f = ui.begin(&mut text, &mut list, input);
+                    let hovered = f.hovered(&BTN);
+                    let fired = f.button("other", BTN, "Other", 16.0);
+                    f.scroll_area_begin("scroll", area, 400.0, &mut offset);
+                    f.scroll_area_end(&mut offset);
+                    f.number_field("number", ROW, &mut value, NumberField::default(), 16.0);
+                    f.end();
+                    (hovered, fired)
+                };
+                frame(&mut ui, press_at(press.x, press.y));
+                assert!(
+                    ui.thumb_drag.is_some() || ui.number_drag.is_some(),
+                    "{drag}: the press started a drag"
+                );
+                let held = frame(&mut ui, hover_at(50.0, 30.0, true));
+                assert_eq!(held, (false, false), "{drag}: held");
+                if !missed_release {
+                    let released = frame(&mut ui, release_at(50.0, 30.0));
+                    assert_eq!(released, (false, false), "{drag}: release");
+                }
+                let after = frame(&mut ui, hover_at(50.0, 30.0, false));
+                assert_eq!(
+                    after,
+                    (true, false),
+                    "{drag}: after, missed {missed_release}"
+                );
+            }
+        }
+    }
+
+    /// #996: a non-finite or negative frame time leaves the caret blink
+    /// clock where it was: the caret (on for the first half of each
+    /// `CARET_BLINK` second) keeps blinking with later finite frames.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn invalid_frame_time_keeps_the_caret_blinking() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.25] {
+            let (mut ui, mut text, _assets) = fixture();
+            let caret = ui.theme().caret;
+            let mut draft = String::from("abc");
+            let mut caret_shown = |ui: &mut Ui, dt: f32| {
+                let mut list = DrawList::new();
+                let input = UiInput {
+                    dt,
+                    ..UiInput::default()
+                };
+                let mut f = ui.begin(&mut text, &mut list, input);
+                f.focus("edit");
+                f.line_edit("edit", ROW, &mut draft, 32, 16.0);
+                f.end();
+                list.screen
+                    .iter()
+                    .any(|q| q.color == caret && q.scale.x == 2.0)
+            };
+            let shown: Vec<bool> = [0.0, bad, 0.1, 0.5, 0.5]
+                .into_iter()
+                .map(|dt| caret_shown(&mut ui, dt))
+                .collect();
+            // Clock: 0, unchanged, 0.1, 0.6 (off), 1.1 mod 1 = 0.1 (on).
+            assert_eq!(shown, [true, true, true, false, true], "dt {bad}");
+        }
+    }
 
     /// #255: a press exactly on a rect's far edge misses; one pixel inside
     /// hits.

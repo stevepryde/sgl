@@ -133,6 +133,10 @@ impl UiFrame<'_> {
         let id = widget_id(name);
         let view_h = rect.size().y;
         let max_off = (content_h - view_h).max(0.0);
+        // `clamp` passes NaN through: a non-finite offset restarts at the top.
+        if !offset.is_finite() {
+            *offset = 0.0;
+        }
         *offset = offset.clamp(0.0, max_off);
         let wheel = max_off > 0.0 && self.hit(&rect);
 
@@ -205,7 +209,7 @@ impl UiFrame<'_> {
             self.set_clip(None);
             return;
         };
-        if scope.wheel && !self.wheel_consumed {
+        if scope.wheel && !self.wheel_consumed && self.input.scroll.y.is_finite() {
             self.wheel_consumed = true;
             *offset = (*offset - self.input.scroll.y * SCROLL_LINE_PX).clamp(0.0, scope.max_off);
         }
@@ -217,7 +221,7 @@ impl UiFrame<'_> {
 mod tests {
     use super::*;
     use crate::canvas::draw::DrawList;
-    use crate::ui::test_ui::{fixture, hover_at, press_at};
+    use crate::ui::test_ui::{fixture, hover_at, press_at, release_at};
     use crate::ui::{UiInput, UiKey};
     use sgl_core::math::Vec2;
     use wasm_bindgen_test::wasm_bindgen_test;
@@ -448,6 +452,45 @@ mod tests {
         assert!(found, "tooltip backdrop {backdrop:?} missing in {rects:?}");
     }
 
+    /// #996: a non-finite offset restarts at the top (the thumb drawn at
+    /// the track's top) instead of surviving the clamp, and a non-finite
+    /// wheel leaves the offset alone.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn non_finite_scroll_offset_and_wheel_keep_a_valid_offset() {
+        let area = Rect::new(100.0, 100.0, 200.0, 100.0);
+        // 400 px content: max offset 300, a 25 px thumb.
+        let top_thumb = (Vec2::new(296.0, 112.5), Vec2::new(8.0, 25.0));
+        for start in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let (mut ui, mut text, _assets) = fixture();
+            let mut offset = start;
+            let mut list = DrawList::new();
+            let mut f = ui.begin(&mut text, &mut list, hover_at(0.0, 0.0, false));
+            f.scroll_area_begin("s", area, 400.0, &mut offset);
+            f.scroll_area_end(&mut offset);
+            f.end();
+            assert_eq!(offset, 0.0, "start {start}");
+            assert!(
+                list.screen.iter().any(|q| (q.pos, q.scale) == top_thumb),
+                "start {start}: thumb not at the top"
+            );
+        }
+        for wheel in [f32::NAN, f32::INFINITY] {
+            let (mut ui, mut text, _assets) = fixture();
+            let mut offset = 150.0;
+            let mut list = DrawList::new();
+            let input = UiInput {
+                mouse_pos: Vec2::new(150.0, 150.0),
+                scroll: Vec2::new(0.0, wheel),
+                ..UiInput::default()
+            };
+            let mut f = ui.begin(&mut text, &mut list, input);
+            f.scroll_area_begin("s", area, 400.0, &mut offset);
+            f.scroll_area_end(&mut offset);
+            f.end();
+            assert_eq!(offset, 150.0, "wheel {wheel}");
+        }
+    }
+
     /// #322: a scroll area inside a clipped panel (and one nested inside it)
     /// clips to the intersection, ignores presses outside it, and restores
     /// each enclosing clip at its end.
@@ -660,7 +703,9 @@ mod tests {
         assert_eq!(fired, [false, false], "the row under the thumb never fires");
         assert!(offset > 0.0, "the thumb drag scrolls: {offset}");
 
-        // Left of the track the same row still fires.
+        // After the release, left of the track the same row still fires.
+        ui.begin(&mut text, &mut list, release_at(196.0, 40.0))
+            .end();
         let mut f = ui.begin(&mut text, &mut list, press_at(180.0, 10.0));
         f.scroll_area_begin("list", area, 400.0, &mut offset);
         let fired = f.button("row", row, "Row", 16.0);

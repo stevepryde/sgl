@@ -45,28 +45,30 @@ impl UiFrame<'_> {
         }
         let available = (bounds.size().x - 4.0).max(0.0);
         let text_width = (available - pad * 2.0).max(1.0);
+        // Greedy wrap: a word moves to a new line when it does not fit after
+        // the current one, and a word wider than a line breaks between
+        // characters. Candidates are measured in place on `line`.
         let mut lines = Vec::new();
         for paragraph in text.split('\n') {
             let mut line = String::new();
             for word in paragraph.split_whitespace() {
-                let candidate = if line.is_empty() {
-                    word.to_owned()
-                } else {
-                    format!("{line} {word}")
-                };
-                if !line.is_empty() && self.text.measure(&candidate, px).x > text_width {
-                    lines.push(std::mem::take(&mut line));
-                }
                 if !line.is_empty() {
+                    let kept = line.len();
                     line.push(' ');
-                }
-                for ch in word.chars() {
-                    let mut candidate = line.clone();
-                    candidate.push(ch);
-                    if !line.is_empty() && self.text.measure(&candidate, px).x > text_width {
+                    line.push_str(word);
+                    let wide = self.text.measure(&line, px).x > text_width;
+                    line.truncate(kept + usize::from(!wide));
+                    if wide {
                         lines.push(std::mem::take(&mut line));
                     }
+                }
+                for ch in word.chars() {
+                    let kept = line.len();
                     line.push(ch);
+                    if kept > 0 && self.text.measure(&line, px).x > text_width {
+                        line.truncate(kept);
+                        lines.push(std::mem::replace(&mut line, ch.to_string()));
+                    }
                 }
             }
             lines.push(line);
@@ -1149,6 +1151,48 @@ mod tests {
             f.end();
         }
         assert_eq!(fired, [false, true]);
+    }
+
+    /// Tooltip wrapping is greedy over measured text: words that fit share
+    /// a line, a word that does not fit after another starts the next one,
+    /// a word wider than a line breaks between characters, and `\n` always
+    /// breaks. Line counts are read from the backdrop's height
+    /// (`lines × line height + 6`); widths are chosen from measured strings.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn tooltip_wraps_words_then_characters() {
+        let (mut ui, mut text, _assets) = fixture();
+        let px = 16.0;
+        let anchor = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let one_char = text.measure("i", px).x;
+        let two_chars = text.measure("ii", px).x;
+        let word = text.measure("ab", px).x;
+        let phrase = text.measure("ab cd", px).x;
+        assert!(one_char < two_chars && word < phrase);
+        // Bounds hold `text_width` of text: 4 px margin and 6 px padding a side.
+        for (label, width, expected) in [
+            ("ab cd", phrase + 1.0, 1),
+            ("ab cd", f32::midpoint(word, phrase), 2),
+            ("ab\ncd", phrase + 1.0, 2),
+            ("iiii", f32::midpoint(one_char, two_chars), 4),
+        ] {
+            let bounds = Rect::new(0.0, 0.0, width + 16.0, 1000.0);
+            let mut list = DrawList::new();
+            let mut f = ui.begin(&mut text, &mut list, hover_at(5.0, 5.0, false));
+            f.tooltip(anchor, bounds, label, px);
+            let line_h = f.text.line_height(px);
+            f.end();
+            let popup = ui.theme().popup;
+            let backdrop = list
+                .screen
+                .iter()
+                .find(|q| q.color == popup)
+                .expect("tooltip backdrop");
+            let lines = (backdrop.scale.y - 6.0) / line_h;
+            assert!(
+                (lines - expected as f32).abs() < 1e-3,
+                "{label:?} in {width}: {lines} lines"
+            );
+        }
     }
 
     /// Tooltips draw only while their anchor is hovered, land in the

@@ -365,21 +365,18 @@ struct LightDraw {
     shadow: Option<std::ops::Range<u32>>,
 }
 
-/// Owns the light-accumulation target, the shared shadow-mask target, the
-/// per-light additive pipeline and the shadow-extrusion pipeline.
+/// Owns the per-light additive pipeline, the shadow-extrusion pipeline,
+/// the uploaded cookies and, once [`LightPass::set_targets`] attaches them,
+/// the light-accumulation and shared shadow-mask targets.
 pub struct LightPass {
-    /// The accumulation texture (`COPY_SRC` so it can be read back).
-    accum_texture: wgpu::Texture,
-    accum_view: wgpu::TextureView,
-    shadow_mask_view: wgpu::TextureView,
+    /// The size-dependent targets; `None` until [`LightPass::set_targets`].
+    targets: Option<LightTargets>,
 
     light_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
-    /// Layout of `frame_bind_group` (kept for [`LightPass::resize`]).
+    /// Layout of the targets' frame bind group.
     frame_bgl: wgpu::BindGroupLayout,
-    /// Uniform + normal/mask/shadow-mask textures (light pass, group 0).
-    frame_bind_group: wgpu::BindGroup,
     /// Uniform only (shadow-mask pass — it renders *into* the shadow mask,
     /// so that texture cannot be bound there).
     shadow_bind_group: wgpu::BindGroup,
@@ -400,6 +397,17 @@ pub struct LightPass {
 }
 
 const INITIAL_SHADOW_VERTS: u64 = 1024;
+
+/// The light pass's targets at one pixel size, and the group-0 bind group
+/// over them and the scene pass's MRT outputs.
+struct LightTargets {
+    /// The accumulation texture (`COPY_SRC` so it can be read back).
+    accum_texture: wgpu::Texture,
+    accum_view: wgpu::TextureView,
+    shadow_mask_view: wgpu::TextureView,
+    /// Uniform + normal/mask/shadow-mask textures (light pass, group 0).
+    frame_bind_group: wgpu::BindGroup,
+}
 
 /// Create the light pass's accumulation texture and shadow-mask view at the
 /// given pixel size.
@@ -499,23 +507,12 @@ fn frame_bind_group(
 }
 
 impl LightPass {
-    /// Build the light pipelines and targets. `normal_view`/`mask_view` are
-    /// the scene pass's MRT outputs at the same target size (game scenes
-    /// keep the fixed logical resolution, PR-1; the editor resizes all
-    /// offscreen targets together through [`LightPass::resize`]). `queue`
-    /// seeds the analytic lights' shared 1×1 white dummy cookie.
-    pub fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        normal_view: &wgpu::TextureView,
-        mask_view: &wgpu::TextureView,
-        logical_width: u32,
-        logical_height: u32,
-    ) -> Self {
-        let (accum_texture, shadow_mask_view) =
-            light_targets(device, logical_width, logical_height);
-        let accum_view = accum_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
+    /// Build the light pipelines, without targets: cookies upload and
+    /// [`prepare`](Self::prepare) plans from here, and
+    /// [`set_targets`](Self::set_targets) attaches the targets
+    /// [`run`](Self::run) draws into. `queue` seeds the analytic lights'
+    /// shared 1×1 white dummy cookie.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("light shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("light.wgsl").into()),
@@ -554,14 +551,6 @@ impl LightPass {
             label: Some("light frame bgl"),
             entries: &[uniform_entry, tex_entry(1), tex_entry(2), tex_entry(3)],
         });
-        let frame_bind_group = frame_bind_group(
-            device,
-            &frame_bgl,
-            &uniform,
-            normal_view,
-            mask_view,
-            &shadow_mask_view,
-        );
 
         // Group 0 (shadow pass): the uniform alone — the shadow mask is this
         // pass's render target and must not be bound.
@@ -723,14 +712,11 @@ impl LightPass {
         });
 
         Self {
-            accum_texture,
-            accum_view,
-            shadow_mask_view,
+            targets: None,
             light_pipeline,
             shadow_pipeline,
             uniform,
             frame_bgl,
-            frame_bind_group,
             shadow_bind_group,
             cookie_bgl,
             cookie_sampler,
@@ -743,12 +729,11 @@ impl LightPass {
         }
     }
 
-    /// Recreate the size-dependent targets (accumulation + shadow mask) at
-    /// a new pixel size and rebind them against the caller's freshly
-    /// resized MRT views. Pipelines, cookies, and buffers survive — only
-    /// the editor's native-res scene path resizes; game scenes stay at the
-    /// fixed logical size (PR-1).
-    pub fn resize(
+    /// Create the size-dependent targets (accumulation + shadow mask) at
+    /// `width × height`, replacing any earlier ones, and bind them with the
+    /// caller's scene-pass MRT views (`normal_view`/`mask_view`, the same
+    /// size). Pipelines, cookies, and buffers survive.
+    pub fn set_targets(
         &mut self,
         device: &wgpu::Device,
         normal_view: &wgpu::TextureView,
@@ -757,7 +742,7 @@ impl LightPass {
         height: u32,
     ) {
         let (accum_texture, shadow_mask_view) = light_targets(device, width, height);
-        self.frame_bind_group = frame_bind_group(
+        let frame_bind_group = frame_bind_group(
             device,
             &self.frame_bgl,
             &self.uniform,
@@ -765,20 +750,24 @@ impl LightPass {
             mask_view,
             &shadow_mask_view,
         );
-        self.accum_view = accum_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.accum_texture = accum_texture;
-        self.shadow_mask_view = shadow_mask_view;
+        self.targets = Some(LightTargets {
+            accum_view: accum_texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            accum_texture,
+            shadow_mask_view,
+            frame_bind_group,
+        });
     }
 
-    /// The light-accumulation target view (the composite pass samples it).
-    pub fn accum_view(&self) -> &wgpu::TextureView {
-        &self.accum_view
+    /// The light-accumulation target view (the composite pass samples it),
+    /// once [`set_targets`](Self::set_targets) has attached it.
+    pub fn accum_view(&self) -> Option<&wgpu::TextureView> {
+        self.targets.as_ref().map(|targets| &targets.accum_view)
     }
 
     /// The light-accumulation texture (`COPY_SRC`, [`ACCUM_FORMAT`]) for
-    /// readback.
-    pub fn accum_texture(&self) -> &wgpu::Texture {
-        &self.accum_texture
+    /// readback, once [`set_targets`](Self::set_targets) has attached it.
+    pub fn accum_texture(&self) -> Option<&wgpu::Texture> {
+        self.targets.as_ref().map(|targets| &targets.accum_texture)
     }
 
     /// Upload a cookie texture under its asset `handle` (standalone —
@@ -999,22 +988,26 @@ impl LightPass {
         })
     }
 
-    /// Encode the light passes planned by [`prepare`](Self::prepare):
-    /// clear the accumulation target and add every unshadowed light, then per
-    /// shadowed light re-render the shared shadow mask and add the light.
     /// Shadow vertex-buffer capacity in vertices; grows only past it.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn shadow_capacity(&self) -> u64 {
         self.shadow_capacity
     }
 
+    /// Encode the light passes planned by [`prepare`](Self::prepare):
+    /// clear the accumulation target and add every unshadowed light, then per
+    /// shadowed light re-render the shared shadow mask and add the light.
+    /// Encodes nothing before [`set_targets`](Self::set_targets).
     pub fn run(&self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(targets) = &self.targets else {
+            return;
+        };
         // --- Clear + all unshadowed lights in one pass.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("light accumulation pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.accum_view,
+                    view: &targets.accum_view,
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
@@ -1028,7 +1021,7 @@ impl LightPass {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.light_pipeline);
-            pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            pass.set_bind_group(0, &targets.frame_bind_group, &[]);
             for draw in self.plan.iter().filter(|d| d.shadow.is_none()) {
                 pass.set_bind_group(1, self.cookie_bind_group_for(draw), &[]);
                 pass.draw(0..6, draw.index..draw.index + 1);
@@ -1042,7 +1035,7 @@ impl LightPass {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("shadow mask pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.shadow_mask_view,
+                        view: &targets.shadow_mask_view,
                         resolve_target: None,
                         depth_slice: None,
                         ops: wgpu::Operations {
@@ -1064,7 +1057,7 @@ impl LightPass {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("shadowed light pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.accum_view,
+                        view: &targets.accum_view,
                         resolve_target: None,
                         depth_slice: None,
                         ops: wgpu::Operations {
@@ -1078,7 +1071,7 @@ impl LightPass {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&self.light_pipeline);
-                pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                pass.set_bind_group(0, &targets.frame_bind_group, &[]);
                 pass.set_bind_group(1, self.cookie_bind_group_for(draw), &[]);
                 pass.draw(0..6, draw.index..draw.index + 1);
             }
@@ -1286,7 +1279,8 @@ mod gpu_tests {
         // Flat +Z normal, weight 0; full layer-1 coverage.
         let normal = filled("test normal target", NORMAL_FORMAT, [128, 128, 255, 0]);
         let mask = filled("test mask target", MASK_FORMAT, [255, 0, 0, 0]);
-        let pass = LightPass::new(&device, &queue, &normal, &mask, SIZE, SIZE);
+        let mut pass = LightPass::new(&device, &queue);
+        pass.set_targets(&device, &normal, &mask, SIZE, SIZE);
         Rig {
             device,
             queue,
@@ -1315,7 +1309,7 @@ mod gpu_tests {
             let bytes = read_texture(
                 &self.device,
                 &self.queue,
-                self.pass.accum_texture(),
+                self.pass.accum_texture().expect("targets set"),
                 SIZE,
                 SIZE,
                 8,

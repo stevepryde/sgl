@@ -155,17 +155,27 @@ impl UiFrame<'_> {
         let style = TextStyle::new(px, self.ui.theme.text).with_outline(self.ui.theme.text_outline);
         let display = masked_display(masked, buf);
         let display = display.as_deref().unwrap_or(buf);
-        // Draw selection and caret using character indices, never byte offsets.
-        let caret_index = self.ui.edit.caret.min(buf.chars().count());
-        let anchor = self.ui.edit.anchor.min(buf.chars().count());
-        let prefix_width = |index: usize| {
-            self.text
-                .measure(&display.chars().take(index).collect::<String>(), px)
-                .x
+        // Selection and caret use character indices, never byte offsets,
+        // and only the focused field (which owns `edit`) measures them.
+        let count = buf.chars().count();
+        let caret_index = self.ui.edit.caret.min(count);
+        let anchor = self.ui.edit.anchor.min(count);
+        let (caret_x, left, right) = if focused {
+            let prefix_width = |index: usize| {
+                let end = display
+                    .char_indices()
+                    .nth(index)
+                    .map_or(display.len(), |(at, _)| at);
+                self.text.measure(&display[..end], px).x
+            };
+            (
+                prefix_width(caret_index),
+                prefix_width(anchor.min(caret_index)),
+                prefix_width(anchor.max(caret_index)),
+            )
+        } else {
+            (0.0, 0.0, 0.0)
         };
-        let caret_x = prefix_width(caret_index);
-        let left = prefix_width(anchor.min(caret_index));
-        let right = prefix_width(anchor.max(caret_index));
         if focused {
             self.ui.edit.scroll = self.ui.edit.scroll.min(caret_x);
             self.ui.edit.scroll = self

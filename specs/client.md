@@ -76,7 +76,8 @@ Aseprite loader. The GPU pipeline itself is in [rendering](rendering.md).
    `UiInput` (logical-pixel mouse, edges, chars, editing/navigation keys,
    app-supplied clipboard paste, scroll, `dt`); the
    only retained state is interaction (active widget, focus, selection/caret,
-   horizontal edit scroll, numeric draft, popups, blink). Tab/Shift-Tab wrap
+   horizontal edit scroll, numeric draft, popups, blink); a frame whose `dt`
+   is non-finite or not positive leaves the blink clock. Tab/Shift-Tab wrap
    through visible widgets in the preceding frame's submission order; fully
    clipped and removed controls cannot receive keyboard input. Open dropdowns
    and modals restrict keyboard interaction to their contents; an open
@@ -113,7 +114,8 @@ Aseprite loader. The GPU pipeline itself is in [rendering](rendering.md).
    a popover option above them. Line edits respect `max_len` and keep the
    buffer valid UTF-8; `password_edit_clear` zeroizes the cleared text in
    place and keeps the buffer's allocation. Scroll areas clip their content
-   and clamp their offset. A checkbox and a
+   and clamp their offset; a non-finite offset restarts at the top and a
+   non-finite wheel is ignored. A checkbox and a
    collapsing header flip their caller-owned flag on press-down over the whole
    rect. A numeric field's `-`/`+` ends add its step; a horizontal drag on the
    middle past a small threshold scrubs the value by its speed per pixel from
@@ -122,7 +124,10 @@ Aseprite loader. The GPU pipeline itself is in [rendering](rendering.md).
    typing. Opening drafts use scientific notation when fixed-point text exceeds
    the 24-character editing limit. The typed text is re-parsed whenever it changes — a parse that succeeds
    stores the number and one that fails leaves the value. Every stored value
-   is clamped into the field's range. Widgets emit only to the screen channel.
+   is clamped into the field's range. A scrollbar-thumb drag or a numeric
+   scrub blocks other pointer controls (no hover, no press) until its
+   release, or the first frame with the button up when the release was
+   missed. Widgets emit only to the screen channel.
    A splitter captures pointer travel along its configured axis, changes a
    caller-owned extent within supplied bounds, and returns resize cursor intent.
    When `max` falls below `min` (a viewport too small for both panes), `max`

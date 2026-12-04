@@ -85,9 +85,6 @@ impl UiFrame<'_> {
                 fg,
             );
         }
-        if self.ui.focus == Some(widget_id(name)) {
-            self.border(rect, 1.0, self.ui.theme.accent);
-        }
         fired && !options.disabled
     }
 
@@ -377,6 +374,27 @@ mod tests {
             "offscreen focus cannot show a tooltip"
         );
         f.end();
+    }
+
+    /// #996: a focused icon button shows one focus ring (four accent
+    /// strips), and none while it cannot take focus (here fully clipped).
+    #[wasm_bindgen_test(unsupported = test)]
+    fn focused_icon_button_draws_one_focus_ring_only_when_eligible() {
+        let (mut ui, mut text, _assets) = fixture();
+        let accent = ui.theme().accent;
+        let rect = Rect::new(10.0, 10.0, 24.0, 24.0);
+        for (clip, rings) in [(None, 1), (Some(Rect::new(500.0, 500.0, 10.0, 10.0)), 0)] {
+            let mut list = DrawList::new();
+            let mut f = ui.begin(&mut text, &mut list, UiInput::default());
+            f.focus("icon");
+            f.set_clip(clip);
+            f.icon_button("icon", rect, "X", 12.0, IconButton::default());
+            f.set_clip(None);
+            assert!(f.is_focused("icon"));
+            f.end();
+            let strips = list.screen.iter().filter(|q| q.color == accent).count();
+            assert_eq!(strips, 4 * rings, "clip {clip:?}");
+        }
     }
 
     /// PR-9: buttons fire on the press-down frame — not on release, not

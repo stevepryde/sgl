@@ -44,3 +44,7 @@ winit = { workspace = true, features = ["rwh_06"] }
 
 [dev-dependencies]
 wasm-bindgen-test.workspace = true
+
+# The GPU tests count live textures through wgpu's own resource counters.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+wgpu = { workspace = true, features = ["counters"] }
