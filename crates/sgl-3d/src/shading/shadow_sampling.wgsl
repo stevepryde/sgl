@@ -41,7 +41,12 @@
 // search and of its filter is compared at the depth the plane has where
 // the tap lands, not at the receiver's one depth, so a surface tilted to a
 // large light neither counts its own uphill texels as blockers nor puts
-// its uphill taps beneath itself. It is the receiver plane depth bias of
+// its uphill taps beneath itself. The search's downhill taps are compared
+// no farther from the light than the receiver (D-124), where Filament
+// compares them along the plane: a blocker lies between the receiver and
+// the light, so what lies behind the receiver but in front of its plane's
+// downhill extension (a ledge below a slope's foot) is none, and counted
+// it narrowed the penumbra. It is the receiver plane depth bias of
 // Isidoro, "Shadow Mapping: GPU-based Tips and Techniques" (GDC 2006), as
 // Filament 935afa5 applied it in PCSS (shaders/src/surface_shadowing.fs,
 // computeReceiverPlaneDepthBias and the z_bias of blockerSearchAndFilter
@@ -68,10 +73,11 @@
 // drawn into the map), so a receiver that curves, ends or meets another
 // surface within the filter is followed only as far as it is flat: a
 // smooth-shaded low-poly mesh keeps a little self-shadow on one side and
-// misses an occluder very near it on the other, and a receiver can still
-// find itself a blocker uphill, or what lies behind its far edge downhill,
-// as the ground does a sunlit wall at the wall's foot under a widened
-// penumbra.
+// misses an occluder very near it on the other, a receiver can still find
+// itself a blocker uphill, as the ground does a sunlit wall at the wall's
+// foot under a widened penumbra, and the filter's downhill taps, which
+// follow the plane on both sides as Filament's do, still count what lies
+// behind the receiver within the penumbra.
 //
 // The fog's tap (sample_shadow_map_fog) ports Godot b130438's
 // servers/rendering/renderer_rd/shaders/environment/volumetric_fog_process.glsl
@@ -379,10 +385,12 @@ fn shadow_blocker_texel(shadow_map:texture_depth_2d_array,light_local:vec2<f32>,
 }
 
 // The blocker test at the tap `offset` from `light_local` on a 2D map,
-// clamped to `bounds`, for the receiver's plane where it lands.
+// clamped to `bounds`, for the receiver's plane where it lands, and no
+// farther from the light than the receiver at `depth` (D-124): what lies
+// beyond the receiver cannot hide any of the light from it.
 fn shadow_plane_blocker(shadow_map:texture_depth_2d_array,light_local:vec2<f32>,offset:vec2<f32>,depth:f32,slope:vec2<f32>,array_index:i32,bounds:vec4<f32>)->vec2<f32> {
  let uv=clamp(light_local+offset,bounds.xy,bounds.zw);
- return shadow_blocker_texel(shadow_map,uv,receiver_plane_depth(depth,slope,uv-light_local),array_index,bounds);
+ return shadow_blocker_texel(shadow_map,uv,max(depth,receiver_plane_depth(depth,slope,uv-light_local)),array_index,bounds);
 }
 
 // The soft filter's blocker search on one 2D map: the spiral turned as the

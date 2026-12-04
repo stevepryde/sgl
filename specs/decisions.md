@@ -3624,3 +3624,40 @@ Use the [current specs](README.md) for implementation and the
   no example with level chains to time them; they remove work without
   adding any for a candidate in view but one frustum test.
   Rationale: the same draws for less GPU work, and no second path.
+- **D-124** Decision, 2026-12-05 (#948): the soft shadow filter's blocker
+  search compares each tap along the receiver's plane, as #841 made it,
+  but no farther from the light than the receiver: on a spot's face or a
+  cascade the greater of the plane's reversed-Z depth and the receiver's
+  (`shadow_plane_blocker`), and on a cube's tap ray no farther from the
+  light than the receiver's distance from it. Filament 935afa5's z_bias,
+  which #841 ports, is symmetric, so a downhill tap was compared at the
+  plane's extension, beyond the receiver. A point partly lit is occluded
+  only by what lies on a segment from it to the light, which is nearer the
+  light than the point along a spot's or cascade's depth axis and, the
+  light being convex about its centre, in distance from a point light: the
+  clamp drops only surfaces that cannot be blockers. Godot and Bevy, which
+  compare at the one depth, drop them too. Measured on an Apple M5 (the
+  local shadow test of a ledge 0.2 m below a 45° slope's receiver, behind
+  it, under lights of radius 1 m): 0.1 m into the lit side of an edge's
+  penumbra the ledge raised the visibility from 0.947 to 0.989 (spot) and
+  from 0.946 to 0.988 (point light), narrowing the penumbra; it now
+  changes nothing. The filter keeps Filament's symmetric plane, so its
+  downhill taps still count what lies behind the receiver within the
+  penumbra.
+  Rejected, measured: the cube's fixed filter following the plane, as a
+  spot's does, where a cube's penumbra within the fixed filter's radius
+  takes the fixed filter at the one depth: unoccluded planes 45° to 84°
+  from the direction to lights 1 to 8.5 m away, of radius 0.05 to 0.5 m,
+  read 1 under both, and it would add eight cube lookups to every lit
+  pixel of a soft point light, so Wicked's and Bevy's fixed filter stays.
+  Turning the search's spiral half the spiral's 45° spacing from the
+  filter's: against the analytic visibility of a 4 cm strip 1, 2 and 3 m
+  above a floor under lights of radius 0.5 m 4 m up, over 41 receivers each
+  averaged over 256 rotations, its mean absolute error was 0.0251, 0.0229
+  and 0.0621 for a spot (0.0267, 0.0182 and 0.0579 with one kernel) and
+  0.0154, 0.0235 and 0.0551 for a point light (0.0158, 0.0188 and 0.0503):
+  worse in four of six, most where the two radii match, where one kernel
+  makes the filter miss a thin caster exactly when the search does. Godot
+  and Filament share one kernel; so does SGL3D.
+  Rationale: the clamp is exact geometry the search had dropped; the other
+  two changes showed no defect to fix and cost or lost accuracy.

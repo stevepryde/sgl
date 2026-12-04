@@ -40,7 +40,8 @@
 // is the plane's across the face (local_shadow_spot_plane_slope). A cube's
 // taps are compared each at the plane's point on its own ray from the
 // light (local_shadow_plane_depth), which is the same bias without a slope
-// per face. An unoccluded 45 degree slope 4 m below a spot or point light
+// per face; its search's taps no farther from the light than the receiver,
+// as the 2D search's (shadow_plane_blocker, D-124). An unoccluded 45 degree slope 4 m below a spot or point light
 // of radius 0.7 to 1 m reads 1 (a spot 0.997 to 0.91 and a point light as
 // low as 0.992 at the receiver's one depth, #841).
 //
@@ -196,12 +197,17 @@ fn local_shadow_cube_soft(shadow:LocalShadow,range:f32,frag_ls:vec3<f32>,normal:
  var fraction=vec2(0.);
  for(var tap=0u;tap<SOFT_SHADOW_TAPS;tap++) {
   let disc=(rotation*spiral_offset(tap))*light_radius;
-  let tap_lookup=local_shadow_cube_lookup(shadow,range,frag_ls+tangent*disc.x+bitangent*disc.y);
+  let tap_ls=frag_ls+tangent*disc.x+bitangent*disc.y;
+  let tap_lookup=local_shadow_cube_lookup(shadow,range,tap_ls);
   if !tap_lookup.drawn {
    continue;
   }
   let across=local_shadow_distance(shadow,range,tap_lookup.depth);
-  let blocker=shadow_blocker_texel(local_shadow_atlas,tap_lookup.uv,local_shadow_plane_depth(shadow,range,across,dot(slope,disc)),0,tap_lookup.bounds);
+  // Along the plane, but no farther from the light than the receiver
+  // (shadow_plane_blocker): the tap's ray is that far from the light
+  // |frag_ls| / |tap_ls| of the way to the tap.
+  let nearer=max(dot(slope,disc),length(tap_ls)/length(frag_ls)-1.);
+  let blocker=shadow_blocker_texel(local_shadow_atlas,tap_lookup.uv,local_shadow_plane_depth(shadow,range,across,nearer),0,tap_lookup.bounds);
   if blocker.y>0. {
    fraction+=vec2(local_shadow_distance(shadow,range,blocker.x)/across,1.);
   }

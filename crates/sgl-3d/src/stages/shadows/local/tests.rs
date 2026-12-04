@@ -2705,6 +2705,79 @@ fn a_local_penumbra_on_a_slope_is_the_lights() {
     }
 }
 
+// What lies behind a receiver on a slope does not change its penumbra
+// (#948). Plausible defect: the blocker search compares its downhill taps
+// at the depth the receiver's plane has there, farther from the light than
+// the receiver, so a surface beyond the slope's foot that lies between the
+// two counts as a blocker and pulls the blockers' mean distance toward the
+// receiver, narrowing the penumbra. The oracle is geometric: a point lit
+// by part of a light is occluded only by what lies between it and the
+// light, nearer the light than itself, so a surface farther from the light
+// than the receiver cannot change what reaches it. A light of radius 1 m
+// hangs 4 m above a 45° slope rising toward +x through the origin, which
+// ends 0.4 m either side of it; an edge 0.5 m above the floor covers
+// z > 0, casting a penumbra (1 · 0.5 / 3.5 = 0.14 m) across z = 0. A ledge
+// 0.2 m below the receiver, beyond the slope's foot, lies 0.36 m and more
+// from it in the light's view, within the search's 1 m and beyond the
+// filter's 0.14 m. With and without the ledge, the receivers across the
+// penumbra take the same light.
+#[test]
+fn what_lies_behind_a_receiver_on_a_slope_does_not_change_its_penumbra() {
+    let offsets = [-0.1, -0.05, 0.05, 0.1];
+    let (Some(open), Some(ledged)) = (
+        slope_penumbra(false, &offsets),
+        slope_penumbra(true, &offsets),
+    ) else {
+        return;
+    };
+    for ((label, open), (_, ledged)) in open.iter().zip(&ledged) {
+        assert!(
+            open[0] > 0.55 && open[3] < 0.45,
+            "a {label} light's receivers cross the edge's penumbra: {open:?}"
+        );
+        for (offset, (open, ledged)) in offsets.iter().zip(open.iter().zip(ledged)) {
+            assert!(
+                (open - ledged).abs() < 1e-4,
+                "a {label} light, {offset} m across the edge: {open} alone, {ledged} with a ledge behind the receiver"
+            );
+        }
+    }
+}
+
+/// The mean visibility of a spot and a point light, in turn, at the points
+/// `offsets` along z on the slope of
+/// `what_lies_behind_a_receiver_on_a_slope_does_not_change_its_penumbra`,
+/// with the ledge behind it where `ledge`.
+fn slope_penumbra(ledge: bool, offsets: &[f32]) -> Option<[(&'static str, Vec<f32>); 2]> {
+    let mut harness = soft_harness(true)?;
+    let up = (Vec3::X + Vec3::Y).normalize();
+    let normal = (Vec3::Y - Vec3::X).normalize();
+    let mut world = vec![
+        plane(
+            Vec3::ZERO,
+            up * 0.4 * std::f32::consts::SQRT_2,
+            Vec3::Z * 6.,
+        ),
+        plane(Vec3::new(0., 0.5, 3.), Vec3::X * 6., Vec3::Z * 3.),
+    ];
+    if ledge {
+        world.push(plane(Vec3::new(-3.4, -0.2, 0.), Vec3::X * 3., Vec3::Z * 6.));
+    }
+    let (mut scene, _) = scene(&harness, world);
+    let (device, queue) = (harness.device.clone(), harness.queue.clone());
+    let point_light = Light {
+        shape: LightShape::Point { radius: 1. },
+        ..point(Vec3::new(0., 4., 0.), 9.)
+    };
+    let lights = [("spot", spot_above(1.)), ("point", point_light)]
+        .map(|(label, light)| (label, scene.add_light(&device, &queue, light).unwrap()));
+    harness.frame(&mut scene, &soft_input());
+    let receivers: Vec<_> = offsets.iter().map(|&z| Vec3::new(0., 0., z)).collect();
+    Some(
+        lights.map(|(label, light)| (label, harness.mean_visibility_on(light, &receivers, normal))),
+    )
+}
+
 // A surface a point or spot light meets almost edge on, beneath a roof,
 // stays in the roof's shadow (#905). Plausible defect: the receiver's
 // plane followed without bound, so that for a plane nearly parallel to the
