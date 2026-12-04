@@ -4,12 +4,14 @@
 //! exposure and colour grading, dithered to the output; where SMAA runs (or stands in for TAA
 //! that did not run), tone mapping at the scene size, SMAA, then the
 //! antialiased scene resampled and dithered to the output. Opt-in spatial
-//! upscaling reconstructs a smaller scene with AMD FSR1 EASU. Where
-//! sharpening is in effect, the final pass, which writes the output transfer
-//! and the dither, runs AMD's RCAS over the display-referred image at the
-//! output size, whichever antialiasing completed the frame: over EASU's
-//! output, SMAA's at the output size, or an output-size target the scene
-//! is tone mapped or resampled into. It keeps no history.
+//! upscaling reconstructs a smaller scene with AMD FSR1 EASU, in the final
+//! pass where nothing sharpens it. Where sharpening is in effect, the final
+//! pass, which writes the output transfer and the dither, runs AMD's RCAS
+//! over the display-referred image at the output size, whichever
+//! antialiasing completed the frame: over EASU's output, SMAA's at the
+//! output size, SMAA's on a smaller scene sampled at the output's pixels,
+//! or an output-size target the scene is tone mapped into. It keeps no
+//! history.
 //!
 //! Reads: the completed scene at the scene size, focused and motion-blurred
 //! where depth of field and motion blur ran (`stages::depth_of_field`,
@@ -18,15 +20,14 @@
 //! frame's exposure (`stages::exposure`).
 //! Writes: its own bloom chain, local exposure's grid and base while it
 //! runs, combined HDR, SMAA, tone-mapped scene,
-//! antialiased and tone-mapped targets, the optional spatial reconstruction
-//! target, the sharpening input, and the output. The diagnostic output-size
+//! antialiased and tone-mapped targets, EASU's output-size target where RCAS
+//! sharpens it, the sharpening input, and the output. The diagnostic output-size
 //! tone-mapped target exists only while capture is enabled, and holds the
 //! final image, sharpened where sharpening runs, undithered. The tone-mapped
 //! scene, antialiased and SMAA's edge, mask and weight targets are made the first
 //! frame SMAA runs at the scene size; SMAA's own are released when it stops.
 //! The output-size sharpening input is made the first frame that sharpens
-//! without SMAA's or EASU's output at the output size to read, and released
-//! the first that does not.
+//! without SMAA or EASU, and released the first that does not.
 //! Honours: bloom (and the frame's authored bloom parameters, and the
 //! effective sizing's bloom targets), the frame's local exposure and colour
 //! grading, the
@@ -36,8 +37,9 @@
 //! Timing groups: `bloom`, `local exposure`, `SMAA`, `tone map`, `spatial
 //! upscale`, `sharpening`. `tone map` includes local exposure's lookup. While SMAA runs, `tone map` also times the resample after
 //! it, so its passes are not consecutive; the group sums them. `spatial
-//! upscale` times EASU; `sharpening` times the final pass where it runs
-//! RCAS, and `tone map` the final pass otherwise.
+//! upscale` times EASU, in the final pass where it runs there; `sharpening`
+//! times the final pass where it runs RCAS, and `tone map` the final pass
+//! otherwise.
 pub(crate) mod bloom;
 pub(crate) mod fsr1;
 pub(crate) mod inputs;
@@ -105,8 +107,8 @@ pub(crate) struct Post {
     local_exposure: local_exposure::LocalExposure,
     /// SMAA's targets, from the first frame SMAA runs at `scene_size`.
     smaa_targets: Option<SmaaTargets>,
-    /// The display-referred image RCAS reads at the output size, where
-    /// neither SMAA nor EASU writes it there.
+    /// The display-referred image RCAS reads at the output size, in FSR1's
+    /// gamma 2, where neither SMAA nor EASU gives it one.
     sharpening_input: Option<wgpu::TextureView>,
     tone_map: tone_map::ToneMap,
 }
@@ -268,30 +270,34 @@ impl Post {
         if presentation.smaa.is_none() {
             self.smaa.release();
         }
-        if !presentation.spatial && self.fsr1.target_is_held() {
+        // EASU writes its own target only for RCAS to read; unsharpened, the
+        // final pass runs it.
+        if !(presentation.spatial && presentation.sharpness.is_some()) && self.fsr1.target_is_held()
+        {
             self.inputs.forget();
             self.fsr1.release();
         }
-        // RCAS reads SMAA's or EASU's output where either is at the output
-        // size; else the scene tone mapped or resampled into its own input.
+        // RCAS reads EASU's output, or SMAA's, at the output size or
+        // sampled at the output's pixels from a smaller scene; else the
+        // scene tone mapped into its own input.
         let sharpening_input = presentation.sharpness.is_some()
             && !presentation.spatial
-            && (presentation.smaa.is_none() || self.scene_size != self.output_size);
+            && presentation.smaa.is_none();
         if !sharpening_input && self.sharpening_input.take().is_some() {
             self.inputs.forget();
         }
         let output_size = self.output_size;
-        // RCAS as the final pass, over EASU's gamma-2 output where `encoded`.
-        let sharpen = |encoded| {
+        // RCAS as the final pass, over `input`.
+        let sharpen = |input| {
             presentation
                 .sharpness
-                .map(|sharpness| tone_map::Final::Sharpen { sharpness, encoded })
+                .map(|sharpness| tone_map::Final::Sharpen { sharpness, input })
         };
         if presentation.smaa.is_none() && !presentation.spatial {
             if self.smaa_targets.take().is_some() {
                 self.inputs.forget();
             }
-            let Some(last) = sharpen(false) else {
+            let Some(last) = sharpen(tone_map::RcasInput::Encoded) else {
                 self.tone_map.encode(
                     (device, compiler),
                     queue,
@@ -310,9 +316,9 @@ impl Post {
                 );
                 return;
             };
-            let input = self
-                .sharpening_input
-                .get_or_insert_with(|| target(device, "sharpening input", output_size, HDR));
+            let input = self.sharpening_input.get_or_insert_with(|| {
+                target(device, "sharpening input", output_size, fsr1::ENCODED)
+            });
             self.tone_map.encode(
                 (device, compiler),
                 queue,
@@ -323,7 +329,7 @@ impl Post {
                 look.exposure,
                 look.grading,
                 look.tone_mapping,
-                tone_map::Destination::Intermediate(input),
+                tone_map::Destination::Encoded(input),
                 timing,
             );
             self.tone_map.present_final(
@@ -377,32 +383,28 @@ impl Post {
             &targets.tone_mapped
         };
         let (scene, last) = if presentation.spatial {
-            let upscaled = self.fsr1.encode(
-                (device, compiler),
-                encoder,
-                &self.inputs,
-                scene,
-                self.bloom.halo(),
-                output_size,
-                timing,
-            );
-            (upscaled, sharpen(true).unwrap_or(tone_map::Final::Decode))
-        } else if sharpening_input {
-            let input = self
-                .sharpening_input
-                .get_or_insert_with(|| target(device, "sharpening input", output_size, HDR));
-            self.tone_map.resample_into(
-                (device, compiler),
-                encoder,
-                &self.inputs,
-                scene,
-                self.bloom.halo(),
-                input,
-                timing,
-            );
-            (&*input, sharpen(false).unwrap_or(tone_map::Final::Resample))
+            match sharpen(tone_map::RcasInput::Encoded) {
+                Some(last) => {
+                    let upscaled = self.fsr1.encode(
+                        (device, compiler),
+                        encoder,
+                        &self.inputs,
+                        scene,
+                        self.bloom.halo(),
+                        output_size,
+                        timing,
+                    );
+                    (upscaled, last)
+                }
+                None => (scene, tone_map::Final::Upscale),
+            }
         } else {
-            (scene, sharpen(false).unwrap_or(tone_map::Final::Resample))
+            let input = if scene_size == output_size {
+                tone_map::RcasInput::Display
+            } else {
+                tone_map::RcasInput::Resampled
+            };
+            (scene, sharpen(input).unwrap_or(tone_map::Final::Resample))
         };
         self.tone_map.present_final(
             (device, compiler),

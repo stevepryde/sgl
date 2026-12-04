@@ -5,7 +5,8 @@
 // the output and dithered, as Godot and Bevy run SMAA after tone mapping
 // and before upscaling. Where sharpening is in effect, the final pass, which
 // writes the output transfer and dither, runs AMD's RCAS (fsr1.wgsl) over
-// the display-referred image at the output size first.
+// the display-referred image at the output size first; where spatial
+// upscaling runs unsharpened, it runs EASU (fsr1.wgsl) itself.
 //
 // Colour grading ports Bevy 9d12036
 // crates/bevy_core_pipeline/src/tonemapping.wesl (LEVEL_MARGIN,
@@ -341,6 +342,10 @@ fn hdr_scene(uv:vec2<f32>)->vec3<f32> {
 @fragment fn present_direct(i:Output)->@location(0) vec4<f32> {
  return present_rounded(tone_map(hdr_scene(i.uv),i.uv),i.position.xy);
 }
+// Into the output-size gamma-2 target RCAS sharpens (fsr1::ENCODED).
+@fragment fn present_encoded(i:Output)->@location(0) vec4<f32> {
+ return vec4(fsr1_encode(tone_map(hdr_scene(i.uv),i.uv)),1.);
+}
 // The antialiased tone-mapped scene, at the scene size, resampled to the
 // tone-mapped target.
 @fragment fn resample(i:Output)->@location(0) vec4<f32> {
@@ -352,32 +357,51 @@ fn hdr_scene(uv:vec2<f32>)->vec3<f32> {
  return present_rounded(textureSample(scene,linear_sampler,i.uv).rgb,i.position.xy);
 }
 // Sharpening (`tone_map::SharpeningUniform`): RCAS's strength, FsrRcasCon's
-// exp2(-stops) of AMD's sharpness s, 2 - 2s stops. Bindings 0 and 1 of
-// group 1 are tone mapping's look, which the final pass does not bind.
+// exp2(-stops) of AMD's sharpness s, 2 - 2s stops, and the output size.
+// Bindings 0 and 1 of group 1 are tone mapping's look, which the final pass
+// does not bind.
 struct Sharpening {
  strength:f32,
+ output_size:vec2<u32>,
 }
 @group(1) @binding(2) var<uniform> sharpening:Sharpening;
-// The final pass's RCAS at the output pixel `p` over the display-referred
-// scene at the output size, decoded to linear colour: over linear display
-// colour, whose taps take FSR1's perceptual 0..1 gamma-2 form first
-// (`sharpen_display`), or over EASU's output, gamma 2 already
-// (`sharpen_encoded_at`).
+// The final pass's RCAS at the output pixel `p`, decoded to linear colour,
+// over the display-referred image at the output size: linear display colour
+// loaded, whose taps take FSR1's gamma-2 form first (`sharpen_display`);
+// the same, linearly sampled from a smaller scene at the output pixels'
+// centres, which is RCAS over the scene resampled to the output without
+// that image (`sharpen_resampled`); or gamma 2 already, from EASU or
+// tone mapping (`sharpen_encoded_at`).
 fn sharpen_display(p:vec2<i32>)->vec3<f32> {
+ let last=fsr1_last();
  let color=fsr1_rcas(
-  fsr1_load(p+vec2(0,-1)),fsr1_load(p+vec2(-1,0)),fsr1_load(p),
-  fsr1_load(p+vec2(1,0)),fsr1_load(p+vec2(0,1)),sharpening.strength);
+  fsr1_load(p+vec2(0,-1),last),fsr1_load(p+vec2(-1,0),last),fsr1_load(p,last),
+  fsr1_load(p+vec2(1,0),last),fsr1_load(p+vec2(0,1),last),sharpening.strength);
+ return color*color;
+}
+// The scene linearly sampled at the output pixel `p`, clamped to the
+// output's edge as RCAS's loads clamp, in gamma 2.
+fn resampled_tap(p:vec2<i32>)->vec3<f32> {
+ let size=vec2<i32>(sharpening.output_size);
+ let uv=(vec2<f32>(clamp(p,vec2(0),size-vec2(1)))+.5)/vec2<f32>(size);
+ return fsr1_encode(textureSampleLevel(scene,linear_sampler,uv,0.).rgb);
+}
+fn sharpen_resampled(p:vec2<i32>)->vec3<f32> {
+ let color=fsr1_rcas(
+  resampled_tap(p+vec2(0,-1)),resampled_tap(p+vec2(-1,0)),resampled_tap(p),
+  resampled_tap(p+vec2(1,0)),resampled_tap(p+vec2(0,1)),sharpening.strength);
  return color*color;
 }
 fn sharpen_encoded_at(p:vec2<i32>)->vec3<f32> {
+ let last=fsr1_last();
  let color=fsr1_rcas(
-  fsr1_load_linear(p+vec2(0,-1)),fsr1_load_linear(p+vec2(-1,0)),fsr1_load_linear(p),
-  fsr1_load_linear(p+vec2(1,0)),fsr1_load_linear(p+vec2(0,1)),sharpening.strength);
+  fsr1_load_linear(p+vec2(0,-1),last),fsr1_load_linear(p+vec2(-1,0),last),fsr1_load_linear(p,last),
+  fsr1_load_linear(p+vec2(1,0),last),fsr1_load_linear(p+vec2(0,1),last),sharpening.strength);
  return color*color;
 }
-// EASU's gamma-2 output, unsharpened, decoded texel for texel.
-fn decode_at(p:vec2<i32>)->vec3<f32> {
- let color=fsr1_load_linear(p);
+// EASU from the scene to the output, unsharpened, decoded.
+fn upscale_at(uv:vec2<f32>)->vec3<f32> {
+ let color=fsr1_easu_at(uv);
  return color*color;
 }
 // Each final pass into the tone-mapped target, then the same written to the
@@ -388,15 +412,21 @@ fn decode_at(p:vec2<i32>)->vec3<f32> {
 @fragment fn sharpen_direct(i:Output)->@location(0) vec4<f32> {
  return present_rounded(sharpen_display(vec2<i32>(i.position.xy)),i.position.xy);
 }
+@fragment fn sharpen_resampled_linear(i:Output)->@location(0) vec4<f32> {
+ return vec4(sharpen_resampled(vec2<i32>(i.position.xy)),1.);
+}
+@fragment fn sharpen_resampled_direct(i:Output)->@location(0) vec4<f32> {
+ return present_rounded(sharpen_resampled(vec2<i32>(i.position.xy)),i.position.xy);
+}
 @fragment fn sharpen_encoded(i:Output)->@location(0) vec4<f32> {
  return vec4(sharpen_encoded_at(vec2<i32>(i.position.xy)),1.);
 }
 @fragment fn sharpen_encoded_direct(i:Output)->@location(0) vec4<f32> {
  return present_rounded(sharpen_encoded_at(vec2<i32>(i.position.xy)),i.position.xy);
 }
-@fragment fn decode(i:Output)->@location(0) vec4<f32> {
- return vec4(decode_at(vec2<i32>(i.position.xy)),1.);
+@fragment fn upscale(i:Output)->@location(0) vec4<f32> {
+ return vec4(upscale_at(i.uv),1.);
 }
-@fragment fn decode_direct(i:Output)->@location(0) vec4<f32> {
- return present_rounded(decode_at(vec2<i32>(i.position.xy)),i.position.xy);
+@fragment fn upscale_direct(i:Output)->@location(0) vec4<f32> {
+ return present_rounded(upscale_at(i.uv),i.position.xy);
 }

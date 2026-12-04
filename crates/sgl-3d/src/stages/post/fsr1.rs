@@ -1,9 +1,9 @@
-//! AMD FSR1 EASU, after display mapping/antialiasing, writing gamma 2.
-//! RCAS, whose kernel `fsr1.wgsl` also holds, runs in post's final pass
-//! (`tone_map::Final`), which decodes EASU's output with or without it.
-//! Same stage order on native and WebGPU, with no optional GPU features.
+//! AMD FSR1 EASU, after display mapping/antialiasing, writing gamma 2 for
+//! RCAS. RCAS, whose kernel `fsr1.wgsl` also holds, runs in post's final
+//! pass (`tone_map::Final`), which reads this pass's output; unsharpened,
+//! the final pass runs EASU itself (`Final::Upscale`) and this pass does not
+//! run. Same stage order on native and WebGPU, with no optional GPU features.
 use super::inputs::{self, Inputs, draw, pipeline};
-use crate::shading::gbuffer::COLOR as HDR;
 use crate::view::compile::{Compiled, Compiler, Creator};
 use crate::view::targets::target;
 
@@ -12,6 +12,12 @@ pub(crate) static FSR1: crate::shading::Module = crate::shading::Module {
     source: sgl_post_fx::embed_wgsl!("fsr1.wgsl"),
     deps: &[&inputs::INPUTS],
 };
+
+/// The output-size targets RCAS reads, EASU's and tone mapping's: display
+/// colour in 0..1 in FSR1's gamma 2, whose 10-bit steps are under two
+/// fifths of the 8-bit sRGB steps the output is dithered at (D-127). Core
+/// WebGPU renders to it.
+pub(crate) const ENCODED: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
 
 #[derive(Default)]
 pub(super) struct Fsr1 {
@@ -38,7 +44,7 @@ impl Fsr1 {
     ) -> &wgpu::TextureView {
         let target = self
             .target
-            .get_or_insert_with(|| target(device, "FSR1 EASU output", size, HDR));
+            .get_or_insert_with(|| target(device, "FSR1 EASU output", size, ENCODED));
         // A planning pass that lacks the pipeline leaves the pass out: the
         // target is handed on either way.
         let Some(easu) = self.easu.get(compiler, "FSR1 EASU", || {
@@ -55,7 +61,7 @@ impl Fsr1 {
                     &[Some(&layout)],
                     &shader,
                     "fsr1_easu",
-                    &[HDR],
+                    &[ENCODED],
                     (None, &[]),
                 )
             }

@@ -4,10 +4,10 @@
 //! diagnostics capture it, into the tone-mapped target at the output size,
 //! undithered, which is then copied to the output texel for texel and
 //! dithered alike. Where SMAA or spatial upscaling runs, into a target at
-//! the scene size, and where sharpening runs without them, into one at the
-//! output size (`encode` to `Destination::Intermediate`), which the final
-//! pass (`present_final`) then resamples, decodes or sharpens and presents
-//! the same two ways.
+//! the scene size (`encode` to `Destination::Intermediate`), and where
+//! sharpening runs without them, into one at the output size in FSR1's
+//! gamma 2 (`Destination::Encoded`), which the final pass (`present_final`)
+//! then resamples, upscales or sharpens and presents the same two ways.
 use super::inputs::{self, Inputs, draw, sampled, uniform_entry};
 use crate::frame_input::{AgxLook, ColorGrading};
 use crate::settings::ToneMapping;
@@ -32,31 +32,39 @@ pub(crate) static TONE_MAP: crate::shading::Module = crate::shading::Module {
 /// `inputs::VS_ENTRY`.
 pub(crate) const PRESENT_ENTRY: &str = "present";
 pub(crate) const PRESENT_DIRECT_ENTRY: &str = "present_direct";
+pub(crate) const PRESENT_ENCODED_ENTRY: &str = "present_encoded";
 pub(crate) const COPY_PIXEL_ENTRY: &str = "copy_pixel";
 pub(crate) const RESAMPLE_ENTRY: &str = "resample";
 pub(crate) const RESAMPLE_DIRECT_ENTRY: &str = "resample_direct";
 pub(crate) const SHARPEN_ENTRY: &str = "sharpen";
 pub(crate) const SHARPEN_DIRECT_ENTRY: &str = "sharpen_direct";
+pub(crate) const SHARPEN_RESAMPLED_ENTRY: &str = "sharpen_resampled_linear";
+pub(crate) const SHARPEN_RESAMPLED_DIRECT_ENTRY: &str = "sharpen_resampled_direct";
 pub(crate) const SHARPEN_ENCODED_ENTRY: &str = "sharpen_encoded";
 pub(crate) const SHARPEN_ENCODED_DIRECT_ENTRY: &str = "sharpen_encoded_direct";
-pub(crate) const DECODE_ENTRY: &str = "decode";
-pub(crate) const DECODE_DIRECT_ENTRY: &str = "decode_direct";
+pub(crate) const UPSCALE_ENTRY: &str = "upscale";
+pub(crate) const UPSCALE_DIRECT_ENTRY: &str = "upscale_direct";
 
-/// `Sharpening` in `tone_map.wgsl`: RCAS's strength.
+/// `Sharpening` in `tone_map.wgsl`: RCAS's strength and the output size,
+/// at whose pixel centres RCAS samples a smaller scene.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct SharpeningUniform {
     strength: f32,
+    _padding: u32,
+    output_size: [u32; 2],
 }
 
 impl SharpeningUniform {
     /// AMD's `sharpness` in 0..=1 as its SDK passes it to RCAS: 2 - 2
     /// `sharpness` stops of attenuation (`ffx_fsr2.cpp` 1262,
     /// `sharpenessRemapped`), as `FsrRcasCon` turns stops into a factor,
-    /// `exp2(-stops)`.
-    pub fn new(sharpness: f32) -> Self {
+    /// `exp2(-stops)`; at `output_size`.
+    pub fn new(sharpness: f32, output_size: [u32; 2]) -> Self {
         Self {
             strength: (-(2. - 2. * sharpness)).exp2(),
+            output_size,
+            ..Default::default()
         }
     }
 }
@@ -169,7 +177,12 @@ pub(crate) fn mirrors() -> Vec<crate::shading::layout_tests::Mirror> {
                 tone_mapping,
             ]
         ),
-        mirror!("tone_map", "Sharpening", SharpeningUniform, [strength]),
+        mirror!(
+            "tone_map",
+            "Sharpening",
+            SharpeningUniform,
+            [strength, output_size]
+        ),
     ]
 }
 
@@ -182,6 +195,9 @@ pub(super) enum Destination<'a> {
     },
     /// An RGBA16F target, undithered, for the passes before the final one.
     Intermediate(&'a wgpu::TextureView),
+    /// A `fsr1::ENCODED` target at the output size, in FSR1's gamma 2,
+    /// undithered, for RCAS (`RcasInput::Encoded`).
+    Encoded(&'a wgpu::TextureView),
 }
 
 /// What the final pass does before the output transfer and dither.
@@ -189,11 +205,23 @@ pub(super) enum Destination<'a> {
 pub(super) enum Final {
     /// Resamples the display-referred scene to the output, linearly.
     Resample,
-    /// Decodes EASU's gamma-2 output, texel for texel.
-    Decode,
-    /// AMD's RCAS at `sharpness`, texel for texel, over linear display
-    /// colour at the output size, or EASU's gamma-2 output where `encoded`.
-    Sharpen { sharpness: f32, encoded: bool },
+    /// AMD FSR1 EASU from the display-referred scene to the output, decoded.
+    Upscale,
+    /// AMD's RCAS at `sharpness` over `input`.
+    Sharpen { sharpness: f32, input: RcasInput },
+}
+
+/// The image the final pass's RCAS reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum RcasInput {
+    /// Linear display colour at the output size, texel for texel.
+    Display,
+    /// Linear display colour at a smaller size, linearly sampled at the
+    /// output pixels' centres: RCAS over its resample to the output.
+    Resampled,
+    /// FSR1's gamma 2 at the output size (EASU's or tone mapping's
+    /// `fsr1::ENCODED` target), texel for texel.
+    Encoded,
 }
 
 mod pipelines;
@@ -487,6 +515,12 @@ impl ToneMap {
                 "tone map to an intermediate target",
                 None,
             ),
+            Destination::Encoded(target) => (
+                Pass::ToneMapEncoded,
+                target,
+                "tone map to the sharpening input",
+                None,
+            ),
             Destination::Output { capture, output } => {
                 #[cfg(any(test, feature = "diagnostics"))]
                 {
@@ -527,31 +561,6 @@ impl ToneMap {
         }
     }
 
-    /// `scene`, the display-referred scene, linearly resampled into
-    /// `target`, an RGBA16F target of the output size, undithered.
-    #[allow(clippy::too_many_arguments)]
-    pub fn resample_into(
-        &mut self,
-        (device, compiler): (&wgpu::Device, &Compiler),
-        encoder: &mut wgpu::CommandEncoder,
-        inputs: &Inputs,
-        scene: &wgpu::TextureView,
-        bloom: &wgpu::TextureView,
-        target: &wgpu::TextureView,
-        timing: Option<&crate::timing::GpuTiming>,
-    ) {
-        if let Some(pipeline) = self.pipelines.get(compiler, Pass::Resample(Target::Linear)) {
-            draw(
-                encoder,
-                &pipeline,
-                &inputs.group(device, scene, bloom),
-                target,
-                "resample the scene for sharpening",
-                timing.and_then(|t| t.render_pass("tone map")),
-            );
-        }
-    }
-
     /// The final pass: `scene`, display-referred, through `last` to
     /// `output`, through the tone-mapped target with `capture`.
     #[allow(clippy::too_many_arguments)]
@@ -584,20 +593,20 @@ impl ToneMap {
         };
         let (pipeline, label, timing_group) = match last {
             Final::Resample => (Pass::Resample(target), "resample the scene", "tone map"),
-            Final::Decode => (
-                Pass::Decode(target),
-                "decode the upscaled scene",
-                "tone map",
+            Final::Upscale => (
+                Pass::Upscale(target),
+                "upscale the scene (EASU)",
+                "spatial upscale",
             ),
-            Final::Sharpen { sharpness, encoded } => {
+            Final::Sharpen { sharpness, input } => {
                 crate::counters::write_buffer(
                     queue,
                     &self.sharpening,
                     0,
-                    bytemuck::bytes_of(&SharpeningUniform::new(sharpness)),
+                    bytemuck::bytes_of(&SharpeningUniform::new(sharpness, self.output_size)),
                 );
                 (
-                    Pass::Sharpen { target, encoded },
+                    Pass::Sharpen { target, input },
                     "sharpen (RCAS)",
                     "sharpening",
                 )

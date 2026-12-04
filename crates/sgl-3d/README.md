@@ -1655,11 +1655,14 @@ pass, after tone mapping, SMAA and spatial upscaling and before the output
 encoding and dither: TAA, SMAA, unantialiased, FSR2/FSR3 and spatially
 upscaled frames alike, natively and in the browser. `Preset` is on at High,
 and at Low only where FSR is in effect or `upscaling` is `On`. It keeps no
-history. Its cost is one full-screen pass of five texel loads at the output
-size (timing group `sharpening`), and, without SMAA at the output size or
-spatial upscaling, one output-size RGBA16F target the frame is tone mapped
-or resampled into first. Under spatial upscaling or SMAA at the output size
-it adds no pass: the final pass sharpens as it presents.
+history. It attenuates noise as AMD's FSR2 and FSR3 sharpening does: a lone
+bright pixel is sharpened with half the strength of an edge. Its cost is one
+full-screen pass of five texel loads at the output size (timing group
+`sharpening`), and, without SMAA or spatial upscaling, one output-size
+10-bit target the frame is tone mapped into first. Under SMAA it adds no
+pass: the final pass sharpens as it presents. Under spatial upscaling, EASU
+writes an output-size 10-bit target for it; unsharpened, EASU runs in the
+final pass and writes none.
 
 ## Ambient occlusion
 

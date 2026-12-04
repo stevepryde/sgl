@@ -491,12 +491,12 @@ fn spatial_upscaling_runs_on_baseline_device_and_releases_optional_targets() {
         let output = target(&device, "spatial presentation", output_size, HDR);
         // Both flat extremes catch undefined zero reciprocals in AMD's
         // contrast limiters; coloured grey also catches double gamma.
-        // Unsharpened, the gamma-2 round trip through EASU's half-float
-        // target alone separates the two (under 0.1%, plus roundoff).
-        // Sharpened, AMD's medium reciprocal has up to 0.316% relative
-        // error, which converting gamma 2 back to linear doubles: allow that
-        // 0.632% plus half-float roundoff, without hiding a missing or
-        // doubled colour conversion.
+        // Unsharpened, EASU runs in the final pass and only roundoff
+        // separates the two (under 0.1%). Sharpened, EASU's 10-bit target
+        // adds up to half a step, doubled by the decode (0.1%), and AMD's
+        // medium reciprocal has up to 0.316% relative error, which
+        // converting gamma 2 back to linear doubles: allow that 0.632% plus
+        // roundoff, without hiding a missing or doubled colour conversion.
         let flats = [[0., 0., 0., 1.], [1., 1., 1., 1.], [0.18, 0.5, 0.75, 1.]];
         let cases = [(None, 0.002), (Some(0.8), 0.008)]
             .into_iter()
@@ -541,6 +541,8 @@ fn spatial_upscaling_runs_on_baseline_device_and_releases_optional_targets() {
                 None,
             );
             queue.submit([encoder.finish()]);
+            // EASU writes its own target only for RCAS to read.
+            assert_eq!(post.fsr1.target_is_held(), sharpness.is_some());
             let captured = post.tone_map.tone_mapped();
             assert_eq!(
                 [captured.texture().width(), captured.texture().height()],
@@ -628,7 +630,10 @@ fn spatial_upscaling_runs_on_baseline_device_and_releases_optional_targets() {
             queue.submit([encoder.finish()]);
             assert!(post.captured_tone_mapped().is_none());
             assert!(!post.tone_map.holds_capture());
-            assert_eq!(post.fsr1.target_is_held(), spatial);
+            assert!(
+                !post.fsr1.target_is_held(),
+                "unsharpened EASU held a target"
+            );
             if spatial {
                 let data = read(&device, &queue, output.texture(), 8);
                 if let Some(before) = spatial_output.as_ref() {
@@ -907,14 +912,15 @@ fn a_flat_colour_sharpened_on_the_display_path_presents_unchanged() {
     }
 }
 
-// Defect: the output-size sharpening input is held on frames that never
-// read it (unsharpened frames, or SMAA's or EASU's output at the output
-// size, which RCAS reads directly), or kept once its frame stops. Oracle:
-// Frame item 15, "Post holds full-size intermediate targets only for their
-// active consumer, and releases disabled-path resources", with RCAS its
-// consumer exactly where neither SMAA nor EASU writes the output size: a
-// sharpened frame without SMAA, or with SMAA on a smaller scene and no
-// spatial upscaling.
+// Defect: an output-size target RCAS reads, the sharpening input or EASU's,
+// is held on frames that never read it (unsharpened frames; SMAA's output,
+// which RCAS reads directly at the output size or samples on a smaller
+// scene; or EASU's, which an unsharpened frame's final pass runs itself),
+// or kept once its frame stops. Oracle: Frame item 15, "Post holds
+// full-size intermediate targets only for their active consumer, and
+// releases disabled-path resources", with RCAS the consumer of the
+// sharpening input exactly on a sharpened frame without SMAA or EASU, and
+// of EASU's target exactly on a sharpened spatially upscaled frame.
 #[test]
 fn the_sharpening_input_is_held_only_while_rcas_reads_it() {
     let Some((device, queue)) = crate::test_support::device() else {
@@ -927,20 +933,22 @@ fn the_sharpening_input_is_held_only_while_rcas_reads_it() {
     };
     let smaa = Some(SmaaQuality::Medium);
     let on = Some(0.8);
-    // Sizes, SMAA, spatial upscaling, sharpness, and whether it is held.
+    // Sizes, SMAA, spatial upscaling, sharpness, and whether the sharpening
+    // input and EASU's target are held.
     let frames = [
-        (equal, None, false, None, false),
-        (equal, None, false, on, true),
-        (equal, smaa, false, on, false),
-        (equal, None, false, on, true),
-        (equal, None, false, None, false),
-        (smaller, None, false, on, true),
-        (smaller, smaa, false, on, true),
-        (smaller, smaa, true, on, false),
-        (smaller, smaa, false, on, true),
-        (smaller, None, true, on, false),
-        (smaller, None, false, on, true),
-        (smaller, smaa, false, None, false),
+        (equal, None, false, None, [false, false]),
+        (equal, None, false, on, [true, false]),
+        (equal, smaa, false, on, [false, false]),
+        (equal, None, false, on, [true, false]),
+        (equal, None, false, None, [false, false]),
+        (smaller, None, false, on, [true, false]),
+        (smaller, smaa, false, on, [false, false]),
+        (smaller, smaa, true, on, [false, true]),
+        (smaller, smaa, true, None, [false, false]),
+        (smaller, None, true, on, [false, true]),
+        (smaller, None, false, on, [true, false]),
+        (smaller, None, true, on, [false, true]),
+        (smaller, smaa, false, None, [false, false]),
     ];
     let mut post = with_tables(
         &device,
@@ -981,7 +989,7 @@ fn the_sharpening_input_is_held_only_while_rcas_reads_it() {
         );
         queue.submit([encoder.finish()]);
         assert_eq!(
-            post.sharpening_input.is_some(),
+            [post.sharpening_input.is_some(), post.fsr1.target_is_held()],
             held,
             "frame {frame}: SMAA {smaa:?}, spatial {spatial}, sharpness {sharpness:?}"
         );
@@ -990,6 +998,111 @@ fn the_sharpening_input_is_held_only_while_rcas_reads_it() {
             assert_eq!([texture.width(), texture.height()], sizes.output);
         }
     }
+}
+
+// Defect: RCAS over SMAA's output on a smaller scene, which samples it at
+// the output pixels' centres instead of reading a resample of it, samples
+// off those centres (half a pixel or a scene texel out), at the wrong size,
+// past the output's edge, or without the gamma-2 form RCAS works in.
+// Oracle, equivalence: the frame's resample to the output (the unsharpened
+// frame's capture), sharpened texel for texel by the same RCAS on display
+// colour at the output size, is what the sampled path computes, but for the
+// resample's half-float roundoff (2^-12 relative) that RCAS's weights (at
+// most 7 in sum) and the decode amplify: under 0.003 within 0..1.
+#[test]
+fn rcas_sampling_a_smaller_scene_sharpens_its_resample() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let output_size = [23, 17];
+    let sizes = Sizes {
+        render: [16, 12],
+        scene: [16, 12],
+        output: output_size,
+    };
+    let mut post = with_tables(
+        &device,
+        &queue,
+        Post::new(&device, Output::texture(HDR), sizes, false),
+    );
+    let exposure = exposure_texture(&device, &queue, 1.);
+    let scene = crate::test_support::hdr_texture(
+        &device,
+        &queue,
+        sizes.scene,
+        &textured_scene(sizes.scene),
+    );
+    let output = target(&device, "sampled RCAS output", output_size, HDR);
+    let resampled = target(&device, "resampled scene", output_size, HDR);
+    let compiler = crate::view::compile::Compiler::new(&device);
+    let frame = |post: &mut Post, sharpness| {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        post.present(
+            (&device, &compiler),
+            &queue,
+            &mut encoder,
+            &scene,
+            Presentation {
+                bloom: false,
+                smaa: Some(SmaaQuality::Medium),
+                capture: true,
+                spatial: false,
+                sharpness,
+            },
+            look(&exposure),
+            &output,
+            None,
+        );
+        if sharpness.is_none() {
+            encoder.copy_texture_to_texture(
+                post.tone_map.tone_mapped().texture().as_image_copy(),
+                resampled.texture().as_image_copy(),
+                resampled.texture().size(),
+            );
+        }
+        queue.submit([encoder.finish()]);
+        read(&device, &queue, post.tone_map.tone_mapped().texture(), 8)
+    };
+    frame(&mut post, None);
+    let sampled = frame(&mut post, Some(0.8));
+    let inputs = inputs::Inputs::new(&device);
+    let mut mapper = tone_map::ToneMap::new(&device, &inputs, Output::texture(HDR), output_size);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    mapper.present_final(
+        (&device, &compiler),
+        &queue,
+        &mut encoder,
+        &inputs,
+        &resampled,
+        post.bloom.halo(),
+        true,
+        tone_map::Final::Sharpen {
+            sharpness: 0.8,
+            input: tone_map::RcasInput::Display,
+        },
+        &output,
+        None,
+    );
+    queue.submit([encoder.finish()]);
+    let reference = read(&device, &queue, mapper.tone_mapped().texture(), 8);
+    let mut error = 0f32;
+    for (pixel, (a, b)) in sampled
+        .chunks_exact(8)
+        .zip(reference.chunks_exact(8))
+        .enumerate()
+    {
+        for channel in 0..3 {
+            let (a, b) = (half(&a[channel * 2..]), half(&b[channel * 2..]));
+            error = error.max((a - b).abs());
+            assert!(
+                (a - b).abs() < 0.003,
+                "pixel {}, {}, channel {channel}: sampled {a}, over the resample {b}",
+                pixel % 23,
+                pixel / 23
+            );
+        }
+    }
+    eprintln!("sampled RCAS against RCAS over the resample: max error {error}");
 }
 
 /// Binary16's +infinity, which an RGBA16F scene texel holds where radiance

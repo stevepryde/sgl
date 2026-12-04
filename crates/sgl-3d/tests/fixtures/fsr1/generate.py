@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regenerate FSR1 oracle bytes using pinned, unchanged AMD filter functions.
 Usage: python3 generate.py /path/to/FidelityFX-SDK/sdk/include/FidelityFX/gpu
-Requires clang++ with ext_vector_type and _Float16 (Apple Clang supports both).
+Requires clang++ with ext_vector_type (Apple Clang supports it).
 Only fixtures are generated; no network, SGL shader source, or SGL algorithm
 implementation is used. AMD source stays under its original MIT license.
 """
@@ -51,6 +51,8 @@ FfxFloat32x2 make_float2(FfxUInt32x2 v){return {(float)v.x,(float)v.y};}
 #define FFX_TRUE true
 #define FFX_FALSE false
 #define FSR_RCAS_LIMIT (0.25-(1.0/16.0))
+// As AMD's FSR2 and FSR3 RCAS define it (ffx_fsr2_rcas.h, ffx_fsr3upscaler_rcas.h).
+#define FSR_RCAS_DENOISE 1
 using std::max;
 using std::abs;
 float ffxAsFloat(uint32_t u){float f;memcpy(&f,&u,4);return f;}
@@ -86,7 +88,8 @@ int main(){
  ffxFsrPopulateEasuConstants(c0,c1,c2,c3,4,3,4,3,7,5);
  for(unsigned y=0;y<5;y++)for(unsigned x=0;x<7;x++) {
   ffxFsrEasuFloat(easu[y*7+x],FfxUInt32x2(x,y),c0,c1,c2,c3);
-  for(int c=0;c<3;c++)easu[y*7+x][c]=(float)(_Float16)easu[y*7+x][c];
+  // Stored as 10-bit UNORM, round to nearest.
+  for(int c=0;c<3;c++)easu[y*7+x][c]=std::nearbyint(std::clamp((float)easu[y*7+x][c],0.f,1.f)*1023.f)/1023.f;
  }
  for(auto c:easu)for(int i=0;i<3;i++)fwrite(&c[i],4,1,stdout);
  FfxUInt32x4 rcas={ffxAsUInt32(std::exp2(-.2f)),0,0,0};

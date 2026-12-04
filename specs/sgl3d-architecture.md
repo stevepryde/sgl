@@ -864,7 +864,7 @@ Stages run in one order, written in one place in `renderer`:
    pixel's luminance over its base, is kept whole. It keeps no history, and
    at contrasts of 1 it runs no pass, holds no target and takes no sample.
    Each view keeps local exposure's compute pipelines from its first active
-   frame. Post also builds each tone-map, copy, resample, EASU, decode and
+   frame. Post also builds each tone-map, copy, resample, EASU and
    sharpening pipeline on its first draw, including capture variants.
    These pipelines survive settings changes and resize for the view's lifetime.
    The post stage owns output encoding:
@@ -887,7 +887,8 @@ Stages run in one order, written in one place in `renderer`:
    held only while SMAA runs ([D-105](decisions.md)).
    With `Settings::upscaling` set to `Upscaling::On` and a scene smaller
    than the output, the same post stage runs AMD FSR1 EASU on the
-   tone-mapped scene, after SMAA when selected and before the final pass.
+   tone-mapped scene, after SMAA when selected: in the final pass where
+   nothing sharpens it, else into an output-size target RCAS reads.
    The stage owns its working transfer conversion; shared composition
    textures remain linear. `Off` is the default and keeps linear
    presentation; equal-size presentation bypasses spatial upscaling. The
@@ -898,15 +899,20 @@ Stages run in one order, written in one place in `renderer`:
    the output transfer and the dither, runs AMD's RCAS (`FsrRcasF`) over the
    display-referred image at the output size, in gamma 2 as FSR1 requires of
    its input, at `Settings::sharpness` on AMD's scale (2 − 2 × sharpness
-   stops of attenuation). It runs whichever antialiasing completed the
-   frame, and whether EASU, a linear resample or nothing brought the scene
-   to the output size. Nothing earlier sharpens: FSR2 and FSR3 are
+   stops of attenuation), with `FSR_RCAS_DENOISE` as AMD's FSR2 and FSR3
+   define it ([D-127](decisions.md)). It reads EASU's output, SMAA's at the
+   output size or sampled at the output's pixels from a smaller scene, or
+   else the scene tone mapped into an output-size target; the targets
+   EASU and tone mapping write for it hold gamma 2 at 10 bits. It runs
+   whichever antialiasing completed the frame, and whether EASU, a linear
+   resample or nothing brought the scene to the output size. Nothing earlier sharpens: FSR2 and FSR3 are
    dispatched without their RCAS. It follows motion blur, bloom, tone
    mapping, SMAA and EASU and precedes only the output transfer and the
    dither, as AMD places FSR1 after tone mapping and before noise, Bevy its
    sharpening after tone mapping, FXAA and SMAA, and Wicked Engine its
    sharpen filter after tone mapping. It keeps no history. Without it the
-   final pass presents as before, and EASU's output unsharpened.
+   final pass presents as before, and runs EASU itself under spatial
+   upscaling.
    Post holds full-size intermediate targets only for their active consumer,
    and releases disabled-path resources rather than retaining them in caches.
 

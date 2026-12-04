@@ -3751,3 +3751,47 @@ Use the [current specs](README.md) for implementation and the
   often along a curving field, sending such a tile to the weighted
   filter; a bilinear sample beside a silhouette mixes up to a texel of the
   other side's colour under the depth of its own texel.
+- **D-127** Decision, 2026-12-05 (#976): post's RCAS defines AMD's
+  `FSR_RCAS_DENOISE`, and post's FSR1 passes depart from Godot b130438's
+  (`effects/fsr_upscale.glsl`, the schedule D-61 kept) in three places:
+  unsharpened EASU runs in the final pass, RCAS samples SMAA's output on a
+  smaller scene where it read a resample of it, and the output-size images
+  RCAS reads hold FSR1's gamma 2 at 10 bits.
+  The denoise. Godot's FSR1 path, which post's RCAS ported, leaves
+  `FSR_RCAS_DENOISE` undefined, as `ffx_fsr1.h` does by default; AMD's FSR2
+  and FSR3 RCAS (`ffx_fsr2_rcas.h`, `ffx_fsr3upscaler_rcas.h`, SDK 1.1.4)
+  define it, and D-61 dispatches them without their RCAS. Post's one RCAS
+  now defines it for every mode, as AMD's code has it: the lobe is scaled
+  by 1 - nz/2, nz the centre's luma distance from its ring's mean over the
+  five taps' luma range through AMD's medium reciprocal, so a lone 1-pixel
+  spike is sharpened with half the lobe and an edge or gradient with most
+  of it. Where the five lumas are equal nz is 0 times that reciprocal of 0,
+  which is finite, so no guard is added. The FSR1 oracle fixture is
+  regenerated from AMD's header with the define (testing requirement 4).
+  The passes. Unsharpened, EASU wrote gamma 2 into an output-size RGBA16F
+  target that a second full-screen pass only squared and dithered; the
+  final pass now runs EASU and decodes it (`Final::Upscale`), which holds
+  no target. Sharpened over SMAA on a smaller scene, the frame was
+  resampled into an output-size RGBA16F target for RCAS to load; RCAS now
+  samples SMAA's output linearly at the output pixels' centres, clamped to
+  the output's edge as its loads clamp, which is RCAS over that resample
+  without it, to within the resample's half-float roundoff.
+  The format. EASU's target, read by RCAS, and the sharpening input, which
+  tone mapping writes where neither SMAA nor EASU gives RCAS an image, are
+  RGB10A2 UNORM in gamma 2, where they were RGBA16F (the sharpening input in
+  linear colour). The output is dithered at 8-bit sRGB steps, and a 10-bit
+  gamma-2 step is under two fifths of one across 0..1 (2.76 times finer at
+  the sRGB curve's linear toe, 4.5 near white), so the format loses nothing
+  the dither keeps; it halves the targets' memory and bandwidth, and RCAS
+  loads gamma 2 without a square root a tap. Tone mapping's scene-size
+  target stays RGBA16F linear, since SMAA reads it. Each FSR1 fragment
+  reads the scene's size once, not once a tap.
+  Measured on the owner's Mac, post alone at 3840×2160 (a 1920×1080 scene
+  where scaled), 60 frames after 5 of warm-up, three rounds, the builds
+  before and after run one after the other: EASU unsharpened 2.64 to
+  2.12 ms; tone mapping sharpened at the output size (High's default with
+  TAA) 1.55–1.68 to 1.45 ms; SMAA on a smaller scene sharpened 2.01–2.25 to
+  1.68–1.71 ms; EASU sharpened 2.67–2.73 to 2.63–2.70 ms, its saved
+  bandwidth taken by the denoise.
+  Rationale: AMD's RCAS as AMD ships it in the upscalers D-61 replaced, and
+  the same image from fewer and smaller output-size passes.
