@@ -205,7 +205,10 @@ impl MoverOptions {
 ///    nothing from the velocity.
 /// 7. **Snap.** A walking body is snapped to the ground where it ends
 ///    ([`snap_to_ground`](crate::snap_to_ground)), so it follows seams and
-///    small steps down.
+///    small steps down. One that ends beside a face it cannot stand on (the
+///    foot of a steep slope, the nose of a step lower than a round bottom's
+///    centre) keeps the floor under it, and meets that face as a wall on
+///    its next step.
 /// 8. **Velocity.** Every face the step met, in the order met, removes the
 ///    part of `velocity` that points into it, by the rules
 ///    [`slide`](crate::slide) applies to the motion it has left: a floor removes the part against

@@ -1,7 +1,11 @@
 //! The mover's step-up against walls, edges, sills and stairs (#989,
 //! physics.md 17), walked headless at a game's rate. A ball or a capsule
 //! used to make every step-up's move across `up` a fixed distance longer,
-//! which a wall it slid along turned into a run many times its speed.
+//! which a wall it slid along turned into a run many times its speed. And
+//! the floor a walking body keeps beside a face it cannot stand on (#1001,
+//! physics.md 13): a step's nose lower than a round bottom's centre, or the
+//! foot of a slope too steep to stand on, used to cost it its floor, and
+//! with it the step-up.
 //!
 //! Every expected value is geometry worked in the test, the same step run
 //! with no step height (the plain move a step-up is defined against), or a
@@ -30,11 +34,12 @@ const STEP_HEIGHT: f32 = 0.4;
 /// stands on or is stopped by (physics.md 19).
 const REST: f32 = 65.0 / 64.0;
 
-/// How high the steps, sills and stairs here rise: under the step height
-/// by more than a skin, and above the centre of every climber's round
-/// bottom, so a climber walking at one is stopped by its face. (One that
-/// meets an edge below its bottom's centre can come to rest beside it
-/// with no floor, before any step-up: #1001.)
+/// How high the steps, sills and stairs of the step-up tests rise: under
+/// the step height by more than a skin, and above the centre of every
+/// climber's round bottom, so a climber walking at one is stopped by its
+/// face and climbs by the step-up alone, whose every move those tests
+/// work out. (A round body meets a lower step's nose on its curve, and may
+/// roll onto it without a step-up: the low stairs further down.)
 const RISE: f32 = 0.35;
 
 fn config<V: Vector>(up: V, skin: f32, normal_threshold: f32) -> MoverConfig<V> {
@@ -764,13 +769,14 @@ fn stairs_are_climbed_one_at_a_time() {
     }
 }
 
-/// Defect: a round body that reports a step it did not climb, or is moved
-/// too far, at stairs lower than its bottom's centre, whose edges it meets
-/// on its curve: stairs 0.2 high under #989's capsule of radius 0.5, the
-/// slimmer one and the ball. Oracle: the requirement. Every step it
-/// reports raises it onto the next stair, and no step moves it further
-/// than its move and the reach across an edge. Whether it reaches the top
-/// is not asserted: #1001.
+/// Defect: a round body that reports a step it did not climb, is moved too
+/// far, or loses its floor (#1001), at stairs lower than its bottom's
+/// centre, whose edges it meets on its curve: stairs 0.2 high under #989's
+/// capsule of radius 0.5, the slimmer one and the ball. Oracle: the
+/// requirement. Every step it reports raises it onto the next stair, no
+/// step moves it further than its move and the reach across an edge, it
+/// stands on the ground or a stair after every step, and it reaches the
+/// landing and stands on it.
 #[wasm_bindgen_test(unsupported = test)]
 fn every_step_reported_at_low_stairs_climbs_one() {
     let world = stairs(0.2);
@@ -793,6 +799,10 @@ fn every_step_reported_at_low_stairs_climbs_one() {
                         before.position,
                         state.position
                     );
+                    assert!(
+                        state.floor.is_some(),
+                        "{context}, step {tick}: no floor at {state:?}"
+                    );
                     if contacts.stepped {
                         let stair = 10 + climbs;
                         climbs += 1;
@@ -810,6 +820,336 @@ fn every_step_reported_at_low_stairs_climbs_one() {
                     }
                 }
                 assert!(climbs <= 5, "{context}: {state:?}");
+                assert_eq!(state.floor.map(|floor| floor.id), Some(14), "{context}");
+                let gap = state.position.y - 5.0 * 0.2 - body.half_height;
+                assert!(
+                    (-1e-5..=SKIN * REST + 1e-5).contains(&gap),
+                    "{context}: {state:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Whether a round `body` at `position` rests on the ground (y = 0) beside
+/// the nose of a step, the edge along z at x = 2 and y = `rise`, where a
+/// fall would bring its bottom to touch the nose before the ground:
+/// geometry alone. Its bottom is within a resting body's gap of the
+/// ground, and its bottom's centre, a radius from the nose when they
+/// touch, would get there first.
+fn rests_beside_the_nose(body: &Body, position: Vec3, rise: f32) -> bool {
+    let foot = body.foot(position);
+    let back = 2.0 - foot.x;
+    if back <= 0.0 || back >= body.radius {
+        return false;
+    }
+    let to_ground = foot.y - body.radius;
+    let to_nose = foot.y - rise - (body.radius * body.radius - back * back).sqrt();
+    to_ground <= SKIN * REST + 1e-5 && (0.0..to_ground).contains(&to_nose)
+}
+
+/// Defect (#1001): a capsule walking at a step lower than its bottom's
+/// centre ends a move beside the step's nose, inside its skin and touching
+/// nothing, and is left with no floor for good: the ground probe met the
+/// nose, which is no floor, before the ground, so the body stopped walking
+/// and was never offered the step. Oracle: the requirement (a walking body
+/// stands on the floor under it, physics.md 13 and 17, and climbs a step
+/// no taller than its step height) and geometry. This is the issue's walk:
+/// a capsule of radius 0.5 from (1.47, 0.91, 0) at 1 a second, 30 degrees
+/// from straight at a step 0.3 high. Its fourth step ends where a fall of
+/// 3.4 mm would touch the nose and one of 4.4 mm the ground, with no wall
+/// met, which the test checks from the positions before it relies on it.
+/// The body has a floor after every step, climbs once, and ends standing
+/// on the step.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_capsule_left_beside_the_nose_of_a_low_step_keeps_its_floor_and_climbs() {
+    let rise = 0.3;
+    let world = [
+        ground(),
+        block(2, v3(2.0, 0.0, -60.0), v3(30.0, rise, 60.0)),
+    ];
+    let body = Body::capsule("capsule", 0.5, 0.4);
+    let walk = heading(30.0, 1.0);
+    let mut state = MoverState {
+        position: v3(1.47, 0.91, 0.0),
+        ..body.standing(0.0, 0.0)
+    };
+    let mut beside = 0;
+    let mut climbs = 0;
+    for tick in 0..90 {
+        let contacts = stride(&body, &mut state, &world, walk, STEP_HEIGHT);
+        let floor = state.floor.map(|floor| floor.id);
+        assert!(floor.is_some(), "step {tick}: no floor at {state:?}");
+        if !contacts.wall && rests_beside_the_nose(&body, state.position, rise) {
+            beside += 1;
+            assert_eq!(floor, Some(1), "step {tick}: {state:?}");
+        }
+        if contacts.stepped {
+            climbs += 1;
+            assert_eq!(floor, Some(2), "step {tick}: {state:?}");
+        }
+    }
+    assert!(beside > 0, "no step ended beside the nose: {state:?}");
+    assert_eq!(climbs, 1, "{state:?}");
+    assert_eq!(state.floor.map(|floor| floor.id), Some(2), "{state:?}");
+    assert!(state.position.x > 2.0 + body.radius, "{state:?}");
+    let gap = state.position.y - rise - body.half_height;
+    assert!((-1e-5..=SKIN * REST + 1e-5).contains(&gap), "{state:?}");
+}
+
+/// The issue's two capsules: radius 0.5 and radius 0.3.
+fn capsules() -> [Body; 2] {
+    [
+        Body::capsule("capsule", 0.5, 0.4),
+        Body::capsule("slim capsule", 0.3, 0.6),
+    ]
+}
+
+/// Defect (#1001): of 200 walks of a capsule up five stairs `rise` high,
+/// up to 45 ended stranded beside a stair's nose with no floor (45, 17 and
+/// 6 at 0.2, 0.25 and 0.3 under a radius of 0.5; 17 and 7 at 0.15 and 0.2
+/// under 0.3). Oracle: the requirement (a walking body stands on the floor
+/// under it, physics.md 13 and 17). The issue's sweep: each capsule walks
+/// at 0 to 60 degrees and 0.25 to 4 a second from eight starts 3.7 mm
+/// apart, until it stands on the landing or has had time to walk 3.6
+/// across the 2.4 of stairs. It has a floor after every step. The sweep
+/// must keep meeting the defect's place, a step that ends, having met no
+/// wall, where the body would touch the first stair's nose before the
+/// ground: counted from the positions, and asserted where the issue found
+/// strandings. Reaching the landing is asserted for the walks of
+/// `every_step_reported_at_low_stairs_climbs_one` only: here a few walks
+/// stop on a stair's nose with their floor, another defect (#1011).
+fn low_stairs_never_cost_a_capsule_its_floor(rise: f32, meets_the_nose: [bool; 2]) {
+    let world = stairs(rise);
+    for (body, meets) in capsules().into_iter().zip(meets_the_nose) {
+        let mut beside = 0;
+        for degrees in [0.0, 15.0, 30.0, 45.0, 60.0] {
+            for speed in [0.25, 0.5, 1.0, 2.0, 4.0] {
+                for start in 0..8u8 {
+                    let x = 2.0 - body.radius - SKIN - 0.02 - 0.0037 * f32::from(start);
+                    let context = format!("{}, {degrees} degrees at {speed} from {x}", body.name);
+                    let walk = heading(degrees, speed);
+                    let mut state = body.standing(x, 0.0);
+                    let ticks = (3.6 / (walk.x * DT)) as usize;
+                    for tick in 0..ticks {
+                        let contacts = stride(&body, &mut state, &world, walk, STEP_HEIGHT);
+                        let floor = state.floor.map(|floor| floor.id);
+                        assert!(
+                            floor.is_some(),
+                            "{context}, step {tick}: no floor at {state:?}"
+                        );
+                        if floor == Some(14) {
+                            break;
+                        }
+                        if !contacts.wall && rests_beside_the_nose(&body, state.position, rise) {
+                            beside += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            !meets || beside > 0,
+            "{}, rise {rise}: no step ended beside a nose",
+            body.name
+        );
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn stairs_0_15_high_never_cost_a_capsule_its_floor() {
+    low_stairs_never_cost_a_capsule_its_floor(0.15, [false, true]);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn stairs_0_2_high_never_cost_a_capsule_its_floor() {
+    low_stairs_never_cost_a_capsule_its_floor(0.2, [true, true]);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn stairs_0_25_high_never_cost_a_capsule_its_floor() {
+    low_stairs_never_cost_a_capsule_its_floor(0.25, [true, false]);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn stairs_0_3_high_never_cost_a_capsule_its_floor() {
+    low_stairs_never_cost_a_capsule_its_floor(0.3, [true, false]);
+}
+
+/// A ramp falling toward +x at `degrees` from level to meet the ground on
+/// the line x = `foot`, uniform along z, id 3.
+fn ramp_down_to(foot: f32, degrees: f32) -> Collider<Vec3> {
+    let angle = degrees.to_radians();
+    let normal = v3(angle.sin(), angle.cos(), 0.0);
+    // The box is centred on (-4, 3); the plane passes through (foot, 0).
+    let offset = normal.x * (foot + 4.0) + normal.y * (0.0 - 3.0);
+    block(3, v3(-10.0, 0.0, -60.0), v3(2.0, 6.0, 60.0)).with_cut(Cut::new(normal, offset))
+}
+
+/// Defect (#1001): a capsule that comes down a ramp into a low step is
+/// held at the step's nose above the ramp's foot, further up than a body
+/// rests, and is left with no floor: up to 12 of 120 walks stranded there
+/// once a body resting beside a nose kept its floor. Oracle: the
+/// requirement (the nose is the edge of the step's top, beside the body
+/// and not under it, so the body stands on the floor under it within the
+/// snap distance, physics.md 13, and climbs the step, 17). A walkable ramp
+/// meets the ground at or just before a step from x = 2; each capsule
+/// walks down it at 0 to 60 degrees and 0.25 to 4 a second, from eight
+/// starts 3.7 mm apart. It has a floor
+/// after every step, and ends standing on the step.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_ramp_down_into_a_low_step_is_walked_onto_the_step() {
+    let [wide, slim] = capsules();
+    let valleys = [
+        (wide, 20.0, 0.3, 1.8),
+        (slim, 20.0, 0.15, 1.8),
+        (slim, 30.0, 0.2, 1.8),
+        (slim, 30.0, 0.3, 2.0),
+    ];
+    for (body, slope, rise, foot) in valleys {
+        let ramp = ramp_down_to(foot, slope);
+        let step = block(2, v3(2.0, 0.0, -60.0), v3(30.0, rise, 60.0));
+        let world = [ground(), step, ramp];
+        let (sin, cos) = slope.to_radians().sin_cos();
+        for degrees in [0.0, 30.0, 60.0] {
+            for speed in [0.25, 1.0, 4.0] {
+                for start in 0..8u8 {
+                    let x = foot - 0.9 - 0.0037 * f32::from(start);
+                    let context = format!(
+                        "{}, a {slope} degree ramp to {foot}, rise {rise}, {degrees} degrees \
+                         at {speed} from {x}",
+                        body.name
+                    );
+                    // On the ramp: its bottom's centre a radius and a skin
+                    // from the plane through (foot, 0).
+                    let height = (foot - x) * sin / cos + (body.radius + SKIN) / cos;
+                    let mut state = MoverState {
+                        position: v3(x, height + body.half_height - body.radius, 0.0),
+                        velocity: Vec3::ZERO,
+                        floor: Some(Floor {
+                            normal: v3(sin, cos, 0.0),
+                            id: 3,
+                        }),
+                    };
+                    let walk = heading(degrees, speed);
+                    let ticks = (2.0 / (walk.x * DT)) as usize;
+                    for tick in 0..ticks {
+                        stride(&body, &mut state, &world, walk, STEP_HEIGHT);
+                        assert!(
+                            state.floor.is_some(),
+                            "{context}, step {tick}: no floor at {state:?}"
+                        );
+                    }
+                    assert_eq!(state.floor.map(|floor| floor.id), Some(2), "{context}");
+                    assert!(state.position.x > 2.0 + body.radius, "{context}: {state:?}");
+                    let gap = state.position.y - rise - body.half_height;
+                    assert!(
+                        (-1e-5..=SKIN * REST + 1e-5).contains(&gap),
+                        "{context}: {state:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Defect (#1001, at a slope): a body walking on level ground into the
+/// foot of a slope too steep to stand on ends a move inside the slope's
+/// skin, where its ground probe meets the slope before the ground, and is
+/// left with no floor: a box, a capsule and a ball alike, in 25 to 82 of
+/// 240 walks at a 50 degree slope. And the rule that must survive the fix
+/// (0.14.0): a slope too steep to stand on is never the floor, and gives a
+/// body no height. Oracle: physics.md 13 and 16. Each body walks at the
+/// slope of `a_slope_too_steep_to_stand_on_...` from 0.02 short of its
+/// foot. After every step it stands on the ground, never on the slope,
+/// and its bottom is no higher than a body rests.
+#[wasm_bindgen_test(unsupported = test)]
+fn the_foot_of_a_steep_slope_never_costs_a_walking_body_its_floor() {
+    for steep in [50.0, 63.0, 85.0] {
+        let world = [ground(), slope(2, steep)];
+        for body in Body::all() {
+            for degrees in [0.0, 30.0, 60.0] {
+                for speed in [0.25, 1.0, 4.0] {
+                    for start in 0..4u8 {
+                        let x = 2.0 - body.half_width - SKIN - 0.02 - 0.0037 * f32::from(start);
+                        let context = format!(
+                            "{}, a {steep} degree slope, {degrees} degrees at {speed} from {x}",
+                            body.name
+                        );
+                        let walk = heading(degrees, speed);
+                        let mut state = body.standing(x, 0.0);
+                        for tick in 0..60 {
+                            stride(&body, &mut state, &world, walk, STEP_HEIGHT);
+                            assert_eq!(
+                                state.floor.map(|floor| floor.id),
+                                Some(1),
+                                "{context}, step {tick}: {state:?}"
+                            );
+                            let gap = state.position.y - body.half_height;
+                            assert!(
+                                (-1e-5..=SKIN * REST + 1e-5).contains(&gap),
+                                "{context}, step {tick}: {state:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The rule of 0.14.0 that the fix for #1001 must keep, at the mover: a
+/// snap never reaches a floor through a slope under the body. Defect: a
+/// ground probe that looks past any face for the floor stands a body on
+/// the ground while a steep slope still holds it above it. Oracle:
+/// physics.md 13 (past a slope, a body is on the floor only where it
+/// already rests on it, within twice the skin). A kerb 0.08 high ends in a
+/// chamfer too steep to stand on, falling 2 in 1 from (2, 0.08) to the
+/// ground at x = 2.04, which runs on under it: within the 0.1 probe of a
+/// body on the kerb. A box and a small ball walk off the kerb over the
+/// chamfer. Whenever either is said to stand on the ground, its bottom is
+/// within twice the skin of it; and it ends resting on the ground.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_walk_off_a_chamfered_kerb_stands_on_the_ground_only_once_down() {
+    let top = 0.08;
+    let normal = v3(2.0, 1.0, 0.0) / 5.0f32.sqrt();
+    let (min, max) = (v3(-10.0, 0.0, -60.0), v3(2.04, top, 60.0));
+    let centre = (min + max) * 0.5;
+    let offset = normal.x * (2.0 - centre.x) + normal.y * (top - centre.y);
+    let kerb = block(2, min, max).with_cut(Cut::new(normal, offset));
+    let world = [ground(), kerb];
+    for body in [Body::cuboid(), Body::ball(0.1)] {
+        for degrees in [0.0, 30.0] {
+            for speed in [0.25, 0.5, 1.0] {
+                for start in 0..8u8 {
+                    let x = 2.0 - body.half_width - 0.1 - 0.0037 * f32::from(start);
+                    let context = format!("{}, {degrees} degrees at {speed} from {x}", body.name);
+                    let walk = heading(degrees, speed);
+                    let mut state = MoverState {
+                        position: v3(x, top + body.half_height + SKIN, 0.0),
+                        velocity: Vec3::ZERO,
+                        floor: Some(Floor {
+                            normal: Vec3::Y,
+                            id: 2,
+                        }),
+                    };
+                    let ticks = ((2.0 * body.half_width + 0.5) / (walk.x * DT)) as usize;
+                    for tick in 0..ticks {
+                        stride(&body, &mut state, &world, walk, 0.0);
+                        let gap = state.position.y - body.half_height;
+                        assert!(
+                            state.floor.map(|floor| floor.id) != Some(1)
+                                || gap <= 2.0 * SKIN + 1e-5,
+                            "{context}, step {tick}: on the ground from {gap} above it"
+                        );
+                    }
+                    assert_eq!(state.floor.map(|floor| floor.id), Some(1), "{context}");
+                    let gap = state.position.y - body.half_height;
+                    assert!(
+                        (-1e-5..=SKIN * REST + 1e-5).contains(&gap),
+                        "{context}: {state:?}"
+                    );
+                }
             }
         }
     }

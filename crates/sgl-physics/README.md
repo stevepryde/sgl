@@ -413,7 +413,9 @@ After a floor (a face within `normal_threshold` of `up`, a walkable ramp
 included) the motion keeps all of its part across `up`, so ramps and
 landings do not slow a body; after a wall or a ceiling (a ramp too steep to
 stand on included) it slides along the face. Between two faces it follows
-their crease. `snap_to_ground` keeps a body on a ramp it walks down.
+their crease. `snap_to_ground` keeps a body on a ramp it walks down, and
+on the ground beside a step's nose or at the foot of a slope too steep to
+stand on; it never takes a body past such a slope to a floor further down.
 `Contacts` reports floor, wall and ceiling contacts, the last floor,
 ceiling and wall normals and the ids of the last floor, wall and ceiling
 met.

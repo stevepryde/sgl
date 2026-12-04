@@ -616,7 +616,7 @@ fn seeded_round_walks_through_fixed_levels_are_target_independent() {
     );
     assert_eq!(
         mover_2d,
-        "e25c5dca41c3b7d596decde00addc08f187606611644e5f8d5e0ec97a315d6d9"
+        "07c361c26f2a1a5ec09dbcf5815e521ea2cd78083dab05d5e307810394f0d127"
     );
     assert_eq!(
         mover_3d,

@@ -4291,3 +4291,53 @@ Use the [current specs](README.md) for implementation and the
   Rationale: the tolerance follows what its error follows, a pixel's span,
   under both projections, and upstream's line is kept where its assumption
   holds.
+- **D-137** Decision, 2026-12-05 (#1001): a ground snap whose probe is
+  stopped by a face that is not a floor still finds the floor of a body
+  that face is beside (physics.md 13). The body never moves; it is on the
+  ground where it already rests on a floor, one its probe would touch
+  within twice `skin` along the floor's normal, or, where the face is the
+  edge of a floor face (a step's nose, which a whole box reports), on the
+  floor under it within `snap_distance`. It amends #915's rule (0.14.0)
+  that the probe ended at the first face it met, and keeps what that rule
+  was for: a snap never moves a body into a steeper face or past it, and a
+  body over a steep slope is not on a floor further down than it rests
+  from.
+  Before. A move stops only where the shapes would touch, so it can end
+  anywhere inside a face's skin having met nothing. Beside a face that
+  leans toward `up` and is too steep to stand on, the probe then met that
+  face before the ground the body rested on: no floor, so the body stopped
+  walking, was offered no step-up, and hung there while it was pushed
+  (#1012). Measured at 60 steps a second with a skin of 0.01, 200 walks
+  each of a capsule up five stairs at 0 to 60 degrees and 0.25 to 4 a
+  second: 42, 13 and 5 ended with no floor at rises of 0.2, 0.25 and 0.3
+  under a radius of 0.5, and 18 and 7 at 0.15 and 0.2 under 0.3. It was
+  not a round body's defect alone: of 240 walks on level ground into the
+  foot of a 50 degree slope, a box lost its floor in 82, a capsule in 72
+  and a ball in 65.
+  Now. None of those walks is without a floor after any step. The edge
+  rule is for a body held further up than it rests: of 120 walks of a
+  capsule down a ramp into a low step, up to 12 still ended with no floor
+  under the resting rule alone, and none does with both.
+  Frozen values: the digest of the 2D round body's mover walk in
+  `tests/sgl-physics/tests/parity.rs` is refrozen, the same on native and
+  `wasm32`; every other digest stands, the box walks' among them. It is a
+  breaking change as D-96 says: a step that ends beside such a face
+  reports a floor where it reported none, and the steps after it differ.
+  Not taken: looking past any face for a floor within `snap_distance`,
+  which stands a body on the ground while a steep chamfer still holds it
+  above it; offering the step-up on the next step to a body that lost its
+  floor, which needs a state `MoverState` does not carry and still
+  reports no floor for a body resting on the ground; sliding the probe
+  along the face, which moves a body across `up` in its snap, against its
+  walk, and can settle into a cycle that never meets the nose; and a
+  resting reach of exactly the skin and its sixty-fourth, which a round
+  body's contact against a large collider exceeds (19).
+  Cost: one more sweep, on the steps whose probe meets a face that is not
+  a floor first.
+  Accepted limits: only a whole box reports the edge of its floor face,
+  so a step that is a cut box, a convex shape or a surface's triangles
+  grounds a body beside its nose only where it rests; a body held at a
+  nose it cannot climb is on the floor under it though up to
+  `snap_distance` above it; a few walks up low stairs still stop on a
+  stair's nose, with their floor (#1011); and a body in the air pushed at
+  such a face still hangs (#1012).

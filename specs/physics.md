@@ -212,8 +212,20 @@ surfaces (#922) is planned in #914 and is not available until it lands.
     body pushed into a wall keeps its whole fall and its whole run along
     the wall; after a floor contact, it turns it along the face (16,
     Ramps). `snap_to_ground` probes `snap_distance` along `-up`, grounds
-    only on a floor-classified face met first (a steeper face met first
-    leaves the body where it is), and backs off along its probe. A
+    on a floor-classified face met first, and backs off along its probe.
+    A steeper face met first (a slope too steep to stand on, or the nose
+    of a step met on a round bottom) leaves the body where it is: a snap
+    never moves a body into such a face or past it, and never grounds one
+    on a floor further down a slope under it. The body is then on the
+    ground, without moving, only where that face is beside it: where it
+    already rests on a floor, one its probe would touch within twice
+    `skin` along the floor's normal (a body at the foot of a steep slope,
+    or beside a step); or where the face is the edge of a floor face (a
+    step's nose is the edge of its top, which a whole box reports, 19)
+    and a floor lies under the body within `snap_distance` (a body held
+    at a step's nose over the foot of a ramp). A cut box, a round or
+    convex collider and a surface's ridge report no such edge, and ground
+    a body beside them only where it rests. A
     one-way platform blocks a body within `skin` (plus rounding) below its
     floor face, never a body deeper inside it. A motion, position or body
     size that is not finite moves nothing and reports no contact, and so
@@ -472,7 +484,10 @@ surfaces (#922) is planned in #914 and is not available until it lands.
       the body may overhang until its trailing edge reaches the edge, and
       motion along the edge is kept;
     - nudges a body off the soft colliders it overlaps (21);
-    - snaps a walking body to the ground where it ends;
+    - snaps a walking body to the ground where it ends (13). A walking
+      body that ends a move beside a face it cannot stand on, inside its
+      skin and having touched nothing, keeps the floor under it, so its
+      next step meets that face as a wall and may climb it;
     - removes from `velocity`, for every face the step met in the order
       met, the part that points into it, by the rules `slide` applies to
       the motion it has left (13, 16): a floor removes the part against
@@ -1088,6 +1103,16 @@ surfaces (#922) is planned in #914 and is not available until it lands.
   soft crowd, two boats and a pickup hold
   (`tests/sgl-physics/tests/scenarios_moving.rs`). The parity fixtures
   include a seeded walk among a lift, a door, soft bodies and a sensor.
+- The step-up and ground-snap tests in
+  `tests/sgl-physics/tests/step_up.rs` and `src/slide.rs` hold: a wall, a
+  pillar or a steep slope is walked along as with no step height; a round
+  body climbs a step met at any angle by the stated move; a ball resting
+  beside a step's nose, or held at one within the snap distance of the
+  ground, and a box resting at the foot of a steep slope stand on the
+  ground without moving, and a body over a steep slope does not, however
+  long the probe; and capsules walking up low stairs, down a ramp into a
+  low step and into the foot of a steep slope have a floor after every
+  step.
 - The mover's requirements hold in 2D and 3D
   (`tests/sgl-physics/tests/mover.rs`), and so do the game scenarios of a
   voxel walker through a `CellWorld`, on ramps included, and a 2D platformer

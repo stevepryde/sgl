@@ -262,6 +262,10 @@ pub(crate) enum Rule<'a, V> {
     /// and [`move_and_collide`]: an embedded body may not go deeper, and a
     /// one-way platform blocks only motion into its floor face.
     Move(&'a MoverConfig<V>),
+    /// The ground snap's look for the floor past a face that is not one
+    /// ([`snap_to_ground`](crate::snap_to_ground)): as `Move`, and only a
+    /// contact whose normal is a floor's blocks.
+    Floor(&'a MoverConfig<V>),
 }
 
 /// The first contact of `body`, now at `origin + offset`, moving by `delta`,
@@ -277,6 +281,32 @@ pub(crate) fn first_contact<V: Vector, W: World<V> + ?Sized>(
     mask: u32,
     rule: Rule<'_, V>,
 ) -> Result<Option<Hit<V>>, Unanswered> {
+    Ok(first_met(body, origin, offset, delta, world, mask, rule)?.map(|met| met.hit))
+}
+
+/// A first contact and what the ground snap reads of the place it was made.
+#[derive(Clone, Copy)]
+pub(crate) struct Met<V> {
+    /// The contact.
+    pub hit: Hit<V>,
+    /// The contact lies on a floor face of the collider met: its normal is
+    /// a floor's, or, where a round or convex body meets a whole box's edge
+    /// along a normal that leans off it, one of the box's faces that edge
+    /// belongs to is a floor (a step's nose is the edge of its top). Always
+    /// false under [`Rule::Cast`], which knows no up axis.
+    pub on_floor_face: bool,
+}
+
+/// [`first_contact`], with the place the contact was made ([`Met`]).
+pub(crate) fn first_met<V: Vector, W: World<V> + ?Sized>(
+    body: &Shape<V>,
+    origin: V,
+    offset: V,
+    delta: V,
+    world: &W,
+    mask: u32,
+    rule: Rule<'_, V>,
+) -> Result<Option<Met<V>>, Unanswered> {
     let half = body.half_extents();
     let at = origin + offset;
     let (start_min, start_max) = (at - half, at + half);
@@ -288,7 +318,7 @@ pub(crate) fn first_contact<V: Vector, W: World<V> + ?Sized>(
     let mut best: Option<Candidate<V>> = None;
     // The mover's sweeps pass a soft collider: it nudges a body after its
     // move instead of stopping it.
-    let passes_soft = matches!(rule, Rule::Move(_));
+    let passes_soft = matches!(rule, Rule::Move(_) | Rule::Floor(_));
     let mut consider = |collider: &Collider<V>| {
         if collider.layers & mask == 0 || !collider.kind.blocks() || !collider.occupies() {
             return;
@@ -315,10 +345,18 @@ pub(crate) fn first_contact<V: Vector, W: World<V> + ?Sized>(
         }
     };
     world.colliders_along(start_min - pad, start_max + pad, delta, &mut consider)?;
-    Ok(best.map(|best| Hit {
-        t: best.contact.t,
-        normal: best.contact.normal,
-        id: best.id,
+    Ok(best.map(|best| Met {
+        hit: Hit {
+            t: best.contact.t,
+            normal: best.contact.normal,
+            id: best.id,
+        },
+        on_floor_face: match rule {
+            Rule::Cast => false,
+            Rule::Move(config) | Rule::Floor(config) => {
+                best.contact.meets(|normal| config.is_floor(normal))
+            }
+        },
     }))
 }
 
@@ -349,7 +387,7 @@ fn contact<V: Vector>(
                 body, delta, target, cut, rel, allowance, TIE_ORDER, tolerance, into,
             );
         }
-        Rule::Move(config) => config,
+        Rule::Move(config) | Rule::Floor(config) => config,
     };
     let order = config.tie_order();
     let tolerance = Tolerance::Skin(config.skin());
@@ -382,7 +420,9 @@ fn contact<V: Vector>(
     if one_way && !contact.meets(blocks_one_way) {
         return None;
     }
-    on_surface(contact, target, delta)
+    let contact = on_surface(contact, target, delta)?;
+    let passed = matches!(rule, Rule::Floor(_)) && !config.is_floor(contact.normal);
+    (!passed).then_some(contact)
 }
 
 /// A mover's `contact` with `target` as a surface's triangle makes it: on

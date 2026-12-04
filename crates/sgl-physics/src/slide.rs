@@ -2,7 +2,7 @@
 
 use crate::config::MoverConfig;
 use crate::contacts::Contacts;
-use crate::query::{Hit, Rule, first_contact};
+use crate::query::{Hit, Rule, first_contact, first_met};
 use crate::shape::Shape;
 use crate::space::{self, Vector};
 use crate::world::{Unanswered, World};
@@ -347,14 +347,31 @@ fn crease<V: Vector>(motion: V, a: V, b: V) -> V {
 ///
 /// Only a floor-classified face grounds the body, so a body rising through a
 /// one-way platform is never pulled back onto its underside. A soft
-/// collider is never ground, and every collider is taken where it stands. The probe
-/// stops at whatever it meets first: when that is not a floor (a slope too
-/// steep to stand on, beside a body at its foot), the body is not on the
-/// ground and does not move. After a move that walked off a small lip or
-/// down a ramp, it keeps a body on the ground across seams, down steps and
-/// down walkable slopes instead of dropping it into a fall. It backs off
-/// `skin` along its probe, and breaks ties between axes, as a move does. A
-/// position or body size that is not finite, or a probe whose end `f32`
+/// collider is never ground, and every collider is taken where it stands.
+/// After a move that walked off a small lip or down a ramp, it keeps a body
+/// on the ground across seams, down steps and down walkable slopes instead
+/// of dropping it into a fall. It backs off `skin` along its probe, and
+/// breaks ties between axes, as a move does.
+///
+/// The probe stops at whatever it meets first. When that is not a floor (a
+/// slope too steep to stand on, or the nose of a step a round body meets on
+/// its curve), the body does not move: a snap never takes a body into such
+/// a face or past it. The body is then on the ground only where that face
+/// is beside it and a floor is under it, which the contacts report without
+/// a translation:
+///
+/// - it already rests on a floor, one its probe would touch within twice
+///   `skin` along the floor's normal, as a body does at the foot of a steep
+///   slope or beside a step; or
+/// - the face is the edge of a floor face (a step's nose is the edge of its
+///   top, which a whole box reports) and a floor lies within `snap_distance`
+///   under the body, as under one held at a step's nose over the foot of a
+///   ramp.
+///
+/// A body on a steep slope with a floor further down than it rests from is
+/// not on the ground.
+///
+/// A position or body size that is not finite, or a probe whose end `f32`
 /// cannot hold, moves nothing and reports no contact.
 pub fn snap_to_ground<V: Vector, W: World<V> + ?Sized>(
     body: &Shape<V>,
@@ -385,16 +402,39 @@ pub(crate) fn ground<V: Vector, W: World<V> + ?Sized>(
     }
     let mut contacts = Contacts::asked(probe);
     let rule = Rule::Move(config);
-    let Some(hit) = first_contact(body, origin, offset, probe, world, mask, rule)? else {
+    let Some(met) = first_met(body, origin, offset, probe, world, mask, rule)? else {
         return Ok(Some((V::ZERO, contacts)));
     };
-    if !config.is_floor(hit.normal) {
-        return Ok(Some((V::ZERO, contacts)));
+    let hit = met.hit;
+    if config.is_floor(hit.normal) {
+        let safe = back_off(probe, &hit, config.skin());
+        contacts.effective = safe;
+        contacts.record(&hit, config);
+        return Ok(Some((safe, contacts)));
     }
-    let safe = back_off(probe, &hit, config.skin());
-    contacts.effective = safe;
-    contacts.record(&hit, config);
-    Ok(Some((safe, contacts)))
+    // A face that is not a floor stops the probe, and the body stays where
+    // it is. It still stands on the floor under it when that face is beside
+    // it: the edge of a floor face, or any face beside a body that already
+    // rests on the floor.
+    let rule = Rule::Floor(config);
+    if let Some(floor) = first_contact(body, origin, offset, probe, world, mask, rule)?
+        && (met.on_floor_face || rests_on(probe, &floor, config.skin()))
+    {
+        contacts.record(&floor, config);
+    }
+    Ok(Some((V::ZERO, contacts)))
+}
+
+/// Whether a body already rests on the floor its ground probe would touch
+/// at `floor`: the probe reaches it within twice `skin` along the floor's
+/// normal. A body rests a `skin` from a floor, less whatever of that gap a
+/// move closed before it was stopped, and more by what a contact varies by
+/// (a round body's by a share of its slop, `specs/physics.md` 19). Twice
+/// the skin holds every one of them, and is the reach within which
+/// [`find_ledge`](crate::find_ledge) takes a body to be pressed against a
+/// wall.
+fn rests_on<V: Vector>(probe: V, floor: &Hit<V>, skin: f32) -> bool {
+    floor.t * space::dot(probe, floor.normal).abs() <= 2.0 * skin
 }
 
 /// Stops on the swept segment with a `skin` gap along the contact normal.
@@ -412,7 +452,7 @@ mod tests {
     use super::*;
     use crate::collider_set::ColliderSet;
     use crate::config::MoverSettings;
-    use crate::shape::{ALL_LAYERS, Collider, ColliderKind};
+    use crate::shape::{ALL_LAYERS, Collider, ColliderKind, Cut};
     use sgl_core::SplitMix64;
     use sgl_core::math::{Vec2, Vec3};
     use wasm_bindgen_test::wasm_bindgen_test;
@@ -1491,6 +1531,237 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// What a ground probe asks of a round or box body beside a face it
+    /// cannot stand on (#1001): the mover's settings in the issue, in a
+    /// world whose `up` is `(0, sign)`.
+    fn beside(sign: f32, snap_distance: f32) -> MoverConfig<Vec2> {
+        settings(Vec2::new(0.0, sign), SKIN, snap_distance, 0.7, 1e-4)
+    }
+
+    /// The box from `min` to `max` in a y-up world, mirrored into the world
+    /// whose `up` is `(0, sign)`.
+    fn mirrored(id: u64, min: Vec2, max: Vec2, sign: f32) -> Collider<Vec2> {
+        let center = (min + max) * 0.5;
+        Collider::new(
+            id,
+            Shape::Box {
+                half: (max - min) * 0.5,
+            },
+            Vec2::new(center.x, center.y * sign),
+        )
+    }
+
+    /// The ground, its top at y = 0, and a step from x = 2 whose top is at
+    /// `rise`.
+    fn ground_and_step(ground: u64, step: u64, rise: f32, sign: f32) -> [Collider<Vec2>; 2] {
+        [
+            mirrored(ground, Vec2::new(-20.0, -1.0), Vec2::new(20.0, 0.0), sign),
+            mirrored(step, Vec2::new(2.0, 0.0), Vec2::new(20.0, rise), sign),
+        ]
+    }
+
+    /// Where a ball of `radius` is, `gap` above the ground and beside the
+    /// step's nose at (2, `rise`), when a fall of `drop` brings it to touch
+    /// the nose: its centre is then `radius` from the nose, so it is
+    /// `sqrt(radius² - (radius + gap - drop - rise)²)` back from it.
+    fn beside_the_nose(radius: f32, rise: f32, gap: f32, drop: f32, sign: f32) -> Vec2 {
+        let above = radius + gap - drop - rise;
+        let back = (radius * radius - above * above).sqrt();
+        Vec2::new(2.0 - back, (radius + gap) * sign)
+    }
+
+    /// The first face a ground probe of `body` at `at` meets, as a move
+    /// meets it.
+    fn probed(
+        body: &Shape<Vec2>,
+        at: Vec2,
+        world: &[Collider<Vec2>],
+        config: &MoverConfig<Vec2>,
+    ) -> Hit<Vec2> {
+        let probe = -config.up() * config.snap_distance();
+        crate::query::move_and_collide(body, at, probe, world, ALL_LAYERS, config)
+            .expect("a slice answers")
+            .1
+            .expect("the probe meets something")
+    }
+
+    /// Defect (#1001): a ball beside a step lower than its centre, resting
+    /// on the ground, is told it has no floor: its probe meets the step's
+    /// nose on its curve before the ground, the nose is no floor, and the
+    /// probe ended there. Oracle: physics.md 13 (a body that rests on a
+    /// floor beside a face that is not one is on that floor, and does not
+    /// move) and geometry. The ball is `gap` above the ground, anywhere a
+    /// resting body is (half a skin, a skin, a skin and its sixty-fourth),
+    /// and placed so that it would touch the nose after falling half of
+    /// `gap`, before the ground, along a normal that leans more than a
+    /// floor may (each step here is under the ball's centre by more than
+    /// 0.7 of its radius). The answer is the same whichever collider has
+    /// the lower id, and in a y-down world.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn a_ball_resting_beside_a_step_nose_stands_on_the_ground_under_it() {
+        let steps = [(0.5, 0.2), (0.5, 0.25), (0.5, 0.3), (0.3, 0.15), (0.3, 0.2)];
+        for sign in [1.0, -1.0] {
+            let config = beside(sign, 0.1);
+            for (ground, step) in [(1, 2), (2, 1)] {
+                for (radius, rise) in steps {
+                    for gap in [0.5 * SKIN, SKIN, SKIN * 65.0 / 64.0] {
+                        let context = format!(
+                            "up {sign}, ground {ground}, radius {radius}, rise {rise}, gap {gap}"
+                        );
+                        let ball = Shape::Ball { radius };
+                        let world = ground_and_step(ground, step, rise, sign);
+                        let at = beside_the_nose(radius, rise, gap, 0.5 * gap, sign);
+                        let first = probed(&ball, at, &world, &config);
+                        assert_eq!(first.id, step, "{context}: the nose is not met first");
+                        assert!(!config.is_floor(first.normal), "{context}: {first:?}");
+
+                        let (moved, contacts) =
+                            snap_to_ground(&ball, at, &world[..], ALL_LAYERS, &config)
+                                .expect("a slice answers");
+                        assert_eq!(moved, Vec2::ZERO, "{context}");
+                        assert!(contacts.floor, "{context}: no floor under {at}");
+                        assert_eq!(contacts.last_floor_id, Some(ground), "{context}");
+                        // The kernel's normal is unit to within a few units
+                        // in the last place.
+                        let level = space::dot(contacts.last_floor_normal, config.up());
+                        assert!(level > 1.0 - 1e-6, "{context}: {contacts:?}");
+                        assert!(!contacts.wall && !contacts.ceiling, "{context}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Defect (#1001): a ball held at a step's nose above the ground (it
+    /// came down a ramp into the step, or off a lip) is told it has no
+    /// floor, so the mover stops walking it and it never climbs. Oracle:
+    /// physics.md 13 (the edge of a floor face is beside the body, not
+    /// under it: the body is on the floor under it within `snap_distance`,
+    /// and does not move). The ball would touch the nose after falling 0.002
+    /// and the ground after falling `gap`: on the ground for every `gap`
+    /// within the 0.1 probe, and not beyond it. Each step is far enough
+    /// under the ball's centre for its nose to be no floor at every gap.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn a_ball_held_at_a_step_nose_stands_on_the_ground_within_the_snap_distance() {
+        let radius = 0.5;
+        let ball = Shape::Ball { radius };
+        let config = beside(1.0, 0.1);
+        for rise in [0.27, 0.3] {
+            for (gap, grounded) in [(0.03, true), (0.06, true), (0.099, true), (0.101, false)] {
+                let context = format!("rise {rise}, gap {gap}");
+                let world = ground_and_step(1, 2, rise, 1.0);
+                let at = beside_the_nose(radius, rise, gap, 0.002, 1.0);
+                let first = probed(&ball, at, &world, &config);
+                assert_eq!(first.id, 2, "{context}: the nose is not met first");
+                assert!(!config.is_floor(first.normal), "{context}: {first:?}");
+
+                let (moved, contacts) = snap_to_ground(&ball, at, &world[..], ALL_LAYERS, &config)
+                    .expect("a slice answers");
+                assert_eq!(moved, Vec2::ZERO, "{context}: moved into the nose");
+                assert_eq!(contacts.floor, grounded, "{context}: {contacts:?}");
+                if grounded {
+                    assert_eq!(contacts.last_floor_id, Some(1), "{context}");
+                }
+            }
+        }
+    }
+
+    /// A slope rising 2 over 1 toward +x from (2, 0), too steep to stand on
+    /// (`normal · up` is 0.447, under the 0.7 threshold), with `id`.
+    fn steep_slope(id: u64) -> Collider<Vec2> {
+        let slope = Shape::Box {
+            half: Vec2::new(2.0, 4.0),
+        };
+        // Its box spans x in 2..6 and y in 0..8; the plane passes through
+        // its corner (2, 0), which is at (-2, -4) from its centre.
+        let normal = Vec2::new(-2.0, 1.0);
+        Collider::new(id, slope, Vec2::new(4.0, 4.0)).with_cut(Cut::new(normal, 0.0))
+    }
+
+    /// Defect (#1001, the same loss at a slope): a body resting on the
+    /// ground at the foot of a slope too steep to stand on is told it has no
+    /// floor when the slope is nearer along its probe than the ground.
+    /// Oracle: physics.md 13 and geometry, exact for a box. The box's
+    /// bottom is `gap` above the ground and its corner `gap / 2` above the
+    /// slope, straight down: the corner is at x = 2 + gap / 4, where the
+    /// slope is gap / 2 high. It rests on the ground while `gap` is within
+    /// twice the skin, and is held off it by the slope beyond that, where a
+    /// snap must leave it: no floor and no move, however near the ground
+    /// (the rule of 0.14.0, that a snap never reaches a floor past a slope
+    /// under the body).
+    #[wasm_bindgen_test(unsupported = test)]
+    fn a_box_at_the_foot_of_a_steep_slope_stands_on_the_ground_only_while_it_rests_on_it() {
+        let half = Vec2::new(0.25, 0.5);
+        let body = Shape::Box { half };
+        let config = beside(1.0, 0.1);
+        let world = [
+            mirrored(1, Vec2::new(-20.0, -1.0), Vec2::new(20.0, 0.0), 1.0),
+            steep_slope(2),
+        ];
+        let cases = [
+            (0.5 * SKIN, true),
+            (SKIN, true),
+            (2.0 * SKIN - 1e-4, true),
+            (2.0 * SKIN + 1e-4, false),
+            (0.05, false),
+            (0.09, false),
+        ];
+        for (gap, grounded) in cases {
+            let at = Vec2::new(2.0 + gap / 4.0 - half.x, half.y + gap);
+            let first = probed(&body, at, &world, &config);
+            assert_eq!(first.id, 2, "gap {gap}: the slope is not met first");
+
+            let (moved, contacts) = snap_to_ground(&body, at, &world[..], ALL_LAYERS, &config)
+                .expect("a slice answers");
+            assert_eq!(moved, Vec2::ZERO, "gap {gap}: moved into the slope");
+            assert_eq!(contacts.floor, grounded, "gap {gap}: {contacts:?}");
+            assert!(!contacts.wall, "gap {gap}");
+            if grounded {
+                assert_eq!(contacts.last_floor_id, Some(1), "gap {gap}");
+                assert_eq!(contacts.last_floor_normal, Vec2::Y, "gap {gap}");
+            }
+        }
+    }
+
+    /// The rule of 0.14.0 that the fix for #1001 must keep: a snap never
+    /// reaches a floor through a slope under the body. Defect: a probe that
+    /// looks past the slope for a floor finds the ground that runs on under
+    /// the slope's solid, and stands the body on it or pulls the body into
+    /// the slope. Oracle: physics.md 13. The bodies are over the slope, a
+    /// box and a ball that would touch it after falling 0.03, with the
+    /// ground 0.5 and more below them: inside a probe of 1, which must
+    /// still find no floor and move nothing.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn a_snap_never_reaches_the_ground_through_a_steep_slope_under_the_body() {
+        let config = beside(1.0, 1.0);
+        let world = [
+            mirrored(1, Vec2::new(-20.0, -1.0), Vec2::new(20.0, 0.0), 1.0),
+            steep_slope(2),
+        ];
+        // The slope is 2 (x - 2) high at x. A box's corner at x = 2.25 is
+        // over a point 0.5 high; a ball of radius 0.5 centred at x = 2.1
+        // touches the slope when its centre is 0.5 from the plane
+        // y = 2 (x - 2), at y = 0.2 + 0.5 * sqrt(5).
+        let half = Vec2::new(0.25, 0.5);
+        let boxed = (
+            Shape::Box { half },
+            Vec2::new(2.25 + half.x, 0.5 + 0.03 + half.y),
+        );
+        let ball = (
+            Shape::Ball { radius: 0.5 },
+            Vec2::new(2.1, 0.2 + 0.5 * 5.0f32.sqrt() + 0.03),
+        );
+        for (body, at) in [boxed, ball] {
+            let lowest = at.y - body.half_extents().y;
+            assert!(lowest < 1.0, "{body:?}: the ground is outside the probe");
+            assert_eq!(probed(&body, at, &world, &config).id, 2, "{body:?}");
+            let (moved, contacts) = snap_to_ground(&body, at, &world[..], ALL_LAYERS, &config)
+                .expect("a slice answers");
+            assert_eq!(moved, Vec2::ZERO, "{body:?} moved");
+            assert!(!contacts.floor, "{body:?}: {contacts:?}");
         }
     }
 }
