@@ -26,8 +26,8 @@ struct Outline {
  padding:vec2<f32>,
 }
 // The reach of Outline::MAX_WIDTH (32 output pixels): the cap on the row
-// and column searches (AR-12), each at most OUTLINE_REACH_MAX + 1
-// iterations of two taps however the uniform is written.
+// and column searches (AR-12): each one tap at its own pixel and at most
+// OUTLINE_REACH_MAX iterations of two taps however the uniform is written.
 const OUTLINE_REACH_MAX:u32=32u;
 // A row value: the distance to the nearest covered pixel along the row in
 // its low seven bits, OUTLINE_NONE where none is within the reach, and
@@ -82,7 +82,12 @@ fn outline_covered(p:vec2<i32>,distance:u32)->u32 {
 @fragment fn outline_rows(@builtin(position) position:vec4<f32>)->@location(0) u32 {
  let p=vec2<i32>(position.xy);
  let reach=min(outline.reach,OUTLINE_REACH_MAX);
- for (var distance=0u;distance<=OUTLINE_REACH_MAX;distance++) {
+ // The pixel itself, once; then outward on both sides.
+ let centre=outline_covered(p,0u);
+ if centre!=OUTLINE_NONE {
+  return centre;
+ }
+ for (var distance=1u;distance<=OUTLINE_REACH_MAX;distance++) {
   if distance>reach {
    break;
   }

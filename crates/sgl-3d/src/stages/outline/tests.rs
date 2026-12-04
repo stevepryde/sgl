@@ -599,6 +599,29 @@ fn two_views_outline_their_own_selections() {
     }
 }
 
+// Plausible defects: a row or column search that stops a pixel short of
+// its reach or of the cap (`OUTLINE_REACH_MAX`) at the widest outline, or
+// that skips or misreads the pixel's own mask texel or the first one out.
+// The oracle is the contract at the narrowest whole width and at
+// `Outline::MAX_WIDTH`, around a small quad in a corner, so the widest
+// ring ends inside the frame: its last pixels along the quad's row and
+// column, 32 pixels from it, fully covered, and the next ones not at all.
+#[test]
+fn the_outline_reaches_exactly_its_width_from_one_to_the_widest() {
+    let Some(mut fixture) = Fixture::plain() else {
+        return;
+    };
+    let corner = [2.25, 2.25, 6.75, 5.75];
+    let selected = fixture.add(quad(corner, 0., false), Mat4::IDENTITY);
+    let selection = fixture.scene.add_selection(&[selected]).unwrap();
+    let expected = Expected::covering(&[corner]);
+    for width in [1., Outline::MAX_WIDTH] {
+        let pixels = fixture.render(&input(Some(outline(selection, width))));
+        let outlined = expected.check(&pixels, width, &format!("width {width}"));
+        assert!(outlined > 0, "width {width}: nothing outlined");
+    }
+}
+
 // Plausible defects: the width taken in scene or render pixels, or the
 // mask drawn at the render size and stretched, so a game rendering at half
 // resolution gets an outline twice as wide and stepped. The oracle is the
