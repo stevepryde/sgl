@@ -1165,3 +1165,219 @@ fn taa_adaptive_a_pixel_at_the_jittered_edge_of_still_marked_content_keeps_its_s
         );
     }
 }
+
+/// One frame of `confidence_sequence`: the screen's and the centre pixel's
+/// colour, both in the blend space x / (1 + x), and the screen's depth,
+/// normalized so the near plane is 1 and the far plane 0.
+#[derive(Clone, Copy)]
+struct ConfidenceFrame {
+    screen: f32,
+    centre: f32,
+    depth: f32,
+}
+
+/// The centre pixel's resolve in the blend space x / (1 + x) and its stored
+/// confidence, per frame, of a still, unjittered camera with zero motion and
+/// a uniform depth. Only the centre pixel differs from the screen, so its
+/// 3x3 neighbourhood holds the screen's colour eight times in nine and its
+/// box (one standard deviation about the mean at this height, within the
+/// neighbourhood's range) reaches from the screen's colour 0.42 of the way
+/// to the centre's: a history that close to the screen's colour is left
+/// alone, and only the blend's weight acts.
+fn confidence_sequence(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    reversed: bool,
+    frames: &[ConfidenceFrame],
+) -> Vec<[f32; 2]> {
+    let mut context = PostFXContext::new(device, queue, Default::default());
+    let mut taa = TemporalAntiAliasing::new(device);
+    let camera = camera(reversed, 0);
+    let centre = [SIZE[0] / 2, SIZE[1] / 2];
+    let hdr = |sdr: f32| sdr / (1. - sdr);
+    let motion = texture(
+        device,
+        queue,
+        wgpu::TextureFormat::Rgba32Float,
+        bytemuck::cast_slice(&[0f32, 0., 0., 1.]),
+    );
+    let mut previous_depth = None;
+    let mut out = Vec::new();
+    for (index, frame) in (0u32..).zip(frames) {
+        let colour: Vec<f32> = (0..SIZE[1])
+            .flat_map(|y| (0..SIZE[0]).map(move |x| [x, y]))
+            .flat_map(|p| {
+                let value = hdr(if p == centre {
+                    frame.centre
+                } else {
+                    frame.screen
+                });
+                [value, value, value, 1.]
+            })
+            .collect();
+        let color = texels(
+            device,
+            queue,
+            wgpu::TextureFormat::Rgba16Float,
+            &half(&colour),
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let current_depth = depth(
+            device,
+            &mut encoder,
+            camera.f_far_plane_depth
+                + frame.depth * (camera.f_near_plane_depth - camera.f_far_plane_depth),
+        );
+        context.prepare_resources(
+            device,
+            &FrameDesc {
+                index,
+                width: SIZE[0],
+                height: SIZE[1],
+                output_width: SIZE[0],
+                output_height: SIZE[1],
+            },
+            if reversed {
+                post_fx_context::FeatureFlags::REVERSED_DEPTH
+            } else {
+                post_fx_context::FeatureFlags::NONE
+            },
+        );
+        taa.prepare_resources(device, &mut encoder, &context, ADAPTIVE, 0);
+        context.execute(&mut RenderAttributes {
+            device,
+            queue,
+            device_context: &mut encoder,
+            curr_depth_buffer_srv: &current_depth,
+            prev_depth_buffer_srv: previous_depth.as_ref().unwrap_or(&current_depth),
+            curr_camera: Some(&camera),
+            prev_camera: Some(&camera),
+            camera_attribs_cb: None,
+            pass_timestamps: None,
+        });
+        taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
+            device,
+            queue,
+            device_context: &mut encoder,
+            post_fx_context: &mut context,
+            color_buffer_srv: &color,
+            depth_buffer_srv: &current_depth,
+            motion_vectors_srv: &motion,
+            responsive_masks: &[],
+            neighborhood_motion: None,
+            taa_attribs: &TemporalAntiAliasingAttribs {
+                temporal_stability_factor: 0.88,
+                ..Default::default()
+            },
+            accumulation_buffer_idx: 0,
+            pass_timestamps: None,
+        });
+        queue.submit([encoder.finish()]);
+        let texel = read_rgba16f(device, queue, taa.get_accumulated_frame_srv(false, 0))
+            [(centre[1] * SIZE[0] + centre[0]) as usize];
+        out.push([texel[0] / (1. + texel[0]), texel[3]]);
+        previous_depth = Some(current_depth);
+    }
+    out
+}
+
+/// #972. Defect: a whole disocclusion replaces a pixel's history with the
+/// frame's one sample but leaves its confidence as it was, so the next
+/// frames keep up to 0.887 of that sample where a pixel with no history
+/// keeps a half, and the uncovered surface converges as slowly as settled
+/// history changes. Oracle, by hand from the confidence ramp (T-26: from a
+/// reset's 0.5 the weight history keeps is k / (k + 1), an equal-weight
+/// mean): the frame that uncovers a surface stores confidence 0.5, a reset
+/// pixel's, and k frames later the resolve is the mean of the k + 1 samples
+/// since, in the blend space x / (1 + x), with confidence (k + 1) / (k + 2).
+/// Ten frames of an occluder (normalized depth 0.9) build confidence 10/11,
+/// above the 0.88 a pixel at full strength keeps; then a surface at 0.2
+/// shows 0.2, and its centre pixel 0.3, 0.4, 0.5 and 0.6 in the four frames
+/// after: means 0.25, 0.3, 0.35 and 0.4, each within the box (0.42 of the
+/// way from 0.2 to the frame's sample). Keeping the old confidence gives
+/// 0.211 for the first. Each store rounds to half precision, a step of at
+/// most 0.0005 here.
+#[test]
+fn taa_adaptive_a_whole_disocclusion_restarts_the_running_mean() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let frame = |screen, centre, depth| ConfidenceFrame {
+        screen,
+        centre,
+        depth,
+    };
+    let mut frames = vec![frame(0.7, 0.7, 0.9); 10];
+    frames.push(frame(0.2, 0.2, 0.2));
+    frames.extend([0.3, 0.4, 0.5, 0.6].map(|centre| frame(0.2, centre, 0.2)));
+    for reversed in [false, true] {
+        let resolved = confidence_sequence(&device, &queue, reversed, &frames);
+        let [covered, confidence] = resolved[9];
+        assert!(
+            (covered - 0.7).abs() < 0.002 && (confidence - 10. / 11.).abs() < 0.002,
+            "reversed={reversed}: before the disocclusion {covered} at confidence {confidence}"
+        );
+        let mut sum = 0.;
+        for (k, &[value, confidence]) in resolved[10..].iter().enumerate() {
+            sum += frames[10 + k].centre;
+            let mean = sum / (k + 1) as f32;
+            let expected = (k + 1) as f32 / (k + 2) as f32;
+            assert!(
+                (value - mean).abs() < 0.003,
+                "reversed={reversed}: {k} frames after the disocclusion the resolve is {value}, not the mean {mean} of the samples since"
+            );
+            assert!(
+                (confidence - expected).abs() < 0.002,
+                "reversed={reversed}: {k} frames after the disocclusion the confidence is {confidence}, not {expected}"
+            );
+        }
+    }
+}
+
+/// #972. Defect: a partial disocclusion scaling the history a pixel keeps
+/// twice (once in the history's colour, once in its weight), or not
+/// counting in its confidence. Oracle, by hand: disocclusion is the share
+/// of history rejected (T-18), and the confidence stored is 1 / (2 - the
+/// weight kept) (T-26). Three frames after a reset the confidence is 3/4.
+/// The depth then steps by 0.0005 of the normalized range, half the depth
+/// threshold, where the threshold's smoothstep is a half by symmetry: the
+/// pixel keeps 3/4 x 1/2 = 3/8 of its history (0.2 under a sample of 0.4:
+/// 0.325) and stores 1 / (2 - 3/8) = 8/13, which is what the next frame,
+/// its depth unchanged, keeps (0.325 under a sample of 0.6: 0.431). Scaled
+/// twice the first frame keeps 3/16 (0.3625); uncounted, the next keeps 4/5
+/// (0.38).
+#[test]
+fn taa_adaptive_a_partial_disocclusion_scales_the_history_kept_once() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let frame = |centre, depth| ConfidenceFrame {
+        screen: 0.2,
+        centre,
+        depth,
+    };
+    let frames = [
+        frame(0.2, 0.5),
+        frame(0.2, 0.5),
+        frame(0.2, 0.5),
+        frame(0.4, 0.5005),
+        frame(0.6, 0.5005),
+    ];
+    for reversed in [false, true] {
+        let resolved = confidence_sequence(&device, &queue, reversed, &frames);
+        let expected = [
+            [0.2, 0.75],
+            [0.4 - 0.375 * 0.2, 8. / 13.],
+            [0.6 - 8. / 13. * 0.275, 13. / 18.],
+        ];
+        for (index, (&[value, confidence], [expected_value, expected_confidence])) in
+            (2..).zip(resolved[2..].iter().zip(expected))
+        {
+            assert!(
+                (value - expected_value).abs() < 0.003
+                    && (confidence - expected_confidence).abs() < 0.003,
+                "reversed={reversed}, frame {index}: {value} at confidence {confidence}, not {expected_value} at {expected_confidence}"
+            );
+        }
+    }
+}

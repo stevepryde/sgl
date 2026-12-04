@@ -24,6 +24,9 @@
 // Camera and caller-reported rigid-object motion retain the reference's
 // global hold. Surface/material deformation and disocclusion also transport
 // local recovery, so animated material geometry does not hold the whole view.
+// Disocclusion scales the weight history keeps, and so the confidence
+// stored, as upstream's DepthFactor does (#972), where Filament, which keeps
+// no confidence, blends the history towards the current colour.
 // Under every flag, the history clip's variance box is intersected with
 // Filament's min/max box (taa.mat, the box construction), so the resolve
 // never leaves the neighbourhood's range (#792); Filament's deringing of the
@@ -660,10 +663,16 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let strength=max(max(motion_amount,hold/TAA_ADAPTIVE_HOLD_FRAMES),responsive_strength);
     let box_strength=max(mix(TAA_ADAPTIVE_BOX_STRENGTH,1.,strength),disocclusion);
     let alpha_strength=max(mix(TAA_ADAPTIVE_ALPHA_STRENGTH,1.,strength),disocclusion);
-    var history=mix(YCoCgSDRPrevColor,YCoCgSDRClampedColor,box_strength);
-    history=mix(history,YCoCgSDRCurrColor,disocclusion);
+    let history=mix(YCoCgSDRPrevColor,YCoCgSDRClampedColor,box_strength);
     let current_weight=(1.-g_TAAAttribs.TemporalStabilityFactor)*alpha_strength;
-    let Alpha=min(RGBHDRPrevColor.a,max(1.-current_weight-MotionDiffRejection,0.));
+    // PROVENANCE.md, Motion-adaptive TAA, disocclusion and confidence (#972):
+    // disocclusion is the share of history that belongs to another surface,
+    // so it scales the weight history keeps, as upstream's DepthFactor
+    // scales its Alpha, and the confidence stored below counts only the
+    // history kept: 0.5 after a whole disocclusion, a reset pixel's. It is
+    // applied once, to the weight; pulling the history towards the current
+    // colour as well would attenuate a partial disocclusion twice.
+    let Alpha=min(RGBHDRPrevColor.a,max(1.-current_weight-MotionDiffRejection,0.))*(1.-disocclusion);
     let output=SDRToHDR(YCoCgToRGB(mix(YCoCgSDRCurrColor,history,Alpha)));
     return PSOutput(vec4(output,ComputeCorrectedAlpha(Alpha,false)),vec4(ClosestMotion,hold,mask_hold));
 #else

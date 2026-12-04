@@ -3,6 +3,8 @@
 // f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b). Copyright Diligent Graphics LLC,
 // licensed under the Apache License, Version 2.0 (vendor/DiligentFX/License.txt).
 // Modified: translated from HLSL to WGSL; see crates/sgl-post-fx/README.md.
+// DFX-32 gives a surface behind the previous camera its near-plane depth;
+// DFX-64 unprojects a texel's centre without upstream's jitter shift.
 
 #include "BasicStructures.fxh"
 #include "FullScreenTriangleVSOutput.fxh"
@@ -31,8 +33,11 @@ fn ComputeReprojectedDepthPS(VSOut: FullScreenTriangleVSOutput) -> @location(0) 
 {
     let Position = VSOut.f4PixelPos;
     let Depth = SampleDepth(vec2<i32>(Position.xy));
-    var CurrScreenCoord = vec3<f32>(Position.xy * cbCameraAttribs.g_CurrCamera.f4ViewportSize.zw, Depth);
-    CurrScreenCoord = vec3<f32>(CurrScreenCoord.xy + F3NDC_XYZ_TO_UVD_SCALE.xy * cbCameraAttribs.g_CurrCamera.f2Jitter, CurrScreenCoord.z);
+    // PROVENANCE.md DFX-64: mViewProjInv carries the frame's jitter, so the
+    // texel's centre unprojects to the surface it holds. Upstream adds
+    // f2Jitter to the coordinate first, which unprojects a point up to half
+    // a pixel beside it.
+    let CurrScreenCoord = vec3<f32>(Position.xy * cbCameraAttribs.g_CurrCamera.f4ViewportSize.zw, Depth);
     let WorldPosition = InvProjectPosition(CurrScreenCoord, cbCameraAttribs.g_CurrCamera.mViewProjInv);
     // PROVENANCE.md DFX-32: a surface on or behind the previous camera's plane
     // (clip w <= 0) had no depth in its frame; dividing by a negative w would

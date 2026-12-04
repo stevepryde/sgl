@@ -811,21 +811,25 @@ pixel's motion hold is set to 12.
 #### T-26 Confidence ramp
 
 - **Rule.** The resolve keeps at most `min(confidence read, 1 − current weight − T-10's
-  rejection)` of history and stores `min(cap, 1 / (2 − weight kept))` as the next
+  rejection)` of history, times `1 − disocclusion` under `MOTION_ADAPTIVE_HISTORY`
+  (T-18), and stores `min(cap, 1 / (2 − weight kept))` as the next
   confidence; the cap is 0.964 under `MOTION_ADAPTIVE_HISTORY` and
   `TemporalStabilityFactor` (0.985 for still pixels) otherwise. From a reset's 0.5 the
   weight rises as k/(k+1): 0.88 after about 7 frames, 0.964 after about 26. After a
   period at full strength (confidence 0.893) it takes about 18 frames to climb back to
   0.964, overlapping the 12-frame hold ramp, so full rest arrives a few frames after the
   hold ends. Scope: pixel.
-- **Raised by.** Resets, holds and rejection.
+- **Raised by.** Resets, holds, rejection and disocclusion.
 - **Stays triggered while.** Nothing of its own; it lengthens every recovery slightly.
 - **Source.** DiligentFX `ComputeCorrectedAlpha`, with the adaptive cap from Filament's
   feedback; combining DiligentFX's ramp with Filament's hold is SGL3D's own.
   Code: `TAA_ComputeTemporalAccumulation.wgsl` (`ComputeMaxAlpha`, `ComputeCorrectedAlpha`).
 - **Guard.** `taa_feature_change_restarts_confidence_and_convergence`,
   `taa_rejects_history_gradually_by_motion_change_not_speed`
-  (`tests/sgl-post-fx/tests/execute.rs`).
+  (`tests/sgl-post-fx/tests/execute.rs`);
+  `taa_adaptive_a_whole_disocclusion_restarts_the_running_mean`
+  (`tests/sgl-post-fx/tests/support/adaptive_taa.rs`), the ramp from 0.5 as an
+  equal-weight mean.
 - **Status.** Rule.
 
 #### T-8 SkipRejection
@@ -972,7 +976,10 @@ pixel's motion hold is set to 12.
   disocclusion is `smoothstep(0, 0.001, max(0, evidence))` in normalized depth, for that
   pixel. A step of `dz` metres at distance `z` exceeds 0.001 only when roughly
   `near × dz / z² > 0.001` (at a 0.1 m near plane: 1 m at 10 m, 100 m at 100 m), so
-  disocclusions among distant scenery are not detected by depth.
+  disocclusions among distant scenery are not detected by depth. The camera
+  reprojection is of the surface the pixel's depth texel holds: its centre unprojected
+  through the current camera's jittered matrices with no further shift, projected by
+  the previous camera (DFX-64).
 - **Raised by.** Real disocclusions; silhouettes of anything moving more than 1 to 2
   pixels a frame.
 - **Stays triggered while.** Nothing for still content: the tolerance bounds jitter
@@ -981,10 +988,13 @@ pixel's motion hold is set to 12.
   `depthNeighborhoodRange`, `disocclusionHistoryNeighborhood`, the 1-to-2-texel fade),
   modified: Filament skips the test where an object moves; SGL3D keeps it with the
   surface's own expected depth.
-  Code: `TAA_ComputeTemporalAccumulation.wgsl` (`AdaptiveDisocclusion`, `AdaptiveEvidence`).
+  Code: `TAA_ComputeTemporalAccumulation.wgsl` (`AdaptiveDisocclusion`, `AdaptiveEvidence`);
+  `ComputeReprojectedDepth.wgsl`.
 - **Guard.** `taa_adaptive_depth_disocclusion_rearms_zero_motion_background`,
   `taa_adaptive_border_depth_alignment_keeps_valid_stable_history`
-  (`tests/sgl-post-fx/tests/support/adaptive_taa.rs`); `a_disocclusion_recovers`,
+  (`tests/sgl-post-fx/tests/support/adaptive_taa.rs`);
+  `reprojected_depth_is_of_the_surface_a_jittered_texel_holds`
+  (`tests/sgl-post-fx/tests/execute.rs`); `a_disocclusion_recovers`,
   `depth_disocclusion_rejects_beyond_the_reach`,
   `a_surface_the_camera_follows_keeps_its_history`,
   `a_surface_moving_along_the_view_keeps_its_history`
@@ -993,15 +1003,30 @@ pixel's motion hold is set to 12.
 
 #### T-18 Applying disocclusion
 
-- **Rule.** A pixel's disocclusion pulls its rectified history towards the current
-  colour by that share, raises box and alpha strength to at least it, and arms the hold
-  at `disocclusion × 12` frames. It does not lower the stored confidence, so the frames
-  after a full disocclusion keep up to 0.88 of the fresh history at once.
+- **Rule.** A pixel's disocclusion is the share of its history rejected: the weight
+  its rectified history keeps (T-26) is multiplied by `1 − disocclusion`, once, and the
+  confidence stored counts only the history kept. It also raises box and alpha strength
+  to at least it and arms the hold at `disocclusion × 12` frames. A whole disocclusion
+  therefore writes the current colour with confidence 0.5, as a reset does (T-1, T-7),
+  and the frames after it average with it equally: `k` frames on, the resolve is the
+  mean of the `k + 1` samples since (in `c / (1 + c)`, while the box holds it), until
+  T-26's cap takes over.
 - **Raised by.** T-15, T-16, T-17.
-- **Stays triggered while.** Nothing of its own.
-- **Source.** Filament `taa.mat`, faithful; arming the hold continuously is SGL3D's own.
+- **Stays triggered while.** A partial disocclusion `d` repeated at a pixel every frame
+  settles the weight its history keeps at the smaller of the cap times `1 − d` and
+  `1 − √d` (0.9 at 0.01, 0.5 at 0.25). Still content has none (T-17).
+- **Source.** DiligentFX `TAA_ComputeTemporalAccumulation.fx`
+  (`Alpha = RGBHDRPrevColor.a * MotionFactor * DepthFactor`, the confidence corrected
+  from the weight kept), applied to Filament `taa.mat`'s continuous disocclusion.
+  Filament keeps no confidence: it blends disoccluded history towards the current
+  colour at its fixed feedback, which SGL3D did until #972 while leaving DiligentFX's
+  confidence as it was, so the frame after a whole disocclusion kept 0.887 of that one
+  sample (`sgl-post-fx` PROVENANCE.md, "Disocclusion and confidence"). Arming the hold
+  continuously is SGL3D's own.
   Code: `TAA_ComputeTemporalAccumulation.wgsl` (`ComputeTemporalAccumulationPS`).
-- **Guard.** As T-17.
+- **Guard.** `taa_adaptive_a_whole_disocclusion_restarts_the_running_mean`,
+  `taa_adaptive_a_partial_disocclusion_scales_the_history_kept_once`
+  (`tests/sgl-post-fx/tests/support/adaptive_taa.rs`); and as T-17.
 - **Status.** Rule.
 
 ### Recovery hold
@@ -2271,7 +2296,8 @@ rejection repeats (R-16, R-29).
   (previous minus current camera Z, NRD's viewZprev = viewZ + motion.z), which holds the
   surface's own motion and the camera's; a surface that was on or behind the previous camera's
   plane takes that camera's near-plane depth (R-13). Where W is 0, Ze is this frame's point
-  projected through the previous camera alone (`ComputeReprojectedDepth`). Both are linearised
+  projected through the previous camera alone (`ComputeReprojectedDepth`: the surface the
+  depth texel holds, with no jitter shift, DFX-64). Both are linearised
   with the previous projection (R-14). On failure R-11's search runs; if that fails, all history
   is discarded (radiance current, variance 1). Per pixel, one frame.
 - **Raised by.** Real disocclusion and silhouettes. Static surfaces the camera approaches and

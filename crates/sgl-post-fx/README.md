@@ -203,7 +203,10 @@ magnitude does not select the rejection strength, unlike Filament's sky
 override: the sky and far surfaces settle at rest like near ones. The sky is
 the far plane's exact depth, and a 3x3 neighbourhood that changes wholly to
 or from it is a disocclusion however close the depths (PROVENANCE.md,
-Motion-adaptive TAA).
+Motion-adaptive TAA). A disocclusion scales the history a pixel keeps and,
+through that weight, its stored confidence, as DiligentFX's depth factor
+does: an uncovered pixel restarts at 0.5 and averages its first frames
+equally (PROVENANCE.md, Disocclusion and confidence).
 The closest-motion history uses RGBA16F rather than RG16F under this flag,
 adding eight bytes per pixel across its two buffers; B transports recovery
 hold, W the responsive masks' recovery hold (zero without them), and input

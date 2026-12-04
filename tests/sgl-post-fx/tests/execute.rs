@@ -2987,6 +2987,154 @@ fn context_tracks_output_only_resizes_without_rebuilding_depths() {
     );
 }
 
+/// PROVENANCE.md DFX-64. Defect: the reprojected depth of a texel taken at a
+/// point beside the surface the texel holds. The matrices carry their
+/// frame's jitter, so a depth texel's centre unprojects to its own surface;
+/// upstream shifts it by the jitter first. Oracle, analytic: the current
+/// camera stands at the origin looking along +z with a jitter of (0.5,
+/// -0.25) pixels, and every texel holds a plane 2 m ahead, so pixel (x, y)
+/// holds the point whose sideways view position is its NDC x less the
+/// jitter's, times 2 m over the projection's scale. The previous camera
+/// stood 0.3 m to the side and 0.5 m back, turned 20 degrees about the
+/// vertical: the point's distance along its axis, which its height does
+/// not change, gives the depth its projection writes. The context's f32
+/// path agrees within a few rounding steps of a depth (under 2e-6); with
+/// the shift the turn takes the half-pixel offset into depth, 1e-4 to
+/// 2.5e-4 off across the screen.
+#[test]
+fn reprojected_depth_is_of_the_surface_a_jittered_texel_holds() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(
+            "@group(0) @binding(0) var depth: texture_2d<f32>;
+             @group(0) @binding(1) var<storage, read_write> output: array<f32>;
+             @compute @workgroup_size(8, 8)
+             fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                 let size = textureDimensions(depth);
+                 output[id.y * size.x + id.x] = textureLoad(depth, id.xy, 0).r;
+             }"
+            .into(),
+        ),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let bytes = u64::from(SIZE[0] * SIZE[1] * 4);
+    const PLANE: f64 = 2.;
+    const EYE: [f32; 3] = [0.3, 0., -0.5];
+    let yaw = 20f32.to_radians();
+    for reversed in [false, true] {
+        let mut curr = camera(reversed, 1);
+        let jitter = [2. * 0.5 / SIZE[0] as f32, -2. * -0.25 / SIZE[1] as f32];
+        curr.f2_jitter = jitter;
+        curr.m_proj[8] = jitter[0];
+        curr.m_proj[9] = jitter[1];
+        curr.m_proj_inv = inverse(curr.m_proj);
+        curr.m_view_proj = curr.m_proj;
+        curr.m_view_proj_inv = curr.m_proj_inv;
+        let prev = moved(camera(reversed, 0), EYE, yaw);
+        let depth_at = |z: f64| f64::from(curr.m_proj[10]) + f64::from(curr.m_proj[14]) / z;
+
+        let mut context = PostFXContext::new(&device, &queue, Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let plane = depth(&device, &mut encoder, depth_at(PLANE) as f32);
+        context.prepare_resources(
+            &device,
+            &FrameDesc {
+                index: 1,
+                width: SIZE[0],
+                height: SIZE[1],
+                output_width: SIZE[0],
+                output_height: SIZE[1],
+            },
+            if reversed {
+                post_fx_context::FeatureFlags::REVERSED_DEPTH
+            } else {
+                post_fx_context::FeatureFlags::NONE
+            },
+        );
+        context.execute(&mut RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            curr_depth_buffer_srv: &plane,
+            prev_depth_buffer_srv: &plane,
+            curr_camera: Some(&curr),
+            prev_camera: Some(&prev),
+            camera_attribs_cb: None,
+            pass_timestamps: None,
+        });
+        let sampled = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(context.get_reprojected_depth()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: sampled.as_entire_binding(),
+                },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(SIZE[0] / 8, SIZE[1] / 8, 1);
+        }
+        encoder.copy_buffer_to_buffer(&sampled, 0, &readback, 0, bytes);
+        queue.submit([encoder.finish()]);
+        readback.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let read = readback.get_mapped_range(..).unwrap();
+        let reprojected: &[f32] = bytemuck::cast_slice(&read);
+
+        let (sin, cos) = f64::from(yaw).sin_cos();
+        // The pixel furthest from its analytic depth, with both depths.
+        let mut worst = (0f64, [0u32; 2], 0f32, 0f64);
+        for y in 0..SIZE[1] {
+            for x in 0..SIZE[0] {
+                let ndc_x = 2. * (f64::from(x) + 0.5) / f64::from(SIZE[0]) - 1.;
+                let side = (ndc_x - f64::from(jitter[0])) * PLANE / f64::from(curr.m_proj[0]);
+                let along = sin * (side - f64::from(EYE[0])) + cos * (PLANE - f64::from(EYE[2]));
+                let expected = depth_at(along);
+                let got = reprojected[(y * SIZE[0] + x) as usize];
+                let off = (f64::from(got) - expected).abs();
+                if off > worst.0 {
+                    worst = (off, [x, y], got, expected);
+                }
+            }
+        }
+        let (off, pixel, got, expected) = worst;
+        assert!(
+            off < 2e-6,
+            "reversed={reversed}: pixel {pixel:?} reprojects to depth {got}, not its surface's {expected}"
+        );
+    }
+}
+
 #[path = "support/adaptive_taa.rs"]
 mod adaptive_taa;
 
