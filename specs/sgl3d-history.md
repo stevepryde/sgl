@@ -141,7 +141,7 @@ Each view keeps its camera history (`View`, `view/history.rs`, `CameraHistory`):
 
 #### F-3 A frame rendered again as the same frame restarts nothing but FSR
 
-- **Rule.** When a frame is rendered and `finish_frame` does not follow, the scene commits nothing, and the next render begins with the same `frames`, previous camera and previous time. Where that render is the same frame again (the same views, with the same stages in effect), every stage continues from the state its last finished frame left (`view::history::Kept`): the DiligentFX context (TAA, Crystal SSR) from its last finished frame index, Velvet, world-space rays, ambient occlusion's temporal pass and the ray-traced shadows from their kept run (frame count and the half of each pair it writes), the shadows' slots, quality and seed too. A frame rendered again therefore reads and writes the same halves of every pair as the first rendering did. Two exceptions: FSR restarts (U-2), and filtered fog does not reproject for one frame (V-5). Where the unfinished render differs in kind from the next, the contract is narrower: an unfinished reset holds, so the next render resets too (F-1); and a stage that did not run in the unfinished render restarts on the next where that render released its targets (F-4), as do TAA and Crystal where that render rebuilt their context for a different TAA flag (F-5). Each view settles every stage's kept state once per render (`View::settle`): finished at the view's first `&mut self` method after `Renderer::finish_frame` committed that frame (each render holds its attempt's own flag, which `finish_frame` sets, so a view left out of later frames still settles its own as finished), unfinished when the view renders again first. A view method called between `render` and `finish_frame` leaves the render pending.
+- **Rule.** When a frame is rendered and `finish_frame` does not follow, the scene commits nothing, and the next render begins with the same `frames`, previous camera and previous time. Where that render is the same frame again (the same views, with the same stages in effect), every stage continues from the state its last finished frame left (`view::history::Kept`): the DiligentFX context (TAA, Crystal SSR) from its last finished frame index, Velvet, world-space rays, ambient occlusion's temporal pass and the ray-traced shadows from their kept run (frame count and the half of each pair it writes), the shadows' slots and seed too. A frame rendered again therefore reads and writes the same halves of every pair as the first rendering did. Two exceptions: FSR restarts (U-2), and filtered fog does not reproject for one frame (V-5). Where the unfinished render differs in kind from the next, the contract is narrower: an unfinished reset holds, so the next render resets too (F-1); and a stage that did not run in the unfinished render restarts on the next where that render released its targets (F-4), as do TAA and Crystal where that render rebuilt their context for a different TAA flag (F-5). Each view settles every stage's kept state once per render (`View::settle`): finished at the view's first `&mut self` method after `Renderer::finish_frame` committed that frame (each render holds its attempt's own flag, which `finish_frame` sets, so a view left out of later frames still settles its own as finished), unfinished when the view renders again first. A view method called between `render` and `finish_frame` leaves the render pending.
 - **Raised by.** Dropping an encoded frame; rendering a frame twice; omitting `finish_frame`; `Renderer::compile`, whose every planning pass is a render of its views that is not finished and whose commands are never submitted. FSR does not run in a planning pass (U-2), so `compile` does not restart it.
 - **Stays triggered while.** The game never finishes: camera motion is always zero and nothing accumulates.
 - **Source.** SGL3D's own (S3D-4; the History contract's "What a frame commits"). Code: `view/history.rs` (`Kept`, `StageHistory`), `renderer/view.rs` (`View::settle`).
@@ -276,7 +276,7 @@ Each view keeps its camera history (`View`, `view/history.rs`, `CameraHistory`):
 
 #### F-16 Settings changes that restart history
 
-- **Rule.** A change of antialiasing choice, FSR version or quality, scene resolution or preset restarts every history (F-2); turning TAA on or off restarts TAA and Crystal SSR (F-5); leaving Crystal restarts Crystal SSR (F-6); `occlusion_culling` affects only the cull stage's early phase (F-14); turning world-space reflections on clears the camera cull's LOD selection and the blended list's, switching geometry to its base level with no history signal (M-13). Ray-traced shadow quality restarts that stage (shadows area).
+- **Rule.** A change of antialiasing choice, FSR version or quality, scene resolution or preset restarts every history (F-2); turning TAA on or off restarts TAA and Crystal SSR (F-5); leaving Crystal restarts Crystal SSR (F-6); `occlusion_culling` affects only the cull stage's early phase (F-14); turning world-space reflections on clears the camera cull's LOD selection and the blended list's, switching geometry to its base level with no history signal (M-13). Ray-traced shadow quality restarts nothing: it sets only how many filter passes the denoiser runs (S-8).
 - **Raised by.** A settings menu.
 - **Stays triggered while.** Nothing: each needs a setting change.
 - **Source.** SGL3D's own. Code: `renderer/view.rs` (`View::resize`), `renderer/view_stages.rs` (`begin_view`), `stages/prepare.rs` (`Prepare::run_view`).
@@ -2670,13 +2670,13 @@ rejection repeats (R-16, R-29).
 
 ## Shadows
 
-The ray-traced shadow stage keeps a screen-space history: a temporal mask pair for every slot,
-and for slots 0 to 3 (slot 0 alone at Low) the AMD denoiser's moments and filter history. The
+The ray-traced shadow stage keeps a screen-space history: for every word of four slots that holds
+a light, the AMD denoiser's moments and filter history ([D-101](decisions.md)). The
 local-light atlas keeps a cache of shadow faces, which it redraws exactly when what a face shows
 changes, so its rules cost time rather than history. Shadow-map filtering keeps no history but
 relies on the antialiasing to resolve its per-frame rotation. In a continuously running game,
 the rules tripped most are the slot restarts of local lights at the frustum's edge (S-6), which
-discard nothing a returning light could use, and the velocity refresh on streaming scenery (S-13).
+discard nothing a returning light could use, and the uniform-tile resets of moving penumbrae (S-23).
 
 ### Ray-traced shadows: stage and slot restarts
 
@@ -2684,8 +2684,8 @@ discard nothing a returning light could use, and the velocity refresh on streami
 
 - **Rule.** When the frame's history is not valid (the view's one reset: `camera_cut`, a
   resize that changed the targets, another `Scene`), the ray-traced shadow stage sets its frame
-  count to 0, so every slot takes its current trace in the temporal blend and every denoised lane
-  starts with zero moments and its current value as history, over the whole stage. The previous
+  count to 0, so every lane of every word's denoiser chain starts with zero moments and its current
+  value as history, over the whole stage. The previous
   frame is forgotten even in a frame the stage does not run. Accumulation resumes the next frame;
   the denoiser's history weight reaches its 0.05 floor after 8 frames (S-22).
 - **Raised by.** Camera cuts, resizes, scene switches.
@@ -2723,17 +2723,6 @@ discard nothing a returning light could use, and the velocity refresh on streami
 - **Guard.** None.
 - **Status.** Rule.
 
-#### S-4 Quality change restarts the stage
-
-- **Rule.** When `Settings::ray_traced_shadow_quality` resolves differently from the frame before,
-  the stage restarts as in S-1, since the quality decides which slots the denoiser keeps a history for.
-- **Raised by.** A settings change.
-- **Stays triggered while.** Nothing: it needs a setting change.
-- **Source.** SGL3D's own. Code: `src/stages/shadows/traced.rs` (`TracedShadows::encode`).
-- **Guard.** None (`the_quality_decides_which_slots_the_denoiser_filters` in
-  `src/stages/shadows/traced/tests.rs` runs both qualities without asserting the restart).
-- **Status.** Rule.
-
 #### S-5 Directional slot restart
 
 - **Rule.** When the shadowed directional light's index in `FrameInput::directional_lights` differs
@@ -2753,7 +2742,7 @@ discard nothing a returning light could use, and the velocity refresh on streami
 
 - **Rule.** When a local light held in slots 1 to 15 is absent from the local atlas's ranking for a
   frame, it frees its slot at once; a light without a slot takes the lowest free slot, sets that
-  slot's restart bit and starts with its current trace (and a denoiser first frame in slots 1 to 3).
+  slot's restart bit and its lane starts with a denoiser first frame (S-16).
   A light returning after a frame away is such a light: it takes its own slot again where no lower
   slot is free. A held light leaves the ranking only when its range sphere no longer reaches the
   camera's frustum, or by a change of the game's: it stops casting or is turned off, its range falls
@@ -2769,7 +2758,7 @@ discard nothing a returning light could use, and the velocity refresh on streami
 - **Stays triggered while.** A swaying chase camera keeps a light at the frustum edge leaving and
   re-entering: each re-entry restarts its slot, which costs the pixels it lights again nothing they
   would not lose as disocclusions. It re-enters the lowest free slot, so where another light took
-  its slot meanwhile it may move between the denoised slots and the blended ones.
+  its slot meanwhile it may move to another word, which filters it the same way.
 - **Source.** SGL3D's own. Godot's shadow atlas (b130438 `light_storage.cpp`,
   `_shadow_atlas_find_shadow`) keeps an absent light's slot until another light needs it, which
   serves its maps, whose contents stay valid while the light is away; a screen-space history does
@@ -2796,131 +2785,25 @@ discard nothing a returning light could use, and the velocity refresh on streami
 - **Guard.** `each_held_slot_says_whether_its_light_is_baked_this_frame` (`src/stages/shadows/traced/slots.rs`).
 - **Status.** Rule.
 
-#### S-8 Denoiser shape change keeps slot 0
+#### S-8 A word's shape change keeps its first slot
 
-- **Rule.** At High, the denoiser switches between four lanes (a light in slots 1 to 3) and slot 0
-  alone; every shape shares its targets, so slot 0 continues and a light joining slots 1 to 3 is a
-  newcomer with its restart bit (S-6). When no slot the shape filters holds a light, the denoiser
-  does not run; the next light to take such a slot carries a restart bit, so its stale moments are
-  never read.
-- **Raised by.** Local lights joining or leaving slots 1 to 3.
+- **Rule.** Each word's chain runs four lanes while any of its slots after the first holds a light,
+  one lane (the word's first slot) otherwise, and none while the word holds no light; every shape
+  of a word shares the word's targets, so its first slot continues and a light joining a later slot
+  is a newcomer with its restart bit (S-6). A word that holds no light keeps its targets; the next
+  light to take one of its slots carries a restart bit, so its stale moments are never read. A
+  change of `Settings::ray_traced_shadow_quality` changes only the number of filter passes and
+  keeps every history.
+- **Raised by.** Local lights joining or leaving a word's slots.
 - **Stays triggered while.** Nothing beyond S-6.
-- **Source.** SGL3D's own. Code: `src/stages/shadows/traced/denoise.rs` (`Shape::of`, `Shape::runs`).
-- **Guard.** `the_directional_light_keeps_its_history_across_the_denoiser_s_shapes`
+- **Source.** SGL3D's own (D-101). Code: `src/stages/shadows/traced/denoise.rs` (`Shape::of`,
+  `Targets::hold`), `src/stages/shadows/traced.rs` (`TracedShadows::encode`).
+- **Guard.** `the_directional_light_keeps_its_history_across_the_denoiser_s_shapes`,
+  `a_denoised_slot_keeps_its_light_s_history_and_restarts_alone`
   (`src/stages/shadows/traced/tests.rs`).
 - **Status.** Rule.
 
-### Ray-traced shadows: temporal blend (slots 4 to 15; slots 1 to 3 at Low)
-
-#### S-9 A texel without a receiver takes its trace
-
-- **Rule.** When a tracing texel's half-resolution linear depth is the sky's (at least 1e30: sky,
-  or a pixel the G-buffer drew nothing lit at), the temporal blend writes its current words
-  unblended over that texel.
-- **Raised by.** Sky and unlit materials.
-- **Stays triggered while.** Always there; no lighting reads those texels, so nothing shows.
-- **Source.** Wicked Engine `rtshadow_denoise_temporalCS.hlsl` returns early at the sky; writing
-  the current value is SGL3D's port. Code: `src/stages/shadows/traced/traced_temporal.wgsl`
-  (`traced_shadow_temporal`).
-- **Guard.** `thin_lit_features_against_the_sky_are_unoccluded` (`src/stages/shadows/traced/tests.rs`), indirectly.
-- **Status.** Rule.
-
-#### S-10 Off-screen reprojection takes the trace
-
-- **Rule.** When the texel's pixel reprojected by its motion lies outside the render size, the
-  temporal blend writes its current words unblended over that texel. It blends again the first
-  frame its history is on screen.
-- **Raised by.** Camera motion bringing new content in at the frame's edges.
-- **Stays triggered while.** Nothing: only edge pixels, for one frame each.
-- **Source.** Wicked Engine `rtshadow_denoise_temporalCS.hlsl` (`is_saturated(prevUV)`), faithful.
-  Code: `src/stages/shadows/traced/traced_temporal.wgsl` (`traced_shadow_temporal`).
-- **Guard.** None.
-- **Status.** Rule.
-
-#### S-11 The temporal blend's expected-depth test
-
-- **Rule.** The temporal blend compares the stage's own last-frame linear depth at the reprojected
-  texel with the linear depth the texel's surface is expected to have had from the last frame's
-  camera: its linear depth now plus the G-buffer's depth motion (M-2), or, under a projection whose
-  clip w is no view depth (orthographic, whose depth motion is 0), the camera's reprojection of its
-  point; none where the depth motion is invalid. Where it has none, or the two differ by at least
-  `mix(0.01, 0.1, (1 − dot(view, N))⁸)` of the expected depth (about 1% for a surface facing the
-  camera, up to 10% edge on), it discards every non-denoised slot's history over that texel and
-  writes the current trace. Accumulation resumes the first frame the test passes.
-- **Raised by.** Disocclusions: a surface revealed behind one more than about 1% of its depth nearer;
-  the background at an occluder's edge, where the nearest texel holds the occluder; a surface on or
-  behind the previous camera. Under an orthographic camera, a surface moving along the view axis.
-- **Stays triggered while.** Nothing in steady play: still scenery under any camera travel and a
-  surface the camera follows keep their history. Depth that changes across a tracing pixel faster
-  than the tolerance (a surface nearly edge on, beyond what the normal term allows) can reject at
-  sub-texel reprojection error.
-- **Source.** Modified from Wicked Engine `rtshadow_denoise_temporalCS.hlsl`
-  (`abs(depth_current - depth_history) > 1`, a metre of this frame's depth, which rejected still
-  scenery while the camera travelled more than a metre a frame along its view and let surfaces under
-  a metre apart share history): the test and tolerance are AMD FidelityFX Denoiser's
-  `FFX_DNSR_Shadows_IsDisoccluded`, which the denoiser applies to slots 0 to 3 (S-18), on the
-  expected depth of NRD's 2.5D motion (`viewZprev = viewZ + motion.z`), as ambient occlusion and the
-  reflections take it. Code: `src/stages/shadows/traced/traced_temporal.wgsl`
-  (`traced_shadow_temporal`, `temporal_disoccluded`), `src/stages/shadows/traced/traced_common.wgsl`
-  (`traced_previous_depth`).
-- **Guard.** `still_scenery_keeps_its_shadow_history_as_the_camera_travels_toward_it`,
-  `a_surface_the_camera_follows_keeps_its_shadow_history`,
-  `a_surface_revealed_behind_a_near_one_takes_no_history`
-  (`src/stages/shadows/traced/tests/history.rs`).
-- **Status.** Rule.
-
-#### S-12 Receivers' 3×3 variance box
-
-- **Rule.** When history is taken, the temporal blend clamps each slot's history to
-  `[min(mean − 2σ, current), max(mean + 2σ, current)]`, the mean and deviation over the 3×3 texels
-  that hold a receiver (`TEMPORAL_SCALE` 2), per texel and slot.
-- **Raised by.** Moving shadows and the per-frame ray noise (S-26).
-- **Stays triggered while.** Always active: in a penumbra the box is built from single noisy rays,
-  so it moves the history every frame; that is the intended trade.
-- **Source.** Modified from Wicked Engine, whose `ResolverAABB` computes the box and leaves it
-  unused; SGL3D applies it as Wicked's SSR and RT diffuse temporal passes do, over receivers alone.
-  Code: `src/stages/shadows/traced/traced_temporal.wgsl` (`temporal_blend`).
-- **Guard.** `a_thin_feature_s_history_is_clamped_by_receivers_alone` (`src/stages/shadows/traced/tests.rs`).
-- **Status.** Rule.
-
-#### S-13 Change response and velocity refresh
-
-- **Rule.** The history's share is `mix(mix(0.88, 1, (1 − d)²), 0.2, saturate(v / 100))`, where
-  `d = |current − history| / max(current, history, 0.2)` and `v` is the surface's motion in tracing
-  pixels a frame, per texel and slot.
-- **Raised by.** Screen-space motion of the surface, camera or object.
-- **Stays triggered while.** Scenery streams past a moving camera: a surface moving 30 tracing
-  pixels a frame keeps its history share pulled 30% of the way to 0.2, so local lights' ray-traced
-  shadows on passing scenery stay noisier than at rest; a followed vehicle keeps the full response.
-- **Source.** Wicked Engine `rtshadow_denoise_temporalCS.hlsl` (Unreal's velocity refresh), faithful.
-  Code: `src/stages/shadows/traced/traced_temporal.wgsl` (`temporal_blend`).
-- **Guard.** None.
-- **Status.** Rule.
-
-#### S-14 Restart bit and frame 0 in the blend
-
-- **Rule.** A slot whose restart bit is set (S-5 to S-7), and every slot in the stage's frame 0
-  (S-1 to S-4), takes its current trace in the temporal blend.
-- **Raised by.** See S-1 to S-7.
-- **Stays triggered while.** Nothing: one frame.
-- **Source.** SGL3D's own. Code: `src/stages/shadows/traced/traced_temporal.wgsl` (`temporal_blend`).
-- **Guard.** `a_slot_whose_light_changed_and_a_camera_cut_restart_its_history`,
-  `a_denoised_slot_keeps_its_light_s_history_and_restarts_alone` (`src/stages/shadows/traced/tests.rs`).
-- **Status.** Rule.
-
-#### S-15 Empty words and denoised slots bypass the blend
-
-- **Rule.** A word whose four slots hold no light keeps its traced zeros; the denoised slots (four
-  at High, one at Low, `TracedParams.denoised`) take the denoiser's result and never this blend,
-  so their history is S-16 to S-24's.
-- **Raised by.** The slot table and quality.
-- **Stays triggered while.** Not applicable: a routing rule.
-- **Source.** Wicked Engine (its first four lights denoised), faithful; skipping empty words is SGL3D's own.
-  Code: `src/stages/shadows/traced/traced_temporal.wgsl` (`temporal_word0`, `temporal_blend`).
-- **Guard.** `the_quality_decides_which_slots_the_denoiser_filters` (`src/stages/shadows/traced/tests.rs`).
-- **Status.** Rule.
-
-### Ray-traced shadows: AMD denoiser (slots 0 to 3 at High; slot 0 at Low)
+### Ray-traced shadows: AMD denoiser (every slot holding a light)
 
 #### S-16 A lane's first frame
 
@@ -2953,14 +2836,16 @@ discard nothing a returning light could use, and the velocity refresh on streami
 
 - **Rule.** The tile classification compares the stage's stored last-frame linear depth at the
   reprojected pixel with the depth the pixel's surface is expected to have had from the last
-  frame's camera, as S-11 takes it (its linear depth plus the G-buffer's depth motion; the camera's
+  frame's camera (its linear depth plus the G-buffer's depth motion, M-2; the camera's
   reprojection of its point under an orthographic projection; none where the depth motion is
   invalid). Where it has none, or `|stored − expected| / expected` is at least
   `mix(0.01, 0.1, (1 − dot(view, N))⁸)`, it discards the previous moments over that tracing pixel,
   for every lane: the sample count becomes 1, the variance is boosted fifteenfold, and the blend
   takes about 94% of the current single ray. Accumulation resumes when the test passes, reaching its
   0.05 floor 8 frames later.
-- **Raised by.** Disocclusions, as S-11; the background at a moving occluder's edge (S-19).
+- **Raised by.** Disocclusions: a surface revealed behind one more than about 1% of its depth
+  nearer; the background at a moving occluder's edge (S-19); a surface on or behind the previous
+  camera. Under an orthographic camera, a surface moving along the view axis.
 - **Stays triggered while.** Nothing in steady play: a vehicle the camera follows and still scenery
   under camera travel keep their moments.
 - **Source.** AMD FidelityFX Denoiser `ffx_denoiser_shadows_tileclassification.h`
@@ -2968,15 +2853,18 @@ discard nothing a returning light could use, and the velocity refresh on streami
   `rtshadow_denoise_tileclassificationCS.hlsl` through the camera reprojection matrix it supplies,
   reprojects the pixel's current point through the camera, which holds for a still surface alone and
   rejected the moments of a surface the camera follows in every frame it travelled along its view by
-  more than about 1% of the surface's depth (a vehicle 5 m ahead at 3 m/s at 60 fps); SGL3D takes the
-  surface's own expected depth, NRD's 2.5D motion, and a surface with none is disoccluded. Code:
+  more than about 1% of the surface's depth (a vehicle 5 m ahead at 3 m/s at 60 fps), and Wicked's
+  temporal blend, which SGL3D no longer ports (D-101), compared depths against an absolute metre (B-7);
+  SGL3D takes the surface's own expected depth, NRD's 2.5D motion, as ambient occlusion and the
+  reflections take it, and a surface with none is disoccluded. Code:
   `src/stages/shadows/traced/ffx_denoiser_shadows_tileclassification.wgsl`
   (`FFX_DNSR_Shadows_IsDisoccluded`), `src/stages/shadows/traced/traced_denoise_tileclassification.wgsl`
   (`FFX_DNSR_Shadows_GetPreviousLinearDepth`), `src/stages/shadows/traced/traced_common.wgsl`
   (`traced_previous_depth`).
 - **Guard.** `a_surface_the_camera_follows_keeps_its_shadow_history`,
-  `still_scenery_keeps_its_shadow_history_as_the_camera_travels_toward_it`
-  (`src/stages/shadows/traced/tests/history.rs`).
+  `still_scenery_keeps_its_shadow_history_as_the_camera_travels_toward_it`,
+  `a_surface_revealed_behind_a_near_one_takes_no_history`
+  (`src/stages/shadows/traced/tests/history.rs`), each for slot 0 and slot 4.
 - **Status.** Rule.
 
 #### S-19 Velocity of the nearest depth in the quad
@@ -3064,13 +2952,13 @@ discard nothing a returning light could use, and the velocity refresh on streami
 #### S-25 A frame not finished leaves the stage's history as its last finished frame left it
 
 - **Rule.** A frame not finished leaves the stage's history as its last finished frame left it:
-  the stage keeps its run (frame count and the half of each pair it writes), its slots' lights,
-  the quality its history was made at and its seed as that frame left them
+  the stage keeps its run (frame count and the half of each pair it writes), its slots' lights
+  and its seed as that frame left them
   (`Kept<TracedKept>`), so a frame rendered again assigns the same slots, draws with the same
   seed and reads and writes the same halves. `Slots::assign` works from the kept copy. A stage
   that did not run in the last finished frame keeps nothing and restarts as in S-1. Every GPU
-  history the stage keeps is a pair indexed by its run: the temporal mask, the denoiser's moments
-  and the denoiser's filter history, which its first filter pass writes and the next frame's tile
+  history the stage keeps is a pair indexed by its run: each word's denoiser moments and filter
+  history, which its first filter pass writes and the next frame's tile
   classification reads (`denoise::Targets::history`, where Wicked keeps one texture,
   `rtshadow.scratch[i][1]`), so a frame whose commands were submitted and a frame whose encoder
   was dropped leave the frame rendered again the same history.
@@ -3087,7 +2975,7 @@ discard nothing a returning light could use, and the velocity refresh on streami
 
 - **Rule.** The trace draws a new point on each light every frame from a hash of the pixel and the
   stage's own seed, which advances every frame the stage runs. It drops no history; it is the noise
-  every rule above must absorb, shown raw wherever S-11 or S-18 reject.
+  every rule above must absorb, shown raw wherever S-18 rejects.
 - **Raised by.** Every frame.
 - **Stays triggered while.** Always.
 - **Source.** Modified: Wicked Engine reads blue noise. Code: `src/stages/shadows/traced/traced_trace.wgsl` (`traced_cast`).
@@ -3838,7 +3726,7 @@ moves the metered frame, below one output code (E-3).
 - **Rule.** The sky writes motion for its direction through both cameras (rotation only), zero where
   the current projection gives the direction no positive w, and no depth motion (validity 0); consumers
   that require depth motion (AO-3) take no history at the sky, and ray-traced shadows treat it as no
-  receiver (S-9). The full entry is M-10. A procedural sky is not turned (its backdrop yaw is 0 in both
+  receiver: the trace casts no ray there and the upsample weighs no such texel. The full entry is M-10. A procedural sky is not turned (its backdrop yaw is 0 in both
   frames) and its change with the lights writes no motion.
 - **Raised by.** Sky pixels.
 - **Stays triggered while.** Always at the sky.
@@ -3893,7 +3781,7 @@ See M-11, M-16 and M-17a to M-17c.
 ### Stages without history
 
 - Directional shadow cascades: every layer is cleared and redrawn each frame; texel snapping is stabilisation, not reuse.
-- Ray-traced shadow upsample: reads only this frame's temporal result.
+- Ray-traced shadow upsample: reads only this frame's denoised result.
 - Bloom: a per-frame mip chain.
 - Local exposure: a per-frame grid and blur of the image the tone map reads.
 - Tone mapping and deband dither: per frame; the dither is screen-space and static.

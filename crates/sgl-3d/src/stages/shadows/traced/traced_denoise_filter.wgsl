@@ -1,12 +1,12 @@
 // The ray-traced shadow stage's denoiser, its filter passes (the
-// architecture's Ray-traced shadows): AMD's edge-stopping filter over the
-// slots it denoises, from slot 0, in one invocation, a slot a lane of the
+// architecture's Ray-traced shadows): AMD's edge-stopping filter over one
+// word's slots (`denoise_word`), in one invocation, a slot a lane of the
 // program's lanes (traced_denoise_lanes_*.wgsl), at step `filter_step`
 // (1, 2 and then 4, denoise.rs `Shape`). Each pass but the last keeps its
 // result for the next, and the first's for the next frame's tile
 // classification; the last (`filter_final`) recovers some of the contrast
-// the filtering took and writes the denoised visibility. Group 0 is the
-// pass's own.
+// the filtering took and writes the word's denoised visibility. Group 0 is
+// the pass's own, a chain's targets and word.
 //
 // Ports Wicked Engine 2ff1d9e's rtshadow_denoise_filterCS.hlsl (MIT,
 // src/LICENSE-wicked.txt): the callbacks AMD's
@@ -24,9 +24,9 @@
 // linearisation through the inverse projection is not applied, and a
 // pixel the trace found nothing lit at reading as the sky, 0; the tile's
 // metadata read once by the group through workgroupUniformLoad; and the
-// denoised visibility written as one word a tracing pixel, slot s in its
-// byte s, as the trace packs its first word, where Wicked writes a channel
-// a light.
+// denoised visibility written as word `denoise_word` of the tracing pixel's
+// four, slot 4w + s in byte s of word w, as the trace packs its words and
+// the upsample reads them, where Wicked writes a channel a light.
 override filter_step:u32;
 override filter_final:bool;
 override filter_write_cleared:bool;
@@ -40,6 +40,8 @@ override filter_write_cleared:bool;
 // The tracing resolution's linear depth this frame, the sky's where the
 // G-buffer drew nothing lit.
 @group(0) @binding(7) var denoise_half_depth:texture_2d<f32>;
+// The word of the slot table whose slots this chain filters.
+@group(0) @binding(8) var<uniform> denoise_word:u32;
 
 // The group's tile metadata, which every invocation reads alike.
 var<workgroup> denoise_tile_meta_data:vec4<u32>;
@@ -97,7 +99,7 @@ fn FFX_DNSR_Shadows_ReadTileMetaData(p:u32)->FfxDnsrUint {
   let mean=saturate(pow(abs(filtered.results.mean),shadow_remap));
   let size=vec2<u32>(traced.reduced.xy);
   if all(did.xy<size) {
-   denoise_output[did.y*size.x+did.x]=traced_pack(ffx_dnsr_float_texel(mean));
+   denoise_output[(did.y*size.x+did.x)*SHADOW_MASK_LAYERS+denoise_word]=traced_pack(ffx_dnsr_float_texel(mean));
   }
  }
 }

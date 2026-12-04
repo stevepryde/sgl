@@ -1,28 +1,31 @@
-//! AMD's FidelityFX shadow denoiser over the ray-traced shadow stage's
-//! first slots, as Wicked Engine runs it over its first four lights
-//! (2ff1d9e `Postprocess_RTShadow`, wiRenderer.cpp 15629–15831): tile
-//! classification against the previous frame's moments and the
-//! reprojected history, then edge-stopping filter passes at step sizes 1,
-//! 2 and 4, the last recovering contrast. One invocation a pixel covers the
-//! slots it filters, a slot a lane, sharing the depth, normals and their
-//! weights, where Wicked dispatches each light apart; with none of them
-//! held it does not run. Its result replaces those slots' temporal blend.
-//! Which slots and how many passes is the frame's `Shape`, from
-//! `Settings::ray_traced_shadow_quality`; one port serves every shape, its
-//! lanes the program's (traced_denoise_lanes_*.wgsl) and its passes
-//! pipeline constants.
+//! AMD's FidelityFX shadow denoiser over every slot of the ray-traced
+//! shadow stage that holds a light, as Wicked Engine runs it over its
+//! first four lights (2ff1d9e `Postprocess_RTShadow`, wiRenderer.cpp
+//! 15629–15831): tile classification against the previous frame's moments
+//! and the reprojected history, then edge-stopping filter passes at step
+//! sizes 1, 2 and 4, the last recovering contrast. A chain of passes runs
+//! for each word of the slot table (four slots, a layer of the mask) that
+//! holds a light, with targets of its own; one invocation a pixel covers
+//! the word's slots, a slot a lane, sharing the depth, normals and their
+//! weights, where Wicked dispatches each light apart. Wicked blends its
+//! other lights temporally alone, which leaves a soft light's shadow grain;
+//! here no slot is left so (D-101). How many lanes and passes is the
+//! word's `Shape`, from `Settings::ray_traced_shadow_quality`; one port
+//! serves every shape, its lanes the program's
+//! (traced_denoise_lanes_*.wgsl), its passes pipeline constants and its
+//! word a uniform of the chain's.
 use super::{Pass, texture};
 use crate::settings::RayTracedShadowQuality;
 use crate::shading::{self, shadow_mask};
-use crate::view::cached_group::CachedGroup;
 use crate::view::compile::{Compiled, Compiler, Creation, Creator};
 
 /// The entry points the denoiser's pipelines are created with.
 pub(crate) const TILE_CLASSIFICATION_ENTRY: &str = "traced_denoise_tile_classification";
 pub(crate) const FILTER_ENTRY: &str = "traced_denoise_filter";
-/// The slots the denoiser may filter (`TRACED_DENOISED_SLOTS`): Wicked's
-/// first four, the slot table's layer 0.
-pub(super) const DENOISED_SLOTS: u32 = 4;
+/// The slot table's words (`SHADOW_MASK_LAYERS`), a chain each.
+pub(super) const WORDS: usize = shadow_mask::LAYERS as usize;
+/// Each chain's bind groups: one for each half of the history pair.
+const GROUPS: usize = 2;
 
 static UTIL: shading::Module = shading::Module {
     name: "ffx_denoiser_shadows_util",
@@ -46,7 +49,8 @@ static COMMON: shading::Module = shading::Module {
     source: sgl_post_fx::embed_wgsl!("traced_denoise_common.wgsl"),
     deps: &[&super::COMMON],
 };
-/// The lanes a program's invocation filters: slots 0 to 3, or slot 0.
+/// The lanes a program's invocation filters: a word's four slots, or its
+/// first.
 static LANES_FOUR: shading::Module = shading::Module {
     name: "traced_denoise_lanes_four",
     source: sgl_post_fx::embed_wgsl!("traced_denoise_lanes_four.wgsl"),
@@ -90,30 +94,20 @@ pub(crate) static FILTER_ONE: shading::Module = shading::Module {
     deps: &[&FFX_FILTER, &COMMON, &LANES_ONE],
 };
 
-/// The lanes of the denoiser's programs: slot 0 alone, or slots 0 to 3,
-/// the slot table's layer 0, a lane each (traced_denoise_lanes_*.wgsl).
+/// The lanes of the denoiser's programs: a word's first slot alone, or its
+/// four slots, a lane each (traced_denoise_lanes_*.wgsl).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Lanes {
     One,
     Four,
 }
 
-impl Lanes {
-    /// The slots they filter, from slot 0 (`TracedParams.denoised`).
-    pub fn slots(self) -> u32 {
-        match self {
-            Self::One => 1,
-            Self::Four => DENOISED_SLOTS,
-        }
-    }
-}
-
-/// What the denoiser runs in a frame: its lanes, and its filter passes, at
-/// steps 1, 2 and 4 in turn, the last final. High filters slots 0 to 3 in
-/// three passes, as Wicked runs AMD's denoiser over its first four lights,
-/// or slot 0 alone in them where slots 1 to 3 hold no light, which leaves
-/// slot 0's result as four lanes leave it, at less cost; Low filters slot
-/// 0 alone in two (the architecture's Ray-traced shadows, RD-6).
+/// What a word's chain runs in a frame: its lanes, and its filter passes,
+/// at steps 1, 2 and 4 in turn, the last final. High runs three passes, as
+/// Wicked runs AMD's denoiser, Low two; each takes four lanes, or one where
+/// only the word's first slot holds a light, which leaves that slot's
+/// result as four lanes leave it, at less cost (the architecture's
+/// Ray-traced shadows, RD-6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Shape {
     pub lanes: Lanes,
@@ -121,54 +115,41 @@ pub(super) struct Shape {
 }
 
 impl Shape {
-    const HIGH: Self = Self {
-        lanes: Lanes::Four,
-        passes: 3,
-    };
-    const HIGH_ALONE: Self = Self {
-        lanes: Lanes::One,
-        passes: 3,
-    };
-    const LOW: Self = Self {
-        lanes: Lanes::One,
-        passes: 2,
-    };
-
-    /// The shapes `quality` (resolved) takes, as its frames' slots decide.
-    fn all(quality: RayTracedShadowQuality) -> &'static [Self] {
+    /// The filter passes at `quality` (resolved).
+    fn passes(quality: RayTracedShadowQuality) -> u32 {
         match quality {
-            RayTracedShadowQuality::Low => &[Self::LOW],
-            RayTracedShadowQuality::High | RayTracedShadowQuality::Preset => {
-                &[Self::HIGH, Self::HIGH_ALONE]
-            }
+            RayTracedShadowQuality::Low => 2,
+            RayTracedShadowQuality::High | RayTracedShadowQuality::Preset => 3,
         }
     }
 
+    /// The shapes `quality` (resolved) takes, as its frames' slots decide.
+    fn all(quality: RayTracedShadowQuality) -> [Self; 2] {
+        let passes = Self::passes(quality);
+        [Lanes::Four, Lanes::One].map(|lanes| Self { lanes, passes })
+    }
+
     /// The shape at `quality`, which the effective configuration resolved
-    /// (Low or High), of a frame whose slot table's layer 0, slots 0 to 3,
-    /// holds `lights`.
-    pub fn of(quality: RayTracedShadowQuality, lights: [u32; 4]) -> Self {
+    /// (Low or High), of a word of the slot table that holds `lights`;
+    /// none where it holds no light, which nothing then reads.
+    pub fn of(quality: RayTracedShadowQuality, lights: [u32; 4]) -> Option<Self> {
         debug_assert_ne!(
             quality,
             RayTracedShadowQuality::Preset,
             "the effective quality is resolved"
         );
-        let local = lights[1..]
-            .iter()
-            .any(|&key| key != shadow_mask::SHADOW_MASK_EMPTY);
-        match quality {
-            RayTracedShadowQuality::Low => Self::LOW,
-            RayTracedShadowQuality::High | RayTracedShadowQuality::Preset if local => Self::HIGH,
-            RayTracedShadowQuality::High | RayTracedShadowQuality::Preset => Self::HIGH_ALONE,
-        }
-    }
-
-    /// Whether a slot it filters holds a light, without which nothing
-    /// reads its result.
-    pub fn runs(self, lights: [u32; 4]) -> bool {
-        lights[..self.lanes.slots() as usize]
-            .iter()
-            .any(|&key| key != shadow_mask::SHADOW_MASK_EMPTY)
+        let held = |key: &u32| *key != shadow_mask::SHADOW_MASK_EMPTY;
+        let lanes = if lights[1..].iter().any(held) {
+            Lanes::Four
+        } else if held(&lights[0]) {
+            Lanes::One
+        } else {
+            return None;
+        };
+        Some(Self {
+            lanes,
+            passes: Self::passes(quality),
+        })
     }
 }
 
@@ -176,69 +157,91 @@ impl Shape {
 /// the denoiser.
 pub(super) const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-/// The denoiser's targets at one tracing size: each 8×4 tile's hit masks
-/// and each tracing pixel's shading normal, which the trace writes; each
-/// 8×8 group's metadata; the reprojected and filtered visibility and
-/// variance, packed as Wicked's two scratch halves (A, and B, which keeps
-/// the first filter pass's result for the next frame's tile
-/// classification), B a pair whose halves alternate with the moments', so
-/// that a frame rendered again reads the history its last finished frame
-/// left (the History contract); the moments' pair, a layer a denoised
-/// slot; and the denoised visibility, a word a tracing pixel, packed as the
-/// trace packs its first word. The masks, metadata and halves hold the four
-/// denoised slots in a texel's channels. Every shape shares them, so slot
-/// 0's history continues from a frame of one shape to the next of another.
+/// The denoiser's targets at one tracing size: each 8×4 tile's hit masks,
+/// a layer a word, and each tracing pixel's shading normal, which the
+/// trace writes; the denoised visibility, four words a tracing pixel, word
+/// w its slots 4w to 4w + 3 as the trace packs them, which the upsample
+/// reads; and each word's own targets, made the first time the word holds
+/// a light, so that a frame whose lights fill one word allocates one
+/// word's.
 pub(super) struct Targets {
+    reduced: [u32; 2],
     pub tiles: wgpu::TextureView,
     pub normal: wgpu::TextureView,
-    metadata: wgpu::TextureView,
-    scratch: wgpu::TextureView,
-    history: [wgpu::TextureView; 2],
-    moments: [wgpu::TextureView; 2],
     pub denoised: wgpu::Buffer,
+    /// Wicked's scratch half A, which a word's passes write and read
+    /// within its own chain alone, so the words, filtered one after
+    /// another, share it.
+    scratch: wgpu::TextureView,
+    words: [Option<WordTargets>; WORDS],
 }
 
-impl Targets {
-    pub fn new(device: &wgpu::Device, reduced: [u32; 2]) -> Self {
+/// A word's targets: each 8×8 group's metadata; the reprojected and
+/// filtered visibility and variance, packed as Wicked's two scratch halves
+/// (A, the words' shared `Targets::scratch`, and B, which keeps the first
+/// filter pass's result for the next frame's tile classification), B a
+/// pair whose halves alternate with the
+/// moments', so that a frame rendered again reads the history its last
+/// finished frame left (the History contract); the moments' pair, a layer
+/// a slot; and the uniform that names the word to the passes. The
+/// metadata and halves hold the word's slots in a texel's channels. Both
+/// shapes share them, so a slot's history continues from a frame of one
+/// shape to the next of another.
+struct WordTargets {
+    metadata: wgpu::TextureView,
+    history: [wgpu::TextureView; 2],
+    moments: [wgpu::TextureView; 2],
+    word: wgpu::Buffer,
+}
+
+impl WordTargets {
+    fn new(device: &wgpu::Device, reduced: [u32; 2], word: usize) -> Self {
         let [width, height] = reduced;
-        let layers = |label, format| texture(device, label, reduced, DENOISED_SLOTS, format);
+        let words = wgpu::TextureFormat::Rgba32Uint;
+        let half = |label| texture(device, label, reduced, 1, words);
+        let lanes = shadow_mask::LAYERS;
         Self {
-            tiles: texture(
-                device,
-                "ray-traced shadow tiles",
-                [width.div_ceil(8), height.div_ceil(4)],
-                1,
-                wgpu::TextureFormat::Rgba32Uint,
-            ),
             metadata: texture(
                 device,
                 "ray-traced shadow tile metadata",
                 [width.div_ceil(8), height.div_ceil(8)],
                 1,
-                wgpu::TextureFormat::Rgba32Uint,
+                words,
             ),
-            scratch: texture(
-                device,
-                "ray-traced shadow denoise scratch",
-                reduced,
-                1,
-                wgpu::TextureFormat::Rgba32Uint,
-            ),
-            history: [0, 1].map(|_| {
+            history: [0, 1].map(|_| half("ray-traced shadow denoise history")),
+            moments: [0, 1].map(|_| {
                 texture(
                     device,
-                    "ray-traced shadow denoise history",
-                    reduced,
-                    1,
-                    wgpu::TextureFormat::Rgba32Uint,
-                )
-            }),
-            moments: [0, 1].map(|_| {
-                layers(
                     "ray-traced shadow moments",
+                    reduced,
+                    lanes,
                     wgpu::TextureFormat::Rgba16Float,
                 )
             }),
+            word: wgpu::util::DeviceExt::create_buffer_init(
+                device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("ray-traced shadow denoise word"),
+                    contents: bytemuck::bytes_of(&[word as u32, 0, 0, 0]),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                },
+            ),
+        }
+    }
+}
+
+impl Targets {
+    pub fn new(device: &wgpu::Device, reduced: [u32; 2]) -> Self {
+        let [width, height] = reduced;
+        Self {
+            reduced,
+            tiles: texture(
+                device,
+                "ray-traced shadow tiles",
+                [width.div_ceil(8), height.div_ceil(4)],
+                shadow_mask::LAYERS,
+                wgpu::TextureFormat::Rgba32Uint,
+            ),
             normal: texture(
                 device,
                 "ray-traced shadow normals",
@@ -250,21 +253,37 @@ impl Targets {
                 device,
                 &wgpu::BufferDescriptor {
                     label: Some("ray-traced shadow denoised"),
-                    size: u64::from(width) * u64::from(height) * 4,
+                    size: u64::from(width) * u64::from(height) * 4 * WORDS as u64,
                     usage: wgpu::BufferUsages::STORAGE,
                     mapped_at_creation: false,
                 },
             ),
+            scratch: texture(
+                device,
+                "ray-traced shadow denoise scratch",
+                reduced,
+                1,
+                wgpu::TextureFormat::Rgba32Uint,
+            ),
+            words: Default::default(),
         }
+    }
+
+    /// Makes word `word`'s targets, where it has none yet: before the
+    /// first frame it holds a light encodes its chain.
+    pub fn hold(&mut self, device: &wgpu::Device, word: usize) {
+        let reduced = self.reduced;
+        self.words[word].get_or_insert_with(|| WordTargets::new(device, reduced, word));
     }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 impl Targets {
-    /// The moments' half `half` of the pair: a layer a denoised slot, each
-    /// texel its mean, variance and temporal sample count.
-    pub fn moments(&self, half: usize) -> &wgpu::TextureView {
-        &self.moments[half]
+    /// Word `word`'s moments' half `half` of the pair, where it has
+    /// targets: a layer a slot of the word, each texel its mean, variance
+    /// and temporal sample count.
+    pub fn moments(&self, word: usize, half: usize) -> Option<&wgpu::TextureView> {
+        Some(&self.words[word].as_ref()?.moments[half])
     }
 }
 
@@ -278,13 +297,13 @@ pub(super) struct Inputs<'a> {
     pub previous_depth: &'a wgpu::TextureView,
     pub params: &'a wgpu::Buffer,
     pub slot_table: &'a wgpu::Buffer,
-    pub reduced: [u32; 2],
     /// The half of the moments' and the filtered history's pairs this
     /// frame writes; it reads the other.
     pub current: usize,
 }
 
-/// A shape's passes: the tile classification and the filter passes.
+/// A shape's passes: the tile classification and the filter passes, each
+/// with a group for each word and half of the history pair.
 struct Chain {
     classification: Pass,
     filters: Vec<Pass>,
@@ -298,7 +317,14 @@ impl Chain {
         };
         let last = shape.passes - 1;
         let flag = |on: bool| f64::from(u8::from(on));
-        let classification = Pass::new(creator, classification, TILE_CLASSIFICATION_ENTRY, &[]);
+        let groups = WORDS * GROUPS;
+        let classification = Pass::new(
+            creator,
+            classification,
+            TILE_CLASSIFICATION_ENTRY,
+            &[],
+            groups,
+        );
         let filters = Creation::all((0..shape.passes).map(|pass| {
             // Upstream's second pass of three finds a cleared tile
             // in its target as the classification wrote it; every
@@ -313,6 +339,7 @@ impl Chain {
                     ("filter_final", flag(pass == last)),
                     ("filter_write_cleared", flag(write_cleared)),
                 ],
+                groups,
             )
         }));
         classification
@@ -325,8 +352,8 @@ impl Chain {
 }
 
 /// The denoiser's passes for each shape of the qualities its frames took,
-/// made in the first frame at the quality: every shape it may take, so
-/// that a light that joins or leaves slots 1 to 3 makes no pipeline.
+/// made in the first frame at the quality: both shapes it may take, so
+/// that a light that joins or leaves a word makes no pipeline.
 #[derive(Default)]
 pub(super) struct Denoiser {
     chains: Vec<(Shape, Compiled<Chain>)>,
@@ -337,7 +364,7 @@ impl Denoiser {
     /// compile job in a planning pass: whether it has them all.
     pub fn prepare(&mut self, compiler: &Compiler, quality: RayTracedShadowQuality) -> bool {
         let mut ready = true;
-        for &shape in Shape::all(quality) {
+        for shape in Shape::all(quality) {
             if !self.chains.iter().any(|(made, _)| *made == shape) {
                 self.chains.push((shape, Compiled::default()));
             }
@@ -371,17 +398,17 @@ impl Denoiser {
         }
     }
 
-    /// Denoises the traced visibility of the slots `shape` filters, whose
-    /// tiles `targets` holds, into its denoised words; its passes are
-    /// `prepare`'s.
+    /// Denoises the traced visibility of word `word`'s slots, at `shape`,
+    /// whose tiles `targets` holds, into its word of the denoised
+    /// visibility; its passes are `prepare`'s and its targets `hold`'s.
     pub fn encode(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         timing: Option<&crate::timing::GpuTiming>,
-        shape: Shape,
+        (word, shape): (usize, Shape),
         targets: &Targets,
-        inputs: Inputs<'_>,
+        inputs: &Inputs<'_>,
     ) {
         let chain = self
             .chains
@@ -391,7 +418,7 @@ impl Denoiser {
             .expect("the shape's passes are prepared");
         let resource = wgpu::BindingResource::TextureView;
         let (current, previous) = (inputs.current, 1 - inputs.current);
-        let [width, height] = inputs.reduced;
+        let [width, height] = targets.reduced;
         let groups = [width.div_ceil(8), height.div_ceil(8), 1];
         let dispatch = |encoder: &mut wgpu::CommandEncoder,
                         pipeline: &wgpu::ComputePipeline,
@@ -405,24 +432,29 @@ impl Denoiser {
             compute.set_bind_group(0, group, &[]);
             compute.dispatch_workgroups(groups[0], groups[1], groups[2]);
         };
-        let (scratch_a, scratch_b) = (&targets.scratch, &targets.history[current]);
-        let classification = chain.classification.groups[current].get(
+        let own = targets.words[word]
+            .as_ref()
+            .expect("the word's targets are held");
+        let group = word * GROUPS + current;
+        let (scratch_a, scratch_b) = (&targets.scratch, &own.history[current]);
+        let classification = chain.classification.groups[group].get(
             device,
             "ray-traced shadow tile classification",
             &[
                 (0, resource(inputs.depth)),
                 (1, resource(&targets.normal)),
                 (2, resource(&targets.tiles)),
-                (3, resource(&targets.moments[previous])),
-                (4, resource(&targets.history[previous])),
+                (3, resource(&own.moments[previous])),
+                (4, resource(&own.history[previous])),
                 (5, resource(inputs.previous_depth)),
                 (6, resource(inputs.motion)),
                 (7, inputs.params.as_entire_binding()),
                 (8, inputs.slot_table.as_entire_binding()),
-                (9, resource(&targets.metadata)),
+                (9, resource(&own.metadata)),
                 (10, resource(scratch_a)),
-                (11, resource(&targets.moments[current])),
+                (11, resource(&own.moments[current])),
                 (12, resource(inputs.half_depth)),
+                (13, own.word.as_entire_binding()),
             ],
         );
         dispatch(
@@ -442,55 +474,21 @@ impl Denoiser {
             } else {
                 (scratch_b, scratch_a)
             };
-            let group = filter_group(
-                &mut pass.groups[current],
+            let group = pass.groups[group].get(
                 device,
-                [
-                    &targets.normal,
-                    &targets.metadata,
-                    input,
-                    inputs.half_depth,
-                    history,
+                "ray-traced shadow filter",
+                &[
+                    (1, resource(&targets.normal)),
+                    (2, resource(&own.metadata)),
+                    (3, resource(input)),
+                    (4, inputs.params.as_entire_binding()),
+                    (5, resource(history)),
+                    (6, targets.denoised.as_entire_binding()),
+                    (7, resource(inputs.half_depth)),
+                    (8, own.word.as_entire_binding()),
                 ],
-                inputs.params,
-                &targets.denoised,
             );
             dispatch(encoder, &pass.pipeline, group, "ray-traced shadow filter");
         }
     }
-}
-
-/// A filter pass's group 0: the tracing pixels' normals, the tiles'
-/// metadata, the pass's input and the tracing resolution's linear depth,
-/// the parameters, and its history and denoised outputs.
-fn filter_group<'a>(
-    group: &'a mut CachedGroup,
-    device: &wgpu::Device,
-    [normal, metadata, input, half_depth, history]: [&wgpu::TextureView; 5],
-    params: &wgpu::Buffer,
-    denoised: &wgpu::Buffer,
-) -> &'a wgpu::BindGroup {
-    let resource = wgpu::BindingResource::TextureView;
-    group.get(
-        device,
-        "ray-traced shadow filter",
-        &[
-            (1, resource(normal)),
-            (2, resource(metadata)),
-            (3, resource(input)),
-            (4, params.as_entire_binding()),
-            (5, resource(history)),
-            (6, denoised.as_entire_binding()),
-            (7, resource(half_depth)),
-        ],
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 1] {
-    [crate::shading::layout_tests::Constant::new(
-        "traced_shadows_temporal",
-        "TRACED_DENOISED_SLOTS",
-        naga::Literal::U32(DENOISED_SLOTS),
-    )]
 }

@@ -175,13 +175,16 @@ fn input(camera: Camera, directional: Option<DirectionalLight>) -> FrameInput {
     input
 }
 
-/// What one frame left: its depth, its lit colour's red, and the shadow
-/// mask's bytes with its slot table, where the stage ran.
+/// What one frame left: its depth, its lit colour's red, the shadow mask's
+/// bytes with its slot table, and the trace's hits (each 8×4 tile's mask
+/// of the tracing texels whose ray toward each slot's light was clear, 16
+/// bytes a tile, a layer a word of the slot table), where the stage ran.
 struct Observed {
     size: [u32; 2],
     depth: Vec<f32>,
     red: Vec<f32>,
     mask: Option<(Vec<u8>, ShadowMaskSlots)>,
+    hits: Vec<u8>,
 }
 
 impl Observed {
@@ -191,6 +194,16 @@ impl Observed {
         let [width, height] = self.size.map(|side| side as usize);
         let (layer, channel) = (slot / 4, slot % 4);
         bytes[((layer * height + y as usize) * width + x as usize) * 4 + channel]
+    }
+
+    /// Whether the trace's ray from tracing texel `pixel / 2` toward slot
+    /// `slot`'s light was clear: the bit the trace gathers for the
+    /// denoiser's tile classification (traced_trace.wgsl, lane
+    /// (y % 4) · 8 + x % 8 of its 8×4 tile), its own result, which no
+    /// filter has touched. A texel of a block of one surface stands for its
+    /// pixel 2q (`floor_texels`).
+    fn hit(&self, slot: usize, pixel: [u32; 2]) -> bool {
+        hit(&self.hits, self.size, slot, pixel)
     }
 
     /// How many pixels hold another visibility in slot `slot` than `other`
@@ -232,14 +245,61 @@ impl Observed {
     }
 }
 
+/// `Observed::hit` of a frame of render size `size` whose hits are `hits`.
+fn hit(hits: &[u8], size: [u32; 2], slot: usize, [x, y]: [u32; 2]) -> bool {
+    let [x, y] = [x / 2, y / 2];
+    let [reduced_x, reduced_y] = size.map(|side| side.div_ceil(2) as usize);
+    let [tiles_x, tiles_y] = [reduced_x.div_ceil(8), reduced_y.div_ceil(4)];
+    let (layer, channel) = (slot / 4, slot % 4);
+    let (tile_x, tile_y) = (x as usize / 8, y as usize / 4);
+    let at = ((layer * tiles_y + tile_y) * tiles_x + tile_x) * 16 + channel * 4;
+    let mask = u32::from_le_bytes(hits[at..at + 4].try_into().unwrap());
+    (mask >> ((y % 4) * 8 + x % 8)) & 1 != 0
+}
+
 /// Renders `input` of `scene` with `settings` and reads what it left.
 fn render(
-    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    gpu: (&wgpu::Device, &wgpu::Queue),
     renderer: &mut TestRenderer,
     scene: &mut Scene,
     input: &FrameInput,
     settings: &Settings,
 ) -> Observed {
+    advance(gpu, renderer, scene, input, settings);
+    let (device, queue) = gpu;
+    let size = renderer.view.render_size();
+    let depth = test_support::read(device, queue, renderer.targets().depth.texture(), 4)
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect();
+    let red = test_support::read(device, queue, renderer.targets().color.texture(), 8)
+        .chunks_exact(8)
+        .map(test_support::half)
+        .collect();
+    let mask = renderer
+        .traced_shadows()
+        .map(|(mask, table)| (test_support::read(device, queue, mask.texture(), 4), table));
+    let hits = renderer
+        .traced_shadow_hits()
+        .map(|hits| test_support::read(device, queue, hits.texture(), 16))
+        .unwrap_or_default();
+    Observed {
+        size,
+        depth,
+        red,
+        mask,
+        hits,
+    }
+}
+
+/// Renders `input` of `scene` with `settings`, reading nothing back.
+fn advance(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    renderer: &mut TestRenderer,
+    scene: &mut Scene,
+    input: &FrameInput,
+    settings: &Settings,
+) {
     let size = renderer.view.render_size();
     let output = crate::view::targets::target(
         device,
@@ -266,29 +326,12 @@ fn render(
     // A candidate program the device fails to compile falls back to the
     // baseline, which would pass these frames unseen.
     assert_eq!(renderer.ray_tracing_error(), None);
-    let depth = test_support::read(device, queue, renderer.targets().depth.texture(), 4)
-        .chunks_exact(4)
-        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
-        .collect();
-    let red = test_support::read(device, queue, renderer.targets().color.texture(), 8)
-        .chunks_exact(8)
-        .map(test_support::half)
-        .collect();
-    let mask = renderer
-        .traced_shadows()
-        .map(|(mask, table)| (test_support::read(device, queue, mask.texture(), 4), table));
-    Observed {
-        size,
-        depth,
-        red,
-        mask,
-    }
 }
 
 /// Three faint casting lights about `eye`, whose ranges hold the camera so
 /// that they cover the whole view and outrank, in the atlas's ranking, the
-/// lights a test watches, which then take slots 4 and on: those the
-/// temporal blend alone fills, where the denoiser filters slots 0 to 3.
+/// lights a test watches, which then take slots 4 and on, in the slot
+/// table's second word and later.
 fn decoys(eye: Vec3) -> [Light; 3] {
     [-1., 0., 1.].map(|offset| Light {
         position: eye + Vec3::new(offset, 0.5, 0.),
@@ -304,16 +347,45 @@ fn decoys(eye: Vec3) -> [Light; 3] {
 /// decided floor texel: the texels the denoiser's filters (7 texels) and
 /// neighbourhood (8) see as uniform, which it leaves 0 or 1.
 fn interior(decisions: &std::collections::HashMap<[u32; 2], bool>, reach: i32) -> Vec<[u32; 2]> {
+    // Each decision's count over the texel grid, as summed-area tables, so
+    // that a window's count is four lookups.
+    let [width, height] = decisions
+        .keys()
+        .fold([0, 0], |[w, h], &[x, y]| {
+            [w.max(x / 2 + 1), h.max(y / 2 + 1)]
+        })
+        .map(|side| side as usize);
+    let stride = width + 1;
+    let mut sums = [
+        vec![0u32; stride * (height + 1)],
+        vec![0u32; stride * (height + 1)],
+    ];
+    for (&[x, y], &decided) in decisions {
+        sums[usize::from(decided)][(y as usize / 2 + 1) * stride + x as usize / 2 + 1] = 1;
+    }
+    for table in &mut sums {
+        for y in 1..=height {
+            for x in 1..=width {
+                table[y * stride + x] += table[(y - 1) * stride + x] + table[y * stride + x - 1]
+                    - table[(y - 1) * stride + x - 1];
+            }
+        }
+    }
+    let reach = reach as usize;
+    let side = 2 * reach + 1;
     decisions
         .iter()
         .filter(|&(&[x, y], &decided)| {
-            (-reach..=reach).all(|dy| {
-                (-reach..=reach).all(|dx| {
-                    let near = [x as i32 + dx * 2, y as i32 + dy * 2];
-                    near.iter().all(|&side| side >= 0)
-                        && decisions.get(&near.map(|side| side as u32)) == Some(&decided)
-                })
-            })
+            let [x, y] = [x as usize / 2, y as usize / 2];
+            if x < reach || y < reach || x + reach >= width || y + reach >= height {
+                return false;
+            }
+            let table = &sums[usize::from(decided)];
+            let [left, top, right, bottom] = [x - reach, y - reach, x + reach + 1, y + reach + 1];
+            let count = table[bottom * stride + right] + table[top * stride + left]
+                - table[top * stride + right]
+                - table[bottom * stride + left];
+            count as usize == side * side
         })
         .map(|(&pixel, _)| pixel)
         .collect()
@@ -322,6 +394,38 @@ fn interior(decisions: &std::collections::HashMap<[u32; 2], bool>, reach: i32) -
 /// The denoiser's reach in tracing texels: its local neighbourhood's
 /// radius, beyond its filters' 1 + 2 + 4.
 const DENOISER_REACH: i32 = 8;
+
+/// How many tracing texels the denoiser took slot `slot`'s previous
+/// moments at in the last frame: those whose temporal sample count, which
+/// a texel whose history is rejected or restarted restarts at 1 and a
+/// damper only lowers (`FFX_DNSR_Shadows_TileClassification`), exceeds 1.
+fn carried(gpu: (&wgpu::Device, &wgpu::Queue), renderer: &TestRenderer, slot: usize) -> usize {
+    sample_counts(gpu, renderer, slot)
+        .into_iter()
+        .filter(|&count| count > 1.)
+        .count()
+}
+
+/// Each tracing texel's temporal sample count of slot `slot` the denoiser
+/// left in the last frame (`carried`), by rows.
+fn sample_counts(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    renderer: &TestRenderer,
+    slot: usize,
+) -> Vec<f32> {
+    let moments = renderer
+        .traced_shadow_moments(slot / 4)
+        .expect("the stage ran and the slot's word holds a light");
+    let size = moments.texture().size();
+    let texels = (size.width * size.height) as usize;
+    // A layer a lane: mean, variance, count, 0 in half floats.
+    let layer = slot % 4;
+    test_support::read(device, queue, moments.texture(), 8)
+        [texels * 8 * layer..texels * 8 * (layer + 1)]
+        .chunks_exact(8)
+        .map(|texel| test_support::half(&texel[4..6]))
+        .collect()
+}
 
 /// The floor pixels of tracing texels: each full-resolution pixel 2q the
 /// trace and the mask share, with the world position its depth gives, on
@@ -385,24 +489,26 @@ fn local_visibility(light: &Light, position: DVec3, blocks: &[Block]) -> Option<
 }
 
 // Every slot held, over two frames: the sun, three decoys that outrank the
-// rest for the denoised slots, then a point light, a spot light and ten
-// spot lights in a ring about the first block, each casting its shadow its
-// own way, through a camera cut and then a still frame, whose temporal
-// blend of a history equal to its trace must leave the trace. Plausible
-// defects: the trace reading another pixel's depth or normal than the
-// mask's, the visibility of one light written into another's slot or
-// another slot's layer or channel, the temporal blend or the upsample
-// taking one word or layer from another's, the denoiser's tiles or filters
-// scrambling a denoised slot away from its shadows' edges, rays toward the
-// wrong end (a light's direction reversed), rays meeting the receiver's
-// own face, rays that ignore static or moving instances, a light's slot
-// naming another light, rays toward a light that does not reach the
-// receiver (beyond its range or a spot's cone), and the upsample fetching
-// other texels than the one an even pixel holds. The oracle is the boxes'
-// geometry in f64, the slab test from each floor pixel's position (its
-// depth reconstructed in f64) toward each light, beside its reach: a light
-// that does not reach the floor leaves no visibility there. The denoised
-// sun is the oracle's away from its edges, which the denoiser filters.
+// rest for slots 1 to 3, then a point light, a spot light and ten spot
+// lights in a ring about the first block, in slots 4 to 15, each casting
+// its shadow its own way, through a camera cut and then a still frame.
+// Plausible defects: the trace reading another pixel's depth or normal
+// than the mask's, the visibility of one light written into another's
+// slot or another slot's tile word or layer, a word's denoiser chain
+// reading another word's tiles or writing another word of the denoised
+// visibility, the upsample taking one word or layer from another's, the
+// denoiser's tiles or filters scrambling a slot away from its shadows'
+// edges, rays toward the wrong end (a light's direction reversed), rays
+// meeting the receiver's own face, rays that ignore static or moving
+// instances, a light's slot naming another light, rays toward a light that
+// does not reach the receiver (beyond its range or a spot's cone), and the
+// upsample fetching other texels than the one an even pixel holds. The
+// oracle is the boxes' geometry in f64, the slab test from each floor
+// pixel's position (its depth reconstructed in f64) toward each light,
+// beside its reach: a light that does not reach the floor leaves no
+// visibility there. The trace's own hits are the oracle's at every texel
+// it decides; the mask, which the denoiser filters, is the oracle's away
+// from the shadows' edges.
 #[test]
 fn the_mask_matches_a_cpu_oracle_of_occlusion() {
     let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
@@ -518,47 +624,67 @@ fn the_mask_matches_a_cpu_oracle_of_occlusion() {
             .map(|id| observed.slot(id.index() as u32))
             .collect();
         assert!(
-            slots
-                .iter()
-                .all(|&slot| slot >= super::denoise::DENOISED_SLOTS as usize),
+            slots.iter().all(|&slot| slot >= 4),
             "the decoys outrank the checked lights: {slots:?}"
         );
         let texels = floor_texels(&observed, &camera);
-        let mut decided = vec![[0; 2]; 1 + slots.len()];
-        let mut sunlit = std::collections::HashMap::new();
+        let mut decided = vec![[0; 2]; slots.len()];
+        // Each light's decisions, the sun first.
+        let mut decisions = vec![std::collections::HashMap::new(); 1 + slots.len()];
         for &(pixel, position) in &texels {
             if let Some(visible) =
                 occluded(&blocks, position, to_sun, (0.01, f64::from(f32::MAX))).map(|o| !o)
             {
-                sunlit.insert(pixel, visible);
+                decisions[0].insert(pixel, visible);
             }
             for (light, (&slot, source)) in slots.iter().zip(&lights).enumerate() {
                 let Some(visible) = local_visibility(source, position, &blocks) else {
                     continue;
                 };
-                let byte = observed.mask(slot, pixel);
-                let expected = if visible == Some(true) { 255 } else { 0 };
+                let visible = visible == Some(true);
                 assert_eq!(
-                    byte, expected,
-                    "frame {frame}: light {light} in slot {slot} at {pixel:?} ({position:?}): the oracle says {visible:?}",
+                    observed.hit(slot, pixel),
+                    visible,
+                    "frame {frame}: light {light}'s ray from slot {slot} at {pixel:?} ({position:?})",
                 );
-                decided[1 + light][usize::from(visible == Some(true))] += 1;
+                decided[light][usize::from(visible)] += 1;
+                decisions[1 + light].insert(pixel, visible);
             }
-        }
-        for pixel in interior(&sunlit, DENOISER_REACH) {
-            let visible = sunlit[&pixel];
-            assert_eq!(
-                observed.mask(sun_slot, pixel),
-                if visible { 255 } else { 0 },
-                "frame {frame}: the sun in slot 0 at {pixel:?}: the oracle says {visible}"
-            );
-            decided[0][usize::from(visible)] += 1;
         }
         for (light, [shadowed, lit]) in decided.into_iter().enumerate() {
             assert!(
                 shadowed > 20 && lit > 20,
                 "frame {frame}: light {light}: only {shadowed} shadowed and {lit} lit floor texels decided of {}",
                 texels.len()
+            );
+        }
+        // Each word's texels beyond the denoiser's reach of its lights'
+        // edges, shadowed and lit.
+        let mut words = [[0; 2]; 4];
+        let held = std::iter::once(sun_slot).chain(slots.iter().copied());
+        for (light, (slot, decisions)) in held.zip(&decisions).enumerate() {
+            let mut inside = [0; 2];
+            for pixel in interior(decisions, DENOISER_REACH) {
+                let visible = decisions[&pixel];
+                assert_eq!(
+                    observed.mask(slot, pixel),
+                    if visible { 255 } else { 0 },
+                    "frame {frame}: light {light} (0 the sun) in slot {slot} at {pixel:?}: the oracle says {visible}"
+                );
+                inside[usize::from(visible)] += 1;
+            }
+            let [shadowed, lit] = inside;
+            assert!(
+                shadowed + lit > 20,
+                "frame {frame}: light {light} (0 the sun): only {shadowed} shadowed and {lit} lit floor texels beyond the denoiser's reach of the edges"
+            );
+            words[slot / 4][0] += shadowed;
+            words[slot / 4][1] += lit;
+        }
+        for (word, [shadowed, lit]) in words.into_iter().enumerate() {
+            assert!(
+                shadowed > 20 && lit > 20,
+                "frame {frame}: word {word}: only {shadowed} shadowed and {lit} lit floor texels beyond the denoiser's reach of the edges"
             );
         }
     }
@@ -577,8 +703,8 @@ struct SlabFrame {
 /// lights, each casting one slab's shadow toward its own side of the floor,
 /// so any two of them disagree at thousands of texels, at ray-traced shadow
 /// quality `quality`, seen from straight above through a camera cut and
-/// then a still frame. With the local lights they hold the denoised slots,
-/// the slot table's layer 0.
+/// then a still frame. With the local lights they hold slots 0 to 3, the
+/// slot table's first word.
 fn slab_frames(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     quality: settings::RayTracedShadowQuality,
@@ -721,50 +847,53 @@ fn every_denoised_slot_matches_a_cpu_oracle_away_from_its_edges() {
 }
 
 // Plausible defects: `Settings::ray_traced_shadow_quality` not reaching
-// the stage (Low denoising the local lights as High does, or High leaving
-// them to the temporal blend), or Low's local lights in the denoised slots
-// taking neither the denoiser's result nor their own blend. The oracle is
-// the slab's geometry in f64 and the stage's two treatments of a hard
-// light's shadow: the temporal blend leaves its trace, the oracle's 0 or 1
-// at every texel the oracle decides, edges and all, where AMD's denoiser
-// softens its edges by design (`ffx_denoiser_shadows_tileclassification.h`
-// 380–405: its first frames boost the variance its filters blur by), so
-// that texels about them hold neither.
+// the stage, so that Low filters as High does, or a quality that leaves
+// its local lights unfiltered. The oracle is the slab's geometry in f64
+// and AMD's denoiser's documented treatment of a hard edge: its first
+// frames boost the variance its filters blur by
+// (`ffx_denoiser_shadows_tileclassification.h` 380–405), so that texels
+// about every filtered hard shadow's edges hold neither the oracle's 0 nor
+// its 1, and each pass widens that band by its step (1, 2, then 4
+// texels), so High's third pass leaves more such texels than Low's two.
 #[test]
-fn the_quality_decides_which_slots_the_denoiser_filters() {
+fn the_quality_decides_how_far_the_denoiser_filters() {
     let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
         return;
     };
     use settings::RayTracedShadowQuality::{High, Low};
-    for quality in [High, Low] {
-        for frame in slab_frames((&device, &queue), quality, true) {
-            // The local lights, after the sun.
-            for (light, (slot, decisions)) in frame.lights.iter().enumerate().skip(1) {
-                let mut counts = [0; 2];
-                for (&pixel, &visible) in decisions {
-                    let value = frame.observed.mask(*slot, pixel);
-                    let exact = value == if visible { 255 } else { 0 };
-                    counts[usize::from(exact)] += 1;
-                }
-                let [inexact, exact] = counts;
-                assert!(
-                    exact > 1000,
-                    "{}: light {light}: {exact} texels",
-                    frame.label
-                );
-                match quality {
-                    Low => assert_eq!(
-                        inexact, 0,
-                        "{}: light {light} in slot {slot}, which the temporal blend alone takes, differs from the oracle at {inexact} texels",
-                        frame.label
-                    ),
-                    _ => assert!(
-                        inexact > 20,
-                        "{}: light {light} in slot {slot}, which the denoiser filters, differs from the oracle at only {inexact} texels about its edges",
-                        frame.label
-                    ),
-                }
-            }
+    let [high, low] = [High, Low].map(|quality| {
+        slab_frames((&device, &queue), quality, true)
+            .into_iter()
+            .map(|frame| {
+                // The local lights, after the sun: how many texels the
+                // oracle decides hold neither its 0 nor its 1.
+                frame.lights[1..]
+                    .iter()
+                    .enumerate()
+                    .map(|(light, (slot, decisions))| {
+                        let mut counts = [0; 2];
+                        for (&pixel, &visible) in decisions {
+                            let value = frame.observed.mask(*slot, pixel);
+                            counts[usize::from(value == if visible { 255 } else { 0 })] += 1;
+                        }
+                        let [inexact, exact] = counts;
+                        assert!(
+                            exact > 1000 && inexact > 20,
+                            "{}: light {light} in slot {slot} differs from the oracle at {inexact} texels about its edges and matches it at {exact}",
+                            frame.label
+                        );
+                        inexact
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    });
+    for (frame, (high, low)) in high.iter().zip(&low).enumerate() {
+        for (light, (high, low)) in high.iter().zip(low).enumerate() {
+            assert!(
+                high > low,
+                "frame {frame}: light {light}: High filters {high} texels about its edges, Low {low}"
+            );
         }
     }
 }
@@ -948,32 +1077,19 @@ fn grate() -> Vec<Block> {
         .collect()
 }
 
-/// How many of the floor's even pixels hold a visibility of the slot that
-/// holds `key` between unoccluded and occluded, and how many hold each.
-fn blended(observed: &Observed, camera: &Camera, key: u32) -> [usize; 3] {
-    let slot = observed.slot(key);
-    let mut counts = [0; 3];
-    for (pixel, _) in floor_texels(observed, camera) {
-        counts[match observed.mask(slot, pixel) {
-            0 => 0,
-            255 => 2,
-            _ => 1,
-        }] += 1;
-    }
-    counts
-}
-
-// Plausible defects: a slot whose light changed keeping its history (the
-// restart bit ignored or never set), a camera cut, a frame without the
-// stage or a resize leaving the stage's history in place, or history
-// reprojected from another texel. The oracle
-// is the restart itself: a light striped through a grate, whose stripes
-// are about three tracing texels wide, so that every texel's 3×3
-// neighbourhood holds both values and the variance clamp keeps any
-// history; history from stripes elsewhere then shows as visibilities
-// between 0 and 1, and a restarted slot holds the trace's 0 or 1 alone. A
-// frame that moves the light without a restart is the control: its
-// history does show.
+// Plausible defects: a slot beyond the slot table's first word whose
+// light changed keeping its history (the restart bit ignored, or read for
+// another word's slot), and a camera cut, a frame without the stage or a
+// resize leaving the stage's history in place. The light is held in slot
+// 4, the second word's first (decoys hold slots 1 to 3), over a grate
+// whose stripes put its shadow's edges, where history shows, across the
+// floor. The oracle for a restart is a frame with no history: the camera
+// cut's, rendered next with nothing else changed, or for the cut itself a
+// fresh renderer's first frame; the lights are hard, so the draws, which
+// turn from frame to frame, do not change the trace, and the restarted
+// slot holds exactly what that frame holds. A frame that moves the light
+// half a stripe without a restart is the control: its history shows
+// against the cut after it.
 #[test]
 fn a_slot_whose_light_changed_and_a_camera_cut_restart_its_history() {
     let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
@@ -1001,82 +1117,112 @@ fn a_slot_whose_light_changed_and_a_camera_cut_restart_its_history() {
     let camera = camera(eye, Vec3::ZERO, size);
     let settings = settings(true);
     let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
-    let mut input = input(camera, None);
-    input.camera_cut = true;
-    let mut frame = |scene: &mut Scene, cut: bool, settings: &Settings| {
+    let frame = |renderer: &mut TestRenderer, scene: &mut Scene, cut: bool, settings: &Settings| {
+        let mut input = input(camera, None);
         input.camera_cut = cut;
-        render(gpu, &mut renderer, scene, &input, settings)
+        render(gpu, renderer, scene, &input, settings)
     };
-    frame(&mut scene, true, &settings);
-    let settled = frame(&mut scene, false, &settings);
-    let [_, between, _] = blended(&settled, &camera, first.index() as u32);
-    assert_eq!(between, 0, "a still light's history matches its trace");
+    frame(&mut renderer, &mut scene, true, &settings);
+    let settled = frame(&mut renderer, &mut scene, false, &settings);
+    let slot = settled.slot(first.index() as u32);
+    assert_eq!(slot, 4, "the decoys outrank the light");
     // The control: the light moves half a stripe without a restart, and
     // its history shows.
     scene.set_light(&queue, first, at(0.3, true)).unwrap();
-    let control = frame(&mut scene, false, &settings);
-    let [_, between, _] = blended(&control, &camera, first.index() as u32);
+    let control = frame(&mut renderer, &mut scene, false, &settings);
+    let differing = control.differing(
+        slot,
+        &frame(&mut renderer, &mut scene, true, &settings),
+        slot,
+    );
     assert!(
-        between > 100,
-        "the moved light's history shows at {between} texels"
+        differing > 100,
+        "the moved light's history shows at only {differing} pixels"
     );
     // The other light takes the first's slot: its history restarts.
     scene.set_light(&queue, first, at(0.3, false)).unwrap();
     scene.set_light(&queue, second, at(-0.3, true)).unwrap();
-    let changed = frame(&mut scene, false, &settings);
+    let changed = frame(&mut renderer, &mut scene, false, &settings);
     assert_eq!(
         changed.slot(second.index() as u32),
-        settled.slot(first.index() as u32),
+        slot,
         "the second light takes the first's freed slot"
     );
-    let [shadowed, between, lit] = blended(&changed, &camera, second.index() as u32);
-    assert!(
-        between == 0 && shadowed > 100 && lit > 100,
-        "after its light changed the slot holds {shadowed} shadowed, {between} blended, {lit} lit"
+    let differing = changed.differing(
+        slot,
+        &frame(&mut renderer, &mut scene, true, &settings),
+        slot,
     );
-    // A camera cut restarts every slot.
+    assert_eq!(
+        differing, 0,
+        "after its light changed, slot {slot} differs from a camera cut at {differing} pixels"
+    );
+    // A camera cut restarts every slot, as a renderer with no history has
+    // none.
     scene.set_light(&queue, second, at(0.3, true)).unwrap();
-    let cut = frame(&mut scene, true, &settings);
-    let [shadowed, between, lit] = blended(&cut, &camera, second.index() as u32);
-    assert!(
-        between == 0 && shadowed > 100 && lit > 100,
-        "after a camera cut the slot holds {shadowed} shadowed, {between} blended, {lit} lit"
+    let cut = frame(&mut renderer, &mut scene, true, &settings);
+    let fresh = {
+        let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+        render(
+            gpu,
+            &mut renderer,
+            &mut scene,
+            &input(camera, None),
+            &settings,
+        )
+    };
+    assert_eq!(fresh.slot(second.index() as u32), slot);
+    let differing = cut.differing(slot, &fresh, slot);
+    assert_eq!(
+        differing, 0,
+        "after a camera cut, slot {slot} differs from a fresh renderer's at {differing} pixels"
     );
     // A frame without the stage restarts it: the maps shadow that frame,
-    // and the next, with the light moved back, holds its trace alone.
+    // and the next, with the light moved back, holds no history.
     let maps = Settings {
         ray_traced_shadows: false,
         ..settings
     };
-    assert!(frame(&mut scene, false, &maps).mask.is_none());
-    scene.set_light(&queue, second, at(-0.3, true)).unwrap();
-    let resumed = frame(&mut scene, false, &settings);
-    let [shadowed, between, lit] = blended(&resumed, &camera, second.index() as u32);
     assert!(
-        between == 0 && shadowed > 100 && lit > 100,
-        "after a frame without the stage the slot holds {shadowed} shadowed, {between} blended, {lit} lit"
+        frame(&mut renderer, &mut scene, false, &maps)
+            .mask
+            .is_none()
+    );
+    scene.set_light(&queue, second, at(-0.3, true)).unwrap();
+    let resumed = frame(&mut renderer, &mut scene, false, &settings);
+    let differing = resumed.differing(
+        slot,
+        &frame(&mut renderer, &mut scene, true, &settings),
+        slot,
+    );
+    assert_eq!(
+        differing, 0,
+        "after a frame without the stage, slot {slot} differs from a camera cut at {differing} pixels"
     );
     // So does a resize, which reallocates its targets.
     scene.set_light(&queue, second, at(0.3, true)).unwrap();
     renderer.view.resize(&device, [120, 120], 1., &settings);
-    let mut input = self::input(camera, None);
-    input.camera_cut = false;
-    let resized = render(gpu, &mut renderer, &mut scene, &input, &settings);
-    let [shadowed, between, lit] = blended(&resized, &camera, second.index() as u32);
-    assert!(
-        between == 0 && shadowed > 100 && lit > 100,
-        "after a resize the slot holds {shadowed} shadowed, {between} blended, {lit} lit"
+    let resized = frame(&mut renderer, &mut scene, false, &settings);
+    let differing = resized.differing(
+        slot,
+        &frame(&mut renderer, &mut scene, true, &settings),
+        slot,
+    );
+    assert_eq!(
+        differing, 0,
+        "after a resize, slot {slot} differs from a camera cut at {differing} pixels"
     );
 }
 
-// Plausible defects: a denoised slot's previous moments or history read
-// from another slot's lane (the moments' layers transposed, the scratch's
-// lanes swapped), a restart bit taken for another lane than its slot's, or
-// a denoised slot's restart ignored. The denoiser runs upstream's
-// one-light algorithm in each lane, so the oracle for history is a twin:
-// two equal hard lights at one place, in two denoised slots, trace alike
-// and so hold alike, frame after frame, history and all. The oracle for a
-// restart is the camera cut, which restarts every slot through the
+// Plausible defects: a slot's previous moments or history read from
+// another slot's lane (the moments' layers transposed, the scratch's lanes
+// swapped), a restart bit taken for another lane than its slot's, or a
+// slot's restart ignored; in the slot table's first word (the twins in
+// slots 1 and 2) and in its second (decoys outrank them: slots 4 and 5).
+// The denoiser runs upstream's one-light algorithm in each lane, so the
+// oracle for history is a twin: two equal hard lights at one place, in
+// two slots of a word, trace alike and so hold alike, frame after frame,
+// history and all. The oracle for a restart is the camera cut, which restarts every slot through the
 // stage's own reset rather than a slot's bit: the slot a new light took
 // holds what it holds in the cut frame after. A frame that moves the
 // twins without a restart is the control: it differs from the cut after
@@ -1097,71 +1243,74 @@ fn a_denoised_slot_keeps_its_light_s_history_and_restarts_alone() {
         casts_shadow,
         ..Light::default()
     };
-    // No decoys: the casting lights take the denoised slots.
-    let (mut scene, ids) = scene(
-        gpu,
-        6.,
-        &grate(),
-        &[at(-0.3, true), at(-0.3, true), at(0.3, false)],
-    );
-    let [first, twin, second] = [ids[0], ids[1], ids[2]].map(|id| id.index() as u32);
-    let camera = camera(Vec3::new(0., 9., 3.), Vec3::ZERO, size);
+    let eye = Vec3::new(0., 9., 3.);
+    let camera = camera(eye, Vec3::ZERO, size);
     let settings = settings(true);
-    let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
-    let mut input = input(camera, None);
-    let mut frame = |scene: &mut Scene, cut: bool| {
-        input.camera_cut = cut;
-        render(gpu, &mut renderer, scene, &input, &settings)
-    };
-    let assert_twins = |observed: &Observed, label: &str| {
-        let [one, two] = [first, twin].map(|key| observed.slot(key));
+    for (word, decoys) in [(0, Vec::new()), (1, decoys(eye).to_vec())] {
+        let lights: Vec<Light> = decoys
+            .iter()
+            .copied()
+            .chain([at(-0.3, true), at(-0.3, true), at(0.3, false)])
+            .collect();
+        let (mut scene, ids) = scene(gpu, 6., &grate(), &lights);
+        let ids = &ids[decoys.len()..];
+        let [first, twin, second] = [ids[0], ids[1], ids[2]].map(|id| id.index() as u32);
+        let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+        let mut input = input(camera, None);
+        let mut frame = |scene: &mut Scene, cut: bool| {
+            input.camera_cut = cut;
+            render(gpu, &mut renderer, scene, &input, &settings)
+        };
+        let assert_twins = |observed: &Observed, label: &str| {
+            let [one, two] = [first, twin].map(|key| observed.slot(key));
+            assert!(
+                one / 4 == word && two / 4 == word,
+                "{label}: the twins hold slots of word {word}, not {one} and {two}"
+            );
+            let differing = observed.differing(one, observed, two);
+            assert_eq!(
+                differing, 0,
+                "{label}: the twins in slots {one} and {two} differ at {differing} pixels"
+            );
+        };
+        for (index, cut) in [true, false, false].into_iter().enumerate() {
+            assert_twins(&frame(&mut scene, cut), &format!("frame {index}"));
+        }
+        // The control: the twins move half a stripe without a restart, and
+        // their history shows against the cut after.
+        for id in [ids[0], ids[1]] {
+            scene.set_light(&queue, id, at(0.3, true)).unwrap();
+        }
+        let moved = frame(&mut scene, false);
+        assert_twins(&moved, "moved");
+        let slot = moved.slot(first);
+        let differing = moved.differing(slot, &frame(&mut scene, true), slot);
         assert!(
-            one.max(two) < super::denoise::DENOISED_SLOTS as usize,
-            "{label}: the twins hold denoised slots, not {one} and {two}"
+            differing > 100,
+            "the moved light's history shows at {differing} pixels"
         );
-        let differing = observed.differing(one, observed, two);
+        // The second light takes the first's slot: its history restarts.
+        scene.set_light(&queue, ids[0], at(0.3, false)).unwrap();
+        scene.set_light(&queue, ids[2], at(-0.3, true)).unwrap();
+        let changed = frame(&mut scene, false);
+        assert_eq!(
+            changed.slot(second),
+            slot,
+            "the second light takes the first's freed slot"
+        );
+        let differing = changed.differing(slot, &frame(&mut scene, true), slot);
         assert_eq!(
             differing, 0,
-            "{label}: the twins in slots {one} and {two} differ at {differing} pixels"
+            "after its light changed slot {slot} differs from a camera cut at {differing} pixels"
         );
-    };
-    for (index, cut) in [true, false, false].into_iter().enumerate() {
-        assert_twins(&frame(&mut scene, cut), &format!("frame {index}"));
     }
-    // The control: the twins move half a stripe without a restart, and
-    // their history shows against the cut after.
-    for id in [ids[0], ids[1]] {
-        scene.set_light(&queue, id, at(0.3, true)).unwrap();
-    }
-    let moved = frame(&mut scene, false);
-    assert_twins(&moved, "moved");
-    let slot = moved.slot(first);
-    let differing = moved.differing(slot, &frame(&mut scene, true), slot);
-    assert!(
-        differing > 100,
-        "the moved light's history shows at {differing} pixels"
-    );
-    // The second light takes the first's slot: its history restarts.
-    scene.set_light(&queue, ids[0], at(0.3, false)).unwrap();
-    scene.set_light(&queue, ids[2], at(-0.3, true)).unwrap();
-    let changed = frame(&mut scene, false);
-    assert_eq!(
-        changed.slot(second),
-        slot,
-        "the second light takes the first's freed slot"
-    );
-    let differing = changed.differing(slot, &frame(&mut scene, true), slot);
-    assert_eq!(
-        differing, 0,
-        "after its light changed slot {slot} differs from a camera cut at {differing} pixels"
-    );
 }
 
 // Plausible defects: a lane of the denoiser reading another lane's
 // history or moments (every lane slot 0's, as a `.xxxx` swizzle would
 // read it), which the twins above cannot show, since twins' histories
 // agree. The oracle is independence itself: two renderers draw the same
-// grate, lit by the sun and two local lights in denoised slots 1 and 2,
+// grate, lit by the sun and two local lights in slots 1 and 2,
 // through the same frames, except that one turns the sun after the
 // history has formed. The local lights' slots must then hold the same
 // bytes in both, while the sun's slot, the control, differs: its history
@@ -1219,8 +1368,8 @@ fn each_denoised_slot_keeps_its_own_history() {
         for (light, id) in ids.iter().enumerate() {
             let slot = frames[0].slot(id.index() as u32);
             assert!(
-                (1..super::denoise::DENOISED_SLOTS as usize).contains(&slot),
-                "frame {index}: light {light} holds denoised slot {slot}"
+                (1..4).contains(&slot),
+                "frame {index}: light {light} holds slot {slot} of the first word"
             );
             let differing = frames[0].differing(slot, &frames[1], slot);
             assert_eq!(
@@ -1365,16 +1514,21 @@ fn the_directional_light_keeps_its_history_across_the_denoiser_s_shapes() {
 }
 
 // Plausible defects: history reprojected along the motion the wrong way,
-// by a scaled or flipped motion, or from the texel beside the nearest; and
-// the upsample fetching other texels for an odd pixel than the two or four
-// about it, or weighing them otherwise than evenly at a pixel halfway
-// between them. The oracle is a camera looking straight down on the grate's
-// stripes, whose floor lies at one depth, moved along the floor so that
-// the floor's image shifts by exactly two tracing texels: history
-// reprojected right holds the same stripes as the trace, so every floor
-// texel keeps its 0 or 1, where history from anywhere else lies across a
-// stripe's edge and blends; and each odd pixel of the floor is the mean of
-// the tracing texels about it, which the even pixels show.
+// by a scaled or flipped motion, or from the texel beside the nearest, for
+// a slot beyond the slot table's first word (slot 4); and the upsample
+// fetching other texels for an odd pixel than the two or four about it, or
+// weighing them otherwise than evenly at a pixel halfway between them. The
+// oracle is a camera looking straight down on the grate's stripes, whose
+// floor lies at one depth, moved along the floor so that the floor's image
+// shifts by exactly two tracing texels: history reprojected right is what
+// a renderer that watched the floor from the moved camera throughout
+// holds, so the moved frame matches that renderer's second frame exactly,
+// away from the columns the shift brings in and the denoiser's reach of
+// them and of the edges; history from anywhere else lies across a
+// stripe's edge. Its second frame differs from its first, the control:
+// history shows. And each odd pixel of the floor
+// is the mean of the tracing texels about it, which the even pixels
+// show.
 #[test]
 fn history_follows_the_camera_and_odd_pixels_take_the_texels_about_them() {
     let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
@@ -1454,11 +1608,38 @@ fn history_follows_the_camera_and_odd_pixels_take_the_texels_about_them() {
     let mut input = self::input(moved, None);
     input.camera_cut = false;
     let followed = render(gpu, &mut renderer, &mut scene, &input, &settings);
-    let [shadowed, between, lit] = blended(&followed, &moved, key);
+    assert_eq!(followed.slot(key), 4, "the decoys outrank the light");
+    let mut watching = TestRenderer::for_test(&device, &queue, size, &settings);
+    let [first, second] = [true, false].map(|cut| {
+        input.camera_cut = cut;
+        render(gpu, &mut watching, &mut scene, &input, &settings)
+    });
+    let differing = second.differing(slot, &first, slot);
     assert!(
-        between == 0 && shadowed > 100 && lit > 100,
-        "after the camera moved the slot holds {shadowed} shadowed, {between} blended, {lit} lit"
+        differing > 100,
+        "the watching renderer's history shows at only {differing} pixels"
     );
+    // Away from the columns the shift brings in on the right, 4 pixels, and
+    // from the left and right edges by the denoiser's reach in each of the
+    // two frames the moved one's result comes from: its filters and
+    // neighbourhood clamp their reads to the edge's texels, which hold
+    // other surfaces in the two.
+    let reach = 2 * 2 * DENOISER_REACH as u32;
+    let mut compared = 0;
+    for y in 0..size[1] {
+        for x in reach..size[0] - 4 - reach {
+            if !floor(&second, &moved, [x, y]) {
+                continue;
+            }
+            let [moved, watched] = [&followed, &second].map(|observed| observed.mask(slot, [x, y]));
+            assert_eq!(
+                moved, watched,
+                "after the camera moved the slot differs from the watching renderer's at {x}, {y}"
+            );
+            compared += 1;
+        }
+    }
+    assert!(compared > 2000, "only {compared} floor pixels compared");
 }
 
 /// Wicked Engine's get_tangentspace and hemispherepoint_cos in f64: the
@@ -1529,12 +1710,15 @@ fn penumbrae(
     floor_texels(observed, camera)
         .into_iter()
         .filter_map(|(pixel, position)| {
-            let most = lit_share(blocks, -MARGIN, position, |u, v| ray(position, u, v));
+            // The shrunk blocks occlude no more rays than the grown ones,
+            // so a texel the grown ones leave lit needs no other count.
             let least = lit_share(blocks, MARGIN, position, |u, v| ray(position, u, v));
+            if least == 1. {
+                return Some((pixel, Penumbra::Lit));
+            }
+            let most = lit_share(blocks, -MARGIN, position, |u, v| ray(position, u, v));
             let penumbra = if most == 0. {
                 Penumbra::Umbra
-            } else if least == 1. {
-                Penumbra::Lit
             } else if least > 0.25 && most < 0.75 {
                 Penumbra::Middle
             } else {
@@ -1545,14 +1729,13 @@ fn penumbrae(
         .collect()
 }
 
-/// Asserts that `observed`'s `slot` holds `penumbrae`: under 0.1 inside the
-/// umbra and over 0.9 inside the lit floor (3 texels from either's edge,
-/// within which the denoiser filters), and between in most of the
-/// penumbra's middle. Returns how many of the floor's texels hold a
-/// visibility between 0.04 and 0.96.
+/// Asserts that `value` (a visibility as a byte at a floor texel's pixel
+/// 2q) holds `penumbrae`: under 0.1 inside the umbra and over 0.9 inside
+/// the lit floor (3 texels from either's edge, within which the denoiser
+/// filters), and between in most of the penumbra's middle. Returns how many
+/// of the floor's texels hold a visibility between 0.04 and 0.96.
 fn assert_penumbrae(
-    observed: &Observed,
-    slot: usize,
+    value: impl Fn([u32; 2]) -> u8,
     penumbrae: &std::collections::HashMap<[u32; 2], Penumbra>,
     label: &str,
 ) -> usize {
@@ -1574,17 +1757,17 @@ fn assert_penumbrae(
         lit.len()
     );
     for pixel in umbra {
-        let byte = observed.mask(slot, pixel);
+        let byte = value(pixel);
         assert!(byte < 26, "{label}: umbra texel {pixel:?} holds {byte}");
     }
     for pixel in lit {
-        let byte = observed.mask(slot, pixel);
+        let byte = value(pixel);
         assert!(byte > 229, "{label}: lit texel {pixel:?} holds {byte}");
     }
     let middle: Vec<_> = penumbrae
         .iter()
         .filter(|&(_, &penumbra)| penumbra == Penumbra::Middle)
-        .map(|(&pixel, _)| observed.mask(slot, pixel))
+        .map(|(&pixel, _)| value(pixel))
         .collect();
     let between = middle
         .iter()
@@ -1597,7 +1780,7 @@ fn assert_penumbrae(
     );
     penumbrae
         .keys()
-        .filter(|&&pixel| (10..245).contains(&observed.mask(slot, pixel)))
+        .filter(|&&pixel| (10..245).contains(&value(pixel)))
         .count()
 }
 
@@ -1618,10 +1801,11 @@ fn assert_penumbrae(
 // (ffx_denoiser_shadows_tileclassification.h 380-405, which Wicked runs),
 // as the spatial variance about the edge keeps the sample count damped
 // and the variance boosted, so its filters blur a few texels each side.
-// So the point light is compared with a hard one in a slot the denoiser
-// leaves (decoys outrank it for the denoised ones), where the temporal
-// blend keeps a hard edge exactly 0 or 1; and the sun, which always holds
-// denoised slot 0, beyond the denoiser's reach of its hard edge, where a
+// So the point light is observed in the trace's own hits, before any
+// filter, as the share of its frames' rays from each texel that were
+// clear, which a hard light keeps exactly 0 or 1 (it is held in slot 4,
+// beyond the slot table's first word: decoys outrank it); and the sun,
+// through the mask beyond the denoiser's reach of its hard edge, where a
 // hard sun leaves 0 or 1 and one with a size leaves its penumbra's middle.
 #[test]
 fn a_light_with_a_size_softens_its_shadow() {
@@ -1640,12 +1824,18 @@ fn a_light_with_a_size_softens_its_shadow() {
         let settings = settings(true);
         let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
         let mut input = input(camera, sun);
-        let mut observed = None;
-        for frame in 0..32 {
-            input.camera_cut = frame == 0;
-            observed = Some(render(gpu, &mut renderer, &mut scene, &input, &settings));
-        }
-        (observed.unwrap(), ids)
+        input.camera_cut = true;
+        let mut hits: Vec<Vec<u8>> = (0..31)
+            .map(|_| {
+                advance(gpu, &mut renderer, &mut scene, &input, &settings);
+                input.camera_cut = false;
+                let hits = renderer.traced_shadow_hits().expect("the stage ran");
+                test_support::read(&device, &queue, hits.texture(), 16)
+            })
+            .collect();
+        let last = render(gpu, &mut renderer, &mut scene, &input, &settings);
+        hits.push(last.hits.clone());
+        (last, hits, ids)
     };
     // A point light of radius 0.8 m, over a slab, looked at from the side so
     // that the slab hides only the floor beyond its shadows.
@@ -1666,28 +1856,41 @@ fn a_light_with_a_size_softens_its_shadow() {
         ..Light::default()
     };
     let decoys = decoys(eye);
+    // The last frame, each frame's hits, and the slot that holds the point
+    // light, which a light keeps while it is held.
     let point_frames = |radius: f32| {
         let lights: Vec<Light> = decoys.iter().copied().chain([point(radius)]).collect();
-        let (observed, ids) = frames(&[slab], &lights, None, camera, size);
-        let slot = observed.slot(ids[decoys.len()].index() as u32);
-        assert!(
-            slot >= super::denoise::DENOISED_SLOTS as usize,
-            "the decoys outrank the point light: slot {slot}"
-        );
-        (observed, slot)
+        let (last, hits, ids) = frames(&[slab], &lights, None, camera, size);
+        let slot = last.slot(ids[decoys.len()].index() as u32);
+        assert!(slot >= 4, "the decoys outrank the point light: slot {slot}");
+        (last, hits, slot)
     };
-    let (soft, slot) = point_frames(0.8);
+    // The share of the frames' rays, whose hits are `frames`, toward slot
+    // `slot`'s light from the texel of `pixel` that were clear, as a byte.
+    let clear = |frames: &[Vec<u8>], slot: usize, pixel: [u32; 2]| {
+        let clear = frames
+            .iter()
+            .filter(|hits| hit(hits, size, slot, pixel))
+            .count();
+        (clear * 255).div_ceil(frames.len()) as u8
+    };
+    let (last, soft, slot) = point_frames(0.8);
+    let last = &last;
     let centre = point(0.8).position.as_dvec3();
-    let point_penumbrae = penumbrae(&soft, &camera, &[slab], |position, u, v| {
+    let point_penumbrae = penumbrae(last, &camera, &[slab], |position, u, v| {
         let end = centre + hemisphere_point((centre - position).normalize(), u, v) * 0.8;
         let to = end - position;
         (to.normalize(), to.length())
     });
-    let soft_between = assert_penumbrae(&soft, slot, &point_penumbrae, "point light");
-    let (hard, slot) = point_frames(0.);
+    let soft_between = assert_penumbrae(
+        |pixel| clear(&soft, slot, pixel),
+        &point_penumbrae,
+        "point light",
+    );
+    let (_, hard, slot) = point_frames(0.);
     let hard_between = point_penumbrae
         .keys()
-        .filter(|&&pixel| (10..245).contains(&hard.mask(slot, pixel)))
+        .filter(|&&pixel| (10..245).contains(&clear(&hard, slot, pixel)))
         .count();
     assert!(
         hard_between * 4 < soft_between,
@@ -1722,21 +1925,24 @@ fn a_light_with_a_size_softens_its_shadow() {
     };
     let toward = -sun(0.).direction.as_dvec3().normalize();
     let disc = (15f64).to_radians().tan();
-    let (soft, _) = frames(&[wall], &[], Some(sun(30f32.to_radians())), camera, size);
-    let sun_penumbrae = penumbrae(&soft, &camera, &[wall], |_, u, v| {
+    let (soft, _, _) = frames(&[wall], &[], Some(sun(30f32.to_radians())), camera, size);
+    let soft = &soft;
+    let sun_penumbrae = penumbrae(soft, &camera, &[wall], |_, u, v| {
         (
             (toward + hemisphere_point(toward, u, v) * disc).normalize(),
             f64::from(f32::MAX),
         )
     });
-    assert_penumbrae(&soft, 0, &sun_penumbrae, "the sun");
-    let (hard, _) = frames(&[wall], &[], Some(sun(0.)), camera, size);
-    let hard_decisions: std::collections::HashMap<[u32; 2], bool> =
-        penumbrae(&hard, &camera, &[wall], |_, _, _| {
-            (toward, f64::from(f32::MAX))
-        })
+    assert_penumbrae(|pixel| soft.mask(0, pixel), &sun_penumbrae, "the sun");
+    let (hard, _, _) = frames(&[wall], &[], Some(sun(0.)), camera, size);
+    let hard = &hard;
+    // The hard sun's every ray is the one direction: the slab test alone.
+    let hard_decisions: std::collections::HashMap<[u32; 2], bool> = floor_texels(hard, &camera)
         .into_iter()
-        .map(|(pixel, penumbra)| (pixel, penumbra == Penumbra::Lit))
+        .filter_map(|(pixel, position)| {
+            let occluded = occluded(&[wall], position, toward, (0.01, f64::from(f32::MAX)))?;
+            Some((pixel, !occluded))
+        })
         .collect();
     let mut beyond = 0;
     let mut between = 0;
@@ -1758,6 +1964,263 @@ fn a_light_with_a_size_softens_its_shadow() {
     );
 }
 
+/// The analytic share of a point light of `radius` about `centre` that
+/// `blocks` leave clear from `position`: `lit_share` over the points
+/// light_surface.wgsl draws on its sphere.
+fn point_lit_share(blocks: &[Block], (centre, radius): (DVec3, f64), position: DVec3) -> f64 {
+    lit_share(blocks, 0., position, |u, v| {
+        let end = centre + hemisphere_point((centre - position).normalize(), u, v) * radius;
+        let to = end - position;
+        (to.normalize(), to.length())
+    })
+}
+
+/// The grain of `value` over the tracing texels of `texels` (by their
+/// pixel 2q) whose four neighbours (pixels 2 away) are among them too: the
+/// mean distance of a texel's value from the mean of its neighbours'.
+fn grain(
+    texels: &std::collections::HashMap<[u32; 2], f64>,
+    value: impl Fn([u32; 2]) -> f64,
+) -> f64 {
+    let mut sum = 0.;
+    let mut count = 0;
+    for &[x, y] in texels.keys() {
+        let Some(neighbours) = [[2, 0], [-2, 0], [0, 2], [0, -2]]
+            .map(|[dx, dy]| [x as i32 + dx, y as i32 + dy])
+            .into_iter()
+            .map(|[nx, ny]| {
+                let pixel = [u32::try_from(nx).ok()?, u32::try_from(ny).ok()?];
+                texels.contains_key(&pixel).then(|| value(pixel))
+            })
+            .collect::<Option<Vec<f64>>>()
+        else {
+            continue;
+        };
+        sum += (value([x, y]) - neighbours.iter().sum::<f64>() / 4.).abs();
+        count += 1;
+    }
+    assert!(count > 100, "only {count} texels with four neighbours");
+    sum / f64::from(count)
+}
+
+// A soft local light, its radius in a game's range (Elemental Dawn's
+// shadow-casting lamps are 0.22 to 0.85 m), half hidden from a broad
+// stretch of floor by a shade just below it, and casting a wide penumbra
+// past a post: most of the floor it lights sees only part of it, so each
+// ray's 0 or 1 is noise about a fractional visibility. Plausible defect: a
+// slot the denoiser does not filter, whose shadow is then grain where the
+// same light in a filtered slot is smooth (the speckling a game showed in
+// slot 4). The requirement: a light's shadow does not depend on the slot
+// that holds it. Oracles: the same light in a slot the denoiser has always
+// filtered (slot 1: no decoys), under the same draws (a hash of the texel
+// and the frame, the same for every slot), which the light in slot 4 must
+// match at every floor pixel within the rounding the denoiser's one- and
+// four-lane programs differ by (`SHAPE_ROUNDING`); and the analytic share
+// of the light's sphere each floor texel sees past the blocks
+// (`point_lit_share`), against which the slot 4 result's mean error and
+// grain (`grain`) may exceed the reference's by no more than that
+// rounding: one step for the error, two for the grain, whose stencil
+// subtracts two rounded values. The analytic share's own grain, its
+// curvature over a texel, is reported beside them.
+#[test]
+fn a_soft_light_s_shadow_does_not_depend_on_its_slot() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let light = Light {
+        position: Vec3::new(0., 3., 0.),
+        shape: LightShape::Point { radius: 0.5 },
+        intensity: 60.,
+        range: 12.,
+        casts_shadow: true,
+        ..Light::default()
+    };
+    let blocks = [
+        // The shade, 0.15 m below the light's sphere, over the +x half.
+        Block::new(
+            Vec3::new(0.6, 2.35, 0.),
+            Vec3::new(0.6, 0.05, 1.5),
+            Mobility::Static,
+        ),
+        // The post.
+        Block::new(
+            Vec3::new(-2., 0.6, 0.5),
+            Vec3::new(0.25, 0.6, 0.25),
+            Mobility::Static,
+        ),
+    ];
+    let size = [128, 128];
+    let eye = Vec3::new(0., 9., 4.);
+    let camera = camera(eye, Vec3::ZERO, size);
+    let settings = settings(true);
+    // The converged frame of the light after `decoys`, and its slot.
+    let converged = |decoys: &[Light]| {
+        let lights: Vec<Light> = decoys.iter().copied().chain([light]).collect();
+        let (mut scene, ids) = scene(gpu, 8., &blocks, &lights);
+        let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+        let mut input = input(camera, None);
+        input.camera_cut = true;
+        for _ in 0..15 {
+            advance(gpu, &mut renderer, &mut scene, &input, &settings);
+            input.camera_cut = false;
+        }
+        let observed = render(gpu, &mut renderer, &mut scene, &input, &settings);
+        let slot = observed.slot(ids[decoys.len()].index() as u32);
+        (observed, slot)
+    };
+    let (reference, reference_slot) = converged(&[]);
+    let (watched, slot) = converged(&decoys(eye));
+    assert_eq!(reference_slot, 1, "the reference's light holds slot 1");
+    assert!(
+        slot >= 4,
+        "the decoys outrank the watched light: slot {slot}"
+    );
+    // The penumbra: the floor texels that see between 5% and 95% of the
+    // light.
+    let sphere = (light.position.as_dvec3(), 0.5);
+    let analytic: std::collections::HashMap<[u32; 2], f64> = floor_texels(&reference, &camera)
+        .into_iter()
+        .map(|(pixel, position)| (pixel, point_lit_share(&blocks, sphere, position)))
+        .filter(|&(_, share)| share > 0.05 && share < 0.95)
+        .collect();
+    assert!(
+        analytic.len() > 300,
+        "only {} penumbra texels",
+        analytic.len()
+    );
+    fn visibility(observed: &Observed, slot: usize) -> impl Fn([u32; 2]) -> f64 + '_ {
+        move |pixel| f64::from(observed.mask(slot, pixel)) / 255.
+    }
+    let error = |observed: &Observed, slot: usize| {
+        analytic
+            .iter()
+            .map(|(&pixel, &share)| (visibility(observed, slot)(pixel) - share).abs())
+            .sum::<f64>()
+            / analytic.len() as f64
+    };
+    let step = f64::from(SHAPE_ROUNDING) / 255.;
+    let [reference_error, watched_error] = [(&reference, reference_slot), (&watched, slot)]
+        .map(|(observed, slot)| error(observed, slot));
+    let [reference_grain, watched_grain] = [(&reference, reference_slot), (&watched, slot)]
+        .map(|(observed, slot)| grain(&analytic, visibility(observed, slot)));
+    let analytic_grain = grain(&analytic, |pixel| analytic[&pixel]);
+    // Every floor pixel, at full resolution.
+    let [width, height] = size;
+    let mut apart = 0;
+    let mut floor = 0;
+    for y in 0..height {
+        for x in 0..width {
+            if reference
+                .position(&camera, [x, y])
+                .is_none_or(|position| position.y.abs() > 1e-3)
+            {
+                continue;
+            }
+            floor += 1;
+            apart = apart.max(
+                reference
+                    .mask(reference_slot, [x, y])
+                    .abs_diff(watched.mask(slot, [x, y])),
+            );
+        }
+    }
+    let measured = format!(
+        "{} penumbra texels, {floor} floor pixels: slot {slot} is up to {apart} steps from slot {reference_slot}; mean error against the analytic share {watched_error:.4} in slot {slot}, {reference_error:.4} in slot {reference_slot}; grain {watched_grain:.4} in slot {slot}, {reference_grain:.4} in slot {reference_slot}, {analytic_grain:.4} analytic",
+        analytic.len()
+    );
+    assert!(apart <= SHAPE_ROUNDING, "{measured}");
+    assert!(watched_error <= reference_error + step, "{measured}");
+    assert!(watched_grain <= reference_grain + 2. * step, "{measured}");
+}
+
+// `FrameInput::shadow_softness` scales a local light's size for its
+// ray-traced shadow, as it scales the directional light's disc and the
+// maps' penumbrae. Plausible defects: the scale ignored by the trace's
+// local lights, so their penumbra keeps the light's own radius; or applied
+// twice, or to the range or position instead. The oracle is the geometry:
+// the share of the rays toward a sphere of the light's radius times the
+// scale (`lit_share`), drawn as light_surface.wgsl draws them, that each
+// floor texel sees past a slab, against the share of the frames' rays the
+// trace found clear there (its own hits, before any filter): at a scale of
+// 2 the wider penumbra's umbra holds 0, its lit floor 1 and its middle
+// neither; at 0 the light is a point, whose shadow is hard, 0 or 1 at
+// every texel the oracle decides.
+#[test]
+fn a_local_light_s_traced_penumbra_follows_the_shadow_softness() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let size = [192, 192];
+    let camera = camera(Vec3::new(0., 9., 9.), Vec3::ZERO, size);
+    let slab = Block::new(
+        Vec3::new(0., 2.5, 0.),
+        Vec3::new(1.6, 0.05, 1.6),
+        Mobility::Static,
+    );
+    let radius = 0.4;
+    let light = Light {
+        position: Vec3::new(0.4, 6., 0.3),
+        shape: LightShape::Point { radius },
+        intensity: 60.,
+        range: 20.,
+        casts_shadow: true,
+        ..Light::default()
+    };
+    let centre = light.position.as_dvec3();
+    let settings = settings(true);
+    for softness in [2., 0.] {
+        let (mut scene, ids) = scene(gpu, 8., &[slab], &[light]);
+        let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+        let mut input = input(camera, None);
+        input.shadow_softness = softness;
+        input.camera_cut = true;
+        let first = render(gpu, &mut renderer, &mut scene, &input, &settings);
+        let slot = first.slot(ids[0].index() as u32);
+        input.camera_cut = false;
+        // Each frame's hits: the first's and those of 23 more.
+        let hits: Vec<Vec<u8>> = std::iter::once(first.hits.clone())
+            .chain((0..23).map(|_| {
+                advance(gpu, &mut renderer, &mut scene, &input, &settings);
+                let hits = renderer.traced_shadow_hits().expect("the stage ran");
+                test_support::read(&device, &queue, hits.texture(), 16)
+            }))
+            .collect();
+        let clear = |pixel: [u32; 2]| {
+            let clear = hits
+                .iter()
+                .filter(|hits| hit(hits, first.size, slot, pixel))
+                .count();
+            (clear * 255).div_ceil(hits.len()) as u8
+        };
+        let scaled = f64::from(radius * softness);
+        let oracle = penumbrae(&first, &camera, &[slab], |position, u, v| {
+            let end = centre + hemisphere_point((centre - position).normalize(), u, v) * scaled;
+            let to = end - position;
+            (to.normalize(), to.length())
+        });
+        let label = format!("shadow softness {softness}");
+        if softness > 0. {
+            assert_penumbrae(clear, &oracle, &label);
+        } else {
+            let decided: Vec<_> = oracle
+                .iter()
+                .filter(|&(_, &penumbra)| penumbra != Penumbra::Middle)
+                .collect();
+            assert!(decided.len() > 1000, "{label}: {} texels", decided.len());
+            for (&pixel, &penumbra) in decided {
+                let byte = clear(pixel);
+                assert_eq!(
+                    byte,
+                    if penumbra == Penumbra::Lit { 255 } else { 0 },
+                    "{label}: {pixel:?} is {penumbra:?}"
+                );
+            }
+        }
+    }
+}
+
 // A rectangle light lying on its fixture's face, as a game's ceiling bar
 // carries one (#228): the light's rays end at points drawn on that face,
 // so a ray that ends exactly there, its interval closed, meets the
@@ -1769,7 +2232,8 @@ fn a_light_with_a_size_softens_its_shadow() {
 // light reaches sees it. The fixture is double-sided, so the shadow side
 // policy takes its face from either side, and its bounds are exact in
 // binary, so the face lies in the light's plane exactly. Before the fix
-// 2,327 of 8,767 floor texels read shadowed (Metal's candidate form).
+// 2,327 of 8,767 floor texels read shadowed (Metal's candidate form). The
+// trace's own hits are observed, before any filter.
 #[test]
 fn a_rectangle_lights_own_fixture_does_not_shadow_it() {
     let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
@@ -1818,10 +2282,7 @@ fn a_rectangle_lights_own_fixture_does_not_shadow_it() {
     input.camera_cut = true;
     let observed = render(gpu, &mut renderer, &mut scene, &input, &settings);
     let slot = observed.slot(ids[decoys.len()].index() as u32);
-    assert!(
-        slot >= super::denoise::DENOISED_SLOTS as usize,
-        "the decoys outrank the rectangle: slot {slot}"
-    );
+    assert!(slot >= 4, "the decoys outrank the rectangle: slot {slot}");
     let texels = floor_texels(&observed, &camera);
     let reached: Vec<_> = texels
         .iter()
@@ -1831,7 +2292,7 @@ fn a_rectangle_lights_own_fixture_does_not_shadow_it() {
         .collect();
     let shadowed: Vec<_> = reached
         .iter()
-        .filter(|(pixel, _)| observed.mask(slot, *pixel) != 255)
+        .filter(|(pixel, _)| !observed.hit(slot, *pixel))
         .map(|(pixel, _)| *pixel)
         .collect();
     assert!(
@@ -1868,11 +2329,12 @@ fn top_texels(observed: &Observed, camera: &Camera, block: Block) -> Vec<([u32; 
         .collect()
 }
 
-/// Asserts that `slot` of `observed` holds, at each of `texels` the oracle
-/// decides, `light`'s visibility past `blocks`: 255 unoccluded, 0
-/// occluded or not reached, where `fill` (the texels a baked light is not
-/// traced at) holds 255 wherever the light reaches. Returns how many
-/// texels the light reaches unoccluded and occluded.
+/// Asserts that the trace's hits of `slot` in `observed` hold, at each of
+/// `texels` the oracle decides, `light`'s visibility past `blocks`: clear
+/// where unoccluded, not where occluded or not reached, where `fill` (the
+/// texels a baked light is not traced at) holds clear wherever the light
+/// reaches. Returns how many texels the light reaches unoccluded and
+/// occluded.
 fn assert_slot(
     observed: &Observed,
     slot: usize,
@@ -1887,16 +2349,16 @@ fn assert_slot(
             continue;
         };
         let expected = match visible {
-            None => 0,
-            Some(_) if fill => 255,
+            None => false,
+            Some(_) if fill => true,
             Some(visible) => {
                 decided[usize::from(!visible)] += 1;
-                if visible { 255 } else { 0 }
+                visible
             }
         };
-        let byte = observed.mask(slot, pixel);
         assert_eq!(
-            byte, expected,
+            observed.hit(slot, pixel),
+            expected,
             "{label}: slot {slot} at {pixel:?} ({position:?}): the oracle says {visible:?}"
         );
     }
@@ -1921,9 +2383,9 @@ fn assert_slot(
 // and the flag not following the frame's baked lighting, off in a second
 // frame, when the floor takes baked lights again (its shadowed texels hold
 // the fill). The oracle is the boxes' geometry in f64, the slab test from
-// each texel's position toward each light, beside its reach; a camera cut
-// starts each frame, and decoys keep both lights out of the denoised
-// slots, so each texel holds its own trace.
+// each texel's position toward each light, beside its reach, against the
+// trace's own hits; a camera cut starts each frame, and decoys put both
+// lights beyond the slot table's first word.
 #[test]
 fn a_baked_light_casts_no_ray_at_a_receiver_with_baked_lighting() {
     let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
@@ -2015,9 +2477,7 @@ fn a_baked_light_casts_no_ray_at_a_receiver_with_baked_lighting() {
         let [baked_slot, live_slot] =
             [baked_id, live_id].map(|id| observed.slot(id.index() as u32));
         assert!(
-            [baked_slot, live_slot]
-                .iter()
-                .all(|&slot| slot >= super::denoise::DENOISED_SLOTS as usize),
+            baked_slot >= 4 && live_slot >= 4,
             "the decoys outrank the watched lights: {baked_slot}, {live_slot}"
         );
         let floor = floor_texels(&observed, &camera);
@@ -2313,101 +2773,6 @@ fn thin_lit_features_against_the_sky_are_unoccluded() {
     }
 }
 
-// A lit bar one render pixel wide at an even column, against the sky,
-// which a local light in a slot the temporal blend alone fills shines on:
-// the bar traces its own rays, and the sky either side of it in the
-// blend's neighbourhood holds no receiver. In the first frame a moving
-// block above the view shadows the bar; in the next it has gone, so the
-// bar is lit. Plausible defect: the blend's box about the bar's value
-// taking the sky texels' zeros, which widen it down to the bar's shadowed
-// history, so the bar keeps most of a shadow that has gone (a broad lit
-// surface's box is its lit value alone, and drops that history at once).
-// The oracle is the boxes' geometry in f64, the slab test from each bar
-// pixel toward the light past the block, in each frame.
-#[test]
-fn a_thin_feature_s_history_is_clamped_by_receivers_alone() {
-    let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
-        return;
-    };
-    let gpu = (&device, &queue);
-    let camera = camera(THIN_EYE, THIN_EYE - Vec3::Z * THIN_DEPTH, THIN_SIZE);
-    let bar = thin_receiver(&camera, [44, 44], [8, 48]);
-    let light = Light {
-        position: Vec3::new(bar.centre.x, 6., 2.),
-        shape: LightShape::Point { radius: 0. },
-        intensity: 40.,
-        range: 15.,
-        casts_shadow: true,
-        ..Light::default()
-    };
-    // Across every ray from the bar's front face toward the light, above
-    // the view.
-    let shade = Block::new(
-        Vec3::new(bar.centre.x, 4.5, 1.35),
-        Vec3::new(0.3, 0.05, 0.6),
-        Mobility::Moving,
-    );
-    let gone = Block::new(Vec3::splat(50.), shade.half, Mobility::Moving);
-    let mut scene = Scene::new(&device, &queue);
-    add_box(gpu, &mut scene, bar, |_| ());
-    let cube = scene
-        .add_asset(&device, &queue, test_support::cube())
-        .unwrap()
-        .model;
-    let placed = |block: Block| InstanceState {
-        pose: Mat4::from_scale_rotation_translation(block.half * 2., Quat::IDENTITY, block.centre),
-        ..InstanceState::new(cube)
-    };
-    let shade_id = scene
-        .add_instance(&device, &queue, placed(shade), Mobility::Moving)
-        .unwrap();
-    for decoy in decoys(THIN_EYE) {
-        scene.add_light(&device, &queue, decoy).unwrap();
-    }
-    let key = scene.add_light(&device, &queue, light).unwrap().index() as u32;
-    let settings = settings(true);
-    let mut renderer = TestRenderer::for_test(&device, &queue, THIN_SIZE, &settings);
-    let mut input = input(camera, None);
-    for (frame, block) in [shade, gone].into_iter().enumerate() {
-        input.camera_cut = frame == 0;
-        scene.set_instance(&queue, shade_id, placed(block)).unwrap();
-        let observed = render(gpu, &mut renderer, &mut scene, &input, &settings);
-        let slot = observed.slot(key);
-        assert!(
-            slot >= super::denoise::DENOISED_SLOTS as usize,
-            "the decoys outrank the light: slot {slot}"
-        );
-        let mut decided = 0;
-        for y in 0..THIN_SIZE[1] {
-            for x in 0..THIN_SIZE[0] {
-                let Some(position) = observed
-                    .position(&camera, [x, y])
-                    .filter(|&position| on_front(bar, position))
-                else {
-                    continue;
-                };
-                let to_light = light.position.as_dvec3() - position;
-                let distance = to_light.length();
-                let Some(occluded) =
-                    occluded(&[block], position, to_light / distance, (0.01, distance))
-                else {
-                    continue;
-                };
-                assert_eq!(
-                    observed.mask(slot, [x, y]),
-                    if occluded { 0 } else { 255 },
-                    "frame {frame}: the bar at {x}, {y} ({position:?}): the oracle says occluded {occluded}"
-                );
-                decided += 1;
-            }
-        }
-        assert!(
-            decided > 30,
-            "frame {frame}: only {decided} bar pixels decided"
-        );
-    }
-}
-
 /// The width in render pixels of the bars either side of the thin-feature
 /// test's slits: two, so the upsample's search, one tracing texel either
 /// side of a slit's block, reaches the far surface beside them.
@@ -2417,9 +2782,8 @@ const SLIT_BARS: u32 = 2;
 // shadowed, against the sky, in front of a lit wall and in front of a
 // shadowed one; and slits one pixel wide, at an odd column and an odd row,
 // between bars two pixels wide, showing a wall of the opposite state to
-// theirs. A local light in a slot the temporal blend alone fills shines
-// on them, so a texel holds its rays' 0 or 1. No even pixel samples such
-// a bar or slit. Plausible defects: a texel that always stands for its
+// theirs. A hard local light in slot 4, beyond the slot table's first
+// word, shines on them. No even pixel samples such a bar or slit. Plausible defects: a texel that always stands for its
 // even pixel, so no ray leaves the bar, which then reads lit against the
 // sky (no tap holds a receiver) and takes the wall's visibility in front
 // of one, at the upsample's least weight (#794); a choice that gives an
@@ -2430,11 +2794,16 @@ const SLIT_BARS: u32 = 2;
 // a slit that takes its bars' visibility, which its four taps, both bars,
 // give at the least weight, where the search finds the wall about it. The
 // oracle is the boxes' geometry in f64: the slab test from each receiver
-// pixel's position toward the light past the other boxes. A slab out of
-// view above each shadowed bar crosses all of its rays and none of the
-// others'; for the shadowed wall, a canopy out of view crosses the wall's
-// rays and none of the bars'. A camera cut and then still frames, whose
-// histories hold the same values.
+// pixel's position toward the light past the other boxes, whose side of
+// half each pixel holds, as the sun's thin features do
+// (`thin_lit_features_against_the_sky_are_unoccluded`): the denoiser
+// filters every slot, and it weighs the bar's texel and the wall's beside
+// it by their depths' similarity, which it does not take to zero, so a
+// value moves from the oracle's 0 or 1 but each defect above puts it on
+// the other side. A slab out of view above each shadowed bar crosses all
+// of its rays and none of the others'; for the shadowed wall, a canopy out
+// of view crosses the wall's rays and none of the bars'. A camera cut and
+// then still frames, whose histories hold the same values.
 #[test]
 fn thin_features_take_their_own_shadow_and_leave_the_surface_behind_its() {
     let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
@@ -2545,10 +2914,7 @@ fn thin_features_take_their_own_shadow_and_leave_the_surface_behind_its() {
             input.camera_cut = frame == 0;
             let observed = render(gpu, &mut renderer, &mut scene, &input, &settings);
             let slot = observed.slot(key);
-            assert!(
-                slot >= super::denoise::DENOISED_SLOTS as usize,
-                "the decoys outrank the light: slot {slot}"
-            );
+            assert!(slot >= 4, "the decoys outrank the light: slot {slot}");
             let label = format!("frame {frame}, {scene_label}");
             // Which receiver a pixel shows: a bar by its index, or the wall.
             let receiver = |[x, y]: [u32; 2]| {
@@ -2588,10 +2954,11 @@ fn thin_features_take_their_own_shadow_and_leave_the_surface_behind_its() {
                     else {
                         continue;
                     };
+                    let byte = observed.mask(slot, [x, y]);
                     assert_eq!(
-                        observed.mask(slot, [x, y]),
-                        if occluded { 0 } else { 255 },
-                        "{label}: receiver {index} at {x}, {y} ({position:?}): the oracle says occluded {occluded}"
+                        byte < 128,
+                        occluded,
+                        "{label}: receiver {index} at {x}, {y} ({position:?}) holds {byte}: the oracle says occluded {occluded}"
                     );
                     if index < bars.len() {
                         assert_eq!(
@@ -2771,14 +3138,13 @@ mod history;
 // a frame rendered and not finished, its encoder dropped or its commands
 // submitted, restarts the shadow mask's history, advances the slots' seed
 // or their assignment, or the frame rendered again reads or writes the
-// half its history is in: the temporal blend's, the moments' or the
-// denoiser classification's, which the submitted attempt's first filter
-// pass wrote. The oracle is equivalence: a run with the unfinished
-// attempt, with its light moved elsewhere, equals exactly the run without
-// it, in the mask of the frame rendered again and the ones after. The
-// light moves half a stripe before them, so history shows in the blend
-// (the control of
-// `a_slot_whose_light_changed_and_a_camera_cut_restart_its_history`).
+// half its history is in: the moments' or the denoiser classification's,
+// which the submitted attempt's first filter pass wrote, here for slot 4,
+// beyond the slot table's first word. The oracle is equivalence: a run
+// with the unfinished attempt, with its light moved elsewhere, equals
+// exactly the run without it, in the mask of the frame rendered again and
+// the ones after. The light moves half a stripe before them; the control
+// is that the frame rendered again takes the slot's history (`carried`).
 #[test]
 fn the_shadow_mask_survives_an_unfinished_frame() {
     let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
@@ -2806,6 +3172,7 @@ fn the_shadow_mask_survives_an_unfinished_frame() {
         let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
         let mut input = input(camera, None);
         let mut masks = Vec::new();
+        let mut took = 0;
         for frame in 0..6 {
             input.camera_cut = frame == 0;
             if frame == 3 {
@@ -2838,17 +3205,20 @@ fn the_shadow_mask_survives_an_unfinished_frame() {
                 scene.set_light(&queue, light, at(0.3)).unwrap();
             }
             let observed = render(gpu, &mut renderer, &mut scene, &input, &settings);
+            if frame == 3 {
+                assert_eq!(observed.slot(light.index() as u32), 4);
+                took = carried(gpu, &renderer, 4);
+            }
             if frame >= 3 {
                 masks.push(observed);
             }
         }
-        (masks, light.index() as u32)
+        (masks, took)
     };
-    let (plain, key) = run(None);
-    let [_, between, _] = blended(&plain[0], &camera, key);
+    let (plain, took) = run(None);
     assert!(
-        between > 100,
-        "the moved light's history shows at {between} texels"
+        took > 100,
+        "the moved light's history is taken at only {took} texels"
     );
     for submitted in [false, true] {
         let (attempted, _) = run(Some(submitted));

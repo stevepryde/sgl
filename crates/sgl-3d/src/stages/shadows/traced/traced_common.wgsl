@@ -4,8 +4,8 @@
 // slots a word of an RGBA32Uint texel (screenspaceshadowCS.hlsl 298–301,
 // rtshadow_denoise_temporalCS.hlsl load_shadow and store_shadow; MIT,
 // src/LICENSE-wicked.txt). Changed: a visibility packs rounded to the
-// nearest step, where Wicked's truncates, so a temporal blend that keeps
-// re-packing its history does not drift down a step at a time.
+// nearest step, where Wicked's truncates, so the denoised visibility the
+// mask takes is not biased down by up to a step.
 struct TracedParams {
  // The camera's view-projection as it rasterized the G-buffer (jittered),
  // inverted, and its view; and the last submitted frame's view in this
@@ -23,10 +23,6 @@ struct TracedParams {
  frame:u32,
  // Turns the rays' draws on the lights from frame to frame.
  seed:u32,
- // The slots from slot 0 the denoiser filtered this frame (denoise.rs
- // `Shape`): 4, or 1 for the directional light's alone. The temporal
- // blend takes those from it and blends word 0's others.
- denoised:u32,
  // 1 where the projection's clip w is the view depth (a perspective
  // projection), so the G-buffer's depth motion is a receiver's change of
  // linear depth; 0 where it carries none (an orthographic projection,
@@ -42,11 +38,6 @@ const TRACED_SKY_DEPTH:f32=1e30;
 fn traced_holds_receiver(depth:f32)->bool {
  return depth<TRACED_SKY_DEPTH;
 }
-// The slots AMD's shadow denoiser may filter, as Wicked's first four: the
-// directional light's and slots 1 to 3's local lights, each kept by the
-// light that holds it, the packed visibility's word 0; which of them it filters a frame is
-// TracedParams.denoised. The others take the temporal blend alone.
-const TRACED_DENOISED_SLOTS:u32=4u;
 // Wicked's upsample threshold: the weight lost per metre of linear depth
 // between a tracing texel and a pixel, and the least weight; how close
 // texel depth `a` is to `b`. A texel above the least weight is the pixel's
@@ -85,9 +76,9 @@ fn traced_linear_depth(position:vec3<f32>)->f32 {
  return -(traced.view*vec4(position,1.)).z;
 }
 // The linear depth that the receiver of linear depth `depth` at world
-// `position` had from the last submitted frame's view, which both history
-// passes compare with the stage's own last-frame depth where its history
-// lies: its depth now plus the G-buffer's depth motion `motion`
+// `position` had from the last submitted frame's view, which the
+// denoiser's tile classification compares with the stage's own last-frame
+// depth where its history lies: its depth now plus the G-buffer's depth motion `motion`
 // (gbuffer.wgsl; NRD's viewZprev = viewZ + motion.z), which holds the
 // camera's travel and the surface's own, so a surface the camera follows
 // keeps its history as a still one does, as ambient occlusion's temporal
@@ -104,7 +95,8 @@ fn traced_previous_depth(depth:f32,motion:vec4<f32>,position:vec3<f32>)->f32 {
 // A word's four slots' visibility: word w holds the slots of the mask's
 // layer w (shadow_mask_layer_slots), channel i's in bits 8i to 8i + 7, so
 // the passes read and write a word's four slots together, as the layer
-// holds them in its channels.
+// holds them in its channels: the trace's hits, and the denoised
+// visibility the denoiser's last pass writes and the upsample reads.
 const TRACED_CHANNEL_SHIFTS:vec4<u32>=vec4(0u,8u,16u,24u);
 fn traced_unpack(word:u32)->vec4<f32> {
  return vec4<f32>((vec4(word)>>TRACED_CHANNEL_SHIFTS)&vec4(0xffu))/255.;

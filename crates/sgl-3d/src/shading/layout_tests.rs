@@ -40,7 +40,7 @@ pub(crate) use mirror;
 
 /// Every program the crate composes, by its root module's name.
 fn programs() -> Vec<(&'static str, String)> {
-    let roots: [&'static super::Module; 46] = [
+    let roots: [&'static super::Module; 45] = [
         &crate::shading::PACKED_VERTEX,
         &crate::stages::opaque::backdrop::BACKDROP,
         &crate::stages::sky::TRANSMITTANCE,
@@ -77,7 +77,6 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::outline::OUTLINE,
         &crate::stages::motion_blur::MOTION_BLUR,
         &crate::shading::motion_tiles::MOTION_TILES,
-        &crate::stages::shadows::traced::TEMPORAL,
         &crate::stages::shadows::traced::UPSAMPLE,
         &crate::stages::shadows::traced::denoise::TILE_CLASSIFICATION_FOUR,
         &crate::stages::shadows::traced::denoise::TILE_CLASSIFICATION_ONE,
@@ -588,7 +587,6 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
             crate::shading::motion_tiles::MOTION_TILES.name,
             crate::shading::motion_tiles::ENTRY_POINTS.to_vec(),
         ),
-        (traced::TEMPORAL.name, vec![traced::TEMPORAL_ENTRY]),
         (contact::SHORT.name, vec![contact::ENTRY]),
         (contact::MEDIUM.name, vec![contact::ENTRY]),
         (contact::LONG.name, vec![contact::ENTRY]),
@@ -1688,7 +1686,6 @@ fn rust_constants_match_wgsl_twins() {
     .chain(crate::stages::opaque::screen_indirect::constants())
     .chain(crate::stages::fog::constants())
     .chain(super::shadow_mask::constants())
-    .chain(crate::stages::shadows::traced::denoise::constants())
     .chain(super::sky::constants())
     .chain(crate::stages::sky::constants());
     let programs = programs();

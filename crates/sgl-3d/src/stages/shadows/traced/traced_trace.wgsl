@@ -2,9 +2,10 @@
 // pixel of half the render size, one visibility ray toward each slot's
 // light that reaches the surface, through the scene ray function set of
 // the hardware path (scene_segment_visible under SCENE_SIDES_SHADOW), into
-// the slot's 8 bits of the texel's four words. Group 0 is the camera's lit
-// group (its frame's directional lights and the scene's lights), group 1
-// the scene's, group 3 the stage's own with the TLAS.
+// the slot's bit of its 8×4 tile's mask, which AMD's denoiser reads.
+// Group 0 is the camera's lit group (its frame's directional lights and
+// the scene's lights), group 1 the scene's, group 3 the stage's own with
+// the TLAS.
 //
 // Ports Wicked Engine 2ff1d9e's rtshadowCS.hlsl, which is
 // screenspaceshadowCS.hlsl under RTSHADOW and RTAPI (9–14, 45–46, 76–84,
@@ -14,8 +15,14 @@
 // directional light's disc, to infinity for the latter (light_surface.wgsl),
 // cast where the light reaches the surface, culling front faces, its first
 // hit ending it, 8 bits a light, and the denoised lights' bits gathered by
-// 8×4 tile. Changed at the port boundary: a pixel's lights are the
-// slot table's (shadow_mask_slots.wgsl), not the first sixteen of a
+// 8×4 tile. Changed at the port boundary: every slot's bits are gathered,
+// a word of the tile mask a slot and a layer a word, where Wicked gathers
+// its first four lights' alone, as every slot is denoised
+// (traced/denoise.rs, D-101), and the visibility words are not kept, which
+// Wicked's temporal blend of its other lights reads; a light's size, a
+// point or spot light's radius and a directional light's disc, is scaled
+// by FrameInput::shadow_softness, as the maps' penumbrae are; a pixel's
+// lights are the slot table's (shadow_mask_slots.wgsl), not the first sixteen of a
 // sorted entity array; a light reaches the surface as the lit library's
 // light_reach says (range, cone, and where the base or the G-buffer's coat
 // normal, a coatless surface's geometry normal (traced_visible), faces any
@@ -65,27 +72,27 @@
 // occluder, so the receiver behind an edge lost its own rays in all of
 // them. A slit one pixel wide showing a far surface is not taken: it is
 // the same surface as the pixels about it, so when that surface is
-// reprojected onto its texel the temporal blend's depth test cannot tell
-// it from a texel standing a pixel off, and takes history across a shadow
+// reprojected onto its texel the denoiser's depth test cannot tell it
+// from a texel standing a pixel off, and takes history across a shadow
 // edge; the upsample's search gives it the surface's shadow from the
 // blocks about it instead. A feature in front is separated from the
 // surface behind by that depth test only where it lies more than its
-// disocclusion distance (1 m, traced_temporal.wgsl) in front, beyond the
-// same-surface distance the choice tests (0.4995 m).
+// disocclusion tolerance (1% of its depth, to 10% edge on,
+// ffx_denoiser_shadows_tileclassification.wgsl) in front.
 @group(3) @binding(0) var traced_depth:texture_depth_2d;
 @group(3) @binding(1) var traced_normal:texture_2d<f32>;
 @group(3) @binding(2) var traced_f0:texture_2d<f32>;
 @group(3) @binding(3) var<uniform> traced:TracedParams;
 @group(3) @binding(4) var<uniform> shadow_mask_slots:ShadowMaskSlots;
-@group(3) @binding(5) var traced_raw:texture_storage_2d<rgba32uint,write>;
-@group(3) @binding(6) var traced_half_depth:texture_storage_2d<r32float,write>;
-// Each 8×4 tile's mask of the pixels that see the light of each slot the
-// denoiser filters, one word a slot (tileclassification's
-// ReadRaytracedShadowMask).
-@group(3) @binding(7) var traced_tiles:texture_storage_2d<rgba32uint,write>;
+@group(3) @binding(5) var traced_half_depth:texture_storage_2d<r32float,write>;
+// Each 8×4 tile's mask of the pixels that see each slot's light, slot s's
+// in channel s % 4 of layer s / 4 (tileclassification's
+// ReadRaytracedShadowMask, each of the denoiser's chains reading its
+// word's layer).
+@group(3) @binding(6) var traced_tiles:texture_storage_2d_array<rgba32uint,write>;
 // Each tracing pixel's shading normal for the denoiser, Wicked's
 // half-resolution normals copy.
-@group(3) @binding(8) var traced_half_normal:texture_storage_2d<rgba16float,write>;
+@group(3) @binding(7) var traced_half_normal:texture_storage_2d<rgba16float,write>;
 // Wicked's ray.TMin: where a shadow ray starts along its direction, in
 // metres, past its origin (traced_ray_origin).
 const TRACED_T_MIN:f32=.01;
@@ -182,13 +189,16 @@ fn traced_visible(key:u32,untraced:bool,position:vec3<f32>,normal:vec3<f32>,coat
  if key>=arrayLength(&lights) {
   return false;
  }
- let light=lights[key];
+ var light=lights[key];
  if light_reach(light,position,normal,coat_normal,false,0.).attenuation<=0. {
   return false;
  }
  if untraced {
   return true;
  }
+ // The sphere's radius scaled as the directional light's disc is and as
+ // the maps' penumbrae are (local_shadow.wgsl).
+ light.radius*=frame.shadow_softness;
  let ray=light_visibility_ray(light,position,random,TRACED_T_MIN);
  let origin=traced_ray_origin(position,normal,coat_normal,ray.xyz);
  return scene_segment_visible(origin,ray.xyz,TRACED_T_MIN,ray.w,SCENE_SIDES_SHADOW);
@@ -271,8 +281,9 @@ fn traced_block_choice(q:vec2<u32>)->u32 {
  return chosen;
 }
 
-// The visibility words of tracing pixel `q`, and its linear depth, which
-// it stores: none for a pixel beyond the tracing size.
+// The visibility words of tracing pixel `q`, each slot's 1 where its ray
+// is clear, and its linear depth, which it stores: none for a pixel
+// beyond the tracing size.
 fn traced_pixel(q:vec2<u32>)->vec4<u32> {
  if any(q>=vec2<u32>(traced.reduced.xy)) {
   return vec4(0u);
@@ -299,7 +310,6 @@ fn traced_cast(q:vec2<u32>,pixel:vec2<u32>,index:u32)->vec4<u32> {
  // upsample and the denoiser weigh it as a sky texel.
  let f0=textureLoad(traced_f0,pixel,0);
  if z<=0. || !gbuffer_lit(f0) {
-  textureStore(traced_raw,q,words);
   textureStore(traced_half_depth,q,vec4(TRACED_SKY_DEPTH));
   textureStore(traced_half_normal,q,vec4(0.));
   return words;
@@ -323,31 +333,32 @@ fn traced_cast(q:vec2<u32>,pixel:vec2<u32>,index:u32)->vec4<u32> {
    words=traced_store(words,slot,1.);
   }
  }
- textureStore(traced_raw,q,words);
  return words;
 }
 
-// The tile's bits of the pixels that see each denoised slot's light.
-var<workgroup> traced_tile:array<atomic<u32>,TRACED_DENOISED_SLOTS>;
+// The tile's bits of the pixels that see each slot's light.
+var<workgroup> traced_tile:array<atomic<u32>,RT_SHADOW_LIGHTS>;
 
 // A workgroup is one 8×4 tile of the denoiser: its pixels' bits are
 // gathered as Wicked's trace gathers them into its tile buffer (309–319),
 // lane (y % 4) · 8 + x % 8 (ffx_denoiser_shadows_util.h
-// FFX_DNSR_Shadows_GetBitMaskFromPixelPosition).
+// FFX_DNSR_Shadows_GetBitMaskFromPixelPosition), and its first
+// SHADOW_MASK_LAYERS invocations store a layer each.
 @compute @workgroup_size(8,4) fn traced_shadow_rays(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup_id) tile:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
- // The denoised slots are word 0.
- let denoised=traced_unpack(traced_pixel(id.xy).x);
- for (var slot=0u;slot<TRACED_DENOISED_SLOTS;slot++) {
-  if denoised[slot]>0. {
+ let words=traced_pixel(id.xy);
+ for (var slot=0u;slot<RT_SHADOW_LIGHTS;slot++) {
+  if ((words[shadow_mask_layer(slot)]>>(8u*shadow_mask_channel(slot)))&0xffu)!=0u {
    atomicOr(&traced_tile[slot],1u<<lane);
   }
  }
  workgroupBarrier();
- if lane==0u {
-  var masks=vec4(0u);
-  for (var slot=0u;slot<TRACED_DENOISED_SLOTS;slot++) {
-   masks[slot]=atomicLoad(&traced_tile[slot]);
-  }
-  textureStore(traced_tiles,tile.xy,masks);
+ if lane<SHADOW_MASK_LAYERS {
+  let slots=shadow_mask_layer_slots(lane);
+  textureStore(traced_tiles,tile.xy,lane,vec4(
+   atomicLoad(&traced_tile[slots.x]),
+   atomicLoad(&traced_tile[slots.y]),
+   atomicLoad(&traced_tile[slots.z]),
+   atomicLoad(&traced_tile[slots.w]),
+  ));
  }
 }

@@ -3422,9 +3422,9 @@ stage (each stage's documentation lists its own), are:
 - ray-traced shadows, after the opaque stage's G-buffer passes and their
   culling and before `sky` while they run: `ray-traced shadow rays`, the
   denoiser's `ray-traced shadow tile classification` and
-  `ray-traced shadow filter` (three passes, two at Low),
-  `ray-traced shadow temporal`
-  and `ray-traced shadow upsample`;
+  `ray-traced shadow filter` (three passes, two at Low), both once for
+  each group of four slots that holds a light, and
+  `ray-traced shadow upsample`;
 - contact shadows, in the same place while they run: `contact shadows`;
 - reflections: `probe culling`, `reflection source completion`, Crystal's
   `SSR` passes (named after DiligentFX's debug groups), Velvet's `Godot SSR`
@@ -3942,16 +3942,13 @@ hardware.
   a moving instance beside that receiver, though that instance's edge may
   read slightly lighter where the light would have shadowed the receiver
   beside it. AMD's
-  FidelityFX shadow denoiser filters the directional light's visibility
-  and those of three of the local lights (the first three slots after it,
-  each kept by the light that holds it), as Wicked Engine filters its
-  first four; the others are blended with the previous frames'.
-  `Settings::ray_traced_shadow_quality` Low filters the directional
-  light's alone, in two passes instead of three, and blends those three
-  local lights' with the rest: noisier soft local shadows for about 1 ms
-  a frame less. While no local light holds one of the three places, High
-  filters the directional light's alone too: the same result within one
-  8-bit step, for less. A light that takes another's place, a light whose
+  FidelityFX shadow denoiser filters every light's visibility, four
+  lights to a chain of passes, where Wicked Engine filters its first four
+  and blends the others with the previous frames'.
+  `Settings::ray_traced_shadow_quality` Low filters in two passes instead
+  of three: noisier soft shadows for about 0.5 ms a frame less for each
+  four lights. A light's size is scaled by `FrameInput::shadow_softness`,
+  as the maps' penumbrae are. A light that takes another's place, a light whose
   `baked` changes, and a camera cut start afresh. The
   rays leave from one pixel of each 2×2 block, its even one unless that
   shows no lit surface or another shows a feature in front that no even

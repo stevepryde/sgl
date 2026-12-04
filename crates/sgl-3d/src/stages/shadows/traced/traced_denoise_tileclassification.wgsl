@@ -1,8 +1,8 @@
 // The ray-traced shadow stage's denoiser, its first pass (the
-// architecture's Ray-traced shadows): AMD's tile classification over the
-// slots it denoises, from slot 0, in one invocation, a slot a lane of the
-// program's lanes (traced_denoise_lanes_*.wgsl). Group 0 is the pass's
-// own.
+// architecture's Ray-traced shadows): AMD's tile classification over one
+// word's slots (`denoise_word`, the mask's layer), in one invocation, a
+// slot a lane of the program's lanes (traced_denoise_lanes_*.wgsl). Group
+// 0 is the pass's own, a chain's targets and word.
 //
 // Ports Wicked Engine 2ff1d9e's rtshadow_denoise_tileclassificationCS.hlsl
 // (MIT, src/LICENSE-wicked.txt): the callbacks AMD's
@@ -12,7 +12,10 @@
 // (ffx_denoiser_shadows_tileclassification.wgsl), where Wicked dispatches
 // each with its index pushed (rtshadow_denoise_lightindex), so the tile
 // masks, metadata and history hold the four slots in one texel's
-// channels, a lane's its own, and one lane leaves the others zero;
+// channels, a lane's its own, and one lane leaves the others zero; every
+// word that holds a light is classified, by a chain of its own targets,
+// where Wicked denoises its first four lights and blends the others
+// temporally (D-101);
 // depth and motion are the G-buffer's at the pixel each tracing pixel
 // stands for (traced_texel_pixel; Wicked's reads at did * 2), its normals the trace's
 // half-resolution copy, as Wicked's (traced_denoise_common.wgsl); the
@@ -36,7 +39,8 @@
 @group(0) @binding(0) var denoise_depth:texture_depth_2d;
 // The tracing pixels' shading normals the trace writes.
 @group(0) @binding(1) var denoise_normal:texture_2d<f32>;
-@group(0) @binding(2) var denoise_tiles:texture_2d<u32>;
+// Every word's tile masks, a layer a word.
+@group(0) @binding(2) var denoise_tiles:texture_2d_array<u32>;
 @group(0) @binding(3) var denoise_moments_previous:texture_2d_array<f32>;
 @group(0) @binding(4) var denoise_history:texture_2d<u32>;
 @group(0) @binding(5) var denoise_previous_depth:texture_2d<f32>;
@@ -49,11 +53,14 @@
 // The tracing resolution's linear depth this frame, the sky's where the
 // G-buffer drew nothing lit.
 @group(0) @binding(12) var denoise_half_depth:texture_2d<f32>;
+// The word of the slot table, the mask's layer, whose slots this chain
+// filters.
+@group(0) @binding(13) var<uniform> denoise_word:u32;
 
-// Whether this is each denoised slot's first frame: the stage's history
-// restarted, or the slot's light changed.
+// Whether this is each of the word's slots' first frame: the stage's
+// history restarted, or the slot's light changed.
 fn FFX_DNSR_Shadows_IsFirstFrame()->FfxDnsrBool {
- let restart=((vec4(shadow_mask_slots.restart)>>shadow_mask_layer_slots(0u))&vec4(1u))!=vec4(0u);
+ let restart=((vec4(shadow_mask_slots.restart)>>shadow_mask_layer_slots(denoise_word))&vec4(1u))!=vec4(0u);
  return ffx_dnsr_bool(vec4(traced.frame==0u)|restart);
 }
 fn FFX_DNSR_Shadows_GetBufferDimensions()->vec2<u32> {
@@ -96,10 +103,10 @@ fn traced_denoise_pixel(did:vec2<u32>)->vec2<u32> {
 fn FFX_DNSR_Shadows_ReadNormals(did:vec2<u32>)->vec3<f32> {
  return traced_denoise_normal(did);
 }
-// The denoised slots' masks of an 8×4 tile, a lane each.
+// The word's slots' masks of an 8×4 tile, a lane each.
 fn FFX_DNSR_Shadows_ReadRaytracedShadowMask(linear_tile_index:u32)->FfxDnsrUint {
  let tiles=FFX_DNSR_Shadows_RoundedDivide(FFX_DNSR_Shadows_GetBufferDimensions().x,8u);
- return ffx_dnsr_uint(textureLoad(denoise_tiles,vec2(linear_tile_index%tiles,linear_tile_index/tiles),0));
+ return ffx_dnsr_uint(textureLoad(denoise_tiles,vec2(linear_tile_index%tiles,linear_tile_index/tiles),denoise_word,0));
 }
 // Each slot's previous moments, its lane's layer, zero in its first frame.
 fn FFX_DNSR_Shadows_ReadPreviousMomentsBuffer(history_pos:vec2<i32>)->FFX_DNSR_Shadows_Moments {

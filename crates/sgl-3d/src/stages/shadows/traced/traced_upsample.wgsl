@@ -1,5 +1,5 @@
 // The ray-traced shadow stage's upsample (the architecture's Ray-traced
-// shadows): each slot's blended visibility from the tracing resolution to
+// shadows): each slot's denoised visibility from the tracing resolution to
 // the render size's shadow mask, slot s in channel s % 4 of layer s / 4
 // (shadow_mask_slots.wgsl). Group 0 is the pass's own.
 //
@@ -34,7 +34,9 @@
 // pixels behind a feature one pixel wide take the blocks beside it, where
 // Wicked's four taps blend the feature's in at the least weight; where
 // none is either, it keeps the four taps' answer.
-@group(0) @binding(0) var upsample_visibility:texture_2d<u32>;
+// The denoiser's result, four words a tracing texel, word w the slots of
+// layer w (traced_denoise_filter.wgsl).
+@group(0) @binding(0) var<storage,read> upsample_visibility:array<vec4<u32>>;
 @group(0) @binding(1) var upsample_half_depth:texture_2d<f32>;
 @group(0) @binding(2) var upsample_depth:texture_depth_2d;
 @group(0) @binding(3) var<uniform> traced:TracedParams;
@@ -54,6 +56,10 @@ const UPSAMPLE_SEARCH_TAPS:u32=9u;
 // farthest of the search's pixels, three away, keeps a quarter.
 const UPSAMPLE_SEARCH_REACH:f32=4.;
 
+// Tracing texel `texel`'s four words of visibility.
+fn upsample_words(texel:vec2<u32>)->vec4<u32> {
+ return upsample_visibility[texel.y*u32(traced.reduced.x)+texel.x];
+}
 // Layer `layer` of the mask at `pixel`, its four slots' visibility
 // `sums[layer] / total`, unless none of them holds a light, which no pass
 // reads.
@@ -98,7 +104,7 @@ fn upsample_store_lit(pixel:vec2<u32>) {
   let closeness=traced_closeness(tap_depth,depth);
   // A sky or unlit texel holds no receiver: its zeros are no visibility.
   let weight=select(0.,along.x*along.y*closeness,traced_holds_receiver(tap_depth));
-  sums+=traced_unpack_words(textureLoad(upsample_visibility,texel,0))*weight;
+  sums+=traced_unpack_words(upsample_words(texel))*weight;
   total+=weight;
   represented|=weight>0. && closeness>TRACED_LEAST_WEIGHT;
  }
@@ -120,7 +126,7 @@ fn upsample_store_lit(pixel:vec2<u32>) {
    let away=abs(vec2<f32>(traced_texel_pixel(texel,textureLoad(upsample_normal,texel,0)))-pixel);
    let tent=saturate(1.-away/UPSAMPLE_SEARCH_REACH);
    let weight=tent.x*tent.y*closeness;
-   found+=traced_unpack_words(textureLoad(upsample_visibility,texel,0))*weight;
+   found+=traced_unpack_words(upsample_words(texel))*weight;
    found_total+=weight;
   }
   if found_total>0. {

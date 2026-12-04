@@ -4,10 +4,12 @@
 //! from rays through the scene instead of from the maps, as Wicked Engine
 //! traces them (2ff1d9e `Postprocess_RTShadow`, wiRenderer.cpp 15498–15880,
 //! its resources at 15440–15497): a trace at half the render size, AMD's
-//! shadow denoiser over the first four slots, or the first alone at
-//! `Settings::ray_traced_shadow_quality` Low (`denoise`), a temporal blend
-//! of the rest and an upsample into the shadow mask, which the opaque
-//! stage's lighting pass reads with the slot table at its group 3. Slot 0
+//! shadow denoiser over every slot that holds a light (`denoise`), in two
+//! filter passes or three as `Settings::ray_traced_shadow_quality` says,
+//! where Wicked denoises its first four lights and blends the others
+//! temporally alone (D-101), and an upsample into the shadow mask, which
+//! the opaque stage's lighting pass reads with the slot table at its group
+//! 3. Slot 0
 //! is the directional light with the frame's cascades, slots 1 to 15 the
 //! casting local lights the local-light atlas places, in its ranking
 //! (`slots`).
@@ -21,13 +23,12 @@
 //! Honours: the effective ray-traced shadows, on the frames whose rays
 //! trace in hardware, and their quality.
 //! Timing groups: `ray-traced shadow rays`, `ray-traced shadow tile
-//! classification`, `ray-traced shadow filter` (three passes, or two at
-//! Low),
-//! `ray-traced shadow temporal`, `ray-traced shadow upsample`.
+//! classification` and `ray-traced shadow filter` (for each word of the
+//! slot table that holds a light: three filter passes, or two at Low),
+//! `ray-traced shadow upsample`.
 pub(crate) mod denoise;
 pub(crate) mod slots;
 
-use crate::settings::RayTracedShadowQuality;
 use crate::shading::{self, shadow_mask};
 use crate::view::cached_group::CachedGroup;
 use crate::view::compile::{Compiled, Creation, Creator};
@@ -51,8 +52,8 @@ struct Params {
     eye: [f32; 4],
     frame: u32,
     seed: u32,
-    denoised: u32,
     depth_motion: u32,
+    padding: u32,
 }
 
 static COMMON: shading::Module = shading::Module {
@@ -79,13 +80,7 @@ pub(crate) static TRACE: shading::Module = shading::Module {
 };
 /// The entry points the stage's pipelines are created with.
 pub(crate) const TRACE_ENTRY: &str = "traced_shadow_rays";
-pub(crate) const TEMPORAL_ENTRY: &str = "traced_shadow_temporal";
 pub(crate) const UPSAMPLE_ENTRY: &str = "traced_shadow_upsample";
-pub(crate) static TEMPORAL: shading::Module = shading::Module {
-    name: "traced_shadows_temporal",
-    source: sgl_post_fx::embed_wgsl!("traced/traced_temporal.wgsl"),
-    deps: &[&shading::SHADOW_MASK_SLOTS, &COMMON],
-};
 pub(crate) static UPSAMPLE: shading::Module = shading::Module {
     name: "traced_shadows_upsample",
     source: sgl_post_fx::embed_wgsl!("traced/traced_upsample.wgsl"),
@@ -121,18 +116,15 @@ fn texture(
     })
 }
 
-/// The stage's targets at one render size: the trace's words and linear
-/// depth at the tracing resolution, the temporal blend's pair, and the
-/// mask at the render size.
+/// The stage's targets at one render size: the trace's linear depth at the
+/// tracing resolution, the denoiser's, and the mask at the render size.
 struct Targets {
     full: [u32; 2],
     reduced: [u32; 2],
-    raw: wgpu::TextureView,
     /// Each frame's linear depth at the tracing resolution, the half the
-    /// frame writes and the other, last frame's, which its reprojection
-    /// reads.
+    /// frame writes and the other, last frame's, which the denoiser's
+    /// reprojection reads.
     depth: [wgpu::TextureView; 2],
-    temporal: [wgpu::TextureView; 2],
     mask: wgpu::TextureView,
     /// The denoiser's.
     denoise: denoise::Targets,
@@ -141,14 +133,18 @@ struct Targets {
 impl Targets {
     fn new(device: &wgpu::Device, full: [u32; 2]) -> Self {
         let reduced = full.map(|side| side.div_ceil(DOWNSAMPLE).max(1));
-        let words = wgpu::TextureFormat::Rgba32Uint;
-        let half = |label, format| texture(device, label, reduced, 1, format);
         Self {
             full,
             reduced,
-            raw: half("ray-traced shadow rays", words),
-            depth: [0, 1].map(|_| half("ray-traced shadow depth", wgpu::TextureFormat::R32Float)),
-            temporal: [0, 1].map(|_| half("ray-traced shadow temporal", words)),
+            depth: [0, 1].map(|_| {
+                texture(
+                    device,
+                    "ray-traced shadow depth",
+                    reduced,
+                    1,
+                    wgpu::TextureFormat::R32Float,
+                )
+            }),
             mask: texture(
                 device,
                 "ray-traced shadow mask",
@@ -161,19 +157,22 @@ impl Targets {
     }
 }
 
-/// A compute pass with its group 0 for each half of the history pair.
+/// A compute pass with its group 0s: one for each half of the history
+/// pair, and for the denoiser's, each word's.
 struct Pass {
     pipeline: wgpu::ComputePipeline,
-    groups: [CachedGroup; 2],
+    groups: Vec<CachedGroup>,
 }
 
 impl Pass {
-    /// The pass `entry` of `module`, its pipeline constants `constants`.
+    /// The pass `entry` of `module`, its pipeline constants `constants`,
+    /// with `groups` group 0s.
     fn new(
         creator: &Creator<'_>,
         module: &'static shading::Module,
         entry: &str,
         constants: &[(&str, f64)],
+        groups: usize,
     ) -> Creation<Self> {
         let shader = creator
             .device()
@@ -193,12 +192,11 @@ impl Pass {
             cache: None,
         });
         // Its groups' layout is the pipeline's, so they are made once it is.
-        pipeline.map(|pipeline| {
-            let group = || CachedGroup::new(pipeline.get_bind_group_layout(0));
-            Self {
-                groups: [group(), group()],
-                pipeline,
-            }
+        pipeline.map(move |pipeline| Self {
+            groups: (0..groups)
+                .map(|_| CachedGroup::new(pipeline.get_bind_group_layout(0)))
+                .collect(),
+            pipeline,
         })
     }
 }
@@ -211,9 +209,8 @@ pub(crate) struct TracedShadows {
     paths: TracePaths,
     /// The trace's pipeline for each form a frame's rays took.
     trace: TracePipelines<()>,
-    temporal: Compiled<Pass>,
     upsample: Compiled<Pass>,
-    /// AMD's shadow denoiser over the first slots.
+    /// AMD's shadow denoiser over the slots that hold a light.
     denoiser: denoise::Denoiser,
     params: wgpu::Buffer,
     /// The slot table, which the lighting pass reads too.
@@ -230,14 +227,12 @@ pub(crate) struct TracedShadows {
 
 /// What the ray-traced shadow stage keeps to describe its history: the
 /// run (frames since it last restarted, and the half of each history pair
-/// the frame writes), the slots' lights, the quality the history was made
-/// at, which another restarts, and the seed that turns the rays' draws on
-/// the lights each frame the stage runs.
+/// the frame writes), the slots' lights, and the seed that turns the rays'
+/// draws on the lights each frame the stage runs.
 #[derive(Clone)]
 struct TracedKept {
     run: StageRun,
     slots: slots::Slots,
-    quality: RayTracedShadowQuality,
     seed: u32,
 }
 
@@ -277,10 +272,16 @@ impl TracedShadows {
             entry(2, sampled(unfilterable)),
             entry(3, uniform),
             entry(4, uniform),
-            entry(5, storage(wgpu::TextureFormat::Rgba32Uint)),
-            entry(6, storage(wgpu::TextureFormat::R32Float)),
-            entry(7, storage(wgpu::TextureFormat::Rgba32Uint)),
-            entry(8, storage(denoise::NORMAL_FORMAT)),
+            entry(5, storage(wgpu::TextureFormat::R32Float)),
+            entry(
+                6,
+                wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::Rgba32Uint,
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                },
+            ),
+            entry(7, storage(denoise::NORMAL_FORMAT)),
         ];
         let uniform_buffer = |label, size| {
             crate::counters::buffer(
@@ -296,7 +297,6 @@ impl TracedShadows {
         Self {
             paths: TracePaths::new("ray-traced shadow rays", &TRACE, &entries, lit, scene),
             trace: HashMap::new(),
-            temporal: Compiled::default(),
             upsample: Compiled::default(),
             denoiser: denoise::Denoiser::default(),
             params: uniform_buffer(
@@ -324,7 +324,7 @@ impl TracedShadows {
         self.history.settle(finished);
     }
 
-    /// Traces, blends and upsamples the shadows of the frame's slots: slot
+    /// Traces, denoises and upsamples the shadows of the frame's slots: slot
     /// 0 the directional light with the frame's cascades, the others the
     /// local lights the atlas placed, best first (`lights`). Returns the
     /// mask and slot table for the lighting pass; none where the stage does
@@ -347,29 +347,34 @@ impl TracedShadows {
             self.history.forget();
         }
         // History continues from the last finished frame where the stage
-        // ran (F-4, S-25), as the world-space reflection denoiser's does. A
-        // change of quality changes which slots the denoiser keeps a
-        // history for. The slots and the seed continue from that frame too,
-        // so a frame rendered again assigns and draws as it did.
+        // ran (F-4, S-25), as the world-space reflection denoiser's does,
+        // whatever its quality, which changes only how many filter passes
+        // follow the history's. The slots and the seed continue from that
+        // frame too, so a frame rendered again assigns and draws as it did.
         let history = ctx.history;
         let quality = ctx.effective.ray_traced_shadow_quality;
         let last = self.history.last();
-        let continues = history.valid && last.is_some_and(|last| last.quality == quality);
-        let run = StageRun::after(last.map(|last| &last.run), continues);
+        let run = StageRun::after(last.map(|last| &last.run), history.valid);
         let mut slots = last.map(|last| last.slots.clone()).unwrap_or_default();
         let seed = last.map_or(0, |last| last.seed.wrapping_add(1));
         let table = slots.assign(lights.directional, &lights.local);
-        self.history.leave(TracedKept {
-            run,
-            slots,
-            quality,
-            seed,
-        });
+        self.history.leave(TracedKept { run, slots, seed });
         self.table = table;
         let denoiser = self.denoiser.prepare(ctx.compiler, quality);
-        let shape = denoise::Shape::of(quality, table.lights[0]);
         crate::counters::write_buffer(ctx.queue, &self.slot_table, 0, bytemuck::bytes_of(&table));
-        let targets = self.targets.as_ref().unwrap();
+        let targets = self.targets.as_mut().unwrap();
+        // The words that hold a light, each with its chain's shape.
+        let words = table
+            .lights
+            .map(|lights| denoise::Shape::of(quality, lights));
+        for (word, _) in words
+            .iter()
+            .enumerate()
+            .filter(|(_, shape)| shape.is_some())
+        {
+            targets.denoise.hold(ctx.device, word);
+        }
+        let targets = &*targets;
         let [width, height] = targets.full.map(|side| side as f32);
         let [reduced_width, reduced_height] = targets.reduced.map(|side| side as f32);
         let view = &ctx.values.view;
@@ -399,8 +404,8 @@ impl TracedShadows {
                 eye: [eye.x, eye.y, eye.z, 1.],
                 frame: run.count,
                 seed,
-                denoised: shape.lanes.slots(),
                 depth_motion: u32::from(depth_motion),
+                padding: 0,
             }),
         );
         let current = run.current;
@@ -426,22 +431,15 @@ impl TracedShadows {
                 })
             },
         );
-        let temporal = self
-            .temporal
-            .get(ctx.compiler, "ray-traced shadow temporal", || {
-                |creator: &Creator<'_>| Pass::new(creator, &TEMPORAL, TEMPORAL_ENTRY, &[])
-            });
         let upsample = self
             .upsample
             .get(ctx.compiler, "ray-traced shadow upsample", || {
-                |creator: &Creator<'_>| Pass::new(creator, &UPSAMPLE, UPSAMPLE_ENTRY, &[])
+                |creator: &Creator<'_>| Pass::new(creator, &UPSAMPLE, UPSAMPLE_ENTRY, &[], 2)
             });
         // Every program is asked for before a planning pass that lacks one
         // leaves the stage's commands out: the lighting pass still takes
         // the mask, whose pipeline it selects.
-        let (Some(form), Some(temporal), Some(upsample), true) =
-            (form, temporal, upsample, denoiser)
-        else {
+        let (Some(form), Some(upsample), true) = (form, upsample, denoiser) else {
             return Some(ShadowMask {
                 mask: &targets.mask,
                 slots: &self.slot_table,
@@ -456,10 +454,9 @@ impl TracedShadows {
                 (2, resource(&shared.f0)),
                 (3, self.params.as_entire_binding()),
                 (4, self.slot_table.as_entire_binding()),
-                (5, resource(&targets.raw)),
-                (6, resource(&targets.depth[current])),
-                (7, resource(&targets.denoise.tiles)),
-                (8, resource(&targets.denoise.normal)),
+                (5, resource(&targets.depth[current])),
+                (6, resource(&targets.denoise.tiles)),
+                (7, resource(&targets.denoise.normal)),
             ],
         );
         {
@@ -485,66 +482,35 @@ impl TracedShadows {
                 1,
             );
         }
-        // With none of the slots it filters held, nothing reads their
-        // result, and a light that takes one restarts it.
-        if shape.runs(table.lights[0]) {
-            self.denoiser.encode(
-                ctx.device,
-                ctx.encoder,
-                ctx.timing,
-                shape,
-                &targets.denoise,
-                denoise::Inputs {
-                    depth: &shared.depth,
-                    motion: &shared.motion,
-                    half_depth: &targets.depth[current],
-                    previous_depth: &targets.depth[previous],
-                    params: &self.params,
-                    slot_table: &self.slot_table,
-                    reduced: targets.reduced,
-                    current,
-                },
-            );
-        }
-        let temporal_group = temporal.groups[current].get(
-            ctx.device,
-            "ray-traced shadow temporal",
-            &[
-                (0, resource(&targets.raw)),
-                (1, resource(&targets.temporal[previous])),
-                (2, resource(&targets.depth[current])),
-                (3, resource(&targets.depth[previous])),
-                (4, resource(&shared.motion)),
-                (5, self.params.as_entire_binding()),
-                (6, self.slot_table.as_entire_binding()),
-                (7, resource(&targets.temporal[current])),
-                (8, targets.denoise.denoised.as_entire_binding()),
-                (9, resource(&targets.denoise.normal)),
-                (10, resource(&shared.depth)),
-            ],
-        );
-        {
-            let mut pass = ctx
-                .encoder
-                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("ray-traced shadow temporal"),
-                    timestamp_writes: ctx
-                        .timing
-                        .and_then(|t| t.compute_pass("ray-traced shadow temporal")),
-                });
-            pass.set_pipeline(&temporal.pipeline);
-            pass.set_bind_group(0, temporal_group, &[]);
-            pass.dispatch_workgroups(
-                targets.reduced[0].div_ceil(8),
-                targets.reduced[1].div_ceil(8),
-                1,
-            );
+        // Each word of the slot table that holds a light, its own chain;
+        // a word that holds none is read by nothing, and a light that
+        // takes one of its slots restarts it.
+        let inputs = denoise::Inputs {
+            depth: &shared.depth,
+            motion: &shared.motion,
+            half_depth: &targets.depth[current],
+            previous_depth: &targets.depth[previous],
+            params: &self.params,
+            slot_table: &self.slot_table,
+            current,
+        };
+        for (word, shape) in words.into_iter().enumerate() {
+            if let Some(shape) = shape {
+                self.denoiser.encode(
+                    ctx.device,
+                    ctx.encoder,
+                    ctx.timing,
+                    (word, shape),
+                    &targets.denoise,
+                    &inputs,
+                );
+            }
         }
         let upsample_group = upsample.groups[current].get(
             ctx.device,
             "ray-traced shadow upsample",
             &[
-                (0, resource(&targets.temporal[current])),
+                (0, targets.denoise.denoised.as_entire_binding()),
                 (1, resource(&targets.depth[current])),
                 (2, resource(&shared.depth)),
                 (3, self.params.as_entire_binding()),
@@ -583,17 +549,26 @@ impl TracedShadows {
         Some((&targets.mask, self.table))
     }
 
-    /// The denoiser's moments the last frame wrote, where the stage ran.
-    pub fn last_moments(&self) -> Option<&wgpu::TextureView> {
+    /// Word `word`'s denoiser moments the last frame wrote, where the
+    /// stage ran and the word has held a light.
+    pub fn last_moments(&self, word: usize) -> Option<&wgpu::TextureView> {
         let targets = self.targets.as_ref().filter(|_| self.ran)?;
-        Some(targets.denoise.moments(self.written))
+        targets.denoise.moments(word, self.written)
+    }
+
+    /// The trace's hits the last frame wrote, where the stage ran: each
+    /// 8×4 tile's mask of the tracing texels whose ray toward each slot's
+    /// light was clear, a layer a word.
+    pub fn last_hits(&self) -> Option<&wgpu::TextureView> {
+        let targets = self.targets.as_ref().filter(|_| self.ran)?;
+        Some(&targets.denoise.tiles)
     }
 }
 
 #[cfg(test)]
 pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 1] {
     [crate::shading::layout_tests::mirror!(
-        "traced_shadows_temporal",
+        "traced_shadows_upsample",
         "TracedParams",
         Params,
         [
@@ -605,7 +580,6 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 1] {
             eye,
             frame,
             seed,
-            denoised,
             depth_motion
         ]
     )]

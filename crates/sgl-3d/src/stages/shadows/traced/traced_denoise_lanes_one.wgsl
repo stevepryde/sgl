@@ -1,6 +1,6 @@
 // The ray-traced shadow denoiser's lanes (traced_denoise_lanes_four.wgsl):
-// one here, slot 0, a texel's first channel, the others zero; AMD's port
-// then runs as upstream, a light an invocation.
+// one here, the word's first slot, a texel's first channel, the others
+// zero; AMD's port then runs as upstream, a light an invocation.
 alias FfxDnsrFloat=f32;
 alias FfxDnsrUint=u32;
 alias FfxDnsrBool=bool;

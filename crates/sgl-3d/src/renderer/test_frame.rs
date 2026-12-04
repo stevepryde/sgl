@@ -176,10 +176,17 @@ impl TestRenderer {
         self.view.contact_shadows.last()
     }
 
-    /// The ray-traced shadow denoiser's moments the last frame wrote, where
-    /// the stage ran.
-    pub(crate) fn traced_shadow_moments(&self) -> Option<&wgpu::TextureView> {
-        self.view.traced_shadows.last_moments()
+    /// The ray-traced shadow denoiser's moments of slot table word `word`
+    /// the last frame wrote, where the stage ran and the word has held a
+    /// light.
+    pub(crate) fn traced_shadow_moments(&self, word: usize) -> Option<&wgpu::TextureView> {
+        self.view.traced_shadows.last_moments(word)
+    }
+
+    /// The ray-traced shadow trace's hits the last frame wrote, where the
+    /// stage ran (`TracedShadows::last_hits`).
+    pub(crate) fn traced_shadow_hits(&self) -> Option<&wgpu::TextureView> {
+        self.view.traced_shadows.last_hits()
     }
 
     /// The world-space reflection stage, once a frame ran it.

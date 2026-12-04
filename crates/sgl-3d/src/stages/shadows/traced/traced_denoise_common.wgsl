@@ -25,11 +25,11 @@ fn traced_denoise_linear_depth(p:vec2<u32>)->f32 {
 fn traced_denoise_normal(p:vec2<u32>)->vec3<f32> {
  return textureLoad(denoise_normal,min(p,vec2<u32>(traced.reduced.xy)-1u),0).xyz;
 }
-// A texel of the denoiser's scratch (denoise.rs `Targets::scratch`): the
-// four denoised slots' mean and variance, a slot a word, the mean its low
-// half and the variance its high (pack2x16float), as Wicked keeps a light's
-// in R16G16; the passes' lanes (traced_denoise_lanes_*.wgsl) are its first
-// words, and one lane leaves the others zero.
+// A texel of the denoiser's scratch (denoise.rs `WordTargets::scratch`):
+// a word's four slots' mean and variance, a slot a channel, the mean its
+// low half and the variance its high (pack2x16float), as Wicked keeps a
+// light's in R16G16; the passes' lanes (traced_denoise_lanes_*.wgsl) are
+// its first channels, and one lane leaves the others zero.
 struct TracedDenoiseScratch {
  mean:FfxDnsrFloat,
  variance:FfxDnsrFloat,

@@ -1,17 +1,14 @@
 //! Which history the ray-traced shadow stage keeps when the camera or the
-//! surfaces move along the view axis: AMD's denoiser (slot 0, the sun) and
-//! the temporal blend (a local light in slot 4 and on) keep a surface's
-//! history wherever its depth from the last frame's camera, its depth now
-//! plus the G-buffer's depth motion, matches the stage's own last-frame
-//! depth, and reject it where it does not (the register's S-11 and S-18).
+//! surfaces move along the view axis: AMD's denoiser, for the sun in slot 0
+//! and a local light in slot 4, beyond the slot table's first word, keeps
+//! a surface's history wherever its depth from the last frame's camera,
+//! its depth now plus the G-buffer's depth motion, matches the stage's own
+//! last-frame depth, and rejects it where it does not (the register's
+//! S-18).
 //!
-//! Two signals show history. The denoiser's temporal sample count, which a
-//! rejected pixel restarts at 1 and a damper only lowers
-//! (`FFX_DNSR_Shadows_TileClassification`), exceeds 1 only where a pixel
-//! took its previous moments. The temporal blend's history shows as a
-//! visibility between 0 and 1 once the watched light moves half a stripe
-//! of the grate without a restart, while a texel that takes its trace holds
-//! 0 or 1 alone (as `a_slot_whose_light_changed_and_a_camera_cut_restart_its_history`).
+//! The signal that shows history is the denoiser's temporal sample count
+//! (`carried`), which exceeds 1 only where a pixel took its previous
+//! moments.
 use super::*;
 
 /// The camera's height above the floor, in metres, and how far it travels
@@ -58,22 +55,6 @@ fn looking_down(height: f32, projection: Mat4) -> Camera {
     }
 }
 
-/// How many tracing texels the denoiser's slot 0 took its previous moments
-/// at in the last frame: those whose temporal sample count exceeds 1.
-fn carried(device: &wgpu::Device, queue: &wgpu::Queue, renderer: &TestRenderer) -> usize {
-    let moments = renderer
-        .traced_shadow_moments()
-        .expect("the ray-traced shadow stage ran");
-    let size = moments.texture().size();
-    let texels = (size.width * size.height) as usize;
-    // Layer 0, slot 0's lane, comes first: mean, variance, count, 0 in
-    // half floats.
-    test_support::read(device, queue, moments.texture(), 8)[..texels * 8]
-        .chunks_exact(8)
-        .filter(|texel| test_support::half(&texel[4..6]) > 1.)
-        .count()
-}
-
 // Plausible defect: the expected previous depth taken from the camera's
 // reprojection of the surface's current point (S-18, B-6), or the temporal
 // blend's test comparing the depth now with the history's (Wicked's), which
@@ -82,8 +63,8 @@ fn carried(device: &wgpu::Device, queue: &wgpu::Queue, renderer: &TestRenderer) 
 // what the camera sees is the same in every frame, so every receiver's
 // history is its own. Its point now lies 12 m from the last frame's
 // camera, where the floor stood 9 m from it, a difference of 25% that no
-// tolerance of AMD's (1% to 10%) passes. The sun's moments must carry over
-// and the watched light's history must show.
+// tolerance of AMD's (1% to 10%) passes. The sun's moments and the watched
+// light's must carry over.
 #[test]
 fn a_surface_the_camera_follows_keeps_its_shadow_history() {
     let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
@@ -156,28 +137,25 @@ fn a_surface_the_camera_follows_keeps_its_shadow_history() {
         frame(&mut scene, index, -0.3);
     }
     let moved = frame(&mut scene, 3, 0.3);
-    let moments = carried(&device, &queue, &renderer);
-    assert!(
-        moments > 100,
-        "the followed floor's sun moments carried over at only {moments} texels"
-    );
-    let [shadowed, between, lit] = blended(&moved, &local, key);
-    assert!(
-        between > 100 && moved.slot(key) >= 4,
-        "the followed floor's history shows at {between} of {shadowed} shadowed, {lit} lit texels in slot {}",
-        moved.slot(key)
-    );
+    assert_eq!(moved.slot(key), 4, "the decoys outrank the watched light");
+    for (light, slot) in [("sun", 0), ("watched light", 4)] {
+        let moments = carried(gpu, &renderer, slot);
+        assert!(
+            moments > 100,
+            "the followed floor's {light} moments carried over at only {moments} texels"
+        );
+    }
 }
 
-// Plausible defects: Wicked's absolute metre of linear depth (S-11, B-7),
+// Plausible defects: Wicked's absolute metre of linear depth (S-18, B-7),
 // which still scenery fails whenever the camera travels further along its
 // view axis in a frame; the depth motion taken with the wrong sign; and,
 // under an orthographic camera, whose depth motion is 0 whatever the
 // camera's travel, that zero taken for the receiver's change of depth. The
 // scene is still: the floor and the grate, the camera looking down from
 // 12 m and then from 9 m. Its history must survive the 3 m, the sun's
-// moments carrying over and the watched light's history showing, under
-// either projection. By Wicked's metre no floor texel keeps any.
+// moments and the watched light's carrying over, under either
+// projection. By Wicked's metre no floor texel keeps any.
 #[test]
 fn still_scenery_keeps_its_shadow_history_as_the_camera_travels_toward_it() {
     let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
@@ -216,17 +194,18 @@ fn still_scenery_keeps_its_shadow_history_as_the_camera_travels_toward_it() {
         let mut input = input(near, Some(sun()));
         input.camera_cut = false;
         let travelled = render(gpu, &mut renderer, &mut scene, &input, &settings);
-        let moments = carried(&device, &queue, &renderer);
-        assert!(
-            moments > 100,
-            "{name}: the still floor's sun moments carried over at only {moments} texels"
+        assert_eq!(
+            travelled.slot(key),
+            4,
+            "the decoys outrank the watched light"
         );
-        let [shadowed, between, lit] = blended(&travelled, &near, key);
-        assert!(
-            between > 100 && travelled.slot(key) >= 4,
-            "{name}: the still floor's history shows at {between} of {shadowed} shadowed, {lit} lit texels in slot {}",
-            travelled.slot(key)
-        );
+        for (light, slot) in [("sun", 0), ("watched light", 4)] {
+            let moments = carried(gpu, &renderer, slot);
+            assert!(
+                moments > 100,
+                "{name}: the still floor's {light} moments carried over at only {moments} texels"
+            );
+        }
     }
 }
 
@@ -234,9 +213,10 @@ fn still_scenery_keeps_its_shadow_history_as_the_camera_travels_toward_it() {
 // history, as Wicked's metre does wherever two surfaces lie less than a
 // metre apart along the view. The scene is a lid 0.5 m over the floor,
 // both under the grate, seen from 9 m: the lid moves away, below the
-// floor, as the watched light moves half a stripe, so the floor it
-// reveals, 0.5 m deeper (6% of its depth), has no history of its own
-// there. Every revealed floor texel must take its trace, 0 or 1.
+// floor, so the floor it reveals across the whole view, 0.5 m deeper (6%
+// of its depth), has no history of its own there. No texel may take the
+// watched light's (slot 4) previous moments; the control is the frame
+// before, the lid's, which takes them.
 #[test]
 fn a_surface_revealed_behind_a_near_one_takes_no_history() {
     let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
@@ -272,23 +252,36 @@ fn a_surface_revealed_behind_a_near_one_takes_no_history() {
     let settings = settings(true);
     let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
     let mut input = input(camera, None);
-    let mut frame = |scene: &mut Scene, cut: bool| {
-        input.camera_cut = cut;
-        render(gpu, &mut renderer, scene, &input, &settings)
-    };
     for index in 0..2 {
         scene.set_instance(&queue, lid_id, lid(0.5)).unwrap();
-        frame(&mut scene, index == 0);
+        input.camera_cut = index == 0;
+        let observed = render(gpu, &mut renderer, &mut scene, &input, &settings);
+        assert_eq!(
+            observed.slot(key),
+            4,
+            "the decoys outrank the watched light"
+        );
     }
-    scene.set_instance(&queue, lid_id, lid(-50.)).unwrap();
-    scene
-        .set_light(&queue, ids[3], watched(0.3, Vec3::ZERO))
-        .unwrap();
-    let revealed = frame(&mut scene, false);
-    let [shadowed, between, lit] = blended(&revealed, &camera, key);
+    let moments = carried(gpu, &renderer, 4);
     assert!(
-        between == 0 && shadowed > 100 && lit > 100,
-        "the revealed floor holds {shadowed} shadowed, {between} blended, {lit} lit texels"
+        moments > 100,
+        "the lid's moments carried over at only {moments} texels"
+    );
+    scene.set_instance(&queue, lid_id, lid(-50.)).unwrap();
+    input.camera_cut = false;
+    let revealed = render(gpu, &mut renderer, &mut scene, &input, &settings);
+    // The revealed floor's texels, not the grate's bars over it.
+    let counts = sample_counts(gpu, &renderer, 4);
+    let width = size[0] / 2;
+    let floor = floor_texels(&revealed, &camera);
+    let took = floor
+        .iter()
+        .filter(|([x, y], _)| counts[(y / 2 * width + x / 2) as usize] > 1.)
+        .count();
+    assert!(
+        floor.len() > 1000 && took == 0,
+        "the revealed floor took the lid's moments at {took} of {} texels",
+        floor.len()
     );
 }
 
@@ -378,7 +371,7 @@ fn changing_shadow_coverage_keeps_variance_bounded() {
             &input(camera, Some(light)),
             &settings,
         );
-        let moments = renderer.traced_shadow_moments().unwrap().texture();
+        let moments = renderer.traced_shadow_moments(0).unwrap().texture();
         let texels = (moments.width() * moments.height()) as usize;
         for pixel in test_support::read(&device, &queue, moments, 8)[..texels * 8].chunks_exact(8) {
             let deviation_sum = test_support::half(&pixel[2..4]);

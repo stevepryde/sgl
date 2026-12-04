@@ -522,9 +522,9 @@ current capabilities and limits.
   on yet. Behind the opt-in
   `Settings::ray_traced_shadows` (off by default, D-28), the camera's
   opaque surfaces take ray-traced shadows of the directional light and up
-  to fifteen local lights, soft by the light's size, the first four
-  (the directional light's alone at `Settings::ray_traced_shadow_quality`
-  Low) denoised by AMD's shadow denoiser and the rest temporally blended;
+  to fifteen local lights, soft by the light's size, each denoised by
+  AMD's shadow denoiser (in fewer passes at
+  `Settings::ray_traced_shadow_quality` Low, [D-101](decisions.md));
   without hardware ray tracing the maps shadow them, since a software trace
   of their rays was too slow to use ([D-30](decisions.md): no feature
   requires hardware ray tracing). The design is settled in the architecture

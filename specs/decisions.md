@@ -285,7 +285,8 @@ Use the [current specs](README.md) for implementation and the
   local light holds a denoised slot.
   Rationale: Low looked nearly as good in the owner's comparison for about
   1 ms a frame less, so a game chooses it, or takes it with the Low
-  preset; the High preset keeps the look.
+  preset; the High preset keeps the look. Which slots each quality filters
+  is superseded by D-101: both filter every slot, Low in fewer passes.
 
 - **D-30** Owner direction, 2026-10-06 (#226): hardware ray tracing is an
   optional luxury, never a requirement. No SGL feature requires it: every
@@ -2319,3 +2320,40 @@ Use the [current specs](README.md) for implementation and the
   not collide (triangles against spheres and capsules): the spacing rule in
   the package guide avoids it at the chain counts bone skirts use, and the
   triangle tests would be the larger part of a step's cost (#934).
+
+- **D-101** Decision, 2026-12-04 (#937): the ray-traced shadows denoise every
+  slot that holds a light with AMD's shadow denoiser, a chain of passes
+  for each word of four slots, and Wicked's temporal blend
+  (`rtshadow_denoise_temporalCS.hlsl`) is removed. Departure from Wicked
+  Engine, which denoises its first four lights and blends the rest.
+  `Settings::ray_traced_shadow_quality` keeps D-29's role, with High three
+  filter passes and Low two, both over every slot. Why: the blend's 3×3
+  clamp and fast response kept a soft light's penumbra grainy and biased,
+  and the slot a light lands in follows the atlas's ranking, not the
+  light's size, so soft lights (0.22–0.85 m in a consumer's scene) took
+  it. Measured in `a_soft_light_s_shadow_does_not_depend_on_its_slot`
+  (a 0.5 m point light, 1840 penumbra texels): before, the light in slot 4
+  differed from the same light in slot 1 by up to 175 of 255 steps, with
+  mean error against the analytic share 0.109 against 0.064 and grain
+  0.079 against 0.002; after, the two slots agree exactly. Cost, natively
+  on Metal on an Apple M5 at 1920×1080 on the streaming example's routes,
+  median ms of the stage's pass groups (rays, tile classification, filter,
+  temporal blend, upsample; total):
+
+  | Route, quality | Before | After |
+  | --- | --- | --- |
+  | walk (one word), High | 0.95, 0.47, 1.39, 0.73, 0.36; 3.90 | 0.99, 0.49, 1.41, –, 0.39; 3.27 |
+  | walk (one word), Low | 1.12, 0.40, 0.55, 0.76, 0.45; 3.29 | 0.98, 0.51, 0.94, –, 0.39; 2.82 |
+  | torches-1024 (four words), High | 1.21, 0.47, 1.39, 0.78, 0.38; 4.22 | 1.11, 0.89, 6.08, –, 0.42; 8.49 |
+  | torches-1024 (four words), Low | 1.25, 0.37, 0.54, 0.80, 0.38; 3.33 | 1.14, 1.32, 4.06, –, 0.42; 6.94 |
+
+  A scene whose lights fit one word saves the blend; each further word
+  costs about 1.7 ms at High and 1.4 ms at Low. Each word that holds a
+  light keeps its own history and moments, 96 bytes a tracing texel (about
+  50 MB at 1920x1080, 200 MB at 3840x2160), from the frame it first holds
+  one until the view is resized; the scratch half a word's passes use
+  within their own chain is shared. Not taken: keeping the blend
+  as Low's path for slots past the first word (a second path for the same
+  shadows, with the defect the change removes); a denoiser chain for
+  slots 4 to 15 at a fixed reduced quality (the slot would still decide
+  how a light looks).

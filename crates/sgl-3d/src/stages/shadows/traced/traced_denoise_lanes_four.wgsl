@@ -1,6 +1,7 @@
 // The ray-traced shadow denoiser's lanes (denoise.rs `Shape`): the slots
-// one invocation of AMD's port filters (ffx_denoiser_shadows_*.wgsl), a
-// lane each of its values. Four here: slots 0 to 3, a texel's channels.
+// of a word one invocation of AMD's port filters
+// (ffx_denoiser_shadows_*.wgsl), a lane each of its values. Four here: the
+// word's four slots, a texel's channels.
 // traced_denoise_lanes_one.wgsl holds the other count; a program takes
 // one of them.
 alias FfxDnsrFloat=vec4<f32>;
@@ -15,7 +16,7 @@ fn ffx_dnsr_all(lanes:FfxDnsrBool)->bool {
 fn ffx_dnsr_or(lanes:FfxDnsrUint)->u32 {
  return lanes.x|lanes.y|lanes.z|lanes.w;
 }
-// The lanes from a texel's channels, slot s in channel s.
+// The lanes from a texel's channels, the word's slot s in channel s.
 fn ffx_dnsr_uint(texel:vec4<u32>)->FfxDnsrUint {
  return texel;
 }

@@ -1111,7 +1111,6 @@ fn hardware_rays() -> Stages {
         reaches: &[
             "ray-traced shadow denoiser",
             "ray-traced shadow rays",
-            "ray-traced shadow temporal",
             "ray-traced shadow upsample",
         ],
     }

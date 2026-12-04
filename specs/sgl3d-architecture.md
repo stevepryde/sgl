@@ -1075,7 +1075,7 @@ Each has one definition, which every producer and consumer uses.
 | Sizes | Render size up to antialiasing, scene size after it, output size at presentation. Defined once by the renderer. |
 | Scene colour | The composed frame is RGBA16F radiance, unbounded where it is written, so a texel holds +infinity where radiance passed binary16's range on a backend that rounds overflow to infinity. Every pass that reads it after composition, and the transmission copy before the blended draws, reads it at most 65504 in each channel, a finite frame unchanged: TAA and FSR clamp their input in their ports (sgl-post-fx DFX-46, FSR2's `PrepareRgb`), and motion blur, post and the copy read it through `shading::scene_color`, the bound's one owner; a filter or blur whose result is not finite, which an infinite or NaN texel makes it, is taken again from bounded texels (`stages::post::inputs`, motion blur's gather). Composition reads its inputs through the same owner: reflection source completion reads the lit colour and the ambient light within it at most 65504, so an over-range lit, emissive or ambient value composes as that bound, never as NaN through an occlusion share, infinity less infinity or a fog transmittance of 0. The exposure meter counts an infinite luminance in its top bin. Two readers deliberately take it unbounded: heat distortion, whose weight guard keeps infinity from becoming NaN and whose result the readers after it bound, and the frame probe, which classifies non-finite values. The contract bounds infinity only: a NaN texel is a defect of the pass that wrote it, which no single value would correct. |
 | History | A stage owns its history, and every condition under which a stage or the renderer discards history, weakens it, withholds jitter or disregards a motion vector is an entry of [SGL3D temporal history](sgl3d-history.md): a rejection that is not listed there is a defect. The receiver pass keeps none: the surface is rebuilt in every frame it runs; nor does the transmission copy, made again in every frame that needs it, or the volume layers, drawn again in every frame that needs them from that frame's geometry. A view issues one reset: for `FrameInput::camera_cut`, for a `View::resize` that changed its targets, and for a frame that does not follow its own last finished frame, which is its first, one of another `Scene`, or one after a finished frame of the scene that did not render it. Content edits, lighting changes and material animation restart no history: each history rejects what changed by reprojection and clamping, as its upstream does (FSR takes a blended surface's changing shading from the reactive and composition masks blended surfaces write, and an opaque or masked surface's moving normal layers from the transparency and composition mask the transparent stage marks over it, and TAA takes them from the same masks and the reach of moving surfaces; an instance's change no motion vector describes, both from the footprints the transparent stage marks where it stood and stands (the register's M-23); elsewhere at rest TAA relaxes its rejection (the Frame's antialiasing item), so a change of lighting alone converges there over tens of frames); the scene's change tracking rebuilds bindings and instance motion and reports static edits to caches of static content ([Scene content](#scene-content)), nothing more. Camera history is the view's (S3D-4): the last submitted camera's unjittered view and projection, from which the `ViewData`'s previous matrices come, the jitter that frame applied, and its visibility mask, against which antialiasing finds groups that appeared or departed; a stage reprojects through them, with the jitter where it reprojects what was rasterized jittered, and keeps no camera of its own. The frame's history carries the scene's render origin, its summed moves as a value ([Scene content](#scene-content)). Each holder of state retained in the render frame records the origin that state is expressed in and, where the frame's differs, translates the state by the difference and records the frame's origin with it: the view its camera history, committed at `finish_frame` as that history is, as Filament keeps its antialiasing history in the user's world across its origin snaps; a stage what it retains (a shadow face's light and the poses of the moving casters it drew), committed as that state is. Repeating the step is idempotent, so an abandoned frame, which commits nothing, translates nothing twice: the next frame compares the same origins. What a stage keeps in screen space (colour, depth, motion, confidence, the fog's volume) needs nothing, and nothing restarts; a reset records the frame's origin with the new history. The dynamic GI stage's probe state is world-space history about each probe's centre and takes no view reset: the stage keys it on the scene identity and the lattice the volume it sees in prepare lies on, restarting when either differs (a scroll keeps the probes that stay, clearing those that enter) and after frames in which it did not run; the placement a frame scrolled to is committed with it. The ray-traced shadow stage's history (its temporal mask pair, and the denoiser's moments and filter history for the slots it denoises) is screen space, reset by the view's one reset, after a frame in which the stage did not run and when `Settings::ray_traced_shadow_quality` changes; a slot whose light changed restarts alone, through the slot table's restart bit, and a move of the render origin touches none of it. The cull stage's history is the camera's depth pyramid, its own last executed build, so it holds the last submitted frame's; the next frame's early phase reads it through the camera history's previous matrices and jitter and the object records' previous poses, and a reset frame, or one whose last submitted frame built none, reads none and culls by frustum alone; a mismatch costs time, not a surface, since the late phase tests again ([GPU draw lists](#designs-that-span-stages)). A material's shader parameter block and an instance's shader data of the last submitted frame are scene history, committed at `finish_frame` and uploaded before the next frame; the last submitted frame's time is view history, beside its camera (`HistoryFrame::previous_elapsed_seconds`), this frame's after a reset. **What a frame commits.** `render` commits nothing: the scene records what the frame draws, and each view and stage what the frame would leave. `finish_frame` commits those records, and nothing the game edited since. A frame rendered and not finished, whether or not its commands were submitted, commits nothing. When it is rendered again as the same frame (the same views, with the same stages in effect), each view's next frame continues every history from its last finished frame: nothing restarts, with two exceptions the register lists. FSR restarts (U-2), because AMD's context advances when a dispatch is recorded and cannot be taken back; and the fog does not reproject for one frame while its slice filter runs (V-5), because a submitted frame's filter overwrote the volume a retry would reproject. An unfinished render that differs in kind from the next is covered more narrowly: a reset holds until a frame is finished, so after an unfinished reset (a cut among them) the next frame resets too, whatever its `camera_cut` says (F-1); and a stage that did not run in the unfinished render restarts on the next frame where that render released its targets, as a finished frame without it would (F-4: the DiligentFX context, Crystal's histories, Velvet and world-space rays release theirs; ambient occlusion, the ray-traced shadows and FSR keep theirs and continue), and TAA and Crystal restart where that render rebuilt their context because its TAA flag differed from the context's (F-5). Otherwise an unfinished frame costs time: its shadow faces, acceleration-structure builds and fresh probes are made again. State a stage advances in place on the GPU (the exposure's adapted value, the dynamic GI probes) may be one submitted step ahead after it, which no frame reads as a discontinuity. Whatever a stage keeps on the CPU to describe its GPU history (its frame count, the half of each pair it wrote, slot assignments, seeds) it keeps as the last finished frame left it (`view::history::Kept`), never as the last render did; a stage whose pairs are indexed by the history's frame count or its kept run reads and writes the same halves when a frame is rendered again. |
-| Settings | The renderer resolves requested settings into one effective configuration per frame. Stages read only that, and report why a choice could not run. `Settings::dynamic_gi` (`DynamicGiQuality`: `Off`, `Low`, `High`; `High` by default) is the dynamic GI volume's quality tier: the most rays a probe traces a frame, Wicked's 256 at High; the volume's placement is content, and everything else about it is SGL3D's (S3D-6); it resolves to `Off` on a device of the Basic binding tier, reported by `Renderer::dynamic_gi_in_effect` ([Binding tiers](#designs-that-span-stages)). `Settings::hardware_ray_tracing` (`bool`, `false`: off by default and in every preset, the game opts in, the owner's decision, [D-28](decisions.md)) traces every scene ray through the device's acceleration structures where it has ray queries, else through the portable BVHs; `Settings::ray_traced_shadows` (`bool`, `false`: off by default and in every preset, as hardware ray tracing is, [D-28](decisions.md)) gives the camera's opaque surfaces ray-traced shadows while hardware ray tracing is in effect, reported by `Renderer::ray_traced_shadows_in_effect`, the maps shadowing them without it ([D-30](decisions.md)), and `Settings::ray_traced_shadow_quality` (`RayTracedShadowQuality`: `Preset`, `Low`, `High`; `Preset` by default, Low on `RenderPreset::Low` and High on `RenderPreset::High`, the two tiers) is how much of them the denoiser filters while they run, and nothing else, the owner's decision ([D-29](decisions.md)): High the directional light's and those of the local lights in slots 1 to 3, Low the directional light's alone in fewer passes; `Settings::world_space_reflections` (`WorldSpaceReflections`: `Off`, `Moving`, `All`; `Off`, and no preset turns it on) is what world-space rays fill the screen-space method's misses with, `All` meant for the hardware path and allowed on the portable one ([Reflections](#designs-that-span-stages)). `Renderer::ray_tracing_in_effect` and `ray_tracing_error` report the hardware path as `antialiasing_in_effect` and `fsr_error` report FSR ([Hardware ray tracing](#designs-that-span-stages), [Ray-traced shadows](#designs-that-span-stages)). `Settings::occlusion_culling` (a `bool`, off by default, as Bevy's `OcclusionCulling` is opt-in, until a net saving measured on the consumer's routes records otherwise) runs the two-phase occlusion test in the opaque stage's two-pass form with its pyramids, a cost that pays only where a frame submits much hidden geometry, which the game knows: on Apple's tile-based GPUs, which discard hidden fragments before shading them, #24's oracle found a saving in a large open view and none on a walk or in a cave, and the real culling cost 0.2–0.5 ms a frame natively on Metal on all three while saving 0.9–1.4 ms in Chrome over a large window seen from the ground; off, the GPU-built views draw everything their frustums hold. Which views build their lists on the GPU is SGL3D's ([GPU draw lists](#designs-that-span-stages)). `Settings::volume_paths` (a `bool`, on by default and in every preset) allows the volume layers: three copies of the opaque depth and three depth passes over the meshes of the blended materials whose shader reads its volume path, in frames whose blended list holds one, and three depth targets of the render size, held from the first such frame until the setting is off; off, or on a device of the Basic binding tier, reported by `Renderer::volume_paths_in_effect`, no layer is drawn or allocated and `scene_volume_path` reports `VOLUME_NONE`, so those shaders take their own fallback ([Programmable surfaces](#designs-that-span-stages), [D-41](decisions.md)). |
+| Settings | The renderer resolves requested settings into one effective configuration per frame. Stages read only that, and report why a choice could not run. `Settings::dynamic_gi` (`DynamicGiQuality`: `Off`, `Low`, `High`; `High` by default) is the dynamic GI volume's quality tier: the most rays a probe traces a frame, Wicked's 256 at High; the volume's placement is content, and everything else about it is SGL3D's (S3D-6); it resolves to `Off` on a device of the Basic binding tier, reported by `Renderer::dynamic_gi_in_effect` ([Binding tiers](#designs-that-span-stages)). `Settings::hardware_ray_tracing` (`bool`, `false`: off by default and in every preset, the game opts in, the owner's decision, [D-28](decisions.md)) traces every scene ray through the device's acceleration structures where it has ray queries, else through the portable BVHs; `Settings::ray_traced_shadows` (`bool`, `false`: off by default and in every preset, as hardware ray tracing is, [D-28](decisions.md)) gives the camera's opaque surfaces ray-traced shadows while hardware ray tracing is in effect, reported by `Renderer::ray_traced_shadows_in_effect`, the maps shadowing them without it ([D-30](decisions.md)), and `Settings::ray_traced_shadow_quality` (`RayTracedShadowQuality`: `Preset`, `Low`, `High`; `Preset` by default, Low on `RenderPreset::Low` and High on `RenderPreset::High`, the two tiers) is how far the denoiser filters them while they run, and nothing else, the owner's decision ([D-29](decisions.md)): every slot's light in three passes at High and two at Low ([D-101](decisions.md)); `Settings::world_space_reflections` (`WorldSpaceReflections`: `Off`, `Moving`, `All`; `Off`, and no preset turns it on) is what world-space rays fill the screen-space method's misses with, `All` meant for the hardware path and allowed on the portable one ([Reflections](#designs-that-span-stages)). `Renderer::ray_tracing_in_effect` and `ray_tracing_error` report the hardware path as `antialiasing_in_effect` and `fsr_error` report FSR ([Hardware ray tracing](#designs-that-span-stages), [Ray-traced shadows](#designs-that-span-stages)). `Settings::occlusion_culling` (a `bool`, off by default, as Bevy's `OcclusionCulling` is opt-in, until a net saving measured on the consumer's routes records otherwise) runs the two-phase occlusion test in the opaque stage's two-pass form with its pyramids, a cost that pays only where a frame submits much hidden geometry, which the game knows: on Apple's tile-based GPUs, which discard hidden fragments before shading them, #24's oracle found a saving in a large open view and none on a walk or in a cave, and the real culling cost 0.2–0.5 ms a frame natively on Metal on all three while saving 0.9–1.4 ms in Chrome over a large window seen from the ground; off, the GPU-built views draw everything their frustums hold. Which views build their lists on the GPU is SGL3D's ([GPU draw lists](#designs-that-span-stages)). `Settings::volume_paths` (a `bool`, on by default and in every preset) allows the volume layers: three copies of the opaque depth and three depth passes over the meshes of the blended materials whose shader reads its volume path, in frames whose blended list holds one, and three depth targets of the render size, held from the first such frame until the setting is off; off, or on a device of the Basic binding tier, reported by `Renderer::volume_paths_in_effect`, no layer is drawn or allocated and `scene_volume_path` reports `VOLUME_NONE`, so those shaders take their own fallback ([Programmable surfaces](#designs-that-span-stages), [D-41](decisions.md)). |
 | Timing | Every pass belongs to its stage's timing group. The transparent stage's volume layers are its `volume layers` group. |
 | Diagnostics | Behind the `diagnostics` feature. Switches are `Settings::diagnostics`, resolved into the effective configuration, never environment variables; observations return to the game, and the library writes no files. Every layer writes to the GPU, creates buffers (with contents or without; creating or growing a geometry slab or the ray source counts as a creation, and its copy as a growth), prepares and places models and builds instance BVHs through `counters`, a leaf module that counts them on the calling thread with the feature (`diagnostics::counters`) and passes straight through without it; `Scene::diagnostic_resources` and `View::diagnostic_draws` report the buffers content holds (the candidates, chains and sets among them) and each view's draws as encoded; the hardware path's BLAS builds, compactions and TLAS builds count through `counters` too, and `diagnostic_resources` reports the BLASes it holds and their triangles: wgpu 30 reports no acceleration structure's size. `geometry_stats_for_model` reads back each candidate's visible sections under this feature. The `culling` layer makes both builders submit every level-selected draw, the GPU's cull accepting every candidate and section. `View::diagnostic_view_times` reports the CPU time each camera and cascade list took to build and to record. `Diagnostics::dynamic_gi` observes the dynamic GI stage: an observed frame traces through the trace's portable program with its BVH walks counted (`ray_observation_enabled`), a pass sums them, and `Renderer::take_dynamic_gi_reports` returns each observed frame's probes, rays, visits, budget stride and what kept the volume awake, numbered by the frames the renderer finished before it, read back without blocking; at most 8 readbacks wait, and the next report counts the observed frames skipped past them. Off, the stage runs its plain trace program and counts nothing. |
 | Shader contract | `shading/shader_contract.wgsl` declares what a game's module (`Scene::add_shader`) takes and returns: `MaterialVertex` (position, normal, tangent, UV, colour, the mesh's per-vertex `shader_data`, and `custom`, which the vertex function passes the surface function interpolated; `varying`, WGSL reserves), `VertexContext` (the pose, the instance's data, the time, the phase within the hour material animation repeats over, and whether the evaluation is the last submitted frame's), `MaterialSurface` (base colour with coverage in its alpha, emission, metallic, perceptual roughness, the mapped world normal, occlusion, specular, clearcoat and its roughness, transmission, thickness, attenuation, IOR and dispersion) and `SurfaceContext` (position, geometry normal, view (`pbr_view`), UV, colour, `custom`, the instance's data, the pose and its axis scales, time, phase, front, pixel and view depth). The module defines `struct ShaderParams`, a uniform block of at most `SHADER_PARAMS_MAX_BYTES` (4096), `fn material_vertex(v: MaterialVertex, ctx: VertexContext, params: ShaderParams) -> MaterialVertex` and `fn material_surface(s: MaterialSurface, ctx: SurfaceContext, params: ShaderParams) -> MaterialSurface`, and from `material_surface` may call the scene depth functions (`scene_depth_available`, `scene_depth`, `scene_depth_behind`, and `scene_volume_path`, which returns a `VolumePath`: its `length` and its `bound`, one of the `VOLUME_*` constants the contract declares), and `SCENE_DEPTH_FAR`, what they return at the sky, and `projected_view_depth` from `shading/view_depth.wgsl`, which the HDR effect contract shares; nothing else SGL3D declares is its contract. A program composes exactly one shader provider, `shader_default.wgsl` (functions that return their argument) with `shader_inputs_none.wgsl` (a zero parameter block and zero instance data, no binding), or the game's module, last, after `shader_inputs_bound.wgsl` (group 2's two parameter blocks and group 1's instance shader data), and exactly one scene depth provider, `shader_scene_depth.wgsl` for a game's shader's blended draws on the Extended tier and `shader_scene_depth_none.wgsl` for every other. `shading::programs` composes the geometry program of each `GeometryForm` (plain; the opaque stage's camera lighting's with what it binds at group 3, the shadow mask's provider, screen-space indirect light's or both; a game's shader's blended draws', with scene depth) and the caster program, for `view::pipelines` and `add_shader`'s validation alike. `add_shader` (`shading::shader::validate`) records whether `material_surface` reaches `scene_volume_path`, itself or through a function it calls (the shader reads its volume path, which draws its materials' meshes into the volume layers), and refuses a module with the typed `ShaderError` and adds nothing: a directive; a name SGL3D's programs on either binding tier declare, or a WGSL predeclared type, enumerant or built-in function, which a module-scope declaration would replace in SGL3D's calls (naga resolves the module's own names first); a parse or type error against the contract alone; a module-scope variable, binding, override or entry point; a missing or mis-signed function or `ShaderParams`; `discard`; a scene depth function reached from `material_vertex` (scene depth is the surface function's, and its binding the blended draws' fragment stage's alone); a derivative, or a call of a function that takes one, within control flow or after a `return` within it (`shading::shader::derivatives`: WGSL allows derivatives only in uniform control flow and browsers refuse a program that may take one elsewhere, where naga accepts it, so a conservative form of the rule that needs no uniformity analysis); a loop that is not counted, or a function one call of which makes more than `SHADER_LOOP_BUDGET` (256) iterations (AR-12); parameters over the limit; or any program of the device's tier that naga, with the validation flags wgpu creates modules with and only the capabilities SGL3D's programs need, rejects, so a pipeline later created from an accepted module cannot fail WGSL validation (the programs with the occlusion and specular maps' fallback provider: their sampling provider differs only in function bodies that name SGL3D's own declarations, all reserved, and the layout tests validate it with a game's module). `Scene::shader_parameters_layout` returns naga's layout of `ShaderParams` for the game's Rust mirror ([Programmable surfaces](#designs-that-span-stages)). |
@@ -1204,7 +1204,7 @@ last, after everything it may use, and refuses a directive in it.
   denoiser (FidelityFX-Denoiser d7dfecb, `ffx-shadows-dnsr/`
   `ffx_denoiser_shadows_tileclassification.h`, `_filter.h` and `_util.h`,
   MIT, the licence `sgl-post-fx` already carries for its reflection
-  denoiser, registered for `sgl-3d` too); `rtshadow_denoise_temporalCS.hlsl`;
+  denoiser, registered for `sgl-3d` too);
   `rtshadow_upsampleCS.hlsl`; `Postprocess_RTShadow` in `wiRenderer.cpp`
   15498–15880 with its resources at 15440–15497; and `lightingHF.hlsli`
   58–85, where the mask multiplies the light under `SHADOW_MASK_ENABLED`
@@ -1220,7 +1220,7 @@ last, after everything it may use, and refuses a directive in it.
   measured against the fused form on the consumer's route (RD-6). It
   reads the G-buffer's depth and normals and the surface motion, keeps its
   own previous depth at its half resolution for the denoiser's
-  reprojection and the temporal blend's (as the world-space reflection
+  reprojection (as the world-space reflection
   denoiser keeps its own; the two are histories of one depth at two
   resolutions, which the renderer may unify later), and writes the
   **shadow mask**, a full-resolution
@@ -1240,9 +1240,9 @@ last, after everything it may use, and refuses a directive in it.
   own ranking, a value the renderer passes from the atlas's plan, so a
   light with a slot is one the atlas places too, and a light keeps its slot
   while it is seen, as it keeps its atlas slots, so the slot's history is
-  one light's (the denoised slots 1 to 3 are therefore the longest-seen
-  lights, not always the highest-ranked: a stable history is worth more
-  than rank); a freed slot goes to the highest-ranked light without one
+  one light's (the slots therefore hold the longest-seen lights, not
+  always the highest-ranked: a stable history is worth more than rank); a
+  freed slot goes to the highest-ranked light without one
   and restarts. Wicked's slot is the light's index among the first sixteen
   of its sorted entity array (76–84); SGL3D's lights have no such order.
   The trace runs at half resolution (Wicked's `DOWNSAMPLE` 2) and casts,
@@ -1300,8 +1300,7 @@ last, after everything it may use, and refuses a directive in it.
   serve: depth is one per pixel, and the pixel still takes the directional
   light's and the live lights' slots. Should captures show the fill
   carried visibly, the alternative is to exclude a receiver per slot, its
-  flag carried to the upsample and the temporal blend (the half-resolution
-  normal's free `w`) and a lane's `IsShadowReciever` in the denoiser's
+  flag carried to the upsample and a lane's `IsShadowReciever` in the denoiser's
   port. The end of the ray is drawn on the light (Wicked
   104–106, 124–127, 153–159, 186–188): a point on the disc of the light's
   radius (`LightShape::Point` and `Spot` gain `radius`, metres; Wicked's
@@ -1336,62 +1335,74 @@ last, after everything it may use, and refuses a directive in it.
   Bevy's is occluded. An occluder within the `TMin` of the light is so
   passed, as one within it of the receiver is. The visibilities pack
   into Wicked's 8-bit mask, four slots a word (298–301), with the
-  8×4-group hit bitmask the tile classification reads (309–319). Slots 0
-  to 3 are denoised by AMD's shadow denoiser as Wicked runs it: tile
-  classification against the previous frame's moments and the reprojected
-  history, then three filter passes at step sizes 1, 2 and 4, the last
-  recovering contrast (`rtshadow_denoise_filterCS.hlsl` 79–82), at
-  `Settings::ray_traced_shadow_quality` High; at Low the denoiser filters
-  slot 0 alone in two passes (steps 1 and 2), and slots 1 to 3 take the
-  temporal blend with the others; at High, a frame whose slots 1 to 3 hold
-  no light filters slot 0 alone in the three. That is the denoiser's
-  shape (`traced::denoise::Shape`). One port serves every shape: its
+  8×4-group hit bitmask the tile classification reads (309–319), which
+  the trace gathers for every slot, a layer a word. Every word of four
+  slots that holds a light is denoised by AMD's shadow denoiser as Wicked
+  runs it for its first four lights, a chain of passes a word: tile
+  classification against the word's previous moments and reprojected
+  history, then filter passes at step sizes 1, 2 and 4, the last
+  recovering contrast (`rtshadow_denoise_filterCS.hlsl` 79–82), three at
+  `Settings::ray_traced_shadow_quality` High and two (steps 1 and 2) at
+  Low. A chain runs four lanes, a slot each, or one where only the word's
+  first slot holds a light (slot 0 under the directional light alone);
+  a word that holds no light runs none. That is a word's shape
+  (`traced::denoise::Shape`). One port serves every shape: its
   lanes, four or one, are the program's (a prelude module that names the
   port's lane types), and its steps, its last pass and whether a pass
   writes a cleared tile are pipeline constants (upstream's second pass of
   three alone does not, its target holding the classification's value, so
-  that two passes end in one that writes it). Every shape shares the
-  denoiser's targets, a lane its own channel or layer, so slot 0's history
-  continues from a frame of one shape to the next of another, and a slot
-  that joins the four-lane shape is a newcomer whose restart bit is set;
-  a change of quality restarts the stage's history. Decision (#204,
-  RD-2/RD-6), measured natively on Metal on an Apple M5 at 1920×1080 on
-  the props, streaming walk and streaming fly routes, median: the denoiser
-  took 1.92–2.10 ms with four lanes in three passes (High), 0.89–1.06 ms
-  with slot 0 alone in two (Low), and 1.94 against 1.17 ms with slot 0
-  alone in three where only the directional light held a denoised slot, whose
-  output differed from the four lanes' by at most 1/255 at about 0.03% of
-  the pixels, from the order of the filter weight's products. The owner
-  judged Low's soft local shadows nearly as good and kept both as a
-  setting, High by default; four lanes in two passes, and 4-byte normals
-  with a pass's apron sized to its step, were measured and not taken
-  (#219). Slots 4 to
-  15 take Wicked's temporal blend (`_temporalCS.hlsl` 101–124: a 3×3
-  variance clamp, a response from 0.88 to 1 by the change, refreshed by
-  velocity). Both the denoiser and the blend take a pixel's history only
-  where the stored depth there is its own surface's: the linear depth its
-  surface is expected to have had from the last frame's camera, its depth
-  now plus the G-buffer's depth motion (NRD's `viewZprev = viewZ +
+  that two passes end in one that writes it); the word is a uniform of
+  the chain's bind groups, not a constant, so one set of programs serves
+  every word. Every shape of a word shares the word's targets, a lane its
+  own channel or layer, so a word's first slot's history continues from
+  a frame of one shape to the next of another, and a slot that joins the
+  four-lane shape is a newcomer whose restart bit is set; a change of
+  quality keeps the history, both qualities running the same chain to
+  different lengths. A word's targets (its metadata, scratch, history and
+  moments pairs and the uniform naming it) are made in the first frame it
+  holds a light and kept until a resize; the tile masks, the
+  half-resolution depth and normals and the denoised visibility, a word
+  of four slots a texel per word, which each chain's last pass writes and
+  the upsample reads, are the stage's. Decision (#204, RD-2/RD-6), measured natively on Metal on an Apple M5 at
+  1920×1080 on the props, streaming walk and streaming fly routes, median:
+  slot 0 alone in three passes, where only the directional light held a
+  slot of the first word, gave four lanes' output within 1/255 at about
+  0.03% of the pixels, from the order of the filter weight's products, for
+  1.17 against 1.94 ms; four lanes in two passes, and 4-byte normals with
+  a pass's apron sized to its step, were measured and not taken (#219).
+  Wicked's temporal blend (`rtshadow_denoise_temporalCS.hlsl` 101–124: a
+  3×3 variance clamp, a response from 0.88 to 1 by the change), which
+  Wicked gives its lights after the first four and SGL3D gave slots 4 to
+  15 (and 1 to 3 at Low), is not taken ([D-101](decisions.md)): a soft
+  local light's penumbra in a slot it filled was grainy and wrong where
+  the denoised slots' was smooth and right, mean error against the
+  analytic share 0.109 against 0.064 and grain 0.079 against 0.002 in
+  `a_soft_light_s_shadow_does_not_depend_on_its_slot`; denoised, the two
+  slots agree exactly. Each word the denoiser filters costs about 1.7 ms at
+  High and 1.4 ms at Low on the streaming routes, where the blend cost
+  0.7–0.8 ms for every slot after the first word together: a scene whose
+  lights fit one word saves the blend, and one that fills all four words
+  takes 8.5 against 4.2 ms at High. The denoiser
+  takes a pixel's history only where the stored depth there is its own
+  surface's: the linear depth its surface is expected to have had from
+  the last frame's camera, its depth now plus the G-buffer's depth motion
+  (NRD's `viewZprev = viewZ +
   motion.z`, as ambient occlusion and the reflections take it; the
   camera's reprojection of its point under an orthographic projection,
   whose depth motion is 0; none where the depth motion is invalid), within
   AMD's tolerance (`IsDisoccluded`: 1% of it, rising to 10% as the
   surface turns edge on). Upstream's denoiser reprojects the point through
   the camera alone, which rejects the moments of a surface the camera
-  follows, and Wicked's blend compares this frame's depth with the
-  history's against a metre, which rejects still scenery while the camera
-  travels more than a metre a frame along its view and lets surfaces under
-  a metre apart share history. The upsample weights the four half-resolution texels by
+  follows. The upsample weights the four half-resolution texels by
   linear depth against the full-resolution pixel's (`_upsampleCS.hlsl`
   35–55) into the mask's layers. The upsample weighs only the texels that
   hold a receiver (a depth short of the sky's), and a pixel with none
-  about it takes 1, the trace's rule for a pixel it casts no ray from;
-  the temporal blend's box likewise takes the receivers about a texel
-  alone, so a sky or unlit texel's zeros never shadow a thin lit feature
-  beside them (#771). Each half-resolution texel stands for one pixel of
+  about it takes 1, the trace's rule for a pixel it casts no ray from, so
+  a sky or unlit texel's zeros never shadow a thin lit feature beside
+  them (#771). Each half-resolution texel stands for one pixel of
   its 2×2 block, chosen once in the trace and recorded in the fourth
-  component of its half-resolution normals, which the trace, the temporal
-  blend and the denoiser read through one function (`traced_texel_pixel`):
+  component of its half-resolution normals, which the trace and the
+  denoiser read through one function (`traced_texel_pixel`):
   the even pixel 2q, but where 2q holds no receiver, the block's pixel
   that does, and where another pixel of the block holds a receiver nearer
   than every even pixel adjacent to it by more than the upsample's
@@ -1411,16 +1422,16 @@ last, after everything it may use, and refuses a directive in it.
   those that are its surface by the same closeness and by a tent of their
   pixels' distance from it. A slit one pixel wide showing a far surface is
   not taken: it is the same surface as the pixels about it, so the
-  temporal blend's depth test cannot tell that surface reprojected onto
+  denoiser's depth test cannot tell that surface reprojected onto
   its texel from a texel standing a pixel off. It takes its surface's
   shadow from the nearest texels that hold it, which is right where that
   shadow is coherent over the search's reach and not where it varies at
   pixel scale; between features wider than about two pixels, beyond that
-  reach, it keeps their visibility. The temporal blend's depth test
+  reach, it keeps their visibility. The denoiser's depth test
   separates a taken feature from the surface behind only beyond its
-  disocclusion distance (1 m), so a feature 0.4995 to 1 m in front shares
-  the blend's existing blind zone, as one at an even pixel that close
-  does. Changed at the port boundary: the trace reads normals and depth
+  tolerance (1% of the depth, rising to 10% edge on), so a feature nearer
+  the surface than that shares the test's blind zone, as one at an even
+  pixel that close does. Changed at the port boundary: the trace reads normals and depth
   from the G-buffer at the full-resolution pixel each half-resolution one
   stands for, where Wicked's denoiser reads its depth at pixel 2q
   (`texture_depth[did * 2]`) and its trace samples depth between four
@@ -1430,17 +1441,14 @@ last, after everything it may use, and refuses a directive in it.
   the filter takes that linear depth as it is, where AMD's linearises a
   projected depth through the inverse projection at every tap; AMD's
   kernel weights are constants, which its compiler folds; the denoised
-  slots' result is one word a tracing pixel, which the last filter pass
-  writes whole, a slot a byte, and the temporal blend puts the denoised
-  slots' bytes of it in its first word (`TracedParams.denoised`); and the
-  upsample's bilinear fractions are those of the trace's grid, where
-  Wicked's taps and fractions disagree; the temporal blend clamps
-  its history to the 3×3 box, which Wicked computes and leaves unused;
-  the temporal blend and the upsample read each texel once and work on a
-  word's four slots together, skipping the words and layers whose slots
-  hold no light, where Wicked's temporal blend reads the 3×3 neighbourhood
-  again for each slot and its upsample writes the lights of the pixel's
-  tile; a light reaches a pixel as the lit library's `light_reach` decides,
+  result is four words a tracing pixel, which the last filter pass of each
+  word's chain writes, a word whole and a slot a byte; the upsample's
+  bilinear fractions are those of the trace's grid, where Wicked's taps
+  and fractions disagree; the upsample reads each texel once and works on
+  a word's four slots together, skipping the words and layers whose slots
+  hold no light, where Wicked's upsample writes the lights of the pixel's
+  tile; a light's size is scaled by `FrameInput::shadow_softness`, as
+  the maps' penumbrae are; a light reaches a pixel as the lit library's `light_reach` decides,
   a directional light where the base or the coat normal faces any of its
   disc (`light_faces`, as a point or spot light's sphere), a coatless
   surface's coat normal being its geometry normal where its lighting takes
@@ -1454,14 +1462,13 @@ last, after everything it may use, and refuses a directive in it.
   votes bits of one atomic word, subgroups being a measured
   specialisation later (AR-3), and its quad reads exchange
   through workgroup memory; the trace gathers each 8×4 tile's bits by
-  workgroup atomics into a storage texture, where Wicked ORs them into a
-  buffer, so the trace binds no storage buffer beyond lit group 0's and
-  group 1's eight; one invocation of each denoiser pass covers the
-  slots it denoises, a slot a lane, sharing the depth, normals, velocity,
+  workgroup atomics into a storage texture of four layers, a layer a word,
+  where Wicked ORs them into a buffer, so the trace binds no storage
+  buffer beyond lit group 0's and group 1's eight; one invocation of each
+  pass of a word's chain covers the word's slots, a slot a lane, sharing the depth, normals, velocity,
   disocclusion and the filters' depth and normal weights, which Wicked's
   dispatch for each light computes again, a lane whose tile upstream
-  would skip taking the skip's values, and the denoiser does not run while
-  none of the slots it denoises holds a light; the first filter pass's
+  would skip taking the skip's values; the first filter pass's
   result, which the next frame's tile classification reads, is a pair
   alternating with the moments where Wicked keeps one texture, so a frame
   rendered again reads its last finished frame's (S-25); the denoiser's

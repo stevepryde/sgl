@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` adds `FrameInput::shadow_softness` (1 by default): it scales shadow penumbrae, from the maps and from rays, by the directional light's disc and a point or spot light's `radius`, without changing their specular light; 0 gives hard edges, above 1 wider ones ([settings](crates/sgl-3d/docs/settings.md)). No game-code changes are needed.
+- `sgl-3d` ray-traced shadows denoise every casting light's shadow, where only the directional light's and three local lights' were denoised and the rest blended with earlier frames; `Settings::ray_traced_shadow_quality` Low and High now differ only in filter passes (two or three), and a quality change keeps the shadows' history. Soft local shadows lose their grain; scenes with more than four traced lights cost more GPU time ([settings](crates/sgl-3d/docs/settings.md)). No game-code changes are needed.
 - `sgl-physics` lets a body walk on a `TriangleSet` ([guide](crates/sgl-physics/README.md#surfaces)): the set finds each triangle's neighbours when built, and `move_and_slide`, `slide`, `snap_to_ground` and `move_and_collide` take a contact on a seam or a valley as the triangle's face, so a body no longer catches on the seams between a mesh's triangles; a ridge (a ledge's top, a step's nose) is met as a box's edge is. Casts, rays and `HeightField` are unchanged. No game-code changes are needed.
 
 ## 0.14.0 — 2026-11-27
