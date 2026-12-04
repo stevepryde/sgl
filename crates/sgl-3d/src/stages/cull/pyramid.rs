@@ -270,6 +270,21 @@ impl Builder {
         depth: &wgpu::TextureView,
         timing: Option<&crate::timing::GpuTiming>,
     ) {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("depth pyramid"),
+            timestamp_writes: timing.and_then(|timing| timing.compute_pass("depth pyramid")),
+        });
+        self.record(device, &mut pass, pyramid, depth);
+    }
+
+    /// `encode`'s passes, recorded in `pass`.
+    fn record(
+        &self,
+        device: &wgpu::Device,
+        pass: &mut wgpu::ComputePass<'_>,
+        pyramid: &mut Pyramid,
+        depth: &wgpu::TextureView,
+    ) {
         if pyramid
             .groups
             .as_ref()
@@ -282,10 +297,6 @@ impl Builder {
         let levels = pyramid.mips.len() as u32;
         // Bevy's virtual source: each side the next power of two above it.
         let virtual_size = pyramid.size.map(|side| (side + 1).next_power_of_two());
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("depth pyramid"),
-            timestamp_writes: timing.and_then(|timing| timing.compute_pass("depth pyramid")),
-        });
         pass.set_pipeline(&self.pipelines[0]);
         pass.set_bind_group(0, &groups[0], &[]);
         pass.dispatch_workgroups(
@@ -357,3 +368,7 @@ impl Builder {
         })
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "pyramid_tests.rs"]
+mod tests;

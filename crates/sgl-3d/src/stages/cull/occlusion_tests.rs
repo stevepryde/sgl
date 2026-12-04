@@ -12,8 +12,7 @@ use crate::{Camera, FrameInput, InstanceId, InstanceState, Mobility, Scene, test
 use glam::{Mat4, Vec3};
 use std::collections::BTreeSet;
 
-/// A render size whose pyramid's first level is square (128×128), so every
-/// level's reduction reads within the level above.
+/// A render size whose pyramid's first level is 128×128.
 const SIZE: [u32; 2] = [160, 128];
 /// The section test's: a first level of 256×256.
 const FINE: [u32; 2] = [320, 256];
@@ -476,7 +475,7 @@ fn sections_behind_a_wall_are_culled_and_drawn_again_when_it_moves() {
 }
 
 /// Reads level `level` of the R32Float `texture`.
-fn read_level(
+pub(super) fn read_level(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     texture: &wgpu::Texture,
     level: u32,
@@ -530,26 +529,41 @@ fn read_level(
 // farthest depth texel whose centre lies under it, and no farther than the
 // farthest within one depth texel of it, which a 2×2 gather can reach. A
 // tilted plane fills the view, with boxes before it, so depth varies
-// everywhere and nothing is far (zero).
+// everywhere and nothing is far (zero). Two sizes whose pyramids need both
+// passes and whose virtual sources are larger than the depth: one square
+// (256×256, nine levels), and 16:9 (1024×512, eleven levels), whose second
+// pass reduces past its levels' shorter side.
 #[test]
 fn the_pyramid_holds_the_farthest_depth_each_texel_covers() {
     let Some((device, queue)) = test_support::device() else {
         return;
     };
-    let gpu = (&device, &queue);
-    // A size whose pyramid needs both passes (256×256, nine levels) and
-    // whose virtual source (512×512) is larger than the depth.
-    const SIZE: [u32; 2] = [300, 260];
-    let renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings());
+    for (size, levels) in [([300, 260], [256, 256, 9]), ([1280, 720], [1024, 512, 11])] {
+        if !holds_the_farthest_depth_each_texel_covers((&device, &queue), size, levels) {
+            return;
+        }
+    }
+}
+
+/// Checks the pyramid of a frame at `size` against its depth, after its
+/// first level's size and level count against `levels`; false, checking
+/// nothing, on a device that cannot cull occlusion.
+fn holds_the_farthest_depth_each_texel_covers(
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    size: [u32; 2],
+    levels: [u32; 3],
+) -> bool {
+    let (device, queue) = gpu;
+    let renderer = TestRenderer::for_test(device, queue, size, &settings());
     if !renderer.view.occlusion_culling_in_effect(&settings()) {
-        return;
+        return false;
     }
     let mut frames = Frames {
         renderer,
-        output: crate::view::targets::target(&device, "output", SIZE, gbuffer::COLOR),
-        size: SIZE,
+        output: crate::view::targets::target(device, "output", size, gbuffer::COLOR),
+        size,
     };
-    let mut scene = Scene::new(&device, &queue);
+    let mut scene = Scene::new(device, queue);
     add(
         gpu,
         &mut scene,
@@ -557,7 +571,7 @@ fn the_pyramid_holds_the_farthest_depth_each_texel_covers() {
         Mat4::from_translation(Vec3::new(0., 0., -30.))
             * Mat4::from_rotation_y(0.6)
             * Mat4::from_rotation_x(0.3)
-            * Mat4::from_scale(Vec3::new(200., 200., 1.)),
+            * Mat4::from_scale(Vec3::new(1000., 1000., 1.)),
         Mobility::Static,
     );
     for (x, y, z) in [
@@ -576,14 +590,14 @@ fn the_pyramid_holds_the_farthest_depth_each_texel_covers() {
     }
     let mut input = FrameInput::new(Camera {
         view: Mat4::IDENTITY,
-        projection: crate::perspective(1., SIZE[0] as f32 / SIZE[1] as f32, 0.1),
+        projection: crate::perspective(1., size[0] as f32 / size[1] as f32, 0.1),
         eye: Vec3::ZERO,
     });
     input.camera_cut = true;
     frames.frame(gpu, &mut scene, &input);
     let depth: Vec<f32> = bytemuck::cast_slice(&test_support::read(
-        &device,
-        &queue,
+        device,
+        queue,
         frames.renderer.targets().depth.texture(),
         4,
     ))
@@ -592,13 +606,13 @@ fn the_pyramid_holds_the_farthest_depth_each_texel_covers() {
     let pyramid = frames.renderer.test_pyramid().expect("a pyramid").clone();
     assert_eq!(
         [pyramid.width(), pyramid.height(), pyramid.mip_level_count()],
-        [256, 256, 9]
+        levels
     );
     let farthest = |x: std::ops::Range<i64>, y: std::ops::Range<i64>| -> Option<f32> {
-        let xs = x.start.max(0)..x.end.min(i64::from(SIZE[0]));
-        let ys = y.start.max(0)..y.end.min(i64::from(SIZE[1]));
+        let xs = x.start.max(0)..x.end.min(i64::from(size[0]));
+        let ys = y.start.max(0)..y.end.min(i64::from(size[1]));
         ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
-            .map(|(x, y)| depth[(y * i64::from(SIZE[0]) + x) as usize])
+            .map(|(x, y)| depth[(y * i64::from(size[0]) + x) as usize])
             .reduce(f32::min)
     };
     for level in 0..pyramid.mip_level_count() {
@@ -612,8 +626,8 @@ fn the_pyramid_holds_the_farthest_depth_each_texel_covers() {
                 (y + 1) as f64 / f64::from(height),
             ];
             let span = |axis: usize| {
-                let size = f64::from(SIZE[axis]);
-                (lo[axis] * size, hi[axis] * size)
+                let side = f64::from(size[axis]);
+                (lo[axis] * side, hi[axis] * side)
             };
             let ((x0, x1), (y0, y1)) = (span(0), span(1));
             // Depth texels whose centres lie under the rectangle.
@@ -621,7 +635,7 @@ fn the_pyramid_holds_the_farthest_depth_each_texel_covers() {
             if let Some(inner) = farthest(centred(x0, x1), centred(y0, y1)) {
                 assert!(
                     value <= inner,
-                    "level {level} texel ({x}, {y}) holds {value}, nearer than {inner} it covers"
+                    "{size:?}: level {level} texel ({x}, {y}) holds {value}, nearer than {inner} it covers"
                 );
             }
             let reach =
@@ -629,8 +643,9 @@ fn the_pyramid_holds_the_farthest_depth_each_texel_covers() {
             let outer = farthest(reach(x0, x1), reach(y0, y1)).unwrap();
             assert!(
                 value >= outer,
-                "level {level} texel ({x}, {y}) holds {value}, farther than {outer} within reach"
+                "{size:?}: level {level} texel ({x}, {y}) holds {value}, farther than {outer} within reach"
             );
         }
     }
+    true
 }

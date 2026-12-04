@@ -16,8 +16,10 @@
 // second pass reads mip 6 as a sampled texture of its own and the first
 // writes it as storage, so neither pass binds more than six storage
 // textures, what occlusion culling needs of a device (WebGPU's default is
-// four), and no texture is read-write; the mip count travels in a uniform, not an
-// immediate, so the browser runs it. Loops are bounded by constants
+// four), and no texture is read-write; the second pass clamps its loads of
+// mip 6 to that level, which Bevy loads past where it is narrower than 64
+// texels a side; the mip count travels in a uniform, not an immediate, so
+// the browser runs it. Loops are bounded by constants
 // (AR-12): four quadrants, then a fixed number of levels a pass.
 @group(0) @binding(0) var mip_0:texture_depth_2d;
 @group(0) @binding(1) var mip_1:texture_storage_2d<r32float,write>;
@@ -297,12 +299,19 @@ fn reduce_load_mip_0(tex:vec2<u32>)->f32 {
  return reduce_4(vec4(a,b,c,d));
 }
 
+// The farthest of mip 6's 2x2 texels at tex, each clamped to the level. The
+// second pass reduces 64x64 texels of mip 6, more than a level narrower
+// than that holds, and a load past it reads zero (the farthest depth) on
+// DX12 and robust Vulkan, which every level that reduction reaches would
+// take. The clamped texel lies under every texel of the levels below that
+// covers the one asked for, so their minimum is the depth's.
 fn reduce_load_mip_6(tex:vec2<u32>)->f32 {
+ let last=textureDimensions(mip_6_input)-vec2(1u);
  return reduce_4(vec4(
-  textureLoad(mip_6_input,tex+vec2(0u,0u),0).r,
-  textureLoad(mip_6_input,tex+vec2(0u,1u),0).r,
-  textureLoad(mip_6_input,tex+vec2(1u,0u),0).r,
-  textureLoad(mip_6_input,tex+vec2(1u,1u),0).r,
+  textureLoad(mip_6_input,min(tex+vec2(0u,0u),last),0).r,
+  textureLoad(mip_6_input,min(tex+vec2(0u,1u),last),0).r,
+  textureLoad(mip_6_input,min(tex+vec2(1u,0u),last),0).r,
+  textureLoad(mip_6_input,min(tex+vec2(1u,1u),last),0).r,
  ));
 }
 

@@ -1,0 +1,176 @@
+//! The pyramid's passes as a backend that reads zero out of bounds runs
+//! them, over depths of every shape.
+use super::*;
+use crate::stages::cull::occlusion_tests::read_level;
+use crate::view::compile::Creator;
+
+/// Where a backend reads zero for a `textureLoad` outside its texture (DX12,
+/// Vulkan with robust image access), and counts each such load in group 1.
+/// Metal clamps the coordinates instead (wgpu-hal's
+/// `BoundsCheckPolicy::Restrict`), so on it the real shader cannot show a
+/// load past mip 6; this stands in for the zeroing backends.
+const ROBUST_ZERO_LOAD: &str = "
+@group(1) @binding(0) var<storage,read_write> outside:atomic<u32>;
+fn robust_zero_load(at:vec2<u32>,level:i32)->vec4<f32> {
+ if any(at>=textureDimensions(mip_6_input)) {
+  atomicAdd(&outside,1u);
+  return vec4(0.0);
+ }
+ return textureLoad(mip_6_input,at,level);
+}
+";
+
+/// The pyramid's builder with every load of mip 6 made through
+/// `ROBUST_ZERO_LOAD`, a group for its counter, and the counter.
+fn robust_zero_builder(device: &wgpu::Device) -> (Builder, wgpu::BindGroup, wgpu::Buffer) {
+    let source = crate::shading::compose(&[&PYRAMID]);
+    let load = "textureLoad(mip_6_input,";
+    assert!(source.contains(load), "the second pass loads mip 6");
+    let source = source.replace(load, "robust_zero_load(") + ROBUST_ZERO_LOAD;
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("depth pyramid, zero out of bounds"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipelines = [DOWNSAMPLE_DEPTH_FIRST_ENTRY, DOWNSAMPLE_DEPTH_SECOND_ENTRY].map(|entry| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: None,
+            module: &module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    });
+    let counter = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("loads outside mip 6"),
+        size: 4,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let probe = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("loads outside mip 6"),
+        layout: &pipelines[1].get_bind_group_layout(1),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: counter.as_entire_binding(),
+        }],
+    });
+    let real = Builder::new(&Creator::now(device)).now();
+    let builder = Builder {
+        layouts: pipelines
+            .each_ref()
+            .map(|pipeline| pipeline.get_bind_group_layout(0)),
+        pipelines,
+        ..real
+    };
+    (builder, probe, counter)
+}
+
+/// The 4-byte `buffer`'s word.
+fn read_word(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -> u32 {
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("loads outside mip 6"),
+        size: 4,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, 4);
+    queue.submit([encoder.finish()]);
+    staging.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    bytemuck::pod_read_unaligned(&staging.get_mapped_range(..).unwrap()[..4])
+}
+
+// Plausible defect: the second pass reduces 64×64 texels of mip 6, more
+// than a level narrower than that holds (every pyramid below 2048 texels a
+// side, and every non-square one), and a load past the level reads zero,
+// the farthest depth, on DX12 and robust Vulkan, which then reaches every
+// level whose reduction takes it: the 1×1 level at 16:9, the 4×1 level the
+// cull samples at 8:1, mip 7 itself where mip 6 is one texel tall. The
+// oracle is the depth's: a uniform depth of 0.5 has 0.5 under every texel
+// of every level, so each texel's minimum is exactly 0.5; and a load inside
+// the level reads zero nowhere, so the counter of loads outside it stays at
+// zero whatever the shape. Sizes: 16:9 at two scales, 8:1, odd sides, and
+// tall and wide extremes (mip 6 one texel tall, and two texels wide).
+#[test]
+fn every_level_of_a_uniform_depth_holds_it_where_loads_past_mip_6_read_zero() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let (builder, probe, counter) = robust_zero_builder(&device);
+    for size in [
+        [1280, 720],
+        [2560, 1440],
+        [2048, 256],
+        [1001, 333],
+        [4095, 17],
+        [65, 3001],
+    ] {
+        let depth = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("uniform depth"),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: crate::shading::gbuffer::DEPTH,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let mut pyramid = Builder::pyramid(&device, size);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.clear_buffer(&counter, 0, None);
+        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("uniform depth"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.5),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        }));
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_bind_group(1, &probe, &[]);
+            builder.record(&device, &mut pass, &mut pyramid, &depth);
+        }
+        queue.submit([encoder.finish()]);
+        assert!(
+            pyramid.complete() > FIRST_PASS_LEVELS,
+            "{size:?} runs the second pass"
+        );
+        let texture = pyramid.texture();
+        for level in 0..pyramid.complete() {
+            let (texels, [width, height]) = read_level((&device, &queue), texture, level);
+            let wrong: Vec<_> = texels
+                .iter()
+                .enumerate()
+                .filter(|&(_, &texel)| texel != 0.5)
+                .map(|(at, &texel)| (at as u32 % width, at as u32 / width, texel))
+                .take(4)
+                .collect();
+            assert!(
+                wrong.is_empty(),
+                "{size:?}: level {level} ({width}×{height}) holds {wrong:?}, not 0.5"
+            );
+        }
+        assert_eq!(
+            read_word(&device, &queue, &counter),
+            0,
+            "{size:?}: the second pass loads mip 6 outside the level"
+        );
+    }
+}
