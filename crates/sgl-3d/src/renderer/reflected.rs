@@ -317,7 +317,7 @@ pub(super) fn keep(
         }
         if reflected.idle == 1 {
             reflected.view.resize(device, [1, 1], 1., settings);
-            reflected.view.shadows.release(device);
+            reflected.view.release_shadows(device);
         }
         view.reflected.push(reflected);
     }

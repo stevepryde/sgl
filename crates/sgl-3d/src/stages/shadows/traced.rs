@@ -237,6 +237,17 @@ struct TracedKept {
 }
 
 impl TracedShadows {
+    /// Lets go of the groups that bind the view's targets, which its
+    /// resize replaced (#1007); the next frame that runs it makes them
+    /// again.
+    pub fn forget_inputs(&mut self) {
+        self.paths.forget_inputs();
+        if let Some(upsample) = self.upsample.ready_mut() {
+            upsample.groups.iter_mut().for_each(CachedGroup::forget);
+        }
+        self.denoiser.forget_groups();
+    }
+
     /// `lit` and `scene` are group 0's lit layout and group 1's. Its
     /// targets are made in the first frame it runs.
     pub fn new(

@@ -258,6 +258,15 @@ impl FrameBindings {
         }
     }
 
+    /// Binds `shadows` from now on and lets go of the camera's groups,
+    /// which bound the maps they replace, so the maps a view released
+    /// (`Shadows::release`) live no longer while it renders nothing; the
+    /// next `refresh` makes the groups again.
+    pub fn release_shadow_maps(&mut self, shadows: ShadowMaps) {
+        self.shadow_maps = shadows;
+        self.groups = None;
+    }
+
     /// Rebuilds the camera's groups when `scene` is another scene, has
     /// replaced a resource they bind, `environment` (the frame's, resolved
     /// by `EnvironmentViews::resolve`) binds other textures, `views`

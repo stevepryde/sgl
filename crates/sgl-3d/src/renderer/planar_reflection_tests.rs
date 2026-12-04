@@ -520,38 +520,90 @@ fn a_surface_its_instances_override_fades_shows_no_reflector() {
     }
 }
 
-// #888. Plausible defects: a view releases a reflector's reflected view, or
-// its planar method, the frame the reflector leaves it, and makes them
-// again, with every stage's programs, the frame it returns, which costs
-// that frame milliseconds of CPU; it keeps them and makes a program all the
-// same on return; or, kept, it holds its picture's targets and shadow maps
-// while it shows nothing. The fixture: a view without antialiasing (whose
-// targets are then the reflections' alone) before a mirror, turned away
-// for 30 frames, well within the idle period, and back. The oracles: the
-// device's own report holds the same pipelines, layouts and shader modules
-// while the reflector is away and in the frame it returns as while it
-// showed it, and the same textures again once it returns; while away, the
-// kept view's picture targets hold one texel and its cascades one texel a
-// side, where showing they held the picture and the `Low` cascades (1024).
+// #888, #1007. Plausible defects: a view releases a reflector's reflected
+// view, or its planar method, the frame the reflector leaves it, and makes
+// them again, with every stage's programs, the frame it returns, which
+// costs that frame milliseconds of CPU; it keeps them and makes a program
+// all the same on return; or, kept, it holds its picture's targets and
+// shadow maps while it shows nothing, itself or through a group that
+// bound them (source completion's, a blended draw's, group 0's). The
+// fixture: a view without antialiasing (whose targets are then the
+// reflections' alone) before a mirror, with a blended pane behind it that
+// only the mirror shows, turned away for 30 frames, well within the idle
+// period, and back, the device polled after each frame so that it holds
+// only what is still referenced. The oracles: the device's own report holds the same
+// pipelines, layouts and shader modules while the reflector is away and in
+// the frame it returns as while it showed it, and the same textures again
+// once it returns; while away, the kept view's picture targets hold one
+// texel and its cascades one texel a side, where showing they held the
+// picture and the `Low` cascades (1024), and the device holds no more
+// textures than while showing, less the planar method's (its coverage
+// mask and its own result), which the viewer releases while it shows no
+// picture: the kept view holds as many targets as it did, each replaced.
 #[test]
 fn a_reflector_that_returns_within_the_idle_period_makes_nothing() {
-    let Some(mut stage) = Stage::counted() else {
+    let Some((instance, device, queue)) = test_support::counted_device() else {
+        return;
+    };
+    let corner = |x: f32, y: f32| (Vec3::new(x * 0.3, y * 0.3, 1.), -Vec3::Z);
+    let pane = quad(
+        [
+            corner(-1., -1.),
+            corner(1., -1.),
+            corner(1., 1.),
+            corner(-1., 1.),
+        ],
+        crate::asset::Material {
+            base: [1., 0., 0., 0.5],
+            alpha: crate::AlphaMode::Blend {
+                receives_screen_space_reflections: false,
+                keeps_specular: false,
+            },
+            double_sided: true,
+            ..test_support::cube().materials.remove(0)
+        },
+    );
+    let Some(mut stage) = Stage::of(
+        (device, queue, Some(instance)),
+        vec![(mirror(), true), (pane, false)],
+        SIZE,
+        Settings {
+            antialiasing: Antialiasing::Off,
+            ..settings()
+        },
+    ) else {
         return;
     };
     let level = PlanarReflections::Half;
+    let frame = |stage: &mut Stage, back| {
+        stage.frame(back, level);
+        stage
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+    };
     for _ in 0..3 {
-        stage.frame(false, level);
+        frame(&mut stage, false);
     }
     let (programs, targets) = stage.held();
     let (picture, cascade) = stage.kept_texels().unwrap();
     assert!(picture > 1 && cascade == 1024, "{picture} {cascade}");
-    for frame in 0..30 {
-        stage.frame(true, level);
-        assert_eq!(stage.held().0, programs, "away, frame {frame}");
-        assert_eq!(stage.kept_texels(), Some((1, 1)), "away, frame {frame}");
+    let planar = 1 + usize::from(stage.main.reflections.planar_result().is_some());
+    for away in 0..30 {
+        frame(&mut stage, true);
+        let (held_programs, held_targets) = stage.held();
+        assert_eq!(held_programs, programs, "away, frame {away}");
+        assert_eq!(stage.kept_texels(), Some((1, 1)), "away, frame {away}");
+        assert!(
+            held_targets[0] <= targets[0] - planar,
+            "away, frame {away}: the device holds {} textures, {} while showing, \
+             of which the planar method's {planar}",
+            held_targets[0],
+            targets[0]
+        );
     }
     assert_eq!(stage.main.planar_reflections(&stage.device).len(), 0);
-    stage.frame(false, level);
+    frame(&mut stage, false);
     assert_eq!(stage.held(), (programs, targets), "the frame it returns");
     assert_eq!(stage.kept_texels(), Some((picture, cascade)));
     assert_eq!(stage.main.planar_reflections(&stage.device).len(), 1);

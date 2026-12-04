@@ -136,6 +136,15 @@ struct Targets {
 }
 
 impl Planar {
+    /// Lets go of the groups that bind the view's targets, which its
+    /// resize replaced (#1007); the next frame that runs it makes them
+    /// again.
+    pub fn forget_inputs(&mut self) {
+        for slot in &mut self.slots {
+            slot.group.forget();
+        }
+    }
+
     pub fn new(device: &wgpu::Device) -> Self {
         Self {
             picture: Compiled::default(),

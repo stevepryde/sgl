@@ -47,6 +47,13 @@ pub(super) struct Temporal {
     history: Kept<(StageRun, AmbientOcclusionQuality, f32)>,
 }
 impl Temporal {
+    /// Lets go of the groups that bind the view's targets, which its
+    /// resize replaced (#1007); the next frame that runs it makes them
+    /// again.
+    pub fn forget_inputs(&mut self) {
+        self.groups.iter_mut().for_each(CachedGroup::forget);
+    }
+
     pub fn new(creator: &Creator<'_>) -> Creation<Self> {
         let device = creator.device();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {

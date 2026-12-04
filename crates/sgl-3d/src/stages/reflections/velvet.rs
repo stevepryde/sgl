@@ -237,6 +237,15 @@ pub(crate) struct Velvet {
 }
 
 impl Velvet {
+    /// Lets go of the groups that bind the view's targets, which its
+    /// resize replaced (#1007); the next frame that runs it makes them
+    /// again.
+    pub fn forget_inputs(&mut self) {
+        if let Some(targets) = &self.targets {
+            self.groups = Some(self.groups(targets.mipmaps, targets.half));
+        }
+    }
+
     pub fn new(creator: &Creator<'_>) -> Creation<Self> {
         let device = creator.device();
         let pipeline = |label, program: &'static Module, entry_point| {

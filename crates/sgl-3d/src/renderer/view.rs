@@ -382,10 +382,29 @@ impl View {
         self.post.resize(device, sizes, sizing.bloom_targets);
         self.transparent.resize(device, &self.targets);
         self.reflections.resize(device, render);
+        // Every other stage's groups that bind the replaced targets, which
+        // a view resized and not rendered (a planar reflector's kept
+        // reflected view) would otherwise keep alive (#1007).
+        self.cull.forget_inputs();
+        self.opaque.forget_inputs();
+        self.traced_shadows.forget_inputs();
+        self.contact_shadows.forget_inputs();
+        self.outline.forget_inputs();
+        if let Some(post_fx) = &mut self.post_fx {
+            post_fx.forget_inputs();
+        }
         self.sizes = sizes;
         self.preset = settings.preset;
         self.pending_reset = true;
         self.targets_generation = self.targets_generation.wrapping_add(1);
+    }
+
+    /// Releases the shadow maps while the view renders nothing (a planar
+    /// reflector's kept reflected view, `Shadows::release`), and group 0's
+    /// groups that bound them.
+    pub(super) fn release_shadows(&mut self, device: &wgpu::Device) {
+        self.shadows.release(device);
+        self.bindings.release_shadow_maps(self.shadows.maps());
     }
 
     /// Whether shaders must write sRGB-encoded values into this view's

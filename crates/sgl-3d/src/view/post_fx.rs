@@ -198,6 +198,15 @@ fn pass_group(pass: &str) -> &'static str {
 }
 
 impl PostFx {
+    /// Lets go of the groups that bind the view's targets, which its
+    /// resize replaced (#1007); the next frame that runs it makes them
+    /// again.
+    pub fn forget_inputs(&mut self) {
+        for pass in [&mut self.traced_pass, &mut self.temporal_pass] {
+            pass.group = None;
+        }
+    }
+
     /// With `taa`, the effects include TAA. Their techniques' pipelines
     /// and the inputs pass's are made as `compiler` says: where a frame
     /// first needs them, or by compile jobs.

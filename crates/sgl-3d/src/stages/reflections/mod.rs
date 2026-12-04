@@ -157,8 +157,19 @@ impl Reflections {
         }
     }
 
+    /// Sizes source completion for `size`, and lets go of every method's
+    /// groups, which bind the view's targets its resize replaced (#1007).
     pub fn resize(&mut self, device: &wgpu::Device, size: [u32; 2]) {
         self.source.resize(device, size);
+        if let Some(velvet) = self.velvet.ready_mut() {
+            velvet.forget_inputs();
+        }
+        if let Some(world) = &mut self.world {
+            world.forget_inputs();
+        }
+        if let Some(planar) = &mut self.planar {
+            planar.forget_inputs();
+        }
     }
 
     /// Incident radiance for the screen-space method, including environment

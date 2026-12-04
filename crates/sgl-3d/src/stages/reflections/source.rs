@@ -191,6 +191,16 @@ struct Composition {
     groups: HalfGroups,
 }
 
+impl Completion {
+    /// Lets go of both passes' groups and the targets they bind.
+    fn forget(&mut self) {
+        self.groups.forget();
+        if let Some(composition) = &mut self.composition {
+            composition.groups.forget();
+        }
+    }
+}
+
 /// A pass's group for each half of the ambient visibility's history pair
 /// (`Inputs::ambient_occlusion_half`), so the frames that alternate the
 /// halves make no group. A half read twice running is not alternating
@@ -384,10 +394,7 @@ impl ReflectionSource {
         if self.variant != variant {
             let old = self.completions.get_mut(&self.variant);
             if let Some(old) = old.and_then(Compiled::ready_mut) {
-                old.groups.forget();
-                if let Some(composition) = &mut old.composition {
-                    composition.groups.forget();
-                }
+                old.forget();
             }
             self.variant = variant;
         }
@@ -420,9 +427,17 @@ impl ReflectionSource {
             },
         )
     }
+    /// Sizes culling and the incident radiance for `size`, and lets go of
+    /// every variant's groups, which bind the targets the view's resize
+    /// replaced: a view resized and not rendered (a planar reflector's
+    /// kept reflected view) would otherwise keep them (#1007).
     pub fn resize(&mut self, device: &wgpu::Device, size: [u32; 2]) {
         self.size = size;
         self.culling.resize(device, size);
+        self.completions
+            .values_mut()
+            .filter_map(Compiled::ready_mut)
+            .for_each(Completion::forget);
         self.fit_incident(device);
     }
     /// The incident radiance completion wrote; `None` when its variant

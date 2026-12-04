@@ -316,6 +316,27 @@ impl Programs {
 }
 
 impl ScreenIndirect {
+    /// Lets go of the groups that bind the view's targets, which its
+    /// resize replaced (#1007); the next frame that runs it makes them
+    /// again.
+    pub(crate) fn forget_inputs(&mut self) {
+        if let Some(programs) = self.programs.ready_mut() {
+            let groups = &mut programs.groups;
+            for group in [
+                &mut groups.prefilter,
+                &mut groups.gather,
+                &mut groups.filter_mid,
+            ]
+            .into_iter()
+            .chain(&mut groups.temporal)
+            .chain(&mut groups.filter_near)
+            .chain(&mut groups.filter_far)
+            {
+                group.forget();
+            }
+        }
+    }
+
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         let uniform = |label, size| {
             crate::counters::buffer(

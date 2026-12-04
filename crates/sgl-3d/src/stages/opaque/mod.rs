@@ -93,6 +93,24 @@ fn mask_index(mask: Option<CameraMask<'_>>) -> usize {
 }
 
 impl Opaque {
+    /// Lets go of the groups that bind the view's targets, which its
+    /// resize replaced (#1007); the next frame that runs it makes them
+    /// again.
+    pub fn forget_inputs(&mut self) {
+        self.shadow_mask.forget();
+        self.contact_shadow.forget();
+        self.screen_indirect_groups
+            .iter_mut()
+            .flatten()
+            .for_each(CachedGroup::forget);
+        if let Some(ambient_occlusion) = self.ambient_occlusion.ready_mut() {
+            ambient_occlusion.forget_inputs();
+        }
+        if let Some(screen_indirect) = &mut self.screen_indirect {
+            screen_indirect.forget_inputs();
+        }
+    }
+
     /// The stage over `unlit` group 0 for its sky, and the group 3 layouts
     /// of its camera lighting: the lighting pass's while ray-traced shadows
     /// run (`shadow_mask`) and while contact shadows run (`contact_shadow`),

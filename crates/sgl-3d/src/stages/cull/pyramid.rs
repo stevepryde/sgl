@@ -71,6 +71,13 @@ pub(crate) struct Pyramid {
 }
 
 impl Pyramid {
+    /// Lets go of the groups that bind the view's targets, which its
+    /// resize replaced (#1007); the next frame that runs it makes them
+    /// again.
+    pub fn forget_inputs(&mut self) {
+        self.groups = None;
+    }
+
     /// Every level, as the cull binds it.
     pub fn view(&self) -> &wgpu::TextureView {
         &self.all

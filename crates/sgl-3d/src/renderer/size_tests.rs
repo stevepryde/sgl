@@ -255,3 +255,87 @@ fn thin_sizes_render_with_fog() {
         }
     }
 }
+
+// #1007. Plausible defect: a stage keeps a bind group over the targets a
+// view's resize replaced, so a view resized and not rendered again (one a
+// game stops listing, a planar reflector's kept reflected view) holds its
+// old full-size targets alive. The fixture: a view under TAA with
+// occlusion culling, ambient occlusion, screen-space indirect light,
+// contact shadows from a shadowed sun and each screen-space reflection
+// method, rendered for three frames, then resized
+// smaller and not rendered, the device polled so that it holds only what
+// is still referenced. The oracle is the device's own report: the resize
+// replaces each of the view's targets, so the device holds no more
+// textures after it than before.
+#[test]
+fn a_resized_view_holds_no_target_it_replaced() {
+    use crate::settings::{
+        AmbientOcclusionQuality, Antialiasing, ContactShadows, ReflectionMethod,
+        ScreenSpaceIndirect, ScreenSpaceReflections,
+    };
+    for reflection_method in [ReflectionMethod::Crystal, ReflectionMethod::Velvet] {
+        let Some((instance, device, queue)) = test_support::counted_device() else {
+            return;
+        };
+        let mut scene = Scene::new(&device, &queue);
+        test_support::add_static(&device, &queue, &mut scene, test_support::cube());
+        let settings = Settings {
+            antialiasing: Antialiasing::Taa,
+            ambient_occlusion: AmbientOcclusionQuality::High,
+            screen_space_indirect: ScreenSpaceIndirect::High,
+            contact_shadows: ContactShadows::Medium,
+            screen_space_reflections: ScreenSpaceReflections::Full,
+            reflection_method,
+            occlusion_culling: true,
+            ..Settings::default()
+        };
+        let size = [64, 48];
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = TestRenderer::new(&device, &queue, format, size, 1., &settings).unwrap();
+        let output = crate::view::targets::target(&device, "resized", size, format);
+        for frame in 0..3 {
+            let eye = glam::Vec3::new(2.4 + frame as f32 * 0.05, 2., 3.3);
+            let mut input = FrameInput::new(Camera {
+                eye,
+                view: camera::rh::view::look_at_mat4(eye, glam::Vec3::ZERO, glam::Vec3::Y),
+                projection: crate::perspective(55f32.to_radians(), 4. / 3., 0.1),
+            });
+            input.directional_lights[0] = Some(crate::DirectionalLight {
+                direction: glam::Vec3::new(-0.3, -1., -0.4).normalize(),
+                shadow: Some(crate::DirectionalShadow::DEFAULT),
+                ..Default::default()
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.render(
+                &device,
+                &queue,
+                &mut encoder,
+                &mut scene,
+                &input,
+                &settings,
+                &output,
+                None,
+            );
+            queue.submit([encoder.finish()]);
+            renderer.finish_frame(&mut scene);
+        }
+        let textures = |device: &wgpu::Device| {
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let report = instance.generate_report().unwrap();
+            report.hub_report().textures.num_allocated
+        };
+        assert!(
+            renderer.view.occlusion_culling_in_effect(&settings)
+                && renderer.view.contact_shadows.last().is_some(),
+            "{reflection_method:?}: occlusion culling and contact shadows run"
+        );
+        let before = textures(&device);
+        renderer.view.resize(&device, [32, 24], 1., &settings);
+        let after = textures(&device);
+        assert!(
+            after <= before,
+            "{reflection_method:?}: the device holds {after} textures after the resize, \
+             {before} before it"
+        );
+    }
+}

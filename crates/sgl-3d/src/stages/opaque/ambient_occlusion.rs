@@ -89,6 +89,14 @@ pub(crate) struct AmbientOcclusion {
     temporal: temporal::Temporal,
 }
 impl AmbientOcclusion {
+    /// Lets go of the groups that bind the view's targets, which its
+    /// resize replaced (#1007); the next frame that runs it makes them
+    /// again.
+    pub(crate) fn forget_inputs(&mut self) {
+        self.groups.iter_mut().for_each(CachedGroup::forget);
+        self.temporal.forget_inputs();
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve(
         &mut self,

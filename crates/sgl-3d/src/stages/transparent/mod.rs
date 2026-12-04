@@ -298,6 +298,12 @@ impl Transparent {
         if let Some(heat) = self.heat.ready_mut() {
             heat.release();
         }
+        // The blended draws' groups and the volume layers' bind the depth
+        // the resize replaced (#1007).
+        for blended in &mut self.blended {
+            blended.group.forget();
+        }
+        self.volumes.release();
     }
 
     /// Blended surfaces, glow and mist onto `beauty`.

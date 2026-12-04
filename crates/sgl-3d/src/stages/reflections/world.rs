@@ -305,6 +305,24 @@ pub(crate) const WORLD_TEMPORAL_ENTRY: &str = "world_temporal";
 pub(crate) const WORLD_UPSAMPLE_ENTRY: &str = "world_upsample";
 
 impl WorldReflections {
+    /// Lets go of the groups that bind the view's targets, which its
+    /// resize replaced (#1007); the next frame that runs it makes them
+    /// again.
+    pub fn forget_inputs(&mut self) {
+        self.paths.forget_inputs();
+        if let Some(programs) = self.programs.ready_mut() {
+            programs.classify.forget_inputs();
+            for denoise in [
+                &mut programs.resolve,
+                &mut programs.temporal,
+                &mut programs.upsample,
+            ] {
+                denoise.groups.iter_mut().for_each(CachedGroup::forget);
+                denoise.receivers.forget();
+            }
+        }
+    }
+
     /// `lit` and `scene` are group 0's lit layout and group 1's.
     pub fn new(
         device: &wgpu::Device,

@@ -322,6 +322,19 @@ impl Programs {
 }
 
 impl OutlineStage {
+    /// Lets go of the groups that bind the view's targets, which its
+    /// resize replaced (#1007); the next frame that runs it makes them
+    /// again.
+    pub fn forget_inputs(&mut self) {
+        if let Some(held) = self
+            .0
+            .as_mut()
+            .and_then(|outlining| outlining.held.as_mut())
+        {
+            held.groups = None;
+        }
+    }
+
     /// `Outlining::prepare`, making the stage's state at the first frame
     /// that names an outline.
     pub fn prepare(

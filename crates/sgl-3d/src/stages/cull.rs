@@ -193,6 +193,15 @@ pub(crate) struct Cull {
 }
 
 impl Cull {
+    /// Lets go of the groups that bind the view's targets, which its
+    /// resize replaced (#1007); the next frame that runs it makes them
+    /// again.
+    pub fn forget_inputs(&mut self) {
+        if let Some(occlusion) = &mut self.occlusion {
+            occlusion.pyramid.forget_inputs();
+        }
+    }
+
     pub fn new(device: &wgpu::Device) -> Self {
         let layout = |label, bindings: &[u32]| {
             let entries: Vec<_> = bindings

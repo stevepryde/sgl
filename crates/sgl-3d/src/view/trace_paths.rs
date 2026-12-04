@@ -113,6 +113,15 @@ fn scoped<T>(device: &wgpu::Device, create: impl FnOnce() -> T) -> (T, Option<St
 }
 
 impl TracePaths {
+    /// Lets go of the groups that bind the view's targets, which its
+    /// resize replaced (#1007); the next frame that runs it makes them
+    /// again.
+    pub fn forget_inputs(&mut self) {
+        for (_, path) in &mut self.paths {
+            path.group.forget();
+        }
+    }
+
     /// The programs of the stage whose shader's root is `root`, which binds
     /// `lit` at group 0, `scene` at group 1 and `entries` at group 3, and
     /// composes the lit provider of `lit`'s binding tier.

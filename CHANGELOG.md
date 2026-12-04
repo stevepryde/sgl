@@ -15,6 +15,7 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `View::resize` and planar reflections: a view resized and not rendered again, such as a planar reflector's reflected view kept while the reflector is out of view, lets go of its old full-size targets and shadow cascades, where cached bind groups kept them allocated until it rendered again. No game-code changes are needed.
 - `sgl-3d` ray-traced shadows (`Settings::ray_traced_shadows`): under an orthographic camera whose near plane lies behind it, the surfaces between the plane and the camera are denoised as the rest of the view is, where they showed one noisy ray a pixel every frame; a surface revealed there keeps none of the shadow of what covered it ([D-134](specs/decisions.md)). No game-code changes are needed.
 - `sgl-3d` dynamic GI (`Scene::set_dynamic_gi_volume`): a material with `casts_directional_shadow` off no longer shadows the directional light's bounce light, where a ceiling or shell so marked left the probes under it dark while the camera's view stayed sunlit. No game-code changes are needed.
 - `sgl-3d` raster PBR shading: geometric specular antialiasing takes the geometry normal's variance once a fragment, from its world-space normal, for the base, coat and sheen roughness, and a rectangle light's transmitted lobe (`diffuse_transmission`) takes its face's form factor without a frame, so the opaque pass costs a little less; the image is unchanged to within `f32` rounding ([D-133](specs/decisions.md)). No game-code changes are needed.
