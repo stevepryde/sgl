@@ -10,6 +10,7 @@
 @group(0) @binding(5) var<uniform> planes:vec4<f32>;
 @group(0) @binding(6) var opaque_depth:texture_depth_2d;
 @group(0) @binding(7) var surface_receivers:texture_2d<f32>;
+// A frame Crystal SSR runs in (fs_main).
 struct Inputs {
  // Depth under the effect's finite-far reversed projection (pDepthBufferSRV).
  @builtin(frag_depth) depth:f32,
@@ -22,7 +23,26 @@ struct Inputs {
  // view z) and its validity in zw (pMotionVectorsSRV).
  @location(2) motion:vec4<f32>,
 }
-// Drawn with the vertex entry fullscreen_vs.
+// A frame without Crystal SSR (fs_temporal): TAA reads the depth and the
+// motion alone, so the normal and the material are neither loaded nor
+// written.
+struct TemporalInputs {
+ @builtin(frag_depth) depth:f32,
+ @location(0) motion:vec4<f32>,
+}
+// SGL3D's infinite reversed-Z depth is near / z; the same z under a far
+// plane F is (F d - near) / (F - near). Beyond F (the sky included) is the
+// far plane.
+fn inputs_depth(d:f32)->f32 {
+ return max((planes.y*d-planes.x)/(planes.y-planes.x),0.);
+}
+// SGL3D motion is current - previous UV (+y down); Diligent's is NDC
+// (+y up) and the shaders scale it by F3NDC_XYZ_TO_UVD_SCALE (0.5, -0.5).
+fn inputs_motion(p:vec2<i32>)->vec4<f32> {
+ let motion=textureLoad(stable_motion,p,0);
+ return vec4(motion.xy*vec2(2.,-2.),motion.zw);
+}
+// Both are drawn with the vertex entry fullscreen_vs.
 @fragment fn fs_main(@builtin(position) position:vec4<f32>)->Inputs {
  let p=vec2<i32>(position.xy);
  let d=textureLoad(surface_depth,p,0);
@@ -30,12 +50,9 @@ struct Inputs {
  // perceptual roughness on an unlit surface, 1, is never traced
  // (IsReflectionSample: roughness <= RoughnessThreshold < 1).
  let lobe=gbuffer_surface_lobe(d,textureLoad(opaque_depth,p,0),textureLoad(surface_receivers,p,0),textureLoad(stable_normal,p,0),textureLoad(stable_material,p,0),textureLoad(stable_f0,p,0));
- // SGL3D motion is current - previous UV (+y down); Diligent's is NDC
- // (+y up) and the shaders scale it by F3NDC_XYZ_TO_UVD_SCALE (0.5, -0.5).
- let motion=textureLoad(stable_motion,p,0);
- // SGL3D's infinite reversed-Z depth is near / z; the same z under a far
- // plane F is (F d - near) / (F - near). Beyond F (the sky included) is the
- // far plane.
- let far=(planes.y*d-planes.x)/(planes.y-planes.x);
- return Inputs(max(far,0.),vec4(lobe.normal,0.),vec4(lobe.roughness),vec4(motion.xy*vec2(2.,-2.),motion.zw));
+ return Inputs(inputs_depth(d),vec4(lobe.normal,0.),vec4(lobe.roughness),inputs_motion(p));
+}
+@fragment fn fs_temporal(@builtin(position) position:vec4<f32>)->TemporalInputs {
+ let p=vec2<i32>(position.xy);
+ return TemporalInputs(inputs_depth(textureLoad(surface_depth,p,0)),inputs_motion(p));
 }

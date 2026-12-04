@@ -538,11 +538,11 @@ Geometry, the sky and blended receivers write unjittered motion into the G-buffe
 
 #### M-18 The DiligentFX inputs pass
 
-- **Rule.** Every frame the DiligentFX context runs, its inputs pass converts the surface's motion to NDC (RG × (2, −2)) and passes depth motion and validity through, and converts depth to a projection with its far plane at 10 000 m (`FAR_PLANE`): surfaces beyond it are at the far plane, which TAA and Crystal SSR treat as background.
+- **Rule.** Every frame the DiligentFX context runs, its inputs pass converts the surface's motion to NDC (RG × (2, −2)) and passes depth motion and validity through, and converts depth to a projection with its far plane at 10 000 m (`FAR_PLANE`): surfaces beyond it are at the far plane, which TAA and Crystal SSR treat as background. The pass writes that depth into the one of its two depth targets the frame's index selects, and the effects read the other as the previous depth, itself (`sgl-post-fx` PROVENANCE DFX-65). Only a frame Crystal SSR runs in also holds and writes the normal and the material it traces from.
 - **Raised by.** Every TAA or Crystal frame; scenery beyond 10 km.
 - **Stays triggered while.** Scenery beyond 10 km is on screen: TAA treats it as sky.
-- **Source.** SGL3D's adapter; the far plane per `sgl-post-fx` PROVENANCE DFX-33. Code: `view/post_fx_inputs.wgsl` (`fs_main`), `view/post_fx.rs` (`PostFx::begin`).
-- **Guard.** None.
+- **Source.** SGL3D's adapter; the far plane per `sgl-post-fx` PROVENANCE DFX-33. Code: `view/post_fx_inputs.wgsl` (`fs_main` in a frame Crystal SSR runs in, else `fs_temporal`), `view/post_fx.rs` (`PostFx::begin`).
+- **Guard.** `the_inputs_are_the_surfaces_depth_and_motion_under_the_effects_camera`, `only_a_frame_crystal_ssr_runs_in_holds_its_normal_and_material` (`view/post_fx/tests.rs`).
 - **Status.** Rule.
 
 ## Temporal antialiasing (TAA)
@@ -958,7 +958,7 @@ pixel's motion hold is set to 12.
   "sky" on one side of that distance and a surface on the other.
 - **Source.** SGL3D's own (#791), replacing Filament's `farness` override.
   Code: `TAA_ComputeTemporalAccumulation.wgsl` (`AdaptiveDisocclusion`);
-  `crates/sgl-3d/src/view/post_fx_inputs.wgsl` (`fs_main`).
+  `crates/sgl-3d/src/view/post_fx_inputs.wgsl` (`inputs_depth`).
 - **Guard.** `taa_adaptive_sky_and_a_far_surface_replacing_each_other_reject_history`
   (`tests/sgl-post-fx/tests/support/adaptive_taa.rs`);
   `the_sky_a_far_surface_leaves_is_a_disocclusion`
@@ -2152,7 +2152,8 @@ rejection repeats (R-16, R-29).
 - **Rule.** When the render size changes, `FeatureFlags::HALF_RESOLUTION` toggles or reversed
   depth toggles, `ScreenSpaceReflection::prepare_resources` recreates every history zeroed and
   sets `last_frame_idx` to `None`, so the next execution resets as R-1; the context recreates
-  its reprojected and previous depths on a size or format change. Whole stage; one frame.
+  its reprojected depth on a size or format change, and SGL3D's inputs their two depths, the
+  frame's and the previous one, on a size change. Whole stage; one frame.
 - **Raised by.** Resizes; `Settings::screen_space_reflections` Half <-> Full.
 - **Stays triggered while.** Nothing: it needs a setting change or resize.
 - **Source.** DiligentFX recreates on size; the reset on recreation is SGL3D's (DFX-49, DFX-59).

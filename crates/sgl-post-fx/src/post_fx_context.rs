@@ -7,8 +7,9 @@
 //!
 //! Per-frame resources shared by the post effects: the camera constant buffer,
 //! the blue-noise textures, the depth reprojected into the previous frame and
-//! the previous frame's depth. TAA finds the closest motion vectors itself
-//! (PROVENANCE.md DFX-13).
+//! the previous frame's depth, which is the caller's buffer (PROVENANCE.md
+//! DFX-65). TAA finds the closest motion vectors itself (PROVENANCE.md
+//! DFX-13).
 use crate::render_technique::{
     DepthStencilStateDesc, InPlace, Pipelines, PostFXRenderTechnique, Resource, Shader,
     create_shader,
@@ -25,7 +26,8 @@ pub struct FeatureFlags(pub u32);
 impl FeatureFlags {
     pub const NONE: Self = Self(0);
     pub const REVERSED_DEPTH: Self = Self(1 << 0);
-    /// R16Unorm reprojected and previous depths. The device needs
+    /// An R16Unorm reprojected depth, to whose steps the effects round the
+    /// previous depth they load (PROVENANCE.md DFX-65). The device needs
     /// `TEXTURE_FORMAT_16BIT_NORM`, `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`
     /// and an adapter that renders to R16Unorm.
     pub const HALF_PRECISION_DEPTH: Self = Self(1 << 1);
@@ -65,6 +67,10 @@ pub struct RenderAttributes<'a, 'p> {
     pub queue: &'a wgpu::Queue,
     pub device_context: &'a mut wgpu::CommandEncoder,
     pub curr_depth_buffer_srv: &'a wgpu::TextureView,
+    /// The previous frame's depth buffer, a depth-format view the effects
+    /// bind as it is (PROVENANCE.md DFX-65): its contents must stay the
+    /// previous frame's until the effects that follow this `execute` have
+    /// run.
     pub prev_depth_buffer_srv: &'a wgpu::TextureView,
     pub curr_camera: Option<&'a CameraAttribs>,
     pub prev_camera: Option<&'a CameraAttribs>,
@@ -121,7 +127,6 @@ impl Default for CreateInfo {
 enum RenderTech {
     ComputeBlueNoiseTexture,
     ComputeReprojectedDepth,
-    ComputePreviousDepth,
     CopyDepth,
     CopyColor,
 }
@@ -156,9 +161,13 @@ pub struct PostFXContext {
     sobol_buffer: wgpu::TextureView,
     scrambling_tile_buffer: wgpu::TextureView,
     blue_noise_textures: [wgpu::TextureView; 2],
+    /// Whether the blue-noise textures hold the frame's noise: drawn where
+    /// an effect first asks for it after `execute` (PROVENANCE.md DFX-65).
+    blue_noise_computed: bool,
     owned_constant_buffer: Option<wgpu::Buffer>,
     caller_constant_buffer: Option<wgpu::Buffer>,
     reprojected_depth: Option<wgpu::TextureView>,
+    /// The caller's previous depth buffer of the latest `execute`.
     previous_depth: Option<wgpu::TextureView>,
     point_clamp: wgpu::Sampler,
     linear_clamp: wgpu::Sampler,
@@ -258,6 +267,7 @@ impl PostFXContext {
                 SCRAMBLING_TILE,
             ),
             blue_noise_textures: [blue_noise(), blue_noise()],
+            blue_noise_computed: false,
             owned_constant_buffer: None,
             caller_constant_buffer: None,
             reprojected_depth: None,
@@ -282,8 +292,8 @@ impl PostFXContext {
         self.pipelines = pipelines;
     }
 
-    /// Records the latest frame description, rebuilding render-size depths
-    /// only when their dimensions or format change.
+    /// Records the latest frame description, rebuilding the render-size
+    /// reprojected depth only when its dimensions or format change.
     pub fn prepare_resources(
         &mut self,
         device: &wgpu::Device,
@@ -298,8 +308,8 @@ impl PostFXContext {
             wgpu::TextureFormat::R32Float
         };
         // Upstream compares only the size; a toggled HALF_PRECISION_DEPTH
-        // must recreate the depths too, or the pipelines keyed by the new
-        // flags target the old format (PROVENANCE.md DFX-1).
+        // must recreate the depth too, or the pipeline keyed by the new
+        // flags targets the old format (PROVENANCE.md DFX-1).
         let resources_match = self.frame_desc.width == desc.width
             && self.frame_desc.height == desc.height
             && self
@@ -317,13 +327,6 @@ impl PostFXContext {
         self.reprojected_depth = Some(view(&texture_2d(
             device,
             "PostFXContext::ReprojectedDepth",
-            width,
-            height,
-            depth_format,
-        )));
-        self.previous_depth = Some(view(&texture_2d(
-            device,
-            "PostFXContext::PreviousDepth",
             width,
             height,
             depth_format,
@@ -354,12 +357,16 @@ impl PostFXContext {
                 .write_buffer(buffer, 0, bytemuck::cast_slice(&[*curr, *prev]));
         }
 
+        // PROVENANCE.md DFX-65: the effects read the caller's previous depth
+        // buffer, and the frame's blue noise is drawn where an effect asks
+        // for it (`compute_blue_noise_texture`).
+        self.previous_depth = Some(render_attribs.prev_depth_buffer_srv.clone());
+        self.blue_noise_computed = false;
+
         self.pso_ready = self.prepare_shaders_and_pso(render_attribs.device, self.feature_flags);
 
         if self.pso_ready {
-            self.compute_blue_noise_texture(render_attribs);
             self.compute_reprojected_depth(render_attribs);
-            self.compute_previous_depth(render_attribs);
         }
     }
 
@@ -375,6 +382,7 @@ impl PostFXContext {
         (elapsed_time / self.settings.transition_duration).clamp(0.0, 1.0)
     }
 
+    /// The blue noise of the frame `compute_blue_noise_texture` last drew.
     pub fn get_2d_blue_noise_srv(&self, dimension: BlueNoiseDimension) -> &wgpu::TextureView {
         &self.blue_noise_textures[dimension as usize]
     }
@@ -383,8 +391,11 @@ impl PostFXContext {
         self.reprojected_depth.as_ref().expect("prepared resources")
     }
 
+    /// The previous frame's depth: the latest `execute`'s
+    /// `prev_depth_buffer_srv` itself, a depth texture (PROVENANCE.md
+    /// DFX-65).
     pub fn get_previous_depth(&self) -> &wgpu::TextureView {
-        self.previous_depth.as_ref().expect("prepared resources")
+        self.previous_depth.as_ref().expect("executed context")
     }
 
     pub fn get_camera_attribs_cb(&self) -> &wgpu::Buffer {
@@ -577,9 +588,8 @@ impl PostFXContext {
                 );
             }
         }
-        // The targets' formats, as upstream reads them from the textures.
+        // The target's format, as upstream reads it from the texture.
         let reprojected_depth_format = self.get_reprojected_depth().texture().format();
-        let previous_depth_format = self.get_previous_depth().texture().format();
         {
             let tech = self.render_technique(RenderTech::ComputeReprojectedDepth, feature_flags);
             if !tech.is_initialized_pso() {
@@ -601,39 +611,6 @@ impl PostFXContext {
                 );
             }
         }
-        {
-            let tech = self
-                .render_tech
-                .entry(RenderTechniqueKey {
-                    render_tech: RenderTech::ComputePreviousDepth,
-                    feature_flags,
-                    texture_format: None,
-                })
-                .or_default();
-            if !tech.is_initialized_pso() {
-                // The input is the previous depth buffer: the depth
-                // permutation of CopyTexturePS, sampled at texel centres.
-                let ps = create_shader(
-                    "PostFXContext_CopyTexturePS",
-                    "main",
-                    &[("COPY_TEXTURE_DEPTH", "1")],
-                );
-                tech.initialize_pso(
-                    &*pipelines,
-                    device,
-                    "PostFXContext::ComputePreviousDepth",
-                    &self.vs_copy_texture,
-                    &ps,
-                    &[
-                        (0, Resource::DepthTexture),
-                        (1, Resource::Sampler { filtering: false }),
-                    ],
-                    &[previous_depth_format],
-                    None,
-                    DepthStencilStateDesc::DisableDepth,
-                );
-            }
-        }
         // Ready once every technique has its pipeline (PROVENANCE DFX-2).
         [
             RenderTech::ComputeBlueNoiseTexture,
@@ -643,18 +620,20 @@ impl PostFXContext {
         .all(|tech| {
             self.render_technique(tech, feature_flags)
                 .is_initialized_pso()
-        }) && self
-            .render_tech
-            .get(&RenderTechniqueKey {
-                render_tech: RenderTech::ComputePreviousDepth,
-                feature_flags,
-                texture_format: None,
-            })
-            .is_some_and(PostFXRenderTechnique::is_initialized_pso)
+        })
     }
 
-    fn compute_blue_noise_texture(&mut self, render_attribs: &mut RenderAttributes<'_, '_>) {
-        let device = render_attribs.device;
+    /// Draws the frame's blue noise (`get_2d_blue_noise_srv`), once a frame
+    /// however many effects ask: an effect that reads the noise calls this
+    /// after `execute` and before its own passes (PROVENANCE.md DFX-65).
+    /// Nothing is drawn until the context's pipelines are ready
+    /// (`is_psos_ready`). `attribs.timestamp_writes` times the pass (the
+    /// `ComputeBlueNoiseTexture` debug group) where it is drawn.
+    pub fn compute_blue_noise_texture(&mut self, attribs: &mut TextureOperationAttribs<'_, '_>) {
+        if !self.pso_ready || std::mem::replace(&mut self.blue_noise_computed, true) {
+            return;
+        }
+        let device = attribs.device;
         let tech = &self.render_tech[&RenderTechniqueKey {
             render_tech: RenderTech::ComputeBlueNoiseTexture,
             feature_flags: self.feature_flags,
@@ -675,15 +654,13 @@ impl PostFXContext {
             ],
         );
         draw(
-            render_attribs.device_context,
+            attribs.device_context,
             "ComputeBlueNoiseTexture",
             &[&self.blue_noise_textures[0], &self.blue_noise_textures[1]],
             tech,
             &group,
             blue_noise_vertices(self.frame_desc.index),
-            render_attribs
-                .pass_timestamps
-                .and_then(|timestamps| timestamps("ComputeBlueNoiseTexture")),
+            attribs.timestamp_writes.take(),
         );
     }
 
@@ -722,47 +699,13 @@ impl PostFXContext {
                 .and_then(|timestamps| timestamps("ComputeReprojectedDepth")),
         );
     }
-
-    fn compute_previous_depth(&mut self, render_attribs: &mut RenderAttributes<'_, '_>) {
-        let device = render_attribs.device;
-        let tech = &self.render_tech[&RenderTechniqueKey {
-            render_tech: RenderTech::ComputePreviousDepth,
-            feature_flags: self.feature_flags,
-            texture_format: None,
-        }];
-        let group = tech.bind_group(
-            device,
-            "ComputePreviousDepth",
-            &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(
-                        render_attribs.prev_depth_buffer_srv,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.point_clamp),
-                },
-            ],
-        );
-        draw(
-            render_attribs.device_context,
-            "ComputePreviousDepth",
-            &[self.get_previous_depth()],
-            tech,
-            &group,
-            0..3,
-            render_attribs
-                .pass_timestamps
-                .and_then(|timestamps| timestamps("ComputePreviousDepth")),
-        );
-    }
 }
 
 /// `SetRenderTargets`, `SetPipelineState`, `CommitShaderResources` and `Draw`
-/// without a depth-stencil view: one render pass that keeps the targets'
-/// contents (no clear).
+/// without a depth-stencil view, for a draw that covers its targets and
+/// discards nothing: one render pass that clears them first, so a tiled
+/// renderer loads none of the contents the draw replaces (PROVENANCE.md
+/// DFX-65).
 pub(crate) fn draw(
     device_context: &mut wgpu::CommandEncoder,
     label: &str,
@@ -780,7 +723,7 @@ pub(crate) fn draw(
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     store: wgpu::StoreOp::Store,
                 },
             })

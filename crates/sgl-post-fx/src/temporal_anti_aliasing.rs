@@ -131,9 +131,8 @@ const RENDER_TECHS: [RenderTech; 1] = [RenderTech::ComputeTemporalAccumulation];
 struct RenderTechniqueKey {
     render_tech: RenderTech,
     feature_flags: FeatureFlags,
-    /// The context's `REVERSED_DEPTH`, for the closest-motion search
-    /// (PROVENANCE.md DFX-13).
-    reversed_depth: bool,
+    /// What the context's flags say of the depths the resolve reads.
+    depth: ContextDepth,
     /// The responsive inputs the resolve binds.
     responsive: Responsive,
 }
@@ -349,12 +348,23 @@ impl AccumulationBufferInfo {
     }
 }
 
-/// Whether the context's depth is reversed, which the closest-motion search
-/// follows (PROVENANCE.md DFX-13).
-fn reversed_depth(post_fx_context: &PostFXContext) -> bool {
-    post_fx_context
-        .get_feature_flags()
-        .contains(post_fx_context::FeatureFlags::REVERSED_DEPTH)
+/// What the context's flags say of the depths the resolve reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ContextDepth {
+    /// `REVERSED_DEPTH`, which the closest-motion search follows
+    /// (PROVENANCE.md DFX-13).
+    reversed: bool,
+    /// `HALF_PRECISION_DEPTH`, whose steps the previous depth is rounded to
+    /// (PROVENANCE.md DFX-65).
+    half_precision: bool,
+}
+
+fn context_depth(post_fx_context: &PostFXContext) -> ContextDepth {
+    let flags = post_fx_context.get_feature_flags();
+    ContextDepth {
+        reversed: flags.contains(post_fx_context::FeatureFlags::REVERSED_DEPTH),
+        half_precision: flags.contains(post_fx_context::FeatureFlags::HALF_PRECISION_DEPTH),
+    }
 }
 
 /// The rounding steps by which a camera's matrices may differ and the
@@ -495,12 +505,12 @@ impl TemporalAntiAliasing {
         // DFX-2). The responsive inputs are not known before `execute`,
         // whose variant is asked for with the rest: any of these flags'
         // techniques that is ready counts.
-        let reversed_depth = reversed_depth(post_fx_context);
+        let depth = context_depth(post_fx_context);
         self.all_psos_ready = RENDER_TECHS.iter().all(|&render_tech| {
             self.render_tech.iter().any(|(key, tech)| {
                 key.render_tech == render_tech
                     && key.feature_flags == feature_flags
-                    && key.reversed_depth == reversed_depth
+                    && key.depth == depth
                     && tech.is_initialized_pso()
             })
         });
@@ -525,7 +535,7 @@ impl TemporalAntiAliasing {
         self.prepare_shaders_and_pso(
             device,
             feature_flags,
-            reversed_depth(post_fx_context),
+            context_depth(post_fx_context),
             Responsive::new(feature_flags, responsive_masks, neighborhood_tile),
         );
     }
@@ -587,7 +597,7 @@ impl TemporalAntiAliasing {
         let resolve_ready = self.prepare_shaders_and_pso(
             render_attribs.device,
             feature_flags,
-            reversed_depth(render_attribs.post_fx_context),
+            context_depth(render_attribs.post_fx_context),
             responsive,
         );
 
@@ -692,13 +702,13 @@ impl TemporalAntiAliasing {
         &mut self,
         device: &wgpu::Device,
         feature_flags: FeatureFlags,
-        reversed_depth: bool,
+        depth: ContextDepth,
         responsive: Responsive,
     ) -> bool {
         let key = |render_tech| RenderTechniqueKey {
             render_tech,
             feature_flags,
-            reversed_depth,
+            depth,
             responsive,
         };
         let pipelines = self.pipelines.clone();
@@ -743,7 +753,11 @@ impl TemporalAntiAliasing {
                 ),
                 (
                     "POSTFX_OPTION_INVERTED_DEPTH",
-                    if reversed_depth { "1" } else { "0" },
+                    if depth.reversed { "1" } else { "0" },
+                ),
+                (
+                    "POSTFX_OPTION_HALF_PRECISION_DEPTH",
+                    if depth.half_precision { "1" } else { "0" },
                 ),
                 ("TAA_OPTION_RESPONSIVE_MASKS", &responsive_masks),
                 ("TAA_OPTION_NEIGHBORHOOD_MOTION_TILE", &neighborhood_tile),
@@ -770,7 +784,8 @@ impl TemporalAntiAliasing {
                     (3, Resource::FilterableTexture),
                     (4, Resource::Texture),
                     (5, Resource::Texture),
-                    (6, Resource::Texture),
+                    // DFX-65: the caller's previous depth buffer.
+                    (6, Resource::DepthTexture),
                     (7, Resource::Sampler { filtering: true }),
                     (8, Resource::Texture),
                     (9, Resource::DepthTexture),
@@ -821,7 +836,7 @@ impl TemporalAntiAliasing {
         let tech = &self.render_tech[&RenderTechniqueKey {
             render_tech: RenderTech::ComputeTemporalAccumulation,
             feature_flags: acc_buff.feature_flags,
-            reversed_depth: reversed_depth(ctx),
+            depth: context_depth(ctx),
             responsive,
         }];
 
@@ -932,7 +947,7 @@ impl TemporalAntiAliasing {
         let tech = &self.render_tech[&RenderTechniqueKey {
             render_tech: RenderTech::ComputePlaceholder,
             feature_flags: acc_buff.feature_flags,
-            reversed_depth: reversed_depth(render_attribs.post_fx_context),
+            depth: context_depth(render_attribs.post_fx_context),
             responsive,
         }];
         // Its own pipeline may still be compiling: nothing is drawn then.

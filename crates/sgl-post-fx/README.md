@@ -110,6 +110,10 @@ ssr.execute(&mut screen_space_reflection::RenderAttributes { /* G-buffer, attrib
 // ssr.get_ssr_radiance_srv(): rgb reflected radiance, a confidence
 ```
 
+The effects read the previous depth buffer handed to `context.execute`
+itself, so it must still hold the previous frame's depth when they execute
+(PROVENANCE.md, DFX-65).
+
 TAA runs the same way, after the context:
 
 ```rust,ignore

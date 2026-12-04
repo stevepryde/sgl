@@ -37,7 +37,8 @@ struct PSOutput
 
 @group(0) @binding(6) var g_TextureBlueNoise: texture_2d<f32>;
 @group(0) @binding(7) var g_TextureDepthHierarchy: texture_2d<f32>;
-@group(0) @binding(9) var g_TexturePreviousDepth: texture_2d<f32>;
+// PROVENANCE.md DFX-65: the caller's previous depth buffer, a depth texture.
+@group(0) @binding(9) var g_TexturePreviousDepth: texture_depth_2d;
 #if SSR_OPTION_HALF_RESOLUTION
 // PROVENANCE.md DFX-62: the full-resolution eligibility mask, which chooses
 // each block's traced pixel.
@@ -417,7 +418,7 @@ fn SourceHistoryWeight(Pixel: vec2<i32>, ReceiverWS: vec3<f32>, Normal: vec3<f32
     let ExpectedZ = select((Prev.mView * vec4<f32>(SourceWS, 1.0)).z,
                            DepthToCameraZ(SourceDepth, Curr.mProj) + Motion.z, Motion.w > 0.0);
     if (!(Prev.mProj[2][3] * ExpectedZ + Prev.mProj[3][3] > 0.0)) { return 0.0; }
-    let SampledDepth = HlslLoad(g_TexturePreviousDepth, vec2<i32>(OldPixel), 0).r;
+    let SampledDepth = LoadPreviousDepth(g_TexturePreviousDepth, vec2<i32>(OldPixel));
     // Sky never supplied a reflected source. At infinite far its view Z is
     // unbounded, so exclude it before computing relative depth agreement.
     if (IsBackground(SampledDepth)) { return 0.0; }

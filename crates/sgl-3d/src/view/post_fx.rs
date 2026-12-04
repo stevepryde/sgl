@@ -8,13 +8,18 @@
 //! converts SGL3D's surface (the receivers' over the G-buffer's) and camera
 //! into DiligentFX's inputs in one fullscreen pass and runs
 //! `PostFXContext::Execute` once for every effect; SSR and TAA then read that
-//! context.
+//! context. The pass writes the depth and the motion, and in a frame Crystal
+//! SSR runs in the normal and the material it traces from, which TAA does
+//! not read.
 mod inputs;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
 
 use crate::view::compile::{Creation, Creator};
-pub(crate) use inputs::{FS_MAIN_ENTRY, INPUTS};
-use inputs::{Inputs, MATERIAL_FORMAT, MOTION_FORMAT, NORMAL_FORMAT};
+pub(crate) use inputs::{FS_MAIN_ENTRY, FS_TEMPORAL_ENTRY, INPUTS};
+use inputs::{Inputs, MATERIAL_FORMAT, MOTION_FORMAT, NORMAL_FORMAT, Traced};
 
+use super::cached_group::CachedGroup;
 use super::compile::{Compiled, Compiler};
 use super::history::{CameraFrame, Kept};
 use super::targets::{SharedTargets, Surface};
@@ -93,9 +98,11 @@ pub(crate) struct PostFx {
     /// effects' history refers to.
     history: Kept<u32>,
     inputs: Option<Inputs>,
-    /// The inputs pass's pipeline.
-    prepare: Compiled<wgpu::RenderPipeline>,
-    /// The renderer's compiler, which the inputs pass's slot follows.
+    /// The inputs pass of a frame Crystal SSR runs in, and of one it does
+    /// not.
+    traced_pass: InputsPass,
+    temporal_pass: InputsPass,
+    /// The renderer's compiler, which the inputs passes' slots follow.
     compiler: Compiler,
     /// It again, as the effects' techniques ask it for their pipelines.
     pipelines: sgl_post_fx::render_technique::Pipelines,
@@ -109,6 +116,15 @@ pub(crate) struct PostFx {
     /// Whether this frame's camera moved from the previous one's
     /// (`TemporalAntiAliasing::camera_moved`), which TAA re-arms the view on.
     camera_moved: bool,
+}
+
+/// One of the inputs pass's two programs: its pipeline, and its bind group,
+/// kept while it binds the same targets (a resize or another surface makes
+/// it again).
+#[derive(Default)]
+struct InputsPass {
+    pipeline: Compiled<wgpu::RenderPipeline>,
+    group: Option<CachedGroup>,
 }
 
 /// Diligent's shaders place view space in front of the camera at +z (`w =
@@ -169,7 +185,6 @@ fn pass_group(pass: &str) -> &'static str {
     match pass {
         "ComputeBlueNoiseTexture" => "DiligentFX blue noise",
         "ComputeReprojectedDepth" => "DiligentFX reprojected depth",
-        "ComputePreviousDepth" => "DiligentFX previous depth",
         "ComputeHierarchicalDepthBuffer" => "SSR depth hierarchy",
         "ComputeStencilMaskAndExtractRoughness" => "SSR mask and roughness",
         "ComputeDownsampledStencilMask" => "SSR half-resolution mask",
@@ -217,7 +232,8 @@ impl PostFx {
             }),
             history: Kept::default(),
             inputs: None,
-            prepare: Compiled::default(),
+            traced_pass: InputsPass::default(),
+            temporal_pass: InputsPass::default(),
             compiler: compiler.clone(),
             pipelines,
             planes: crate::counters::buffer(
@@ -236,8 +252,9 @@ impl PostFx {
         }
     }
 
-    /// The inputs pass's pipeline.
-    fn prepare_pipeline(creator: &Creator<'_>) -> Creation<wgpu::RenderPipeline> {
+    /// The inputs pass's pipeline: with `traced`, of a frame Crystal SSR
+    /// runs in, which also writes the normal and the material.
+    fn inputs_pipeline(creator: &Creator<'_>, traced: bool) -> Creation<wgpu::RenderPipeline> {
         let module = creator
             .device()
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -251,8 +268,18 @@ impl PostFx {
                 write_mask: wgpu::ColorWrites::ALL,
             })
         };
+        let traced_targets = [
+            target(NORMAL_FORMAT),
+            target(MATERIAL_FORMAT),
+            target(MOTION_FORMAT),
+        ];
+        let temporal_targets = [target(MOTION_FORMAT)];
         creator.render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("DiligentFX inputs from the G-buffer"),
+            label: Some(if traced {
+                "DiligentFX inputs from the G-buffer"
+            } else {
+                "DiligentFX depth and motion from the G-buffer"
+            }),
             layout: None,
             vertex: wgpu::VertexState {
                 module: &module,
@@ -262,13 +289,17 @@ impl PostFx {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: Some(FS_MAIN_ENTRY),
+                entry_point: Some(if traced {
+                    FS_MAIN_ENTRY
+                } else {
+                    FS_TEMPORAL_ENTRY
+                }),
                 compilation_options: Default::default(),
-                targets: &[
-                    target(NORMAL_FORMAT),
-                    target(MATERIAL_FORMAT),
-                    target(MOTION_FORMAT),
-                ],
+                targets: if traced {
+                    &traced_targets
+                } else {
+                    &temporal_targets
+                },
             }),
             primitive: Default::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -289,7 +320,8 @@ impl PostFx {
     }
 
     /// Releases SSR and its history; the next `screen_space_reflections`
-    /// starts a new effect.
+    /// starts a new effect. The inputs it traces from go with the next
+    /// `begin` without it.
     pub fn release_screen_space_reflections(&mut self) {
         self.ssr = None;
     }
@@ -356,7 +388,9 @@ impl PostFx {
     /// post-effect context. `view` is right-handed and `projection` is
     /// `perspective`'s infinite reversed-Z form with the frame's jitter
     /// applied; `previous` is the view's camera history, the previous
-    /// camera.
+    /// camera. `traced` is whether Crystal SSR runs this frame
+    /// (`screen_space_reflections`): only then are the normal and the
+    /// material it traces from held and written.
     #[allow(clippy::too_many_arguments)]
     pub fn begin(
         &mut self,
@@ -369,6 +403,7 @@ impl PostFx {
         view: Mat4,
         projection: Mat4,
         previous: Option<CameraFrame>,
+        traced: bool,
         timing: Option<&crate::timing::GpuTiming>,
     ) {
         if self
@@ -378,7 +413,15 @@ impl PostFx {
         {
             self.inputs = Some(Inputs::new(device, size));
         }
-        let inputs = self.inputs.as_ref().unwrap();
+        let inputs = self.inputs.as_mut().unwrap();
+        if !traced {
+            // With the group that binds what the pass read for them.
+            inputs.traced = None;
+            self.traced_pass.group = None;
+        } else if inputs.traced.is_none() {
+            inputs.traced = Some(Traced::new(device, size));
+        }
+        let inputs = &*inputs;
         let near = projection.w_axis.z;
         crate::counters::write_buffer(
             queue,
@@ -386,31 +429,36 @@ impl PostFx {
             0,
             bytemuck::cast_slice(&[near, FAR_PLANE, 0., 0.]),
         );
-        let resource = |binding, view| wgpu::BindGroupEntry {
-            binding,
-            resource: wgpu::BindingResource::TextureView(view),
+        let resource = |binding, view| (binding, wgpu::BindingResource::TextureView(view));
+        let pass = if traced {
+            &mut self.traced_pass
+        } else {
+            &mut self.temporal_pass
         };
         // Not in a planning pass whose pipeline is still compiling.
-        if let Some(prepare) = self.prepare.get(&self.compiler, "DiligentFX inputs", || {
-            Self::prepare_pipeline
+        if let Some(pipeline) = pass.pipeline.get(&self.compiler, "DiligentFX inputs", || {
+            move |creator: &Creator<'_>| Self::inputs_pipeline(creator, traced)
         }) {
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("DiligentFX inputs"),
-                layout: &prepare.get_bind_group_layout(0),
-                entries: &[
+            // What both programs read, then what only the traced surface
+            // needs.
+            let mut entries = vec![
+                resource(3, &t.motion),
+                resource(4, surface.depth),
+                (5, self.planes.as_entire_binding()),
+            ];
+            if traced {
+                entries.extend([
                     resource(0, &t.normal),
                     resource(1, &t.material),
                     resource(2, &t.f0),
-                    resource(3, &t.motion),
-                    resource(4, surface.depth),
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: self.planes.as_entire_binding(),
-                    },
                     resource(6, &t.depth),
                     resource(7, surface.receivers),
-                ],
-            });
+                ]);
+            }
+            let group = pass
+                .group
+                .get_or_insert_with(|| CachedGroup::new(pipeline.get_bind_group_layout(0)))
+                .get(device, "DiligentFX inputs", &entries);
             let attachment = |view| {
                 Some(wgpu::RenderPassColorAttachment {
                     view,
@@ -422,14 +470,17 @@ impl PostFx {
                     },
                 })
             };
+            let color_attachments: Vec<_> = inputs
+                .traced
+                .iter()
+                .flat_map(|traced| [&traced.normal, &traced.material])
+                .chain([&inputs.motion])
+                .map(attachment)
+                .collect();
             let depth = &inputs.depth[(self.frame_index & 1) as usize];
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("DiligentFX inputs"),
-                color_attachments: &[
-                    attachment(&inputs.normal),
-                    attachment(&inputs.material),
-                    attachment(&inputs.motion),
-                ],
+                color_attachments: &color_attachments,
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
                     depth_ops: Some(wgpu::Operations {
@@ -441,9 +492,9 @@ impl PostFx {
                 timestamp_writes: timing.and_then(|t| t.render_pass("DiligentFX inputs")),
                 ..Default::default()
             });
-            pass.set_pipeline(prepare);
-            pass.set_bind_group(0, &group, &[]);
-            pass.draw(0..3, 0..1);
+            render_pass.set_pipeline(pipeline);
+            render_pass.set_bind_group(0, group, &[]);
+            render_pass.draw(0..3, 0..1);
         }
 
         let depth_view = &inputs.depth[(self.frame_index & 1) as usize];
@@ -517,6 +568,10 @@ impl PostFx {
         timing: Option<&crate::timing::GpuTiming>,
     ) -> &wgpu::TextureView {
         let inputs = self.inputs.as_ref().expect("PostFx::begin");
+        let traced = inputs
+            .traced
+            .as_ref()
+            .expect("PostFx::begin with the traced inputs");
         let feature_flags = if half_resolution {
             FeatureFlags::HALF_RESOLUTION
         } else {
@@ -538,8 +593,8 @@ impl PostFx {
             post_fx_context: &mut self.context,
             color_buffer_srv: radiance,
             depth_buffer_srv: depth_view,
-            normal_buffer_srv: &inputs.normal,
-            material_buffer_srv: &inputs.material,
+            normal_buffer_srv: &traced.normal,
+            material_buffer_srv: &traced.material,
             motion_vectors_srv: &inputs.motion,
             ssr_attribs: &ssr_attribs(),
             pass_timestamps: Some(&timestamps),

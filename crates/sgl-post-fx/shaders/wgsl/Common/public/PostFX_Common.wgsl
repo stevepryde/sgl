@@ -118,6 +118,21 @@ fn ClampScreenCoord(PixelCoord: vec2<i32>, Dimension: vec2<i32>) -> vec2<i32>
     return clamp(PixelCoord, vec2<i32>(0, 0), Dimension - vec2<i32>(1, 1));
 }
 
+// PROVENANCE.md DFX-65: the previous frame's depth, loaded from the caller's
+// depth buffer (PostFXContext::GetPreviousDepth). Under the context's
+// HALF_PRECISION_DEPTH it is rounded to the R16Unorm steps that hold the
+// reprojected depth, as upstream's R16Unorm copy of it was, so the two
+// depths of one surface still compare equal.
+fn LoadPreviousDepth(Texture: texture_depth_2d, Location: vec2<i32>) -> f32
+{
+    let Depth = HlslLoadDepth(Texture, Location, 0);
+#if POSTFX_OPTION_HALF_PRECISION_DEPTH
+    return round(Depth * 65535.0) / 65535.0;
+#else
+    return Depth;
+#endif
+}
+
 fn ComputeSpatialWeight(Distance: f32, Sigma: f32) -> f32
 {
     return exp(-(Distance) / (2.0 * Sigma * Sigma));

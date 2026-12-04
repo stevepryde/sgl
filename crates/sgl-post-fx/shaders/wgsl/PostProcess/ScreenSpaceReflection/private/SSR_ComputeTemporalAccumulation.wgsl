@@ -26,7 +26,8 @@
 @group(0) @binding(5) var g_TextureCurrRadiance: texture_2d<f32>;
 @group(0) @binding(6) var g_TextureCurrVariance: texture_2d<f32>;
 
-@group(0) @binding(7) var g_TexturePrevDepth: texture_2d<f32>;
+// PROVENANCE.md DFX-65: the caller's previous depth buffer, a depth texture.
+@group(0) @binding(7) var g_TexturePrevDepth: texture_depth_2d;
 @group(0) @binding(8) var g_TexturePrevRadiance: texture_2d<f32>;
 @group(0) @binding(9) var g_TexturePrevVariance: texture_2d<f32>;
 
@@ -91,7 +92,7 @@ fn LoadExpectedPrevDepth(PixelCoord: vec2<i32>) -> f32
 
 fn LoadPrevDepth(PixelCoord: vec2<i32>) -> f32
 {
-    return HlslLoad(g_TexturePrevDepth, PixelCoord, 0).x;
+    return LoadPreviousDepth(g_TexturePrevDepth, PixelCoord);
 }
 
 fn LoadHitDepth(PixelCoord: vec2<i32>) -> f32

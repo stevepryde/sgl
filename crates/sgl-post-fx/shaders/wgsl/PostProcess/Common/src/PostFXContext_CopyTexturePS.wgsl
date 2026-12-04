@@ -3,9 +3,9 @@
 // f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b). Copyright Diligent Graphics LLC,
 // licensed under the Apache License, Version 2.0 (vendor/DiligentFX/License.txt).
 // Modified: translated from HLSL to WGSL; see crates/sgl-post-fx/README.md.
-// WGSL: g_Texture's type is a permutation. CopyTextureDepth and
-// ComputePreviousDepth read depth buffers, which bind as depth textures
-// (COPY_TEXTURE_DEPTH); CopyTextureColor reads a float texture.
+// WGSL: g_Texture's type is a permutation. CopyTextureDepth reads depth
+// buffers, which bind as depth textures (COPY_TEXTURE_DEPTH);
+// CopyTextureColor reads a float texture.
 
 struct PSInput
 {

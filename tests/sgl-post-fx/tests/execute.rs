@@ -2728,7 +2728,7 @@ fn half_precision_depth_device() -> Option<(wgpu::Device, wgpu::Queue)> {
 }
 
 #[test]
-fn toggling_half_precision_depth_recreates_the_depths() {
+fn toggling_half_precision_depth_recreates_the_reprojected_depth() {
     let Some((device, queue)) = half_precision_depth_device() else {
         return;
     };
@@ -2766,16 +2766,11 @@ fn toggling_half_precision_depth_recreates_the_depths() {
         } else {
             wgpu::TextureFormat::R32Float
         };
-        for (name, view) in [
-            ("reprojected", context.get_reprojected_depth()),
-            ("previous", context.get_previous_depth()),
-        ] {
-            assert_eq!(
-                view.texture().format(),
-                expected,
-                "frame {index}: {name} depth"
-            );
-        }
+        assert_eq!(
+            context.get_reprojected_depth().texture().format(),
+            expected,
+            "frame {index}: reprojected depth"
+        );
         let curr = camera(true, index);
         let prev = camera(true, index.saturating_sub(1));
         // wgpu's validation panics if a pipeline targets another format.
@@ -2949,9 +2944,9 @@ fn context_alternates_writable_caller_and_inline_cameras() {
 
 // Defect: the unchanged render-size fast path leaves the previous output
 // dimensions visible to callers. An output-only resize must be reported
-// immediately while preserving the render-size depth resources.
+// immediately while preserving the render-size depth resource.
 #[test]
-fn context_tracks_output_only_resizes_without_rebuilding_depths() {
+fn context_tracks_output_only_resizes_without_rebuilding_the_depth() {
     let Some((device, queue)) = device() else {
         return;
     };
@@ -2966,7 +2961,6 @@ fn context_tracks_output_only_resizes_without_rebuilding_depths() {
     let flags = post_fx_context::FeatureFlags::TEMPORAL_UPSCALING;
     context.prepare_resources(&device, &first, flags);
     let depth = context.get_reprojected_depth().clone();
-    let previous = context.get_previous_depth().clone();
     let resized = FrameDesc {
         index: 8,
         output_width: 192,
@@ -2979,11 +2973,6 @@ fn context_tracks_output_only_resizes_without_rebuilding_depths() {
         context.get_reprojected_depth(),
         &depth,
         "output resize keeps the render-size depth resource"
-    );
-    assert_eq!(
-        context.get_previous_depth(),
-        &previous,
-        "output resize keeps the render-size previous depth resource"
     );
 }
 
@@ -3279,3 +3268,6 @@ fn a_repeated_frame_index_keeps_history() {
         );
     }
 }
+
+#[path = "support/frame_work.rs"]
+mod frame_work;

@@ -427,7 +427,11 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         ),
         (
             post_fx::INPUTS.name,
-            vec![FULLSCREEN_VS_ENTRY, post_fx::FS_MAIN_ENTRY],
+            vec![
+                FULLSCREEN_VS_ENTRY,
+                post_fx::FS_MAIN_ENTRY,
+                post_fx::FS_TEMPORAL_ENTRY,
+            ],
         ),
         (
             source::COMPLETION.name,

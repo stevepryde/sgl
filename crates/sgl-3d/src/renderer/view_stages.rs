@@ -479,6 +479,10 @@ pub(super) fn finish_view(
             glam::Mat4::from_cols_array_2d(&camera.view),
             glam::Mat4::from_cols_array_2d(&camera.proj),
             history.previous_camera,
+            // Crystal SSR's inputs, in the frames it runs in.
+            ctx.effective
+                .screen_space
+                .is_some_and(|ssr| ssr.method == ReflectionMethod::Crystal),
             timing,
         );
     }

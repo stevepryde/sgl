@@ -110,6 +110,9 @@ struct RenderTechniqueKey {
     render_tech: RenderTech,
     feature_flags: FeatureFlags,
     use_reverse_depth: bool,
+    /// The context's `HALF_PRECISION_DEPTH`, whose steps the previous depth
+    /// is rounded to (PROVENANCE.md DFX-65).
+    half_precision_depth: bool,
 }
 
 const DEPTH_HIERARCHY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
@@ -162,6 +165,7 @@ pub struct ScreenSpaceReflection {
 
     feature_flags: FeatureFlags,
     use_reverse_depth: bool,
+    half_precision_depth: bool,
 
     /// Seconds since the transition restarted, summed from
     /// `RenderAttributes::frame_time` (`m_FrameTimer`; PROVENANCE.md
@@ -308,6 +312,7 @@ impl ScreenSpaceReflection {
             back_buffer_height: 0,
             feature_flags: FeatureFlags::NONE,
             use_reverse_depth: false,
+            half_precision_depth: false,
             frame_timer: None,
             last_frame_idx: None,
             history_reset: false,
@@ -348,6 +353,9 @@ impl ScreenSpaceReflection {
         let use_reverse_depth = post_fx_context
             .get_feature_flags()
             .contains(post_fx_context::FeatureFlags::REVERSED_DEPTH);
+        self.half_precision_depth = post_fx_context
+            .get_feature_flags()
+            .contains(post_fx_context::FeatureFlags::HALF_PRECISION_DEPTH);
         if self.feature_flags != feature_flags || self.use_reverse_depth != use_reverse_depth {
             if self.feature_flags.contains(FeatureFlags::HALF_RESOLUTION)
                 != feature_flags.contains(FeatureFlags::HALF_RESOLUTION)
@@ -574,6 +582,17 @@ impl ScreenSpaceReflection {
             self.compute_hierarchical_depth_buffer(render_attribs);
             self.compute_stencil_mask_and_extract_roughness(render_attribs);
             self.compute_downsampled_stencil_mask(render_attribs);
+            // PROVENANCE.md DFX-65: the intersection's rays are the noise's
+            // only reader, so the frame's noise is drawn for it.
+            render_attribs.post_fx_context.compute_blue_noise_texture(
+                &mut TextureOperationAttribs {
+                    device: render_attribs.device,
+                    device_context: render_attribs.device_context,
+                    timestamp_writes: render_attribs
+                        .pass_timestamps
+                        .and_then(|timestamps| timestamps("ComputeBlueNoiseTexture")),
+                },
+            );
             self.compute_intersection(render_attribs);
             self.classify_denoiser_tiles(render_attribs);
             self.compute_spatial_reconstruction(render_attribs);
@@ -618,6 +637,7 @@ impl ScreenSpaceReflection {
                 render_tech,
                 feature_flags: self.feature_flags,
                 use_reverse_depth: self.use_reverse_depth,
+                half_precision_depth: self.half_precision_depth,
             })
             .or_default()
     }
@@ -627,6 +647,7 @@ impl ScreenSpaceReflection {
             render_tech,
             feature_flags: self.feature_flags,
             use_reverse_depth: self.use_reverse_depth,
+            half_precision_depth: self.half_precision_depth,
         }]
     }
 
@@ -640,6 +661,10 @@ impl ScreenSpaceReflection {
             // TextureSubresourceViews
             ("SUPPORTED_SHADER_SRV", "1"),
             ("SSR_OPTION_INVERTED_DEPTH", flag(self.use_reverse_depth)),
+            (
+                "POSTFX_OPTION_HALF_PRECISION_DEPTH",
+                flag(self.half_precision_depth),
+            ),
             (
                 "SSR_OPTION_PREVIOUS_FRAME",
                 flag(self.feature_flags.contains(FeatureFlags::PREVIOUS_FRAME)),
@@ -734,7 +759,8 @@ impl ScreenSpaceReflection {
                 (5, Resource::Texture),
                 (6, Resource::Texture),
                 (7, Resource::Texture),
-                (9, Resource::Texture),
+                // DFX-65: the caller's previous depth buffer.
+                (9, Resource::DepthTexture),
             ];
             if self.feature_flags.contains(FeatureFlags::HALF_RESOLUTION) {
                 // DFX-62: the full-resolution eligibility mask.
@@ -854,7 +880,8 @@ impl ScreenSpaceReflection {
                         (4, Resource::Texture),
                         (5, Resource::Texture),
                         (6, Resource::Texture),
-                        (7, Resource::Texture),
+                        // DFX-65: the caller's previous depth buffer.
+                        (7, Resource::DepthTexture),
                         (8, Resource::FilterableTexture),
                         (9, Resource::FilterableTexture),
                         (10, Resource::Sampler { filtering: true }),

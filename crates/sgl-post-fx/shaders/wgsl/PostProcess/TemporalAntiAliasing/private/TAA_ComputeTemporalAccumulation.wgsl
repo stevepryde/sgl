@@ -78,7 +78,8 @@ struct CameraAttribsPair
 // PROVENANCE.md DFX-13: the motion vectors, of which the resolve finds the closest.
 @group(0) @binding(4) var g_TextureMotion: texture_2d<f32>;
 @group(0) @binding(5) var g_TextureCurrDepth: texture_2d<f32>;
-@group(0) @binding(6) var g_TexturePrevDepth: texture_2d<f32>;
+// PROVENANCE.md DFX-65: the caller's previous depth buffer, a depth texture.
+@group(0) @binding(6) var g_TexturePrevDepth: texture_depth_2d;
 
 @group(0) @binding(7) var g_TexturePrevColor_sampler: sampler;
 
@@ -113,6 +114,24 @@ struct PixelStatistic
     // and the whole 3x3's.
     Min:      vec3<f32>,
     Max:      vec3<f32>,
+    // PROVENANCE.md DFX-65: the pixel's own colour, which the neighbourhood's
+    // loads include.
+    Center:   vec3<f32>,
+}
+
+// PROVENANCE.md DFX-65: the depth buffer's 3x3 neighbourhood of a pixel,
+// loaded once for the closest-motion search (DFX-13) and the adaptive depth
+// test.
+struct DepthNeighborhood
+{
+    // The pixel's own depth.
+    Center:       f32,
+    // The smallest and largest depths of the nine.
+    Min:          f32,
+    Max:          f32,
+    // DFX-13: the texel of the depth closest to the camera, the pixel's own
+    // where none is nearer than the far plane.
+    ClosestCoord: vec2<i32>,
 }
 
 fn RGBToYCoCg(RGB: vec3<f32>) -> vec3<f32>
@@ -176,10 +195,11 @@ fn SampleCurrDepth(PixelCoord: vec2<i32>) -> f32
 
 fn SamplePrevDepth(PixelCoord: vec2<i32>) -> f32
 {
-    return HlslLoad(g_TexturePrevDepth, PixelCoord, 0).x;
+    return LoadPreviousDepth(g_TexturePrevDepth, PixelCoord);
 }
 
-// PROVENANCE.md DFX-13: ComputeClosestMotion.fx's SampleDepth, SampleMotion and SampleClosestMotion.
+// PROVENANCE.md DFX-13: ComputeClosestMotion.fx's SampleDepth, SampleMotion and, in
+// LoadDepthNeighborhood, SampleClosestMotion.
 fn SampleDepth(PixelCoord: vec2<i32>) -> f32
 {
     return HlslLoadDepth(g_TextureDepth, PixelCoord, 0);
@@ -190,10 +210,15 @@ fn SampleMotion(PixelCoord: vec2<i32>) -> vec2<f32>
     return HlslLoad(g_TextureMotion, PixelCoord, 0).xy;
 }
 
-fn SampleClosestMotion(PixelCoord: vec2<i32>) -> vec2<f32>
+// ComputeClosestMotion.fx's search, which also keeps the pixel's own depth
+// and the neighbourhood's range (DFX-65).
+fn LoadDepthNeighborhood(PixelCoord: vec2<i32>) -> DepthNeighborhood
 {
     var ClosestDepth: f32 = DepthFarPlane;
     var ClosestCoord = PixelCoord;
+    var Center = 0.0;
+    var MinDepth = 1.0;
+    var MaxDepth = 0.0;
     // DFX-42: neighbours clamp to the screen, as the clamp-to-edge samplers of Godot's and Bevy's
     // closest-velocity searches do. An out-of-bounds load returns 0, the nearest conventional
     // depth, whose motion would load as 0 too.
@@ -206,6 +231,12 @@ fn SampleClosestMotion(PixelCoord: vec2<i32>) -> vec2<f32>
         {
             let Coord = ClampScreenCoord(PixelCoord + vec2<i32>(x, y), Dimension);
             let NeighborDepth = SampleDepth(Coord);
+            MinDepth = min(MinDepth, NeighborDepth);
+            MaxDepth = max(MaxDepth, NeighborDepth);
+            if (x == 0 && y == 0)
+            {
+                Center = NeighborDepth;
+            }
 #if POSTFX_OPTION_INVERTED_DEPTH
             if (NeighborDepth > ClosestDepth)
 #else
@@ -218,13 +249,14 @@ fn SampleClosestMotion(PixelCoord: vec2<i32>) -> vec2<f32>
         }
     }
 
-    return SampleMotion(ClosestCoord);
+    return DepthNeighborhood(Center, MinDepth, MaxDepth, ClosestCoord);
 }
 
-// PROVENANCE.md DFX-14.
-fn SamplePrevMotion(PixelCoord: vec2<i32>) -> vec2<f32>
+// PROVENANCE.md DFX-14: the previous frame's closest motion, NDC, in XY; its
+// holds in ZW under the adaptive history.
+fn SamplePrevMotionAndHolds(PixelCoord: vec2<i32>) -> vec4<f32>
 {
-    return HlslLoad(g_TexturePrevMotion, PixelCoord, 0).xy * F3NDC_XYZ_TO_UVD_SCALE.xy;
+    return HlslLoad(g_TexturePrevMotion, PixelCoord, 0);
 }
 
 // PROVENANCE.md DFX-14: Godot's clip_aabb (taa_resolve.glsl, after Playdead's
@@ -338,6 +370,7 @@ fn SamplePrevColor(Position: vec2<f32>) -> vec4<f32>
 
 // Welford's online algorithm:
 //  https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance
+// PixelCoord is on the screen, so its own texel is the neighbourhood's centre.
 fn ComputePixelStatisticYCoCgSDR(PixelCoord: vec2<i32>) -> PixelStatistic
 {
     var Desc: PixelStatistic;
@@ -357,6 +390,9 @@ fn ComputePixelStatisticYCoCgSDR(PixelCoord: vec2<i32>) -> PixelStatistic
             let Location = ClampScreenCoord(PixelCoord + vec2<i32>(x, y), vec2<i32>(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy));
             let HDRColor = SampleCurrColor(Location);
             let SDRColor = RGBToYCoCg(HDRToSDR(HDRColor));
+            if (x == 0 && y == 0) {
+                Desc.Center = SDRColor;
+            }
 #if TAA_OPTION_GAUSSIAN_WEIGHTING
             let Weight = exp(-3.0 * f32(x * x + y * y) / ((f32(StatisticRadius) + 1.0) * (f32(StatisticRadius) + 1.0)));
 #else
@@ -419,10 +455,11 @@ fn AdaptiveDepth(depth:f32, camera:CameraAttribs)->f32 {
 // where W > 0), projected by the previous camera. At or beyond the near
 // plane (1 or more) where the motion is invalid or the surface was on or
 // behind the previous camera's plane (DFX-32), so it is never usable.
-fn AdaptiveMotionExpectedDepth(p:vec2<i32>)->f32 {
+// `depth` is the pixel's own depth (DFX-65).
+fn AdaptiveMotionExpectedDepth(p:vec2<i32>,depth:f32)->f32 {
     let depth_motion=HlslLoad(g_TextureMotion,p,0).zw;
     let previous_projection=cbCameraAttribs.g_PrevCamera.mProj;
-    let previous_z=DepthToCameraZ(SampleDepth(p),cbCameraAttribs.g_CurrCamera.mProj)+depth_motion.x;
+    let previous_z=DepthToCameraZ(depth,cbCameraAttribs.g_CurrCamera.mProj)+depth_motion.x;
     let previous_w=previous_projection[2][3]*previous_z+previous_projection[3][3];
     if !(depth_motion.y>0.) || !(previous_w>0.) {
         return 1.;
@@ -441,7 +478,9 @@ fn AdaptiveEvidence(expected:f32,history:f32,history_min:f32,history_max:f32,jit
 // reprojection (exact in f32, for static surfaces) or the surface's own depth
 // motion (for surfaces whose view depth changed otherwise). Filament instead
 // skips the test on object motion (PROVENANCE.md, Motion-adaptive TAA).
-fn AdaptiveDisocclusion(position:vec2<f32>,previous_position:vec2<f32>,motion_pixels:f32)->f32 {
+// `depths` is the current depth's neighbourhood of the pixel (DFX-65), whose
+// bounds normalize to the neighbourhood's: the normalization is monotonic.
+fn AdaptiveDisocclusion(position:vec2<f32>,previous_position:vec2<f32>,motion_pixels:f32,depths:DepthNeighborhood)->f32 {
     let camera=cbCameraAttribs.g_CurrCamera;
     let previous_camera=cbCameraAttribs.g_PrevCamera;
     let size=vec2<i32>(camera.f4ViewportSize.xy);
@@ -456,23 +495,24 @@ fn AdaptiveDisocclusion(position:vec2<f32>,previous_position:vec2<f32>,motion_pi
     // The context's sentinel for a point on/behind the previous camera
     // is its near depth (DFX-32), never usable previous-frame history.
     let camera_expected=AdaptiveDepth(SampleCurrDepth(p),previous_camera);
-    let motion_expected=AdaptiveMotionExpectedDepth(p);
+    let motion_expected=AdaptiveMotionExpectedDepth(p,depths.Center);
     if camera_expected>=1. && motion_expected>=1. {
         return 1.;
     }
-    let history=AdaptiveDepth(SamplePrevDepth(h),previous_camera);
-    var current_min=1.;
-    var current_max=0.;
+    let current_bounds=vec2(AdaptiveDepth(depths.Min,camera),AdaptiveDepth(depths.Max,camera));
+    let current_min=min(1.,min(current_bounds.x,current_bounds.y));
+    let current_max=max(0.,max(current_bounds.x,current_bounds.y));
+    // The history's own texel, `h`, is its neighbourhood's centre.
+    var history=0.;
     var history_min=1.;
     var history_max=0.;
     const DEPTH_RADIUS:i32=1;
     for (var y=-DEPTH_RADIUS;y<=DEPTH_RADIUS;y++) {
         for (var x=-DEPTH_RADIUS;x<=DEPTH_RADIUS;x++) {
-            let offset=vec2(x,y);
-            let current=AdaptiveDepth(SampleDepth(ClampScreenCoord(p+offset,size)),camera);
-            let previous=AdaptiveDepth(SamplePrevDepth(ClampScreenCoord(h+offset,size)),previous_camera);
-            current_min=min(current_min,current);
-            current_max=max(current_max,current);
+            let previous=AdaptiveDepth(SamplePrevDepth(ClampScreenCoord(h+vec2(x,y),size)),previous_camera);
+            if x==0 && y==0 {
+                history=previous;
+            }
             history_min=min(history_min,previous);
             history_max=max(history_max,previous);
         }
@@ -483,7 +523,7 @@ fn AdaptiveDisocclusion(position:vec2<f32>,previous_position:vec2<f32>,motion_pi
     // neighbourhood with no sky where every previous texel was sky, is a
     // disocclusion however little the depths differ. Requiring the whole
     // neighbourhood keeps jitter at a silhouette from flipping it.
-    let sky=AdaptiveDepth(SampleDepth(p),camera)==0.;
+    let sky=AdaptiveDepth(depths.Center,camera)==0.;
     if (sky && history_min>0.) || (current_min>0. && history_max==0.) {
         return 1.;
     }
@@ -563,7 +603,10 @@ fn ComputePlaceholderPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
 fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
 {
     let Position = VSOut.f4PixelPos.xy;
-    let ClosestMotion = SampleClosestMotion(vec2<i32>(Position.xy));
+    // PROVENANCE.md DFX-13, DFX-65: the motion of the closest depth in the
+    // pixel's 3x3 neighbourhood, which the adaptive depth test reads again.
+    let Depths = LoadDepthNeighborhood(vec2<i32>(Position.xy));
+    let ClosestMotion = SampleMotion(Depths.ClosestCoord);
     let Motion = ClosestMotion * F3NDC_XYZ_TO_UVD_SCALE.xy;
 #if TAA_OPTION_MOTION_ADAPTIVE_HISTORY
     let reset_motion=vec4(ClosestMotion,TAA_ADAPTIVE_HOLD_FRAMES,0.);
@@ -590,26 +633,26 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     // get_factor_disocclusion), the share of history rejected by the
     // difference in pixels between this pixel's motion and the previous
     // frame's motion where it was.
-    let MotionDiffPixels = (Motion - SamplePrevMotion(vec2<i32>(PrevPosition))) * cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy;
+    // DFX-65: the previous frame's closest motion (XY) and, under the
+    // adaptive history, its holds (ZW), in one load.
+    let PrevMotionAndHolds = SamplePrevMotionAndHolds(vec2<i32>(PrevPosition));
+    let MotionDiffPixels = (Motion - PrevMotionAndHolds.xy * F3NDC_XYZ_TO_UVD_SCALE.xy) * cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy;
     let MotionDiffRejection = saturate((length(MotionDiffPixels) - TAA_MOTION_DIFF_THRESHOLD_PIXELS) * TAA_MOTION_DIFF_REJECTION_PER_PIXEL);
-    // PROVENANCE.md DFX-19: nothing moved at a still pixel, and the depth buffers differ only by
-    // their jitter, which on sub-pixel geometry would reject its history every few frames.
-    let DepthFactor = select(ComputeDepthDisocclusion(Position, PrevPosition), 1.0, IsStill);
 
-    let RGBHDRCurrColor = SampleCurrColor(vec2<i32>(Position));
     let RGBHDRPrevColor = SamplePrevColor(PrevPosition);
-
-    let YCoCgSDRCurrColor = RGBToYCoCg(HDRToSDR(RGBHDRCurrColor.xyz));
     let YCoCgSDRPrevColor = RGBToYCoCg(HDRToSDR(RGBHDRPrevColor.xyz));
 
     if (g_TAAAttribs.SkipRejection != 0u)
     {
-        let RGBHDROutput = SDRToHDR(YCoCgToRGB(mix(YCoCgSDRCurrColor, YCoCgSDRPrevColor, RGBHDRPrevColor.a)));
+        let YCoCgSDRColor = RGBToYCoCg(HDRToSDR(SampleCurrColor(vec2<i32>(Position))));
+        let RGBHDROutput = SDRToHDR(YCoCgToRGB(mix(YCoCgSDRColor, YCoCgSDRPrevColor, RGBHDRPrevColor.a)));
         return PSOutput(vec4<f32>(RGBHDROutput, ComputeCorrectedAlpha(RGBHDRPrevColor.a, false)), reset_motion);
     }
 
     let VarianceGamma = ComputeVarianceGamma(length(Motion));
+    // DFX-65: the neighbourhood's loads include the pixel's own colour.
     let PixelStat = ComputePixelStatisticYCoCgSDR(vec2<i32>(Position.xy));
+    let YCoCgSDRCurrColor = PixelStat.Center;
     // PROVENANCE.md, Motion-adaptive TAA (#792): Filament intersects the
     // variance box with the min/max box, so the history the resolve blends
     // stays within the range of what the neighbourhood holds, which the
@@ -625,8 +668,8 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
 
 #if TAA_OPTION_MOTION_ADAPTIVE_HISTORY
     let motion_pixels=length(Motion*cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy);
-    let disocclusion=AdaptiveDisocclusion(Position,PrevPosition,motion_pixels);
-    let previous_holds=HlslLoad(g_TexturePrevMotion,vec2<i32>(PrevPosition),0).zw;
+    let disocclusion=AdaptiveDisocclusion(Position,PrevPosition,motion_pixels,Depths);
+    let previous_holds=PrevMotionAndHolds.zw;
     // Preserve continuous confidence: an arbitrarily small f32 depth
     // residual must not become a full twelve-frame recovery event.
     var hold=max(max(previous_holds.x-1.,0.),disocclusion*TAA_ADAPTIVE_HOLD_FRAMES);
@@ -680,6 +723,10 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     // (blend_factor = RPC_16 + factor_disocclusion), so history keeps at most
     // the cap less the rejection. DiligentFX's confidence still ramps the
     // weight up after a reset, and the rejection does not compound with it.
+    // PROVENANCE.md DFX-19: nothing moved at a still pixel, and the depth buffers differ only by
+    // their jitter, which on sub-pixel geometry would reject its history every few frames.
+    // The adaptive history has its own depth test (AdaptiveDisocclusion).
+    let DepthFactor = select(ComputeDepthDisocclusion(Position, PrevPosition), 1.0, IsStill);
     let Alpha = min(RGBHDRPrevColor.a * DepthFactor, max(ComputeMaxAlpha(IsStill) - MotionDiffRejection, 0.0));
     let RGBHDROutput = SDRToHDR(YCoCgToRGB(mix(YCoCgSDRCurrColor, YCoCgSDRClampedColor, Alpha)));
     return PSOutput(vec4<f32>(RGBHDROutput, ComputeCorrectedAlpha(Alpha, IsStill)), reset_motion);
