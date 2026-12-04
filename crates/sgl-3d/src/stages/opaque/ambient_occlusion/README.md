@@ -68,6 +68,19 @@ The default small-radius fade, projected-normal 0.05 adjustment, pixel minimum
   output holds the visibility alone and explicitly saturates the integer to
   255, matching R8Uint typed-UAV
   conversion ([Direct3D 11.3 §3.2.3.13](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm#3.2.3.13)). Consumers divide the integer by 255.
+- The sky (working depth 65504, `view_depth`'s clamp, which a surface past
+  65504 m shares) takes visibility 1 and no edges without a horizon search,
+  as DiligentFX's XeGTAO-based SSAO skips background pixels
+  ([`SSAO_ComputeAmbientOcclusion.fx` at f26cfe5](https://github.com/DiligentGraphics/DiligentFX/blob/f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b/Shaders/PostProcess/ScreenSpaceAmbientOcclusion/private/SSAO_ComputeAmbientOcclusion.fx),
+  `IsBackground`) and upstream's disabled early-out writes 1. Bit 16 of the
+  working word marks it. The denoiser weighs only neighbours of its pixel's
+  own kind, surface or sky (SGL3D's own): upstream's leak (threshold 2.5,
+  strength 0.5) otherwise gives a pixel with three or four edges up to a
+  third of each neighbour across them, which at a silhouette's tip or
+  corner is the sky's. Between surfaces the denoiser is unchanged.
+- A normal along a slice's axis projects to nothing, and upstream divides by
+  that length; the port divides by at least 1e-6, so the slice's cosine is 0
+  rather than NaN, which WGSL lets a compiler assume never occurs.
 - `XeGTAO_ClampDepth` uses `#ifdef XE_GTAO_USE_HALF_FLOAT_PRECISION` even when the
   selected mode defines it as zero. Its resulting 65504 clamp is preserved.
 - `NoiseIndex` follows the camera history frame count in every AA mode. The

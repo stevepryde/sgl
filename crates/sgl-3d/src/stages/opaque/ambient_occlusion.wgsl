@@ -23,6 +23,15 @@ const MOST_STEPS: u32 = 3u;
 const SAMPLE_DISTRIBUTION_POWER: f32 = 2.0;
 // The Hilbert curve's tile, texels across: hilbert_lut's extent.
 const HILBERT_WIDTH: u32 = 64u;
+// The view depth the working depth gives the sky (view_depth's clamp, the
+// largest half float). A surface past it reads as sky too: the clamp
+// already made the two one depth.
+const SKY_VIEW_DEPTH: f32 = 65504.0;
+// The least length a normal projected into a slice's plane is divided by. A
+// normal along the slice's axis projects to nothing, and 0/0 is NaN, which
+// WGSL lets a compiler assume never happens; that slice then counts only
+// the 0.05 its projected length is raised to below, whatever its angle.
+const LEAST_PROJECTED_LENGTH: f32 = 1e-6;
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var raw_depth: texture_depth_2d;
 @group(0) @binding(2) var input_depth: texture_2d<f32>;
@@ -44,13 +53,13 @@ fn depth_at(q:vec2<i32>,mip:u32)->f32 {
 fn position(uv:vec2<f32>,z:f32)->vec3<f32> { return vec3((p.ndc_mul*uv+p.ndc_add)*z,z); }
 fn view_depth(q:vec2<u32>)->f32 {
     let d=textureLoad(raw_depth,vec2<i32>(min(q,p.size-1u)),0);
-    var z=65504.0;
+    var z=SKY_VIEW_DEPTH;
     if d>0.0 {
         z=p.depth_unpack.x/(p.depth_unpack.y-d);
     }
     // Upstream ClampDepth uses #ifdef XE_GTAO_USE_HALF_FLOAT_PRECISION,
     // even when the selected FP32 mode defines that macro to zero.
-    return clamp(z,0.0,65504.0);
+    return clamp(z,0.0,SKY_VIEW_DEPTH);
 }
 fn filter_depth(d:vec4<f32>)->f32 {
     let weights=xegtao_depth_filter_weights(d,max(max(d.x,d.y),max(d.z,d.w)),p.radius);
@@ -134,6 +143,14 @@ fn main_pass(@builtin(global_invocation_id) id:vec3<u32>) {
     if any(id.xy>=p.size) { return; }
     let q=vec2<i32>(id.xy);
     var z=depth_at(q,0u);
+    // Nothing at the sky is occluded: it takes full visibility without a
+    // search, and no edges, as DiligentFX's SSAO skips background pixels
+    // (ambient_occlusion/README.md). Its mark keeps the denoiser from
+    // blending it into a surface.
+    if z>=SKY_VIEW_DEPTH {
+        textureStore(output_ao,q,vec4(pack_working(working_visibility(1.0),0u)|WORKING_SKY,0u,0u,0u));
+        return;
+    }
     let edges=xegtao_edges(z,vec4(depth_at(q+vec2(-1,0),0u),depth_at(q+vec2(1,0),0u),depth_at(q+vec2(0,-1),0u),depth_at(q+vec2(0,1),0u)));
     let packed=xegtao_pack_edges(edges);
     z*=0.99999;
@@ -161,7 +178,7 @@ fn main_pass(@builtin(global_invocation_id) id:vec3<u32>) {
         let projected=normal-axis*dot(normal,axis);
         let sign_norm=sign(dot(ortho,projected));
         var projected_length=length(projected);
-        let cos_norm=sat(dot(projected,view_vec)/projected_length);
+        let cos_norm=sat(dot(projected,view_vec)/max(projected_length,LEAST_PROJECTED_LENGTH));
         let n=sign_norm*fast_acos(cos_norm);
         let low=vec2(cos(n+1.57079632679489661923),cos(n-1.57079632679489661923));
         var horizon=low;
@@ -189,12 +206,17 @@ fn main_pass(@builtin(global_invocation_id) id:vec3<u32>) {
         visibility+=projected_length*(arc0+arc1);
     }
     visibility=max(0.03,pow(visibility/f32(slices),2.2));
-    textureStore(output_ao,q,vec4(pack_working(u32(sat(visibility/1.5)*255.0+0.5),packed),0u,0u,0u));
+    textureStore(output_ao,q,vec4(pack_working(working_visibility(visibility),packed),0u,0u,0u));
 }
+// XeGTAO_OutputWorkingTerm's 8-bit visibility over 0 to 1.5, its working scale.
+fn working_visibility(visibility:f32)->u32 { return u32(sat(visibility/1.5)*255.0+0.5); }
 fn working_at(q:vec2<i32>)->u32 { return textureLoad(input_ao,bounded(q,p.size),0).x; }
 // XeGTAO's R8 working visibility and R8 packed edges in one R32Uint word:
-// the visibility in bits 0-7, the edges in bits 8-15.
+// the visibility in bits 0-7, the edges in bits 8-15, and bit 16 set at the
+// sky (SGL3D's own).
 const WORKING_EDGES_SHIFT: u32 = 8u;
+const WORKING_SKY: u32 = 1u << 16u;
+fn sky_of(words:vec4<u32>)->vec4<f32> { return vec4<f32>((words&vec4(WORKING_SKY))!=vec4(0u)); }
 fn pack_working(visibility:u32,packed_edges:u32)->u32 { return visibility|(packed_edges<<WORKING_EDGES_SHIFT); }
 fn unpack_edges(word:u32)->vec4<f32> {
     return xegtao_unpack_edges((word>>WORKING_EDGES_SHIFT)&255u);
@@ -203,13 +225,18 @@ fn unpack_visibility(words:vec4<u32>)->vec4<f32> { return vec4<f32>(words&vec4((
 // Four cardinal neighbors and four diagonal neighbors, each summed once (AR-12).
 const DENOISE_NEIGHBORS: u32 = 4u;
 // One pixel of XeGTAO_Denoise's final pass from its edges (centre, left,
-// right, top, bottom) and visibility (centre, then the cardinal neighbours
+// right, top, bottom), visibility (centre, then the cardinal neighbours
 // left, right, top, bottom, then the corners top-left, top-right,
-// bottom-left, bottom-right).
-fn denoise_pixel(center:vec4<f32>,left:vec4<f32>,right:vec4<f32>,top:vec4<f32>,bottom:vec4<f32>,ao:f32,cardinal:vec4<f32>,corners:vec4<f32>)->u32 {
+// bottom-left, bottom-right) and whether each of those is sky (1) or not
+// (0), in the same order.
+fn denoise_pixel(center:vec4<f32>,left:vec4<f32>,right:vec4<f32>,top:vec4<f32>,bottom:vec4<f32>,ao:f32,cardinal:vec4<f32>,corners:vec4<f32>,sky:f32,cardinal_sky:vec4<f32>,corners_sky:vec4<f32>)->u32 {
     let weights=xegtao_denoise_weights(center,left,right,top,bottom);
-    let edges=weights.cardinal;
-    let diagonal=weights.corners;
+    // A surface takes nothing from the sky beside it, nor the sky from a
+    // surface (SGL3D's own): XeGTAO's leak lets a pixel with three or four
+    // edges take up to a third of each neighbour across them, which at a
+    // silhouette's tip or corner is the sky's.
+    let edges=weights.cardinal*(vec4(1.0)-abs(cardinal_sky-vec4(sky)));
+    let diagonal=weights.corners*(vec4(1.0)-abs(corners_sky-vec4(sky)));
     var sum=ao*1.2;
     var weight=1.2;
     // Keep upstream accumulation order.
@@ -241,10 +268,13 @@ fn denoise(@builtin(global_invocation_id) id:vec3<u32>) {
     let ao_above=unpack_visibility(above);
     let ao_middle=unpack_visibility(middle);
     let ao_below=unpack_visibility(below);
-    let first=denoise_pixel(edges_c0,edges_l,edges_c1,edges_t0,edges_b0,ao_middle.y,vec4(ao_middle.x,ao_middle.z,ao_above.y,ao_below.y),vec4(ao_above.x,ao_above.z,ao_below.x,ao_below.z));
+    let sky_above=sky_of(above);
+    let sky_middle=sky_of(middle);
+    let sky_below=sky_of(below);
+    let first=denoise_pixel(edges_c0,edges_l,edges_c1,edges_t0,edges_b0,ao_middle.y,vec4(ao_middle.x,ao_middle.z,ao_above.y,ao_below.y),vec4(ao_above.x,ao_above.z,ao_below.x,ao_below.z),sky_middle.y,vec4(sky_middle.x,sky_middle.z,sky_above.y,sky_below.y),vec4(sky_above.x,sky_above.z,sky_below.x,sky_below.z));
     textureStore(output_ao,q,vec4(first,0u,0u,0u));
     if u32(q.x+1)<p.size.x {
-        let second=denoise_pixel(edges_c1,edges_c0,edges_r,edges_t1,edges_b1,ao_middle.z,vec4(ao_middle.y,ao_middle.w,ao_above.z,ao_below.z),vec4(ao_above.y,ao_above.w,ao_below.y,ao_below.w));
+        let second=denoise_pixel(edges_c1,edges_c0,edges_r,edges_t1,edges_b1,ao_middle.z,vec4(ao_middle.y,ao_middle.w,ao_above.z,ao_below.z),vec4(ao_above.y,ao_above.w,ao_below.y,ao_below.w),sky_middle.z,vec4(sky_middle.y,sky_middle.w,sky_above.z,sky_below.z),vec4(sky_above.y,sky_above.w,sky_below.y,sky_below.w));
         textureStore(output_ao,q+vec2(1,0),vec4(second,0u,0u,0u));
     }
 }

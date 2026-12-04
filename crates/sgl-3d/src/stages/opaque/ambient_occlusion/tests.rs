@@ -196,6 +196,89 @@ fn an_unoccluded_plate_stays_unoccluded_up_to_its_silhouette() {
     }
 }
 
+// Defects: the main pass searches the sky as if it were a surface, with
+// whatever normal the G-buffer holds there, and the denoiser's leak (up to a
+// third of each neighbour across three or four edges) blends that into the
+// silhouette's pixels beside it. Oracle: a surface facing the camera 1 m
+// away with only sky about it has nothing within its search radius, so it
+// is unoccluded, as the open plane is (at least 240/255): a lone pixel (four
+// edges), a one-pixel-wide pole's tip (three) and the pole below it (two).
+// Nothing at the sky is occluded either, so it is wholly visible (255). The
+// sky's normal, which means nothing, changes neither.
+#[test]
+fn the_sky_is_unoccluded_and_a_silhouette_takes_nothing_from_it() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let size = [33, 29];
+    let lone = [8, 14];
+    let (pole, tip) = (24, 10);
+    let projection = crate::perspective(60f32.to_radians(), size[0] as f32 / size[1] as f32, 0.1);
+    let mut view: crate::shading::uniforms::ViewUniform = bytemuck::Zeroable::zeroed();
+    view.view = glam::Mat4::IDENTITY.to_cols_array_2d();
+    view.projection = projection.to_cols_array_2d();
+    let mut ao =
+        super::AmbientOcclusion::new(&crate::view::compile::Creator::now(&device), &queue).now();
+    let mut results = Vec::new();
+    // The sky's normal: world up, the clear value's (+Z), facing away from
+    // the camera, and edge on.
+    for sky_normal in ["0.,1.,0.", "0.,0.,1.", "0.,0.,-1.", "1.,0.,0."] {
+        // Reversed-Z infinite depth: device depth is near / view depth, 0 at
+        // the sky.
+        let fragment = format!(
+            "let x=u32(pixel.x); let y=u32(pixel.y); \
+             let surface=(x=={lx}u&&y=={ly}u)||(x=={pole}u&&y>={tip}u); \
+             let n=select(vec3({sky_normal}),vec3(0.,0.,1.),surface); \
+             var o:Output; o.normal=gbuffer_encode_normals(n,n); o.depth=select(0.,{near},surface); return o;",
+            lx = lone[0],
+            ly = lone[1],
+            near = projection.w_axis.z,
+        );
+        let (depth, normals) = rasterize(&device, &queue, size, &fragment);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let result = ao.encode(
+            &device,
+            &queue,
+            &mut encoder,
+            &depth,
+            &normals,
+            &view,
+            crate::settings::AmbientOcclusionQuality::Ultra,
+            1.0,
+            0,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        let values: Vec<u32> = crate::test_support::read(&device, &queue, result.texture(), 4)
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let at = |x: u32, y: u32| values[(y * size[0] + x) as usize];
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                if [x, y] == lone || (x == pole && y >= tip) {
+                    assert!(
+                        at(x, y) >= 240,
+                        "sky normal ({sky_normal}): surface pixel ({x}, {y}) darkened to {}",
+                        at(x, y)
+                    );
+                } else {
+                    assert_eq!(
+                        at(x, y),
+                        255,
+                        "sky normal ({sky_normal}): sky pixel ({x}, {y}) occluded"
+                    );
+                }
+            }
+        }
+        results.push(values);
+    }
+    assert!(
+        results.windows(2).all(|pair| pair[0] == pair[1]),
+        "the sky's normal changed the visibility"
+    );
+}
+
 // Defect: the denoiser, two pixels an invocation, gives the pair's second
 // pixel another pixel's edges or visibility, so odd and even columns filter
 // differently. Oracle: the filter is the same at every pixel, so moving its
@@ -250,54 +333,10 @@ fn denoising_an_image_moved_one_column_moves_the_result() {
         .flat_map(|y| (0..size[0]).map(move |x| (y, x.saturating_sub(1))))
         .map(|(y, x)| words[(y * size[0] + x) as usize])
         .collect();
-    let mut denoise = |words: &[u32]| -> Vec<u32> {
-        let texture = |usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("AO denoise fixture"),
-                size: wgpu::Extent3d {
-                    width: size[0],
-                    height: size[1],
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Uint,
-                usage,
-                view_formats: &[],
-            })
-        };
-        let working = texture(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
-        queue.write_texture(
-            working.as_image_copy(),
-            bytemuck::cast_slice(words),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(size[0] * 4),
-                rows_per_image: None,
-            },
-            working.size(),
-        );
-        let output = texture(wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        super::encode_denoise(
-            &ao.denoise,
-            &ao.params,
-            &mut ao.groups[3],
-            &device,
-            &mut encoder,
-            &working.create_view(&Default::default()),
-            &output.create_view(&Default::default()),
-            size,
-            None,
-        );
-        queue.submit([encoder.finish()]);
-        crate::test_support::read(&device, &queue, &output, 4)
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-            .collect()
-    };
-    let (original, result) = (denoise(&words), denoise(&moved));
+    let (original, result) = (
+        denoise(&device, &queue, &mut ao, size, &words),
+        denoise(&device, &queue, &mut ao, size, &moved),
+    );
     for y in 0..size[1] {
         for x in 1..size[0] - 2 {
             let at = |x: u32| (y * size[0] + x) as usize;
@@ -309,6 +348,134 @@ fn denoising_an_image_moved_one_column_moves_the_result() {
             );
         }
     }
+}
+
+/// XeGTAO's spatial denoise of `words`, a working image of `size`, with the
+/// parameters `ao`'s last frame at that size wrote.
+fn denoise(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    ao: &mut super::AmbientOcclusion,
+    size: [u32; 2],
+    words: &[u32],
+) -> Vec<u32> {
+    let texture = |usage| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("AO denoise fixture"),
+            size: wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Uint,
+            usage,
+            view_formats: &[],
+        })
+    };
+    let working = texture(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+    queue.write_texture(
+        working.as_image_copy(),
+        bytemuck::cast_slice(words),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size[0] * 4),
+            rows_per_image: None,
+        },
+        working.size(),
+    );
+    let output = texture(wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    super::encode_denoise(
+        &ao.denoise,
+        &ao.params,
+        &mut ao.groups[3],
+        device,
+        &mut encoder,
+        &working.create_view(&Default::default()),
+        &output.create_view(&Default::default()),
+        size,
+        None,
+    );
+    queue.submit([encoder.finish()]);
+    crate::test_support::read(device, queue, &output, 4)
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect()
+}
+
+// Defect: the denoiser's leak (up to a third of each neighbour across three
+// or four edges) blends the sky into a surface pixel beside it, or a
+// surface into the sky. Oracle: a surface pixel with only sky about it has
+// no neighbour of its kind, so it keeps its own visibility, its working
+// term at the working scale of 1.5 (as the raw image reads); and the sky,
+// which nothing occludes, stays wholly visible (255) among surfaces however
+// dark. The sky's working word is the main pass's own.
+#[test]
+fn the_denoiser_keeps_the_sky_and_a_surface_apart() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let size = [12, 7];
+    let projection = crate::perspective(1.0, size[0] as f32 / size[1] as f32, 0.1);
+    let mut view: crate::shading::uniforms::ViewUniform = bytemuck::Zeroable::zeroed();
+    view.view = glam::Mat4::IDENTITY.to_cols_array_2d();
+    view.projection = projection.to_cols_array_2d();
+    let (depth, normals) = rasterize(
+        &device,
+        &queue,
+        size,
+        "var o:Output; o.normal=gbuffer_encode_normals(vec3(0.,0.,1.),vec3(0.,0.,1.)); o.depth=0.; return o;",
+    );
+    let mut ao =
+        super::AmbientOcclusion::new(&crate::view::compile::Creator::now(&device), &queue).now();
+    let mut encoder = device.create_command_encoder(&Default::default());
+    ao.encode(
+        &device,
+        &queue,
+        &mut encoder,
+        &depth,
+        &normals,
+        &view,
+        crate::settings::AmbientOcclusionQuality::Low,
+        1.0,
+        0,
+        None,
+    );
+    queue.submit([encoder.finish()]);
+    let sky = u32::from_le_bytes(
+        crate::test_support::read(&device, &queue, ao.raw().unwrap().texture(), 4)[..4]
+            .try_into()
+            .unwrap(),
+    );
+    // A dark surface word, no edges: the most a pixel leaks.
+    const DARK: u32 = 40;
+    let index = |x: u32, y: u32| (y * size[0] + x) as usize;
+    let mut words = vec![sky; (size[0] * size[1]) as usize];
+    let lone = [3, 3];
+    words[index(lone[0], lone[1])] = DARK;
+    // A sky pixel ringed by dark surface pixels.
+    let island = [8, 3];
+    for y in island[1] - 1..=island[1] + 1 {
+        for x in island[0] - 1..=island[0] + 1 {
+            if [x, y] != island {
+                words[index(x, y)] = DARK;
+            }
+        }
+    }
+    let result = denoise(&device, &queue, &mut ao, size, &words);
+    assert_eq!(
+        result[index(lone[0], lone[1])],
+        (f64::from(DARK) / 255.0 * 1.5 * 255.0).round() as u32,
+        "the lone surface pixel took the sky's visibility"
+    );
+    assert_eq!(
+        result[index(island[0], island[1])],
+        255,
+        "the sky took the surface's visibility"
+    );
 }
 
 // Defect: the Hilbert index table the main pass's noise reads (XeGTAO.h
