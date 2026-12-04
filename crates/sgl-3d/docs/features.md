@@ -679,8 +679,9 @@ every one as a job for the game's worker threads
   (`SpriteBlend`), sized in metres or kept on screen (`SpriteSizing`), an
   atlas cell each (`SpriteRegion::cell`, a flipbook the game advances),
   unlit, tinted and fogged. [Sprites](../README.md#world-space-sprites).
-- **Mist**: positioned billboards (`Scene::update_mist`, their look and
-  drift `FrameInput::mist`, which `Mist::default()` hides), while
+- **Mist**: positioned billboards, each with its own noise pattern
+  (`Scene::update_mist`, their look and drift `FrameInput::mist`, which
+  `Mist::default()` hides), while
   `FrameInput::atmosphere` is on.
 - **Additive effects**: game-generated glow triangles with soft depth fades
   (`Scene::update_effects`, `effects::Glow`): uniform, tapered by a

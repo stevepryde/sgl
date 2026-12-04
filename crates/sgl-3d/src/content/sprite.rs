@@ -77,7 +77,8 @@ pub enum SpriteSizing {
     #[default]
     World,
     /// The size it has at one metre of view depth, kept at every depth, so
-    /// it keeps its size on screen: three.js's `sizeAttenuation` off.
+    /// it keeps its size on screen: three.js's `sizeAttenuation` off. A
+    /// sprite whose pivot is behind the eye has no size.
     Fixed,
 }
 

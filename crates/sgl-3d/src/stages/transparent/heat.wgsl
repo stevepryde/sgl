@@ -23,11 +23,14 @@ struct Vertex {
 fn covers(v:Vertex)->bool {
  return v.weight>0. && textureLoad(depth,vec2<i32>(v.p.xy),0)<=v.p.z;
 }
+// Where it does not cover or displaces nothing, a fragment writes nothing,
+// so an earlier triangle's warp of the pixel stands: the pass does not blend,
+// and the snapshot's unwarped colour would replace it.
 fn heat(v:Vertex)->vec4<f32> {
  let pixel=vec2<i32>(v.p.xy);
  let original=textureLoad(source,pixel,0);
  if !covers(v) || all(v.displacement==vec2(0.)) {
-  return original;
+  discard;
  }
  let sample_pixel=v.p.xy+v.displacement*v.weight-vec2(.5);
  let base=vec2<i32>(floor(sample_pixel));
@@ -67,5 +70,5 @@ struct HeatMasked {
  @location(1) composition:f32,
 }
 @fragment fn fs_masked(v:Vertex)->HeatMasked {
- return HeatMasked(heat(v),select(0.,v.weight,covers(v)));
+ return HeatMasked(heat(v),v.weight);
 }

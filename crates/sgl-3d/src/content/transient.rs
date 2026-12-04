@@ -38,10 +38,11 @@ pub enum GlowKind {
 /// v = 0, fading to nothing at v = 1, and rippling in bands across u that
 /// slant along v. Alpha is scaled by
 /// (1 − v)^taper × (1 − a + a × sin(u × f\[0\] + v × f\[1\])), where a is
-/// `ripple_amplitude` and f `ripple_frequency`.
+/// `ripple_amplitude` and f `ripple_frequency`; v past 1 counts as 1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlowProfile {
-    /// How sharply alpha fades toward v = 1; positive, higher fades sooner.
+    /// How sharply alpha fades toward v = 1; higher fades sooner, and 0
+    /// (or below) does not fade.
     pub taper: f32,
     /// The ripple's phase in radians per unit of u and of v.
     pub ripple_frequency: [f32; 2],

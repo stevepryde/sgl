@@ -4,7 +4,7 @@ use crate::content::sprite::SpriteFacing;
 use crate::scene::transient::Transient;
 use crate::shading::gbuffer::COLOR as HDR;
 use crate::shading::sprite::facing_normal;
-use crate::shading::vertex::{Attribute, VertexLayout};
+use crate::shading::vertex::{MistInstance, VertexLayout, vertex_layout};
 use crate::view::compile::{Creation, Creator};
 use crate::view::targets::mask_targets;
 use glam::{Mat4, Vec3};
@@ -30,29 +30,18 @@ pub(crate) static MIST: crate::shading::Module = crate::shading::Module {
 pub(crate) const MIST_VS_ENTRY: &str = "mist_vs";
 pub(crate) const MIST_FS_ENTRY: &str = "mist_fs";
 pub(crate) const MIST_MASKED_FS_ENTRY: &str = "mist_masked_fs";
-/// The mist's instance buffer, one position (`Transient::mist_positions`)
-/// per quad, back to front from the view's eye, read by `mist_vs`.
-pub(crate) const MIST_LAYOUT: VertexLayout = VertexLayout {
-    buffer: wgpu::VertexBufferLayout {
-        array_stride: std::mem::size_of::<[f32; 3]>() as u64,
-        step_mode: wgpu::VertexStepMode::Instance,
-        attributes: &[wgpu::VertexAttribute {
-            format: <[f32; 3] as Attribute>::FORMAT,
-            offset: 0,
-            shader_location: 0,
-        }],
-    },
-    #[cfg(test)]
-    fields: &["center"],
-};
+/// The mist's instance buffer, one billboard per quad, back to front from
+/// the view's eye, read by `mist_vs`.
+pub(crate) const MIST_LAYOUT: VertexLayout =
+    vertex_layout!(MistInstance, Instance, 0, [center, index]);
 
 pub(crate) struct Mist {
     mist: wgpu::RenderPipeline,
     /// `mist` also writing the temporal masks (`mask_targets`).
     mist_masked: wgpu::RenderPipeline,
-    /// The scene's mist positions as the view's last `order` sorted them,
+    /// The scene's mist billboards as the view's last `order` sorted them,
     /// and the buffer it uploaded them to, which only this view writes.
-    positions: Vec<[f32; 3]>,
+    positions: Vec<MistInstance>,
     buffer: wgpu::Buffer,
 }
 impl Mist {
@@ -134,11 +123,17 @@ impl Mist {
     ) {
         let normal = facing_normal(view, SpriteFacing::Camera);
         self.positions.clear();
-        self.positions.extend_from_slice(&transient.mist_positions);
+        self.positions.extend(
+            transient
+                .mist_positions
+                .iter()
+                .zip(0..)
+                .map(|(&center, index)| MistInstance { center, index }),
+        );
         self.positions.sort_by(|a, b| {
-            Vec3::from_array(*a)
+            Vec3::from_array(a.center)
                 .dot(normal)
-                .total_cmp(&Vec3::from_array(*b).dot(normal))
+                .total_cmp(&Vec3::from_array(b.center).dot(normal))
         });
         let bytes: &[u8] = bytemuck::cast_slice(&self.positions);
         if bytes.len() as u64 > self.buffer.size() {
@@ -184,12 +179,10 @@ impl Mist {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ground mist"),
                 color_attachments: &attachments,
+                // Tested, never written: read-only, as the glow's pass.
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
+                    depth_ops: None,
                     stencil_ops: None,
                 }),
                 timestamp_writes: timing.and_then(|t| t.render_pass(group)),
@@ -212,7 +205,7 @@ fn buffer(device: &wgpu::Device, positions: u64) -> wgpu::Buffer {
         device,
         &wgpu::BufferDescriptor {
             label: Some("view's mist positions"),
-            size: positions * std::mem::size_of::<[f32; 3]>() as u64,
+            size: positions * std::mem::size_of::<MistInstance>() as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         },

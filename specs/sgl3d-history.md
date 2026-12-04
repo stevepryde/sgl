@@ -463,7 +463,7 @@ Geometry, the sky and blended receivers write unjittered motion into the G-buffe
 
 #### M-17a Heat distortion marks composition
 
-- **Rule.** While the frame has the temporal masks, heat distortion writes transparency and composition = its vertex weight where the weight is above 0 and the heat lies in front of the opaque depth, else 0, accumulated as the blended draws accumulate theirs; it writes no reactivity. Its pixels keep the motion of the surface behind.
+- **Rule.** While the frame has the temporal masks, heat distortion writes transparency and composition = its vertex weight where the weight is above 0, the heat lies in front of the opaque depth and its displacement is not zero, and writes nothing elsewhere (#971: such a fragment is discarded, so it neither marks the masks nor replaces an earlier plume's warp), accumulated as the blended draws accumulate theirs; it writes no reactivity. Its pixels keep the motion of the surface behind.
 - **Raised by.** Heat distortion geometry with `Settings::heat_distortion` on.
 - **Stays triggered while.** The heat geometry is on screen, every frame by design.
 - **Source.** AMD FidelityFX SDK 1.1.4 `super-resolution-upscaler.md` (transparency and composition for shading motion vectors do not follow). Code: `stages/transparent/heat.wgsl` (`fs_masked`).

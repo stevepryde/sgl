@@ -289,10 +289,14 @@ impl Transparent {
         }
     }
 
-    /// Rebinds the depth the glow reads, beside the frame's `exposure`.
+    /// Rebinds the depth the glow reads, beside the frame's `exposure`, and
+    /// lets go of the heat's snapshot and the targets its group binds.
     pub fn resize(&mut self, device: &wgpu::Device, targets: &SharedTargets) {
         if let (Some(effects), Some(group)) = (self.glow.ready(), &mut self.glow_group) {
             *group = effects.depth_group(device, &targets.depth, &self.exposure);
+        }
+        if let Some(heat) = self.heat.ready_mut() {
+            heat.release();
         }
     }
 

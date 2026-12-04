@@ -166,6 +166,17 @@ pub(crate) struct GlowVertex {
     pub offset: f32,
 }
 
+/// One mist billboard as a view's mist buffer holds it, which `mist_vs`
+/// (stages/transparent/mist.wgsl) reads: its centre, and its place in the
+/// scene's mist positions, which seeds its noise, so that each billboard
+/// shows its own pattern whatever order a view draws them in.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct MistInstance {
+    pub center: [f32; 3],
+    pub index: u32,
+}
+
 /// `GlowVertex::kind`: `GlowKind::Uniform`, `Tapered` and `Line`.
 pub(crate) const GLOW_UNIFORM: u32 = 0;
 pub(crate) const GLOW_TAPERED: u32 = 1;

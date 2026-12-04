@@ -64,13 +64,15 @@ fn sprite_axes(view_matrix:mat4x4<f32>,axis:vec3<f32>)->SpriteAxes {
 // Corner `corner` (each in -0.5..0.5, y up) of `sprite` of `batch` in the
 // world, as the view whose world-to-view matrix is `view_matrix` and
 // projection is `projection` faces it: offset from the pivot, scaled to its
-// size (times its view depth under a perspective projection with
-// SPRITE_FIXED_SIZE), turned by its rotation anticlockwise, and laid along
-// the view's sprite axes.
+// size (times its view depth, or 0 behind the eye, under a perspective
+// projection with SPRITE_FIXED_SIZE), turned by its rotation
+// anticlockwise, and laid along the view's sprite axes.
 fn sprite_corner(sprite:SpriteRecord,batch:SpriteBatch,view_matrix:mat4x4<f32>,projection:mat4x4<f32>,corner:vec2<f32>)->vec3<f32> {
  var scale=sprite.size;
  if (batch.flags&SPRITE_FIXED_SIZE)!=0u && projection[2][3]!=0. {
-  scale*=-(view_matrix*vec4(sprite.position,1.)).z;
+  // None behind the eye: a negative depth would turn an axis-locked card
+  // over, bringing a far corner back in front of the near plane.
+  scale*=max(-(view_matrix*vec4(sprite.position,1.)).z,0.);
  }
  let aligned=(corner-(sprite.pivot-vec2(.5)))*scale;
  let c=cos(sprite.rotation);

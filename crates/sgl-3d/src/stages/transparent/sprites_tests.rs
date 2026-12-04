@@ -987,6 +987,56 @@ fn axis_locked_cards_compose_by_distance_under_a_steep_camera() {
     assert!(near(overlap, over(red, green)), "{overlap:?}");
 }
 
+// Plausible defect: a sprite kept on screen (`SpriteSizing::Fixed`) scaled
+// by its view depth even where that depth is negative, behind the eye: the
+// negative size turns an axis-locked card over, and its far corner, laid
+// along an axis that leans toward the view, comes back in front of the
+// near plane and onto the screen. The oracle, worked by hand: the eye at
+// the origin looking down -Z; a masked card locked to (0, 1, 1) and
+// centred on its pivot (0, 2.5, 1), 1 m behind the eye, 4 by 8 m at 1 m;
+// turned over, its upper corners would stand at (±2, 2.5 - 2.83, 1 - 2.83),
+// 1.83 m in front of the eye and inside its view. Kept on screen, a sprite
+// behind the eye has no size, so no pixel holds its depth. The same batch
+// 3 m in front, 0.2 m at 1 m, covers the centre: the fixture draws.
+#[test]
+fn a_fixed_size_axis_locked_card_behind_the_eye_draws_nothing() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let eye = camera(Vec3::ZERO, Vec3::new(0., 0., -1.));
+    for (sprite, drawn) in [
+        (
+            Sprite::new(Vec3::new(0., 2.5, 1.), Vec2::new(4., 8.)),
+            false,
+        ),
+        (Sprite::new(Vec3::new(0., 0., -3.), Vec2::splat(0.2)), true),
+    ] {
+        let mut scene = Scene::new(&device, &queue);
+        let id = batch(&device, &queue, &mut scene, &white(), MASKED, &[sprite]);
+        let image = scene.sprites.batches.get(id).unwrap().look.image;
+        let look = SpriteBatch {
+            facing: SpriteFacing::Axis(Vec3::new(0., 1., 1.)),
+            sizing: SpriteSizing::Fixed,
+            sampler: PIXEL_ART,
+            blend: MASKED,
+            ..SpriteBatch::new(image)
+        };
+        scene.set_sprite_batch(&device, &queue, id, &look).unwrap();
+        let mut frames = Frames::new(&device, &queue, settings(settings::Antialiasing::Off));
+        frames.render(&device, &queue, &mut scene, eye);
+        let depth = frames.depth(&device, &queue);
+        let covered = depth.iter().filter(|&&z| z > 0.).count();
+        if drawn {
+            assert!(
+                at(&depth, Vec2::new(32., 32.)) > 0.,
+                "the card in front covers the centre"
+            );
+        } else {
+            assert_eq!(covered, 0, "pixels hold the depth of a card behind the eye");
+        }
+    }
+}
+
 #[test]
 fn additive_sprites_sum_their_light_without_writing_depth() {
     let Some((device, queue)) = test_support::device() else {

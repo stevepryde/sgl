@@ -6,7 +6,7 @@ use crate::content::transient::{
     FogVolume, Glow, GlowKind, HeatDistortion, MAX_DISPLACEMENT_PIXELS, MAX_VERTICES,
 };
 use crate::shading::fog::{self, FogVolumeRecord};
-use crate::shading::vertex::GlowVertex;
+use crate::shading::vertex::{GlowVertex, MistInstance};
 use glam::Vec3;
 
 /// The glow and heat buffers' usage: drawn from, written, and read back by
@@ -128,7 +128,7 @@ impl Transient {
         device: &wgpu::Device,
         positions: &[[f32; 3]],
     ) -> Result<(), SceneError> {
-        record_bytes::<[f32; 3]>(positions.len(), device.limits().max_buffer_size)?;
+        record_bytes::<MistInstance>(positions.len(), device.limits().max_buffer_size)?;
         self.mist_positions = positions.to_vec();
         Ok(())
     }

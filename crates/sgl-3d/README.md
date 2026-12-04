@@ -216,7 +216,9 @@ frame.backdrop = Backdrop::Environment { yaw: 0.5, brightness: 1. };
   ([Volumetric fog](#volumetric-fog)) and `mist` (`Mist`) the look of the
   scene's mist billboards: their colours, opacity, size and `drift`, how
   fast and which way their noise moves (`Mist::default()` hides them, and
-  drifts them slowly up and to the left); both draw while
+  drifts them slowly up and to the left). Each billboard fades out by its
+  inscribed circle and has a noise pattern of its own, chosen by its place
+  in `Scene::update_mist`'s list; both draw while
   `FrameInput::atmosphere` (off by default, as Godot's fog) and
   `Settings::atmosphere` (which allows them, on by default) are on.
 
@@ -5021,7 +5023,7 @@ scene.set_sprites(&device, &queue, smoke, &puffs.iter().map(|p| Sprite {
   Pad an atlas's cells so their mips do not bleed.
 - **Sprite.** Its pivot's world `position`, `size` (metres, or with
   `SpriteSizing::Fixed` its size at 1 m of view depth, kept on screen as
-  three.js's `sizeAttenuation` off), `pivot` ((0, 0) bottom left, (1, 1)
+  three.js's `sizeAttenuation` off, and none behind the eye), `pivot` ((0, 0) bottom left, (1, 1)
   top right, three.js's `center`), `rotation` (radians, anticlockwise as the
   view sees it, about the pivot), `region` (UV, v down; `SpriteRegion::cell`
   for a grid's cell, row by row from the top left) and linear `tint`, whose
@@ -5073,8 +5075,9 @@ each with its `kind` (`GlowKind`), the same across a triangle:
 
 - `Uniform`: the interpolated colour.
 - `Tapered { uv, profile }`: alpha shaped over `uv` by a `GlowProfile`,
-  whole at v = 0 and gone at v = 1 (`taper`), rippling in bands across u
-  that slant along v (`ripple_frequency`, `ripple_amplitude`).
+  whole at v = 0 and gone from v = 1 on (`taper`; 0 does not fade),
+  rippling in bands across u that slant along v (`ripple_frequency`,
+  `ripple_amplitude`).
   `GlowProfile::default()` is SGL3D's own tapered sine.
 - `Line { other, offset }`: a line one pixel wide toward the endpoint
   `other`, the vertex `offset` pixels across it (-0.5 and 0.5 span it).
@@ -5125,10 +5128,13 @@ blended surfaces, additive effects and mist, then overwrites
 only submitted triangle coverage before bloom, antialiasing, tone mapping and
 the game's HUD. Medium transport and additive attenuation are not applied again.
 Displacement is scaled to render pixels, so it keeps its scene-pixel size
-under FSR. Each displacement samples the immutable snapshot; overlapping triangles use
-submission order, without repeated refraction. Off/empty skips the copy and draw.
-One full-size HDR snapshot is retained and replaced on resize; geometry storage
-is retained. Thus Off avoids a full-frame copy plus bounded raster work.
+under FSR. Each displacement samples the immutable snapshot; overlapping
+triangles use submission order, without repeated refraction, where the later
+one covers (in front of the opaque depth, weight above 0, some displacement);
+elsewhere it leaves the earlier one's warp. Off/empty skips the copy and draw.
+One full-size HDR snapshot is retained, released on resize and made again by
+the next draw; geometry storage is retained. Thus Off avoids a full-frame copy
+plus bounded raster work.
 
 The method follows Tiago Sousa, *GPU Gems 2* (2005), chapter 19,
 [§19.1 and §19.2](https://developer.nvidia.com/gpugems/gpugems2/part-ii-shading-lighting-and-shadows/chapter-19-generic-refraction-simulation),

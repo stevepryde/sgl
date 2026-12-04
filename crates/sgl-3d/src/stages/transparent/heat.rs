@@ -5,6 +5,7 @@ use crate::content::transient::HeatDistortion;
 use crate::scene::transient::Transient;
 use crate::shading::gbuffer::COLOR as HDR;
 use crate::shading::vertex::{VertexLayout, vertex_layout};
+use crate::view::cached_group::CachedGroup;
 use crate::view::compile::{Creation, Creator};
 use crate::view::targets::{attachment, hold, mask_targets, target};
 
@@ -35,7 +36,8 @@ pub(crate) struct Heat {
     /// `pipeline` also marking the temporal transparency and composition mask
     /// (`mask_targets`).
     pipeline_masked: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
+    /// The camera, the snapshot and the depth, remade when either target is.
+    group: CachedGroup,
     view: wgpu::Buffer,
     source: Option<wgpu::TextureView>,
 }
@@ -139,10 +141,17 @@ impl Heat {
             .map(move |(pipeline, pipeline_masked)| Self {
                 pipeline,
                 pipeline_masked,
-                layout,
+                group: CachedGroup::new(layout),
                 view,
                 source,
             })
+    }
+    /// Lets go of the snapshot and the group binding it and the depth, so
+    /// that the targets a resize replaced live no longer; the next `encode`
+    /// makes them again.
+    pub fn release(&mut self) {
+        self.source = None;
+        self.group.forget();
     }
     /// Heat distortion of `color`, at the render size, in place, its
     /// displacement authored in pixels of a `scene`-sized frame. Where it
@@ -184,24 +193,15 @@ impl Heat {
             source.texture().as_image_copy(),
             color.texture().size(),
         );
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("heat current source and depth"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.view.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(source),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(depth),
-                },
+        let group = self.group.get(
+            device,
+            "heat current source and depth",
+            &[
+                (0, self.view.as_entire_binding()),
+                (1, wgpu::BindingResource::TextureView(source)),
+                (2, wgpu::BindingResource::TextureView(depth)),
             ],
-        });
+        );
         let load = |view| super::loaded(attachment(view), true);
         let mut attachments = vec![load(color)];
         attachments.extend(temporal_masks.map(|[_, composition]| load(composition)));
@@ -216,7 +216,7 @@ impl Heat {
         } else {
             &self.pipeline
         });
-        pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(0, group, &[]);
         pass.set_vertex_buffer(0, transient.heat.slice(..));
         pass.draw(0..transient.heat_count, 0..1);
     }
@@ -546,6 +546,128 @@ mod tests {
                     texel(&unwarped, source, y),
                     "{antialiasing:?}: ({x},{y}) is not the unwarped frame's ({source},{y})"
                 );
+            }
+        }
+    }
+
+    // Plausible defect: a later plume's fragments that do not warp their
+    // pixel (behind the opaque depth, weighing 0 or displacing nothing)
+    // writing the unwarped snapshot over an earlier plume's warp, since
+    // the pass does not blend. Oracle: the first plume drawn alone, which
+    // shifts a linear ramp by two whole pixels (so differs from it), and
+    // the same frame with each such second plume drawn after it over the
+    // same pixels, texel for texel; and a second plume that does warp
+    // there, which replaces the first's, as submission order says.
+    #[test]
+    fn a_later_plume_that_does_not_warp_keeps_an_earlier_ones_warp() {
+        let Some((device, queue)) = crate::test_support::device() else {
+            return;
+        };
+        let size = [32u32, 16];
+        let pixels: Vec<u16> = (0..size[1])
+            .flat_map(|y| {
+                (0..size[0])
+                    .flat_map(move |x| [0x3c00 + x as u16 * 16, 0x3c00 + y as u16 * 16, 0, 0x3c00])
+            })
+            .collect();
+        let color = target(&device, "ramp", size, HDR);
+        let depth = target(
+            &device,
+            "opaque depth",
+            size,
+            wgpu::TextureFormat::Depth32Float,
+        );
+        let mut heat = Heat::new(&crate::view::compile::Creator::now(&device)).now();
+        let mut transient = Transient::new(&device);
+        // Two triangles over the whole frame at device depth `z`.
+        let plume = |z: f32, displacement: [f32; 2], weight: f32| {
+            [
+                [-1., -1.],
+                [1., -1.],
+                [-1., 1.],
+                [-1., 1.],
+                [1., -1.],
+                [1., 1.],
+            ]
+            .map(|[x, y]| HeatDistortion {
+                position: [x, y, z],
+                displacement,
+                weight,
+            })
+        };
+        let mut frame = |plumes: &[HeatDistortion]| {
+            queue.write_texture(
+                color.texture().as_image_copy(),
+                bytemuck::cast_slice(&pixels),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size[0] * 8),
+                    rows_per_image: Some(size[1]),
+                },
+                color.texture().size(),
+            );
+            transient.update_heat(&queue, plumes).unwrap();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            // The opaque surface at device depth 0.2: heat at 0.5 lies in
+            // front of it, heat at 0.1 behind.
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.2),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            heat.encode(
+                &device,
+                &queue,
+                &mut encoder,
+                &transient,
+                &glam::Mat4::IDENTITY.to_cols_array_2d(),
+                size,
+                &color,
+                &depth,
+                None,
+                None,
+            );
+            queue.submit([encoder.finish()]);
+            crate::test_support::read(&device, &queue, color.texture(), 8)
+        };
+        let first = plume(0.5, [2., 0.], 1.);
+        let alone = frame(&first);
+        assert_ne!(
+            alone,
+            bytemuck::cast_slice::<_, u8>(&pixels),
+            "the first plume warps the frame"
+        );
+        for (case, second) in [
+            ("behind the opaque depth", plume(0.1, [-3., 1.], 1.)),
+            ("weighing 0", plume(0.5, [-3., 1.], 0.)),
+            ("displacing nothing", plume(0.5, [0., 0.], 1.)),
+        ] {
+            let both: Vec<_> = first.iter().chain(&second).copied().collect();
+            assert!(
+                frame(&both) == alone,
+                "a second plume {case} changed the first one's warp"
+            );
+        }
+        // A second plume that warps replaces the first's warp: one pixel
+        // left instead of two, in the frame's left half where its taps stay
+        // on screen.
+        let both: Vec<_> = first
+            .iter()
+            .chain(&plume(0.5, [1., 0.], 1.))
+            .copied()
+            .collect();
+        let replaced = frame(&both);
+        for y in 0..size[1] {
+            for x in 0..size[0] / 2 {
+                let i = ((y * size[0] + x) * 8) as usize;
+                let red = crate::test_support::half(&replaced[i..]);
+                assert_eq!(red, 1. + (x + 1) as f32 / 64., "red ({x},{y})");
             }
         }
     }

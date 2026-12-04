@@ -73,7 +73,12 @@ fn glow_color(i:Glow)->vec4<f32> {
  var alpha=i.color.a;
  if i.kind==GLOW_TAPERED {
   let ripple=sin(dot(i.uv,i.ripple_frequency))*i.ripple_amplitude+1.-i.ripple_amplitude;
-  alpha*=pow(1.-i.uv.y,i.taper)*ripple;
+  alpha*=ripple;
+  // (1 - v)^taper, v past 1 counting as 1 and a taper of 0 leaving it
+  // whole: WGSL's pow is undefined for a negative base and for 0^0.
+  if i.taper>0. {
+   alpha*=pow(max(1.-i.uv.y,0.),i.taper);
+  }
  }
  // Additive light takes the fog's transmittance alone: the background it adds
  // to already holds the in-scattered light at this depth (D-44).

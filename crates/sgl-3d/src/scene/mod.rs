@@ -576,7 +576,8 @@ impl Scene {
     /// Replace the ground mist's world positions; empty clears it.
     /// Returns `DeviceLimit` without replacing the positions if they cannot fit.
     /// Each view uploads them, ordered from its eye, in the frames that
-    /// draw them.
+    /// draw them. A billboard's noise pattern follows its place in the
+    /// list, so keep the order to keep each billboard's pattern.
     pub fn update_mist(
         &mut self,
         device: &wgpu::Device,
