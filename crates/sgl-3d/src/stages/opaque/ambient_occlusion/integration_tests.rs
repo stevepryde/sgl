@@ -1143,3 +1143,130 @@ fn accumulated_visibility_survives_an_unfinished_frame() {
         }
     }
 }
+
+// Defect (#958, AO-11): under a still camera the temporal pass never set a
+// still receiver's history aside, so the floor kept a box's occlusion after
+// the box had gone, and stayed open after one arrived, a sixteenth less
+// each frame: 82% of the difference after three frames. The whole frame
+// runs, at Medium, over the grey box on its floor; a second box beside it
+// is shown or hidden, nothing else changes. Oracle: equivalence with the same scene
+// kept as it now is for 24 frames, over the floor pixels the box occludes
+// by a tenth or more: three frames after the change, the floor's mean
+// visibility there lies nearer that scene's than a quarter of the way back
+// to what it was, which is under a third of what the accumulation alone
+// leaves.
+#[test]
+fn a_still_floor_follows_a_box_that_came_or_went() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let settings = Settings {
+        scene_resolution: settings::SceneResolution::Full,
+        antialiasing: settings::Antialiasing::Off,
+        screen_space_reflections: settings::ScreenSpaceReflections::Off,
+        atmosphere: false,
+        bloom: settings::Bloom::Off,
+        ambient_occlusion: Quality::Medium,
+        ..Settings::default()
+    };
+    // The fixture's view at four times its size, so the box's occlusion
+    // reaches several pixels of floor.
+    let size = SIZE.map(|extent| extent * 4);
+    let output = view::targets::target(&device, "AO output", size, shading::gbuffer::COLOR);
+    // The floor's visibility and device depth, frame by frame: `shown`
+    // says whether the box stands in each frame.
+    let run = |shown: &[bool]| {
+        let (mut scene, _, mut input) = box_on_floor(&device, &queue, None);
+        // The fixture's box and floor are one static model: the box that
+        // comes and goes is another beside it, a moving instance that
+        // stands still.
+        let mut cube = test_support::cube();
+        for v in &mut cube.meshes[0].vertices {
+            v.position[1] += 0.5;
+            v.lightmap_uv = [0.5; 2];
+        }
+        let model = scene.add_asset(&device, &queue, cube).unwrap().model;
+        let state = |visible| InstanceState {
+            model,
+            pose: glam::Mat4::from_translation(Vec3::new(-1.5, 0., 0.)),
+            visible,
+            capture_visible: true,
+        };
+        let instance = scene
+            .add_instance(&device, &queue, state(shown[0]), Mobility::Moving)
+            .unwrap();
+        let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+        let mut last = (Vec::new(), Vec::new());
+        for (frame, &visible) in shown.iter().enumerate() {
+            input.camera_cut = frame == 0;
+            scene
+                .set_instance(&queue, instance, state(visible))
+                .unwrap();
+            let snapshot = render(
+                &device,
+                &queue,
+                &mut scene,
+                &mut renderer,
+                &settings,
+                &input,
+                &output,
+                Quality::Medium,
+            );
+            let visibility: Vec<f32> = read(
+                &device,
+                &queue,
+                renderer
+                    .view
+                    .diagnostic_target(diagnostics::DiagnosticTarget::AmbientOcclusion)
+                    .expect("ambient occlusion ran")
+                    .texture(),
+                4,
+            )
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as f32)
+            .collect();
+            last = (visibility, snapshot.geometry[0].clone());
+        }
+        last
+    };
+    let (open, open_depth) = run(&[false; 24]);
+    let (occluded, occluded_depth) = run(&[true; 24]);
+    // The floor the box occludes by a tenth or more, where the box does
+    // not stand: there the frame's depth is the open floor's.
+    let floor: Vec<usize> = (0..open.len())
+        .filter(|&pixel| {
+            let depth = pixel * 4..pixel * 4 + 4;
+            open_depth[depth.clone()] == occluded_depth[depth]
+                && open[pixel] - occluded[pixel] >= 25.5
+        })
+        .collect();
+    for (name, shown, before, after) in [
+        ("left", [true, false], &occluded, &open),
+        ("came", [false, true], &open, &occluded),
+    ] {
+        let script: Vec<bool> = (0..27)
+            .map(|frame| shown[usize::from(frame >= 24)])
+            .collect();
+        let (seen, _) = run(&script);
+        assert!(
+            floor.len() >= 20,
+            "only {} floor pixels show the box's occlusion",
+            floor.len()
+        );
+        let mean =
+            |values: &[f32]| floor.iter().map(|&p| values[p]).sum::<f32>() / floor.len() as f32;
+        let kept = (mean(&seen) - mean(after)) / (mean(before) - mean(after));
+        println!(
+            "XeGTAO still floor, box {name}: {} pixels, visibility {:.1} before and {:.1} after; three frames on {:.1}, {:.3} of the way back",
+            floor.len(),
+            mean(before),
+            mean(after),
+            mean(&seen),
+            kept
+        );
+        assert!(
+            kept.abs() < 0.25,
+            "three frames after the box {name} the floor holds {kept:.3} of its old occlusion"
+        );
+    }
+}

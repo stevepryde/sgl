@@ -2571,3 +2571,52 @@ Use the [current specs](README.md) for implementation and the
   Rationale: each is the reference's own, the first a defect in the port
   and the others what the reference and Bevy do for less memory and work
   and an even result on thin lines.
+- **D-106** Decision, 2026-12-05 (#958): ambient occlusion's temporal pass
+  restarts a history the scene has left behind by a control chart, as
+  screen-space indirect light's does (D-103), beside DiligentFX's gate.
+  DiligentFX sets a history aside by `max(1, mf · count)` where it lies
+  outside `γσ` of the frame's 3×3 visibility, and its motion factor `mf` is
+  1 for a pixel at rest, so at rest the gate changed nothing: a still
+  receiver kept an occluder's visibility after the occluder had gone, and
+  stayed open after one arrived, a sixteenth less each frame.
+  The chart (AO-11) keeps, for each pixel, a fast mean (rate 1/2) and an
+  accumulated mean of the eight pixels about it, and one pixel's variance
+  about the mean accumulated before each frame, less what the plane through
+  the eight explains; from three kept frames it reads the fast mean against
+  the accumulated one, standing to 2 standard deviations and restarting
+  past 3. The history packs visibility and depth as whole floats and the
+  count and the three statistics as half floats in the RGBA32Uint pair that
+  replaces the RGBA32Float one, at the same 16 bytes a pixel.
+  Rejected: making DiligentFX's gate act at rest (its box is the frame's
+  3×3 deviation, which says nothing of how a pixel varies between frames:
+  XeGTAO's noise after one spatial denoise varies more between frames than
+  across three pixels, and a neighbourhood that flickers as one has no
+  deviation at all, so the pass would stop averaging the still noise it
+  exists to average, as `temporal_visibility_accumulates_and_rejects_invalid_history`
+  holds); clamping the history into that box, for the same reason; a
+  variance of the eight about their own mean alone, slope included, which
+  left 44% of a box's occlusion on the floor three frames after it had gone
+  where the plane's share taken out leaves 4%; reading the chart from the
+  first or second kept frame, whose variance is too young: of a still
+  scene's 14577 pixels at Low, 254 and 34 were off the mean of their 16
+  frames against 8 from the third.
+  Measured over the box-on-floor fixture at 260×196, Medium, still camera,
+  the floor the box occludes by a tenth or more, three frames after the box
+  is hidden or shown: 0.824 of the old occlusion kept before (the
+  accumulation's (15/16)³), 0.042 and 0.029 after. Over the plane-and-wall
+  fixture at Low, 16 still frames: every pixel holds the mean of its 16
+  frames before, and all but 8 of 14577 after. Cost on an Apple M5 at
+  1920×1080, the temporal pass alone over noise, 300 frames by whole-run
+  wall time, interleaved twice: 0.62 ms a frame before and 0.75 after.
+  Accepted limits: a change under about two deviations of the noise about a
+  pixel is followed at the accumulation's rate; a history under three
+  frames old is not read; beside a silhouette or a hard edge of occlusion
+  the eight pixels' spread counts as noise and the chart reads less.
+  Not taken: #958's plane-distance or normal test for AO-5's 1% depth test.
+  The G-buffer's base normal is the mapped one, whose tilt on grazing
+  ground moves a tap off the receiver's tangent plane by more than the
+  test allows; a kept normal for the crease needs another history channel;
+  and the pass would take the normals and the previous view it does not
+  read today. AO-5 stands as DiligentFX's.
+  Rationale: one history rule for both screen-space passes, which reads
+  what changed and not what moved.

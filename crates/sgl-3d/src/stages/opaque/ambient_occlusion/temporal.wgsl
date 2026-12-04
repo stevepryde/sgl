@@ -1,5 +1,6 @@
 // DiligentFX SSAO_ComputeTemporalAccumulation.fx, f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b.
 // Apache-2.0; see LICENSE-diligent.txt and ambient_occlusion/README.md.
+// Modified: the control chart below is SGL3D's own (AO-11, D-106).
 struct Params {
     size: vec2<u32>,
     jitter_delta: vec2<f32>,
@@ -11,9 +12,9 @@ struct Params {
 @group(0) @binding(1) var current_ao: texture_2d<u32>;
 @group(0) @binding(2) var depth: texture_depth_2d;
 @group(0) @binding(3) var motion: texture_2d<f32>;
-// Visibility, accumulated frame count, positive view-space depth, unused.
-@group(0) @binding(4) var previous: texture_2d<f32>;
-@group(0) @binding(5) var history: texture_storage_2d<rgba32float, write>;
+// What a frame keeps of a pixel (`Kept`, `pack_kept`).
+@group(0) @binding(4) var previous: texture_2d<u32>;
+@group(0) @binding(5) var history: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(6) var output: texture_storage_2d<r32uint, write>;
 
 // DiligentFX's bilinear footprint and 3x3 variance neighborhood (AR-12).
@@ -21,6 +22,43 @@ const REPROJECTION_TAPS: u32 = 4u;
 const STATISTIC_TAPS: u32 = 9u;
 const MAX_HISTORY: f32 = 16.0;
 const DEPTH_THRESHOLD: f32 = 0.01;
+// The control chart (AO-11), as screen-space indirect light's (SI-7, D-103).
+// The share of the fast history a frame replaces (ReBLUR's fast history,
+// Zhdan 2020; an EWMA control chart's lambda, Roberts 1959).
+const CHART_FAST_RATE: f32 = 0.5;
+// The chart's limits, in standard deviations: its warning limit, where the
+// history starts to count for less, and its action limit, where it counts
+// for nothing.
+const CHART_WARNING_DEVIATIONS: f32 = 2.0;
+const CHART_ACTION_DEVIATIONS: f32 = 3.0;
+// The kept frames the chart needs before it reads: three hold the two
+// differences between frames that a variance between frames takes.
+const CHART_LEAST_FRAMES: f32 = 3.0;
+// The visibility arrives in 8 bits: no variance is known below one step.
+const VISIBILITY_STEP: f32 = 1.0 / 255.0;
+
+// What a frame keeps of a pixel: the accumulated visibility, the frames it
+// counts for, the receiver's positive view depth (0 at the sky, which keeps
+// nothing) and the chart's statistics of the eight pixels about it: their
+// mean over the last few frames (`fast`) and over the accumulated ones
+// (`slow`), and one pixel's deviation about the accumulated mean. Two whole
+// floats and four half floats.
+struct Kept {
+    visibility: f32,
+    count: f32,
+    depth: f32,
+    fast: f32,
+    slow: f32,
+    deviation: f32,
+}
+fn pack_kept(k: Kept) -> vec4<u32> {
+    return vec4(bitcast<u32>(k.visibility), bitcast<u32>(k.depth), pack2x16float(vec2(k.fast, k.slow)), pack2x16float(vec2(k.deviation, k.count)));
+}
+fn unpack_kept(packed: vec4<u32>) -> Kept {
+    let chart = unpack2x16float(packed.z);
+    let spread = unpack2x16float(packed.w);
+    return Kept(bitcast<f32>(packed.x), spread.y, bitcast<f32>(packed.y), chart.x, chart.y, spread.x);
+}
 
 fn current_at(q: vec2<i32>) -> f32 {
     return f32(textureLoad(current_ao, clamp(q, vec2(0), vec2<i32>(p.size)-1), 0).x)/255.0;
@@ -32,52 +70,106 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let q = vec2<i32>(id.xy);
     let d = textureLoad(depth, q, 0);
     let curr = current_at(q);
-    var value = curr;
-    var count = 1.0;
-    var linear_depth = 0.0;
-    if d > 0.0 {
-        linear_depth = p.depth_unpack.x/(d+p.depth_unpack.y);
-        let uv = (vec2<f32>(id.xy)+0.5)/vec2<f32>(p.size);
-        let velocity = textureLoad(motion, q, 0);
-        let previous_uv = uv-velocity.xy+p.jitter_delta;
-        let position = previous_uv*vec2<f32>(p.size)-0.5;
-        let base = vec2<i32>(floor(position));
-        let f = fract(position);
-        let weights = vec4((1.0-f.x)*(1.0-f.y),f.x*(1.0-f.y),(1.0-f.x)*f.y,f.x*f.y);
-        let offsets = array<vec2<i32>,4>(vec2(0,0),vec2(1,0),vec2(0,1),vec2(1,1));
-        // The geometry's depth motion includes object movement, unlike
-        // reconstructing the current world point in the previous camera.
-        let expected_depth = linear_depth+velocity.z;
-        var total = 0.0;
-        var accumulated = vec2(0.0);
-        if p.reset == 0u && velocity.w > 0.0 && expected_depth > 0.0 {
-            for(var i=0u;i<REPROJECTION_TAPS;i++) {
-                let at = base+offsets[i];
-                if all(at>=vec2(0)) && all(at<vec2<i32>(p.size)) {
-                    let old = textureLoad(previous,at,0);
-                    if old.z>0.0 && abs(1.0-expected_depth/old.z)<DEPTH_THRESHOLD {
-                        accumulated += vec2(old.x,min(old.y+1.0,MAX_HISTORY))*weights[i];
-                        total += weights[i];
-                    }
+    if d <= 0.0 {
+        // The sky keeps nothing (AO-2).
+        textureStore(history,q,pack_kept(Kept(curr,1.0,0.0,0.0,0.0,0.0)));
+        textureStore(output,q,vec4(u32(clamp(curr,0.0,1.0)*255.0+0.5),0u,0u,0u));
+        return;
+    }
+    var moments = vec2(0.0);
+    // The visibility's slope across the pixels about this one, as the sums
+    // a least-squares plane takes: each offset is squared six times.
+    var slope = vec2(0.0);
+    for(var i=0u;i<STATISTIC_TAPS;i++) {
+        let offset = vec2(i32(i/3u)-1,i32(i%3u)-1);
+        let sample = current_at(q+offset);
+        moments += vec2(sample,sample*sample);
+        slope += sample*vec2<f32>(offset);
+    }
+    // The eight pixels about this one, the chart's sample: their mean and
+    // their mean square. The pixel's own visibility is left out, so what
+    // decides how much its history counts for holds nothing of that history.
+    let about = (moments-vec2(curr,curr*curr))/8.0;
+    moments /= 9.0;
+    let linear_depth = p.depth_unpack.x/(d+p.depth_unpack.y);
+    let uv = (vec2<f32>(id.xy)+0.5)/vec2<f32>(p.size);
+    let velocity = textureLoad(motion, q, 0);
+    let previous_uv = uv-velocity.xy+p.jitter_delta;
+    let position = previous_uv*vec2<f32>(p.size)-0.5;
+    let base = vec2<i32>(floor(position));
+    let f = fract(position);
+    let weights = vec4((1.0-f.x)*(1.0-f.y),f.x*(1.0-f.y),(1.0-f.x)*f.y,f.x*f.y);
+    let offsets = array<vec2<i32>,4>(vec2(0,0),vec2(1,0),vec2(0,1),vec2(1,1));
+    // The geometry's depth motion includes object movement, unlike
+    // reconstructing the current world point in the previous camera.
+    let expected_depth = linear_depth+velocity.z;
+    var total = 0.0;
+    // Visibility and count; the chart's fast and slow means and variance.
+    var accumulated = vec2(0.0);
+    var chart = vec3(0.0);
+    if p.reset == 0u && velocity.w > 0.0 && expected_depth > 0.0 {
+        for(var i=0u;i<REPROJECTION_TAPS;i++) {
+            let at = base+offsets[i];
+            if all(at>=vec2(0)) && all(at<vec2<i32>(p.size)) {
+                let old = unpack_kept(textureLoad(previous,at,0));
+                if old.depth>0.0 && abs(1.0-expected_depth/old.depth)<DEPTH_THRESHOLD {
+                    accumulated += vec2(old.visibility,min(old.count+1.0,MAX_HISTORY))*weights[i];
+                    chart += vec3(old.fast,old.slow,old.deviation*old.deviation)*weights[i];
+                    total += weights[i];
                 }
             }
         }
-        if total>0.01 {
-            accumulated /= total;
-            var moments = vec2(0.0);
-            for(var i=0u;i<STATISTIC_TAPS;i++) {
-                let sample = current_at(q+vec2(i32(i/3u)-1,i32(i%3u)-1));
-                moments += vec2(sample,sample*sample);
-            }
-            moments /= 9.0;
-            let deviation = sqrt(max(0.0,moments.y-moments.x*moments.x));
-            let motion_factor = clamp(1.025-length(velocity.xy*vec2(f32(p.size.x)/f32(p.size.y),1.0))*128.0,0.0,1.0);
-            let gamma = mix(0.5,2.5,motion_factor*motion_factor);
-            let inside = abs(accumulated.x-moments.x)<gamma*deviation;
-            count = select(max(1.0,motion_factor*accumulated.y),accumulated.y,inside);
-            value = mix(accumulated.x,curr,1.0/count);
-        }
     }
-    textureStore(history,q,vec4(value,count,linear_depth,0.0));
+    // A pixel with no history starts its chart at the frame's own.
+    var value = curr;
+    var count = 1.0;
+    var fast = about.x;
+    // The share of the kept frames that still count.
+    var stands = 0.0;
+    if total>0.01 {
+        accumulated /= total;
+        chart /= total;
+        let deviation = sqrt(max(0.0,moments.y-moments.x*moments.x));
+        let motion_factor = clamp(1.025-length(velocity.xy*vec2(f32(p.size.x)/f32(p.size.y),1.0))*128.0,0.0,1.0);
+        let gamma = mix(0.5,2.5,motion_factor*motion_factor);
+        let inside = abs(accumulated.x-moments.x)<gamma*deviation;
+        count = select(max(1.0,motion_factor*accumulated.y),accumulated.y,inside);
+        // The chart (AO-11). DiligentFX's gate above reads motion: a pixel
+        // at rest keeps its whole count there, so an occluder that came or
+        // went beside a still receiver stayed in its history. The fast
+        // history, an exponentially weighted mean of the pixels about this
+        // one, is read against their accumulated mean as an EWMA control
+        // chart reads a process against its target. An EWMA at rate r of
+        // values of variance v has variance v * r / (2 - r), and the mean of
+        // n of them v / n. The eight pixels pass through one spatial
+        // denoise and are not independent, so their mean is taken to vary
+        // as one of them does. Within the warning limit the history stands,
+        // so a still scene's noise is averaged as before; past the action
+        // limit the history counts for nothing, and takes its fast history
+        // with it.
+        let kept_frames = accumulated.y-1.0;
+        fast = mix(chart.x,about.x,CHART_FAST_RATE);
+        if kept_frames >= CHART_LEAST_FRAMES {
+            let variance = (chart.z+VISIBILITY_STEP*VISIBILITY_STEP)*(CHART_FAST_RATE/(2.0-CHART_FAST_RATE)+1.0/kept_frames);
+            let apart = abs(fast-chart.y)/sqrt(variance);
+            let rejected = clamp((apart-CHART_WARNING_DEVIATIONS)/(CHART_ACTION_DEVIATIONS-CHART_WARNING_DEVIATIONS),0.0,1.0);
+            count = 1.0+(count-1.0)*(1.0-rejected);
+            fast = mix(fast,about.x,rejected);
+        }
+        value = mix(accumulated.x,curr,1.0/count);
+        stands = (count-1.0)/kept_frames;
+    }
+    // The accumulated mean of the pixels about this one, counting the
+    // frames the visibility does, and one pixel's squared distance from the
+    // mean accumulated before this frame, which is how far the chart
+    // expects the next frame's to lie from it; from the frame's own mean
+    // where no history stands. Less what the plane through the eight
+    // explains of it: a contact shadow's slope is not noise, and counted as
+    // noise it hid an occluder's going from the chart where it matters.
+    let slow = mix(chart.y,about.x,1.0/count);
+    let reference = mix(about.x,chart.y,stands);
+    let scatter = max(0.0,about.y-2.0*about.x*reference+reference*reference-dot(slope,slope)/48.0);
+    let variance = mix(chart.z,scatter,1.0/count);
+    textureStore(history,q,pack_kept(Kept(value,count,linear_depth,fast,slow,sqrt(variance))));
     textureStore(output,q,vec4(u32(clamp(value,0.0,1.0)*255.0+0.5),0u,0u,0u));
 }

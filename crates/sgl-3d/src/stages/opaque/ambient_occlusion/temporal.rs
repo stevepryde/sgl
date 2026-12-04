@@ -100,7 +100,7 @@ impl Temporal {
             self.targets = Some(Targets {
                 size,
                 history: std::array::from_fn(|_| {
-                    make("AO temporal history", wgpu::TextureFormat::Rgba32Float)
+                    make("AO temporal history", wgpu::TextureFormat::Rgba32Uint)
                 }),
                 output: make("AO accumulated visibility", wgpu::TextureFormat::R32Uint),
             });

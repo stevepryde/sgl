@@ -156,9 +156,18 @@ shading change.
 
 Preserved: bilinear history with 1% relative depth rejection and minimum total
 weight 0.01; at most 16 accumulated samples; 3x3 visibility variance, gamma
-0.5–2.5 and motion factor 128. Visibility/count/depth share an RGBA32Float
-history pair; final visibility remains R32Uint 0–255. Unfiltered FP32 history
-avoids re-quantizing the accumulating visibility each frame.
+0.5–2.5 and motion factor 128. Visibility and depth, as whole floats, share
+an RGBA32Uint history pair with the count and the chart's statistics below,
+as half floats; final visibility remains R32Uint 0–255. Unfiltered FP32
+history avoids re-quantizing the accumulating visibility each frame.
+
+Added (SGL3D's own, [D-106](../../../../../../specs/decisions.md), AO-11 in the
+[history register](../../../../../../specs/sgl3d-history.md)): DiligentFX's
+variance gate scales the count by its motion factor, which is 1 at rest, so
+a still receiver kept an occluder's visibility after it had gone. A control
+chart reads a fast mean of the eight pixels about each pixel against their
+accumulated mean and restarts a history the scene has left behind, as
+screen-space indirect light's does.
 
 Adaptations: SGL supplies current-minus-previous UV motion, so no NDC scale
 is needed. Reprojection subtracts motion and adds previous-minus-current
@@ -171,7 +180,7 @@ Geometry writes the depth delta from its two evaluated clip positions alongside
 UV motion in RGBA16Float (B is the delta, A marks validity). Behind-camera or
 unrepresentable depth deltas reject history; sky has no valid depth motion.
 Current depth reconstruction supports finite and infinite reversed perspective.
-No denoising constants or rejection thresholds changed. Out-of-frame
+None of DiligentFX's denoising constants or rejection thresholds changed. Out-of-frame
 bilinear taps are rejected, and sky writes unoccluded visibility with depth
 zero rather than retaining a previous surface. The stage resets on camera
 history loss, nonconsecutive frames, render-size, AO-quality or radius changes.

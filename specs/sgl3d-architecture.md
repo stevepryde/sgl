@@ -522,7 +522,9 @@ Stages run in one order, written in one place in `renderer`:
    owner temporally filters XeGTAO's spatially denoised visibility before
    lighting composition, using DiligentFX's SSAO temporal accumulation
    (f26cfe5). It reads rigid motion and camera history, retaining its own
-   visibility, sample count and linear depth at the render size. Jitter is
+   visibility, sample count, linear depth and the statistics that restart a
+   still receiver's history when its occlusion changes (AO-11) at the render
+   size. Jitter is
    removed for motion reprojection and the previous jitter restored; depth
    rejection uses the receiver's previous-minus-current view-depth motion,
    including object and camera movement (NRD's 2.5D-motion convention). Camera history

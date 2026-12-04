@@ -580,7 +580,8 @@ every one as a job for the game's worker threads
   volumes' sky visibility occludes the sky's reflection beyond its reach;
   turning it on draws no geometry again. Spatial and AO-owned temporal filtering run
   before lighting composition in every antialiasing mode; depth motion keeps
-  moving receivers eligible for history.
+  moving receivers eligible for history, and a still surface follows an
+  occluder that comes or goes within a few frames.
   [Ambient occlusion](../README.md#ambient-occlusion).
 - **Screen-space indirect light**: opt-in diffuse bounce between nearby
   surfaces on screen, a lit wall onto the floor beside it, gathered at half

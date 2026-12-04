@@ -1007,3 +1007,385 @@ fn temporal_visibility_keeps_history_when_the_receiver_follows_the_camera() {
         measured[0]
     );
 }
+
+/// A still camera before a still plane 3 m away: the temporal pass alone,
+/// fed each frame's visibility as numbers, its accumulated visibility read
+/// back as numbers.
+struct StillReceiver {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    size: [u32; 2],
+    visibility: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    motion: wgpu::TextureView,
+    temporal: super::temporal::Temporal,
+    cameras: crate::view::history::CameraHistory,
+    frames: u32,
+}
+impl StillReceiver {
+    fn new(size: [u32; 2]) -> Option<Self> {
+        let (device, queue) = crate::test_support::device()?;
+        let make = |label, format| crate::view::targets::target(&device, label, size, format);
+        let visibility = make("still receiver visibility", wgpu::TextureFormat::R32Uint);
+        // No motion, and a valid depth motion of none.
+        let motion = make("still receiver motion", wgpu::TextureFormat::Rgba16Float);
+        queue.write_texture(
+            motion.texture().as_image_copy(),
+            bytemuck::cast_slice(&vec![[0u16, 0, 0, 0x3c00]; (size[0] * size[1]) as usize]),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size[0] * 8),
+                rows_per_image: None,
+            },
+            motion.texture().size(),
+        );
+        let (depth, _) = rasterize(
+            &device,
+            &queue,
+            size,
+            "var o:Output; o.normal=vec4(0.); o.depth=0.1/3.0; return o;",
+        );
+        let temporal =
+            super::temporal::Temporal::new(&crate::view::compile::Creator::now(&device)).now();
+        Some(Self {
+            device,
+            queue,
+            size,
+            visibility,
+            depth,
+            motion,
+            temporal,
+            cameras: Default::default(),
+            frames: 0,
+        })
+    }
+    /// Accumulates one frame of `visibility` (0 to 255 a pixel, row-major)
+    /// and returns the accumulated visibility, likewise.
+    fn frame(&mut self, visibility: &[u32]) -> Vec<u32> {
+        self.queue.write_texture(
+            self.visibility.texture().as_image_copy(),
+            bytemuck::cast_slice(visibility),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(self.size[0] * 4),
+                rows_per_image: None,
+            },
+            self.visibility.texture().size(),
+        );
+        let camera = crate::view::history::CameraFrame {
+            view: glam::Mat4::IDENTITY,
+            projection: crate::perspective(
+                60f32.to_radians(),
+                self.size[0] as f32 / self.size[1] as f32,
+                0.1,
+            ),
+            jitter: [0.; 2],
+        };
+        let history = self
+            .cameras
+            .begin(camera, self.frames == 0, glam::DVec3::ZERO, 0.0, 0);
+        self.frames += 1;
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.temporal.encode(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &self.visibility,
+            &self.depth,
+            &self.motion,
+            history,
+            crate::settings::AmbientOcclusionQuality::Medium,
+            1.0,
+            None,
+        );
+        self.queue.submit([encoder.finish()]);
+        self.cameras.finish(history);
+        self.temporal.settle(true);
+        crate::test_support::read(
+            &self.device,
+            &self.queue,
+            self.temporal.output().unwrap().texture(),
+            4,
+        )
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect()
+    }
+    fn pixels(&self) -> usize {
+        (self.size[0] * self.size[1]) as usize
+    }
+}
+
+/// The pixels whose accumulated visibility is not the mean of the `frames`
+/// inputs summed in `sums`, to within one 8-bit step: those whose history
+/// did not stand through all of them.
+fn set_aside(seen: &[u32], sums: &[u32], frames: u32) -> usize {
+    seen.iter()
+        .zip(sums)
+        .filter(|&(&value, &sum)| (value as f32 - sum as f32 / frames as f32).abs() > 1.0)
+        .count()
+}
+
+/// The share of a normal variable's readings that pass three standard
+/// deviations, the chart's action limit (AO-11): the most pixels of a
+/// still receiver that the chart may set a history aside for.
+const ACTION_LIMIT_TAIL: f32 = 0.0027;
+
+/// Visibility about `mean` (0 to 255), each pixel of each frame within
+/// `spread` of it by a fixed pseudo-random sequence of its own.
+fn noisy_visibility(state: &mut u32, pixels: usize, mean: u32, spread: u32) -> Vec<u32> {
+    (0..pixels)
+        .map(|_| {
+            *state ^= *state << 13;
+            *state ^= *state >> 17;
+            *state ^= *state << 5;
+            mean - spread + *state % (2 * spread + 1)
+        })
+        .collect()
+}
+
+// Defect (#958): at a still receiver the temporal pass never set its history
+// aside (DiligentFX's variance gate scales the count by a motion factor that
+// is 1 at rest), so an occluder that came or went beside it stayed in the
+// accumulated visibility, a sixteenth less each frame: 82% of it after three
+// frames. Oracle: a history set aside restarts from the frame's own
+// visibility (AO-1's restart), so in the first frame of a change no noise
+// could make, and in every frame after it, the accumulated visibility is
+// that of the frames since: exactly theirs where they all agree.
+#[test]
+fn a_still_receiver_lets_go_of_an_occluder_that_came_or_went() {
+    let Some(mut receiver) = StillReceiver::new([17, 19]) else {
+        return;
+    };
+    let pixels = receiver.pixels();
+    let (open, occluded) = (vec![204u32; pixels], vec![51u32; pixels]);
+    for _ in 0..20 {
+        receiver.frame(&open);
+    }
+    // The occluder arrives.
+    for frame in 1..=3 {
+        let seen = receiver.frame(&occluded);
+        assert!(
+            seen.iter().all(|&v| v == 51),
+            "{frame} frames after an occluder came, the receiver holds visibility {} of 51",
+            seen.iter().max().unwrap()
+        );
+    }
+    for _ in 0..20 {
+        receiver.frame(&occluded);
+    }
+    // It leaves.
+    for frame in 1..=3 {
+        let seen = receiver.frame(&open);
+        assert!(
+            seen.iter().all(|&v| v == 204),
+            "{frame} frames after an occluder left, the receiver holds visibility {} of 204",
+            seen.iter().min().unwrap()
+        );
+    }
+}
+
+// Defects: the chart (AO-11) reads a still receiver's own noise as change,
+// so it accumulates fewer frames than DiligentFX's pass does at rest; it
+// reads a change well beyond that noise late, or follows it part of the
+// way; or it sets the new history aside again in the frames after, for the
+// change its fast history still holds. Each pixel's visibility is its own
+// noise within `spread`/255 of a mean, wide and narrow against the change.
+// Oracle: an accumulation counts 1, 2, ... 16 frames from a restart (AO-1,
+// AO-7), so that many frames after one it is the arithmetic mean of the
+// inputs since: after the first 16 still frames, and in each of the six
+// frames after a change of 102/255, five times the wide noise's whole
+// range, which restarts it in the change's first frame. A chart whose
+// variance is a few frames old may read noise as change at no more pixels
+// than its action limit's share of a normal variable.
+#[test]
+fn a_still_receiver_keeps_its_history_through_noise_and_lets_go_past_it() {
+    for spread in [20, 3] {
+        let Some(mut receiver) = StillReceiver::new([33, 29]) else {
+            return;
+        };
+        let pixels = receiver.pixels();
+        let allowed = (ACTION_LIMIT_TAIL * pixels as f32) as usize;
+        let mut state = 0x9e37_79b9_u32;
+        // Each pixel's inputs summed over the frames since a restart.
+        let mut sums = vec![0u32; pixels];
+        let mut frame = |receiver: &mut StillReceiver, mean, sums: &mut [u32]| {
+            let inputs = noisy_visibility(&mut state, pixels, mean, spread);
+            for (sum, value) in sums.iter_mut().zip(&inputs) {
+                *sum += value;
+            }
+            receiver.frame(&inputs)
+        };
+        let mut seen = Vec::new();
+        for _ in 0..16 {
+            seen = frame(&mut receiver, 178, &mut sums);
+        }
+        let lost = set_aside(&seen, &sums, 16);
+        assert!(
+            lost <= allowed,
+            "noise within {spread}: {lost} of {pixels} pixels do not hold the mean of their 16 still frames"
+        );
+        // More still frames, so the change meets a history at its full count.
+        for _ in 0..16 {
+            frame(&mut receiver, 178, &mut sums);
+        }
+        sums.fill(0);
+        for since in 1..=6 {
+            let seen = frame(&mut receiver, 76, &mut sums);
+            let lost = set_aside(&seen, &sums, since);
+            assert!(
+                lost <= allowed,
+                "noise within {spread}: {since} frames after the change {lost} of {pixels} pixels do not hold the mean of the frames since"
+            );
+        }
+    }
+}
+
+// Defect: the chart reads less than the visibility's 8 bits can tell apart
+// as change (a variance of exactly zero over a flat neighbourhood, which
+// any rounding lies outside), so a flat region restarts on nothing.
+// Oracle: one 8-bit step is the least change the input can make, and no
+// frame's noise is known to be smaller, so it is followed at the
+// accumulation's rate (AO-7): a sixteenth of the step a frame leaves the
+// 8-bit result at the old level until (15/16)^k falls below a half, at the
+// eleventh frame, where a restart would show the new level at once.
+#[test]
+fn a_still_receiver_follows_one_step_of_visibility_at_the_accumulations_rate() {
+    let Some(mut receiver) = StillReceiver::new([17, 19]) else {
+        return;
+    };
+    let pixels = receiver.pixels();
+    for _ in 0..20 {
+        receiver.frame(&vec![204; pixels]);
+    }
+    for frame in 1..=10 {
+        let seen = receiver.frame(&vec![205; pixels]);
+        assert!(
+            seen.iter().all(|&v| v == 204),
+            "{frame} frames after one step of visibility the receiver holds {}",
+            seen.iter().max().unwrap()
+        );
+    }
+    let seen = receiver.frame(&vec![205; pixels]);
+    assert!(
+        seen.iter().all(|&v| v == 205),
+        "the receiver never followed the step: {}",
+        seen[0]
+    );
+}
+
+// Defect: the chart reads XeGTAO's own noise, which the spatial denoise
+// leaves alike between neighbours, as change, and sets a still scene's
+// history aside: the stationary noise the temporal pass exists to average
+// returns. The whole stage runs over the plane-and-wall fixture at its
+// noisiest level, the noise index advancing as the renderer advances it.
+// Oracle: at rest the accumulation counts 1, 2, ... 16 frames (AO-1, AO-7),
+// so after 16 frames a pixel whose history stood is the arithmetic mean of
+// the 16 denoised frames it was given; no more pixels than the chart's
+// action limit's share of a normal variable may hold anything else.
+#[test]
+fn a_still_scenes_own_noise_keeps_its_history() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let size = [129, 113];
+    let projection = crate::perspective(60f32.to_radians(), size[0] as f32 / size[1] as f32, 0.1);
+    let mut view: crate::shading::uniforms::ViewUniform = bytemuck::Zeroable::zeroed();
+    view.view = glam::Mat4::IDENTITY.to_cols_array_2d();
+    view.projection = projection.to_cols_array_2d();
+    let (depth, normals) = analytic_geometry(&device, &queue, size, projection, true, false, None);
+    let motion = crate::view::targets::target(
+        &device,
+        "still scene motion",
+        size,
+        wgpu::TextureFormat::Rgba16Float,
+    );
+    queue.write_texture(
+        motion.texture().as_image_copy(),
+        bytemuck::cast_slice(&vec![[0u16, 0, 0, 0x3c00]; (size[0] * size[1]) as usize]),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size[0] * 8),
+            rows_per_image: None,
+        },
+        motion.texture().size(),
+    );
+    let quality = crate::settings::AmbientOcclusionQuality::Low;
+    let mut ao =
+        super::AmbientOcclusion::new(&crate::view::compile::Creator::now(&device), &queue).now();
+    let mut cameras = crate::view::history::CameraHistory::default();
+    let camera = crate::view::history::CameraFrame {
+        view: glam::Mat4::IDENTITY,
+        projection,
+        jitter: [0.; 2],
+    };
+    let words = |texture: &wgpu::Texture| -> Vec<u32> {
+        crate::test_support::read(&device, &queue, texture, 4)
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect()
+    };
+    let mut sums = vec![0u32; (size[0] * size[1]) as usize];
+    let mut changed = vec![false; sums.len()];
+    let mut first = Vec::new();
+    for frame in 0..16 {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let denoised = ao
+            .encode(
+                &device,
+                &queue,
+                &mut encoder,
+                &depth,
+                &normals,
+                &view,
+                quality,
+                1.0,
+                frame,
+                None,
+            )
+            .clone();
+        queue.submit([encoder.finish()]);
+        let given = words(denoised.texture());
+        if frame == 0 {
+            first = given.clone();
+        }
+        for (pixel, &value) in given.iter().enumerate() {
+            sums[pixel] += value;
+            changed[pixel] |= value != first[pixel];
+        }
+        let history = cameras.begin(camera, frame == 0, glam::DVec3::ZERO, 0.0, 0);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        ao.resolve(
+            &device,
+            &queue,
+            &mut encoder,
+            &depth,
+            &motion,
+            history,
+            quality,
+            1.0,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        cameras.finish(history);
+        ao.settle(true);
+    }
+    // The fixture must be noisy, or it could not show the defect.
+    let noisy = changed.iter().filter(|&&c| c).count();
+    assert!(
+        noisy * 4 > changed.len(),
+        "only {noisy} of {} pixels vary between frames",
+        changed.len()
+    );
+    let seen = words(ao.output().unwrap().texture());
+    let set_aside = set_aside(&seen, &sums, 16);
+    println!(
+        "XeGTAO still noise: {noisy} of {} pixels vary; {set_aside} hold other than their 16 frames' mean",
+        seen.len()
+    );
+    assert!(
+        set_aside as f32 <= ACTION_LIMIT_TAIL * seen.len() as f32,
+        "{set_aside} of {} pixels lost history to the scene's own noise",
+        seen.len()
+    );
+}

@@ -3109,11 +3109,13 @@ These rules redraw a cached face exactly; they cost time, not history.
 ## Ambient occlusion
 
 Ambient occlusion keeps a temporal history at the render size: accumulated visibility, a sample
-count of at most 16 and the receiver's linear depth, after DiligentFX's SSAO temporal accumulation
-over XeGTAO's spatially denoised result. It reprojects with the G-buffer's motion and tests depth
-with the receiver's depth motion, so a surface the camera follows keeps its history. In a
-continuously running game the motion-scaled variance gate (AO-8) keeps the count low on streaming
-scenery, and grazing distant ground loses taps to the 1% depth test (AO-5).
+count of at most 16, the receiver's linear depth and three statistics of the pixels about it
+(AO-11), after DiligentFX's SSAO temporal accumulation over XeGTAO's spatially denoised result.
+It reprojects with the G-buffer's motion and tests depth with the receiver's depth motion, so a
+surface the camera follows keeps its history. In a continuously running game the motion-scaled
+variance gate (AO-8) keeps the count low on streaming scenery, grazing distant ground loses taps
+to the 1% depth test (AO-5), and a still receiver's history restarts when an occluder comes or
+goes beside it (AO-11).
 
 ### Temporal accumulation
 
@@ -3211,7 +3213,8 @@ scenery, and grazing distant ground loses taps to the 1% depth test (AO-5).
 - **Raised by.** Screen-space motion.
 - **Stays triggered while.** Scenery streams past a moving camera: its count stays low wherever the
   noise puts history outside the box, so its occlusion is noisier than at rest; a followed vehicle
-  keeps `mf` 1.
+  keeps `mf` 1. At rest `mf` is 1 and the rule does nothing, whatever the box says: a still
+  receiver is read by AO-11.
 - **Source.** DiligentFX (`SSAO_TEMPORAL_MOTION_VECTOR_DIFF_FACTOR` 128, gamma 0.5 to 2.5), faithful.
   Code: `src/stages/opaque/ambient_occlusion/temporal.wgsl` (`resolve`).
 - **Guard.** None.
@@ -3242,6 +3245,47 @@ scenery, and grazing distant ground loses taps to the 1% depth test (AO-5).
 - **Guard.** `accumulated_visibility_survives_an_unfinished_frame`
   (`src/stages/opaque/ambient_occlusion/integration_tests.rs`).
 - **Status.** Rule.
+
+#### AO-11 A history the scene has left behind restarts
+
+- **Rule.** Beside the visibility the pass keeps, for each pixel, two means of the visibility of
+  the eight pixels about it, the pixel's own left out: a fast one, exponentially weighted at a
+  rate of 1/2, and one accumulated at the visibility's rate; and one of those pixels' variance
+  about the mean accumulated before each frame, less what the plane through the eight explains,
+  since a contact shadow's slope is not noise. Each frame, where the history counts three frames
+  or more, the fast mean is read against the accumulated mean in standard deviations of their
+  difference, `sqrt((variance + (1/255)²) · (1/3 + 1/frames))`, as an EWMA control chart reads a
+  process against its target: 1/255 is the visibility's 8-bit step, below which no variance is
+  known, and the mean of the eight is taken to vary as one of them does, since they pass through
+  one spatial denoise. To 2 deviations, the chart's warning limit, the history stands. Past 3,
+  its action limit, it counts for nothing: the accumulation restarts from the frame's visibility,
+  as on a revealed surface (AO-6), and the fast mean with it; between them the count is scaled
+  linearly. A history only ever counts for less. Motion does not enter: the rule holds at rest,
+  where AO-8 does nothing, and beside AO-8 under motion.
+- **Raised by.** An occluder that comes, goes or moves within the radius of a receiver: whatever
+  changes the visibility about a pixel by more than its noise.
+- **Stays triggered while.** The visibility about a pixel keeps changing. In a still scene
+  XeGTAO's noise stays within the warning limit, so the count reaches 16 as before.
+- **Source.** SGL3D's own ([D-106](decisions.md)), after SI-7's chart: SVGF's moments (Schied et
+  al. 2017, section 4.2), ReBLUR's fast history (Zhdan 2020) and the EWMA control chart (Roberts
+  1959). DiligentFX's gate (AO-8) scales the count by a motion factor that is 1 at rest, so a
+  still receiver kept an occluder's visibility after the occluder had gone, a sixteenth less each
+  frame. Code: `src/stages/opaque/ambient_occlusion/temporal.wgsl` (`resolve`).
+- **Guard.** `a_still_receiver_lets_go_of_an_occluder_that_came_or_went`,
+  `a_still_receiver_keeps_its_history_through_noise_and_lets_go_past_it`,
+  `a_still_receiver_follows_one_step_of_visibility_at_the_accumulations_rate`,
+  `a_still_scenes_own_noise_keeps_its_history` and, for a history under three frames,
+  `temporal_visibility_accumulates_and_rejects_invalid_history`
+  (`src/stages/opaque/ambient_occlusion/tests.rs`);
+  `a_still_floor_follows_a_box_that_came_or_went`
+  (`src/stages/opaque/ambient_occlusion/integration_tests.rs`). None guards the rule under
+  motion, or that the pixel's own visibility is left out.
+- **Status.** Rule. A change that comes all at once and exceeds the noise about the pixel by a
+  few deviations is read in its first frame; a smaller one within three frames or, under about
+  two deviations, not at all: it is followed at AO-7's rate. A history under three frames old
+  is not read, so a second change within two frames of a restart is followed at the count's
+  rate. Where the eight pixels do not lie near one plane of visibility (a silhouette, a hard
+  edge of occlusion) their spread counts as noise and the chart reads less.
 
 ## Screen-space indirect light
 
