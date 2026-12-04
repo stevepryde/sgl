@@ -16,7 +16,10 @@ This boundary was requested while fixing Detonator Squad's macOS controller path
    and analog axes (`Axis::LeftTrigger`/`Axis::RightTrigger`), stick clicks,
    menu/options/home when available, and both sticks. Stick axes must use
    `-1.0..=1.0` with positive Y up; trigger axes must use `0.0..=1.0` (`0.0`
-   released, `1.0` fully pressed). A press and
+   released, `1.0` fully pressed). SGL applies no dead zone or jitter filter
+   to sticks or triggers; dead zones are the game's (Apple's framework applies
+   its own on macOS). Out-of-range readings clamp to the range and non-finite
+   ones read `0.0`. A press and
    release between polls must remain two ordered events even when held state
    ends released. Absent optional controls must not generate invented input.
 3. **Lifecycle.** It must discover controllers already connected and hot-plugged

@@ -20,8 +20,12 @@ for event in pads.poll() {
 ```
 
 South/East/West/North are face-button positions. Stick values range from `-1.0..=1.0`
-with positive Y pointing up. `Axis::LeftTrigger` and `Axis::RightTrigger` report
-analog lower-trigger travel in `0.0..=1.0` (`0.0` released, `1.0` fully pressed).
+with positive Y pointing up. Stick and trigger values are not filtered: on
+Windows, Linux and the web, Gilrs's jitter filter and dead zone are off, while on
+macOS Apple's Game Controller framework applies its own dead zone, which SGL
+cannot turn off. Apply the game's dead zone on every platform. Out-of-range
+readings are clamped and non-finite ones read `0.0`. `Axis::LeftTrigger` and
+`Axis::RightTrigger` report analog lower-trigger travel in `0.0..=1.0` (`0.0` released, `1.0` fully pressed).
 `Button::LeftTrigger`/`Button::RightTrigger` are shoulder buttons;
 `Button::LeftTrigger2`/`Button::RightTrigger2` are the lower triggers treated as
 digital buttons. Press and

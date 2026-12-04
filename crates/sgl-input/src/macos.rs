@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::ptr::NonNull;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use crate::{Axis, Button, Event, EventType, GamepadId, Update, sanitize_trigger};
+use crate::{Axis, Button, Event, EventType, GamepadId, Update, sanitize_stick, sanitize_trigger};
 use block2::RcBlock;
 use objc2::{MainThreadMarker, rc::Retained, runtime::Bool};
 use objc2_game_controller::{
@@ -136,16 +136,17 @@ fn install_axis_handlers(
             RcBlock::new(move |_: NonNull<GCControllerAxisInput>, value: f32| {
                 let _ = events.send(Update::Input(Event {
                     id,
-                    event: EventType::AxisChanged(axis, value),
+                    event: EventType::AxisChanged(axis, sanitize_stick(value)),
                 }));
             });
         // SAFETY: Same copied-block ownership as buttons. Apple's stick Y
-        // already points up, matching the public API; do not invert it.
+        // already points up, matching the public API; do not invert it. The
+        // framework applies its own dead zone, which SGL cannot turn off.
         unsafe {
             input.setValueChangedHandler(RcBlock::as_ptr(&handler));
             let _ = sender.send(Update::Input(Event {
                 id,
-                event: EventType::AxisChanged(axis, input.value()),
+                event: EventType::AxisChanged(axis, sanitize_stick(input.value())),
             }));
         }
         handlers.push((input, handler));

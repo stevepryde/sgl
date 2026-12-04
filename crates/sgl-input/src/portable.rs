@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use crate::{Axis, Button, Event, EventType, GamepadId, Update, sanitize_trigger};
+use gilrs::ev::filter::{Filter, axis_dpad_to_button};
+
+use crate::{Axis, Button, Event, EventType, GamepadId, Update, sanitize_stick, sanitize_trigger};
 
 /// Gilrs buttons SGL reports, and their SGL names.
 const BUTTONS: [(gilrs::Button, Button); 17] = [
@@ -54,7 +56,17 @@ pub(crate) struct Backend {
 }
 impl Backend {
     pub(crate) fn new() -> Result<Self, String> {
-        let inner = gilrs::Gilrs::new().map_err(|e| e.to_string())?;
+        // Gilrs's default filters add a jitter filter and a dead zone to stick
+        // and trigger values; SGL reports them unfiltered and leaves dead
+        // zones to the game, so only the D-pad hat-to-button mapping runs.
+        // State is updated by hand from the filtered event, as Gilrs does with
+        // its defaults: the mapping releases a hat's button only when the
+        // state holds the press it returned.
+        let inner = gilrs::GilrsBuilder::new()
+            .with_default_filters(false)
+            .set_update_state(false)
+            .build()
+            .map_err(|e| e.to_string())?;
         let mut connected = HashSet::new();
         let initial = inner
             .gamepads()
@@ -70,7 +82,12 @@ impl Backend {
     }
     pub(crate) fn poll(&mut self) -> Vec<Update> {
         let mut updates = std::mem::take(&mut self.initial);
-        while let Some(event) = self.inner.next_event() {
+        while let Some(event) = self
+            .inner
+            .next_event()
+            .filter_ev(&axis_dpad_to_button, &mut self.inner)
+        {
+            self.inner.update(&event);
             let id = GamepadId(event.id.into());
             let event = match event.event {
                 gilrs::EventType::Connected => {
@@ -101,11 +118,12 @@ impl Backend {
                     event
                 }
                 gilrs::EventType::AxisChanged(axis, value, _) => {
-                    let Some(&(_, axis)) = AXES.iter().find(|(gilrs, _)| *gilrs == axis) else {
+                    let Some(event) = map_axis_change(axis, value) else {
                         continue;
                     };
-                    EventType::AxisChanged(axis, value)
+                    event
                 }
+                // Includes events the D-pad mapping dropped.
                 _ => continue,
             };
             updates.push(Update::Input(Event { id, event }));
@@ -144,6 +162,12 @@ fn map_trigger_change(button: gilrs::Button, value: f32) -> Option<EventType> {
         .iter()
         .find(|(gilrs, _)| *gilrs == button)
         .map(|&(_, axis)| EventType::AxisChanged(axis, sanitize_trigger(value)))
+}
+
+fn map_axis_change(axis: gilrs::Axis, value: f32) -> Option<EventType> {
+    AXES.iter()
+        .find(|(gilrs, _)| *gilrs == axis)
+        .map(|&(_, axis)| EventType::AxisChanged(axis, sanitize_stick(value)))
 }
 
 #[cfg(test)]
@@ -195,6 +219,12 @@ mod tests {
             map_trigger_change(gilrs::Button::RightTrigger2, f32::NAN),
             Some(EventType::AxisChanged(Axis::RightTrigger, 0.0))
         );
+        // Unfiltered: a small travel inside gilrs's default dead zone (0.1)
+        // reaches the game as read.
+        assert_eq!(
+            map_trigger_change(gilrs::Button::LeftTrigger2, 0.05),
+            Some(EventType::AxisChanged(Axis::LeftTrigger, 0.05))
+        );
         assert_eq!(map_trigger_change(gilrs::Button::LeftTrigger, 1.0), None);
         assert_eq!(map_trigger_change(gilrs::Button::RightTrigger, 1.0), None);
         assert_eq!(map_trigger_change(gilrs::Button::South, 1.0), None);
@@ -206,5 +236,37 @@ mod tests {
             map_button(gilrs::Button::RightTrigger2),
             Some(Button::RightTrigger2)
         );
+    }
+
+    /// #998: stick readings reach the game unfiltered (gilrs's default
+    /// jitter threshold is 0.01 and its dead zone 0.1) and sanitised to the
+    /// stick range; non-stick axes are not reported.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn stick_axis_changes_map_unfiltered_and_sanitized() {
+        for (gilrs, axis) in AXES {
+            for value in [0.004, -0.05, 0.5, -1.0, 1.0] {
+                assert_eq!(
+                    map_axis_change(gilrs, value),
+                    Some(EventType::AxisChanged(axis, value))
+                );
+            }
+            for (value, expected) in [(1.5, 1.0), (-1.5, -1.0), (f32::NAN, 0.0), (-0.0, 0.0)] {
+                let Some(EventType::AxisChanged(mapped, reported)) = map_axis_change(gilrs, value)
+                else {
+                    panic!("{gilrs:?} must map");
+                };
+                assert_eq!(mapped, axis);
+                assert_eq!(reported.to_bits(), f32::to_bits(expected), "{value:?}");
+            }
+        }
+        for axis in [
+            gilrs::Axis::LeftZ,
+            gilrs::Axis::RightZ,
+            gilrs::Axis::DPadX,
+            gilrs::Axis::DPadY,
+            gilrs::Axis::Unknown,
+        ] {
+            assert_eq!(map_axis_change(axis, 0.5), None);
+        }
     }
 }

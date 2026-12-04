@@ -3,7 +3,7 @@
 //!
 //! Construct and poll on the window's main thread. macOS uses Apple's Game
 //! Controller framework; other targets use Gilrs. See the `controllers` example.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -73,27 +73,51 @@ pub struct Event {
 #[derive(Debug)]
 pub struct Gamepad {
     name: String,
-    pressed: HashSet<Button>,
-    axes: HashMap<Axis, f32>,
+    /// Held buttons, one bit per `Button` variant (`1 << button as u32`).
+    pressed: u32,
+    /// Latest value per `Axis` variant (`axis as usize`), `0.0` until reported.
+    axes: [f32; 6],
 }
 impl Gamepad {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            pressed: 0,
+            axes: [0.0; 6],
+        }
+    }
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }
     #[must_use]
     pub fn is_pressed(&self, button: Button) -> bool {
-        self.pressed.contains(&button)
+        self.pressed & button_bit(button) != 0
     }
     #[must_use]
     pub fn value(&self, axis: Axis) -> f32 {
-        self.axes.get(&axis).copied().unwrap_or(0.0)
+        self.axes[axis as usize]
     }
+}
+
+fn button_bit(button: Button) -> u32 {
+    1 << button as u32
 }
 
 pub(crate) enum Update {
     Connected(GamepadId, String),
     Input(Event),
+}
+
+/// Clamp stick readings to `-1.0..=1.0`, replacing non-finite values and
+/// `-0.0` with `0.0` (centred).
+pub(crate) fn sanitize_stick(value: f32) -> f32 {
+    if value.is_finite() {
+        let clamped = value.clamp(-1.0, 1.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    } else {
+        0.0
+    }
 }
 
 /// Clamp analog trigger readings to `0.0..=1.0`, replacing non-finite values
@@ -115,14 +139,7 @@ impl State {
     fn apply(&mut self, update: Update) -> Option<Event> {
         let event = match update {
             Update::Connected(id, name) => {
-                self.pads.insert(
-                    id,
-                    Gamepad {
-                        name,
-                        pressed: HashSet::new(),
-                        axes: HashMap::new(),
-                    },
-                );
+                self.pads.insert(id, Gamepad::new(name));
                 return Some(Event {
                     id,
                     event: EventType::Connected,
@@ -139,19 +156,21 @@ impl State {
                 EventType::ButtonPressed(button) => {
                     // A press of a held button (the seeded state and the
                     // handler both reporting one press on macOS) is dropped.
-                    if !pad.pressed.insert(button) {
+                    if pad.is_pressed(button) {
                         return None;
                     }
+                    pad.pressed |= button_bit(button);
                 }
                 EventType::ButtonReleased(button) => {
                     // A release with no reported press (held when the pad
                     // connected on Gilrs) never reaches the game unmatched.
-                    if !pad.pressed.remove(&button) {
+                    if !pad.is_pressed(button) {
                         return None;
                     }
+                    pad.pressed &= !button_bit(button);
                 }
                 EventType::AxisChanged(axis, value) => {
-                    pad.axes.insert(axis, value);
+                    pad.axes[axis as usize] = value;
                 }
                 _ => {}
             }
@@ -354,6 +373,139 @@ mod tests {
             state.pads[&new_id].value(Axis::RightTrigger).to_bits(),
             0.0_f32.to_bits()
         );
+    }
+
+    const BUTTONS: [Button; 17] = [
+        Button::South,
+        Button::East,
+        Button::West,
+        Button::North,
+        Button::DPadUp,
+        Button::DPadDown,
+        Button::DPadLeft,
+        Button::DPadRight,
+        Button::LeftTrigger,
+        Button::RightTrigger,
+        Button::LeftTrigger2,
+        Button::RightTrigger2,
+        Button::LeftThumb,
+        Button::RightThumb,
+        Button::Select,
+        Button::Start,
+        Button::Mode,
+    ];
+    const AXES: [Axis; 6] = [
+        Axis::LeftStickX,
+        Axis::LeftStickY,
+        Axis::RightStickX,
+        Axis::RightStickY,
+        Axis::LeftTrigger,
+        Axis::RightTrigger,
+    ];
+
+    /// #998: every button and axis keeps its own held state, so pressing,
+    /// releasing or moving one never shows on another.
+    #[test]
+    fn every_button_and_axis_has_its_own_state() {
+        let mut state = State::default();
+        let id = GamepadId(0);
+        state.apply(Update::Connected(id, "pad".into()));
+        let input = |state: &mut State, event| state.apply(Update::Input(Event { id, event }));
+        let assert_held = |state: &State, held: &[Button]| {
+            for button in BUTTONS {
+                assert_eq!(
+                    state.pads[&id].is_pressed(button),
+                    held.contains(&button),
+                    "{button:?} with {held:?} held"
+                );
+            }
+        };
+
+        let mut held = Vec::new();
+        for button in BUTTONS {
+            assert!(input(&mut state, EventType::ButtonPressed(button)).is_some());
+            held.push(button);
+            assert_held(&state, &held);
+        }
+        for button in BUTTONS {
+            assert!(input(&mut state, EventType::ButtonReleased(button)).is_some());
+            held.retain(|&b| b != button);
+            assert_held(&state, &held);
+        }
+
+        let value = |i: u8| f32::from(i + 1) / 8.0;
+        for (i, axis) in (0..).zip(AXES) {
+            assert!(input(&mut state, EventType::AxisChanged(axis, value(i))).is_some());
+            for (j, other) in (0..).zip(AXES) {
+                let expected = if j <= i { value(j) } else { 0.0 };
+                assert_eq!(
+                    state.pads[&id].value(other).to_bits(),
+                    expected.to_bits(),
+                    "{other:?} after setting {axis:?}"
+                );
+            }
+        }
+    }
+
+    /// #998: a stick reading is always finite, within `-1.0..=1.0` and never
+    /// `-0.0`; in-range readings pass unchanged (no dead zone or
+    /// quantisation), out-of-range ones clamp to the nearer end, and
+    /// non-finite ones centre. Boundary values, then every 65 521st `f32`
+    /// bit pattern (all signs, exponents, subnormals and NaN payloads).
+    #[test]
+    fn sanitize_stick_keeps_the_stick_range_and_centres_invalid_input() {
+        let exact = |input: f32, expected: f32| {
+            assert_eq!(
+                sanitize_stick(input).to_bits(),
+                expected.to_bits(),
+                "sanitize_stick({input:?})"
+            );
+        };
+        for value in [
+            -1.0,
+            -0.5,
+            -f32::MIN_POSITIVE,
+            -f32::from_bits(1),
+            f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            0.004,
+            0.05,
+            0.5,
+            1.0_f32.next_down(),
+            1.0,
+        ] {
+            exact(value, value);
+        }
+        exact(0.0, 0.0);
+        exact(-0.0, 0.0);
+        exact(1.0_f32.next_up(), 1.0);
+        exact((-1.0_f32).next_down(), -1.0);
+        exact(f32::MAX, 1.0);
+        exact(f32::MIN, -1.0);
+        for value in [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            exact(value, 0.0);
+        }
+
+        for bits in (0..=u32::MAX).step_by(65_521) {
+            let input = f32::from_bits(bits);
+            let output = sanitize_stick(input);
+            assert!(output.is_finite() && (-1.0..=1.0).contains(&output));
+            assert_ne!(output.to_bits(), (-0.0_f32).to_bits(), "{input:?}");
+            #[allow(
+                clippy::manual_clamp,
+                reason = "the oracle spells out the stick range instead of repeating the implementation's clamp"
+            )]
+            let expected = if !input.is_finite() || input == 0.0 {
+                0.0
+            } else if input > 1.0 {
+                1.0
+            } else if input < -1.0 {
+                -1.0
+            } else {
+                input
+            };
+            assert_eq!(output.to_bits(), expected.to_bits(), "{input:?}");
+        }
     }
 
     #[test]
