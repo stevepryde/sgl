@@ -1016,7 +1016,9 @@ and no normal fade.
 - The scene packs every image its decals and spot lights' cookies use into
   one atlas of linear 16-bit texels with five mips, as Godot packs its decal
   atlas with its projectors: each image once for each colour space it is
-  sampled in, with a border that keeps images apart at every mip. A decal
+  sampled in, with a border that holds the image's edge texels, so a
+  decal's or cookie's edge filters against itself at every mip, never
+  against transparency or a neighbouring image. A decal
   or light that brings in an image, or a colour space, the atlas lacks
   places a new layout; the next frame (or probe capture) packs the atlas
   anew and uploads every image once, however many brought images in, as

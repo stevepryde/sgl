@@ -10,13 +10,20 @@
 //! halve the atlas, and the border keeps an image's texels apart from its
 //! neighbours' down to the last. Changes: a side is rounded up to whole
 //! cells before its border is added, which Godot's sizing leaves out (see
-//! `Item::new`); texels are linear 16-bit floats, a colour image's decoded
-//! from sRGB, so one view serves colour and data where Godot shares an sRGB
-//! view of RGBA8; images of the same size are placed in a fixed order; the
-//! mips are box-filtered here, each from the 16-bit level above, as Godot's
-//! blits halve its 8-bit ones, so the atlas is bounded by the memory its
-//! build takes (`MAX_BUILD_BYTES`) as well as the device's texture size;
-//! and an atlas without images is one transparent texel.
+//! `Item::new`); the border, every texel of the image's cells around it, is
+//! a gutter holding the image's nearest edge texel, as Wicked Engine
+//! 4323a33's border-expanding atlas copy clamps an image's edge into the
+//! texel around it (`shaders/copytexture2D_float4_borderexpandCS.hlsl`,
+//! `BORDEREXPAND_CLAMP`), MIT (`src/LICENSE-wicked.txt`), widened to the
+//! whole border, where Godot leaves it transparent, so a filter at the
+//! image's edge, at every mip, blends only the image's own edge, never
+//! transparency (#944); texels are linear 16-bit floats, a colour image's
+//! decoded from sRGB, so one view serves colour and data where Godot shares
+//! an sRGB view of RGBA8; images of the same size are placed in a fixed
+//! order; the mips are box-filtered here, each from the 16-bit level above,
+//! as Godot's blits halve its 8-bit ones, so the atlas is bounded by the
+//! memory its build takes (`MAX_BUILD_BYTES`) as well as the device's
+//! texture size; and an atlas without images is one transparent texel.
 use super::SceneError;
 use crate::content::identity::{DecalImageId, Identity};
 use crate::content::static_lighting::{half_value, irradiance_half};
@@ -62,8 +69,20 @@ pub(crate) type AtlasKey = (DecalImageId, Sampling);
 pub(crate) struct AtlasLayout {
     /// The atlas's width and height in texels.
     size: [u32; 2],
-    /// Each image's top-left texel and size in texels.
-    places: Vec<(AtlasKey, [u32; 2], [u32; 2])>,
+    places: Vec<Place>,
+}
+
+/// An image's place in an atlas, in texels.
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    key: AtlasKey,
+    /// Its top-left texel.
+    corner: [u32; 2],
+    /// Its width and height.
+    size: [u32; 2],
+    /// Its cells' first texel and the texel past their last: the image and
+    /// its gutter, which no other image's cells share.
+    cells: [[u32; 2]; 2],
 }
 
 impl AtlasLayout {
@@ -106,9 +125,14 @@ impl AtlasLayout {
             size,
             places: items
                 .iter()
-                .map(|item| {
-                    let corner = item.position.map(|cell| cell * BORDER + BORDER / 2);
-                    (item.key, corner, item.pixel_size)
+                .map(|item| Place {
+                    key: item.key,
+                    corner: item.position.map(|cell| cell * BORDER + BORDER / 2),
+                    size: item.pixel_size,
+                    cells: [
+                        item.position.map(|cell| cell * BORDER),
+                        [0, 1].map(|axis| (item.position[axis] + item.size[axis]) * BORDER),
+                    ],
                 })
                 .collect(),
         })
@@ -117,13 +141,13 @@ impl AtlasLayout {
     /// Where `key` is, in atlas UV (offset in xy, size in zw), if the layout
     /// holds it.
     pub fn rect(&self, key: AtlasKey) -> Option<[f32; 4]> {
-        let &(_, corner, pixel_size) = self.places.iter().find(|(place, ..)| *place == key)?;
+        let place = self.places.iter().find(|place| place.key == key)?;
         let [width, height] = self.size.map(|side| side as f32);
         Some([
-            corner[0] as f32 / width,
-            corner[1] as f32 / height,
-            pixel_size[0] as f32 / width,
-            pixel_size[1] as f32 / height,
+            place.corner[0] as f32 / width,
+            place.corner[1] as f32 / height,
+            place.size[0] as f32 / width,
+            place.size[1] as f32 / height,
         ])
     }
 }
@@ -170,69 +194,105 @@ impl DecalAtlas {
 
     /// The atlas `layout` places, filled with the texels `texels` gives each
     /// image, with its mips; an image it gives none for stays transparent.
-    /// Each level is built in the upload format, so the upload copies none.
     pub fn fill<'a>(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layout: AtlasLayout,
         texels: impl Fn(AtlasKey) -> Option<&'a image::RgbaImage>,
     ) -> Self {
-        let size = layout.size;
-        // Byte counts and indices are `usize`: a 32768 by 16384 atlas has
-        // more bytes than `u32` counts. `place` bounds them by
-        // `MAX_BUILD_BYTES`.
-        let width = size[0] as usize;
-        let mut level = vec![0u8; width * size[1] as usize * TEXEL_BYTES];
-        for &(key, corner, _) in &layout.places {
-            let Some(image) = texels(key) else {
-                continue;
-            };
-            let color = key.1 == Sampling::Color;
-            for (x, y, texel) in image.enumerate_pixels() {
-                let at =
-                    ((corner[1] + y) as usize * width + (corner[0] + x) as usize) * TEXEL_BYTES;
-                for channel in 0..4 {
-                    let value = f32::from(texel[channel]) / 255.;
-                    let value = if color && channel < 3 {
-                        crate::shading::srgb::to_linear(value)
-                    } else {
-                        value
-                    };
-                    level[at + channel * 2..][..2]
-                        .copy_from_slice(&irradiance_half(value).to_le_bytes());
-                }
-            }
-        }
-        let mut levels = vec![level];
-        if !layout.places.is_empty() {
-            for mip in 1..MIPS {
-                let [width, height] = size.map(|side| (side >> (mip - 1)) as usize);
-                let previous = levels.last().unwrap();
-                let texel = |x: usize, y: usize, channel: usize| {
-                    let at = (y * width + x) * TEXEL_BYTES + channel * 2;
-                    half_value(u16::from_le_bytes([previous[at], previous[at + 1]]))
-                };
-                let mut halved = Vec::with_capacity(width / 2 * (height / 2) * TEXEL_BYTES);
-                for y in (0..height).step_by(2) {
-                    for x in (0..width).step_by(2) {
-                        for channel in 0..4 {
-                            let mean = (texel(x, y, channel)
-                                + texel(x + 1, y, channel)
-                                + texel(x, y + 1, channel)
-                                + texel(x + 1, y + 1, channel))
-                                / 4.;
-                            halved.extend_from_slice(&irradiance_half(mean).to_le_bytes());
-                        }
-                    }
-                }
-                levels.push(halved);
-            }
-        }
         Self {
-            view: upload(device, queue, size, &levels),
+            view: upload(device, queue, layout.size, &levels(&layout, texels)),
             layout,
         }
     }
+}
+
+/// The levels of the atlas `layout` places, each in the upload format, so
+/// the upload copies none: level 0 holds each image `texels` gives, its
+/// gutter (the rest of its cells) the image's nearest edge texel, and every
+/// texel no image's cells hold is transparent; each mip box-filters the
+/// level above. A mip's texel covers 2^mip texels of level 0 on a side,
+/// half a cell at the last mip, aligned to the grid, so it lies within one
+/// cell: no mip mixes two images, or an image with an empty cell, and each
+/// image's mips are its own, clamped to its edge.
+fn levels<'a>(
+    layout: &AtlasLayout,
+    texels: impl Fn(AtlasKey) -> Option<&'a image::RgbaImage>,
+) -> Vec<Vec<u8>> {
+    let size = layout.size;
+    // Byte counts and indices are `usize`: a 32768 by 16384 atlas has more
+    // bytes than `u32` counts. `place` bounds them by `MAX_BUILD_BYTES`.
+    let width = size[0] as usize;
+    let mut level = vec![0u8; width * size[1] as usize * TEXEL_BYTES];
+    for place in &layout.places {
+        let Some(image) = texels(place.key) else {
+            continue;
+        };
+        let color = place.key.1 == Sampling::Color;
+        let [[left, top], [right, bottom]] = place.cells.map(|texel| texel.map(|t| t as usize));
+        let [corner_x, corner_y] = place.corner.map(|t| t as usize);
+        let [image_width, image_height] = place.size.map(|t| t as usize);
+        // One row of the cells: an image row between copies of its first
+        // and last texels.
+        let mut row = vec![0u8; (right - left) * TEXEL_BYTES];
+        let mut row_of = None;
+        for y in top..bottom {
+            let source = y.saturating_sub(corner_y).min(image_height - 1);
+            if row_of != Some(source) {
+                row_of = Some(source);
+                let inside = (corner_x - left) * TEXEL_BYTES;
+                for x in 0..image_width {
+                    let texel = image.get_pixel(x as u32, source as u32);
+                    let at = inside + x * TEXEL_BYTES;
+                    for channel in 0..4 {
+                        let value = f32::from(texel[channel]) / 255.;
+                        let value = if color && channel < 3 {
+                            crate::shading::srgb::to_linear(value)
+                        } else {
+                            value
+                        };
+                        row[at + channel * 2..][..2]
+                            .copy_from_slice(&irradiance_half(value).to_le_bytes());
+                    }
+                }
+                let first = inside;
+                let last = inside + (image_width - 1) * TEXEL_BYTES;
+                for x in (0..first).step_by(TEXEL_BYTES) {
+                    row.copy_within(first..first + TEXEL_BYTES, x);
+                }
+                for x in (last + TEXEL_BYTES..row.len()).step_by(TEXEL_BYTES) {
+                    row.copy_within(last..last + TEXEL_BYTES, x);
+                }
+            }
+            level[(y * width + left) * TEXEL_BYTES..][..row.len()].copy_from_slice(&row);
+        }
+    }
+    let mut levels = vec![level];
+    if !layout.places.is_empty() {
+        for mip in 1..MIPS {
+            let [width, height] = size.map(|side| (side >> (mip - 1)) as usize);
+            let previous = levels.last().unwrap();
+            let texel = |x: usize, y: usize, channel: usize| {
+                let at = (y * width + x) * TEXEL_BYTES + channel * 2;
+                half_value(u16::from_le_bytes([previous[at], previous[at + 1]]))
+            };
+            let mut halved = Vec::with_capacity(width / 2 * (height / 2) * TEXEL_BYTES);
+            for y in (0..height).step_by(2) {
+                for x in (0..width).step_by(2) {
+                    for channel in 0..4 {
+                        let mean = (texel(x, y, channel)
+                            + texel(x + 1, y, channel)
+                            + texel(x, y + 1, channel)
+                            + texel(x + 1, y + 1, channel))
+                            / 4.;
+                        halved.extend_from_slice(&irradiance_half(mean).to_le_bytes());
+                    }
+                }
+            }
+            levels.push(halved);
+        }
+    }
+    levels
 }
 
 /// Places `items` (sizes in grid cells), as Godot's `update_decal_atlas`

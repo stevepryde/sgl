@@ -1121,7 +1121,11 @@ last, after everything it may use, and refuses a directive in it.
   index in the scene's decal buffer, and its images packed into one atlas of
   linear texels with mips, as Godot packs its decal atlas; the atlas holds
   the spot lights' cookies too, as Godot's holds its projectors, and its
-  packing rewrites the cookied lights' records with the decals'. Decals are
+  packing rewrites the cookied lights' records with the decals'. Each
+  image's border in the atlas holds its nearest edge texel, and its mips
+  never mix two images' texels; decals and cookies read it through one
+  function (`decal_atlas_texel`), which clamps the atlas UV half a level-0
+  texel inside the image. Decals are
   clustered with the lights, each as the sphere about its box, as Bevy
   clusters its decals: the camera's clusters, every decal in a probe
   capture's list, and the decals that reach the camera's view in the ray

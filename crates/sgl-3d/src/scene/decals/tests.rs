@@ -499,3 +499,159 @@ fn browser_compressed_decals_use_validated_offline_companions() {
         assert_eq!(scene.decals.images.get(id).unwrap().texels, decoded);
     }
 }
+
+// Plausible defects: a decal sampled to its rect's edge, where bilinear
+// filtering takes half of the texel beyond it, or an atlas whose border is
+// transparent or another image's, so the decal's edge darkens, fades
+// (alpha below 1) or takes its neighbour's colour, and a flat normal next
+// to empty padding decodes tilted (half a flat texel against zero is 45°);
+// coarser mips reaching further across; and a normal blend that normalizes
+// the zero vector when the decal's normal opposes the surface's at half
+// coverage. The oracle is the images themselves: a red and a green image
+// packed in neighbouring cells, and a flat normal map whose cells border
+// the atlas's empty ones, read through the real sampler and
+// `decal_atlas_texel` at every corner, edge midpoint and centre of each
+// image's rect, at level 0 (zero gradients), between levels and at the
+// coarsest level and beyond, must return exactly the image's one colour
+// (to binary16 rounding of its 8-bit value). The blend of a unit normal and
+// its opposite at coverage 1/2 is finite and the surface's own; one at a
+// right angle is the normalized mean.
+#[test]
+fn a_decal_samples_only_its_own_image_at_every_edge_and_mip() {
+    use crate::scene::decal_atlas::Sampling;
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let uniform = |width, height, texel| {
+        Image::Rgba8(image::RgbaImage::from_pixel(
+            width,
+            height,
+            image::Rgba(texel),
+        ))
+    };
+    // Sides that are not whole multiples of the coarsest mip's 16 texels.
+    let red = scene
+        .add_decal_image(uniform(40, 24, [255, 0, 0, 255]))
+        .unwrap();
+    let green = scene
+        .add_decal_image(uniform(40, 24, [0, 255, 0, 255]))
+        .unwrap();
+    let flat = scene
+        .add_decal_image(uniform(20, 40, [128, 128, 255, 255]))
+        .unwrap();
+    for (base_color, normal) in [(red, Some(flat)), (green, None)] {
+        scene
+            .add_decal(
+                &device,
+                &queue,
+                Decal {
+                    normal,
+                    ..Decal::new(base_color)
+                },
+            )
+            .unwrap();
+    }
+    scene.upload_decals(&device, &queue);
+    let layout = &scene.decals.atlas.layout;
+    let atlas = scene.decals.atlas.view.texture().size();
+    let size = [atlas.width, atlas.height].map(|side| side as f32);
+    let rect_of = |key| layout.rect(key).unwrap();
+    let red_rect = rect_of((red, Sampling::Color));
+    let green_rect = rect_of((green, Sampling::Color));
+    // Neighbours along a row, with nothing but their gutters between them.
+    let gap = (green_rect[0] - red_rect[0] - red_rect[2]) * size[0];
+    assert!(
+        red_rect[1] == green_rect[1] && gap > 0. && gap < 64.,
+        "red at {red_rect:?} and green at {green_rect:?} are not neighbours"
+    );
+    let flat_value = 128. / 255.;
+    let images = [
+        (red_rect, [1., 0., 0., 1.]),
+        (green_rect, [0., 1., 0., 1.]),
+        (
+            rect_of((flat, Sampling::Data)),
+            [flat_value, flat_value, 1., 1.],
+        ),
+    ];
+    let mut cases: Vec<[f32; 4]> = Vec::new();
+    let mut expected = Vec::new();
+    for &(rect, texel) in &images {
+        let texels = [rect[2] * size[0], rect[3] * size[1]];
+        for lod in [None, Some(1.), Some(2.5), Some(4.), Some(6.)] {
+            // A gradient whose longer axis spans 2^lod level-0 texels.
+            let gradient = lod.map_or(0., |lod: f32| lod.exp2() / texels[0].max(texels[1]));
+            for v in [0., 0.5, 1.] {
+                for u in [0., 0.5, 1.] {
+                    cases.push(rect);
+                    cases.push([u, v, gradient, 0.]);
+                    expected.push((rect, lod, [u, v], texel));
+                }
+            }
+        }
+    }
+    let observation = r#"
+@group(0) @binding(3) var<storage,read> cases:array<vec4<f32>>;
+@group(0) @binding(4) var<storage,read_write> result:array<vec4<f32>>;
+@compute @workgroup_size(64) fn observe(@builtin(global_invocation_id) id:vec3<u32>) {
+ if id.x>=arrayLength(&cases)/2u { return; }
+ let rect=cases[id.x*2u];
+ let at=cases[id.x*2u+1u];
+ result[id.x]=decal_atlas_texel(rect,at.xy,vec2(at.z,0.),vec2(0.,at.z));
+}
+"#;
+    let rows = test_support::observe_surface(
+        &device,
+        &queue,
+        &scene,
+        bytemuck::cast_slice(&cases),
+        observation,
+        expected.len().div_ceil(64) as u32,
+        expected.len(),
+    );
+    for ((rect, lod, uv, texel), row) in expected.iter().zip(rows) {
+        assert!(
+            row.iter()
+                .zip(texel)
+                .all(|(got, want)| (got - want).abs() <= 1e-3),
+            "image at {rect:?}, level {lod:?}, uv {uv:?}: {row:?}, expected {texel:?}"
+        );
+    }
+
+    let normal = Vec3::new(0.48, 0.6, 0.64);
+    let across = Vec3::new(0.8, -0.6, 0.);
+    let blends = [
+        (normal, -normal, 0.5, normal),
+        (normal, across, 0.5, (normal + across).normalize()),
+    ];
+    let cases: Vec<[f32; 4]> = blends
+        .iter()
+        .flat_map(|&(normal, decal, coverage, _)| [normal.extend(coverage), decal.extend(0.)])
+        .map(|row| row.to_array())
+        .collect();
+    let observation = r#"
+@group(0) @binding(3) var<storage,read> cases:array<vec4<f32>>;
+@group(0) @binding(4) var<storage,read_write> result:array<vec4<f32>>;
+@compute @workgroup_size(64) fn observe(@builtin(global_invocation_id) id:vec3<u32>) {
+ if id.x>=arrayLength(&cases)/2u { return; }
+ let normal=cases[id.x*2u];
+ result[id.x]=vec4(decal_blend_normal(normal.xyz,cases[id.x*2u+1u].xyz,normal.w),0.);
+}
+"#;
+    let rows = test_support::observe_surface(
+        &device,
+        &queue,
+        &scene,
+        bytemuck::cast_slice(&cases),
+        observation,
+        1,
+        blends.len(),
+    );
+    for ((normal, decal, coverage, want), row) in blends.iter().zip(rows) {
+        let got = Vec3::new(row[0], row[1], row[2]);
+        assert!(
+            got.is_finite() && got.distance(*want) < 1e-5,
+            "{normal} toward {decal} at coverage {coverage}: {got}, expected {want}"
+        );
+    }
+}

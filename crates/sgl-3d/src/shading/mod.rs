@@ -515,12 +515,19 @@ pub(crate) static DECAL_RECORDS: Module = Module {
     source: sgl_post_fx::embed_wgsl!("decal_records.wgsl"),
     deps: &[],
 };
+/// A texel of an image in the decal atlas, clamped inside the image. Reads
+/// `decal_atlas` and `decal_sampler`.
+pub(crate) static DECAL_ATLAS: Module = Module {
+    name: "decal_atlas",
+    source: sgl_post_fx::embed_wgsl!("decal_atlas.wgsl"),
+    deps: &[],
+};
 /// The decals that change a surface before it is lit. Reads `clusters`,
 /// `decals`, `decal_atlas` and `decal_sampler`.
 pub(crate) static DECALS: Module = Module {
     name: "decals",
     source: sgl_post_fx::embed_wgsl!("decals.wgsl"),
-    deps: &[&CLUSTERS, &DECAL_RECORDS],
+    deps: &[&CLUSTERS, &DECAL_RECORDS, &DECAL_ATLAS],
 };
 /// A scene light's shadow in the local-light shadow atlas. Reads `frame`,
 /// `local_shadows`, `local_shadow_atlas` and `shadow_sampler`.
@@ -541,7 +548,7 @@ pub(crate) static LIGHT_REACH: Module = Module {
 pub(crate) static LIGHT_COOKIE: Module = Module {
     name: "light_cookie",
     source: sgl_post_fx::embed_wgsl!("light_cookie.wgsl"),
-    deps: &[&LIGHT_RECORDS],
+    deps: &[&LIGHT_RECORDS, &DECAL_ATLAS],
 };
 /// The scene lights that reach a point, each as a `LightSample`. Reads
 /// `view`, `lights`, `clusters`, the local-light shadows and the decal

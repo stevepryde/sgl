@@ -21,7 +21,8 @@
 // too, as Wicked's volumetric spot pass does
 // (shaders/volumetricLight_SpotPS.hlsl 125–132), where Godot's fog,
 // SDFGI and VoxelGI ignore projectors; the atlas UV is clamped half a
-// texel inside the image's rect, which Godot leaves to the border; Bevy
+// texel inside the image's rect and the atlas's gutters hold its edge
+// (decal_atlas.wgsl), where Godot's border is transparent; Bevy
 // reads the image's red alone, where this, as Godot and Wicked
 // (shaders/lightingHF.hlsli 331–340), takes its colour times its alpha;
 // and the atlas holds linear values, so one view serves where Godot binds
@@ -61,8 +62,6 @@ fn light_cookie(light:Light,position:vec3<f32>,position_dx:vec3<f32>,position_dy
  let uv=light_cookie_uv(light,offset);
  let uv_dx=light_cookie_uv(light,offset+position_dx)-uv;
  let uv_dy=light_cookie_uv(light,offset+position_dy)-uv;
- let half_texel=.5/vec2<f32>(textureDimensions(decal_atlas));
- let atlas_uv=clamp(uv*rect.zw+rect.xy,rect.xy+half_texel,rect.xy+rect.zw-half_texel);
- let texel=textureSampleGrad(decal_atlas,decal_sampler,atlas_uv,uv_dx*rect.zw,uv_dy*rect.zw);
+ let texel=decal_atlas_texel(rect,uv,uv_dx,uv_dy);
  return texel.rgb*texel.a;
 }
