@@ -47,13 +47,13 @@ pub(crate) static SPECULAR_LOBES: Module = Module {
 };
 /// Ambient occlusion of a receiver's ambient light and environment
 /// specular, by the lesser of its material's occlusion and the frame's
-/// ambient occlusion, and the micro-shadowing its material's occlusion
-/// casts on its direct light: one owner for source completion, composition
-/// and lit shading.
+/// ambient occlusion, with the multi-bounce of its occluded diffuse light,
+/// and the micro-shadowing its material's occlusion casts on its direct
+/// light: one owner for source completion, composition and lit shading.
 pub(crate) static OCCLUSION: Module = Module {
     name: "occlusion",
     source: sgl_post_fx::embed_wgsl!("occlusion.wgsl"),
-    deps: &[&SPECULAR_LOBES],
+    deps: &[&SPECULAR_LOBES, &LUMINANCE],
 };
 /// One `Surface` and its shading for every view. Reads the lit bindings, and
 /// the Extended tier's through the lit provider the program composes

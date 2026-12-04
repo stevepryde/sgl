@@ -75,6 +75,18 @@ pub(crate) fn composition_targets() -> [Option<wgpu::ColorTargetState>; 2] {
     })
 }
 
+/// The frame's ambient visibility, which the opaque stage's ambient
+/// occlusion accumulates and source completion and composition read: 0 to 1
+/// in the red of an R32Float target. It is the half its history pair wrote
+/// this frame, which no copy repeats, so `half` names it and a reader keeps
+/// a bind group a half.
+pub(crate) const AMBIENT_VISIBILITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+#[derive(Clone, Copy)]
+pub(crate) struct AmbientVisibility<'a> {
+    pub view: &'a wgpu::TextureView,
+    pub half: usize,
+}
+
 /// The targets opaque writes and later stages read, at the render size.
 pub(crate) struct SharedTargets {
     pub color: wgpu::TextureView,

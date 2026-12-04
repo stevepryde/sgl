@@ -64,10 +64,10 @@ struct ShadedFragment {
  motion:vec4<f32>,
 }
 // A camera view's lit colour and ambient target texel for `shaded`: its
-// ambient light, and the multiple scattering's share of it in lit colour's
-// alpha, which source completion reads (shading/gbuffer.wgsl).
+// ambient light, and that light's split in lit colour's alpha, which source
+// completion reads (shading/gbuffer.wgsl).
 fn camera_color(shaded:Shaded)->vec4<f32> {
- return vec4(shaded.color,gbuffer_multiscatter_share(shaded.ambient,shaded.multi));
+ return vec4(shaded.color,gbuffer_encode_ambient_split(shaded.ambient,shaded.multi,shaded.albedo));
 }
 fn camera_ambient(shaded:Shaded)->vec4<f32> {
  return gbuffer_encode_ambient(shaded.ambient,shaded.multi,shaded.sky_visibility);

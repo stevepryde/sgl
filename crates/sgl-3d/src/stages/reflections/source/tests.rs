@@ -30,12 +30,12 @@ pub(super) fn visible(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Textu
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Uint,
+                format: crate::view::targets::AMBIENT_VISIBILITY_FORMAT,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
-            bytemuck::bytes_of(&255u32),
+            bytemuck::bytes_of(&1f32),
         )
         .create_view(&Default::default())
 }
@@ -306,6 +306,7 @@ fn source_environment_blends_overlapping_probes_and_the_sky_by_influence() {
                     depth: &depth_view,
                     lookup_tables: &lookup_tables,
                     ambient_occlusion: &visible(&device, &queue),
+                    ambient_occlusion_half: 0,
                     environment: Environment {
                         sky: &sky,
                         sampler: &sampler,
@@ -671,4 +672,61 @@ fn the_first_frame_compiles_the_one_source_completion_its_settings_select() {
              {ambient_occlusion:?} ambient occlusion compiled another source completion",
         );
     }
+}
+
+// Plausible defects: completion or composition making its group again in
+// every frame, now that the ambient visibility they bind is the half of its
+// history pair the frame wrote, the other half the next frame; or the group
+// of a half that is read no longer (ambient occlusion off) keeping the
+// targets it binds alive past a resize. Oracle: the groups' identity, which
+// wgpu handles compare by. Frames that alternate the halves get the group
+// each half first made; a half read twice running leaves the other half's
+// group holding nothing.
+#[test]
+fn a_pass_keeps_a_group_for_each_half_of_the_visibility_s_history() {
+    let Some((device, _)) = crate::test_support::device() else {
+        return;
+    };
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("one visibility"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    });
+    let halves = [0, 1].map(|_| {
+        crate::view::targets::target(
+            &device,
+            "visibility half",
+            [4, 4],
+            crate::view::targets::AMBIENT_VISIBILITY_FORMAT,
+        )
+    });
+    let mut groups = HalfGroups::new(&layout);
+    let get = |groups: &mut HalfGroups, half: usize| {
+        let entries = [(0, wgpu::BindingResource::TextureView(&halves[half]))];
+        groups
+            .get(half, &device, "one visibility", &entries)
+            .clone()
+    };
+    let made = [get(&mut groups, 0), get(&mut groups, 1)];
+    assert!(made[0] != made[1], "one group binds both halves");
+    for frame in 2..6 {
+        assert!(
+            get(&mut groups, frame % 2) == made[frame % 2],
+            "frame {frame} made its group again"
+        );
+    }
+    // The last frame read half 1; reading it again is not alternating.
+    assert!(get(&mut groups, 1) == made[1]);
+    assert!(
+        groups.groups[0].cached().is_none(),
+        "the half no frame reads still holds its group"
+    );
 }

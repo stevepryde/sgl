@@ -1646,9 +1646,16 @@ completion's read of the ambient light. Measure that complete cost.
 Sky diffuse and surviving hemisphere fill are attenuated. Opaque shading
 records that ambient light beside its unoccluded colour, and reflection source
 completion takes the share the visibility hides out of the colour, never below
-zero, before adding specular: its diffuse share linearly, and the specular
+zero, before adding specular: its diffuse share by GTAO's multi-bounce of
+the visibility on the surface's diffuse colour, as Filament and Bevy occlude
+theirs, so a bright surface's creases keep the light its neighbours bounce
+into them (half-visible, a 0.05 albedo keeps 0.50 of its light, a 0.5 albedo
+0.68 and a 0.95 albedo 0.88), and the specular
 multiple scattering it carries, most of a rough metal's ambient light, by the
-base lobe's specular occlusion. Environment and baked-probe specular
+base lobe's specular occlusion. While
+[screen-space indirect light](#screen-space-indirect-light) lights a view,
+that light is the bounce measured, and the diffuse share takes the
+visibility alone. Environment and baked-probe specular
 (including SSR's fallback where its rays miss) takes Filament's desktop
 specular occlusion: Lagarde's specular AO from the visibility, with GTAO
 multi-bounce on the base lobe's F0, so bright metals keep most of their
@@ -1660,7 +1667,8 @@ direct/bounced irradiance retain their existing ownership. Probe captures and
 secondary rays do not consume camera-space AO. There are no substitute contact
 shadows. A material's occlusion map joins it: each opaque receiver takes the
 lesser of the two visibilities, as Filament and Bevy take them, and every
-other view its material's alone; baked diffuse takes the material's alone.
+other view its material's alone; baked diffuse takes the material's alone,
+with the same multi-bounce.
 The map also shadows direct light, which the frame's ambient occlusion does
 not ([asset limits](#asset-and-environment-limits)).
 
@@ -1683,7 +1691,7 @@ details approximations and numerical evidence.
 
 With `diagnostics`,
 `View::diagnostic_target(DiagnosticTarget::AmbientOcclusion)` returns the
-last frame's R32Uint visibility texture (0..255), or `None` when AO did not
+last frame's R32Float visibility texture (0 to 1), or `None` when AO did not
 run. It shares the dimensions and receiver correspondence of the `Depth` and
 `Normal` targets; it does not perform readback.
 

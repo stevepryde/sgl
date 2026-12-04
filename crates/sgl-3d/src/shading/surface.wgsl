@@ -150,7 +150,10 @@ struct ShadeContext {
 // occlusion occludes (surface_transmitted_ambient);
 // and the volumes' sky visibility a(n) at it, each volume's by its share, 1
 // in the share neither takes. Source completion occludes the main view's
-// ambient light by its visibility, the diffuse share linearly and the multiple
+// ambient light by its visibility, the diffuse share by the visibility's
+// multi-bounce on `albedo` (occlusion_diffuse; OCCLUSION_MEASURED_BOUNCE
+// where the frame's screen-space indirect light measures the bounce, or
+// nothing is lit) and the multiple
 // scattering by its specular occlusion (occlusion_ambient), and its sky
 // specular by a(n) too (shading/gbuffer.wgsl, occlusion.wgsl); every other
 // view's radiance holds its ambient light occluded so by its material's
@@ -160,6 +163,7 @@ struct Shaded {
  ambient:vec3<f32>,
  multi:vec3<f32>,
  sky_visibility:f32,
+ albedo:f32,
 }
 // A surface described by its base color and emission alone.
 fn unlit_surface(base:vec4<f32>,emission:vec3<f32>)->Surface {
@@ -170,7 +174,7 @@ fn unlit_surface(base:vec4<f32>,emission:vec3<f32>)->Surface {
  return s;
 }
 fn shade_unlit(s:Surface)->Shaded {
- return Shaded(s.base.rgb+s.emission,vec3(0.),vec3(0.),1.);
+ return Shaded(s.base.rgb+s.emission,vec3(0.),vec3(0.),1.,OCCLUSION_MEASURED_BOUNCE);
 }
 // The environment specular source completion adds at runtime, for views
 // without it (probe captures and ray hits): the installed baked probes, then
@@ -753,7 +757,8 @@ fn shade_lit(s:Surface,context:ShadeContext)->Shaded {
  // (2431a09 PhysicalLightingModel.js 738–748, 866–871), where Filament
  // takes prefiltered radiance (397–400): every source of indirect
  // irradiance by the one rule (D-32). Ambient occlusion occludes the lobe
- // with the diffuse share, linearly, as three.js does (830–832). A probe
+ // with the diffuse share, as three.js does (830–832), so by that share's
+ // multi-bounce on the diffuse colour (occlusion_diffuse). A probe
  // hit takes diffuse light alone: neither the sheen nor its dimming, and
  // no multiscattered specular.
  let base_share=select(reflectance.sheen_scaling,1.,probe_hit);
@@ -771,6 +776,14 @@ fn shade_lit(s:Surface,context:ShadeContext)->Shaded {
  // beneath the coat and the material's occlusion, outside the ambient light
  // ambient occlusion occludes, for it is the occluders' own light.
  let bounce=context.screen_indirect;
+ // The diffuse colour occluded diffuse light bounces on between the
+ // surfaces that hide it (occlusion_diffuse), Filament's pixel.diffuseColor
+ // (ef1a133 shaders/src/surface_shading_lit.fs getCommonPixelParams); none
+ // where the frame's screen-space indirect light measures that bounce.
+ var albedo=vec3(OCCLUSION_MEASURED_BOUNCE);
+ if !bounce.measured {
+  albedo=saturate(base.rgb*(1.-metallic));
+ }
  irradiance.open*=1.-bounce.coverage;
  irradiance.baked=irradiance.baked*(1.-bounce.coverage)+bounce.light*(1.-reflectance.coat_fresnel);
  var color=response*irradiance.open;
@@ -795,10 +808,11 @@ fn shade_lit(s:Surface,context:ShadeContext)->Shaded {
  // by its AO (scene_forward_clustered.glsl ambient_light *= ao); the
  // frame's ambient occlusion does not, for a bake holds its own (Bevy 9d12036
  // likewise adds its lightmap unoccluded, pbr_functions.wesl): its diffuse
- // share linearly, its multiple scattering by its specular occlusion
- // (occlusion_multiscatter), as every view's ambient light.
+ // share by the occlusion's multi-bounce (occlusion_diffuse), its multiple
+ // scattering by its specular occlusion (occlusion_multiscatter), as every
+ // view's ambient light.
  let baked_multi=multi*occlusion_multiscatter(specular_nv(n,v),rough,s.occlusion,base_lobe.f0);
- color+=(diffuse*s.occlusion+baked_multi)*irradiance.baked;
+ color+=(diffuse*occlusion_diffuse(s.occlusion,albedo)+baked_multi)*irradiance.baked;
  // A surface that passes diffuse light to its other side takes that side's
  // indirect light too (surface_transmitted_ambient).
  let transmits=surface_transmits(s);
@@ -863,7 +877,13 @@ fn shade_lit(s:Surface,context:ShadeContext)->Shaded {
  color+=emission*select(1.-reflectance.coat_fresnel,1.,probe_hit);
  if visibility<1. {
   let multi_occlusion=occlusion_multiscatter(specular_nv(n,v),rough,visibility,base_lobe.f0);
-  color=occlusion_ambient(color,ambient,ambient_multi,visibility,multi_occlusion);
+  color=occlusion_ambient(color,ambient,ambient_multi,occlusion_diffuse(visibility,albedo),multi_occlusion);
  }
- return Shaded(color,ambient,ambient_multi,irradiance.sky_visibility);
+ // Source completion's occlusion of the ambient diffuse bounces on the one
+ // albedo that stands for the diffuse colour in that light.
+ var completion_albedo=OCCLUSION_MEASURED_BOUNCE;
+ if !bounce.measured {
+  completion_albedo=occlusion_albedo(albedo,ambient);
+ }
+ return Shaded(color,ambient,ambient_multi,irradiance.sky_visibility,completion_albedo);
 }

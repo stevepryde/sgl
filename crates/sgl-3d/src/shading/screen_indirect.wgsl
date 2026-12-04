@@ -24,13 +24,18 @@ const SCREEN_INDIRECT_PLANE_DISTANCE:f32=.003;
 const SCREEN_INDIRECT_LEAST_WEIGHT:f32=.01;
 // A read's bilinear footprint, the taps its loop walks (AR-12).
 const SCREEN_INDIRECT_TAPS:u32=4u;
-// The light and coverage a point takes.
+// The light and coverage a point takes, and whether the frame's
+// screen-space indirect light lights its pass at all (`measured`), with or
+// without a kept texel for this point: where it does, it is the measure of
+// the bounce between near surfaces, and occlusion's multi-bounce, the
+// estimate of that light, stands down (occlusion_diffuse, D-110).
 struct ScreenIndirect {
  light:vec3<f32>,
  coverage:f32,
+ measured:bool,
 }
 fn screen_indirect_none()->ScreenIndirect {
- return ScreenIndirect(vec3(0.),0.);
+ return ScreenIndirect(vec3(0.),0.,false);
 }
 // A kept texel's contents.
 struct ScreenIndirectKept {
@@ -129,19 +134,21 @@ fn screen_indirect_taps(kept:texture_2d<u32>,view:ScreenIndirectView,uv:vec2<f32
 }
 // The light a point whose last frame's clip position, unjittered, was
 // `previous_clip` and whose world normal is `normal` takes from `kept`,
-// kept in `view`: none where that position lay behind the camera or off
-// screen, or no texel about it passes (screen_indirect_taps).
+// kept in `view`: no light or coverage where that position lay behind the
+// camera or off screen, or no texel about it passes (screen_indirect_taps).
+// Measured throughout: the pass reads a kept result.
 fn screen_indirect_read(kept:texture_2d<u32>,view:ScreenIndirectView,previous_clip:vec4<f32>,normal:vec3<f32>)->ScreenIndirect {
+ let nothing=ScreenIndirect(vec3(0.),0.,true);
  if previous_clip.w<=0. {
-  return screen_indirect_none();
+  return nothing;
  }
  let ndc=previous_clip.xy/previous_clip.w;
  if any(abs(ndc)>vec2(1.)) {
-  return screen_indirect_none();
+  return nothing;
  }
  let uv=vec2(ndc.x*.5+.5,.5-ndc.y*.5);
  let position=screen_indirect_position(view,uv,previous_clip.w);
  let taps=screen_indirect_taps(kept,view,uv,position,view.rotation*normal);
  // A coverage is a share of the hemisphere, whatever the texels hold.
- return ScreenIndirect(taps.value.rgb,clamp(taps.value.a,0.,1.));
+ return ScreenIndirect(taps.value.rgb,clamp(taps.value.a,0.,1.),true);
 }

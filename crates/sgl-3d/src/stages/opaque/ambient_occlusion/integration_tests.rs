@@ -6,7 +6,7 @@ use crate::renderer::test_frame::TestRenderer;
 use crate::settings::Settings;
 use crate::static_lighting::IrradianceAtlas;
 use crate::{
-    test_support::{self, half, read},
+    test_support::{self, half, multi_bounce, read},
     *,
 };
 use glam::Vec3;
@@ -59,6 +59,35 @@ fn render(
             .map(|(view, bpp)| read(device, queue, view.texture(), bpp))
             .into(),
     }
+}
+
+/// The frame's accumulated visibility, 0 to 1 a pixel, row-major; none
+/// where ambient occlusion did not run.
+fn visibility(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &TestRenderer,
+) -> Option<Vec<f32>> {
+    let target = renderer
+        .view
+        .diagnostic_target(diagnostics::DiagnosticTarget::AmbientOcclusion)?;
+    assert_eq!(
+        target.texture().format(),
+        wgpu::TextureFormat::R32Float,
+        "the visibility is kept whole"
+    );
+    Some(bytemuck::pod_collect_to_vec(&read(
+        device,
+        queue,
+        target.texture(),
+        4,
+    )))
+}
+
+/// The most the multi-bounce of a visibility on `albedo` changes with the
+/// visibility: the fit's slope at visibility 0, its steepest.
+fn multi_bounce_slope(albedo: f32) -> f32 {
+    2.7552 * albedo + 0.6903
 }
 
 fn brightness(bytes: &[u8]) -> f32 {
@@ -314,13 +343,20 @@ fn gtao_primary_lighting_ownership_and_disable_restore() {
 }
 
 // Defects: source completion skips the occlusion of ambient diffuse; applies
-// another texel's, channel's or frame's visibility; or occludes in a frame
-// without ambient occlusion (with the visibility an earlier frame left).
-// Under the hemisphere fill alone a receiver's lit colour is all ambient
-// diffuse, so its occluded radiance is its unoccluded radiance times its
-// ambient visibility. The oracle is XeGTAO's own visibility read back from
-// the frame, applied to the frame's unoccluded colour; a frame without
-// ambient occlusion after it must complete its colour unchanged.
+// another texel's, channel's or frame's visibility; occludes in a frame
+// without ambient occlusion (with the visibility an earlier frame left);
+// leaves the multi-bounce off, so a bright surface's contact is as dark as
+// a black one's; bounces on another albedo than the surface's, or loses it
+// between lit shading and completion (lit colour's alpha holds it).
+// Under the hemisphere fill alone a Lambertian receiver's lit colour is all
+// ambient diffuse, so its occluded radiance is its unoccluded radiance
+// times what its visibility lets through. The oracle is XeGTAO's own
+// visibility read back from the frame, bounced by GTAO's published fit on
+// the grey base colour the fixture gives the material (D-110), applied to
+// the frame's unoccluded colour: a near-black, a mid-grey and a near-white
+// surface, which at a visibility of a half keep about 0.50, 0.68 and 0.88
+// of their light; lit colour's alpha holds the albedo to 1/118. A frame
+// without ambient occlusion after it must complete its colour unchanged.
 #[test]
 fn completion_occludes_ambient_diffuse_by_the_frames_visibility() {
     let Some((device, queue)) = test_support::device() else {
@@ -349,57 +385,170 @@ fn completion_occludes_ambient_diffuse_by_the_frames_visibility() {
             &device, &queue, scene, renderer, &settings, &input, &output, quality,
         )
     };
-    let on = frame(&mut scene, &mut renderer, Quality::Medium);
-    let visibility: Vec<f32> = read(
-        &device,
-        &queue,
-        renderer
-            .view
-            .diagnostic_target(diagnostics::DiagnosticTarget::AmbientOcclusion)
-            .expect("ambient occlusion ran")
-            .texture(),
-        4,
-    )
-    .chunks_exact(4)
-    .map(|texel| u32::from_le_bytes(texel.try_into().unwrap()) as f32 / 255.)
-    .collect();
-    let depth: Vec<f32> = on.geometry[0]
-        .chunks_exact(4)
-        .map(|texel| f32::from_le_bytes(texel.try_into().unwrap()))
-        .collect();
     let rgb = |bytes: &[u8], pixel: usize| -> [f32; 3] {
         std::array::from_fn(|c| half(&bytes[pixel * 8 + c * 2..]))
     };
-    let mut occluded = 0;
-    for (pixel, &visibility) in visibility.iter().enumerate() {
-        let (color, composite) = (rgb(&on.color, pixel), rgb(&on.composite, pixel));
-        // Where nothing was drawn, completion keeps the backdrop.
-        let visibility = if depth[pixel] > 0. { visibility } else { 1. };
-        if visibility < 0.9 && color.iter().any(|&c| c > 0.01) {
-            occluded += 1;
+    // What a pixel of visibility 0.5 keeps of its light, for each albedo.
+    let mut kept_at_half = Vec::new();
+    for albedo in [0.05, 0.5, 0.95] {
+        let mut values = scene.material(material).unwrap();
+        values.base = [albedo, albedo, albedo, 1.];
+        scene.set_material(&queue, material, values).unwrap();
+        let on = frame(&mut scene, &mut renderer, Quality::Medium);
+        let visibility = visibility(&device, &queue, &renderer).expect("ambient occlusion ran");
+        let depth: Vec<f32> = on.geometry[0]
+            .chunks_exact(4)
+            .map(|texel| f32::from_le_bytes(texel.try_into().unwrap()))
+            .collect();
+        let mut occluded = 0;
+        let mut nearest_half = (f32::MAX, 0.);
+        for (pixel, &visibility) in visibility.iter().enumerate() {
+            let (color, composite) = (rgb(&on.color, pixel), rgb(&on.composite, pixel));
+            // Where nothing was drawn, completion keeps the backdrop.
+            let visibility = if depth[pixel] > 0. { visibility } else { 1. };
+            let lit = color.iter().any(|&c| c > 0.01 * albedo);
+            if visibility < 0.9 && lit {
+                occluded += 1;
+            }
+            let through = multi_bounce(visibility, albedo);
+            for c in 0..3 {
+                let expected = color[c] * through;
+                // The albedo's step in lit colour's alpha moves the fit by
+                // at most 0.39 of it (its greatest slope in the albedo).
+                let tolerance = expected / 512. + color[c] * 0.39 * 0.5 / 118. + 1e-5;
+                assert!(
+                    (composite[c] - expected).abs() <= tolerance,
+                    "albedo {albedo}, pixel {pixel} channel {c}: composite {} for colour {} at visibility {visibility}",
+                    composite[c],
+                    color[c]
+                );
+            }
+            if lit && (visibility - 0.5).abs() < nearest_half.0 {
+                nearest_half = ((visibility - 0.5).abs(), composite[1] / color[1]);
+            }
         }
-        for c in 0..3 {
-            let expected = color[c] * visibility;
-            assert!(
-                (composite[c] - expected).abs() <= expected / 512. + 1e-5,
-                "pixel {pixel} channel {c}: composite {} for colour {} at visibility {visibility}",
-                composite[c],
-                color[c]
+        assert!(
+            occluded >= 8,
+            "the box must occlude the floor at its contact: {occluded} pixels"
+        );
+        assert!(nearest_half.0 < 0.05, "no pixel near visibility 0.5");
+        kept_at_half.push(nearest_half.1);
+        let off = frame(&mut scene, &mut renderer, Quality::Off);
+        assert_eq!(off.color, on.color, "AO changed opaque colour");
+        for pixel in 0..visibility.len() {
+            assert_eq!(
+                rgb(&off.composite, pixel),
+                rgb(&off.color, pixel),
+                "pixel {pixel}: completion occluded a frame without ambient occlusion"
             );
         }
     }
-    assert!(
-        occluded >= 8,
-        "the box must occlude the floor at its contact: {occluded} pixels"
-    );
-    let off = frame(&mut scene, &mut renderer, Quality::Off);
-    assert_eq!(off.color, on.color, "AO changed opaque colour");
-    for pixel in 0..visibility.len() {
-        assert_eq!(
-            rgb(&off.composite, pixel),
-            rgb(&off.color, pixel),
-            "pixel {pixel}: completion occluded a frame without ambient occlusion"
+    // The brighter the surface, the more of the hidden light bounces back:
+    // by hand at visibility 0.5, the fit keeps 0.50, 0.68 and 0.88.
+    for (kept, by_hand) in kept_at_half.iter().zip([0.5, 0.681, 0.876]) {
+        assert!(
+            (kept - by_hand).abs() < 0.06,
+            "near visibility 0.5 the surfaces keep {kept_at_half:?}"
         );
+    }
+}
+
+// Defects: the frame's screen-space indirect light and occlusion's
+// multi-bounce both light a contact, so the bounce between near surfaces is
+// counted twice (D-110); or screen-space indirect light turns the
+// multi-bounce off in a frame that reads none of it. The oracle is the
+// frame's own targets: completion takes from lit colour the ambient diffuse
+// light its visibility hides (occlusion_ambient), so the composite is lit
+// colour less the ambient target's light times one less what the
+// visibility lets through: the visibility alone while the lit pass reads a
+// kept screen-space indirect result, its multi-bounce on the surface's
+// albedo in the first frame with the setting on, which has no kept result
+// to read, and with the setting off. The two differ by a fifth of the
+// ambient light at a visibility of a half on this near-white surface.
+#[test]
+fn screen_space_indirect_light_takes_the_bounce_from_occlusion() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    const ALBEDO: f32 = 0.9;
+    let (mut scene, material, mut input) = box_on_floor(&device, &queue, None);
+    lambertian(&queue, &mut scene, material);
+    let mut values = scene.material(material).unwrap();
+    values.base = [ALBEDO, ALBEDO, ALBEDO, 1.];
+    scene.set_material(&queue, material, values).unwrap();
+    input.hemisphere_light = HemisphereLight {
+        sky_color: [1., 0.8, 0.6],
+        ground_color: [0.6, 0.8, 1.],
+        intensity: 1.,
+    };
+    input.baked_lighting = false;
+    let rgb = |bytes: &[u8], pixel: usize| -> [f32; 3] {
+        std::array::from_fn(|c| half(&bytes[pixel * 8 + c * 2..]))
+    };
+    let output = view::targets::target(&device, "AO output", SIZE, shading::gbuffer::COLOR);
+    // (the setting, whether each of its three frames reads a kept result).
+    for (bounce, measured) in [
+        (settings::ScreenSpaceIndirect::Off, [false; 3]),
+        (settings::ScreenSpaceIndirect::Low, [false, true, true]),
+    ] {
+        let settings = Settings {
+            scene_resolution: settings::SceneResolution::Full,
+            antialiasing: settings::Antialiasing::Off,
+            screen_space_reflections: settings::ScreenSpaceReflections::Off,
+            screen_space_indirect: bounce,
+            atmosphere: false,
+            bloom: settings::Bloom::Off,
+            ..Settings::default()
+        };
+        let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+        for (index, measured) in measured.into_iter().enumerate() {
+            input.camera_cut = index == 0;
+            let frame = render(
+                &device,
+                &queue,
+                &mut scene,
+                &mut renderer,
+                &settings,
+                &input,
+                &output,
+                Quality::Medium,
+            );
+            let visibility = visibility(&device, &queue, &renderer).expect("it ran");
+            let depth: Vec<f32> = frame.geometry[0]
+                .chunks_exact(4)
+                .map(|texel| f32::from_le_bytes(texel.try_into().unwrap()))
+                .collect();
+            // The pixels where the two rules are far apart.
+            let mut telling = 0;
+            for pixel in (0..visibility.len()).filter(|&pixel| depth[pixel] > 0.) {
+                let (color, ambient, composite) = (
+                    rgb(&frame.color, pixel),
+                    rgb(&frame.ambient, pixel),
+                    rgb(&frame.composite, pixel),
+                );
+                let bounced = multi_bounce(visibility[pixel], ALBEDO);
+                let through = if measured { visibility[pixel] } else { bounced };
+                if bounced - visibility[pixel] > 0.1 && ambient[1] > 0.05 {
+                    telling += 1;
+                }
+                for c in 0..3 {
+                    let expected = color[c] - (1. - through) * ambient[c];
+                    let tolerance = color[c] / 512. + ambient[c] * 0.39 * 0.5 / 118. + 1e-5;
+                    assert!(
+                        (composite[c] - expected).abs() <= tolerance,
+                        "{bounce:?} frame {index}, pixel {pixel} channel {c}: composite {} for colour {}, ambient {} at visibility {}",
+                        composite[c],
+                        color[c],
+                        ambient[c],
+                        visibility[pixel]
+                    );
+                }
+            }
+            assert!(
+                telling >= 8,
+                "{bounce:?} frame {index}: {telling} pixels tell the rules apart"
+            );
+        }
     }
 }
 
@@ -465,11 +614,14 @@ fn a_radius_outside_its_range_occludes_as_its_nearer_end() {
 // receivers that take baked scene lights (128-254, without baked lighting)
 // and those an atlas chart lights (1-127, with a black atlas). Under the
 // hemisphere fill alone a receiver's lit colour is all ambient diffuse, so
-// its completed radiance is its unoccluded colour times its visibility:
-// glTF 2.0's lerp(1, red, strength), recorded to 1/126, taken with XeGTAO's
-// visibility read back from the frame as Filament and Bevy take them, the
-// lesser. A blended surface takes no ambient occlusion: its radiance is the
-// unoccluded one times glTF's alone.
+// its completed radiance is its unoccluded colour times what its visibility
+// lets through: glTF 2.0's lerp(1, red, strength), recorded to 1/126, taken
+// with XeGTAO's visibility read back from the frame as Filament and Bevy
+// take them, the lesser, and bounced on the fixture's grey 0.5 by GTAO's
+// published fit, as Filament bounces the lesser of the two (D-110). A
+// blended surface takes no ambient occlusion: its radiance is the
+// unoccluded one times glTF's alone, bounced likewise in its forward
+// shading.
 #[test]
 fn a_packed_occlusion_map_occludes_ambient_diffuse() {
     let Some((device, queue)) = test_support::device() else {
@@ -527,16 +679,8 @@ fn a_packed_occlusion_map_occludes_ambient_diffuse() {
                     quality,
                 );
                 let pixels = SIZE[0] as usize * SIZE[1] as usize;
-                let ambient: Vec<f32> = match renderer
-                    .view
-                    .diagnostic_target(diagnostics::DiagnosticTarget::AmbientOcclusion)
-                {
-                    Some(target) => read(&device, &queue, target.texture(), 4)
-                        .chunks_exact(4)
-                        .map(|texel| u32::from_le_bytes(texel.try_into().unwrap()) as f32 / 255.)
-                        .collect(),
-                    None => vec![1.; pixels],
-                };
+                let ambient =
+                    visibility(&device, &queue, &renderer).unwrap_or_else(|| vec![1.; pixels]);
                 let depth: Vec<f32> = frame.geometry[0]
                     .chunks_exact(4)
                     .map(|texel| f32::from_le_bytes(texel.try_into().unwrap()))
@@ -555,8 +699,10 @@ fn a_packed_occlusion_map_occludes_ambient_diffuse() {
                         both += 1;
                     }
                     for c in 0..3 {
-                        let expected = color[c] * visibility;
-                        let tolerance = color[c] * 0.5 / 126. + expected / 512. + 1e-5;
+                        let expected = color[c] * multi_bounce(visibility, 0.5);
+                        let tolerance = color[c] * multi_bounce_slope(0.5) * 0.5 / 126.
+                            + expected / 512.
+                            + 1e-5;
                         assert!(
                             (composite[c] - expected).abs() <= tolerance,
                             "charted {charted}, {quality:?}, strength {strength}, pixel {pixel} channel {c}: composite {} for colour {} at visibility {visibility}",
@@ -608,7 +754,7 @@ fn a_packed_occlusion_map_occludes_ambient_diffuse() {
     for pixel in 0..SIZE[0] as usize * SIZE[1] as usize {
         let (before, after) = (rgb(&unoccluded, pixel), rgb(&occluded, pixel));
         for c in 0..3 {
-            let expected = before[c] * occlusion(1.);
+            let expected = before[c] * multi_bounce(occlusion(1.), 0.5);
             assert!(
                 (after[c] - expected).abs() <= before[c] / 256. + 1e-5,
                 "blended pixel {pixel} channel {c}: {} for {} unoccluded",
@@ -686,9 +832,11 @@ fn a_packed_occlusion_map_occludes_environment_specular() {
 // diffuse whole, occludes it only in some views, or lets the frame's
 // ambient occlusion occlude it too. The oracle is glTF 2.0's occlusion of
 // indirect light, lerp(1, red, strength), which three.js and Godot apply to
-// a light map: lit by a uniform lightmap alone, a box and floor packing an
-// occlusion map of red 64 complete to 64/255 of their radiance at strength
-// 0, with ambient occlusion off and on, for a bake holds its own occlusion.
+// a light map, bounced on the fixture's grey 0.5 by GTAO's published fit as
+// every occluded diffuse light is (D-110): lit by a uniform lightmap alone,
+// a box and floor packing an occlusion map of red 64 complete to that
+// bounce of 64/255, 0.419 by hand, of their radiance at strength 0, with
+// ambient occlusion off and on, for a bake holds its own occlusion.
 #[test]
 fn a_packed_occlusion_map_occludes_lightmapped_diffuse() {
     let Some((device, queue)) = test_support::device() else {
@@ -747,7 +895,7 @@ fn a_packed_occlusion_map_occludes_lightmapped_diffuse() {
         );
         let occluded = composite(1., quality);
         for (channel, (&before, &after)) in unoccluded.iter().zip(&occluded).enumerate() {
-            let expected = before * f32::from(RED) / 255.;
+            let expected = before * multi_bounce(f32::from(RED) / 255., 0.5);
             assert!(
                 (after - expected).abs() <= before / 256. + 1e-5,
                 "{quality:?}, channel {channel}: {after} for {before} unoccluded"
@@ -1223,7 +1371,7 @@ fn a_still_floor_follows_a_box_that_came_or_went() {
                 4,
             )
             .chunks_exact(4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as f32)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()) * 255.)
             .collect();
             last = (visibility, snapshot.geometry[0].clone());
         }

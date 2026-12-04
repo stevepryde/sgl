@@ -549,6 +549,22 @@ pub(crate) fn hdr_texture(
     texture.create_view(&Default::default())
 }
 
+/// GTAO's multi-bounce of `visibility` between surfaces of grey `albedo`,
+/// the cubic fit Jimenez et al. publish ("Practical Real-Time Strategies
+/// for Accurate Indirect Occlusion", 2016, section 5), which occluded
+/// diffuse light takes (D-110): never less than the visibility, nor more
+/// than 1, and the visibility itself where nothing is hidden.
+pub(crate) fn multi_bounce(visibility: f32, albedo: f32) -> f32 {
+    if visibility >= 1. {
+        return 1.;
+    }
+    let (v, albedo) = (f64::from(visibility), f64::from(albedo));
+    let a = 2.0404 * albedo - 0.3324;
+    let b = -4.7951 * albedo + 0.6417;
+    let c = 2.7552 * albedo + 0.6903;
+    (((v * a + b) * v + c) * v).clamp(v, 1.) as f32
+}
+
 pub(crate) fn half(bytes: &[u8]) -> f32 {
     let bits = u16::from_le_bytes([bytes[0], bytes[1]]);
     let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };

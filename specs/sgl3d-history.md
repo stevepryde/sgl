@@ -3228,7 +3228,8 @@ goes beside it (AO-11).
   compare the receiver's previous depth through depth motion instead of the current camera's Z.
   Code: `src/stages/opaque/ambient_occlusion/temporal.wgsl` (`resolve`).
 - **Guard.** `temporal_visibility_keeps_history_when_the_receiver_follows_the_camera`,
-  `temporal_visibility_accumulates_and_rejects_invalid_history`
+  `temporal_visibility_accumulates_and_rejects_invalid_history` and, for the stored depth's 32
+  bits, `the_history_s_depth_test_reads_whole_floats`
   (`src/stages/opaque/ambient_occlusion/tests.rs`).
 - **Status.** Rule.
 
@@ -3283,14 +3284,18 @@ goes beside it (AO-11).
 - **Rule.** A frame not finished leaves the stage's history as its last finished frame left it:
   the temporal pass keeps its run (count and the half of its pair it writes), quality and radius
   as that frame left them (`Kept`), so a frame rendered again reads and writes the same halves.
-  The pass restarts as in AO-1 when it did not run in that frame, or on a resize or a quality or
-  radius change.
+  The visibility a frame keeps is the stage's output, which composition reads from the half the
+  frame wrote, so the half the last finished frame wrote is never written before that frame is
+  replaced. The pass restarts as in AO-1 when it did not run in that frame, or on a resize or a
+  quality or radius change.
 - **Raised by.** A game that renders a frame and abandons or re-renders it.
 - **Stays triggered while.** Nothing.
 - **Source.** SGL3D's own. Code: `src/stages/opaque/ambient_occlusion/temporal.rs`
   (`Temporal::encode`, `Temporal::settle`).
 - **Guard.** `accumulated_visibility_survives_an_unfinished_frame`
-  (`src/stages/opaque/ambient_occlusion/integration_tests.rs`).
+  (`src/stages/opaque/ambient_occlusion/integration_tests.rs`);
+  `the_accumulation_keeps_its_visibility_once`
+  (`src/stages/opaque/ambient_occlusion/tests.rs`).
 - **Status.** Rule.
 
 #### AO-11 A history the scene has left behind restarts

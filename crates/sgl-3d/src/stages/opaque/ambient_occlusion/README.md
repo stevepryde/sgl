@@ -67,7 +67,7 @@ The default small-radius fade, projected-normal 0.05 adjustment, pixel minimum
   it read two. Main output quantizes before denoising. The final R32Uint
   output holds the visibility alone and explicitly saturates the integer to
   255, matching R8Uint typed-UAV
-  conversion ([Direct3D 11.3 §3.2.3.13](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm#3.2.3.13)). Consumers divide the integer by 255.
+  conversion ([Direct3D 11.3 §3.2.3.13](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm#3.2.3.13)). The temporal pass, its one reader, divides the integer by 255.
 - The sky (working depth 65504, `view_depth`'s clamp, which a surface past
   65504 m shares) takes visibility 1 and no edges without a horizon search,
   as DiligentFX's XeGTAO-based SSAO skips background pixels
@@ -106,6 +106,13 @@ visibility value unchanged. Not taken:
   pipeline.
 - `s*s` for the sample distribution power 2 and ∓sin(n) for the low-horizon
   cosines: they changed a few pixels by 1/255 without a measurable saving.
+- A smaller temporal history than 16 bytes a half (sgl#960): each kept
+  value is read by the next frame. A half-float depth steps by a tenth of
+  the 1% depth test's threshold, 8-bit chart statistics stall
+  an exponential mean below half a step, and one depth target for both
+  halves is overwritten by a frame the game does not finish (AO-10).
+- Shared-memory tiling of the 3×3 denoise: unmeasured, and upstream does
+  not tile it either.
 
 ## Predeclared numerical acceptance
 
@@ -169,10 +176,18 @@ shading change.
 
 Preserved: bilinear history with 1% relative depth rejection and minimum total
 weight 0.01; at most 16 accumulated samples; 3x3 visibility variance, gamma
-0.5–2.5 and motion factor 128. Visibility and depth, as whole floats, share
-an RGBA32Uint history pair with the count and the chart's statistics below,
-as half floats; final visibility remains R32Uint 0–255. Unfiltered FP32
-history avoids re-quantizing the accumulating visibility each frame.
+0.5–2.5 and motion factor 128. Each half of the history pair keeps three
+targets: the visibility and the depth, a whole float each (R32Float), and
+the count with the chart's statistics below, as half floats (RGBA16Float).
+The visibility a frame keeps is the stage's output, R32Float in 0 to 1,
+which lighting composition reads from the half the frame wrote: no target
+repeats it ([D-110](../../../../../../specs/decisions.md)). Unfiltered FP32
+history avoids re-quantizing the accumulating visibility each frame, and
+the 1% depth test keeps the depth's 32 bits. The stage's own targets take
+40 bytes a pixel: XeGTAO's working and denoised words 4 each, and each half
+of the history 16. Against the packed RGBA32Uint pair and its R32Uint copy
+the pass alone took 0.82 ms a frame where it took 0.96 (Apple M5,
+1920×1080, D-110).
 
 Added (SGL3D's own, [D-106](../../../../../../specs/decisions.md), AO-11 in the
 [history register](../../../../../../specs/sgl3d-history.md)): DiligentFX's

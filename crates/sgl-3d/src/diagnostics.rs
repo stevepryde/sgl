@@ -160,7 +160,8 @@ pub enum DiagnosticTarget {
     SourceId,
     /// The linear HDR scene after reflections and transparent effects.
     Composite,
-    /// R32Uint: XeGTAO visibility in 0..=255, when ambient occlusion ran.
+    /// R32Float: the frame's accumulated XeGTAO visibility, 0 to 1, when
+    /// ambient occlusion ran.
     AmbientOcclusion,
     /// Rgba16Float at the output size: the tone-mapped scene before
     /// presentation, when the frame captured it

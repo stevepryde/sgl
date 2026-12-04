@@ -2750,3 +2750,66 @@ Use the [current specs](README.md) for implementation and the
   no time re-arms antialiasing across the view (M-9).
   Rationale: one owner of an instance's values, read where each material
   value is read, so no path can see the instance without its override.
+- **D-110** Decision, 2026-12-05 (#960): occluded diffuse indirect light
+  takes GTAO's multi-bounce, and ambient occlusion's accumulated visibility
+  is kept once. Diffuse light that occlusion hides was weighted by the
+  visibility alone, as between black surfaces, so the creases of bright
+  surfaces were darker and greyer than Filament ef1a133
+  (`surface_light_indirect.fs:811`, `multiBounceAO(diffuseAO,
+  pixel.diffuseColor, Fd)`), Bevy 9d12036 (`deferred_lighting.wesl`,
+  `ssao_multibounce` on the base colour) draw them; only specular occlusion
+  took the fit. `occlusion_diffuse` (`shading/occlusion.wgsl`) now gives what a
+  visibility lets through of diffuse light: Jimenez et al.'s cubic fit
+  (2016, section 5) on the surface's diffuse colour, never above 1, for the
+  ambient light, a material's occlusion and the baked diffuse light alike.
+  Half-visible, an albedo of 0.05 keeps 0.500 of its light, 0.5 keeps 0.681
+  and 0.95 keeps 0.876.
+  SGL3D's own, in two places. Completion occludes the camera's opaque
+  surfaces from a G-buffer with no albedo and no spare channel, so lit
+  colour's alpha, which held the multiple scattering's share alone, holds
+  with it one albedo in 118 steps, as a half float's bits (0x0400 to
+  0x7bff: positive, finite and normal, which no backend rounds): the
+  diffuse colour's mean weighted by the ambient diffuse light's luminance
+  in each channel. The fit is linear in the albedo, so that mean keeps the
+  occluded light's luminance exactly where the fit is not clamped; the
+  bounce's tint, which the engines' per-channel fit gives, is lost there
+  and kept wherever the pass itself occludes (other views, baked light).
+  And where a pass reads screen-space indirect light's kept result the
+  diffuse light takes the visibility alone and no albedo is recorded: that
+  light is the same near-field bounce, measured (D-103), and both would
+  count it twice. The frame that turns it on has no kept result and still
+  takes the fit.
+  The accumulation (D-106) kept its visibility in the RGBA32Uint history
+  and again, quantised to 8 bits, in the R32Uint target the frame read.
+  Each half of the history is now three targets, R32Float visibility,
+  R32Float depth and RGBA16Float for the count and the chart's three
+  statistics, the same 16 bytes a pixel and the same numbers; the frame
+  reads the visibility of the half it wrote (`AmbientVisibility`), and the
+  copy is gone: the stage's own targets take 40 bytes a pixel where they
+  took 44 (8.3 MB less at 1920×1080, 33 MB at 3840×2160). A tap the depth
+  test rejects now loads 4 bytes where it loaded 16. Cost on an Apple M5 at
+  1920×1080, the temporal pass alone over noise, 300 frames by whole-run
+  wall time, interleaved twice: 0.96 ms a frame before and 0.82 after.
+  Rejected: albedo in a G-buffer target of its own (an eighth colour
+  attachment is the fused pass's last, and a ninth is past WebGPU's limit);
+  a per-channel albedo in lit colour's alpha (15 usable bits, less the
+  share's 8); occluding in the forward pass (it runs before ambient
+  occlusion, and a depth prepass costs more than it saves, #393); the
+  multi-bounce beside screen-space indirect light, scaled by one less its
+  coverage (the coverage weights the indirect light that light stands in
+  for; no kept value says how much of a receiver's bounce it found); a
+  half-float history depth or the #960 audit's RG16Float pair (a half
+  float steps by a tenth of the 1% depth test's threshold where #960 keeps
+  the depth whole, and RG16Float is no core WebGPU storage format); 8-bit
+  chart statistics (an exponential mean stalls
+  below half a step); one history depth for both halves (a frame the game
+  does not finish would overwrite the depth its last finished frame kept,
+  AO-10); shared-memory tiling of the 3×3 denoise (unmeasured, and
+  upstream does not tile it).
+  Accepted limits: in completion a strongly coloured surface's occluded
+  light keeps its luminance and not the bounce's tint; the albedo's 118
+  steps move the light kept by at most 0.2% of the unoccluded light; a
+  frame's occlusion and the last frame's indirect light are estimates of
+  one bounce from different frames.
+  Rationale: the engines' occlusion of diffuse light, with the bounce
+  counted once.

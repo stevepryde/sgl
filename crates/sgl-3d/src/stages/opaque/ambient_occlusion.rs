@@ -119,11 +119,18 @@ impl AmbientOcclusion {
     pub(crate) fn settle(&mut self, finished: bool) {
         self.temporal.settle(finished);
     }
-    /// The last encoded frame's denoised visibility.
-    pub(crate) fn output(&self) -> Option<&wgpu::TextureView> {
-        self.temporal
-            .output()
-            .or_else(|| self.targets.as_ref().map(|t| &t.output))
+    /// The visibility the last resolved frame accumulated.
+    pub(crate) fn output(&self) -> Option<crate::view::targets::AmbientVisibility<'_>> {
+        self.temporal.output()
+    }
+    /// The bytes a pixel takes in the stage's own targets: XeGTAO's working
+    /// and denoised words and the accumulation's history pair, apart from
+    /// the depth pyramid screen-space indirect light shares.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn bytes_per_pixel(&self) -> Option<u32> {
+        let targets = self.targets.as_ref()?;
+        let texel = |view: &wgpu::TextureView| view.texture().format().block_copy_size(None);
+        Some(texel(&targets.working)? + texel(&targets.output)? + self.temporal.bytes_per_pixel()?)
     }
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn raw(&self) -> Option<&wgpu::TextureView> {

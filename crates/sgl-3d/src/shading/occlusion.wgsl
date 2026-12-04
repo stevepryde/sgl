@@ -4,7 +4,10 @@
 // environment; and the micro-shadowing its material's occlusion casts on
 // its direct light (occlusion_micro_shadow). Emission is not occluded, and
 // the frame's ambient occlusion occludes no direct light. Baked light takes
-// the material's occlusion alone, in lit shading (surface.wgsl).
+// the material's occlusion alone, in lit shading (surface.wgsl). Occluded
+// diffuse light bounces between the surfaces that hide it
+// (occlusion_diffuse), unless the frame's screen-space indirect light
+// measures that bounce (D-110).
 // Screen-space and world-space hits are visible surfaces and stay
 // unoccluded, as in Filament. Source completion occludes the camera's
 // opaque surfaces' ambient light (stages/reflections/source.wgsl); lit
@@ -21,36 +24,84 @@
 fn occlusion_visibility(material:f32,ambient:f32)->f32 {
  return min(material,ambient);
 }
+// GTAO's multi-bounce: the visibility of light that has also bounced
+// between the surfaces that hide it, of albedo `albedo` each channel, never
+// less than `visibility` (Jimenez et al. 2016, "Practical Real-Time
+// Strategies for Accurate Indirect Occlusion", their cubic fit; Filament
+// ef1a133 shaders/src/surface_ambient_occlusion.fs gtaoMultiBounce,
+// Apache-2.0, see LICENSE-filament.txt. Modified: translated to WGSL).
+fn occlusion_multi_bounce(visibility:f32,albedo:vec3<f32>)->vec3<f32> {
+ let a=2.0404*albedo-vec3(.3324);
+ let b=-4.7951*albedo+vec3(.6417);
+ let c=2.7552*albedo+vec3(.6903);
+ return max(vec3(visibility),((visibility*a+b)*visibility+c)*visibility);
+}
+// The albedo of a surface whose near-field bounce the frame's screen-space
+// indirect light measures (ScreenIndirect.measured): its occluded diffuse
+// light takes no multi-bounce (occlusion_diffuse), for the two estimate the
+// same light.
+const OCCLUSION_MEASURED_BOUNCE:f32=-1.;
+// What a receiver's `visibility` lets through of its diffuse indirect
+// light, each channel: the visibility's multi-bounce on its diffuse colour
+// `albedo`, as Filament ef1a133 scales its diffuse indirect light
+// (surface_light_indirect.fs evaluateIBL 811, multiBounceAO(diffuseAO,
+// pixel.diffuseColor, Fd)) and Bevy 9d12036 its diffuse occlusion
+// (crates/bevy_pbr/src/deferred/deferred_lighting.wesl, ssao_multibounce
+// on the base colour). Modified: never above 1, which the fit passes by
+// 1e-4 near full visibility; full visibility occludes nothing, as
+// occlusion_environment; and a negative albedo (OCCLUSION_MEASURED_BOUNCE)
+// takes the visibility alone.
+fn occlusion_diffuse(visibility:f32,albedo:vec3<f32>)->vec3<f32> {
+ if visibility>=1. {
+  return vec3(1.);
+ }
+ if albedo.x<0. {
+  return vec3(visibility);
+ }
+ return min(vec3(1.),occlusion_multi_bounce(visibility,albedo));
+}
+// The one albedo that stands for a surface's diffuse colour `albedo` where
+// its ambient diffuse light `diffuse` is occluded after shading (source
+// completion, whose G-buffer has one channel for it): the colour's mean by
+// that light's luminance, each channel. The multi-bounce is linear in the
+// albedo wherever it exceeds the visibility, so the light it lets through
+// has the luminance the three channels' own would have; a grey colour, or
+// light in one channel, gives the same light exactly. Without light, the
+// colour's luminance.
+fn occlusion_albedo(albedo:vec3<f32>,diffuse:vec3<f32>)->f32 {
+ let light=luminance(max(diffuse,vec3(0.)));
+ if light<=0. {
+  return saturate(luminance(albedo));
+ }
+ return saturate(luminance(albedo*max(diffuse,vec3(0.)))/light);
+}
 // `color` without the share of its ambient light that occlusion hides,
-// never negative: of its ambient diffuse `diffuse`, what `visibility` hides,
-// and of the specular multiple scattering `multi` its indirect light
-// carries, what `multi_occlusion` (occlusion_multiscatter) hides. Lit colour
+// never negative: of its ambient diffuse `diffuse`, what
+// `diffuse_visibility` (occlusion_diffuse) hides, and of the specular
+// multiple scattering `multi` its indirect light carries, what
+// `multi_occlusion` (occlusion_multiscatter) hides. Lit colour
 // holds each as one additive term, so occluding them after shading equals
 // occluding them while shading, as Bevy's deferred lighting applies SSAO in
 // a screen pass over its G-buffer (9d12036
 // crates/bevy_pbr/src/deferred/deferred_lighting.wesl:65-77).
-fn occlusion_ambient(color:vec3<f32>,diffuse:vec3<f32>,multi:vec3<f32>,visibility:f32,multi_occlusion:vec3<f32>)->vec3<f32> {
- return max(vec3(0.),color-(1.-visibility)*diffuse-(vec3(1.)-multi_occlusion)*multi);
+fn occlusion_ambient(color:vec3<f32>,diffuse:vec3<f32>,multi:vec3<f32>,diffuse_visibility:vec3<f32>,multi_occlusion:vec3<f32>)->vec3<f32> {
+ return max(vec3(0.),color-(vec3(1.)-diffuse_visibility)*diffuse-(vec3(1.)-multi_occlusion)*multi);
 }
 // Specular occlusion of a lobe's environment specular by the receiver's
 // `visibility` of it, as Filament's desktop default evaluates it (ef1a133
-// shaders/src/surface_ambient_occlusion.fs SpecularAO_Lagarde and
-// gtaoMultiBounce, applied as surface_light_indirect.fs evaluateIBL and
-// evaluateClearCoatIBL do; Apache-2.0, see LICENSE-filament.txt. Modified:
-// translated to WGSL). Lagarde and de Rousiers 2014, "Moving Frostbite to
-// PBR", with GTAO's multi-bounce on the base lobe's F0 (Jimenez et al.
-// 2016), for a lobe of perceptual `roughness` seen at cosine `nv` to its
-// normal.
+// shaders/src/surface_ambient_occlusion.fs SpecularAO_Lagarde, applied as
+// surface_light_indirect.fs evaluateIBL and evaluateClearCoatIBL do;
+// Apache-2.0, see LICENSE-filament.txt. Modified: translated to WGSL).
+// Lagarde and de Rousiers 2014, "Moving Frostbite to PBR", with GTAO's
+// multi-bounce on the base lobe's F0 (occlusion_multi_bounce), for a lobe
+// of perceptual `roughness` seen at cosine `nv` to its normal.
 fn specular_occlusion(nv:f32,roughness:f32,coat:bool,visibility:f32,f0:vec3<f32>)->vec3<f32> {
  let alpha=roughness*roughness;
  let ao=clamp(pow(nv+visibility,exp2(-16.*alpha-1.))-1.+visibility,0.,1.);
  if coat {
   return vec3(ao);
  }
- let a=2.0404*f0-vec3(.3324);
- let b=-4.7951*f0+vec3(.6417);
- let c=2.7552*f0+vec3(.6903);
- return max(vec3(ao),((ao*a+b)*ao+c)*ao);
+ return occlusion_multi_bounce(ao,f0);
 }
 // A lobe's environment specular, its probes' share `probes` and the sky's
 // `sky`, occluded (specular_occlusion): the probes' by the receiver's

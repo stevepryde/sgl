@@ -20,9 +20,12 @@ const LIT: [[f32; 3]; 5] = [
     [INF, 0.5, 0.25],
     [0.125, 0.25, 0.5],
 ];
-/// The multiple scattering's share of the ambient light lit colour's alpha
-/// holds.
-const SHARE: f32 = 0.25;
+/// The split of the ambient light lit colour's alpha holds: a quarter of it
+/// multiple scattering, and a mid-grey albedo for its occluded diffuse
+/// share to bounce on.
+fn split() -> f32 {
+    crate::shading::gbuffer::ambient_split(64, Some(59))
+}
 
 /// What completion combines with lit colour in one case.
 #[derive(Clone, Copy, Debug)]
@@ -155,7 +158,7 @@ fn infinite_lit_colour_completes_as_the_scene_colour_bound() {
             .iter()
             .map(|rgb| {
                 let [r, g, b] = rgb.map(|v| if v == INF { infinity } else { v });
-                [r, g, b, SHARE]
+                [r, g, b, split()]
             })
             .collect();
         let lit = texture(&lit);
@@ -228,6 +231,7 @@ fn infinite_lit_colour_completes_as_the_scene_colour_bound() {
             depth: &depth,
             lookup_tables: &lookup_tables,
             ambient_occlusion: &visibility,
+            ambient_occlusion_half: 0,
             environment: Environment {
                 sky: &sky,
                 sampler: &sampler,

@@ -917,18 +917,29 @@ fn captured_floor<const N: usize>(
 
 // Defects: a probe capture's surfaces leave their material's occlusion off,
 // as the camera's opaque surfaces do while shading, leaving it to source
-// completion, which captures do not run. The oracle is glTF 2.0's
-// lerp(1, red, strength): a floor packing an occlusion map of red 64 in its
-// metallic-roughness image, lit by the hemisphere fill alone under a black
-// sky, so all its radiance is ambient diffuse, captures 64/255 of the
-// radiance it captures at strength 0.
+// completion, which captures do not run; or weight their ambient diffuse
+// light by it linearly, as a black surface's. The oracle is glTF 2.0's
+// lerp(1, red, strength) carried through GTAO's published multi-bounce on
+// each channel of the surface's diffuse colour (D-110): a floor packing an
+// occlusion map of red 64 in its metallic-roughness image, lit by the white
+// hemisphere fill alone under a black sky, so all its radiance is ambient
+// diffuse and each channel's is in proportion to the fixture's base colour.
+// It captures 0.553 of the radiance it captures at strength 0, where a
+// linear weight keeps 64/255 = 0.251.
 #[test]
 fn a_capture_occludes_ambient_diffuse_by_the_materials_occlusion() {
     const RED: u8 = 64;
+    const BASE: [f32; 3] = [0.78, 0.82, 0.85];
     let Some([unoccluded, occluded]) = captured_floor(RED, 0., 0.35, [0., 1.]) else {
         return;
     };
-    let expected = unoccluded * f32::from(RED) / 255.;
+    let kept = BASE
+        .iter()
+        .map(|albedo| albedo * crate::test_support::multi_bounce(f32::from(RED) / 255., *albedo))
+        .sum::<f32>()
+        / BASE.iter().sum::<f32>();
+    assert!((kept - 0.553).abs() < 0.001, "the oracle keeps {kept}");
+    let expected = unoccluded * kept;
     assert!(
         unoccluded > 1. && (occluded - expected).abs() <= expected * 0.01,
         "the capture holds {occluded} of the floor's {unoccluded}, expected {expected}"

@@ -28,8 +28,9 @@
 // ambient: in rgb, the ambient light within lit colour (Shaded in
 //  surface.wgsl) before occlusion, its diffuse share and the specular
 //  multiple scattering it carries together; lit colour's alpha holds the
-//  multiple scattering's share of it (gbuffer_encode_ambient,
-//  gbuffer_multiscatter_share, gbuffer_ambient), which source completion
+//  multiple scattering's share of it and the albedo its occluded diffuse
+//  share bounces on, two codes in one half float (gbuffer_encode_ambient,
+//  gbuffer_encode_ambient_split, gbuffer_ambient), which source completion
 //  reads before writing alpha 1, and completion takes from lit colour what
 //  its occlusion hides (occlusion_ambient). Zero where nothing lit was
 //  drawn. In alpha, the volumes' sky visibility a(n) at a lit pixel, each
@@ -227,8 +228,8 @@ fn gbuffer_encode_velocity(current_clip:vec4<f32>,previous_clip:vec4<f32>)->vec4
 fn gbuffer_encode_ambient(diffuse:vec3<f32>,multi:vec3<f32>,sky_visibility:f32)->vec4<f32> {
  return vec4(max(diffuse,vec3(0.))+max(multi,vec3(0.)),sky_visibility);
 }
-// The multiple scattering's share of that ambient light, by luminance, which
-// lit colour's alpha holds: 0 where it holds none.
+// The multiple scattering's share of that ambient light, by luminance: 0
+// where it holds none.
 fn gbuffer_multiscatter_share(diffuse:vec3<f32>,multi:vec3<f32>)->f32 {
  let total=luminance(max(diffuse,vec3(0.))+max(multi,vec3(0.)));
  if total<=0. {
@@ -236,19 +237,49 @@ fn gbuffer_multiscatter_share(diffuse:vec3<f32>,multi:vec3<f32>)->f32 {
  }
  return saturate(luminance(max(multi,vec3(0.)))/total);
 }
+// Lit colour's alpha at a lit pixel, the split of its ambient light: the
+// multiple scattering's share of it, in 255ths, and the albedo its occluded
+// diffuse share bounces on (occlusion_albedo), in 118ths, or none for a
+// negative albedo, whose bounce the frame's screen-space indirect light
+// measures (OCCLUSION_MEASURED_BOUNCE). The G-buffer has no other channel
+// free, so the two share the alpha's half float as the bits of its code:
+// the share in the low 8 and, above it, 4 for no albedo or 5 more than the
+// albedo's step. Those are exactly the finite, normal half floats, 0x0400 to
+// 0x7bff, each of which a float target stores and loads unchanged; a
+// subnormal one a device may flush to zero, and the rest are infinities and
+// NaNs.
+const GBUFFER_SHARE_STEPS:f32=255.;
+const GBUFFER_ALBEDO_STEPS:f32=118.;
+const GBUFFER_SPLIT_NO_ALBEDO:u32=4u;
+fn gbuffer_encode_ambient_split(diffuse:vec3<f32>,multi:vec3<f32>,albedo:f32)->f32 {
+ let share=u32(round(gbuffer_multiscatter_share(diffuse,multi)*GBUFFER_SHARE_STEPS));
+ var level=GBUFFER_SPLIT_NO_ALBEDO;
+ if albedo>=0. {
+  level+=1u+u32(round(saturate(albedo)*GBUFFER_ALBEDO_STEPS));
+ }
+ return unpack2x16float((level<<8u)|share).x;
+}
 // A lit pixel's ambient light from its ambient texel `ambient` and its
-// multiple scattering's `share` (lit colour's alpha): the diffuse share and
-// the multiple scattering, each of the light's colour, exact where either is
-// none, and the sky visibility.
+// `split` (lit colour's alpha, gbuffer_encode_ambient_split): the diffuse
+// share and the multiple scattering, each of the light's colour, exact
+// where either is none, the sky visibility, and the albedo the diffuse
+// share's occlusion bounces on, negative for none.
 struct GBufferAmbient {
  diffuse:vec3<f32>,
  multi:vec3<f32>,
  sky_visibility:f32,
+ albedo:f32,
 }
-fn gbuffer_ambient(ambient:vec4<f32>,share:f32)->GBufferAmbient {
+fn gbuffer_ambient(ambient:vec4<f32>,split:f32)->GBufferAmbient {
+ let code=pack2x16float(vec2(split,0.))&0xffffu;
+ let level=code>>8u;
+ var albedo=-1.;
+ if level>GBUFFER_SPLIT_NO_ALBEDO {
+  albedo=saturate(f32(level-GBUFFER_SPLIT_NO_ALBEDO-1u)/GBUFFER_ALBEDO_STEPS);
+ }
  let light=max(ambient.rgb,vec3(0.));
- let multi=light*saturate(share);
- return GBufferAmbient(light-multi,multi,gbuffer_sky_visibility(ambient));
+ let multi=light*(f32(code&0xffu)/GBUFFER_SHARE_STEPS);
+ return GBufferAmbient(light-multi,multi,gbuffer_sky_visibility(ambient),albedo);
 }
 // The volumes' sky visibility a(n) an ambient texel holds.
 fn gbuffer_sky_visibility(ambient:vec4<f32>)->f32 {

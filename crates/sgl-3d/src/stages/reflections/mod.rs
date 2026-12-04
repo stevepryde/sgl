@@ -15,7 +15,7 @@ use crate::view::effective::{Effective, ScreenSpace};
 use crate::view::frame::FrameContext;
 use crate::view::pipelines::LitConstants;
 use crate::view::post_fx::PostFx;
-use crate::view::targets::SharedTargets;
+use crate::view::targets::{AMBIENT_VISIBILITY_FORMAT, AmbientVisibility, SharedTargets};
 
 /// The virtual-point depth shared by the reflection methods.
 static REPROJECTION: crate::shading::Module = crate::shading::Module {
@@ -125,12 +125,12 @@ impl Reflections {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::R32Uint,
+                    format: AMBIENT_VISIBILITY_FORMAT,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
-                bytemuck::bytes_of(&255u32),
+                bytemuck::bytes_of(&1f32),
             )
             .create_view(&Default::default()),
         }
@@ -155,7 +155,7 @@ impl Reflections {
     pub fn complete(
         &mut self,
         ctx: &mut FrameContext<'_>,
-        ambient_occlusion: Option<&wgpu::TextureView>,
+        ambient_occlusion: Option<AmbientVisibility<'_>>,
     ) {
         // `traced`: alpha roughness below which SSR traces a receiver's
         // reflected lobe (the coat of a coated receiver, else the base); 0
@@ -190,7 +190,7 @@ impl Reflections {
         if without_planar != variant {
             self.source.ask_variant(ctx.compiler, without_planar);
         }
-        let visibility = ambient_occlusion.unwrap_or(&self.full_visibility).clone();
+        let visibility = visibility(&self.full_visibility, ambient_occlusion);
         let fog = ctx.bindings.fog();
         let sky = ctx.bindings.environment().pmrem.clone();
         let inputs = source_inputs(
@@ -198,7 +198,7 @@ impl Reflections {
             probes,
             (fog, &sky),
             &self.environment_parameters,
-            &visibility,
+            (&visibility.0, visibility.1),
         );
         self.source.encode(
             ctx.encoder,
@@ -231,7 +231,7 @@ impl Reflections {
         &mut self,
         ctx: &mut FrameContext<'_>,
         post_fx: Option<&mut PostFx>,
-        ambient_occlusion: Option<&wgpu::TextureView>,
+        ambient_occlusion: Option<AmbientVisibility<'_>>,
         (pictures, keep): (&[planar::Picture], bool),
     ) -> Option<wgpu::TextureView> {
         let screen_space = ctx.effective.screen_space;
@@ -373,7 +373,7 @@ impl Reflections {
             .scene
             .specular_probes()
             .unwrap_or(&ctx.bindings.empty_probes);
-        let visibility = ambient_occlusion.unwrap_or(&self.full_visibility).clone();
+        let visibility = visibility(&self.full_visibility, ambient_occlusion);
         let fog = ctx.bindings.fog();
         let sky = ctx.bindings.environment().pmrem.clone();
         let inputs = source_inputs(
@@ -381,7 +381,7 @@ impl Reflections {
             probes,
             (fog, &sky),
             &self.environment_parameters,
-            &visibility,
+            (&visibility.0, visibility.1),
         );
         self.source.compose(
             ctx.encoder,
@@ -417,6 +417,19 @@ fn traced(ctx: &FrameContext<'_>) -> (f32, f32) {
         .map_or((0., 0.), |trace| (trace.cutoff * trace.cutoff, trace.fade))
 }
 
+/// The visibility completion and composition read, and the half of its
+/// history pair that holds it: the opaque stage's, or `full` visibility,
+/// one texture that counts as the first half.
+fn visibility(
+    full: &wgpu::TextureView,
+    ambient_occlusion: Option<AmbientVisibility<'_>>,
+) -> (wgpu::TextureView, usize) {
+    ambient_occlusion.map_or_else(
+        || (full.clone(), 0),
+        |visibility| (visibility.view.clone(), visibility.half),
+    )
+}
+
 /// Source completion's and composition's inputs: `probes`, the frame's
 /// `fog` volume, the frame environment's PMREM atlas (`sky`, as group 0
 /// binds it) and `parameters` (`source::ReflectionEnvironment`) with the
@@ -426,7 +439,7 @@ fn source_inputs<'a: 'p, 'p>(
     probes: &'p UploadedProbes,
     (fog, sky): (FogVolume<'p>, &'p wgpu::TextureView),
     parameters: &'p wgpu::Buffer,
-    visibility: &'p wgpu::TextureView,
+    (visibility, visibility_half): (&'p wgpu::TextureView, usize),
 ) -> source::Inputs<'p> {
     let t: &'a SharedTargets = ctx.targets;
     let scene: &'a crate::Scene = ctx.scene;
@@ -450,6 +463,7 @@ fn source_inputs<'a: 'p, 'p>(
         depth: &t.depth,
         lookup_tables: &scene.lookup_tables,
         ambient_occlusion: visibility,
+        ambient_occlusion_half: visibility_half,
         environment: source::Environment {
             sky,
             sampler: &environments.sampler,

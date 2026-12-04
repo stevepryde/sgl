@@ -5,6 +5,7 @@ use crate::{
     view::{
         cached_group::CachedGroup,
         history::{HistoryFrame, Kept, StageRun},
+        targets::{AMBIENT_VISIBILITY_FORMAT, AmbientVisibility},
     },
 };
 
@@ -17,10 +18,24 @@ struct Params {
     reset: u32,
     padding: u32,
 }
+/// What a frame keeps of each pixel, in the formats its three targets take
+/// (`Kept` in temporal.wgsl): the accumulated visibility, which is also the
+/// stage's output, the receiver's view depth, and the control chart's
+/// statistics with the frames counted. Sixteen bytes a pixel.
+const VISIBILITY_FORMAT: wgpu::TextureFormat = AMBIENT_VISIBILITY_FORMAT;
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+const CHART_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// One half of the history pair.
+struct History {
+    visibility: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    chart: wgpu::TextureView,
+}
 struct Targets {
     size: [u32; 2],
-    history: [wgpu::TextureView; 2],
-    output: wgpu::TextureView,
+    history: [History; 2],
+    /// The half the last encoded frame wrote.
+    current: usize,
 }
 pub(super) struct Temporal {
     pipeline: wgpu::ComputePipeline,
@@ -68,8 +83,25 @@ impl Temporal {
     pub fn settle(&mut self, finished: bool) {
         self.history.settle(finished);
     }
-    pub fn output(&self) -> Option<&wgpu::TextureView> {
-        self.targets.as_ref().map(|t| &t.output)
+    /// The visibility the last encoded frame accumulated.
+    pub fn output(&self) -> Option<AmbientVisibility<'_>> {
+        let targets = self.targets.as_ref()?;
+        Some(AmbientVisibility {
+            view: &targets.history[targets.current].visibility,
+            half: targets.current,
+        })
+    }
+    /// The bytes a pixel takes in the targets it holds, both halves.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub fn bytes_per_pixel(&self) -> Option<u32> {
+        let targets = self.targets.as_ref()?;
+        let texel = |view: &wgpu::TextureView| view.texture().format().block_copy_size(None);
+        targets
+            .history
+            .iter()
+            .flat_map(|half| [&half.visibility, &half.depth, &half.chart])
+            .map(texel)
+            .sum()
     }
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
@@ -99,10 +131,12 @@ impl Temporal {
             };
             self.targets = Some(Targets {
                 size,
-                history: std::array::from_fn(|_| {
-                    make("AO temporal history", wgpu::TextureFormat::Rgba32Uint)
+                history: std::array::from_fn(|_| History {
+                    visibility: make("AO accumulated visibility", VISIBILITY_FORMAT),
+                    depth: make("AO history depth", DEPTH_FORMAT),
+                    chart: make("AO history chart", CHART_FORMAT),
                 }),
-                output: make("AO accumulated visibility", wgpu::TextureFormat::R32Uint),
+                current: 0,
             });
             self.history.forget();
         }
@@ -129,7 +163,9 @@ impl Temporal {
             padding: 0,
         };
         crate::counters::write_buffer(queue, &self.params, 0, bytemuck::bytes_of(&params));
-        let t = self.targets.as_ref().unwrap();
+        let t = self.targets.as_mut().unwrap();
+        t.current = current;
+        let (previous, kept) = (&t.history[1 - current], &t.history[current]);
         let group = self.groups[current].get(
             device,
             "AO temporal accumulation",
@@ -138,9 +174,12 @@ impl Temporal {
                 super::texture_entry(1, ao),
                 super::texture_entry(2, depth),
                 super::texture_entry(3, motion),
-                super::texture_entry(4, &t.history[1 - current]),
-                super::texture_entry(5, &t.history[current]),
-                super::texture_entry(6, &t.output),
+                super::texture_entry(4, &previous.visibility),
+                super::texture_entry(5, &previous.depth),
+                super::texture_entry(6, &previous.chart),
+                super::texture_entry(7, &kept.visibility),
+                super::texture_entry(8, &kept.depth),
+                super::texture_entry(9, &kept.chart),
             ],
         );
         super::dispatch(

@@ -178,7 +178,7 @@ fn draw(
     let ao = if ao {
         read(DiagnosticTarget::AmbientOcclusion, 4)
             .chunks_exact(4)
-            .map(|p| u32::from_le_bytes(p.try_into().unwrap()))
+            .map(|p| (f32::from_le_bytes(p.try_into().unwrap()) * 255.).round() as u32)
             .collect()
     } else {
         vec![255; 96 * 96]

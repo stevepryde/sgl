@@ -36,6 +36,8 @@ pub(crate) mod material;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod micro_shadow_tests;
 pub(crate) mod motion_tiles;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod occlusion_tests;
 pub(crate) mod pmrem_filter;
 pub(crate) mod tiers;
 pub(crate) use tiers::{

@@ -1,9 +1,18 @@
 //! The G-buffer's target formats; `gbuffer.wgsl` owns their encodings.
 use wgpu::TextureFormat;
 
-/// Lit colour, linear HDR; at a lit pixel its alpha holds the multiple
-/// scattering's share of the ambient light, which source completion reads.
+/// Lit colour, linear HDR; at a lit pixel its alpha holds the split of the
+/// ambient light (`gbuffer_encode_ambient_split`), which source completion
+/// reads.
 pub(crate) const COLOR: TextureFormat = TextureFormat::Rgba16Float;
+/// Lit colour's alpha for a fixture that writes lit colour itself: the half
+/// float whose code holds `share` 255ths of multiple scattering and an
+/// albedo of `albedo` 118ths, or none (`gbuffer_encode_ambient_split`).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn ambient_split(share: u8, albedo: Option<u8>) -> f32 {
+    let level = 4 + albedo.map_or(0, |albedo| 1 + u16::from(albedo));
+    crate::test_support::half(&((level << 8) | u16::from(share)).to_le_bytes())
+}
 /// Unoccluded ambient light (its diffuse share and the specular multiple
 /// scattering it carries), linear HDR, and the volumes' sky visibility.
 pub(crate) const AMBIENT: TextureFormat = TextureFormat::Rgba16Float;

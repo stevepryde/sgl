@@ -582,7 +582,9 @@ every one as a job for the game's worker threads
 ([Compiling ahead](README.md#compiling-ahead)).
 
 - **Ambient occlusion**: XeGTAO after opaque shading, which occludes ambient
-  light (its diffuse share, and the specular multiple scattering a rough
+  light (its diffuse share, less on a bright surface, whose neighbours
+  bounce light into its creases, unless screen-space indirect light
+  measures that bounce; and the specular multiple scattering a rough
   metal reflects most of) and environment and probe reflections, and the
   volumes' sky visibility occludes the sky's reflection beyond its reach;
   turning it on draws no geometry again. Spatial and AO-owned temporal filtering run

@@ -22,7 +22,9 @@ impl View {
             DiagnosticTarget::Motion => &targets.motion,
             DiagnosticTarget::SourceId => &targets.source_id,
             DiagnosticTarget::Composite => &targets.composite,
-            DiagnosticTarget::AmbientOcclusion => return self.opaque.visibility(),
+            DiagnosticTarget::AmbientOcclusion => {
+                return self.opaque.visibility().map(|visibility| visibility.view);
+            }
             DiagnosticTarget::ToneMapped => return self.post.captured_tone_mapped(),
             DiagnosticTarget::Exposure => self.exposure.view(),
             DiagnosticTarget::Antialiased => {

@@ -912,6 +912,33 @@ fn observe(@builtin(global_invocation_id) id:vec3<u32>) {
     }
 }
 
+/// An accumulated visibility's texels, row-major, in the 255ths XeGTAO's
+/// own output steps by, each rounded to the nearest.
+fn visibility_steps(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    visibility: crate::view::targets::AmbientVisibility<'_>,
+) -> Vec<u32> {
+    visibility_values(device, queue, visibility)
+        .into_iter()
+        .map(|value| (value * 255.).round() as u32)
+        .collect()
+}
+
+/// An accumulated visibility's texels, row-major, as it keeps them.
+fn visibility_values(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    visibility: crate::view::targets::AmbientVisibility<'_>,
+) -> Vec<f32> {
+    bytemuck::pod_collect_to_vec(&crate::test_support::read(
+        device,
+        queue,
+        visibility.view.texture(),
+        4,
+    ))
+}
+
 // Defects: temporal pass-through, stale history across disocclusion/reset,
 // or camera translation mistaken for disocclusion. Feed a scalar visibility
 // signal with known mean over an independently rasterized plane; inspect the
@@ -1009,10 +1036,7 @@ fn temporal_visibility_accumulates_and_rejects_invalid_history() {
             if skip {
                 return Vec::new();
             }
-            crate::test_support::read(&device, &queue, temporal.output().unwrap().texture(), 4)
-                .chunks_exact(4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-                .collect::<Vec<_>>()
+            visibility_steps(&device, &queue, temporal.output().unwrap())
         };
         let mut settled = Vec::new();
         for frame in 0..16 {
@@ -1162,12 +1186,7 @@ fn temporal_visibility_keeps_history_when_the_receiver_follows_the_camera() {
         camera_history.finish(history);
         temporal.settle(true);
     }
-    let values =
-        crate::test_support::read(&device, &queue, temporal.output().unwrap().texture(), 4);
-    let measured: Vec<u32> = values
-        .chunks_exact(4)
-        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-        .collect();
+    let measured = visibility_steps(&device, &queue, temporal.output().unwrap());
     assert!(
         measured.iter().all(|&v| (v as f32 - 127.5).abs() < 2.0),
         "co-moving receiver lost its visibility history: {}",
@@ -1268,19 +1287,169 @@ impl StillReceiver {
         self.queue.submit([encoder.finish()]);
         self.cameras.finish(history);
         self.temporal.settle(true);
-        crate::test_support::read(
-            &self.device,
-            &self.queue,
-            self.temporal.output().unwrap().texture(),
-            4,
-        )
-        .chunks_exact(4)
-        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-        .collect()
+        visibility_steps(&self.device, &self.queue, self.temporal.output().unwrap())
     }
     fn pixels(&self) -> usize {
         (self.size[0] * self.size[1]) as usize
     }
+    /// Moves the receiver to `distance` metres from the camera, without
+    /// motion: what the next frame finds there is another surface.
+    fn stand_at(&mut self, distance: f32) {
+        (self.depth, _) = rasterize(
+            &self.device,
+            &self.queue,
+            self.size,
+            &format!(
+                "var o:Output; o.normal=vec4(0.); o.depth={:?}; return o;",
+                0.1 / distance
+            ),
+        );
+    }
+}
+
+// Defect: the history's depth kept in fewer bits than the depth it is
+// tested against (a half float beside the chart's statistics, the cheapest
+// way to shrink the history, sgl#960), so the 1% test that decides whether
+// a history belongs to the surface (DiligentFX's, AO-6) reads a depth up to
+// 0.05% off, and moves. Oracle: the threshold itself. A surface whose depth
+// lies 0.99% from the one its pixel kept keeps that history, and after two
+// frames holds the mean of the two visibilities it was given, 0.2 and 0.8;
+// one 1.01% away restarts and holds the second alone. The kept depths are
+// chosen 0.4 and 0.6 of the way between two neighbouring half floats, 3 m
+// and 3.00195 m, so rounding either to a half float, to the nearest or
+// either way, carries a 0.99% difference past 1%, nearer on one side and
+// farther on the other.
+#[test]
+fn the_history_s_depth_test_reads_whole_floats() {
+    const STEP: f32 = 1. / 512.;
+    for (kept, toward) in [(3. + 0.4 * STEP, 1.), (3. + 0.6 * STEP, -1.)] {
+        for (apart, stands) in [(0.0099, true), (0.0101, false)] {
+            let Some(mut receiver) = StillReceiver::new([9, 7]) else {
+                return;
+            };
+            let pixels = receiver.pixels();
+            receiver.stand_at(kept);
+            receiver.frame(&vec![51; pixels]);
+            receiver.stand_at(kept * (1. + toward * apart));
+            let seen = receiver.frame(&vec![204; pixels]);
+            let expected = if stands { 127.5 } else { 204. };
+            assert!(
+                seen.iter()
+                    .all(|&value| (value as f32 - expected).abs() <= 0.5),
+                "kept at {kept} m and {apart} of it {toward:+}: {:?}, history standing {stands}",
+                &seen[..3]
+            );
+        }
+    }
+}
+
+// Defects: the accumulation keeping its visibility twice, in its history
+// and in a copy the frame reads (four bytes a pixel, sgl#960), a wider
+// history, or a frame that writes the half the next frame reads from.
+// Oracles: the budget the stage states (README, Temporal filtering): of its
+// own targets XeGTAO's working and denoised words take 4 bytes each and each
+// half of the history 16, a float of visibility, a float of depth and four
+// half floats, 40 bytes a pixel in all where the copy made it 44; and the
+// History contract's pair: the visibility a frame gives its readers is the
+// half it wrote, the next frame's is the other, and what the first frame
+// kept is still there, untouched, after the second.
+#[test]
+fn the_accumulation_keeps_its_visibility_once() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let size = [33, 17];
+    let projection = crate::perspective(60f32.to_radians(), size[0] as f32 / size[1] as f32, 0.1);
+    let mut view: crate::shading::uniforms::ViewUniform = bytemuck::Zeroable::zeroed();
+    view.view = glam::Mat4::IDENTITY.to_cols_array_2d();
+    view.projection = projection.to_cols_array_2d();
+    let (depth, normals) = analytic_geometry(&device, &queue, size, projection, true, false, None);
+    let motion = crate::view::targets::target(
+        &device,
+        "still scene motion",
+        size,
+        wgpu::TextureFormat::Rgba16Float,
+    );
+    queue.write_texture(
+        motion.texture().as_image_copy(),
+        bytemuck::cast_slice(&vec![[0u16, 0, 0, 0x3c00]; (size[0] * size[1]) as usize]),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size[0] * 8),
+            rows_per_image: None,
+        },
+        motion.texture().size(),
+    );
+    let quality = crate::settings::AmbientOcclusionQuality::Low;
+    let mut ao =
+        super::AmbientOcclusion::new(&crate::view::compile::Creator::now(&device), &queue).now();
+    let mut cameras = crate::view::history::CameraHistory::default();
+    let camera = crate::view::history::CameraFrame {
+        view: glam::Mat4::IDENTITY,
+        projection,
+        jitter: [0.; 2],
+    };
+    let mut frames = Vec::new();
+    for frame in 0..2 {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        ao.encode(
+            &device,
+            &queue,
+            &mut encoder,
+            &depth,
+            &normals,
+            &view,
+            quality,
+            1.0,
+            frame,
+            None,
+        );
+        let history = cameras.begin(camera, frame == 0, glam::DVec3::ZERO, 0.0, 0);
+        ao.resolve(
+            &device,
+            &queue,
+            &mut encoder,
+            &depth,
+            &motion,
+            history,
+            quality,
+            1.0,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        cameras.finish(history);
+        ao.settle(true);
+        let output = ao.output().expect("it resolved a frame");
+        assert_eq!(
+            output.view.texture().format(),
+            wgpu::TextureFormat::R32Float
+        );
+        frames.push((
+            output.half,
+            output.view.clone(),
+            visibility_values(&device, &queue, output),
+        ));
+    }
+    assert_eq!(ao.bytes_per_pixel(), Some(40));
+    let [
+        (first_half, first_view, first),
+        (second_half, second_view, second),
+    ] = &frames[..]
+    else {
+        unreachable!()
+    };
+    assert_eq!((*first_half, *second_half), (0, 1));
+    assert!(first_view != second_view, "one target both frames wrote");
+    // XeGTAO's noise differs between the frames, so the second's holds
+    // another value somewhere; the first's still holds its own.
+    assert!(first != second, "the fixture's frames must differ");
+    let kept: Vec<f32> = bytemuck::pod_collect_to_vec(&crate::test_support::read(
+        &device,
+        &queue,
+        first_view.texture(),
+        4,
+    ));
+    assert!(&kept == first, "the second frame wrote the first's half");
 }
 
 /// The pixels whose accumulated visibility is not the mean of the `frames`
@@ -1544,7 +1713,7 @@ fn a_still_scenes_own_noise_keeps_its_history() {
         "only {noisy} of {} pixels vary between frames",
         changed.len()
     );
-    let seen = words(ao.output().unwrap().texture());
+    let seen = visibility_steps(&device, &queue, ao.output().unwrap());
     let set_aside = set_aside(&seen, &sums, 16);
     println!(
         "XeGTAO still noise: {noisy} of {} pixels vary; {set_aside} hold other than their 16 frames' mean",

@@ -1,6 +1,7 @@
 // DiligentFX SSAO_ComputeTemporalAccumulation.fx, f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b.
 // Apache-2.0; see LICENSE-diligent.txt and ambient_occlusion/README.md.
-// Modified: the control chart below is SGL3D's own (AO-11, D-106).
+// Modified: the control chart below is SGL3D's own (AO-11, D-106), and the
+// history is three targets a half, its visibility the stage's output (D-110).
 struct Params {
     size: vec2<u32>,
     jitter_delta: vec2<f32>,
@@ -12,10 +13,15 @@ struct Params {
 @group(0) @binding(1) var current_ao: texture_2d<u32>;
 @group(0) @binding(2) var depth: texture_depth_2d;
 @group(0) @binding(3) var motion: texture_2d<f32>;
-// What a frame keeps of a pixel (`Kept`, `pack_kept`).
-@group(0) @binding(4) var previous: texture_2d<u32>;
-@group(0) @binding(5) var history: texture_storage_2d<rgba32uint, write>;
-@group(0) @binding(6) var output: texture_storage_2d<r32uint, write>;
+// What the last frame kept of a pixel and what this one keeps (`Kept`), a
+// target each for the visibility, the depth and the chart. The visibility
+// this frame keeps is the stage's output: no other target repeats it.
+@group(0) @binding(4) var previous_visibility: texture_2d<f32>;
+@group(0) @binding(5) var previous_depth: texture_2d<f32>;
+@group(0) @binding(6) var previous_chart: texture_2d<f32>;
+@group(0) @binding(7) var kept_visibility: texture_storage_2d<r32float, write>;
+@group(0) @binding(8) var kept_depth: texture_storage_2d<r32float, write>;
+@group(0) @binding(9) var kept_chart: texture_storage_2d<rgba16float, write>;
 
 // DiligentFX's bilinear footprint and 3x3 variance neighborhood (AR-12).
 const REPROJECTION_TAPS: u32 = 4u;
@@ -37,12 +43,14 @@ const CHART_LEAST_FRAMES: f32 = 3.0;
 // The visibility arrives in 8 bits: no variance is known below one step.
 const VISIBILITY_STEP: f32 = 1.0 / 255.0;
 
-// What a frame keeps of a pixel: the accumulated visibility, the frames it
-// counts for, the receiver's positive view depth (0 at the sky, which keeps
-// nothing) and the chart's statistics of the eight pixels about it: their
-// mean over the last few frames (`fast`) and over the accumulated ones
-// (`slow`), and one pixel's deviation about the accumulated mean. Two whole
-// floats and four half floats.
+// What a frame keeps of a pixel: the accumulated visibility, 0 to 1, and
+// the receiver's positive view depth (0 at the sky, which keeps nothing),
+// each a whole float in a target of its own, so a reader of the visibility
+// loads four bytes and the depth test keeps the depth's 32 bits; and in the
+// chart's target, as half floats, the chart's statistics of the eight
+// pixels about it, their mean over the last few frames (`fast`) and over
+// the accumulated ones (`slow`), one pixel's deviation about the
+// accumulated mean, and the frames the visibility counts for.
 struct Kept {
     visibility: f32,
     count: f32,
@@ -51,13 +59,15 @@ struct Kept {
     slow: f32,
     deviation: f32,
 }
-fn pack_kept(k: Kept) -> vec4<u32> {
-    return vec4(bitcast<u32>(k.visibility), bitcast<u32>(k.depth), pack2x16float(vec2(k.fast, k.slow)), pack2x16float(vec2(k.deviation, k.count)));
+fn keep(q: vec2<i32>, k: Kept) {
+    textureStore(kept_visibility,q,vec4(k.visibility,0.0,0.0,0.0));
+    textureStore(kept_depth,q,vec4(k.depth,0.0,0.0,0.0));
+    textureStore(kept_chart,q,vec4(k.fast,k.slow,k.deviation,k.count));
 }
-fn unpack_kept(packed: vec4<u32>) -> Kept {
-    let chart = unpack2x16float(packed.z);
-    let spread = unpack2x16float(packed.w);
-    return Kept(bitcast<f32>(packed.x), spread.y, bitcast<f32>(packed.y), chart.x, chart.y, spread.x);
+// What the last frame kept at `q`, where it kept the depth `depth`.
+fn kept_at(q: vec2<i32>, depth: f32) -> Kept {
+    let chart = textureLoad(previous_chart,q,0);
+    return Kept(textureLoad(previous_visibility,q,0).x,chart.w,depth,chart.x,chart.y,chart.z);
 }
 
 fn current_at(q: vec2<i32>) -> f32 {
@@ -72,8 +82,7 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let curr = current_at(q);
     if d <= 0.0 {
         // The sky keeps nothing (AO-2).
-        textureStore(history,q,pack_kept(Kept(curr,1.0,0.0,0.0,0.0,0.0)));
-        textureStore(output,q,vec4(u32(clamp(curr,0.0,1.0)*255.0+0.5),0u,0u,0u));
+        keep(q,Kept(curr,1.0,0.0,0.0,0.0,0.0));
         return;
     }
     var moments = vec2(0.0);
@@ -111,8 +120,11 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
         for(var i=0u;i<REPROJECTION_TAPS;i++) {
             let at = base+offsets[i];
             if all(at>=vec2(0)) && all(at<vec2<i32>(p.size)) {
-                let old = unpack_kept(textureLoad(previous,at,0));
-                if old.depth>0.0 && abs(1.0-expected_depth/old.depth)<DEPTH_THRESHOLD {
+                // The depth alone decides whether a tap counts, so a tap
+                // it rejects loads nothing else.
+                let old_depth = textureLoad(previous_depth,at,0).x;
+                if old_depth>0.0 && abs(1.0-expected_depth/old_depth)<DEPTH_THRESHOLD {
+                    let old = kept_at(at,old_depth);
                     accumulated += vec2(old.visibility,min(old.count+1.0,MAX_HISTORY))*weights[i];
                     chart += vec3(old.fast,old.slow,old.deviation*old.deviation)*weights[i];
                     total += weights[i];
@@ -170,6 +182,5 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let reference = mix(about.x,chart.y,stands);
     let scatter = max(0.0,about.y-2.0*about.x*reference+reference*reference-dot(slope,slope)/48.0);
     let variance = mix(chart.z,scatter,1.0/count);
-    textureStore(history,q,pack_kept(Kept(value,count,linear_depth,fast,slow,sqrt(variance))));
-    textureStore(output,q,vec4(u32(clamp(value,0.0,1.0)*255.0+0.5),0u,0u,0u));
+    keep(q,Kept(value,count,linear_depth,fast,slow,sqrt(variance)));
 }

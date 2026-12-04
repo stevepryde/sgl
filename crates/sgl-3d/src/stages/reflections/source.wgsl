@@ -94,9 +94,11 @@ struct CompletedSource {
  incident:vec4<f32>,
 }
 // A lit receiver's ambient light (gbuffer_ambient) loses what its
-// `visibility` (source_visibility) hides: its diffuse share linearly, its
-// multiple scattering by its base lobe's specular occlusion
-// (occlusion_ambient). A screen-space method's traced lobe takes no
+// `visibility` (source_visibility) hides: of its diffuse share, what the
+// visibility's multi-bounce on its albedo hides (occlusion_diffuse), the
+// visibility alone where the frame's screen-space indirect light measures
+// that bounce; of its multiple scattering, what its base lobe's specular
+// occlusion hides (occlusion_ambient). A screen-space method's traced lobe takes no
 // environment specular here; the method's composition adds it by
 // confidence. Incident radiance includes both lobes so another receiver
 // sees the fully lit source, independently of tracing. The ambient light's
@@ -118,7 +120,7 @@ fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,normals:vec4
    if visibility<1. {
     let base=lobes[SPECULAR_BASE];
     let multi_occlusion=occlusion_multiscatter(base.nv,base.roughness,visibility,f0.rgb);
-    incoming=occlusion_ambient(incoming,ambient.diffuse,ambient.multi,visibility,multi_occlusion);
+    incoming=occlusion_ambient(incoming,ambient.diffuse,ambient.multi,occlusion_diffuse(visibility,vec3(ambient.albedo)),multi_occlusion);
     incident=incoming;
    }
    let traced_lobe=specular_traced_lobe(material.coat);
@@ -171,11 +173,13 @@ fn source_environment(world:vec3<f32>,direction:vec3<f32>,rough:f32,sky_scale:f3
  }
  return collection_resolve(sum,direction,rough,sky_scale,sky_map,env_sampler,env.yaw,env.intensity);
 }
-// XeGTAO visibility, or neutral 255 when ambient occlusion is off.
-@group(0) @binding(22) var source_ambient_occlusion:texture_2d<u32>;
+// The frame's accumulated XeGTAO visibility, 0 to 1 (the opaque stage's
+// ambient occlusion keeps it whole, AO-6), or one texel of 1 when ambient
+// occlusion is off.
+@group(0) @binding(22) var source_ambient_occlusion:texture_2d<f32>;
 fn source_ambient_visibility(id:vec2<u32>)->f32 {
  let p=min(id,textureDimensions(source_ambient_occlusion)-vec2(1u));
- return f32(textureLoad(source_ambient_occlusion,p,0).x)/255.;
+ return textureLoad(source_ambient_occlusion,p,0).x;
 }
 // A lit receiver's visibility at pixel `id` with G-buffer F0 `f0`: the
 // lesser of its material's occlusion and the frame's ambient occlusion
@@ -209,7 +213,7 @@ override incident_radiance_enabled:bool=true;
  let f0=textureLoad(source_f0,p,0);
  var normals=vec4(0.);
  var material=gbuffer_material(vec4(0.));
- var ambient=GBufferAmbient(vec3(0.),vec3(0.),1.);
+ var ambient=GBufferAmbient(vec3(0.),vec3(0.),1.,-1.);
  var visibility=1.;
  if z>0. && gbuffer_lit(f0) {
   normals=textureLoad(source_normal,p,0);

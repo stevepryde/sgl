@@ -97,6 +97,9 @@ pub(crate) struct Inputs<'a> {
     /// Ambient visibility that, with each receiver's material occlusion,
     /// occludes its ambient light and environment and probe specular.
     pub ambient_occlusion: &'a wgpu::TextureView,
+    /// The half of its history pair that holds it
+    /// (`AmbientVisibility::half`), 0 for one that has none.
+    pub ambient_occlusion_half: usize,
     pub environment: Environment<'a>,
 }
 
@@ -177,7 +180,7 @@ pub(crate) struct Variant {
 /// with their groups.
 struct Completion {
     pipeline: wgpu::ComputePipeline,
-    group: CachedGroup,
+    groups: HalfGroups,
     /// Only the variants that compose a method's result have a composition
     /// pass.
     composition: Option<Composition>,
@@ -185,7 +188,44 @@ struct Completion {
 
 struct Composition {
     pipeline: wgpu::RenderPipeline,
-    group: CachedGroup,
+    groups: HalfGroups,
+}
+
+/// A pass's group for each half of the ambient visibility's history pair
+/// (`Inputs::ambient_occlusion_half`), so the frames that alternate the
+/// halves make no group. A half read twice running is not alternating
+/// (ambient occlusion is off, or a frame was rendered again), and the other
+/// half's group then lets go of what it binds.
+struct HalfGroups {
+    groups: [CachedGroup; 2],
+    last: Option<usize>,
+}
+
+impl HalfGroups {
+    fn new(layout: &wgpu::BindGroupLayout) -> Self {
+        Self {
+            groups: [0, 1].map(|_| CachedGroup::new(layout.clone())),
+            last: None,
+        }
+    }
+
+    fn forget(&mut self) {
+        self.groups.iter_mut().for_each(CachedGroup::forget);
+        self.last = None;
+    }
+
+    fn get(
+        &mut self,
+        half: usize,
+        device: &wgpu::Device,
+        label: &str,
+        entries: &[(u32, wgpu::BindingResource<'_>)],
+    ) -> &wgpu::BindGroup {
+        if self.last.replace(half) == Some(half) {
+            self.groups[1 - half].forget();
+        }
+        self.groups[half].get(device, label, entries)
+    }
 }
 
 /// Source completion and screen-space composition for `variant`.
@@ -225,7 +265,7 @@ fn completion(
     pipeline
         .zip(composition)
         .map(|(pipeline, composition)| Completion {
-            group: CachedGroup::new(pipeline.get_bind_group_layout(0)),
+            groups: HalfGroups::new(&pipeline.get_bind_group_layout(0)),
             pipeline,
             composition,
         })
@@ -269,7 +309,7 @@ fn composition(
         cache: None,
     });
     pipeline.map(|pipeline| Composition {
-        group: CachedGroup::new(pipeline.get_bind_group_layout(0)),
+        groups: HalfGroups::new(&pipeline.get_bind_group_layout(0)),
         pipeline,
     })
 }
@@ -344,9 +384,9 @@ impl ReflectionSource {
         if self.variant != variant {
             let old = self.completions.get_mut(&self.variant);
             if let Some(old) = old.and_then(Compiled::ready_mut) {
-                old.group.forget();
+                old.groups.forget();
                 if let Some(composition) = &mut old.composition {
-                    composition.group.forget();
+                    composition.groups.forget();
                 }
             }
             self.variant = variant;
@@ -469,9 +509,12 @@ impl ReflectionSource {
         else {
             return;
         };
-        let group = completion
-            .group
-            .get(device, "reflection source inputs", &resources);
+        let group = completion.groups.get(
+            input.ambient_occlusion_half,
+            device,
+            "reflection source inputs",
+            &resources,
+        );
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("reflection source completion"),
             timestamp_writes: timing.and_then(|t| t.compute_pass("reflection source completion")),
@@ -541,10 +584,12 @@ impl ReflectionSource {
             .composition
             .as_mut()
             .expect("the variant composes a method's result");
-        let group =
-            composition
-                .group
-                .get(device, "screen-space reflection composition", &resources);
+        let group = composition.groups.get(
+            input.ambient_occlusion_half,
+            device,
+            "screen-space reflection composition",
+            &resources,
+        );
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("screen-space reflection composition"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
