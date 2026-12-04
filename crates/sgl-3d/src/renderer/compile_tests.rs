@@ -992,7 +992,7 @@ fn taa() -> Stages {
             "motion tiles",
             "outline",
             "planar reflection",
-            "planar reflection method",
+            "planar reflector coverage",
             "presentation",
             "reflection source completion",
             "shadow caster",
