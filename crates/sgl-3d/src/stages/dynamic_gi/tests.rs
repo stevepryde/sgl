@@ -615,14 +615,15 @@ fn light_outside_a_closed_room_reaches_its_probes_only_without_a_shadow() {
 }
 
 /// What the volume holds facing down over a grey floor `floor_half` metres
-/// to each side, its top at height 0, under a static black `occluder`, lit
-/// by `point` or `sun` alone, its rays traced in hardware where `hardware`:
-/// each query's red, irradiance / PI.
+/// to each side, its top at height 0, under a static black cube posed by
+/// `occluder`, if any, whose material casts a directional shadow where its
+/// flag says so, lit by `point` or `sun` alone, its rays traced in hardware
+/// where `hardware`: each query's red, irradiance / PI.
 fn floor_under(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     floor_half: f32,
-    occluder: Mat4,
+    occluder: Option<(Mat4, bool)>,
     (point, sun): (Option<crate::Light>, Option<crate::DirectionalLight>),
     hardware: bool,
 ) -> Vec<f32> {
@@ -638,10 +639,13 @@ fn floor_under(
         Mat4::from_translation(Vec3::new(0., -0.1, 0.))
             * Mat4::from_scale(Vec3::new(2. * floor_half, 0.2, 2. * floor_half)),
     );
-    let mut block = test_support::cube();
-    block.materials[0].base = [0., 0., 0., 1.];
-    block.materials[0].metallic = 0.;
-    add_static(device, queue, &mut scene, block, occluder);
+    if let Some((pose, casts_directional_shadow)) = occluder {
+        let mut block = test_support::cube();
+        block.materials[0].base = [0., 0., 0., 1.];
+        block.materials[0].metallic = 0.;
+        block.materials[0].casts_directional_shadow = casts_directional_shadow;
+        add_static(device, queue, &mut scene, block, pose);
+    }
     if let Some(light) = point {
         scene.add_light(device, queue, light).unwrap();
     }
@@ -743,8 +747,16 @@ fn a_lights_size_lets_its_visibility_rays_past_an_occluder() {
             ],
         ),
     ] {
-        let [hard, soft, unshadowed] = [hard, soft, unshadowed]
-            .map(|lights| floor_under(&device, &queue, floor_half, occluder, lights, false));
+        let [hard, soft, unshadowed] = [hard, soft, unshadowed].map(|lights| {
+            floor_under(
+                &device,
+                &queue,
+                floor_half,
+                Some((occluder, true)),
+                lights,
+                false,
+            )
+        });
         assert!(
             hard.iter().all(|&red| red == 0.),
             "{label} of size 0 reached the floor: {hard:?}"
@@ -806,7 +818,7 @@ fn a_rectangle_lights_own_fixture_does_not_occlude_its_visibility_rays() {
                 &device,
                 &queue,
                 10.,
-                fixture,
+                Some((fixture, true)),
                 (Some(rectangle(casts_shadow)), None),
                 hardware,
             )
@@ -823,6 +835,64 @@ fn a_rectangle_lights_own_fixture_does_not_occlude_its_visibility_rays() {
         occluded.is_empty(),
         "the fixture occluded its own light: {occluded:?}"
     );
+}
+
+// A slab whose material casts no directional shadow
+// (`Material::casts_directional_shadow` off), as a game's ceiling or shell
+// marked so, held over a floor in the sun: the cascades and the ray-traced
+// shadow leave the floor sunlit, so a probe hit's visibility ray toward
+// the sun passes the slab too (#1004), on the portable walk and in
+// hardware. The oracle: the probes facing the floor hold exactly what they
+// hold without the slab. The slab is black, the backdrop black and nothing
+// but the sun lights the scene, so a probe ray meeting the slab 40 m up
+// gathers nothing, as one leaving the scene does. The frames are
+// deterministic (D-85), so the comparison is exact. A slab that casts the
+// shadow leaves the probes nothing, which shows the sun's rays reach the
+// slab; that is geometry, so the portable path alone checks it, and the
+// oracle test of the scene rays (scene::rays::hardware_tests) checks the
+// hardware stops at it. Plausible defect: the probe hit's sun ray stopping
+// at a material that casts no directional shadow (before the fix the
+// probes under the slab held nothing).
+#[test]
+fn a_slab_that_casts_no_sun_shadow_leaves_the_probes_sunlit() {
+    let sun = crate::DirectionalLight {
+        direction: Vec3::NEG_Y,
+        illuminance: 20.,
+        shadow: Some(crate::DirectionalShadow::default()),
+        angular_diameter: 0.,
+        ..Default::default()
+    };
+    let slab =
+        Mat4::from_translation(Vec3::new(0., 40., 0.)) * Mat4::from_scale(Vec3::new(10., 0.2, 10.));
+    for hardware in [false, true] {
+        let device = if hardware {
+            test_support::ray_tracing_device(|limits| limits)
+        } else {
+            test_support::device()
+        };
+        let Some((device, queue)) = device else {
+            continue;
+        };
+        let floor =
+            |occluder| floor_under(&device, &queue, 5., occluder, (None, Some(sun)), hardware);
+        let open = floor(None);
+        assert!(
+            open.iter().all(|&red| red > 0.01),
+            "hardware {hardware}: sunlit {open:?}"
+        );
+        if !hardware {
+            let cast = floor(Some((slab, true)));
+            assert!(
+                cast.iter().all(|&red| red == 0.),
+                "a casting slab let the sun through: {cast:?}"
+            );
+        }
+        assert_eq!(
+            floor(Some((slab, false))),
+            open,
+            "hardware {hardware}: a slab that casts no sun shadow shaded the probes"
+        );
+    }
 }
 
 /// `asset` turned inside out and single-sided: each triangle's winding and

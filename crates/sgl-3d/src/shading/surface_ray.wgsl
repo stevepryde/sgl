@@ -302,6 +302,8 @@ fn probe_hit_light(s:Surface,list:ClusterRange,random:vec3<f32>)->vec3<f32> {
  var distance=3.402823466e+38;
  // The shadow opacity of a light that casts a shadow, else none.
  var opacity=0.;
+ // The visibility ray's side policy: both sides, as the probe ray's.
+ var sides=SCENE_SIDES_BOTH;
  // Where the visibility ray leaves: the hit, or, toward a light behind a
  // hit that passes light through, its transmitted lobe's point.
  let transmits=surface_transmits(s);
@@ -320,6 +322,8 @@ fn probe_hit_light(s:Surface,list:ClusterRange,random:vec3<f32>)->vec3<f32> {
   // that casts a shadow. Its visibility ray leaves within its disc.
   opacity=select(0.,light.shadow_opacity,(light.flags&DIRECTIONAL_LIGHT_SHADOW)!=0u);
   ray=directional_ray_direction(direction,light.disc_radius,random.yz);
+  // Its ray passes what casts no directional shadow, as the cascades do.
+  sides=SCENE_SIDES_DIRECTIONAL_BOTH;
  } else {
   let index=cluster_item(list.first+pick-directional_count);
   // A probe hit takes diffuse light alone, which its base normal bounds.
@@ -336,7 +340,7 @@ fn probe_hit_light(s:Surface,list:ClusterRange,random:vec3<f32>)->vec3<f32> {
  }
  sample.specular=0.;
  if opacity>SHADOW_OPACITY_CUTOFF {
-  let visible=scene_segment_visible(origin,ray,PROBE_HIT_T_MIN,distance,SCENE_SIDES_BOTH);
+  let visible=scene_segment_visible(origin,ray,PROBE_HIT_T_MIN,distance,sides);
   let visibility=shadow_opacity_visibility(select(0.,1.,visible),opacity);
   sample.visibility*=visibility;
   sample.transmitted_visibility*=visibility;

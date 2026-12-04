@@ -3729,7 +3729,9 @@ not deform), from either side of every triangle. A hit is lit by one light
 drawn from the frame's directional lights and the scene lights whose range
 reaches the volume, with one ray toward it for its shadow at the light's
 shadow opacity where the light casts a shadow (no shadow map, so nothing it
-lights leaks through walls into the probes), by its emission, and by the
+lights leaks through walls into the probes; a material whose
+`casts_directional_shadow` is off stops no ray toward the directional
+light, as it casts no cascade shadow), by its emission, and by the
 volume's own last frame for further bounces; a miss takes the environment
 and the hemisphere fill along the ray. A ray that meets a single-sided
 surface from behind takes no light from it and counts the surface nearer,

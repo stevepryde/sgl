@@ -110,7 +110,8 @@ pub struct Material {
     /// are visible when selected by the scene. Imported materials start at zero.
     pub visibility_group: u32,
     /// Whether this material casts directional shadows when its visibility group is enabled,
-    /// in the cascades and under ray-traced shadows alike; local lights' shadows are unaffected.
+    /// in the cascades, under ray-traced shadows and toward dynamic GI's probe hits alike;
+    /// local lights' shadows are unaffected.
     /// Imported materials cast by default; games may opt out decorative inlays explicitly.
     pub casts_directional_shadow: bool,
     /// Linear base color multiplier, each channel finite and nonnegative,

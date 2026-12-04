@@ -23,6 +23,7 @@ const AS_RASTER: u32 = 0;
 const BOTH: u32 = 1;
 const SHADOW: u32 = 2;
 const DIRECTIONAL_SHADOW: u32 = 3;
+const DIRECTIONAL_BOTH: u32 = 4;
 
 /// A vertex at `position` facing `normal`, with alpha `alpha`.
 fn vertex(position: Vec3, normal: Vec3, alpha: f32) -> Vertex {
@@ -281,8 +282,9 @@ const MARGIN: f64 = 1e-4;
 /// Every triangle of `triangles` but `receiver` that `ray` meets within its
 /// interval, its end excluded where `open_end`, nearest first, each judged
 /// by the ray's `sides` (AS_RASTER rejects a single-sided back face, SHADOW
-/// a single-sided front face, BOTH neither, DIRECTIONAL_SHADOW what SHADOW
-/// does and every face of a material that casts no directional shadow);
+/// a single-sided front face, BOTH neither, DIRECTIONAL_SHADOW and
+/// DIRECTIONAL_BOTH what SHADOW and BOTH do and every face of a material
+/// that casts no directional shadow);
 /// none for a ray whose meetings f32 arithmetic could decide otherwise
 /// (near an edge, a cut-out boundary or grazing).
 fn meet(
@@ -348,7 +350,8 @@ fn meet(
                 SHADOW | DIRECTIONAL_SHADOW => !front,
                 _ => true,
             };
-        accepted &= sides != DIRECTIONAL_SHADOW || triangle.casts_directional_shadow;
+        accepted &= !matches!(sides, DIRECTIONAL_SHADOW | DIRECTIONAL_BOTH)
+            || triangle.casts_directional_shadow;
         if let Some(cutoff) = cutoff {
             let alpha: f64 = (0..3).map(|i| bary[i] * triangle.alphas[i]).sum();
             if (alpha - cutoff).abs() < MARGIN * 10. {
@@ -925,7 +928,9 @@ fn check(
 // ray-traced shadow ray's side policy taking a single-sided front face, or
 // rejecting a back face or a double-sided face; a directional light's
 // shadow ray stopping at a material that casts no directional shadow, on
-// either side or where it is double-sided, or any other ray passing it; no
+// either side or where it is double-sided, or any other ray passing it; a
+// dynamic GI probe hit's ray toward the directional light doing so, or
+// rejecting a single-sided face of a material that casts one; no
 // re-trace past a rejected hit, or one that skips
 // a nearer occluder (blended, hidden and back faces before an opaque one;
 // nested boxes; any-hit visibility rays whose first hit is rejected); the
@@ -1001,10 +1006,12 @@ fn hardware_rays_match_the_oracle() {
             (Function::Nearest, BOTH, none, &nearest),
             (Function::Nearest, SHADOW, none, &nearest),
             (Function::Nearest, DIRECTIONAL_SHADOW, none, &nearest),
+            (Function::Nearest, DIRECTIONAL_BOTH, none, &nearest),
             (Function::Visible, AS_RASTER, none, &segments),
             (Function::Visible, BOTH, none, &segments),
             (Function::Visible, SHADOW, none, &segments),
             (Function::Visible, DIRECTIONAL_SHADOW, none, &segments),
+            (Function::Visible, DIRECTIONAL_BOTH, none, &segments),
             (Function::MovingNearest, AS_RASTER, none, &nearest),
             (
                 Function::MovingNearest,

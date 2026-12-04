@@ -27,11 +27,15 @@
 // record's MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW), whichever side it
 // meets, since the cascades' lists leave that material's meshes out
 // (Material::casts_directional_shadow), and a local light's ray stops at
-// them, as the local atlas draws them.
+// them, as the local atlas draws them. A dynamic GI probe hit's visibility
+// ray toward the directional light takes SCENE_SIDES_DIRECTIONAL_BOTH: both
+// sides, as the probe rays, passing the same materials, so a probe hit is
+// lit where the cascades and the ray-traced shadow light the camera's view.
 const SCENE_SIDES_AS_RASTER:u32=0u;
 const SCENE_SIDES_BOTH:u32=1u;
 const SCENE_SIDES_SHADOW:u32=2u;
 const SCENE_SIDES_DIRECTIONAL_SHADOW:u32=3u;
+const SCENE_SIDES_DIRECTIONAL_BOTH:u32=4u;
 // A finite ray with a nonempty direction over a nonnegative interval. Its
 // finiteness is the exponent-bit test (finite.wgsl), which fast math cannot
 // fold away, so no NaN or infinity reaches a ray query, whose behaviour for
@@ -103,9 +107,9 @@ fn scene_accepts_solved(ray:SceneRay,candidate:SceneCandidate,mesh:u32,maximum:f
  let material_word=scene_source[mesh+SCENE_MESH_MATERIAL_WORD];
  let flags=scene_source[material_word+SCENE_MATERIAL_FLAGS];
  let directional=sides==SCENE_SIDES_DIRECTIONAL_SHADOW;
- // A directional light's shadow ray passes a material that casts no
- // directional shadow, whose record only that ray reads the bit of.
- if directional && (scene_source[material_word+SCENE_MATERIAL_BINDING_FLAGS]&MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW)!=0u {
+ // A directional light's rays pass a material that casts no directional
+ // shadow, whose record only those rays read the bit of.
+ if (directional || sides==SCENE_SIDES_DIRECTIONAL_BOTH) && (scene_source[material_word+SCENE_MATERIAL_BINDING_FLAGS]&MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW)!=0u {
   return false;
  }
  // Object-space winding preserves authored sides even under mirrored poses.
