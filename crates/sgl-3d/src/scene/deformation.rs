@@ -49,6 +49,11 @@ struct DeformedMesh {
 }
 
 impl DeformedMesh {
+    /// Whether nothing deforms it: a rigid mesh of a deforming model.
+    fn is_rigid(&self) -> bool {
+        !self.skinned && self.morph_target_count == 0
+    }
+
     /// The bounds inputs of a mesh with `vertices` deformed by
     /// `deformation`: its bind bounds, each joint's bounds of the vertices
     /// it influences with positive weight, and each target's displacement
@@ -343,6 +348,10 @@ pub(crate) struct InstanceDeformation {
     frame: Option<(u32, bool, u64, [Vec3; 2])>,
     /// The bounds of the positions the last submitted frame showed.
     shown_bounds: [Vec3; 2],
+    /// Whether each position slot, and with the first the normals, holds
+    /// the model's rigid meshes, whose vertices never change, so a write
+    /// to it dispatches only the meshes that deform.
+    rigid_written: [bool; 2],
     /// Its object record's deformed position, previous position and normal
     /// words this frame.
     pub record: [u32; 3],
@@ -374,6 +383,7 @@ impl InstanceDeformation {
             changed: true,
             frame: None,
             shown_bounds: EMPTY,
+            rigid_written: [false; 2],
             record: [0; 3],
         };
         let joints = vec![Mat4::IDENTITY; model.joints as usize];
@@ -451,8 +461,11 @@ impl InstanceDeformation {
 
     /// Begins a frame: shows the deformation as of the last submitted frame
     /// unless it changed since, in which case `work` gains the dispatches
-    /// that write it into the other slot. Motion is measured from the last
-    /// submitted frame's slot while its pose applies.
+    /// that write it into the other slot: one for each mesh that deforms,
+    /// and for each rigid mesh until a submitted frame has written that
+    /// slot, which then holds its rest vertices for good. Motion is
+    /// measured from the last submitted frame's slot while its pose
+    /// applies.
     pub fn prepare(&mut self, model: &ModelDeformation, work: &mut Vec<DeformDispatch>) {
         let (slot, writes) = match self.written {
             Some(written) if !self.changed => (written, false),
@@ -469,7 +482,12 @@ impl InstanceDeformation {
             normals,
         ];
         if writes {
-            work.extend(model.meshes.iter().map(|mesh| DeformDispatch {
+            let rigid_written = self.rigid_written[slot as usize];
+            let meshes = model
+                .meshes
+                .iter()
+                .filter(|mesh| !(rigid_written && mesh.is_rigid()));
+            work.extend(meshes.map(|mesh| DeformDispatch {
                 vertices: mesh.vertices,
                 vertex_count: mesh.vertex_count,
                 influences: mesh.influences,
@@ -496,6 +514,7 @@ impl InstanceDeformation {
             if writes {
                 self.written = Some(slot);
                 self.changed = self.revision != revision;
+                self.rigid_written[slot as usize] = true;
             }
             self.motion = self.written.filter(|_| visible);
             self.shown_bounds = bounds;

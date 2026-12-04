@@ -2309,13 +2309,16 @@ over the contract SGL3D declares, `shading/shader_contract.wgsl`, verbatim:
 
 // A vertex in and out of material_vertex, in the mesh's own units and axes,
 // after SGL3D's skinning and morphing and before the instance's pose:
-// `normal` unit and `tangent` xyz a unit vector in the normal's plane, w its
-// handedness (+1 or -1), at rest and after skinning, while morph targets add
-// their deltas without renormalising or re-orthogonalising (as Bevy's
-// morph_vertex, which the deform stage ports), so a morphed vertex's frame
-// is only approximately orthonormal; morphs that cancel a tangent, or a
-// skin that collapses it, leave its xyz zero with its handedness, which a
-// shader that normalises the tangent guards. A vertex without an authored
+// `normal` unit, at rest, after morphing and after skinning (morphs that
+// cancel it leave the rest normal), and `tangent` xyz a unit vector in the
+// normal's plane, w its handedness (+1 or -1), at rest and after skinning,
+// while morph targets add their tangent deltas without renormalising or
+// re-orthogonalising (as Bevy's morph_vertex, which the deform stage
+// ports), so a morphed vertex's frame is only approximately orthonormal;
+// morphs that cancel a tangent, or a skin that collapses it, leave its xyz
+// zero with its handedness, which a shader that normalises the tangent
+// guards. A normal material_vertex returns is made unit, and a zero one
+// keeps the normal it was given. A vertex without an authored
 // tangent (none, along the normal, or handedness not +1 or -1) gets an
 // arbitrary one in the normal's plane, handedness +1, never zero, which a
 // shader cannot tell from an authored one: a shader used on meshes without

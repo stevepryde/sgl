@@ -2011,9 +2011,14 @@ last, after everything it may use, and refuses a directive in it.
   #347; normals take the skin's cofactor, `normal_transform.wgsl`'s, which
   faces the deformed winding as the kept tangent handedness assumes, not
   Bevy's inverse, which a joint scaled to zero on an axis makes NaN and
-  whose determinant sign is rounding noise there, #572): its positions, in the
-  slot that does not hold the last submitted frame's, and its normals and
-  tangents. Pulled passes read them through the object record, with the
+  whose determinant sign is rounding noise there, #572; a morphed normal is
+  made unit, as Bevy's `mesh_normal_local_to_world` and `skin_normals`
+  normalise it, and one its morphs cancel keeps its rest normal, #987): its
+  positions, in the slot that does not hold the last submitted frame's, and
+  its normals and tangents. A deforming model's rigid meshes are written
+  only until a submitted frame has written each slot, which then keeps
+  their rest vertices, so a frame dispatches only the meshes that deform.
+  Pulled passes read them through the object record, with the
   other slot's positions for motion; casters, which read positions from a
   vertex buffer for every instance, read its slot. Culling uses each mesh's
   skinned bounds (Bevy's `SkinnedMeshBounds`, grown by the weighted morph

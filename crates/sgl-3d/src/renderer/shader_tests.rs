@@ -867,3 +867,80 @@ fn shader_lifetimes_and_parameter_blocks_are_held_to() {
         Err(SceneError::ShaderDataLength { mesh: 0 })
     ));
 }
+
+/// A shader that scales its vertices' normals by its parameters' `scale`
+/// and shows the geometry normal it is given at each fragment in its
+/// emission, as `0.5 n + 0.5`.
+const NORMAL_SCALING_SHADER: &str = r#"
+struct ShaderParams {
+ scale:f32,
+ unused0:f32,
+ unused1:f32,
+ unused2:f32,
+}
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,params:ShaderParams)->MaterialVertex {
+ var out=v;
+ out.normal=v.normal*params.scale;
+ return out;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,params:ShaderParams)->MaterialSurface {
+ var out=s;
+ out.emission=ctx.geometry_normal*0.5+0.5;
+ return out;
+}
+"#;
+
+// Plausible defects: a normal the vertex function returns zero normalised
+// as is, so the fragment's geometry normal and every lobe shaded from it is
+// NaN, which TAA and bloom spread; or one it lengthens left unnormalised.
+// The shader contract asks for a unit normal, so zero is a game shader's
+// bug, which keeps the normal it was given. The oracle is the ground's own
+// normal, +Y: an unlit black material shows the geometry normal in its
+// emission, which the composite holds as written, (0.5, 1, 0.5), whether
+// the shader scales the normal by zero or by three.
+#[test]
+fn a_zero_normal_from_the_vertex_function_keeps_the_normal_it_was_given() {
+    let Some(mut harness) = Harness::new(settings()) else {
+        return;
+    };
+    let shader = harness
+        .scene
+        .add_shader(ShaderSource {
+            wgsl: NORMAL_SCALING_SHADER.into(),
+            label: "normal scaling".into(),
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    let material = harness.shaded(
+        asset::Material {
+            base: [0., 0., 0., 1.],
+            unlit: true,
+            double_sided: true,
+            ..Default::default()
+        },
+        shader,
+        0.,
+    );
+    harness.place(ground([-8., 8.], [-8., 8.], 0.), material, [0.; 4]);
+    let camera = looking_down();
+    for (index, scale) in [0f32, 3.].into_iter().enumerate() {
+        harness
+            .scene
+            .set_shader_parameters(
+                &harness.queue,
+                material,
+                bytemuck::bytes_of(&[scale, 0., 0., 0.]),
+            )
+            .unwrap();
+        harness.frame(&frame(camera, index as f64 / 60.));
+        let composite = harness.composite();
+        for pixel in PIXELS {
+            let [red, green, blue, _] = texel(&composite, pixel);
+            assert!(
+                (red - 0.5).abs() <= 1e-3
+                    && (green - 1.).abs() <= 1e-3
+                    && (blue - 0.5).abs() <= 1e-3,
+                "scale {scale}, {pixel:?}: emission {red}, {green}, {blue}, expected 0.5, 1, 0.5"
+            );
+        }
+    }
+}

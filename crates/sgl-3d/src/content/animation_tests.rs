@@ -616,3 +616,106 @@ fn channels_the_rig_cannot_take_are_skipped() {
         assert_eq!(sampled(&rig, &misfits, time, Wrap::Loop), Pose::rest(&rig));
     }
 }
+
+/// `q`'s components as glTF's normalised signed 8-bit rotation keys hold
+/// them, decoded: `round(127 c) / 127` (glTF 2.0, 3.11, Animations, and
+/// 3.6.2.3, normalised integers), which leaves the key slightly off unit.
+fn i8_key(q: Quat) -> Quat {
+    Quat::from_array(q.to_array().map(|c| (c * 127.).round() / 127.))
+}
+
+/// `q` in f64, normalised.
+fn unit_f64(q: Quat) -> [f64; 4] {
+    let q = q.to_array().map(f64::from);
+    let length = q.iter().map(|c| c * c).sum::<f64>().sqrt();
+    q.map(|c| c / length)
+}
+
+// Plausible defect: linear rotation keys slerped as stored, so keys off
+// unit (glTF's normalised 8-bit rotations, whose rounding leaves them up to
+// about 1% off) take the angle between them from a cosine scaled by their
+// lengths and weight their components unequally, turning the pose off the
+// path between the rotations. Oracle: glTF's slerp (Appendix C) worked in
+// f64 on the keys' rotations, the decoded keys normalised, at fractions
+// that are not midpoints; and, for keys scaled by a half and by two, the
+// angle about their shared axis turning linearly.
+#[wasm_bindgen_test(unsupported = test)]
+fn rotation_keys_off_unit_turn_between_their_rotations() {
+    let rig = rig(1, &[]);
+    let axis = Vec3::new(1., 2., 2.).normalize();
+    let (from, to) = (
+        i8_key(Quat::from_axis_angle(axis, 0.3)),
+        i8_key(Quat::from_axis_angle(axis, 2.1)),
+    );
+    let quantized = clip(vec![channel(
+        0,
+        Interpolation::Linear,
+        &[0., 1.],
+        ChannelValues::Rotation(vec![from, to]),
+    )]);
+    for t in [0.2f32, 0.7] {
+        assert_rotation(
+            sampled(&rig, &quantized, t, Wrap::Clamp).nodes[0].rotation,
+            gltf_slerp(unit_f64(from), unit_f64(to), f64::from(t)),
+        );
+    }
+    let scaled = clip(vec![channel(
+        0,
+        Interpolation::Linear,
+        &[0., 1.],
+        ChannelValues::Rotation(vec![
+            Quat::from_rotation_y(0.2) * 0.5,
+            Quat::from_rotation_y(1.8) * 2.,
+        ]),
+    )]);
+    assert_rotation(
+        sampled(&rig, &scaled, 0.25, Wrap::Clamp).nodes[0].rotation,
+        Quat::from_rotation_y(0.6),
+    );
+}
+
+// Plausible defects: a zero quaternion in a pose (a game's degenerate
+// rotation) blended or added as given, whose normalisation divides zero by
+// zero and puts NaN in every joint matrix below it. A zero quaternion has
+// no direction, so it is taken as no rotation, as sampling takes zero keys.
+// Oracle: blends and additions with the identity in its place, worked by
+// hand: halfway from it to 90 degrees about Y is 45 degrees, all the way
+// toward it is the identity, and adding 60 degrees about Z to it gives 60
+// degrees about Z, while a zero additive or reference adds no rotation.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_zero_rotation_blends_and_adds_as_no_rotation() {
+    let zero = Quat::from_xyzw(0., 0., 0., 0.);
+    let pose = |rotation| Pose {
+        nodes: vec![Transform {
+            rotation,
+            ..Transform::IDENTITY
+        }],
+        morph_weights: Vec::new(),
+    };
+    let quarter = Quat::from_rotation_y(FRAC_PI_2);
+    let blended = |from, to, weight| {
+        let mut blended = pose(from);
+        blended.blend(&pose(to), weight);
+        blended.nodes[0].rotation
+    };
+    assert_rotation(
+        blended(zero, quarter, 0.5),
+        Quat::from_rotation_y(FRAC_PI_4),
+    );
+    assert_rotation(
+        blended(quarter, zero, 0.5),
+        Quat::from_rotation_y(FRAC_PI_4),
+    );
+    assert_rotation(blended(quarter, zero, 1.), Quat::IDENTITY);
+    assert_rotation(blended(zero, zero, 0.5), Quat::IDENTITY);
+
+    let sixty = Quat::from_rotation_z(PI / 3.);
+    let added = |base, additive, reference| {
+        let mut added = pose(base);
+        added.add(&pose(additive), &pose(reference), 1.);
+        added.nodes[0].rotation
+    };
+    assert_rotation(added(zero, sixty, Quat::IDENTITY), sixty);
+    assert_rotation(added(quarter, zero, Quat::IDENTITY), quarter);
+    assert_rotation(added(quarter, sixty, zero), quarter * sixty);
+}

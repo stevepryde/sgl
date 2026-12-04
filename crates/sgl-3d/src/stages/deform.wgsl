@@ -89,6 +89,13 @@ fn skin_normals(model:mat4x4<f32>,normal:vec3<f32>)->vec3<f32> {
   normal+=weight*source_v3(delta+MORPH_DELTA_NORMAL);
   tangent+=vec4(weight*source_v3(delta+MORPH_DELTA_TANGENT),0.);
  }
+ // The morphed normal made unit, as Bevy's mesh_normal_local_to_world and
+ // skin_normals normalise it after morph_vertex, so every stored normal is
+ // unit (the shader contract's MaterialVertex); morphs that cancel it keep
+ // the rest normal rather than storing zero, which shading would normalise
+ // to NaN, and the skin then takes that.
+ let morphed=dot(normal,normal);
+ normal=select(frame.normal,normal*inverseSqrt(morphed),morphed>0.);
  if dispatch.influences!=0u {
   let model=skin_model(vertex_index);
   position=(model*vec4(position,1.)).xyz;

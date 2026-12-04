@@ -29,12 +29,15 @@ fn material_vertex_context(object:u32,previous:bool)->VertexContext {
 }
 // `rest` as the material's vertex function places it for the instance at
 // `object`, this frame or the last submitted one (`previous`): a normal the
-// function changed is made unit again; the pose's transforms
-// (object_normal, object_tangent) make the tangent perpendicular to it.
+// function changed is made unit again, and one it made zero, which has no
+// direction and which the contract does not allow, keeps the rest normal
+// rather than becoming NaN; the pose's transforms (object_normal,
+// object_tangent) make the tangent perpendicular to it.
 fn material_shaded_vertex(object:u32,rest:MaterialVertex,previous:bool)->MaterialVertex {
  var shaded=material_vertex(rest,material_vertex_context(object,previous),material_shader_params(previous));
  if any(shaded.normal!=rest.normal) {
-  shaded.normal=normalize(shaded.normal);
+  let length2=dot(shaded.normal,shaded.normal);
+  shaded.normal=select(rest.normal,shaded.normal*inverseSqrt(length2),length2>0.);
  }
  return shaded;
 }

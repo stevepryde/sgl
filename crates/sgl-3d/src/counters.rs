@@ -91,8 +91,8 @@ pub struct Counters {
     /// Models' BLASes compacted, and the vertices they hold.
     pub blas_compactions: u64,
     pub blas_compacted_vertices: u64,
-    /// Deformations the deform pass dispatched, one per deforming
-    /// instance a frame writes.
+    /// Deformations the deform pass dispatched, one per mesh of a
+    /// deforming instance a frame writes.
     pub deformations: u64,
 }
 

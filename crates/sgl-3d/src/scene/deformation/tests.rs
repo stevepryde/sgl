@@ -194,7 +194,9 @@ fn fixture() -> (Vec<CpuMesh>, [Mat4; 5]) {
 }
 
 /// `mesh`'s vertices under `joints` and `weights` by glTF 2.0's definition:
-/// each displaced by its targets at their weights, then transformed by the
+/// each displaced by its targets at their weights, its normal then unit
+/// (its rest normal where the targets cancel it, which leaves no
+/// direction), then transformed by the
 /// weighted sum of its joint matrices (normals by its inverse transpose,
 /// whose direction the deform stage's cofactor shares while the sum does
 /// not mirror, as no fixture's does);
@@ -208,7 +210,8 @@ fn cpu_blend(mesh: &CpuMesh, joints: &[Mat4], weights: &[f32]) -> Vec<((Vec3, Ve
         .enumerate()
         .map(|(v, vertex)| {
             let mut position = Vec3::from_array(vertex.position);
-            let mut normal = Vec3::from_array(vertex.normal);
+            let rest_normal = Vec3::from_array(vertex.normal);
+            let mut normal = rest_normal;
             let tangent = Vec4::from_array(vertex.tangent);
             let mut direction = tangent.truncate();
             for target in &deformation.morph_targets {
@@ -218,6 +221,7 @@ fn cpu_blend(mesh: &CpuMesh, joints: &[Mat4], weights: &[f32]) -> Vec<((Vec3, Ve
                 normal += weight * Vec3::from_array(delta.normal);
                 direction += weight * Vec3::from_array(delta.tangent);
             }
+            let normal = normal.try_normalize().unwrap_or(rest_normal);
             let Some(influence) = deformation.influences.get(v) else {
                 return ((position, normal, direction.extend(tangent.w)), 1.);
             };
@@ -726,5 +730,155 @@ fn a_joint_scaled_to_zero_on_an_axis_gives_the_flattened_surface_normal() {
                 "scale {scale}, inverse bind {inverse_bind}, vertex {v}: normal {n}, winding {winding}"
             );
         }
+    }
+}
+
+// Plausible defects: morphed normals stored as summed, so morph targets that
+// cancel a normal store zero, which every pass then normalises to NaN
+// (object_normal), and the skin keeps zero for a skinned one; or the
+// fallback taken from the summed vector rather than the rest normal. The
+// oracle is glTF 2.0's definition (`cpu_blend`) on normal deltas that sum
+// with the rest normal to exactly zero in f32: 2^30 absorbs every rest
+// component (each below half its ulp of 128), and -2^30 then leaves zero.
+// A vertex whose morphs cancel its normal has no morphed direction, so it
+// keeps its rest normal unskinned, and skinned that normal through the
+// joint (within the Vertex encoding's 0.01°).
+#[test]
+fn morphs_that_cancel_a_normal_keep_the_rest_normal() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let cancelling = |weight: u32, normal: f32| MorphTarget {
+        weight,
+        deltas: vec![
+            MorphDelta {
+                position: [0.; 3],
+                normal: [normal; 3],
+                tangent: [0.; 3],
+            };
+            4
+        ],
+    };
+    let big = 2f32.powi(30);
+    let morphs = vec![cancelling(0, big), cancelling(1, -big)];
+    let skin = vec![
+        Influence {
+            joints: [0, 0, 0, 0],
+            weights: [1., 0., 0., 0.],
+        };
+        4
+    ];
+    let meshes = vec![
+        quad(
+            0.,
+            -2.,
+            0.5,
+            MeshDeformation {
+                influences: Vec::new(),
+                morph_targets: morphs.clone(),
+            },
+        ),
+        quad(
+            1.,
+            -3.,
+            0.25,
+            MeshDeformation {
+                influences: skin,
+                morph_targets: morphs,
+            },
+        ),
+    ];
+    let mut scene = Scene::new(&device, &queue);
+    let model = scene
+        .add_asset(&device, &queue, asset(meshes.clone()))
+        .unwrap()
+        .model;
+    let instance = moving(&mut scene, &device, &queue, model);
+    let joints = [Mat4::from_rotation_translation(
+        Quat::from_rotation_x(0.6) * Quat::from_rotation_y(-0.4),
+        Vec3::new(0.2, 0., -0.5),
+    )];
+    let weights = [1., 1.];
+    scene
+        .set_instance_deformation(&queue, instance, &joints, &weights)
+        .unwrap();
+    let observed = deformed(&device, &queue, &mut scene, instance, 8);
+    for (mesh_index, mesh) in meshes.iter().enumerate() {
+        for (v, ((_, expected, _), _)) in cpu_blend(mesh, &joints, &weights).into_iter().enumerate()
+        {
+            let n = observed[mesh_index * 4 + v].1;
+            assert!(
+                (n - expected).length() <= 3e-4,
+                "mesh {mesh_index} vertex {v}: normal {n}, expected {expected}"
+            );
+        }
+    }
+}
+
+// Plausible defects: a deforming model's rigid mesh dispatched on every
+// frame its deformation changes, rewriting rest vertices its slots already
+// hold; or skipped before both position slots hold it, so a frame showing
+// the other slot draws zeros or another instance's freed words. The
+// oracles: the rigid quad's rest vertices (positions exact, normals within
+// the Vertex encoding's 0.01°) in each of four submitted frames, which
+// alternate the slots; the morphed quad at its weight's displacement; and
+// the dispatches: both meshes until a submitted frame has written each
+// slot, then the morphed mesh alone.
+#[test]
+fn a_deforming_models_rigid_mesh_is_written_once_into_each_slot() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let lift = MorphTarget {
+        weight: 0,
+        deltas: vec![
+            MorphDelta {
+                position: [0., 0.1, 0.],
+                normal: [0.; 3],
+                tangent: [0.; 3],
+            };
+            4
+        ],
+    };
+    let morphed = quad(
+        0.,
+        -2.,
+        0.5,
+        MeshDeformation {
+            influences: Vec::new(),
+            morph_targets: vec![lift],
+        },
+    );
+    let rigid = quad(2., -3., 0.25, MeshDeformation::default());
+    let mut scene = Scene::new(&device, &queue);
+    let model = scene
+        .add_asset(&device, &queue, asset(vec![morphed.clone(), rigid.clone()]))
+        .unwrap()
+        .model;
+    let instance = moving(&mut scene, &device, &queue, model);
+    for (frame, dispatches) in [2, 2, 1, 1].into_iter().enumerate() {
+        let weight = frame as f32 + 1.;
+        scene
+            .set_instance_deformation(&queue, instance, &[], &[weight])
+            .unwrap();
+        let observed = deformed(&device, &queue, &mut scene, instance, 8);
+        assert_eq!(scene.deformations.len(), dispatches, "frame {frame}");
+        for (v, vertex) in morphed.vertices.iter().enumerate() {
+            let expected = Vec3::from_array(vertex.position) + Vec3::Y * 0.1 * weight;
+            let p = observed[v].0;
+            assert!(
+                close(p.extend(0.), expected.extend(0.)),
+                "frame {frame}, morphed vertex {v}: position {p}, expected {expected}"
+            );
+        }
+        for (v, vertex) in rigid.vertices.iter().enumerate() {
+            let (p, n, _) = observed[4 + v];
+            assert!(
+                p == Vec3::from_array(vertex.position)
+                    && (n - Vec3::from_array(vertex.normal)).length() <= 3e-4,
+                "frame {frame}, rigid vertex {v}: position {p}, normal {n}"
+            );
+        }
+        scene.finish_open_frame();
     }
 }

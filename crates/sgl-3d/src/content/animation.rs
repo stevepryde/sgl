@@ -71,7 +71,8 @@ impl Pose {
     /// Moves this pose towards `other` by `weight`, clamped to `0..=1`
     /// (zero keeps this pose, one takes `other`): translation, scale and
     /// morph weights linearly, rotation by shortest-path spherical
-    /// interpolation. Several poses blend incrementally, as three.js's
+    /// interpolation, of each rotation normalised (a zero one is no
+    /// rotation). Several poses blend incrementally, as three.js's
     /// `PropertyMixer` accumulates: start from the first and blend the
     /// `i`th in by `w_i / (w_1 + … + w_i)`. Both
     /// poses are of one rig; entries one lacks are left as they are.
@@ -96,8 +97,8 @@ impl Pose {
     /// Where `additive` equals `reference`, as at every node an additive
     /// clip does not animate when both are sampled from the same rig, the
     /// pose is unchanged. The reference is usually the additive clip
-    /// sampled at its first time. All three poses are of one rig. A NaN
-    /// weight adds nothing.
+    /// sampled at its first time. All three poses are of one rig; a zero
+    /// rotation in any of them is no rotation. A NaN weight adds nothing.
     pub fn add(&mut self, additive: &Pose, reference: &Pose, weight: f32) {
         if weight.is_nan() {
             return;
@@ -108,10 +109,11 @@ impl Pose {
             .zip(additive.nodes.iter().zip(&reference.nodes))
         {
             node.translation += (additive.translation - reference.translation) * weight;
-            // Normalised, so a non-unit reference or additive rotation
-            // (a game-built pose) still gives the delta's true angle.
-            let delta = (reference.rotation.conjugate() * additive.rotation).normalize();
-            node.rotation = (node.rotation * slerp(Quat::IDENTITY, delta, weight)).normalize();
+            // Each normalised, so a non-unit rotation (a game-built pose)
+            // still gives the delta's true angle, and a zero one is no
+            // rotation rather than NaN.
+            let delta = unit(reference.rotation).conjugate() * unit(additive.rotation);
+            node.rotation = unit(unit(node.rotation) * slerp(Quat::IDENTITY, delta, weight));
             node.scale += (additive.scale - reference.scale) * weight;
         }
         for (morph, (additive, reference)) in self
@@ -296,8 +298,7 @@ impl Segment {
             },
             Self::Hold { key } => element(key, VALUE),
         };
-        // A zero quaternion (degenerate keys) has no direction: no rotation.
-        Quat::from_vec4(rotation.normalize_or(Vec4::W))
+        unit(Quat::from_vec4(rotation))
     }
 }
 
@@ -333,9 +334,12 @@ fn hermite<T: Lerp>([value, out_tangent, next_in_tangent, next]: [T; 4], t: f32,
 /// for linear rotation keys: `to` is negated when the two lie more than a
 /// half-turn apart (glTF's `s = sign(d)`), and where the angle between them
 /// vanishes the result is the normalised linear interpolation, which avoids
-/// dividing by its sine.
+/// dividing by its sine. Both are normalised first, so a key not quite unit
+/// (glTF's normalised 8-bit and 16-bit rotations, or a game's pose) turns
+/// by the true angle between the rotations, and a zero one, which has no
+/// direction, is no rotation.
 fn slerp(from: Quat, to: Quat, t: f32) -> Quat {
-    let (from, mut to) = (Vec4::from(from), Vec4::from(to));
+    let (from, mut to) = (Vec4::from(unit(from)), Vec4::from(unit(to)));
     let mut cos = from.dot(to);
     if cos < 0. {
         to = -to;
@@ -350,6 +354,12 @@ fn slerp(from: Quat, to: Quat, t: f32) -> Quat {
         (1. - t, t)
     };
     Quat::from_vec4(from * from_scale + to * to_scale).normalize()
+}
+
+/// `q` normalised; a zero quaternion (degenerate keys, or a game's pose),
+/// which has no direction, or one not finite, is no rotation.
+fn unit(q: Quat) -> Quat {
+    Quat::from_vec4(Vec4::from(q).normalize_or(Vec4::W))
 }
 
 #[cfg(test)]
