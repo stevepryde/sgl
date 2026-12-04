@@ -47,8 +47,11 @@ pub(crate) mod d3;
 pub(crate) const MAX_CAST_ITERATIONS: u32 = 20;
 
 /// A search direction shorter than this, squared, cannot be normalised: the
-/// sources' `1000 * FLT_MIN`. It guards against underflow, far below any
-/// length a game uses, so it is not a tolerance and not a parameter.
+/// sources' `1000 * FLT_MIN`. It guards against underflow, so it is not a
+/// tolerance and not a parameter. A direction is a product of up to three
+/// lengths, so [`d3`] works it from the simplex at unit size, where this
+/// is a ratio and the pair's size does not enter (#1003); [`d2`] still
+/// compares it at the size the pair comes in (#1009).
 const MIN_DIRECTION_LENGTH_SQUARED: f32 = 1000.0 * f32::MIN_POSITIVE;
 
 /// How far a squared length may be from one for a normal to count as unit:

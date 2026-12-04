@@ -25,7 +25,8 @@ use sgl_core::math::{IVec3, Quat, Vec3};
 use sgl_physics::{
     ALL_LAYERS, CellColliders, CellWorld, Collider, ColliderSet, Convex, Cut, Floor, HeightField,
     MAX_HEIGHT_SAMPLES, MoverConfig, MoverOptions, MoverSettings, MoverState, Shape, SurfaceError,
-    TriangleSet, Unanswered, World, ground_under, move_and_collide, move_and_slide, overlaps, ray,
+    TriangleSet, Unanswered, World, cast, distance, ground_under, move_and_collide, move_and_slide,
+    overlaps, ray,
 };
 use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -654,12 +655,13 @@ fn duplicate_degenerate_and_enormous_triangles_are_met_as_the_contract_says() {
 /// 0.588..=0.6, where the level face's is `(0, 1, 0)` and the slope's
 /// `(0, 0.707, 0.707)`; and its centre has fallen from `8 r` to `0.8 r`
 /// of the `12 r` asked, 0.6 of the way, to within a hundredth. The same in
-/// worlds from a millionth of a unit to a hundred thousand units across,
-/// the sizes the 3D kernel answers at (#1003); the seam reading itself is
-/// tested from `1e-30` to `1e18` beside it (`surface.rs`).
+/// worlds from a trillionth of a unit to ten billion units across
+/// ([`SIZES`]; the 3D kernel answered only from a millionth to a hundred
+/// thousand, #1003); the seam reading itself is tested from `1e-30` to
+/// `1e18` beside it (`surface.rs`).
 #[wasm_bindgen_test(unsupported = test)]
 fn a_crease_is_met_as_an_edge_in_large_and_small_meshes() {
-    for size in [1.0f32, 1e5, 1e-6, 3e3, 7e-4] {
+    for size in SIZES.into_iter().chain([3e3, 7e-4]) {
         let at = |x: f32, y: f32, z: f32| v3(x * size, y * size, z * size);
         let positions = [
             at(0.0, 0.0, 0.0),
@@ -695,6 +697,235 @@ fn a_crease_is_met_as_an_edge_in_large_and_small_meshes() {
         assert!(hit.normal.y > 0.79 && hit.normal.y < 0.83, "{why}");
         assert!((hit.t - 0.6).abs() < 0.01, "{why}");
         assert!((moved.y / size + 1.8).abs() < 0.03, "{why}");
+    }
+}
+
+/// The sizes a kernel pair is tried at, in units to a unit of the scene:
+/// every power of ten from a trillionth to ten billion, and the sizes
+/// either side of which the 3D kernel read every pair as overlapping
+/// (#1003: below about `1.5e-6` and above about `2.6e6`).
+const SIZES: [f32; 25] = [
+    1e-12, 1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1.5e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 1e1,
+    1e2, 1e3, 1e4, 1e5, 1e6, 2.6e6, 1e7, 1e8, 1e9, 1e10,
+];
+
+/// The issue's scene (#1003) at `size`: a level triangle and one falling
+/// away from it at 45 degrees, sharing an edge along x from the origin, and
+/// a ball of radius `0.25` at `(2, 2, 0.15)` to fall by `(0, -3, 0)`, all
+/// times `size`.
+struct Creased {
+    set: TriangleSet,
+    /// The ends of the shared edge.
+    edge: (Q, Q),
+    /// The two triangles' corners.
+    triangles: [[Q; 3]; 2],
+    radius: f32,
+    from: Vec3,
+    motion: Vec3,
+    /// What a position or a gap may be out by: four units in the last
+    /// place of a coordinate eight sizes from the ball, further than any
+    /// corner is.
+    rounding: f64,
+}
+
+impl Creased {
+    fn new(size: f32) -> Self {
+        let at = |x: f32, y: f32, z: f32| v3(x * size, y * size, z * size);
+        let positions = [
+            at(0.0, 0.0, 0.0),
+            at(4.0, 0.0, 0.0),
+            at(2.0, 0.0, -4.0),
+            at(2.0, -4.0, 4.0),
+        ];
+        let set = TriangleSet::new(&positions, &[0, 1, 2, 0, 1, 3], &[7]).unwrap();
+        assert_eq!((set.len(), set.degenerate()), (2, 0), "size {size}");
+        let [a, b, c, d] = positions.map(q);
+        Self {
+            set,
+            edge: (a, b),
+            triangles: [[a, b, c], [a, b, d]],
+            radius: 0.25 * size,
+            from: at(2.0, 2.0, 0.15),
+            motion: at(0.0, -3.0, 0.0),
+            rounding: 4.0 * f64::from(f32::EPSILON) * 8.0 * f64::from(size),
+        }
+    }
+
+    fn ball(&self) -> Shape<Vec3> {
+        Shape::Ball {
+            radius: self.radius,
+        }
+    }
+
+    /// The ball's centre after `fraction` of its motion.
+    fn centre(&self, fraction: f32) -> Q {
+        add(q(self.from), scale(q(self.motion), f64::from(fraction)))
+    }
+
+    /// How far the ball's surface is from the mesh with its centre at
+    /// `centre`, and the unit direction to the centre from the nearest
+    /// point of the mesh. That point is on the shared edge wherever the
+    /// ball goes here (the foot of its centre on each triangle's plane is
+    /// outside that triangle), which is checked.
+    fn gap(&self, centre: Q) -> (f64, Q) {
+        let (a, b) = self.edge;
+        let along = sub(b, a);
+        let foot = add(
+            a,
+            scale(along, dot(sub(centre, a), along) / dot(along, along)),
+        );
+        let out = sub(centre, foot);
+        let apart = length(out);
+        for [a, b, c] in self.triangles {
+            let to_triangle = audit_support::solid::to_triangle(centre, a, b, c);
+            assert!((to_triangle - apart).abs() <= self.rounding);
+        }
+        (apart - f64::from(self.radius), scale(out, 1.0 / apart))
+    }
+
+    /// Asserts that `normal` is `expected` to within `turn` and the
+    /// rounding of a direction between two points a radius apart.
+    #[track_caller]
+    fn assert_normal(&self, normal: Vec3, expected: Q, turn: f64, why: &str) {
+        let off = length(sub(q(normal), expected));
+        let allowed = turn + 4.0 * self.rounding / f64::from(self.radius);
+        assert!(off <= allowed, "{why}: the normal is {off} off");
+    }
+}
+
+/// Defect (#1003): a pair measured by its size and not its shape. The 3D
+/// kernel multiplied lengths out at the size they came in, to their sixth
+/// power, which leaves `f32` for a pair a few million units across or a
+/// millionth of a unit across, and read every such pair as overlapping:
+/// `distance` answered zero with no normal. Oracle: geometry in `f64`,
+/// which has no size, and `distance`'s contract (the gap between the
+/// surfaces to within the rounding of `f32` at the pair's size, the unit
+/// normal from the collider toward the shape). The ball of [`Creased`] is
+/// nearest each triangle on the edge they share, `sqrt(2² + 0.15²) - 0.25`
+/// sizes away along `(0, 2, 0.15)`. The same at every one of [`SIZES`].
+#[wasm_bindgen_test(unsupported = test)]
+fn a_ball_is_as_far_from_a_mesh_as_geometry_says_at_any_size() {
+    for size in SIZES {
+        let scene = Creased::new(size);
+        let (expected, normal) = scene.gap(scene.centre(0.0));
+        assert!((expected / f64::from(size) - 1.755_617).abs() < 1e-6);
+        let reach = Vec3::splat(8.0 * size);
+        let mut measured = 0;
+        scene
+            .set
+            .colliders_near(scene.from - reach, scene.from + reach, &mut |collider| {
+                let found = distance(&scene.ball(), scene.from, collider).expect("sound");
+                let why = format!("size {size}: {found:?}");
+                assert!(
+                    (f64::from(found.distance) - expected).abs() <= scene.rounding,
+                    "{why}, expected {expected}"
+                );
+                scene.assert_normal(found.normal, normal, 0.0, &why);
+                measured += 1;
+            })
+            .unwrap();
+        assert_eq!(measured, 2, "size {size}");
+    }
+}
+
+/// Defect (#1003): `cast` answered `None` for a mesh the body does reach,
+/// in worlds a few million units across or a millionth of a unit across,
+/// because the 3D kernel read the pair as overlapping at the start and a
+/// cast passes what its body starts inside. Oracle: geometry in `f64` and
+/// physics.md 19 (a cast stops the body between `slop` and `1.25 * slop`
+/// short of touching and never past it; a query's slop is a hundredth of
+/// the smaller shape's extent, here the ball's radius, so `0.0025` sizes;
+/// the normal is the kernel's, from the edge to the ball's centre). The
+/// ball of [`Creased`], falling, would touch the edge 0.6 of the way. The
+/// same at every one of [`SIZES`].
+#[wasm_bindgen_test(unsupported = test)]
+fn a_cast_stops_a_slop_short_of_a_mesh_at_any_size() {
+    for size in SIZES {
+        let scene = Creased::new(size);
+        let hit = cast(
+            &scene.ball(),
+            scene.from,
+            scene.motion,
+            &scene.set,
+            ALL_LAYERS,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("size {size}: the cast missed"));
+        let why = format!("size {size}: {hit:?}");
+        assert_eq!(hit.id, 7, "{why}");
+        let slop = 0.0025 * f64::from(size);
+        let (gap, normal) = scene.gap(scene.centre(hit.t));
+        assert!(
+            gap >= slop - scene.rounding && gap <= 1.25 * slop + scene.rounding,
+            "{why}: stopped {gap} short, slop {slop}"
+        );
+        scene.assert_normal(hit.normal, normal, 0.0, &why);
+        assert!(hit.t < 0.6 && hit.t > 0.59, "{why}");
+    }
+}
+
+/// Defect (#1003): `move_and_collide` left a body where it stood, with a
+/// contact at `t = 0` against its own motion, in worlds a few million
+/// units across or a millionth of a unit across: the 3D kernel read the
+/// pair as overlapping with no way out. Oracle: geometry in `f64` and
+/// physics.md 13 and 19. The mover's slop is a sixteenth of the skin. It
+/// reports the contact where the body would touch, which against an edge
+/// is no later than touching and no more than `1.25 * slop` before it (the
+/// kernel stops within that of the surface and the distance only falls
+/// from there); the normal is the kernel's, from the edge to the ball's
+/// centre where the kernel stopped. The skin back-off then shortens the
+/// motion to leave the skin along that normal: the body rests at least the
+/// skin from the edge, and no further than the gap at contact plus the
+/// length it stepped back, the skin over the cosine between the motion and
+/// the normal. It moves along its motion only. The ball of [`Creased`] with a skin of `0.0025` sizes, at every
+/// one of [`SIZES`].
+#[wasm_bindgen_test(unsupported = test)]
+fn a_mover_rests_its_skin_from_a_mesh_at_any_size() {
+    for size in SIZES {
+        let scene = Creased::new(size);
+        let skin = 0.0025 * size;
+        let config = MoverConfig::new(MoverSettings {
+            up: Vec3::Y,
+            skin,
+            snap_distance: 0.025 * size,
+            normal_threshold: 0.7,
+            block_epsilon: 0.000_025 * size,
+        });
+        let (moved, hit) = move_and_collide(
+            &scene.ball(),
+            scene.from,
+            scene.motion,
+            &scene.set,
+            ALL_LAYERS,
+            &config,
+        )
+        .unwrap();
+        let hit = hit.unwrap_or_else(|| panic!("size {size}: the ball fell through"));
+        let why = format!("size {size}: {hit:?}, moved {moved:?}");
+        assert_eq!(hit.id, 7, "{why}");
+        let (skin, slop) = (f64::from(skin), f64::from(skin) / 16.0);
+
+        let (at_contact, normal) = scene.gap(scene.centre(hit.t));
+        assert!(
+            at_contact >= -scene.rounding && at_contact <= 1.25 * slop + scene.rounding,
+            "{why}: {at_contact} from touching at the contact"
+        );
+        // The motion is straight down, so its cosine with a normal is the
+        // normal's height. The kernel stopped the slop over that cosine
+        // back along the motion, a radius or more from the edge, and the
+        // direction from the edge turns by no more than that length over
+        // the radius.
+        let turn = slop / normal[1] / f64::from(scene.radius);
+        scene.assert_normal(hit.normal, normal, turn, &why);
+
+        assert_eq!((moved.x, moved.z), (0.0, 0.0), "{why}");
+        assert!(moved.y < 0.0 && moved.y >= scene.motion.y * hit.t, "{why}");
+        let (resting, _) = scene.gap(add(q(scene.from), q(moved)));
+        let most = at_contact.max(0.0) + skin / normal[1] + scene.rounding;
+        assert!(
+            resting >= skin - scene.rounding && resting <= most,
+            "{why}: resting {resting} from the edge, skin {skin}, at most {most}"
+        );
     }
 }
 

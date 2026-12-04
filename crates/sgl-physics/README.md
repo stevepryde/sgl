@@ -260,7 +260,10 @@ step's edge, far enough to stand on it, from whatever direction it walks
 at the step; a step height changes nothing for a body sliding along a
 wall, a pillar or a slope too steep to stand on. A body deep inside a
 round or convex collider (a ball whose centre is inside a box) is not
-moved by `slide`; the mover's push-out frees it where its candidates can. See
+moved by `slide`; the mover's push-out frees it where its candidates can.
+In 3D the kernel answers alike at any size a game's units give a pair,
+from shapes a trillionth of a unit across to planets; in 2D keep kernel
+pairs between about a millionth of a unit and a billion. See
 [physics.md](../../specs/physics.md), requirement 19, for every rule.
 
 ## Planar bumps

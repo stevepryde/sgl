@@ -38,6 +38,18 @@ pub(crate) const MAX_POINTS: usize = 16;
 /// vertex or losing ground.
 pub(crate) const MAX_GJK_ITERATIONS: u32 = 32;
 
+/// Every bit of an `f32` but its sign: its magnitude, and magnitudes order
+/// as these bits do.
+const MAGNITUDE_BITS: u32 = 0x7fff_ffff;
+
+/// The exponent field of an `f32`: alone, the power of two at or below a
+/// normal number's magnitude.
+const EXPONENT_BITS: u32 = 0x7f80_0000;
+
+/// One step of the exponent field: the power of two with field `n` steps
+/// is `2^(n - 127)`, from `2^-126` at one step to `2^127` at 254.
+const EXPONENT_STEP: u32 = 1 << 23;
+
 /// A 3D convex shape: up to [`MAX_POINTS`] points and a radius.
 pub(crate) type Proxy = super::Proxy<Vec3, MAX_POINTS>;
 
@@ -142,21 +154,74 @@ fn find_support(points: &[Vec3], axis: Vec3) -> usize {
     max_index
 }
 
+/// The power of two that brings `points` to unit size, their largest
+/// component into `[1, 2)`: the reciprocal of that component's power of
+/// two, made from its exponent field.
+///
+/// The kernel reads a pair through the signs and ratios of products of
+/// lengths, which the pair's size does not change, but the products are up
+/// to the sixth power of that size. At the size the points arrive in they
+/// overflow `f32` for a pair a few million units across and fall under
+/// [`MIN_DIRECTION_LENGTH_SQUARED`] for one a millionth of a unit across,
+/// and either read as overlap (#1003). So every product of two lengths
+/// here is taken at unit size, where it does neither. A power of two
+/// changes no digit of any point, so each sign, ratio and length is the
+/// bits the source's arithmetic gives wherever that neither overflows nor
+/// underflows.
+fn unit_scale(points: &[Vec3]) -> f32 {
+    let largest = points.iter().fold(0, |largest: u32, p| {
+        largest
+            .max(p.x.to_bits() & MAGNITUDE_BITS)
+            .max(p.y.to_bits() & MAGNITUDE_BITS)
+            .max(p.z.to_bits() & MAGNITUDE_BITS)
+    });
+    // A field of `n` steps has its reciprocal at `254 - n`, while that is
+    // a field: the top binade, whose reciprocal is below the smallest
+    // normal number, takes the one beneath's and lands in `[2, 4)`.
+    // Numbers below the smallest normal one have no field and take the
+    // largest power, landing below 2.
+    let exponent = (largest & EXPONENT_BITS).min(253 * EXPONENT_STEP);
+    f32::from_bits(254 * EXPONENT_STEP - exponent)
+}
+
+/// `points` at unit size ([`unit_scale`]), all by the one power of two.
+fn unit_sized<const N: usize>(points: [Vec3; N]) -> [Vec3; N] {
+    let scale = unit_scale(&points);
+    points.map(|p| p * scale)
+}
+
+/// The length of `v`, squared at unit size ([`unit_scale`]).
+fn length(v: Vec3) -> f32 {
+    let scale = unit_scale(&[v]);
+    let u = v * scale;
+    dot(u, u).sqrt() / scale
+}
+
 /// The direction from the solved simplex toward the origin: from a point,
 /// straight back; from a segment, perpendicular to it in the plane it
 /// makes with the origin; from a triangle, its normal on the origin's side.
+///
+/// It is worked from the simplex at unit size ([`unit_scale`]), so its
+/// length does not depend on the pair's size: it is zero only when the
+/// origin is on the point or on the segment's line, or the triangle has no
+/// area, and otherwise lies between about `1e-15`, for a simplex as thin as
+/// `f32` can hold, and about a thousand. How far a point lies along it
+/// ([`find_support`]) is a length times that.
 fn search_direction(s: &Simplex) -> Vec3 {
     let v = &s.v;
     match s.count {
-        1 => -v[0].w,
+        1 => {
+            let [a] = unit_sized([v[0].w]);
+            -a
+        }
         2 => {
-            let a = v[0].w;
-            let ab = v[1].w - a;
+            let [a, b] = unit_sized([v[0].w, v[1].w]);
+            let ab = b - a;
             cross(cross(ab, -a), ab)
         }
         _ => {
-            let a = v[0].w;
-            let n = cross(v[1].w - a, v[2].w - a);
+            let [a, b, c] = unit_sized([v[0].w, v[1].w, v[2].w]);
+            let n = cross(b - a, c - a);
             if dot(n, a) < 0.0 { n } else { -n }
         }
     }
@@ -203,7 +268,9 @@ fn gjk(a: &Proxy, b: &Proxy, use_radii: bool, max_iterations: u32) -> ClosestPoi
     // backup, taken before each new vertex is added.
     let mut accepted: Option<Simplex> = None;
 
-    let mut distance_squared = f32::MAX;
+    // The closest point of the last simplex solved, which the next must
+    // come nearer than.
+    let mut closest: Option<Vec3> = None;
     let mut normal = Vec3::ZERO;
 
     let mut iterations = 0;
@@ -221,20 +288,24 @@ fn gjk(a: &Proxy, b: &Proxy, use_radii: bool, max_iterations: u32) -> ClosestPoi
             return overlapped(point_a, point_b, iterations);
         }
 
-        // The distance must shrink.
-        let old_distance_squared = distance_squared;
+        // The distance must shrink: the two closest points are compared
+        // at their own unit size.
         let closest_point = simplex.closest_point();
-        distance_squared = dot(closest_point, closest_point);
-        if distance_squared >= old_distance_squared {
-            // No progress: answer from the last simplex.
-            cap_reached = false;
-            break;
+        if let Some(last) = closest {
+            let [now, before] = unit_sized([closest_point, last]);
+            if dot(now, now) >= dot(before, before) {
+                // No progress: answer from the last simplex.
+                cap_reached = false;
+                break;
+            }
         }
+        closest = Some(closest_point);
 
         let direction = search_direction(&simplex);
         if dot(direction, direction) < MIN_DIRECTION_LENGTH_SQUARED {
-            // The origin is probably on a segment or a triangle, so the
-            // cores overlap.
+            // The origin is on the simplex's point, segment or triangle,
+            // as nearly as `f32` can tell at its size, so the cores
+            // overlap.
             let (point_a, point_b) = simplex.witness_points();
             return overlapped(point_a, point_b, iterations);
         }
@@ -263,8 +334,8 @@ fn gjk(a: &Proxy, b: &Proxy, use_radii: bool, max_iterations: u32) -> ClosestPoi
 
     // However the search ended, the working simplex may hold a vertex that
     // was never solved (at the cap it always does), so the answer comes
-    // from the last one accepted. With none, the first distance was not a
-    // number below `f32::MAX`: the source treats that as overlap.
+    // from the last one accepted. With none, no simplex was solved: a cap
+    // of zero.
     let Some(simplex) = accepted else {
         return overlapped(Vec3::ZERO, Vec3::ZERO, iterations);
     };
@@ -276,8 +347,7 @@ fn gjk(a: &Proxy, b: &Proxy, use_radii: bool, max_iterations: u32) -> ClosestPoi
     }
 
     let (mut point_a, mut point_b) = simplex.witness_points();
-    let between = point_b - point_a;
-    let mut distance = dot(between, between).sqrt();
+    let mut distance = length(point_b - point_a);
 
     if use_radii {
         distance = max_float(0.0, distance - a.radius() - b.radius());

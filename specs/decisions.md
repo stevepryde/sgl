@@ -4150,3 +4150,54 @@ Use the [current specs](README.md) for implementation and the
   receivers this decision repairs.
   Rationale: a depth's sign is no fact about whether a surface is there,
   and each of upstream's lines is kept wherever its assumption holds.
+- **D-135** Decision, 2026-12-05 (#1003): the 3D convex kernel takes
+  every product of two lengths at unit size, so a pair is measured at its
+  own size whatever that is, instead of the contract stating a range of
+  sizes (physics.md 19).
+  Before. `convex/d3` multiplied lengths out at the size they arrived in,
+  as Box3D does in metres: a segment's search direction is the product of
+  three lengths and was squared and compared with `1000 * FLT_MIN`. The
+  sixth power of a pair's size overflows `f32` from about `2.6e6` and falls
+  under that threshold below about `1.5e-6`, and either read as overlap:
+  `distance` answered 0 with no normal, `cast` missed a collider the body
+  reached, and `move_and_collide` held the body still. The triangle's and
+  tetrahedron's weights, fourth and third powers of the size, leave `f32`
+  a few powers of ten further out.
+  Now. The points a product is formed from are first multiplied by the
+  power of two that brings their largest component into `[1, 2)`
+  (`unit_scale`): the simplex in the three solvers and the search
+  direction, the two closest points the progress test compares, and the
+  gap whose length is the distance. The power is made from the exponent
+  field of the largest component's bits; physics.md 4 now names that
+  among what the crate computes with. Scaling by a power of two is exact,
+  so every sign, ratio and length is what the unscaled arithmetic gave
+  wherever that neither overflowed nor underflowed, and a pair scaled by
+  a power of two answers the same to the bit.
+  Frozen values: none changed. The six digests of
+  `tests/sgl-physics/tests/parity.rs` stand on native and `wasm32`.
+  Measured on an Apple M5, release, the best of seven passes over 512
+  seeded pairs of a ball or capsule against a hull of 12 points, a capsule
+  or a box, three runs each alternated: a `distance` 83 ns before, 99
+  after; a `cast` 478 ns before, 605 after. The cost is three scalings a
+  GJK iteration.
+  Not taken: dividing by the largest component, as `space::normalise` and
+  `Edge::between` do and #1003 suggested. It rounds every point, so every
+  kernel answer changes in its last bits: tried, it changed two of the six
+  frozen digests and the kernel's own bit-equality test. Nor one scale for
+  the whole query, taken from both shapes, which would cost less and was
+  not tried: a grain beside the corner of a shape a million times its size
+  makes a simplex a millionth of that scale across, and its search
+  direction, a millionth cubed, would fall under the threshold again. A
+  solved simplex's own size is at most the larger of its extent and its
+  distance from the origin, so scaled by itself its direction is short
+  only when the origin is on it; the kernel's tests hold that pair. Nor stating a range of sizes in the
+  contract, which #1003 raised: a space game measuring in metres passes
+  `2.6e6` at a few thousand kilometres, and the answer there was a body
+  held still or a cast that missed, not an error.
+  Accepted limits: coordinates so small that their differences are below
+  the smallest normal `f32` (about `1e-38`) lose digits before the kernel
+  reads them. The 2D kernel multiplies lengths at the pair's size still
+  and misreads pairs outside about `1e-6` to `1e9` (#1009).
+  Rationale: `distance`'s contract is the rounding of `f32` at the pair's
+  size, and an exact scaling keeps it at every size without moving one
+  answer a game already has.

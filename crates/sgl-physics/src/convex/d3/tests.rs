@@ -1263,3 +1263,561 @@ fn results_are_bit_identical_when_both_shapes_move_together() {
         }
     }
 }
+
+/// Geometry in `f64`, for pairs at sizes `f32` cannot multiply out: the
+/// nearest points of a segment and of a triangle to a point, and of two
+/// segments and two triangles to each other, each from its definition.
+mod exact {
+    use sgl_core::math::Vec3;
+
+    pub(super) type P = [f64; 3];
+
+    pub(super) fn of(v: Vec3) -> P {
+        [f64::from(v.x), f64::from(v.y), f64::from(v.z)]
+    }
+
+    pub(super) fn sub(a: P, b: P) -> P {
+        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    }
+
+    /// `a + d * t`.
+    pub(super) fn along(a: P, d: P, t: f64) -> P {
+        [a[0] + d[0] * t, a[1] + d[1] * t, a[2] + d[2] * t]
+    }
+
+    pub(super) fn dot(a: P, b: P) -> f64 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+
+    pub(super) fn cross(a: P, b: P) -> P {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    }
+
+    pub(super) fn length(a: P) -> f64 {
+        dot(a, a).sqrt()
+    }
+
+    pub(super) fn apart((a, b): (P, P)) -> f64 {
+        length(sub(b, a))
+    }
+
+    /// The pair of `pairs` nearest each other.
+    fn nearest(pairs: impl IntoIterator<Item = (P, P)>) -> (P, P) {
+        pairs
+            .into_iter()
+            .min_by(|x, y| apart(*x).total_cmp(&apart(*y)))
+            .expect("a pair")
+    }
+
+    /// The point of the segment `a b` nearest `p`: `p` projected on its
+    /// line and held between its ends.
+    pub(super) fn on_segment(p: P, a: P, b: P) -> P {
+        let ab = sub(b, a);
+        let t = (dot(sub(p, a), ab) / dot(ab, ab)).clamp(0.0, 1.0);
+        along(a, ab, t)
+    }
+
+    fn edges([a, b, c]: [P; 3]) -> [(P, P); 3] {
+        [(a, b), (b, c), (c, a)]
+    }
+
+    /// The point of a triangle nearest `p`: the foot of `p` on its plane
+    /// when that is inside the triangle, and otherwise the nearest point
+    /// of its three edges.
+    pub(super) fn on_triangle(p: P, triangle: [P; 3]) -> P {
+        let [a, b, c] = triangle;
+        let n = cross(sub(b, a), sub(c, a));
+        let foot = along(p, n, -dot(sub(p, a), n) / dot(n, n));
+        let inside = edges(triangle)
+            .iter()
+            .all(|&(u, w)| dot(cross(sub(w, u), sub(foot, u)), n) >= 0.0);
+        if inside {
+            return foot;
+        }
+        nearest(edges(triangle).map(|(u, w)| (p, on_segment(p, u, w)))).1
+    }
+
+    /// The nearest points of two segments: an end of one and the other
+    /// segment, or where the common perpendicular of their lines meets
+    /// both.
+    pub(super) fn between_segments((p1, q1): (P, P), (p2, q2): (P, P)) -> (P, P) {
+        let (d1, d2, r) = (sub(q1, p1), sub(q2, p2), sub(p1, p2));
+        let (a, e, b, c, f) = (
+            dot(d1, d1),
+            dot(d2, d2),
+            dot(d1, d2),
+            dot(d1, r),
+            dot(d2, r),
+        );
+        let mut pairs = vec![
+            (p1, on_segment(p1, p2, q2)),
+            (q1, on_segment(q1, p2, q2)),
+            (on_segment(p2, p1, q1), p2),
+            (on_segment(q2, p1, q1), q2),
+        ];
+        // `|p1 + s d1 - p2 - t d2|` is least where both its derivatives
+        // are zero.
+        let denominator = a * e - b * b;
+        if denominator > 0.0 {
+            let s = (b * f - c * e) / denominator;
+            let t = (a * f - b * c) / denominator;
+            if (0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&t) {
+                pairs.push((along(p1, d1, s), along(p2, d2, t)));
+            }
+        }
+        nearest(pairs)
+    }
+
+    /// The nearest points of two triangles that do not cross, the first
+    /// on `a`: a corner of one and the other triangle, or an edge of each
+    /// (the closest pair of two polyhedra lies on a corner and a face or on
+    /// two edges).
+    pub(super) fn between_triangles(a: [P; 3], b: [P; 3]) -> (P, P) {
+        let mut pairs = Vec::new();
+        for corner in a {
+            pairs.push((corner, on_triangle(corner, b)));
+        }
+        for corner in b {
+            pairs.push((on_triangle(corner, a), corner));
+        }
+        for edge_a in edges(a) {
+            for edge_b in edges(b) {
+                pairs.push(between_segments(edge_a, edge_b));
+            }
+        }
+        nearest(pairs)
+    }
+}
+
+/// The sizes a pair is tried at, in units to a unit of the test's
+/// geometry: from far below to far above what a game uses, with the sizes
+/// either side of where the products of an unscaled pair's lengths left
+/// `f32` (#1003: below about `1.5e-6` and above about `2.6e6`).
+const SIZES: [f32; 15] = [
+    1e-30, 1e-20, 1e-12, 1e-9, 1e-7, 1.5e-6, 1e-3, 1.0, 1e3, 1e5, 2.6e6, 1e8, 1e10, 1e20, 1e30,
+];
+
+/// The rounding a distance may carry: four units in the last place of the
+/// pair's largest coordinate, the error the crate's least slop is sized
+/// against (`ROUNDING_SLOP` in `sweep/kernel.rs`).
+fn rounding(points: &[Vec3]) -> f64 {
+    let largest = points
+        .iter()
+        .fold(0.0f32, |largest, p| largest.max(p.abs().max_element()));
+    4.0 * f64::from(f32::EPSILON) * f64::from(largest)
+}
+
+/// `proxy` with its points and its radius times `size`.
+fn sized(proxy: &Proxy, size: f32) -> Proxy {
+    let points: Vec<Vec3> = proxy.points().iter().map(|p| *p * size).collect();
+    Proxy::new(&points, proxy.radius() * size)
+}
+
+/// A triangle with area, its corners within `reach` of `centre`.
+fn random_triangle(sequence: &mut Sequence, centre: Vec3, reach: f32) -> [Vec3; 3] {
+    loop {
+        let corners = [0; 3].map(|_| centre + random_point(sequence, reach));
+        let normal = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+        if length(normal) > 0.2 * reach * reach {
+            return corners;
+        }
+    }
+}
+
+/// The power of two that brings points to unit size is exact at both ends
+/// of `f32`. Oracle: its definition. It is a power of two, a number with
+/// no fraction bits; the largest component, whichever its sign and
+/// whatever the signs of the smaller ones, lands in `[1, 2)`, or in
+/// `[2, 4)` from the top binade (`2^127` and up), whose own power has no
+/// normal reciprocal; dividing by the power gives the points back to the
+/// bit; the largest finite number and the smallest normal one neither
+/// overflow nor vanish; numbers below the smallest normal one, which have
+/// no power of their own, stay finite and nonzero below 2; and zero stays
+/// zero.
+#[wasm_bindgen_test(unsupported = test)]
+fn points_are_brought_to_unit_size_by_an_exact_power_of_two() {
+    let top_binade = 2.0f32.powi(127);
+    for largest in [
+        f32::MAX,
+        3.0e38,
+        top_binade,
+        1.7e38,
+        2.6e6,
+        2.0,
+        1.999_999_9,
+        1.75,
+        1.0,
+        0.75,
+        1.5e-6,
+        1e-30,
+        f32::MIN_POSITIVE,
+    ] {
+        for sign in [1.0, -1.0] {
+            let points = [
+                v(0.25 * largest, -0.001 * largest, 0.0) * sign,
+                v(-0.5 * largest, 0.125 * largest, largest) * sign,
+            ];
+            let why = format!("{largest} times {sign}");
+            let scale = unit_scale(&points);
+            assert_eq!(scale.to_bits() & 0x007f_ffff, 0, "{why}: {scale}");
+            let sized = unit_sized(points);
+            let top = sized
+                .iter()
+                .fold(0.0f32, |top, p| top.max(p.abs().max_element()));
+            let expected = if largest >= top_binade {
+                2.0..4.0
+            } else {
+                1.0..2.0
+            };
+            assert!(expected.contains(&top), "{why}: {top}");
+            for (point, unit) in points.iter().zip(sized) {
+                for axis in 0..3 {
+                    assert_eq!(
+                        (unit[axis] / scale).to_bits(),
+                        point[axis].to_bits(),
+                        "{why}"
+                    );
+                }
+            }
+        }
+    }
+
+    let tiny = f32::from_bits(5);
+    let [a, b] = unit_sized([v(tiny, 0.0, 0.0), v(0.0, -1e-40, 0.0)]);
+    assert!(a.x > 0.0 && a.x < 2.0 && b.y < 0.0 && b.y > -2.0, "{a} {b}");
+    assert_eq!((a.y, a.z, b.x, b.z), (0.0, 0.0, 0.0, 0.0));
+    assert_eq!(unit_sized([Vec3::ZERO]), [Vec3::ZERO]);
+}
+
+/// A pair's answer does not depend on its size (#1003). Both shapes, the
+/// motion and the slop times one power of two give the same state and the
+/// same search, the same bits for the normal and for a cast's fraction,
+/// and the distance and the points times that power.
+///
+/// Oracle: similarity. A power of two changes no digit of any coordinate,
+/// so the scaled pair is the same pair in other units, and the kernel reads
+/// a pair only through sums, which scale with it exactly, and products of
+/// lengths, taken at unit size: equality is the correct answer, not a
+/// tolerance. The powers run from `2^-90` (about `1e-27`) to `2^90`,
+/// either side of the sizes at which the products of an unscaled pair's
+/// lengths left `f32` (`2^-19` and `2^21`). 64 fixed pairs of balls,
+/// capsules and turned boxes: half within a few units of each other, many
+/// of them overlapping, and half a few thousand units apart, shapes small
+/// beside the gap between them.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_pair_is_measured_and_cast_alike_at_every_power_of_two_size() {
+    let mut sequence = Sequence::new(0x5eed_1003);
+    let slop = 0.0625;
+    let (mut apart, mut overlapping, mut hits, mut misses) = (0, 0, 0, 0);
+    for pair in 0..64 {
+        let a = random_solid(&mut sequence, 1.5).proxy();
+        let near = random_solid(&mut sequence, 1.5).proxy();
+        let b = if pair % 2 == 0 {
+            near
+        } else {
+            let far = v(4096.0, -2048.0, 1024.0);
+            let points: Vec<Vec3> = near.points().iter().map(|p| *p + far).collect();
+            Proxy::new(&points, near.radius())
+        };
+        // Aimed at the fixed shape, from short of it to past it.
+        let translation = (a.points()[0] - b.points()[0]) * sequence.range(0.5, 1.5);
+
+        let home = [false, true].map(|use_radii| distance(&a, &b, use_radii));
+        let home_cast = shape_cast(&a, &b, translation, 1.0, false, slop);
+        match home[0].state {
+            DistanceState::Separated => apart += 1,
+            DistanceState::Overlapped => overlapping += 1,
+            DistanceState::IterationCap => panic!("pair {pair} reached the cap"),
+        }
+        match home_cast.state {
+            CastState::Hit => hits += 1,
+            CastState::Miss => misses += 1,
+            CastState::InitialOverlap => {}
+            CastState::Failed => panic!("pair {pair}: the cast failed"),
+        }
+
+        for power in [-90, -40, -22, -20, -19, 19, 21, 22, 40, 90] {
+            let size = 2.0f32.powi(power);
+            let why = format!("pair {pair} at 2^{power}");
+            let (sized_a, sized_b) = (sized(&a, size), sized(&b, size));
+            for (use_radii, home) in [false, true].into_iter().zip(home) {
+                let found = distance(&sized_a, &sized_b, use_radii);
+                assert_eq!(found.state, home.state, "{why}");
+                assert_eq!(found.iterations, home.iterations, "{why}");
+                assert_eq!(
+                    found.distance.to_bits(),
+                    (home.distance * size).to_bits(),
+                    "{why}"
+                );
+                assert_eq!(found.normal, home.normal, "{why}");
+                assert_eq!(found.point_a, home.point_a * size, "{why}");
+                assert_eq!(found.point_b, home.point_b * size, "{why}");
+            }
+            let cast = shape_cast(
+                &sized_a,
+                &sized_b,
+                translation * size,
+                1.0,
+                false,
+                slop * size,
+            );
+            assert_eq!(cast.state, home_cast.state, "{why}");
+            assert_eq!(cast.iterations, home_cast.iterations, "{why}");
+            assert_eq!(
+                cast.fraction.to_bits(),
+                home_cast.fraction.to_bits(),
+                "{why}"
+            );
+            assert_eq!(cast.normal, home_cast.normal, "{why}");
+            assert_eq!(cast.point, home_cast.point * size, "{why}");
+        }
+    }
+    assert!(
+        apart >= 40 && overlapping >= 4 && hits >= 24 && misses >= 8,
+        "{apart} apart, {overlapping} overlapping, {hits} hits, {misses} misses"
+    );
+}
+
+/// The issue's pair (#1003) at every size: a ball of radius 0.25 at
+/// `(2, 2, 0.15)` over the triangle `(0, 0, 0)`, `(4, 0, 0)`, `(2, 0, -4)`,
+/// all times the size, is measured, cast and found overlapping as geometry
+/// says. Oracle, worked by hand in units of the size: the triangle lies in
+/// the plane `y = 0` on the side `z <= 0`, so the nearest point to a centre
+/// at `z = 0.15` is on its edge along x, `sqrt(2² + 0.15²)` away along
+/// `(0, 2, 0.15)`. Falling by `(0, -3, 0)` its centre is 0.25 from the edge
+/// when `(2 - 3 t)² + 0.15² = 0.25²`, at `t = 0.6`, where the normal is
+/// `(0, 0.2, 0.15) / 0.25` and the gap closes at `3 * 0.8` a unit of `t`.
+/// A point on the edge, `(2, 0, 0)`, or inside the tetrahedron the triangle
+/// makes with `(2, 3, -1)`, at `(2, 1, -1)`, is in the core.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_ball_over_a_triangles_edge_is_measured_and_cast_alike_at_every_size() {
+    let slop = 0.0025;
+    for size in SIZES {
+        let at = |x: f32, y: f32, z: f32| v(x * size, y * size, z * size);
+        let corners = [at(0.0, 0.0, 0.0), at(4.0, 0.0, 0.0), at(2.0, 0.0, -4.0)];
+        let triangle = Proxy::new(&corners, 0.0);
+        let radius = 0.25 * size;
+        let over = ball(at(2.0, 2.0, 0.15), radius);
+
+        let found = distance(&triangle, &over, false);
+        assert_eq!(found.state, DistanceState::Separated, "size {size}");
+        let expected = 4.0225f32.sqrt();
+        assert_near(found.distance / size, expected, 4.0 * 4.0 * f32::EPSILON);
+        assert_vec_near(found.normal, v(0.0, 2.0 / expected, 0.15 / expected), EPS);
+        assert_vec_near(found.point_a * (1.0 / size), v(2.0, 0.0, 0.0), EPS);
+        let surfaces = distance(&triangle, &over, true);
+        assert_near(
+            surfaces.distance / size,
+            expected - 0.25,
+            4.0 * 4.0 * f32::EPSILON,
+        );
+
+        let met = shape_cast(
+            &triangle,
+            &over,
+            at(0.0, -3.0, 0.0),
+            1.0,
+            false,
+            slop * size,
+        );
+        assert_eq!(met.state, CastState::Hit, "size {size}");
+        assert_contact_fraction(met.fraction, 0.6, 2.4, 0.25, slop);
+        // The cast stops within 1.25 slops of touching, where the normal
+        // has turned from the one at touching by no more than that over
+        // the radius.
+        assert_vec_near(met.normal, v(0.0, 0.8, 0.6), 1.25 * slop / 0.25);
+        assert_vec_near(met.point * (1.0 / size), v(2.0, 0.0, 0.0), EPS);
+
+        for (shape, inside) in [
+            (triangle, at(2.0, 0.0, 0.0)),
+            (
+                Proxy::new(
+                    &[corners[0], corners[1], corners[2], at(2.0, 3.0, -1.0)],
+                    0.0,
+                ),
+                at(2.0, 1.0, -1.0),
+            ),
+        ] {
+            let found = distance(&shape, &ball(inside, radius), true);
+            assert_eq!(found.state, DistanceState::Overlapped, "size {size}");
+            assert_eq!(found.distance.to_bits(), 0.0f32.to_bits());
+            assert_eq!(found.normal, Vec3::ZERO);
+        }
+    }
+}
+
+/// A grain beside the corner of a shape a million times its size is
+/// measured from that corner, at every size. Oracle, worked by hand in
+/// units of the size: the box `[-2, 0]³` has a corner at the origin, and
+/// the grain, the segment from `(3, 1, 1)` to `(1, 3, 1)` millionths, lies
+/// in the octant beyond it, where the corner is the box's nearest point to
+/// every point. The origin's foot on the segment is its middle,
+/// `(2, 2, 1)` millionths, `sqrt(4 + 4 + 1) = 3` millionths away along
+/// `(2, 2, 1) / 3`. The corner is the frame's origin, so the simplex the
+/// search ends on is the grain's own two points, and the answer carries
+/// the rounding of the grain's size and not the box's ([`rounding`] of the
+/// grain alone). A product taken at the size of the whole pair is a
+/// millionth of that size, cubed, here.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_grain_beside_the_corner_of_a_huge_box_is_measured_at_every_size() {
+    for size in SIZES {
+        let why = format!("size {size}");
+        let cube = boxed(v(-size, -size, -size), Vec3::splat(size));
+        let millionths = |x: f32, y: f32, z: f32| v(x, y, z) * (1e-6 * size);
+        let grain = [millionths(3.0, 1.0, 1.0), millionths(1.0, 3.0, 1.0)];
+        let found = distance(&cube, &capsule(grain[0], grain[1], 0.0), false);
+        assert_eq!(found.state, DistanceState::Separated, "{why}");
+        let rounding = rounding(&grain);
+        let expected = 3e-6 * f64::from(size);
+        assert!(
+            (f64::from(found.distance) - expected).abs() <= rounding,
+            "{why}: {} for {expected}",
+            found.distance
+        );
+        assert_vec_near(found.normal, v(2.0, 2.0, 1.0) * (1.0 / 3.0), EPS);
+        let foot = exact::of(millionths(2.0, 2.0, 1.0));
+        assert!(
+            exact::apart((exact::of(found.point_b), foot)) <= rounding,
+            "{why}"
+        );
+        assert!(exact::length(exact::of(found.point_a)) <= rounding, "{why}");
+    }
+}
+
+/// Two triangles are as far apart as geometry says at every size: a few
+/// units across and a few apart, one a thousandth of a unit across, or
+/// both, six units apart. Oracle: the triangles' own definitions in `f64`
+/// ([`exact`]), read from the corners the kernel is given, to within the
+/// rounding of `f32` at the pair's size ([`rounding`]); the points lie on
+/// their triangles, the distance apart, and the unit normal runs from the
+/// first to the second. 36 fixed pairs at each of 15 sizes.
+#[wasm_bindgen_test(unsupported = test)]
+fn triangles_are_as_far_apart_as_geometry_says_at_every_size() {
+    let mut sequence = Sequence::new(0x5eed_1004);
+    for pair in 0..36 {
+        let (reach_a, reach_b) = [(2.0, 2.0), (2.0, 0.001), (0.001, 0.001)][pair % 3];
+        let unit_a = random_triangle(&mut sequence, Vec3::ZERO, reach_a);
+        let centre = random_direction(&mut sequence) * 6.0;
+        let unit_b = random_triangle(&mut sequence, centre, reach_b);
+        for size in SIZES {
+            let why = format!("pair {pair} at size {size}");
+            let (a, b) = (unit_a.map(|p| p * size), unit_b.map(|p| p * size));
+            let (exact_a, exact_b) = (a.map(exact::of), b.map(exact::of));
+            let (on_a, on_b) = exact::between_triangles(exact_a, exact_b);
+            let expected = exact::apart((on_a, on_b));
+            let rounding = rounding(&[a, b].concat());
+
+            let found = distance(&Proxy::new(&a, 0.0), &Proxy::new(&b, 0.0), false);
+            assert_eq!(found.state, DistanceState::Separated, "{why}");
+            assert!(
+                (f64::from(found.distance) - expected).abs() <= rounding,
+                "{why}: {} for {expected}",
+                found.distance
+            );
+            let (point_a, point_b) = (exact::of(found.point_a), exact::of(found.point_b));
+            for (point, triangle) in [(point_a, exact_a), (point_b, exact_b)] {
+                let off = exact::apart((point, exact::on_triangle(point, triangle)));
+                assert!(off <= rounding, "{why}: a point {off} off its triangle");
+            }
+            assert!(
+                (exact::apart((point_a, point_b)) - expected).abs() <= 2.0 * rounding,
+                "{why}"
+            );
+            // The direction of a gap is known as well as its ends are.
+            let across = exact::sub(on_b, on_a);
+            let turn = exact::sub(
+                exact::of(found.normal),
+                exact::along([0.0; 3], across, 1.0 / expected),
+            );
+            assert!(
+                exact::length(turn) <= 4.0 * rounding / expected,
+                "{why}: the normal is {} off",
+                exact::length(turn)
+            );
+        }
+    }
+}
+
+/// A ball cast at a triangle stops at the target distance at every size,
+/// and a cast that misses never comes that close. Oracle: the ball's
+/// centre is as far from the triangle as the triangle's definition says in
+/// `f64` ([`exact`]), along the motion; the target is the cast's contract,
+/// `max(slop, radii - slop)` between the cores, reached within a quarter
+/// of the slop; the normal runs from the triangle's nearest point to the
+/// centre. The slop is a hundredth of a unit. 24 fixed casts at each of 15
+/// sizes.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_ball_cast_at_a_triangle_stops_at_the_target_at_every_size() {
+    let mut sequence = Sequence::new(0x5eed_1005);
+    let (mut hits, mut misses) = (0, 0);
+    for cast in 0..24 {
+        let unit_triangle = random_triangle(&mut sequence, Vec3::ZERO, 2.0);
+        let unit_start = random_direction(&mut sequence) * 6.0;
+        let unit_radius = sequence.range(0.2, 1.0);
+        // Aimed at the triangle or just beside it, from short of it to
+        // past it.
+        let aim = (unit_triangle[0] + unit_triangle[1] + unit_triangle[2]) * (1.0 / 3.0)
+            + random_point(&mut sequence, 1.5);
+        let unit_motion = (aim - unit_start) * sequence.range(0.7, 1.5);
+        for size in SIZES {
+            let why = format!("cast {cast} at size {size}");
+            let triangle = unit_triangle.map(|p| p * size);
+            let (start, motion) = (unit_start * size, unit_motion * size);
+            let (radius, slop) = (unit_radius * size, SLOP * size);
+            let rounding = rounding(&[&triangle[..], &[start, start + motion]].concat());
+            let target = f64::from((radius - slop).max(slop));
+            let exact_triangle = triangle.map(exact::of);
+            let centre_at =
+                |fraction: f64| exact::along(exact::of(start), exact::of(motion), fraction);
+            let apart_at = |fraction: f64| {
+                let centre = centre_at(fraction);
+                exact::apart((exact::on_triangle(centre, exact_triangle), centre))
+            };
+
+            let found = shape_cast(
+                &Proxy::new(&triangle, 0.0),
+                &ball(start, radius),
+                motion,
+                1.0,
+                false,
+                slop,
+            );
+            match found.state {
+                CastState::Hit => {
+                    hits += 1;
+                    let fraction = f64::from(found.fraction);
+                    let at_hit = apart_at(fraction);
+                    assert!(
+                        at_hit >= target - rounding
+                            && at_hit <= target + 0.25 * f64::from(slop) + rounding,
+                        "{why}: {at_hit} apart at the hit, target {target}"
+                    );
+                    for step in 0u8..8 {
+                        let before = apart_at(fraction * f64::from(step) / 8.0);
+                        assert!(before >= target - rounding, "{why}: {before} before");
+                    }
+                    let centre = centre_at(fraction);
+                    let outward = exact::sub(centre, exact::on_triangle(centre, exact_triangle));
+                    let turn = exact::sub(
+                        exact::of(found.normal),
+                        exact::along([0.0; 3], outward, 1.0 / at_hit),
+                    );
+                    assert!(exact::length(turn) <= 4.0 * rounding / at_hit, "{why}");
+                }
+                CastState::Miss => {
+                    misses += 1;
+                    for step in 0u8..=128 {
+                        let along = apart_at(f64::from(step) / 128.0);
+                        assert!(along >= target - rounding, "{why}: {along} on a miss");
+                    }
+                }
+                state => panic!("{why}: {state:?}"),
+            }
+        }
+    }
+    assert!(hits >= 150 && misses >= 90, "{hits} hits, {misses} misses");
+}

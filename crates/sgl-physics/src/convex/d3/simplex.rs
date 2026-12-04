@@ -15,10 +15,15 @@
 //! not. It then keeps only that feature's vertices and gives each its
 //! weight in the closest point. Weights come unnormalised with their
 //! divisor last, so only the feature chosen pays for a division.
+//!
+//! Each solver reads its simplex at unit size (`unit_sized`, a departure
+//! from the source: `PROVENANCE.md`, 36). The weights are products of up
+//! to four lengths, and only their signs and ratios are used, which the
+//! simplex's size does not change.
 
 use sgl_core::math::Vec3;
 
-use super::{cross, dot};
+use super::{cross, dot, unit_sized};
 
 /// One vertex of the simplex (`b3SimplexVertex`).
 #[derive(Clone, Copy)]
@@ -229,8 +234,7 @@ impl Simplex {
 
     /// Solves a segment (`b3SolveSimplex2`).
     fn solve2(&mut self) -> bool {
-        let a = self.v[0].w;
-        let b = self.v[1].w;
+        let [a, b] = unit_sized([self.v[0].w, self.v[1].w]);
         let ab = b - a;
 
         let divisor = dot(ab, ab);
@@ -267,11 +271,12 @@ impl Simplex {
     /// Solves a triangle (`b3SolveSimplex3`).
     fn solve3(&mut self) -> bool {
         let [v1, v2, v3, _] = self.v;
+        let [a, b, c] = unit_sized([v1.w, v2.w, v3.w]);
 
         // Vertex regions
-        let w_ab = barycentric_edge(v1.w, v2.w);
-        let w_bc = barycentric_edge(v2.w, v3.w);
-        let w_ca = barycentric_edge(v3.w, v1.w);
+        let w_ab = barycentric_edge(a, b);
+        let w_bc = barycentric_edge(b, c);
+        let w_ca = barycentric_edge(c, a);
 
         // VR( A )
         if w_ab[1] <= 0.0 && w_ca[0] <= 0.0 {
@@ -289,7 +294,7 @@ impl Simplex {
         }
 
         // Edge regions
-        let w_abc = barycentric_triangle(v1.w, v2.w, v3.w);
+        let w_abc = barycentric_triangle(a, b, c);
 
         // VR( AB )
         if w_abc[2] <= 0.0 && w_ab[0] > 0.0 && w_ab[1] > 0.0 {
@@ -322,14 +327,15 @@ impl Simplex {
     /// Solves a tetrahedron (`b3SolveSimplex4`).
     fn solve4(&mut self) -> bool {
         let [a, b, c, d] = self.v;
+        let [pa, pb, pc, pd] = unit_sized([a.w, b.w, c.w, d.w]);
 
         // Vertex regions
-        let w_ab = barycentric_edge(a.w, b.w);
-        let w_ac = barycentric_edge(a.w, c.w);
-        let w_ad = barycentric_edge(a.w, d.w);
-        let w_bc = barycentric_edge(b.w, c.w);
-        let w_cd = barycentric_edge(c.w, d.w);
-        let w_db = barycentric_edge(d.w, b.w);
+        let w_ab = barycentric_edge(pa, pb);
+        let w_ac = barycentric_edge(pa, pc);
+        let w_ad = barycentric_edge(pa, pd);
+        let w_bc = barycentric_edge(pb, pc);
+        let w_cd = barycentric_edge(pc, pd);
+        let w_db = barycentric_edge(pd, pb);
 
         // VR( A )
         if w_ab[1] <= 0.0 && w_ac[1] <= 0.0 && w_ad[1] <= 0.0 {
@@ -352,10 +358,10 @@ impl Simplex {
         }
 
         // Edge regions
-        let w_acb = barycentric_triangle(a.w, c.w, b.w);
-        let w_abd = barycentric_triangle(a.w, b.w, d.w);
-        let w_adc = barycentric_triangle(a.w, d.w, c.w);
-        let w_bcd = barycentric_triangle(b.w, c.w, d.w);
+        let w_acb = barycentric_triangle(pa, pc, pb);
+        let w_abd = barycentric_triangle(pa, pb, pd);
+        let w_adc = barycentric_triangle(pa, pd, pc);
+        let w_bcd = barycentric_triangle(pb, pc, pd);
 
         // VR( AB )
         if w_abd[2] <= 0.0 && w_acb[1] <= 0.0 && w_ab[0] > 0.0 && w_ab[1] > 0.0 {
@@ -388,7 +394,7 @@ impl Simplex {
         }
 
         // Face regions
-        let w_abcd = barycentric_tetrahedron(a.w, b.w, c.w, d.w);
+        let w_abcd = barycentric_tetrahedron(pa, pb, pc, pd);
 
         // VR( ACB )
         if w_abcd[3] < 0.0 && w_acb[0] > 0.0 && w_acb[1] > 0.0 && w_acb[2] > 0.0 {

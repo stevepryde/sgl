@@ -41,6 +41,8 @@ surfaces (#922) is planned in #914 and is not available until it lands.
 4. **The same on every target.** The crate uses only IEEE-754 add, subtract,
    multiply, divide, square root, comparison, minimum, maximum and floor, in
    a fixed order, with no fused multiply-add and no platform maths function.
+   A value's magnitude and the power of two at or below it are read from
+   its bits, which no target rounds.
    Iterative routines run a fixed number of steps or stop on a comparison of
    such values. Equal inputs give bit-equal results on native and `wasm32`.
 5. **Ready for the network.** State types serialise with the `serde` feature
@@ -530,6 +532,17 @@ surfaces (#922) is planned in #914 and is not available until it lands.
       capsule two, a box its corners, a cut box the corners and plane
       crossings of its solid part, a convex shape its points), in the
       body's frame.
+    - **Any size (3D).** The 3D kernel takes every product of two lengths
+      at unit size: the points it multiplies, times the power of two that
+      brings their largest component to about 1, which changes no digit of
+      them. A pair is therefore measured, cast and moved to within the
+      rounding of `f32` at its own size, whatever that size is (a planet
+      measured in metres, or shapes a trillionth of a unit across), and a
+      pair scaled by a power of two gives the same answer to the bit, where
+      lengths multiplied out at the pair's size read every pair beyond a
+      few million units, or under a millionth of one, as overlapping
+      (D-135). The 2D kernel does not do this yet and misreads pairs
+      outside about a millionth to a billion units (#1009).
     - **The slop.** The kernel cannot tell radius-less shapes that touch
       from shapes that overlap a little, so a kernel pair makes contact
       when the shapes come within a small length, the slop, of each other:
@@ -1002,6 +1015,18 @@ surfaces (#922) is planned in #914 and is not available until it lands.
   flat-ground speed, climbs a step, stops at a guarded ledge and is pushed
   out of a crate; beams and swept balls stop at the first thing on their
   layers; a projectile stepped to each hit never passes a wall.
+- The 3D kernel answers alike at any size (`src/convex/d3/tests.rs`):
+  seeded pairs of balls, capsules and turned boxes, near, overlapping and
+  far apart, give the same distance, cast and search to the bit at powers
+  of two from `2^-90` to `2^90`; triangles are as far apart, and a ball
+  cast at one stops at its target, as their definitions worked in `f64`
+  say, to within four units in the last place of the largest coordinate,
+  at sizes from `1e-30` to `1e30`; a grain beside the corner of a box a
+  million times its size is measured to the rounding of its own size. A
+  ball over a mesh's crease is
+  measured, cast and moved as the geometry in `f64` and the slop and skin
+  of 19 say, at every power of ten from `1e-12` to `1e10`
+  (`tests/sgl-physics/tests/audit_surfaces.rs`).
 - The kernel agrees with a second engine, parry, over thousands of seeded
   pairs in each dimension, and rays against balls, capsules, boxes,
   polygons and triangles meet them where parry's ray casts do, to

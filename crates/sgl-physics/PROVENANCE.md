@@ -71,8 +71,9 @@ These are the places the port differs, each with its reason.
    as `slop` and derive the same two numbers from it: the target distance
    `max(slop, radii - slop)` and its tolerance `slop / 4`. Two constants
    stay: `1000 * FLT_MIN`, below which a direction cannot be normalised,
-   and `100 * FLT_EPSILON`, the test that a normal is unit. Neither is a
-   length a game could meet.
+   and `100 * FLT_EPSILON`, the test that a normal is unit. The second is
+   a ratio. The first is compared with a product of up to three lengths,
+   squared, which a game does meet: departure 36.
 2. **No simplex cache.** The sources warm start each distance query from
    the simplex of the last one, kept by the caller between calls, and
    inside a cast or a time of impact between steps. The crate keeps no
@@ -120,7 +121,8 @@ These are the places the port differs, each with its reason.
    zero when they overlap.
 10. **Scalar `f32` only.** No SIMD path, no `mul_add`, no platform maths
     function: only add, subtract, multiply, divide, square root and
-    comparison, in the sources' order. Neither source uses SIMD in this
+    comparison, in the sources' order, and a power of two read from a
+    value's bits (departure 36). Neither source uses SIMD in this
     code. The kernel calls no trigonometric function; rotations arrive as a
     cosine and sine (2D) or a matrix or unit quaternion (3D).
 11. **Loops are counted.** The time of impact's three `for (;;)` loops,
@@ -328,6 +330,34 @@ crate's ray is its whole motion. Box3D's clamp and log of a fraction past
     a quadratic solved from the sum that does not cancel, between the
     planes through the two centres).
 
+### Sizes
+
+36. **The 3D kernel multiplies lengths at unit size.** `b3ShapeDistance`
+    multiplies lengths out at the size they arrive in: a segment's search
+    direction is the product of three and is then squared, a triangle's
+    weights are the product of four, a tetrahedron's of three. Box3D works
+    in metres at the scale of people and rooms, where that is safe. This
+    crate works in each game's units, and the sixth power of a pair's size
+    overflows `f32` from about `2.6e6` and falls under `1000 * FLT_MIN`
+    below about `1.5e-6`: either way the source reads the pair as
+    overlapping (#1003). Here every product of two lengths is taken from
+    points brought to unit size first, their largest component into
+    `[1, 2)`, by one power of two for the points multiplied together
+    (`unit_scale` in `convex/d3.rs`): the simplex in the three solvers and
+    in the search direction, the two closest points the progress test
+    compares, and the gap whose length is the distance. The power is made
+    from the largest component's exponent field, read from its bits, so
+    scaling changes no digit and every sign, ratio and length is the one
+    the source's arithmetic gives wherever that neither overflows nor
+    underflows; the test that a direction is too short to normalise
+    becomes a ratio. Each product takes the size of the points in it, not
+    one size for the query: a solved simplex's own size is at most the
+    larger of its extent and its distance from the origin, so its search
+    direction is never short because a vertex the solver dropped was far
+    away. The weights, the witness points and the support search are sums
+    and single products of lengths and are as in the source. The 2D kernel
+    is as in Box2D, lengths multiplied at the pair's size (#1009).
+
 ## Algorithm notes
 
 **Proxies.** A shape is the hull of a few points grown by a radius: a ball
@@ -432,7 +462,11 @@ Recorded so a later port update looks at them again.
   or vertex region first.
 - Box3D's `b3ShapeDistance` returns a zeroed output, both points at the
   frame's origin, when its final normal is not unit, which the first
-  distance overflowing brings about. The port keeps that, as `Overlapped`.
+  distance overflowing brings about. The port keeps the zeroed output, as
+  `Overlapped`, for a normal that is not unit; its first distance no
+  longer overflows (departure 36).
+- Both sources multiply lengths out at the pair's size, to the sixth
+  power in the search direction (departure 36; 2D still does, #1009).
 - Box3D's cache metric can be negative for a tetrahedron (its own todo);
   not ported.
 - `b2ComputeTimeOfImpact` notes that a sweep whose centre is at the origin
