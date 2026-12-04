@@ -29,6 +29,9 @@ const CHECKS = [
   "asynchronous render pipeline",
   "asynchronous compute pipeline",
   "asynchronous pipeline error",
+  "uncaptured internal error",
+  "uncaptured error handler release",
+  "device lost callback",
 ];
 
 function servePage() {

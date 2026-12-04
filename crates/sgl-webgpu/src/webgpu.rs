@@ -219,8 +219,19 @@ fn error_from_js(js_error: js_sys::Object) -> wgpu::Error {
         }
     } else if js_error.has_type::<webgpu_sys::GpuOutOfMemoryError>() {
         wgpu::Error::OutOfMemory { source }
+    } else if let Some(js_error) = js_error.dyn_ref::<webgpu_sys::GpuInternalError>() {
+        // SGL: upstream panics on the browser's internal errors, which an
+        // `ErrorFilter::Internal` scope asks for (PROVENANCE.md).
+        wgpu::Error::Internal {
+            source,
+            description: js_error.message(),
+        }
     } else {
-        panic!("Unexpected error");
+        // SGL: an error of a kind this backend does not know is still reported.
+        wgpu::Error::Internal {
+            source,
+            description: format!("{js_error:?}"),
+        }
     }
 }
 
@@ -1396,6 +1407,7 @@ fn future_request_device(
 
             (
                 WebDevice {
+                    handlers: Rc::new(DeviceHandlers::new(device.clone())),
                     inner: device,
                     error_scope_count: Rc::new(Cell::new(0)),
                     create_async: Cell::new(false),
@@ -1616,6 +1628,55 @@ pub struct WebDevice {
     /// SGL: whether the next pipeline creation starts the browser's
     /// asynchronous call (`creating_async`).
     create_async: Cell<bool>,
+    /// SGL: the error and device-lost handlers given to the browser.
+    handlers: Rc<DeviceHandlers>,
+}
+
+/// SGL: the closures a device gives the browser, held where upstream leaks
+/// them (PROVENANCE.md). `on_uncaptured_error` replaces the previous handler,
+/// and the last `WebDevice` to drop detaches it. `set_device_lost_callback`
+/// replaces the callback in one slot, which a single closure on `lost` takes
+/// when the device is lost, so only the latest callback runs, once.
+struct DeviceHandlers {
+    device: webgpu_sys::GpuDevice,
+    uncaptured_error: RefCell<Option<Closure<dyn FnMut(webgpu_sys::GpuUncapturedErrorEvent)>>>,
+    device_lost: Rc<RefCell<Option<dispatch::BoxDeviceLostCallback>>>,
+    /// Whether the closure that takes `device_lost` is on `device.lost`.
+    device_lost_attached: Cell<bool>,
+}
+
+impl DeviceHandlers {
+    fn new(device: webgpu_sys::GpuDevice) -> Self {
+        Self {
+            device,
+            uncaptured_error: RefCell::new(None),
+            device_lost: Rc::new(RefCell::new(None)),
+            device_lost_attached: Cell::new(false),
+        }
+    }
+}
+
+impl fmt::Debug for DeviceHandlers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceHandlers")
+            .field(
+                "uncaptured_error",
+                &self.uncaptured_error.borrow().is_some(),
+            )
+            .field("device_lost", &self.device_lost.borrow().is_some())
+            .finish()
+    }
+}
+
+impl Drop for DeviceHandlers {
+    fn drop(&mut self) {
+        // Detach before the closure drops, so the browser never calls a freed
+        // closure. The device-lost callback stays: the device may still be
+        // lost, for instance after `destroy`, and that closure frees itself.
+        if self.uncaptured_error.get_mut().is_some() {
+            self.device.set_onuncapturederror(None);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2865,20 +2926,38 @@ impl dispatch::DeviceInterface for WebDevice {
     }
 
     fn set_device_lost_callback(&self, device_lost_callback: dispatch::BoxDeviceLostCallback) {
+        // SGL: upstream chains a closure onto `lost` per call and leaks it, so
+        // every callback ever set runs. Here a call replaces the one slot, as
+        // wgpu-core's `device_set_device_lost_closure` does (PROVENANCE.md).
+        *self.handlers.device_lost.borrow_mut() = Some(device_lost_callback);
+        if self.handlers.device_lost_attached.replace(true) {
+            return;
+        }
+        // As in `register_then_closures`, the closure holds itself until it
+        // runs, then drops itself.
+        let slot = Rc::clone(&self.handlers.device_lost);
+        let keep_alive: Rc<RefCell<Option<Closure<dyn FnMut(webgpu_sys::GpuDeviceLostInfo)>>>> =
+            Rc::new(RefCell::new(None));
+        let keep_alive_clone = Rc::clone(&keep_alive);
         let closure = Closure::once(move |info: webgpu_sys::GpuDeviceLostInfo| {
-            device_lost_callback(
-                match info.reason() {
-                    webgpu_sys::GpuDeviceLostReason::Destroyed => wgpu::DeviceLostReason::Destroyed,
-                    webgpu_sys::GpuDeviceLostReason::Unknown => wgpu::DeviceLostReason::Unknown,
-                    _ => wgpu::DeviceLostReason::Unknown,
-                },
-                info.message(),
-            );
+            let device_lost_callback = slot.borrow_mut().take();
+            if let Some(device_lost_callback) = device_lost_callback {
+                device_lost_callback(
+                    match info.reason() {
+                        webgpu_sys::GpuDeviceLostReason::Destroyed => {
+                            wgpu::DeviceLostReason::Destroyed
+                        }
+                        webgpu_sys::GpuDeviceLostReason::Unknown => wgpu::DeviceLostReason::Unknown,
+                        _ => wgpu::DeviceLostReason::Unknown,
+                    },
+                    info.message(),
+                );
+            }
+            // Drop ourselves, which frees the captured memory.
+            drop(keep_alive_clone.borrow_mut().take());
         });
         let _ = self.inner.lost().then(&closure);
-        // Release memory management of this closure from Rust to the JS GC.
-        // TODO: This will leak if weak references is not supported.
-        closure.forget();
+        *keep_alive.borrow_mut() = Some(closure);
     }
 
     fn on_uncaptured_error(&self, handler: Arc<dyn wgpu::UncapturedErrorHandler>) {
@@ -2888,9 +2967,11 @@ impl dispatch::DeviceInterface for WebDevice {
         }) as Box<dyn FnMut(_)>);
         self.inner
             .set_onuncapturederror(Some(f.as_ref().unchecked_ref()));
-        // Release memory management of this closure from Rust to the JS GC.
-        // TODO: This will leak if weak references is not supported.
-        f.forget();
+        // SGL: upstream leaks every handler with `forget`. The device's
+        // handlers hold the one the browser calls; the previous one drops
+        // here, and the last `WebDevice` to drop detaches it (PROVENANCE.md).
+        let previous = self.handlers.uncaptured_error.replace(Some(f));
+        drop(previous);
     }
 
     fn push_error_scope(&self, filter: wgpu::ErrorFilter) -> u32 {
@@ -3215,6 +3296,9 @@ impl dispatch::BufferInterface for WebBuffer {
 
     fn destroy(&self) {
         self.inner.destroy();
+        // SGL: destroying a buffer detaches its mapping, as `unmap` does
+        // (PROVENANCE.md).
+        self.mapping.borrow_mut().mapped_buffer = None;
     }
 }
 impl Drop for WebBuffer {
@@ -4630,7 +4714,9 @@ impl WebBufferMappedRange {
 }
 impl dispatch::BufferMappedRangeInterface for WebBufferMappedRange {
     fn len(&self) -> usize {
-        self.get_temporary_mapping().len()
+        // SGL: upstream copies the whole mapping into wasm memory to count it
+        // (PROVENANCE.md).
+        self.actual_mapping.byte_length() as usize
     }
 
     #[inline]
@@ -4718,4 +4804,30 @@ fn hashmap_to_jsvalue(map: &[(&str, f64)]) -> JsValue {
     }
 
     JsValue::from(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    /// A mapped range reports the length of its own view, a window into a
+    /// larger `ArrayBuffer` as `getMappedRange`'s is, without copying the
+    /// mapping into wasm memory; reading it then copies the view's bytes.
+    #[wasm_bindgen_test]
+    fn mapped_range_len_counts_the_view_without_copying() {
+        let buffer = js_sys::ArrayBuffer::new(1 << 20);
+        let view = js_sys::Uint8Array::new_with_byte_offset_and_length(&buffer, 256, 1000);
+        view.fill(7, 0, 1000);
+        let range = WebBufferMappedRange {
+            actual_mapping: view,
+            temporary_mapping: OnceCell::new(),
+            temporary_mapping_modified: false,
+        };
+        assert_eq!(dispatch::BufferMappedRangeInterface::len(&range), 1000);
+        assert!(range.temporary_mapping.get().is_none());
+        #[allow(unsafe_code, reason = "wgpu's interface declares it unsafe")]
+        let bytes = unsafe { dispatch::BufferMappedRangeInterface::read_slice(&range) };
+        assert_eq!(bytes, &[7; 1000][..]);
+    }
 }

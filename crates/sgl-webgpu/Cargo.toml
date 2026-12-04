@@ -67,6 +67,9 @@ web-sys = { workspace = true, features = [
 wgpu = { workspace = true, features = ["std", "custom", "web", "webgpu", "wgsl"] }
 wgpu-types.workspace = true
 
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true
+
 # `unsafe` is denied crate-wide and allowed only on the items wgpu's backend
 # interface makes unsafe, each with its reason. Cargo cannot inherit
 # `[workspace.lints]` while overriding one lint, so the clippy table mirrors

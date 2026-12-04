@@ -81,11 +81,13 @@ upstream defects fixed and the browser features mapped last.
   (`wgpu/src/dispatch.rs:648`), so a custom backend compiles only if the
   feature's state is fixed. The crate enables it, implements the method as
   upstream does, and so compiles wgpu's own backend into the build, unused.
-- **Bindings.** The vendored bindings are byte for byte wgpu's but for two
+- **Bindings.** The vendored bindings are byte for byte wgpu's but for three
   things. Each string enum carries `#[wasm_bindgen(js_name = "Sgl…")]`:
   wasm-bindgen's CLI up to 0.2.129 rejects two string enums of one name in a
   build, and wgpu's own copy is linked beside this one. `ext_bindings.rs`
-  imports them as `super::webgpu_sys`.
+  imports them as `super::webgpu_sys`. `webgpu_sys/mod.rs` declares
+  `gen_GpuInternalError`, the one file of the 129 wgpu vendors but never
+  declares, for the internal errors below.
 - **Safe copy-back.** A written mapping's drop copies back with js-sys's safe
   `Uint8Array::copy_from` where upstream calls `set(&Uint8Array::view(..), 0)`
   in an `unsafe` block; it is the same copy. `unsafe` stays only on the trait
@@ -123,6 +125,29 @@ upstream defects fixed and the browser features mapped last.
   `copy_external_image_to_texture` encoded into sRGB. The port sets
   `GPUCopyExternalImageDestInfo.colorSpace` (`"srgb"` or `"display-p3"`)
   by reflection, since the vendored bindings have no setter for it.
+- **Internal errors (upstream defect).** `error_from_js` knows only
+  `GPUValidationError` and `GPUOutOfMemoryError` and panics on anything
+  else, so a `GPUInternalError`, which `ErrorFilter::Internal` asks for,
+  aborted the page. The port reports it as `Error::Internal` with the
+  browser's message, and an error of any other kind as `Error::Internal`
+  with its debug string.
+- **Device handlers (upstream defect).** `on_uncaptured_error` and
+  `set_device_lost_callback` leak their closures with `forget`, and each
+  `set_device_lost_callback` chains another closure onto `GPUDevice.lost`,
+  so every callback ever set ran when the device was lost. The port keeps
+  both on the device (`DeviceHandlers`): a new uncaptured-error handler
+  replaces the last, and the last `WebDevice` to drop detaches it from
+  `onuncapturederror`; a device-lost callback replaces the last in one slot,
+  which a single closure on `lost` takes, as wgpu-core's
+  `device_set_device_lost_closure` replaces its closure. That closure holds
+  itself until it runs, as `register_then_closures` does, so the callback
+  still runs when a device that has dropped is lost or destroyed.
+- **Destroyed mappings (upstream defect).** `BufferInterface::destroy` keeps
+  the buffer's mapped `ArrayBuffer`, which the browser has detached. The
+  port drops it, as `unmap` does.
+- **Mapped range length (upstream defect).** `BufferMappedRangeInterface::len`
+  copies the whole mapping into wasm memory to count it. The port reads the
+  view's `byteLength`.
 - **Texture format tiers (SGL addition, [D-82](../../specs/decisions.md)).**
   Upstream maps neither of the browser's `texture-formats-tier1` and
   `texture-formats-tier2`, so a device could not use the storage formats and
@@ -158,7 +183,8 @@ A wgpu upgrade ports upstream's changes to the backend in the same change
 1. Diff `wgpu/src/backend/webgpu.rs` and `wgpu/src/backend/webgpu/` between
    the old and new tags in gfx-rs/wgpu, and apply the changes here, keeping
    the departures above. A re-vendored `webgpu_sys/` replaces this one whole,
-   and the string enums get their `js_name` again.
+   the string enums get their `js_name` again, and `mod.rs` declares
+   `gen_GpuInternalError` again if upstream still does not.
 2. Build for `wasm32-unknown-unknown`: the compiler names every trait method
    of `wgpu/src/dispatch.rs` that changed. Implement each as upstream's new
    version does.

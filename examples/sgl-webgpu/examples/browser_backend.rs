@@ -15,7 +15,8 @@
 use std::fmt::Write as _;
 use std::num::NonZeroU64;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -159,7 +160,28 @@ pub async fn run() -> String {
         "asynchronous pipeline error",
         async_pipeline_error(&gpu).await,
     );
+    device_handlers(&mut report, &gpu).await;
     report
+}
+
+/// The checks of a device's uncaptured-error and device-lost handlers, each
+/// on a device of its own.
+async fn device_handlers(report: &mut String, gpu: &Gpu) {
+    record(
+        report,
+        "uncaptured internal error",
+        uncaptured_internal_error(gpu).await,
+    );
+    record(
+        report,
+        "uncaptured error handler release",
+        uncaptured_error_release(gpu).await,
+    );
+    record(
+        report,
+        "device lost callback",
+        device_lost_callback(gpu).await,
+    );
 }
 
 fn record(report: &mut String, name: &str, result: Result<String, String>) {
@@ -1589,4 +1611,134 @@ async fn async_pipeline_error(gpu: &Gpu) -> Result<String, String> {
         "validation error: {}",
         description.lines().next().unwrap_or_default()
     ))
+}
+
+/// A device of its own, for a check that changes its handlers or destroys
+/// it, from an adapter of its own: the browser's adapter makes one device.
+async fn own_device(gpu: &Gpu) -> Result<(wgpu::Device, JsValue), String> {
+    let adapter = gpu
+        .instance
+        .request_adapter(&wgpu::RequestAdapterOptions::default())
+        .await
+        .map_err(|error| format!("no WebGPU adapter: {error}"))?;
+    let (device, _queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor::default())
+        .await
+        .map_err(|error| format!("no device: {error}"))?;
+    let handle = sgl_webgpu::device_as_webgpu(&device).ok_or("no GPUDevice behind the device")?;
+    Ok((device, handle))
+}
+
+/// `new globalThis[class](...args)`.
+fn construct(class: &str, args: &[JsValue]) -> Result<JsValue, String> {
+    let constructor: js_sys::Function = js_sys::Reflect::get(&js_sys::global(), &class.into())
+        .map_err(|error| format!("{class}: {error:?}"))?
+        .dyn_into()
+        .map_err(|_| format!("{class} is not a constructor"))?;
+    js_sys::Reflect::construct(&constructor, &args.iter().collect::<js_sys::Array>())
+        .map_err(|error| format!("new {class}: {error:?}"))
+}
+
+/// Delivers `error` to `device` as the browser delivers an error nothing
+/// captured: a `GPUUncapturedErrorEvent` dispatched on the `GPUDevice`, which
+/// runs its `onuncapturederror`.
+fn dispatch_uncaptured(device: &JsValue, error: JsValue) -> Result<(), String> {
+    let init = object(&[("error", error)])?;
+    let event = construct("GPUUncapturedErrorEvent", &["uncapturederror".into(), init])?;
+    call(device, "dispatchEvent", &[event]).map(|_| ())
+}
+
+/// An uncaptured `GPUInternalError` reaches the handler as
+/// `wgpu::Error::Internal` with the browser's message. No call makes the GPU
+/// fail internally on demand, so the browser's own event carries one.
+async fn uncaptured_internal_error(gpu: &Gpu) -> Result<String, String> {
+    const MESSAGE: &str = "internal error for the check";
+    let (device, handle) = own_device(gpu).await?;
+    let caught = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&caught);
+    device.on_uncaptured_error(Arc::new(move |error| {
+        let internal =
+            matches!(&error, wgpu::Error::Internal { description, .. } if description == MESSAGE);
+        sink.lock().unwrap().push((internal, format!("{error:?}")));
+    }));
+    dispatch_uncaptured(&handle, construct("GPUInternalError", &[MESSAGE.into()])?)?;
+    let caught = caught.lock().unwrap().clone();
+    match caught.as_slice() {
+        [(true, error)] => Ok(error.clone()),
+        _ => Err(format!("the handler received {caught:?}")),
+    }
+}
+
+/// A second `on_uncaptured_error` replaces the first, and dropping the
+/// device detaches the handler from the `GPUDevice`, which outlives it.
+async fn uncaptured_error_release(gpu: &Gpu) -> Result<String, String> {
+    let (device, handle) = own_device(gpu).await?;
+    let first = Arc::new(AtomicU32::new(0));
+    let second = Arc::new(AtomicU32::new(0));
+    for count in [&first, &second] {
+        let count = Arc::clone(count);
+        device.on_uncaptured_error(Arc::new(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+        }));
+    }
+    let error = || {
+        construct(
+            "GPUValidationError",
+            &["validation error for the check".into()],
+        )
+    };
+    dispatch_uncaptured(&handle, error()?)?;
+    let counts = (
+        first.load(Ordering::Relaxed),
+        second.load(Ordering::Relaxed),
+    );
+    ensure!(
+        counts == (0, 1),
+        "first and second handlers ran {counts:?} times"
+    );
+    drop(device);
+    let attached = js_sys::Reflect::get(&handle, &"onuncapturederror".into())
+        .map_err(|error| format!("onuncapturederror: {error:?}"))?;
+    ensure!(
+        attached.is_null(),
+        "onuncapturederror is {attached:?} after the device dropped"
+    );
+    dispatch_uncaptured(&handle, error()?)?;
+    let after = second.load(Ordering::Relaxed);
+    ensure!(after == 1, "the handler ran again after the device dropped");
+    Ok("the second handler ran once; none is attached after drop".into())
+}
+
+/// Only the last callback set runs when the device is lost, once, and with
+/// the reason `Destroyed` when it is destroyed, even after the device itself
+/// has dropped. The browser runs `lost`'s reactions in the order they were
+/// added, so an earlier callback still chained would have run first.
+async fn device_lost_callback(gpu: &Gpu) -> Result<String, String> {
+    let (device, handle) = own_device(gpu).await?;
+    let earlier = Arc::new(AtomicU32::new(0));
+    for _ in 0..2 {
+        let earlier = Arc::clone(&earlier);
+        device.set_device_lost_callback(move |_, _| {
+            earlier.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+    let (sender, receiver) = futures_channel::oneshot::channel();
+    let sender = Mutex::new(Some(sender));
+    device.set_device_lost_callback(move |reason, message| {
+        if let Some(sender) = sender.lock().unwrap().take() {
+            let _ = sender.send((reason, message));
+        }
+    });
+    drop(device);
+    call(&handle, "destroy", &[])?;
+    let (reason, message) = receiver
+        .await
+        .map_err(|_| "the last callback never ran".to_string())?;
+    ensure!(
+        reason == wgpu::DeviceLostReason::Destroyed,
+        "lost with {reason:?}: {message}"
+    );
+    let ran = earlier.load(Ordering::Relaxed);
+    ensure!(ran == 0, "earlier callbacks ran {ran} times");
+    Ok(format!("{reason:?}: {message:?}"))
 }

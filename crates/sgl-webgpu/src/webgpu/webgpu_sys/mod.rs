@@ -154,6 +154,9 @@ mod gen_GpuTexelCopyBufferLayout;
 pub use gen_GpuTexelCopyBufferLayout::*;
 mod gen_GpuIndexFormat;
 pub use gen_GpuIndexFormat::*;
+// SGL: wgpu vendors this file without declaring it (PROVENANCE.md).
+mod gen_GpuInternalError;
+pub use gen_GpuInternalError::*;
 mod gen_GpuLoadOp;
 pub use gen_GpuLoadOp::*;
 mod gen_gpu_map_mode;
