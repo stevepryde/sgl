@@ -438,9 +438,10 @@ fn ui_layout(requested: (u32, u32), target: (u32, u32), ui_scale: f32) -> (glam:
 }
 
 impl Renderer {
-    /// Build the offscreen targets (`logical_width × logical_height`), the
-    /// sprite/light passes, the composite, and the blit pipeline targeting
-    /// `ctx`'s swapchain format, lit in the default gamma space
+    /// Build the offscreen targets (`logical_width × logical_height`, under
+    /// the same size policy as [`set_target_size`](Self::set_target_size)),
+    /// the sprite/light passes, the composite, and the blit pipeline
+    /// targeting `ctx`'s swapchain format, lit in the default gamma space
     /// ([`LightingSpace::Gamma`], Godot parity). `clear_color_srgb` is the
     /// scene clear color in sRGB (e.g. PR-1's `[0.3, 0.3, 0.3]`).
     pub fn new(
@@ -512,6 +513,12 @@ impl Renderer {
         lighting_space: LightingSpace,
     ) -> Self {
         let device = &gpu.device;
+        // The same target-size policy as `set_target_size`: a zero or
+        // oversized logical size would otherwise fail texture validation.
+        let requested_size = (logical_width.max(1), logical_height.max(1));
+        let max_texture_dim = device.limits().max_texture_dimension_2d;
+        let (logical_width, logical_height) =
+            clamp_target_size(logical_width, logical_height, max_texture_dim);
 
         let targets = scene_targets(device, logical_width, logical_height, lighting_space);
         let SceneTargets {
@@ -638,8 +645,8 @@ impl Renderer {
         Self {
             logical_width,
             logical_height,
-            requested_size: (logical_width, logical_height),
-            max_texture_dim: device.limits().max_texture_dimension_2d,
+            requested_size,
+            max_texture_dim,
             ui_scale: 1.0,
             lighting_space,
             clear_color: wgpu::Color {
@@ -739,9 +746,12 @@ impl Renderer {
     /// (D-26). At scale `s` the screen channel lays out over a
     /// `requested size / s` point space ([`ui_size`](Self::ui_size)); `1.0`
     /// (the default, and the game scenes' value) reproduces the pre-scale
-    /// behavior bit-for-bit.
+    /// behavior bit-for-bit. Scales below `0.25` raise to it; a non-finite
+    /// scale is ignored, keeping the current one.
     pub fn set_ui_scale(&mut self, scale: f32) {
-        self.ui_scale = scale.max(0.25);
+        if scale.is_finite() {
+            self.ui_scale = scale.max(0.25);
+        }
     }
 
     /// Sample sprite pages with linear filtering instead of the default
@@ -1537,6 +1547,59 @@ mod gpu_tests {
             renderer.resource_stats().sprite_pages,
             grown.sprite_pages + 1
         );
+    }
+
+    /// #995: the initial size passes the same policy as `set_target_size`.
+    /// A zero size and one past the device's texture limit build, render and
+    /// read back without a validation error, at a clamped target, while the
+    /// UI still lays out over the size asked for. Unclamped, both fail
+    /// texture creation.
+    #[test]
+    fn initial_target_size_is_clamped_like_a_resize() {
+        let Some(gpu) = gpu() else { return };
+        let max = gpu.device.limits().max_texture_dimension_2d;
+        for requested in [(0, 0), (max + 64, 8)] {
+            let target = clamp_target_size(requested.0, requested.1, max);
+            assert!(target.0 <= max && target.1 >= 1, "{target:?}");
+            let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut renderer = Renderer::headless(
+                &gpu,
+                requested.0,
+                requested.1,
+                [0.0; 3],
+                LightingSpace::Gamma,
+            );
+            renderer.render_scene(
+                &gpu,
+                &mut DrawList::new(),
+                &Camera::new(target.0, target.1),
+                &LightFrame::default(),
+            );
+            let pixels = renderer.read_scene(&gpu).unwrap();
+            assert!(pollster::block_on(validation.pop()).is_none());
+            assert_eq!(renderer.target_size(), target, "{requested:?}");
+            assert_eq!(pixels.len(), (target.0 * target.1 * 4) as usize);
+            let want = Vec2::new(requested.0.max(1) as f32, requested.1.max(1) as f32);
+            assert!(
+                (renderer.ui_size() - want).abs().max_element() < 1e-3 * want.max_element(),
+                "{requested:?}: UI laid out over {:?}",
+                renderer.ui_size()
+            );
+        }
+    }
+
+    /// Non-finite UI and text raster scales are ignored: the layout and the
+    /// glyph raster keep the previous scale's values.
+    #[test]
+    fn non_finite_scales_keep_the_current_scale() {
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = Renderer::headless(&gpu, 64, 32, [0.0; 3], LightingSpace::Gamma);
+        renderer.set_ui_scale(2.0);
+        for scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            renderer.set_ui_scale(scale);
+            assert_eq!(renderer.ui_size(), Vec2::new(32.0, 16.0), "{scale}");
+            assert_eq!(renderer.ui_pixel_scale(), 2.0, "{scale}");
+        }
     }
 
     /// `read_scene_async` drives the device itself natively, so a single

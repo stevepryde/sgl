@@ -2,13 +2,23 @@
 //
 // A static unit quad (0,0)..(1,1) is expanded per-instance into a world-space
 // textured quad by a 2x3 affine. The fragment stage samples the bound page
-// (nearest or linear, `SpritePass::set_filter`), applies the modulate color,
-// and **premultiplies alpha in-shader** (rgb *= a) so the pipeline's
-// (src = One, dst = OneMinusSrcAlpha) blend is correct for straight-alpha
-// PNGs.
+// (nearest or linear, `SpritePass::set_filter`) and applies the modulate
+// color (straight alpha) to it, for the pipeline's (src = One,
+// dst = OneMinusSrcAlpha) premultiplied blend.
 //
-// Three fragment entry points share the vertex stage:
-// - fs_main: single-target (the screen/UI channel — bypasses lighting).
+// Pages hold **premultiplied** texels (`SpritePass` premultiplies the
+// game's straight-alpha pixels on upload), so linear filtering averages
+// coverage-weighted colors and a transparent texel never darkens its
+// neighbour's edge. Under `LightingSpace::Linear` pages are
+// `Rgba8UnormSrgb`: the hardware decodes each texel to linear before
+// filtering, and the stored bytes are the linear premultiplied color
+// re-encoded, so a sample is linear premultiplied.
+//
+// Two fragment entry points share the vertex stage:
+// - fs_main: single-target (the screen/UI channel — bypasses lighting). It
+//   works in gamma (D-11): a linear page's texel is re-encoded first
+//   (`PAGE_LINEAR`), and onto an sRGB target its result is decoded for the
+//   store to encode again (`TARGET_SRGB`).
 // - fs_scene: the world channel's MRT scene pass (R-6/PR-4). Besides the
 //   albedo it writes:
 //   * a screen-space **normal** target: the sprite's normal map decoded
@@ -21,10 +31,8 @@
 //   * a **mask** target: rgb = the sprite's light-mask layers (1/2/4) and
 //     a = the "has normal map" weight, both premultiplied by alpha — giving
 //     the light pass fractional per-pixel layer coverage and normal weight.
-// - fs_scene_linear: fs_scene with the page texel decoded sRGB → linear
-//   before the modulate (the `LightingSpace::Linear` scene pipeline, whose
-//   albedo target is half-float). The modulate is taken as linear; the
-//   normal and mask outputs are identical.
+//   The texel arrives in the pipeline's space (gamma, or linear from an
+//   sRGB page) and so does the modulate.
 //
 // Flips are folded on the CPU into the per-instance UV rect (uv_min/uv_max
 // may arrive swapped per axis) and the normal axes, so there is no flip
@@ -35,7 +43,9 @@
 // exactly where they would unclamped (a 1:1 sprite stays texel-exact), while
 // an edge fragment under linear sampling can never blend in the
 // neighbouring atlas entry or padding. Under nearest sampling the clamp
-// never changes which texel is read.
+// never changes which texel is read. A rect narrower than a texel on an
+// axis samples its midpoint there, kept on the centers of the texels it
+// touches.
 //
 // Shapes: an instance with shape.x > 0 is a signed-distance rounded rect
 // instead of a textured quad (`shape_rgba`). Its UV rect carries the quad's
@@ -53,6 +63,13 @@ struct Camera {
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
+
+// Whether the page view decodes sRGB (`LightingSpace::Linear` pages), so a
+// texel arrives linear premultiplied instead of gamma premultiplied.
+override PAGE_LINEAR: bool = false;
+// Whether fs_main's target encodes sRGB on store (an `*Srgb` format), so it
+// writes linear premultiplied values for the store to encode.
+override TARGET_SRGB: bool = false;
 
 @group(1) @binding(0) var page_tex: texture_2d<f32>;
 @group(1) @binding(1) var page_samp: sampler;
@@ -121,12 +138,22 @@ fn vs_main(vert: VertexInput, inst: InstanceInput) -> VertexOutput {
 }
 
 // The page UV to sample: `in.uv` kept half a texel inside the instance's UV
-// rect (whose ends may be swapped by flips).
+// rect (whose ends may be swapped by flips). Where the rect is narrower than
+// a texel that range is empty, so the rect's midpoint is used, kept on the
+// centers of the texels the rect touches: a sample never reaches a texel
+// outside the rect.
 fn page_uv(in: VertexOutput) -> vec2<f32> {
-    let half = 0.5 / vec2<f32>(textureDimensions(page_tex));
+    let dims = vec2<f32>(textureDimensions(page_tex));
+    let half = 0.5 / dims;
     let lo = min(in.uv_rect.xy, in.uv_rect.zw);
     let hi = max(in.uv_rect.xy, in.uv_rect.zw);
-    return clamp(in.uv, lo + half, hi - half);
+    let mid = clamp(
+        (lo + hi) * 0.5,
+        (floor(lo * dims) + 0.5) / dims,
+        (ceil(hi * dims) - 0.5) / dims,
+    );
+    let narrow = lo + half > hi - half;
+    return clamp(in.uv, select(lo + half, mid, narrow), select(hi - half, mid, narrow));
 }
 
 // Premultiplied color of a shape instance at its local point `in.uv`.
@@ -147,16 +174,41 @@ fn shape_rgba(in: VertexOutput) -> vec4<f32> {
     return mix(edge, fill, inner) * outer;
 }
 
+// IEC 61966-2-1 decode and encode (the functions the letterbox blit and
+// composite use).
+fn srgb_to_linear3(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+fn linear_to_srgb3(c: vec3<f32>) -> vec3<f32> {
+    let lo = c * 12.92;
+    let hi = 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+
+// A premultiplied color's straight rgb, clamped to [0, 1]; zero where it is
+// fully transparent.
+fn unpremultiply(c: vec4<f32>) -> vec3<f32> {
+    let straight = clamp(c.rgb / max(c.a, 1e-6), vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(vec3<f32>(0.0), straight, c.a > 0.0);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let texel = textureSample(page_tex, page_samp, page_uv(in));
+    var texel = textureSample(page_tex, page_samp, page_uv(in));
     let shape = shape_rgba(in);
-    if in.shape.x > 0.0 {
-        return shape;
+    if PAGE_LINEAR {
+        texel = vec4<f32>(linear_to_srgb3(unpremultiply(texel)) * texel.a, texel.a);
     }
-    var rgba = texel * in.color;
-    // Premultiply alpha for the (One, OneMinusSrcAlpha) blend.
-    return vec4<f32>(rgba.rgb * rgba.a, rgba.a);
+    // The straight-alpha modulate over the premultiplied texel.
+    let sprite = vec4<f32>(texel.rgb * in.color.rgb * in.color.a, texel.a * in.color.a);
+    var out = select(sprite, shape, in.shape.x > 0.0);
+    if TARGET_SRGB {
+        out = vec4<f32>(srgb_to_linear3(unpremultiply(out)) * out.a, out.a);
+    }
+    return out;
 }
 
 // --- World-channel MRT scene pass (R-6) --------------------------------------
@@ -167,15 +219,14 @@ struct SceneOutput {
     @location(2) mask: vec4<f32>,
 };
 
-// The MRT outputs for a page `texel` sampled at `uv` (already in the
-// pipeline's color space): premultiplied albedo, screen-space normal, light
-// mask.
+// The MRT outputs for a premultiplied page `texel` sampled at `uv` (already
+// in the pipeline's color space): premultiplied albedo, screen-space normal,
+// light mask.
 fn scene_output(in: VertexOutput, uv: vec2<f32>, texel: vec4<f32>) -> SceneOutput {
-    var rgba = texel * in.color;
-    let a = rgba.a;
+    let a = texel.a * in.color.a;
 
     var out: SceneOutput;
-    out.albedo = vec4<f32>(rgba.rgb * a, a);
+    out.albedo = vec4<f32>(texel.rgb * in.color.rgb * in.color.a, a);
 
     // Screen-space normal: decode the map, turn its X and Y onto the
     // screen along the sprite's axes, re-encode; flat +Z where the instance
@@ -207,27 +258,6 @@ fn shape_scene_output(in: VertexOutput, rgba: vec4<f32>) -> SceneOutput {
 fn fs_scene(in: VertexOutput) -> SceneOutput {
     let uv = page_uv(in);
     let out = scene_output(in, uv, textureSample(page_tex, page_samp, uv));
-    let shape = shape_rgba(in);
-    if in.shape.x > 0.0 {
-        return shape_scene_output(in, shape);
-    }
-    return out;
-}
-
-// IEC 61966-2-1 decode (the same function the letterbox blit uses).
-fn srgb_to_linear3(c: vec3<f32>) -> vec3<f32> {
-    let lo = c / 12.92;
-    let hi = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
-    return select(hi, lo, c <= vec3<f32>(0.04045));
-}
-
-// Linear-lighting scene pass: pages hold sRGB-encoded pixels (raw
-// Rgba8Unorm), so decode rgb before the modulate; alpha is coverage.
-@fragment
-fn fs_scene_linear(in: VertexOutput) -> SceneOutput {
-    let uv = page_uv(in);
-    let texel = textureSample(page_tex, page_samp, uv);
-    let out = scene_output(in, uv, vec4<f32>(srgb_to_linear3(texel.rgb), texel.a));
     let shape = shape_rgba(in);
     if in.shape.x > 0.0 {
         return shape_scene_output(in, shape);

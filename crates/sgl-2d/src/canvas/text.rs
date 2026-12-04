@@ -336,8 +336,12 @@ impl TextRenderer {
     /// the layout space samples them 1:1 and text stays crisp at native
     /// resolution (the editor scene). The default `1.0` is bit-identical to
     /// the pre-scale behavior; game scenes never change it (parity, D-11).
+    /// Scales below `0.25` raise to it; a non-finite scale is ignored,
+    /// keeping the current one.
     pub fn set_pixel_scale(&mut self, scale: f32) {
-        self.pixel_scale = scale.max(0.25);
+        if scale.is_finite() {
+            self.pixel_scale = scale.max(0.25);
+        }
     }
 
     /// Set the clip rect applied to text queued from now on (logical view
@@ -681,7 +685,7 @@ impl TextRenderer {
                     let a = coverage[row * metrics.width + col];
                     let at = ((y as usize + row) * stride + x as usize + col) * 4;
                     // White ink, coverage in alpha (straight alpha — the
-                    // sprite shader premultiplies).
+                    // sprite pass premultiplies on upload).
                     pixels[at..at + 4].copy_from_slice(&[255, 255, 255, a]);
                 }
             }
@@ -1067,6 +1071,40 @@ mod tests {
             assert_eq!(a.pos, b.pos, "positions must match bit-for-bit");
             assert_eq!(a.src, b.src);
             assert_eq!(a.scale, b.scale);
+        }
+    }
+
+    /// #995: a non-finite pixel scale is ignored. Text queued after one
+    /// lays out exactly as at the scale set before it; NaN used to fall to
+    /// the 0.25 floor and infinity to draw nothing.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn non_finite_pixel_scale_keeps_the_current_scale() {
+        let mut assets: Assets<Texture> = Assets::new();
+        let style = TextStyle::new(24.0, [1.0; 4]);
+        let draw = |bad: Option<f32>, assets: &mut Assets<Texture>| {
+            let mut tr = renderer();
+            tr.set_pixel_scale(2.0);
+            if let Some(bad) = bad {
+                tr.set_pixel_scale(bad);
+            }
+            let mut list = DrawList::new();
+            tr.draw(
+                "Hg",
+                Vec2::new(10.0, 10.0),
+                &style,
+                0.0,
+                TextChannel::Screen,
+            );
+            tr.end_frame(assets, &mut list);
+            list.screen
+                .iter()
+                .map(|q| (q.pos, q.src, q.scale))
+                .collect::<Vec<_>>()
+        };
+        let want = draw(None, &mut assets);
+        assert!(!want.is_empty());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(draw(Some(bad), &mut assets), want, "{bad}");
         }
     }
 

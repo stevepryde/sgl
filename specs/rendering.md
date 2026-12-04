@@ -70,7 +70,13 @@ Their CPU-side contracts are in [client](client.md).
    each channel's draw calls and instances as encoded for the latest
    `prepare`, after culling sprites with unknown textures or clips that
    cover no target pixel. Nearest sampling and premultiplied-alpha blending
-   are the current defaults.
+   are the current defaults. Pages hold premultiplied texels, so linear
+   sampling fades a sprite's edge into transparent texels without a dark
+   fringe; under `LightingSpace::Linear` they decode sRGB before filtering,
+   so world sprites filter in linear. A sample never reaches past the texels
+   an instance's source rect touches. A game-owned `SpritePass` may target
+   an sRGB format with its screen channel, which then matches the unorm
+   target's opaque bytes.
 6. Minimized or transiently unavailable surfaces skip a frame. The renderer
    does not request another redraw or advance game state.
 7. The renderer renders and reads back its offscreen scene without a

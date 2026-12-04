@@ -1,6 +1,11 @@
 //! Instanced sprite pipeline (AR-6): premultiplied alpha, nearest sampling,
 //! z-sorted [`DrawList`] batched into per-page instance runs.
 //!
+//! Pages hold **premultiplied** texels: uploads take the game's
+//! straight-alpha pixels and premultiply them on the way in, so linear
+//! filtering ([`SpritePass::set_filter`]) averages coverage-weighted colors
+//! and a transparent texel never puts a dark fringe on its neighbour.
+//!
 //! One static unit-quad vertex buffer + one growable per-frame instance
 //! buffer. Small textures (≤ [`MAX_ATLAS_DIM`] px) are shelf-packed into
 //! shared 1024×1024 atlas **pages**; larger ones (512×512 light cookies,
@@ -40,29 +45,33 @@
 //!   the lighting composite so it bypasses lighting entirely.
 //!
 //! **Color space** (R-13 parity, D-11): Godot blends all 2D in sRGB
-//! ("gamma") space, so by default this pipeline does too — pages upload as
-//! plain `Rgba8Unorm` (sampled raw, no sRGB decode), modulate colors pass
-//! through untouched (Godot multiplies modulates in sRGB), and all blending
-//! happens on gamma-space values in the scene target (the swapchain blit is
-//! the only place any transfer-function conversion occurs — see
-//! `render::blit`). Under [`LightingSpace::Linear`] the **scene** pipeline
-//! instead uses the `fs_scene_linear` entry point, which decodes the page
-//! texel sRGB → linear on sample and blends into a half-float linear albedo;
-//! the modulate is then taken as linear. The screen pipeline is the same in
-//! both modes (the UI stays gamma), and pages upload identically.
+//! ("gamma") space, so by default this pipeline does too — pages are plain
+//! `Rgba8Unorm` holding `c × a` (sampled raw, no sRGB decode), modulate
+//! colors pass through untouched (Godot multiplies modulates in sRGB), and
+//! all blending happens on gamma-space values in the scene target (the
+//! swapchain blit is the only place any transfer-function conversion occurs
+//! — see `render::blit`). Under [`LightingSpace::Linear`] pages are
+//! `Rgba8UnormSrgb` holding the linear premultiplied color re-encoded,
+//! `encode(decode(c) × a)`: the hardware decodes each texel to linear before
+//! it filters, and the **scene** pipeline blends the linear sample into a
+//! half-float linear albedo, taking the modulate as linear. The screen
+//! pipeline stays gamma in both modes (the UI), re-encoding a linear page's
+//! sample first. Its `screen_format` may be an sRGB format, in which case it
+//! writes linear values for the target to encode.
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use glam::{Affine2, Mat4, Vec2};
 use wgpu::util::DeviceExt;
 
 use crate::assets::{Handle, Texture};
-use crate::canvas::LightingSpace;
 use crate::canvas::atlas::ShelfPacker;
 use crate::canvas::camera::WorldUnits;
 use crate::canvas::draw::{DrawList, Rect, Shape, SpriteInstance};
 use crate::canvas::light::mask_bits;
+use crate::canvas::{LightingSpace, linear_to_srgb, srgb_to_linear};
 
 /// Textures with both dimensions at or under this many pixels go into shared
 /// atlas pages; anything larger stays standalone (AR-6: the game's sprites
@@ -311,6 +320,8 @@ pub struct SpritePass {
     /// Render-target size in pixels (set by `prepare`; used to reset the
     /// scissor for unclipped batches).
     target_size: (u32, u32),
+    /// The space pages store and sample in (their format and premultiply).
+    space: LightingSpace,
 }
 
 /// The static unit quad: two triangles spanning `[0,1]²`.
@@ -327,11 +338,14 @@ const INITIAL_INSTANCE_CAP: u64 = 256;
 
 impl SpritePass {
     /// Build the pipelines: the scene MRT pipeline targeting
-    /// `[albedo_format, NORMAL_FORMAT, MASK_FORMAT]` with the `space`'s
-    /// fragment entry point, and the screen pipeline targeting
-    /// `screen_format` alone (the composited target's format —
-    /// `render::blit::SCENE_FORMAT`). `queue` seeds the shared 1×1 default
-    /// normal texture.
+    /// `[albedo_format, NORMAL_FORMAT, MASK_FORMAT]`, blending in `space`,
+    /// and the screen pipeline targeting `screen_format` alone (the
+    /// renderer's composited `render::blit::SCENE_FORMAT`, or a game's own
+    /// target). The screen channel is gamma either way: onto an sRGB
+    /// `screen_format` it writes linear values the target encodes back, so
+    /// opaque pixels match the unorm target's bytes while translucent ones
+    /// blend in linear, as that target does. `queue` seeds the shared 1×1
+    /// default normal texture.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -488,53 +502,63 @@ impl SpritePass {
             })
         };
 
-        let make_pipeline =
-            |label: &str, entry: &str, targets: &[Option<wgpu::ColorTargetState>]| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(&layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs_main"),
-                        buffers: &[
-                            Some(quad_vb_layout.clone()),
-                            Some(instance_vb_layout.clone()),
-                        ],
-                        compilation_options: Default::default(),
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some(entry),
-                        targets,
-                        compilation_options: Default::default(),
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
+        let make_pipeline = |label: &str,
+                             entry: &str,
+                             targets: &[Option<wgpu::ColorTargetState>],
+                             constants: &[(&str, f64)]| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[
+                        Some(quad_vb_layout.clone()),
+                        Some(instance_vb_layout.clone()),
+                    ],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    targets,
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants,
                         ..Default::default()
                     },
-                    // No depth buffer: painter's order via the z-sorted DrawList.
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            };
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                // No depth buffer: painter's order via the z-sorted DrawList.
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        // The scene pipeline is the same in both spaces: a linear page's
+        // sRGB view hands it linear texels.
         let scene_pipeline = make_pipeline(
             "sprite scene pipeline (MRT)",
-            match space {
-                LightingSpace::Gamma => "fs_scene",
-                LightingSpace::Linear => "fs_scene_linear",
-            },
+            "fs_scene",
             &[
                 target(albedo_format),
                 target(NORMAL_FORMAT),
                 target(MASK_FORMAT),
             ],
+            &[],
         );
+        let flag = |on: bool| if on { 1.0 } else { 0.0 };
         let screen_pipeline = make_pipeline(
             "sprite screen pipeline",
             "fs_main",
             &[target(screen_format)],
+            &[
+                ("PAGE_LINEAR", flag(space == LightingSpace::Linear)),
+                ("TARGET_SRGB", flag(screen_format.is_srgb())),
+            ],
         );
 
         let quad_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -567,6 +591,7 @@ impl SpritePass {
             raw: Vec::new(),
             batches: Vec::new(),
             target_size: (0, 0),
+            space,
         }
     }
 
@@ -641,7 +666,7 @@ impl SpritePass {
             found = true;
             if entry.size == size {
                 let (x, y) = (entry.offset.x as u32, entry.offset.y as u32);
-                write_pixels(queue, &self.pages[entry.page].texture, x, y, tex);
+                self.write_diffuse(queue, entry.page, x, y, tex);
             } else {
                 let old = entry.page;
                 self.release_if_exclusive(device, handle, old, tex);
@@ -715,7 +740,7 @@ impl SpritePass {
         let (w, h) = (tex.width, tex.height);
         if w <= MAX_ATLAS_DIM && h <= MAX_ATLAS_DIM {
             let (page, x, y) = self.atlas_spot(device, w, h);
-            write_pixels(queue, &self.pages[page].texture, x, y, tex);
+            self.write_diffuse(queue, page, x, y, tex);
             Entry {
                 page,
                 offset: Vec2::new(x as f32, y as f32),
@@ -730,7 +755,7 @@ impl SpritePass {
             } else {
                 self.create_page(device, w, h, label)
             };
-            write_pixels(queue, &self.pages[page].texture, 0, 0, tex);
+            self.write_diffuse(queue, page, 0, 0, tex);
             Entry {
                 page,
                 offset: Vec2::ZERO,
@@ -738,6 +763,13 @@ impl SpritePass {
                 normal: None,
             }
         }
+    }
+
+    /// Write `tex`'s straight-alpha pixels into diffuse page `page` at
+    /// `(x, y)`, premultiplied for the page's space.
+    fn write_diffuse(&self, queue: &wgpu::Queue, page: usize, x: u32, y: u32, tex: &Texture) {
+        let rgba = premultiplied(self.space, &tex.rgba);
+        write_rgba(queue, &self.pages[page].texture, x, y, tex, &rgba);
     }
 
     /// Register `normal_handle`/`tex` as the companion normal map of the
@@ -902,7 +934,7 @@ impl SpritePass {
         self.pages.len() - 1
     }
 
-    /// An empty sRGB page texture + bind group, without a normal companion.
+    /// An empty page texture + bind group, without a normal companion.
     fn new_page(&self, device: &wgpu::Device, w: u32, h: u32, label: &str) -> Page {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
@@ -914,9 +946,13 @@ impl SpritePass {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            // Raw (no sRGB decode): 2D blending runs in gamma space like
-            // Godot (module docs / D-11).
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            // Gamma: raw (no sRGB decode), as 2D blending runs in gamma
+            // space like Godot (module docs / D-11). Linear: decoded before
+            // filtering.
+            format: match self.space {
+                LightingSpace::Gamma => wgpu::TextureFormat::Rgba8Unorm,
+                LightingSpace::Linear => wgpu::TextureFormat::Rgba8UnormSrgb,
+            },
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -1193,8 +1229,20 @@ impl PassEncoder for wgpu::RenderPass<'_> {
     }
 }
 
-/// Write a decoded texture's pixels into `texture` at `(x, y)`.
+/// Write a decoded texture's pixels into `texture` at `(x, y)` as given.
 fn write_pixels(queue: &wgpu::Queue, texture: &wgpu::Texture, x: u32, y: u32, tex: &Texture) {
+    write_rgba(queue, texture, x, y, tex, &tex.rgba);
+}
+
+/// Write `rgba`, `tex`'s size, into `texture` at `(x, y)`.
+fn write_rgba(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    x: u32,
+    y: u32,
+    tex: &Texture,
+    rgba: &[u8],
+) {
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture,
@@ -1202,7 +1250,7 @@ fn write_pixels(queue: &wgpu::Queue, texture: &wgpu::Texture, x: u32, y: u32, te
             origin: wgpu::Origin3d { x, y, z: 0 },
             aspect: wgpu::TextureAspect::All,
         },
-        &tex.rgba,
+        rgba,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(4 * tex.width),
@@ -1214,6 +1262,54 @@ fn write_pixels(queue: &wgpu::Queue, texture: &wgpu::Texture, x: u32, y: u32, te
             depth_or_array_layers: 1,
         },
     );
+}
+
+/// Straight-alpha RGBA8 `rgba` premultiplied for a page in `space`, alpha
+/// kept: gamma pages hold `c × a`, linear pages the linear premultiplied
+/// color re-encoded, `encode(decode(c) × a)`, which their sRGB view decodes
+/// to `decode(c) × a`. Both round to the nearest byte, so opaque and fully
+/// transparent texels are exact.
+fn premultiplied(space: LightingSpace, rgba: &[u8]) -> Vec<u8> {
+    let mut out = rgba.to_vec();
+    match space {
+        LightingSpace::Gamma => {
+            for px in out.chunks_exact_mut(4) {
+                let a = u32::from(px[3]);
+                for c in &mut px[..3] {
+                    // Exact rounding: `c·a / 255` is never a half (255 is odd).
+                    *c = u8::try_from((u32::from(*c) * a + 127) / 255).expect("≤ 255");
+                }
+            }
+        }
+        LightingSpace::Linear => {
+            let lut = linear_premultiply_lut();
+            for px in out.chunks_exact_mut(4) {
+                let row = &lut[usize::from(px[3])];
+                for c in &mut px[..3] {
+                    *c = row[usize::from(*c)];
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `encode(decode(c / 255) × a / 255)` as a byte, indexed `[a][c]`: the
+/// linear premultiply per byte pair, built once (64 KiB) so a glyph page
+/// upload costs a lookup per channel rather than two `powf`.
+fn linear_premultiply_lut() -> &'static [[u8; 256]] {
+    static LUT: OnceLock<Box<[[u8; 256]]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut lut = vec![[0u8; 256]; 256].into_boxed_slice();
+        for (a, row) in (0..=255u8).zip(lut.iter_mut()) {
+            for (c, out) in (0..=255u8).zip(row.iter_mut()) {
+                let linear = srgb_to_linear(f32::from(c) / 255.0) * f32::from(a) / 255.0;
+                // In [0, 255] after rounding: the cast cannot truncate.
+                *out = (linear_to_srgb(linear) * 255.0).round() as u8;
+            }
+        }
+        lut
+    })
 }
 
 /// The 2×3 affine placing a sprite's unit quad in its camera's coordinates:
@@ -1449,6 +1545,20 @@ mod tests {
         assert_eq!(a.matrix2.x_axis, Vec2::new(2.0, 0.0));
         assert_eq!(a.matrix2.y_axis, Vec2::new(0.0, 2.0));
         assert_eq!(a.translation, Vec2::new(9.0, 19.0));
+    }
+
+    /// Premultiplying on upload leaves every opaque texel's bytes as the
+    /// game gave them in both spaces (the linear premultiply's sRGB round
+    /// trip included) and zeroes every fully transparent texel's color.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn premultiply_keeps_opaque_texels_and_clears_transparent_ones() {
+        let opaque: Vec<u8> = (0..=255u8).flat_map(|c| [c, 255 - c, c / 2, 255]).collect();
+        let clear: Vec<u8> = (0..=255u8).flat_map(|c| [c, 255 - c, c / 2, 0]).collect();
+        let cleared: Vec<u8> = clear.chunks_exact(4).flat_map(|_| [0; 4]).collect();
+        for space in [LightingSpace::Gamma, LightingSpace::Linear] {
+            assert_eq!(premultiplied(space, &opaque), opaque, "{space:?}");
+            assert_eq!(premultiplied(space, &clear), cleared, "{space:?}");
+        }
     }
 }
 
@@ -2233,6 +2343,21 @@ mod gpu_tests {
         logical: (u32, u32),
         scale: u32,
     ) -> Vec<u8> {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let clear = wgpu::Color::TRANSPARENT;
+        draw_screen_into(device, queue, pass, list, (logical, scale), format, clear)
+    }
+
+    /// [`draw_screen_scaled`] into a target of `format`, cleared to `clear`.
+    fn draw_screen_into(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &mut SpritePass,
+        list: &DrawList,
+        (logical, scale): ((u32, u32), u32),
+        format: wgpu::TextureFormat,
+        clear: wgpu::Color,
+    ) -> Vec<u8> {
         let (width, height) = (logical.0 * scale, logical.1 * scale);
         pass.prepare(
             device,
@@ -2254,7 +2379,7 @@ mod gpu_tests {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
@@ -2268,7 +2393,7 @@ mod gpu_tests {
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        load: wgpu::LoadOp::Clear(clear),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -2873,6 +2998,244 @@ mod gpu_tests {
         });
         let px = draw_screen_target(&device, &queue, &mut pass, &list, (6, 6));
         assert_eq!(px, [0, 0, 255, 255].repeat(36));
+    }
+
+    /// A pass in `space` (screen target `screen_format`, half-float albedo
+    /// in linear) with `tex` uploaded and linear filtering on, and the
+    /// texture's handle.
+    fn filtered_pass(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        space: LightingSpace,
+        screen_format: wgpu::TextureFormat,
+        tex: Texture,
+    ) -> (SpritePass, Handle<Texture>) {
+        let albedo_format = match space {
+            LightingSpace::Gamma => wgpu::TextureFormat::Rgba8Unorm,
+            LightingSpace::Linear => wgpu::TextureFormat::Rgba16Float,
+        };
+        let mut pass = SpritePass::new(device, queue, albedo_format, screen_format, space);
+        pass.set_filter(device, true);
+        let mut assets = Assets::<Texture>::new();
+        let handle = assets.insert("tex.png".into(), tex);
+        pass.upload(device, queue, handle, assets.get(handle).unwrap())
+            .unwrap();
+        (pass, handle)
+    }
+
+    /// A 2×1 `[left, right]` texture stretched over the 4×4 target: the
+    /// columns sample texel x 0.5, 0.75, 1.25 and 1.5 (half a texel inside
+    /// its edges), weighting `right` 0, ¼, ¾ and 1.
+    fn stretched_pair(handle: Handle<Texture>, screen: bool) -> DrawList {
+        let sprite = SpriteInstance {
+            scale: Vec2::new(SIZE as f32 / 2.0, SIZE as f32),
+            ..SpriteInstance::new(handle, Vec2::splat(SIZE as f32 / 2.0))
+        };
+        let mut list = DrawList::new();
+        if screen {
+            list.push_screen(sprite);
+        } else {
+            list.push(sprite);
+        }
+        list
+    }
+
+    fn pair(left: [u8; 4], right: [u8; 4]) -> Texture {
+        Texture {
+            width: 2,
+            height: 1,
+            rgba: [left, right].concat(),
+        }
+    }
+
+    /// The weight of `right` in each column of [`stretched_pair`].
+    const PAIR_WEIGHTS: [f32; 4] = [0.0, 0.25, 0.75, 1.0];
+
+    /// #995: linear filtering between an opaque white texel and a
+    /// transparent black one fades the white out instead of darkening it.
+    /// Pages are premultiplied, so on the screen channel (both spaces) and
+    /// the linear scene albedo every pixel is premultiplied white, rgb =
+    /// alpha, with alpha the filter weight. Straight-alpha pages filtered
+    /// the black in: rgb = alpha², a dark fringe.
+    #[test]
+    fn linear_filtering_fades_edges_without_a_dark_fringe() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let tex = || pair([255; 4], [0; 4]);
+        for space in [LightingSpace::Gamma, LightingSpace::Linear] {
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            let (mut pass, handle) = filtered_pass(&device, &queue, space, format, tex());
+            let list = stretched_pair(handle, true);
+            let px = draw_screen_target(&device, &queue, &mut pass, &list, (SIZE, SIZE));
+            for (i, p) in px.chunks_exact(4).enumerate() {
+                let a = 255.0 * (1.0 - PAIR_WEIGHTS[i % 4]);
+                assert!(
+                    (f32::from(p[3]) - a).abs() <= 1.0
+                        && p[..3].iter().all(|&c| c.abs_diff(p[3]) <= 1),
+                    "{space:?} screen pixel {i}: {p:?}, want premultiplied white at {a}"
+                );
+            }
+        }
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let (mut pass, handle) =
+            filtered_pass(&device, &queue, LightingSpace::Linear, format, tex());
+        let list = stretched_pair(handle, false);
+        let bytes = draw_albedo(
+            &device,
+            &queue,
+            &mut pass,
+            &list,
+            wgpu::TextureFormat::Rgba16Float,
+            8,
+        );
+        for (i, p) in rgba16f_to_f32(&bytes).chunks_exact(4).enumerate() {
+            let a = 1.0 - PAIR_WEIGHTS[i % 4];
+            assert!(
+                (p[3] - a).abs() < 2e-3 && p[..3].iter().all(|c| (c - p[3]).abs() < 2e-3),
+                "linear albedo pixel {i}: {p:?}, want premultiplied white at {a}"
+            );
+        }
+    }
+
+    /// #995: under linear lighting the hardware decodes texels before it
+    /// filters, so a filter between opaque white and black reads the
+    /// weighted mean of 1 and 0 in linear: 0.25 and 0.75 in the middle
+    /// columns. Decoding after a gamma-space filter read 0.0508 and 0.5225.
+    #[test]
+    fn linear_lighting_filters_texels_in_linear() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let tex = pair([255; 4], [0, 0, 0, 255]);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let (mut pass, handle) = filtered_pass(&device, &queue, LightingSpace::Linear, format, tex);
+        let list = stretched_pair(handle, false);
+        let bytes = draw_albedo(
+            &device,
+            &queue,
+            &mut pass,
+            &list,
+            wgpu::TextureFormat::Rgba16Float,
+            8,
+        );
+        for (i, p) in rgba16f_to_f32(&bytes).chunks_exact(4).enumerate() {
+            let want = 1.0 - PAIR_WEIGHTS[i % 4];
+            assert!(
+                p[..3].iter().all(|c| (c - want).abs() < 2e-3) && (p[3] - 1.0).abs() < 1e-3,
+                "pixel {i}: {p:?}, want {want}"
+            );
+        }
+    }
+
+    /// The screen channel stays gamma under linear lighting: drawn 1:1, a
+    /// straight-alpha texel `(c, a)` from a linear (sRGB, linear
+    /// premultiplied) page lands as the gamma premultiplied `c × a / 255`,
+    /// ±1 for the page's 8-bit rounding, from opaque down to nearly clear.
+    #[test]
+    fn linear_lighting_screen_channel_stays_gamma() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let texels: [[u8; 4]; 4] = [
+            [200, 100, 50, 128],
+            [255, 0, 90, 255],
+            [10, 200, 30, 3],
+            [90, 90, 90, 0],
+        ];
+        let tex = Texture {
+            width: 4,
+            height: 1,
+            rgba: texels.concat(),
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let (mut pass, handle) = filtered_pass(&device, &queue, LightingSpace::Linear, format, tex);
+        let mut list = DrawList::new();
+        list.push_screen(SpriteInstance::new(handle, Vec2::new(2.0, 0.5)));
+        let px = draw_screen_target(&device, &queue, &mut pass, &list, (4, 1));
+        for (texel, got) in texels.iter().zip(px.chunks_exact(4)) {
+            let a = f32::from(texel[3]) / 255.0;
+            let ok = texel[..3]
+                .iter()
+                .zip(got)
+                .all(|(&c, &g)| (f32::from(c) * a - f32::from(g)).abs() <= 1.0);
+            assert!(ok && got[3] == texel[3], "{texel:?} drew {got:?}");
+        }
+    }
+
+    /// #995: onto an sRGB screen target the pass writes linear values the
+    /// store encodes back. An opaque texel lands as its own bytes (written
+    /// raw it would be encoded a second time: 128 → 188), and a half-alpha
+    /// white over opaque black blends in linear, storing
+    /// `encode(128 / 255) = 188` (±1).
+    #[test]
+    fn srgb_screen_target_encodes_once() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let tex = pair([128, 64, 200, 255], [255, 255, 255, 128]);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let (mut pass, handle) = filtered_pass(&device, &queue, LightingSpace::Gamma, format, tex);
+        let mut list = DrawList::new();
+        list.push_screen(SpriteInstance::new(handle, Vec2::new(1.0, 0.5)));
+        let px = draw_screen_into(
+            &device,
+            &queue,
+            &mut pass,
+            &list,
+            ((2, 1), 1),
+            format,
+            wgpu::Color::BLACK,
+        );
+        let blend = (crate::canvas::linear_to_srgb(128.0 / 255.0) * 255.0).round() as u8;
+        let close =
+            |got: &[u8], want: [u8; 4]| got.iter().zip(want).all(|(&g, w)| g.abs_diff(w) <= 1);
+        assert!(
+            close(&px[..4], [128, 64, 200, 255]),
+            "opaque {:?}",
+            &px[..4]
+        );
+        assert!(
+            close(&px[4..], [blend, blend, blend, 255]),
+            "blend {:?} want {blend}",
+            &px[4..]
+        );
+    }
+
+    /// #995: a source rect narrower than a texel samples only the texels
+    /// it touches under linear filtering. In a red | green | blue strip, a
+    /// rect inside the green texel (x 1.0–1.25) draws pure green, and one
+    /// centered on the red/green boundary (x 0.75–1.25) their even mix.
+    /// The empty half-texel clamp used to read x 0.75 for both: a quarter
+    /// red, and three quarters red.
+    #[test]
+    fn sub_texel_source_rect_samples_only_the_texels_it_touches() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let strip = Texture {
+            width: 3,
+            height: 1,
+            rgba: [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]].concat(),
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let (mut pass, handle) =
+            filtered_pass(&device, &queue, LightingSpace::Gamma, format, strip);
+        for (x, want) in [(1.0, [0, 255, 0, 255]), (0.75, [128, 128, 0, 255])] {
+            let mut list = DrawList::new();
+            list.push_screen(SpriteInstance {
+                src: Some(Rect::new(x, 0.0, 0.25 + (1.0 - x), 1.0)),
+                scale: Vec2::new(SIZE as f32 / (1.25 - x), SIZE as f32),
+                ..SpriteInstance::new(handle, Vec2::splat(SIZE as f32 / 2.0))
+            });
+            let px = draw_screen_target(&device, &queue, &mut pass, &list, (SIZE, SIZE));
+            for p in px.chunks_exact(4) {
+                assert!(
+                    p.iter().zip(want).all(|(&g, w)| g.abs_diff(w) <= 1),
+                    "src x {x}: {p:?}, want {want:?}"
+                );
+            }
+        }
     }
 
     /// The linear scene pipeline decodes the page texel: an sRGB 128

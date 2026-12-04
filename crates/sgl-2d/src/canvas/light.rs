@@ -107,7 +107,8 @@ pub const SHADOW_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm
 #[derive(Debug, Clone, Copy)]
 pub struct PointLight {
     /// Light position in the world camera's units (logical pixels by
-    /// default; world units under `Camera::with_units`).
+    /// default; world units under `Camera::with_units`). A non-finite
+    /// position skips the light.
     pub pos: Vec2,
     /// The cookie texture (must be registered via
     /// `Renderer::upload_light_cookie`; unknown cookies skip the light), or
@@ -125,15 +126,19 @@ pub struct PointLight {
     pub falloff: f32,
     /// Light color, used as given: sRGB like Godot's `color` property under
     /// the default gamma lighting, linear under `LightingSpace::Linear`.
+    /// A non-finite component skips the light.
     pub color: [f32; 3],
     /// Godot `energy`: linear multiplier on the contribution (may exceed 1).
+    /// Zero, negative and non-finite energies skip the light.
     pub energy: f32,
     /// Godot `texture_scale`: scales the cookie's world footprint
     /// (`cookie_px × texture_scale` pixels = that over `pixels_per_unit`
-    /// units; see [`cookie_half_extent`]). Ignored by analytic lights.
+    /// units; see [`cookie_half_extent`]). Ignored by analytic lights; a
+    /// non-finite scale skips a cookie light.
     pub texture_scale: f32,
     /// Godot `height`: the light's z for normal-map shading, in the world
-    /// camera's units (Godot's 128 px is 4.0 in a 32 px/unit camera).
+    /// camera's units (Godot's 128 px is 4.0 in a 32 px/unit camera). A
+    /// non-finite height skips the light.
     pub height: f32,
     /// Which sprite light-mask layers this light affects (bits 1|2|4 —
     /// Godot `range_item_cull_mask`).
@@ -217,6 +222,19 @@ impl Default for LightFrame {
 #[must_use]
 pub fn analytic_params_valid(radius: f32, falloff: f32) -> bool {
     radius.is_finite() && radius > 0.0 && falloff.is_finite() && falloff >= 0.0
+}
+
+/// Whether a light's inputs shared by both kinds are usable: a finite,
+/// positive `energy` and a finite `pos`, `color` and `height`.
+/// [`LightPass::prepare`] skips lights that fail this, as one non-finite
+/// value would otherwise turn the whole additive light buffer under its
+/// footprint into NaN.
+fn light_inputs_valid(light: &PointLight) -> bool {
+    light.energy.is_finite()
+        && light.energy > 0.0
+        && light.pos.is_finite()
+        && light.color.iter().all(|c| c.is_finite())
+        && light.height.is_finite()
 }
 
 /// The analytic point-light intensity `dist` world pixels from the light
@@ -865,7 +883,7 @@ impl LightPass {
                 if self.plan.len() == MAX_LIGHTS {
                     break;
                 }
-                if light.shadows != want_shadow || light.energy <= 0.0 {
+                if light.shadows != want_shadow || !light_inputs_valid(light) {
                     continue;
                 }
                 // The footprint half-extent and the shader's analytic
@@ -875,6 +893,9 @@ impl LightPass {
                     let Some(cookie) = self.cookies.get(&handle) else {
                         continue; // Cookie never uploaded — skip, never panic.
                     };
+                    if !light.texture_scale.is_finite() {
+                        continue; // No footprint — skip, never upload NaN.
+                    }
                     (
                         cookie_half_extent(cookie.size, light.texture_scale, units.pixels_per_unit),
                         0.0,
@@ -1484,6 +1505,83 @@ mod gpu_tests {
             );
         }
         assert_eq!(rgb(&px, 32, 52), [0.0; 3], "outside the footprint");
+    }
+
+    /// #995: a light with a non-finite energy, color, position, height or
+    /// cookie scale is skipped, leaving the frame of the valid light it
+    /// overlaps exactly as that light alone draws it. Unskipped, a NaN
+    /// energy or color turns its whole footprint NaN in the additive buffer.
+    #[test]
+    fn non_finite_lights_leave_the_valid_lights_frame_untouched() {
+        let Some(mut rig) = rig() else { return };
+        let mut assets = crate::assets::Assets::<Texture>::new();
+        let cookie = assets.insert(
+            "cookie.png".into(),
+            Texture {
+                width: 1,
+                height: 1,
+                rgba: vec![255; 4],
+            },
+        );
+        let tex = assets.get(cookie).expect("just inserted");
+        rig.pass
+            .upload_cookie(&rig.device, &rig.queue, cookie, tex)
+            .unwrap();
+        let center = Vec2::new(32.5, 32.5);
+        let valid = PointLight {
+            color: [1.0, 0.5, 0.25],
+            energy: 0.75,
+            ..PointLight::analytic(center, 16.0, 1.0)
+        };
+        let alone = rig.render(&LightFrame {
+            lights: vec![valid],
+            ..LightFrame::default()
+        });
+        assert!(rgb(&alone, 32, 32)[0] > 0.5, "the valid light draws");
+
+        let analytic = PointLight::analytic(center, 24.0, 0.0);
+        let lit = PointLight::new(cookie, center);
+        let mut bad = Vec::new();
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for light in [analytic, lit] {
+                bad.extend([
+                    PointLight {
+                        energy: value,
+                        ..light
+                    },
+                    PointLight {
+                        color: [1.0, value, 1.0],
+                        ..light
+                    },
+                    PointLight {
+                        pos: Vec2::new(value, 32.5),
+                        ..light
+                    },
+                    PointLight {
+                        height: value,
+                        ..light
+                    },
+                ]);
+            }
+            bad.push(PointLight {
+                texture_scale: value,
+                ..lit
+            });
+        }
+        let mut lights = bad;
+        lights.push(valid);
+        let with_bad = rig.render(&LightFrame {
+            lights,
+            ..LightFrame::default()
+        });
+        assert!(
+            with_bad
+                .iter()
+                .zip(&alone)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "a non-finite light changed the frame"
+        );
+        assert_eq!(rig.pass.plan.len(), 1, "only the valid light is planned");
     }
 
     /// Degenerate analytic shapes and unknown cookies are skipped in
