@@ -71,8 +71,6 @@ const SCREEN_INDIRECT_SKY_DEPTH: f32 = 65504.0;
 const SCREEN_INDIRECT_HILBERT_WIDTH: u32 = 64u;
 // Four cardinal neighbours and four corners (AR-12).
 const SCREEN_INDIRECT_DENOISE_NEIGHBOURS: u32 = 4u;
-// The 3x3 neighborhood of denoised samples used to clamp temporal history (AR-12).
-const SCREEN_INDIRECT_CLAMP_TAPS: u32 = 9u;
 const PI: f32 = 3.1415926535897932384626433832795;
 const HALF_PI: f32 = 1.57079632679489661923;
 
@@ -432,37 +430,8 @@ fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
         let previous = screen_indirect_position(kept_view, previous_uv, expected_depth);
         let taps = screen_indirect_taps(kept, kept_view, previous_uv, previous, kept_view.rotation * world_normal);
         if taps.weight > 0.0 {
-            var m1 = vec4(0.0);
-            var m2 = vec4(0.0);
-            var samples = 0.0;
-            for (var i = 0u; i < SCREEN_INDIRECT_CLAMP_TAPS; i++) {
-                let offset = vec2(i32(i % 3u) - 1, i32(i / 3u) - 1);
-                let n_texel = clamp(texel + offset, vec2(0), vec2<i32>(p.half_size) - 1);
-                let n_pixel = vec2<i32>(receiver_pixel(vec2<u32>(n_texel)));
-                if textureLoad(depth, n_pixel, 0) <= 0.0 {
-                    continue;
-                }
-                let sample = textureLoad(denoised, n_texel, 0);
-                m1 += sample;
-                m2 += sample * sample;
-                samples += 1.0;
-            }
-            let mean = m1 / max(samples, 1.0);
-            let std_dev = sqrt(max(vec4(0.0), m2 / max(samples, 1.0) - mean * mean));
-            let aspect = f32(p.size.x) / f32(p.size.y);
-            let motion_factor = clamp(1.025 - length(velocity.xy * vec2(aspect, 1.0)) * 128.0, 0.0, 1.0);
-            let gamma = mix(1.0, 2.5, motion_factor * motion_factor);
-            let lo = max(vec4(0.0), mean - gamma * std_dev);
-            let hi = mean + gamma * std_dev;
-            let clamped = clamp(taps.value, lo, hi);
-            let outside = any(taps.value < lo) || any(taps.value > hi);
-            let next_count = select(
-                taps.count + 1.0,
-                min(taps.count + 1.0, mix(1.0, 4.0, motion_factor)),
-                outside,
-            );
-            count = min(next_count, SCREEN_INDIRECT_MOST_HISTORY);
-            value = mix(clamped, current, 1.0 / count);
+            count = min(taps.count + 1.0, SCREEN_INDIRECT_MOST_HISTORY);
+            value = mix(taps.value, current, 1.0 / count);
         }
     }
     // The normal in this frame's view space (x right, y up, -z forward),

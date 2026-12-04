@@ -92,38 +92,6 @@ const TRACED_T_MIN:f32=.01;
 // Wicked's FLT_MAX: a directional light's ray reaches as far as the scene,
 // whatever the cascades' distance, which bounds the maps alone.
 const TRACED_FAR:f32=3.402823466e+38;
-// Order-6 (64x64) Hilbert curve iterations for spatiotemporal blue noise (AR-12).
-const TRACED_HILBERT_BITS:u32=6u;
-
-// Order-6 (64x64) Hilbert curve index + R2 low-discrepancy sequence
-// (Intel XeGTAO / Roberts R2), eliminating the spatial clumping of white
-// noise so both AMD FFX's shadow denoiser and temporal blending converge cleanly.
-fn traced_hilbert_index(p:vec2<u32>)->u32 {
- var x=p.x&63u;
- var y=p.y&63u;
- var d=0u;
- for (var bit=0u;bit<TRACED_HILBERT_BITS;bit++) {
-  let s=32u>>bit;
-  let rx=u32((x&s)!=0u);
-  let ry=u32((y&s)!=0u);
-  d+=s*s*((3u*rx)^ry);
-  if ry==0u {
-   if rx==1u {
-    x=63u-x;
-    y=63u-y;
-   }
-   let t=x;
-   x=y;
-   y=t;
-  }
- }
- return d;
-}
-
-fn traced_noise(q:vec2<u32>,seed:u32)->vec2<f32> {
- let index=f32((traced_hilbert_index(q)+288u*(seed&63u))&4095u);
- return fract(vec2(.5)+index*vec2(.7548776662,.5698402910));
-}
 
 // Where a ray leaving the surface at `position` along `direction` starts:
 // `position` lifted off the surface on the side the ray leaves, by an
@@ -221,9 +189,7 @@ fn traced_visible(key:u32,untraced:bool,position:vec3<f32>,normal:vec3<f32>,coat
  if untraced {
   return true;
  }
- var ray_light=light;
- ray_light.radius*=frame.shadow_softness;
- let ray=light_visibility_ray(ray_light,position,random,TRACED_T_MIN);
+ let ray=light_visibility_ray(light,position,random,TRACED_T_MIN);
  let origin=traced_ray_origin(position,normal,coat_normal,ray.xyz);
  return scene_segment_visible(origin,ray.xyz,TRACED_T_MIN,ray.w,SCENE_SIDES_SHADOW);
 }
@@ -345,8 +311,9 @@ fn traced_cast(q:vec2<u32>,pixel:vec2<u32>,index:u32)->vec4<u32> {
  let normal=gbuffer_base_normal(normals);
  textureStore(traced_half_normal,q,vec4(normal,f32(index)));
  let coat_normal=gbuffer_coat_normal(normals);
- // Spatiotemporal Hilbert-R2 blue-noise draw per pixel and frame.
- let random=traced_noise(q,traced.seed);
+ // One draw on every light a pixel and frame, where Wicked reads its blue
+ // noise.
+ let random=hash33_unit(vec3(q,traced.seed)).xy;
  // The slots whose baked light the receiver never takes, as the lighting
  // pass decides it (gbuffer_takes_baked_lights): no ray for them.
  let untraced=select(shadow_mask_slots.baked,0u,gbuffer_takes_baked_lights(f0));

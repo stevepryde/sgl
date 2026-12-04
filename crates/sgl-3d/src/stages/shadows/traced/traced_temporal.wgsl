@@ -75,13 +75,11 @@ const TEMPORAL_VELOCITY_RESPONSE:f32=.2;
 // The neighbourhood's offsets: Wicked's 3×3 SampleOffset.
 const TEMPORAL_TAPS:u32=9u;
 // A word's slots' first and second moments over the neighbourhood's
-// receivers, plus an edge-stopped 3x3 spatial filter for non-FFX slots.
+// receivers, word w's in column w, and how many receivers it holds.
 struct TemporalMoments {
  m1:mat4x4<f32>,
  m2:mat4x4<f32>,
- spatial:mat4x4<f32>,
  count:f32,
- spatial_weight:f32,
 }
 
 // Whether the history whose stored linear depth is `stored` holds another
@@ -147,27 +145,20 @@ fn temporal_denoised_words(current:vec4<u32>,texel:vec2<u32>)->vec4<u32> {
   return;
  }
  let history=textureLoad(temporal_history,previous_texel,0);
- // The neighbourhood's receivers' first and second moments and edge-stopped
- // spatial filter, each word's four slots at once.
- var moments=TemporalMoments(mat4x4<f32>(),mat4x4<f32>(),mat4x4<f32>(),0.,0.);
+ // The neighbourhood's receivers' first and second moments, each word's
+ // four slots at once: the texel itself, a receiver, and those about it
+ // that hold one.
+ var moments=TemporalMoments(mat4x4<f32>(),mat4x4<f32>(),0.);
  for (var tap=0u;tap<TEMPORAL_TAPS;tap++) {
   let offset=vec2<i32>(i32(tap%3u)-1,i32(tap/3u)-1);
   let texel=clamp(vec2<i32>(id.xy)+offset,vec2(0),vec2<i32>(reduced)-1);
-  let tap_depth=textureLoad(temporal_depth,texel,0).x;
-  let receiver=select(0.,1.,traced_holds_receiver(tap_depth));
+  let receiver=select(0.,1.,traced_holds_receiver(textureLoad(temporal_depth,texel,0).x));
   let samples=traced_unpack_words(textureLoad(temporal_current,texel,0))*receiver;
   moments.m1+=samples;
   for (var word=0u;word<SHADOW_MASK_LAYERS;word++) {
    moments.m2[word]+=samples[word]*samples[word];
   }
   moments.count+=receiver;
-  let tap_normal=textureLoad(temporal_normal,texel,0).xyz;
-  let w_k=select(select(.25,.5,offset.x==0||offset.y==0),1.,offset.x==0&&offset.y==0);
-  let w_d=exp(-abs(tap_depth-depth)/max(.05*depth,.05));
-  let w_n=pow(saturate(dot(normal.xyz,tap_normal)),16.);
-  let w_s=w_k*w_d*w_n*receiver;
-  moments.spatial+=samples*w_s;
-  moments.spatial_weight+=w_s;
  }
  let velocity=length(motion*traced.reduced.xy);
  let refresh=saturate(velocity/TEMPORAL_VELOCITY_PIXELS);
@@ -191,20 +182,15 @@ fn temporal_blend(word:u32,current:vec4<u32>,history:vec4<u32>,moments:TemporalM
  if all(shadow_mask_slots.lights[word]==vec4(SHADOW_MASK_EMPTY)) {
   return current[word];
  }
- let raw=traced_unpack(current[word]);
- let filtered=select(raw,moments.spatial[word]/max(moments.spatial_weight,1e-6),moments.spatial_weight>0.);
+ let value=traced_unpack(current[word]);
  let mean=moments.m1[word]/moments.count;
  let deviation=sqrt(max(moments.m2[word]/moments.count-mean*mean,vec4(0.)));
- let low=min(mean-TEMPORAL_SCALE*deviation,raw);
- let high=max(mean+TEMPORAL_SCALE*deviation,raw);
+ let low=min(mean-TEMPORAL_SCALE*deviation,value);
+ let high=max(mean+TEMPORAL_SCALE*deviation,value);
  let past=clamp(traced_unpack(history[word]),low,high);
- // Only spatially filter stochastic soft penumbras (where raw 1-spp rays
- // fluctuate against temporal history); hard shadow edges stay exact.
- let noisy=saturate((abs(raw-past)-vec4(.02))*5.)*saturate((deviation-vec4(.05))*5.);
- let value=mix(raw,filtered,noisy);
  let difference=abs(value-past)/max(value,max(past,vec4(.2)));
  let weight=(1.-difference)*(1.-difference);
  let response=mix(mix(vec4(TEMPORAL_RESPONSE_MIN),vec4(TEMPORAL_RESPONSE_MAX),weight),vec4(TEMPORAL_VELOCITY_RESPONSE),refresh);
  let restart=((vec4(shadow_mask_slots.restart)>>shadow_mask_layer_slots(word))&vec4(1u))!=vec4(0u);
- return traced_pack(select(mix(value,past,response),raw,restart));
+ return traced_pack(select(mix(value,past,response),value,restart));
 }
