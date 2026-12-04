@@ -2597,7 +2597,13 @@ last, after everything it may use, and refuses a directive in it.
   and trilinear weights stay its own position's, where G3D and RTXGI take
   them from the offset point, so a surface's light does not shift as its
   viewer moves. A receiver nearer a wall than that bias, facing it and seen
-  head-on, tests visibility from beyond the wall. Each probe is classified,
+  head-on, tests visibility from beyond the wall. A probe's trilinear weight
+  is floored at RTXGI's 0.001 on each axis (practice only), and the cell is
+  the lattice's last on an axis for a receiver on or past its high face:
+  the sample skips a probe that lights nothing, and a receiver on a lattice
+  plane, or in the fade past a face, whose nearest probes are skipped takes
+  its cell's others, as a receiver within the cell does
+  ([D-108](decisions.md)). Each probe is classified,
   as RTXGI classifies its probes (practice only): one more than a quarter
   of whose fixed rays meet single-sided surfaces from behind, inside
   geometry or beyond a wall, is inactive, weighs nothing in the sample and

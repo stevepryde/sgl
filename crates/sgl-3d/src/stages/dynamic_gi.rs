@@ -590,6 +590,8 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod allocation_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod sample_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

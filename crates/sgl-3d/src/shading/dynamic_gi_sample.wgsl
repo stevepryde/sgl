@@ -54,9 +54,32 @@
 // a small object's faces also return to it light it reflected, so a change
 // in the bounce about it fades over tens of frames where Wicked's faded
 // within a few.
+// Changed, the trilinear weights: floored at 0.001 on each axis, as RTXGI's
+// are (Irradiance.hlsl 118; practice only), where Wicked's reach 0. Wicked
+// weighs every probe, so a receiver always has one with a whole weight;
+// here a probe that lights nothing is skipped, and a receiver exactly on a
+// lattice plane (alpha 0 on its axis), whose own plane's probes are
+// skipped, gave every probe of its cell that lights a weight of 0 and kept
+// its fallback, where a receiver any distance into the cell takes those
+// probes at the volume's whole share. The same held across the one spacing
+// past each low face, where alpha stays 0. With the floor the probes a step
+// off a receiver's plane give it at most 0.006 of its light beside a probe
+// that sees it (0.001 by the wrap weight's range, 0.2 to 1.2).
+// Changed, the cell: the lattice's last on an axis for a receiver on or
+// past its high face too, alpha 1, where Wicked's and RTXGI's base probe is
+// the face's own and both of the cell's planes are that one: past a high
+// face whose probes light nothing the receiver then had no other probe,
+// and the two faces differed (#955).
+// Changed: a probe at the receiver's own position, from which it has no
+// direction, weighs in the backface test as one in the receiver's tangent
+// plane (cosine 0), and a probe at the receiver's visibility point is seen
+// without the depth lookup, which has no direction to take: Wicked's and
+// RTXGI's normalize a zero vector there.
 // Majercik et al. 2021's TunableShadowBias (G3D's selfShadowBias), at its
 // default.
 const DDGI_SELF_SHADOW_BIAS:f32=.3;
+// RTXGI's floor on a probe's trilinear weight along each axis.
+const DDGI_TRILINEAR_FLOOR:f32=.001;
 // The probes at the corners of a receiver's cell, which it blends.
 const DDGI_CELL_PROBES:u32=8u;
 // The volume's light at `position` along `normal`, seen from `view` (toward
@@ -86,7 +109,10 @@ fn dynamic_gi_irradiance(position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,prob
   return light;
  }
  let size=vec2<f32>(textureDimensions(dynamic_gi_probes));
- let base_grid_coord=vec3<u32>(clamp(floor(cells),vec3(0.),last));
+ // The receiver's cell, whose corners it blends: the first on an axis for
+ // a receiver past its low face, and the last for one on or past its high
+ // face, so the faces are alike.
+ let base_grid_coord=vec3<u32>(clamp(floor(cells),vec3(0.),max(last-1.,vec3(0.))));
  // Taking the rest pose, as Wicked does.
  let reference_probe_pos=ddgi_probe_position_rest(base_grid_coord,origin,spacing);
  let alpha=saturate((position-reference_probe_pos)/spacing);
@@ -109,24 +135,33 @@ fn dynamic_gi_irradiance(position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,prob
   }
   let probe_pos=ddgi_probe_position(probe_grid_coord,origin,spacing,data.rgb);
   let probe_to_point=position-probe_pos+bias;
-  let dir=normalize(-probe_to_point);
-  let trilinear=mix(1.-alpha,alpha,vec3<f32>(offset));
+  // Never 0, so the probes a step off a receiver's lattice plane weigh
+  // where its own are skipped.
+  let trilinear=max(vec3(DDGI_TRILINEAR_FLOOR),mix(1.-alpha,alpha,vec3<f32>(offset)));
   var weight=1.;
-  // Smooth backface test.
-  let true_direction_to_probe=normalize(probe_pos-position);
-  let wrap=max(.0001,(dot(true_direction_to_probe,normal)+1.)*.5);
+  // Smooth backface test. A probe at the receiver has no direction from
+  // it: the cosine of one in its tangent plane.
+  let to_probe=probe_pos-position;
+  var toward_probe=0.;
+  if dot(to_probe,to_probe)>0. {
+   toward_probe=dot(normalize(to_probe),normal);
+  }
+  let wrap=max(.0001,(toward_probe+1.)*.5);
   weight*=wrap*wrap+.2;
-  // Moment visibility test.
-  let depth_uv=ddgi_probe_uv(ddgi_probe_depth_pixel(stored,probes),DDGI_DEPTH_RESOLUTION,-dir,size);
-  // In the depth moments' unit.
-  let dist_to_probe=length(probe_to_point)/ddgi_depth_unit(spacing);
-  let moments=textureSampleLevel(dynamic_gi_probes,baked_sampler,depth_uv,0.).xy;
-  let mean=moments.x;
-  let variance=abs(mean*mean-moments.y);
-  let behind=max(dist_to_probe-mean,0.);
-  var chebyshev_weight=variance/(variance+behind*behind);
-  chebyshev_weight=max(chebyshev_weight*chebyshev_weight*chebyshev_weight,0.);
-  weight*=select(chebyshev_weight,1.,dist_to_probe<=mean);
+  // Moment visibility test, which a probe at the visibility point
+  // passes: no depth is nearer than it.
+  if dot(probe_to_point,probe_to_point)>0. {
+   let depth_uv=ddgi_probe_uv(ddgi_probe_depth_pixel(stored,probes),DDGI_DEPTH_RESOLUTION,probe_to_point,size);
+   // In the depth moments' unit.
+   let dist_to_probe=length(probe_to_point)/ddgi_depth_unit(spacing);
+   let moments=textureSampleLevel(dynamic_gi_probes,baked_sampler,depth_uv,0.).xy;
+   let mean=moments.x;
+   let variance=abs(mean*mean-moments.y);
+   let behind=max(dist_to_probe-mean,0.);
+   var chebyshev_weight=variance/(variance+behind*behind);
+   chebyshev_weight=max(chebyshev_weight*chebyshev_weight*chebyshev_weight,0.);
+   weight*=select(chebyshev_weight,1.,dist_to_probe<=mean);
+  }
   // Avoid zero weight.
   weight=max(.000001,weight);
   let color_uv=ddgi_probe_uv(ddgi_probe_color_pixel(stored,probes),DDGI_COLOR_RESOLUTION,normal,size);

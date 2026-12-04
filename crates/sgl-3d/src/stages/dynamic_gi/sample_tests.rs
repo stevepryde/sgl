@@ -1,0 +1,510 @@
+//! The dynamic GI sample (`dynamic_gi_irradiance`) over probes written by
+//! hand, where no frame decides what they hold: a receiver on a lattice
+//! plane, on a lattice line or at a lattice point, and one in the fade past
+//! a face of the volume, low or high, takes the other probes of its cell
+//! when those nearest it light nothing, yet a probe that lights keeps the
+//! receivers on its plane; a probe at the receiver's own position weighs as
+//! one in its tangent plane, and one at its visibility point is seen.
+//!
+//! Every probe sees eight spacings in every direction, so none is occluded,
+//! and holds one light in every direction. Where the probes that weigh hold
+//! the same light the sample is that light, whatever their weights.
+use crate::shading::{self, dynamic_gi as layout, uniforms};
+use crate::test_support;
+use glam::Vec3;
+use wgpu::util::DeviceExt;
+
+/// A lattice of three probes an axis, apart by a different spacing on each,
+/// so an axis taken for another shows.
+const PROBES: [u32; 3] = [3; 3];
+const ORIGIN: Vec3 = Vec3::new(-3., -1., 5.);
+const SPACING: Vec3 = Vec3::new(2., 1., 4.);
+
+/// What one probe holds.
+#[derive(Clone, Copy)]
+struct Probe {
+    /// Its irradiance / PI, in every direction and channel.
+    light: f32,
+    /// Its sky visibility, in every direction.
+    sky: f32,
+    /// The receivers it lights (dynamic_gi.wgsl's data region).
+    class: Class,
+    /// Its relocated offset, in half spacings.
+    offset: [f32; 3],
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Class {
+    /// Not yet blended, or inactive: it lights nothing.
+    Unlit,
+    /// No surface in its cell: it lights moving receivers alone.
+    Dormant,
+    Active,
+}
+
+/// A light no sample may show: an unlit probe's.
+const UNLIT: Probe = Probe {
+    light: 64.,
+    sky: 0.,
+    class: Class::Unlit,
+    offset: [0.; 3],
+};
+
+fn lit(light: f32, sky: f32) -> Probe {
+    Probe {
+        light,
+        sky,
+        class: Class::Active,
+        offset: [0.; 3],
+    }
+}
+
+/// The probe texture of a lattice whose probe at each lattice coordinate is
+/// `probe`'s, laid out as dynamic_gi.wgsl's head states it, unscrolled.
+fn probe_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    probe: impl Fn([u32; 3]) -> Probe,
+) -> wgpu::TextureView {
+    let [nx, ny, nz] = PROBES;
+    let [width, height] = layout::texture_size(PROBES).map(|side| side as u32);
+    let mut texels = vec![[0u16; 4]; (width * height) as usize];
+    let mut put = |x: u32, y: u32, texel: [f32; 4]| {
+        texels[(y * width + x) as usize] = texel.map(test_support::to_half);
+    };
+    // The depth region: a mean of eight spacings, and its square.
+    for y in 0..nz * 18 {
+        for x in 0..width {
+            put(x, y, [8., 64., 0., 1.]);
+        }
+    }
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let Probe {
+                    light,
+                    sky,
+                    class,
+                    offset,
+                } = probe([x, y, z]);
+                let column = ((z % 2) * nx * ny + x + y * nx) * 8;
+                let row = 18 * nz + (z / 2) * 8;
+                for v in 0..8 {
+                    for u in 0..8 {
+                        put(column + u, row + v, [light, light, light, sky]);
+                    }
+                }
+                let lights = match class {
+                    Class::Unlit => 0.,
+                    Class::Dormant => 0.5,
+                    Class::Active => 1.,
+                };
+                put(
+                    (z % 18) * nx * ny + x + y * nx,
+                    18 * nz + 8 * nz.div_ceil(2) + z / 18,
+                    [offset[0], offset[1], offset[2], lights],
+                );
+            }
+        }
+    }
+    device
+        .create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("hand-written dynamic GI probes"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: layout::FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            bytemuck::cast_slice(&texels),
+        )
+        .create_view(&Default::default())
+}
+
+/// A receiver: where it lies, its normal, the direction toward its viewer,
+/// and whether it is on a moving instance.
+#[derive(Clone, Copy)]
+struct Receiver {
+    position: Vec3,
+    normal: Vec3,
+    view: Vec3,
+    moving: bool,
+}
+
+/// A static receiver at lattice coordinate `cells` (in spacings from the
+/// volume's first probe), seen along its normal.
+fn at(cells: [f32; 3], normal: Vec3) -> Receiver {
+    Receiver {
+        position: ORIGIN + Vec3::from(cells) * SPACING,
+        normal,
+        view: normal,
+        moving: false,
+    }
+}
+
+/// What the volume gives a receiver.
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    light: f32,
+    sky: f32,
+    share: f32,
+}
+
+/// `dynamic_gi_irradiance` at each of `receivers`, over the probes `probe`
+/// gives.
+fn sample(probe: impl Fn([u32; 3]) -> Probe, receivers: &[Receiver]) -> Option<Vec<Sample>> {
+    let (device, queue) = test_support::device()?;
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("dynamic GI sample"),
+        source: wgpu::ShaderSource::Wgsl(
+            format!(
+                r#"{library}
+@group(0) @binding(0) var<uniform> frame:Frame;
+@group(0) @binding(1) var dynamic_gi_probes:texture_2d<f32>;
+@group(0) @binding(2) var baked_sampler:sampler;
+struct Query {{ position:vec4<f32>, normal:vec4<f32>, view:vec4<f32>, answer:vec4<f32> }}
+@group(0) @binding(3) var<storage,read_write> queries:array<Query>;
+@compute @workgroup_size(1) fn observe(@builtin(global_invocation_id) id:vec3<u32>) {{
+ let query=queries[id.x];
+ let light=dynamic_gi_irradiance(query.position.xyz,query.normal.xyz,query.view.xyz,false,query.position.w>0.);
+ queries[id.x].answer=vec4(light.light.g,light.sky_visibility,light.share,0.);
+}}
+"#,
+                library = shading::compose(&[&shading::UNIFORMS, &shading::DYNAMIC_GI_SAMPLE]),
+            )
+            .into(),
+        ),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("dynamic GI sample"),
+        layout: None,
+        module: &shader,
+        entry_point: Some("observe"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let frame = uniforms::FrameUniform {
+        flags: uniforms::FRAME_DYNAMIC_GI,
+        dynamic_gi_origin: ORIGIN.to_array(),
+        dynamic_gi_spacing: SPACING.to_array(),
+        dynamic_gi_probes: PROBES,
+        ..bytemuck::Zeroable::zeroed()
+    };
+    let frame = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::bytes_of(&frame),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let probes = probe_texture(&device, &queue, probe);
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let words: Vec<f32> = receivers
+        .iter()
+        .flat_map(|receiver| {
+            [
+                receiver
+                    .position
+                    .extend(f32::from(u8::from(receiver.moving)))
+                    .to_array(),
+                receiver.normal.extend(0.).to_array(),
+                receiver.view.extend(0.).to_array(),
+                [0.; 4],
+            ]
+        })
+        .flatten()
+        .collect();
+    let queries = crate::scene::buffer(
+        &device,
+        "dynamic GI sample queries",
+        bytemuck::cast_slice(&words),
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: frame.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&probes),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: queries.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(receivers.len() as u32, 1, 1);
+    }
+    queue.submit([encoder.finish()]);
+    let words = test_support::read_words(&device, &queue, &queries);
+    Some(
+        words
+            .chunks_exact(16)
+            .map(|query| Sample {
+                light: f32::from_bits(query[12]),
+                sky: f32::from_bits(query[13]),
+                share: f32::from_bits(query[14]),
+            })
+            .collect(),
+    )
+}
+
+/// Normals along and against each axis, and one off them all.
+fn normals() -> [Vec3; 7] {
+    [
+        Vec3::X,
+        Vec3::NEG_X,
+        Vec3::Y,
+        Vec3::NEG_Y,
+        Vec3::Z,
+        Vec3::NEG_Z,
+        Vec3::new(1., 2., -3.).normalize(),
+    ]
+}
+
+/// The light and sky visibility every probe that lights holds in the
+/// fixtures below whose probes all hold the same.
+const LIGHT: f32 = 0.5;
+const SKY: f32 = 0.25;
+
+/// Asserts that each of `samples` is `LIGHT` and `SKY` at `share`.
+fn assert_lit(samples: &[Sample], receivers: &[Receiver], shares: &[f32], what: &str) {
+    for ((sample, receiver), &share) in samples.iter().zip(receivers).zip(shares) {
+        let cells = (receiver.position - ORIGIN) / SPACING;
+        assert!(
+            (sample.light - LIGHT).abs() <= 1e-5
+                && (sample.sky - SKY).abs() <= 1e-5
+                && (sample.share - share).abs() <= 1e-5,
+            "{what}: the receiver at lattice coordinate {cells} facing {} took {sample:?}, \
+             not light {LIGHT} and sky {SKY} at share {share}",
+            receiver.normal
+        );
+    }
+}
+
+/// A receiver whose alpha is exactly 0 on an axis gives the probes one step
+/// along it no trilinear weight. Where its own probes light nothing those
+/// are the only probes of its cell that light, and it takes their light at
+/// the volume's whole share, as a receiver any distance into the cell does:
+/// not its fallback.
+#[test]
+fn a_receiver_on_a_lattice_plane_takes_its_cells_other_probes_when_its_own_light_nothing() {
+    // On the plane x = 1 between its probes, on the lattice lines through
+    // it, and at its lattice points, the probes themselves.
+    let receivers: Vec<Receiver> = [
+        [1., 0.5, 0.5],
+        [1., 1.25, 0.75],
+        [1., 1., 0.5],
+        [1., 0.5, 1.],
+        [1., 1., 1.],
+        [1., 0., 0.],
+    ]
+    .into_iter()
+    .flat_map(|cells| normals().map(|normal| at(cells, normal)))
+    .collect();
+    let shares = vec![1.; receivers.len()];
+    for class in [Class::Unlit, Class::Dormant] {
+        let Some(samples) = sample(
+            |[x, _, _]| {
+                if x == 1 {
+                    Probe { class, ..UNLIT }
+                } else {
+                    lit(LIGHT, SKY)
+                }
+            },
+            &receivers,
+        ) else {
+            return;
+        };
+        assert_lit(
+            &samples,
+            &receivers,
+            &shares,
+            "the probes of the plane x = 1 light no static receiver",
+        );
+    }
+}
+
+/// The trilinear floor is RTXGI's 0.001 on an axis, and the other weights
+/// of two probes that see the receiver differ by at most 6 times (the wrap
+/// weight's 0.2 to 1.2), so the probes one step off a receiver's plane give
+/// it at most 0.006 of its light: under a hundredth.
+#[test]
+fn a_probe_that_lights_keeps_the_receivers_on_its_plane() {
+    let receivers: Vec<Receiver> = [[1., 0.5, 0.5], [1., 1.25, 0.75], [1., 1., 1.]]
+        .into_iter()
+        .flat_map(|cells| normals().map(|normal| at(cells, normal)))
+        .collect();
+    let Some(samples) = sample(
+        |[x, _, _]| lit(if x == 1 { 1. } else { 0. }, SKY),
+        &receivers,
+    ) else {
+        return;
+    };
+    for (sample, receiver) in samples.iter().zip(&receivers) {
+        assert!(
+            sample.light >= 0.99 && sample.light <= 1. + 1e-5 && sample.share == 1.,
+            "the receiver at {} facing {} took {sample:?} on a plane of probes that hold 1 \
+             between planes that hold 0",
+            receiver.position,
+            receiver.normal
+        );
+    }
+}
+
+/// The volume's share fades over the one spacing past each face
+/// (volume_share.wgsl): linearly, and by the product where a receiver is
+/// past two. Past a face whose probes light nothing, low or high, a
+/// receiver takes the next plane's light at that share, as it does a step
+/// inside the face: no seam at the face, and neither face unlike the other.
+#[test]
+fn a_receiver_past_a_face_takes_its_cells_other_probes_when_the_faces_light_nothing() {
+    for (face, sign) in [(0, 1.), (2, -1.)] {
+        // Steps past the face on x: on it, and a quarter, a half and
+        // nearly a whole step out; then a corner, half a step past the low
+        // face on y too.
+        let face_cell = face as f32;
+        let places = [
+            ([face_cell, 0.5, 0.5], 1.),
+            ([face_cell - sign * 0.25, 0.5, 1.5], 0.75),
+            ([face_cell - sign * 0.5, 1.25, 0.75], 0.5),
+            ([face_cell - sign * 0.875, 1., 1.], 0.125),
+            ([face_cell - sign * 0.5, -0.5, 0.5], 0.25),
+        ];
+        let receivers: Vec<Receiver> = places
+            .iter()
+            .flat_map(|&(cells, _)| normals().map(|normal| at(cells, normal)))
+            .collect();
+        let shares: Vec<f32> = places.iter().flat_map(|&(_, share)| [share; 7]).collect();
+        let Some(samples) = sample(
+            |[x, _, _]| if x == face { UNLIT } else { lit(LIGHT, SKY) },
+            &receivers,
+        ) else {
+            return;
+        };
+        assert_lit(
+            &samples,
+            &receivers,
+            &shares,
+            &format!("the probes of the face x = {face} light nothing"),
+        );
+    }
+}
+
+/// The two probes of the cell about (1.5, 1.5, 1.5) that light: one moved
+/// from (1, 1, 1) by `offset` half spacings, holding 1, and the one at
+/// (2, 2, 2), holding 0, so the sample is the first's share of the weight.
+fn two_probes(offset: [f32; 3]) -> impl Fn([u32; 3]) -> Probe {
+    move |coord| match coord {
+        [1, 1, 1] => Probe {
+            offset,
+            ..lit(1., SKY)
+        },
+        [2, 2, 2] => lit(0., SKY),
+        _ => UNLIT,
+    }
+}
+
+/// A probe at the receiver's own position has no direction from it, so the
+/// backface test's cosine is 0, a probe's in the receiver's tangent plane:
+/// the receiver takes the same light with the probe on it as with the probe
+/// moved off it along a tangent, which changes no other weight (the
+/// trilinear weights are from the rest positions, and nothing is occluded).
+#[test]
+fn a_probe_at_the_receiver_weighs_as_one_in_its_tangent_plane() {
+    // The probe moved half a spacing on every axis lies at lattice
+    // coordinate (1.5, 1.5, 1.5), where the receiver is; moved a quarter of
+    // a spacing on x alone it lies half a metre from it along -X.
+    let receivers: Vec<Receiver> = [Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z]
+        .map(|normal| at([1.5; 3], normal))
+        .to_vec();
+    let Some(on) = sample(two_probes([1.; 3]), &receivers) else {
+        return;
+    };
+    let Some(beside) = sample(two_probes([0.5, 1., 1.]), &receivers) else {
+        return;
+    };
+    for ((on, beside), receiver) in on.iter().zip(&beside).zip(&receivers) {
+        assert!(
+            on.share == 1. && beside.share == 1.,
+            "facing {}: {on:?}, {beside:?}",
+            receiver.normal
+        );
+        assert!(
+            beside.light > 0.05 && beside.light < 0.95,
+            "facing {}: both probes weigh, yet the receiver took {beside:?}",
+            receiver.normal
+        );
+        assert!(
+            (on.light - beside.light).abs() <= 1e-5 && (on.sky - SKY).abs() <= 1e-5,
+            "facing {}: the receiver took {on:?} with the probe on it and {beside:?} with the \
+             probe beside it in its tangent plane",
+            receiver.normal
+        );
+    }
+}
+
+/// The visibility test is taken from the receiver's position moved by the
+/// self-shadow bias, 0.75 of the least spacing times 0.3 toward a viewer
+/// along the normal. A probe exactly there is no distance from that point,
+/// so no depth is nearer than it and it is seen: where it is the only probe
+/// that lights, the receiver takes its light at the volume's whole share.
+/// (Metal gives this without the sample's guard, sampling the depth map in
+/// a direction that is not one; the guard is for a backend whose normalize
+/// of no length gives NaN, and this holds a zero distance to "seen".)
+#[test]
+fn a_probe_at_the_receivers_visibility_point_is_seen() {
+    // The probe at (1, 1, 1) lies at height 0, so a receiver this far
+    // below it has it at its visibility point, exactly: the product is
+    // exact in f32.
+    let bias = 0.75 * 0.3;
+    let receivers = [Receiver {
+        position: ORIGIN + SPACING - Vec3::Y * bias,
+        normal: Vec3::Y,
+        view: Vec3::Y,
+        moving: false,
+    }];
+    let Some(samples) = sample(
+        |coord| {
+            if coord == [1; 3] {
+                lit(LIGHT, SKY)
+            } else {
+                UNLIT
+            }
+        },
+        &receivers,
+    ) else {
+        return;
+    };
+    assert_lit(
+        &samples,
+        &receivers,
+        &[1.],
+        "the one probe that lights is at the visibility point",
+    );
+}

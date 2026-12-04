@@ -2668,3 +2668,37 @@ Use the [current specs](README.md) for implementation and the
   change.
   Rationale: a bump belongs at the instant a pair is found closing, and
   work is saved only where the answer is provably the same.
+- **D-108** Decision, 2026-12-05 (#955): the dynamic GI sample floors a
+  probe's trilinear weight at 0.001 on each axis, as RTXGI's does
+  (Irradiance.hlsl 118 at f33e496; practice only), and takes the lattice's
+  last cell on an axis for a receiver on or past its high face.
+  Wicked's weights reach 0, and Wicked weighs every probe. SGL3D's sample
+  skips a probe that lights nothing (inactive, not yet blended, or dormant
+  for a static receiver), so a receiver whose alpha is exactly 0 on an axis
+  (on a lattice plane, and across the whole spacing past a low face, where
+  alpha stays 0) and whose own plane's probes were skipped gave its cell's
+  other probes no weight and kept its fallback, where a receiver any
+  distance into the cell takes them at the volume's whole share. Past a
+  high face both of the cell's planes were the face's own, so no other
+  probe could weigh there and the faces differed.
+  Before and after, over 27 probes written by hand, one plane's lighting
+  nothing and the rest holding 0.5: a receiver on that plane, or past it as
+  either face, took 0 at share 0, and takes 0.5 at the fade's share
+  (`src/stages/dynamic_gi/sample_tests.rs`).
+  Cost: the probes a step off a receiver's plane give it at most 0.006 of
+  its light beside a probe that sees it (0.001 by the wrap weight's range,
+  0.2 to 1.2), and a lattice plane belongs to the cell above it by that
+  much.
+  With it: a probe at the receiver's own position weighs in the backface
+  test as one in its tangent plane, and a probe at its visibility point is
+  seen, where the ported sample normalised a vector of no length; and a
+  ray's hit is any distance from 0 to every rule that reads it
+  (`ddgi_ray_hit`), where Wicked's blend's `ray.depth > 0` took a hit
+  stored as 0 for a miss in the depth map, the relocation and the probe's
+  class while the sky visibility took it for a hit.
+  Rejected: weighing a cell's far probes only where its near ones are
+  skipped, which changes a receiver's weights at once when a probe's class
+  changes; and RTXGI's `pow(E, 1/5)` irradiance encoding or wider storage
+  for half floats' steps: Rgba16Float is already finer than Wicked's
+  R11G11B10 irradiance, and no leak was measured, so it is a perceptual
+  trade and not a defect.

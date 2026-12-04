@@ -3737,8 +3737,11 @@ Placement:
   surface within a spacing of it lights moving instances alone and traces
   few rays, unless a moving instance comes within that spacing: so a probe
   beyond a room's corner lights none of its walls, and probes in open air
-  cost little yet light whatever moves among them. A static object so small
-  that no probe about it finds it (a probe classifies from 32 fixed
+  cost little yet light whatever moves among them. A surface whose nearest
+  probes light it nothing takes the other probes of its lattice cell, on a
+  lattice plane and in the fade past the volume's faces too, and its other
+  indirect light only where none of the eight lights it. A static object so
+  small that no probe about it finds it (a probe classifies from 32 fixed
   directions, all of them on its second turn and over each 8 of its turns
   after) takes its other indirect light. A probe's class follows a change
   in what it sees within 8 to 16 of its turns: 8 to 16 frames within a

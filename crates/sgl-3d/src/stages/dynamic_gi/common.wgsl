@@ -159,6 +159,16 @@ struct DdgiRay {
  // hit by a negative distance.
  backface:bool,
 }
+// Whether `ray` met a surface: at any distance from 0, which a hit nearer
+// than a half float's least value (6e-8) is stored as. Every reader of a
+// ray's depth takes a hit by this, so a ray is the same to the depth map,
+// the sky visibility, the relocation and the probe's class. Wicked's blend
+// takes a hit by `ray.depth > 0` (ddgi_updateCS.hlsl 127), which took such
+// a ray for a miss in the depth map, the relocation and the class while the
+// sky visibility took it for a hit.
+fn ddgi_ray_hit(ray:DdgiRay)->bool {
+ return ray.depth>=0.;
+}
 // A back-face hit's share of its distance in a ray's depth. Wicked's trace
 // pushes every back face in to 0.9 (ddgi_raytraceCS.hlsl 321), which a
 // double-sided material's, a surface, takes; a single-sided material's

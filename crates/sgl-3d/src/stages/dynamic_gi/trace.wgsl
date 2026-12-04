@@ -168,6 +168,6 @@ fn trace_observed(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocati
  }
  let traced=ddgi_trace_ray(id);
  textureStore(ray_results,traced.texel,ddgi_pack_ray(traced.ray));
- let hit=traced.ray.depth>=0.;
+ let hit=ddgi_ray_hit(traced.ray);
  textureStore(ray_costs,ddgi_ray_texel(id),vec4(ddgi_pack_ray_cost(traced.nearest,traced.fixed,hit),ddgi_pack_ray_cost(traced.visibility,false,false),0u,0u));
 }

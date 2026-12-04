@@ -263,7 +263,7 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
    if weight>DDGI_WEIGHT_EPSILON {
     result+=ray.radiance*weight;
     total_weight+=weight;
-    sky_weight+=select(0.,weight,ray.depth<0.);
+    sky_weight+=select(weight,0.,ddgi_ray_hit(ray));
    }
   }
   workgroupBarrier();
@@ -357,7 +357,7 @@ fn settle() {
 fn ddgi_in_cell(ray:DdgiRay)->bool {
  let reach_axes=volume.spacing/max(abs(ray.direction),vec3(.000001));
  let reach=min(reach_axes.x,min(reach_axes.y,reach_axes.z));
- return !ray.backface && ray.depth>0. && ray.depth<=reach;
+ return !ray.backface && ddgi_ray_hit(ray) && ray.depth<=reach;
 }
 const DEPTH_THREADS:u32=16u;
 const DEPTH_CACHE:u32=DEPTH_THREADS*DEPTH_THREADS;
@@ -405,7 +405,7 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
    // The depth the relocation keeps the probe from: Wicked's, which the
    // depth map's differs from on a single-sided back face.
    var keep_depth=max_distance;
-   if ray.depth>0. {
+   if ddgi_ray_hit(ray) {
     depth=clamp(ray.depth-.01,0.,max_distance);
     keep_depth=clamp(ddgi_ray_keep_depth(ray)-.01,0.,max_distance);
    }

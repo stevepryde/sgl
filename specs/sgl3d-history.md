@@ -3721,16 +3721,18 @@ unsnapped or float-noisy placement (G-2) restarts it every frame.
   distance (0.15 spacings) pushes the probe back along it by the difference. A back face's depth
   there is 0.9 of its distance, for a single-sided material as for a double-sided one, not the
   fifth a single-sided one's ray holds for the depth map, so a back face pushes from within 0.17
-  spacings.
+  spacings. A ray's hit is any distance from 0 (a miss holds -1) to the depth map, the sky
+  visibility, the relocation and the class (G-9) alike.
 - **Raised by.** Every turn.
 - **Stays triggered while.** Not a rejection: geometry changes reach the depth maps and the sky
   visibility over about 50 turns.
 - **Source.** Wicked Engine `ddgi_updateCS.hlsl` and, for a back face's 0.9, `ddgi_raytraceCS.hlsl`,
   faithful; the sky visibility is SGL3D's own, at the depth blend's rate ([D-59](decisions.md)).
   Code: `src/stages/dynamic_gi/update.wgsl` (`update_irradiance`, `update_depth`),
-  `src/stages/dynamic_gi/common.wgsl` (`ddgi_ray_keep_depth`).
+  `src/stages/dynamic_gi/common.wgsl` (`ddgi_ray_keep_depth`, `ddgi_ray_hit`).
 - **Guard.** `four_ray_updates_keep_unobserved_depth_and_irradiance_history`
   (`src/stages/dynamic_gi/update_tests.rs`), which holds the sky visibility's blend to 0.02 a turn;
+  `a_ray_that_meets_a_surface_at_no_distance_is_a_hit_to_every_rule` (the same file);
   `a_probe_records_the_share_of_its_rays_that_reach_the_sky`,
   `a_back_face_beyond_wickeds_reach_moves_no_probe`,
   `a_back_face_within_wickeds_reach_pushes_its_probe_as_wickeds_does`
@@ -3747,7 +3749,9 @@ unsnapped or float-noisy placement (G-2) restarts it every frame.
 - **Stays triggered while.** A probe whose backface share sits near 0.25 can change class once per cycle.
 - **Source.** RTXGI `ProbeClassificationCS.hlsl` (practice only), modified. Code:
   `src/stages/dynamic_gi/update.wgsl` (`update_depth`), `src/stages/dynamic_gi/common.wgsl` (`ddgi_probe_active`).
-- **Guard.** `a_probes_class_holds_still_while_what_it_sees_does` (`src/stages/dynamic_gi/tests.rs`).
+- **Guard.** `a_probes_class_holds_still_while_what_it_sees_does` (`src/stages/dynamic_gi/tests.rs`);
+  `a_ray_that_meets_a_surface_at_no_distance_is_a_hit_to_every_rule`
+  (`src/stages/dynamic_gi/update_tests.rs`), for a front face at the probe itself.
 - **Status.** Rule.
 
 #### G-10 Convergence pause and its change detection
