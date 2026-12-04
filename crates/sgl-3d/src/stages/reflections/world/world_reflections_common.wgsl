@@ -4,8 +4,12 @@
 // (world_reflections.wgsl header), and the one owner of the tracing grid's
 // jitter and the ray list's packing.
 struct WorldParams {
+ // The camera as it rasterized, with the frame's jitter: the depth
+ // buffer's.
  inverse_view_projection:mat4x4<f32>,
- previous_view_projection:mat4x4<f32>,
+ // This frame's clip position to the previous frame's, neither with its
+ // frame's jitter (TemporalView::reprojection).
+ reprojection:mat4x4<f32>,
  // xyz eye; w the reversed-Z infinite projection's near plane.
  eye:vec4<f32>,
  // Full and reduced (tracing) resolutions: width, height, 1/width, 1/height.

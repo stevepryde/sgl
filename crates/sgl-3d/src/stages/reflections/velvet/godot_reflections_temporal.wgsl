@@ -12,8 +12,9 @@
 // downsample kept at half resolution; pixels Godot does not trace (sky,
 // roughness >= ROUGHNESS_CUTOFF) pass through.
 struct TemporalParams {
-	inverse_view_projection: mat4x4<f32>,
-	previous_view_projection: mat4x4<f32>,
+	// This frame's clip position to the previous frame's, neither with its
+	// frame's jitter (TemporalView::reprojection).
+	reprojection: mat4x4<f32>,
 	// Traced width, height, 1/width, 1/height.
 	size: vec4<f32>,
 	// The previous reversed-Z infinite projection's near plane.
@@ -53,7 +54,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 		textureStore(history_output, p, c);
 		return;
 	}
-	let view = TemporalView(params.inverse_view_projection, params.previous_view_projection, params.size, params.previous_near, params.near);
+	let view = TemporalView(params.reprojection, params.size, params.previous_near, params.near);
 	// SGL3D motion of the pixel whose depth `z` is.
 	let moved = textureLoad(motion, p, 0);
 	let accumulated = temporal_accumulate(view, p, c, moved, textureLoad(reprojection, p, 0).x, z);

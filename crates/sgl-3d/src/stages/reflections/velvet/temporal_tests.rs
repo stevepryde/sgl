@@ -1,9 +1,10 @@
 //! Exercises the production temporal pass: on a still view whose traced hits
 //! move between neighbouring pixels every frame, as TAA's jitter moves hits on
 //! thin bright geometry, and after a turn that puts the reflections' hits
-//! behind the previous camera, when the near plane changes, and over a
-//! receiver the camera follows.
+//! behind the previous camera, when the near plane changes, over a
+//! receiver the camera follows, and on a view at rest whose jitter changes.
 use super::*;
+use crate::view::history::{CameraFrame, CameraHistory};
 use glam::Vec3;
 
 // 32 texels of RGBA16F fill one 256-byte copy row.
@@ -229,8 +230,7 @@ const PLANE: [f32; (SIZE * SIZE) as usize] = [0.5; (SIZE * SIZE) as usize];
 fn still(continues: bool) -> TemporalParams {
     let size = SIZE as f32;
     TemporalParams {
-        inverse_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
-        previous_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
+        reprojection: Mat4::IDENTITY.to_cols_array_2d(),
         size: [size, size, 1. / size, 1. / size],
         previous_near: 0.1,
         near: 0.1,
@@ -340,8 +340,7 @@ fn hits_behind_the_previous_camera_take_no_history() {
         (&device, &queue),
         &hits(0),
         TemporalParams {
-            inverse_view_projection: inverse_view_projection.to_cols_array_2d(),
-            previous_view_projection: previous_view_projection.to_cols_array_2d(),
+            reprojection: (previous_view_projection * inverse_view_projection).to_cols_array_2d(),
             size: [size, size, 1. / size, 1. / size],
             previous_near: 0.1,
             near: 0.1,
@@ -411,8 +410,8 @@ fn a_changed_near_plane_keeps_history() {
         (&device, &queue),
         &hits(0),
         TemporalParams {
-            inverse_view_projection: (projection * view).inverse().to_cols_array_2d(),
-            previous_view_projection: (previous_projection * view).to_cols_array_2d(),
+            reprojection: ((previous_projection * view) * (projection * view).inverse())
+                .to_cols_array_2d(),
             size: [size, size, 1. / size, 1. / size],
             previous_near,
             near,
@@ -482,8 +481,7 @@ fn the_left_edge_fallback_reads_the_edge_texel() {
         (&device, &queue),
         &hits(0),
         TemporalParams {
-            inverse_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
-            previous_view_projection: previous_view_projection.to_cols_array_2d(),
+            reprojection: previous_view_projection.to_cols_array_2d(),
             size: [size, size, 1. / size, 1. / size],
             previous_near: 0.1,
             near: 0.1,
@@ -566,8 +564,7 @@ fn an_offscreen_candidate_cannot_discard_valid_history() {
             (&device, &queue),
             &hits(0),
             TemporalParams {
-                inverse_view_projection: projection.inverse().to_cols_array_2d(),
-                previous_view_projection: previous.to_cols_array_2d(),
+                reprojection: (previous * projection.inverse()).to_cols_array_2d(),
                 size: [size, size, 1. / size, 1. / size],
                 previous_near: 0.1,
                 near: 0.1,
@@ -612,8 +609,7 @@ fn an_offscreen_candidate_cannot_discard_valid_history() {
         (&device, &queue),
         &hits(0),
         TemporalParams {
-            inverse_view_projection: projection.inverse().to_cols_array_2d(),
-            previous_view_projection: previous.to_cols_array_2d(),
+            reprojection: (previous * projection.inverse()).to_cols_array_2d(),
             size: [size, size, 1. / size, 1. / size],
             previous_near: 0.1,
             near: 0.1,
@@ -693,8 +689,7 @@ fn a_camera_dolly_keeps_a_stationary_planes_history() {
         (&device, &queue),
         &hits(0),
         TemporalParams {
-            inverse_view_projection: current.inverse().to_cols_array_2d(),
-            previous_view_projection: previous.to_cols_array_2d(),
+            reprojection: (previous * current.inverse()).to_cols_array_2d(),
             size: [size, size, 1. / size, 1. / size],
             previous_near: 0.3,
             near: 0.1,
@@ -754,8 +749,7 @@ fn a_receiver_the_camera_follows_keeps_its_history() {
         (&device, &queue),
         &hits(0),
         TemporalParams {
-            inverse_view_projection: (projection * view).inverse().to_cols_array_2d(),
-            previous_view_projection: projection.to_cols_array_2d(),
+            reprojection: (projection * (projection * view).inverse()).to_cols_array_2d(),
             size: [size, size, 1. / size, 1. / size],
             previous_near: near,
             near,
@@ -875,4 +869,68 @@ fn virtual_points_extend_the_normalised_view_ray() {
             }
         }
     }
+}
+
+/// Eight sub-pixel raster offsets in pixels, the Halton (2, 3) points less
+/// a half: a jitter sequence as temporal antialiasing gives a view.
+const JITTER: [[f32; 2]; 8] = [
+    [0., -1. / 6.],
+    [-0.25, 1. / 6.],
+    [0.25, -7. / 18.],
+    [-0.375, -1. / 18.],
+    [0.125, 5. / 18.],
+    [-0.125, -5. / 18.],
+    [0.375, 1. / 18.],
+    [-0.4375, 7. / 18.],
+];
+
+// Plausible defect: the stage hands the pass each frame's camera as it
+// rasterized, so on a view at rest the reflection hit's reprojection moves
+// by the change of jitter, up to a pixel, while the unjittered motion
+// (M-20) says the pixel did not move. The hit's candidate wins every tie,
+// so the history is read between pixels and each pixel's hit bleeds into
+// its neighbours: with Wicked's jittered matrices this fixture's texels
+// ended up to 0.54 from their own hit, of the 0.75 between a hit and a
+// miss. Oracle: a view at rest. The traced hits are the same every frame
+// and every pixel's history is its own, so the accumulation of a constant
+// is that constant, at every texel on every frame. The parameters are the
+// stage's own (`TemporalParams::new`) for the reflection camera and camera
+// history a jittered frame has; 0.002 is four binary16 steps at a hit.
+#[test]
+fn a_view_at_rest_keeps_each_pixels_history_as_its_jitter_changes() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let pass = Pass::new(&device, &queue);
+    let pattern = hits(0);
+    let mut history = CameraHistory::default();
+    let mut worst = 0f32;
+    for (index, jitter) in JITTER.iter().cycle().take(9).enumerate() {
+        let camera = CameraFrame {
+            view: glam::camera::rh::view::look_at_mat4(Vec3::new(1., 2., 3.), Vec3::ZERO, Vec3::Y),
+            projection: crate::perspective(1.2, 1., 0.1),
+            // Pixels of the traced grid, in NDC.
+            jitter: jitter.map(|pixels| 2. * pixels / SIZE as f32),
+        };
+        let frame = history.begin(camera, false, glam::DVec3::ZERO, 0., 0);
+        let reflection = reflection_camera::Camera::new(camera.view, camera.jittered_projection());
+        let output = pass.run(
+            (&device, &queue),
+            &pattern,
+            TemporalParams::new(&reflection, &frame, index > 0, [SIZE; 2]),
+            index % 2,
+        );
+        history.finish(frame);
+        for (i, texel) in output.iter().enumerate() {
+            let moved = (texel[0] - value(pattern[i * 4])).abs();
+            assert!(
+                moved < 0.002,
+                "frame {index}: texel {i} holds {}, its hit is {}",
+                texel[0],
+                value(pattern[i * 4])
+            );
+            worst = worst.max(moved);
+        }
+    }
+    eprintln!("farthest a texel went from its own hit: {worst}");
 }

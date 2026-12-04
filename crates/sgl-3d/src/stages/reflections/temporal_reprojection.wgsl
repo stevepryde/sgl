@@ -24,7 +24,15 @@
 // receiver's depth now plus the G-buffer's depth motion (NRD's
 // viewZprev = viewZ + motion.z, as the ambient occlusion's temporal pass
 // takes it), which holds the camera's movement and the surface's own, so a
-// surface the camera follows keeps its history, as it does in Wicked's.
+// surface the camera follows keeps its history, as it does in Wicked's; the
+// reflection hit reprojects between the two frames' cameras without their
+// jitter (TemporalView::reprojection), where Wicked's
+// CalculateReprojectionBuffer (also at 4323a33) goes through its camera's
+// matrices, which carry each frame's jitter (wiScene_Components.cpp,
+// CameraComponent::UpdateCamera), while its velocity
+// (visibility_velocityCS.hlsl) removes both frames': history is one pixel
+// grid, which the motion addresses without jitter (M-20), so a still view
+// reads each pixel's own history through either reprojection (D-115).
 // Reads `temporal_current`, `temporal_history`, `temporal_depth_history` and
 // `linear_sampler`.
 const TEMPORAL_RESPONSE:f32=.95;
@@ -33,8 +41,9 @@ const DISOCCLUSION_DEPTH_WEIGHT:f32=1.;
 const DISOCCLUSION_THRESHOLD:f32=.9;
 // The pass's camera and traced grid.
 struct TemporalView {
- inverse_view_projection:mat4x4<f32>,
- previous_view_projection:mat4x4<f32>,
+ // This frame's clip position to the previous frame's, neither with its
+ // frame's jitter (view/reflection_camera.rs, Camera::reprojection).
+ reprojection:mat4x4<f32>,
  // Traced width, height, 1/width, 1/height.
  size:vec4<f32>,
  // The previous reversed-Z infinite projection's near plane, which wrote
@@ -64,7 +73,7 @@ fn temporal_saturated(uv:vec2<f32>)->bool {
 // gbuffer_encode_motion does.
 fn temporal_previous_clip(view:TemporalView,uv:vec2<f32>,depth:f32)->vec4<f32> {
  let screen=vec2(uv.x*2.-1.,1.-uv.y*2.);
- return view.previous_view_projection*(view.inverse_view_projection*vec4(screen,depth,1.));
+ return view.reprojection*vec4(screen,depth,1.);
 }
 fn temporal_reprojection_uv(view:TemporalView,uv:vec2<f32>,depth:f32)->vec2<f32> {
  let previous=temporal_previous_clip(view,uv,depth);

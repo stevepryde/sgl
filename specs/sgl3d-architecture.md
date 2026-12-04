@@ -1783,7 +1783,10 @@ last, after everything it may use, and refuses a directive in it.
   function's two evaluations
   ([Programmable surfaces](#designs-that-span-stages)).
 - **Reflections.** Velvet and world rays share
-  `stages/reflections/temporal_reprojection.wgsl`: candidates must be in bounds
+  `stages/reflections/temporal_reprojection.wgsl`: both history candidates
+  address one pixel grid without either frame's jitter, the reflection hit's
+  through the one matrix `reflection_camera::Camera::reprojection` composes
+  from the frame's camera and the camera history (D-115); candidates must be in bounds
   before luminance chooses between them, and disocclusion compares both depths
   in the previous camera's space, the receiver's by the G-buffer's depth
   motion, as the ambient occlusion's temporal pass takes it, so a moving

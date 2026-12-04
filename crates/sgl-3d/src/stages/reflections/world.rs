@@ -14,7 +14,6 @@ use crate::view::history::{HistoryFrame, StageHistory};
 use crate::view::pipelines::{LitConstants, PipelineSpecialisations};
 use crate::view::reflection_camera;
 use crate::view::trace_paths::{TracePaths, TracePipelines};
-use glam::Mat4;
 use std::collections::HashMap;
 
 pub(crate) mod classify;
@@ -50,7 +49,7 @@ pub(crate) struct Inputs<'a> {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
     inverse_view_projection: [[f32; 4]; 4],
-    previous_view_projection: [[f32; 4]; 4],
+    reprojection: [[f32; 4]; 4],
     eye: [f32; 4],
     full: [f32; 4],
     reduced: [f32; 4],
@@ -61,6 +60,37 @@ struct Params {
     previous_near: f32,
     fade: f32,
     padding: [u32; 2],
+}
+impl Params {
+    /// The stage's parameters for `camera`, whose history `frame` holds, on
+    /// frame `count` of the stage's run (0 restarts it), over the `full`
+    /// and `reduced` grids; `rays` is copied in after the classification.
+    fn new(
+        camera: &reflection_camera::Camera,
+        frame: &HistoryFrame,
+        count: u32,
+        [full, reduced]: [[u32; 2]; 2],
+        [traced, fade]: [f32; 2],
+    ) -> Self {
+        let reprojection = camera.reprojection(frame, count > 0);
+        let [w, h] = full.map(|v| v as f32);
+        let [rw, rh] = reduced.map(|v| v as f32);
+        let eye = camera.camera_position;
+        Self {
+            inverse_view_projection: camera.inverse_view_proj,
+            reprojection: reprojection.clip,
+            eye: [eye[0], eye[1], eye[2], reprojection.near],
+            full: [w, h, 1. / w, 1. / h],
+            reduced: [rw, rh, 1. / rw, 1. / rh],
+            frame: count,
+            rays: 0,
+            traced,
+            range: RANGE,
+            previous_near: reprojection.previous_near,
+            fade,
+            padding: [0; 2],
+        }
+    }
 }
 /// Where the listed rays' count lies in the parameters, which the trace
 /// reads it from.
@@ -440,42 +470,18 @@ impl WorldReflections {
         // cut makes receiver motion insufficient; history continues from the
         // last finished frame where the stage ran in it (F-4).
         let run = self.history.begin(&history, resized);
-        // The view's camera history is the previous camera, as it
-        // rasterized; a new history reprojects through this frame's.
-        let near = input.camera.proj[3][2];
-        let (previous, previous_near) = match history.previous_camera {
-            Some(camera) if run.count > 0 => (
-                camera.jittered_view_projection(),
-                camera.projection.w_axis.z,
-            ),
-            _ => (
-                Mat4::from_cols_array_2d(&input.camera.proj)
-                    * Mat4::from_cols_array_2d(&input.camera.view),
-                near,
-            ),
-        };
         let t = &self.targets;
-        let [w, h] = t.full.map(|v| v as f32);
-        let [rw, rh] = t.reduced.map(|v| v as f32);
-        let eye = input.camera.camera_position;
         crate::counters::write_buffer(
             queue,
             &self.params,
             0,
-            bytemuck::bytes_of(&Params {
-                inverse_view_projection: input.camera.inverse_view_proj,
-                previous_view_projection: previous.to_cols_array_2d(),
-                eye: [eye[0], eye[1], eye[2], near],
-                full: [w, h, 1. / w, 1. / h],
-                reduced: [rw, rh, 1. / rw, 1. / rh],
-                frame: run.count,
-                rays: 0,
-                traced: input.traced,
-                range: RANGE,
-                previous_near,
-                fade: input.fade,
-                padding: [0; 2],
-            }),
+            bytemuck::bytes_of(&Params::new(
+                &input.camera,
+                &history,
+                run.count,
+                [t.full, t.reduced],
+                [input.traced, input.fade],
+            )),
         );
         let current = run.current;
         let history = 1 - current;
@@ -635,7 +641,7 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 1] {
         Params,
         [
             inverse_view_projection,
-            previous_view_projection,
+            reprojection,
             eye,
             full,
             reduced,

@@ -1343,7 +1343,9 @@ combines passes from several engines, listed with their licences under it.
   (reprojection by motion and by reflection hit, depth disocclusion, a 3x3
   colour clamp) therefore accumulates the traced hits before the mip chain,
   and restarts with the other histories. Velvet and world-space rays share
-  hit reprojection along the normalised view ray, choose only in-bounds
+  hit reprojection along the normalised view ray, between the two frames'
+  cameras without their jitter, so a view at rest under TAA or FSR keeps
+  each pixel's own history; they choose only in-bounds
   history candidates, and compare depths in the previous camera's space.
   It costs about 0.9 ms at 1920x1080
   on an Apple M5.

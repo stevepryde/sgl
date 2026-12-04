@@ -137,13 +137,33 @@ struct TraceParams {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct TemporalParams {
-    inverse_view_projection: [[f32; 4]; 4],
-    previous_view_projection: [[f32; 4]; 4],
+    reprojection: [[f32; 4]; 4],
     size: [f32; 4],
     previous_near: f32,
     near: f32,
     flags: u32,
     padding: u32,
+}
+impl TemporalParams {
+    /// The temporal pass's parameters at its traced `size` for `camera`,
+    /// whose history `frame` holds and the stage `continues` or restarts.
+    fn new(
+        camera: &reflection_camera::Camera,
+        frame: &crate::view::history::HistoryFrame,
+        continues: bool,
+        size: [u32; 2],
+    ) -> Self {
+        let reprojection = camera.reprojection(frame, continues);
+        let [width, height] = size.map(|v| v as f32);
+        Self {
+            reprojection: reprojection.clip,
+            size: [width, height, 1. / width, 1. / height],
+            previous_near: reprojection.previous_near,
+            near: reprojection.near,
+            flags: if continues { TEMPORAL_CONTINUES } else { 0 },
+            padding: 0,
+        }
+    }
 }
 /// `TemporalParams::flags`: history continues; clear, it resets.
 const TEMPORAL_CONTINUES: u32 = 1;
@@ -341,37 +361,19 @@ impl Velvet {
         // As with world rays, history continues from the last finished
         // frame where the stage ran in it (F-4).
         let run = self.history.begin(&input.frame, resized);
-        // The view's camera history is the previous camera, as it
-        // rasterized; a new history reprojects through this frame's.
-        let near = input.camera.proj[3][2];
-        let (previous, previous_near) = match input.frame.previous_camera {
-            Some(camera) if run.count > 0 => (
-                camera.jittered_view_projection(),
-                camera.projection.w_axis.z,
-            ),
-            _ => (
-                Mat4::from_cols_array_2d(&input.camera.proj)
-                    * Mat4::from_cols_array_2d(&input.camera.view),
-                near,
-            ),
-        };
         let current = run.current;
         let continues = run.count > 0;
         let t = self.targets.as_ref().unwrap();
-        let [width, height] = t.size.map(|v| v as f32);
         crate::counters::write_buffer(
             queue,
             &self.temporal_params,
             0,
-            bytemuck::bytes_of(&TemporalParams {
-                inverse_view_projection: input.camera.inverse_view_proj,
-                previous_view_projection: previous.to_cols_array_2d(),
-                size: [width, height, 1. / width, 1. / height],
-                previous_near,
-                near,
-                flags: if continues { TEMPORAL_CONTINUES } else { 0 },
-                padding: 0,
-            }),
+            bytemuck::bytes_of(&TemporalParams::new(
+                &input.camera,
+                &input.frame,
+                continues,
+                t.size,
+            )),
         );
         // Godot's projection with its depth correction flips y into
         // Vulkan's downward NDC, so uv = ndc * 0.5 + 0.5 in its shaders.
@@ -605,15 +607,7 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 4] {
             "godot_reflections_temporal",
             "TemporalParams",
             TemporalParams,
-            [
-                inverse_view_projection,
-                previous_view_projection,
-                size,
-                previous_near,
-                near,
-                flags,
-                padding,
-            ]
+            [reprojection, size, previous_near, near, flags, padding]
         ),
         mirror!(
             "godot_reflections_filter",

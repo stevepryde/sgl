@@ -3046,3 +3046,82 @@ Use the [current specs](README.md) for implementation and the
   receiver still occludes where the side policy takes it; the directional
   light's draw keeps Wicked's hemisphere, which only narrows its disc, by
   under half a percent at the sun's size.
+- **D-115** Decision, 2026-12-05 (#961): Velvet's and world-space rays'
+  shared temporal reprojection takes a reflection's hit from this frame's
+  camera to the previous frame's without either frame's jitter, where it
+  went through both as they rasterized; its bilinear fallback keeps
+  Wicked's averaged depth.
+  The pass (`stages/reflections/temporal_reprojection.wgsl`, Wicked
+  Engine's `ssr_temporalCS`, R-20) reads history at the better of two
+  positions: the pixel moved by its motion vector, and the reflection's
+  virtual point as the previous camera saw it. SGL3D's motion is unjittered
+  (M-20), and so is Wicked's own velocity (4323a33,
+  `visibility_velocityCS.hlsl` takes `temporalaa_jitter` and
+  `temporalaa_jitter_prev` out of it), but Wicked's
+  `CalculateReprojectionBuffer` goes through
+  `GetCamera().inverse_view_projection` and `previous_view_projection`,
+  which carry each frame's jitter (`wiScene_Components.cpp`,
+  `CameraComponent::UpdateCamera`), and the port did the same. For a camera
+  at rest the virtual point then lay the change of jitter from its own
+  pixel, up to a pixel, where the motion said nothing had moved; the hit's
+  candidate wins every tie, so the history was read between pixels each
+  frame, and a reflection bled into its neighbours and moved with the
+  jitter sequence.
+  Now `reflection_camera::Camera::reprojection` composes one matrix from
+  this frame's clip position to the previous frame's: this frame's raster
+  projection less its jitter, whose z row is the depth buffer's (so a view
+  clipped at a planar reflector's plane unprojects the depth it wrote), and
+  the previous camera's unjittered view-projection, in double precision,
+  rounded once. A stage's history is then one pixel grid for both
+  candidates, as Crystal's temporal pass (R-8), TAA and FSR hold theirs,
+  and the pass takes that matrix where each stage gave it two.
+  Measured on an Apple M5. In each stage's own temporal pass, with the
+  stage's own parameters for a camera at rest over nine frames of an
+  eight-point Halton jitter and the same rays every frame, texels ended up
+  to 0.54 from their own value before (of the 0.75 between Velvet's hit and
+  miss, and of world rays' range of 1) and at it after. In the renderer at
+  480×320 under TAA, a camera at rest over a smooth metal floor that
+  reflects an unlit panel of radiance 4, 16 frames after 40, the HDR
+  composite within 8 pixels of the reflected panel's side edges: the mean
+  change of luminance from frame to frame, as a share of the reflection's,
+  fell from 3.08% to 0.82% for Velvet at full resolution (roughness 0.05),
+  from 2.60% to 0.55% at roughness 0.3, from 1.17% to 1.01% at half
+  resolution, and from 2.56% to 0.30% for world rays that alone see the
+  panel (off screen, reach `All`); the edges' 10 to 90% width went from 7.9
+  to 7.4, 14.2 to 13.9, 9.0 to 7.1 and 6.3 to 4.0 pixels. World rays at
+  roughness 0.3 stayed at 11.2%, their own rays' noise.
+  The #961 audit also proposed weighting the bilinear fallback's four taps
+  each by its own depth, as AMD's `FFX_DNSR_Reflections_PickReprojection`
+  does (FidelityFX Denoiser d7dfecb and SDK c6efa6b,
+  `ffx_denoiser_reflections_reproject.h`: a tap whose own disocclusion
+  factor is at most half the threshold, its depth more than 79.9% away,
+  takes no part), where Wicked's averages all four (R-21). Declined on a
+  brute-force model of the search and both fallbacks over 20,000 random
+  straight edges a row, between a receiver plane and another surface. With
+  the receiver's depth changing by up to 6% a traced texel the fallback is
+  never reached. It is reached in 0.1% of placements within two texels of
+  the edge at 12% a texel and in 2% at 25%, a floor's last rows under the
+  horizon, and at 25% AMD's weights keep history in 36 to 38% of those
+  placements where Wicked's keeps it in 30 to 37%, with at most 1% less of
+  the other surface in it. Where the receiver was uncovered between a
+  surface nearer by some factor and one farther by the same, the averaged
+  depth passes falsely in 16% of placements at a factor of 1.15, 4% at 1.3,
+  0.3% at 1.6 and 0.04% at 2, and AMD's weights remove the last of these
+  alone. No frame would show that difference, and it would give the pass a
+  second upstream.
+  Rejected: keeping both jitters and adding their change to the motion's
+  candidate, Wicked's convention made whole (the history would then be
+  resampled between pixels on every frame of a view at rest); unprojecting
+  through the jittered camera and adding this frame's jitter to the result
+  (the same to first order, with a second input to the pass); two
+  unjittered matrices multiplied in the shader in single precision.
+  Accepted limits: the virtual point is unprojected at its pixel's centre
+  as the unjittered camera would see it, up to half a pixel beside the
+  surface the jittered sample met, so under camera motion it differs from
+  that surface's reprojection by the parallax across half a pixel, as
+  Crystal's does; the depth history is each frame's jittered raster depth,
+  within R-21's 10.54%; a receiver uncovered between two surfaces within
+  a factor of about 1.3 of its depth can still take their blended history
+  through the fallback, as in Wicked's and AMD's, inside the colour box.
+  Rationale: one history grid for both candidates, as the motion already
+  addressed it.

@@ -226,8 +226,7 @@ fn a_straddling_block_takes_depth_and_motion_from_one_pixel() {
         &velvet.temporal_params,
         0,
         bytemuck::bytes_of(&TemporalParams {
-            inverse_view_projection: view_projection.inverse().to_cols_array_2d(),
-            previous_view_projection: projection.to_cols_array_2d(),
+            reprojection: (projection * view_projection.inverse()).to_cols_array_2d(),
             size: [size, size, 1. / size, 1. / size],
             previous_near: NEAR,
             near: NEAR,
@@ -400,8 +399,7 @@ fn returning(device: &wgpu::Device, queue: &wgpu::Queue, before: f32) -> Vec<[f3
             &velvet.temporal_params,
             0,
             bytemuck::bytes_of(&TemporalParams {
-                inverse_view_projection: projection.inverse().to_cols_array_2d(),
-                previous_view_projection: projection.to_cols_array_2d(),
+                reprojection: (projection * projection.inverse()).to_cols_array_2d(),
                 size: [size, size, 1. / size, 1. / size],
                 previous_near: NEAR,
                 near: NEAR,

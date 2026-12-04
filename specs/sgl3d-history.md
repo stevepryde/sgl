@@ -321,7 +321,7 @@ Geometry, the sky and blended receivers write unjittered motion into the G-buffe
 
 #### M-20 Motion is unjittered
 
-- **Rule.** Every frame, geometry measures motion between `stable_view_projection` (this frame's unjittered view-projection) and `previous_view_projection` (the last finished frame's, unjittered); jitter is applied only to the raster position, as a clip-space offset of 2 × jitter × w. Consumers that reproject rasterized data re-apply jitter themselves (the DiligentFX previous camera, the cull pyramid).
+- **Rule.** Every frame, geometry measures motion between `stable_view_projection` (this frame's unjittered view-projection) and `previous_view_projection` (the last finished frame's, unjittered); jitter is applied only to the raster position, as a clip-space offset of 2 × jitter × w. Consumers that reproject rasterized data re-apply jitter themselves (the DiligentFX previous camera, the cull pyramid). Reflection history is addressed without jitter, by the motion and by the reflection hit alike (R-8, R-20).
 - **Raised by.** Every frame.
 - **Stays triggered while.** Nothing. The current and previous clip positions are evaluated in the same order (the view-projection times the pose-transformed position), so an unchanged camera and pose write exactly zero motion at any distance from the origin; until the 2026-11-18 audit's B-12 the previous one was `(previous view-projection × previous model) × position`, which wrote 1.9e-4 px of motion 100 m sideways of the origin. Motion goes through a precomposed projection-times-view while raster positions apply view then projection, so the raster position and the motion differ by rounding far from the origin.
 - **Source.** Diligent `TemporalAntiAliasing::GetJitteredProjMatrix` and AMD's FSR jitter documentation. Code: `stages/prepare.rs` (`Prepare::run_view`), `shading/vertex.wgsl` (`scene_raster_clip`), `shading/material_shader.wgsl` (`vertex`).
@@ -2474,15 +2474,29 @@ rejection repeats (R-16, R-29).
 #### R-20 In-bounds candidates and the dual reprojection
 
 - **Rule.** `temporal_accumulate` reprojects by the motion vector and by the reflection's virtual
-  point through the previous camera alone (`temporal_reprojection_uv`, w ≤ 0 off screen). When
+  point through the previous camera alone (`temporal_reprojection_uv`, w ≤ 0 off screen). Both
+  address the stage's history on one pixel grid, without either frame's jitter: the motion is
+  unjittered (M-20), and the virtual point goes from this frame's camera less its jitter to the
+  previous camera less its own (`reflection_camera::Camera::reprojection`), as Crystal's does
+  (R-8), so a camera at rest takes every pixel to itself whatever the two jitters. When
   both lie off screen it keeps no history; otherwise the in-bounds candidate whose luminance is
   nearer the 3×3 mean wins, and history is mixed only if the position after the vicinity search
   lies on screen. This selection uses its own depth and signal checks (compare Crystal, R-9). Per pixel.
 - **Raised by.** Screen-edge disocclusion; hits behind the previous camera.
 - **Stays triggered while.** Nothing beyond the edge band a moving camera uncovers.
-- **Source.** Wicked `ssr_temporalCS`, faithful selection, modified: in-bounds first and the
-  w guard. Code: `temporal_reprojection.wgsl` (`temporal_accumulate`, `temporal_reprojection_uv`).
-- **Guard.** `an_offscreen_candidate_cannot_discard_valid_history` (`velvet/temporal_tests.rs`).
+- **Source.** Wicked `ssr_temporalCS`, faithful selection, modified: in-bounds first, the
+  w guard, and the virtual point's reprojection without jitter, where Wicked's
+  `CalculateReprojectionBuffer` goes through its jittered camera matrices while its velocity
+  removes both frames' jitter ([D-115](decisions.md)). Code: `temporal_reprojection.wgsl`
+  (`temporal_accumulate`, `temporal_reprojection_uv`), `view/reflection_camera.rs`
+  (`Camera::reprojection`).
+- **Guard.** `an_offscreen_candidate_cannot_discard_valid_history`,
+  `a_view_at_rest_keeps_each_pixels_history_as_its_jitter_changes` (`velvet/temporal_tests.rs`);
+  `a_view_at_rest_accumulates_the_same_whatever_its_jitter` (`world/tests.rs`);
+  `a_camera_at_rest_takes_every_pixel_to_itself_whatever_the_jitters`,
+  `a_point_goes_where_the_previous_unjittered_camera_saw_it`,
+  `a_clipped_view_reprojects_the_depth_its_clipped_projection_wrote`
+  (`view/reflection_camera.rs`).
 - **Status.** Rule.
 
 #### R-21 Depth disocclusion by depth motion
@@ -2497,7 +2511,9 @@ rejection repeats (R-16, R-29).
   surfaces the camera follows both pass.
 - **Stays triggered while.** Nothing.
 - **Source.** Wicked `GetDisocclusion` and `SamplePreviousColor`, faithful constants and search;
-  modified to compare depth motion and to clamp edge reads. Code: `temporal_reprojection.wgsl`
+  modified to compare depth motion and to clamp edge reads. The fallback keeps Wicked's
+  averaged depth: the per-tap occlusion weights of AMD's `FFX_DNSR_Reflections_PickReprojection`
+  were modelled and declined ([D-115](decisions.md)). Code: `temporal_reprojection.wgsl`
   (`temporal_disocclusion`, `temporal_previous_color`).
 - **Guard.** `a_camera_dolly_keeps_a_stationary_planes_history`,
   `a_receiver_the_camera_follows_keeps_its_history`, `the_left_edge_fallback_reads_the_edge_texel`,

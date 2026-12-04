@@ -75,7 +75,7 @@ fn resolved_virtual_points_preserve_reflected_ray_length() {
         label: None,
         contents: bytemuck::bytes_of(&super::Params {
             inverse_view_projection: projection.inverse().to_cols_array_2d(),
-            previous_view_projection: projection.to_cols_array_2d(),
+            reprojection: glam::Mat4::IDENTITY.to_cols_array_2d(),
             eye: [0., 0., 0., 0.1],
             full: [w, h, 1. / w, 1. / h],
             reduced: [rw, rh, 1. / rw, 1. / rh],
@@ -916,7 +916,7 @@ fn listed_rays(
         0,
         bytemuck::bytes_of(&super::Params {
             inverse_view_projection: identity,
-            previous_view_projection: identity,
+            reprojection: identity,
             eye: [0., 0., 0., 0.1],
             full: [w, h, 1. / w, 1. / h],
             reduced: [rw, rh, 1. / rw, 1. / rh],
@@ -1007,7 +1007,7 @@ fn traced_pixels(
             label: Some("world reflection parameters"),
             contents: bytemuck::bytes_of(&super::Params {
                 inverse_view_projection: identity,
-                previous_view_projection: identity,
+                reprojection: identity,
                 eye: [0., 0., 0., 0.1],
                 full: [w, h, 1. / w, 1. / h],
                 reduced: [rw, rh, 1. / rw, 1. / rh],
@@ -1296,20 +1296,23 @@ fn fixture_depth(
 }
 
 /// One frame of the temporal fixture: the stage's history count, the
-/// content frame of its rays, and the receiver's left edge, if it holds one.
+/// content frame of its rays, the receiver's left edge, if it holds one,
+/// and the camera's raster jitter in full-resolution pixels.
 #[derive(Clone, Copy)]
 struct TemporalFrame {
     count: u32,
     content: u32,
     receiver: Option<u32>,
+    jitter: [f32; 2],
 }
 
 /// The production temporal pass's colour output after `frames`, run in
-/// order over one history pair: a static camera 10 m in front of a lit,
-/// traced floor facing it (the opaque depth), and, where a frame holds a
-/// receiver, a blended receiver 5 m away drawn over a copy of that depth
-/// (the surface depth) and moving right, whose motion the G-buffer's
-/// motion holds under it (the Surface contract).
+/// order over one history pair with the stage's own parameters
+/// (`Params::new`): a static camera 10 m in front of a lit, traced floor
+/// facing it (the opaque depth), and, where a frame holds a receiver, a
+/// blended receiver 5 m away drawn over a copy of that depth (the surface
+/// depth) and moving right, whose motion the G-buffer's motion holds under
+/// it (the Surface contract).
 fn temporal_output(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     frames: &[TemporalFrame],
@@ -1382,8 +1385,8 @@ fn temporal_output(
         })
     };
     let projection = crate::perspective(std::f32::consts::FRAC_PI_2, 1., 0.1);
-    let [w, h] = size.map(|v| v as f32);
-    let [rw, rh] = reduced.map(|v| v as f32);
+    let [w, _] = size.map(|v| v as f32);
+    let mut camera_history = crate::view::history::CameraHistory::default();
     let covered = |receiver: Option<u32>, x: u32, y: u32| {
         receiver.is_some_and(|left| {
             (left..left + RECEIVER_WIDTH).contains(&x) && RECEIVER_ROWS.contains(&y)
@@ -1423,22 +1426,28 @@ fn temporal_output(
                 })
                 .collect::<Vec<_>>(),
         );
+        // The camera history and reflection camera of a frame rasterized
+        // with this jitter; count 0 restarts the view's history too.
+        let camera = crate::view::history::CameraFrame {
+            view: Mat4::IDENTITY,
+            projection,
+            jitter: frame.jitter.map(|pixels| 2. * pixels / w),
+        };
+        let history_frame =
+            camera_history.begin(camera, frame.count == 0, glam::DVec3::ZERO, 0., 0);
+        camera_history.finish(history_frame);
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
-            contents: bytemuck::bytes_of(&super::Params {
-                inverse_view_projection: projection.inverse().to_cols_array_2d(),
-                previous_view_projection: projection.to_cols_array_2d(),
-                eye: [0., 0., 0., 0.1],
-                full: [w, h, 1. / w, 1. / h],
-                reduced: [rw, rh, 1. / rw, 1. / rh],
-                frame: frame.count,
-                rays: 0,
-                traced: 0.49,
-                range: super::RANGE,
-                previous_near: 0.1,
-                fade: 0.1,
-                padding: [0; 2],
-            }),
+            contents: bytemuck::bytes_of(&super::Params::new(
+                &crate::view::reflection_camera::Camera::new(
+                    camera.view,
+                    camera.jittered_projection(),
+                ),
+                &history_frame,
+                frame.count,
+                [size, reduced],
+                [0.49, 0.1],
+            )),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -1526,6 +1535,7 @@ fn texels_a_receiver_uncovers_take_their_current_rays_whole() {
                 count: frame,
                 content: frame,
                 receiver: (receiver && frame < removed).then(|| receiver_left(frame)),
+                jitter: [0.; 2],
             })
             .collect::<Vec<_>>()
     };
@@ -1537,6 +1547,7 @@ fn texels_a_receiver_uncovers_take_their_current_rays_whole() {
             count: 0,
             content: removed,
             receiver: None,
+            jitter: [0.; 2],
         }],
     );
     let side = TEMPORAL_SIZE / super::DOWNSCALE;
@@ -1592,6 +1603,73 @@ fn texels_a_receiver_uncovers_take_their_current_rays_whole() {
         kept.len(),
         &kept[..kept.len().min(4)]
     );
+}
+
+/// Eight sub-pixel raster offsets in pixels, the Halton (2, 3) points less
+/// a half: a jitter sequence as temporal antialiasing gives a view.
+const JITTER: [[f32; 2]; 8] = [
+    [0., -1. / 6.],
+    [-0.25, 1. / 6.],
+    [0.25, -7. / 18.],
+    [-0.375, -1. / 18.],
+    [0.125, 5. / 18.],
+    [-0.125, -5. / 18.],
+    [0.375, 1. / 18.],
+    [-0.4375, 7. / 18.],
+];
+
+// Plausible defect: the stage hands the temporal pass each frame's camera
+// as it rasterized, so on a view at rest the reflection hit's reprojection
+// moves by the change of jitter (up to a full-resolution pixel, half a
+// traced texel) while the unjittered motion (M-20) says the texel did not
+// move; the hit's candidate wins every tie, the history is read between
+// texels and each texel's rays bleed into its neighbours'. With Wicked's
+// jittered matrices this fixture's texels ended up to 0.54 from the run
+// without jitter, of a range of 1. Oracle: equivalence. The fixture's rays,
+// depth and motion are the same whatever the jitter, as a view at rest
+// resolves them, and history is addressed without jitter, so the run whose
+// camera jitters must accumulate what the run whose camera does not
+// accumulates, at every texel. The parameters are the stage's own
+// (`Params::new`) for the reflection camera and camera history a jittered
+// frame has; 0.004 is four binary16 steps of the brightest radiance, 1.5.
+#[test]
+fn a_view_at_rest_accumulates_the_same_whatever_its_jitter() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let frames = |jittered: bool| {
+        JITTER
+            .iter()
+            .cycle()
+            .take(9)
+            .zip(0..)
+            .map(|(&jitter, count)| TemporalFrame {
+                count,
+                content: 0,
+                receiver: None,
+                jitter: if jittered { jitter } else { [0.; 2] },
+            })
+            .collect::<Vec<_>>()
+    };
+    let gpu = (&device, &queue);
+    let jittered = temporal_output(gpu, &frames(true));
+    let still = temporal_output(gpu, &frames(false));
+    let side = TEMPORAL_SIZE / super::DOWNSCALE;
+    let mut worst = 0f32;
+    for y in 0..side {
+        for x in 0..side {
+            let i = (y * side + x) as usize;
+            let moved = largest_difference(&jittered[i], &still[i]);
+            assert!(
+                moved < 0.004,
+                "texel ({x}, {y}) holds {:?} with jitter and {:?} without",
+                jittered[i],
+                still[i]
+            );
+            worst = worst.max(moved);
+        }
+    }
+    eprintln!("farthest a texel went from the run without jitter: {worst}");
 }
 
 /// The upsample fixture's full-resolution side; its floor's roughness,
@@ -1917,7 +1995,7 @@ fn upsampled_plane(
         label: None,
         contents: bytemuck::bytes_of(&super::Params {
             inverse_view_projection: projection.inverse().to_cols_array_2d(),
-            previous_view_projection: projection.to_cols_array_2d(),
+            reprojection: glam::Mat4::IDENTITY.to_cols_array_2d(),
             eye: [0., 0., 0., 0.1],
             full: [w, h, 1. / w, 1. / h],
             reduced: [rw, rh, 1. / rw, 1. / rh],
