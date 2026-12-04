@@ -5,11 +5,15 @@
 // its variance here) and ssr_upsampleCS.hlsl (bilateral upsample), with D_GGX
 // and V_SmithGGXCorrelated from brdf.hlsli, as Wicked's RT reflections run
 // them. Modified: translated to WGSL; alpha carries the share of rays that hit
-// (premultiplied radiance), weighted like colour; a pixel that traced nothing
+// (premultiplied radiance), weighted like colour, by the resolve's tone map
+// too, where Wicked's weighs colour alone (D-119); a pixel that traced nothing
 // contributes no weight; loads outside the grid are skipped or clamped where
-// HLSL would read zero; a resolve neighbour floors its offset pixel where
-// Wicked's int2 truncates, so one off the grid is skipped rather than
-// read as the edge pixel; the temporal pass keeps its own reduced-grid depth
+// HLSL would read zero; the resolve's first tap is the texel's own ray and
+// its others are scattered about the texel's centre, over a footprint that
+// narrows to nothing as roughness falls to 0, where Wicked scatters all four
+// about the texel's corner over at least two texels (D-119, at
+// world_resolve); a neighbour off the grid is skipped rather than read as
+// the edge pixel; the temporal pass keeps its own reduced-grid depth
 // history, and takes a traced surface under a blended receiver, where the
 // classification traced no ray and the motion is the receiver's, as
 // Wicked's temporal pass takes one that needs no reflection, storing no
@@ -80,13 +84,13 @@ fn world_d_ggx(roughness:f32,nh:f32)->f32 {
  let one=1.-nh*nh;
  let a=nh*roughness;
  let k=roughness/(one+a*a);
- return min(k*k*(1./WORLD_PI),65504.);
+ return min(k*k*(1./WORLD_PI),WORLD_HALF_MAX);
 }
 fn world_v_smith(roughness:f32,nv:f32,nl:f32)->f32 {
  let a2=roughness*roughness;
  let lambda_v=nl*sqrt((nv-a2*nv)*nv+a2);
  let lambda_l=nv*sqrt((nl-a2*nl)*nl+a2);
- return min(.5/(lambda_v+lambda_l),65504.);
+ return min(.5/(lambda_v+lambda_l),WORLD_HALF_MAX);
 }
 fn world_in_grid(p:vec2<i32>,size:vec4<f32>)->bool {
  return all(p>=vec2(0)) && all(p<vec2<i32>(size.xy));
@@ -99,21 +103,39 @@ fn world_in_grid(p:vec2<i32>,size:vec4<f32>)->bool {
 @group(0) @binding(20) var resolve_output:texture_storage_2d<rgba16float,write>;
 @group(0) @binding(21) var resolve_variance_output:texture_storage_2d<rgba16float,write>;
 @group(0) @binding(22) var reprojection_output:texture_storage_2d<r32float,write>;
-// A minimum size of the downscale factor.
-const RESOLVE_SPATIAL_SIZE_MIN_MAX:vec2<f32>=vec2(2.,8.);
+// The side, in tracing texels, of the square the resolve scatters its reused
+// rays over, at perceptual roughness 0 and from 0.2. Wicked's is 2 to 8
+// (ssr_resolveCS.hlsl 16, "good to have a min size as downsample scale"),
+// which reads a mirror's neighbours' rays into it; from 0, as DiligentFX's
+// spatial reconstruction takes its radius (lerp(0.0, SpatialReconstructionRadius,
+// saturate(5 * Roughness)), SSR_ComputeSpatialReconstruction.fx 137-138 at
+// f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b, Apache-2.0), a footprint under
+// one texel (roughness under 0.025) holds the texel's own ray alone (D-119).
+const RESOLVE_SPATIAL_SIZE_MIN_MAX:vec2<f32>=vec2(0.,8.);
 const RESOLVE_SPATIAL_RECONSTRUCTION_COUNT:u32=4u;
+// The weight a ray of unit direction `l`, drawn with density `pdf`, takes
+// in the resolve of a receiver of view `v`, normal `n`, perceptual
+// `roughness` and clamped n.v `nv`: the receiver's BRDF for it times n.l,
+// over that density (Wicked's GetWeight). A ray straight back along the
+// view has no half vector to take the BRDF at, and no weight.
+fn world_ray_weight(l:vec3<f32>,pdf:f32,v:vec3<f32>,n:vec3<f32>,roughness:f32,nv:f32)->f32 {
+ let sum=l+v;
+ if dot(sum,sum)<=0. {
+  return 0.;
+ }
+ let h=normalize(sum);
+ let nh=clamp(dot(n,h),0.,1.);
+ let nl=clamp(dot(n,l),0.,1.);
+ let alpha=clamp(roughness,WORLD_MIN_ROUGHNESS,1.)*clamp(roughness,WORLD_MIN_ROUGHNESS,1.);
+ let brdf=world_v_smith(alpha,nv,nl)*world_d_ggx(alpha,nh)*nl;
+ return brdf/max(pdf,.00001);
+}
 fn world_resolve_weight(neighbor:vec2<i32>,v:vec3<f32>,n:vec3<f32>,roughness:f32,nv:f32)->f32 {
  let direction_pdf=textureLoad(ray_direction_pdf,neighbor,0);
  if direction_pdf.w<=0. {
   return 0.;
  }
- let l=normalize(direction_pdf.xyz);
- let h=normalize(l+v);
- let nh=clamp(dot(n,h),0.,1.);
- let nl=clamp(dot(n,l),0.,1.);
- let alpha=clamp(roughness,WORLD_MIN_ROUGHNESS,1.)*clamp(roughness,WORLD_MIN_ROUGHNESS,1.);
- let brdf=world_v_smith(alpha,nv,nl)*world_d_ggx(alpha,nh)*nl;
- return brdf/max(direction_pdf.w,.00001);
+ return world_ray_weight(normalize(direction_pdf.xyz),direction_pdf.w,v,n,roughness,nv);
 }
 // Hammersley with a random shift (Wicked ssr_resolveCS.hlsl).
 fn world_hammersley(index:u32,count:u32,random:vec2<u32>)->vec2<f32> {
@@ -153,8 +175,16 @@ fn world_hammersley(index:u32,count:u32,random:vec2<u32>)->vec2<f32> {
  var closest_length=0.;
  let random=hash33(vec3(id.xy,world.frame)).xy;
  for(var i=0u;i<RESOLVE_SPATIAL_RECONSTRUCTION_COUNT;i++) {
-  let offset=(world_hammersley(i,RESOLVE_SPATIAL_RECONSTRUCTION_COUNT,random)-vec2(.5))*spatial;
-  let neighbor=vec2<i32>(floor(vec2<f32>(p)+offset));
+  // The first tap is the texel's own ray, the one drawn for this receiver;
+  // the others scatter about the texel's centre, so a footprint under one
+  // texel reads no other and a wider one reaches as far each way. Wicked
+  // scatters all four about the texel's corner (ssr_resolveCS.hlsl
+  // 126-128), half a texel up and left of it (D-119).
+  var offset=vec2(0.);
+  if i>0u {
+   offset=(world_hammersley(i,RESOLVE_SPATIAL_RECONSTRUCTION_COUNT,random)-vec2(.5))*spatial;
+  }
+  let neighbor=vec2<i32>(floor(vec2<f32>(p)+.5+offset));
   if !world_in_grid(neighbor,world.reduced) {
    continue;
   }
@@ -163,8 +193,13 @@ fn world_hammersley(index:u32,count:u32,random:vec2<u32>)->vec2<f32> {
    continue;
   }
   let weight=world_resolve_weight(neighbor,v,n,receiver.roughness,nv)*world_same_depth(neighbor_depth,receiver.depth);
-  var color=min(textureLoad(ray_indirect,neighbor,0),vec4(65504.));
-  color=vec4(color.rgb/(1.+luminance(color.rgb)),color.a);
+  // Tone mapped whole: the share of rays that hit takes the weight its
+  // premultiplied radiance takes, where Wicked's takes colour alone
+  // (ssr_resolveCS.hlsl 136 and 152), so the round trip is an average of
+  // whole samples weighted by 1 / (1 + luminance) and a bright hit counts
+  // for as little of the coverage as of the radiance (D-119).
+  var color=min(textureLoad(ray_indirect,neighbor,0),vec4(WORLD_HALF_MAX));
+  color/=1.+luminance(color.rgb);
   result+=color*weight;
   weight_sum+=weight;
   // Weighted incremental variance.
@@ -181,12 +216,12 @@ fn world_hammersley(index:u32,count:u32,random:vec2<u32>)->vec2<f32> {
  var variance=0.;
  if weight_sum>0. {
   result/=weight_sum;
-  result=vec4(result.rgb/(1.-luminance(result.rgb)),result.a);
+  result/=1.-luminance(result.rgb);
   variance=s/weight_sum;
  }
  // Post-projection depth of the reflected point, for hit reprojection.
  let reprojection=reflection_virtual_depth(receiver.depth,distance(world.eye.xyz,position),closest_length);
- textureStore(resolve_output,p,clamp(result,vec4(.00001),vec4(65504.)));
+ textureStore(resolve_output,p,clamp(result,vec4(.00001),vec4(WORLD_HALF_MAX)));
  textureStore(resolve_variance_output,p,vec4(variance));
  textureStore(reprojection_output,p,vec4(reprojection));
 }

@@ -1946,6 +1946,13 @@ last, after everything it may use, and refuses a directive in it.
   glossy strip, which traces many, in either form; on the portable path it is unchanged on that
   route and 0.015 ms (4 %) more over the strip, where the full-screen
   trace's skipped pixels were already cheap.
+  A ray's direction and the density it is drawn with have one owner,
+  `world_reflections_lobe.wgsl`: the density is the reflected direction's,
+  capped at binary16's largest value, which the resolve divides the ray's
+  BRDF by. The resolve's first tap is the texel's own ray, its others are
+  scattered about the texel's centre over a footprint that starts at
+  nothing at roughness 0, and its tone map weighs a ray's coverage with
+  its radiance ([D-119](decisions.md)).
   A planar reflector's picture is a third method
   (`stages/reflections/planar`), which runs after the screen-space method
   and before world-space rays in the frames the view shows a reflector

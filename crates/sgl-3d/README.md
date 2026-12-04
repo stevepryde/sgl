@@ -1439,7 +1439,14 @@ its rays, so a frame with no such pixel pays the classification (about
 costs about 0.21 ms there with its denoise passes, with or without hardware
 ray tracing, against 0.35 ms before with it, on the streaming example, which
 traces no world-space ray. Wicked Engine's RT reflection resolve, temporal and
-bilateral upsample passes denoise the rays. The result is
+bilateral upsample passes denoise the rays, the resolve with three departures
+([D-119](../../specs/decisions.md)): a reused ray is weighed by the density of
+its reflected direction, as DiligentFX's SSR stores it, where Wicked stores
+its half vector's; a pixel's first tap is its own ray and the others scatter
+about it over a footprint that narrows to nothing as roughness falls to 0, so
+a mirror (roughness under 0.025) resolves its own ray alone; and the tone map
+that holds a very bright hit back weighs its coverage with its radiance, as
+Crystal's resolve does. The result is
 premultiplied radiance with the share of rays that hit in alpha, and it composites as
 `ssr.rgb + (world.rgb + environment * (1 - world.a)) * (1 - ssr.a)`, so misses
 keep the probe and sky specular. Under `Moving` a static nearest hit also keeps

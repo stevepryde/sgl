@@ -8,6 +8,8 @@ use crate::shading::RayQueryForm;
 use crate::{Backdrop, Camera, FrameInput, InstanceState, Mobility, Scene, test_support};
 use glam::{Mat4, Vec3};
 
+mod resolve;
+
 const SIZE: [u32; 2] = [64, 64];
 
 // Plausible defect: the world resolve adds a Euclidean hit length to axial

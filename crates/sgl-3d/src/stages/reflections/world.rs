@@ -153,7 +153,11 @@ impl Targets {
                 hdr,
                 storage | wgpu::TextureUsages::COPY_SRC,
             ),
-            direction_pdf: half("world reflection direction and pdf", hdr, storage),
+            direction_pdf: half(
+                "world reflection direction and pdf",
+                hdr,
+                storage | wgpu::TextureUsages::COPY_SRC,
+            ),
             length: half("world reflection ray length", float, storage),
             resolve: half("world reflection resolve", hdr, storage),
             resolve_variance: half("world reflection resolve variance", hdr, storage),
@@ -259,6 +263,12 @@ pub(crate) static COMMON: shading::Module = shading::Module {
     source: sgl_post_fx::embed_wgsl!("world/world_reflections_common.wgsl"),
     deps: &[&shading::GBUFFER, &shading::DEPTH, &shading::HASH],
 };
+/// The direction a ray takes and the density it is drawn with.
+pub(crate) static LOBE: shading::Module = shading::Module {
+    name: "world_reflections_lobe",
+    source: sgl_post_fx::embed_wgsl!("world/world_reflections_lobe.wgsl"),
+    deps: &[&COMMON],
+};
 /// The trace, a compute pass over the classification's ray list: the lit
 /// layout at group 0 (the camera's ray-hit group, with the installed
 /// probes), the scene at group 1 and its receivers, list and targets at
@@ -274,6 +284,7 @@ pub(crate) static TRACE: shading::Module = shading::Module {
         &shading::SHADOW_MASK_NONE,
         &shading::CONTACT_SHADOW_NONE,
         &COMMON,
+        &LOBE,
     ],
 };
 /// The entry point the trace's pipelines are created with.
@@ -630,6 +641,13 @@ impl WorldReflections {
     /// tracing grid's size.
     pub(crate) fn test_radiance(&self) -> (&wgpu::TextureView, [u32; 2]) {
         (&self.targets.indirect, self.targets.reduced)
+    }
+
+    /// The trace's direction target, as the last frame left it: each listed
+    /// tracing pixel's ray direction and, in alpha, the density it was
+    /// drawn with, 0 where the classification listed no ray.
+    pub(crate) fn test_direction_pdf(&self) -> &wgpu::TextureView {
+        &self.targets.direction_pdf
     }
 }
 

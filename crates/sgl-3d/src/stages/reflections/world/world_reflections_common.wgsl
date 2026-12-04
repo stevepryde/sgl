@@ -53,6 +53,9 @@ const WORLD_TRACE_THREADS:u32=64u;
 const WORLD_GROUP_ROW:u32=64u;
 const WORLD_PI:f32=3.14159265359;
 const WORLD_FLT_MAX:f32=3.402823466e+38;
+// The largest finite binary16 value, which the stage's Rgba16Float targets
+// hold: a larger one stores +infinity.
+const WORLD_HALF_MAX:f32=65504.;
 // Wicked surfaceHF.hlsli min_roughness.
 const WORLD_MIN_ROUGHNESS:f32=0.045;
 

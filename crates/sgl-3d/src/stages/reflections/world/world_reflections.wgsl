@@ -3,9 +3,9 @@
 // from Wicked Engine (revision 2ff1d9e7b36091d6edf9f823af77e6bc9af20e3b,
 // MIT, see LICENSE-wicked.txt): shaders/rtreflectionCS.hlsl, traced through
 // the scene ray function set (the portable scene BVH, as ddgi_raytraceCS.hlsl
-// traces Wicked's software BVH, or the hardware path's TLAS), with
-// ReflectionDir_GGX, ImportanceSampleVisibleGGX, GetTangentBasis and
-// SampleDisk from stochasticSSRHF.hlsli. Modified: translated to WGSL; hits
+// traces Wicked's software BVH, or the hardware path's TLAS), each ray's
+// direction and density from stochasticSSRHF.hlsli
+// (world_reflections_lobe.wgsl). Modified: translated to WGSL; hits
 // are shaded as raster shades surfaces (surface_ray.wgsl); rays test all
 // scene geometry and reach what `Settings::world_space_reflections` says:
 // `Moving`, the closest moving hit, then static any-hit visibility to that
@@ -35,54 +35,6 @@
 // moving objects alone.
 override world_reach_all:bool;
 
-// Bias used on the GGX importance sample when denoising, to remove part of the
-// tail that creates much more noise.
-const WORLD_GGX_IMPORTANCE_SAMPLE_BIAS:f32=0.1;
-
-// Duff et al. 2017, "Building an Orthonormal Basis, Revisited".
-fn world_tangent_basis(z:vec3<f32>)->mat3x3<f32> {
- let s=select(-1.,1.,z.z>=0.);
- let a=-1./(s+z.z);
- let b=z.x*z.y*a;
- return mat3x3(vec3(1.+s*a*z.x*z.x,s*b,-s*z.x),vec3(b,s+a*z.y*z.y,-z.y),z);
-}
-fn world_sample_disk(xi:vec2<f32>)->vec2<f32> {
- let theta=2.*WORLD_PI*xi.x;
- let radius=sqrt(xi.y);
- return radius*vec2(cos(theta),sin(theta));
-}
-// Heitz 2018, "Sampling the GGX Distribution of Visible Normals".
-fn world_sample_visible_ggx(disk:vec2<f32>,roughness:f32,v:vec3<f32>)->vec4<f32> {
- let alpha=clamp(roughness,WORLD_MIN_ROUGHNESS,1.)*clamp(roughness,WORLD_MIN_ROUGHNESS,1.);
- let alpha2=alpha*alpha;
- let vh=normalize(vec3(alpha*v.xy,v.z));
- let t0=select(vec3(1.,0.,0.),normalize(cross(vec3(0.,0.,1.),vh)),vh.z<0.9999);
- let t1=cross(vh,t0);
- var p=disk;
- let s=.5+.5*vh.z;
- p.y=(1.-s)*sqrt(1.-p.x*p.x)+s*p.y;
- var h=p.x*t0+p.y*t1+sqrt(clamp(1.-dot(p,p),0.,1.))*vh;
- h=normalize(vec3(alpha*h.xy,max(0.,h.z)));
- let nv=v.z;
- let nh=h.z;
- let vh_dot=dot(v,h);
- let f=(nh*alpha2-nh)*nh+1.;
- let d=alpha2/(WORLD_PI*f*f);
- let masking=2.*nv/(sqrt(nv*(nv-nv*alpha2)+alpha2)+nv);
- return vec4(h,masking*vh_dot*d/nv);
-}
-fn world_reflection_ggx(v:vec3<f32>,n:vec3<f32>,roughness_in:f32,random:vec2<f32>)->vec4<f32> {
- let roughness=clamp(roughness_in,WORLD_MIN_ROUGHNESS,1.);
- if roughness>.05 {
-  let basis=world_tangent_basis(n);
-  let tangent_v=transpose(basis)*v;
-  var xi=random;
-  xi.y=mix(xi.y,0.,WORLD_GGX_IMPORTANCE_SAMPLE_BIAS);
-  let h=world_sample_visible_ggx(world_sample_disk(xi),roughness,tangent_v);
-  return vec4(reflect(-v,basis*h.xyz),h.w);
- }
- return vec4(reflect(-v,n),1.);
-}
 struct WorldRay {
  indirect:vec4<f32>,
  direction_pdf:vec4<f32>,

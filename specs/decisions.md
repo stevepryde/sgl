@@ -3289,3 +3289,104 @@ Use the [current specs](README.md) for implementation and the
   passes know a receiver by the linear depth they have read, 0 for none,
   so a receiver exactly on an orthographic camera's own plane reads as
   none, which the filter already gave no weight from the pixels about it.
+- **D-119** Decision, 2026-12-05 (#962): world-space rays' resolve departs
+  from Wicked Engine's in three places: a ray is stored with the density of
+  its reflected direction, where Wicked stores its half vector's; the
+  resolve's tone map weighs a ray's coverage with its radiance; and a
+  texel's first tap is its own ray, the others scattered about its centre
+  over a footprint that starts at nothing.
+  The stage is Wicked's RT reflections (2ff1d9e, unchanged in these lines
+  at 4323a33): one GGX-sampled ray a tracing pixel, then `ssr_resolveCS`,
+  which gives each texel four neighbouring rays weighed by the texel's
+  BRDF for the ray over the density the ray was drawn with.
+  The density. `ImportanceSampleVisibleGGX` (`stochasticSSRHF.hlsli`
+  115-116) returns the visible normals' density of the half vector,
+  D_v(h) = G1(v) (v.h) D(h) / n.v, and the resolve divides a ray's BRDF by
+  it. The ray is the reflection about h, whose density over directions is
+  D_v(h) / (4 v.h) (Heitz 2018, "Sampling the GGX Distribution of Visible
+  Normals"; the Jacobian is Walter et al. 2007's), so Wicked's weights are
+  out by 4 v.h, each ray by its own: a quarter of the weight at normal
+  incidence, 12 times it at a view cosine of 0.02, and since a texel's
+  weights are normalised, its rays count against each other by the ratio
+  of their v.h, which is far from 1 on a rough receiver seen at a grazing
+  angle. DiligentFX's SSR, the same resolve, stores the direction's density
+  (`SSR_ComputeIntersection.fx` 269-276 at f26cfe5, Apache-2.0: `G1 * D /
+  (4.0 * NdotV + FLT_EPS)`), as Crystal does. SGL3D now stores
+  G1(v) D(h) / (4 n.v) in the form Wicked's G1 reduces it to,
+  D(h) / (2 (n.v + sqrt(n.v^2 (1 - alpha^2) + alpha^2))), which divides by
+  neither cosine: finite at the horizon, where a view under it is read, and
+  with D's denominator taken from the half vector's tangent components,
+  since 1 - n.h^2 loses its digits beside the normal of a narrow lobe. The
+  direction's density passes binary16 where the half vector's did not (its
+  peak under 51 000 at the mirror threshold): to 1 / (2 pi roughness^6)
+  at the horizon, 9.0 million at roughness 0.051, so below roughness 0.116
+  the stored value is capped at 65 504, which a store would otherwise turn
+  into +infinity and a weight of 0 where the device rounds to nearest. At
+  normal incidence nothing is capped (12 732 at most). A reused ray straight
+  back along the receiver's view, which has no half vector, weighs nothing.
+  The tone map. The resolve divides each ray's colour by 1 + luminance
+  before the weighted mean and multiplies the mean back (`ssr_resolveCS.hlsl`
+  136 and 152), which is the mean with each ray's weight divided by
+  1 + its luminance: a firefly counts for little. Wicked applies it to
+  colour alone, so coverage (the share of rays that hit, by which SGL3D's
+  radiance is premultiplied and which leaves the rest to probes and sky)
+  kept the plain weights: a texel that read one hit of luminance 143 and
+  three misses resolved a coverage of 0.25 around radiance worth 0.0023 of
+  its rays, taking a quarter of the fallback off the composite for next to
+  nothing. All four channels now take the weight, as Crystal's resolve does
+  (DFX-16, DFX-17 in `sgl-post-fx/PROVENANCE.md`).
+  The taps. Wicked scatters four Hammersley taps over a square of 2 texels
+  at roughness 0 to 8 at 0.2 (`resolveSpatialSizeMinMax`), placed from the
+  texel's corner (`int2 neighborCoord = DTid.xy + offset`, 126-128), so the
+  square lies half a texel up and left of the texel, a mirror reads the
+  texels above and left of it, and at 8 texels the texel's own ray, the one
+  drawn for this receiver's view and normal, is seldom among the four.
+  SGL3D's first tap is the texel's own ray; the other three are scattered
+  about the texel's centre; and the square starts at 0, as DiligentFX's
+  radius does (`lerp(0.0, SpatialReconstructionRadius, saturate(5 *
+  Roughness))`, `SSR_ComputeSpatialReconstruction.fx` 137-138, with the
+  pixel's centre as the origin) and Crystal's with it. A footprint under
+  one texel, roughness under 0.025, holds the texel's own ray alone.
+  Measured on an Apple M5 in the stage's own passes
+  (`stages/reflections/world/tests/resolve.rs`). The density: over 2400
+  samples of the lobe's function (roughness 0.051 to 0.7, views from the
+  normal to under the horizon) it is the papers' D_v(h) / (4 v.h) to 7
+  parts in 10 million, 138 of them capped, the largest of those 7.1
+  million; in a frame through the renderer the densities stored for 1536
+  rays of a roughness 0.3 floor are within 1.5% of it for the direction
+  stored beside each, which binary16 keeps to 1%, and of 912 rays of a
+  roughness 0.051 floor seen towards the horizon 123 sit at the cap, where
+  Wicked's density reached none. The resolve, over a 32 by 32 tracing grid
+  whose rays share one direction and density, so that taps weigh the same:
+  a mirror's texel resolved another ray than its own at 1004 of 1024
+  texels before (roughness 0) and at none after (0 and 0.02); at roughness
+  0.2, of 136 texels that hit among misses, 70 resolved with no ray that
+  hit before, their own included, and none after; and among dim hits,
+  hits 400 times brighter and misses, coverage now stays within 0.0005 of
+  the share of rays the radiance holds, where it was up to 0.73 from it.
+  No pass gains a load, a tap or a loop, so the passes were not timed.
+  Checked and left as Wicked's: the upsample's blur visits the centre
+  pixel once in each of its two directions at weight 1
+  (`ssr_upsampleCS.hlsl` 56-97), which is the mean of a horizontal and a
+  vertical bilateral blur and no double count.
+  Rejected: dividing Wicked's value by 4 max(v.h, 1e-5), the audit's form
+  (the same density above 1e-5, 0 below it, where the ray would take the
+  resolve's largest weight); storing the density scaled down so that
+  nothing is capped (a second meaning for the channel, and a wide lobe's
+  smallest densities would fall into binary16's subnormals); a footprint
+  held at 0 up to the mirror threshold and raised from there (no engine
+  does, and it narrows the footprint between roughness 0.05 and 0.2); keeping
+  Wicked's four scattered taps and adding the own ray as a fifth (a
+  fifth load a texel for what the first tap gives).
+  Accepted limits: where the density is capped (roughness under 0.116,
+  towards the horizon, near the lobe's peak) a ray weighs more than its
+  BRDF over its density by the ratio of the two, up to 138 at the horizon
+  at roughness 0.051, so a near-mirror's resolve there leans to its
+  sharpest rays; a mirror between roughness 0.025 and 0.05 still reuses
+  rays up to a texel away, weighed by its BRDF; the three scattered taps
+  can land on the texel itself, which then counts twice, as any tap could
+  repeat before.
+  Rationale: the resolve is a ratio estimator, right only when each ray is
+  divided by the density it was drawn with and every channel of a sample
+  takes the same weight; and the ray drawn for the receiver is the one
+  sample that estimator has for it.
