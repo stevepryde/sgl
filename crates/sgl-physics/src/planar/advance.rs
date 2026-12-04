@@ -8,13 +8,14 @@ use super::manifold::posed;
 use super::toi::{core, reach, sweep_slop, swept};
 use super::{Body, Contact, Toi};
 use crate::convex::d2::{Rot, Sweep, cross, dot, rotate, sweep_transform};
+use crate::convex::is_unit;
 use crate::shape::Shape;
 use crate::space;
 
 /// The most impacts one [`advance`] resolves, the cap [`Settings`] may
-/// lower. Each costs a time of impact for every pair. A pile-up of ten
-/// cars resolves in a few dozen; past the cap the rest of the step moves
-/// without impacts and the separation sorts out what overlaps.
+/// lower. Each costs at most a time of impact for every pair. A pile-up of
+/// ten cars resolves in a few dozen; past the cap the rest of the step
+/// moves without impacts and the separation sorts out what overlaps.
 pub const MAX_IMPACTS: usize = 64;
 
 /// The most passes [`advance`]'s separation makes over the pairs, the cap
@@ -149,6 +150,29 @@ impl Moving {
         self.rotation = pose.q;
     }
 
+    /// Whether it is where `other` is, heading and moving as `other` is
+    /// over the rest of the step, to the bit: then every pair it is in
+    /// meets as it did.
+    fn same_as(&self, other: &Self) -> bool {
+        let bits = |body: &Self| {
+            [
+                body.moved.x,
+                body.moved.y,
+                body.moved_by_end.x,
+                body.moved_by_end.y,
+                body.rotation.c,
+                body.rotation.s,
+                body.rotation_by_end.c,
+                body.rotation_by_end.s,
+                body.body.velocity.x,
+                body.body.velocity.y,
+                body.body.spin,
+            ]
+            .map(f32::to_bits)
+        };
+        bits(self) == bits(other)
+    }
+
     /// Restarts its motion from where it is, with its velocity and spin,
     /// over the `left` seconds that remain, and says whether that motion is
     /// finite: its velocity and spin, the turn they give, and where it ends,
@@ -195,9 +219,13 @@ struct Found {
 /// `settings.max_impacts` times; the rest of the step then moves without
 /// impacts. A pair counts when it approaches at the contact faster than
 /// the rounding of its speeds there and can respond along the normal; a
-/// pair touching at the start that is parting is passed; a pair whose time
-/// of impact fails is bumped where it is known clear, when it approaches
-/// there. A bump elsewhere leaves a body's own motion as it was. Then whatever
+/// pair touching at the start that is parting is passed; a pair that
+/// overlaps (spawned so, landing on another as `collide` turns true, or
+/// left so by a cap) is bumped where it stands, at its
+/// [`manifold`](super::manifold)'s contact, when it approaches there; a
+/// pair whose time of impact fails is bumped where it is known clear, when
+/// it approaches there. A bump elsewhere leaves a body's own motion as it
+/// was. Then whatever
 /// overlaps (pairs the step left overlapping or that overlapped at the
 /// start) is pushed apart along its [`manifold`](super::manifold) to a slop
 /// apart, split by inverse mass, pair by pair in passes, at most
@@ -229,12 +257,19 @@ struct Found {
 /// only by its own velocity; and when the separation ends before its cap,
 /// no pair overlaps by more than rounding. Not guaranteed: stacking,
 /// joints, resting contact (a pair pressed together is bumped once a step
-/// and pushed apart when it sinks in), or a pair whose time of impact
-/// fails or that the caps leave overlapping. Every pair is tested, which
+/// and pushed apart when it sinks in), a pair whose time of impact
+/// fails or that the caps leave overlapping, or a body that starts a step
+/// more than half way through another, whose way out is then the far
+/// side. Every pair is tested, which
 /// suits the tens of bodies a race has: a step runs at most
 /// `(max_impacts + 1) * n * (n - 1) / 2` times of impact and
-/// `max_separation_passes * n * (n - 1) / 2` manifolds for `n` bodies, and
-/// allocates only for the bodies and the impacts.
+/// `max_separation_passes * n * (n - 1) / 2` manifolds for `n` bodies.
+/// After its first impact it keeps each pair's answer for as long as
+/// neither body moves, turns or is bumped, so the impacts of a pile-up
+/// that come at one instant search only the pairs of the two bodies just
+/// bumped; the answers are the ones searching again would give, to the
+/// bit. It allocates for the bodies, the impacts and, in a step with an
+/// impact, one answer a pair.
 ///
 /// A `dt` that is not positive and finite changes nothing.
 ///
@@ -262,12 +297,20 @@ pub fn advance(
 
     // The fraction of the step done.
     let mut now = 0.0f32;
+    // What the searches after the first keep of each pair's answer: a step
+    // without an impact searches once and keeps nothing.
+    let mut known = Known::default();
     for _ in 0..settings.max_impacts {
-        let Some(found) = earliest(&moving, &collide) else {
+        let Some(found) = earliest(&moving, &collide, &mut known) else {
             break;
         };
-        for body in &mut moving {
+        if known.pairs.is_empty() {
+            known = Known::of(moving.len());
+        }
+        for (at, body) in moving.iter_mut().enumerate() {
+            let before = *body;
             body.advance(found.fraction);
+            known.keep_if_same(at, &before, body);
         }
         now += found.fraction * (1.0 - now);
         let left = (1.0 - now) * dt;
@@ -291,6 +334,8 @@ pub fn advance(
             moving[j].bumped(bumped.velocity_b, bumped.spin_b, left),
         ) {
             (Some(after_a), Some(after_b)) => {
+                known.keep_if_same(i, &moving[i], &after_a);
+                known.keep_if_same(j, &moving[j], &after_b);
                 moving[i] = after_a;
                 moving[j] = after_b;
             }
@@ -301,6 +346,8 @@ pub fn advance(
                 if after_a.is_none() {
                     moving.remove(i);
                 }
+                // The bodies' places in the order have changed.
+                known = Known::of(moving.len());
                 continue;
             }
         }
@@ -330,9 +377,69 @@ pub fn advance(
     impacts
 }
 
+/// What the search for the earliest impact last found for each pair, kept
+/// while neither of its bodies has moved, turned or been bumped since, to
+/// the bit: a pair's answer ([`meeting`]) depends on its two bodies alone,
+/// so it stands until one of them changes, and reading it gives what
+/// searching again would.
+///
+/// Most of a pile-up's impacts are at one instant (bodies pressed
+/// together, each bump setting off the next), where advancing the bodies
+/// moves none of them and a bump changes two: the next search then works
+/// out the pairs those two are in and reads the rest.
+#[derive(Default)]
+struct Known {
+    /// For the pair `(i, j)` of the bodies in order, `i < j`, at
+    /// `j * (j - 1) / 2 + i`. Empty when nothing is kept.
+    pairs: Vec<Kept>,
+    bodies: usize,
+}
+
+/// What is kept of one pair.
+#[derive(Clone, Copy)]
+enum Kept {
+    /// Nothing: not searched since one of its bodies changed.
+    Unsearched,
+    /// What [`meeting`] answered.
+    Answer(Option<(f32, Contact)>),
+}
+
+impl Known {
+    /// Nothing known yet of the pairs of `bodies` bodies.
+    fn of(bodies: usize) -> Self {
+        Self {
+            pairs: vec![Kept::Unsearched; bodies * bodies.saturating_sub(1) / 2],
+            bodies,
+        }
+    }
+
+    /// Where the pair `(i, j)`, `i < j`, is kept.
+    fn pair(i: usize, j: usize) -> usize {
+        j * (j - 1) / 2 + i
+    }
+
+    /// Forgets every pair body `at` is in, unless the body is `after` what
+    /// it was `before`, to the bit.
+    fn keep_if_same(&mut self, at: usize, before: &Moving, after: &Moving) {
+        if self.pairs.is_empty() || after.same_as(before) {
+            return;
+        }
+        for other in 0..self.bodies {
+            if other != at {
+                let (i, j) = (other.min(at), other.max(at));
+                self.pairs[Self::pair(i, j)] = Kept::Unsearched;
+            }
+        }
+    }
+}
+
 /// The earliest impact over the rest of the step among the pairs that may
 /// collide, the first pair in body order among equals.
-fn earliest(moving: &[Moving], collide: &impl Fn(&Moving, &Moving) -> bool) -> Option<Found> {
+fn earliest(
+    moving: &[Moving],
+    collide: &impl Fn(&Moving, &Moving) -> bool,
+    known: &mut Known,
+) -> Option<Found> {
     let mut best: Option<Found> = None;
     for (i, a) in moving.iter().enumerate() {
         for (j, b) in moving.iter().enumerate().skip(i + 1) {
@@ -340,36 +447,79 @@ fn earliest(moving: &[Moving], collide: &impl Fn(&Moving, &Moving) -> bool) -> O
                 // Nothing comes before the start, and ties go to the first.
                 return best;
             }
-            if (a.body.fixed() && b.body.fixed()) || !collide(a, b) {
-                continue;
-            }
-            let rel = b.start - a.start;
-            let (sweep_a, sweep_b) = (a.sweep(Vec2::ZERO), b.sweep(rel));
-            let slop = sweep_slop(&a.body.shape, &sweep_a, &b.body.shape, &sweep_b);
-            if apart_throughout(a, &sweep_a, b, &sweep_b, slop) {
-                continue;
-            }
-            let (Toi::Hit { fraction, contact }
-            | Toi::Failed {
-                fraction,
-                contact: Some(contact),
-            }) = swept(&a.body.shape, &sweep_a, &b.body.shape, &sweep_b, slop)
-            else {
+            let found = match known.pairs.get_mut(Known::pair(i, j)) {
+                Some(Kept::Answer(found)) => *found,
+                Some(kept) => {
+                    let found = meeting(a, b, collide);
+                    *kept = Kept::Answer(found);
+                    found
+                }
+                None => meeting(a, b, collide),
+            };
+            let Some((fraction, contact)) = found else {
                 continue;
             };
             if best.as_ref().is_some_and(|best| fraction >= best.fraction) {
                 continue;
             }
-            if approaching(a, &sweep_a, b, &sweep_b, fraction, &contact) {
-                best = Some(Found {
-                    pair: (i, j),
-                    fraction,
-                    contact,
-                });
-            }
+            best = Some(Found {
+                pair: (i, j),
+                fraction,
+                contact,
+            });
         }
     }
     best
+}
+
+/// When in the rest of the step `a` and `b` meet in a way [`advance`]
+/// bumps, and where: `None` for a pair that cannot collide, stays apart,
+/// or is not approaching where it meets.
+fn meeting(
+    a: &Moving,
+    b: &Moving,
+    collide: &impl Fn(&Moving, &Moving) -> bool,
+) -> Option<(f32, Contact)> {
+    if (a.body.fixed() && b.body.fixed()) || !collide(a, b) {
+        return None;
+    }
+    let rel = b.start - a.start;
+    let (sweep_a, sweep_b) = (a.sweep(Vec2::ZERO), b.sweep(rel));
+    let slop = sweep_slop(&a.body.shape, &sweep_a, &b.body.shape, &sweep_b);
+    if apart_throughout(a, &sweep_a, b, &sweep_b, slop) {
+        return None;
+    }
+    let (fraction, contact) = match swept(&a.body.shape, &sweep_a, &b.body.shape, &sweep_b, slop) {
+        Toi::Hit { fraction, contact }
+        | Toi::Failed {
+            fraction,
+            contact: Some(contact),
+        } => (fraction, contact),
+        // Already overlapping: met where it stands, by the way out its
+        // manifold gives.
+        Toi::Overlapping => (0.0, overlapping(a, &sweep_a, b, &sweep_b)?),
+        _ => return None,
+    };
+    approaching(a, &sweep_a, b, &sweep_b, fraction, &contact).then_some((fraction, contact))
+}
+
+/// Where a pair that overlaps at the start of its sweeps meets: its
+/// manifold's contact there, as a hit's is ([`swept`]), in the sweeps'
+/// frame. `None` when the manifold has no direction (two balls at one
+/// point), which no bump can act along.
+fn overlapping(a: &Moving, sweep_a: &Sweep, b: &Moving, sweep_b: &Sweep) -> Option<Contact> {
+    let (manifold, slop) = posed(
+        &a.body.shape,
+        sweep_a.c1,
+        sweep_a.q1,
+        &b.body.shape,
+        sweep_b.c1,
+        sweep_b.q1,
+    )?;
+    is_unit(manifold.normal).then(|| Contact {
+        point: manifold.centre(slop),
+        normal: manifold.normal,
+    })
 }
 
 /// Whether the circles that hold each body over the rest of its motion

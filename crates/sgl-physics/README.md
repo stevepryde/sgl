@@ -299,7 +299,10 @@ body to it, bumps that pair and carries on, at most `MAX_IMPACTS` (64)
 times a step, then pushes apart whatever still overlaps, and returns the
 impacts in time order (ids, when, where, normal, impulse) for a crunch, a
 score or a broken combo. Its `collide` closure leaves out pairs apart in
-height (a bridge over a road). A bump keeps momentum, adds no energy at
+height (a bridge over a road). A pair that already overlaps and is closing
+(a car spawned in another, or landing on one as `collide` turns true) is
+bumped at once, so it does not drive on through. A bump keeps momentum,
+adds no energy at
 restitution 1 or below, and is the game's to scale; handling stays the
 game's. A turn by `spin * dt` follows Box2D's rotation step, which turns by
 `atan(spin * dt)`: keep an exact angle in the game if it matters. Contact is

@@ -961,3 +961,587 @@ fn no_finite_body_ends_non_finite() {
         }
     }
 }
+
+/// A box of half-extents `half` and mass 1 heading along +x, or a fixed
+/// one when `free` is false.
+fn boxed(id: u64, half: Vec2, at: Vec2, velocity: Vec2, free: bool) -> Body {
+    Body {
+        id,
+        shape: Shape::Box { half },
+        position: at,
+        heading: v2(1.0, 0.0),
+        velocity,
+        spin: 0.0,
+        inverse_mass: if free { 1.0 } else { 0.0 },
+        inverse_inertia: if free {
+            planar::box_inverse_inertia(1.0, half)
+        } else {
+            0.0
+        },
+    }
+}
+
+/// Defect: a pair that overlaps at the start of a step and is closing is
+/// never bumped (its time of impact answers `Overlapping`, which the step
+/// passed over), so it keeps closing through the step and only its
+/// positions are pushed apart. Oracle: physics.md 20 (an overlapping pair
+/// that approaches at its manifold's contact is bumped where it stands, at
+/// that instant; whatever still overlaps is then pushed a slop apart, split
+/// by inverse mass; a shuffled slice gives the same, bit for bit) and a
+/// head-on collision of equal masses worked by hand. Two boxes 2 by 1 of
+/// mass 1 on the x axis, their centres 1.8 apart (0.2 deep), the first
+/// moving at 3 toward the second at rest, for a tenth of a second. Their
+/// faces meet flat on the axis, so nothing spins; the surfaces are at
+/// x = 1 and x = 0.8, the contact midway at (0.9, 0) with the normal +x.
+/// Without restitution both leave at 1.5 with an impulse of 1.5, move
+/// 0.15, and are pushed 0.2 and a slop (a hundredth of the half-length,
+/// 0.01) apart, half each: centres at 0.045 and 2.055. With restitution 1
+/// they swap speeds with an impulse of 3: the first stays at 0, the second
+/// moves 0.3 to 2.1, clear, so nothing is pushed.
+#[wasm_bindgen_test(unsupported = test)]
+fn an_overlapping_pair_that_approaches_is_bumped_where_it_stands() {
+    let half = v2(1.0, 0.5);
+    let start = [
+        boxed(1, half, v2(0.0, 0.0), v2(3.0, 0.0), true),
+        boxed(2, half, v2(1.8, 0.0), Vec2::ZERO, true),
+    ];
+    // Restitution, the speeds after, the impulse and the centres after.
+    let cases = [
+        (0.0, [1.5, 1.5], 1.5, [0.045, 2.055]),
+        (1.0, [0.0, 3.0], 3.0, [0.0, 2.1]),
+    ];
+    for (restitution, speeds, impulse, centres) in cases {
+        let settings = Settings::new(restitution, 0.5);
+        let mut bodies = start;
+        let impacts = planar::advance(&mut bodies, 0.1, &settings, |_, _| true);
+        let why = format!("restitution {restitution}: {impacts:?}, {bodies:?}");
+        assert_eq!(impacts.len(), 1, "{why}");
+        let impact = impacts[0];
+        assert_eq!((impact.a, impact.b, impact.time), (1, 2, 0.0), "{why}");
+        assert!((impact.normal - v2(1.0, 0.0)).length() < 1e-6, "{why}");
+        assert!((impact.point - v2(0.9, 0.0)).length() < 1e-5, "{why}");
+        assert!((impact.impulse - impulse).abs() < 1e-5, "{why}");
+        for (body, (speed, centre)) in bodies.iter().zip(speeds.into_iter().zip(centres)) {
+            assert!((body.velocity - v2(speed, 0.0)).length() < 1e-5, "{why}");
+            assert!((body.position - v2(centre, 0.0)).length() < 1e-5, "{why}");
+            assert_eq!((body.spin, body.heading), (0.0, v2(1.0, 0.0)), "{why}");
+        }
+        let mut reversed = [start[1], start[0]];
+        let again = planar::advance(&mut reversed, 0.1, &settings, |_, _| true);
+        assert_eq!(again, impacts, "{why}");
+        assert_eq!([reversed[1], reversed[0]], bodies, "{why}");
+    }
+}
+
+/// Defect: a body that starts a step inside a thin wall and moving into it
+/// (spawned there, or landing on it: `collide` turning true for a pair
+/// already overlapping in the plane) crosses the wall's middle within the
+/// step, so the separation pushes it out the far side still at speed: it
+/// has passed through. Oracle: the wall is solid, and physics.md 20 (an
+/// overlapping pair that approaches is bumped where it stands; a body with
+/// zero inverse mass and inertia is never moved). A fixed rail 0.2 thick
+/// along y and a car 2 long of mass 1 whose nose is 0.05 into the rail's
+/// face, driving into it at 30, 80 and 200 a second, from either side, at
+/// 60 steps a second: at 80 it would move 1.33, past the rail's middle.
+/// The car is bumped at once, along the rail's face normal toward the car,
+/// with the impulse that stops it (its mass times its speed), and ends on
+/// the side it came from, clear of the rail, not moving into it. Then the
+/// landing: an airborne car (`collide` false) crosses the rail's face
+/// during one step and lands (`collide` true) in the next, and ends that
+/// step on the side it came from.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_fast_body_that_starts_in_a_thin_wall_does_not_come_out_the_far_side() {
+    let settings = Settings::new(0.0, 0.0);
+    let rail = boxed(1, v2(0.1, 5.0), Vec2::ZERO, Vec2::ZERO, false);
+    for side in [-1.0f32, 1.0] {
+        for speed in [30.0f32, 80.0, 200.0] {
+            for y in [0.0f32, 1.7, -3.2] {
+                let car = boxed(
+                    2,
+                    v2(1.0, 0.5),
+                    v2(side * 1.05, y),
+                    v2(-side * speed, 0.0),
+                    true,
+                );
+                let mut bodies = [car, rail];
+                let impacts = planar::advance(&mut bodies, 1.0 / 60.0, &settings, |_, _| true);
+                let why = format!("side {side}, speed {speed}, y {y}: {impacts:?}, {bodies:?}");
+                assert_eq!(impacts.len(), 1, "{why}");
+                let impact = impacts[0];
+                assert_eq!((impact.a, impact.b, impact.time), (1, 2, 0.0), "{why}");
+                assert!((impact.normal - v2(side, 0.0)).length() < 1e-6, "{why}");
+                assert!((impact.impulse - speed).abs() < 1e-4 * speed, "{why}");
+                let after = bodies[0];
+                // Its near face is beyond the rail's, on its own side.
+                assert!(side * after.position.x - 1.0 > 0.1, "{why}");
+                assert!(side * after.position.x - 1.0 < 0.1 + 0.02, "{why}");
+                assert!(after.velocity.length() < 1e-4 * speed, "{why}");
+                assert_eq!(bodies[1], rail, "{why}");
+            }
+        }
+    }
+    // Airborne at 80 a second from 2.3 short of the rail's middle: after
+    // one step its nose is at 0.033, past the rail's near face at -0.1.
+    let mut bodies = [
+        boxed(2, v2(1.0, 0.5), v2(-2.3, 0.4), v2(80.0, 0.0), true),
+        rail,
+    ];
+    let flown = planar::advance(&mut bodies, 1.0 / 60.0, &settings, |_, _| false);
+    assert!(flown.is_empty(), "{flown:?}");
+    assert!(
+        bodies[0].position.x + 1.0 > -0.1 && bodies[0].position.x < 0.0,
+        "{bodies:?}"
+    );
+    let landed = planar::advance(&mut bodies, 1.0 / 60.0, &settings, |_, _| true);
+    assert_eq!(landed.len(), 1, "{landed:?}");
+    assert_eq!(landed[0].time, 0.0, "{landed:?}");
+    assert!(bodies[0].position.x + 1.0 < -0.1, "{bodies:?}");
+    assert!(bodies[0].velocity.length() < 1e-2, "{bodies:?}");
+}
+
+/// Defect: an overlapping pair bumped though it is not closing (parting,
+/// at rest, moving together, or sliding past), which would hold a pair the
+/// separation is pushing apart, or turn its sliding into a bounce. Oracle:
+/// physics.md 20 (a pair counts when it approaches at the contact; a bump
+/// leaves a pair already parting unchanged; only bumps change velocities).
+/// The boxes of the head-on case, 0.2 deep, at rest, parting, moving
+/// together and sliding along their faces: no impact, every velocity and
+/// spin as it was to the bit, and the pair a slop (0.01) apart in x after
+/// the step, having moved by its own velocities and the push.
+#[wasm_bindgen_test(unsupported = test)]
+fn an_overlapping_pair_that_is_not_approaching_is_only_pushed_apart() {
+    let half = v2(1.0, 0.5);
+    let velocities = [
+        (Vec2::ZERO, Vec2::ZERO),
+        (v2(-2.0, 0.0), v2(1.0, 0.0)),
+        (v2(4.0, 1.0), v2(4.0, 1.0)),
+        (v2(0.0, 2.0), v2(0.0, -1.0)),
+        (v2(1.0, 0.5), v2(1.5, 0.0)),
+    ];
+    for (first, second) in velocities {
+        let start = [
+            boxed(1, half, v2(0.0, 0.0), first, true),
+            boxed(2, half, v2(1.8, 0.0), second, true),
+        ];
+        let mut bodies = start;
+        let impacts = planar::advance(&mut bodies, 0.02, &Settings::new(0.5, 0.5), |_, _| true);
+        let why = format!("{first:?}, {second:?}: {impacts:?}, {bodies:?}");
+        assert!(impacts.is_empty(), "{why}");
+        for (after, before) in bodies.iter().zip(&start) {
+            assert_eq!(after.velocity, before.velocity, "{why}");
+            assert_eq!((after.spin, after.heading), (0.0, v2(1.0, 0.0)), "{why}");
+            let unpushed = before.position.y + before.velocity.y * 0.02;
+            assert!((after.position.y - unpushed).abs() < 1e-6, "{why}");
+        }
+        // The faces are 2 apart when the boxes touch.
+        let apart = f64::from(bodies[1].position.x) - f64::from(bodies[0].position.x) - 2.0;
+        let parted = f64::from(second.x - first.x) * 0.02 - 0.2;
+        let expected = if parted < 0.0 { 0.01 } else { parted };
+        assert!((apart - expected).abs() < 1e-5, "{apart}: {why}");
+    }
+}
+
+/// Defect: the bump of an overlapping pair worked from the wrong contact:
+/// its normal, its point, or the instant, so a pair closing at an angle is
+/// left closing, bounces along another line, or is bumped after it has
+/// sunk further in. Oracle: two discs, whose contact is their line of
+/// centres whatever their spins (the levers lie along the normal), worked
+/// in `f64` from physics.md 20: the unit normal `n` from the first centre
+/// to the second, the point midway between the surfaces on it, the closing
+/// speed `c = (v_b - v_a) · n`; when `c` is negative the impulse is
+/// `j = -(1 + e) c / (1 / m_a + 1 / m_b)` along `n` (no friction), at time
+/// 0, and each leaves with `v ∓ j n / m` and its spin; when it is positive
+/// nothing is bumped. Either way each centre then moves by its velocity for
+/// the step,
+/// and a pair still overlapping is pushed apart along its line of centres
+/// to a slop apart (a hundredth of the smaller radius), split by inverse
+/// mass. 300 seeded pairs of discs overlapping by a twentieth to a half of
+/// the smaller radius, far from the origin too; those within a thousandth
+/// of their speeds of neither closing nor parting are left out.
+#[wasm_bindgen_test(unsupported = test)]
+fn overlapping_discs_are_bumped_along_their_line_of_centres() {
+    let mut rng = Rng::new(0x0991_2001);
+    let (mut bumped, mut passed) = (0, 0);
+    for case in 0..300 {
+        let radii = [rng.range(0.3, 1.2), rng.range(0.3, 1.2)];
+        let masses = [rng.range(0.5, 3.0), rng.range(0.5, 3.0)];
+        let least = radii[0].min(radii[1]);
+        let deep = rng.range(0.05, 0.5) * least;
+        let origin: Vec2 = if case % 4 == 0 {
+            rng.vector(-900.0, 900.0)
+        } else {
+            rng.vector(-5.0, 5.0)
+        };
+        let toward = heading(&mut rng);
+        let centres = [origin, origin + toward * (radii[0] + radii[1] - deep)];
+        let restitution = if case % 3 == 0 {
+            0.0
+        } else {
+            rng.range(0.0, 1.0)
+        };
+        let dt = 1.0 / 60.0;
+        let start: [Body; 2] = core::array::from_fn(|i| Body {
+            id: 10 + i as u64,
+            shape: Shape::Ball { radius: radii[i] },
+            position: centres[i],
+            heading: heading(&mut rng),
+            velocity: rng.vector(-6.0, 6.0),
+            spin: rng.range(-4.0, 4.0),
+            inverse_mass: 1.0 / masses[i],
+            inverse_inertia: planar::disc_inverse_inertia(masses[i], radii[i]),
+        });
+
+        // The contract, in `f64`, from the bodies as `f32` holds them.
+        let at = start.map(|b| flat::p(b.position));
+        let v = start.map(|b| flat::p(b.velocity));
+        let r = start.map(|b| match b.shape {
+            Shape::Ball { radius } => f64::from(radius),
+            _ => unreachable!(),
+        });
+        let inverse = start.map(|b| f64::from(b.inverse_mass));
+        let between = flat::sub(at[1], at[0]);
+        let n = flat::scale(between, 1.0 / length(between));
+        let closing = flat::dot(flat::sub(v[1], v[0]), n);
+        let speeds = length(v[0]) + length(v[1]);
+        if closing.abs() < 1e-3 * speeds {
+            continue;
+        }
+        let j = if closing < 0.0 {
+            -(1.0 + f64::from(restitution)) * closing / (inverse[0] + inverse[1])
+        } else {
+            0.0
+        };
+        let after = [
+            flat::sub(v[0], flat::scale(n, j * inverse[0])),
+            flat::add(v[1], flat::scale(n, j * inverse[1])),
+        ];
+        let mut ends = [
+            flat::add(at[0], flat::scale(after[0], f64::from(dt))),
+            flat::add(at[1], flat::scale(after[1], f64::from(dt))),
+        ];
+        let line = flat::sub(ends[1], ends[0]);
+        let overlap = r[0] + r[1] - length(line);
+        if overlap > 0.0 {
+            let push = overlap + r[0].min(r[1]) / 100.0;
+            let along = flat::scale(line, 1.0 / length(line));
+            let total = inverse[0] + inverse[1];
+            ends[0] = flat::sub(ends[0], flat::scale(along, push * inverse[0] / total));
+            ends[1] = flat::add(ends[1], flat::scale(along, push * inverse[1] / total));
+        }
+
+        let settings = Settings::new(restitution, 0.0);
+        let mut bodies = start;
+        let impacts = planar::advance(&mut bodies, dt, &settings, |_, _| true);
+        let why = format!("case {case}: closing {closing}, {impacts:?}, {start:?} -> {bodies:?}");
+        // Rounding of `f32` at the bodies' coordinates and speeds.
+        let far = f64::from(origin.x.abs().max(origin.y.abs())).max(1.0);
+        let (near, fast) = (2e-6 * far.max(4.0), 1e-4);
+        if closing < 0.0 {
+            bumped += 1;
+            assert_eq!(impacts.len(), 1, "{why}");
+            let impact = impacts[0];
+            assert_eq!((impact.a, impact.b, impact.time), (10, 11, 0.0), "{why}");
+            assert!(length(flat::sub(flat::p(impact.normal), n)) < 1e-5, "{why}");
+            let on_a = flat::add(at[0], flat::scale(n, r[0]));
+            let on_b = flat::sub(at[1], flat::scale(n, r[1]));
+            let midway = flat::scale(flat::add(on_a, on_b), 0.5);
+            assert!(
+                length(flat::sub(flat::p(impact.point), midway)) < near,
+                "{why}"
+            );
+            assert!(
+                (f64::from(impact.impulse) - j).abs() < 1e-4 * j.max(1.0),
+                "{why}"
+            );
+        } else {
+            passed += 1;
+            assert!(impacts.is_empty(), "{why}");
+        }
+        for i in 0..2 {
+            assert!(
+                length(flat::sub(flat::p(bodies[i].velocity), after[i])) < fast,
+                "{why}"
+            );
+            assert!((bodies[i].spin - start[i].spin).abs() < 1e-5, "{why}");
+            assert!(
+                length(flat::sub(flat::p(bodies[i].position), ends[i])) < near,
+                "body {i} ends {:?}, not {:?}: {why}",
+                bodies[i].position,
+                ends[i]
+            );
+        }
+    }
+    assert!(
+        bumped >= 80 && passed >= 80,
+        "{bumped} bumped, {passed} not"
+    );
+}
+
+/// The angular momentum of free bodies about the origin, in `f64`, with
+/// each body where `at` puts it.
+fn angular_momentum(bodies: &[Body], at: &[Body]) -> f64 {
+    bodies
+        .iter()
+        .zip(at)
+        .map(|(b, placed)| {
+            let m = 1.0 / f64::from(b.inverse_mass);
+            let i = 1.0 / f64::from(b.inverse_inertia);
+            m * flat::cross(flat::p(placed.position), flat::p(b.velocity)) + i * f64::from(b.spin)
+        })
+        .sum()
+}
+
+/// Defect: the bump of an overlapping pair of any shapes applied with
+/// levers from the wrong frame or the wrong body (the contact is worked
+/// relative to the pair's first body), which makes momentum, angular
+/// momentum or energy, or leaves the pair closing at the contact it
+/// reports. Oracle: the physical laws in `f64` and physics.md 20 (a bump
+/// keeps momentum and angular momentum and never adds energy at
+/// restitution at most 1; the pair is never left approaching along the
+/// normal; an impact's point is midway between the two surfaces). Random
+/// pairs of boxes, balls, capsules and polygons, spinning, placed to
+/// overlap by a twentieth to a third of the smaller one's least reach,
+/// near the origin and far from it. Each pair that is bumped is bumped
+/// once, at time 0, along a unit normal, at a point no further from either
+/// shape than half their overlap and a slop (it is midway between a point
+/// of each surface, which are no further apart than the shapes overlap);
+/// total momentum, and angular momentum about the origin with the
+/// bodies where they stood (a bump at time 0 acts there), are kept; energy
+/// does not grow; and the velocities it leaves do not close at that point
+/// along that normal.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_bump_of_overlapping_shapes_keeps_the_laws_at_its_contact() {
+    let mut rng = Rng::new(0x0991_2002);
+    let mut bumped = 0;
+    for case in 0..400 {
+        let origin: Vec2 = if case % 4 == 0 {
+            rng.vector(-300.0, 300.0)
+        } else {
+            rng.vector(-5.0, 5.0)
+        };
+        let mut start = [body(&mut rng, 21, origin), body(&mut rng, 22, origin)];
+        // Slide the second away along a random line until the pair
+        // overlaps by the depth wanted, by bisection on the shapes in f64.
+        let line = heading(&mut rng);
+        let placed = |b: &Body| place(&b.shape, flat::p(b.position), unit(b.heading));
+        let least = |b: &Body| {
+            let h = b.shape.half_extents();
+            f64::from(h.x.min(h.y)).max(0.1)
+        };
+        let deep = f64::from(rng.range(0.05, 0.33)) * least(&start[0]).min(least(&start[1]));
+        let (mut near, mut far) = (0.0f32, 6.0f32);
+        for _ in 0..40 {
+            let middle = 0.5 * (near + far);
+            start[1].position = origin + line * middle;
+            if separation(&placed(&start[0]), &placed(&start[1])) < -deep {
+                near = middle;
+            } else {
+                far = middle;
+            }
+        }
+        start[1].position = origin + line * near;
+        let gap = separation(&placed(&start[0]), &placed(&start[1]));
+        if !(gap < -0.5 * deep && gap > -2.0 * deep) {
+            continue;
+        }
+        let restitution = rng.range(0.0, 1.0);
+        let settings = Settings::new(restitution, rng.range(0.0, 1.0));
+        let mut bodies = start;
+        let impacts = planar::advance(&mut bodies, 1.0 / 240.0, &settings, |_, _| true);
+        let why = format!("case {case}: {impacts:?}, {start:?} -> {bodies:?}");
+        if impacts.is_empty() {
+            for (after, before) in bodies.iter().zip(&start) {
+                assert_eq!(
+                    (after.velocity, after.spin),
+                    (before.velocity, before.spin),
+                    "{why}"
+                );
+            }
+            continue;
+        }
+        bumped += 1;
+        assert_eq!(impacts.len(), 1, "{why}");
+        let impact = impacts[0];
+        assert_eq!((impact.a, impact.b, impact.time), (21, 22, 0.0), "{why}");
+        let n = flat::p(impact.normal);
+        assert!((length(n) - 1.0).abs() < 1e-5, "{why}");
+        let point = flat::p(impact.point);
+        let probe = place(&Shape::Ball { radius: 0.0 }, point, (1.0, 0.0));
+        let far_off = f64::from(origin.x.abs().max(origin.y.abs())).max(1.0);
+        let reach = 0.5 * -gap + slop(&start[0].shape, &start[1].shape) + 1e-5 * far_off;
+        for b in &start {
+            let off = separation(&placed(b), &probe);
+            assert!(off < reach, "the point is {off} off body {}: {why}", b.id);
+        }
+
+        let (e0, p0, _) = totals(&start);
+        let (e1, p1, _) = totals(&bodies);
+        let speed = start
+            .iter()
+            .map(|b| {
+                let v = length(flat::p(b.velocity)) + f64::from(b.spin.abs()) * 2.0;
+                v / f64::from(b.inverse_mass)
+            })
+            .sum::<f64>()
+            .max(1.0);
+        assert!(length(flat::sub(p1, p0)) < 1e-5 * speed, "momentum: {why}");
+        assert!(e1 <= e0 * (1.0 + 1e-5) + 1e-9, "energy {e0} -> {e1}: {why}");
+        let (l0, l1) = (
+            angular_momentum(&start, &start),
+            angular_momentum(&bodies, &start),
+        );
+        assert!(
+            (l1 - l0).abs() < 1e-5 * speed * far_off.max(4.0),
+            "angular momentum {l0} -> {l1}: {why}"
+        );
+        // The speed of each body's material at the point, and how fast the
+        // pair closes there along the normal.
+        let at_point = |b: &Body, from: &Body| {
+            let lever = flat::sub(point, flat::p(from.position));
+            let w = f64::from(b.spin);
+            flat::add(flat::p(b.velocity), (-w * lever.1, w * lever.0))
+        };
+        let closing = |set: &[Body; 2]| {
+            flat::dot(
+                flat::sub(at_point(&set[1], &start[1]), at_point(&set[0], &start[0])),
+                n,
+            )
+        };
+        let (before, after) = (closing(&start), closing(&bodies));
+        assert!(before < 0.0, "bumped while parting at {before}: {why}");
+        assert!(
+            after > -1e-4 * speed,
+            "left closing at {after} (from {before}): {why}"
+        );
+    }
+    assert!(bumped >= 100, "{bumped} pairs bumped");
+}
+
+/// A disc of radius 0.5 and mass 1 on the x axis.
+fn disc(id: u64, x: f32, speed: f32) -> Body {
+    Body {
+        id,
+        shape: Shape::Ball { radius: 0.5 },
+        position: v2(x, 0.0),
+        heading: v2(1.0, 0.0),
+        velocity: v2(speed, 0.0),
+        spin: 0.0,
+        inverse_mass: 1.0,
+        inverse_inertia: planar::disc_inverse_inertia(1.0, 0.5),
+    }
+}
+
+/// Defect: a pair's answer kept across a bump that changed one of its
+/// bodies: a pair read as "touching, not approaching" before its
+/// neighbour was struck is never looked at again, so a bump stops at the
+/// first body of a row instead of passing down it. Oracle: physics.md 20
+/// (a kept answer stands only while neither body has moved, turned or
+/// been bumped; impacts in time order, ties to the pair first in body
+/// order) and the elastic collision of equal masses in a line, worked by
+/// hand: each bump hands the whole speed on with an impulse of mass times
+/// speed. Four equal discs in a row a slop (0.005) apart, touching, the
+/// end one driven at 3 into the rest at restitution 1: three impacts, all
+/// at time 0, down the row; the three discs behind are left at rest where
+/// they were and the far one leaves at 3. Numbered both ways along the
+/// row, so the bump runs up the body order and down it: down it, each
+/// pair struck was searched, and found idle, before its body was bumped.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_bump_passes_down_a_row_of_touching_discs_at_one_instant() {
+    let settings = Settings::new(1.0, 0.0);
+    for ids in [[1u64, 2, 3, 4], [4, 3, 2, 1], [2, 4, 1, 3]] {
+        // The row along +x; the first is driven into the others.
+        let start: Vec<Body> = (0..4)
+            .map(|k| disc(ids[k], k as f32 * 1.005, if k == 0 { 3.0 } else { 0.0 }))
+            .collect();
+        let mut bodies = start.clone();
+        let impacts = planar::advance(&mut bodies, 0.01, &settings, |_, _| true);
+        let why = format!("ids {ids:?}: {impacts:?}, {bodies:?}");
+        assert_eq!(impacts.len(), 3, "{why}");
+        for (k, impact) in impacts.iter().enumerate() {
+            let (struck, striker) = (ids[k + 1], ids[k]);
+            assert_eq!(
+                (impact.a, impact.b),
+                (struck.min(striker), struck.max(striker)),
+                "{why}"
+            );
+            assert_eq!(impact.time, 0.0, "{why}");
+            assert!((impact.impulse - 3.0).abs() < 1e-5, "{why}");
+            // From the lower id toward the higher.
+            let along = if striker < struck { 1.0 } else { -1.0 };
+            assert!((impact.normal - v2(along, 0.0)).length() < 1e-6, "{why}");
+            let between = (k as f32 + 0.5) * 1.005;
+            assert!((impact.point - v2(between, 0.0)).length() < 1e-5, "{why}");
+        }
+        for k in 0..3 {
+            assert!(bodies[k].velocity.length() < 1e-5, "{why}");
+            assert!(
+                (bodies[k].position - start[k].position).length() < 1e-6,
+                "{why}"
+            );
+        }
+        assert!((bodies[3].velocity - v2(3.0, 0.0)).length() < 1e-5, "{why}");
+        let moved = bodies[3].position - start[3].position;
+        assert!((moved - v2(0.03, 0.0)).length() < 1e-6, "{why}");
+    }
+}
+
+/// Defect: a pair's answer kept across a move: the time a pair was found
+/// to meet at, read again after every body has been advanced to an
+/// earlier impact elsewhere, is a fraction of a rest of the step that is
+/// no longer the rest, so the pair is bumped late, overlapping. Oracle:
+/// physics.md 20 (a kept answer stands only while neither body has
+/// moved; contact is the surfaces within three quarters to one and a
+/// quarter slops; impacts in time order) and uniform motion: two discs of
+/// radius 0.5 closing head-on at `c` from a gap `g` come within a slop
+/// (0.005) after `(g - 0.005) / c`, to within a quarter of a slop over
+/// `c`. Three such pairs in lanes 50 apart, closing at 8, with gaps that
+/// bring them together 0.2, 0.4 and 0.6 of the way through a step of a
+/// tenth of a second, the last of them first in body order, so its answer
+/// is found and kept while the others are bumped: three impacts at those
+/// times, each pair leaving with its speeds exchanged (equal masses,
+/// restitution 1).
+#[wasm_bindgen_test(unsupported = test)]
+fn pairs_in_separate_lanes_are_bumped_at_their_own_times() {
+    let (dt, closing, slop) = (0.1f32, 8.0f32, 0.005f32);
+    // Each lane's pair of ids and when, in the step, it meets.
+    for lanes in [
+        [((1, 2), 0.6), ((3, 4), 0.2), ((5, 6), 0.4)],
+        [((1, 2), 0.2), ((3, 4), 0.4), ((5, 6), 0.6)],
+        [((1, 6), 0.4), ((2, 5), 0.6), ((3, 4), 0.2)],
+    ] {
+        let mut start = Vec::new();
+        for (lane, ((left, right), when)) in lanes.into_iter().enumerate() {
+            let gap = slop + closing * dt * when;
+            let y = lane as f32 * 50.0;
+            for (id, x, speed) in [
+                (left, -0.5 - 0.5 * gap, 0.5 * closing),
+                (right, 0.5 + 0.5 * gap, -0.5 * closing),
+            ] {
+                start.push(Body {
+                    position: v2(x, y),
+                    ..disc(id, 0.0, speed)
+                });
+            }
+        }
+        let mut bodies = start.clone();
+        let impacts = planar::advance(&mut bodies, dt, &Settings::new(1.0, 0.0), |_, _| true);
+        let why = format!("{lanes:?}: {impacts:?}");
+        let mut expected = lanes;
+        expected.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert_eq!(impacts.len(), 3, "{why}");
+        for (impact, ((a, b), when)) in impacts.iter().zip(expected) {
+            assert_eq!((impact.a, impact.b), (a, b), "{why}");
+            // A quarter of a slop either way, as a share of the step.
+            let band = 0.25 * slop / (closing * dt);
+            assert!((impact.time - when).abs() <= band + 1e-5, "{why}");
+            assert!((impact.impulse - closing).abs() < 1e-4, "{why}");
+            assert!((impact.normal - v2(1.0, 0.0)).length() < 1e-6, "{why}");
+        }
+        for (after, before) in bodies.iter().zip(&start) {
+            assert!(
+                (after.velocity + before.velocity).length() < 1e-4,
+                "{after:?}: {why}"
+            );
+        }
+    }
+}

@@ -18,7 +18,8 @@ use crate::space;
 /// [`HeightField`](crate::HeightField) was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SurfaceError {
-    /// A position, height, cell size or origin is not finite.
+    /// A position, height, cell size or origin is not finite, or a height
+    /// field reaches further along x and z together than `f32` holds.
     NotFinite,
     /// The index count is not a multiple of three, or an index names no
     /// position.
@@ -116,22 +117,30 @@ impl Edge {
 
     /// How the triangle `own`, along its edge from corner `at` to the next,
     /// meets the neighbour whose third corner is `other`.
+    ///
+    /// The answer is a matter of directions alone, so every vector is
+    /// brought to a largest component of 1 ([`sized`]) before it is dotted
+    /// or squared: a mesh's seams are the same at any size its triangles
+    /// have area at, where the fourth power of an edge's length, which the
+    /// unscaled test compared, overflows from edges about `4e9` long and is
+    /// lost to underflow below about `1e-11`.
     pub(crate) fn between(own: &[Vec3; 3], at: usize, other: Vec3) -> Self {
         let (a, b, c) = (own[at], own[(at + 1) % 3], own[(at + 2) % 3]);
-        let along = b - a;
+        let along = sized(b - a);
         let across = |p: Vec3| {
-            let v = p - a;
-            v - along * (dot(v, along) / dot(along, along))
+            let v = sized(p - a);
+            sized(v - along * (dot(v, along) / dot(along, along)))
         };
         // The triangle's own third corner and the neighbour's, each across
         // the edge from it, and the triangle's normal.
         let (inward, outward) = (across(c), across(other));
-        let normal = cross(own[1] - own[0], own[2] - own[0]);
+        let normal = sized(cross(sized(own[1] - own[0]), sized(own[2] - own[0])));
         let (rise, run) = (dot(outward, normal), -dot(outward, inward));
         let (normal_length, inward_length) =
             (dot(normal, normal).sqrt(), dot(inward, inward).sqrt());
         // `rise / |normal|` is how far the neighbour leaves the plane and
-        // `run / |inward|` how far it carries on across the edge.
+        // `run / |inward|` how far it carries on across the edge, each as a
+        // share of `outward`'s length.
         if run > 0.0 && rise.abs() * inward_length <= FLAT_BEND * run * normal_length {
             Self::Flat
         } else if rise > 0.0 {
@@ -141,6 +150,19 @@ impl Edge {
         } else {
             Self::Ridge
         }
+    }
+}
+
+/// `v` over its largest component's magnitude, so that component is 1 or
+/// -1: a dot product or a square of such vectors cannot overflow, and its
+/// largest terms cannot underflow. A vector with no length is returned as
+/// it is.
+fn sized(v: Vec3) -> Vec3 {
+    let largest = space::largest_abs(v);
+    if largest > 0.0 {
+        Vec3::new(v.x / largest, v.y / largest, v.z / largest)
+    } else {
+        v
     }
 }
 
@@ -339,6 +361,76 @@ mod tests {
             id,
         );
         assert!(sliver.is_some());
+    }
+
+    /// Defect: a seam read by its size and not its shape: the test compared
+    /// fourth powers of an edge's length, which overflow for a large
+    /// triangle (a 45 degree crease read as flat: `inf <= inf`) and
+    /// underflow for a small one (`0 <= 0`), and divided by an edge's
+    /// squared length, zero for a tiny one. Oracle: the geometry, which has
+    /// no scale. A unit right triangle in the xz plane, its normal along
+    /// +y, and a neighbour across its edge along x whose third corner
+    /// stands at an angle from the triangle's plane, worked in `f64`:
+    /// within 5 degrees of the plane (Jolt's active-edge threshold,
+    /// [`FLAT_BEND`]) the seam is flat, past it a valley on the side the
+    /// neighbour rises toward, and a neighbour folded back onto the
+    /// triangle is a ridge. The same at every size from `1e-30` to `1e18`,
+    /// the largest a triangle is kept at being about `1.3e19`, and with the
+    /// neighbour a thousand times larger or smaller than the triangle.
+    #[wasm_bindgen_test(unsupported = test)]
+    #[allow(clippy::cast_possible_truncation)]
+    fn a_seam_is_read_the_same_at_every_size() {
+        // The triangle a = (0, 0, 0), b = (1, 0, 0), c = (0, 0, -1): its
+        // normal `(b - a) x (c - a)` is +y, and its inside is toward -z.
+        // The neighbour's third corner is `reach` from the edge's middle,
+        // at an angle up from straight on across the edge (+z), given in
+        // tenths of a degree.
+        let seam = |size: f64, reach: f64, tenths: i32| {
+            let narrow = |x: f64, y: f64, z: f64| {
+                Vec3::new((x * size) as f32, (y * size) as f32, (z * size) as f32)
+            };
+            let own = [
+                narrow(0.0, 0.0, 0.0),
+                narrow(1.0, 0.0, 0.0),
+                narrow(0.0, 0.0, -1.0),
+            ];
+            // Folded back exactly: `sin` of a rounded pi is not zero.
+            let (sin, cos) = if tenths == 1800 {
+                (0.0, -1.0)
+            } else {
+                (f64::from(tenths) / 10.0).to_radians().sin_cos()
+            };
+            Edge::between(&own, 0, narrow(0.5, reach * sin, reach * cos))
+        };
+        let cases = [
+            (0, Edge::Flat),
+            (30, Edge::Flat),
+            (-45, Edge::Flat),
+            (55, Edge::ValleyAbove),
+            (-70, Edge::ValleyBelow),
+            (450, Edge::ValleyAbove),
+            (-450, Edge::ValleyBelow),
+            (900, Edge::ValleyAbove),
+            (1350, Edge::ValleyAbove),
+            (-1700, Edge::ValleyBelow),
+            (1800, Edge::Ridge),
+        ];
+        for size in [1.0, 1e10, 1e-12, 1e18, 1e-30, 8_589_934_592.0, 3e-23] {
+            for reach in [1.0, 1e3, 1e-3] {
+                // A neighbour larger than a triangle of the largest size
+                // would be dropped as having no area to `f32`.
+                if size * reach > 1e18 {
+                    continue;
+                }
+                for (tenths, expected) in cases {
+                    assert_eq!(
+                        seam(size, reach, tenths),
+                        expected,
+                        "size {size}, reach {reach}, {tenths} tenths of a degree"
+                    );
+                }
+            }
+        }
     }
 
     /// Defect: the swept test leaves out a box the sweep reaches, so a

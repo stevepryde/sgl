@@ -689,7 +689,12 @@ surfaces (#922) is planned in #914 and is not available until it lands.
       rest of the step then moves without impacts. A pair counts when it
       approaches at the contact faster than 64 units in the last place of
       its speeds there and can respond along the normal; a pair touching
-      at the start that is parting is passed; a failed time of impact
+      at the start that is parting is passed; a pair that overlaps, at the
+      start of the step or where an earlier impact of it left the bodies
+      (spawned so, landing on another as `collide` turns true, left so by
+      a cap), is bumped where it stands, at that instant, at its
+      manifold's contact (its normal, and the point a hit takes) when it
+      approaches there (D-107); a failed time of impact
       stops the pair where it is clear when it approaches there. An impact
       elsewhere leaves a body's own motion as it was. Then whatever
       overlaps is pushed apart along its manifold to a slop apart, split
@@ -721,14 +726,23 @@ surfaces (#922) is planned in #914 and is not available until it lands.
       rounding. Every pair is tested, which suits the tens of bodies a
       race has: a step runs at most `(max_impacts + 1) n (n - 1) / 2` times
       of impact and `max_separation_passes n (n - 1) / 2` manifolds for `n`
-      bodies, and allocates only for the bodies and the impacts.
+      bodies. A pair's answer (when it meets, where, and whether it
+      approaches) depends on its two bodies alone, so after a step's first
+      impact each answer is kept for as long as neither body has moved,
+      turned or been bumped, to the bit, and read where searching again
+      would give the same: the impacts of a pile-up that come at one
+      instant search only the pairs of the two bodies just bumped (D-107).
+      A step allocates for the bodies, the impacts and, once it has an
+      impact, one answer a pair.
     - **Guaranteed and not.** Guaranteed: impacts in time order; a body
       with zero inverse mass moves only by its own velocity; and when the
       separation ends before its cap, no pair overlaps by more than
       rounding. Not guaranteed: stacking, joints or resting contact (a pair
       pressed together is bumped once a step and pushed apart when it
-      sinks in), and a pair the caps or a failed time of impact leave
-      overlapping.
+      sinks in), a pair the caps or a failed time of impact leave
+      overlapping, and a body that starts a step more than half way
+      through another: its manifold's normal then leads out the far side,
+      so it is not approaching along it and is pushed out there.
 21. **Moving colliders.** A game moves its colliders itself, each step,
     before it steps the bodies near them: it sets a collider's `position`
     and its `velocity`, in world units per second, so `velocity * dt` is
@@ -853,6 +867,9 @@ surfaces (#922) is planned in #914 and is not available until it lands.
       from the floor); it is a ridge when the neighbour bends away beyond
       that (a ledge's top, a step's nose) and, from both sides, when it has
       no neighbour or more than one, or its neighbour folds back onto it.
+      The reading is of directions alone: each vector is divided by its
+      largest component before it is squared or dotted, so a mesh's seams
+      are read the same at every size its triangles have area at.
       A mover's contact lies on the triangle's corners furthest along the
       kernel's normal (within a thousandth of its least altitude, so a
       sliver's corner off a ridge never reads as on it): three are the
@@ -913,7 +930,11 @@ surfaces (#922) is planned in #914 and is not available until it lands.
       `(column + 1, row)` corner to its `(column, row + 1)` corner (Box3D's
       and parry's split), with one id per cell (`row * (columns - 1) +
       column`) or one for all. It refuses non-finite numbers, a cell that is
-      not positive, and cells too small to tell apart at the origin. It
+      not positive, cells too small to tell apart at the origin, and a grid
+      that reaches further along x and z together than `f32` holds
+      (`|origin.x| + |origin.z| + (columns + rows) cell`, whose rounding a
+      walk grows its region by: no query of such a field could be
+      answered). It
       answers a region by cell lookup and a motion by the walk `CellWorld`
       makes (10), over its own cells only, with the region grown by the
       rounding of the grid's coordinates; at most `MAX_QUERY_CELLS` cells,

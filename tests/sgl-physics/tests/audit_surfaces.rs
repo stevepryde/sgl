@@ -24,8 +24,8 @@ use audit_support::{Rng, config};
 use sgl_core::math::{IVec3, Quat, Vec3};
 use sgl_physics::{
     ALL_LAYERS, CellColliders, CellWorld, Collider, ColliderSet, Convex, Cut, Floor, HeightField,
-    MAX_HEIGHT_SAMPLES, MoverOptions, MoverState, Shape, SurfaceError, TriangleSet, Unanswered,
-    World, ground_under, move_and_slide, overlaps, ray,
+    MAX_HEIGHT_SAMPLES, MoverConfig, MoverOptions, MoverSettings, MoverState, Shape, SurfaceError,
+    TriangleSet, Unanswered, World, ground_under, move_and_collide, move_and_slide, overlaps, ray,
 };
 use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -549,6 +549,25 @@ fn a_height_field_is_its_triangles_and_refuses_what_it_cannot_hold() {
         refused(&[3e38; 4], 2, 2, 1.0, v3(0.0, 3e38, 0.0), &[1]),
         Some(SurfaceError::NotFinite)
     );
+    // Finite samples of a grid that reaches further along x and z together
+    // than `f32` holds (`|origin.x| + |origin.z|` past 3.4e38): a walk
+    // grows its region by the rounding of that reach, so every query of
+    // such a field would go unanswered. A cell of 1e32 is five units in the
+    // last place of 2e38, so the samples are apart and finite; the same
+    // grid at half the distance, whose reach `f32` holds, is not refused.
+    for origin in [
+        v3(2e38, 0.0, 2e38),
+        v3(-2e38, 0.0, 2e38),
+        v3(3e38, 0.0, -1e38),
+    ] {
+        assert_eq!(
+            refused(&four, 2, 2, 1e32, origin, &[1]),
+            Some(SurfaceError::NotFinite),
+            "{origin:?}"
+        );
+    }
+    assert_eq!(refused(&four, 2, 2, 1e32, v3(1e38, 0.0, 1e38), &[1]), None);
+    assert_eq!(refused(&four, 2, 2, 1e32, v3(3e38, 0.0, 0.0), &[1]), None);
     let side = 2049;
     let many = vec![0.0f32; side * side];
     assert!(side * side > MAX_HEIGHT_SAMPLES);
@@ -615,6 +634,67 @@ fn duplicate_degenerate_and_enormous_triangles_are_met_as_the_contract_says() {
         assert!(ground.is_some(), "a kept triangle is never met");
     } else {
         assert_eq!(set.len(), 0);
+    }
+}
+
+/// Defect: a mesh whose creases are read by its size and not its shape (a
+/// seam test that is not the same under scaling: a threshold with a
+/// length in it, a vector normalised on one side of a comparison only),
+/// so a 45 degree crease reads as a flat seam and a body meets its edge
+/// as the face beside it. Oracle: the geometry, which has no scale, and
+/// physics.md 22 (a contact on a ridge stands as the kernel found it, as
+/// a box's edge does; one on a flat seam is the face's). A level triangle
+/// and one falling away from it at 45 degrees share an edge along x. A
+/// ball of radius `r` dropped straight down with its centre `0.6 r` past
+/// the edge, over the slope, is nearer the edge than either face (the
+/// foot of its centre on each plane lies outside that triangle), so it
+/// stops against the edge, a gap `g` of at most a fiftieth of `r` short
+/// (the kernel's band and the skin): the normal is from the edge to its
+/// centre, `(0, sqrt(1 - k²), k)` with `k = 0.6 r / (r + g)` in
+/// 0.588..=0.6, where the level face's is `(0, 1, 0)` and the slope's
+/// `(0, 0.707, 0.707)`; and its centre has fallen from `8 r` to `0.8 r`
+/// of the `12 r` asked, 0.6 of the way, to within a hundredth. The same in
+/// worlds from a millionth of a unit to a hundred thousand units across,
+/// the sizes the 3D kernel answers at (#1003); the seam reading itself is
+/// tested from `1e-30` to `1e18` beside it (`surface.rs`).
+#[wasm_bindgen_test(unsupported = test)]
+fn a_crease_is_met_as_an_edge_in_large_and_small_meshes() {
+    for size in [1.0f32, 1e5, 1e-6, 3e3, 7e-4] {
+        let at = |x: f32, y: f32, z: f32| v3(x * size, y * size, z * size);
+        let positions = [
+            at(0.0, 0.0, 0.0),
+            at(4.0, 0.0, 0.0),
+            at(2.0, 0.0, -4.0),
+            at(2.0, -4.0, 4.0),
+        ];
+        let set = TriangleSet::new(&positions, &[0, 1, 2, 0, 1, 3], &[7]).unwrap();
+        assert_eq!((set.len(), set.degenerate()), (2, 0));
+        let config = MoverConfig::new(MoverSettings {
+            up: Vec3::Y,
+            skin: 0.0025 * size,
+            snap_distance: 0.025 * size,
+            normal_threshold: 0.7,
+            block_epsilon: 0.000_025 * size,
+        });
+        let radius = 0.25 * size;
+        let ball = Shape::Ball { radius };
+        let (moved, hit) = move_and_collide(
+            &ball,
+            at(2.0, 2.0, 0.15),
+            at(0.0, -3.0, 0.0),
+            &set,
+            ALL_LAYERS,
+            &config,
+        )
+        .unwrap();
+        let hit = hit.unwrap_or_else(|| panic!("size {size}: the ball fell through"));
+        let why = format!("size {size}: {hit:?}, moved {moved:?}");
+        assert_eq!(hit.id, 7, "{why}");
+        assert!(hit.normal.x.abs() < 1e-3, "{why}");
+        assert!((0.57..=0.61).contains(&hit.normal.z), "{why}");
+        assert!(hit.normal.y > 0.79 && hit.normal.y < 0.83, "{why}");
+        assert!((hit.t - 0.6).abs() < 0.01, "{why}");
+        assert!((moved.y / size + 1.8).abs() < 0.03, "{why}");
     }
 }
 

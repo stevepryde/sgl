@@ -63,7 +63,9 @@ impl HeightField {
     /// positive, or cells too small to tell apart at `origin` (two samples
     /// at the same x or z); [`SurfaceError::TooMany`] for more than
     /// [`MAX_HEIGHT_SAMPLES`]; [`SurfaceError::NotFinite`] when a height,
-    /// the cell size, the origin or a sample's position is not finite;
+    /// the cell size, the origin or a sample's position is not finite, or
+    /// the grid reaches further along x and z together than `f32` holds
+    /// (`|origin.x| + |origin.z| + (columns + rows) * cell`);
     /// [`SurfaceError::Ids`] when `ids` is neither one id nor one per cell.
     pub fn new(
         heights: &[f32],
@@ -109,7 +111,12 @@ impl HeightField {
         };
         apart(origin.x, columns)?;
         apart(origin.z, rows)?;
+        // A walk grows its region by the rounding of this: a grid whose
+        // reach `f32` cannot hold could answer no query.
         let span = origin.x.abs() + origin.z.abs() + coordinate(columns + rows) * cell;
+        if !span.is_finite() {
+            return Err(SurfaceError::NotFinite);
+        }
         Ok(Self {
             heights: heights.to_vec(),
             columns,

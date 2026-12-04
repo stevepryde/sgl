@@ -2620,3 +2620,51 @@ Use the [current specs](README.md) for implementation and the
   read today. AO-5 stands as DiligentFX's.
   Rationale: one history rule for both screen-space passes, which reads
   what changed and not what moved.
+- **D-107** Decision, 2026-12-05 (#991): `planar::advance` bumps a pair that
+  overlaps and is closing where it stands, and keeps each pair's answer
+  between its searches while neither body changes; a search is not cut
+  short at the earliest impact found so far (physics.md 20).
+  The bump. A pair whose time of impact answered `Overlapping` was passed
+  over and left to the separation at the step's end, so it kept its closing
+  speed through the step: a car 2 long with its nose 0.05 into a fixed
+  rail 0.2 thick, at 80 a second and 60 steps a second, crossed the rail's
+  middle and was pushed out the far side, still at 80. Such a pair (spawned
+  overlapping, landing on another as `collide` turns true, left
+  overlapping by a cap) is now bumped at that instant with its manifold's
+  normal and the point a hit takes, when it approaches there: the car is
+  stopped and pushed back out the side it came from. A pair that overlaps
+  and is parting, at rest or sliding past is only pushed apart, as before.
+  It changes where a step with such a pair ends, so it is breaking in
+  D-52's sense, as the mover's changes already under `Unreleased` are.
+  Frozen values: none changed; the planar pile-up digest of
+  `tests/sgl-physics/tests/parity.rs` stands.
+  The kept answers. When a pair meets, where, and whether it approaches
+  depend on its two bodies alone, so an answer is kept until either body's
+  place, heading, motion over the rest of the step, velocity or spin
+  changes in any bit, and reading it gives what searching again would.
+  Most of a pile-up's impacts come at one instant, where advancing the
+  bodies moves none of them and the bump changes two. Answers are kept
+  from a step's second search, so a step without an impact allocates
+  nothing more than before. Measured on an Apple M5, release, the best
+  mean of five runs of 600 steps of boxes 2 by 1 driven together for two
+  seconds: 0.033 ms a step to 0.025 for 12 bodies, 0.21 to 0.13 for 24
+  (the worst step 1.7 to 0.9), 1.23 to 0.69 for 48 and 2.65 to 1.70 for
+  100, every impact and body bit-equal with and without.
+  Accepted limits: a body more than half way through another when a step
+  starts has its way out on the far side, is not approaching along it, and
+  is pushed out there as before; two balls at one point have no direction
+  to be bumped along.
+  Not taken: giving a pair's search the earliest fraction found so far as
+  its upper bound (#991). Box2D's root finder starts each axis from that
+  bound and answers a hit at the bound itself when the pair is within
+  tolerance there, so a pair's time changes in its last bits, and a near
+  tie changes hands, with whichever pairs were searched before it. Tried,
+  it changed the pile-up digest and the impacts of four of those five
+  scenes, for 0.22 ms a step to 0.20 at 24 bodies and 1.20 to 1.18 at 48.
+  Nor keeping an answer across a move, its fraction rescaled to the rest
+  of the step: every body's remaining motion restarts from where it stands
+  with its heading blended anew, so a fresh search differs from the kept
+  one in bits, and every step with two impacts at different times would
+  change.
+  Rationale: a bump belongs at the instant a pair is found closing, and
+  work is saved only where the answer is provably the same.
