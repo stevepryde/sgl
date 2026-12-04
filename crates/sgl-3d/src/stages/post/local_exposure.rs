@@ -12,8 +12,9 @@
 //! B-spline), and Chen, Paris and Durand, "Real-time Edge-Aware Image
 //! Processing with the Bilateral Grid" (SIGGRAPH 2007, sections 2.3, 3 and
 //! 5.3), whose grid samples at its kernel's widths and blurs with five taps
-//! an axis, at Durand and Dorsey's (SIGGRAPH 2002) sizes. No code is
-//! ported.
+//! an axis, at Durand and Dorsey's (SIGGRAPH 2002) sizes. The upsample's
+//! four linear samples port Godot b130438's `texture2D_bicubic` (D-131);
+//! nothing else is ported.
 //!
 //! Passes, one compute pass of dispatches (timing group `local exposure`):
 //! the build (one workgroup a cell, every texel visited once), the grid's
@@ -198,7 +199,7 @@ struct Targets {
     /// The upsampled base.
     base: wgpu::TextureView,
     /// The fixed passes' groups: grid blur x, y, slice; Gaussian x, y;
-    /// upsample.
+    /// upsample, which binds the sampler too.
     groups: [wgpu::BindGroup; 6],
     /// The build's group for the last image and exposure views it read.
     build: Option<(wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>,
@@ -218,18 +219,23 @@ struct Pipelines {
     build_layout: wgpu::BindGroupLayout,
     grid_layout: wgpu::BindGroupLayout,
     image_layout: wgpu::BindGroupLayout,
+    upsample_layout: wgpu::BindGroupLayout,
+    /// The upsample's edge-clamping linear sampler.
+    sampler: wgpu::Sampler,
 }
 
-/// A compute-stage float texture entry of `dimension`.
+/// A compute-stage float texture entry of `dimension`, which a linear
+/// sampler filters where `filterable`.
 fn texture_entry(
     binding: u32,
     dimension: wgpu::TextureViewDimension,
+    filterable: bool,
 ) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            sample_type: wgpu::TextureSampleType::Float { filterable },
             view_dimension: dimension,
             multisampled: false,
         },
@@ -254,11 +260,13 @@ fn storage_entry(
     }
 }
 
-/// A group of `layout` binding `views` at their bindings.
+/// A group of `layout` binding `views` at their bindings, and `sampler` at
+/// binding 8 where given.
 fn group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     views: &[(u32, &wgpu::TextureView)],
+    sampler: Option<&wgpu::Sampler>,
 ) -> wgpu::BindGroup {
     let entries: Vec<_> = views
         .iter()
@@ -266,6 +274,10 @@ fn group(
             binding,
             resource: wgpu::BindingResource::TextureView(view),
         })
+        .chain(sampler.map(|sampler| wgpu::BindGroupEntry {
+            binding: 8,
+            resource: wgpu::BindingResource::Sampler(sampler),
+        }))
         .collect();
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("local exposure"),
@@ -293,20 +305,39 @@ impl Pipelines {
         let build_layout = layout(
             "local exposure build",
             &[
-                texture_entry(0, D2),
-                texture_entry(1, D2),
+                texture_entry(0, D2, false),
+                texture_entry(1, D2, false),
                 storage_entry(2, D3),
                 storage_entry(3, D2),
             ],
         );
         let grid_layout = layout(
             "local exposure grid blur",
-            &[texture_entry(4, D3), storage_entry(5, D3)],
+            &[texture_entry(4, D3, false), storage_entry(5, D3)],
         );
         let image_layout = layout(
             "local exposure image",
-            &[texture_entry(6, D2), storage_entry(7, D2)],
+            &[texture_entry(6, D2, false), storage_entry(7, D2)],
         );
+        let upsample_layout = layout(
+            "local exposure upsample",
+            &[
+                texture_entry(6, D2, true),
+                storage_entry(7, D2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        );
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("local exposure upsample"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let pipeline = |layout: &wgpu::BindGroupLayout, entry, axis: Option<u32>| {
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(entry),
@@ -332,7 +363,7 @@ impl Pipelines {
         );
         let gaussian =
             Creation::array([0, 1].map(|axis| pipeline(&image_layout, GAUSSIAN_ENTRY, Some(axis))));
-        let upsample = pipeline(&image_layout, UPSAMPLE_ENTRY, None);
+        let upsample = pipeline(&upsample_layout, UPSAMPLE_ENTRY, None);
         build.zip(blur_grid).zip(gaussian).zip(upsample).map(
             |(((build, blur_grid), gaussian), upsample)| Self {
                 build,
@@ -342,6 +373,8 @@ impl Pipelines {
                 build_layout,
                 grid_layout,
                 image_layout,
+                upsample_layout,
+                sampler,
             },
         )
     }
@@ -374,20 +407,42 @@ impl Pipelines {
         let mean_blurred = texture("local exposure blurred cell means", cells, 1, D2);
         let base = texture("local exposure base", cells.map(|c| c * UPSAMPLE), 1, D2);
         let groups = [
-            group(device, &self.grid_layout, &[(4, &grid), (5, &grid_blurred)]),
-            group(device, &self.grid_layout, &[(4, &grid_blurred), (5, &grid)]),
-            group(device, &self.grid_layout, &[(4, &grid), (5, &grid_blurred)]),
+            group(
+                device,
+                &self.grid_layout,
+                &[(4, &grid), (5, &grid_blurred)],
+                None,
+            ),
+            group(
+                device,
+                &self.grid_layout,
+                &[(4, &grid_blurred), (5, &grid)],
+                None,
+            ),
+            group(
+                device,
+                &self.grid_layout,
+                &[(4, &grid), (5, &grid_blurred)],
+                None,
+            ),
             group(
                 device,
                 &self.image_layout,
                 &[(6, &mean), (7, &mean_blurred)],
+                None,
             ),
             group(
                 device,
                 &self.image_layout,
                 &[(6, &mean_blurred), (7, &mean)],
+                None,
             ),
-            group(device, &self.image_layout, &[(6, &mean), (7, &base)]),
+            group(
+                device,
+                &self.upsample_layout,
+                &[(6, &mean), (7, &base)],
+                Some(&self.sampler),
+            ),
         ];
         Targets {
             scene_size,
@@ -452,6 +507,7 @@ impl LocalExposure {
                         (2, &targets.grid),
                         (3, &targets.mean),
                     ],
+                    None,
                 );
                 targets.build = Some((scene.clone(), exposure.clone(), build.clone()));
                 build

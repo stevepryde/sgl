@@ -55,8 +55,29 @@ fn render(
     exposure: f32,
     [highlight_contrast, shadow_contrast]: [f32; 2],
 ) -> Vec<f32> {
+    let scene = hdr_texture(device, queue, post.scene_size, texels);
+    present(
+        post,
+        device,
+        queue,
+        &scene,
+        exposure,
+        [highlight_contrast, shadow_contrast],
+        None,
+    )
+}
+
+/// `render` of the scene `scene` holds, with `bloom` where given.
+fn present(
+    post: &mut Post,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &wgpu::TextureView,
+    exposure: f32,
+    [highlight_contrast, shadow_contrast]: [f32; 2],
+    bloom: Option<&crate::BloomParameters>,
+) -> Vec<f32> {
     let size = post.scene_size;
-    let scene = hdr_texture(device, queue, size, texels);
     let exposure = exposure_texture(device, queue, exposure);
     let output = target(device, "local exposure output", size, HDR);
     let mut look = look(&exposure);
@@ -64,14 +85,17 @@ fn render(
         highlight_contrast,
         shadow_contrast,
     };
+    if let Some(bloom) = bloom {
+        look.bloom = bloom;
+    }
     let mut encoder = device.create_command_encoder(&Default::default());
     post.present(
         (device, &crate::view::compile::Compiler::new(device)),
         queue,
         &mut encoder,
-        &scene,
+        scene,
         Presentation {
-            bloom: false,
+            bloom: bloom.is_some(),
             smaa: None,
             capture: true,
             spatial: false,
@@ -491,5 +515,149 @@ fn targets_are_held_only_while_a_contrast_is_below_1() {
     assert!(
         !post.tone_map.binds_local_exposure(),
         "the tone map's lookup kept the released views across a resize"
+    );
+}
+
+// Defect: local exposure built from the scene before bloom, or applied to
+// it before the bloom is mixed in. Oracle: Frame item 15 computes local
+// exposure from the image the tone map is about to read, which with bloom
+// is the bloomed scene, so a frame presented with bloom presents as its
+// bloomed scene presented without bloom, local exposure on in both. A
+// bright square on a dark field, whose bloom lifts the field near it by
+// stops, tells the orders apart.
+#[test]
+fn local_exposure_reads_the_bloomed_scene() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let sizes = Sizes {
+        render: SIZE,
+        scene: SIZE,
+        output: SIZE,
+    };
+    let mut bloomed = Post::new(&device, Output::texture(HDR), sizes, true);
+    let input = frame(|x, y| {
+        if (112..144).contains(&x) && (48..80).contains(&y) {
+            grey(8.)
+        } else {
+            grey(-6.)
+        }
+    });
+    let scene = hdr_texture(&device, &queue, SIZE, &input);
+    let bloom = crate::BloomParameters { intensity: 0.5 };
+    let contrasts = [0.5, 0.5];
+    let with_bloom = present(
+        &mut bloomed,
+        &device,
+        &queue,
+        &scene,
+        1.,
+        contrasts,
+        Some(&bloom),
+    );
+    let mut plain = post(&device);
+    let combined = bloomed.bloom.combined().clone();
+    let without = present(&mut plain, &device, &queue, &combined, 1., contrasts, None);
+    for (i, (a, b)) in with_bloom.iter().zip(&without).enumerate() {
+        let [x, y] = [i as u32 % SIZE[0], i as u32 / SIZE[0]];
+        assert!(
+            (a - b).abs() <= TOLERANCE,
+            "{x}, {y}: {a} with bloom, {b} for its bloomed scene without"
+        );
+    }
+}
+
+/// Whether texel `x`, `y` of a checker is its first level.
+fn first(x: u32, y: u32) -> bool {
+    (x + y).is_multiple_of(2)
+}
+
+// Defect: the grid's blur along the slices repeating its end slices past
+// the range (edges clamped), which weighs an end slice's own texels 11/16
+// where the binomial kernel gives them 6/16. Oracle: V is clamped within
+// the range, so nothing lies past the end slices, and the blur along the
+// slices is the binomial kernel over the slices there are. A checker of
+// texels at the range's end (V = 8 or -8, slice 12 or 0) and one slice in
+// (V = 20/3 or -20/3), equal in every cell, gives the end slice the
+// bilateral value (6 x 8 + 4 x 20/3) / 10 = 112/15 and the cells' mean
+// 22/3, so the base is 0.4 x 112/15 + 0.6 x 22/3 = 7.38667 (negated at
+// the bottom) and at contrast 0 the end texels present as the neutral
+// curve at their value x 2^-B. Edges clamped give (11 x 8 + 4 x 20/3) / 15
+// and B = 7.45778; the test requires a quarter of that difference at most.
+#[test]
+fn the_end_slices_are_blurred_with_nothing_beyond_them() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let mut post = post(&device);
+    for side in [1f32, -1.] {
+        // Past the range's end, so V clamps to it exactly.
+        let end = grey(8.5 * side);
+        let input = frame(|x, y| {
+            if first(x, y) {
+                end
+            } else {
+                grey(20. / 3. * side)
+            }
+        });
+        let actual = render(&mut post, &device, &queue, &input, 1., [0., 0.]);
+        let base = |bilateral: f32| side * (0.4 * bilateral + 0.6 * 22. / 3.);
+        let [expected, clamped] = [
+            (6. * 8. + 4. * 20. / 3.) / 10.,
+            (11. * 8. + 4. * 20. / 3.) / 15.,
+        ]
+        .map(|bilateral| neutral(&mut post, &device, &queue, end * (-base(bilateral)).exp2()));
+        let allowed = (expected - clamped).abs() / 4.;
+        for (i, &value) in actual.iter().enumerate() {
+            let [x, y] = [i as u32 % SIZE[0], i as u32 / SIZE[0]];
+            if first(x, y) {
+                assert!(
+                    (value - expected).abs() <= allowed,
+                    "side {side}, {x}, {y}: {value}, expected {expected} (edges clamped: {clamped})"
+                );
+            }
+        }
+    }
+}
+
+// Defects: the base's upsample offset from the cells' centres or weighted
+// unevenly (a texel-centre or B-spline offset wrong, the two bilinear
+// weights swapped), or a Gaussian that is not centred and normalised.
+// Oracle: at contrasts of 0, Patry's Io = d (Ii - B) + M with d = 1 is
+// middle grey wherever the base equals the pixel's own V. A ramp of V
+// linear in x has cell means linear in the cell's index; a normalised
+// symmetric Gaussian keeps a linear function where it reaches no edge, as
+// the cubic B-spline does (it reproduces linear functions), so the
+// Gaussian base is the ramp itself at every texel 15 cells (the Gaussian's
+// 13 and the spline's 2) from the sides; the bilateral grid of a ramp is
+// symmetric about each pixel's own V and so the ramp too, to within its
+// slices' linear interpolation. There the frame presents as middle grey,
+// within 0.02 stops: a base half a cell off moves it 0.056 stops.
+#[test]
+fn a_log_luminance_ramp_flattens_to_middle_grey() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let mut post = post(&device);
+    let v = |x: u32| -6. + 12. * (x as f32 + 0.5) / SIZE[0] as f32;
+    let actual = render(
+        &mut post,
+        &device,
+        &queue,
+        &frame(|x, _| grey(v(x))),
+        1.,
+        [0., 0.],
+    );
+    let margin = 15 * 4;
+    let interior: Vec<f32> = (0..SIZE[1])
+        .flat_map(|y| (margin..SIZE[0] - margin).map(move |x| (y * SIZE[0] + x) as usize))
+        .map(|i| actual[i])
+        .collect();
+    let stops = stops_of(&mut post, &device, &queue, grey(0.), 1., &interior);
+    let worst = stops.iter().fold(0f32, |worst, s| worst.max(s.abs()));
+    eprintln!("worst departure from middle grey {worst} stops");
+    assert!(
+        worst <= 0.02,
+        "the ramp departs {worst} stops from middle grey"
     );
 }

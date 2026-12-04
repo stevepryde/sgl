@@ -1121,7 +1121,8 @@ Use the [current specs](README.md) for implementation and the
   plan's one invocation a cell: a workgroup of 32 invocations shares each
   cell and adds their sums in a tree, which took the pass at 1920x1080 on
   an Apple M5 from 0.69 ms to 0.32-0.38 ms (64 invocations gave 0.44 ms,
-  128 gave 7.5 ms).
+  128 gave 7.5 ms). D-131 keeps it after bloom, blurs nothing past the end
+  slices and ports Godot's four-sample B-spline upsample.
 - **D-64** Decision, 2026-11-19 (#834): a procedural sky's aerial
   perspective is folded into the frame's one fog volume, not applied by
   Bevy 9d12036's full-screen pass (`aerial_view_lut.wesl` read by
@@ -3966,3 +3967,45 @@ Use the [current specs](README.md) for implementation and the
   and Bevy's `R` do; the bent normal stays the environment's.
   Rationale: the base lobe takes the meaning KHR gives a film and a
   sized light's energy on every lobe shape, without NaN at any frame.
+- **D-131** Decision, 2026-12-05 (#981): local exposure (D-63) stays after
+  bloom, its grid's slice blur takes nothing past the end slices, and its
+  Gaussian's upsample is Godot b130438's four linear samples
+  (`texture2D_bicubic` in `effects/tonemap.glsl`, which upsamples its glow,
+  after Sigg and Hadwiger, GPU Gems 2 chapter 20) in place of sixteen
+  loads.
+  *Order.* Building the base from the scene before bloom, and mixing bloom
+  in after it, was proposed so that a lifted shadow would not lift a halo
+  over it. It was not taken. Bloom stands for light scattered in the lens,
+  which a camera's local tone mapping sees in its image, so a halo is
+  lifted or dimmed with what it lies over and keeps its share of it. Mixed
+  in after, a halo would keep its full strength where its source is
+  dimmed: a source at V = 8 under highlight contrast 0.5 is dimmed by up
+  to 4 stops while its halo would not be. Unreal's
+  `r.Bloom.ApplyLocalExposure` (default true) applies local exposure to
+  bloom's input for that reason; that order would need the multiplier at
+  every tap of bloom's first downsample, or a full-screen pass more, for a
+  different look rather than a fix. Patry's talk and Unreal's documentation
+  do not place bloom; Unreal's source was not read.
+  *End slices.* V is clamped to the range, so no texel lies past slices 0
+  and 12, and the grid there is empty (Chen's grid is zero where no texel
+  lies). The slice blur clamped its taps to the end slices, which repeated
+  an end slice past it: its own texels took 11/16 of the kernel at their
+  slice where the binomial kernel gives 6/16, and the normalised lookup
+  there leaned toward the range's end (at contrast 0, 0.07 stops for an
+  even checker of an end slice and the one in). The blur now takes no tap
+  past them; x and y keep the frame's edges clamped.
+  *Upsample.* Along each axis, each pair of the B-spline's taps is one
+  linear sample at the offset that weighs them as the spline does, through
+  an edge-clamping sampler, as the taps were clamped. Measured on an Apple
+  M5 with the 64×36 means of a 1920×1080 scene upsampled to 256×144, 2,000
+  dispatches a run in wall time, the two forms interleaved over five runs:
+  11.7 to 11.8 µs a dispatch before, 2.7 to 2.8 µs after. Against the
+  spline in f64, the filtered form's worst error was 0.003 stops over a
+  Gaussian of a 16-stop step, the steepest base the means can hold, under
+  half the RGBA16F base's step between 4 and 8 stops (0.0039); over uniform
+  noise across the range, which the Gaussian never passes on, 0.031 stops.
+  The tone map's lookup already reads the base and grid through the same
+  filtering.
+  Not taken: the build's per-slice sums as fixed-point workgroup atomics.
+  WebGPU's atomics are 32-bit integers while the sums are weighted V in
+  floating point, and the build is already one SIMD group's tree (D-63).

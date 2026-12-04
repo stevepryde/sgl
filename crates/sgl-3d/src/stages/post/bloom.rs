@@ -270,6 +270,12 @@ impl Bloom {
         &self.targets.mips[0]
     }
 
+    /// The scene with bloom mixed in, as the last `encode` left it.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub fn combined(&self) -> &wgpu::TextureView {
+        &self.targets.combined
+    }
+
     /// Sizes the targets for whether bloom runs this frame. True when the
     /// targets were replaced: groups binding the old ones are stale.
     pub fn prepare(&mut self, device: &wgpu::Device, enabled: bool) -> bool {

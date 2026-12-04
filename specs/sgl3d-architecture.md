@@ -853,13 +853,14 @@ Stages run in one order, written in one place in `renderer`:
 15. **Post**: bloom, then the selected tone mapping with exposure and colour
    grading, dithered to the output. Between bloom and the tone map, while
    `FrameInput::local_exposure` asks for it, post computes the frame's local
-   exposure from the image the tone map is about to read, at the frame's
-   exposure: a base layer of its log2 luminance in stops about middle grey
+   exposure from the image the tone map is about to read, bloom mixed in
+   (D-131), at the frame's exposure: a base layer of its log2 luminance in stops about middle grey
    (0.18), 40% from a bilateral grid (64 cells along the frame's longer side
    and square cells along the shorter, 13 slices over ±8 stops, filled from
-   every texel and blurred by five taps an axis) and 60% from a wide
-   Gaussian of the cells' mean (radius 13 cells, upsampled four times by a
-   cubic B-spline). The tone map multiplies each pixel, after the exposure
+   every texel and blurred by five taps an axis, nothing past the end
+   slices) and 60% from a wide Gaussian of the cells' mean (radius 13
+   cells, upsampled four times by a cubic B-spline in four linear
+   samples). The tone map multiplies each pixel, after the exposure
    and before grading, by 2^((c − 1) × B), B the base at the pixel and c the
    authored highlight contrast where B is above middle grey and the shadow
    contrast below: the base's contrast is scaled and the detail, the

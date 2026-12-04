@@ -351,7 +351,8 @@ frame.color_grading = ColorGrading {
   regions toward middle grey (0.18 after the frame's exposure) before the
   tone map and keeps their detail, after Patry's Ghost of Tsushima
   tonemapping ([D-63](../../specs/decisions.md)). From the image the tone
-  map reads, at the frame's exposure, it builds a base of log2 luminance:
+  map reads, bloom mixed in ([D-131](../../specs/decisions.md)), at the
+  frame's exposure, it builds a base of log2 luminance:
   40% a bilateral grid (64 cells along the longer side, 13 slices over ±8
   stops) and 60% a wide Gaussian of the cells' means. The tone map scales
   the base's distance from middle grey by `highlight_contrast` above it and

@@ -15,9 +15,11 @@
 // The grid blur reads one grid and writes the other.
 @group(0) @binding(4) var local_exposure_grid_in:texture_3d<f32>;
 @group(0) @binding(5) var local_exposure_grid_blurred:texture_storage_3d<rgba16float,write>;
-// The Gaussian and the upsample read one 2D image and write another.
+// The Gaussian and the upsample read one 2D image and write another; the
+// upsample filters it through an edge-clamping linear sampler.
 @group(0) @binding(6) var local_exposure_image_in:texture_2d<f32>;
 @group(0) @binding(7) var local_exposure_image_out:texture_storage_2d<rgba16float,write>;
+@group(0) @binding(8) var local_exposure_linear:sampler;
 
 // The axis a blur pipeline runs along: 0 x, 1 y, 2 slice.
 override LOCAL_EXPOSURE_AXIS:u32=0u;
@@ -36,9 +38,8 @@ const LOCAL_EXPOSURE_GRID_TAPS:i32=5;
 // third of it, 27 taps.
 const LOCAL_EXPOSURE_GAUSSIAN_RADIUS:i32=13;
 const LOCAL_EXPOSURE_GAUSSIAN_SIGMA:f32=13./3.;
-// The upsample's factor each way and its cubic B-spline's 4 x 4 taps.
+// The upsample's factor each way.
 const LOCAL_EXPOSURE_UPSAMPLE:u32=4u;
-const LOCAL_EXPOSURE_SPLINE_TAPS:i32=4;
 
 // The build's workgroup: BUILD_THREADS invocations share a cell, each
 // walking every BUILD_THREADS-th of its texels; their sums are added in a
@@ -118,7 +119,12 @@ fn local_exposure_axis()->vec3<i32> {
   i32(LOCAL_EXPOSURE_AXIS==2u));
 }
 
-// One axis of the grid's blur: the binomial kernel, edges clamped.
+// One axis of the grid's blur: the binomial kernel, the frame's edges
+// clamped in x and y. Past the end slices the grid holds nothing, since V
+// is clamped within the range, so the slice blur takes no tap there
+// (Chen's grid is zero where no texel lies) rather than repeating an end
+// slice, which would weigh its texels 11/16 at their own slice where the
+// kernel gives 6/16.
 @compute @workgroup_size(8,8,1)
 fn local_exposure_blur_grid(@builtin(global_invocation_id) id:vec3<u32>) {
  let size=vec3<i32>(textureDimensions(local_exposure_grid_in));
@@ -129,8 +135,11 @@ fn local_exposure_blur_grid(@builtin(global_invocation_id) id:vec3<u32>) {
  let weights=array<f32,LOCAL_EXPOSURE_GRID_TAPS>(1.,4.,6.,4.,1.);
  var sum=vec4(0.);
  for (var t=0;t<LOCAL_EXPOSURE_GRID_TAPS;t++) {
-  let q=clamp(p+(t-LOCAL_EXPOSURE_GRID_TAPS/2)*local_exposure_axis(),vec3(0),size-1);
-  sum+=weights[t]*textureLoad(local_exposure_grid_in,q,0);
+  let q=p+(t-LOCAL_EXPOSURE_GRID_TAPS/2)*local_exposure_axis();
+  if q.z<0||q.z>=size.z {
+   continue;
+  }
+  sum+=weights[t]*textureLoad(local_exposure_grid_in,clamp(q,vec3(0),size-1),0);
  }
  textureStore(local_exposure_grid_blurred,id,sum/16.);
 }
@@ -167,23 +176,36 @@ fn local_exposure_spline(f:f32)->vec4<f32> {
 }
 
 // The blurred means upsampled UPSAMPLE times each way by the cubic
-// B-spline (Patry, slide 140), edges clamped.
+// B-spline (Patry, slide 140) in four linear samples, as Godot b130438's
+// texture2D_bicubic (servers/rendering/renderer_rd/shaders/effects/
+// tonemap.glsl, MIT, src/LICENSE-godot.txt) upsamples its glow, after Sigg
+// and Hadwiger (GPU Gems 2, chapter 20): along each axis, each pair of the
+// spline's four taps is one linear sample between them at the offset that
+// weighs them as the spline does (Godot's h0 and h1), scaled by their
+// summed weight (g0 and g1). The sampler clamps to the edge, as the taps
+// are clamped. Modified: translated to WGSL, the spline's weights taken
+// once a pixel, and positions in texels of the means.
 @compute @workgroup_size(8,8,1)
 fn local_exposure_upsample(@builtin(global_invocation_id) id:vec3<u32>) {
  let out_size=textureDimensions(local_exposure_image_out);
  if any(id.xy>=out_size) {
   return;
  }
- let size=vec2<i32>(textureDimensions(local_exposure_image_in));
+ let size=vec2<f32>(textureDimensions(local_exposure_image_in));
  let position=(vec2<f32>(id.xy)+.5)/f32(LOCAL_EXPOSURE_UPSAMPLE)-.5;
  let corner=floor(position);
  let wx=local_exposure_spline(position.x-corner.x);
  let wy=local_exposure_spline(position.y-corner.y);
- var sum=0.;
- for (var t=0;t<LOCAL_EXPOSURE_SPLINE_TAPS*LOCAL_EXPOSURE_SPLINE_TAPS;t++) {
-  let tap=vec2(t%LOCAL_EXPOSURE_SPLINE_TAPS,t/LOCAL_EXPOSURE_SPLINE_TAPS);
-  let q=clamp(vec2<i32>(corner)+tap-1,vec2(0),size-1);
-  sum+=wx[tap.x]*wy[tap.y]*textureLoad(local_exposure_image_in,q,0).r;
- }
+ // Each over 1/6 at any fraction, so the offsets are finite.
+ let g0=vec2(wx.x+wx.y,wy.x+wy.y);
+ let g1=vec2(wx.z+wx.w,wy.z+wy.w);
+ // The samples' positions as UV: texel centres lie at whole positions.
+ let p0=(corner-.5+vec2(wx.y,wy.y)/g0)/size;
+ let p1=(corner+1.5+vec2(wx.w,wy.w)/g1)/size;
+ let s00=textureSampleLevel(local_exposure_image_in,local_exposure_linear,p0,0.).r;
+ let s10=textureSampleLevel(local_exposure_image_in,local_exposure_linear,vec2(p1.x,p0.y),0.).r;
+ let s01=textureSampleLevel(local_exposure_image_in,local_exposure_linear,vec2(p0.x,p1.y),0.).r;
+ let s11=textureSampleLevel(local_exposure_image_in,local_exposure_linear,p1,0.).r;
+ let sum=g0.y*(g0.x*s00+g1.x*s10)+g1.y*(g0.x*s01+g1.x*s11);
  textureStore(local_exposure_image_out,id.xy,vec4(sum,0.,0.,0.));
 }
