@@ -464,6 +464,52 @@ fn tails_stay_out_of_a_capsule() {
     );
 }
 
+// Plausible defect: a capsule shorter than Godot's tolerance (a squared
+// length under 1e-5, so under 3.16 mm) that lets a point past its head
+// through while it pushes a point behind its head out.
+// Oracle: the capsule's geometry, worked by hand. A capsule of length `L`
+// along +Y from the origin, radius 0.05, and a bone of radius 0.02, so a
+// reach of 0.07: a point on the axis 1 cm past the tail lands at
+// `L + 0.07` on the axis, one 1 cm behind the head at −0.07, one 1 cm off
+// the axis level with the segment's middle at 0.07 from it there, and one
+// outside the reach stays, each within 0.01 mm (f32 rounding a metre from
+// the origin). The whole picture is turned and moved, so no axis of the
+// world is special; lengths either side of the old cutoff (3.1 mm under
+// it, 3.2 mm over it) and 0 (a sphere) give the same pushes.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_capsule_shorter_than_godots_tolerance_pushes_from_both_ends() {
+    let place = |point: Vec3| {
+        Mat4::from_rotation_translation(
+            Quat::from_euler(glam::EulerRot::XYZ, 0.3, -0.7, 1.1),
+            Vec3::new(0.4, 1.2, -0.3),
+        )
+        .transform_point3(point)
+    };
+    for length in [0., 0.0005, 0.002, 0.0031, 0.0032] {
+        let capsule = ColliderShape::Capsule {
+            head: place(Vec3::ZERO),
+            tail: place(Vec3::Y * length),
+            radius: 0.05,
+        };
+        for (point, expected) in [
+            (Vec3::Y * (length + 0.01), Vec3::Y * (length + 0.07)),
+            (Vec3::NEG_Y * 0.01, Vec3::NEG_Y * 0.07),
+            (
+                Vec3::new(0.01, length / 2., 0.),
+                Vec3::new(0.07, length / 2., 0.),
+            ),
+            (Vec3::Y * (length + 0.08), Vec3::Y * (length + 0.08)),
+        ] {
+            let pushed = capsule.collide(0.02, place(point));
+            assert!(
+                pushed.distance(place(expected)) < 1e-5,
+                "a {length} m capsule moved {point} to {pushed}, not {}",
+                place(expected)
+            );
+        }
+    }
+}
+
 /// Steps a chain hanging 0.45 m below a body that moves 1 m/s along X for
 /// half a second and then stands still, at `rate` calls a second, and
 /// returns the tip's offset from the chain's root at 0.5 s and at 1 s.
@@ -1937,4 +1983,40 @@ fn a_capsule_wider_than_the_gap_cannot_part_two_chains() {
             "{rate} Hz, scale {scale}: the two chains' spacing spreads {most} past its length"
         );
     }
+}
+
+// Plausible defects: an aligned bone kept turned as the step before, or a
+// fix for that which also drops the opposite and zero-vector cases.
+// Oracle: what a rotation from one direction to another must be. With a
+// far `previous` (a quarter turn about X): directions that agree exactly
+// or within 1e-6 rad take no rotation (the turn maps `from` onto `to`
+// within 2e-6); opposite directions, and a zero vector on either side
+// (`normalize_or_zero` of a degenerate bone), keep `previous`; and a
+// general pair is mapped onto each other.
+#[wasm_bindgen_test(unsupported = test)]
+fn from_to_rotation_turns_aligned_bones_by_nothing() {
+    let previous = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    let from = Vec3::new(0.3, -0.8, 0.52).normalize();
+    let nudged = Quat::from_axis_angle(from.any_orthonormal_vector(), 1e-6) * from;
+    for to in [from, nudged] {
+        let turn = super::from_to_rotation(from, to, previous);
+        assert!(
+            turn.angle_between(Quat::IDENTITY) < 1e-5 && (turn * from).distance(to) < 2e-6,
+            "{from} to {to} turned by {turn}"
+        );
+    }
+    for (from, to) in [
+        (from, -from),
+        (Vec3::ZERO, from),
+        (from, Vec3::ZERO),
+        (Vec3::ZERO, Vec3::ZERO),
+    ] {
+        assert_eq!(
+            super::from_to_rotation(from, to, previous),
+            previous,
+            "{from} to {to}"
+        );
+    }
+    let to = Vec3::new(-0.6, 0., 0.8);
+    assert!((super::from_to_rotation(from, to, previous) * from).distance(to) < 1e-6);
 }

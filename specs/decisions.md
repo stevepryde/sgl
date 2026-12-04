@@ -2295,7 +2295,12 @@ Use the [current specs](README.md) for implementation and the
   covers. Third departure: bone lengths, tips and radii scale with their
   node and the instance, which Godot leaves unscaled, so a rig authored in
   centimetres under a 0.01-scale root, or an instance a game scales, keeps
-  its colliders.
+  its colliders. Fourth departure (#986): Godot's capsule leaves a point
+  past its head unmoved when its segment's squared length is under
+  `CMP_EPSILON`, a length under 3.16 mm, while it pushes a point behind
+  the head out of the head's sphere; SGL pushes from a short segment as
+  from any other, so a capsule a game shrinks to a sphere-like stub keeps
+  tails out on both sides.
   Sheets (#933): capes and skirts are chains linked at each depth by
   distance constraints solved by position-based dynamics (Müller 2007;
   Jolt's edge constraint, rigid, five iterations), the bone tails as

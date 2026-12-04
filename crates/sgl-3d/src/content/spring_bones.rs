@@ -27,7 +27,10 @@
 //! length, `tip` and every radius are in their node's space and reach the
 //! world through its composed scale and the instance's, where Godot keeps
 //! them unscaled, so a rig authored in centimetres under a 0.01 root, or a
-//! scaled instance, moves as its world size. Not ported: rotation-axis
+//! scaled instance, moves as its world size. A capsule shorter than
+//! Godot's tolerance collides as any other (`ColliderShape::collide`), and
+//! a bone that lands on its animated direction takes no turn
+//! (`from_to_rotation`). Not ported: rotation-axis
 //! locks, angle limits, per-joint settings and curves, plane and inside
 //! colliders, and a centre node or bone.
 //!
@@ -252,7 +255,13 @@ impl ColliderShape {
 
     /// `point` moved out of the shape grown by `bone_radius`, to its surface
     /// along the line from the nearest point of the sphere's centre or the
-    /// capsule's segment (Godot's `_collide`).
+    /// capsule's segment (Godot's `_collide`). Modified (D-100): Godot
+    /// leaves a point past a capsule's head where it is when the segment's
+    /// squared length is under `CMP_EPSILON` (shorter than 3.16 mm), while
+    /// a point behind the head is pushed out of the head's sphere, so a
+    /// short capsule kept tails out on one side only. Here a short segment
+    /// pushes as any other; one too short to square lies within rounding of
+    /// its tail and pushes from it.
     fn collide(self, bone_radius: f32, point: Vec3) -> Vec3 {
         match self {
             Self::Sphere { center, radius } => collide_sphere(center, radius, bone_radius, point),
@@ -263,9 +272,6 @@ impl ColliderShape {
                     return collide_sphere(head, radius, bone_radius, point);
                 }
                 let length_squared = axis.length_squared();
-                if length_squared.abs() < CMP_EPSILON {
-                    return point;
-                }
                 if length_squared <= dot {
                     return collide_sphere(tail, radius, bone_radius, point);
                 }
@@ -1525,15 +1531,23 @@ fn limit_length(origin: Vec3, destination: Vec3, length: f32) -> Vec3 {
 }
 
 /// Godot's `get_from_to_rotation`: the rotation from the unit vector `from`
-/// to the unit vector `to`, or `previous` when they are parallel or
-/// opposite, which keeps a flip from glitching.
+/// to the unit vector `to`, or `previous` when they are opposite, which
+/// keeps a flip from glitching, or either is zero. Modified: where they
+/// point the same way, no rotation, where Godot keeps `previous`, which
+/// left a step that landed the tail on its animated direction turned as
+/// the step before.
 fn from_to_rotation(from: Vec3, to: Vec3, previous: Quat) -> Quat {
     if is_equal_approx(from.dot(to), -1.) {
         return previous;
     }
     let axis = from.cross(to);
     if is_zero_approx(axis) {
-        return previous;
+        // A zero vector's dot product is zero, so it keeps `previous`.
+        return if from.dot(to) > 0. {
+            Quat::IDENTITY
+        } else {
+            previous
+        };
     }
     // Godot's `Vector3::angle_to`.
     let mut angle = axis.length().atan2(from.dot(to));
