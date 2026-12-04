@@ -399,14 +399,29 @@ fn every_filtered_level_is_a_mean_of_the_sharp_level() {
     }
 }
 
+/// The middle row of the aerial volume's columns (15 of 32), which
+/// `level_aerial`'s camera holds level.
+const LEVEL_ROW: u32 = crate::shading::sky::AERIAL_SIDE / 2 - 1;
+
+/// How far `level_aerial`'s camera tilts down to hold `LEVEL_ROW` level,
+/// radians, under `projection`.
+fn level_tilt(projection: glam::Mat4) -> f32 {
+    let side = crate::shading::sky::AERIAL_SIDE as f32;
+    let ndc_y = 1. - 2. * (LEVEL_ROW as f32 + 0.5) / side;
+    (ndc_y / projection.y_axis.y).atan()
+}
+
 /// The aerial volume of `look` over a camera 1 m up whose middle row of
-/// columns (row 15 of 32) lies level, so their rays run along the ground.
-fn level_aerial(device: &wgpu::Device, queue: &wgpu::Queue, look: SkyLook) -> Vec<[f32; 4]> {
-    let mut input = sky_input(look, Vec3::Y, 1.);
-    let projection = input.camera.projection;
-    let row = crate::shading::sky::AERIAL_SLICES / 2 - 1;
-    let ndc_y = 1. - 2. * (row as f32 + 0.5) / crate::shading::sky::AERIAL_SLICES as f32;
-    let tilt = (ndc_y / projection.y_axis.y).atan();
+/// columns (`LEVEL_ROW`) lies level, so their rays run along the ground, lit
+/// by a sun `elevation` radians up ahead of it.
+fn level_aerial(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    look: SkyLook,
+    elevation: f32,
+) -> Vec<[f32; 4]> {
+    let mut input = sky_input(look, Vec3::Y, elevation);
+    let tilt = level_tilt(input.camera.projection);
     input.camera.view = glam::camera::rh::view::look_to_mat4(
         Vec3::Y,
         Vec3::new(0., -tilt.sin(), -tilt.cos()),
@@ -425,10 +440,15 @@ fn level_aerial(device: &wgpu::Device, queue: &wgpu::Queue, look: SkyLook) -> Ve
     texels(device, queue, sky.aerial_texture().expect("aerial volume"))
 }
 
-/// The level column's texel at the end of `slice`.
+/// The level row's texel in `column` at the end of `slice`.
+fn level_column(volume: &[[f32; 4]], column: u32, slice: u32) -> [f32; 4] {
+    let side = crate::shading::sky::AERIAL_SIDE;
+    volume[((slice * side + LEVEL_ROW) * side + column) as usize]
+}
+
+/// The level row's middle column's texel at the end of `slice`.
 fn level_texel(volume: &[[f32; 4]], slice: u32) -> [f32; 4] {
-    let side = crate::shading::sky::AERIAL_SLICES;
-    volume[((slice * side + side / 2 - 1) * side + side / 2) as usize]
+    level_column(volume, crate::shading::sky::AERIAL_SIDE / 2, slice)
 }
 
 /// The closed-form mean transmittance of `metres` of Earth's ground-level
@@ -459,7 +479,7 @@ fn aerial_volume_meets_the_closed_form_along_the_ground() {
     let Some((device, queue)) = test_support::device() else {
         return;
     };
-    let volume = level_aerial(&device, &queue, SkyLook::default());
+    let volume = level_aerial(&device, &queue, SkyLook::default(), 1.);
     for (slice, metres) in [(0, 31.25), (11, 4500.), (31, 32_000.)] {
         let held = f64::from(level_texel(&volume, slice)[3]);
         let expected = ground_transmittance(metres);
@@ -485,11 +505,134 @@ fn aerial_strength_counts_each_metre_as_that_many() {
         aerial_perspective: 4.,
         ..SkyLook::default()
     };
-    let volume = level_aerial(&device, &queue, look);
+    let volume = level_aerial(&device, &queue, look, 1.);
     let held = f64::from(level_texel(&volume, 5)[3]);
     let expected = ground_transmittance(4500.);
     assert!(
         (held / expected - 1.).abs() < 0.01,
         "the volume holds {held}, the closed form {expected}"
     );
+}
+
+// Plausible defects: the light loops' skip of a black light ending the loop
+// (a `break` where it should go on to the next light), keyed on the wrong
+// light or field, or taken for a light that shines. The oracle is the model:
+// the lights' shares add, and a light that is off adds nothing, so a sun in
+// the second slot behind an off light gives exactly the sky view and aerial
+// volume the same sun gives alone in the first (adding zero is exact), and
+// both are lit.
+#[test]
+fn a_sun_behind_an_off_light_gives_the_sky_it_gives_alone() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let alone = sky_input(SkyLook::default(), Vec3::new(0., 2., 0.), 0.4);
+    let mut behind = alone;
+    behind.directional_lights = [
+        Some(DirectionalLight {
+            direction: -Vec3::new(0.6, 0.7, 0.4),
+            color: [0.5, 0.8, 1.],
+            illuminance: 0.,
+            ..DirectionalLight::default()
+        }),
+        alone.directional_lights[0],
+    ];
+    let mut sky = Sky::default();
+    let mut computed = |input: &FrameInput| {
+        sky.prepare(
+            (&device, &crate::view::compile::Compiler::new(&device)),
+            input,
+            input.camera.eye,
+            (true, true),
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        sky.encode_planned((&queue, &mut encoder), None);
+        queue.submit([encoder.finish()]);
+        let [_, _, sky_view] = sky.tables().unwrap();
+        [
+            texels(&device, &queue, sky_view),
+            texels(
+                &device,
+                &queue,
+                sky.aerial_texture().expect("aerial volume"),
+            ),
+        ]
+    };
+    let expected = computed(&alone);
+    let held = computed(&behind);
+    for ((name, expected), held) in ["sky view", "aerial volume"]
+        .iter()
+        .zip(&expected)
+        .zip(&held)
+    {
+        assert!(
+            expected
+                .iter()
+                .any(|texel| texel[..3].iter().any(|&c| c > 0.)),
+            "the {name} is unlit by the sun alone"
+        );
+        assert!(
+            expected == held,
+            "the {name} differs with the sun behind an off light"
+        );
+    }
+}
+
+// Plausible defects: the single-scattering phase term reading the wrong
+// share of the medium (its scattering coefficients where it takes the
+// densities: both are per-channel triples), or a wrong phase function or
+// coefficient. Near the ground both densities are 1 to 0.1 %, so Rayleigh's
+// and Mie's densities swapped are beyond it. The oracle is analytic: along the level row every
+// column's ray passes through the same heights, so its throughput, the
+// sun's transmittance and the multiple-scattering share are the same in
+// each, and only the single scattering's phase differs with the angle to
+// the sun. The difference between two columns is then the path's weight
+// times sigma_R (P_R(a) - P_R(b)) + sigma_M (P_M(a) - P_M(b)), from the
+// published coefficients (Hillaire 2020's Earth) and the published phase
+// functions (Rayleigh's 3 / 16pi (1 + c^2) and Henyey-Greenstein's at
+// g = 0.8), so the ratio of two such differences is free of the path, the
+// sun's colour and the march. Slice 7 ends 2 km out, where the ray has risen
+// 0.3 m and the local up turned 0.3 mrad; 0.5 % is half-float rounding of
+// the differences.
+#[test]
+fn aerial_single_scattering_follows_the_phase_functions_across_a_level_row() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let elevation = 0.2_f32;
+    let volume = level_aerial(&device, &queue, SkyLook::default(), elevation);
+    let projection = camera(Vec3::Y).projection;
+    let side = crate::shading::sky::AERIAL_SIDE;
+    // The cosine of the angle between the level column's ray and the sun,
+    // which stands ahead, along -Z.
+    let cos_to_sun = |column: u32| -> f64 {
+        let ndc_x = 2. * (f64::from(column) + 0.5) / f64::from(side) - 1.;
+        let across = ndc_x / f64::from(projection.x_axis.x);
+        let ahead = 1. / f64::from(level_tilt(projection)).cos();
+        f64::from(elevation).cos() * ahead / (across * across + ahead * ahead).sqrt()
+    };
+    let rayleigh_phase = |c: f64| 3. / (16. * std::f64::consts::PI) * (1. + c * c);
+    let mie_phase = |c: f64| {
+        let g = 0.8;
+        (1. - g * g) / (4. * std::f64::consts::PI * (1. + g * g - 2. * g * c).powf(1.5))
+    };
+    let rayleigh = [5.802e-6, 13.558e-6, 33.1e-6];
+    let mie = 3.996e-6;
+    let scattered = |column: u32, channel: usize| {
+        let c = cos_to_sun(column);
+        rayleigh[channel] * rayleigh_phase(c) + mie * mie_phase(c)
+    };
+    let slice = 7;
+    let [near, middle, far] = [side / 2, side * 3 / 4, side - 1];
+    let held = |column: u32| level_column(&volume, column, slice);
+    for channel in 0..3 {
+        let difference = |a: u32, b: u32| f64::from(held(a)[channel] - held(b)[channel]);
+        let ratio = difference(near, middle) / difference(near, far);
+        let expected = (scattered(near, channel) - scattered(middle, channel))
+            / (scattered(near, channel) - scattered(far, channel));
+        assert!(
+            (ratio / expected - 1.).abs() < 0.005,
+            "channel {channel}: the columns' differences hold the ratio {ratio}, the phase functions {expected}"
+        );
+    }
 }

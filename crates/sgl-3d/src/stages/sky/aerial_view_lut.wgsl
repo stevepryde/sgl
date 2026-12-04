@@ -73,16 +73,14 @@ fn aerial_view_lut_main(@builtin(global_invocation_id) idx:vec3<u32>) {
    prev_t=t_i;
    let sample_pos=world_pos+ray_dir*t_i;
    let local_r=length(sample_pos);
-   let absorption=sample_density(sky.atmosphere,local_r,SKY_ABSORPTION_DENSITY);
-   let scattering=sample_density(sky.atmosphere,local_r,SKY_SCATTERING_DENSITY);
-   let extinction=absorption+scattering;
-   let sample_optical_depth=extinction*dt;
+   let medium=sample_medium(sky.atmosphere,local_r);
+   let sample_optical_depth=medium.extinction*dt;
    let sample_transmittance=exp(-sample_optical_depth);
    // One segment of the integral.
-   let inscattering=sample_local_inscattering(scattering,ray_dir,sample_pos);
+   let inscattering=sample_local_inscattering(medium,ray_dir,sample_pos);
    // Analytical integration of the single scattering term in the radiance
    // transfer equation.
-   let s_int=(inscattering-inscattering*sample_transmittance)/max(extinction,SKY_MIN_EXTINCTION);
+   let s_int=(inscattering-inscattering*sample_transmittance)/max(medium.extinction,SKY_MIN_EXTINCTION);
    total_inscattering+=throughput*s_int;
    throughput*=sample_transmittance;
    if all(throughput<vec3(0.001)) {

@@ -6,7 +6,8 @@
 // 1. The lights are the stage's own (SkyUniform.lights): the frame's
 //    directional lights as they shine above the air, colour times
 //    illuminance, an absent or off light black; every light loop is capped
-//    by FRAME_DIRECTIONAL_LIGHTS (AR-12).
+//    by FRAME_DIRECTIONAL_LIGHTS (AR-12) and skips a black light, which
+//    adds nothing, before any of its work.
 // 2. raymarch_atmosphere's float sample counter is an integer one, capped by
 //    SKY_VIEW_SAMPLES (AR-12), at Bevy's sample positions; it takes the
 //    camera's position as Bevy's atmosphere space holds it (the planet's
@@ -28,6 +29,11 @@ struct SkyLight {
  direction_to_light:vec3<f32>,
  color:vec3<f32>,
 }
+// Whether `light` adds nothing to the sky: an absent or off light, or a black
+// one (its colour is non-negative).
+fn sky_light_is_black(light:SkyLight)->bool {
+ return all(light.color<=vec3(0.));
+}
 // The stage's uniform: the medium, the frame's lights and the camera's
 // distance from the planet's centre.
 struct SkyUniform {
@@ -41,25 +47,29 @@ struct SkyUniform {
 @group(0) @binding(3) var sky_lut_sampler:sampler;
 
 // L_scat, equation 3 of the paper: the total single-order scattering toward
-// the view at one point, plus the multiple-scattering table's share.
-fn sample_local_inscattering(local_scattering:vec3<f32>,ray_dir:vec3<f32>,world_pos:vec3<f32>)->vec3<f32> {
+// the view at one point, whose medium is `medium` (sample_medium's), plus the
+// multiple-scattering table's share.
+fn sample_local_inscattering(medium:SkyMedium,ray_dir:vec3<f32>,world_pos:vec3<f32>)->vec3<f32> {
  let local_r=length(world_pos);
  let local_up=normalize(world_pos);
  var inscattering=vec3(0.);
  for (var light_i=0u;light_i<FRAME_DIRECTIONAL_LIGHTS;light_i++) {
   let light=sky.lights[light_i];
+  if sky_light_is_black(light) {
+   continue;
+  }
   let mu_light=dot(light.direction_to_light,local_up);
   // -(L . V) == (L . -V). -V here is our ray direction, which points away
   // from the view instead of towards it (as is the convention for V).
   let neg_LdotV=dot(light.direction_to_light,ray_dir);
   let transmittance_to_light=sample_transmittance_lut(transmittance_lut,sky_lut_sampler,local_r,mu_light);
   let shadow_factor=transmittance_to_light*f32(!ray_intersects_ground(local_r,mu_light));
-  let scattering_coeff=sample_scattering(sky.atmosphere,local_r,neg_LdotV);
+  let scattering_coeff=sample_scattering(medium.densities,neg_LdotV);
   // Transmittance from scattering event to light source.
   let scattering_factor=shadow_factor*scattering_coeff;
   // Additive factor from the multiscattering LUT.
   let psi_ms=sample_multiscattering_lut(multiscattering_lut,sky_lut_sampler,local_r,mu_light);
-  let multiscattering_factor=psi_ms*local_scattering;
+  let multiscattering_factor=psi_ms*medium.scattering;
   inscattering+=light.color*(scattering_factor+multiscattering_factor);
  }
  return inscattering;
@@ -105,14 +115,12 @@ fn raymarch_atmosphere(pos:vec3<f32>,ray_dir:vec3<f32>,t_max:f32,ground:bool)->R
   prev_t=t_i;
   let sample_pos=pos+ray_dir*t_i;
   let local_r=length(sample_pos);
-  let absorption=sample_density(sky.atmosphere,local_r,SKY_ABSORPTION_DENSITY);
-  let scattering=sample_density(sky.atmosphere,local_r,SKY_SCATTERING_DENSITY);
-  let extinction=absorption+scattering;
-  let sample_optical_depth=extinction*dt_i;
+  let medium=sample_medium(sky.atmosphere,local_r);
+  let sample_optical_depth=medium.extinction*dt_i;
   optical_depth+=sample_optical_depth;
   let sample_transmittance=exp(-sample_optical_depth);
-  let inscattering=sample_local_inscattering(scattering,ray_dir,sample_pos);
-  let s_int=(inscattering-inscattering*sample_transmittance)/max(extinction,SKY_MIN_EXTINCTION);
+  let inscattering=sample_local_inscattering(medium,ray_dir,sample_pos);
+  let s_int=(inscattering-inscattering*sample_transmittance)/max(medium.extinction,SKY_MIN_EXTINCTION);
   result.inscattering+=result.transmittance*s_int;
   result.transmittance*=sample_transmittance;
   if all(result.transmittance<vec3(0.001)) {
@@ -121,17 +129,20 @@ fn raymarch_atmosphere(pos:vec3<f32>,ray_dir:vec3<f32>,t_max:f32,ground:bool)->R
  }
  // Include reflected luminance from the planet's ground.
  if ground&&ray_intersects_ground(r,mu) {
+  let transmittance_to_ground=exp(-optical_depth);
+  // The point on the sphere and its normal (up).
+  let sphere_point=pos+ray_dir*t_end;
+  let sphere_normal=normalize(sphere_point);
+  // Normalized Lambert BRDF.
+  let ground_luminance=transmittance_to_ground*sky.atmosphere.ground_albedo/SKY_PI;
   for (var light_i=0u;light_i<FRAME_DIRECTIONAL_LIGHTS;light_i++) {
    let light=sky.lights[light_i];
-   let transmittance_to_ground=exp(-optical_depth);
-   // The point on the sphere and its normal (up).
-   let sphere_point=pos+ray_dir*t_end;
-   let sphere_normal=normalize(sphere_point);
+   if sky_light_is_black(light) {
+    continue;
+   }
    let mu_light=dot(light.direction_to_light,sphere_normal);
    let transmittance_to_light=sample_transmittance_lut(transmittance_lut,sky_lut_sampler,length(sphere_point),mu_light);
    let light_luminance=transmittance_to_light*max(mu_light,0.)*light.color;
-   // Normalized Lambert BRDF.
-   let ground_luminance=transmittance_to_ground*sky.atmosphere.ground_albedo/SKY_PI;
    result.inscattering+=ground_luminance*light_luminance;
   }
  }

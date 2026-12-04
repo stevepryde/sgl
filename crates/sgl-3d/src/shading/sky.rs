@@ -100,7 +100,7 @@ fn densities(atm: &SkyAtmosphereUniform, r: f32) -> Vec3 {
 }
 
 /// The medium's extinction per metre at radius `r`: its absorption plus its
-/// scattering (`sample_density`'s two components).
+/// scattering (`sky.wgsl`'s `sample_medium`).
 fn extinction(atm: &SkyAtmosphereUniform, r: f32) -> Vec3 {
     let density = densities(atm, r);
     let absorption = Vec3::splat((SKY_MIE_EXTINCTION - SKY_MIE_SCATTERING) * density.y)

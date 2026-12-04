@@ -92,9 +92,9 @@ fn sample_multiscattering_dir(r:f32,ray_dir:vec3<f32>,light_dir:vec3<f32>)->Mult
   let t_i=dt*(f32(i)+0.5);
   let local_r=get_local_r(r,mu_view,t_i);
   let local_up=get_local_up(r,t_i,ray_dir);
-  let absorption=sample_density(sky.atmosphere,local_r,SKY_ABSORPTION_DENSITY);
-  let scattering=sample_density(sky.atmosphere,local_r,SKY_SCATTERING_DENSITY);
-  let extinction=absorption+scattering;
+  let medium=sample_medium(sky.atmosphere,local_r);
+  let scattering=medium.scattering;
+  let extinction=medium.extinction;
   let sample_optical_depth=extinction*dt;
   let sample_transmittance=exp(-sample_optical_depth);
   optical_depth+=sample_optical_depth;

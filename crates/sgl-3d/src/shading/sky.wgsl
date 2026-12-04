@@ -33,6 +33,11 @@
 //    SKY_TRANSMITTANCE_SAMPLES and the stage's.
 // 4. A table sampler is passed to each table read with its table, as
 //    callers bind them in different groups.
+// 5. Each sample of a march evaluates the media's densities once
+//    (sample_medium), and the phase-weighted scattering takes them
+//    (sample_scattering): Bevy's sample_density_lut, read once for
+//    absorption and once for scattering, and its sample_scattering_lut, read
+//    again for each light, become one evaluation of the same values.
 
 // Bevy's maths constants, named apart from the programs this module joins.
 // π
@@ -238,12 +243,7 @@ fn sample_sky_view_lut(lut:texture_2d<f32>,lut_sampler:sampler,r:f32,ray_dir:vec
  return textureSampleLevel(lut,lut_sampler,uv,0.).rgb;
 }
 
-// ATMOSPHERE SAMPLING (analytic, departure 1)
-
-// Bevy's components of sample_density_lut: the absorption density and the
-// scattering density.
-const SKY_ABSORPTION_DENSITY:f32=0.;
-const SKY_SCATTERING_DENSITY:f32=1.;
+// ATMOSPHERE SAMPLING (analytic, departures 1 and 5)
 
 // The three media's densities at radius r, each relative to its own peak and
 // scaled by the game's: Rayleigh's, Mie's and ozone's. Heights outside the
@@ -256,21 +256,30 @@ fn sky_densities(atm:SkyAtmosphere,r:f32)->vec3<f32> {
  return vec3(rayleigh*atm.rayleigh,mie*atm.mie,ozone*atm.ozone);
 }
 
-// The medium's absorption (component SKY_ABSORPTION_DENSITY) or scattering
-// (SKY_SCATTERING_DENSITY) per metre at radius r: Bevy's sample_density_lut.
-fn sample_density(atm:SkyAtmosphere,r:f32,component:f32)->vec3<f32> {
+// The medium at one point: its densities (sky_densities), and its scattering
+// and extinction (absorption plus scattering) per metre.
+struct SkyMedium {
+ densities:vec3<f32>,
+ scattering:vec3<f32>,
+ extinction:vec3<f32>,
+}
+
+// The medium at radius r, from one evaluation of its densities: Bevy's
+// sample_density_lut's two components (absorption and scattering) at once.
+// Rust twin: shading::sky::extinction.
+fn sample_medium(atm:SkyAtmosphere,r:f32)->SkyMedium {
  let density=sky_densities(atm,r);
  let absorption=vec3((SKY_MIE_EXTINCTION-SKY_MIE_SCATTERING)*density.y)+SKY_OZONE_ABSORPTION*density.z;
  let scattering=SKY_RAYLEIGH_SCATTERING*density.x+vec3(SKY_MIE_SCATTERING*density.y);
- return select(absorption,scattering,component==SKY_SCATTERING_DENSITY);
+ return SkyMedium(density,scattering,absorption+scattering);
 }
 
-// The medium's scattering per metre at radius r times each medium's phase
-// function, for a light whose direction's dot product with the view ray (which
-// points away from the viewer) is neg_LdotV: Bevy's sample_scattering_lut,
-// with its PhaseFunction::sample's Rayleigh and Mie (Henyey-Greenstein).
-fn sample_scattering(atm:SkyAtmosphere,r:f32,neg_LdotV:f32)->vec3<f32> {
- let density=sky_densities(atm,r);
+// The medium's scattering per metre at densities `density` (sample_medium's)
+// times each medium's phase function, for a light whose direction's dot
+// product with the view ray (which points away from the viewer) is
+// neg_LdotV: Bevy's sample_scattering_lut, with its PhaseFunction::sample's
+// Rayleigh and Mie (Henyey-Greenstein).
+fn sample_scattering(density:vec3<f32>,neg_LdotV:f32)->vec3<f32> {
  let rayleigh_phase=SKY_FRAC_3_16_PI*(1.+neg_LdotV*neg_LdotV);
  let g=SKY_MIE_ASYMMETRY;
  let denom=1.+g*g-2.*g*neg_LdotV;
@@ -350,10 +359,7 @@ fn ray_optical_depth(atm:SkyAtmosphere,r:f32,mu:f32)->vec3<f32> {
  for (var i=0u;i<SKY_TRANSMITTANCE_SAMPLES;i++) {
   let t_i=dt*(f32(i)+0.5);
   let r_i=get_local_r(r,mu,t_i);
-  let absorption=sample_density(atm,r_i,SKY_ABSORPTION_DENSITY);
-  let scattering=sample_density(atm,r_i,SKY_SCATTERING_DENSITY);
-  let extinction=absorption+scattering;
-  optical_depth+=extinction*dt;
+  optical_depth+=sample_medium(atm,r_i).extinction*dt;
  }
  return optical_depth;
 }
