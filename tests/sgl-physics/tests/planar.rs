@@ -299,6 +299,78 @@ fn a_bar_that_only_turns_reaches_a_box_by_turning() {
     assert_vec_near(contact.point, v2(1.45, 0.95), 0.01);
 }
 
+/// Defect (#1009): bodies timed by their size and not their shapes. The
+/// kernel the time of impact runs on multiplied lengths out at the size
+/// they came in, to their sixth power, so two bodies a millionth of a unit
+/// across, or ten million units across, were reported overlapping, or the
+/// search failed at the start. Oracle: geometry by hand in units of the
+/// size, which has none, and the contract's band (contact with the
+/// surfaces three quarters to one and a quarter slops apart; the slop is a
+/// hundredth of the smaller shape's extent), at every power of ten from a
+/// trillionth of a unit to ten billion.
+///
+/// A ball of radius 0.25 at `(0.3, 2)` falls by `(0, -3)` onto the
+/// triangle `(-2, -1)`, `(2, -1)`, `(0, 0)`. With its centre at height
+/// `y`, below 0.6, it is over the triangle's right edge, whose normal is
+/// `(1, 2) / sqrt(5)`, and its surface is `(0.3 + 2 y) / sqrt(5) - 0.25`
+/// from it; the contact is midway between the two surfaces, under the
+/// centre along that normal.
+///
+/// The bar of [`a_bar_that_only_turns_reaches_a_box_by_turning`], which
+/// only turns: the box's corner `(1.45, 0.95)` is
+/// `-1.45 sin + 0.95 cos - 0.1` above the bar's top face when the bar has
+/// turned by the angle whose sine and cosine those are.
+#[wasm_bindgen_test(unsupported = test)]
+fn bodies_first_touch_alike_at_any_size() {
+    let band = |gap: f64, slop: f64| gap >= 0.75 * slop - 1e-5 && gap <= 1.25 * slop + 1e-5;
+    for power in -12..=10 {
+        let size = 10.0f32.powi(power);
+        let at = |x: f32, y: f32| v2(x * size, y * size);
+        let why = format!("size {size}");
+
+        let corners = [at(-2.0, -1.0), at(2.0, -1.0), at(0.0, 0.0)];
+        let wedge = body(
+            1,
+            Shape::Convex(Convex::polygon(&corners, 1.0, 0.0)),
+            Vec2::ZERO,
+        );
+        let falling = body(2, ball(0.25 * size), at(0.3, 2.0));
+        let unit_slop = f64::from(slop(&wedge.shape, &falling.shape) / size);
+        assert!((unit_slop - 0.0025).abs() < 1e-8, "{why}");
+        let toi = planar::time_of_impact(&wedge, STILL, &falling, moving(at(0.0, -3.0)));
+        let Toi::Hit { fraction, contact } = toi else {
+            panic!("{why}: the ball meets the triangle, got {toi:?}");
+        };
+        let root5 = 5.0f64.sqrt();
+        let y = 2.0 - 3.0 * f64::from(fraction);
+        let gap = (0.3 + 2.0 * y) / root5 - 0.25;
+        assert!(
+            y < 0.6 && band(gap, unit_slop),
+            "{why}: {gap} apart at {fraction}"
+        );
+        let normal = v2((1.0 / root5) as f32, (2.0 / root5) as f32);
+        assert_vec_near(contact.normal, normal, 1e-5);
+        let under = (0.25 + 0.5 * gap) as f32;
+        let point = v2(0.3, y as f32) - normal * under;
+        assert_vec_near(contact.point / size, point, 1e-4);
+
+        let bar = body(3, cuboid(2.0 * size, 0.1 * size), Vec2::ZERO);
+        let target = body(4, cuboid(0.25 * size, 0.25 * size), at(1.2, 1.2));
+        let unit_slop = f64::from(slop(&bar.shape, &target.shape) / size);
+        let turning = Motion {
+            translation: Vec2::ZERO,
+            turn: 1.0,
+        };
+        let toi = planar::time_of_impact(&bar, turning, &target, STILL);
+        let Toi::Hit { fraction, .. } = toi else {
+            panic!("{why}: the turning bar reaches the box, got {toi:?}");
+        };
+        let angle = swept_angle(1.0, f64::from(fraction));
+        let gap = -1.45 * angle.sin() + 0.95 * angle.cos() - 0.1;
+        assert!(band(gap, unit_slop), "{why}: {gap} apart at {fraction}");
+    }
+}
+
 /// Defect: a contact that begins and ends within the step passed over,
 /// because the kernel's separating axis still separates the boxes at the
 /// end (`Box2D`'s documented limit: a car clipping another's corner at
@@ -864,6 +936,39 @@ fn equal_bodies_meeting_centre_to_centre_follow_the_textbook() {
         (parting.velocity, parting.spin, b.velocity, b.spin)
     );
     assert_eq!(left.normal_impulse, 0.0);
+}
+
+/// Defect (#1009): a bump that depends on how long its contact normal is.
+/// The normal was squared at the length it came in, so one shorter than
+/// about `3e-18` or longer than about `2e19` read as no direction and the
+/// bump changed nothing. Oracle: the contract (the normal is normalised
+/// first, so only its direction is read) and similarity: a power of two
+/// changes no digit of the normal, so the bump is the same to the bit.
+/// Twenty fixed pairs that are closing, each with its normal times powers
+/// of two from `2^-100` to `2^100`.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_bump_reads_only_the_direction_of_its_normal() {
+    let mut rng = SplitMix64::new(0x1009);
+    let mut bumped = 0;
+    while bumped < 20 {
+        let (a, b, contact) = random_pair(&mut rng);
+        let home = planar::bump(&a, &b, contact, 0.5, 0.3);
+        if home.normal_impulse == 0.0 {
+            continue;
+        }
+        bumped += 1;
+        for power in [-100, -61, -59, -1, 1, 61, 63, 100] {
+            let scaled = Contact {
+                normal: contact.normal * 2.0f32.powi(power),
+                ..contact
+            };
+            assert_eq!(
+                planar::bump(&a, &b, scaled, 0.5, 0.3),
+                home,
+                "a normal times 2^{power}"
+            );
+        }
+    }
 }
 
 /// Defect: a wall or a parked prop knocked by a bump. Oracle: the

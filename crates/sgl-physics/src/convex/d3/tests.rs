@@ -11,8 +11,8 @@ use sgl_core::math::Vec3;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 use super::*;
-use crate::convex::CastState;
 use crate::convex::testing::{Sequence, assert_contact_fraction, assert_near};
+use crate::convex::{CastState, unit_scale};
 
 /// The slop the cast tests pass: a hundredth of a unit for shapes a few
 /// units across.

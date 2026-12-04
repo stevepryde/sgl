@@ -6,7 +6,7 @@ use core::fmt;
 use sgl_core::math::{Quat, Vec2, Vec3};
 use sgl_core::{CanonicalWrite, StateHasher};
 
-use crate::convex::{d2, d3};
+use crate::convex::{self, d2, d3};
 use crate::space::{self, Vector};
 use crate::surface::Edge;
 
@@ -339,13 +339,19 @@ impl<V: Vector> Convex<V> {
 /// Whether the 2D points are the vertices of a strictly convex polygon in
 /// counter-clockwise order: every other vertex lies strictly to the left
 /// of each edge, so the polygon turns left at every vertex and winds once.
+///
+/// Each side is the sign of a product of two lengths, taken at unit size
+/// (`convex::unit_scale`, the power of two that brings the polygon's
+/// largest coordinate to about 1), so a polygon is convex or not whatever
+/// its size (#1009).
 fn strictly_convex<V: Vector>(points: &[V]) -> bool {
     let n = points.len();
+    let scale = convex::unit_scale(points);
     (0..n).all(|i| {
         let (a, b) = (points[i], points[(i + 1) % n]);
-        let edge = b - a;
+        let edge = (b - a) * scale;
         (0..n).filter(|&j| j != i && j != (i + 1) % n).all(|j| {
-            let to = points[j] - a;
+            let to = (points[j] - a) * scale;
             edge[0] * to[1] - edge[1] * to[0] > 0.0
         })
     })

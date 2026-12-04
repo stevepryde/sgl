@@ -261,9 +261,8 @@ at the step; a step height changes nothing for a body sliding along a
 wall, a pillar or a slope too steep to stand on. A body deep inside a
 round or convex collider (a ball whose centre is inside a box) is not
 moved by `slide`; the mover's push-out frees it where its candidates can.
-In 3D the kernel answers alike at any size a game's units give a pair,
-from shapes a trillionth of a unit across to planets; in 2D keep kernel
-pairs between about a millionth of a unit and a billion. See
+The kernel answers alike at any size a game's units give a pair, in 2D
+and 3D, from shapes a trillionth of a unit across to planets. See
 [physics.md](../../specs/physics.md), requirement 19, for every rule.
 
 ## Planar bumps
@@ -309,7 +308,10 @@ adds no energy at
 restitution 1 or below, and is the game's to scale; handling stays the
 game's. A turn by `spin * dt` follows Box2D's rotation step, which turns by
 `atan(spin * dt)`: keep an exact angle in the game if it matters. Contact is
-decided within a slop of the shapes' size, as for every kernel pair. Two
+decided within a slop of the shapes' size, as for every kernel pair, and
+the time of impact is found alike at any size; keep bodies that overlap
+(`manifold`, and `advance` pushing them apart) above about a millionth of
+a unit across (#1013). Two
 balls at one point are pushed apart along x. A body whose own step `f32`
 cannot hold (a speed or spin near its limit) is left as it was for that
 step, and never makes another body non-finite. See

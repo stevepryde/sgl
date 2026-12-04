@@ -49,10 +49,22 @@ pub(crate) const MAX_CAST_ITERATIONS: u32 = 20;
 /// A search direction shorter than this, squared, cannot be normalised: the
 /// sources' `1000 * FLT_MIN`. It guards against underflow, so it is not a
 /// tolerance and not a parameter. A direction is a product of up to three
-/// lengths, so [`d3`] works it from the simplex at unit size, where this
-/// is a ratio and the pair's size does not enter (#1003); [`d2`] still
-/// compares it at the size the pair comes in (#1009).
+/// lengths, so both kernels work it from the simplex at unit size
+/// ([`unit_scale`]), where this is a ratio and the pair's size does not
+/// enter (#1003, #1009).
 const MIN_DIRECTION_LENGTH_SQUARED: f32 = 1000.0 * f32::MIN_POSITIVE;
+
+/// Every bit of an `f32` but its sign: its magnitude, and magnitudes order
+/// as these bits do.
+const MAGNITUDE_BITS: u32 = 0x7fff_ffff;
+
+/// The exponent field of an `f32`: alone, the power of two at or below a
+/// normal number's magnitude.
+const EXPONENT_BITS: u32 = 0x7f80_0000;
+
+/// One step of the exponent field: the power of two with field `n` steps
+/// is `2^(n - 127)`, from `2^-126` at one step to `2^127` at 254.
+const EXPONENT_STEP: u32 = 1 << 23;
 
 /// How far a squared length may be from one for a normal to count as unit:
 /// the sources' `100 * FLT_EPSILON` (`b2IsNormalized`, `b3IsNormalized`).
@@ -206,6 +218,48 @@ fn dot<V: Vector>(a: V, b: V) -> f32 {
 /// Whether `v` is a unit vector (`b2IsNormalized`, `b3IsNormalized`).
 pub(crate) fn is_unit<V: Vector>(v: V) -> bool {
     (1.0 - dot(v, v)).abs() < UNIT_TOLERANCE
+}
+
+/// The power of two that brings `points` to unit size, their largest
+/// component into `[1, 2)`: the reciprocal of that component's power of
+/// two, made from its exponent field.
+///
+/// The kernels read a pair through the signs and ratios of products of
+/// lengths, which the pair's size does not change, but the products are up
+/// to the sixth power of that size. At the size the points arrive in they
+/// overflow `f32` for a pair a few million units across and fall under
+/// [`MIN_DIRECTION_LENGTH_SQUARED`] for one a millionth of a unit across,
+/// and either read as overlap (#1003, #1009). So every product of two
+/// lengths in [`d2`] and [`d3`] is taken at unit size, where it does
+/// neither. A power of two changes no digit of any point, so each sign,
+/// ratio and length is the bits the source's arithmetic gives wherever
+/// that neither overflows nor underflows.
+pub(crate) fn unit_scale<V: Vector>(points: &[V]) -> f32 {
+    let largest = points.iter().fold(0, |largest: u32, p| {
+        (0..V::AXES).fold(largest, |largest, axis| {
+            largest.max(p[axis].to_bits() & MAGNITUDE_BITS)
+        })
+    });
+    // A field of `n` steps has its reciprocal at `254 - n`, while that is
+    // a field: the top binade, whose reciprocal is below the smallest
+    // normal number, takes the one beneath's and lands in `[2, 4)`.
+    // Numbers below the smallest normal one have no field and take the
+    // largest power, landing below 2.
+    let exponent = (largest & EXPONENT_BITS).min(253 * EXPONENT_STEP);
+    f32::from_bits(254 * EXPONENT_STEP - exponent)
+}
+
+/// `points` at unit size ([`unit_scale`]), all by the one power of two.
+pub(crate) fn unit_sized<V: Vector, const N: usize>(points: [V; N]) -> [V; N] {
+    let scale = unit_scale(&points);
+    points.map(|p| p * scale)
+}
+
+/// The length of `v`, squared at unit size ([`unit_scale`]).
+fn length<V: Vector>(v: V) -> f32 {
+    let scale = unit_scale(&[v]);
+    let u = v * scale;
+    dot(u, u).sqrt() / scale
 }
 
 /// The target distance between the cores at which a cast or a time of

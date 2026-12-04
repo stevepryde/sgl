@@ -19,8 +19,8 @@ use sgl_core::math::Vec2;
 use crate::space;
 
 use super::{
-    Cast, ClosestPoints, DistanceState, MIN_DIRECTION_LENGTH_SQUARED, cast_by_advancement,
-    max_float,
+    Cast, ClosestPoints, DistanceState, MIN_DIRECTION_LENGTH_SQUARED, cast_by_advancement, length,
+    max_float, unit_sized,
 };
 
 mod toi;
@@ -105,8 +105,14 @@ pub(crate) fn cross_sv(s: f32, v: Vec2) -> Vec2 {
     Vec2::new(-s * v.y, s * v.x)
 }
 
-/// `v` as a unit vector, or zero when it is too short (`b2Normalize`).
+/// `v` as a unit vector, or zero when it is zero (`b2Normalize`).
+///
+/// It is squared at unit size (`unit_sized`, a departure from the source:
+/// `PROVENANCE.md`, 36), so a vector of any length has its direction: the
+/// source's test that the square is too small to divide by is passed by
+/// everything but zero.
 pub(crate) fn normalize(v: Vec2) -> Vec2 {
+    let [v] = unit_sized([v]);
     let length_squared = v.x * v.x + v.y * v.y;
     if length_squared > MIN_DIRECTION_LENGTH_SQUARED {
         let s = 1.0 / length_squared.sqrt();
@@ -237,6 +243,28 @@ fn witness_points(s: &Simplex) -> (Vec2, Vec2) {
     }
 }
 
+/// The direction from a vertex of the simplex toward the origin: straight
+/// back, from the vertex at unit size (`unit_sized`), so it is zero only
+/// when the vertex is the origin.
+fn from_vertex(w: Vec2) -> Vec2 {
+    let [w] = unit_sized([w]);
+    -w
+}
+
+/// The direction from an edge of the simplex toward the origin:
+/// perpendicular to the edge, on the origin's side. It is the product of
+/// three lengths, worked from the edge's two vertices at unit size
+/// (`unit_sized`), so its length does not depend on the pair's size nor on
+/// a vertex the solver dropped: it is zero only when the origin is on the
+/// edge's line, and otherwise lies between about `1e-15`, for an edge as
+/// near the origin as `f32` can hold, and about a hundred. How far a point
+/// lies along it ([`find_support`]) is a length times that.
+fn from_edge(w1: Vec2, w2: Vec2) -> Vec2 {
+    let [w1, w2] = unit_sized([w1, w2]);
+    let e12 = w2 - w1;
+    cross_sv(cross(w1 + w2, e12), e12)
+}
+
 /// Solves a segment (`b2SolveSimplex2`): keeps the part of it nearest the
 /// origin, weighs its vertices, and returns a direction toward the origin.
 ///
@@ -244,9 +272,13 @@ fn witness_points(s: &Simplex) -> (Vec2, Vec2) {
 /// the origin is perpendicular to the segment, which gives, with
 /// `e12 = w2 - w1`, `a1 = w2 · e12 / |e12|²` and `a2 = -w1 · e12 / |e12|²`.
 /// A weight that would be negative means the origin lies beyond that end.
+///
+/// The segment is read at unit size (`unit_sized`, a departure from the
+/// source: `PROVENANCE.md`, 36). The weights are products of two lengths,
+/// and only their signs and ratios are used, which the segment's size does
+/// not change.
 fn solve_simplex2(s: &mut Simplex) -> Vec2 {
-    let w1 = s.v[0].w;
-    let w2 = s.v[1].w;
+    let [w1, w2] = unit_sized([s.v[0].w, s.v[1].w]);
     let e12 = w2 - w1;
 
     // w1 region
@@ -254,7 +286,7 @@ fn solve_simplex2(s: &mut Simplex) -> Vec2 {
     if d12_2 <= 0.0 {
         s.v[0].a = 1.0;
         s.count = 1;
-        return -w1;
+        return from_vertex(s.v[0].w);
     }
 
     // w2 region
@@ -263,7 +295,7 @@ fn solve_simplex2(s: &mut Simplex) -> Vec2 {
         s.v[1].a = 1.0;
         s.count = 1;
         s.v[0] = s.v[1];
-        return -w2;
+        return from_vertex(s.v[0].w);
     }
 
     // Must be in the e12 region.
@@ -271,17 +303,22 @@ fn solve_simplex2(s: &mut Simplex) -> Vec2 {
     s.v[0].a = d12_1 * inv_d12;
     s.v[1].a = d12_2 * inv_d12;
     s.count = 2;
-    cross_sv(cross(w1 + w2, e12), e12)
+    from_edge(s.v[0].w, s.v[1].w)
 }
 
 /// Solves a triangle (`b2SolveSimplex3`): the vertex, edge or interior
 /// region of it that holds the point nearest the origin, by the signs of
 /// the edge and triangle weights. The interior means the origin is inside:
 /// the cores overlap, and there is no direction to return.
+///
+/// The triangle is read at unit size (`unit_sized`, a departure from the
+/// source: `PROVENANCE.md`, 36). The weights are products of up to four
+/// lengths, and only their signs and ratios are used, which the triangle's
+/// size does not change. The direction from an edge is worked from that
+/// edge's own two vertices ([`from_edge`]).
 fn solve_simplex3(s: &mut Simplex) -> Vec2 {
-    let w1 = s.v[0].w;
-    let w2 = s.v[1].w;
-    let w3 = s.v[2].w;
+    let corners = [s.v[0].w, s.v[1].w, s.v[2].w];
+    let [w1, w2, w3] = unit_sized(corners);
 
     // Edge12
     let e12 = w2 - w1;
@@ -315,7 +352,7 @@ fn solve_simplex3(s: &mut Simplex) -> Vec2 {
     if d12_2 <= 0.0 && d13_2 <= 0.0 {
         s.v[0].a = 1.0;
         s.count = 1;
-        return -w1;
+        return from_vertex(corners[0]);
     }
 
     // e12
@@ -324,7 +361,7 @@ fn solve_simplex3(s: &mut Simplex) -> Vec2 {
         s.v[0].a = d12_1 * inv_d12;
         s.v[1].a = d12_2 * inv_d12;
         s.count = 2;
-        return cross_sv(cross(w1 + w2, e12), e12);
+        return from_edge(corners[0], corners[1]);
     }
 
     // e13
@@ -334,7 +371,7 @@ fn solve_simplex3(s: &mut Simplex) -> Vec2 {
         s.v[2].a = d13_2 * inv_d13;
         s.count = 2;
         s.v[1] = s.v[2];
-        return cross_sv(cross(w1 + w3, e13), e13);
+        return from_edge(corners[0], corners[2]);
     }
 
     // w2 region
@@ -342,7 +379,7 @@ fn solve_simplex3(s: &mut Simplex) -> Vec2 {
         s.v[1].a = 1.0;
         s.count = 1;
         s.v[0] = s.v[1];
-        return -w2;
+        return from_vertex(corners[1]);
     }
 
     // w3 region
@@ -350,7 +387,7 @@ fn solve_simplex3(s: &mut Simplex) -> Vec2 {
         s.v[2].a = 1.0;
         s.count = 1;
         s.v[0] = s.v[2];
-        return -w3;
+        return from_vertex(corners[2]);
     }
 
     // e23
@@ -360,7 +397,7 @@ fn solve_simplex3(s: &mut Simplex) -> Vec2 {
         s.v[2].a = d23_2 * inv_d23;
         s.count = 2;
         s.v[0] = s.v[2];
-        return cross_sv(cross(w2 + w3, e23), e23);
+        return from_edge(corners[1], corners[2]);
     }
 
     // Must be in triangle123
@@ -412,14 +449,14 @@ pub(super) fn gjk(
         }
 
         let d = match simplex.count {
-            1 => -simplex.v[0].w,
+            1 => from_vertex(simplex.v[0].w),
             2 => solve_simplex2(&mut simplex),
             _ => solve_simplex3(&mut simplex),
         };
 
         // Three points hold the origin; a direction too short to normalise
-        // means a segment or a triangle probably does. Either way the cores
-        // overlap.
+        // means the origin is on the simplex's point or segment, as nearly
+        // as `f32` can tell at its size. Either way the cores overlap.
         if simplex.count == 3 || dot(d, d) < MIN_DIRECTION_LENGTH_SQUARED {
             let (point_a, point_b) = witness_points(&simplex);
             let overlapped = ClosestPoints {
@@ -461,9 +498,7 @@ pub(super) fn gjk(
 
     let normal = normalize(non_unit_normal);
     let (mut point_a, mut point_b) = witness_points(&simplex);
-    let dx = point_b.x - point_a.x;
-    let dy = point_b.y - point_a.y;
-    let mut distance = (dx * dx + dy * dy).sqrt();
+    let mut distance = length(point_b - point_a);
 
     if use_radii {
         distance = max_float(0.0, distance - a.radius() - b.radius());

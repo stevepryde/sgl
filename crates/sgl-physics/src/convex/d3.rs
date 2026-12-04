@@ -20,7 +20,7 @@ use sgl_core::math::Vec3;
 
 use super::{
     Cast, ClosestPoints, DistanceState, MIN_DIRECTION_LENGTH_SQUARED, cast_by_advancement, is_unit,
-    max_float,
+    length, max_float, unit_sized,
 };
 
 mod simplex;
@@ -37,18 +37,6 @@ pub(crate) const MAX_POINTS: usize = 16;
 /// reached only when rounding makes the search cycle without repeating a
 /// vertex or losing ground.
 pub(crate) const MAX_GJK_ITERATIONS: u32 = 32;
-
-/// Every bit of an `f32` but its sign: its magnitude, and magnitudes order
-/// as these bits do.
-const MAGNITUDE_BITS: u32 = 0x7fff_ffff;
-
-/// The exponent field of an `f32`: alone, the power of two at or below a
-/// normal number's magnitude.
-const EXPONENT_BITS: u32 = 0x7f80_0000;
-
-/// One step of the exponent field: the power of two with field `n` steps
-/// is `2^(n - 127)`, from `2^-126` at one step to `2^127` at 254.
-const EXPONENT_STEP: u32 = 1 << 23;
 
 /// A 3D convex shape: up to [`MAX_POINTS`] points and a radius.
 pub(crate) type Proxy = super::Proxy<Vec3, MAX_POINTS>;
@@ -154,54 +142,11 @@ fn find_support(points: &[Vec3], axis: Vec3) -> usize {
     max_index
 }
 
-/// The power of two that brings `points` to unit size, their largest
-/// component into `[1, 2)`: the reciprocal of that component's power of
-/// two, made from its exponent field.
-///
-/// The kernel reads a pair through the signs and ratios of products of
-/// lengths, which the pair's size does not change, but the products are up
-/// to the sixth power of that size. At the size the points arrive in they
-/// overflow `f32` for a pair a few million units across and fall under
-/// [`MIN_DIRECTION_LENGTH_SQUARED`] for one a millionth of a unit across,
-/// and either read as overlap (#1003). So every product of two lengths
-/// here is taken at unit size, where it does neither. A power of two
-/// changes no digit of any point, so each sign, ratio and length is the
-/// bits the source's arithmetic gives wherever that neither overflows nor
-/// underflows.
-fn unit_scale(points: &[Vec3]) -> f32 {
-    let largest = points.iter().fold(0, |largest: u32, p| {
-        largest
-            .max(p.x.to_bits() & MAGNITUDE_BITS)
-            .max(p.y.to_bits() & MAGNITUDE_BITS)
-            .max(p.z.to_bits() & MAGNITUDE_BITS)
-    });
-    // A field of `n` steps has its reciprocal at `254 - n`, while that is
-    // a field: the top binade, whose reciprocal is below the smallest
-    // normal number, takes the one beneath's and lands in `[2, 4)`.
-    // Numbers below the smallest normal one have no field and take the
-    // largest power, landing below 2.
-    let exponent = (largest & EXPONENT_BITS).min(253 * EXPONENT_STEP);
-    f32::from_bits(254 * EXPONENT_STEP - exponent)
-}
-
-/// `points` at unit size ([`unit_scale`]), all by the one power of two.
-fn unit_sized<const N: usize>(points: [Vec3; N]) -> [Vec3; N] {
-    let scale = unit_scale(&points);
-    points.map(|p| p * scale)
-}
-
-/// The length of `v`, squared at unit size ([`unit_scale`]).
-fn length(v: Vec3) -> f32 {
-    let scale = unit_scale(&[v]);
-    let u = v * scale;
-    dot(u, u).sqrt() / scale
-}
-
 /// The direction from the solved simplex toward the origin: from a point,
 /// straight back; from a segment, perpendicular to it in the plane it
 /// makes with the origin; from a triangle, its normal on the origin's side.
 ///
-/// It is worked from the simplex at unit size ([`unit_scale`]), so its
+/// It is worked from the simplex at unit size ([`unit_sized`]), so its
 /// length does not depend on the pair's size: it is zero only when the
 /// origin is on the point or on the segment's line, or the triangle has no
 /// area, and otherwise lies between about `1e-15`, for a simplex as thin as

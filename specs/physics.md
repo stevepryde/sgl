@@ -547,17 +547,18 @@ surfaces (#922) is planned in #914 and is not available until it lands.
       capsule two, a box its corners, a cut box the corners and plane
       crossings of its solid part, a convex shape its points), in the
       body's frame.
-    - **Any size (3D).** The 3D kernel takes every product of two lengths
-      at unit size: the points it multiplies, times the power of two that
-      brings their largest component to about 1, which changes no digit of
-      them. A pair is therefore measured, cast and moved to within the
-      rounding of `f32` at its own size, whatever that size is (a planet
-      measured in metres, or shapes a trillionth of a unit across), and a
-      pair scaled by a power of two gives the same answer to the bit, where
-      lengths multiplied out at the pair's size read every pair beyond a
-      few million units, or under a millionth of one, as overlapping
-      (D-135). The 2D kernel does not do this yet and misreads pairs
-      outside about a millionth to a billion units (#1009).
+    - **Any size.** The kernel takes every product of two lengths at unit
+      size, in both dimensions: the points it multiplies, times the power
+      of two that brings their largest component to about 1, which changes
+      no digit of them. A pair is therefore measured, cast and moved to
+      within the rounding of `f32` at its own size, whatever that size is
+      (a planet measured in metres, or shapes a trillionth of a unit
+      across), and a pair scaled by a power of two gives the same answer to
+      the bit, where lengths multiplied out at the pair's size read every
+      pair beyond a few million units, or under a millionth of one, as
+      overlapping (D-135, D-138). The 2D time of impact (20) is timed the
+      same way, and `Convex::polygon`'s convexity test is taken at unit
+      size too, so a polygon is convex or not whatever its size.
     - **The slop.** The kernel cannot tell radius-less shapes that touch
       from shapes that overlap a little, so a kernel pair makes contact
       when the shapes come within a small length, the slop, of each other:
@@ -705,7 +706,12 @@ surfaces (#922) is planned in #914 and is not available until it lands.
       `None` further apart. Moving `b` by the depth along the normal leaves
       them touching and not overlapping. Two balls whose centres coincide,
       or a ball centred on a capsule's segment, have no direction between
-      them, and `manifold` gives them a zero normal.
+      them, and `manifold` gives them a zero normal. Unlike the kernel
+      (19, Any size), the manifold compares lengths with Box2D's
+      `FLT_EPSILON` and squares them at the pair's size: bodies under about
+      a millionth of a unit across can be given a neighbouring feature's
+      normal, and bodies beyond about `1e19` units are not answered
+      (#1013).
     - **The bump.** `bump(a, b, contact, restitution, friction)` is Box2D's
       single-pair sequential impulse applied once, without warm starting:
       a normal impulse that reverses `restitution` of the approach, then
@@ -1030,18 +1036,27 @@ surfaces (#922) is planned in #914 and is not available until it lands.
   flat-ground speed, climbs a step, stops at a guarded ledge and is pushed
   out of a crate; beams and swept balls stop at the first thing on their
   layers; a projectile stepped to each hit never passes a wall.
-- The 3D kernel answers alike at any size (`src/convex/d3/tests.rs`):
+- The kernel answers alike at any size, in each dimension
+  (`src/convex/d2/tests.rs`, `src/convex/d3/tests.rs`):
   seeded pairs of balls, capsules and turned boxes, near, overlapping and
-  far apart, give the same distance, cast and search to the bit at powers
+  far apart, give the same distance, cast and search, and in 2D the same
+  time of impact while they turn, to the bit at powers
   of two from `2^-90` to `2^90`; triangles are as far apart, and a ball
   cast at one stops at its target, as their definitions worked in `f64`
   say, to within four units in the last place of the largest coordinate,
   at sizes from `1e-30` to `1e30`; a grain beside the corner of a box a
-  million times its size is measured to the rounding of its own size. A
-  ball over a mesh's crease is
+  million times its size, and in 2D a point beside a side of a triangle a
+  billionth of its length, is measured to the rounding of its own size; in
+  2D two balls and a turning box are timed where geometry worked by hand
+  puts them at those sizes. A
+  ball over a mesh's crease (`tests/sgl-physics/tests/audit_surfaces.rs`)
+  and one over a polygon's corner
+  (`tests/sgl-physics/tests/audit_round.rs`) are
   measured, cast and moved as the geometry in `f64` and the slop and skin
-  of 19 say, at every power of ten from `1e-12` to `1e10`
-  (`tests/sgl-physics/tests/audit_surfaces.rs`).
+  of 19 say, at every power of ten from `1e-12` to `1e10`; at those sizes
+  planar bodies first touch within the band of 20
+  (`tests/sgl-physics/tests/planar.rs`), and a polygon is accepted or
+  refused alike from `1e-30` to `1e30`.
 - The kernel agrees with a second engine, parry, over thousands of seeded
   pairs in each dimension, and rays against balls, capsules, boxes,
   polygons and triangles meet them where parry's ray casts do, to

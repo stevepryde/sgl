@@ -332,20 +332,31 @@ crate's ray is its whole motion. Box3D's clamp and log of a fraction past
 
 ### Sizes
 
-36. **The 3D kernel multiplies lengths at unit size.** `b3ShapeDistance`
-    multiplies lengths out at the size they arrive in: a segment's search
+36. **Both kernels multiply lengths at unit size.** `b3ShapeDistance`
+    and `b2ComputeShapeDistance`
+    multiply lengths out at the size they arrive in: a segment's search
     direction is the product of three and is then squared, a triangle's
-    weights are the product of four, a tetrahedron's of three. Box3D works
-    in metres at the scale of people and rooms, where that is safe. This
+    weights are the product of four, a tetrahedron's of three. The sources
+    work in metres at the scale of people and rooms, where that is safe.
+    This
     crate works in each game's units, and the sixth power of a pair's size
     overflows `f32` from about `2.6e6` and falls under `1000 * FLT_MIN`
     below about `1.5e-6`: either way the source reads the pair as
-    overlapping (#1003). Here every product of two lengths is taken from
+    overlapping (#1003, #1009). Here every product of two lengths is taken
+    from
     points brought to unit size first, their largest component into
     `[1, 2)`, by one power of two for the points multiplied together
-    (`unit_scale` in `convex/d3.rs`): the simplex in the three solvers and
+    (`unit_scale` in `convex.rs`). In 3D: the simplex in the three solvers
+    and
     in the search direction, the two closest points the progress test
-    compares, and the gap whose length is the distance. The power is made
+    compares, and the gap whose length is the distance. In 2D: the simplex
+    in `b2SolveSimplex2` and `b2SolveSimplex3`; the direction each returns,
+    worked from the vertex or the edge's two vertices it kept
+    (`from_vertex`, `from_edge`); the vector `b2Normalize` squares, which
+    is the final normal, the time of impact's axes
+    (`b2MakeSeparationFunction`), the normals the manifold makes for a
+    polygon and a capsule and a bump's normal; and the gap whose length is
+    the distance. The power is made
     from the largest component's exponent field, read from its bits, so
     scaling changes no digit and every sign, ratio and length is the one
     the source's arithmetic gives wherever that neither overflows nor
@@ -355,8 +366,13 @@ crate's ray is its whole motion. Box3D's clamp and log of a fraction past
     larger of its extent and its distance from the origin, so its search
     direction is never short because a vertex the solver dropped was far
     away. The weights, the witness points and the support search are sums
-    and single products of lengths and are as in the source. The 2D kernel
-    is as in Box2D, lengths multiplied at the pair's size (#1009).
+    and single products of lengths and are as in the source, and so is the
+    rest of the time of impact, which multiplies a length only by a unit
+    axis or a fraction. `Convex::polygon`'s convexity test, this crate's
+    own, takes its products the same way. The manifold's own squared
+    lengths (`b2GetLengthAndNormalize`, `b2DistanceSquared`, the edge
+    projections) and its comparisons of a length with `FLT_EPSILON` are as
+    in `manifold.c` (#1013).
 
 ## Algorithm notes
 
@@ -466,7 +482,12 @@ Recorded so a later port update looks at them again.
   `Overlapped`, for a normal that is not unit; its first distance no
   longer overflows (departure 36).
 - Both sources multiply lengths out at the pair's size, to the sixth
-  power in the search direction (departure 36; 2D still does, #1009).
+  power in the search direction (departure 36).
+- Box2D's `manifold.c` compares lengths with `FLT_EPSILON` (the clip in
+  `b2ClipPolygons`, the vertex regions of `b2CollidePolygonAndCircle`) and
+  squared lengths with its square (`b2SegmentDistance`): lengths in metres.
+  The port keeps them, so a pair under about a millionth of a unit across
+  can be given the wrong feature (#1013).
 - Box3D's cache metric can be negative for a tetrahedron (its own todo);
   not ported.
 - `b2ComputeTimeOfImpact` notes that a sweep whose centre is at the origin

@@ -1407,3 +1407,253 @@ fn a_ray_meets_a_segment_it_crosses_and_never_a_point() {
         );
     }
 }
+
+/// The sizes a 2D kernel pair is tried at, in units to a unit of the
+/// scene: every power of ten from a trillionth to ten billion, and the
+/// sizes either side of which the kernel's products of lengths left `f32`
+/// (#1009: below about `1.5e-6` and above about `2.6e6`).
+const SIZES: [f32; 25] = [
+    1e-12, 1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1.5e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 1e1,
+    1e2, 1e3, 1e4, 1e5, 1e6, 2.6e6, 1e7, 1e8, 1e9, 1e10,
+];
+
+/// The issue's scene (#1009) at `size`: the triangle `(-2, -1)`,
+/// `(2, -1)`, `(0, 0)` as a collider at the origin and a ball of radius
+/// `0.25` at `(0.3, 2)` to fall by `(0, -3)`, all times `size`.
+struct Wedge {
+    collider: Collider<Vec2>,
+    /// The triangle's corners.
+    corners: [flat::P; 3],
+    radius: f32,
+    from: Vec2,
+    motion: Vec2,
+    /// What a position or a gap may be out by: four units in the last
+    /// place of a coordinate eight sizes from the ball, further than any
+    /// corner is.
+    rounding: f64,
+}
+
+impl Wedge {
+    fn new(size: f32) -> Self {
+        let at = |x: f32, y: f32| v2(x * size, y * size);
+        let corners = [at(-2.0, -1.0), at(2.0, -1.0), at(0.0, 0.0)];
+        Self {
+            collider: Collider::new(
+                7,
+                Shape::Convex(Convex::polygon(&corners, 1.0, 0.0)),
+                Vec2::ZERO,
+            ),
+            corners: corners.map(flat::p),
+            radius: 0.25 * size,
+            from: at(0.3, 2.0),
+            motion: at(0.0, -3.0),
+            rounding: 4.0 * f64::from(f32::EPSILON) * 8.0 * f64::from(size),
+        }
+    }
+
+    fn ball(&self) -> Shape<Vec2> {
+        Shape::Ball {
+            radius: self.radius,
+        }
+    }
+
+    /// The ball's centre after `fraction` of its motion.
+    fn centre(&self, fraction: f32) -> flat::P {
+        flat::add(
+            flat::p(self.from),
+            flat::scale(flat::p(self.motion), f64::from(fraction)),
+        )
+    }
+
+    /// How far the ball's surface is from the triangle with its centre at
+    /// `centre`, outside it, and the unit direction to the centre from the
+    /// triangle's nearest point: the nearest of the nearest points of its
+    /// three edges, each the centre projected on the edge's line and held
+    /// between its ends.
+    fn gap(&self, centre: flat::P) -> (f64, flat::P) {
+        let (apart, out) = (0..3)
+            .map(|i| {
+                let (a, b) = (self.corners[i], self.corners[(i + 1) % 3]);
+                let along = flat::sub(b, a);
+                let t = flat::dot(flat::sub(centre, a), along) / flat::dot(along, along);
+                let out = flat::sub(centre, flat::add(a, flat::scale(along, t.clamp(0.0, 1.0))));
+                (flat::length(out), out)
+            })
+            .min_by(|x, y| x.0.total_cmp(&y.0))
+            .expect("three edges");
+        (
+            apart - f64::from(self.radius),
+            flat::scale(out, 1.0 / apart),
+        )
+    }
+
+    /// Asserts that `normal` is `expected` to within the rounding of a
+    /// direction between two points a radius apart.
+    #[track_caller]
+    fn assert_normal(&self, normal: Vec2, expected: flat::P, why: &str) {
+        let off = flat::length(flat::sub(flat::p(normal), expected));
+        let allowed = 4.0 * self.rounding / f64::from(self.radius);
+        assert!(off <= allowed, "{why}: the normal is {off} off");
+    }
+}
+
+/// Defect (#1009): a 2D pair measured by its size and not its shape. The
+/// 2D kernel multiplied lengths out at the size they came in, to their
+/// sixth power, which leaves `f32` for a pair a billion units across or a
+/// millionth of a unit across, and read every such pair as overlapping:
+/// `distance` answered zero with no normal. Oracle: geometry in `f64`,
+/// which has no size, and `distance`'s contract (the gap between the
+/// surfaces to within the rounding of `f32` at the pair's size, the unit
+/// normal from the collider toward the shape). The ball of [`Wedge`] is
+/// nearest the triangle's top corner, `sqrt(0.3² + 2²) - 0.25` sizes away
+/// along `(0.3, 2)`. The same at every one of [`SIZES`].
+#[wasm_bindgen_test(unsupported = test)]
+fn a_ball_is_as_far_from_a_polygon_as_geometry_says_at_any_size() {
+    for size in SIZES {
+        let scene = Wedge::new(size);
+        let (expected, normal) = scene.gap(scene.centre(0.0));
+        assert!((expected / f64::from(size) - 1.772_375).abs() < 1e-6);
+        let found = distance(&scene.ball(), scene.from, &scene.collider).expect("sound");
+        let why = format!("size {size}: {found:?}");
+        assert!(
+            (f64::from(found.distance) - expected).abs() <= scene.rounding,
+            "{why}, expected {expected}"
+        );
+        scene.assert_normal(found.normal, normal, &why);
+    }
+}
+
+/// Defect (#1009): `cast` answered `None` for a polygon the body does
+/// reach, in worlds a billion units across, and stopped early against a
+/// normal that is not the surface's in worlds a millionth of a unit
+/// across. Oracle: geometry in `f64` and physics.md 19 (a cast stops the
+/// body between `slop` and `1.25 * slop` short of touching and never past
+/// it; a query's slop is a hundredth of the smaller shape's extent, here
+/// the ball's radius, so `0.0025` sizes; the normal is the kernel's, from
+/// the polygon's nearest point to the ball's centre). The ball of
+/// [`Wedge`], falling, would touch the triangle's right edge, whose normal
+/// is `(1, 2) / sqrt(5)`, 0.6235 of the way (`(2 - y) / 3` with
+/// `(0.3 + 2 y) / sqrt(5) = 0.25`). The same at every one of [`SIZES`].
+#[wasm_bindgen_test(unsupported = test)]
+fn a_cast_stops_a_slop_short_of_a_polygon_at_any_size() {
+    for size in SIZES {
+        let scene = Wedge::new(size);
+        let world = [scene.collider];
+        let hit = cast(
+            &scene.ball(),
+            scene.from,
+            scene.motion,
+            &world[..],
+            ALL_LAYERS,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("size {size}: the cast missed"));
+        let why = format!("size {size}: {hit:?}");
+        assert_eq!(hit.id, 7, "{why}");
+        let slop = 0.0025 * f64::from(size);
+        let (gap, normal) = scene.gap(scene.centre(hit.t));
+        assert!(
+            gap >= slop - scene.rounding && gap <= 1.25 * slop + scene.rounding,
+            "{why}: stopped {gap} short, slop {slop}"
+        );
+        assert!((normal.0 - 0.2f64.sqrt()).abs() < 1e-6 && (normal.1 - 0.8f64.sqrt()).abs() < 1e-6);
+        scene.assert_normal(hit.normal, normal, &why);
+        assert!(hit.t < 0.6235 && hit.t > 0.62, "{why}");
+    }
+}
+
+/// Defect (#1009): `move_and_collide` let a body through a polygon in
+/// worlds a billion units across, and stopped it early in worlds a
+/// millionth of a unit across. Oracle: geometry in `f64` and physics.md 13
+/// and 19. The mover's slop is a sixteenth of the skin. It reports the
+/// contact where the body would touch: the kernel stops between one and
+/// one and a quarter slops short, and the gap to a flat face closes
+/// steadily, so the contact is no later than touching and no more than a
+/// quarter slop before it; the normal is the face's. The skin back-off
+/// then leaves the body between `skin` and `skin + slop / 4` from the
+/// face. It moves along its motion only. The ball of [`Wedge`], which
+/// meets the triangle's right edge, with a skin of `0.0025` sizes, at
+/// every one of [`SIZES`].
+#[wasm_bindgen_test(unsupported = test)]
+fn a_mover_rests_its_skin_from_a_polygon_at_any_size() {
+    for size in SIZES {
+        let scene = Wedge::new(size);
+        let world = [scene.collider];
+        let skin = 0.0025 * size;
+        let config = sgl_physics::MoverConfig::new(sgl_physics::MoverSettings {
+            up: Vec2::Y,
+            skin,
+            snap_distance: 0.025 * size,
+            normal_threshold: 0.7,
+            block_epsilon: 0.000_025 * size,
+        });
+        let (moved, hit) = move_and_collide(
+            &scene.ball(),
+            scene.from,
+            scene.motion,
+            &world[..],
+            ALL_LAYERS,
+            &config,
+        )
+        .unwrap();
+        let hit = hit.unwrap_or_else(|| panic!("size {size}: the ball fell through"));
+        let why = format!("size {size}: {hit:?}, moved {moved:?}");
+        assert_eq!(hit.id, 7, "{why}");
+        let (skin, slop) = (f64::from(skin), f64::from(skin) / 16.0);
+
+        let (at_contact, normal) = scene.gap(scene.centre(hit.t));
+        assert!(
+            at_contact >= -scene.rounding && at_contact <= 0.25 * slop + scene.rounding,
+            "{why}: {at_contact} from touching at the contact"
+        );
+        scene.assert_normal(hit.normal, normal, &why);
+
+        assert_eq!(moved.x, 0.0, "{why}");
+        assert!(moved.y < 0.0 && moved.y >= scene.motion.y * hit.t, "{why}");
+        let (resting, _) = scene.gap(flat::add(flat::p(scene.from), flat::p(moved)));
+        assert!(
+            resting >= skin - scene.rounding && resting <= skin + 0.25 * slop + scene.rounding,
+            "{why}: resting {resting} from the edge, skin {skin}"
+        );
+    }
+}
+
+/// Defect (#1009): a polygon refused, or a dented one accepted, for its
+/// size. `Convex::polygon`'s convexity test is the sign of a product of two
+/// lengths, which multiplied out at the polygon's size is lost below about
+/// `1e-22` units and is not a number above about `1e19`. Oracle: the
+/// requirement (physics.md 19: a strictly convex counter-clockwise polygon
+/// is a shape and any other is refused) and similarity: whether corners
+/// turn left does not depend on the unit they are measured in. A pentagon
+/// that turns left at every corner is accepted at every size from `1e-30`
+/// to `1e30`; the same corners clockwise, with one pulled inside (a dent),
+/// and with one moved onto the line between its neighbours are refused at
+/// every size. Read from the wire, where a polygon is validated as a built
+/// one is and a refusal is an error on every target.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_polygon_is_convex_or_not_whatever_its_size() {
+    let pentagon = [(4.0, 1.0), (5.0, 4.0), (2.0, 6.0), (-1.0, 4.0), (0.0, 1.0)];
+    let mut clockwise = pentagon;
+    clockwise.reverse();
+    // (2, 6) pulled below the line from (5, 4) to (-1, 4), and onto it.
+    let mut dented = pentagon;
+    dented[2] = (2.0, 3.0);
+    let mut flat_topped = pentagon;
+    flat_topped[2] = (2.0, 4.0);
+    for size in [
+        1e-30f32, 1e-25, 1e-20, 1e-12, 1e-6, 1.0, 1e6, 1e10, 1e19, 1e20, 1e25, 1e30,
+    ] {
+        let accepted = |corners: [(f32, f32); 5]| {
+            let points: Vec<Vec2> = corners
+                .iter()
+                .map(|&(x, y)| v2(x * size, y * size))
+                .collect();
+            let bytes = postcard::to_allocvec(&points).unwrap();
+            postcard::from_bytes::<Convex<Vec2>>(&bytes).is_ok()
+        };
+        assert!(accepted(pentagon), "size {size}");
+        assert!(!accepted(clockwise), "size {size}: clockwise");
+        assert!(!accepted(dented), "size {size}: dented");
+        assert!(!accepted(flat_topped), "size {size}: three in a line");
+    }
+}

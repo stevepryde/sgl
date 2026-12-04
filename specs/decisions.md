@@ -4341,3 +4341,53 @@ Use the [current specs](README.md) for implementation and the
   `snap_distance` above it; a few walks up low stairs still stop on a
   stair's nose, with their floor (#1011); and a body in the air pushed at
   such a face still hangs (#1012).
+- **D-138** Decision, 2026-12-05 (#1009): the 2D convex kernel takes every
+  product of two lengths at unit size, as the 3D kernel does (D-135), so
+  the contract states no range of sizes in either dimension (physics.md
+  19). This ends the 2D limit D-135 accepted.
+  Before. D-135 left `convex/d2` as in Box2D, on #1003's word that its
+  search direction is linear in the pair's size. It is linear only from a
+  vertex: from an edge it is `cross_sv(cross(w1 + w2, e12), e12)`, three
+  lengths, squared and compared with `1000 * FLT_MIN` as in 3D, and
+  `b2SolveSimplex3`'s triangle weights are four. With a ball over a
+  triangle four units wide, `cast` stopped early against a normal that was
+  not the surface's at a millionth of a unit to the unit and missed from
+  `2.6e6`, and `distance` answered 0 with no normal below `1e-7` and at
+  `1e10`; `planar::time_of_impact` reported such bodies overlapping, or
+  failed at the start. `b2Normalize` squares a length as it comes, so a
+  time of impact's axis between two points, and a bump's normal, were
+  zero below about `3e-18` and above about `2e19`.
+  Now. `unit_scale` and `unit_sized` move to `convex.rs`, one copy for
+  both kernels. In 2D the two solvers read their simplex at unit size; the
+  direction a solver returns is worked from the vertex, or the edge's two
+  vertices, it kept, at their own unit size (`from_vertex`, `from_edge`);
+  `normalize` squares at unit size; and the gap whose length is the
+  distance is measured as in 3D. The time of impact needs nothing more:
+  beyond the distance query and `normalize` it multiplies a length only
+  by a unit axis or a fraction. `Convex::polygon`'s convexity test, a
+  product of two lengths that refused a convex polygon under about
+  `1e-22` units or over about `1e19`, is taken at unit size too.
+  Frozen values: none changed. The six digests of
+  `tests/sgl-physics/tests/parity.rs`, the planar pile-up among them,
+  stand on native and `wasm32`.
+  Measured on an Apple M5, release, the best of seven passes over 512
+  seeded pairs of a ball or capsule against a polygon of six points, a
+  capsule or a box through `distance` and `cast`, three runs each
+  alternated: a `distance` 61 to 71 ns before, 68 to 71 after; a `cast`
+  309 to 323 ns before, 344 to 357 after, about a tenth. The sum of every
+  answer was the same before and after.
+  Not taken: Box3D's shape, a search direction worked after the solve from
+  the simplex it left, as `convex/d3` has it. Box2D's solvers return the
+  direction, and keeping that leaves each line beside its source. Nor the
+  scaling at `normalize`'s callers in the time of impact, with
+  `b2Normalize` as in the source: every direction the 2D code normalises
+  is a length, and one routine that has no size cannot be called wrongly.
+  Accepted limits: coordinates so small that their differences are below
+  the smallest normal `f32` lose digits before the kernel reads them, as
+  in D-135. `planar::manifold`, a port of Box2D's `manifold.c` and not the
+  kernel, still compares lengths with `FLT_EPSILON` and squares them at
+  the pair's size: bodies under about a millionth of a unit across can be
+  given a neighbouring feature's normal, and bodies beyond about `1e19`
+  units are not answered (#1013).
+  Rationale: as D-135. A 2D map or space game in metres passes `2.6e6` at
+  a few thousand kilometres, and the answer there was a missed cast.
