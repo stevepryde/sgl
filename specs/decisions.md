@@ -3887,3 +3887,37 @@ Use the [current specs](README.md) for implementation and the
   Rationale: no work for a result that is thrown away, one owner for the
   mask's encoding, and a lookup that says how much of what it read is the
   picture.
+- **D-129** Decision, 2026-12-05 (#950): the contact shadow pass tests
+  the steps before the first fading one without the fade, and keeps only
+  the pixel's own read step past its read loop; neither early out on full
+  occlusion is taken.
+  Before. Each four-test step of the averaged loop worked out the fade
+  and whether a test lay past `SAMPLE_COUNT` for all four tests, though
+  only the last three steps hold any (Godot b130438's fade starts 8 tests
+  before the reach's end, its two loops one of four tests a step here),
+  and four local arrays held every read step's depth, distance and scale,
+  of which only the first's were read after the loop.
+  Now. The steps up to `FADE_STEP`, the step holding the first fading
+  test, take the depth difference alone, and the last three take the fade
+  and the end; the first step's values are scalars. The results are the
+  same bits: over an analytic street at 1920×1080 (a floor, two walls,
+  posts, tables and chairs), every level, four suns (two converging, one
+  diverging, one near parallel), dithered and not and two frames, each
+  pixel's least and greatest value written, as f32 bits, matched the
+  former pass's.
+  Measured on an Apple M5 (Metal), the pass dispatched alone fifty times a
+  sample over that depth, the median of seven samples, the builds
+  alternated each round. Short 1.10–1.16 to 0.95–1.00 ms; Medium
+  1.79–1.88 to 1.51–1.58; Long 2.51–2.64 to 2.06–2.16. The scalars alone
+  measured 1.08–1.11, 1.84–1.90 and 2.57–2.65, 4% under the former at
+  Short and within 1% of it at Medium and Long. Chrome was not measured: the change takes
+  arithmetic out of a loop and adds none.
+  Not taken: ending a pixel's march once it is fully occluded, by its four
+  hard tests (at most 0.5 before the contrast) or by all four buckets
+  reaching 0.5 within the averaged loop, which give the same bits. Over the
+  two suns that leave 24–31% of the frame's pixels at 0 they gained up
+  to 4.3% at Long and lost up to 1.9% at Short; with the sun 80° up,
+  which leaves 0.4–18% at 0, they lost 6–9% (Medium 1.51 to 1.64 ms, Long
+  2.07 to 2.26): the test each step costs more than the steps it skips.
+  Rationale: the same mask for less, and a setting-free change is only
+  taken where every case measured gains (RD-2).

@@ -22,11 +22,14 @@
 // (noise.wgsl); the surface thickness is Godot's default, a constant; a
 // texel outside the target is not written; the wave at the light's own
 // pixel, which has no march, writes that pixel lit and nothing else (#949);
-// the debug edge flag is dropped;
-// and the averaged and fading tests are one loop of four tests a step, a
-// bucket each, with the same results: Godot's per-test loops, whose bucket
-// is a dynamic index into a vector, cost twice as much through Metal (5.3
-// against 2.4 ms at Medium, 1920x1080, Bistro's street on an Apple M5).
+// the debug edge flag is dropped; only the pixel's own read step is kept
+// past the read loop, where Godot keeps each step's in arrays;
+// and the averaged and fading tests take four tests a step, a bucket each,
+// with the same results: Godot's per-test loops, whose bucket is a dynamic
+// index into a vector, cost twice as much through Metal (5.3 against 2.4
+// ms at Medium, 1920x1080, Bistro's street on an Apple M5). The steps
+// before the first fading test take no fade, and those from it take it,
+// a loop each (D-129).
 //
 // One part comes from bend_sss_gpu.h itself, where Godot leaves it out: its
 // `IgnoreEdgePixels`, always on here (EDGE_SKIP, Bend's `edge_skip`). A
@@ -45,8 +48,8 @@
 //
 // Every loop's bound is a named compile-time constant no buffer's contents
 // can raise (AR-12): READ_COUNT read steps, and HARD_SHADOW_SAMPLES, then
-// the rest of SAMPLE_COUNT tests four a step, the level's reach, an
-// invocation in all.
+// the rest of SAMPLE_COUNT tests four a step, up to FADE_STEP and from it,
+// the level's reach, an invocation in all.
 
 struct ContactParams {
  screen_size:vec2<i32>,
@@ -69,6 +72,9 @@ const WAVE_SIZE:i32=64;
 const SAMPLE_COUNT:i32=(READ_COUNT-1)*WAVE_SIZE-1;
 const HARD_SHADOW_SAMPLES:i32=4;
 const FADE_OUT_SAMPLES:i32=8;
+// The first test of the four-test step that holds the first fading test,
+// SAMPLE_COUNT-FADE_OUT_SAMPLES: the steps start at HARD_SHADOW_SAMPLES.
+const FADE_STEP:i32=HARD_SHADOW_SAMPLES+(SAMPLE_COUNT-FADE_OUT_SAMPLES-HARD_SHADOW_SAMPLES)/4*4;
 
 // Reverse-Z
 const DEPTH_NEAR:f32=1.0;
@@ -194,10 +200,11 @@ fn contact_shadows(@builtin(workgroup_id) workgroup_id:vec3<u32>,@builtin(local_
   return;
  }
 
- var sampling_depth:array<f32,READ_COUNT>;
- var shadowing_depth:array<f32,READ_COUNT>;
- var sample_distance:array<f32,READ_COUNT>;
- var depth_thickness_scale:array<f32,READ_COUNT>;
+ // The pixel's own read, the first step's: Godot keeps every step's in
+ // arrays, but reads only the first's after the loop.
+ var sampling_depth:f32;
+ var sample_distance:f32;
+ var depth_thickness_scale:f32;
 
  let write_xy=vec2<i32>(pixel_pos);
  // READ_COUNT read steps: the level's reach.
@@ -212,11 +219,8 @@ fn contact_shadows(@builtin(workgroup_id) workgroup_id:vec3<u32>,@builtin(local_
   depths.x=contact_depth(vec2<i32>(read_xy));
   depths.y=contact_depth(vec2<i32>(read_xy)+neighbor_offset);
 
-  depth_thickness_scale[i]=abs(DEPTH_FAR-depths.x);
-  let use_point_filter=abs(depths.x-depths.y)>depth_thickness_scale[i]*BILINEAR_THRESHOLD;
-
-  // The pixel starts sampling at this depth
-  sampling_depth[i]=depths.x;
+  let thickness_scale=abs(DEPTH_FAR-depths.x);
+  let use_point_filter=abs(depths.x-depths.y)>thickness_scale*BILINEAR_THRESHOLD;
 
   // If a pixel has been detected as an edge, then don't include it in the shadow
   let edge_depth=EDGE_SKIP;
@@ -225,19 +229,25 @@ fn contact_shadows(@builtin(workgroup_id) workgroup_id:vec3<u32>,@builtin(local_
   let shadow_depth=depths.x+abs(depths.x-depths.y)*Z_SIGN;
 
   // Shadows cast from this depth
-  shadowing_depth[i]=select(shadow_depth,edge_depth,use_point_filter);
+  let shadowing_depth=select(shadow_depth,edge_depth,use_point_filter);
 
+  var step_distance:f32;
   var stored_depth:f32;
   if converging!=0.0 {
-   sample_distance[i]=pixel_distance+f32(WAVE_SIZE*i)*converging;
-   stored_depth=(shadowing_depth[i]-light.z)/sample_distance[i];
+   step_distance=pixel_distance+f32(WAVE_SIZE*i)*converging;
+   stored_depth=(shadowing_depth-light.z)/step_distance;
   } else {
-   sample_distance[i]=pixel_distance+f32(WAVE_SIZE*i);
-   stored_depth=shadowing_depth[i]-light.z*sample_distance[i];
+   step_distance=pixel_distance+f32(WAVE_SIZE*i);
+   stored_depth=shadowing_depth-light.z*step_distance;
   }
 
-  if i!=0 {
-   stored_depth=select(1e10,stored_depth,sample_distance[i]>0.0);
+  if i==0 {
+   // The pixel starts sampling at this depth
+   sampling_depth=depths.x;
+   sample_distance=step_distance;
+   depth_thickness_scale=thickness_scale;
+  } else {
+   stored_depth=select(1e10,stored_depth,step_distance>0.0);
   }
 
   let idx=(i*WAVE_SIZE)+thread_id;
@@ -248,21 +258,21 @@ fn contact_shadows(@builtin(workgroup_id) workgroup_id:vec3<u32>,@builtin(local_
  workgroupBarrier();
 
  // Check if a pixel is beyond the far plane (can't be shaded)
- if sampling_depth[0]<=DEPTH_FAR {
+ if sampling_depth<=DEPTH_FAR {
   return;
  }
 
  var depth_scale:f32;
- var start_depth=sampling_depth[0];
+ var start_depth=sampling_depth;
  if converging!=0.0 {
-  depth_scale=(1.0/SURFACE_THICKNESS)*sample_distance[0]/depth_thickness_scale[0];
-  start_depth=(start_depth-light.z)/sample_distance[0];
+  depth_scale=(1.0/SURFACE_THICKNESS)*sample_distance/depth_thickness_scale;
+  start_depth=(start_depth-light.z)/sample_distance;
   start_depth=start_depth*depth_scale-Z_SIGN;
  } else {
   // In orthogonal case it no longer makes sense to use sample distance in depth_scaling
   // 10x is used because it looked best visually
-  depth_scale=(10.0/SURFACE_THICKNESS)/depth_thickness_scale[0];
-  start_depth=(start_depth-light.z*sample_distance[0])*depth_scale-Z_SIGN;
+  depth_scale=(10.0/SURFACE_THICKNESS)/depth_thickness_scale;
+  start_depth=(start_depth-light.z*sample_distance)*depth_scale-Z_SIGN;
  }
 
  start_depth+=params.blur*interleaved_gradient_noise(vec2<f32>(write_xy),params.frame);
@@ -283,9 +293,16 @@ fn contact_shadows(@builtin(workgroup_id) workgroup_id:vec3<u32>,@builtin(local_
  // in Godot's two loops; here a step tests four, one a bucket, since
  // HARD_SHADOW_SAMPLES is a multiple of 4. The last step's fourth test
  // (SAMPLE_COUNT itself, whose read is still the wave's) is left out.
- // (SAMPLE_COUNT-HARD_SHADOW_SAMPLES)/4 steps, rounded up: the rest of the
- // level's reach.
- for(var i:i32=HARD_SHADOW_SAMPLES;i<SAMPLE_COUNT;i+=4) {
+ // The steps before FADE_STEP hold no fading test and none past
+ // SAMPLE_COUNT, so they add nothing to the difference; the 3 steps from
+ // it take both: (SAMPLE_COUNT-HARD_SHADOW_SAMPLES)/4 steps in all,
+ // rounded up, the rest of the level's reach.
+ for(var i:i32=HARD_SHADOW_SAMPLES;i<FADE_STEP;i+=4) {
+  let at=sample_index+i;
+  let stored=vec4(DepthData[at],DepthData[at+1],DepthData[at+2],DepthData[at+3]);
+  shadow_value=min(shadow_value,abs(start_depth-stored*depth_scale));
+ }
+ for(var i:i32=FADE_STEP;i<SAMPLE_COUNT;i+=4) {
   let index=vec4(i)+vec4(0,1,2,3);
   let at=sample_index+i;
   let stored=vec4(DepthData[at],DepthData[at+1],DepthData[at+2],DepthData[at+3]);
