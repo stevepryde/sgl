@@ -2760,3 +2760,199 @@ fn a_surface_a_light_meets_edge_on_beneath_a_roof_takes_its_shadow() {
         }
     }
 }
+
+// A wide spot reads nothing from the cube faces its cone does not reach
+// (#947). Plausible defect: a light that changes shape keeps its six slots
+// and redraws only the faces it now draws, so a face it no longer draws
+// keeps the depth an earlier shadow left there, and a soft filter's taps
+// that cross the edge of a drawn face read it as a blocker. The oracle is
+// geometric: on the second frame nothing in the scene casts, so every
+// receiver sees the whole light. On the first a point light of radius 1 m
+// draws a blocker 0.5 m away into its -X face; on the second the same light
+// is a spot 50° wide, tilted 10° from -Z toward +X, which draws the faces
+// its cone reaches but not -X (55° from its axis at the nearest), and the
+// blocker has gone. Receivers 2 m away, 45° from the spot's axis toward -X
+// and so 10° short of the -X face, take taps up to 27° across, well into
+// it. With that face's stale depth they read 0.72.
+#[test]
+fn a_wide_spot_reads_no_stale_depth_from_the_faces_it_does_not_draw() {
+    let Some(mut harness) = soft_harness(true) else {
+        return;
+    };
+    let (device, queue) = (harness.device.clone(), harness.queue.clone());
+    let (mut scene, _) = scene(&harness, Vec::new());
+    let wall = scene
+        .add_asset(
+            &device,
+            &queue,
+            asset(vec![plane(Vec3::ZERO, Vec3::Y * 0.45, Vec3::Z * 0.45)]),
+        )
+        .unwrap();
+    let blocker = scene
+        .add_instance(
+            &device,
+            &queue,
+            at(wall.model, Vec3::NEG_X * 0.5),
+            Mobility::Moving,
+        )
+        .unwrap();
+    let point_light = Light {
+        shape: LightShape::Point { radius: 1. },
+        ..point(Vec3::ZERO, 9.)
+    };
+    let light = scene.add_light(&device, &queue, point_light).unwrap();
+    let input = soft_input();
+    harness.frame(&mut scene, &input);
+    // The -X face holds the blocker: 2 m behind it, it hides about half of
+    // the light.
+    let behind = harness.mean_visibility(light, &[Vec3::NEG_X * 2.]);
+    assert!(
+        behind[0] < 0.6,
+        "behind the point light's blocker: {behind:?}"
+    );
+    let tilt = 10f32.to_radians();
+    let spot = Light {
+        shape: LightShape::Spot {
+            direction: Vec3::new(tilt.sin(), 0., -tilt.cos()),
+            inner_angle: 0.,
+            outer_angle: 50f32.to_radians(),
+            radius: 1.,
+        },
+        ..point_light
+    };
+    let super::shape::Shape::Cube { faces } = super::shape::LightView::new(&spot).unwrap().shape
+    else {
+        panic!("a spot 50° wide casts through cube faces");
+    };
+    assert_eq!(
+        faces & 0b10_0010,
+        0b10_0000,
+        "the spot draws -Z but not -X: {faces:#08b}"
+    );
+    scene.set_light(&queue, light, spot).unwrap();
+    scene
+        .set_instance(&queue, blocker, at(wall.model, Vec3::Z * 50.))
+        .unwrap();
+    harness.frame(&mut scene, &input);
+    let receivers = [-0.15, 0., 0.15].map(|lift: f32| {
+        let angle = 35f32.to_radians();
+        Vec3::new(-angle.sin(), lift, -angle.cos()) * 2.
+    });
+    let observed = harness.mean_visibility(light, &receivers);
+    for (receiver, visibility) in receivers.iter().zip(observed) {
+        assert!(
+            visibility > 0.9999,
+            "an unoccluded receiver at {receiver:?} beside the spot's undrawn -X face: visibility {visibility}"
+        );
+    }
+}
+
+// A receiver its normal offset carries past a light's range takes the
+// shadow at the range, where the map holds nothing beyond its casters
+// (#947). Plausible defects: the offset point's depth taken beyond the
+// faces' far plane, below the empty texels' 0, so an unoccluded receiver
+// within range reads as shadowed; or such a receiver taken as lit outright,
+// so one behind a caster loses its shadow. The oracle is geometric: point
+// and spot lights of radius 3 m at the origin reach 9 m, a wall 6 m wide
+// stands 4 m along +Z, and nothing lies along +X. Receivers 8.995 m along
+// each axis, within range, face 17.5° beyond a right angle from the light,
+// which a light that size still reaches (its sphere spans 19.5° there).
+// Low quality's 256-texel slots offset them 0.18 m (cube) and 0.12 m (spot)
+// along their normals, 0.054 m and 0.037 m away from the light, against
+// 0.02 m toward it: to 9.029 and 9.012 m. The one along +X sees the light,
+// the one behind the wall does not.
+#[test]
+fn a_receiver_offset_past_the_range_keeps_the_shadow_at_the_range() {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    harness.settings.shadow_quality = ShadowQuality::Low;
+    harness.settings.soft_shadows = crate::settings::SoftShadows::Off;
+    let (device, queue) = (harness.device.clone(), harness.queue.clone());
+    let (mut scene, _) = scene(
+        &harness,
+        vec![plane(Vec3::Z * 4., Vec3::X * 3., Vec3::Y * 3.)],
+    );
+    let wide = Light {
+        shape: LightShape::Point { radius: 3. },
+        ..point(Vec3::ZERO, 9.)
+    };
+    let spot = |direction| Light {
+        shape: LightShape::Spot {
+            direction,
+            inner_angle: 0.,
+            outer_angle: 0.6,
+            radius: 3.,
+        },
+        ..wide
+    };
+    let lights = [
+        ("point", wide, wide),
+        ("spot", spot(Vec3::X), spot(Vec3::Z)),
+    ]
+    .map(|(label, open, walled)| {
+        let open = scene.add_light(&device, &queue, open).unwrap();
+        let walled = scene.add_light(&device, &queue, walled).unwrap();
+        (label, open, walled)
+    });
+    harness.frame(&mut scene, &input());
+    let away = 0.3;
+    let across = (1f32 - away * away).sqrt();
+    for (label, open, walled) in lights {
+        let lit = harness.visibility(
+            open,
+            &[(Vec3::X * 8.995, Vec3::new(away, across, 0.))],
+            Seen::Camera,
+        );
+        assert!(
+            lit[0] > 0.9999,
+            "a {label} light's unoccluded receiver at its range: visibility {}",
+            lit[0]
+        );
+        let shadowed = harness.visibility(
+            walled,
+            &[(Vec3::Z * 8.995, Vec3::new(0., across, away))],
+            Seen::Camera,
+        );
+        assert!(
+            shadowed[0] < 0.0001,
+            "a {label} light's receiver behind the wall at its range: visibility {}",
+            shadowed[0]
+        );
+    }
+}
+
+// Releasing the atlases forgets what they were prepared for (#947), as a
+// change of size does. Plausible defect: a release that keeps the frame it
+// was last prepared for, so a live probe refresh before the next frame binds
+// the last frame's records, which place shadows in atlases that no longer
+// exist. The oracle is the records a refresh binds: the light's shadow
+// before the release, none after it, and the shadow again once a frame
+// places it anew.
+#[test]
+fn released_atlases_leave_a_refresh_no_shadows() {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    let (mut scene, ..) = cached_scene(&mut harness);
+    let (device, queue) = (harness.device.clone(), harness.queue.clone());
+    let refreshed = |harness: &Harness, scene: &Scene| {
+        let mut held = super::RefreshRecords::default();
+        harness
+            .renderer
+            .view
+            .shadows
+            .local
+            .refresh_records(&device, &queue, scene, &mut held);
+        held.records
+            .iter()
+            .filter(|record| record.kind != shading::lights::LOCAL_SHADOW_NONE)
+            .count()
+    };
+    harness.frame(&mut scene, &input());
+    assert_eq!(refreshed(&harness, &scene), 1, "the frame's shadow");
+    harness.renderer.view.shadows.release(&device);
+    assert_eq!(refreshed(&harness, &scene), 0, "after the release");
+    harness.frame(&mut scene, &input());
+    assert_eq!(refreshed(&harness, &scene), 1, "placed again");
+}

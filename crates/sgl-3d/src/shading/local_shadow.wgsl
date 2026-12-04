@@ -44,6 +44,14 @@
 // of radius 0.7 to 1 m reads 1 (a spot 0.997 to 0.91 and a point light as
 // low as 0.992 at the receiver's one depth, #841).
 //
+// A light draws only the faces it needs (LocalShadow.faces): a wide spot
+// the cube faces its cone reaches, a rectangle those that see in front of
+// it. Its others keep whatever their slots last held, so a lookup or a tap
+// there finds no caster, as a lookup past the faces' far plane at the
+// light's range finds none beyond the casters drawn there: its depth stops
+// at that plane, where a receiver its normal offset carries past the range
+// takes the shadow at the range.
+//
 // Limit, shared with those engines. Projected from the light's centre, a
 // caster b metres from a light of radius R can hide part of it from a
 // receiver D metres away anywhere within R (D - b) / b of the receiver,
@@ -103,28 +111,32 @@ fn local_shadow_bounds(shadow:LocalShadow,corner:vec2<f32>)->vec4<f32> {
  return vec4(corner+vec2(border),corner+vec2(shadow.size-border));
 }
 // The reversed-Z depth of a point `distance` metres along a face's axis
-// from a light reaching `range`, and its inverse.
+// from a light reaching `range`, no deeper than the far plane at the range,
+// and its inverse.
 fn local_shadow_depth(shadow:LocalShadow,range:f32,distance:f32)->f32 {
- return shadow.near*(range-distance)/((range-shadow.near)*distance);
+ return max(shadow.near*(range-distance)/((range-shadow.near)*distance),0.);
 }
 fn local_shadow_distance(shadow:LocalShadow,range:f32,depth:f32)->f32 {
  return shadow.near*range/(depth*(range-shadow.near)+shadow.near);
 }
-// Where a point is looked up in the atlas: its atlas UV, its depth, and its
-// face's rectangle (local_shadow_bounds).
+// Where a point is looked up in the atlas: its atlas UV, its depth, its
+// face's rectangle (local_shadow_bounds), and whether the light draws that
+// face; one it does not holds no caster.
 struct LocalShadowLookup {
  uv:vec2<f32>,
  depth:f32,
  bounds:vec4<f32>,
+ drawn:bool,
 }
 // The cube lookup of the point `frag_ls` from a cube's light reaching
 // `range`, beyond its near plane: its face, where on it, and its depth.
 fn local_shadow_cube_lookup(shadow:LocalShadow,range:f32,frag_ls:vec3<f32>)->LocalShadowLookup {
  let major_axis_magnitude=max(abs(frag_ls.x),max(abs(frag_ls.y),abs(frag_ls.z)));
  let uv_slice=cubemap_to_uv(frag_ls);
- let corner=local_shadow_corner(shadow,u32(uv_slice.z));
+ let face=u32(uv_slice.z);
+ let corner=local_shadow_corner(shadow,face);
  let face_uv=vec2(uv_slice.x,1.-uv_slice.y);
- return LocalShadowLookup(corner+face_uv*shadow.size,local_shadow_depth(shadow,range,major_axis_magnitude),local_shadow_bounds(shadow,corner));
+ return LocalShadowLookup(corner+face_uv*shadow.size,local_shadow_depth(shadow,range,major_axis_magnitude),local_shadow_bounds(shadow,corner),(shadow.faces&(1u<<face))!=0u);
 }
 // The depth the plane of a receiver at `clip` on a spot's face, with
 // `normal`, gains per atlas UV (receiver_plane_depth_slope).
@@ -180,11 +192,14 @@ fn local_shadow_cube_soft(shadow:LocalShadow,range:f32,frag_ls:vec3<f32>,normal:
  // the taps' frame: the two directions across, then toward the light).
  let slope=receiver_plane_depth_slope(vec3(dot(normal,tangent),dot(normal,bitangent),-dot(normal,direction)))/length(frag_ls);
  // Each blocker's distance from the light over its tap's, along the tap's
- // face's axis, and how many.
+ // face's axis, and how many; a tap in a face not drawn finds none.
  var fraction=vec2(0.);
  for(var tap=0u;tap<SOFT_SHADOW_TAPS;tap++) {
   let disc=(rotation*spiral_offset(tap))*light_radius;
   let tap_lookup=local_shadow_cube_lookup(shadow,range,frag_ls+tangent*disc.x+bitangent*disc.y);
+  if !tap_lookup.drawn {
+   continue;
+  }
   let across=local_shadow_distance(shadow,range,tap_lookup.depth);
   let blocker=shadow_blocker_texel(local_shadow_atlas,tap_lookup.uv,local_shadow_plane_depth(shadow,range,across,dot(slope,disc)),0,tap_lookup.bounds);
   if blocker.y>0. {
@@ -203,10 +218,15 @@ fn local_shadow_cube_soft(shadow:LocalShadow,range:f32,frag_ls:vec3<f32>,normal:
  if radius<=fixed {
   return sample_shadow_map(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,0,lookup.bounds,pixel,SPOT_SHADOW_TEXEL_SIZE,SHADOW_FILTER_SOFT);
  }
+ // A tap in a face not drawn is lit.
  var sum=0.;
  for(var tap=0u;tap<SOFT_SHADOW_TAPS;tap++) {
   let disc=(rotation*spiral_offset(tap))*radius;
   let tap_lookup=local_shadow_cube_lookup(shadow,range,frag_ls+tangent*disc.x+bitangent*disc.y);
+  if !tap_lookup.drawn {
+   sum+=1.;
+   continue;
+  }
   let across=local_shadow_distance(shadow,range,tap_lookup.depth);
   sum+=sample_shadow_map_hardware(local_shadow_atlas,shadow_sampler,tap_lookup.uv,local_shadow_plane_depth(shadow,range,across,dot(slope,disc)),0,tap_lookup.bounds);
  }
@@ -244,6 +264,9 @@ fn local_shadow_visibility(index:u32,light_position:vec3<f32>,light_radius:f32,r
    return 1.;
   }
   lookup=local_shadow_cube_lookup(shadow,range,frag_ls);
+  if !lookup.drawn {
+   return 1.;
+  }
   if soft {
    return local_shadow_cube_soft(shadow,range,frag_ls,receiver_plane_normal(normal,toward_light),lookup,pixel,soft_radius);
   }
@@ -258,7 +281,8 @@ fn local_shadow_visibility(index:u32,light_position:vec3<f32>,light_radius:f32,r
   let ndc=clip.xyz/clip.w;
   let face_uv=ndc.xy*vec2(.5,-.5)+vec2(.5);
   let corner=local_shadow_corner(shadow,0u);
-  lookup=LocalShadowLookup(corner+face_uv*shadow.size,ndc.z,local_shadow_bounds(shadow,corner));
+  // No deeper than the far plane at the range (local_shadow_depth).
+  lookup=LocalShadowLookup(corner+face_uv*shadow.size,max(ndc.z,0.),local_shadow_bounds(shadow,corner),true);
   if soft {
    return local_shadow_spot_soft(shadow,range,lookup,local_shadow_spot_plane_slope(shadow,clip,receiver_plane_normal(normal,toward_light)),pixel,soft_radius);
   }

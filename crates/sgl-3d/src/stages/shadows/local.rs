@@ -313,6 +313,7 @@ impl Local {
     pub fn release(&mut self) {
         self.atlases = None;
         self.plan = plan::Plan::new(self.size);
+        self.placed = None;
     }
 
     /// Creates the atlases once the plan places a shadow: before a face is

@@ -209,7 +209,10 @@ pub(crate) struct LocalShadowRecord {
     pub kind: u32,
     /// 1 while its static layers hold its static casters.
     pub layers: u32,
-    pub padding: [u32; 3],
+    /// The faces drawn, bit i for face i: a spot's one face, or the cube
+    /// faces its light draws (`Shape::Cube`). The others hold no caster.
+    pub faces: u32,
+    pub padding: [u32; 2],
 }
 
 impl LocalShadowRecord {
@@ -222,7 +225,8 @@ impl LocalShadowRecord {
         texel_scale: 0.,
         kind: LOCAL_SHADOW_NONE,
         layers: 0,
-        padding: [0; 3],
+        faces: 0,
+        padding: [0; 2],
     };
 }
 
@@ -286,6 +290,7 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 2] {
                 texel_scale,
                 kind,
                 layers,
+                faces,
                 padding
             ]
         ),

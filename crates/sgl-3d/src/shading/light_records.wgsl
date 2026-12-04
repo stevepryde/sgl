@@ -76,7 +76,11 @@ struct LocalShadow {
  // 1 while its static layers hold its static casters; 0 for a light that
  // moved this frame, whose faces hold every caster.
  layers:u32,
- padding:array<u32,3>,
+ // The faces drawn, bit i for face i (View::local_shadow_face's order for
+ // a cube). A face not drawn keeps whatever its slot last held, and is
+ // read as holding no caster.
+ faces:u32,
+ padding:array<u32,2>,
 }
 // Light.shape: a point or spot light, and a rectangle.
 const LIGHT_PUNCTUAL:u32=0u;

@@ -535,9 +535,9 @@ fn record(shadow: LightView, placement: Placement, layered: bool) -> LocalShadow
     let texel = 1. / placement.atlas as f32;
     // A face's width at a metre along its axis, over its texels: Bevy's
     // point and spot texel sizes (crates/bevy_pbr/src/render/light.rs).
-    let (kind, width) = match shadow.shape {
-        Shape::Cube { .. } => (LOCAL_SHADOW_CUBE, 2.),
-        Shape::Spot { outer_angle, .. } => (LOCAL_SHADOW_SPOT, 2. * outer_angle.tan()),
+    let (kind, width, faces) = match shadow.shape {
+        Shape::Cube { faces } => (LOCAL_SHADOW_CUBE, 2., u32::from(faces)),
+        Shape::Spot { outer_angle, .. } => (LOCAL_SHADOW_SPOT, 2. * outer_angle.tan(), 1),
     };
     let mut record = LocalShadowRecord {
         clip_from_world: Mat4::IDENTITY.to_cols_array_2d(),
@@ -547,7 +547,8 @@ fn record(shadow: LightView, placement: Placement, layered: bool) -> LocalShadow
         texel_scale: width / placement.size as f32,
         kind,
         layers: u32::from(layered),
-        padding: [0; 3],
+        faces,
+        padding: [0; 2],
     };
     if let Shape::Spot { .. } = shadow.shape {
         record.clip_from_world = shadow.face(0).view_projection().to_cols_array_2d();
