@@ -3247,7 +3247,8 @@ scenery, and grazing distant ground loses taps to the 1% depth test (AO-5).
 
 The pass keeps, at half the render size, the accumulated light and coverage, a frame count of at
 most 16, and each receiver's depth and normal. It reprojects with the G-buffer's motion; the next
-frame's lighting reprojects again, per fragment.
+frame's lighting reprojects again, per fragment. What a moving hit covers is not accumulated
+(SI-7).
 
 #### SI-1 Stage restart
 
@@ -3307,8 +3308,9 @@ frame's lighting reprojects again, per fragment.
 #### SI-5 Count capped at 16
 
 - **Rule.** The count is capped at 16, so at least 1/16 of the current gather enters every frame;
-  there is no variance gate. A change in what lights a surface is followed at that rate: 2% of a
-  removed source's bounce remains after 64 frames.
+  no variance gate rejects a history for differing from the frame's gather. A change in what lights
+  a surface is followed at that rate: 2% of a removed source's bounce remains after 64 frames. The
+  coverage has a count of its own, held lower where a moving hit covers the receiver (SI-7).
 - **Raised by.** Lighting changes, moving emitters.
 - **Stays triggered while.** Always once converged.
 - **Source.** DiligentFX (`SSAO_MAX_HISTORY_LENGTH` 16), as AO-7. Code:
@@ -3327,6 +3329,39 @@ frame's lighting reprojects again, per fragment.
 - **Guard.** `the_kept_result_survives_an_unfinished_frame`
   (`src/stages/opaque/screen_indirect/tests.rs`).
 - **Status.** Rule.
+
+#### SI-7 A moving hit's coverage is not accumulated
+
+- **Rule.** The gather tells the hits that keep still beside the receiver from those that move. A
+  hit is still where its surface's displacement over the last frame, in the world, differs from
+  the receiver's by less than `distance * SCREEN_INDIRECT_STILL_TURN`: it turns about the receiver
+  by less than one of the search's 32 sectors over the 16 frames the history holds. The gather
+  returns two shares. The accumulated one is the still hits' light and coverage, taken as if no
+  moving hit were there, with the moving hits' own light, so a moving emitter's light follows it at
+  the history's rate as any change of light does (SI-5). The moving one is the frame's own: what
+  the moving hits cover, and, as light taken away, the still hits' light they hide; three passes of
+  XeGTAO's kernel stand in for its history. The kept result is their sum. Where moving hits cover
+  anything, the accumulated coverage's history counts for no more frames than `variance / moving²`
+  (the still coverage's variance over the 3×3 texels about the receiver, at most 16), by a count
+  of its own kept beside the result, and the coverage that enters it is the three-pass level's by
+  as much: a hit that starts moving takes its coverage out of the accumulated share and one that
+  stops puts it in, so that history may be wrong by as much as the moving hits cover, and
+  averaging more frames than that is worth no noise. The light's count is SI-5's.
+- **Raised by.** Anything that moves against a receiver within the radius: a walking character over
+  the ground, a door, a vehicle. A camera's own motion raises nothing: still scenery keeps its
+  place in the world.
+- **Stays triggered while.** The hit moves against the receiver.
+- **Source.** SGL3D's own ([D-102](decisions.md)); the variance is DiligentFX's 3×3 statistic
+  (`SSAO_ComputeTemporalAccumulation.fx`, `ComputePixelStatistic`), the passes XeGTAO's
+  `DenoisePasses` 3. A moving occluder's coverage, accumulated, stayed where the occluder had been
+  for as long as the history lasted, a dark wake behind it. Code:
+  `src/stages/opaque/screen_indirect.wgsl` (`surface_step`, `gather`, `coverage_history`,
+  `accumulate`).
+- **Guard.** `a_walking_post_leaves_no_wake_under_a_still_camera` and
+  `a_walking_post_leaves_no_wake_under_a_camera_that_follows_it`
+  (`tests/sgl-3d/tests/scenario_screen_space_indirect.rs`).
+- **Status.** Rule. The moving share is one frame late with the rest of the kept result (SI-2), so
+  a moving occluder's own occlusion lies one frame's motion behind it.
 
 ## Volumetric fog
 

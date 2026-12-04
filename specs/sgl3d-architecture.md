@@ -2717,8 +2717,17 @@ last, after everything it may use, and refuses a directive in it.
   hemisphere of uniform radiance gathers that radiance and its coverage is
   1; the paper's uniform sectors need a gain, which S3D-5 rules out, and a
   sample beyond the radius covers nothing ([D-65](decisions.md)). An emitter
-  facing away gives none (Godot b130438 `ssil.glsl` 214). The result,
-  XeGTAO's denoise kernel over it and at most 16 frames accumulated, is per
+  facing away gives none (Godot b130438 `ssil.glsl` 214). The gather
+  tells the hits that keep still beside the receiver from those that move,
+  by how far each surface moved in the world over the last frame against
+  the receiver's, from the G-buffer's motion, which the bounce sources
+  carry for each hit, and returns two shares. The accumulated one, the
+  still hits' light and coverage taken as if no moving hit were there, with
+  the moving hits' own light, takes XeGTAO's denoise kernel and at most 16
+  frames. The moving one, what the moving hits cover and the still light
+  they hide, is the frame's own, three passes of that kernel over it,
+  since a history would keep a moving occluder's coverage where the
+  occluder had been ([D-102](decisions.md)). The result, their sum, is per
   half-size texel the light as irradiance / π, the coverage, and the
   receiver's depth and normal, in one texel so a read's tap is one load. A frame's lighting takes what its last
   finished frame kept: the fused pass and the lighting pass bind it at their
@@ -2737,7 +2746,7 @@ last, after everything it may use, and refuses a directive in it.
   screen-space: light whose source is off screen, hidden or facing away is
   absent, and it reads lit colour, so a fixture whose material does not
   emit into GI still lights what is near it. Its history rules are
-  [SI-1 to SI-6](sgl3d-history.md). It holds nothing while off: its
+  [SI-1 to SI-7](sgl3d-history.md). It holds nothing while off: its
   targets, pipelines and bind groups, and the fused and lighting pipelines
   that read it with their programs, go in the first frame no view runs it.
 - **Hardware ray tracing.** Where the device has wgpu's

@@ -76,11 +76,23 @@ fn screen_indirect_similar(position:vec3<f32>,normal:vec3<f32>,other:vec3<f32>,o
 // (`value`) and the frames accumulated (`count`) of the texels about it
 // whose count is above 0 and that pass the similarity test, their bilinear
 // weights renormalised, and the sum of those weights (`weight`); all 0 where
-// that sum is SCREEN_INDIRECT_LEAST_WEIGHT or less.
+// that sum is SCREEN_INDIRECT_LEAST_WEIGHT or less. `base` is the first of
+// the four texels and `weights` each one's renormalised weight (x, then y;
+// 0 for a texel that did not pass), so that what is kept beside the result,
+// texel for texel, is read as the result is (screen_indirect_tap).
 struct ScreenIndirectTaps {
  value:vec4<f32>,
  count:f32,
  weight:f32,
+ base:vec2<i32>,
+ weights:vec4<f32>,
+}
+fn screen_indirect_no_taps()->ScreenIndirectTaps {
+ return ScreenIndirectTaps(vec4(0.),0.,0.,vec2(0),vec4(0.));
+}
+// Tap `index`'s texel of the four from `base`: x, then y.
+fn screen_indirect_tap(base:vec2<i32>,index:u32)->vec2<i32> {
+ return base+vec2(i32(index&1u),i32(index>>1u));
 }
 fn screen_indirect_taps(kept:texture_2d<u32>,view:ScreenIndirectView,uv:vec2<f32>,position:vec3<f32>,normal:vec3<f32>)->ScreenIndirectTaps {
  let size=vec2<i32>(textureDimensions(kept));
@@ -89,9 +101,10 @@ fn screen_indirect_taps(kept:texture_2d<u32>,view:ScreenIndirectView,uv:vec2<f32
  let base=vec2<i32>(floor(at));
  let f=at-floor(at);
  let weights=vec4((1.-f.x)*(1.-f.y),f.x*(1.-f.y),(1.-f.x)*f.y,f.x*f.y);
- var taps=ScreenIndirectTaps(vec4(0.),0.,0.);
+ var taps=screen_indirect_no_taps();
+ taps.base=base;
  for (var i=0u;i<SCREEN_INDIRECT_TAPS;i++) {
-  let texel=base+vec2(i32(i&1u),i32(i>>1u));
+  let texel=screen_indirect_tap(base,i);
   if any(texel<vec2(0)) || any(texel>=size) || weights[i]<=0. {
    continue;
   }
@@ -107,11 +120,12 @@ fn screen_indirect_taps(kept:texture_2d<u32>,view:ScreenIndirectView,uv:vec2<f32
   taps.value+=tap.value*weights[i];
   taps.count+=tap.count*weights[i];
   taps.weight+=weights[i];
+  taps.weights[i]=weights[i];
  }
  if taps.weight<=SCREEN_INDIRECT_LEAST_WEIGHT {
-  return ScreenIndirectTaps(vec4(0.),0.,0.);
+  return screen_indirect_no_taps();
  }
- return ScreenIndirectTaps(taps.value/taps.weight,taps.count/taps.weight,taps.weight);
+ return ScreenIndirectTaps(taps.value/taps.weight,taps.count/taps.weight,taps.weight,base,taps.weights/taps.weight);
 }
 // The light a point whose last frame's clip position, unjittered, was
 // `previous_clip` and whose world normal is `normal` takes from `kept`,

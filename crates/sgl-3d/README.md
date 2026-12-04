@@ -1692,7 +1692,10 @@ apart to hold. After ambient occlusion the opaque stage searches each
 half-size pixel's horizon (Low 24 samples, High 48) over ambient occlusion's
 depth pyramid, the G-buffer's normals and the frame's lit colour, which
 holds the last frame's bounce, so further bounces converge; denoises; and
-accumulates up to 16 frames. The next frame's opaque surfaces take that
+accumulates up to 16 frames. What a moving thing hides (a walking
+character over the ground) is taken from the frame alone, so its
+occlusion leaves no trail where it was; its own light follows it over
+about 16 frames, as any change of light does. The next frame's opaque surfaces take that
 light as baked light, beneath their material's occlusion and outside the
 ambient light ambient occlusion occludes, and the share of their indirect
 diffuse light it covers (the environment's, the fill's, a bake's and the GI
@@ -1714,7 +1717,7 @@ Its limits are part of what it is:
 Blended surfaces, probe captures and ray hits take none. It needs a centred
 reversed-Z perspective camera, as ambient occlusion does; any other camera
 leaves it off. A camera cut, a resize, a level or radius change and a frame
-without it restart it (its history: [SI-1 to SI-6](../../specs/sgl3d-history.md)).
+without it restart it (its history: [SI-1 to SI-7](../../specs/sgl3d-history.md)).
 It holds nothing while off (its targets, bind groups and pipelines go the
 first frame it does not run; call `Renderer::compile` after turning it back
 on, as after any settings change), and while on 16 bytes a render pixel at half

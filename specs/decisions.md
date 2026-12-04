@@ -2357,3 +2357,52 @@ Use the [current specs](README.md) for implementation and the
   shadows, with the defect the change removes); a denoiser chain for
   slots 4 to 15 at a fixed reduced quality (the slot would still decide
   how a light looks).
+- **D-102** Decision, 2026-12-04 (#936): screen-space indirect light does
+  not accumulate what a moving hit covers. The gather tells a hit that
+  moves against its receiver from one that does not, by the G-buffer's
+  motion (the hit's displacement in the world over the last frame against
+  the receiver's, still below `distance * SCREEN_INDIRECT_STILL_TURN`:
+  under one of the search's 32 sectors over the history's 16 frames), and
+  returns two shares. The accumulated one is the still hits' light and
+  coverage, taken as if no moving hit were there, with the moving hits'
+  own light; it keeps the 16-frame history. The moving one is the frame's
+  own: what the moving hits cover and, as light taken away, the still
+  light they hide, under XeGTAO's three-pass denoise. The kept result is
+  their sum. Where moving hits cover anything the accumulated coverage's
+  history counts for at most `variance / moving²` frames, by a count of
+  its own, and takes the three-pass level's coverage by as much, since a
+  hit that starts or stops moves its coverage between the shares (SI-7).
+  The whole gather was accumulated before, as SSRT3, Godot's SSIL and
+  Wicked's SSGI accumulate theirs, and a moving occluder's coverage stayed
+  where the occluder had been: a walking character left dark copies of its
+  legs on the ground behind it. The band reached as far behind the occluder
+  as the search's assumed thickness, 1 m, since ground it had just
+  uncovered restarted its history with the occluder beside it. Measured in
+  `scenario_screen_space_indirect` (a post walking 0.125 m a frame over a
+  lit floor at High, the mean of the ground it left 2 or more frames
+  before, against the same ground beside a post standing one frame back):
+  under a still camera 0.1350 against 0.1476 before (8.6% dark) and 0.1476
+  against 0.1476 after, within the gather's noise (0.0015); under a camera
+  that follows the post 0.1307 against 0.1440 before (9.2%) and 0.1455
+  against 0.1440 after (noise 0.0021). The ground about the post three
+  frames after it stops was 7.8% bright before and is within noise after.
+  A moving hit's light stays in the history: taken from the frame alone,
+  as its coverage is, a small bright emitter that moves (a glowing
+  character) showed its single-sample outliers as sparkles on what stood
+  near it, which the history averages; its light therefore trails it as
+  any change of light does (SI-5), which the dark wake's cause, coverage,
+  no longer does.
+  Rejected: gathering in the same frame (no prepass, D-65); clamping the
+  history to the frame's neighbourhood, DiligentFX's mean ± γσ, which the
+  single-frame gather's noise makes either blind or noisy and which does
+  not reach ground uncovered a frame ago; a shorter history, which trades
+  the wake's length for noise everywhere. Cost on an Apple M5 at 1920x1080
+  on `bistro-daylight` `street` at High, before the light was moved back
+  into the history: 1,320 frames took 22.9 s before and 23.1 s after (mean
+  of five interleaved runs each, which ranged over 2 s), no difference
+  resolved; the per-pass timers do not separate the pass's dispatches on
+  Metal. Accepted limits: the moving share has no history, so it is as
+  noisy as three denoise passes leave one frame's gather, and it lies one
+  frame's motion behind its occluder (SI-2).
+  Rationale: a history holds what stays put; an occluder that moves has
+  none to keep.

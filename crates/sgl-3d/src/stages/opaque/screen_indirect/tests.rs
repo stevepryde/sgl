@@ -617,9 +617,11 @@ fn every_bounce_source_level_holds_the_frame_to_its_edges() {
             extent.height
         );
         let bytes = crate::test_support::read_mip(&pass.device, &pass.queue, sources, level);
+        // A texel's colour is its first word.
+        let stride = sources.format().block_copy_size(None).unwrap();
         for y in 0..covered[1] {
             for x in 0..covered[0] {
-                let at = ((y * extent.width + x) * 8) as usize;
+                let at = ((y * extent.width + x) * stride) as usize;
                 let word = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
                 let (got, want) = (rgb9e5(word), mean(level, x, y));
                 assert!(

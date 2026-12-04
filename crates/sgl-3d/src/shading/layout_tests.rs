@@ -420,6 +420,8 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 si::PREFILTER_ENTRY,
                 si::GATHER_ENTRY,
                 si::DENOISE_ENTRY,
+                si::SOFTEN_ENTRY,
+                si::DENOISE_SOFT_ENTRY,
                 si::ACCUMULATE_ENTRY,
             ],
         ),

@@ -12,8 +12,10 @@
 //!
 //! Coverage: both levels at rest, the first frame, a camera cut, a resize,
 //! camera translation with rotation, a moving lit box uncovering what lies
-//! behind it, and the source removed. Not covered yet: an object the camera
-//! follows, and an object moving along the view.
+//! behind it, the source removed, and a post walking across the floor and
+//! stopping, under a still camera and one that follows it, which leaves
+//! no wake where it was (SI-7). Not covered yet: an object moving along
+//! the view.
 #![cfg(not(target_arch = "wasm32"))]
 mod scenario;
 
@@ -377,5 +379,275 @@ fn the_bounce_fades_after_its_source_leaves() {
     assert!(
         left <= 0.02 * resting,
         "{left} remains of a resting {resting}"
+    );
+}
+
+/// The ground's height: the camera stands 1.2 m above it and looks along
+/// it, as a camera that follows a character does.
+const GROUND_Y: f32 = -1.2;
+/// A post standing on the ground, a character's leg: its half extents, how
+/// far ahead of the camera it walks, and how far it walks across the view
+/// each frame, three pixels of the walk's view at its distance.
+const POST_HALF: Vec3 = Vec3::new(0.1, 0.45, 0.1);
+const POST_Z: f32 = -4.;
+const POST_STEP: f32 = 0.125;
+/// The frames the post stands before it walks, enough to fill the
+/// accumulation's cap of 16, and the frames it then walks.
+const POST_REST: u32 = 20;
+const POST_WALK: u32 = 16;
+/// The walk's view: twice the fixture's, so the post is 5 pixels wide.
+const WALK_VIEW: View = View {
+    size: [256, 192],
+    ..VIEW
+};
+
+/// A box about the origin, `half` metres each way along x, y and z.
+fn slab(half: Vec3) -> Vec<CpuMesh> {
+    let [x, y, z] = [Vec3::X * half.x, Vec3::Y * half.y, Vec3::Z * half.z];
+    vec![
+        face(x, -z, y),
+        face(-x, z, y),
+        face(y, x, -z),
+        face(-y, x, z),
+        face(z, x, y),
+        face(-z, -x, y),
+    ]
+}
+
+/// Where the post stands in `frame` of its walk: at rest, then a step along
+/// +x each frame.
+fn post_at(frame: u32) -> Vec3 {
+    let steps = frame.saturating_sub(POST_REST) as f32;
+    Vec3::new(-1. + POST_STEP * steps, GROUND_Y + POST_HALF.y, POST_Z)
+}
+
+/// The camera of `frame` of the walk: at the origin, or, following the
+/// post, a metre to its right.
+fn walk_camera(follow: bool, frame: u32) -> Pose {
+    if follow {
+        Pose::at(Vec3::new(post_at(frame).x + 1., 0., 0.))
+    } else {
+        Pose::at(Vec3::ZERO)
+    }
+}
+
+/// A grey ground under an even ambient light with a dark post standing on
+/// it where `frame` of the walk has it, at the High level: the rig, the
+/// ground and the post.
+fn walk_stage(frame: u32) -> Option<(Rig, InstanceId, InstanceId)> {
+    let gpu = gpu()?;
+    let mut rig = Rig::new(&gpu, WALK_VIEW, Antialiasing::Off, 0.);
+    rig.views[0].settings.screen_space_indirect = ScreenSpaceIndirect::High;
+    let light = &mut rig.views[0].input.hemisphere_light;
+    light.sky_color = [1.; 3];
+    light.ground_color = [1.; 3];
+    light.intensity = 1.;
+    let ground = rig.add_model(
+        model(
+            vec![face(
+                Vec3::new(0., GROUND_Y, -6.),
+                Vec3::X * 8.,
+                -Vec3::Z * 8.,
+            )],
+            [0.5; 3],
+            [0.; 3],
+        ),
+        Pose::at(Vec3::ZERO),
+    );
+    let post = rig.add_model(
+        model(slab(POST_HALF), [0.2; 3], [0.; 3]),
+        Pose::at(post_at(frame)),
+    );
+    Some((rig, ground, post))
+}
+
+/// The pixels of the frame just rendered, by the camera at `pose`, where
+/// the ground is the surface at a point `includes` takes, given its x and
+/// z.
+fn ground_where(
+    rig: &Rig,
+    ground: InstanceId,
+    pose: Pose,
+    includes: impl Fn(f32, f32) -> bool,
+) -> Region {
+    let lens = rig.views[0].lens;
+    let camera = lens.camera(pose);
+    let surface = surface(rig, ground);
+    Region::from_fn(lens.size, |pixel| {
+        let ray = lens.ray(&camera, centre(pixel));
+        let point = pose.position + ray * ((GROUND_Y - pose.position.y) / ray.y);
+        surface.contains(pixel) && includes(point.x, point.z)
+    })
+}
+
+fn mean(image: &Image, region: &Region) -> f32 {
+    assert!(!region.is_empty(), "a mean over no pixels");
+    region.iter().map(|pixel| image.at(pixel)[0]).sum::<f32>() / region.len() as f32
+}
+
+/// A region of the walked frame and the ground, by its x and z, that the
+/// standing frame's region is.
+type Within<'a> = (&'a Region, &'a dyn Fn(f32, f32) -> bool);
+
+/// The post standing still where `frame` of the walk has it, seen by the
+/// camera at `pose`, settled, with the pixels of `regions` (each already
+/// narrowed to the ground `shown` holds) that are ground here too: each
+/// region's settled mean, and how far a single frame's gather lies from
+/// it at most.
+///
+/// The single frames are those after a camera cut: the frame k after it
+/// shows the mean of the k gathers before it (SI-5, below the cap), so
+/// gather k is k times its mean less k - 1 times the one before. Eight of
+/// them bound what one frame's gather may differ from the settled result
+/// by, which is what the walked frame's moving share, one frame's gather,
+/// may differ by; twice the largest, for a ninth draw.
+fn standing(frame: u32, pose: Pose, regions: [Within<'_>; 2]) -> Option<[(Region, f32, f32); 2]> {
+    const SINGLE_FRAMES: u32 = 8;
+    let (mut still, ground, _) = walk_stage(frame)?;
+    still.look(pose);
+    for frame in 0..POST_REST {
+        still.render(frame);
+    }
+    let settled = still.read(DiagnosticTarget::Composite);
+    let regions =
+        regions.map(|(shown, includes)| shown.and(&ground_where(&still, ground, pose, includes)));
+    let mut bounds = [0f32; 2];
+    still.views[0].input.camera_cut = true;
+    still.render(POST_REST);
+    still.views[0].input.camera_cut = false;
+    let mut before = [0f32; 2];
+    for k in 1..=SINGLE_FRAMES {
+        still.render(POST_REST + k);
+        let image = still.read(DiagnosticTarget::Composite);
+        for (index, region) in regions.iter().enumerate() {
+            let shown = mean(&image, region);
+            let gather = k as f32 * shown - (k - 1) as f32 * before[index];
+            before[index] = shown;
+            bounds[index] = bounds[index].max(2. * (gather - mean(&settled, region)).abs());
+        }
+    }
+    let [a, b] = regions;
+    Some([
+        (a.clone(), mean(&settled, &a), bounds[0]),
+        (b.clone(), mean(&settled, &b), bounds[1]),
+    ])
+}
+
+/// The post stands `POST_REST` frames, walks `POST_WALK` steps and stands
+/// again, under the still camera or the one that follows it. The walk's
+/// last frame is held against the post standing still where it stood one
+/// frame before, the kept result being a frame late (SI-1), seen by that
+/// frame's camera: over the ground it left at least two steps ago, to a
+/// metre behind its path (the depth the search takes a surface to have,
+/// SCREEN_INDIRECT_THICKNESS), and over the ground about it. Three frames
+/// after it stops, the ground about it is held against the post standing
+/// there.
+fn walk(follow: bool, label: &str) {
+    let last = POST_REST + POST_WALK;
+    let Some((mut rig, ground, post)) = walk_stage(0) else {
+        return;
+    };
+    let mut dump = Dump::new(label);
+    let step = |rig: &mut Rig, frame: u32, at: u32| {
+        let state = InstanceState {
+            pose: Pose::at(post_at(at)).matrix(),
+            ..*rig.scene.instance(post).unwrap()
+        };
+        rig.scene.set_instance(&rig.gpu.queue, post, state).unwrap();
+        rig.look(walk_camera(follow, at));
+        rig.render(frame);
+    };
+    for frame in 0..=last {
+        step(&mut rig, frame, frame);
+    }
+    let pose = walk_camera(follow, last);
+    let walked = rig.read(DiagnosticTarget::Composite);
+    dump.image("walked", &walked);
+    let left = post_at(last - 1).x - POST_HALF.x - 2. * POST_STEP;
+    let wake = |x: f32, z: f32| {
+        (post_at(0).x - POST_HALF.x..left).contains(&x)
+            && (POST_Z - POST_HALF.z - 1.0..POST_Z + POST_HALF.z).contains(&z)
+    };
+    let about = |frame: u32| {
+        move |x: f32, z: f32| {
+            (x - post_at(frame).x).abs() < POST_HALF.x + 2. * POST_STEP
+                && (z - POST_Z).abs() < POST_HALF.z + 2. * POST_STEP
+        }
+    };
+    let (beside, stopped) = (about(last - 1), about(last));
+    let shown_wake = ground_where(&rig, ground, pose, wake);
+    let shown_beside = ground_where(&rig, ground, pose, beside);
+    let Some(
+        [
+            (wake_region, wake_still, wake_bound),
+            (beside_region, beside_still, beside_bound),
+        ],
+    ) = standing(
+        last - 1,
+        pose,
+        [(&shown_wake, &wake), (&shown_beside, &beside)],
+    )
+    else {
+        return;
+    };
+    let (wake_walked, beside_walked) = (mean(&walked, &wake_region), mean(&walked, &beside_region));
+    // It stops: three more frames where it stands.
+    for frame in last + 1..=last + 3 {
+        step(&mut rig, frame, last);
+    }
+    let stood = rig.read(DiagnosticTarget::Composite);
+    dump.image("stood", &stood);
+    let shown_stopped = ground_where(&rig, ground, pose, stopped);
+    let Some([(stopped_region, stopped_still, stopped_bound), _]) = standing(
+        last,
+        pose,
+        [(&shown_stopped, &stopped), (&shown_stopped, &stopped)],
+    ) else {
+        return;
+    };
+    let stopped_stood = mean(&stood, &stopped_region);
+    println!(
+        "{label}: wake, {} pixels: walked {wake_walked}, still {wake_still}, within {wake_bound}; beside, {} pixels: walked {beside_walked}, still {beside_still}, within {beside_bound}; stopped, {} pixels: {stopped_stood}, still {stopped_still}, within {stopped_bound}",
+        wake_region.len(),
+        beside_region.len(),
+        stopped_region.len(),
+    );
+    for (key, value) in [
+        ("wake walked", wake_walked),
+        ("wake still", wake_still),
+        ("wake bound", wake_bound),
+        ("beside walked", beside_walked),
+        ("beside still", beside_still),
+        ("beside bound", beside_bound),
+        ("stopped", stopped_stood),
+        ("stopped still", stopped_still),
+        ("stopped bound", stopped_bound),
+    ] {
+        dump.metric(key, value);
+    }
+    assert!(
+        (wake_walked - wake_still).abs() <= wake_bound,
+        "the ground the post left: {wake_walked} against {wake_still} at rest, beyond {wake_bound}"
+    );
+    assert!(
+        (beside_walked - beside_still).abs() <= beside_bound,
+        "the ground about the walking post: {beside_walked} against {beside_still} at rest, beyond {beside_bound}"
+    );
+    assert!(
+        (stopped_stood - stopped_still).abs() <= stopped_bound,
+        "the ground about the post once stopped: {stopped_stood} against {stopped_still} at rest, beyond {stopped_bound}"
+    );
+}
+
+#[test]
+fn a_walking_post_leaves_no_wake_under_a_still_camera() {
+    walk(false, "a_walking_post_leaves_no_wake_under_a_still_camera");
+}
+
+#[test]
+fn a_walking_post_leaves_no_wake_under_a_camera_that_follows_it() {
+    walk(
+        true,
+        "a_walking_post_leaves_no_wake_under_a_camera_that_follows_it",
     );
 }

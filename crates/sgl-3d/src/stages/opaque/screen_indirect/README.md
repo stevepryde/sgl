@@ -2,7 +2,7 @@
 
 The opaque stage's near-field diffuse bounce (the architecture's
 [Screen-space indirect light](../../../../../../specs/sgl3d-architecture.md#designs-that-span-stages),
-[D-65](../../../../../../specs/decisions.md)): four dispatches at half the
+[D-65](../../../../../../specs/decisions.md)): six dispatches at half the
 render size, rounded up, each texel's receiver the full-size pixel at its
 upper left, in `screen_indirect.wgsl`, and the kept result's layout,
 similarity test and read in `src/shading/screen_indirect.wgsl`, which the
@@ -101,3 +101,32 @@ pass and the lit programs both compose.
   prefilter take each level's size from the texture.
 - **Light and coverage are kept, then read one frame late.** SSRT3 composes
   in the same frame; SGL3D has no prepass to gather before shading (D-65).
+- **A moving hit's coverage is kept out of the history**
+  ([D-102](../../../../../../specs/decisions.md), SI-7). No source does this:
+  SSRT3, Godot's SSIL and Wicked's SSGI accumulate the whole gather, and a
+  moving occluder's coverage stays in that history where the occluder had
+  been, a dark wake behind it for as long as the history lasts. Each bounce
+  source carries how far its surface moved in the world over the last
+  frame, from the G-buffer's motion (`surface_step`), in two more words of
+  its texel. A hit is still where that differs from the receiver's by less
+  than `distance * SCREEN_INDIRECT_STILL_TURN`: it turns about the receiver
+  by less than one sector over the 16 frames the history holds. The gather
+  keeps a second sector mask for the still hits and returns two shares.
+  The accumulated share is the still hits' light and coverage taken alone,
+  with the moving hits' own light, so a small bright emitter's light is
+  averaged over the history whether it moves or not. It is denoised once
+  and accumulated as before, in its own history (`settled`). The moving
+  share is what the moving hits cover and, as light taken away, the still
+  light they hide; it takes XeGTAO's three-pass denoise (`DenoisePasses` 3,
+  `XeGTAO.h` 149, the texel's own weight a fifth of `DenoiseBlurBeta` before
+  the last pass, `XeGTAO.hlsli` 736) in place of a history, and the kept
+  result is the two shares' sum. A hit that starts or stops moving passes
+  its coverage between the shares, so where moving hits cover anything the
+  accumulated coverage's history counts for at most `variance / moving²`
+  frames (`coverage_history`; its count is a texture of its own beside the
+  kept result, whose count stays the light's), the variance over the 3×3
+  texels about the receiver as DiligentFX f26cfe5 takes its history's
+  deviation (`SSAO_ComputeTemporalAccumulation.fx`,
+  `ComputePixelStatistic`), and the coverage that enters it is the
+  three-pass level's by as much. The moving share is one frame late with
+  the rest (SI-2).
