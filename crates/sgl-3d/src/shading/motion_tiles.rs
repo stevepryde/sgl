@@ -11,7 +11,7 @@ pub(crate) static MOTION_TILES: Module = Module {
 };
 
 /// The tile passes' entry points, in the order they run: each tile column's
-/// largest and smallest velocity per frame row, each tile's, and each tile
+/// longest velocity and spread per frame row, each tile's, and each tile
 /// neighbourhood's.
 pub(crate) const ENTRY_POINTS: [&str; 3] = [
     "motionblur_tileMaxVelocity_horizontal",

@@ -551,8 +551,11 @@ frame.motion_blur.shutter_angle = 0.5; // the default, film's 180° shutter
   3×3 tile neighbourhood steers 16 samples per pixel along it, and depth
   and speed weight them: a moving silhouette blurs over what is behind it,
   and a slower surface in front, such as a craft the camera follows, stays
-  sharp. A tile whose neighbourhood blurs less than a pixel is copied, and
-  one of nearly even blur takes a plain average along each pixel's motion.
+  sharp. Depths compare relative to the nearer one (Guertin et al. 2014),
+  so a scene's scale does not change what is in front, and colour is read
+  bilinearly. A tile whose neighbourhood blurs less than a pixel is copied,
+  and one whose blurs all lie within a pixel of one blur, either way,
+  takes a plain average along each pixel's motion.
   A blur is at most two tiles (64 pixels) long, as McGuire clamps it, so
   the neighbourhood carries it.
 - It runs on the antialiased frame at the scene size, after TAA or FSR and

@@ -38,8 +38,7 @@ pub(crate) static MOTION_BLUR: crate::shading::Module = crate::shading::Module {
         &MOTION_TILES,
         &crate::shading::DEPTH,
         &crate::shading::NOISE,
-        &crate::shading::SCENE_COLOR,
-        &crate::shading::FINITE,
+        &crate::shading::SCENE_COLOR_FILTER,
     ],
 };
 /// The filter's entry point, after the tile passes.
@@ -74,6 +73,8 @@ struct Filter {
     tiles: MotionTiles,
     filter: wgpu::ComputePipeline,
     uniform: wgpu::Buffer,
+    /// The colour samples' edge-clamping linear sampler.
+    sampler: wgpu::Sampler,
     /// The blurred frame, at its size.
     output: Option<wgpu::TextureView>,
     /// The filter's group for each frame view blurred (TAA alternates two)
@@ -109,12 +110,19 @@ impl Filter {
                 mapped_at_creation: false,
             },
         );
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("motion blur linear clamp"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let output = None;
         let groups = Vec::new();
         tiles.zip(filter).map(move |(tiles, filter)| Self {
             tiles,
             filter,
             uniform,
+            sampler,
             output,
             groups,
         })
@@ -265,6 +273,7 @@ impl Filter {
                 entry(4, view(neighborhood)),
                 entry(5, view(self.output.as_ref().unwrap())),
                 entry(6, self.uniform.as_entire_binding()),
+                entry(7, wgpu::BindingResource::Sampler(&self.sampler)),
             ],
         });
         self.groups

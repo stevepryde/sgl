@@ -43,7 +43,7 @@ impl Reach {
 
     /// The frame's motion reach, in `motion_tiles::TILE_SIZE` tiles of the
     /// render size: each tile neighbourhood's largest motion in render
-    /// pixels a frame (xy; its smallest in zw).
+    /// pixels a frame (xy; its spread in z).
     pub fn encode(&mut self, ctx: &mut FrameContext<'_>) -> wgpu::TextureView {
         let motion = &ctx.targets.motion;
         // The surface's motion is current minus previous UV: times the

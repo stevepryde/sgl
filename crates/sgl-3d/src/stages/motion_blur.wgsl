@@ -28,14 +28,26 @@
 // - Each blur is at most two tiles long, its radius at most a tile, as
 //   McGuire et al. 2012 clamp each velocity's radius to the tile size: a 3x3
 //   tile neighbourhood carries a velocity one tile. Wicked does not clamp.
-// - Depth is linear view depth in metres (shading/depth.wgsl); Wicked's is
-//   linear depth over its far plane, which its depth scale (the far plane)
-//   returns to metres.
+// - Depth is linear view depth in metres (shading/depth.wgsl), and
+//   DepthCmp's scale is the reciprocal of the nearer of the two depths, as
+//   Guertin et al. 2014 ("A Fast and Stable Feature-Aware Motion Blur
+//   Filter") make McGuire's soft depth comparison relative: its ramp spans
+//   the nearer depth, so a scene's scale does not change which surface is
+//   in front. Wicked's depth over its far plane, times the far plane, spans
+//   a metre at any depth (D-126).
+// - Colour samples are read through an edge-clamping linear sampler at their
+//   positions, as Bevy reads them (bevy_post_process motion_blur.wesl and
+//   pipeline.rs, main as of 2026-12-05); depth and velocity are read at the
+//   texel holding the position. Wicked point-samples all three, so a blur's
+//   result stepped by a sample's share as a sample crossed a texel (D-126).
 // - One dispatch runs every tile, and each workgroup (inside one tile) takes
 //   its tile's variant from the tile's neighbourhood: under a pixel of blur
-//   copies (early exit); blur lengths within a pixel of each other average
-//   along the pixel's own velocity (cheap); else the weighted filter. Wicked
-//   lists tiles for three indirect dispatches, with UV thresholds.
+//   copies (early exit); blurs whose spread (shading/motion_tiles.wgsl) is
+//   under a pixel, all within a pixel of the longest or its negation,
+//   average along the pixel's own velocity (cheap); else the weighted
+//   filter. Wicked lists tiles for three indirect dispatches, with UV
+//   thresholds, and takes a tile for the cheap one where the blurs' lengths
+//   agree, however their directions cross (D-126).
 // - Samples beyond the frame's edge are its edge pixels.
 // - The frame's colour is read through finite_scene_color
 //   (shading/scene_color.wgsl): a texel of +infinity, which the frame holds
@@ -44,7 +56,8 @@
 //   loop is motionblur_gather, run again with bounded samples only for a
 //   pixel whose result is not finite: bounding every sample of every pixel
 //   cost 0.3-0.45 ms at 1920x1080 on an Apple M5, where the test costs
-//   nothing measurable.
+//   nothing measurable. Bounded, a colour sample is filtered from bounded
+//   texels (shading/scene_color_filter.wgsl bounded_filter).
 
 // The tile passes' bindings 0, 1, 3, 4 and 5 are the motion_tiles module's:
 // the filter reads the tile neighbourhoods at 4 and writes the blurred frame
@@ -57,6 +70,7 @@ struct MotionBlur {
 }
 @group(0) @binding(2) var texture_depth:texture_depth_2d;
 @group(0) @binding(6) var<uniform> settings:MotionBlur;
+@group(0) @binding(7) var sampler_linear_clamp:sampler;
 
 var<private> BayerMatrix8:array<array<f32,8>,8>=array<array<f32,8>,8>(
  array<f32,8>(1.0/65.0,49.0/65.0,13.0/65.0,61.0/65.0,4.0/65.0,52.0/65.0,16.0/65.0,64.0/65.0),
@@ -98,14 +112,14 @@ fn SampleWeight(centerDepth:f32,sampleDepth:f32,offsetLen:f32,centerSpreadLen:f3
 // The pairs of samples each pixel takes.
 const MOTIONBLUR_PAIRS=8;
 
-// The frame's colour at `pixel`, edge pixels beyond it; read through
-// finite_scene_color where `bounded`.
-fn motionblur_color(pixel:vec2<i32>,bounded:bool)->vec3<f32> {
- let color=textureLoad(input,clamp(pixel,vec2(0),vec2<i32>(textureDimensions(input))-1),0);
+// The frame's colour filtered at `position`, in pixels, edge pixels beyond
+// it; from texels read through finite_scene_color where `bounded`.
+fn motionblur_color(position:vec2<f32>,bounded:bool)->vec3<f32> {
+ let uv=position/vec2<f32>(textureDimensions(input));
  if bounded {
-  return finite_scene_color(color).rgb;
+  return bounded_filter(input,uv,vec2(0)).rgb;
  }
- return color.rgb;
+ return textureSampleLevel(input,sampler_linear_clamp,uv,0.0).rgb;
 }
 
 // main's sampling of the blur and its mix with the centre, with each sample
@@ -119,8 +133,8 @@ fn motionblur_gather(pixel:vec2<u32>,center_color:vec4<f32>,cheap:bool,sampling_
   let offset=sampling_direction*(f32(i)+random_offset)/f32(2*MOTIONBLUR_PAIRS);
   let pixel1=vec2<i32>(floor(center+offset));
   let pixel2=vec2<i32>(floor(center-offset));
-  let color1=motionblur_color(pixel1,bounded);
-  let color2=motionblur_color(pixel2,bounded);
+  let color1=motionblur_color(center+offset,bounded);
+  let color2=motionblur_color(center-offset,bounded);
   if cheap {
    sum+=vec4(color1,1.0);
    sum+=vec4(color2,1.0);
@@ -134,8 +148,9 @@ fn motionblur_gather(pixel:vec2<u32>,center_color:vec4<f32>,cheap:bool,sampling_
   let offset_length=f32(i)+random_offset;
   let pixel_to_sample_units_scale=f32(2*MOTIONBLUR_PAIRS)/max(length(sampling_direction),1e-30);
   // Blur radii: each velocity spreads half its length either side.
-  var weight1=SampleWeight(center_depth,depth1,offset_length,0.5*center_velocity_magnitude,0.5*velocity_magnitude1,pixel_to_sample_units_scale,1.0);
-  var weight2=SampleWeight(center_depth,depth2,offset_length,0.5*center_velocity_magnitude,0.5*velocity_magnitude2,pixel_to_sample_units_scale,1.0);
+  // Depths compare relative to the nearer one (Guertin et al. 2014).
+  var weight1=SampleWeight(center_depth,depth1,offset_length,0.5*center_velocity_magnitude,0.5*velocity_magnitude1,pixel_to_sample_units_scale,1.0/min(center_depth,depth1));
+  var weight2=SampleWeight(center_depth,depth2,offset_length,0.5*center_velocity_magnitude,0.5*velocity_magnitude2,pixel_to_sample_units_scale,1.0/min(center_depth,depth2));
   let mirror=vec2<bool>(depth1>depth2,velocity_magnitude2>velocity_magnitude1);
   weight1=select(weight1,weight2,all(mirror));
   weight2=select(weight1,weight2,any(mirror));
@@ -156,13 +171,12 @@ fn motionblur(@builtin(global_invocation_id) DTid:vec3<u32>) {
  // The workgroup's tile, which selects the variant for all of it.
  let tile=textureLoad(tiles,pixel/MOTIONBLUR_TILESIZE,0);
  let tile_max_magnitude=length(tile.xy);
- let tile_min_magnitude=length(tile.zw);
  // MOTIONBLUR_EARLYEXIT: no blur reaches a pixel beyond the centre's.
  if tile_max_magnitude<1.0 {
   textureStore(output,pixel,center_color);
   return;
  }
- let cheap=tile_max_magnitude-tile_min_magnitude<1.0;
+ let cheap=tile.z<1.0;
  // Dither to reduce tile artifact.
  let neighborhood_tile=vec2<i32>(floor((vec2<f32>(pixel)+(dither(pixel)-0.5)*16.0)/f32(MOTIONBLUR_TILESIZE)));
  let tile_dim=vec2<i32>(textureDimensions(tiles));

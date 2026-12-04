@@ -495,10 +495,10 @@ pub(crate) fn read_mip(
         .collect()
 }
 
-/// Binary16 of a nonnegative finite `value` below 65536, truncated; values
-/// below binary16's normal range become zero, +infinity is binary16's
-/// +infinity (0x7c00), which an upload stores as it is on every backend, and
-/// NaN is a binary16 quiet NaN (0x7e00).
+/// Binary16 of a finite `value` of magnitude below 65536, truncated, with
+/// its sign; values below binary16's normal range become zero, +infinity is
+/// binary16's +infinity (0x7c00), which an upload stores as it is on every
+/// backend, and NaN is a binary16 quiet NaN (0x7e00).
 pub(crate) fn to_half(value: f32) -> u16 {
     if value == f32::INFINITY {
         return 0x7c00;
@@ -507,11 +507,12 @@ pub(crate) fn to_half(value: f32) -> u16 {
         return 0x7e00;
     }
     let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
     let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
     if exponent <= 0 {
-        return 0;
+        return sign;
     }
-    ((exponent as u16) << 10) | ((bits >> 13) & 0x3ff) as u16
+    sign | ((exponent as u16) << 10) | ((bits >> 13) & 0x3ff) as u16
 }
 
 /// A sampled RGBA16F texture of `size` holding `texels`, rows top to bottom.

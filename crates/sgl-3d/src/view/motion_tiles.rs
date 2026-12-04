@@ -11,7 +11,7 @@ use crate::view::targets::target_with_usage;
 /// The tile targets for one frame size.
 struct Targets {
     size: [u32; 2],
-    /// Each tile column's largest and smallest velocity per frame row.
+    /// Each tile column's longest velocity and spread per frame row.
     horizontal: wgpu::TextureView,
     /// Each tile's.
     tiles: wgpu::TextureView,
@@ -123,8 +123,10 @@ impl MotionTiles {
     }
 
     /// Writes `values`, then, in `pass`, tiles `motion` for `frame`, whose
-    /// size the tiles cover. Returns each tile neighbourhood's largest
-    /// velocity (xy) and smallest (zw), in `TILE_SIZE` tiles of `frame`.
+    /// size the tiles cover. Returns each tile neighbourhood's longest
+    /// velocity (xy) and its spread (z: at least how far any of its
+    /// velocities lies from the longest or its negation), in `TILE_SIZE`
+    /// tiles of `frame`.
     pub fn encode(
         &mut self,
         (device, compiler): (&wgpu::Device, &Compiler),

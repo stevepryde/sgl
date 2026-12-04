@@ -530,11 +530,11 @@ Geometry, the sky and blended receivers write unjittered motion into the G-buffe
 
 #### M-15 Motion blur's thresholds
 
-- **Rule.** Motion blur does not run on a reset frame (its moving instances' motion reaches back past the reset) or without a positive shutter; it copies a tile whose neighbourhood's largest blur is under 1 px, averages along the pixel's own motion where the largest and smallest blur differ by under 1 px, and clamps each blur vector to 64 px (2 tiles).
+- **Rule.** Motion blur does not run on a reset frame (its moving instances' motion reaches back past the reset) or without a positive shutter; it copies a tile whose neighbourhood's largest blur is under 1 px, averages along the pixel's own motion where every blur in the neighbourhood lies within 1 px of the longest or its negation (its tile spread, which bounds the difference of lengths and of directions, a blur and its negation alike), and clamps each blur vector to 64 px (2 tiles). Its weighted filter compares depths relative to the nearer one (D-126).
 - **Raised by.** Resets, slow or uniform motion.
 - **Stays triggered while.** Nothing.
-- **Source.** Wicked Engine 4323a33 `motionblurCS.hlsl` (early-exit and cheap variants), clamp after McGuire et al. 2012; the reset skip is SGL3D's own. Code: `stages/motion_blur.rs` (`MotionBlur::encode`), `stages/motion_blur.wgsl` (`motionblur`).
-- **Guard.** `a_moving_square_blurs_over_the_shutters_share_of_its_motion`, `a_static_frame_is_unchanged_by_motion_blur`, `a_camera_cut_frame_is_not_blurred` (`stages/motion_blur/tests.rs`).
+- **Source.** Wicked Engine 4323a33 `motionblurCS.hlsl` (early-exit and cheap variants), clamp after McGuire et al. 2012, relative depth after Guertin et al. 2014; the reset skip and the spread are SGL3D's own (D-126). Code: `stages/motion_blur.rs` (`MotionBlur::encode`), `stages/motion_blur.wgsl` (`motionblur`), `shading/motion_tiles.wgsl` (`motion_tile_merge`).
+- **Guard.** `a_moving_square_blurs_over_the_shutters_share_of_its_motion`, `a_static_frame_is_unchanged_by_motion_blur`, `a_camera_cut_frame_is_not_blurred`, `crossing_blurs_take_the_weighted_filter`, `tile_spread_bounds_every_velocity_in_the_neighbourhood`, `soft_depth_comparison_is_relative_to_depth` (`stages/motion_blur/tests.rs`).
 - **Status.** Rule.
 
 #### M-18 The DiligentFX inputs pass

@@ -3695,3 +3695,59 @@ Use the [current specs](README.md) for implementation and the
   so the share now follows the light each lobe takes.
   Rationale: a material is lit continuously as its occlusion nears 1,
   and each lobe is shadowed by the cone about its own normal.
+- **D-126** Decision, 2026-12-05 (#979): motion blur departs from Wicked
+  Engine's filter (4323a33 `motionblurCS.hlsl` and its tile passes) in
+  three places: a tile takes the cheap average only where its
+  neighbourhood's blurs agree as vectors, depths compare relative to the
+  nearer one, and colour is read bilinearly.
+  *Cheap tiles.* Wicked keeps each tile's longest and shortest velocity and
+  averages along each pixel's own velocity, without depth, where their
+  lengths differ by under a pixel. Blurs of one length that cross, such as
+  a foreground edge moving down over a backdrop panning across, pass that
+  test, so the backdrop beside the edge averaged along its own motion and
+  the edge's blur stopped at its silhouette. The tiles now keep, in place
+  of the shortest velocity, a spread: a bound on how far any velocity of
+  the tile lies from the longest or its negation, whichever is nearer,
+  since the average is mirrored about the pixel and a velocity and its
+  negation sample alike. Merging carries the spread across each change of
+  longest by the distance between the old longest and the new (a triangle
+  inequality that distance keeps), so it is never understated, and it is 0
+  where every velocity is one vector or its negation; it bounds the lengths' difference too, so a
+  tile is cheap only where it was before. The cheap path is taken where
+  the spread is under a pixel. TAA's motion reach reads the longest alone
+  and is unchanged.
+  *Relative depth.* Wicked's DepthCmp ramps over a metre at any depth, so
+  surfaces centimetres apart near the camera blended as one layer while
+  the same arrangement far off was hard-edged. Its scale is now the
+  reciprocal of the nearer of the two depths: Guertin, McGuire and
+  Nowrouzezahrai's relative interval ("A Fast and Stable Feature-Aware
+  Motion Blur Filter", NVIDIA NVR-2013-003 and HPG 2014: zCompare =
+  clamp(1 - (za - zb) / min(za, zb), 0, 1)), in Jimenez's centred form, so
+  the ramp spans the nearer depth and the result does not depend on the
+  scene's scale. The issue's 5% of the nearer depth with a 2 cm floor is
+  not the paper's and was not taken.
+  *Colour.* Wicked point-samples colour, depth and velocity, so an edge's
+  blur stepped by a sample's share (1/16) each time a sample crossed a
+  texel as the blur lengthened. Colour is now read through an
+  edge-clamping linear sampler at each sample's position, as Bevy's
+  `bevy_post_process` motion blur does (`motion_blur.wesl`, `pipeline.rs`);
+  depth and velocity stay at the texel holding the position, as both do.
+  Where a gather is not finite it is taken again through
+  `bounded_filter`, the scene colour's bounded bilinear read.
+  Measured on an Apple M5 at 1920×1080, the tile passes and the filter,
+  50 dispatches a run in wall time, interleaved old and new twice: a
+  uniform pan (every tile cheap) took 1.13-1.16 ms a frame before and
+  1.01 ms after; a foreground crossing a pan at nearly its speed, whose
+  tiles near it now take the weighted filter, 1.16-1.19 ms before and
+  1.06-1.08 ms after. The sampler's read costs less than the clamped
+  texel load it replaces.
+  Rejected: componentwise minimum and maximum velocities, which take all
+  four channels and drop the longest velocity the filter and TAA's reach
+  read; the smallest cosine between each velocity and the longest, which
+  needs the longest before the reduction; a direction test that tells a
+  velocity from its negation, which would send collinear blurs, which the
+  mirrored average handles, to the weighted filter.
+  Accepted limits: the spread may overstate where the longest changes
+  often along a curving field, sending such a tile to the weighted
+  filter; a bilinear sample beside a silhouette mixes up to a texel of the
+  other side's colour under the depth of its own texel.
