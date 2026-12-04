@@ -174,6 +174,7 @@ impl Plan {
                         .then(|| scene.caster_shading(model))
                         .flatten()
                         .map(|caster| (Shading::of(caster, frame.time), instance.shader_data)),
+                    material_override: instance.cast_override(model),
                 };
                 // As its shaders may move it, so a caster they move into
                 // a face is among the face's.

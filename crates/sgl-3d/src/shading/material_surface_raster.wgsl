@@ -125,6 +125,10 @@ fn raster_emission(i:Fragment,emission:vec3<f32>)->vec3<f32> {
 // (material_surface, with its context, material_surface_context). Every
 // raster pass that reads the material, lit and caster alike, takes it from
 // here; a material without a shader takes its record and maps unchanged.
+// Its instance's material override (object_override.wgsl) is part of what
+// the shader function receives: the base colour and alpha times its tint,
+// the emission plus its own, as a ray hit takes them (ray_base_color,
+// ray_emission).
 // Each map is read where its binding samples (surface_map_uv).
 // Each Extended map is sampled only where its factor or flag leaves it
 // anything to scale, the occlusion and specular maps only by programs that
@@ -153,8 +157,10 @@ fn raster_material(i:Fragment,front:bool)->MaterialSurface {
  if (material.flags&MATERIAL_TRANSMISSIVE)!=0u || material.diffuse_transmission>0. {
   thickness=material_thickness_texel(i.uv,i.uv1);
  }
- let texels=MaterialTexels(material_base_color(i.uv,i.uv1,i.color),emission,mr,occlusion,specular,coat,coat_roughness,transmission,thickness);
- let recorded=material_texel_surface(texels,surface_normal(i,front));
+ let object=fragment_object(i);
+ let texels=MaterialTexels(material_base_color(i.uv,i.uv1,i.color)*object_override_tint(object),emission,mr,occlusion,specular,coat,coat_roughness,transmission,thickness);
+ var recorded=material_texel_surface(texels,surface_normal(i,front));
+ recorded.emission+=object_override_emission(object);
  return material_surface(recorded,material_surface_context(i,front),material_shader_params(false));
 }
 // What the material's shader function evaluates a fragment at

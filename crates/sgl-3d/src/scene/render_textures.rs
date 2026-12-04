@@ -115,7 +115,7 @@ impl Scene {
     /// against its views (`renderer::order`): none without a material that
     /// names one.
     pub(crate) fn screens(&self) -> Vec<Screen> {
-        self.named_surfaces(|material| material.emission_render_texture)
+        self.named_surfaces(|material, _| material.emission_render_texture)
     }
 
     /// Adds a render texture: a GPU texture of `texture.size` texels and

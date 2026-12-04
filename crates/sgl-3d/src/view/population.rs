@@ -97,7 +97,7 @@ impl LightReach {
             for (mesh, posed) in instance.casters.iter().enumerate() {
                 // Grown by what the mesh's material's shader may move it.
                 let grow = scene
-                    .drawn_material(instance.mesh_material(mesh, model.meshes[mesh].material))
+                    .drawn_material(model.meshes[mesh].material)
                     .displacement_bound();
                 for (group, &bounds) in posed.groups.iter().enumerate() {
                     if within(posed_grown(bounds, instance.state.pose, grow), light) {
@@ -195,10 +195,32 @@ impl Population<'_> {
         }
     }
 
-    /// The pipeline variant of a mesh with `material` at a pose that is
-    /// `mirrored`, of an instance that is `deformed`: the camera's
-    /// (`camera_variant`), but a probe face, which draws both sides.
-    pub(super) fn variant(&self, material: &Material, mirrored: bool, deformed: bool) -> Variant {
+    /// The pipeline variant of a mesh with `material` of `instance`, at a
+    /// pose that is `mirrored`: the camera's (`camera_variant`), but a probe
+    /// face, which draws both sides, and an opaque mesh of an instance its
+    /// material override fades, which is drawn as a blended material's is
+    /// (`Instance::draws_blended`).
+    pub(super) fn variant(
+        &self,
+        material: &Material,
+        instance: &Instance,
+        mirrored: bool,
+    ) -> Variant {
+        let deformed = instance.deformation.is_some();
+        let variant = self.material_variant(material, mirrored, deformed);
+        Variant {
+            alpha: if variant.alpha == Alpha::Opaque && instance.draws_blended(&material.values) {
+                Alpha::Blend
+            } else {
+                variant.alpha
+            },
+            ..variant
+        }
+    }
+
+    /// The variant of a mesh with `material`, whatever its instance's
+    /// material override.
+    fn material_variant(&self, material: &Material, mirrored: bool, deformed: bool) -> Variant {
         match self {
             Self::ProbeFace { .. } => Variant {
                 cull: Cull::None,
@@ -222,17 +244,24 @@ impl Population<'_> {
         }
     }
 
-    /// Whether this population draws meshes with `material` under the
-    /// frame's `mask`: blended ones only `Blended`, which draws nothing
-    /// else, and `Selection`, which draws every alpha mode, and shadows only
+    /// Whether this population draws `instance`'s meshes with `material`
+    /// under the frame's `mask`: those it draws blended
+    /// (`Instance::draws_blended`) only `Blended`, which draws nothing else,
+    /// and `Selection`, which draws every alpha mode, and shadows only
     /// casters.
-    pub(super) fn draws(&self, material: &Material, mask: Option<u32>) -> bool {
+    pub(super) fn draws(
+        &self,
+        material: &Material,
+        instance: &Instance,
+        mask: Option<u32>,
+    ) -> bool {
+        let blended = instance.draws_blended(&material.values);
         match self {
-            Self::LocalShadow { .. } => return material.casts_local_shadow(mask),
+            Self::LocalShadow { .. } => return !blended && material.enabled(mask),
             Self::Selection { .. } => return material.enabled(mask),
             _ => {}
         }
-        if material.values.blended() != matches!(self, Self::Blended { .. }) {
+        if blended != matches!(self, Self::Blended { .. }) {
             return false;
         }
         match self {

@@ -67,6 +67,7 @@ impl Stood {
             deformed_positions: self.positions,
             previous_positions: self.positions,
             deformed_normals: 0,
+            ..bytemuck::Zeroable::zeroed()
         }
     }
 
@@ -258,14 +259,18 @@ pub(crate) enum Need {
 }
 
 impl Scene {
-    /// What a mesh drawn with `material` needs (`Need`).
-    pub(crate) fn need(&self, material: &Material) -> Need {
+    /// What a mesh drawn with `material` needs (`Need`), on an instance its
+    /// material override fades or not (`Instance::fades`): one drawn blended
+    /// (`Instance::draws_blended`) marks its own coverage.
+    pub(crate) fn need(&self, material: &Material, faded: bool) -> Need {
         let reads_time = material.values.shader.is_some_and(|shader| {
             self.shaders
                 .get(shader.shader)
                 .is_ok_and(|shader| shader.reads_time)
         });
-        if material.values.blended() || reads_time || material.record_moves() {
+        let blended = material.values.blended()
+            || (faded && material.values.alpha == crate::AlphaMode::Opaque);
+        if blended || reads_time || material.record_moves() {
             Need::Nothing
         } else if material.displacement_bound() > 0. {
             Need::ViewWide
@@ -275,16 +280,14 @@ impl Scene {
     }
 
     /// Where `drawn` stood: its model's meshes that need a footprint, as
-    /// their materials are now. None where one needs the view-wide signal.
-    fn stood(&self, drawn: &Drawn, overrides: Option<&[crate::MaterialId]>) -> Option<Stood> {
+    /// their materials are now, on an instance its material override fades
+    /// now or not. None where one needs the view-wide signal.
+    fn stood(&self, drawn: &Drawn, faded: bool) -> Option<Stood> {
         let model = self.drawn_model(drawn.model);
         let mut meshes = Vec::new();
         for (index, mesh) in model.meshes.iter().enumerate() {
-            let material_id = overrides
-                .and_then(|mats| mats.get(index).copied())
-                .unwrap_or(mesh.material);
-            let material = self.drawn_material(material_id);
-            match self.need(material) {
+            let material = self.drawn_material(mesh.material);
+            match self.need(material, faded) {
                 Need::ViewWide => return None,
                 Need::Nothing => {}
                 Need::Footprint if mesh.count == 0 => {}
@@ -312,19 +315,14 @@ impl Scene {
         let Some(instance) = self.instances.slots.get(id) else {
             return;
         };
-        let overrides = instance
-            .material_override_meshes()
-            .map(<[crate::MaterialId]>::to_vec);
+        let faded = instance.fades();
         let (states, held) = instance.uncaptured(&self.models, |drawn| {
             model.is_none_or(|model| model == drawn)
         });
         let mut stood = Vec::new();
         let mut view_wide = false;
         for drawn in states.iter().flatten() {
-            let mats = overrides
-                .as_deref()
-                .filter(|_| drawn.model == instance.state.model);
-            match self.stood(drawn, mats) {
+            match self.stood(drawn, faded) {
                 Some(state) if state.meshes.is_empty() => {}
                 Some(state) => stood.push(state),
                 None => view_wide = true,
@@ -363,8 +361,8 @@ impl Scene {
         let model = self.drawn_model(instance.state.model);
         let (mut draws, mut triangles) = (0, 0);
         let mut view_wide = false;
-        for (index, mesh) in model.meshes.iter().enumerate() {
-            match self.need(self.drawn_material(instance.mesh_material(index, mesh.material))) {
+        for mesh in &model.meshes {
+            match self.need(self.drawn_material(mesh.material), instance.fades()) {
                 Need::Footprint if mesh.count > 0 => {
                     draws += 1;
                     triangles += u64::from(mesh.count / 3);

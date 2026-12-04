@@ -60,7 +60,8 @@ struct SceneCandidate {
 // supplies the raster identity, not a distance epsilon), in a visible
 // group, and neither blended nor transmissive (rays pass through the
 // surfaces the transparent stage draws, which write no depth and cast no
-// shadow).
+// shadow): blended as raster draws it (material_blends), so an opaque mesh
+// of an instance its material override fades is passed through too.
 fn scene_accepts_triangle(index:u32,mesh:u32,primitive_id:u32,receiver:vec2<u32>)->bool {
  if receiver.x!=0u && receiver.x==index+1u && receiver.y==scene_source[mesh+SCENE_MESH_INDICES]+primitive_id*3u {
   return false;
@@ -70,7 +71,8 @@ fn scene_accepts_triangle(index:u32,mesh:u32,primitive_id:u32,receiver:vec2<u32>
  if (group&scene_source[SCENE_HEADER_VISIBILITY_MASK])!=group {
   return false;
  }
- return (scene_source[material+SCENE_MATERIAL_FLAGS]&(MATERIAL_ALPHA_BLEND|MATERIAL_TRANSMISSIVE))==0u;
+ let flags=scene_source[material+SCENE_MATERIAL_FLAGS];
+ return (flags&MATERIAL_TRANSMISSIVE)==0u && !material_blends(flags,object_override_blends(index));
 }
 
 // The rest of the predicate, for `candidate` on the mesh whose record is at
@@ -101,8 +103,9 @@ fn scene_accepts_solved(ray:SceneRay,candidate:SceneCandidate,mesh:u32,maximum:f
  }
  // A masked material's cut-out texels are no surface to any traversal,
  // nearest, any-hit or visibility, as raster discards them; the test
- // samples the base alpha as a hit's shading does (scene_base_color), at
- // the packed UVs and colour, which deformation leaves.
+ // samples the base alpha as a hit's shading does (scene_base_color, times
+ // its instance's material override's alpha, as ray_base_color), at the
+ // packed UVs and colour, which deformation leaves.
  if (flags&MATERIAL_ALPHA_MASK)!=0u {
   let material=scene_material(material_word);
   let b=vec3(1.-candidate.barycentrics.x-candidate.barycentrics.y,candidate.barycentrics);
@@ -113,7 +116,7 @@ fn scene_accepts_solved(ray:SceneRay,candidate:SceneCandidate,mesh:u32,maximum:f
    uv1=scene_interpolated_uv1(mesh,scene_triangle(mesh,candidate.primitive_id),b);
   }
   let color=scene_interpolated_color(vertices,b);
-  if material_cut_out(material.values,scene_base_color(material,uv,uv1,color).a) {
+  if material_cut_out(material.values,scene_base_color(material,uv,uv1,color).a*object_override_tint(candidate.index).a) {
    return false;
   }
  }

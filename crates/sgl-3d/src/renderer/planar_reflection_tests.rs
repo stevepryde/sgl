@@ -414,6 +414,35 @@ fn an_orthographic_view_shows_no_reflector() {
     assert_eq!(stage.holds().0, 1);
 }
 
+// #945. Plausible defect: a view rendering the scene mirrored for a
+// reflector whose only surface its instance's material override has faded:
+// drawn blended, that surface is no part of the opaque depth, where a
+// reflector's picture is composed, so the reflected view would be rendered
+// for no pixel. The oracle is the contract: a blended surface shows no
+// reflector (a blended material is refused one,
+// `SceneError::BlendedPlanarReflector`), and a view makes a reflected view
+// only for a reflector it shows: none while the mirror is faded, from the
+// view's first frame, and one once the fade ends.
+#[test]
+fn a_surface_its_instances_override_fades_shows_no_reflector() {
+    let Some(mut stage) = Stage::new(true) else {
+        return;
+    };
+    let (mirror, _) = stage.scene.instances.slots.iter().next().unwrap();
+    let faded = crate::MaterialOverride {
+        alpha: 0.5,
+        ..crate::MaterialOverride::default()
+    };
+    for (over, held) in [(Some(faded), 0), (None, 1)] {
+        stage
+            .scene
+            .set_instance_material_override(&stage.queue, mirror, over)
+            .unwrap();
+        stage.frame(false, PlanarReflections::Half);
+        assert_eq!(stage.holds().0, held, "under {over:?}");
+    }
+}
+
 // #888. Plausible defects: a view releases a reflector's reflected view, or
 // its planar method, the frame the reflector leaves it, and makes them
 // again, with every stage's programs, the frame it returns, which costs

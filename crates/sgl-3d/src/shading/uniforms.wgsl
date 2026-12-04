@@ -179,11 +179,20 @@ struct Object {
  deformed_positions:u32,
  previous_positions:u32,
  deformed_normals:u32,
+ // Its material override (object_override.wgsl), read only where
+ // OBJECT_HAS_OVERRIDE is set: the factor of its meshes' base colour and
+ // alpha, and the light added to what they emit.
+ override_tint:vec4<f32>,
+ override_emission:vec3<f32>,
 }
 // Object.flags: a static instance (a moving one has the bit clear); the
 // main camera draws it (InstanceState::visible); the other views show it
-// (InstanceState::capture_visible); it deforms.
+// (InstanceState::capture_visible); it deforms; it has a material override
+// (Scene::set_instance_material_override), whose fields its record holds;
+// that override fades it, so its opaque meshes draw blended.
 const OBJECT_STATIC:u32=1u;
 const OBJECT_VISIBLE:u32=2u;
 const OBJECT_CAPTURE_VISIBLE:u32=4u;
 const OBJECT_DEFORMING:u32=8u;
+const OBJECT_HAS_OVERRIDE:u32=16u;
+const OBJECT_OVERRIDE_BLENDED:u32=32u;

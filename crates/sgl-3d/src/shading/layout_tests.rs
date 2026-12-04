@@ -960,7 +960,9 @@ fn rust_mirrors_match_wgsl_layouts() {
                 flags,
                 deformed_positions,
                 previous_positions,
-                deformed_normals
+                deformed_normals,
+                override_tint,
+                override_emission
             ]
         ),
         mirror!(
@@ -1650,6 +1652,16 @@ fn rust_constants_match_wgsl_twins() {
             "cull",
             "OBJECT_DEFORMING",
             naga::Literal::U32(crate::shading::uniforms::OBJECT_DEFORMING),
+        ),
+        Constant::new(
+            "geometry",
+            "OBJECT_HAS_OVERRIDE",
+            naga::Literal::U32(crate::shading::uniforms::OBJECT_HAS_OVERRIDE),
+        ),
+        Constant::new(
+            "geometry",
+            "OBJECT_OVERRIDE_BLENDED",
+            naga::Literal::U32(crate::shading::uniforms::OBJECT_OVERRIDE_BLENDED),
         ),
         Constant::new(
             "cull",

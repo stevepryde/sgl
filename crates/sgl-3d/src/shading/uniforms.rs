@@ -37,6 +37,12 @@ pub(crate) const OBJECT_VISIBLE: u32 = 2;
 pub(crate) const OBJECT_CAPTURE_VISIBLE: u32 = 4;
 /// `Object::flags`: it deforms.
 pub(crate) const OBJECT_DEFORMING: u32 = 8;
+/// `Object::flags`: it has a material override
+/// (`Scene::set_instance_material_override`), whose fields its record holds.
+pub(crate) const OBJECT_HAS_OVERRIDE: u32 = 16;
+/// `Object::flags`: its material override fades it
+/// (`MaterialOverride::fades`), so its opaque meshes draw blended.
+pub(crate) const OBJECT_OVERRIDE_BLENDED: u32 = 32;
 
 /// One rendered view (`View` in uniforms.wgsl).
 #[repr(C)]
@@ -190,6 +196,14 @@ pub(crate) struct ObjectUniform {
     pub deformed_positions: u32,
     pub previous_positions: u32,
     pub deformed_normals: u32,
+    /// Its material override, read only where `OBJECT_HAS_OVERRIDE` is set
+    /// (object_override.wgsl): the factor of its meshes' base colour and
+    /// alpha, and the light added to what they emit. A record without the
+    /// bit, a zeroed one included, is a plain instance's.
+    pub override_tint: [f32; 4],
+    pub override_emission: [f32; 3],
+    /// WGSL rounds `Object` up to its 16-byte alignment.
+    pub padding_override: u32,
 }
 
 /// The camera's view and frame data as last uploaded.

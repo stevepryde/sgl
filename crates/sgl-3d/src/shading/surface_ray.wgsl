@@ -124,11 +124,14 @@ fn ray_coat_normal(hit:SceneHit,material:SceneMaterial)->vec3<f32> {
  }
  return hit.normal;
 }
+// A hit's base colour and emission, with its instance's material override
+// (object_override.wgsl) as raster_material applies it: the base colour and
+// alpha times its tint, the emission plus its own.
 fn ray_base_color(hit:SceneHit,material:SceneMaterial)->vec4<f32> {
- return scene_base_color(material,hit.uv,hit.uv1,hit.color);
+ return scene_base_color(material,hit.uv,hit.uv1,hit.color)*object_override_tint(hit.instance_id);
 }
 fn ray_emission(hit:SceneHit,material:SceneMaterial)->vec3<f32> {
- var emission=material.values.emission*scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_EMISSION],MATERIAL_SLOT_EMISSION,ray_map_uv(hit,material,MATERIAL_SLOT_EMISSION),true).rgb;
+ var emission=material.values.emission*scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_EMISSION],MATERIAL_SLOT_EMISSION,ray_map_uv(hit,material,MATERIAL_SLOT_EMISSION),true).rgb+object_override_emission(hit.instance_id);
  // A hit's flags are its object record's, so a hit is moving exactly where
  // raster's object.flags say so.
  if !instance_emission_enabled && (hit.instance_flags&OBJECT_STATIC)==0u {

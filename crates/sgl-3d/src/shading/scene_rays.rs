@@ -2,7 +2,8 @@
 //! the portable walk or the hardware path's query of the device's form, and
 //! the root a tracing pipeline composes.
 use super::{
-    BC7, BIND_SCENE, DEFORMATION, FINITE, MATERIAL, Module, PACKED_VERTEX, SCENE_SOURCE, SRGB,
+    BC7, BIND_SCENE, DEFORMATION, FINITE, MATERIAL, Module, OBJECT_OVERRIDE, PACKED_VERTEX,
+    SCENE_SOURCE, SRGB,
 };
 
 /// The scene's geometry and materials for ray queries, at group 1, and the
@@ -23,11 +24,12 @@ pub(crate) static SCENE_RAYS: Module = Module {
     ],
 };
 /// The one acceptance predicate of every scene ray, the ray's validity test
-/// and the side policies (`SCENE_SIDES_*`), which every trace composes.
+/// and the side policies (`SCENE_SIDES_*`), which every trace composes, with
+/// the instance material overrides it and a hit's shading read.
 pub(crate) static SCENE_RAYS_PREDICATE: Module = Module {
     name: "scene_rays_predicate",
     source: sgl_post_fx::embed_wgsl!("scene_rays_predicate.wgsl"),
-    deps: &[&SCENE_RAYS, &FINITE],
+    deps: &[&SCENE_RAYS, &FINITE, &OBJECT_OVERRIDE],
 };
 /// The portable walk: the BVH traversal over the source header's roots,
 /// which the portable function set and the hardware module both compose.

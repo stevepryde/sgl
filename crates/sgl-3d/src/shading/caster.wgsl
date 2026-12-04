@@ -147,6 +147,10 @@ fn masked_caster_vertex(position:vec3<f32>,drawn:DrawInstance,vertex_index:u32)-
   out.uv=scene_vertex_uv1(drawn.mesh,vertex_index);
  }
  out.color=v.color;
+ // Its instance's material override's alpha, which the cut-out takes as
+ // the camera's does (raster_material): constant over the instance, so the
+ // fragment's interpolated colour carries it exactly.
+ out.color.a*=object_override_tint(drawn.object).a;
  out.unclipped_depth=out.position.z;
  return out;
 }

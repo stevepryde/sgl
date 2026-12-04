@@ -278,8 +278,9 @@ fn blended_traced_reflection(i:Fragment)->TracedReflection {
 // three.js r185 mixes its total diffuse toward its backdrop
 // (src/nodes/lighting/LightsNode.js 399-405, commit 2431a09f, MIT,
 // stages/post/smaa/LICENSE-three.txt), under the coat as that diffuse light
-// is. Its coverage is its alpha where it is blended, else whole, a masked
-// one's cut-out texels discarded. Where the transparent stage's copy holds
+// is. Its coverage is its alpha where it is blended (material_blends: a
+// blended material, or an opaque one on an instance its material override
+// fades), else whole, a masked one's cut-out texels discarded. Where the transparent stage's copy holds
 // the frame, the transmitted light joins after the surface's fog, the copy
 // already fogged to its depth as the blend's destination is, and the
 // fragment covers its pixel by its coverage; where none does (the Basic
@@ -301,7 +302,7 @@ fn blended_color(i:Fragment,raster_front:bool)->BlendedColor {
  let context=ShadeContext(i.clip.xy,SHADOW_RECEIVER_CAMERA,true,true,cluster_range(i.world,i.clip.xy),blended_traced_reflection(i),raster_position_dx(i),raster_position_dy(i),screen_indirect_none());
  let m=raster_material(i,front);
  var s=raster_surface(i,front,m,context.clusters);
- let coverage=select(1.,s.base.a,(material.flags&MATERIAL_ALPHA_BLEND)!=0u);
+ let coverage=select(1.,s.base.a,material_blends(material.flags,object_override_blends(fragment_object(i))));
  // The light transmitted through it, times its share of the diffuse light
  // under the sheen and coat, and the share of its pixel it shades itself:
  // compiled in only while the scene holds a transmissive material

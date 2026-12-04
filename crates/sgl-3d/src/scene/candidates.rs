@@ -1,15 +1,15 @@
 //! The scene's draw candidates (the architecture's "GPU draw lists and
 //! occlusion culling"): beside its object record, each instance has a
 //! candidate per mesh a GPU-built view may draw (every mesh with triangles
-//! whose material is not blended), holding the mesh's bounds in its model's
+//! that it does not draw blended: `Instance::draws_blended`), holding the mesh's bounds in its model's
 //! space (a deforming instance's deformed ones, written with its
 //! deformation), its object record's index, its mesh's record word, its set
 //! (`sets`) and, for a mesh with registered alternatives, its level chain
 //! (`chains`). An instance's candidates are consecutive slots, placed by
 //! `scene::ranges`; a free slot names no set, and the cull skips it. The
 //! scene keeps them up as its edits change what they describe, and also
-//! indexes the instances whose models hold a blended mesh, which the CPU
-//! builder's blended walk is over. Edits change the CPU records; the frame's
+//! indexes the instances that draw a mesh blended, which the CPU builder's
+//! blended walk is over. Edits change the CPU records; the frame's
 //! prepare uploads what changed (`mirror`).
 mod chains;
 mod mirror;
@@ -45,7 +45,8 @@ struct Slot {
 
 /// A model's mesh as its instances' candidates take it
 /// (`Scene::candidate_meshes`): its material and how its set's record takes
-/// it, whether it is blended (and has no candidate), the most sections among
+/// it, whether its material is blended (and so it has no candidate on any
+/// instance; a faded instance's opaque meshes have none either, `Taken`), the most sections among
 /// its levels (none: no candidate), its bounds in the model's space, its
 /// record word, its level chain, and its positions' slab and first vertex
 /// there (`GeometryRange::EMPTY`'s slab and `NO_POSITIONS` for a deforming
@@ -66,18 +67,46 @@ pub(crate) struct CandidateMesh {
 /// record takes its material, and the sections it draws at most.
 pub(crate) type CandidateKey = (SetKey, SetLook, u32);
 
-/// The candidates of an instance whose pose is `mirrored` and that deforms
-/// or not, of `meshes`: each that is not blended and has sections, with its
-/// mesh's index.
+/// How an instance takes its model's meshes as candidates: whether its pose
+/// mirrors, whether it deforms, and whether its material override fades it
+/// (`Instance::fades`), which draws its opaque meshes blended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Taken {
+    pub mirrored: bool,
+    pub deforms: bool,
+    pub faded: bool,
+}
+
+impl Taken {
+    /// How `instance` takes its meshes now.
+    pub fn of(instance: &super::instances::Instance) -> Self {
+        Self {
+            mirrored: instance.state.pose.determinant() < 0.,
+            deforms: instance.deformation.is_some(),
+            faded: instance.fades(),
+        }
+    }
+
+    /// Whether an instance that takes its meshes so draws `mesh` blended,
+    /// with no candidate (`Instance::draws_blended`).
+    fn blends(self, mesh: &CandidateMesh) -> bool {
+        mesh.blended || (self.faded && mesh.look.opaque)
+    }
+}
+
+/// The candidates of an instance that takes `meshes` as `taken`: each that
+/// it does not draw blended and that has sections, with its mesh's index.
 fn keyed(
     meshes: &[CandidateMesh],
-    mirrored: bool,
-    deforms: bool,
+    taken: Taken,
 ) -> impl Iterator<Item = (usize, CandidateKey)> + '_ {
+    let Taken {
+        mirrored, deforms, ..
+    } = taken;
     meshes
         .iter()
         .enumerate()
-        .filter(|(_, mesh)| !mesh.blended && mesh.need > 0)
+        .filter(move |(_, mesh)| !taken.blends(mesh) && mesh.need > 0)
         .map(move |(index, mesh)| {
             let key = SetKey {
                 material: mesh.material,
@@ -117,7 +146,7 @@ pub(crate) struct Candidates {
     placed: Ranges,
     /// Each instance's slots, by its index.
     by_instance: Vec<Range<u32>>,
-    /// The instances whose models hold a blended mesh, by index.
+    /// The instances that draw a mesh blended, by index.
     blended: BTreeSet<u32>,
     pub(crate) sets: Sets,
     chains: Chains,
@@ -202,18 +231,17 @@ impl Candidates {
         true
     }
 
-    /// The candidate keys of an instance of `meshes` at a pose that is
-    /// `mirrored`, deforming or not, for `fit`.
-    pub fn keys(meshes: &[CandidateMesh], mirrored: bool, deforms: bool) -> Vec<CandidateKey> {
-        keyed(meshes, mirrored, deforms)
-            .map(|(_, key)| key)
-            .collect()
+    /// The candidate keys of an instance that takes `meshes` as `taken`,
+    /// for `fit`.
+    pub fn keys(meshes: &[CandidateMesh], taken: Taken) -> Vec<CandidateKey> {
+        keyed(meshes, taken).map(|(_, key)| key).collect()
     }
 
     /// Places the candidates of the instance at `index`, of `model`'s
     /// `meshes`, at a pose that is `mirrored`, with each mesh's bounds
-    /// `deformed` where it deforms, replacing those it held. Fails with
-    /// nothing changed when they would pass what the device binds: the
+    /// `deformed` where it deforms, its opaque meshes left out where its
+    /// material override fades it (`faded`), replacing those it held. Fails
+    /// with nothing changed when they would pass what the device binds: the
     /// sets and slots are restored from copies taken before.
     pub fn place(
         &mut self,
@@ -221,11 +249,16 @@ impl Candidates {
         (model, meshes): (ModelId, &[CandidateMesh]),
         mirrored: bool,
         deformed: Option<&[[Vec3; 2]]>,
+        faded: bool,
     ) -> Result<(), SceneError> {
         #[cfg(not(feature = "diagnostics"))]
         let _ = model;
-        let placing: Vec<(usize, CandidateKey)> =
-            keyed(meshes, mirrored, deformed.is_some()).collect();
+        let taken = Taken {
+            mirrored,
+            deforms: deformed.is_some(),
+            faded,
+        };
+        let placing: Vec<(usize, CandidateKey)> = keyed(meshes, taken).collect();
         let keys: Vec<CandidateKey> = placing.iter().map(|&(_, key)| key).collect();
         let (held, slots) = self.held(index);
         let restore = (self.sets.clone(), self.placed.clone());
@@ -280,7 +313,7 @@ impl Candidates {
             self.by_instance.resize(index + 1, 0..0);
         }
         self.by_instance[index] = range;
-        if meshes.iter().any(|mesh| mesh.blended) {
+        if meshes.iter().any(|mesh| taken.blends(mesh)) {
             self.blended.insert(index as u32);
         } else {
             self.blended.remove(&(index as u32));
@@ -383,7 +416,7 @@ impl Candidates {
         self.chains.upload(device, queue);
     }
 
-    /// The instances whose models hold a blended mesh, in index order.
+    /// The instances that draw a mesh blended, in index order.
     pub fn blended(&self) -> impl Iterator<Item = usize> + '_ {
         self.blended.iter().map(|&index| index as usize)
     }
@@ -446,28 +479,14 @@ impl super::Scene {
     /// `model`'s meshes (`id`'s, or its replacement's) as its instances'
     /// candidates take them.
     pub(crate) fn candidate_meshes(&self, id: ModelId, model: &Model) -> Vec<CandidateMesh> {
-        self.candidate_meshes_with(id, model, None)
-    }
-
-    /// `model`'s meshes (`id`'s, or its replacement's) with optional per-mesh
-    /// material overrides.
-    pub(crate) fn candidate_meshes_with(
-        &self,
-        id: ModelId,
-        model: &Model,
-        overrides: Option<&[MaterialId]>,
-    ) -> Vec<CandidateMesh> {
         model
             .meshes
             .iter()
             .enumerate()
             .map(|(index, mesh)| {
-                let material_id = overrides
-                    .and_then(|mats| mats.get(index).copied())
-                    .unwrap_or(mesh.material);
-                let material = self.drawn_material(material_id);
+                let material = self.drawn_material(mesh.material);
                 CandidateMesh {
-                    material: material_id,
+                    material: mesh.material,
                     look: look(material),
                     blended: material.values.blended(),
                     need: mesh_need(mesh.ranges.section_count(), &mesh.lods, &self.models),
@@ -518,32 +537,12 @@ impl super::Scene {
         let instances = plan
             .iter()
             .zip(&groups)
-            .flat_map(|(&(model, meshes, deforms), ids)| {
+            .flat_map(|(&(_, meshes, deforms), ids)| {
                 ids.iter().map(move |&id| {
                     let instance = self.instances.get(id).expect("a grouped instance lives");
-                    let mirrored = instance.state.pose.determinant() < 0.;
-                    let deforms = deforms.unwrap_or(instance.deformation.is_some());
-                    if let Some(mats) = instance.material_override_meshes()
-                        && mats.len() == meshes.len()
-                    {
-                        let overridden: Vec<CandidateMesh> = meshes
-                            .iter()
-                            .zip(mats)
-                            .map(|(&shape, &mat_id)| {
-                                let mat = self.drawn_material(mat_id);
-                                CandidateMesh {
-                                    material: mat_id,
-                                    look: look(mat),
-                                    blended: mat.values.blended(),
-                                    ..shape
-                                }
-                            })
-                            .collect();
-                        let _ = model;
-                        (id.index(), Candidates::keys(&overridden, mirrored, deforms))
-                    } else {
-                        (id.index(), Candidates::keys(meshes, mirrored, deforms))
-                    }
+                    let mut taken = Taken::of(instance);
+                    taken.deforms = deforms.unwrap_or(taken.deforms);
+                    (id.index(), Candidates::keys(meshes, taken))
                 })
             });
         self.candidates.fit(instances)
@@ -557,29 +556,22 @@ impl super::Scene {
     pub(crate) fn place_candidates_of(&mut self, models: &[ModelId]) {
         let groups = self.instances_of(models);
         for (&model, ids) in models.iter().zip(groups) {
-            let base_meshes = self.candidate_meshes(model, self.drawn_model(model));
+            let meshes = self.candidate_meshes(model, self.drawn_model(model));
             for id in ids {
-                let (mirrored, deformed, overrides) = {
-                    let instance = self.instances.get(id).expect("a grouped instance lives");
-                    (
-                        instance.state.pose.determinant() < 0.,
-                        instance
-                            .deformation
-                            .as_ref()
-                            .map(|deformation| deformation.mesh_bounds.clone()),
-                        instance
-                            .material_override_meshes()
-                            .map(<[MaterialId]>::to_vec),
-                    )
-                };
-                let meshes = match overrides.as_deref() {
-                    Some(mats) if mats.len() == base_meshes.len() => {
-                        self.candidate_meshes_with(model, self.drawn_model(model), Some(mats))
-                    }
-                    _ => base_meshes.clone(),
-                };
+                let instance = self.instances.get(id).expect("a grouped instance lives");
+                let taken = Taken::of(instance);
+                let deformed = instance
+                    .deformation
+                    .as_ref()
+                    .map(|deformation| deformation.mesh_bounds.as_slice());
                 self.candidates
-                    .place(id.index(), (model, &meshes), mirrored, deformed.as_deref())
+                    .place(
+                        id.index(),
+                        (model, &meshes),
+                        taken.mirrored,
+                        deformed,
+                        taken.faded,
+                    )
                     .expect("an edit's dry run found its candidates fit");
             }
         }

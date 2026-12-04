@@ -84,6 +84,9 @@ pub(super) struct MovingCaster {
     /// (`Scene::set_instance_shader_data`), where its materials' shaders may
     /// change what it casts (`Scene::caster_shading`).
     pub shaded: Option<(Shading, [f32; 4])>,
+    /// What its casters take of its material override
+    /// (`Instance::cast_override`).
+    pub material_override: (bool, Option<crate::MaterialOverride>),
 }
 
 /// What a slot holds.

@@ -213,12 +213,12 @@ impl DrawList {
         let mut frustum = None;
         let mirrored = pose.determinant() < 0.;
         for (mesh_index, mesh) in model.meshes.iter().enumerate() {
-            let material_id = instance.mesh_material(mesh_index, mesh.material);
+            let material_id = mesh.material;
             let material = scene.drawn_material(material_id);
-            if !population.draws(material, mask) {
+            if !population.draws(material, instance, mask) {
                 continue;
             }
-            let variant = population.variant(material, mirrored, instance.deformation.is_some());
+            let variant = population.variant(material, instance, mirrored);
             // A deforming instance draws its model's own meshes, deformed.
             let lod = lod.filter(|_| instance.deformation.is_none());
             let (drawn_model, drawn_index) =
@@ -296,9 +296,9 @@ impl DrawList {
                 .as_ref()
                 .expect("a reached group's mesh has clusters");
             let bounds = &instance.casters[mesh_index];
-            let material_id = instance.mesh_material(mesh_index, mesh.material);
+            let material_id = mesh.material;
             let material = scene.drawn_material(material_id);
-            let enabled = population.draws(material, mask);
+            let enabled = population.draws(material, instance, mask);
             // Each posed box grown by what the material's shader may move it.
             let grow = |bounds: [Vec3; 2]| posed_grown(bounds, pose, material.displacement_bound());
             let start = self.ranges.len();
@@ -329,7 +329,7 @@ impl DrawList {
             }
             self.batcher.push(InstanceDraw {
                 key: BatchKey {
-                    variant: population.variant(material, mirrored, instance.deformation.is_some()),
+                    variant: population.variant(material, instance, mirrored),
                     material: material_id,
                     geometry: Geometry::Clusters {
                         model: instance.state.model,
@@ -363,9 +363,9 @@ impl DrawList {
         }
         let mirrored = pose.determinant() < 0.;
         for (mesh_index, mesh) in model.meshes.iter().enumerate() {
-            let material_id = instance.mesh_material(mesh_index, mesh.material);
+            let material_id = mesh.material;
             let material = scene.drawn_material(material_id);
-            if !population.draws(material, mask) {
+            if !population.draws(material, instance, mask) {
                 continue;
             }
             if mesh.count == 0 {
@@ -375,7 +375,7 @@ impl DrawList {
             self.ranges.push(0..mesh.count);
             self.batcher.push(InstanceDraw {
                 key: BatchKey {
-                    variant: population.variant(material, mirrored, instance.deformation.is_some()),
+                    variant: population.variant(material, instance, mirrored),
                     material: material_id,
                     geometry: Geometry::of(index, instance, instance.state.model, mesh_index),
                     mobility: instance.mobility,

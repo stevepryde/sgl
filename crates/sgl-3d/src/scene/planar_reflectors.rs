@@ -62,12 +62,15 @@ pub(crate) type Mirror = super::named_surfaces::Named<PlanarReflectorId>;
 impl Scene {
     /// The surfaces that show a planar reflector, which a frame tests
     /// against its views (`renderer::reflected`): none without a material
-    /// that names one.
+    /// that names one. A mesh of an instance its material override fades is
+    /// none: drawn blended, it is no surface of the opaque depth, where a
+    /// reflector's picture is composed, as a blended material names no
+    /// reflector (`SceneError::BlendedPlanarReflector`).
     pub(crate) fn mirrors(&self) -> Vec<Mirror> {
         if !self.planar_reflectors.named() {
             return Vec::new();
         }
-        self.named_surfaces(|material| material.planar_reflector)
+        self.named_surfaces(|material, blended| material.planar_reflector.filter(|_| !blended))
     }
 
     /// Adds a planar reflector: a plane whose materials' surfaces

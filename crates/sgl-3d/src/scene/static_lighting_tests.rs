@@ -1327,6 +1327,68 @@ fn a_lightmapped_surface_adds_its_chart_to_the_frames_ambient() {
     }
 }
 
+// Plausible defects (sgl#945): an instance with a material override drawn
+// with a material of its own that `set_lightmap` never reaches, so it loses
+// its baked light when a bake is installed or replaced, or keeps a replaced
+// bake's; the override's tint applied to one of the two lights alone. The
+// oracle, by hand, as for a chart above: the Lambertian square of albedo 0.5
+// under an override of tint t reflects 0.5 t (L + chart), the uniform
+// environment's L = 0.5 and the chart's irradiance / PI, whichever of the
+// bake and the override came first: 0.375 t under a chart of 0.25 and 0.5 t
+// under one of 0.5. A dropped chart is 0.125 t off or more.
+#[test]
+fn a_lightmap_lights_an_instance_with_a_material_override() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let mut scene = Scene::new(&device, &queue);
+    let (model, input) = lambertian_square(gpu, &mut scene);
+    let (world, instance) = test_support::add_static(&device, &queue, &mut scene, model);
+    let mut renderer = TestRenderer::for_test(&device, &queue, [64, 64], &Settings::default());
+    let tint = [0.5, 1., 0.25];
+    let tinted = Some(MaterialOverride {
+        tint,
+        ..MaterialOverride::default()
+    });
+    // The override in place when each bake is installed, then cleared and
+    // set again over the second bake.
+    for (step, (chart, over)) in [
+        (Some(0.25), tinted),
+        (Some(0.5), tinted),
+        (None, None),
+        (None, tinted),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        scene
+            .set_instance_material_override(&queue, instance, over)
+            .unwrap();
+        if let Some(chart) = chart {
+            let map = Lightmap {
+                directionality: vec![],
+                size: [2, 2],
+                uv_scale_offset: [1., 1., 0., 0.],
+                irradiance: vec![[chart; 3]; 4],
+            };
+            scene
+                .set_lightmap(&device, &queue, &map, &world.materials)
+                .unwrap();
+        }
+        let light = 0.5 + if step == 0 { 0.25 } else { 0.5 };
+        let tint = over.map_or([1.; 3], |over| over.tint);
+        let color = square_color(gpu, &mut renderer, &mut scene, &input);
+        for channel in 0..3 {
+            let expected = 0.5 * tint[channel] * light;
+            assert!(
+                (color[channel] - expected).abs() < 0.0005,
+                "step {step}, channel {channel}: {color:?}, expected {expected}"
+            );
+        }
+    }
+}
+
 // D-56: a moving instance's ambient cube adds to the frame's ambient, which
 // an unset cube, black, leaves whole. Plausible defects: the cube replaces
 // the frame's ambient, or one of its terms, or a moving instance without a

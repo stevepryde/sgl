@@ -65,20 +65,26 @@ impl Default for NormalLayer {
     }
 }
 
-/// Per-instance material multipliers and additive emission applied on top of
-/// an instance's model's base materials
-/// ([`Scene::set_instance_material_override`](crate::Scene::set_instance_material_override)).
+/// What one instance changes of the materials its model draws with
+/// ([`Scene::set_instance_material_override`](crate::Scene::set_instance_material_override)):
+/// a tint, an alpha and added emission, kept in the instance's own record,
+/// so the materials, the model and its other instances stay as they are and
+/// overridden instances still share their draws. The camera, shadow casters
+/// and rays all take it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MaterialOverride {
-    /// Linear RGB multiplier applied to each base material's `base[0..3]`.
-    /// Each channel must be finite and nonnegative.
+    /// Linear RGB multiplier of the base colour of every mesh the instance
+    /// draws. Each channel must be finite and nonnegative.
     pub tint: [f32; 3],
-    /// Alpha multiplier applied to each base material's `base[3]` (clamped to
-    /// `0..=1`). Whenever effective alpha falls below `0.999`, an opaque base
-    /// material switches to blended transparency.
+    /// Multiplier of their alpha, clamped to `0..=1`. Below `0.999` it fades
+    /// the instance: its opaque materials are drawn blended by their alpha,
+    /// cast no shadow and stop no ray, as blended materials do. A masked
+    /// material stays masked and cuts out by the product; a blended one
+    /// blends by it. Must be finite.
     pub alpha: f32,
-    /// Linear RGB added to each base material's `emission`. Each channel must
-    /// be finite and nonnegative.
+    /// Linear RGB added to the light each of its meshes emits, after the
+    /// material's emission and emission map. Each channel must be finite and
+    /// nonnegative.
     pub emissive: [f32; 3],
 }
 
@@ -93,6 +99,9 @@ impl Default for MaterialOverride {
 }
 
 impl MaterialOverride {
+    /// The alpha below which an override fades its instance.
+    const FADES_BELOW: f32 = 0.999;
+
     /// Whether this override leaves every base material unchanged.
     #[must_use]
     pub fn is_identity(&self) -> bool {
@@ -106,26 +115,15 @@ impl MaterialOverride {
             && self.alpha.is_finite()
     }
 
-    /// Computes the overridden [`SurfaceMaterial`] from `base`.
-    pub(crate) fn apply(&self, base: &SurfaceMaterial) -> SurfaceMaterial {
-        let mut values = *base;
-        for (dst, &factor) in values.base[..3].iter_mut().zip(&self.tint) {
-            *dst *= factor;
-        }
-        let alpha = (values.base[3] * self.alpha.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-        values.base[3] = alpha;
-        for (dst, &add) in values.emission.iter_mut().zip(&self.emissive) {
-            *dst += add;
-        }
-        if alpha < 0.999 && matches!(values.alpha, AlphaMode::Opaque) {
-            values.alpha = AlphaMode::Blend {
-                receives_screen_space_reflections: false,
-                keeps_specular: false,
-            };
-            // Planar reflectors cannot be bound on blended materials.
-            values.planar_reflector = None;
-        }
-        values
+    /// Its alpha as applied: within `0..=1`.
+    pub(crate) fn applied_alpha(&self) -> f32 {
+        self.alpha.clamp(0.0, 1.0)
+    }
+
+    /// Whether it fades its instance, whose opaque materials are then drawn
+    /// blended (`Instance::draws_blended`).
+    pub(crate) fn fades(&self) -> bool {
+        self.applied_alpha() < Self::FADES_BELOW
     }
 }
 

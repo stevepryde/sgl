@@ -692,6 +692,68 @@ fn point_light_shadows_follow_current_opaque_blockers() {
     );
 }
 
+// Plausible defects (sgl#945; S-30, S-32): an instance its material
+// override fades still drawn into a local light's shadow; its fade, which
+// moves nothing, leaving the shadow it cast in the frame face's cache (a
+// moving instance) or in the static layer (a static one), or its end leaving
+// the hole; a tint, which casts as before, taken for a fade. The oracle is
+// geometric and the override's contract: each blocker lies between the
+// light and its receiver, and casts unless its override's alpha is under
+// 0.999, when it is drawn blended, which casts no shadow.
+#[test]
+fn an_instance_its_override_fades_casts_no_shadow_from_its_next_frame() {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    let (mut scene, blocker) = scene(&harness, Vec::new());
+    let (device, queue) = (harness.device.clone(), harness.queue.clone());
+    let input = input();
+    let light = scene
+        .add_light(&device, &queue, point(Vec3::ZERO, 9.))
+        .unwrap();
+    let mut place = |x, mobility| {
+        let state = at(blocker.model, Vec3::new(x, 0., 2.));
+        scene
+            .add_instance(&device, &queue, state, mobility)
+            .unwrap()
+    };
+    let moving = place(1., Mobility::Moving);
+    let fixed = place(-1., Mobility::Static);
+    let over = |alpha| {
+        Some(crate::MaterialOverride {
+            tint: [1., 0.3, 0.3],
+            alpha,
+            emissive: [0.; 3],
+        })
+    };
+    // Each step's overrides of the moving and the static blocker, and the
+    // light's visibility behind each.
+    let steps = [
+        ("plain", None, None, [0., 0.]),
+        ("the moving one faded", over(0.5), None, [1., 0.]),
+        ("both faded", over(0.5), over(0.2), [1., 1.]),
+        ("the moving one tinted", over(1.), over(0.2), [0., 1.]),
+        ("both tinted", over(1.), over(1.), [0., 0.]),
+        ("the static one faded", None, over(0.99), [0., 1.]),
+    ];
+    for (label, moving_override, fixed_override, visible) in steps {
+        for (instance, over) in [(moving, moving_override), (fixed, fixed_override)] {
+            scene
+                .set_instance_material_override(&queue, instance, over)
+                .unwrap();
+        }
+        harness.frame(&mut scene, &input);
+        harness.expect(
+            light,
+            &[
+                (Vec3::new(2., 0., 4.), visible[0]),
+                (Vec3::new(-2., 0., 4.), visible[1]),
+            ],
+            label,
+        );
+    }
+}
+
 /// A light at the origin reaching 9 m with a static blocker at +X, and a
 /// moving blocker far outside its range.
 fn cached_scene(harness: &mut Harness) -> (Scene, LightId, InstanceId, crate::ModelId) {

@@ -713,6 +713,116 @@ fn a_shader_surface_marks_composition_only_in_frames_its_shading_changes() {
     assert_masks(&frame(&mut renderer, &mut scene), &states(0., 0.));
 }
 
+// Plausible defects (sgl#945; M-16): an instance with a material override
+// drawn with a material of its own, whose parameter block
+// `set_shader_parameters` never writes, so it keeps drawing the parameters
+// it was overridden under, and which `Scene::shading_changes` never names,
+// so an edit of its material's parameters or of its own shader data leaves
+// its pixels unmarked.
+//
+// The oracle is each rule: the shader cuts out the texels left of its
+// parameter `cut`, so after an edit of the masked material's parameters to
+// 0.5 the overridden masked square's left half shows the floor's depth,
+// near / 6, and its right half its own, near / 3; and M-16 marks
+// composition 1 over a material's surfaces in the frame after an edit of
+// what its shader reads, and nothing the frame after that. The marks of an
+// override's own edits are
+// `an_override_edit_marks_its_instance_and_a_fade_what_it_leaves_and_joins`'s
+// (`footprints_tests.rs`).
+//
+// Geometry as in `a_shader_surface_marks_composition_only_in_frames_its_shading_changes`.
+#[test]
+fn an_overridden_instance_follows_its_materials_shader_edits_and_is_marked_by_them() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let Some((mut renderer, settings)) =
+        temporal_renderer(&device, &queue, settings::Antialiasing::Taa)
+    else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    test_support::add_static(&device, &queue, &mut scene, square(-6., 8.));
+    let gpu = (&device, &queue);
+    let shader = add_shader(&mut scene, CUTTING_SHADER);
+    let (opaque, instance) = shaded(
+        gpu,
+        &mut scene,
+        (square(-3., 0.4), Vec3::new(-1.2, 0.6, 0.)),
+        shader,
+        [0.; 4],
+    );
+    let mut cut = square(-3., 0.4);
+    cut.materials[0].alpha = AlphaMode::Mask { cutoff: 0.5 };
+    let (masked, cut_instance) = shaded(
+        gpu,
+        &mut scene,
+        (cut, Vec3::new(0., -0.6, 0.)),
+        shader,
+        [0.; 4],
+    );
+    let tinted = |tint| {
+        Some(crate::MaterialOverride {
+            tint,
+            ..crate::MaterialOverride::default()
+        })
+    };
+    let over = |scene: &mut Scene, instance, over| {
+        scene
+            .set_instance_material_override(&queue, instance, over)
+            .unwrap();
+    };
+    over(&mut scene, instance, tinted([0.5, 1., 0.25]));
+    over(&mut scene, cut_instance, tinted([0.5, 1., 0.25]));
+    let mut time = 0.;
+    let mut frame = |renderer: &mut TestRenderer, scene: &mut Scene| {
+        time += 1.;
+        masks(&device, &queue, (renderer, &settings), scene, time)
+    };
+    // The opaque depth at the masked square's halves, as view distances.
+    let distances = |renderer: &TestRenderer| {
+        let depths = test_support::read(&device, &queue, renderer.targets().depth.texture(), 4);
+        [(27, 44), (37, 44)].map(|(column, row): (u32, u32)| {
+            let at = ((row * SIZE[0] + column) * 4) as usize;
+            0.1 / f32::from_le_bytes(depths[at..at + 4].try_into().unwrap())
+        })
+    };
+    let near = |distances: [f32; 2], expected: [f32; 2]| {
+        assert!(
+            (0..2).all(|half| (distances[half] - expected[half]).abs() < 0.01),
+            "the masked square's halves at {distances:?}, expected {expected:?}"
+        );
+    };
+    let states = |opaque: f32, masked: f32| {
+        [
+            ((8, 20), [0., opaque], "the overridden opaque square"),
+            ((20, 20), [0., 0.], "the floor"),
+            ((27, 44), [0., masked], "the masked square's left half"),
+            ((37, 44), [0., masked], "the masked square's right half"),
+        ]
+    };
+    // The frame that takes the overrides, then one after it.
+    frame(&mut renderer, &mut scene);
+    assert_masks(&frame(&mut renderer, &mut scene), &states(0., 0.));
+    near(distances(&renderer), [3., 3.]);
+    // Their materials' parameters edited: the overridden instances draw
+    // them, the masked square's left half cut out.
+    for (material, cut) in [(opaque, 0.25f32), (masked, 0.5)] {
+        scene
+            .set_shader_parameters(&queue, material, bytemuck::bytes_of(&[cut, 0., 0., 0.]))
+            .unwrap();
+    }
+    assert_masks(&frame(&mut renderer, &mut scene), &states(1., 1.));
+    near(distances(&renderer), [6., 3.]);
+    assert_masks(&frame(&mut renderer, &mut scene), &states(0., 0.));
+    // The overridden opaque square's shader data edited.
+    scene
+        .set_instance_shader_data(&queue, instance, [0.1, 0., 0., 0.])
+        .unwrap();
+    assert_masks(&frame(&mut renderer, &mut scene), &states(1., 0.));
+    assert_masks(&frame(&mut renderer, &mut scene), &states(0., 0.));
+}
+
 // Plausible defect (B-3, M-16): a material whose shader reads the frame's
 // time, and may change what it draws with it in any frame, goes unmarked in
 // the frames between edits. The oracle is M-16's rule, as in

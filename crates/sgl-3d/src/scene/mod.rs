@@ -752,6 +752,9 @@ mod content_tests;
 mod footprints_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod material_override_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod origin_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

@@ -340,6 +340,95 @@ fn a_changed_instance_marks_where_it_stood_and_stands_and_nothing_else() {
     }
 }
 
+// Plausible defects (sgl#945; M-23, M-11): an edit of an instance's
+// material override, which changes its shading where it stands still,
+// leaving its pixels unmarked, or marking its plain sibling of the same
+// model and material; a fade's start leaving the opaque surface it removes
+// in the history, or its end the surface it adds; a faded instance, drawn
+// blended, not marking its coverage, or left with a footprint as well. The
+// oracle is M-23 and M-11: the frame after an override edit marks
+// transparency and composition 255 where the instance stands, as that after
+// a fade's start does where it stood opaque and that after its end where it
+// stands opaque, and 0 at its sibling and far from both; while it is faded,
+// each frame marks its coverage there, its base alpha, 1, times the
+// override's (0.5: 127.5 of 255; 0.25: 63.75), and no footprint, so an edit
+// that keeps it faded marks its new coverage alone; a TAA frame after
+// none of these binds no masks (F-15).
+#[test]
+fn an_override_edit_marks_its_instance_and_a_fade_what_it_leaves_and_joins() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let Some(mut frames) = renderer(&device, &queue, settings::Antialiasing::Taa) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let model = scene
+        .add_asset(&device, &queue, card(Vec3::ZERO, 0.5))
+        .unwrap()
+        .model;
+    let [card, _sibling] = [LEFT, RIGHT].map(|at| {
+        let pose = Mat4::from_translation(at);
+        place(&device, &queue, &mut scene, model, pose, Mobility::Moving)
+    });
+    for _ in 0..2 {
+        frame(&device, &queue, &mut frames, &mut scene);
+    }
+    let alpha = |alpha| crate::MaterialOverride {
+        alpha,
+        ..crate::MaterialOverride::default()
+    };
+    let tinted = crate::MaterialOverride {
+        tint: [1., 0.2, 0.2],
+        ..crate::MaterialOverride::default()
+    };
+    // Each edit, what the frame after it marks at the card, and what the
+    // frame after that does (none: it binds no masks).
+    let edits = [
+        ("tinted", Some(tinted), 255, None),
+        ("faded", Some(alpha(0.5)), 255, Some(128)),
+        ("faded further", Some(alpha(0.25)), 64, Some(64)),
+        ("restored", None, 255, None),
+    ];
+    for (name, over, marked, later) in edits {
+        scene
+            .set_instance_material_override(&queue, card, over)
+            .unwrap();
+        assert!(!scene.rigid_objects_changed(), "{name}: nothing view-wide");
+        let marks = frame(&device, &queue, &mut frames, &mut scene)
+            .unwrap_or_else(|| panic!("{name}: the frame binds the masks"));
+        let close = |mark: u8, expected: u8| mark.abs_diff(expected) <= 1;
+        assert!(
+            close(at(&marks, LEFT), marked),
+            "{name}: {} at the card, expected {marked}",
+            at(&marks, LEFT)
+        );
+        assert_eq!(at(&marks, RIGHT), 0, "{name}: its sibling");
+        assert_eq!(at(&marks, FAR), 0, "{name}: far from it");
+        let after = frame(&device, &queue, &mut frames, &mut scene);
+        assert_eq!(scene.footprints.pending(), [0, 0], "{name}: retired");
+        match (after, later) {
+            (None, None) => {}
+            (Some(marks), Some(coverage)) => {
+                assert!(
+                    close(at(&marks, LEFT), coverage),
+                    "{name}, a frame later: {} at the card, expected {coverage}",
+                    at(&marks, LEFT)
+                );
+                assert_eq!(at(&marks, RIGHT), 0, "{name}, a frame later: its sibling");
+            }
+            (after, _) => panic!(
+                "{name}: a frame later the masks are {}",
+                if after.is_some() {
+                    "bound"
+                } else {
+                    "not bound"
+                }
+            ),
+        }
+    }
+}
+
 // Plausible defects: where an instance stood marked through what lies in
 // front of it, or where one stands left unmarked where the camera's cull
 // draws a coarser level whose surface lies behind the base level's; a

@@ -350,3 +350,14 @@ fn material_layered_normal(m:Material,first:vec4<f32>,second:vec4<f32>)->vec3<f3
 fn material_cut_out(m:Material,alpha:f32)->bool {
  return (m.flags&MATERIAL_ALPHA_MASK)!=0u && alpha<m.alpha_cutoff;
 }
+// Whether a mesh whose material's flags are `flags` is drawn blended, its
+// alpha its coverage, on an instance whose material override fades it or
+// not (`faded`, object_override_blends): a blended material's on every
+// instance, and an opaque one's on a faded instance. A masked material
+// stays masked there, its cut-out taking the override's alpha. Rays pass
+// through what this names. Which pass draws a mesh is
+// scene::instances::Instance::draws_blended's, which sends a transmissive
+// material's to the blended pass too, whatever its alpha mode.
+fn material_blends(flags:u32,faded:bool)->bool {
+ return (flags&MATERIAL_ALPHA_BLEND)!=0u || (faded && (flags&MATERIAL_ALPHA_MASK)==0u);
+}

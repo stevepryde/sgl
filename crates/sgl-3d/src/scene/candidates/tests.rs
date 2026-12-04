@@ -43,7 +43,7 @@ fn mesh(material: usize, need: u32) -> CandidateMesh {
 fn place(candidates: &mut Candidates, index: usize, meshes: &[CandidateMesh]) -> bool {
     let model = ModelId::issue(0, 1);
     candidates
-        .place(index, (model, meshes), false, None)
+        .place(index, (model, meshes), false, None, false)
         .is_ok()
 }
 
@@ -85,7 +85,7 @@ fn an_instance_placed_again_near_the_limit_fits() {
     let mut candidates = candidates();
     assert!(place(&mut candidates, 0, &[mesh(0, 600)]));
     assert!(place(&mut candidates, 0, &[mesh(0, 600)]));
-    assert!(candidates.fit([(0, Candidates::keys(&[mesh(0, 600)], false, false))]));
+    assert!(candidates.fit([(0, Candidates::keys(&[mesh(0, 600)], Taken::default()))]));
 }
 
 // Plausible defects: an edit's dry run that bounds what re-placing many
@@ -104,7 +104,7 @@ fn a_dry_run_fits_exactly_when_the_placements_do() {
     assert!(place(&mut midway, 0, &[mesh(0, 100)]));
     assert!(place(&mut midway, 1, &[mesh(1, 500)]));
     let plan = [
-        (2, Candidates::keys(&[mesh(0, 60)], false, false)),
+        (2, Candidates::keys(&[mesh(0, 60)], Taken::default())),
         (0, Vec::new()),
     ];
     assert!(!midway.fit(plan), "the plan passes the limit midway");
@@ -146,7 +146,7 @@ fn a_dry_run_fits_exactly_when_the_placements_do() {
         let dry = replay();
         let keys = plan
             .iter()
-            .map(|(index, meshes)| (*index, Candidates::keys(meshes, false, false)));
+            .map(|(index, meshes)| (*index, Candidates::keys(meshes, Taken::default())));
         let fits = dry.fit(keys);
         let mut placed = replay();
         let mut succeeded = true;

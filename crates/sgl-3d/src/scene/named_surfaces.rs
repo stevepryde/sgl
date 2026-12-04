@@ -27,14 +27,17 @@ impl Scene {
     /// The surfaces whose material `names` something: none without such a
     /// material. The cull draws a mesh, or the level of detail it chooses
     /// in its place, by its own bounds, so a surface's hold them all.
+    /// `names` is given a mesh's material and whether its instance draws it
+    /// blended (`Instance::draws_blended`), false where it is asked of a
+    /// material alone.
     pub(crate) fn named_surfaces<K: Copy>(
         &self,
-        names: impl Fn(&SurfaceMaterial) -> Option<K>,
+        names: impl Fn(&SurfaceMaterial, bool) -> Option<K>,
     ) -> Vec<Named<K>> {
         // The models drawn with a material that names something: few.
         let mut models = Vec::new();
         for (_, material) in self.materials.slots.iter() {
-            if names(&material.values).is_some() {
+            if names(&material.values, false).is_some() {
                 for &model in material.users.keys() {
                     if !models.contains(&model) {
                         models.push(model);
@@ -52,8 +55,9 @@ impl Scene {
             }
             let model = self.drawn_model(instance.state.model);
             for (index, mesh) in model.meshes.iter().enumerate() {
-                let material = self.drawn_material(instance.mesh_material(index, mesh.material));
-                let Some(name) = names(&material.values) else {
+                let material = self.drawn_material(mesh.material);
+                let blended = instance.draws_blended(&material.values);
+                let Some(name) = names(&material.values, blended) else {
                     continue;
                 };
                 let levels = mesh

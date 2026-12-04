@@ -2702,3 +2702,51 @@ Use the [current specs](README.md) for implementation and the
   for half floats' steps: Rgba16Float is already finer than Wicked's
   R11G11B10 irradiance, and no leak was measured, so it is a perceptual
   trade and not a defect.
+- **D-109** Decision, 2026-12-05 (#945): an instance's material override
+  (`Scene::set_instance_material_override`) is data in its object record,
+  applied in the shaders by every reader of a material's base colour, alpha
+  and emission, in place of the per-instance copies of its materials that
+  0.13.0 made for it.
+  The copies were materials the rest of the scene did not know. Rays read a
+  model's mesh records, so a faded instance still cast ray-traced shadows
+  and stopped reflection and global illumination rays, and a hit showed
+  neither tint nor emission. `set_lightmap` and `set_shader_parameters`
+  wrote the materials they were given and never the copies, and
+  `Scene::shading_changes` named a model's materials where the draws carried
+  the copies'. Each overridden instance was a draw set, a parameter block
+  and a bind group of its own, and each edit re-armed every local-light
+  shadow cache.
+  The record holds the tint with the applied alpha and the added emission,
+  32 bytes an instance, behind a flag without which no reader takes them;
+  one module reads them (`shading/object_override.wgsl`) for raster, the
+  casters and ray hits alike ([Scene records](sgl3d-architecture.md#shared-contracts)),
+  as Godot's per-instance shader uniforms and Unity's per-instance
+  properties keep an instance's values beside an instanced draw
+  (documentation; practice only).
+  A fade is the instance's: the override's alpha under 0.999 draws its
+  opaque meshes blended, where the copies took each material's base alpha
+  times it. One flag then decides the instance's draw population without
+  its materials and the ray predicate rejects its triangles before it
+  samples a texel, and an opaque material's own base alpha stays ignored,
+  as glTF's `OPAQUE` has it. The emission is added to the emitted light
+  after the material's map, where the copies added it to the factor the map
+  scales: a flash is then the same over the whole instance, in raster and
+  in a ray hit, whatever the map holds.
+  An edit marks antialiasing history at its own instance (M-23), not over
+  every surface of its materials as an edit of what a shader reads does
+  (M-16): a hit flash on one of many instances of a model costs that one's
+  pixels.
+  Rejected: keeping the copies and teaching the ray source, lightmaps,
+  parameter blocks and shading changes to follow them (four second paths,
+  AR-11, and still a draw an instance); a storage buffer of overrides
+  beside the records, as shader data has, which only shader programs read:
+  every program that reads a material would bind it, against Basic's
+  binding budget; an alpha mode per instance in the pipeline key, which
+  would split a set by instance.
+  Accepted limits: every instance's record is 32 bytes larger; a faded
+  instance stays in the ray acceleration structures, so a hardware query
+  that meets it is asked again past it, as past a blended mesh of a mixed
+  model; an edit on an instance drawn with a displacing shader that reads
+  no time re-arms antialiasing across the view (M-9).
+  Rationale: one owner of an instance's values, read where each material
+  value is read, so no path can see the instance without its override.

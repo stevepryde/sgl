@@ -104,6 +104,7 @@ pub(crate) static MATERIAL_SURFACE_RASTER: Module = Module {
         &ANISOTROPY,
         &MATERIAL_RASTER,
         &MATERIAL_SHADER,
+        &OBJECT_OVERRIDE,
     ],
 };
 /// A rasterized fragment's `Surface`. Reads `view`, `object` and the

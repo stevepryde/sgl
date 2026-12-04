@@ -313,11 +313,18 @@ them through unrefracted. A probe captured on an
   image is too large) and 8 GiB natively.
   [Decals](../README.md#decals).
 - **Material edits** at runtime: `Scene::set_material` (`SurfaceMaterial`,
-  whose default is glTF's default material), and per-instance overrides via
-  `Scene::set_instance_material_override` / `instance_material_override`
-  (`MaterialOverride`: linear `tint`, `alpha` multiplier switching opaque base
-  materials to blended below `0.999`, and additive `emissive`, without
-  duplicating geometry or mutating other instances of the same model).
+  whose default is glTF's default material).
+- **Instance material overrides**: `Scene::set_instance_material_override`
+  (`MaterialOverride`; `None` clears it, `instance_material_override` reads
+  it) changes one instance of a model, for hit flashes, team colours and
+  fades: a linear `tint` on base colour, an `alpha` on base alpha and
+  `emissive` added to the emitted light. The camera, shadows, probe
+  captures, reflections and global illumination all show it, and overridden
+  instances still share one draw. An `alpha` under `0.999` fades the
+  instance: its opaque meshes are drawn blended, cast no shadow and stop no
+  ray; a masked mesh stays masked, cut out where its alpha times `alpha` is
+  under its cutoff. Set it only when it changes: each change costs
+  antialiasing history at that instance's pixels for a few frames.
 - **Visibility groups**: `FrameInput::visibility_mask` switches material
   groups on and off per frame, including in probe captures.
 - **Culling and LOD**: automatic. The GPU builds the camera's opaque and

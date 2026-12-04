@@ -157,6 +157,14 @@ pub(crate) static BIND_SCENE: Module = Module {
     source: sgl_post_fx::embed_wgsl!("bind_scene.wgsl"),
     deps: &[&UNIFORMS, &DRAW_INSTANCE],
 };
+/// An instance's material override as its object record holds it, for every
+/// reader of a material's base colour, coverage and emission, raster and ray.
+/// Reads the object records.
+pub(crate) static OBJECT_OVERRIDE: Module = Module {
+    name: "object_override",
+    source: sgl_post_fx::embed_wgsl!("object_override.wgsl"),
+    deps: &[&BIND_SCENE],
+};
 /// One instance of a scene geometry draw, which geometry passes step
 /// through and the cull stage writes.
 pub(crate) static DRAW_INSTANCE: Module = Module {
