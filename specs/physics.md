@@ -114,11 +114,19 @@ surfaces (#922) is planned in #914 and is not available until it lands.
     `TriangleSet` and `HeightField` (22) and references to them.
     - `ColliderSet` buckets colliders in a uniform grid of the game's cell
       size. An insert buckets at most a fixed number of cells (1024) and
-      keeps a larger collider apart; a query visits at most about as many
-      cells as the set holds colliders, plus the oversized colliders. It
-      buckets each collider by its box grown by its rounding allowance. An
-      inverted or non-finite box addresses no cells. It never refuses a
-      query.
+      keeps a larger collider apart; a move within the cells a collider
+      already meets touches no bucket. It buckets each collider by its box
+      grown by its rounding allowance. Along a motion it walks the cells as
+      `CellWorld` does, in the same steps, each step's box grown by the
+      rounding of the sweep's largest coordinate (`8ε` of it, which covers
+      the rounding of the steps' ends) and held to the box enclosing the
+      sweep, so a long ray or sweep is offered what lies along it. A query
+      offers each collider once and allocates nothing. It asks at most an
+      eighth as many cells as the set holds colliders; a region or a walk
+      of more scans the colliders instead, against the box enclosing the
+      region or the sweep, since asking a cell costs about what scanning
+      eight colliders does ([D-111](decisions.md)). An inverted or
+      non-finite box addresses no cells. It never refuses a query.
     - `CellWorld` is a tile or voxel grid the game answers cell by cell: a
       cell size and a function from an integer cell to that cell's
       colliders in cell-local units (the cell runs from 0 to 1), converted
@@ -970,6 +978,16 @@ surfaces (#922) is planned in #914 and is not available until it lands.
   through a cell world matches the slice; a scene translated by 2^17 moves
   bit-equal; a cast from exactly on a face meets it; among boxes, a 3D move
   with no z motion matches the 2D move bit for bit.
+- The set's tests in `src/collider_set.rs` hold: a ray along a lattice's
+  diagonal is offered exactly the boxes in the cells its steps meet, worked
+  by hand in 2D and 3D; seeded sweeps through dense lattices, at the origin
+  and 2^14 units out, are offered every collider they meet, each once, and
+  none further than two cells from the sweep, by a slab test in `f64`; a
+  step's end that `f32` rounds across a cell's corner loses nothing; long
+  casts and ray spans through a set, scanned or walked, with an oversized
+  collider, match the slice to the bit; a move within its cells rewrites
+  no bucket, and a set moved by id 2000 times offers what one rebuilt
+  does; a sweep longer than any walk is answered by scanning.
 - The round-body tests in `tests/sgl-physics/tests/round.rs` hold: every
   new pair, in each dimension, meets where hand-worked geometry puts it
   within the contact band (a ray, exactly), and the mover rests within its

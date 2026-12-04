@@ -317,7 +317,10 @@ step, and never makes another body non-finite. See
 A `ColliderSet` buckets colliders in a grid of the game's cell size (a
 spatial hash bucket, not a tile size). It is derived data: a game may keep
 it, or rebuild it from its own state at any step in any order, and get the
-same results.
+same results. A moving query walks only the cells along its motion, so a
+long ray or sweep across a large set costs what lies along it, and
+`set_position` within the cells a collider already meets rewrites no
+bucket.
 
 A `CellWorld` takes a cell size and a function from an integer cell to that
 cell's colliders, which it pushes in cell-local units: the cell runs from 0

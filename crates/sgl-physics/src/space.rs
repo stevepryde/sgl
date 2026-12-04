@@ -238,7 +238,7 @@ pub(crate) const fn postcard_bytes<V: Vector>() -> usize {
 
 /// The inclusive box of grid cells a region meets, at least one cell along
 /// every axis.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CellRange<V: Vector> {
     pub min: V::Cell,
     pub max: V::Cell,
@@ -293,6 +293,17 @@ impl<V: Vector> CellRange<V> {
     pub fn meets(&self, other: &Self) -> bool {
         (0..V::AXES)
             .all(|axis| self.min[axis] <= other.max[axis] && other.min[axis] <= self.max[axis])
+    }
+
+    /// The lowest cell along every axis that the two ranges share, when
+    /// they share one ([`Self::meets`]): the first of the shared cells a walk
+    /// of either range comes to.
+    pub fn first_shared(&self, other: &Self) -> V::Cell {
+        let mut cell = self.min;
+        for axis in 0..V::AXES {
+            cell[axis] = self.min[axis].max(other.min[axis]);
+        }
+        cell
     }
 
     /// Calls `visit` with every cell in the range, x fastest.

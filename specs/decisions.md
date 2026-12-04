@@ -2813,3 +2813,57 @@ Use the [current specs](README.md) for implementation and the
   one bounce from different frames.
   Rationale: the engines' occlusion of diffuse light, with the bounce
   counted once.
+- **D-111** Decision, 2026-12-05 (#992): `ColliderSet` walks the cells
+  along a motion and offers each collider once without a list; `World`
+  stays a world that offers everything a region or a sweep meets, in any
+  order (physics.md 10).
+  The walk. A moving query through a set took `World`'s default, the box
+  enclosing the start and the end, so a ray on a diagonal was offered
+  everything in a square or a cube of cells, or, past as many cells as
+  colliders, every collider was tested against it. The set now cuts the
+  motion into the steps `CellWorld` cuts it into (one formula, shared) and
+  asks the cells each step's box meets. Each step's box is grown by `8ε` of
+  the sweep's largest coordinate, as a query pads its own region: a step's
+  end rounds by up to `2.5ε` of it, and can land across a cell's corner
+  from where the motion is, leaving out a cell the motion cuts. A collider
+  in several cells was collected, sorted and deduplicated, a heap
+  allocation a query; it is now offered from one cell only, the lowest
+  along every axis that it shares with the cells asked, and, since a
+  step's cells never lie behind those of the step before, not at all when
+  it met the step before. `set_position` compares the cells a collider
+  will meet with those it meets and rewrites its buckets only when they
+  differ.
+  Cells or a scan. A set asked its cells while they numbered no more than
+  its colliders. Asking a cell costs 6 ns empty and about 20 ns with
+  colliders to offer; a scanned collider costs 0.6 to 1 ns (one comparison
+  of two cell ranges), so a query now asks its cells only while they
+  number at most an eighth of the colliders (`CELL_COST`). Results never
+  depend on the choice.
+  Measured on an Apple M5, release, the best of five passes over 2000
+  seeded queries, sets of boxes scattered through 200 x 20 x 200 units in
+  2-unit cells, before to after. A ray up to 170 units long: 0.83 to
+  0.25 us among 200 colliders, 9.4 to 1.8 among 2000, 74 to 3.6 among
+  20 000 (offered 489 colliders a ray, then 29). A box cast as long: 0.84
+  to 0.27, 9.9 to 3.3, 95 to 8.0 us. A cast of 0.2 units and one of 5:
+  unchanged within noise (75 and 206 ns among 2000). A region 6 units
+  across among 200 colliders: 1.1 to 0.13 us. A diagonal ray across a 64 x
+  64 lattice: 72 to 5.6 us. `set_position` within a collider's cells: 250
+  to 20 ns; across them, unchanged. Every result bit-equal, and the frozen
+  fixtures of `tests/sgl-physics/tests/parity.rs` stand.
+  Not taken: a ray that tells the world the nearest hit so far, so a
+  `TriangleSet` could walk the nearer child first and skip what lies
+  behind the hit (#992). On a terrain of 524 288 one-metre triangles, rays
+  of 100 to 600 m skimming it or looking down at it were offered 5 to 63
+  triangles each, of the 4096 a query may be offered, and took 1.3 to 14
+  us; none was unanswered. The same rays in eight pieces, nearest first,
+  which a game can already do, took 1.3 to 3 us. So it would save about
+  10 us on the longest rays, and for that `World`, which games implement,
+  would change for every world; whether a query is `Unanswered` would
+  come to depend on where its first hit lies and on the shape of a tree,
+  where it depends on the geometry alone; and each query's rule (the
+  mover's skin, the kernel's slop, the rounding allowances) would need a
+  bound proved never to cut off a contact that wins or ties, on which
+  bit-equal answers through every world rest.
+  Rationale: a broadphase narrows candidates and never decides a result,
+  so it is free to do less work wherever the answer is the same; a
+  contract every world shares changes only for a need a game has.

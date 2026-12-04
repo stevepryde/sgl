@@ -281,23 +281,14 @@ impl<V: Vector> Grid<V> {
         if self.range(lo - grow, hi + grow)?.is_none() {
             return Ok(());
         }
-        // Ceiling by floor alone: `-floor(-x)`.
-        let steps = -(-space::largest_abs(motion) / self.cell_size).floor();
+        let steps = step_count(motion, self.cell_size);
         if steps.is_nan() || steps > MAX_STEPS {
             return Err(Unanswered);
         }
         let steps = cell_index(space::max(steps, 1.0));
-        // The swept box of step `i`, from `i / steps` of the motion to
-        // `(i + 1) / steps`. Consecutive steps share an end computed by the
-        // same expression, and the last ends at `motion` exactly.
         let step = |i: i32| -> Result<Option<CellRange<V>>, Unanswered> {
-            let (from, to) = (
-                motion * (cell_coordinate(i) / cell_coordinate(steps)),
-                motion * (cell_coordinate(i + 1) / cell_coordinate(steps)),
-            );
-            let (a, b) = (min + from, min + to);
-            let (c, d) = (max + from, max + to);
-            self.range(space::min_each(a, b) - grow, space::max_each(c, d) + grow)
+            let (from, to) = step_box(min, max, motion, i, steps);
+            self.range(from - grow, to + grow)
         };
         // Count first, so a walk over the cap visits no cell. Along each
         // axis a step's range never moves back, and holding it to `within`
@@ -332,9 +323,34 @@ impl<V: Vector> Grid<V> {
     }
 }
 
-/// A whole cell coordinate already checked to lie inside the `i32` grid.
+/// How many equal steps a walk cuts `motion` into over cells `cell_size`
+/// across: as many as it crosses cells along its longest axis, so a step
+/// moves a box at most one cell along every axis.
+pub(crate) fn step_count<V: Vector>(motion: V, cell_size: f32) -> f32 {
+    // Ceiling by floor alone: `-floor(-x)`.
+    -(-space::largest_abs(motion) / cell_size).floor()
+}
+
+/// The box enclosing the closed box `min..=max` through step `i` of the
+/// `steps` a walk cuts `motion` into: from `i / steps` of the motion to
+/// `(i + 1) / steps`. Consecutive steps share an end computed by the same
+/// expression, the last ends at `motion` exactly, and along each axis a
+/// step's box never lies behind the one before it.
+pub(crate) fn step_box<V: Vector>(min: V, max: V, motion: V, i: i32, steps: i32) -> (V, V) {
+    let (from, to) = (
+        motion * (cell_coordinate(i) / cell_coordinate(steps)),
+        motion * (cell_coordinate(i + 1) / cell_coordinate(steps)),
+    );
+    (
+        space::min_each(min + from, min + to),
+        space::max_each(max + from, max + to),
+    )
+}
+
+/// A whole cell coordinate as an `i32`. A [`Grid`] has already checked it
+/// lies inside the `i32` grid; one that does not saturates.
 #[allow(clippy::cast_possible_truncation)]
-fn cell_index(whole: f32) -> i32 {
+pub(crate) fn cell_index(whole: f32) -> i32 {
     whole as i32
 }
 
