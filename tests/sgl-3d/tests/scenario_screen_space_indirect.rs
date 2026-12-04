@@ -6,15 +6,17 @@
 //! oracle is the contract's: the floor is exactly black without the pass
 //! and in the frames it keeps nothing for (SI-1, SI-2); the bounce keeps
 //! the emitter's colour and stays below its radiance times the floor's
-//! albedo; nothing beyond the radius takes any (SI-3, SI-4); and a removed
-//! source's bounce fades at the accumulation's capped rate (SI-5).
+//! albedo, however often it bounces; nothing beyond the radius takes any
+//! (SI-3, SI-4); and what a source or an occluder leaves behind goes far
+//! sooner than the accumulation's capped rate lets it (SI-5, SI-7).
 //! Antialiasing is off, so each frame's composite is its own.
 //!
 //! Coverage: both levels at rest, the first frame, a camera cut, a resize,
 //! camera translation with rotation, a moving lit box uncovering what lies
-//! behind it, the source removed, and a post walking across the floor and
-//! stopping, under a still camera and one that follows it, which leaves
-//! no wake where it was (SI-7). Not covered yet: an object moving along
+//! behind it, a second diffuse wall that passes the bounce on, the source
+//! removed, and a post and an emitter that cross the view and stop, under a
+//! still camera and one that follows the post, which leave no wake or
+//! trail where they were (SI-7). Not covered yet: an object moving along
 //! the view.
 #![cfg(not(target_arch = "wasm32"))]
 mod scenario;
@@ -349,9 +351,13 @@ fn a_revealed_surface_takes_none_of_what_hid_it() {
 
 // Plausible defects: the accumulation keeps more than its cap, or a
 // variance or similarity test holds a removed source's light, so the
-// bounce outlives its source (SI-5). Oracle: after more than 16 frames at
-// rest, 65 frames after the wall is hidden the floor by the wall holds at
-// most 2% of its resting bounce, from the cap of 16: (15/16)^64 is 0.016.
+// bounce outlives its source (SI-5); or it lets go only at the cap's rate,
+// so a light switched off dims over a quarter of a second (SI-7). Oracle:
+// after more than 16 frames at rest the wall is hidden. A plain
+// accumulation of 16 frames still shows (15/16)^4, 0.77, of the resting
+// bounce in the fifth frame after, the kept result being a frame late: the
+// floor by the wall shows under half of that. 65 frames after, it holds at
+// most 2%, from the cap alone: (15/16)^64 is 0.016.
 #[test]
 fn the_bounce_fades_after_its_source_leaves() {
     let Some((mut rig, ids)) = stage(ScreenSpaceIndirect::Low, vec![floor(), wall()]) else {
@@ -371,15 +377,75 @@ fn the_bounce_fades_after_its_source_leaves() {
     rig.scene
         .set_instance(&rig.gpu.queue, ids[1], state)
         .unwrap();
-    for frame in 20..85 {
+    for frame in 20..25 {
+        rig.render(frame);
+    }
+    let soon = mean_red(&rig.read(DiagnosticTarget::Composite), &near);
+    for frame in 25..85 {
         rig.render(frame);
     }
     let left = mean_red(&rig.read(DiagnosticTarget::Composite), &near);
-    println!("resting {resting}, 65 frames after the wall left {left}");
+    println!("resting {resting}; four gathers after the wall left {soon}; 65 frames after {left}");
+    let plain = (15f32 / 16.).powi(4) * resting;
+    assert!(
+        soon <= 0.5 * plain,
+        "{soon} remains four gathers after the wall left; a plain accumulation holds {plain}"
+    );
     assert!(
         left <= 0.02 * resting,
         "{left} remains of a resting {resting}"
     );
+}
+
+// Plausible defects: the bounce feeds itself: last frame's bounce is part
+// of this frame's lit colour (D-65), so a weight that is not a measure, a
+// coverage past 1 or a filter that adds light compounds from frame to
+// frame between two surfaces that face each other. Oracle: a second wall,
+// white and unlit, faces the lit one across the floor, so light passes
+// between it and the floor without end. Nothing reflects more than it
+// takes and the lit wall's radiance is the most anything gives, so after 48
+// frames every pixel of the floor and of the white wall is red alone and at
+// most that radiance times the albedo, and the white wall shows some.
+#[test]
+fn light_that_bounces_again_stays_within_its_source() {
+    let facing_wall = model(
+        vec![face(
+            Vec3::new(-WALL_X, 0., -1.65),
+            -Vec3::Z * 1.35,
+            Vec3::Y * 3.,
+        )],
+        [FLOOR_ALBEDO; 3],
+        [0.; 3],
+    );
+    for level in [ScreenSpaceIndirect::Low, ScreenSpaceIndirect::High] {
+        let Some((mut rig, ids)) = stage(level, vec![floor(), wall(), facing_wall.clone()]) else {
+            return;
+        };
+        for frame in 0..48 {
+            rig.render(frame);
+        }
+        let image = rig.read(DiagnosticTarget::Composite);
+        let bound = WALL_RADIANCE * FLOOR_ALBEDO * (1. + HALF_STEP);
+        let mut most = [0f32; 2];
+        for (index, id) in [ids[0], ids[2]].into_iter().enumerate() {
+            let region = surface(&rig, id);
+            assert!(
+                !region.is_empty(),
+                "{level:?}: surface {index} is out of view"
+            );
+            for pixel in region.iter() {
+                let [r, g, b, _] = image.at(pixel);
+                assert_eq!([g, b], [0.; 2], "{level:?}: another colour at {pixel:?}");
+                assert!(r <= bound, "{level:?}: {r} at {pixel:?} above {bound}");
+                most[index] = most[index].max(r);
+            }
+        }
+        println!(
+            "{level:?}: the floor shows at most {}, the white wall {}",
+            most[0], most[1]
+        );
+        assert!(most[1] > 0., "{level:?}: the white wall takes no bounce");
+    }
 }
 
 /// The ground's height: the camera stands 1.2 m above it and looks along
@@ -421,27 +487,34 @@ fn post_at(frame: u32) -> Vec3 {
     Vec3::new(-1. + POST_STEP * steps, GROUND_Y + POST_HALF.y, POST_Z)
 }
 
-/// The camera of `frame` of the walk: at the origin, or, following the
-/// post, a metre to its right.
-fn walk_camera(follow: bool, frame: u32) -> Pose {
-    if follow {
-        Pose::at(Vec3::new(post_at(frame).x + 1., 0., 0.))
-    } else {
-        Pose::at(Vec3::ZERO)
-    }
+/// The radiance, red alone, of the post that glows.
+const GLOW_RADIANCE: f32 = 4.;
+
+/// What crosses the ground: a dark post under an even ambient light, which
+/// shades the ground about it, or a post that glows in the dark, which
+/// lights it.
+#[derive(Clone, Copy)]
+enum Walker {
+    Shade,
+    Glow,
 }
 
-/// A grey ground under an even ambient light with a dark post standing on
-/// it where `frame` of the walk has it, at the High level: the rig, the
-/// ground and the post.
-fn walk_stage(frame: u32) -> Option<(Rig, InstanceId, InstanceId)> {
+/// A grey ground with `walker`'s post standing on it where `frame` of the
+/// walk has it, at the High level: the rig, the ground and the post.
+fn walk_stage(walker: Walker, frame: u32) -> Option<(Rig, InstanceId, InstanceId)> {
     let gpu = gpu()?;
     let mut rig = Rig::new(&gpu, WALK_VIEW, Antialiasing::Off, 0.);
     rig.views[0].settings.screen_space_indirect = ScreenSpaceIndirect::High;
-    let light = &mut rig.views[0].input.hemisphere_light;
-    light.sky_color = [1.; 3];
-    light.ground_color = [1.; 3];
-    light.intensity = 1.;
+    let (base, emissive) = match walker {
+        Walker::Shade => {
+            let light = &mut rig.views[0].input.hemisphere_light;
+            light.sky_color = [1.; 3];
+            light.ground_color = [1.; 3];
+            light.intensity = 1.;
+            ([0.2; 3], [0.; 3])
+        }
+        Walker::Glow => ([0.; 3], [GLOW_RADIANCE, 0., 0.]),
+    };
     let ground = rig.add_model(
         model(
             vec![face(
@@ -455,7 +528,7 @@ fn walk_stage(frame: u32) -> Option<(Rig, InstanceId, InstanceId)> {
         Pose::at(Vec3::ZERO),
     );
     let post = rig.add_model(
-        model(slab(POST_HALF), [0.2; 3], [0.; 3]),
+        model(slab(POST_HALF), base, emissive),
         Pose::at(post_at(frame)),
     );
     Some((rig, ground, post))
@@ -489,78 +562,113 @@ fn mean(image: &Image, region: &Region) -> f32 {
 /// standing frame's region is.
 type Within<'a> = (&'a Region, &'a dyn Fn(f32, f32) -> bool);
 
-/// The post standing still where `frame` of the walk has it, seen by the
-/// camera at `pose`, settled, with the pixels of `regions` (each already
-/// narrowed to the ground `shown` holds) that are ground here too: each
-/// region's settled mean, and how far a single frame's gather lies from
-/// it at most.
-///
-/// The single frames are those after a camera cut: the frame k after it
-/// shows the mean of the k gathers before it (SI-5, below the cap), so
-/// gather k is k times its mean less k - 1 times the one before. Eight of
-/// them bound what one frame's gather may differ from the settled result
-/// by, which is what the walked frame's moving share, one frame's gather,
-/// may differ by; twice the largest, for a ninth draw.
-fn standing(frame: u32, pose: Pose, regions: [Within<'_>; 2]) -> Option<[(Region, f32, f32); 2]> {
-    const SINGLE_FRAMES: u32 = 8;
-    let (mut still, ground, _) = walk_stage(frame)?;
+/// What a region of ground shows beside a post that stands still.
+struct Standing {
+    region: Region,
+    /// Its mean over `STILL_FRAMES` frames once settled.
+    mean: f32,
+    /// How far one of those frames lies from that mean at most.
+    noise: f32,
+    /// Its mean with the post taken away.
+    open: f32,
+}
+
+/// The frames a standing view is read over once it has settled.
+const STILL_FRAMES: u32 = 16;
+
+/// `walker`'s post standing still where `frame` of the walk has it, seen by
+/// the camera at `pose`, with the pixels of `regions` (each already narrowed
+/// to the ground the walked frame shows) that are ground here too.
+fn standing(
+    walker: Walker,
+    frame: u32,
+    pose: Pose,
+    regions: [Within<'_>; 2],
+) -> Option<[Standing; 2]> {
+    let (mut still, ground, id) = walk_stage(walker, frame)?;
     still.look(pose);
     for frame in 0..POST_REST {
         still.render(frame);
     }
-    let settled = still.read(DiagnosticTarget::Composite);
     let regions =
         regions.map(|(shown, includes)| shown.and(&ground_where(&still, ground, pose, includes)));
-    let mut bounds = [0f32; 2];
-    still.views[0].input.camera_cut = true;
-    still.render(POST_REST);
-    still.views[0].input.camera_cut = false;
-    let mut before = [0f32; 2];
-    for k in 1..=SINGLE_FRAMES {
-        still.render(POST_REST + k);
+    let mut frames = Vec::new();
+    for frame in POST_REST..POST_REST + STILL_FRAMES {
+        still.render(frame);
         let image = still.read(DiagnosticTarget::Composite);
-        for (index, region) in regions.iter().enumerate() {
-            let shown = mean(&image, region);
-            let gather = k as f32 * shown - (k - 1) as f32 * before[index];
-            before[index] = shown;
-            bounds[index] = bounds[index].max(2. * (gather - mean(&settled, region)).abs());
-        }
+        frames.push([mean(&image, &regions[0]), mean(&image, &regions[1])]);
     }
-    let [a, b] = regions;
-    Some([
-        (a.clone(), mean(&settled, &a), bounds[0]),
-        (b.clone(), mean(&settled, &b), bounds[1]),
-    ])
+    // The same view with the post taken away, settled.
+    let state = InstanceState {
+        visible: false,
+        ..*still.scene.instance(id).unwrap()
+    };
+    still
+        .scene
+        .set_instance(&still.gpu.queue, id, state)
+        .unwrap();
+    for frame in 0..2 * POST_REST {
+        still.render(POST_REST + STILL_FRAMES + frame);
+    }
+    let open = still.read(DiagnosticTarget::Composite);
+    let mut index = 0;
+    Some(regions.map(|region| {
+        let values = frames.iter().map(|frame| frame[index]);
+        let mean_value = values.clone().sum::<f32>() / STILL_FRAMES as f32;
+        let noise = values.map(|v| (v - mean_value).abs()).fold(0., f32::max);
+        index += 1;
+        Standing {
+            open: mean(&open, &region),
+            region,
+            mean: mean_value,
+            noise,
+        }
+    }))
 }
 
-/// The post stands `POST_REST` frames, walks `POST_WALK` steps and stands
-/// again, under the still camera or the one that follows it. The walk's
-/// last frame is held against the post standing still where it stood one
-/// frame before, the kept result being a frame late (SI-1), seen by that
-/// frame's camera: over the ground it left at least two steps ago, to a
-/// metre behind its path (the depth the search takes a surface to have,
-/// SCREEN_INDIRECT_THICKNESS), and over the ground about it. Three frames
-/// after it stops, the ground about it is held against the post standing
-/// there.
-fn walk(follow: bool, label: &str) {
+/// `walker`'s post stands `POST_REST` frames, walks `POST_WALK` steps and
+/// stands again, under the still camera or the one that follows it, a metre
+/// to its right. The walk's last frame is held against the post standing
+/// still where it stood one frame before, the kept result being a frame
+/// late (SI-1), seen by that frame's camera: over the ground it left at
+/// least two steps ago, to a metre behind its path (the depth the search
+/// takes a surface to have, SCREEN_INDIRECT_THICKNESS), and over the ground
+/// within two steps of it. Three frames after it stops, the ground about it
+/// is held against the post standing there.
+///
+/// Each is held to a share of what the post itself does to the ground about
+/// it, its mark: the standing view's difference there from the same view
+/// without the post, its shade or its glow. A plain accumulation of 16
+/// frames, each showing the post a step on, leaves half of the shade behind
+/// it and shows a third to a half less of it about a post that walks or has
+/// just stopped (measured with the chart off, D-103): the ground it left is
+/// held to a tenth of the mark and the ground about it to a fifth.
+fn walk(walker: Walker, follow: bool, label: &str) {
     let last = POST_REST + POST_WALK;
-    let Some((mut rig, ground, post)) = walk_stage(0) else {
+    let Some((mut rig, ground, post)) = walk_stage(walker, 0) else {
         return;
     };
     let mut dump = Dump::new(label);
+    let camera = |at: u32| {
+        if follow {
+            Pose::at(Vec3::new(post_at(at).x + 1., 0., 0.))
+        } else {
+            Pose::at(Vec3::ZERO)
+        }
+    };
     let step = |rig: &mut Rig, frame: u32, at: u32| {
         let state = InstanceState {
             pose: Pose::at(post_at(at)).matrix(),
             ..*rig.scene.instance(post).unwrap()
         };
         rig.scene.set_instance(&rig.gpu.queue, post, state).unwrap();
-        rig.look(walk_camera(follow, at));
+        rig.look(camera(at));
         rig.render(frame);
     };
     for frame in 0..=last {
         step(&mut rig, frame, frame);
     }
-    let pose = walk_camera(follow, last);
+    let pose = camera(last);
     let walked = rig.read(DiagnosticTarget::Composite);
     dump.image("walked", &walked);
     let left = post_at(last - 1).x - POST_HALF.x - 2. * POST_STEP;
@@ -577,20 +685,18 @@ fn walk(follow: bool, label: &str) {
     let (beside, stopped) = (about(last - 1), about(last));
     let shown_wake = ground_where(&rig, ground, pose, wake);
     let shown_beside = ground_where(&rig, ground, pose, beside);
-    let Some(
-        [
-            (wake_region, wake_still, wake_bound),
-            (beside_region, beside_still, beside_bound),
-        ],
-    ) = standing(
+    let Some([wake_still, beside_still]) = standing(
+        walker,
         last - 1,
         pose,
         [(&shown_wake, &wake), (&shown_beside, &beside)],
-    )
-    else {
+    ) else {
         return;
     };
-    let (wake_walked, beside_walked) = (mean(&walked, &wake_region), mean(&walked, &beside_region));
+    let (wake_walked, beside_walked) = (
+        mean(&walked, &wake_still.region),
+        mean(&walked, &beside_still.region),
+    );
     // It stops: three more frames where it stands.
     for frame in last + 1..=last + 3 {
         step(&mut rig, frame, last);
@@ -598,56 +704,82 @@ fn walk(follow: bool, label: &str) {
     let stood = rig.read(DiagnosticTarget::Composite);
     dump.image("stood", &stood);
     let shown_stopped = ground_where(&rig, ground, pose, stopped);
-    let Some([(stopped_region, stopped_still, stopped_bound), _]) = standing(
+    let Some([stopped_still, _]) = standing(
+        walker,
         last,
         pose,
         [(&shown_stopped, &stopped), (&shown_stopped, &stopped)],
     ) else {
         return;
     };
-    let stopped_stood = mean(&stood, &stopped_region);
-    println!(
-        "{label}: wake, {} pixels: walked {wake_walked}, still {wake_still}, within {wake_bound}; beside, {} pixels: walked {beside_walked}, still {beside_still}, within {beside_bound}; stopped, {} pixels: {stopped_stood}, still {stopped_still}, within {stopped_bound}",
-        wake_region.len(),
-        beside_region.len(),
-        stopped_region.len(),
+    let stopped_stood = mean(&stood, &stopped_still.region);
+    let mark = (beside_still.mean - beside_still.open).abs();
+    assert!(
+        mark > 0.,
+        "{label}: the post leaves no mark where it stands"
     );
-    for (key, value) in [
-        ("wake walked", wake_walked),
-        ("wake still", wake_still),
-        ("wake bound", wake_bound),
-        ("beside walked", beside_walked),
-        ("beside still", beside_still),
-        ("beside bound", beside_bound),
-        ("stopped", stopped_stood),
-        ("stopped still", stopped_still),
-        ("stopped bound", stopped_bound),
+    for (name, shown, still, share) in [
+        ("left behind", wake_walked, &wake_still, 0.1),
+        ("about", beside_walked, &beside_still, 0.2),
+        ("stopped", stopped_stood, &stopped_still, 0.2),
     ] {
-        dump.metric(key, value);
+        let delta = shown - still.mean;
+        println!(
+            "{label}: {name}, {} pixels: shown {shown:.5}, standing {:.5} (its frames within {:.5}), without the post {:.5}: delta {delta:+.5}, {:+.3} of the mark {mark:.5}",
+            still.region.len(),
+            still.mean,
+            still.noise,
+            still.open,
+            delta / mark
+        );
+        dump.metric(format!("{name} shown"), shown);
+        dump.metric(format!("{name} standing"), still.mean);
+        dump.metric(format!("{name} noise"), still.noise);
+        dump.metric(format!("{name} open"), still.open);
+        assert!(
+            delta.abs() <= share * mark,
+            "{label}, {name}: {shown} against {} standing, beyond {share} of the post's mark {mark}",
+            still.mean
+        );
     }
-    assert!(
-        (wake_walked - wake_still).abs() <= wake_bound,
-        "the ground the post left: {wake_walked} against {wake_still} at rest, beyond {wake_bound}"
-    );
-    assert!(
-        (beside_walked - beside_still).abs() <= beside_bound,
-        "the ground about the walking post: {beside_walked} against {beside_still} at rest, beyond {beside_bound}"
-    );
-    assert!(
-        (stopped_stood - stopped_still).abs() <= stopped_bound,
-        "the ground about the post once stopped: {stopped_stood} against {stopped_still} at rest, beyond {stopped_bound}"
-    );
 }
 
+// Plausible defects: the accumulation keeps what a moving occluder covered
+// where it no longer is, so a walking character trails dark copies of its
+// legs (the history held at the cap's rate, the chart blind to a change
+// that comes a step at a time), or lets go of a history so readily that
+// the ground about the walker never settles. Oracle: `walk`, a tenth of
+// the post's own shade on the ground it left and a fifth about it, where a
+// plain accumulation leaves half and loses a third.
 #[test]
 fn a_walking_post_leaves_no_wake_under_a_still_camera() {
-    walk(false, "a_walking_post_leaves_no_wake_under_a_still_camera");
+    walk(
+        Walker::Shade,
+        false,
+        "a_walking_post_leaves_no_wake_under_a_still_camera",
+    );
 }
 
 #[test]
 fn a_walking_post_leaves_no_wake_under_a_camera_that_follows_it() {
     walk(
+        Walker::Shade,
         true,
         "a_walking_post_leaves_no_wake_under_a_camera_that_follows_it",
+    );
+}
+
+// Plausible defects: a moving emitter's light stays where it was, a smear
+// of bounce behind a glowing thing that crosses a dark place, or the ground
+// about it never takes its light because every frame restarts. Oracle:
+// `walk` with the post glowing under a black sky and no light: the ground
+// it left and the ground about it against the post standing still, to a
+// tenth and a fifth of the light it gives the ground about it.
+#[test]
+fn a_moving_emitter_leaves_no_trail_of_light() {
+    walk(
+        Walker::Glow,
+        false,
+        "a_moving_emitter_leaves_no_trail_of_light",
     );
 }

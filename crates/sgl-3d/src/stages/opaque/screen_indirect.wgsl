@@ -3,55 +3,37 @@
 // rounded up, each texel's receiver the full-size pixel at its upper left.
 // Provenance and the port's departures: screen_indirect/README.md.
 //
-// prefilter_sources: the bounce sources, the lit colour and normals at half
-// size and its mips (SSRTCS.compute's light and normal pyramids).
+// prefilter_sources: the bounce sources, the lit colour, normal and depth of
+// what a march sample stands for past the nearest steps, at half size and
+// its mips (CDRIN SSRT3 b38d821 SSRTCS.compute's light and normal pyramids;
+// MIT, Copyright (c) 2024 CDRIN, src/LICENSE-ssrt3.txt).
 // gather: the visibility-bitmask horizon search (Therrien, Levesque and
-// Gilet 2023), CDRIN SSRT3 b38d821 HDRP/Shaders/Resources/SSRTCS.compute
-// (CSMain's slice loop, HorizonSampling, ComputeOccludedBitfield; MIT,
-// Copyright (c) 2024 CDRIN, src/LICENSE-ssrt3.txt) at SSRT_HDRP.cs's shipped
-// steps, thickness, sectors and depth mips, with XeGTAO's spacing
-// (xegtao_kernels.wgsl), and with Bevy 9d12036
+// Gilet 2023, arXiv:2301.11376; SSRTCS.compute's CSMain slice loop,
+// HorizonSampling and ComputeOccludedBitfield at SSRT_HDRP.cs's shipped
+// steps, thickness and sectors) with Bevy 9d12036
 // crates/bevy_pbr/src/ssao/ssao.wesl (updateSectors, processSample, the
 // slice setup, the Hilbert and R2 noise; MIT, src/LICENSE-bevy.txt) as the
-// WGSL model of the same search, over ambient occlusion's depth pyramid and
-// Hilbert table, the G-buffer's normals and the bounce sources. Each
-// sample's sectors weigh the measure GTAO integrates in a slice, within the
-// radius (D-65); an emitter facing away gives none (Godot b130438
+// WGSL model of the same search, at XeGTAO a5b1686's spacing and mip choice
+// (xegtao_kernels.wgsl; MIT, Intel). Its sectors are equal shares of the
+// measure GTAO integrates in a slice (Jimenez et al. 2016), so each weighs
+// the same and a sample's are counted, within the radius (D-65, D-103); an
+// emitter facing away gives none (Godot b130438
 // servers/rendering/renderer_rd/shaders/effects/ssil.glsl 214; MIT,
 // src/LICENSE-godot.txt).
-// denoise: XeGTAO_Denoise's edge-aware kernel (xegtao_kernels.wgsl) over the
-// light and coverage, with edges from the receivers' depths: one pass,
-// XeGTAO's sharp level, over the still share, and three, its soft level
-// (XeGTAO.h 149 DenoisePasses; soften and denoise_soft the second and the
-// last), over the moving share, which no history averages, and over the
-// still share for where its history is cut short.
-// accumulate: reprojection by the G-buffer's motion into the kept result
-// (shading/screen_indirect.wgsl), at most SCREEN_INDIRECT_MOST_HISTORY
-// frames, DiligentFX f26cfe5 SSAO_MAX_HISTORY_LENGTH (Apache-2.0,
-// src/LICENSE-diligent.txt), as ambient occlusion's (AO-7).
-//
-// A moving hit's coverage is kept out of a receiver's history (SI-7,
-// D-102). The gather tells the hits that keep still beside the receiver
-// from those that move, by how far each surface moved in the world over
-// the last frame against the receiver's (surface_step,
-// SCREEN_INDIRECT_STILL_TURN), and returns two shares. The accumulated one
-// is the still hits' light and coverage, taken as if no moving hit were
-// there, with the moving hits' own light: light follows a change at the
-// history's rate (SI-5), a moving emitter's included. The moving one is
-// the frame's own: what the moving hits cover, and, as light taken away,
-// the still hits' light they hide. The kept result is their sum. A history
-// that held a moving occluder's coverage kept it where the occluder had
-// been, for as long as the history is. A hit that starts or stops moves
-// its coverage from one share to the other, which the accumulated
-// coverage's history does not know, so where moving hits cover anything
-// that history counts for no more frames than its noise is worth against
-// them (coverage_history), by a count of its own.
+// temporal: SVGF's accumulation of the gather (Schied et al. 2017, section
+// 4.1) by the G-buffer's motion into the last finished frame's, read as the
+// kept result is (shading/screen_indirect.wgsl), at most
+// SCREEN_INDIRECT_MOST_HISTORY frames (DiligentFX f26cfe5
+// SSAO_MAX_HISTORY_LENGTH; Apache-2.0, src/LICENSE-diligent.txt), with a
+// fast history (Zhdan 2020, ReBLUR) read against the accumulated one as a
+// control chart, which restarts a history the scene has left behind (SI-7,
+// D-103).
+// filter_near, filter_mid, filter_far: SVGF's edge-avoiding à-trous wavelet
+// (section 4.4), three passes 1, 2 and 4 texels apart, guided by depth,
+// normal and the mean and deviation the accumulation keeps; the last packs
+// the kept result.
 struct Params {
     view: mat4x4<f32>,
-    // This frame's view space (x right, y up, -z forward) to the kept
-    // frame's, the last finished frame's: where a point that kept still in
-    // the world lay in that frame's view space.
-    to_kept: mat4x4<f32>,
     size: vec2<u32>,
     half_size: vec2<u32>,
     pixel_size: vec2<f32>,
@@ -60,61 +42,46 @@ struct Params {
     jitter_delta: vec2<f32>,
     radius: f32,
     slices: u32,
-    steps: u32,
     noise_index: u32,
     reset: u32,
 }
-// The most slices and steps a side a pixel takes, the High level, so its
-// loops end whatever the parameters say: a pixel walks at most
-// SCREEN_INDIRECT_MOST_SLICES * SCREEN_INDIRECT_SIDES *
-// SCREEN_INDIRECT_MOST_STEPS = 48 samples (AR-12).
+// The most slices a pixel takes, the High level, and the steps a side of
+// each (SSRT_HDRP.cs's stepCount), so its loops end whatever the parameters
+// say: a pixel walks at most SCREEN_INDIRECT_MOST_SLICES *
+// SCREEN_INDIRECT_SIDES * SCREEN_INDIRECT_STEPS = 48 samples (AR-12).
 const SCREEN_INDIRECT_MOST_SLICES: u32 = 2u;
-const SCREEN_INDIRECT_MOST_STEPS: u32 = 12u;
+const SCREEN_INDIRECT_STEPS: u32 = 12u;
 // The two sides of a slice's receiver.
 const SCREEN_INDIRECT_SIDES: u32 = 2u;
 // The sectors a slice's hemisphere is cut into: SSRTCS.compute's MAX_RAY,
 // one bit each of a u32.
-const SCREEN_INDIRECT_SECTORS: f32 = 32.0;
+const SCREEN_INDIRECT_SECTORS: u32 = 32u;
 // How deep in metres a sample's surface is taken to be behind it:
 // SSRT_HDRP.cs's default thickness, constant (linearThickness off).
 const SCREEN_INDIRECT_THICKNESS: f32 = 1.0;
-// HorizonSampling's coarsest depth mip, min((j + 1) / 2, 4): the pyramid's
-// last.
-const SCREEN_INDIRECT_LAST_MIP: u32 = 4u;
-// The power a slice's sample spacing takes (xegtao_sample_s): 1 spaces the
-// samples evenly out to the radius, as the visibility-bitmask reference
-// does (Therrien, Levesque and Gilet 2023, sampleStep = currentSample /
-// sampleCount + sampleOffset). XeGTAO and Bevy take 2 for occlusion, which
-// measured no quieter here (D-91).
-const SCREEN_INDIRECT_SAMPLE_DISTRIBUTION_POWER: f32 = 1.0;
+// The bounce sources' mip levels and the coarsest level a sample reads:
+// level 0 reads the full-size targets, levels 1..=SCREEN_INDIRECT_LAST_MIP
+// read the bounce sources' SCREEN_INDIRECT_SOURCE_MIPS levels.
+const SCREEN_INDIRECT_SOURCE_MIPS: u32 = 4u;
+const SCREEN_INDIRECT_LAST_MIP: u32 = SCREEN_INDIRECT_SOURCE_MIPS;
+// The power a slice's sample spacing takes (xegtao_sample_s): XeGTAO's and
+// Bevy's 2, which sets the samples densest by the receiver, where a
+// surface's solid angle is largest (D-103).
+const SCREEN_INDIRECT_SAMPLE_DISTRIBUTION_POWER: f32 = 2.0;
+// A sample `offset` pixels from its receiver reads level log2(offset) less
+// this: XeGTAO's depthMIPSamplingOffset (XeGTAO.h 112,
+// XE_GTAO_DEFAULT_DEPTH_MIP_SAMPLING_OFFSET), so a level's texel is about a
+// tenth of the distance across. A level as wide as the gap to the next
+// sample was measured against it and is not taken (D-103): it flickers less
+// and gives emitters of one power and different sizes different light.
+const SCREEN_INDIRECT_LEVEL_OFFSET: f32 = 3.3;
 // The frames accumulated at most.
 const SCREEN_INDIRECT_MOST_HISTORY: f32 = 16.0;
-// How far a hit may turn about its receiver in a frame, in radians, and
-// still be one that keeps still beside it: over the frames the history
-// holds it then turns by less than one of the search's sectors, PI /
-// SCREEN_INDIRECT_SECTORS, which is as finely as the search tells
-// directions apart. A hit that moves farther, against its distance, is a
-// moving one, whose light and coverage the history does not take.
-const SCREEN_INDIRECT_STILL_TURN: f32 = PI / (SCREEN_INDIRECT_SECTORS * SCREEN_INDIRECT_MOST_HISTORY);
-// The least a kept texel counts for: one frame's share of a full history,
-// above the 0 of a texel that holds nothing.
-const SCREEN_INDIRECT_LEAST_COUNT: f32 = 1.0 / SCREEN_INDIRECT_MOST_HISTORY;
-// The texels the still share's deviation is taken over: DiligentFX
-// f26cfe5 SSAO_ComputeTemporalAccumulation.fx's 3x3 neighbourhood, as
-// ambient occlusion's history takes its own (AR-12).
-const SCREEN_INDIRECT_STATISTIC_TAPS: u32 = 9u;
 // The view depth ambient occlusion's pyramid gives the sky (view_depth's
 // clamp, the largest half float).
 const SCREEN_INDIRECT_SKY_DEPTH: f32 = 65504.0;
 // The Hilbert curve's tile, texels across: ambient occlusion's table.
 const SCREEN_INDIRECT_HILBERT_WIDTH: u32 = 64u;
-// Four cardinal neighbours and four corners (AR-12).
-const SCREEN_INDIRECT_DENOISE_NEIGHBOURS: u32 = 8u;
-// What a texel itself weighs in a denoise pass: XeGTAO_Denoise's blurAmount,
-// DenoiseBlurBeta (XeGTAO.h 189: 1.2) in the last pass and a fifth of it in
-// those before (XeGTAO.hlsli 736).
-const SCREEN_INDIRECT_DENOISE_LAST: f32 = 1.2;
-const SCREEN_INDIRECT_DENOISE_BETWEEN: f32 = 0.24;
 const PI: f32 = 3.1415926535897932384626433832795;
 const HALF_PI: f32 = 1.57079632679489661923;
 
@@ -122,40 +89,32 @@ const HALF_PI: f32 = 1.57079632679489661923;
 @group(0) @binding(1) var depth_pyramid: texture_2d<f32>;
 @group(0) @binding(2) var normals: texture_2d<f32>;
 @group(0) @binding(3) var lit_color: texture_2d<f32>;
-@group(0) @binding(5) var hilbert_lut: texture_2d<u32>;
-@group(0) @binding(6) var gathered_out: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(7) var edges_out: texture_storage_2d<r32uint, write>;
-@group(0) @binding(8) var gathered: texture_2d<f32>;
-@group(0) @binding(9) var edges: texture_2d<u32>;
-@group(0) @binding(10) var denoised_out: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(11) var denoised: texture_2d<f32>;
-@group(0) @binding(12) var depth: texture_depth_2d;
-@group(0) @binding(13) var motion: texture_2d<f32>;
-@group(0) @binding(14) var kept: texture_2d<u32>;
-@group(0) @binding(15) var kept_out: texture_storage_2d<rgba32uint, write>;
-@group(0) @binding(16) var<uniform> kept_view: ScreenIndirectView;
-@group(0) @binding(17) var sources_out0: texture_storage_2d<rgba32uint, write>;
-@group(0) @binding(18) var sources_out1: texture_storage_2d<rgba32uint, write>;
-@group(0) @binding(19) var sources_out2: texture_storage_2d<rgba32uint, write>;
-@group(0) @binding(20) var sources_out3: texture_storage_2d<rgba32uint, write>;
-@group(0) @binding(21) var sources: texture_2d<u32>;
-// The moving hits' share, gathered and denoised beside the still hits'.
-@group(0) @binding(22) var gathered_moving_out: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(23) var gathered_moving: texture_2d<f32>;
-@group(0) @binding(24) var denoised_moving_out: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(25) var denoised_moving: texture_2d<f32>;
-// The still hits' accumulated light and coverage, texel for texel beside
-// the kept result, which holds it with the frame's moving share added.
-@group(0) @binding(26) var settled: texture_2d<f32>;
-@group(0) @binding(27) var settled_out: texture_storage_2d<rgba16float, write>;
-// The still hits' share under the soft denoise level, which stands for the
-// sharp one where the history counts for little (accumulate).
-@group(0) @binding(28) var soft_out: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(29) var soft: texture_2d<f32>;
-// The frames the accumulated coverage's history counts for, texel for texel
-// beside the kept result, whose own count is the light's.
-@group(0) @binding(30) var coverage_counts: texture_2d<f32>;
-@group(0) @binding(31) var coverage_count_out: texture_storage_2d<r32float, write>;
+@group(0) @binding(4) var hilbert_lut: texture_2d<u32>;
+@group(0) @binding(5) var sources_out0: texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(6) var sources_out1: texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(7) var sources_out2: texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(8) var sources_out3: texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(9) var sources: texture_2d<u32>;
+// The frame's gather, light in rgb and coverage in a.
+@group(0) @binding(10) var gathered_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(11) var gathered: texture_2d<f32>;
+@group(0) @binding(12) var motion: texture_2d<f32>;
+@group(0) @binding(13) var kept: texture_2d<u32>;
+@group(0) @binding(14) var<uniform> kept_view: ScreenIndirectView;
+// What the accumulation keeps beside the kept result, texel for texel (the
+// kept result holds each texel's receiver and count): the accumulated
+// gather, unfiltered, and the neighbourhood's moments (Moments).
+@group(0) @binding(15) var history: texture_2d<f32>;
+@group(0) @binding(16) var moments: texture_2d<u32>;
+@group(0) @binding(17) var history_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(18) var moments_out: texture_storage_2d<rgba32uint, write>;
+// What the filter's passes read beside the light: each texel's receiver,
+// the mean that guides them and the frames accumulated (Guide).
+@group(0) @binding(19) var guide_out: texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(20) var guide: texture_2d<u32>;
+@group(0) @binding(21) var filter_light: texture_2d<f32>;
+@group(0) @binding(22) var filtered_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(23) var kept_out: texture_storage_2d<rgba32uint, write>;
 
 // Bevy 9d12036 crates/bevy_pbr/src/render/rgb9e5.wesl (MIT,
 // src/LICENSE-bevy.txt): EXT_texture_shared_exponent's shared-exponent
@@ -185,19 +144,9 @@ fn rgb9e5_to_vec3(v: u32) -> vec3<f32> {
     return vec3(f32(v & 511u), f32((v >> 9u) & 511u), f32((v >> 18u) & 511u)) * scale;
 }
 
-fn mip_size(mip: u32) -> vec2<u32> {
-    return max(vec2(1u), p.size >> vec2(mip));
-}
 // The pyramid's view depth at full-size pixel `q`.
 fn receiver_depth(q: vec2<i32>) -> f32 {
     return textureLoad(depth_pyramid, clamp(q, vec2(0), vec2<i32>(p.size) - 1), 0).x;
-}
-// The pyramid's view depth of `mip` at `uv`, the texel that holds it, as
-// SSRTCS.compute's point-sampled GetLinearDepth.
-fn sample_depth(uv: vec2<f32>, mip: u32) -> f32 {
-    let size = mip_size(mip);
-    let q = clamp(vec2<i32>(floor(uv * vec2<f32>(size))), vec2(0), vec2<i32>(size) - 1);
-    return textureLoad(depth_pyramid, q, i32(mip)).x;
 }
 // The point at `uv` and view depth `z` in XeGTAO's view space (x right, y
 // up, z forward), the raster jitter undone, as ambient occlusion's position.
@@ -213,111 +162,132 @@ fn view_normal(world: vec3<f32>) -> vec3<f32> {
 fn receiver_pixel(id: vec2<u32>) -> vec2<u32> {
     return min(id * 2u, p.size - 1u);
 }
-// How far the surface at full-size pixel `q` moved in the world over the
-// last frame, in this frame's view space as `position` has it: where it
-// lies now, carried into the kept frame's view space as a point that kept
-// still would be (Params.to_kept), less where the G-buffer's motion says it
-// lay there. Nothing for the sky, for a surface whose motion is invalid (on
-// or behind the kept frame's camera), and in a frame that restarts, which
-// has no kept frame. The G-buffer's motion is between unjittered positions,
-// so the pixel's own is taken unjittered, from its point.
-fn surface_step(q: vec2<i32>) -> vec3<f32> {
-    let z = receiver_depth(q);
-    let velocity = textureLoad(motion, clamp(q, vec2(0), vec2<i32>(p.size) - 1), 0);
-    if p.reset != 0u || velocity.w <= 0.0 || z >= SCREEN_INDIRECT_SKY_DEPTH || z + velocity.z <= 0.0 {
-        return vec3(0.0);
-    }
-    let now = position((vec2<f32>(q) + 0.5) * p.pixel_size, z);
-    let unjittered = now.xy / (z * p.ndc_mul) + 0.5;
-    let then = screen_indirect_position(kept_view, unjittered - velocity.xy, z + velocity.z);
-    let moved = (p.to_kept * vec4(now.xy, -now.z, 1.0)).xyz - then;
-    // The kept frame's view space back to this frame's: the rotation's
-    // transpose.
-    let back = moved * mat3x3(p.to_kept[0].xyz, p.to_kept[1].xyz, p.to_kept[2].xyz);
-    return vec3(back.xy, -back.z);
-}
-// An angle from its cosine, exactly: SSRTCS.compute's GTAOFastAcos
-// (Lagarde's polynomial) errs by up to 0.008 rad between its ends, so off
-// the view axis a receiver's own tangent plane, whose samples lie on its
-// horizon, covered a sliver of its horizon sectors.
-fn horizon_acos(x: f32) -> f32 {
-    return acos(clamp(x, -1.0, 1.0));
-}
-// The integral over a slice's in-plane angle `alpha` from its projected
-// normal, from `low` to `high`, of cos(alpha) * sin(alpha + gamma), gamma
-// the projected normal's signed angle from the view vector: the measure
-// XeGTAO's arcs evaluate (XeGTAO.hlsli, the iarc terms), here per sector
-// interval (D-65). F(alpha) = (2 alpha sin(gamma) - cos(2 alpha + gamma)) / 4
-// differenced, written as (w sin(gamma) + sin(low + high + gamma) sin(w)) / 2
-// with w = high - low, which does not cancel over a narrow interval.
-fn slice_measure(low: f32, high: f32, gamma: f32) -> f32 {
-    let width = high - low;
-    return (width * sin(gamma) + sin(low + high + gamma) * sin(width)) / 2.0;
+// The centre of half-size texel `texel`'s receiver, in UV.
+fn receiver_uv(texel: vec2<i32>) -> vec2<f32> {
+    return (vec2<f32>(receiver_pixel(vec2<u32>(texel))) + 0.5) * p.pixel_size;
 }
 
-// The bounce sources: the lit colour and view-space normal the march
-// reads, at half the render size and SCREEN_INDIRECT_SOURCE_MIPS levels,
-// each texel the mean of the four below it, as SSRTCS.compute reads its
-// light and normal pyramids at the depth's mip (HorizonSampling,
-// _LightPyramidTexture and _NormalPyramidTexture at mipLevelOffset) and
-// Godot b130438 reads a mipmapped copy of the frame (ss_effects.cpp
+// The bounce sources: what a march sample past its nearest steps stands
+// for, at half the render size and SCREEN_INDIRECT_SOURCE_MIPS levels, each
+// texel made of the four below it, as SSRTCS.compute reads its light and
+// normal pyramids at the depth's mip (HorizonSampling, _LightPyramidTexture
+// and _NormalPyramidTexture at mipLevelOffset) and Godot b130438 reads a
+// mipmapped copy of the frame (ss_effects.cpp
 // copy_internal_texture_to_last_frame, ssil.glsl 211). Packed in one
 // Rgba32Uint texel, read with one load: the colour shared-exponent, the
-// normal octahedral, two signed 16-bit coordinates, and how far the surface
-// moved in the world over the last frame (surface_step), three half floats,
-// by which a hit is told from one that keeps still beside its receiver.
-const SCREEN_INDIRECT_SOURCE_MIPS: u32 = 4u;
-// The full-size pixels a level-0 source texel is the mean of (AR-12).
+// normal octahedral in two signed 16-bit coordinates, the view depth, and
+// where in the texel the surface at that depth lies, in two unsigned 16-bit
+// coordinates.
+//
+// The colour is the mean over the texel's area, so a level holds the light
+// the frame does; the sky's share of it is black, since the sky is no
+// surface a march can reach. The normal and the depth are those of what
+// gives the texel its light: the normal the children's mean by luminance,
+// and the depth the brightest child's where one stands out, so an emitter
+// smaller than the texel stays where it is, and otherwise XeGTAO's filter of
+// the children's (xegtao_depth_filter_weights), which leans to the farthest
+// and never brings a plane's texel in front of the plane. A depth stands at
+// the point it was read at: the brightest child's own, down to its pixel's
+// centre, and the texel's centre otherwise, so a march sample of a plane lies
+// on the plane whatever its slope and whatever is drawn on it.
+// The texels a source texel is made of (AR-12).
 const SCREEN_INDIRECT_SOURCE_CHILDREN: u32 = 4u;
+// A child stands out where its luminance is more than this many times the
+// dimmest child's, and above SCREEN_INDIRECT_LEAST_EMITTER.
+const SCREEN_INDIRECT_EMITTER_CONTRAST: f32 = 2.0;
+const SCREEN_INDIRECT_LEAST_EMITTER: f32 = 1e-4;
 struct Source {
     color: vec3<f32>,
+    // SCREEN_INDIRECT_SKY_DEPTH where every pixel the texel covers is sky.
+    depth: f32,
     normal: vec3<f32>,
-    step: vec3<f32>,
+    // Where in the texel the surface at `depth` lies, each coordinate in
+    // [0, 1].
+    at: vec2<f32>,
+}
+// A texel with no surface in it.
+fn sky_source() -> Source {
+    return Source(vec3(0.0), SCREEN_INDIRECT_SKY_DEPTH, vec3(0.0, 0.0, -1.0), vec2(0.5));
 }
 fn pack_source(source: Source) -> vec4<u32> {
-    let normal = select(source.normal / length(source.normal), vec3(0.0, 0.0, -1.0), dot(source.normal, source.normal) <= 0.0);
-    return vec4(vec3_to_rgb9e5(source.color), pack2x16snorm(gbuffer_octahedral_encode(normal)), pack2x16float(source.step.xy), pack2x16float(vec2(source.step.z, 0.0)));
+    return vec4(vec3_to_rgb9e5(source.color), pack2x16snorm(gbuffer_octahedral_encode(source.normal)), bitcast<u32>(source.depth), pack2x16unorm(source.at));
 }
-// The source at depth mip `mip`'s footprint about `uv`: the source level
-// one below it, half the render size being the first.
-fn load_source(uv: vec2<f32>, mip: u32) -> Source {
-    let level = max(mip, 1u) - 1u;
-    // The texture owns every level's size (screen_indirect.rs Targets).
-    let size = textureDimensions(sources, level);
-    let texel = clamp(vec2<i32>(uv * vec2<f32>(p.size) / f32(2u << level)), vec2(0), vec2<i32>(size) - 1);
-    let packed = textureLoad(sources, texel, i32(level));
-    return Source(rgb9e5_to_vec3(packed.x), gbuffer_octahedral_decode(unpack2x16snorm(packed.y)), vec3(unpack2x16float(packed.z), unpack2x16float(packed.w).x));
+// The source of full-size pixel `q`.
+fn pixel_source(q: vec2<i32>) -> Source {
+    let at = clamp(q, vec2(0), vec2<i32>(p.size) - 1);
+    let z = textureLoad(depth_pyramid, at, 0).x;
+    if z >= SCREEN_INDIRECT_SKY_DEPTH {
+        return sky_source();
+    }
+    return Source(textureLoad(lit_color, at, 0).rgb, z, view_normal(gbuffer_base_normal(textureLoad(normals, at, 0))), vec2(0.5));
+}
+// The source texel made of `children`: its upper left, upper right, lower
+// left and lower right quarters.
+fn merge_sources(children: array<Source, 4>) -> Source {
+    var color = vec3(0.0);
+    var lit_normal = vec3(0.0);
+    var mean_normal = vec3(0.0);
+    var depths = vec4(0.0);
+    var surfaces = vec4(0.0);
+    var farthest = 0.0;
+    var brightest = -1.0;
+    var brightest_depth = 0.0;
+    var brightest_at = vec2(0.5);
+    var dimmest = 3.4e38;
+    for (var i = 0u; i < SCREEN_INDIRECT_SOURCE_CHILDREN; i++) {
+        let child = children[i];
+        if child.depth >= SCREEN_INDIRECT_SKY_DEPTH {
+            continue;
+        }
+        let light = luminance(child.color);
+        color += child.color;
+        lit_normal += light * child.normal;
+        mean_normal += child.normal;
+        depths[i] = child.depth;
+        surfaces[i] = 1.0;
+        farthest = max(farthest, child.depth);
+        if light > brightest || (light == brightest && child.depth > brightest_depth) {
+            brightest = light;
+            brightest_depth = child.depth;
+            brightest_at = (vec2(f32(i & 1u), f32(i >> 1u)) + child.at) * 0.5;
+        }
+        dimmest = min(dimmest, light);
+    }
+    if farthest <= 0.0 {
+        return sky_source();
+    }
+    var normal = lit_normal;
+    if dot(normal, normal) <= 0.0 {
+        normal = mean_normal;
+    }
+    normal = select(normalize(normal), vec3(0.0, 0.0, -1.0), dot(normal, normal) <= 0.0);
+    var depth = brightest_depth;
+    var at = brightest_at;
+    if !(brightest > SCREEN_INDIRECT_EMITTER_CONTRAST * dimmest && brightest > SCREEN_INDIRECT_LEAST_EMITTER) {
+        let weights = surfaces * xegtao_depth_filter_weights(depths, farthest, p.radius);
+        depth = dot(weights, depths) / dot(weights, vec4(1.0));
+        at = vec2(0.5);
+    }
+    return Source(color * 0.25, depth, normal, at);
 }
 var<workgroup> source_tile: array<array<Source, 8>, 8>;
-fn tile_mean(at: vec2<u32>, stride: u32) -> Source {
-    let a = source_tile[at.x][at.y];
-    let b = source_tile[at.x + stride][at.y];
-    let c = source_tile[at.x][at.y + stride];
-    let d = source_tile[at.x + stride][at.y + stride];
-    return Source((a.color + b.color + c.color + d.color) * 0.25, a.normal + b.normal + c.normal + d.normal, (a.step + b.step + c.step + d.step) * 0.25);
+fn merge_tile(at: vec2<u32>, stride: u32) -> Source {
+    return merge_sources(array(source_tile[at.x][at.y], source_tile[at.x + stride][at.y], source_tile[at.x][at.y + stride], source_tile[at.x + stride][at.y + stride]));
 }
 // Each 8x8 group builds an 8x8 tile of level 0 from the full-size targets
 // and its 4x4, 2x2 and 1x1 above it, through workgroup memory, as XeGTAO's
 // depth prefilter builds its mips.
 @compute @workgroup_size(8, 8)
 fn prefilter_sources(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_id) local: vec3<u32>) {
-    var color = vec3(0.0);
-    var normal = vec3(0.0);
-    var step = vec3(0.0);
-    for (var corner = 0u; corner < SCREEN_INDIRECT_SOURCE_CHILDREN; corner++) {
-        let q = vec2<i32>(min(id.xy * 2u + vec2(corner & 1u, corner >> 1u), p.size - 1u));
-        color += textureLoad(lit_color, q, 0).rgb;
-        normal += view_normal(gbuffer_base_normal(textureLoad(normals, q, 0)));
-        step += surface_step(q);
-    }
-    var source = Source(color * 0.25, normal, step * 0.25);
+    let q = vec2<i32>(id.xy * 2u);
+    var source = merge_sources(array(pixel_source(q), pixel_source(q + vec2(1, 0)), pixel_source(q + vec2(0, 1)), pixel_source(q + vec2(1, 1))));
     if all(id.xy < textureDimensions(sources_out0)) {
         textureStore(sources_out0, id.xy, pack_source(source));
     }
     source_tile[local.x][local.y] = source;
     workgroupBarrier();
     if all(local.xy % vec2(2u) == vec2(0u)) {
-        source = tile_mean(local.xy, 1u);
+        source = merge_tile(local.xy, 1u);
         if all(id.xy / 2u < textureDimensions(sources_out1)) {
             textureStore(sources_out1, id.xy / 2u, pack_source(source));
         }
@@ -328,7 +298,7 @@ fn prefilter_sources(@builtin(global_invocation_id) id: vec3<u32>, @builtin(loca
     }
     workgroupBarrier();
     if all(local.xy % vec2(4u) == vec2(0u)) {
-        source = tile_mean(local.xy, 2u);
+        source = merge_tile(local.xy, 2u);
         if all(id.xy / 4u < textureDimensions(sources_out2)) {
             textureStore(sources_out2, id.xy / 4u, pack_source(source));
         }
@@ -339,11 +309,162 @@ fn prefilter_sources(@builtin(global_invocation_id) id: vec3<u32>, @builtin(loca
     }
     workgroupBarrier();
     if all(local.xy == vec2(0u)) {
-        source = tile_mean(local.xy, 4u);
+        source = merge_tile(local.xy, 4u);
         if all(id.xy / 8u < textureDimensions(sources_out3)) {
             textureStore(sources_out3, id.xy / 8u, pack_source(source));
         }
     }
+}
+
+// What a march sample `uv` stands for at level `mip`: its view-space point,
+// where its depth was read (`Source.at`, not `uv` at that depth, so a
+// plane's samples lie on the plane whatever its slope), and what the gather
+// needs to read its light and normal only if the sample uncovers a sector.
+struct SampleHit {
+    position: vec3<f32>,
+    depth: f32,
+    // Full-size pixel at level 0; packed bounce source past it.
+    pixel: vec2<i32>,
+    packed: vec4<u32>,
+}
+fn sample_hit(uv: vec2<f32>, mip: u32) -> SampleHit {
+    if mip == 0u {
+        let q = clamp(vec2<i32>(uv * vec2<f32>(p.size)), vec2(0), vec2<i32>(p.size) - 1);
+        let z = textureLoad(depth_pyramid, q, 0).x;
+        return SampleHit(position((vec2<f32>(q) + 0.5) * p.pixel_size, z), z, q, vec4(0u));
+    }
+    let level = mip - 1u;
+    // The texture owns every level's size (screen_indirect.rs Targets).
+    let size = textureDimensions(sources, level);
+    let across = f32(2u << level);
+    let texel = clamp(vec2<i32>(uv * vec2<f32>(p.size) / across), vec2(0), vec2<i32>(size) - 1);
+    let packed = textureLoad(sources, texel, i32(level));
+    let z = bitcast<f32>(packed.z);
+    let at = unpack2x16unorm(packed.w);
+    return SampleHit(position((vec2<f32>(texel) + at) * across * p.pixel_size, z), z, vec2(0), packed);
+}
+fn sample_color(hit: SampleHit, mip: u32) -> vec3<f32> {
+    if hit.depth >= SCREEN_INDIRECT_SKY_DEPTH {
+        return vec3(0.0);
+    }
+    if mip == 0u {
+        return textureLoad(lit_color, hit.pixel, 0).rgb;
+    }
+    return rgb9e5_to_vec3(hit.packed.x);
+}
+fn sample_normal(hit: SampleHit, mip: u32) -> vec3<f32> {
+    if mip == 0u {
+        return view_normal(gbuffer_base_normal(textureLoad(normals, hit.pixel, 0)));
+    }
+    return gbuffer_octahedral_decode(unpack2x16snorm(hit.packed.y));
+}
+
+// A slice of a receiver's hemisphere: the half plane pair through its view
+// vector at screen angle `phi` (Jimenez et al. 2016; XeGTAO.hlsli's slice
+// setup, as ambient occlusion's). In it a direction is the angle alpha from
+// the receiver's normal projected into the slice, and what GTAO integrates
+// over the slice is `projected_length` times the integral of cos(alpha) *
+// |sin(alpha + gamma)| over alpha in [-PI / 2, PI / 2], gamma the projected
+// normal's signed angle from the view vector: `total`, gamma * sin(gamma) +
+// cos(gamma). Over phi the mean of `projected_length * total` is 1, the
+// cosine-weighted hemisphere over PI.
+struct Slice {
+    // A pixel's step along the slice, in UV (y down).
+    omega: vec2<f32>,
+    projected_length: f32,
+    gamma: f32,
+    sin_gamma: f32,
+    total: f32,
+    // Precomputed antiderivative constants for slice_measure_below:
+    // lowest = F(-PI/2), turn = F(-PI/2) - 2*F(-gamma), inv_total = 1/total.
+    lowest: f32,
+    turn: f32,
+    inv_total: f32,
+}
+fn slice_angles(gamma: f32) -> Slice {
+    let s = sin(gamma);
+    let c = cos(gamma);
+    let total = gamma * s + c;
+    let lowest = 0.25 * (-PI * s + c);
+    let turn = 0.25 * ((4.0 * gamma - PI) * s + 3.0 * c);
+    return Slice(vec2(0.0), 1.0, gamma, s, total, lowest, turn, 1.0 / total);
+}
+fn slice_of(view_vec: vec3<f32>, normal: vec3<f32>, phi: f32) -> Slice {
+    let direction = vec3(cos(phi), sin(phi), 0.0);
+    let ortho = direction - dot(direction, view_vec) * view_vec;
+    let axis = normalize(cross(ortho, view_vec));
+    let projected = normal - axis * dot(normal, axis);
+    let projected_length = length(projected);
+    // A normal across the slice projects to nothing and weighs nothing;
+    // kept finite, as the accumulated light would keep a NaN.
+    let cos_norm = clamp(dot(projected, view_vec) / max(projected_length, 1e-6), 0.0, 1.0);
+    var slice = slice_angles(sign(dot(ortho, projected)) * acos(cos_norm));
+    slice.omega = vec2(direction.x, -direction.y) * p.pixel_size;
+    slice.projected_length = projected_length;
+    return slice;
+}
+// An antiderivative of cos(alpha) * sin(alpha + gamma): XeGTAO's arcs
+// (XeGTAO.hlsli, the iarc terms) before their limits are put in.
+fn slice_antiderivative(alpha: f32, slice: Slice) -> f32 {
+    return 0.25 * (2.0 * alpha * slice.sin_gamma - cos(2.0 * alpha + slice.gamma));
+}
+// The slice's measure below `alpha`: the integral of cos(t) * |sin(t +
+// gamma)| from -PI / 2 to `alpha`, which rises from 0 to `slice.total`. The
+// sine turns at t = -gamma, the view vector.
+fn slice_measure_below(alpha: f32, slice: Slice) -> f32 {
+    let here = slice_antiderivative(alpha, slice);
+    if alpha <= -slice.gamma {
+        return slice.lowest - here;
+    }
+    return slice.turn + here;
+}
+// The in-slice angles, from the receiver's `normal` projected into the
+// slice toward +omega, of a sample `delta` from the receiver and of its
+// surface SCREEN_INDIRECT_THICKNESS behind it, kept within the hemisphere;
+// `toward` is 1 for a sample on the slice's +omega side and -1 on the other.
+// Each is the direction's angle from the view vector less the projected
+// normal's, as Bevy's and XeGTAO's horizons are, measured in the sample's
+// own slice, the plane through the view vector and the sample: a sample
+// stands where its depth was read (sample_hit), off the line the march
+// steps along, and measured in the march's slice a surface in the receiver's
+// tangent plane off that line would rise above the horizon or sink below
+// it. In its own it lies on it, whatever the plane's slope. An angle from
+// the view vector lies in [0, PI] on the sample's side, so what lies behind
+// a sample never turns up on the receiver's other side.
+fn slice_alphas(view_vec: vec3<f32>, normal: vec3<f32>, normal_dot_v: f32, delta: vec3<f32>, toward: f32) -> vec2<f32> {
+    let along = dot(delta, view_vec);
+    let out = delta - view_vec * along;
+    let across = length(out);
+    // The projected normal's angle from the view vector toward the sample,
+    // within a right angle as slice_of's is. Guard (0, 0) against back-facing
+    // or grazing receivers whose normal is orthogonal to `out`.
+    let numer = dot(normal, out);
+    let denom = normal_dot_v * across;
+    let gamma = select(clamp(atan2(numer, denom), -HALF_PI, HALF_PI), 0.0, numer == 0.0 && denom == 0.0);
+    let horizons = vec2(atan2(across, along), atan2(across, along - SCREEN_INDIRECT_THICKNESS));
+    return toward * clamp(horizons - vec2(gamma), vec2(-HALF_PI), vec2(HALF_PI));
+}
+// The sectors of a slice between the in-slice angles `alphas`, one bit
+// each. A sector is 1 / SCREEN_INDIRECT_SECTORS of the slice's measure, so
+// every sector weighs the same; sector k is covered where the point (k + 1
+// - `rounding`) / SCREEN_INDIRECT_SECTORS of the measure lies between the
+// two, so with `rounding` uniform in [0, 1) the sectors covered are, on
+// average, exactly the measure between them, however narrow, and those of
+// several samples that of their union.
+fn slice_sectors(alphas: vec2<f32>, slice: Slice, rounding: f32) -> u32 {
+    let low = slice_measure_below(min(alphas.x, alphas.y), slice);
+    let high = slice_measure_below(max(alphas.x, alphas.y), slice);
+    let shares = clamp(vec2(low, high) * slice.inv_total, vec2(0.0), vec2(1.0));
+    let bounds = min(vec2<u32>(shares * f32(SCREEN_INDIRECT_SECTORS) + rounding), vec2(SCREEN_INDIRECT_SECTORS));
+    if bounds.y <= bounds.x {
+        return 0u;
+    }
+    return insertBits(0u, 0xFFFFFFFFu, bounds.x, bounds.y - bounds.x);
+}
+// The rounding a texel's slices take (slice_sectors): a third dimension
+// beside the two xegtao_noise gives its Hilbert index, by the golden ratio.
+fn rounding_noise(hilbert_index: u32, frame: u32) -> f32 {
+    return fract(0.5 + f32(hilbert_index + 288u * (frame % 64u)) * 0.6180339887498948482);
 }
 
 @compute @workgroup_size(8, 8)
@@ -355,330 +476,516 @@ fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
     let pixel = receiver_pixel(id.xy);
     let q = vec2<i32>(pixel);
     let z = receiver_depth(q);
-    // The edges toward the neighbouring texels' receivers, which the
-    // denoiser keeps from blurring across.
-    let neighbours = vec4(
-        receiver_depth(q + vec2(-2, 0)),
-        receiver_depth(q + vec2(2, 0)),
-        receiver_depth(q + vec2(0, -2)),
-        receiver_depth(q + vec2(0, 2)),
-    );
-    textureStore(edges_out, texel, vec4(xegtao_pack_edges(xegtao_edges(z, neighbours)), 0u, 0u, 0u));
     // The sky receives nothing.
     if z >= SCREEN_INDIRECT_SKY_DEPTH {
         textureStore(gathered_out, texel, vec4(0.0));
-        textureStore(gathered_moving_out, texel, vec4(0.0));
         return;
     }
     let uv = (vec2<f32>(pixel) + 0.5) * p.pixel_size;
     let center = position(uv, z);
     let view_vec = normalize(-center);
     let normal = view_normal(gbuffer_base_normal(textureLoad(normals, q, 0)));
-    let local_noise = xegtao_noise(textureLoad(hilbert_lut, id.xy % vec2(SCREEN_INDIRECT_HILBERT_WIDTH), 0).x, p.noise_index);
+    let normal_dot_v = max(dot(normal, view_vec), 0.0);
+    let radius_sq = p.radius * p.radius;
+    let hilbert_index = textureLoad(hilbert_lut, id.xy % vec2(SCREEN_INDIRECT_HILBERT_WIDTH), 0).x;
+    let local_noise = xegtao_noise(hilbert_index, p.noise_index);
+    let local_rounding = rounding_noise(hilbert_index, p.noise_index);
     let slices = min(p.slices, SCREEN_INDIRECT_MOST_SLICES);
-    let steps = min(p.steps, SCREEN_INDIRECT_MOST_STEPS);
     // The radius at the receiver's depth in full-size pixels, projected
     // whole, as Bevy's and XeGTAO's are, so the search spans the reach that
     // cuts its samples; SSRT_HDRP.cs's _HalfProjScale halves it, and its
     // search spans half its radius across the view (D-65).
     let radius_pixels = p.radius / (z * p.ndc_mul.x * p.pixel_size.x);
-    let receiver_step = surface_step(q);
-    // Light in rgb and coverage in a: of the hits that keep still beside
-    // the receiver, as if no other were there, and of every hit; and the
-    // light of the hits that move, of every hit's the part that is theirs.
-    var still = vec4(0.0);
-    var emitted = vec3(0.0);
-    var whole = vec4(0.0);
-    for (var slice = 0u; slice < slices; slice++) {
-        let phi = (f32(slice) + local_noise.x) * PI / f32(slices);
-        let direction = vec3(cos(phi), sin(phi), 0.0);
-        // A pixel's step along the slice, in UV (y down).
-        let omega = vec2(direction.x, -direction.y) * p.pixel_size;
-        let ortho = direction - dot(direction, view_vec) * view_vec;
-        let axis = normalize(cross(ortho, view_vec));
-        let projected = normal - axis * dot(normal, axis);
-        let sign_norm = sign(dot(ortho, projected));
-        let projected_length = length(projected);
-        // A normal across the slice projects to nothing and weighs nothing;
-        // kept finite, as the kept light would keep a NaN.
-        let cos_norm = clamp(dot(projected, view_vec) / max(projected_length, 1e-6), 0.0, 1.0);
-        let gamma = sign_norm * horizon_acos(cos_norm);
-        // The projected normal's sector coordinate (Bevy's n).
-        let normal_sector = (HALF_PI - gamma) / PI;
+    // Light in rgb and coverage in a.
+    var sum = vec4(0.0);
+    for (var index = 0u; index < slices; index++) {
+        let slice = slice_of(view_vec, normal, (f32(index) + local_noise.x) * PI / f32(slices));
+        // What each sector of the slice weighs.
+        let sector = slice.projected_length * slice.total / f32(SCREEN_INDIRECT_SECTORS);
         // The slice's spacing noise, shared by its steps (SSRT3's
-        // initialRayStep), so its samples stay in order outward.
-        let jitter = fract(local_noise.y + f32(slice) * 0.6180339887498948482);
-        // The sectors every hit covered, and those the still hits did: a
-        // subset of them.
+        // initialRayStep), so its samples stay in order outward, and its
+        // rounding, each advanced by the golden ratio a slice.
+        let jitter = fract(local_noise.y + f32(index) * 0.6180339887498948482);
+        let rounding = fract(local_rounding + f32(index) * 0.6180339887498948482);
         var bitmask = 0u;
-        var still_mask = 0u;
         for (var side = 0u; side < SCREEN_INDIRECT_SIDES; side++) {
             // Bevy's sampling_direction: -1 toward +omega, 1 toward -omega.
             let sampling_direction = select(1.0, -1.0, side == 0u);
-            for (var step = 0u; step < steps; step++) {
-                // XeGTAO's spacing, which reaches the radius: SSRTCS.compute's
-                // stepRadius, radius / (steps + 1), never samples the last
-                // step of it.
-                let offset = xegtao_sample_s(step, steps, jitter, SCREEN_INDIRECT_SAMPLE_DISTRIBUTION_POWER, radius_pixels) * radius_pixels;
-                let sample_uv = uv - omega * offset * sampling_direction;
+            for (var step = 0u; step < SCREEN_INDIRECT_STEPS; step++) {
+                let offset = xegtao_sample_s(step, SCREEN_INDIRECT_STEPS, jitter, SCREEN_INDIRECT_SAMPLE_DISTRIBUTION_POWER, radius_pixels) * radius_pixels;
+                let sample_uv = uv - slice.omega * offset * sampling_direction;
                 // A sample off screen ends its side.
                 if any(sample_uv <= vec2(0.0)) || any(sample_uv >= vec2(1.0)) {
                     break;
                 }
-                let mip = min((step + 1u) / 2u, SCREEN_INDIRECT_LAST_MIP);
-                let delta = position(sample_uv, sample_depth(sample_uv, mip)) - center;
-                let distance = length(delta);
-                // Beyond the radius a sample covers nothing (D-65), the sky
-                // among them.
-                if distance > p.radius || distance <= 0.0 {
+                // XeGTAO's choice (XeGTAO.hlsli 438): coarser the farther.
+                let mip = u32(clamp(log2(offset) - SCREEN_INDIRECT_LEVEL_OFFSET, 0.0, f32(SCREEN_INDIRECT_LAST_MIP)));
+                let hit = sample_hit(sample_uv, mip);
+                if hit.depth >= SCREEN_INDIRECT_SKY_DEPTH {
                     continue;
                 }
-                let back = delta - view_vec * SCREEN_INDIRECT_THICKNESS;
-                var horizons = vec2(horizon_acos(dot(delta / distance, view_vec)), horizon_acos(dot(normalize(back), view_vec)));
-                horizons = clamp(vec2(normal_sector) - sampling_direction * horizons / PI, vec2(0.0), vec2(1.0));
-                horizons = select(horizons.xy, horizons.yx, sampling_direction >= 0.0);
-                let first = u32(horizons.x * SCREEN_INDIRECT_SECTORS);
-                let count = u32(ceil((horizons.y - horizons.x) * SCREEN_INDIRECT_SECTORS));
-                let sectors = insertBits(0u, 0xFFFFFFFFu, first, count);
-                // A hit that keeps still may cover sectors that only moving
-                // ones covered before it; one that covers none new to the
-                // still hits covers none new at all.
-                let uncovered_still = sectors & ~still_mask;
-                if uncovered_still == 0u {
+                let delta = hit.position - center;
+                let distance_sq = dot(delta, delta);
+                // Beyond the radius a sample covers nothing (D-65).
+                if distance_sq > radius_sq || distance_sq <= 0.0 {
                     continue;
                 }
-                let newly = countOneBits(sectors & ~bitmask);
-                bitmask |= sectors;
-                let total = countOneBits(sectors);
-                // The interval's slice measure, by the share of its sectors
-                // nothing nearer covered.
-                let alphas = (horizons - 0.5) * PI;
-                let measure = projected_length * abs(slice_measure(alphas.x, alphas.y, gamma));
-                let source = load_source(sample_uv, mip);
-                let facing = smoothstep(0.0, 0.1, -dot(source.normal, delta / distance));
-                let lit = vec4(facing * source.color, 1.0);
-                let share = measure * f32(newly) / f32(total);
-                whole += share * lit;
-                if length(source.step - receiver_step) <= distance * SCREEN_INDIRECT_STILL_TURN {
-                    still_mask |= sectors;
-                    still += measure * f32(countOneBits(uncovered_still)) / f32(total) * lit;
-                } else {
-                    emitted += share * lit.rgb;
+                // The sample's surface from its front to
+                // SCREEN_INDIRECT_THICKNESS behind it.
+                let alphas = slice_alphas(view_vec, normal, normal_dot_v, delta, -sampling_direction);
+                let newly = slice_sectors(alphas, slice, rounding) & ~bitmask;
+                if newly == 0u {
+                    continue;
                 }
+                bitmask |= newly;
+                let source_color = sample_color(hit, mip);
+                let source_normal = sample_normal(hit, mip);
+                let facing = smoothstep(0.0, 0.1, -dot(source_normal, delta * inverseSqrt(distance_sq)));
+                sum += f32(countOneBits(newly)) * sector * vec4(facing * source_color, 1.0);
             }
         }
     }
-    // One slice can cover more than the hemisphere's measure: each share's
-    // light kept within its brightest sample's, the moving hits' light as
-    // the whole it is part of.
-    whole /= f32(slices);
-    let settling = within_hemisphere(still / f32(slices)) + vec4(emitted / (f32(slices) * max(whole.a, 1.0)), 0.0);
-    textureStore(gathered_out, texel, settling);
-    textureStore(gathered_moving_out, texel, within_hemisphere(whole) - settling);
-}
-// One slice can cover more than the hemisphere's measure: `gathered`'s
-// light kept within the brightest sample's.
-fn within_hemisphere(gathered: vec4<f32>) -> vec4<f32> {
-    if gathered.a > 1.0 {
-        return vec4(gathered.rgb / gathered.a, 1.0);
-    }
-    return gathered;
+    // One slice may cover more than the hemisphere's measure, as much as
+    // another covers less: the mean over slices is exact, so coverage is not
+    // cut here (the kept result's coverage is, where it is packed). Clamp
+    // radiance to finite binary16 range so extreme HDR emitters never store
+    // +Inf into Rgba16Float and poison temporal variance with Inf - Inf.
+    let mean_gather = sum / f32(slices);
+    textureStore(gathered_out, texel, vec4(min(mean_gather.rgb, vec3(MAX_RGB9E5)), mean_gather.a));
 }
 
-fn gathered_at(q: vec2<i32>) -> vec4<f32> {
-    return textureLoad(gathered, clamp(q, vec2(0), vec2<i32>(p.half_size) - 1), 0);
+// How alike two receivers are, for the neighbourhood's statistics and the
+// filter: the first's distance from the second's tangent plane, over its
+// view depth, against Bevy's pixel_dissimilar threshold
+// (SCREEN_INDIRECT_PLANE_DISTANCE), which neither a silhouette nor a step
+// passes and a plane does whatever its slope, and SVGF's normal weight
+// (Schied et al. 2017, equation 4, sigma_n 128), which a crease does not.
+struct Receiver {
+    position: vec3<f32>,
+    normal: vec3<f32>,
 }
-fn gathered_moving_at(q: vec2<i32>) -> vec4<f32> {
-    return textureLoad(gathered_moving, clamp(q, vec2(0), vec2<i32>(p.half_size) - 1), 0);
+// The receiver of half-size texel `texel`, from its view-space normal and
+// view depth packed in `packed`.
+fn receiver_at(texel: vec2<i32>, packed: vec4<f32>) -> Receiver {
+    return Receiver(position(receiver_uv(texel), packed.w), packed.xyz);
 }
-fn soft_at(q: vec2<i32>) -> vec4<f32> {
-    return textureLoad(soft, clamp(q, vec2(0), vec2<i32>(p.half_size) - 1), 0);
-}
-fn denoised_moving_at(q: vec2<i32>) -> vec4<f32> {
-    return textureLoad(denoised_moving, clamp(q, vec2(0), vec2<i32>(p.half_size) - 1), 0);
-}
-fn edges_at(q: vec2<i32>) -> vec4<f32> {
-    return xegtao_unpack_edges(textureLoad(edges, clamp(q, vec2(0), vec2<i32>(p.half_size) - 1), 0).x);
-}
-// XeGTAO_Denoise's weights at half-size texel `q` (xegtao_kernels.wgsl).
-fn denoise_weights(q: vec2<i32>) -> XeGtaoDenoiseWeights {
-    return xegtao_denoise_weights(edges_at(q), edges_at(q + vec2(-1, 0)), edges_at(q + vec2(1, 0)), edges_at(q + vec2(0, -1)), edges_at(q + vec2(0, 1)));
-}
-// Neighbour `i` of a texel in XeGTAO_Denoise's order: its four cardinal
-// neighbours (left, right, top, bottom), then its four corners.
-fn denoise_neighbour(i: u32) -> vec2<i32> {
-    let offsets = array(vec2(-1, 0), vec2(1, 0), vec2(0, -1), vec2(0, 1), vec2(-1, -1), vec2(1, -1), vec2(-1, 1), vec2(1, 1));
-    return offsets[i];
-}
-fn denoise_weight(weights: XeGtaoDenoiseWeights, i: u32) -> f32 {
-    if i < 4u {
-        return weights.cardinal[i];
+fn alike(center: Receiver, other: Receiver) -> f32 {
+    let ndotn = dot(center.normal, other.normal);
+    // 0.85^128 is under 1e-9: creases and opposing normals skip the plane
+    // test and exp altogether.
+    if ndotn <= 0.85 {
+        return 0.0;
     }
-    return weights.corners[i - 4u];
+    var n = ndotn * ndotn;
+    n *= n;
+    n *= n;
+    n *= n;
+    n *= n;
+    n *= n;
+    n *= n;
+    let plane = abs(dot(center.normal, other.position - center.position));
+    return exp(-plane / (SCREEN_INDIRECT_PLANE_DISTANCE * center.position.z + 1e-5)) * n;
+}
+// The luminance of a light and its coverage: what the moments are kept of.
+fn pair(value: vec4<f32>) -> vec2<f32> {
+    return vec2(luminance(value.rgb), value.a);
 }
 
-// The first denoise pass: the still share's sharp level, one pass with
-// XeGTAO's last weight, which its history finishes, and the first of the
-// three passes of both shares' soft level.
+// The moments kept beside the accumulation, of the luminance and the
+// coverage of the gathers about the receiver. Of its neighbourhood, the 5x5
+// texels alike it: their mean over the accumulated frames (`mean`) and one
+// gather's variance about that mean (`variance`), kept as its deviation. Of
+// its surroundings, the 5x5 blocks alike it: their mean over the last few
+// frames, the fast history (`fast`), and over the accumulated frames
+// (`slow`), which the chart reads against each other. Four pairs of half
+// floats.
+struct Moments {
+    mean: vec2<f32>,
+    variance: vec2<f32>,
+    fast: vec2<f32>,
+    slow: vec2<f32>,
+}
+fn pack_moments(m: Moments) -> vec4<u32> {
+    return vec4(pack2x16float(m.mean), pack2x16float(sqrt(m.variance)), pack2x16float(m.fast), pack2x16float(m.slow));
+}
+fn unpack_moments(packed: vec4<u32>) -> Moments {
+    let deviation = unpack2x16float(packed.y);
+    return Moments(unpack2x16float(packed.x), deviation * deviation, unpack2x16float(packed.z), unpack2x16float(packed.w));
+}
+// What the filter reads of a texel beside its light, in one load: its
+// receiver (the view depth whole; the normal octahedral in two 12-bit
+// coordinates), the frames accumulated, to a fifteenth, in 8 bits beside
+// the normal, and of its neighbourhood's luminance and coverage the
+// accumulated mean that guides the filter and the accumulated value's
+// deviation, as pairs of half floats.
+struct Guide {
+    // The receiver's view-space normal and view depth.
+    receiver: vec4<f32>,
+    count: f32,
+    mean: vec2<f32>,
+    deviation: vec2<f32>,
+}
+// The frames a count's 8 bits hold a step of: SCREEN_INDIRECT_MOST_HISTORY
+// times it fits them.
+const SCREEN_INDIRECT_COUNT_STEPS: f32 = 15.0;
+fn pack_guide(g: Guide) -> vec4<u32> {
+    let normal = vec2<u32>(clamp(gbuffer_octahedral_encode(g.receiver.xyz) * 0.5 + 0.5, vec2(0.0), vec2(1.0)) * 4095.0 + 0.5);
+    let count = u32(clamp(g.count, 0.0, SCREEN_INDIRECT_MOST_HISTORY) * SCREEN_INDIRECT_COUNT_STEPS + 0.5);
+    return vec4(bitcast<u32>(g.receiver.w), normal.x | (normal.y << 12u) | (count << 24u), pack2x16float(g.mean), pack2x16float(g.deviation));
+}
+fn unpack_guide(packed: vec4<u32>) -> Guide {
+    let normal = vec2<f32>(vec2(packed.y, packed.y >> 12u) & vec2(4095u)) / 4095.0 * 2.0 - 1.0;
+    return Guide(vec4(gbuffer_octahedral_decode(normal), bitcast<f32>(packed.x)), f32(packed.y >> 24u) / SCREEN_INDIRECT_COUNT_STEPS, unpack2x16float(packed.z), unpack2x16float(packed.w));
+}
+
+// The group's texels and the four about it each way, the tile: what every
+// texel of the group takes its statistics over, in blocks of 2x2 texels,
+// one for each of the group's 64 invocations to load (AR-12).
+const SCREEN_INDIRECT_GROUP: u32 = 8u;
+const SCREEN_INDIRECT_APRON: u32 = 4u;
+const SCREEN_INDIRECT_TILE: u32 = 16u;
+const SCREEN_INDIRECT_BLOCK: u32 = 2u;
+const SCREEN_INDIRECT_BLOCK_TEXELS: u32 = 4u;
+// The texels across a neighbourhood, SVGF's 5x5 statistics, and the blocks
+// across a receiver's surroundings (5x5 blocks of 2x2 texels).
+const SCREEN_INDIRECT_NEIGHBOURHOOD: u32 = 5u;
+// The share of the fast history a frame's neighbourhood replaces (Zhdan
+// 2020, ReBLUR's fast history; a control chart's lambda). Of the rates, a
+// half sets a change furthest past the chart's noise in its first three
+// frames, which is when a history of SCREEN_INDIRECT_MOST_HISTORY frames
+// must let go (D-103).
+const SCREEN_INDIRECT_FAST_RATE: f32 = 0.5;
+// The control limits of the fast history about the accumulated mean, in
+// standard deviations: a control chart's warning limit, where the history
+// starts to count for less, and its action limit, where it counts for
+// nothing (SI-7).
+const SCREEN_INDIRECT_WARNING_DEVIATIONS: f32 = 2.0;
+const SCREEN_INDIRECT_ACTION_DEVIATIONS: f32 = 3.0;
+// A half float's step, as a share of what it holds: two means that far
+// apart are the same mean.
+const SCREEN_INDIRECT_HALF_STEP: f32 = 0.001;
+// Luminance and coverage of each tile texel (halving workgroup storage and
+// computing luminance once per texel instead of per tap).
+var<workgroup> tile_pairs: array<vec2<f32>, 256>;
+var<workgroup> tile_receivers: array<vec4<f32>, 256>;
+// Each block's first receiver and, of its texels alike that one, the sum
+// of their gathers' luminance and coverage (xy), their number (z) and the
+// sum of their weights' squares (w).
+var<workgroup> block_receivers: array<Receiver, 64>;
+var<workgroup> block_sums: array<vec4<f32>, 64>;
+
+// How far the fast history `quick`, a mean worth `samples` gathers, lies
+// from the accumulated mean `slow`, about which one gather's variance is
+// `variance`, in standard deviations. A gather is a sum of sectors found or
+// missed, a count, whose variance goes with its mean. Below the mean the
+// deviation over the standard deviation says how rare a run of misses is
+// (the chance of no find where n are expected is exp(-n), a normal tail's
+// at root n deviations); above it, where a few bright finds of a small
+// emitter set the fast history far out, that ratio overstates it and the
+// root of the Poisson deviance does not. The lesser of the two is taken,
+// which they are on those sides.
+fn chart_deviations(quick_in: vec2<f32>, slow_in: vec2<f32>, variance: vec2<f32>, samples: f32) -> vec2<f32> {
+    let quick = max(quick_in, vec2(0.0));
+    let slow = max(slow_in, vec2(0.0));
+    let step = SCREEN_INDIRECT_HALF_STEP * max(quick, slow) + 1e-6;
+    let a = quick + step;
+    let b = slow + step;
+    let deviance = 2.0 * b * (a * log(a / b) - a + b);
+    return sqrt(samples * max(min(deviance, (a - b) * (a - b)), vec2(0.0)) / (variance + step * step));
+}
+
+// The accumulation (SI-3 to SI-5, SI-7). Each texel's gather joins what the
+// last finished frame accumulated where its surface was then, at most
+// SCREEN_INDIRECT_MOST_HISTORY frames of it, as SVGF's does (Schied et al.
+// 2017, section 4.1).
+//
+// One texel's gather of one frame is a few sectors of one or two slices: a
+// small emitter or a thin occluder is found by one frame in many, so neither
+// that gather nor the frame's neighbourhood says whether the scene changed.
+// The mean of the receiver's surroundings over the last few frames does:
+// the fast history, an exponentially weighted mean at
+// SCREEN_INDIRECT_FAST_RATE of the gathers of the 5x5 blocks alike the
+// receiver, about a hundred texels (ReBLUR's fast history, Zhdan 2020), read
+// against the same mean over the accumulated frames as an EWMA control chart
+// reads a process against its target (Roberts 1959). Within the chart's
+// warning limit the history stands, so a still emitter keeps its light
+// through the frames that miss it. Past the action limit the scene has
+// changed and the history counts for nothing: the accumulation restarts from
+// the frame's gather, as it does where a surface is revealed, so what an
+// occluder or an emitter leaves behind goes with it. A history only ever
+// counts for less: no gather is drawn toward a mean that the chart chose,
+// and the chart holds nothing of the texel's own gather, so whatever it
+// decides, the accumulated light is a mean of gathers weighed by nothing
+// they hold.
 @compute @workgroup_size(8, 8)
-fn denoise(@builtin(global_invocation_id) id: vec3<u32>) {
-    if any(id.xy >= p.half_size) {
-        return;
+fn temporal(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_id) local: vec3<u32>) {
+    // The group's tile, through workgroup memory: every texel of it is read
+    // once, by the invocation whose block it is in, which sums the block.
+    let origin = vec2<i32>(id.xy - local.xy) - i32(SCREEN_INDIRECT_APRON);
+    let block = local.y * SCREEN_INDIRECT_GROUP + local.x;
+    var first = Receiver(vec3(0.0), vec3(0.0));
+    var sums = vec4(0.0);
+    for (var load = 0u; load < SCREEN_INDIRECT_BLOCK_TEXELS; load++) {
+        let within = local.xy * SCREEN_INDIRECT_BLOCK + vec2(load % SCREEN_INDIRECT_BLOCK, load / SCREEN_INDIRECT_BLOCK);
+        let at = origin + vec2<i32>(within);
+        // Outside the frame there is no receiver: the sky's stands for it.
+        var light = vec4(0.0);
+        var receiver = vec4(0.0, 0.0, 0.0, SCREEN_INDIRECT_SKY_DEPTH);
+        if all(at >= vec2(0)) && all(at < vec2<i32>(p.half_size)) {
+            let q_at = vec2<i32>(receiver_pixel(vec2<u32>(at)));
+            let z_at = textureLoad(depth_pyramid, q_at, 0).x;
+            if z_at < SCREEN_INDIRECT_SKY_DEPTH {
+                light = textureLoad(gathered, at, 0);
+                receiver = vec4(view_normal(gbuffer_base_normal(textureLoad(normals, q_at, 0))), z_at);
+            }
+        }
+        let entry = within.y * SCREEN_INDIRECT_TILE + within.x;
+        let p_light = pair(light);
+        tile_pairs[entry] = p_light;
+        tile_receivers[entry] = receiver;
+        if receiver.w < SCREEN_INDIRECT_SKY_DEPTH {
+            let other = receiver_at(at, receiver);
+            if sums.z <= 0.0 {
+                first = other;
+            }
+            let w = alike(first, other);
+            sums += vec4(w * p_light, w, w * w);
+        }
     }
-    let q = vec2<i32>(id.xy);
-    let weights = denoise_weights(q);
-    let still = gathered_at(q);
-    var sum = vec4(0.0);
-    var moving = gathered_moving_at(q) * SCREEN_INDIRECT_DENOISE_BETWEEN;
-    var weight = 0.0;
-    for (var i = 0u; i < SCREEN_INDIRECT_DENOISE_NEIGHBOURS; i++) {
-        let neighbour = denoise_weight(weights, i);
-        sum += neighbour * gathered_at(q + denoise_neighbour(i));
-        moving += neighbour * gathered_moving_at(q + denoise_neighbour(i));
-        weight += neighbour;
-    }
-    textureStore(denoised_out, q, (sum + still * SCREEN_INDIRECT_DENOISE_LAST) / (weight + SCREEN_INDIRECT_DENOISE_LAST));
-    textureStore(soft_out, q, (sum + still * SCREEN_INDIRECT_DENOISE_BETWEEN) / (weight + SCREEN_INDIRECT_DENOISE_BETWEEN));
-    textureStore(denoised_moving_out, q, moving / (weight + SCREEN_INDIRECT_DENOISE_BETWEEN));
-}
-
-// The soft level's second pass, from the first's results back into the
-// gather's targets.
-@compute @workgroup_size(8, 8)
-fn soften(@builtin(global_invocation_id) id: vec3<u32>) {
-    if any(id.xy >= p.half_size) {
-        return;
-    }
-    let q = vec2<i32>(id.xy);
-    let weights = denoise_weights(q);
-    var still = soft_at(q) * SCREEN_INDIRECT_DENOISE_BETWEEN;
-    var moving = denoised_moving_at(q) * SCREEN_INDIRECT_DENOISE_BETWEEN;
-    var weight = SCREEN_INDIRECT_DENOISE_BETWEEN;
-    for (var i = 0u; i < SCREEN_INDIRECT_DENOISE_NEIGHBOURS; i++) {
-        let neighbour = denoise_weight(weights, i);
-        still += neighbour * soft_at(q + denoise_neighbour(i));
-        moving += neighbour * denoised_moving_at(q + denoise_neighbour(i));
-        weight += neighbour;
-    }
-    textureStore(gathered_out, q, still / weight);
-    textureStore(gathered_moving_out, q, moving / weight);
-}
-
-// The soft level's last pass, from the second's results.
-@compute @workgroup_size(8, 8)
-fn denoise_soft(@builtin(global_invocation_id) id: vec3<u32>) {
-    if any(id.xy >= p.half_size) {
-        return;
-    }
-    let q = vec2<i32>(id.xy);
-    let weights = denoise_weights(q);
-    var still = gathered_at(q) * SCREEN_INDIRECT_DENOISE_LAST;
-    var moving = gathered_moving_at(q) * SCREEN_INDIRECT_DENOISE_LAST;
-    var weight = SCREEN_INDIRECT_DENOISE_LAST;
-    for (var i = 0u; i < SCREEN_INDIRECT_DENOISE_NEIGHBOURS; i++) {
-        let neighbour = denoise_weight(weights, i);
-        still += neighbour * gathered_at(q + denoise_neighbour(i));
-        moving += neighbour * gathered_moving_at(q + denoise_neighbour(i));
-        weight += neighbour;
-    }
-    textureStore(soft_out, q, still / weight);
-    textureStore(denoised_moving_out, q, moving / weight);
-}
-
-// The frames the still hits' coverage history may count for at half-size
-// `texel`, where the moving hits cover `moving` more. A hit that starts
-// moving takes its coverage out of the still hits' and one that stops puts
-// it in, so that history may be wrong by as much as the moving hits cover.
-// Averaging n frames leaves the coverage's noise at its variance over n,
-// and it is worth keeping them only while that is above the square of
-// what the history may be wrong by: n is the variance over the moving
-// coverage squared, the variance being that of the 3x3 texels about the
-// texel, as DiligentFX's history takes its deviation. With no moving
-// coverage it counts in full. Light needs none of this: a hit's light is
-// accumulated whether it moves or not.
-fn coverage_history(texel: vec2<i32>, moving: f32) -> f32 {
-    if moving == 0.0 {
-        return SCREEN_INDIRECT_MOST_HISTORY;
-    }
-    var mean = 0.0;
-    var square = 0.0;
-    for (var tap = 0u; tap < SCREEN_INDIRECT_STATISTIC_TAPS; tap++) {
-        let at = clamp(texel + vec2(i32(tap % 3u) - 1, i32(tap / 3u) - 1), vec2(0), vec2<i32>(p.half_size) - 1);
-        let sample = textureLoad(denoised, at, 0).a;
-        mean += sample;
-        square += sample * sample;
-    }
-    mean /= f32(SCREEN_INDIRECT_STATISTIC_TAPS);
-    let variance = max(square / f32(SCREEN_INDIRECT_STATISTIC_TAPS) - mean * mean, 0.0);
-    return min(variance / (moving * moving), SCREEN_INDIRECT_MOST_HISTORY);
-}
-
-@compute @workgroup_size(8, 8)
-fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
+    block_receivers[block] = first;
+    block_sums[block] = sums;
+    workgroupBarrier();
     if any(id.xy >= p.half_size) {
         return;
     }
     let texel = vec2<i32>(id.xy);
-    let pixel = receiver_pixel(id.xy);
-    let q = vec2<i32>(pixel);
-    if textureLoad(depth, q, 0) <= 0.0 {
-        // Nothing to keep at the sky.
-        textureStore(kept_out, texel, vec4(0u));
-        textureStore(settled_out, texel, vec4(0.0));
-        textureStore(coverage_count_out, texel, vec4(0.0));
+    let within = local.xy + SCREEN_INDIRECT_APRON;
+    let here = within.y * SCREEN_INDIRECT_TILE + within.x;
+    let packed = tile_receivers[here];
+    if packed.w >= SCREEN_INDIRECT_SKY_DEPTH {
+        // Nothing to keep at the sky; store the sky depth directly without
+        // passing a zero normal through octahedral encoding.
+        textureStore(history_out, texel, vec4(0.0));
+        textureStore(moments_out, texel, vec4(0u));
+        textureStore(guide_out, texel, vec4(bitcast<u32>(SCREEN_INDIRECT_SKY_DEPTH), 0u, 0u, 0u));
         return;
     }
-    let z = receiver_depth(q);
-    let world_normal = gbuffer_base_normal(textureLoad(normals, q, 0));
-    let moving = textureLoad(denoised_moving, texel, 0);
-    let worth = coverage_history(texel, moving.a);
-    // The sharp level relies on the history to finish it: where the
-    // coverage's history counts for less, the soft level's coverage stands
-    // in by as much.
-    var current = textureLoad(denoised, texel, 0);
-    current.a = mix(textureLoad(soft, texel, 0).a, current.a, worth / SCREEN_INDIRECT_MOST_HISTORY);
+    let center = receiver_at(texel, packed);
+    let current = textureLoad(gathered, texel, 0);
+    let current_pair = tile_pairs[here];
+    // The neighbourhood: the gather of the texels about this one and its
+    // square, by how alike each receiver is to this one, so neither an edge
+    // nor a crease enters them. The texel's own is left out, as below.
+    var weight = 0.0;
+    var sum = vec2(0.0);
+    var squares = vec2(0.0);
+    for (var tap = 0u; tap < SCREEN_INDIRECT_NEIGHBOURHOOD * SCREEN_INDIRECT_NEIGHBOURHOOD; tap++) {
+        let offset = vec2<i32>(vec2(tap % SCREEN_INDIRECT_NEIGHBOURHOOD, tap / SCREEN_INDIRECT_NEIGHBOURHOOD)) - 2;
+        if all(offset == vec2(0)) {
+            continue;
+        }
+        let entry = u32(i32(here) + offset.y * i32(SCREEN_INDIRECT_TILE) + offset.x);
+        let w = alike(center, receiver_at(texel + offset, tile_receivers[entry]));
+        let value = tile_pairs[entry];
+        weight += w;
+        sum += w * value;
+        squares += w * value * value;
+    }
+    // A texel with none alike about it stands for its own neighbourhood.
+    let alone = weight <= 1e-6;
+    let mean = select(sum / max(weight, 1e-6), current_pair, alone);
+    let mean_squares = select(squares / max(weight, 1e-6), current_pair * current_pair, alone);
+    // The surroundings: the blocks about this texel's, each by how alike its
+    // first receiver is to this one, less this texel's own gather, so what
+    // decides how much its history counts for (the chart) holds nothing of
+    // that history and a history is never set aside for what it holds.
+    let own = within / SCREEN_INDIRECT_BLOCK;
+    var wide = vec4(0.0);
+    for (var tap = 0u; tap < SCREEN_INDIRECT_NEIGHBOURHOOD * SCREEN_INDIRECT_NEIGHBOURHOOD; tap++) {
+        let offset = vec2<i32>(vec2(tap % SCREEN_INDIRECT_NEIGHBOURHOOD, tap / SCREEN_INDIRECT_NEIGHBOURHOOD)) - 2;
+        let entry = u32(i32(own.y * SCREEN_INDIRECT_GROUP + own.x) + offset.y * i32(SCREEN_INDIRECT_GROUP) + offset.x);
+        var block_sum = block_sums[entry];
+        if block_sum.z <= 0.0 {
+            continue;
+        }
+        if all(offset == vec2(0)) {
+            let mine = alike(block_receivers[entry], center);
+            block_sum = max(block_sum - vec4(mine * current_pair, mine, mine * mine), vec4(0.0));
+        }
+        let w = alike(center, block_receivers[entry]);
+        wide += vec4(w, w, w, w * w) * block_sum;
+    }
+    let apart_from_all = wide.z <= 1e-6;
+    let wide_mean = select(wide.xy / max(wide.z, 1e-6), mean, apart_from_all);
+    // The texels the surroundings' mean is worth.
+    let worth = select(wide.z * wide.z / max(wide.w, 1e-12), 1.0, apart_from_all);
+
     var value = current;
-    // The frames the light's history counts for, and the coverage's.
+    var kept_moments = Moments(mean, max(mean_squares - mean * mean, vec2(0.0)), wide_mean, wide_mean);
     var count = 1.0;
-    var coverage_count = 1.0;
+    let q = vec2<i32>(receiver_pixel(id.xy));
     let velocity = textureLoad(motion, q, 0);
-    let expected_depth = z + velocity.z;
-    let uv = (vec2<f32>(pixel) + 0.5) * p.pixel_size;
-    let previous_uv = uv - velocity.xy + p.jitter_delta;
+    let expected_depth = packed.w + velocity.z;
+    let previous_uv = receiver_uv(texel) - velocity.xy + p.jitter_delta;
     // No history behind the previous camera or off its screen (SI-4), as a
     // fragment's read (screen_indirect_read).
     let on_screen = all(previous_uv >= vec2(0.0)) && all(previous_uv <= vec2(1.0));
     if p.reset == 0u && velocity.w > 0.0 && expected_depth > 0.0 && on_screen {
+        let world_normal = gbuffer_base_normal(textureLoad(normals, q, 0));
         let previous = screen_indirect_position(kept_view, previous_uv, expected_depth);
         let taps = screen_indirect_taps(kept, kept_view, previous_uv, previous, kept_view.rotation * world_normal);
         if taps.weight > 0.0 {
-            // The accumulated share's history and its coverage's count,
-            // from the texels the kept result's read took, at their
-            // weights.
-            var history = vec4(0.0);
-            var kept_coverage_count = 0.0;
+            // What was kept beside the result, from the texels its read
+            // took, at their weights.
+            var accumulated = vec4(0.0);
+            var kept = Moments(vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0));
             for (var i = 0u; i < SCREEN_INDIRECT_TAPS; i++) {
                 if taps.weights[i] > 0.0 {
                     let tap = screen_indirect_tap(taps.base, i);
-                    history += taps.weights[i] * textureLoad(settled, tap, 0);
-                    kept_coverage_count += taps.weights[i] * textureLoad(coverage_counts, tap, 0).x;
+                    accumulated += taps.weights[i] * textureLoad(history, tap, 0);
+                    let tap_moments = unpack_moments(textureLoad(moments, tap, 0));
+                    kept.mean += taps.weights[i] * tap_moments.mean;
+                    kept.variance += taps.weights[i] * tap_moments.variance;
+                    kept.fast += taps.weights[i] * tap_moments.fast;
+                    kept.slow += taps.weights[i] * tap_moments.slow;
                 }
             }
-            count = min(taps.count + 1.0, SCREEN_INDIRECT_MOST_HISTORY);
-            coverage_count = min(min(kept_coverage_count, worth) + 1.0, SCREEN_INDIRECT_MOST_HISTORY);
-            value = vec4(mix(history.rgb, current.rgb, 1.0 / count), mix(history.a, current.a, 1.0 / coverage_count));
+            var kept_count = taps.count;
+            // The chart (SI-7): the fast history with the frame's
+            // surroundings against their accumulated mean. An EWMA at rate r
+            // of values of variance v has variance v * r / (2 - r), and the
+            // mean of n of them v / n.
+            let fast = mix(kept.fast, wide_mean, SCREEN_INDIRECT_FAST_RATE);
+            if !apart_from_all {
+                let samples = worth / (SCREEN_INDIRECT_FAST_RATE / (2.0 - SCREEN_INDIRECT_FAST_RATE) + 1.0 / max(kept_count, 1.0));
+                let apart = chart_deviations(fast, kept.slow, kept.variance, samples);
+                let rejected = clamp((max(apart.x, apart.y) - SCREEN_INDIRECT_WARNING_DEVIATIONS) / (SCREEN_INDIRECT_ACTION_DEVIATIONS - SCREEN_INDIRECT_WARNING_DEVIATIONS), 0.0, 1.0);
+                kept_count *= 1.0 - rejected;
+            }
+            count = min(kept_count + 1.0, SCREEN_INDIRECT_MOST_HISTORY);
+            value = mix(accumulated, current, 1.0 / count);
+            let slow = mix(kept.mean, mean, 1.0 / count);
+            // One gather's squared distance from the accumulated mean, over
+            // the neighbourhood.
+            let scatter = max(mean_squares - 2.0 * mean * slow + slow * slow, vec2(0.0));
+            kept_moments = Moments(slow, mix(kept.variance, scatter, 1.0 / count), fast, mix(kept.slow, wide_mean, 1.0 / count));
         }
     }
-    textureStore(settled_out, texel, value);
-    // The coverage kept counts next frame for no more than its history
-    // did now.
-    textureStore(coverage_count_out, texel, vec4(max(min(coverage_count, worth), SCREEN_INDIRECT_LEAST_COUNT), 0.0, 0.0, 0.0));
-    // What the next frame's lighting takes: the accumulated share and this
-    // frame's moving one, which takes light away where a moving hit hides
-    // a still emitter.
-    let shown = vec4(max(value.rgb + moving.rgb, vec3(0.0)), clamp(value.a + moving.a, 0.0, 1.0));
+    textureStore(history_out, texel, value);
+    textureStore(moments_out, texel, pack_moments(kept_moments));
+    // The accumulated value's variance is one gather's over the frames it
+    // counts for; in a first frame that is the neighbourhood's (Schied et
+    // al. 2017, section 4.2).
+    textureStore(guide_out, texel, pack_guide(Guide(packed, count, kept_moments.mean, sqrt(kept_moments.variance / count))));
+}
+
+// The filter: SVGF's edge-avoiding à-trous wavelet (Schied et al. 2017,
+// section 4.4), three passes of the 3x3 kernel (1/4 at the texel, 1/8 beside
+// it, 1/16 at its corners) with taps 1, 2 and 4 texels apart, each tap by
+// how alike its receiver is to the texel's (alike) and by how far its light
+// and coverage lie from the texel's against the accumulated value's
+// deviation there (equation 5, sigma_l 4).
+//
+// What is compared is the accumulated mean of each texel's neighbourhood
+// (Guide.mean), not the texel's own light as SVGF compares it: a gather's
+// noise is skewed, a few bright finds among many misses, and a weight that
+// falls with a tap's own distance from the texel keeps each find where it
+// is and out of its neighbours, which loses a share of the light and leaves
+// the find to flicker. By the means the weights hold nothing of the light
+// they weigh, and by the larger of the two texels' deviations a pair weigh
+// each other alike, so the filter is a mean of the light: what the
+// accumulation holds, the kept result holds (D-103). Light and coverage take one weight, so the
+// light a texel takes stays within its coverage times the brightest
+// emitter's.
+//
+// The deviation is that of one gather over the frames accumulated, and a
+// pass leaves SCREEN_INDIRECT_FILTER_REDUCTION of it: the root of the sum of
+// the kernel's squares, 3/8, which is what a pass over taps that all pass
+// leaves (equation 3). Where some do not, more is left than is assumed, and
+// the next pass keeps more of an edge.
+const SCREEN_INDIRECT_FILTER_TAPS: u32 = 9u;
+const SCREEN_INDIRECT_FILTER_DEVIATIONS: f32 = 4.0;
+const SCREEN_INDIRECT_FILTER_REDUCTION: f32 = 0.375;
+struct Filtered {
+    light: vec4<f32>,
+    guide: Guide,
+}
+fn kernel(tap: u32) -> f32 {
+    let weights = array(0.0625, 0.125, 0.0625, 0.125, 0.25, 0.125, 0.0625, 0.125, 0.0625);
+    return weights[tap];
+}
+fn tap_offset(tap: u32) -> vec2<i32> {
+    return vec2<i32>(vec2(tap % 3u, tap / 3u)) - 1;
+}
+fn inside(texel: vec2<i32>) -> bool {
+    return all(texel >= vec2(0)) && all(texel < vec2<i32>(p.half_size));
+}
+// The filter's pass `index` at `texel`, its taps 1 << `index` texels apart.
+fn filter_pass(texel: vec2<i32>, index: u32) -> Filtered {
+    let here = unpack_guide(textureLoad(guide, texel, 0));
+    if here.receiver.w >= SCREEN_INDIRECT_SKY_DEPTH {
+        return Filtered(vec4(0.0), here);
+    }
+    let center = receiver_at(texel, here.receiver);
+    let scale = SCREEN_INDIRECT_FILTER_DEVIATIONS * pow(SCREEN_INDIRECT_FILTER_REDUCTION, f32(index));
+    let stride = i32(1u << index);
+    var light = vec4(0.0);
+    var weight = 0.0;
+    for (var tap = 0u; tap < SCREEN_INDIRECT_FILTER_TAPS; tap++) {
+        let at = texel + tap_offset(tap) * stride;
+        if !inside(at) {
+            continue;
+        }
+        let other = unpack_guide(textureLoad(guide, at, 0));
+        if other.receiver.w >= SCREEN_INDIRECT_SKY_DEPTH {
+            continue;
+        }
+        // The larger of the two deviations, so two texels weigh each other
+        // alike: a dark texel beside a lit one takes of it what it gives.
+        let tolerance = scale * max(here.deviation, other.deviation) + SCREEN_INDIRECT_HALF_STEP * max(here.mean, other.mean) + 1e-6;
+        let apart = abs(other.mean - here.mean) / tolerance;
+        let w = kernel(tap) * alike(center, receiver_at(at, other.receiver)) * exp(-apart.x - apart.y);
+        light += w * textureLoad(filter_light, at, 0);
+        weight += w;
+    }
+    // The texel itself weighs its kernel's share, so the weight is never 0.
+    return Filtered(light / weight, here);
+}
+@compute @workgroup_size(8, 8)
+fn filter_near(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= p.half_size) {
+        return;
+    }
+    textureStore(filtered_out, vec2<i32>(id.xy), filter_pass(vec2<i32>(id.xy), 0u).light);
+}
+@compute @workgroup_size(8, 8)
+fn filter_mid(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= p.half_size) {
+        return;
+    }
+    textureStore(filtered_out, vec2<i32>(id.xy), filter_pass(vec2<i32>(id.xy), 1u).light);
+}
+// The last pass packs the kept result, what the next frame's lighting
+// takes. One slice may cover more than the hemisphere's measure, so a
+// coverage above 1 is brought to 1 with its light, here alone: the
+// accumulation keeps what was gathered.
+@compute @workgroup_size(8, 8)
+fn filter_far(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= p.half_size) {
+        return;
+    }
+    let texel = vec2<i32>(id.xy);
+    let filtered = filter_pass(texel, 2u);
+    let receiver = filtered.guide.receiver;
+    if receiver.w >= SCREEN_INDIRECT_SKY_DEPTH {
+        textureStore(kept_out, texel, vec4(0u));
+        return;
+    }
+    let light = max(filtered.light.rgb, vec3(0.0));
+    let coverage = filtered.light.a;
+    let shown = select(vec4(light, clamp(coverage, 0.0, 1.0)), vec4(light / coverage, 1.0), coverage > 1.0);
     // The normal in this frame's view space (x right, y up, -z forward),
     // the space the next frame's readers find the kept texels in.
-    let normal = (p.view * vec4(world_normal, 0.0)).xyz;
-    textureStore(kept_out, texel, screen_indirect_pack(ScreenIndirectKept(shown, z, count, normal)));
+    let normal = vec3(receiver.xy, -receiver.z);
+    textureStore(kept_out, texel, screen_indirect_pack(ScreenIndirectKept(shown, receiver.w, filtered.guide.count, normal)));
 }

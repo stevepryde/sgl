@@ -2132,7 +2132,8 @@ Use the [current specs](README.md) for implementation and the
   `bistro-daylight` (ambient occlusion at Medium, median and range of four
   interleaved runs) `Low` adds 4.1 (3.7–5.1) ms to the frame on `street`
   and 3.8 (3.5–5.2) on `bevy`, `High` 5.4 (5.1–6.2) and 4.6 (4.5–5.4), and
-  the spacing fix changed neither measurably.
+  the spacing fix changed neither measurably. The even spacing is
+  superseded by D-103: the samples are squared toward the receiver.
   Rationale: the radius a level uses is the distance out to which it finds
   a surface, and a feature that is off holds nothing.
 - **D-92** Decision, 2026-11-24 (#881, closed not planned): a `View` is
@@ -2357,8 +2358,8 @@ Use the [current specs](README.md) for implementation and the
   shadows, with the defect the change removes); a denoiser chain for
   slots 4 to 15 at a fixed reduced quality (the slot would still decide
   how a light looks).
-- **D-102** Decision, 2026-12-04 (#936): screen-space indirect light does
-  not accumulate what a moving hit covers. The gather tells a hit that
+- **D-102** Superseded by D-103. Decision, 2026-12-04 (#936): screen-space
+  indirect light does not accumulate what a moving hit covers. The gather tells a hit that
   moves against its receiver from one that does not, by the G-buffer's
   motion (the hit's displacement in the world over the last frame against
   the receiver's, still below `distance * SCREEN_INDIRECT_STILL_TURN`:
@@ -2406,3 +2407,90 @@ Use the [current specs](README.md) for implementation and the
   frame's motion behind its occluder (SI-2).
   Rationale: a history holds what stays put; an occluder that moves has
   none to keep.
+- **D-103** Decision, 2026-12-04 (#936): screen-space indirect light is
+  four steps, bounce sources, gather, SVGF's accumulation and its à-trous
+  filter, and a history the scene has left behind is restarted by a control
+  chart, not split by motion. This supersedes D-102 and D-91's even
+  spacing; D-65's arrangement and estimator stand.
+  The gather. A slice's 32 sectors are equal shares of the measure GTAO
+  integrates in it, the integral of cos α |sin(α + γ)| over the hemisphere,
+  γ sin γ + cos γ in all, so every sector weighs the same and a sample sets
+  the sectors between its two angles, the bounds rounded by a noise so the
+  sectors set are on average the measure covered, however narrow. Nothing
+  is cut per slice: one slice may cover more than the hemisphere, the mean
+  over slices is exact, and coverage is brought to 1 only where the kept
+  result is packed. Against 64-bit quadrature the measure below an angle
+  errs by at most 1.5e-7, and its mean over slices is 1.000000 for normals
+  tilted 0° to 85° from the view. A sample stands where its depth was read
+  (a bounce source keeps the place of what lights it) and its angles are
+  measured in its own slice, by exact arc tangents, so a plane's samples lie
+  on the plane at any slope: an open plane facing the view gathers exactly
+  nothing, and one sloped a coverage of 1.6e-5 at most, the G-buffer's
+  16-bit normal. Samples are squared toward the receiver (XeGTAO's and
+  Bevy's power 2) and read the level XeGTAO's offset 3.3 gives. That rule
+  was measured against the same offset at 2.8 and a level as wide as the
+  gap to the next sample: the wall integral's error is the same for all
+  three; the gap-wide level flickers a fifth as much at 5 m (0.045 against
+  0.226 a texel) and gives two emitters of one power, 0.1 m and 0.4 m
+  across, 1.23 and 0.89 of the integral at 1 m where XeGTAO's gives 1.06
+  and 1.03, so XeGTAO's stays. On the plane-and-wall fixture at 1 m the
+  gather's mean lies 0.032 (Low) and 0.033 (High) from an independent
+  hemisphere integral on average, 0.052 and 0.059 at most, and on a floor
+  seen at a grazing angle 0.016, 0.035 and 0.027 at most.
+  The accumulation. SVGF's, at most 16 frames, with the moments of the
+  gathers about each texel. One frame's gather is a few sectors of one or
+  two slices, so neither it nor the frame's neighbourhood says whether the
+  scene changed; the mean of the receiver's surroundings over the last few
+  frames does. That fast mean (ReBLUR's fast history, rate 1/2, over the
+  5×5 blocks of 2×2 texels alike the receiver, about a hundred texels,
+  the texel's own gather left out) is read against the accumulated mean of
+  the same surroundings as an EWMA control chart (Roberts 1959): within 2
+  standard deviations the history stands, past 3 it counts for nothing, and
+  the distance is the lesser of the Gaussian ratio and the root of the
+  Poisson deviance, a gather being a count. A history only counts for less;
+  nothing is clamped toward a mean (SI-7). Measured at High and the default
+  radius, a post walking 0.125 m a frame over a lit floor, as shares of the
+  post's own occlusion at rest: the ground it left is 8% darker than at
+  rest under a still camera and 1% under one that follows it, where the
+  accumulation alone leaves 51% and 50%; the ground about it three frames
+  after it stops is 2% and 10% brighter, against 40% and 48%. Four frames
+  after a post vanishes the coverage it left, 0.166, is 0.010 at Low
+  (0.126 by the accumulation alone) and 4e-6 at High, and a removed wall's
+  bounce is gone four gathers later. A moving emitter leaves 2% of its
+  light behind it and its light lags 16% about it. A still emitter 0.1 m
+  across at radiance 64 settles at 1.03 (Low) and 1.11 (High) of the
+  integral at 1 m and one 0.4 m across of the same power at 0.99 and 1.00;
+  the small one flickers 0.19 of its light a texel and 0.08 over its
+  region at Low (0.14 and 0.04 by the accumulation alone) and 0.12 and 0.05
+  at High.
+  The filter. Three à-trous passes guided by depth, normal and the
+  accumulated mean of each texel's neighbourhood, by the larger of two
+  texels' deviations, so a pair weigh each other alike. SVGF's weight by
+  the texel's own light keeps each bright find of a skewed gather where it
+  is and out of its neighbours, which loses light and leaves the find to
+  flicker; by the means the filter is a mean of the light, and what the
+  accumulation holds the kept result holds (SI-8).
+  Rejected: D-102's split, which read motion alone, not a light switched
+  or an emitter gone, and needed a second sector mask, per-source motion, a
+  share with no history and a count of its own; clamping the history
+  toward the frame's neighbourhood mean ± γσ, which draws the accumulated
+  light toward whatever one frame's neighbourhood found, for a small
+  emitter mostly nothing; the chart over the 5×5 texels alone, which read a
+  walking occluder later; A-SVGF's temporal gradients (Schied et al. 2018),
+  which re-gather with last frame's noise and in a screen-space search read
+  the camera's own motion as change; extending a sample half a gap along
+  the receiver's tangent plane to weigh features smaller than the gap,
+  which no source does.
+  Cost on an Apple M5 at 1920x1080 on the plane-and-wall fixture at 5 m,
+  300 frames by whole-run wall time: 3.5 ms a frame at Low and 4.2 at High,
+  against 2.1 and 3.1 for D-102's pass. Its targets hold 133 bytes a
+  half-size texel against 121 (about 33 bytes a render pixel).
+  Accepted limits: a sample claims the sectors from the last one claimed up
+  to its own angle, so a feature narrower than the gap between samples is
+  weighed by where the samples fall, and at the 5 m radius a small emitter
+  just above a wall's foot gathers 0.58 to 0.68 of the integral; the chart
+  reads a gradual change two or three frames late, so a walking occluder's
+  wake is small, not none as D-102 left it; and the pass costs about 1.1 to
+  1.4 ms and 10% more memory than D-102's.
+  Rationale: an estimator whose every step an analytic test holds, and one
+  history rule that reads any change in what a receiver gathers.

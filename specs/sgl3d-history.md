@@ -3245,20 +3245,21 @@ scenery, and grazing distant ground loses taps to the 1% depth test (AO-5).
 
 ## Screen-space indirect light
 
-The pass keeps, at half the render size, the accumulated light and coverage, a frame count of at
-most 16, and each receiver's depth and normal. It reprojects with the G-buffer's motion; the next
-frame's lighting reprojects again, per fragment. What a moving hit covers is not accumulated
-(SI-7).
+The pass keeps, at half the render size, the accumulated light and coverage, unfiltered; the
+moments of the gathers about each texel; and the kept result: the filtered light and coverage, a
+frame count of at most 16, and each receiver's depth and normal. It reprojects with the G-buffer's
+motion; the next frame's lighting reprojects again, per fragment. A history the scene has left
+behind restarts (SI-7), and the filter's output is never accumulated (SI-8).
 
 #### SI-1 Stage restart
 
 - **Rule.** When the render size changed, the frame's history is not valid, the last finished
-  frame of the view's scene did not run the pass, or its level, its radius or the radius its
-  depth pyramid is filtered for (ambient occlusion's where that runs, its own otherwise) differs
-  from that frame's, nothing is kept: the frame's lighting takes no light and no coverage, and
-  accumulation starts at count 1.
+  frame of the view's scene did not run the pass, or its level or its radius differs from that
+  frame's, nothing is kept: the frame's lighting takes no light and no coverage, and accumulation
+  starts at count 1. Ambient occlusion's setting and radius change nothing: the pass reads the
+  depth pyramid's first level alone, the view depth.
 - **Raised by.** Camera cuts, resizes, scene switches, the setting turned on, a level or radius
-  change, ambient occlusion turned on or off or its radius changed.
+  change.
 - **Stays triggered while.** Nothing: it needs an event.
 - **Source.** SGL3D's own, as AO-1. Code: `src/stages/opaque/screen_indirect.rs`
   (`ScreenIndirect::begin`).
@@ -3301,22 +3302,25 @@ frame's lighting reprojects again, per fragment. What a moving hit covers is not
   frame.
 - **Source.** DiligentFX (`TotalWeight > 0.01`), as AO-6. Code: `src/shading/screen_indirect.wgsl`
   (`screen_indirect_taps`, `screen_indirect_read`), `src/stages/opaque/screen_indirect.wgsl`
-  (`accumulate`).
+  (`temporal`).
 - **Guard.** As SI-3, for a fragment's read; none guards the pass's own off-screen test.
 - **Status.** Rule.
 
 #### SI-5 Count capped at 16
 
-- **Rule.** The count is capped at 16, so at least 1/16 of the current gather enters every frame;
-  no variance gate rejects a history for differing from the frame's gather. A change in what lights
-  a surface is followed at that rate: 2% of a removed source's bounce remains after 64 frames. The
-  coverage has a count of its own, held lower where a moving hit covers the receiver (SI-7).
+- **Rule.** The count is capped at 16, so at least 1/16 of the current gather enters every frame.
+  That is the slowest a change is followed: one too small for the chart to read (SI-7) leaves 2%
+  of itself after 64 frames. A texel's count is the frames its history counts for after the
+  chart, and the kept result carries it.
 - **Raised by.** Lighting changes, moving emitters.
 - **Stays triggered while.** Always once converged.
-- **Source.** DiligentFX (`SSAO_MAX_HISTORY_LENGTH` 16), as AO-7. Code:
-  `src/stages/opaque/screen_indirect.wgsl` (`accumulate`).
-- **Guard.** `the_bounce_fades_after_its_source_leaves`
-  (`tests/sgl-3d/tests/scenario_screen_space_indirect.rs`).
+- **Source.** SVGF's accumulation (Schied et al. 2017, section 4.1) at DiligentFX's cap
+  (`SSAO_MAX_HISTORY_LENGTH` 16), as AO-7. Code: `src/stages/opaque/screen_indirect.wgsl`
+  (`temporal`).
+- **Guard.** `a_small_emitter_keeps_its_light_at_the_least_radius` and
+  `a_small_emitter_keeps_its_light_at_the_default_radius`
+  (`src/stages/opaque/screen_indirect/tests.rs`): a still emitter one frame in many finds flickers
+  past their budget without the accumulation.
 - **Status.** Rule.
 
 #### SI-6 A frame not finished leaves the kept result as its last finished frame left it
@@ -3330,38 +3334,66 @@ frame's lighting reprojects again, per fragment. What a moving hit covers is not
   (`src/stages/opaque/screen_indirect/tests.rs`).
 - **Status.** Rule.
 
-#### SI-7 A moving hit's coverage is not accumulated
+#### SI-7 A history the scene has left behind restarts
 
-- **Rule.** The gather tells the hits that keep still beside the receiver from those that move. A
-  hit is still where its surface's displacement over the last frame, in the world, differs from
-  the receiver's by less than `distance * SCREEN_INDIRECT_STILL_TURN`: it turns about the receiver
-  by less than one of the search's 32 sectors over the 16 frames the history holds. The gather
-  returns two shares. The accumulated one is the still hits' light and coverage, taken as if no
-  moving hit were there, with the moving hits' own light, so a moving emitter's light follows it at
-  the history's rate as any change of light does (SI-5). The moving one is the frame's own: what
-  the moving hits cover, and, as light taken away, the still hits' light they hide; three passes of
-  XeGTAO's kernel stand in for its history. The kept result is their sum. Where moving hits cover
-  anything, the accumulated coverage's history counts for no more frames than `variance / moving²`
-  (the still coverage's variance over the 3×3 texels about the receiver, at most 16), by a count
-  of its own kept beside the result, and the coverage that enters it is the three-pass level's by
-  as much: a hit that starts moving takes its coverage out of the accumulated share and one that
-  stops puts it in, so that history may be wrong by as much as the moving hits cover, and
-  averaging more frames than that is worth no noise. The light's count is SI-5's.
-- **Raised by.** Anything that moves against a receiver within the radius: a walking character over
-  the ground, a door, a vehicle. A camera's own motion raises nothing: still scenery keeps its
-  place in the world.
-- **Stays triggered while.** The hit moves against the receiver.
-- **Source.** SGL3D's own ([D-102](decisions.md)); the variance is DiligentFX's 3×3 statistic
-  (`SSAO_ComputeTemporalAccumulation.fx`, `ComputePixelStatistic`), the passes XeGTAO's
-  `DenoisePasses` 3. A moving occluder's coverage, accumulated, stayed where the occluder had been
-  for as long as the history lasted, a dark wake behind it. Code:
-  `src/stages/opaque/screen_indirect.wgsl` (`surface_step`, `gather`, `coverage_history`,
-  `accumulate`).
-- **Guard.** `a_walking_post_leaves_no_wake_under_a_still_camera` and
-  `a_walking_post_leaves_no_wake_under_a_camera_that_follows_it`
+- **Rule.** Beside the accumulated light the pass keeps, for each texel, two means of what its
+  surroundings gather: the 5×5 blocks of 2×2 texels about it, a block's texels weighed by how
+  alike their receivers are to its first and each block by how alike that receiver is to the
+  texel's (SI-8's test), the texel's own gather left out. The fast mean is exponentially weighted
+  at a rate of 1/2; the accumulated one moves at the accumulation's rate. Each frame the fast mean is read against the accumulated mean, for
+  luminance and for coverage, in standard deviations of their difference: one gather's variance
+  about the accumulated mean of the 5×5 texels alike the receiver, also kept, over the texels the
+  surroundings are worth, as an EWMA control chart reads a process against its target. The
+  distance is the lesser of the difference over that deviation and the root of the Poisson
+  deviance, since a gather is a count of sectors found. To 2 deviations, the chart's warning
+  limit, the history stands. Past 3, its action limit, the history counts for nothing and the
+  accumulation restarts from the frame's gather, as on a revealed surface (SI-4); between them the
+  count is scaled linearly. A history only ever counts for less: no gather and no history is
+  drawn toward a mean, and the chart's statistics hold nothing of the texel's own gather, so the
+  accumulated light stays a mean of gathers weighed by nothing they hold.
+- **Raised by.** An occluder or an emitter that moves, appears or goes within the radius, a light
+  switched: whatever changes what a receiver's surroundings gather by more than their noise. A
+  camera's own motion raises nothing where the gather does not change.
+- **Stays triggered while.** What the surroundings gather keeps changing. In a still scene the
+  chart stays within its warning limit, so a still emitter too small for every frame to find
+  keeps its light through the frames that miss it.
+- **Source.** SGL3D's own ([D-103](decisions.md)), of SVGF's moments (Schied et al. 2017, section
+  4.2), ReBLUR's fast history (Zhdan 2020) and the EWMA control chart (Roberts 1959). The whole
+  gather accumulated without it kept a moving occluder's coverage where the occluder had been for
+  as long as the history lasted, a dark wake behind it. Code:
+  `src/stages/opaque/screen_indirect.wgsl` (`temporal`, `chart_deviations`).
+- **Guard.** `a_history_lets_go_of_an_occluder_that_left` and the two small-emitter tests of SI-5
+  (`src/stages/opaque/screen_indirect/tests.rs`); `a_walking_post_leaves_no_wake_under_a_still_camera`,
+  `a_walking_post_leaves_no_wake_under_a_camera_that_follows_it`,
+  `a_moving_emitter_leaves_no_trail_of_light` and `the_bounce_fades_after_its_source_leaves`
   (`tests/sgl-3d/tests/scenario_screen_space_indirect.rs`).
-- **Status.** Rule. The moving share is one frame late with the rest of the kept result (SI-2), so
-  a moving occluder's own occlusion lies one frame's motion behind it.
+- **Status.** Rule. The chart reads a change that comes all at once (a source or an occluder
+  gone) within one to three frames. One that comes on gradually, an occluder walking past, it
+  reads two or three frames late, so that occluder's coverage lies that far behind it, beside
+  SI-2's one frame: under a still camera the ground a post walked off is 8% of the post's own
+  occlusion darker than at rest, where the accumulation alone leaves 51%. A change smaller than
+  the surroundings' noise is followed at SI-5's rate.
+
+#### SI-8 The filter's output is not accumulated
+
+- **Rule.** The kept result is the accumulated light and coverage after three passes of SVGF's
+  à-trous wavelet, a 3×3 kernel with taps 1, 2 and 4 texels apart. A tap weighs its kernel's
+  share, times how alike its receiver is to the texel's (its distance from the texel's tangent
+  plane against 0.003 of the view depth, Bevy's `pixel_dissimilar` threshold, and the normals'
+  cosine to the 128th power), times how near the two texels' accumulated neighbourhood means lie
+  (SI-7's 5×5 mean) against 4 deviations of the accumulated value, the larger of the two texels',
+  less by 3/8 a pass. Light and coverage take one weight. The accumulation reads and writes the
+  light before the filter, so no frame's filtering enters the next frame's history.
+- **Raised by.** Every frame.
+- **Stays triggered while.** Always.
+- **Source.** SVGF (Schied et al. 2017, section 4.4), guided by the neighbourhood's mean in place
+  of the texel's own light ([D-103](decisions.md)). Code:
+  `src/stages/opaque/screen_indirect.wgsl` (`filter_pass`, `alike`).
+- **Guard.** `a_wall_takes_none_of_its_own_light_across_the_corner` and
+  `a_bright_sky_lights_nothing_at_a_silhouette` for the receivers' edges, and the two small-emitter
+  tests of SI-5 for the light the filter keeps (`src/stages/opaque/screen_indirect/tests.rs`);
+  none guards that the history is the light before the filter.
+- **Status.** Rule.
 
 ## Volumetric fog
 

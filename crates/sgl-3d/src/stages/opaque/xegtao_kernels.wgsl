@@ -1,9 +1,10 @@
 // XeGTAO, Copyright (C) 2016-2021 Intel Corporation, SPDX-License-Identifier: MIT.
-// XeGTAO's pure kernels that ambient occlusion and screen-space indirect light
-// both take, one owner for each (XeGTAO.hlsli a5b1686: XeGTAO_FastACos, the
-// Hilbert R2 noise of SpatioTemporalNoise, where a slice's samples sit,
-// XeGTAO_CalculateEdges and XeGTAO_PackEdges, and XeGTAO_Denoise's edge
-// weights). Binds nothing.
+// XeGTAO's pure kernels, one owner for each (XeGTAO.hlsli a5b1686): those
+// ambient occlusion and screen-space indirect light both take (the Hilbert
+// R2 noise of SpatioTemporalNoise, where a slice's samples sit, and
+// XeGTAO_DepthMIPFilter's weights) and ambient occlusion's own
+// (XeGTAO_FastACos, XeGTAO_CalculateEdges and XeGTAO_PackEdges, and
+// XeGTAO_Denoise's edge weights). Binds nothing.
 fn fast_acos(v:f32)->f32 {
     let x=abs(v);
     let root=bitcast<f32>(0x1fbd1df5i+(bitcast<i32>(1.0-x)>>1u));
@@ -30,6 +31,17 @@ const XEGTAO_PIXEL_TOO_CLOSE: f32 = 1.3;
 // its samples in order outward.
 fn xegtao_sample_s(step:u32,steps:u32,noise:f32,power:f32,radius_pixels:f32)->f32 {
     return pow((f32(step)+noise)/f32(steps),power)+XEGTAO_PIXEL_TOO_CLOSE/radius_pixels;
+}
+// XeGTAO_DepthMIPFilter's weights (XeGTAO.hlsli 579 to 601) of the four
+// depths `d` a coarser texel is made of, `farthest` the largest of them, for
+// a search of `effect_radius` metres: 1 within the radius' falloff of the
+// farthest and 0 a radius nearer, so a texel leans to its farthest surface
+// and something small in front does not swell (depthRangeScaleFactor 0.75,
+// XeGTAO.h's default RadiusMultiplier 1.457 and FalloffRange 0.615).
+fn xegtao_depth_filter_weights(d:vec4<f32>,farthest:f32,effect_radius:f32)->vec4<f32> {
+    let radius=0.75*effect_radius*1.457;
+    let range=0.615*radius;
+    return clamp((vec4(farthest)-d)*(-1.0/range)+vec4(radius*(1.0-0.615)/range+1.0),vec4(0.0),vec4(1.0));
 }
 // A pixel's edges toward its left, right, top and bottom neighbours from its
 // view depth `z` and theirs, 1 where the surface continues and 0 across a

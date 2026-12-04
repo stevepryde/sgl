@@ -36,7 +36,6 @@ const HILBERT_WIDTH: u32 = 64u;
 @group(0) @binding(10) var output_depth4: texture_storage_2d<r32float, write>;
 @group(0) @binding(11) var hilbert_lut: texture_2d<u32>;
 fn sat(x:f32)->f32 { return clamp(x,0.0,1.0); }
-fn sat4(x:vec4<f32>)->vec4<f32> { return clamp(x,vec4(0.0),vec4(1.0)); }
 fn bounded(q:vec2<i32>,size:vec2<u32>)->vec2<i32> { return clamp(q,vec2(0),vec2<i32>(size)-1); }
 fn mip_size(mip:u32)->vec2<u32> { return max(vec2(1u),p.size >> vec2(mip)); }
 fn depth_at(q:vec2<i32>,mip:u32)->f32 {
@@ -54,10 +53,7 @@ fn view_depth(q:vec2<u32>)->f32 {
     return clamp(z,0.0,65504.0);
 }
 fn filter_depth(d:vec4<f32>)->f32 {
-    let farthest=max(max(d.x,d.y),max(d.z,d.w));
-    let radius=0.75*p.radius*1.457;
-    let range=0.615*radius;
-    let weights=sat4((vec4(farthest)-d)*(-1.0/range)+vec4(radius*(1.0-0.615)/range+1.0));
+    let weights=xegtao_depth_filter_weights(d,max(max(d.x,d.y),max(d.z,d.w)),p.radius);
     return dot(weights,d)/dot(weights,vec4(1.0));
 }
 // A parent's second child per axis: 1, or 0 where the child mip is one texel

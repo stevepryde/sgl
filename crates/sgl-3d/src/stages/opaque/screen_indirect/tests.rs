@@ -68,8 +68,13 @@ impl KeptTexels {
         SIZE.map(|extent| extent.div_ceil(2))
     }
 
+    /// Where texel (`x`, `y`) lies in a frame's texels.
+    fn index(x: u32, y: u32) -> usize {
+        (y * Self::half()[0] + x) as usize
+    }
+
     fn at(&self, x: u32, y: u32) -> [f32; 4] {
-        self.light[(y * Self::half()[0] + x) as usize]
+        self.light[Self::index(x, y)]
     }
 }
 
@@ -103,6 +108,9 @@ struct Pass {
     pyramid: AmbientOcclusion,
     stage: ScreenIndirect,
     motion: wgpu::TextureView,
+    /// The light and coverage the last frame accumulated, before the
+    /// filter: a restarting frame's own gather.
+    accumulated: Vec<[f32; 4]>,
 }
 
 impl Pass {
@@ -120,6 +128,7 @@ impl Pass {
                 .now(),
             stage: ScreenIndirect::new(&device),
             motion,
+            accumulated: Vec::new(),
             device,
             queue,
         })
@@ -154,12 +163,9 @@ impl Pass {
             pyramid,
             stage,
             motion,
+            accumulated,
         } = self;
-        let settings = crate::view::effective::ScreenIndirect {
-            level,
-            radius,
-            pyramid_radius: radius,
-        };
+        let settings = crate::view::effective::ScreenIndirect { level, radius };
         stage.begin(device, queue, settings, SIZE, history);
         let mut view: crate::shading::uniforms::ViewUniform = bytemuck::Zeroable::zeroed();
         view.view = camera_view(rotated).to_cols_array_2d();
@@ -177,7 +183,6 @@ impl Pass {
         let inputs = Inputs {
             depth_pyramid: pyramid.depth_view().unwrap(),
             hilbert: pyramid.hilbert(),
-            depth: &depth,
             normals: &normals,
             color: &color,
             motion,
@@ -195,6 +200,11 @@ impl Pass {
         queue.submit([encoder.finish()]);
         let written = stage.written().unwrap().clone();
         let bytes = crate::test_support::read(device, queue, written.texture(), 16);
+        *accumulated =
+            crate::test_support::read(device, queue, stage.accumulated().unwrap().texture(), 8)
+                .chunks_exact(8)
+                .map(|t| std::array::from_fn(|c| crate::test_support::half(&t[2 * c..])))
+                .collect();
         stage.settle(finished);
         (texels(&bytes), written)
     }
@@ -235,6 +245,190 @@ impl Pass {
         )
         .0
     }
+
+    /// Each texel's gather of `targets`, its light's red and its coverage,
+    /// as the mean of `NOISE_FRAMES` restarting frames: every draw of the
+    /// gather's noise once, so what the gather gives however long it is
+    /// accumulated.
+    fn gather_mean(
+        &mut self,
+        targets: &[wgpu::TextureView; 3],
+        settings: (ScreenSpaceIndirect, f32),
+    ) -> Vec<[f64; 2]> {
+        self.stage = ScreenIndirect::new(&self.device);
+        let mut mean = vec![[0.; 2]; self.texel_count()];
+        for frame in 0..NOISE_FRAMES {
+            let history = HistoryFrame {
+                frames: frame,
+                ..history(false, false)
+            };
+            self.frame_of(targets.clone(), false, settings, &history, true);
+            for (mean, texel) in mean.iter_mut().zip(&self.accumulated) {
+                mean[0] += f64::from(texel[0]) / f64::from(NOISE_FRAMES);
+                mean[1] += f64::from(texel[3]) / f64::from(NOISE_FRAMES);
+            }
+        }
+        self.stage = ScreenIndirect::new(&self.device);
+        mean
+    }
+
+    fn texel_count(&self) -> usize {
+        (KeptTexels::half()[0] * KeptTexels::half()[1]) as usize
+    }
+
+    /// `frames` frames of a still camera over what `targets` draws for
+    /// each, every frame after the first taking the last one's history and
+    /// drawing its own noise: `each` takes a frame's number, what it kept
+    /// and what it accumulated before the filter.
+    fn still_frames(
+        &mut self,
+        frames: u32,
+        settings: (ScreenSpaceIndirect, f32),
+        mut targets: impl FnMut(u32) -> [wgpu::TextureView; 3],
+        mut each: impl FnMut(u32, &KeptTexels, &[[f32; 4]]),
+    ) {
+        let still = crate::test_support::hdr_texture(
+            &self.device,
+            &self.queue,
+            SIZE,
+            &vec![[0., 0., 0., 1.]; (SIZE[0] * SIZE[1]) as usize],
+        );
+        let none = std::mem::replace(&mut self.motion, still);
+        self.stage = ScreenIndirect::new(&self.device);
+        for frame in 0..frames {
+            let history = HistoryFrame {
+                frames: frame,
+                ..history(frame > 0, false)
+            };
+            let (kept, _) = self.frame_of(targets(frame), false, settings, &history, true);
+            each(frame, &kept, &self.accumulated);
+        }
+        self.motion = none;
+        self.stage = ScreenIndirect::new(&self.device);
+    }
+}
+
+/// The frames the gather's noise repeats after (`xegtao_noise`).
+const NOISE_FRAMES: u32 = 64;
+
+/// The depth, normals and lit colour a full-screen triangle writes from
+/// `body`, WGSL that takes each pixel's primary `ray` (z = -1) and sets its
+/// distance along it `t`, its world normal `n`, its lit colour `c` and
+/// whether it is `sky`.
+fn drawn(pass: &Pass, body: &str) -> [wgpu::TextureView; 3] {
+    let projection = projection();
+    crate::stages::opaque::test_geometry::rasterize(
+        &pass.device,
+        &pass.queue,
+        SIZE,
+        &format!(
+            r#"
+ let uv=pixel.xy/vec2({width}.0,{height}.0);
+ let ray=vec3((uv.x*2.-1.)/{px},(1.-uv.y*2.)/{py},-1.);
+ var t=1e9; var n=vec3(0.,0.,1.); var c=vec3(0.); var sky=false;
+ {body}
+ let z=ray.z*t;
+ var o:Output; o.normal=gbuffer_encode_normals(n,n); o.color=vec4(c,1.); o.depth=select(({pz}*z+{pw})/(-z),0.,sky); return o;
+"#,
+            width = SIZE[0],
+            height = SIZE[1],
+            px = projection.x_axis.x,
+            py = projection.y_axis.y,
+            pz = projection.z_axis.z,
+            pw = projection.w_axis.z,
+        ),
+    )
+}
+
+/// The primary ray (z = -1) through the centre of half-size texel (`x`,
+/// `y`)'s receiver, the full-size pixel at its upper left.
+fn receiver_ray(x: u32, y: u32) -> [f64; 2] {
+    let projection = projection();
+    [
+        ((f64::from(2 * x) + 0.5) / f64::from(SIZE[0]) * 2. - 1.) / f64::from(projection.x_axis.x),
+        (1. - (f64::from(2 * y) + 0.5) / f64::from(SIZE[1]) * 2.) / f64::from(projection.y_axis.y),
+    ]
+}
+
+/// Runs `entry`, a compute entry point in `body` appended to the pass's
+/// shader, once for each of `queries`, with the pass's bindings `bound`:
+/// what it wrote to `results` for each. `body` reads `queries[id.x]`, two
+/// vectors, and writes `results[id.x]`.
+fn observe(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    (body, entry): (&str, &str),
+    queries: &[[[f32; 4]; 2]],
+    bound: &[(u32, wgpu::BindingResource<'_>)],
+) -> Vec<[f32; 4]> {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(entry),
+        source: wgpu::ShaderSource::Wgsl(
+            format!(
+                "{}\n{}\n{body}",
+                crate::shading::compose(&[&super::SCREEN_INDIRECT_PASS]),
+                r#"
+@group(1) @binding(0) var<storage,read> queries:array<array<vec4<f32>,2>>;
+@group(1) @binding(1) var<storage,read_write> results:array<vec4<f32>>;
+"#
+            )
+            .into(),
+        ),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout: None,
+        module: &module,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let inputs = crate::scene::buffer(
+        device,
+        "queries",
+        bytemuck::cast_slice(queries),
+        wgpu::BufferUsages::STORAGE,
+    );
+    let results = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("results"),
+        size: (queries.len() * 16) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let group = |index, entries: &[(u32, wgpu::BindingResource<'_>)]| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(entry),
+            layout: &pipeline.get_bind_group_layout(index),
+            entries: &entries
+                .iter()
+                .map(|(binding, resource)| wgpu::BindGroupEntry {
+                    binding: *binding,
+                    resource: resource.clone(),
+                })
+                .collect::<Vec<_>>(),
+        })
+    };
+    let pass_inputs = group(0, bound);
+    let observed = group(
+        1,
+        &[
+            (0, inputs.as_entire_binding()),
+            (1, results.as_entire_binding()),
+        ],
+    );
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut compute = encoder.begin_compute_pass(&Default::default());
+        compute.set_pipeline(&pipeline);
+        compute.set_bind_group(0, &pass_inputs, &[]);
+        compute.set_bind_group(1, &observed, &[]);
+        compute.dispatch_workgroups(queries.len() as u32, 1, 1);
+    }
+    queue.submit([encoder.finish()]);
+    crate::test_support::read_words(device, queue, &results)
+        .chunks_exact(4)
+        .map(|texel| std::array::from_fn(|channel| f32::from_bits(texel[channel])))
+        .collect()
 }
 
 /// The plane's receivers beside the fixture's wall at which the oracle is
@@ -280,45 +474,127 @@ fn errors(pairs: impl Iterator<Item = (f64, f64)>) -> (f64, f64) {
 // planes (`wall_visibility`): on the plane, with the wall the only occluder
 // and the only emitter, of radiance 1 in red, light / L and coverage both
 // equal one less the unoccluded share of the cosine-weighted hemisphere
-// within the radius. Budgets are ambient occlusion's for this fixture, and
-// a result of zero fails both.
+// within the radius. Held twice: the gather's whole mean (`gather_mean`),
+// which holds no noise, and one frame's kept result, the camera and scene
+// turned or not, which holds one draw of it through the filter. The wall
+// meets the plane at about 0.15 m a pixel, so the radius spans under seven
+// pixels of it: the budgets are a twentieth of the hemisphere in the mean
+// and a tenth at most, and a result of zero fails both.
 #[test]
 fn gathered_light_matches_an_independent_hemisphere_integral() {
     let Some(mut pass) = Pass::new() else {
         return;
     };
+    let receivers = beside_wall();
+    let expected = |distance: f64| 1. - wall_visibility(distance, f64::from(RADIUS));
+    let zero = errors(receivers.iter().map(|&(_, d)| (0., expected(d))));
+    assert!(
+        zero.0 > 0.16 && zero.1 > 0.30,
+        "the fixture must reject zero"
+    );
+    let held = |name: &str, (mean, max): (f64, f64)| {
+        assert!(mean <= 0.05, "{name} mean error {mean}");
+        assert!(max <= 0.10, "{name} largest error {max}");
+    };
     for level in [ScreenSpaceIndirect::Low, ScreenSpaceIndirect::High] {
-        for rotated in [false, true] {
-            let fixture = PlaneAndWall {
-                rotated,
-                ..red_wall(Wall::Facing([1., 0., 0.]))
-            };
-            let kept = pass.first(&fixture, level);
-            let receivers = beside_wall();
-            let expected = |distance: f64| 1. - wall_visibility(distance, f64::from(RADIUS));
-            let light = errors(
+        let wall = red_wall(Wall::Facing([1., 0., 0.]));
+        let targets = plane_and_wall(&pass.device, &pass.queue, SIZE, projection(), &wall);
+        let mean = pass.gather_mean(&targets, (level, RADIUS));
+        for (name, channel) in [("light", 0), ("coverage", 1)] {
+            let error = errors(
                 receivers
                     .iter()
-                    .map(|&([x, y], d)| (f64::from(kept.at(x, y)[0]), expected(d))),
+                    .map(|&([x, y], d)| (mean[KeptTexels::index(x, y)][channel], expected(d))),
             );
-            let coverage = errors(
-                receivers
-                    .iter()
-                    .map(|&([x, y], d)| (f64::from(kept.at(x, y)[3]), expected(d))),
-            );
-            let zero = errors(receivers.iter().map(|&(_, d)| (0., expected(d))));
             println!(
-                "{level:?} rotated={rotated}: light MAE {:.4} max {:.4}; coverage MAE {:.4} max {:.4}; zero MAE {:.4} max {:.4}",
-                light.0, light.1, coverage.0, coverage.1, zero.0, zero.1
+                "{level:?} gather mean: {name} MAE {:.4} max {:.4}",
+                error.0, error.1
             );
-            assert!(
-                zero.0 > 0.16 && zero.1 > 0.30,
-                "the fixture must reject zero"
+            held(&format!("{level:?} mean {name}"), error);
+        }
+        for rotated in [false, true] {
+            let kept = pass.first(
+                &PlaneAndWall {
+                    rotated,
+                    ..wall.clone()
+                },
+                level,
             );
-            for (name, (mean, max)) in [("light", light), ("coverage", coverage)] {
-                assert!(mean <= 0.16, "{level:?} {name} mean error {mean}");
-                assert!(max <= 0.30, "{level:?} {name} largest error {max}");
+            for (name, channel) in [("light", 0), ("coverage", 3)] {
+                let error = errors(
+                    receivers
+                        .iter()
+                        .map(|&([x, y], d)| (f64::from(kept.at(x, y)[channel]), expected(d))),
+                );
+                println!(
+                    "{level:?} rotated={rotated} first frame: {name} MAE {:.4} max {:.4}",
+                    error.0, error.1
+                );
+                held(&format!("{level:?} first frame {name}"), error);
             }
+        }
+    }
+}
+
+/// A floor 1.2 m below the camera and, 5 m ahead, a wall facing it, lit
+/// `wall` and standing on the floor: the receivers lie nearly edge on to
+/// the camera and what lights them faces it.
+fn floor_and_far_wall(pass: &Pass, wall: [f32; 3]) -> [wgpu::TextureView; 3] {
+    drawn(
+        pass,
+        &format!(
+            "t=5.; c=vec3({:?},{:?},{:?}); if ray.y<0. {{ let ft=-1.2/ray.y; if ft<t {{ t=ft; n=vec3(0.,1.,0.); c=vec3(0.); }} }}",
+            wall[0], wall[1], wall[2]
+        ),
+    )
+}
+
+// Defect: a receiver seen at a grazing angle, its normal far from the view
+// vector, is integrated as one facing the camera: the slice's projected
+// normal, its angle gamma or the sectors' measure about it are wrong, so a
+// floor seen from eye height takes too much or too little of what stands on
+// it. Oracle: the same integral (`wall_visibility`), which holds for any
+// plane and a wall perpendicular to it: the floor's texels 0.1 to 0.9 m
+// before the far wall, within 1 m of the view's centre line, take light and
+// coverage of one less the unoccluded share, by the gather's whole mean and
+// to the budgets of the plane that faces the camera.
+#[test]
+fn a_floor_seen_at_a_grazing_angle_matches_the_hemisphere_integral() {
+    let Some(mut pass) = Pass::new() else {
+        return;
+    };
+    let mut receivers = Vec::new();
+    for y in 0..KeptTexels::half()[1] {
+        for x in 0..KeptTexels::half()[0] {
+            let [ray_x, ray_y] = receiver_ray(x, y);
+            if ray_y >= 0. {
+                continue;
+            }
+            let depth = -1.2 / ray_y;
+            if (0.1..=0.9).contains(&(5. - depth)) && (ray_x * depth).abs() <= 1. {
+                receivers.push(([x, y], 5. - depth));
+            }
+        }
+    }
+    let expected = |distance: f64| 1. - wall_visibility(distance, f64::from(RADIUS));
+    let zero = errors(receivers.iter().map(|&(_, d)| (0., expected(d))));
+    assert!(
+        receivers.len() >= 30 && zero.0 > 0.1,
+        "the fixture must reject zero: {} receivers, {zero:?}",
+        receivers.len()
+    );
+    let targets = floor_and_far_wall(&pass, [1., 0., 0.]);
+    for level in [ScreenSpaceIndirect::Low, ScreenSpaceIndirect::High] {
+        let mean = pass.gather_mean(&targets, (level, RADIUS));
+        for (name, channel) in [("light", 0), ("coverage", 1)] {
+            let (mean, max) = errors(
+                receivers
+                    .iter()
+                    .map(|&([x, y], d)| (mean[KeptTexels::index(x, y)][channel], expected(d))),
+            );
+            println!("{level:?} grazing floor: {name} MAE {mean:.4} max {max:.4}");
+            assert!(mean <= 0.05, "{level:?} {name} mean error {mean}");
+            assert!(max <= 0.10, "{level:?} {name} largest error {max}");
         }
     }
 }
@@ -364,29 +640,64 @@ fn receivers_toward_the_radius_take_coverage() {
     }
 }
 
-// Defect: a plane covers or lights itself (its own samples at its horizon
-// counted, or the thickness turned toward the camera). Oracle: a lit plane
-// with nothing on it is unoccluded, its mean coverage within ambient
-// occlusion's open-plane budget, and gives itself no light.
+// Defect: a plane covers or lights itself: its own samples, which lie on
+// its horizon, are counted above it (a sample taken to stand on the march's
+// line and not where its depth was read, or measured in another slice than
+// its own), or the thickness is turned toward the camera. A plane that
+// slopes across the view, lit unevenly, is the hard case: its depth differs
+// in every pixel and its bounce sources hold a bright texel beside a dark
+// one. Oracle: a plane with nothing on it sees none of itself. The plane
+// that faces the camera, whose normal the G-buffer holds exactly, gathers
+// and keeps exactly nothing in every texel of every frame. The sloped
+// plane's normal is held to the G-buffer's 16 bits, so a sample of it lies
+// within about a thousandth of a radian of the horizon, under a millionth
+// of a slice's measure: a frame's mean coverage is held to a ten-thousandth
+// of the hemisphere and its light to a ten-thousandth of the plane's
+// brightest colour. Samples counted at the march's line gave over twenty
+// times that coverage.
 #[test]
 fn an_open_plane_gathers_nothing() {
     let Some(mut pass) = Pass::new() else {
         return;
     };
-    for level in [ScreenSpaceIndirect::Low, ScreenSpaceIndirect::High] {
-        let fixture = PlaneAndWall {
-            plane_color: [1.; 3],
-            ..PlaneAndWall::plane()
-        };
-        let kept = pass.first(&fixture, level);
-        let mean =
-            kept.light.iter().map(|t| f64::from(t[3])).sum::<f64>() / kept.light.len() as f64;
-        println!("{level:?}: open plane mean coverage {mean:.6}");
-        assert!(mean <= 0.025, "{level:?}: open plane coverage {mean}");
-        assert!(
-            kept.light.iter().all(|t| t[..3] == [0.; 3]),
-            "{level:?}: the plane lit itself"
-        );
+    let facing = "t=3.; c=vec3(1.);";
+    // Through (0, 0, -3), its normal a third of the way to edge on, in
+    // squares a seventh of a metre across.
+    let brightest = 4.;
+    let sloped = "n=normalize(vec3(0.4,0.25,1.)); t=-3.*n.z/dot(n,ray); let hit=ray*t; \
+                  c=vec3(select(0.2,4.,fract((floor(hit.x*7.)+floor(hit.y*7.))*0.5)<0.25));";
+    for (name, plane, exact) in [("facing", facing, true), ("sloped", sloped, false)] {
+        let targets = drawn(&pass, plane);
+        for level in [ScreenSpaceIndirect::Low, ScreenSpaceIndirect::High] {
+            for radius in [RADIUS, 5.] {
+                let mut worst = [0f64; 2];
+                for frame in 0..8 {
+                    let history = HistoryFrame {
+                        frames: frame,
+                        ..history(false, false)
+                    };
+                    let (kept, _) =
+                        pass.frame_of(targets.clone(), false, (level, radius), &history, true);
+                    for texels in [&pass.accumulated, &kept.light] {
+                        let coverage = texels.iter().map(|t| f64::from(t[3])).sum::<f64>()
+                            / texels.len() as f64;
+                        let light = texels.iter().map(|t| f64::from(t[0])).fold(0., f64::max);
+                        worst = [worst[0].max(coverage), worst[1].max(light)];
+                    }
+                }
+                println!(
+                    "{name} plane, {level:?}, radius {radius}: mean coverage {:.2e}, most light {:.2e}",
+                    worst[0], worst[1]
+                );
+                let budget = if exact { 0. } else { 1e-4 };
+                assert!(
+                    worst[0] <= budget && worst[1] <= budget * brightest,
+                    "{name} plane, {level:?}, radius {radius}: mean coverage {}, most light {}",
+                    worst[0],
+                    worst[1]
+                );
+            }
+        }
     }
 }
 
@@ -426,7 +737,9 @@ fn the_bounce_keeps_its_emitters_colour_and_creates_no_energy() {
 // Oracle: a lit card 1 m from the camera, facing it and so away from the
 // plane 2 m behind it, within a 3 m radius, gives the plane exactly no
 // light. Coverage is a property of the geometry alone, so the plane beside
-// the card takes the same coverage, above 0, whichever way the card faces.
+// the card gathers the same coverage, above 0, whichever way the card
+// faces: read of the gather, since what a frame keeps of it is filtered by
+// its light too.
 #[test]
 fn a_surface_facing_away_gives_no_light() {
     let Some(mut pass) = Pass::new() else {
@@ -439,37 +752,37 @@ fn a_surface_facing_away_gives_no_light() {
         plate_color: [1., 0., 0.],
         ..PlaneAndWall::plane()
     };
-    // The coverage of the plane's rows beside the card.
-    let beside = |kept: &KeptTexels| -> Vec<f32> {
+    // The gathered coverage of the plane's rows beside the card.
+    let beside = |gathered: &[[f32; 4]]| -> Vec<f32> {
         (0..KeptTexels::half()[0])
             .flat_map(|x| {
-                [
-                    kept.at(x, rows.start / 2 - 2)[3],
-                    kept.at(x, rows.end / 2 + 2)[3],
-                ]
+                [rows.start / 2 - 2, rows.end / 2 + 2].map(|y| gathered[KeptTexels::index(x, y)][3])
             })
             .collect()
     };
     for level in [ScreenSpaceIndirect::Low, ScreenSpaceIndirect::High] {
         let mut frame = |plate_faces_plane| {
-            pass.frame(
+            let (kept, _) = pass.frame(
                 &card(plate_faces_plane),
                 (level, 3.),
                 &history(false, false),
                 true,
-            )
-            .0
+            );
+            (kept, beside(&pass.accumulated))
         };
-        let (away, toward) = (frame(false), frame(true));
+        let ((away, away_coverage), (toward, toward_coverage)) = (frame(false), frame(true));
         for (index, texel) in away.light.iter().enumerate() {
             assert_eq!(texel[..3], [0.; 3], "{level:?}: texel {index} lit");
         }
-        let (away, toward) = (beside(&away), beside(&toward));
-        let mean = away.iter().sum::<f32>() / away.len() as f32;
+        assert!(
+            toward.light.iter().any(|texel| texel[0] > 0.),
+            "{level:?}: the card lights nothing when it faces the plane"
+        );
+        let mean = away_coverage.iter().sum::<f32>() / away_coverage.len() as f32;
         println!("{level:?}: coverage beside the card {mean:.4}");
         assert!(mean > 0., "{level:?}: the card covers nothing");
         assert_eq!(
-            away, toward,
+            away_coverage, toward_coverage,
             "{level:?}: the card's coverage depends on which way it faces"
         );
     }
@@ -551,8 +864,10 @@ fn rgb9e5(word: u32) -> [f64; 3] {
 // each texel covers, the frame's edge pixels repeated past it as the
 // prefilter's clamped loads repeat them. Every texel of every level that a
 // pixel of the frame falls in holds that mean, and the gather's load at the
-// frame's bottom-right pixel returns it at each level. The fixture's
-// 129x113 frame leaves every level's last column and row partly outside it.
+// frame's bottom-right pixel returns that pixel's own colour at its first
+// level, the full-size targets, and its texel's mean at each level past it.
+// The fixture's 129x113 frame leaves every level's last column and row
+// partly outside it.
 #[test]
 fn every_bounce_source_level_holds_the_frame_to_its_edges() {
     let Some(mut pass) = Pass::new() else {
@@ -576,6 +891,7 @@ fn every_bounce_source_level_holds_the_frame_to_its_edges() {
             h = SIZE[1],
         ),
     );
+    let [_, _, lit] = targets.clone();
     pass.frame_of(
         targets,
         false,
@@ -631,100 +947,50 @@ fn every_bounce_source_level_holds_the_frame_to_its_edges() {
             }
         }
     }
-    // The gather's load at the frame's bottom-right pixel, at each depth mip.
+    // The gather's load at the frame's bottom-right pixel, at each level it
+    // reads: the full-size pixel itself, then the bounce sources' levels.
     let corner = SIZE.map(|side| (f64::from(side) - 0.5) / f64::from(side));
-    let queries: Vec<[f32; 4]> = (0..=4)
-        .map(|mip| [corner[0] as f32, corner[1] as f32, mip as f32, 0.])
+    let queries: Vec<[[f32; 4]; 2]> = (0..=4)
+        .map(|mip| {
+            [
+                [corner[0] as f32, corner[1] as f32, mip as f32, 0.],
+                [0.; 4],
+            ]
+        })
         .collect();
-    let module = pass
-        .device
-        .create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("bounce source load"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!(
-                    "{}\n{}",
-                    crate::shading::compose(&[&super::SCREEN_INDIRECT_PASS]),
-                    r#"
-@group(1) @binding(0) var<storage,read> queries:array<vec4<f32>>;
-@group(1) @binding(1) var<storage,read_write> loaded:array<vec4<f32>>;
+    let view = wgpu::BindingResource::TextureView;
+    let loaded = observe(
+        &pass.device,
+        &pass.queue,
+        (
+            r#"
 @compute @workgroup_size(1)
 fn observe_source(@builtin(global_invocation_id) id:vec3<u32>) {
- let query=queries[id.x];
- loaded[id.x]=vec4(load_source(query.xy,u32(query.z)).color,0.);
+ let query=queries[id.x][0];
+ let mip=u32(query.z);
+ results[id.x]=vec4(sample_color(sample_hit(query.xy,mip),mip),0.);
 }
-"#
-                )
-                .into(),
-            ),
-        });
-    let pipeline = pass
-        .device
-        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("bounce source load"),
-            layout: None,
-            module: &module,
-            entry_point: Some("observe_source"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-    let inputs = crate::scene::buffer(
-        &pass.device,
-        "source queries",
-        bytemuck::cast_slice(&queries),
-        wgpu::BufferUsages::STORAGE,
-    );
-    let loaded = pass.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("loaded sources"),
-        size: (queries.len() * 16) as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let group = |index, entries: &[(u32, wgpu::BindingResource<'_>)]| {
-        pass.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bounce source load"),
-            layout: &pipeline.get_bind_group_layout(index),
-            entries: &entries
-                .iter()
-                .map(|(binding, resource)| wgpu::BindGroupEntry {
-                    binding: *binding,
-                    resource: resource.clone(),
-                })
-                .collect::<Vec<_>>(),
-        })
-    };
-    let pass_inputs = group(
-        0,
+"#,
+            "observe_source",
+        ),
+        &queries,
         &[
             (0, pass.stage.params.as_entire_binding()),
-            (21, wgpu::BindingResource::TextureView(&targets.sources)),
+            (1, view(pass.pyramid.depth_view().unwrap())),
+            (3, view(&lit)),
+            (9, view(&targets.sources)),
         ],
     );
-    let observed = group(
-        1,
-        &[
-            (0, inputs.as_entire_binding()),
-            (1, loaded.as_entire_binding()),
-        ],
-    );
-    let mut encoder = pass.device.create_command_encoder(&Default::default());
-    {
-        let mut compute = encoder.begin_compute_pass(&Default::default());
-        compute.set_pipeline(&pipeline);
-        compute.set_bind_group(0, &pass_inputs, &[]);
-        compute.set_bind_group(1, &observed, &[]);
-        compute.dispatch_workgroups(queries.len() as u32, 1, 1);
-    }
-    pass.queue.submit([encoder.finish()]);
-    let words = crate::test_support::read_words(&pass.device, &pass.queue, &loaded);
     let last = SIZE.map(|side| side - 1);
     for mip in 0..=4u32 {
-        let level = mip.max(1) - 1;
-        let got: [f64; 3] =
-            std::array::from_fn(|c| f64::from(f32::from_bits(words[mip as usize * 4 + c])));
-        let want = mean(level, last[0] >> (level + 1), last[1] >> (level + 1));
+        let got = std::array::from_fn(|c| f64::from(loaded[mip as usize][c]));
+        let want = match mip {
+            0 => color(last[0], last[1]),
+            _ => mean(mip - 1, last[0] >> mip, last[1] >> mip),
+        };
         assert!(
             close(got, want),
-            "depth mip {mip}: the bottom-right pixel loads {got:?}, its texel's mean {want:?}"
+            "level {mip}: the bottom-right pixel loads {got:?}, expected {want:?}"
         );
     }
 }
@@ -986,7 +1252,6 @@ fn the_kept_result_survives_an_unfinished_frame() {
     let settings_frame = crate::view::effective::ScreenIndirect {
         level: settings.0,
         radius: settings.1,
-        pyramid_radius: settings.1,
     };
     assert!(pass.stage.begin(
         &pass.device,
@@ -1088,6 +1353,671 @@ fn turning_the_bounce_off_releases_what_it_made() {
                 held,
                 "ambient occlusion {occlusion:?}, bounce {bounce:?}: \
                  (occlusion stage, bounce targets or groups, bounce pipelines)"
+            );
+        }
+    }
+}
+
+/// The integral of cos(t) * |sin(t + gamma)| over t from `from` to `to`, in
+/// f64 by Simpson's rule: what GTAO integrates in a slice (Jimenez et al.
+/// 2016), which the gather's sectors are shares of.
+fn slice_integral(from: f64, to: f64, gamma: f64) -> f64 {
+    let intervals = 20_000;
+    let step = (to - from) / f64::from(intervals);
+    let f = |t: f64| t.cos() * (t + gamma).sin().abs();
+    let inner: f64 = (1..intervals)
+        .map(|i| f(from + f64::from(i) * step) * if i % 2 == 1 { 4. } else { 2. })
+        .sum();
+    (f(from) + inner + f(to)) * step / 3.
+}
+
+// Defect: the measure the sectors are shares of is not the one GTAO
+// integrates (a wrong antiderivative, its turn at the view vector missed,
+// the projected normal's angle or length wrong), or the sectors a pair of
+// angles covers are not that measure's share (a bias in the rounding), so
+// the bounce is weighed by something other than the cosine-weighted
+// hemisphere. Oracle, all in f64 and none of it the shader's closed forms:
+// the measure below an angle is the quadrature of cos(t) * |sin(t + gamma)|
+// (`slice_integral`), to 1e-5 across gamma; over the slices of a normal
+// tilted up to 85 degrees from the view vector, the mean of the projected
+// normal's length times the slice's whole measure is 1, the hemisphere over
+// PI, to 1e-4; and over evenly spread roundings the sectors between two
+// angles number 32 times the quadrature's share, to the spread's step,
+// however narrow the pair.
+#[test]
+fn a_slices_sectors_are_shares_of_the_cosine_weighted_hemisphere() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let gammas = [-1.5, -1., -0.4, 0., 0.3, 0.9, 1.5];
+    let alphas: Vec<f64> = (0..=16)
+        .map(|i| -FRAC_PI_2 + PI * f64::from(i) / 16.)
+        .collect();
+    let tilts = [0f64, 30., 60., 85.].map(f64::to_radians);
+    let azimuths = [0.3, 2.];
+    let slices = 256;
+    // Two angles and gamma.
+    let spans = [
+        [-1.2, 0.4, 0.3],
+        [0.5, 0.51, -0.7],
+        [-FRAC_PI_2, FRAC_PI_2, 1.],
+        [0.2, 0.9, 0.],
+    ];
+    let roundings = 64;
+    let mut queries: Vec<[[f32; 4]; 2]> = Vec::new();
+    for gamma in gammas {
+        for &alpha in &alphas {
+            queries.push([[0.; 4], [alpha as f32, gamma as f32, 0., 0.]]);
+        }
+    }
+    for tilt in tilts {
+        for azimuth in azimuths {
+            for slice in 0..slices {
+                let phi = (f64::from(slice) + 0.5) / f64::from(slices) * PI;
+                queries.push([
+                    [1., 0., 0., 0.],
+                    [tilt as f32, azimuth as f32, phi as f32, 0.],
+                ]);
+            }
+        }
+    }
+    for [low, high, gamma] in spans {
+        for rounding in 0..roundings {
+            let rounding = (f64::from(rounding) + 0.5) / f64::from(roundings);
+            queries.push([
+                [2., 0., 0., 0.],
+                [low as f32, high as f32, gamma as f32, rounding as f32],
+            ]);
+        }
+    }
+    // slice_of reads the frame's pixel size for a slice's step, which
+    // nothing here takes.
+    let stage = ScreenIndirect::new(&device);
+    let results = observe(
+        &device,
+        &queue,
+        (
+            r#"
+@compute @workgroup_size(1)
+fn observe_slice(@builtin(global_invocation_id) id:vec3<u32>) {
+ let kind=u32(queries[id.x][0].x);
+ let q=queries[id.x][1];
+ var result=vec4(0.);
+ if kind==0u {
+  let slice=slice_angles(q.y);
+  result=vec4(slice_measure_below(q.x,slice),slice.total,0.,0.);
+ } else if kind==1u {
+  let view_vec=vec3(0.,0.,-1.);
+  let normal=cos(q.x)*view_vec+sin(q.x)*vec3(cos(q.y),sin(q.y),0.);
+  let slice=slice_of(view_vec,normal,q.z);
+  result=vec4(slice.projected_length*slice.total,0.,0.,0.);
+ } else {
+  result=vec4(f32(countOneBits(slice_sectors(q.xy,slice_angles(q.z),q.w))),0.,0.,0.);
+ }
+ results[id.x]=result;
+}
+"#,
+            "observe_slice",
+        ),
+        &queries,
+        &[(0, stage.params.as_entire_binding())],
+    );
+    let mut results = results.iter();
+    let mut worst = 0f64;
+    for gamma in gammas {
+        let whole = slice_integral(-FRAC_PI_2, FRAC_PI_2, gamma);
+        for &alpha in &alphas {
+            let got = results.next().unwrap();
+            let below = slice_integral(-FRAC_PI_2, alpha, gamma);
+            let error = (f64::from(got[0]) - below)
+                .abs()
+                .max((f64::from(got[1]) - whole).abs());
+            worst = worst.max(error);
+            assert!(
+                error <= 1e-5,
+                "gamma {gamma}, alpha {alpha}: measure {} of {}, the quadrature's {below} of {whole}",
+                got[0],
+                got[1]
+            );
+        }
+    }
+    println!("measure below an angle: largest error {worst:.2e}");
+    for tilt in tilts {
+        for azimuth in azimuths {
+            let mean = results
+                .by_ref()
+                .take(slices as usize)
+                .map(|r| f64::from(r[0]))
+                .sum::<f64>()
+                / f64::from(slices);
+            println!(
+                "normal tilted {:.0} degrees toward {azimuth}: the slices' mean measure {mean:.6}",
+                tilt.to_degrees()
+            );
+            assert!(
+                (mean - 1.).abs() <= 1e-4,
+                "a normal tilted {tilt} toward {azimuth}: its slices weigh {mean}, not the hemisphere"
+            );
+        }
+    }
+    for [low, high, gamma] in spans {
+        let sectors = results
+            .by_ref()
+            .take(roundings as usize)
+            .map(|r| f64::from(r[0]))
+            .sum::<f64>()
+            / f64::from(roundings);
+        let share = slice_integral(low, high, gamma) / slice_integral(-FRAC_PI_2, FRAC_PI_2, gamma);
+        println!(
+            "angles {low:.2} to {high:.2}, gamma {gamma}: {sectors:.4} sectors, the share's {:.4}",
+            share * 32.
+        );
+        assert!(
+            (sectors - share * 32.).abs() <= 1. / f64::from(roundings),
+            "angles {low} to {high}, gamma {gamma}: {sectors} sectors for a share of {share}"
+        );
+    }
+}
+
+/// A ground 1.2 m below the camera, with a post 0.2 m square and 0.9 m tall
+/// standing on it 4 m ahead at x = `post_x`, or none, under the sky; each of
+/// the three lit as `colors` says, in that order.
+fn ground_and_post(pass: &Pass, post_x: Option<f32>, colors: [f32; 3]) -> [wgpu::TextureView; 3] {
+    let [ground, post, sky] = colors;
+    drawn(
+        pass,
+        &format!(
+            r#"
+ n=vec3(0.,1.,0.); c=vec3({sky:?}); sky=true;
+ if ray.y<0. {{ t=-1.2/ray.y; sky=false; c=vec3({ground:?}); }}
+ if {standing} {{
+  let lo=vec3({x:?}-0.1,-1.2,-4.1); let hi=vec3({x:?}+0.1,-0.3,-3.9);
+  let a=lo/ray; let b=hi/ray; let near=min(a,b); let far=max(a,b);
+  let enter=max(max(near.x,near.y),near.z); let leave=min(min(far.x,far.y),far.z);
+  if enter<leave && enter>0. && enter<t {{
+   t=enter; sky=false; c=vec3({post:?});
+   if enter==near.x {{ n=vec3(-sign(ray.x),0.,0.); }} else if enter==near.z {{ n=vec3(0.,0.,1.); }} else {{ n=vec3(0.,1.,0.); }}
+  }}
+ }}
+"#,
+            standing = post_x.is_some(),
+            x = post_x.unwrap_or(0.),
+        ),
+    )
+}
+
+/// The ground's texel under world (`x`, -1.2, `z`).
+fn ground_texel(x: f32, z: f32) -> [u32; 2] {
+    let projection = projection();
+    let ndc = [
+        x / -z * projection.x_axis.x,
+        -1.2 / -z * projection.y_axis.y,
+    ];
+    [
+        ((ndc[0] + 1.) / 2. * SIZE[0] as f32 / 2.) as u32,
+        ((1. - ndc[1]) / 2. * SIZE[1] as f32 / 2.) as u32,
+    ]
+}
+
+// Defect: the sky lights what stands against it: a bounce source's texel
+// that straddles a silhouette takes the sky's colour into its mean, or a
+// march sample that falls on the sky is taken for a surface, so a dark post
+// under a bright sky throws the sky's light onto the ground (or the ground
+// onto the post). Oracle: with the ground and the post unlit and the sky at
+// 8, nothing in the frame gives light, so every texel gathers and keeps
+// exactly no light over frames of a still view, at a 3 m radius whose
+// samples read every level; the ground beside the post is covered by it,
+// which shows the post was searched.
+#[test]
+fn a_bright_sky_lights_nothing_at_a_silhouette() {
+    let Some(mut pass) = Pass::new() else {
+        return;
+    };
+    let targets = ground_and_post(&pass, Some(0.), [0., 0., 8.]);
+    let [x, y] = ground_texel(0.25, -3.8);
+    for level in [ScreenSpaceIndirect::Low, ScreenSpaceIndirect::High] {
+        let mut covered = 0.;
+        pass.still_frames(
+            8,
+            (level, 3.),
+            |_| targets.clone(),
+            |frame, kept, accumulated| {
+                for (name, texels) in [("gathered", accumulated), ("kept", kept.light.as_slice())] {
+                    let most = texels
+                        .iter()
+                        .flat_map(|t| &t[..3])
+                        .fold(0f32, |most, &channel| most.max(channel));
+                    assert_eq!(
+                        most, 0.,
+                        "{level:?} frame {frame}: the sky leaks into the {name} light"
+                    );
+                }
+                covered = kept.at(x, y)[3];
+            },
+        );
+        println!("{level:?}: coverage beside the post {covered:.4}");
+        assert!(
+            covered > 0.02,
+            "{level:?}: the post covers nothing: {covered}"
+        );
+    }
+}
+
+// Defect: light crosses a crease: the accumulation's neighbourhood, its
+// reprojected taps or the filter take a texel of the other face, so a wall
+// takes the light of the floor it stands on, or gives its own away. Oracle:
+// with the wall lit and the plane it stands on unlit, the plane takes the
+// wall's light and the wall, which sees only the unlit plane and none of
+// itself, takes exactly none, in what a settled view gathers and in what it
+// keeps; the plane's texel at the wall's foot, half of whose hemisphere the
+// wall fills, keeps more than a quarter of its radiance, so a frame of
+// nothing fails.
+#[test]
+fn a_wall_takes_none_of_its_own_light_across_the_corner() {
+    let Some(mut pass) = Pass::new() else {
+        return;
+    };
+    let fixture = red_wall(Wall::Facing([1., 0., 0.]));
+    let targets = plane_and_wall(&pass.device, &pass.queue, SIZE, projection(), &fixture);
+    let on_wall = |x: u32| {
+        let [ray_x, _] = receiver_ray(x, 0);
+        ray_x > 0. && 0.6 / ray_x < 3.
+    };
+    let foot = (0..KeptTexels::half()[0])
+        .find(|&x| on_wall(x))
+        .expect("the wall is in view")
+        - 1;
+    for level in [ScreenSpaceIndirect::Low, ScreenSpaceIndirect::High] {
+        let mut bleed = 0f32;
+        let mut beside = 0.;
+        pass.still_frames(
+            SETTLED_FRAMES,
+            (level, RADIUS),
+            |_| targets.clone(),
+            |_, kept, accumulated| {
+                for y in 0..KeptTexels::half()[1] {
+                    for x in (0..KeptTexels::half()[0]).filter(|&x| on_wall(x)) {
+                        let index = KeptTexels::index(x, y);
+                        bleed = bleed.max(accumulated[index][0]).max(kept.light[index][0]);
+                    }
+                }
+                beside = kept.at(foot, KeptTexels::half()[1] / 2)[0];
+            },
+        );
+        println!("{level:?}: corner bleed {bleed}, light at the wall's foot {beside:.4}");
+        assert_eq!(
+            bleed, 0.,
+            "{level:?}: the wall takes light across the corner"
+        );
+        assert!(
+            beside > 0.25,
+            "{level:?}: the plane at the wall's foot keeps {beside}"
+        );
+    }
+}
+
+// Defect: a thin surface in front blocks everything below its horizon, as a
+// horizon search without sectors does, so the light of what lies beyond a
+// railing, a sign or a held card never reaches the ground before it.
+// Oracle: a card 0.13 m wide floating 2.2 m above the plane, between the
+// plane's receivers and a strip of the wall lit to 0.5 m above the plane.
+// Taken as SCREEN_INDIRECT_THICKNESS deep, the card fills the space 1.2 to
+// 2.2 m above the plane, and no ray from a receiver to the strip rises
+// above 0.5 m: the strip's light passes under the card, so the receivers
+// gather with the card what they gather without it, to a fiftieth, while
+// their coverage rises by the card's, which shows it was searched and is
+// within the 3 m radius. A horizon search gives those slices no light.
+#[test]
+fn light_passes_under_a_thin_surface() {
+    let Some(mut pass) = Pass::new() else {
+        return;
+    };
+    let scene = |card: bool| {
+        drawn(
+            &pass,
+            &format!(
+                "t=3.; if ray.x>0. {{ let wt=0.6/ray.x; if wt<t {{ t=wt; n=vec3(-1.,0.,0.); \
+                 if (ray*wt).z+3.<0.5 {{ c=vec3(1.,0.,0.); }} }} }} \
+                 if {card} && pixel.x>=64. && pixel.x<80. {{ t=0.8; n=vec3(0.,0.,1.); c=vec3(0.); }}"
+            ),
+        )
+    };
+    let (with, without) = (scene(true), scene(false));
+    // The plane left of the card's columns.
+    let region = |mean: &[[f64; 2]]| -> [f64; 2] {
+        let texels: Vec<[f64; 2]> = (4..KeptTexels::half()[1] - 4)
+            .flat_map(|y| (18..30).map(move |x| mean[KeptTexels::index(x, y)]))
+            .collect();
+        [0, 1].map(|channel| texels.iter().map(|t| t[channel]).sum::<f64>() / texels.len() as f64)
+    };
+    for level in [ScreenSpaceIndirect::Low, ScreenSpaceIndirect::High] {
+        let open = region(&pass.gather_mean(&without, (level, 3.)));
+        let under = region(&pass.gather_mean(&with, (level, 3.)));
+        println!(
+            "{level:?}: light {:.5} without the card and {:.5} with it; coverage {:.5} and {:.5}",
+            open[0], under[0], open[1], under[1]
+        );
+        // A thousandth of the strip's radiance: the receivers stand 0.8 to
+        // 1.5 m from a strip four pixels wide.
+        assert!(
+            open[0] > 0.001,
+            "{level:?}: the strip lights nothing: {}",
+            open[0]
+        );
+        assert!(
+            (under[0] / open[0] - 1.).abs() <= 0.02,
+            "{level:?}: the card changes the strip's light from {} to {}",
+            open[0],
+            under[0]
+        );
+        assert!(
+            under[1] > open[1] + 0.005,
+            "{level:?}: the card covers nothing: {} against {}",
+            under[1],
+            open[1]
+        );
+    }
+}
+
+/// How far above the plane the lit square's centre lies (`lit_patch`).
+const PATCH_HEIGHT: f64 = 0.45;
+
+/// The fixture's plane and wall, unlit, with a square of the wall `side`
+/// metres across lit at `radiance`, centred `PATCH_HEIGHT` from the plane.
+fn lit_patch(pass: &Pass, side: f64, radiance: f64) -> [wgpu::TextureView; 3] {
+    drawn(
+        pass,
+        &format!(
+            "t=3.; if ray.x>0. {{ let wt=0.6/ray.x; if wt<t {{ t=wt; n=vec3(-1.,0.,0.); let hit=ray*wt; \
+             if abs(hit.y)<{half:?} && abs(hit.z+3.-{PATCH_HEIGHT:?})<{half:?} {{ c=vec3({radiance:?}); }} }} }}",
+            half = side / 2.,
+        ),
+    )
+}
+
+/// The light, as irradiance / PI over the patch's radiance times its
+/// radiance, a point of the plane at `x`, `y` takes from `lit_patch`'s
+/// square within `radius`: an independent f64 integral of the form factor
+/// over the wall, the square being the wall's points whose pixel's centre
+/// ray meets the wall inside it, as the fixture's raster draws it.
+fn patch_light(x: f64, y: f64, side: f64, radiance: f64, radius: f64) -> f64 {
+    let projection = projection();
+    let (px, py) = (
+        f64::from(projection.x_axis.x),
+        f64::from(projection.y_axis.y),
+    );
+    let (width, height) = (f64::from(SIZE[0]), f64::from(SIZE[1]));
+    let drawn = |wy: f64, wz: f64| {
+        // The wall point (0.6, wy, wz - 3), its pixel, and that pixel's
+        // centre ray's point of the wall.
+        let depth = 3. - wz;
+        let pixel = [
+            ((0.6 / depth * px + 1.) / 2. * width).floor() + 0.5,
+            ((1. - wy / depth * py) / 2. * height).floor() + 0.5,
+        ];
+        let ray = [
+            (pixel[0] / width * 2. - 1.) / px,
+            (1. - pixel[1] / height * 2.) / py,
+        ];
+        let t = 0.6 / ray[0];
+        (ray[1] * t).abs() < side / 2. && (3. - t - PATCH_HEIGHT).abs() < side / 2.
+    };
+    let steps = 240;
+    let reach = side / 2. + 0.15;
+    let cell = 2. * reach / f64::from(steps);
+    let mut light = 0.;
+    for a in 0..steps {
+        for b in 0..steps {
+            let wy = -reach + (f64::from(a) + 0.5) * cell;
+            let wz = PATCH_HEIGHT - reach + (f64::from(b) + 0.5) * cell;
+            if wz <= 0. || !drawn(wy, wz) {
+                continue;
+            }
+            let delta = [0.6 - x, wy - y, wz];
+            let distance2: f64 = delta.iter().map(|d| d * d).sum();
+            if distance2.sqrt() > radius {
+                continue;
+            }
+            light += radiance * delta[2] * delta[0] / (distance2 * distance2) * cell * cell
+                / std::f64::consts::PI;
+        }
+    }
+    light
+}
+
+/// The plane's texels over which the patch's light is read: rows about the
+/// patch, each texel 0.15 to 0.9 m from the wall, with its point of the
+/// plane.
+fn below_patch() -> Vec<([u32; 2], [f64; 2])> {
+    let mut receivers = Vec::new();
+    for y in 18..39 {
+        for x in 0..KeptTexels::half()[0] {
+            let point = receiver_ray(x, y).map(|ray| ray * 3.);
+            if (0.15..=0.9).contains(&(0.6 - point[0])) {
+                receivers.push(([x, y], point));
+            }
+        }
+    }
+    receivers
+}
+
+/// What the small-emitter fixture measures of one emitter, each a share of
+/// the oracle's light over `below_patch` except the last three, shares of
+/// the settled light.
+struct Emitter {
+    gathered: f64,
+    settled: f64,
+    texel_flicker: f64,
+    region_flicker: f64,
+    lowest_frame: f64,
+}
+
+/// The light `lit_patch`'s square of `side` at `radiance` gives the plane
+/// below it at `level` and `radius`: by the gather's whole mean and, over 32
+/// frames of a still view once it has settled, by what is kept.
+fn small_emitter(
+    pass: &mut Pass,
+    (level, radius): (ScreenSpaceIndirect, f32),
+    (side, radiance): (f64, f64),
+) -> Emitter {
+    let receivers = below_patch();
+    let count = receivers.len() as f64;
+    let targets = lit_patch(pass, side, radiance);
+    let oracle = receivers
+        .iter()
+        .map(|&(_, [x, y])| patch_light(x, y, side, radiance, f64::from(radius)))
+        .sum::<f64>()
+        / count;
+    let mean = pass.gather_mean(&targets, (level, radius));
+    let gathered = receivers
+        .iter()
+        .map(|&([x, y], _)| mean[KeptTexels::index(x, y)][0])
+        .sum::<f64>()
+        / count;
+    let mut shown: Vec<Vec<f64>> = Vec::new();
+    pass.still_frames(
+        SETTLED_FRAMES + 32,
+        (level, radius),
+        |_| targets.clone(),
+        |frame, kept, _| {
+            if frame >= SETTLED_FRAMES {
+                shown.push(
+                    receivers
+                        .iter()
+                        .map(|&([x, y], _)| f64::from(kept.at(x, y)[0]))
+                        .collect(),
+                );
+            }
+        },
+    );
+    let frames = shown.len() as f64;
+    let means: Vec<f64> = (0..receivers.len())
+        .map(|i| shown.iter().map(|f| f[i]).sum::<f64>() / frames)
+        .collect();
+    let settled = means.iter().sum::<f64>() / count;
+    let rms = |values: &mut dyn Iterator<Item = f64>| (values.sum::<f64>() / frames).sqrt();
+    let texel_flicker = (0..receivers.len())
+        .map(|i| rms(&mut shown.iter().map(|f| (f[i] - means[i]).powi(2))))
+        .sum::<f64>()
+        / count
+        / settled;
+    let region: Vec<f64> = shown
+        .iter()
+        .map(|f| f.iter().sum::<f64>() / count)
+        .collect();
+    let emitter = Emitter {
+        gathered: gathered / oracle,
+        settled: settled / oracle,
+        texel_flicker,
+        region_flicker: rms(&mut region.iter().map(|r| (r - settled).powi(2))) / settled,
+        lowest_frame: region.iter().copied().fold(f64::MAX, f64::min) / settled,
+    };
+    println!(
+        "radius {radius} {level:?} side {side} radiance {radiance}: oracle {oracle:.5}, gathered {:.3}, settled {:.3}, texel flicker RMS {:.3}, region flicker RMS {:.3}, lowest frame {:.3}",
+        emitter.gathered,
+        emitter.settled,
+        emitter.texel_flicker,
+        emitter.region_flicker,
+        emitter.lowest_frame
+    );
+    emitter
+}
+
+/// An emitter 0.1 m across at radiance 64 and one 0.4 m across at radiance
+/// 4, of one power, at `radius`, each held to `least_light` of the oracle's
+/// at least and to `most_flicker` over the region at most.
+fn small_emitters_keep_their_light(radius: f32, least_light: f64, most_flicker: f64) {
+    let Some(mut pass) = Pass::new() else {
+        return;
+    };
+    for level in [ScreenSpaceIndirect::Low, ScreenSpaceIndirect::High] {
+        let [small, large] = [(0.1, 64.), (0.4, 4.)]
+            .map(|emitter| small_emitter(&mut pass, (level, radius), emitter));
+        for (name, emitter) in [("0.1 m", &small), ("0.4 m", &large)] {
+            assert!(
+                (least_light..=1.25).contains(&emitter.gathered),
+                "radius {radius} {level:?} {name}: gathers {} of the oracle's light",
+                emitter.gathered
+            );
+            let kept = emitter.settled / emitter.gathered;
+            assert!(
+                (0.85..=1.15).contains(&kept),
+                "radius {radius} {level:?} {name}: keeps {kept} of what it gathers"
+            );
+            assert!(
+                emitter.region_flicker <= most_flicker
+                    && emitter.lowest_frame >= 1. - 3. * most_flicker,
+                "radius {radius} {level:?} {name}: region flicker {}, lowest frame {}",
+                emitter.region_flicker,
+                emitter.lowest_frame
+            );
+        }
+        let sizes = small.gathered / large.gathered;
+        assert!(
+            (0.8..=1.25).contains(&sizes),
+            "radius {radius} {level:?}: the small emitter gathers {sizes} of the large one's light"
+        );
+    }
+}
+
+// Defect: a small bright emitter loses or gains light against a large dim
+// one of the same power (a bounce source's mean taken by something other
+// than area, its depth pulled off the emitter, a sector's weight that is not
+// a measure), or what is kept of it is not what was gathered (an
+// accumulation that favours the frames that found it, or a filter that keeps
+// each find to itself), or it flickers: found by one frame in many, it
+// falls out of a history that takes its misses for a change. Oracle: an
+// independent f64 integral of the form factor over the lit square
+// (`patch_light`), over the plane 0.15 to 0.9 m from the wall. At the 1 m
+// radius the gather's whole mean is within 0.85 to 1.25 of it for a square
+// 0.1 m across at radiance 64, under a pixel wide, and for one 0.4 m across
+// at radiance 4, and the two within a quarter of each other; a settled view
+// keeps 0.85 to 1.15 of what it gathers; and over 32 settled frames the
+// region's light stays within 0.1 RMS of its mean and never falls below 0.7
+// of it.
+#[test]
+fn a_small_emitter_keeps_its_light_at_the_least_radius() {
+    small_emitters_keep_their_light(RADIUS, 0.85, 0.1);
+}
+
+// As above at SSRT3's default 5 m radius, where a slice's twelve steps a
+// side stand 0.25 m apart half a metre from the receiver and an emitter
+// just above the wall's foot is weighed with the dark floor before it
+// (D-103): the gather gives at least half the oracle's light, the two sizes
+// still within a quarter of each other, and the region's light stays within
+// 0.2 RMS of its mean and above 0.4 of it.
+#[test]
+fn a_small_emitter_keeps_its_light_at_the_default_radius() {
+    small_emitters_keep_their_light(5., 0.5, 0.2);
+}
+
+// Defect: what an occluder leaves behind stays: the accumulation holds the
+// frames that saw it for as long as a plain 16-frame history does, so
+// something that moves trails its shade (SI-7). Oracle: a post stands on a
+// lit ground for 24 frames of a still view and is gone from the next. With nothing left to cover it, the ground beside where it stood
+// gathers no coverage, and a plain accumulation of SETTLED_FRAMES frames
+// would still keep (15/16)^4, 0.77, of the post's coverage four frames on:
+// 0.25 and 0.5 m from it under half of that is kept, at both levels. Where
+// the post stays, the same texels keep at least 0.7 of it over those
+// frames, so the history is not simply short.
+#[test]
+fn a_history_lets_go_of_an_occluder_that_left() {
+    let Some(mut pass) = Pass::new() else {
+        return;
+    };
+    let colors = [0.5, 0.1, 0.5];
+    let with = ground_and_post(&pass, Some(0.), colors);
+    let without = ground_and_post(&pass, None, colors);
+    let texels = [0.25, 0.5].map(|distance| ground_texel(distance, -3.8));
+    for level in [ScreenSpaceIndirect::Low, ScreenSpaceIndirect::High] {
+        // The texels' kept coverage at the 24th frame and four frames on.
+        let mut run = |leaves: bool| {
+            let mut coverage = [[0f32; 2]; 2];
+            pass.still_frames(
+                28,
+                (level, 5.),
+                |frame| {
+                    if leaves && frame >= 24 {
+                        without.clone()
+                    } else {
+                        with.clone()
+                    }
+                },
+                |frame, kept, _| {
+                    for (at, &[x, y]) in texels.iter().enumerate() {
+                        match frame {
+                            23 => coverage[0][at] = kept.at(x, y)[3],
+                            27 => coverage[1][at] = kept.at(x, y)[3],
+                            _ => {}
+                        }
+                    }
+                },
+            );
+            coverage
+        };
+        let (left, stayed) = (run(true), run(false));
+        println!(
+            "{level:?}: coverage beside the post {:?}; four frames after it left {:?}; had it stayed {:?}",
+            left[0], left[1], stayed[1]
+        );
+        for at in 0..texels.len() {
+            assert!(
+                left[0][at] > 0.02,
+                "{level:?}: the post covers nothing: {:?}",
+                left[0]
+            );
+            let plain = (15f32 / 16.).powi(4) * left[0][at];
+            assert!(
+                left[1][at] <= 0.5 * plain,
+                "{level:?}: four frames after the post left, {} of its coverage is kept; a plain accumulation keeps {plain}",
+                left[1][at]
+            );
+            assert!(
+                stayed[1][at] >= 0.7 * left[0][at],
+                "{level:?}: the post stays and its coverage falls from {} to {}",
+                left[0][at],
+                stayed[1][at]
             );
         }
     }

@@ -249,7 +249,7 @@ impl Opaque {
             ctx.effective.screen_indirect,
         ) {
             (Some(settings), _) => (settings.radius, ambient_occlusion::TIMING_GROUP),
-            (None, Some(settings)) => (settings.pyramid_radius, screen_indirect::TIMING_GROUP),
+            (None, Some(settings)) => (settings.radius, screen_indirect::TIMING_GROUP),
             (None, None) => {
                 // Release the pyramid and the stage when only screen-space
                 // indirect light made them; ambient occlusion keeps its own.
@@ -327,7 +327,6 @@ impl Opaque {
         let inputs = screen_indirect::Inputs {
             depth_pyramid: ao.depth_view().expect("the frame built the depth pyramid"),
             hilbert: ao.hilbert(),
-            depth: &targets.depth,
             normals: &targets.normal,
             color: &targets.color,
             motion: &targets.motion,

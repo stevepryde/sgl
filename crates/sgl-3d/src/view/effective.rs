@@ -99,9 +99,6 @@ pub(crate) struct AmbientOcclusion {
 pub(crate) struct ScreenIndirect {
     pub level: ScreenSpaceIndirect,
     pub radius: f32,
-    /// The radius the depth pyramid it reads is filtered for: ambient
-    /// occlusion's where that runs, which builds it, else its own.
-    pub pyramid_radius: f32,
 }
 
 /// What the view's frame draws that marks the temporal masks (Frame item

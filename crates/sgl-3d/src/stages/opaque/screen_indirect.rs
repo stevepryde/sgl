@@ -1,9 +1,7 @@
-//! Screen-space indirect light: the opaque stage's gather, denoise and
-//! accumulation at half the render size, after ambient occlusion, and the
-//! kept result the next frame's camera lighting reads (the architecture's
-//! Screen-space indirect light, D-65). What the hits that move beside a
-//! receiver cover is gathered and denoised apart from the rest and taken
-//! from the frame alone, never accumulated (SI-7, D-102). See
+//! Screen-space indirect light: the opaque stage's bounce sources, gather,
+//! accumulation and filter at half the render size, after ambient
+//! occlusion, and the kept result the next frame's camera lighting reads
+//! (the architecture's Screen-space indirect light, D-65, D-103). See
 //! screen_indirect/README.md.
 use crate::settings::ScreenSpaceIndirect;
 use crate::shading::uniforms::ViewUniform;
@@ -24,10 +22,10 @@ pub(crate) static SCREEN_INDIRECT_PASS: crate::shading::Module = crate::shading:
 /// The entry points its pipelines are created with.
 pub(crate) const PREFILTER_ENTRY: &str = "prefilter_sources";
 pub(crate) const GATHER_ENTRY: &str = "gather";
-pub(crate) const DENOISE_ENTRY: &str = "denoise";
-pub(crate) const SOFTEN_ENTRY: &str = "soften";
-pub(crate) const DENOISE_SOFT_ENTRY: &str = "denoise_soft";
-pub(crate) const ACCUMULATE_ENTRY: &str = "accumulate";
+pub(crate) const TEMPORAL_ENTRY: &str = "temporal";
+pub(crate) const FILTER_NEAR_ENTRY: &str = "filter_near";
+pub(crate) const FILTER_MID_ENTRY: &str = "filter_mid";
+pub(crate) const FILTER_FAR_ENTRY: &str = "filter_far";
 /// Its timing group, which also holds the depth pyramid in a frame whose
 /// ambient occlusion is off.
 pub(crate) const TIMING_GROUP: &str = "screen-space indirect";
@@ -37,11 +35,9 @@ pub(crate) const TIMING_GROUP: &str = "screen-space indirect";
 const MIN_RADIUS: f32 = 1.;
 const MAX_RADIUS: f32 = 25.;
 const DEFAULT_RADIUS: f32 = 5.;
-/// The most slices and steps a side a pixel takes, the High level
-/// (`SCREEN_INDIRECT_MOST_SLICES` and `SCREEN_INDIRECT_MOST_STEPS` in
-/// screen_indirect.wgsl).
+/// The most slices a pixel takes, the High level
+/// (`SCREEN_INDIRECT_MOST_SLICES` in screen_indirect.wgsl).
 const MOST_SLICES: u32 = 2;
-const MOST_STEPS: u32 = 12;
 
 /// The frame's reach for `radius` metres: clamped to `MIN_RADIUS..=MAX_RADIUS`,
 /// NaN to `DEFAULT_RADIUS`.
@@ -53,12 +49,12 @@ pub(crate) fn radius(radius: f32) -> f32 {
     }
 }
 
-/// The slices and steps a side of `level`: SSRT3's defaults, one slice of
-/// twelve steps a side, at Low, and two slices at High.
-fn samples(level: ScreenSpaceIndirect) -> (u32, u32) {
+/// The slices of `level`, each of SSRT3's twelve steps a side: its default,
+/// one, at Low, and two at High.
+fn slices(level: ScreenSpaceIndirect) -> u32 {
     match level {
-        ScreenSpaceIndirect::Off | ScreenSpaceIndirect::Low => (1, MOST_STEPS),
-        ScreenSpaceIndirect::High => (MOST_SLICES, MOST_STEPS),
+        ScreenSpaceIndirect::Off | ScreenSpaceIndirect::Low => 1,
+        ScreenSpaceIndirect::High => MOST_SLICES,
     }
 }
 
@@ -66,8 +62,6 @@ fn samples(level: ScreenSpaceIndirect) -> (u32, u32) {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
     view: [[f32; 4]; 4],
-    /// This frame's view space to the kept frame's.
-    to_kept: [[f32; 4]; 4],
     size: [u32; 2],
     half_size: [u32; 2],
     pixel_size: [f32; 2],
@@ -76,11 +70,8 @@ struct Params {
     jitter_delta: [f32; 2],
     radius: f32,
     slices: u32,
-    steps: u32,
     noise_index: u32,
     reset: u32,
-    /// WGSL rounds the struct up to its 16-byte alignment.
-    padding: [u32; 3],
 }
 
 /// `ScreenIndirectView` in shading/screen_indirect.wgsl: the camera of the
@@ -110,31 +101,29 @@ impl KeptView {
     }
 }
 
-/// The bounce sources' levels (`SCREEN_INDIRECT_SOURCE_MIPS`): one below
-/// each depth mip the march reads but the first.
+/// The bounce sources' levels (`SCREEN_INDIRECT_SOURCE_MIPS`): one for each
+/// level the march reads past the full-size targets.
 const SOURCE_MIPS: u32 = 4;
-/// The level-0 texels the last level's texel is the mean of, a side.
+/// The level-0 texels the last level's texel is made of, a side.
 const SOURCE_FOOTPRINT: u32 = 1 << (SOURCE_MIPS - 1);
 
 /// The pass's targets at half of `size`: the bounce sources and a view of
-/// each of their levels, the gathered light and its edges, the denoised
-/// light, each the accumulated and the moving share, the accumulated
-/// share's soft level, and the pairs of the accumulated light, of its
-/// coverage's count and of the kept result (shading/screen_indirect.wgsl),
-/// whose halves alternate together.
+/// each of their levels; the frame's gather; the pairs of
+/// the accumulated light, of the moments and of the kept result
+/// (shading/screen_indirect.wgsl), whose halves alternate together; what
+/// guides the filter; and the light its first pass hands on. Its second
+/// pass writes its light over the gather, which the accumulation has taken
+/// by then.
 struct Targets {
     size: [u32; 2],
     half: [u32; 2],
     sources: wgpu::TextureView,
     source_levels: [wgpu::TextureView; SOURCE_MIPS as usize],
     gathered: wgpu::TextureView,
-    gathered_moving: wgpu::TextureView,
-    edges: wgpu::TextureView,
-    denoised: wgpu::TextureView,
-    denoised_moving: wgpu::TextureView,
-    soft: wgpu::TextureView,
-    settled: [wgpu::TextureView; 2],
-    coverage_counts: [wgpu::TextureView; 2],
+    history: [wgpu::TextureView; 2],
+    moments: [wgpu::TextureView; 2],
+    guide: wgpu::TextureView,
+    filtered: wgpu::TextureView,
     kept: [wgpu::TextureView; 2],
 }
 
@@ -162,6 +151,8 @@ impl Targets {
                 .create_view(&Default::default())
         };
         let light = wgpu::TextureFormat::Rgba16Float;
+        // Pairs of half floats, and a receiver's depth whole, one load each.
+        let packed = wgpu::TextureFormat::Rgba32Uint;
         // Each side a multiple of the last level's footprint, so every level
         // covers the half-size frame exactly: the shader takes each level's
         // size from the texture, its one owner.
@@ -193,24 +184,13 @@ impl Targets {
             }),
             sources: sources.create_view(&Default::default()),
             gathered: make("screen-space indirect gathered light", light),
-            gathered_moving: make("screen-space indirect gathered moving light", light),
-            edges: make("screen-space indirect edges", wgpu::TextureFormat::R32Uint),
-            denoised: make("screen-space indirect denoised light", light),
-            denoised_moving: make("screen-space indirect denoised moving light", light),
-            soft: make("screen-space indirect soft light", light),
-            settled: std::array::from_fn(|_| make("screen-space indirect settled light", light)),
-            coverage_counts: std::array::from_fn(|_| {
-                make(
-                    "screen-space indirect coverage count",
-                    wgpu::TextureFormat::R32Float,
-                )
+            history: std::array::from_fn(|_| {
+                make("screen-space indirect accumulated light", light)
             }),
-            kept: std::array::from_fn(|_| {
-                make(
-                    "screen-space indirect kept light",
-                    wgpu::TextureFormat::Rgba32Uint,
-                )
-            }),
+            moments: std::array::from_fn(|_| make("screen-space indirect moments", packed)),
+            guide: make("screen-space indirect filter guide", packed),
+            filtered: make("screen-space indirect filtered light", light),
+            kept: std::array::from_fn(|_| make("screen-space indirect kept light", packed)),
         }
     }
 }
@@ -229,7 +209,6 @@ pub(crate) struct KeptRead<'a> {
 pub(crate) struct Inputs<'a> {
     pub depth_pyramid: &'a wgpu::TextureView,
     pub hilbert: &'a wgpu::TextureView,
-    pub depth: &'a wgpu::TextureView,
     pub normals: &'a wgpu::TextureView,
     pub color: &'a wgpu::TextureView,
     pub motion: &'a wgpu::TextureView,
@@ -240,14 +219,23 @@ pub(crate) struct Inputs<'a> {
 struct Programs {
     prefilter: wgpu::ComputePipeline,
     gather: wgpu::ComputePipeline,
-    denoise: wgpu::ComputePipeline,
-    soften: wgpu::ComputePipeline,
-    denoise_soft: wgpu::ComputePipeline,
-    accumulate: wgpu::ComputePipeline,
-    /// The prefilter's, gather's and denoise's groups, the soft level's
-    /// second and last denoise passes', and the accumulation's for each
-    /// half it writes.
-    groups: [CachedGroup; 7],
+    temporal: wgpu::ComputePipeline,
+    filter_near: wgpu::ComputePipeline,
+    filter_mid: wgpu::ComputePipeline,
+    filter_far: wgpu::ComputePipeline,
+    /// The prefilter's and gather's groups, the filter's second pass's, and
+    /// for each half of the pairs the frame writes the accumulation's and
+    /// the filter's first and last passes'.
+    groups: Groups,
+}
+
+struct Groups {
+    prefilter: CachedGroup,
+    gather: CachedGroup,
+    temporal: [CachedGroup; 2],
+    filter_near: [CachedGroup; 2],
+    filter_mid: CachedGroup,
+    filter_far: [CachedGroup; 2],
 }
 
 /// The set's name for its compile job.
@@ -258,10 +246,9 @@ pub(crate) struct ScreenIndirect {
     params: wgpu::Buffer,
     kept_view: wgpu::Buffer,
     targets: Option<Targets>,
-    /// The run and settings (level, radius, the pyramid's radius) of the
-    /// last finished frame's pass
-    /// (SI-1, SI-6).
-    history: Kept<(StageRun, crate::view::effective::ScreenIndirect)>,
+    /// The run, level and radius of the last finished frame's pass (SI-1,
+    /// SI-6).
+    history: Kept<(StageRun, ScreenSpaceIndirect, f32)>,
 }
 
 impl Programs {
@@ -287,31 +274,40 @@ impl Programs {
         Creation::array([
             pipeline(PREFILTER_ENTRY),
             pipeline(GATHER_ENTRY),
-            pipeline(DENOISE_ENTRY),
-            pipeline(SOFTEN_ENTRY),
-            pipeline(DENOISE_SOFT_ENTRY),
-            pipeline(ACCUMULATE_ENTRY),
+            pipeline(TEMPORAL_ENTRY),
+            pipeline(FILTER_NEAR_ENTRY),
+            pipeline(FILTER_MID_ENTRY),
+            pipeline(FILTER_FAR_ENTRY),
         ])
         // The groups' layouts are the pipelines', so they are made once
         // those are.
         .map(
-            |[prefilter, gather, denoise, soften, denoise_soft, accumulate]| {
-                let groups = [
-                    CachedGroup::new(prefilter.get_bind_group_layout(0)),
-                    CachedGroup::new(gather.get_bind_group_layout(0)),
-                    CachedGroup::new(denoise.get_bind_group_layout(0)),
-                    CachedGroup::new(soften.get_bind_group_layout(0)),
-                    CachedGroup::new(denoise_soft.get_bind_group_layout(0)),
-                    CachedGroup::new(accumulate.get_bind_group_layout(0)),
-                    CachedGroup::new(accumulate.get_bind_group_layout(0)),
-                ];
+            |[
+                prefilter,
+                gather,
+                temporal,
+                filter_near,
+                filter_mid,
+                filter_far,
+            ]| {
+                let group = |pipeline: &wgpu::ComputePipeline| {
+                    CachedGroup::new(pipeline.get_bind_group_layout(0))
+                };
+                let groups = Groups {
+                    prefilter: group(&prefilter),
+                    gather: group(&gather),
+                    temporal: [group(&temporal), group(&temporal)],
+                    filter_near: [group(&filter_near), group(&filter_near)],
+                    filter_mid: group(&filter_mid),
+                    filter_far: [group(&filter_far), group(&filter_far)],
+                };
                 Self {
                     prefilter,
                     gather,
-                    denoise,
-                    soften,
-                    denoise_soft,
-                    accumulate,
+                    temporal,
+                    filter_near,
+                    filter_mid,
+                    filter_far,
                     groups,
                 }
             },
@@ -365,11 +361,14 @@ impl ScreenIndirect {
             self.history.forget();
         }
         let last = self.history.last();
-        // Another level, radius or pyramid (ambient occlusion turned on or
-        // off, or its radius changed) restarts it (SI-1).
-        let continues = history.valid && last.is_some_and(|&(_, kept)| kept == settings);
-        let run = StageRun::after(last.map(|(run, _)| run), continues);
-        self.history.leave((run, settings));
+        // Another level or radius restarts it (SI-1). The pyramid's radius
+        // does not: the pass reads its first level alone, the view depth.
+        let continues = history.valid
+            && last.is_some_and(|&(_, level, radius)| {
+                (level, radius) == (settings.level, settings.radius)
+            });
+        let run = StageRun::after(last.map(|(run, ..)| run), continues);
+        self.history.leave((run, settings.level, settings.radius));
         let Some(previous) = history.previous_camera.filter(|_| run.count > 0) else {
             return false;
         };
@@ -397,8 +396,8 @@ impl ScreenIndirect {
         })
     }
 
-    /// The frame's bounce sources, gather, denoise and accumulation into
-    /// the half of the pair its run writes (`begin`), seen by `view`, at
+    /// The frame's bounce sources, gather, accumulation and filter into the
+    /// halves of the pairs its run writes (`begin`), seen by `view`, at
     /// `settings`, with the frame's `inputs`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode(
@@ -420,22 +419,13 @@ impl ScreenIndirect {
             .left()
             .expect("the frame began the pass (`begin`)");
         let targets = self.targets.as_ref().unwrap();
-        let (slices, steps) = samples(settings.level);
         let projection = view.projection;
         let tan_half = [1. / projection[0][0], 1. / projection[1][1]];
         let size = targets.size;
         let camera = history.camera;
         let previous = history.previous_camera.unwrap_or(camera);
-        // A restarting frame has no kept frame: the pass takes no surface
-        // to have moved then.
-        let to_kept = if run.count == 0 {
-            glam::Mat4::IDENTITY
-        } else {
-            previous.view * camera.view.inverse()
-        };
         let params = Params {
             view: view.view,
-            to_kept: to_kept.to_cols_array_2d(),
             size,
             half_size: targets.half,
             pixel_size: [1. / size[0] as f32, 1. / size[1] as f32],
@@ -452,114 +442,99 @@ impl ScreenIndirect {
                 (camera.jitter[1] - previous.jitter[1]) * 0.5,
             ],
             radius: settings.radius,
-            slices,
-            steps,
+            slices: slices(settings.level),
             noise_index: history.frames,
             reset: u32::from(run.count == 0),
-            padding: [0; 3],
         };
         crate::counters::write_buffer(queue, &self.params, 0, bytemuck::bytes_of(&params));
+        let params = || (0, self.params.as_entire_binding());
         let texture = |binding, view| (binding, wgpu::BindingResource::TextureView(view));
         let workgroups = targets.half.map(|extent| extent.div_ceil(8));
-        let group = programs.groups[0].get(
+        let groups = &mut programs.groups;
+        let group = groups.prefilter.get(
             device,
             "screen-space indirect bounce sources",
             &[
-                (0, self.params.as_entire_binding()),
+                params(),
                 texture(1, inputs.depth_pyramid),
                 texture(2, inputs.normals),
                 texture(3, inputs.color),
-                texture(13, inputs.motion),
-                (16, self.kept_view.as_entire_binding()),
-                texture(17, &targets.source_levels[0]),
-                texture(18, &targets.source_levels[1]),
-                texture(19, &targets.source_levels[2]),
-                texture(20, &targets.source_levels[3]),
+                texture(5, &targets.source_levels[0]),
+                texture(6, &targets.source_levels[1]),
+                texture(7, &targets.source_levels[2]),
+                texture(8, &targets.source_levels[3]),
             ],
         );
         dispatch(encoder, &programs.prefilter, group, workgroups, timing);
-        let group = programs.groups[1].get(
+        let group = groups.gather.get(
             device,
             "screen-space indirect gather",
             &[
-                (0, self.params.as_entire_binding()),
+                params(),
                 texture(1, inputs.depth_pyramid),
                 texture(2, inputs.normals),
-                texture(5, inputs.hilbert),
-                texture(6, &targets.gathered),
-                texture(7, &targets.edges),
-                texture(13, inputs.motion),
-                (16, self.kept_view.as_entire_binding()),
-                texture(21, &targets.sources),
-                texture(22, &targets.gathered_moving),
+                texture(3, inputs.color),
+                texture(4, inputs.hilbert),
+                texture(9, &targets.sources),
+                texture(10, &targets.gathered),
             ],
         );
         dispatch(encoder, &programs.gather, group, workgroups, timing);
-        let group = programs.groups[2].get(
-            device,
-            "screen-space indirect denoise",
-            &[
-                (0, self.params.as_entire_binding()),
-                texture(8, &targets.gathered),
-                texture(9, &targets.edges),
-                texture(10, &targets.denoised),
-                texture(23, &targets.gathered_moving),
-                texture(24, &targets.denoised_moving),
-                texture(28, &targets.soft),
-            ],
-        );
-        dispatch(encoder, &programs.denoise, group, workgroups, timing);
-        // The soft level's second pass goes back into the gather's
-        // targets, and its last into the soft and denoised moving ones.
-        let group = programs.groups[3].get(
-            device,
-            "screen-space indirect second soft denoise",
-            &[
-                (0, self.params.as_entire_binding()),
-                texture(6, &targets.gathered),
-                texture(9, &targets.edges),
-                texture(22, &targets.gathered_moving),
-                texture(25, &targets.denoised_moving),
-                texture(29, &targets.soft),
-            ],
-        );
-        dispatch(encoder, &programs.soften, group, workgroups, timing);
-        let group = programs.groups[4].get(
-            device,
-            "screen-space indirect last soft denoise",
-            &[
-                (0, self.params.as_entire_binding()),
-                texture(8, &targets.gathered),
-                texture(9, &targets.edges),
-                texture(23, &targets.gathered_moving),
-                texture(24, &targets.denoised_moving),
-                texture(28, &targets.soft),
-            ],
-        );
-        dispatch(encoder, &programs.denoise_soft, group, workgroups, timing);
         let current = run.current;
-        let group = programs.groups[5 + current].get(
+        let group = groups.temporal[current].get(
             device,
             "screen-space indirect accumulation",
             &[
-                (0, self.params.as_entire_binding()),
+                params(),
                 texture(1, inputs.depth_pyramid),
                 texture(2, inputs.normals),
-                texture(11, &targets.denoised),
-                texture(12, inputs.depth),
-                texture(13, inputs.motion),
-                texture(14, &targets.kept[1 - current]),
-                texture(15, &targets.kept[current]),
-                (16, self.kept_view.as_entire_binding()),
-                texture(25, &targets.denoised_moving),
-                texture(26, &targets.settled[1 - current]),
-                texture(27, &targets.settled[current]),
-                texture(29, &targets.soft),
-                texture(30, &targets.coverage_counts[1 - current]),
-                texture(31, &targets.coverage_counts[current]),
+                texture(11, &targets.gathered),
+                texture(12, inputs.motion),
+                texture(13, &targets.kept[1 - current]),
+                (14, self.kept_view.as_entire_binding()),
+                texture(15, &targets.history[1 - current]),
+                texture(16, &targets.moments[1 - current]),
+                texture(17, &targets.history[current]),
+                texture(18, &targets.moments[current]),
+                texture(19, &targets.guide),
             ],
         );
-        dispatch(encoder, &programs.accumulate, group, workgroups, timing);
+        dispatch(encoder, &programs.temporal, group, workgroups, timing);
+        // The filter: the accumulated light into the filtered target, that
+        // over the gather, and that into the kept result.
+        let group = groups.filter_near[current].get(
+            device,
+            "screen-space indirect first filter",
+            &[
+                params(),
+                texture(20, &targets.guide),
+                texture(21, &targets.history[current]),
+                texture(22, &targets.filtered),
+            ],
+        );
+        dispatch(encoder, &programs.filter_near, group, workgroups, timing);
+        let group = groups.filter_mid.get(
+            device,
+            "screen-space indirect second filter",
+            &[
+                params(),
+                texture(20, &targets.guide),
+                texture(21, &targets.filtered),
+                texture(22, &targets.gathered),
+            ],
+        );
+        dispatch(encoder, &programs.filter_mid, group, workgroups, timing);
+        let group = groups.filter_far[current].get(
+            device,
+            "screen-space indirect last filter",
+            &[
+                params(),
+                texture(20, &targets.guide),
+                texture(21, &targets.gathered),
+                texture(23, &targets.kept[current]),
+            ],
+        );
+        dispatch(encoder, &programs.filter_far, group, workgroups, timing);
     }
 
     /// Asks for the programs in a planning pass that cannot encode the
@@ -585,6 +560,14 @@ impl ScreenIndirect {
         let &(run, ..) = self.history.left()?;
         Some(&self.targets.as_ref()?.kept[run.current])
     }
+
+    /// The light and coverage the last encoded frame accumulated, before
+    /// the filter: a restarting frame's own gather.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn accumulated(&self) -> Option<&wgpu::TextureView> {
+        let &(run, ..) = self.history.left()?;
+        Some(&self.targets.as_ref()?.history[run.current])
+    }
 }
 
 fn dispatch(
@@ -605,10 +588,9 @@ fn dispatch(
 
 /// The constants with WGSL twins.
 #[cfg(test)]
-pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 4] {
+pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 3] {
     [
         ("SCREEN_INDIRECT_MOST_SLICES", MOST_SLICES),
-        ("SCREEN_INDIRECT_MOST_STEPS", MOST_STEPS),
         ("SCREEN_INDIRECT_SOURCE_MIPS", SOURCE_MIPS),
         // Ambient occlusion's table, which the gather's noise reads.
         (
@@ -634,7 +616,6 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 2] {
             Params,
             [
                 view,
-                to_kept,
                 size,
                 half_size,
                 pixel_size,
@@ -643,7 +624,6 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 2] {
                 jitter_delta,
                 radius,
                 slices,
-                steps,
                 noise_index,
                 reset,
             ]

@@ -352,7 +352,6 @@ pub(super) fn resolve(
             ScreenIndirect {
                 level: settings.screen_space_indirect,
                 radius,
-                pyramid_radius: ambient_occlusion.map_or(radius, |occlusion| occlusion.radius),
             }
         });
     // DiligentFX's and FSR's camera inputs are for `perspective`'s

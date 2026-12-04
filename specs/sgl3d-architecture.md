@@ -537,8 +537,8 @@ Stages run in one order, written in one place in `renderer`:
    normals and lit colour, and keeps the result for the next frame's
    lighting; either of the two builds the pyramid, its mips filtered for
    ambient occlusion's radius where that runs and for screen-space indirect
-   light's otherwise, so turning ambient occlusion on or off, or changing its
-   radius, restarts screen-space indirect light's history (SI-1). Where the device
+   light's otherwise. Screen-space indirect light reads the pyramid's first
+   level alone, the view depth, which no radius changes. Where the device
    has the colour attachments for it, the G-buffer and lit colour are one
    fused pass, the faster form on the consumer's route; otherwise a G-buffer
    pass and a lighting pass at its depth write the same targets. While
@@ -2698,36 +2698,45 @@ last, after everything it may use, and refuses a directive in it.
   for the camera's opaque surfaces, at the scale the dynamic GI volume's
   probe spacing cannot hold, while `Settings::screen_space_indirect` is not
   `Off` under a centred reversed-Z perspective projection. The opaque stage
-  gathers it after ambient occlusion, at half the render size, by the
-  visibility-bitmask horizon search (Therrien, Levesque and Gilet 2023;
-  CDRIN SSRT3 b38d821 `SSRTCS.compute` at its shipped steps, thickness and
-  depth mips, with Bevy 9d12036 `ssao.wesl` as the WGSL model of the same
-  search) over ambient occlusion's depth pyramid and the bounce sources: the
-  frame's lit colour before completion, which holds the last frame's bounce,
-  so further bounces converge, and the G-buffer's normals, prefiltered into
-  half-size mips that each sample reads at its depth's mip, as SSRT3 reads
-  its light and normal pyramids and Godot b130438's SSIL a mipmapped copy
-  of the frame (`ss_effects.cpp` `copy_internal_texture_to_last_frame`).
-  A slice's samples sit at `(k + noise) / n` of the projected radius, so
-  they reach it, evenly as the visibility-bitmask reference spaces them,
-  by `xegtao_kernels.wgsl` as XeGTAO a5b1686 places its own and ambient
-  occlusion's; SSRT3's `radius / (steps + 1)` never samples the last step
-  of the radius ([D-91](decisions.md)). Each sample's sectors are weighted by
-  the measure GTAO integrates in a slice, so, averaged over slices, a
-  hemisphere of uniform radiance gathers that radiance and its coverage is
-  1; the paper's uniform sectors need a gain, which S3D-5 rules out, and a
-  sample beyond the radius covers nothing ([D-65](decisions.md)). An emitter
-  facing away gives none (Godot b130438 `ssil.glsl` 214). The gather
-  tells the hits that keep still beside the receiver from those that move,
-  by how far each surface moved in the world over the last frame against
-  the receiver's, from the G-buffer's motion, which the bounce sources
-  carry for each hit, and returns two shares. The accumulated one, the
-  still hits' light and coverage taken as if no moving hit were there, with
-  the moving hits' own light, takes XeGTAO's denoise kernel and at most 16
-  frames. The moving one, what the moving hits cover and the still light
-  they hide, is the frame's own, three passes of that kernel over it,
-  since a history would keep a moving occluder's coverage where the
-  occluder had been ([D-102](decisions.md)). The result, their sum, is per
+  makes it after ambient occlusion, at half the render size, in four steps:
+  the bounce sources, the gather, the accumulation and the filter
+  ([D-103](decisions.md)). The bounce sources are the frame's lit colour
+  before completion, which holds the last frame's bounce, so further bounces
+  converge, with the G-buffer's normals and the view depth, prefiltered into
+  half-size mips, as SSRT3 reads its light and normal pyramids and Godot
+  b130438's SSIL a mipmapped copy of the frame (`ss_effects.cpp`
+  `copy_internal_texture_to_last_frame`). A texel holds the mean colour of
+  its area and the depth, normal and place of what gives it its light, so a
+  sample stands where its depth was read and an emitter smaller than the
+  texel stays where it is. The gather is the visibility-bitmask horizon
+  search (Therrien, Levesque and Gilet 2023; CDRIN SSRT3 b38d821
+  `SSRTCS.compute` at its shipped steps, thickness and sectors, with Bevy
+  9d12036 `ssao.wesl` as the WGSL model of the same search): one slice a
+  texel at Low and two at High, 12 samples a side, which read the full-size
+  targets beside the receiver and the bounce sources past it. A slice's
+  samples sit at `((k + noise) / n)²` of the projected radius, densest by
+  the receiver, and read the level XeGTAO's rule gives their distance, by
+  `xegtao_kernels.wgsl` as XeGTAO a5b1686 places its own and ambient
+  occlusion's. A slice's 32 sectors are equal shares of
+  the measure GTAO integrates in it (Jimenez et al. 2016), so each weighs
+  the same and, averaged over slices, a hemisphere of uniform radiance
+  gathers that radiance and its coverage is 1; the paper's uniform sectors
+  need a gain, which S3D-5 rules out, and a sample beyond the radius covers
+  nothing ([D-65](decisions.md)). An emitter facing away gives none (Godot
+  b130438 `ssil.glsl` 214). The accumulation is SVGF's (Schied et al. 2017):
+  each texel's gather joins what the last finished frame accumulated where
+  its surface was then, by the G-buffer's motion, at most 16 frames, beside
+  the mean and variance of the gathers about it. A history the scene has
+  left behind restarts: the mean of the receiver's surroundings over the
+  last few frames (ReBLUR's fast history, Zhdan 2020) is read against their
+  accumulated mean as a control chart reads a process against its target,
+  and past the chart's limits the history counts for nothing (SI-7). So an
+  occluder or an emitter that moves or goes leaves no wake or trail for the
+  history's length, while a still emitter too small for every frame to find
+  keeps its light. The filter is SVGF's edge-avoiding à-trous wavelet, three
+  passes 1, 2 and 4 texels apart, guided by the receivers' depths and
+  normals and by the accumulated mean and deviation; the accumulation never
+  reads what it leaves (SI-8). The result is per
   half-size texel the light as irradiance / π, the coverage, and the
   receiver's depth and normal, in one texel so a read's tap is one load. A frame's lighting takes what its last
   finished frame kept: the fused pass and the lighting pass bind it at their
@@ -2746,7 +2755,7 @@ last, after everything it may use, and refuses a directive in it.
   screen-space: light whose source is off screen, hidden or facing away is
   absent, and it reads lit colour, so a fixture whose material does not
   emit into GI still lights what is near it. Its history rules are
-  [SI-1 to SI-7](sgl3d-history.md). It holds nothing while off: its
+  [SI-1 to SI-8](sgl3d-history.md). It holds nothing while off: its
   targets, pipelines and bind groups, and the fused and lighting pipelines
   that read it with their programs, go in the first frame no view runs it.
 - **Hardware ray tracing.** Where the device has wgpu's

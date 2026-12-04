@@ -419,10 +419,10 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
             vec![
                 si::PREFILTER_ENTRY,
                 si::GATHER_ENTRY,
-                si::DENOISE_ENTRY,
-                si::SOFTEN_ENTRY,
-                si::DENOISE_SOFT_ENTRY,
-                si::ACCUMULATE_ENTRY,
+                si::TEMPORAL_ENTRY,
+                si::FILTER_NEAR_ENTRY,
+                si::FILTER_MID_ENTRY,
+                si::FILTER_FAR_ENTRY,
             ],
         ),
         (

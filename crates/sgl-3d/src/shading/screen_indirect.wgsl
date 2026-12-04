@@ -142,5 +142,6 @@ fn screen_indirect_read(kept:texture_2d<u32>,view:ScreenIndirectView,previous_cl
  let uv=vec2(ndc.x*.5+.5,.5-ndc.y*.5);
  let position=screen_indirect_position(view,uv,previous_clip.w);
  let taps=screen_indirect_taps(kept,view,uv,position,view.rotation*normal);
- return ScreenIndirect(taps.value.rgb,taps.value.a);
+ // A coverage is a share of the hemisphere, whatever the texels hold.
+ return ScreenIndirect(taps.value.rgb,clamp(taps.value.a,0.,1.));
 }
