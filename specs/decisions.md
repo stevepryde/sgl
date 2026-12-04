@@ -3228,3 +3228,64 @@ Use the [current specs](README.md) for implementation and the
   hardware banding the dither cannot remove.
   Rationale: each is the standard's own definition, one statement each,
   at no cost.
+
+- **D-118** Decision, 2026-12-05 (#952): the ray-traced shadow denoiser's
+  disocclusion test holds its depth tolerance at 10% of the depth, and its
+  passes read each of a pixel's textures once. Both depart from AMD's
+  FidelityFX shadow denoiser (d7dfecb), whose lines Wicked Engine's copy
+  (2ff1d9e) keeps as AMD wrote them.
+  The tolerance: upstream widens it from 1% to 10% by the eighth power of
+  `1 − dot(view, N)` and leaves that term unbounded
+  (`ffx_denoiser_shadows_tileclassification.h` 116–117). SGL3D's N is the
+  shading normal, as Wicked's, which a normal map tilts away from the view
+  on a surface seen at a grazing angle; the term then passes 1, to 2 at
+  most, and the tolerance reaches 231% of the depth at a dot of −0.5 and
+  23 times the depth at −1, so a surface revealed behind another there
+  kept that surface's moments and showed its shadow until the blend wore
+  it off. The term is now kept within [0, 1], which is upstream's own
+  range wherever the normal faces the view: 10% is its tolerance edge on,
+  and nothing about a normal facing further away makes a depth error
+  larger. Measured in
+  `a_normal_facing_away_from_the_view_widens_the_depth_tolerance_to_a_tenth_and_no_further`
+  (a floor whose map tilts its normal 53° away from a camera 53° off it,
+  2084 floor texels revealed behind a lid): revealed 12% of its depth
+  behind, 1175 texels took the lid's moments before and none after; 50%
+  behind, 510 before and none after; 8% behind, within the bound, 1315 of
+  the 1316 facing away took them before and after. A sequence of surfaces
+  that face the camera is bit for bit as before.
+  The loads: upstream hands each callback the pixel, and the callbacks
+  SGL3D supplies each read what they need, so the tile classification
+  loaded the trace's normals four times a pixel (once for the normal,
+  three times for the full-resolution pixel they record), its linear depth
+  three times and the G-buffer's motion twice, and a filter thread loaded
+  its centre's depth twice more after the group's memory held it
+  (`ffx_denoiser_shadows_filter.h` 225 and 229). The classification now
+  reads a pixel's surface once (`FFX_DNSR_Shadows_Surface`), ten loads
+  become four, the filter takes its centre's depth from the group's
+  memory, fourteen become twelve, and one thread of a group reads the
+  tile's metadata where all sixty-four did. The denoiser's outputs (the
+  mask, the hits and every slot's moments) are bit for bit the same over
+  sixteen frames of a moving camera at both qualities, four lanes and
+  one. Cost, natively on Metal on an Apple M5 at 1920×1080, over a grate
+  that leaves every tile classified, two words' chains at High, medians of
+  119 frames in two alternated runs that agree within 0.002 ms: the tile
+  classification 2.094 ms before and 2.056 ms after, the filters 2.634 ms
+  and 2.611 ms. The gain is small, and the loads are the same work done
+  once; not timed on the Bistro, where the difference is below what a run
+  resolves.
+  With them, the group's shared flags follow WGSL's rules for workgroup
+  memory: the all-true vote is an atomic set by `atomicOr`, where every
+  thread voting false stored to one plain integer, the metadata has its
+  one writer, and no barrier stands before a `workgroupUniformLoad`, which
+  synchronises the group itself. None changes the image.
+  Rejected: the absolute value of the dot, which gives a normal facing
+  away the tolerance of one facing the view as much, near 1% on a grazing
+  surface whose map turns its normals away, where the nearest tracing
+  texel's depth differs by more and the surface would lose its own
+  history.
+  Accepted limits: the tolerance follows the shading normal, as upstream's,
+  not the geometry's slope that makes the depth error, so a map that tilts
+  a grazing surface's normal toward the view keeps it nearer 1%; and both
+  passes know a receiver by the linear depth they have read, 0 for none,
+  so a receiver exactly on an orthographic camera's own plane reads as
+  none, which the filter already gave no weight from the pixels about it.

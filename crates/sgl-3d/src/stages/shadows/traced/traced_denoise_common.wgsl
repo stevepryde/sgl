@@ -11,19 +11,26 @@
 // shading normals, as Wicked's denoiser reads its half-resolution normals
 // copy. Reads `denoise_half_depth` and `denoise_normal`, which each pass's
 // bindings declare.
-// Whether tracing pixel `p` receives shadows: neither sky nor unlit, which
+// Tracing pixel `p`'s linear depth, 0 for the sky and unlit pixels, which
 // the trace records as the sky's depth.
-fn traced_denoise_receiver(p:vec2<u32>)->bool {
- return traced_holds_receiver(textureLoad(denoise_half_depth,min(p,vec2<u32>(traced.reduced.xy)-1u),0).x);
-}
-// Tracing pixel `p`'s linear depth, 0 for the sky and unlit pixels.
 fn traced_denoise_linear_depth(p:vec2<u32>)->f32 {
  let depth=textureLoad(denoise_half_depth,min(p,vec2<u32>(traced.reduced.xy)-1u),0).x;
  return select(0.,depth,traced_holds_receiver(depth));
 }
-// Tracing pixel `p`'s shading normal.
-fn traced_denoise_normal(p:vec2<u32>)->vec3<f32> {
- return textureLoad(denoise_normal,min(p,vec2<u32>(traced.reduced.xy)-1u),0).xyz;
+// Whether a tracing pixel of linear depth `depth`
+// (traced_denoise_linear_depth) receives shadows: every pixel but the sky
+// and the unlit, so a pass that has read a pixel's depth reads nothing
+// more to know it. A receiver on an orthographic camera's own plane, whose
+// depth is exactly 0, reads as none, as the filter already weighs it from
+// the pixels about it.
+fn traced_denoise_receives(depth:f32)->bool {
+ return depth!=0.;
+}
+// Tracing pixel `p`'s record in the trace's normals: its shading normal,
+// and in the fourth component the pixel of its block it stands for
+// (traced_texel_pixel).
+fn traced_denoise_record(p:vec2<u32>)->vec4<f32> {
+ return textureLoad(denoise_normal,min(p,vec2<u32>(traced.reduced.xy)-1u),0);
 }
 // A texel of the denoiser's scratch (denoise.rs `WordTargets::scratch`):
 // a word's four slots' mean and variance, a slot a channel, the mean its

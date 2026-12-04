@@ -24,9 +24,12 @@ THE SOFTWARE.
 ********************************************************************/
 // Changed: translated to WGSL, out parameters as returned structs. The
 // thread group's all-true takes the workgroup fallback alone (28–45), its
-// count read through workgroupUniformLoad, which WGSL needs before the
-// branches whose barriers follow; subgroups are a measured specialisation
-// later. QuadReadAcrossX and QuadReadAcrossY read the 2×2 quad's
+// count an atomic that the threads voting false set by atomicOr, where
+// upstream's each store 1 to a plain integer at once, which WGSL holds a
+// data race, and read through workgroupUniformLoad, which WGSL needs before
+// the branches whose barriers follow and which synchronises the group
+// itself, so upstream's barrier before the read is not kept; subgroups are
+// a measured specialisation later. QuadReadAcrossX and QuadReadAcrossY read the 2×2 quad's
 // neighbours through workgroup memory, WGSL having no quad operations
 // without subgroups, so GetClosestVelocity takes the thread's place in the
 // group. The velocity is the surface's motion in UV already, the current
@@ -38,11 +41,24 @@ THE SOFTWARE.
 // matrix and the previous depth buffer), so FFX_DNSR_Shadows_GetLinearDepth,
 // which only IsDisoccluded calls, is dropped with the inverse projection it
 // reads (FFX_DNSR_Shadows_GetProjectionInverse). The depth the pixel's
-// surface is expected to have had is the caller's, given the pixel, where
+// surface is expected to have had is the caller's, given the surface, where
 // upstream reprojects its current point through the camera
 // (ReprojectionMatrix), which holds for a still surface alone and rejects
 // the moments of one the camera follows; a surface without one, which the
-// caller gives as 0 (on or behind the previous camera), is disoccluded. The loops' literal bounds
+// caller gives as 0 (on or behind the previous camera), is disoccluded.
+// IsDisoccluded's z_alignment is kept within [0, 1] (D-118), which
+// upstream leaves open (116–117): a shading normal facing away from the
+// view takes 1 - dot(view, N) to 2 and its eighth power to 256, so the
+// depth tolerance, meant to end at 10% of the depth edge on, reached 231%
+// at a dot of -0.5 and 23 times the depth at -1, under which no surface
+// revealed behind another is disoccluded; and a normal a rounding longer
+// than 1 that faces the view takes it below 0, where WGSL leaves pow
+// undefined. A pixel's surface reaches the callbacks that read its depth,
+// velocity, normals and expected depth as one value the caller reads once
+// (FFX_DNSR_Shadows_ReadSurface, from the depth
+// FFX_DNSR_Shadows_ReadReceiverDepth reads before the group's skips, which
+// IsShadowReciever takes), where upstream hands each callback the pixel
+// and each reads the caller's textures again (D-118). The loops' literal bounds
 // are named (AR-12). The caller's lanes (traced_denoise_lanes_*.wgsl: the
 // FfxDnsr* types) are the slots classified together, a lane each, where
 // upstream classifies one light a dispatch: the tile masks, the region's
@@ -56,16 +72,15 @@ THE SOFTWARE.
 // one light. The caller supplies the FFX_DNSR_Shadows_* callbacks
 // upstream's host shader does.
 
-var<workgroup> g_FFX_DNSR_Shadows_false_count:i32;
+var<workgroup> g_FFX_DNSR_Shadows_false_count:atomic<u32>;
 fn FFX_DNSR_Shadows_ThreadGroupAllTrue(val:bool)->bool {
  workgroupBarrier();
- g_FFX_DNSR_Shadows_false_count=0;
+ atomicStore(&g_FFX_DNSR_Shadows_false_count,0u);
  workgroupBarrier();
  if !val {
-  g_FFX_DNSR_Shadows_false_count=1;
+  atomicOr(&g_FFX_DNSR_Shadows_false_count,1u);
  }
- workgroupBarrier();
- return workgroupUniformLoad(&g_FFX_DNSR_Shadows_false_count)==0;
+ return workgroupUniformLoad(&g_FFX_DNSR_Shadows_false_count)==0u;
 }
 // ThreadGroupAllTrue for each lane: lane i's false vote is bit i of one
 // word (FFX_DNSR_LANE_BITS), which the group's invocations set by
@@ -80,7 +95,6 @@ fn FFX_DNSR_Shadows_ThreadGroupAllTrueLanes(val:FfxDnsrBool)->FfxDnsrBool {
  if false_lanes!=0u {
   atomicOr(&g_FFX_DNSR_Shadows_false_lanes,false_lanes);
  }
- workgroupBarrier();
  return (FfxDnsrUint(workgroupUniformLoad(&g_FFX_DNSR_Shadows_false_lanes))&FFX_DNSR_LANE_BITS)==FfxDnsrUint(0u);
 }
 
@@ -132,7 +146,7 @@ fn FFX_DNSR_Shadows_SearchSpatialRegion(gid:vec2<u32>)->FFX_DNSR_Shadows_Spatial
  return FFX_DNSR_Shadows_SpatialRegion(combined_and_mask==FfxDnsrUint(0xFFFFFFFFu),combined_or_mask==FfxDnsrUint(0u));
 }
 
-fn FFX_DNSR_Shadows_IsDisoccluded(did:vec2<u32>,depth:f32,velocity:vec2<f32>)->bool {
+fn FFX_DNSR_Shadows_IsDisoccluded(did:vec2<u32>,surface:FFX_DNSR_Shadows_Surface,depth:f32,velocity:vec2<f32>)->bool {
  let dims=vec2<i32>(FFX_DNSR_Shadows_GetBufferDimensions());
  let texel_size=FFX_DNSR_Shadows_GetInvBufferDimensions();
  let uv=(vec2<f32>(did)+.5)*texel_size;
@@ -142,17 +156,18 @@ fn FFX_DNSR_Shadows_IsDisoccluded(did:vec2<u32>,depth:f32,velocity:vec2<f32>)->b
  var is_disoccluded=true;
  if all(previous_uv>vec2(0.)) && all(previous_uv<vec2(1.)) {
   // Read the center values
-  let normal=FFX_DNSR_Shadows_ReadNormals(did);
+  let normal=FFX_DNSR_Shadows_ReadNormals(surface);
 
   // How aligned with the view vector? (the more Z aligned, the higher the depth errors)
   let homogeneous=FFX_DNSR_Shadows_GetViewProjectionInverse()*vec4(ndc,depth,1.);
   let world_position=homogeneous.xyz/homogeneous.w; // perspective divide
   let view_direction=normalize(FFX_DNSR_Shadows_GetEye()-world_position);
-  var z_alignment=1.-dot(view_direction,normal);
+  // Kept within [0, 1], which upstream leaves open (the header, D-118).
+  var z_alignment=saturate(1.-dot(view_direction,normal));
   z_alignment=pow(z_alignment,8.);
 
   // Calculate the depth difference
-  let linear_depth=FFX_DNSR_Shadows_GetPreviousLinearDepth(did,world_position); // get linear depth
+  let linear_depth=FFX_DNSR_Shadows_GetPreviousLinearDepth(surface,world_position); // get linear depth
 
   let idx=vec2<i32>(previous_uv*vec2<f32>(dims));
   let previous_depth=FFX_DNSR_Shadows_ReadPreviousLinearDepth(idx);
@@ -171,8 +186,8 @@ fn FFX_DNSR_Shadows_IsDisoccluded(did:vec2<u32>,depth:f32,velocity:vec2<f32>)->b
 var<workgroup> g_FFX_DNSR_Shadows_quad_depth:array<f32,64>;
 var<workgroup> g_FFX_DNSR_Shadows_quad_velocity:array<vec2<f32>,64>;
 
-fn FFX_DNSR_Shadows_GetClosestVelocity(did:vec2<i32>,gtid:vec2<u32>,depth:f32)->vec2<f32> {
- var closest_velocity=FFX_DNSR_Shadows_ReadVelocity(vec2<u32>(did));
+fn FFX_DNSR_Shadows_GetClosestVelocity(surface:FFX_DNSR_Shadows_Surface,gtid:vec2<u32>,depth:f32)->vec2<f32> {
+ var closest_velocity=FFX_DNSR_Shadows_ReadVelocity(surface);
  var closest_depth=depth;
 
  let lane=gtid.y*8u+gtid.x;
@@ -366,7 +381,8 @@ fn FFX_DNSR_Shadows_TileClassification(group_index:u32,gid:vec2<u32>) {
  let gtid=FFX_DNSR_Shadows_RemapLane8x8(group_index); // Make sure we can use the QuadReadAcross intrinsics to access a 2x2 region.
  let did=gid*8u+gtid;
 
- let is_shadow_receiver=FFX_DNSR_Shadows_IsShadowReciever(did);
+ let receiver_depth=FFX_DNSR_Shadows_ReadReceiverDepth(did);
+ let is_shadow_receiver=FFX_DNSR_Shadows_IsShadowReciever(receiver_depth);
 
  let skip_sky=FFX_DNSR_Shadows_ThreadGroupAllTrue(!is_shadow_receiver);
  if skip_sky {
@@ -392,8 +408,9 @@ fn FFX_DNSR_Shadows_TileClassification(group_index:u32,gid:vec2<u32>) {
  // The slots whose tile is skipped as cleared, the rest not.
  FFX_DNSR_Shadows_WriteTileMetaData(gid,gtid,skip_tile,skip_tile&all_in_light);
 
- let depth=FFX_DNSR_Shadows_ReadDepth(did);
- let velocity=FFX_DNSR_Shadows_GetClosestVelocity(vec2<i32>(did),gtid,depth); // Must happen before we deactivate lanes
+ let surface=FFX_DNSR_Shadows_ReadSurface(did,receiver_depth);
+ let depth=FFX_DNSR_Shadows_ReadDepth(surface);
+ let velocity=FFX_DNSR_Shadows_GetClosestVelocity(surface,gtid,depth); // Must happen before we deactivate lanes
  let local_neighborhood=FFX_DNSR_Shadows_ComputeLocalNeighborhood(vec2<i32>(did),vec2<i32>(gtid));
 
  let texel_size=FFX_DNSR_Shadows_GetInvBufferDimensions();
@@ -417,7 +434,7 @@ fn FFX_DNSR_Shadows_TileClassification(group_index:u32,gid:vec2<u32>) {
 
   // Perform moments and variance calculations
   {
-   let is_disoccluded=FFX_DNSR_Shadows_IsDisoccluded(did,depth,velocity);
+   let is_disoccluded=FFX_DNSR_Shadows_IsDisoccluded(did,surface,depth,velocity);
    var previous_moments=FFX_DNSR_Shadows_Moments(FfxDnsrFloat(0.),FfxDnsrFloat(0.),FfxDnsrFloat(0.)); // Can't trust previous moments on disocclusion
    if !is_disoccluded {
     previous_moments=FFX_DNSR_Shadows_ReadPreviousMomentsBuffer(history_pos);

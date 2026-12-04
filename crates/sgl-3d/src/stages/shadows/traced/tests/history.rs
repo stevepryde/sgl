@@ -3,7 +3,8 @@
 //! and a local light in slot 4, beyond the slot table's first word, keeps
 //! a surface's history wherever its depth from the last frame's camera,
 //! its depth now plus the G-buffer's depth motion, matches the stage's own
-//! last-frame depth, and rejects it where it does not (the register's
+//! last-frame depth, and rejects it where it does not, within a tolerance
+//! that widens to a tenth of the depth and no further (the register's
 //! S-18).
 //!
 //! The signal that shows history is the denoiser's temporal sample count
@@ -283,6 +284,140 @@ fn a_surface_revealed_behind_a_near_one_takes_no_history() {
         "the revealed floor took the lid's moments at {took} of {} texels",
         floor.len()
     );
+}
+
+/// The floor, 6 m to each side, under a normal map that tilts its shading
+/// normal 53° toward -X, to about (-0.8, 0.6, 0): its U runs along -X and
+/// its V along +Z, and every texel's tangent-space normal is (0.8, 0, 0.6).
+fn mapped_floor() -> Asset {
+    let half = 6.;
+    let mut asset = quad(half, false);
+    for vertex in &mut asset.meshes[0].vertices {
+        let [x, _, z] = vertex.position;
+        vertex.uv = [(half - x) / (2. * half), (z + half) / (2. * half)];
+    }
+    asset.materials[0].normal_texture = Some(crate::asset::MaterialTexture::new(0));
+    asset.images = vec![crate::asset::Image::Rgba8(image::RgbaImage::from_pixel(
+        4,
+        4,
+        image::Rgba([230, 128, 204, 255]),
+    ))];
+    asset
+}
+
+// Plausible defect: AMD's widening of the depth tolerance left open above
+// (S-18). It grows from 1% of the depth to 10% edge on by the eighth power
+// of `1 - dot(view, N)`, which a shading normal facing away from the view
+// takes past 1: at a dot of -0.5 the tolerance is 231% of the depth, and
+// nothing a surface is revealed behind is rejected. The floor's normal map
+// tilts its shading normal 53° away from a camera 53° off its geometry
+// normal, a dot of -0.28 at the view's centre, and the light reaches it by
+// its geometry normal, so the grate stripes it. A lid over the floor moves
+// away, below it, and the floor it reveals has no history of its own. The
+// camera's rays meet the lid `step` of the way to the floor, so the depth
+// the floor's history holds differs from its own by `step` of it at every
+// texel, whatever the texel's place in the view. By the register's 10%,
+// the bound edge on: revealed 8% behind, the floor facing away takes the
+// lid's moments (at more than 100 texels, as this file judges a history
+// kept; a bound drawn tighter leaves none), and 12% or 50% behind, no
+// floor texel does, for the four-lane word's slot 1 and the one-lane
+// word's slot 4.
+#[test]
+fn a_normal_facing_away_from_the_view_widens_the_depth_tolerance_to_a_tenth_and_no_further() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let size = [128, 128];
+    // 9 m from the floor's centre, 53° off its normal, on the side the
+    // map tilts the shading normal away from.
+    let eye = Vec3::new(7.2, 5.4, 0.);
+    let camera = camera(eye, Vec3::ZERO, size);
+    let shading_normal = DVec3::new(-0.8, 0.6, 0.);
+    for (step, kept) in [(0.08, true), (0.12, false), (0.5, false)] {
+        let mut scene = Scene::new(&device, &queue);
+        test_support::add_static(&device, &queue, &mut scene, mapped_floor());
+        let cube = scene
+            .add_asset(&device, &queue, test_support::cube())
+            .unwrap()
+            .model;
+        let slab = |centre: Vec3, size: Vec3| InstanceState {
+            pose: Mat4::from_scale_rotation_translation(size, Quat::IDENTITY, centre),
+            ..InstanceState::new(cube)
+        };
+        for block in grate() {
+            let bar = slab(block.centre, block.half * 2.);
+            scene
+                .add_instance(&device, &queue, bar, block.mobility)
+                .unwrap();
+        }
+        let [one, two, three] = decoys(eye);
+        let ids = [one, two, three, watched(-0.3, Vec3::ZERO)]
+            .map(|light| scene.add_light(&device, &queue, light).unwrap());
+        let key = ids[3].index() as u32;
+        // The lid, a slab 2 cm thick whose top stands `step` of the eye's
+        // height over the floor.
+        let lid = |top: f32| slab(Vec3::new(0., top - 0.01, 0.), Vec3::new(12., 0.02, 12.));
+        let lid_id = scene
+            .add_instance(&device, &queue, lid(step * eye.y), Mobility::Moving)
+            .unwrap();
+        let settings = settings(true);
+        let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+        let mut input = input(camera, None);
+        for index in 0..2 {
+            input.camera_cut = index == 0;
+            let observed = render(gpu, &mut renderer, &mut scene, &input, &settings);
+            assert_eq!(
+                observed.slot(key),
+                4,
+                "the decoys outrank the watched light"
+            );
+        }
+        scene.set_instance(&queue, lid_id, lid(-50.)).unwrap();
+        input.camera_cut = false;
+        let revealed = render(gpu, &mut renderer, &mut scene, &input, &settings);
+        let width = size[0] / 2;
+        let floor = floor_texels(&revealed, &camera);
+        // The floor texels whose shading normal faces away from the view,
+        // by more than the map's 8-bit texel rounds its normal (0.005).
+        let away: Vec<_> = floor
+            .iter()
+            .filter(|(_, position)| {
+                (eye.as_dvec3() - *position).normalize().dot(shading_normal) < -0.05
+            })
+            .collect();
+        assert!(
+            away.len() > 1000,
+            "step {step}: the shading normal faces away at only {} floor texels",
+            away.len()
+        );
+        for slot in [1, 4] {
+            let counts = sample_counts(gpu, &renderer, slot);
+            let took = |texels: &mut dyn Iterator<Item = &([u32; 2], DVec3)>| {
+                texels
+                    .filter(|([x, y], _)| counts[(y / 2 * width + x / 2) as usize] > 1.)
+                    .count()
+            };
+            if kept {
+                let took = took(&mut away.iter().copied());
+                assert!(
+                    took > 100,
+                    "step {step}, slot {slot}: within the 10% edge on, the floor \
+                     facing away took the lid's moments at only {took} of {} texels",
+                    away.len()
+                );
+            } else {
+                let took = took(&mut floor.iter());
+                assert_eq!(
+                    took,
+                    0,
+                    "step {step}, slot {slot}: the revealed floor took the lid's \
+                     moments at {took} of {} texels",
+                    floor.len()
+                );
+            }
+        }
+    }
 }
 
 // Plausible defect: a light that leaves the atlas's ranking for a frame

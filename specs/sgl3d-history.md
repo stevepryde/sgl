@@ -2895,13 +2895,14 @@ discard nothing a returning light could use, and the uniform-tile resets of movi
   frame's camera (its linear depth plus the G-buffer's depth motion, M-2; the camera's
   reprojection of its point under an orthographic projection; none where the depth motion is
   invalid). Where it has none, or `|stored − expected| / expected` is at least
-  `mix(0.01, 0.1, (1 − dot(view, N))⁸)`, it discards the previous moments over that tracing pixel,
-  for every lane: the sample count becomes 1, the variance is boosted fifteenfold, and the blend
-  takes about 94% of the current single ray. Accumulation resumes when the test passes, reaching its
+  `mix(0.01, 0.1, saturate(1 − dot(view, N))⁸)`, N the tracing pixel's shading normal (1% of
+  the depth facing the view, 10% edge on and wherever N faces away from the view), it discards
+  the previous moments over that tracing pixel, for every lane: the sample count becomes 1, the
+  variance is boosted fifteenfold, and the blend takes about 94% of the current single ray. Accumulation resumes when the test passes, reaching its
   0.05 floor 8 frames later.
 - **Raised by.** Disocclusions: a surface revealed behind one more than about 1% of its depth
-  nearer; the background at a moving occluder's edge (S-19); a surface on or behind the previous
-  camera. Under an orthographic camera, a surface moving along the view axis.
+  nearer (10% where it is seen edge on or its shading normal faces away); the background at a
+  moving occluder's edge (S-19); a surface on or behind the previous camera. Under an orthographic camera, a surface moving along the view axis.
 - **Stays triggered while.** Nothing in steady play: a vehicle the camera follows and still scenery
   under camera travel keep their moments.
 - **Source.** AMD FidelityFX Denoiser `ffx_denoiser_shadows_tileclassification.h`
@@ -2912,7 +2913,12 @@ discard nothing a returning light could use, and the uniform-tile resets of movi
   more than about 1% of the surface's depth (a vehicle 5 m ahead at 3 m/s at 60 fps), and Wicked's
   temporal blend, which SGL3D no longer ports (D-101), compared depths against an absolute metre (B-7);
   SGL3D takes the surface's own expected depth, NRD's 2.5D motion, as ambient occlusion and the
-  reflections take it, and a surface with none is disoccluded. Code:
+  reflections take it, and a surface with none is disoccluded. Upstream also leaves
+  `1 − dot(view, N)` unbounded (`ffx_denoiser_shadows_tileclassification.h` 116–117), so a
+  shading normal facing away from the view, a normal map's tilt on a surface seen at a grazing
+  angle, widened the tolerance to 231% of the depth at a dot of −0.5 and 23 times the depth at −1,
+  and a surface revealed there kept the moments of whatever had covered it; SGL3D holds it at
+  edge on's 10% ([D-118](decisions.md)). Code:
   `src/stages/shadows/traced/ffx_denoiser_shadows_tileclassification.wgsl`
   (`FFX_DNSR_Shadows_IsDisoccluded`), `src/stages/shadows/traced/traced_denoise_tileclassification.wgsl`
   (`FFX_DNSR_Shadows_GetPreviousLinearDepth`), `src/stages/shadows/traced/traced_common.wgsl`
@@ -2920,7 +2926,9 @@ discard nothing a returning light could use, and the uniform-tile resets of movi
 - **Guard.** `a_surface_the_camera_follows_keeps_its_shadow_history`,
   `still_scenery_keeps_its_shadow_history_as_the_camera_travels_toward_it`,
   `a_surface_revealed_behind_a_near_one_takes_no_history`
-  (`src/stages/shadows/traced/tests/history.rs`), each for slot 0 and slot 4.
+  (`src/stages/shadows/traced/tests/history.rs`), each for slot 0 and slot 4; the tolerance's
+  10% bound, `a_normal_facing_away_from_the_view_widens_the_depth_tolerance_to_a_tenth_and_no_further`
+  (the same file), for slot 1 and slot 4.
 - **Status.** Rule.
 
 #### S-19 Velocity of the nearest depth in the quad

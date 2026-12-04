@@ -29,7 +29,12 @@ THE SOFTWARE.
 // memory, where upstream packs it there; the caller's
 // FFX_DNSR_Shadows_UnpackInput unpacks it. The tile's metadata reaches
 // every thread of the group through workgroupUniformLoad, which WGSL needs
-// before the branch whose barrier follows. The caller reads linear depth,
+// before the branch whose barrier follows; the caller's
+// FFX_DNSR_Shadows_ReadTileMetaData takes the thread, so that one thread
+// of the group reads it for all. The centre's depth, and by it whether the
+// centre receives shadows, come from the group's memory once its threads
+// have filled it, where upstream reads both again from the caller (225
+// and 229), two of a thread's fourteen loads (D-118). The caller reads linear depth,
 // 0 for the sky, so the depth is not linearised through the inverse
 // projection, and a sky neighbour, and the centre, are skipped, where
 // upstream weighs them by zero. Whether a pass writes a cleared tile is
@@ -232,11 +237,13 @@ fn FFX_DNSR_Shadows_ApplyFilterWithPrecache(did:vec2<u32>,gtid_in:vec2<u32>,step
  var variance_sum=FfxDnsrFloat(0.);
 
  FFX_DNSR_Shadows_InitializeGroupSharedMemory(vec2<i32>(did),vec2<i32>(gtid_in));
- let needs_denoiser=FFX_DNSR_Shadows_IsShadowReciever(did);
  workgroupBarrier();
+ // The centre's depth, which says whether it receives shadows, from the
+ // group's memory, where the thread that loaded it put it.
+ let gtid=gtid_in+4u; // Center threads in groupshared memory
+ let depth=FFX_DNSR_Shadows_LoadDepthFromGroupSharedMemory(vec2<i32>(gtid));
+ let needs_denoiser=FFX_DNSR_Shadows_IsShadowReciever(depth);
  if needs_denoiser {
-  let depth=FFX_DNSR_Shadows_ReadDepth(vec2<i32>(did));
-  let gtid=gtid_in+4u; // Center threads in groupshared memory
   let sums=FFX_DNSR_Shadows_DenoiseFromGroupSharedMemory(did,gtid,depth,stepsize);
   weight_sum=sums.weight_sum;
   mean_sum=sums.mean_sum;
@@ -253,8 +260,8 @@ struct FFX_DNSR_Shadows_TileMetaData {
  all_in_light:FfxDnsrBool,
 }
 
-fn FFX_DNSR_Shadows_ReadTileMetaDataOf(gid:vec2<u32>)->FFX_DNSR_Shadows_TileMetaData {
- let meta_data=FFX_DNSR_Shadows_ReadTileMetaData(gid.y*FFX_DNSR_Shadows_RoundedDivide(FFX_DNSR_Shadows_GetBufferDimensions().x,8u)+gid.x);
+fn FFX_DNSR_Shadows_ReadTileMetaDataOf(gid:vec2<u32>,gtid:vec2<u32>)->FFX_DNSR_Shadows_TileMetaData {
+ let meta_data=FFX_DNSR_Shadows_ReadTileMetaData(gid.y*FFX_DNSR_Shadows_RoundedDivide(FFX_DNSR_Shadows_GetBufferDimensions().x,8u)+gid.x,gtid);
  return FFX_DNSR_Shadows_TileMetaData((meta_data&FfxDnsrUint(TILE_META_DATA_CLEAR_MASK))!=FfxDnsrUint(0u),(meta_data&FfxDnsrUint(TILE_META_DATA_LIGHT_MASK))!=FfxDnsrUint(0u));
 }
 
@@ -267,7 +274,7 @@ struct FFX_DNSR_Shadows_FilterResult {
 // upstream's every pass but its second of three does; that pass's target
 // holds the value already, as the tile classification wrote it.
 fn FFX_DNSR_Shadows_FilterSoftShadowsPass(gid:vec2<u32>,gtid:vec2<u32>,did:vec2<u32>,write_cleared:bool,stepsize:u32)->FFX_DNSR_Shadows_FilterResult {
- let meta_data=FFX_DNSR_Shadows_ReadTileMetaDataOf(gid);
+ let meta_data=FFX_DNSR_Shadows_ReadTileMetaDataOf(gid,gtid);
 
  let cleared=FFX_DNSR_Shadows_Input(select(FfxDnsrFloat(0.),FfxDnsrFloat(1.),meta_data.all_in_light),FfxDnsrFloat(0.));
  if ffx_dnsr_all(meta_data.is_cleared) {

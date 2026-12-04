@@ -1423,7 +1423,8 @@ last, after everything it may use, and refuses a directive in it.
   camera's reprojection of its point under an orthographic projection,
   whose depth motion is 0; none where the depth motion is invalid), within
   AMD's tolerance (`IsDisoccluded`: 1% of it, rising to 10% as the
-  surface turns edge on). Upstream's denoiser reprojects the point through
+  surface turns edge on, and held there where its shading normal faces
+  away from the view, which upstream leaves unbounded, D-118). Upstream's denoiser reprojects the point through
   the camera alone, which rejects the moments of a surface the camera
   follows. The upsample weights the four half-resolution texels by
   linear depth against the full-resolution pixel's (`_upsampleCS.hlsl`

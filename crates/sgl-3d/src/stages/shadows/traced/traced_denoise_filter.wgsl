@@ -23,7 +23,9 @@
 // (traced_denoise_common.wgsl): the depth linear already, so AMD's
 // linearisation through the inverse projection is not applied, and a
 // pixel the trace found nothing lit at reading as the sky, 0; the tile's
-// metadata read once by the group through workgroupUniformLoad; and the
+// metadata read by the group's first thread and taken by every thread
+// through workgroupUniformLoad, which synchronises the group, where each
+// thread stored its own read of it to the group's memory at once; and the
 // denoised visibility written as word `denoise_word` of the tracing pixel's
 // four, slot 4w + s in byte s of word w, as the trace packs its words and
 // the upsample reads them, where Wicked writes a channel a light.
@@ -43,7 +45,8 @@ override filter_write_cleared:bool;
 // The word of the slot table whose slots this chain filters.
 @group(0) @binding(8) var<uniform> denoise_word:u32;
 
-// The group's tile metadata, which every invocation reads alike.
+// The group's tile metadata, which its first thread reads for all of it
+// (FFX_DNSR_Shadows_ReadTileMetaData).
 var<workgroup> denoise_tile_meta_data:vec4<u32>;
 
 fn FFX_DNSR_Shadows_GetBufferDimensions()->vec2<u32> {
@@ -61,11 +64,13 @@ fn FFX_DNSR_Shadows_ReadDepth(p:vec2<i32>)->f32 {
  return traced_denoise_linear_depth(vec2<u32>(p));
 }
 fn FFX_DNSR_Shadows_ReadNormals(p:vec2<i32>)->vec3<f32> {
- return traced_denoise_normal(vec2<u32>(p));
+ return traced_denoise_record(vec2<u32>(p)).xyz;
 }
 
-fn FFX_DNSR_Shadows_IsShadowReciever(did:vec2<u32>)->bool {
- return traced_denoise_receiver(did);
+// Whether the pixel of linear depth `depth` (FFX_DNSR_Shadows_ReadDepth)
+// receives shadows.
+fn FFX_DNSR_Shadows_IsShadowReciever(depth:f32)->bool {
+ return traced_denoise_receives(depth);
 }
 
 // The lanes' mean and variance, packed as the scratch holds them
@@ -78,10 +83,14 @@ fn FFX_DNSR_Shadows_UnpackInput(packed:FfxDnsrUint)->FFX_DNSR_Shadows_Input {
  return FFX_DNSR_Shadows_Input(input.mean,input.variance);
 }
 
-fn FFX_DNSR_Shadows_ReadTileMetaData(p:u32)->FfxDnsrUint {
- let groups=FFX_DNSR_Shadows_RoundedDivide(FFX_DNSR_Shadows_GetBufferDimensions().x,8u);
- denoise_tile_meta_data=textureLoad(denoise_metadata,vec2(p%groups,p/groups),0);
- workgroupBarrier();
+// The metadata of the group's tile `p`: the group's first thread `gtid`
+// reads it into the group's memory, one writer, and every thread takes it
+// from there, the load synchronising the group.
+fn FFX_DNSR_Shadows_ReadTileMetaData(p:u32,gtid:vec2<u32>)->FfxDnsrUint {
+ if all(gtid==vec2(0u)) {
+  let groups=FFX_DNSR_Shadows_RoundedDivide(FFX_DNSR_Shadows_GetBufferDimensions().x,8u);
+  denoise_tile_meta_data=textureLoad(denoise_metadata,vec2(p%groups,p/groups),0);
+ }
  return ffx_dnsr_uint(workgroupUniformLoad(&denoise_tile_meta_data));
 }
 
