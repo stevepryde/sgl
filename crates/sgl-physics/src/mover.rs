@@ -181,12 +181,18 @@ impl MoverOptions {
 ///    it lifts by up to `step_height` (a ceiling shortens the lift), makes
 ///    the same move across `up`, and settles back down by the lift plus
 ///    the snap distance. The climb is kept (`stepped`) only if it ends on
-///    a floor and gains more than `block_epsilon` of distance along the
-///    requested direction across `up` over the plain move. A ball or a
-///    capsule, whose rounded bottom that leaves short of a step's edge,
-///    then moves on straight across the edge and settles again; that move
-///    has no part along a wall, so a wall, a pillar or a slope it slides
-///    along is walked as with no step height.
+///    a floor and gains more than `block_epsilon` and `skin * 65 / 64`
+///    (two skins for a ball or a capsule) of distance along the requested
+///    direction across `up` over the plain move: more than the gap the
+///    plain move keeps from the step's face, where a lifted move that ends
+///    short of the face sets the body down again. A body it sets down
+///    there, or a ball or a capsule it leaves on the step's edge with its
+///    rounded bottom too far back to stand on it, then moves on straight
+///    across the face (by two skins, and for a round body what brings the
+///    edge under it) and settles again; that move has no part along a
+///    wall, so a wall, a pillar or a slope it slides along is walked as
+///    with no step height. So `stepped` is set once for each step climbed,
+///    on the step that carries the body past its face.
 /// 5. **Ledge guard.** When `ledge_drop` is set and a walking body's move
 ///    ends where no floor lies within `ledge_drop` below it (or within the
 ///    snap distance, if that is further: a drop the snap follows, such as
@@ -652,12 +658,13 @@ impl<V: Vector, W: World<V> + ?Sized> Mover<'_, V, W> {
     }
 
     /// The step-up from `start + at`: lift, the requested move across `up`,
-    /// settle. A round body whose settle leaves it no step moves on across
-    /// what stands in its way ([`Self::onward`]) and settles again (five
-    /// slides, four of them in the path it keeps: `MAX_STAGE_SLIDES`). The
-    /// end, relative to `start`, and its contacts when it lands on a floor
-    /// further across `up` than the plain move, which ended at `plain`
-    /// having met `met`.
+    /// settle. A body whose settle leaves it no step (it came down in the
+    /// gap the plain move keeps, or on an edge it slid back off) moves on
+    /// across what stands in its way ([`Self::onward`]) and settles again
+    /// (five slides, four of them in the path it keeps:
+    /// `MAX_STAGE_SLIDES`). The end, relative to `start`, and its contacts
+    /// when it lands on a floor further across `up` than the plain move,
+    /// which ended at `plain` having met `met`.
     fn step_up(
         &self,
         start: V,
@@ -677,13 +684,15 @@ impl<V: Vector, W: World<V> + ?Sized> Mover<'_, V, W> {
         let gain =
             |end: V| (space::dot(end - at, across) - space::dot(plain - at, across)) / length;
         let least = self.config.block_epsilon();
-        // A lift lets a round body into the gap the plain move stopped at,
-        // and its contact may stop it anywhere in the skin's sixty-fourth:
-        // only more than both is a step.
+        // A lift lets a body into the gap the plain move keeps from the
+        // face that stopped it, where it comes down on the floor it left:
+        // only more than the widest such gap is a step. A round body may
+        // also come down on a step's edge and slide back off it, and takes
+        // two skins.
         let gap = if self.body.radius() > 0.0 {
             2.0 * self.config.skin()
         } else {
-            0.0
+            sweep::resting_gap(self.config.skin())
         };
         let (lift, mut climb) = self.slide(start, at, up * height)?;
         let lifted = at + lift;
@@ -712,27 +721,27 @@ impl<V: Vector, W: World<V> + ?Sized> Mover<'_, V, W> {
         Ok(Some((end, climb)))
     }
 
-    /// The move that carries a lifted round body (a ball, a capsule) on
-    /// across the edge of a step, and its unit direction, or `None` for a
-    /// box and when nothing stands in its way. Its lowest point is a radius
-    /// behind its leading surface, so lifted over a step's edge by a short
-    /// move it comes down on the edge along a normal leaning off the floor
-    /// and slides back off it, or beside the edge.
+    /// The move that carries a lifted body on across the face or the edge
+    /// of a step, and its unit direction, or `None` when nothing stands in
+    /// its way. A lifted move that ends short of the step's face leaves
+    /// the body beside it, in the gap the plain move keeps. And a round
+    /// body (a ball, a capsule) has its lowest point a radius behind its
+    /// leading surface, so lifted over a step's edge by a short move it
+    /// comes down on the edge along a normal leaning off the floor and
+    /// slides back off it.
     ///
     /// What stands in its way is the first face `settle` met, when that
     /// is not a floor and faces back along `across`, or else every wall
     /// the plain move met (`met`) that does. The move is against each
-    /// one's normal across `up`, by enough for an edge to be a floor under
-    /// the body from wherever it was stopped at the step's face:
-    /// `radius * (1 - sqrt(1 - normal_threshold²))`, plus the skin it was
-    /// stopped at and a skin to spare. It has no part along a wall, so one
-    /// that still stands in the way of the lifted body (a wall, a pillar
-    /// or a slope taller than the lift) turns none of it into a run.
+    /// one's normal across `up`, by enough for the step to be a floor under
+    /// the body from wherever it was stopped at the step's face: the skin
+    /// it was stopped at and a skin to spare, and for a round body
+    /// `radius * (1 - sqrt(1 - normal_threshold²))` more, which brings an
+    /// edge under its bottom. It has no part along a wall, so one that
+    /// still stands in the way of the lifted body (a wall, a pillar or a
+    /// slope taller than the lift) turns none of it into a run.
     fn onward(&self, settle: &Path<V>, met: &Path<V>, across: V) -> Option<(V, V)> {
         let radius = self.body.radius();
-        if radius <= 0.0 {
-            return None;
-        }
         let config = self.config;
         // A wall's unit normal across `up`, when it faces back along the
         // requested move.

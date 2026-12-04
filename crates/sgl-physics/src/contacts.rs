@@ -45,7 +45,9 @@ pub struct Contacts<V> {
     pub down_blocked: bool,
     /// Motion along `up` was asked for and not achieved: a head-bump.
     pub up_blocked: bool,
-    /// [`move_and_slide`](crate::move_and_slide) climbed a step.
+    /// [`move_and_slide`](crate::move_and_slide) climbed a step: its
+    /// step-up carried the body past the face that stopped it. Set once
+    /// for each step climbed.
     pub stepped: bool,
     /// [`move_and_slide`](crate::move_and_slide)'s ledge guard shortened the
     /// move to keep the body over a floor.

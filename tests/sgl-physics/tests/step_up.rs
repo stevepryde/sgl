@@ -72,8 +72,9 @@ fn ground() -> Collider<Vec3> {
     block(1, v3(-60.0, -1.0, -60.0), v3(60.0, 0.0, 60.0))
 }
 
-/// How far a ball or a capsule moves on across a step's edge
-/// (physics.md 17): `radius * (1 - sqrt(1 - normal_threshold²)) + 2 * skin`.
+/// How far a body moves on across a step's face or edge (physics.md 17):
+/// `radius * (1 - sqrt(1 - normal_threshold²)) + 2 * skin`, a box having no
+/// radius.
 fn reach(radius: f32, threshold: f32, skin: f32) -> f32 {
     radius * (1.0 - (1.0 - threshold * threshold).sqrt()) + 2.0 * skin
 }
@@ -180,13 +181,10 @@ impl Body {
         }
     }
 
-    /// How far it moves on across an edge it is caught on.
+    /// How far it moves on across the face or the edge of a step its
+    /// lifted move left it short of: two skins for a box.
     fn reach(&self) -> f32 {
-        if self.radius > 0.0 {
-            reach(self.radius, THRESHOLD, SKIN)
-        } else {
-            0.0
-        }
+        reach(self.radius, THRESHOLD, SKIN)
     }
 
     /// The centre of a round body's bottom: a capsule's lower end, a
@@ -644,9 +642,8 @@ fn distance_to_block(point: Vec3, min: Vec3, max: Vec3) -> f32 {
 /// or is thrown forward by it. Oracle: the requirement and geometry. The
 /// sill of the test above stands at x = 2. Walking at it, straight and at
 /// 45 degrees, every body climbs it and comes down beyond; no step moves a
-/// body further than its move and, for a round body, the reach across an
-/// edge; and a round body's bottom is never nearer the sill than its
-/// radius.
+/// body further than its move and its reach across a face or an edge; and
+/// a round body's bottom is never nearer the sill than its radius.
 #[wasm_bindgen_test(unsupported = test)]
 fn a_thin_sill_is_walked_over() {
     let (min, max) = (v3(2.0, 0.0, -60.0), v3(2.05, RISE, 60.0));
@@ -709,8 +706,8 @@ fn stairs(rise: f32) -> Vec<Collider<Vec3>> {
 /// geometry. Five stairs rise `RISE` each; a wall may stand along them,
 /// which a walk at 30 degrees presses the body against. Every body reaches
 /// the landing and stands on it; no step moves it further than its move
-/// and, for a round body, the reach across an edge; and a round body
-/// reports five steps, each of which raises it onto the next stair.
+/// and its reach across a face or an edge; and it reports five steps, each
+/// of which raises it onto the next stair (a box's too: #1002).
 #[wasm_bindgen_test(unsupported = test)]
 fn stairs_are_climbed_one_at_a_time() {
     let stairs = stairs(RISE);
@@ -739,7 +736,7 @@ fn stairs_are_climbed_one_at_a_time() {
                         before.position,
                         state.position
                     );
-                    if contacts.stepped && body.radius > 0.0 {
+                    if contacts.stepped {
                         let stair = 10 + climbs;
                         climbs += 1;
                         assert_eq!(
@@ -755,9 +752,7 @@ fn stairs_are_climbed_one_at_a_time() {
                         );
                     }
                 }
-                if body.radius > 0.0 {
-                    assert_eq!(climbs, 5, "{context}: {state:?}");
-                }
+                assert_eq!(climbs, 5, "{context}: {state:?}");
                 assert_eq!(state.floor.map(|floor| floor.id), Some(14), "{context}");
                 let gap = state.position.y - 5.0 * RISE - body.half_height;
                 assert!(
@@ -1151,6 +1146,163 @@ fn a_walk_off_a_chamfered_kerb_stands_on_the_ground_only_once_down() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Defect (#1002): a box walking at a riser reports a step on a step in
+/// which it climbs nothing. Its lifted move ends short of the riser's face
+/// (rounding, at a walk that divides the distance to it), it comes down on
+/// the floor it left, inside the gap the plain move keeps, and that gain is
+/// kept as a step; the next step climbs and reports another, so five
+/// stairs report seven steps. Oracle: the requirement and geometry. The
+/// issue's walk: a box from x = 1 at five stairs 0.25 high and 0.6 apart
+/// whose first riser is at x = 2, exactly 30 moves away at 1 a second; and
+/// the same at other speeds, headings and starts. Every step reported
+/// raises the box onto the next stair, by its rise; five stairs report
+/// five steps; a climb moves the box its move along the risers and, across
+/// them, its move or its move and the two skins physics.md 17 moves it on
+/// by; no other step moves it further than its move; and a step that meets
+/// a riser and stays on its floor leaves the box no nearer that riser than
+/// a skin, or than it began.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_box_reports_one_step_for_each_stair_it_climbs() {
+    let rise = 0.25;
+    let world = stairs(rise);
+    let body = Body::cuboid();
+    // The next riser's face, from a floor's id: the ground's, then each
+    // stair's.
+    let riser = |floor: u64| {
+        let stair = if floor == 1 { 0.0 } else { (floor - 9) as f32 };
+        2.0 + 0.6 * stair
+    };
+    for degrees in [0.0, 30.0, 60.0] {
+        for speed in [0.1, 0.25, 0.5, 1.0, 2.0, 4.0] {
+            for start in 0..6u8 {
+                let x = 1.0 - 0.0031 * f32::from(start);
+                let context = format!("{degrees} degrees at {speed} from {x}");
+                let walk = heading(degrees, speed);
+                let length = speed * DT;
+                let mut state = body.standing(x, 0.0);
+                let mut climbs = 0u64;
+                let ticks = (5.0 / (walk.x * DT)) as usize;
+                for tick in 0..ticks {
+                    let before = state;
+                    let contacts = stride(&body, &mut state, &world, walk, STEP_HEIGHT);
+                    let moved = state.position - before.position;
+                    let floor = state.floor.map(|floor| floor.id);
+                    let context = format!("{context}, step {tick}: {before:?} to {state:?}");
+                    if contacts.stepped {
+                        assert_eq!(floor, Some(10 + climbs), "{context}");
+                        climbs += 1;
+                        assert!((moved.y - rise).abs() <= SKIN + 1e-5, "{context}");
+                        assert!((moved.z - walk.z * DT).abs() <= 1e-5, "{context}");
+                        let on = moved.x - walk.x * DT;
+                        assert!(
+                            on.abs() <= 1e-5 || (on - body.reach()).abs() <= 1e-5,
+                            "{context}: moved on {on}"
+                        );
+                        continue;
+                    }
+                    assert_eq!(floor, before.floor.map(|floor| floor.id), "{context}");
+                    assert!(
+                        run(before.position, state.position) <= length * (1.0 + 1e-4) + 1e-6,
+                        "{context}"
+                    );
+                    if contacts.wall && climbs < 5 {
+                        let face = riser(before.floor.expect("it walks").id);
+                        let gap = |position: Vec3| face - (position.x + body.half_width);
+                        let (was, is) = (gap(before.position), gap(state.position));
+                        assert!(
+                            is >= was.min(SKIN) - 1e-6,
+                            "{context}: {is} from the riser, from {was}"
+                        );
+                    }
+                }
+                assert_eq!(climbs, 5, "{context}: {state:?}");
+                assert_eq!(state.floor.map(|floor| floor.id), Some(14), "{context}");
+                let gap = state.position.y - 5.0 * rise - body.half_height;
+                assert!((-1e-5..=SKIN + 1e-5).contains(&gap), "{context}: {state:?}");
+            }
+        }
+    }
+}
+
+/// Defect (#1002): a box stopped a skin short of a riser that then creeps
+/// at it by less than a skin a step reports a step for a move that climbs
+/// nothing, or (under `block_epsilon` a step) never climbs. Oracle: the
+/// requirement and geometry, in 2D. One long move stops a box a skin from
+/// the face of a step 0.25 high at x = 2; it then creeps `length` a step.
+/// Until it climbs, each step moves it `length` or leaves it be, reports
+/// no step and keeps it off the face; it climbs in the step its move would
+/// first reach the face, so within `skin / length` steps and one more, and
+/// reports that step alone, in which it moves `length` and the two skins
+/// physics.md 17 moves it on by and comes to rest a skin above the step.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_box_creeping_at_a_riser_climbs_it_once() {
+    let (half, height) = (Vec2::new(0.5, 0.9), 0.25);
+    let world = [
+        block(1, Vec2::new(-20.0, -1.0), Vec2::new(20.0, 0.0)),
+        block(2, Vec2::new(2.0, 0.0), Vec2::new(20.0, height)),
+    ];
+    let body = Shape::Box { half };
+    let options = MoverOptions {
+        step_height: STEP_HEIGHT,
+        ..MoverOptions::default()
+    };
+    for skin in [0.005, 0.01, 0.02] {
+        let config = config(Vec2::Y, skin, THRESHOLD);
+        // Under `block_epsilon` (1e-4), an odd fraction of the skin, and
+        // lengths that divide it, which rounding may leave short of the
+        // face.
+        for length in [5e-5, 0.37 * skin, skin / 10.0, skin / 4.0, skin / 2.0] {
+            let context = format!("skin {skin}, {length} a step");
+            let mut state = MoverState {
+                position: Vec2::new(1.0, half.y + skin),
+                velocity: Vec2::new(0.5 / DT, -GRAVITY * DT),
+                floor: Some(Floor {
+                    normal: Vec2::Y,
+                    id: 1,
+                }),
+            };
+            let gap = |state: &MoverState<Vec2>| 2.0 - (state.position.x + half.x);
+            // The long move takes no step: the plain move alone stops it.
+            let plain = MoverOptions::default();
+            let contacts = move_and_slide(&mut state, &body, DT, &world[..], &config, &plain)
+                .expect("a slice answers");
+            assert!(contacts.wall && !contacts.stepped, "{context}: {state:?}");
+            assert!((gap(&state) - skin).abs() <= 1e-6, "{context}: {state:?}");
+            let most = (skin / length) as usize + 2;
+            let mut climbs = 0;
+            for tick in 0..most + 20 {
+                let before = state;
+                state.velocity = Vec2::new(length / DT, state.velocity.y - GRAVITY * DT);
+                let contacts = move_and_slide(&mut state, &body, DT, &world[..], &config, &options)
+                    .expect("a slice answers");
+                let moved = state.position.x - before.position.x;
+                let context = format!("{context}, step {tick}: {before:?} to {state:?}");
+                if contacts.stepped {
+                    climbs += 1;
+                    assert!(tick < most, "{context}");
+                    assert_eq!(state.floor.map(|floor| floor.id), Some(2), "{context}");
+                    assert!(
+                        (moved - (length + 2.0 * skin)).abs() <= 1e-6,
+                        "{context}: moved {moved}"
+                    );
+                    let rest = state.position.y - half.y - height;
+                    assert!((rest - skin).abs() <= 1e-6, "{context}: rests {rest}");
+                } else if climbs == 0 {
+                    assert_eq!(state.floor.map(|floor| floor.id), Some(1), "{context}");
+                    assert!(
+                        moved == 0.0 || (moved - length).abs() <= 1e-6,
+                        "{context}: moved {moved}"
+                    );
+                    assert!(gap(&state) >= -1e-6, "{context}: {} past", -gap(&state));
+                } else {
+                    assert!((moved - length).abs() <= 1e-6, "{context}: moved {moved}");
+                }
+            }
+            assert_eq!(climbs, 1, "{context}: {state:?}");
         }
     }
 }

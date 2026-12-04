@@ -107,7 +107,11 @@ position, velocity or body is not finite, or whose step would end where
 `MoverOptions::default()` climbs nothing, guards nothing and meets every
 layer. `Contacts` reports `stepped`, `ledge_guarded`, `pushed_out`, `stuck`,
 `crushed`, `carried_by` and `pushed_by` beside the floor, wall and ceiling
-contacts. Crouching needs nothing new:
+contacts. `stepped` is set once for each step climbed, on the step that
+carries the body past the step's face, so a sound or an animation may hang
+on it; that step moves a body up to two skins further across the face than
+its velocity asked (a ball or a capsule a little more, below), which is
+what brings a body creeping at a step onto it. Crouching needs nothing new:
 change the body's shape, and ask `overlaps` whether the taller one fits
 before standing. `find_ledge(&shape, position, toward, &world, &config,
 reach, mask)` returns where a body pressed against a wall would hang from

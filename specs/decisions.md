@@ -4391,3 +4391,58 @@ Use the [current specs](README.md) for implementation and the
   units are not answered (#1013).
   Rationale: as D-135. A 2D map or space game in metres passes `2.6e6` at
   a few thousand kilometres, and the answer there was a missed cast.
+- **D-139** Decision, 2026-12-05 (#1002): a box whose step-up sets it down
+  beside the face that stopped it, having climbed nothing, takes no step
+  there and moves on across the face, as a ball or a capsule moves on
+  across an edge (physics.md 17, D-104). A box's step must gain
+  `skin * 65 / 64` more than `block_epsilon` along the requested
+  direction, the most a plain move keeps from a face (physics.md 19: a
+  box pair keeps the skin, a pair met through the kernel up to a
+  sixty-fourth more); one that gains less moves on, still lifted, two
+  skins against the normals of what stands in its way (D-104's move on, a
+  box having no radius) and settles again, and is kept by D-104's test
+  with that gap. A convex body takes the box's rule. It amends D-104,
+  under which only a round body moved on and a box moved the requested
+  distance only.
+  Before. The plain move stops within a skin of a riser. A lifted move
+  that ended short of its face (by rounding, when the move reaches exactly
+  to it, or by creeping) set the box down in that gap on the floor it left,
+  which gained up to a skin, more than `block_epsilon`, and was kept:
+  `stepped` with nothing climbed, the box nearer the riser than the skin,
+  and `stepped` again on the next step. Measured at 60 steps a second with
+  a skin of 0.01, over 108 walks of a box up five stairs 0.25 high (0, 30
+  and 60 degrees, 0.1 to 4 a second, six starts each): 6 reported more
+  than five steps, 10 false reports in all. A box stopped a skin short and
+  then creeping at 0.25, 0.1 or 0.5 of a skin a step reported two steps for
+  one riser, at skins of 0.01, 0.02 and 0.005; and one creeping at 0.00005
+  a step, under `block_epsilon`, never climbed.
+  Now. All 108 walks report five steps, each onto the next stair, and
+  every creeping box climbs once, in the step its move first reaches the
+  face. 341 of the 540 climbs moved on: every climb by a walk of under a
+  skin a step, and at an angle more, as the gain is measured along the
+  walk and the gap across the face.
+  Frozen values: every digest in `tests/sgl-physics/tests/parity.rs`
+  stands, on native and `wasm32`: the seeded box walks take no step the
+  rule changes. It is still the breaking change D-96 describes: a box
+  with a step height ends such a step two skins further across the face
+  than under 0.14, and the steps after it differ.
+  Not taken: keeping the move and not calling it a step, which needs the
+  same test to tell a climb from a move into the gap, still rests the box
+  inside the skin, and leaves a box creeping at under `block_epsilon` a
+  step where it is; counting only steps that end higher or on another
+  floor, which refuses a sill crossed to the same height (D-104) and takes
+  a body that rested lower than its skin to have risen; and asking the
+  world how far the box stands from the face, a query more on every
+  step-up for a distance the skin already bounds.
+  Cost: a box's step-up is up to five slides where it was three, as a
+  round body's is, the two more only when the requested move leaves it no
+  step: beside a tall wall, each step it presses against it.
+  Accepted limits: a climb by a move that gains no more than that gap
+  lands two skins further across the face than it asked, where the lifted
+  move alone might have landed it on the step; a tread under about two skins deep
+  before a taller face may not be climbed by a box that starts nearer its
+  riser than the skin; and nothing sizes a move on for a convex body whose
+  lowest point trails its leading face, as a radius does for a round one.
+  Rationale: one rule for every body. A lifted move that does not carry
+  the body past the face is not a step, and the face is crossed along its
+  own normal by what the skin needs.

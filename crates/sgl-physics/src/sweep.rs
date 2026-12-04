@@ -23,7 +23,7 @@ mod kernel;
 mod ray;
 mod span;
 
-pub(crate) use kernel::{meets, rounding_slop, shape_slop};
+pub(crate) use kernel::{meets, resting_gap, rounding_slop, shape_slop};
 pub(crate) use span::span;
 
 /// Axes in the order a tie between them resolves for a query that knows no

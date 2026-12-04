@@ -446,35 +446,44 @@ surfaces (#922) is planned in #914 and is not available until it lands.
       `step_height` is not zero: lift by up to `step_height` (a ceiling
       shortens it), the same move across `up` and no further, settle by
       the lift plus `snap_distance`; kept only if it ends on a floor (a
-      ramp's included) and gains more than `block_epsilon` of distance
-      along the requested direction across `up` over the plain move. So a
-      body carried over a sill lands where it was asked to move, at
-      whatever height, and no step moves a body further across `up` than
-      it asked, but for the move on below.
+      ramp's included) and gains more than `block_epsilon` and the gap
+      below of distance along the requested direction across `up` over
+      the plain move. So a body carried over a sill lands where it was
+      asked to move, at whatever height, and no step moves a body further
+      across `up` than it asked, but for the move on below.
 
-      A body with a radius (a ball, a capsule) has its lowest point a
-      radius behind its leading surface: lifted over a step's edge by a
-      short move, it comes down on the edge along a normal leaning off the
-      floor and slides back off it, or beside the edge, in the gap the
-      plain move stops at. Neither is a step: its gain must exceed
-      `block_epsilon` by two skins, more than that gap and the sixty-fourth
-      of a skin its contacts vary by (19). It then moves on, still lifted,
-      from where the requested move left it, across what stands in its
-      way: the first face its settle met, when that is not a floor and
-      faces back along the requested direction, or else every wall the
-      plain move met that does. The move is against each one's normal
-      across `up`, by `radius * (1 - sqrt(1 - normal_threshold²)) +
-      2 * skin`, which brings its lowest point far enough past an edge for
-      the edge to be a floor under it; it settles again, and the step is
-      kept if it ends on a floor, gains more than `block_epsilon` along
-      the requested direction, and ends more than `block_epsilon` and two
-      skins on from the plain move along the move on. The move on has no
-      part along a wall, so one that still stands in the way of the lifted
-      body (a wall, a pillar, or a slope too steep to stand on, taller than
-      the lift) turns none of it into a run: a body sliding along one moves
-      as it does with no step height, whatever the room above it. A step
-      met at any angle is climbed, and the body advances along its edge by
-      the requested move only. A box moves the requested distance only;
+      A lifted move can end with the body not yet over the step. The
+      plain move stops short of the step's face, so a lifted move that
+      ends short of the face too sets the body down beside it, on the
+      floor it left, in that gap. And a body with a radius (a ball, a
+      capsule) has its lowest point a radius behind its leading surface:
+      lifted over a step's edge by a short move, it comes down on the edge
+      along a normal leaning off the floor and slides back off it. Neither
+      is a step: the gain must exceed `block_epsilon` by the gap, which
+      is `skin * 65 / 64` for a box or a convex body, the most the plain
+      move keeps from a face (19), and two skins for a round body. The
+      body then moves on, still lifted, from where the requested
+      move left it, across what stands in its way: the first face its
+      settle met, when that is not a floor and faces back along the
+      requested direction, or else every wall the plain move met that
+      does. The move is against each one's normal across `up`, by
+      `radius * (1 - sqrt(1 - normal_threshold²)) + 2 * skin`: the skin
+      the body was stopped at and a skin to spare (all of it for a box,
+      which has no radius), and what brings a round body's lowest point
+      far enough past an edge for the edge to be a floor under it. It
+      settles again, and the step is kept if it ends on a floor, gains
+      more than `block_epsilon` along the requested direction, and ends
+      more than `block_epsilon` and the gap on from the plain move along
+      the move on. The move on has no part along a wall, so one that still
+      stands in the way of the lifted body (a wall, a pillar, or a slope
+      too steep to stand on, taller than the lift) turns none of it into a
+      run: a body sliding along one moves as it does with no step height,
+      whatever the room above it. A step met at any angle is climbed, and
+      the body advances along its edge by the requested move only. So
+      `stepped` is reported only by a step-up that carries the body past
+      the face that stopped it, once for each step climbed, and a body
+      creeping at a step, by less than a skin or than `block_epsilon` a
+      step, climbs it in the step its move first reaches the face;
     - with `ledge_drop` set, guards a walking body whose move ends with no
       floor within `ledge_drop` or `snap_distance`, whichever is further
       (plus `skin`), below it, so the ground a walker follows down a ramp
@@ -1121,7 +1130,10 @@ surfaces (#922) is planned in #914 and is not available until it lands.
 - The step-up and ground-snap tests in
   `tests/sgl-physics/tests/step_up.rs` and `src/slide.rs` hold: a wall, a
   pillar or a steep slope is walked along as with no step height; a round
-  body climbs a step met at any angle by the stated move; a ball resting
+  body climbs a step met at any angle by the stated move; a box reports
+  one step for each stair it climbs, at any speed, heading and start, and
+  one creeping at a riser by less than a skin, or than `block_epsilon`, a
+  step climbs it once; a ball resting
   beside a step's nose, or held at one within the snap distance of the
   ground, and a box resting at the foot of a steep slope stand on the
   ground without moving, and a body over a steep slope does not, however

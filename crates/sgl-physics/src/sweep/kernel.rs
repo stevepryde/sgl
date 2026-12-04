@@ -53,6 +53,15 @@ const ROUNDING_SLOP: f32 = 32.0 * f32::EPSILON;
 /// is one slop, reached within a quarter more.
 const CONTACT_BAND: f32 = 1.25;
 
+/// The widest gap the mover's skin back-off leaves between a body and a
+/// flat face that stopped it, measured to the face's plane: the skin, and
+/// for a kernel pair the band its contact varies by, a quarter of the
+/// mover's slop ([`SKIN_SLOP`], [`CONTACT_BAND`]): `skin * 65 / 64`. A box
+/// pair is exact and leaves the skin.
+pub(crate) fn resting_gap(skin: f32) -> f32 {
+    skin * (1.0 + SKIN_SLOP * (CONTACT_BAND - 1.0))
+}
+
 /// A shape as the kernel takes it: the hull of a few points, grown by a
 /// radius, in the body's frame.
 #[derive(Clone, Copy, Debug)]
