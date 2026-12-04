@@ -25,7 +25,9 @@
 // difference from RTXGI: its ProbeBlendingCS skips back-face rays in the
 // radiance blend and takes |0.2 t| only as their distance, where here they
 // count black at their full cosine weight in the irradiance blend, which
-// darkens a probe that sees back faces rather than brightening it.
+// darkens a probe that sees back faces rather than brightening it. The
+// fifth is the depth map's alone: the relocation takes such a hit at
+// Wicked's 0.9 (common.wgsl's ddgi_ray_keep_depth, #954).
 // Changed: each ray's random numbers are seeded by its slot, its probe and
 // its index among the probe's rays, where Wicked seeds them by the ray's
 // place in the frame's list (`rng.init(DTid.xx, ...)`, 4323a33 47), which
@@ -66,11 +68,6 @@ fn ddgi_rng_init(id:vec2<u32>,frame_index:u32)->DdgiRng {
 fn ddgi_rng_next_float(rng:ptr<function,DdgiRng>)->f32 {
  return bitcast<f32>(0x3f800000u|(ddgi_rng_next(rng)>>9u))-1.;
 }
-// A single-sided back-face hit's share of its distance in the depth map:
-// RTXGI's 0.2. A double-sided material's back face, which is a surface,
-// takes Wicked's 0.9.
-const DDGI_BACKFACE_DEPTH:f32=.2;
-const DDGI_DOUBLE_SIDED_BACKFACE_DEPTH:f32=.9;
 // Ray `i` of `n` spread evenly over the sphere.
 fn ddgi_spherical_fibonacci(i:f32,n:f32)->vec3<f32> {
  let golden=sqrt(5.)*.5+.5;
@@ -129,7 +126,7 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
   } else {
    if !hit.front_face {
     // Pushed inwards, which helps keep light inside from leaking out.
-    ray.depth*=DDGI_DOUBLE_SIDED_BACKFACE_DEPTH;
+    ray.depth*=DDGI_WICKED_BACKFACE_DEPTH;
    }
    if !fixed {
     let random=vec3(ddgi_rng_next_float(&rng),ddgi_rng_next_float(&rng),ddgi_rng_next_float(&rng));

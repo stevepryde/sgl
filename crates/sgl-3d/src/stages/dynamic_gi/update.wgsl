@@ -16,7 +16,10 @@
 // blend writes. Changed: a probe not yet blended starts its estimator,
 // depth and offset afresh, where Wicked starts every probe on its first
 // frame; each map's history is the stage's buffers, which the blend writes
-// on into the probe texture. Changed (#713, RD-2): with only four rays a
+// on into the probe texture. Changed (#954): the relocation takes a
+// single-sided back face at Wicked's 0.9 of its distance, not the fifth
+// its ray holds for the depth map (ddgi_ray_keep_depth). Changed (#713,
+// RD-2): with only four rays a
 // dormant probe can leave most depth texels unobserved. Such a texel keeps
 // its depth and irradiance history without advancing its estimator; a fresh
 // unobserved texel starts with max-distance moments and zero irradiance.
@@ -399,11 +402,15 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
    backfaces+=select(0u,1u,ray.backface);
    nearby+=select(0u,1u,ddgi_in_cell(ray));
    var depth=max_distance;
+   // The depth the relocation keeps the probe from: Wicked's, which the
+   // depth map's differs from on a single-sided back face.
+   var keep_depth=max_distance;
    if ray.depth>0. {
     depth=clamp(ray.depth-.01,0.,max_distance);
+    keep_depth=clamp(ddgi_ray_keep_depth(ray)-.01,0.,max_distance);
    }
-   if depth<probe_offset_distance {
-    probe_offset_new-=ray.direction*(probe_offset_distance-depth);
+   if keep_depth<probe_offset_distance {
+    probe_offset_new-=ray.direction*(probe_offset_distance-keep_depth);
    }
    let weight=pow(saturate(dot(texel_direction,ray.direction)),64.);
    if weight>DDGI_WEIGHT_EPSILON {

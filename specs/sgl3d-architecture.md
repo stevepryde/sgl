@@ -2504,7 +2504,11 @@ last, after everything it may use, and refuses a directive in it.
   trace (practice only) treat back faces, so the probe takes nothing from
   behind the surface and receivers beyond it weigh the probe as occluded;
   a double-sided material's back face is a surface, shaded, its depth
-  pushed in to 0.9 as Wicked pushes it. A hit is shaded through
+  pushed in to 0.9 as Wicked pushes it. The fifth is the depth map's
+  alone: the relocation takes a back face of either kind at Wicked's 0.9
+  of its distance (`ddgi_ray_keep_depth`), as RTXGI's relocation restores
+  the distance its trace shortens, so a back face pushes a probe only from
+  within Wicked's keep distance (G-8, #954). A hit is shaded through
   `shade_ray_hit` for its diffuse
   radiance alone, as the fourth shadow receiver kind, the probe hit: its
   direct light is one light drawn uniformly from the frame's directional

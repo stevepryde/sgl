@@ -549,6 +549,24 @@ impl DynamicGi {
             .map(|state| f32::from_bits(state[2]))
             .collect()
     }
+
+    /// Each probe's relocated offset from its rest position
+    /// (`DdgiProbe::offset`), in half spacings, by its stored index, after
+    /// the last frame that ran the stage.
+    pub fn test_offsets(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<[f32; 3]> {
+        let volume = match (&self.rendered, &self.committed) {
+            (Some(Rendered::Fresh(volume)), _) => volume,
+            (_, Some((volume, _))) => volume,
+            _ => return Vec::new(),
+        };
+        crate::test_support::read_words(device, queue, &volume.probe_states)
+            .chunks_exact(4)
+            .map(|state| {
+                let bytes: &[u8] = bytemuck::cast_slice(&state[..2]);
+                [0, 2, 4].map(|at| crate::test_support::half(&bytes[at..]))
+            })
+            .collect()
+    }
 }
 
 /// The layouts this stage mirrors.

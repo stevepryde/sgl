@@ -151,12 +151,30 @@ fn ddgi_group_probe(group:vec3<u32>)->u32 {
 }
 struct DdgiRay {
  direction:vec3<f32>,
- // To what it hit, or -1 where it missed.
+ // To what it hit as the depth map takes it (a back face's pushed in,
+ // DDGI_BACKFACE_DEPTH), or -1 where it missed.
  depth:f32,
  radiance:vec3<f32>,
  // It met a single-sided surface from behind, as RTXGI marks a back-face
  // hit by a negative distance.
  backface:bool,
+}
+// A back-face hit's share of its distance in a ray's depth. Wicked's trace
+// pushes every back face in to 0.9 (ddgi_raytraceCS.hlsl 321), which a
+// double-sided material's, a surface, takes; a single-sided material's
+// takes RTXGI's 0.2 (trace.wgsl), which the depth map holds so receivers
+// beyond it weigh the probe as occluded.
+const DDGI_WICKED_BACKFACE_DEPTH:f32=.9;
+const DDGI_BACKFACE_DEPTH:f32=.2;
+// The depth of what `ray` met as Wicked's relocation takes it, which keeps
+// a probe DDGI_KEEP_DISTANCE from surfaces: a single-sided back face's at
+// Wicked's 0.9 of its distance, restored from the depth map's fifth, as
+// RTXGI's relocation restores its own (RTXGI-DDGI f33e496,
+// rtxgi-sdk/shaders/ddgi/ProbeRelocationCS.hlsl 161-167; practice only).
+// At the fifth, a back face pushed a probe from 0.75 spacings away, where
+// Wicked's reaches 0.17 (#954).
+fn ddgi_ray_keep_depth(ray:DdgiRay)->f32 {
+ return select(ray.depth,ray.depth*(DDGI_WICKED_BACKFACE_DEPTH/DDGI_BACKFACE_DEPTH),ray.backface);
 }
 fn ddgi_pack_ray(ray:DdgiRay)->vec4<u32> {
  let depth=min(ray.depth,DDGI_HALF_MAX);

@@ -3716,16 +3716,25 @@ unsnapped or float-noisy placement (G-2) restarts it every frame.
 #### G-8 Fixed depth, sky visibility and relocation blends
 
 - **Rule.** Depth moments and the sky visibility blend at 0.02 and the probe offset at 0.01 a turn,
-  the offset clamped to half a spacing; none has a rejection.
+  the offset clamped to half a spacing; none has a rejection. The offset moves toward the sum of
+  its turn's pushes: each ray whose depth, less 0.01, is under 0.1 of the volume's longest ray
+  distance (0.15 spacings) pushes the probe back along it by the difference. A back face's depth
+  there is 0.9 of its distance, for a single-sided material as for a double-sided one, not the
+  fifth a single-sided one's ray holds for the depth map, so a back face pushes from within 0.17
+  spacings.
 - **Raised by.** Every turn.
 - **Stays triggered while.** Not a rejection: geometry changes reach the depth maps and the sky
   visibility over about 50 turns.
-- **Source.** Wicked Engine `ddgi_updateCS.hlsl`, faithful; the sky visibility is SGL3D's own, at
-  the depth blend's rate ([D-59](decisions.md)). Code: `src/stages/dynamic_gi/update.wgsl`
-  (`update_irradiance`, `update_depth`).
+- **Source.** Wicked Engine `ddgi_updateCS.hlsl` and, for a back face's 0.9, `ddgi_raytraceCS.hlsl`,
+  faithful; the sky visibility is SGL3D's own, at the depth blend's rate ([D-59](decisions.md)).
+  Code: `src/stages/dynamic_gi/update.wgsl` (`update_irradiance`, `update_depth`),
+  `src/stages/dynamic_gi/common.wgsl` (`ddgi_ray_keep_depth`).
 - **Guard.** `four_ray_updates_keep_unobserved_depth_and_irradiance_history`
   (`src/stages/dynamic_gi/update_tests.rs`), which holds the sky visibility's blend to 0.02 a turn;
-  `a_probe_records_the_share_of_its_rays_that_reach_the_sky` (`src/stages/dynamic_gi/tests.rs`).
+  `a_probe_records_the_share_of_its_rays_that_reach_the_sky`,
+  `a_back_face_beyond_wickeds_reach_moves_no_probe`,
+  `a_back_face_within_wickeds_reach_pushes_its_probe_as_wickeds_does`
+  (`src/stages/dynamic_gi/tests.rs`).
 - **Status.** Rule.
 
 #### G-9 Probe classification

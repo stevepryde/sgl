@@ -5,8 +5,10 @@
 //! their bounces, damped, while light outside the room reaches no probe
 //! inside but through its shadow opacity or as a light that casts none, and
 //! the backs of single-sided walls keep the sky out of a room seen from
-//! within and an inside-out box's light in; the probes record the share of
-//! their rays that reach the sky; a material that does not emit
+//! within and an inside-out box's light in; a back face moves a probe only
+//! from within Wicked's reach, and as far as Wicked's does; the probes
+//! record the share of their rays that reach the sky; a material that does
+//! not emit
 //! into GI gives the probes none of its own light, yet blocks their rays and
 //! reflects a lamp's light; its share fades over the spacing past its
 //! extent; the one determination puts it below charts and above ambient
@@ -1354,6 +1356,174 @@ fn a_probes_class_holds_still_while_what_it_sees_does() {
     // Several of them lie about the threshold.
     let near = first.iter().filter(|&&share| (share - 0.25).abs() < 0.05);
     assert!(near.count() >= 4, "{first:?}");
+}
+
+// The lattice of the relocation tests: probe 0 at the origin, the others 2 m
+// away along each axis.
+const PLATE_VOLUME: DynamicGiVolume = DynamicGiVolume {
+    origin: Vec3::ZERO,
+    spacing: Vec3::splat(2.),
+    probes: [2, 2, 2],
+};
+// The depth under which Wicked's relocation pushes a probe from what a ray
+// met: DDGI_KEEP_DISTANCE (0.1, ShaderInterop_DDGI.h 11) of its
+// max_distance, 1.5 spacings (ddgi_updateCS.hlsl 136-139).
+const KEEP: f32 = 0.1 * 1.5 * 2.;
+// How far a back face reaches to push a probe: Wicked's trace counts a back
+// face's depth at 0.9 of its distance (ddgi_raytraceCS.hlsl 321) and its
+// update takes 0.01 from every depth (ddgi_updateCS.hlsl 129), so a back
+// face pushes while 0.9 d - 0.01 < KEEP.
+const BACK_FACE_REACH: f32 = (KEEP + 0.01) / 0.9;
+
+/// A black single-sided plate `half` metres to each side of the +X axis
+/// and 2 cm thick, built to be seen from within, so each of its faces is a
+/// back face from outside; the face toward probe 0 of `PLATE_VOLUME` lies
+/// `distance` metres from it. Nothing else is in the scene, and no light.
+fn behind_a_plate(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    distance: f32,
+    half: f32,
+) -> (Scene, FrameInput) {
+    let mut scene = Scene::new(device, queue);
+    let mut plate = inward(test_support::cube());
+    plate.materials[0].base = [0., 0., 0., 1.];
+    plate.materials[0].metallic = 0.;
+    add_static(
+        device,
+        queue,
+        &mut scene,
+        plate,
+        Mat4::from_translation(Vec3::new(distance + 0.01, 0., 0.))
+            * Mat4::from_scale(Vec3::new(0.02, 2. * half, 2. * half)),
+    );
+    scene
+        .set_dynamic_gi_volume(device, Some(PLATE_VOLUME))
+        .unwrap();
+    // Half a spacing from probe 0, so it takes a turn every frame, its
+    // first with the tier's most rays.
+    (scene, input(Vec3::new(0., 0., 1.)))
+}
+
+/// Each probe's offset from rest, in metres.
+fn offsets(device: &wgpu::Device, queue: &wgpu::Queue, renderer: &TestRenderer) -> Vec<Vec3> {
+    renderer
+        .test_dynamic_gi()
+        .test_offsets(device, queue)
+        .into_iter()
+        .map(|offset| Vec3::from(offset) * PLATE_VOLUME.spacing * 0.5)
+        .collect()
+}
+
+// Relocation keeps Wicked's rule (G-8), so a back face moves a probe only
+// from within Wicked's reach, 0.344 m (0.172 spacings) here. A plate's back
+// 0.36 m from probe 0 and 0.324 m to each side fills 0.15 of its sphere (a
+// square of half side a at distance d subtends 4 asin(a²/(a² + d²))
+// steradians), so the probe stays active (G-9); every other probe is 1.4 m
+// or more from the plate. No ray's depth is under KEEP, so no probe moves,
+// on its first turn or any after. Plausible defect: the relocation taking
+// a back face at the fifth of its distance the depth map holds, which
+// reaches 1.55 m (0.775 spacings) and pushed probe 0 by 0.07 m on its first
+// turn (#954).
+#[test]
+fn a_back_face_beyond_wickeds_reach_moves_no_probe() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let (mut scene, input) = behind_a_plate(&device, &queue, 0.36, 0.324);
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    for frame in 0..=PERIOD {
+        render(
+            &device,
+            &queue,
+            &mut renderer,
+            &mut scene,
+            &input,
+            &settings,
+            1,
+        );
+        if frame == 0 {
+            let rays = renderer.test_dynamic_gi().test_probe_rays(&device, &queue);
+            assert_eq!(rays[0], MOST_RAYS, "probe 0's first turn");
+            let share = renderer
+                .test_dynamic_gi()
+                .test_backface_shares(&device, &queue)[0];
+            assert!((0.1..=0.2).contains(&share), "back faces: {share}");
+        }
+        assert_eq!(
+            offsets(&device, &queue, &renderer),
+            vec![Vec3::ZERO; 8],
+            "frame {frame}"
+        );
+    }
+}
+
+// Within Wicked's reach a back face pushes its probe as Wicked's does. A
+// ray at angle θ from the plate's normal meets a plate d away at d / cos θ,
+// which Wicked's depth takes as 0.9 d / cos θ - 0.01 and pushes the probe
+// back along the ray by KEEP less that depth while it is positive: for
+// cos θ above c = 0.9 d / (KEEP + 0.01). Along the normal a ray pushes
+// (KEEP + 0.01) cos θ - 0.9 d, the components across it cancel, and n rays
+// spread evenly over the sphere are n / 4π a steradian, so the cap's rays
+// push by n/2 ∫ from c to 1 of ((KEEP + 0.01) x - 0.9 d) dx
+// = n/2 ((KEEP + 0.01)(1 - c²)/2 - 0.9 d (1 - c)), of which the first turn's
+// offset takes 0.01 (G-8). The plate's back 0.3 m (0.15 spacings) from
+// probe 0 and 0.25 m to each side holds that cap (0.17 m to each side at
+// c = 0.871) and fills 0.13 of the probe's sphere, so the probe stays
+// active (G-9). The tolerance of a tenth is for the quadrature of the 16
+// or so of the 256 rays in the cap, whose push falls to nothing at its
+// edge. And the probe never comes to lie beyond the reach, where nothing
+// pushes it. Plausible defects: a back face taken at the fifth of its
+// distance the depth map holds, which pushed 21 times as far on the first
+// turn and past the reach (#954); at its whole distance, which pushes a
+// sixteenth as far; the 0.01 dropped, which pushes 0.58 as far; or a pull
+// toward the plate.
+#[test]
+fn a_back_face_within_wickeds_reach_pushes_its_probe_as_wickeds_does() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let distance = 0.3;
+    let (mut scene, input) = behind_a_plate(&device, &queue, distance, 0.25);
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    for frame in 0..=PERIOD {
+        render(
+            &device,
+            &queue,
+            &mut renderer,
+            &mut scene,
+            &input,
+            &settings,
+            1,
+        );
+        let offset = offsets(&device, &queue, &renderer)[0];
+        if frame == 0 {
+            let rays = renderer.test_dynamic_gi().test_probe_rays(&device, &queue)[0];
+            assert_eq!(rays, MOST_RAYS, "probe 0's first turn");
+            let share = renderer
+                .test_dynamic_gi()
+                .test_backface_shares(&device, &queue)[0];
+            assert!((0.1..=0.2).contains(&share), "back faces: {share}");
+            let cap = 0.9 * distance / (KEEP + 0.01);
+            let push = rays as f32 / 2.
+                * ((KEEP + 0.01) * (1. - cap * cap) / 2. - 0.9 * distance * (1. - cap));
+            let expected = 0.01 * push;
+            assert!(
+                close(-offset.x, expected, 0.1 * expected),
+                "pushed {offset:?}, expected {expected} along -X"
+            );
+            assert!(
+                offset.y.abs().max(offset.z.abs()) <= 0.1 * expected,
+                "pushed {offset:?} across the plate's normal"
+            );
+        }
+        assert!(
+            offset.x <= 0. && distance - offset.x <= BACK_FACE_REACH + 1e-3,
+            "frame {frame}: {offset:?}"
+        );
+    }
 }
 
 // A room of black single-sided walls facing inward, under a bright sky. A
