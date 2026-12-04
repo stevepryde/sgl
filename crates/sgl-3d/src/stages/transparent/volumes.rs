@@ -1,12 +1,16 @@
 //! The volume layers (D-41; specs/sgl3d-architecture.md, Programmable
 //! surfaces): three depth targets of the render size in the opaque depth's
-//! format, each a copy of the opaque depth over which the transparent stage
+//! format, each cleared to the far value, over which the transparent stage
 //! draws the camera's blended batches whose material's shader reads its
 //! volume path (`scene_volume_path`), tested strictly nearer and written:
 //! the nearest front faces (the entry layer), the nearest back faces (the
 //! exit layer), and the nearest back faces behind the exit layer's (the
 //! second exit layer, one depth peel, as Everitt's order-independent
-//! transparency peels, its pass reading the exit layer). The camera's
+//! transparency peels, its pass reading the exit layer). The passes do not
+//! test the opaque depth: the one reader compares each layer's texel with
+//! the opaque depth's and takes a face only where it is nearer, so a face
+//! behind an opaque surface, which a layer now holds, counts as the opaque
+//! depth a copy held there did (D-116). The camera's
 //! blended draws read them through `scene_volume_path`
 //! (shader_scene_depth.wgsl). The exit layer is the back-face depth of
 //! Wyman's image-space refraction (SIGGRAPH 2005), measured along the view
@@ -50,8 +54,7 @@ impl Layers {
                     dimension: wgpu::TextureDimension::D2,
                     format: gbuffer::DEPTH,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_DST,
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 })
                 .create_view(&Default::default())
@@ -103,7 +106,7 @@ impl Volumes {
 
     /// When the effective configuration has volume paths and the camera's
     /// blended list holds a material whose shader reads its volume path:
-    /// for each layer, copies the opaque depth into it and draws the list's
+    /// for each layer, clears it to the far value and draws the list's
     /// batches of those materials over it with the frame's jittered view,
     /// the second exit's with its group 3, whose stand-in for the
     /// screen-space result and transmission copy is `blank`. Returns
@@ -139,18 +142,14 @@ impl Volumes {
             (&layers.exit, GeometryPass::VolumeExit),
             (&layers.second_exit, GeometryPass::VolumeSecondExit),
         ] {
-            ctx.encoder.copy_texture_to_texture(
-                depth.texture().as_image_copy(),
-                layer.texture().as_image_copy(),
-                size,
-            );
             let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("volume layer"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: layer,
+                    // Reversed-Z's far value, which no face lies behind.
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: wgpu::LoadOp::Clear(0.),
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,

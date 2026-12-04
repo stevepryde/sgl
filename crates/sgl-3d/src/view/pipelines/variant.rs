@@ -14,7 +14,7 @@ pub(crate) enum Cull {
 
 impl Cull {
     /// The same faces of a mesh under a mirroring pose, which reverses its
-    /// winding.
+    /// winding; and, at one pose, the other side's faces.
     pub fn mirrored(self) -> Self {
         match self {
             Self::None => Self::None,

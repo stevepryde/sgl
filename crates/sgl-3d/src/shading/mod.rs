@@ -361,7 +361,7 @@ pub(crate) static DEPTH: Module = Module {
 /// The view depth of a device depth under any projection, a planar
 /// reflector's reflected view's clipped one among them, and
 /// `SCENE_DEPTH_FAR`: the one owner of both, which the material shader and
-/// HDR effect contracts and the glow read.
+/// HDR effect contracts, the glow and the transmission providers read.
 pub(crate) static VIEW_DEPTH: Module = Module {
     name: "view_depth",
     source: sgl_post_fx::embed_wgsl!("view_depth.wgsl"),

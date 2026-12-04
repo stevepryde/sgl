@@ -247,7 +247,7 @@ them through unrefracted. A probe captured on an
   blended surfaces whatever its alpha mode, so it casts no shadow, takes no
   ambient occlusion, rays pass through it and probe captures leave it out;
   it shows the opaque frame behind it, not other blended or transmissive
-  surfaces; a volume draws its front faces alone (water is not seen from
+  surfaces, nor an opaque object in front of it; a volume draws its front faces alone (water is not seen from
   below); decals tint it. Give glass its own material. On `Extended` the
   frame is copied each frame that shows one; on `Basic`, and in what
   screen-space reflections see of it, the light behind blends through

@@ -120,7 +120,9 @@ struct SurfaceContext {
 // the blended materials whose shader calls scene_volume_path, each a closed
 // mesh around its volume: the nearest front faces, the nearest back faces
 // and the nearest back faces behind those, at each pixel in front of the
-// opaque surface.
+// opaque surface. A face within a ten-thousandth of the fragment's view
+// depth of it lies at the fragment, so the path is 0 where a volume's two
+// sides meet, and two volumes' faces that near each other are one face.
 struct VolumePath {
  length:f32,
  bound:u32,

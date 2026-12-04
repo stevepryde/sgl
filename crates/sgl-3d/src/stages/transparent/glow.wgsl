@@ -77,7 +77,7 @@ fn glow_color(i:Glow)->vec4<f32> {
  }
  // Additive light takes the fog's transmittance alone: the background it adds
  // to already holds the in-scattered light at this depth (D-44).
- return vec4(frame_fog_premultiplied(i.color.rgb,0.,i.clip.xy,i.view_depth),alpha);
+ return vec4(frame_fog_premultiplied(i.color.rgb,vec3(0.),i.clip.xy,i.view_depth),alpha);
 }
 
 @group(1) @binding(1) var effect_depth:texture_depth_2d;

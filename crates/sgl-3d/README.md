@@ -2172,7 +2172,10 @@ what lies behind it) and probe captures leave it out. Moving glass has no
 motion vectors unless it is a `Blend` receiver of screen-space
 reflections, which writes depth and motion. What it shows through it is
 the opaque frame behind it (surfaces, sky and their reflections), not other
-blended or transmissive surfaces behind it. Give glass its own material: a
+blended or transmissive surfaces behind it, and never an opaque object in
+front of it: where its refracted ray would read one, it shows what lies
+straight behind that pixel. Fog in front of tinted glass keeps the fog's
+colour. Give glass its own material: a
 transmission map's zeros do not make the rest of a material opaque. Decals
 change its diffuse colour, which tints what it transmits. Water seen from
 below shows nothing, as only its front faces draw.
@@ -2522,9 +2525,11 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,params:ShaderParams)->M
   ends the outer one's path at its faces; an opaque object inside a
   volume, seen from inside it, has no blended face in front of it and is
   not absorbed (cover it with the game's own effect, such as a fog volume
-  while the camera is inside); a masked cut-out still bounds; rays and
+  while the camera is inside); a masked cut-out still bounds; faces nearer
+  each other than a ten-thousandth of their distance from the camera are
+  one face, so leave that gap between volumes that touch; rays and
   probe captures see no layers. Cost: in frames whose blended list holds
-  such a material, three copies of the opaque depth and three depth passes
+  such a material, three depth passes
   over those materials' meshes (timing group `volume layers`); three
   render-size depth targets, held from the first such frame until the
   setting is off; other frames and materials pay nothing.

@@ -501,7 +501,7 @@ impl GeometryPipelines {
         let constants = key.constants();
         let (depth_write, depth_compare) = depth(key.pass);
         let pulled = key.pass.pulled();
-        let cull_mode = key.variant.cull.face();
+        let cull_mode = key.cull().face();
         let create = move |creator: &Creator<'_>| {
             let module = module.get(creator.device());
             creator.render_pipeline(&wgpu::RenderPipelineDescriptor {

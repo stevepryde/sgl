@@ -147,13 +147,25 @@ fn add_volume_shader(scene: &mut Scene) -> ShaderId {
         .unwrap_or_else(|error| panic!("{error}"))
 }
 
-/// A blended material through `VOLUME_SHADER` with `params`, whose
-/// vertices move at most `bound`.
+/// A blended double-sided material through `VOLUME_SHADER` with `params`,
+/// whose vertices move at most `bound`.
 fn volume(
     harness: &mut Harness,
     shader: ShaderId,
     params: VolumeShaderParams,
     bound: f32,
+) -> MaterialId {
+    volume_sided(harness, shader, params, bound, true)
+}
+
+/// `volume`, of a material that is `double_sided` or draws its front faces
+/// alone.
+fn volume_sided(
+    harness: &mut Harness,
+    shader: ShaderId,
+    params: VolumeShaderParams,
+    bound: f32,
+    double_sided: bool,
 ) -> MaterialId {
     let material = harness.shaded(
         asset::Material {
@@ -161,6 +173,7 @@ fn volume(
                 receives_screen_space_reflections: false,
                 keeps_specular: false,
             },
+            double_sided,
             ..black()
         },
         shader,
@@ -588,6 +601,157 @@ fn a_mirrored_volume_keeps_its_sides() {
         });
         assert!(checked >= 60, "front {front}: {checked} pixels");
     }
+}
+
+// Plausible defect: a layer's pass culling the wrong faces of a
+// single-sided material, whose camera draw culls its back: the exit layers
+// culled as the camera draw is hold none of its back faces, so its front
+// fragments measure to the opaque surface; or culled by raster's winding
+// alone, which a mirroring pose reverses, so a mirrored volume's layers
+// trade faces. The oracle is two boxes of a single-sided material, one
+// posed with a negative scale, each intersected through its pose: the
+// front fragments of both report the box's own thickness along the ray,
+// bounded by its exit.
+#[test]
+fn a_single_sided_volume_measures_to_its_exit_at_either_winding() {
+    let Some(mut harness) = Harness::new(settings()) else {
+        return;
+    };
+    if !harness.renderer.volume_paths_in_effect(&harness.settings) {
+        eprintln!("skipping: the Basic tier measures no volume path");
+        return;
+    }
+    let shader = add_volume_shader(&mut harness.scene);
+    let params = VolumeShaderParams::default();
+    let material = volume_sided(&mut harness, shader, params, 0., false);
+    let boxes = [1f32, -1.].map(|winding| Cuboid {
+        pose: Mat4::from_translation(Vec3::new(-1.6 * winding, 0., -6.))
+            * Mat4::from_rotation_y(0.4)
+            * Mat4::from_scale(Vec3::new(winding, 1., 1.)),
+        ..Cuboid::new([0., 0., 0.], [1., 1.2, 0.4])
+    });
+    for cuboid in boxes {
+        place_box(&mut harness, cuboid, material, [1., 0.]);
+    }
+    place_wall(&mut harness, -11.);
+    let camera = camera_at(Vec3::ZERO);
+    harness.frame(&frame(camera, 0.));
+    let composite = harness.composite();
+    let counted = boxes.map(|cuboid| {
+        let label = format!("winding {}", cuboid.pose.determinant().signum());
+        check(&composite, &label, |pixel| {
+            let (entry, exit) = cuboid.crossing(ray(&camera, pixel), MARGIN)?;
+            Some((exit - entry, EXIT, true))
+        })
+    });
+    assert!(
+        counted.iter().all(|&count| count >= 25),
+        "pixels on the unmirrored and the mirrored box: {counted:?}"
+    );
+}
+
+// Plausible defect: a face at a fragment's own depth taken as in front of
+// it or behind it by the rounding of the two depths, which differ in their
+// last digits from one pixel to the next: where a volume's two sides meet
+// (a wedge's edge at its silhouette, in the limit a sheet) a front fragment
+// then finds its exit in front of it and measures to the opaque surface,
+// and a back fragment finds no entry in front of it and measures from the
+// eye. The oracle is a closed box of no thickness 5 m ahead of a wall at
+// 9 m, at two turns, since which way the rounding falls follows the pose:
+// the path inside it is 0 at every pixel, bounded by its exit at its front
+// fragments and by its entry at its back ones, where a path to the wall or
+// from the eye is metres long.
+#[test]
+fn a_face_at_a_fragments_depth_ends_or_starts_its_path_there() {
+    let Some(mut harness) = Harness::new(settings()) else {
+        return;
+    };
+    if !harness.renderer.volume_paths_in_effect(&harness.settings) {
+        eprintln!("skipping: the Basic tier measures no volume path");
+        return;
+    }
+    let shader = add_volume_shader(&mut harness.scene);
+    let material = volume(&mut harness, shader, VolumeShaderParams::default(), 0.);
+    place_wall(&mut harness, -9.);
+    let camera = camera_at(Vec3::ZERO);
+    for turn in [
+        Quat::from_rotation_y(0.5),
+        Quat::from_euler(glam::EulerRot::YXZ, 0.5, 0.4, 0.),
+    ] {
+        let sheet = Cuboid {
+            pose: Mat4::from_rotation_translation(turn, Vec3::new(0., 0., -5.)),
+            ..Cuboid::new([0., 0., 0.], [1.4, 1.4, 0.])
+        };
+        // The sheet's place, as a slab a centimetre thick the pixels' rays
+        // cross.
+        let place = Cuboid {
+            half: Vec3::new(1.4, 1.4, 0.005),
+            ..sheet
+        };
+        let id = place_box(&mut harness, sheet, material, [1., 0.]);
+        for (shown, bound, front) in [([1., 0.], EXIT, true), ([0., 1.], ENTRY, false)] {
+            harness
+                .scene
+                .set_instance_shader_data(&harness.queue, id, [shown[0], shown[1], 0., 0.])
+                .unwrap();
+            harness.frame(&frame(camera, 0.));
+            let label = format!("turned {turn:?}, front {front}");
+            let checked = check(&harness.composite(), &label, |pixel| {
+                place.crossing(ray(&camera, pixel), MARGIN)?;
+                Some((0., bound, front))
+            });
+            assert!(checked >= 100, "{label}: {checked} pixels");
+        }
+        harness.scene.remove_instance(id).unwrap();
+    }
+}
+
+// Plausible defect: the tolerance that puts a face at a fragment's depth
+// taking in faces that are another volume's a little in front of it, so a
+// volume close behind another ends its path at the other's exit, with no
+// length. The oracle is two boxes along the camera's axis, the nearer
+// hidden, its far face 5 mm in front of the farther one's near face 5 m
+// ahead, a thousandth of that depth: the farther box's front fragments
+// report its own thickness along the ray, bounded by its exit, behind the
+// nearer box (by the second exit layer) as beside it.
+#[test]
+fn a_volume_close_behind_another_measures_its_own_exit() {
+    let Some(mut harness) = Harness::new(settings()) else {
+        return;
+    };
+    if !harness.renderer.volume_paths_in_effect(&harness.settings) {
+        eprintln!("skipping: the Basic tier measures no volume path");
+        return;
+    }
+    let shader = add_volume_shader(&mut harness.scene);
+    let material = volume(&mut harness, shader, VolumeShaderParams::default(), 0.);
+    let near = Cuboid::new([0.1, 0., -4.5], [0.6, 0.6, 0.5]);
+    let far = Cuboid::new([0., 0., -5.505], [2.2, 2.2, 0.5]);
+    place_box(&mut harness, near, material, [0., 0.]);
+    place_box(&mut harness, far, material, [1., 0.]);
+    place_wall(&mut harness, -9.);
+    let camera = camera_at(Vec3::ZERO);
+    harness.frame(&frame(camera, 0.));
+    let composite = harness.composite();
+    let counted = [true, false].map(|behind| {
+        check(
+            &composite,
+            &format!("behind the near box {behind}"),
+            |pixel| {
+                let ray = ray(&camera, pixel);
+                let crosses = near.crossing(ray, MARGIN).is_some();
+                if crosses != behind || (!crosses && near.near(ray, MARGIN)) {
+                    return None;
+                }
+                let (entry, exit) = far.crossing(ray, MARGIN)?;
+                Some((exit - entry, EXIT, true))
+            },
+        )
+    });
+    assert!(
+        counted.iter().all(|&count| count >= 15),
+        "pixels behind the near box and beside it: {counted:?}"
+    );
 }
 
 // Plausible defects: the layers bound or measured where the binding tier's

@@ -52,17 +52,21 @@ fn scene_along_ray(ctx:SurfaceContext,depth:f32)->f32 {
 // The fragment's view ray inside the volume its material bounds, from the
 // transparent stage's volume layers (bind_blended_extended.wgsl), where the
 // draw's group 3 holds this frame's (BlendedTrace.volumes): each layer's
-// texel is the opaque depth's where no face lies in front of the opaque
-// surface, else the device depth (reversed-Z: nearer is greater) of the
-// nearest front face (entry), back face (exit) and back face behind that
-// (second exit). A `front` fragment's path runs to the nearest exit at or
+// texel is the device depth (reversed-Z: nearer is greater) of the nearest
+// front face (entry), back face (exit) and back face behind that (second
+// exit), 0 where there is none; a face counts only where it is nearer than
+// the opaque texel, which the layers' passes do not test. A `front`
+// fragment's path runs to the nearest exit at or
 // behind it while at most one exit lies in front of it, else to the opaque
 // surface. A back fragment's runs from the nearest entry in front of it
 // where no other exit lies between, else from the eye where neither an
 // entry nor another exit lies in front of it; where another exit lies in
 // front of it, which hides where its own segment starts, it is reported
-// hidden with the length from the eye, an upper bound. Lengths are
-// measured as scene_depth_behind measures them.
+// hidden with the length from the eye, an upper bound. A face within
+// SCENE_VOLUME_SAME_FACE of the fragment's depth lies at the fragment: an
+// exit there ends a front fragment's path and an entry there starts a back
+// fragment's, each of length 0, as where a volume's two sides meet at an
+// edge. Lengths are measured as scene_depth_behind measures them.
 fn scene_volume_path(ctx:SurfaceContext)->VolumePath {
  if blended_trace.volumes==0u {
   return VolumePath(0.,VOLUME_NONE);
@@ -78,7 +82,8 @@ fn scene_volume_path(ctx:SurfaceContext)->VolumePath {
    return VolumePath(to_opaque,VOLUME_OPAQUE);
   }
   let exit_depth=scene_view_depth(exit,slope);
-  if exit_depth>=ctx.view_depth {
+  let nearest=ctx.view_depth*(1.-SCENE_VOLUME_SAME_FACE);
+  if exit_depth>=nearest {
    return VolumePath(scene_along_ray(ctx,exit_depth-ctx.view_depth),VOLUME_EXIT);
   }
   let second=textureLoad(blended_volume_second_exit,texel,0);
@@ -86,7 +91,7 @@ fn scene_volume_path(ctx:SurfaceContext)->VolumePath {
    return VolumePath(to_opaque,VOLUME_OPAQUE);
   }
   let second_depth=scene_view_depth(second,slope);
-  if second_depth>=ctx.view_depth {
+  if second_depth>=nearest {
    return VolumePath(scene_along_ray(ctx,second_depth-ctx.view_depth),VOLUME_EXIT);
   }
   return VolumePath(to_opaque,VOLUME_HIDDEN);
@@ -94,7 +99,7 @@ fn scene_volume_path(ctx:SurfaceContext)->VolumePath {
  let from_eye=scene_along_ray(ctx,ctx.view_depth);
  let entry=textureLoad(blended_volume_entry,texel,0);
  let entry_depth=scene_view_depth(entry,slope);
- let entered=entry>opaque && entry_depth<ctx.view_depth;
+ let entered=entry>opaque && entry_depth<ctx.view_depth*(1.+SCENE_VOLUME_SAME_FACE);
  let exit=textureLoad(blended_volume_exit,texel,0);
  let second=textureLoad(blended_volume_second_exit,texel,0);
  if !scene_exit_ahead(exit,opaque,ctx.view_depth,slope) {
@@ -110,11 +115,15 @@ fn scene_volume_path(ctx:SurfaceContext)->VolumePath {
  }
  return VolumePath(from_eye,VOLUME_HIDDEN);
 }
-// How much nearer than a back fragment, as a share of its view depth, an
-// exit layer's face must lie to be another face: the fragment's own face is
-// usually the exit layer's, at its depth up to the rounding of the depth
-// target and of the fragment's interpolated position (about 1e-6 of the
-// depth in f32), which this equality tolerance clears with margin.
+// How far from a fragment, as a share of its view depth, a layer's face
+// must lie to be elsewhere than at it. A back fragment's own face is
+// usually the exit layer's, and where a volume's two sides meet (a wedge's
+// edge at its silhouette, a sheet) the other side's face is at the
+// fragment's depth: each up to the rounding of the depth target and of the
+// fragment's interpolated position (about 1e-6 of the depth in f32), which
+// this equality tolerance clears with margin. Without it that rounding
+// puts such a face on either side of the fragment from one pixel to the
+// next, and the path runs to the opaque surface or from the eye instead.
 const SCENE_VOLUME_SAME_FACE:f32=1e-4;
 // Whether exit layer texel `exit` holds a face (nearer than the `opaque`
 // texel) in front of a back fragment at linear view depth `view_depth` on

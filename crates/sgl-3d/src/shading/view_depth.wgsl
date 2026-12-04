@@ -1,8 +1,9 @@
 // The view depth of a device depth under any projection a view may have,
 // and its value at the sky: the one owner of that mapping, which the game's
 // material shaders (shader_scene_depth.wgsl), HDR effects
-// (hdr_effect_pass.wgsl) and the glow's soft fade
-// (stages/transparent/glow.wgsl) read the scene depth through. Where the
+// (hdr_effect_pass.wgsl), the glow's soft fade
+// (stages/transparent/glow.wgsl) and transmitted light
+// (transmission_extended.wgsl) read the scene depth through. Where the
 // projection is known to be `perspective`'s, depth.wgsl's shorter form
 // applies.
 // What a scene depth function returns at the sky.

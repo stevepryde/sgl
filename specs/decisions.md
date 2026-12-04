@@ -3125,3 +3125,77 @@ Use the [current specs](README.md) for implementation and the
   through the fallback, as in Wicked's and AMD's, inside the colour box.
   Rationale: one history grid for both candidates, as the motion already
   addressed it.
+- **D-116** Decision, 2026-12-05 (#970): light transmitted through a
+  surface is read where it can have come from, its fog is the fog's colour,
+  and the volume layers are cleared, culled and compared with a tolerance.
+  Four defects and three costs of transmissive glass and water (D-41, the
+  transmission copy), each where SGL3D followed three.js r185 or its own
+  first form.
+  *Foreground.* The copy holds the nearest opaque surface at every texel,
+  those in front of the glass included, and three.js samples it where the
+  refracted ray leaves the volume without a depth comparison
+  (`getIBLVolumeRefraction`), so an opaque object in front of a pane
+  showed inside the pane beside its own silhouette: with a pane of IOR 1.5
+  and 6 m thick 1 m ahead in a 128-texel frame, over the 16 to 18 texels
+  the ray bends by there. `transmission_coordinates` now reads the opaque depth
+  at the exit point's texel and, where that surface is nearer than the
+  fragment by more than a relative 1e-4 of its view depth
+  (`TRANSMISSION_FOREGROUND`, clear of float rounding where the two
+  coincide), reads the frame at the fragment's own pixel, as Godot b130438
+  falls back to its screen UV where the depth at its refraction offset is
+  not behind the fragment (`scene/resources/material.cpp` 1805–1812).
+  Godot fades between the two over the first metre behind the fragment;
+  that is not taken, since it would unbend whatever lies just behind a
+  pane. Each dispersed channel tests
+  its own exit.
+  *Behind the eye.* An exit point whose clip w is not above 0 (a shading
+  normal that faces away from the view, or a thickness beyond the
+  surface's distance) mirrored the frame through its centre, or divided by
+  0. It reads the fragment's own pixel too, and the exit UV is bounded to
+  one frame past each edge, beyond which the clamped sampler returns the
+  same texels, so no infinity reaches the filter's weights.
+  *Fog.* Where the copy holds the frame, its light already carries the fog
+  in front of the surface, by each channel's share of what the surface
+  passes, while the surface's own fog was scattered over one share for
+  every channel, its coverage less the mean passed. In front of a red
+  glass that counted the fog 1 2/3 times in red and 2/3 of once in green
+  and blue: a white fog of 0.167 in front of it showed 0.522 in red where
+  the frame without the glass holds 0.410.
+  `frame_fog_premultiplied` takes the covered share by channel, and a
+  transmissive surface gives its coverage less what it passes of each
+  (`TransmittedLight.passed`), so the fog in front of it is the fog's:
+  0.410 in red and 0.167 in green and blue, to 1%. Where no copy holds the frame the blend passes one
+  share of every channel and the fog keeps that one share.
+  *Faces at a fragment's depth.* `scene_volume_path` compared a front
+  fragment's exit and a back fragment's entry with the fragment's depth
+  exactly. Where a volume's two sides meet (a wedge's edge at its
+  silhouette, a sheet) the two are equal but for rounding, which fell
+  either way by the pose, and the path ran to the opaque surface or from
+  the eye. A face within `SCENE_VOLUME_SAME_FACE` (a relative 1e-4, which
+  already told a back fragment's own face from another exit) of the
+  fragment's depth now lies at the fragment, and the path has no length.
+  Two volumes whose faces lie nearer each other than that are not told
+  apart there, where before rounding decided it pixel by pixel.
+  *Cost.* The three volume layers were each a copy of the opaque depth,
+  drawn over with the depth test: at 1920×1080 three copies of 8.3 MB
+  read and written a frame. They are cleared to the far value instead and
+  hold the nearest face whatever opaque surface lies in front; every
+  comparison `scene_volume_path` makes was already against the opaque
+  texel, so a face behind an opaque surface counts as the copied depth
+  did. The entry and exit passes cull the side they do not keep of a
+  single-sided material before raster (`PipelineKey::cull`), where every
+  face was rasterised and half discarded; a double-sided material's
+  batches hold poses of either winding and keep the discard. And a level
+  of detail that is one level of the copy (an IOR of 1, or full
+  roughness) is filtered once, four taps, where three.js filters it twice
+  and mixes two equal results. No frame time was measured: the layers'
+  copies were outside any timed pass, and each saving is below what the
+  pass timers resolve on the owner's Mac.
+  Kept as three.js has it: a metallic transmissive surface's F0
+  (`specularColorBlended`), which passes less than
+  `KHR_materials_transmission`'s layering at partial metalness and is
+  consistent with the rest of the port; the copy's eleven passes at
+  1920×1080; and the copy's filter, whose footprint still mixes a
+  foreground object's texels into a sample beside it within about six
+  texels at an IOR of 1.5.
+  Rationale: what a pane shows is what lies behind it.

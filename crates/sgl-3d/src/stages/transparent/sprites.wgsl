@@ -74,7 +74,7 @@ fn sprite_masked(i:SpriteFragment)->vec3<f32> {
 // it lies.
 fn sprite_blended(i:SpriteFragment)->vec4<f32> {
  let texel=sprite_texel(i);
- return vec4(frame_fog_premultiplied(texel.rgb*texel.a,texel.a,i.clip.xy,1./i.clip.w),texel.a);
+ return vec4(frame_fog_premultiplied(texel.rgb*texel.a,vec3(texel.a),i.clip.xy,1./i.clip.w),texel.a);
 }
 @fragment fn sprite_blended_fs(i:SpriteFragment)->@location(0) vec4<f32> {
  return sprite_blended(i);
@@ -83,7 +83,7 @@ fn sprite_blended(i:SpriteFragment)->vec4<f32> {
 // (as additive glow is, D-44), multiplied by alpha in the blend stage.
 fn sprite_additive(i:SpriteFragment)->vec4<f32> {
  let texel=sprite_texel(i);
- return vec4(frame_fog_premultiplied(texel.rgb,0.,i.clip.xy,1./i.clip.w),texel.a);
+ return vec4(frame_fog_premultiplied(texel.rgb,vec3(0.),i.clip.xy,1./i.clip.w),texel.a);
 }
 @fragment fn sprite_additive_fs(i:SpriteFragment)->@location(0) vec4<f32> {
  return sprite_additive(i);

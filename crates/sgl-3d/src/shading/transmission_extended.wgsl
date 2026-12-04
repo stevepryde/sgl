@@ -2,7 +2,9 @@
 // a transmissive surface from the transparent stage's mipmapped copy of the
 // composed frame (bind_blended_extended.wgsl), where the draw's group 3
 // holds it (BlendedTrace.transmission), filtered through lit group 0's
-// trilinear clamp-to-edge sampler (decal_sampler); and, as the provider of
+// trilinear clamp-to-edge sampler (decal_sampler), and the view depth of
+// the opaque surface it holds at a UV, from the opaque depth the group
+// binds beside it; and, as the provider of
 // the blended group 3's other Extended binding a geometry pass reads, the
 // exit layer at a texel, which the second exit layer's pass peels behind
 // (volume_second_exit_fs in geometry.wgsl). A program composes it or
@@ -13,7 +15,9 @@
 // (src/nodes/accessors/TextureBicubic.js 6-75; commit 2431a09f, MIT,
 // stages/post/smaa/LICENSE-three.txt), translated to WGSL, its helpers
 // prefixed. Changed: each level read is clamped to the copy's last, where
-// three.js reads the size of a level past it.
+// three.js reads the size of a level past it; and a level of detail that
+// is one level's reads that level once, where three.js filters it twice
+// and mixes the two equal results (D-116).
 
 // Whether the copy holds this frame's composed frame.
 fn transmission_frame_held()->bool {
@@ -70,16 +74,33 @@ fn bicubic(uv:vec2<f32>,texelSize:vec4<f32>,lod:f32)->vec4<f32> {
  return a+b;
 }
 // The copy at `uv`, filtered bicubically at level `lod` (three.js's
-// textureBicubicLevel): the two levels about it, each bicubic, mixed.
+// textureBicubicLevel): the two levels about it, each bicubic, mixed; one
+// level alone where `lod` is whole (0 at an IOR of 1, which blurs nothing
+// whatever the roughness) or at or past the copy's last (full roughness),
+// where the two are one and their mix is either.
 fn transmission_frame_sample(uv:vec2<f32>,lod:f32)->vec4<f32> {
  let last=f32(textureNumLevels(blended_transmission)-1u);
  let fine=min(floor(lod),last);
  let coarse=min(ceil(lod),last);
  let fLodSize=vec2<f32>(textureDimensions(blended_transmission,u32(fine)));
- let cLodSize=vec2<f32>(textureDimensions(blended_transmission,u32(coarse)));
  let fSample=bicubic(uv,vec4(1./fLodSize,fLodSize),fine);
+ if fine==coarse {
+  return fSample;
+ }
+ let cLodSize=vec2<f32>(textureDimensions(blended_transmission,u32(coarse)));
  let cSample=bicubic(uv,vec4(1./cLodSize,cLodSize),coarse);
  return mix(fSample,cSample,fract(lod));
+}
+// The linear view depth in metres of the opaque surface the copy holds at
+// `uv`, SCENE_DEPTH_FAR at the sky: the opaque depth (blended_scene_depth),
+// which is the copy's own, the composed frame before any blended draw, at
+// the texel `uv` lies in, under the view's projection (view_depth.wgsl),
+// its jitter removed as raster added it. Reads `view`.
+fn transmission_frame_depth(uv:vec2<f32>)->f32 {
+ let size=vec2<i32>(textureDimensions(blended_scene_depth));
+ let texel=clamp(vec2<i32>(floor(uv*vec2<f32>(size))),vec2(0),size-vec2(1));
+ let ndc=vec2(uv.x*2.-1.,1.-uv.y*2.)-2.*view.jitter;
+ return projected_view_depth(view.projection,textureLoad(blended_scene_depth,texel,0),view_oblique_depth(view.projection,ndc));
 }
 // The exit volume layer's device depth at `texel`, which the second exit
 // layer's pass (stages/transparent/volumes.rs) binds.

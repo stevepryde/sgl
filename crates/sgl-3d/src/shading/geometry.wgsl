@@ -212,15 +212,17 @@ struct ReceiverOutput {
 
 // The volume layers (stages/transparent/volumes.rs): the blended materials
 // whose shader reads its volume path, drawn through source_vs as
-// blended_fs draws them, with no face culled, over a copy of the opaque
-// depth each pass tests strictly nearer and writes, with no colour. Each
+// blended_fs draws them, over a depth cleared to the far value, which each
+// pass tests strictly nearer and writes, with no colour. Each
 // keeps one side, the one the surface function's `front` reports: the
 // entry layer the material's front, the exit layer its back, and the
 // second exit layer its back behind the exit layer's at the fragment's
 // pixel, which it reads (volume_exit_layer); the same triangles rasterised
 // through the same @invariant position make that comparison exact, so the
-// exit layer's own faces are peeled. Coverage plays no part: a volume's
-// boundary is its geometry.
+// exit layer's own faces are peeled. A single-sided material's other side
+// is culled before it is rasterised (view::pipelines::PipelineKey::cull);
+// a double-sided one's, whose batches hold both windings, is discarded
+// here. Coverage plays no part: a volume's boundary is its geometry.
 @fragment fn volume_entry_fs(i:Fragment,@builtin(front_facing) raster_front:bool) {
  if !object_front_face(i,raster_front) {
   discard;
@@ -286,7 +288,12 @@ fn blended_traced_reflection(i:Fragment)->TracedReflection {
 // fragment covers its pixel by its coverage; where none does (the Basic
 // binding tier, or the draw into the reflection input), the blend passes
 // the light behind it unrefracted: the fragment covers its pixel by its own
-// share, its coverage less the share its transmission passes.
+// share, its coverage less the share its transmission passes. Its fog
+// scatters light over the share of its pixel that takes none from behind:
+// that own share where the blend passes the rest, and where the copy gives
+// it, each channel's own, its coverage less what its transmission passes
+// of that channel, since the copy's light holds the fog in front of the
+// fragment by exactly that much (D-116).
 struct BlendedColor {
  // Premultiplied colour and the share of the pixel it covers.
  color:vec4<f32>,
@@ -307,7 +314,7 @@ fn blended_color(i:Fragment,raster_front:bool)->BlendedColor {
  // under the sheen and coat, and the share of its pixel it shades itself:
  // compiled in only while the scene holds a transmissive material
  // (transmission_enabled).
- var transmitted=TransmittedLight(vec3(0.),0.);
+ var transmitted=TransmittedLight(vec3(0.),vec3(0.),0.);
  var through=0.;
  var own_share=coverage;
  if transmission_enabled && (material.flags&MATERIAL_TRANSMISSIVE)!=0u {
@@ -317,7 +324,9 @@ fn blended_color(i:Fragment,raster_front:bool)->BlendedColor {
   }
   s.transmission=m.transmission;
   let model=objects[fragment_object(i)].model;
-  transmitted=getIBLVolumeRefraction(s.normal,s.view,s.roughness,s.base.rgb*(1.-s.metallic),surface_f0(s),surface_f90(s),s.position,model,m.ior,m.thickness,m.attenuation,m.dispersion);
+  // The fragment on the frame the copy holds, and its linear view depth.
+  let depth=-(view.view*vec4(s.position,1.)).z;
+  transmitted=getIBLVolumeRefraction(s.normal,s.view,s.roughness,s.base.rgb*(1.-s.metallic),surface_f0(s),surface_f90(s),s.position,model,m.ior,m.thickness,m.attenuation,m.dispersion,i.clip.xy/view.viewport,depth);
   through=s.transmission*surface_sheen_scaling(s)*(1.-pbr_coat_fresnel(s.coat_normal,s.view,s.coat));
   own_share=coverage*(1.-through*transmitted.share);
  }
@@ -345,8 +354,10 @@ fn blended_color(i:Fragment,raster_front:bool)->BlendedColor {
  }
  let premultiplied=select(shaded.color*coverage,shaded.color,keeps_specular);
  let held=transmission_frame_held();
+ // The share of its pixel whose fog it scatters, by channel.
+ let fogged=select(vec3(own_share),coverage*(vec3(1.)-through*transmitted.passed),held);
  // A fragment's position w is one over its view depth.
- let color=frame_fog_premultiplied(premultiplied,own_share,i.clip.xy,1./i.clip.w)+transmitted.light*through*coverage;
+ let color=frame_fog_premultiplied(premultiplied,fogged,i.clip.xy,1./i.clip.w)+transmitted.light*through*coverage;
  return BlendedColor(vec4(color,select(own_share,coverage,held)),own,coverage);
 }
 // The mean share of the light along its view a surface reflects, its coat

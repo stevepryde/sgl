@@ -172,8 +172,7 @@ pub(crate) struct PipelineKey {
 
 impl PipelineKey {
     /// Shader-driven masked casters take material-map diagnostics; other
-    /// casters and the volume layers take no layer or lit constants, and
-    /// the volume layers cull no face, whatever the batch's side and pose;
+    /// casters and the volume layers take no layer or lit constants;
     /// indexed casters read the positions they are given, deformed or not,
     /// and pulled ones pull a deforming instance's deformed positions. Only
     /// the blended passes take `transmission`.
@@ -241,11 +240,6 @@ impl PipelineKey {
                     0
                 },
                 occlusion_specular: variant.occlusion_specular && reads_occlusion_specular,
-                cull: if pass.volume() {
-                    Cull::None
-                } else {
-                    variant.cull
-                },
                 ..variant
             },
             layers: if shaded_mask {
@@ -264,6 +258,22 @@ impl PipelineKey {
                 }
             },
             transmission: transmission && matches!(pass, GeometryPass::Blended { .. }),
+        }
+    }
+
+    /// The faces its pipeline culls: its variant's, which are the back of a
+    /// single-sided material at the batch's pose (`Cull::of`), in every pass
+    /// but the exit volume layers', which keep that side and so cull the
+    /// other, the material's front, as the entry layer's pass culls its
+    /// back. A double-sided material's batches cull nothing in any pass:
+    /// they hold poses of either winding, so the volume layers' fragment
+    /// entries choose its side (`volume_entry_fs` and its siblings).
+    pub(super) fn cull(self) -> Cull {
+        match self.pass {
+            GeometryPass::VolumeExit | GeometryPass::VolumeSecondExit => {
+                self.variant.cull.mirrored()
+            }
+            _ => self.variant.cull,
         }
     }
 

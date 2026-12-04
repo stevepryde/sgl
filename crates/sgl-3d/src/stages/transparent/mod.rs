@@ -83,8 +83,8 @@ pub(crate) enum Beauty<'a> {
 /// blended draws, and the second exit layer's pass the exit layer).
 /// Writes: the opaque depth and the G-buffer's motion (masked sprites);
 /// the surface depth, the receiver layer and the G-buffer's motion
-/// (the receiver pass); its volume layers (copies of the opaque depth with
-/// the volumes' faces drawn over them); its transmission copy; its mist
+/// (the receiver pass); its volume layers (the volumes' nearest faces over
+/// the far value); its transmission copy; its mist
 /// positions and its blended sprites' order, ordered from the view; that beauty
 /// in place; the temporal masks while the frame has them; the completed scene in place
 /// (heat) through its own snapshot of it.

@@ -116,8 +116,18 @@ fn composed_under(
     content: Vec<(Asset, Mat4)>,
     input: &FrameInput,
 ) -> (BindingTier, Vec<[f32; 4]>) {
-    let settings = settings();
-    let mut renderer = TestRenderer::for_test(device, queue, SIZE, &settings);
+    composed_with(device, queue, content, input, &settings())
+}
+
+/// The same production frame under supplied lighting and `settings`.
+fn composed_with(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    content: Vec<(Asset, Mat4)>,
+    input: &FrameInput,
+    settings: &Settings,
+) -> (BindingTier, Vec<[f32; 4]>) {
+    let mut renderer = TestRenderer::for_test(device, queue, SIZE, settings);
     let mut scene = Scene::new(device, queue);
     for (asset, pose) in content {
         let model = scene.add_asset(device, queue, asset).unwrap().model;
@@ -137,7 +147,7 @@ fn composed_under(
         &mut encoder,
         &mut scene,
         input,
-        &settings,
+        settings,
         &output,
         None,
     );
@@ -708,6 +718,288 @@ fn an_infinite_composed_texel_leaves_every_level_of_the_copy_finite() {
                     assert_eq!(actual, expected, "level 0, texel {index} channel {channel}");
                 }
             }
+        }
+    }
+}
+
+/// The frame column, in texels, at which a world point `x` metres right of
+/// the view axis and `depth` metres ahead shows, through the camera's
+/// projection in f64.
+fn column(x: f64, depth: f64) -> f64 {
+    let projection = DMat4::from_cols_array(&projection().to_cols_array().map(f64::from));
+    let clip = projection * DVec4::new(x, 0., -depth, 1.);
+    (clip.x / clip.w * 0.5 + 0.5) * f64::from(SIZE[0])
+}
+
+/// How far, in texels, a sample of the frame behind a smooth transmissive
+/// surface of IOR 1.5 or more must lie from an edge in that frame to hold
+/// one side's value alone. Such a surface reads the copy between its levels
+/// 0 and 1 (its roughness floor of 0.045 times log2 of the frame's 128
+/// texels is level 0.3). Level 1's cubic B-spline spans two of its texels
+/// either side of the sample, four of the frame's; its 2x2 box adds one,
+/// and raster's coverage of the edge half of one.
+const FILTERED: f64 = 6.;
+
+// Plausible defect: the frame behind a transmissive surface read where its
+// refracted ray leaves the volume whatever the copy holds there, so an
+// opaque object in front of the surface, which no light through the surface
+// crossed, shows inside it beside its own silhouette (three.js r185 samples
+// without a depth comparison); or a rejection that ignores depth and unbends
+// what lies behind the surface too. The oracle is the scene's geometry and
+// Snell's law: a white backdrop 12 m ahead seen through a glass of IOR 1.5
+// and 6 m thick 1 m ahead that fills the frame, with a black unlit pillar
+// whose edges show 20 and 44 texels right of the middle. In front of the
+// glass (0.5 m ahead) the pillar hides its own columns and nothing else: a
+// texel beside them whose refracted ray leaves the glass over the pillar
+// (the ray bends by 16 to 18 texels there) holds the backdrop's white, as
+// does one whose ray leaves clear of it, with each channel refracted apart
+// (dispersion) as with one ray. Behind the glass (3 m ahead, six times as
+// far from the axis, so over the same columns of the frame behind) the
+// first kind show it, black, where Snell's law puts it. Texels whose own
+// position or exit lies within the copy's filter of the pillar's edges are
+// not judged: the filter still mixes the two sides there.
+#[test]
+fn an_opaque_surface_in_front_of_a_transmissive_one_is_not_seen_through_it() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let (glass_depth, thickness) = (1., 6.);
+    // The pillar's edges in the frame, as shares of its half width, and so
+    // in metres from the view axis a metre ahead.
+    let edges = [20., 44.].map(|texels: f32| texels / 64. * 0.5f32.tan());
+    let content = |pillar: f32, dispersion: f32| {
+        vec![
+            (
+                rectangle([-40., -40.], [40., 40.], unlit(1.)),
+                Mat4::from_translation(-12. * Vec3::Z),
+            ),
+            (
+                rectangle([-2.5, -2.5], [2.5, 2.5], glass(1.5, thickness, dispersion)),
+                Mat4::from_translation(-glass_depth * Vec3::Z),
+            ),
+            (
+                rectangle(
+                    [edges[0] * pillar, -40.],
+                    [edges[1] * pillar, 40.],
+                    unlit(0.),
+                ),
+                Mat4::from_translation(-pillar * Vec3::Z),
+            ),
+        ]
+    };
+    let footprint = edges.map(|edge| column(f64::from(edge), 1.));
+    let within = |at: f64, margin: f64| at > footprint[0] + margin && at < footprint[1] - margin;
+    let beside = |at: f64, margin: f64| at < footprint[0] - margin || at > footprint[1] + margin;
+    let width = SIZE[0] as usize;
+    for (dispersion, iors) in [(0., [1.5; 3]), (10., [1.375, 1.5, 1.625])] {
+        let (tier, front) = composed(&device, &queue, content(0.5, dispersion));
+        if tier == BindingTier::Basic {
+            eprintln!("skipping: the Basic tier refracts nothing");
+            return;
+        }
+        let (_, behind) = composed(&device, &queue, content(3., dispersion));
+        let mut over = 0;
+        for at in 0..front.len() {
+            let (x, y) = (at % width, at / width);
+            let centre = [x as f64 + 0.5, y as f64 + 0.5];
+            for channel in 0..3 {
+                let exit = refracted(
+                    centre,
+                    -f64::from(glass_depth),
+                    iors[channel],
+                    f64::from(thickness),
+                )[0];
+                // In front of the glass the pillar hides its own columns;
+                // beside them a texel holds the backdrop, read at its own
+                // position where its ray leaves over the pillar and at the
+                // exit where that is clear of it.
+                let front_of = if within(centre[0], 1.) {
+                    Some(0.)
+                } else if beside(centre[0], FILTERED)
+                    && (within(exit, 1.) || beside(exit, FILTERED))
+                {
+                    Some(1.)
+                } else {
+                    None
+                };
+                // Behind the glass it shows wherever a ray leaves over it.
+                let behind_it = if within(exit, FILTERED) {
+                    Some(0.)
+                } else if beside(exit, FILTERED) {
+                    Some(1.)
+                } else {
+                    None
+                };
+                over += usize::from(front_of == Some(1.) && behind_it == Some(0.));
+                for (seen, expected, place) in [
+                    (front[at][channel], front_of, "in front of"),
+                    (behind[at][channel], behind_it, "behind"),
+                ] {
+                    let Some(expected) = expected else {
+                        continue;
+                    };
+                    assert!(
+                        (seen - expected).abs() <= 5e-3,
+                        "dispersion {dispersion}, texel ({x}, {y}) channel {channel}, whose ray leaves the glass at column {exit}: {seen} with the pillar {place} the glass, expected {expected}"
+                    );
+                }
+            }
+        }
+        assert!(
+            over > 600,
+            "dispersion {dispersion}: the fixture puts {over} refracted exits over the pillar"
+        );
+    }
+}
+
+// Plausible defects: an exit point at or behind the eye's plane projected
+// as if in front of it, whose division by a negative w mirrors the frame
+// through its centre and by a w of 0 is infinite, a NaN once filtered. A
+// shading normal that faces away from the view refracts the ray back toward
+// the eye, and a thickness beyond the surface's distance carries it past.
+// The oracle is the fallback's definition and RD-4: a glass 3 m ahead whose
+// vertex normals face away from the camera, 5 m thick, puts every exit
+// point about 2 m behind the eye, so each texel reads the frame behind it
+// unrefracted, and the backdrop's edge shows where it does without the
+// glass (mirrored, its white half would lie on the other side); and at
+// thicknesses about 3 m, where the exit points cross the eye's plane over
+// the frame, every texel is finite and within the backdrop's range.
+#[test]
+fn an_exit_point_behind_the_eye_reads_the_frame_unrefracted() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let content = |thickness: f32| {
+        let mut pane = rectangle([-2.5, -2.5], [2.5, 2.5], glass(1.5, thickness, 0.));
+        for vertex in &mut pane.meshes[0].vertices {
+            vertex.normal = [0., 0., -1.];
+        }
+        let mut content = backdrop(-9., 3., true);
+        content.push((pane, Mat4::from_translation(-3. * Vec3::Z)));
+        content
+    };
+    let (_, without) = composed(&device, &queue, backdrop(-9., 3., true));
+    let (tier, through) = composed(&device, &queue, content(5.));
+    if tier == BindingTier::Basic {
+        eprintln!("skipping: the Basic tier refracts nothing");
+        return;
+    }
+    let edge = column(3., 9.);
+    let width = SIZE[0] as usize;
+    let mut compared = 0;
+    for (at, (a, b)) in without.iter().zip(&through).enumerate() {
+        if ((at % width) as f64 + 0.5 - edge).abs() < FILTERED {
+            continue;
+        }
+        for channel in 0..3 {
+            assert!(
+                (a[channel] - b[channel]).abs() <= 5e-3,
+                "texel ({}, {}) channel {channel}: {} through the glass, {} without it",
+                at % width,
+                at / width,
+                b[channel],
+                a[channel]
+            );
+        }
+        compared += 1;
+    }
+    // All but the columns within the filter of the edge.
+    assert!(compared >= (width - 13) * SIZE[1] as usize);
+    for thickness in [2.9, 3., 3.05, 3.2] {
+        let (_, crossing) = composed(&device, &queue, content(thickness));
+        for (at, texel) in crossing.iter().enumerate() {
+            assert!(
+                texel[..3]
+                    .iter()
+                    .all(|value| value.is_finite() && (-1e-3..=1.005).contains(value)),
+                "thickness {thickness}, texel ({}, {}): {texel:?}",
+                at % width,
+                at / width
+            );
+        }
+    }
+}
+
+// Plausible defect: a transmissive surface's fog scattering light over one
+// share of its pixel on every channel, its coverage less the mean of what
+// it passes, while the copy's light, which already holds the fog in front
+// of the surface, joins by each channel's own share: a red glass then
+// counts that fog 1 2/3 times in red and 2/3 of once in green and blue, and
+// dense fog in front of it turns red. The oracle is the fog itself, seen
+// two other ways in the same frame: a channel the glass passes whole (base
+// 1, no reflection, IOR 1, no thickness) is the frame without the glass,
+// fog and all, and a channel it passes nothing of (base 0) is an opaque
+// black surface in its place, which shows the fog in front of it alone. A
+// white backdrop 8 m ahead and the glass 3 m ahead stand in a uniform white
+// medium lit by a white hemisphere; red, cyan, clear and black glasses
+// cover every channel both ways.
+#[test]
+fn fog_in_front_of_a_tinted_transmissive_surface_keeps_its_colour() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut input = FrameInput::new(Camera {
+        view: Mat4::IDENTITY,
+        projection: projection(),
+        eye: Vec3::ZERO,
+    });
+    input.hemisphere_light = crate::HemisphereLight {
+        sky_color: [1.; 3],
+        ground_color: [1.; 3],
+        intensity: 1.,
+    };
+    input.atmosphere = true;
+    input.fog = crate::Fog {
+        density: 0.25,
+        ambient: 1.,
+        anisotropy: 0.,
+        ..crate::Fog::default()
+    };
+    let settings = Settings {
+        atmosphere: true,
+        ..settings()
+    };
+    let centre = (SIZE[1] / 2 * SIZE[0] + SIZE[0] / 2) as usize;
+    let observe = |pane: Option<Material>| {
+        let mut content = vec![(
+            rectangle([-40., -40.], [40., 40.], unlit(1.)),
+            Mat4::from_translation(-8. * Vec3::Z),
+        )];
+        content.extend(pane.map(|pane| {
+            (
+                rectangle([-2.5, -2.5], [2.5, 2.5], pane),
+                Mat4::from_translation(-3. * Vec3::Z),
+            )
+        }));
+        let (tier, texels) = composed_with(&device, &queue, content, &input, &settings);
+        (tier, texels[centre])
+    };
+    let (tier, without) = observe(None);
+    if tier == BindingTier::Basic {
+        eprintln!("skipping: the Basic tier blends one share of every channel through");
+        return;
+    }
+    let (_, black) = observe(Some(unlit(0.)));
+    // The fixture discriminates: the fog in front of the glass is a large
+    // share of what shows, and the frame behind it is brighter still.
+    assert!(
+        black[..3].iter().all(|&fog| fog > 0.1)
+            && (0..3).all(|channel| without[channel] > black[channel] + 0.1),
+        "fog in front of the glass {black:?}, the frame without it {without:?}"
+    );
+    for base in [[1., 0., 0.], [0., 1., 1.], [1., 1., 1.], [0., 0., 0.]] {
+        let mut pane = glass(1., 0., 0.);
+        pane.base = [base[0], base[1], base[2], 1.];
+        let (_, seen) = observe(Some(pane));
+        for channel in 0..3 {
+            let expected = if base[channel] == 1. { without } else { black }[channel];
+            assert!(
+                (seen[channel] - expected).abs() <= 0.01 * expected,
+                "glass {base:?}, channel {channel}: {} shows; the frame without it holds {}, a black surface in its place {}",
+                seen[channel],
+                without[channel],
+                black[channel]
+            );
         }
     }
 }

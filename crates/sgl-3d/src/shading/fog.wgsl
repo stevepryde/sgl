@@ -193,7 +193,7 @@ const FOG_NEVER:f32=1e30;
 // `color` seen through `fog`: the light the fog scatters toward the camera
 // (rgb) and its transmittance (a).
 fn fog_composite(color:vec3<f32>,fog:vec4<f32>)->vec3<f32> {
- return fog_composite_premultiplied(color,1.,fog);
+ return fog_composite_premultiplied(color,vec3(1.),fog);
 }
 // fog_composite of `color` premultiplied by a coverage of `alpha`, as a
 // blended surface draws it over what lies behind (premultiplied blending):
@@ -203,8 +203,10 @@ fn fog_composite(color:vec3<f32>,fog:vec4<f32>)->vec3<f32> {
 // src/LICENSE-filament.txt). Filament's fade mode adds its in-scatter whole
 // (83-84); a coverage-blended surface takes it over its covered share too,
 // which is Porter and Duff's over of the fogged surface, as SGL3D's straight
-// alpha blending composed it before.
-fn fog_composite_premultiplied(color:vec3<f32>,alpha:f32,fog:vec4<f32>)->vec3<f32> {
+// alpha blending composed it before. The share is each channel's own: a
+// transmissive surface adds light from a frame that already holds its fog,
+// by a share that differs between channels (blended_color, geometry.wgsl).
+fn fog_composite_premultiplied(color:vec3<f32>,alpha:vec3<f32>,fog:vec4<f32>)->vec3<f32> {
  return color*fog.a+fog.rgb*alpha;
 }
 // A fog volume (content::transient::FogVolume; Rust mirror

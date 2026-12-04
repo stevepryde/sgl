@@ -68,12 +68,12 @@ pub(crate) enum GeometryPass {
     },
     /// The volume layers (`stages::transparent::volumes`): the depth of the
     /// nearest faces of the blended materials whose shader reads its volume
-    /// path, over a copy of the opaque depth, tested strictly nearer and
-    /// written, with no colour and no face culled: their front faces
-    /// (`VolumeEntry`), their back faces (`VolumeExit`), and their back
-    /// faces behind the exit layer's (`VolumeSecondExit`, which reads that
-    /// layer through the blended group 3). Draws only those batches of the
-    /// blended list.
+    /// path, over the far value, tested strictly nearer and written, with
+    /// no colour: their front faces (`VolumeEntry`), their back faces
+    /// (`VolumeExit`), and their back faces behind the exit layer's
+    /// (`VolumeSecondExit`, which reads that layer through the blended
+    /// group 3), the other side of a single-sided material culled
+    /// (`PipelineKey::cull`). Draws only those batches of the blended list.
     VolumeEntry,
     VolumeExit,
     VolumeSecondExit,
@@ -164,9 +164,11 @@ impl GeometryPass {
 
 /// The depth write and test of each pass. A material/depth prepass and its
 /// Equal passes must select the same last draw when distinct materials have
-/// indistinguishable device depth. The receiver pass and the volume layers
-/// test strictly nearer, so a receiver or a face coplanar with opaque
-/// geometry leaves that the surface, and the blended draw nearer or equal.
+/// indistinguishable device depth. The receiver pass tests strictly nearer,
+/// so a receiver coplanar with opaque geometry leaves that the surface, and
+/// the blended draw nearer or equal. The volume layers test strictly nearer
+/// than what they hold, the far value or a face, so the first of two
+/// coplanar faces is a layer's.
 pub(crate) fn depth(pass: GeometryPass) -> (bool, wgpu::CompareFunction) {
     use wgpu::CompareFunction::*;
     match pass {

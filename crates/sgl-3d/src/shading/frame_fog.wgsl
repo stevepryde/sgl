@@ -4,11 +4,11 @@
 // lies (fog_volume_sample), while FRAME_FOG is set. Reads `view`,
 // `frame`, `fog_volume` and `fog_sampler`.
 fn frame_fog(color:vec3<f32>,pixel:vec2<f32>,view_depth:f32)->vec3<f32> {
- return frame_fog_premultiplied(color,1.,pixel,view_depth);
+ return frame_fog_premultiplied(color,vec3(1.),pixel,view_depth);
 }
-// frame_fog of `color` premultiplied by a coverage of `alpha`
-// (fog_composite_premultiplied): a blended surface's colour.
-fn frame_fog_premultiplied(color:vec3<f32>,alpha:f32,pixel:vec2<f32>,view_depth:f32)->vec3<f32> {
+// frame_fog of `color` premultiplied by a coverage of `alpha`, each
+// channel's own (fog_composite_premultiplied): a blended surface's colour.
+fn frame_fog_premultiplied(color:vec3<f32>,alpha:vec3<f32>,pixel:vec2<f32>,view_depth:f32)->vec3<f32> {
  if (frame.flags&FRAME_FOG)==0u {
   return color;
  }

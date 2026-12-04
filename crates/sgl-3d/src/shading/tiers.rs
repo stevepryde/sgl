@@ -3,7 +3,7 @@
 //! providers, of which a program composes the one of the device's tier
 //! (`lit_provider`, `material_provider`, `transmission_provider`).
 use super::{
-    BIND_BLENDED, BIND_LIT, BIND_MATERIAL, DYNAMIC_GI_SAMPLE, Module, VOLUME_SHARE,
+    BIND_BLENDED, BIND_LIT, BIND_MATERIAL, DYNAMIC_GI_SAMPLE, Module, VIEW_DEPTH, VOLUME_SHARE,
     bind::BindingTier,
 };
 
@@ -104,19 +104,20 @@ pub(crate) static BIND_BLENDED_EXTENDED: Module = Module {
     deps: &[&BIND_BLENDED],
 };
 /// The transmission provider of the Extended binding tier: the frame behind
-/// a transmissive surface from the copy, bicubically filtered, and the exit
-/// volume layer the second exit layer's pass reads.
+/// a transmissive surface from the copy, bicubically filtered, the view
+/// depth of the opaque surface the copy holds at a UV, and the exit volume
+/// layer the second exit layer's pass reads.
 pub(crate) static TRANSMISSION_EXTENDED: Module = Module {
     name: "transmission_extended",
     source: sgl_post_fx::embed_wgsl!("transmission_extended.wgsl"),
-    deps: &[&BIND_BLENDED_EXTENDED, &BIND_LIT],
+    deps: &[&BIND_BLENDED_EXTENDED, &BIND_LIT, &VIEW_DEPTH],
 };
 /// The transmission provider of the Basic binding tier: no copy, so the
 /// blend passes the light behind a transmissive surface.
 pub(crate) static TRANSMISSION_BASIC: Module = Module {
     name: "transmission_basic",
     source: sgl_post_fx::embed_wgsl!("transmission_basic.wgsl"),
-    deps: &[],
+    deps: &[&VIEW_DEPTH],
 };
 /// The transmission provider a program that composes `TRANSMISSION`
 /// composes on a device of `tier`.
