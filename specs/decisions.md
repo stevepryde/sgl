@@ -4009,3 +4009,31 @@ Use the [current specs](README.md) for implementation and the
   Not taken: the build's per-slice sums as fixed-point workgroup atomics.
   WebGPU's atomics are 32-bit integers while the sums are weighted V in
   floating point, and the build is already one SIMD group's tree (D-63).
+- **D-132** Decision, 2026-12-05 (#953): a frame draws a shadow map only
+  while something in it reads it, where Wicked Engine (4323a33
+  `wiRenderPath3D.cpp` 1277–1286, `wiRenderer.cpp` `DrawShadowmaps`)
+  draws every shadow map each frame whatever its ray-traced shadows
+  replace, since its transparents and volumetrics still read them. While
+  ray-traced shadows run, the camera's opaque surfaces take each light the
+  mask holds from it, so the maps' readers are the fog, world-space ray
+  hits, blended surfaces, the other side of a surface that passes diffuse
+  light through, the lights the slots cannot hold and, for the local-light
+  atlas, a live probe's refresh, which samples the frame's atlas; a probe
+  capture draws its own maps, and a dynamic GI probe hit takes a ray. The
+  frame knows each of them before the shadow stage runs
+  (`renderer::effective::shadow_maps`): the fog and world-space
+  reflections from the effective configuration, blended surfaces from the
+  camera's blended list, which prepare builds on the CPU, diffuse
+  transmission from the materials the scene holds (the constant that
+  compiles the transmitted lobe into the lit programs), live probes and the
+  slots from the scene and the atlas's ranking. Where none reads a map, the
+  frame skips it: the cascades' passes, and the atlas's faces, whose plan
+  still places and ranks the lights the slots follow but draws no face and
+  places no shadow in the records, so the atlases are not even created for
+  a scene that is never read. The atlas's cache commits no face for such a
+  frame, which keeps what the atlas held; the next frame that reads it
+  redraws what changed meanwhile (S-36). A planning pass draws both, so the
+  maps' programs are planned for the frames that read them. The cascades'
+  GPU-built lists are still culled in the cull stage's early phase.
+  Rationale: the maps' passes are the shadow stage's whole cost, and on an
+  opaque frame under ray-traced shadows nothing sees them.

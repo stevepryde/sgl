@@ -4059,8 +4059,12 @@ hardware.
   stage takes its two-pass form while they run (a G-buffer pass, then a
   lighting pass), so the setting costs the second geometry pass besides
   the rays. The volumetric fog, blended surfaces, probe captures,
-  reflections' ray hits and the lights beyond those sixteen keep the maps,
-  which are still drawn. `Renderer::ray_traced_shadows_in_effect(&settings, &primary, &scene)`
+  reflections' ray hits and the lights beyond those sixteen keep the maps.
+  A frame draws a map only while one of them, or a surface that passes
+  diffuse light through, reads it, and the local atlas while the scene has
+  a live probe, whose refresh samples it: an opaque frame whose lights the
+  rays hold draws no cascades and no local shadow faces
+  ([D-132](../../specs/decisions.md)). `Renderer::ray_traced_shadows_in_effect(&settings, &primary, &scene)`
   says whether the setting is in effect for a view whose frame's primary
   view has `primary` (whose hardware ray tracing the frame takes); they then run on the frames where
   a light holds a slot. Without hardware ray tracing in effect the maps

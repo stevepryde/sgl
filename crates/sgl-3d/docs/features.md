@@ -563,7 +563,10 @@ Environment and probe specular always apply. On top of them:
   shadow's distance; a material with `casts_directional_shadow` off casts
   none from the directional light, as under the maps; the fog, blended
   surfaces and reflections keep the maps, and without hardware ray tracing
-  the maps shadow everything. Meshes with levels of detail draw at full
+  the maps shadow everything. A frame in which nothing else reads a map
+  draws none: no cascades, and no local shadow faces while the rays hold
+  every shadowed local light and the scene has no live probe. Meshes with
+  levels of detail draw at full
   detail while they are in effect.
   `Renderer::ray_traced_shadows_in_effect` reports it.
   [Hardware ray tracing](../README.md#hardware-ray-tracing).

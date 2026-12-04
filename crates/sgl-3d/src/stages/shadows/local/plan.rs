@@ -94,6 +94,8 @@ pub(super) struct Plan {
     /// The last frame's shadowed lights, in the order it ranked and placed
     /// them: largest screen coverage first.
     ranking: Vec<LightId>,
+    /// The places `place_lights` gave them, for `prepare`.
+    placements: Vec<(LightId, LightView, Placement)>,
 }
 
 impl Plan {
@@ -111,6 +113,7 @@ impl Plan {
             near_edits: Vec::new(),
             stats: LocalShadowStats::default(),
             ranking: Vec::new(),
+            placements: Vec::new(),
         }
     }
 
@@ -130,25 +133,59 @@ impl Plan {
         &self.records
     }
 
-    /// Plans `frame` of `scene` seen by a camera with `view` and
-    /// `projection`, its lights' shadows on when `enabled`.
-    pub fn prepare(
-        &mut self,
-        drawn: &mut DrawInstances,
-        scene: &Scene,
-        (view, projection): (Mat4, Mat4),
-        frame: ShadowFrame,
-        enabled: bool,
-    ) {
+    /// Places the shadows of `scene`'s casting lights that reach the view
+    /// of a camera with `view` and `projection`, when `enabled`, in ranking
+    /// order, for the frame `prepare` then plans: each light's place, and
+    /// the ranking (`ranking`), which the ray-traced shadow stage's slots
+    /// follow.
+    pub fn place_lights(&mut self, scene: &Scene, (view, projection): (Mat4, Mat4), enabled: bool) {
         self.begin(scene);
         self.stats = LocalShadowStats::default();
         self.ranking.clear();
+        self.placements.clear();
         let volume = ViewVolume::new(projection * view);
         let candidates = candidates(scene, enabled, |light, shadow| {
             volume
                 .reaches(light)
                 .then(|| shadow.coverage(view, projection))
         });
+        for (id, shadow, coverage) in candidates {
+            let Some(placement) = self
+                .allocation
+                .update(id, coverage, shadow.slots(), self.frame)
+            else {
+                self.stats.unshadowed += 1;
+                continue;
+            };
+            self.stats.shadowed += 1;
+            self.ranking.push(id);
+            self.placements.push((id, shadow, placement));
+        }
+    }
+
+    /// Plans `frame` of `scene` for the lights `place_lights` placed: where
+    /// `draw`, the faces whose content changed and each light's shadow
+    /// record; else, where nothing in the frame reads the atlas, no face and
+    /// no record, every light without a shadow, and each light's view as
+    /// the frame saw it, as a light is seen in a frame that draws it, so a
+    /// light that moves while the atlas goes unread still draws everything
+    /// at once when it is read again (S-31). The faces it would have drawn
+    /// keep what the atlas held (S-36).
+    pub fn prepare(
+        &mut self,
+        drawn: &mut DrawInstances,
+        scene: &Scene,
+        frame: ShadowFrame,
+        draw: bool,
+    ) {
+        let placements = std::mem::take(&mut self.placements);
+        if !draw {
+            for &(id, shadow, _) in &placements {
+                self.cache.shadowed(id, shadow);
+            }
+            self.placements = placements;
+            return;
+        }
         let shaded = shaded_statics(scene, frame.time);
         let shades = scene.materials.shader_casts();
         // The moving casters and their world bounds.
@@ -182,16 +219,7 @@ impl Plan {
                 (caster, bounds, posed_bounds(bounds, instance.state.pose))
             })
             .collect();
-        for (id, shadow, coverage) in candidates {
-            let Some(placement) = self
-                .allocation
-                .update(id, coverage, shadow.slots(), self.frame)
-            else {
-                self.stats.unshadowed += 1;
-                continue;
-            };
-            self.stats.shadowed += 1;
-            self.ranking.push(id);
+        for &(id, shadow, placement) in &placements {
             let layered = self.place(
                 drawn,
                 scene,
@@ -201,6 +229,7 @@ impl Plan {
             );
             self.records[id.index()] = record(shadow, placement, layered);
         }
+        self.placements = placements;
     }
 
     /// Plans a probe capture at `center` of `scene` for `frame`: the static

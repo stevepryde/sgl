@@ -14,7 +14,7 @@ use crate::stages::reflections::velvet;
 use crate::view::effective::CompositeDraws;
 use crate::view::effective::{
     AmbientOcclusion, Effective, HardwareRayTracing, ScreenIndirect, ScreenSpace, ShadowFilter,
-    Sizing, Trace,
+    ShadowMapDraws, Sizing, Trace,
 };
 use crate::view::pipelines::LayerConstants;
 
@@ -39,6 +39,60 @@ pub(super) fn shadow_stages(
         ray_traced_shadows,
         contact_shadows,
         fused: effective.fused && !ray_traced_shadows && contact_shadows.is_none(),
+        ..effective
+    }
+}
+
+/// What reads a view's shadow maps in its frame besides the camera's opaque
+/// surfaces, the fog and world-space ray hits, which `Effective` holds
+/// (`shadow_maps`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct MapReaders {
+    /// The camera's blended list holds a surface: blended surfaces take
+    /// every light's shadow from the maps.
+    pub blended: bool,
+    /// A material passes diffuse light through
+    /// (`Materials::holds_diffuse_transmission`): a camera surface's other
+    /// side takes its shadow from the maps.
+    pub transmission: bool,
+    /// The scene holds a live probe, whose refresh samples the frame's
+    /// local-light atlas as the frame left it (`Local::refresh_records`).
+    pub live_probes: bool,
+    /// A planning pass, which plans the maps' programs for the frames that
+    /// read them.
+    pub planning: bool,
+}
+
+/// `effective`, as `shadow_stages` narrowed it, for a frame whose
+/// ray-traced shadow stage gives its mask to the lighting pass where
+/// `traced` (its rays trace in hardware), whose slots hold `lights`, and
+/// whose other readers are `readers`: the frame draws a map unless the mask
+/// holds every light the camera's opaque surfaces take from it and nothing
+/// else reads it this frame: no fog, no world-space ray hits, no blended
+/// surface, no surface that passes diffuse light through, and, for the
+/// local-light atlas, no live probe. The cascades are the directional slot's
+/// light's; the atlas's faces are the local lights it places, which the
+/// slots hold while they number no more than the local slots. A light the
+/// atlas places at or below the shadow-opacity cutoff has no slot, and no
+/// receiver reads its map.
+pub(super) fn shadow_maps(
+    effective: Effective,
+    traced: bool,
+    lights: &crate::stages::shadows::traced::slots::SlotLights,
+    readers: MapReaders,
+) -> Effective {
+    let masked = traced && effective.ray_traced_shadows;
+    let read = effective.fog.is_some()
+        || effective.world_space != WorldSpaceReflections::Off
+        || readers.blended
+        || readers.transmission
+        || readers.planning;
+    let local_slots = crate::shading::shadow_mask::RT_SHADOW_LIGHTS - 1;
+    Effective {
+        shadow_maps: ShadowMapDraws {
+            directional: !masked || lights.directional.is_none() || read,
+            local: !masked || lights.local.len() > local_slots || read || readers.live_probes,
+        },
         ..effective
     }
 }
@@ -445,6 +499,7 @@ pub(super) fn resolve(
         ray_traced_shadows,
         ray_traced_shadow_quality: settings.ray_traced_shadow_quality.resolve(low),
         contact_shadows,
+        shadow_maps: ShadowMapDraws::ALL,
         receivers: content.receivers
             && (screen_space.is_some()
                 || taa

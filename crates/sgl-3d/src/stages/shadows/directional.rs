@@ -63,8 +63,12 @@ impl Directional {
         self.array.texture().width()
     }
 
-    /// Each of the frame's cascades from its view and draw list.
+    /// Each of the frame's cascades from its view and draw list, while
+    /// something in the frame reads them (`ShadowMapDraws::directional`).
     pub fn encode(&self, ctx: &mut FrameContext<'_>) {
+        if !ctx.effective.shadow_maps.directional {
+            return;
+        }
         let count = ctx.views.cascade_count;
         for (index, slot) in ctx.views.cascades[..count].iter().enumerate() {
             let started = crate::counters::Moment::now();

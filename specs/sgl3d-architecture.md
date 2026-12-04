@@ -514,7 +514,9 @@ Stages run in one order, written in one place in `renderer`:
    pass: its hits take their visibility from rays, so it needs nothing of
    the shadows, no depth and no camera pass, and everything that shades
    reads it.
-4. **Shadows**: the local-light atlas and the directional cascades.
+4. **Shadows**: the local-light atlas and the directional cascades, each
+   while something in the frame reads it
+   ([Ray-traced shadows](#designs-that-span-stages)).
 5. **Volumetric fog**: the camera's froxel volume, lit by the frame's lights
    through the shadows, and its integration with the sky's aerial volume
    into the frame's one fog volume, before any draw that fogs. It needs no depth, as Godot updates its volumetric fog
@@ -1264,7 +1266,19 @@ last, after everything it may use, and refuses a directive in it.
   take a light's slot visibility in place of its map through the one
   shadow-opacity blend ([Lights and shadows](#shared-contracts)), and the
   maps stay for everything else: the fog, blended surfaces, probe captures,
-  ray hits, the lights the mask does not hold, and the fallback. Slot 0 is
+  ray hits, the lights the mask does not hold, and the fallback. A frame
+  draws each map only while something in it reads it
+  (`renderer::effective::shadow_maps`, D-132): the cascades unless the mask
+  holds the directional light and the frame has no fog, no world-space ray
+  hits, no blended surface in the camera's list and no material that passes
+  diffuse light through; the local atlas's faces on the same terms, where
+  the slots hold every light the atlas places (fifteen at most) and the
+  scene holds no live probe, whose refresh samples the frame's atlas. A
+  frame that leaves the atlas unread still places and ranks its lights,
+  which the slots follow, but draws no face and places no shadow in its
+  records, and the atlas's cache keeps what the atlas holds (the history
+  register's S-36). A planning pass draws both, so their programs are ready
+  for a frame that reads them; a probe capture draws its own. Slot 0 is
   the directional light with the frame's cascades; slots 1 to 15 go to the
   casting local lights that reach the camera's view in the local atlas's
   own ranking, a value the renderer passes from the atlas's plan, so a

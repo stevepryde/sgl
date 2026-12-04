@@ -143,6 +143,25 @@ impl CompositeDraws {
     }
 }
 
+/// The shadow maps a view's frame draws: each map something in the frame
+/// reads (`renderer::effective::shadow_maps`, the architecture's
+/// Ray-traced shadows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShadowMapDraws {
+    /// The directional light's cascades.
+    pub directional: bool,
+    /// The local-light atlas's faces.
+    pub local: bool,
+}
+
+impl ShadowMapDraws {
+    /// Every map, as a frame draws them until it knows what reads them.
+    pub const ALL: Self = Self {
+        directional: true,
+        local: true,
+    };
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Effective {
     /// The antialiasing in effect: the settings' choice for the preset, TAA
@@ -199,6 +218,10 @@ pub(crate) struct Effective {
     /// (`renderer::effective::shadow_stages`), and the opaque stage then
     /// takes its two-pass form.
     pub contact_shadows: Option<ContactShadows>,
+    /// The shadow maps the frame draws: every one until the frame knows
+    /// what reads them, then those something reads
+    /// (`renderer::effective::shadow_maps`).
+    pub shadow_maps: ShadowMapDraws,
     /// The receiver pass runs: the scene holds a blended receiver of
     /// screen-space reflections, and a screen-space method, TAA, FSR, the
     /// HDR effect, depth of field or motion blur reads the surface it draws.

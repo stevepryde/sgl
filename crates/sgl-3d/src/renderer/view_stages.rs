@@ -202,18 +202,42 @@ pub(super) fn begin_view(
     );
     let targets: &SharedTargets = targets;
     shadows.resize(device, effective.shadow_quality);
+    shadows.local.place(
+        scene,
+        (input.camera.view, input.camera.projection),
+        effective.local_lights,
+    );
+    // The ray-traced shadows run where the frame's rays trace in hardware
+    // and its slots hold a light: the directional light with cascades and
+    // the local lights the atlas placed. The frame then draws the shadow
+    // maps something reads.
+    let slot_lights = SlotLights::of(input, &values.frame, scene, shadows.local.ranking());
+    let narrowed =
+        super::effective::shadow_stages(effective, prepare.hardware_rays(), &slot_lights);
+    let traced =
+        HardwareRays::of(&narrowed, scene, prepare.hardware_rays(), ray_form.as_ref()).is_some();
+    let narrowed = super::effective::shadow_maps(
+        narrowed,
+        traced,
+        &slot_lights,
+        super::effective::MapReaders {
+            blended: !views.blended.is_empty(),
+            transmission: scene.materials.holds_diffuse_transmission(),
+            live_probes: scene.has_live_probes(),
+            planning: compiler.planning(),
+        },
+    );
     shadows.local.prepare(
         device,
         queue,
         bindings,
         (scene, &mut views.instances),
-        (input.camera.view, input.camera.projection),
         crate::stages::shadows::local::ShadowFrame {
             mask: values.frame.visibility_mask,
             time: input.elapsed_seconds,
             layers: effective.layers,
         },
-        effective.local_lights,
+        narrowed.shadow_maps.local,
     );
     // The outline's mask, of the selected instances alone.
     outline.prepare(
@@ -233,12 +257,7 @@ pub(super) fn begin_view(
     if let Some(dynamic_gi) = dynamic_gi.as_mut().filter(|_| primary) {
         dynamic_gi.prepare(device, scene, &effective);
     }
-    // The ray-traced shadows run where the frame's rays trace in hardware
-    // and its slots hold a light: the directional light with cascades and
-    // the local lights the atlas placed.
-    let slot_lights = SlotLights::of(input, &values.frame, scene, shadows.local.ranking());
-    let effective =
-        super::effective::shadow_stages(effective, prepare.hardware_rays(), &slot_lights);
+    let effective = narrowed;
     // The sky stage's tables, made on its first sky frame and dropped on a
     // frame without one, which the environment's resolver binds.
     sky.prepare(

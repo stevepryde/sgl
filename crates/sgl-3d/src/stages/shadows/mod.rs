@@ -9,7 +9,8 @@
 //! Writes: its own depth maps and the lights' shadow records, which
 //! `FrameBindings` lends to lit group 0 through [`ShadowMaps`].
 //! Honours: the frame's directional shadow cascades, the effective local
-//! lights and the shadow quality's map sizes.
+//! lights, the shadow maps the frame reads (`Effective::shadow_maps`) and
+//! the shadow quality's map sizes.
 //! Timing groups: `directional shadow cascade 0` to `3`, `local shadow
 //! layers`, `local shadows`.
 pub(crate) mod contact;
@@ -74,7 +75,8 @@ impl Shadows {
         }
     }
 
-    /// The camera's directional shadow cascades, when the frame has them.
+    /// The camera's directional shadow cascades, when the frame has them
+    /// and something reads them.
     pub fn encode_directional(&self, ctx: &mut FrameContext<'_>) {
         self.directional.encode(ctx);
     }

@@ -13,7 +13,9 @@
 //! it copies the face's static layer and draws the moving casters over it;
 //! when the layer is stale, the layer is drawn first; when the face's light
 //! moved, the face draws every caster at once. A frame in which nothing a
-//! face shows changed draws nothing.
+//! face shows changed draws nothing, and so does one in which nothing reads
+//! the atlas (`Effective::shadow_maps`), whose faces the next frame that
+//! reads it draws.
 //!
 //! The atlases are created when a frame or probe capture first places a
 //! shadow, before anything draws into them or a record places a shadow in
@@ -364,21 +366,27 @@ impl Local {
     }
 
     /// Places the shadows of `scene`'s casting lights that reach the view of
-    /// a camera with `view` and `projection`, when `enabled`, plans the faces
-    /// whose content changed for `frame`, with their draws' instances in
-    /// `drawn`, and uploads their views and the lights' shadow records.
-    #[allow(clippy::too_many_arguments)]
+    /// a camera with `view` and `projection`, when `enabled`, and ranks
+    /// them (`ranking`), for the frame `prepare` then plans.
+    pub fn place(&mut self, scene: &Scene, camera: (Mat4, Mat4), enabled: bool) {
+        self.plan.place_lights(scene, camera, enabled);
+    }
+
+    /// Plans the faces whose content changed for `frame` of the lights
+    /// `place` placed, with their draws' instances in `drawn`, where `draw`
+    /// (`ShadowMapDraws::local`): nothing else reads the atlas in a frame
+    /// that does not draw it, which draws no face and places no shadow in
+    /// its records. Uploads the faces' views and the lights' shadow records.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         bindings: &FrameBindings,
         (scene, drawn): (&Scene, &mut DrawInstances),
-        camera: (Mat4, Mat4),
         frame: ShadowFrame,
-        enabled: bool,
+        draw: bool,
     ) {
-        self.plan.prepare(drawn, scene, camera, frame, enabled);
+        self.plan.prepare(drawn, scene, frame, draw);
         self.placed = Some((scene.id, scene.origin()));
         self.create_when_placed(device);
         self.upload_views(device, queue, bindings);

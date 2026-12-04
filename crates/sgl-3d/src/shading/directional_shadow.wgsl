@@ -164,7 +164,10 @@ fn sample_directional_cascade(light_id:u32,cascade_index:u32,frag_position:vec3<
 }
 
 // The camera's receivers: the cascade at the receiver's view depth, blended
-// into the next across their overlap, with `shadow_filtering`.
+// into the next across their overlap, with `shadow_filtering`. Not taken: a
+// dithered choice of one of the two cascades across the overlap, which
+// halves its fetches there but leaves a noise only TAA or FSR resolves,
+// where SMAA and no antialiasing also run; Bevy blends both, as here (#953).
 fn fetch_directional_shadow(light_id:u32,frag_position:vec3<f32>,surface_normal:vec3<f32>,view_z:f32,frag_coord_xy:vec2<f32>,shadow_filtering:u32)->f32 {
  let cascade_index=get_cascade_index(view_z);
 

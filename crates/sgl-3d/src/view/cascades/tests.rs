@@ -122,7 +122,9 @@ fn whole_texel_moves(map: u32) {
 }
 
 // Plausible defects: slice corners taken at the wrong depths or from the
-// wrong projection, a diameter or centre that leaves part of a slice outside
+// wrong projection (Bevy's, from a field of view and aspect, which centres
+// every slice on the camera's axis and so misses most of an off-centre
+// frustum's lean), a diameter or centre that leaves part of a slice outside
 // its map, a depth range that cuts receivers off, far bounds that leave a gap
 // before the shadow distance, an overlap the next cascade does not cover
 // where the shading blends into it, a first cascade that starts at the eye
@@ -135,11 +137,12 @@ fn whole_texel_moves(map: u32) {
 #[wasm_bindgen_test(unsupported = test)]
 fn every_visible_point_within_the_shadow_distance_falls_inside_its_cascade() {
     // Each camera with the region its view space holds at a view depth d:
-    // x within centre.x ± (slope.x d + half.x), y likewise, beyond the view
-    // depth of its near plane.
+    // x within centre.x + skew.x d ± (slope.x d + half.x), y likewise,
+    // beyond the view depth of its near plane.
     struct Camera {
         projection: Mat4,
         slope: DVec3,
+        skew: DVec3,
         half: DVec3,
         centre: DVec3,
         near: f64,
@@ -149,18 +152,35 @@ fn every_visible_point_within_the_shadow_distance_falls_inside_its_cascade() {
         Camera {
             projection: crate::perspective(fov, aspect, near),
             slope: DVec3::new(tan * f64::from(aspect), tan, 0.),
+            skew: DVec3::ZERO,
             half: DVec3::ZERO,
             centre: DVec3::ZERO,
             near: f64::from(near),
+        }
+    };
+    // A perspective whose image is shifted by `shift` of its half width and
+    // height (a lens shift: one eye of a stereo pair, a tile of a wall of
+    // screens), so its frustum leans off its axis: its device x is
+    // perspective's plus shift.x, and it sees view x from
+    // (-1 - shift.x) to (1 - shift.x) times its slope.
+    let off_centre = |fov: f32, aspect: f32, near: f32, shift: [f32; 2]| {
+        let centred = perspective(fov, aspect, near);
+        Camera {
+            projection: Mat4::from_translation(Vec3::new(shift[0], shift[1], 0.))
+                * centred.projection,
+            skew: -centred.slope * DVec3::new(f64::from(shift[0]), f64::from(shift[1]), 0.),
+            ..centred
         }
     };
     let cameras = [
         perspective(1.1, 16. / 9., 0.3),
         perspective(0.4, 1., 0.05),
         perspective(2.2, 21. / 9., 1.),
+        off_centre(1.1, 16. / 9., 0.3, [0.7, -0.45]),
         Camera {
             projection: camera::rh::proj::directx::orthographic(-30., 50., -20., 25., 400., 0.5),
             slope: DVec3::ZERO,
+            skew: DVec3::ZERO,
             half: DVec3::new(40., 22.5, 0.),
             centre: DVec3::new(10., 2.5, 0.),
             near: 0.5,
@@ -169,6 +189,7 @@ fn every_visible_point_within_the_shadow_distance_falls_inside_its_cascade() {
         Camera {
             projection: camera::rh::proj::directx::orthographic(-40., 40., -25., 25., 200., -40.),
             slope: DVec3::ZERO,
+            skew: DVec3::ZERO,
             half: DVec3::new(40., 25., 0.),
             centre: DVec3::ZERO,
             near: -40.,
@@ -177,6 +198,7 @@ fn every_visible_point_within_the_shadow_distance_falls_inside_its_cascade() {
         Camera {
             projection: camera::rh::proj::directx::orthographic(-40., 40., -25., 25., 200., -400.),
             slope: DVec3::ZERO,
+            skew: DVec3::ZERO,
             half: DVec3::new(40., 25., 0.),
             centre: DVec3::ZERO,
             near: -400.,
@@ -208,9 +230,10 @@ fn every_visible_point_within_the_shadow_distance_falls_inside_its_cascade() {
                     // holds it.
                     let depth = sequence.between(camera.near, f64::from(shadow.distance));
                     let reach = (camera.slope * depth + camera.half) * 1.2;
+                    let centre = camera.centre + camera.skew * depth;
                     let candidate = DVec4::new(
-                        camera.centre.x + sequence.between(-reach.x, reach.x),
-                        camera.centre.y + sequence.between(-reach.y, reach.y),
+                        centre.x + sequence.between(-reach.x, reach.x),
+                        centre.y + sequence.between(-reach.y, reach.y),
                         -depth,
                         1.,
                     );

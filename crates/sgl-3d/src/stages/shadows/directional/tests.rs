@@ -1890,3 +1890,184 @@ fn a_surface_the_sun_meets_edge_on_beneath_a_roof_takes_its_shadow() {
         }
     }
 }
+
+/// A depth no cascade's clear or caster writes, which `stamp` fills the
+/// first cascade layer with.
+const STAMP: f32 = 0.123_456;
+
+/// Fills `fixture`'s first cascade layer with [`STAMP`], which a frame that
+/// draws the cascades clears.
+fn stamp(fixture: &Fixture) {
+    let layer = &fixture.renderer.view.shadows.directional.layers[0];
+    let mut encoder = fixture.device.create_command_encoder(&Default::default());
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("cascade stamp"),
+        color_attachments: &[],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: layer,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(STAMP),
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    });
+    fixture.queue.submit([encoder.finish()]);
+}
+
+/// How many texels of the first cascade layer hold [`STAMP`], and how many
+/// it has, counted on the GPU: the maps are sampled, never copied.
+fn stamped_texels(fixture: &Fixture) -> (u32, u32) {
+    let (device, queue) = (&fixture.device, &fixture.queue);
+    let array = &fixture.renderer.view.shadows.directional.array;
+    let side = array.texture().width();
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("stamped cascade texels"),
+        source: wgpu::ShaderSource::Wgsl(
+            format!(
+                "@group(0) @binding(0) var layers:texture_depth_2d_array;\n\
+                 @group(0) @binding(1) var<storage,read_write> count:atomic<u32>;\n\
+                 @compute @workgroup_size(8,8) fn count_stamped(@builtin(global_invocation_id) id:vec3<u32>) {{\n\
+                  if id.x<{side}u && id.y<{side}u && textureLoad(layers,id.xy,0,0)=={STAMP:?} {{\n\
+                   atomicAdd(&count,1u);\n\
+                  }}\n\
+                 }}"
+            )
+            .into(),
+        ),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("stamped cascade texels"),
+        layout: None,
+        module: &shader,
+        entry_point: Some("count_stamped"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let count = crate::scene::buffer(
+        device,
+        "stamped cascade texels",
+        bytemuck::bytes_of(&0u32),
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(array),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: count.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(side.div_ceil(8), side.div_ceil(8), 1);
+    }
+    queue.submit([encoder.finish()]);
+    let stamped = test_support::read_words(device, queue, &count)[0];
+    (stamped, side * side)
+}
+
+/// Whether a frame of `input` drew the cascades: its first layer, stamped
+/// before it, no longer holds the stamp anywhere. Panics where it holds it
+/// in some texels and not others, which neither a frame that clears the
+/// layer nor one that leaves it does.
+fn draws_cascades(fixture: &mut Fixture, input: &FrameInput, label: &str) -> bool {
+    stamp(fixture);
+    fixture.observe(input, &[]);
+    let (stamped, texels) = stamped_texels(fixture);
+    assert!(
+        stamped == 0 || stamped == texels,
+        "{label}: {stamped} of {texels} texels keep the stamp"
+    );
+    stamped == 0
+}
+
+// Plausible defects: the cascades skipped while something still reads them
+// (the fog, a blended surface, a surface that passes diffuse light through
+// to its other side, world-space reflections' ray hits), which then reads a
+// map the frame never drew; drawn while the ray-traced mask alone shadows
+// the camera's surfaces (the cost the skip removes); or a decision kept
+// from an earlier frame. The oracle is the first cascade layer itself,
+// stamped with a depth no frame writes before each frame, which a frame
+// that draws the cascades clears and one that skips them leaves.
+#[test]
+fn the_cascades_are_drawn_only_while_something_reads_them() {
+    let Some(device) = test_support::ray_tracing_device(|limits| limits) else {
+        return;
+    };
+    let mut fixture = Fixture::with_settings(
+        device,
+        SIZE,
+        Settings {
+            antialiasing: settings::Antialiasing::Off,
+            bloom: settings::Bloom::Off,
+            atmosphere: false,
+            hardware_ray_tracing: true,
+            ray_traced_shadows: true,
+            shadow_quality: settings::ShadowQuality::Low,
+            ..Settings::default()
+        },
+    );
+    fixture.place(quad(Vec3::new(0., 0., -3.), 2.), true);
+    fixture.place(quad(Vec3::new(0., 0., -1.5), 0.2), false);
+    let input = frame(light(true, true).unwrap());
+    assert!(
+        !draws_cascades(&mut fixture, &input, "rays alone"),
+        "the cascades were drawn while the rays alone shadow the camera"
+    );
+    // The maps alone: the stamp is one a drawing frame clears.
+    fixture.settings.ray_traced_shadows = false;
+    assert!(draws_cascades(&mut fixture, &input, "the maps alone"));
+    fixture.settings.ray_traced_shadows = true;
+    // The fog reads the cascades in its medium.
+    fixture.settings.atmosphere = true;
+    let mut foggy = input;
+    foggy.atmosphere = true;
+    foggy.fog.density = 0.05;
+    assert!(draws_cascades(&mut fixture, &foggy, "fog"));
+    assert!(
+        !draws_cascades(&mut fixture, &input, "the fog gone"),
+        "the cascades were drawn once the fog had gone"
+    );
+    fixture.settings.atmosphere = false;
+    // World-space reflections' ray hits read them.
+    fixture.settings.screen_space_reflections = settings::ScreenSpaceReflections::Full;
+    fixture.settings.world_space_reflections = settings::WorldSpaceReflections::All;
+    assert!(draws_cascades(
+        &mut fixture,
+        &input,
+        "world-space reflections"
+    ));
+    fixture.settings.screen_space_reflections = settings::ScreenSpaceReflections::Off;
+    fixture.settings.world_space_reflections = settings::WorldSpaceReflections::Off;
+    // A blended surface in view reads them.
+    let mut glass = Fixture::white(quad(Vec3::new(0.5, 0.5, -2.), 0.2));
+    glass.materials[0].alpha = crate::AlphaMode::Blend {
+        receives_screen_space_reflections: false,
+        keeps_specular: false,
+    };
+    glass.materials[0].base[3] = 0.5;
+    let glass = fixture.place_asset(glass, true);
+    assert!(draws_cascades(&mut fixture, &input, "a blended surface"));
+    fixture.scene.remove_instance(glass).unwrap();
+    assert!(
+        !draws_cascades(&mut fixture, &input, "the blended surface gone"),
+        "the cascades were drawn once the blended surface had gone"
+    );
+    // A material that passes diffuse light through reads them for its
+    // other side, wherever it is.
+    let mut leaf = Fixture::white(quad(Vec3::new(0., 0., 40.), 0.2));
+    leaf.materials[0].diffuse_transmission = 1.;
+    fixture.place_asset(leaf, false);
+    assert!(draws_cascades(&mut fixture, &input, "diffuse transmission"));
+}

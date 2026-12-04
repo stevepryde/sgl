@@ -270,18 +270,34 @@ impl TestRenderer {
         }
         let view = &mut self.view;
         view.shadows.resize(device, effective.shadow_quality);
+        view.shadows.local.place(
+            scene,
+            (input.camera.view, input.camera.projection),
+            effective.local_lights,
+        );
+        let slot_lights = crate::stages::shadows::traced::slots::SlotLights::of(
+            &input,
+            &values.frame,
+            scene,
+            view.shadows.local.ranking(),
+        );
+        let narrowed = super::effective::shadow_stages(
+            effective,
+            renderer.shared.prepare.hardware_rays(),
+            &slot_lights,
+        );
+        // A fixture's frame draws every map, whatever reads it.
         view.shadows.local.prepare(
             device,
             queue,
             &view.bindings,
             (scene, &mut view.views.instances),
-            (input.camera.view, input.camera.projection),
             crate::stages::shadows::local::ShadowFrame {
                 mask: values.frame.visibility_mask,
                 time: input.elapsed_seconds,
                 layers: effective.layers,
             },
-            effective.local_lights,
+            narrowed.shadow_maps.local,
         );
         view.views.instances.upload(device, queue);
         view.fog.prepare(
@@ -294,17 +310,7 @@ impl TestRenderer {
         }
         let Self { renderer, view } = self;
         let shared = &renderer.shared;
-        let slot_lights = crate::stages::shadows::traced::slots::SlotLights::of(
-            &input,
-            &values.frame,
-            scene,
-            view.shadows.local.ranking(),
-        );
-        let effective = super::effective::shadow_stages(
-            effective,
-            shared.prepare.hardware_rays(),
-            &slot_lights,
-        );
+        let effective = narrowed;
         view.sky.prepare(
             (device, &crate::view::compile::Compiler::new(device)),
             &input,

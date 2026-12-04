@@ -124,6 +124,16 @@ impl Harness {
         Some(Self::on(device, queue))
     }
 
+    /// A harness whose frames trace ray-traced shadows in hardware, on a
+    /// device with ray queries.
+    fn traced() -> Option<Self> {
+        let (device, queue) = test_support::ray_tracing_device(|limits| limits)?;
+        let mut harness = Self::on(device, queue);
+        harness.settings.hardware_ray_tracing = true;
+        harness.settings.ray_traced_shadows = true;
+        Some(harness)
+    }
+
     fn on(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         let renderer = TestRenderer::for_test(&device, &queue, [64, 64], &Settings::default());
         let output = device
@@ -3028,4 +3038,175 @@ fn released_atlases_leave_a_refresh_no_shadows() {
     assert_eq!(refreshed(&harness, &scene), 0, "after the release");
     harness.frame(&mut scene, &input());
     assert_eq!(refreshed(&harness, &scene), 1, "placed again");
+}
+
+/// A narrow casting spot light at `position` shining down, one face in the
+/// atlas, that reaches the identity camera's view.
+fn narrow_spot(position: Vec3) -> Light {
+    Light {
+        shape: LightShape::Spot {
+            direction: Vec3::NEG_Y,
+            inner_angle: 0.,
+            outer_angle: 0.3,
+            radius: LightShape::DEFAULT_RADIUS,
+        },
+        ..point(position, 3.)
+    }
+}
+
+// Plausible defects: the atlas's faces skipped while something still reads
+// them (a blended surface, a live probe's refresh, which samples the frame
+// atlas, a light the ray-traced slots cannot hold, a surface that passes
+// diffuse light through), or drawn while the slots hold every light the
+// atlas places and nothing else reads it (the cost the skip removes); and a
+// cache that records faces it skipped as drawn, or forgets what the atlas
+// still holds, so that the frame that reads the atlas again shows a stale
+// or missing shadow. The oracles: the faces the production encoder drew,
+// the atlases group 0 binds (one texel until a frame draws a face), and the
+// light's visibility through the frame's atlas behind each blocker on the
+// frame that reads it again, geometric as above, with the moving blocker
+// moved while the atlas went unread. Fifteen local lights fill the slots;
+// a sixteenth is left to the maps.
+#[test]
+fn the_local_atlas_is_drawn_only_while_something_reads_it() {
+    let Some(mut harness) = Harness::traced() else {
+        return;
+    };
+    let (mut scene, light, far, model) = cached_scene(&mut harness);
+    let (device, queue) = (harness.device.clone(), harness.queue.clone());
+    let input = input();
+    let skips = |stats: LocalShadowStats, shadowed: usize, label: &str| {
+        assert_eq!(stats.shadowed, shadowed, "{label}: {stats:?}");
+        assert_eq!(
+            (stats.faces_drawn, stats.layers_drawn, stats.draws),
+            (0, 0, 0),
+            "{label}: {stats:?}"
+        );
+    };
+    // The rays alone: no face drawn, and no atlas made, with the moving
+    // blocker coming into range.
+    skips(harness.frame(&mut scene, &input), 1, "rays alone");
+    scene
+        .set_instance(&queue, far, at(model, Vec3::new(0., 0., 2.)))
+        .unwrap();
+    skips(harness.frame(&mut scene, &input), 1, "rays alone, moved");
+    assert_eq!(bound_atlases(&harness.renderer.view), [[1, 1]; 2]);
+    // A blended surface in view, out of the light's way, reads the atlas:
+    // every face is drawn as it stands now.
+    let mut glass = asset(vec![plane(
+        Vec3::new(0., 0.5, 0.5),
+        Vec3::X * 0.1,
+        Vec3::Y * 0.1,
+    )]);
+    glass.materials[0].alpha = crate::AlphaMode::Blend {
+        receives_screen_space_reflections: false,
+        keeps_specular: false,
+    };
+    let glass_model = scene.add_asset(&device, &queue, glass).unwrap().model;
+    let glass = scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                model: glass_model,
+                pose: Mat4::IDENTITY,
+                visible: true,
+                capture_visible: false,
+            },
+            Mobility::Static,
+        )
+        .unwrap();
+    let read = harness.frame(&mut scene, &input);
+    assert!(read.faces_drawn > 0, "a blended surface: {read:?}");
+    harness.expect(
+        light,
+        &[(BEHIND_STATIC, 0.), (BEHIND_MOVING, 0.)],
+        "a blended surface",
+    );
+    // Unread again while the moving blocker leaves; a live probe's refresh
+    // then reads the atlas, which must show it gone.
+    scene.remove_instance(glass).unwrap();
+    skips(
+        harness.frame(&mut scene, &input),
+        1,
+        "the blended surface gone",
+    );
+    scene
+        .set_instance(&queue, far, at(model, Vec3::new(0., 0., 50.)))
+        .unwrap();
+    skips(
+        harness.frame(&mut scene, &input),
+        1,
+        "unread, the blocker gone",
+    );
+    let probe = scene
+        .add_live_specular_probe(
+            &device,
+            &queue,
+            crate::LiveSpecularProbe {
+                center: Vec3::new(0., 3., 0.),
+                world_to_local: Mat4::from_translation(Vec3::new(0., -3., 0.)),
+                influence: crate::SpecularProbeBox {
+                    min: Vec3::splat(-1.),
+                    max: Vec3::splat(1.),
+                },
+                blend: Vec3::ZERO,
+                proxy: None,
+                face_size: 64,
+                hidden_groups: 0,
+            },
+        )
+        .unwrap();
+    let read = harness.frame(&mut scene, &input);
+    assert!(read.faces_drawn > 0, "a live probe: {read:?}");
+    harness.expect(
+        light,
+        &[(BEHIND_STATIC, 0.), (BEHIND_MOVING, 1.)],
+        "a live probe",
+    );
+    scene
+        .remove_live_specular_probe(&device, &queue, probe)
+        .unwrap();
+    skips(harness.frame(&mut scene, &input), 1, "the live probe gone");
+    // Fifteen spots beside the point light are one light more than the
+    // fifteen local slots hold, which the maps then shadow; with one spot
+    // fewer, the slots hold every light.
+    let spots: Vec<_> = (0..15)
+        .map(|index| {
+            let x = -0.9 + 0.12 * index as f32;
+            scene
+                .add_light(&device, &queue, narrow_spot(Vec3::new(x, 0.8, 0.5)))
+                .unwrap()
+        })
+        .collect();
+    let crowded = harness.frame(&mut scene, &input);
+    assert_eq!(crowded.shadowed, 16, "sixteen lights: {crowded:?}");
+    assert!(crowded.faces_drawn > 0, "sixteen lights: {crowded:?}");
+    harness.expect(
+        light,
+        &[(BEHIND_STATIC, 0.), (BEHIND_MOVING, 1.)],
+        "sixteen lights",
+    );
+    scene.remove_light(spots[0]).unwrap();
+    skips(harness.frame(&mut scene, &input), 15, "fifteen lights");
+    scene
+        .set_instance(&queue, far, at(model, Vec3::new(0., 0., 2.)))
+        .unwrap();
+    skips(
+        harness.frame(&mut scene, &input),
+        15,
+        "fifteen lights, moved",
+    );
+    // A material that passes diffuse light through reads the atlas for its
+    // other side, wherever it is.
+    let mut leaf = asset(vec![plane(Vec3::new(0., 0., 40.), Vec3::X, Vec3::Y)]);
+    leaf.materials[0].diffuse_transmission = 1.;
+    scene.add_asset(&device, &queue, leaf).unwrap();
+    let read = harness.frame(&mut scene, &input);
+    assert!(read.faces_drawn > 0, "diffuse transmission: {read:?}");
+    harness.expect(
+        light,
+        &[(BEHIND_STATIC, 0.), (BEHIND_MOVING, 0.)],
+        "diffuse transmission",
+    );
 }

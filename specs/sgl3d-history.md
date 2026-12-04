@@ -3196,6 +3196,23 @@ These rules redraw a cached face exactly; they cost time, not history.
   (`src/renderer/probe_capture/tests.rs`), a capture that creates them before any frame.
 - **Status.** Rule.
 
+#### S-36 A frame that does not read the atlas commits no face
+
+- **Rule.** A frame in which nothing reads the local-light atlas (ray-traced shadows hold every light
+  it places and nothing else reads it: D-132, `renderer::effective::shadow_maps`) places and ranks
+  its lights but plans and draws no face and places no shadow in the records. It commits each placed
+  light's `LightView`, as a frame that drew it does, and no slot, so every slot keeps what the atlas
+  holds and the next frame that reads the atlas redraws each face whose content changed meanwhile
+  (S-29, S-30), everything of a light still moving (S-31). Its static edits are examined and their
+  slots cleared, as in any frame (S-32).
+- **Raised by.** Ray-traced shadows over an opaque frame with no fog, world-space reflections,
+  blended surface, diffuse-transmitting material or live probe, and at most fifteen placed lights.
+- **Stays triggered while.** Those hold (cost saved, not history lost).
+- **Source.** SGL3D's own. Code: `src/stages/shadows/local/plan.rs` (`Plan::prepare`).
+- **Guard.** `the_local_atlas_is_drawn_only_while_something_reads_it`
+  (`src/stages/shadows/local/tests.rs`).
+- **Status.** Rule.
+
 ### Shadow-map sampling
 
 #### S-35 Temporal shadow filter
