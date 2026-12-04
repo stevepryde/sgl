@@ -220,10 +220,7 @@ pub(super) fn begin_view(
         scene,
         input,
         &values,
-        (
-            *sizes,
-            effective.world_space != crate::settings::WorldSpaceReflections::Off,
-        ),
+        (*sizes, effective.base_primary_geometry()),
         &mut views.instances,
     );
     // Every list the frame draws is built.

@@ -58,11 +58,14 @@ impl Fixture {
                     rays.add_material(
                         device,
                         queue,
-                        &MaterialUniform::new(
-                            &crate::SurfaceMaterial::authored(m),
-                            maps.maps(),
-                            &maps.samplers(),
-                            &maps.uvs(),
+                        (
+                            &MaterialUniform::new(
+                                &crate::SurfaceMaterial::authored(m),
+                                maps.maps(),
+                                &maps.samplers(),
+                                &maps.uvs(),
+                            ),
+                            0,
                         ),
                         maps.ray_textures(|index| images[index]),
                         (

@@ -277,7 +277,7 @@ Each view keeps its camera history (`View`, `view/history.rs`, `CameraHistory`):
 
 #### F-16 Settings changes that restart history
 
-- **Rule.** A change of antialiasing choice, FSR version or quality, scene resolution or preset restarts every history (F-2); turning TAA on or off restarts TAA and Crystal SSR (F-5); leaving Crystal restarts Crystal SSR (F-6); `occlusion_culling` affects only the cull stage's early phase (F-14); turning world-space reflections on clears the camera cull's LOD selection and the blended list's, switching geometry to its base level with no history signal (M-13). Ray-traced shadow quality restarts nothing: it sets only how many filter passes the denoiser runs (S-8).
+- **Rule.** A change of antialiasing choice, FSR version or quality, scene resolution or preset restarts every history (F-2); turning TAA on or off restarts TAA and Crystal SSR (F-5); leaving Crystal restarts Crystal SSR (F-6); `occlusion_culling` affects only the cull stage's early phase (F-14); turning world-space reflections on, or ray-traced shadows where hardware ray tracing is in effect, clears the camera cull's LOD selection and the blended list's, switching geometry to its base level with no history signal (M-13). Ray-traced shadow quality restarts nothing: it sets only how many filter passes the denoiser runs (S-8).
 - **Raised by.** A settings menu.
 - **Stays triggered while.** Nothing: each needs a setting change.
 - **Source.** SGL3D's own. Code: `renderer/view.rs` (`View::resize`), `renderer/view_stages.rs` (`begin_view`), `stages/prepare.rs` (`Prepare::run_view`).
@@ -395,11 +395,11 @@ Geometry, the sky and blended receivers write unjittered motion into the G-buffe
 
 #### M-13 LOD switches change geometry without a signal
 
-- **Rule.** The camera's GPU cull and the blended list choose each candidate's level every frame, the coarsest whose projected error is at most 0.5 px (`LOD_PIXELS`), with no hysteresis; a switch changes the triangles drawn while motion is measured on the new level, and raises neither the rigid-change signal nor a mask. While world-space reflections run, both use the base level only.
-- **Raised by.** Camera distance or field-of-view changes, moving objects, toggling world-space reflections.
+- **Rule.** The camera's GPU cull and the blended list choose each candidate's level every frame, the coarsest whose projected error is at most 0.5 px (`LOD_PIXELS`), with no hysteresis; a switch changes the triangles drawn while motion is measured on the new level, and raises neither the rigid-change signal nor a mask. While world-space reflections run or ray-traced shadows are in effect (`Effective::base_primary_geometry`), both use the base level only; a light taking or leaving a ray-traced shadow slot switches none.
+- **Raised by.** Camera distance or field-of-view changes, moving objects, toggling world-space reflections, ray-traced shadows or the hardware ray tracing they need.
 - **Stays triggered while.** An object or camera holds near a threshold distance and flips level every frame; the change is bounded to half a pixel of error.
-- **Source.** SGL3D's own error metric over Bevy's meshlet culling form. Code: `stages/cull.wgsl` (`cull_level`), `view/lod.rs` (`LodSelector`), `stages/prepare.rs` (`Prepare::run_view`).
-- **Guard.** `gpu_lod_is_never_coarser_than_the_cpu_admits` (`stages/cull/tests.rs`) guards selection only.
+- **Source.** SGL3D's own error metric over Bevy's meshlet culling form. Code: `stages/cull.wgsl` (`cull_level`), `view/lod.rs` (`LodSelector`), `stages/prepare.rs` (`Prepare::run_view`), `view/effective.rs` (`Effective::base_primary_geometry`).
+- **Guard.** `gpu_lod_is_never_coarser_than_the_cpu_admits` (`stages/cull/tests.rs`) guards selection only; `portable_primary_lod_matches_world_reflection_geometry` and `hardware_primary_lod_matches_world_reflection_geometry` (`scene/rays/lod_receiver_tests.rs`) and `a_far_mesh_with_levels_of_detail_does_not_shadow_itself` (`stages/shadows/traced/tests/casters.rs`) guard which settings keep the base level.
 - **Status.** Rule.
 
 ### Sky and views without motion

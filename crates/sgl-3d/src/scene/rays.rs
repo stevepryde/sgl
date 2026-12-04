@@ -117,7 +117,7 @@ const IMAGE_BC7: u32 = 1;
 /// A material's record in the source: its values (its maps' sampler states
 /// among them), its textures, its binding flags (`MATERIAL_BINDING_*`:
 /// whether lightmap charts light it, whether a mesh drawing it lacks a
-/// vertex frame) and each map
+/// vertex frame, whether it casts no directional shadow) and each map
 /// binding's transform.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -402,20 +402,21 @@ impl SceneRays {
             ..u64::from(range.end) * 4
     }
 
-    /// A material's record, which lightmap charts do not light; its word
+    /// A material's record with binding flags `flags`
+    /// (`MATERIAL_BINDING_*`), which lightmap charts do not light; its word
     /// starts the range.
     pub fn add_material(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        values: &MaterialUniform,
+        (values, flags): (&MaterialUniform, u32),
         textures: MaterialTextures,
         (more_maps, map_uvs): (u32, &MapUvs),
     ) -> Result<Range<u32>, SceneError> {
         let record = MaterialRecord {
             material: *values,
             textures,
-            flags: 0,
+            flags,
             more_maps,
             map_uvs: *map_uvs.rows(),
         };

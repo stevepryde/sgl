@@ -26,7 +26,8 @@ struct SceneHit {
  uv1:vec2<f32>, tangent1:vec3<f32>, bitangent1:vec3<f32>,
 }
 // A material's record: its values, textures and binding flags
-// (MATERIAL_BINDING_*: lightmap eligibility, derivative frames), and the
+// (MATERIAL_BINDING_*: lightmap eligibility, derivative frames, casting
+// no directional shadow), and the
 // word it starts at, where its map bindings' transforms are read
 // (scene_map_uv).
 struct SceneMaterial {

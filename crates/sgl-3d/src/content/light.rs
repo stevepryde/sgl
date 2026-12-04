@@ -10,7 +10,8 @@ pub enum LightShape {
     /// of the sphere it shines from: its specular highlights spread over the
     /// sphere's reflection (Karis's representative point, as Bevy's point
     /// lights), and a ray-traced shadow's rays, and the dynamic GI volume's
-    /// visibility rays, end just short of a point of it, so a larger light
+    /// visibility rays, end just short of a point of its disc facing the
+    /// receiver, so a larger light
     /// casts a broader highlight and a softer shadow and 0 a point's, as
     /// Wicked Engine's `LightComponent::radius`
     /// (`LightShape::DEFAULT_RADIUS`). Diffuse light and the shadow maps

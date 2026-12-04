@@ -22,6 +22,7 @@ use wgpu::util::DeviceExt;
 const AS_RASTER: u32 = 0;
 const BOTH: u32 = 1;
 const SHADOW: u32 = 2;
+const DIRECTIONAL_SHADOW: u32 = 3;
 
 /// A vertex at `position` facing `normal`, with alpha `alpha`.
 fn vertex(position: Vec3, normal: Vec3, alpha: f32) -> Vertex {
@@ -96,6 +97,14 @@ fn blended() -> Material {
 
 fn masked() -> Material {
     material(AlphaMode::Mask { cutoff: 0.5 }, false, 0)
+}
+
+/// An opaque material that casts no directional shadow, sided as
+/// `double_sided` says.
+fn uncast(double_sided: bool) -> Material {
+    let mut material = material(AlphaMode::Opaque, double_sided, 0);
+    material.casts_directional_shadow = false;
+    material
 }
 
 fn asset(meshes: Vec<CpuMesh>, materials: Vec<Material>) -> Asset {
@@ -178,7 +187,8 @@ enum Rule {
 /// One world triangle: its instance's entry, mesh and triangle; its
 /// corners in index order, their alphas and normals; its authored front
 /// (its object-space winding carried to the world, mirrored poses undone);
-/// whether it moves; and its rule.
+/// whether it moves; whether its material casts the directional shadow;
+/// and its rule.
 struct Triangle {
     id: (u32, u32, u32),
     corners: [DVec3; 3],
@@ -186,6 +196,7 @@ struct Triangle {
     normals: [DVec3; 3],
     front: DVec3,
     moving: bool,
+    casts_directional_shadow: bool,
     rule: Rule,
 }
 
@@ -234,6 +245,7 @@ fn triangles(placed: &[Placed], mask: u32) -> Vec<Triangle> {
                         winding
                     },
                     moving: instance.moving,
+                    casts_directional_shadow: material.casts_directional_shadow,
                     rule,
                 });
             }
@@ -269,9 +281,10 @@ const MARGIN: f64 = 1e-4;
 /// Every triangle of `triangles` but `receiver` that `ray` meets within its
 /// interval, its end excluded where `open_end`, nearest first, each judged
 /// by the ray's `sides` (AS_RASTER rejects a single-sided back face, SHADOW
-/// a single-sided front face, BOTH neither); none
-/// for a ray whose meetings f32 arithmetic could decide otherwise (near an
-/// edge, a cut-out boundary or grazing).
+/// a single-sided front face, BOTH neither, DIRECTIONAL_SHADOW what SHADOW
+/// does and every face of a material that casts no directional shadow);
+/// none for a ray whose meetings f32 arithmetic could decide otherwise
+/// (near an edge, a cut-out boundary or grazing).
 fn meet(
     triangles: &[Triangle],
     ray: [f32; 8],
@@ -332,9 +345,10 @@ fn meet(
         let mut accepted = double_sided
             || match sides {
                 AS_RASTER => front,
-                SHADOW => !front,
+                SHADOW | DIRECTIONAL_SHADOW => !front,
                 _ => true,
             };
+        accepted &= sides != DIRECTIONAL_SHADOW || triangle.casts_directional_shadow;
         if let Some(cutoff) = cutoff {
             let alpha: f64 = (0..3).map(|i| bary[i] * triangle.alphas[i]).sum();
             if (alpha - cutoff).abs() < MARGIN * 10. {
@@ -626,7 +640,10 @@ fn closed_box(centre: Vec3, half: f32) -> Vec<CpuMesh> {
 /// the TLAS under the candidate form); a mirrored moving square; a
 /// moving square; two instances of one square at one pose (a tie both
 /// accept); one model's two coplanar squares wound opposite ways (a tie a
-/// single-sided rule splits); two nested closed boxes; and a deforming
+/// single-sided rule splits); a model whose two squares that cast no
+/// directional shadow, a double-sided one and a single-sided one seen from
+/// its back, hide an opaque one seen from its back; two nested closed
+/// boxes; and a deforming
 /// instance of an opaque and a masked square, horizontal at rest and
 /// turned upright by its joint. Rays come from the camera, from inside the
 /// inner box and from below. Each is placed in `scene`.
@@ -731,6 +748,19 @@ fn oracle_scene(gpu: (&wgpu::Device, &wgpu::Queue), scene: &mut Scene) -> Vec<Pl
             vec![material(AlphaMode::Opaque, true, 0)],
         ),
         at(Vec3::new(-6.5, 4.5, 1.)),
+        Mobility::Static,
+        None,
+    );
+    add(
+        asset(
+            vec![
+                solid(Vec3::new(0., 0., 1.5), 1.5, Vec3::Z, 0),
+                solid(Vec3::new(0., 0., 0.5), 1.5, Vec3::NEG_Z, 1),
+                solid(Vec3::new(0., 0., -1.), 1.5, Vec3::NEG_Z, 2),
+            ],
+            vec![uncast(true), uncast(false), opaque()],
+        ),
+        at(Vec3::new(-6.5, -5., 0.)),
         Mobility::Static,
         None,
     );
@@ -893,7 +923,10 @@ fn check(
 // side or winding read instead of the object-space winding (mirrored square,
 // boxes seen from inside); a double-sided material's back face rejected; a
 // ray-traced shadow ray's side policy taking a single-sided front face, or
-// rejecting a back face or a double-sided face; no re-trace past a rejected hit, or one that skips
+// rejecting a back face or a double-sided face; a directional light's
+// shadow ray stopping at a material that casts no directional shadow, on
+// either side or where it is double-sided, or any other ray passing it; no
+// re-trace past a rejected hit, or one that skips
 // a nearer occluder (blended, hidden and back faces before an opaque one;
 // nested boxes; any-hit visibility rays whose first hit is rejected); the
 // re-trace stepping back onto the same hit; masks selecting the wrong kinds
@@ -967,9 +1000,11 @@ fn hardware_rays_match_the_oracle() {
             (Function::Nearest, AS_RASTER, none, &nearest),
             (Function::Nearest, BOTH, none, &nearest),
             (Function::Nearest, SHADOW, none, &nearest),
+            (Function::Nearest, DIRECTIONAL_SHADOW, none, &nearest),
             (Function::Visible, AS_RASTER, none, &segments),
             (Function::Visible, BOTH, none, &segments),
             (Function::Visible, SHADOW, none, &segments),
+            (Function::Visible, DIRECTIONAL_SHADOW, none, &segments),
             (Function::MovingNearest, AS_RASTER, none, &nearest),
             (
                 Function::MovingNearest,

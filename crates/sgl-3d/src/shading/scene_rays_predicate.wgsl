@@ -3,8 +3,9 @@
 // or the hardware's query. It decides a found candidate from the ray in its
 // model's space: the receiver's own triangle, visibility group, alpha mode,
 // the interval and its open end, side under the ray's side policy from the
-// triangle's object-space winding, and cut-out texels. With it, what makes
-// a ray valid and the side policies, which every trace module composes.
+// triangle's object-space winding, whether its material casts the shadow
+// the ray stands for, and cut-out texels. With it, what makes a ray valid
+// and the side policies, which every trace module composes.
 // Which sides of a triangle a ray accepts, beside the receiver it leaves:
 // a camera-origin ray rejects a single-sided material's back faces, as
 // raster culls them; a dynamic GI probe ray and its visibility ray accept
@@ -19,9 +20,18 @@
 // accepts: the ray's start past the surface (Wicked's TMin, from an origin
 // lifted off it, traced_ray_origin) keeps it from its own receiver.
 // A double-sided material occludes from either side under every policy.
+// A directional light's ray-traced shadow ray takes the shadow policy as
+// its cascades draw their casters, SCENE_SIDES_DIRECTIONAL_SHADOW: beside
+// the sides, it passes every triangle of a material that casts no
+// directional shadow (asset::Material::casts_directional_shadow off, the
+// record's MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW), whichever side it
+// meets, since the cascades' lists leave that material's meshes out
+// (Material::casts_directional_shadow), and a local light's ray stops at
+// them, as the local atlas draws them.
 const SCENE_SIDES_AS_RASTER:u32=0u;
 const SCENE_SIDES_BOTH:u32=1u;
 const SCENE_SIDES_SHADOW:u32=2u;
+const SCENE_SIDES_DIRECTIONAL_SHADOW:u32=3u;
 // A finite ray with a nonempty direction over a nonnegative interval. Its
 // finiteness is the exponent-bit test (finite.wgsl), which fast math cannot
 // fold away, so no NaN or infinity reaches a ray query, whose behaviour for
@@ -79,8 +89,9 @@ fn scene_accepts_triangle(index:u32,mesh:u32,primitive_id:u32,receiver:vec2<u32>
 // `mesh`, which scene_accepts_triangle accepted: within the ray's interval
 // from its start up to `maximum` (the nearest hit so far, else its end),
 // short of the end where the interval is open (`open_end`: visibility to a
-// hit at that distance), on a side `sides` (SCENE_SIDES_*) accepts, and not
-// a masked material's cut-out texel. A rejected candidate never narrows the
+// hit at that distance), on a side `sides` (SCENE_SIDES_*) accepts, of a
+// material that casts the shadow `sides` stands for, and not a masked
+// material's cut-out texel. A rejected candidate never narrows the
 // interval.
 fn scene_accepts_solved(ray:SceneRay,candidate:SceneCandidate,mesh:u32,maximum:f32,sides:u32,open_end:bool)->bool {
  if candidate.t<ray.origin.w || candidate.t>maximum {
@@ -91,13 +102,19 @@ fn scene_accepts_solved(ray:SceneRay,candidate:SceneCandidate,mesh:u32,maximum:f
  }
  let material_word=scene_source[mesh+SCENE_MESH_MATERIAL_WORD];
  let flags=scene_source[material_word+SCENE_MATERIAL_FLAGS];
+ let directional=sides==SCENE_SIDES_DIRECTIONAL_SHADOW;
+ // A directional light's shadow ray passes a material that casts no
+ // directional shadow, whose record only that ray reads the bit of.
+ if directional && (scene_source[material_word+SCENE_MATERIAL_BINDING_FLAGS]&MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW)!=0u {
+  return false;
+ }
  // Object-space winding preserves authored sides even under mirrored poses.
  // A triangle met edge-on (zero winding) has neither side.
  if (flags&MATERIAL_DOUBLE_SIDED)==0u {
   if candidate.winding<=0. && sides==SCENE_SIDES_AS_RASTER {
    return false;
   }
-  if candidate.winding>=0. && sides==SCENE_SIDES_SHADOW {
+  if candidate.winding>=0. && (sides==SCENE_SIDES_SHADOW || directional) {
    return false;
   }
  }

@@ -14,7 +14,8 @@ use crate::content::identity::{MaterialId, ModelId, RenderTextureId};
 use crate::content::material::{AlphaMode, SurfaceMaterial};
 use crate::shading::bind::group2::MaterialMap;
 use crate::shading::map_uvs::{
-    MATERIAL_BINDING_BAKED, MATERIAL_BINDING_VERTEX_FRAMES, MaterialBindings,
+    MATERIAL_BINDING_BAKED, MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW, MATERIAL_BINDING_VERTEX_FRAMES,
+    MaterialBindings,
 };
 use crate::shading::material::MaterialUniform;
 use group::{Bound, Groups};
@@ -548,10 +549,17 @@ impl Materials {
         let uvs = maps.uvs();
         let uniform = MaterialUniform::new(&values, maps.maps(), &samplers, &uvs);
         let more_maps = crate::shading::material::more_maps(&samplers, &uvs);
+        // What it is added with and no edit changes: whether it casts the
+        // directional shadow, which rays read in its record.
+        let flags = if material.casts_directional_shadow {
+            0
+        } else {
+            MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW
+        };
         let record = rays.add_material(
             device,
             queue,
-            &uniform,
+            (&uniform, flags),
             maps.ray_textures(|texture| self.textures.get(texture).ray.start),
             (more_maps, &uvs),
         )?;
@@ -565,7 +573,7 @@ impl Materials {
             device,
             "material bindings",
             bytemuck::bytes_of(&MaterialBindings {
-                flags: 0,
+                flags,
                 more_maps,
                 padding: [0; 2],
                 map_uvs: *uvs.rows(),
@@ -607,7 +615,7 @@ impl Materials {
             record,
             users: HashMap::new(),
             untangented: 0,
-            flags: 0,
+            flags,
             parameters: 0,
             params: None,
         }))

@@ -3964,15 +3964,23 @@ hardware.
   keeping its place while the atlas places it. At half the render size,
   each pixel casts one ray toward each of those lights that reaches it,
   from 1 cm past the surface to 1 cm short of a point drawn on the light,
-  each frame another: on a point or spot light's sphere (`LightShape`'s
-  `radius`), a rectangle's face, or, for the directional light, within its
+  each frame another: on the disc of a point or spot light's `radius`
+  (`LightShape`) that faces the pixel, a rectangle's face, or, for the
+  directional light, within its
   disc in the sky (`DirectionalLight::angular_diameter`), as far as the
   scene reaches, beyond the shadow's distance. A light with a size so
   casts a soft shadow, sharp near its caster and widening away from it; a
   size of 0 a hard one. Since a ray stops short of the light, the light's
-  own fixture, a mesh whose face a rectangle lies on, never shadows it. A
+  own fixture, a mesh whose face a rectangle lies on, never shadows it,
+  and since a ray toward a point or spot light ends level with its centre,
+  nothing behind the light does, however large its radius. A
   single-sided surface occludes from its back, as a map draws its front
-  from the light, and a double-sided one from either side. A `baked` light
+  from the light, and a double-sided one from either side. A material
+  whose `casts_directional_shadow` is off stops no ray toward the
+  directional light, as it is left out of the cascades, and still stops
+  the local lights' rays. Meshes with registered levels of detail are drawn
+  at full detail while ray-traced shadows are in effect
+  ([spatial mesh LOD](#spatial-mesh-lod)). A `baked` light
   casts no ray at a receiver with baked lighting, which it does not light;
   its place in the mask holds 1 there wherever it reaches, so the passes
   that follow, which blend neighbouring texels, carry no false shadow onto
@@ -4907,14 +4915,17 @@ can remove a tiny feature only when its error bounds the entire feature.
 base model's geometry clears its alternatives. A model named as an alternative
 cannot be replaced or removed while it is.
 
-While world-space reflections are inactive, all primary raster passes choose the
+While no rays leave the camera's surfaces, all primary raster passes choose the
 last alternative whose conservative projected error is at most 0.5 pixels, using
 the `FrameInput` camera and the render size. With effective world-space reflections
-(`Moving` or `All`), the opaque/masked GPU list and blended CPU list retain full
-detail so raster receiver identities match the geometry scene rays trace, including
-at grazing angles. This increases primary raster work for registered LOD meshes;
+(`Moving` or `All`) or ray-traced shadows in effect
+(`Renderer::ray_traced_shadows_in_effect`), the opaque/masked GPU list and blended
+CPU list retain full detail so raster receivers are the geometry scene rays trace,
+including at grazing angles; a coarser level would shadow or reflect itself against
+it. This increases primary raster work for registered LOD meshes;
 it adds no ray geometry or storage. Asking for world-space reflections while their
-screen-space prerequisite is off keeps LOD selection active.
+screen-space prerequisite is off, or for ray-traced shadows without hardware ray
+tracing in effect, keeps LOD selection active.
 The bound includes scale, perspective division and
 distance to the nearest chunk corner; chunks crossing the near plane retain full
 detail. The camera's opaque and masked surfaces choose on the GPU, by the

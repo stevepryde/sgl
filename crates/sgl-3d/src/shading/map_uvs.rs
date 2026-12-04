@@ -125,9 +125,10 @@ impl Default for MapUvs {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct MaterialBindings {
-    /// `MATERIAL_BINDING_*` bits: whether lightmap charts light it, and
-    /// whether every mesh drawing it has a vertex frame; the ray record's
-    /// binding flags word too.
+    /// `MATERIAL_BINDING_*` bits: whether lightmap charts light it,
+    /// whether every mesh drawing it has a vertex frame, and whether it
+    /// casts no directional shadow; the ray record's binding flags word
+    /// too.
     pub flags: u32,
     /// The map bindings past the record's sixteen
     /// (`shading::material::more_maps`).
@@ -145,6 +146,11 @@ pub(crate) const MATERIAL_BINDING_BAKED: u32 = 1;
 /// its count of meshes without one before anything draws the material, so
 /// a record it has not reached yet takes the frames every mesh has.
 pub(crate) const MATERIAL_BINDING_VERTEX_FRAMES: u32 = 2;
+/// It casts no directional shadow (`asset::Material::casts_directional_shadow`
+/// off), set when it is added: a directional light's shadow ray passes its
+/// triangles (scene_rays_predicate.wgsl), as the cascades' lists leave its
+/// meshes out (`scene::materials::Material::casts_directional_shadow`).
+pub(crate) const MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW: u32 = 4;
 
 /// The WGSL twins of the encoding.
 #[cfg(test)]
@@ -158,6 +164,10 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
         (
             "MATERIAL_BINDING_VERTEX_FRAMES",
             MATERIAL_BINDING_VERTEX_FRAMES,
+        ),
+        (
+            "MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW",
+            MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW,
         ),
         ("MATERIAL_FIRST_MORE_SLOT", material::FIRST_MORE_SLOT as u32),
         (

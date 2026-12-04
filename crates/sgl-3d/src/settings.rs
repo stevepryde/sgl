@@ -581,7 +581,9 @@ pub struct Settings {
     /// blended surfaces, reflections and the lights the rays leave out.
     /// Without hardware ray tracing the maps shadow everything
     /// (`Renderer::ray_traced_shadows_in_effect`): a software trace of these
-    /// rays cost too much to offer.
+    /// rays cost too much to offer. While they are in effect, primary
+    /// raster retains full detail to match ray geometry, as under
+    /// world-space reflections (`Scene::set_mesh_lods`).
     pub ray_traced_shadows: bool,
     /// How ray-traced shadows are denoised while they run; no effect
     /// without them.

@@ -336,8 +336,9 @@ them through unrefracted. A probe captured on an
   way. A mesh holds at most 65,536 sections.
   `Scene::set_mesh_lods` registers up to 8 authored coarser chunks a mesh
   ([spatial mesh LOD](../README.md#spatial-mesh-lod)). While world-space
-  reflections run, primary draws retain full detail to match their ray geometry;
-  turning them off restores primary LOD selection. Coplanar surfaces of
+  reflections run or ray-traced shadows are in effect, primary draws retain
+  full detail to match their ray geometry; with both off, primary LOD
+  selection returns. Coplanar surfaces of
   different draws have no defined winner at equal depth: give an overlay a
   depth offset or make it a decal. Two-phase occlusion culling of the
   camera's opaque and masked geometry is opt-in
@@ -554,8 +555,11 @@ Environment and probe specular always apply. On top of them:
   or spot light's `radius`, the directional light's `angular_diameter`),
   each denoised by AMD's FidelityFX shadow denoiser, in fewer passes at
   `Settings::ray_traced_shadow_quality` Low, reaching beyond the directional
-  shadow's distance; the fog, blended surfaces and reflections keep the
-  maps, and without hardware ray tracing the maps shadow everything.
+  shadow's distance; a material with `casts_directional_shadow` off casts
+  none from the directional light, as under the maps; the fog, blended
+  surfaces and reflections keep the maps, and without hardware ray tracing
+  the maps shadow everything. Meshes with levels of detail draw at full
+  detail while they are in effect.
   `Renderer::ray_traced_shadows_in_effect` reports it.
   [Hardware ray tracing](../README.md#hardware-ray-tracing).
 - **Contact shadows** (opt-in, `Settings::contact_shadows`: `Short`,

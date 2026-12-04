@@ -3003,3 +3003,46 @@ Use the [current specs](README.md) for implementation and the
   Rationale: the fix is the average's own definition, and the weight and
   the exposure are the ones the references use, chosen by what each form
   passes of a firefly, a thin emitter and a wide one.
+
+- **D-114** Decision, 2026-12-05 (#951): a ray-traced shadow ray toward a
+  point or spot light with a size ends on the disc of the light's radius
+  through its centre that faces the receiver, where Wicked Engine's ends on
+  the half of the light's sphere facing away from the receiver (4323a33c
+  `screenspaceshadowCS.hlsl` 126 and 187: `hemispherepoint_cos` about the
+  direction from the surface to the light), a departure from the port
+  under RD-2. The dynamic GI visibility ray, which draws its end the same
+  way (S3D-5), follows.
+  Wicked's ray runs up to the radius beyond the centre, so whatever stands
+  in that half of the sphere, a bracket, a ceiling panel or the lamp's own
+  housing, is met from in front of the light: a closed box is left by a
+  back face, which the shadow side policy stops at, and a double-sided
+  surface stops the ray on either side. The light's own maps, projected
+  from its centre, never show such a caster. A game sets the radius for
+  softness and `FrameInput::shadow_softness` scales it, so the sphere is
+  often larger than the fixture it sits in.
+  Measured on the fixture of `a_box_behind_a_sized_light_does_not_shadow_it`
+  (a closed box 0.5 m square whose underside is 0.1 m above the centre of a
+  light of radius 0.3 m; Metal's candidate form): 465 of the 588 floor
+  texels under the light held it shadowed in one frame before, none in
+  three frames after. The rays are as many as before and none is longer.
+  The disc is the cosine-weighted hemisphere's own projection, so the
+  directions are Wicked's to within the depth its hemisphere adds, and the
+  penumbra oracles hold with the disc's points; a ray ends at the centre's
+  distance, as the maps' projection does.
+  Rejected: the half of the sphere that faces the receiver, the emitter's
+  visible side, since from a receiver within the radius of the centre,
+  which a scaled radius reaches, its points lie behind the receiver and
+  the ray turns away from the light.
+  Not taken from the same audit: Wicked's early-out where the drawn
+  direction falls below the surface (109–112, 141–144 and 200–203: the
+  surface's `NdotL` of the perturbed `L`). SGL3D decides a light's reach
+  from its centre with its size as the margin (`light_faces`), never
+  narrower than the lighting's, whose sized lights take a representative
+  point; counting those rays as shadowed would darken, on every surface,
+  the band near the terminator that the lighting still lights, a change of
+  look that is the owner's to judge (RD-5). Today they differ from Wicked
+  only on open geometry: a closed receiver's own back faces stop them.
+  Accepted limits: what stands in the half of the sphere nearer the
+  receiver still occludes where the side policy takes it; the directional
+  light's draw keeps Wicked's hemisphere, which only narrows its disc, by
+  under half a percent at the sun's size.

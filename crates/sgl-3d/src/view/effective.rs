@@ -280,4 +280,16 @@ impl Effective {
         (fog.is_some() || self.aerial_perspective)
             .then(|| crate::shading::fog::FogLayout::new(fog, self.aerial_perspective))
     }
+
+    /// Whether the camera's primary draws keep every mesh's base level:
+    /// while rays leave its surfaces, world-space reflections' or
+    /// ray-traced shadows', which trace the base level alone (the
+    /// architecture's *Primary ray receivers*). Ray-traced shadows count
+    /// while they are in effect, as prepare and the outline read it before
+    /// the frame narrows them to whether a light holds a slot
+    /// (`renderer::effective::shadow_stages`), so a light that takes or
+    /// leaves a slot switches no level (the register's M-13).
+    pub fn base_primary_geometry(&self) -> bool {
+        self.world_space != WorldSpaceReflections::Off || self.ray_traced_shadows
+    }
 }

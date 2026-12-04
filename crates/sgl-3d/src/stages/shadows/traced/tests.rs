@@ -1659,6 +1659,15 @@ fn hemisphere_point(normal: DVec3, u: f64, v: f64) -> DVec3 {
     tangent * (phi.cos() * sin_theta) + binormal * (phi.sin() * sin_theta) + normal * cos_theta
 }
 
+/// The point of the unit disc about the origin facing along unit `toward`
+/// that `u` and `v` draw, as light_surface.wgsl's light_ray_end draws a
+/// point or spot light's: the hemisphere's point less its height above the
+/// disc.
+fn disc_point(toward: DVec3, u: f64, v: f64) -> DVec3 {
+    let point = hemisphere_point(toward, u, v);
+    point - toward * point.dot(toward)
+}
+
 /// The share of the rays toward a light, over a stratified grid of the
 /// draws light_surface.wgsl makes, that `blocks` grown by `grow` leave
 /// clear from `position`; `ray` gives each draw's direction and length.
@@ -1878,7 +1887,7 @@ fn a_light_with_a_size_softens_its_shadow() {
     let last = &last;
     let centre = point(0.8).position.as_dvec3();
     let point_penumbrae = penumbrae(last, &camera, &[slab], |position, u, v| {
-        let end = centre + hemisphere_point((centre - position).normalize(), u, v) * 0.8;
+        let end = centre + disc_point((centre - position).normalize(), u, v) * 0.8;
         let to = end - position;
         (to.normalize(), to.length())
     });
@@ -1966,10 +1975,10 @@ fn a_light_with_a_size_softens_its_shadow() {
 
 /// The analytic share of a point light of `radius` about `centre` that
 /// `blocks` leave clear from `position`: `lit_share` over the points
-/// light_surface.wgsl draws on its sphere.
+/// light_surface.wgsl draws on the light's disc facing `position`.
 fn point_lit_share(blocks: &[Block], (centre, radius): (DVec3, f64), position: DVec3) -> f64 {
     lit_share(blocks, 0., position, |u, v| {
-        let end = centre + hemisphere_point((centre - position).normalize(), u, v) * radius;
+        let end = centre + disc_point((centre - position).normalize(), u, v) * radius;
         let to = end - position;
         (to.normalize(), to.length())
     })
@@ -2196,7 +2205,7 @@ fn a_local_light_s_traced_penumbra_follows_the_shadow_softness() {
         };
         let scaled = f64::from(radius * softness);
         let oracle = penumbrae(&first, &camera, &[slab], |position, u, v| {
-            let end = centre + hemisphere_point((centre - position).normalize(), u, v) * scaled;
+            let end = centre + disc_point((centre - position).normalize(), u, v) * scaled;
             let to = end - position;
             (to.normalize(), to.length())
         });
@@ -3132,6 +3141,7 @@ fn a_normal_mapped_surface_does_not_shadow_itself() {
     }
 }
 
+mod casters;
 mod history;
 
 // Plausible defects (B-4 and B-27 of the 2026-11-18 history audit, S-25):

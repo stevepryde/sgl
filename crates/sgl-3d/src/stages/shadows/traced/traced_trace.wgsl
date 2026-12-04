@@ -1,7 +1,8 @@
 // The ray-traced shadow trace (the architecture's Ray-traced shadows): per
 // pixel of half the render size, one visibility ray toward each slot's
 // light that reaches the surface, through the scene ray function set of
-// the hardware path (scene_segment_visible under SCENE_SIDES_SHADOW), into
+// the hardware path (scene_segment_visible under SCENE_SIDES_SHADOW, and
+// under SCENE_SIDES_DIRECTIONAL_SHADOW toward the directional light), into
 // the slot's bit of its 8×4 tile's mask, which AMD's denoiser reads.
 // Group 0 is the camera's lit group (its frame's directional lights and
 // the scene's lights), group 1 the scene's, group 3 the stage's own with
@@ -37,7 +38,13 @@
 // (traced_block_choice), where Wicked samples depth linearly between four
 // and its normals at pixel 2q; the side policy and
 // cut-out texels are the shared predicate's, where Wicked's query culls
-// front faces and alpha-tests candidates; a pixel the G-buffer drew
+// front faces and alpha-tests candidates; a material that casts no
+// directional shadow (asset::Material::casts_directional_shadow) is passed
+// by the directional light's rays under that predicate
+// (SCENE_SIDES_DIRECTIONAL_SHADOW), as the cascades draw none of it, where
+// Wicked's caster flag is an object's, for every light, in its instance
+// mask (4323a33c wiScene.cpp 4766–4773, IsCastingShadow); a pixel the
+// G-buffer drew
 // nothing lit at (an unlit material) casts nothing and is the sky to the
 // passes after, which Wicked, without unlit pixels, traces; the draw on
 // the light is a hash of the pixel and the frame (hash.wgsl), where Wicked
@@ -184,7 +191,7 @@ fn traced_visible(key:u32,untraced:bool,position:vec3<f32>,normal:vec3<f32>,coat
   }
   let direction=directional_ray_direction(to_light,light.disc_radius*frame.shadow_softness,random);
   let origin=traced_ray_origin(position,normal,coat_normal,direction);
-  return scene_segment_visible(origin,direction,TRACED_T_MIN,TRACED_FAR,SCENE_SIDES_SHADOW);
+  return scene_segment_visible(origin,direction,TRACED_T_MIN,TRACED_FAR,SCENE_SIDES_DIRECTIONAL_SHADOW);
  }
  if key>=arrayLength(&lights) {
   return false;

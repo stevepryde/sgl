@@ -27,7 +27,9 @@ enable wgpu_ray_query;
 // queries examine. A ray re-traces past every rejected triangle in front
 // of the one it stops at: a back face of a single-sided closed mesh the
 // ray starts inside, a blended mesh of a mixed model, a hidden group's
-// triangle, its receiver's own triangle, the interval's open end and,
+// triangle, a triangle of a material that casts no directional shadow
+// (a directional light's shadow ray), its receiver's own triangle, the
+// interval's open end and,
 // under the baseline form, a cut-out texel of a masked deforming instance
 // (masked models that do not deform are on the portable walk, with its own
 // cap); a visibility ray whose first, any-hit look is rejected takes one

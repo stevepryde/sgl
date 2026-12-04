@@ -1,17 +1,23 @@
 // Where a ray toward a light ends on it (the architecture's Ray-traced
 // shadows), which ray-traced shadows and the dynamic GI volume's visibility
-// rays draw alike (S3D-5): a point of a point or spot light's sphere of its
-// radius, a point of a rectangle's face, or a direction within a
-// directional light's disc. A size of 0 is the light's centre or
-// direction: a hard shadow.
+// rays draw alike (S3D-5): a point of the disc of a point or spot light's
+// radius that faces the receiver, a point of a rectangle's face, or a
+// direction within a directional light's disc. A size of 0 is the light's
+// centre or direction: a hard shadow.
 //
 // Ports Wicked Engine 2ff1d9e's screenspaceshadowCS.hlsl 104–106, 124–127,
 // 153–159 and 186–188 under RTSHADOW, with get_tangentspace and
 // hemispherepoint_cos from globals.hlsli 1452–1478 (MIT,
 // src/LICENSE-wicked.txt). Changed: a directional light's spread is its
 // disc's radius at unit distance, the tangent of half its angular
-// diameter, where Wicked takes the light's radius in direction units; and
-// SGL3D's lights have no capsule length.
+// diameter, where Wicked takes the light's radius in direction units;
+// SGL3D's lights have no capsule length; and a point or spot light's ray
+// ends on the disc through its centre that faces the receiver, where
+// Wicked's ends on the half of its sphere facing away (4323a33c 126, 187:
+// the hemisphere about the direction from the surface to the light), up to the
+// radius beyond the centre, so that whatever stands in that half of the
+// sphere, a bracket, a ceiling or the lamp's own housing, shadowed the
+// light from in front of it (D-114, light_ray_end).
 // An orthonormal basis about unit `normal`: Wicked's get_tangentspace, its
 // rows the columns here, so that the basis times a vector is HLSL's mul of
 // the vector by Wicked's matrix.
@@ -30,8 +36,13 @@ fn hemispherepoint_cos(u:f32,v:f32)->vec3<f32> {
  return vec3(cos(phi)*sin_theta,sin(phi)*sin_theta,cos_theta);
 }
 // The point of scene light `light` a ray from `position` ends at, drawn by
-// `random` in [0, 1]²: a rectangle's face, or a point or spot light's
-// sphere, on the hemisphere about the direction from `position` toward it.
+// `random` in [0, 1]²: a rectangle's face, or the disc of a point or spot
+// light's radius through its centre, facing `position`, uniformly: the
+// cosine-weighted hemisphere's projection, so the directions are those
+// Wicked draws to within the depth its hemisphere adds, and the ray ends
+// at the centre's distance, where the light's shadow maps, projected from
+// its centre, end too. A ray therefore never runs behind the light, and
+// none turns back toward a receiver within the radius of the centre.
 fn light_ray_end(light:Light,position:vec3<f32>,random:vec2<f32>)->vec3<f32> {
  if light.shape==LIGHT_RECT {
   return light.position+light.half_width*(random.x*2.-1.)+light_rect_half_height(light)*(random.y*2.-1.);
@@ -40,7 +51,8 @@ fn light_ray_end(light:Light,position:vec3<f32>,random:vec2<f32>)->vec3<f32> {
  if light.radius<=0. || dot(toward,toward)<=0. {
   return light.position;
  }
- return light.position+get_tangentspace(normalize(toward))*hemispherepoint_cos(random.x,random.y)*light.radius;
+ let draw=hemispherepoint_cos(random.x,random.y);
+ return light.position+get_tangentspace(normalize(toward))*vec3(draw.xy,0.)*light.radius;
 }
 // The visibility ray from `position` toward the point of scene light
 // `light` that `random` draws (light_ray_end), for a ray that starts

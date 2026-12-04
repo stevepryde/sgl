@@ -417,9 +417,12 @@ impl Prepare {
         let mut camera_cull = camera_cull(&camera_view, render_size, mask, cull);
         // Ray receivers must draw the triangles the BVH/BLAS traces. A
         // displacement error bound cannot bound a grazing ray's self-hit
-        // distance, so keep base primary geometry on both builders while
-        // world-space reflections run (NVIDIA's matching raster/ray LOD).
-        if world_space {
+        // distance, nor keep a shadow ray that starts on a coarser level
+        // inside the base one from that level's back faces, so keep base
+        // primary geometry on both builders while world-space reflections
+        // or ray-traced shadows run (NVIDIA's matching raster/ray LOD).
+        let base_geometry = effective.base_primary_geometry();
+        if base_geometry {
             camera_cull.flags &= !crate::shading::culling::CULL_LOD;
         }
         views.camera.list.prepare(
@@ -431,7 +434,7 @@ impl Prepare {
             views.reflected.map(|reflected| reflected.reflector),
         );
         views.camera.built(started);
-        let lod = if world_space {
+        let lod = if base_geometry {
             None
         } else {
             LodSelector::new(camera.view, camera.projection, render_size)
