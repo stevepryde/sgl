@@ -2,9 +2,32 @@
 
 The WGSL shader ports Three.js 0.185.1's
 `examples/jsm/tsl/display/SMAANode.js`; the port was first made in Hyperdrive,
-before SGL3D was extracted from it. It retains Three's color-edge detection,
-the upstream area and search lookup tables, and neighborhood blending. No
-temporal samples, history or jitter are involved.
+before SGL3D was extracted from it. It retains Three's color-edge detection
+and the upstream area and search lookup tables. No temporal samples, history
+or jitter are involved.
+
+Three places follow SMAA 2.8's `SMAA.hlsl` (iryoku/smaa 27fad0b) where
+Three's port, of SMAA 2.7, differs ([D-105](../../../../../../specs/decisions.md)):
+
+- **Search table addressing.** `search_length` addresses the centre of the
+  fetched edges' texel in the 66×33 table (`SMAASearchLength`'s scale and
+  bias, for the uncropped table). Three's `bias + e.x * 0.5` puts a left
+  search that fetched crossing edges at all four texels on the boundary
+  between the table's halves, where the point sampler returns the right
+  searches' first texel: a last step of 2 pixels for a line the crossing
+  edge stops after 1.
+- **Targets and the edge mask.** The edges are RG8, the weights RGBA8, the
+  area atlas RG8 and the search table R8, `SMAA.hlsl`'s formats, and an
+  8-bit stencil masks the weight pass (usage note 9): edge detection
+  discards a pixel under the threshold and marks the rest, and the weight
+  pass runs only on marked pixels. The stencil states are Bevy 9d12036's
+  (`crates/bevy_anti_alias/src/smaa/mod.rs`). The three scene-size targets
+  take 7 bytes a scene pixel.
+- **Neighborhood blending.** `SMAANeighborhoodBlendingPS`: a pixel crossed
+  by a line on each of two opposite sides, as a line one pixel wide is,
+  takes from both neighbours, each by its own weight and in proportion to
+  it, in the same two fetches. Three's blend took from the heavier side
+  alone, and from the upper or left one where they weighed the same.
 
 `Settings::smaa_quality` chooses SMAA 2.8's preset (`SMAA.hlsl`
 `SMAA_PRESET_*`, iryoku/smaa 27fad0b) as the detection and weight
@@ -50,8 +73,8 @@ whose views never run SMAA holds none. Call
 `resize(width, height)` when target size changes and `set_quality` when the
 preset does, which rebuilds the detection and weight pipelines.
 `encode(device, encoder, input, output, timing)` performs
-edge detection, weight calculation, and blending, making the scene-size edge
-and weight targets on its first call at a size; `release` frees them while
+edge detection, weight calculation, and blending, making the scene-size edge,
+mask and weight targets on its first call at a size; `release` frees them while
 SMAA does not run, as does a resize. Input and output must be
 distinct equally sized views; input must be filterable and texture-bindable.
 Input is tone-mapped, display-linear colour (RGBA16F at the scene size, before
@@ -111,7 +134,8 @@ absolute diagonal coverage error fell from 7614.14 to 5358.38 at 128×96 (29.6%)
 and from 10919.18 to 7355.44 after resizing to 192×128 (32.6%). These figures
 establish the isolated filter's behavior; they do not establish Windows/Linux
 GPU acceptance. On 2026-10-10, with the fixture in RGBA16F and edges detected
-on the sRGB encoding, Medium gave 5359.61 and 7357.51.
+on the sRGB encoding, Medium gave 5359.61 and 7357.51. On 2026-12-05, with
+`SMAA.hlsl`'s search addressing, formats and blending, 5359.61 and 7358.30.
 
 The exposure check presents a diagonal 16 times brighter under an exposure 16
 times lower, and the reverse, and requires the same antialiased image as the
@@ -132,4 +156,34 @@ the opposite answers. It checks edge decisions, not captured-image digests.
 
 ```sh
 cargo test -p sgl-3d --lib color_local_contrast_matches_reference_pixel_pairs
+```
+
+The search-length GPU test draws `search_length` for all 256 combinations of
+edges a search's fetch can read, each way, and for the same fetches a quarter
+of a table texel off, and requires the lengths of the table's generator
+(`Scripts/SearchTex.py`, `deltaLeft` and `deltaRight`).
+
+```sh
+cargo test -p sgl-3d --lib search_length_is_the_generators_for_every_fetch
+```
+
+Two mask tests draw the frame's own pipelines into targets they read. Edge
+detection must mark exactly the pixels a stepped boundary gives an edge, and
+none across a step under the threshold. The weight pass must write nothing
+under an unmarked mask, and under a mask marked everywhere give exactly the
+weights the frame gave: the mask changes no weight.
+
+```sh
+cargo test -p sgl-3d --lib edge_detection_marks_only_the_pixels_with_an_edge
+cargo test -p sgl-3d --lib the_weight_pass_runs_only_where_the_mask_is_marked
+```
+
+The thin-line test blends a white dash one pixel high between a row without
+red and a row without green. The image is its own mirror image with red and
+green exchanged, so the result must be too, and blue, 1 everywhere, must stay
+1: blending from one side fails the first, shares that do not sum to 1 the
+second.
+
+```sh
+cargo test -p sgl-3d --lib a_line_one_pixel_wide_blends_with_both_sides_alike
 ```

@@ -1522,7 +1522,9 @@ exposure does not change which edges it finds. It runs at
 Low, Medium (the default), High and Ultra. They search up to 4, 8, 16 and
 32 steps of two pixels each way along an edge, at a contrast threshold in
 sRGB-encoded display colour of 0.15, 0.1, 0.1 and 0.05; High and Ultra also
-detect diagonal lines and corners.
+detect diagonal lines and corners. While it runs it holds 7 bytes a scene
+pixel beside the tone-mapped scene and its output, and computes blending
+weights only for the pixels with an edge.
 
 ### FSR
 

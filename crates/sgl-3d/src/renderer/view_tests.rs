@@ -355,11 +355,12 @@ fn smaa_tables_upload_once_for_the_first_view_that_may_run_smaa() {
         &mut [&mut second, &mut first],
         &smaa,
     );
-    // Beside the tables, each view's SMAA writes its own inverse size, two
-    // f32s, when it first runs.
+    // The area atlas holds two bytes a texel and the search table one
+    // (SMAA.hlsl's RG8 and R8). Beside the tables, each view's SMAA writes
+    // its own inverse size, two f32s, when it first runs.
     assert_eq!(
         uploads(&started),
-        (2 + 2, 4 * (160 * 560 + 66 * 33) + 2 * 8),
+        (2 + 2, 2 * 160 * 560 + 66 * 33 + 2 * 8),
         "both tables, once, for the renderer's views"
     );
 }

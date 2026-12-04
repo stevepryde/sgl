@@ -868,6 +868,9 @@ Stages run in one order, written in one place in `renderer`:
    and centre-to-top-top local contrasts; the luma detector's neighbour-to-
    next-neighbour pairs are a different algorithm (see the
    [SMAA provenance](../crates/sgl-3d/src/stages/post/smaa/README.md)).
+   Its scene-size targets are `SMAA.hlsl`'s: RG8 edges, RGBA8 weights and an
+   8-bit stencil that edge detection marks and the weight pass runs under,
+   held only while SMAA runs ([D-105](decisions.md)).
    With `Settings::upscaling` set to `Upscaling::On` and a scene smaller
    than the output, the same post stage runs AMD FSR1 EASU on the
    tone-mapped scene, after SMAA when selected and before the final pass.

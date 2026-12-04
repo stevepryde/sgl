@@ -2538,3 +2538,31 @@ Use the [current specs](README.md) for implementation and the
   top, against 2020 before.
   Rationale: an edge is crossed along its own normal, so what the body
   gains over its request is what the edge needs and is never a run.
+
+- **D-105** Decision, 2026-12-05 (#974): SMAA follows SMAA 2.8's `SMAA.hlsl`
+  (iryoku/smaa 27fad0b) in three places where Three.js's port of SMAA 2.7,
+  which SGL's began as, differs. `search_length` addresses the centre of its
+  texel in the search table, where Three's address returned the right
+  searches' first length to a left search that fetched crossing edges at all
+  four texels, one pixel too far. The edges, weights, area atlas and search
+  table are RG8, RGBA8, RG8 and R8, and an 8-bit stencil that edge detection
+  marks masks the weight pass (usage note 9), with Bevy 9d12036's stencil
+  states. Neighbourhood blending is `SMAANeighborhoodBlendingPS`: a pixel
+  with a line on each of two opposite sides takes from both, in proportion
+  to their weights, where Three's took from the heavier side and from the
+  upper or left one at equal weights, so a line one pixel wide was smoothed
+  on one side only.
+  Rejected: discarding again after local contrast adaptation, which no
+  reference does and which would mark a few pixels fewer for no change in
+  the image; keeping the mask after the weight pass, which a tile-based GPU
+  would then store every frame for nothing to read; `Depth24PlusStencil8`,
+  three more bytes a pixel for a depth nothing tests.
+  Cost on an Apple M5 at 3840x2160, 200 frames by whole-run wall time on
+  slanted stripes with edges on about 2% of pixels, each build run alone:
+  Medium 1.03 ms a frame against 1.12, Ultra 1.09 against 1.27. The targets
+  hold 7 bytes a scene pixel against 16 (58 MB against 133 at that size),
+  and the two tables 181 KB against 367. A weight is now one of 256 levels,
+  as the reference's is.
+  Rationale: each is the reference's own, the first a defect in the port
+  and the others what the reference and Bevy do for less memory and work
+  and an even result on thin lines.

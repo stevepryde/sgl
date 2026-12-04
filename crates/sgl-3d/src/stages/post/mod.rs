@@ -21,7 +21,7 @@
 //! target, the sharpening input, and the output. The diagnostic output-size
 //! tone-mapped target exists only while capture is enabled, and holds the
 //! final image, sharpened where sharpening runs, undithered. The tone-mapped
-//! scene, antialiased and SMAA's edge and weight targets are made the first
+//! scene, antialiased and SMAA's edge, mask and weight targets are made the first
 //! frame SMAA runs at the scene size; SMAA's own are released when it stops.
 //! The output-size sharpening input is made the first frame that sharpens
 //! without SMAA's or EASU's output at the output size to read, and released

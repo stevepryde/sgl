@@ -1,5 +1,7 @@
 // SMAA 1x, color edge detection, at the preset the pipeline constants set.
-// Port of Three.js SMAANode.js (SMAA 1x Medium). The presets are SMAA.hlsl's
+// Port of Three.js SMAANode.js (SMAA 1x Medium), with SMAA.hlsl's own search
+// table addressing (SMAASearchLength), edge mask (usage note 9) and two-sided
+// SMAANeighborhoodBlendingPS in place of Three's. The presets are SMAA.hlsl's
 // (iryoku/smaa 27fad0b, SMAA_PRESET_*): each one's threshold and search
 // steps, and for High and Ultra its diagonal and corner detection
 // (SMAADecodeDiagBilinearAccess, SMAASearchDiag1 and 2, SMAAAreaDiag,
@@ -90,23 +92,36 @@ fn difference(a: vec3<f32>, b: vec3<f32>) -> f32 {
     let d = abs(a-b);
     return max(d.r, max(d.g,d.b));
 }
-@fragment fn detect(v: Varyings) -> @location(0) vec4<f32> {
+@fragment fn detect(v: Varyings) -> @location(0) vec2<f32> {
     let uv = v.uv;
     let c = encoded(uv);
     let d = vec2<f32>(difference(c, encoded(v.o0.xy)),
                       difference(c, encoded(v.o0.zw)));
     var e = step(vec2<f32>(SMAA_THRESHOLD), d);
-    if dot(e,vec2<f32>(1.0)) == 0.0 { return vec4<f32>(0.0); }
+    // A pixel without an edge keeps the cleared target and is left out of
+    // the pass's stencil mark, so `calculate` does not run on it (SMAA.hlsl
+    // usage note 9; its SMAAColorEdgeDetectionPS discards here).
+    if dot(e,vec2<f32>(1.0)) == 0.0 { discard; }
     let right = difference(c,encoded(v.o1.xy));
     let bottom = difference(c,encoded(v.o1.zw));
     let left2 = difference(c,encoded(v.o2.xy));
     let top2 = difference(c,encoded(v.o2.zw));
     let largest = max(max(d.x,d.y),max(max(right,bottom),max(left2,top2)));
     e *= step(vec2<f32>(0.5*largest),d);
-    return vec4<f32>(e,0.0,0.0);
+    return e;
 }
+// SMAASearchLength for the uncropped 66x33 table: how far a search's last
+// step went (0, 1 or 2 pixels), from the edges `e` it fetched. The fetch
+// takes 33 values each way, texel 32 * e; the left searches' table is the
+// left half (`bias` 0) and the right searches' the right (`bias` 0.5). The
+// texel's centre is addressed, as SMAA.hlsl's scale and bias do: Three's
+// `bias + e.x * 0.5` puts a left search's `e.x` of 1, crossing edges at all
+// four fetched texels, on the boundary with the right half, whose first
+// texel a point sampler then returns.
+const SEARCH_SIZE = vec2<f32>(66.0, 33.0);
 fn search_length(e: vec2<f32>, bias: f32) -> f32 {
-    return 255.0 * textureSampleLevel(search,point_sampler,vec2<f32>(bias+e.x*0.5,e.y),0.0).r;
+    let texel = vec2<f32>(bias * SEARCH_SIZE.x, 0.0) + 32.0 * e + 0.5;
+    return 255.0 * textureSampleLevel(search,point_sampler,texel / SEARCH_SIZE,0.0).r;
 }
 // Keep upstream arithmetic sequencing; collecting these corrections changes
 // subtexel lookup rounding and can flip the final neighborhood direction.
@@ -339,15 +354,26 @@ fn detect_vertical_corner_pattern(weights: vec2<f32>, coords: vec4<f32>, d: vec2
     }
     return w;
 }
+// SMAANeighborhoodBlendingPS (SMAA.hlsl, iryoku/smaa 27fad0b): a pixel
+// crossed by a line on each of two opposite sides takes from both
+// neighbours, each by its own weight and in proportion to it, where Three's
+// blend (SMAA 2.7's) took from the heavier side alone. Each of the two
+// fetches is offset from the pixel's centre by its weight, so the linear
+// sampler mixes the pixel with that neighbour.
 @fragment fn blend(v: Varyings) -> @location(0) vec4<f32> {
     let px = inverse_size;
     let uv = v.uv;
     let center = textureSampleLevel(weights,linear_sampler,uv,0.0);
-    let a = vec4<f32>(center.r,
+    // Toward the right, below, the left and above.
+    let a = vec4<f32>(textureSampleLevel(weights,linear_sampler,v.o1.xy,0.0).a,
         textureSampleLevel(weights,linear_sampler,v.o1.zw,0.0).g,
-        center.b,textureSampleLevel(weights,linear_sampler,v.o1.xy,0.0).a);
+        center.b,center.r);
     if dot(a,vec4<f32>(1.0))<0.00001 { return color(uv); }
-    var offset = vec2<f32>(select(-a.b,a.a,a.a>a.b),select(-a.r,a.g,a.g>a.r));
-    if abs(offset.x)>abs(offset.y) { offset.y=0.0; } else { offset.x=0.0; }
-    return mix(color(uv),color(uv+sign(offset)*px),max(abs(offset.x),abs(offset.y)));
+    // The axis holding the heaviest weight.
+    let horizontal = max(a.x,a.z)>max(a.y,a.w);
+    let offset = select(vec4<f32>(0.0,a.y,0.0,a.w),vec4<f32>(a.x,0.0,a.z,0.0),horizontal);
+    var share = select(a.yw,a.xz,horizontal);
+    share /= dot(share,vec2<f32>(1.0));
+    let coord = offset*vec4<f32>(px,-px)+uv.xyxy;
+    return share.x*color(coord.xy)+share.y*color(coord.zw);
 }

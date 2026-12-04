@@ -1,7 +1,8 @@
-//! Deterministic SMAA 1x at SMAA 2.8's quality presets; Medium matches the
-//! browser's Three.js SMAANode. Input is tone-mapped, display-linear colour,
-//! whose sRGB encoding edges are detected on; HUD follows output. See README.md and the adjacent upstream
-//! licenses for shader/atlas provenance.
+//! Deterministic SMAA 1x at SMAA 2.8's quality presets; Medium is Three.js's
+//! SMAANode with SMAA 2.8's search table addressing, edge mask and two-sided
+//! blending. Input is tone-mapped, display-linear colour, whose sRGB
+//! encoding edges are detected on; HUD follows output. See README.md and the
+//! adjacent upstream licenses for shader/atlas provenance.
 use crate::settings::SmaaQuality;
 use crate::view::compile::{Compiled, Compiler, Creation, Creator, SharedModule};
 
@@ -19,6 +20,23 @@ pub(crate) const CALCULATE_VERTEX_ENTRY: &str = "calculate_vertex";
 pub(crate) const BLEND_ENTRY: &str = "blend";
 pub(crate) const BLEND_VERTEX_ENTRY: &str = "blend_vertex";
 
+/// The targets' formats, SMAA.hlsl's: two edge flags, four blending
+/// weights, and the stencil that masks the weight pass (usage notes 1 and
+/// 9), as Bevy's port holds them.
+const EDGES: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
+const WEIGHTS: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const MASK: wgpu::TextureFormat = wgpu::TextureFormat::Stencil8;
+/// The stencil value of a pixel edge detection kept.
+const MARKED: u32 = 1;
+
+/// How a pass uses the edge mask: edge detection marks the pixels it does
+/// not discard, and the weight pass runs only on those.
+#[derive(Clone, Copy)]
+enum Mask {
+    Mark,
+    Only,
+}
+
 struct Bindings {
     input: wgpu::TextureView,
     groups: [wgpu::BindGroup; 3],
@@ -26,14 +44,18 @@ struct Bindings {
 /// What SMAA holds at the scene size, only while it runs.
 struct Targets {
     edges: wgpu::TextureView,
+    /// `MARKED` where edge detection kept the pixel, in the frame's
+    /// first two passes.
+    mask: wgpu::TextureView,
     weights: wgpu::TextureView,
     inverse_size: wgpu::Buffer,
 }
 impl Targets {
     fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
         Self {
-            edges: target(device, size, "SMAA color edges"),
-            weights: target(device, size, "SMAA neighborhood weights"),
+            edges: target(device, size, EDGES, "SMAA color edges"),
+            mask: target(device, size, MASK, "SMAA edge mask"),
+            weights: target(device, size, WEIGHTS, "SMAA neighborhood weights"),
             inverse_size: inverse_size(device, size),
         }
     }
@@ -92,7 +114,17 @@ fn preset(quality: SmaaQuality) -> [(&'static str, f64); 6] {
     ]
 }
 
-fn target(device: &wgpu::Device, size: [u32; 2], label: &str) -> wgpu::TextureView {
+fn target(
+    device: &wgpu::Device,
+    size: [u32; 2],
+    format: wgpu::TextureFormat,
+    label: &str,
+) -> wgpu::TextureView {
+    let sampled = if format == MASK {
+        wgpu::TextureUsages::empty()
+    } else {
+        wgpu::TextureUsages::TEXTURE_BINDING
+    };
     device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
@@ -104,9 +136,9 @@ fn target(device: &wgpu::Device, size: [u32; 2], label: &str) -> wgpu::TextureVi
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
+                | sampled
                 | if cfg!(test) {
                     wgpu::TextureUsages::COPY_SRC
                 } else {
@@ -135,26 +167,44 @@ impl Tables {
     /// If the embedded PNGs do not decode, which every SMAA test rules out.
     pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         Self {
-            area: lookup(device, queue, include_bytes!("area.png"), "SMAA area atlas"),
+            area: lookup(
+                device,
+                queue,
+                include_bytes!("area.png"),
+                wgpu::TextureFormat::Rg8Unorm,
+                "SMAA area atlas",
+            ),
             search: lookup(
                 device,
                 queue,
                 include_bytes!("search.png"),
+                wgpu::TextureFormat::R8Unorm,
                 "SMAA search atlas",
             ),
         }
     }
 }
 
+/// The PNG `bytes`' first channels as a texture of `format`, R8 or RG8:
+/// the area atlas holds two areas and the search table one length
+/// (SMAA.hlsl's AreaTex.h and SearchTex.h, RG8 and R8).
 fn lookup(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     bytes: &[u8],
+    format: wgpu::TextureFormat,
     label: &str,
 ) -> wgpu::TextureView {
+    let channels = format.components() as usize;
     let pixels = image::load_from_memory(bytes)
         .expect("SMAA's embedded lookup tables decode")
         .to_rgba8();
+    let texels: Vec<u8> = pixels
+        .as_raw()
+        .chunks_exact(4)
+        .flat_map(|texel| &texel[..channels])
+        .copied()
+        .collect();
     let size = wgpu::Extent3d {
         width: pixels.width(),
         height: pixels.height(),
@@ -166,17 +216,17 @@ fn lookup(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format,
         usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     crate::counters::write_texture(
         queue,
         texture.as_image_copy(),
-        pixels.as_raw(),
+        &texels,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(size.width * 4),
+            bytes_per_row: Some(size.width * channels as u32),
             rows_per_image: Some(size.height),
         },
         size,
@@ -185,7 +235,7 @@ fn lookup(
 }
 
 /// A pipeline of `shader`'s `vertex_entry` and `entry` into `format`, with
-/// its pipeline `constants`.
+/// its pipeline `constants`, using the edge mask as `mask` says.
 fn pipeline(
     creator: &Creator<'_>,
     shader: &wgpu::ShaderModule,
@@ -193,7 +243,24 @@ fn pipeline(
     vertex_entry: &str,
     format: wgpu::TextureFormat,
     constants: &[(&str, f64)],
+    mask: Option<Mask>,
 ) -> Creation<wgpu::RenderPipeline> {
+    // Bevy 9d12036's SMAA stencil states (`bevy_anti_alias/src/smaa/mod.rs`):
+    // the first pass replaces the stencil with the reference where a
+    // fragment is not discarded, and the second passes only where it finds
+    // the reference and writes nothing.
+    let face = mask.map(|mask| match mask {
+        Mask::Mark => wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::Always,
+            fail_op: wgpu::StencilOperation::Replace,
+            depth_fail_op: wgpu::StencilOperation::Replace,
+            pass_op: wgpu::StencilOperation::Replace,
+        },
+        Mask::Only => wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::Equal,
+            ..wgpu::StencilFaceState::IGNORE
+        },
+    });
     let options = || wgpu::PipelineCompilationOptions {
         constants,
         ..Default::default()
@@ -218,7 +285,18 @@ fn pipeline(
             })],
         }),
         primitive: Default::default(),
-        depth_stencil: None,
+        depth_stencil: face.map(|face| wgpu::DepthStencilState {
+            format: MASK,
+            depth_write_enabled: None,
+            depth_compare: None,
+            stencil: wgpu::StencilState {
+                front: face,
+                back: face,
+                read_mask: MARKED,
+                write_mask: MARKED,
+            },
+            bias: Default::default(),
+        }),
         multisample: Default::default(),
         multiview_mask: None,
         cache: None,
@@ -297,17 +375,18 @@ impl Preset {
         let constants = preset(quality);
         Creation::array(
             [
-                (DETECT_ENTRY, DETECT_VERTEX_ENTRY),
-                (CALCULATE_ENTRY, CALCULATE_VERTEX_ENTRY),
+                (DETECT_ENTRY, DETECT_VERTEX_ENTRY, EDGES, Mask::Mark),
+                (CALCULATE_ENTRY, CALCULATE_VERTEX_ENTRY, WEIGHTS, Mask::Only),
             ]
-            .map(|(entry, vertex)| {
+            .map(|(entry, vertex, format, mask)| {
                 pipeline(
                     creator,
                     shader,
                     entry,
                     vertex,
-                    wgpu::TextureFormat::Rgba16Float,
+                    format,
                     &constants,
+                    Some(mask),
                 )
             }),
         )
@@ -381,6 +460,7 @@ impl Smaa {
                     BLEND_VERTEX_ENTRY,
                     output_format,
                     &preset(quality),
+                    None,
                 )
             }
         });
@@ -457,32 +537,69 @@ impl Smaa {
             });
         }
         let [detect, calculate, blend] = &bindings.as_ref().unwrap().groups;
-        for (pipeline, group, view) in [
-            (pipelines.detect, detect, &targets.edges),
-            (pipelines.calculate, calculate, &targets.weights),
-            (pipelines.blend, blend, output),
+        for (pipeline, group, view, mask) in [
+            (pipelines.detect, detect, &targets.edges, Some(MARKS)),
+            (
+                pipelines.calculate,
+                calculate,
+                &targets.weights,
+                Some(MASKED),
+            ),
+            (pipelines.blend, blend, output, None),
         ] {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("SMAA 1x"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: timing.and_then(|t| t.render_pass("SMAA")),
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group, &[]);
-            pass.draw(0..3, 0..1);
+            let mask = mask.map(|ops| (&targets.mask, ops));
+            draw(encoder, pipeline, group, view, mask, timing);
         }
     }
+}
+
+/// Edge detection clears the mask and marks the pixels it keeps.
+const MARKS: wgpu::Operations<u32> = wgpu::Operations {
+    load: wgpu::LoadOp::Clear(0),
+    store: wgpu::StoreOp::Store,
+};
+/// The weight pass reads the mask, which nothing reads after it.
+const MASKED: wgpu::Operations<u32> = wgpu::Operations {
+    load: wgpu::LoadOp::Load,
+    store: wgpu::StoreOp::Discard,
+};
+
+/// One of SMAA's passes: `pipeline` over `group` into a cleared `view`,
+/// with the edge mask and what the pass does with it, where it has one.
+fn draw(
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::RenderPipeline,
+    group: &wgpu::BindGroup,
+    view: &wgpu::TextureView,
+    mask: Option<(&wgpu::TextureView, wgpu::Operations<u32>)>,
+    timing: Option<&crate::timing::GpuTiming>,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("SMAA 1x"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: mask.map(|(view, stencil_ops)| {
+            wgpu::RenderPassDepthStencilAttachment {
+                view,
+                depth_ops: None,
+                stencil_ops: Some(stencil_ops),
+            }
+        }),
+        timestamp_writes: timing.and_then(|t| t.render_pass("SMAA")),
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group, &[]);
+    pass.set_stencil_reference(MARKED);
+    pass.draw(0..3, 0..1);
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
