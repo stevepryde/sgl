@@ -4201,3 +4201,93 @@ Use the [current specs](README.md) for implementation and the
   Rationale: `distance`'s contract is the rounding of `f32` at the pair's
   size, and an exact scaling keeps it at every size without moving one
   answer a game already has.
+- **D-136** Decision, 2026-12-05 (#1008): under an orthographic projection
+  the ray-traced shadow denoiser's depth tolerance is a share of the view's
+  extent, the smaller of its width and height in metres, where it was a
+  share of the linear depth, AMD's rule (D-134 took its magnitude). A
+  perspective frame is unchanged.
+  Before. `FFX_DNSR_Shadows_IsDisoccluded` rejected a pixel's moments where
+  `|stored − expected| >= mix(0.01, 0.1, z_alignment) · |expected|`. Under
+  an orthographic projection the linear depth is the distance from the
+  camera's plane, which the picture does not depend on: the eye may stand
+  anywhere along the axis, and with a near plane behind it the plane passes
+  through what the camera shows. The tolerance fell to nothing at the
+  plane, where the depth a moving view's history holds, the depth of the
+  texel its reprojection lands in and so of another point of the same
+  sloped surface, always exceeded it; and it grew without bound behind a
+  camera set far back, where a surface revealed behind a nearer one kept
+  that one's moments.
+  Now. The tolerance is that share of a length the caller gives for the
+  depth (`FFX_DNSR_Shadows_GetDepthToleranceScale`): the depth's magnitude
+  where the view rays meet at the eye, and the view's extent
+  (`traced_view_extent`) under any other projection, read from the inverse
+  view-projection the pass already holds, twice the shorter of its first
+  two columns. The fractions stay AMD's, 1% facing the view to 10% edge on
+  (D-118), and the two depths are still compared as they are (D-134).
+  Why the extent. The error the tolerance absorbs is the surface's slope
+  times the reprojection's miss, a fraction of a pixel's span. Under a
+  perspective projection that span grows with the depth, so a share of the
+  depth is a share of the frustum's size there; under an orthographic one
+  it is the same at every depth. NRD writes the rule that way for both: its
+  disocclusion threshold is a share of the frustum's size, the frustum's
+  smaller side at the pixel's depth under a perspective projection and the
+  view's smaller side under an orthographic one (NVIDIA-RTX/NRD 5a28bc7,
+  `Shaders/Common.hlsli` `GetFrustumSize` and `GetDisocclusionThreshold`,
+  `Source/Sigma.cpp` `gMinRectDimMulUnproject`,
+  `Shaders/SIGMA_TemporalStabilization.cs.hlsl` 163–170). NRD's licence is
+  NVIDIA's RTX SDKs licence, no source RD-2 ports from: it was read for the
+  practice and none of its code is taken. AMD's 1% of the depth is 1% of
+  the frustum's size for a camera whose frustum is as wide as it is deep, a
+  53° field of view, so an orthographic view takes the tolerance that
+  camera has at the depth where it draws the same extent.
+  Measured in `stages/shadows/traced/tests/history.rs`, 128×128 but where
+  said, on an Apple M5 (Metal).
+  `a_panned_orthographic_view_keeps_its_shadow_history_wherever_its_eye_stands`
+  (the floor and the grate under a soft sun and a soft point light, a view
+  4 m to a side looking 45° down along the bars, panned 0.3 of a tracing
+  texel up the screen in each of six frames, which leaves the history's
+  depth 0.019 m from the pixel's own; texels carrying their moments in the
+  sixth frame, of 4096, the sun's and the light's):
+
+  | Eye | Before | After |
+  | --- | --- | --- |
+  | 9 m back from the floor at the view's centre | 4096, 4096 | 4096, 4096 |
+  | On the floor at the view's centre | 718, 718 | 4096, 4096 |
+  | 100 m back | 4096, 4096 | 4096, 4096 |
+  | 30 m beyond the floor, every receiver behind the plane | 4096, 4095 | 4096, 4095 |
+
+  The issue's own sequence (a view 9 m to a side panned across the bars)
+  carried 128 and 129 texels from the plane against 2591 and 3107 from 9 m
+  back under the share of the depth.
+  `an_orthographic_camera_s_depth_tolerance_is_a_hundredth_of_its_view_s_smaller_side`
+  (a lid over the floor moves away, looking straight down; the floor texels
+  that took the lid's moments across the gap between them):
+
+  | View, eye | Gap | Share of the smaller side | Before | After |
+  | --- | --- | --- | --- | --- |
+  | 9 m, 100 m in front | 0.135 m | 1.5% | 2776 of 2776 | 0 |
+  | 9 m, 100 m in front | 0.51 m | 5.7% | 2776 of 2776 | 0 |
+  | 9 m, on the floor's plane | 0.045 m | 0.5% | 0 | 2776 of 2776 |
+  | 9 m, 20 m behind | 0.135 m | 1.5% | 2776 of 2776 | 0 |
+  | 3 m, 9 m in front | 0.045 m | 1.5% | 1536 of 1536 | 0 |
+  | 9 m by 3 m (192×64), 9 m in front | 0.045 m | 1.5% | 1536 of 1536 | 0 |
+  | 3 m by 9 m (64×192), 9 m in front | 0.045 m | 1.5% | 1664 of 1920 | 0 |
+
+  The other cases hold before and after: a gap of 0.5% of the smaller side
+  is the floor's from 100 m, 9 m and 20 m behind and in the three smaller
+  views, and gaps of 1.5% from 9 m and on the plane, and of 0.5 m with the
+  plane between the lid and the floor, are not. With the larger side, the
+  width alone, the height alone, half the extent or a fixed 9 m in the
+  extent's place, at least one case fails.
+  Not taken: NRD's fractions (2% in its shadow denoiser, 1% over the
+  cosine to the view in its others), which would give the two projections
+  different rules; the scale computed on the CPU as a field of
+  `TracedParams`, when the pass holds the matrix it follows from; and a
+  tolerance from the pixel's own span and the surface's slope, which is
+  neither engine's and would change a perspective frame too.
+  Known limit: the tolerance grows with the view, as a perspective
+  camera's does with the distance: a view 100 m to a side takes a surface
+  revealed less than a metre behind another for it.
+  Rationale: the tolerance follows what its error follows, a pixel's span,
+  under both projections, and upstream's line is kept where its assumption
+  holds.

@@ -83,6 +83,21 @@ fn FFX_DNSR_Shadows_GetViewDirection(world_position:vec3<f32>)->vec3<f32> {
  }
  return normalize(traced.eye.xyz-world_position);
 }
+// The length AMD's depth tolerance is a share of, for a surface expected at
+// linear depth `expected_depth`: the depth's magnitude where the view rays
+// meet at the eye, upstream's own rule (a pixel's span there grows with the
+// depth, and the depth error with it), and the view's extent under any
+// other projection (traced_view_extent), where the depth is the distance
+// from the camera's plane and says nothing of a pixel's span: a share of it
+// fell to nothing at the plane, so receivers near it restarted whenever the
+// camera moved, and grew without bound behind a camera set far back, so a
+// surface revealed there kept what covered it (D-136).
+fn FFX_DNSR_Shadows_GetDepthToleranceScale(expected_depth:f32)->f32 {
+ if traced.depth_motion==0u {
+  return traced_view_extent();
+ }
+ return abs(expected_depth);
+}
 fn FFX_DNSR_Shadows_GetViewProjectionInverse()->mat4x4<f32> {
  return traced.inverse_view_projection;
 }

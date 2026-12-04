@@ -25,9 +25,10 @@ struct TracedParams {
  seed:u32,
  // 1 where the projection's clip w is the view depth (a perspective
  // projection), so the G-buffer's depth motion is a receiver's change of
- // linear depth and the view rays meet at the eye; 0 where it carries none
- // (an orthographic projection, whose depth motion is 0 and whose view
- // rays run along the camera's axis).
+ // linear depth, the view rays meet at the eye and a pixel's span grows
+ // with the depth; 0 where it carries none (an orthographic projection,
+ // whose depth motion is 0, whose view rays run along the camera's axis
+ // and whose pixels span the same length at every depth).
  depth_motion:u32,
 }
 // The linear depth a texel the G-buffer drew nothing at records, which no
@@ -78,6 +79,18 @@ fn traced_position(uv:vec2<f32>,z:f32)->vec3<f32> {
 // projection.
 fn traced_linear_depth(position:vec3<f32>)->f32 {
  return -(traced.view*vec4(position,1.)).z;
+}
+// The view's extent under a projection whose view rays are parallel
+// (TracedParams.depth_motion 0, orthographic): the smaller of its width and
+// height in metres, the same at every depth, which NRD takes for such a
+// view's frustum size where it takes the frustum's at a pixel's depth under
+// a perspective one (NVIDIA-RTX/NRD 5a28bc7 Shaders/Common.hlsli
+// GetFrustumSize, with Source/Sigma.cpp's gMinRectDimMulUnproject; read for
+// the practice, none of its code is here). Clip x and y each run 2 across
+// the view, and the inverse view-projection's first two columns are what a
+// step of 1 in each moves a point in the world.
+fn traced_view_extent()->f32 {
+ return 2.*min(length(traced.inverse_view_projection[0].xyz),length(traced.inverse_view_projection[1].xyz));
 }
 // The linear depth a receiver had from the last submitted frame's view,
 // and whether it had one: no value of the depth says it had none, a

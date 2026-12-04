@@ -2930,25 +2930,31 @@ discard nothing a returning light could use, and the uniform-tile resets of movi
   frame's camera (its linear depth plus the G-buffer's depth motion, M-2; the camera's
   reprojection of its point under an orthographic projection; none where the depth motion is
   invalid, which the stage says beside the depth). Where it has none, or `|stored − expected|`
-  is at least `mix(0.01, 0.1, saturate(1 − dot(view, N))⁸) · |expected|`, N the tracing pixel's
+  is at least `mix(0.01, 0.1, saturate(1 − dot(view, N))⁸) · scale`, N the tracing pixel's
   shading normal and `view` the unit vector back along its view ray, toward the eye under a
   perspective projection and along the camera's axis under an orthographic one (1% of the
-  depth's magnitude facing the view, 10% edge on and wherever N faces away from the view), it
+  scale facing the view, 10% edge on and wherever N faces away from the view), it
   discards the previous moments over that tracing pixel, for every lane: the sample count
   becomes 1, the variance is boosted fifteenfold, and the blend takes about 94% of the current
   single ray. Accumulation resumes when the test passes, reaching its 0.05 floor 8 frames
-  later. A linear depth is a depth whatever its sign: an orthographic camera's near plane may
-  lie behind it, and the receivers between the two hold negative depths. The only depth that
-  is no surface is the sky's (`TRACED_SKY_DEPTH`), which a texel the trace found no receiver
-  at stores, and which is within no receiver's tolerance.
-- **Raised by.** Disocclusions: a surface revealed behind one more than about 1% of its depth
-  nearer (10% where it is seen edge on or its shading normal faces away); the background at a
-  moving occluder's edge (S-19); under a perspective camera, a surface on or behind the previous
-  camera. Under an orthographic camera, a surface moving along the view axis.
+  later. The scale is the length a pixel's span follows. Under a perspective projection it is
+  `|expected|`, the depth's magnitude. Under an orthographic one it is the view's extent, the
+  smaller of its width and height in metres: the depth there is the distance from the
+  camera's plane, which the picture does not depend on, so the tolerance is the same at every
+  depth and wherever along its axis the game puts the eye. A linear depth is a depth whatever
+  its sign: an orthographic camera's near plane may lie behind it, and the receivers between
+  the two hold negative depths. The only depth that is no surface is the sky's
+  (`TRACED_SKY_DEPTH`), which a texel the trace found no receiver at stores, and which is
+  within no receiver's tolerance.
+- **Raised by.** Disocclusions: under a perspective camera, a surface revealed behind one more
+  than about 1% of its depth nearer (10% where it is seen edge on or its shading normal faces
+  away), and a surface on or behind the previous camera; under an orthographic camera, a
+  surface revealed behind one more than 1% of the view's extent nearer (10% likewise), and a
+  surface that moves that far along the view axis in a frame; the background at a moving
+  occluder's edge (S-19).
 - **Stays triggered while.** Nothing in steady play: a vehicle the camera follows and still scenery
-  under camera travel keep their moments. Under an orthographic camera the depth is the distance
-  from the camera's plane, so the tolerance falls to nothing there: receivers near the plane
-  restart while the camera or they move (#1008).
+  under camera travel keep their moments, and a panned orthographic view keeps them at its
+  plane as away from it.
 - **Source.** AMD FidelityFX Denoiser `ffx_denoiser_shadows_tileclassification.h`
   (`FFX_DNSR_Shadows_IsDisoccluded`), modified: upstream, and Wicked Engine's
   `rtshadow_denoise_tileclassificationCS.hlsl` through the camera reprojection matrix it supplies,
@@ -2967,20 +2973,31 @@ discard nothing a returning light could use, and the uniform-tile resets of movi
   which hold only in front of the camera: a receiver behind an orthographic camera's plane never
   kept its moments. SGL3D says whether a surface has an expected depth apart from its value,
   takes the tolerance from its magnitude and the view vector along the pixel's view ray
-  ([D-134](decisions.md)). Code:
+  ([D-134](decisions.md)). A share of the depth also holds only where a pixel's span grows with
+  it: under an orthographic camera it fell to nothing at the camera's plane, where receivers
+  restarted in every frame of a pan, and grew without bound behind a camera set far back, where
+  a revealed surface kept what had covered it. SGL3D takes the view's extent there, as NRD takes
+  it for such a view's frustum size (NVIDIA-RTX/NRD 5a28bc7 `Shaders/Common.hlsli`
+  `GetFrustumSize`, its `SIGMA_TemporalStabilization.cs.hlsl` scaling the disocclusion threshold
+  by it; consulted for the practice, no code taken), with AMD's fractions
+  ([D-136](decisions.md)). Code:
   `src/stages/shadows/traced/ffx_denoiser_shadows_tileclassification.wgsl`
   (`FFX_DNSR_Shadows_IsDisoccluded`), `src/stages/shadows/traced/traced_denoise_tileclassification.wgsl`
-  (`FFX_DNSR_Shadows_GetPreviousLinearDepth`, `FFX_DNSR_Shadows_GetViewDirection`),
-  `src/stages/shadows/traced/traced_common.wgsl` (`traced_previous_depth`, `TRACED_SKY_DEPTH`).
+  (`FFX_DNSR_Shadows_GetPreviousLinearDepth`, `FFX_DNSR_Shadows_GetViewDirection`,
+  `FFX_DNSR_Shadows_GetDepthToleranceScale`),
+  `src/stages/shadows/traced/traced_common.wgsl` (`traced_previous_depth`, `TRACED_SKY_DEPTH`,
+  `traced_view_extent`).
 - **Guard.** `a_surface_the_camera_follows_keeps_its_shadow_history`,
   `still_scenery_keeps_its_shadow_history_as_the_camera_travels_toward_it`,
   `a_surface_revealed_behind_a_near_one_takes_no_history`
   (`src/stages/shadows/traced/tests/history.rs`), each for slot 0 and slot 4; the tolerance's
   10% bound, `a_normal_facing_away_from_the_view_widens_the_depth_tolerance_to_a_tenth_and_no_further`
   (the same file), for slot 1 and slot 4; behind an orthographic camera's plane,
-  `receivers_behind_an_orthographic_camera_s_plane_are_denoised_as_those_in_front` (slots 0 and 1)
-  and `an_orthographic_camera_s_depth_tolerance_is_a_hundredth_of_the_depth_s_magnitude` (slot 4,
-  the same file).
+  `receivers_behind_an_orthographic_camera_s_plane_are_denoised_as_those_in_front` (slots 0 and 1);
+  an orthographic camera's scale,
+  `an_orthographic_camera_s_depth_tolerance_is_a_hundredth_of_its_view_s_smaller_side` (slot 4)
+  and `a_panned_orthographic_view_keeps_its_shadow_history_wherever_its_eye_stands` (slots 0
+  and 1, the same file).
 - **Status.** Rule.
 
 #### S-19 Velocity of the nearest depth in the quad

@@ -49,14 +49,18 @@ THE SOFTWARE.
 // (FFX_DNSR_Shadows_PreviousLinearDepth), is disoccluded, where a depth of
 // 0 or less stood for none: an orthographic camera's near plane may lie
 // behind it, and the receivers between the two hold negative depths, which
-// then never kept their moments. For them the tolerance is a share of the
-// depth's magnitude, where upstream divides the difference by the depth,
-// which is positive under its perspective projection, and the two depths
-// are still compared as they are, so a surface behind the camera's plane
-// is not one as far in front of it. The view vector the tolerance widens
-// by is the caller's too (FFX_DNSR_Shadows_GetViewDirection), where
-// upstream takes it toward the eye (FFX_DNSR_Shadows_GetEye), which an
-// orthographic camera's rays do not meet at (D-134).
+// then never kept their moments. The tolerance is a share of a length the
+// caller gives for the depth (FFX_DNSR_Shadows_GetDepthToleranceScale),
+// where upstream divides the difference by the depth: the depth's
+// magnitude where upstream's assumption holds, a perspective projection,
+// whose pixels span a length that grows with it, and the view's extent
+// under an orthographic one, whose depth is the distance from the camera's
+// plane, which its picture does not depend on (D-136). The two depths are
+// still compared as they are, so a surface behind the camera's plane is
+// not one as far in front of it. The view vector the tolerance widens by
+// is the caller's too (FFX_DNSR_Shadows_GetViewDirection), where upstream
+// takes it toward the eye (FFX_DNSR_Shadows_GetEye), which an orthographic
+// camera's rays do not meet at (D-134).
 // IsDisoccluded's z_alignment is kept within [0, 1] (D-118), which
 // upstream leaves open (116–117): a shading normal facing away from the
 // view takes 1 - dot(view, N) to 2 and its eighth power to 256, so the
@@ -185,8 +189,8 @@ fn FFX_DNSR_Shadows_IsDisoccluded(did:vec2<u32>,surface:FFX_DNSR_Shadows_Surface
   let depth_difference=abs(previous_depth-linear_depth.depth);
 
   // Resolve into the disocclusion mask, the tolerance a share of the
-  // depth's magnitude (the header).
-  let depth_tolerance=mix(1e-2,1e-1,z_alignment)*abs(linear_depth.depth);
+  // caller's length for the depth (the header).
+  let depth_tolerance=mix(1e-2,1e-1,z_alignment)*FFX_DNSR_Shadows_GetDepthToleranceScale(linear_depth.depth);
   is_disoccluded=!linear_depth.known || depth_difference>=depth_tolerance;
  }
 

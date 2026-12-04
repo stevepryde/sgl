@@ -1457,7 +1457,11 @@ last, after everything it may use, and refuses a directive in it.
   the tolerance is a share of its magnitude, and the view its normal is
   weighed against runs along the pixel's view ray, the camera's axis under
   an orthographic projection, where upstream's lines hold in front of a
-  perspective camera only (D-134). Upstream's denoiser reprojects the point through
+  perspective camera only (D-134). Under an orthographic projection the
+  tolerance is that share of the view's extent, the smaller of its width
+  and height, in the depth's place: the depth there is the distance from
+  the camera's plane, which the picture does not depend on, and NRD takes
+  the same extent for such a view's frustum size (D-136). Upstream's denoiser reprojects the point through
   the camera alone, which rejects the moments of a surface the camera
   follows. The upsample weights the four half-resolution texels by
   linear depth against the full-resolution pixel's (`_upsampleCS.hlsl`
