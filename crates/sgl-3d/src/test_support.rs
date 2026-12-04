@@ -496,11 +496,15 @@ pub(crate) fn read_mip(
 }
 
 /// Binary16 of a nonnegative finite `value` below 65536, truncated; values
-/// below binary16's normal range become zero, and +infinity is binary16's
-/// +infinity (0x7c00), which an upload stores as it is on every backend.
+/// below binary16's normal range become zero, +infinity is binary16's
+/// +infinity (0x7c00), which an upload stores as it is on every backend, and
+/// NaN is a binary16 quiet NaN (0x7e00).
 pub(crate) fn to_half(value: f32) -> u16 {
     if value == f32::INFINITY {
         return 0x7c00;
+    }
+    if value.is_nan() {
+        return 0x7e00;
     }
     let bits = value.to_bits();
     let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;

@@ -71,6 +71,17 @@ fn adapt(
     multiplier.log2() - metering.stops
 }
 
+/// Half a histogram bin in stops, the most a uniform frame's metered average
+/// may miss its luminance by, with room for f32 rounding.
+const HALF_BIN: f32 = (MAX_LOG_LUMINANCE - MIN_LOG_LUMINANCE) / 62. / 2. + 1e-4;
+
+/// The log2 luminance at the middle of in-range bin `bin` (1 to 62), from
+/// the histogram's layout: 62 equal bins over the range above the near-black
+/// bin 0.
+fn bin_middle(bin: u32) -> f32 {
+    MIN_LOG_LUMINANCE + (MAX_LOG_LUMINANCE - MIN_LOG_LUMINANCE) * (bin as f32 - 0.5) / 62.
+}
+
 /// A grey frame of `luminance`.
 fn grey(device: &wgpu::Device, queue: &wgpu::Queue, luminance: f32) -> wgpu::TextureView {
     hdr_texture(
@@ -112,7 +123,7 @@ fn near_black_pixels_do_not_pull_down_the_lit_average() {
             },
         );
         assert!(
-            correction.abs() <= 16. / 62.,
+            correction.abs() <= HALF_BIN,
             "half luminance {dark}, half luminance 1 should meter near 0 stops: {correction}"
         );
     }
@@ -153,7 +164,7 @@ fn black_pixels_still_position_the_percentile_window() {
         },
     );
     assert!(
-        correction.abs() <= 16. / 62.,
+        correction.abs() <= HALF_BIN,
         "black positions the window so the bright 10% is excluded: {correction}"
     );
 }
@@ -256,8 +267,8 @@ fn histogram_counts_each_pixel_in_its_bin_by_its_mask_weight() {
 // take the target. The oracle is the authored behaviour: steps of speed ×
 // time while far from the target, convergence to the correction that brings
 // the metered average to 1, the compensation curve's stops linearly
-// interpolated between its points (within the histogram's quarter-stop
-// bins), and the limits.
+// interpolated between its points (within half a quarter-stop bin), and the
+// limits.
 #[test]
 fn correction_adapts_at_the_authored_speeds_within_its_limits() {
     let Some((device, queue)) = crate::test_support::device() else {
@@ -277,7 +288,7 @@ fn correction_adapts_at_the_authored_speeds_within_its_limits() {
         delta_time: 0.1,
         reset,
     };
-    let bin = 16. / 62.;
+    let bin = HALF_BIN;
     let start = adapt(&device, &queue, &mut exposure, &dim, frame(true));
     assert!(
         start.abs() <= bin,
@@ -369,6 +380,67 @@ fn correction_adapts_at_the_authored_speeds_within_its_limits() {
         limited_frame,
     );
     assert_eq!(brightest, 1., "the correction stops at its upper limit");
+}
+
+// Defects: the average taking bin i's samples at i / 63 of the range (Bevy's),
+// which pulls them toward mid-range, an eighth of a stop too bright at the
+// bottom and too dark at the top; at the bin's lower edge, (i - 1) / 62, an
+// eighth of a stop too bright everywhere; or the saturated top bin taken
+// past the range's top. Oracle: the histogram's layout, 62 equal bins
+// between the range's ends: a uniform frame anywhere in a bin meters at
+// that bin's middle, so a correction that is minus it, and a frame above
+// the range at the range's top.
+#[test]
+fn a_uniform_frame_meters_at_the_middle_of_its_bin() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let mut exposure = Exposure::new(&device);
+    let automatic = AutoExposure::default();
+    let bin_width = (MAX_LOG_LUMINANCE - MIN_LOG_LUMINANCE) / 62.;
+    let meter = |exposure: &mut Exposure, log_luminance: f32| {
+        let luminance = log_luminance.exp2();
+        let frame = hdr_texture(
+            &device,
+            &queue,
+            [4, 4],
+            &[[luminance, luminance, luminance, 1.]; 16],
+        );
+        adapt(
+            &device,
+            &queue,
+            exposure,
+            &frame,
+            Metering {
+                automatic: &automatic,
+                stops: 0.,
+                delta_time: 0.,
+                reset: true,
+            },
+        )
+    };
+    // The lowest, middle and highest in-range bins, each at its middle and
+    // 0.4 of a bin either side of it, clear of the edges by more than the
+    // texture's half-float rounding.
+    for bin in [1, 32, 62] {
+        let middle = bin_middle(bin);
+        for offset in [-0.4, 0., 0.4] {
+            let log_luminance = middle + offset * bin_width;
+            let correction = meter(&mut exposure, log_luminance);
+            assert!(
+                (correction + middle).abs() < 1e-4,
+                "luminance 2^{log_luminance} in bin {bin} meters at its middle 2^{middle}: \
+                 correction {correction}"
+            );
+        }
+    }
+    for log_luminance in [MAX_LOG_LUMINANCE + 0.05, MAX_LOG_LUMINANCE + 1.] {
+        let correction = meter(&mut exposure, log_luminance);
+        assert!(
+            (correction + MAX_LOG_LUMINANCE).abs() < 1e-4,
+            "luminance 2^{log_luminance} above the range meters at its top: {correction}"
+        );
+    }
 }
 
 // Defect: a long frame (a 3 s hitch) within the transition distance scales
@@ -516,5 +588,66 @@ fn infinite_texels_meter_in_the_top_bin_and_keep_the_exposure_finite() {
     assert!(
         correction.is_finite(),
         "the exposure correction is {correction}"
+    );
+}
+
+// Plausible defect: a NaN texel from a broken writer passing the meter's
+// near-black test (a NaN compares false) and counting in whichever bin its
+// undefined index lands in, often bin 1 or the top one, moving the window
+// and the average. Oracles: the near-black bin 0 takes it, so the
+// histogram holds the NaN texels there and every other texel in the grey's
+// bin, at the uniform mask's full weight; the NaN texels, under the 10% the
+// window drops from the bottom, leave the average at the grey's bin, as a
+// frame without them meters; and RD-4's finite output.
+#[test]
+fn nan_texels_meter_in_the_near_black_bin_and_keep_the_exposure_finite() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let nan = f32::NAN;
+    let poisoned = [
+        [nan, nan, nan],
+        [nan, 0.5, 0.25],
+        [0.25, nan, 0.5],
+        [0.5, 0.25, nan],
+    ];
+    let texels: Vec<_> = (0..64 * 64)
+        .map(|index| match poisoned.get(index % 97) {
+            Some(&[r, g, b]) => [r, g, b, 1.],
+            None => [1., 1., 1., 1.],
+        })
+        .collect();
+    let nan_count = texels
+        .iter()
+        .filter(|texel| texel[..3].iter().any(|v| v.is_nan()))
+        .count() as u32;
+    let frame = hdr_texture(&device, &queue, [64, 64], &texels);
+    let automatic = AutoExposure::default();
+    let mut exposure = Exposure::new(&device);
+    let histogram = histogram_of(&device, &queue, &mut exposure, &frame, &automatic);
+    // Luminance 1, log2 0, in the bin the histogram's scale puts it.
+    let grey_bin =
+        ((0. - MIN_LOG_LUMINANCE) / (MAX_LOG_LUMINANCE - MIN_LOG_LUMINANCE) * 62. + 1.) as usize;
+    let mut expected = vec![0u32; 64];
+    expected[0] = nan_count * 16;
+    expected[grey_bin] = (64 * 64 - nan_count) * 16;
+    assert_eq!(histogram, expected);
+    let reset = Metering {
+        automatic: &automatic,
+        stops: 0.,
+        delta_time: 0.,
+        reset: true,
+    };
+    let correction = adapt(&device, &queue, &mut exposure, &frame, reset);
+    let unpoisoned = adapt(
+        &device,
+        &queue,
+        &mut exposure,
+        &grey(&device, &queue, 1.),
+        reset,
+    );
+    assert!(
+        correction.is_finite() && (correction - unpoisoned).abs() < 1e-5,
+        "the exposure correction is {correction}, without the NaN texels {unpoisoned}"
     );
 }

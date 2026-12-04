@@ -5,9 +5,13 @@
 // Apache-2.0 (src/LICENSE-bevy.txt). Changes: luminance is the shared Rec. 709
 // `luminance` of the frame after the authored stops (Bevy's camera exposure);
 // the near-black bin positions the percentile window but is excluded from
-// the average (Wicked Engine's luminancePass2CS.hlsl; D-46);
-// only the first 64 invocations add a workgroup's bins to the histogram (Bevy
-// indexes its 64 bins with all 256); the compensation curve is linear between
+// the average (Wicked Engine's luminancePass2CS.hlsl; D-46); a NaN luminance
+// counts in that bin (Bevy's comparison passes it on to `log2`); the average
+// takes each of the 62 in-range bins at its midpoint and the top bin at the
+// range's top (Bevy divides bin indices by 63, compressing the average toward
+// mid-range by up to an eighth of a stop at the ends); only the first 64
+// invocations add a workgroup's nonzero bins to the histogram (Bevy indexes
+// its 64 bins with all 256); the compensation curve is linear between
 // authored points instead of a 256-texel lookup; a history reset sets the
 // correction to its target; the adaptation step stops at the remaining
 // delta, so a long frame lands on the target where Bevy and Godot overshoot;
@@ -50,7 +54,8 @@ var<workgroup> histogram_shared:array<atomic<u32>,64>;
 // The histogram bin of a colour.
 fn color_to_bin(hdr:vec3<f32>)->u32 {
  let lum=luminance(hdr)*exp2(settings.stops);
- if lum<exp2(settings.min_log_lum) {
+ // Negated, so a NaN luminance also takes the near-black bin.
+ if !(lum>=exp2(settings.min_log_lum)) {
   return 0u;
  }
  // Log2 luminance in [0, 1] over the histogram's range.
@@ -83,7 +88,9 @@ fn compute_histogram(@builtin(global_invocation_id) global_invocation_id:vec3<u3
  // The global histogram is cleared by compute_average.
  if local_invocation_index<64u {
   let histogram_value=atomicLoad(&histogram_shared[local_invocation_index]);
-  atomicAdd(&histogram[local_invocation_index],histogram_value);
+  if histogram_value>0u {
+   atomicAdd(&histogram[local_invocation_index],histogram_value);
+  }
  }
 }
 // Point `index` of the compensation curve.
@@ -132,12 +139,16 @@ fn compute_average() {
   let cumulative=clamp(atomicLoad(&histogram_shared[i]),first_index,last_index);
   let bin_count=cumulative-previous;
   previous=cumulative;
-  sum+=f32(bin_count)*f32(i);
+  // Bin i of 1 to 62 holds [(i - 1) / 62, i / 62) of the range
+  // (color_to_bin) and counts as its midpoint; bin 63 holds what saturated
+  // to the range's top.
+  let bin_position=select((f32(i)-0.5)/62.,1.,i==63u);
+  sum+=f32(bin_count)*bin_position;
   count+=bin_count;
  }
  var avg_lum=settings.min_log_lum;
  if count>0u {
-  avg_lum=sum/(f32(count)*63.)*settings.log_lum_range+settings.min_log_lum;
+  avg_lum=sum/f32(count)*settings.log_lum_range+settings.min_log_lum;
  }
  // The correction that brings the average to the compensation's stops.
  let target_exposure=compensation(avg_lum)-avg_lum;
