@@ -5,22 +5,121 @@
 //! no light and the whole sky (G-7). The four rays hit, so the texels they
 //! reach see no sky: a fresh probe takes that share whole (G-5). Rays that
 //! meet a surface at no distance are hits to every rule that reads them.
+//! The blends split their work among their lanes: every texel and both
+//! maps' borders take every ray whichever lane loads it, and the probe's
+//! relocation and class take each of the rays that bear on them once.
 use super::buffers::{Convergence, VolumeUniform};
 use super::pipelines::UPDATE;
 use super::volume::{Layouts, texture};
+use crate::shading::dynamic_gi::MOST_RAYS;
 use crate::{shading, test_support};
 use wgpu::util::DeviceExt;
 
-fn half2(a: f32, b: f32) -> u32 {
-    u32::from(test_support::to_half(a)) | (u32::from(test_support::to_half(b)) << 16)
+/// Binary16 of `value`, signed, truncated as `test_support::to_half` is.
+fn signed_half(value: f32) -> u16 {
+    if value.is_sign_negative() {
+        0x8000 | test_support::to_half(-value)
+    } else {
+        test_support::to_half(value)
+    }
 }
 
-/// What one probe of a lattice of one holds after a turn.
+fn half2(a: f32, b: f32) -> u32 {
+    u32::from(signed_half(a)) | (u32::from(signed_half(b)) << 16)
+}
+
+/// The value a ray's field takes once packed as a half.
+fn as_half(value: f32) -> f32 {
+    test_support::half(&signed_half(value).to_le_bytes())
+}
+
+/// A packed `DdgiRay` along `direction` that met a surface `depth` away, or
+/// missed at -1, with `radiance` in every channel.
+fn ray(direction: [f32; 3], depth: f32, radiance: f32, backface: bool) -> [u32; 4] {
+    [
+        half2(direction[0], direction[1]),
+        half2(direction[2], depth),
+        half2(radiance, radiance),
+        half2(radiance, if backface { 1. } else { 0. }),
+    ]
+}
+
+const MISS: f32 = -1.;
+
+/// A packed `DdgiProbe`: its counts, the share of back faces that classify
+/// it, and whether it has been blended.
+#[derive(Clone, Copy)]
+struct State {
+    blended: bool,
+    backfaces: f32,
+    fixed_backfaces: u32,
+    fixed_nearby: u32,
+    fixed_frames: u32,
+    surfaced: bool,
+    fixed_rest: u32,
+}
+
+impl State {
+    fn pack(self) -> [u32; 4] {
+        let counts = self.fixed_backfaces
+            | (self.fixed_nearby << 8)
+            | (self.fixed_frames << 16)
+            | (u32::from(self.surfaced) << 24)
+            | (self.fixed_rest << 25);
+        [
+            0,
+            half2(0., if self.blended { 1. } else { 0. }),
+            self.backfaces.to_bits(),
+            counts,
+        ]
+    }
+
+    fn unpack(words: &[u32]) -> Self {
+        Self {
+            blended: words[1] >> 16 != 0,
+            backfaces: f32::from_bits(words[2]),
+            fixed_backfaces: words[3] & 0xff,
+            fixed_nearby: (words[3] >> 8) & 0xff,
+            fixed_frames: (words[3] >> 16) & 0xff,
+            surfaced: (words[3] >> 24) & 1 != 0,
+            fixed_rest: (words[3] >> 25) & 0xf,
+        }
+    }
+
+    /// A probe the blends have not yet seen.
+    fn fresh() -> Self {
+        Self {
+            blended: false,
+            backfaces: 0.,
+            fixed_backfaces: 0,
+            fixed_nearby: 0,
+            fixed_frames: 0,
+            surfaced: false,
+            fixed_rest: 0,
+        }
+    }
+}
+
+/// One probe of a lattice of one, of spacing 1 and longest ray 1.5, before
+/// a turn: the rays in its slots, the first `ray_count` the ones it blends
+/// and the rest its fixed rays, `old_depth` in every depth texel,
+/// `old_variance` in every irradiance texel, and its state.
+struct Probe {
+    rays: Vec<[u32; 4]>,
+    ray_count: u32,
+    old_depth: u32,
+    old_variance: [u32; 6],
+    state: State,
+}
+
+/// What the probe holds after a turn.
 struct Turn {
     /// Its depth moments' history, a word a texel.
     depths: Vec<u32>,
     /// Its irradiance estimators, six words a texel.
     variance: Vec<u32>,
+    /// Its state.
+    state: State,
     /// The probe texture's texels, 18 to a row.
     pixels: Vec<u8>,
 }
@@ -35,12 +134,162 @@ impl Turn {
             ])
         })
     }
+
+    /// Channel `channel` of the texel at (`x`, `y`).
+    fn value(&self, x: usize, y: usize, channel: usize) -> f32 {
+        test_support::half(&self.texel(x, y)[channel].to_le_bytes())
+    }
+
+    /// The probe's data texel, under its depth map and its irradiance map:
+    /// its offset in half spacings, and 1 where it lights every receiver,
+    /// 0.5 moving ones alone and 0 none.
+    fn data(&self) -> [f32; 4] {
+        std::array::from_fn(|channel| self.value(0, 26, channel))
+    }
+
+    /// Half of word `word` of the irradiance texel `texel`'s estimator.
+    fn estimator(&self, texel: usize, word: usize, high: bool) -> f32 {
+        let bits = self.variance[texel * 6 + word] >> if high { 16 } else { 0 };
+        test_support::half(&(bits as u16).to_le_bytes())
+    }
 }
 
-/// One turn's blends of a probe, of spacing 1 and longest ray 1.5, that
-/// traced four of `ray` (a packed `DdgiRay`), from `old_depth` in every
-/// depth texel, `old_variance` in every irradiance texel, and a state that
-/// has been `blended` or has not.
+/// The production blends' pipelines.
+struct Blends {
+    layouts: Layouts,
+    irradiance: wgpu::ComputePipeline,
+    depth: wgpu::ComputePipeline,
+}
+
+impl Blends {
+    fn new(device: &wgpu::Device) -> Self {
+        let layouts = Layouts::new(device);
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&layouts.update)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(shading::compose(&[&UPDATE]).into()),
+        });
+        let pipeline = |entry| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: Some(&layout),
+                module: &shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        Self {
+            irradiance: pipeline("update_irradiance"),
+            depth: pipeline("update_depth"),
+            layouts,
+        }
+    }
+
+    /// One turn's blends of `probe`.
+    fn turn(&self, device: &wgpu::Device, queue: &wgpu::Queue, probe: &Probe) -> Turn {
+        let storage = |bytes: &[u8]| {
+            crate::scene::buffer(
+                device,
+                "probe history",
+                bytes,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            )
+        };
+        let ray_texture = device
+            .create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: probe.rays.len() as u32,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba32Uint,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                bytemuck::cast_slice(&probe.rays),
+            )
+            .create_view(&Default::default());
+        let uniform = VolumeUniform {
+            max_distance: 1.5,
+            spacing: [1.; 3],
+            max_rays: MOST_RAYS,
+            probes: [1; 3],
+            probe_count: 1,
+            traced: 1,
+            ..bytemuck::Zeroable::zeroed()
+        };
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::bytes_of(&uniform),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let ray_counts = storage(bytemuck::cast_slice(&[probe.ray_count]));
+        let traced = storage(bytemuck::cast_slice(&[0u32]));
+        let convergence = storage(&[0; std::mem::size_of::<Convergence>()]);
+        let depths = storage(bytemuck::cast_slice(&[probe.old_depth; 16 * 16]));
+        let variance_words: Vec<u32> = probe
+            .old_variance
+            .into_iter()
+            .cycle()
+            .take(6 * 6 * 6)
+            .collect();
+        let variance = storage(bytemuck::cast_slice(&variance_words));
+        let states = storage(bytemuck::cast_slice(&probe.state.pack()));
+        let output = texture(
+            device,
+            "probe output",
+            [18, 27],
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.layouts.update,
+            entries: &[
+                entry(0, uniform.as_entire_binding()),
+                entry(1, ray_counts.as_entire_binding()),
+                entry(2, wgpu::BindingResource::TextureView(&ray_texture)),
+                entry(3, variance.as_entire_binding()),
+                entry(4, depths.as_entire_binding()),
+                entry(5, states.as_entire_binding()),
+                entry(6, wgpu::BindingResource::TextureView(&output)),
+                entry(7, traced.as_entire_binding()),
+                entry(8, convergence.as_entire_binding()),
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        for pipeline in [&self.irradiance, &self.depth] {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        queue.submit([encoder.finish()]);
+        Turn {
+            depths: test_support::read_words(device, queue, &depths),
+            variance: test_support::read_words(device, queue, &variance),
+            state: State::unpack(&test_support::read_words(device, queue, &states)),
+            // The texture and its copied borders are what receivers sample.
+            pixels: test_support::read(device, queue, output.texture(), 8),
+        }
+    }
+}
+
+/// One turn's blends of a probe that traced four of `ray`, from `old_depth`
+/// in every depth texel, `old_variance` in every irradiance texel, and a
+/// state that has been `blended` or has not.
 fn turn(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -49,116 +298,18 @@ fn turn(
     old_variance: [u32; 6],
     blended: bool,
 ) -> Turn {
-    let layouts = Layouts::new(device);
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: None,
-        bind_group_layouts: &[Some(&layouts.update)],
-        immediate_size: 0,
-    });
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: None,
-        source: wgpu::ShaderSource::Wgsl(shading::compose(&[&UPDATE]).into()),
-    });
-    let pipeline = |entry| {
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: None,
-            layout: Some(&layout),
-            module: &shader,
-            entry_point: Some(entry),
-            compilation_options: Default::default(),
-            cache: None,
-        })
+    let probe = Probe {
+        rays: vec![ray; 4],
+        ray_count: 4,
+        old_depth,
+        old_variance,
+        state: State {
+            blended,
+            fixed_rest: 1,
+            ..State::fresh()
+        },
     };
-    let irradiance = pipeline("update_irradiance");
-    let depth = pipeline("update_depth");
-    let storage = |bytes: &[u8]| {
-        crate::scene::buffer(
-            device,
-            "sparse probe history",
-            bytes,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        )
-    };
-    let rays: Vec<u32> = ray.into_iter().cycle().take(4 * 4).collect();
-    let ray_texture = device
-        .create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d {
-                    width: 4,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba32Uint,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            bytemuck::cast_slice(&rays),
-        )
-        .create_view(&Default::default());
-    let uniform = VolumeUniform {
-        max_distance: 1.5,
-        spacing: [1.; 3],
-        max_rays: 4,
-        probes: [1; 3],
-        probe_count: 1,
-        traced: 1,
-        ..bytemuck::Zeroable::zeroed()
-    };
-    let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: None,
-        contents: bytemuck::bytes_of(&uniform),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
-    let ray_counts = storage(bytemuck::cast_slice(&[4u32]));
-    let traced = storage(bytemuck::cast_slice(&[0u32]));
-    let convergence = storage(&[0; std::mem::size_of::<Convergence>()]);
-    let depths = storage(bytemuck::cast_slice(&[old_depth; 16 * 16]));
-    let variance_words: Vec<u32> = old_variance.into_iter().cycle().take(6 * 6 * 6).collect();
-    let variance = storage(bytemuck::cast_slice(&variance_words));
-    let state = [0, half2(0., if blended { 1. } else { 0. }), 0, 1 << 25];
-    let states = storage(bytemuck::cast_slice(&state));
-    let output = texture(
-        device,
-        "sparse probe output",
-        [18, 27],
-        wgpu::TextureFormat::Rgba16Float,
-    );
-    let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &layouts.update,
-        entries: &[
-            entry(0, uniform.as_entire_binding()),
-            entry(1, ray_counts.as_entire_binding()),
-            entry(2, wgpu::BindingResource::TextureView(&ray_texture)),
-            entry(3, variance.as_entire_binding()),
-            entry(4, depths.as_entire_binding()),
-            entry(5, states.as_entire_binding()),
-            entry(6, wgpu::BindingResource::TextureView(&output)),
-            entry(7, traced.as_entire_binding()),
-            entry(8, convergence.as_entire_binding()),
-        ],
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    for pipeline in [&irradiance, &depth] {
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(1, 1, 1);
-    }
-    queue.submit([encoder.finish()]);
-    Turn {
-        depths: test_support::read_words(device, queue, &depths),
-        variance: test_support::read_words(device, queue, &variance),
-        // The texture and its copied borders are what receivers sample.
-        pixels: test_support::read(device, queue, output.texture(), 8),
-    }
+    Blends::new(device).turn(device, queue, &probe)
 }
 
 /// Every irradiance texel's estimator before the turn: 1 throughout, the
@@ -299,4 +450,344 @@ fn a_ray_that_meets_a_surface_at_no_distance_is_a_hit_to_every_rule() {
         (offset - -0.012).abs() <= 1e-4,
         "the surface at the probe moved it {offset} half spacings along +Z"
     );
+}
+
+/// Whether the irradiance blend's lane that loads the ray in `slot` into
+/// its cache, one of 8×8 taking each 64 rays in turn, lies outside the 6×6
+/// texels the blend computes.
+fn border_lane(slot: usize) -> bool {
+    let lane = slot % 64;
+    lane % 8 >= 6 || lane / 8 >= 6
+}
+
+/// The irradiance blend's 8×8 lanes load a probe's rays 64 at a time, the
+/// 28 about the 6×6 texels too, though they blend no texel. A probe traces
+/// the most rays, all along +Z: of its last 64, the 28 in the slots border
+/// lanes load miss with sky of 4, and every other ray meets light of 1.
+/// Each texel facing +Z takes every ray at one weight, so a fresh probe's
+/// mean is the rays' mean, (228 + 28 × 4) / 256, and its sky visibility the
+/// misses' share, 28 / 256.
+#[test]
+fn every_texel_takes_the_rays_border_lanes_load() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let rays: Vec<_> = (0..MOST_RAYS as usize)
+        .map(|slot| {
+            if slot >= 192 && border_lane(slot) {
+                ray([0., 0., 1.], MISS, 4., false)
+            } else {
+                ray([0., 0., 1.], 0.5, 1., false)
+            }
+        })
+        .collect();
+    let probe = Probe {
+        rays,
+        ray_count: MOST_RAYS,
+        old_depth: half2(1., 1.),
+        old_variance: old_variance(),
+        state: State::fresh(),
+    };
+    let turn = Blends::new(&device).turn(&device, &queue, &probe);
+    let (mean, sky) = (340. / 256., 28. / 256.);
+    let mut facing = 0;
+    for y in 0..6 {
+        for x in 0..6 {
+            // Texels at or near the octahedral map's equator weigh +Z at
+            // little or nothing.
+            let [u, v] = [x, y].map(|i| (i as f32 + 0.5) / 3. - 1.);
+            if u.abs() + v.abs() >= 0.9 {
+                continue;
+            }
+            facing += 1;
+            let texel = x + y * 6;
+            let held = [
+                turn.estimator(texel, 0, false),
+                turn.estimator(texel, 5, true),
+            ];
+            let stored = [0, 3].map(|channel| turn.value(1 + x, 19 + y, channel));
+            for (what, [red, visibility]) in [("estimator", held), ("texture", stored)] {
+                assert!(
+                    (red - mean).abs() <= 2e-3 && (visibility - sky).abs() <= 2e-4,
+                    "texel ({x},{y})'s {what} holds a mean of {red} and sky of \
+                     {visibility}, not {mean} and {sky}"
+                );
+            }
+        }
+    }
+    assert_eq!(facing, 12);
+}
+
+/// A probe's ray along the `i`th of `n` spherical Fibonacci directions.
+fn fibonacci(i: usize, n: usize) -> [f32; 3] {
+    let z = 1. - (2. * i as f32 + 1.) / n as f32;
+    let r = (1. - z * z).sqrt();
+    let phi = std::f32::consts::PI * (3. - 5f32.sqrt()) * i as f32;
+    [r * phi.cos(), r * phi.sin(), z]
+}
+
+/// The interior texel that border texel (`x`, `y`) of a tile of `n`×`n`
+/// texels in a one-texel border repeats, so a bilinear sample across an
+/// octahedral map's folded seam reads the texels the seam joins: an edge's
+/// border holds the edge's texels mirrored along it, a corner's the
+/// opposite corner.
+fn border_source(n: usize, x: usize, y: usize) -> Option<[usize; 2]> {
+    let side = |i: usize| if i == 0 { 1 } else { n };
+    let corner = |i: usize| if i == 0 { n } else { 1 };
+    match (x == 0 || x == n + 1, y == 0 || y == n + 1) {
+        (true, true) => Some([corner(x), corner(y)]),
+        (false, true) => Some([n + 1 - x, side(y)]),
+        (true, false) => Some([side(x), n + 1 - y]),
+        (false, false) => None,
+    }
+}
+
+/// Every border texel of both maps holds the interior texel the octahedral
+/// seam joins it to, which the blends copy once the texels they cover are
+/// done. 64 rays in every direction, each at its own depth and light, give
+/// the interiors texels that differ, so a misplaced copy shows.
+#[test]
+fn the_maps_borders_repeat_the_texels_their_seams_join() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let rays = (0..64)
+        .map(|i| {
+            ray(
+                fibonacci(i, 64),
+                0.1 + 0.02 * i as f32,
+                (i % 7) as f32,
+                false,
+            )
+        })
+        .collect();
+    let probe = Probe {
+        rays,
+        ray_count: 64,
+        old_depth: half2(1., 1.),
+        old_variance: old_variance(),
+        state: State::fresh(),
+    };
+    let turn = Blends::new(&device).turn(&device, &queue, &probe);
+    // The depth map's tile at the texture's origin, the irradiance map's
+    // below it.
+    for (n, [left, top]) in [(16, [0, 0]), (6, [0, 18])] {
+        let interior: std::collections::HashSet<_> = (1..=n)
+            .flat_map(|y| (1..=n).map(move |x| [x, y]))
+            .map(|[x, y]| turn.texel(left + x, top + y))
+            .collect();
+        assert!(
+            interior.len() >= 2 * n,
+            "{} distinct texels in the {n}×{n} interior",
+            interior.len()
+        );
+        for y in 0..n + 2 {
+            for x in 0..n + 2 {
+                let Some([sx, sy]) = border_source(n, x, y) else {
+                    continue;
+                };
+                assert_eq!(
+                    turn.texel(left + x, top + y),
+                    turn.texel(left + sx, top + sy),
+                    "border ({x},{y}) of the {n}×{n} map against ({sx},{sy})"
+                );
+            }
+        }
+    }
+}
+
+/// A fresh probe's first turn classifies it from the rays it blends and
+/// moves it from the surfaces they meet, whichever lanes load them. Its
+/// first 128 rays miss; the next meet front faces along +Z, and the last
+/// single-sided surfaces from behind along -Y a tenth of a spacing away,
+/// which the depth map holds at a fifth. Wicked keeps a probe 0.15 from
+/// surfaces, a tenth of the longest ray, and takes a back face at 0.9 of
+/// its distance, each less 0.01: a back face pushes the probe
+/// 0.15 - (0.09 - 0.01) along +Y and a front face at no distance 0.15
+/// along -Z. The offset takes 0.01 of the sum, in half spacings of 0.5. A
+/// quarter of back faces leaves the probe active (RTXGI's threshold), one
+/// more makes it inactive, and front faces beyond its cell, a spacing
+/// along an axis, leave it dormant.
+#[test]
+fn a_first_turn_classifies_and_moves_a_probe_by_every_ray_it_blends() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let blends = Blends::new(&device);
+    let back_depth = 0.02;
+    let back_push = 0.15 - (0.9 * as_half(back_depth) / 0.2 - 0.01);
+    // (front faces' depth, back faces, light it gives, surfaced)
+    for (front_depth, backfaces, lights, surfaced) in [
+        (0., 64, 1., true),
+        (0., 65, 0., true),
+        (1.25, 64, 0.5, false),
+    ] {
+        let rays: Vec<_> = (0..MOST_RAYS as usize)
+            .map(|slot| {
+                if slot >= MOST_RAYS as usize - backfaces {
+                    ray([0., -1., 0.], back_depth, 1., true)
+                } else if slot >= 128 {
+                    ray([0., 0., 1.], front_depth, 1., false)
+                } else {
+                    ray([1., 0., 0.], MISS, 1., false)
+                }
+            })
+            .collect();
+        let fronts = MOST_RAYS as usize - backfaces - 128;
+        let probe = Probe {
+            rays,
+            ray_count: MOST_RAYS,
+            old_depth: half2(1., 1.),
+            old_variance: old_variance(),
+            state: State::fresh(),
+        };
+        let turn = blends.turn(&device, &queue, &probe);
+        let case = format!("{backfaces} back faces, front faces at {front_depth}");
+        assert_eq!(
+            turn.state.backfaces,
+            backfaces as f32 / MOST_RAYS as f32,
+            "{case}: the share of back faces"
+        );
+        assert_eq!(turn.state.surfaced, surfaced, "{case}: surfaced");
+        let [x, y, z, light] = turn.data();
+        assert_eq!(light, lights, "{case}: the receivers it lights");
+        let front_push = if front_depth == 0. { 0.15 } else { 0. };
+        let expected = [
+            0.,
+            backfaces as f32 * back_push * 0.01 / 0.5,
+            -(fronts as f32) * front_push * 0.01 / 0.5,
+        ];
+        for (axis, (actual, expected)) in [x, y, z].into_iter().zip(expected).enumerate() {
+            assert!(
+                (actual - expected).abs() <= 3e-4,
+                "{case}: offset axis {axis} {actual}, expected {expected}"
+            );
+        }
+    }
+}
+
+/// After its first turn a probe is classified by its fixed rays alone, over
+/// a cycle of 8 turns; the rays it blends, here all back faces, count for
+/// nothing. On its second turn it traces all 32 fixed rays, a whole cycle,
+/// so 8 back faces among them (a quarter) leave it active, 9 make it
+/// inactive, and it is dormant unless one met a front face within its cell.
+/// On a later turn its 4 fixed rays add to the cycle's counts, and the
+/// cycle's last turn classifies it from all 32.
+#[test]
+fn a_blended_probe_is_classified_by_its_fixed_rays_alone() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let blends = Blends::new(&device);
+    // Far enough that no relocation follows.
+    let back = ray([-1., 0., 0.], 1.4, 1., true);
+    let near = ray([1., 0., 0.], 0.5, 1., false);
+    let miss = ray([0., 1., 0.], MISS, 1., false);
+    let earlier = State {
+        blended: true,
+        backfaces: 0.5,
+        ..State::fresh()
+    };
+    struct Case {
+        before: State,
+        fixed: Vec<[u32; 4]>,
+        after: State,
+        lights: f32,
+    }
+    // A second turn's 32 fixed rays: `backfaces` back faces, last, after
+    // `nearby` front faces within the cell.
+    let second = |backfaces: usize, nearby: usize, lights: f32| {
+        let mut fixed = vec![miss; 32];
+        fixed[32 - backfaces..].fill(back);
+        fixed[..nearby].fill(near);
+        Case {
+            before: State {
+                fixed_rest: 8,
+                ..earlier
+            },
+            fixed,
+            after: State {
+                backfaces: backfaces as f32 / 32.,
+                surfaced: nearby > 0,
+                fixed_rest: 7,
+                ..earlier
+            },
+            lights,
+        }
+    };
+    let cases = [
+        second(8, 1, 1.),
+        second(9, 1, 0.),
+        second(8, 0, 0.5),
+        // Mid-cycle: the counts grow, the class holds.
+        Case {
+            before: State {
+                fixed_backfaces: 5,
+                fixed_nearby: 1,
+                fixed_frames: 2,
+                ..earlier
+            },
+            fixed: vec![back, near, back, miss],
+            after: State {
+                fixed_backfaces: 7,
+                fixed_nearby: 2,
+                fixed_frames: 3,
+                ..earlier
+            },
+            lights: 0.,
+        },
+        // The cycle's last turn: 8 of 32 back faces, one front face near.
+        Case {
+            before: State {
+                fixed_backfaces: 6,
+                fixed_frames: 7,
+                ..earlier
+            },
+            fixed: vec![miss, back, near, back],
+            after: State {
+                backfaces: 0.25,
+                surfaced: true,
+                ..earlier
+            },
+            lights: 1.,
+        },
+    ];
+    for (index, case) in cases.into_iter().enumerate() {
+        let mut rays = vec![back; 4];
+        rays.extend(&case.fixed);
+        let probe = Probe {
+            rays,
+            ray_count: 4,
+            old_depth: half2(1., 1.),
+            old_variance: old_variance(),
+            state: case.before,
+        };
+        let turn = blends.turn(&device, &queue, &probe);
+        let (actual, expected) = (turn.state, case.after);
+        assert_eq!(
+            [
+                actual.fixed_backfaces,
+                actual.fixed_nearby,
+                actual.fixed_frames,
+                actual.fixed_rest,
+            ],
+            [
+                expected.fixed_backfaces,
+                expected.fixed_nearby,
+                expected.fixed_frames,
+                expected.fixed_rest,
+            ],
+            "case {index}: the cycle's counts"
+        );
+        assert_eq!(
+            (actual.backfaces, actual.surfaced, actual.blended),
+            (expected.backfaces, expected.surfaced, true),
+            "case {index}: the class"
+        );
+        assert_eq!(
+            turn.data()[3],
+            case.lights,
+            "case {index}: the receivers it lights"
+        );
+    }
 }

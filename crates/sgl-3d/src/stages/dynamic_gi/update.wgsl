@@ -80,6 +80,13 @@
 // a tenth from the last's, the plateau RTXGI describes the variability
 // settling to (DDGIVolume.md 774-782). In a lit room it settled at 0.03 and
 // in an open one at 0.004-0.014, so no one threshold would serve.
+// Changed (#957): every lane of Wicked's depth blend sums the relocation's
+// push over every ray, as every lane counted the class's rays here, for
+// values the first lane alone keeps; here the first lane alone sums the
+// push, in ray order, and each ray that classifies the probe is counted
+// once, by the lane that loads it. The irradiance blend's 28 lanes about
+// its 6×6 texels load rays and copy the border but walk none, where
+// Wicked's walk them all and discard the result.
 @group(0) @binding(0) var<uniform> volume:DdgiVolume;
 @group(0) @binding(1) var<storage,read> ray_counts:array<u32>;
 @group(0) @binding(2) var ray_results:texture_2d<u32>;
@@ -244,7 +251,10 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
  }
  let probe_coord=ddgi_probe_coord(probe_index,volume.probes);
  let probe=ddgi_unpack_probe(probe_states[probe_index]);
- let texel_direction=ddgi_decode_oct(((vec2<f32>(thread.xy%DDGI_COLOR_RESOLUTION)+.5)/f32(DDGI_COLOR_RESOLUTION))*2.-1.);
+ // The 6×6 lanes that blend a texel; the 28 about them load rays into the
+ // cache and copy the border, but walk none.
+ let interior=all(thread.xy<vec2(DDGI_COLOR_RESOLUTION));
+ let texel_direction=ddgi_decode_oct(((vec2<f32>(thread.xy)+.5)/f32(DDGI_COLOR_RESOLUTION))*2.-1.);
  var result=vec3(0.);
  var total_weight=0.;
  // The weight of the rays that met nothing.
@@ -257,13 +267,16 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
    irradiance_cache[group_index]=ddgi_load_ray(probe_index,group_index+offset);
   }
   workgroupBarrier();
-  for (var r=0u;r<num_rays;r++) {
-   let ray=irradiance_cache[r];
-   let weight=saturate(dot(texel_direction,ray.direction));
-   if weight>DDGI_WEIGHT_EPSILON {
-    result+=ray.radiance*weight;
-    total_weight+=weight;
-    sky_weight+=select(weight,0.,ddgi_ray_hit(ray));
+  // Every lane reaches both barriers; only the interior's walk the cache.
+  if interior {
+   for (var r=0u;r<num_rays;r++) {
+    let ray=irradiance_cache[r];
+    let weight=saturate(dot(texel_direction,ray.direction));
+    if weight>DDGI_WEIGHT_EPSILON {
+     result+=ray.radiance*weight;
+     total_weight+=weight;
+     sky_weight+=select(weight,0.,ddgi_ray_hit(ray));
+    }
    }
   }
   workgroupBarrier();
@@ -273,7 +286,7 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
  if total_weight>DDGI_WEIGHT_EPSILON {
   result/=total_weight;
  }
- if thread.x<DDGI_COLOR_RESOLUTION && thread.y<DDGI_COLOR_RESOLUTION {
+ if interior {
   let index=probe_index*DDGI_COLOR_RESOLUTION*DDGI_COLOR_RESOLUTION+thread.x+thread.y*DDGI_COLOR_RESOLUTION;
   var data=ddgi_load_variance(index);
   if !probe.blended {
@@ -364,6 +377,22 @@ const DEPTH_CACHE:u32=DEPTH_THREADS*DEPTH_THREADS;
 var<workgroup> depth_ray_count:u32;
 var<workgroup> depth_cache:array<DdgiRay,DEPTH_CACHE>;
 var<workgroup> shared_depths:array<vec2<f32>,DEPTH_CACHE>;
+// The rays that classify the probe this turn, which met single-sided
+// surfaces from behind and front faces within its cell: on its first turn
+// the rays it blends, after that its fixed rays (ddgi_turn_fixed_rays).
+// Each is counted once, by the lane that loads it: the blend's DEPTH_CACHE
+// lanes hold every ray it blends (DDGI_MOST_RAYS) and every fixed ray
+// (DDGI_FIXED_RAYS), one to a lane.
+var<workgroup> class_backfaces:atomic<u32>;
+var<workgroup> class_nearby:atomic<u32>;
+fn ddgi_count_class(ray:DdgiRay) {
+ if ray.backface {
+  atomicAdd(&class_backfaces,1u);
+ }
+ if ddgi_in_cell(ray) {
+  atomicAdd(&class_nearby,1u);
+ }
+}
 @compute @workgroup_size(DEPTH_THREADS,DEPTH_THREADS)
 fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) thread:vec3<u32>,@builtin(local_invocation_index) group_index:u32) {
  let probe_index=traced_probe(group);
@@ -372,6 +401,8 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
  }
  if group_index==0u {
   depth_ray_count=min(ray_counts[probe_index],min(volume.max_rays,DDGI_MOST_RAYS));
+  atomicStore(&class_backfaces,0u);
+  atomicStore(&class_nearby,0u);
  }
  let ray_count=workgroupUniformLoad(&depth_ray_count);
  if ray_count==0u {
@@ -387,30 +418,35 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
  let depth_unit=ddgi_depth_unit(volume.spacing);
  var result=vec2(0.);
  var total_weight=0.;
- var backfaces=0u;
- var nearby=0u;
  var remaining_rays=ray_count;
  var offset=0u;
  while remaining_rays>0u {
   let num_rays=min(DEPTH_CACHE,remaining_rays);
   if group_index<num_rays {
-   depth_cache[group_index]=ddgi_load_ray(probe_index,group_index+offset);
+   let ray=ddgi_load_ray(probe_index,group_index+offset);
+   depth_cache[group_index]=ray;
+   if !probe.blended {
+    ddgi_count_class(ray);
+   }
   }
   workgroupBarrier();
   for (var r=0u;r<num_rays;r++) {
    let ray=depth_cache[r];
-   backfaces+=select(0u,1u,ray.backface);
-   nearby+=select(0u,1u,ddgi_in_cell(ray));
    var depth=max_distance;
-   // The depth the relocation keeps the probe from: Wicked's, which the
-   // depth map's differs from on a single-sided back face.
-   var keep_depth=max_distance;
    if ddgi_ray_hit(ray) {
     depth=clamp(ray.depth-.01,0.,max_distance);
-    keep_depth=clamp(ddgi_ray_keep_depth(ray)-.01,0.,max_distance);
    }
-   if keep_depth<probe_offset_distance {
-    probe_offset_new-=ray.direction*(probe_offset_distance-keep_depth);
+   // The relocation, which the first lane alone sums, in ray order. The
+   // depth it keeps the probe from is Wicked's, which the depth map's
+   // differs from on a single-sided back face.
+   if group_index==0u {
+    var keep_depth=max_distance;
+    if ddgi_ray_hit(ray) {
+     keep_depth=clamp(ddgi_ray_keep_depth(ray)-.01,0.,max_distance);
+    }
+    if keep_depth<probe_offset_distance {
+     probe_offset_new-=ray.direction*(probe_offset_distance-keep_depth);
+    }
    }
    let weight=pow(saturate(dot(texel_direction,ray.direction)),64.);
    if weight>DDGI_WEIGHT_EPSILON {
@@ -441,6 +477,11 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
  shared_depths[group_index]=result;
  let pixel_topleft=ddgi_probe_depth_pixel(probe_coord,volume.probes);
  textureStore(probes_out,pixel_topleft+thread.xy,vec4(result,0.,1.));
+ // The fixed rays the probe traced this turn, after the rays it blends.
+ let fixed_rays=ddgi_turn_fixed_rays(probe);
+ if group_index<fixed_rays {
+  ddgi_count_class(ddgi_load_ray(probe_index,ray_count+group_index));
+ }
  workgroupBarrier();
  // Copy the depth borders.
  let copy_coord=pixel_topleft-vec2(1u);
@@ -466,9 +507,13 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
   // DDGI_FIXED_CYCLE - 1 none, and each turn since the next
   // DDGI_FIXED_RAYS_PER_FRAME, after the rays it blends
   // (ddgi_turn_fixed_rays).
-  let fixed_rays=ddgi_turn_fixed_rays(probe);
+  let backfaces=atomicLoad(&class_backfaces);
+  let nearby=atomicLoad(&class_nearby);
   blended.fixed_rest=max(probe.fixed_rest,1u)-1u;
-  if !probe.blended {
+  if probe.blended {
+   blended.fixed_backfaces+=backfaces;
+   blended.fixed_nearby+=nearby;
+  } else {
    blended=ddgi_fresh_probe();
    blended.offset=probe_offset;
    blended.backfaces=f32(backfaces)/f32(ray_count);
@@ -476,14 +521,6 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
    blended.fixed_rest=DDGI_FIXED_CYCLE;
   }
   blended.blended=true;
-  for (var ray=0u;ray<DDGI_FIXED_RAYS;ray++) {
-   if ray>=fixed_rays {
-    break;
-   }
-   let fixed=ddgi_load_ray(probe_index,ray_count+ray);
-   blended.fixed_backfaces+=select(0u,1u,fixed.backface);
-   blended.fixed_nearby+=select(0u,1u,ddgi_in_cell(fixed));
-  }
   blended.fixed_frames+=fixed_rays/DDGI_FIXED_RAYS_PER_FRAME;
   if blended.fixed_frames>=DDGI_FIXED_CYCLE {
    blended.backfaces=f32(blended.fixed_backfaces)/f32(DDGI_FIXED_RAYS);
