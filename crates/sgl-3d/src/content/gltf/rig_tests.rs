@@ -1231,6 +1231,75 @@ fn malformed_accessors_are_rejected() {
     }
 }
 
+// Plausible defect: an integer COLOR_0, WEIGHTS_0, rotation or morph-weight
+// accessor that the file leaves unnormalized, which glTF 2.0 (3.7.2.1,
+// 3.11) does not allow, read as normalized anyway (gltf 1.4.1's
+// `into_rgba_f32` and `into_f32` normalize every integer), so an invalid
+// file loads with values it does not hold. The oracle is the glTF
+// specification's accessor tables, and each edit is its own control: the
+// same accessor marked normalized loads, so the refusal is the flag's.
+#[wasm_bindgen_test(unsupported = test)]
+fn unnormalized_integer_colours_weights_and_keyframes_are_rejected() {
+    type Edit = fn(&mut Value, &mut Buffer, bool);
+    let cases: [(&str, Edit, &str); 4] = [
+        (
+            "UNSIGNED_BYTE COLOR_0",
+            |document, buffer, normalized| {
+                let colours = buffer.integers(&[255; 12], 5121, normalized, "VEC4", 4);
+                document["meshes"][0]["primitives"][0]["attributes"]["COLOR_0"] = json!(colours);
+            },
+            "mesh 0 primitive 0: COLOR_0 accessor",
+        ),
+        (
+            "UNSIGNED_SHORT WEIGHTS_0",
+            |document, buffer, normalized| {
+                let weights = buffer.integers(
+                    &[65535, 0, 0, 0, 65535, 0, 0, 0, 32767, 32768, 0, 0],
+                    5123,
+                    normalized,
+                    "VEC4",
+                    4,
+                );
+                document["meshes"][0]["primitives"][0]["attributes"]["WEIGHTS_0"] = json!(weights);
+            },
+            "mesh 0 primitive 0: WEIGHTS_0 accessor",
+        ),
+        (
+            "SHORT rotations",
+            |document, buffer, normalized| {
+                let codes: [i16; 8] = [0, 0, 0, 32767, 0, 0, 23170, 23170];
+                let turns = buffer.accessor(bytemuck::cast_slice(&codes), 5122, "VEC4", 2);
+                buffer.accessors[turns]["normalized"] = json!(normalized);
+                document["animations"][0]["samplers"][0]["output"] = json!(turns);
+            },
+            "animation 0: keyframe values accessor",
+        ),
+        (
+            "UNSIGNED_BYTE morph weights",
+            |document, buffer, normalized| {
+                let steps = buffer.accessor(&[0, 255], 5121, "SCALAR", 2);
+                buffer.accessors[steps]["normalized"] = json!(normalized);
+                document["animations"][0]["samplers"][1]["output"] = json!(steps);
+            },
+            "animation 0: keyframe values accessor",
+        ),
+    ];
+    for (label, edit, says) in cases {
+        let edited = |normalized| rigged(|document, buffer| edit(document, buffer, normalized));
+        if let Err(error) = load_slice(&edited(true)) {
+            panic!("normalized {label} was refused: {error}");
+        }
+        let error = load_slice(&edited(false))
+            .err()
+            .unwrap_or_else(|| panic!("unnormalized {label} was accepted"))
+            .to_string();
+        assert!(
+            error.contains(says) && error.contains("unnormalized"),
+            "{label}: {error}"
+        );
+    }
+}
+
 /// Two sparse POSITION substitutions in a GLB. Both the view's offset
 /// and the sparse indices' offset are nonzero, and the ignored prefix is
 /// deliberately invalid as an index. The sparse values are authored mesh

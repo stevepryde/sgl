@@ -400,3 +400,202 @@ fn a_still_camera_sees_no_motion_across_a_move() {
         "the cubes were not drawn"
     );
 }
+
+/// Where content lies in `an_overflowing_move_fails_and_changes_nothing`:
+/// far enough that `OVERFLOW` carries it past `f32`'s range (3.4e38) and
+/// `INTO_RANGE` does not, while `content`'s positions stay in range under
+/// both.
+const FAR: Vec3 = Vec3::new(3e38, 0., 0.);
+const OVERFLOW: Vec3 = Vec3::new(-1e38, 0., 0.);
+const INTO_RANGE: Vec3 = Vec3::new(1e38, 0., 0.);
+
+// Plausible defects: a move that carries a position past f32's range
+// translating some of what the scene holds before it fails, or panicking
+// part way (a planar reflector's plane, which must stay finite), so the
+// scene is left part in one frame and part in the other; a move that
+// succeeds and leaves a position infinite; or an owner whose positions the
+// check leaves out. The oracle is the origin contract: such a move fails
+// with `InvalidOrigin` and changes nothing. Each case puts one owner's
+// position far beside `content`, so a check that leaves that owner out lets
+// its move succeed; and the move into range succeeds, so the check refuses
+// only what overflows. What the scene holds is compared word for word:
+// the GPU records, the scene's origin and the sprites.
+#[test]
+fn an_overflowing_move_fails_and_changes_nothing() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let glow = Glow {
+        position: [0.; 3],
+        color: [1.; 4],
+        kind: GlowKind::Uniform,
+        soft_distance: 0.5,
+    };
+    type Far = fn(&wgpu::Device, &wgpu::Queue, &mut Scene, Glow);
+    let cases: [(&str, Far); 13] = [
+        ("an instance", |device, queue, scene, _| {
+            let model = scene
+                .add_asset(device, queue, test_support::cube())
+                .unwrap()
+                .model;
+            let pose = Mat4::from_translation(FAR);
+            scene
+                .add_instance(device, queue, state(model, pose), Mobility::Moving)
+                .unwrap();
+        }),
+        (
+            "a removed static instance's edit",
+            |device, queue, scene, _| {
+                let model = scene
+                    .add_asset(device, queue, test_support::cube())
+                    .unwrap()
+                    .model;
+                let pose = Mat4::from_translation(FAR);
+                let id = scene
+                    .add_instance(device, queue, state(model, pose), Mobility::Static)
+                    .unwrap();
+                scene.remove_instance(id).unwrap();
+            },
+        ),
+        ("a light", |device, queue, scene, _| {
+            let light = Light {
+                position: FAR,
+                range: 12.,
+                ..Default::default()
+            };
+            scene.add_light(device, queue, light).unwrap();
+        }),
+        ("a decal", |device, queue, scene, _| {
+            let image = scene
+                .add_decal_image(Image::Rgba8(image::RgbaImage::new(4, 4)))
+                .unwrap();
+            let decal = Decal {
+                position: FAR,
+                ..Decal::new(image)
+            };
+            scene.add_decal(device, queue, decal).unwrap();
+        }),
+        ("a planar reflector", |_, _, scene, _| {
+            scene
+                .add_planar_reflector(PlanarReflector::new(FAR, Vec3::Y))
+                .unwrap();
+        }),
+        ("a fog volume", |device, queue, scene, _| {
+            let volume = FogVolume {
+                center: FAR,
+                rotation: Quat::IDENTITY,
+                size: Vec3::ONE,
+                density: 0.1,
+                albedo: [1.; 3],
+                edge_fade: 0.1,
+            };
+            scene.update_fog_volumes(device, queue, &[volume]).unwrap();
+        }),
+        ("mist", |device, _, scene, _| {
+            scene.update_mist(device, &[FAR.to_array()]).unwrap();
+        }),
+        ("glow", |device, queue, scene, glow| {
+            let far = Glow {
+                position: FAR.to_array(),
+                ..glow
+            };
+            scene.update_effects(device, queue, &[far]).unwrap();
+        }),
+        ("a glow line's other end", |device, queue, scene, glow| {
+            let line = |other: Vec3, offset| Glow {
+                kind: GlowKind::Line {
+                    other: other.to_array(),
+                    offset,
+                },
+                ..glow
+            };
+            scene
+                .update_effects(device, queue, &[line(FAR, -0.5), line(Vec3::ZERO, 0.5)])
+                .unwrap();
+        }),
+        ("heat", |_, queue, scene, _| {
+            let heat = |x: f32| HeatDistortion {
+                position: (FAR + Vec3::X * x).to_array(),
+                displacement: [2., -1.],
+                weight: 0.5,
+            };
+            scene
+                .update_heat_distortion(queue, &[heat(0.), heat(1e32), heat(2e32)])
+                .unwrap();
+        }),
+        ("a baked probe", |device, queue, scene, _| {
+            scene
+                .set_baked_specular_probes(device, queue, &[probe(FAR)])
+                .unwrap();
+        }),
+        ("a live probe", |device, queue, scene, _| {
+            let probe = LiveSpecularProbe {
+                center: FAR,
+                world_to_local: Mat4::from_translation(-FAR),
+                influence: SpecularProbeBox {
+                    min: Vec3::splat(-2.),
+                    max: Vec3::splat(2.),
+                },
+                blend: Vec3::splat(0.5),
+                proxy: None,
+                face_size: 64,
+                hidden_groups: 0,
+            };
+            scene.add_live_specular_probe(device, queue, probe).unwrap();
+        }),
+        ("a sprite", |device, queue, scene, _| {
+            let image = scene
+                .add_sprite_image(device, queue, &Image::Rgba8(image::RgbaImage::new(2, 2)))
+                .unwrap();
+            let batch = scene
+                .add_sprite_batch(&crate::sprite::SpriteBatch::new(image))
+                .unwrap();
+            let sprite = crate::sprite::Sprite::new(FAR, glam::Vec2::splat(0.5));
+            scene.set_sprites(device, queue, batch, &[sprite]).unwrap();
+        }),
+    ];
+    let held = |scene: &Scene| {
+        let buffers = [
+            scene.instances.objects.buffer(),
+            scene.lights.buffer(),
+            scene.decals.buffer(),
+            &scene.transient.fog_volumes,
+            &scene.specular_probes().unwrap().metadata,
+            scene.ray_instances.buffer(),
+        ]
+        .map(|buffer| test_support::storage_words(&device, &queue, buffer));
+        let copied = [&scene.transient.glow, &scene.transient.heat]
+            .map(|buffer| test_support::read_words(&device, &queue, buffer));
+        let sprites: Vec<_> = scene
+            .sprites
+            .batches
+            .iter()
+            .flat_map(|(_, batch)| batch.sprites().to_vec())
+            .collect();
+        (
+            buffers,
+            copied,
+            scene.transient.mist_positions.clone(),
+            scene.origin(),
+            format!("{sprites:?}"),
+        )
+    };
+    for (label, far) in cases {
+        let mut scene = content(&device, &queue, Vec3::ZERO);
+        far(&device, &queue, &mut scene, glow);
+        let before = held(&scene);
+        assert!(
+            matches!(
+                scene.move_origin(&device, &queue, OVERFLOW),
+                Err(SceneError::InvalidOrigin)
+            ),
+            "{label}: a move past f32's range succeeded"
+        );
+        assert!(
+            held(&scene) == before,
+            "{label}: the failed move changed the scene"
+        );
+        scene.move_origin(&device, &queue, INTO_RANGE).unwrap();
+        assert_eq!(scene.origin(), INTO_RANGE.as_dvec3(), "{label}");
+    }
+}

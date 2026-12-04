@@ -168,7 +168,8 @@ pub enum SceneError {
     /// A deforming model's instances move and keep their model, and it
     /// takes no part in levels of detail.
     DeformingModel,
-    /// A render origin (`Scene::move_origin`) is not finite.
+    /// A render origin (`Scene::move_origin`) is not finite, or would carry
+    /// a position the scene holds past `f32`'s range.
     InvalidOrigin,
     /// A dynamic GI volume's origin or spacing is not finite, its spacing
     /// not positive, or it has fewer than two probes along an axis.
@@ -352,7 +353,7 @@ impl std::fmt::Display for SceneError {
             Self::DeformingModel => {
                 "a deforming model's instances move and keep their model, and it takes no part in levels of detail"
             }
-            Self::InvalidOrigin => "a render origin must be finite",
+            Self::InvalidOrigin => "a render origin must be finite and keep every position the scene holds finite",
             Self::InvalidDynamicGiVolume => {
                 "a dynamic GI volume needs a finite origin, a finite positive spacing and at least two probes along each axis"
             }

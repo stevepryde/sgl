@@ -21,7 +21,7 @@ use gltf::accessor::DataType::{F32, I8, I16, U8, U16, U32};
 use gltf::accessor::{DataType, Item, Iter};
 
 /// The component types a `NORMAL` or `TANGENT`, or a morph displacement of
-/// one, may hold: FLOAT, or BYTE or SHORT normalized ([`check_direction`];
+/// one, may hold: FLOAT, or BYTE or SHORT normalized ([`check_normalized`];
 /// `KHR_mesh_quantization`'s tables).
 pub(super) const DIRECTION_TYPES: &[DataType] = &[F32, I8, I16];
 
@@ -75,13 +75,16 @@ where
         .and_then(|accessor| read(&accessor, buffers))
 }
 
-/// Refuses an integer `NORMAL` or `TANGENT`, or a morph displacement of
-/// one, that is not normalized, which `KHR_mesh_quantization` does not
-/// allow. `what` names its use.
-pub(super) fn check_direction(accessor: &gltf::Accessor<'_>, what: &str) -> Result<(), String> {
+/// Refuses an integer accessor that is not normalized where glTF allows
+/// only FLOAT or normalized integers: `NORMAL` and `TANGENT` and their morph
+/// displacements (`KHR_mesh_quantization`'s tables), `COLOR_0` and
+/// `WEIGHTS_0` (glTF 2.0 3.7.2.1), and an animation's rotations and morph
+/// weights (3.11), which gltf 1.4.1's readers would read as normalized
+/// whatever the file says. `what` names its use.
+pub(super) fn check_normalized(accessor: &gltf::Accessor<'_>, what: &str) -> Result<(), String> {
     if accessor.data_type() != F32 && !accessor.normalized() {
         return Err(format!(
-            "{what} accessor {} holds unnormalized {:?}, where glTF allows FLOAT or normalized I8 or I16; re-export valid glTF",
+            "{what} accessor {} holds unnormalized {:?}, where glTF allows FLOAT or a normalized integer; re-export valid glTF",
             accessor.index(),
             accessor.data_type()
         ));

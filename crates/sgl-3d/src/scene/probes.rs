@@ -380,6 +380,15 @@ impl UploadedProbes {
         }))
     }
 
+    /// Whether `move_origin(by)` keeps every probe's frame and centres
+    /// finite.
+    pub(crate) fn moves_finitely(&self, by: Vec3) -> bool {
+        self.placements
+            .iter()
+            .all(|placement| translated_frame(placement.world_to_local, by).is_finite())
+            && self.live.iter().all(|live| live.moves_finitely(by))
+    }
+
     /// Moves the render origin by `by` (`Scene::move_origin`): each probe's
     /// frame, which carries a baked probe's centre, each live probe's
     /// centres, and the world grid built over the baked probes anew. A

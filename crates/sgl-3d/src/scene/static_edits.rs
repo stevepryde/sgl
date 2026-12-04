@@ -181,6 +181,15 @@ impl StaticEdits {
         self.edits
     }
 
+    /// Whether `move_origin(by)` keeps every pending bound finite.
+    pub fn moves_finitely(&self, by: Vec3) -> bool {
+        let by = by.as_dvec3();
+        self.pending.iter().all(|bounds| {
+            let [min, max] = outward(bounds[0].as_dvec3() - by, bounds[1].as_dvec3() - by);
+            min.is_finite() && max.is_finite()
+        })
+    }
+
     /// Moves the render origin by `by` (`Scene::move_origin`): the pending
     /// bounds, rounded outward, so they still hold what the edits touched.
     /// It is no static edit.

@@ -147,6 +147,15 @@ impl Footprints {
         }
     }
 
+    /// Whether `move_origin(by)` keeps every stood state's pose and bounds
+    /// finite.
+    pub fn moves_finitely(&self, by: Vec3) -> bool {
+        self.stood.iter().all(|(stood, _)| {
+            translated(stood.pose, by).is_finite()
+                && stood.bounds.iter().all(|corner| (*corner - by).is_finite())
+        })
+    }
+
     /// Moves the render origin by `by` (`Scene::move_origin`): each stood
     /// state's pose and bounds, whose record the next frame writes.
     pub fn move_origin(&mut self, by: Vec3) {

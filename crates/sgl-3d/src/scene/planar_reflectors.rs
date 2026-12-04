@@ -44,6 +44,19 @@ impl PlanarReflectors {
         self.named > 0
     }
 
+    /// Whether `move_origin(to)` leaves every reflector a plane: its origin
+    /// less `to` finite.
+    pub fn moves_finitely(&self, to: Vec3) -> bool {
+        self.slots.iter().all(|(_, held)| {
+            PlanarReflector {
+                origin: held.description.origin - to,
+                ..held.description
+            }
+            .plane()
+            .is_some()
+        })
+    }
+
     pub fn move_origin(&mut self, to: Vec3) {
         for (_, held) in self.slots.iter_mut() {
             held.description.origin -= to;

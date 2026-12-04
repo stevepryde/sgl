@@ -38,6 +38,15 @@ impl Live {
         .metadata()
     }
 
+    /// Whether `translate(by)` keeps its centres and frame finite.
+    pub(super) fn moves_finitely(&self, by: Vec3) -> bool {
+        (self.probe.center - by).is_finite()
+            && translated_frame(self.probe.world_to_local, by).is_finite()
+            && self
+                .captured
+                .is_none_or(|captured| (captured - by).is_finite())
+    }
+
     /// Moves it into a render frame whose origin lies `by` from this one's.
     pub(super) fn translate(&mut self, by: Vec3) {
         self.probe.center -= by;

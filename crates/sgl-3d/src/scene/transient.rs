@@ -194,6 +194,26 @@ impl Transient {
         Ok(())
     }
 
+    /// Whether `move_origin(by)` keeps every position it translates finite.
+    pub fn moves_finitely(&self, by: Vec3) -> bool {
+        let glow = self.glow_vertices.iter().flat_map(|vertex| {
+            let other = match vertex.kind {
+                GlowKind::Line { other, .. } => Some(other),
+                _ => None,
+            };
+            std::iter::once(vertex.position).chain(other)
+        });
+        let heat = self.heat_vertices.iter().map(|vertex| vertex.position);
+        let fog = self
+            .fog_volume_list
+            .iter()
+            .map(|volume| volume.center.to_array());
+        glow.chain(heat)
+            .chain(self.mist_positions.iter().copied())
+            .chain(fog)
+            .all(|position| (Vec3::from_array(position) - by).is_finite())
+    }
+
     /// Moves the render origin by `by` (`Scene::move_origin`): the glow,
     /// heat and mist positions and the fog volumes' centres, rewritten as
     /// their updates write them.

@@ -141,6 +141,13 @@ impl Lights {
 }
 
 impl Lights {
+    /// Whether `move_origin(by)` keeps every light's position finite.
+    pub fn moves_finitely(&self, by: glam::Vec3) -> bool {
+        self.slots
+            .iter()
+            .all(|(_, light)| (light.position - by).is_finite())
+    }
+
     /// Moves the render origin by `by` (`Scene::move_origin`): each light's
     /// position, and every record in one write, as `Objects::write_all`
     /// writes the instances', rather than one write a light. The write

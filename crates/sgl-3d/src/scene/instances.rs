@@ -452,6 +452,18 @@ impl Instances {
             .map(|(_, instance)| instance.state.pose)
     }
 
+    /// Whether `move_origin(by)` keeps every pose it translates finite.
+    pub fn moves_finitely(&self, by: Vec3) -> bool {
+        self.slots.iter().all(|(_, instance)| {
+            let drawn = instance.drawn.map(|(pose, _)| pose);
+            let shown = instance.rendered.as_ref().map(|shown| shown.pose);
+            [Some(instance.state.pose), drawn, shown]
+                .into_iter()
+                .flatten()
+                .all(|pose| translated(pose, by).is_finite())
+        })
+    }
+
     /// Moves the render origin by `by` (`Scene::move_origin`): each
     /// instance's pose and the pose its motion is measured from, so a
     /// static instance still writes no motion and a moving one the same, a

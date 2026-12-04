@@ -398,13 +398,13 @@ fn decode(
             .into_iter()
             .map(|(mesh, primitive)| Ignored::TangentFrames { mesh, primitive }),
     );
-    let meshes = batch(walk.meshes, materials.len());
+    let meshes = batch(walk.meshes, &materials);
     let instanced: Vec<InstancedMesh> = walk
         .instanced
         .into_iter()
         .map(|read| InstancedMesh {
             mesh: read.mesh,
-            meshes: batch(read.primitives, materials.len()),
+            meshes: batch(read.primitives, &materials),
             nodes: read.nodes,
         })
         .filter(|instanced| !instanced.meshes.is_empty())

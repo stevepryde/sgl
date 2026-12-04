@@ -440,6 +440,9 @@ and whatever is built over them (the instance BVHs, and the hardware
 path's TLAS at its next build), lights, decals, planar reflectors' planes, fog volumes, transient
 geometry, the installed probes with their grid, the dynamic GI volume's
 origin, the irradiance volume's origin, and the pending static-edit bounds.
+A move that would carry any of them past `f32`'s range fails with
+`InvalidOrigin` before anything changes: each owner checks what its move
+translates, with the move's own arithmetic.
 Geometry, deformed vertices and joint matrices are model-local, and an
 instance's shader data is the game's, which anchors an effect where the
 game puts it and is no position the scene translates; lightmaps,
@@ -3726,7 +3729,10 @@ last, after everything it may use, and refuses a directive in it.
   footprint spans, weighted (m − i, m, i + 1) / (2m + 1), the area each
   covers of it, so no row or column of the level above is left out, as three.js's one bilinear tap
   and Godot b130438's `_generate_po2_mipmap` leave one. The shader loads the
-  texels and weighs them itself: no sampler, and no loop. Colour is
+  texels and weighs them itself: no sampler, and no loop. It loads only
+  the texels that hold a share, four where both sides of the level above
+  are even, a choice the level's size alone makes, so a draw's invocations
+  branch alike. Colour is
   averaged in linear light: a colour texture is `Rgba8UnormSrgb`, read and
   written through that format, so the device decodes each texel and
   encodes the mean. Data and normal maps are `Rgba8Unorm`, averaged as

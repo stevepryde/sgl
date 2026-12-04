@@ -206,6 +206,13 @@ impl Decals {
         packed
     }
 
+    /// Whether `move_origin(by)` keeps every decal's position finite.
+    pub fn moves_finitely(&self, by: glam::Vec3) -> bool {
+        self.slots
+            .iter()
+            .all(|(_, decal)| (decal.position - by).is_finite())
+    }
+
     /// Moves the render origin by `by` (`Scene::move_origin`): each decal's
     /// position, whose record the next upload rewrites with every other.
     pub fn move_origin(&mut self, by: glam::Vec3) {

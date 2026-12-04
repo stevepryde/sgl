@@ -42,24 +42,37 @@ fn mip_footprint(at:u32,size:u32)->MipFootprint {
  return MipFootprint(2u*at,vec3(f32(below-at),f32(below),f32(at+1u))/f32(size));
 }
 
-// Row `row` of the level `above` under `columns`. A texel past the level's
-// edge holds no share: its load is clamped onto the edge and weighs 0.
-fn mip_row(above:texture_2d<f32>,columns:MipFootprint,row:u32,size:vec2<u32>)->vec4<f32> {
- let last=size-vec2(1u);
- let y=min(row,last.y);
- return columns.shares.x*textureLoad(above,vec2(min(columns.first,last.x),y),0)
-  +columns.shares.y*textureLoad(above,vec2(min(columns.first+1u,last.x),y),0)
-  +columns.shares.z*textureLoad(above,vec2(min(columns.first+2u,last.x),y),0);
+// Row `row` of the level `above` under `columns`. A texel with no share is
+// not loaded: the second where the axis is one texel long, the third where
+// it is even, so a level of even sides loads four texels, not nine. Which
+// taps hold a share depends on the level's size alone, so every invocation
+// of a draw takes the same branches. Adding a share of zero added nothing,
+// so a texel's value is the one all nine loads gave.
+fn mip_row(above:texture_2d<f32>,columns:MipFootprint,row:u32)->vec4<f32> {
+ var sum=columns.shares.x*textureLoad(above,vec2(columns.first,row),0);
+ if columns.shares.y>0. {
+  sum+=columns.shares.y*textureLoad(above,vec2(columns.first+1u,row),0);
+ }
+ if columns.shares.z>0. {
+  sum+=columns.shares.z*textureLoad(above,vec2(columns.first+2u,row),0);
+ }
+ return sum;
 }
 
-// Texel `at` of the level below `above`.
+// Texel `at` of the level below `above`. Every texel a share names lies
+// inside the level above (`mip_footprint`).
 fn mip_texel(above:texture_2d<f32>,at:vec2<u32>)->vec4<f32> {
  let size=textureDimensions(above);
  let columns=mip_footprint(at.x,size.x);
  let rows=mip_footprint(at.y,size.y);
- return rows.shares.x*mip_row(above,columns,rows.first,size)
-  +rows.shares.y*mip_row(above,columns,rows.first+1u,size)
-  +rows.shares.z*mip_row(above,columns,rows.first+2u,size);
+ var sum=rows.shares.x*mip_row(above,columns,rows.first);
+ if rows.shares.y>0. {
+  sum+=rows.shares.y*mip_row(above,columns,rows.first+1u);
+ }
+ if rows.shares.z>0. {
+  sum+=rows.shares.z*mip_row(above,columns,rows.first+2u);
+ }
+ return sum;
 }
 
 // One texture's level, from above_0.

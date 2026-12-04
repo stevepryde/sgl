@@ -23,7 +23,9 @@ impl Scene {
     /// keeps its own coordinates and moves the origin to stay near what it
     /// renders, chunk-aligned in a streamed world. Instances keep their
     /// motion, static caches and histories stay valid, and a game that
-    /// never moves the origin pays nothing.
+    /// never moves the origin pays nothing. A move that would carry a
+    /// position the scene holds past `f32`'s range fails with
+    /// `SceneError::InvalidOrigin` and changes nothing.
     pub fn move_origin(
         &mut self,
         device: &wgpu::Device,
@@ -31,7 +33,7 @@ impl Scene {
         to: Vec3,
     ) -> Result<(), SceneError> {
         self.edited();
-        if !to.is_finite() {
+        if !to.is_finite() || !self.moves_finitely(to) {
             return Err(SceneError::InvalidOrigin);
         }
         if to == Vec3::ZERO {
@@ -60,6 +62,24 @@ impl Scene {
             self.resources = super::next_generation();
         }
         Ok(())
+    }
+
+    /// Whether moving the origin to `to` keeps every position the scene
+    /// translates finite: each owner checks what its `move_origin`
+    /// translates, with its own arithmetic, before any of them changes.
+    fn moves_finitely(&self, to: Vec3) -> bool {
+        self.instances.moves_finitely(to)
+            && self.static_edits.moves_finitely(to)
+            && self.lights.moves_finitely(to)
+            && self.decals.moves_finitely(to)
+            && self.planar_reflectors.moves_finitely(to)
+            && self.transient.moves_finitely(to)
+            && self.sprites.moves_finitely(to)
+            && self.footprints.moves_finitely(to)
+            && self
+                .probes
+                .as_ref()
+                .is_none_or(|probes| probes.moves_finitely(to))
     }
 
     /// Where the render origin lies in the frame the scene was created in:

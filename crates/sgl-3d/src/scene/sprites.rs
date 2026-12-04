@@ -207,6 +207,23 @@ impl Sprites {
         }
     }
 
+    /// Whether `move_origin(by)` keeps every sprite's position finite.
+    pub fn moves_finitely(&self, by: Vec3) -> bool {
+        let departed = self
+            .departed
+            .iter()
+            .filter_map(|(footprint, _)| footprint.owned.as_ref())
+            .flat_map(|(_, sprites, _)| sprites);
+        let held = self
+            .batches
+            .iter()
+            .flat_map(|(_, batch)| &batch.slots)
+            .flat_map(|slot| &slot.sprites);
+        departed
+            .chain(held)
+            .all(|sprite| (sprite.position - by).is_finite())
+    }
+
     /// Moves the render origin by `by` (`Scene::move_origin`): every
     /// sprite's position in every slot, rewritten as `set_sprites` writes
     /// it, with no change of revision, so nothing is marked.

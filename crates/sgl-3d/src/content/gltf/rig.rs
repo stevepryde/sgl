@@ -294,14 +294,16 @@ fn read_clip(
                 .checked_mul(per_key)
                 .and_then(|values| values.checked_mul(per_value))
                 .ok_or_else(|| format!("{label}: a channel has too many keyframe values"))?;
+            let what = format!("{label}: keyframe values");
             check_accessor(
                 &sampler.output(),
-                &format!("{label}: keyframe values"),
+                &what,
                 types,
                 &[shape],
                 Some(values),
                 (buffers, buffer_bytes),
             )?;
+            attributes::check_normalized(&sampler.output(), &what)?;
             let reader = channel.reader(|buffer| Some(&buffers[buffer.index()].0));
             let times: Vec<f32> = reader
                 .read_inputs()

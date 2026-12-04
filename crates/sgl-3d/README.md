@@ -2677,8 +2677,10 @@ transitions, state machines, masks and layer order.
   with glTF's step, linear or cubic-spline interpolation). A skinned mesh's
   vertices stay in bind space, as glTF ignores its node's transform; a rigid
   node's transform is baked into its vertices and morph displacements, as
-  before. Primitives batch by material, skin and morphed node. A node
-  hierarchy loads without a depth limit within the asset load budget:
+  before. Primitives batch by material, skin and morphed node; a primitive
+  whose UVs would widen its batch's past 4 units and past twice the
+  narrowest member's own span starts another, so the ray source's 16-bit
+  UVs keep their precision. A node hierarchy loads without a depth limit within the asset load budget:
   traversal uses a heap stack, visiting roots and children depth-first in
   declared order, retained within each batch. A hierarchy that is not a
   set of trees (a node with two parents, or its own
@@ -2995,7 +2997,9 @@ describes each view's camera, the authored look and per-frame state in a
      position the scene holds becomes what it was less `to`: instances
      (with the pose their motion is measured from), lights, decals, fog
      volumes, mist, glow and heat geometry, installed probes, the dynamic
-     GI volume (its probes kept) and the ray source. From then on the game gives the camera, the frame input and
+     GI volume (its probes kept) and the ray source; a move that would
+     carry one past `f32`'s range fails with `SceneError::InvalidOrigin`
+     and changes nothing. From then on the game gives the camera, the frame input and
      its edits in the new frame. It is not a static edit: moving instances
      keep their motion, static shadow layers stay valid, histories continue
      (each view translates what it keeps), and the directional

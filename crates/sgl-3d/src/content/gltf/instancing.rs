@@ -25,7 +25,7 @@ use gltf::accessor::Item;
 
 use super::super::asset::{CpuMesh, Result};
 use super::Ignored;
-use super::attributes::read;
+use super::attributes::{check_normalized, read};
 use super::check_accessor;
 use super::meshes::singular;
 
@@ -246,9 +246,7 @@ pub(super) fn transforms(
             "TRANSLATION" => translations = Some(elements::<3>(&accessor, buffers, &what)?),
             "SCALE" => scales = Some(elements::<3>(&accessor, buffers, &what)?),
             "ROTATION" => {
-                if accessor.data_type() != F32 && !accessor.normalized() {
-                    return Err(format!("{what} accessor {} holds unnormalized {:?}, where the extension allows FLOAT or normalized BYTE or SHORT; re-export valid glTF", accessor.index(), accessor.data_type()).into());
-                }
+                check_normalized(&accessor, &what)?;
                 rotations = Some(elements::<4>(&accessor, buffers, &what)?);
             }
             _ => {}

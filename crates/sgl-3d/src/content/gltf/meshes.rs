@@ -13,7 +13,7 @@ use super::super::asset::{CpuMesh, Material, Result, UvSet, Vertex, tangent_off_
 use super::super::deformation::{MeshDeformation, MorphTarget};
 use super::super::tangents;
 use super::TangentFrames;
-use super::attributes::{DIRECTION_TYPES, attribute, check_direction};
+use super::attributes::{DIRECTION_TYPES, attribute, check_normalized};
 use super::check_accessor;
 use super::instancing::{InstancedNode, NodeUse, Plan, transforms};
 use super::rig::{Rigging, read_influences, read_morph_targets};
@@ -38,50 +38,148 @@ pub(super) struct BatchKey {
     morphed: Option<usize>,
 }
 
+/// The span of UV units on an axis within which a batch's UVs may merge
+/// whatever their primitives' own spans: the ray source keeps a mesh's UVs
+/// as unorm16 fractions of the rectangle they span
+/// (`shading::packed_vertex::UvRect`), a step of 4 / 65535 here, a
+/// sixteenth of a texel of a 1024-texel map.
+const FINE_UV_SPAN: f32 = 4.;
+
+/// How many times coarser than its own a primitive's packed UV step may
+/// grow by merging into a batch whose UVs span more than `FINE_UV_SPAN`.
+const MOST_UV_COARSENING: f32 = 2.;
+
+/// What one UV set of a batch spans on each axis: its rectangle, and the
+/// smallest span of one of its primitives alone.
+#[derive(Clone, Copy)]
+struct UvSpan {
+    min: glam::Vec2,
+    max: glam::Vec2,
+    smallest: glam::Vec2,
+}
+
+impl UvSpan {
+    /// What `uvs` span; none for no UVs.
+    fn of(uvs: impl Iterator<Item = [f32; 2]>) -> Option<Self> {
+        let (min, max) = uvs.map(glam::Vec2::from_array).fold(
+            None,
+            |bounds: Option<(glam::Vec2, glam::Vec2)>, uv| {
+                Some(bounds.map_or((uv, uv), |(min, max)| (min.min(uv), max.max(uv))))
+            },
+        )?;
+        Some(Self {
+            min,
+            max,
+            smallest: max - min,
+        })
+    }
+
+    fn merged(self, other: Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+            smallest: self.smallest.min(other.smallest),
+        }
+    }
+
+    /// Whether `self` and `other` merged keep every primitive's packed UV
+    /// step fine, or within `MOST_UV_COARSENING` of its own: a primitive
+    /// tiled 200 times beside one in [0, 1] would coarsen the second's
+    /// step 200 times, three texels of a 1024-texel map.
+    fn merges(self, other: Self) -> bool {
+        let merged = self.merged(other);
+        let allowed = (merged.smallest * MOST_UV_COARSENING).max(glam::Vec2::splat(FINE_UV_SPAN));
+        (merged.max - merged.min).cmple(allowed).all()
+    }
+}
+
+/// What a mesh's UV sets span, for each set its material samples
+/// (`Vertex::uv`, `Vertex::uv1`); none for a set it does not, whose UVs
+/// nothing reads.
+type UvSpans = [Option<UvSpan>; 2];
+
+fn uv_spans(mesh: &CpuMesh, material: &Material) -> UvSpans {
+    [UvSet::Uv0, UvSet::Uv1].map(|set| {
+        if !material
+            .sampled_textures()
+            .any(|texture| texture.uv_set == set)
+        {
+            return None;
+        }
+        UvSpan::of(mesh.vertices.iter().map(|vertex| match set {
+            UvSet::Uv0 => vertex.uv,
+            UvSet::Uv1 => vertex.uv1,
+        }))
+    })
+}
+
+/// `batch` and `mesh` merged, or none where a set's would not merge
+/// (`UvSpan::merges`).
+fn merge_spans(batch: UvSpans, mesh: UvSpans) -> Option<UvSpans> {
+    let mut merged = batch;
+    for (set, mesh) in merged.iter_mut().zip(mesh) {
+        *set = match (*set, mesh) {
+            (Some(a), Some(b)) if !a.merges(b) => return None,
+            (Some(a), Some(b)) => Some(a.merged(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    Some(merged)
+}
+
 /// `meshes` merged by `BatchKey` to reduce draw calls: rigid ones by
 /// material in material order, then deforming ones in first-use order.
-pub(super) fn batch(meshes: Vec<(BatchKey, CpuMesh)>, materials: usize) -> Vec<CpuMesh> {
-    let mut keys: Vec<BatchKey> = (0..materials)
-        .map(|material| BatchKey {
-            material,
-            skinned: false,
-            morphed: None,
-        })
-        .collect();
-    let mut index: HashMap<BatchKey, usize> =
-        keys.iter().enumerate().map(|(i, k)| (*k, i)).collect();
-    let mut batches: Vec<CpuMesh> = keys
-        .iter()
-        .map(|key| CpuMesh {
-            vertices: Vec::new(),
-            indices: Vec::new(),
-            material: key.material,
-            deformation: MeshDeformation::default(),
-        })
-        .collect();
+/// A primitive whose UVs would coarsen its own or the batch's packed UVs
+/// (`UvSpan::merges`) opens another batch of its key instead, after the
+/// key's others.
+pub(super) fn batch(meshes: Vec<(BatchKey, CpuMesh)>, materials: &[Material]) -> Vec<CpuMesh> {
+    let keys = (0..materials.len()).map(|material| BatchKey {
+        material,
+        skinned: false,
+        morphed: None,
+    });
+    let mut index: HashMap<BatchKey, usize> = keys.enumerate().map(|(i, key)| (key, i)).collect();
+    // Each key's batches, in the order they were opened.
+    let mut batches: Vec<Vec<(CpuMesh, UvSpans)>> =
+        (0..materials.len()).map(|_| Vec::new()).collect();
     for (key, mesh) in meshes {
         let at = *index.entry(key).or_insert_with(|| {
-            keys.push(key);
-            batches.push(CpuMesh {
-                vertices: Vec::new(),
-                indices: Vec::new(),
-                material: key.material,
-                deformation: MeshDeformation {
-                    influences: Vec::new(),
-                    morph_targets: mesh
-                        .deformation
-                        .morph_targets
-                        .iter()
-                        .map(|target| MorphTarget {
-                            weight: target.weight,
-                            deltas: Vec::new(),
-                        })
-                        .collect(),
-                },
-            });
+            batches.push(Vec::new());
             batches.len() - 1
         });
-        let batch = &mut batches[at];
+        let spans = uv_spans(&mesh, &materials[key.material]);
+        let open = &mut batches[at];
+        let joined = open.iter_mut().find_map(|(batch, batch_spans)| {
+            let merged = merge_spans(*batch_spans, spans)?;
+            *batch_spans = merged;
+            Some(batch)
+        });
+        let batch = match joined {
+            Some(batch) => batch,
+            None => {
+                open.push((
+                    CpuMesh {
+                        vertices: Vec::new(),
+                        indices: Vec::new(),
+                        material: key.material,
+                        deformation: MeshDeformation {
+                            influences: Vec::new(),
+                            morph_targets: mesh
+                                .deformation
+                                .morph_targets
+                                .iter()
+                                .map(|target| MorphTarget {
+                                    weight: target.weight,
+                                    deltas: Vec::new(),
+                                })
+                                .collect(),
+                        },
+                    },
+                    spans,
+                ));
+                &mut open.last_mut().expect("a batch was just opened").0
+            }
+        };
         let offset = batch.vertices.len() as u32;
         batch
             .indices
@@ -102,9 +200,15 @@ pub(super) fn batch(meshes: Vec<(BatchKey, CpuMesh)>, materials: usize) -> Vec<C
     }
     batches
         .into_iter()
+        .flatten()
+        .map(|(mesh, _)| mesh)
         .filter(|mesh| !mesh.indices.is_empty())
         .collect()
 }
+
+#[cfg(test)]
+#[path = "batch_tests.rs"]
+mod batch_tests;
 
 /// What the node walk accumulates: the ordinary nodes' meshes, baked, and
 /// the instanced nodes' meshes, each read once, with their placements.
@@ -340,8 +444,14 @@ fn read_primitives(
                     vertices.filter(|_| semantic != Semantic::Positions),
                     (buffers, buffer_bytes),
                 )?;
-                if matches!(semantic, Semantic::Normals | Semantic::Tangents) {
-                    check_direction(&accessor, &what)?;
+                if matches!(
+                    semantic,
+                    Semantic::Normals
+                        | Semantic::Tangents
+                        | Semantic::Colors(0)
+                        | Semantic::Weights(0)
+                ) {
+                    check_normalized(&accessor, &what)?;
                 }
             }
             if let Some(indices) = primitive.indices() {
@@ -376,7 +486,7 @@ fn read_primitives(
                         (buffers, buffer_bytes),
                     )?;
                     if direction {
-                        check_direction(&accessor, &what)?;
+                        check_normalized(&accessor, &what)?;
                     }
                 }
             }
