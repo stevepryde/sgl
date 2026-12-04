@@ -109,12 +109,15 @@ fn V_SmithGGXCorrelated(roughness:f32,NdotV:f32,NdotL:f32)->f32 {
 // (405-427) without its multiple scattering, which the caller applies
 // (pbr_multiscatter_gain).
 fn pbr_ggx_specular(n:vec3<f32>,v:vec3<f32>,l:vec3<f32>,r:f32,f0:vec3<f32>,f90:f32)->vec3<f32> {
+ return pbr_ggx_lobe(n,v,l,r*r,f0,f90);
+}
+// The same lobe at the distribution's `alpha`.
+fn pbr_ggx_lobe(n:vec3<f32>,v:vec3<f32>,l:vec3<f32>,alpha:f32,f0:vec3<f32>,f90:f32)->vec3<f32> {
  let nv=clamp(dot(n,v),0.,1.);
  let nl=clamp(dot(n,l),0.,1.);
  let h=normalize(v+l);
  let nh=clamp(dot(n,h),0.,1.);
  let vh=clamp(dot(v,h),0.,1.);
- let alpha=r*r;
  return pbr_fresnel_schlick(vh,f0,f90)*D_GGX(alpha,nh)*V_SmithGGXCorrelated(alpha,nv,nl);
 }
 // The split sum's single scattering from the DFG table's scale and bias
@@ -142,12 +145,14 @@ fn pbr_multiscatter_gain(f0:vec3<f32>,dfg:vec2<f32>)->vec3<f32> {
  let average=f0+(vec3(1.)-f0)*0.047619;
  return vec3(1.)/(vec3(1.)-missing*average);
 }
-// A sized light as a specular lobe of perceptual roughness `rough` sees it,
-// seen along `view`, toward unit `direction` from a sphere of radius `size`
-// at unit distance (a point or spot light's radius over its distance, a
-// directional light's disc radius): Karis's representative point (2013,
-// "Real Shading in Unreal Engine 4", 14-16, eq. 11), the point of the
-// sphere nearest the lobe's `reflected` ray, as Bevy's
+// A sized light as a specular lobe of distribution roughness `alphas`
+// (along its tangent and its bitangent, equal for an isotropic lobe; see
+// pbr_anisotropic_alphas) sees it, seen along `view`, toward unit
+// `direction` from a sphere of radius `size` at unit distance (a point or
+// spot light's radius over its distance, a directional light's disc
+// radius): Karis's representative point (2013, "Real Shading in Unreal
+// Engine 4", 14-16, eq. 11), the point of the sphere nearest the lobe's
+// mirror ray `reflected`, as Bevy's
 // compute_specular_layer_values_for_point_light finds it (361-401), and his
 // normalisation (alpha / alpha')² (eq. 14) of the distribution widened by
 // the light's cone (eq. 10). Changed: the cone is taken into half-vector
@@ -155,22 +160,34 @@ fn pbr_multiscatter_gain(f0:vec3<f32>,dfg:vec2<f32>)->vec3<f32> {
 // a cone of radius size / (2 sqrt(l.h)) where Karis's eq. 10 takes its
 // normal-incidence value size / 2; Bevy's specular_fix_remap and
 // solid-angle factor are not taken; and the directional light's disc is a
-// sphere at unit distance. D-32 (specs/decisions.md) records the
-// measurements behind each. A size of 0 is the light's own direction,
-// whole.
+// sphere at unit distance. An anisotropic lobe, which no single point of
+// the sphere stands for, takes the representative point of a sphere
+// shrunk by its aspect ratio k = alpha_b / alpha_t and the rest of the cone
+// as widening of both its roughnesses, a lobe of roughness
+// alpha + w (1 - k) normalised by the widened areas' ratio
+// (alpha_t1 alpha_b1) / (alpha_t' alpha_b'), which at k = 1 is Karis's
+// whole and as k falls to 0 the lobe widened about the light's centre.
+// D-32 and D-130 (specs/decisions.md) record the measurements behind each.
+// A size of 0 is the light's own direction, whole.
 struct PbrSizedLight {
  direction:vec3<f32>,
  intensity:f32,
+ // The roughness the lobe is evaluated at toward `direction`.
+ alphas:vec2<f32>,
 }
-fn pbr_sized_light(direction:vec3<f32>,size:f32,reflected:vec3<f32>,view:vec3<f32>,rough:f32)->PbrSizedLight {
+fn pbr_sized_light(direction:vec3<f32>,size:f32,reflected:vec3<f32>,view:vec3<f32>,alphas:vec2<f32>)->PbrSizedLight {
  if size<=0. {
-  return PbrSizedLight(direction,1.);
+  return PbrSizedLight(direction,1.,alphas);
  }
+ // The lobe's aspect ratio, 1 for an isotropic lobe, whose share of the
+ // sphere the representative point takes.
+ let k=select(1.,alphas.y/alphas.x,alphas.x>0.);
+ let radius=size*k;
  // Bevy's LtFdotR, kept positive (bevyengine/bevy#13318), and the vector
  // from the sphere's centre to the nearest point of the ray.
  let LtFdotR=max(.0001,dot(direction,reflected));
  let centerToRay=LtFdotR*reflected-direction;
- let closestPoint=direction+centerToRay*saturate(size*inverseSqrt(max(dot(centerToRay,centerToRay),1e-12)));
+ let closestPoint=direction+centerToRay*saturate(radius*inverseSqrt(max(dot(centerToRay,centerToRay),1e-12)));
  let l=normalize(closestPoint);
  // The light's cone in half-vector space at the representative point, l.h
  // of unit l and view, sqrt((1 + v.l) / 2), with no half vector to
@@ -178,10 +195,10 @@ fn pbr_sized_light(direction:vec3<f32>,size:f32,reflected:vec3<f32>,view:vec3<f3
  // grazing, where the Jacobian is unbounded: the floor keeps alpha' finite,
  // and saturate holds it at 1, the widest lobe, there.
  let lh=sqrt(max((1.+dot(view,l))*.5,1e-8));
- let a=rough*rough;
- let a_prime=saturate(a+size/(2.*sqrt(lh)));
- let normalizationFactor=a/a_prime;
- return PbrSizedLight(l,normalizationFactor*normalizationFactor);
+ let w=size/(2.*sqrt(lh));
+ let widened=saturate(alphas+vec2(w*(1.-k)));
+ let whole=saturate(alphas+vec2(w));
+ return PbrSizedLight(l,widened.x*widened.y/(whole.x*whole.y),widened);
 }
 // Beer-Lambert's transmittance over `transmissionDistance` metres of a
 // volume whose attenuation coefficient per metre is `attenuation`: 1 where
@@ -231,25 +248,35 @@ fn pbr_ibl_weights(base:vec3<f32>,metallic:f32,dielectric_f0:vec3<f32>,metal_f0:
   base*kept,kept);
 }
 
-// The base GGX lobe stretched along a KHR_materials_anisotropy axis
-// (acfcbe65e40c53d6d3aa55a7299982bf2c01c75d): its directional roughness
-// alpha_t = mix(alpha_b, 1, strength²), alpha_b = roughness², and its
-// distribution and height-correlated Smith visibility, as Bevy's
-// D_GGX_anisotropic and V_GGX_anisotropic (170-176, 194-208) evaluate them,
-// without KHR's illustrative clamp of the visibility to 1 so the lobe meets
-// the isotropic one as the strength falls to 0; at strength 0 it is that one.
-// The multiple scattering is the caller's (pbr_multiscatter_gain).
-fn pbr_anisotropic_specular(n:vec3<f32>,v:vec3<f32>,l:vec3<f32>,rough:f32,f0:vec3<f32>,f90:f32,axis_strength:vec4<f32>)->vec3<f32> {
+// KHR_materials_anisotropy's directional roughness
+// (acfcbe65e40c53d6d3aa55a7299982bf2c01c75d) at perceptual roughness
+// `rough` and strength `strength`: alpha_t = mix(alpha_b, 1, strength²)
+// along the axis and alpha_b = roughness² across it, both alpha_b at
+// strength 0.
+fn pbr_anisotropic_alphas(rough:f32,strength:f32)->vec2<f32> {
+ let ab=rough*rough;
+ return vec2(mix(ab,1.,max(strength,0.)*max(strength,0.)),ab);
+}
+// The base GGX lobe stretched along a KHR_materials_anisotropy axis at
+// directional roughness `alphas` (pbr_anisotropic_alphas, or a sized
+// light's widening of it, PbrSizedLight.alphas): its distribution and
+// height-correlated Smith visibility, as Bevy's D_GGX_anisotropic and
+// V_GGX_anisotropic (170-176, 194-208) evaluate them, without KHR's
+// illustrative clamp of the visibility to 1 so the lobe meets the
+// isotropic one as the strength falls to 0; at strength 0 it is that one,
+// at alpha_b. The multiple scattering is the caller's
+// (pbr_multiscatter_gain).
+fn pbr_anisotropic_specular(n:vec3<f32>,v:vec3<f32>,l:vec3<f32>,alphas:vec2<f32>,f0:vec3<f32>,f90:f32,axis_strength:vec4<f32>)->vec3<f32> {
  if axis_strength.w<=0. {
-  return pbr_ggx_specular(n,v,l,rough,f0,f90);
+  return pbr_ggx_lobe(n,v,l,alphas.y,f0,f90);
  }
  let t=axis_strength.xyz;
  let b=normalize(cross(n,t));
  let h=normalize(v+l);
  let nv=clamp(dot(n,v),0.,1.);
  let nl=clamp(dot(n,l),0.,1.);
- let at=mix(rough*rough,1.,axis_strength.w*axis_strength.w);
- let ab=rough*rough;
+ let at=alphas.x;
+ let ab=alphas.y;
  let f=vec3(ab*dot(t,h),at*dot(b,h),at*ab*clamp(dot(n,h),0.,1.));
  let w2=at*ab/dot(f,f);
  let distribution=at*ab*w2*w2/3.14159265359;

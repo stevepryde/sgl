@@ -213,3 +213,97 @@ fn the_film_reflects_as_an_exact_thin_film_sum() {
     }
     eprintln!("thin film: within {worst:.5} of the exact sum");
 }
+
+// Plausible defects: under KHR_materials_specular below 1, the film's share
+// of the base lobe kept at the specular strength's F90, so its reflectance
+// at grazing incidence stops at the strength where the film's own reaches
+// 1 (KHR_materials_iridescence mixes the film's Fresnel in by its strength
+// alone, unweighted by the specular strength); or the film refit toward 1
+// while the lobe keeps the strength's F90, so it misses the film's
+// Fresnel at the view (Filament ef1a133's pairing). The oracles: the exact
+// thin-film sum (thin_film) mixed with the bare dielectric's weighted
+// Schlick by the film's strength, at grazing incidence, where every
+// interface reflects whole and the film's sum is 1, and at the view's N.V,
+// where the bound is the extension form's (0.01, as above, which holds for
+// a base of F0 0.02 and above; under a film of IOR 1.8 a base of F0 0.008
+// departs by 0.012, the form's second-order truncation). The film lies
+// over the dielectric's F0 with the strength's weight in it
+// (material_dielectric_f0), as SGL3D takes it (Surface.film).
+#[test]
+fn the_film_reaches_one_at_grazing_whatever_the_specular_strength() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let scene = Scene::new(&device, &queue);
+    let mut cases: Vec<[[f32; 4]; 2]> = Vec::new();
+    for specular in [0.7, 0.5] {
+        for strength in [1., 0.5] {
+            for (film, thickness) in [(1.8, 400.), (1.3, 250.)] {
+                for cos in [1., 0.7] {
+                    cases.push([[strength, film, thickness, cos], [specular, 0., 0., 0.]]);
+                }
+            }
+        }
+    }
+    let observation = r#"
+struct Case { film:vec4<f32>,specular:vec4<f32> }
+@group(0) @binding(3) var<storage,read> cases:array<Case>;
+@group(0) @binding(4) var<storage,read_write> result:array<vec4<f32>>;
+@compute @workgroup_size(64) fn observe(@builtin(global_invocation_id) id:vec3<u32>) {
+ if id.x>=arrayLength(&cases) { return; }
+ let c=cases[id.x];
+ var s:Surface;
+ s.normal=vec3(0.,0.,1.);
+ s.geometry_normal=s.normal;
+ s.coat_normal=s.normal;
+ s.view=vec3(sqrt(1.-c.film.w*c.film.w),0.,c.film.w);
+ s.base=vec4(1.);
+ s.specular=c.specular.x;
+ s.dielectric_f0=vec3(.04)*s.specular;
+ s.film=surface_film(s,c.film.x,c.film.y,c.film.z);
+ let f0=surface_f0(s);
+ let f90=surface_f90(s);
+ result[id.x*2u]=vec4(pbr_fresnel_schlick(c.film.w,f0,f90),0.);
+ result[id.x*2u+1u]=vec4(pbr_fresnel_schlick(0.,f0,f90),f90);
+}
+"#;
+    let rows = test_support::observe_surface(
+        &device,
+        &queue,
+        &scene,
+        bytemuck::cast_slice(&cases),
+        observation,
+        cases.len().div_ceil(64) as u32,
+        cases.len() * 2,
+    );
+    let mut worst = 0f64;
+    for (i, [film, specular]) in cases.iter().enumerate() {
+        let [strength, ior, thickness, cos] = film.map(f64::from);
+        let specular = specular[0] as f64;
+        // The IOR of the weighted dielectric F0 the film lies over.
+        let f0 = 0.04 * specular;
+        let base = (1. + f0.sqrt()) / (1. - f0.sqrt());
+        // KHR's mix of the bare dielectric, KHR_materials_specular's
+        // weight times Schlick toward 1, and the film's Fresnel.
+        let khr =
+            |cos: f64, film: f64| (1. - strength) * specular * schlick(0.04, cos) + strength * film;
+        let at_view = thin_film(ior, base, thickness, cos);
+        let at_grazing = thin_film(ior, base, thickness, 0.);
+        for channel in 0..3 {
+            let seen = rows[2 * i][channel] as f64;
+            let expected = khr(cos, at_view[channel]);
+            worst = worst.max((seen - expected).abs());
+            assert!(
+                (seen - expected).abs() <= 0.01,
+                "case {i} {film:?} specular {specular}: reflects {seen} at the view, KHR {expected}"
+            );
+            let seen = rows[2 * i + 1][channel] as f64;
+            let expected = khr(0., at_grazing[channel]);
+            assert!(
+                (seen - expected).abs() <= 1e-5,
+                "case {i} {film:?} specular {specular}: reflects {seen} at grazing, KHR {expected}"
+            );
+        }
+    }
+    eprintln!("specular below 1: within {worst:.5} of KHR's film at the view");
+}

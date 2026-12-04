@@ -197,8 +197,10 @@ fn probe_environment(world:vec3<f32>,direction:vec3<f32>,rough:f32)->Environment
 // base, evaluated apart, as the Khronos glTF Sample Renderer (0686eb2
 // source/Renderer/shaders/pbr.frag 158–159) and three.js r185 (2431a09
 // PhysicalLightingModel.js 505–526) evaluate them, each refit to the F0
-// whose Schlick curve toward its own F90, the specular strength and 1,
-// passes through it there (iridescence_refit); and the share of diffuse
+// whose Schlick curve toward 1, the film's reflectance at grazing
+// incidence, passes through it there (iridescence_refit, Filament's
+// F_IridescenceToF0), the F90 the film's share of the base lobe takes
+// (surface_f90); and the share of diffuse
 // light the film over the dielectric leaves, KHR's rgb_mix: 1 less its
 // Fresnel's strongest channel (pbr.frag 385). Its strength is 0 where there
 // is none, the zero a Surface starts with.
@@ -222,12 +224,12 @@ fn surface_film(surface:Surface,strength:f32,ior:f32,thickness:f32)->SurfaceFilm
  let nv=specular_nv(surface.normal,surface.view);
  if surface.metallic<1. {
   let dielectric=iridescence_fresnel(1.,ior,surface.dielectric_f0,thickness,nv);
-  film.dielectric=iridescence_refit(dielectric,nv,surface.specular);
+  film.dielectric=iridescence_refit(dielectric,nv);
   film.diffuse=1.-max(dielectric.r,max(dielectric.g,dielectric.b));
  }
  if surface.metallic>0. {
   let metal=iridescence_fresnel(1.,ior,surface.base.rgb,thickness,nv);
-  film.metal=iridescence_refit(metal,nv,1.);
+  film.metal=iridescence_refit(metal,nv);
  }
  return film;
 }
@@ -260,10 +262,19 @@ fn surface_f0(surface:Surface)->vec3<f32> {
 // strength mixed toward 1 by metallic, as KHR_materials_specular defines it
 // (dielectric_f90 = specular), Filament ef1a133's specular-factor path
 // computes it (shaders/src/surface_shading_lit.fs, pixel.f90) and three.js
-// 0.185.1 does (MeshPhysicalNodeMaterial.setupSpecular, specularF90). The
-// G-buffer records it (geometry.wgsl).
+// 0.185.1 does (MeshPhysicalNodeMaterial.setupSpecular, specularF90).
+// Under a film the dielectric's is mixed toward the film's, 1, by the
+// film's strength, as its F0 is mixed toward the film's (surface_f0s): the
+// base lobe's Schlick, linear in F0 and F90, is then KHR_materials_
+// iridescence's mix of the bare dielectric's Fresnel, KHR_materials_
+// specular's weight on it included, and the film's, which reaches 1 at
+// grazing incidence whatever that weight (the Khronos glTF Sample
+// Renderer's pbr.frag mixes iridescenceFresnel_dielectric in by
+// iridescenceFactor alone, specularWeight scaling only the bare
+// dielectric's Fresnel), and passes through both at the view. The G-buffer
+// records it (geometry.wgsl).
 fn surface_f90(surface:Surface)->f32 {
- return mix(surface.specular,1.,surface.metallic);
+ return mix(mix(surface.specular,1.,surface.film.strength),1.,surface.metallic);
 }
 // What shade_lit derives once per surface for its direct lights, as
 // Filament's PixelParams: the diffuse colour, and the colour of the
@@ -484,12 +495,9 @@ fn surface_direct_brdf(surface:Surface,reflectance:SurfaceReflectance,light_dire
  let shadowed_cosine=cosine*occlusion_micro_shadow(cosine,surface.occlusion);
  var base=reflectance.diffuse/3.14159265359*surface_diffuse_coupling(surface,reflectance,light_direction)*shadowed_cosine;
  if specular>0. {
-  var reflected=reflect(-surface.view,surface.normal);
-  if surface.anisotropy.w>0. {
-   reflected=pbr_anisotropy_reflection(surface.normal,surface.view,surface.anisotropy,surface.roughness);
-  }
-  let sized=pbr_sized_light(light_direction,size,reflected,surface.view,surface.roughness);
-  let lobe=pbr_anisotropic_specular(surface.normal,surface.view,sized.direction,surface.roughness,reflectance.f0,reflectance.f90,surface.anisotropy);
+  let alphas=pbr_anisotropic_alphas(surface.roughness,surface.anisotropy.w);
+  let sized=pbr_sized_light(light_direction,size,reflect(-surface.view,surface.normal),surface.view,alphas);
+  let lobe=pbr_anisotropic_specular(surface.normal,surface.view,sized.direction,sized.alphas,reflectance.f0,reflectance.f90,surface.anisotropy);
   let lobe_cosine=clamp(dot(surface.normal,sized.direction),0.,1.);
   base+=lobe*reflectance.multiscatter*sized.intensity*lobe_cosine*occlusion_micro_shadow(lobe_cosine,surface.occlusion)*specular;
  }
@@ -503,7 +511,7 @@ fn surface_direct_brdf(surface:Surface,reflectance:SurfaceReflectance,light_dire
  var coat=vec3(0.);
  if specular>0. {
   let coat_normal=surface.coat_normal;
-  let sized=pbr_sized_light(light_direction,size,reflect(-surface.view,coat_normal),surface.view,surface.coat_roughness);
+  let sized=pbr_sized_light(light_direction,size,reflect(-surface.view,coat_normal),surface.view,vec2(surface.coat_roughness*surface.coat_roughness));
   let coat_specular=pbr_ggx_specular(coat_normal,surface.view,sized.direction,surface.coat_roughness,vec3(.04),1.);
   let coat_cosine=clamp(dot(coat_normal,sized.direction),0.,1.);
   coat=surface.coat*coat_specular*sized.intensity*coat_cosine*occlusion_micro_shadow(coat_cosine,surface.occlusion)*specular;

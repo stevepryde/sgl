@@ -3921,3 +3921,48 @@ Use the [current specs](README.md) for implementation and the
   2.07 to 2.26): the test each step costs more than the steps it skips.
   Rationale: the same mask for less, and a setting-free change is only
   taken where every case measured gains (RD-2).
+- **D-130** Decision, 2026-12-05 (#942): three corrections to D-32's base
+  lobe. Under `KHR_materials_iridescence` the film's share of the base
+  lobe reflects toward 1 at grazing incidence: the film's Fresnel at the
+  view is refit to the F0 whose Schlick curve toward 1 passes through it
+  (Filament ef1a133's `F_IridescenceToF0`) and `surface_f90` mixes the
+  dielectric's F90, its specular strength, toward 1 by the film's
+  strength, so the lobe's Schlick, linear in F0 and F90, is KHR's mix of
+  the bare dielectric's Fresnel, `KHR_materials_specular`'s weight on it
+  included, and the film's unweighted one (the Khronos glTF Sample
+  Renderer's `pbr.frag` mixes `iridescenceFresnel_dielectric` in by
+  `iridescenceFactor` alone). The film still lies over the weighted
+  dielectric F0, as Filament takes it. A map normal turned onto the
+  anisotropy axis's bitangent takes the frame's tangent column as the
+  axis's limit. A sized light's highlight on an anisotropic lobe takes
+  Karis's representative point on a sphere shrunk by the lobe's aspect
+  ratio k = α_b / α_t, nearest the plain mirror ray, and the rest of the
+  light's half-vector cone w as widening of both roughnesses, α + w (1 − k),
+  normalised by the widened areas' ratio (α_t1 α_b1) / (α_t′ α_b′),
+  α′ = α + w; at k = 1 it is D-32's representative point and (α/α′)²
+  exactly.
+  Why. The film's own Fresnel reaches 1 at grazing incidence whatever the
+  specular strength, and KHR does not weight it; refit toward the
+  strength, its share stopped there (0.5 for a specular strength of 0.5).
+  Both fallbacks of the axis, its projection and the bitangent column's,
+  vanish when the map normal lies along that column and the axis along it,
+  so it was normalised from zero and NaN reached the lobe. Against the
+  energy a point light of the same irradiance reflects (f64, over every
+  view; roughness 0.1–0.5, strengths 0.1–1, sphere radii 0.05 and 0.2 of
+  the distance, light elevations 0.6–1.3 rad, axes 0–π/2), the isotropic
+  normalisation at the point nearest the KHR bent normal's ray kept
+  0.003–0.83 of it (Bevy 9d12036 also takes the isotropic factor, and
+  Filament's sun disc no normalisation), so the issue's over-brightening
+  was a darkening; the α_t α_b factor alone, at the point nearest the
+  mirror ray, kept 0.19–0.97, and the point nearest the ray in the lobe's
+  own metric 0.30–1.43, since no single point of the sphere stands for a
+  lobe much wider along one axis; widening the
+  lobe about the light's centre kept 0.68–1.0 but drops the sphere's image
+  a mirror-like isotropic surface shows. The hybrid keeps 0.67–1.0
+  (0.78–1.0 up to 1.0 rad), meets D-32's 0.80–0.99 at strength 0, and
+  costs one lobe evaluation; with the bent normal's ray in place of the
+  mirror's it kept as little as 0.28 at strength 0.1, so direct light
+  reflects about the plain mirror ray, as Filament's `shading_reflected`
+  and Bevy's `R` do; the bent normal stays the environment's.
+  Rationale: the base lobe takes the meaning KHR gives a film and a
+  sized light's energy on every lobe shape, without NaN at any frame.

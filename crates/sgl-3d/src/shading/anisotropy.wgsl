@@ -38,10 +38,17 @@ fn pbr_resolve_anisotropy(n:vec3<f32>,frame:mat3x3<f32>,material_strength:f32,ro
  let axis=frame[0]*rotated.x+frame[1]*rotated.y;
  let projected=axis-n*dot(n,axis);
  // A map normal parallel to the authored axis has no unique projection.
- // Its perpendicular authored column supplies a deterministic tangent limit.
+ // Its perpendicular authored column supplies a deterministic tangent limit,
+ // and where the map normal is parallel to that column too (the axis along
+ // the bitangent and a normal turned onto it), the tangent column, which
+ // the frame keeps perpendicular to it, so the axis is never normalised
+ // from zero.
  var t=projected;
  if dot(t,t)<1e-12 {
   t=frame[1]-n*dot(n,frame[1]);
+ }
+ if dot(t,t)<1e-12 {
+  t=frame[0]-n*dot(n,frame[0]);
  }
  return vec4(normalize(t),clamp(strength,0.,1.));
 }

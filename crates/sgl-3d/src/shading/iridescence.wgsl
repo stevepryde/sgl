@@ -10,12 +10,9 @@
 // (F_SchlickIridescence, iorToF0, f0ToIor, evaluateIridescenceSensitivity,
 // F_Iridescence, F_IridescenceToF0), Apache-2.0, see LICENSE-filament.txt.
 // Modified: prefixed snake-case names; f32 throughout, as Filament's highp;
-// iridescence_refit inverts the Schlick curve toward the material's F90
-// (KHR_materials_specular's, which metallic mixes toward 1) where
-// F_IridescenceToF0 takes 1, so the base lobe's Schlick, at its own F90,
-// passes through the film's Fresnel at the view; the film's strength mixes
-// and the Khronos glTF Sample Renderer's zero-thickness rule are the
-// caller's (surface_film, surface_f0s).
+// the film's strength mixes, the F90 its share takes toward 1
+// (surface_f90) and the Khronos glTF Sample Renderer's zero-thickness rule
+// are the caller's (surface_film, surface_f0s).
 fn iridescence_pow5(x:f32)->f32 {
  let x2=x*x;
  return x2*x2*x;
@@ -102,11 +99,11 @@ fn iridescence_fresnel(outside_ior:f32,film_ior:f32,base_f0:vec3<f32>,thickness:
  }
  return max(reflected,vec3(0.));
 }
-// The F0 whose Schlick curve toward `f90` passes through `fresnel` at
-// cosine `cos_theta`: F = f0 + (f90 - f0) w inverted, w the Schlick weight
-// at that angle, clamped short of one where no F0 reproduces anything but
-// f90.
-fn iridescence_refit(fresnel:vec3<f32>,cos_theta:f32,f90:f32)->vec3<f32> {
+// The F0 whose Schlick curve toward 1, the film's own reflectance at
+// grazing incidence, passes through `fresnel` at cosine `cos_theta`:
+// F = f0 + (1 - f0) w inverted, w the Schlick weight at that angle,
+// clamped short of one where no F0 reproduces anything but 1.
+fn iridescence_refit(fresnel:vec3<f32>,cos_theta:f32)->vec3<f32> {
  let weight=min(iridescence_pow5(clamp(1.-cos_theta,0.,1.)),.9999);
- return clamp((fresnel-vec3(f90*weight))/(1.-weight),vec3(0.),vec3(1.));
+ return clamp((fresnel-vec3(weight))/(1.-weight),vec3(0.),vec3(1.));
 }

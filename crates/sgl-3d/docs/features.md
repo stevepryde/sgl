@@ -395,8 +395,9 @@ them through unrefracted. A probe captured on an
   sets only what differs (`..Default::default()`). A point or spot light's
   `radius` and the directional light's `angular_diameter` size their
   highlights (Karis's representative point, within about 20% of the light's
-  energy at any angle): a large bulb or the sun on water shows a broad
-  highlight. They also soften the camera's shadows from the maps
+  energy at any angle, and about a third on an anisotropic material, whose
+  lobe the light also widens): a large bulb or the sun on water shows a
+  broad highlight. They also soften the camera's shadows from the maps
   (`Settings::soft_shadows`): sharp where a caster meets its receiver, wider
   with the distance between them.
   `LightShape::Rect` is a one-sided panel or strip whose face is integrated
