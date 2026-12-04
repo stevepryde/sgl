@@ -54,7 +54,11 @@ pub struct EndpointConfig {
     /// fit.
     pub max_packets_per_peer_flush: usize,
     pub challenge_responses_per_poll: usize,
+    /// Connect requests from one source prefix (IPv4 /24, IPv6 /64)
+    /// answered at once.
     pub challenge_prefix_burst: u16,
+    /// How long a prefix below its burst waits for each further answer,
+    /// from when the last became due.
     pub challenge_prefix_refill_ms: u64,
     /// Maximum duration of graceful close, from the first disconnect.
     /// Acknowledgements and keepalives continue during close, so the grace
@@ -72,8 +76,11 @@ pub struct EndpointConfig {
     /// Reliable bytes held for every peer until acknowledged; at least
     /// `reliable.max_message_bytes`.
     pub global_reliable_outbound_bytes: usize,
-    /// Completed reliable messages from every peer in one poll. Past it, a
-    /// lane holds its next message until a later poll, as a full lane does.
+    /// Completed reliable messages returned from every peer in one poll.
+    /// Past it, a lane holds its next message until a later poll, as a full
+    /// lane does. A message consumed but not returned, from a closing peer
+    /// or one closed for its fragments, is not counted, here or in
+    /// `global_reliable_inbound_bytes`.
     pub global_reliable_inbound_messages: usize,
     /// Inbound reliable bytes across peers: each lane's buffered window
     /// (`WINDOW` fragments, including one held for room) and partial
@@ -631,7 +638,9 @@ impl<T: DatagramTransport> Endpoint<T> {
     /// Delivers the held messages each lane now has room for, in order. The
     /// held lanes take turns going first, so when the global message
     /// ceiling binds every one of them progresses. A peer whose released
-    /// fragments break the framing rules is closed and delivers none.
+    /// fragments break the framing rules is closed and delivers none. Only
+    /// what is delivered counts toward the poll: a closing peer's messages
+    /// and a closed peer's take no room from the lanes after them.
     fn release_held(&mut self, events: &mut Vec<EndpointEvent>) {
         let held: Vec<_> = self
             .peers
@@ -656,7 +665,9 @@ impl<T: DatagramTransport> Endpoint<T> {
             global_messages: self.config.global_reliable_inbound_messages,
             global_bytes: self.config.global_reliable_inbound_bytes,
         };
-        let mut released = Vec::new();
+        // The messages to deliver, and the poll's count with them.
+        let mut released: Vec<(u64, Lane, Vec<u8>)> = Vec::new();
+        let mut delivered = self.poll_delivered;
         let mut violators = BTreeSet::new();
         for &(id, index) in order {
             if violators.contains(&id) {
@@ -666,30 +677,35 @@ impl<T: DatagramTransport> Endpoint<T> {
             let lane = lane_at(index);
             let state = &mut peer.reliable[index];
             let before = state.retained_bytes();
+            let before_lane = delivered;
             let mut messages = Vec::new();
             let consumed = state.consume(
-                &mut |len| {
-                    limits.admit(
-                        lane,
-                        &mut peer.delivered[index],
-                        &mut self.poll_delivered,
-                        len,
-                    )
-                },
+                &mut |len| limits.admit(lane, &mut peer.delivered[index], &mut delivered, len),
                 &mut messages,
             );
             self.inbound_retained = self.inbound_retained - before + state.retained_bytes();
             if consumed.is_err() {
+                // Nothing the peer released is delivered, on this lane or
+                // on those before it.
                 violators.insert(id);
-            }
-            if !peer.is_closing() {
+                delivered = before_lane;
+                released.retain(|(peer, _, payload)| {
+                    if *peer == id {
+                        delivered = (delivered.0 - 1, delivered.1 - payload.len());
+                    }
+                    *peer != id
+                });
+            } else if peer.is_closing() {
+                // Consumed so the window moves on, and discarded.
+                delivered = before_lane;
+            } else {
                 released.extend(messages.into_iter().map(|payload| (id, lane, payload)));
             }
         }
+        self.poll_delivered = delivered;
         events.extend(
             released
                 .into_iter()
-                .filter(|(id, _, _)| !violators.contains(id))
                 .map(|(peer, lane, payload)| EndpointEvent::Message {
                     peer,
                     delivery: Delivery::Reliable(lane),
@@ -1284,12 +1300,13 @@ impl<T: DatagramTransport> Endpoint<T> {
             }
         };
         peer.delivered = staged.peer_delivered;
-        self.poll_delivered = staged.delivered;
         // Closing keeps the receive window and acknowledgements moving,
-        // but nothing newly received is returned to the caller.
+        // but nothing newly received is returned to the caller, so none of
+        // it counts toward the poll.
         if peer.is_closing() {
             return;
         }
+        self.poll_delivered = staged.delivered;
         events.extend(staged.messages.into_iter().map(|(delivery, payload)| {
             EndpointEvent::Message {
                 peer: id,

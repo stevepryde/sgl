@@ -133,7 +133,10 @@ The UDP endpoint and simulated datagrams are available on either target.
     whichever is first. Acknowledgements and keepalives continue while
     closing: incoming reliable fragments are buffered and acknowledged under
     the usual inbound limits, with held fragments consumed on later polls,
-    but no newly received message of any class is returned while closing.
+    but no newly received message of any class is returned while closing,
+    and one consumed but not returned (a closing peer's, or one released
+    from a peer then closed for the fragments behind it) counts toward
+    neither per-poll ceiling across peers.
     Traffic stays within the usual per-flush datagram budget, so a grace longer
     than `timeout_ms` does not itself time out a remote holding data. The
     grace deadline is unchanged by that traffic. Each unacknowledged
@@ -219,7 +222,10 @@ The UDP endpoint and simulated datagrams are available on either target.
     it carries, or mask bits on a control kind is rejected; from a connected
     peer that is `ProtocolViolation`. Handshakes use a keyed cookie
     challenge with a per-prefix challenge budget (IPv4 /24, including
-    IPv4-mapped IPv6 sources; IPv6 /64) and a confirm replay cache
+    IPv4-mapped IPv6 sources; IPv6 /64): `challenge_prefix_burst` answers
+    at once and, below that, one more each `challenge_prefix_refill_ms`,
+    counted from when the last became due and not from the request that
+    takes it; and a confirm replay cache
     that keeps every verified confirm and valid disconnected cookie until its
     cookie expires, even when a disconnect overtakes its confirm before
     admission. A client

@@ -239,10 +239,18 @@ impl ChallengeLimiter {
         }
         let elapsed = now_ms.saturating_sub(bucket.last_refill_ms);
         let refills = elapsed / refill_ms;
-        if refills > 0 {
-            let added = u16::try_from(refills.min(u64::from(burst))).unwrap_or(burst);
-            bucket.tokens = bucket.tokens.saturating_add(added).min(burst);
-            bucket.last_refill_ms = now_ms;
+        match u16::try_from(u64::from(bucket.tokens).saturating_add(refills)) {
+            // Below the burst, the part of an interval already waited
+            // still counts toward the next token.
+            Ok(tokens) if tokens < burst => {
+                bucket.tokens = tokens;
+                bucket.last_refill_ms += refills * refill_ms;
+            }
+            // A full bucket earns nothing, so its next interval starts now.
+            _ => {
+                bucket.tokens = burst;
+                bucket.last_refill_ms = now_ms;
+            }
         }
         bucket.last_seen_ms = now_ms;
         if bucket.tokens == 0 {
@@ -289,6 +297,123 @@ mod tests {
 
     fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
         SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), port).into()
+    }
+
+    /// Defect (#993): a refill restarting the interval at the request that
+    /// observed it, so the part of an interval already waited was lost and
+    /// a prefix asking more often than the interval was refilled more
+    /// slowly than configured. Oracle: the token bucket itself — a drained
+    /// bucket's `k`th token is due `k` intervals after the drain, whenever
+    /// it is asked for. With a 1,000 ms interval and requests every 700 ms,
+    /// a request is admitted exactly when a due token is unspent: tokens
+    /// due at 1,000 to 7,000 ms admit the requests at 1,400, 2,100, 3,500,
+    /// 4,200, 5,600, 6,300 and 7,000 ms, seven in seven intervals.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn a_drained_bucket_earns_one_token_per_interval_however_often_it_is_asked() {
+        let source = v4(198, 51, 100, 7, 4_000);
+        let mut limiter = ChallengeLimiter::default();
+        assert!(limiter.allow(source, 0, 2, 1_000));
+        assert!(limiter.allow(source, 0, 2, 1_000));
+        let admitted: Vec<u64> = (1..=10)
+            .map(|request| request * 700)
+            .filter(|&now_ms| limiter.allow(source, now_ms, 2, 1_000))
+            .collect();
+        assert_eq!(admitted, [1_400, 2_100, 3_500, 4_200, 5_600, 6_300, 7_000]);
+    }
+
+    /// Defect (#993): the same loss at the interval's edges. Oracle: tokens
+    /// due 1,000, 2,000 and 3,000 ms after a bucket of two is drained at
+    /// 0 — the first is spent one millisecond before the second is due,
+    /// which is then there on time, and the third not a millisecond before
+    /// 3,000.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn a_token_spent_late_does_not_delay_the_next() {
+        let source = v4(198, 51, 100, 7, 4_000);
+        let mut limiter = ChallengeLimiter::default();
+        assert!(limiter.allow(source, 0, 2, 1_000));
+        assert!(limiter.allow(source, 0, 2, 1_000));
+        assert!(limiter.allow(source, 1_999, 2, 1_000));
+        assert!(!limiter.allow(source, 1_999, 2, 1_000));
+        assert!(limiter.allow(source, 2_000, 2, 1_000));
+        assert!(!limiter.allow(source, 2_999, 2, 1_000));
+        assert!(limiter.allow(source, 3_000, 2, 1_000));
+    }
+
+    /// Defect: a full bucket keeping the part of an interval it waited, so
+    /// a prefix is answered `burst + 1` times at once. Oracle: `burst` is
+    /// the most a prefix is answered in less than one interval — a bucket
+    /// of two left alone for three and a half intervals answers two
+    /// requests, and the third only a whole interval later.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn a_full_bucket_keeps_no_part_of_an_interval() {
+        let source = v4(198, 51, 100, 7, 4_000);
+        let mut limiter = ChallengeLimiter::default();
+        assert!(limiter.allow(source, 0, 2, 1_000));
+        assert!(limiter.allow(source, 0, 2, 1_000));
+        assert!(limiter.allow(source, 3_500, 2, 1_000));
+        assert!(limiter.allow(source, 3_500, 2, 1_000));
+        assert!(!limiter.allow(source, 3_500, 2, 1_000));
+        assert!(!limiter.allow(source, 4_499, 2, 1_000));
+        assert!(limiter.allow(source, 4_500, 2, 1_000));
+    }
+
+    /// Defect: any drift between the limiter and the bucket it implements,
+    /// at any phase of the interval, burst or gap. Oracle: a brute-force
+    /// model that keeps the bucket as milliseconds of credit (one request
+    /// costs an interval, the bucket holds `burst` intervals), and the
+    /// bucket's closed-form bound — any span of `t` ms admits at most
+    /// `burst + t / interval` requests. Seeded schedules mix gaps of zero,
+    /// under an interval, around its multiples and far past a full bucket.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn the_limiter_matches_a_millisecond_credit_bucket() {
+        let source = v4(198, 51, 100, 7, 4_000);
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut draw = |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for (burst, interval) in [(1_u16, 1_u64), (1, 1_000), (4, 1_000), (3, 7), (64, 250)] {
+            let mut limiter = ChallengeLimiter::default();
+            let capacity = u64::from(burst) * interval;
+            let (mut credit, mut now_ms) = (capacity, draw(5_000));
+            let mut admitted = Vec::new();
+            for request in 0..4_000 {
+                let gap = match draw(8) {
+                    0 | 1 => 0,
+                    2 | 3 => draw(interval),
+                    4 => interval * draw(4),
+                    5 => interval * draw(4) + interval - 1,
+                    6 => draw(3 * interval),
+                    _ => draw(2 * capacity + interval),
+                };
+                now_ms += gap;
+                credit = (credit + gap).min(capacity);
+                let expected = credit >= interval;
+                if expected {
+                    credit -= interval;
+                    admitted.push(now_ms);
+                }
+                assert_eq!(
+                    limiter.allow(source, now_ms, burst, interval),
+                    expected,
+                    "burst {burst}, interval {interval}, request {request} at {now_ms}"
+                );
+            }
+            // Requests admitted `burst` apart are at least an interval
+            // apart, and so on for every multiple.
+            for (first, &start) in admitted.iter().enumerate() {
+                for (count, &end) in (2_u64..).zip(&admitted[first + 1..]) {
+                    assert!(
+                        count <= u64::from(burst) + (end - start) / interval,
+                        "{count} admitted in {} ms; burst {burst}, interval {interval}",
+                        end - start
+                    );
+                }
+            }
+            assert!(admitted.len() > 500, "the schedule barely ran");
+        }
     }
 
     #[wasm_bindgen_test(unsupported = test)]
