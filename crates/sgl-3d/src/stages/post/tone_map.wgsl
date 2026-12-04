@@ -312,7 +312,8 @@ fn present_rounded(color:vec3<f32>,frag_coord:vec2<f32>)->vec4<f32> {
  return vec4(dither(vec3(rg,ba.x),frag_coord),ba.y);
 }
 // The completed scene, or it with bloom, at `uv`, within the bound the
-// passes after composition read it within (finite_filtered, inputs.wgsl).
+// passes after composition read it within (finite_filtered,
+// shading/scene_color_filter.wgsl).
 fn hdr_scene(uv:vec2<f32>)->vec3<f32> {
  return finite_filtered(scene,textureSample(scene,linear_sampler,uv),uv,vec2(0)).rgb;
 }

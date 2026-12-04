@@ -241,6 +241,14 @@ pub(crate) static FINITE: Module = Module {
     source: sgl_post_fx::embed_wgsl!("finite.wgsl"),
     deps: &[],
 };
+/// A linear sampler's filtered read of the scene colour within
+/// `SCENE_COLOR`'s bound (`scene_color_filter.wgsl`), which post and depth
+/// of field read through.
+pub(crate) static SCENE_COLOR_FILTER: Module = Module {
+    name: "scene_color_filter",
+    source: sgl_post_fx::embed_wgsl!("scene_color_filter.wgsl"),
+    deps: &[&SCENE_COLOR, &FINITE],
+};
 pub(crate) static PBR: Module = Module {
     name: "pbr",
     source: sgl_post_fx::embed_wgsl!("pbr.wgsl"),

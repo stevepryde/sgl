@@ -418,3 +418,284 @@ fn a_receiver_is_focused_at_its_own_depth() {
         composite[beside]
     );
 }
+
+/// Metres along the view to the fixtures' plane of focus.
+const FOCUS: f32 = 10.;
+/// The fixtures' near plane.
+const NEAR: f32 = 0.1;
+
+/// The lens, focused at `FOCUS`, under which a point `z` metres ahead blurs
+/// by a radius of `coc` half-size pixels in a frame `height` pixels high:
+/// the thin lens's diameter on the sensor, f² |z − focus| / (N z (focus −
+/// f)), over the sensor's height times the frame's, a quarter of which is
+/// that radius, solved for the f-number N.
+fn lens_blurring(z: f32, coc: f32, height: u32) -> DepthOfFieldFrame {
+    let (focal_length, sensor_height) = (0.05f32, 0.012f32);
+    DepthOfFieldFrame {
+        focus_distance: FOCUS,
+        f_number: focal_length * focal_length * (z - FOCUS).abs() * height as f32
+            / (4. * z * (FOCUS - focal_length) * sensor_height * coc),
+        sensor_height,
+        focal_length,
+        rings: 4,
+    }
+}
+
+/// A frame of `size` whose texels alternate between 1 and 0 along both
+/// axes, one pixel each.
+fn checkerboard(size: [u32; 2]) -> Vec<[f32; 4]> {
+    (0..size[1])
+        .flat_map(|y| (0..size[0]).map(move |x| [x, y]))
+        .map(|[x, y]| {
+            let value = ((x + y) % 2) as f32;
+            [value, value, value, 1.]
+        })
+        .collect()
+}
+
+/// Runs `filter`'s passes over `frame` and `depth` through `lens`.
+fn focus(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    filter: &mut super::Filter,
+    [frame, depth]: [&wgpu::TextureView; 2],
+    lens: &DepthOfFieldFrame,
+) {
+    let size = frame.texture().size();
+    let size = [size.width, size.height];
+    let uniform = super::DepthOfFieldUniform::new(lens, NEAR, size, size);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    filter.dispatch((device, queue), &mut encoder, [frame, depth], uniform, None);
+    queue.submit([encoder.finish()]);
+}
+
+// Plausible defect: the prepass's ring taps filtering the frame with the
+// hardware sampler before any bound acts, so a tap whose footprint holds a
+// texel of +infinity (which the frame holds unclamped when neither TAA nor
+// FSR ran, #464) reads infinity, bounded afterwards to the whole of 65504
+// whatever the texel's weight, or NaN where the filter multiplies it by 0
+// or subtracts it from itself, which a `max` may or may not turn to 0: the
+// blur around one over-range pixel is then four times too bright, or black.
+// Oracle: the scene colour contract (an infinite texel reads as 65504) and
+// Wicked's prefilter, by hand: in a tile that gathers, a half-size pixel on
+// the plane of focus has a ring of radius 0, so each of its 8 taps is the
+// bilinear filter at the corner its 2x2 frame pixels share, their mean with
+// weights of exactly 1/4, and its prefilter is (centre + 8 means) / 9, the
+// centre the lower right of the four. The frame's left 16 columns lie 5 m
+// ahead and blur by 4 half-size pixels, so every tile gathers; infinite
+// texels stand in each of a block's four places on the plane of focus.
+// Within binary16's precision; and RD-4's finite output over the focused
+// frame.
+#[test]
+fn an_infinite_texel_is_prefiltered_as_the_bound_it_reads_as() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let size = [64u32, 64];
+    let inf = f32::INFINITY;
+    // One in each place of a 2x2 block, one block holding two, and one of a
+    // single infinite channel.
+    let infinite = [
+        ([32, 8], [inf, inf, inf]),
+        ([41, 8], [inf, inf, inf]),
+        ([48, 17], [inf, inf, inf]),
+        ([57, 17], [inf, inf, inf]),
+        ([32, 40], [inf, inf, inf]),
+        ([33, 41], [inf, inf, inf]),
+        ([48, 40], [0.5, inf, 0.125]),
+    ];
+    let texel = |at: [u32; 2], infinity: f32| -> [f32; 3] {
+        infinite
+            .iter()
+            .find(|(place, _)| *place == at)
+            .map_or([0.25, 0.5, 0.125], |(_, color)| {
+                color.map(|value| if value == inf { infinity } else { value })
+            })
+    };
+    let frame_texels: Vec<_> = (0..size[1])
+        .flat_map(|y| (0..size[0]).map(move |x| [x, y]))
+        .map(|at| {
+            let [r, g, b] = texel(at, inf);
+            [r, g, b, 1.]
+        })
+        .collect();
+    let frame = test_support::hdr_texture(&device, &queue, size, &frame_texels);
+    let depth = split_depth(&device, &queue, size, 16, [NEAR / 5., NEAR / FOCUS]);
+    let mut filter = super::Filter::new(&crate::view::compile::Creator::now(&device)).now();
+    focus(
+        &device,
+        &queue,
+        &mut filter,
+        [&frame, &depth],
+        &lens_blurring(5., 4., size[1]),
+    );
+    let targets = filter.targets.as_ref().unwrap();
+    let prefilter = texels(&test_support::read(
+        &device,
+        &queue,
+        targets.prefilter.texture(),
+        8,
+    ));
+    let mut failures = Vec::new();
+    // The half-size pixels of frame columns 24 and up, clear of the near
+    // part's depth.
+    for y in 0..size[1] / 2 {
+        for x in 12..size[0] / 2 {
+            let block = [[0, 0], [1, 0], [0, 1], [1, 1]]
+                .map(|[dx, dy]| texel([2 * x + dx, 2 * y + dy], 65504.));
+            let actual = prefilter[(y * (size[0] / 2) + x) as usize];
+            for channel in 0..3 {
+                let mean = block.iter().map(|texel| texel[channel]).sum::<f32>() / 4.;
+                let expected = (block[3][channel] + 8. * mean) / 9.;
+                let off = (actual[channel] - expected).abs();
+                // NaN is off too.
+                if off.is_nan() || off > expected / 512. {
+                    failures.push(format!(
+                        "half-size pixel {x},{y} channel {channel}: {}, by hand {expected}",
+                        actual[channel]
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} prefiltered values off, first {:?}",
+        failures.len(),
+        failures.first()
+    );
+    let focused = texels(&test_support::read(
+        &device,
+        &queue,
+        targets.output.texture(),
+        8,
+    ));
+    let non_finite = focused
+        .iter()
+        .filter(|texel| !texel.iter().all(|value| value.is_finite()))
+        .count();
+    assert_eq!(non_finite, 0, "non-finite focused pixels");
+}
+
+// Plausible defects: a pixel on the plane of focus overwritten with the
+// half-size image where nothing blurs it. Wicked's early exit stores a
+// foreground coverage of 1 for a tile nothing blurs by a pixel, and its
+// composite takes a pixel more than a metre behind its tile neighbourhood's
+// nearest depth to the half-size image by that coverage times the
+// neighbourhood's largest circle of confusion: 0.9 of an in-focus pixel
+// where a part 5 m nearer blurs by 0.9, and all of the last column of a
+// gathering tile, into which the median and the bilinear filter carry the
+// coverage of 1 from the early-exit tile beside it. Oracle: the thin lens.
+// A point on the plane of focus images as a point, and a nearer part
+// spreads over it by its own radius and no farther, so an in-focus pixel
+// past that radius, and past the 4 frame pixels the half-size passes
+// resample across, is its texel of the frame, exactly: a checkerboard of
+// one-pixel squares, which any share of a half-size image changes.
+#[test]
+fn an_in_focus_pixel_no_blur_reaches_is_its_frame_texel() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut filter = super::Filter::new(&crate::view::compile::Creator::now(&device)).now();
+    let mut failures = Vec::new();
+    // The frame's width, the column the near part ends at, and its radius
+    // in half-size pixels: a slight blur within the in-focus part's own
+    // tile; and a blur two tiles from a tile nothing reaches, whose
+    // neighbour gathers.
+    for (width, split, coc) in [(96u32, 40u32, 0.9f32), (160, 16, 4.)] {
+        let size = [width, 64];
+        let frame_texels = checkerboard(size);
+        let frame = test_support::hdr_texture(&device, &queue, size, &frame_texels);
+        let depth = split_depth(&device, &queue, size, split, [NEAR / 5., NEAR / FOCUS]);
+        focus(
+            &device,
+            &queue,
+            &mut filter,
+            [&frame, &depth],
+            &lens_blurring(5., coc, size[1]),
+        );
+        let output = &filter.targets.as_ref().unwrap().output;
+        let focused = texels(&test_support::read(&device, &queue, output.texture(), 8));
+        let reach = split + (2. * coc).ceil() as u32 + 4;
+        let changed: Vec<_> = (reach..size[0])
+            .filter(|x| {
+                (0..size[1]).any(|y| {
+                    let index = (y * size[0] + x) as usize;
+                    focused[index] != frame_texels[index]
+                })
+            })
+            .collect();
+        if !changed.is_empty() {
+            failures.push(format!(
+                "a near part blurring by {coc} to column {split}: in-focus pixels changed in \
+                 {} columns, {:?} to {:?}",
+                changed.len(),
+                changed.first(),
+                changed.last()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// Plausible defects: a tile form that shows. Wicked copies a tile nothing
+// blurs by a half-size pixel and blends each pixel into the half-size image
+// by its circle of confusion from 0, so a plane blurring by 0.95 shows 95%
+// of a copy that keeps one frame pixel in four (a one-pixel checkerboard
+// turns to one of its two colours), and a plane blurring by 1.05, whose
+// tiles gather, shows the average: a step of half the range between tiles
+// either side of the threshold. Oracles, over a plane of one-pixel squares
+// blurring by 0.325 to 1.275 half-size pixels in steps of 0.05: under one
+// frame pixel of radius (0.5; Filament's MAX_IN_FOCUS_COC) the frame is
+// unchanged, texel for texel; no blur creates or loses light, so the mean
+// stays the checkerboard's 0.5, within the 1/18 that Wicked's prefilter,
+// whose centre tap is one frame pixel at 1/9 of the weight, can move it;
+// and the blend runs from the frame to the blur over that half pixel
+// (Filament's cocToAlpha), a tenth of the range in a step, so no pixel
+// moves by more than twice that between steps.
+#[test]
+fn a_slight_blur_blends_in_without_a_step_or_a_change_of_mean() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let size = [64u32, 64];
+    let frame_texels = checkerboard(size);
+    let frame = test_support::hdr_texture(&device, &queue, size, &frame_texels);
+    let depth = split_depth(&device, &queue, size, 0, [NEAR / 5., NEAR / 5.]);
+    let mut filter = super::Filter::new(&crate::view::compile::Creator::now(&device)).now();
+    let mut previous: Option<(f32, Vec<[f32; 4]>)> = None;
+    let mut failures = Vec::new();
+    for step in 0..20 {
+        let coc = 0.325 + 0.05 * step as f32;
+        focus(
+            &device,
+            &queue,
+            &mut filter,
+            [&frame, &depth],
+            &lens_blurring(5., coc, size[1]),
+        );
+        let output = &filter.targets.as_ref().unwrap().output;
+        let focused = texels(&test_support::read(&device, &queue, output.texture(), 8));
+        if coc < 0.5 && focused != frame_texels {
+            failures.push(format!("a radius of {coc}: the frame changed"));
+        }
+        let mean = focused.iter().map(|texel| texel[0]).sum::<f32>() / focused.len() as f32;
+        if (mean - 0.5).abs() > 1. / 18. + 0.01 {
+            failures.push(format!("a radius of {coc}: mean {mean}"));
+        }
+        if let Some((before, previous)) = &previous {
+            let moved = focused
+                .iter()
+                .zip(previous)
+                .map(|(a, b)| (a[0] - b[0]).abs())
+                .fold(0f32, f32::max);
+            if moved > 0.2 {
+                failures.push(format!(
+                    "a radius of {before} to {coc}: a pixel moved {moved}"
+                ));
+            }
+        }
+        previous = Some((coc, focused));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

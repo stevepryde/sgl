@@ -6,7 +6,9 @@
 //! what it reads into a background and a foreground, so a blurred
 //! foreground spreads over what lies behind it while a sharp subject keeps
 //! its edge against a blurred background; the composite then takes each
-//! pixel between its own colour and that blur.
+//! pixel between its own colour and that blur. Under one frame pixel of
+//! blur is in focus, as Filament's is (D-112): a tile nothing blurs by
+//! more is the frame's own, texel for texel.
 //!
 //! Placement: after antialiasing and before motion blur, bloom and tone
 //! mapping. Wicked Engine 4323a33 runs it after TAA and before motion blur
@@ -51,7 +53,7 @@ pub(crate) const ENTRY_POINTS: [&str; 7] = [
 pub(crate) static DEPTH_OF_FIELD: crate::shading::Module = crate::shading::Module {
     name: "depth_of_field",
     source: sgl_post_fx::embed_wgsl!("depth_of_field.wgsl"),
-    deps: &[&crate::shading::DEPTH, &crate::shading::SCENE_COLOR],
+    deps: &[&crate::shading::DEPTH, &crate::shading::SCENE_COLOR_FILTER],
 };
 
 /// The frame's lens and gather at `level`, under `projection`, while the
@@ -400,7 +402,11 @@ impl Filter {
                 entry(7, view(&t.prefilter)),
                 sampler(),
             ],
-            vec![entry(4, view(&t.postfilter)), entry(8, view(&t.main))],
+            vec![
+                entry(3, view(&t.neighborhood)),
+                entry(4, view(&t.postfilter)),
+                entry(8, view(&t.main)),
+            ],
             vec![
                 settings(),
                 entry(1, view(depth)),

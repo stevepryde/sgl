@@ -6118,6 +6118,9 @@ writes src/scene/sheen_dfg.r16, the directional
 PCSS estimate (shaders/src/surface_shadowing.fs, physicalSearchRadius and
 penumbraWidth) into directional_shadow.wgsl's soft filter,
 computeMicroShadowing (shaders/src/surface_lighting.fs) into occlusion.wgsl,
+the in-focus rule of its depth of field (MAX_IN_FOCUS_COC, cocToAlpha and
+isTrivialTile of filament/src/materials/dof/dofUtils.fs, as dofCombine.mat and
+dofMedian.mat apply them) into stages/depth_of_field.wgsl,
 and, from revision 935afa5e23ff1fbd5a6bd0048c53da20bc9b1d83, the last before
 EVSSM replaced that PCSS, the receiver plane depth bias
 (shaders/src/surface_shadowing.fs, computeReceiverPlaneDepthBias and the z_bias
@@ -10264,6 +10267,9 @@ writes src/scene/sheen_dfg.r16, the directional
 PCSS estimate (shaders/src/surface_shadowing.fs, physicalSearchRadius and
 penumbraWidth) into directional_shadow.wgsl's soft filter,
 computeMicroShadowing (shaders/src/surface_lighting.fs) into occlusion.wgsl,
+the in-focus rule of its depth of field (MAX_IN_FOCUS_COC, cocToAlpha and
+isTrivialTile of filament/src/materials/dof/dofUtils.fs, as dofCombine.mat and
+dofMedian.mat apply them) into stages/depth_of_field.wgsl,
 and, from revision 935afa5e23ff1fbd5a6bd0048c53da20bc9b1d83, the last before
 EVSSM replaced that PCSS, the receiver plane depth bias
 (shaders/src/surface_shadowing.fs, computeReceiverPlaneDepthBias and the z_bias

@@ -629,7 +629,8 @@ every one as a job for the game's worker threads
   After TAA or FSR and before motion blur, bloom and SMAA. Wicked Engine's tiled
   gather (Jimenez 2014) at half the scene size: a blurred foreground spreads
   over what lies behind it, and a sharp subject keeps its edge against a
-  blurred background. Blur radius at most 32 pixels of the scene size;
+  blurred background. Under one pixel of blur is in focus and left as the
+  frame is. Blur radius at most 32 pixels of the scene size;
   blended surfaces take the focus of what lies behind them, receivers of
   screen-space reflections their own. Off by default.
   [Depth of field](../README.md#depth-of-field).

@@ -506,9 +506,11 @@ and blurs less.
   sorts its samples into background and foreground, then a median filter,
   then a composite at the scene size. A blurred foreground spreads over
   what lies behind it; a sharp subject keeps its edge against a blurred
-  background. A tile whose neighbourhood blurs under a pixel is copied. A
-  blur's radius is at most 32 pixels of the scene size, which the
-  neighbourhood reaches.
+  background. A blur under one scene pixel of radius is in focus, as
+  Filament's is: a tile whose neighbourhood blurs by less is left as the
+  frame is, texel for texel, and a pixel's own blur blends in from that
+  radius to twice it. A blur's radius is at most 32 pixels of the scene
+  size, which the neighbourhood reaches.
 - It runs on the antialiased frame at the scene size (the HDR effect's,
   where one ran), after TAA or FSR and before motion blur, bloom, SMAA and
   tone mapping, as Wicked Engine and Filament place it, reading the depth

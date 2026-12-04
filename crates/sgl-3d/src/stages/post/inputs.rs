@@ -1,9 +1,10 @@
 //! What every post pass binds as group 0: a scene view, a bloom view, the
 //! linear sampler and the bloom settings uniform (`bloom::BloomSettings`).
 //! One bind group per pair of views, kept until an input is replaced; the
-//! full-screen pipeline and pass the post passes share; and
-//! `finite_filtered` and `bounded_filter`, through which every filtered read
-//! of the completed scene keeps it within `shading::SCENE_COLOR`'s bound.
+//! full-screen pipeline and pass the post passes share. Every filtered read
+//! of the completed scene keeps it within `shading::SCENE_COLOR`'s bound
+//! through `shading::SCENE_COLOR_FILTER`'s `finite_filtered` and
+//! `bounded_filter`.
 use crate::view::compile::{Creation, Creator};
 use crate::view::targets::attachment;
 use std::cell::RefCell;
@@ -14,8 +15,7 @@ pub(crate) static INPUTS: crate::shading::Module = crate::shading::Module {
     source: sgl_post_fx::embed_wgsl!("inputs.wgsl"),
     deps: &[
         &crate::shading::FULLSCREEN,
-        &crate::shading::SCENE_COLOR,
-        &crate::shading::FINITE,
+        &crate::shading::SCENE_COLOR_FILTER,
     ],
 };
 /// The full-screen vertex entry point every post pipeline is created with.

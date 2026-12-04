@@ -2867,3 +2867,60 @@ Use the [current specs](README.md) for implementation and the
   Rationale: a broadphase narrows candidates and never decides a result,
   so it is free to do less work wherever the answer is the same; a
   contract every world shares changes only for a need a game has.
+- **D-112** Decision, 2026-12-05 (#978): depth of field takes a circle of
+  confusion under one scene pixel of radius as in focus, as Filament's
+  `MAX_IN_FOCUS_COC` is (ef1a133 `filament/src/materials/dof/dofUtils.fs`),
+  where Wicked Engine's port drew that line at a half-size pixel, twice the
+  radius, and blended below it.
+  Wicked (4323a33) exits a tile early where its neighbourhood blurs by
+  under a half-size pixel: the prepass copies one scene pixel of each four,
+  the gather stores that copy with a foreground coverage of 1, and the
+  composite takes each pixel to the half-size image by its own circle of
+  confusion from 0, or by the neighbourhood's largest where the pixel lies
+  a metre behind the neighbourhood's nearest depth, times that coverage.
+  Three things followed. A pixel on the plane of focus, behind a part
+  blurring by 0.9, took 0.9 of the copy. A plane blurring by 0.95 showed
+  95% of the copy, which keeps one pixel in four, and a plane blurring by
+  1.05, whose tiles gather, the average: a step between tiles either side
+  of the threshold. And the median and the composite's filter carried the
+  coverage of 1 into the last column of the gathering tile beside an
+  early-exit one, where the neighbourhood's circle of confusion is large,
+  so that column was the half-size image.
+  Now a tile whose neighbourhood blurs by under one scene pixel exits
+  early with a coverage of 0; the postfilter copies it, as Filament's
+  median skips its trivial tiles; the composite leaves it the frame's own,
+  as Filament's `dofCombine` does; and elsewhere a pixel's own circle of
+  confusion enters the composite through Filament's `cocToAlpha`, none
+  under one scene pixel and all of the half-size image from two. The reach
+  of a blurred foreground over what lies behind it stays Wicked's. A tile
+  between the two thresholds, which Wicked copied, now filters and
+  averages as any other.
+  Before and after, on fixtures of one-pixel squares
+  (`src/stages/depth_of_field/tests.rs`): in-focus pixels beside a part
+  blurring by 0.9 changed in every column, and in none; the last column of
+  a gathering tile beside an early-exit one changed, and does not; a plane
+  blurring by 0.325 to 0.975 had a mean of 0.34 down to 0.01 where the
+  frame's is 0.5, and holds 0.5 within the prefilter's 1/18; and the step
+  from 0.975 to 1.025 was 0.44 of the range, where no step of 0.05 now
+  moves a pixel by 0.2.
+  Cost on an Apple M5 at 1920x1080, the stage alone over fixture frames,
+  300 frames by whole-run wall time, five rounds, the builds alternated: a
+  frame all in focus, or blurring by 0.3 throughout, 0.31 ms before and
+  0.20 after (0.30 without the postfilter's copy); a third blurring by 8
+  and the rest in focus, 0.61 and 0.52; a frame blurring by 0.75
+  throughout, every tile between the thresholds, 0.31 and 0.58, the cost
+  of filtering what was copied.
+  Accepted: a blur under one scene pixel of radius is not shown, and one
+  between one and two is weaker than Wicked's blend from 0, as in
+  Filament; Wicked's prefilter still gives its centre tap, one scene pixel,
+  1/9 of the weight.
+  Rejected: a coverage of 0 alone, which leaves the copy shown and the
+  step; fading the composite to the frame under a half-size pixel while
+  keeping Wicked's threshold, which hides blur up to two scene pixels of
+  radius; Filament's clamp of the circle of confusion itself to 0 under
+  the threshold, which the tile rule and `cocToAlpha` already make
+  invisible. Not taken: merging the two tile passes' reductions, which
+  already read each depth once.
+  Rationale: what is in focus should be the frame's own pixels, one rule
+  should say where focus ends for the tiles and the composite alike, and
+  Filament's is that rule in an engine SGL3D already follows.

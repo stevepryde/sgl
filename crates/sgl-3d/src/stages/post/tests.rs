@@ -1155,7 +1155,7 @@ fn infinite_scene_texels_present_finite_as_each_curves_white() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-// Plausible defect: `bounded_filter` (inputs.wgsl), which filters a
+// Plausible defect: `bounded_filter` (shading/scene_color_filter.wgsl), which filters a
 // footprint again from bounded texels where the hardware filter of a texel
 // of +infinity gave infinity or NaN, weighing, offsetting or edge-clamping
 // its taps unlike the linear sampler, or leaving a texel unbounded. Metal's

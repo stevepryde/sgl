@@ -13,7 +13,10 @@
 // Postprocess_DepthOfField, MIT (src/LICENSE-wicked.txt). The circle of
 // confusion is Bevy 706fdd9 (v0.17.3) crates/bevy_post_process/src/dof/
 // dof.wgsl calculate_circle_of_confusion, with mod.rs's focal length,
-// MIT OR Apache-2.0 (src/LICENSE-bevy.txt). Changes:
+// MIT OR Apache-2.0 (src/LICENSE-bevy.txt). What counts as in focus is
+// Filament ef1a133 filament/src/materials/dof/dofUtils.fs
+// (MAX_IN_FOCUS_COC, cocToAlpha and isTrivialTile), as dofCombine.mat and
+// dofMedian.mat apply them, Apache-2.0 (src/LICENSE-filament.txt). Changes:
 // - The circle of confusion is the thin lens's (Bevy), as a radius in
 //   pixels of the half-size gather: coc_scale |z - focus| / z, z the view
 //   depth in metres, at most DOF_MAX_COC. Wicked squares |1 - focus / z| and
@@ -47,12 +50,30 @@
 //   without dividing by zero at the plane of focus.
 // - The frame's colour is read through finite_scene_color
 //   (shading/scene_color.wgsl), as motion blur's is: one texel of +infinity
-//   would make every gather that reaches it infinite or NaN.
+//   would make every gather that reaches it infinite or NaN. The prepass's
+//   filtered taps read it through finite_filtered
+//   (shading/scene_color_filter.wgsl), as post's do: the hardware filter of
+//   such a texel is infinite or NaN before a bound can act.
 // - One dispatch runs every tile, and each workgroup (inside one tile) takes
-//   its tile's form from the tile neighbourhood: under a pixel of blur
-//   copies (early exit), circles of confusion within a pixel of each other
-//   average (cheap), else the weighted gather. Wicked lists tiles for three
-//   indirect dispatches, as the ported motion blur also does not.
+//   its tile's form from the tile neighbourhood: under DOF_IN_FOCUS_COC of
+//   blur copies (early exit), circles of confusion within a pixel of each
+//   other average (cheap), else the weighted gather. Wicked lists tiles for
+//   three indirect dispatches, as the ported motion blur also does not.
+// - In focus is under one frame pixel of radius (DOF_IN_FOCUS_COC),
+//   Filament's MAX_IN_FOCUS_COC (D-112): a tile whose neighbourhood blurs
+//   less exits early, where Wicked's exits under a half-size pixel; its
+//   foreground coverage is 0, where Wicked stores 1; the postfilter copies
+//   it, as Filament's median skips its trivial tiles; the composite leaves
+//   it the frame's, as Filament's does; and elsewhere the composite takes a
+//   pixel's own circle of confusion through coc_to_alpha, 0 there and 1
+//   from a half-size pixel, where Wicked takes it from 0. So a pixel in
+//   focus that no nearer blur covers is the frame's, and the copy of an
+//   early-exit tile, which keeps one frame pixel in four, is never shown.
+//   Wicked's coverage of 1 took such a pixel, a metre behind its
+//   neighbourhood's nearest depth, to the half-size image by the
+//   neighbourhood's largest circle of confusion, and reached the border
+//   pixels of the gathering tile beside it through the median and the
+//   composite's filter.
 // - The main pass's alpha rides in its target's alpha, and the postfilter's
 //   in its own, in rgba16float storage targets (WebGPU has no storage
 //   R11G11B10 or R8); tiles hold (smallest depth, largest and smallest
@@ -106,6 +127,9 @@ fn dof_max_coc()->f32 {
 }
 // The farthest depth, in metres, the passes keep.
 const DOF_MAX_DEPTH:f32=60000.0;
+// The circle of confusion, in half-size pixels, under which a pixel is in
+// focus: one frame pixel of radius, Filament's MAX_IN_FOCUS_COC.
+const DOF_IN_FOCUS_COC:f32=0.5;
 // The prepass's ring: the disc's first.
 const DOF_PREFILTER_TAPS:u32=8u;
 const DOF_MAX_RINGS:u32=4u;
@@ -126,10 +150,12 @@ fn get_coc(linear_depth:f32)->f32 {
 }
 
 // The frame's colour at frame position `position`, bilinear, read through
-// finite_scene_color.
+// finite_filtered: the sampler's filter where that is finite, else the
+// same filter of the texels within the scene colour's bound.
 fn dof_input(position:vec2<f32>)->vec3<f32> {
  let uv=position/vec2<f32>(textureDimensions(input));
- return max(vec3(0.0),finite_scene_color(textureSampleLevel(input,sampler_linear_clamp,uv,0.0)).rgb);
+ let sampled=textureSampleLevel(input,sampler_linear_clamp,uv,0.0);
+ return max(vec3(0.0),finite_filtered(input,sampled,uv,vec2(0)).rgb);
 }
 
 // The frame's texel at `pixel`, edge texels beyond it, read through
@@ -150,6 +176,13 @@ const DOF_PI:f32=3.14159265358979;
 fn SampleAlpha(sampleCoc:f32)->f32 {
  let radius=max(sampleCoc,DOF_SINGLE_PIXEL_RADIUS);
  return 1.0/(DOF_PI*radius*radius);
+}
+
+// The share of the half-size image a pixel takes for its own circle of
+// confusion: Filament's cocToAlpha, saturate(|coc| - MAX_IN_FOCUS_COC) in
+// frame pixels, so none in focus and all of it from a half-size pixel.
+fn coc_to_alpha(coc:f32)->f32 {
+ return saturate(2.0*(coc-DOF_IN_FOCUS_COC));
 }
 
 fn SpreadToe(offsetCoc:f32,spreadCmp:f32)->f32 {
@@ -276,7 +309,7 @@ fn dof_prepass(@builtin(global_invocation_id) DTid:vec3<u32>) {
  var prefilter=center_color;
  // DEPTHOFFIELD_EARLYEXIT: nothing reaches the tile; the presort is
  // Wicked's cleared target.
- if neighborhood.y<1.0 {
+ if neighborhood.y<DOF_IN_FOCUS_COC {
   textureStore(output,pixel,vec4(0.0));
   textureStore(output_b,pixel,vec4(prefilter,1.0));
   return;
@@ -320,9 +353,10 @@ fn dof_main(@builtin(global_invocation_id) DTid:vec3<u32>) {
  let neighborhood=dof_neighborhood_of(pixel);
  let maxcoc=neighborhood.y;
  let center_color=textureLoad(texture_prefilter,pixel,0).rgb;
- // DEPTHOFFIELD_EARLYEXIT.
- if maxcoc<1.0 {
-  textureStore(output,pixel,vec4(center_color,1.0));
+ // DEPTHOFFIELD_EARLYEXIT: no foreground covers the tile, so its coverage
+ // is 0 (Wicked's is 1).
+ if maxcoc<DOF_IN_FOCUS_COC {
+  textureStore(output,pixel,vec4(center_color,0.0));
   return;
  }
  let ringCount=clamp(u32(floor(maxcoc)),1u,min(settings.rings,DOF_MAX_RINGS));
@@ -384,6 +418,12 @@ fn dof_postfilter(@builtin(global_invocation_id) DTid:vec3<u32>) {
  if any(pixel>=dimensions) {
   return;
  }
+ // An early-exit tile's pixels, which the composite shows none of, are
+ // copied for the gathering tiles' border pixels to filter with.
+ if dof_neighborhood_of(pixel).y<DOF_IN_FOCUS_COC {
+  textureStore(output,pixel,textureLoad(texture_main,pixel,0));
+  return;
+ }
  var p:array<vec4<f32>,9>;
  for (var i=0u;i<9u;i+=1u) {
   let offset=vec2<i32>(i32(i%3u)-1,i32(i/3u)-1);
@@ -408,8 +448,8 @@ fn dof_postfilter(@builtin(global_invocation_id) DTid:vec3<u32>) {
 }
 
 // The focused frame: each frame pixel between its own colour and the
-// half-size blur, by its circle of confusion, or its neighbourhood's in
-// front of what lies behind it.
+// half-size blur, by its circle of confusion past DOF_IN_FOCUS_COC
+// (coc_to_alpha), or its neighbourhood's in front of what lies behind it.
 @compute @workgroup_size(8,8,1)
 fn dof_upsample(@builtin(global_invocation_id) DTid:vec3<u32>) {
  let pixel=DTid.xy;
@@ -417,18 +457,24 @@ fn dof_upsample(@builtin(global_invocation_id) DTid:vec3<u32>) {
   return;
  }
  let position=vec2<f32>(pixel)+0.5;
- let center_depth=dof_depth(position);
  let mindepth_maxcoc=textureLoad(tiles,min(pixel/DOF_TILESIZE,textureDimensions(tiles)-1u),0);
  let mindepth=mindepth_maxcoc.x;
  let maxcoc=mindepth_maxcoc.y;
  let fullres=finite_scene_color(textureLoad(input,pixel,0));
+ // An early-exit tile is the frame's (Filament's trivial tile), whatever
+ // coverage the filter carries in from the tile beside it.
+ if maxcoc<DOF_IN_FOCUS_COC {
+  textureStore(output,pixel,fullres);
+  return;
+ }
+ let center_depth=dof_depth(position);
  let half_uv=0.5*position/vec2<f32>(textureDimensions(texture_postfilter));
  let halfres=textureSampleLevel(texture_postfilter,sampler_linear_clamp,half_uv,0.0);
  let alpha=halfres.a;
  let coc=get_coc(center_depth);
  let depthDelta=saturate(1.0-(center_depth-mindepth));
- let backgroundFactor=coc;
- let foregroundFactor=mix(maxcoc,coc,depthDelta);
+ let backgroundFactor=coc_to_alpha(coc);
+ let foregroundFactor=mix(maxcoc,backgroundFactor,depthDelta);
  let combinedFactor=saturate(mix(backgroundFactor,foregroundFactor,alpha));
  textureStore(output,pixel,vec4(mix(fullres.rgb,halfres.rgb,combinedFactor),fullres.a));
 }

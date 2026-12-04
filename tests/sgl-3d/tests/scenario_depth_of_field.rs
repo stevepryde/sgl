@@ -30,8 +30,10 @@
 //! Not covered: whether the result looks right (bokeh shape, the blend of a
 //! blurred silhouette), which the owner judges from captures; blended
 //! surfaces, which write no depth and take the focus of what lies behind
-//! them, and receivers, which the receiver pass draws at their own depth
-//! (`stages::depth_of_field::tests`).
+//! them, and receivers, which the receiver pass draws at their own depth;
+//! and blurs under two pixels, where focus ends (D-112), a tile in focus
+//! beside one that gathers and an over-range texel, which fixture frames
+//! and depths show at the stage (`stages::depth_of_field::tests`).
 #![cfg(not(target_arch = "wasm32"))]
 mod scenario;
 

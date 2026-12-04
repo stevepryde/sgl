@@ -12,15 +12,15 @@
 // scene with it into a new target by `bloom_settings.composite_blend` instead
 // of blending into the scene in place; the completed scene is read within
 // the bound the passes after composition read it within (bounded_filter and
-// finite_filtered, inputs.wgsl), where a texel of +infinity would make the
-// Karis average NaN and the composite infinite.
+// finite_filtered, shading/scene_color_filter.wgsl), where a texel of
+// +infinity would make the Karis average NaN and the composite infinite.
 fn karis_average(color:vec3<f32>)->f32 {
  let luma=luminance(color)*bloom_settings.exposure/4.;
  return 1./(1.+luma);
 }
 // A tap of sample_input_13_tap: `sampled`, the linear sampler's filter at
 // `uv`, `offset` texels across; or, where `bounded`, the same filter
-// through bounded_filter (inputs.wgsl).
+// through bounded_filter (shading/scene_color_filter.wgsl).
 fn bloom_tap(input_texture:texture_2d<f32>,sampled:vec4<f32>,uv:vec2<f32>,offset:vec2<i32>,bounded:bool)->vec3<f32> {
  if bounded {
   return bounded_filter(input_texture,uv,offset).rgb;
