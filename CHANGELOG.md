@@ -15,6 +15,7 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-core` `SnapshotBuffer::sample` and `sample_with` keep `t` below 1 between two snapshots, where late in a span of two or more ticks it rounded up to 1, and `sample` with `max_extrapolation_ticks: 0` holds the newest snapshot itself as `Sampled::Held` instead of calling `interpolate(before, newest, 1.0)`. No game-code changes are needed.
 - `sgl-input` `Gamepads` on Windows, Linux and the web report stick and trigger values unfiltered, where Gilrs's jitter filter and dead zone dropped small changes and zeroed travel near rest; sticks on every platform clamp to `-1.0..=1.0` and read `0.0` for non-finite values ([guide](crates/sgl-input/README.md)). Games that relied on the built-in dead zone apply their own; otherwise no game-code changes are needed.
 - `sgl-3d` `Settings::screen_space_indirect` is reimplemented: a moving object or a changed light no longer leaves a trail of occlusion or light where it was, the bounce changes slightly at both levels, and the pass costs more GPU time and memory ([guide](crates/sgl-3d/README.md#screen-space-indirect-light)). No game-code changes are needed.
 - `sgl-3d` adds `FrameInput::shadow_softness` (1 by default): it scales shadow penumbrae, from the maps and from rays, by the directional light's disc and a point or spot light's `radius`, without changing their specular light; 0 gives hard edges, above 1 wider ones ([settings](crates/sgl-3d/docs/settings.md)). No game-code changes are needed.

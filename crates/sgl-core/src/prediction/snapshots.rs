@@ -22,9 +22,10 @@ pub struct Playback {
 /// time backwards. [`sample`](Self::sample) at the game's current tick and
 /// `alpha` draws the instant [`Playback::delay_ticks`] earlier, with the
 /// game's `interpolate(a, b, t)`: between two snapshots `t` is the fraction
-/// of the way from `a` to `b`; past the newest snapshot the buffer has run
-/// dry and passes `t > 1` along the last two snapshots to extrapolate, for at
-/// most [`Playback::max_extrapolation_ticks`], and says that it did.
+/// of the way from `a` to `b`, in `[0, 1)`; past the newest snapshot the
+/// buffer has run dry and passes `t > 1` along the last two snapshots to
+/// extrapolate, for at most [`Playback::max_extrapolation_ticks`], and says
+/// that it did. With a bound of zero it holds the newest snapshot itself.
 ///
 /// Sampling drops the snapshots that instant has passed. The buffer holds at
 /// most `capacity` snapshots; when it is full a new one is refused.
@@ -239,9 +240,12 @@ impl<S: Clone> SnapshotBuffer<S> {
         let a_tick = self.snapshots[at].0;
         let ticks = (base - a_tick) as f64 + alpha;
         Some(match self.snapshots.get(at + 1) {
+            // Late in a span of 2 or more ticks the quotient lies within
+            // half an `f32` step of 1 and rounds up to it; clamp so `t`
+            // stays below 1.
             Some(&(b_tick, _)) => Place::Between {
                 at,
-                t: (ticks / (b_tick - a_tick) as f64) as f32,
+                t: ((ticks / (b_tick - a_tick) as f64) as f32).min(ALPHA_MAX),
             },
             None => Place::PastNewest { ticks },
         })
@@ -277,13 +281,17 @@ impl<S: Clone> SnapshotBuffer<S> {
                 .map(|(_, s)| Sampled::Interpolated(s.clone()));
         }
         self.extrapolations += 1;
-        if self.snapshots.len() < 2 {
-            return Some(Sampled::Held(self.snapshots[0].1.clone()));
+        let bound = self.playback.max_extrapolation_ticks;
+        if self.snapshots.len() < 2 || bound == 0 {
+            // Nothing to extrapolate along, or no extrapolation allowed:
+            // hold the newest exactly as received.
+            let newest = &self.snapshots[self.snapshots.len() - 1].1;
+            return Some(Sampled::Held(newest.clone()));
         }
         let ((before_tick, before), (newest_tick, newest)) =
             (&self.snapshots[0], &self.snapshots[1]);
         let span = (newest_tick - before_tick) as f64;
-        let bound = self.playback.max_extrapolation_ticks as f64;
+        let bound = bound as f64;
         let along = |past: f64| (1.0 + past / span) as f32;
         Some(if past <= bound {
             Sampled::Extrapolated(interpolate(before, newest, along(past)))

@@ -100,9 +100,10 @@ identical results from it.
    added to exactly zero over the game's fade time, never growing or
    changing sign. `SnapshotBuffer::push` keeps only snapshots newer than its
    newest and `sample` draws `delay_ticks` behind the game's tick with
-   `interpolate(a, b, t)` on the two snapshots around the instant; past the
-   newest it extrapolates along the last two (`t > 1`) for at most
-   `max_extrapolation_ticks`, then holds, and counts each such sample. It
+   `interpolate(a, b, t)` on the two snapshots around the instant, `t` in
+   `[0, 1)`; past the newest it extrapolates along the last two (`t > 1`)
+   for at most `max_extrapolation_ticks`, then holds (at the newest itself,
+   uninterpolated, when the bound is 0), and counts each such sample. It
    drops the snapshots the instant has passed. `insert_recent` and
    `sample_with` are the other policy, for a track that fills while nothing
    draws it, that several views draw, or whose snapshots carry their own
