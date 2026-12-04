@@ -98,10 +98,10 @@ pub(crate) struct Faces<V> {
 }
 
 /// Most slides one stage of a mover step chains into its path: a step-up's
-/// lift, move across and settle, or a guarded walk's one slide per axis
-/// (three in 3D). The plain move is one slide, and each of those stages
-/// replaces its path rather than adding to it.
-const MAX_STAGE_SLIDES: usize = 3;
+/// lift, move across, move on across an edge and settle, or a guarded
+/// walk's one slide per axis (three in 3D). The plain move is one slide,
+/// and each of those stages replaces its path rather than adding to it.
+const MAX_STAGE_SLIDES: usize = 4;
 
 /// Most faces one mover step meets: each pass of a slide meets at most one
 /// face, so a stage of [`MAX_STAGE_SLIDES`] slides of at most

@@ -524,8 +524,12 @@ fn round_extras_3d() -> [Collider<Vec3>; 3] {
 /// The 2D mover walk was refrozen when the audit (#924) measured the
 /// push-out's way out of a round or convex collider from the collider's own
 /// surface instead of its core less the rounding allowance: with that one
-/// change undone it gives the digest before. The 3D mover walk keeps its
-/// digest.
+/// change undone it gives the digest before. The 3D mover walk kept its
+/// digest then. Both mover walks were refrozen (#989, D-104) when a round
+/// body's step-up stopped making its move across `up` longer and began
+/// to move on across a step's edge instead: their walkers no longer run
+/// along the walls they slide on, and climb their steps from other
+/// places. The slide walks, which take no step, keep their digests.
 #[wasm_bindgen_test(unsupported = test)]
 fn seeded_round_walks_through_fixed_levels_are_target_independent() {
     let level = level_2d();
@@ -612,11 +616,11 @@ fn seeded_round_walks_through_fixed_levels_are_target_independent() {
     );
     assert_eq!(
         mover_2d,
-        "e876e07f4714da443abc804735b38fcab6a18421ad51680fd8ce5379d5aa0022"
+        "e25c5dca41c3b7d596decde00addc08f187606611644e5f8d5e0ec97a315d6d9"
     );
     assert_eq!(
         mover_3d,
-        "e87bb98fe9e4f0d83af1f4569a06a689fba3c0ff38be8ae173f125a7d535ac71"
+        "6269c8ab6d7d29f9c08a27aefaced00e433dd505454e17eb15062afea093b1e6"
     );
 }
 

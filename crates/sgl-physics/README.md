@@ -255,10 +255,12 @@ the skin back-off a round or convex body rests between `skin` and
 contact normal is the one between the shapes, so a ball slides around an
 outside corner and over the seams between flush tiles where a box
 catches. A ball or a capsule meeting a one-way platform's edge while
-falling lands on it. A step-up carries a round body far enough over the
-step's edge to stand on it. A body deep inside a round or convex collider
-(a ball whose centre is inside a box) is not moved by `slide`; the
-mover's push-out frees it where its candidates can. See
+falling lands on it. A step-up carries a round body straight across the
+step's edge, far enough to stand on it, from whatever direction it walks
+at the step; a step height changes nothing for a body sliding along a
+wall, a pillar or a slope too steep to stand on. A body deep inside a
+round or convex collider (a ball whose centre is inside a box) is not
+moved by `slide`; the mover's push-out frees it where its candidates can. See
 [physics.md](../../specs/physics.md), requirement 19, for every rule.
 
 ## Planar bumps

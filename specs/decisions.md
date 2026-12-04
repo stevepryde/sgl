@@ -2494,3 +2494,47 @@ Use the [current specs](README.md) for implementation and the
   1.4 ms and 10% more memory than D-102's.
   Rationale: an estimator whose every step an analytic test holds, and one
   history rule that reads any change in what a receiver gathers.
+- **D-104** Decision, 2026-12-05 (#989): the mover's step-up makes the
+  requested move across `up` and no further, and a ball or a capsule whose
+  bottom that leaves short of a step's edge then moves on straight across
+  the edge (physics.md 17). It replaces the rule that made a round body's
+  lifted move longer by a fixed distance, whatever the step's length. Why:
+  that distance was meant to carry a round bottom over an edge, but it was
+  added along the walk, so a wall the body slid along turned it into a run.
+  Measured at 60 steps a second: a capsule of radius 0.5 walking at 1 a
+  second into a tall wall at 45 degrees moved 10.40 along it in two
+  seconds, with or without room to lift, against 1.41 with no step height,
+  and reported a step every time; it now moves 1.41 and reports none. The
+  old move also reached across an edge only by its part straight at it:
+  at 60 degrees from straight at a step, a ball or a capsule walking at
+  1 a second or less never climbed, and at 75 it reported about twenty
+  steps while it slid along the riser; both now climb once, at up to 85
+  degrees. The move on is against the normals, across `up`, of what
+  stands in the body's way, so it has no part along a wall, and a step
+  must gain two skins more than `block_epsilon`, so neither the gap a
+  plain move stops at nor the sixty-fourth of a skin a round contact
+  varies by counts as one.
+  Frozen values: the two digests of the round bodies' mover walks in
+  `tests/sgl-physics/tests/parity.rs` are refrozen, the same on native and
+  `wasm32`; every other digest stands. `sgl-physics` is released, so this
+  is the breaking change D-96 says it is: a ball or a capsule with a step
+  height ends its steps elsewhere than under 0.14.
+  Not taken: keeping only steps that end higher, which refuses a move
+  that carries a body over a sill to the same height, and still keeps the
+  run where a ramp beside the wall makes the longer move end higher;
+  cutting a kept step back to the requested length, which leaves a round
+  body on an edge too far back to be its floor, where it has no state to
+  finish the climb from; and a larger `block_epsilon` for every body,
+  which stops a box that a wall stopped a skin short from reaching it at
+  less than a skin a step.
+  Cost: a round body's step-up is up to five slides where it was three,
+  the two more only when the requested move leaves it no step.
+  Accepted limits: the move on is sized for a sharp edge, as the longer
+  move was, so a lip rounder or more chamfered than it reaches is climbed
+  only by a move long enough to carry the body onto it; and a round body
+  can still come to rest beside an edge lower than its bottom's centre
+  with no floor, before any step-up runs (#1001). On five stairs 0.15 to
+  0.3 high, 2237 of 2400 seeded walks of a capsule and a ball reached the
+  top, against 2020 before.
+  Rationale: an edge is crossed along its own normal, so what the body
+  gains over its request is what the edge needs and is never a run.

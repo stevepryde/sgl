@@ -179,11 +179,14 @@ impl MoverOptions {
 ///    colliders ([`Push::Soft`](crate::Push::Soft)) never stop it.
 /// 4. **Step-up.** When a walking body is stopped by a wall and `step_height` is not zero,
 ///    it lifts by up to `step_height` (a ceiling shortens the lift), makes
-///    the same move across `up` (a ball or a capsule a little further, so
-///    its rounded bottom clears the step's edge), and settles back down by
-///    the lift plus the snap distance. The climb is kept (`stepped`) only
-///    if it ends on a floor and gains more than `block_epsilon` of distance
-///    along the requested direction across `up` over the plain move.
+///    the same move across `up`, and settles back down by the lift plus
+///    the snap distance. The climb is kept (`stepped`) only if it ends on
+///    a floor and gains more than `block_epsilon` of distance along the
+///    requested direction across `up` over the plain move. A ball or a
+///    capsule, whose rounded bottom that leaves short of a step's edge,
+///    then moves on straight across the edge and settles again; that move
+///    has no part along a wall, so a wall, a pillar or a slope it slides
+///    along is walked as with no step height.
 /// 5. **Ledge guard.** When `ledge_drop` is set and a walking body's move
 ///    ends where no floor lies within `ledge_drop` below it (or within the
 ///    snap distance, if that is further: a drop the snap follows, such as
@@ -441,7 +444,7 @@ impl<V: Vector, W: World<V> + ?Sized> Mover<'_, V, W> {
             && options.step_height > 0.0
             && path.contacts.wall
             && let Some((stepped, climb)) =
-                self.step_up(start, at, delta, end, options.step_height)?
+                self.step_up(start, at, delta, (end, &path), options.step_height)?
         {
             (end, path) = (stepped, climb);
             contacts.stepped = true;
@@ -645,15 +648,19 @@ impl<V: Vector, W: World<V> + ?Sized> Mover<'_, V, W> {
         Ok(ground.floor)
     }
 
-    /// The step-up from `start + at`: lift, the same move across `up`,
-    /// settle (three slides, the most a stage chains: `MAX_STAGE_SLIDES`). The end, relative to `start`, and its contacts when it lands
-    /// on a floor further across `up` than the plain move's `plain` end.
+    /// The step-up from `start + at`: lift, the requested move across `up`,
+    /// settle. A round body whose settle leaves it no step moves on across
+    /// what stands in its way ([`Self::onward`]) and settles again (five
+    /// slides, four of them in the path it keeps: `MAX_STAGE_SLIDES`). The
+    /// end, relative to `start`, and its contacts when it lands on a floor
+    /// further across `up` than the plain move, which ended at `plain`
+    /// having met `met`.
     fn step_up(
         &self,
         start: V,
         at: V,
         delta: V,
-        plain: V,
+        (plain, met): (V, &Path<V>),
         height: f32,
     ) -> Result<Option<(V, Path<V>)>, Halt> {
         let up = self.config.up();
@@ -662,38 +669,95 @@ impl<V: Vector, W: World<V> + ?Sized> Mover<'_, V, W> {
         if length <= 0.0 {
             return Ok(None);
         }
+        // The distance gained along the requested direction over the plain
+        // move.
+        let gain =
+            |end: V| (space::dot(end - at, across) - space::dot(plain - at, across)) / length;
+        let least = self.config.block_epsilon();
+        // A lift lets a round body into the gap the plain move stopped at,
+        // and its contact may stop it anywhere in the skin's sixty-fourth:
+        // only more than both is a step.
+        let gap = if self.body.radius() > 0.0 {
+            2.0 * self.config.skin()
+        } else {
+            0.0
+        };
         let (lift, mut climb) = self.slide(start, at, up * height)?;
         let lifted = at + lift;
-        let (forward, ahead) = self.slide(start, lifted, self.over(across, length))?;
+        let (forward, ahead) = self.slide(start, lifted, across)?;
         climb.absorb(&ahead);
         let over = lifted + forward;
-        let settle = space::dot(lift, up) + self.config.snap_distance();
-        let (down, landing) = self.slide(start, over, -up * settle)?;
-        if !landing.contacts.floor {
+        let settle = -up * (space::dot(lift, up) + self.config.snap_distance());
+        let (down, landing) = self.slide(start, over, settle)?;
+        if landing.contacts.floor && gain(over + down) > least + gap {
+            climb.absorb(&landing);
+            return Ok(Some((over + down, climb)));
+        }
+        let Some((onward, way)) = self.onward(&landing, met, across) else {
+            return Ok(None);
+        };
+        let (further, beyond) = self.slide(start, over, onward)?;
+        let past = over + further;
+        let (down, landing) = self.slide(start, past, settle)?;
+        let end = past + down;
+        let moved_on = space::dot(end - plain, way);
+        if !(landing.contacts.floor && gain(end) > least && moved_on > least + gap) {
             return Ok(None);
         }
+        climb.absorb(&beyond);
         climb.absorb(&landing);
-        let end = over + down;
-        // The distance gained along the requested direction.
-        let gain = (space::dot(end - at, across) - space::dot(plain - at, across)) / length;
-        Ok((gain > self.config.block_epsilon()).then_some((end, climb)))
+        Ok(Some((end, climb)))
     }
 
-    /// How far a step-up moves the lifted body across: `across`, and for a
-    /// body with a radius (a ball, a capsule) further by enough that its
-    /// lowest point, a radius behind its leading surface, passes the step's
-    /// edge far enough for the edge to be a floor under it when it settles:
-    /// `radius * (1 - sqrt(1 - normal_threshold²))` past it, plus the skin
-    /// it was stopped at and a skin to spare. A box's lowest face reaches its
-    /// leading surface, so it moves `across` only. `length` is `across`'s.
-    fn over(&self, across: V, length: f32) -> V {
+    /// The move that carries a lifted round body (a ball, a capsule) on
+    /// across the edge of a step, and its unit direction, or `None` for a
+    /// box and when nothing stands in its way. Its lowest point is a radius
+    /// behind its leading surface, so lifted over a step's edge by a short
+    /// move it comes down on the edge along a normal leaning off the floor
+    /// and slides back off it, or beside the edge.
+    ///
+    /// What stands in its way is the first face `settle` met, when that
+    /// is not a floor and faces back along `across`, or else every wall
+    /// the plain move met (`met`) that does. The move is against each
+    /// one's normal across `up`, by enough for an edge to be a floor under
+    /// the body from wherever it was stopped at the step's face:
+    /// `radius * (1 - sqrt(1 - normal_threshold²))`, plus the skin it was
+    /// stopped at and a skin to spare. It has no part along a wall, so one
+    /// that still stands in the way of the lifted body (a wall, a pillar
+    /// or a slope taller than the lift) turns none of it into a run.
+    fn onward(&self, settle: &Path<V>, met: &Path<V>, across: V) -> Option<(V, V)> {
         let radius = self.body.radius();
         if radius <= 0.0 {
-            return across;
+            return None;
         }
-        let threshold = self.config.normal_threshold();
+        let config = self.config;
+        // A wall's unit normal across `up`, when it faces back along the
+        // requested move.
+        let facing = |normal: V| {
+            if config.is_floor(normal) || config.is_ceiling(normal) {
+                return None;
+            }
+            let (level, _) = space::direction(space::reject(normal, config.up()))?;
+            (space::dot(level, across) < 0.0).then_some(level)
+        };
+        let caught = settle.faces.as_slice().first().copied().and_then(facing);
+        let toward = caught.or_else(|| {
+            let walls = met.faces.as_slice();
+            let mut sum = None;
+            for (index, &normal) in walls.iter().enumerate() {
+                if walls[..index].contains(&normal) {
+                    continue;
+                }
+                if let Some(level) = facing(normal) {
+                    sum = Some(sum.map_or(level, |sum: V| sum + level));
+                }
+            }
+            sum
+        })?;
+        let (way, _) = space::direction(-toward)?;
+        let threshold = config.normal_threshold();
         let inset = radius * (1.0 - (1.0 - threshold * threshold).sqrt());
-        across * (1.0 + (inset + 2.0 * self.config.skin()) / length)
+        Some((-toward * (inset + 2.0 * config.skin()), way))
     }
 
     /// The move across `up` from `start + at`, one world axis at a time
