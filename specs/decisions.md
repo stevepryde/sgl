@@ -2924,3 +2924,82 @@ Use the [current specs](README.md) for implementation and the
   Rationale: what is in focus should be the frame's own pixels, one rule
   should say where focus ends for the tiles and the composite alike, and
   Filament's is that rule in an engine SGL3D already follows.
+- **D-113** Decision, 2026-12-05 (#977): bloom's first downsample divides
+  its Karis average by the weights it applied, and weighs light as the
+  frame's exposure shows it.
+  Bevy 9d12036's first downsample (`bloom.wesl`, after LearnOpenGL's
+  "Physically Based Bloom") scales each of the 13-tap filter's five blocks
+  by its share of the filter, multiplies it by 1 / (1 + luma / 4) of that
+  scaled block, and sums them. Karis's average divides by the summed
+  weights ("Tone mapping", Graphic Rants, 2013), and without the division
+  each block passes under 4, so mip 0 held under 20 whatever the frame: a frame of level 10 everywhere left 6.03,
+  one of 100 left 15.83 and one of 10000 left 19.95, and the composite
+  darkened such a frame by the bloom's share of the loss. Bevy's luminance
+  at that revision is linear, as SGL3D's is, so the port lost what Bevy
+  loses.
+  The first downsample now weighs each block's mean by Karis's own weight,
+  1 / (1 + luma) of the mean in exposed light, and divides the blocks, by
+  those weights times the filter's 0.125 and 0.5, by the sum of both: the
+  normalisation Filament ef1a133 gives its firefly weights
+  (`bloomDownsample2x.mat`). A frame of one level keeps it at any level and
+  exposure.
+  Measured, the share of a feature's light that reaches mip 0, against the
+  filter without weights, computed in f64 from the filter's definition over
+  four sub-pixel phases, before and after. From a 1080-row scene, a lone
+  texel of level 20, 100 and 1000: 0.74, 0.40 and 0.10 before, 0.49, 0.23
+  and 0.10 after; a line one texel wide: 0.63, 0.31 and 0.07 before, 0.53,
+  0.38 and 0.31 after; a 16 by 16 block: 0.49, 0.19 and 0.03 before, 0.90,
+  0.87 and 0.86 after. From 2160 rows, the lone texel: 0.91, 0.68 and 0.19
+  before, 0.34, 0.12 and 0.02 after; the block: 0.50, 0.19 and 0.03 before,
+  0.94, 0.93 and 0.92 after. A firefly is held at least as far as it was,
+  thin emitters of ordinary level keep about what they kept, and an
+  emitter many texels across keeps most of its light where it kept a
+  fraction.
+  The weights and the floor take the frame's exposure multiplier, the 1×1
+  texture FSR and the tone map read, where they took `exp2(Exposure::stops)`
+  from a uniform: under automatic exposure the two differ by the adapted
+  correction, up to 8 stops either way. Wicked 4323a33c multiplies its
+  bloom's input by the adapted exposure before its clamp at 10
+  (`bloomseparateCS.hlsl`), and Godot b130438 divides its glow by the auto
+  exposure before its luminance cap (`copy.glsl`, `GLOW_USE_AUTO_EXPOSURE`);
+  Bevy's bloom sees its camera's exposure and not its auto exposure's.
+  Before, in a frame lifted 7 stops, the floor of 0.0001 in scene light
+  showed as 0.0128, six 8-bit codes of black lift at the default intensity,
+  and a texel 128 times over white weighed as an ordinary one (the pixel
+  under a lone texel of 1 held 0.124 where it now holds 0.0074). The
+  exposure is taken within 0.0001 / 64512 and its reciprocal, 29 stops
+  either side of 1, outside which a frame shows only black or white, so an
+  exposure of 0 or infinity leaves the chain finite; and the first
+  downsample writes at most 64512, Rg11b10Ufloat's largest finite blue,
+  since mip 0 is no longer held under 20 and a write past a format's range
+  is infinity on some backends (#464).
+  Every pass of the chain is in the `bloom` timing group (2n passes over n
+  levels, 16), where only the first downsample and the composite were:
+  the architecture's timing contract. An empty High-preset frame times 27
+  passes of the 128 a frame may.
+  Cost on an Apple M5 at 3840×2160, eight blooms a submission by whole-run
+  wall time, medians of 60: 2.14 ms a bloom before; 2.12 and 2.15 after in
+  the two quiet runs of five (2.7 to 3.5 in the three that shared the
+  machine). The pass takes five weights and one division where it took
+  five weights, and one texel load.
+  Rejected: #977's formula as written, Bevy's weights over their sum. Those
+  weights are of blocks already scaled by their share of the filter, so
+  they begin to fall at a block mean of 32 (outer) and 8 (inner), and
+  normalised they pass more of a firefly than Bevy's sum did: 0.86, 0.58
+  and 0.22 of the 1080-row lone texel. Its floor of 1e-6 under the sum:
+  under Karis's weight a bright frame's weights fall below it (a frame of
+  20000 exposed by 256 would leave 3906); the weights are positive within
+  the exposure's bounds, and a block of infinity gives NaN, which the
+  bounded second read already handles. Jimenez's own form, the weighted
+  average of the four samples within each block (as he describes it in the
+  comments under the talk's page): it holds
+  a firefly hardest (0.004 of the lone texel of 1000) and passes 0.15 of a
+  one-texel line of level 20, where Bevy's passed 0.63, so signs, lamps and
+  track lights a few pixels wide would lose most of their halo.
+  Not taken: Filament's rule of no firefly weights under TAA
+  (`PostProcessManager.cpp` 2321), left as Bevy's, always on; and #977's
+  mip 0 scaled with the resolution, which changes the halo's reach and the
+  chain's memory at every size and is not measured here.
+  Rationale: the fix is the average's own definition, and the weight and
+  the exposure are the ones the references use, chosen by what each form
+  passes of a firefly, a thin emitter and a wide one.

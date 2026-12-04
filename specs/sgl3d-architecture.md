@@ -2255,7 +2255,8 @@ last, after everything it may use, and refuses a directive in it.
   directly. Under TAA a frame whose history restarts renders without jitter.
 - **Exposure.** Lighting stays linear HDR to the tone map. One exposure value,
   a 1×1 texture the exposure stage writes and the renderer passes on, feeds
-  FSR and the tone map. Automatic exposure keeps its adapted correction as
+  FSR, bloom's first downsample (its Karis weights and floor, D-113) and the
+  tone map. Automatic exposure keeps its adapted correction as
   history, which takes its target when history restarts and when automatic
   exposure follows a fixed one; that switch remains pending until
   `finish_frame`, so an abandoned encoder cannot consume it. Its weighted log-luminance histogram counts

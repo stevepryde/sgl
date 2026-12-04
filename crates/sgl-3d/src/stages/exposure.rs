@@ -1,4 +1,5 @@
-//! Exposure: the frame's one exposure, which FSR and the tone map read.
+//! Exposure: the frame's one exposure, which FSR, bloom's first downsample
+//! and the tone map read.
 //! Fixed, it is `Exposure::stops`; automatic, it is Bevy's auto exposure
 //! (`exposure.wgsl`): a 64-bin log-luminance histogram of the complete HDR
 //! frame through the metering mask, then its filtered average, the
@@ -369,7 +370,7 @@ impl Exposure {
         &self.exposure
     }
 
-    /// The frame's exposure multiplier, which the tone map reads.
+    /// The frame's exposure multiplier, which bloom and the tone map read.
     pub fn view(&self) -> &wgpu::TextureView {
         &self.exposure_view
     }

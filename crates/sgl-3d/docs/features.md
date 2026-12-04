@@ -612,8 +612,8 @@ every one as a job for the game's worker threads
 - **Exposure** (`FrameInput::exposure`): fixed stops, or automatic exposure
   from a log-luminance histogram with a metering mask, a compensation curve,
   separate brightening and darkening speeds and limits. Near-black pixels
-  position the outlier filter but do not lower the average. FSR and the tone map
-  take the same exposure.
+  position the outlier filter but do not lower the average. FSR, bloom and
+  the tone map take the same exposure.
   [Exposure, bloom and colour grading](../README.md#exposure-bloom-and-colour-grading).
 - **Local exposure** (`FrameInput::local_exposure`): large bright and dark
   regions drawn toward middle grey before the tone map, local detail kept,
@@ -621,7 +621,9 @@ every one as a job for the game's worker threads
   contrasts, off by default.
   [Exposure, bloom and colour grading](../README.md#exposure-bloom-and-colour-grading).
 - **Bloom** (`FrameInput::bloom`): energy-conserving, through a mip chain;
-  bright light scatters, with no threshold.
+  bright light scatters, with no threshold, and a lone pixel far brighter
+  than those around it (a firefly) scatters little, judged as the frame's
+  exposure shows it.
 - **Depth of field** (`Settings::depth_of_field`,
   `FrameInput::depth_of_field`): the frame focused through a thin lens, for
   dialogue and photo views: the game gives the focus distance, f-number and

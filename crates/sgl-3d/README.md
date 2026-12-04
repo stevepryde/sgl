@@ -324,7 +324,7 @@ frame.color_grading = ColorGrading {
 };
 ```
 
-- The frame has one exposure, which FSR and the tone map both read. With
+- The frame has one exposure, which FSR, bloom and the tone map read. With
   `automatic: None` it is `stops`. Otherwise it is Bevy's auto exposure,
   metered from the complete HDR frame at the render size, before
   antialiasing: a 64-bin histogram of log2 luminance (after `stops`) from -8
@@ -362,13 +362,16 @@ frame.color_grading = ColorGrading {
 - Bloom is Bevy's energy-conserving bloom: a mip chain 512 texels high (a
   scene too wide for that, such as a window one pixel tall, takes the
   device's widest texture instead), 13-tap downsamples (the first with a
-  Karis average against fireflies), 3×3 tent upsamples blended level by
-  level, and the result mixed into the scene.
+  Karis average against fireflies, which weighs light as the frame's
+  exposure shows it, automatic exposure included, and keeps a bright area's
+  light whole: D-109), 3×3 tent upsamples blended level by level, and the
+  result mixed into the scene.
   `intensity` is how much light scatters, 0 none; SGL3D shapes the halo with
   Bevy's `Bloom::NATURAL` low-frequency boost and high-pass. Light only
   moves, so emitters bloom by being bright, with no threshold. The chain is
   `Rg11b10Ufloat` where the device renders to it
-  (`graphics_device::features`), else RGBA16F. Timing group `bloom`.
+  (`graphics_device::features`), else RGBA16F. Timing group `bloom`, which
+  holds every pass of the chain.
 - The tone map multiplies by the exposure, applies Bevy's `ColorGrading`
   (hue, white balance, and saturation, contrast and ASC CDL for shadows,
   midtones and highlights), then `Settings::tone_mapping`, followed by the

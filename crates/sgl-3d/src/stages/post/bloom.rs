@@ -3,11 +3,12 @@
 //! completed scene is downsampled into a mip chain whose first level is 512
 //! texels high (Bevy's `max_mip_dimension`; `chain_size` narrows it where
 //! that would be wider than the device allows), each level by a 13-tap filter,
-//! the first with a Karis average; the chain is upsampled back by a 3×3
-//! tent, each level blended into the next finer one by Bevy's blend factor
-//! for it; and the last upsample is mixed into the completed scene at the
-//! scene size.
-use super::inputs::{Inputs, draw, pipeline};
+//! the first with a Karis average in the frame's exposed light (D-113); the
+//! chain is upsampled back by a 3×3 tent, each level blended into the next
+//! finer one by Bevy's blend factor for it; and the last upsample is mixed
+//! into the completed scene at the scene size. Every pass is in the `bloom`
+//! timing group.
+use super::inputs::{Inputs, pipeline, sampled};
 use crate::BloomParameters;
 use crate::shading::gbuffer::COLOR as HDR;
 use crate::view::compile::{Compiled, Compiler, Creation, Creator};
@@ -38,30 +39,25 @@ const LOW_FREQUENCY_BOOST: f32 = 0.7;
 const LOW_FREQUENCY_BOOST_CURVATURE: f32 = 0.95;
 const HIGH_PASS_FREQUENCY: f32 = 1.;
 
-/// `BloomSettings` in `inputs.wgsl`: what bloom's passes read.
+/// `BloomSettings` in `inputs.wgsl`: what bloom's composite reads.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct BloomSettings {
     /// Bevy's blend factor of the last upsample: the share of the completed
     /// scene the bloom replaces.
     composite_blend: f32,
-    /// `exp2(Exposure::stops)`: Bevy's scene is exposed by its camera
-    /// before bloom, so its Karis average and floor see exposed light.
-    exposure: f32,
 }
 
 impl Default for BloomSettings {
     fn default() -> Self {
-        settings(&BloomParameters::default(), 0.)
+        settings(&BloomParameters::default())
     }
 }
 
-/// The settings uniform for the frame's `bloom` with the frame's authored
-/// exposure `stops`.
-pub(crate) fn settings(bloom: &BloomParameters, stops: f32) -> BloomSettings {
+/// The settings uniform for the frame's `bloom`.
+pub(crate) fn settings(bloom: &BloomParameters) -> BloomSettings {
     BloomSettings {
         composite_blend: blend_factor(bloom, 0, MIP_COUNT - 1),
-        exposure: stops.exp2(),
     }
 }
 
@@ -73,7 +69,7 @@ pub(crate) fn mirrors() -> Vec<crate::shading::layout_tests::Mirror> {
         "bloom",
         "BloomSettings",
         BloomSettings,
-        [composite_blend, exposure]
+        [composite_blend]
     )]
 }
 
@@ -178,6 +174,10 @@ pub(super) struct Bloom {
     format: wgpu::TextureFormat,
     targets: Targets,
     scene_size: [u32; 2],
+    /// Group 1 of the first downsample: the frame's exposure.
+    exposure_layout: wgpu::BindGroupLayout,
+    /// The group of the exposure view it was made for.
+    exposure: Option<(wgpu::TextureView, wgpu::BindGroup)>,
 }
 
 struct Pipelines {
@@ -191,6 +191,7 @@ impl Pipelines {
     fn new(
         creator: &Creator<'_>,
         inputs: &wgpu::BindGroupLayout,
+        exposure: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
     ) -> Creation<Self> {
         let shader = creator
@@ -200,6 +201,7 @@ impl Pipelines {
                 source: wgpu::ShaderSource::Wgsl(crate::shading::compose(&[&BLOOM]).into()),
             });
         let input = [Some(inputs)];
+        let exposed = [Some(inputs), Some(exposure)];
         // Bevy's energy-conserving upsample blend: the constant's share of
         // the coarser level over the finer one.
         let blend = wgpu::BlendState {
@@ -214,14 +216,14 @@ impl Pipelines {
                 operation: wgpu::BlendOperation::Add,
             },
         };
-        let pipeline = |entry, format, blend| {
-            pipeline(creator, &input, &shader, entry, &[format], (blend, &[]))
+        let pipeline = |layouts, entry, format, blend| {
+            pipeline(creator, layouts, &shader, entry, &[format], (blend, &[]))
         };
         Creation::array([
-            pipeline(DOWNSAMPLE_FIRST_ENTRY, format, None),
-            pipeline(DOWNSAMPLE_ENTRY, format, None),
-            pipeline(UPSAMPLE_ENTRY, format, Some(blend)),
-            pipeline(COMPOSITE_ENTRY, HDR, None),
+            pipeline(&exposed[..], DOWNSAMPLE_FIRST_ENTRY, format, None),
+            pipeline(&input, DOWNSAMPLE_ENTRY, format, None),
+            pipeline(&input, UPSAMPLE_ENTRY, format, Some(blend)),
+            pipeline(&input, COMPOSITE_ENTRY, HDR, None),
         ])
         .map(|[downsample_first, downsample, upsample, composite]| Self {
             downsample_first,
@@ -249,6 +251,11 @@ impl Bloom {
             format,
             targets: Targets::new(device, format, scene_size, enabled),
             scene_size,
+            exposure_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("bloom exposure"),
+                entries: &[sampled(0, false)],
+            }),
+            exposure: None,
         }
     }
 
@@ -273,89 +280,142 @@ impl Bloom {
         replaced
     }
 
-    /// After `prepare` with bloom on: `completed` down the mip chain and
-    /// back up as `bloom` blends it, then mixed into the combined target,
-    /// which it returns. The composite's blend is `settings(bloom)` in the
-    /// inputs' uniform.
+    /// The group binding `exposure`, made once per view.
+    fn exposure(&mut self, device: &wgpu::Device, exposure: &wgpu::TextureView) -> wgpu::BindGroup {
+        if let Some((held, group)) = &self.exposure
+            && held == exposure
+        {
+            return group.clone();
+        }
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bloom exposure"),
+            layout: &self.exposure_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(exposure),
+            }],
+        });
+        self.exposure = Some((exposure.clone(), group.clone()));
+        group
+    }
+
+    /// After `prepare` with bloom on: `completed`, which the tone map will
+    /// expose by `exposure`, down the mip chain and back up as `bloom`
+    /// blends it, then mixed into the combined target, which it returns.
+    /// The composite's blend is `settings(bloom)` in the inputs' uniform.
+    #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
         (device, compiler): (&wgpu::Device, &Compiler),
         encoder: &mut wgpu::CommandEncoder,
         inputs: &Inputs,
         completed: &wgpu::TextureView,
+        exposure: &wgpu::TextureView,
         bloom: &BloomParameters,
         timing: Option<&crate::timing::GpuTiming>,
     ) -> wgpu::TextureView {
+        let exposure = self.exposure(device, exposure);
         let t = &self.targets;
         let format = self.format;
         // A planning pass that lacks the pipelines leaves the passes out:
         // the combined target is handed on either way.
         let Some(pipelines) = self.pipelines.get(compiler, "bloom", || {
             let layout = inputs.layout().clone();
-            move |creator: &Creator<'_>| Pipelines::new(creator, &layout, format)
+            let exposure = self.exposure_layout.clone();
+            move |creator: &Creator<'_>| Pipelines::new(creator, &layout, &exposure, format)
         }) else {
             return t.combined.clone();
+        };
+        let mut draw = |label, pipeline, groups: &[&wgpu::BindGroup], target, blend| {
+            pass(encoder, timing, label, pipeline, groups, target, blend);
         };
         // Mip passes bind the combined target, which none of them writes, as
         // the group's unread bloom view.
         let group = inputs.group(device, completed, &t.combined);
         draw(
-            encoder,
-            &pipelines.downsample_first,
-            &group,
-            &t.mips[0],
             "bloom first downsample",
-            timing.and_then(|t| t.render_pass("bloom")),
+            &pipelines.downsample_first,
+            &[&group, &exposure],
+            &t.mips[0],
+            None,
         );
         for mip in 1..t.mips.len() {
             let group = inputs.group(device, &t.mips[mip - 1], &t.combined);
             draw(
-                encoder,
-                &pipelines.downsample,
-                &group,
-                &t.mips[mip],
                 "bloom downsample",
+                &pipelines.downsample,
+                &[&group],
+                &t.mips[mip],
                 None,
             );
         }
         let max_mip = t.mips.len() as u32 - 1;
         for mip in (1..t.mips.len()).rev() {
             let group = inputs.group(device, &t.mips[mip], &t.combined);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("bloom upsample"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &t.mips[mip - 1],
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&pipelines.upsample);
-            pass.set_bind_group(0, &group, &[]);
-            let blend = f64::from(blend_factor(bloom, mip as u32, max_mip));
-            pass.set_blend_constant(wgpu::Color {
-                r: blend,
-                g: blend,
-                b: blend,
-                a: blend,
-            });
-            pass.draw(0..3, 0..1);
+            draw(
+                "bloom upsample",
+                &pipelines.upsample,
+                &[&group],
+                &t.mips[mip - 1],
+                Some(blend_factor(bloom, mip as u32, max_mip)),
+            );
         }
         let group = inputs.group(device, completed, &t.mips[0]);
         draw(
-            encoder,
-            &pipelines.composite,
-            &group,
-            &t.combined,
             "bloom composite",
-            timing.and_then(|t| t.render_pass("bloom")),
+            &pipelines.composite,
+            &[&group],
+            &t.combined,
+            None,
         );
         t.combined.clone()
     }
+}
+
+/// One full-screen pass of `pipeline` into `target` with `groups`, over what
+/// the target holds by the blend constant `blend` where one is given, in the
+/// `bloom` timing group.
+fn pass(
+    encoder: &mut wgpu::CommandEncoder,
+    timing: Option<&crate::timing::GpuTiming>,
+    label: &str,
+    pipeline: &wgpu::RenderPipeline,
+    groups: &[&wgpu::BindGroup],
+    target: &wgpu::TextureView,
+    blend: Option<f32>,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        timestamp_writes: timing.and_then(|t| t.render_pass("bloom")),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: if blend.is_some() {
+                    wgpu::LoadOp::Load
+                } else {
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                },
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
+    pass.set_pipeline(pipeline);
+    for (index, group) in groups.iter().enumerate() {
+        pass.set_bind_group(index as u32, *group, &[]);
+    }
+    if let Some(blend) = blend {
+        let blend = f64::from(blend);
+        pass.set_blend_constant(wgpu::Color {
+            r: blend,
+            g: blend,
+            b: blend,
+            a: blend,
+        });
+    }
+    pass.draw(0..3, 0..1);
 }
 
 #[cfg(test)]

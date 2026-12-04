@@ -528,7 +528,7 @@ pub(super) fn finish_view(
     if effective.composite.heat {
         transparent.encode_heat(&mut ctx, &targets.composite);
     }
-    // The frame's one exposure, which FSR and the tone map read.
+    // The frame's one exposure, which FSR, bloom and the tone map read.
     exposure.encode(&mut ctx, &targets.composite);
     let completed_kind = antialiasing.encode(&mut ctx, post_fx.as_deref_mut(), exposure.texture());
     if antialiasing.take_failure() {

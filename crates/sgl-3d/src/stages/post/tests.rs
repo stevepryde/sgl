@@ -40,7 +40,6 @@ pub(super) fn look(exposure: &wgpu::TextureView) -> Look<'_> {
         std::sync::LazyLock::new(Default::default);
     Look {
         exposure,
-        stops: 0.,
         bloom: &BLOOM,
         grading: &GRADING,
         tone_mapping: crate::settings::ToneMapping::default(),
@@ -1105,7 +1104,6 @@ fn infinite_scene_texels_present_finite_as_each_curves_white() {
                         },
                         Look {
                             exposure: &exposure,
-                            stops: 0.,
                             bloom: &bloom,
                             grading: &grading,
                             tone_mapping,

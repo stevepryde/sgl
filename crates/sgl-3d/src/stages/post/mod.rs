@@ -1,4 +1,5 @@
-//! Post: bloom, then local exposure's base where the frame asks for it
+//! Post: bloom, whose first downsample weighs the scene as the frame's
+//! exposure shows it, then local exposure's base where the frame asks for it
 //! (`local_exposure`), then tone mapping with the frame's exposure, local
 //! exposure and colour grading, dithered to the output; where SMAA runs (or stands in for TAA
 //! that did not run), tone mapping at the scene size, SMAA, then the
@@ -71,8 +72,6 @@ struct Presentation {
 struct Look<'a> {
     /// The frame's exposure multiplier.
     exposure: &'a wgpu::TextureView,
-    /// `Exposure::stops`, which bloom's first downsample takes.
-    stops: f32,
     bloom: &'a crate::BloomParameters,
     grading: &'a crate::ColorGrading,
     tone_mapping: crate::settings::ToneMapping,
@@ -189,7 +188,6 @@ impl Post {
         };
         let look = Look {
             exposure,
-            stops: ctx.input.exposure.stops,
             bloom: &ctx.input.bloom,
             grading: &ctx.input.color_grading,
             tone_mapping: ctx.effective.tone_mapping,
@@ -232,13 +230,14 @@ impl Post {
                 queue,
                 &self.inputs.settings,
                 0,
-                bytemuck::bytes_of(&bloom::settings(look.bloom, look.stops)),
+                bytemuck::bytes_of(&bloom::settings(look.bloom)),
             );
             self.bloom.encode(
                 (device, compiler),
                 encoder,
                 &self.inputs,
                 completed,
+                look.exposure,
                 look.bloom,
                 timing,
             )
