@@ -35,12 +35,16 @@ THE SOFTWARE.
 // centre receives shadows, come from the group's memory once its threads
 // have filled it, where upstream reads both again from the caller (225
 // and 229), two of a thread's fourteen loads (D-118). The caller reads linear depth,
-// 0 for the sky, so the depth is not linearised through the inverse
-// projection, and a sky neighbour, and the centre, are skipped, where
-// upstream weighs them by zero. Whether a pass writes a cleared tile is
-// the caller's (FilterSoftShadowsPass's `write_cleared`), where upstream's
-// second pass of three skips it, so that a chain of other lengths ends in
-// a pass that writes it. The loops' literal bounds are named (AR-12).
+// so the depth is not linearised through the inverse projection, and a
+// sky neighbour, and the centre, are skipped, where upstream weighs them
+// by zero; a neighbour is the sky where the caller says so of its depth
+// (FFX_DNSR_Shadows_IsShadowReciever), where upstream tests its projected
+// depth against 0 and 1, which a linear depth's sign does not say: behind
+// an orthographic camera's plane a receiver's is negative (D-134). Whether
+// a pass writes a cleared tile is the caller's (FilterSoftShadowsPass's
+// `write_cleared`), where upstream's second pass of three skips it, so
+// that a chain of other lengths ends in a pass that writes it. The loops'
+// literal bounds are named (AR-12).
 // The caller's lanes (traced_denoise_lanes_*.wgsl: the FfxDnsr* types) are
 // the slots filtered together, a lane each, where upstream filters one
 // light a dispatch: the input, the shadow similarity, the sums and the
@@ -203,9 +207,9 @@ fn FFX_DNSR_Shadows_DenoiseFromGroupSharedMemory(did:vec2<u32>,gtid:vec2<u32>,de
 
    var depth_neigh=FFX_DNSR_Shadows_LoadDepthFromGroupSharedMemory(gtid_idx);
 
-   // Zero weight for sky pixels, whose linear depth reads as 0, and the
-   // centre, already summed.
-   if (x==0 && y==0) || depth_neigh<=0. {
+   // Zero weight for sky pixels, by the caller's reading of the depth it
+   // gives them, and the centre, already summed.
+   if (x==0 && y==0) || !FFX_DNSR_Shadows_IsShadowReciever(depth_neigh) {
     continue;
    }
 

@@ -4082,3 +4082,71 @@ Use the [current specs](README.md) for implementation and the
   price of a test on every coated lobe; it was not measured.
   Rationale: the same image for less, and a setting-free change is only
   taken where every case measured gains or holds (RD-2).
+- **D-134** Decision, 2026-12-05 (#1006): the ray-traced shadow denoiser
+  takes a receiver's linear depth as a depth whatever its sign. It departs
+  from AMD's FidelityFX shadow denoiser (d7dfecb) in three lines and from
+  the callbacks SGL3D supplies it in two, each of which held only for a
+  receiver in front of the camera, as every receiver of a perspective
+  projection is. An orthographic camera's near plane may lie behind it
+  (the cascades and the clustered lights then start there), and the
+  receivers between the plane and the camera hold negative linear depths.
+  Before. `FFX_DNSR_Shadows_IsDisoccluded` ended in
+  `!(linear_depth > 0) || |stored − expected| / expected >= tolerance`,
+  the first term because SGL3D's callback gave 0 for a surface with no
+  expected depth (an invalid depth motion) and the second upstream's, so a
+  receiver behind the plane was disoccluded in every frame and its moments
+  restarted; the filter skipped a neighbour whose depth was at most 0,
+  upstream's test of a projected depth carried onto the linear depth
+  SGL3D reads, with the sky written as 0, so those receivers took nothing
+  from each other either; and the tolerance's view vector ran toward the
+  eye (`FFX_DNSR_Shadows_GetEye`), which lies in front of a receiver behind
+  the plane, so every normal there read as facing away and the tolerance
+  stood at its widest, 10%.
+  Now. No surface is the sky's depth alone (`TRACED_SKY_DEPTH`, which the
+  trace already recorded and the denoiser's callbacks turned into 0): the
+  passes know a receiver by `traced_holds_receiver` of the depth they read,
+  the filter's neighbours included. The expected-depth callback returns
+  the depth and whether the surface has one
+  (`FFX_DNSR_Shadows_PreviousLinearDepth`). The test is
+  `|stored − expected| >= tolerance · |expected|`: the tolerance is a share
+  of the depth's magnitude, and the two depths are still compared as they
+  are, so a surface behind the plane is not taken for one as far in front
+  of it. The view vector is the caller's
+  (`FFX_DNSR_Shadows_GetViewDirection`): toward the eye where the view rays
+  meet there, and along the camera's axis under any other projection,
+  whose rays are parallel. D-118's accepted limit, a receiver exactly on
+  an orthographic camera's plane reading as none, goes with the encoding.
+  Measured in `stages/shadows/traced/tests/history.rs`, 128×128, on an
+  Apple M5 (Metal).
+  `receivers_behind_an_orthographic_camera_s_plane_are_denoised_as_those_in_front`
+  (the floor and the grate, still, under a soft sun and a soft point
+  light, six frames, an orthographic camera looking straight down with its
+  eye 9 m above the floor and again 20 m below it with its near plane 40 m
+  behind, the same picture): before, no texel of 4096 behind the plane
+  carried its moments (the highest sample count 0.93) where 4094 in front
+  did (5.82), and with the moments alone repaired no texel of a camera
+  cut's frame was filtered from its neighbours where 4095 in front were;
+  after, 4094 and 4094 for the sun and 4096 and 4096 for the light, the
+  same highest counts, 4095 and 4095 filtered (3509 and 3509 for the
+  light), and the two views' masks differ at 1 and 2 texels, by at most
+  2/255.
+  `an_orthographic_camera_s_depth_tolerance_is_a_hundredth_of_the_depth_s_magnitude`
+  (a lid over the floor moves away): with the view vector toward the eye,
+  the floor revealed 2.55% of its depth behind the lid, 20 m behind the
+  plane, took the lid's moments at all 2776 of its texels, and with the
+  camera's axis at none; with the plane midway between the lid and the
+  floor, depths compared by magnitude would take them at all 2776, and
+  compared as they are none does; a lid 0.5% in front is the floor to the
+  1%, as under a perspective camera.
+  A perspective frame takes the same test with the division multiplied
+  through; the stage's other tests, their exact comparisons included, pass
+  as they did.
+  Not taken: a tolerance scale for orthographic cameras that does not
+  depend on the distance from the camera's plane. As it stands the
+  tolerance falls to nothing at the plane and the same picture keeps more
+  or less history by where along its axis the eye is placed (#1008, with
+  its measurement); NRD's frustum size is the reference to port there, and
+  it changes the rule for every orthographic camera, not only the
+  receivers this decision repairs.
+  Rationale: a depth's sign is no fact about whether a surface is there,
+  and each of upstream's lines is kept wherever its assumption holds.

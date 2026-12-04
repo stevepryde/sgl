@@ -5,7 +5,8 @@
 //! its depth now plus the G-buffer's depth motion, matches the stage's own
 //! last-frame depth, and rejects it where it does not, within a tolerance
 //! that widens to a tenth of the depth and no further (the register's
-//! S-18).
+//! S-18), behind an orthographic camera's plane, where a receiver's depth
+//! is negative, as in front of it (D-134).
 //!
 //! The signal that shows history is the denoiser's temporal sample count
 //! (`carried`), which exceeds 1 only where a pixel took its previous
@@ -45,15 +46,22 @@ fn sun() -> DirectionalLight {
     }
 }
 
-/// A camera looking straight down from `height` over the origin, with
-/// `projection`.
+/// A camera looking straight down from `height` over the origin, above the
+/// floor or below it, with `projection`.
 fn looking_down(height: f32, projection: Mat4) -> Camera {
     let eye = Vec3::new(0., height, 0.);
     Camera {
-        view: glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::NEG_Z),
+        view: glam::camera::rh::view::look_at_mat4(eye, eye - Vec3::Y, Vec3::NEG_Z),
         projection,
         eye,
     }
+}
+
+/// An orthographic projection `half` metres to each side, from `near`
+/// metres along the view, behind the camera's plane where negative, to
+/// `far`.
+fn orthographic(half: f32, near: f32, far: f32) -> Mat4 {
+    glam::camera::rh::proj::directx::orthographic(-half, half, -half, half, far, near)
 }
 
 // Plausible defect: the expected previous depth taken from the camera's
@@ -167,10 +175,7 @@ fn still_scenery_keeps_its_shadow_history_as_the_camera_travels_toward_it() {
     let start = HEIGHT + TRAVEL;
     let projections = [
         ("perspective", crate::perspective(0.9, 1., 0.1)),
-        (
-            "orthographic",
-            glam::camera::rh::proj::directx::orthographic(-4.5, 4.5, -4.5, 4.5, 100., 0.1),
-        ),
+        ("orthographic", orthographic(4.5, 0.1, 100.)),
     ];
     for (name, projection) in projections {
         let [one, two, three] = decoys(Vec3::new(0., start, 0.));
@@ -516,6 +521,244 @@ fn changing_shadow_coverage_keeps_variance_bounded() {
             assert!(
                 deviation_sum <= 0.251 * count + 0.001,
                 "frame {frame}: deviation sum {deviation_sum} for effective count {count}"
+            );
+        }
+    }
+}
+
+/// The soft light over the grate: the watched light with a radius, whose
+/// penumbrae, 0.15 m wide on the floor, join the stripes it casts 0.3 m
+/// apart, so that no tile of the floor under the grate is all lit or all
+/// shadowed, which would reset its moments every frame (S-23).
+fn soft() -> Light {
+    Light {
+        shape: LightShape::Point { radius: 0.3 },
+        ..watched(-0.3, Vec3::ZERO)
+    }
+}
+
+/// The sun over the grate with a disc, soft as `soft` is.
+fn soft_sun() -> DirectionalLight {
+    DirectionalLight {
+        angular_diameter: 0.12,
+        ..sun()
+    }
+}
+
+// Plausible defects: a linear depth at or below 0 read as no surface (the
+// sky's encoding, or an invalid depth motion's), so that receivers behind
+// an orthographic camera's plane, whose near plane may lie behind it, never
+// take their previous moments (S-18) and are passed over by the filters as
+// sky neighbours; and the relative tolerance divided by a signed depth,
+// which no difference is below. The scene is still: the floor and the
+// grate under the soft sun (slot 0) and the soft light (slot 1), seen
+// straight down over 5 m, within the grate's shadow, by an orthographic
+// camera. The oracle is the same camera moved along its view axis, which
+// an orthographic projection draws the same picture from: its eye 9 m
+// above the floor with the scene in front of it, where the receivers'
+// depths are positive, against its eye 20 m below the floor with its near
+// plane 40 m behind it, where they are all negative. From behind the
+// plane the denoiser must carry the moments the view in front carries and
+// leave the mask it leaves. That the filters weigh the receivers about a
+// pixel shows in a camera cut's frame, which holds no history: a texel
+// filtered from none of its neighbours holds its own ray, 6% of it at
+// most the neighbourhood's clamp (S-20, S-22), so a byte of 16 at most or
+// 236 at least after the contrast recovery, and only the filters put a
+// texel between.
+#[test]
+fn receivers_behind_an_orthographic_camera_s_plane_are_denoised_as_those_in_front() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let size = [128, 128];
+    let texels = (size[0] / 2 * size[1] / 2) as usize;
+    let settings = settings(true);
+    // What the last of six frames left, by the camera: the first frame's
+    // mask (a camera cut's), the last's, and each slot's sample counts.
+    let frames = |camera: Camera| {
+        let (mut scene, ids) = scene(gpu, 6., &grate(), &[soft()]);
+        let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+        let mut input = input(camera, Some(soft_sun()));
+        input.camera_cut = true;
+        let cut = render(gpu, &mut renderer, &mut scene, &input, &settings);
+        input.camera_cut = false;
+        for _ in 0..4 {
+            advance(gpu, &mut renderer, &mut scene, &input, &settings);
+        }
+        let last = render(gpu, &mut renderer, &mut scene, &input, &settings);
+        assert_eq!(last.slot(ids[0].index() as u32), 1);
+        let drawn = last.depth.iter().filter(|&&z| z > 0.).count();
+        assert_eq!(drawn, last.depth.len(), "the view is all receivers");
+        let counts = [0, 1].map(|slot| sample_counts(gpu, &renderer, slot));
+        (cut, last, counts)
+    };
+    let in_front = looking_down(HEIGHT, orthographic(2.5, 0.1, 100.));
+    let behind = looking_down(-20., orthographic(2.5, -40., 1.));
+    let (front_cut, front_last, front_counts) = frames(in_front);
+    let (cut, last, counts) = frames(behind);
+    // The even pixels, which the upsample gives their own texel's value.
+    let even = || {
+        (0..size[1])
+            .step_by(2)
+            .flat_map(|y| (0..size[0]).step_by(2).map(move |x| [x, y]))
+    };
+    for (light, slot) in [("sun", 0), ("soft light", 1)] {
+        let carried = |counts: &[f32]| counts.iter().filter(|&&count| count > 1.).count();
+        let highest = |counts: &[f32]| counts.iter().copied().fold(0., f32::max);
+        let (front_carried, front_highest) =
+            (carried(&front_counts[slot]), highest(&front_counts[slot]));
+        // The control: in front of the plane the whole view carries its
+        // moments through the six frames.
+        assert!(
+            front_carried * 10 > texels * 9 && front_highest > 4.,
+            "{light}: in front of the camera's plane only {front_carried} of {texels} texels \
+             carried their moments, to a count of {front_highest}"
+        );
+        let (behind_carried, behind_highest) = (carried(&counts[slot]), highest(&counts[slot]));
+        assert!(
+            behind_carried.abs_diff(front_carried) * 100 <= texels
+                && (behind_highest - front_highest).abs() < 0.1,
+            "{light}: behind the camera's plane {behind_carried} of {texels} texels carried \
+             their moments, to a count of {behind_highest}; in front {front_carried}, to \
+             {front_highest}"
+        );
+        // The filters: a cut frame's texels between a ray's two values.
+        let between = |observed: &Observed| {
+            even()
+                .filter(|&pixel| (17..236).contains(&observed.mask(slot, pixel)))
+                .count()
+        };
+        let (front_between, behind_between) = (between(&front_cut), between(&cut));
+        assert!(
+            front_between * 4 > texels,
+            "{light}: in front of the camera's plane the filters put only {front_between} of \
+             {texels} texels between a ray's two values"
+        );
+        assert!(
+            behind_between.abs_diff(front_between) * 100 <= texels,
+            "{light}: behind the camera's plane the filters put {behind_between} of {texels} \
+             texels between a ray's two values; in front {front_between}"
+        );
+        // The mask itself, after the six frames: the two views' rays leave
+        // positions that differ by rounding alone.
+        let differing = even()
+            .filter(|&pixel| {
+                last.mask(slot, pixel)
+                    .abs_diff(front_last.mask(slot, pixel))
+                    > 2
+            })
+            .count();
+        assert!(
+            differing * 100 <= texels,
+            "{light}: the mask behind the camera's plane differs from the one in front at \
+             {differing} of {texels} texels"
+        );
+    }
+}
+
+// Plausible defects, once a depth behind an orthographic camera's plane is
+// a depth: every such receiver keeping its history whatever stood there
+// (the test dropped with the sign), the tolerance taken from a signed
+// depth (negative, which every difference exceeds), the two depths
+// compared by their magnitudes (a surface as far behind the plane as
+// another is in front taken for it), and the tolerance's view vector
+// taken from the eye, which lies in front of a receiver behind the plane
+// and so reads every normal there as facing away, the tolerance's 10%
+// (S-18). A lid over the floor moves away, below it, and the floor it
+// reveals across the whole view has no history of its own there. The
+// depth the floor's history holds is the lid's: with the eye 9 m above
+// the floor, 5.7% short of the floor's own, which upstream's 1% rejects;
+// with the eye 20 m below it, 2.55% of its magnitude beyond, which 1%
+// rejects and 10% keeps; with the lid 0.1 m over the floor, 0.5%, which is
+// the floor to 1%, as two surfaces that close are to a perspective
+// camera; and with the camera's plane midway between a lid and the floor
+// 0.5 m apart, the lid 0.25 m behind it and the floor 0.25 m in front,
+// twice the floor's depth away. The control is the frame before the lid
+// moves, whose own moments it carries wherever it stands.
+#[test]
+fn an_orthographic_camera_s_depth_tolerance_is_a_hundredth_of_the_depth_s_magnitude() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let size = [128, 128];
+    // The eye's height, the near and far planes, the height of the lid's
+    // top over the floor, and whether the floor takes the lid's moments.
+    let cases = [
+        ("in front", HEIGHT, 0.1, 100., 0.51, false),
+        ("behind", -20., -40., 1., 0.51, false),
+        ("behind, within 1%", -20., -40., 1., 0.1, true),
+        ("either side", 0.25, -40., 1., 0.5, false),
+    ];
+    for (name, height, near, far, top, kept) in cases {
+        let [one, two, three] = decoys(Vec3::new(0., HEIGHT, 0.));
+        let (mut scene, ids) = scene(
+            gpu,
+            6.,
+            &grate(),
+            &[one, two, three, watched(-0.3, Vec3::ZERO)],
+        );
+        let key = ids[3].index() as u32;
+        // The lid, a slab 2 cm thick.
+        let cube = scene
+            .add_asset(&device, &queue, test_support::cube())
+            .unwrap()
+            .model;
+        let lid = |top: f32| InstanceState {
+            pose: Mat4::from_scale_rotation_translation(
+                Vec3::new(12., 0.02, 12.),
+                Quat::IDENTITY,
+                Vec3::new(0., top - 0.01, 0.),
+            ),
+            ..InstanceState::new(cube)
+        };
+        let lid_id = scene
+            .add_instance(&device, &queue, lid(top), Mobility::Moving)
+            .unwrap();
+        let camera = looking_down(height, orthographic(4.5, near, far));
+        let settings = settings(true);
+        let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+        let mut input = input(camera, None);
+        for index in 0..2 {
+            scene.set_instance(&queue, lid_id, lid(top)).unwrap();
+            input.camera_cut = index == 0;
+            let observed = render(gpu, &mut renderer, &mut scene, &input, &settings);
+            assert_eq!(
+                observed.slot(key),
+                4,
+                "the decoys outrank the watched light"
+            );
+        }
+        let moments = carried(gpu, &renderer, 4);
+        assert!(
+            moments > 100,
+            "{name}: the lid's moments carried over at only {moments} texels"
+        );
+        scene.set_instance(&queue, lid_id, lid(-50.)).unwrap();
+        input.camera_cut = false;
+        let revealed = render(gpu, &mut renderer, &mut scene, &input, &settings);
+        // The revealed floor's texels, not the grate's bars over it.
+        let counts = sample_counts(gpu, &renderer, 4);
+        let width = size[0] / 2;
+        let floor = floor_texels(&revealed, &camera);
+        let took = floor
+            .iter()
+            .filter(|([x, y], _)| counts[(y / 2 * width + x / 2) as usize] > 1.)
+            .count();
+        assert!(floor.len() > 1000, "{name}: {} floor texels", floor.len());
+        if kept {
+            assert!(
+                took > 100,
+                "{name}: the floor took the lid's moments at only {took} of {} texels",
+                floor.len()
+            );
+        } else {
+            assert_eq!(
+                took,
+                0,
+                "{name}: the revealed floor took the lid's moments at {took} of {} texels",
+                floor.len()
             );
         }
     }

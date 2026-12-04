@@ -384,7 +384,8 @@ impl TracedShadows {
             .map_or(history.camera.view, |previous| previous.view);
         let eye = ctx.input.camera.eye;
         // The G-buffer's depth motion is the change of clip w, the view
-        // depth where the projection's w row is (0, 0, -1, 0).
+        // depth where the projection's w row is (0, 0, -1, 0), a
+        // perspective projection, whose view rays meet at the eye.
         let depth_motion = ctx.input.camera.projection.row(3) == glam::Vec4::new(0., 0., -1., 0.);
         crate::counters::write_buffer(
             ctx.queue,

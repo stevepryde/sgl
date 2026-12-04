@@ -2929,17 +2929,26 @@ discard nothing a returning light could use, and the uniform-tile resets of movi
   reprojected pixel with the depth the pixel's surface is expected to have had from the last
   frame's camera (its linear depth plus the G-buffer's depth motion, M-2; the camera's
   reprojection of its point under an orthographic projection; none where the depth motion is
-  invalid). Where it has none, or `|stored − expected| / expected` is at least
-  `mix(0.01, 0.1, saturate(1 − dot(view, N))⁸)`, N the tracing pixel's shading normal (1% of
-  the depth facing the view, 10% edge on and wherever N faces away from the view), it discards
-  the previous moments over that tracing pixel, for every lane: the sample count becomes 1, the
-  variance is boosted fifteenfold, and the blend takes about 94% of the current single ray. Accumulation resumes when the test passes, reaching its
-  0.05 floor 8 frames later.
+  invalid, which the stage says beside the depth). Where it has none, or `|stored − expected|`
+  is at least `mix(0.01, 0.1, saturate(1 − dot(view, N))⁸) · |expected|`, N the tracing pixel's
+  shading normal and `view` the unit vector back along its view ray, toward the eye under a
+  perspective projection and along the camera's axis under an orthographic one (1% of the
+  depth's magnitude facing the view, 10% edge on and wherever N faces away from the view), it
+  discards the previous moments over that tracing pixel, for every lane: the sample count
+  becomes 1, the variance is boosted fifteenfold, and the blend takes about 94% of the current
+  single ray. Accumulation resumes when the test passes, reaching its 0.05 floor 8 frames
+  later. A linear depth is a depth whatever its sign: an orthographic camera's near plane may
+  lie behind it, and the receivers between the two hold negative depths. The only depth that
+  is no surface is the sky's (`TRACED_SKY_DEPTH`), which a texel the trace found no receiver
+  at stores, and which is within no receiver's tolerance.
 - **Raised by.** Disocclusions: a surface revealed behind one more than about 1% of its depth
   nearer (10% where it is seen edge on or its shading normal faces away); the background at a
-  moving occluder's edge (S-19); a surface on or behind the previous camera. Under an orthographic camera, a surface moving along the view axis.
+  moving occluder's edge (S-19); under a perspective camera, a surface on or behind the previous
+  camera. Under an orthographic camera, a surface moving along the view axis.
 - **Stays triggered while.** Nothing in steady play: a vehicle the camera follows and still scenery
-  under camera travel keep their moments.
+  under camera travel keep their moments. Under an orthographic camera the depth is the distance
+  from the camera's plane, so the tolerance falls to nothing there: receivers near the plane
+  restart while the camera or they move (#1008).
 - **Source.** AMD FidelityFX Denoiser `ffx_denoiser_shadows_tileclassification.h`
   (`FFX_DNSR_Shadows_IsDisoccluded`), modified: upstream, and Wicked Engine's
   `rtshadow_denoise_tileclassificationCS.hlsl` through the camera reprojection matrix it supplies,
@@ -2953,17 +2962,25 @@ discard nothing a returning light could use, and the uniform-tile resets of movi
   shading normal facing away from the view, a normal map's tilt on a surface seen at a grazing
   angle, widened the tolerance to 231% of the depth at a dot of −0.5 and 23 times the depth at −1,
   and a surface revealed there kept the moments of whatever had covered it; SGL3D holds it at
-  edge on's 10% ([D-118](decisions.md)). Code:
+  edge on's 10% ([D-118](decisions.md)). Upstream divides the difference by the expected depth,
+  takes the view vector toward the eye, and SGL3D's callback gave a depth of 0 for none, all of
+  which hold only in front of the camera: a receiver behind an orthographic camera's plane never
+  kept its moments. SGL3D says whether a surface has an expected depth apart from its value,
+  takes the tolerance from its magnitude and the view vector along the pixel's view ray
+  ([D-134](decisions.md)). Code:
   `src/stages/shadows/traced/ffx_denoiser_shadows_tileclassification.wgsl`
   (`FFX_DNSR_Shadows_IsDisoccluded`), `src/stages/shadows/traced/traced_denoise_tileclassification.wgsl`
-  (`FFX_DNSR_Shadows_GetPreviousLinearDepth`), `src/stages/shadows/traced/traced_common.wgsl`
-  (`traced_previous_depth`).
+  (`FFX_DNSR_Shadows_GetPreviousLinearDepth`, `FFX_DNSR_Shadows_GetViewDirection`),
+  `src/stages/shadows/traced/traced_common.wgsl` (`traced_previous_depth`, `TRACED_SKY_DEPTH`).
 - **Guard.** `a_surface_the_camera_follows_keeps_its_shadow_history`,
   `still_scenery_keeps_its_shadow_history_as_the_camera_travels_toward_it`,
   `a_surface_revealed_behind_a_near_one_takes_no_history`
   (`src/stages/shadows/traced/tests/history.rs`), each for slot 0 and slot 4; the tolerance's
   10% bound, `a_normal_facing_away_from_the_view_widens_the_depth_tolerance_to_a_tenth_and_no_further`
-  (the same file), for slot 1 and slot 4.
+  (the same file), for slot 1 and slot 4; behind an orthographic camera's plane,
+  `receivers_behind_an_orthographic_camera_s_plane_are_denoised_as_those_in_front` (slots 0 and 1)
+  and `an_orthographic_camera_s_depth_tolerance_is_a_hundredth_of_the_depth_s_magnitude` (slot 4,
+  the same file).
 - **Status.** Rule.
 
 #### S-19 Velocity of the nearest depth in the quad

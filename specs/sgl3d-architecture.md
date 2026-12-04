@@ -1450,7 +1450,14 @@ last, after everything it may use, and refuses a directive in it.
   whose depth motion is 0; none where the depth motion is invalid), within
   AMD's tolerance (`IsDisoccluded`: 1% of it, rising to 10% as the
   surface turns edge on, and held there where its shading normal faces
-  away from the view, which upstream leaves unbounded, D-118). Upstream's denoiser reprojects the point through
+  away from the view, which upstream leaves unbounded, D-118). A linear
+  depth is a depth whatever its sign, as behind an orthographic camera's
+  plane, where its near plane may lie: no surface is the sky's depth
+  alone, whether a surface has an expected depth is said apart from it,
+  the tolerance is a share of its magnitude, and the view its normal is
+  weighed against runs along the pixel's view ray, the camera's axis under
+  an orthographic projection, where upstream's lines hold in front of a
+  perspective camera only (D-134). Upstream's denoiser reprojects the point through
   the camera alone, which rejects the moments of a surface the camera
   follows. The upsample weights the four half-resolution texels by
   linear depth against the full-resolution pixel's (`_upsampleCS.hlsl`

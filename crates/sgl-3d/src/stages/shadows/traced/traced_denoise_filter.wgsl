@@ -22,7 +22,8 @@
 // depth and normals the trace's copies at the tracing resolution
 // (traced_denoise_common.wgsl): the depth linear already, so AMD's
 // linearisation through the inverse projection is not applied, and a
-// pixel the trace found nothing lit at reading as the sky, 0; the tile's
+// pixel the trace found nothing lit at reading as the sky, whose depth no
+// receiver holds (TRACED_SKY_DEPTH); the tile's
 // metadata read by the group's first thread and taken by every thread
 // through workgroupUniformLoad, which synchronises the group, where each
 // thread stored its own read of it to the group's memory at once; and the
@@ -59,7 +60,7 @@ fn FFX_DNSR_Shadows_GetDepthSimilaritySigma()->f32 {
  return 1.;
 }
 
-// Linear, 0 for the sky and unlit pixels.
+// Linear, the sky's for the sky and unlit pixels.
 fn FFX_DNSR_Shadows_ReadDepth(p:vec2<i32>)->f32 {
  return traced_denoise_linear_depth(vec2<u32>(p));
 }
@@ -70,7 +71,7 @@ fn FFX_DNSR_Shadows_ReadNormals(p:vec2<i32>)->vec3<f32> {
 // Whether the pixel of linear depth `depth` (FFX_DNSR_Shadows_ReadDepth)
 // receives shadows.
 fn FFX_DNSR_Shadows_IsShadowReciever(depth:f32)->bool {
- return traced_denoise_receives(depth);
+ return traced_holds_receiver(depth);
 }
 
 // The lanes' mean and variance, packed as the scratch holds them

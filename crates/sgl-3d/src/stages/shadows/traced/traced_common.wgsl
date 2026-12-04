@@ -25,11 +25,15 @@ struct TracedParams {
  seed:u32,
  // 1 where the projection's clip w is the view depth (a perspective
  // projection), so the G-buffer's depth motion is a receiver's change of
- // linear depth; 0 where it carries none (an orthographic projection,
- // whose depth motion is 0).
+ // linear depth and the view rays meet at the eye; 0 where it carries none
+ // (an orthographic projection, whose depth motion is 0 and whose view
+ // rays run along the camera's axis).
  depth_motion:u32,
 }
-// The linear depth a texel the G-buffer drew nothing at records.
+// The linear depth a texel the G-buffer drew nothing at records, which no
+// receiver holds under any projection. A receiver's linear depth says
+// nothing else about it: it is negative between an orthographic camera and
+// a near plane behind it, and 0 on that camera's plane.
 const TRACED_SKY_DEPTH:f32=1e30;
 // Whether a tracing texel of linear depth `depth` holds a receiver: not the
 // sky, nor a pixel the G-buffer drew nothing lit at, which the trace
@@ -75,6 +79,13 @@ fn traced_position(uv:vec2<f32>,z:f32)->vec3<f32> {
 fn traced_linear_depth(position:vec3<f32>)->f32 {
  return -(traced.view*vec4(position,1.)).z;
 }
+// The linear depth a receiver had from the last submitted frame's view,
+// and whether it had one: no value of the depth says it had none, a
+// receiver's being of either sign (TRACED_SKY_DEPTH).
+struct TracedPreviousDepth {
+ depth:f32,
+ known:bool,
+}
 // The linear depth that the receiver of linear depth `depth` at world
 // `position` had from the last submitted frame's view, which the
 // denoiser's tile classification compares with the stage's own last-frame
@@ -82,15 +93,17 @@ fn traced_linear_depth(position:vec3<f32>)->f32 {
 // (gbuffer.wgsl; NRD's viewZprev = viewZ + motion.z), which holds the
 // camera's travel and the surface's own, so a surface the camera follows
 // keeps its history as a still one does, as ambient occlusion's temporal
-// pass and the reflections take it; 0, no history, where that depth motion
-// is invalid (on or behind the previous camera). Under a projection whose
-// clip w is no view depth (TracedParams.depth_motion 0, orthographic), the
-// camera's reprojection of `position`, right for still surfaces alone.
-fn traced_previous_depth(depth:f32,motion:vec4<f32>,position:vec3<f32>)->f32 {
+// pass and the reflections take it; none, no history, where that depth
+// motion is invalid (on or behind the previous camera). Under a projection
+// whose clip w is no view depth (TracedParams.depth_motion 0,
+// orthographic), the camera's reprojection of `position`, right for still
+// surfaces alone, which every receiver has, behind the previous camera's
+// plane as in front of it.
+fn traced_previous_depth(depth:f32,motion:vec4<f32>,position:vec3<f32>)->TracedPreviousDepth {
  if traced.depth_motion==0u {
-  return -(traced.previous_view*vec4(position,1.)).z;
+  return TracedPreviousDepth(-(traced.previous_view*vec4(position,1.)).z,true);
  }
- return select(0.,depth+motion.z,motion.w>0.);
+ return TracedPreviousDepth(depth+motion.z,motion.w>0.);
 }
 // A word's four slots' visibility: word w holds the slots of the mask's
 // layer w (shadow_mask_layer_slots), channel i's in bits 8i to 8i + 7, so

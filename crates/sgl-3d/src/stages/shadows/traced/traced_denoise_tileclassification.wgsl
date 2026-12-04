@@ -71,8 +71,17 @@ fn FFX_DNSR_Shadows_GetBufferDimensions()->vec2<u32> {
 fn FFX_DNSR_Shadows_GetInvBufferDimensions()->vec2<f32> {
  return traced.reduced.zw;
 }
-fn FFX_DNSR_Shadows_GetEye()->vec3<f32> {
- return traced.eye.xyz;
+// The unit vector from `world_position` back along its pixel's view ray:
+// toward the eye where the rays meet there (a projection whose clip w is
+// the view depth, TracedParams.depth_motion), and along the camera's axis
+// under any other, an orthographic camera's rays being parallel. Its eye
+// lies on one of them alone, and in front of the receivers behind its
+// plane, which a vector toward it reads as facing away from the view.
+fn FFX_DNSR_Shadows_GetViewDirection(world_position:vec3<f32>)->vec3<f32> {
+ if traced.depth_motion==0u {
+  return normalize(vec3(traced.view[0].z,traced.view[1].z,traced.view[2].z));
+ }
+ return normalize(traced.eye.xyz-world_position);
 }
 fn FFX_DNSR_Shadows_GetViewProjectionInverse()->mat4x4<f32> {
  return traced.inverse_view_projection;
@@ -82,7 +91,7 @@ fn FFX_DNSR_Shadows_ReadPreviousLinearDepth(idx:vec2<i32>)->f32 {
  return textureLoad(denoise_previous_depth,clamp(idx,vec2(0),last),0).x;
 }
 
-// Tracing pixel `did`'s linear depth, 0 for the sky and unlit pixels, which
+// Tracing pixel `did`'s linear depth, the sky's for the sky and unlit pixels, which
 // says whether it receives shadows (FFX_DNSR_Shadows_IsShadowReciever) and
 // is its surface's (FFX_DNSR_Shadows_ReadSurface): read once, before the
 // group's skips, which need no more of a pixel.
@@ -90,7 +99,7 @@ fn FFX_DNSR_Shadows_ReadReceiverDepth(did:vec2<u32>)->f32 {
  return traced_denoise_linear_depth(did);
 }
 fn FFX_DNSR_Shadows_IsShadowReciever(receiver_depth:f32)->bool {
- return traced_denoise_receives(receiver_depth);
+ return traced_holds_receiver(receiver_depth);
 }
 // What AMD's callbacks read of a tracing pixel's surface, each texture
 // read once (FFX_DNSR_Shadows_ReadSurface), where a callback each loaded
@@ -103,7 +112,7 @@ struct FFX_DNSR_Shadows_Surface {
  // nothing lit, so that an unlit pixel is no receiver: the reprojection
  // reconstructs its position from it.
  depth:f32,
- // Its linear depth, 0 for the sky and unlit pixels.
+ // Its linear depth, the sky's for the sky and unlit pixels.
  linear_depth:f32,
  // Its shading normal.
  normals:vec3<f32>,
@@ -117,7 +126,7 @@ struct FFX_DNSR_Shadows_Surface {
 fn FFX_DNSR_Shadows_ReadSurface(did:vec2<u32>,receiver_depth:f32)->FFX_DNSR_Shadows_Surface {
  let record=traced_denoise_record(did);
  let pixel=traced_texel_pixel(did,record);
- let depth=select(0.,textureLoad(denoise_depth,pixel,0),traced_denoise_receives(receiver_depth));
+ let depth=select(0.,textureLoad(denoise_depth,pixel,0),traced_holds_receiver(receiver_depth));
  return FFX_DNSR_Shadows_Surface(depth,receiver_depth,record.xyz,textureLoad(denoise_motion,pixel,0));
 }
 fn FFX_DNSR_Shadows_ReadDepth(surface:FFX_DNSR_Shadows_Surface)->f32 {
@@ -130,8 +139,9 @@ fn FFX_DNSR_Shadows_ReadVelocity(surface:FFX_DNSR_Shadows_Surface)->vec2<f32> {
  return surface.motion.xy;
 }
 // The linear depth `surface`, at `world_position`, had from the last
-// submitted frame's view; 0 where it had none.
-fn FFX_DNSR_Shadows_GetPreviousLinearDepth(surface:FFX_DNSR_Shadows_Surface,world_position:vec3<f32>)->f32 {
+// submitted frame's view, and whether it had one.
+alias FFX_DNSR_Shadows_PreviousLinearDepth=TracedPreviousDepth;
+fn FFX_DNSR_Shadows_GetPreviousLinearDepth(surface:FFX_DNSR_Shadows_Surface,world_position:vec3<f32>)->FFX_DNSR_Shadows_PreviousLinearDepth {
  return traced_previous_depth(surface.linear_depth,surface.motion,world_position);
 }
 // The word's slots' masks of an 8×4 tile, a lane each.

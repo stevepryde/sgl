@@ -44,8 +44,19 @@ THE SOFTWARE.
 // surface is expected to have had is the caller's, given the surface, where
 // upstream reprojects its current point through the camera
 // (ReprojectionMatrix), which holds for a still surface alone and rejects
-// the moments of one the camera follows; a surface without one, which the
-// caller gives as 0 (on or behind the previous camera), is disoccluded.
+// the moments of one the camera follows; a surface without one (on or
+// behind the previous camera), which the caller says beside the depth
+// (FFX_DNSR_Shadows_PreviousLinearDepth), is disoccluded, where a depth of
+// 0 or less stood for none: an orthographic camera's near plane may lie
+// behind it, and the receivers between the two hold negative depths, which
+// then never kept their moments. For them the tolerance is a share of the
+// depth's magnitude, where upstream divides the difference by the depth,
+// which is positive under its perspective projection, and the two depths
+// are still compared as they are, so a surface behind the camera's plane
+// is not one as far in front of it. The view vector the tolerance widens
+// by is the caller's too (FFX_DNSR_Shadows_GetViewDirection), where
+// upstream takes it toward the eye (FFX_DNSR_Shadows_GetEye), which an
+// orthographic camera's rays do not meet at (D-134).
 // IsDisoccluded's z_alignment is kept within [0, 1] (D-118), which
 // upstream leaves open (116–117): a shading normal facing away from the
 // view takes 1 - dot(view, N) to 2 and its eighth power to 256, so the
@@ -161,7 +172,7 @@ fn FFX_DNSR_Shadows_IsDisoccluded(did:vec2<u32>,surface:FFX_DNSR_Shadows_Surface
   // How aligned with the view vector? (the more Z aligned, the higher the depth errors)
   let homogeneous=FFX_DNSR_Shadows_GetViewProjectionInverse()*vec4(ndc,depth,1.);
   let world_position=homogeneous.xyz/homogeneous.w; // perspective divide
-  let view_direction=normalize(FFX_DNSR_Shadows_GetEye()-world_position);
+  let view_direction=FFX_DNSR_Shadows_GetViewDirection(world_position);
   // Kept within [0, 1], which upstream leaves open (the header, D-118).
   var z_alignment=saturate(1.-dot(view_direction,normal));
   z_alignment=pow(z_alignment,8.);
@@ -171,11 +182,12 @@ fn FFX_DNSR_Shadows_IsDisoccluded(did:vec2<u32>,surface:FFX_DNSR_Shadows_Surface
 
   let idx=vec2<i32>(previous_uv*vec2<f32>(dims));
   let previous_depth=FFX_DNSR_Shadows_ReadPreviousLinearDepth(idx);
-  let depth_difference=abs(previous_depth-linear_depth)/linear_depth;
+  let depth_difference=abs(previous_depth-linear_depth.depth);
 
-  // Resolve into the disocclusion mask
-  let depth_tolerance=mix(1e-2,1e-1,z_alignment);
-  is_disoccluded=!(linear_depth>0.) || depth_difference>=depth_tolerance;
+  // Resolve into the disocclusion mask, the tolerance a share of the
+  // depth's magnitude (the header).
+  let depth_tolerance=mix(1e-2,1e-1,z_alignment)*abs(linear_depth.depth);
+  is_disoccluded=!linear_depth.known || depth_difference>=depth_tolerance;
  }
 
  return is_disoccluded;
