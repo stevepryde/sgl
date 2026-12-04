@@ -121,7 +121,6 @@ fn hits(frame: u32) -> Vec<u16> {
 struct Pass {
     pipeline: Velvet,
     current: wgpu::Texture,
-    output: wgpu::Texture,
     history: [wgpu::Texture; 2],
     depth_history: [wgpu::Texture; 2],
     depth: wgpu::Texture,
@@ -137,7 +136,6 @@ impl Pass {
         let pass = Self {
             pipeline: Velvet::new(&crate::view::compile::Creator::now(device)).now(),
             current: texture(device, hdr),
-            output: texture(device, hdr),
             history: [texture(device, hdr), texture(device, hdr)],
             depth_history: [texture(device, r32), texture(device, r32)],
             depth: texture(device, r32),
@@ -187,9 +185,8 @@ impl Pass {
             (4, view(&self.depth)),
             (5, view(&self.depth_history[1 - write])),
             (6, view(&self.normal_roughness)),
-            (9, view(&self.output)),
-            (10, view(&self.history[write])),
-            (11, view(&self.depth_history[write])),
+            (9, view(&self.history[write])),
+            (10, view(&self.depth_history[write])),
         ];
         let mut bindings: Vec<_> = entries
             .iter()
@@ -219,7 +216,7 @@ impl Pass {
             pass.dispatch_workgroups(SIZE / 8, SIZE / 8, 1);
         }
         queue.submit([encoder.finish()]);
-        read(device, queue, &self.output)
+        read(device, queue, &self.history[write])
     }
 }
 

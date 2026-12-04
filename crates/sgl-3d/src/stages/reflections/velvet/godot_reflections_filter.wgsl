@@ -3,7 +3,9 @@
 // (https://github.com/godotengine/godot, revision
 // ed1daf0bf001b61586d9930840f2f1394092c079, 4.7.2-stable), MIT licensed
 // (LICENSE-godot.txt). Modified: translated to WGSL; push constants are a
-// uniform; the destination is RGBA16F.
+// uniform; the destination is RGBA16F; a tap's weight takes the confidence
+// its encoding holds (godot_reflections_tone_map.wgsl, D-120), where
+// Godot's alpha is that confidence.
 
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var dest: texture_storage_2d<rgba16float, write>;
@@ -31,7 +33,7 @@ var<private> WEIGHTS: array<f32, GAUSSIAN_TAPS> = array<f32, GAUSSIAN_TAPS>(
 		0.07130343198685299);
 
 fn get_weight(c: vec4<f32>) -> f32 {
-	return mix(clamp(f32(params.mip_level) * 0.2, 0.0, 1.0), 1.0, c.a);
+	return mix(clamp(f32(params.mip_level) * 0.2, 0.0, 1.0), 1.0, ssr_confidence(c));
 }
 
 fn apply_gaus_horz(local: vec2<i32>) -> vec4<f32> {

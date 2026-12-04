@@ -3390,3 +3390,107 @@ Use the [current specs](README.md) for implementation and the
   divided by the density it was drawn with and every channel of a sample
   takes the same weight; and the ray drawn for the receiver is the one
   sample that estimator has for it.
+- **D-120** Decision, 2026-12-05 (#963): Velvet tone maps a hit's
+  confidence with its radiance, a ray that keeps its screen position is a
+  miss before the traversal, and the accumulated hits are the mip chain's
+  first level.
+  Three findings of the #963 audit of Velvet (Godot's screen-space
+  reflections, 4.7.2-stable, with Wicked Engine's temporal pass).
+  *Confidence.* Godot's trace divides a hit's premultiplied radiance by
+  1 + its luminance, filters and samples the result linearly and divides
+  by 1 less the result's luminance in the resolve. Since an encoded
+  luminance is 1 - w for w = 1 / (1 + luminance), that is the average
+  weighted by w (Karis, "Tone mapping", 2013), which holds a firefly to its
+  weight. The confidence beside it (alpha) is not encoded, so it is averaged
+  unweighted: wherever hits and misses are averaged (the roughness filter's
+  mips, the chain's bilinear taps, SGL3D's temporal accumulation) the
+  decoded radiance is the weighted sum over the weights of all the samples,
+  a miss's being 1, and the confidence the plain share of hits. Hits of
+  luminance L beside as many misses decode to a radiance of 2 L / (2 + L),
+  and to L / (1 + L) as the misses' share grows: the edge of every blurred
+  reflection is darker than the reflection, by more the brighter it is.
+  Velvet now encodes the confidence with the radiance, in one module that
+  owns the map, the weight a stored value carries and the inverse
+  (`godot_reflections_tone_map.wgsl`), which the trace, the filter (whose
+  tap weight takes the confidence the encoding holds, Godot's alpha) and
+  the resolve share. Both decode by the same weights, so their ratio is a
+  weighted mean of the hits' own radiance, and a reflection composed with a
+  fallback of its own radiance keeps that radiance at any confidence.
+  The weight is 1 less the stored luminance, which RGBA16F holds to one
+  step below 1 (2^-11), the whole weight of a hit 2048 times white: Godot's
+  inverse, dividing by that difference with a floor of one step (#322),
+  resolved radiance above a few hundred in halves and thirds and none above
+  2048. The encoded confidence is at most the weight, is stored to
+  binary16's relative precision, and is the weight where every sample is a
+  full hit, so the weight is taken as the least the stored luminance allows
+  (one step under the difference) and no less than the confidence. That is
+  exact for full hits however bright, biased by at most a step elsewhere
+  (0.05% where the weight is 1, 0.1% where half the samples miss), and
+  never gives a confidence above 1 or a radiance above the hits' own.
+  Measured on an Apple M5 through the trace, the filter and both resolves
+  (`hdr_tests.rs`: a tilted receiver that reflects a nearer wall, whose
+  reflection ends in misses), as the resolved radiance over the confidence
+  at every pixel whose confidence exceeds 0.1, for a uniform source. At
+  roughness 0.5 and full resolution a source of 1 resolved 0.54 to 0.99, of
+  4 0.90 to 3.93, of 32 1.12 to 31.3 (mean 17.5), and of 4096 1.16 to 3714
+  (mean 1172); each now resolves its source to seven digits (to 0.03% at
+  65504). A mirror's source of 4096 resolved 2049 to 4047 and of 65504 2049
+  to 19601; each now its source. White with a texel of 65504 every 16 rows
+  where the rays land resolved 0.57 to 30.9 times white; now 1.00 to 37.9,
+  median 1.13, within the hits' own range, with the fireflies held as
+  before. Half resolution is the same to within its bilateral taps.
+  Rejected: dividing both by 1 less the stored luminance alone, as Godot
+  divides the radiance (measured: a full hit of 4096 resolves at a
+  confidence of 0.5 and of 65504 at 0.03, the same error moved into the
+  confidence); encoding the share of misses instead, which keeps the
+  confidence and leaves the radiance Godot's steps; rounding the weight to
+  the confidence only within a step of it, a jump in confidence at the
+  step.
+  Accepted limits: a partial hit whose weight is under a step (brighter
+  than about 2048 over its confidence) decodes towards a full hit of its
+  radiance, where Godot's capped the radiance; at a blurred edge the
+  confidence is lower than Godot's by what the darkening was, so the
+  fallback, world-space rays included, fills more of it. World-space rays'
+  own denoiser encodes radiance alone in the same way (#962).
+  *A ray that keeps its screen position.* The traversal steps a ray by its
+  device depth and divides by its travel across the screen to find the
+  screen's edge and each cell's. Godot guards neither a ray along the depth
+  planes (SGL3D already made it a miss) nor one that returns along its own
+  view ray: a mirror square to an orthographic view at every pixel, and to
+  a perspective view's optical axis where a pixel's centre lies on it (an
+  odd render size without jitter). There the edge and the first step are
+  x / 0, and the hit position, the ray length and the mip level 0 times
+  infinity; whether a backend's `clamp` and `pow` absorb the NaN is not
+  defined. The M5 absorbs it, and its division leaves the axis pixel a
+  travel of rounding size, which the traversal survives, so no frame there
+  showed it. A ray whose travel is under a millionth of the screen per unit
+  of device depth (`SCREEN_TRAVEL_MIN`), which spans 1, stays in its
+  receiver's pixel at any render size, where the depth buffer holds only
+  the receiver: it is a miss before the traversal, with no blur and its
+  receiver's reprojection depth, as the parallel ray is. Rejected:
+  perturbing the direction, which invents a ray; giving the miss the mip
+  level of the rays beside it, which Godot marches past the near plane to
+  the screen's edge and measures by that length, so the one pixel takes
+  mip 0 where its neighbours' misses take a blurred level, and shows none
+  of the reflection they blur in.
+  *Targets.* The temporal pass wrote its result twice, to `RB_SSR`'s first
+  level for the filter and the resolve and to the history for the next
+  frame, and at half resolution the inputs pass copied the surface depth
+  into an R32F target for the downsample and the resolve. Each half of the
+  history pair now holds the mip chain in the frame that writes it: the
+  temporal pass writes its first level once, the filter the rest, the
+  resolve reads all of them, and the next frame accumulates over the first
+  level. The downsample and the half-resolution resolve read the surface
+  depth itself, and the inputs pass at half resolution writes no depth
+  (a second entry point). At 1920×1080 traced at full resolution that is
+  one store of 16.6 MB a frame less and 44.2 MB of colour targets where
+  there were 55.3; traced at half resolution 11.1 MB where there were
+  13.8, and the 8.3 MB depth copy and its store gone (33 MB at 3840×2160).
+  The pass count is unchanged, one per level of each chain (23 at half
+  1920×1080, 24 at full, 25 at half 3840×2160): the levels are what Godot's
+  hierarchical trace and roughness filter read. No frame time was measured:
+  the saving is one store a pixel in a pass of about 0.9 ms for the whole
+  stage, below what the pass timers resolve on the owner's Mac (D-116).
+  Rationale: one set of weights for everything averaged together, no
+  arithmetic left to a backend's NaN rules, and no target that holds what
+  another already does.

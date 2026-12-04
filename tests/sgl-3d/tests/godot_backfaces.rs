@@ -30,6 +30,10 @@ fn grazing_mapped_normals_keep_distant_visible_targets() {
                 ),
                 "\n",
                 include_str!(
+                    "../../../crates/sgl-3d/src/stages/reflections/velvet/godot_reflections_tone_map.wgsl"
+                ),
+                "\n",
+                include_str!(
                     "../../../crates/sgl-3d/src/stages/reflections/velvet/godot_reflections_trace.wgsl"
                 )
             )
@@ -277,9 +281,11 @@ fn grazing_mapped_normals_keep_distant_visible_targets() {
     }
     for (mapped, rgba) in results {
         // The trace stores Godot's luminance tone map of the unit red target
-        // (1 / (1 + 0.2126)); a lost target is zero.
+        // (1 / (1 + 0.2126)) and its confidence under the same map, where a
+        // confidence of 0.9 is 0.9 / (1 + 0.9 * 0.2126) = 0.755; a lost
+        // target is zero.
         assert!(
-            rgba[0] > 0.5 && rgba[1] < 0.01 && rgba[2] < 0.01 && rgba[3] > 0.9,
+            rgba[0] > 0.5 && rgba[1] < 0.01 && rgba[2] < 0.01 && rgba[3] > 0.755,
             "visible red target lost, mapped={mapped}: {rgba:?}"
         );
     }

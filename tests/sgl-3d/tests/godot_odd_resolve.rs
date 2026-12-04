@@ -18,7 +18,12 @@ fn half_resolution_color_matches_metadata_at_odd_even_and_minimum_sizes() {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("production Godot resolve"),
         source: wgpu::ShaderSource::Wgsl(
-            include_str!("../../../crates/sgl-3d/src/stages/reflections/velvet/godot_reflections_resolve.wgsl").into(),
+            concat!(
+                include_str!("../../../crates/sgl-3d/src/stages/reflections/velvet/godot_reflections_tone_map.wgsl"),
+                "\n",
+                include_str!("../../../crates/sgl-3d/src/stages/reflections/velvet/godot_reflections_resolve.wgsl")
+            )
+            .into(),
         ),
     });
     let entries: Vec<_> = (0..8)
@@ -28,8 +33,13 @@ fn half_resolution_color_matches_metadata_at_odd_even_and_minimum_sizes() {
             count: None,
             ty: match binding {
                 0..=5 => wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float {
-                        filterable: binding == 4,
+                    // The surface depth is the depth buffer itself.
+                    sample_type: if binding == 0 {
+                        wgpu::TextureSampleType::Depth
+                    } else {
+                        wgpu::TextureSampleType::Float {
+                            filterable: binding == 4,
+                        }
                     },
                     view_dimension: wgpu::TextureViewDimension::D2,
                     multisampled: false,
@@ -96,7 +106,11 @@ fn half_resolution_color_matches_metadata_at_odd_even_and_minimum_sizes() {
             })
         };
         let input_usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-        let full_depth = texture(full, wgpu::TextureFormat::R32Float, input_usage);
+        let full_depth = texture(
+            full,
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
         let full_normal = texture(full, wgpu::TextureFormat::Rgba32Float, input_usage);
         let half_depth = texture(half_size, wgpu::TextureFormat::R32Float, input_usage);
         let half_normal = texture(half_size, wgpu::TextureFormat::Rgba32Float, input_usage);
@@ -121,11 +135,20 @@ fn half_resolution_color_matches_metadata_at_odd_even_and_minimum_sizes() {
         };
         let full_count = (full[0] * full[1]) as usize;
         let half_count = (half_size[0] * half_size[1]) as usize;
-        upload(
-            &full_depth,
-            bytemuck::cast_slice(&vec![0.75f32; full_count]),
-            4,
-        );
+        // No copy writes a depth texture: a pass clears it to the depth.
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &full_depth.create_view(&Default::default()),
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.75),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        queue.submit([encoder.finish()]);
         upload(
             &full_normal,
             bytemuck::cast_slice(&vec![[0.5f32, 0.5, 1., 0.]; full_count]),
@@ -138,10 +161,13 @@ fn half_resolution_color_matches_metadata_at_odd_even_and_minimum_sizes() {
         );
         upload(&mip, bytemuck::cast_slice(&vec![0f32; half_count]), 4);
         let mut depths = vec![0.25f32; half_count];
-        let mut colors = vec![[0u8, 64, 0, 255]; half_count];
+        // Full hits as the trace's tone map stores them, the confidence
+        // with the radiance: 1 less the texel's luminance (0.7152 and 0.2126
+        // of 64/255).
+        let mut colors = vec![[0u8, 64, 0, 209]; half_count];
         let index = (selected[1] * half_size[0] + selected[0]) as usize;
         depths[index] = 0.75;
-        colors[index] = [64, 0, 0, 255];
+        colors[index] = [64, 0, 0, 241];
         upload(&half_depth, bytemuck::cast_slice(&depths), 4);
         upload(&color, bytemuck::cast_slice(&colors), 4);
         let views = [

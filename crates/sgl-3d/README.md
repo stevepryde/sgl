@@ -1338,13 +1338,24 @@ combines passes from several engines, listed with their licences under it.
   read this frame's radiance. As in Godot, the trace tone maps radiance by
   luminance before RGBA16F storage and roughness filtering and the resolve
   inverts it, so a few very bright hits cannot dominate a blurred reflection.
-  Reflected luminance saturates near 2048. TAA's jitter moves the trace's
+  Unlike Godot, the confidence is tone mapped with the radiance, so where a
+  blur mixes hits with misses (a reflection's edges, the screen's margin)
+  what resolves is the hits' own radiance at a lower confidence, and the
+  fallback fills the rest: Godot's plain average of the confidence left
+  those edges up to 1 + luminance times too dark. A full hit resolves with
+  its own radiance up to RGBA16F's largest value, where radiance above a
+  few hundred times white resolved in coarse steps and none above about
+  2048 (D-120). A surface that reflects straight
+  back along its own view ray (a mirror square to the optical axis) is a
+  miss there, where the traversal divided by zero. TAA's jitter moves the trace's
   inputs every frame, so a hit on thin bright geometry lands on different
   pixels and the Gaussian mips spread each into a blob larger than TAA's
   neighbourhood; Godot itself flickers this way. The temporal pass
   (reprojection by motion and by reflection hit, depth disocclusion, a 3x3
   colour clamp) therefore accumulates the traced hits before the mip chain,
-  and restarts with the other histories. Velvet and world-space rays share
+  whose first level is the accumulation itself (each half of the history
+  pair holds the chain in the frame that writes it), and restarts with the
+  other histories. Velvet and world-space rays share
   hit reprojection along the normalised view ray, between the two frames'
   cameras without their jitter, so a view at rest under TAA or FSR keeps
   each pixel's own history; they choose only in-bounds

@@ -1,5 +1,6 @@
 //! Velvet's targets, as `SSEffects::ssr_allocate_buffers` allocates them,
-//! with SGL3D's full-resolution inputs and the temporal pass's history.
+//! with SGL3D's full-resolution inputs and the temporal pass's history,
+//! whose two halves take the place of Godot's one `RB_SSR`.
 use super::FilterParams;
 
 /// One view of each of `texture`'s first `mips` levels.
@@ -22,10 +23,9 @@ pub(super) struct Targets {
     /// The traced size: full, or half with `half`.
     pub(super) size: [u32; 2],
     pub(super) mipmaps: u32,
-    /// Godot's normal-roughness buffer and depth at full resolution. At full
-    /// size the depth is the hierarchy's first mip.
+    /// Godot's normal-roughness buffer at full resolution. Its depth there
+    /// is SGL3D's surface depth, which the passes read as it is.
     pub(super) normal_roughness: wgpu::TextureView,
-    pub(super) depth: Option<wgpu::TextureView>,
     /// `RB_NORMAL_ROUGHNESS` at half size.
     pub(super) normal_roughness_half: Option<wgpu::TextureView>,
     /// SGL3D's motion at half size, of the pixel each texel's depth and
@@ -34,20 +34,22 @@ pub(super) struct Targets {
     /// `RB_HIZ`: all mips, and one view per mip.
     pub(super) hiz: wgpu::TextureView,
     pub(super) hiz_mips: Vec<wgpu::TextureView>,
-    /// `RB_SSR`.
-    pub(super) ssr: wgpu::TextureView,
-    pub(super) ssr_mips: Vec<wgpu::TextureView>,
     pub(super) filter_params: Vec<wgpu::Buffer>,
     /// `RB_MIP_LEVEL`.
     pub(super) mip_level: wgpu::TextureView,
     /// The resolved reflections at full resolution (`RB_FINAL`).
     pub(super) output: wgpu::TextureView,
-    /// This frame's traced hits, before temporal accumulation into `ssr`.
+    /// This frame's traced hits, before temporal accumulation.
     pub(super) traced: wgpu::TextureView,
     /// The depth of each receiver's reflected point, for hit reprojection.
     pub(super) reprojection: wgpu::TextureView,
-    /// Accumulated hits and receiver depth, alternating between frames.
+    /// Accumulated hits, alternating between frames, each `RB_SSR` in the
+    /// frame that writes it: the temporal pass writes its first level, the
+    /// roughness filter the rest, and the resolve reads all of them. The
+    /// next frame accumulates over the first level.
     pub(super) history: [wgpu::TextureView; 2],
+    pub(super) history_mips: [Vec<wgpu::TextureView>; 2],
+    /// The receiver depth the accumulated hits were stored with.
     pub(super) depth_history: [wgpu::TextureView; 2],
 }
 
@@ -89,7 +91,14 @@ impl Targets {
             wgpu::TextureFormat::R32Float,
             mipmaps,
         );
-        let ssr = texture("Godot SSR", size, crate::shading::gbuffer::COLOR, mipmaps);
+        let history = [0, 1].map(|_| {
+            texture(
+                "Godot SSR history",
+                size,
+                crate::shading::gbuffer::COLOR,
+                mipmaps,
+            )
+        });
         Self {
             full,
             half,
@@ -101,14 +110,6 @@ impl Targets {
                 normal_roughness_format,
                 1,
             )),
-            depth: half.then(|| {
-                view(texture(
-                    "Godot SSR depth",
-                    full,
-                    wgpu::TextureFormat::R32Float,
-                    1,
-                ))
-            }),
             normal_roughness_half: half.then(|| {
                 view(texture(
                     "Godot SSR half normal roughness",
@@ -127,8 +128,6 @@ impl Targets {
             }),
             hiz_mips: mip_views(&hiz, mipmaps),
             hiz: view(hiz),
-            ssr_mips: mip_views(&ssr, mipmaps),
-            ssr: view(ssr),
             filter_params: (0..mipmaps)
                 .map(|m| {
                     crate::counters::buffer_init(
@@ -169,14 +168,10 @@ impl Targets {
                 wgpu::TextureFormat::R32Float,
                 1,
             )),
-            history: [0, 1].map(|_| {
-                view(texture(
-                    "Godot SSR history",
-                    size,
-                    crate::shading::gbuffer::COLOR,
-                    1,
-                ))
-            }),
+            history_mips: history
+                .each_ref()
+                .map(|texture| mip_views(texture, mipmaps)),
+            history: history.map(view),
             depth_history: [0, 1].map(|_| {
                 view(texture(
                     "Godot SSR depth history",

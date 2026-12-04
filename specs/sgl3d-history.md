@@ -2561,14 +2561,19 @@ rejection repeats (R-16, R-29).
 - **Rule.** When Velvet's targets are reallocated (render size or half resolution changed),
   when `HistoryFrame::valid` is false, when the stage did not run in the view's last finished
   frame, or after the stage was dropped (method not Velvet, SSR off), its count is 0 and the
-  temporal pass writes this frame's trace to output and history. Whole stage; accumulation
+  temporal pass writes this frame's trace to its history. Whole stage; accumulation
   resumes the next frame at 0.95. A frame rendered again reads and writes the same halves.
+  The history is the first level of the mip chain the roughness filter builds and the resolve
+  reads: each half of the pair holds the chain in the frame that writes it, and the next frame
+  accumulates over that half's first level alone ([D-120](decisions.md)). What is accumulated
+  is the trace's encoding, premultiplied radiance and confidence under one luminance tone map
+  (`godot_reflections_tone_map.wgsl`), so the mix and the clamp (R-22) weigh both alike.
 - **Raised by.** The view's reset, frames without screen-space reflections, setting changes,
   resizes.
 - **Stays triggered while.** Nothing: it lasts one frame.
 - **Source.** SGL3D's own, the DiligentFX TAA continuity rule. Code:
-  `sgl-3d/src/stages/reflections/velvet.rs` (`Velvet::encode`), `sgl-3d/src/view/history.rs`
-  (`StageHistory`),
+  `sgl-3d/src/stages/reflections/velvet.rs` (`Velvet::encode`), `velvet/targets.rs`
+  (`history`, `history_mips`), `sgl-3d/src/view/history.rs` (`StageHistory`),
   `sgl-3d/src/stages/reflections/mod.rs` (`Reflections::resolve`), `godot_reflections_temporal.wgsl`.
 - **Guard.** `jittered_hits_settle_and_a_reset_passes_through`; `resize_restarts_at_the_new_size`,
   `content_edits_keep_history` (`tests/sgl-3d/tests/screen_space_reflections.rs`, both methods);
@@ -2578,7 +2583,7 @@ rejection repeats (R-16, R-29).
 #### R-25 Untraced pixels pass through
 
 - **Rule.** Where the traced-size depth is 0 (sky) or perceptual roughness is at least
-  `ROUGHNESS_CUTOFF` (0.7), Velvet's temporal pass writes this frame's value (0) to output and
+  `ROUGHNESS_CUTOFF` (0.7), Velvet's temporal pass writes this frame's value (0) to its
   history. A pixel that becomes traceable reprojects into that zero; depth is stored for every
   pixel, so the depth test can pass and the zero is accepted, clamped up to mean − 2σ. Per pixel;
   time constant 20 frames.
@@ -2602,7 +2607,10 @@ rejection repeats (R-16, R-29).
 
 #### R-26 Velvet hit validity
 
-- **Rule.** A ray's validity is 0 when it did not descend below the finest level, reached the
+- **Rule.** A ray's validity is 0 when it runs along the depth planes or crosses under a
+  millionth of the screen over the whole depth range (`SCREEN_TRAVEL_MIN`: a surface that
+  reflects straight back along its own view ray, which stays in its receiver's pixel), both
+  before the traversal, with no blur; when it did not descend below the finest level, reached the
   screen edge (`t >= t_max`), hit depth 0, or, within 2 pixels of its origin, met a normal facing
   along it; otherwise (1 − smoothstep(0, `DEPTH_TOLERANCE` 0.5 m, delta))² times a margin blend
   over 5 % of (width + height) and the ray-length fade (`FADE_IN` 0.15, `FADE_OUT` 2.0) within
@@ -2611,8 +2619,14 @@ rejection repeats (R-16, R-29).
 - **Stays triggered while.** Rays in the margin or tolerance band fluctuate under jitter; the box
   clamp follows them.
 - **Source.** Godot `screen_space_reflection.glsl`, faithful, except that an unfinished ray is a
-  miss (as DFX-38). Code: `godot_reflections_trace.wgsl` (`main`), `velvet.rs` (constants).
-- **Guard.** `tests/sgl-3d/tests/godot_traversal_budget.rs`.
+  miss (as DFX-38) and that the two rays its depth parameter cannot step are misses, where it
+  divides by their zero depth or screen travel ([D-120](decisions.md)). Code:
+  `godot_reflections_trace.wgsl` (`main`), `velvet.rs` (constants).
+- **Guard.** `tests/sgl-3d/tests/godot_traversal_budget.rs`; `trace_numerical_boundaries`
+  (`tests/sgl-3d/tests/godot_trace_numerics.rs`: the parallel and the facing ray never reach
+  the traversal); `an_orthographic_view_into_a_facing_mirror_is_a_finite_miss`,
+  `a_ray_back_along_the_optical_axis_is_a_finite_miss`
+  (`sgl-3d/src/stages/reflections/velvet/trace_tests.rs`).
 - **Status.** Rule.
 
 ### World-space rays
@@ -2721,7 +2735,8 @@ rejection repeats (R-16, R-29).
 ### Stages without history
 
 - Source completion and probe culling (`stages/reflections/source.*`, `probe_culling.*`): rebuilt every frame.
-- Velvet's trace, mip chain and resolve: per frame; only its temporal pass keeps history.
+- Velvet's trace, the mip chain's filtered levels and resolve: per frame; only its temporal
+  pass keeps history, the chain's first level (R-24).
 - The receiver pass: the surface is rebuilt in every frame it runs.
 
 ## Shadows

@@ -156,12 +156,11 @@ fn a_straddling_block_takes_depth_and_motion_from_one_pixel() {
     let r32 = wgpu::TextureFormat::R32Float;
     let rgba32 = wgpu::TextureFormat::Rgba32Float;
     let rgba16 = wgpu::TextureFormat::Rgba16Float;
-    let full_depth = texture(
+    let full_depth = crate::test_support::depth_texture(
         &device,
         &queue,
-        FULL,
-        r32,
-        &floats(grid(FULL).map(|(x, y)| full(x, y).0)),
+        [FULL; 2],
+        &grid(FULL).map(|(x, y)| full(x, y).0).collect::<Vec<_>>(),
     );
     let full_motion = texture(
         &device,
@@ -218,7 +217,6 @@ fn a_straddling_block_takes_depth_and_motion_from_one_pixel() {
             })
         })),
     );
-    let output = empty(rgba16, 8);
     let history_output = empty(rgba16, 8);
     let depth_output = empty(r32, 4);
     let size = HALF as f32;
@@ -250,7 +248,6 @@ fn a_straddling_block_takes_depth_and_motion_from_one_pixel() {
     };
     let texture_view = wgpu::BindingResource::TextureView;
     let views = [
-        &full_depth,
         &full_normal_roughness,
         &depth,
         &normal_roughness,
@@ -259,13 +256,11 @@ fn a_straddling_block_takes_depth_and_motion_from_one_pixel() {
         &current,
         &history,
         &depth_history,
-        &output,
         &history_output,
         &depth_output,
     ]
     .map(view);
     let [
-        full_depth,
         full_normal_roughness,
         depth,
         normal_roughness,
@@ -274,14 +269,13 @@ fn a_straddling_block_takes_depth_and_motion_from_one_pixel() {
         current,
         history,
         depth_history,
-        output_view,
-        history_output,
+        history_view,
         depth_output,
     ] = &views;
     let downsample = group(
         &velvet.downsample,
         &[
-            (0, texture_view(full_depth)),
+            (0, texture_view(&full_depth)),
             (1, texture_view(full_normal_roughness)),
             (2, texture_view(depth)),
             (3, texture_view(normal_roughness)),
@@ -303,9 +297,8 @@ fn a_straddling_block_takes_depth_and_motion_from_one_pixel() {
             (6, texture_view(normal_roughness)),
             (7, wgpu::BindingResource::Sampler(&velvet.linear)),
             (8, velvet.temporal_params.as_entire_binding()),
-            (9, texture_view(output_view)),
-            (10, texture_view(history_output)),
-            (11, texture_view(depth_output)),
+            (9, texture_view(history_view)),
+            (10, texture_view(depth_output)),
         ],
     );
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -319,7 +312,7 @@ fn a_straddling_block_takes_depth_and_motion_from_one_pixel() {
         pass.dispatch_workgroups(HALF / 8, HALF / 8, 1);
     }
     queue.submit([encoder.finish()]);
-    let result = read(&device, &queue, &output);
+    let result = read(&device, &queue, &history_output);
     let mut lost = Vec::new();
     for (x, y) in grid(HALF) {
         let expected = 0.05 * traced(x, y) + 0.95 * HISTORY;
@@ -369,7 +362,6 @@ fn returning(device: &wgpu::Device, queue: &wgpu::Queue, before: f32) -> Vec<[f3
     };
     let history = [empty(rgba16, 8), empty(rgba16, 8)];
     let depth_history = [empty(r32, 4), empty(r32, 4)];
-    let output = empty(rgba16, 8);
     let size = HALF as f32;
     let view = |t: &wgpu::Texture| t.create_view(&Default::default());
     for frame in 0..3u32 {
@@ -415,12 +407,11 @@ fn returning(device: &wgpu::Device, queue: &wgpu::Queue, before: f32) -> Vec<[f3
             &motion,
             &depth_history[1 - write],
             &normal_roughness,
-            &output,
             &history[write],
             &depth_history[write],
         ]
         .map(view);
-        let entries: Vec<_> = [0, 1, 2, 3, 5, 6, 9, 10, 11]
+        let entries: Vec<_> = [0, 1, 2, 3, 5, 6, 9, 10]
             .into_iter()
             .zip(&views)
             .map(|(binding, view)| wgpu::BindGroupEntry {
@@ -456,7 +447,8 @@ fn returning(device: &wgpu::Device, queue: &wgpu::Queue, before: f32) -> Vec<[f3
         }
         queue.submit([encoder.finish()]);
     }
-    read(device, queue, &output)
+    // The third frame wrote slot 0.
+    read(device, queue, &history[0])
 }
 
 // Plausible defect: a pixel that Godot's trace skips (roughness at or above

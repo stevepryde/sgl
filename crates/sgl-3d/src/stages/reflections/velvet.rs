@@ -8,7 +8,10 @@
 //! radiance. TAA's jitter changes those inputs every frame, so SGL3D
 //! accumulates the traced hits over frames before the mip chain with Wicked
 //! Engine's SSR temporal pass (`godot_reflections_temporal.wgsl`, through the
-//! reprojection world-space rays share).
+//! reprojection world-space rays share). The accumulation is the mip chain's
+//! first level: each half of the history pair holds the chain in the frame
+//! that writes it. The hits' confidence is tone mapped with their radiance
+//! (`godot_reflections_tone_map.wgsl`, D-120).
 //!
 //! SGL3D's orchestration of those passes, in upstream's order: this file
 //! encodes them, `targets.rs` allocates what they read and write.
@@ -43,10 +46,17 @@ static CUTOFF: Module = Module {
     source: sgl_post_fx::embed_wgsl!("velvet/godot_reflections_cutoff.wgsl"),
     deps: &[],
 };
+/// The encoding the hits are accumulated, filtered and sampled in, which
+/// the trace writes, the filter weighs and the resolve inverts.
+static TONE_MAP: Module = Module {
+    name: "godot_reflections_tone_map",
+    source: sgl_post_fx::embed_wgsl!("velvet/godot_reflections_tone_map.wgsl"),
+    deps: &[],
+};
 static TRACE: Module = Module {
     name: "godot_reflections_trace",
     source: sgl_post_fx::embed_wgsl!("velvet/godot_reflections_trace.wgsl"),
-    deps: &[&super::REPROJECTION, &CUTOFF],
+    deps: &[&super::REPROJECTION, &CUTOFF, &TONE_MAP],
 };
 static TEMPORAL: Module = Module {
     name: "godot_reflections_temporal",
@@ -56,22 +66,24 @@ static TEMPORAL: Module = Module {
 static FILTER: Module = Module {
     name: "godot_reflections_filter",
     source: sgl_post_fx::embed_wgsl!("velvet/godot_reflections_filter.wgsl"),
-    deps: &[],
+    deps: &[&TONE_MAP],
 };
 static RESOLVE: Module = Module {
     name: "godot_reflections_resolve",
     source: sgl_post_fx::embed_wgsl!("velvet/godot_reflections_resolve.wgsl"),
-    deps: &[],
+    deps: &[&TONE_MAP],
 };
 /// The entry points the programs' pipelines are created with: each one's
-/// `main`, and the resolve's at half and at full size.
+/// `main`, and the inputs' and the resolve's at half and at full size.
 const MAIN_ENTRY: &str = "main";
+const INPUTS_HALF_ENTRY: &str = "inputs_half";
+const INPUTS_FULL_ENTRY: &str = "inputs_full";
 const RESOLVE_HALF_ENTRY: &str = "resolve_half";
 const RESOLVE_FULL_ENTRY: &str = "resolve_full";
 /// Velvet's programs and the entry points their pipelines are created with.
 #[cfg(test)]
 pub(crate) static PROGRAMS: [(&Module, &[&str]); 7] = [
-    (&INPUTS, &[MAIN_ENTRY]),
+    (&INPUTS, &[INPUTS_HALF_ENTRY, INPUTS_FULL_ENTRY]),
     (&DOWNSAMPLE, &[MAIN_ENTRY]),
     (&HIZ, &[MAIN_ENTRY]),
     (&TRACE, &[MAIN_ENTRY]),
@@ -178,7 +190,8 @@ struct FilterParams {
 }
 
 /// The groups of Velvet's passes over one allocation of its targets: one per
-/// pass, mip of the two chains and history half of the temporal pass.
+/// pass and mip of the two chains, and for the passes that read or write the
+/// history, per half of its pair the frame writes.
 struct Groups {
     inputs: CachedGroup,
     downsample: CachedGroup,
@@ -187,9 +200,10 @@ struct Groups {
     trace: CachedGroup,
     /// By the half of the history pair the frame writes.
     temporal: [CachedGroup; 2],
-    /// By mip, from 1.
-    filter: Vec<CachedGroup>,
-    resolve: CachedGroup,
+    /// By that half, then by mip, from 1.
+    filter: [Vec<CachedGroup>; 2],
+    /// By that half.
+    resolve: [CachedGroup; 2],
 }
 
 /// Velvet: Godot's screen-space reflections with Wicked's temporal
@@ -197,7 +211,8 @@ struct Groups {
 /// render size or half resolution changes) with their groups, and its
 /// history, which continues across consecutive valid frames.
 pub(crate) struct Velvet {
-    inputs: wgpu::ComputePipeline,
+    inputs_half: wgpu::ComputePipeline,
+    inputs_full: wgpu::ComputePipeline,
     downsample: wgpu::ComputePipeline,
     hiz: wgpu::ComputePipeline,
     trace: wgpu::ComputePipeline,
@@ -246,7 +261,8 @@ impl Velvet {
                 },
             )
         };
-        let inputs = pipeline("Godot SSR inputs", &INPUTS, MAIN_ENTRY);
+        let inputs_half = pipeline("Godot SSR inputs", &INPUTS, INPUTS_HALF_ENTRY);
+        let inputs_full = pipeline("Godot SSR inputs at full size", &INPUTS, INPUTS_FULL_ENTRY);
         let downsample = pipeline("Godot SSR downsample", &DOWNSAMPLE, MAIN_ENTRY);
         let hiz = pipeline("Godot SSR hi-z", &HIZ, MAIN_ENTRY);
         let trace = pipeline("Godot SSR main", &TRACE, MAIN_ENTRY);
@@ -275,20 +291,22 @@ impl Velvet {
         let targets = None;
         let groups = None;
         let history = StageHistory::default();
+        let inputs = inputs_half.zip(inputs_full);
+        let resolve = resolve_half.zip(resolve_full);
         inputs
             .zip(downsample)
             .zip(hiz)
             .zip(trace)
             .zip(temporal)
             .zip(filter)
-            .zip(resolve_half)
-            .zip(resolve_full)
+            .zip(resolve)
             .map(
                 move |(
-                    ((((((inputs, downsample), hiz), trace), temporal), filter), resolve_half),
-                    resolve_full,
+                    ((((((inputs_half, inputs_full), downsample), hiz), trace), temporal), filter),
+                    (resolve_half, resolve_full),
                 )| Self {
-                    inputs,
+                    inputs_half,
+                    inputs_full,
                     downsample,
                     hiz,
                     trace,
@@ -319,18 +337,23 @@ impl Velvet {
         let group =
             |pipeline: &wgpu::ComputePipeline| CachedGroup::new(pipeline.get_bind_group_layout(0));
         let chain = |pipeline| (1..mipmaps).map(|_| group(pipeline)).collect();
+        let resolve = if half {
+            &self.resolve_half
+        } else {
+            &self.resolve_full
+        };
         Groups {
-            inputs: group(&self.inputs),
+            inputs: group(if half {
+                &self.inputs_half
+            } else {
+                &self.inputs_full
+            }),
             downsample: group(&self.downsample),
             hiz: chain(&self.hiz),
             trace: group(&self.trace),
             temporal: [group(&self.temporal), group(&self.temporal)],
-            filter: chain(&self.filter),
-            resolve: group(if half {
-                &self.resolve_half
-            } else {
-                &self.resolve_full
-            }),
+            filter: [chain(&self.filter), chain(&self.filter)],
+            resolve: [group(resolve), group(resolve)],
         }
     }
 
@@ -431,24 +454,31 @@ impl Velvet {
         };
         let mip_size = |m: u32| t.size.map(|v| (v >> m).max(1));
         // SGL3D: Godot's inputs at full resolution. At full size the depth is
-        // written straight into the hierarchy (Godot's "SSR Copy Depth").
-        let full_depth = t.depth.as_ref().unwrap_or(&t.hiz_mips[0]);
+        // written straight into the hierarchy (Godot's "SSR Copy Depth"), the
+        // last entry; at half size the downsample starts it from the surface
+        // depth, and the inputs write no depth.
+        let inputs = [
+            (0, view(input.normal)),
+            (1, view(input.material)),
+            (2, view(input.f0)),
+            (3, view(input.depth)),
+            (4, self.view.as_entire_binding()),
+            (5, view(&t.normal_roughness)),
+            (7, view(input.opaque_depth)),
+            (8, view(input.receivers)),
+            (6, view(&t.hiz_mips[0])),
+        ];
+        let (inputs_pipeline, inputs) = if t.half {
+            (&self.inputs_half, &inputs[..inputs.len() - 1])
+        } else {
+            (&self.inputs_full, &inputs[..])
+        };
         dispatch(
             encoder,
-            &self.inputs,
+            inputs_pipeline,
             &mut groups.inputs,
             "Godot SSR inputs",
-            &[
-                (0, view(input.normal)),
-                (1, view(input.material)),
-                (2, view(input.f0)),
-                (3, view(input.depth)),
-                (4, self.view.as_entire_binding()),
-                (5, view(&t.normal_roughness)),
-                (6, view(full_depth)),
-                (7, view(input.opaque_depth)),
-                (8, view(input.receivers)),
-            ],
+            inputs,
             t.full,
         );
         if let (Some(normal_roughness_half), Some(motion_half)) =
@@ -460,7 +490,7 @@ impl Velvet {
                 &mut groups.downsample,
                 "Godot SSR downsample",
                 &[
-                    (0, view(full_depth)),
+                    (0, view(input.depth)),
                     (1, view(&t.normal_roughness)),
                     (2, view(&t.hiz_mips[0])),
                     (3, view(normal_roughness_half)),
@@ -513,7 +543,7 @@ impl Velvet {
             "Godot SSR temporal",
             &[
                 (0, view(&t.traced)),
-                (1, view(&t.history[1 - current])),
+                (1, view(&t.history_mips[1 - current][0])),
                 (2, view(&t.reprojection)),
                 (3, view(motion)),
                 (4, view(&t.hiz_mips[0])),
@@ -521,39 +551,42 @@ impl Velvet {
                 (6, view(normal_roughness)),
                 (7, wgpu::BindingResource::Sampler(&self.linear)),
                 (8, self.temporal_params.as_entire_binding()),
-                (9, view(&t.ssr_mips[0])),
-                (10, view(&t.history[current])),
-                (11, view(&t.depth_history[current])),
+                (9, view(&t.history_mips[current][0])),
+                (10, view(&t.depth_history[current])),
             ],
             t.size,
         );
-        for (m, group) in (1..t.mipmaps).zip(&mut groups.filter) {
+        // The accumulated hits are Godot's `RB_SSR`: its mips are filtered
+        // in the half this frame wrote, which the resolve reads.
+        let ssr = &t.history[current];
+        let ssr_mips = &t.history_mips[current];
+        for (m, group) in (1..t.mipmaps).zip(&mut groups.filter[current]) {
             dispatch(
                 encoder,
                 &self.filter,
                 group,
                 "Godot SSR roughness filter",
                 &[
-                    (0, view(&t.ssr_mips[m as usize - 1])),
-                    (1, view(&t.ssr_mips[m as usize])),
+                    (0, view(&ssr_mips[m as usize - 1])),
+                    (1, view(&ssr_mips[m as usize])),
                     (2, t.filter_params[m as usize].as_entire_binding()),
                     (3, wgpu::BindingResource::Sampler(&self.linear)),
                 ],
                 mip_size(m),
             );
         }
-        if let (Some(depth), Some(normal_roughness_half)) = (&t.depth, &t.normal_roughness_half) {
+        if let Some(normal_roughness_half) = &t.normal_roughness_half {
             dispatch(
                 encoder,
                 &self.resolve_half,
-                &mut groups.resolve,
+                &mut groups.resolve[current],
                 "Godot SSR resolve",
                 &[
-                    (0, view(depth)),
+                    (0, view(input.depth)),
                     (1, view(&t.normal_roughness)),
                     (2, view(&t.hiz_mips[0])),
                     (3, view(normal_roughness_half)),
-                    (4, view(&t.ssr)),
+                    (4, view(ssr)),
                     (5, view(&t.mip_level)),
                     (6, view(&t.output)),
                     (7, wgpu::BindingResource::Sampler(&self.linear)),
@@ -564,10 +597,10 @@ impl Velvet {
             dispatch(
                 encoder,
                 &self.resolve_full,
-                &mut groups.resolve,
+                &mut groups.resolve[current],
                 "Godot SSR resolve",
                 &[
-                    (4, view(&t.ssr)),
+                    (4, view(ssr)),
                     (5, view(&t.mip_level)),
                     (6, view(&t.output)),
                     (7, wgpu::BindingResource::Sampler(&self.linear)),
@@ -644,3 +677,6 @@ mod temporal_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod history_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod trace_tests;

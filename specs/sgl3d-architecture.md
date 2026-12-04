@@ -1823,6 +1823,17 @@ last, after everything it may use, and refuses a directive in it.
   `FFX_DNSR_Reflections_GetHitPositionReprojection` does; Euclidean hit length
   is not axial view depth. These corrections remain inside the reflection
   stage and do not change its inputs or composition contract.
+  `reflections/velvet/godot_reflections_tone_map.wgsl` owns the encoding
+  Velvet's hits are accumulated, filtered and sampled in: Godot's luminance
+  tone map over the premultiplied radiance and, SGL3D's departure, the
+  confidence with it, with the weight a stored value carries and the
+  inverse. The trace writes it, the temporal pass accumulates it, the
+  roughness filter weighs its taps by the confidence it holds and the
+  resolve inverts it, so radiance and confidence are averaged by one set of
+  weights wherever hits and misses mix ([D-120](decisions.md)). The
+  accumulated hits are the mip chain's first level: each half of Velvet's
+  history pair holds the chain in the frame that writes it, and the stage
+  reads the surface depth itself at full resolution, with no copy of either.
   Environment and probe specular always apply: source
   completion adds them to the main view's opaque surfaces from probes culled
   per screen tile, and captures, ray hits and blended surfaces add them in

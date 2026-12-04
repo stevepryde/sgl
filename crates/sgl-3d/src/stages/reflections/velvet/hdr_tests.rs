@@ -6,7 +6,22 @@ use glam::camera;
 use wgpu::util::DeviceExt;
 const FULL: [u32; 2] = [128, 128];
 
-fn texture(
+/// The radiance the rays reflect: the case's own everywhere, in rows two
+/// texels high that alternate with white, or with a texel of binary16's
+/// largest value every 16 rows of the target's first column, where the rays
+/// land.
+#[derive(Clone, Copy, PartialEq)]
+enum Pattern {
+    Uniform,
+    Striped,
+    Fireflies,
+}
+/// Rec. 709 luminance.
+fn luminance(c: &[f32; 4]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+pub(super) fn texture(
     device: &wgpu::Device,
     size: [u32; 2],
     format: wgpu::TextureFormat,
@@ -29,7 +44,7 @@ fn texture(
         view_formats: &[],
     })
 }
-fn upload(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], stride: u32) {
+pub(super) fn upload(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], stride: u32) {
     queue.write_texture(
         texture.as_image_copy(),
         data,
@@ -41,7 +56,7 @@ fn upload(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], stride: u32
         texture.size(),
     );
 }
-fn dispatch(
+pub(super) fn dispatch(
     device: &wgpu::Device,
     encoder: &mut wgpu::CommandEncoder,
     pipeline: &wgpu::ComputePipeline,
@@ -64,7 +79,7 @@ fn dispatch(
     pass.set_bind_group(0, &group, &[]);
     pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
 }
-fn read(
+pub(super) fn read(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     source: &wgpu::TextureView,
@@ -144,11 +159,11 @@ fn finite_hdr_survives_trace_filter_storage_and_both_resolves() {
     );
     let mut results = Vec::new();
     let mut filter_results = Vec::new();
+    let mut firefly_results = Vec::new();
     for half in [false, true] {
         let view = wgpu::BindingResource::TextureView;
         let size = FULL.map(|v| if half { v / 2 } else { v });
         let levels = size[0].ilog2() + 1;
-        let full_depth = texture(&device, FULL, wgpu::TextureFormat::R32Float, 1);
         let full_normal = texture(&device, FULL, wgpu::TextureFormat::Rgba16Float, 1);
         let depth = texture(&device, size, wgpu::TextureFormat::R32Float, levels);
         let depth_views = targets::mip_views(&depth, levels);
@@ -166,7 +181,6 @@ fn finite_hdr_survives_trace_filter_storage_and_both_resolves() {
             .create_view(&Default::default());
         let output = texture(&device, FULL, wgpu::TextureFormat::Rgba16Float, 1)
             .create_view(&Default::default());
-        let full_depth_view = full_depth.create_view(&Default::default());
         let full_normal_view = full_normal.create_view(&Default::default());
         // The downsample carries motion the trace does not read.
         let full_motion = texture(&device, FULL, wgpu::TextureFormat::Rgba16Float, 1)
@@ -190,12 +204,8 @@ fn finite_hdr_survives_trace_filter_storage_and_both_resolves() {
                 })
                 .collect()
         };
-        upload(
-            &queue,
-            &full_depth,
-            bytemuck::cast_slice(&make_depth(FULL)),
-            4,
-        );
+        let full_depth_view =
+            crate::test_support::depth_texture(&device, &queue, FULL, &make_depth(FULL));
         upload(&queue, &depth, bytemuck::cast_slice(&make_depth(size)), 4);
         queue.write_buffer(
             &pipeline.trace_params,
@@ -211,23 +221,37 @@ fn finite_hdr_survives_trace_filter_storage_and_both_resolves() {
             }),
         );
         // IEEE binary16 encodings of authored linear HDR radiance.
-        for (brightness, bits, roughness, striped) in [
-            ([1f32; 3], [0x3c00u16; 3], 0., false),
-            ([4.; 3], [0x4400; 3], 0., false),
-            ([32.; 3], [0x5000; 3], 0., false),
-            ([4096.; 3], [0x6c00; 3], 0., false),
-            ([65504.; 3], [0x7bff; 3], 0., false),
-            ([1.; 3], [0x3c00; 3], 0.5, false),
-            ([4.; 3], [0x4400; 3], 0.5, false),
-            ([32.; 3], [0x5000; 3], 0.5, false),
-            ([4096.; 3], [0x6c00; 3], 0.5, false),
-            ([65504.; 3], [0x7bff; 3], 0.5, false),
-            ([65504., 4096., 32.], [0x7bff, 0x6c00, 0x5000], 0., false),
-            ([65504., 4096., 32.], [0x7bff, 0x6c00, 0x5000], 0.5, false),
-            ([4.; 3], [0x4400; 3], 0.5, true),
+        for (brightness, bits, roughness, pattern) in [
+            ([1f32; 3], [0x3c00u16; 3], 0., Pattern::Uniform),
+            ([4.; 3], [0x4400; 3], 0., Pattern::Uniform),
+            ([32.; 3], [0x5000; 3], 0., Pattern::Uniform),
+            ([4096.; 3], [0x6c00; 3], 0., Pattern::Uniform),
+            ([65504.; 3], [0x7bff; 3], 0., Pattern::Uniform),
+            ([1.; 3], [0x3c00; 3], 0.5, Pattern::Uniform),
+            ([4.; 3], [0x4400; 3], 0.5, Pattern::Uniform),
+            ([32.; 3], [0x5000; 3], 0.5, Pattern::Uniform),
+            ([4096.; 3], [0x6c00; 3], 0.5, Pattern::Uniform),
+            ([65504.; 3], [0x7bff; 3], 0.5, Pattern::Uniform),
+            (
+                [65504., 4096., 32.],
+                [0x7bff, 0x6c00, 0x5000],
+                0.,
+                Pattern::Uniform,
+            ),
+            (
+                [65504., 4096., 32.],
+                [0x7bff, 0x6c00, 0x5000],
+                0.5,
+                Pattern::Uniform,
+            ),
+            ([4.; 3], [0x4400; 3], 0.5, Pattern::Striped),
             // +infinity: radiance above binary16's range (#464).
-            ([f32::INFINITY; 3], [0x7c00; 3], 0., false),
-            ([f32::INFINITY; 3], [0x7c00; 3], 0.5, false),
+            ([f32::INFINITY; 3], [0x7c00; 3], 0., Pattern::Uniform),
+            ([f32::INFINITY; 3], [0x7c00; 3], 0.5, Pattern::Uniform),
+            // White with a texel at binary16's largest value every 16 rows
+            // where the rays land: hits of it beside hits of white, and both
+            // beside the misses past the reflection's edges.
+            ([1.; 3], [0x3c00; 3], 0.5, Pattern::Fireflies),
         ] {
             let make_normals = |size: [u32; 2]| -> Vec<[u16; 4]> {
                 (0..size[1])
@@ -261,11 +285,11 @@ fn finite_hdr_survives_trace_filter_storage_and_both_resolves() {
             );
             let colors: Vec<[u16; 4]> = (0..FULL[1])
                 .flat_map(|y| {
-                    (0..FULL[0]).map(move |_| {
-                        let rgb = if striped && (y / 2) % 2 == 0 {
-                            [0x3c00; 3]
-                        } else {
-                            bits
+                    (0..FULL[0]).map(move |x| {
+                        let rgb = match pattern {
+                            Pattern::Striped if (y / 2) % 2 == 0 => [0x3c00; 3],
+                            Pattern::Fireflies if x == FULL[0] / 2 && y % 16 == 8 => [0x7bff; 3],
+                            _ => bits,
                         };
                         [rgb[0], rgb[1], rgb[2], 0x3c00]
                     })
@@ -380,27 +404,42 @@ fn finite_hdr_survives_trace_filter_storage_and_both_resolves() {
                 .filter(|v| !v.is_finite())
                 .count();
             let hit_count = resolved.iter().filter(|c| c[3] > 0.1).count();
+            // The trace reads radiance above binary16's range as its largest
+            // value.
+            let source = brightness.map(|v| v.min(65504.));
             let energy_error = resolved
                 .iter()
                 .filter(|c| c[3] > 0.1)
                 .flat_map(|c| {
                     (0..3).map(move |channel| {
-                        (c[channel] - brightness[channel] * c[3]).abs() / brightness[channel]
+                        (c[channel] - source[channel] * c[3]).abs() / source[channel]
                     })
                 })
                 .fold(0f32, f32::max);
-            let hit_luminance = resolved
+            let mut radiance: Vec<f32> = resolved
                 .iter()
                 .filter(|c| c[3] > 0.1)
-                .map(|c| (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / c[3])
-                .sum::<f32>()
-                / hit_count.max(1) as f32;
+                .map(|c| luminance(c) / c[3])
+                .collect();
+            radiance.sort_by(f32::total_cmp);
+            let hit_luminance = radiance.iter().sum::<f32>() / hit_count.max(1) as f32;
+            let most_confidence = resolved.iter().map(|c| c[3]).fold(0f32, f32::max);
             eprintln!(
-                "half={half} HDR={brightness:?} roughness={roughness} striped={striped}: resolved={:?} trace={:?} nonfinite={nonfinite} hits={hit_count} energy_error={energy_error} luminance={hit_luminance}",
+                "half={half} HDR={brightness:?} roughness={roughness} striped={}: resolved={:?} trace={:?} nonfinite={nonfinite} hits={hit_count} energy_error={energy_error} luminance={hit_luminance} radiance={:?}..{:?} confidence<={most_confidence}",
+                pattern == Pattern::Striped,
                 resolved[center],
-                traced[(size[1] / 2 * size[0] + size[0] / 4) as usize]
+                traced[(size[1] / 2 * size[0] + size[0] / 4) as usize],
+                radiance.first(),
+                radiance.last()
             );
-            if striped {
+            assert!(
+                most_confidence <= 1.,
+                "half={half} HDR={brightness:?} roughness={roughness}: confidence {most_confidence} above 1"
+            );
+            if pattern == Pattern::Fireflies {
+                assert_eq!(nonfinite, 0, "half={half}: fireflies must resolve finite");
+                firefly_results.push((half, radiance));
+            } else if pattern == Pattern::Striped {
                 let column = |pixels: &[[f32; 4]], size: [u32; 2]| -> Vec<f32> {
                     (size[1] / 4..size[1] * 3 / 4)
                         .map(|y| {
@@ -427,10 +466,16 @@ fn finite_hdr_survives_trace_filter_storage_and_both_resolves() {
             }
         }
     }
-    // Godot filters and resolves luminance-tone-mapped radiance, so blurred
-    // edges are not energy preserving by design. A mirror hit's tone map and
-    // inverse round-trip within one binary16 step (2^-11 below 1.0) of the
-    // stored value t = L / (1 + L), which the inverse scales by (1 + L)^2.
+    // The filter and the resolve average hits with the misses beside them,
+    // and the confidence is averaged by the weights the radiance is (D-120):
+    // what resolves is the source's radiance times the confidence, the
+    // reflection of a uniform source at any confidence, which with a
+    // fallback of that radiance composes to it. Each value stored on the
+    // way, the encoded radiance and confidence at the mip levels the
+    // resolve reads, is within one binary16 step of its own size (2^-10),
+    // and the filter's levels and the resolve's taps keep the ratio of the
+    // two, so 2% is ten such steps on each. Godot's linear confidence left
+    // a reflection of radiance L beside as many misses 2 / (2 + L) of it.
     let ordinary = |brightness: [f32; 3]| brightness.iter().all(|&v| v <= 32.);
     for &(half, brightness, roughness, nonfinite, hits, error, luminance) in &results {
         assert_eq!(
@@ -438,6 +483,13 @@ fn finite_hdr_survives_trace_filter_storage_and_both_resolves() {
             "half={half} HDR={brightness:?} roughness={roughness}: HDR must resolve finite"
         );
         assert!(hits > 0, "fixture must exercise real hits");
+        assert!(
+            error <= 0.02,
+            "half={half} HDR={brightness:?} roughness={roughness}: resolved radiance is {error} of the source's away from the source's times the confidence"
+        );
+        // A mirror hit's tone map and inverse round-trip within one binary16
+        // step (2^-11 below 1.0) of the stored value t = L / (1 + L), which
+        // the inverse scales by (1 + L)^2.
         if roughness == 0. && ordinary(brightness) {
             let bound = (1. + brightness[0]).powi(2) / brightness[0] / 2048.;
             assert!(
@@ -457,6 +509,29 @@ fn finite_hdr_survives_trace_filter_storage_and_both_resolves() {
                 "half={half} HDR={brightness:?} roughness={roughness}: luminance {luminance} below the 32 source's {reference}"
             );
         }
+    }
+    // What resolves beside a firefly, or beside a miss, is a weighted mean
+    // of the hits in reach: no darker than white, the darkest of them, and
+    // no brighter than the firefly. The weights are Godot's, which hold a
+    // firefly to a share of the mean 32753 times smaller than a white
+    // texel's ((1 + 65504) / (1 + 1)), so most of the reflection stays near
+    // white, where a plain mean over the 16 rows between fireflies would be
+    // thousands of times white.
+    for (half, radiance) in firefly_results {
+        let (least, most) = (radiance[0], radiance[radiance.len() - 1]);
+        let median = radiance[radiance.len() / 2];
+        eprintln!(
+            "half={half} fireflies: radiance {least}..{most}, median {median}, {} hits",
+            radiance.len()
+        );
+        assert!(
+            least >= 0.98 && most <= 65504. * 1.02,
+            "half={half}: resolved radiance {least}..{most} leaves the hits' own 1..65504"
+        );
+        assert!(
+            median <= 2.,
+            "half={half}: the fireflies spread to a median radiance of {median}"
+        );
     }
     for (half, raw, filtered) in filter_results {
         let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;

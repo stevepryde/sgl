@@ -19,10 +19,13 @@ fn resolve_borders_match_hardware_filtering_and_clamp_metadata() {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("production Godot resolve"),
         source: wgpu::ShaderSource::Wgsl(
-            (include_str!("../../../crates/sgl-3d/src/stages/reflections/velvet/godot_reflections_resolve.wgsl")
-                .to_owned()
-                + PROBES)
-                .into(),
+            [
+                include_str!("../../../crates/sgl-3d/src/stages/reflections/velvet/godot_reflections_tone_map.wgsl"),
+                include_str!("../../../crates/sgl-3d/src/stages/reflections/velvet/godot_reflections_resolve.wgsl"),
+                PROBES,
+            ]
+            .join("\n")
+            .into(),
         ),
     });
     let entries: Vec<_> = (0..8)
@@ -32,8 +35,13 @@ fn resolve_borders_match_hardware_filtering_and_clamp_metadata() {
             count: None,
             ty: match binding {
                 0..=5 => wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float {
-                        filterable: binding == 4,
+                    // The surface depth is the depth buffer itself.
+                    sample_type: if binding == 0 {
+                        wgpu::TextureSampleType::Depth
+                    } else {
+                        wgpu::TextureSampleType::Float {
+                            filterable: binding == 4,
+                        }
                     },
                     view_dimension: wgpu::TextureViewDimension::D2,
                     multisampled: false,
@@ -91,7 +99,11 @@ fn resolve_borders_match_hardware_filtering_and_clamp_metadata() {
             })
         };
         let input_usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-        let full_depth = texture(full, wgpu::TextureFormat::R32Float, input_usage);
+        let full_depth = texture(
+            full,
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
         let full_normal = texture(full, wgpu::TextureFormat::Rgba32Float, input_usage);
         let half_depth = texture(half_size, wgpu::TextureFormat::R32Float, input_usage);
         let half_normal = texture(half_size, wgpu::TextureFormat::Rgba32Float, input_usage);
@@ -116,11 +128,20 @@ fn resolve_borders_match_hardware_filtering_and_clamp_metadata() {
         };
         let full_count = (full[0] * full[1]) as usize;
         let half_count = (half_size[0] * half_size[1]) as usize;
-        upload(
-            &full_depth,
-            bytemuck::cast_slice(&vec![0.75f32; full_count]),
-            4,
-        );
+        // No copy writes a depth texture: a pass clears it to the depth.
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &full_depth.create_view(&Default::default()),
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.75),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        queue.submit([encoder.finish()]);
         upload(
             &full_normal,
             bytemuck::cast_slice(&vec![[0.5f32, 0.5, 1., 0.]; full_count]),
@@ -133,8 +154,9 @@ fn resolve_borders_match_hardware_filtering_and_clamp_metadata() {
         );
         upload(&mip, bytemuck::cast_slice(&vec![0f32; half_count]), 4);
         let depths = vec![0.75f32; half_count];
-        // Distinct confidence at every texel; RGB is zero so tone-map inversion
-        // cannot change the native sampler comparison.
+        // Distinct confidence at every texel. RGB is zero, so the tone map's
+        // inverse divides every texel by one weight and commutes with the
+        // native sampler's filter, which the reference decodes after.
         let colors: Vec<_> = (0..half_count)
             .map(|i| [0u8, 0, 0, 16 + i as u8 * 11])
             .collect();
@@ -253,7 +275,7 @@ const PROBES: &str = r#"
 fn hardware_reference(@builtin(global_invocation_id) id: vec3<u32>) {
     if (any(id.xy >= textureDimensions(output_color))) { return; }
     let uv = (vec2<f32>(id.xy) + 0.5) / (2.0 * vec2<f32>(textureDimensions(source_color)));
-    textureStore(output_color, vec2<i32>(id.xy), textureSampleLevel(source_color, linear_sampler, uv, 0.0));
+    textureStore(output_color, vec2<i32>(id.xy), ssr_inverse_tone_map(textureSampleLevel(source_color, linear_sampler, uv, 0.0)));
 }
 @compute @workgroup_size(8, 8, 1)
 fn edge_metadata(@builtin(global_invocation_id) id: vec3<u32>) {

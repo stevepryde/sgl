@@ -33,6 +33,10 @@ fn trace_numerical_boundaries() {
                 ),
                 "\n",
                 include_str!(
+                    "../../../crates/sgl-3d/src/stages/reflections/velvet/godot_reflections_tone_map.wgsl"
+                ),
+                "\n",
+                include_str!(
                     "../../../crates/sgl-3d/src/stages/reflections/velvet/godot_reflections_trace.wgsl"
                 )
             )
@@ -209,6 +213,8 @@ fn trace_numerical_boundaries() {
         ("parallel_direction", "parallel", -2),
         ("sky_trace", "sky", 128),
         ("parallel_trace", "parallel", 128),
+        ("facing_direction", "facing", -2),
+        ("facing_trace", "facing", 128),
         ("silhouette_hit", "silhouette", 128),
         ("ordinary_hit", "ordinary", 128),
     ] {
@@ -247,7 +253,7 @@ fn trace_numerical_boundaries() {
         };
         let n = if case == "parallel" {
             Vec3::new(1., 0., 1.).normalize()
-        } else if case == "sky" {
+        } else if case == "sky" || case == "facing" {
             Vec3::Z
         } else {
             Vec3::new(
@@ -268,7 +274,8 @@ fn trace_numerical_boundaries() {
                     continue;
                 }
                 let target = (case == "silhouette" || case == "ordinary") && x >= 64;
-                let receiver = case == "parallel" || case == "ordinary" || x == 32;
+                let receiver =
+                    case == "parallel" || case == "facing" || case == "ordinary" || x == 32;
                 depths.push(if target {
                     projection
                         .project_point3(Vec3::new(
@@ -364,13 +371,19 @@ fn trace_numerical_boundaries() {
                 "silhouette must retain its receiver normal: {rgba:?}"
             );
         }
-        if case == "parallel_direction" || case == "parallel_trace" {
-            assert_eq!(rgba, [0.; 4], "parallel ray is a clean miss");
-            assert_eq!(mip, 0., "parallel ray has no blur footprint");
+        // A ray along the depth planes has no depth to step by, and one a
+        // mirror square to the orthographic view returns along its own pixel
+        // no screen travel to divide by: each is a miss before the traversal
+        // (the direction tap after the guards writes nothing).
+        if case.starts_with("parallel") || case.starts_with("facing") {
+            assert_eq!(rgba, [0.; 4], "{case}: the ray is a clean miss");
+            assert_eq!(mip, 0., "{case}: the ray has no blur footprint");
         }
+        // The white unit source and its confidence are stored under one tone
+        // map, x / (1 + x): a confidence above 0.5 stores above 1/3.
         if case.ends_with("_hit") {
             assert!(
-                rgba[3] > 0.5 && rgba[0] > 0.25,
+                rgba[3] > 1. / 3. && rgba[0] > 0.25,
                 "{case} must retain valid reflection: {rgba:?}"
             );
         }

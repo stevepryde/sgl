@@ -10,7 +10,10 @@
 // Godot's hi-z mip 0 and the pass keeps its own depth history; motion is at
 // the traced size, from the pixel whose depth and normal-roughness the
 // downsample kept at half resolution; pixels Godot does not trace (sky,
-// roughness >= ROUGHNESS_CUTOFF) pass through.
+// roughness >= ROUGHNESS_CUTOFF) pass through. The result is written once,
+// to the first level of the history half this frame writes: Godot's
+// roughness filter builds its mip chain there and the resolve reads it, and
+// the next frame accumulates over that level.
 struct TemporalParams {
 	// This frame's clip position to the previous frame's, neither with its
 	// frame's jitter (TemporalView::reprojection).
@@ -35,9 +38,8 @@ const TEMPORAL_CONTINUES: u32 = 1u;
 @group(0) @binding(6) var normal_roughness: texture_2d<f32>;
 @group(0) @binding(7) var linear_sampler: sampler;
 @group(0) @binding(8) var<uniform> params: TemporalParams;
-@group(0) @binding(9) var output: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(10) var history_output: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(11) var depth_output: texture_storage_2d<r32float, write>;
+@group(0) @binding(9) var history_output: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(10) var depth_output: texture_storage_2d<r32float, write>;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -50,7 +52,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 	let c = textureLoad(temporal_current, p, 0);
 	let traced = z > 0.0 && textureLoad(normal_roughness, p, 0).w < ROUGHNESS_CUTOFF;
 	if ((params.flags & TEMPORAL_CONTINUES) == 0u || !traced) {
-		textureStore(output, p, c);
 		textureStore(history_output, p, c);
 		return;
 	}
@@ -58,7 +59,5 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 	// SGL3D motion of the pixel whose depth `z` is.
 	let moved = textureLoad(motion, p, 0);
 	let accumulated = temporal_accumulate(view, p, c, moved, textureLoad(reprojection, p, 0).x, z);
-	let result = max(accumulated.color, vec4<f32>(0.0));
-	textureStore(output, p, result);
-	textureStore(history_output, p, result);
+	textureStore(history_output, p, max(accumulated.color, vec4<f32>(0.0)));
 }

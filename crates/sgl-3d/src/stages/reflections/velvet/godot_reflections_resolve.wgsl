@@ -11,10 +11,12 @@
 // Half-resolution UVs use the allocated texture dimensions, including odd sizes.
 // Resolve neighborhoods use floor-based texel centers at the top/left borders,
 // retaining interior weights, and clamp color and metadata together at all borders.
-// The inverse tone map's denominator is at least binary16's step below 1.0, so
-// a trace value that rounded to 1.0 in RGBA16F stays finite (#322).
+// The inverse tone map is godot_reflections_tone_map.wgsl's, which decodes the
+// confidence with the radiance (D-120) and keeps a trace value that rounded
+// to 1.0 in RGBA16F finite (#322).
 
-@group(0) @binding(0) var source_depth: texture_2d<f32>;
+// SGL3D's surface depth, which the half-size depth was taken from.
+@group(0) @binding(0) var source_depth: texture_depth_2d;
 @group(0) @binding(1) var source_normal_roughness: texture_2d<f32>;
 @group(0) @binding(2) var source_depth_half: texture_2d<f32>;
 @group(0) @binding(3) var source_normal_roughness_half: texture_2d<f32>;
@@ -22,12 +24,6 @@
 @group(0) @binding(5) var source_mip_level: texture_2d<f32>;
 @group(0) @binding(6) var output_color: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(7) var linear_sampler: sampler;
-
-// Invert the tone mapping we applied in the main trace pass.
-fn inverse_tone_map(color: vec4<f32>) -> vec4<f32> {
-	let rec709_luminance_weights = vec3<f32>(0.2126, 0.7152, 0.0722);
-	return vec4<f32>(color.rgb / max(1.0 - dot(color.rgb, rec709_luminance_weights), 1.0 / 2048.0), color.a);
-}
 
 fn get_sample(depth: f32, normal: vec3<f32>, roughness: f32, requested_pixel_pos: vec2<i32>, color: ptr<function, vec4<f32>>, weight: ptr<function, f32>) {
 	let half_size = vec2<i32>(textureDimensions(source_color));
@@ -40,7 +36,8 @@ fn get_sample(depth: f32, normal: vec3<f32>, roughness: f32, requested_pixel_pos
 	let uv = (vec2<f32>(pixel_pos) + 0.5) / vec2<f32>(half_size);
 
 	let mip_level = textureLoad(source_mip_level, pixel_pos, 0).x * 14.0;
-	*color = inverse_tone_map(textureSampleLevel(source_color, linear_sampler, uv, mip_level));
+	// Invert the tone mapping we applied in the main trace pass.
+	*color = ssr_inverse_tone_map(textureSampleLevel(source_color, linear_sampler, uv, mip_level));
 
 	const DEPTH_FACTOR = 2048.0;
 	const NORMAL_FACTOR = 32.0;
@@ -67,7 +64,7 @@ fn resolve_half(@builtin(global_invocation_id) global_id: vec3<u32>) {
 		return;
 	}
 
-	let depth = textureLoad(source_depth, pixel_pos, 0).x;
+	let depth = textureLoad(source_depth, pixel_pos, 0);
 	let normal_roughness = textureLoad(source_normal_roughness, pixel_pos, 0);
 	let normal = normalize(normal_roughness.xyz * 2.0 - 1.0);
 	let roughness = normal_roughness.w;
@@ -122,7 +119,7 @@ fn resolve_full(@builtin(global_invocation_id) global_id: vec3<u32>) {
 	let screen_uv = (vec2<f32>(pixel_pos) + 0.5) / screen_size;
 	var ssr_mip_level = textureLoad(source_mip_level, pixel_pos, 0).x;
 	ssr_mip_level *= 14.0;
-	let ssr = inverse_tone_map(textureSampleLevel(source_color, linear_sampler, screen_uv, ssr_mip_level));
+	let ssr = ssr_inverse_tone_map(textureSampleLevel(source_color, linear_sampler, screen_uv, ssr_mip_level));
 
 	textureStore(output_color, pixel_pos, ssr);
 }

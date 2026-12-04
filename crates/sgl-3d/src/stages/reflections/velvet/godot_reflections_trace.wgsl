@@ -20,12 +20,27 @@
 // point, the input of godot_reflections_temporal.wgsl's hit reprojection.
 // Radiance above binary16's range (+infinity) reads as its largest finite
 // value, as FSR's PrepareRgb clamps its input, so the tone map makes no
-// inf / inf (#464).
+// inf / inf (#464). The tone map encodes the confidence with the radiance
+// (godot_reflections_tone_map.wgsl, D-120). A ray that crosses less than
+// SCREEN_TRAVEL_MIN of the screen is a miss before the traversal divides by
+// its travel, which Godot's does unguarded.
 
 // The most steps a trace takes, the top of Godot's `ssr_max_steps` range
 // (scene/resources/environment.cpp at the revision above), so a trace ends
 // whatever its parameters say.
 const MOST_STEPS: i32 = 512;
+
+// The least a ray travels across the screen (in UV, per unit of device
+// depth) to be traced. The traversal steps by a ray's depth, so a ray that
+// keeps its screen position (a surface that faces the eye and reflects
+// straight back along its own view ray: a mirror square to an orthographic
+// view, or to the optical axis of a perspective one) has no screen edge to
+// stop at: t_max and the first step are x / 0, and the hit position, ray
+// length and mip level 0 * infinity. Device depth spans 1, so a ray under
+// this travels under a millionth of the screen from end to end, within its
+// own pixel at any render size, where the depth buffer holds nothing but
+// its receiver.
+const SCREEN_TRAVEL_MIN: f32 = 0.000001;
 
 @group(0) @binding(0) var source_last_frame: texture_2d<f32>;
 @group(0) @binding(1) var source_hiz: texture_2d<f32>;
@@ -211,6 +226,14 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 			return;
 		}
 		screen_ray_dir /= abs(screen_ray_dir.z);
+		// SGL3D: a ray that stays in its receiver's pixel meets only its
+		// receiver, a miss with no length to blur over (SCREEN_TRAVEL_MIN).
+		if (dot(screen_ray_dir.xy, screen_ray_dir.xy) < SCREEN_TRAVEL_MIN * SCREEN_TRAVEL_MIN) {
+			textureStore(output_color, pixel_pos, vec4<f32>(0.0));
+			textureStore(output_mip_level, pixel_pos, vec4<f32>(0.0));
+			textureStore(output_reprojection, pixel_pos, vec4<f32>(reflected_depth(receiver_pos, 0.0)));
+			return;
+		}
 
 		let facing_camera = screen_ray_dir.z >= 0.0;
 
@@ -348,8 +371,8 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 			color = vec4<f32>(min(textureSampleLevel(source_last_frame, linear_sampler, reprojected_pos.xy, 0.0).xyz, vec3<f32>(65504.0)), 1.0) * validity;
 
 			// Tone map the SSR color to have smoother roughness filtering across samples with varying luminance.
-			let rec709_luminance_weights = vec3<f32>(0.2126, 0.7152, 0.0722);
-			color = vec4<f32>(color.rgb / (1.0 + dot(color.rgb, rec709_luminance_weights)), color.a);
+			// SGL3D: the confidence with it.
+			color = ssr_tone_map(color);
 		}
 
 		if (roughness > 0.001) {
