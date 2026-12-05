@@ -33,6 +33,10 @@ struct TracedParams {
  // The layer of the depth pair (traced.rs `Targets::depth`) this frame
  // writes; the other holds the last frame's.
  current:u32,
+ // Previous-minus-current raster jitter in +y-down UV space, aligning the
+ // disocclusion depth read with the previous frame's jittered depth grid.
+ jitter_delta:vec2<f32>,
+ padding:vec2<f32>,
 }
 // The linear depth a texel the G-buffer drew nothing at records, which no
 // receiver holds under any projection. A receiver's linear depth says

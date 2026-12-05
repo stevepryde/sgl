@@ -233,6 +233,8 @@ fn still(continues: bool) -> TemporalParams {
         near: 0.1,
         flags: if continues { TEMPORAL_CONTINUES } else { 0 },
         padding: 0,
+        jitter_delta: [0.; 2],
+        padding_jitter: [0.; 2],
     }
 }
 
@@ -343,6 +345,8 @@ fn hits_behind_the_previous_camera_take_no_history() {
             near: 0.1,
             flags: TEMPORAL_CONTINUES,
             padding: 0,
+            jitter_delta: [0.; 2],
+            padding_jitter: [0.; 2],
         },
         1,
     );
@@ -414,6 +418,8 @@ fn a_changed_near_plane_keeps_history() {
             near,
             flags: TEMPORAL_CONTINUES,
             padding: 0,
+            jitter_delta: [0.; 2],
+            padding_jitter: [0.; 2],
         },
         1,
     );
@@ -484,6 +490,8 @@ fn the_left_edge_fallback_reads_the_edge_texel() {
             near: 0.1,
             flags: TEMPORAL_CONTINUES,
             padding: 0,
+            jitter_delta: [0.; 2],
+            padding_jitter: [0.; 2],
         },
         1,
     );
@@ -567,6 +575,8 @@ fn an_offscreen_candidate_cannot_discard_valid_history() {
                 near: 0.1,
                 flags: TEMPORAL_CONTINUES,
                 padding: 0,
+                jitter_delta: [0.; 2],
+                padding_jitter: [0.; 2],
             },
             1,
         );
@@ -612,6 +622,8 @@ fn an_offscreen_candidate_cannot_discard_valid_history() {
             near: 0.1,
             flags: TEMPORAL_CONTINUES,
             padding: 0,
+            jitter_delta: [0.; 2],
+            padding_jitter: [0.; 2],
         },
         1,
     );
@@ -692,6 +704,8 @@ fn a_camera_dolly_keeps_a_stationary_planes_history() {
             near: 0.1,
             flags: TEMPORAL_CONTINUES,
             padding: 0,
+            jitter_delta: [0.; 2],
+            padding_jitter: [0.; 2],
         },
         1,
     );
@@ -752,6 +766,8 @@ fn a_receiver_the_camera_follows_keeps_its_history() {
             near,
             flags: TEMPORAL_CONTINUES,
             padding: 0,
+            jitter_delta: [0.; 2],
+            padding_jitter: [0.; 2],
         },
         1,
     );
@@ -930,4 +946,114 @@ fn a_view_at_rest_keeps_each_pixels_history_as_its_jitter_changes() {
         }
     }
     eprintln!("farthest a texel went from its own hit: {worst}");
+}
+
+// Plausible defect: temporal_reprojection.wgsl compares this frame's jittered
+// receiver depth against `temporal_depth_history` sampled at the unjittered UV
+// without compensating for the inter-frame jitter shift. On a steep grazing
+// glossy floor whose linear depth changes by >10.5% across a pixel's jitter
+// shift, the primary check fails every time jitter flips, invoking the 3x3
+// vicinity search (which shifts history by a whole texel and smears sharp
+// reflections) or disoccluding completely.
+// Oracle: a stationary sloped plane whose reversed-Z device depth varies
+// linearly with unjittered screen v (exact perspective plane) and whose
+// reflected radiance is constant at every pixel (the sharp step pattern
+// `hits(0)`). With jitter-aligned depth comparison and unjittered radiance
+// reprojection (D-115), every interior pixel must keep its own hit to within
+// binary16 rounding (0.002) across all jittered frames.
+#[test]
+fn a_sloped_glossy_receiver_keeps_its_history_under_raster_jitter() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let pass = Pass::new(&device, &queue);
+    let make_pattern = |hi: f32, lo: f32| -> Vec<u16> {
+        let hi_bits = motion_half(hi);
+        let lo_bits = motion_half(lo);
+        (0..SIZE * SIZE)
+            .flat_map(|i| {
+                let (x, y) = (i % SIZE, i / SIZE);
+                let bits = if (x + y).is_multiple_of(3) {
+                    hi_bits
+                } else {
+                    lo_bits
+                };
+                [bits, bits, bits, ONE]
+            })
+            .collect()
+    };
+    // pattern0 (0.85 / 0.50) lies strictly inside pattern1 (0.80 / 0.30)'s
+    // 3x3 colour box [mean - 2*sigma, mean + 2*sigma] = [0.00, 0.938], so
+    // unshifted history retention yields exact 0.95 * pattern0 + 0.05 * pattern1
+    // (0.8475 / 0.4900), while disocclusion yields 0.80/0.30 (err 0.048..0.19)
+    // and 3x3 neighbor shift swaps hi/lo (err ~0.33).
+    let pattern0 = make_pattern(0.85, 0.5);
+    let pattern1 = make_pattern(0.8, 0.3);
+    // Use two frames with maximum vertical Halton-style jitter delta (0.9 px)
+    // on a steep grazing floor near the horizon (16%+ linear depth change per
+    // texel) so uncompensated depth comparison exceeds the 10.54% threshold.
+    let jitters = [[0.0f32, 0.45f32], [0.0, -0.45]];
+    let mut history = CameraHistory::default();
+    let mut worst = 0f32;
+    let mut failed_texels = 0usize;
+    for (index, jitter) in jitters.iter().enumerate() {
+        let ndc_jitter = jitter.map(|pixels| 2. * pixels / SIZE as f32);
+        let camera = CameraFrame {
+            view: glam::camera::rh::view::look_at_mat4(Vec3::new(0., 1., 4.), Vec3::ZERO, Vec3::Y),
+            projection: crate::perspective(1.2, 1., 0.1),
+            jitter: ndc_jitter,
+        };
+        let mut sloped_depth = vec![0f32; (SIZE * SIZE) as usize];
+        for y in 0..SIZE {
+            let v_unjittered = (y as f32 + 0.5) / SIZE as f32 + 0.5 * ndc_jitter[1];
+            // Reversed-Z device depth affine in unjittered v: near the top
+            // (y = 2..12), linear depth changes by 12%..40% per texel.
+            let z = (0.002 + 0.40 * v_unjittered).max(0.001);
+            for x in 0..SIZE {
+                sloped_depth[(y * SIZE + x) as usize] = z;
+            }
+        }
+        upload(&queue, &pass.depth, bytemuck::cast_slice(&sloped_depth), 4);
+        upload(
+            &queue,
+            &pass.reprojection,
+            bytemuck::cast_slice(&sloped_depth),
+            4,
+        );
+        let frame = history.begin(camera, false, glam::DVec3::ZERO, 0., 0);
+        let reflection = reflection_camera::Camera::new(camera.view, camera.jittered_projection());
+        let current = if index == 0 { &pattern0 } else { &pattern1 };
+        let output = pass.run(
+            (&device, &queue),
+            current,
+            TemporalParams::new(&reflection, &frame, index > 0, [SIZE; 2]),
+            index % 2,
+        );
+        history.finish(frame);
+        if index == 1 {
+            // Expected exact unshifted temporal blend: 0.95 * pattern0 + 0.05 * pattern1.
+            for y in 2..(SIZE - 2) {
+                for x in 2..(SIZE - 2) {
+                    let i = (y * SIZE + x) as usize;
+                    let expected = if (x + y).is_multiple_of(3) {
+                        0.95 * 0.85 + 0.05 * 0.8
+                    } else {
+                        0.95 * 0.5 + 0.05 * 0.3
+                    };
+                    let err = (output[i][0] - expected).abs();
+                    if err >= 0.01 {
+                        failed_texels += 1;
+                    }
+                    worst = worst.max(err);
+                }
+            }
+        }
+    }
+    eprintln!(
+        "sloped glossy receiver under jitter: failed_texels={failed_texels}, worst_err={worst:.5}"
+    );
+    assert!(
+        worst < 0.01,
+        "sloped receiver smeared or disoccluded under jitter: {failed_texels} texels failed, worst_err={worst:.5}"
+    );
 }

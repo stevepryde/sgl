@@ -516,7 +516,7 @@ fn resolved_rays(
             range: super::super::RANGE,
             previous_near: 0.1,
             fade: 0.1,
-            padding: [0; 2],
+            jitter_delta: [0.; 2],
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });

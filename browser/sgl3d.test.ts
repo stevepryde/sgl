@@ -82,20 +82,16 @@ test(
       // core set would pass every other check.
       expect(lines).toContain("ok FSR resource set: SdkFormats");
       expect(lines).toContain("ok FSR resource set without tier2: Core");
-      for (const method of ["FSR2", "FSR3"]) {
-        const ran = lines.find((line) => line.startsWith(`ok ${method} Quality, core set:`));
-        expect(ran).toContain(`antialiasing ${method[0]}${method.slice(1).toLowerCase()},`);
-        expect(ran).not.toContain("FSR off");
-      }
+      const coreRan = lines.find((line) => line.startsWith("ok FSR3 Quality, core set:"));
+      expect(coreRan).toContain("antialiasing Fsr3,");
+      expect(coreRan).not.toContain("FSR off");
       // Chromium grants what FSR's resource sets need, so FSR runs:
       // the renderer's effective antialiasing is the one selected, with no
       // reason for a fallback, at Native AA and at an upscaling quality.
-      for (const method of ["FSR2", "FSR3"]) {
-        for (const quality of ["Native AA", "Quality"]) {
-          const ran = lines.find((line) => line.startsWith(`ok ${method} ${quality}:`));
-          expect(ran).toContain(`antialiasing ${method[0]}${method.slice(1).toLowerCase()},`);
-          expect(ran).not.toContain("FSR off");
-        }
+      for (const quality of ["Native AA", "Quality"]) {
+        const ran = lines.find((line) => line.startsWith(`ok FSR3 ${quality}:`));
+        expect(ran).toContain("antialiasing Fsr3,");
+        expect(ran).not.toContain("FSR off");
       }
       expect(errors).toEqual([]);
     } finally {

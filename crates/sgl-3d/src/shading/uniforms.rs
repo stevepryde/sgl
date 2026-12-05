@@ -14,8 +14,6 @@ pub(crate) const FRAME_BAKED_LIGHTING: u32 = 2;
 pub(crate) const FRAME_IRRADIANCE_ATLAS: u32 = 4;
 /// `Frame::flags`: the backdrop is `backdrop_color`, not the panorama.
 pub(crate) const FRAME_BACKDROP_COLOR: u32 = 8;
-/// `Frame::flags`: the camera's shadows take the temporal filter.
-pub(crate) const FRAME_TEMPORAL_SHADOW_FILTER: u32 = 16;
 /// `Frame::flags`: the camera's shadows take one hardware 2×2 tap.
 pub(crate) const FRAME_HARDWARE_SHADOW_FILTER: u32 = 32;
 /// `Frame::flags`: the dynamic GI volume lights the frame.
@@ -25,8 +23,8 @@ pub(crate) const FRAME_IRRADIANCE_VOLUME: u32 = 128;
 /// `Frame::flags`: the backdrop is the procedural sky (`FrameEnvironment::Sky`):
 /// the sky-view table and the lights' discs.
 pub(crate) const FRAME_BACKDROP_SKY: u32 = 256;
-/// `Frame::flags`: the camera's shadows take the soft filter, with the
-/// temporal filter's bit.
+/// `Frame::flags`: the camera's shadows take the frame-independent soft
+/// (PCSS) filter (`Settings::soft_shadows`).
 pub(crate) const FRAME_SOFT_SHADOW_FILTER: u32 = 512;
 /// `Object::flags`: a static instance; a moving one has the bit clear.
 pub(crate) const OBJECT_STATIC: u32 = 1;

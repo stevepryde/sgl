@@ -1,6 +1,6 @@
 //! The sharpening suite of the scenario harness (`specs/testing.md`, "SGL3D
 //! scenario harness"): post's RCAS (Frame item 15) under every antialiasing
-//! method, TAA, SMAA, none, FSR2 and FSR3 (where the device runs them), on
+//! method, TAA, SMAA, none and FSR3 (where the device runs it), on
 //! the temporal suites' shared stage at rest (`scenario::temporal`). Each
 //! case renders the same script three times, unsharpened and at sharpness
 //! 0.8 and 1, and reads the last frame's `DiagnosticTarget::ToneMapped`, the
@@ -43,7 +43,7 @@ const SHARPNESSES: [f32; 2] = [0.8, 1.];
 /// history. `None` where the device does not run `method`.
 fn frames(method: Antialiasing) -> Option<[(Image, Image); 3]> {
     let gpu = match method {
-        Antialiasing::Fsr2 | Antialiasing::Fsr3 => fsr_gpu(),
+        Antialiasing::Fsr3 => fsr_gpu(),
         _ => gpu(),
     }?;
     let scenario = stage(&still);
@@ -126,10 +126,10 @@ fn fsr_output_is_not_sharpened(method: Antialiasing) {
 mod sharpens_every_method {
     use sgl_3d::settings::Antialiasing::*;
     crate::scenario::temporal::case_tests!(sharpens_every_method;
-        taa: (Taa), smaa: (Smaa), off: (Off), fsr2: (Fsr2), fsr3: (Fsr3));
+        taa: (Taa), smaa: (Smaa), off: (Off), fsr3: (Fsr3));
 }
 
 mod fsr_output_is_not_sharpened {
     use sgl_3d::settings::Antialiasing::*;
-    crate::scenario::temporal::case_tests!(fsr_output_is_not_sharpened; fsr2: (Fsr2), fsr3: (Fsr3));
+    crate::scenario::temporal::case_tests!(fsr_output_is_not_sharpened; fsr3: (Fsr3));
 }

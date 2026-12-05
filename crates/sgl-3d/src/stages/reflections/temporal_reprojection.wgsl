@@ -51,6 +51,10 @@ struct TemporalView {
  previous_near:f32,
  // This frame's near plane, which wrote the receiver's depth.
  near:f32,
+ // Previous-minus-current raster jitter in +y-down UV space, aligning the
+ // depth disocclusion lookup with the previous frame's jittered depth grid
+ // while radiance reprojection stays on the unjittered grid (D-115).
+ jitter_delta:vec2<f32>,
 }
 fn temporal_saturated(uv:vec2<f32>)->bool {
  return all(uv==clamp(uv,vec2(0.),vec2(1.)));
@@ -90,9 +94,42 @@ fn temporal_disocclusion(view:TemporalView,depth:f32,history:f32)->f32 {
  let previous=linear_depth(view.previous_near,history);
  return exp(-abs(previous-depth)/depth*DISOCCLUSION_DEPTH_WEIGHT);
 }
-fn temporal_history_depth(view:TemporalView,uv:vec2<f32>)->f32 {
- let q=clamp(vec2<i32>(floor(uv*view.size.xy)),vec2(0),vec2<i32>(view.size.xy)-vec2(1));
- return textureLoad(temporal_depth_history,q,0).x;
+fn temporal_history_depth_texel(view:TemporalView,q:vec2<i32>)->f32 {
+ let last=vec2<i32>(view.size.xy)-vec2(1);
+ return textureLoad(temporal_depth_history,clamp(q,vec2(0),last),0).x;
+}
+// Evaluates depth disocclusion at history UV `uv` by reading the previous
+// frame's jittered depth grid at `uv + view.jitter_delta`. When jitter
+// changed between frames, reversed-Z device depth is affine in screen UV
+// across any perspective plane, so bilinear interpolation over four
+// continuous receiver taps (no depth cliff > 2x across one texel) matches a
+// sloped plane across sub-texel jitter without shifting the radiance history
+// off the unjittered grid (D-115); unjittered frames and silhouette/cliff
+// texels use the exact nearest tap.
+fn temporal_history_disocclusion(view:TemporalView,uv:vec2<f32>,depth:f32)->f32 {
+ let depth_uv=uv+view.jitter_delta;
+ if all(view.jitter_delta==vec2(0.)) {
+  let q=vec2<i32>(floor(depth_uv*view.size.xy));
+  return temporal_disocclusion(view,depth,temporal_history_depth_texel(view,q));
+ }
+ let pos=depth_uv*view.size.xy-vec2(.5);
+ let base=vec2<i32>(floor(pos));
+ let f=pos-floor(pos);
+ let d00=temporal_history_depth_texel(view,base);
+ let d10=temporal_history_depth_texel(view,base+vec2(1,0));
+ let d01=temporal_history_depth_texel(view,base+vec2(0,1));
+ let d11=temporal_history_depth_texel(view,base+vec2(1,1));
+ let near_x0=select(d00,d10,f.x>=.5);
+ let near_x1=select(d01,d11,f.x>=.5);
+ let nearest=select(near_x0,near_x1,f.y>=.5);
+ var weight=temporal_disocclusion(view,depth,nearest);
+ let min_d=min(min(d00,d10),min(d01,d11));
+ let max_d=max(max(d00,d10),max(d01,d11));
+ if min_d>0. && max_d<=min_d*2. {
+  let interp=mix(mix(d00,d10,f.x),mix(d01,d11,f.x),f.y);
+  weight=max(weight,temporal_disocclusion(view,depth,interp));
+ }
+ return weight;
 }
 // A history colour, the disocclusion weight where it was read (0 when
 // disoccluded) and its UV.
@@ -100,7 +137,7 @@ struct TemporalHistory { color:vec4<f32>, disocclusion:f32, uv:vec2<f32> }
 fn temporal_previous_color(view:TemporalView,previous_uv:vec2<f32>,depth:f32)->TemporalHistory {
  var uv=previous_uv;
  var color=textureSampleLevel(temporal_history,linear_sampler,uv,0.);
- var disocclusion=temporal_disocclusion(view,depth,temporal_history_depth(view,uv));
+ var disocclusion=temporal_history_disocclusion(view,uv,depth);
  if disocclusion>DISOCCLUSION_THRESHOLD {
   return TemporalHistory(color,disocclusion,uv);
  }
@@ -111,7 +148,7 @@ fn temporal_previous_color(view:TemporalView,previous_uv:vec2<f32>,depth:f32)->T
   for(var y=-1;y<=1;y++) {
    for(var x=-1;x<=1;x++) {
     let candidate=uv+vec2<f32>(vec2(x,y))*texel;
-    let weight=temporal_disocclusion(view,depth,temporal_history_depth(view,candidate));
+    let weight=temporal_history_disocclusion(view,candidate,depth);
     if weight>disocclusion {
      disocclusion=weight;
      uv=candidate;

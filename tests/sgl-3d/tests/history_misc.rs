@@ -57,9 +57,8 @@ fn stripes() -> Scenario<'static> {
 /// distance by a share of the remaining delta. On a still view it moves only
 /// as far as the jitter moves the metered average. The bound is the number
 /// the register states: neither a frame's step nor the movement across the
-/// measured cycles reaches one 8-bit output code (`visible_step`), far below
-/// FSR2's lock threshold (a 1.88x drift, 0.91 stops) and invisible to
-/// FSR3's luma tests, which take the current exposure on both sides.
+/// measured cycles reaches one 8-bit output code (`visible_step`), invisible
+/// to FSR3's luma tests, which take the current exposure on both sides.
 fn still_exposure(method: Antialiasing) {
     let Some(gpu) = device(method) else { return };
     let scenario = stripes();
@@ -98,10 +97,6 @@ mod still_exposure {
     #[test]
     fn taa() {
         super::still_exposure(Antialiasing::Taa)
-    }
-    #[test]
-    fn fsr2() {
-        super::still_exposure(Antialiasing::Fsr2)
     }
     #[test]
     fn fsr3() {

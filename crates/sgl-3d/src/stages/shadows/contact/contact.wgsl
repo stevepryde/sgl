@@ -17,9 +17,9 @@
 // outside the target being the far depth, 0, which Godot's border sampler
 // returns; the light's shadow opacity is not taken here (Godot's `opacity`):
 // lighting blends the mask with the cascades at the light's one shadow
-// opacity; `blur` is 1 only while temporal antialiasing resolves the
-// dither, which SGL3D's interleaved gradient noise turns by the frame
-// (noise.wgsl); the surface thickness is Godot's default, a constant; a
+// opacity; Bend Studio's undithered 4-bucket averaged march runs directly
+// without per-frame noise so stationary contact shadows never boil under
+// TAA, FSR, SMAA or Off; the surface thickness is Godot's default, a constant; a
 // texel outside the target is not written; the wave at the light's own
 // pixel, which has no march, writes that pixel lit and nothing else (#949);
 // the debug edge flag is dropped; only the pixel's own read step is kept
@@ -58,9 +58,6 @@ struct ContactParams {
  // The light's pixel position, depth and w's sign, or its direction on
  // screen with w 0 where its rays are parallel there.
  light_coordinate:vec4<f32>,
- // 1 while temporal antialiasing resolves the dither, else 0.
- blur:f32,
- frame:u32,
 }
 
 @group(0) @binding(0) var depth_buffer:texture_depth_2d;
@@ -156,8 +153,41 @@ fn organise_groups_orthogonal(light:vec4<f32>,group_id:i32,group_offset:vec2<i32
  *group_delta=*group_end-*group_start;
 }
 
+// Converging waves fan out from the light so adjacent rays can land on the
+// same integer pixel and race on `textureStore`, making stationary contact
+// shadows flicker frame to frame. Returns true when the immediate successor
+// ray along the wave's stepping axis (or the first ray of the adjacent wave
+// at the tile edge) is in bounds, active and lands on the exact same
+// `write_xy`, so only the last ray hitting each pixel writes it.
+fn superseded_by_next_ray(light:vec4<f32>,converging:f32,group_id:i32,group_offset:vec2<i32>,num_waves:vec2<i32>,thread_id:i32,write_xy:vec2<i32>)->bool {
+ let xy0=group_offset*WAVE_SIZE+params.light_offset;
+ let sign_xy=vec2<i32>(sign(vec2<f32>(xy0)));
+ let horizontal=abs(xy0.y)>abs(xy0.x) || xy0.x==xy0.y;
+ let axis=select(vec2(0,sign_xy.x),vec2(-sign_xy.y,0),horizontal);
+ let at_edge=group_id==WAVE_SIZE-1;
+ let next_id=select(group_id+1,0,at_edge);
+ let next_offset=select(group_offset,group_offset+axis,at_edge);
+ if any(next_offset<vec2(0)) || any(next_offset>=num_waves) {
+  return false;
+ }
+ if all(next_offset*WAVE_SIZE+params.light_offset==vec2(0)) {
+  return false;
+ }
+ var nx_major:bool;
+ var nstart:vec2<f32>;
+ var nend:vec2<f32>;
+ var ndelta:vec2<f32>;
+ var ndist:f32;
+ var npos:vec2<f32>;
+ organise_groups(light,converging,next_id,next_offset,thread_id,&nx_major,&nstart,&nend,&ndelta,&ndist,&npos);
+ if any(max(nstart,nend)<vec2(0.0)) || any(min(nstart,nend)>vec2<f32>(params.screen_size)) {
+  return false;
+ }
+ return all(vec2<i32>(floor(npos))==write_xy);
+}
+
 @compute @workgroup_size(64,1,1)
-fn contact_shadows(@builtin(workgroup_id) workgroup_id:vec3<u32>,@builtin(local_invocation_id) local_invocation_id:vec3<u32>) {
+fn contact_shadows(@builtin(workgroup_id) workgroup_id:vec3<u32>,@builtin(local_invocation_id) local_invocation_id:vec3<u32>,@builtin(num_workgroups) num_workgroups:vec3<u32>) {
  let group_id=i32(workgroup_id.x);
  let thread_id=i32(local_invocation_id.x);
  let group_offset=vec2<i32>(workgroup_id.yz);
@@ -206,7 +236,7 @@ fn contact_shadows(@builtin(workgroup_id) workgroup_id:vec3<u32>,@builtin(local_
  var sample_distance:f32;
  var depth_thickness_scale:f32;
 
- let write_xy=vec2<i32>(pixel_pos);
+ let write_xy=vec2<i32>(floor(pixel_pos));
  // READ_COUNT read steps: the level's reach.
  for(var i:i32=0;i<READ_COUNT;i++) {
   let read_xy=floor(pixel_pos);
@@ -275,8 +305,6 @@ fn contact_shadows(@builtin(workgroup_id) workgroup_id:vec3<u32>,@builtin(local_
   start_depth=(start_depth-light.z*sample_distance)*depth_scale-Z_SIGN;
  }
 
- start_depth+=params.blur*interleaved_gradient_noise(vec2<f32>(write_xy),params.frame);
-
  let sample_index=thread_id+1;
  var shadow_value=vec4(1.0);
  var hard_shadow=1.0;
@@ -318,6 +346,8 @@ fn contact_shadows(@builtin(workgroup_id) workgroup_id:vec3<u32>,@builtin(local_
  // Average the 4 buckets, then take the harder of hard_shadow and averaged result
  let shadow=min(hard_shadow,dot(shadow_value,vec4(0.25)));
  if all(write_xy>=vec2(0)) && all(write_xy<params.screen_size) {
-  textureStore(output_shadow,write_xy,vec4(shadow,0.0,0.0,1.0));
+  if converging==0.0 || !superseded_by_next_ray(light,converging,group_id,group_offset,vec2<i32>(num_workgroups.yz),thread_id,write_xy) {
+   textureStore(output_shadow,write_xy,vec4(shadow,0.0,0.0,1.0));
+  }
  }
 }

@@ -353,7 +353,7 @@ fn silhouette(gpu: &Gpu, antialiasing: Antialiasing, settle: u32) -> (Image, Ima
 /// the darkened pixel displays darker.
 fn blurred_over_a_sharp_background(antialiasing: Antialiasing) {
     let (gpu, settle) = match antialiasing {
-        Antialiasing::Fsr2 => (fsr_gpu(), SETTLE),
+        Antialiasing::Fsr3 => (fsr_gpu(), SETTLE),
         Antialiasing::Taa => (gpu(), SETTLE),
         _ => (gpu(), 1),
     };
@@ -398,7 +398,7 @@ fn blurred_over_a_sharp_background(antialiasing: Antialiasing) {
 mod blurred_over_a_sharp_background {
     use sgl_3d::settings::Antialiasing::*;
     crate::scenario::temporal::case_tests!(blurred_over_a_sharp_background;
-        off: (Off), taa: (Taa), fsr2: (Fsr2));
+        off: (Off), taa: (Taa), fsr3: (Fsr3));
 }
 
 // Plausible defects: a blurred background gathered over an in-focus

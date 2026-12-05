@@ -1,6 +1,6 @@
 //! The temporal antialiasing suite of the scenario harness
-//! (`specs/testing.md`, "SGL3D scenario harness"): TAA, and FSR2 and FSR3
-//! where the device runs them, judged against analytic truth, a supersampled
+//! (`specs/testing.md`, "SGL3D scenario harness"): TAA and FSR3
+//! where the device runs it, judged against analytic truth, a supersampled
 //! reference, equivalent scripts, bounds and the numbers the spec states.
 //! Case 12, the bound, is checked over every antialiased frame each test
 //! read, after the case's own assertions (`Failures::bounded`). Cases 3, 4
@@ -10,7 +10,7 @@
 //! variants together would take longer than a test may alone), named
 //! `<case>::<method>…`, so a change to one resolve reruns only its tests:
 //! `cargo test -p sgl-3d-tests --test scenario_temporal_antialiasing
-//! panning_keeps_history::fsr2`. FSR's tests skip, saying so, where the
+//! panning_keeps_history::fsr3`. FSR's tests skip, saying so, where the
 //! device lacks its features. Each test renders its own oracles. A case
 //! that runs TAA alone is one test, or one per variant.
 //!
@@ -87,7 +87,7 @@ const FAR: f32 = 500.;
 fn stores_after_motion(method: Antialiasing) -> f32 {
     match method {
         Antialiasing::Taa => 1.,
-        Antialiasing::Fsr2 | Antialiasing::Fsr3 => 2.,
+        Antialiasing::Fsr3 => 2.,
         other => panic!("{other:?} is not under test"),
     }
 }
@@ -148,8 +148,8 @@ const DISTANCES: [(&str, f32); 2] = [NEAR, DISTANT];
 macro_rules! every_method {
     ($case:ident) => {
         mod $case {
-            use sgl_3d::settings::Antialiasing::{Fsr2, Fsr3, Taa};
-            crate::scenario::temporal::case_tests!($case; taa: (Taa), fsr2: (Fsr2), fsr3: (Fsr3));
+            use sgl_3d::settings::Antialiasing::{Fsr3, Taa};
+            crate::scenario::temporal::case_tests!($case; taa: (Taa), fsr3: (Fsr3));
         }
     };
 }
@@ -1144,18 +1144,13 @@ fn a_surface_its_vertex_function_moves_from_rest_uncovers_what_lies_behind(
 mod a_surface_its_vertex_function_moves_from_rest_uncovers_what_lies_behind {
     use super::Over::{FarWall, NearWall, Sky};
     use super::{DISTANT, NEAR};
-    use sgl_3d::settings::Antialiasing::{Fsr2, Fsr3, Taa};
+    use sgl_3d::settings::Antialiasing::{Fsr3, Taa};
     crate::scenario::temporal::case_tests!(a_surface_its_vertex_function_moves_from_rest_uncovers_what_lies_behind;
         taa_near_over_the_sky: (Taa, NEAR, Sky),
         taa_far_over_the_sky: (Taa, DISTANT, Sky),
         taa_near_over_a_far_wall: (Taa, NEAR, FarWall),
         taa_far_over_a_far_wall: (Taa, DISTANT, FarWall),
         taa_near_over_a_near_wall: (Taa, NEAR, NearWall),
-        fsr2_near_over_the_sky: (Fsr2, NEAR, Sky),
-        fsr2_far_over_the_sky: (Fsr2, DISTANT, Sky),
-        fsr2_near_over_a_far_wall: (Fsr2, NEAR, FarWall),
-        fsr2_far_over_a_far_wall: (Fsr2, DISTANT, FarWall),
-        fsr2_near_over_a_near_wall: (Fsr2, NEAR, NearWall),
         fsr3_near_over_the_sky: (Fsr3, NEAR, Sky),
         fsr3_far_over_the_sky: (Fsr3, DISTANT, Sky),
         fsr3_near_over_a_far_wall: (Fsr3, NEAR, FarWall),
@@ -1172,10 +1167,8 @@ const DEPARTURE_FRAMES: (u32, u32) = (HOLD + 1, HOLD + 1 + 3 * HOLD);
 /// #802 at `rate` pixels a frame, over the sky, a wall at 4 km and a wall
 /// at 8 m behind the card at `DEPTH`: faster than the 3x3 closest-motion
 /// search reaches, so under TAA only the reach of the moving card (Frame
-/// item 11) re-arms the hold on what it uncovers, and FSR2 and FSR3 resolve
-/// it with their own reprojection and locks. FSR2's radiance bound at 4 px
-/// a frame, where the card leaves the frame at its edge, guards #808. The
-/// oracle is `departures`'.
+/// item 11) re-arms the hold on what it uncovers, and FSR3 resolves
+/// it with its own reprojection and locks. The oracle is `departures`'.
 fn a_surface_its_vertex_function_moves_from_rest_beyond_the_search(
     method: Antialiasing,
     rate: f32,
@@ -1196,19 +1189,17 @@ fn a_surface_its_vertex_function_moves_from_rest_beyond_the_search(
 }
 
 mod a_surface_its_vertex_function_moves_from_rest_at_1_5_px_a_frame {
-    use sgl_3d::settings::Antialiasing::{Fsr2, Fsr3, Taa};
+    use sgl_3d::settings::Antialiasing::{Fsr3, Taa};
     crate::scenario::temporal::case_tests!(a_surface_its_vertex_function_moves_from_rest_beyond_the_search;
         taa: (Taa, 1.5),
-        fsr2: (Fsr2, 1.5),
         fsr3: (Fsr3, 1.5),
     );
 }
 
 mod a_surface_its_vertex_function_moves_from_rest_at_4_px_a_frame {
-    use sgl_3d::settings::Antialiasing::{Fsr2, Fsr3, Taa};
+    use sgl_3d::settings::Antialiasing::{Fsr3, Taa};
     crate::scenario::temporal::case_tests!(a_surface_its_vertex_function_moves_from_rest_beyond_the_search;
         taa: (Taa, 4.),
-        fsr2: (Fsr2, 4.),
         fsr3: (Fsr3, 4.),
     );
 }

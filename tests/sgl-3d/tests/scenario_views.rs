@@ -216,8 +216,8 @@ fn views_match_their_solo_runs(method: Antialiasing) {
 }
 
 mod views_match_their_solo_runs {
-    use sgl_3d::settings::Antialiasing::{Fsr2, Fsr3, Taa};
-    crate::scenario::temporal::case_tests!(views_match_their_solo_runs; taa: (Taa), fsr2: (Fsr2), fsr3: (Fsr3));
+    use sgl_3d::settings::Antialiasing::{Fsr3, Taa};
+    crate::scenario::temporal::case_tests!(views_match_their_solo_runs; taa: (Taa), fsr3: (Fsr3));
 }
 
 /// F-12 (guard 2). Plausible defects: creating, resizing or dropping a view
@@ -266,10 +266,10 @@ fn a_view_keeps_its_history_while_another_appears_resizes_and_leaves(method: Ant
 }
 
 mod a_view_keeps_its_history_while_another_appears_resizes_and_leaves {
-    use sgl_3d::settings::Antialiasing::{Fsr2, Fsr3, Taa};
+    use sgl_3d::settings::Antialiasing::{Fsr3, Taa};
     crate::scenario::temporal::case_tests!(
         a_view_keeps_its_history_while_another_appears_resizes_and_leaves;
-        taa: (Taa), fsr2: (Fsr2), fsr3: (Fsr3)
+        taa: (Taa), fsr3: (Fsr3)
     );
 }
 
@@ -325,8 +325,8 @@ fn a_view_that_skips_a_frame_restarts(method: Antialiasing) {
 }
 
 mod a_view_that_skips_a_frame_restarts {
-    use sgl_3d::settings::Antialiasing::{Fsr2, Fsr3, Taa};
-    crate::scenario::temporal::case_tests!(a_view_that_skips_a_frame_restarts; taa: (Taa), fsr2: (Fsr2), fsr3: (Fsr3));
+    use sgl_3d::settings::Antialiasing::{Fsr3, Taa};
+    crate::scenario::temporal::case_tests!(a_view_that_skips_a_frame_restarts; taa: (Taa), fsr3: (Fsr3));
 }
 
 /// F-13. Plausible defect: `finish_frame` commits the scene as it is when it

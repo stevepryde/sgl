@@ -1,5 +1,5 @@
 //! The FSR upscaling suite of the scenario harness (`specs/testing.md`,
-//! "SGL3D scenario harness"): FSR2 and FSR3, where the device runs them, at
+//! "SGL3D scenario harness"): FSR3, where the device runs it, at
 //! the qualities where the render size is below the scene (display) size;
 //! and every temporal method, TAA included, under camera rotation.
 //! `scenario_temporal_antialiasing` judges FSR at Native AA, where the two
@@ -96,8 +96,8 @@ fn at_quality(rig: &mut Rig, scenario: &Scenario, quality: FsrQuality) -> [u32; 
 
 /// How far, in scene pixels, what FSR shows at a pixel can come from at
 /// `rig`'s sizes: its upsample reads the 4x4 render pixels nearest the
-/// pixel's centre at most (FSR3's `ffx_fsr3upscaler_upsample.h`; FSR2's
-/// 3x3), whose jittered samples lie within 2.5 render pixels of it, and its
+/// pixel's centre at most (FSR3's `ffx_fsr3upscaler_upsample.h`), whose
+/// jittered samples lie within 2.5 render pixels of it, and its
 /// history fetch the 4x4 history pixels around the reprojected position
 /// (`HistorySample`, Lanczos 2), 2 scene pixels.
 fn reach(rig: &Rig) -> f32 {
@@ -163,11 +163,9 @@ struct Rest {
 /// (`ffx_fsr3upscaler_prepare_reactivity.h:203-236`), and the reset frame
 /// seeds history with the rectification box's centre at weight 1
 /// (`ffx_fsr3upscaler_upsample.h:635-643`). So at rest a frame contributes
-/// about 5% at most, where the Lanczos sum peaks. FSR2 weights a frame by 1/12 (`ffx_fsr2_upsample.h:452`,
-/// `ffx_fsr2_common.h:51`), and its history weight, 1 - reactive, grows over
-/// about nine frames as the temporal reactive factor squares down from 1
-/// (`ffx_fsr2_accumulate.h:128`, `193-202`). The sources are `sp-fidelity`'s
-/// vendored SDK 1.1.4 (`sdk/include/FidelityFX/gpu/{fsr2,fsr3upscaler}/`).
+/// about 5% at most, where the Lanczos sum peaks. The sources are
+/// `sp-fidelity`'s vendored SDK 1.1.4
+/// (`sdk/include/FidelityFX/gpu/fsr3upscaler/`).
 fn settle_at_rest(
     scenario: &Scenario,
     rig: &mut Rig,
@@ -238,18 +236,13 @@ fn settle_at_rest(
     unreachable!("at least one cycle")
 }
 
-/// A module named after a case holding one test per FSR version and
-/// upscaling quality.
+/// A module named after a case holding one test per FSR3 upscaling quality.
 macro_rules! upscaling {
     ($module:ident, $case:ident) => {
         mod $module {
-            use sgl_3d::settings::Antialiasing::{Fsr2, Fsr3};
+            use sgl_3d::settings::Antialiasing::Fsr3;
             use sgl_3d::settings::FsrQuality::{Balanced, Performance, Quality, UltraPerformance};
             crate::scenario::temporal::case_tests!($case;
-                fsr2_quality: (Fsr2, Quality),
-                fsr2_balanced: (Fsr2, Balanced),
-                fsr2_performance: (Fsr2, Performance),
-                fsr2_ultra_performance: (Fsr2, UltraPerformance),
                 fsr3_quality: (Fsr3, Quality),
                 fsr3_balanced: (Fsr3, Balanced),
                 fsr3_performance: (Fsr3, Performance),
@@ -259,19 +252,14 @@ macro_rules! upscaling {
     };
 }
 
-/// `upscaling!` with Native AA for each version too, and `$extra` tests.
+/// `upscaling!` with Native AA too, and `$extra` tests.
 macro_rules! every_quality {
     ($module:ident, $case:ident $(, $extra:item)*) => {
         mod $module {
             use sgl_3d::settings::{Antialiasing, FsrQuality};
-            use Antialiasing::{Fsr2, Fsr3};
+            use Antialiasing::Fsr3;
             use FsrQuality::{Balanced, NativeAa, Performance, Quality, UltraPerformance};
             crate::scenario::temporal::case_tests!($case;
-                fsr2_native_aa: (Fsr2, NativeAa),
-                fsr2_quality: (Fsr2, Quality),
-                fsr2_balanced: (Fsr2, Balanced),
-                fsr2_performance: (Fsr2, Performance),
-                fsr2_ultra_performance: (Fsr2, UltraPerformance),
                 fsr3_native_aa: (Fsr3, NativeAa),
                 fsr3_quality: (Fsr3, Quality),
                 fsr3_balanced: (Fsr3, Balanced),
@@ -709,11 +697,7 @@ fn upscaled_restarts(method: Antialiasing) {
 }
 
 mod restarts {
-    use sgl_3d::settings::Antialiasing::{Fsr2, Fsr3};
-    #[test]
-    fn fsr2() {
-        super::upscaled_restarts(Fsr2)
-    }
+    use sgl_3d::settings::Antialiasing::Fsr3;
     #[test]
     fn fsr3() {
         super::upscaled_restarts(Fsr3)
@@ -769,7 +753,7 @@ fn lod_ramp() -> AssetImage {
 /// textures FSR then reconstructs. The oracles are analytic, from AMD's
 /// formulae (`super-resolution-temporal.md`), computed here from the scene
 /// size: the render size is the scene size over the quality's `ratio`,
-/// truncated (`ffxFsr2GetRenderResolutionFromQualityMode`), and the bias is
+/// truncated (`ffxFsr3UpscalerGetRenderResolutionFromQualityMode`), and the bias is
 /// `log2(render / display) - 1` ("Mipmap biasing"). The bias is measured
 /// where it acts: an unlit card facing the camera, `lod_ramp` across it,
 /// samples its base map at level of detail log2(texels per render pixel) +
@@ -853,11 +837,7 @@ fn render_size_and_mip_bias(method: Antialiasing) {
 }
 
 mod mip_bias {
-    use sgl_3d::settings::Antialiasing::{Fsr2, Fsr3};
-    #[test]
-    fn fsr2() {
-        super::render_size_and_mip_bias(Fsr2)
-    }
+    use sgl_3d::settings::Antialiasing::Fsr3;
     #[test]
     fn fsr3() {
         super::render_size_and_mip_bias(Fsr3)
@@ -869,7 +849,7 @@ mod mip_bias {
 /// that treats rotation as translation, a rotation term missing from the
 /// sky's motion, a jitter that turns with the camera), or a resolve that
 /// does not settle again once the turn ends. Case 1 checks the motion
-/// itself under yaw. The oracles, for TAA and for FSR2 and FSR3 at every
+/// itself under yaw. The oracles, for TAA and for FSR3 at every
 /// quality: at every frame of a turn about +Y at 0.37 px a frame at the
 /// view's centre, for `MEASURED` frames after the settle, the RMSE over the
 /// edges against that frame's reference is never above the single

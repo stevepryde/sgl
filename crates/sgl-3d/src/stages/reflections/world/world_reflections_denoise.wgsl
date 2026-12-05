@@ -173,7 +173,7 @@ fn world_hammersley(index:u32,count:u32,random:vec2<u32>)->vec2<f32> {
  var mean=0.;
  var s=0.;
  var closest_length=0.;
- let random=hash33(vec3(id.xy,world.frame)).xy;
+ let random=world_random_bits(id.xy,world.frame+7u);
  for(var i=0u;i<RESOLVE_SPATIAL_RECONSTRUCTION_COUNT;i++) {
   // The first tap is the texel's own ray, the one drawn for this receiver;
   // the others scatter about the texel's centre, so a footprint under one
@@ -338,7 +338,7 @@ fn world_temporal(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup
   textureStore(temporal_variance_output,p,vec4(0.,record));
   return;
  }
- let view=TemporalView(world.reprojection,world.reduced,world.previous_near,world.eye.w);
+ let view=TemporalView(world.reprojection,world.reduced,world.previous_near,world.eye.w,world.jitter_delta);
  let motion=textureLoad(world_motion,p*downscale,0);
  let accumulated=temporal_accumulate(view,p,current,motion,textureLoad(temporal_reprojection,p,0).x,receiver.depth);
  var current_variance=textureLoad(temporal_variance_current,p,0).x;

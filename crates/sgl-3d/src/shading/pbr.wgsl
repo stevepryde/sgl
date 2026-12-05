@@ -12,24 +12,42 @@
 // MIN_PERCEPTUAL_ROUGHNESS (surface_material.fs), at raster fragments and ray
 // hits alike.
 const PBR_MIN_PERCEPTUAL_ROUGHNESS:f32=.045;
-// Geometric specular antialiasing (Kaplanyan 2016; Tokuyoshi and Kaplanyan
-// 2019). Ported from Filament ef1a133 shaders/src/surface_shading_lit.fs
-// normalFiltering with its material defaults (variance 0.15, threshold 0.2,
+// Geometric and normal-map specular antialiasing (Kaplanyan 2016; Tokuyoshi
+// and Kaplanyan 2019). Ported from Filament ef1a133
+// shaders/src/surface_shading_lit.fs normalFiltering with its material
+// defaults (variance 0.15, threshold 0.2,
 // libs/filamat/include/filamat/MaterialBuilder.h) and desktop
 // MIN_PERCEPTUAL_ROUGHNESS (surface_material.fs); Apache-2.0, see
 // LICENSE-filament.txt. Modified: translated to WGSL, derivatives scale of 1,
-// split in two: the kernel's roughness, from the unit geometry normal's
-// screen derivatives, which a fragment takes once in uniform control flow
-// and every lobe it filters shares (D-133); and a lobe's perceptual
-// roughness filtered by it. The derivatives' squared lengths are the same
-// in any orthonormal frame, so a world-space normal serves as Filament's
-// own. The filtered roughness is what the G-buffer holds, as in Filament,
-// HDRP and Unreal.
-fn pbr_kernel_roughness(geometry_normal:vec3<f32>)->f32 {
- let du=dpdx(geometry_normal);
- let dv=dpdy(geometry_normal);
+// split in two: the kernel's roughness, from a lobe's unit normal's screen
+// derivatives, taken in uniform control flow per lobe; and a lobe's
+// perceptual roughness filtered by it (plus any normal-map Toksvig variance).
+// The derivatives' squared lengths are the same in any orthonormal frame, so
+// a world-space normal serves as Filament's own. The filtered roughness is
+// what the G-buffer holds, as in Filament, HDRP and Unreal.
+fn pbr_kernel_roughness(normal:vec3<f32>)->f32 {
+ let du=dpdx(normal);
+ let dv=dpdy(normal);
  let variance=0.15*(dot(du,du)+dot(dv,dv));
  return min(2.*variance,0.2);
+}
+// Normal-map specular antialiasing from mipmap length shortening (Toksvig
+// 2005, "Mipmapping Normal Maps"; Chan 2018, "Material Advances in Call of
+// Duty: WWII"; Walter et al. 2007's s = 2 / alpha²): an unnormalised
+// tangent-space normal `raw` (texel * 2 - 1, measured before normal_scale)
+// whose linearly box-averaged mip length L falls below 1 carries sub-texel
+// normal variance 2 * scale² * (1 - L) / L added to GGX alpha². Measuring L
+// before scaling xy by `scale` ensures a flat or constant normal map with
+// scale != 1 adds zero variance. The 0.994 length floor absorbs worst-case
+// 8-bit UNORM unit-normal quantization (min L = 0.99403 over the hemisphere)
+// so un-minified smooth 8-bit normal maps do not stipple. Capped at 0.5
+// (alpha <= 0.707, perceptual roughness <= 0.841).
+const PBR_TOKSVIG_LENGTH_FLOOR:f32=0.994;
+const PBR_TOKSVIG_MAX_VARIANCE:f32=0.5;
+fn pbr_toksvig_variance(raw:vec3<f32>,scale:f32)->f32 {
+ let len=clamp(length(raw),0.01,1.);
+ let shortfall=max(PBR_TOKSVIG_LENGTH_FLOOR-len,0.);
+ return min(2.*scale*scale*shortfall/len,PBR_TOKSVIG_MAX_VARIANCE);
 }
 fn pbr_filtered_roughness(rough:f32,kernel_roughness:f32)->f32 {
  let perceptual=clamp(rough,PBR_MIN_PERCEPTUAL_ROUGHNESS,1.);

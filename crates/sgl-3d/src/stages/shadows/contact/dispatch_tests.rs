@@ -47,7 +47,7 @@ fn mask(
     );
     let depth_view = depth.create_view(&Default::default());
     let mask_view = mask.create_view(&Default::default());
-    let (params, waves) = Params::new(projected, size, false, 0);
+    let (params, waves) = Params::new(projected, size);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("contact dispatch parameters"),
         size: std::mem::size_of::<Params>() as u64,

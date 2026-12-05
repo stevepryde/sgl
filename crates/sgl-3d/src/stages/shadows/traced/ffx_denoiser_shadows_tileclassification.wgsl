@@ -166,7 +166,6 @@ fn FFX_DNSR_Shadows_SearchSpatialRegion(gid:vec2<u32>)->FFX_DNSR_Shadows_Spatial
 }
 
 fn FFX_DNSR_Shadows_IsDisoccluded(did:vec2<u32>,surface:FFX_DNSR_Shadows_Surface,depth:f32,velocity:vec2<f32>)->bool {
- let dims=vec2<i32>(FFX_DNSR_Shadows_GetBufferDimensions());
  let texel_size=FFX_DNSR_Shadows_GetInvBufferDimensions();
  let uv=(vec2<f32>(did)+.5)*texel_size;
  let ndc=(2.*uv-1.)*vec2(1.,-1.);
@@ -185,12 +184,11 @@ fn FFX_DNSR_Shadows_IsDisoccluded(did:vec2<u32>,surface:FFX_DNSR_Shadows_Surface
   var z_alignment=saturate(1.-dot(view_direction,normal));
   z_alignment=pow(z_alignment,8.);
 
-  // Calculate the depth difference
+  // Calculate the depth difference on the previous frame's jittered depth grid
+  // while keeping history_uv on the stable unjittered grid.
   let linear_depth=FFX_DNSR_Shadows_GetPreviousLinearDepth(surface,world_position); // get linear depth
-
-  let idx=vec2<i32>(previous_uv*vec2<f32>(dims));
-  let previous_depth=FFX_DNSR_Shadows_ReadPreviousLinearDepth(idx);
-  let depth_difference=abs(previous_depth-linear_depth.depth);
+  let previous_depth_uv=previous_uv+FFX_DNSR_Shadows_GetJitterDelta();
+  let depth_difference=FFX_DNSR_Shadows_PreviousDepthDifference(previous_depth_uv,linear_depth.depth);
 
   // Resolve into the disocclusion mask, the tolerance a share of the
   // caller's length for the depth (the header).

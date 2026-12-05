@@ -402,3 +402,125 @@ fn a_thin_diagonal_shadow_settles_on_its_full_resolution_edge() {
         "{measures:#?}"
     );
 }
+
+// Same thin diagonal shadow strip under TAA raster jitter: stationary and
+// slowly panning ±0.2 px/frame must preserve #939's full-resolution shape
+// and #1015's <0.1 px pan tracking lag.
+#[test]
+fn a_thin_diagonal_shadow_tracks_still_and_panning_under_taa_jitter() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let size = [128, 128];
+    let direction = Vec3::new(0.1, -1., -0.05);
+    let plate = Plate {
+        centre: DVec3::new(-1.2, PLATE_HEIGHT, 0.6),
+        half_length: 2.5,
+        half_width: 0.045,
+        angle: 1.05,
+    };
+    let sun = DirectionalLight {
+        direction,
+        illuminance: 3.,
+        shadow: Some(DirectionalShadow::DEFAULT),
+        angular_diameter: 0.,
+        ..DirectionalLight::default()
+    };
+    let looking = |eye: Vec3, target: Vec3, up: Vec3, projection: Mat4| Camera {
+        view: glam::camera::rh::view::look_at_mat4(eye, target, up),
+        projection,
+        eye,
+    };
+    let perspective = crate::perspective(0.9, 1., 0.1);
+    let pan = 0.2 * 2. * 9.85 * (0.45f32).tan() / size[0] as f32;
+    let eye = Vec3::new(0., 9., 4.);
+    type View = Box<dyn Fn(u32) -> Camera>;
+    let panning = move |sign: f32| -> View {
+        Box::new(move |frame| {
+            let across = Vec3::X * (sign * pan * frame as f32);
+            looking(eye + across, across, Vec3::Y, perspective)
+        })
+    };
+    let views: [(&str, bool, View); 3] = [
+        (
+            "TAA perspective, still",
+            true,
+            Box::new(move |_| looking(eye, Vec3::ZERO, Vec3::Y, perspective)),
+        ),
+        ("TAA perspective, panning +0.2px/frame", false, panning(1.)),
+        ("TAA perspective, panning -0.2px/frame", false, panning(-1.)),
+    ];
+    let mut settings = settings(true);
+    settings.antialiasing = settings::Antialiasing::Taa;
+    let mut pan_offsets = Vec::new();
+    for (label, still, camera) in &views {
+        let (mut scene, _) = scene(gpu, 8., &[], &[]);
+        let cube = scene
+            .add_asset(&device, &queue, test_support::cube())
+            .unwrap()
+            .model;
+        scene
+            .add_instance(
+                &device,
+                &queue,
+                InstanceState {
+                    pose: plate.pose(),
+                    ..InstanceState::new(cube)
+                },
+                Mobility::Static,
+            )
+            .unwrap();
+        let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+        const FRAMES: u32 = 40;
+        for frame in 0..FRAMES - 1 {
+            let mut input = input(camera(frame), Some(sun));
+            input.camera_cut = frame == 0;
+            advance(gpu, &mut renderer, &mut scene, &input, &settings);
+        }
+        let last = camera(FRAMES - 1);
+        let observed = render(
+            gpu,
+            &mut renderer,
+            &mut scene,
+            &input(last, Some(sun)),
+            &settings,
+        );
+        let slot = observed.slot(SHADOW_MASK_DIRECTIONAL);
+        let strip = strip(
+            &observed,
+            slot,
+            &coverage(
+                &last,
+                size,
+                plate,
+                Toward::Direction(-direction.as_dvec3().normalize()),
+            ),
+        );
+        eprintln!(
+            "{label}: rows={}, offset={:+.3}px, spread={:.3}px, worst={:.3}px, weakest={:.2}",
+            strip.rows, strip.offset, strip.spread, strip.worst, strip.weakest_row
+        );
+        assert!(
+            strip.rows > 30 && strip.spread < 0.29 && strip.weakest_row > 0.5 && strip.worst < 0.5,
+            "{label}: strip quality degraded"
+        );
+        if *still {
+            assert!(
+                strip.offset.abs() < 0.15,
+                "{label}: offset {:.3}",
+                strip.offset
+            );
+        } else {
+            assert!(
+                strip.offset.abs() < 0.2,
+                "{label}: offset {:.3}",
+                strip.offset
+            );
+            pan_offsets.push(strip.offset);
+        }
+    }
+    let lag = (pan_offsets[0] - pan_offsets[1]) / 2.;
+    eprintln!("TAA panning lag: {lag:+.3} px");
+    assert!(lag.abs() < 0.1, "TAA panning lag too large: {lag:+.3} px");
+}

@@ -376,7 +376,6 @@ async fn measured(descriptor: &str, options: &str) -> Result<Value, String> {
             "taa" => sgl_3d::settings::Antialiasing::Taa,
             "smaa" => sgl_3d::settings::Antialiasing::Smaa,
             "off" => sgl_3d::settings::Antialiasing::Off,
-            "fsr2" => sgl_3d::settings::Antialiasing::Fsr2,
             "fsr3" => sgl_3d::settings::Antialiasing::Fsr3,
             _ => return Err("unknown AA".into()),
         };

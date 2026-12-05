@@ -68,19 +68,32 @@ fn surface_map_frame(i:Fragment,front:bool,slot:u32)->mat3x3<f32> {
  let b=cross(n,dx);
  return map_uv_texel_frame((a*uv_dx.x-b*uv_dy.x)*face,(a*uv_dx.y-b*uv_dy.y)*face,n);
 }
-fn surface_normal(i:Fragment,front:bool)->vec3<f32> {
+// A mapped normal and its Toksvig sub-texel variance (added to GGX alpha²).
+struct SurfaceNormalSample {
+ normal:vec3<f32>,
+ variance:f32,
+}
+fn surface_normal_sample(i:Fragment,front:bool)->SurfaceNormalSample {
  let face=select(-1.0,1.0,front);
  var n=surface_geometry_normal(i,front);
+ var variance=0.;
  if normal_maps_enabled && (material.maps&MATERIAL_MAP_NORMAL)!=0u {
   var mapped:vec3<f32>;
   let uv=surface_map_uv(i,MATERIAL_SLOT_RELIEF);
+  // Normal maps sample at neutral mip bias (0), not view.mip_bias: negative
+  // TAA/FSR mip bias sharpens past Nyquist and causes specular shimmer.
   if (material.flags&MATERIAL_NORMAL_LAYERS)!=0u {
    let phase=frame.animation_phase;
-   let first=material_map_sample(relief_map,MATERIAL_SLOT_RELIEF,material_normal_layer_uv(material.normal_layers[0],uv,phase),view.mip_bias);
-   let second=material_map_sample(relief_map,MATERIAL_SLOT_RELIEF,material_normal_layer_uv(material.normal_layers[1],uv,phase),view.mip_bias);
+   let first=material_map_sample(relief_map,MATERIAL_SLOT_RELIEF,material_normal_layer_uv(material.normal_layers[0],uv,phase),0.);
+   let second=material_map_sample(relief_map,MATERIAL_SLOT_RELIEF,material_normal_layer_uv(material.normal_layers[1],uv,phase),0.);
    mapped=material_layered_normal(material,first,second);
+   let v0=pbr_toksvig_variance(material_raw_normal(first),material.normal_scale*material.normal_layers[0].strength);
+   let v1=pbr_toksvig_variance(material_raw_normal(second),material.normal_scale*material.normal_layers[1].strength);
+   variance=min(v0+v1,PBR_TOKSVIG_MAX_VARIANCE);
   } else {
-   mapped=material_mapped_normal(material,material_map_sample(relief_map,MATERIAL_SLOT_RELIEF,uv,view.mip_bias));
+   let texel=material_map_sample(relief_map,MATERIAL_SLOT_RELIEF,uv,0.);
+   mapped=material_mapped_normal(material,texel);
+   variance=pbr_toksvig_variance(material_raw_normal(texel),material.normal_scale);
   }
   n=normalize(surface_map_frame(i,front,MATERIAL_SLOT_RELIEF)*mapped);
  }
@@ -97,16 +110,27 @@ fn surface_normal(i:Fragment,front:bool)->vec3<f32> {
   let forward=vec2(material_map_sample(relief_map,MATERIAL_SLOT_RELIEF,uv+steps[0],0.).r,material_map_sample(relief_map,MATERIAL_SLOT_RELIEF,uv+steps[1],0.).r);
   n=pbr_bump_normal(i.world,n,height,forward,material.bump_scale,face);
  }
- return n;
+ return SurfaceNormalSample(n,variance);
 }
-// The coat's normal (Surface.coat_normal): its clearcoat normal map's on
-// its binding's frame (surface_map_frame), where the map is in effect and
-// the normal-map diagnostic switch is on, else the geometry normal.
-fn surface_coat_normal(i:Fragment,front:bool)->vec3<f32> {
+fn surface_normal(i:Fragment,front:bool)->vec3<f32> {
+ return surface_normal_sample(i,front).normal;
+}
+// The coat's normal (Surface.coat_normal) and its Toksvig sub-texel variance:
+// its clearcoat normal map's on its binding's frame (surface_map_frame),
+// where the map is in effect and the normal-map diagnostic switch is on,
+// else the geometry normal with zero variance.
+fn surface_coat_normal_sample(i:Fragment,front:bool)->SurfaceNormalSample {
  if normal_maps_enabled && (material.maps&MATERIAL_MAP_COAT_NORMAL)!=0u {
-  return normalize(surface_map_frame(i,front,MATERIAL_SLOT_COAT_NORMAL)*material_coat_normal(material,material_coat_normal_texel(i.uv,i.uv1)));
+  let texel=material_coat_normal_texel(i.uv,i.uv1);
+  return SurfaceNormalSample(
+   normalize(surface_map_frame(i,front,MATERIAL_SLOT_COAT_NORMAL)*material_coat_normal(material,texel)),
+   pbr_toksvig_variance(material_raw_normal(texel),material.coat_normal_scale),
+  );
  }
- return surface_geometry_normal(i,front);
+ return SurfaceNormalSample(surface_geometry_normal(i,front),0.);
+}
+fn surface_coat_normal(i:Fragment,front:bool)->vec3<f32> {
+ return surface_coat_normal_sample(i,front).normal;
 }
 // The anisotropy direction and strength around the mapped normal `n`.
 fn surface_anisotropy(i:Fragment,front:bool,n:vec3<f32>)->vec4<f32> {
@@ -162,7 +186,11 @@ fn raster_material(i:Fragment,front:bool)->MaterialSurface {
  }
  let object=fragment_object(i);
  let texels=MaterialTexels(material_base_color(i.uv,i.uv1,i.color)*object_override_tint(object),emission,mr,occlusion,specular,coat,coat_roughness,transmission,thickness);
- var recorded=material_texel_surface(texels,surface_normal(i,front));
+ let sampled_normal=surface_normal_sample(i,front);
+ var recorded=material_texel_surface(texels,sampled_normal.normal);
+ if sampled_normal.variance>0. {
+  recorded.roughness=pbr_filtered_roughness(recorded.roughness,sampled_normal.variance);
+ }
  recorded.emission+=object_override_emission(object);
  return material_surface(recorded,material_surface_context(i,front),material_shader_params(false));
 }

@@ -165,7 +165,7 @@ The JSON records the requested settings, actual AA, hardware RT state/errors,
 ray-source coverage and GI-volume presence. FSR can fall back to TAA; absent
 hardware ray tracing uses portable rays for GI/reflections and shadow maps.
 WSR and ray shadows internally trace at half resolution even at maximum
-supported quality. `--aa taa|fsr2|fsr3|smaa|off` isolates AA, `--no-gi` leaves out the
+supported quality. `--aa taa|fsr3|smaa|off` isolates AA, `--no-gi` leaves out the
 volume, and `--no-ray-shadows` leaves shadows on maps; both apply over the
 bundle and any recipe. `--settings FILE` loads a complete serialized
 `Settings` in place of the default or the recipe's; the AA override then

@@ -1,8 +1,7 @@
 //! The tile passes of the shared `motion_tiles` module
 //! (`shading::motion_tiles`) over a motion target: their pipelines, made
 //! from a program that composes the module, and their targets at one frame
-//! size. Motion blur and TAA's motion reach each hold their own, run at
-//! their own size and place in the frame (Frame items 11 and 14).
+//! size, used by motion blur (Frame item 14).
 use crate::shading::gbuffer::COLOR;
 use crate::shading::motion_tiles::{ENTRY_POINTS, GROUP_SIZE, MotionTilesUniform, TILE_SIZE};
 use crate::view::compile::{Compiled, Compiler, Creation, Creator, SharedModule};
@@ -113,13 +112,6 @@ impl MotionTiles {
     /// antialiasing context replaces.
     pub fn forget_inputs(&mut self) {
         self.groups.clear();
-    }
-
-    /// How many sets of the passes' groups it keeps, one for each motion
-    /// target and frame bound since the targets or the views were replaced.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub fn cached_groups(&self) -> usize {
-        self.groups.len()
     }
 
     /// Writes `values`, then, in `pass`, tiles `motion` for `frame`, whose

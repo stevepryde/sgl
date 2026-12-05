@@ -2022,3 +2022,91 @@ fn a_history_lets_go_of_an_occluder_that_left() {
         }
     }
 }
+
+// Verifies that raising SCREEN_INDIRECT_MOST_HISTORY to 32 reduces stationary
+// temporal flicker after full 40-frame warmup while preserving fast SI-7
+// post-removal convergence when an occluder leaves a saturated history.
+#[test]
+fn stationary_ssil_has_low_variance_and_fast_post_removal_convergence() {
+    let Some(mut pass) = Pass::new() else {
+        return;
+    };
+    let level = ScreenSpaceIndirect::High;
+    let views = lit_patch(&pass, 0.1, 64.);
+    let region = below_patch();
+    let mut region_series = Vec::with_capacity(32);
+    let mut texel_series: Vec<Vec<f64>> = vec![Vec::with_capacity(32); region.len()];
+    pass.still_frames(
+        40 + 32,
+        (level, RADIUS),
+        |_| views.clone(),
+        |frame, kept, _| {
+            if frame >= 40 {
+                let mut sum = 0.0f64;
+                for (i, &([x, y], _)) in region.iter().enumerate() {
+                    let red = f64::from(kept.at(x, y)[0]);
+                    texel_series[i].push(red);
+                    sum += red;
+                }
+                region_series.push(sum / region.len() as f64);
+            }
+        },
+    );
+    let region_mean = region_series.iter().sum::<f64>() / region_series.len() as f64;
+    let region_rms = (region_series
+        .iter()
+        .map(|&v| ((v - region_mean) / region_mean).powi(2))
+        .sum::<f64>()
+        / region_series.len() as f64)
+        .sqrt();
+    let texel_rms = (texel_series
+        .iter()
+        .map(|s| {
+            let m = s.iter().sum::<f64>() / s.len() as f64;
+            s.iter().map(|&v| (v - m).powi(2)).sum::<f64>() / s.len() as f64
+        })
+        .sum::<f64>()
+        / texel_series.len() as f64)
+        .sqrt()
+        / region_mean;
+    let colors = [0.5, 0.1, 0.5];
+    let with = ground_and_post(&pass, Some(0.), colors);
+    let without = ground_and_post(&pass, None, colors);
+    let texels = [0.25, 0.5].map(|distance| ground_texel(distance, -3.8));
+    let mut before = [0f32; 2];
+    let mut after = [0f32; 2];
+    pass.still_frames(
+        44,
+        (ScreenSpaceIndirect::Low, 5.),
+        |frame| {
+            if frame >= 40 {
+                without.clone()
+            } else {
+                with.clone()
+            }
+        },
+        |frame, kept, _| {
+            for (at, &[x, y]) in texels.iter().enumerate() {
+                if frame == 39 {
+                    before[at] = kept.at(x, y)[3];
+                } else if frame == 43 {
+                    after[at] = kept.at(x, y)[3];
+                }
+            }
+        },
+    );
+    eprintln!(
+        "SSIL saturated (MAX_HISTORY=32): High 0.1m texel_rms={texel_rms:.4}, region_rms={region_rms:.4}; \
+         Low 40f post-removal before={before:?} -> 4f after={after:?}"
+    );
+    assert!(
+        texel_rms < 0.12 && region_rms < 0.035,
+        "SSIL stationary flicker too high: texel_rms={texel_rms:.4}, region_rms={region_rms:.4}"
+    );
+    for at in 0..2 {
+        assert!(
+            after[at] < 0.15 * before[at],
+            "SSIL post-removal from 40-frame history too slow at tap {at}: {after:?} vs {before:?}"
+        );
+    }
+}

@@ -3,7 +3,7 @@
 //! read only this and the frame's authored values.
 use super::pipelines::LayerConstants;
 use crate::settings::{
-    AmbientOcclusionQuality, Antialiasing, ContactShadows, FogQuality, FsrQuality, FsrVersion,
+    AmbientOcclusionQuality, Antialiasing, ContactShadows, FogQuality, FsrQuality,
     RayTracedShadowQuality, ReflectionMethod, ScreenSpaceIndirect, ShadowQuality, SmaaQuality,
     WorldSpaceReflections,
 };
@@ -18,11 +18,8 @@ pub(crate) enum ShadowFilter {
     /// Castaño's fixed kernel.
     #[default]
     Gaussian,
-    /// Jimenez's spiral, turned each frame for temporal antialiasing to
-    /// resolve.
-    Temporal,
-    /// The temporal spiral widened to each light's penumbra
-    /// (`Settings::soft_shadows`).
+    /// Frame-independent contact-hardening PCSS widened to each light's
+    /// penumbra (`Settings::soft_shadows`).
     Soft,
 }
 
@@ -46,8 +43,8 @@ pub(crate) struct DepthOfFieldFrame {
 /// targets are made for.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Sizing {
-    /// FSR's quality, while FSR is the antialiasing chosen for the preset.
-    pub fsr: Option<(FsrVersion, FsrQuality)>,
+    /// FSR's quality, while FSR3 is the antialiasing chosen for the preset.
+    pub fsr: Option<FsrQuality>,
     /// Allocate the bloom chain on resize while bloom is enabled, else 1×1.
     pub bloom_targets: bool,
 }

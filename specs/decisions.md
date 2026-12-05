@@ -4924,3 +4924,67 @@ Use the [current specs](README.md) for implementation and the
   as the history's bilinear read carries its value.
   Rationale: the moments describe the history they sit beside, so they
   move with it.
+- **D-148** Decision, 2026-12-05 (#1020), amending D-19 and D-22 under D-76
+  and RD-3: `Antialiasing::Fsr2` and `FsrVersion` are removed, leaving
+  `Antialiasing::Fsr3` (AMD FSR 3.1 upscaling) as SGL3D's sole FSR upscaler.
+  FSR3 runs on every native and WebGPU target with 6+ storage textures per
+  stage, uses ~40% less VRAM than FSR2 (96 vs 158 MB native/tier2; 154 vs
+  258 MB core WebGPU), and avoids FSR2's narrow 1σ Native AA clamp and
+  exposure-lock breaks. Keeping two overlapping AMD FSR versions doubled the
+  API, failure-cache, doc, and test surface for a deprecated predecessor.
+- **D-149** Decision, 2026-12-05 (#1021): shadow-map and contact-shadow
+  filtering are decoupled from TAA and FSR3 and are strictly frame-independent
+  (superseding `S-35` in `specs/sgl3d-history.md`). `ShadowFilter::Temporal`
+  and `FRAME_TEMPORAL_SHADOW_FILTER` are removed: `ShadowQuality::High`
+  without `SoftShadows` always uses static Castaño '13 9-tap Gaussian PCF.
+  `ShadowFilter::Soft` (PCSS) replaces the per-frame rotated 8-tap spiral with
+  a compile-time-bounded 16-tap Vogel disc rotated by static spatial IGN in
+  both blocker search and PCF filter, matching analytic circular-disc penumbra
+  visibility within `< 0.06` with exact `max_delta == 0.0` across 16 advancing
+  frames. Contact shadows drop per-frame `blur` IGN dither and add
+  deterministic converging-wave deduplication (`superseded_by_next_ray`) that
+  eliminates a ~24%-pixel `textureStore` race (`94/255 → 0/255` stationary
+  mask flicker).
+- **D-150** Decision, 2026-12-05 (#1022), amending D-133: base, layered, and
+  clearcoat normal maps sample at neutral `0.0` mip bias instead of negative
+  temporal `view.mip_bias` (`-0.5` TAA, `-1.0..-2.58` FSR3), and raster PBR
+  adds per-lobe Toksvig mip-length normal variance (`2 * scale² * max(0.994 -
+  len, 0) / len`, capped at `0.5`, measured before `normal_scale` with a
+  `0.994` floor covering worst-case 8-bit UNORM unit-normal quantization
+  `0.994031`) plus per-lobe screen-derivative `pbr_kernel_roughness` (base
+  normal for base lobe, clearcoat normal for coat lobe). Verified against a
+  64×64 `f64` supersampled GGX oracle (100–363× RMS reduction vs unfiltered)
+  and GPU scenarios (minified glossy normal-map stationary temporal std `0.21%`
+  under TAA, `0.37%` under FSR3; `0.0000` cross-lobe clearcoat bleed).
+- **D-151** Decision, 2026-12-05 (#1023): `sgl-post-fx` TAA and `sgl-3d`
+  `Antialiasing::Taa` modernize their resolve with jitter-aware 4-term
+  Blackman-Harris (`r = 1.0`) current-frame reconstruction at `offset - J_px`,
+  enable `YCOCG_COLOR_SPACE` and jitter-centered `GAUSSIAN_WEIGHTING` with
+  Filament's `0.002` chroma minimum box half-width and post-YCoCg RGB gamut
+  clamp, replace Godot's height-shrinking `1188/height` variance gamma with
+  resolution-independent `mix(1.25, 0.75, speed)`, keeps Filament's `0.10`
+  resting variance-box strength alongside a contrast-gated `0.50` outer 3×3
+  RGB hull clamp (zero effect on stationary edges, silhouettes and speculars;
+  clears vacated flat pixels behind departing surfaces), and deletes SGL3D's
+  bespoke 63-pixel `TAA motion reach` pass (`stages/antialiasing/reach.rs`,
+  `T-23`, saving 3 compute passes per frame) and `sgl-post-fx`'s
+  `NeighborhoodMotion`. Verified with signed X/Y linear-ramp reconstruction,
+  71× Nyquist suppression on sub-pixel edges, improved strips (`6.84× → 7.90×`)
+  and outlines (`4.72× → 6.15×`) coverage RMSE, improved resting silhouettes
+  (`std_dev` `0.00686 → 0.00628`), stable minified glossy speculars (`0.27%`
+  rel std), and all fast-departure tests clearing to the binary16 floor
+  without `motion_reach`.
+- **D-152** Decision, 2026-12-05 (#1024): upstream temporal denoisers fix
+  stationary jitter and variance under raster jitter: (1) ray-traced shadows
+  (`FFX_DNSR_Shadows_IsDisoccluded`) and reflections (`temporal_reprojection`)
+  align previous-depth lookups by `jitter_delta` with plane-exact bilinear
+  depth over continuous receivers while keeping stable unjittered radiance and
+  history grids (`D-115`, `#939`, `#1015`), raising jittered sloped-receiver
+  RT shadow history retention from `8.2%` to `94.6%` (`+0.000 px` panning lag)
+  and eliminating `317 → 0` failed reflection texels; (2) zero-texture 64×64
+  Hilbert-R2 + permuted 2D Sobol sampling replaces `hash33` white noise in RT
+  soft shadows (`-41.5%` temporal variance) and world reflections (`-63.1%`
+  temporal variance, `0.10%` bias vs 256-spp CPU GGX reference); (3) AO and
+  SSIL raise `MAX_HISTORY` from `16` to `32` (`-75%` AO stationary variance to
+  `0.593/255`, `-30%..-57%` SSIL region RMS, `< 2.3%` post-removal residual
+  after 4 frames).

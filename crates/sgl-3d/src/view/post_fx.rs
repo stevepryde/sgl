@@ -70,10 +70,13 @@ pub(crate) fn ssr_attribs() -> ScreenSpaceReflectionAttribs {
 /// minified textures as sharp as the resolved image.
 pub(crate) const TAA_MIP_BIAS: f32 = -0.5;
 
-/// Hydrogent's TAA feature flags (`HnPostProcessTaskParams::TAAFeatureFlags`).
+/// TAA feature flags: Gaussian variance weighting, bicubic Catmull-Rom history
+/// sampling, YCoCg variance clipping, and motion-adaptive history.
 const TAA_FEATURE_FLAGS: temporal_anti_aliasing::FeatureFlags =
     temporal_anti_aliasing::FeatureFlags(
-        temporal_anti_aliasing::FeatureFlags::BICUBIC_FILTER.0
+        temporal_anti_aliasing::FeatureFlags::GAUSSIAN_WEIGHTING.0
+            | temporal_anti_aliasing::FeatureFlags::BICUBIC_FILTER.0
+            | temporal_anti_aliasing::FeatureFlags::YCOCG_COLOR_SPACE.0
             | temporal_anti_aliasing::FeatureFlags::MOTION_ADAPTIVE_HISTORY.0,
     );
 
@@ -84,9 +87,6 @@ pub(crate) struct Responsive<'a> {
     /// The reactive and the transparency and composition masks (R8, the
     /// render size), while the frame binds them (`SharedTargets`).
     pub masks: Option<&'a [wgpu::TextureView; 2]>,
-    /// The motion reach: the largest motion, in render pixels a frame, in
-    /// the 3x3 neighbourhood of each `TILE_SIZE` tile.
-    pub reach: &'a wgpu::TextureView,
 }
 
 pub(crate) struct PostFx {
@@ -647,9 +647,8 @@ impl PostFx {
     /// tone mapping, after `begin`. Requires a context created with `taa`.
     /// `responsive` marks what changes without a motion vector of its own:
     /// the frame's temporal masks, while it has them, as TAA's responsive
-    /// masks, and the motion reach (`stages::antialiasing::reach`) as its
-    /// neighbourhood motion; `rigid_object_motion` what changed across the
-    /// view without one. Camera motion is `begin`'s.
+    /// masks; `rigid_object_motion` what changed across the view without one.
+    /// Camera motion is `begin`'s.
     #[allow(clippy::too_many_arguments)]
     pub fn temporal_anti_aliasing(
         &mut self,
@@ -678,7 +677,6 @@ impl PostFx {
             &self.context,
             TAA_FEATURE_FLAGS,
             if masks.is_empty() { 2 } else { 0 },
-            Some(crate::shading::motion_tiles::TILE_SIZE),
         );
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device,
@@ -689,10 +687,6 @@ impl PostFx {
             depth_buffer_srv: &inputs.depth[(self.frame_index & 1) as usize],
             motion_vectors_srv: &inputs.motion,
             responsive_masks: masks,
-            neighborhood_motion: Some(temporal_anti_aliasing::NeighborhoodMotion {
-                srv: responsive.reach,
-                tile_size: crate::shading::motion_tiles::TILE_SIZE,
-            }),
             taa_attribs: &TemporalAntiAliasingAttribs {
                 reset_accumulation: u32::from(self.reset_accumulation),
                 temporal_stability_factor: 0.88,

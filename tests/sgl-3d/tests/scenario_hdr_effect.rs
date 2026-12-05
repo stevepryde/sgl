@@ -209,7 +209,7 @@ fn a_far_surface_is_attenuated_more_than_a_near_one() {
 // under FSR, whose render size is half the frame's here, a pixel left of
 // the centre reads the depth of one twice as far right, across the split
 // onto the far plane. The oracle is the fixture's attenuation, as above,
-// with FSR2 at its Performance quality (half the frame's size a side),
+// with FSR3 at its Performance quality (half the frame's size a side),
 // away from the split by two render texels, which FSR's jitter and its
 // resampling of the colour reach.
 #[test]
@@ -217,7 +217,7 @@ fn under_fsr_each_pixel_reads_the_depth_under_it() {
     let Some(gpu) = fsr_gpu() else {
         return;
     };
-    let mut rig = rig(&gpu, LENS, Antialiasing::Fsr2);
+    let mut rig = rig(&gpu, LENS, Antialiasing::Fsr3);
     rig.views[0].settings.fsr_quality = FsrQuality::Performance;
     for frame in 0..SETTLE {
         rig.render(frame);

@@ -29,8 +29,8 @@
 //! Writes: its own contact mask, held only while the stage runs and
 //! reallocated when the render size changes, which it lends to the opaque
 //! stage's lighting pass.
-//! Honours: the effective contact shadows' reach, and the antialiasing,
-//! whose temporal resolve turns on the dither.
+//! Honours: the effective contact shadows' reach (frame-independent, no
+//! per-frame dither).
 //! Timing group: `contact shadows`.
 use crate::settings::ContactShadows;
 use crate::shading;
@@ -51,26 +51,19 @@ struct Params {
     screen_size: [i32; 2],
     light_offset: [i32; 2],
     light_coordinate: [f32; 4],
-    blur: f32,
-    frame: u32,
-    /// WGSL rounds the struct up to its 16-byte alignment.
-    padding: [u32; 2],
 }
 
 impl Params {
     /// The pass's parameters on a screen of `size` toward a light whose
-    /// direction clip space takes to `projected`, dithered by `frame` where
-    /// `blur`, and the waves to dispatch in the screen's two axes.
-    fn new(projected: glam::DVec4, size: [u32; 2], blur: bool, frame: u32) -> (Self, [u32; 2]) {
+    /// direction clip space takes to `projected`, and the waves to dispatch
+    /// in the screen's two axes.
+    fn new(projected: glam::DVec4, size: [u32; 2]) -> (Self, [u32; 2]) {
         let (light_coordinate, light_offset, waves) =
             light_coordinate(projected, size.map(f64::from));
         let params = Self {
             screen_size: size.map(|side| side as i32),
             light_offset,
             light_coordinate,
-            blur: if blur { 1. } else { 0. },
-            frame,
-            padding: [0; 2],
         };
         (params, waves)
     }
@@ -95,17 +88,17 @@ static READS_LONG: shading::Module = shading::Module {
 pub(crate) static SHORT: shading::Module = shading::Module {
     name: "contact_shadows_short",
     source: sgl_post_fx::embed_wgsl!("contact/contact.wgsl"),
-    deps: &[&shading::NOISE, &READS_SHORT],
+    deps: &[&READS_SHORT],
 };
 pub(crate) static MEDIUM: shading::Module = shading::Module {
     name: "contact_shadows_medium",
     source: sgl_post_fx::embed_wgsl!("contact/contact.wgsl"),
-    deps: &[&shading::NOISE, &READS_MEDIUM],
+    deps: &[&READS_MEDIUM],
 };
 pub(crate) static LONG: shading::Module = shading::Module {
     name: "contact_shadows_long",
     source: sgl_post_fx::embed_wgsl!("contact/contact.wgsl"),
-    deps: &[&shading::NOISE, &READS_LONG],
+    deps: &[&READS_LONG],
 };
 /// The entry point the pass's pipelines are created with.
 pub(crate) const ENTRY: &str = "contact_shadows";
@@ -338,8 +331,7 @@ impl ContactShadowStage {
                 .as_dvec3();
         let projected = glam::Mat4::from_cols_array_2d(&ctx.values.view.view_projection).as_dmat4()
             * toward.extend(0.);
-        let blur = ctx.effective.taa || ctx.effective.fsr;
-        let (params, waves) = Params::new(projected, size, blur, ctx.values.frame.frame_count);
+        let (params, waves) = Params::new(projected, size);
         crate::counters::write_buffer(ctx.queue, &self.params, 0, bytemuck::bytes_of(&params));
         let (_, mask) = self.mask.as_ref().unwrap();
         let group = self.group.get(
@@ -419,7 +411,7 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 1] {
         "contact_shadows_medium",
         "ContactParams",
         Params,
-        [screen_size, light_offset, light_coordinate, blur, frame]
+        [screen_size, light_offset, light_coordinate]
     )]
 }
 

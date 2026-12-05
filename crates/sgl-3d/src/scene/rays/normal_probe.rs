@@ -203,15 +203,9 @@ struct FixtureVertex {
         multiview_mask: None,
         cache: None,
     });
-    // Material sampling reads the view's texture mip bias (zero here),
-    // and normal layers the frame's animation phase (none here).
-    let view = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("zero view"),
-        contents: bytemuck::bytes_of(
-            &<shading::uniforms::ViewUniform as bytemuck::Zeroable>::zeroed(),
-        ),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
+    // Normal maps sample at neutral mip bias (0), so `surface_normal` and
+    // `surface_coat_normal` read only `frame.animation_phase` (none here),
+    // not `view`.
     let frame = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("zero frame"),
         contents: bytemuck::bytes_of(
@@ -220,18 +214,12 @@ struct FixtureVertex {
         usage: wgpu::BufferUsages::UNIFORM,
     });
     let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("zero view and frame"),
+        label: Some("zero frame"),
         layout: &raster.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: view.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: frame.as_entire_binding(),
-            },
-        ],
+        entries: &[wgpu::BindGroupEntry {
+            binding: 1,
+            resource: frame.as_entire_binding(),
+        }],
     });
     // Ray hits read the frame alone.
     let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

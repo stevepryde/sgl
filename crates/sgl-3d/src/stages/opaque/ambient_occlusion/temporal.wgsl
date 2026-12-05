@@ -26,7 +26,7 @@ struct Params {
 // DiligentFX's bilinear footprint and 3x3 variance neighborhood (AR-12).
 const REPROJECTION_TAPS: u32 = 4u;
 const STATISTIC_TAPS: u32 = 9u;
-const MAX_HISTORY: f32 = 16.0;
+const MAX_HISTORY: f32 = 32.0;
 const DEPTH_THRESHOLD: f32 = 0.01;
 // The control chart (AO-11), as screen-space indirect light's (SI-7, D-103).
 // The share of the fast history a frame replaces (ReBLUR's fast history,

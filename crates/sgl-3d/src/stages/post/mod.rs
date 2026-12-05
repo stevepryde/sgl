@@ -444,7 +444,7 @@ fn smaa_resolves(effective: &Effective, sizes: Sizes, completed: Completed) -> b
     smaa_may_run(effective, sizes)
         && match effective.antialiasing {
             Antialiasing::Taa => completed != Completed::Taa,
-            Antialiasing::Fsr2 | Antialiasing::Fsr3 => completed != Completed::Fsr,
+            Antialiasing::Fsr3 => completed != Completed::Fsr,
             _ => true,
         }
 }
@@ -456,7 +456,7 @@ pub(crate) fn smaa_may_run(effective: &Effective, sizes: Sizes) -> bool {
     let antialiasing = match effective.antialiasing {
         Antialiasing::Smaa => true,
         Antialiasing::Taa => !effective.taa,
-        Antialiasing::Fsr2 | Antialiasing::Fsr3 => effective.fsr,
+        Antialiasing::Fsr3 => effective.fsr,
         _ => false,
     };
     antialiasing && effective.smaa && sizes.render == sizes.scene

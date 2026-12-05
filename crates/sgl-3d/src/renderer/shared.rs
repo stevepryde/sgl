@@ -91,11 +91,7 @@ impl Shared {
 
     /// What the device gives a view's effective configuration, with that
     /// view's FSR and occlusion culling support.
-    pub fn device(
-        &self,
-        fsr_running: Option<crate::settings::FsrVersion>,
-        occlusion_supported: bool,
-    ) -> effective::Device {
+    pub fn device(&self, fsr_running: bool, occlusion_supported: bool) -> effective::Device {
         effective::Device {
             fsr_running,
             fused_supported: self.pipelines.fused_supported,

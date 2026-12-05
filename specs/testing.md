@@ -106,6 +106,58 @@ by hand. With `SGL_SCENARIO_DUMP` naming a directory (for example
 suite names, write their frames as PNG and their metrics as JSON under
 `<dir>/<scenario>/`.
 
+## Mathematical and signal-processing oracles
+
+Whole-frame visual checks and end-to-end screenshots are brittle: coupled passes
+can mask defects (for example, blur hiding jitter, or a loose threshold fitted
+to a buggy formula passing forever). Whenever a rendering stage, filter,
+shading approximation or temporal denoiser implements a mathematical or
+signal-processing contract, prefer isolated mathematical oracles at the lowest
+GPU or CPU boundary that prove the contract directly:
+
+1. **Analytic ramp and phase-shift identities.** Feed an exact linear ramp
+   `f(x, y) = a·x + b·y + c` shifted by a known sub-pixel offset or jitter into
+   a reconstruction or reprojection pass and verify recovery of `f(x, y)` on
+   both axes. A sign flip or mis-scaling on either axis fails immediately
+   (example: `taa_jitter_reconstruction_recovers_signed_linear_ramp_both_axes`
+   in `tests/sgl-post-fx`).
+2. **Nyquist spectral amplitude paired with analytic coverage.** Drive a
+   temporal resolver with an alternating sub-pixel step over multiple full
+   jitter cycles and measure *both* the Nyquist (0.5 cycles/frame) DFT
+   oscillation amplitude and adjacent-frame step *and* coverage RMSE against
+   the closed-form pixel integral. Pairing stability with coverage prevents
+   passing stability checks by over-blurring (example:
+   `taa_subpixel_edge_nyquist_suppression_and_coverage_convergence`).
+3. **Exact temporal invariance and closed-form physical oracles.** On a
+   stationary view with advancing `frame_count`, assert zero frame-to-frame
+   variation (`max_delta == 0`) for passes that must be temporally invariant —
+   which catches both unintended per-frame noise and non-deterministic GPU
+   write races — alongside closed-form physical integrals such as circular-disc
+   penumbra visibility `0.5 + (u·√(1 − u²) + asin(u)) / π` (examples:
+   `stationary_shadow_maps_are_temporally_invariant_across_jittered_frames`,
+   `soft_pcss_penumbra_matches_analytic_disc_and_widens_monotonically`,
+   `contact_shadows_are_temporally_invariant_across_jittered_frames`).
+4. **Dense CPU `f64` microfacet / integral ground truths.** Validate analytic
+   BRDF and mip-filtering approximations (such as Toksvig normal-map variance
+   and per-lobe roughness filtering) against a densely supersampled `f64` CPU
+   reference (`64×64` or `128×128` sub-pixel evaluations), checking energy
+   conservation, quantization floors, and zero cross-lobe bleed (examples:
+   `shading::specular_aa_tests`, `tests/sgl-3d/tests/scenario_specular_aa.rs`).
+5. **Exact disocclusion, unbiasedness, and paired stability/impulse-response
+   curves.** For temporal denoisers:
+   - Rasterize a continuous stationary sloped plane under full jitter and assert
+     zero false disocclusions (`a_jittered_sloped_receiver_keeps_its_shadow_history`,
+     `a_sloped_glossy_receiver_keeps_its_history_under_raster_jitter`).
+   - Verify low-discrepancy samplers are both *unbiased* against a dense or
+     analytic reference and have strictly lower variance at the same ray budget
+     (`soft_shadow_sampling_is_unbiased_and_low_variance`,
+     `rough_floor_world_reflections_are_unbiased_and_low_variance`).
+   - Always pair settled stationary temporal RMS with an instantaneous
+     step-change (departing occluder, emitter, card, or equal-luma colour step)
+     measuring convergence time so stability never silently trades off into
+     ghosting (`stationary_ao_has_low_temporal_variance_and_fast_departure`,
+     `stationary_ssil_has_low_variance_and_fast_post_removal_convergence`).
+
 ## Repository tooling
 
 Run `bun install` at the repository root for the Playwright dependency used by

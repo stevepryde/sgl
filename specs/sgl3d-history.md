@@ -267,7 +267,7 @@ Each view keeps its camera history (`View`, `view/history.rs`, `CameraHistory`):
 
 #### F-15 The temporal masks are bound only in frames a writer marks them
 
-- **Rule.** A view's frame binds the reactive and transparency-and-composition masks (R8, render size) when TAA or FSR runs and a writer marks them in that frame for that view (`Effective::temporal_masks`, settled after prepare from the view's lists, `stages::transparent::writers`): its blended list holds a surface (M-11); its camera list holds a set of a material whose shading changes in this frame, or it shows a planar reflector's picture (M-16); it draws glow, mist or heat (M-17a–c); it lists a blended sprite batch, a masked one that changed, or the footprint of one (M-21, M-22); or it lists an instance footprint (M-23), which it builds whenever TAA or FSR runs and the frame continues its history. Only a frame that binds them runs the temporal composition pass and TAA's resolve with them. An FSR frame that binds none names none to its dispatch, for which AMD's context binds its own 1×1 zero texture as both (`ffxFsr2ContextDispatch`, `ffxFsr3UpscalerContextDispatch`: a null reactive or transparency-and-composition resource takes `INTERNAL_DEFAULT_REACTIVITY`), so FSR upscales as with masks cleared and nothing drawn into them, and the frame makes no targets and runs no pass to clear them (#975). TAA needs them in no frame after a mark: the mask hold travels in its history (T-25). FSR's frames after one read the zero default, as they read masks cleared before. The targets are made in the view's first frame that binds them and kept, unbound, while TAA or FSR runs at that render size: 2 bytes a render pixel, 1.8 MB at 1280×720 and 16.6 MB at 3840×2160. They are released when neither runs or a resize replaces the targets. The masks keep no history: the first writer of each frame that binds them clears them. A TAA view's first frame, planned (`Renderer::compile`) or not, makes its resolve with the masks and without, and, for TAA and FSR alike, the footprints' programs, so no later frame creates a program as the masks come and go.
+- **Rule.** A view's frame binds the reactive and transparency-and-composition masks (R8, render size) when TAA or FSR runs and a writer marks them in that frame for that view (`Effective::temporal_masks`, settled after prepare from the view's lists, `stages::transparent::writers`): its blended list holds a surface (M-11); its camera list holds a set of a material whose shading changes in this frame, or it shows a planar reflector's picture (M-16); it draws glow, mist or heat (M-17a–c); it lists a blended sprite batch, a masked one that changed, or the footprint of one (M-21, M-22); or it lists an instance footprint (M-23), which it builds whenever TAA or FSR runs and the frame continues its history. Only a frame that binds them runs the temporal composition pass and TAA's resolve with them. An FSR frame that binds none names none to its dispatch, for which AMD's context binds its own 1×1 zero texture as both (`ffxFsr3UpscalerContextDispatch`: a null reactive or transparency-and-composition resource takes `INTERNAL_DEFAULT_REACTIVITY`), so FSR upscales as with masks cleared and nothing drawn into them, and the frame makes no targets and runs no pass to clear them (#975). TAA needs them in no frame after a mark: the mask hold travels in its history (T-25). FSR's frames after one read the zero default, as they read masks cleared before. The targets are made in the view's first frame that binds them and kept, unbound, while TAA or FSR runs at that render size: 2 bytes a render pixel, 1.8 MB at 1280×720 and 16.6 MB at 3840×2160. They are released when neither runs or a resize replaces the targets. The masks keep no history: the first writer of each frame that binds them clears them. A TAA view's first frame, planned (`Renderer::compile`) or not, makes its resolve with the masks and without, and, for TAA and FSR alike, the footprints' programs, so no later frame creates a program as the masks come and go.
 - **Raised by.** What the view's frame draws.
 - **Stays triggered while.** Nothing: no history lives in the masks.
 - **Known limits.** The camera list is culled on the GPU, so a material whose shading changes counts in every view whose visibility mask enables it, in its frustum or not; glow, mist and heat count wherever the scene holds them, since each draws as one list the view does not cull.
@@ -277,7 +277,7 @@ Each view keeps its camera history (`View`, `view/history.rs`, `CameraHistory`):
 
 #### F-16 Settings changes that restart history
 
-- **Rule.** A change of antialiasing choice, FSR version or quality, scene resolution or preset restarts every history (F-2); turning TAA on or off restarts TAA and Crystal SSR (F-5); leaving Crystal restarts Crystal SSR (F-6); `occlusion_culling` affects only the cull stage's early phase (F-14); turning world-space reflections on, or ray-traced shadows where hardware ray tracing is in effect, clears the camera cull's LOD selection and the blended list's, switching geometry to its base level with no history signal (M-13). Ray-traced shadow quality restarts nothing: it sets only how many filter passes the denoiser runs (S-8).
+- **Rule.** A change of antialiasing choice, FSR quality, scene resolution or preset restarts every history (F-2); turning TAA on or off restarts TAA and Crystal SSR (F-5); leaving Crystal restarts Crystal SSR (F-6); `occlusion_culling` affects only the cull stage's early phase (F-14); turning world-space reflections on, or ray-traced shadows where hardware ray tracing is in effect, clears the camera cull's LOD selection and the blended list's, switching geometry to its base level with no history signal (M-13). Ray-traced shadow quality restarts nothing: it sets only how many filter passes the denoiser runs (S-8).
 - **Raised by.** A settings menu.
 - **Stays triggered while.** Nothing: each needs a setting change.
 - **Source.** SGL3D's own. Code: `renderer/view.rs` (`View::resize`), `renderer/view_stages.rs` (`begin_view`), `stages/prepare.rs` (`Prepare::run_view`).
@@ -778,35 +778,40 @@ pixel's motion hold is set to 12.
   (`tests/sgl-post-fx/tests/execute.rs`).
 - **Status.** Rule.
 
-#### T-13 Variance box, min/max box and clip
+#### T-13 Variance box, min/max box, jitter-aware reconstruction and clip
 
-- **Rule.** Every pixel's history is clipped towards its 3x3 neighbourhood mean (clamped
-  into the box) within a box of `clamp(1.1 × 1080 / height, 0.75, 1)` standard deviations
-  of the tone-mapped colour `c / (1 + c)`, narrowing smoothly to zero width at a closest
-  motion of 0.02 of the screen per frame (in UV units, so 2% of the width horizontally
-  and of the height vertically), and intersected with the min/max box halfway between
-  the cross's and the 3x3's. The adaptive path blends the clipped history in by the box
-  strength (0.1 at rest, 1 at full strength); the legacy path uses it fully.
-- **Raised by.** Any neighbourhood variation; speed; a flat neighbourhood gives a
-  zero-width box.
-- **Stays triggered while.** Sub-pixel features a whole 3x3 neighbourhood can miss (thin
-  distant lights) are clipped a tenth of the way every frame at rest and fully whenever
-  strength is full; at 2% of the screen per frame or more the history becomes the
-  clamped mean.
-- **Source.** Godot `taa_resolve.glsl` (`clip_history_3x3`, `clip_aabb`) and `taa.cpp`
-  (`variance_dynamic`); Filament `taa.mat`'s min/max box intersection. Differs from
-  Filament: the clip target is the mean, not the filtered centre, and Filament's
-  minimum box half-width of 0.002 (`kMinBoxHalfWidth`) is not ported: it guards
-  Filament's YCoCg clip towards a filtered reconstruction, where a channel flat over
-  the neighbourhood put history noise outside a zero-width box every frame; here a
-  flat channel's history equals its sample at rest, so a zero-width box neither
-  moves it nor clips the other channels, and the floor measured no difference
-  (`sgl-post-fx` PROVENANCE.md, "Minimum box half-width"; 2026-11-18 history audit, O-10).
-  Code: `TAA_ComputeTemporalAccumulation.wgsl` (`ComputePixelStatisticYCoCgSDR`,
-  `ComputeVarianceGamma`, `ClipToAABB`).
-- **Guard.** `taa_reprojecting_a_step_by_a_fraction_of_a_pixel_stays_within_its_levels`
+- **Rule.** The current frame sample is reconstructed from its 3×3 neighbourhood by an exact
+  4-term Blackman-Harris window (`r = 1.0`) evaluated at `d = offset − J_px` in tone-mapped
+  `c / (1 + c)` RGB space, clamped to the 3×3 RGB min/max range and converted to YCoCg
+  (`YCOCG_COLOR_SPACE`, `GAUSSIAN_WEIGHTING` centered at the same unjittered `d`). Every
+  pixel's history is clipped towards its 3×3 neighbourhood mean (clamped into the box) within
+  a resolution-independent box of `mix(1.25, 0.75, smoothstep(0, 0.02, speed))` standard
+  deviations (closest motion in UV units), intersected with the min/max box halfway between
+  the cross's and the 3×3's, floored on YCoCg chroma axes `(Co, Cg)` by Filament's
+  `0.002` minimum box half-width (`TAA_MIN_CHROMA_BOX_HALF_WIDTH`), and clamped back to the
+  3×3 RGB min/max range after `YCoCgToRGB`. The adaptive path keeps Filament's `0.1`
+  resting box strength for the tight variance box and applies a contrast-gated `0.50` outer
+  3×3 RGB hull clamp when history sits more than `1.25×` the local RGB span outside
+  `[RGBMin, RGBMax]` (an exact no-op on stationary edges, silhouettes and specular peaks, while
+  clearing vacated flat background behind fast-moving surfaces); the legacy path uses the
+  variance clip fully.
+- **Raised by.** Any neighbourhood variation; speed; a flat luma neighbourhood gives a
+  zero-width luma box while chroma keeps its `0.002` floor.
+- **Stays triggered while.** Sub-pixel features a whole 3×3 neighbourhood can miss are clipped
+  halfway at rest and fully whenever strength is full; vacated pixels behind fast-moving
+  surfaces converge within the 12-frame hold without a separate tile motion-reach pass.
+- **Source.** Filament `taa.mat` (jitter-aware reconstruction, min/max box intersection,
+  `kMinBoxHalfWidth` on chroma), Karis 2014 (Blackman-Harris `r = 1.0` in tone-mapped space),
+  and Godot `clip_aabb` (`D-151`, #1023).
+  Code: `TAA_ComputeTemporalAccumulation.wgsl` (`BlackmanHarris1D`,
+  `ComputePixelStatisticYCoCgSDR`, `ComputeVarianceGamma`, `ClipToAABB`).
+- **Guard.** `taa_jitter_reconstruction_recovers_signed_linear_ramp_both_axes`,
+  `taa_subpixel_edge_nyquist_suppression_and_coverage_convergence`,
+  `taa_ycocg_hdr_impulse_energy_and_flat_chroma_stability`
+  (`tests/sgl-post-fx/tests/support/adaptive_taa.rs`);
+  `taa_reprojecting_a_step_by_a_fraction_of_a_pixel_stays_within_its_levels`
   (`tests/sgl-post-fx/tests/execute.rs`); `a_channel_flat_at_rest_leaves_the_others_alone`
-  (`tests/sgl-3d/tests/scenario_history_taa.rs`), a zero-width channel at rest.
+  (`tests/sgl-3d/tests/scenario_history_taa.rs`).
 - **Status.** Rule.
 
 #### T-26 Confidence ramp
@@ -900,7 +905,8 @@ pixel's motion hold is set to 12.
 
 - **Rule.** Each pixel's strength is the largest of its motion amount (T-24), its motion
   hold over 12 (T-19) and its mask strength (T-25). Box strength is
-  `max(mix(0.1, 1, s), disocclusion)`, alpha strength `max(mix(0.3, 1, s), disocclusion)`
+  `max(mix(0.1, 1, s), disocclusion)` (with T-13's contrast-gated `0.50` outer-hull clamp for
+  vacated background), alpha strength `max(mix(0.3, 1, s), disocclusion)`
   and current weight `0.12 × alpha strength`. Every other adaptive rule acts through it.
 - **Raised by.** The rules that feed it.
 - **Stays triggered while.** Any of its inputs does.
@@ -1169,37 +1175,12 @@ pixel's motion hold is set to 12.
   (`tests/sgl-3d/tests/scenario_temporal_antialiasing.rs`).
 - **Status.** Rule.
 
-#### T-23 Motion reach
+#### T-23 Motion reach (removed, #1023, D-151)
 
-- **Rule.** SGL3D reduces the frame's motion (in render pixels a frame, each vector
-  clamped to 64 pixels) to the largest in the 3x3 neighbourhood of each 32-pixel tile.
-  Where that is 1 pixel a frame or more, the resolve arms the pixel's hold, over every
-  pixel within 32 to 63 pixels of the motion. It never reprojects. Recovery is 12 frames
-  after the motion leaves the neighbourhood.
-- **Raised by.** Anything moving 1 pixel a frame or more, the sky under camera rotation
-  included.
-- **Stays triggered while.** Something keeps moving: continuous traffic keeps a band of
-  up to 63 pixels about itself at full strength (local, not view-wide).
-- **Known limits.** A surface that leaves a pixel faster than the reach covers, more
-  than about a tile (32 pixels) a frame or in one jump, leaves no motion near that pixel,
-  so its old outline is rejected only by the depth test and the categorical sky (T-17,
-  T-16): among distant scenery whose depth step is under the threshold, it ghosts for
-  as long as the relaxed blend takes. This holds alike for deformation, vertex functions
-  and moving instances moved from their submitted poses, none of which leave
-  footprints (M-23) or raise the view-wide signal (M-9).
-- **Source.** McGuire et al. 2012 and Wicked Engine's motion-blur tile passes; arming
-  TAA's hold with them is SGL3D's own.
-  Code: `crates/sgl-3d/src/stages/antialiasing/reach.rs` (`Reach::encode`);
-  `crates/sgl-3d/src/shading/motion_tiles.wgsl`; `TAA_ComputeTemporalAccumulation.wgsl`
-  (`SampleNeighborhoodMotionPixels`).
-- **Guard.** `taa_adaptive_a_still_pixel_within_reach_of_motion_follows_a_step_at_full_feedback`,
-  `taa_adaptive_a_neighbourhood_slower_than_the_threshold_changes_nothing`
-  (`tests/sgl-post-fx/tests/support/adaptive_taa.rs`);
-  `at_rest_taa_holds_silhouettes_beyond_the_reach_of_motion_still`,
-  `at_rest_taa_holds_silhouettes_within_the_reach_of_slow_motion_still`,
-  `a_deformation_jumps_beyond_the_reach`, `a_rigid_card_moves_from_rest`
-  (`tests/sgl-3d/tests/scenario_temporal_antialiasing.rs`).
-- **Status.** Rule.
+- **Status.** Removed. With jitter-aware Blackman-Harris reconstruction, YCoCg variance
+  clipping and T-13's contrast-gated outer-hull clamp, vacated pixels behind fast-moving
+  surfaces converge to the binary16 floor within the hold without a 32-pixel tile blast
+  pass; `stages/antialiasing/reach.rs` and `sgl-post-fx`'s `NeighborhoodMotion` are deleted.
 
 ### Responsive masks
 
@@ -1325,23 +1306,21 @@ pixel's motion hold is set to 12.
 - T-26's ramp lengthens every hold's recovery by a few frames.
 - T-4 with T-1 makes an abandoned or re-rendered frame a full reset for TAA.
 
-## FSR2 and FSR3 upscaling
+## FSR3 upscaling
 
-FSR keeps its history in AMD's context: the upscaled colour, per-pixel locks, FSR2's temporal reactive factor and
-FSR3's accumulation counter, all reprojected by the surface depth and motion at the render size. SGL3D restarts it
-on the view's one reset, on any frame FSR did not see, and on a new render size, version or scene size;
+FSR3 keeps its history in AMD's context: the upscaled colour, per-pixel locks and
+accumulation counter, all reprojected by the surface depth and motion at the render size. SGL3D restarts it
+on the view's one reset, on any frame FSR3 did not see, and on a new render size or scene size;
 everything else is AMD's own rejection, shipped as a faithful port (`sp-fidelity`, FidelityFX SDK 1.1.4). A
 chase-camera racing game trips most: AMD's reconstructed previous depth marking the followed vehicle's lowest band
-disoccluded at speed (U-17, U-40), the motion weights that keep moving scenery on a few frames of history (U-28,
-U-47), FSR3's use of the reactive mask as shading change on glass and glow (U-43), and materials marked
+disoccluded at speed (U-40), the motion weights that keep moving scenery on a few frames of history (U-47),
+FSR3's use of the reactive mask as shading change on glass and glow (U-43), and materials marked
 transparency and composition 1 in the frames their shading changes (U-11).
 
-In this section FSR2 velocity is in display pixels (`length(motion_uv × display size)`); FSR3 velocity is in
-"4K pixels" (`length(motion_uv × (3840, 2160))`) whatever the display size. View depth is in metres, SGL3D's world
-units, with `view_space_to_meters_factor` 1. AMD file names abbreviate
-`sp-fidelity: vendor/sdk-1.1.4/sdk/include/FidelityFX/gpu/fsr2/ffx_fsr2_<name>.h` as `fsr2/<name>.h` and
-`.../gpu/fsr3upscaler/ffx_fsr3upscaler_<name>.h` as `fsr3/<name>.h`; the port runs the same algorithms from
-`sp-fidelity: shaders/wgsl/fsr2` and `shaders/wgsl/fsr3upscaler`.
+In this section FSR3 velocity is in "4K pixels" (`length(motion_uv × (3840, 2160))`) whatever the display size.
+View depth is in metres, SGL3D's world units, with `view_space_to_meters_factor` 1. AMD file names abbreviate
+`sp-fidelity: vendor/sdk-1.1.4/sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_<name>.h` as
+`fsr3/<name>.h`; the port runs the same algorithms from `sp-fidelity: shaders/wgsl/fsr3upscaler`.
 
 ### SGL3D's integration
 
@@ -1349,16 +1328,16 @@ units, with `view_space_to_meters_factor` 1. AMD file names abbreviate
 
 - **Rule.** When the view resets history (`FrameInput::camera_cut`, a `View::resize` that changed the
   targets or restarted FSR, or a different `Scene`), the FSR adapter dispatches with `reset` set, and AMD discards
-  every pixel's history, locks and luminance over the whole view (U-21, U-38). FSR2 reaches full accumulation
-  weight after about 9 frames (U-27); FSR3 shows two frames without history and full weight on the fourth (U-46).
+  every pixel's history, locks and luminance over the whole view (U-38). FSR3 shows two frames without history and
+  full weight on the fourth (U-46).
 - **Raised by.** Camera cuts, window, scale or settings resizes, scene switches.
 - **Stays triggered while.** Nothing: it lasts one frame, unless the game sets `camera_cut` or changes its
   sizes every frame.
 - **Source.** SGL3D's own; AMD's documentation asks for a reset on camera jump cuts.
   Code: `crates/sgl-3d/src/renderer/view.rs` (`View::begin_history`), `crates/sgl-3d/src/stages/antialiasing/fsr.rs`
   (`Fsr::prepare`, `Fsr::dispatch`).
-- **Guard.** `a_cut_a_resize_and_another_scene_restart_history` (fsr2, fsr3) in
-  `tests/sgl-3d/tests/scenario_temporal_antialiasing.rs`; `restarts::fsr2`, `restarts::fsr3`
+- **Guard.** `a_cut_a_resize_and_another_scene_restart_history` (fsr3) in
+  `tests/sgl-3d/tests/scenario_temporal_antialiasing.rs`; `restarts::fsr3`
   (`upscaled_restarts`) in `tests/sgl-3d/tests/scenario_fsr_upscaling.rs`.
 - **Status.** Rule.
 
@@ -1370,8 +1349,8 @@ units, with `view_space_to_meters_factor` 1. AMD file names abbreviate
   ends the kept state when it is settled (`Fsr::settle`), so the next frame resets. This is the
   History contract's first exception (D-58): AMD's context advances its own frame state
   (`first_execution`, its resource frame index, the previous jitter offset and its constants) inside
-  dispatch, when the commands are recorded (`sp-fidelity-0.3.2/src/fsr2/component.rs:1510, 1669,
-  1700, 1933`), that state is private to sp-fidelity, and AMD's SDK offers no way to take it back.
+  dispatch, when the commands are recorded (`sp-fidelity/src/fsr3upscaler/component.rs`), that state
+  is private to sp-fidelity, and AMD's SDK offers no way to take it back.
   Recovery as U-1. A planning pass (`Renderer::compile`) is the one unfinished render that leaves
   FSR alone: it records no dispatch, leaves no run and draws the jitter the next frame applies
   without advancing the sequence, so compiling neither restarts FSR nor shifts the frames after it
@@ -1398,24 +1377,23 @@ units, with `view_space_to_meters_factor` 1. AMD file names abbreviate
 - **Guard.** None.
 - **Status.** Rule.
 
-#### U-4 Reset on a new render size, scene size or version
+#### U-4 Reset on a new render size or scene size
 
-- **Rule.** When the render size, the scene size or the FSR version changes, the stage destroys the context and
+- **Rule.** When the render size or the scene size changes, the stage destroys the context and
   creates a new one, whose first dispatch is AMD's first execution, and the view resets every history. The
   context's maximum render size is the render size, as AMD's documentation creates it, so its render-resolution
   targets hold no more texels than the frame renders; a quality change therefore makes a context as a resize
-  does (#975: it kept one made for the scene size, whose targets were 2.25 to 9 times too large). A version change
-  resets even at equal sizes. Recovery as U-1.
+  does (#975: it kept one made for the scene size, whose targets were 2.25 to 9 times too large). Recovery as U-1.
 - **Raised by.** `Settings::fsr_quality`, the output size, device scale, `SceneResolution`, the preset's scene
-  cap, `Antialiasing::Fsr2`/`Fsr3`.
+  cap, switching to or from `Antialiasing::Fsr3`.
 - **Stays triggered while.** Nothing, unless a game changes resolution every frame: there is no dynamic-resolution
   path, and every render-size change resets.
 - **Source.** SGL3D's own, as AMD's sample recreates its context (`UpdateFSRContext`); AMD FidelityFX SDK 1.1.4
-  `super-resolution-temporal.md` 364–365 (`contextDescription.maxRenderSize` is the render size).
+  `super-resolution-upscaler.md` (`contextDescription.maxRenderSize` is the render size).
   Code: `crates/sgl-3d/src/stages/antialiasing/mod.rs` (`Antialiasing::resize`),
   `crates/sgl-3d/src/stages/antialiasing/fsr.rs` (`Fsr::new`),
   `crates/sgl-3d/src/renderer/view.rs` (`View::resize`).
-- **Guard.** `restarts::fsr2`, `restarts::fsr3` (`upscaled_restarts`, quality changes) in
+- **Guard.** `restarts::fsr3` (`upscaled_restarts`, quality changes) in
   `tests/sgl-3d/tests/scenario_fsr_upscaling.rs`;
   `fsrs_render_targets_follow_the_render_size_through_quality_changes` in
   `crates/sgl-3d/src/stages/antialiasing/fsr/tests.rs`, which reads the extents of the targets FSR's jobs bind.
@@ -1423,12 +1401,12 @@ units, with `view_space_to_meters_factor` 1. AMD file names abbreviate
 
 #### U-5 Failure falls back to TAA
 
-- **Rule.** When FSR's context creation or a dispatch fails, the stage drops the context and its history and
-  remembers the failure for that version for the view's life; that frame presents the render-size composite
+- **Rule.** When FSR3's context creation or a dispatch fails, the stage drops the context and its history and
+  remembers the failure for the view's life; that frame presents the render-size composite
   without antialiasing, TAA runs from then on with a new context, and the next `resize` changes the targets and
   resets every history.
 - **Raised by.** Device or driver errors.
-- **Stays triggered while.** The view lives: the failed version never runs again in it.
+- **Stays triggered while.** The view lives: FSR3 never runs again in it.
 - **Source.** SGL3D's own. Code: `crates/sgl-3d/src/stages/antialiasing/mod.rs` (`Antialiasing::resize`,
   `Antialiasing::encode`), `crates/sgl-3d/src/renderer/effective.rs` (`antialiasing`).
 - **Guard.** `a_failed_fsr_dispatch_completes_the_frame_and_taa_takes_over` and
@@ -1455,7 +1433,7 @@ units, with `view_space_to_meters_factor` 1. AMD file names abbreviate
 - **Stays triggered while.** Nothing is rejected.
 - **Source.** AMD's FSR sample's jitter index, faithful. Code: `crates/sgl-3d/src/stages/antialiasing/fsr.rs`
   (`Fsr::prepare`).
-- **Guard.** `jitter_is_sub_pixel_and_never_in_the_motion` (fsr2, fsr3) in
+- **Guard.** `jitter_is_sub_pixel_and_never_in_the_motion` (fsr3) in
   `tests/sgl-3d/tests/scenario_temporal_antialiasing.rs`.
 - **Status.** Rule.
 
@@ -1464,7 +1442,7 @@ units, with `view_space_to_meters_factor` 1. AMD file names abbreviate
 - **Rule.** FSR reads the G-buffer motion, current minus previous unjittered UV at the render size, with
   `motionVectorScale` minus the render size and no jitter cancellation; a point whose previous position lies more
   than two screens away or behind the previous camera is written at the two-screen limit, so FSR takes it as a new
-  sample (U-22, U-39).
+  sample (U-39).
 - **Raised by.** Scenery passing very close to the camera; content arriving from behind it.
 - **Stays triggered while.** Nothing beyond genuinely new content.
 - **Source.** See the motion encoding in the frame and motion section; its FSR consequence is AMD's.
@@ -1475,30 +1453,29 @@ units, with `view_space_to_meters_factor` 1. AMD file names abbreviate
 
 #### U-16 Exposure and frame time
 
-- **Rule.** FSR reads the frame's one exposure, the tone map's, with `preExposure` 1 and AMD's automatic exposure
-  off. FSR2's lock and shading-change luma scale with it (U-31); FSR3 multiplies current and previous luma by the
-  current exposure, so an exposure change is no shading change there. The frame time feeds only AMD's internal
-  automatic exposure, which SGL3D does not bind, and changes no rejection. It reaches the dispatch finite and
-  no less than zero: a `FrameInput::frame_time_ms` that is NaN or infinite is taken as a 60 Hz frame's, since
-  AMD's clamp to a second passes a NaN on to that blend (#975).
+- **Rule.** FSR3 reads the frame's one exposure, the tone map's, with `preExposure` 1 and AMD's automatic exposure
+  off. FSR3 multiplies current and previous luma by the current exposure, so an exposure change is no shading change.
+  The frame time feeds only AMD's internal automatic exposure, which SGL3D does not bind, and changes no rejection.
+  It reaches the dispatch finite and no less than zero: a `FrameInput::frame_time_ms` that is NaN or infinite is
+  taken as a 60 Hz frame's, since AMD's clamp to a second passes a NaN on to that blend (#975).
 - **Raised by.** Automatic exposure.
-- **Stays triggered while.** See U-31.
+- **Stays triggered while.** Nothing is rejected.
 - **Source.** SGL3D's own choice of input. Code: `crates/sgl-3d/src/stages/antialiasing/fsr.rs` (`Fsr::dispatch`).
 - **Guard.** For the exposure, none beyond every FSR scenario's fixed exposure; for the frame time,
   `fsr_dispatches_a_frame_time_that_is_no_time_as_a_60_hz_frames` and
   `fsrs_frame_time_is_finite_and_never_negative` in `crates/sgl-3d/src/stages/antialiasing/fsr/tests.rs`.
 - **Status.** Rule.
 
-### What the masks do in each version
+### What the masks do in FSR3
 
-The mask writers and their values are M-11, M-16, M-17 and M-21 to M-23. This group states only how each FSR version uses the
+The mask writers and their values are M-11, M-16, M-17 and M-21 to M-23. This group states only how FSR3 uses the
 reactive mask and the transparency and composition (T&C) mask. Beware AMD's naming: in FSR3's code the "reactive"
 channel holds T&C and motion divergence, and the game's reactive mask feeds the "shading change" channel.
 
 #### U-9 Masks start clear every frame
 
 See M-11, M-16, M-17a to M-17c and M-23 (the first writer of a frame clears both masks). A frame no writer marks
-binds none, and FSR reads AMD's zero default for both, which is the same input (F-15).
+binds none, and FSR3 reads AMD's zero default for both, which is the same input (F-15).
 
 #### U-10 Overlapping writers combine within 0.9
 
@@ -1507,8 +1484,7 @@ binds none, and FSR reads AMD's zero default for both, which is the same input (
   of AMD's recommended cap: each draw outputs `r` = its value capped at 0.9 and `r / 0.9`
   (`shading/temporal_masks.wgsl`, `temporal_reactive`), and the target blends `r + mask (1 - r / 0.9)`, so
   `1 - mask / 0.9` is the product of each draw's `1 - r / 0.9` and a pixel's reactivity never exceeds 0.9 (two 0.9
-  draws give 0.9, two 0.5 draws 0.72 where AMD's union gives 0.75). FSR2 and FSR3 then apply U-25 or U-43 at that
-  value.
+  draws give 0.9, two 0.5 draws 0.72 where AMD's union gives 0.75). FSR3 then applies U-43 at that value.
 - **Raised by.** Two panes of glass, glass in front of glow.
 - **Stays triggered while.** The camera looks through the followed vehicle's rear window at its own exhaust glow.
 - **Source.** AMD's FSR sample (`fsrapirendermodule.cpp`, the union, which caps nothing) and FSR documentation
@@ -1524,9 +1500,9 @@ binds none, and FSR reads AMD's zero default for both, which is the same input (
 - **Rule.** Opaque and masked materials whose normal layers move or whose shader reads the time are marked T&C 1
   over all their visible pixels every frame, and a shader material whose parameters or instances' data were edited
   in the frame after the edit, a material that names a render texture in the frames its picture may have
-  changed, and a material that names a planar reflector in the frames the view shows its picture (M-16). FSR2 then removes their locks, tightens their rectification box to 1 σ and
-  drops luma instability (U-26); FSR3 sets its reactive channel to 1: box scale 1 instead of 3, locks drained and
-  none created (U-45). Accumulation weight is unchanged.
+  changed, and a material that names a planar reflector in the frames the view shows its picture (M-16). FSR3 sets
+  its reactive channel to 1: box scale 1 instead of 3, locks drained and none created (U-45). Accumulation weight
+  is unchanged.
 - **Raised by.** Water, wet or animated road decks, time-reading shaders, edits of a shader's inputs, in-world screens
   whose producer view renders.
 - **Stays triggered while.** The layers move or the shader reads the time: a road deck with moving normal layers
@@ -1544,8 +1520,8 @@ binds none, and FSR reads AMD's zero default for both, which is the same input (
 
 - **Rule.** Blended surfaces write reactive and T&C (M-11), receivers included, although a receiver writes its own
   depth and motion (M-12): what the pixel shows through a receiver, and its traced reflection, follow no motion
-  vector, and AMD asks alpha-blended objects to write motion vectors and their alpha as reactivity both. FSR2 and
-  FSR3 then weaken their history as U-25 and U-43 say.
+  vector, and AMD asks alpha-blended objects to write motion vectors and their alpha as reactivity both. FSR3
+  then weakens their history as U-43 says.
 - **Raised by.** Glass, canopies and water made `Blend` receivers.
 - **Stays triggered while.** A receiver is on screen, e.g. the followed vehicle's glass made a receiver.
 - **Source.** AMD FidelityFX SDK 1.1.4 `super-resolution-upscaler.md` 172 ("all opaque, alpha-tested and
@@ -1562,7 +1538,7 @@ binds none, and FSR reads AMD's zero default for both, which is the same input (
 
 - **Rule.** Additive glow writes reactivity from its radiance times the frame's exposure multiplier times alpha,
   capped at 0.9 (M-17b), so its value follows what it adds to the displayed frame and not the game's light units;
-  FSR2 and FSR3 apply U-25 and U-43 at that value.
+  FSR3 applies U-43 at that value.
 - **Raised by.** Exhaust flames, trails, neon drawn as glow.
 - **Stays triggered while.** The glow is on screen; a glow whose displayed brightest channel times alpha reaches 0.9
   sits at the cap.
@@ -1575,44 +1551,12 @@ binds none, and FSR reads AMD's zero default for both, which is the same input (
 
 #### U-14 Mist marks T&C
 
-See M-17c (mist writes its alpha as T&C and no reactivity; FSR uses it as U-26 and U-45).
+See M-17c (mist writes its alpha as T&C and no reactivity; FSR3 uses it as U-45).
 
 #### U-15 Heat distortion marks T&C
 
 See M-17a (heat writes its weight as T&C where it lies in front of the opaque depth, also where its
-displacement is zero; FSR uses it as U-26 and U-45).
-
-#### U-25 FSR2: reactivity weakens accumulation
-
-- **Rule.** FSR2 dilates the reactive mask over the clamped 3×3 render pixels, each neighbour weighted
-  `pow(r, 1 + 6 − 6 × similarity)` of its colour to the centre's, and takes this frame's factor
-  `r = max(dilated reactive, temporal reactive (U-27), shading-change bump (U-31))`. It multiplies the base
-  accumulation by `1 − r`, lock lifetime by `1 − r`, a clamped history's protection by `1 − √r`, luma instability
-  by `1 − max(mask, r^(1/6))`, narrows the current frame's kernel towards its minimum by `r`, and carries `r` as
-  the next frame's floor. At 0.9: one tenth of the accumulation, locks at a tenth.
-- **Raised by.** Blended surfaces, glow (M-11, M-17b), U-27, U-31.
-- **Stays triggered while.** Glass or glow is on screen; neighbours of similar colour take up to the same value,
-  dissimilar ones about 0.9⁷ ≈ 0.48.
-- **Source.** AMD `fsr2/depth_clip.h` (`PreProcessReactiveMasks`), `fsr2/accumulate.h`
-  (`ComputeBaseAccumulationWeight`, `RectifyHistory`, `ComputeTemporalReactiveFactor`),
-  `fsr2/postprocess_lock_status.h` (`UpdateLockStatus`), `fsr2/upsample.h`; faithful port (`sp-fidelity`).
-- **Guard.** None in SGL3D beyond the scenarios' outcomes.
-- **Status.** Rule.
-
-#### U-26 FSR2: T&C and motion divergence remove protection
-
-- **Rule.** FSR2's accumulation mask is `max(motion divergence (U-23, U-24), dilated T&C)`, the T&C dilated as in
-  U-25. It multiplies lock lifetime by `1 − mask`, raises the rectification box's tightening factor to at least the
-  mask (U-29), multiplies luma instability by `1 − mask`, and skips the luma history at 0.1 or more. It leaves the
-  accumulation weight alone.
-- **Raised by.** U-11, blended coverage, mist, heat, changed instances' footprints (M-11, M-16, M-17a, M-17c, M-23); motion discontinuities.
-- **Stays triggered while.** Marked materials are in view, and along every silhouette whose motion differs from
-  its neighbours'.
-- **Source.** AMD `fsr2/depth_clip.h` (`PreProcessReactiveMasks`), `fsr2/postprocess_lock_status.h`
-  (`UpdateLockStatus`), `fsr2/accumulate.h` (`RectifyHistory`, `ComputeLumaInstabilityFactor`); faithful port
-  (`sp-fidelity`).
-- **Guard.** None in SGL3D beyond the scenarios' outcomes.
-- **Status.** Rule.
+displacement is zero; FSR3 uses it as U-45).
 
 #### U-43 FSR3: reactivity is shading change
 
@@ -1640,269 +1584,6 @@ displacement is zero; FSR uses it as U-26 and U-45).
 - **Source.** AMD `fsr3/prepare_reactivity.h` (`DilateTransparencyAndCompositionMasks`, `PrepareReactivity`),
   `fsr3/accumulate.h` (`RectifyHistory`, `UpdateLockStatus`); faithful port (`sp-fidelity`).
 - **Guard.** None in SGL3D beyond the scenarios' outcomes.
-- **Status.** Rule.
-
-### AMD FSR2 rules
-
-#### U-17 Previous depth from current depth: nearer scenery marks a surface disoccluded
-
-- **Rule.** FSR2 reconstructs last frame's depth by writing each render pixel's current 3×3-nearest depth at its
-  previous position (`uv + motion`, motion below 0.1 display px taken as 0) into every bilinear tap of weight above
-  0.01, nearest winning, cleared each frame. Where scenery is nearer than a surface now and was behind that surface
-  on screen a frame ago, its nearer depth lands on the surface, and U-18 marks the surface disoccluded although it
-  was visible.
-- **Raised by.** Surface depth and motion: anything that overtakes another surface in depth while crossing it on
-  screen.
-- **Stays triggered while.** A followed vehicle moves fast over a road: the road now between the camera and the
-  vehicle was behind the vehicle's lower body a frame ago, so the vehicle's lowest band is disoccluded every frame,
-  about 0.25 m of a vehicle 3 m ahead at 1.6 m a frame and still several per cent of its height at 0.5 m a frame;
-  barriers, posts and traffic passing nearer than it do the same at its sides. It shows as permanent shimmer on a
-  vehicle that looks still.
-- **Source.** AMD `fsr2/reconstruct_dilated_velocity_and_previous_depth.h` (`ReconstructPrevDepth`,
-  `FindNearestDepth`), cleared in `fsr2/lock.h` (`ClearResourcesForNextFrame`); faithful port (`sp-fidelity`).
-- **Guard.** Case U9, `chase::` (`upscaled_chase`) in `tests/sgl-3d/tests/scenario_fsr_upscaling.rs`, guards the
-  inputs (depth, motion scale and sign, inverted and infinite depth flags) with its scenery placed outside this
-  geometry; it does not judge the followed shapes' lowest 0.25 m.
-- **Status.** Rule.
-
-#### U-18 Depth clip
-
-- **Rule.** FSR2 compares the current dilated view depth with the reconstructed previous depth (U-17) at the 4
-  bilinear taps of `uv + motion` (motion below 0.01 display px taken as 0); a tap counts where the current depth is
-  farther, with `required = 1.37e-5 × Kfov × length(render size) × max(depths)` (`Kfov` = corner over centre view
-  distance, about 1.5 at a 60° vertical 16:9 view: about 4 % of depth at 1707×960) and contributes
-  `pow(saturate(required / difference), p)`, `p = lerp(1, 3, saturate(length(render) / length(1920, 1080)))`; the
-  clip is `1 − ` the weighted mean, 0 if no tap counts. It multiplies the base accumulation by `1 − clip`, kills
-  the lock at 0.1 or more, tightens the box to at least the clip, biases the kernel by `0.25 × clip`, floors the
-  carried reactive factor at `0.1 × clip` and skips the luma history at 0.1 or more, per pixel, sampled bilinearly.
-  It clears the next frame without a disocclusion.
-- **Raised by.** Real disocclusions; U-17.
-- **Stays triggered while.** U-17 fires: the followed vehicle's lowest band at speed.
-- **Source.** AMD `fsr2/depth_clip.h` (`ComputeDepthClip`, `DepthClip`); faithful port (`sp-fidelity`).
-- **Guard.** `a_disocclusion_recovers` (fsr2) in `tests/sgl-3d/tests/scenario_temporal_antialiasing.rs`;
-  `upscaled_disocclusion` in `tests/sgl-3d/tests/scenario_fsr_upscaling.rs`.
-- **Status.** Rule.
-
-#### U-19 Depth clip off on vertically receding previous depth
-
-- **Rule.** When the reconstructed previous depths at the pixel and the rows above and below fall by more than 1 %
-  per render row down the screen (`d0 − d1 > 0.01 d1` and `d1 − d2 > 0.01 d2`), FSR2 sets the pixel's depth clip
-  to 0, keeping its history.
-- **Raised by.** Ground planes receding from the camera.
-- **Stays triggered while.** A road deck fills the lower screen: real disocclusions on it (behind an overtaking
-  vehicle's lower edge) are not clipped, and the rule can cancel part of U-17 on the followed vehicle's lowest rows.
-- **Source.** AMD `fsr2/depth_clip.h` (`EvaluateSurface`); faithful port (`sp-fidelity`).
-- **Guard.** None.
-- **Status.** Rule.
-
-#### U-20 Dilated motion at silhouettes
-
-- **Rule.** FSR2 gives every render pixel the motion and depth of the nearest pixel of its 3×3, so background
-  pixels within one render pixel of a nearer surface reproject with that surface's motion and are clamped (U-29).
-- **Raised by.** Depth edges.
-- **Stays triggered while.** A followed vehicle is over a streaming road: its outline's background ring takes the
-  vehicle's near-zero motion every frame.
-- **Source.** AMD `fsr2/reconstruct_dilated_velocity_and_previous_depth.h` (`FindNearestDepth`,
-  `ReconstructAndDilate`); faithful port (`sp-fidelity`).
-- **Guard.** `a_surface_the_camera_follows_keeps_its_history` (fsr2) in
-  `tests/sgl-3d/tests/scenario_temporal_antialiasing.rs`; `following::`, `chase::` in
-  `tests/sgl-3d/tests/scenario_fsr_upscaling.rs`.
-- **Status.** Rule.
-
-#### U-21 Reset frame
-
-- **Rule.** On a reset or the context's first execution FSR2 sets its frame index to 0, so every pixel is a new
-  sample (history replaced by this frame's upsample, carried reactive factor 1), and clears the lock status, the
-  history colour, the scene luminance and its automatic exposure; the first execution also clears both lock
-  buffers and the prepared colour. Recovery as U-27.
-- **Raised by.** U-1 to U-4.
-- **Stays triggered while.** Nothing: it lasts one frame.
-- **Source.** AMD `ffx_fsr2.cpp` (dispatch) and `fsr2/accumulate.h` (`InitParams`, `Accumulate`); faithful port
-  (`sp-fidelity: src/fsr2/component.rs`).
-- **Guard.** As U-1.
-- **Status.** Rule.
-
-#### U-22 History off screen
-
-- **Rule.** When a display pixel's reprojected UV lies outside [0, 1], FSR2 takes it as a new sample: history
-  replaced by the upsample, lock cleared, carried reactive factor 1 (U-27).
-- **Raised by.** Camera motion at the frame's edges; U-8.
-- **Stays triggered while.** The camera travels forward: the frame's border is new every frame.
-- **Source.** AMD `fsr2/reproject.h` (`ComputeReprojectedUVs`); faithful port (`sp-fidelity`).
-- **Guard.** `upscaled_panning`, `turning` in `tests/sgl-3d/tests/scenario_fsr_upscaling.rs`.
-- **Status.** Rule.
-
-#### U-23 Spatial motion divergence
-
-- **Rule.** Where a render pixel's own motion exceeds 0.01 render px, FSR2 takes over the clamped 3×3 of input
-  motion the least normalised agreement with the centre's direction and writes
-  `saturate(1 − agreement) × saturate(max speed / 0.01 of the screen)` into the accumulation mask (U-26).
-- **Raised by.** Motion discontinuities: a followed vehicle against the road, wheels, traffic.
-- **Stays triggered while.** Any surface moves differently from its neighbours: the road side of a followed
-  vehicle's outline is at about 1 every frame.
-- **Source.** AMD `fsr2/depth_clip.h` (`ComputeMotionDivergence`); faithful port (`sp-fidelity`).
-- **Guard.** None.
-- **Status.** Rule.
-
-#### U-24 Temporal motion divergence
-
-- **Rule.** Where a pixel's dilated motion exceeds 1 display px, FSR2 compares it with last frame's dilated motion
-  at the reprojected position: `lerp(0, 1 − saturate(|previous| / |current|), saturate((px / 20)³))`, less the 3×3
-  depth divergence `1 − min/max` (0 where the sky is in the 3×3; 1 on the frame's border, whose off-screen taps
-  count as depth 0), and the result joins the accumulation mask (U-26).
-- **Raised by.** Any point whose screen motion grows from one frame to the next.
-- **Stays triggered while.** The camera travels forward: approaching scenery speeds up on screen, about
-  `1 − (z / (z + v))²` (0.57 at 3 m, 0.26 at 10 m at 1.6 m a frame), so the near road and roadside are marked every
-  frame; their box is already at its tightest from velocity (U-29), so the added effect is lost locks.
-- **Source.** AMD `fsr2/depth_clip.h` (`ComputeTemporalMotionDivergence`, `ComputeDepthDivergence`, `DepthClip`);
-  faithful port (`sp-fidelity`).
-- **Guard.** None.
-- **Status.** Rule.
-
-#### U-27 Carried temporal reactive factor
-
-- **Rule.** FSR2 stores per display pixel, in its history's alpha, `min(0.99, carried)`, raised towards 0.4 by
-  `saturate(velocity px)`, then `max(that², 0.1 × depth clip, dilated reactive)`; a new sample stores 1; motion of
-  0.1 display px or more stores it negated, which marks the pixel as moving last frame (U-28). The next frame takes
-  it as its reactive floor (U-25). After a new sample it decays 1, 0.98, 0.96, 0.92, 0.85, 0.72, 0.52, 0.27, 0.07:
-  about 9 frames to full accumulation.
-- **Raised by.** New samples, velocity, depth clip, reactive masks.
-- **Stays triggered while.** Anything moves 1 display px or more a frame: its floor stays at 0.16, accumulation at
-  most 0.84 of full.
-- **Source.** AMD `fsr2/accumulate.h` (`ComputeTemporalReactiveFactor`), `fsr2/reproject.h`
-  (`ReprojectHistoryColor`); faithful port (`sp-fidelity`).
-- **Guard.** None in SGL3D beyond the scenarios' outcomes.
-- **Status.** Rule.
-
-#### U-28 Velocity weights
-
-- **Rule.** FSR2's base accumulation `(1 − r)(1 − clip)` falls towards `10 × w` as velocity reaches 0.1 display px
-  (or if the pixel moved last frame) and towards `w` as it reaches 20 display px, `w` being this frame's Lanczos
-  weight times 1/12 (about 0.06); the new frame's share is `w / (accumulation + w)`: about 0.06 at rest, 0.09 above
-  0.1 px, 0.5 at 20 px. It recovers one frame after motion stops.
-- **Raised by.** Surface motion.
-- **Stays triggered while.** The road and scenery at speed run on about two frames of history; a followed vehicle
-  loses accumulation whenever the chase camera's spring or the body's bob moves it a tenth of a display pixel.
-- **Source.** AMD `fsr2/accumulate.h` (`ComputeBaseAccumulationWeight`, `Accumulate`); faithful port
-  (`sp-fidelity`).
-- **Guard.** `following::`, `chase::` in `tests/sgl-3d/tests/scenario_fsr_upscaling.rs` (followed shapes at zero
-  motion).
-- **Status.** Rule.
-
-#### U-29 Rectification
-
-- **Rule.** FSR2 clamps history into `centre ± scale × σ` of the 3×3 current samples (weights
-  `exp(lerp(−2, −3, saturate(px / 50)) × d²)`), intersected with their minimum and maximum, with
-  `scale = lerp(min(20, (1 / (render/display ratio)²)³), 1, max(clip, mask, saturate(px / 20)))`: 1 at Native AA,
-  about 11.4 at Quality and 20 at Performance at rest, 1 σ in motion. Where history is outside, it is pulled to the
-  clamp unless protected by `max(luma instability, lock contribution) × (1 − √r)`, and the accumulation drops to at
-  most 0.1 by the same unprotected share (new frame share about 0.38).
-- **Raised by.** Local colour change; velocity, depth clip, accumulation mask.
-- **Stays triggered while.** Moving content is clamped at 1 σ with the accumulation cut whenever outside; marked
-  materials (U-11) are clamped at 1 σ at rest.
-- **Source.** AMD `fsr2/accumulate.h` (`RectifyHistory`), `fsr2/upsample.h` (`ComputeUpsampledColorAndWeight`);
-  faithful port (`sp-fidelity`) but for the edge corrections in U-37.
-- **Guard.** `at_rest::` (`upscaled_at_rest`), `panning`, `turning` cases in
-  `tests/sgl-3d/tests/scenario_fsr_upscaling.rs`.
-- **Status.** Rule.
-
-#### U-30 Kernel bias
-
-- **Rule.** FSR2 narrows the current frame's Lanczos kernel from `min(1.99, 1 + (display/render − 1))` towards
-  `max(1, 0.3 × (1 + that))` by `max(0.25 × clip, max(r, new sample))`, so new and reactive pixels take a sharper
-  single-frame reconstruction.
-- **Raised by.** U-18, U-25, new samples.
-- **Stays triggered while.** As U-25 and U-18.
-- **Source.** AMD `fsr2/upsample.h` (`ComputeMaxKernelWeight`, `ComputeUpsampledColorAndWeight`); faithful port
-  (`sp-fidelity`).
-- **Guard.** None.
-- **Status.** Rule.
-
-#### U-31 Shading change through the lock's luma
-
-- **Rule.** FSR2 compares `pow(exposure × exp(log luma at 1/32 of the maximum render size), 1/6)` with the luma the
-  pixel's lock status holds (set when a lock is made, otherwise moved halfway each frame):
-  `diff = 1 − min/max`. It raises this frame's reactive factor by `saturate((diff − 0.1) × 10)` and kills a lock of
-  lifetime above 1 when `diff` exceeds 0.1, per display pixel over a coarse luma.
-- **Raised by.** Large lighting changes; exposure: a locked pixel loses its lock when the exposure changes by more
-  than 0.9⁻⁶ ≈ 1.88× within its lifetime (about the jitter phase count in frames: 18 at Quality, 72 at Ultra
-  Performance).
-- **Stays triggered while.** Fast automatic exposure at a tunnel's mouth; large emissive surfaces that change.
-- **Source.** AMD `fsr2/postprocess_lock_status.h` (`GetShadingChangeLuma`, `UpdateLockStatus`); faithful port
-  (`sp-fidelity`).
-- **Guard.** None.
-- **Status.** Rule.
-
-#### U-32 Lock loss
-
-- **Rule.** FSR2 zeroes a pixel's lock when its estimated position next frame (`uv − motion`) leaves the screen,
-  when depth clip reaches 0.1, and for new samples; multiplies its lifetime by `1 − r` and `1 − mask`; and lowers
-  it each frame by `w / (phase count × 0.74 / 12)`. A lock's contribution `saturate(4 × saturate(lifetime − 1))`
-  times the luma ratio is what shields history from U-29.
-- **Raised by.** U-18, U-25, U-26, U-31, motion towards the frame's edge.
-- **Stays triggered while.** Marked materials, glass, glow and motion-divergent silhouettes carry no locks; thin
-  lights on them flicker.
-- **Source.** AMD `fsr2/accumulate.h` (`FinalizeLockStatus`), `fsr2/postprocess_lock_status.h`
-  (`UpdateLockStatus`); faithful port (`sp-fidelity`).
-- **Guard.** None.
-- **Status.** Rule.
-
-#### U-33 Lock creation
-
-- **Rule.** FSR2 locks a render pixel that is a luma ridge (`pow(perceived luma of the tone-mapped exposed colour,
-  1/6)` above or below every dissimilar neighbour, similar meaning a ratio below 1.05) with no 2×2 quadrant around
-  it entirely similar; a lock read above 127/255 sets lifetime 1, or 2 on a relock. Locks protect history; this
-  rule withholds nothing.
-- **Raised by.** Thin bright or dark features.
-- **Stays triggered while.** Nothing is rejected.
-- **Source.** AMD `fsr2/lock.h` (`ComputeThinFeatureConfidence`), `fsr2/reproject.h`
-  (`ReprojectHistoryLockStatus`); faithful port (`sp-fidelity`).
-- **Guard.** None.
-- **Status.** Rule.
-
-#### U-34 Luma instability
-
-- **Rule.** Where depth clip, accumulation mask and shading-change difference are all below 0.1 and the sample is
-  not new, FSR2 reads four frames of 8-bit tone-mapped luma; a pixel whose current luma is closer to an older
-  same-sign entry than to the last, with a box luma σ large enough (`pow(saturate(σ / 0.1), 6) > 1/255`), counts as
-  unstable, times `1 − max(mask, r^(1/6))`, and its history is shielded from U-29. Elsewhere it gives no shield.
-- **Raised by.** Oscillating luma.
-- **Stays triggered while.** Nothing is rejected; marked and reactive pixels lose the shield (U-25, U-26).
-- **Source.** AMD `fsr2/accumulate.h` (`ComputeLumaInstabilityFactor`); faithful port (`sp-fidelity`).
-- **Guard.** None.
-- **Status.** Rule.
-
-#### U-35 Input colour bound
-
-- **Rule.** FSR2 divides input colour by `preExposure` (1), multiplies it by the exposure and clamps it to
-  [0, 65504]; nothing is rejected.
-- **Raised by.** Over-range radiance.
-- **Stays triggered while.** Nothing is rejected.
-- **Source.** AMD `fsr2/common.h` (`PrepareRgb`); faithful port (`sp-fidelity`).
-- **Guard.** Every FSR2 scenario's radiance bound.
-- **Status.** Rule.
-
-#### U-36 Inactive AMD paths
-
-- **Rule.** FSR2's internal automatic exposure is computed but not bound, its automatic reactive and T&C generation
-  is off, and its generate-reactive call schedules nothing; none of them rejects history in SGL3D.
-- **Raised by.** Nothing.
-- **Stays triggered while.** Nothing.
-- **Source.** AMD `ffx_fsr2.cpp`; faithful port (`sp-fidelity`, adaptation SDK-P25).
-  Code: `crates/sgl-3d/src/stages/antialiasing/fsr.rs` (`Fsr::new`, `Fsr::dispatch`).
-- **Guard.** None.
-- **Status.** Rule.
-
-#### U-37 Frame-edge corrections
-
-- **Rule.** FSR2's accumulate pass leaves taps outside the render area out of the rectification box's weights and,
-  by clamped loads, out of its bounds, and gives a new sample whose Lanczos weights sum to `FSR2_EPSILON` or less
-  the box centre; at the frame's edges history is clamped as an interior pixel's is.
-- **Raised by.** Pixels at the frame's edges.
-- **Stays triggered while.** Nothing beyond the edges.
-- **Source.** AMD `fsr2/upsample.h` (`ComputeUpsampledColorAndWeight`), modified: `sp-fidelity` adaptations SDK-P35,
-  SDK-P36, SDK-P37, recorded upstream bug fixes.
-- **Guard.** The port's oracle and FSR2's radiance bound in the scenarios.
 - **Status.** Rule.
 
 ### AMD FSR3 rules
@@ -1934,14 +1615,17 @@ displacement is zero; FSR uses it as U-26 and U-45).
 
 #### U-40 Previous depth from current depth: nearer scenery marks a surface disoccluded
 
-- **Rule.** FSR3 reconstructs last frame's depth as U-17 does, from the 3×3-nearest current depth written at
-  `uv + motion`, nearest winning, cleared every dispatch, with motion below `lerp(0.25, 0.75, saturate(depth / 100 m))`
-  4K px taken as 0. Where scenery is nearer than a surface now and was behind that surface on screen a frame ago,
-  U-41 marks the surface disoccluded although it was visible.
-- **Raised by.** As U-17.
-- **Stays triggered while.** As U-17: a followed vehicle's lowest band over a road at speed, and its sides where
-  barriers or traffic pass nearer than it, every frame; it shows as permanent shimmer on a vehicle that looks still.
-  The thresholds assume SGL3D's units are metres.
+- **Rule.** FSR3 reconstructs last frame's depth by writing each render pixel's current 3×3-nearest depth at its
+  previous position (`uv + motion`, motion below `lerp(0.25, 0.75, saturate(depth / 100 m))` 4K px taken as 0),
+  nearest winning, cleared every dispatch. Where scenery is nearer than a surface now and was behind that surface
+  on screen a frame ago, its nearer depth lands on the surface, and U-41 marks the surface disoccluded although it
+  was visible.
+- **Raised by.** Surface depth and motion: anything that overtakes another surface in depth while crossing it on
+  screen.
+- **Stays triggered while.** A followed vehicle moves fast over a road: the road now between the camera and the
+  vehicle was behind the vehicle's lower body a frame ago, so the vehicle's lowest band is disoccluded every frame,
+  and barriers, posts and traffic passing nearer than it do the same at its sides; it shows as permanent shimmer
+  on a vehicle that looks still. The thresholds assume SGL3D's units are metres.
 - **Source.** AMD `fsr3/prepare_inputs.h` (`ReconstructPrevDepth`, `FindDepthExtents`), `fsr3/common.h`
   (`ReconstructedDepthMvPxThreshold`); faithful port (`sp-fidelity`).
 - **Guard.** Case U9, `chase::` (`upscaled_chase`) in `tests/sgl-3d/tests/scenario_fsr_upscaling.rs`, guards the
@@ -2081,7 +1765,7 @@ displacement is zero; FSR uses it as U-26 and U-45).
 
 - **Rule.** SGL3D never calls `ffxFsr3UpscalerSetConstant`, so FSR3 runs with `VelocityFactor` 1 (U-47),
   `ReactivenessScale` 1 (U-43), `ShadingChangeScale` 1 (U-44), `AccumulationAddedPerFrame` 1/3 and
-  `MinDisocclusionAccumulation` −1/3 (U-46). Neither version sets automatic exposure (SGL3D supplies the tone map's,
+  `MinDisocclusionAccumulation` −1/3 (U-46). FSR3 does not set automatic exposure (SGL3D supplies the tone map's,
   U-16), motion-vector jitter cancellation (its motion is unjittered), display-resolution motion vectors, dynamic
   resolution (a constant SDK 1.1.4 does not read; SGL3D resets instead, U-4) or debug checking, and FSR3's
   `DRAW_DEBUG_VIEW` dispatch flag is never set, so AMD's view of motion, locks, depth, disocclusion, shading change
@@ -2514,21 +2198,26 @@ rejection repeats (R-16, R-29).
 
 - **Rule.** History is kept when exp(−|lin(history) − previous_depth| / previous_depth) > 0.9,
   a relative difference under 10.54 % of the receiver's previous view depth (its depth now plus
-  its depth motion), against the stage's own depth history at its traced size, point-loaded and
-  linearised with the near plane it was written under. Below that the pass searches the 3×3
+  its depth motion), against the stage's own depth history at its traced size sampled at
+  `uv + jitter_delta` (exact nearest-tap when `jitter_delta == 0`, or the better of nearest-tap
+  and plane-exact bilinear reversed-Z depth over continuous receiver taps when `jitter_delta != 0`,
+  D-152, #1024), linearised with the near plane it was written under, while radiance candidates
+  stay on the unjittered grid (D-115). Below that the pass searches the 3×3
   texels for a strictly better weight from the centre, then a four-tap bilinear fallback with
   averaged depth; still below 0.9, no history. Per pixel, one frame.
-- **Raised by.** Real disocclusion and silhouettes. Static surfaces the camera approaches and
-  surfaces the camera follows both pass.
+- **Raised by.** Real disocclusion and silhouettes. Static surfaces the camera approaches,
+  sloped glossy receivers under raster jitter, and surfaces the camera follows all pass.
 - **Stays triggered while.** Nothing.
 - **Source.** Wicked `GetDisocclusion` and `SamplePreviousColor`, faithful constants and search;
-  modified to compare depth motion and to clamp edge reads. The fallback keeps Wicked's
+  modified to compare depth motion, align depth lookups by `jitter_delta` (#1024), and clamp
+  edge reads. The fallback keeps Wicked's
   averaged depth: the per-tap occlusion weights of AMD's `FFX_DNSR_Reflections_PickReprojection`
   were modelled and declined ([D-115](decisions.md)). Code: `temporal_reprojection.wgsl`
-  (`temporal_disocclusion`, `temporal_previous_color`).
+  (`temporal_disocclusion`, `temporal_history_disocclusion`, `temporal_previous_color`).
 - **Guard.** `a_camera_dolly_keeps_a_stationary_planes_history`,
   `a_receiver_the_camera_follows_keeps_its_history`, `the_left_edge_fallback_reads_the_edge_texel`,
-  `a_changed_near_plane_keeps_history` (`velvet/temporal_tests.rs`).
+  `a_changed_near_plane_keeps_history`, `a_sloped_glossy_receiver_keeps_its_history_under_raster_jitter`
+  (`velvet/temporal_tests.rs`).
 - **Status.** Rule.
 
 #### R-22 Shared box clamp and fixed response
@@ -2933,8 +2622,11 @@ discard nothing a returning light could use, and the uniform-tile resets of movi
 
 #### S-18 The denoiser's expected-depth test
 
-- **Rule.** The tile classification compares the stage's stored last-frame linear depth at the
-  reprojected pixel with the depth the pixel's surface is expected to have had from the last
+- **Rule.** The tile classification compares the stage's stored last-frame linear depth at
+  `previous_uv + jitter_delta` (taking the smaller discrepancy between the nearest texel and,
+  over four continuous receiver taps, the plane-exact bilinear depth — harmonic under
+  perspective, linear under orthographic — while keeping `history_uv = uv - velocity` on the
+  stable unjittered grid, D-152, #1024) with the depth the pixel's surface is expected to have had from the last
   frame's camera (its linear depth plus the G-buffer's depth motion, M-2; the camera's
   reprojection of its point under an orthographic projection; none where the depth motion is
   invalid, which the stage says beside the depth). Where it has none, or `|stored − expected|`
@@ -3114,13 +2806,16 @@ discard nothing a returning light could use, and the uniform-tile resets of movi
 
 #### S-26 Per-frame ray draw
 
-- **Rule.** The trace draws a new point on each light every frame from a hash of the pixel and the
-  stage's own seed, which advances every frame the stage runs. It drops no history; it is the noise
-  every rule above must absorb, shown raw wherever S-18 rejects.
+- **Rule.** The trace draws a new point on each light every frame from a 64×64 Hilbert-curve
+  spatial R2 Cranley-Patterson shift combined with a permuted 2D Sobol `(0, 2)` sequence in
+  the stage's own seed, which advances every frame the stage runs (D-152, #1024). It drops no
+  history; it is the noise every rule above must absorb, shown raw wherever S-18 rejects.
 - **Raised by.** Every frame.
 - **Stays triggered while.** Always.
-- **Source.** Modified: Wicked Engine reads blue noise. Code: `src/stages/shadows/traced/traced_trace.wgsl` (`traced_cast`).
-- **Guard.** None.
+- **Source.** Low-discrepancy Hilbert-R2 + permuted Sobol2 replacing `hash33_unit` (#1024).
+  Code: `src/stages/shadows/traced/traced_trace.wgsl` (`traced_cast`, `traced_random`).
+- **Guard.** `soft_shadow_sampling_is_unbiased_and_low_variance`
+  (`src/stages/shadows/traced/tests/edges.rs`).
 - **Status.** Rule.
 
 #### S-37 A texel's rays turn over its block's pixels
@@ -3333,24 +3028,18 @@ These rules redraw a cached face exactly; they cost time, not history.
 
 ### Shadow-map sampling
 
-#### S-35 Temporal shadow filter
+#### S-35 Temporal shadow filter (removed, #1021, D-149)
 
-- **Rule.** At High shadow quality with TAA or FSR in effect, the camera's surfaces filter shadow
-  maps with Jimenez '14's eight-tap spiral, rotated by interleaved-gradient noise of the pixel and the
-  frames since history restarted. It drops no history; it relies on the antialiasing to resolve the
-  rotation.
-- **Raised by.** Every frame at that quality.
-- **Stays triggered while.** Always; wherever TAA or FSR reject history, shadow edges show the
-  per-frame rotation as shimmer.
-- **Source.** Bevy `shadow_sampling.wesl`, faithful. Code: `src/shading/shadow_sampling.wgsl`
-  (`sample_shadow_map_jimenez_fourteen`), `src/renderer/effective.rs`.
-- **Guard.** None for the rotation.
-- **Status.** Rule.
+- **Status.** Removed. `ShadowQuality::High` without `SoftShadows` always uses static
+  Castaño '13 9-tap Gaussian PCF, `ShadowFilter::Soft` (PCSS) uses a frame-independent 16-tap
+  Vogel disc rotated by static spatial IGN, and contact shadows run undithered with
+  deterministic converging-wave deduplication. Shadow maps and contact shadows no longer
+  inject per-frame noise into TAA or FSR3.
 
 ## Ambient occlusion
 
 Ambient occlusion keeps a temporal history at the render size: accumulated visibility, a sample
-count of at most 16, the receiver's linear depth and three statistics of the pixels about it
+count of at most 32, the receiver's linear depth and three statistics of the pixels about it
 (AO-11), after DiligentFX's SSAO temporal accumulation over XeGTAO's spatially denoised result.
 It reprojects with the G-buffer's motion and tests depth with the receiver's depth motion, so a
 surface the camera follows keeps its history. In a continuously running game the motion-scaled
@@ -3436,13 +3125,13 @@ goes beside it (AO-11).
 - **Guard.** `temporal_visibility_accumulates_and_rejects_invalid_history` (`src/stages/opaque/ambient_occlusion/tests.rs`).
 - **Status.** Rule.
 
-#### AO-7 Count capped at 16
+#### AO-7 Count capped at 32
 
-- **Rule.** The sample count is capped at 16, so at least 1/16 of the current visibility enters every frame.
+- **Rule.** The sample count is capped at 32, so at least 1/32 of the current visibility enters every frame (D-152, #1024).
 - **Raised by.** Long accumulation.
 - **Stays triggered while.** Always once converged.
-- **Source.** DiligentFX (`SSAO_MAX_HISTORY_LENGTH` 16), faithful. Code: `src/stages/opaque/ambient_occlusion/temporal.wgsl` (`resolve`).
-- **Guard.** None.
+- **Source.** DiligentFX (`SSAO_MAX_HISTORY_LENGTH`, raised from 16 to 32 alongside AO-11 departure detection). Code: `src/stages/opaque/ambient_occlusion/temporal.wgsl` (`resolve`).
+- **Guard.** `stationary_ao_has_low_temporal_variance_and_fast_departure`, `a_still_receiver_follows_one_step_of_visibility_at_the_accumulations_rate` (`src/stages/opaque/ambient_occlusion/tests.rs`).
 - **Status.** Rule.
 
 #### AO-8 Motion-scaled variance gate
@@ -3596,21 +3285,21 @@ behind restarts (SI-7), and the filter's output is never accumulated (SI-8).
 - **Guard.** As SI-3, for a fragment's read; none guards the pass's own off-screen test.
 - **Status.** Rule.
 
-#### SI-5 Count capped at 16
+#### SI-5 Count capped at 32
 
-- **Rule.** The count is capped at 16, so at least 1/16 of the current gather enters every frame.
-  That is the slowest a change is followed: one too small for the chart to read (SI-7) leaves 2%
-  of itself after 64 frames. A texel's count is the frames its history counts for after the
-  chart, and the kept result carries it.
+- **Rule.** The count is capped at 32, so at least 1/32 of the current gather enters every frame
+  (D-152, #1024). That is the slowest a change is followed; real occluder or emitter changes
+  are cleared in a few frames by the chart (SI-7). A texel's count is the frames its history
+  counts for after the chart, and the kept result carries it.
 - **Raised by.** Lighting changes, moving emitters.
 - **Stays triggered while.** Always once converged.
-- **Source.** SVGF's accumulation (Schied et al. 2017, section 4.1) at DiligentFX's cap
-  (`SSAO_MAX_HISTORY_LENGTH` 16), as AO-7. Code: `src/stages/opaque/screen_indirect.wgsl`
+- **Source.** SVGF's accumulation (Schied et al. 2017, section 4.1) raised from 16 to 32
+  alongside SI-7 departure detection, as AO-7. Code: `src/stages/opaque/screen_indirect.wgsl`
   (`temporal`).
-- **Guard.** `a_small_emitter_keeps_its_light_at_the_least_radius` and
+- **Guard.** `stationary_ssil_has_low_variance_and_fast_post_removal_convergence`,
+  `a_small_emitter_keeps_its_light_at_the_least_radius`, and
   `a_small_emitter_keeps_its_light_at_the_default_radius`
-  (`src/stages/opaque/screen_indirect/tests.rs`): a still emitter one frame in many finds flickers
-  past their budget without the accumulation.
+  (`src/stages/opaque/screen_indirect/tests.rs`).
 - **Status.** Rule.
 
 #### SI-6 A frame not finished leaves the kept result as its last finished frame left it
@@ -4082,7 +3771,7 @@ moves the metered frame, below one output code (E-3).
   stripes' range to 0.0019 stops and left the turned stripes' at 0.0003 to 0.0006. Code:
   `src/stages/exposure.wgsl`
   (`compute_histogram`, `compute_average`).
-- **Guard.** `still_exposure::taa`, `still_exposure::fsr2`, `still_exposure::fsr3`
+- **Guard.** `still_exposure::taa`, `still_exposure::fsr3`
   (`tests/sgl-3d/tests/history_misc.rs`: frame step and range under one output code on the turned
   stripes; with the exponential approach removed they step 0.021 to 0.025 stops and fail);
   `correction_adapts_at_the_authored_speeds_within_its_limits`, `a_long_frame_lands_on_the_target`

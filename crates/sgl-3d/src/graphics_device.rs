@@ -42,8 +42,8 @@ pub fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
 /// adapters), the SDK's formats (`TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`
 /// and `FLOAT32_FILTERABLE`, which a browser with `texture-formats-tier2`
 /// grants through `sgl-webgpu`), or the core set (`FLOAT32_FILTERABLE`); none
-/// where the adapter lacks those too, and TAA replaces FSR. FSR also binds
-/// six storage textures a shader stage (FSR2 five), which `limits` requests.
+/// where the adapter lacks those too, and TAA replaces FSR. FSR3 also binds
+/// six storage textures a shader stage, which `limits` requests.
 /// AMD recommends the FP16 permutations wherever they are supported (docs
 /// 484–499).
 pub fn fsr_features(adapter: &wgpu::Adapter) -> wgpu::Features {

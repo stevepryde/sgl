@@ -875,14 +875,14 @@ fn a_preset_changed_between_compiles_is_compiled_again() {
 fn compiling_leaves_an_fsr_views_accumulation_and_jitter_alone() {
     let level = || {
         let mut level = Level::on(Gpu::Fsr, test_support::cube())?;
-        level.settings.antialiasing = crate::settings::Antialiasing::Fsr2;
+        level.settings.antialiasing = crate::settings::Antialiasing::Fsr3;
         level.view.resize(&level.device, SIZE, 1., &level.settings);
         Some(level)
     };
     let (Some(mut compiled), Some(mut ordinary)) = (level(), level()) else {
         return;
     };
-    assert!(compiled.view.antialiasing.fsr_running().is_some());
+    assert!(compiled.view.antialiasing.fsr_running());
     let inputs = [0., 0.25, 0.5].map(Level::input);
     compiled.compile_all(&inputs[0]);
     for (frame, input) in inputs.iter().enumerate() {
@@ -1575,11 +1575,6 @@ fn every_stage_compiles_in_jobs_at_the_low_preset_with_two_views() {
 }
 
 #[test]
-fn every_stage_compiles_in_jobs_with_fsr2() {
-    compiles_in_jobs(&fsr(crate::settings::Antialiasing::Fsr2));
-}
-
-#[test]
 fn every_stage_compiles_in_jobs_with_fsr3() {
     compiles_in_jobs(&fsr(crate::settings::Antialiasing::Fsr3));
 }
@@ -1649,7 +1644,7 @@ fn only_an_fsr_views_upscaler_creates_programs_before_a_frame() {
     // Held, so that nothing they created is freed before it is counted.
     let (mut other, _low) = (view(&smaa().settings), view(&low().settings));
     assert_eq!(level.programs(), (0, 0));
-    let fsr = fsr(crate::settings::Antialiasing::Fsr2).settings;
+    let fsr = fsr(crate::settings::Antialiasing::Fsr3).settings;
     other.resize(&level.device, SIZE, 1., &fsr);
     let resized = level.programs();
     assert!(
@@ -1719,8 +1714,8 @@ fn long_a_compiled_level_draws_what_an_ordinary_one_does_with_smaa() {
 
 #[test]
 #[ignore = "an ordinary level compiles every stage's programs one after another: 15 s"]
-fn long_a_compiled_level_draws_what_an_ordinary_one_does_with_fsr2() {
-    draws_what_an_ordinary_level_does(fsr(crate::settings::Antialiasing::Fsr2));
+fn long_a_compiled_level_draws_what_an_ordinary_one_does_with_fsr3() {
+    draws_what_an_ordinary_level_does(fsr(crate::settings::Antialiasing::Fsr3));
 }
 
 #[test]

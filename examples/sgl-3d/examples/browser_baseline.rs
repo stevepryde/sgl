@@ -243,9 +243,8 @@ pub async fn measure(
     console_error_panic_hook::set_once();
     let antialiasing = match antialiasing.as_str() {
         "" | "taa" => Antialiasing::Taa,
-        "fsr2" => Antialiasing::Fsr2,
         "fsr3" => Antialiasing::Fsr3,
-        other => return json!({"error": format!("aa={other}: taa, fsr2 or fsr3")}).to_string(),
+        other => return json!({"error": format!("aa={other}: taa or fsr3")}).to_string(),
     };
     let fsr_quality = match fsr_quality.as_str() {
         "" | "native" => FsrQuality::NativeAa,

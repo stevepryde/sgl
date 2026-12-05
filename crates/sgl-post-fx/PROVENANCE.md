@@ -564,3 +564,38 @@ stores 8/13, which the next frame keeps, where before it stored and kept
 measures: strips and outlines at rest 6.8434 and 4.7175 times below a single
 sample's RMSE, panning at 0.37 px a frame 0.43982 of it, and every vacated
 pixel within its stores.
+
+### Jitter-aware reconstruction, YCoCg clipping and `neighborhood_motion` removal (#1023, D-151)
+
+The resolve previously blended raw point-sampled `PixelStat.Center` without
+using `g_CurrCamera.f2Jitter` for current-frame reconstruction, ran in RGB
+without Gaussian weighting, shrank `ComputeVarianceGamma` to `0.75σ` at high
+resolutions (`1188 / height`), and relied on `TAA_ADAPTIVE_BOX_STRENGTH = 0.1`
+plus a coarse 32-pixel tile `neighborhood_motion` pass to clear vacated pixels.
+
+`TAA_ComputeTemporalAccumulation.wgsl` now:
+- Reconstructs the unjittered current sample from the 3×3 neighbourhood using
+  an exact 4-term Blackman-Harris window (`r = 1.0`) evaluated at `d = offset -
+  J_px` in tone-mapped `HDRToSDR` RGB space (equivalent to Karis `1 / (1 + c)`
+  inverse-luminance weighting without double-tonemapping), deringed to the 3×3
+  RGB min/max range.
+- Centers `TAA_OPTION_GAUSSIAN_WEIGHTING` at the same unjittered `d = offset -
+  J_px`, replaces Godot's height-shrinking `ComputeVarianceGamma` with
+  resolution-independent `mix(1.25, 0.75, smoothstep(0, 0.02, speed))`, adds
+  Filament's `TAA_MIN_CHROMA_BOX_HALF_WIDTH = 0.002` on YCoCg `(Co, Cg)` axes
+  with a post-YCoCg RGB neighbourhood clamp, and guards `SDRToHDR` against its
+  `1.0` pole.
+- Keeps Filament's `TAA_ADAPTIVE_BOX_STRENGTH = 0.10` on the inner variance
+  box and adds a contrast-gated outer 3×3 RGB hull clamp
+  (`TAA_ADAPTIVE_HULL_STRENGTH = 0.50` when history exceeds `1.25×` the local
+  RGB span outside `[RGBMin, RGBMax]`), removing
+  `RenderAttributes::neighborhood_motion` / `NeighborhoodMotion` /
+  `TAA_OPTION_NEIGHBORHOOD_MOTION_TILE`, allowing SGL3D to delete its 3-pass
+  `TAA motion reach` stage while every fast-departure scenario clears to the
+  binary16 floor (`<= 0.0000122` sky / `<= 0.0000855` wall) and stationary
+  silhouettes (`std_dev 0.00628`) and speculars (`0.27%` rel std) stay rock
+  solid. Verified by
+  `taa_jitter_reconstruction_recovers_signed_linear_ramp_both_axes`,
+  `taa_subpixel_edge_nyquist_suppression_and_coverage_convergence` (71× Nyquist
+  suppression, 6.86× analytic coverage improvement), and
+  `taa_ycocg_hdr_impulse_energy_and_flat_chroma_stability`.

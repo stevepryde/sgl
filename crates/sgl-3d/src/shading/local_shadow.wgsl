@@ -187,7 +187,7 @@ fn local_shadow_cube_soft(shadow:LocalShadow,range:f32,frag_ls:vec3<f32>,normal:
  let v0=select(vec3(0.,1.,0.),vec3(0.,0.,1.),abs(direction.z)<.999);
  let tangent=normalize(cross(v0,direction));
  let bitangent=cross(tangent,direction);
- let rotation=random_rotation_matrix(pixel,true);
+ let rotation=random_rotation_matrix(pixel);
  // The share of the receiver's distance by which its plane nears the light
  // per metre across the direction to it (receiver_plane_depth_slope, in
  // the taps' frame: the two directions across, then toward the light).
@@ -196,7 +196,7 @@ fn local_shadow_cube_soft(shadow:LocalShadow,range:f32,frag_ls:vec3<f32>,normal:
  // face's axis, and how many; a tap in a face not drawn finds none.
  var fraction=vec2(0.);
  for(var tap=0u;tap<SOFT_SHADOW_TAPS;tap++) {
-  let disc=(rotation*spiral_offset(tap))*light_radius;
+  let disc=(rotation*vogel_offset(tap))*light_radius;
   let tap_ls=frag_ls+tangent*disc.x+bitangent*disc.y;
   let tap_lookup=local_shadow_cube_lookup(shadow,range,tap_ls);
   if !tap_lookup.drawn {
@@ -222,12 +222,12 @@ fn local_shadow_cube_soft(shadow:LocalShadow,range:f32,frag_ls:vec3<f32>,normal:
  }
  let radius=soft_shadow_radius(vec2(fixed),vec2(penumbra)).x;
  if radius<=fixed {
-  return sample_shadow_map(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,0,lookup.bounds,pixel,SPOT_SHADOW_TEXEL_SIZE,SHADOW_FILTER_SOFT);
+  return sample_shadow_map(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,0,lookup.bounds,SHADOW_FILTER_SOFT);
  }
  // A tap in a face not drawn is lit.
  var sum=0.;
  for(var tap=0u;tap<SOFT_SHADOW_TAPS;tap++) {
-  let disc=(rotation*spiral_offset(tap))*radius;
+  let disc=(rotation*vogel_offset(tap))*radius;
   let tap_lookup=local_shadow_cube_lookup(shadow,range,frag_ls+tangent*disc.x+bitangent*disc.y);
   if !tap_lookup.drawn {
    sum+=1.;
@@ -293,5 +293,5 @@ fn local_shadow_visibility(index:u32,light_position:vec3<f32>,light_radius:f32,r
    return local_shadow_spot_soft(shadow,range,lookup,local_shadow_spot_plane_slope(shadow,clip,receiver_plane_normal(normal,toward_light)),pixel,soft_radius);
   }
  }
- return sample_shadow_map(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,0,lookup.bounds,pixel,SPOT_SHADOW_TEXEL_SIZE,shadow_filtering);
+ return sample_shadow_map(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,0,lookup.bounds,shadow_filtering);
 }

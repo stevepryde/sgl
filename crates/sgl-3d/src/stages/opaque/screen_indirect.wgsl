@@ -76,7 +76,7 @@ const SCREEN_INDIRECT_SAMPLE_DISTRIBUTION_POWER: f32 = 2.0;
 // and gives emitters of one power and different sizes different light.
 const SCREEN_INDIRECT_LEVEL_OFFSET: f32 = 3.3;
 // The frames accumulated at most.
-const SCREEN_INDIRECT_MOST_HISTORY: f32 = 16.0;
+const SCREEN_INDIRECT_MOST_HISTORY: f32 = 32.0;
 // The view depth ambient occlusion's pyramid gives the sky (view_depth's
 // clamp, the largest half float).
 const SCREEN_INDIRECT_SKY_DEPTH: f32 = 65504.0;
@@ -627,7 +627,7 @@ struct Guide {
 }
 // The frames a count's 8 bits hold a step of: SCREEN_INDIRECT_MOST_HISTORY
 // times it fits them.
-const SCREEN_INDIRECT_COUNT_STEPS: f32 = 15.0;
+const SCREEN_INDIRECT_COUNT_STEPS: f32 = 255.0 / SCREEN_INDIRECT_MOST_HISTORY;
 fn pack_guide(g: Guide) -> vec4<u32> {
     let normal = vec2<u32>(clamp(gbuffer_octahedral_encode(g.receiver.xyz) * 0.5 + 0.5, vec2(0.0), vec2(1.0)) * 4095.0 + 0.5);
     let count = u32(clamp(g.count, 0.0, SCREEN_INDIRECT_MOST_HISTORY) * SCREEN_INDIRECT_COUNT_STEPS + 0.5);

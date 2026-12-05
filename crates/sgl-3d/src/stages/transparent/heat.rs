@@ -417,7 +417,7 @@ mod tests {
             &device,
             &queue,
             render.map(|x| x * 2),
-            Antialiasing::Fsr2,
+            Antialiasing::Fsr3,
             1,
         );
     }

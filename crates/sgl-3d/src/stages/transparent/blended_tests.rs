@@ -146,14 +146,14 @@ fn blended_surfaces_write_fsrs_masks() {
         return;
     };
     let settings = Settings {
-        antialiasing: settings::Antialiasing::Fsr2,
+        antialiasing: settings::Antialiasing::Fsr3,
         fsr_quality: settings::FsrQuality::NativeAa,
         bloom: settings::Bloom::Off,
         atmosphere: false,
         ..Settings::default()
     };
     let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
-    if renderer.view.antialiasing_in_effect(&settings) != settings::Antialiasing::Fsr2 {
+    if renderer.view.antialiasing_in_effect(&settings) != settings::Antialiasing::Fsr3 {
         eprintln!(
             "skipping: FSR does not run here: {:?}",
             renderer.view.fsr_error()

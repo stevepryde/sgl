@@ -226,7 +226,7 @@ compatibility shims solely to avoid updating consumers.
   conformance obligation. Preserve source attribution, licences and useful
   algorithm notes in `PROVENANCE.md`. It knows nothing of SGL3D; scene and
   frame integration stays in SGL3D.
-- FSR2 and FSR3 upscaling come from `sp-fidelity`, a Rust/WGSL port of AMD's
+- FSR3 upscaling comes from `sp-fidelity`, a Rust/WGSL port of AMD's
   SDK kept in its own repository (github.com/stevepryde/sp-fidelity).
   Use the published crates.io dependencies in the workspace manifest.
   Integration problems are fixed in SGL3D, in the stage that uses the port.

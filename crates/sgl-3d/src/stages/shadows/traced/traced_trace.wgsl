@@ -378,6 +378,59 @@ fn traced_pixel(q:vec2<u32>)->vec4<u32> {
  textureStore(traced_half_normal,q,vec4(gbuffer_base_normal(textureLoad(traced_normal,pixel,0)),f32(index)));
  return traced_cast(q,traced_block_pixel(q,traced_block_turn(q,index,depth)));
 }
+// Low-discrepancy spatio-temporal sampler for soft-shadow light-disc draws:
+// a 64x64 Hilbert-curve spatial R2 shift (Roberts 2018 plastic constant in
+// 32-bit fixed point) combined modulo 2^32 with a 2D Sobol (0, 2)-sequence
+// in time whose low two bits rotate every four frames so both stride-1
+// frames and each subpixel of `traced_block_turn` (period 4) stratify the
+// unit square without locking to one quadrant. Zero textures, zero bindings.
+const TRACED_HILBERT_BITS:u32=6u;
+const TRACED_SOBOL_BITS:u32=32u;
+const TRACED_R2_STEP:vec2<u32>=vec2(0xC13FA9A9u,0x91E10DA6u);
+fn traced_hilbert_index(p:vec2<u32>)->u32 {
+ var x=p.x&63u;
+ var y=p.y&63u;
+ var d=0u;
+ for (var i=0u;i<TRACED_HILBERT_BITS;i++) {
+  let s=32u>>i;
+  let rx=u32((x&s)!=0u);
+  let ry=u32((y&s)!=0u);
+  d+=s*s*((3u*rx)^ry);
+  if ry==0u {
+   if rx==1u {
+    x=63u-x;
+    y=63u-y;
+   }
+   let tmp=x;
+   x=y;
+   y=tmp;
+  }
+ }
+ return d;
+}
+fn traced_sobol2(seed:u32)->vec2<u32> {
+ let pt=(seed&~3u)|((seed+(seed>>2u))&3u);
+ let x=reverseBits(pt);
+ var y=0u;
+ var v=0x80000000u;
+ var m=pt;
+ for (var bit=0u;bit<TRACED_SOBOL_BITS;bit++) {
+  if m==0u {
+   break;
+  }
+  if (m&1u)!=0u {
+   y^=v;
+  }
+  m>>=1u;
+  v^=(v>>1u);
+ }
+ return vec2(x,y);
+}
+fn traced_low_discrepancy(q:vec2<u32>,seed:u32)->vec2<f32> {
+ let spatial=traced_hilbert_index(q)*TRACED_R2_STEP;
+ let bits=spatial+traced_sobol2(seed);
+ return vec2<f32>(bits>>vec2(8u))*(1./16777216.);
+}
 // The visibility words of tracing pixel `q`, its rays leaving
 // full-resolution `pixel`, a receiver, from its own depth and normals.
 fn traced_cast(q:vec2<u32>,pixel:vec2<u32>)->vec4<u32> {
@@ -387,9 +440,8 @@ fn traced_cast(q:vec2<u32>,pixel:vec2<u32>)->vec4<u32> {
  let normals=textureLoad(traced_normal,pixel,0);
  let normal=gbuffer_base_normal(normals);
  let coat_normal=gbuffer_coat_normal(normals);
- // One draw on every light a pixel and frame, where Wicked reads its blue
- // noise.
- let random=hash33_unit(vec3(q,traced.seed)).xy;
+ // Low-discrepancy spatio-temporal draw on every light a pixel and frame.
+ let random=traced_low_discrepancy(q,traced.seed);
  // The slots whose baked light the receiver never takes, as the lighting
  // pass decides it (gbuffer_takes_baked_lights): no ray for them.
  let untraced=select(shadow_mask_slots.baked,0u,gbuffer_takes_baked_lights(f0));

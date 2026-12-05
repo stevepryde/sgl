@@ -249,10 +249,17 @@ fn material_surface_f0(m:Material,color:vec4<f32>,ior:f32,specular:f32)->vec3<f3
  let tint=select(vec3(1.),m.specular_f0/max(recorded,1e-6),recorded>0.);
  return min(tint*color.rgb*material_ior_f0(ior),vec3(1.))*specular;
 }
+// The unscaled, unnormalised signed tangent-space normal decoded from a
+// normal map's `texel` ([0, 1] -> [-1, 1]). Kept unnormalised so Toksvig
+// variance (pbr_toksvig_variance) can measure mipmap length shortening
+// before normal_scale is applied.
+fn material_raw_normal(texel:vec4<f32>)->vec3<f32> {
+ return texel.xyz*2.-vec3(1.);
+}
 // The tangent-space normal of material `m`'s normal map texel `texel`: its X
 // and Y scaled by normal_scale, as glTF's normalTexture.scale scales them.
 fn material_mapped_normal(m:Material,texel:vec4<f32>)->vec3<f32> {
- let mapped=texel.xyz*2.-vec3(1.);
+ let mapped=material_raw_normal(texel);
  return vec3(mapped.xy*m.normal_scale,mapped.z);
 }
 // Material `m`'s clearcoat at a texel whose clearcoat map reads `texel`
@@ -275,7 +282,7 @@ fn material_coat_roughness(m:Material,texel:vec4<f32>)->f32 {
 // Khronos sample renderer builds it (material_info.glsl 200–202) before its
 // TBN, the base normal map's tangent frame about the geometry normal.
 fn material_coat_normal(m:Material,texel:vec4<f32>)->vec3<f32> {
- let mapped=texel.xyz*2.-vec3(1.);
+ let mapped=material_raw_normal(texel);
  return normalize(vec3(mapped.xy*m.coat_normal_scale,mapped.z));
 }
 // Material `m`'s film strength at a texel whose iridescence map reads
@@ -336,8 +343,8 @@ fn material_normal_layer_uv(layer:NormalLayer,uv:vec2<f32>,phase:f32)->vec2<f32>
 // 2012), unnormalised: Wicked Engine's water adds its two samples' X and Y
 // over a unit Z, which agrees for shallow slopes.
 fn material_layered_normal(m:Material,first:vec4<f32>,second:vec4<f32>)->vec3<f32> {
- let a=first.xyz*2.-vec3(1.);
- let b=second.xyz*2.-vec3(1.);
+ let a=material_raw_normal(first);
+ let b=material_raw_normal(second);
  let a_slope=a.xy*m.normal_scale*m.normal_layers[0].strength;
  let b_slope=b.xy*m.normal_scale*m.normal_layers[1].strength;
  return vec3(a_slope*b.z+b_slope*a.z,a.z*b.z);

@@ -159,8 +159,7 @@ fn sample_directional_cascade(light_id:u32,cascade_index:u32,frag_position:vec3<
   let toward_light=normalize(frame.directional_lights[light_id].direction_to_light);
   return sample_directional_soft(cascade_index,light_local.xyz,receiver_plane_normal(surface_normal,toward_light),frag_coord_xy,disc_radius);
  }
- let texel_size=frame.shadow_cascades[cascade_index].texel_size;
- return sample_shadow_map(directional_shadow_map,shadow_sampler,light_local.xy,light_local.z,i32(cascade_index),DIRECTIONAL_SHADOW_BOUNDS,frag_coord_xy,texel_size,shadow_filtering);
+ return sample_shadow_map(directional_shadow_map,shadow_sampler,light_local.xy,light_local.z,i32(cascade_index),DIRECTIONAL_SHADOW_BOUNDS,shadow_filtering);
 }
 
 // The camera's receivers: the cascade at the receiver's view depth, blended
@@ -198,8 +197,7 @@ fn directional_shadow_at(light_id:u32,frag_position:vec3<f32>,surface_normal:vec
  for(var cascade_index:u32=0u;cascade_index<directional_shadow_cascades();cascade_index=cascade_index+1u) {
   let light_local=directional_cascade_local(light_id,cascade_index,frag_position,surface_normal);
   if light_local.w!=0.0 {
-   let texel_size=frame.shadow_cascades[cascade_index].texel_size;
-   return sample_shadow_map(directional_shadow_map,shadow_sampler,light_local.xy,light_local.z,i32(cascade_index),DIRECTIONAL_SHADOW_BOUNDS,vec2(0.),texel_size,SHADOW_FILTER_GAUSSIAN);
+   return sample_shadow_map(directional_shadow_map,shadow_sampler,light_local.xy,light_local.z,i32(cascade_index),DIRECTIONAL_SHADOW_BOUNDS,SHADOW_FILTER_GAUSSIAN);
   }
  }
  return 1.0;

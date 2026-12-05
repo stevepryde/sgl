@@ -1,41 +1,38 @@
 // Shadow-map filters every 2D shadow kind shares: a depth array, a
 // comparison sampler, a shadow-map position, its reversed-Z depth, its layer
 // and the map's rectangle in it, and the filter each receiver takes. Reads
-// `frame` for the temporal filter's switch and frame count.
+// `frame` for the shadow filter flags and shadow softness (never
+// `frame.frame_count`: every filter is frame-independent).
 //
 // Ports Bevy 9d12036 crates/bevy_pbr/src/render/shadow_sampling.wesl
 // (sample_shadow_map_hardware, sample_shadow_map_castano_thirteen, map,
 // random_rotation_matrix, calculate_uv_offset_scale_jimenez_fourteen,
-// sample_shadow_map_jimenez_fourteen, sample_shadow_map) and from
-// crates/bevy_pbr/src/render/utils.wesl the SPIRAL_OFFSET constants, MIT OR
-// Apache-2.0 (src/LICENSE-bevy.txt).
+// sample_shadow_map), MIT OR Apache-2.0 (src/LICENSE-bevy.txt).
 // Changes: the map and sampler are parameters, so another shadow kind's map
 // can share the filters; the filter is chosen by a parameter, from what
 // receives the shadow, instead of a shader definition; no WebGL 2 or
-// array-less paths; and every tap is
-// clamped to `bounds`, the map's rectangle in its texture (a light's faces in
-// the local-light atlas), as Wicked Engine 4323a33's
+// array-less paths; no per-frame temporal filter or `frame.frame_count`
+// rotation (High without soft shadows always takes Castano '13 Gaussian);
+// and every tap is clamped to `bounds`, the map's rectangle in its texture
+// (a light's faces in the local-light atlas), as Wicked Engine 4323a33's
 // WickedEngine/shaders/shadowHF.hlsli sample_shadow clamps each sample to
 // shadow_border_clamp's rectangle, MIT (src/LICENSE-wicked.txt).
 //
 // The soft filter (SHADOW_FILTER_SOFT, contact-hardening) follows Bevy's
 // PCSS (shadow_sampling.wesl sample_shadow_map_pcss and
-// search_for_blockers_in_shadow_map): a blocker search, then the Jimenez
-// spiral at the penumbra's size, never below the fixed filter's and with no
-// early return; and Godot b130438's soft shadows
+// search_for_blockers_in_shadow_map) and Godot b130438's soft shadows
 // (servers/rendering/renderer_rd/shaders/scene_forward_lights_inc.glsl,
 // sample_directional_soft_shadow and the omni and spot soft shadows, MIT,
-// src/LICENSE-godot.txt): one turned kernel for the search and the filter,
-// of eight taps, Godot's `Soft Low` penumbra_shadow_samples
-// (renderer_scene_render_rd.cpp). Each shadow kind estimates its own
-// penumbra (directional_shadow.wgsl, local_shadow.wgsl). Changes: the
-// kernel is this file's spiral and interleaved-gradient rotation, not
-// Godot's Vogel disc and hash, so the file keeps one temporal kernel; the
-// search loads the nearest texels, as WebGPU filters a depth texture only by
-// comparison, where Godot samples linearly; and a search that finds no
-// blocker takes the fixed filter, as Bevy's does, not Godot's lit result:
-// eight sparse taps over a search region wider than a thin caster would
-// miss that caster and drop its contact shadow.
+// src/LICENSE-godot.txt): a 16-tap Vogel-disc blocker search and 16-tap
+// Vogel-disc PCF filter turned per pixel by static spatial interleaved
+// gradient noise (`interleaved_gradient_noise(pixel, 1u)`), completely
+// independent of `frame.frame_count` so stationary shadows never boil under
+// TAA, FSR, SMAA or Off. Each shadow kind estimates its own penumbra
+// (directional_shadow.wgsl, local_shadow.wgsl). Changes: the search loads
+// the nearest texels, as WebGPU filters a depth texture only by comparison,
+// where Godot samples linearly; and a search that finds no blocker (or a
+// penumbra within the fixed filter's radius) takes Castano '13 Gaussian,
+// matching the fixed filter cleanly without dropping thin casters at contact.
 //
 // The soft filter follows the receiver's plane (#841): each tap of its
 // search and of its filter is compared at the depth the plane has where
@@ -86,43 +83,50 @@
 // comparison, so the tap loads the four texels Godot's linear sampler
 // filters and filters them itself.
 
-const SPIRAL_OFFSET_0_=vec2<f32>(-0.7071,0.7071);
-const SPIRAL_OFFSET_1_=vec2<f32>(-0.0000,-0.8750);
-const SPIRAL_OFFSET_2_=vec2<f32>(0.5303,0.5303);
-const SPIRAL_OFFSET_3_=vec2<f32>(-0.6250,-0.0000);
-const SPIRAL_OFFSET_4_=vec2<f32>(0.3536,-0.3536);
-const SPIRAL_OFFSET_5_=vec2<f32>(-0.0000,0.3750);
-const SPIRAL_OFFSET_6_=vec2<f32>(-0.1768,-0.1768);
-const SPIRAL_OFFSET_7_=vec2<f32>(0.1250,0.0000);
 // The soft filter's taps, for its blocker search and again for its filter:
-// the spiral's eight offsets.
-const SOFT_SHADOW_TAPS:u32=8u;
-const SPIRAL_OFFSETS=array<vec2<f32>,SOFT_SHADOW_TAPS>(SPIRAL_OFFSET_0_,SPIRAL_OFFSET_1_,SPIRAL_OFFSET_2_,SPIRAL_OFFSET_3_,SPIRAL_OFFSET_4_,SPIRAL_OFFSET_5_,SPIRAL_OFFSET_6_,SPIRAL_OFFSET_7_);
-// Spiral offset `tap`, below SOFT_SHADOW_TAPS.
-fn spiral_offset(tap:u32)->vec2<f32> {
- return SPIRAL_OFFSETS[min(tap,SOFT_SHADOW_TAPS-1u)];
+// a 16-tap area-uniform Vogel disc (r_i = sqrt((i + 0.5) / 16), golden angle).
+// Compile-time bound for every soft-shadow loop (AR-12).
+const SOFT_SHADOW_TAPS:u32=16u;
+const VOGEL_OFFSETS=array<vec2<f32>,SOFT_SHADOW_TAPS>(
+ vec2(0.1767767,0.0000000),
+ vec2(-0.2257722,0.2068258),
+ vec2(0.0345581,-0.3937712),
+ vec2(0.2845712,0.3711728),
+ vec2(-0.5222232,-0.0923739),
+ vec2(0.4946954,-0.3146847),
+ vec2(-0.1654659,0.6155250),
+ vec2(-0.3155615,-0.6075944),
+ vec2(0.6846422,0.2500302),
+ vec2(-0.7122561,0.2940090),
+ vec2(0.3433545,-0.7337286),
+ vec2(0.2537302,0.8089320),
+ vec2(-0.7647459,-0.4431859),
+ vec2(0.8971340,-0.1972324),
+ vec2(-0.5475069,0.7787722),
+ vec2(-0.1264868,-0.9760897)
+);
+// Vogel-disc offset `tap`, below SOFT_SHADOW_TAPS.
+fn vogel_offset(tap:u32)->vec2<f32> {
+ return VOGEL_OFFSETS[min(tap,SOFT_SHADOW_TAPS-1u)];
 }
 
-// Bevy's ShadowFilteringMethod: Hardware2x2, Gaussian and Temporal.
+// Shadow filtering methods: one hardware 2x2 tap, Castano '13 Gaussian, or
+// contact-hardening PCSS (where Settings::soft_shadows is in effect; a light
+// of no size or a penumbra within the fixed filter takes Gaussian).
 const SHADOW_FILTER_HARDWARE_2X2:u32=0u;
 const SHADOW_FILTER_GAUSSIAN:u32=1u;
-const SHADOW_FILTER_TEMPORAL:u32=2u;
-// The temporal filter widened to each light's penumbra (contact-hardening),
-// where Settings::soft_shadows is in effect. A light of no size takes the
-// temporal filter.
-const SHADOW_FILTER_SOFT:u32=3u;
+const SHADOW_FILTER_SOFT:u32=2u;
 // What receives a shadow: a probe capture's or ray hit's surface, which
 // takes the static layers and the fixed kernel; the camera's surface, which
 // takes the frame's maps with the filter its shadow quality chooses (one
-// hardware tap, as Godot's hard filter; else the temporal kernel while
-// temporal antialiasing resolves it, widened to each light's penumbra
-// where Settings::soft_shadows is on, or the fixed one); and a point of the
-// camera's fog, which has no side and takes the frame's maps with one tap
-// that the fog's reprojection resolves: a local light's one hardware tap,
-// as Bevy's volumetric fog samples it, and the directional cascade's
-// Godot's fog tap (directional_shadow.wgsl). A dynamic GI probe ray's hit
-// is a fourth kind, which takes no map: the visibility of its one light is
-// a ray (surface_ray.wgsl's probe_hit_light).
+// hardware tap, as Godot's hard filter; else the frame-independent soft
+// filter where Settings::soft_shadows is on, or Castano '13 Gaussian); and
+// a point of the camera's fog, which has no side and takes the frame's maps
+// with one tap that the fog's reprojection resolves: a local light's one
+// hardware tap, as Bevy's volumetric fog samples it, and the directional
+// cascade's Godot's fog tap (directional_shadow.wgsl). A dynamic GI probe
+// ray's hit is a fourth kind, which takes no map: the visibility of its one
+// light is a ray (surface_ray.wgsl's probe_hit_light).
 const SHADOW_RECEIVER_CAPTURE:u32=0u;
 const SHADOW_RECEIVER_CAMERA:u32=1u;
 const SHADOW_RECEIVER_MEDIUM:u32=2u;
@@ -149,9 +153,6 @@ fn shadow_filter(receiver:u32)->u32 {
  }
  if receiver==SHADOW_RECEIVER_CAMERA && (frame.flags&FRAME_SOFT_SHADOW_FILTER)!=0u {
   return SHADOW_FILTER_SOFT;
- }
- if receiver==SHADOW_RECEIVER_CAMERA && (frame.flags&FRAME_TEMPORAL_SHADOW_FILTER)!=0u {
-  return SHADOW_FILTER_TEMPORAL;
  }
  return SHADOW_FILTER_GAUSSIAN;
 }
@@ -211,11 +212,12 @@ fn map(min1:f32,max1:f32,min2:f32,max2:f32,value:f32)->f32 {
  return min2+(value-min1)*(max2-min2)/(max1-min1);
 }
 
-// Creates a random rotation matrix using interleaved gradient noise.
+// Creates a frame-independent per-pixel rotation matrix using static spatial
+// interleaved gradient noise (constant frame 1u, never `frame.frame_count`).
 //
 // See: https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/
-fn random_rotation_matrix(scale:vec2<f32>,temporal:bool)->mat2x2<f32> {
- let random_angle=2.0*3.141592653589793*interleaved_gradient_noise(scale,select(1u,frame.frame_count,temporal));
+fn random_rotation_matrix(pixel:vec2<f32>)->mat2x2<f32> {
+ let random_angle=2.0*3.141592653589793*interleaved_gradient_noise(pixel,1u);
  let m=vec2(sin(random_angle),cos(random_angle));
  return mat2x2(
   m.y,-m.x,
@@ -223,9 +225,9 @@ fn random_rotation_matrix(scale:vec2<f32>,temporal:bool)->mat2x2<f32> {
  );
 }
 
-// Calculates the distance between spiral samples for the given texel size and
-// penumbra size. This is used for the Jimenez '14 (i.e. temporal) variant of
-// shadow sampling.
+// Calculates the minimum filter radius in UV for the given texel size and
+// shadow softness, used as the soft filter's floor below which the fixed
+// Castano '13 Gaussian kernel runs.
 fn calculate_uv_offset_scale_jimenez_fourteen(shadow_map:texture_depth_2d_array,texel_size:f32,blur_size:f32)->vec2<f32> {
  let shadow_map_size=vec2<f32>(textureDimensions(shadow_map));
 
@@ -234,59 +236,43 @@ fn calculate_uv_offset_scale_jimenez_fourteen(shadow_map:texture_depth_2d_array,
  return f*blur_size/(texel_size*shadow_map_size);
 }
 
-// The spiral, turned per pixel (and per frame where `temporal`), its unit
-// offsets `uv_offset_scale` long in UV, each tap compared at the depth the
-// receiver's plane has there (`slope`, receiver_plane_depth; zero compares
-// every tap at `depth`).
-fn sample_shadow_map_jimenez_fourteen(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,slope:vec2<f32>,array_index:i32,bounds:vec4<f32>,frag_coord_xy:vec2<f32>,uv_offset_scale:vec2<f32>,temporal:bool)->f32 {
- let rotation_matrix=random_rotation_matrix(frag_coord_xy,temporal);
-
- // https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare (slides 120-135)
- let sample_offset0=(rotation_matrix*SPIRAL_OFFSET_0_)*uv_offset_scale;
- let sample_offset1=(rotation_matrix*SPIRAL_OFFSET_1_)*uv_offset_scale;
- let sample_offset2=(rotation_matrix*SPIRAL_OFFSET_2_)*uv_offset_scale;
- let sample_offset3=(rotation_matrix*SPIRAL_OFFSET_3_)*uv_offset_scale;
- let sample_offset4=(rotation_matrix*SPIRAL_OFFSET_4_)*uv_offset_scale;
- let sample_offset5=(rotation_matrix*SPIRAL_OFFSET_5_)*uv_offset_scale;
- let sample_offset6=(rotation_matrix*SPIRAL_OFFSET_6_)*uv_offset_scale;
- let sample_offset7=(rotation_matrix*SPIRAL_OFFSET_7_)*uv_offset_scale;
-
+// The 16-tap Vogel disc, turned per pixel by static spatial IGN (never per
+// frame), its unit offsets `uv_offset_scale` long in UV, each tap compared at
+// the depth the receiver's plane has there (`slope`, receiver_plane_depth).
+// Loop bound SOFT_SHADOW_TAPS is a compile-time constant (AR-12).
+fn sample_shadow_map_vogel(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,slope:vec2<f32>,array_index:i32,bounds:vec4<f32>,frag_coord_xy:vec2<f32>,uv_offset_scale:vec2<f32>)->f32 {
+ let rotation_matrix=random_rotation_matrix(frag_coord_xy);
  var sum=0.0;
- sum+=sample_shadow_map_plane(shadow_map,comparison,light_local,sample_offset0,depth,slope,array_index,bounds);
- sum+=sample_shadow_map_plane(shadow_map,comparison,light_local,sample_offset1,depth,slope,array_index,bounds);
- sum+=sample_shadow_map_plane(shadow_map,comparison,light_local,sample_offset2,depth,slope,array_index,bounds);
- sum+=sample_shadow_map_plane(shadow_map,comparison,light_local,sample_offset3,depth,slope,array_index,bounds);
- sum+=sample_shadow_map_plane(shadow_map,comparison,light_local,sample_offset4,depth,slope,array_index,bounds);
- sum+=sample_shadow_map_plane(shadow_map,comparison,light_local,sample_offset5,depth,slope,array_index,bounds);
- sum+=sample_shadow_map_plane(shadow_map,comparison,light_local,sample_offset6,depth,slope,array_index,bounds);
- sum+=sample_shadow_map_plane(shadow_map,comparison,light_local,sample_offset7,depth,slope,array_index,bounds);
- return sum/8.0;
+ for(var tap=0u;tap<SOFT_SHADOW_TAPS;tap++) {
+  let sample_offset=(rotation_matrix*vogel_offset(tap))*uv_offset_scale;
+  sum+=sample_shadow_map_plane(shadow_map,comparison,light_local,sample_offset,depth,slope,array_index,bounds);
+ }
+ return sum/f32(SOFT_SHADOW_TAPS);
 }
 
-// Bevy's sample_shadow_map for `shadow_filtering`: one hardware 2x2 tap; the fixed
-// Castano '13 kernel; or the Jimenez '14 spiral turned per pixel and per
-// frame for TAA or FSR to resolve, which the soft filter is without a
-// penumbra.
-fn sample_shadow_map(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,array_index:i32,bounds:vec4<f32>,frag_coord_xy:vec2<f32>,texel_size:f32,shadow_filtering:u32)->f32 {
+// Fixed shadow-map lookup for `shadow_filtering`: one hardware 2x2 tap at Low
+// (or zero shadow softness), else Castano '13's static 9-tap Gaussian kernel.
+fn sample_shadow_map(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,array_index:i32,bounds:vec4<f32>,shadow_filtering:u32)->f32 {
  if shadow_filtering==SHADOW_FILTER_HARDWARE_2X2 || frame.shadow_softness<=0.0 {
   return sample_shadow_map_hardware(shadow_map,comparison,light_local,depth,array_index,bounds);
- }
- if shadow_filtering==SHADOW_FILTER_TEMPORAL || shadow_filtering==SHADOW_FILTER_SOFT {
-  return sample_shadow_map_jimenez_fourteen(shadow_map,comparison,light_local,depth,vec2(0.),array_index,bounds,frag_coord_xy,calculate_uv_offset_scale_jimenez_fourteen(shadow_map,texel_size,frame.shadow_softness),true);
  }
  return sample_shadow_map_castano_thirteen(shadow_map,comparison,light_local,depth,array_index,bounds);
 }
 
-// The soft filter's rule (Bevy's floored blur size): the temporal spiral
-// at the larger of the fixed filter's radius and `penumbra`, the
-// penumbra's radius in UV, along the receiver's plane (`slope`). A
-// penumbra of 0, for no blocker, is the fixed temporal filter's radius.
+// The soft filter's rule (contact-hardening PCSS with a fixed-kernel floor):
+// within `fixed` (including zero penumbra when no blocker is found), take
+// Castano '13's static Gaussian kernel; above it, take the frame-independent
+// 16-tap Vogel disc at `soft_shadow_radius(fixed, penumbra)` along the
+// receiver's plane (`slope`).
 fn sample_shadow_map_soft(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,slope:vec2<f32>,array_index:i32,bounds:vec4<f32>,frag_coord_xy:vec2<f32>,texel_size:f32,penumbra:vec2<f32>)->f32 {
  if frame.shadow_softness<=0.0 {
   return sample_shadow_map_hardware(shadow_map,comparison,light_local,depth,array_index,bounds);
  }
  let fixed=calculate_uv_offset_scale_jimenez_fourteen(shadow_map,texel_size,frame.shadow_softness);
- return sample_shadow_map_jimenez_fourteen(shadow_map,comparison,light_local,depth,slope,array_index,bounds,frag_coord_xy,soft_shadow_radius(fixed,penumbra),true);
+ if all(penumbra<=fixed) {
+  return sample_shadow_map_castano_thirteen(shadow_map,comparison,light_local,depth,array_index,bounds);
+ }
+ return sample_shadow_map_vogel(shadow_map,comparison,light_local,depth,slope,array_index,bounds,frag_coord_xy,soft_shadow_radius(fixed,penumbra));
 }
 // The soft filter's radius: the penumbra's, never below the fixed
 // filter's `fixed`.
@@ -393,21 +379,17 @@ fn shadow_plane_blocker(shadow_map:texture_depth_2d_array,light_local:vec2<f32>,
  return shadow_blocker_texel(shadow_map,uv,max(depth,receiver_plane_depth(depth,slope,uv-light_local)),array_index,bounds);
 }
 
-// The soft filter's blocker search on one 2D map: the spiral turned as the
-// filter turns it, its unit offsets `search` long in UV. The mean depth of
-// the texels that block the plane of a receiver at `depth` with `slope`,
-// and how many do.
+// The soft filter's blocker search on one 2D map: the 16-tap Vogel disc
+// turned by static spatial IGN as the filter turns it, its unit offsets
+// `search` long in UV. The mean depth of the texels that block the plane of
+// a receiver at `depth` with `slope`, and how many do. Loop bound
+// SOFT_SHADOW_TAPS is a compile-time constant (AR-12).
 fn search_shadow_blockers(shadow_map:texture_depth_2d_array,light_local:vec2<f32>,depth:f32,slope:vec2<f32>,array_index:i32,bounds:vec4<f32>,frag_coord_xy:vec2<f32>,search:vec2<f32>)->vec2<f32> {
- let rotation=random_rotation_matrix(frag_coord_xy,true);
- // The SOFT_SHADOW_TAPS offsets, unrolled as the spiral filter's are.
- var sum=shadow_plane_blocker(shadow_map,light_local,(rotation*SPIRAL_OFFSET_0_)*search,depth,slope,array_index,bounds);
- sum+=shadow_plane_blocker(shadow_map,light_local,(rotation*SPIRAL_OFFSET_1_)*search,depth,slope,array_index,bounds);
- sum+=shadow_plane_blocker(shadow_map,light_local,(rotation*SPIRAL_OFFSET_2_)*search,depth,slope,array_index,bounds);
- sum+=shadow_plane_blocker(shadow_map,light_local,(rotation*SPIRAL_OFFSET_3_)*search,depth,slope,array_index,bounds);
- sum+=shadow_plane_blocker(shadow_map,light_local,(rotation*SPIRAL_OFFSET_4_)*search,depth,slope,array_index,bounds);
- sum+=shadow_plane_blocker(shadow_map,light_local,(rotation*SPIRAL_OFFSET_5_)*search,depth,slope,array_index,bounds);
- sum+=shadow_plane_blocker(shadow_map,light_local,(rotation*SPIRAL_OFFSET_6_)*search,depth,slope,array_index,bounds);
- sum+=shadow_plane_blocker(shadow_map,light_local,(rotation*SPIRAL_OFFSET_7_)*search,depth,slope,array_index,bounds);
+ let rotation=random_rotation_matrix(frag_coord_xy);
+ var sum=vec2(0.);
+ for(var tap=0u;tap<SOFT_SHADOW_TAPS;tap++) {
+  sum+=shadow_plane_blocker(shadow_map,light_local,(rotation*vogel_offset(tap))*search,depth,slope,array_index,bounds);
+ }
  return vec2(sum.x/max(sum.y,1.),sum.y);
 }
 

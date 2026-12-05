@@ -13,8 +13,8 @@ input, simulation, protocol, save schema, editor, or ECS. It does not depend on
 winit or an input package; wgpu supplies platform graphics dependencies.
 
 FSR frame generation is unsupported. Native and browser clients use the same
-caller-owned `Renderer` and `View` submission and presentation workflow. FSR2 and FSR3.1
-temporal upscaling remain available on supported native devices.
+caller-owned `Renderer` and `View` submission and presentation workflow. FSR3.1
+temporal upscaling remains available on supported native and browser devices.
 Use `View::output_encodes_srgb()` when matching a directly composed UI to
 the view's selected output transfer.
 
@@ -1267,17 +1267,17 @@ only once it is submitted and `finish_frame` is called; a dropped or
 unfinished frame is drawn again.
 
 Shadows are filtered and biased as the directional cascades are, with
-Bevy's filters (Castaño's 9-tap kernel, or the Jimenez spiral while TAA or
-FSR resolves it, whether or not a directional light casts; one hardware
-2×2 tap at Low) and Bevy's spot-light receiver offset for every face,
-cube faces included: Bevy tunes its spot biases for these 2D filters and its
-point biases for its cube-map filter, which the atlas does not use. Each
-tap stays inside its face, as Wicked Engine clamps to its atlas
-rectangles. With `Settings::soft_shadows`, under TAA or FSR, a point or
-spot light's shadow widens with its `radius` as Godot's soft shadows do: the
-penumbra is the radius times (receiver − blocker) / blocker, from casters
-found within the radius at the receiver, as Godot, Bevy and Filament
-search, never narrower than the fixed spiral. A caster nearer the light
+Castaño's 9-tap Gaussian kernel at High (one hardware 2×2 tap at Low),
+frame-independent across every antialiasing mode, and Bevy's spot-light
+receiver offset for every face, cube faces included: Bevy tunes its spot
+biases for these 2D filters and its point biases for its cube-map filter,
+which the atlas does not use. Each tap stays inside its face, as Wicked Engine
+clamps to its atlas rectangles. With `Settings::soft_shadows`, a point or spot
+light's shadow widens with its `radius` via a frame-independent 16-tap Vogel
+disc rotated by static spatial IGN: the penumbra is the radius times
+(receiver − blocker) / blocker, from casters found within the radius at the
+receiver, as Godot, Bevy and Filament search, falling back to Castaño's
+Gaussian where no wider penumbra applies. A caster nearer the light
 than half way to the receiver casts a wider penumbra than that search
 reaches, so its lit side is cut off about the radius from the hard edge. A spot's taps lie on its face; a point light's lie across the
 direction to it, each in the cube face it falls in, so a shadow is the same
@@ -1286,7 +1286,7 @@ receiver's plane has where they land, no steeper than 10 m toward the
 light per metre across, so a surface tilted to a large light does not
 shadow itself and one nearly edge on to it keeps an occluder's shadow; a cube whose penumbra is within the fixed filter's
 radius keeps the fixed filter's one depth. A rectangle's shadow, cast from its centre, keeps the
-fixed spiral. Probe
+fixed filter. Probe
 captures and world-space ray hits, which show static content, sample the
 static layers: a capture places the lights it shades and draws their layers
 itself, and ray hits see the camera's lights, except one that moved this
@@ -1476,7 +1476,7 @@ resize restart accumulation from current data.
 
 ## Temporal anti-aliasing
 
-`Settings::antialiasing` (`settings::Antialiasing`) is TAA, SMAA, Off, FSR2 or FSR3;
+`Settings::antialiasing` (`settings::Antialiasing`) is TAA, SMAA, Off or FSR3;
 `Preset` selects TAA on High and SMAA on Low. TAA is derived from DiligentFX in `sgl-post-fx`,
 integrated as Diligent's Hydrogent renderer does:
 - The frame renders with a 16-sample Halton jitter and a −0.5 texture mip
@@ -1522,20 +1522,16 @@ integrated as Diligent's Hydrogent renderer does:
   parameters or instance data the game changed, by the reactive and
   transparency-and-composition masks they write for FSR (in proportion to
   them while they mark a pixel, and at full strength for a hold after, so
-  even dim content leaves no trail), and the pixels whose 3x3 neighbourhood
-  of 32-pixel tiles holds motion of a pixel a frame or more (at least 32 and
-  up to 63 pixels from it), by the largest motion in that neighbourhood
-  (motion blur's tile reduction, at the render size), so a deforming or
-  skinned surface leaves no ghost where it was. Slower motion is left to the
-  resolve's own closest-motion search.
-  Elsewhere at rest TAA keeps its resting stability. TAA reads the masks,
-  and the passes that mark them run, only in frames in which something
+  even dim content leaves no trail).
+  Elsewhere at rest TAA keeps its resting stability (with jitter-aware
+  Blackman-Harris current-frame reconstruction, YCoCg variance clipping and
+  contrast-gated outer-hull outlier rejection, so vacated background behind
+  moving surfaces clears within the hold without a tile motion-reach pass). TAA reads the
+  masks, and the passes that mark them run, only in frames in which something
   marks them: a screen whose picture stands still, a shader whose inputs
   did not change, a masked sprite batch that did not, or a blended surface
   or sprite out of view costs nothing. Their two targets, two bytes a render
-  pixel, are kept once made while TAA or FSR runs; the reduction's tile
-  targets, 1/32 of the render size, while TAA runs (timing group `TAA
-  motion reach`).
+  pixel, are kept once made while TAA or FSR runs.
 
 SSR and TAA share DiligentFX's post-effect context. History restarts with
 SSR's, and a restarted frame renders without jitter. As Godot's TAA, it keeps
@@ -1564,15 +1560,14 @@ weights only for the pixels with an edge.
 
 ### FSR
 
-FSR2 and FSR3.1.4 come from the `sp-fidelity` port (SDK
+FSR3.1.4 comes from the `sp-fidelity` port (SDK
 1.1.4) on `sp-fidelity-wgpu`, integrated in
 `src/stages/antialiasing/fsr.rs` as AMD's
 documentation and FSR sample describe; that file's header lists each input and
-its source. Choose `Antialiasing::Fsr2` or `Antialiasing::Fsr3`; the single
-antialiasing setting makes them mutually exclusive with each other, TAA and
-SMAA. FSR3 supplies upscaling only, without frame generation. Both versions
-share `FsrQuality` and the controls below. Defaults remain TAA on High and
-SMAA on Low. They antialias like TAA while upscaling:
+its source. Choose `Antialiasing::Fsr3`; the single antialiasing setting makes
+it mutually exclusive with TAA and SMAA. FSR3 supplies upscaling only, without
+frame generation. Defaults remain TAA on High and SMAA on Low. It antialiases
+like TAA while upscaling:
 - `Settings::fsr_quality` (`settings::FsrQuality`) sets the render size: Native
   AA renders every scene pixel; Quality, Balanced, Performance and Ultra
   Performance render 1/1.5, 1/1.7, 1/2 and 1/3 of it per dimension.
@@ -1610,13 +1605,11 @@ SMAA on Low. They antialias like TAA while upscaling:
   which upscales as cleared masks do.
 - Request `graphics_device::fsr_features(&adapter)` when creating the device.
   `antialiasing` and `fsr_quality` take effect at the next `View::resize`,
-  which creates the selected FSR context for the scene size and the render
-  size, by which FSR sizes its render-resolution targets. Switching versions
-  or quality destroys the previous context, creates another with its
-  programs and resets temporal history, so change them from a menu, not
-  from frame to frame.
-  A failure is retained per version; switching to the other remains possible.
-  Where the device lacks the features or the storage textures a stage FSR
+  which creates the FSR3 context for the scene size and the render size, by
+  which FSR3 sizes its render-resolution targets. Changing quality destroys the
+  previous context, creates another with its programs and resets temporal
+  history, so change it from a menu, not from frame to frame.
+  Where the device lacks the features or the storage textures a stage FSR3
   needs ([Browser](#browser-wasm--webgpu)), or the
   context cannot be created, TAA runs at the scene size:
   `View::antialiasing_in_effect(&settings)` reports it and `fsr_error()`
@@ -1655,10 +1648,10 @@ presentation behavior because spatial upscaling is opt-in.
 `Settings::sharpness` (0..=1, AMD's scale, 0.8 by default as AMD's FSR
 sample) sharpen the displayed image once, with AMD's RCAS in post's final
 pass, after tone mapping, SMAA and spatial upscaling and before the output
-encoding and dither: TAA, SMAA, unantialiased, FSR2/FSR3 and spatially
+encoding and dither: TAA, SMAA, unantialiased, FSR3 and spatially
 upscaled frames alike, natively and in the browser. `Preset` is on at High,
 and at Low only where FSR is in effect or `upscaling` is `On`. It keeps no
-history. It attenuates noise as AMD's FSR2 and FSR3 sharpening does: a lone
+history. It attenuates noise as AMD's FSR3 sharpening does: a lone
 bright pixel is sharpened with half the strength of an edge. Its cost is one
 full-screen pass of five texel loads at the output size (timing group
 `sharpening`), and, without SMAA or spatial upscaling, one output-size
@@ -3528,7 +3521,7 @@ stage (each stage's documentation lists its own), are:
   drawn into the reflection input while screen-space reflections run and onto
   the composed frame; and `heat distortion`;
 - exposure: `exposure`, while automatic;
-- antialiasing: `TAA`, `FSR2` or `FSR3` (all passes of the selected upscaler);
+- antialiasing: `TAA` or `FSR3` (all passes of the upscaler);
 - depth of field: `depth of field`;
 - motion blur: `motion blur`;
 - post: `bloom`, `SMAA` and `tone map`;
@@ -4181,23 +4174,21 @@ fallback.
   it. Ship the appropriate fallback assets for the device. Without
   `TIMESTAMP_QUERY` `GpuTiming::new` returns `None`. Chrome quantizes
   timestamps, so browser pass times are coarse.
-- **FSR2 and FSR3** run in the browser at every quality. WebGPU has no
+- **FSR3** runs in the browser at every quality. WebGPU has no
   texture atomics, so `sp-fidelity-wgpu` keeps the reconstructed depth's
   atomics in a storage buffer there and runs its luminance pyramids without
   subgroup operations; each pass writes what the SDK's formats would. Where
   the browser has `texture-formats-tier2` (Chrome), which `sgl-webgpu` maps
   to `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`, the port keeps the SDK's
-  formats and their memory (FSR2 at 1920×1080: 158 MB; FSR3: 96 MB).
+  formats and their memory (96 MB at 1920×1080).
   Without it the port takes WebGPU's core formats, for about 1.6 times that
-  (FSR2: 258 MB; FSR3: 154 MB). Either adds an 8 MB buffer for the depth
+  (154 MB). Either adds an 8 MB buffer for the depth
   atomics. With no wave lanes to report, either runs AMD's
-  permutations for hardware without 64-wide waves (FSR2 reprojects with
-  its analytic Lanczos kernel, not the lookup a Mac's native device
-  selects), and records two more full-resolution passes a frame, which
-  `GpuTiming`'s `FSR2` and `FSR3` groups do not include. It needs
-  `float32-filterable`, which `graphics_device::fsr_features` requests
-  with tier2 where the adapter has it, and six storage textures a shader
-  stage (FSR2 five), which `graphics_device::limits` requests from the
+  permutations for hardware without 64-wide waves and records two more
+  full-resolution passes a frame, which `GpuTiming`'s `FSR3` group does not
+  include. It needs `float32-filterable`, which `graphics_device::fsr_features`
+  requests with tier2 where the adapter has it, and six storage textures a
+  shader stage, which `graphics_device::limits` requests from the
   adapter; Chrome 149 on Apple silicon, the one browser and GPU tested,
   grants all three. On an adapter without them FSR resolves to TAA:
   `View::antialiasing_in_effect` reports TAA and `fsr_error()` names what

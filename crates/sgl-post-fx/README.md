@@ -233,15 +233,13 @@ changes geometry, or moves without writing its motion. Each rearms recovery
 throughout the view. Newly exposed background can have zero current and
 previous motion and still require this global hold. Motion the motion
 vectors carry, an object's or deformation's, arms recovery locally (the
-pixel's own motion, its 3x3 closest-motion search and the neighbourhood
-motion below), so things moving elsewhere do not prevent stabilization
-everywhere. This is partial
+pixel's own motion and its 3x3 closest-motion search), so things moving
+elsewhere do not prevent stabilization everywhere. This is partial
 rectification, not disabled history rejection. It cannot reconstruct geometry
 never sampled across the jitter sequence. See [provenance](PROVENANCE.md).
 
-Two optional inputs mark what changes at a pixel without a motion vector of
-its own, read only under this flag; `&[]` and `None` leave the resolve as
-it was:
+An optional input marks what changes at a pixel without a motion vector of its
+own, read only under this flag; `&[]` leaves the resolve as it was:
 
 - `RenderAttributes::responsive_masks`: up to two single-channel views at the
   input size in 0..1, such as FSR's reactive and transparency-and-composition
@@ -253,18 +251,8 @@ it was:
   its own at full strength for once the content has left its neighbourhood,
   so blended surfaces, effects and animated shading respond at rest as in
   motion and leave no trail however dim they were.
-- `RenderAttributes::neighborhood_motion` (`NeighborhoodMotion`): a view
-  whose texel `pixel / tile_size` holds a motion, in input pixels a frame,
-  at least as long as any that reaches that pixel, such as a tile maximum
-  and its 3x3 neighbourhood maximum. Where its length is at least the motion
-  threshold (a pixel a frame, the reach of the resolve's own closest-motion
-  search) it arms the recovery hold, so a pixel a surface has just left is
-  rejected however it moved; slower motion changes nothing, and
-  reprojection, the closest-motion search and the depth test keep the
-  pixel's own motion.
 
-`execute` panics on more than two masks, a tile of 0, or a neighbourhood
-motion that does not cover the input. Each combination of inputs is its own
+`execute` panics on more than two masks. Each responsive mask count is its own
 resolve, which `execute` creates when it first meets it;
 `prepare_responsive_variant` creates one ahead of the frame that needs it.
 

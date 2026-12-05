@@ -23,16 +23,12 @@ fn scene(device: &wgpu::Device, queue: &wgpu::Queue) -> (Scene, EnvironmentId) {
 // Defects: choosing FSR on a device that cannot run it shrinks the targets
 // or records invalid GPU work instead of falling back to TAA; with a running
 // context, a quality mode renders at the wrong size, the upscaled output is
-// not the scene size, or a frame records invalid work, at a quality or
-// across a change of version at one size. The expected render
-// sizes come from the per-dimension ratios in AMD's documentation ("Scaling
-// modes": 1.5, 1.7, 2 and 3, rounded down), the extents from the textures
-// and the validity from wgpu's validation. One test a device, since each
-// context a quality or version change makes compiles FSR's programs: with
-// FSR's features, the versions change at the first quality's size and
-// alternate over the others, which
-// `fsrs_render_targets_follow_the_render_size_through_quality_changes`
-// runs each version through.
+// not the scene size, or a frame records invalid work at a quality. The
+// expected render sizes come from the per-dimension ratios in AMD's
+// documentation ("Scaling modes": 1.5, 1.7, 2 and 3, rounded down), the
+// extents from the textures and the validity from wgpu's validation. One
+// test a device, since each context a quality change makes compiles FSR3's
+// programs.
 #[test]
 fn fsr_chosen_without_its_features_falls_back_to_taa() {
     renders_each_quality_or_falls_back_to_taa(test_support::device);
@@ -57,6 +53,7 @@ fn renders_each_quality_or_falls_back_to_taa(request: fn() -> Option<(wgpu::Devi
     let (mut scene, environment) = scene(&device, &queue);
     let mut settings = Settings {
         scene_resolution: settings::SceneResolution::Full,
+        antialiasing: Antialiasing::Fsr3,
         ..Settings::default()
     };
     let mut renderer = TestRenderer::new(
@@ -69,89 +66,73 @@ fn renders_each_quality_or_falls_back_to_taa(request: fn() -> Option<(wgpu::Devi
     )
     .unwrap();
     let fsr = crate::stages::antialiasing::fsr::supported(device.features());
-    // Reuse the renderer at identical dimensions across version changes.
-    for (index, (quality, render)) in [
+    for (quality, render) in [
         (FsrQuality::NativeAa, SIZE),
         (FsrQuality::Quality, [64, 36]),
         (FsrQuality::Balanced, [56, 31]),
         (FsrQuality::Performance, [48, 27]),
         (FsrQuality::UltraPerformance, [32, 18]),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ] {
         settings.fsr_quality = quality;
-        let methods: &[Antialiasing] = match (fsr, index) {
-            (false, _) | (true, 0) => &[Antialiasing::Fsr2, Antialiasing::Fsr3, Antialiasing::Fsr2],
-            (true, index) if index % 2 == 1 => &[Antialiasing::Fsr3],
-            (true, _) => &[Antialiasing::Fsr2],
-        };
-        for &method in methods {
-            settings.antialiasing = method;
-            let output =
-                view::targets::target(&device, "FSR frame", SIZE, wgpu::TextureFormat::Rgba8Unorm);
-            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            renderer.view.resize(&device, SIZE, 1., &settings);
-            for frame in 0..4 {
-                let eye = glam::Vec3::new(2.4 + frame as f32 * 0.05, 2., 3.3);
-                let mut input = FrameInput::new(Camera {
-                    eye,
-                    view: camera::rh::view::look_at_mat4(eye, glam::Vec3::ZERO, glam::Vec3::Y),
-                    projection: perspective(
-                        55f32.to_radians(),
-                        SIZE[0] as f32 / SIZE[1] as f32,
-                        0.1,
-                    ),
-                });
-                input.camera_cut = frame == 0;
-                input.environment = crate::FrameEnvironment::Map(environment);
-                let mut encoder = device.create_command_encoder(&Default::default());
-                renderer.render(
-                    &device,
-                    &queue,
-                    &mut encoder,
-                    &mut scene,
-                    &input,
-                    &settings,
-                    &output,
-                    None,
-                );
-                queue.submit([encoder.finish()]);
-                renderer.finish_frame(&mut scene);
-            }
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            if let Some(error) = pollster::block_on(scope.pop()) {
-                panic!("{quality:?}: {error}");
-            }
-            let extent = |view: &wgpu::TextureView| {
-                let size = view.texture().size();
-                [size.width, size.height]
-            };
-            assert!(
-                renderer.targets().held_temporal_masks().is_none(),
-                "nothing marks the masks, so FSR and TAA make none"
+        let output =
+            view::targets::target(&device, "FSR frame", SIZE, wgpu::TextureFormat::Rgba8Unorm);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        renderer.view.resize(&device, SIZE, 1., &settings);
+        for frame in 0..4 {
+            let eye = glam::Vec3::new(2.4 + frame as f32 * 0.05, 2., 3.3);
+            let mut input = FrameInput::new(Camera {
+                eye,
+                view: camera::rh::view::look_at_mat4(eye, glam::Vec3::ZERO, glam::Vec3::Y),
+                projection: perspective(55f32.to_radians(), SIZE[0] as f32 / SIZE[1] as f32, 0.1),
+            });
+            input.camera_cut = frame == 0;
+            input.environment = crate::FrameEnvironment::Map(environment);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.render(
+                &device,
+                &queue,
+                &mut encoder,
+                &mut scene,
+                &input,
+                &settings,
+                &output,
+                None,
             );
-            if fsr {
-                assert_eq!(
-                    renderer.view.antialiasing_in_effect(&settings),
-                    method,
-                    "{:?}",
-                    renderer.view.fsr_error()
-                );
-                assert_eq!(extent(&renderer.targets().color), render, "{quality:?}");
-                assert_eq!(extent(renderer.test_fsr().unwrap().output()), SIZE);
-            } else {
-                eprintln!(
-                    "{quality:?} with {:?}: TAA, because {}",
-                    device.features(),
-                    renderer.view.fsr_error().unwrap()
-                );
-                assert_eq!(
-                    renderer.view.antialiasing_in_effect(&settings),
-                    Antialiasing::Taa
-                );
-                assert_eq!(extent(&renderer.targets().color), SIZE, "{quality:?}");
-            }
+            queue.submit([encoder.finish()]);
+            renderer.finish_frame(&mut scene);
+        }
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            panic!("{quality:?}: {error}");
+        }
+        let extent = |view: &wgpu::TextureView| {
+            let size = view.texture().size();
+            [size.width, size.height]
+        };
+        assert!(
+            renderer.targets().held_temporal_masks().is_none(),
+            "nothing marks the masks, so FSR and TAA make none"
+        );
+        if fsr {
+            assert_eq!(
+                renderer.view.antialiasing_in_effect(&settings),
+                Antialiasing::Fsr3,
+                "{:?}",
+                renderer.view.fsr_error()
+            );
+            assert_eq!(extent(&renderer.targets().color), render, "{quality:?}");
+            assert_eq!(extent(renderer.test_fsr().unwrap().output()), SIZE);
+        } else {
+            eprintln!(
+                "{quality:?} with {:?}: TAA, because {}",
+                device.features(),
+                renderer.view.fsr_error().unwrap()
+            );
+            assert_eq!(
+                renderer.view.antialiasing_in_effect(&settings),
+                Antialiasing::Taa
+            );
+            assert_eq!(extent(&renderer.targets().color), SIZE, "{quality:?}");
         }
     }
 }
@@ -168,12 +149,6 @@ fn renders_each_quality_or_falls_back_to_taa(request: fn() -> Option<(wgpu::Devi
 // that draws none binds no masks (the register's F-15).
 #[test]
 fn additive_effects_mark_fsr_reactivity_for_their_frame_only() {
-    for method in [Antialiasing::Fsr2, Antialiasing::Fsr3] {
-        additive_effects_mark_fsr_reactivity_for_their_frame_only_for(method);
-    }
-}
-
-fn additive_effects_mark_fsr_reactivity_for_their_frame_only_for(method: Antialiasing) {
     let Some((device, queue)) = test_support::fsr_device() else {
         return;
     };
@@ -184,7 +159,7 @@ fn additive_effects_mark_fsr_reactivity_for_their_frame_only_for(method: Antiali
     let (mut scene, environment) = scene(&device, &queue);
     let settings = Settings {
         scene_resolution: settings::SceneResolution::Full,
-        antialiasing: method,
+        antialiasing: Antialiasing::Fsr3,
         fsr_quality: FsrQuality::NativeAa,
         ..Settings::default()
     };
@@ -199,7 +174,7 @@ fn additive_effects_mark_fsr_reactivity_for_their_frame_only_for(method: Antiali
     .unwrap();
     assert_eq!(
         renderer.view.antialiasing_in_effect(&settings),
-        method,
+        Antialiasing::Fsr3,
         "{:?}",
         renderer.view.fsr_error()
     );
@@ -307,12 +282,6 @@ fn additive_effects_mark_fsr_reactivity_for_their_frame_only_for(method: Antiali
 // below 64 (mip 5).
 #[test]
 fn fsr_runs_below_a_64_pixel_render_size() {
-    for method in [Antialiasing::Fsr2, Antialiasing::Fsr3] {
-        fsr_runs_below_a_64_pixel_render_size_for(method);
-    }
-}
-
-fn fsr_runs_below_a_64_pixel_render_size_for(method: Antialiasing) {
     let Some((device, queue)) = test_support::fsr_device() else {
         return;
     };
@@ -323,7 +292,7 @@ fn fsr_runs_below_a_64_pixel_render_size_for(method: Antialiasing) {
     let (mut scene, environment) = scene(&device, &queue);
     let settings = Settings {
         scene_resolution: settings::SceneResolution::Full,
-        antialiasing: method,
+        antialiasing: Antialiasing::Fsr3,
         fsr_quality: FsrQuality::NativeAa,
         ..Settings::default()
     };
@@ -361,7 +330,7 @@ fn fsr_runs_below_a_64_pixel_render_size_for(method: Antialiasing) {
         }
         assert_eq!(
             renderer.view.antialiasing_in_effect(&settings),
-            method,
+            Antialiasing::Fsr3,
             "{size:?}: {:?}",
             renderer.view.fsr_error()
         );
@@ -382,12 +351,6 @@ fn fsr_runs_below_a_64_pixel_render_size_for(method: Antialiasing) {
 // its label, and the next frame runs TAA at the scene size.
 #[test]
 fn a_failed_fsr_dispatch_completes_the_frame_and_taa_takes_over() {
-    for method in [Antialiasing::Fsr2, Antialiasing::Fsr3] {
-        a_failed_fsr_dispatch_completes_the_frame_and_taa_takes_over_for(method);
-    }
-}
-
-fn a_failed_fsr_dispatch_completes_the_frame_and_taa_takes_over_for(method: Antialiasing) {
     let Some((device, queue)) = test_support::fsr_device() else {
         return;
     };
@@ -396,9 +359,9 @@ fn a_failed_fsr_dispatch_completes_the_frame_and_taa_takes_over_for(method: Anti
         return;
     }
     let (mut scene, environment) = scene(&device, &queue);
-    let mut settings = Settings {
+    let settings = Settings {
         scene_resolution: settings::SceneResolution::Full,
-        antialiasing: method,
+        antialiasing: Antialiasing::Fsr3,
         fsr_quality: FsrQuality::Quality,
         ..Settings::default()
     };
@@ -413,7 +376,7 @@ fn a_failed_fsr_dispatch_completes_the_frame_and_taa_takes_over_for(method: Anti
     .unwrap();
     assert_eq!(
         renderer.view.antialiasing_in_effect(&settings),
-        method,
+        Antialiasing::Fsr3,
         "{:?}",
         renderer.view.fsr_error()
     );
@@ -464,20 +427,6 @@ fn a_failed_fsr_dispatch_completes_the_frame_and_taa_takes_over_for(method: Anti
     assert!(reason.contains("destroyed"), "{reason}");
     frame(&mut renderer, 1, &settings);
     assert_eq!(renderer.view.render_size(), SIZE);
-    settings.antialiasing = match method {
-        Antialiasing::Fsr2 => Antialiasing::Fsr3,
-        Antialiasing::Fsr3 => Antialiasing::Fsr2,
-        _ => unreachable!(),
-    };
-    frame(&mut renderer, 2, &settings);
-    assert_eq!(
-        renderer.view.antialiasing_in_effect(&settings),
-        settings.antialiasing,
-        "{:?}",
-        renderer.view.fsr_error()
-    );
-    assert!(renderer.view.fsr_error().is_none());
-    assert_ne!(renderer.view.render_size(), SIZE);
 }
 
 /// What FSR's jobs bound, as the port's backend reports each before it
@@ -574,11 +523,10 @@ fn render_frame(
 }
 
 // Defect (#975): a frame time that is no time reaches AMD's dispatch, whose
-// clamp to [0, 1] seconds a NaN passes (`ffxFsr2ContextDispatch`:
-// `FFX_MAXIMUM(0, FFX_MINIMUM(1, frameTimeDelta / 1000))`), or a negative
-// one is taken as one. The oracle is the requirement as a table: a finite
-// time is taken as given, none below zero, and one that is not finite as a
-// 60 Hz frame's, 16.67 ms.
+// clamp to [0, 1] seconds a NaN passes (`ffxFsr3UpscalerContextDispatch`),
+// or a negative one is taken as one. The oracle is the requirement as a
+// table: a finite time is taken as given, none below zero, and one that is
+// not finite as a 60 Hz frame's, 16.67 ms.
 #[test]
 fn fsrs_frame_time_is_finite_and_never_negative() {
     use super::frame_time_delta;
@@ -613,51 +561,49 @@ fn fsr_dispatches_a_frame_time_that_is_no_time_as_a_60_hz_frames() {
         eprintln!("skipping: the device lacks FSR's features");
         return;
     }
-    for method in [Antialiasing::Fsr2, Antialiasing::Fsr3] {
-        let settings = Settings {
-            scene_resolution: settings::SceneResolution::Full,
-            antialiasing: method,
-            fsr_quality: FsrQuality::Performance,
-            ..Settings::default()
-        };
-        let output = view::targets::target(&device, "FSR frame", SIZE, shading::gbuffer::COLOR);
-        // The constants FSR dispatches over frames of `times`.
-        let constants = |times: [f32; 4]| {
-            let (mut scene, environment) = scene(&device, &queue);
-            let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
-            let observed = observe(&renderer);
-            for (index, time) in times.into_iter().enumerate() {
-                render_frame(
-                    (&device, &queue),
-                    &mut renderer,
-                    (&mut scene, environment),
-                    &settings,
-                    &output,
-                    (index as u32, time),
-                    None,
-                );
-            }
-            assert_eq!(
-                renderer.view.antialiasing_in_effect(&settings),
-                method,
-                "{:?}",
-                renderer.view.fsr_error()
+    let settings = Settings {
+        scene_resolution: settings::SceneResolution::Full,
+        antialiasing: Antialiasing::Fsr3,
+        fsr_quality: FsrQuality::Performance,
+        ..Settings::default()
+    };
+    let output = view::targets::target(&device, "FSR frame", SIZE, shading::gbuffer::COLOR);
+    // The constants FSR dispatches over frames of `times`.
+    let constants = |times: [f32; 4]| {
+        let (mut scene, environment) = scene(&device, &queue);
+        let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+        let observed = observe(&renderer);
+        for (index, time) in times.into_iter().enumerate() {
+            render_frame(
+                (&device, &queue),
+                &mut renderer,
+                (&mut scene, environment),
+                &settings,
+                &output,
+                (index as u32, time),
+                None,
             );
-            let constants = std::mem::take(&mut observed.borrow_mut().constants);
-            assert!(!constants.is_empty(), "{method:?} dispatched no constants");
-            constants
-        };
-        let sixty = 1000. / 60.;
-        let plain = constants([sixty, sixty, sixty, 0.]);
-        assert!(
-            constants([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -4.]) == plain,
-            "{method:?}: a frame time that is no time changed what FSR dispatches"
+        }
+        assert_eq!(
+            renderer.view.antialiasing_in_effect(&settings),
+            Antialiasing::Fsr3,
+            "{:?}",
+            renderer.view.fsr_error()
         );
-        assert!(
-            constants([sixty, 8., sixty, 0.]) != plain,
-            "{method:?}: the constants observed hold no frame time"
-        );
-    }
+        let constants = std::mem::take(&mut observed.borrow_mut().constants);
+        assert!(!constants.is_empty(), "FSR3 dispatched no constants");
+        constants
+    };
+    let sixty = 1000. / 60.;
+    let plain = constants([sixty, sixty, sixty, 0.]);
+    assert!(
+        constants([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -4.]) == plain,
+        "FSR3: a frame time that is no time changed what FSR dispatches"
+    );
+    assert!(
+        constants([sixty, 8., sixty, 0.]) != plain,
+        "FSR3: the constants observed hold no frame time"
+    );
 }
 
 // Defects (#975): the context is created with the scene size as its
@@ -666,13 +612,12 @@ fn fsr_dispatches_a_frame_time_that_is_no_time_as_a_60_hz_frames() {
 // change keeps the context made for the old render size, whose targets a
 // larger render size overruns; or a resize that changes nothing makes the
 // context again, every frame of a game that resizes each frame. The oracle
-// is AMD's: `contextDescription.maxRenderSize` is the render size
-// (super-resolution-temporal.md, 364–365), which sizes the dilated depth,
-// the dilated motion vectors and the reconstructed previous depth
-// ("Reconstruct & dilate", all at render resolution), read from the
-// textures the port's jobs bind; the render sizes are AMD's per-axis ratios
-// 1.5, 1.7, 2 and 3 of 96×54, rounded down. A context is known by its
-// output texture, made with it.
+// is AMD's: `contextDescription.maxRenderSize` is the render size, which
+// sizes the dilated depth, the dilated motion vectors and the reconstructed
+// previous depth ("Reconstruct & dilate", all at render resolution), read
+// from the textures the port's jobs bind; the render sizes are AMD's
+// per-axis ratios 1.5, 1.7, 2 and 3 of 96×54, rounded down. A context is
+// known by its output texture, made with it.
 #[test]
 fn fsrs_render_targets_follow_the_render_size_through_quality_changes() {
     let Some((device, queue)) = test_support::fsr_device() else {
@@ -682,83 +627,78 @@ fn fsrs_render_targets_follow_the_render_size_through_quality_changes() {
         eprintln!("skipping: the device lacks FSR's features");
         return;
     }
-    for method in [Antialiasing::Fsr2, Antialiasing::Fsr3] {
-        let (mut scene, environment) = scene(&device, &queue);
-        let mut settings = Settings {
-            scene_resolution: settings::SceneResolution::Full,
-            antialiasing: method,
-            fsr_quality: FsrQuality::Performance,
-            ..Settings::default()
-        };
-        let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
-        let output = view::targets::target(&device, "FSR frame", SIZE, shading::gbuffer::COLOR);
-        let mut previous: Option<wgpu::TextureView> = None;
-        // Larger and smaller in turn.
-        for (quality, render) in [
-            (FsrQuality::Performance, [48, 27]),
-            (FsrQuality::Quality, [64, 36]),
-            (FsrQuality::UltraPerformance, [32, 18]),
-            (FsrQuality::NativeAa, SIZE),
-            (FsrQuality::Balanced, [56, 31]),
-        ] {
-            settings.fsr_quality = quality;
-            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            renderer.view.resize(&device, SIZE, 1., &settings);
-            let upscaled = renderer.test_fsr().expect("FSR runs").output().clone();
-            assert!(
-                previous.as_ref() != Some(&upscaled),
-                "{method:?} {quality:?}: the context of another render size was kept"
+    let (mut scene, environment) = scene(&device, &queue);
+    let mut settings = Settings {
+        scene_resolution: settings::SceneResolution::Full,
+        antialiasing: Antialiasing::Fsr3,
+        fsr_quality: FsrQuality::Performance,
+        ..Settings::default()
+    };
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    let output = view::targets::target(&device, "FSR frame", SIZE, shading::gbuffer::COLOR);
+    let mut previous: Option<wgpu::TextureView> = None;
+    // Larger and smaller in turn.
+    for (quality, render) in [
+        (FsrQuality::Performance, [48, 27]),
+        (FsrQuality::Quality, [64, 36]),
+        (FsrQuality::UltraPerformance, [32, 18]),
+        (FsrQuality::NativeAa, SIZE),
+        (FsrQuality::Balanced, [56, 31]),
+    ] {
+        settings.fsr_quality = quality;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        renderer.view.resize(&device, SIZE, 1., &settings);
+        let upscaled = renderer.test_fsr().expect("FSR runs").output().clone();
+        assert!(
+            previous.as_ref() != Some(&upscaled),
+            "{quality:?}: the context of another render size was kept"
+        );
+        let observed = observe(&renderer);
+        for index in 0..2 {
+            render_frame(
+                (&device, &queue),
+                &mut renderer,
+                (&mut scene, environment),
+                &settings,
+                &output,
+                (index, 16.),
+                None,
             );
-            let observed = observe(&renderer);
-            for index in 0..2 {
-                render_frame(
-                    (&device, &queue),
-                    &mut renderer,
-                    (&mut scene, environment),
-                    &settings,
-                    &output,
-                    (index, 16.),
-                    None,
-                );
-            }
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            if let Some(error) = pollster::block_on(scope.pop()) {
-                panic!("{method:?} {quality:?}: {error}");
-            }
-            assert_eq!(
-                renderer.view.antialiasing_in_effect(&settings),
-                method,
-                "{quality:?}: {:?}",
-                renderer.view.fsr_error()
-            );
-            assert!(
-                renderer.test_fsr().unwrap().output() == &upscaled,
-                "{method:?} {quality:?}: a resize that changed nothing made the context again"
-            );
-            let observed = observed.borrow();
-            for target in [
-                "DilatedDepth",
-                "DilatedVelocity",
-                "ReconstructedPrevNearestDepth",
-            ] {
-                let extents = observed.extents(|_, name| name.contains(target));
-                assert!(
-                    !extents.is_empty(),
-                    "{method:?} {quality:?}: no job bound {target}"
-                );
-                assert!(
-                    extents.iter().all(|&extent| extent == render),
-                    "{method:?} {quality:?}: {target} is {:?}, the render size {render:?}",
-                    extents[0]
-                );
-            }
-            assert_eq!(
-                observed.extents(|binding, _| binding == "rw_upscaled_output"),
-                [SIZE; 2],
-                "{method:?} {quality:?}: one upscale a frame, to the scene size"
-            );
-            previous = Some(upscaled);
         }
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            panic!("{quality:?}: {error}");
+        }
+        assert_eq!(
+            renderer.view.antialiasing_in_effect(&settings),
+            Antialiasing::Fsr3,
+            "{quality:?}: {:?}",
+            renderer.view.fsr_error()
+        );
+        assert!(
+            renderer.test_fsr().unwrap().output() == &upscaled,
+            "{quality:?}: a resize that changed nothing made the context again"
+        );
+        let observed = observed.borrow();
+        for target in [
+            "DilatedDepth",
+            "DilatedVelocity",
+            "ReconstructedPrevNearestDepth",
+        ] {
+            let extents = observed.extents(|_, name| name.contains(target));
+            assert!(!extents.is_empty(), "{quality:?}: no job bound {target}");
+            assert!(
+                extents.iter().all(|&extent| extent == render),
+                "{quality:?}: {target} is {:?}, the render size {render:?}",
+                extents[0]
+            );
+        }
+        assert_eq!(
+            observed.extents(|binding, _| binding == "rw_upscaled_output"),
+            [SIZE; 2],
+            "{quality:?}: one upscale a frame, to the scene size"
+        );
+        previous = Some(upscaled);
     }
 }
 
@@ -805,109 +745,106 @@ fn an_fsr_frame_nothing_marks_binds_no_masks_and_upscales_as_with_clear_ones() {
     let mask = |binding: &str, _: &str| {
         binding == "r_reactive_mask" || binding == "r_transparency_and_composition_mask"
     };
-    for method in [Antialiasing::Fsr2, Antialiasing::Fsr3] {
-        let settings = Settings {
-            scene_resolution: settings::SceneResolution::Full,
-            antialiasing: method,
-            fsr_quality: FsrQuality::Quality,
-            ..Settings::default()
-        };
-        let render = [64, 36];
-        let output = view::targets::target(&device, "FSR frame", SIZE, shading::gbuffer::COLOR);
-        // Each frame's upscaled image, with a glow behind the camera where
-        // `marked`.
-        let frames = |marked: bool| {
-            let (mut scene, environment) = scene(&device, &queue);
-            if marked {
-                // Six metres behind every eye of the frames, facing away.
-                let behind = glam::Vec3::new(2.4, 2., 3.3) * 2.;
-                let glow = [[0., 0.], [1., 0.], [0., 1.]].map(|[x, y]| effects::Glow {
-                    position: (behind + glam::Vec3::new(x, y, 0.)).to_array(),
-                    color: [4., 2., 1., 0.5],
-                    kind: effects::GlowKind::Uniform,
-                    soft_distance: 0.,
-                });
-                scene.update_effects(&device, &queue, &glow).unwrap();
-            }
-            let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
-            let mut timing = crate::timing::GpuTiming::new(&device, &queue);
-            if timing.is_none() {
-                eprintln!("the adapter has no timestamp queries: the passes run go unchecked");
-            }
-            let observed = observe(&renderer);
-            let mut images = Vec::new();
-            for index in 0..3 {
-                if let Some(timing) = &mut timing {
-                    let _ = timing.begin_frame(&device, &queue);
-                }
-                render_frame(
-                    (&device, &queue),
-                    &mut renderer,
-                    (&mut scene, environment),
-                    &settings,
-                    &output,
-                    (index, 16.),
-                    timing.as_mut(),
-                );
-                assert_eq!(
-                    renderer.view.antialiasing_in_effect(&settings),
-                    method,
-                    "{:?}",
-                    renderer.view.fsr_error()
-                );
-                let what = format!("{method:?} frame {index}, marked {marked}");
-                let targets = renderer.targets();
-                assert_eq!(targets.temporal_masks().is_some(), marked, "{what}: bound");
-                assert_eq!(
-                    targets.held_temporal_masks().is_some(),
-                    marked,
-                    "{what}: held"
-                );
-                for texels in targets
-                    .temporal_masks()
-                    .into_iter()
-                    .flatten()
-                    .map(|mask| test_support::read(&device, &queue, mask.texture(), 1))
-                {
-                    assert!(texels.iter().all(|&v| v == 0), "{what}: a mask is marked");
-                }
-                let bound = std::mem::take(&mut observed.borrow_mut().textures);
-                let bound = Observed {
-                    textures: bound,
-                    constants: Vec::new(),
-                }
-                .extents(mask);
-                assert!(!bound.is_empty(), "{what}: FSR read no masks");
-                let expected = if marked { render } else { [1, 1] };
-                assert!(
-                    bound.iter().all(|&extent| extent == expected),
-                    "{what}: FSR read masks of {:?}",
-                    bound[0]
-                );
-                if let Some(timing) = &mut timing {
-                    let passes = passes_run(&device, &queue, timing);
-                    assert_eq!(
-                        passes.contains(&"transparent"),
-                        marked,
-                        "{what}: {passes:?}"
-                    );
-                }
-                let upscaled = renderer.test_fsr().unwrap().output().texture();
-                images.push(test_support::read(&device, &queue, upscaled, 8));
-            }
-            images
-        };
-        let (plain, cleared) = (frames(false), frames(true));
-        for (index, (plain, cleared)) in plain.iter().zip(&cleared).enumerate() {
-            assert!(
-                plain.chunks(2).any(|half| half != [0, 0]),
-                "{method:?} frame {index}: FSR upscaled nothing"
-            );
-            assert!(
-                plain == cleared,
-                "{method:?} frame {index}: without masks FSR upscaled another image than with \
-                 clear ones"
-            );
+    let settings = Settings {
+        scene_resolution: settings::SceneResolution::Full,
+        antialiasing: Antialiasing::Fsr3,
+        fsr_quality: FsrQuality::Quality,
+        ..Settings::default()
+    };
+    let render = [64, 36];
+    let output = view::targets::target(&device, "FSR frame", SIZE, shading::gbuffer::COLOR);
+    // Each frame's upscaled image, with a glow behind the camera where
+    // `marked`.
+    let frames = |marked: bool| {
+        let (mut scene, environment) = scene(&device, &queue);
+        if marked {
+            // Six metres behind every eye of the frames, facing away.
+            let behind = glam::Vec3::new(2.4, 2., 3.3) * 2.;
+            let glow = [[0., 0.], [1., 0.], [0., 1.]].map(|[x, y]| effects::Glow {
+                position: (behind + glam::Vec3::new(x, y, 0.)).to_array(),
+                color: [4., 2., 1., 0.5],
+                kind: effects::GlowKind::Uniform,
+                soft_distance: 0.,
+            });
+            scene.update_effects(&device, &queue, &glow).unwrap();
         }
+        let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+        let mut timing = crate::timing::GpuTiming::new(&device, &queue);
+        if timing.is_none() {
+            eprintln!("the adapter has no timestamp queries: the passes run go unchecked");
+        }
+        let observed = observe(&renderer);
+        let mut images = Vec::new();
+        for index in 0..3 {
+            if let Some(timing) = &mut timing {
+                let _ = timing.begin_frame(&device, &queue);
+            }
+            render_frame(
+                (&device, &queue),
+                &mut renderer,
+                (&mut scene, environment),
+                &settings,
+                &output,
+                (index, 16.),
+                timing.as_mut(),
+            );
+            assert_eq!(
+                renderer.view.antialiasing_in_effect(&settings),
+                Antialiasing::Fsr3,
+                "{:?}",
+                renderer.view.fsr_error()
+            );
+            let what = format!("FSR3 frame {index}, marked {marked}");
+            let targets = renderer.targets();
+            assert_eq!(targets.temporal_masks().is_some(), marked, "{what}: bound");
+            assert_eq!(
+                targets.held_temporal_masks().is_some(),
+                marked,
+                "{what}: held"
+            );
+            for texels in targets
+                .temporal_masks()
+                .into_iter()
+                .flatten()
+                .map(|mask| test_support::read(&device, &queue, mask.texture(), 1))
+            {
+                assert!(texels.iter().all(|&v| v == 0), "{what}: a mask is marked");
+            }
+            let bound = std::mem::take(&mut observed.borrow_mut().textures);
+            let bound = Observed {
+                textures: bound,
+                constants: Vec::new(),
+            }
+            .extents(mask);
+            assert!(!bound.is_empty(), "{what}: FSR read no masks");
+            let expected = if marked { render } else { [1, 1] };
+            assert!(
+                bound.iter().all(|&extent| extent == expected),
+                "{what}: FSR read masks of {:?}",
+                bound[0]
+            );
+            if let Some(timing) = &mut timing {
+                let passes = passes_run(&device, &queue, timing);
+                assert_eq!(
+                    passes.contains(&"transparent"),
+                    marked,
+                    "{what}: {passes:?}"
+                );
+            }
+            let upscaled = renderer.test_fsr().unwrap().output().texture();
+            images.push(test_support::read(&device, &queue, upscaled, 8));
+        }
+        images
+    };
+    let (plain, cleared) = (frames(false), frames(true));
+    for (index, (plain, cleared)) in plain.iter().zip(&cleared).enumerate() {
+        assert!(
+            plain.chunks(2).any(|half| half != [0, 0]),
+            "FSR3 frame {index}: FSR upscaled nothing"
+        );
+        assert!(
+            plain == cleared,
+            "FSR3 frame {index}: without masks FSR upscaled another image than with clear ones"
+        );
     }
 }

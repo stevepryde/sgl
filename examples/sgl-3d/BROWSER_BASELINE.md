@@ -71,11 +71,11 @@ changes the render-resolution/quality tradeoff, so report it separately from
 an identical-settings renderer before/after comparison. FSR is not
 selected.
 
-`--aa fsr2` or `--aa fsr3` (default `taa`) with
+`--aa fsr3` (default `taa`) with
 `--fsr-quality native|quality|balanced|performance|ultra` (default `native`)
 selects the antialiasing; the report's `antialiasing` gives the one in effect
 and `fsr_error`, `fsr_resource_set` the port's resource set, and
-`gpu.passes` its `FSR2` or `FSR3` group. `--fsr-set core` requests the
+`gpu.passes` its `FSR3` group. `--fsr-set core` requests the
 device without the browser's `texture-formats-tier2`, so FSR runs on the
 port's core set as it does in a browser without that feature. In a browser
 the group leaves out two full-resolution transfer passes that both of the

@@ -87,7 +87,7 @@ fn resolved_virtual_points_preserve_reflected_ray_length() {
             range: super::RANGE,
             previous_near: 0.1,
             fade: 0.1,
-            padding: [0; 2],
+            jitter_delta: [0.; 2],
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
@@ -928,7 +928,7 @@ fn listed_rays(
             range: super::RANGE,
             previous_near: 0.1,
             fade: crate::stages::reflections::velvet::ROUGHNESS_FADE,
-            padding: [0; 2],
+            jitter_delta: [0.; 2],
         }),
     );
     let mut classify =
@@ -1019,7 +1019,7 @@ fn traced_pixels(
                 range: super::RANGE,
                 previous_near: 0.1,
                 fade: 0.,
-                padding: [0; 2],
+                jitter_delta: [0.; 2],
             }),
             usage: wgpu::BufferUsages::UNIFORM,
         },
@@ -2007,7 +2007,7 @@ fn upsampled_plane(
             range: super::RANGE,
             previous_near: 0.1,
             fade: 0.1,
-            padding: [0; 2],
+            jitter_delta: [0.; 2],
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
@@ -2714,5 +2714,283 @@ fn the_far_side_of_a_silhouette_on_a_steep_plane_keeps_its_own_reflection() {
     assert!(
         taken.is_empty(),
         "floor pixels beside a nearer surface on a steep plane took its reflection: {taken:#?}"
+    );
+}
+
+// Reproduces D-115's roughness-0.3 metal floor reflecting an unlit bright panel
+// through world-space reflections alone, measuring:
+// (a) unbiased mean radiance on the settled floor, and
+// (b) stationary frame-to-frame luminance variation (D-115's 11.2% metric)
+//     and per-pixel temporal RMS.
+#[test]
+fn rough_floor_world_reflections_are_unbiased_and_low_variance() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let size = [128, 128];
+    let mut scene = Scene::new(&device, &queue);
+    // Roughness 0.3 metal floor (matching D-115's 11.2% variation case).
+    test_support::add_static(
+        &device,
+        &queue,
+        &mut scene,
+        plane([-20., 20.], [-20., 20.], 0., 1., 1., 0.3),
+    );
+    // A finite bright unlit panel of radiance 4.0 above and ahead of the
+    // camera's view frustum (strictly off screen so SSR misses it and world
+    // rays alone supply the reflection), with roughness 0.3 GGX rays straddling
+    // its edges to produce realistic 1-spp reflection noise.
+    let mut panel_asset = wall();
+    panel_asset.materials[0].base = [4., 4., 4., 1.];
+    let panel_model = scene.add_asset(&device, &queue, panel_asset).unwrap().model;
+    scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                pose: Mat4::from_scale_rotation_translation(
+                    Vec3::new(3.5, 4.0, 0.5),
+                    glam::Quat::IDENTITY,
+                    Vec3::new(0., 5.5, -7.5),
+                ),
+                ..InstanceState::new(panel_model)
+            },
+            Mobility::Static,
+        )
+        .unwrap();
+    let eye = Vec3::new(0., 2.2, 0.0);
+    let mut input = FrameInput::new(Camera {
+        view: glam::camera::rh::view::look_at_mat4(eye, eye + Vec3::new(0., -1., -1.), Vec3::Y),
+        projection: crate::perspective(0.9, size[0] as f32 / size[1] as f32, 0.1),
+        eye,
+    });
+    input.backdrop = Backdrop::Color([0.; 3]);
+    input.hemisphere_light.intensity = 0.;
+    input.diffuse_environment.intensity = 0.;
+    input.reflection_environment.intensity = 0.;
+    let settings = Settings {
+        antialiasing: settings::Antialiasing::Off,
+        bloom: settings::Bloom::Off,
+        atmosphere: false,
+        screen_space_reflections: settings::ScreenSpaceReflections::Half,
+        reflection_method: settings::ReflectionMethod::Velvet,
+        world_space_reflections: settings::WorldSpaceReflections::All,
+        ..Settings::default()
+    };
+    let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+    let mut render_frame = |renderer: &mut TestRenderer, cut: bool| {
+        input.camera_cut = cut;
+        let output = crate::view::targets::target(
+            &device,
+            "rough world reflections",
+            size,
+            crate::shading::gbuffer::COLOR,
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render(
+            &device,
+            &queue,
+            &mut encoder,
+            &mut scene,
+            &input,
+            &settings,
+            &output,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        renderer.finish_frame(&mut scene);
+    };
+    // Warm up 40 frames (matching D-115).
+    for frame in 0..40 {
+        render_frame(&mut renderer, frame == 0);
+    }
+    // Observe 32 settled frames: both composite luminance and raw trace hits.
+    const FRAMES: usize = 32;
+    let mut frames_lum: Vec<Vec<f32>> = Vec::with_capacity(FRAMES);
+    let mut raw_sum = vec![0.0f64; ((size[0] / 2) * (size[1] / 2)) as usize];
+    for _ in 0..FRAMES {
+        render_frame(&mut renderer, false);
+        frames_lum.push(composite(&device, &queue, &renderer));
+        let (raw_tex, _) = renderer
+            .world_reflections()
+            .expect("world reflections ran")
+            .test_radiance();
+        let raw_bytes = test_support::read(&device, &queue, raw_tex.texture(), 8);
+        for (slot, chunk) in raw_sum.iter_mut().zip(raw_bytes.chunks_exact(8)) {
+            *slot += f64::from(test_support::half(&chunk[0..2]));
+        }
+    }
+    let pixels = (size[0] * size[1]) as usize;
+    let mut mean_per_pixel = vec![0.0f64; pixels];
+    for frame in &frames_lum {
+        for (m, &v) in mean_per_pixel.iter_mut().zip(frame) {
+            *m += f64::from(v) / FRAMES as f64;
+        }
+    }
+    // Active reflection region: interior pixels receiving meaningful reflection.
+    let active: Vec<usize> = (8..(size[1] - 8))
+        .flat_map(|y| (8..(size[0] - 8)).map(move |x| (y * size[0] + x) as usize))
+        .filter(|&i| mean_per_pixel[i] > 0.25)
+        .collect();
+    assert!(
+        active.len() > 200,
+        "expected active rough-reflection pixels, got {}",
+        active.len()
+    );
+    let region_mean = active.iter().map(|&i| mean_per_pixel[i]).sum::<f64>() / active.len() as f64;
+    let raw_region_mean = raw_sum
+        .iter()
+        .copied()
+        .filter(|&v| v / FRAMES as f64 > 0.25)
+        .map(|v| v / FRAMES as f64)
+        .sum::<f64>()
+        / raw_sum
+            .iter()
+            .filter(|&&v| v / FRAMES as f64 > 0.25)
+            .count()
+            .max(1) as f64;
+    let mut frame_delta_sum = 0.0f64;
+    for t in 1..FRAMES {
+        for &i in &active {
+            frame_delta_sum += f64::from((frames_lum[t][i] - frames_lum[t - 1][i]).abs());
+        }
+    }
+    let mean_frame_delta = frame_delta_sum / ((FRAMES - 1) * active.len()) as f64;
+    let variation_share = mean_frame_delta / region_mean;
+    let temporal_rms = (active
+        .iter()
+        .map(|&i| {
+            let m = mean_per_pixel[i];
+            frames_lum
+                .iter()
+                .map(|f| (f64::from(f[i]) - m).powi(2))
+                .sum::<f64>()
+                / FRAMES as f64
+        })
+        .sum::<f64>()
+        / active.len() as f64)
+        .sqrt();
+    // Dense 16x16 stratified CPU GGX reference (matching world_reflection_ggx)
+    // over a fixed interior patch of the tracing grid (x in 16..48, y in 16..48)
+    // to prove the low-discrepancy 1-spp sampler is unbiased.
+    let inv_vp = (input.camera.projection.as_dmat4() * input.camera.view.as_dmat4()).inverse();
+    let eye_d = eye.as_dvec3();
+    let box_min = glam::DVec3::new(-1.75, 3.5, -7.75);
+    let box_max = glam::DVec3::new(1.75, 7.5, -7.25);
+    let alpha = 0.3_f64 * 0.3_f64;
+    let rw = size[0] / 2;
+    let rh = size[1] / 2;
+    let mut raw_patch_sum = 0.0f64;
+    let mut ref_patch_sum = 0.0f64;
+    let mut patch_count = 0usize;
+    for ty in 16..48u32 {
+        for tx in 16..48u32 {
+            // Reconstruct floor point at the tracing block centre.
+            let uv = [
+                (f64::from(tx) + 0.5) / f64::from(rw),
+                (f64::from(ty) + 0.5) / f64::from(rh),
+            ];
+            let ndc = [uv[0] * 2. - 1., 1. - uv[1] * 2.];
+            let [a, b] = [0.25, 0.75].map(|z| {
+                let h = inv_vp * glam::DVec4::new(ndc[0], ndc[1], z, 1.);
+                h.truncate() / h.w
+            });
+            if (a.y - b.y).abs() < 1e-9 {
+                continue;
+            }
+            let pos = a + (b - a) * (a.y / (a.y - b.y));
+            if pos.x.abs() >= 19. || pos.z.abs() >= 19. {
+                continue;
+            }
+            let v_world = (eye_d - pos).normalize();
+            // Tangent basis for n = (0, 1, 0): t = (1, 0, 0), b = (0, 0, -1), n = (0, 1, 0)
+            // (world_tangent_basis(0,1,0) gives same isotropic GGX distribution).
+            let v_tan = glam::DVec3::new(v_world.x, -v_world.z, v_world.y);
+            let vh = glam::DVec3::new(alpha * v_tan.x, alpha * v_tan.y, v_tan.z).normalize();
+            let t0 = if vh.z < 0.9999 {
+                glam::DVec3::Z.cross(vh).normalize()
+            } else {
+                glam::DVec3::X
+            };
+            let t1 = vh.cross(t0);
+            let s = 0.5 + 0.5 * vh.z;
+            const GRID: u32 = 16;
+            let mut hits = 0u32;
+            for iu in 0..GRID {
+                for iv in 0..GRID {
+                    let xi_x = (f64::from(iu) + 0.5) / f64::from(GRID);
+                    let xi_y = ((f64::from(iv) + 0.5) / f64::from(GRID)) * (1.0 - 0.1);
+                    let theta = 2.0 * std::f64::consts::PI * xi_x;
+                    let r = xi_y.sqrt();
+                    let px = r * theta.cos();
+                    let py = (1.0 - s) * (1.0 - px * px).max(0.0).sqrt() + s * r * theta.sin();
+                    let pz = (1.0 - px * px - py * py).max(0.0).sqrt();
+                    let h_tan = t0 * px + t1 * py + vh * pz;
+                    let h_local =
+                        glam::DVec3::new(alpha * h_tan.x, alpha * h_tan.y, h_tan.z.max(0.0))
+                            .normalize();
+                    let h_world = glam::DVec3::new(h_local.x, h_local.z, -h_local.y);
+                    let dir = (2.0 * v_world.dot(h_world) * h_world - v_world).normalize();
+                    // Slab test against panel AABB.
+                    let mut tmin = 0.01f64;
+                    let mut tmax = 1000.0f64;
+                    let mut hit = true;
+                    for axis in 0..3 {
+                        if dir[axis].abs() < 1e-12 {
+                            if pos[axis] < box_min[axis] || pos[axis] > box_max[axis] {
+                                hit = false;
+                                break;
+                            }
+                        } else {
+                            let t1 = (box_min[axis] - pos[axis]) / dir[axis];
+                            let t2 = (box_max[axis] - pos[axis]) / dir[axis];
+                            tmin = tmin.max(t1.min(t2));
+                            tmax = tmax.min(t1.max(t2));
+                            if tmin >= tmax {
+                                hit = false;
+                                break;
+                            }
+                        }
+                    }
+                    if hit {
+                        hits += 1;
+                    }
+                }
+            }
+            let expected_radiance = 4.0 * f64::from(hits) / f64::from(GRID * GRID);
+            ref_patch_sum += expected_radiance;
+            raw_patch_sum += raw_sum[(ty * rw + tx) as usize] / FRAMES as f64;
+            patch_count += 1;
+        }
+    }
+    let raw_patch_mean = raw_patch_sum / patch_count.max(1) as f64;
+    let ref_patch_mean = ref_patch_sum / patch_count.max(1) as f64;
+    let rel_bias = (raw_patch_mean - ref_patch_mean).abs() / ref_patch_mean.max(1e-6);
+    let _ = gpu;
+    eprintln!(
+        "rough floor r=0.3 ({} active px): region_mean={region_mean:.4}, raw_mean={raw_region_mean:.4}, \
+         patch_raw={raw_patch_mean:.4} vs dense_ref={ref_patch_mean:.4} (rel_bias={:.2}%), \
+         frame_variation={:.2}%, temporal_rms={temporal_rms:.4}",
+        active.len(),
+        rel_bias * 100.0,
+        variation_share * 100.0
+    );
+    assert!(
+        rel_bias < 0.04,
+        "rough floor 1-spp GGX sampler biased vs dense reference: raw={raw_patch_mean:.4}, ref={ref_patch_mean:.4}"
+    );
+    assert!(
+        region_mean > 0.5,
+        "reflection energy missing: region_mean={region_mean:.4}"
+    );
+    assert!(
+        variation_share < 0.025,
+        "rough floor frame-to-frame variation too high: {:.2}%",
+        variation_share * 100.0
+    );
+    assert!(
+        temporal_rms < 0.075,
+        "rough floor stationary temporal RMS too high: {temporal_rms:.4}"
     );
 }

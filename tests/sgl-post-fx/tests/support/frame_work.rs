@@ -60,7 +60,6 @@ fn resolve(
             depth_buffer_srv: frame.depth,
             motion_vectors_srv: frame.motion,
             responsive_masks: &[],
-            neighborhood_motion: None,
             taa_attribs: &TemporalAntiAliasingAttribs::default(),
             accumulation_buffer_idx: 0,
             pass_timestamps: None,
@@ -214,7 +213,6 @@ fn a_frame_draws_only_the_passes_its_effects_read() {
                 depth_buffer_srv: &depth_buffer,
                 motion_vectors_srv: &motion,
                 responsive_masks: &[],
-                neighborhood_motion: None,
                 taa_attribs: &TemporalAntiAliasingAttribs::default(),
                 accumulation_buffer_idx: 0,
                 pass_timestamps: Some(&record),
@@ -527,13 +525,14 @@ fn taa_a_still_picture_resolves_to_itself() {
 // input); the next frame is black but for one white texel, and nothing
 // moves. In the blend space c / (1 + c) white is s = 0.5. A pixel whose 3x3
 // neighbourhood holds that texel has eight samples of 0 and one of s: mean
-// s / 9, standard deviation s 2 sqrt(2) / 9, so its box (one deviation at
-// this height, DFX-14) ends at s (1 + 2 sqrt(2)) / 9 = 0.4254 s, under the
-// min/max box's s / 2, and the white history is clipped to that end. The
-// first resolve keeps half of its history (confidence 0.5): the eight
-// neighbours blend 0 with it and the texel itself blends s. Every other
-// pixel's neighbourhood is black, which clips its history to black. The
-// stores round by 0.05% each.
+// s / 9, standard deviation s 2 sqrt(2) / 9, so its 1.25-sigma variance box
+// reaches s (1 + 2.5 sqrt(2)) / 9 = 0.50395 s, intersected with Filament's
+// soft min/max box mix(CrossMax, BoxMax, 0.5): s on the pixel and its four
+// edge neighbours (leaving 0.50395 s), and 0.5 s on the four diagonal
+// corners (clamping to 0.5 s). The first resolve keeps half of its history
+// (confidence 0.5): the eight neighbours blend 0 with it and the texel
+// itself blends s. Every other pixel's neighbourhood is black, which clips
+// its history to black. The stores round by 0.05% each.
 #[test]
 fn taa_clips_history_to_the_3x3_neighbourhoods_box() {
     let Some((device, queue)) = device() else {
@@ -563,17 +562,22 @@ fn taa_clips_history_to_the_3x3_neighbourhoods_box() {
         &[frame(&white), frame(&one_texel)],
     );
     let s = 0.5f64;
-    let clipped = s * (1.0 + 2.0 * 2f64.sqrt()) / 9.0;
+    let clipped_cross = s * (1.0 + 2.5 * 2f64.sqrt()) / 9.0;
+    let clipped_corner = clipped_cross.min(0.5 * s);
     let linear = |blend: f64| (blend / (1.0 - blend)) as f32;
-    let beside = linear(0.5 * clipped);
-    let own = linear(0.5 * (s + clipped));
+    let beside_cross = linear(0.5 * clipped_cross);
+    let beside_corner = linear(0.5 * clipped_corner);
+    let own = linear(0.5 * (s + clipped_cross));
     for y in 0..SIZE[1] {
         for x in 0..SIZE[0] {
             let resolved = texels[texel(x, y)];
-            let reach = x.abs_diff(lit[0]).max(y.abs_diff(lit[1]));
-            let expected = match reach {
-                0 => own,
-                1 => beside,
+            let dx = x.abs_diff(lit[0]);
+            let dy = y.abs_diff(lit[1]);
+            let reach = dx.max(dy);
+            let expected = match (reach, dx + dy) {
+                (0, _) => own,
+                (1, 1) => beside_cross,
+                (1, 2) => beside_corner,
                 _ => 0.0,
             };
             for value in &resolved[..3] {

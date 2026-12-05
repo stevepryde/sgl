@@ -196,11 +196,6 @@ impl TestRenderer {
         self.view.reflections.world()
     }
 
-    /// The motion reach's cached bind group sets, while TAA runs.
-    pub(crate) fn reach_groups(&self) -> Option<usize> {
-        self.view.antialiasing.reach_groups()
-    }
-
     /// The motion-blurred frame, once motion blur has run.
     pub(crate) fn motion_blurred(&self) -> Option<&wgpu::TextureView> {
         self.view.motion_blur.output()
@@ -244,7 +239,7 @@ impl TestRenderer {
             settings,
             &input,
             super::effective::SceneContent::of(scene, &input),
-            shared.device(None, view.cull.occlusion_supported()),
+            shared.device(false, view.cull.occlusion_supported()),
         );
         shared.pipelines.specialise(effective.layers, scene);
         let history = view.begin_history(scene, &input);

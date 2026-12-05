@@ -1146,8 +1146,9 @@ fn the_low_quality_takes_its_camera_shadows_with_one_hardware_tap() {
     let Some(mut harness) = Harness::new() else {
         return;
     };
-    // Castaño's kernel at High, where TAA would take the spiral.
+    // Castaño's fixed 9-tap Gaussian kernel at High (soft shadows off).
     harness.settings.antialiasing = Antialiasing::Off;
+    harness.settings.soft_shadows = crate::settings::SoftShadows::Off;
     let (mut scene, light, _, _) = cached_scene(&mut harness);
     let input = input();
     // The blocker's edge at z = 0.6, 2 m from the light, falls at z = 1.2 on
@@ -3226,5 +3227,70 @@ fn the_local_atlas_is_drawn_only_while_something_reads_it() {
         light,
         &[(BEHIND_STATIC, 0.), (BEHIND_MOVING, 0.)],
         "diffuse transmission",
+    );
+}
+
+// A local soft shadow (both spot and point cube) must have exact zero
+// per-frame variance at individual pixels across 16 consecutive TAA frames
+// as `frame_count` advances 0..15.
+#[test]
+fn local_soft_shadows_are_temporally_invariant_across_frames() {
+    let Some(mut harness) = soft_harness(true) else {
+        return;
+    };
+    let (mut scene, _) = scene(&harness, edge_world(3., glam::Quat::IDENTITY, Vec3::ZERO));
+    let (device, queue) = (harness.device.clone(), harness.queue.clone());
+    let spot = scene.add_light(&device, &queue, spot_above(0.2)).unwrap();
+    let point_light = scene
+        .add_light(
+            &device,
+            &queue,
+            Light {
+                shape: LightShape::Point { radius: 0.2 },
+                ..point(Vec3::new(0., 4., 0.), 9.)
+            },
+        )
+        .unwrap();
+    let mut frame_in = soft_input();
+    frame_in.camera_cut = false;
+    let queries: Vec<_> = (0..64u32)
+        .map(|i| (Vec3::new(0.1, 0., 0.), Vec3::Y, [i % 8, i / 8]))
+        .collect();
+    let mut base_spot: Option<Vec<f32>> = None;
+    let mut base_point: Option<Vec<f32>> = None;
+    let mut max_spot_delta = 0.0_f32;
+    let mut max_point_delta = 0.0_f32;
+    for _ in 0..16 {
+        harness.frame(&mut scene, &frame_in);
+        let s = harness.pixel_visibility(spot, &queries, Seen::Camera, Side::Own);
+        let p = harness.pixel_visibility(point_light, &queries, Seen::Camera, Side::Own);
+        if let Some(base) = &base_spot {
+            for (&v, &b) in s.iter().zip(base) {
+                max_spot_delta = max_spot_delta.max((v - b).abs());
+            }
+        } else {
+            base_spot = Some(s);
+        }
+        if let Some(base) = &base_point {
+            for (&v, &b) in p.iter().zip(base) {
+                max_point_delta = max_point_delta.max((v - b).abs());
+            }
+        } else {
+            base_point = Some(p);
+        }
+    }
+    let spot_mean = base_spot.as_ref().unwrap().iter().sum::<f32>() / 64.;
+    let point_mean = base_point.as_ref().unwrap().iter().sum::<f32>() / 64.;
+    assert!(
+        (0.05..0.95).contains(&spot_mean) && (0.05..0.95).contains(&point_mean),
+        "receivers must sit inside the penumbra: spot={spot_mean:.4}, point={point_mean:.4}"
+    );
+    assert_eq!(
+        max_spot_delta, 0.0,
+        "spot soft PCSS must have exact zero per-frame variance"
+    );
+    assert_eq!(
+        max_point_delta, 0.0,
+        "point cube soft PCSS must have exact zero per-frame variance"
     );
 }

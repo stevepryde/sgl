@@ -199,7 +199,7 @@ fn a_fsr_fallback_does_not_compare_different_sized_frame_targets() {
     input.diffuse_environment.intensity = 0.;
     input.backdrop = Backdrop::Color([0.; 3]);
     let mut settings = Settings {
-        antialiasing: Antialiasing::Fsr2,
+        antialiasing: Antialiasing::Fsr3,
         fsr_quality: crate::settings::FsrQuality::Quality,
         bloom: Bloom::Off,
         atmosphere: false,
@@ -208,7 +208,7 @@ fn a_fsr_fallback_does_not_compare_different_sized_frame_targets() {
     settings.diagnostics.disable.fsr = true;
     settings.diagnostics.frame_probe = true;
     let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
-    if renderer.view.antialiasing_in_effect(&settings) != Antialiasing::Fsr2 {
+    if renderer.view.antialiasing_in_effect(&settings) != Antialiasing::Fsr3 {
         return;
     }
     let output = crate::view::targets::target(

@@ -2071,3 +2071,413 @@ fn the_cascades_are_drawn_only_while_something_reads_them() {
     fixture.place_asset(leaf, false);
     assert!(draws_cascades(&mut fixture, &input, "diffuse transmission"));
 }
+
+/// Analytic visibility fraction of a uniform circular light disc occluded by a
+/// straight half-plane at normalized signed offset `u = x / W` (`-1` full
+/// shadow, `0` half-lit edge, `+1` full light).
+fn analytic_disc_visibility(u: f32) -> f32 {
+    let u = u.clamp(-1., 1.);
+    0.5 + (u * (1. - u * u).sqrt() + u.asin()) / std::f32::consts::PI
+}
+
+// Stationary directional shadow-map filtering (both High fixed Castaño '13
+// Gaussian and Soft 16-tap Vogel PCSS) must be completely frame-independent
+// even while TAA advances `frame_count` and jitters the camera over 16 frames.
+// Plausible defects: `ShadowFilter::Temporal` or `frame.frame_count` rotation
+// left in the blocker search or PCF kernel so pixels boil frame to frame.
+// Oracle: exact `max_delta == 0.0` across 16 consecutive TAA frames for every
+// individual pixel's shadow visibility, and near-zero variance in the direct
+// lit HDR target on a stationary floor inside the penumbra.
+#[test]
+fn stationary_shadow_maps_are_temporally_invariant_across_jittered_frames() {
+    const FRAMES: usize = 16;
+    const GRID: u32 = 8;
+    const PIXELS: usize = (GRID * GRID) as usize;
+    let probe_point = Vec3::new(0.10, SOFT_FLOOR, -SOFT_DEPTH);
+
+    for (label, soft) in [("high_fixed_gaussian", false), ("soft_pcss", true)] {
+        let Some(device) = test_support::device() else {
+            return;
+        };
+        let mut fixture = Fixture::with_settings(
+            device,
+            [256, 192],
+            Settings {
+                antialiasing: settings::Antialiasing::Taa,
+                bloom: settings::Bloom::Off,
+                atmosphere: false,
+                ambient_occlusion: settings::AmbientOcclusionQuality::Off,
+                contact_shadows: settings::ContactShadows::Off,
+                shadow_quality: settings::ShadowQuality::High,
+                soft_shadows: if soft {
+                    settings::SoftShadows::On
+                } else {
+                    settings::SoftShadows::Off
+                },
+                ..Settings::default()
+            },
+        );
+        // Visible floor + caster 4 m above it over x < 0, casting a 0.35 m
+        // penumbra across x = 0 under a 10° sun.
+        fixture.place(rectangle(Vec3::new(0., SOFT_FLOOR, -5.), 30., 30.), true);
+        fixture.place(
+            rectangle(Vec3::new(-15., SOFT_FLOOR + 4., -5.), 15., 30.),
+            false,
+        );
+        let input = sun_frame(Vec3::ZERO, 10.);
+
+        // Compile one compute observer that records 64 individual pixels'
+        // directional shadow visibility plus `frame.frame_count`.
+        let source = format!(
+            "{}\n@group(3) @binding(0) var<storage,read_write> output:array<f32>;\n\
+             @compute @workgroup_size(1) fn observe() {{\n\
+              let p=vec3({:?},{:?},{:?});\n\
+              let n=vec3(0.,1.,0.);\n\
+              for(var y=0u;y<{GRID}u;y++) {{\n\
+               for(var x=0u;x<{GRID}u;x++) {{\n\
+                output[y*{GRID}u+x]=directional_shadow_visibility(0u,p,n,vec2(f32(x),f32(y))+.5,SHADOW_RECEIVER_CAMERA);\n\
+               }}\n\
+              }}\n\
+              output[{PIXELS}u]=f32(frame.frame_count);\n\
+             }}\n",
+            crate::shading::lit_compute_library(),
+            probe_point.x,
+            probe_point.y,
+            probe_point.z,
+        );
+        let shader = fixture
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("temporal invariance shadow observer"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+        let out_layout =
+            fixture
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: None,
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    }],
+                });
+        let pipeline = fixture
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("temporal invariance shadow observer"),
+                layout: Some(&fixture.device.create_pipeline_layout(
+                    &wgpu::PipelineLayoutDescriptor {
+                        label: None,
+                        bind_group_layouts: &[
+                            Some(fixture.renderer.test_lit_layout()),
+                            Some(fixture.scene.scene_layout()),
+                            None,
+                            Some(&out_layout),
+                        ],
+                        immediate_size: 0,
+                    },
+                )),
+                module: &shader,
+                entry_point: Some("observe"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let out_buffer = fixture.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("temporal invariance shadow output"),
+            size: ((PIXELS + 1) * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let out_group = fixture
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &out_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: out_buffer.as_entire_binding(),
+                }],
+            });
+        let output_target = crate::view::targets::target(
+            &fixture.device,
+            "temporal invariance output",
+            fixture.size,
+            crate::shading::gbuffer::COLOR,
+        );
+
+        let mut baseline_vis: Option<Vec<f32>> = None;
+        let mut baseline_lit: Option<Vec<f32>> = None;
+        let mut max_vis_delta = 0.0_f32;
+        let mut max_lit_delta = 0.0_f32;
+        let mut sum_lit_delta = 0.0_f64;
+        let mut lit_delta_samples = 0usize;
+        let mut lit_floor_max = 0.0_f32;
+        // Floor pixels to inspect in the direct lit HDR target: for soft PCSS,
+        // spanning the wide 0.35 m penumbra and full-lit margin around x = 128;
+        // for High fixed Gaussian (whose edge is ~4 mm, narrower than one
+        // screen pixel), the interior shadowed and lit regions clear of the
+        // 1-pixel subpixel-antialiased edge at x = 128.
+        let floor_pixels: Vec<[u32; 2]> = if soft {
+            (136..168)
+                .flat_map(|y| (104..160).map(move |x| [x, y]))
+                .collect()
+        } else {
+            (136..168)
+                .flat_map(|y| (96..120).chain(136..160).map(move |x| [x, y]))
+                .collect()
+        };
+
+        for frame_idx in 0..FRAMES {
+            let mut encoder = fixture.device.create_command_encoder(&Default::default());
+            fixture.renderer.render(
+                &fixture.device,
+                &fixture.queue,
+                &mut encoder,
+                &mut fixture.scene,
+                &input,
+                &fixture.settings,
+                &output_target,
+                None,
+            );
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, fixture.renderer.test_camera_lit(), &[]);
+                pass.set_bind_group(1, &fixture.scene.scene_group, &[]);
+                pass.set_bind_group(3, &out_group, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            fixture.queue.submit([encoder.finish()]);
+            fixture.renderer.finish_frame(&mut fixture.scene);
+
+            let words = test_support::read_words(&fixture.device, &fixture.queue, &out_buffer);
+            let values: Vec<f32> = words.into_iter().map(f32::from_bits).collect();
+            let observed_frame = values[PIXELS];
+            assert_eq!(
+                observed_frame, frame_idx as f32,
+                "{label}: frame_count must advance through 0..15"
+            );
+            let vis = &values[..PIXELS];
+            if let Some(base) = &baseline_vis {
+                for (&v, &b) in vis.iter().zip(base) {
+                    max_vis_delta = max_vis_delta.max((v - b).abs());
+                }
+            } else {
+                baseline_vis = Some(vis.to_vec());
+            }
+
+            let color = test_support::read(
+                &fixture.device,
+                &fixture.queue,
+                fixture.renderer.targets().color.texture(),
+                8,
+            );
+            let lit: Vec<f32> = floor_pixels
+                .iter()
+                .map(|&[x, y]| {
+                    let at = ((y * fixture.size[0] + x) * 8) as usize;
+                    test_support::half(&color[at..])
+                })
+                .collect();
+            for &v in &lit {
+                lit_floor_max = lit_floor_max.max(v);
+            }
+            if let Some(base) = &baseline_lit {
+                for (&v, &b) in lit.iter().zip(base) {
+                    let d = (v - b).abs();
+                    max_lit_delta = max_lit_delta.max(d);
+                    sum_lit_delta += f64::from(d);
+                    lit_delta_samples += 1;
+                }
+            } else {
+                baseline_lit = Some(lit);
+            }
+        }
+
+        let base = baseline_vis.unwrap();
+        if soft {
+            let mean = base.iter().sum::<f32>() / base.len() as f32;
+            let min_v = base.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_v = base.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                (0.55..0.85).contains(&mean),
+                "{label}: probe point must sit inside the soft penumbra (mean={mean:.4})"
+            );
+            assert!(
+                max_v - min_v > 0.01,
+                "{label}: static spatial IGN should vary across pixels (spread={:.4})",
+                max_v - min_v
+            );
+        }
+        assert_eq!(
+            max_vis_delta, 0.0,
+            "{label}: per-pixel shadow visibility must have exact zero variance across 16 TAA frames"
+        );
+        assert!(
+            lit_floor_max > 0.05,
+            "{label}: floor must be visibly lit ({lit_floor_max:.4})"
+        );
+        // Under TAA subpixel jitter, the only per-frame change in the direct
+        // lit target is subpixel geometric shift across the smooth penumbra,
+        // never temporal noise boiling. For High fixed Gaussian, interior
+        // pixels have near-zero delta (<0.5%); for 16-tap Soft PCSS across
+        // the penumbra, mean delta is <1% and worst-case single-pixel shift
+        // across 26,880 samples is bounded by ~2/16 Vogel taps (<15%).
+        let mean_lit_ratio = (sum_lit_delta / lit_delta_samples as f64) as f32 / lit_floor_max;
+        let max_lit_ratio = max_lit_delta / lit_floor_max;
+        if soft {
+            assert!(
+                mean_lit_ratio < 0.01 && max_lit_ratio < 0.15,
+                "{label}: direct lit HDR floor mean_delta={:.3}%, max_delta={:.2}% of peak {lit_floor_max:.4}",
+                mean_lit_ratio * 100.0,
+                max_lit_ratio * 100.0
+            );
+        } else {
+            assert!(
+                max_lit_ratio < 0.005,
+                "{label}: direct lit HDR floor max_delta={max_lit_delta:.5} ({:.3}% of peak {lit_floor_max:.4})",
+                max_lit_ratio * 100.0
+            );
+        }
+    }
+}
+
+// Analytic penumbra oracle: a circular sun of angular diameter `alpha` above a
+// half-plane at height `h` produces half-width `W = h * tan(alpha / 2)` and
+// visibility `V_disc(x / W) = 0.5 + (u*sqrt(1 - u^2) + asin(u)) / pi`.
+// Verifies (1) 7-point profile accuracy against `V_disc(u)`, (2) monotonic
+// widening with blocker height `h`, (3) monotonic widening with light angular
+// diameter `alpha`, and (4) identical PCSS output under `Antialiasing::Off`
+// and `Antialiasing::Taa`.
+#[test]
+fn soft_pcss_penumbra_matches_analytic_disc_and_widens_monotonically() {
+    let Some(device) = test_support::device() else {
+        return;
+    };
+    let mut fixture = soft_fixture(device, true, 4.);
+    let half_width = 4.0 * 5.0_f32.to_radians().tan();
+    let us = [-0.75_f32, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75];
+    let offsets: Vec<f32> = us.iter().map(|&u| u * half_width).collect();
+    let input = sun_frame(Vec3::ZERO, 10.);
+    let taa_profile: Vec<f32> =
+        camera_sun(&mut fixture, &input, &across_the_edge(&offsets, SOFT_DEPTH))
+            .into_iter()
+            .map(|v| v[0])
+            .collect();
+
+    // 1. Accuracy against analytic circular-disc visibility + monotonicity.
+    let mut max_err = 0.0_f32;
+    for (&u, &measured) in us.iter().zip(&taa_profile) {
+        let expected = analytic_disc_visibility(u);
+        let err = (measured - expected).abs();
+        max_err = max_err.max(err);
+        assert!(
+            err < 0.06,
+            "u={u:+.2}: measured={measured:.4}, analytic={expected:.4}, err={err:.4}"
+        );
+    }
+    for pair in taa_profile.windows(2) {
+        assert!(
+            pair[1] > pair[0],
+            "penumbra profile must be strictly monotonic: {taa_profile:?}"
+        );
+    }
+
+    // 2. Identical soft PCSS result under Antialiasing::Off (AA-independent).
+    fixture.settings.antialiasing = settings::Antialiasing::Off;
+    let off_profile: Vec<f32> =
+        camera_sun(&mut fixture, &input, &across_the_edge(&offsets, SOFT_DEPTH))
+            .into_iter()
+            .map(|v| v[0])
+            .collect();
+    for (&taa_v, &off_v) in taa_profile.iter().zip(&off_profile) {
+        assert!(
+            (taa_v - off_v).abs() < 1e-5,
+            "soft PCSS must be AA-independent: TAA={taa_v:.5}, Off={off_v:.5}"
+        );
+    }
+
+    // 3. Monotonic widening with light angular size at fixed height h = 4 m.
+    let angles = [2.0_f32, 6.0, 12.0];
+    let x_probe = 0.05_f32;
+    let mut dark_by_angle = Vec::new();
+    let mut lit_by_angle = Vec::new();
+    for &angle in &angles {
+        let frame_in = sun_frame(Vec3::ZERO, angle);
+        let obs = camera_sun(
+            &mut fixture,
+            &frame_in,
+            &across_the_edge(&[-x_probe, x_probe], SOFT_DEPTH),
+        );
+        let w = 4.0 * (angle * 0.5).to_radians().tan();
+        let exp_dark = analytic_disc_visibility(-x_probe / w);
+        let exp_lit = analytic_disc_visibility(x_probe / w);
+        assert!(
+            (obs[0][0] - exp_dark).abs() < 0.07,
+            "angle={angle}° dark side: measured={:.4}, analytic={exp_dark:.4}",
+            obs[0][0]
+        );
+        assert!(
+            (obs[1][0] - exp_lit).abs() < 0.07,
+            "angle={angle}° lit side: measured={:.4}, analytic={exp_lit:.4}",
+            obs[1][0]
+        );
+        dark_by_angle.push(obs[0][0]);
+        lit_by_angle.push(obs[1][0]);
+    }
+    assert!(
+        dark_by_angle[0] < dark_by_angle[1] && dark_by_angle[1] < dark_by_angle[2],
+        "dark-side visibility must increase monotonically with angular size: {dark_by_angle:?}"
+    );
+    assert!(
+        lit_by_angle[0] > lit_by_angle[1] && lit_by_angle[1] > lit_by_angle[2],
+        "lit-side visibility must decrease monotonically with angular size: {lit_by_angle:?}"
+    );
+
+    // 4. Monotonic widening with blocker distance (height) at fixed 10° sun.
+    let heights = [1.0_f32, 2.0, 4.0];
+    let x_h = 0.06_f32;
+    let mut dark_by_height = Vec::new();
+    let mut lit_by_height = Vec::new();
+    for &h in &heights {
+        let Some(dev) = test_support::device() else {
+            return;
+        };
+        let mut h_fixture = soft_fixture(dev, true, h);
+        let obs = camera_sun(
+            &mut h_fixture,
+            &input,
+            &across_the_edge(&[-x_h, x_h], SOFT_DEPTH),
+        );
+        let w = h * 5.0_f32.to_radians().tan();
+        let exp_dark = analytic_disc_visibility(-x_h / w);
+        let exp_lit = analytic_disc_visibility(x_h / w);
+        assert!(
+            (obs[0][0] - exp_dark).abs() < 0.07,
+            "height={h}m dark side: measured={:.4}, analytic={exp_dark:.4}",
+            obs[0][0]
+        );
+        assert!(
+            (obs[1][0] - exp_lit).abs() < 0.07,
+            "height={h}m lit side: measured={:.4}, analytic={exp_lit:.4}",
+            obs[1][0]
+        );
+        dark_by_height.push(obs[0][0]);
+        lit_by_height.push(obs[1][0]);
+    }
+    assert!(
+        dark_by_height[0] < dark_by_height[1] && dark_by_height[1] < dark_by_height[2],
+        "dark-side visibility must increase monotonically with blocker height: {dark_by_height:?}"
+    );
+    assert!(
+        lit_by_height[0] > lit_by_height[1] && lit_by_height[1] > lit_by_height[2],
+        "lit-side visibility must decrease monotonically with blocker height: {lit_by_height:?}"
+    );
+    assert!(max_err < 0.06);
+}

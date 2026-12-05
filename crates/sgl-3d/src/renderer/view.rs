@@ -373,7 +373,6 @@ impl View {
             self.hdr_effect.forget_inputs();
             self.depth_of_field.forget_inputs();
             self.motion_blur.forget_inputs();
-            self.antialiasing.forget_inputs();
         }
         let sizes = Sizes {
             render,
@@ -388,7 +387,6 @@ impl View {
         self.hdr_effect.forget_inputs();
         self.depth_of_field.forget_inputs();
         self.motion_blur.forget_inputs();
-        self.antialiasing.forget_inputs();
         self.post.resize(device, sizes, sizing.bloom_targets);
         self.transparent.resize(device, &self.targets);
         self.reflections.resize(device, render);
@@ -433,8 +431,7 @@ impl View {
         effective::antialiasing(settings, self.antialiasing.fsr_running())
     }
 
-    /// Why the FSR version selected at the last `resize` is unavailable.
-    /// Failures are retained independently for FSR2 and FSR3.
+    /// Why FSR3, when selected at the last `resize`, is unavailable.
     pub fn fsr_error(&self) -> Option<&str> {
         self.antialiasing.error()
     }

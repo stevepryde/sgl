@@ -1,9 +1,11 @@
 // The material-map provider of the Extended binding tier: samples the maps
-// only it binds (bind_material_extended.wgsl) with the view's mip bias. A
-// program composes it or material_maps_basic.wgsl, exactly one, and calls
-// it from surface_raster.wgsl alone. Each reads its map where its binding
-// samples (material_map_uv) at a fragment whose first and second UV sets are
-// `uv` and `uv1`.
+// only it binds (bind_material_extended.wgsl) with the view's mip bias
+// (neutral 0 for the clearcoat normal map so TAA/FSR negative mip bias does
+// not push normal variation past Nyquist). A program composes it or
+// material_maps_basic.wgsl, exactly one, and calls it from
+// surface_raster.wgsl alone. Each reads its map where its binding samples
+// (material_map_uv) at a fragment whose first and second UV sets are `uv`
+// and `uv1`.
 // The anisotropy map's texel.
 fn material_anisotropy_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec3<f32> {
  return material_map_sample(anisotropy_map,MATERIAL_SLOT_ANISOTROPY,material_map_uv(MATERIAL_SLOT_ANISOTROPY,uv,uv1),view.mip_bias).rgb;
@@ -17,7 +19,7 @@ fn material_coat_roughness_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
  return material_map_sample(coat_roughness_map,MATERIAL_SLOT_COAT_ROUGHNESS,material_map_uv(MATERIAL_SLOT_COAT_ROUGHNESS,uv,uv1),view.mip_bias);
 }
 fn material_coat_normal_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
- return material_map_sample(coat_normal_map,MATERIAL_SLOT_COAT_NORMAL,material_map_uv(MATERIAL_SLOT_COAT_NORMAL,uv,uv1),view.mip_bias);
+ return material_map_sample(coat_normal_map,MATERIAL_SLOT_COAT_NORMAL,material_map_uv(MATERIAL_SLOT_COAT_NORMAL,uv,uv1),0.);
 }
 fn material_iridescence_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
  return material_map_sample(iridescence_map,MATERIAL_SLOT_IRIDESCENCE,material_map_uv(MATERIAL_SLOT_IRIDESCENCE,uv,uv1),view.mip_bias);

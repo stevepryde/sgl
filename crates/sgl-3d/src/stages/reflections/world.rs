@@ -59,7 +59,7 @@ struct Params {
     range: f32,
     previous_near: f32,
     fade: f32,
-    padding: [u32; 2],
+    jitter_delta: [f32; 2],
 }
 impl Params {
     /// The stage's parameters for `camera`, whose history `frame` holds, on
@@ -76,6 +76,15 @@ impl Params {
         let [w, h] = full.map(|v| v as f32);
         let [rw, rh] = reduced.map(|v| v as f32);
         let eye = camera.camera_position;
+        let previous = frame.previous_camera.unwrap_or(frame.camera);
+        let jitter_delta = if count > 0 {
+            [
+                (previous.jitter[0] - frame.camera.jitter[0]) * 0.5,
+                (frame.camera.jitter[1] - previous.jitter[1]) * 0.5,
+            ]
+        } else {
+            [0.; 2]
+        };
         Self {
             inverse_view_projection: camera.inverse_view_proj,
             reprojection: reprojection.clip,
@@ -88,7 +97,7 @@ impl Params {
             range: RANGE,
             previous_near: reprojection.previous_near,
             fade,
-            padding: [0; 2],
+            jitter_delta,
         }
     }
 }
@@ -688,6 +697,7 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 1] {
             range,
             previous_near,
             fade,
+            jitter_delta,
         ]
     )]
 }

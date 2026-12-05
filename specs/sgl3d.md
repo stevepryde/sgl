@@ -406,7 +406,7 @@ The code's structure follows the
      near plane. Every pass after the full-resolution mask takes a pixel's
      reflection eligibility from that mask, which evaluated the predicate on
      the full-precision roughness, rather than re-testing a stored copy.
-   - Exception: the external `sp-fidelity` (FSR2 and FSR3) is a 1:1 port. It diverges
+   - Exception: the external `sp-fidelity` (FSR3) is a 1:1 port. It diverges
      from upstream only
      where wgpu or WGSL force it, to fix a known upstream bug, or by owner
      decision, each recorded in the crate's `CONFORMANCE.md`, and contains

@@ -105,9 +105,52 @@ fn FFX_DNSR_Shadows_GetDepthToleranceScale(expected_depth:f32)->f32 {
 fn FFX_DNSR_Shadows_GetViewProjectionInverse()->mat4x4<f32> {
  return traced.inverse_view_projection;
 }
+fn FFX_DNSR_Shadows_GetJitterDelta()->vec2<f32> {
+ return traced.jitter_delta;
+}
 fn FFX_DNSR_Shadows_ReadPreviousLinearDepth(idx:vec2<i32>)->f32 {
  let last=vec2<i32>(FFX_DNSR_Shadows_GetBufferDimensions())-1;
  return textureLoad(denoise_previous_depth,clamp(idx,vec2(0),last),0).x;
+}
+// The absolute difference between `expected` and the previous frame's linear
+// depth at `previous_depth_uv` (the unjittered motion reprojection shifted
+// by `traced.jitter_delta` onto the previous frame's jittered depth grid).
+// Evaluates the nearest texel (preserving silhouette boundaries against sky
+// or background) and, when all four bilinear taps are valid receivers, the
+// plane-exact bilinear depth (harmonic in linear depth under perspective,
+// where 1/Z is affine in screen UV; linear under orthographic, where Z is
+// affine and may be negative), taking the smaller discrepancy.
+fn FFX_DNSR_Shadows_PreviousDepthDifference(previous_depth_uv:vec2<f32>,expected:f32)->f32 {
+ let dims=vec2<f32>(FFX_DNSR_Shadows_GetBufferDimensions());
+ let pos=previous_depth_uv*dims-.5;
+ let base=vec2<i32>(floor(pos));
+ let f=pos-floor(pos);
+ let d00=FFX_DNSR_Shadows_ReadPreviousLinearDepth(base);
+ let d10=FFX_DNSR_Shadows_ReadPreviousLinearDepth(base+vec2(1,0));
+ let d01=FFX_DNSR_Shadows_ReadPreviousLinearDepth(base+vec2(0,1));
+ let d11=FFX_DNSR_Shadows_ReadPreviousLinearDepth(base+vec2(1,1));
+ let near_x0=select(d00,d10,f.x>=.5);
+ let near_x1=select(d01,d11,f.x>=.5);
+ let nearest=select(near_x0,near_x1,f.y>=.5);
+ var diff=select(TRACED_SKY_DEPTH,abs(nearest-expected),traced_holds_receiver(nearest));
+ if traced_holds_receiver(d00) && traced_holds_receiver(d10) && traced_holds_receiver(d01) && traced_holds_receiver(d11) {
+  let w00=(1.-f.x)*(1.-f.y);
+  let w10=f.x*(1.-f.y);
+  let w01=(1.-f.x)*f.y;
+  let w11=f.x*f.y;
+  if traced.depth_motion==0u {
+   let interp=w00*d00+w10*d10+w01*d01+w11*d11;
+   diff=min(diff,abs(interp-expected));
+  } else {
+   let min_d=min(min(d00,d10),min(d01,d11));
+   let max_d=max(max(d00,d10),max(d01,d11));
+   if min_d>0. && max_d<=min_d*2. {
+    let interp=1./(w00/d00+w10/d10+w01/d01+w11/d11);
+    diff=min(diff,abs(interp-expected));
+   }
+  }
+ }
+ return diff;
 }
 
 // Tracing pixel `did`'s linear depth, the sky's for the sky and unlit pixels, which

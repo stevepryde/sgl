@@ -89,32 +89,12 @@ pub struct RenderAttributes<'a, 'p> {
     /// own, at full strength once no pixel of the neighbourhood is marked.
     /// Empty for none; `execute` panics on more than two.
     pub responsive_masks: &'a [&'a wgpu::TextureView],
-    /// The motion within reach of each pixel, read only under
-    /// [`FeatureFlags::MOTION_ADAPTIVE_HISTORY`]; `None` for none.
-    pub neighborhood_motion: Option<NeighborhoodMotion<'a>>,
     /// TAA settings.
     pub taa_attribs: &'a TemporalAntiAliasingAttribs,
     /// Accumulation buffer index.
     pub accumulation_buffer_idx: u32,
     /// Per-pass timestamps (the upstream debug groups), when profiling.
     pub pass_timestamps: Option<&'a post_fx_context::PassTimestamps<'p>>,
-}
-
-/// The largest motion within reach of each pixel: where a surface that moves
-/// could have been a frame ago, so a pixel it has just left is still
-/// resolved as moving. Where it is at least the motion threshold (a pixel a
-/// frame, the reach of the resolve's own closest-motion search) it arms the
-/// recovery hold; slower, it changes nothing. It is never used for
-/// reprojection or the depth test.
-#[derive(Clone, Copy, Debug)]
-pub struct NeighborhoodMotion<'a> {
-    /// A view in a float format, at least the input size over `tile_size`
-    /// rounded up: texel `(x / tile_size, y / tile_size)` holds in its first
-    /// two channels a motion, in pixels of the input a frame, at least as
-    /// long as any that reaches the pixel `(x, y)`. Only its length is read.
-    pub srv: &'a wgpu::TextureView,
-    /// The input pixels along each side of a texel's tile; positive.
-    pub tile_size: u32,
 }
 
 // The upstream RENDER_TECH_COMPUTE_* names.
@@ -138,32 +118,25 @@ struct RenderTechniqueKey {
     responsive: Responsive,
 }
 
-/// The responsive inputs a resolve binds: how many masks, and the
-/// neighbourhood motion's tile, 0 for none. None outside
+/// The responsive masks a resolve binds (0..=2). None outside
 /// `MOTION_ADAPTIVE_HISTORY`, which alone reads them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 struct Responsive {
     masks: u32,
-    neighborhood_tile: u32,
 }
 
 impl Responsive {
-    fn new(flags: FeatureFlags, masks: usize, neighborhood_tile: Option<u32>) -> Self {
+    fn new(flags: FeatureFlags, masks: usize) -> Self {
         if !flags.contains(FeatureFlags::MOTION_ADAPTIVE_HISTORY) {
             return Self::default();
         }
         Self {
             masks: masks as u32,
-            neighborhood_tile: neighborhood_tile.unwrap_or(0),
         }
     }
 
     fn of(attribs: &RenderAttributes<'_, '_>, flags: FeatureFlags) -> Self {
-        Self::new(
-            flags,
-            attribs.responsive_masks.len(),
-            attribs.neighborhood_motion.map(|n| n.tile_size),
-        )
+        Self::new(flags, attribs.responsive_masks.len())
     }
 }
 
@@ -524,17 +497,15 @@ impl TemporalAntiAliasing {
         });
     }
 
-    /// Creates the resolve that binds `responsive_masks` masks (at most two)
-    /// and, with `neighborhood_tile`, a neighbourhood motion in tiles of
-    /// that size, so the first frame that binds them does not create it
-    /// while recording. `execute` creates any resolve it lacks.
+    /// Creates the resolve that binds `responsive_masks` masks (at most two),
+    /// so the first frame that binds them does not create it while recording.
+    /// `execute` creates any resolve it lacks.
     pub fn prepare_responsive_variant(
         &mut self,
         device: &wgpu::Device,
         post_fx_context: &PostFXContext,
         feature_flags: FeatureFlags,
         responsive_masks: usize,
-        neighborhood_tile: Option<u32>,
     ) {
         assert!(
             responsive_masks <= 2,
@@ -544,7 +515,7 @@ impl TemporalAntiAliasing {
             device,
             feature_flags,
             context_depth(post_fx_context),
-            Responsive::new(feature_flags, responsive_masks, neighborhood_tile),
+            Responsive::new(feature_flags, responsive_masks),
         );
     }
 
@@ -554,8 +525,7 @@ impl TemporalAntiAliasing {
     ///
     /// If `prepare_resources` was not called for the accumulation buffer, if
     /// `MOTION_ADAPTIVE_HISTORY` is set and the motion vectors have fewer
-    /// than four channels, if more than two responsive masks are given, or
-    /// if the neighbourhood motion's tile is 0 or its view too small.
+    /// than four channels, or if more than two responsive masks are given.
     pub fn execute(
         &mut self,
         render_attribs: &mut RenderAttributes<'_, '_>,
@@ -584,20 +554,6 @@ impl TemporalAntiAliasing {
             "TAA reads at most two responsive masks, not {}",
             render_attribs.responsive_masks.len()
         );
-        if let Some(neighborhood) = render_attribs.neighborhood_motion {
-            let tile = neighborhood.tile_size;
-            let size = neighborhood.srv.texture().size();
-            assert!(
-                tile > 0
-                    && size.width >= acc_buffer.width.div_ceil(tile)
-                    && size.height >= acc_buffer.height.div_ceil(tile),
-                "the neighbourhood motion, {}x{} in tiles of {tile}, does not cover {}x{}",
-                size.width,
-                size.height,
-                acc_buffer.width,
-                acc_buffer.height
-            );
-        }
         let responsive = Responsive::of(render_attribs, feature_flags);
         // The frame's own resolve, whose inputs `prepare_resources` did not
         // know: it draws only once its pipeline is there too (PROVENANCE
@@ -745,7 +701,6 @@ impl TemporalAntiAliasing {
             .or_default();
         if !both {
             let responsive_masks = responsive.masks.to_string();
-            let neighborhood_tile = responsive.neighborhood_tile.to_string();
             let flag = |flag: FeatureFlags| {
                 if feature_flags.contains(flag) {
                     "1"
@@ -779,7 +734,6 @@ impl TemporalAntiAliasing {
                     if depth.half_precision { "1" } else { "0" },
                 ),
                 ("TAA_OPTION_RESPONSIVE_MASKS", &responsive_masks),
-                ("TAA_OPTION_NEIGHBORHOOD_MOTION_TILE", &neighborhood_tile),
             ];
 
             let vs = create_shader("FullScreenTriangleVS.fx", "FullScreenTriangleVS", &[]);
@@ -811,7 +765,6 @@ impl TemporalAntiAliasing {
                 ]
                 .into_iter()
                 .chain((0..responsive.masks).map(|mask| (10 + mask, Resource::Texture)))
-                .chain((responsive.neighborhood_tile > 0).then_some((12, Resource::Texture)))
                 .collect::<Vec<_>>(),
                 &[
                     ACCUMULATED_BUFFER_FORMAT,
@@ -878,9 +831,8 @@ impl TemporalAntiAliasing {
 
         let texture = wgpu::BindingResource::TextureView;
         // On the stack (PROVENANCE.md DFX-67): the ten the resolve always
-        // binds, then its responsive inputs, at most two masks and the
-        // neighbourhood motion. The spare entries repeat the first until
-        // they are filled.
+        // binds, then at most two responsive masks. The spare entries repeat
+        // the first until they are filled.
         let camera = wgpu::BindGroupEntry {
             binding: 0,
             resource: ctx.get_camera_attribs_cb().as_entire_binding(),
@@ -928,7 +880,6 @@ impl TemporalAntiAliasing {
                 resource: texture(render_attribs.depth_buffer_srv),
             },
             camera.clone(),
-            camera.clone(),
             camera,
         ];
         let mut len = 10;
@@ -941,15 +892,6 @@ impl TemporalAntiAliasing {
             entries[len] = wgpu::BindGroupEntry {
                 binding,
                 resource: texture(mask),
-            };
-            len += 1;
-        }
-        if responsive.neighborhood_tile > 0
-            && let Some(neighborhood) = render_attribs.neighborhood_motion
-        {
-            entries[len] = wgpu::BindGroupEntry {
-                binding: 12,
-                resource: texture(neighborhood.srv),
             };
             len += 1;
         }

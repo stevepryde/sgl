@@ -30,6 +30,9 @@ struct WorldParams {
  // Width of the screen-space method's fade below its cutoff, in
  // perceptual roughness.
  fade:f32,
+ // Previous-minus-current raster jitter in +y-down UV space, aligning the
+ // depth disocclusion lookup with the previous frame's jittered depth grid.
+ jitter_delta:vec2<f32>,
 }
 @group(3) @binding(0) var world_depth:texture_depth_2d;
 @group(3) @binding(1) var world_normal:texture_2d<f32>;
@@ -174,8 +177,57 @@ fn world_fallback_share(p:vec2<i32>,confidence:f32)->f32 {
  }
  return specular_fallback_share(confidence,specular_trace_fade(roughness,sqrt(world.traced),world.fade));
 }
+// Low-discrepancy spatio-temporal sampler: a 64x64 Hilbert-curve spatial R2
+// shift (Roberts 2018 plastic constant in 32-bit fixed point) combined
+// modulo 2^32 with a permuted 2D Sobol (0, 2)-sequence in time. Zero
+// textures, zero bindings, AR-12 bounded loops.
+const WORLD_HILBERT_BITS:u32=6u;
+const WORLD_SOBOL_BITS:u32=32u;
+const WORLD_R2_STEP:vec2<u32>=vec2(0xC13FA9A9u,0x91E10DA6u);
+fn world_hilbert_index(p:vec2<u32>)->u32 {
+ var x=p.x&63u;
+ var y=p.y&63u;
+ var d=0u;
+ for (var i=0u;i<WORLD_HILBERT_BITS;i++) {
+  let s=32u>>i;
+  let rx=u32((x&s)!=0u);
+  let ry=u32((y&s)!=0u);
+  d+=s*s*((3u*rx)^ry);
+  if ry==0u {
+   if rx==1u {
+    x=63u-x;
+    y=63u-y;
+   }
+   let tmp=x;
+   x=y;
+   y=tmp;
+  }
+ }
+ return d;
+}
+fn world_sobol2(frame:u32)->vec2<u32> {
+ let pt=(frame&~3u)|((frame+(frame>>2u))&3u);
+ let x=reverseBits(pt);
+ var y=0u;
+ var v=0x80000000u;
+ var m=pt;
+ for (var bit=0u;bit<WORLD_SOBOL_BITS;bit++) {
+  if m==0u {
+   break;
+  }
+  if (m&1u)!=0u {
+   y^=v;
+  }
+  m>>=1u;
+  v^=(v>>1u);
+ }
+ return vec2(x,y);
+}
+fn world_random_bits(p:vec2<u32>,frame:u32)->vec2<u32> {
+ return world_hilbert_index(p)*WORLD_R2_STEP+world_sobol2(frame);
+}
 fn world_random(p:vec2<u32>,frame:u32)->vec2<f32> {
- return hash33_unit(vec3(p,frame)).xy;
+ return vec2<f32>(world_random_bits(p,frame)>>vec2(8u))*(1./16777216.);
 }
 // The full-resolution pixel tracing pixel `tracing` traces this frame: one
 // jitter a frame chooses which pixel of each block traces, so that

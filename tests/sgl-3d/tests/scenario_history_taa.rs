@@ -99,10 +99,16 @@ fn a_channel_flat_at_rest_leaves_the_others_alone() {
             worst.2,
             card.len()
         );
-        assert_eq!(
-            worst.0, 0.,
-            "green and blue flat at {flat} changed the resolved red by {} at frame {} pixel {:?} (O-10)",
-            worst.0, worst.1, worst.2
+        // Under YCoCg clipping, Y mixes R, G and B, so the f32 RGB->YCoCg->RGB
+        // round trip of a flat channel can differ by one binary16 rounding step
+        // (HALF_STEP, ~5e-4 vs the 0.17 excursion of an O-10 flat-channel clip
+        // defect).
+        assert!(
+            worst.0 <= HALF_STEP,
+            "green and blue flat at {flat} changed the resolved red by {} at frame {} pixel {:?} (above HALF_STEP {HALF_STEP}, O-10)",
+            worst.0,
+            worst.1,
+            worst.2
         );
     }
 }

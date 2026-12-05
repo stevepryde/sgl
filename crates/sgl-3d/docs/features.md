@@ -6,7 +6,7 @@ settings a game chooses are listed in [settings](settings.md).
 ## Platforms
 
 Native (Metal, Vulkan, DX12) and the browser (WASM + WebGPU) run the same
-features, with these exceptions. FSR2 and FSR3 run in both where the
+features, with these exceptions. FSR3 runs in both where the
 adapter has `float32-filterable` and six storage textures a stage, as
 Chrome's does on Apple silicon. A browser has no texture atomics, so the
 port keeps the reconstructed depth's atomics in a buffer; with
@@ -612,7 +612,7 @@ every one as a job for the game's worker threads
   trail.
   [Screen-space indirect light](../README.md#screen-space-indirect-light).
 - **Antialiasing**: SGL's DiligentFX-derived TAA in `sgl-post-fx`, SMAA at
-  SMAA 2.8's Low, Medium, High or Ultra preset, or AMD FSR2/FSR3.1 temporal upscaling (no frame generation).
+  SMAA 2.8's Low, Medium, High or Ultra preset, or AMD FSR3.1 temporal upscaling (no frame generation).
   [Temporal anti-aliasing](../README.md#temporal-anti-aliasing).
 - **Sharpening**: AMD's RCAS over the displayed image after tone mapping,
   once, under every antialiasing mode and spatial upscaling; the game turns

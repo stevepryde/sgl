@@ -1085,10 +1085,10 @@ fn gtao_temporal_accumulation_restarts_on_camera_cuts() {
         ),
         // Exercise both FSR's TAA fallback on a regular device and its
         // actual running path where the adapter offers the required features.
-        (test_support::device, Antialiasing::Fsr2, RenderPreset::High),
+        (test_support::device, Antialiasing::Fsr3, RenderPreset::High),
         (
             test_support::fsr_device,
-            Antialiasing::Fsr2,
+            Antialiasing::Fsr3,
             RenderPreset::High,
         ),
     ] {

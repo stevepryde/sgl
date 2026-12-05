@@ -106,7 +106,7 @@ pub(super) fn glass() -> Asset {
 
 /// A renderer running FSR at the scene size, or `None` where it cannot.
 fn fsr_renderer(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<(TestRenderer, Settings)> {
-    temporal_renderer(device, queue, settings::Antialiasing::Fsr2)
+    temporal_renderer(device, queue, settings::Antialiasing::Fsr3)
 }
 
 /// A renderer running `antialiasing`, a temporal method, at the scene size,
@@ -496,7 +496,7 @@ fn heat_distortion_marks_the_composition_mask() {
     let Some((device, queue)) = test_support::fsr_device() else {
         return;
     };
-    for antialiasing in [settings::Antialiasing::Fsr2, settings::Antialiasing::Taa] {
+    for antialiasing in [settings::Antialiasing::Fsr3, settings::Antialiasing::Taa] {
         heat_distortion_marks_the_composition_mask_under(&device, &queue, antialiasing);
     }
 }

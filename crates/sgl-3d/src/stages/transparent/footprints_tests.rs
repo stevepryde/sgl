@@ -297,7 +297,7 @@ fn a_changed_instance_marks_where_it_stood_and_stands_and_nothing_else() {
             &[LEFT],
         ),
     ];
-    let methods = [settings::Antialiasing::Taa, settings::Antialiasing::Fsr2];
+    let methods = [settings::Antialiasing::Taa, settings::Antialiasing::Fsr3];
     for method in methods {
         for (name, edit, marked) in edits {
             if method != settings::Antialiasing::Taa && !matches!(name, "removed" | "added") {

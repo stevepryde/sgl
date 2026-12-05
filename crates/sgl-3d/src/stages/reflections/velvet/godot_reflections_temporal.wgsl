@@ -27,6 +27,9 @@ struct TemporalParams {
 	// TEMPORAL_CONTINUES while history continues; clear, it resets.
 	flags: u32,
 	padding: u32,
+	// Previous-minus-current raster jitter in +y-down UV space, for depth disocclusion.
+	jitter_delta: vec2<f32>,
+	padding_jitter: vec2<f32>,
 }
 const TEMPORAL_CONTINUES: u32 = 1u;
 @group(0) @binding(0) var temporal_current: texture_2d<f32>;
@@ -55,7 +58,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 		textureStore(history_output, p, c);
 		return;
 	}
-	let view = TemporalView(params.reprojection, params.size, params.previous_near, params.near);
+	let view = TemporalView(params.reprojection, params.size, params.previous_near, params.near, params.jitter_delta);
 	// SGL3D motion of the pixel whose depth `z` is.
 	let moved = textureLoad(motion, p, 0);
 	let accumulated = temporal_accumulate(view, p, c, moved, textureLoad(reprojection, p, 0).x, z);

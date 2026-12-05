@@ -54,6 +54,8 @@ struct Params {
     seed: u32,
     depth_motion: u32,
     current: u32,
+    jitter_delta: [f32; 2],
+    padding: [f32; 2],
 }
 
 static COMMON: shading::Module = shading::Module {
@@ -464,10 +466,16 @@ impl TracedShadows {
         let [width, height] = targets.full.map(|side| side as f32);
         let [reduced_width, reduced_height] = targets.reduced.map(|side| side as f32);
         let view = &ctx.values.view;
-        // The last submitted frame's view, this frame's after a restart.
-        let previous_view = history
-            .previous_camera
-            .map_or(history.camera.view, |previous| previous.view);
+        // The last submitted frame's camera, this frame's after a restart.
+        let previous_camera = history.previous_camera.unwrap_or(history.camera);
+        let previous_view = previous_camera.view;
+        // Previous-minus-current raster jitter in +y-down UV space, matching
+        // AO and SSIL: maps this frame's jittered surface sample to where it
+        // landed in the previous frame's jittered depth buffer.
+        let jitter_delta = [
+            (previous_camera.jitter[0] - history.camera.jitter[0]) * 0.5,
+            (history.camera.jitter[1] - previous_camera.jitter[1]) * 0.5,
+        ];
         let eye = ctx.input.camera.eye;
         // The G-buffer's depth motion is the change of clip w, the view
         // depth where the projection's w row is (0, 0, -1, 0), a
@@ -493,6 +501,8 @@ impl TracedShadows {
                 seed,
                 depth_motion: u32::from(depth_motion),
                 current: run.current as u32,
+                jitter_delta,
+                padding: [0.; 2],
             }),
         );
         let current = run.current;
@@ -684,7 +694,9 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 1] {
             frame,
             seed,
             depth_motion,
-            current
+            current,
+            jitter_delta,
+            padding
         ]
     )]
 }

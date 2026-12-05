@@ -8,7 +8,7 @@ use crate::post_fx_context::{self, FrameDesc, PostFXContext};
 use crate::render_technique::BIND_GROUPS_MADE;
 use crate::screen_space_reflection::{self, ScreenSpaceReflection};
 use crate::structures::{CameraAttribs, ScreenSpaceReflectionAttribs, TemporalAntiAliasingAttribs};
-use crate::temporal_anti_aliasing::{self, NeighborhoodMotion, TemporalAntiAliasing};
+use crate::temporal_anti_aliasing::{self, TemporalAntiAliasing};
 use std::cell::Cell;
 
 fn bind_groups_made() -> usize {
@@ -56,9 +56,6 @@ fn live(instance: &wgpu::Instance) -> Live {
     }
 }
 
-/// The motion reach's tile, in input pixels.
-const TILE: u32 = 8;
-
 /// A caller's views of one size: what the effects read.
 struct Inputs {
     size: [u32; 2],
@@ -69,12 +66,11 @@ struct Inputs {
     /// Alternating frame to frame, as SGL3D's are.
     depth: [wgpu::TextureView; 2],
     masks: [wgpu::TextureView; 2],
-    reach: wgpu::TextureView,
 }
 
 impl Inputs {
     /// The textures `new` makes.
-    const TEXTURES: usize = 9;
+    const TEXTURES: usize = 8;
 
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, size: [u32; 2]) -> Self {
         let view = |size: [u32; 2], format: wgpu::TextureFormat| {
@@ -104,10 +100,6 @@ impl Inputs {
             motion: view(size, wgpu::TextureFormat::Rgba16Float),
             depth: std::array::from_fn(|_| view(size, wgpu::TextureFormat::Depth32Float)),
             masks: std::array::from_fn(|_| view(size, wgpu::TextureFormat::R8Unorm)),
-            reach: view(
-                size.map(|side| side.div_ceil(TILE)),
-                wgpu::TextureFormat::Rg16Float,
-            ),
         };
         // Defined contents: colours cleared to 0, depths to the far plane.
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -118,7 +110,6 @@ impl Inputs {
             &inputs.motion,
             &inputs.masks[0],
             &inputs.masks[1],
-            &inputs.reach,
         ] {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -267,10 +258,6 @@ impl Effects {
                 depth_buffer_srv: current,
                 motion_vectors_srv: &inputs.motion,
                 responsive_masks: &masks,
-                neighborhood_motion: Some(NeighborhoodMotion {
-                    srv: &inputs.reach,
-                    tile_size: TILE,
-                }),
                 taa_attribs: &TemporalAntiAliasingAttribs::default(),
                 accumulation_buffer_idx: 0,
                 pass_timestamps: None,

@@ -64,30 +64,26 @@ under RD-2; DiligentFX is its provenance, not a conformance contract.
 
 ### FSR upscaler selection
 
-The antialiasing stage owns one FSR adapter and one active SDK context per view, selected
-by `Antialiasing::Fsr2` or `Antialiasing::Fsr3`; these are mutually exclusive
-with TAA, SMAA and Off. Shared `FsrQuality` and `fsr_quality` controls apply
-to either version. Neither sharpens: post sharpens an FSR frame as it does
-any other (Frame item 15). Presets keep their
-existing TAA/SMAA choices. The adapter owns SDK-specific dispatch and FSR3's
-three shared scratch textures; the renderer only orders the existing stage.
-Masks, exposure, jitter, history, completion and fallback have one owner and
-one path for both versions. Changing version at `resize` destroys the old
-context and resets temporal history even when the render dimensions match.
-A failure is remembered per version, so an unavailable FSR3 does not prevent
-FSR2 from running. `graphics_device::fsr_features` requests the port's
-features for the first of its resource sets the adapter has: the SDK's own, as
-native adapters do; the SDK's formats with buffer atomics, which a browser with
-`texture-formats-tier2` grants through `sgl-webgpu`; and the core set (core
-storage formats, buffer atomics), which any browser can grant. Which runs is
-the port backend's choice from the device's features; the stage is the same,
-and each pass writes what the SDK's formats would for the permutation it runs
-(the reduced sets report no wave lanes, so they take AMD's permutations for
-hardware without 64-wide waves; [D-82](decisions.md)). `View::fsr_error`
-describes the selection from the last `View::resize`: a device without the
-core set's feature or FSR's storage textures a stage falls back to TAA. FSR3 here means
-FSR3.1 upscaling only:
-FSR frame generation is unsupported. The consumer owns surface acquisition,
+The antialiasing stage owns one FSR adapter and one active FSR3 SDK context per
+view, selected by `Antialiasing::Fsr3`; it is mutually exclusive with TAA, SMAA
+and Off. `FsrQuality` and `fsr_quality` select its render size. FSR3 does not
+sharpen: post sharpens an FSR frame as it does any other (Frame item 15).
+Presets keep their existing TAA/SMAA choices. The adapter owns FSR3 dispatch
+and its three shared scratch textures; the renderer only orders the existing
+stage. Masks, exposure, jitter, history, completion and fallback have one owner
+and one path. A failure is remembered for the view's life.
+`graphics_device::fsr_features` requests the port's features for the first of
+its resource sets the adapter has: the SDK's own, as native adapters do; the
+SDK's formats with buffer atomics, which a browser with `texture-formats-tier2`
+grants through `sgl-webgpu`; and the core set (core storage formats, buffer
+atomics), which any browser can grant. Which runs is the port backend's choice
+from the device's features; the stage is the same, and each pass writes what
+the SDK's formats would for the permutation it runs (the reduced sets report no
+wave lanes, so they take AMD's permutations for hardware without 64-wide waves;
+[D-82](decisions.md)). `View::fsr_error` describes the selection from the last
+`View::resize`: a device without the core set's feature or FSR3's six storage
+textures a stage falls back to TAA. FSR3 here means FSR3.1 upscaling only: FSR
+frame generation is unsupported. The consumer owns surface acquisition,
 UI composition, queue submission and presentation for native and browser alike.
 `View::output_encodes_srgb` exposes the post stage's selected transfer for
 consumer UI composition; the transfer-selection formula stays in `post::Output`.
@@ -850,8 +846,7 @@ Stages run in one order, written in one place in `renderer`:
    motion, at the scene size, before bloom, SMAA and tone mapping, as Bevy
    and Wicked Engine run it after TAA. Its tile and neighbourhood maximum
    passes are the shared `motion_tiles` module (`shading`, run by
-   `view::motion_tiles`), which TAA's motion reach runs too, on its own
-   targets at the render size before antialiasing (item 11).
+   `view::motion_tiles`).
 15. **Post**: bloom, then the selected tone mapping with exposure and colour
    grading, dithered to the output. Between bloom and the tone map, while
    `FrameInput::local_exposure` asks for it, post computes the frame's local
@@ -915,8 +910,8 @@ Stages run in one order, written in one place in `renderer`:
    else the scene tone mapped into an output-size target; the targets
    EASU and tone mapping write for it hold gamma 2 at 10 bits. It runs
    whichever antialiasing completed the frame, and whether EASU, a linear
-   resample or nothing brought the scene to the output size. Nothing earlier sharpens: FSR2 and FSR3 are
-   dispatched without their RCAS. It follows motion blur, bloom, tone
+   resample or nothing brought the scene to the output size. Nothing earlier sharpens: FSR3 is
+   dispatched without its RCAS. It follows motion blur, bloom, tone
    mapping, SMAA and EASU and precedes only the output transfer and the
    dither, as AMD places FSR1 after tone mapping and before noise, Bevy its
    sharpening after tone mapping, FXAA and SMAA, and Wicked Engine its

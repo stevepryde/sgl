@@ -13,10 +13,10 @@ pub enum RenderPreset {
 
 /// Preset is TAA on High and SMAA on Low. TAA is DiligentFX's temporal
 /// anti-aliasing: the frame renders with sub-pixel jitter and resolves into a
-/// history before bloom and tone mapping. FSR2 and FSR3 are mutually exclusive
-/// AMD temporal upscalers, using the
-/// [`FsrQuality`] render size; TAA replaces it where the device cannot run
-/// it ([`View::antialiasing_in_effect`](crate::View::antialiasing_in_effect)).
+/// history before bloom and tone mapping. `Fsr3` is AMD FSR3.1 temporal
+/// upscaling, using the [`FsrQuality`] render size; TAA replaces it where the
+/// device cannot run it
+/// ([`View::antialiasing_in_effect`](crate::View::antialiasing_in_effect)).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Antialiasing {
     #[default]
@@ -24,39 +24,15 @@ pub enum Antialiasing {
     Taa,
     Smaa,
     Off,
-    Fsr2,
     /// AMD FSR3.1 temporal upscaling, without frame generation.
     Fsr3,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FsrVersion {
-    Fsr2,
-    Fsr3,
-}
-impl FsrVersion {
-    pub fn index(self) -> usize {
-        match self {
-            Self::Fsr2 => 0,
-            Self::Fsr3 => 1,
-        }
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Fsr2 => "FSR2",
-            Self::Fsr3 => "FSR3",
-        }
-    }
-}
 impl Antialiasing {
-    pub(crate) fn fsr(self) -> Option<FsrVersion> {
-        match self {
-            Self::Fsr2 => Some(FsrVersion::Fsr2),
-            Self::Fsr3 => Some(FsrVersion::Fsr3),
-            _ => None,
-        }
+    pub(crate) fn is_fsr(self) -> bool {
+        self == Self::Fsr3
     }
 
-    /// The chosen method: Taa, Smaa, Off, Fsr2 or Fsr3.
+    /// The chosen method: Taa, Smaa, Off or Fsr3.
     pub fn resolve(self, low: bool) -> Self {
         match self {
             Self::Preset if low => Self::Smaa,
@@ -67,9 +43,9 @@ impl Antialiasing {
 }
 
 /// FSR's render size relative to the scene (its output): Native AA renders
-/// every scene pixel, the others are the SDK's quality modes
-/// (FSR2 or FSR3), 1.5×, 1.7×, 2× and 3× per dimension. The default is
-/// AMD's FSR sample's (`m_ScalePreset`).
+/// every scene pixel, the others are the SDK's FSR3 quality modes,
+/// 1.5×, 1.7×, 2× and 3× per dimension. The default is AMD's FSR sample's
+/// (`m_ScalePreset`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FsrQuality {
     NativeAa,

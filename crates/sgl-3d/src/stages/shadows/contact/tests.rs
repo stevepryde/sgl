@@ -879,3 +879,190 @@ fn the_mask_follows_the_render_size() {
         assert_contact_shadow(&observed, &camera, toward_sun, &format!("{size:?}"));
     }
 }
+
+// Contact shadows must be completely frame-independent: zero per-frame IGN
+// dither boiling on a stationary camera over 16 frames, both without jitter
+// (every pixel of the mask identical, max_delta == 0) and under 16 jittered
+// TAA frames (interior shadowed pixels and lit floor pixels have max_delta == 0
+// in the contact mask, and near-zero variance in the direct lit HDR target).
+#[test]
+fn contact_shadows_are_temporally_invariant_across_jittered_frames() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    // A wide, 2 cm slab on the floor (~1.2% of view depth, cleanly below
+    // BILINEAR_THRESHOLD = 2% and within SURFACE_THICKNESS = 1%) casting a
+    // wide, solid multi-pixel contact shadow toward the camera.
+    let bollard = Post {
+        side: 0.6,
+        height: 0.02,
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let mut matte_floor = floor(20.);
+    matte_floor.materials[0].roughness = 1.;
+    test_support::add_static(&device, &queue, &mut scene, matte_floor);
+    let cube = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap()
+        .model;
+    scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                pose: Mat4::from_scale_rotation_translation(
+                    bollard.half() * 2.,
+                    Quat::IDENTITY,
+                    bollard.centre(),
+                ),
+                ..InstanceState::new(cube)
+            },
+            Mobility::Static,
+        )
+        .unwrap();
+    let camera = camera(Vec3::new(0., 0.8, 1.4), Vec3::ZERO, SIZE);
+    let toward_sun = toward(8_f32.to_radians(), 210_f32.to_radians());
+    let coarse = DirectionalShadow {
+        distance: 1000.,
+        cascades: 1,
+    };
+    let input = input(camera, toward_sun, coarse, 1.);
+
+    // 1. Unjittered stationary sequence over 16 frames: byte-exact invariance
+    // across the entire contact mask and lit target.
+    let reference = {
+        let off_settings = settings(ContactShadows::Medium);
+        let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &off_settings);
+        let first = render(gpu, &mut renderer, &mut scene, &input, &off_settings);
+        let mut max_mask_delta: u8 = 0;
+        let mut max_lit_delta: f32 = 0.;
+        let mut diff_pixels = 0usize;
+        let mut first_diff = None;
+        for f_idx in 1..16 {
+            let next = render(gpu, &mut renderer, &mut scene, &input, &off_settings);
+            for y in 0..SIZE[1] {
+                for x in 0..SIZE[0] {
+                    let a = first.mask([x, y]);
+                    let b = next.mask([x, y]);
+                    let d = a.abs_diff(b);
+                    if d > 0 {
+                        diff_pixels += 1;
+                        if first_diff.is_none() {
+                            first_diff = Some((f_idx, x, y, a, b));
+                        }
+                    }
+                    max_mask_delta = max_mask_delta.max(d);
+                }
+            }
+            for (&a, &b) in first.red.iter().zip(&next.red) {
+                max_lit_delta = max_lit_delta.max((a - b).abs());
+            }
+        }
+        assert_eq!(
+            max_mask_delta, 0,
+            "unjittered contact shadow mask must be byte-identical across 16 frames (diff_pixels={diff_pixels}, first_diff={first_diff:?})"
+        );
+        assert_eq!(
+            max_lit_delta, 0.0,
+            "unjittered direct lit HDR target must be identical across 16 frames"
+        );
+        first
+    };
+
+    // 2. 16 jittered TAA frames (frame_count 0..15): interior shadowed pixels
+    // and lit floor pixels (5x5 clear of any shadow edge in the unjittered
+    // reference) must have exact max_delta == 0 in the contact mask (the old
+    // per-frame IGN dither boiled interior shadowed pixels every frame).
+    {
+        let taa_settings = Settings {
+            antialiasing: settings::Antialiasing::Taa,
+            bloom: settings::Bloom::Off,
+            atmosphere: false,
+            ambient_occlusion: settings::AmbientOcclusionQuality::Off,
+            contact_shadows: ContactShadows::Medium,
+            soft_shadows: settings::SoftShadows::Off,
+            ..Settings::default()
+        };
+        let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &taa_settings);
+        let mut frames = Vec::with_capacity(16);
+        for _ in 0..16 {
+            frames.push(render(
+                gpu,
+                &mut renderer,
+                &mut scene,
+                &input,
+                &taa_settings,
+            ));
+        }
+        let base = &frames[0];
+        let mut shadowed_count = 0usize;
+        let mut lit_count = 0usize;
+        let mut max_shadowed_mask_delta: u8 = 0;
+        let mut max_lit_mask_delta: u8 = 0;
+        let mut max_shadowed_lit_delta: f32 = 0.;
+        let mut max_interior_lit_delta: f32 = 0.;
+        let mut peak_lit: f32 = 0.;
+
+        let sun = toward_sun.as_dvec3();
+        let mut worst_shadow = None;
+        for y in 2..SIZE[1] - 2 {
+            for x in 2..SIZE[0] - 2 {
+                let Some(pos) = reference.floor(&camera, [x, y], bollard, 0.005) else {
+                    continue;
+                };
+                let interior_shadow = (y - 2..=y + 2)
+                    .all(|ny| (x - 2..=x + 2).all(|nx| reference.mask([nx, ny]) == 0));
+                let clear_lit = !bollard.crosses(0.05, pos, sun)
+                    && (y - 2..=y + 2)
+                        .all(|ny| (x - 2..=x + 2).all(|nx| reference.mask([nx, ny]) == 255));
+                if !interior_shadow && !clear_lit {
+                    continue;
+                }
+                let base_mask = base.mask([x, y]);
+                let base_red = base.red[base.index([x, y])];
+                peak_lit = peak_lit.max(base_red);
+                if interior_shadow {
+                    shadowed_count += 1;
+                    for (fi, f) in frames[1..].iter().enumerate() {
+                        let d = base_mask.abs_diff(f.mask([x, y]));
+                        if d > max_shadowed_mask_delta {
+                            max_shadowed_mask_delta = d;
+                            worst_shadow = Some((x, y, fi + 1, base_mask, f.mask([x, y])));
+                        }
+                        max_shadowed_lit_delta =
+                            max_shadowed_lit_delta.max((base_red - f.red[f.index([x, y])]).abs());
+                    }
+                } else {
+                    lit_count += 1;
+                    for f in &frames[1..] {
+                        max_lit_mask_delta =
+                            max_lit_mask_delta.max(base_mask.abs_diff(f.mask([x, y])));
+                        max_interior_lit_delta =
+                            max_interior_lit_delta.max((base_red - f.red[f.index([x, y])]).abs());
+                    }
+                }
+            }
+        }
+        assert!(
+            shadowed_count >= 15 && lit_count >= 1000,
+            "must test both interior shadowed ({shadowed_count}) and lit ({lit_count}) floor pixels"
+        );
+        assert_eq!(
+            max_shadowed_mask_delta, 0,
+            "interior contact-shadowed pixels must have zero mask variance across 16 jittered TAA frames (worst={worst_shadow:?}, lit_mask_delta={max_lit_mask_delta}, count={shadowed_count})"
+        );
+        assert_eq!(
+            max_lit_mask_delta, 0,
+            "clear lit floor pixels must have zero mask variance across 16 jittered TAA frames"
+        );
+        assert_eq!(
+            max_shadowed_lit_delta, 0.0,
+            "interior contact-shadowed lit HDR radiance must have exact zero variance across 16 jittered TAA frames"
+        );
+        assert!(
+            max_interior_lit_delta < 0.05 * peak_lit,
+            "interior lit HDR target max_delta={max_interior_lit_delta:.5} vs peak={peak_lit:.4}"
+        );
+    }
+}

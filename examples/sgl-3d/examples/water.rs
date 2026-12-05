@@ -153,13 +153,6 @@ fn runs(morph: bool) -> Vec<Run> {
         ),
         run("dof-high", with(|s| s.depth_of_field = DepthOfField::High)),
         run(
-            "fsr2",
-            with(|s| {
-                s.antialiasing = Antialiasing::Fsr2;
-                s.fsr_quality = FsrQuality::Quality;
-            }),
-        ),
-        run(
             "fsr3",
             with(|s| {
                 s.antialiasing = Antialiasing::Fsr3;
@@ -934,7 +927,6 @@ impl Times {
             "transparent",
             "TAA motion reach",
             "TAA",
-            "FSR2",
             "FSR3",
             "depth of field",
             "motion blur",

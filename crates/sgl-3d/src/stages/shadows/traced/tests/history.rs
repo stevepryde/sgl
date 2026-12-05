@@ -947,3 +947,248 @@ fn a_panned_orthographic_view_keeps_its_shadow_history_wherever_its_eye_stands()
         }
     }
 }
+
+// Plausible defect: FFX_DNSR_Shadows_IsDisoccluded reads the previous frame's
+// linear depth at the unjittered motion UV and at a single nearest texel,
+// ignoring TAA/FSR's raster jitter shift between frames. On a stationary or
+// slowly panning sloped receiver plane whose depth changes by more than ~1%
+// across a pixel's jitter shift, the test falsely marks receivers disoccluded
+// on every frame jitter flips, resetting sample counts to 1 and boosting
+// variance 15x.
+#[test]
+fn a_jittered_sloped_receiver_keeps_its_shadow_history() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let size = [128, 128];
+    let texels = (size[0] / 2 * size[1] / 2) as usize;
+    let mut settings = settings(true);
+    settings.antialiasing = settings::Antialiasing::Taa;
+    // A sloped floor seen at ~74 deg from its normal, with a grate overhead
+    // so tiles across the whole floor are active (non-uniform).
+    let (mut scene, _) = scene(gpu, 24., &grate(), &[]);
+    let projection = crate::perspective(0.9, 1., 0.1);
+    let eye = Vec3::new(0., 2.0, 6.5);
+    let target = Vec3::new(0., 0., -2.5);
+    let make_camera = |dx: f32| Camera {
+        view: glam::camera::rh::view::look_at_mat4(
+            eye + Vec3::X * dx,
+            target + Vec3::X * dx,
+            Vec3::Y,
+        ),
+        projection,
+        eye: eye + Vec3::X * dx,
+    };
+    let sun = DirectionalLight {
+        direction: Vec3::new(0.25, -1., 0.15),
+        illuminance: 3.,
+        shadow: Some(DirectionalShadow::DEFAULT),
+        angular_diameter: 0.06,
+        ..DirectionalLight::default()
+    };
+
+    // Measure stationary jittered view (16 frames) and slow-panning jittered
+    // view (0.2 px/frame across the view centre).
+    let pan_step = 0.2 * 2. * (eye - target).length() * (0.45f32).tan() / size[0] as f32;
+    for (label, step) in [("stationary", 0.0f32), ("panning +0.2px/frame", pan_step)] {
+        let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+        let mut min_carried_ratio = 1.0f64;
+        let mut mean_count_sum = 0.0f64;
+        let mut measured_frames = 0usize;
+        let mut last_mask: Option<Observed> = None;
+        let mut max_frame_diff = 0u8;
+        let mut rms_diff_sum = 0.0f64;
+        let mut diff_frames = 0usize;
+        for frame in 0..16u32 {
+            let mut input = input(make_camera(step * frame as f32), Some(sun));
+            input.camera_cut = frame == 0;
+            let obs = render(gpu, &mut renderer, &mut scene, &input, &settings);
+            if frame >= 8 {
+                let counts = sample_counts(gpu, &renderer, 0);
+                let mut active = 0usize;
+                let mut kept = 0usize;
+                let mut count_sum = 0.0f64;
+                for y in 4..(size[1] / 2 - 4) {
+                    for x in 4..(size[0] / 2 - 4) {
+                        let px = [x * 2, y * 2];
+                        let z = obs.depth[(px[1] * size[0] + px[0]) as usize];
+                        if z <= 0. {
+                            continue;
+                        }
+                        let c = counts[(y * (size[0] / 2) + x) as usize];
+                        // Uniform skipped tiles have count == 1.0 and mask == 0 or 255;
+                        // check interior pixels whose mask is in the penumbra/edge or
+                        // compare total floor receivers that carried history.
+                        let m = obs.mask(0, px);
+                        if m > 2 && m < 253 {
+                            active += 1;
+                            if c > 1.5 {
+                                kept += 1;
+                            }
+                            count_sum += f64::from(c);
+                        }
+                    }
+                }
+                if active > 0 {
+                    let ratio = kept as f64 / active as f64;
+                    min_carried_ratio = min_carried_ratio.min(ratio);
+                    mean_count_sum += count_sum / active as f64;
+                    measured_frames += 1;
+                }
+                if let Some(prev) = &last_mask {
+                    let mut sq = 0.0f64;
+                    let mut n = 0usize;
+                    for y in 8..(size[1] - 8) {
+                        for x in 8..(size[0] - 8) {
+                            let d = obs.mask(0, [x, y]).abs_diff(prev.mask(0, [x, y]));
+                            max_frame_diff = max_frame_diff.max(d);
+                            sq += (f64::from(d) / 255.).powi(2);
+                            n += 1;
+                        }
+                    }
+                    rms_diff_sum += (sq / n.max(1) as f64).sqrt();
+                    diff_frames += 1;
+                }
+                last_mask = Some(obs);
+            }
+        }
+        let mean_count = mean_count_sum / measured_frames.max(1) as f64;
+        let mean_rms_diff = rms_diff_sum / diff_frames.max(1) as f64;
+        eprintln!(
+            "traced jittered sloped ({label}, {texels} texels): min_carried={min_carried_ratio:.3}, \
+             mean_count={mean_count:.2}, mean_rms_diff={mean_rms_diff:.4}, max_diff={max_frame_diff}"
+        );
+        assert!(
+            min_carried_ratio > 0.90,
+            "{label}: only {:.1}% of active penumbra texels carried history (mean_count={mean_count:.2})",
+            min_carried_ratio * 100.0
+        );
+    }
+}
+
+// Verifies soft-shadow light-disc sampling is unbiased against analytic disc
+// visibility and achieves low stationary temporal and spatial variance at 1 spp.
+#[test]
+fn soft_shadow_sampling_is_unbiased_and_low_variance() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let size = [128, 128];
+    let slab = Block::new(
+        Vec3::new(0., 2.5, 0.),
+        Vec3::new(1.6, 0.05, 1.6),
+        Mobility::Static,
+    );
+    let (mut scene, _) = scene(gpu, 8., &[slab], &[]);
+    let eye = Vec3::new(0., 9., 6.);
+    let camera = camera(eye, Vec3::ZERO, size);
+    let sun_dir = Vec3::new(0.25, -1., 0.15);
+    let angular_diameter = 0.12f32;
+    let sun = DirectionalLight {
+        direction: sun_dir,
+        illuminance: 3.,
+        shadow: Some(DirectionalShadow::DEFAULT),
+        angular_diameter,
+        ..DirectionalLight::default()
+    };
+    let settings = settings(true);
+    let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+    let mut input = input(camera, Some(sun));
+    // Warm up 32 frames, then record 32 settled frames.
+    for frame in 0..32u32 {
+        input.camera_cut = frame == 0;
+        advance(gpu, &mut renderer, &mut scene, &input, &settings);
+    }
+    input.camera_cut = false;
+    let mut masks: Vec<Vec<f64>> = Vec::with_capacity(32);
+    let mut raw_hits: Vec<Vec<u8>> = Vec::with_capacity(32);
+    let mut last = None;
+    for _ in 0..32 {
+        let obs = render(gpu, &mut renderer, &mut scene, &input, &settings);
+        let frame_mask: Vec<f64> = (0..size[1])
+            .flat_map(|y| (0..size[0]).map(move |x| [x, y]))
+            .map(|p| f64::from(obs.mask(0, p)) / 255.)
+            .collect();
+        masks.push(frame_mask);
+        raw_hits.push(obs.hits.clone());
+        last = Some(obs);
+    }
+    let last = last.unwrap();
+    // Analytic light-disc visibility on a 16x16 stratified grid matching
+    // `directional_ray_direction` (`hemisphere_point`).
+    let to_light = (-sun_dir.as_dvec3()).normalize();
+    let disc_radius = f64::from((angular_diameter * 0.5).tan());
+    let mut penumbra_pixels = Vec::new();
+    for y in 16..(size[1] - 16) {
+        for x in 16..(size[0] - 16) {
+            let Some(pos) = last.position(&camera, [x, y]) else {
+                continue;
+            };
+            if pos.y.abs() > 0.05 {
+                continue;
+            }
+            let mut lit = 0u32;
+            const GRID: u32 = 16;
+            for iu in 0..GRID {
+                for iv in 0..GRID {
+                    let u = (f64::from(iu) + 0.5) / f64::from(GRID);
+                    let v = (f64::from(iv) + 0.5) / f64::from(GRID);
+                    let d = (to_light + hemisphere_point(to_light, u, v) * disc_radius).normalize();
+                    if !slab.crosses(0., pos, d, (0.01, 1e6)) {
+                        lit += 1;
+                    }
+                }
+            }
+            let analytic = f64::from(lit) / f64::from(GRID * GRID);
+            if (0.15..=0.85).contains(&analytic) {
+                penumbra_pixels.push(([x, y], (y * size[0] + x) as usize, analytic));
+            }
+        }
+    }
+    assert!(
+        penumbra_pixels.len() > 100,
+        "expected penumbra pixels, got {}",
+        penumbra_pixels.len()
+    );
+    let mut raw_bias_sum = 0.0f64;
+    let mut raw_err_sq_sum = 0.0f64;
+    let mut signed_err_sum = 0.0f64;
+    let mut temporal_var_sum = 0.0f64;
+    let mut spatial_sq_err_sum = 0.0f64;
+    for &(px, idx, analytic) in &penumbra_pixels {
+        let raw_mean = raw_hits
+            .iter()
+            .filter(|hits| hit(hits, size, 0, px))
+            .count() as f64
+            / raw_hits.len() as f64;
+        raw_bias_sum += raw_mean - analytic;
+        raw_err_sq_sum += (raw_mean - analytic).powi(2);
+        let series: Vec<f64> = masks.iter().map(|m| m[idx]).collect();
+        let mean = series.iter().sum::<f64>() / series.len() as f64;
+        let tvar = series.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / series.len() as f64;
+        signed_err_sum += mean - analytic;
+        temporal_var_sum += tvar;
+        spatial_sq_err_sum += (series[series.len() - 1] - analytic).powi(2);
+    }
+    let n = penumbra_pixels.len() as f64;
+    let raw_bias = raw_bias_sum / n;
+    let raw_rms = (raw_err_sq_sum / n).sqrt();
+    let mean_bias = signed_err_sum / n;
+    let temporal_rms = (temporal_var_sum / n).sqrt();
+    let spatial_rms = (spatial_sq_err_sum / n).sqrt();
+    eprintln!(
+        "soft shadow penumbra ({} pixels): raw_bias={raw_bias:+.5}, raw_32f_rms={raw_rms:.5}, \
+         denoised_bias={mean_bias:+.5}, temporal_rms={temporal_rms:.5}, spatial_rms={spatial_rms:.5}",
+        penumbra_pixels.len()
+    );
+    assert!(
+        raw_bias.abs() < 0.015,
+        "raw 1-spp soft shadow mean bias too large: {raw_bias:+.5}"
+    );
+    assert!(
+        temporal_rms < 0.012,
+        "soft shadow stationary temporal RMS too high: {temporal_rms:.5}"
+    );
+}

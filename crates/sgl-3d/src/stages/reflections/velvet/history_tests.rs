@@ -230,6 +230,8 @@ fn a_straddling_block_takes_depth_and_motion_from_one_pixel() {
             near: NEAR,
             flags: TEMPORAL_CONTINUES,
             padding: 0,
+            jitter_delta: [0.; 2],
+            padding_jitter: [0.; 2],
         }),
     );
     let view = |t: &wgpu::Texture| t.create_view(&Default::default());
@@ -397,6 +399,8 @@ fn returning(device: &wgpu::Device, queue: &wgpu::Queue, before: f32) -> Vec<[f3
                 near: NEAR,
                 flags: if frame == 0 { 0 } else { TEMPORAL_CONTINUES },
                 padding: 0,
+                jitter_delta: [0.; 2],
+                padding_jitter: [0.; 2],
             }),
         );
         let write = (frame % 2) as usize;

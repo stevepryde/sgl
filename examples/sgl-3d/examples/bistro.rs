@@ -126,11 +126,10 @@ mod native {
                     "--aa" => {
                         options.aa = Some(match args.next().as_deref() {
                             Some("taa") => Antialiasing::Taa,
-                            Some("fsr2") => Antialiasing::Fsr2,
                             Some("fsr3") => Antialiasing::Fsr3,
                             Some("smaa") => Antialiasing::Smaa,
                             Some("off") => Antialiasing::Off,
-                            _ => return Err("--aa needs taa|fsr2|fsr3|smaa|off".into()),
+                            _ => return Err("--aa needs taa|fsr3|smaa|off".into()),
                         })
                     }
                     "--no-gi" => options.no_gi = true,
@@ -141,7 +140,7 @@ mod native {
                     "--split" => options.split = true,
                     "--help" => {
                         println!(
-                            "bistro [--asset FILE] [--output DIR] [--view all|CAMERA_ID] [--size WxH] [--frames N] [--warmup N] [--exposure STOPS] [--rect-light] [--no-cookies] [--no-normal-maps] [--split] [--max-quality] [--aa taa|fsr2|fsr3|smaa|off] [--no-gi] [--no-ray-shadows] [--settings FILE] [--gi-volume FILE] [--fixture FILE] [--cascades 1..4] [--capture-probe PLACEMENT_OR_FIXTURE]"
+                            "bistro [--asset FILE] [--output DIR] [--view all|CAMERA_ID] [--size WxH] [--frames N] [--warmup N] [--exposure STOPS] [--rect-light] [--no-cookies] [--no-normal-maps] [--split] [--max-quality] [--aa taa|fsr3|smaa|off] [--no-gi] [--no-ray-shadows] [--settings FILE] [--gi-volume FILE] [--fixture FILE] [--cascades 1..4] [--capture-probe PLACEMENT_OR_FIXTURE]"
                         );
                         std::process::exit(0);
                     }
@@ -438,10 +437,7 @@ mod native {
         } else {
             wgpu::Features::empty()
         };
-        let fsr_features = if matches!(
-            settings.antialiasing,
-            Antialiasing::Fsr2 | Antialiasing::Fsr3
-        ) {
+        let fsr_features = if settings.antialiasing == Antialiasing::Fsr3 {
             sgl_3d::graphics_device::fsr_features(&adapter)
         } else {
             wgpu::Features::empty()

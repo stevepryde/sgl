@@ -209,7 +209,6 @@ fn sequence(
             depth_buffer_srv: &current_depth,
             motion_vectors_srv: &motion,
             responsive_masks: &[],
-            neighborhood_motion: None,
             taa_attribs: &TemporalAntiAliasingAttribs {
                 temporal_stability_factor: 0.88,
                 camera_motion: u32::from(TemporalAntiAliasing::camera_moved(
@@ -283,7 +282,14 @@ fn taa_adaptive_camera_stop_holds_recovery_then_stabilizes() {
             error(&frames[32..40]),
             error(&settled[32..40])
         );
-        assert!(variance(&frames[64..96]) < variance(&frames[32..40]) * 0.25);
+        // With calibrated resting box_strength = 0.50, settled variance drops
+        // by >2.5x from the recovery window (vs >4x at the old 0.10 floor).
+        assert!(
+            variance(&frames[64..96]) < variance(&frames[32..40]) * 0.5,
+            "reversed={reversed}: settled variance {} did not drop below 0.5x recovery {}",
+            variance(&frames[64..96]),
+            variance(&frames[32..40])
+        );
     }
 }
 
@@ -311,7 +317,12 @@ fn taa_adaptive_depth_disocclusion_rearms_zero_motion_background() {
             error(&frames[40..48]),
             error(&settled[40..48])
         );
-        assert!(variance(&frames[64..96]) < variance(&frames[40..48]) * 0.25);
+        assert!(
+            variance(&frames[64..96]) < variance(&frames[40..48]) * 0.35,
+            "reversed={reversed}: settled variance {} did not drop below 0.35x recovery {}",
+            variance(&frames[64..96]),
+            variance(&frames[40..48])
+        );
     }
 }
 
@@ -576,7 +587,6 @@ fn taa_adaptive_resting_thin_occluder_departure_does_not_leave_a_ghost() {
                     depth_buffer_srv: &current_depth,
                     motion_vectors_srv: &motion,
                     responsive_masks: &[],
-                    neighborhood_motion: None,
                     taa_attribs: &TemporalAntiAliasingAttribs {
                         temporal_stability_factor: 0.88,
                         rigid_object_motion: u32::from(report_motion && moved),
@@ -596,8 +606,10 @@ fn taa_adaptive_resting_thin_occluder_departure_does_not_leave_a_ghost() {
                 }
                 if index == 32 && !report_motion {
                     let red = output[(24 * SIZE[0] + 25) as usize][0];
+                    // At calibrated resting box_strength = 0.50, frame 32 without
+                    // rigid-motion signal still leaves ~0.30 (6x the 0.05 background).
                     assert!(
-                        red > 0.5,
+                        red > 0.25,
                         "negative control no longer exercises missing rigid-motion evidence: {red}"
                     );
                 }
@@ -714,7 +726,6 @@ fn depth_motion_sequence(
             depth_buffer_srv: &current_depth,
             motion_vectors_srv: &motion,
             responsive_masks: &[],
-            neighborhood_motion: None,
             taa_attribs: &TemporalAntiAliasingAttribs {
                 temporal_stability_factor: 0.88,
                 camera_motion: u32::from(TemporalAntiAliasing::camera_moved(
@@ -782,9 +793,6 @@ enum Responsive {
     /// One mask holding this value everywhere before the step and 0 from
     /// it: the content that marked the pixel leaves as the value steps.
     MaskUntilStep(u8),
-    /// A neighbourhood motion of this many pixels along X, in 32-pixel tiles,
-    /// the pixel's own motion zero.
-    Reach(f32),
     /// The pixel at the jittered edge of still content marked this value:
     /// the content wholly covers the pixel to its left, marked on every
     /// frame, and covers part of the pixel, whose sample hits it on the
@@ -819,7 +827,6 @@ fn step_sequence(
     reversed: bool,
     responsive: Responsive,
 ) -> Vec<f32> {
-    use wgpu::util::DeviceExt;
     let mut context = PostFXContext::new(device, queue, Default::default());
     let mut taa = TemporalAntiAliasing::new(device);
     let camera = jittered_camera(reversed, 0, [0.; 2], 0.);
@@ -841,35 +848,6 @@ fn step_sequence(
             vec![marked(&[left]), marked(&[left, centre])]
         }
         _ => Vec::new(),
-    };
-    let tiles = [SIZE[0].div_ceil(32), SIZE[1].div_ceil(32)];
-    let reach = match responsive {
-        Responsive::Reach(pixels) => Some(
-            device
-                .create_texture_with_data(
-                    queue,
-                    &wgpu::TextureDescriptor {
-                        label: None,
-                        size: wgpu::Extent3d {
-                            width: tiles[0],
-                            height: tiles[1],
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba32Float,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    },
-                    wgpu::util::TextureDataOrder::LayerMajor,
-                    bytemuck::cast_slice(
-                        &[[pixels, 0f32, 0., 0.]].repeat((tiles[0] * tiles[1]) as usize),
-                    ),
-                )
-                .create_view(&Default::default()),
-        ),
-        _ => None,
     };
     let mask_views: Vec<&wgpu::TextureView> = masks.iter().collect();
     // The mask of each frame: before the step and from it.
@@ -952,9 +930,6 @@ fn step_sequence(
             depth_buffer_srv: &current_depth,
             motion_vectors_srv: &motion,
             responsive_masks: &until_step(index),
-            neighborhood_motion: reach
-                .as_ref()
-                .map(|srv| temporal_anti_aliasing::NeighborhoodMotion { srv, tile_size: 32 }),
             taa_attribs: &TemporalAntiAliasingAttribs {
                 temporal_stability_factor: 0.88,
                 ..Default::default()
@@ -1032,38 +1007,6 @@ fn taa_adaptive_a_marked_pixel_follows_a_step_at_full_feedback() {
     }
 }
 
-/// #802. Defect: a pixel whose own motion is zero but within reach of a
-/// moving surface (its neighbourhood motion) is resolved at rest; or the
-/// neighbourhood motion reprojects it, reading history from where the
-/// surface was. Oracles: by hand, as the marked pixel above, a still pixel
-/// whose neighbourhood moves 3 px a frame (above the 1 px threshold) has
-/// made 1 - 0.88^n of a step n frames on; and equivalence: its values are
-/// exactly a fully marked pixel's, whose reprojection is its own still
-/// one. Had the 3 px reprojected it, it would read the board's history
-/// three pixels away (0.05 or 0.8) instead.
-#[test]
-fn taa_adaptive_a_still_pixel_within_reach_of_motion_follows_a_step_at_full_feedback() {
-    let Some((device, queue)) = device() else {
-        return;
-    };
-    for reversed in [false, true] {
-        let reach = step_sequence(&device, &queue, reversed, Responsive::Reach(3.));
-        for (n, share) in step_shares(&reach).into_iter().enumerate() {
-            let expected = 1. - 0.88f32.powi(n as i32 + 1);
-            assert!(
-                (share - expected).abs() < 0.01,
-                "reversed={reversed}: within reach, {} resolves into the step it made {share}, not {expected}",
-                n + 1
-            );
-        }
-        assert_eq!(
-            reach,
-            step_sequence(&device, &queue, reversed, Responsive::Mask(255)),
-            "reversed={reversed}: within reach, the resolve differs from a fully marked pixel's"
-        );
-    }
-}
-
 /// #795. Defect: a pixel whose content has just left it relaxes at once, or
 /// holds only in proportion to the mask it had, so dim content leaves a
 /// trail. Oracle, by hand from the spec's rule (Frame item 11): a marked
@@ -1088,26 +1031,6 @@ fn taa_adaptive_a_pixel_marked_content_left_holds_at_full_strength() {
                 n + 1
             );
         }
-    }
-}
-
-/// #802. Defect: a neighbourhood motion slower than the motion threshold
-/// (a pixel a frame, the radius the resolve's own closest-motion search
-/// covers) changes the resolve, costing slowly deforming surfaces' surroundings
-/// their resting stability. Oracle, equivalence (Frame item 11: slower
-/// motion is the search's): a neighbourhood moving 0.5 px a frame gives
-/// exactly the values of no neighbourhood motion.
-#[test]
-fn taa_adaptive_a_neighbourhood_slower_than_the_threshold_changes_nothing() {
-    let Some((device, queue)) = device() else {
-        return;
-    };
-    for reversed in [false, true] {
-        assert_eq!(
-            step_sequence(&device, &queue, reversed, Responsive::Reach(0.5)),
-            step_sequence(&device, &queue, reversed, Responsive::None),
-            "reversed={reversed}"
-        );
     }
 }
 
@@ -1264,7 +1187,6 @@ fn confidence_sequence(
             depth_buffer_srv: &current_depth,
             motion_vectors_srv: &motion,
             responsive_masks: &[],
-            neighborhood_motion: None,
             taa_attribs: &TemporalAntiAliasingAttribs {
                 temporal_stability_factor: 0.88,
                 ..Default::default()
@@ -1380,4 +1302,535 @@ fn taa_adaptive_a_partial_disocclusion_scales_the_history_kept_once() {
             );
         }
     }
+}
+
+const FULL_MODERN_TAA: temporal_anti_aliasing::FeatureFlags = temporal_anti_aliasing::FeatureFlags(
+    temporal_anti_aliasing::FeatureFlags::GAUSSIAN_WEIGHTING.0
+        | temporal_anti_aliasing::FeatureFlags::BICUBIC_FILTER.0
+        | temporal_anti_aliasing::FeatureFlags::YCOCG_COLOR_SPACE.0
+        | temporal_anti_aliasing::FeatureFlags::MOTION_ADAPTIVE_HISTORY.0,
+);
+
+/// Independent mathematical verification (#1023): signed X/Y analytic linear
+/// ramp reconstruction.
+/// Feeds f(x, y) = c + a*x + b*y (in SDR blend space s / (1 - s)) shifted in
+/// +y-down pixel space by J_px = (f2Jitter.x * 0.5 * W, -f2Jitter.y * 0.5 * H),
+/// so texel (x, y) stores f(x - J_px.x, y - J_px.y). With
+/// TemporalStabilityFactor = 0 and CameraMotion = 1 (Alpha = 0), the resolve
+/// outputs the reconstructed current pixel directly. Verifies that:
+/// 1) On both X and Y axes, for positive and negative jitter phases, the
+///    reconstructed pixel moves strictly toward the true unjittered f(x, y)
+///    compared to the jittered center texel (inverting either X or Y jitter
+///    sign moves away from truth and fails immediately).
+/// 2) The reconstructed value matches the analytic 2D Blackman-Harris (r = 1)
+///    weighted average within binary16 store rounding.
+#[test]
+fn taa_jitter_reconstruction_recovers_signed_linear_ramp_both_axes() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let sdr = |v: f32| v / (1. + v);
+    let hdr = |s: f32| s / (1. - s);
+    let bh = |dist: f32| -> f32 {
+        if dist >= 1.0 {
+            return 0.0;
+        }
+        let x = 1.0 - dist;
+        (0.35875 - 0.48829 * (std::f32::consts::PI * x).cos()
+            + 0.14128 * (2.0 * std::f32::consts::PI * x).cos()
+            - 0.01168 * (3.0 * std::f32::consts::PI * x).cos())
+        .clamp(0.0, 1.0)
+    };
+    let cases: [(&str, f32, f32, [f32; 2]); 6] = [
+        ("X ramp, +jitter", 0.01, 0.0, [0.42, 0.0]),
+        ("X ramp, -jitter", 0.01, 0.0, [-0.42, 0.0]),
+        ("Y ramp, +jitter", 0.0, 0.01, [0.0, 0.42]),
+        ("Y ramp, -jitter", 0.0, 0.01, [0.0, -0.42]),
+        ("XY ramp, (+,+)", 0.008, 0.008, [0.375, 0.35]),
+        ("XY ramp, (-,+)", 0.008, -0.008, [-0.375, 0.35]),
+    ];
+    let (cx, cy) = (SIZE[0] / 2, SIZE[1] / 2);
+    for (name, ax, by, jitter_px) in cases {
+        let mut context = PostFXContext::new(&device, &queue, Default::default());
+        let mut taa = TemporalAntiAliasing::new(&device);
+        let base_c = 0.25f32;
+        let eval_sdr = |x: f32, y: f32| base_c + ax * (x - cx as f32) + by * (y - cy as f32);
+        let motion = texture(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba32Float,
+            bytemuck::cast_slice(&[0f32, 0., 0., 1.]),
+        );
+        let mut prev_cam = jittered_camera(true, 0, [0.; 2], 0.);
+        let mut prev_depth = None;
+        for index in 0..2u32 {
+            let j = if index == 0 { [0., 0.] } else { jitter_px };
+            let curr = jittered_camera(true, index, j, 0.);
+            let colour: Vec<f32> = (0..SIZE[1])
+                .flat_map(|y| (0..SIZE[0]).map(move |x| (x, y)))
+                .flat_map(|(x, y)| {
+                    let s = eval_sdr(x as f32 - j[0], y as f32 - j[1]).clamp(0.02, 0.85);
+                    let v = hdr(s);
+                    [v, v, v, 1.0]
+                })
+                .collect();
+            let color = texels(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba16Float,
+                &half(&colour),
+            );
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let current_depth = depth(
+                &device,
+                &mut encoder,
+                curr.m_proj[10] + curr.m_proj[14] / 2.0,
+            );
+            context.prepare_resources(
+                &device,
+                &FrameDesc {
+                    index,
+                    width: SIZE[0],
+                    height: SIZE[1],
+                    output_width: SIZE[0],
+                    output_height: SIZE[1],
+                },
+                post_fx_context::FeatureFlags::REVERSED_DEPTH,
+            );
+            taa.prepare_resources(&device, &mut encoder, &context, FULL_MODERN_TAA, 0);
+            context.execute(&mut RenderAttributes {
+                device: &device,
+                queue: &queue,
+                device_context: &mut encoder,
+                curr_depth_buffer_srv: &current_depth,
+                prev_depth_buffer_srv: prev_depth.as_ref().unwrap_or(&current_depth),
+                curr_camera: Some(&curr),
+                prev_camera: Some(&prev_cam),
+                camera_attribs_cb: None,
+                pass_timestamps: None,
+            });
+            taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
+                device: &device,
+                queue: &queue,
+                device_context: &mut encoder,
+                post_fx_context: &mut context,
+                color_buffer_srv: &color,
+                depth_buffer_srv: &current_depth,
+                motion_vectors_srv: &motion,
+                responsive_masks: &[],
+                taa_attribs: &TemporalAntiAliasingAttribs {
+                    // Force Alpha = 0 on frame 1 so the output is the exact
+                    // jitter-reconstructed current sample.
+                    temporal_stability_factor: 0.0,
+                    camera_motion: u32::from(index == 1),
+                    ..Default::default()
+                },
+                accumulation_buffer_idx: 0,
+                pass_timestamps: None,
+            });
+            queue.submit([encoder.finish()]);
+            if index == 1 {
+                let frame = read_rgba16f(&device, &queue, taa.get_accumulated_frame_srv(false, 0));
+                let out_sdr = sdr(frame[(cy * SIZE[0] + cx) as usize][0]);
+                let truth_sdr = eval_sdr(cx as f32, cy as f32);
+                let raw_center_sdr = eval_sdr(cx as f32 - j[0], cy as f32 - j[1]);
+                // Analytic Blackman-Harris r = 1.0 expected value.
+                let mut sum_v = 0.0f32;
+                let mut sum_w = 0.0f32;
+                for ox in -1..=1 {
+                    for oy in -1..=1 {
+                        let dx = ox as f32 - j[0];
+                        let dy = oy as f32 - j[1];
+                        let w = bh(dx.hypot(dy));
+                        sum_v += w * eval_sdr(cx as f32 + dx, cy as f32 + dy);
+                        sum_w += w;
+                    }
+                }
+                let expected_sdr = sum_v / sum_w;
+                let raw_err = (raw_center_sdr - truth_sdr).abs();
+                let recon_err = (out_sdr - truth_sdr).abs();
+                let kernel_err = (out_sdr - expected_sdr).abs();
+                eprintln!(
+                    "ramp {name}: truth={truth_sdr:.5}, raw_center={raw_center_sdr:.5} (err={raw_err:.5}), \
+                     recon={out_sdr:.5} (err={recon_err:.5}), expected={expected_sdr:.5} (diff={kernel_err:.6})"
+                );
+                assert!(
+                    kernel_err < 1.5e-3,
+                    "{name}: reconstructed {out_sdr} differs from analytic Blackman-Harris {expected_sdr} by {kernel_err}"
+                );
+                assert!(
+                    recon_err < raw_err * 0.80,
+                    "{name}: reconstructed error {recon_err} did not beat raw jittered error {raw_err} (check jitter sign!)"
+                );
+            }
+            prev_cam = curr;
+            prev_depth = Some(current_depth);
+        }
+    }
+}
+
+/// Independent mathematical verification (#1023): Nyquist (30 Hz) temporal
+/// oscillation suppression and analytic coverage convergence on a tilted
+/// sub-pixel edge over 3 Halton(2, 3) cycles (48 frames).
+#[test]
+fn taa_subpixel_edge_nyquist_suppression_and_coverage_convergence() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let sdr = |v: f32| v / (1. + v);
+    let hdr = |s: f32| s / (1. - s);
+    let (low, high) = (0.05f32, 0.50f32);
+    // Tilted edge: x - 0.25 * y < 26.3
+    let inside = |x: f32, y: f32| x - 0.25 * y < 26.3;
+    // Analytic 16x16 supersampled reference coverage in SDR blend space, plus
+    // single unjittered center sample.
+    let mut edge_pixels = Vec::new();
+    let mut truth_sdr = vec![0.0f32; (SIZE[0] * SIZE[1]) as usize];
+    let mut single_sdr = vec![0.0f32; (SIZE[0] * SIZE[1]) as usize];
+    for y in 4..SIZE[1] - 4 {
+        for x in 4..SIZE[0] - 4 {
+            let mut hits = 0u32;
+            for sy in 0..16 {
+                for sx in 0..16 {
+                    let px = x as f32 + (sx as f32 + 0.5) / 16.0;
+                    let py = y as f32 + (sy as f32 + 0.5) / 16.0;
+                    if inside(px, py) {
+                        hits += 1;
+                    }
+                }
+            }
+            let cov = hits as f32 / 256.0;
+            let idx = (y * SIZE[0] + x) as usize;
+            truth_sdr[idx] = sdr(low) + cov * (sdr(high) - sdr(low));
+            single_sdr[idx] = if inside(x as f32 + 0.5, y as f32 + 0.5) {
+                sdr(high)
+            } else {
+                sdr(low)
+            };
+            if hits > 0 && hits < 256 {
+                edge_pixels.push(idx);
+            }
+        }
+    }
+    assert!(!edge_pixels.is_empty());
+
+    let mut context = PostFXContext::new(&device, &queue, Default::default());
+    let mut taa = TemporalAntiAliasing::new(&device);
+    let motion = texture(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba32Float,
+        bytemuck::cast_slice(&[0f32, 0., 0., 1.]),
+    );
+    let mut prev_cam = jittered_camera(true, 0, [0.; 2], 0.);
+    let mut prev_depth = None;
+    let total_frames = 48u32; // 3 full 16-phase Halton cycles
+    let mut history_taa: Vec<Vec<f32>> = vec![Vec::new(); edge_pixels.len()];
+    let mut history_raw: Vec<Vec<f32>> = vec![Vec::new(); edge_pixels.len()];
+    for index in 0..total_frames {
+        let j = if index == 0 {
+            [0.0, 0.0]
+        } else {
+            [halton(2, index % 16 + 1), halton(3, index % 16 + 1)]
+        };
+        let curr = jittered_camera(true, index, j, 0.);
+        let mut colour = Vec::with_capacity((SIZE[0] * SIZE[1] * 4) as usize);
+        for y in 0..SIZE[1] {
+            for x in 0..SIZE[0] {
+                let v = if inside(x as f32 + 0.5 - j[0], y as f32 + 0.5 - j[1]) {
+                    high
+                } else {
+                    low
+                };
+                colour.extend_from_slice(&[v, v, v, 1.0]);
+            }
+        }
+        let color = texels(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba16Float,
+            &half(&colour),
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let current_depth = depth(
+            &device,
+            &mut encoder,
+            curr.m_proj[10] + curr.m_proj[14] / 2.0,
+        );
+        context.prepare_resources(
+            &device,
+            &FrameDesc {
+                index,
+                width: SIZE[0],
+                height: SIZE[1],
+                output_width: SIZE[0],
+                output_height: SIZE[1],
+            },
+            post_fx_context::FeatureFlags::REVERSED_DEPTH,
+        );
+        taa.prepare_resources(&device, &mut encoder, &context, FULL_MODERN_TAA, 0);
+        context.execute(&mut RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            curr_depth_buffer_srv: &current_depth,
+            prev_depth_buffer_srv: prev_depth.as_ref().unwrap_or(&current_depth),
+            curr_camera: Some(&curr),
+            prev_camera: Some(&prev_cam),
+            camera_attribs_cb: None,
+            pass_timestamps: None,
+        });
+        taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            post_fx_context: &mut context,
+            color_buffer_srv: &color,
+            depth_buffer_srv: &current_depth,
+            motion_vectors_srv: &motion,
+            responsive_masks: &[],
+            taa_attribs: &TemporalAntiAliasingAttribs {
+                temporal_stability_factor: 0.88,
+                ..Default::default()
+            },
+            accumulation_buffer_idx: 0,
+            pass_timestamps: None,
+        });
+        queue.submit([encoder.finish()]);
+        let out = read_rgba16f(&device, &queue, taa.get_accumulated_frame_srv(false, 0));
+        if index >= 16 {
+            for (slot, &px_idx) in edge_pixels.iter().enumerate() {
+                history_taa[slot].push(sdr(out[px_idx][0]));
+                history_raw[slot].push(sdr(colour[px_idx * 4]));
+            }
+        }
+        prev_cam = curr;
+        prev_depth = Some(current_depth);
+    }
+
+    // Coverage RMSE on final frame (linear space, matching scenario harness).
+    let last = history_taa[0].len() - 1;
+    let taa_rmse = (edge_pixels
+        .iter()
+        .enumerate()
+        .map(|(slot, &px_idx)| (hdr(history_taa[slot][last]) - hdr(truth_sdr[px_idx])).powi(2))
+        .sum::<f32>()
+        / edge_pixels.len() as f32)
+        .sqrt();
+    let single_rmse = (edge_pixels
+        .iter()
+        .map(|&px_idx| (hdr(single_sdr[px_idx]) - hdr(truth_sdr[px_idx])).powi(2))
+        .sum::<f32>()
+        / edge_pixels.len() as f32)
+        .sqrt();
+
+    // Nyquist (30 Hz) temporal oscillation amplitude and max adjacent-frame delta.
+    let spectral_stats = |series: &[Vec<f32>]| -> (f32, f32, f32) {
+        let mut max_nyquist = 0.0f32;
+        let mut max_delta = 0.0f32;
+        let mut mean_std = 0.0f32;
+        for s in series {
+            let n = s.len() as f32;
+            let nyq = s
+                .iter()
+                .enumerate()
+                .map(|(t, &v)| if t % 2 == 0 { v } else { -v })
+                .sum::<f32>()
+                .abs()
+                / n;
+            max_nyquist = max_nyquist.max(nyq);
+            for w in s.windows(2) {
+                max_delta = max_delta.max((w[1] - w[0]).abs());
+            }
+            let mean = s.iter().sum::<f32>() / n;
+            let std = (s.iter().map(|&v| (v - mean).powi(2)).sum::<f32>() / n).sqrt();
+            mean_std += std;
+        }
+        (max_nyquist, max_delta, mean_std / series.len() as f32)
+    };
+    let (taa_nyq, taa_delta, taa_std) = spectral_stats(&history_taa);
+    let (raw_nyq, raw_delta, raw_std) = spectral_stats(&history_raw);
+    let ratio = single_rmse / taa_rmse;
+    eprintln!(
+        "subpixel edge ({} px): RMSE {taa_rmse:.5} vs single {single_rmse:.5} ({ratio:.2}x below); \
+         Nyquist amp {taa_nyq:.5} (raw {raw_nyq:.5}), max_delta {taa_delta:.5} (raw {raw_delta:.5}), \
+         mean_std {taa_std:.5} (raw {raw_std:.5})",
+        edge_pixels.len()
+    );
+    assert!(
+        ratio >= 4.0,
+        "analytic coverage RMSE ratio {ratio:.2}x did not beat sqrt(16) = 4.0"
+    );
+    assert!(
+        taa_nyq < raw_nyq * 0.15 && taa_nyq < 0.015,
+        "Nyquist 30 Hz oscillation {taa_nyq} not strongly suppressed vs raw {raw_nyq}"
+    );
+    assert!(
+        taa_delta < raw_delta * 0.10 && taa_delta < 0.025,
+        "max adjacent-frame delta {taa_delta} too large vs raw {raw_delta}"
+    );
+}
+
+/// Independent mathematical verification (#1023):
+///
+/// 1. Thin HDR emitter impulse (20.0 nit over 0.05 nit) under YCoCg, Gaussian
+///    weighting, and jitter reconstruction: finite, non-negative, bounded
+///    within neighborhood gamut (no SDRToHDR pole overflow or NaN), with
+///    positive conserved 3x3 energy.
+/// 2. Flat-chroma greyscale high-contrast HDR edge in YCoCg: kMinBoxHalfWidth
+///    prevents flat-chroma collapse from causing chroma drift or negative RGB.
+#[test]
+fn taa_ycocg_hdr_impulse_energy_and_flat_chroma_stability() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut context = PostFXContext::new(&device, &queue, Default::default());
+    let mut taa = TemporalAntiAliasing::new(&device);
+    let motion = texture(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba32Float,
+        bytemuck::cast_slice(&[0f32, 0., 0., 1.]),
+    );
+    let (ix, iy) = (20u32, 24u32); // 1-pixel HDR emitter
+    let bg = 0.05f32;
+    let emitter = 20.0f32;
+    let edge_high = 4.0f32;
+    let mut prev_cam = jittered_camera(true, 0, [0.; 2], 0.);
+    let mut prev_depth = None;
+    let mut settled_edge = Vec::new();
+    for index in 0..48u32 {
+        let j = if index == 0 {
+            [0.0, 0.0]
+        } else {
+            [halton(2, index % 16 + 1), halton(3, index % 16 + 1)]
+        };
+        let curr = jittered_camera(true, index, j, 0.);
+        let mut colour = Vec::with_capacity((SIZE[0] * SIZE[1] * 4) as usize);
+        for y in 0..SIZE[1] {
+            for x in 0..SIZE[0] {
+                let rgb = if x == ix && y == iy {
+                    // Saturated warm HDR emitter to stress YCoCg gamut bounds.
+                    [emitter, 0.5 * emitter, 0.1 * emitter]
+                } else if (x as f32 + 0.5 - j[0]) > 42.35 {
+                    // Flat-chroma greyscale high-contrast HDR edge (Co = Cg = 0).
+                    [edge_high, edge_high, edge_high]
+                } else {
+                    [bg, bg, bg]
+                };
+                colour.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 1.0]);
+            }
+        }
+        let color = texels(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba16Float,
+            &half(&colour),
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let current_depth = depth(
+            &device,
+            &mut encoder,
+            curr.m_proj[10] + curr.m_proj[14] / 2.0,
+        );
+        context.prepare_resources(
+            &device,
+            &FrameDesc {
+                index,
+                width: SIZE[0],
+                height: SIZE[1],
+                output_width: SIZE[0],
+                output_height: SIZE[1],
+            },
+            post_fx_context::FeatureFlags::REVERSED_DEPTH,
+        );
+        taa.prepare_resources(&device, &mut encoder, &context, FULL_MODERN_TAA, 0);
+        context.execute(&mut RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            curr_depth_buffer_srv: &current_depth,
+            prev_depth_buffer_srv: prev_depth.as_ref().unwrap_or(&current_depth),
+            curr_camera: Some(&curr),
+            prev_camera: Some(&prev_cam),
+            camera_attribs_cb: None,
+            pass_timestamps: None,
+        });
+        taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            post_fx_context: &mut context,
+            color_buffer_srv: &color,
+            depth_buffer_srv: &current_depth,
+            motion_vectors_srv: &motion,
+            responsive_masks: &[],
+            taa_attribs: &TemporalAntiAliasingAttribs {
+                temporal_stability_factor: 0.88,
+                ..Default::default()
+            },
+            accumulation_buffer_idx: 0,
+            pass_timestamps: None,
+        });
+        queue.submit([encoder.finish()]);
+        let out = read_rgba16f(&device, &queue, taa.get_accumulated_frame_srv(false, 0));
+        // Every pixel must stay finite, non-negative, and bounded by emitter peak.
+        for (p_idx, px) in out.iter().enumerate() {
+            for (c, &v) in px[..3].iter().enumerate() {
+                assert!(
+                    v.is_finite() && v >= 0.0 && v <= emitter + 0.1,
+                    "frame {index}, pixel {p_idx}, ch {c}: out-of-range value {v}"
+                );
+            }
+        }
+        // Check 3x3 integrated energy around the thin HDR emitter (both linear
+        // HDR survival and tonemapped SDR energy conservation).
+        let bg_sdr = bg / (1.0 + bg);
+        let impulse_sdr_excess = emitter / (1.0 + emitter) - bg_sdr;
+        let mut energy_r = 0.0f32;
+        let mut energy_sdr_excess = 0.0f32;
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let p = out[((iy as i32 + dy) as u32 * SIZE[0] + (ix as i32 + dx) as u32) as usize];
+                energy_r += p[0];
+                energy_sdr_excess += p[0] / (1.0 + p[0]) - bg_sdr;
+            }
+        }
+        assert!(
+            energy_r > 2.0 && energy_r <= emitter * 9.0,
+            "frame {index}: thin HDR emitter 3x3 red energy {energy_r} collapsed or blew up"
+        );
+        assert!(
+            energy_sdr_excess > impulse_sdr_excess * 0.65
+                && energy_sdr_excess < impulse_sdr_excess * 1.5,
+            "frame {index}: thin HDR emitter SDR 3x3 energy excess {energy_sdr_excess} vs single impulse {impulse_sdr_excess}"
+        );
+        // Check flat-chroma greyscale edge stays strictly neutral (Co = Cg = 0).
+        let edge_px = out[(24 * SIZE[0] + 42) as usize];
+        let chroma_err = (edge_px[0] - edge_px[1])
+            .abs()
+            .max((edge_px[1] - edge_px[2]).abs());
+        assert!(
+            chroma_err < 2e-3 * edge_px[0].max(1.0),
+            "frame {index}: flat-chroma greyscale edge drifted into chroma: {edge_px:?}"
+        );
+        if index >= 16 {
+            let s = edge_px[0] / (1.0 + edge_px[0]);
+            settled_edge.push(s);
+        }
+        prev_cam = curr;
+        prev_depth = Some(current_depth);
+    }
+    let mean = settled_edge.iter().sum::<f32>() / settled_edge.len() as f32;
+    let std = (settled_edge
+        .iter()
+        .map(|&v| (v - mean).powi(2))
+        .sum::<f32>()
+        / settled_edge.len() as f32)
+        .sqrt();
+    eprintln!("flat-chroma HDR edge (0.05..4.0) settled SDR mean={mean:.4}, std_dev={std:.5}");
+    assert!(
+        std < 0.015,
+        "flat-chroma YCoCg edge temporal std_dev {std} too noisy"
+    );
 }

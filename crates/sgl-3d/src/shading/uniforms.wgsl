@@ -149,8 +149,6 @@ const FRAME_BAKED_LIGHTING:u32=2u;
 // An irradiance atlas is installed (Scene::set_static_irradiance_atlas).
 const FRAME_IRRADIANCE_ATLAS:u32=4u;
 const FRAME_BACKDROP_COLOR:u32=8u;
-// The camera's shadows take the temporal filter, for TAA or FSR to resolve.
-const FRAME_TEMPORAL_SHADOW_FILTER:u32=16u;
 // The camera's shadows take one hardware 2x2 tap (the Low shadow quality).
 const FRAME_HARDWARE_SHADOW_FILTER:u32=32u;
 // The dynamic GI volume lights the frame: the scene holds one and
@@ -162,9 +160,8 @@ const FRAME_IRRADIANCE_VOLUME:u32=128u;
 // The backdrop is the procedural sky (FrameEnvironment::Sky): the sky-view
 // table, which unlit group 0's backdrop_map holds, and the lights' discs.
 const FRAME_BACKDROP_SKY:u32=256u;
-// The camera's shadows take the soft filter, the temporal one widened to
-// each light's penumbra (Settings::soft_shadows); set with
-// FRAME_TEMPORAL_SHADOW_FILTER.
+// The camera's shadows take the frame-independent soft (PCSS) filter
+// (Settings::soft_shadows).
 const FRAME_SOFT_SHADOW_FILTER:u32=512u;
 // One instance's record, at its index in the scene's object buffer. That
 // index plus one is the source identity the G-buffer stores.

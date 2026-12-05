@@ -1582,19 +1582,20 @@ fn a_still_receiver_keeps_its_history_through_noise_and_lets_go_past_it() {
 // any rounding lies outside), so a flat region restarts on nothing.
 // Oracle: one 8-bit step is the least change the input can make, and no
 // frame's noise is known to be smaller, so it is followed at the
-// accumulation's rate (AO-7): a sixteenth of the step a frame leaves the
-// 8-bit result at the old level until (15/16)^k falls below a half, at the
-// eleventh frame, where a restart would show the new level at once.
+// accumulation's rate (AO-7, MAX_HISTORY = 32): a thirty-second of the step
+// a frame leaves the 8-bit result at the old level until (31/32)^k falls
+// below a half, at the twenty-second frame, where a restart would show the
+// new level at once.
 #[test]
 fn a_still_receiver_follows_one_step_of_visibility_at_the_accumulations_rate() {
     let Some(mut receiver) = StillReceiver::new([17, 19]) else {
         return;
     };
     let pixels = receiver.pixels();
-    for _ in 0..20 {
+    for _ in 0..36 {
         receiver.frame(&vec![204; pixels]);
     }
-    for frame in 1..=10 {
+    for frame in 1..=21 {
         let seen = receiver.frame(&vec![205; pixels]);
         assert!(
             seen.iter().all(|&v| v == 204),
@@ -1723,5 +1724,124 @@ fn a_still_scenes_own_noise_keeps_its_history() {
         set_aside as f32 <= ACTION_LIMIT_TAIL * seen.len() as f32,
         "{set_aside} of {} pixels lost history to the scene's own noise",
         seen.len()
+    );
+}
+
+// Measures stationary temporal RMS of XeGTAO at Low quality after history
+// settles (64 warmup frames + 32 measured frames), and verifies that raising
+// MAX_HISTORY keeps AO-11 departure convergence fast (<= 1 frame for a clear
+// step) while reducing stationary temporal variance.
+#[test]
+fn stationary_ao_has_low_temporal_variance_and_fast_departure() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let size = [129, 113];
+    let projection = crate::perspective(60f32.to_radians(), size[0] as f32 / size[1] as f32, 0.1);
+    let mut view: crate::shading::uniforms::ViewUniform = bytemuck::Zeroable::zeroed();
+    view.view = glam::Mat4::IDENTITY.to_cols_array_2d();
+    view.projection = projection.to_cols_array_2d();
+    let (depth, normals) = analytic_geometry(&device, &queue, size, projection, true, false, None);
+    let motion = crate::view::targets::target(
+        &device,
+        "still ao variance motion",
+        size,
+        wgpu::TextureFormat::Rgba16Float,
+    );
+    queue.write_texture(
+        motion.texture().as_image_copy(),
+        bytemuck::cast_slice(&vec![[0u16, 0, 0, 0x3c00]; (size[0] * size[1]) as usize]),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size[0] * 8),
+            rows_per_image: None,
+        },
+        motion.texture().size(),
+    );
+    let quality = crate::settings::AmbientOcclusionQuality::Low;
+    let mut ao =
+        super::AmbientOcclusion::new(&crate::view::compile::Creator::now(&device), &queue).now();
+    let mut cameras = crate::view::history::CameraHistory::default();
+    let camera = crate::view::history::CameraFrame {
+        view: glam::Mat4::IDENTITY,
+        projection,
+        jitter: [0.; 2],
+    };
+    const WARMUP: u32 = 64;
+    const MEASURED: usize = 32;
+    let mut frames: Vec<Vec<f32>> = Vec::with_capacity(MEASURED);
+    for frame in 0..(WARMUP + MEASURED as u32) {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        ao.encode(
+            &device,
+            &queue,
+            &mut encoder,
+            &depth,
+            &normals,
+            &view,
+            quality,
+            1.0,
+            frame,
+            None,
+        );
+        let history = cameras.begin(camera, frame == 0, glam::DVec3::ZERO, 0.0, 0);
+        ao.resolve(
+            &device,
+            &queue,
+            &mut encoder,
+            &depth,
+            &motion,
+            history,
+            quality,
+            1.0,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        cameras.finish(history);
+        ao.settle(true);
+        if frame >= WARMUP {
+            frames.push(visibility_values(&device, &queue, ao.output().unwrap()));
+        }
+    }
+    let pixels = (size[0] * size[1]) as usize;
+    let mut var_sum = 0.0f64;
+    let mut active = 0usize;
+    for p in 0..pixels {
+        let mean = frames.iter().map(|f| f64::from(f[p])).sum::<f64>() / MEASURED as f64;
+        // Measure pixels in the occluded crease/corner where XeGTAO varies.
+        if (0.05..=0.95).contains(&mean) {
+            let v = frames
+                .iter()
+                .map(|f| (f64::from(f[p]) - mean).powi(2))
+                .sum::<f64>()
+                / MEASURED as f64;
+            var_sum += v;
+            active += 1;
+        }
+    }
+    let temporal_rms = (var_sum / active.max(1) as f64).sqrt();
+    eprintln!(
+        "AO stationary temporal RMS ({active} active px, Low): {temporal_rms:.6} ({:.3} / 255)",
+        temporal_rms * 255.0
+    );
+    assert!(active > 1000, "expected active AO pixels, got {active}");
+    assert!(
+        temporal_rms < 0.0035,
+        "AO stationary temporal RMS too high: {temporal_rms:.6}"
+    );
+    // Also verify fast post-removal departure after a full 40-frame warmup
+    // (past MAX_HISTORY = 32): AO-11 must reset immediately when a blocker
+    // leaves or arrives.
+    let mut receiver = StillReceiver::new([17, 19]).expect("device available");
+    let count = receiver.pixels();
+    let (open, occluded) = (vec![204u32; count], vec![51u32; count]);
+    for _ in 0..40 {
+        receiver.frame(&occluded);
+    }
+    let after_leave = receiver.frame(&open);
+    assert!(
+        after_leave.iter().all(|&v| v == 204),
+        "AO-11 failed to reset immediately after 40-frame history: min={}",
+        after_leave.iter().min().unwrap()
     );
 }

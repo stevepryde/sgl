@@ -304,7 +304,7 @@ pub const MAX_QUALITY_CASCADES: u32 = 4;
 /// The example-owned `--max-quality` bundle, not a library default: these
 /// fields replace `settings`' own; every other field is kept.
 pub fn apply_max_quality(settings: &mut Settings) {
-    settings.antialiasing = Antialiasing::Fsr2;
+    settings.antialiasing = Antialiasing::Fsr3;
     settings.fsr_quality = FsrQuality::NativeAa;
     settings.scene_resolution = SceneResolution::Full;
     settings.anisotropic_filtering = AnisotropicFiltering::X16;
@@ -1631,11 +1631,11 @@ mod tests {
     #[test]
     fn fixture_settings_are_resolved_before_explicit_overrides() {
         let mut requested = settings();
-        requested.antialiasing = Antialiasing::Fsr2;
+        requested.antialiasing = Antialiasing::Fsr3;
         requested.hardware_ray_tracing = true;
         let fixture = json!({"settings":requested});
         let resolved = resolve_settings(Some(&fixture), None, false, false, None).unwrap();
-        assert_eq!(resolved.antialiasing, Antialiasing::Fsr2);
+        assert_eq!(resolved.antialiasing, Antialiasing::Fsr3);
         assert!(resolved.hardware_ray_tracing);
         let override_settings = json!(settings());
         let resolved = resolve_settings(
@@ -1656,7 +1656,7 @@ mod tests {
             serde_json::from_str(include_str!("../../fixtures/bistro-daylight.json")).unwrap();
         let resolved = resolve_settings(Some(&recipe), None, true, false, None).unwrap();
         // The bundle's fields win over the recipe's.
-        assert_eq!(resolved.antialiasing, Antialiasing::Fsr2);
+        assert_eq!(resolved.antialiasing, Antialiasing::Fsr3);
         assert_eq!(resolved.fsr_quality, FsrQuality::NativeAa);
         assert_eq!(resolved.smaa_quality, SmaaQuality::Ultra);
         assert_eq!(resolved.bloom, Bloom::On);

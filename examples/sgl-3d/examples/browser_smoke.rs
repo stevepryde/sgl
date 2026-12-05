@@ -1029,11 +1029,9 @@ async fn configuration(
     }
     // FSR runs on a device requested with its features, and otherwise
     // reports why not: a fallback there, or a silent one anywhere, fails.
-    if matches!(
-        settings.antialiasing,
-        Antialiasing::Fsr2 | Antialiasing::Fsr3
-    ) && ((rendered.antialiasing == settings.antialiasing) == rendered.fsr_error.is_some()
-        || (fsr_requested && rendered.antialiasing != settings.antialiasing))
+    if settings.antialiasing == Antialiasing::Fsr3
+        && ((rendered.antialiasing == settings.antialiasing) == rendered.fsr_error.is_some()
+            || (fsr_requested && rendered.antialiasing != settings.antialiasing))
     {
         return Err(format!(
             "FSR chosen{}: {:?} in effect with reason {:?}",
@@ -3275,26 +3273,6 @@ async fn smoke(report: &mut String) -> Result<(), String> {
         // FSR at Native AA, where it only antialiases, and at a quality
         // that upscales.
         (
-            "FSR2 Native AA",
-            Settings {
-                antialiasing: Antialiasing::Fsr2,
-                fsr_quality: FsrQuality::NativeAa,
-                ..high
-            },
-            false,
-            Programs::Ordinary,
-        ),
-        (
-            "FSR2 Quality",
-            Settings {
-                antialiasing: Antialiasing::Fsr2,
-                fsr_quality: FsrQuality::Quality,
-                ..high
-            },
-            false,
-            Programs::Ordinary,
-        ),
-        (
             "FSR3 Native AA",
             Settings {
                 antialiasing: Antialiasing::Fsr3,
@@ -3357,7 +3335,7 @@ async fn smoke(report: &mut String) -> Result<(), String> {
 
 /// FSR on the port's core resource set, which a browser without
 /// `texture-formats-tier2` runs: a second device, requested
-/// with FSR's features less that one, renders FSR2 and FSR3 at Quality and
+/// with FSR's features less that one, renders FSR3 at Quality and
 /// passes the same checks.
 async fn core_set(report: &mut String) -> Result<(), String> {
     let adapter = sgl_webgpu::instance(&wgpu::InstanceDescriptor::new_without_display_handle())
@@ -3388,10 +3366,7 @@ async fn core_set(report: &mut String) -> Result<(), String> {
     let mut timing = None;
     let mut scene = Scene::new(&device, &queue);
     let content = add_content(&device, &queue, &mut scene)?;
-    for (name, antialiasing) in [
-        ("FSR2 Quality, core set", Antialiasing::Fsr2),
-        ("FSR3 Quality, core set", Antialiasing::Fsr3),
-    ] {
+    for (name, antialiasing) in [("FSR3 Quality, core set", Antialiasing::Fsr3)] {
         let settings = Settings {
             screen_space_reflections: ScreenSpaceReflections::Full,
             ambient_occlusion: AmbientOcclusionQuality::High,

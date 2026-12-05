@@ -5,8 +5,8 @@ use crate::FrameInput;
 use crate::scene::RayData;
 use crate::settings::{
     AmbientOcclusionQuality, Antialiasing, ContactShadows, DynamicGiQuality, FogQuality,
-    FsrVersion, ReflectionMethod, RenderPreset, SceneResolution, ScreenSpaceIndirect,
-    ScreenSpaceReflections, Settings, ShadowQuality, Sharpening, Upscaling, WorldSpaceReflections,
+    ReflectionMethod, RenderPreset, SceneResolution, ScreenSpaceIndirect, ScreenSpaceReflections,
+    Settings, ShadowQuality, Sharpening, Upscaling, WorldSpaceReflections,
 };
 use crate::shading::RayQueryForm;
 use crate::shading::bind::BindingTier;
@@ -120,8 +120,8 @@ pub(super) fn sizing(settings: &Settings) -> Sizing {
         fsr: settings
             .antialiasing
             .resolve(settings.low())
-            .fsr()
-            .map(|version| (version, settings.fsr_quality)),
+            .is_fsr()
+            .then_some(settings.fsr_quality),
         bloom_targets: bloom(settings),
     }
 }
@@ -159,9 +159,9 @@ pub(super) fn scene_size(
 /// The antialiasing that runs for `settings`: their choice resolved for the
 /// preset, with TAA where FSR is chosen but not `fsr_running`. The saved
 /// choice is unchanged.
-pub(super) fn antialiasing(settings: &Settings, fsr_running: Option<FsrVersion>) -> Antialiasing {
+pub(super) fn antialiasing(settings: &Settings, fsr_running: bool) -> Antialiasing {
     match settings.antialiasing.resolve(settings.low()) {
-        choice if choice.fsr().is_some() && choice.fsr() != fsr_running => Antialiasing::Taa,
+        Antialiasing::Fsr3 if !fsr_running => Antialiasing::Taa,
         other => other,
     }
 }
@@ -230,7 +230,7 @@ fn sharpness(settings: &Settings, antialiasing: Antialiasing) -> Option<f32> {
         Sharpening::Off => false,
         Sharpening::On => true,
         Sharpening::Preset => {
-            !settings.low() || antialiasing.fsr().is_some() || settings.upscaling == Upscaling::On
+            !settings.low() || antialiasing.is_fsr() || settings.upscaling == Upscaling::On
         }
     };
     let sharpness = settings.sharpness;
@@ -265,8 +265,8 @@ pub(super) fn first_frame(settings: &Settings, device: Device) -> Effective {
 /// follows.
 #[derive(Clone, Copy)]
 pub(super) struct Device {
-    /// FSR's context runs on it.
-    pub fsr_running: Option<FsrVersion>,
+    /// FSR3's context runs on it.
+    pub fsr_running: bool,
     /// It has the fused pass's attachments.
     pub fused_supported: bool,
     /// It binds the depth pyramid's storage textures.
@@ -415,7 +415,7 @@ pub(super) fn resolve(
     let post_fx_camera = perspective && p[2][2] == 0. && p[3][2] > 0.;
     let antialiasing = antialiasing(settings, fsr_running);
     let taa = antialiasing == Antialiasing::Taa && !disable.taa && post_fx_camera;
-    let fsr = antialiasing.fsr().is_some() && !disable.fsr && post_fx_camera;
+    let fsr = antialiasing.is_fsr() && !disable.fsr && post_fx_camera;
     let screen_space = match settings.screen_space_reflections {
         _ if !post_fx_camera => None,
         ScreenSpaceReflections::Off => None,
@@ -434,15 +434,12 @@ pub(super) fn resolve(
     });
     // DiligentFX's SSR shares TAA's post-effect context.
     let crystal = screen_space.is_some_and(|ssr| ssr.method == ReflectionMethod::Crystal);
-    // The camera's shadow filter: Godot's hard tap at Low; at High, Bevy's
-    // spiral while temporal antialiasing resolves it, widened to each
-    // light's penumbra with soft shadows, else its Gaussian.
+    // The camera's shadow filter: Godot's hard tap at Low; at High, the
+    // frame-independent soft (PCSS) filter with soft shadows, else Castaño's
+    // Gaussian, regardless of antialiasing mode.
     let shadow_filter = match settings.shadow_quality {
         ShadowQuality::Low => ShadowFilter::Hardware,
-        ShadowQuality::High if (taa || fsr) && settings.soft_shadows.enabled(low) => {
-            ShadowFilter::Soft
-        }
-        ShadowQuality::High if taa || fsr => ShadowFilter::Temporal,
+        ShadowQuality::High if settings.soft_shadows.enabled(low) => ShadowFilter::Soft,
         ShadowQuality::High => ShadowFilter::Gaussian,
     };
     let motion_blur = motion_blur(settings, input).filter(|_| post_fx_camera);
@@ -581,7 +578,7 @@ mod ray_data_tests {
         };
         let input = FrameInput::new(camera);
         let device = Device {
-            fsr_running: None,
+            fsr_running: false,
             fused_supported: true,
             occlusion_supported: true,
             ray_queries: Some(RayQueryForm::Baseline),
@@ -641,7 +638,7 @@ mod ray_data_tests {
             eye: glam::Vec3::ZERO,
         });
         let synthetic = Device {
-            fsr_running: None,
+            fsr_running: false,
             fused_supported: true,
             occlusion_supported: true,
             ray_queries: Some(RayQueryForm::Baseline),
@@ -703,7 +700,7 @@ mod ray_data_tests {
 #[cfg(all(test, feature = "diagnostics"))]
 mod temporal_mask_tests {
     use super::*;
-    use crate::settings::{Antialiasing, FsrVersion};
+    use crate::settings::Antialiasing;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     // Plausible defects: a TAA frame binds the temporal masks though nothing
@@ -726,7 +723,7 @@ mod temporal_mask_tests {
         let mut input = FrameInput::new(camera);
         input.atmosphere = true;
         let device = Device {
-            fsr_running: Some(FsrVersion::Fsr2),
+            fsr_running: true,
             fused_supported: true,
             occlusion_supported: true,
             ray_queries: None,
@@ -767,7 +764,7 @@ mod temporal_mask_tests {
         };
         assert!(!held(&no_heat, alone[2]), "heat with the setting off");
         let fsr = Settings {
-            antialiasing: Antialiasing::Fsr2,
+            antialiasing: Antialiasing::Fsr3,
             ..taa
         };
         assert!(!held(&fsr, none), "an FSR frame nothing can mark");
@@ -819,35 +816,31 @@ mod sharpening_tests {
             ray_queries: None,
             tier: BindingTier::Extended,
         };
-        let fsr2 = Some(FsrVersion::Fsr2);
-        let fsr3 = Some(FsrVersion::Fsr3);
         let (high, low) = (RenderPreset::High, RenderPreset::Low);
         let (off, on) = (Upscaling::Off, Upscaling::On);
-        // Preset, requested antialiasing, the FSR the device runs,
+        // Preset, requested antialiasing, whether FSR runs on the device,
         // upscaling, sharpening, and whether the frame is sharpened.
         let cases = [
-            (high, A::Preset, None, off, S::Preset, true),
-            (high, A::Smaa, None, off, S::Preset, true),
-            (high, A::Off, None, off, S::Preset, true),
-            (high, A::Fsr2, fsr2, off, S::Preset, true),
-            (high, A::Fsr2, None, off, S::Preset, true),
-            (low, A::Preset, None, off, S::Preset, false),
-            (low, A::Taa, None, off, S::Preset, false),
-            (low, A::Off, None, off, S::Preset, false),
-            (low, A::Smaa, None, on, S::Preset, true),
-            (low, A::Taa, None, on, S::Preset, true),
-            (low, A::Fsr2, fsr2, off, S::Preset, true),
-            (low, A::Fsr3, fsr3, off, S::Preset, true),
+            (high, A::Preset, false, off, S::Preset, true),
+            (high, A::Smaa, false, off, S::Preset, true),
+            (high, A::Off, false, off, S::Preset, true),
+            (high, A::Fsr3, true, off, S::Preset, true),
+            (high, A::Fsr3, false, off, S::Preset, true),
+            (low, A::Preset, false, off, S::Preset, false),
+            (low, A::Taa, false, off, S::Preset, false),
+            (low, A::Off, false, off, S::Preset, false),
+            (low, A::Smaa, false, on, S::Preset, true),
+            (low, A::Taa, false, on, S::Preset, true),
+            (low, A::Fsr3, true, off, S::Preset, true),
             // FSR requested on a device without it: TAA is in effect.
-            (low, A::Fsr2, None, off, S::Preset, false),
-            (low, A::Fsr3, fsr2, off, S::Preset, false),
-            (low, A::Fsr2, None, on, S::Preset, true),
-            (high, A::Taa, None, off, S::Off, false),
-            (high, A::Fsr2, fsr2, on, S::Off, false),
-            (low, A::Fsr2, fsr2, off, S::Off, false),
-            (low, A::Smaa, None, off, S::On, true),
-            (low, A::Off, None, off, S::On, true),
-            (high, A::Taa, None, off, S::On, true),
+            (low, A::Fsr3, false, off, S::Preset, false),
+            (low, A::Fsr3, false, on, S::Preset, true),
+            (high, A::Taa, false, off, S::Off, false),
+            (high, A::Fsr3, true, on, S::Off, false),
+            (low, A::Fsr3, true, off, S::Off, false),
+            (low, A::Smaa, false, off, S::On, true),
+            (low, A::Off, false, off, S::On, true),
+            (high, A::Taa, false, off, S::On, true),
         ];
         for (preset, antialiasing, fsr_running, upscaling, sharpening, sharpened) in cases {
             let settings = Settings {
@@ -867,7 +860,7 @@ mod sharpening_tests {
             assert_eq!(
                 sharpness,
                 sharpened.then_some(0.8),
-                "{preset:?}, {antialiasing:?} on a device running {fsr_running:?}, \
+                "{preset:?}, {antialiasing:?} on a device running FSR={fsr_running}, \
                  upscaling {upscaling:?}, sharpening {sharpening:?}"
             );
         }
@@ -877,7 +870,7 @@ mod sharpening_tests {
                 sharpness,
                 ..Settings::default()
             };
-            let resolved = resolve(&settings, &input, SceneContent::default(), device(None));
+            let resolved = resolve(&settings, &input, SceneContent::default(), device(false));
             assert_eq!(resolved.sharpness, Some(effective), "sharpness {sharpness}");
         }
     }
@@ -908,7 +901,7 @@ mod contact_shadow_tests {
         let orthographic =
             glam::camera::rh::proj::directx::orthographic(-5., 5., -5., 5., 100., 0.1);
         let device = Device {
-            fsr_running: None,
+            fsr_running: false,
             fused_supported: true,
             occlusion_supported: true,
             ray_queries: Some(RayQueryForm::Baseline),
@@ -992,36 +985,44 @@ mod shadow_filter_tests {
     use crate::settings::SoftShadows;
     use wasm_bindgen_test::wasm_bindgen_test;
 
-    // Plausible defects: soft shadows resolved on where the temporal filter
-    // does not run (SMAA, no antialiasing, the Low shadow quality), so eight
-    // turned taps go unresolved; the Preset value not following the preset,
-    // or an explicit value overridden by it; FSR left out of the temporal
-    // condition. The oracle is the settings guide's rule: the soft filter
-    // where the setting resolves on (Preset: on at High, off at Low) and
-    // the temporal filter runs (High shadows with TAA or FSR running).
+    // Plausible defects: shadow filtering still gated on TAA or FSR (so
+    // soft shadows drop out under SMAA or Off, or High without soft shadows
+    // switches filters with antialiasing); the Preset value not following
+    // the preset, or an explicit value overridden by it; Low shadow quality
+    // taking Soft or Gaussian instead of Hardware. The oracle: Low quality
+    // always takes Hardware; High takes Soft when soft_shadows resolves on
+    // (Preset: on at High, off at Low) and Gaussian otherwise, independent
+    // of antialiasing mode.
     #[wasm_bindgen_test(unsupported = test)]
-    fn soft_shadows_resolve_where_the_temporal_filter_runs() {
+    fn shadow_filter_is_independent_of_antialiasing() {
         let input = FrameInput::new(crate::Camera {
             view: glam::Mat4::IDENTITY,
             projection: crate::perspective(1., 1., 0.1),
             eye: glam::Vec3::ZERO,
         });
-        use Antialiasing::{Fsr2, Smaa, Taa};
-        use ShadowFilter::{Gaussian, Hardware, Soft, Temporal};
+        use Antialiasing::{Fsr3, Smaa, Taa};
+        use ShadowFilter::{Gaussian, Hardware, Soft};
         use SoftShadows as S;
         let (low, high) = (RenderPreset::Low, RenderPreset::High);
         let (low_maps, high_maps) = (ShadowQuality::Low, ShadowQuality::High);
         let rows = [
             (high, S::Preset, Taa, high_maps, Soft),
-            (low, S::Preset, Taa, high_maps, Temporal),
-            (high, S::Off, Taa, high_maps, Temporal),
+            (high, S::Preset, Fsr3, high_maps, Soft),
+            (high, S::Preset, Smaa, high_maps, Soft),
+            (high, S::Preset, Antialiasing::Off, high_maps, Soft),
+            (low, S::Preset, Taa, high_maps, Gaussian),
+            (low, S::Preset, Fsr3, high_maps, Gaussian),
+            (high, S::Off, Taa, high_maps, Gaussian),
+            (high, S::Off, Fsr3, high_maps, Gaussian),
+            (high, S::Off, Smaa, high_maps, Gaussian),
+            (high, S::Off, Antialiasing::Off, high_maps, Gaussian),
             (low, S::On, Taa, high_maps, Soft),
-            (high, S::On, Fsr2, high_maps, Soft),
-            (high, S::On, Smaa, high_maps, Gaussian),
-            (high, S::On, Antialiasing::Off, high_maps, Gaussian),
+            (high, S::On, Fsr3, high_maps, Soft),
+            (high, S::On, Smaa, high_maps, Soft),
+            (high, S::On, Antialiasing::Off, high_maps, Soft),
+            (low, S::On, Antialiasing::Preset, high_maps, Soft),
             (high, S::On, Taa, low_maps, Hardware),
-            // The Low preset's own antialiasing is SMAA.
-            (low, S::On, Antialiasing::Preset, high_maps, Gaussian),
+            (high, S::Off, Smaa, low_maps, Hardware),
         ];
         for (preset, soft_shadows, antialiasing, shadow_quality, expected) in rows {
             let settings = Settings {
@@ -1033,7 +1034,7 @@ mod shadow_filter_tests {
             };
             // FSR runs where it is chosen.
             let device = Device {
-                fsr_running: antialiasing.fsr(),
+                fsr_running: antialiasing.is_fsr(),
                 fused_supported: true,
                 occlusion_supported: true,
                 ray_queries: None,

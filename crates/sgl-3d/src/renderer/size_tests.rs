@@ -93,15 +93,15 @@ fn one_pixel_thin_sizes_render_with_default_settings() {
 // (TAA, Crystal SSR) rendered at the old size. The oracle is the documented
 // contract of `render`: history restarts after a resize that changed the
 // targets, so the frame after render, resize, finish_frame starts invalid,
-// while the same sequence without a resize continues history. Switching FSR
-// versions at identical dimensions must also invalidate shared history.
+// while the same sequence without a resize continues history. Starting or
+// stopping FSR3 at identical dimensions must also invalidate shared history.
 #[test]
 fn resize_between_render_and_finish_restarts_history() {
     use crate::settings::{Antialiasing, FsrQuality, SceneResolution};
     for (before, after, second) in [
         (Antialiasing::Taa, Antialiasing::Taa, [80, 48]),
-        (Antialiasing::Fsr2, Antialiasing::Fsr3, [64, 48]),
-        (Antialiasing::Fsr3, Antialiasing::Fsr2, [64, 48]),
+        (Antialiasing::Taa, Antialiasing::Fsr3, [64, 48]),
+        (Antialiasing::Fsr3, Antialiasing::Taa, [64, 48]),
     ] {
         let Some((device, queue)) = test_support::fsr_device() else {
             return;
@@ -124,7 +124,7 @@ fn resize_between_render_and_finish_restarts_history() {
             &settings,
         )
         .unwrap();
-        if before != Antialiasing::Taa
+        if (before != Antialiasing::Taa || after != Antialiasing::Taa)
             && !crate::stages::antialiasing::fsr::supported(device.features())
         {
             continue;

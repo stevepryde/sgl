@@ -1,112 +1,107 @@
-//! AMD FidelityFX Super Resolution 2 and 3.1.4 (`sp-fidelity`, FidelityFX SDK
+//! AMD FidelityFX Super Resolution 3.1.4 (`sp-fidelity`, FidelityFX SDK
 //! 1.1.4, run by `sp-fidelity-wgpu`) as SGL3D's upscaling
 //! antialiasing: the one place SGL3D-specific adaptation of the port exists,
 //! as `view/post_fx.rs` is for DiligentFX.
 //!
-//! FSR3 uses the standalone `ffx_fsr3upscaler` component, with its own SDK
+//! Uses the standalone `ffx_fsr3upscaler` component, with its SDK
 //! quality/jitter helpers and three shared scratch textures, not the composite
-//! frame-generation API. The same HDR placement, masks, reversed-Z camera,
-//! motion scale, exposure and reset rules below apply to both versions; see
-//! `docs/techniques/super-resolution-upscaler.md`, `ffx_fsr3upscaler.cpp`
-//! and `samples/fsrapi/fsrapirendermodule.cpp` at the retained SDK revision.
-//! Godot's `servers/rendering/renderer_rd/effects/fsr2.cpp` follows the same
+//! frame-generation API. See `docs/techniques/super-resolution-upscaler.md`,
+//! `ffx_fsr3upscaler.cpp` and `samples/fsrapi/fsrapirendermodule.cpp` at the
+//! retained SDK revision; Godot's
+//! `servers/rendering/renderer_rd/effects/fsr2.cpp` follows the same
 //! caller-owned inputs and per-view history pattern.
 //!
 //! Integrated as AMD's documentation describes
-//! (`vendor/sdk-1.1.4/docs/techniques/super-resolution-temporal.md` in `sp-fidelity`,
-//! cited below as "docs" with line numbers) and as AMD's FSR sample does it
+//! (`vendor/sdk-1.1.4/docs/techniques/super-resolution-upscaler.md` in
+//! `sp-fidelity`, cited below as "docs") and as AMD's FSR sample does it
 //! (`samples/fsrapi/fsrapirendermodule.{h,cpp}` at the SDK revision):
 //!
-//! - Placement (docs 281–301): every pass up to and including heat distortion
-//!   renders at the render size; FSR2 upscales the linear HDR frame to the
-//!   scene size; bloom and tone mapping follow at the scene size.
+//! - Placement: every pass up to and including heat distortion renders at the
+//!   render size; FSR3 upscales the linear HDR frame to the scene size; bloom
+//!   and tone mapping follow at the scene size.
 //! - Context: created for the scene size, with the render size the quality
-//!   gives as its maximum render size (docs 364–365:
-//!   `contextDescription.maxRenderSize` is the render size), and recreated
-//!   when either changes, as the sample's `UpdateFSRContext` does. FSR sizes
-//!   its render-resolution targets by the maximum render size, so the scene
-//!   size there would hold them 2.25 (Quality) to 9 (Ultra Performance)
-//!   times too large. A quality change restarts every history in any case
-//!   (the register's F-16).
-//! - Jitter: `ffxFsr2GetJitterOffset` over `ffxFsr2GetJitterPhaseCount`
-//!   phases, counted by frame as the sample's `m_JitterIndex`; the projection
-//!   offset is `(2 x / width, -2 y / height)` in NDC and the dispatch gets the
-//!   pixel offset (docs 382–435).
-//! - Texture mip bias `log2(render / display) - 1` (docs 453–470; the
-//!   sample's `cMipBias` at its preset ratios).
+//!   gives as its maximum render size (`contextDescription.maxRenderSize` is
+//!   the render size), and recreated when either changes, as the sample's
+//!   `UpdateFSRContext` does. FSR3 sizes its render-resolution targets by the
+//!   maximum render size, so the scene size there would hold them 2.25
+//!   (Quality) to 9 (Ultra Performance) times too large. A quality change
+//!   restarts every history in any case (the register's F-16).
+//! - Jitter: `ffxFsr3UpscalerGetJitterOffset` over
+//!   `ffxFsr3UpscalerGetJitterPhaseCount` phases, counted by frame as the
+//!   sample's `m_JitterIndex`; the projection offset is
+//!   `(2 x / width, -2 y / height)` in NDC and the dispatch gets the pixel
+//!   offset.
+//! - Texture mip bias `log2(render / display) - 1` (the sample's `cMipBias`
+//!   at its preset ratios).
 //! - Motion vectors: SGL3D's unjittered `stable_motion` is current minus
-//!   previous UV (+y down) at the render size. FSR2 wants the motion from the
-//!   current pixel to its previous position (docs 199): it multiplies by
-//!   `motionVectorScale / renderSize` (`fsr2Dispatch`,
-//!   `LoadInputMotionVector`) and reprojects to `uv + motion`
-//!   (`ffx_fsr2_reproject.h`), so the scale is minus the render size.
+//!   previous UV (+y down) at the render size. FSR3 wants the motion from the
+//!   current pixel to its previous position: it multiplies by
+//!   `motionVectorScale / renderSize` (`LoadInputMotionVector`) and
+//!   reprojects to `uv + motion` (`ffx_fsr3upscaler_reproject.h`), so the
+//!   scale is minus the render size.
 //! - Depth: SGL3D's infinite reversed-Z surface depth (the opaque depth, or
 //!   the receivers' over it: the Surface contract), flagged
-//!   `FFX_FSR2_ENABLE_DEPTH_INVERTED | FFX_FSR2_ENABLE_DEPTH_INFINITE`, with
-//!   `cameraNear = FLT_MAX` and `cameraFar` the near plane, as the sample and
-//!   the SDK's debug checker expect for that configuration.
-//! - Exposure: the frame's exposure stage meters the frame before FSR2, and
-//!   FSR2 reads its 1×1 exposure texture: the docs (262) ask for the exposure
-//!   the later tone mapping uses. `FFX_FSR2_ENABLE_AUTO_EXPOSURE` (docs 266,
-//!   used by the sample) would substitute an ISO-100 estimate of the frame's
+//!   `FFX_FSR3UPSCALER_ENABLE_DEPTH_INVERTED | FFX_FSR3UPSCALER_ENABLE_DEPTH_INFINITE`,
+//!   with `cameraNear = FLT_MAX` and `cameraFar` the near plane, as the sample
+//!   and the SDK's debug checker expect for that configuration.
+//! - Exposure: the frame's exposure stage meters the frame before FSR3, and
+//!   FSR3 reads its 1×1 exposure texture: the docs ask for the exposure the
+//!   later tone mapping uses. `FFX_FSR3UPSCALER_ENABLE_AUTO_EXPOSURE` (used
+//!   by the sample) would substitute an ISO-100 estimate of the frame's
 //!   average luminance, a different exposure than the displayed image has.
 //!   The input is not pre-exposed: `preExposure` is 1.
-//! - `FFX_FSR2_ENABLE_HIGH_DYNAMIC_RANGE`: linear HDR input (docs 478–482).
-//! - `frameTimeDelta` in milliseconds from the frame's `frame_time_ms`
-//!   (docs 472–476), made finite and non-negative first
-//!   (`frame_time_delta`): the SDK's clamp to a second passes a NaN on to
-//!   its luminance pyramid's temporal blend.
-//! - Sharpening: dispatched with `enableSharpening` false, so FSR's
+//! - `FFX_FSR3UPSCALER_ENABLE_HIGH_DYNAMIC_RANGE`: linear HDR input.
+//! - `frameTimeDelta` in milliseconds from the frame's `frame_time_ms`, made
+//!   finite and non-negative first (`frame_time_delta`): the SDK's clamp to a
+//!   second passes a NaN on to its luminance pyramid's temporal blend.
+//! - Sharpening: dispatched with `enableSharpening` false, so FSR3's
 //!   accumulate pass writes the output and its RCAS never runs; post
 //!   sharpens the frame instead, once, after tone mapping, as it does every
 //!   antialiasing mode's (`Settings::sharpening`, Frame item 15), and
-//!   `Settings::sharpness` is the sharpening slider the docs (110) ask
-//!   applications to expose. This departs from AMD's integration, in which
-//!   FSR's own RCAS sharpens, and from Godot and Wicked Engine, which pass
-//!   the sharpness to this dispatch: their RCAS sharpens the linear HDR
-//!   frame, the sharpening would differ between FSR and the other modes,
-//!   and a frame also upscaled spatially would be sharpened twice (D-61).
-//! - Reactive and transparency-and-composition masks (docs 222–242) at the
-//!   render size, bound in the frames a writer marks them (the register's
-//!   F-15); in any other the dispatch names none and the SDK binds its own
-//!   1×1 zero texture in their place (`ffxFsr2ContextDispatch`: a null
-//!   reactive or transparency-and-composition resource takes
-//!   `INTERNAL_DEFAULT_REACTIVITY`), which reads as a cleared mask does.
-//!   They are written as AMD's FSR sample writes them from its
-//!   translucency pass (`view::targets::mask_targets`): cleared before the camera's
-//!   transparent draws, additive effects marking reactivity as its reactive
-//!   particles do, at the frame's exposure, a pixel's reactivity at most 0.9
-//!   (`shading/temporal_masks.wgsl`), and mist marking transparency and
-//!   composition as its translucent materials do (`glow.wgsl`, `mist.wgsl`).
-//!   Before them, opaque and masked surfaces whose shading changes where
-//!   they stand still (`Scene::shading_changes`) mark transparency and
-//!   composition 1, as its animated textures do (docs 237 name animated
-//!   textures; `view::targets::composition_targets`). After
-//!   them all, heat distortion marks its weight where it covers (in front
-//!   of the opaque depth) as transparency and composition, accumulated as
-//!   the translucent draws accumulate theirs, under their condition
-//!   (`heat.wgsl`). It displaces the frame in screen space: its pixels keep
-//!   the surface behind's motion while what they show changes, which the
-//!   upscaler docs give the T&C mask, for areas whose "motion vectors [do
-//!   not match] the change in shading", "a softer alternative compared to
-//!   the reactive mask, as it only affects locks and color clamping"
-//!   (`super-resolution-upscaler.md` 131). Reactivity is for content that
-//!   leaves no depth or motion footprint, its alpha the proxy (docs
-//!   222–227); distortion has the surface behind as its footprint and no
-//!   alpha, and AMD's sample draws no distortion to follow. SDK
-//!   1.1.4's `ffxFsr2ContextGenerateReactiveMask` schedules nothing, and the
-//!   docs prefer masks rendered from materials to generated ones.
+//!   `Settings::sharpness` is the sharpening slider the docs ask applications
+//!   to expose. This departs from AMD's integration, in which FSR's own RCAS
+//!   sharpens, and from Godot and Wicked Engine, which pass the sharpness to
+//!   this dispatch: their RCAS sharpens the linear HDR frame, the sharpening
+//!   would differ between FSR and the other modes, and a frame also upscaled
+//!   spatially would be sharpened twice (D-61).
+//! - Reactive and transparency-and-composition masks at the render size,
+//!   bound in the frames a writer marks them (the register's F-15); in any
+//!   other the dispatch names none and the SDK binds its own 1×1 zero texture
+//!   in their place (`ffxFsr3UpscalerContextDispatch`: a null reactive or
+//!   transparency-and-composition resource takes `INTERNAL_DEFAULT_REACTIVITY`),
+//!   which reads as a cleared mask does. They are written as AMD's FSR sample
+//!   writes them from its translucency pass (`view::targets::mask_targets`):
+//!   cleared before the camera's transparent draws, additive effects marking
+//!   reactivity as its reactive particles do, at the frame's exposure, a
+//!   pixel's reactivity at most 0.9 (`shading/temporal_masks.wgsl`), and mist
+//!   marking transparency and composition as its translucent materials do
+//!   (`glow.wgsl`, `mist.wgsl`). Before them, opaque and masked surfaces
+//!   whose shading changes where they stand still (`Scene::shading_changes`)
+//!   mark transparency and composition 1, as its animated textures do
+//!   (`view::targets::composition_targets`). After them all, heat distortion
+//!   marks its weight where it covers (in front of the opaque depth) as
+//!   transparency and composition, accumulated as the translucent draws
+//!   accumulate theirs, under their condition (`heat.wgsl`). It displaces the
+//!   frame in screen space: its pixels keep the surface behind's motion while
+//!   what they show changes, which the upscaler docs give the T&C mask, for
+//!   areas whose "motion vectors [do not match] the change in shading", "a
+//!   softer alternative compared to the reactive mask, as it only affects
+//!   locks and color clamping" (`super-resolution-upscaler.md` 131).
+//!   Reactivity is for content that leaves no depth or motion footprint, its
+//!   alpha the proxy; distortion has the surface behind as its footprint and
+//!   no alpha, and AMD's sample draws no distortion to follow. The docs
+//!   prefer masks rendered from materials to generated ones.
 //! - Reset on SGL3D history loss: an invalid temporal frame (a camera cut, a
-//!   resize or another scene), a frame after one FSR did not run in or that
-//!   was not finished (U-2), or a new render size; the docs (447–451) reset
-//!   for camera jump cuts. Content and lighting changes keep
-//!   history: FSR2's shading change detection handles them (docs 720, 777).
+//!   resize or another scene), a frame after one FSR3 did not run in or that
+//!   was not finished (U-2), or a new render size; the docs reset for camera
+//!   jump cuts. Content and lighting changes keep history: FSR3's shading
+//!   change detection handles them.
 //!
 //! The context's pipelines are created with it; an error there (for example a
-//! pass the device cannot run) leaves FSR2 unavailable and the caller falls
+//! pass the device cannot run) leaves FSR3 unavailable and the caller falls
 //! back to TAA. So does a dispatch whose job fails, which the backend
-//! reports through `take_job_error`, since `ffxFsr2ContextDispatch` ignores
-//! its jobs' result.
+//! reports through `take_job_error`, since `ffxFsr3UpscalerContextDispatch`
+//! ignores its jobs' result.
 //!
 //! Resource sets (`sp_fidelity_wgpu::FfxWgpuResourceSet`): the port's backend
 //! runs the SDK's own formats, texture atomics and wave operations on a
@@ -119,19 +114,12 @@
 //! backend's, from the device's features; `features` requests the first the
 //! adapter has. FSR3's three shared textures are the backend's allocations
 //! for the same reason.
-use crate::settings::{FsrQuality, FsrVersion};
+use crate::settings::FsrQuality;
 use crate::view::history::Kept;
-use sp_fidelity::fsr2::{
-    FFX_FSR2_ENABLE_DEPTH_INFINITE, FFX_FSR2_ENABLE_DEPTH_INVERTED,
-    FFX_FSR2_ENABLE_HIGH_DYNAMIC_RANGE, FfxFsr2Context, FfxFsr2ContextDescription,
-    FfxFsr2DispatchDescription, FfxFsr2QualityMode, ffx_fsr2_context_create,
-    ffx_fsr2_context_destroy, ffx_fsr2_context_dispatch, ffx_fsr2_get_jitter_offset,
-    ffx_fsr2_get_jitter_phase_count, ffx_fsr2_get_render_resolution_from_quality_mode,
-};
 use sp_fidelity::fsr3upscaler::*;
 use sp_fidelity::types::{
-    FFX_RESOURCE_STATE_COMPUTE_READ, FFX_RESOURCE_STATE_UNORDERED_ACCESS, FfxCommandList,
-    FfxDimensions2D, FfxEffect, FfxFloatCoords2D, FfxResource, FfxResourceDescription,
+    FFX_RESOURCE_STATE_COMPUTE_READ, FFX_RESOURCE_STATE_UNORDERED_ACCESS, FfxDimensions2D,
+    FfxEffect, FfxFloatCoords2D, FfxResourceDescription,
 };
 use sp_fidelity_wgpu::{FfxWgpuBackend, FfxWgpuPassTimestamps, ffx_get_interface_wgpu};
 use std::cell::{Cell, RefCell};
@@ -156,52 +144,30 @@ pub(crate) fn supported(features: wgpu::Features) -> bool {
     features.contains(required_features())
 }
 
-/// The SDK quality mode, `None` for Native AA (the sample's `NativeAA`
-/// preset, ratio 1).
-fn quality_mode(quality: FsrQuality) -> Option<FfxFsr2QualityMode> {
-    match quality {
-        FsrQuality::NativeAa => None,
-        FsrQuality::Quality => Some(FfxFsr2QualityMode::Quality),
-        FsrQuality::Balanced => Some(FfxFsr2QualityMode::Balanced),
-        FsrQuality::Performance => Some(FfxFsr2QualityMode::Performance),
-        FsrQuality::UltraPerformance => Some(FfxFsr2QualityMode::UltraPerformance),
-    }
-}
-
 /// The render size for a `display` (scene) size:
-/// `ffxFsr2GetRenderResolutionFromQualityMode`, at least one pixel.
-pub(crate) fn render_size(display: [u32; 2], quality: FsrQuality, version: FsrVersion) -> [u32; 2] {
-    if version == FsrVersion::Fsr3 {
-        let mode = match quality {
-            FsrQuality::NativeAa => FfxFsr3UpscalerQualityMode::NativeAa,
-            FsrQuality::Quality => FfxFsr3UpscalerQualityMode::Quality,
-            FsrQuality::Balanced => FfxFsr3UpscalerQualityMode::Balanced,
-            FsrQuality::Performance => FfxFsr3UpscalerQualityMode::Performance,
-            FsrQuality::UltraPerformance => FfxFsr3UpscalerQualityMode::UltraPerformance,
-        };
-        let (width, height) =
-            ffx_fsr3_upscaler_get_render_resolution_from_quality_mode(display[0], display[1], mode)
-                .expect("valid FSR3 quality mode");
-        return [width.max(1), height.max(1)];
-    }
-    let Some(mode) = quality_mode(quality) else {
-        return display;
+/// `ffxFsr3UpscalerGetRenderResolutionFromQualityMode`, at least one pixel.
+pub(crate) fn render_size(display: [u32; 2], quality: FsrQuality) -> [u32; 2] {
+    let mode = match quality {
+        FsrQuality::NativeAa => FfxFsr3UpscalerQualityMode::NativeAa,
+        FsrQuality::Quality => FfxFsr3UpscalerQualityMode::Quality,
+        FsrQuality::Balanced => FfxFsr3UpscalerQualityMode::Balanced,
+        FsrQuality::Performance => FfxFsr3UpscalerQualityMode::Performance,
+        FsrQuality::UltraPerformance => FfxFsr3UpscalerQualityMode::UltraPerformance,
     };
     let (width, height) =
-        ffx_fsr2_get_render_resolution_from_quality_mode(display[0], display[1], mode)
-            .expect("every FfxFsr2QualityMode is in range");
+        ffx_fsr3_upscaler_get_render_resolution_from_quality_mode(display[0], display[1], mode)
+            .expect("valid FSR3 quality mode");
     [width.max(1), height.max(1)]
 }
 
-/// The texture mip bias AMD recommends, `log2(render / display) - 1`
-/// (docs 458).
+/// The texture mip bias AMD recommends, `log2(render / display) - 1`.
 pub(crate) fn mip_bias(render: [u32; 2], display: [u32; 2]) -> f32 {
     (render[0] as f32 / display[0] as f32).log2() - 1.
 }
 
-/// Compute passes one dispatch may record: its clears and passes
-/// (`fsr2Dispatch`), with room to spare. Timed together as "FSR2", as AMD's
-/// sample profiles the whole upscale.
+/// Compute passes one dispatch may record: its clears and passes, with room
+/// to spare. Timed together as "FSR3", as AMD's sample profiles the whole
+/// upscale.
 const MAX_TIMED_PASSES: u32 = 24;
 
 /// A validation error scope around the port's calls. Native wgpu reports its
@@ -242,7 +208,7 @@ fn ready(pending: &mut PendingError) -> std::task::Poll<Option<wgpu::Error>> {
 /// `frameTimeDelta` for a frame of `frame_time_ms`: that time where it is
 /// finite, no less than zero, and a 60 Hz frame's where it is not. The SDK
 /// clamps to [0, 1000] ms with comparisons a NaN passes
-/// (`ffxFsr2ContextDispatch`, `ffxFsr3UpscalerContextDispatch`).
+/// (`ffxFsr3UpscalerContextDispatch`).
 fn frame_time_delta(frame_time_ms: f32) -> f32 {
     if frame_time_ms.is_finite() {
         frame_time_ms.max(0.)
@@ -275,7 +241,8 @@ pub(crate) struct Inputs<'a> {
 
 pub(crate) struct Fsr {
     backend: Rc<RefCell<FfxWgpuBackend>>,
-    context: Context,
+    context: FfxFsr3UpscalerContext,
+    shared: Option<Box<Shared>>,
     /// Scopes popped around the context's creation and earlier dispatches
     /// whose errors wgpu had not reported yet (WebGPU).
     pending: Vec<PendingError>,
@@ -297,108 +264,74 @@ pub(crate) struct Fsr {
 
 impl Fsr {
     /// A context upscaling frames of `render_size` to `display_size`, or
-    /// why FSR cannot run.
+    /// why FSR3 cannot run.
     pub fn new(
         device: &wgpu::Device,
         display_size: [u32; 2],
         render_size: [u32; 2],
-        version: FsrVersion,
     ) -> Result<Self, String> {
         if !device.features().contains(required_features()) {
             return Err(format!(
-                "the device lacks {}'s features {:?}",
-                version.label(),
+                "the device lacks FSR3's features {:?}",
                 required_features() - device.features()
             ));
         }
         // WebGPU's default is four; `graphics_device::limits` requests the
         // adapter's. The browser would report a pass over the limit only
         // after the frame.
-        let storage_textures = sp_fidelity_wgpu::storage_textures_per_stage(match version {
-            FsrVersion::Fsr2 => FfxEffect::Fsr2,
-            FsrVersion::Fsr3 => FfxEffect::Fsr3Upscaler,
-        })
-        .expect("the port states FSR2's and FSR3's storage textures a stage");
+        let storage_textures =
+            sp_fidelity_wgpu::storage_textures_per_stage(FfxEffect::Fsr3Upscaler)
+                .expect("the port states FSR3's storage textures a stage");
         let available = device.limits().max_storage_textures_per_shader_stage;
         if available < storage_textures {
             return Err(format!(
-                "the device binds {available} storage textures a shader stage and {} needs \
-                 {storage_textures}",
-                version.label()
+                "the device binds {available} storage textures a shader stage and FSR3 needs \
+                 {storage_textures}"
             ));
         }
         let scope = ValidationScope::push(device);
         let (backend, interface) = ffx_get_interface_wgpu(device);
         let dimensions = |[width, height]: [u32; 2]| FfxDimensions2D { width, height };
         let (size, max_render_size) = (dimensions(display_size), dimensions(render_size));
-        let (context, created) = match version {
-            FsrVersion::Fsr2 => {
-                let mut context = FfxFsr2Context::default();
-                let created = ffx_fsr2_context_create(
-                    &mut context,
-                    &FfxFsr2ContextDescription {
-                        flags: FFX_FSR2_ENABLE_HIGH_DYNAMIC_RANGE
-                            | FFX_FSR2_ENABLE_DEPTH_INVERTED
-                            | FFX_FSR2_ENABLE_DEPTH_INFINITE,
-                        max_render_size,
-                        display_size: size,
-                        fp_message: None,
-                        backend_interface: interface,
-                    },
-                );
-                (Context::Fsr2(context), created)
-            }
-            FsrVersion::Fsr3 => {
-                let mut context = FfxFsr3UpscalerContext::default();
-                let created = ffx_fsr3_upscaler_context_create(
-                    &mut context,
-                    &FfxFsr3UpscalerContextDescription {
-                        flags: FFX_FSR3UPSCALER_ENABLE_HIGH_DYNAMIC_RANGE
-                            | FFX_FSR3UPSCALER_ENABLE_DEPTH_INVERTED
-                            | FFX_FSR3UPSCALER_ENABLE_DEPTH_INFINITE,
-                        max_render_size,
-                        max_upscale_size: size,
-                        fp_message: None,
-                        backend_interface: interface,
-                    },
-                );
-                // Standalone FSR3 exposes these three scratch outputs to its
-                // caller (ffxFsr3UpscalerGetSharedResourceDescriptions). They
-                // belong to this context, even without frame generation.
-                // The backend allocates them as it does the context's own:
-                // in the SDK's formats, or its core resource set's where the
-                // device lacks them.
-                let shared = created.and_then(|()| {
-                    let descs = ffx_fsr3_upscaler_get_shared_resource_descriptions(&context)?;
-                    let texture =
-                        |description: sp_fidelity::types::FfxCreateResourceDescription<'_>| {
-                            backend
-                                .borrow()
-                                .ffx_create_texture_wgpu(FfxEffect::Fsr3Upscaler, &description)
-                                .map(|texture| SharedTexture {
-                                    texture,
-                                    description: description.resource_description,
-                                    name: description.name,
-                                })
-                        };
-                    Ok(Shared {
-                        depth: texture(descs.dilated_depth)?,
-                        motion: texture(descs.dilated_motion_vectors)?,
-                        previous_depth: texture(descs.reconstructed_prev_nearest_depth)?,
+        let mut context = FfxFsr3UpscalerContext::default();
+        let created = ffx_fsr3_upscaler_context_create(
+            &mut context,
+            &FfxFsr3UpscalerContextDescription {
+                flags: FFX_FSR3UPSCALER_ENABLE_HIGH_DYNAMIC_RANGE
+                    | FFX_FSR3UPSCALER_ENABLE_DEPTH_INVERTED
+                    | FFX_FSR3UPSCALER_ENABLE_DEPTH_INFINITE,
+                max_render_size,
+                max_upscale_size: size,
+                fp_message: None,
+                backend_interface: interface,
+            },
+        );
+        // Standalone FSR3 exposes these three scratch outputs to its caller
+        // (ffxFsr3UpscalerGetSharedResourceDescriptions). They belong to this
+        // context, even without frame generation. The backend allocates them
+        // as it does the context's own: in the SDK's formats, or its core
+        // resource set's where the device lacks them.
+        let shared = created.and_then(|()| {
+            let descs = ffx_fsr3_upscaler_get_shared_resource_descriptions(&context)?;
+            let texture = |description: sp_fidelity::types::FfxCreateResourceDescription<'_>| {
+                backend
+                    .borrow()
+                    .ffx_create_texture_wgpu(FfxEffect::Fsr3Upscaler, &description)
+                    .map(|texture| SharedTexture {
+                        texture,
+                        description: description.resource_description,
+                        name: description.name,
                     })
-                });
-                let (shared, created) = match shared {
-                    Ok(shared) => (Some(shared), Ok(())),
-                    Err(error) => (None, Err(error)),
-                };
-                (
-                    Context::Fsr3 {
-                        context,
-                        shared: shared.map(Box::new),
-                    },
-                    created,
-                )
-            }
+            };
+            Ok(Shared {
+                depth: texture(descs.dilated_depth)?,
+                motion: texture(descs.dilated_motion_vectors)?,
+                previous_depth: texture(descs.reconstructed_prev_nearest_depth)?,
+            })
+        });
+        let (shared, created) = match shared {
+            Ok(shared) => (Some(Box::new(shared)), Ok(())),
+            Err(error) => (None, Err(error)),
         };
         let texture = |label, size: [u32; 2], format, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -418,7 +351,7 @@ impl Fsr {
         };
         // The backend's output is RGBA16F; captures copy from it.
         let output = texture(
-            version.label(),
+            "FSR3",
             display_size,
             crate::shading::gbuffer::COLOR,
             wgpu::TextureUsages::STORAGE_BINDING
@@ -433,6 +366,7 @@ impl Fsr {
         let fsr = Self {
             backend,
             context,
+            shared,
             pending,
             display_size,
             output,
@@ -445,21 +379,8 @@ impl Fsr {
         };
         match (created, error) {
             (Ok(()), None) => Ok(fsr),
-            (Err(code), _) => Err(format!(
-                "{} context creation failed ({code:#x})",
-                version.label()
-            )),
-            (Ok(()), Some(error)) => Err(format!(
-                "{} context creation failed: {error}",
-                version.label()
-            )),
-        }
-    }
-
-    pub fn version(&self) -> FsrVersion {
-        match self.context {
-            Context::Fsr2(_) => FsrVersion::Fsr2,
-            Context::Fsr3 { .. } => FsrVersion::Fsr3,
+            (Err(code), _) => Err(format!("FSR3 context creation failed ({code:#x})")),
+            (Ok(()), Some(error)) => Err(format!("FSR3 context creation failed: {error}")),
         }
     }
 
@@ -526,16 +447,10 @@ impl Fsr {
         }
         let [width, height] = render_size.map(|v| i32::try_from(v).unwrap_or(i32::MAX));
         let display_width = i32::try_from(self.display_size[0]).unwrap_or(i32::MAX);
-        let (x, y) = match self.version() {
-            FsrVersion::Fsr2 => ffx_fsr2_get_jitter_offset(
-                self.jitter_index,
-                ffx_fsr2_get_jitter_phase_count(width, display_width),
-            ),
-            FsrVersion::Fsr3 => ffx_fsr3_upscaler_get_jitter_offset(
-                self.jitter_index,
-                ffx_fsr3_upscaler_get_jitter_phase_count(width, display_width),
-            ),
-        }
+        let (x, y) = ffx_fsr3_upscaler_get_jitter_offset(
+            self.jitter_index,
+            ffx_fsr3_upscaler_get_jitter_phase_count(width, display_width),
+        )
         .expect("the SDK's jitter phase count is positive");
         if planning {
             return [2. * x / width as f32, -2. * y / height as f32];
@@ -572,11 +487,10 @@ impl Fsr {
         timing: Option<&crate::timing::GpuTiming>,
     ) -> Result<(), String> {
         let projection = inputs.projection;
-        let label = self.version().label();
         // What WebGPU has reported since about the context's creation or an
         // earlier frame's dispatch: FSR stops here, a frame late.
         if let Some(error) = self.deferred_error() {
-            return Err(format!("{label} failed: {error}"));
+            return Err(format!("FSR3 failed: {error}"));
         }
         let scope = ValidationScope::push(device);
         // The backend records into an encoder it owns while it dispatches;
@@ -587,7 +501,8 @@ impl Fsr {
             })
         });
         let recorded = std::mem::replace(encoder, placeholder);
-        let mut description = Dispatch {
+        let shared = self.shared.as_ref().expect("created FSR3 shared resources");
+        let mut description = FfxFsr3UpscalerDispatchDescription {
             jitter_offset: FfxFloatCoords2D {
                 x: self.jitter[0],
                 y: self.jitter[1],
@@ -600,6 +515,12 @@ impl Fsr {
                 width: self.render_size[0],
                 height: self.render_size[1],
             },
+            upscale_size: FfxDimensions2D {
+                width: self.display_size[0],
+                height: self.display_size[1],
+            },
+            // Post sharpens every frame once (Frame item 15).
+            enable_sharpening: false,
             frame_time_delta: frame_time_delta(inputs.frame_time_ms),
             pre_exposure: 1.,
             reset: self.reset,
@@ -614,7 +535,7 @@ impl Fsr {
             let mut backend = self.backend.borrow_mut();
             backend.set_pass_timestamps(
                 timing
-                    .and_then(|t| t.reserve_compute_passes(label, MAX_TIMED_PASSES))
+                    .and_then(|t| t.reserve_compute_passes("FSR3", MAX_TIMED_PASSES))
                     .map(|(query_set, first, count)| FfxWgpuPassTimestamps {
                         query_set,
                         first,
@@ -623,6 +544,7 @@ impl Fsr {
                     }),
             );
             let read = FFX_RESOURCE_STATE_COMPUTE_READ;
+            let write = FFX_RESOURCE_STATE_UNORDERED_ACCESS;
             description.command_list = backend.ffx_get_command_list_wgpu(recorded);
             description.color =
                 backend.ffx_get_resource_wgpu(inputs.color.texture(), "FSR_InputColor", read);
@@ -635,8 +557,8 @@ impl Fsr {
             );
             description.exposure =
                 backend.ffx_get_resource_wgpu(inputs.exposure, "FSR_InputExposure", read);
-            // Without them both stay the null resource `Dispatch` begins
-            // with, for which the SDK binds its 1×1 zero default.
+            // Without them both stay the null resource `DispatchDescription`
+            // begins with, for which the SDK binds its 1×1 zero default.
             if let Some([reactive, composition]) = inputs.masks {
                 description.reactive =
                     backend.ffx_get_resource_wgpu(reactive.texture(), "FSR_InputReactiveMap", read);
@@ -649,12 +571,21 @@ impl Fsr {
             description.output = backend.ffx_get_resource_wgpu(
                 self.output.texture(),
                 "FSR_OutputUpscaledColor",
-                FFX_RESOURCE_STATE_UNORDERED_ACCESS,
+                write,
             );
+            let mut register = |shared: &SharedTexture| {
+                backend.ffx_get_described_resource_wgpu(
+                    &shared.texture,
+                    shared.description,
+                    shared.name,
+                    write,
+                )
+            };
+            description.dilated_depth = register(&shared.depth);
+            description.dilated_motion_vectors = register(&shared.motion);
+            description.reconstructed_prev_nearest_depth = register(&shared.previous_depth);
         }
-        let result = self
-            .context
-            .dispatch(&description, &self.backend, self.display_size);
+        let result = ffx_fsr3_upscaler_context_dispatch(&mut self.context, &description);
         let mut backend = self.backend.borrow_mut();
         if let (Some(timing), Some(pool)) = (timing, backend.set_pass_timestamps(None)) {
             timing.release_unused(pool.count - pool.used.get());
@@ -663,7 +594,8 @@ impl Fsr {
             .ffx_take_command_list_wgpu(description.command_list)
             .expect("the FSR command list");
         self.placeholder = Some(std::mem::replace(encoder, recorded));
-        // `ffxFsr2ContextDispatch` ignores its jobs' result, as AMD's does.
+        // `ffxFsr3UpscalerContextDispatch` ignores its jobs' result, as AMD's
+        // does.
         let job_error = backend.take_job_error();
         drop(backend);
         let error = scope.pop().unwrap_or_else(|pending| {
@@ -672,25 +604,18 @@ impl Fsr {
         });
         match (result, job_error, error) {
             (Ok(()), None, None) => Ok(()),
-            (Err(code), _, _) => Err(format!("{label} dispatch failed ({code:#x})")),
-            (Ok(()), Some(job), _) => Err(format!("{label} dispatch failed: {job}")),
-            (Ok(()), None, Some(error)) => Err(format!("{label} dispatch failed: {error}")),
+            (Err(code), _, _) => Err(format!("FSR3 dispatch failed ({code:#x})")),
+            (Ok(()), Some(job), _) => Err(format!("FSR3 dispatch failed: {job}")),
+            (Ok(()), None, Some(error)) => Err(format!("FSR3 dispatch failed: {error}")),
         }
     }
 }
 
 impl Drop for Fsr {
     fn drop(&mut self) {
-        // fsr2Release reports no error; a context whose creation failed is
+        // Context destroy reports no error; a context whose creation failed is
         // released the same way.
-        match &mut self.context {
-            Context::Fsr2(context) => {
-                let _ = ffx_fsr2_context_destroy(context);
-            }
-            Context::Fsr3 { context, .. } => {
-                let _ = ffx_fsr3_upscaler_context_destroy(context);
-            }
-        }
+        let _ = ffx_fsr3_upscaler_context_destroy(&mut self.context);
     }
 }
 
@@ -706,127 +631,6 @@ struct Shared {
     depth: SharedTexture,
     motion: SharedTexture,
     previous_depth: SharedTexture,
-}
-
-enum Context {
-    Fsr2(FfxFsr2Context),
-    Fsr3 {
-        context: FfxFsr3UpscalerContext,
-        shared: Option<Box<Shared>>,
-    },
-}
-
-#[derive(Default)]
-struct Dispatch {
-    command_list: FfxCommandList,
-    color: FfxResource,
-    depth: FfxResource,
-    motion_vectors: FfxResource,
-    exposure: FfxResource,
-    reactive: FfxResource,
-    transparency_and_composition: FfxResource,
-    output: FfxResource,
-    jitter_offset: FfxFloatCoords2D,
-    motion_vector_scale: FfxFloatCoords2D,
-    render_size: FfxDimensions2D,
-    frame_time_delta: f32,
-    pre_exposure: f32,
-    reset: bool,
-    camera_near: f32,
-    camera_far: f32,
-    camera_fov_angle_vertical: f32,
-    view_space_to_meters_factor: f32,
-}
-
-impl Context {
-    fn dispatch(
-        &mut self,
-        frame: &Dispatch,
-        backend: &Rc<RefCell<FfxWgpuBackend>>,
-        display: [u32; 2],
-    ) -> Result<(), sp_fidelity::error::FfxErrorCode> {
-        match self {
-            Self::Fsr2(context) => ffx_fsr2_context_dispatch(
-                context,
-                &FfxFsr2DispatchDescription {
-                    command_list: frame.command_list,
-                    color: frame.color.clone(),
-                    depth: frame.depth.clone(),
-                    motion_vectors: frame.motion_vectors.clone(),
-                    exposure: frame.exposure.clone(),
-                    reactive: frame.reactive.clone(),
-                    transparency_and_composition: frame.transparency_and_composition.clone(),
-                    output: frame.output.clone(),
-                    jitter_offset: frame.jitter_offset,
-                    motion_vector_scale: frame.motion_vector_scale,
-                    render_size: frame.render_size,
-                    // Post sharpens every frame once (Frame item 15).
-                    enable_sharpening: false,
-                    frame_time_delta: frame.frame_time_delta,
-                    pre_exposure: frame.pre_exposure,
-                    reset: frame.reset,
-                    camera_near: frame.camera_near,
-                    camera_far: frame.camera_far,
-                    camera_fov_angle_vertical: frame.camera_fov_angle_vertical,
-                    view_space_to_meters_factor: frame.view_space_to_meters_factor,
-                    ..Default::default()
-                },
-            ),
-            Self::Fsr3 { context, shared } => {
-                let shared = shared.as_ref().expect("created FSR3 shared resources");
-                let write = FFX_RESOURCE_STATE_UNORDERED_ACCESS;
-                let (depth, motion, previous_depth) = {
-                    let mut backend = backend.borrow_mut();
-                    let mut register = |shared: &SharedTexture| {
-                        backend.ffx_get_described_resource_wgpu(
-                            &shared.texture,
-                            shared.description,
-                            shared.name,
-                            write,
-                        )
-                    };
-                    (
-                        register(&shared.depth),
-                        register(&shared.motion),
-                        register(&shared.previous_depth),
-                    )
-                };
-                ffx_fsr3_upscaler_context_dispatch(
-                    context,
-                    &FfxFsr3UpscalerDispatchDescription {
-                        command_list: frame.command_list,
-                        color: frame.color.clone(),
-                        depth: frame.depth.clone(),
-                        motion_vectors: frame.motion_vectors.clone(),
-                        exposure: frame.exposure.clone(),
-                        reactive: frame.reactive.clone(),
-                        transparency_and_composition: frame.transparency_and_composition.clone(),
-                        output: frame.output.clone(),
-                        jitter_offset: frame.jitter_offset,
-                        motion_vector_scale: frame.motion_vector_scale,
-                        render_size: frame.render_size,
-                        // Post sharpens every frame once (Frame item 15).
-                        enable_sharpening: false,
-                        frame_time_delta: frame.frame_time_delta,
-                        pre_exposure: frame.pre_exposure,
-                        reset: frame.reset,
-                        camera_near: frame.camera_near,
-                        camera_far: frame.camera_far,
-                        camera_fov_angle_vertical: frame.camera_fov_angle_vertical,
-                        view_space_to_meters_factor: frame.view_space_to_meters_factor,
-                        upscale_size: FfxDimensions2D {
-                            width: display[0],
-                            height: display[1],
-                        },
-                        dilated_depth: depth,
-                        dilated_motion_vectors: motion,
-                        reconstructed_prev_nearest_depth: previous_depth,
-                        ..Default::default()
-                    },
-                )
-            }
-        }
-    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

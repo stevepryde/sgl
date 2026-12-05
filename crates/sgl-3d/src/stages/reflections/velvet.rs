@@ -158,6 +158,8 @@ struct TemporalParams {
     near: f32,
     flags: u32,
     padding: u32,
+    jitter_delta: [f32; 2],
+    padding_jitter: [f32; 2],
 }
 impl TemporalParams {
     /// The temporal pass's parameters at its traced `size` for `camera`,
@@ -170,6 +172,15 @@ impl TemporalParams {
     ) -> Self {
         let reprojection = camera.reprojection(frame, continues);
         let [width, height] = size.map(|v| v as f32);
+        let previous = frame.previous_camera.unwrap_or(frame.camera);
+        let jitter_delta = if continues {
+            [
+                (previous.jitter[0] - frame.camera.jitter[0]) * 0.5,
+                (frame.camera.jitter[1] - previous.jitter[1]) * 0.5,
+            ]
+        } else {
+            [0.; 2]
+        };
         Self {
             reprojection: reprojection.clip,
             size: [width, height, 1. / width, 1. / height],
@@ -177,6 +188,8 @@ impl TemporalParams {
             near: reprojection.near,
             flags: if continues { TEMPORAL_CONTINUES } else { 0 },
             padding: 0,
+            jitter_delta,
+            padding_jitter: [0.; 2],
         }
     }
 }
@@ -661,7 +674,16 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 4] {
             "godot_reflections_temporal",
             "TemporalParams",
             TemporalParams,
-            [reprojection, size, previous_near, near, flags, padding]
+            [
+                reprojection,
+                size,
+                previous_near,
+                near,
+                flags,
+                padding,
+                jitter_delta,
+                padding_jitter
+            ]
         ),
         mirror!(
             "godot_reflections_filter",

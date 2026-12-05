@@ -4,7 +4,7 @@ const [task, ...options] = Bun.argv.slice(2);
 
 const USAGE =
   "usage: bun scripts/tasks.ts check | check-browser | mutants [--package <crate>] | " +
-  "measure-browser [--baseline | --bistro | --loading [--ordinary] [--jobs-per-frame <count>]] [--frames <count>] [--radius <across>,<up>] [--occlusion] [--output <json>] [--skip-build] [--scaled] [--prepared] [--local-shadows] [--depth-of-field off|low|medium|high] [--hdr-effect] [--outline off|sparse|dense] [--capture <png>] [--asset-dir <directory>] [--fixture <json>] [--settings <json>] [--view <camera>] [--size <WxH>] [--warmup <count>] [--exposure <stops>] [--aa taa|smaa|fsr2|fsr3|off] [--fsr-quality native|quality|balanced|performance|ultra] [--fsr-set selected|core] [--cascades <1..4>] [--motion] [--rect-light] [--no-cookies] [--sequence <directory>] [--observe-gi] [--no-normal-maps] [--split] [--compile] [--ray-data enabled|disabled] [--compressed-manifest <basename>] | " +
+  "measure-browser [--baseline | --bistro | --loading [--ordinary] [--jobs-per-frame <count>]] [--frames <count>] [--radius <across>,<up>] [--occlusion] [--output <json>] [--skip-build] [--scaled] [--prepared] [--local-shadows] [--depth-of-field off|low|medium|high] [--hdr-effect] [--outline off|sparse|dense] [--capture <png>] [--asset-dir <directory>] [--fixture <json>] [--settings <json>] [--view <camera>] [--size <WxH>] [--warmup <count>] [--exposure <stops>] [--aa taa|smaa|fsr3|off] [--fsr-quality native|quality|balanced|performance|ultra] [--fsr-set selected|core] [--cascades <1..4>] [--motion] [--rect-light] [--no-cookies] [--sequence <directory>] [--observe-gi] [--no-normal-maps] [--split] [--compile] [--ray-data enabled|disabled] [--compressed-manifest <basename>] | " +
   "measure-browser --sprites [--count <sprites>] [--frames <count>] [--skip-build] | " +
   "measure-browser --startup [--scene minimal|opening] [--runs <count>] [--startup-path ordinary|prepared] [--captures <directory>] [--output <json>] [--skip-build]";
 
@@ -390,7 +390,7 @@ async function measureBrowser(args: string[]): Promise<void> {
   let occlusion = false;
   let startup = false;
   const startupOptions: {scenes:("minimal"|"opening")[];runs:number;path:"ordinary"|"prepared";captureDir?:string} = {scenes:["minimal","opening"],runs:3,path:"ordinary"};
-  // The baseline's antialiasing (taa, fsr2 or fsr3) and FSR quality.
+  // The baseline's antialiasing (taa or fsr3) and FSR quality.
   let baselineAa = "";
   let fsrQuality = "";
   let fsrSet = "";
@@ -461,7 +461,7 @@ async function measureBrowser(args: string[]): Promise<void> {
   if (sceneOptions.warmup !== undefined && (!Number.isInteger(sceneOptions.warmup) || Number(sceneOptions.warmup)<0 || Number(sceneOptions.warmup)>3600)) throw new Error("--warmup must be 0..3600");
   if (sceneOptions.exposure !== undefined && !Number.isFinite(sceneOptions.exposure)) throw new Error("--exposure must be finite");
   if (sceneOptions.cascades !== undefined && (!Number.isInteger(sceneOptions.cascades) || Number(sceneOptions.cascades)<1 || Number(sceneOptions.cascades)>4)) throw new Error("--cascades must be 1..4");
-  if (sceneOptions.aa !== undefined && !["taa","smaa","fsr2","fsr3","off"].includes(String(sceneOptions.aa))) throw new Error("--aa needs taa|smaa|fsr2|fsr3|off");
+  if (sceneOptions.aa !== undefined && !["taa","smaa","fsr3","off"].includes(String(sceneOptions.aa))) throw new Error("--aa needs taa|smaa|fsr3|off");
   if (sceneOptions.ray_data !== undefined && !["enabled","disabled"].includes(String(sceneOptions.ray_data))) throw new Error("--ray-data needs enabled|disabled");
   if (baseline && bistro) throw new Error("choose --baseline or --bistro");
   if (!["off","low","medium","high"].includes(depthOfField)) throw new Error("--depth-of-field needs off|low|medium|high");
@@ -472,7 +472,7 @@ async function measureBrowser(args: string[]): Promise<void> {
   if (baseline && sceneOptions.aa !== undefined) {
     baselineAa = String(sceneOptions.aa);
     delete sceneOptions.aa;
-    if (!["taa","fsr2","fsr3"].includes(baselineAa)) throw new Error("--baseline --aa needs taa|fsr2|fsr3");
+    if (!["taa","fsr3"].includes(baselineAa)) throw new Error("--baseline --aa needs taa|fsr3");
   }
   if (fsrQuality && !baseline) throw new Error("--fsr-quality requires --baseline");
   if (fsrSet && !baseline) throw new Error("--fsr-set requires --baseline");

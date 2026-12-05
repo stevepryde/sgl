@@ -87,7 +87,6 @@ pub fn phases(method: Antialiasing, rig: &Rig) -> u32 {
     let display = rig.views[0].view.scene_size()[0] as i32;
     let count = match method {
         Antialiasing::Taa => return JITTER_CYCLE,
-        Antialiasing::Fsr2 => sp_fidelity::fsr2::ffx_fsr2_get_jitter_phase_count(render, display),
         Antialiasing::Fsr3 => {
             sp_fidelity::fsr3upscaler::ffx_fsr3_upscaler_get_jitter_phase_count(render, display)
         }
@@ -150,7 +149,7 @@ pub fn bar(method: Antialiasing, rig: &Rig, edge: Edge) -> f32 {
 pub fn stores(method: Antialiasing) -> f32 {
     match method {
         Antialiasing::Taa => 2.,
-        Antialiasing::Fsr2 | Antialiasing::Fsr3 => 4.,
+        Antialiasing::Fsr3 => 4.,
         Antialiasing::Off => 1.,
         other => panic!("{other:?} is not under test"),
     }
@@ -477,10 +476,10 @@ pub fn still(_: u32) -> Pose {
 /// resolves average in; and the single unjittered sample a pixel that
 /// antialiasing must beat. Neither keeps history, so any frame renders
 /// alone. TAA averages in v / (1 + v) per channel (`HDRToSDR` in
-/// `TAA_ComputeTemporalAccumulation.wgsl`), and FSR2 and FSR3 in AMD's
-/// `Tonemap`, rgb / (1 + max(rgb)) (`ffx_fsr2_accumulate.h` and
-/// `ffx_fsr3upscaler_accumulate.h`, "YCoCg -> RGB -> Tonemap -> YCoCg"),
-/// the same map for the grey fixtures, so one reference serves all three.
+/// `TAA_ComputeTemporalAccumulation.wgsl`), and FSR3 in AMD's
+/// `Tonemap`, rgb / (1 + max(rgb)) (`ffx_fsr3upscaler_accumulate.h`,
+/// "YCoCg -> RGB -> Tonemap -> YCoCg"), the same map for the grey fixtures,
+/// so one reference serves both.
 pub struct Oracles {
     reference: Rig,
     single: Rig,

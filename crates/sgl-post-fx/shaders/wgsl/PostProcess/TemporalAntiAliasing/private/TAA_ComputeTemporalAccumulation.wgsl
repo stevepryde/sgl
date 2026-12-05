@@ -53,12 +53,37 @@ const TAA_STILL_HISTORY_FACTOR = 0.985;
 
 // Filament's paired defaults (Options.h / taa.mat), not game tuning.
 const TAA_ADAPTIVE_BOX_STRENGTH = 0.1;
+// Outer 3x3 RGB neighborhood hull clamp strength: an exact no-op whenever
+// history lies inside the 3x3 neighborhood (stationary edges, silhouettes and
+// specular highlights keep Filament's 0.1 variance box), while history
+// strictly outside the 3x3 hull (vacated pixels behind departed surfaces)
+// decays by 0.45^12 within the 12-frame hold without a tile motion-reach pass.
+const TAA_ADAPTIVE_HULL_STRENGTH = 0.50;
+// Margin above the 3x3 neighborhood's own RGB span before outer-hull outlier
+// rejection activates (SDR units): stationary edges, silhouettes and specular
+// peaks stay inside or within 1.25x local contrast span of [RGBMin, RGBMax],
+// while vacated flat pixels behind departed surfaces (local_span ~ 0) stay
+// outside all the way down to the binary16 floor.
+const TAA_ADAPTIVE_HULL_SPAN_SCALE = 1.25;
+const TAA_ADAPTIVE_HULL_MARGIN_LOW = 0.00002;
+const TAA_ADAPTIVE_HULL_MARGIN_HIGH = 0.0002;
 const TAA_ADAPTIVE_ALPHA_STRENGTH = 0.3;
 const TAA_ADAPTIVE_MOTION_THRESHOLD_PIXELS = 1.0;
 const TAA_ADAPTIVE_DEPTH_THRESHOLD = 0.001;
 const TAA_ADAPTIVE_HOLD_FRAMES = 12.0;
 const TAA_ADAPTIVE_DEPTH_FADE_START_PIXELS = 1.0;
 const TAA_ADAPTIVE_DEPTH_FADE_END_PIXELS = 2.0;
+
+// Filament's minimum box half-width (taa.mat kMinBoxHalfWidth), applied to
+// YCoCg chroma axes (Co, Cg) so flat-chroma neighborhoods do not trigger
+// ClipToAABB ray-casting on rounding noise while keeping exact luma clipping.
+const TAA_MIN_CHROMA_BOX_HALF_WIDTH = 0.002;
+
+// Resolution-independent variance box gamma: 1.25 sigma at rest, tightening
+// smoothly to 0.75 sigma with motion speed, intersected with Filament's soft
+// min/max box.
+const TAA_VARIANCE_GAMMA_REST = 1.25;
+const TAA_VARIANCE_GAMMA_MOVING = 0.75;
 
 // WGSL: one uniform holds the constant buffer's two cameras, so the upstream
 // g_CurrCamera and g_PrevCamera read as cbCameraAttribs.g_CurrCamera and
@@ -90,18 +115,13 @@ struct CameraAttribsPair
 // WGSL: the depth buffer binds as a depth texture.
 @group(0) @binding(9) var g_TextureDepth: texture_depth_2d;
 
-// PROVENANCE.md, Motion-adaptive TAA: the responsive inputs, bound only
-// where the caller gives them (TAA_OPTION_RESPONSIVE_MASKS masks, and the
-// neighbourhood motion in tiles of TAA_OPTION_NEIGHBORHOOD_MOTION_TILE
-// pixels, 0 for none).
+// PROVENANCE.md, Motion-adaptive TAA: the responsive masks, bound only
+// where the caller gives them (TAA_OPTION_RESPONSIVE_MASKS masks, 0..=2).
 #if TAA_OPTION_RESPONSIVE_MASKS > 0
 @group(0) @binding(10) var g_TextureResponsiveMask0: texture_2d<f32>;
 #endif
 #if TAA_OPTION_RESPONSIVE_MASKS > 1
 @group(0) @binding(11) var g_TextureResponsiveMask1: texture_2d<f32>;
-#endif
-#if TAA_OPTION_NEIGHBORHOOD_MOTION_TILE > 0
-@group(0) @binding(12) var g_TextureNeighborhoodMotion: texture_2d<f32>;
 #endif
 
 struct PixelStatistic
@@ -114,9 +134,12 @@ struct PixelStatistic
     // and the whole 3x3's.
     Min:      vec3<f32>,
     Max:      vec3<f32>,
-    // PROVENANCE.md DFX-65: the pixel's own colour, which the neighbourhood's
-    // loads include.
-    Center:   vec3<f32>,
+    // Jitter-aware 3x3 reconstructed current pixel in YCoCg SDR space
+    // (equals the center sample when unjittered).
+    Filtered: vec3<f32>,
+    // 3x3 tonemapped RGB gamut bounds for deringing and YCoCg gamut clamping.
+    RGBMin:   vec3<f32>,
+    RGBMax:   vec3<f32>,
 }
 
 // PROVENANCE.md DFX-65: the depth buffer's 3x3 neighbourhood of a pixel,
@@ -175,10 +198,14 @@ fn HDRToSDR(Color: vec3<f32>) -> vec3<f32>
 }
 
 // PROVENANCE.md DFX-46: at most HALF_MAX, which rounding past it near c = 1
-// would carry to +infinity in the RGBA16F history.
+// would carry to +infinity in the RGBA16F history. Clamps tonemapped RGB to
+// [0, 1 - 1/HALF_MAX] so out-of-gamut YCoCg round-trips never produce
+// negative HDR or hit the pole at 1.0 (Filament taa.mat untonemap).
 fn SDRToHDR(Color: vec3<f32>) -> vec3<f32>
 {
-    return min(Color * (1.0 / (1.0 - Color + FLT_EPS)), vec3<f32>(HALF_MAX));
+    let Eps = 1.0 / HALF_MAX;
+    let Safe = clamp(Color, vec3<f32>(0.0), vec3<f32>(1.0 - Eps));
+    return min(Safe * (1.0 / max(vec3<f32>(Eps), vec3<f32>(1.0) - Safe)), vec3<f32>(HALF_MAX));
 }
 
 // PROVENANCE.md DFX-46: +infinity reads as HALF_MAX, as FSR2's PrepareRgb
@@ -368,6 +395,24 @@ fn SamplePrevColor(Position: vec2<f32>) -> vec4<f32>
 #endif
 }
 
+// Exact 4-term Blackman-Harris window with radius 1.0 pixel (MJP / Karis 2014):
+// w(0) = 1.0, w(r >= 1.0) = 0.0, so unjittered frames (J_px == 0) reconstruct
+// the center sample identically with zero neighbor bleed, while jittered frames
+// reconstruct the unjittered pixel center smoothly from the 3x3 taps.
+fn BlackmanHarris1D(dist: f32) -> f32
+{
+    if (dist >= 1.0) {
+        return 0.0;
+    }
+    let x = 1.0 - dist;
+    return saturate(
+        0.35875
+        - 0.48829 * cos(M_PI * x)
+        + 0.14128 * cos(2.0 * M_PI * x)
+        - 0.01168 * cos(3.0 * M_PI * x)
+    );
+}
+
 // Welford's online algorithm:
 //  https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance
 // PixelCoord is on the screen, so its own texel is the neighbourhood's centre.
@@ -381,20 +426,41 @@ fn ComputePixelStatisticYCoCgSDR(PixelCoord: vec2<i32>) -> PixelStatistic
     var CrossMax = vec3<f32>(-HALF_MAX);
     var BoxMin = vec3<f32>(HALF_MAX);
     var BoxMax = vec3<f32>(-HALF_MAX);
+    var RGBMin = vec3<f32>(HALF_MAX);
+    var RGBMax = vec3<f32>(-HALF_MAX);
+    var CenterRGBSDR = vec3<f32>(0.0);
+
+    // Rasterized pixel offset caused by NDC jitter:
+    // J_px = vec2(f2Jitter.x * 0.5, -f2Jitter.y * 0.5) * ViewportSize.xy.
+    // Texel PixelCoord + offset therefore sampled the unjittered image at
+    // offset - J_px relative to PixelCoord's center.
+    let JitterPx = cbCameraAttribs.g_CurrCamera.f2Jitter
+        * F3NDC_XYZ_TO_UVD_SCALE.xy
+        * cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy;
+    var FilteredSum = vec3<f32>(0.0);
+    var FilterWeightSum = 0.0;
+    let ViewportDim = vec2<i32>(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy);
 
     const StatisticRadius = 1;
     for (var x = -StatisticRadius; x <= StatisticRadius; x++)
     {
         for (var y = -StatisticRadius; y <= StatisticRadius; y++)
         {
-            let Location = ClampScreenCoord(PixelCoord + vec2<i32>(x, y), vec2<i32>(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy));
+            let Location = ClampScreenCoord(PixelCoord + vec2<i32>(x, y), ViewportDim);
             let HDRColor = SampleCurrColor(Location);
-            let SDRColor = RGBToYCoCg(HDRToSDR(HDRColor));
+            let RGBSDR = HDRToSDR(HDRColor);
+            let SDRColor = RGBToYCoCg(RGBSDR);
             if (x == 0 && y == 0) {
-                Desc.Center = SDRColor;
+                CenterRGBSDR = RGBSDR;
             }
+            RGBMin = min(RGBMin, RGBSDR);
+            RGBMax = max(RGBMax, RGBSDR);
+            let d = vec2<f32>(f32(x), f32(y)) - JitterPx;
+            let Wf = BlackmanHarris1D(length(d));
+            FilteredSum += RGBSDR * Wf;
+            FilterWeightSum += Wf;
 #if TAA_OPTION_GAUSSIAN_WEIGHTING
-            let Weight = exp(-3.0 * f32(x * x + y * y) / ((f32(StatisticRadius) + 1.0) * (f32(StatisticRadius) + 1.0)));
+            let Weight = exp(-3.0 * dot(d, d) / ((f32(StatisticRadius) + 1.0) * (f32(StatisticRadius) + 1.0)));
 #else
             let Weight = 1.0;
 #endif
@@ -411,6 +477,11 @@ fn ComputePixelStatisticYCoCgSDR(PixelCoord: vec2<i32>) -> PixelStatistic
         }
     }
 
+    let ReconstructedRGB = select(CenterRGBSDR, FilteredSum / FilterWeightSum, FilterWeightSum > 1e-4);
+    let DeringedRGB = clamp(ReconstructedRGB, RGBMin, RGBMax);
+    Desc.Filtered = RGBToYCoCg(DeringedRGB);
+    Desc.RGBMin = RGBMin;
+    Desc.RGBMax = RGBMax;
     Desc.Min = mix(CrossMin, BoxMin, 0.5);
     Desc.Max = mix(CrossMax, BoxMax, 0.5);
     Desc.Mean = M1 / WeightSum;
@@ -419,15 +490,12 @@ fn ComputePixelStatisticYCoCgSDR(PixelCoord: vec2<i32>) -> PixelStatistic
     return Desc;
 }
 
-// PROVENANCE.md DFX-14: Godot's speed-scaled variance box (taa_resolve.glsl
-// clip_history_3x3, taa.cpp variance_dynamic) for a pixel whose closest motion
-// is Speed screen fractions per frame. Godot's smoothstep(0.02, 0.0, speed) is
-// 1 - smoothstep(0.0, 0.02, speed); WGSL requires low < high.
+// Resolution-independent speed-scaled variance gamma: 1.25 sigma at rest,
+// tightening smoothly to 0.75 sigma with closest motion speed (screen
+// fractions per frame).
 fn ComputeVarianceGamma(Speed: f32) -> f32
 {
-    let VarianceDynamic = clamp(TAA_VARIANCE_DYNAMIC_BASE * TAA_VARIANCE_DYNAMIC_BASE_HEIGHT / cbCameraAttribs.g_CurrCamera.f4ViewportSize.y,
-                                TAA_VARIANCE_DYNAMIC_MIN, TAA_VARIANCE_DYNAMIC_MAX);
-    return VarianceDynamic * (1.0 - smoothstep(0.0, TAA_VARIANCE_BOX_ZERO_SPEED, Speed));
+    return mix(TAA_VARIANCE_GAMMA_REST, TAA_VARIANCE_GAMMA_MOVING, smoothstep(0.0, TAA_VARIANCE_BOX_ZERO_SPEED, Speed));
 }
 
 fn ComputeMaxAlpha(IsStill: bool) -> f32
@@ -567,15 +635,6 @@ fn SampleResponsiveMask(PixelCoord: vec2<i32>) -> f32 {
 #endif
     return saturate(mask);
 }
-// PROVENANCE.md, Motion-adaptive TAA: the largest motion within reach of the
-// pixel, in pixels a frame, from its tile; none without the input.
-fn SampleNeighborhoodMotionPixels(PixelCoord: vec2<i32>) -> vec2<f32> {
-#if TAA_OPTION_NEIGHBORHOOD_MOTION_TILE > 0
-    return HlslLoad(g_TextureNeighborhoodMotion,PixelCoord/TAA_OPTION_NEIGHBORHOOD_MOTION_TILE,0).xy;
-#else
-    return vec2(0.);
-#endif
-}
 struct PSOutput {
     @location(0) Color:vec4<f32>,
     // XY: NDC motion; Z: adaptive recovery hold (zero for legacy); W: the
@@ -650,21 +709,36 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     }
 
     let VarianceGamma = ComputeVarianceGamma(length(Motion));
-    // DFX-65: the neighbourhood's loads include the pixel's own colour.
+    // DFX-65: the neighbourhood's loads include the pixel's own colour and
+    // the jitter-aware 3x3 current-frame reconstruction.
     let PixelStat = ComputePixelStatisticYCoCgSDR(vec2<i32>(Position.xy));
-    let YCoCgSDRCurrColor = PixelStat.Center;
+    let YCoCgSDRCurrColor = PixelStat.Filtered;
     // PROVENANCE.md, Motion-adaptive TAA (#792): Filament intersects the
     // variance box with the min/max box, so the history the resolve blends
     // stays within the range of what the neighbourhood holds, which the
     // bicubic history fetch's negative lobes overshoot at an edge. Clamping
     // the variance box's corners into the min/max box is that intersection,
-    // and the nearest point of the min/max box where they do not meet (a
-    // dark or bright minority pulls the mean outside the min/max box, whose
-    // corners are halfway to the cross's, and the variance box closes on
-    // the mean with speed), so the box never inverts.
-    let AABBMin = clamp(PixelStat.Mean - VarianceGamma * PixelStat.StdDev, PixelStat.Min, PixelStat.Max);
-    let AABBMax = clamp(PixelStat.Mean + VarianceGamma * PixelStat.StdDev, PixelStat.Min, PixelStat.Max);
-    let YCoCgSDRClampedColor = ClipToAABB(YCoCgSDRPrevColor, clamp(PixelStat.Mean, AABBMin, AABBMax), AABBMin, AABBMax);
+    // and the nearest point of the min/max box where they do not meet, so
+    // the box never inverts.
+    var AABBMin = clamp(PixelStat.Mean - VarianceGamma * PixelStat.StdDev, PixelStat.Min, PixelStat.Max);
+    var AABBMax = clamp(PixelStat.Mean + VarianceGamma * PixelStat.StdDev, PixelStat.Min, PixelStat.Max);
+#if TAA_OPTION_YCOCG_COLOR_SPACE
+    // Filament's kMinBoxHalfWidth on chroma axes (Co, Cg) prevents flat-chroma
+    // collapse from triggering ClipToAABB ray-casts on rounding noise.
+    let BoxCenter = (AABBMin + AABBMax) * 0.5;
+    let MinChromaHalf = vec3<f32>(0.0, TAA_MIN_CHROMA_BOX_HALF_WIDTH, TAA_MIN_CHROMA_BOX_HALF_WIDTH);
+    AABBMin = min(AABBMin, BoxCenter - MinChromaHalf);
+    AABBMax = max(AABBMax, BoxCenter + MinChromaHalf);
+#endif
+    let RawClamped = ClipToAABB(YCoCgSDRPrevColor, clamp(PixelStat.Mean, AABBMin, AABBMax), AABBMin, AABBMax);
+#if TAA_OPTION_YCOCG_COLOR_SPACE
+    // Clamp clipped YCoCg history back to the 3x3 RGB neighborhood box before
+    // any partial-strength mix so out-of-gamut YCoCg corners cannot leak past
+    // the neighborhood's valid RGB range or into SDRToHDR's pole.
+    let YCoCgSDRClampedColor = RGBToYCoCg(clamp(YCoCgToRGB(RawClamped), PixelStat.RGBMin, PixelStat.RGBMax));
+#else
+    let YCoCgSDRClampedColor = RawClamped;
+#endif
 
 #if TAA_OPTION_MOTION_ADAPTIVE_HISTORY
     let motion_pixels=length(Motion*cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy);
@@ -686,17 +760,10 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     // full. Once the pixel is no longer marked every frame left of that
     // hold is at full strength, so what the content left is rejected
     // however dim it was and however long its trailing edge lay in the
-    // neighbourhood after the pixel was last marked. The neighbourhood motion
-    // arms the hold where it is at least the motion threshold, the speed
-    // this pixel's own closest-motion search covers: a pixel a surface has
-    // just left beyond that search. Reprojection, the closest motion and
-    // the depth test keep the pixel's own motion.
+    // neighbourhood after the pixel was last marked.
     let responsive=SampleResponsiveMask(vec2<i32>(Position));
     let marked=responsive>0.;
     let mask_hold=select(max(previous_holds.y-1.,0.),TAA_ADAPTIVE_HOLD_FRAMES,marked);
-    if length(SampleNeighborhoodMotionPixels(vec2<i32>(Position)))>=TAA_ADAPTIVE_MOTION_THRESHOLD_PIXELS {
-        hold=TAA_ADAPTIVE_HOLD_FRAMES;
-    }
     // Filament's sky override (taa.mat farness) is not ported: depth's
     // magnitude does not select the strength (PROVENANCE.md, Motion-adaptive
     // TAA). The camera test, the rigid signal, the hold and disocclusion
@@ -706,7 +773,14 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let strength=max(max(motion_amount,hold/TAA_ADAPTIVE_HOLD_FRAMES),responsive_strength);
     let box_strength=max(mix(TAA_ADAPTIVE_BOX_STRENGTH,1.,strength),disocclusion);
     let alpha_strength=max(mix(TAA_ADAPTIVE_ALPHA_STRENGTH,1.,strength),disocclusion);
-    let history=mix(YCoCgSDRPrevColor,YCoCgSDRClampedColor,box_strength);
+    let PrevRGB=YCoCgToRGB(YCoCgSDRPrevColor);
+    let HullRGB=clamp(PrevRGB,PixelStat.RGBMin,PixelStat.RGBMax);
+    let hull_overshoot=length(PrevRGB-HullRGB);
+    let local_span=length(PixelStat.RGBMax-PixelStat.RGBMin);
+    let hull_span=local_span*TAA_ADAPTIVE_HULL_SPAN_SCALE;
+    let hull_outlier=smoothstep(hull_span+TAA_ADAPTIVE_HULL_MARGIN_LOW,hull_span+TAA_ADAPTIVE_HULL_MARGIN_HIGH,hull_overshoot);
+    let hull_history=mix(YCoCgSDRPrevColor,RGBToYCoCg(HullRGB),max(box_strength,hull_outlier*TAA_ADAPTIVE_HULL_STRENGTH));
+    let history=mix(hull_history,YCoCgSDRClampedColor,box_strength);
     let current_weight=(1.-g_TAAAttribs.TemporalStabilityFactor)*alpha_strength;
     // PROVENANCE.md, Motion-adaptive TAA, disocclusion and confidence (#972):
     // disocclusion is the share of history that belongs to another surface,
