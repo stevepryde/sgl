@@ -31,6 +31,8 @@ mod native {
         text: TextRenderer,
         ui: Ui,
         input: UiInput,
+        /// Reused every frame, like `input`: a warm frame allocates nothing.
+        list: DrawList,
         previous: Instant,
         draft: String,
         offset: f32,
@@ -79,6 +81,7 @@ mod native {
                 ))
                 .expect("bundled font"),
                 input: UiInput::default(),
+                list: DrawList::default(),
                 previous: Instant::now(),
                 draft: "Forest room".into(),
                 offset: 0.0,
@@ -115,8 +118,9 @@ mod native {
                 UiTheme::tools_dark()
             };
             self.ui.set_theme(theme);
-            let mut list = DrawList::default();
-            let mut frame = self.ui.begin(&mut self.text, &mut list, self.input.clone());
+            let mut list = std::mem::take(&mut self.list);
+            list.clear();
+            let mut frame = self.ui.begin(&mut self.text, &mut list, &self.input);
             let bounds = Rect::new(0.0, 0.0, view.x, view.y);
             // Deliberately contrasting scene bands expose translucent chrome.
             frame.rect(
@@ -308,7 +312,7 @@ mod native {
             {
                 self.grid = !self.grid;
             }
-            for handle in self.text.end_frame(&mut self.assets, &mut list) {
+            for &handle in self.text.end_frame(&mut self.assets, &mut list) {
                 // A page too large for this device leaves its glyph undrawn.
                 if let Err(error) = self.renderer.upload_texture(
                     &self.context,
@@ -327,12 +331,17 @@ mod native {
                 );
                 surface.present();
             }
-            self.input = UiInput {
-                mouse_pos: self.input.mouse_pos,
-                mouse_down: self.input.mouse_down,
-                shift: self.modifiers.shift_key(),
-                ..UiInput::default()
-            };
+            self.list = list;
+            // Clear this frame's edges and typing, keeping the buffers.
+            let input = &mut self.input;
+            input.mouse_pressed = false;
+            input.mouse_released = false;
+            input.chars.clear();
+            input.backspace = false;
+            input.keys.clear();
+            input.paste = None;
+            input.scroll = Vec2::ZERO;
+            input.shift = self.modifiers.shift_key();
         }
     }
 

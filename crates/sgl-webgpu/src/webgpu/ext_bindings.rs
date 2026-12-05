@@ -53,6 +53,24 @@ extern "C" {
     pub fn message(this: &GpuPipelineError) -> String;
 }
 
+// --- Labels as JS strings ---
+// SGL: the generated `GpuCommandEncoder::label` copies the label into a Rust
+// `String`, which `finish` would allocate on every encoder; these read and
+// pass it as the JS string it is (PROVENANCE.md).
+#[wasm_bindgen]
+extern "C" {
+    /// `GPUCommandEncoder.label`, as a JS string.
+    #[wasm_bindgen(method, getter = label)]
+    pub fn command_encoder_label(this: &webgpu_sys::GpuCommandEncoder) -> js_sys::JsString;
+
+    /// Set `GPUCommandBufferDescriptor.label` to a JS string.
+    #[wasm_bindgen(method, setter = label)]
+    pub fn set_command_buffer_label(
+        this: &webgpu_sys::GpuCommandBufferDescriptor,
+        value: &js_sys::JsString,
+    );
+}
+
 impl NavigatorGpu for web_sys::Navigator {
     fn gpu(navigator: &Self) -> webgpu_sys::Gpu {
         // Must be an unchecked ref as this class does not exist at runtime.

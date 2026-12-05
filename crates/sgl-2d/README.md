@@ -55,8 +55,10 @@ limits, text, and coordinate conventions.
 ## UI and HUDs
 
 [`ui`](src/ui.rs) is immediate mode. Build the controls each frame with stable
-names and game-owned values. Translate platform events into `UiInput`, then
-respect keyboard and pointer capture before dispatching world actions.
+names and game-owned values. Translate platform events into one `UiInput`
+the game keeps, lend it to `Ui::begin`, and clear it after the frame, as the
+`tool_ui` example does: a warm frame then allocates nothing. Respect keyboard
+and pointer capture before dispatching world actions.
 Keep focus-loss handling, clipboard access, layout, and persistence in the
 game. Clearable line and password edits keep text and the caret left of their
 visible clear button. Numeric fields scrub from horizontal travel; a drag on
@@ -74,9 +76,11 @@ For a HUD over SGL3D, request one device for both renderers through
 `sgl_3d::graphics_device::{limits, features}`. Create the SGL3D `View` with
 `canvas::blit::SCENE_FORMAT` at `Renderer::target_size` and render it into
 `Renderer::scene_view`, fetched again after `set_target_size`.
-`Renderer::render_screen` draws the list's
-screen channel over it, and `Renderer::blit_scene` then `Frame::present`
-shows it letterboxed. `read_scene_async` (or native `read_scene` /
+`Renderer::encode_screen` records the list's
+screen channel over it into the frame's encoder, and
+`Renderer::encode_blit_scene` the letterboxed blit, so the frame is one
+submit before `Frame::present` (`render_screen` and `blit_scene` each
+submit their own encoder). `read_scene_async` (or native `read_scene` /
 `capture_scene`) reads back that same image, with or without a surface
 frame.
 
@@ -90,15 +94,18 @@ let (width, height) = canvas.target_size(); // canvas: sgl_2d::canvas::Renderer
 let mut view = View::new(&renderer, &ctx.device, &ctx.queue, SCENE_FORMAT, [width, height], 1., &settings)?;
 
 // Each frame:
+let frame = ctx.acquire();
 let mut encoder = ctx.device.create_command_encoder(&Default::default());
 let output = ViewOutput::Texture(canvas.scene_view());
 renderer.render(&ctx.device, &ctx.queue, &mut encoder, &mut scene,
     &mut [ViewFrame { view: &mut view, input: &input, settings: &settings, output, timing: None }]);
+canvas.encode_screen(&ctx, &mut encoder, &mut hud);
+if let Some(frame) = &frame {
+    canvas.encode_blit_scene(&ctx, &mut encoder, frame);
+}
 ctx.queue.submit([encoder.finish()]);
 renderer.finish_frame(&mut scene);
-canvas.render_screen(&ctx, &mut hud);
-if let Some(frame) = ctx.acquire() {
-    canvas.blit_scene(&ctx, &frame);
+if let Some(frame) = frame {
     frame.present();
 }
 ```

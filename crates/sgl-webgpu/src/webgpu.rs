@@ -209,6 +209,40 @@ impl fmt::Debug for ContextWebGpu {
     }
 }
 
+/// SGL: call `use_slice` with `items` gathered into a slice on the stack
+/// when there are at most `N`, where upstream collects every such slice into
+/// a `Vec`, so a frame's passes, submits and bundles allocate nothing in
+/// Rust (D-144, PROVENANCE.md). More than `N` spill into a `Vec`. A slice of
+/// JS handles crosses into JS as their heap indices, so the unused slots,
+/// which hold `null`, are never seen.
+fn with_js_slice<T: JsCast, R, const N: usize>(
+    mut items: impl Iterator<Item = T>,
+    use_slice: impl FnOnce(&[T]) -> R,
+) -> R {
+    let mut len = 0;
+    let mut exhausted = false;
+    let stack: [T; N] =
+        core::array::from_fn(|_| match (!exhausted).then(|| items.next()).flatten() {
+            Some(item) => {
+                len += 1;
+                item
+            }
+            None => {
+                exhausted = true;
+                JsValue::NULL.unchecked_into()
+            }
+        });
+    match (!exhausted).then(|| items.next()).flatten() {
+        None => use_slice(&stack[..len]),
+        Some(next) => {
+            let mut all = Vec::from(stack);
+            all.push(next);
+            all.extend(items);
+            use_slice(&all)
+        }
+    }
+}
+
 /// Upstream's `wgpu::Error::from_js`.
 fn error_from_js(js_error: js_sys::Object) -> wgpu::Error {
     let source = Box::<dyn core::error::Error + Send + Sync>::from("<WebGPU Error>");
@@ -2612,63 +2646,62 @@ impl dispatch::DeviceInterface for WebDevice {
         &self,
         desc: &wgpu::BindGroupDescriptor<'_>,
     ) -> dispatch::DispatchBindGroup {
-        let mapped_entries = desc
-            .entries
-            .iter()
-            .map(|binding| match binding.resource {
-                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer,
-                    offset,
-                    size,
-                }) => {
-                    let buffer = buffer.as_web();
-                    let mapped_buffer_binding = webgpu_sys::GpuBufferBinding::new(&buffer.inner);
-                    mapped_buffer_binding.set_offset_f64(offset as f64);
-                    if let Some(s) = size {
-                        mapped_buffer_binding.set_size_f64(s.get() as f64);
-                    }
+        let mapped_entries = desc.entries.iter().map(|binding| match binding.resource {
+            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer,
+                offset,
+                size,
+            }) => {
+                let buffer = buffer.as_web();
+                let mapped_buffer_binding = webgpu_sys::GpuBufferBinding::new(&buffer.inner);
+                mapped_buffer_binding.set_offset_f64(offset as f64);
+                if let Some(s) = size {
+                    mapped_buffer_binding.set_size_f64(s.get() as f64);
+                }
 
-                    webgpu_sys::GpuBindGroupEntry::new_with_gpu_buffer_binding(
-                        binding.binding,
-                        &mapped_buffer_binding,
-                    )
-                }
-                wgpu::BindingResource::BufferArray(..) => {
-                    panic!("Web backend does not support arrays of buffers")
-                }
-                wgpu::BindingResource::Sampler(sampler) => {
-                    let sampler = &sampler.as_web().inner;
-                    webgpu_sys::GpuBindGroupEntry::new(binding.binding, sampler)
-                }
-                wgpu::BindingResource::SamplerArray(..) => {
-                    panic!("Web backend does not support arrays of samplers")
-                }
-                wgpu::BindingResource::TextureView(texture_view) => {
-                    let texture_view = &texture_view.as_web().inner;
-                    webgpu_sys::GpuBindGroupEntry::new_with_gpu_texture_view(
-                        binding.binding,
-                        texture_view,
-                    )
-                }
-                wgpu::BindingResource::TextureViewArray(..) => {
-                    panic!("Web backend does not support BINDING_INDEXING extension")
-                }
-                wgpu::BindingResource::AccelerationStructure(_) => {
-                    unimplemented!("Raytracing not implemented for web")
-                }
-                wgpu::BindingResource::AccelerationStructureArray(_) => {
-                    unimplemented!("Raytracing not implemented for web")
-                }
-                wgpu::BindingResource::ExternalTexture(_) => {
-                    unimplemented!("ExternalTexture not implemented for web")
-                }
-                // `BindingResource` is non-exhaustive; wgpu 30 has no other.
-                _ => unimplemented!("binding resource not implemented for web"),
-            })
-            .collect::<Vec<webgpu_sys::GpuBindGroupEntry>>();
+                webgpu_sys::GpuBindGroupEntry::new_with_gpu_buffer_binding(
+                    binding.binding,
+                    &mapped_buffer_binding,
+                )
+            }
+            wgpu::BindingResource::BufferArray(..) => {
+                panic!("Web backend does not support arrays of buffers")
+            }
+            wgpu::BindingResource::Sampler(sampler) => {
+                let sampler = &sampler.as_web().inner;
+                webgpu_sys::GpuBindGroupEntry::new(binding.binding, sampler)
+            }
+            wgpu::BindingResource::SamplerArray(..) => {
+                panic!("Web backend does not support arrays of samplers")
+            }
+            wgpu::BindingResource::TextureView(texture_view) => {
+                let texture_view = &texture_view.as_web().inner;
+                webgpu_sys::GpuBindGroupEntry::new_with_gpu_texture_view(
+                    binding.binding,
+                    texture_view,
+                )
+            }
+            wgpu::BindingResource::TextureViewArray(..) => {
+                panic!("Web backend does not support BINDING_INDEXING extension")
+            }
+            wgpu::BindingResource::AccelerationStructure(_) => {
+                unimplemented!("Raytracing not implemented for web")
+            }
+            wgpu::BindingResource::AccelerationStructureArray(_) => {
+                unimplemented!("Raytracing not implemented for web")
+            }
+            wgpu::BindingResource::ExternalTexture(_) => {
+                unimplemented!("ExternalTexture not implemented for web")
+            }
+            // `BindingResource` is non-exhaustive; wgpu 30 has no other.
+            _ => unimplemented!("binding resource not implemented for web"),
+        });
 
         let bgl = &desc.layout.as_web().inner;
-        let mapped_desc = webgpu_sys::GpuBindGroupDescriptor::new(&mapped_entries, bgl);
+        // SGL: entries on the stack (`with_js_slice`).
+        let mapped_desc = with_js_slice::<_, _, 16>(mapped_entries, |entries| {
+            webgpu_sys::GpuBindGroupDescriptor::new(entries, bgl)
+        });
         if let Some(label) = desc.label {
             mapped_desc.set_label(label);
         }
@@ -3164,14 +3197,25 @@ impl dispatch::QueueInterface for WebQueue {
         &self,
         command_buffers: &mut dyn Iterator<Item = dispatch::DispatchCommandBuffer>,
     ) -> u64 {
-        let temp_command_buffers = command_buffers.collect::<Vec<_>>();
-
-        let array = temp_command_buffers
-            .iter()
-            .map(|buffer| buffer.as_web().inner.clone())
-            .collect::<Vec<webgpu_sys::GpuCommandBuffer>>();
-
-        self.inner.submit(&array);
+        // SGL: none or one command buffer, a frame's usual submit, passes
+        // without a `Vec` or a cloned handle; more gather on the stack
+        // (`with_js_slice`).
+        let Some(first) = command_buffers.next() else {
+            self.inner.submit(&[]);
+            return 0;
+        };
+        match command_buffers.next() {
+            None => self
+                .inner
+                .submit(core::slice::from_ref(&first.as_web().inner)),
+            Some(second) => {
+                let buffers = [first, second]
+                    .into_iter()
+                    .chain(command_buffers)
+                    .map(|buffer| buffer.as_web().inner.clone());
+                with_js_slice::<_, _, 8>(buffers, |buffers| self.inner.submit(buffers));
+            }
+        }
 
         0
     }
@@ -3543,56 +3587,59 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
         &self,
         desc: &wgpu::RenderPassDescriptor<'_>,
     ) -> dispatch::DispatchRenderPass {
-        let mapped_color_attachments = desc
-            .color_attachments
-            .iter()
-            .map(|attachment| match attachment {
-                Some(ca) => {
-                    let (load_op, clear_value) = match ca.ops.load {
-                        wgpu::LoadOp::Clear(color) => {
-                            (webgpu_sys::GpuLoadOp::Clear, Some(map_color(color)))
+        let mapped_color_attachments =
+            desc.color_attachments
+                .iter()
+                .map(|attachment| match attachment {
+                    Some(ca) => {
+                        let (load_op, clear_value) = match ca.ops.load {
+                            wgpu::LoadOp::Clear(color) => {
+                                (webgpu_sys::GpuLoadOp::Clear, Some(map_color(color)))
+                            }
+                            wgpu::LoadOp::DontCare(_token) => {
+                                // WebGPU can't safely have a ClearOp::DontCare, so we clear to black
+                                // which is ideal for most GPUs.
+                                (
+                                    webgpu_sys::GpuLoadOp::Clear,
+                                    Some(map_color(wgpu::Color::BLACK)),
+                                )
+                            }
+                            wgpu::LoadOp::Load => (webgpu_sys::GpuLoadOp::Load, None),
+                        };
+
+                        let view = &ca.view.as_web().inner;
+
+                        let mapped_color_attachment =
+                            webgpu_sys::GpuRenderPassColorAttachment::new_with_gpu_texture_view(
+                                load_op,
+                                map_store_op(ca.ops.store),
+                                view,
+                            );
+                        if let Some(cv) = clear_value {
+                            mapped_color_attachment.set_clear_value_gpu_color_dict(&cv);
                         }
-                        wgpu::LoadOp::DontCare(_token) => {
-                            // WebGPU can't safely have a ClearOp::DontCare, so we clear to black
-                            // which is ideal for most GPUs.
-                            (
-                                webgpu_sys::GpuLoadOp::Clear,
-                                Some(map_color(wgpu::Color::BLACK)),
-                            )
+                        if let Some(rt) = ca.resolve_target {
+                            let resolve_target_view = &rt.as_web().inner;
+                            mapped_color_attachment
+                                .set_resolve_target_gpu_texture_view(resolve_target_view);
                         }
-                        wgpu::LoadOp::Load => (webgpu_sys::GpuLoadOp::Load, None),
-                    };
+                        // SGL: upstream sets the store op a second time here,
+                        // one more call into JS per attachment for nothing.
+                        // SGL: upstream drops `depth_slice`, so a pass could not
+                        // draw into a slice of a 3D texture (PROVENANCE.md).
+                        if let Some(depth_slice) = ca.depth_slice {
+                            mapped_color_attachment.set_depth_slice(depth_slice);
+                        }
 
-                    let view = &ca.view.as_web().inner;
-
-                    let mapped_color_attachment =
-                        webgpu_sys::GpuRenderPassColorAttachment::new_with_gpu_texture_view(
-                            load_op,
-                            map_store_op(ca.ops.store),
-                            view,
-                        );
-                    if let Some(cv) = clear_value {
-                        mapped_color_attachment.set_clear_value_gpu_color_dict(&cv);
+                        js_sys::JsNullable::wrap(mapped_color_attachment)
                     }
-                    if let Some(rt) = ca.resolve_target {
-                        let resolve_target_view = &rt.as_web().inner;
-                        mapped_color_attachment
-                            .set_resolve_target_gpu_texture_view(resolve_target_view);
-                    }
-                    mapped_color_attachment.set_store_op(map_store_op(ca.ops.store));
-                    // SGL: upstream drops `depth_slice`, so a pass could not
-                    // draw into a slice of a 3D texture (PROVENANCE.md).
-                    if let Some(depth_slice) = ca.depth_slice {
-                        mapped_color_attachment.set_depth_slice(depth_slice);
-                    }
+                    None => js_sys::JsNullable::new(),
+                });
 
-                    js_sys::JsNullable::wrap(mapped_color_attachment)
-                }
-                None => js_sys::JsNullable::new(),
-            })
-            .collect::<Vec<js_sys::JsNullable<webgpu_sys::GpuRenderPassColorAttachment>>>();
-
-        let mapped_desc = webgpu_sys::GpuRenderPassDescriptor::new(&mapped_color_attachments);
+        // SGL: attachments on the stack (`with_js_slice`); WebGPU allows 8.
+        let mapped_desc = with_js_slice::<_, _, 8>(mapped_color_attachments, |attachments| {
+            webgpu_sys::GpuRenderPassDescriptor::new(attachments)
+        });
 
         if let Some(label) = desc.label {
             mapped_desc.set_label(label);
@@ -3665,12 +3712,14 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
     }
 
     fn finish(&mut self) -> dispatch::DispatchCommandBuffer {
-        let label = self.inner.label();
-        let buffer = if label.is_empty() {
+        // SGL: the label stays the JS string it is, where upstream copies it
+        // into a Rust `String` on every finish (PROVENANCE.md).
+        let label = self.inner.command_encoder_label();
+        let buffer = if label.length() == 0 {
             self.inner.finish()
         } else {
             let mapped_desc = webgpu_sys::GpuCommandBufferDescriptor::new();
-            mapped_desc.set_label(&label);
+            mapped_desc.set_command_buffer_label(&label);
 
             self.inner.finish_with_descriptor(&mapped_desc)
         };
@@ -4156,10 +4205,9 @@ impl dispatch::RenderPassInterface for WebRenderPassEncoder {
         &mut self,
         render_bundles: &mut dyn Iterator<Item = &dispatch::DispatchRenderBundle>,
     ) {
-        let mapped = render_bundles
-            .map(|bundle| bundle.as_web().inner.clone())
-            .collect::<Vec<webgpu_sys::GpuRenderBundle>>();
-        self.inner.execute_bundles(&mapped);
+        // SGL: bundles on the stack (`with_js_slice`).
+        let mapped = render_bundles.map(|bundle| bundle.as_web().inner.clone());
+        with_js_slice::<_, _, 8>(mapped, |bundles| self.inner.execute_bundles(bundles));
     }
 }
 impl Drop for WebRenderPassEncoder {

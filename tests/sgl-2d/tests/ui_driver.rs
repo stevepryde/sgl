@@ -393,7 +393,7 @@ fn widget_tree_obeys_the_interaction_contract_under_random_input() {
 
             // --- Run the frame.
             let mut list = DrawList::new();
-            let mut frame = ui.begin(&mut text, &mut list, input);
+            let mut frame = ui.begin(&mut text, &mut list, &input);
             let mut fires: Vec<(&str, Rect)> = Vec::new();
             if frame.button("b", BUTTON, "B", PX) {
                 fires.push(("button", BUTTON));

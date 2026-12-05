@@ -148,6 +148,16 @@ upstream defects fixed and the browser features mapped last.
 - **Mapped range length (upstream defect).** `BufferMappedRangeInterface::len`
   copies the whole mapping into wasm memory to count it. The port reads the
   view's `byteLength`.
+- **Per-frame allocations (SGL, [D-144](../../specs/decisions.md)).**
+  Upstream collects every slice of JS handles it hands the browser (a
+  render pass's colour attachments, a bind group's entries, a submit's
+  command buffers, a pass's bundles) into a `Vec`, clones each submitted
+  command buffer's handle, sets each colour attachment's store op twice,
+  and copies an encoder's label into a Rust `String` at `finish`. The port
+  gathers them on the stack (`with_js_slice`: 8, or 16 bind group entries,
+  before it spills into a `Vec`), submits one command buffer by reference,
+  sets the store op once, and reads the label and passes it on as a JS
+  string (`ext_bindings`), so those calls allocate nothing in Rust.
 - **Texture format tiers (SGL addition, [D-82](../../specs/decisions.md)).**
   Upstream maps neither of the browser's `texture-formats-tier1` and
   `texture-formats-tier2`, so a device could not use the storage formats and

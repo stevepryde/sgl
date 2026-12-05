@@ -385,13 +385,17 @@ pub fn expand_nine_slice(
 }
 
 /// A frame's worth of sprites: the world channel and the screen channel.
-/// Reused across frames ([`clear`](Self::clear) keeps allocations).
+/// Reused across frames ([`clear`](Self::clear) keeps allocations, and
+/// [`sort`](Self::sort) sorts through scratch the list keeps), so a frame
+/// that stays within the list's high-water mark allocates nothing (D-144).
 #[derive(Debug, Default)]
 pub struct DrawList {
     /// Sprites in world space (drawn through the world camera).
     pub world: Vec<SpriteInstance>,
     /// Sprites in screen space (fixed logical-resolution camera; UI/HUD).
     pub screen: Vec<SpriteInstance>,
+    /// [`sort`](Self::sort)'s keys, `z` key high and push index low.
+    sort_keys: Vec<u64>,
 }
 
 impl DrawList {
@@ -481,18 +485,80 @@ impl DrawList {
 
     /// Stable-sort both channels by ascending `z` (equal `z` keeps push
     /// order — PR-2 tree-order parity). A NaN `z` draws after every other
-    /// `z`. Called by the renderer before batching; idempotent.
+    /// `z`, and `-0.0` ties with `0.0`. Called by the renderer before
+    /// batching; idempotent. Sorts in place through the list's own scratch,
+    /// so it allocates only when a channel passes its high-water mark.
     pub fn sort(&mut self) {
-        // A total order (a NaN-tolerant `partial_cmp` is not one, and
-        // `sort_by` may panic on it) that still treats `-0.0` as `0.0`.
-        let key = |s: &SpriteInstance| match s.z {
-            z if z.is_nan() => f32::NAN,
-            0.0 => 0.0, // Also matches `-0.0`.
-            z => z,
-        };
-        let by_z = |a: &SpriteInstance, b: &SpriteInstance| key(a).total_cmp(&key(b));
-        self.world.sort_by(by_z);
-        self.screen.sort_by(by_z);
+        sort_by_z(&mut self.world, &mut self.sort_keys);
+        sort_by_z(&mut self.screen, &mut self.sort_keys);
+    }
+
+    /// [`sort`](Self::sort) for the screen channel alone, for a frame that
+    /// draws only it.
+    pub(crate) fn sort_screen(&mut self) {
+        sort_by_z(&mut self.screen, &mut self.sort_keys);
+    }
+}
+
+/// `z` as a `u32` whose unsigned order is [`DrawList::sort`]'s: ascending,
+/// `-0.0` equal to `0.0`, every NaN equal and after `+∞`. The IEEE bit
+/// pattern of a non-negative float orders as its value; flipping the sign
+/// bit above it and every bit of a negative one puts negatives below,
+/// largest magnitude lowest.
+fn z_key(z: f32) -> u32 {
+    let z = if z.is_nan() {
+        f32::NAN
+    } else if z == 0.0 {
+        0.0 // Also matches `-0.0`.
+    } else {
+        z
+    };
+    let bits = z.to_bits();
+    if bits & 0x8000_0000 == 0 {
+        bits | 0x8000_0000
+    } else {
+        !bits
+    }
+}
+
+/// Marks a `keys` entry whose instance is in place. No push index reaches
+/// it: a channel holds fewer than `u32::MAX` instances.
+const PLACED: u64 = u64::MAX;
+
+/// Stable-sort `items` by [`z_key`] without allocating past `keys`'s
+/// high-water mark: sort `(key, push index)` pairs, which are unique, so an
+/// unstable sort is stable, then move each instance to its sorted slot by
+/// following the permutation's cycles in place.
+fn sort_by_z(items: &mut [SpriteInstance], keys: &mut Vec<u64>) {
+    keys.clear();
+    keys.extend(
+        items
+            .iter()
+            .zip(0u64..)
+            .map(|(item, index)| (u64::from(z_key(item.z)) << 32) | index),
+    );
+    if keys.is_sorted() {
+        return;
+    }
+    keys.sort_unstable();
+    // Slot `i` takes the instance pushed at `keys[i]`'s low half.
+    let source = |key: u64| (key & u64::from(u32::MAX)) as usize;
+    for start in 0..keys.len() {
+        if keys[start] == PLACED {
+            continue;
+        }
+        let held = items[start];
+        let mut slot = start;
+        loop {
+            let from = source(keys[slot]);
+            keys[slot] = PLACED;
+            if from == start {
+                items[slot] = held;
+                break;
+            }
+            items[slot] = items[from];
+            slot = from;
+        }
     }
 }
 
@@ -677,6 +743,80 @@ mod tests {
         assert_eq!(list.world.len(), 1);
         let screen: Vec<f32> = list.screen.iter().map(|s| s.rot).collect();
         assert_eq!(screen, vec![2.0, 1.0]);
+    }
+
+    /// #1016: the in-place sort matches a stable sort under the documented
+    /// order — ascending `z`, `-0.0` equal to `0.0`, NaN after `+∞`, push
+    /// order on ties — for every length up to past std's insertion-sort
+    /// cutoff and a long list, over a mix of duplicates, signed zeros,
+    /// infinities, subnormals and NaNs. Sorting again changes nothing, and
+    /// the list's scratch stops growing once warm.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn sort_matches_a_stable_reference_sort() {
+        let palette = [
+            f32::NAN,
+            -f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -0.0,
+            f32::MIN_POSITIVE / 2.0,
+            -f32::MIN_POSITIVE / 2.0,
+            1.0,
+            -1.0,
+            2.5,
+            f32::MAX,
+            f32::MIN,
+        ];
+        // Reference order: `None` (NaN) after every number.
+        let rank = |z: f32| (!z.is_nan()).then_some(if z == 0.0 { 0.0 } else { z });
+        let mut seed = 0x2545_f491_u32;
+        let mut list = DrawList::new();
+        for len in (0..=64).chain([500]) {
+            list.clear();
+            let mut reference = Vec::new();
+            for i in 0..len {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let z = palette[seed as usize % palette.len()];
+                let tag = i as f32;
+                list.push(sprite(z, tag));
+                reference.push((rank(z), tag));
+            }
+            reference.sort_by(|a, b| match (a.0, b.0) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(a), Some(b)) => a.partial_cmp(&b).unwrap(),
+            });
+            let want: Vec<f32> = reference.iter().map(|r| r.1).collect();
+            list.sort();
+            let order: Vec<f32> = list.world.iter().map(|s| s.rot).collect();
+            assert_eq!(order, want, "length {len}");
+            list.sort();
+            let again: Vec<f32> = list.world.iter().map(|s| s.rot).collect();
+            assert_eq!(again, want, "length {len}, sorted twice");
+        }
+        let warm = list.sort_keys.capacity();
+        list.sort();
+        assert_eq!(list.sort_keys.capacity(), warm);
+    }
+
+    /// #1016: `sort_screen` sorts the screen channel and leaves the world
+    /// channel in push order.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn sort_screen_leaves_the_world_channel_alone() {
+        let mut list = DrawList::new();
+        list.push(sprite(5.0, 0.0));
+        list.push(sprite(-5.0, 1.0));
+        list.push_screen(sprite(9.0, 2.0));
+        list.push_screen(sprite(-1.0, 3.0));
+        list.sort_screen();
+        let world: Vec<f32> = list.world.iter().map(|s| s.rot).collect();
+        let screen: Vec<f32> = list.screen.iter().map(|s| s.rot).collect();
+        assert_eq!(world, vec![0.0, 1.0]);
+        assert_eq!(screen, vec![3.0, 2.0]);
     }
 
     /// Sheet frame rects cut a single-row sheet left to right (PR-7 layout).

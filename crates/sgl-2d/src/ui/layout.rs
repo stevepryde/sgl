@@ -254,7 +254,7 @@ mod tests {
                 hover_at(142.0, 15.0, true),
             ] {
                 let mut list = DrawList::new();
-                let mut f = ui.begin(&mut text, &mut list, input);
+                let mut f = ui.begin(&mut text, &mut list, &input);
                 let handle = Rect::new(extent, 0.0, 5.0, 100.0);
                 dragging.push(f.splitter("split", handle, &mut extent, options).dragging);
                 f.end();
@@ -281,17 +281,14 @@ mod tests {
             (-50.0, false, true, 60.0),
         ] {
             let mut list = DrawList::new();
-            let mut f = ui.begin(
-                &mut text,
-                &mut list,
-                UiInput {
-                    mouse_pos: Vec2::new(x, 15.0),
-                    mouse_pressed: press,
-                    mouse_released: release,
-                    mouse_down: !release,
-                    ..UiInput::default()
-                },
-            );
+            let frame_input = UiInput {
+                mouse_pos: Vec2::new(x, 15.0),
+                mouse_pressed: press,
+                mouse_released: release,
+                mouse_down: !release,
+                ..UiInput::default()
+            };
+            let mut f = ui.begin(&mut text, &mut list, &frame_input);
             let result = f.splitter(
                 "split",
                 Rect::new(extent, 0.0, 5.0, 100.0),
@@ -309,16 +306,13 @@ mod tests {
         }
         for remove in [false, true] {
             let mut list = DrawList::new();
-            let mut f = ui.begin(
-                &mut text,
-                &mut list,
-                UiInput {
-                    mouse_pos: Vec2::new(62.0, 15.0),
-                    mouse_pressed: true,
-                    mouse_down: true,
-                    ..UiInput::default()
-                },
-            );
+            let frame_input = UiInput {
+                mouse_pos: Vec2::new(62.0, 15.0),
+                mouse_pressed: true,
+                mouse_down: true,
+                ..UiInput::default()
+            };
+            let mut f = ui.begin(&mut text, &mut list, &frame_input);
             f.splitter(
                 "split",
                 Rect::new(60.0, 0.0, 5.0, 100.0),
@@ -328,20 +322,17 @@ mod tests {
             f.end();
             assert!(ui.pointer_captured());
             if remove {
-                ui.begin(&mut text, &mut list, UiInput::default()).end();
+                ui.begin(&mut text, &mut list, &UiInput::default()).end();
             } else {
                 ui.cancel_interactions();
             }
             assert_eq!(ui.pointer_captured(), remove);
-            let mut f = ui.begin(
-                &mut text,
-                &mut list,
-                UiInput {
-                    mouse_pos: Vec2::new(170.0, 15.0),
-                    mouse_down: true,
-                    ..UiInput::default()
-                },
-            );
+            let frame_input = UiInput {
+                mouse_pos: Vec2::new(170.0, 15.0),
+                mouse_down: true,
+                ..UiInput::default()
+            };
+            let mut f = ui.begin(&mut text, &mut list, &frame_input);
             assert!(
                 !f.splitter(
                     "split",
@@ -377,7 +368,7 @@ mod tests {
             };
             for input in [press_at(102.0, 15.0), hover_at(drag_to + 2.0, 15.0, true)] {
                 let mut list = DrawList::new();
-                let mut f = ui.begin(&mut text, &mut list, input);
+                let mut f = ui.begin(&mut text, &mut list, &input);
                 f.splitter(
                     "split",
                     Rect::new(100.0, 0.0, 5.0, 100.0),
@@ -400,7 +391,8 @@ mod tests {
         let content_h = 400.0; // max offset 300, thumb 25 px, travel 75 px
         let mut offset = 150.0;
         let mut list = DrawList::new();
-        let mut f = ui.begin(&mut text, &mut list, hover_at(0.0, 0.0, false));
+        let frame_input = hover_at(0.0, 0.0, false);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.scroll_area_begin("s", area, content_h, &mut offset);
         f.scroll_area_end(&mut offset);
         f.end();
@@ -413,12 +405,14 @@ mod tests {
         // Grab the thumb at its center and drag to the bottom of the track:
         // the offset follows the thumb's top through the travel.
         let mut list = DrawList::new();
-        let mut f = ui.begin(&mut text, &mut list, press_at(296.0, 150.0));
+        let frame_input = press_at(296.0, 150.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.scroll_area_begin("s", area, content_h, &mut offset);
         f.scroll_area_end(&mut offset);
         f.end();
         let mut list = DrawList::new();
-        let mut f = ui.begin(&mut text, &mut list, hover_at(296.0, 300.0, true));
+        let frame_input = hover_at(296.0, 300.0, true);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.scroll_area_begin("s", area, content_h, &mut offset);
         f.scroll_area_end(&mut offset);
         f.end();
@@ -431,7 +425,8 @@ mod tests {
         let bounds = Rect::new(0.0, 0.0, 400.0, 300.0);
         let anchor = Rect::new(350.0, 250.0, 40.0, 20.0);
         let mut list = DrawList::new();
-        let mut f = ui.begin(&mut text, &mut list, hover_at(360.0, 260.0, false));
+        let frame_input = hover_at(360.0, 260.0, false);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.tooltip(anchor, bounds, "tip", 16.0);
         let size = f.measure_text("tip", 16.0);
         f.end();
@@ -464,7 +459,8 @@ mod tests {
             let (mut ui, mut text, _assets) = fixture();
             let mut offset = start;
             let mut list = DrawList::new();
-            let mut f = ui.begin(&mut text, &mut list, hover_at(0.0, 0.0, false));
+            let frame_input = hover_at(0.0, 0.0, false);
+            let mut f = ui.begin(&mut text, &mut list, &frame_input);
             f.scroll_area_begin("s", area, 400.0, &mut offset);
             f.scroll_area_end(&mut offset);
             f.end();
@@ -483,7 +479,7 @@ mod tests {
                 scroll: Vec2::new(0.0, wheel),
                 ..UiInput::default()
             };
-            let mut f = ui.begin(&mut text, &mut list, input);
+            let mut f = ui.begin(&mut text, &mut list, &input);
             f.scroll_area_begin("s", area, 400.0, &mut offset);
             f.scroll_area_end(&mut offset);
             f.end();
@@ -502,7 +498,8 @@ mod tests {
         let outer = Rect::new(100.0, 100.0, 300.0, 300.0);
         let inner = Rect::new(150.0, 50.0, 100.0, 100.0);
         let (mut outer_offset, mut inner_offset) = (0.0, 0.0);
-        let mut f = ui.begin(&mut text, &mut list, press_at(350.0, 150.0));
+        let frame_input = press_at(350.0, 150.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.set_clip(Some(panel));
         f.scroll_area_begin("outer", outer, 300.0, &mut outer_offset);
         assert!(
@@ -541,15 +538,12 @@ mod tests {
             let (mut ui, mut text, _assets) = fixture();
             let mut list = DrawList::new();
             let (mut outer_offset, mut inner_offset) = (0.0, 0.0);
-            let mut f = ui.begin(
-                &mut text,
-                &mut list,
-                UiInput {
-                    mouse_pos: pointer,
-                    scroll: Vec2::new(0.0, -1.0),
-                    ..UiInput::default()
-                },
-            );
+            let frame_input = UiInput {
+                mouse_pos: pointer,
+                scroll: Vec2::new(0.0, -1.0),
+                ..UiInput::default()
+            };
+            let mut f = ui.begin(&mut text, &mut list, &frame_input);
             f.scroll_area_begin("outer", outer, 1000.0, &mut outer_offset);
             f.scroll_area_begin("inner", inner, inner_content, &mut inner_offset);
             f.scroll_area_end(&mut inner_offset);
@@ -572,14 +566,11 @@ mod tests {
         for keys in [vec![], vec![UiKey::Tab]] {
             let mut list = DrawList::new();
             let mut offset = 0.0;
-            let mut f = ui.begin(
-                &mut text,
-                &mut list,
-                UiInput {
-                    keys,
-                    ..UiInput::default()
-                },
-            );
+            let frame_input = UiInput {
+                keys,
+                ..UiInput::default()
+            };
+            let mut f = ui.begin(&mut text, &mut list, &frame_input);
             f.set_clip(Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
             f.scroll_area_begin("s", Rect::new(200.0, 200.0, 50.0, 50.0), 50.0, &mut offset);
             f.button("hidden", Rect::new(-5.0, -5.0, 10.0, 10.0), "X", 12.0);
@@ -604,7 +595,7 @@ mod tests {
             scroll: Vec2::new(0.0, -2.0),
             ..UiInput::default()
         };
-        let mut f = ui.begin(&mut text, &mut list, input);
+        let mut f = ui.begin(&mut text, &mut list, &input);
         f.scroll_area_begin("palette", area, 900.0, &mut offset);
         f.rect(Rect::new(710.0, 70.0, 100.0, 40.0), [1.0; 4]);
         f.scroll_area_end(&mut offset);
@@ -626,7 +617,7 @@ mod tests {
             scroll: Vec2::new(0.0, -2.0),
             ..UiInput::default()
         };
-        let mut f = ui.begin(&mut text, &mut list, input);
+        let mut f = ui.begin(&mut text, &mut list, &input);
         f.scroll_area_begin("palette", area, 900.0, &mut offset);
         f.scroll_area_end(&mut offset);
         f.end();
@@ -634,13 +625,15 @@ mod tests {
 
         // The offset clamps to [0, content_h - view_h].
         offset = 1e6;
-        let mut f = ui.begin(&mut text, &mut list, UiInput::default());
+        let frame_input = UiInput::default();
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.scroll_area_begin("palette", area, 900.0, &mut offset);
         f.scroll_area_end(&mut offset);
         f.end();
         assert_eq!(offset, 600.0, "clamped to content_h - view_h");
         offset = -50.0;
-        let mut f = ui.begin(&mut text, &mut list, UiInput::default());
+        let frame_input = UiInput::default();
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.scroll_area_begin("palette", area, 900.0, &mut offset);
         f.scroll_area_end(&mut offset);
         f.end();
@@ -648,7 +641,8 @@ mod tests {
 
         // Content shorter than the view: no scrolling, no scrollbar thumb.
         offset = 10.0;
-        let mut f = ui.begin(&mut text, &mut list, UiInput::default());
+        let frame_input = UiInput::default();
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.scroll_area_begin("palette", area, 100.0, &mut offset);
         f.scroll_area_end(&mut offset);
         f.end();
@@ -665,7 +659,8 @@ mod tests {
         let mut offset = 0.0_f32;
 
         // The button extends below the clip (y 80..160); press at y=120.
-        let mut f = ui.begin(&mut text, &mut list, press_at(50.0, 120.0));
+        let frame_input = press_at(50.0, 120.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.scroll_area_begin("list", area, 400.0, &mut offset);
         let fired = f.button("item", Rect::new(10.0, 80.0, 150.0, 80.0), "I", 16.0);
         f.scroll_area_end(&mut offset);
@@ -673,7 +668,8 @@ mod tests {
         assert!(!fired, "press outside the clip must not fire");
 
         // The same press inside the visible part fires.
-        let mut f = ui.begin(&mut text, &mut list, press_at(50.0, 90.0));
+        let frame_input = press_at(50.0, 90.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.scroll_area_begin("list", area, 400.0, &mut offset);
         let fired = f.button("item", Rect::new(10.0, 80.0, 150.0, 80.0), "I", 16.0);
         f.scroll_area_end(&mut offset);
@@ -694,7 +690,7 @@ mod tests {
         // 25 px tall at the top, so (196, 10) is on the thumb and the row.
         let mut fired = Vec::new();
         for input in [press_at(196.0, 10.0), hover_at(196.0, 40.0, true)] {
-            let mut f = ui.begin(&mut text, &mut list, input);
+            let mut f = ui.begin(&mut text, &mut list, &input);
             f.scroll_area_begin("list", area, 400.0, &mut offset);
             fired.push(f.button("row", row, "Row", 16.0));
             f.scroll_area_end(&mut offset);
@@ -704,9 +700,10 @@ mod tests {
         assert!(offset > 0.0, "the thumb drag scrolls: {offset}");
 
         // After the release, left of the track the same row still fires.
-        ui.begin(&mut text, &mut list, release_at(196.0, 40.0))
+        ui.begin(&mut text, &mut list, &release_at(196.0, 40.0))
             .end();
-        let mut f = ui.begin(&mut text, &mut list, press_at(180.0, 10.0));
+        let frame_input = press_at(180.0, 10.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.scroll_area_begin("list", area, 400.0, &mut offset);
         let fired = f.button("row", row, "Row", 16.0);
         f.scroll_area_end(&mut offset);

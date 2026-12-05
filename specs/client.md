@@ -72,9 +72,11 @@ Aseprite loader. The GPU pipeline itself is in [rendering](rendering.md).
    overlay's `WorldUnits` (logical pixels by default; the world camera's
    units for world gizmos); pixel snapping and the one-pixel minimum width
    apply in world pixels. The default is bit-identical to the pixel layout.
-7. **UI.** Immediate mode: the game rebuilds widgets every frame and supplies
-   `UiInput` (logical-pixel mouse, edges, chars, editing/navigation keys,
-   app-supplied clipboard paste, scroll, `dt`); the
+7. **UI.** Immediate mode: the game rebuilds widgets every frame and lends
+   `Ui::begin` its `UiInput` (logical-pixel mouse, edges, chars,
+   editing/navigation keys, app-supplied clipboard paste, scroll, `dt`),
+   which it clears and refills each frame; a frame allocates nothing once
+   its widgets' buffers have grown ([D-144](decisions.md)); the
    only retained state is interaction (active widget, focus, selection/caret,
    horizontal edit scroll, numeric draft, popups, blink); a frame whose `dt`
    is non-finite or not positive leaves the blink clock. Tab/Shift-Tab wrap

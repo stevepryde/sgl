@@ -17,7 +17,13 @@ impl UiFrame<'_> {
     /// A push button. Returns `true` on **press-down** over the button
     /// (PR-9 semantics — the action fires the frame the mouse goes down).
     pub fn button(&mut self, name: &str, rect: Rect, label: &str, px: f32) -> bool {
-        let (fired, held, hover) = self.button_behavior(name, &rect);
+        self.button_with_id(widget_id(name), rect, label, px)
+    }
+
+    /// [`button`](Self::button) for the widget identity `id`, which a
+    /// composite widget derives from its own name without formatting one.
+    pub(super) fn button_with_id(&mut self, id: u64, rect: Rect, label: &str, px: f32) -> bool {
+        let (fired, held, hover) = self.button_behavior(id, &rect);
         let bg = if held {
             self.ui.theme.pressed
         } else if hover {
@@ -50,7 +56,7 @@ impl UiFrame<'_> {
         px: f32,
         options: IconButton,
     ) -> bool {
-        let (fired, held, hover) = self.button_behavior(name, &rect);
+        let (fired, held, hover) = self.button_behavior(widget_id(name), &rect);
         let bg = if options.disabled {
             self.ui.theme.disabled
         } else if held || options.selected {
@@ -99,7 +105,7 @@ impl UiFrame<'_> {
         px: f32,
         selected: bool,
     ) -> bool {
-        let (fired, held, hover) = self.button_behavior(name, &rect);
+        let (fired, held, hover) = self.button_behavior(widget_id(name), &rect);
         if selected {
             self.border(rect, 2.0, self.ui.theme.accent);
         }
@@ -140,9 +146,9 @@ impl UiFrame<'_> {
         fired
     }
 
-    /// Shared button interaction: press-on-down fire + held/hover visuals.
-    pub(super) fn button_behavior(&mut self, name: &str, rect: &Rect) -> (bool, bool, bool) {
-        let id = widget_id(name);
+    /// Shared button interaction for the widget identity `id`: press-on-down
+    /// fire + held/hover visuals.
+    pub(super) fn button_behavior(&mut self, id: u64, rect: &Rect) -> (bool, bool, bool) {
         let hover = self.hit(rect);
         let eligible = self.register_focus(id, rect);
         let keyboard = eligible
@@ -185,7 +191,7 @@ impl UiFrame<'_> {
         px: f32,
         checked: &mut bool,
     ) -> bool {
-        let (fired, held, hover) = self.button_behavior(name, &rect);
+        let (fired, held, hover) = self.button_behavior(widget_id(name), &rect);
         if fired {
             *checked = !*checked;
         }
@@ -250,7 +256,7 @@ impl UiFrame<'_> {
         px: f32,
         open: &mut bool,
     ) -> bool {
-        let (fired, held, hover) = self.button_behavior(name, &rect);
+        let (fired, held, hover) = self.button_behavior(widget_id(name), &rect);
         if fired {
             *open = !*open;
         }
@@ -322,7 +328,7 @@ mod tests {
             },
         ] {
             let mut list = DrawList::new();
-            let mut f = ui.begin(&mut text, &mut list, input);
+            let mut f = ui.begin(&mut text, &mut list, &input);
             assert!(!f.icon_button(
                 "locked",
                 rect,
@@ -348,7 +354,8 @@ mod tests {
             f.end();
         }
         let mut list = DrawList::new();
-        let mut f = ui.begin(&mut text, &mut list, UiInput::default());
+        let frame_input = UiInput::default();
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.set_clip(Some(Rect::new(80.0, 0.0, 10.0, 10.0)));
         f.tooltip_for(
             "locked",
@@ -385,7 +392,8 @@ mod tests {
         let rect = Rect::new(10.0, 10.0, 24.0, 24.0);
         for (clip, rings) in [(None, 1), (Some(Rect::new(500.0, 500.0, 10.0, 10.0)), 0)] {
             let mut list = DrawList::new();
-            let mut f = ui.begin(&mut text, &mut list, UiInput::default());
+            let frame_input = UiInput::default();
+            let mut f = ui.begin(&mut text, &mut list, &frame_input);
             f.focus("icon");
             f.set_clip(clip);
             f.icon_button("icon", rect, "X", 12.0, IconButton::default());
@@ -405,12 +413,14 @@ mod tests {
         let mut list = DrawList::new();
 
         // Frame 1: press inside → fires immediately.
-        let mut f = ui.begin(&mut text, &mut list, press_at(50.0, 30.0));
+        let frame_input = press_at(50.0, 30.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.button("b", BTN, "OK", 24.0));
         f.end();
 
         // Frame 2: still held → no re-fire.
-        let mut f = ui.begin(&mut text, &mut list, hover_at(50.0, 30.0, true));
+        let frame_input = hover_at(50.0, 30.0, true);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(!f.button("b", BTN, "OK", 24.0));
         f.end();
 
@@ -420,13 +430,14 @@ mod tests {
             mouse_released: true,
             ..UiInput::default()
         };
-        let mut f = ui.begin(&mut text, &mut list, input);
+        let mut f = ui.begin(&mut text, &mut list, &input);
         assert!(!f.button("b", BTN, "OK", 24.0));
         f.end();
         assert!(ui.active.is_none(), "release clears the active widget");
 
         // Frame 4: press outside → no fire.
-        let mut f = ui.begin(&mut text, &mut list, press_at(500.0, 300.0));
+        let frame_input = press_at(500.0, 300.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(!f.button("b", BTN, "OK", 24.0));
         f.end();
     }
@@ -437,13 +448,15 @@ mod tests {
         let (mut ui, mut text, _assets) = fixture();
         let mut list = DrawList::new();
 
-        let mut f = ui.begin(&mut text, &mut list, press_at(50.0, 30.0));
+        let frame_input = press_at(50.0, 30.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.button("b", BTN, "OK", 24.0);
         f.end();
         assert_eq!(ui.active, Some(widget_id("b")));
 
         // Held next frame — stays active until release.
-        let mut f = ui.begin(&mut text, &mut list, hover_at(50.0, 30.0, true));
+        let frame_input = hover_at(50.0, 30.0, true);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.button("b", BTN, "OK", 24.0);
         f.end();
         assert_eq!(ui.active, Some(widget_id("b")));
@@ -464,7 +477,8 @@ mod tests {
         }
         let mut sel = Element::Fire;
 
-        let mut f = ui.begin(&mut text, &mut list, press_at(150.0, 40.0));
+        let frame_input = press_at(150.0, 40.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.radio(
             "fire",
             Rect::new(10.0, 10.0, 80.0, 80.0),
@@ -486,19 +500,23 @@ mod tests {
         let mut list = DrawList::new();
         let mut checked = false;
         // Press on the label, far from the square.
-        let mut f = ui.begin(&mut text, &mut list, press_at(200.0, 116.0));
+        let frame_input = press_at(200.0, 116.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.checkbox("c", ROW, "Show grid", 20.0, &mut checked));
         f.end();
         assert!(checked);
-        let mut f = ui.begin(&mut text, &mut list, hover_at(200.0, 116.0, true));
+        let frame_input = hover_at(200.0, 116.0, true);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(!f.checkbox("c", ROW, "Show grid", 20.0, &mut checked));
         f.end();
         assert!(checked, "held → unchanged");
-        let mut f = ui.begin(&mut text, &mut list, release_at(200.0, 116.0));
+        let frame_input = release_at(200.0, 116.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(!f.checkbox("c", ROW, "Show grid", 20.0, &mut checked));
         f.end();
         assert!(checked, "release → unchanged");
-        let mut f = ui.begin(&mut text, &mut list, press_at(20.0, 116.0));
+        let frame_input = press_at(20.0, 116.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.checkbox("c", ROW, "Show grid", 20.0, &mut checked));
         f.end();
         assert!(!checked, "second press flips back");
@@ -510,11 +528,13 @@ mod tests {
         let (mut ui, mut text, _assets) = fixture();
         let mut list = DrawList::new();
         let mut open = true;
-        let mut f = ui.begin(&mut text, &mut list, press_at(100.0, 116.0));
+        let frame_input = press_at(100.0, 116.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.collapsing_header("h", ROW, "Transform", 20.0, &mut open));
         f.end();
         assert!(!open);
-        let mut f = ui.begin(&mut text, &mut list, press_at(100.0, 200.0));
+        let frame_input = press_at(100.0, 200.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(!f.collapsing_header("h", ROW, "Transform", 20.0, &mut open));
         f.end();
         assert!(!open, "a press elsewhere leaves it");

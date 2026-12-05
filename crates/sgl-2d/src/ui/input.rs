@@ -126,15 +126,12 @@ mod tests {
         ] {
             let action = keys.contains(&UiKey::Space);
             let mut list = DrawList::new();
-            let mut f = ui.begin(
-                &mut text,
-                &mut list,
-                UiInput {
-                    keys,
-                    shift,
-                    ..UiInput::default()
-                },
-            );
+            let frame_input = UiInput {
+                keys,
+                shift,
+                ..UiInput::default()
+            };
+            let mut f = ui.begin(&mut text, &mut list, &frame_input);
             f.button("button", BTN, "Run", 20.0);
             f.set_clip(Some(Rect::new(0.0, 0.0, 1.0, 1.0)));
             assert!(!f.button("hidden", ROW, "Hidden", 20.0));
@@ -158,7 +155,8 @@ mod tests {
         assert!(checked);
         assert_eq!(world_actions, 0);
         let mut list = DrawList::new();
-        let f = ui.begin(&mut text, &mut list, UiInput::default());
+        let frame_input = UiInput::default();
+        let f = ui.begin(&mut text, &mut list, &frame_input);
         f.end();
         assert!(ui.focus.is_none(), "removed control releases focus");
     }

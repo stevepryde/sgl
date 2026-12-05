@@ -124,9 +124,10 @@ impl UiFrame<'_> {
                 apply_edit(
                     buf,
                     &mut self.ui.edit,
-                    &self.input,
+                    self.input,
                     max_len,
                     &mut self.ui.clipboard_text,
+                    &mut self.ui.scratch.chars,
                 )
             }
         } else {
@@ -153,8 +154,13 @@ impl UiFrame<'_> {
             rect.size().y,
         );
         let style = TextStyle::new(px, self.ui.theme.text).with_outline(self.ui.theme.text_outline);
-        let display = masked_display(masked, buf);
-        let display = display.as_deref().unwrap_or(buf);
+        let mut bullets = std::mem::take(&mut self.ui.scratch.text);
+        let display = if masked {
+            write_masked(buf, &mut bullets);
+            &bullets
+        } else {
+            &*buf
+        };
         // Selection and caret use character indices, never byte offsets,
         // and only the focused field (which owns `edit`) measures them.
         let count = buf.chars().count();
@@ -218,6 +224,7 @@ impl UiFrame<'_> {
             self.rect(caret, self.ui.theme.caret);
         }
         self.set_clip(clip_was);
+        self.ui.scratch.text = bullets;
         changed
     }
 
@@ -282,14 +289,26 @@ fn edit_apply_secret(buf: &mut String, chars: &[char], backspace: bool, max_len:
     changed
 }
 
+/// Apply this frame's editing input to `buf`, editing it as characters in
+/// `chars` (scratch, zeroed again before returning). A frame without editing
+/// input leaves `buf` alone and touches no scratch.
 fn apply_edit(
     buf: &mut String,
     state: &mut EditState,
     input: &UiInput,
     max_len: usize,
     clipboard: &mut Option<String>,
+    chars: &mut Vec<char>,
 ) -> bool {
-    let mut chars: Vec<char> = buf.chars().collect();
+    if input.keys.is_empty() && !input.backspace && input.chars.is_empty() && input.paste.is_none()
+    {
+        let len = buf.chars().count();
+        state.caret = state.caret.min(len);
+        state.anchor = state.anchor.min(len);
+        return false;
+    }
+    chars.clear();
+    chars.extend(buf.chars());
     state.caret = state.caret.min(chars.len());
     state.anchor = state.anchor.min(chars.len());
     for key in &input.keys {
@@ -373,8 +392,11 @@ fn apply_edit(
     changed
 }
 
-fn masked_display(masked: bool, value: &str) -> Option<String> {
-    masked.then(|| "•".repeat(value.chars().count()))
+/// Replace `out` with one bullet per character of `value`, so a secret
+/// field draws and measures only mask glyphs.
+fn write_masked(value: &str, out: &mut String) {
+    out.clear();
+    out.extend(value.chars().map(|_| '•'));
 }
 
 #[cfg(test)]
@@ -410,7 +432,7 @@ mod tests {
         .enumerate()
         {
             let mut list = DrawList::new();
-            let mut f = ui.begin(&mut text, &mut list, input);
+            let mut f = ui.begin(&mut text, &mut list, &input);
             if index == 0 {
                 f.focus("draft");
             }
@@ -494,7 +516,7 @@ mod tests {
         ];
         for (i, (input, expected)) in sequence.into_iter().enumerate() {
             let mut list = DrawList::new();
-            let mut f = ui.begin(&mut text, &mut list, input);
+            let mut f = ui.begin(&mut text, &mut list, &input);
             if i == 0 {
                 f.focus("draft");
             }
@@ -521,7 +543,8 @@ mod tests {
         let field = Rect::new(20.0, 20.0, 80.0, 30.0);
         let mut draft = "a long filename for an editor room".to_owned();
         let mut list = DrawList::new();
-        let mut f = ui.begin(&mut text, &mut list, UiInput::default());
+        let frame_input = UiInput::default();
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.focus("draft");
         f.line_edit("draft", field, &mut draft, 80, 20.0);
         f.end();
@@ -532,14 +555,11 @@ mod tests {
         assert!(caret.pos.x - caret.scale.x * 0.5 >= 25.0);
         assert_eq!(caret.clip, Some(Rect::new(25.0, 20.0, 70.0, 30.0)));
         let mut list = DrawList::new();
-        let mut f = ui.begin(
-            &mut text,
-            &mut list,
-            UiInput {
-                keys: vec![UiKey::Home],
-                ..UiInput::default()
-            },
-        );
+        let frame_input = UiInput {
+            keys: vec![UiKey::Home],
+            ..UiInput::default()
+        };
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.line_edit("draft", field, &mut draft, 80, 20.0);
         f.end();
         assert_eq!(list.screen.last().unwrap().pos.x, 27.0);
@@ -547,14 +567,11 @@ mod tests {
         ui.clear_focus();
         // The opening frame ignores Escape; the next one cancels.
         for expected in [None, Some(false)] {
-            let mut f = ui.begin(
-                &mut text,
-                &mut list,
-                UiInput {
-                    keys: vec![UiKey::Escape],
-                    ..UiInput::default()
-                },
-            );
+            let frame_input = UiInput {
+                keys: vec![UiKey::Escape],
+                ..UiInput::default()
+            };
+            let mut f = ui.begin(&mut text, &mut list, &frame_input);
             assert_eq!(
                 f.confirm_modal(
                     "confirm",
@@ -580,27 +597,21 @@ mod tests {
         let (mut ui, mut text, _assets) = fixture();
         let mut secret = "secret".to_owned();
         let mut list = DrawList::new();
-        let mut f = ui.begin(
-            &mut text,
-            &mut list,
-            UiInput {
-                keys: vec![UiKey::SelectAll, UiKey::Copy, UiKey::Cut],
-                ..UiInput::default()
-            },
-        );
+        let frame_input = UiInput {
+            keys: vec![UiKey::SelectAll, UiKey::Copy, UiKey::Cut],
+            ..UiInput::default()
+        };
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.focus("secret");
         f.password_edit_clear("secret", BTN, &mut secret, 20, 20.0);
         f.end();
         assert!(ui.take_clipboard_text().is_none());
         assert_eq!(secret, "secret");
-        let mut f = ui.begin(
-            &mut text,
-            &mut list,
-            UiInput {
-                chars: vec!['X'],
-                ..UiInput::default()
-            },
-        );
+        let frame_input = UiInput {
+            chars: vec!['X'],
+            ..UiInput::default()
+        };
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.set_clip(Some(Rect::new(0.0, 0.0, 1.0, 1.0)));
         assert!(!f.password_edit_clear("secret", BTN, &mut secret, 20, 20.0));
         f.end();
@@ -622,13 +633,14 @@ mod tests {
             chars: vec!['x'],
             ..UiInput::default()
         };
-        let mut f = ui.begin(&mut text, &mut list, input);
+        let mut f = ui.begin(&mut text, &mut list, &input);
         assert!(!f.line_edit("name", field, &mut buf, 50, 24.0));
         f.end();
         assert_eq!(buf, "");
 
         // Click inside → focus, then type.
-        let mut f = ui.begin(&mut text, &mut list, press_at(50.0, 30.0));
+        let frame_input = press_at(50.0, 30.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.line_edit("name", field, &mut buf, 50, 24.0);
         f.end();
         assert!(ui.has_focus());
@@ -637,7 +649,7 @@ mod tests {
             chars: vec!['H', 'i'],
             ..UiInput::default()
         };
-        let mut f = ui.begin(&mut text, &mut list, input);
+        let mut f = ui.begin(&mut text, &mut list, &input);
         assert!(f.line_edit("name", field, &mut buf, 50, 24.0));
         f.end();
         assert_eq!(buf, "Hi");
@@ -647,13 +659,14 @@ mod tests {
             backspace: true,
             ..UiInput::default()
         };
-        let mut f = ui.begin(&mut text, &mut list, input);
+        let mut f = ui.begin(&mut text, &mut list, &input);
         assert!(f.line_edit("name", field, &mut buf, 50, 24.0));
         f.end();
         assert_eq!(buf, "H");
 
         // Click away → unfocused; typing is ignored again.
-        let mut f = ui.begin(&mut text, &mut list, press_at(800.0, 500.0));
+        let frame_input = press_at(800.0, 500.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.line_edit("name", field, &mut buf, 50, 24.0);
         f.end();
         assert!(!ui.has_focus());
@@ -675,7 +688,7 @@ mod tests {
                            input: UiInput,
                            a: &mut String,
                            b: &mut String| {
-                let mut f = ui.begin(text, &mut list, input);
+                let mut f = ui.begin(text, &mut list, &input);
                 if first_runs_first {
                     f.line_edit("a", first, a, 50, 24.0);
                     f.line_edit("b", second, b, 50, 24.0);
@@ -721,14 +734,16 @@ mod tests {
         let mut buf = String::from("Bob");
 
         // Press inside the clear square (right edge, 40×40).
-        let mut f = ui.begin(&mut text, &mut list, press_at(295.0, 30.0));
+        let frame_input = press_at(295.0, 30.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.line_edit_clear("name", field, &mut buf, 50, 24.0));
         f.end();
         assert_eq!(buf, "");
         assert!(ui.has_focus(), "clear click still focuses the field");
 
         // Empty buffer: the same press is a plain focus click, no change.
-        let mut f = ui.begin(&mut text, &mut list, press_at(295.0, 30.0));
+        let frame_input = press_at(295.0, 30.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(!f.line_edit_clear("name", field, &mut buf, 50, 24.0));
         f.end();
         assert_eq!(buf, "");
@@ -742,7 +757,8 @@ mod tests {
             let clear_left = 150.0;
             let mut buf = "a long filename for an editor room".to_owned();
             let mut list = DrawList::new();
-            let mut f = ui.begin(&mut text, &mut list, UiInput::default());
+            let frame_input = UiInput::default();
+            let mut f = ui.begin(&mut text, &mut list, &frame_input);
             f.focus("draft");
             if masked {
                 f.password_edit_clear("draft", field, &mut buf, 80, 20.0);
@@ -766,7 +782,8 @@ mod tests {
     #[wasm_bindgen_test(unsupported = test)]
     fn password_edit_never_exposes_the_secret_as_display_text() {
         let secret = "12abcdef";
-        let display = masked_display(true, secret).expect("masked display");
+        let mut display = "stale".to_owned();
+        write_masked(secret, &mut display);
         assert_eq!(display, "••••••••");
         assert!(!display.contains(secret));
 
@@ -787,21 +804,19 @@ mod tests {
         secret.push_str("12abcdef");
         let (capacity, ptr) = (secret.capacity(), secret.as_ptr());
 
-        let mut f = ui.begin(&mut text, &mut list, press_at(295.0, 30.0));
+        let frame_input = press_at(295.0, 30.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.password_edit_clear("secret", field, &mut secret, 64, 24.0));
         f.end();
         assert_eq!(secret, "");
         assert_eq!(secret.capacity(), capacity);
         assert_eq!(secret.as_ptr(), ptr);
 
-        let mut f = ui.begin(
-            &mut text,
-            &mut list,
-            UiInput {
-                chars: "new-secret".chars().collect(),
-                ..UiInput::default()
-            },
-        );
+        let frame_input = UiInput {
+            chars: "new-secret".chars().collect(),
+            ..UiInput::default()
+        };
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.password_edit_clear("secret", field, &mut secret, 64, 24.0));
         f.end();
         assert_eq!(secret, "new-secret");

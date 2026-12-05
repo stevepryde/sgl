@@ -5,7 +5,7 @@
 //!
 //! Frame shape:
 //! ```text
-//!   let mut frame = ui.begin(&mut text, &mut list, input); // UiInput from the app
+//!   let mut frame = ui.begin(&mut text, &mut list, &input); // UiInput from the app
 //!   frame.panel(..); frame.button(..); frame.line_edit(..);
 //!   frame.end();
 //!   let uploads = text.end_frame(&mut assets.textures, &mut list);
@@ -106,14 +106,47 @@ const CARET_BLINK: f32 = 1.0;
 /// title, 1 elsewhere).
 const WIDGET_OUTLINE: f32 = 1.0;
 
-/// Stable widget identity, hashed from the caller's name string (FNV-1a).
-fn widget_id(name: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in name.bytes() {
+/// FNV-1a's 64-bit offset basis and prime.
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x100_0000_01b3;
+
+/// `hash` advanced over `bytes` (FNV-1a), so a name's identity can be
+/// extended with a suffix without building the joined string.
+fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
         hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100_0000_01b3);
+        hash = hash.wrapping_mul(FNV_PRIME);
     }
     hash
+}
+
+/// Stable widget identity, hashed from the caller's name string (FNV-1a).
+fn widget_id(name: &str) -> u64 {
+    fnv1a(FNV_OFFSET, name.as_bytes())
+}
+
+/// The identity of the part named `{name}{suffix}` (a numeric field's
+/// `name.dec`), hashed without building the name.
+fn widget_id_suffix(name: &str, suffix: &str) -> u64 {
+    fnv1a(widget_id(name), suffix.as_bytes())
+}
+
+/// The identity of the part named `{name}{suffix}{index}` in decimal (a
+/// dropdown row's `name.opt3`), hashed without building the name.
+fn widget_id_indexed(name: &str, suffix: &str, index: usize) -> u64 {
+    // usize::MAX has 20 decimal digits.
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut rest = index;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + u8::try_from(rest % 10).expect("a decimal digit");
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    fnv1a(widget_id_suffix(name, suffix), &digits[at..])
 }
 
 fn contains(rect: &Rect, p: Vec2) -> bool {
@@ -145,6 +178,9 @@ pub struct Ui {
     /// Focused widget.
     focus: Option<u64>,
     focus_order: Vec<FocusTarget>,
+    /// The vector the next frame fills its focus order into: the frames
+    /// alternate between it and `focus_order` (D-144).
+    focus_order_next: Vec<FocusTarget>,
     edit: EditState,
     keyboard_captured: bool,
     clipboard_text: Option<String>,
@@ -156,6 +192,15 @@ pub struct Ui {
     /// the mouse inside them this frame, so a click on a panel never falls
     /// through to the widget underneath.
     blocked: Vec<Rect>,
+    /// The next frame's blockers, alternating with `blocked`.
+    blocked_next: Vec<Rect>,
+    /// A frame's open scroll areas, reused.
+    scroll_scopes: Vec<layout::ScrollScope>,
+    /// Scratch the widgets reuse every frame instead of allocating: a
+    /// numeric field's shown value, a masked field's bullets, a text edit's
+    /// characters (zeroed after each use), and a tooltip's wrapped lines as
+    /// byte ranges of its text.
+    scratch: UiScratch,
     /// The previous frame's popover owner and visible rect. Its shield
     /// lasts through the selection frame so the press cannot fall through.
     popover_blocked: Option<(u64, Rect)>,
@@ -173,6 +218,15 @@ pub struct Ui {
     pointer_consumed: bool,
 }
 
+/// [`Ui`]'s per-widget scratch buffers (see `Ui::scratch`).
+#[derive(Default)]
+struct UiScratch {
+    text: String,
+    chars: Vec<char>,
+    tooltip: String,
+    lines: Vec<(usize, usize)>,
+}
+
 impl Ui {
     /// Register the shared white pixel texture in `assets` and build the UI
     /// state. The app must upload [`white_texture`](Self::white_texture) to
@@ -185,12 +239,16 @@ impl Ui {
             active: None,
             focus: None,
             focus_order: Vec::new(),
+            focus_order_next: Vec::new(),
             edit: EditState::default(),
             keyboard_captured: false,
             clipboard_text: None,
             clock: 0.0,
             open_popup: None,
             blocked: Vec::new(),
+            blocked_next: Vec::new(),
+            scroll_scopes: Vec::new(),
+            scratch: UiScratch::default(),
             popover_blocked: None,
             modal_blocking: false,
             modal_scope: None,
@@ -296,12 +354,14 @@ impl Ui {
     /// release then press: the release ends any drag or held widget first.
     /// A frame with the button up and no release ends a scrollbar-thumb or
     /// numeric drag too (the release was missed), so a stale drag cannot
-    /// keep the pointer.
+    /// keep the pointer. `input` is borrowed for the frame, so the app can
+    /// clear and refill one `UiInput` every frame without allocating; a
+    /// frame allocates nothing once its widgets' buffers have grown (D-144).
     pub fn begin<'a>(
         &'a mut self,
         text: &'a mut TextRenderer,
         list: &'a mut DrawList,
-        input: UiInput,
+        input: &'a UiInput,
     ) -> UiFrame<'a> {
         // A non-finite or negative frame time would poison or reverse the
         // blink clock; such a frame leaves it where it was.
@@ -324,10 +384,8 @@ impl Ui {
         self.keyboard_captured =
             self.focus.is_some() || self.open_popup.is_some() || self.modal_blocking;
         if input.keys.contains(&UiKey::Tab) {
-            let candidates: Vec<_> = self
-                .focus_order
-                .iter()
-                .filter(|target| {
+            let candidates = || {
+                self.focus_order.iter().filter(|target| {
                     if let Some(popup) = self.open_popup {
                         target.popup == Some(popup)
                     } else {
@@ -335,18 +393,17 @@ impl Ui {
                             && (!self.modal_blocking || target.modal == self.modal_scope)
                     }
                 })
-                .collect();
-            if !candidates.is_empty() {
-                let at = candidates
-                    .iter()
-                    .position(|target| Some(target.id) == self.focus);
+            };
+            let count = candidates().count();
+            if count > 0 {
+                let at = candidates().position(|target| Some(target.id) == self.focus);
                 let next = match (at, input.shift) {
-                    (Some(i), true) => (i + candidates.len() - 1) % candidates.len(),
-                    (Some(i), false) => (i + 1) % candidates.len(),
-                    (None, true) => candidates.len() - 1,
+                    (Some(i), true) => (i + count - 1) % count,
+                    (Some(i), false) => (i + 1) % count,
+                    (None, true) => count - 1,
                     (None, false) => 0,
                 };
-                self.focus = Some(candidates[next].id);
+                self.focus = candidates().nth(next).map(|target| target.id);
                 self.keyboard_captured = true;
             }
         }
@@ -359,6 +416,12 @@ impl Ui {
         if self.open_popup.is_none() {
             self.popover_blocked = None;
         }
+        let mut new_blocked = std::mem::take(&mut self.blocked_next);
+        new_blocked.clear();
+        let mut focus_order = std::mem::take(&mut self.focus_order_next);
+        focus_order.clear();
+        let mut scroll_scopes = std::mem::take(&mut self.scroll_scopes);
+        scroll_scopes.clear();
         UiFrame {
             ui: self,
             text,
@@ -370,19 +433,19 @@ impl Ui {
             z_modal: MODAL_Z,
             overlay: false,
             clip: None,
-            new_blocked: Vec::new(),
+            new_blocked,
             new_popover_blocked: None,
             new_modal: None,
             modal_scope: None,
             edit_clicked: false,
-            focus_order: Vec::new(),
+            focus_order,
             popup_scope: None,
             popup_dismissed,
             key_used: false,
             focus_requested: false,
             splitter_seen: false,
             popup_seen: false,
-            scroll_scopes: Vec::new(),
+            scroll_scopes,
             wheel_consumed: false,
         }
     }
@@ -398,7 +461,7 @@ pub struct UiFrame<'a> {
     ui: &'a mut Ui,
     text: &'a mut TextRenderer,
     list: &'a mut DrawList,
-    input: UiInput,
+    input: &'a UiInput,
     z: f32,
     /// Draw cursors for panels, popovers and modals, respectively.
     z_overlay: f32,
@@ -645,8 +708,11 @@ impl UiFrame<'_> {
         if self.ui.edit.id != self.ui.focus {
             self.ui.edit = EditState::default();
         }
-        self.ui.focus_order = self.focus_order;
-        self.ui.blocked = self.new_blocked;
+        // This frame's lists become the next frame's view of the last one;
+        // the last frame's become the next frame's to fill.
+        self.ui.focus_order_next = std::mem::replace(&mut self.ui.focus_order, self.focus_order);
+        self.ui.blocked_next = std::mem::replace(&mut self.ui.blocked, self.new_blocked);
+        self.ui.scroll_scopes = self.scroll_scopes;
         self.ui.popover_blocked = self.new_popover_blocked;
         self.ui.modal_blocking = self.new_modal.is_some();
         self.ui.modal_scope = self.new_modal;
@@ -658,6 +724,30 @@ mod tests {
     use super::*;
     use crate::ui::test_ui::{BTN, ROW, fixture, hover_at, press_at, release_at};
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    /// #1016: a part's identity hashed from its parent's name and suffix is
+    /// the identity of the joined name, which games may still pass to
+    /// `focus` or `is_focused` (`"volume.inc"`, `"mode.opt12"`), for empty,
+    /// ASCII and multi-byte names and indices of every digit count.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn part_identities_hash_the_joined_name() {
+        for name in ["", "volume", "名前.field"] {
+            for suffix in [".dec", ".inc", ".confirm", ".cancel", ""] {
+                assert_eq!(
+                    widget_id_suffix(name, suffix),
+                    widget_id(&format!("{name}{suffix}")),
+                    "{name:?} {suffix:?}"
+                );
+            }
+            for index in [0, 7, 10, 99, 100, 12_345, usize::MAX] {
+                assert_eq!(
+                    widget_id_indexed(name, ".opt", index),
+                    widget_id(&format!("{name}.opt{index}")),
+                    "{name:?} {index}"
+                );
+            }
+        }
+    }
 
     /// #996: while a scrollbar thumb or a numeric scrub holds the pointer,
     /// through its release frame, a widget the pointer crosses neither
@@ -677,7 +767,7 @@ mod tests {
                 let (mut offset, mut value) = (0.0, 5.0);
                 let mut frame = |ui: &mut Ui, input: UiInput| {
                     let mut list = DrawList::new();
-                    let mut f = ui.begin(&mut text, &mut list, input);
+                    let mut f = ui.begin(&mut text, &mut list, &input);
                     let hovered = f.hovered(&BTN);
                     let fired = f.button("other", BTN, "Other", 16.0);
                     f.scroll_area_begin("scroll", area, 400.0, &mut offset);
@@ -722,7 +812,7 @@ mod tests {
                     dt,
                     ..UiInput::default()
                 };
-                let mut f = ui.begin(&mut text, &mut list, input);
+                let mut f = ui.begin(&mut text, &mut list, &input);
                 f.focus("edit");
                 f.line_edit("edit", ROW, &mut draft, 32, 16.0);
                 f.end();
@@ -745,10 +835,12 @@ mod tests {
     fn hit_testing_is_half_open() {
         let (mut ui, mut text, _assets) = fixture();
         let mut list = DrawList::new();
-        let mut f = ui.begin(&mut text, &mut list, press_at(110.0, 50.0));
+        let frame_input = press_at(110.0, 50.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(!f.button("b", BTN, "B", 20.0), "max edge is outside");
         f.end();
-        let mut f = ui.begin(&mut text, &mut list, press_at(109.0, 49.0));
+        let frame_input = press_at(109.0, 49.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.button("b", BTN, "B", 20.0));
         f.end();
     }
@@ -774,7 +866,8 @@ mod tests {
         let (mut ui, mut text, _assets) = fixture();
         let mut list = DrawList::new();
 
-        let mut f = ui.begin(&mut text, &mut list, press_at(50.0, 30.0));
+        let frame_input = press_at(50.0, 30.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.button("b", BTN, "OK", 24.0);
         f.end();
         assert!(ui.active.is_some());
@@ -786,7 +879,8 @@ mod tests {
         // a floating popover behind).
         let dd = Rect::new(10.0, 10.0, 160.0, 30.0);
         let mut selected = 0usize;
-        let mut f = ui.begin(&mut text, &mut list, press_at(50.0, 25.0));
+        let frame_input = press_at(50.0, 25.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.dropdown("zoom", dd, &["a", "b"], &mut selected, 16.0);
         f.end();
         assert!(ui.any_popup_open());
@@ -801,7 +895,8 @@ mod tests {
         let (mut ui, mut text, mut assets) = fixture();
         let mut list = DrawList::new();
 
-        let mut f = ui.begin(&mut text, &mut list, UiInput::default());
+        let frame_input = UiInput::default();
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.panel(Rect::new(40.0, 340.0, 880.0, 160.0));
         f.button("start", Rect::new(81.0, 380.0, 300.0, 80.0), "START", 48.0);
         f.end();

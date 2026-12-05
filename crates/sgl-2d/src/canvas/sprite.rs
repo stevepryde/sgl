@@ -317,6 +317,8 @@ pub struct SpritePass {
     /// Scratch reused every frame.
     raw: Vec<InstanceRaw>,
     batches: Vec<Batch>,
+    /// Premultiplied texels on their way to a page, reused by every write.
+    premultiplied: Vec<u8>,
     /// Render-target size in pixels (set by `prepare`; used to reset the
     /// scissor for unclipped batches).
     target_size: (u32, u32),
@@ -590,6 +592,7 @@ impl SpritePass {
             entries: HashMap::new(),
             raw: Vec::new(),
             batches: Vec::new(),
+            premultiplied: Vec::new(),
             target_size: (0, 0),
             space,
         }
@@ -664,11 +667,11 @@ impl SpritePass {
 
         if let Some(entry) = self.entries.get(&handle) {
             found = true;
+            let (page, offset) = (entry.page, entry.offset);
             if entry.size == size {
-                let (x, y) = (entry.offset.x as u32, entry.offset.y as u32);
-                self.write_diffuse(queue, entry.page, x, y, tex);
+                self.write_diffuse(queue, page, offset.x as u32, offset.y as u32, tex);
             } else {
-                let old = entry.page;
+                let old = page;
                 self.release_if_exclusive(device, handle, old, tex);
                 let entry = self.place(device, queue, tex);
                 self.entries.insert(handle, entry);
@@ -767,9 +770,19 @@ impl SpritePass {
 
     /// Write `tex`'s straight-alpha pixels into diffuse page `page` at
     /// `(x, y)`, premultiplied for the page's space.
-    fn write_diffuse(&self, queue: &wgpu::Queue, page: usize, x: u32, y: u32, tex: &Texture) {
-        let rgba = premultiplied(self.space, &tex.rgba);
-        write_rgba(queue, &self.pages[page].texture, x, y, tex, &rgba);
+    /// The premultiplied copy goes through the pass's scratch, which grows
+    /// only to the largest texture written (D-144: a glyph page republished
+    /// each time new glyphs land allocates nothing).
+    fn write_diffuse(&mut self, queue: &wgpu::Queue, page: usize, x: u32, y: u32, tex: &Texture) {
+        premultiply_into(self.space, &tex.rgba, &mut self.premultiplied);
+        write_rgba(
+            queue,
+            &self.pages[page].texture,
+            x,
+            y,
+            tex,
+            &self.premultiplied,
+        );
     }
 
     /// Register `normal_handle`/`tex` as the companion normal map of the
@@ -1264,13 +1277,15 @@ fn write_rgba(
     );
 }
 
-/// Straight-alpha RGBA8 `rgba` premultiplied for a page in `space`, alpha
-/// kept: gamma pages hold `c × a`, linear pages the linear premultiplied
-/// color re-encoded, `encode(decode(c) × a)`, which their sRGB view decodes
-/// to `decode(c) × a`. Both round to the nearest byte, so opaque and fully
-/// transparent texels are exact.
-fn premultiplied(space: LightingSpace, rgba: &[u8]) -> Vec<u8> {
-    let mut out = rgba.to_vec();
+/// Straight-alpha RGBA8 `rgba` premultiplied for a page in `space` into
+/// `out` (replacing its contents), alpha kept: gamma pages hold `c × a`,
+/// linear pages the linear premultiplied color re-encoded,
+/// `encode(decode(c) × a)`, which their sRGB view decodes to `decode(c) × a`.
+/// Both round to the nearest byte, so opaque and fully transparent texels
+/// are exact.
+fn premultiply_into(space: LightingSpace, rgba: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.extend_from_slice(rgba);
     match space {
         LightingSpace::Gamma => {
             for px in out.chunks_exact_mut(4) {
@@ -1291,7 +1306,6 @@ fn premultiplied(space: LightingSpace, rgba: &[u8]) -> Vec<u8> {
             }
         }
     }
-    out
 }
 
 /// `encode(decode(c / 255) × a / 255)` as a byte, indexed `[a][c]`: the
@@ -1552,6 +1566,12 @@ mod tests {
     /// trip included) and zeroes every fully transparent texel's color.
     #[wasm_bindgen_test(unsupported = test)]
     fn premultiply_keeps_opaque_texels_and_clears_transparent_ones() {
+        let premultiplied = |space, rgba: &[u8]| {
+            // Stale, longer contents must not survive into the result.
+            let mut out = vec![7; rgba.len() + 12];
+            premultiply_into(space, rgba, &mut out);
+            out
+        };
         let opaque: Vec<u8> = (0..=255u8).flat_map(|c| [c, 255 - c, c / 2, 255]).collect();
         let clear: Vec<u8> = (0..=255u8).flat_map(|c| [c, 255 - c, c / 2, 0]).collect();
         let cleared: Vec<u8> = clear.chunks_exact(4).flat_map(|_| [0; 4]).collect();

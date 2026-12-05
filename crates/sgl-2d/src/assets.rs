@@ -223,6 +223,13 @@ impl<T> Assets<T> {
     pub fn get(&self, handle: Handle<T>) -> Option<&T> {
         self.slots.get(handle.index)
     }
+
+    /// Mutably borrow the asset behind `handle`, to change it in place
+    /// under its handle, or `None` for a handle this cache did not issue.
+    #[must_use]
+    pub fn get_mut(&mut self, handle: Handle<T>) -> Option<&mut T> {
+        self.slots.get_mut(handle.index)
+    }
 }
 
 impl<T> Default for Assets<T> {

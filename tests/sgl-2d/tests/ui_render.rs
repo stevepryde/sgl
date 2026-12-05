@@ -43,16 +43,13 @@ fn focus_disabled_selection_and_wrapped_tooltips_render_inside_viewport() {
             ui.cancel_interactions();
         }
         let mut list = DrawList::new();
-        let mut frame = ui.begin(
-            &mut text,
-            &mut list,
-            UiInput {
-                mouse_pos: Vec2::new(x, 30.0),
-                mouse_down: true,
-                mouse_pressed: step == 0,
-                ..UiInput::default()
-            },
-        );
+        let frame_input = UiInput {
+            mouse_pos: Vec2::new(x, 30.0),
+            mouse_down: true,
+            mouse_pressed: step == 0,
+            ..UiInput::default()
+        };
+        let mut frame = ui.begin(&mut text, &mut list, &frame_input);
         frame.splitter(
             "pane",
             Rect::new(extent, 0.0, 4.0, 128.0),
@@ -94,7 +91,7 @@ fn focus_disabled_selection_and_wrapped_tooltips_render_inside_viewport() {
         } else {
             UiInput::default()
         };
-        let mut frame = ui.begin(&mut text, &mut list, input);
+        let mut frame = ui.begin(&mut text, &mut list, &input);
         assert!(!frame.icon_button(
             "lock",
             control,
@@ -115,7 +112,7 @@ fn focus_disabled_selection_and_wrapped_tooltips_render_inside_viewport() {
             );
         }
         frame.end();
-        for page in text.end_frame(&mut assets, &mut list) {
+        for &page in text.end_frame(&mut assets, &mut list) {
             renderer
                 .upload_texture(&gpu, page, assets.get(page).unwrap())
                 .unwrap();
@@ -193,14 +190,11 @@ fn opaque_tool_chrome_keeps_text_and_focus_legible_over_bright_and_dark_scenes()
             let mut unfocused = Vec::new();
             for focused in [false, true] {
                 let mut list = DrawList::new();
-                let mut frame = ui.begin(
-                    &mut text,
-                    &mut list,
-                    UiInput {
-                        keys: if focused { vec![UiKey::Tab] } else { vec![] },
-                        ..UiInput::default()
-                    },
-                );
+                let frame_input = UiInput {
+                    keys: if focused { vec![UiKey::Tab] } else { vec![] },
+                    ..UiInput::default()
+                };
+                let mut frame = ui.begin(&mut text, &mut list, &frame_input);
                 frame.rect(Rect::new(0.0, 0.0, 256.0, 128.0), background);
                 frame.panel(Rect::new(12.0, 12.0, 220.0, 100.0));
                 frame.button(
@@ -220,7 +214,7 @@ fn opaque_tool_chrome_keeps_text_and_focus_legible_over_bright_and_dark_scenes()
                     },
                 );
                 frame.end();
-                for page in text.end_frame(&mut assets, &mut list) {
+                for &page in text.end_frame(&mut assets, &mut list) {
                     renderer
                         .upload_texture(&gpu, page, assets.get(page).unwrap())
                         .unwrap();

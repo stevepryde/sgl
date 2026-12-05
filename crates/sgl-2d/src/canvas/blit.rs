@@ -21,7 +21,9 @@
 //! 1–4. A game that produces the canvas picture itself (an SGL3D view, its
 //! own passes) renders it into [`Renderer::scene_view`] in place of 1–3,
 //! then runs 4 with [`Renderer::render_screen`] and 5 with
-//! [`Renderer::blit_scene`].
+//! [`Renderer::blit_scene`], or records both into its own encoder with
+//! [`Renderer::encode_screen`] and [`Renderer::encode_blit_scene`] to submit
+//! the whole frame once.
 //!
 //! **Color space** ([`LightingSpace`]): the **composited** target always
 //! holds sRGB-encoded 8-bit values ([`SCENE_FORMAT`]), so the screen pass,
@@ -936,13 +938,37 @@ impl Renderer {
     /// Draw `list`'s screen channel (UI/HUD) over what the composited
     /// target already holds — typically a picture the game rendered into
     /// [`scene_view`](Self::scene_view) — and submit. No clear, scene pass,
-    /// lights or composite: the world channel is ignored (not converted,
-    /// uploaded or drawn). Lays out like [`render_scene`](Self::render_scene)'s
-    /// screen channel. Sorts `list` by z. Needs no window; present with
+    /// lights or composite: the world channel is ignored (not sorted,
+    /// converted, uploaded or drawn). Lays out like
+    /// [`render_scene`](Self::render_scene)'s screen channel. Sorts `list`'s
+    /// screen channel by z. Needs no window; present with
     /// [`blit_scene`](Self::blit_scene) or read back with
-    /// [`read_scene_async`](Self::read_scene_async).
+    /// [`read_scene_async`](Self::read_scene_async). A game that already
+    /// records the frame into its own encoder uses
+    /// [`encode_screen`](Self::encode_screen) instead and submits once.
     pub fn render_screen(&mut self, gpu: &Gpu, list: &mut DrawList) {
-        list.sort();
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("screen encoder"),
+            });
+        self.encode_screen(gpu, &mut encoder, list);
+        gpu.queue.submit(Some(encoder.finish()));
+    }
+
+    /// [`render_screen`](Self::render_screen) into the game's `encoder`,
+    /// without submitting: a game drawing a HUD over an SGL3D view records
+    /// the view, this and [`encode_blit_scene`](Self::encode_blit_scene)
+    /// into one encoder and submits once. The screen channel's instances
+    /// are written to `gpu`'s queue now, so submit `encoder` before the next
+    /// call that prepares sprites.
+    pub fn encode_screen(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        list: &mut DrawList,
+    ) {
+        list.sort_screen();
         let (screen_vp, ui_scale) = self.screen_view_proj();
         self.sprites.prepare_channels(
             &gpu.device,
@@ -953,13 +979,7 @@ impl Renderer {
             (self.logical_width, self.logical_height),
             ui_scale,
         );
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("screen encoder"),
-            });
-        self.encode_screen(&mut encoder);
-        gpu.queue.submit(Some(encoder.finish()));
+        self.encode_screen_pass(encoder);
     }
 
     /// The letterbox blit of the composited target into the swapchain
@@ -972,8 +992,19 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("blit encoder"),
             });
-        self.encode_blit(&mut encoder, &frame.view, ctx.size());
+        self.encode_blit_scene(ctx, &mut encoder, frame);
         ctx.queue.submit(Some(encoder.finish()));
+    }
+
+    /// [`blit_scene`](Self::blit_scene) into the game's `encoder`, without
+    /// submitting (see [`encode_screen`](Self::encode_screen)).
+    pub fn encode_blit_scene(
+        &self,
+        ctx: &Context,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &Frame,
+    ) {
+        self.encode_blit(encoder, &frame.view, ctx.size());
     }
 
     /// Render the offscreen scene only — every pass of
@@ -1088,7 +1119,7 @@ impl Renderer {
         // to sRGB once here under Linear.
         self.composite.run(encoder, &self.composited_view);
 
-        self.encode_screen(encoder);
+        self.encode_screen_pass(encoder);
     }
 
     /// The screen channel's view-projection and clip scale. It lays out in
@@ -1102,7 +1133,7 @@ impl Renderer {
 
     /// Encode the prepared screen channel (UI/HUD) over the composited
     /// target's contents — bypasses lighting.
-    fn encode_screen(&self, encoder: &mut wgpu::CommandEncoder) {
+    fn encode_screen_pass(&self, encoder: &mut wgpu::CommandEncoder) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("screen sprite pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1678,7 +1709,7 @@ mod gpu_tests {
             );
             let changed = text.end_frame(&mut assets, &mut list);
             assert_eq!(changed.len(), 1, "{c} is a new glyph");
-            for page in changed {
+            for &page in changed {
                 handles.insert(page);
                 renderer
                     .upload_texture(&gpu, page, assets.get(page).unwrap())
@@ -1863,6 +1894,13 @@ mod gpu_tests {
     /// list with an opaque [`HUD`] fill over `hud` on the screen channel and
     /// a white fill over the whole canvas on the world channel.
     fn compose(gpu: &Gpu, size: (u32, u32), hud: Rect) -> Renderer {
+        compose_with(gpu, size, hud, false)
+    }
+
+    /// [`compose`], with the scene pass and the HUD recorded into one
+    /// encoder through `encode_screen` and submitted once when
+    /// `one_encoder`.
+    fn compose_with(gpu: &Gpu, size: (u32, u32), hud: Rect, one_encoder: bool) -> Renderer {
         let mut renderer =
             Renderer::headless(gpu, size.0, size.1, [1.0, 0.0, 0.0], LightingSpace::Gamma);
         let mut assets: Assets<Texture> = Assets::new();
@@ -1891,7 +1929,6 @@ mod gpu_tests {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        gpu.queue.submit(Some(encoder.finish()));
 
         let mut list = DrawList::new();
         Overlay {
@@ -1903,7 +1940,13 @@ mod gpu_tests {
             &mut list.world,
             Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32),
         );
-        renderer.render_screen(gpu, &mut list);
+        if one_encoder {
+            renderer.encode_screen(gpu, &mut encoder, &mut list);
+            gpu.queue.submit(Some(encoder.finish()));
+        } else {
+            gpu.queue.submit(Some(encoder.finish()));
+            renderer.render_screen(gpu, &mut list);
+        }
         renderer
     }
 
@@ -1968,18 +2011,22 @@ mod gpu_tests {
     /// rectangle (columns 8..28, rows 4..16) and the supplied scene outside,
     /// so neither the renderer's red clear (a clear or composite) nor the
     /// world channel's white fill appears; and the world channel was never
-    /// prepared.
+    /// prepared. #1016: recording the scene and `encode_screen` into one
+    /// encoder and submitting once gives the same picture.
     #[test]
     fn render_screen_draws_the_hud_over_a_supplied_scene() {
         let Some(gpu) = gpu() else { return };
-        let renderer = compose(&gpu, (64, 32), Rect::new(8.0, 4.0, 20.0, 12.0));
-        assert_eq!(renderer.sprites.draw_stats().world.instances, 0);
-        let pixels = renderer.read_scene(&gpu).expect("scene readback");
-        for (i, px) in pixels.chunks_exact(4).enumerate() {
-            let (x, y) = (i % 64, i / 64);
-            let inside = (8..28).contains(&x) && (4..16).contains(&y);
-            let expected = if inside { HUD } else { SUPPLIED };
-            assert_eq!(px, expected, "({x}, {y})");
+        for one_encoder in [false, true] {
+            let renderer =
+                compose_with(&gpu, (64, 32), Rect::new(8.0, 4.0, 20.0, 12.0), one_encoder);
+            assert_eq!(renderer.sprites.draw_stats().world.instances, 0);
+            let pixels = renderer.read_scene(&gpu).expect("scene readback");
+            for (i, px) in pixels.chunks_exact(4).enumerate() {
+                let (x, y) = (i % 64, i / 64);
+                let inside = (8..28).contains(&x) && (4..16).contains(&y);
+                let expected = if inside { HUD } else { SUPPLIED };
+                assert_eq!(px, expected, "({x}, {y}), one encoder: {one_encoder}");
+            }
         }
     }
 
@@ -2214,7 +2261,7 @@ mod gpu_tests {
             0.0,
             TextChannel::Screen,
         );
-        for page in text.end_frame(&mut assets, &mut list) {
+        for &page in text.end_frame(&mut assets, &mut list) {
             renderer
                 .upload_texture(&gpu, page, assets.get(page).unwrap())
                 .unwrap();

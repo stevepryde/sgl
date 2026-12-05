@@ -133,8 +133,8 @@ web-sys = { version = "0.3.104", features = [
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
-# crates/sgl-input/Cargo.toml and crates/sgl-webgpu/Cargo.toml mirror this
-# table; change all three.
+# crates/sgl-input/Cargo.toml, crates/sgl-webgpu/Cargo.toml and
+# tests/sgl-2d/Cargo.toml mirror this table; change all four.
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }

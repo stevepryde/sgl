@@ -281,7 +281,7 @@ fn text_with_outline_and_shadow_matches_the_reference() {
         0.0,
         TextChannel::World,
     );
-    for page in text.end_frame(&mut rig.assets, &mut list) {
+    for &page in text.end_frame(&mut rig.assets, &mut list) {
         rig.renderer
             .upload_texture(&rig.gpu, page, rig.assets.get(page).unwrap())
             .unwrap();

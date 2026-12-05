@@ -7,8 +7,20 @@ publish = false
 
 # Integration tests for sgl-2d, kept out of its published package.
 
-[lints]
-workspace = true
+# `[workspace.lints]` with unsafe code denied rather than forbidden: the
+# allocation test's counting allocator implements `GlobalAlloc`, which only
+# `unsafe` can, and allows it there alone. A package cannot inherit
+# `[workspace.lints]` while overriding one lint, so the clippy table mirrors
+# `[workspace.lints.clippy]` in the root manifest.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
 
 # winit requires the native surface test's event loop on the main thread.
 [[test]]

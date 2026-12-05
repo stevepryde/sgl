@@ -13,7 +13,7 @@
 //! 2. [`TextRenderer::end_frame`] republishes each dirty page into its one
 //!    [`Texture`] asset, in place under a handle that stays stable for the
 //!    page's lifetime, flushes the queued quads into the `DrawList`, and
-//!    returns the changed pages' handles, which the app passes to
+//!    returns the changed pages' handles (a slice it reuses every frame), which the app passes to
 //!    `Renderer::upload_texture` or `SpritePass::upload` before rendering
 //!    (an already-uploaded page has its GPU pixels replaced in place). A
 //!    page costs one asset and one texture however often it changes;
@@ -292,6 +292,10 @@ pub struct TextRenderer {
     pages: Vec<GlyphPage>,
     glyphs: HashMap<GlyphKey, GlyphSlot>,
     queued: Vec<Quad>,
+    /// A line's laid-out glyphs, reused by every draw (D-144).
+    placed: Vec<(GlyphBitmap, Vec2)>,
+    /// The pages [`end_frame`](Self::end_frame) republished, reused.
+    changed: Vec<Handle<Texture>>,
     /// Current clip rect applied to newly queued quads (scrollable UI).
     clip: Option<Rect>,
     /// Physical pixels per layout unit (see [`set_pixel_scale`]).
@@ -324,6 +328,8 @@ impl TextRenderer {
             pages: Vec::new(),
             glyphs: HashMap::new(),
             queued: Vec::new(),
+            placed: Vec::new(),
+            changed: Vec::new(),
             clip: None,
             pixel_scale: 1.0,
             frame: 0,
@@ -441,7 +447,8 @@ impl TextRenderer {
         }
         let snap = |v: f32| (v * s).round() / s;
         let baseline = top_left.y + self.ascent(raster_px) / s;
-        let mut placed: Vec<(GlyphBitmap, Vec2)> = Vec::new();
+        let mut placed = std::mem::take(&mut self.placed);
+        placed.clear();
         let mut pen = top_left.x;
         let mut prev: Option<char> = None;
         for c in text.chars() {
@@ -482,6 +489,7 @@ impl TextRenderer {
                 });
             }
         });
+        self.placed = placed;
     }
 
     /// Queue one line of text whose unrotated top-left is `top_left`, rotated
@@ -516,7 +524,8 @@ impl TextRenderer {
             return;
         }
         let baseline = top_left.y + self.ascent(raster_px) / s;
-        let mut placed: Vec<(GlyphBitmap, Vec2)> = Vec::new();
+        let mut placed = std::mem::take(&mut self.placed);
+        placed.clear();
         let mut pen = top_left.x;
         let mut prev: Option<char> = None;
         for c in text.chars() {
@@ -561,6 +570,7 @@ impl TextRenderer {
                 });
             }
         });
+        self.placed = placed;
     }
 
     /// Queue one line aligned inside `rect` — how Godot labels position text
@@ -592,12 +602,13 @@ impl TextRenderer {
     }
 
     /// Publish dirty pages into their texture assets and flush the queued
-    /// quads into `list`. Each page keeps one asset, replaced in place, so
-    /// its handle never changes. Returns the handles of the pages that
-    /// changed this frame — the app must upload each
+    /// quads into `list`. Each page keeps one asset, its pixels rewritten in
+    /// place, so its handle never changes. Returns the handles of the pages
+    /// that changed this frame — the app must upload each
     /// (`Renderer::upload_texture` or `SpritePass::upload`, which replace an
     /// already-uploaded page's pixels under its handle) before rendering the
-    /// frame. Call once per presented frame after all `draw` calls. The glyph
+    /// frame. Call once per presented frame after all `draw` calls, with the
+    /// same `assets` each frame. The glyph
     /// instances it emits are valid for that frame only: pages are reused, so
     /// a retained `DrawList`, or a second `end_frame` before the first is
     /// submitted, can sample a reused page's new pixels. An upload can fail
@@ -609,24 +620,35 @@ impl TextRenderer {
         &mut self,
         assets: &mut Assets<Texture>,
         list: &mut DrawList,
-    ) -> Vec<Handle<Texture>> {
-        let mut changed = Vec::new();
+    ) -> &[Handle<Texture>] {
+        self.changed.clear();
         for (i, page) in self.pages.iter_mut().enumerate() {
             if !page.dirty {
                 continue;
             }
-            let path = PathBuf::from(format!("sgl://glyph-page/{}/{i}", self.instance));
-            let handle = assets.insert(
-                path,
-                Texture {
-                    width: page.side,
-                    height: page.side,
-                    rgba: page.pixels.clone(),
-                },
-            );
+            let published = page.handle.and_then(|handle| {
+                let texture = assets.get_mut(handle)?;
+                texture.width = page.side;
+                texture.height = page.side;
+                // Grows only when a reset page outgrew its asset.
+                texture.rgba.clear();
+                texture.rgba.extend_from_slice(&page.pixels);
+                Some(handle)
+            });
+            let handle = published.unwrap_or_else(|| {
+                let path = PathBuf::from(format!("sgl://glyph-page/{}/{i}", self.instance));
+                assets.insert(
+                    path,
+                    Texture {
+                        width: page.side,
+                        height: page.side,
+                        rgba: page.pixels.clone(),
+                    },
+                )
+            });
             page.handle = Some(handle);
             page.dirty = false;
-            changed.push(handle);
+            self.changed.push(handle);
         }
 
         for quad in self.queued.drain(..) {
@@ -649,7 +671,7 @@ impl TextRenderer {
             }
         }
         self.frame += 1;
-        changed
+        &self.changed
     }
 
     /// Fetch (or rasterize + pack) the glyph for `c` at `px`.
@@ -769,39 +791,34 @@ impl TextRenderer {
 /// bounds a glyph to about 3,300 copies.
 pub const MAX_RING_WIDTH: f32 = 64.0;
 
-/// Offsets approximating a solid stroke of radius `width`: concentric rings
-/// sampled every ~2 px, from `width` inward. Glyph coverage overlap fills
-/// the gaps; a 1 px outline is the classic 8-direction ring. A width above
-/// [`MAX_RING_WIDTH`] draws at that width; a non-finite width draws no ring.
-fn ring_offsets(width: f32) -> Vec<Vec2> {
-    let mut out = Vec::new();
+/// Call `offset` with each offset approximating a solid stroke of radius
+/// `width`: concentric rings sampled every ~2 px, from `width` inward. Glyph
+/// coverage overlap fills the gaps; a 1 px outline is the classic
+/// 8-direction ring. A width above [`MAX_RING_WIDTH`] draws at that width; a
+/// non-finite width draws no ring.
+fn for_each_ring_offset(width: f32, mut offset: impl FnMut(Vec2)) {
     if !width.is_finite() {
-        return out;
+        return;
     }
     let mut r = width.min(MAX_RING_WIDTH);
     while r > 0.25 {
         let samples = ((std::f32::consts::TAU * r) / 2.0).ceil().max(8.0) as usize;
         for i in 0..samples {
             let a = std::f32::consts::TAU * i as f32 / samples as f32;
-            out.push(Vec2::new(a.cos(), a.sin()) * r);
+            offset(Vec2::new(a.cos(), a.sin()) * r);
         }
         r -= 2.0;
     }
-    out
 }
 
 /// Run a text style's emission passes in shadow → outline → fill order.
 fn emit_styled(style: &TextStyle, mut emit: impl FnMut(Vec2, [f32; 4])) {
     if let Some(shadow) = style.shadow {
-        for o in ring_offsets(shadow.spread) {
-            emit(shadow.offset + o, shadow.color);
-        }
+        for_each_ring_offset(shadow.spread, |o| emit(shadow.offset + o, shadow.color));
         emit(shadow.offset, shadow.color);
     }
     if let Some(outline) = style.outline {
-        for o in ring_offsets(outline.width) {
-            emit(o, outline.color);
-        }
+        for_each_ring_offset(outline.width, |o| emit(o, outline.color));
     }
     emit(Vec2::ZERO, style.color);
 }
@@ -946,7 +963,7 @@ mod tests {
 
         let style = TextStyle::new(24.0, [1.0; 4]);
         tr.draw("Hello", Vec2::ZERO, &style, 5.0, TextChannel::Screen);
-        let first = tr.end_frame(&mut assets, &mut list);
+        let first = tr.end_frame(&mut assets, &mut list).to_vec();
         assert_eq!(first.len(), 1, "one dirty page after first draw");
         assert_eq!(list.screen.len(), 5, "one quad per inked glyph");
         assert!(list.world.is_empty());
@@ -956,14 +973,14 @@ mod tests {
         // Same glyphs again: nothing to republish, quads still flush.
         list.clear();
         tr.draw("Hello", Vec2::ZERO, &style, 0.0, TextChannel::World);
-        let again = tr.end_frame(&mut assets, &mut list);
+        let again = tr.end_frame(&mut assets, &mut list).to_vec();
         assert!(again.is_empty(), "clean page must not republish");
         assert_eq!(list.world.len(), 5, "world channel supported");
 
         // New glyphs dirty the page again → republished under its handle.
         list.clear();
         tr.draw("xyz!", Vec2::ZERO, &style, 0.0, TextChannel::Screen);
-        let third = tr.end_frame(&mut assets, &mut list);
+        let third = tr.end_frame(&mut assets, &mut list).to_vec();
         assert_eq!(third, first, "a page keeps its handle");
     }
 
@@ -1439,6 +1456,13 @@ mod tests {
             list.clear();
         }
         assert!(tr.glyphs.len() <= 1, "{} cached slots", tr.glyphs.len());
+    }
+
+    /// The offsets [`for_each_ring_offset`] visits for `width`, in order.
+    fn ring_offsets(width: f32) -> Vec<Vec2> {
+        let mut out = Vec::new();
+        for_each_ring_offset(width, |o| out.push(o));
+        out
     }
 
     /// #327: an infinite or NaN outline or shadow width draws no ring (and

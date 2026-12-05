@@ -3,8 +3,11 @@
 // The frame count converts to f32 for the rate.
 #![allow(clippy::cast_precision_loss)]
 
+use std::fmt::Write as _;
+
 /// The PR-1 FPS label value: accumulates frames for one second, then
-/// reformats as `%.2f`. Draw the [`text`](Self::text) with a plain label.
+/// reformats as `%.2f` in place, so a refresh allocates nothing. Draw the
+/// [`text`](Self::text) with a plain label.
 #[derive(Debug)]
 pub struct FpsCounter {
     accum: f32,
@@ -18,7 +21,8 @@ impl FpsCounter {
         Self {
             accum: 0.0,
             frames: 0,
-            text: "0.00".to_owned(),
+            // Room for any rate a frame counter reaches without growing.
+            text: String::with_capacity(16) + "0.00",
         }
     }
 
@@ -29,7 +33,8 @@ impl FpsCounter {
         self.frames += 1;
         if self.accum >= 1.0 {
             let fps = self.frames as f32 / self.accum;
-            self.text = format!("{fps:.2}");
+            self.text.clear();
+            write!(self.text, "{fps:.2}").expect("writing to a String cannot fail");
             self.accum = 0.0;
             self.frames = 0;
             return true;

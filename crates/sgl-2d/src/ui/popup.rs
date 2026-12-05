@@ -1,7 +1,7 @@
 //! Overlay-band content: tooltips, overlay panels, dropdown popovers and the
 //! confirmation modal.
 
-use super::{UiFrame, UiKey, contains, widget_id};
+use super::{UiFrame, UiKey, contains, widget_id, widget_id_indexed, widget_id_suffix};
 use crate::canvas::draw::Rect;
 use crate::canvas::text::{HAlign, TextStyle, VAlign};
 use sgl_core::math::Vec2;
@@ -47,35 +47,42 @@ impl UiFrame<'_> {
         let text_width = (available - pad * 2.0).max(1.0);
         // Greedy wrap: a word moves to a new line when it does not fit after
         // the current one, and a word wider than a line breaks between
-        // characters. Candidates are measured in place on `line`.
-        let mut lines = Vec::new();
+        // characters. The lines are written one after another into the
+        // reused `wrapped` text and recorded as byte ranges of it; the open
+        // line, `wrapped[start..]`, is measured in place.
+        let mut wrapped = std::mem::take(&mut self.ui.scratch.tooltip);
+        let mut lines = std::mem::take(&mut self.ui.scratch.lines);
+        wrapped.clear();
+        lines.clear();
         for paragraph in text.split('\n') {
-            let mut line = String::new();
+            let mut start = wrapped.len();
             for word in paragraph.split_whitespace() {
-                if !line.is_empty() {
-                    let kept = line.len();
-                    line.push(' ');
-                    line.push_str(word);
-                    let wide = self.text.measure(&line, px).x > text_width;
-                    line.truncate(kept + usize::from(!wide));
+                if wrapped.len() > start {
+                    let kept = wrapped.len();
+                    wrapped.push(' ');
+                    wrapped.push_str(word);
+                    let wide = self.text.measure(&wrapped[start..], px).x > text_width;
+                    wrapped.truncate(kept + usize::from(!wide));
                     if wide {
-                        lines.push(std::mem::take(&mut line));
+                        lines.push((start, kept));
+                        start = kept;
                     }
                 }
                 for ch in word.chars() {
-                    let kept = line.len();
-                    line.push(ch);
-                    if kept > 0 && self.text.measure(&line, px).x > text_width {
-                        line.truncate(kept);
-                        lines.push(std::mem::replace(&mut line, ch.to_string()));
+                    let kept = wrapped.len();
+                    wrapped.push(ch);
+                    if kept > start && self.text.measure(&wrapped[start..], px).x > text_width {
+                        // `ch` opens the next line.
+                        lines.push((start, kept));
+                        start = kept;
                     }
                 }
             }
-            lines.push(line);
+            lines.push((start, wrapped.len()));
         }
         let width = lines
             .iter()
-            .map(|line| self.text.measure(line, px).x)
+            .map(|&(from, to)| self.text.measure(&wrapped[from..to], px).x)
             .fold(0.0, f32::max);
         let w = (width + pad * 2.0).min(available);
         let line_h = self.text.line_height(px);
@@ -100,7 +107,7 @@ impl UiFrame<'_> {
         self.border(rect, 1.0, self.ui.theme.accent);
         self.set_clip(Some(rect));
         let style = TextStyle::new(px, self.ui.theme.text).with_outline(self.ui.theme.text_outline);
-        for (index, line) in lines.iter().enumerate() {
+        for (index, &(from, to)) in lines.iter().enumerate() {
             self.label(
                 Rect::new(
                     x + pad,
@@ -108,7 +115,7 @@ impl UiFrame<'_> {
                     width,
                     line_h,
                 ),
-                line,
+                &wrapped[from..to],
                 &style,
                 HAlign::Left,
                 VAlign::Top,
@@ -116,6 +123,8 @@ impl UiFrame<'_> {
         }
         self.set_clip(clip_was);
         self.overlay = overlay_was;
+        self.ui.scratch.tooltip = wrapped;
+        self.ui.scratch.lines = lines;
     }
 
     /// Begin a custom overlay panel (R-17/#25: the editor's File panel):
@@ -166,7 +175,7 @@ impl UiFrame<'_> {
         let id = widget_id(name);
         let was_open = self.ui.open_popup == Some(id);
 
-        let (fired, held, hover) = self.button_behavior(name, &rect);
+        let (fired, held, hover) = self.button_behavior(id, &rect);
         let bg = if held || was_open {
             self.ui.theme.pressed
         } else if hover {
@@ -232,8 +241,8 @@ impl UiFrame<'_> {
         let mut changed = false;
         for (i, option) in options.iter().enumerate() {
             let row = Rect::new(pop.min.x, pop.min.y + row_h * i as f32, pop.size().x, row_h);
-            let row_name = format!("{name}.opt{i}");
-            let (row_fired, row_held, row_hover) = self.button_behavior(&row_name, &row);
+            let row_id = widget_id_indexed(name, ".opt", i);
+            let (row_fired, row_held, row_hover) = self.button_behavior(row_id, &row);
             if row_held || row_hover {
                 self.rect(
                     row,
@@ -352,8 +361,10 @@ impl UiFrame<'_> {
         let y = panel.max.y - btn.y - 16.0;
         let confirm_rect = Rect::new(center.x - btn.x - gap * 0.5, y, btn.x, btn.y);
         let cancel_rect = Rect::new(center.x + gap * 0.5, y, btn.x, btn.y);
-        let confirm = self.button(&format!("{name}.confirm"), confirm_rect, confirm_label, px);
-        let cancel = self.button(&format!("{name}.cancel"), cancel_rect, cancel_label, px);
+        let confirm_id = widget_id_suffix(name, ".confirm");
+        let confirm = self.button_with_id(confirm_id, confirm_rect, confirm_label, px);
+        let cancel_id = widget_id_suffix(name, ".cancel");
+        let cancel = self.button_with_id(cancel_id, cancel_rect, cancel_label, px);
 
         self.overlay = overlay_was;
         self.modal_scope = modal_was;
@@ -401,7 +412,7 @@ mod tests {
         .enumerate()
         {
             let mut list = DrawList::new();
-            let mut f = ui.begin(&mut text, &mut list, input);
+            let mut f = ui.begin(&mut text, &mut list, &input);
             f.overlay_panel_begin(BTN);
             fired.push(f.button("panel.delete", BTN, "Delete", 20.0));
             f.overlay_panel_end();
@@ -446,7 +457,7 @@ mod tests {
             let mut results = Vec::new();
             for _ in 0..2 {
                 let mut list = DrawList::new();
-                let mut f = ui.begin(&mut text, &mut list, input.clone());
+                let mut f = ui.begin(&mut text, &mut list, &input);
                 if f.button("delete", opener, "Delete", 20.0) {
                     open = true;
                 }
@@ -479,7 +490,7 @@ mod tests {
                 press_at(50.0, 85.0),
             ] {
                 let mut list = DrawList::new();
-                let mut f = ui.begin(&mut text, &mut list, input);
+                let mut f = ui.begin(&mut text, &mut list, &input);
                 f.overlay_panel_begin(Rect::new(0.0, 0.0, 200.0, 160.0));
                 if under_first {
                     fired.push(f.button("under", under, "Delete", 20.0));
@@ -508,7 +519,7 @@ mod tests {
         let dd = Rect::new(500.0, 250.0, 160.0, 30.0);
         for input in [press_at(550.0, 265.0), UiInput::default()] {
             let mut list = DrawList::new();
-            let mut f = ui.begin(&mut text, &mut list, input);
+            let mut f = ui.begin(&mut text, &mut list, &input);
             f.dropdown("menu", dd, &["a", "b", "c"], &mut selected, 20.0);
             f.end();
         }
@@ -520,7 +531,7 @@ mod tests {
             (press_at(575.0, 312.0), Some(false)),
         ] {
             let mut list = DrawList::new();
-            let mut f = ui.begin(&mut text, &mut list, input);
+            let mut f = ui.begin(&mut text, &mut list, &input);
             f.dropdown("menu", dd, &["a", "b", "c"], &mut selected, 20.0);
             assert_eq!(
                 f.confirm_modal(
@@ -546,14 +557,16 @@ mod tests {
         let under = Rect::new(10.0, 72.0, 160.0, 30.0);
         let mut selected = 0;
         let mut list = DrawList::new();
-        let mut f = ui.begin(&mut text, &mut list, press_at(50.0, 25.0));
+        let frame_input = press_at(50.0, 25.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.overlay_panel_begin(Rect::new(0.0, 0.0, 200.0, 160.0));
         f.dropdown("menu", dd, &["a", "b", "c"], &mut selected, 20.0);
         f.overlay_panel_end();
         f.end();
 
         let mut list = DrawList::new();
-        let mut f = ui.begin(&mut text, &mut list, UiInput::default());
+        let frame_input = UiInput::default();
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.overlay_panel_begin(Rect::new(0.0, 0.0, 200.0, 160.0));
         let popup_start = f.list.screen.len();
         f.dropdown("menu", dd, &["a", "b", "c"], &mut selected, 20.0);
@@ -572,7 +585,8 @@ mod tests {
         assert!(button_draws.iter().all(|draw| draw.z < popover.z));
 
         let mut list = DrawList::new();
-        let mut f = ui.begin(&mut text, &mut list, UiInput::default());
+        let frame_input = UiInput::default();
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.confirm_modal(
             "modal",
             Rect::new(0.0, 0.0, 960.0, 540.0),
@@ -630,7 +644,8 @@ mod tests {
         let options = ["First", "Second"];
         let mut selected = 0;
         let mut opening = DrawList::new();
-        let mut f = ui.begin(&mut text, &mut opening, press_at(50.0, 25.0));
+        let frame_input = press_at(50.0, 25.0);
+        let mut f = ui.begin(&mut text, &mut opening, &frame_input);
         f.dropdown("menu", dropdown, &options, &mut selected, 16.0);
         f.end();
         text.end_frame(&mut assets, &mut opening);
@@ -646,7 +661,8 @@ mod tests {
             Rect::new(0.0, 0.0, 963.0, 540.0),
         ];
         let mut list = DrawList::new();
-        let mut f = ui.begin(&mut text, &mut list, UiInput::default());
+        let frame_input = UiInput::default();
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.set_clip(Some(clips[2]));
         f.dropdown("menu", dropdown, &options, &mut selected, 16.0);
         f.set_clip(Some(clips[3]));
@@ -678,7 +694,8 @@ mod tests {
         let options = ["First", "Second", "Third", "Fourth"];
         let mut selected = 0;
         let mut opening = DrawList::new();
-        let mut f = ui.begin(&mut text, &mut opening, press_at(50.0, 25.0));
+        let frame_input = press_at(50.0, 25.0);
+        let mut f = ui.begin(&mut text, &mut opening, &frame_input);
         f.dropdown("menu", dropdown, &options, &mut selected, 16.0);
         f.end();
         text.end_frame(&mut assets, &mut opening);
@@ -690,7 +707,8 @@ mod tests {
             Rect::new(0.0, 0.0, 963.0, 540.0),
         ];
         let mut list = DrawList::new();
-        let mut f = ui.begin(&mut text, &mut list, UiInput::default());
+        let frame_input = UiInput::default();
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         // Set up the end of a huge frame without allocating millions of
         // earlier draws. The oracle is the resulting draw order, not cursor values.
         f.z = crate::ui::OVERLAY_Z - 2.0;
@@ -749,15 +767,12 @@ mod tests {
             .enumerate()
         {
             let mut list = DrawList::new();
-            let mut f = ui.begin(
-                &mut text,
-                &mut list,
-                UiInput {
-                    keys,
-                    shift: true,
-                    ..UiInput::default()
-                },
-            );
+            let frame_input = UiInput {
+                keys,
+                shift: true,
+                ..UiInput::default()
+            };
+            let mut f = ui.begin(&mut text, &mut list, &frame_input);
             f.overlay_panel_begin(BTN);
             assert!(!f.button("panel.action", BTN, "Background", 20.0));
             f.overlay_panel_end();
@@ -800,14 +815,11 @@ mod tests {
         .enumerate()
         {
             let mut list = DrawList::new();
-            let mut f = ui.begin(
-                &mut text,
-                &mut list,
-                UiInput {
-                    keys,
-                    ..UiInput::default()
-                },
-            );
+            let frame_input = UiInput {
+                keys,
+                ..UiInput::default()
+            };
+            let mut f = ui.begin(&mut text, &mut list, &frame_input);
             if i == 0 {
                 f.focus("menu");
             }
@@ -836,7 +848,8 @@ mod tests {
         let mut selected = 2usize;
 
         // Frame 1: press the dropdown button → opens, no change.
-        let mut f = ui.begin(&mut text, &mut list, press_at(50.0, 25.0));
+        let frame_input = press_at(50.0, 25.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(!f.dropdown("zoom", dd, &options, &mut selected, 16.0));
         f.end();
         assert!(ui.any_popup_open());
@@ -845,7 +858,8 @@ mod tests {
         // button: row i occupies y ∈ [42 + 30i, 72 + 30i). An underlying
         // button at the popover position must be blocked while a click
         // there selects option 1 (row y = 72..102).
-        let mut f = ui.begin(&mut text, &mut list, press_at(50.0, 85.0));
+        let frame_input = press_at(50.0, 85.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         let under = f.button("under", Rect::new(10.0, 42.0, 160.0, 90.0), "X", 16.0);
         assert!(!under, "widget under an open popover must not fire");
         let changed = f.dropdown("zoom", dd, &options, &mut selected, 16.0);
@@ -855,11 +869,13 @@ mod tests {
         assert!(!ui.any_popup_open(), "selection closes the popover");
 
         // Reopen, then click far away → closes without selection change.
-        let mut f = ui.begin(&mut text, &mut list, press_at(50.0, 25.0));
+        let frame_input = press_at(50.0, 25.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.dropdown("zoom", dd, &options, &mut selected, 16.0);
         f.end();
         assert!(ui.any_popup_open());
-        let mut f = ui.begin(&mut text, &mut list, press_at(800.0, 500.0));
+        let frame_input = press_at(800.0, 500.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(!f.dropdown("zoom", dd, &options, &mut selected, 16.0));
         f.end();
         assert!(!ui.any_popup_open(), "click-away closes");
@@ -902,7 +918,7 @@ mod tests {
                 ui.close_popups();
             }
             let mut list = DrawList::new();
-            let mut f = ui.begin(&mut text, &mut list, input);
+            let mut f = ui.begin(&mut text, &mut list, &input);
             fired.push(f.button("under", under, "U", 16.0));
             f.dropdown("zoom", dd, &options, &mut selected, 16.0);
             f.end();
@@ -943,7 +959,7 @@ mod tests {
             hover_at(0.0, 0.0, false),
             press_at(50.0, 135.0),
         ] {
-            let mut f = ui.begin(&mut text, &mut list, input);
+            let mut f = ui.begin(&mut text, &mut list, &input);
             fired.push(f.button("below", below, "B", 16.0));
             f.scroll_area_begin("list", area, 100.0, &mut offset);
             f.dropdown("zoom", dd, &options, &mut selected, 16.0);
@@ -964,7 +980,8 @@ mod tests {
         let options = ["a", "b"];
         let mut selected = 0usize;
         let mut list = DrawList::new();
-        let mut f = ui.begin(&mut text, &mut list, press_at(50.0, 25.0));
+        let frame_input = press_at(50.0, 25.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.dropdown("menu", dd, &options, &mut selected, 16.0);
         f.end();
         assert!(ui.any_popup_open());
@@ -972,14 +989,11 @@ mod tests {
         let mut fired = Vec::new();
         for keys in [vec![], vec![UiKey::Tab], vec![UiKey::Enter]] {
             let mut list = DrawList::new();
-            let mut f = ui.begin(
-                &mut text,
-                &mut list,
-                UiInput {
-                    keys,
-                    ..UiInput::default()
-                },
-            );
+            let frame_input = UiInput {
+                keys,
+                ..UiInput::default()
+            };
+            let mut f = ui.begin(&mut text, &mut list, &frame_input);
             fired.push(f.button("other", BTN, "OK", 16.0));
             f.end();
         }
@@ -1020,7 +1034,7 @@ mod tests {
         .enumerate()
         {
             let mut list = DrawList::new();
-            let mut f = ui.begin(&mut text, &mut list, input);
+            let mut f = ui.begin(&mut text, &mut list, &input);
             fired.push(f.button("other", BTN, "OK", 16.0));
             f.scroll_area_begin("list", area, 1000.0, &mut offset);
             let dd = Rect::new(10.0, 210.0 - offset, 160.0, 30.0);
@@ -1053,7 +1067,8 @@ mod tests {
         let screen = Rect::new(0.0, 0.0, 960.0, 540.0);
 
         // Frame 1: modal drawn → blocking arms for the next frame.
-        let mut f = ui.begin(&mut text, &mut list, UiInput::default());
+        let frame_input = UiInput::default();
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert_eq!(
             f.confirm_modal("exit", screen, "Exit?", "Sure?", "EXIT", "CANCEL", 24.0),
             None
@@ -1063,7 +1078,8 @@ mod tests {
         // Frame 2: a press on an ordinary button far from the panel fires
         // nothing; the modal's own confirm button (center-left, y ≈ 310..354)
         // resolves Some(true).
-        let mut f = ui.begin(&mut text, &mut list, press_at(50.0, 30.0));
+        let frame_input = press_at(50.0, 30.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(!f.button("b", BTN, "OK", 24.0), "modal must block widgets");
         assert_eq!(
             f.confirm_modal("exit", screen, "Exit?", "Sure?", "EXIT", "CANCEL", 24.0),
@@ -1071,11 +1087,8 @@ mod tests {
         );
         f.end();
         let confirm_center = Vec2::new(480.0 - 75.0 - 20.0, 480.0 * 0.0 + 332.0);
-        let mut f = ui.begin(
-            &mut text,
-            &mut list,
-            press_at(confirm_center.x, confirm_center.y),
-        );
+        let frame_input = press_at(confirm_center.x, confirm_center.y);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         let result = f.confirm_modal("exit", screen, "Exit?", "Sure?", "EXIT", "CANCEL", 24.0);
         f.end();
         assert_eq!(result, Some(true));
@@ -1083,7 +1096,8 @@ mod tests {
         // The frame the modal resolved must NOT arm blocking: the very
         // next frame's press on an ordinary button fires (no one-frame
         // lockout after CONFIRM/CANCEL).
-        let mut f = ui.begin(&mut text, &mut list, press_at(50.0, 30.0));
+        let frame_input = press_at(50.0, 30.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(
             f.button("b", BTN, "OK", 24.0),
             "widgets must be live on the first frame after resolution"
@@ -1101,7 +1115,8 @@ mod tests {
         let panel = Rect::new(100.0, 100.0, 300.0, 200.0);
 
         // Frame 1: the panel is drawn → blocking arms for the next frame.
-        let mut f = ui.begin(&mut text, &mut list, UiInput::default());
+        let frame_input = UiInput::default();
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.overlay_panel_begin(panel);
         f.button("panel.ok", Rect::new(120.0, 120.0, 100.0, 40.0), "OK", 16.0);
         f.overlay_panel_end();
@@ -1109,7 +1124,8 @@ mod tests {
 
         // Frame 2: a press inside the panel region fires the panel's own
         // button but never the ordinary widget underneath.
-        let mut f = ui.begin(&mut text, &mut list, press_at(150.0, 140.0));
+        let frame_input = press_at(150.0, 140.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         let under = f.button("under", Rect::new(100.0, 100.0, 300.0, 200.0), "U", 16.0);
         assert!(!under, "ordinary widget under the panel must be blocked");
         f.overlay_panel_begin(panel);
@@ -1122,7 +1138,8 @@ mod tests {
         // when the caller closes the panel.
         let field = Rect::new(120.0, 180.0, 200.0, 30.0);
         let mut buf = String::new();
-        let mut f = ui.begin(&mut text, &mut list, press_at(150.0, 190.0));
+        let frame_input = press_at(150.0, 190.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.overlay_panel_begin(panel);
         f.line_edit("panel.name", field, &mut buf, 50, 16.0);
         f.overlay_panel_end();
@@ -1142,7 +1159,7 @@ mod tests {
         let mut fired = Vec::new();
         for input in [UiInput::default(), press_at(350.0, 150.0)] {
             let mut list = DrawList::new();
-            let mut f = ui.begin(&mut text, &mut list, input);
+            let mut f = ui.begin(&mut text, &mut list, &input);
             fired.push(f.button("under", under, "U", 16.0));
             f.set_clip(Some(Rect::new(0.0, 0.0, 250.0, 540.0)));
             f.overlay_panel_begin(panel);
@@ -1177,7 +1194,8 @@ mod tests {
         ] {
             let bounds = Rect::new(0.0, 0.0, width + 16.0, 1000.0);
             let mut list = DrawList::new();
-            let mut f = ui.begin(&mut text, &mut list, hover_at(5.0, 5.0, false));
+            let frame_input = hover_at(5.0, 5.0, false);
+            let mut f = ui.begin(&mut text, &mut list, &frame_input);
             f.tooltip(anchor, bounds, label, px);
             let line_h = f.text.line_height(px);
             f.end();
@@ -1205,7 +1223,8 @@ mod tests {
 
         // Not hovered: nothing is drawn.
         let mut list = DrawList::new();
-        let mut f = ui.begin(&mut text, &mut list, hover_at(500.0, 300.0, false));
+        let frame_input = hover_at(500.0, 300.0, false);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.tooltip(anchor, screen, "Collision overlay", 13.0);
         f.end();
         text.end_frame(&mut assets, &mut list);
@@ -1213,7 +1232,8 @@ mod tests {
 
         // Hovered: backdrop + border + glyphs, all in the overlay band.
         let mut list = DrawList::new();
-        let mut f = ui.begin(&mut text, &mut list, hover_at(50.0, 25.0, false));
+        let frame_input = hover_at(50.0, 25.0, false);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.tooltip(anchor, screen, "Collision overlay", 13.0);
         f.end();
         text.end_frame(&mut assets, &mut list);
@@ -1226,7 +1246,8 @@ mod tests {
         // A tooltip never blocks: the frame after drawing one, a button
         // underneath its rect still fires.
         let mut list = DrawList::new();
-        let mut f = ui.begin(&mut text, &mut list, press_at(50.0, 55.0));
+        let frame_input = press_at(50.0, 55.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(
             f.button("under", Rect::new(10.0, 40.0, 100.0, 30.0), "B", 13.0),
             "tooltips must not become input blockers"

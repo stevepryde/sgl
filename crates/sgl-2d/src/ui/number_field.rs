@@ -1,7 +1,9 @@
 //! The numeric field: step buttons, drag-to-scrub and click-to-type.
 
+use std::fmt::Write as _;
+
 use super::text_edit::EditState;
-use super::{UiFrame, widget_id};
+use super::{UiFrame, widget_id, widget_id_suffix};
 use crate::canvas::draw::Rect;
 use crate::canvas::text::{HAlign, TextStyle, VAlign};
 
@@ -97,19 +99,21 @@ impl NumberField {
         }
     }
 
-    /// The text shown for `value` while the field is not being typed into.
-    fn display(&self, value: f32) -> String {
-        format!("{value:.*}", self.decimals)
+    /// Replace `out` with the text shown for `value` while the field is not
+    /// being typed into.
+    fn write_display(&self, value: f32, out: &mut String) {
+        out.clear();
+        write!(out, "{value:.*}", self.decimals).expect("writing to a String cannot fail");
     }
 
-    /// Keep the opening draft editable, even when fixed-point display exceeds
-    /// the insertion limit. Scientific notation preserves the value compactly.
-    fn draft(&self, value: f32) -> String {
-        let display = self.display(value);
-        if display.len() > NUMBER_EDIT_MAX_LEN {
-            format!("{value:e}")
-        } else {
-            display
+    /// Replace `out` with the opening draft for `value`, kept editable even
+    /// when fixed-point display exceeds the insertion limit: scientific
+    /// notation preserves the value compactly.
+    fn write_draft(&self, value: f32, out: &mut String) {
+        self.write_display(value, out);
+        if out.len() > NUMBER_EDIT_MAX_LEN {
+            out.clear();
+            write!(out, "{value:e}").expect("writing to a String cannot fail");
         }
     }
 }
@@ -148,17 +152,17 @@ impl UiFrame<'_> {
         );
         let before = *value;
 
-        if self.button(&format!("{name}.dec"), dec, "-", px) {
+        if self.button_with_id(widget_id_suffix(name, ".dec"), dec, "-", px) {
             *value = opts.clamp(*value - opts.step);
         }
-        if self.button(&format!("{name}.inc"), inc, "+", px) {
+        if self.button_with_id(widget_id_suffix(name, ".inc"), inc, "+", px) {
             *value = opts.clamp(*value + opts.step);
         }
 
         self.register_focus(id, &middle);
         if self.ui.focus == Some(id) {
             if self.ui.edit.id != Some(id) {
-                self.ui.number_edit = opts.draft(*value);
+                opts.write_draft(*value, &mut self.ui.number_edit);
             }
             // Typing: the middle is a line edit over the retained buffer.
             let mut buf = std::mem::take(&mut self.ui.number_edit);
@@ -218,7 +222,7 @@ impl UiFrame<'_> {
                     // A press and release in one frame: this click opened
                     // the field, so frame-end click-away must not drop it.
                     self.edit_clicked = true;
-                    self.ui.number_edit = opts.draft(*value);
+                    opts.write_draft(*value, &mut self.ui.number_edit);
                     self.ui.edit = EditState {
                         id: Some(id),
                         caret: self.ui.number_edit.chars().count(),
@@ -243,13 +247,10 @@ impl UiFrame<'_> {
             self.ui.theme.text
         };
         let style = TextStyle::new(px, fg).with_outline(self.ui.theme.text_outline);
-        self.label(
-            middle,
-            &opts.display(*value),
-            &style,
-            HAlign::Center,
-            VAlign::Center,
-        );
+        let mut shown = std::mem::take(&mut self.ui.scratch.text);
+        opts.write_display(*value, &mut shown);
+        self.label(middle, &shown, &style, HAlign::Center, VAlign::Center);
+        self.ui.scratch.text = shown;
         *value != before
     }
 }
@@ -291,7 +292,7 @@ mod tests {
         .enumerate()
         {
             let mut list = DrawList::new();
-            let mut f = ui.begin(&mut text, &mut list, input);
+            let mut f = ui.begin(&mut text, &mut list, &input);
             if index == 0 {
                 f.focus("n");
             }
@@ -319,16 +320,19 @@ mod tests {
         let opts = NumberField::default().step(5.0).range(0.0, 12.0);
         let mut value = 10.0;
         // `+` is the right-most square: x 218..250.
-        let mut f = ui.begin(&mut text, &mut list, press_at(230.0, 116.0));
+        let frame_input = press_at(230.0, 116.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         assert_eq!(value, 12.0, "10 + 5 clamps to the max");
         // `-` is the left-most square: x 10..42.
-        let mut f = ui.begin(&mut text, &mut list, press_at(20.0, 116.0));
+        let frame_input = press_at(20.0, 116.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         assert_eq!(value, 7.0);
-        let mut f = ui.begin(&mut text, &mut list, hover_at(20.0, 116.0, true));
+        let frame_input = hover_at(20.0, 116.0, true);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(
             !f.number_field("n", ROW, &mut value, opts, 20.0),
             "held: no repeat"
@@ -346,31 +350,37 @@ mod tests {
         let mut list = DrawList::new();
         let opts = NumberField::default().speed(0.5).range(-100.0, 100.0);
         let mut value = 1.0;
-        let mut f = ui.begin(&mut text, &mut list, press_at(100.0, 116.0));
+        let frame_input = press_at(100.0, 116.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(!f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         // 2 px: under the threshold, still a click.
-        let mut f = ui.begin(&mut text, &mut list, hover_at(102.0, 116.0, true));
+        let frame_input = hover_at(102.0, 116.0, true);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(!f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         assert_eq!(value, 1.0);
         // 20 px right: 1 + 20 × 0.5.
-        let mut f = ui.begin(&mut text, &mut list, hover_at(120.0, 116.0, true));
+        let frame_input = hover_at(120.0, 116.0, true);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         assert_eq!(value, 11.0);
         // Back to 6 px right of the press: the value follows the total travel
         // from the press, not the last frame (no accumulation error).
-        let mut f = ui.begin(&mut text, &mut list, hover_at(106.0, 116.0, true));
+        let frame_input = hover_at(106.0, 116.0, true);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         assert_eq!(value, 4.0);
         // Drag well past the range: clamped.
-        let mut f = ui.begin(&mut text, &mut list, hover_at(900.0, 116.0, true));
+        let frame_input = hover_at(900.0, 116.0, true);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.number_field("n", ROW, &mut value, opts, 20.0);
         f.end();
         assert_eq!(value, 100.0);
-        let mut f = ui.begin(&mut text, &mut list, release_at(900.0, 116.0));
+        let frame_input = release_at(900.0, 116.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(!f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         assert!(!ui.has_focus(), "a drag never opens the field for typing");
@@ -386,23 +396,28 @@ mod tests {
         let mut list = DrawList::new();
         let opts = NumberField::default();
         let mut value = 1.0;
-        let mut f = ui.begin(&mut text, &mut list, press_at(100.0, 116.0));
+        let frame_input = press_at(100.0, 116.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.number_field("n", ROW, &mut value, opts, 20.0);
         f.end();
-        let mut f = ui.begin(&mut text, &mut list, release_at(120.0, 116.0));
+        let frame_input = release_at(120.0, 116.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         assert_eq!(value, 21.0);
         assert!(!ui.has_focus(), "a drag never opens the field for typing");
 
-        let mut f = ui.begin(&mut text, &mut list, press_at(100.0, 116.0));
+        let frame_input = press_at(100.0, 116.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.number_field("n", ROW, &mut value, opts, 20.0);
         f.end();
-        let mut f = ui.begin(&mut text, &mut list, hover_at(110.0, 116.0, true));
+        let frame_input = hover_at(110.0, 116.0, true);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.number_field("n", ROW, &mut value, opts, 20.0);
         f.end();
         assert_eq!(value, 31.0);
-        let mut f = ui.begin(&mut text, &mut list, release_at(130.0, 116.0));
+        let frame_input = release_at(130.0, 116.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         assert_eq!(value, 51.0, "the release frame's movement is applied");
@@ -418,7 +433,8 @@ mod tests {
             let mut list = DrawList::new();
             let mut value = 2.5;
             let opts = NumberField::default();
-            let mut f = ui.begin(&mut text, &mut list, press_at(100.0, 116.0));
+            let frame_input = press_at(100.0, 116.0);
+            let mut f = ui.begin(&mut text, &mut list, &frame_input);
             f.number_field("n", ROW, &mut value, opts, 20.0);
             f.end();
             for (index, &(x, y)) in positions.iter().enumerate() {
@@ -427,7 +443,7 @@ mod tests {
                 } else {
                     hover_at(x, y, true)
                 };
-                let mut f = ui.begin(&mut text, &mut list, input);
+                let mut f = ui.begin(&mut text, &mut list, &input);
                 assert!(!f.number_field("n", ROW, &mut value, opts, 20.0));
                 f.end();
             }
@@ -445,26 +461,24 @@ mod tests {
             let opts = NumberField::default().decimals(2);
             if clicked {
                 for input in [press_at(100.0, 116.0), release_at(100.0, 116.0)] {
-                    let mut f = ui.begin(&mut text, &mut list, input);
+                    let mut f = ui.begin(&mut text, &mut list, &input);
                     f.number_field("n", ROW, &mut value, opts, 20.0);
                     f.end();
                 }
             } else {
-                let mut f = ui.begin(&mut text, &mut list, UiInput::default());
+                let frame_input = UiInput::default();
+                let mut f = ui.begin(&mut text, &mut list, &frame_input);
                 f.focus("n");
                 f.number_field("n", ROW, &mut value, opts, 20.0);
                 f.end();
             }
             let opening = ui.number_edit.clone();
-            let mut f = ui.begin(
-                &mut text,
-                &mut list,
-                UiInput {
-                    keys: vec![UiKey::Home],
-                    chars: vec!['5'],
-                    ..UiInput::default()
-                },
-            );
+            let frame_input = UiInput {
+                keys: vec![UiKey::Home],
+                chars: vec!['5'],
+                ..UiInput::default()
+            };
+            let mut f = ui.begin(&mut text, &mut list, &frame_input);
             assert!(f.number_field("n", ROW, &mut value, opts, 20.0));
             f.end();
             assert_ne!(
@@ -485,10 +499,12 @@ mod tests {
         let mut list = DrawList::new();
         let opts = NumberField::default().range(-10.0, 10.0);
         let mut value = 2.5;
-        let mut f = ui.begin(&mut text, &mut list, press_at(100.0, 116.0));
+        let frame_input = press_at(100.0, 116.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.number_field("n", ROW, &mut value, opts, 20.0);
         f.end();
-        let mut f = ui.begin(&mut text, &mut list, release_at(101.0, 116.0));
+        let frame_input = release_at(101.0, 116.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(!f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         assert!(ui.has_focus(), "a click opens the field for typing");
@@ -502,36 +518,43 @@ mod tests {
             backspace,
             ..UiInput::default()
         };
-        let mut f = ui.begin(&mut text, &mut list, type_in(&[], true));
+        let frame_input = type_in(&[], true);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(!f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         assert_eq!(value, 2.5, "\"2.5\" parses to the same value");
-        let mut f = ui.begin(&mut text, &mut list, type_in(&[], true));
+        let frame_input = type_in(&[], true);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         assert_eq!(value, 2.0, "\"2.\" parses as 2");
         for _ in 0..2 {
-            let mut f = ui.begin(&mut text, &mut list, type_in(&[], true));
+            let frame_input = type_in(&[], true);
+            let mut f = ui.begin(&mut text, &mut list, &frame_input);
             assert!(!f.number_field("n", ROW, &mut value, opts, 20.0));
             f.end();
             assert_eq!(value, 2.0, "\"2\" then \"\": value kept");
         }
         // "-" alone does not parse; "-7" does; "-79" clamps to the min.
-        let mut f = ui.begin(&mut text, &mut list, type_in(&['-'], false));
+        let frame_input = type_in(&['-'], false);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(!f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         assert_eq!(value, 2.0);
-        let mut f = ui.begin(&mut text, &mut list, type_in(&['7'], false));
+        let frame_input = type_in(&['7'], false);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         assert_eq!(value, -7.0);
-        let mut f = ui.begin(&mut text, &mut list, type_in(&['9'], false));
+        let frame_input = type_in(&['9'], false);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         assert_eq!(value, -10.0, "typed -79 clamps to the min");
 
         // A press elsewhere ends typing; the field shows the value again.
-        let mut f = ui.begin(&mut text, &mut list, press_at(500.0, 500.0));
+        let frame_input = press_at(500.0, 500.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(!f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         assert!(!ui.has_focus());
@@ -552,7 +575,7 @@ mod tests {
             mouse_released: true,
             ..UiInput::default()
         };
-        let mut f = ui.begin(&mut text, &mut list, click);
+        let mut f = ui.begin(&mut text, &mut list, &click);
         assert!(!f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         assert!(
@@ -561,15 +584,12 @@ mod tests {
         );
 
         // The caret sits at the end of "1": typing appends.
-        let mut f = ui.begin(
-            &mut text,
-            &mut list,
-            UiInput {
-                mouse_pos: Vec2::new(500.0, 500.0),
-                chars: vec!['5'],
-                ..UiInput::default()
-            },
-        );
+        let frame_input = UiInput {
+            mouse_pos: Vec2::new(500.0, 500.0),
+            chars: vec!['5'],
+            ..UiInput::default()
+        };
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         assert_eq!(value, 15.0, "typed text edits the value");
@@ -596,18 +616,22 @@ mod tests {
         let mut list = DrawList::new();
         let opts = NumberField::default().speed(1.0).range(-100.0, 100.0);
         let mut value = 1.0;
-        let mut f = ui.begin(&mut text, &mut list, press_at(100.0, 116.0));
+        let frame_input = press_at(100.0, 116.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.number_field("n", ROW, &mut value, opts, 20.0);
         f.end();
-        let mut f = ui.begin(&mut text, &mut list, release_and_press_at(110.0, 116.0));
+        let frame_input = release_and_press_at(110.0, 116.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.number_field("n", ROW, &mut value, opts, 20.0);
         f.end();
         // 10 px right of the second press: 1 + 10 × 1.
-        let mut f = ui.begin(&mut text, &mut list, hover_at(120.0, 116.0, true));
+        let frame_input = hover_at(120.0, 116.0, true);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         assert!(f.number_field("n", ROW, &mut value, opts, 20.0));
         f.end();
         assert_eq!(value, 11.0);
-        let mut f = ui.begin(&mut text, &mut list, release_at(120.0, 116.0));
+        let frame_input = release_at(120.0, 116.0);
+        let mut f = ui.begin(&mut text, &mut list, &frame_input);
         f.number_field("n", ROW, &mut value, opts, 20.0);
         f.end();
         assert!(!ui.has_focus(), "a drag never opens the field for typing");
@@ -628,7 +652,7 @@ mod tests {
             hover_at(140.0, 116.0, true),
             release_at(140.0, 116.0),
         ] {
-            let mut f = ui.begin(&mut text, &mut list, input);
+            let mut f = ui.begin(&mut text, &mut list, &input);
             f.number_field("n", ROW, &mut value, opts, 20.0);
             f.end();
         }
