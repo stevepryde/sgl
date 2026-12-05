@@ -75,6 +75,26 @@ impl<V: Vector> Contact<V> {
     }
 }
 
+/// The share of a motion's length that may point into a face while the
+/// motion still runs along it. A slide turns the motion it has left along
+/// the face it met, and rounding leaves some of the result along the
+/// normal: after a floor, whose turn keeps the motion's part across `up`,
+/// under a millionth of its length, and the kernel reads a face's normal
+/// again to as little. This is ten times that. A turn from nearly straight
+/// into a wall keeps little of the motion, and rounding is a larger share
+/// of what it keeps: the slide then meets the wall once more and turns what
+/// is left again, which is along the wall to rounding of its own length.
+const ALONG_FACE: f32 = 1e-5;
+
+/// Whether `delta` goes into the face of unit `normal`: by more than
+/// [`ALONG_FACE`] of its length. Less is motion along the face, which is
+/// not motion into it (`specs/physics.md` 16), and so is a motion with no
+/// direction. The motion is taken by its direction, so one of any length
+/// is read alike.
+pub(crate) fn goes_into<V: Vector>(delta: V, normal: V) -> bool {
+    space::direction(delta).is_some_and(|(along, _)| space::dot(along, normal) < -ALONG_FACE)
+}
+
 /// Whether the pair is met in closed form: a box against a box, whole or
 /// cut. Every other pair goes through the kernel.
 pub(crate) fn closed_form<V: Vector>(body: &Shape<V>, target: &Shape<V>) -> bool {

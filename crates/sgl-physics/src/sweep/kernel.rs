@@ -10,7 +10,8 @@
 //! small length, the *slop*, of each other: the kernel's soft contact. A
 //! cast stops the body between `slop` and `1.25 * slop` short of the target
 //! and never past it. A body already within that band meets the target at
-//! once when it moves into it.
+//! once when it moves into it, and passes it when it moves along its face
+//! ([`presses`]).
 //!
 //! **The slop** scales with the shapes, never a fixed length ([`slop`]).
 //!
@@ -455,16 +456,34 @@ fn contact<V: Vector>(
     }
 }
 
+/// Whether a body within the contact band, `gap` from the target along the
+/// unit `normal` between them, meets it at once when moved by `delta`: the
+/// motion goes into the normal by more than a motion along the face does
+/// ([`super::goes_into`]), or by as much as the gap.
+///
+/// Less is motion along the face, and meets nothing. A slide turns the
+/// motion it has left along the face it met, and rounding leaves a little
+/// of it along the normal, into the face as often as out of it: read as
+/// motion into the face, it stopped a body inside the band for good (#1011).
+/// The plane between two convex shapes that are `gap` apart stays between
+/// them while the body moves less than `gap` toward it, so such a motion
+/// never brings the shapes together, however long it is.
+fn presses<V: Vector>(delta: V, normal: V, gap: f32) -> bool {
+    let into = -space::dot(delta, normal);
+    into > 0.0 && (into >= gap || super::goes_into(delta, normal))
+}
+
 /// [`super::sweep`] for a kernel pair the body does not overlap.
 ///
 /// A body already within the contact band ([`CONTACT_BAND`] slops) meets
-/// the target at `t = 0` when it moves into the normal between them, and
-/// not otherwise. Further away, the kernel casts the body grown by twice
-/// the slop, so its target between the cores, `max(slop, radii - slop)`,
-/// is the radii plus one slop: contact a slop apart, whatever the radii. A
-/// query reports that fraction; the mover reports where the body would
-/// touch, the fraction plus the slop (no more than the skin) over the
-/// approach speed, so its skin back-off leaves the skin. That is the
+/// the target at `t = 0` when it moves into the normal between them
+/// ([`presses`]), and not otherwise. Further away, the kernel casts the
+/// body grown by twice the slop, so its target between the cores,
+/// `max(slop, radii - slop)`, is the radii plus one slop: contact a slop
+/// apart, whatever the radii. A query reports that fraction; the mover
+/// reports where the body would touch, the fraction plus the slop (no more
+/// than the skin) over the approach speed, so its skin back-off leaves the
+/// skin. That is the
 /// distance along the normal at contact, so on a flat face it is exact and
 /// on a corner it is before touching: the distance between convex shapes
 /// along a straight motion is convex, so it never falls faster than it
@@ -492,8 +511,7 @@ pub(super) fn sweep<V: Vector>(
         Start::Apart { gap, normal, point } => (gap, normal, point),
     };
     if gap < CONTACT_BAND * slop {
-        return (space::dot(delta, normal) < 0.0)
-            .then(|| contact(0.0, normal, target, cut, rel, point));
+        return presses(delta, normal, gap).then(|| contact(0.0, normal, target, cut, rel, point));
     }
     let found = shape_cast(&pair.target, &pair.body.grown(2.0 * slop), delta, slop);
     respond(&found, delta, slop, tolerance, |t, normal, point| {
@@ -543,10 +561,10 @@ fn respond<V: Vector>(
             }
         }
         // The start was outside the band, so this is rounding at its edge:
-        // as within it.
+        // as within it, the gap the band's width.
         CastState::InitialOverlap => {
             if convex::is_unit(found.normal) {
-                (space::dot(delta, found.normal) < 0.0).then_some(Contact {
+                presses(delta, found.normal, CONTACT_BAND * slop).then_some(Contact {
                     t: 0.0,
                     normal: found.normal,
                     faces: 0,
@@ -730,5 +748,30 @@ mod tests {
         );
         let overlap = give_up(CastState::InitialOverlap, Vec2::ZERO);
         assert_eq!(answer(overlap), Some((0.0, against)));
+    }
+
+    /// Defect (#1011): a cast that starts at the band's edge, which rounding
+    /// reads as inside it, stopping a motion along the face for what
+    /// rounding leaves of it along the normal. Oracle: the band's rule
+    /// (physics.md 19): the face is met at once by a motion that goes into
+    /// the normal by more than `1e-5` of its length, or by as much as the
+    /// gap. With a slop of 0.01 the band's edge is 0.0125 from the target,
+    /// and the normal is (0.6, 0.8). (4, -3) runs along the face and
+    /// (4, -3.00002) goes 3.2e-6 of its length into it, 1.6e-5 in all:
+    /// neither meets it. (4, -3.0005) goes 8e-5 of its length in, and
+    /// (4000, -3000.02) only 3.2e-6 of it but 0.016 in all, past the gap:
+    /// both meet it at the start.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn a_cast_from_the_bands_edge_meets_the_face_only_when_it_goes_into_it() {
+        let normal = Vec2::new(0.6, 0.8);
+        let answer = |delta: Vec2| {
+            let found = give_up(CastState::InitialOverlap, normal);
+            let contact = respond(&found, delta, 0.01, Tolerance::Query, made);
+            contact.map(|c| (c.t, c.normal))
+        };
+        assert_eq!(answer(Vec2::new(4.0, -3.0)), None);
+        assert_eq!(answer(Vec2::new(4.0, -3.000_02)), None);
+        assert_eq!(answer(Vec2::new(4.0, -3.000_5)), Some((0.0, normal)));
+        assert_eq!(answer(Vec2::new(4000.0, -3000.02)), Some((0.0, normal)));
     }
 }

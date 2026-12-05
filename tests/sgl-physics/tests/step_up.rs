@@ -5,7 +5,9 @@
 //! the floor a walking body keeps beside a face it cannot stand on (#1001,
 //! physics.md 13): a step's nose lower than a round bottom's centre, or the
 //! foot of a slope too steep to stand on, used to cost it its floor, and
-//! with it the step-up.
+//! with it the step-up. And the walk of a round body that ends a move
+//! inside the contact band of a step's nose (#1011, physics.md 19), which
+//! used to stop there for good.
 //!
 //! Every expected value is geometry worked in the test, the same step run
 //! with no step height (the plain move a step-up is defined against), or a
@@ -19,8 +21,8 @@
 use sgl_core::SplitMix64;
 use sgl_core::math::{Quat, Vec2, Vec3};
 use sgl_physics::{
-    Collider, Contacts, Convex, Cut, Floor, MoverConfig, MoverOptions, MoverSettings, MoverState,
-    Shape, Vector, move_and_slide,
+    ALL_LAYERS, Collider, Contacts, Convex, Cut, Floor, MoverConfig, MoverOptions, MoverSettings,
+    MoverState, Shape, Vector, move_and_collide, move_and_slide, slide,
 };
 use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -911,9 +913,9 @@ fn capsules() -> [Body; 2] {
 /// must keep meeting the defect's place, a step that ends, having met no
 /// wall, where the body would touch the first stair's nose before the
 /// ground: counted from the positions, and asserted where the issue found
-/// strandings. Reaching the landing is asserted for the walks of
-/// `every_step_reported_at_low_stairs_climbs_one` only: here a few walks
-/// stop on a stair's nose with their floor, another defect (#1011).
+/// strandings. And every walk reaches the landing: up to 4 of the 200 under
+/// a radius of 0.5 used to stop on a stair's nose for good, with their
+/// floor, once a move ended inside the nose's contact band (#1011).
 fn low_stairs_never_cost_a_capsule_its_floor(rise: f32, meets_the_nose: [bool; 2]) {
     let world = stairs(rise);
     for (body, meets) in capsules().into_iter().zip(meets_the_nose) {
@@ -940,6 +942,11 @@ fn low_stairs_never_cost_a_capsule_its_floor(rise: f32, meets_the_nose: [bool; 2
                             beside += 1;
                         }
                     }
+                    assert_eq!(
+                        state.floor.map(|floor| floor.id),
+                        Some(14),
+                        "{context}: never reached the landing, {state:?}"
+                    );
                 }
             }
         }
@@ -969,6 +976,159 @@ fn stairs_0_25_high_never_cost_a_capsule_its_floor() {
 #[wasm_bindgen_test(unsupported = test)]
 fn stairs_0_3_high_never_cost_a_capsule_its_floor() {
     low_stairs_never_cost_a_capsule_its_floor(0.3, [true, false]);
+}
+
+/// The mover's contact band at [`SKIN`]: a round body within 1.25 slops of a
+/// collider, its slop a sixteenth of the skin (physics.md 19).
+const BAND: f32 = 1.25 * SKIN / 16.0;
+
+/// From the nose of the first stair, the edge along z at x = 2 and y =
+/// `rise`, to the centre of a round `body`'s bottom at `position`, in the
+/// plane across the edge and in `f64`: geometry alone. The nose is the
+/// nearest part of the stair while that centre is behind it and above it.
+fn from_the_nose(body: &Body, position: Vec3, rise: f32) -> (f64, f64) {
+    let foot = body.foot(position);
+    (f64::from(foot.x) - 2.0, f64::from(foot.y) - f64::from(rise))
+}
+
+/// The issue's capsule (#1011): radius 0.5, its bottom's centre 0.7146 mm
+/// from the nose of the first of stairs 0.2 high, inside the contact band,
+/// where a walk left it having touched nothing. Returns it, where it is,
+/// the unit normal from the nose to its bottom's centre across the edge,
+/// and that gap.
+fn the_capsule_left_in_the_band() -> (Body, Vec3, (f64, f64), f64) {
+    let body = Body::capsule("capsule", 0.5, 0.4);
+    let at = v3(1.841_734_6, 1.075_044_3, 0.471_404_7);
+    let (back, above) = from_the_nose(&body, at, 0.2);
+    assert!(
+        back < 0.0 && above > 0.0,
+        "the nose is not the nearest part"
+    );
+    let apart = back.hypot(above);
+    let gap = apart - f64::from(body.radius);
+    assert!(
+        (0.0..f64::from(BAND)).contains(&gap),
+        "{gap} is not inside the band"
+    );
+    (body, at, (back / apart, above / apart), gap)
+}
+
+/// Defect (#1011): a capsule inside the contact band of a step's nose it
+/// stands on (the nose is a floor there, leaning 18 degrees) is not moved by
+/// a slide at all. The nose met it at `t = 0` and turned the motion along
+/// itself; what rounding left of that motion along the normal pointed in,
+/// by 2.3e-10, and was read as motion into the nose on every pass. Oracle:
+/// physics.md 16 (motion left after a floor keeps its part across `up`
+/// whole and only its part along `up` changes to keep it on the face) and
+/// the geometry of the nose in `f64`. The issue's step: a walk of 1 a
+/// second at 45 degrees with a step's fall. It ends moved by the walk
+/// across `up`, to the bit, with the rise that keeps it along the nose's
+/// tangent, on the stair as a floor, and no nearer the nose.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_slide_from_inside_the_contact_band_of_a_step_nose_turns_along_it() {
+    let (body, at, normal, gap) = the_capsule_left_in_the_band();
+    let world = stairs(0.2);
+    let config = config(Vec3::Y, SKIN, THRESHOLD);
+    let walk = heading(45.0, 1.0);
+    let delta = v3(walk.x * DT, -GRAVITY * DT * DT, walk.z * DT);
+    let (moved, contacts) =
+        slide(&body.shape, at, delta, &world[..], ALL_LAYERS, &config).expect("a slice answers");
+    assert!(contacts.floor, "{contacts:?}");
+    assert_eq!(contacts.last_floor_id, Some(10), "{contacts:?}");
+    assert_eq!((moved.x, moved.z), (delta.x, delta.z), "moved {moved}");
+    let rise = -f64::from(delta.x) * normal.0 / normal.1;
+    assert!(
+        (f64::from(moved.y) - rise).abs() < 1e-7,
+        "moved {moved}, expected a rise of {rise}"
+    );
+    let (back, above) = from_the_nose(&body, at + moved, 0.2);
+    let after = back.hypot(above) - f64::from(body.radius);
+    assert!(after >= gap - 1e-6, "{after} from the nose, from {gap}");
+}
+
+/// Defect (#1011): `move_and_collide` from inside the contact band stops a
+/// motion along the face for what rounding leaves of it along the normal.
+/// Oracle: physics.md 15 (a body moved along the face that stopped it is
+/// not blocked by it) and 19 (within the band a motion meets the collider
+/// when it goes into the normal by more than `1e-5` of its length). The
+/// issue's capsule is moved by the motion the slide's turn leaves, whose
+/// part into the nose the test measures in `f64` to be under half that
+/// bound (it is about a millionth of the motion's length, and far less
+/// than the gap): it moves the whole way and meets nothing, as it does with
+/// four units in the last place more height. The same motion with a
+/// thousandth of its length into the nose is stopped where it stands.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_motion_along_a_step_nose_from_inside_its_contact_band_is_not_stopped() {
+    let (body, at, normal, gap) = the_capsule_left_in_the_band();
+    let world = stairs(0.2);
+    let config = config(Vec3::Y, SKIN, THRESHOLD);
+    let along = v3(0.011_785_113, 0.003_926_336_3, 0.011_785_113);
+    let lifted = v3(along.x, f32::from_bits(along.y.to_bits() + 4), along.z);
+    let length = f64::from(along.length());
+    for motion in [along, lifted] {
+        let into = -(f64::from(motion.x) * normal.0 + f64::from(motion.y) * normal.1);
+        assert!(
+            into.abs() < 5e-6 * length && into < gap,
+            "{motion} goes {into} into the nose"
+        );
+        let (moved, hit) =
+            move_and_collide(&body.shape, at, motion, &world[..], ALL_LAYERS, &config)
+                .expect("a slice answers");
+        assert_eq!((moved, hit), (motion, None), "{motion}");
+    }
+    let press = (1e-3 * length) as f32;
+    let pressed = along - v3(normal.0 as f32, normal.1 as f32, 0.0) * press;
+    let (moved, hit) = move_and_collide(&body.shape, at, pressed, &world[..], ALL_LAYERS, &config)
+        .expect("a slice answers");
+    let hit = hit.expect("a motion into the nose meets it");
+    assert_eq!((moved, hit.t, hit.id), (Vec3::ZERO, 0.0, 10), "{hit:?}");
+}
+
+/// Defect (#1011): a capsule walking up low stairs ends a move inside the
+/// contact band of the first stair's nose, having touched nothing, and
+/// never moves again: it has a floor, is asked to walk, and its position
+/// is bit-equal step after step. Oracle: the requirement (a walking body
+/// covers its motion across `up` when nothing stops it, physics.md 16 and
+/// 17) and geometry. The issue's walk: a capsule of radius 0.5 from
+/// (1.2074, 0.91, 0) at 1 a second, 45 degrees from straight at stairs 0.2
+/// high. A step must end inside the band with no wall met, which the test
+/// counts from the positions; every step that meets no wall and climbs
+/// nothing covers the walk's length across `up`; and the walk, given time
+/// to cover 3.6 across the 2.4 of stairs, ends standing on the landing.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_capsule_left_inside_the_contact_band_of_a_step_nose_walks_on() {
+    let rise = 0.2;
+    let world = stairs(rise);
+    let body = Body::capsule("capsule", 0.5, 0.4);
+    let walk = heading(45.0, 1.0);
+    let mut state = MoverState {
+        position: v3(1.2074, 0.91, 0.0),
+        ..body.standing(0.0, 0.0)
+    };
+    let mut inside = 0;
+    let ticks = (3.6 / (walk.x * DT)) as usize;
+    for tick in 0..ticks {
+        let before = state.position;
+        let contacts = stride(&body, &mut state, &world, walk, STEP_HEIGHT);
+        let floor = state.floor.map(|floor| floor.id);
+        assert!(floor.is_some(), "step {tick}: no floor at {state:?}");
+        if !contacts.wall && !contacts.stepped {
+            let across = run(before, state.position);
+            assert!(
+                (across - DT).abs() < 1e-5,
+                "step {tick}: moved {across} from {before} to {state:?}"
+            );
+        }
+        let (back, above) = from_the_nose(&body, state.position, rise);
+        let gap = back.hypot(above) - f64::from(body.radius);
+        if !contacts.wall && back < 0.0 && above > 0.0 && gap < f64::from(BAND) {
+            inside += 1;
+        }
+    }
+    assert!(inside > 0, "no step ended inside the band: {state:?}");
+    assert_eq!(state.floor.map(|floor| floor.id), Some(14), "{state:?}");
+    let gap = state.position.y - 5.0 * rise - body.half_height;
+    assert!((-1e-5..=SKIN * REST + 1e-5).contains(&gap), "{state:?}");
 }
 
 /// A ramp falling toward +x at `degrees` from level to meet the ground on

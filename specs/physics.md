@@ -390,6 +390,10 @@ surfaces (#922) is planned in #914 and is not available until it lands.
       `1 - 1e-4` (under 0.81° apart, well over the rounding between two
       readings of a face) are one face's, and what rounding leaves of the
       motion along a face it was just slid along is not motion into it.
+      The sweep that reads the face next holds to that: a motion with no
+      more than a hundred-thousandth of its length into a face runs along
+      it, for a body within the contact band of a round or convex pair
+      (19) as on a surface's triangle (22).
     - "Motion left" after a floor is everything the pass did not apply,
       the skin back-off included, so a body walking or landing on any floor
       covers exactly its motion across `up` when nothing else stops it. Its
@@ -586,6 +590,21 @@ surfaces (#922) is planned in #914 and is not available until it lands.
       units in the last place of the largest coordinate the cast meets,
       eight times the rounding of the distance the cast must land within a
       quarter slop of, so `f32` can reach it.
+    - **Within the band.** A move stops only where the shapes would
+      touch, so it can end with the body inside the band of a collider it
+      did not meet. From there the collider is met at `t = 0` by a motion
+      that goes into the normal between them by more than a
+      hundred-thousandth of its length, or by as much as the gap between
+      them; any other motion meets nothing (D-140). Less than that share
+      is motion along the face (16): what rounding leaves along the normal
+      of a motion a slide just turned along that face, after a floor
+      under a millionth of its length. The plane between two convex
+      shapes stays between them while the body moves less than their gap
+      toward it, so a motion along the face never brings them together,
+      however long it is. So a push into the face stops the body where it
+      stands, a slide's turn along the face moves it, on a step's nose and
+      a ramp as on a wall, and `move_and_collide` and `cast` pass a motion
+      along the face from inside the band as they do from a skin away.
     - **The resting gap.** The mover reports a kernel contact where the
       body would touch: the kernel's fraction plus the slop (no more than
       the skin) over the approach speed along the contact normal. The skin
@@ -1044,7 +1063,11 @@ surfaces (#922) is planned in #914 and is not available until it lands.
   rises through it; a capsule walker lands, crosses ramps at its
   flat-ground speed, climbs a step, stops at a guarded ledge and is pushed
   out of a crate; beams and swept balls stop at the first thing on their
-  layers; a projectile stepped to each hit never passes a wall.
+  layers; a projectile stepped to each hit never passes a wall; a ball or
+  a capsule inside the contact band of a floor, a ramp or a wall is moved
+  by its motion's part along the face, worked in `f64`, walks a ramp at
+  its speed, and meets the face at once exactly when its motion goes into
+  it by the stated share or by the gap.
 - The kernel answers alike at any size, in each dimension
   (`src/convex/d2/tests.rs`, `src/convex/d3/tests.rs`):
   seeded pairs of balls, capsules and turned boxes, near, overlapping and
@@ -1137,9 +1160,11 @@ surfaces (#922) is planned in #914 and is not available until it lands.
   beside a step's nose, or held at one within the snap distance of the
   ground, and a box resting at the foot of a steep slope stand on the
   ground without moving, and a body over a steep slope does not, however
-  long the probe; and capsules walking up low stairs, down a ramp into a
+  long the probe; capsules walking up low stairs, down a ramp into a
   low step and into the foot of a steep slope have a floor after every
-  step.
+  step, and every walk up low stairs reaches the landing; and a capsule
+  left inside the contact band of a step's nose is turned along it by a
+  slide, passed by `move_and_collide` along it, and walks on.
 - The mover's requirements hold in 2D and 3D
   (`tests/sgl-physics/tests/mover.rs`), and so do the game scenarios of a
   voxel walker through a `CellWorld`, on ramps included, and a 2D platformer

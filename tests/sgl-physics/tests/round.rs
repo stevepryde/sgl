@@ -1308,6 +1308,411 @@ fn a_ball_projectile_stepped_to_each_hit_never_passes_a_wall() {
     }
 }
 
+// ------------------------------------------------------- the contact band
+
+/// The mover's contact band at [`SKIN`]: a round body within 1.25 slops of a
+/// collider, its slop a sixteenth of the skin (physics.md 19).
+const BAND: f32 = 1.25 * SKIN / 16.0;
+
+/// A point or direction in `f64`, for the oracles of the contact band.
+type Wide = [f64; 3];
+
+fn wide(v: Vec3) -> Wide {
+    [f64::from(v.x), f64::from(v.y), f64::from(v.z)]
+}
+
+/// `v` rounded to `f32`, as a test hands the crate what it worked wide.
+#[allow(clippy::cast_possible_truncation)]
+fn narrow(v: Wide) -> Vec3 {
+    v3(v[0] as f32, v[1] as f32, v[2] as f32)
+}
+
+fn dot64(a: Wide, b: Wide) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// `a + b * scale`.
+fn add64(a: Wide, b: Wide, scale: f64) -> Wide {
+    [
+        a[0] + b[0] * scale,
+        a[1] + b[1] * scale,
+        a[2] + b[2] * scale,
+    ]
+}
+
+fn cross64(a: Wide, b: Wide) -> Wide {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn unit64(v: Wide) -> Wide {
+    add64([0.0; 3], v, 1.0 / dot64(v, v).sqrt())
+}
+
+/// A face through the origin with unit normal `normal`, solid behind it: a
+/// box 16 across cut by that plane, id 1. A normal with no part along z is
+/// a slope's, one with no part along y a wall's.
+fn face(normal: Wide) -> Collider<Vec3> {
+    Collider::new(1, cuboid(Vec3::splat(8.0)), Vec3::ZERO).with_cut(Cut::new(narrow(normal), 0.0))
+}
+
+/// The two round bodies of the contact band's tests, each with its radius
+/// and how far its centre is above the centre of its round bottom.
+fn band_bodies() -> [(Shape<Vec3>, f64, f64); 2] {
+    [
+        (ball(0.3), 0.3, 0.0),
+        (capsule(v3(0.0, 0.4, 0.0), 0.5), 0.5, 0.4),
+    ]
+}
+
+/// Where a body of `radius`, its centre `lift` above the centre of its
+/// round bottom, stands `gap` from the face of unit `normal` through the
+/// origin, over the point `over` of that face. The bottom is the nearest
+/// part of a capsule for every face here: none faces down.
+fn off_the_face(normal: Wide, over: Wide, radius: f64, lift: f64, gap: f64) -> Vec3 {
+    let foot = add64(over, normal, radius + gap);
+    narrow([foot[0], foot[1] + lift, foot[2]])
+}
+
+/// How far a body at `at` is from that face: geometry, no crate code.
+fn clear_of_the_face(at: Vec3, normal: Wide, radius: f64, lift: f64) -> f64 {
+    let at = wide(at);
+    dot64([at[0], at[1] - lift, at[2]], normal) - radius
+}
+
+/// Defect (#1011): a ball or a capsule that ended a move inside the contact
+/// band of a floor (a move stops only where the shapes would touch, so it
+/// can end anywhere inside the skin) never moved again. The floor met it at
+/// `t = 0` and turned its motion along the face, and whatever rounding left
+/// of that motion along the normal, when it pointed in, was read as motion
+/// into the face: the slide ended with nothing applied, every step. Oracle:
+/// physics.md 16 (motion left after a floor keeps its part across `up`
+/// whole, direction included, and only its part along `up` changes to keep
+/// it on the face) and the plane's geometry in `f64`. Each body stands
+/// inside the band of a level floor and of ramps of 10, 20 and 35 degrees,
+/// and is moved by a walk of 1 and of 3 a second in each of 180 directions
+/// with a step's fall. A motion into the face ends with its part across
+/// `up` to the bit and the rise that keeps it on the plane, the body as far
+/// from the plane as it was; one out of the face (downhill, faster than
+/// the fall) is applied whole and meets nothing. The defect needs a turned
+/// motion with a rounding's worth into the face's normal as the contact
+/// reports it, which one or two in a hundred have on these ramps: at least
+/// fifty here must.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_round_body_within_the_contact_band_of_a_floor_keeps_its_walk() {
+    let config = config(Vec3::Y);
+    let (mut turned, mut exposed) = (0, 0);
+    for degrees in [0.0f64, 10.0, 20.0, 35.0] {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let normal = [-sin, cos, 0.0];
+        let world = [face(normal)];
+        for (body, radius, lift) in band_bodies() {
+            for gap in [1e-4, 4e-4, 7e-4] {
+                assert!(gap < f64::from(BAND));
+                let at = off_the_face(normal, [0.3 * cos, 0.3 * sin, 0.2], radius, lift, gap);
+                for (heading, speed) in (0..180u8).flat_map(|at| [(at, 1.0f32), (at, 3.0)]) {
+                    let angle = (2.0 * f32::from(heading) + 1.0).to_radians();
+                    let walk = v3(angle.cos(), 0.0, angle.sin()) * (speed * DT);
+                    let delta = v3(walk.x, -GRAVITY * DT * DT, walk.z);
+                    let context = format!("{degrees} degrees, {body:?}, gap {gap}, {delta}");
+                    let into = -dot64(wide(delta), normal);
+                    let length = f64::from(length(delta));
+                    if into.abs() < 1e-3 * length {
+                        // Too near the face's own direction to say which
+                        // side of it the motion goes.
+                        continue;
+                    }
+                    let (moved, contacts) =
+                        slide(&body, at, delta, &world[..], ALL_LAYERS, &config).unwrap();
+                    if into < 0.0 {
+                        assert_eq!(moved, delta, "{context}: nothing is in the way");
+                        assert!(!contacts.floor, "{context}: {contacts:?}");
+                        continue;
+                    }
+                    turned += 1;
+                    assert!(contacts.floor, "{context}: {contacts:?}");
+                    assert_eq!((moved.x, moved.z), (delta.x, delta.z), "{context}");
+                    let rise = f64::from(delta.x) * sin / cos;
+                    assert!(
+                        (f64::from(moved.y) - rise).abs() < 1e-7,
+                        "{context}: moved {moved}, expected a rise of {rise}"
+                    );
+                    let clear = clear_of_the_face(at + moved, normal, radius, lift);
+                    assert!((clear - gap).abs() < 1e-6, "{context}: {clear} clear");
+                    exposed += u32::from(moved.dot(contacts.last_floor_normal) < 0.0);
+                }
+            }
+        }
+    }
+    assert!(
+        exposed >= 50,
+        "only {exposed} of {turned} motions expose the defect"
+    );
+}
+
+/// Defect (#1011, in 2D): the same stop on a 2D floor, whose pairs go
+/// through the 2D kernel. Oracle: as in 3D. A ball and a capsule inside the
+/// band of a level floor and of ramps of 10, 20 and 35 degrees are moved to
+/// either side at 300 speeds from 0.25 to 4 a second with a step's fall.
+/// In 2D the turn's one product along the normal mostly cancels exactly,
+/// so only one to five motions in a hundred leave a rounding's worth into
+/// the face (under the defect, 16 to 96 of 2,000 on a ramp stopped): at
+/// least fifty here must.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_round_body_within_the_contact_band_of_a_2d_floor_keeps_its_walk() {
+    let config = config(Vec2::Y);
+    let bodies = [
+        (ball(0.3), 0.3, 0.0),
+        (capsule(v2(0.0, 0.4), 0.5), 0.5, 0.4),
+    ];
+    let (mut turned, mut exposed) = (0, 0);
+    for degrees in [0.0f64, 10.0, 20.0, 35.0] {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let normal = [-sin, cos, 0.0];
+        let slope = Cut::new(narrow(normal).truncate(), 0.0);
+        let world = [Collider::new(1, cuboid(Vec2::splat(8.0)), Vec2::ZERO).with_cut(slope)];
+        for (body, radius, lift) in bodies {
+            for gap in [1e-4, 4e-4, 7e-4] {
+                assert!(gap < f64::from(BAND));
+                let at = off_the_face(normal, [0.3 * cos, 0.3 * sin, 0.0], radius, lift, gap);
+                let at = v2(at.x, at.y);
+                for pace in 0..300u16 {
+                    let speed = 0.25 + 0.0125 * f32::from(pace);
+                    for side in [1.0f32, -1.0] {
+                        let delta = v2(side * speed * DT, -GRAVITY * DT * DT);
+                        let context = format!("{degrees} degrees, {body:?}, gap {gap}, {delta}");
+                        let into = f64::from(delta.x) * sin - f64::from(delta.y) * cos;
+                        if into.abs() < 1e-3 * f64::from(length(delta)) {
+                            continue;
+                        }
+                        let (moved, contacts) =
+                            slide(&body, at, delta, &world[..], ALL_LAYERS, &config).unwrap();
+                        if into < 0.0 {
+                            assert_eq!(moved, delta, "{context}: nothing is in the way");
+                            assert!(!contacts.floor, "{context}: {contacts:?}");
+                            continue;
+                        }
+                        turned += 1;
+                        assert!(contacts.floor, "{context}: {contacts:?}");
+                        assert_eq!(moved.x.to_bits(), delta.x.to_bits(), "{context}");
+                        let rise = f64::from(delta.x) * sin / cos;
+                        assert!(
+                            (f64::from(moved.y) - rise).abs() < 1e-7,
+                            "{context}: moved {moved}, expected a rise of {rise}"
+                        );
+                        let ended = v3(at.x + moved.x, at.y + moved.y, 0.0);
+                        let clear = clear_of_the_face(ended, normal, radius, lift);
+                        assert!((clear - gap).abs() < 1e-6, "{context}: {clear} clear");
+                        exposed += u32::from(moved.dot(contacts.last_floor_normal) < 0.0);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        exposed >= 50,
+        "only {exposed} of {turned} motions expose the defect"
+    );
+}
+
+/// Defect (#1011, at a wall): the same stop for a body pushed at a wall it
+/// stands inside the contact band of, which lost its run along the wall.
+/// And the fix's own hazard: a motion turned from nearly straight into a
+/// face keeps so little of its length that the turn's rounding is no longer
+/// small beside it, and must still become a run along the wall. Oracle:
+/// physics.md 13 and 16 (motion left after a wall is projected onto the
+/// face, which removes only its part into the face) worked in `f64`. Walls
+/// stand at four angles in plan; each body, inside the band, is pushed 4 a
+/// second at the wall from straight at it to 85 degrees off, to either
+/// side, level, rising and falling. It ends moved by the motion's part
+/// along the wall, to two millionths of the motion's length (the least run
+/// here is 3.5 thousandths of it), and as far from the wall as it was.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_round_body_within_the_contact_band_of_a_wall_slides_along_it() {
+    let config = config(Vec3::Y);
+    let length = f64::from(4.0 * DT);
+    for plan in [20.0f64, 75.0, 130.0, 245.0] {
+        let (sin, cos) = plan.to_radians().sin_cos();
+        let normal = [cos, 0.0, sin];
+        let level = [-sin, 0.0, cos];
+        let world = [face(normal)];
+        for (body, radius, lift) in band_bodies() {
+            let gap = 6e-4;
+            assert!(gap < f64::from(BAND));
+            let over = add64([0.0, 0.3, 0.0], level, 0.2);
+            let at = off_the_face(normal, over, radius, lift, gap);
+            for off in [0.0f64, 0.2, 1.0, 5.0, 30.0, 60.0, 85.0] {
+                for side in [1.0, -1.0] {
+                    for climb in [0.0, 0.5, -0.5] {
+                        let along = unit64(add64(level, [0.0, 1.0, 0.0], climb));
+                        let (run, press) = off.to_radians().sin_cos();
+                        let asked = add64(
+                            add64([0.0; 3], normal, -press * length),
+                            along,
+                            side * run * length,
+                        );
+                        let delta = narrow(asked);
+                        let context = format!(
+                            "a wall at {plan}, {body:?}, {off} degrees off to {side}, \
+                             climbing {climb}"
+                        );
+                        let (moved, contacts) =
+                            slide(&body, at, delta, &world[..], ALL_LAYERS, &config).unwrap();
+                        assert!(contacts.wall, "{context}: {contacts:?}");
+                        let expected = add64(wide(delta), normal, -dot64(wide(delta), normal));
+                        let error = add64(wide(moved), expected, -1.0);
+                        assert!(
+                            dot64(error, error).sqrt() <= 2e-6 * length,
+                            "{context}: moved {moved}, expected {expected:?}"
+                        );
+                        let clear = clear_of_the_face(at + moved, normal, radius, lift);
+                        assert!((clear - gap).abs() < 1e-6, "{context}: {clear} clear");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The rule #1011's fix states (physics.md 19): a body within the contact
+/// band meets the collider at once when its motion goes into the normal
+/// between them by more than `1e-5` of the motion's length, or by as much as
+/// the gap between them; less is motion along the face and meets nothing.
+/// Defects: the old rule (any part into the normal, a rounding's worth
+/// included), a bound so wide that a motion plainly into a face passes it,
+/// and a long motion along a face let into it (at `1e-5` of a length of 100
+/// a motion goes a millimetre in, more than the band is wide). Oracle:
+/// those two numbers, each tried at half and at twice, and the plane's
+/// geometry in `f64`. A ball stands 0.5 mm from a floor, two ramps, a wall
+/// and a face that leans over it, and is moved along each face in six
+/// directions with a part into it. `move_and_collide` and `cast` (whose
+/// band is wider, 15) agree: stopped where it stands, or moved whole and
+/// then no nearer the face than the part into it brings it.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_motion_within_the_contact_band_meets_the_face_only_when_it_goes_into_it() {
+    let config = config(Vec3::Y);
+    let body: Shape<Vec3> = ball(0.3);
+    let gap = 5e-4;
+    assert!(gap < f64::from(BAND));
+    // The share of the motion's length that goes into the face, the
+    // motion's length, and whether the face is met.
+    let cases = [
+        (0.0, 0.02, false),
+        (-1e-3, 0.02, false),
+        (5e-6, 0.02, false),
+        (2e-5, 0.02, true),
+        (1e-3, 0.02, true),
+        (0.5, 0.02, true),
+        (5e-6, 1.0, false),
+        (2e-5, 1.0, true),
+        // Along the face to rounding, and far enough in to close the gap
+        // or not: 0.25 mm and 1 mm against the 0.5 mm.
+        (5e-6, 50.0, false),
+        (5e-6, 200.0, true),
+    ];
+    let normals = [
+        [0.0, 1.0, 0.0],
+        [-0.3, 0.8, 0.0],
+        [0.0, 0.6, 0.8],
+        [0.6, 0.0, -0.8],
+        [0.0, -0.28, 0.96],
+    ];
+    for normal in normals.map(unit64) {
+        let world = [face(normal)];
+        let at = off_the_face(normal, [0.0; 3], 0.3, 0.0, gap);
+        let first = unit64(cross64(normal, [0.3, 0.5, 0.8]));
+        let second = cross64(normal, first);
+        for turn in 0..6u8 {
+            let (sin, cos) = (f64::from(turn) + 0.3).sin_cos();
+            let along = add64(add64([0.0; 3], first, cos), second, sin);
+            for (share, far, met) in cases {
+                let asked = add64(add64([0.0; 3], along, far), normal, -share * far);
+                let delta = narrow(asked);
+                let context = format!("{normal:?}, {share} of {far} into it along {along:?}");
+                let (moved, hit) =
+                    move_and_collide(&body, at, delta, &world[..], ALL_LAYERS, &config).unwrap();
+                let swept = cast(&body, at, delta, &world[..], ALL_LAYERS).unwrap();
+                if met {
+                    let hit = hit.unwrap_or_else(|| panic!("{context}: passed the face"));
+                    assert_eq!((moved, hit.t, hit.id), (Vec3::ZERO, 0.0, 1), "{context}");
+                    assert!(
+                        length(hit.normal - narrow(normal)) < 1e-5,
+                        "{context}: {hit:?}"
+                    );
+                    assert_eq!(swept.map(|hit| hit.t), Some(0.0), "{context}");
+                } else {
+                    assert_eq!((moved, hit), (delta, None), "{context}");
+                    assert_eq!(swept, None, "{context}");
+                    let clear = clear_of_the_face(at + moved, normal, 0.3, 0.0);
+                    let least = gap - share.max(0.0) * far;
+                    assert!(
+                        clear > 0.0 && clear >= least - 1e-6 * far - 1e-6,
+                        "{context}: {clear} clear"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Defect (#1011, at a ramp): a ball or a capsule walking a ramp stopped
+/// for good, with its floor, once a move ended inside the ramp's contact
+/// band. Oracle: the floor rule (a walkable slope keeps a body's motion
+/// across `up` whole, physics.md 16 and 17) and the plane's geometry. Each
+/// body starts inside the band of a 35 degree ramp and walks it in twelve
+/// directions at 1 and 4 a second, turning back every half second. Every
+/// step covers the walk's length across `up`, leaves it on the ramp, and
+/// never inside it.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_round_walker_within_the_contact_band_of_a_ramp_keeps_walking() {
+    let (sin, cos) = 35.0f64.to_radians().sin_cos();
+    let normal = [-sin, cos, 0.0];
+    let world = [face(normal)];
+    let config = config(Vec3::Y);
+    for (body, radius, lift) in band_bodies() {
+        for heading in 0..12u8 {
+            for speed in [1.0f32, 4.0] {
+                let angle = (30.0 * f32::from(heading) + 7.0).to_radians();
+                let context = format!("{body:?}, {} degrees at {speed}", angle.to_degrees());
+                let mut state = MoverState {
+                    position: off_the_face(normal, [0.3 * cos, 0.3 * sin, 0.2], radius, lift, 7e-4),
+                    velocity: Vec3::ZERO,
+                    floor: Some(sgl_physics::Floor {
+                        normal: narrow(normal),
+                        id: 1,
+                    }),
+                };
+                for tick in 0..240u32 {
+                    let turn = if (tick / 30) % 2 == 0 { 1.0 } else { -1.0 };
+                    let walk = v3(angle.cos(), 0.0, angle.sin()) * (speed * turn);
+                    state.velocity = v3(walk.x, state.velocity.y - GRAVITY * DT, walk.z);
+                    let before = state.position;
+                    let options = MoverOptions::default();
+                    move_and_slide(&mut state, &body, DT, &world[..], &config, &options).unwrap();
+                    let across = (state.position.x - before.x).hypot(state.position.z - before.z);
+                    assert!(
+                        (across - speed * DT).abs() < 1e-5,
+                        "{context}, step {tick}: moved {across} from {before}"
+                    );
+                    assert_eq!(
+                        state.floor.map(|floor| floor.id),
+                        Some(1),
+                        "{context}, step {tick}: {state:?}"
+                    );
+                    let clear = clear_of_the_face(state.position, normal, radius, lift);
+                    assert!(
+                        clear > -1e-6,
+                        "{context}, step {tick}: {clear} into the ramp"
+                    );
+                }
+            }
+        }
+    }
+}
+
 // ------------------------------------------------- random round bodies
 
 /// A uniform draw in `[low, high)` from 24 bits of the stream.

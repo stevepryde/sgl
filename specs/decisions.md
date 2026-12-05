@@ -4446,3 +4446,79 @@ Use the [current specs](README.md) for implementation and the
   Rationale: one rule for every body. A lifted move that does not carry
   the body past the face is not a step, and the face is crossed along its
   own normal by what the skin needs.
+- **D-140** Decision, 2026-12-05 (#1011): a body inside the contact band
+  of a round or convex pair meets the collider at `t = 0` only when its
+  motion goes into the normal between them by more than a
+  hundred-thousandth of its length, or by as much as the gap between
+  them; any other motion meets nothing (physics.md 19). It says of the
+  kernel's band what physics.md 16 already said of a slide's own faces
+  and 22 of a surface's triangle, with the same share, and the two
+  sweeps now read it from one routine (`sweep::goes_into`). It ends the
+  limit D-137 accepted.
+  Before. A move stops only where the shapes would touch, so it can end
+  inside the band (0.78 mm at a skin of 0.01) of a collider it did not
+  meet. There the kernel answered a contact at `t = 0` for any motion
+  whose dot product with the normal was negative. A slide turned its
+  motion along the face, rounding left a unit or so in the last place of
+  it along the normal, and when that pointed in the face was met again
+  on every pass: the slide applied nothing, and the next step was the
+  same step. Measured at 60 steps a second with a skin of 0.01: of 200
+  walks each of a capsule of radius 0.5 up five stairs, 2, 1, 4 and 2
+  stopped for good on a stair's nose at rises of 0.15, 0.2, 0.25 and 0.3;
+  of single slides from inside the band of a level floor and of ramps of
+  10 to 35 degrees, 102 of 6,900 in 3D and 144 of 10,224 in 2D applied
+  nothing; a ball and a capsule walking a 35 degree ramp 800 across
+  each stood still for 3,300 of 108,000 steps from a start inside the
+  band and about 1,500 from a skin away; and `move_and_collide` stopped the
+  issue's motion along a step's nose, 2.3e-10 of it into the nose, at
+  `t = 0`.
+  Now. None of those walks, slides or steps stops, and none ends inside
+  the collider: the plane between two convex shapes stays between them
+  while the body moves less than their gap toward it, which is why the
+  rule also asks that the motion close the gap, so a long motion along a
+  face is not let into it by its share (a hundred-thousandth of 100 is a
+  millimetre). A motion plainly into the face is met at `t = 0` as
+  before.
+  Frozen values: every digest in `tests/sgl-physics/tests/parity.rs`
+  stands, on native and `wasm32`: the seeded walks take no step the rule
+  changes. It is still the breaking change D-96 describes: a step from
+  inside a band that applied nothing now moves, and the steps after it
+  differ.
+  Sources. None of the engines read stops a body for a motion along a
+  shape it starts beside. Box2D's mover cast passes every shape it meets at fraction 0
+  (`b2World_CastMover`, "Ignore overlapping shapes") and PhysX's
+  character sweep passes a hit at distance 0 or hands it to overlap
+  recovery (`CollideGeoms`); both keep the body out with a separate
+  solve, which `slide` does not have, so the contact at `t = 0` stays
+  here for a motion into the face. Jolt's `CharacterVirtual` gives no
+  time of impact to a contact approached at under `1e-6`, or entered by
+  under `1e-4`, and Bullet's `btGjkConvexCast` none to a motion that
+  approaches the normal by no more than its allowed penetration: bounds
+  on the approach, as here, in fixed lengths. Here the bound is a share
+  of the motion's length and the pair's own gap, as the kernel reads a
+  pair alike at any size (D-135, D-138).
+  Not taken: keeping the turned motion out of the face in the slide,
+  lifting it by its part into the normal and eight units in the last
+  place of its length. It freed the same walks, but `move_and_collide`
+  still stopped the issue's motion, as would a game's own slide, and it
+  changes where every sliding body goes, a box on a ramp included: the
+  digests of the box walks and of the round walks moved. Nor both: with
+  the band's rule the slide needs nothing more. Nor the share alone,
+  with no gap: a motion of 200 with five millionths of it into a face
+  half a millimetre away would enter it. Nor a fixed length in place of
+  the share, which is wrong at some size of world.
+  Cost: one normalisation of the motion, a square root, for a motion
+  from inside a band that goes into the normal by less than the gap;
+  every other sweep is as before.
+  Accepted limits: a body in a band may close some of its gap by
+  motions that each go less than that share into the face, never all of
+  it. A motion turned from nearly straight into a wall keeps so little
+  of its length that rounding can be more than that share of it: the
+  slide meets the wall once more and turns what is left again, which
+  takes one of its passes (four in 3D, three in 2D). And a body that
+  overlaps a ramp or a round collider is still stopped by a rounding's
+  worth of its slide along the way out, a box included, since "never
+  deeper" allows no share (#1014).
+  Rationale: one meaning of "into a face" for every sweep. What a slide
+  turns along a face is not motion into it, whichever sweep reads the
+  face next.

@@ -251,7 +251,9 @@ and Box3D's ray casts do. Every other pair, a 3D hull of four or more
 points met by a ray included, goes through a convex kernel ported from
 Box2D and Box3D ([provenance](PROVENANCE.md)), which makes contact a
 *slop* short of touching: a cast stops between one and one and a quarter
-slops before the surfaces meet. A query's slop is a hundredth of the smaller shape's extent
+slops before the surfaces meet. A body already that near a collider meets
+it at once when it moves into it, and is not stopped when it moves along
+its face. A query's slop is a hundredth of the smaller shape's extent
 (at most a quarter of the smaller radius); the mover's is a sixteenth of
 `skin`, and it reports the contact where the body would touch, so after
 the skin back-off a round or convex body rests between `skin` and
