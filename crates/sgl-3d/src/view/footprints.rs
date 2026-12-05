@@ -1,17 +1,15 @@
 //! The view's instance footprints (the register's M-23): one draw per mesh
-//! of each footprint the scene holds (`scene::footprints`) that the view's
-//! clip volume meets, in the visibility groups its mask enables, built in
-//! prepare into the frame's draw instances; the transparent stage's
-//! temporal composition pass draws them (`stages::transparent::footprints`).
-//! Where instances stood, drawn from the scene's footprint records; where
-//! they stand, from their object records.
+//! of each live changed instance the scene holds (`scene::footprints`) that
+//! the view's clip volume meets, in the visibility groups its mask enables,
+//! built in prepare into the frame's draw instances; the transparent stage's
+//! temporal composition pass draws them from their object records
+//! (`stages::transparent::footprints`).
 use super::ViewData;
 use super::culling::clip_intersects;
 use super::draw_list::DrawInstances;
 use crate::Scene;
 use crate::content::identity::Identity;
 use crate::scene::footprints::Need;
-use crate::scene::materials::group_enabled;
 use crate::shading::vertex::DrawInstance;
 
 /// One draw: its draw instance in the frame's draw instances, and its
@@ -24,9 +22,7 @@ pub(crate) struct FootprintDraw {
 
 #[derive(Default)]
 pub(crate) struct FootprintList {
-    /// Where changed instances stood.
-    pub stood: Vec<FootprintDraw>,
-    /// Where changed instances stand.
+    /// Where changed live instances stand.
     pub stands: Vec<FootprintDraw>,
     /// The draws' instances, kept for their capacity.
     entries: Vec<DrawInstance>,
@@ -35,12 +31,11 @@ pub(crate) struct FootprintList {
 impl FootprintList {
     /// Whether the view draws no footprint.
     pub fn is_empty(&self) -> bool {
-        self.stood.is_empty() && self.stands.is_empty()
+        self.stands.is_empty()
     }
 
     /// Draws nothing.
     pub fn clear(&mut self) {
-        self.stood.clear();
         self.stands.clear();
     }
 
@@ -57,23 +52,6 @@ impl FootprintList {
         }
         self.entries.clear();
         let clip_from_world = view.view_projection();
-        for (index, (stood, _)) in footprints.stood.iter().enumerate() {
-            if !clip_intersects(stood.bounds, clip_from_world) {
-                continue;
-            }
-            for mesh in &stood.meshes {
-                if group_enabled(mesh.group, Some(mask)) {
-                    self.entries.push(DrawInstance {
-                        object: index as u32,
-                        mesh: mesh.word,
-                        first_index: 0,
-                        triangles: mesh.triangles,
-                        first_vertex: 0,
-                    });
-                }
-            }
-        }
-        let stood = self.entries.len();
         for (stand, _) in &footprints.stands {
             let Some(instance) = scene.instances.slots.get(stand.id) else {
                 continue;
@@ -106,15 +84,10 @@ impl FootprintList {
         }
         let first = drawn.append(&self.entries);
         for (index, entry) in self.entries.iter().enumerate() {
-            let draw = FootprintDraw {
+            self.stands.push(FootprintDraw {
                 instance: first + index as u32,
                 vertices: entry.triangles * 3,
-            };
-            if index < stood {
-                self.stood.push(draw);
-            } else {
-                self.stands.push(draw);
-            }
+            });
         }
     }
 }

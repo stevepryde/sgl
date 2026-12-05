@@ -432,26 +432,24 @@ fn a_faded_instance_blends_over_what_is_behind_it_and_writes_no_depth() {
     );
 }
 
-/// The instance footprints pending: stood states and stands.
-fn pending(scene: &Scene) -> [usize; 2] {
+/// How many stand footprints are pending.
+fn pending(scene: &Scene) -> usize {
     scene.footprints.pending()
 }
 
 // Plausible defects (sgl#945; the register's M-23, M-9 and S-32): an
 // override edit leaving the pixels it changes unmarked, so their history
-// shows the old tint or the opaque surface a fade removed; one marking the
-// whole view, or every instance of the material; a repeated write or an
-// edit of a hidden instance marking anything; a fade leaving a static
-// instance's shadow in a local light's cache, or a tint redrawing it. The
-// oracle is M-23 as this change words it: an override edit marks where the
-// instance stands, its opaque and masked meshes as it now draws them; a
-// fade's start also marks where its opaque meshes stood, which then mark
-// their own coverage as blended surfaces do (M-11) and leave no footprint;
-// its end marks where they stand; and S-32: a static edit is recorded for
-// what a static instance's casters cast, which a fade changes and a tint
-// does not.
+// shows the old tint or lags a hit flash; one marking the whole view, or
+// every instance of the material; a repeated write or an edit of a hidden
+// instance marking anything; a fade leaving a static instance's shadow in a
+// local light's cache, or a tint redrawing it. The oracle is M-23 (D-157):
+// an override edit marks where the live opaque/masked instance stands; while
+// faded its opaque meshes draw blended and mark their own coverage (M-11),
+// leaving no footprint; its fade end marks where they stand; and S-32: a
+// static edit is recorded for what a static instance's casters cast, which a
+// fade changes and a tint does not.
 #[test]
-fn an_override_edit_marks_where_its_instance_stands_and_what_a_fade_uncovers() {
+fn an_override_edit_marks_where_its_instance_stands_and_updates_casters() {
     let Some((device, queue)) = test_support::device() else {
         return;
     };
@@ -479,32 +477,32 @@ fn an_override_edit_marks_where_its_instance_stands_and_what_a_fade_uncovers() {
     };
     assert_eq!(
         set(&mut scene, id, Some(tinted)),
-        [0, 1],
+        1,
         "a tint marks where it stands"
     );
     assert_eq!(
         set(&mut scene, id, Some(tinted)),
-        [0, 0],
+        0,
         "the same override written again marks nothing"
     );
     assert_eq!(
         set(&mut scene, id, Some(faded(0.5))),
-        [1, 0],
-        "a fade's start marks where its opaque mesh stood; blended, it marks itself"
+        0,
+        "a fade's start draws blended and marks its own coverage (M-11)"
     );
     assert_eq!(
         set(&mut scene, id, Some(faded(0.25))),
-        [0, 0],
+        0,
         "faded, an edit leaves no footprint"
     );
     assert_eq!(
         set(&mut scene, id, None),
-        [0, 1],
+        1,
         "a fade's end marks where it stands"
     );
     assert_eq!(
         set(&mut scene, id, Some(MaterialOverride::default())),
-        [0, 0],
+        0,
         "an identity override is none"
     );
     assert_eq!(scene.instance_material_override(id).unwrap(), None);
@@ -514,7 +512,7 @@ fn an_override_edit_marks_where_its_instance_stands_and_what_a_fade_uncovers() {
     scene.test_frame(&device, &queue);
     assert_eq!(
         set(&mut scene, id, Some(tinted)),
-        [0, 0],
+        0,
         "a hidden instance's edit shows nothing"
     );
     assert!(!scene.rigid_objects_changed(), "nothing view-wide");

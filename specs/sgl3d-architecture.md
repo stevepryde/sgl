@@ -370,26 +370,21 @@ and the rigid-change, footprint and static-edit marks up to it), and
 and before `finish_frame` belongs to the next frame and changes nothing of
 the finished one's.
 
-An edit of an instance that no motion vector describes (adding a visible
-one, removing, showing or hiding one, giving it another model, moving a
-static one, moving a moving one whose last submitted pose does not apply,
-replacing the geometry of a model it shows, or a material edit that changes
-what its model draws) leaves its footprints (`scene::footprints`, the
-history register's M-23): where it stood, the states the frames the next
-one may follow drew of it (the last finished frame's and, for an edit
-between a frame's submission and its `finish_frame`, that frame's), each
-its pose, its model's meshes' records in the scene source and its deformed
-positions, kept once a frame window; and where it stands, its id. The
-scene writes the stood states' records into a buffer of its own at
-`begin_frame`, bound as group 1 in place of the object records over the
-same scene source, and keeps the scene-source words of a removed or
-replaced model, and of a removed deforming instance's positions, while a
-footprint is pending, until a frame begun after the edit is finished, which
-retires the footprints it rendered and frees those words. A frame without
-such an edit holds and does none of it. Past 1024 footprint draws (one a
-marked mesh) or 2²¹ of their triangles, and for an instance drawn with a shader that displaces its
-vertices and is not marked every frame, the edit raises the rigid-change
-signal instead (Frame item 11). A frame draws the edited
+An edit of a live visible instance that no motion vector describes (adding a
+visible one, showing one, giving it another model, moving a static one, moving
+a moving one whose last submitted pose does not apply, replacing the geometry
+of a model it shows, a material edit that changes what its model draws, or a
+material override edit on a live opaque/masked instance) leaves its stand
+footprint (`scene::footprints`, the history register's M-23, [D-157](decisions.md)):
+its `InstanceId`, retired when a frame begun after the edit is finished.
+Departures (removing or hiding an instance, or emptying a model's geometry)
+leave no stood-state copy and defer no scene-source freeing; post-D-151 TAA
+neighborhood/hull clipping + depth disocclusion and FSR3's depth/shading-change
+disocclusion handle departures natively. A frame without a pending stand
+footprint holds and does none of it. Past 1024 footprint draws (one a marked
+mesh) or 2²¹ of their triangles, and for a live instance drawn with a shader
+that displaces its vertices and is not marked every frame, the edit raises the
+rigid-change signal instead (Frame item 11). A frame draws the edited
 scene in every view, shadow and ray alike: an edit updates bounds, culling
 hierarchies, object records and the ray source together. It uploads what it
 changed and, apart from moving content when a buffer grows or the decal atlas
@@ -695,20 +690,20 @@ Stages run in one order, written in one place in `renderer`:
    frame continues its history (a reset frame has none for them to
    protect), draws the scene's instance footprints the view lists, which
    give the frame the masks ([Scene content](#scene-content), "Edits and
-   frames"; `view::footprints`, `stages::transparent::footprints`), one
-   pulled draw per mesh, marking transparency and composition 1: where a
-   changed instance stood, from the footprint records bound as group 1, at
-   or in front of the opaque depth; and where it stands, from its object
-   record, with no depth test, since the camera's cull may draw a coarser
-   level whose surface lies on either side of the base level's. Both at
-   the base level, both faces, cut-out texels included, culled to the
-   view's clip volume and to the groups its mask enables, without the
-   material's vertex function; a blended or transmissive mesh draws none
-   (its draws marked it every frame), nor a mesh whose material is marked
-   every frame. It is SGL3D's own, after M-16's footprint and #868's
-   sprites; AMD gives this mask to content motion vectors do not describe
-   (`super-resolution-upscaler.md` 131, 192–194) and its reconstructed
-   previous depth sees no departure (427).
+   frames"; `view::footprints`, `stages::transparent::footprints`,
+   [D-157](decisions.md)), one pulled draw per mesh, marking transparency and
+   composition 1 where each changed live instance stands, from its existing
+   object record in `scene_group`, with no depth test, since the camera's cull
+   may draw a coarser level whose surface lies on either side of the base
+   level's. Drawn at the base level, both faces, cut-out texels included,
+   culled to the view's clip volume and to the groups its mask enables,
+   without the material's vertex function; a blended or transmissive mesh
+   draws none (its draws marked it every frame), nor a mesh whose material is
+   marked every frame. This covers identical-depth in-place shading edits
+   (material-override hit flashes, equal-luminance hue swaps, patterned tint
+   edits) and live arrivals without maintaining a second stood-state geometry
+   pipeline; AMD gives this mask to content motion vectors do not describe
+   (`super-resolution-upscaler.md` 131, 192–194).
    Distortion, last, changes what its pixels show while their motion stays
    the surface's behind, so under the draws' condition it marks its weight,
    where it lies in front of the opaque depth, in the transparency and
@@ -745,19 +740,20 @@ Stages run in one order, written in one place in `renderer`:
    so a camera at rest anywhere from
    the render origin is at rest, and passes it as `camera_motion`.
    `TemporalAntiAliasingAttribs::rigid_object_motion` also rearms the whole
-   view, for changes no motion vector describes that no footprint marks
+   view, for live changes no motion vector describes that no footprint marks
    (item 9; the scene retains them until a submitted frame): additions,
-   departures, showing and hiding, model and same-ID geometry replacements,
-   a static instance moved, a moving instance moved where its last
-   submitted pose does not apply, and material edits that change what an
-   instance draws (`SurfaceMaterial::draws_other_geometry`), where they
-   would take the pending footprints past their cap or change an instance
-   drawn with a game shader that displaces its vertices and is not marked
-   every frame; the frame's `FrameInput::visibility_mask` sets it too where
-   it differs from the last submitted frame's (the camera history's),
-   whichever materials use the groups it switched. Every other change
-   without a motion vector marks its footprints, which arm the pixels where
-   the instance stood and stands through the masks. A moving
+   showings, model and same-ID geometry replacements, a static instance moved,
+   a moving instance moved where its last submitted pose does not apply,
+   material overrides, and material edits that change what an instance draws
+   (`SurfaceMaterial::draws_other_geometry`), where they would take the
+   pending footprints past their cap or change a live instance drawn with a
+   game shader that displaces its vertices and is not marked every frame; the
+   frame's `FrameInput::visibility_mask` sets it too where it differs from
+   the last submitted frame's (the camera history's), whichever materials use
+   the groups it switched. Every other live change without a motion vector
+   marks where the instance stands through the masks, while departures
+   resolve natively through neighborhood/hull clipping and depth disocclusion
+   ([D-157](decisions.md)). A moving
    instance moved from its submitted pose, identical state writes and
    procedural material deformation do not set it: their motion vectors arm
    the pixels they cover and leave (the pixel's own motion, the

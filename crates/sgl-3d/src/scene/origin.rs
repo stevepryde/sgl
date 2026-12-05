@@ -55,7 +55,6 @@ impl Scene {
         self.planar_reflectors.move_origin(to);
         self.transient.move_origin(queue, to);
         self.sprites.move_origin(queue, to);
-        self.footprints.move_origin(to);
         if let Some(probes) = &mut self.probes {
             probes.move_origin(device, to);
             // Group 0 binds the probes' metadata.
@@ -75,7 +74,6 @@ impl Scene {
             && self.planar_reflectors.moves_finitely(to)
             && self.transient.moves_finitely(to)
             && self.sprites.moves_finitely(to)
-            && self.footprints.moves_finitely(to)
             && self
                 .probes
                 .as_ref()

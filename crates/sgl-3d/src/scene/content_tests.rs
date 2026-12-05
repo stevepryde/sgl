@@ -2255,10 +2255,9 @@ fn a_frame_commits_what_it_drew() {
 
     assert_eq!(
         scene.footprints.pending(),
-        [2, 1],
-        "the edits after the frame began are the next frame's: the static move marks where \
-         the frame drew the instance and where it stands, the hiding where the frame drew the \
-         hidden one"
+        1,
+        "the edits after the frame began are the next frame's: the static move marks where it \
+         stands (hiding leaves no stood footprint, D-157)"
     );
     let centres: Vec<f32> = scene
         .static_edits
@@ -2299,9 +2298,8 @@ fn a_frame_commits_what_it_drew() {
 // the last finished frame shows the model it now names, but the committed
 // frame drew the other, and the next frame replaces the model with zero
 // motion and no mark. The oracle is M-23 with F-13: a model swap that no
-// motion vector describes marks where the frame it follows drew the
-// instance and where it stands, and one made after the frame began stays
-// for the next frame.
+// motion vector describes marks where the instance stands, and one made
+// after the frame began stays for the next frame.
 #[test]
 fn an_edit_in_the_window_is_judged_against_the_frame_it_follows() {
     let Some((device, queue)) = test_support::device() else {
@@ -2323,7 +2321,7 @@ fn an_edit_in_the_window_is_judged_against_the_frame_it_follows() {
     scene.finish_open_frame();
     assert_eq!(
         scene.footprints.pending(),
-        [0, 0],
+        0,
         "the appearance was retired by the frame that showed it"
     );
     // Before frame f: model B. Frame f draws it and retires the swap.
@@ -2335,9 +2333,8 @@ fn an_edit_in_the_window_is_judged_against_the_frame_it_follows() {
     assert!(scene.finish_frame(attempt));
     assert_eq!(
         scene.footprints.pending(),
-        [1, 1],
-        "frame f+1 replaces frame f's model B with A, which no motion describes: where \
-         frame f drew B and where A stands"
+        1,
+        "frame f+1 replaces frame f's model B with A, which no motion describes: where A stands"
     );
     assert!(!scene.rigid_objects_changed(), "nothing view-wide");
 }
@@ -2380,7 +2377,7 @@ fn an_unfinished_frame_commits_nothing() {
     let retried = scene.begin_frame(&device, &queue);
     assert!(!scene.finish_frame(dropped), "a superseded attempt");
     assert_eq!(scene.last_finished(), finished);
-    assert_eq!(scene.footprints.pending(), [1, 1], "the static move");
+    assert_eq!(scene.footprints.pending(), 1, "the static move");
     assert_eq!(scene.static_edits.pending().len(), 2);
     assert!(!scene.deformations.is_empty());
     let motion = uploaded_record(&device, &queue, &scene, mover).motion;
@@ -2392,7 +2389,7 @@ fn an_unfinished_frame_commits_nothing() {
     assert!(scene.finish_frame(retried));
     assert!(!scene.finish_frame(retried), "an attempt finishes once");
     assert_eq!(scene.last_finished(), Some(retried));
-    assert_eq!(scene.footprints.pending(), [0, 0]);
+    assert_eq!(scene.footprints.pending(), 0);
     assert!(scene.static_edits.pending().is_empty());
 }
 

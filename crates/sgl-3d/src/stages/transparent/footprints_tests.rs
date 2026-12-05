@@ -1,7 +1,6 @@
 //! Instance footprints observed in real frames (the register's M-23): the
-//! transparency and composition mask where a changed instance stood and
-//! stands, and nowhere else, for one frame, under TAA and FSR. Every
-//! expected pixel comes from the fixture's geometry projected by hand,
+//! transparency and composition mask where a changed live instance stands,
+//! and nowhere else, for one frame, under TAA and FSR. Every expected pixel comes from the fixture's geometry projected by hand,
 //! never from the shaders.
 use crate::asset::{Asset, CpuMesh, Image, MaterialTexture, Vertex};
 use crate::deformation::{Influence, MeshDeformation};
@@ -190,39 +189,22 @@ fn card_below() -> Asset {
     card(LEFT - Vec3::Y * 1.2, 0.4)
 }
 
-// Plausible defects: a change no motion vector describes leaving its old
-// pixels or its new ones unmarked (TAA then fades the change at rest, FSR
-// keeps its locks there), marking pixels far from it, keeping the mark a
-// frame longer, or raising the view-wide signal as before. Each edit is
-// made at rest on a scene holding no other mask writer. The oracle is
-// M-23: in the frame after the edit the transparency and composition mask
-// is 255 where the card stood and where it stands, hand-projected, and 0
-// far from both; the scene raises nothing view-wide; a frame later nothing
-// is marked or pending and the frame binds no masks, as every
-// frame without a change, since nothing else marks them (F-15). FSR
-// runs the removal and the addition where the device has it.
+// Plausible defects: a live change no motion vector describes leaving its new
+// pixels unmarked (TAA then lags in-place shading edits and arrivals at rest),
+// marking pixels far from it, keeping the mark a frame longer, or raising the
+// view-wide signal as before. Each edit is made at rest on a scene holding no
+// other mask writer. The oracle is M-23 (D-157): in the frame after the edit
+// the transparency and composition mask is 255 where the changed live card
+// stands, hand-projected, and 0 far from it; departures (removed, hidden)
+// bind no masks at all (handled natively by TAA/FSR); the scene raises nothing
+// view-wide; a frame later nothing is marked or pending and the frame binds no
+// masks (F-15). FSR runs the addition where the device has it.
 #[test]
-fn a_changed_instance_marks_where_it_stood_and_stands_and_nothing_else() {
+fn a_changed_instance_marks_where_it_stands_and_nothing_else() {
     let Some((device, queue)) = test_support::fsr_device() else {
         return;
     };
-    let edits: [(&str, Edit, &[Vec3]); 7] = [
-        (
-            "removed",
-            |scene, _, _, f| scene.remove_instance(f.card).unwrap(),
-            &[LEFT],
-        ),
-        (
-            "hidden",
-            |scene, _, queue, f| {
-                let state = InstanceState {
-                    visible: false,
-                    ..*scene.instance(f.card).unwrap()
-                };
-                scene.set_instance(queue, f.card, state).unwrap();
-            },
-            &[LEFT],
-        ),
+    let edits: [(&str, Edit, &[Vec3]); 4] = [
         (
             "added",
             |scene, device, queue, f| {
@@ -246,7 +228,7 @@ fn a_changed_instance_marks_where_it_stood_and_stands_and_nothing_else() {
                 };
                 scene.set_instance(queue, f.card, state).unwrap();
             },
-            &[LEFT, RIGHT],
+            &[RIGHT],
         ),
         (
             "a static card moved",
@@ -257,7 +239,7 @@ fn a_changed_instance_marks_where_it_stood_and_stands_and_nothing_else() {
                 };
                 scene.set_instance(queue, f.fixed, state).unwrap();
             },
-            &[Vec3::new(-1.2, -1.2, -5.), Vec3::new(1.2, -1.2, -5.)],
+            &[Vec3::new(1.2, -1.2, -5.)],
         ),
         (
             "its geometry replaced",
@@ -272,35 +254,13 @@ fn a_changed_instance_marks_where_it_stood_and_stands_and_nothing_else() {
                 .unwrap();
                 scene.set_model(device, queue, f.model, prepared).unwrap();
             },
-            &[LEFT, RIGHT],
-        ),
-        (
-            "removed with its model, and another placed",
-            |scene, device, queue, f| {
-                scene.remove_instance(f.card).unwrap();
-                scene.remove_model(f.model).unwrap();
-                // Its words free now would take the removed card's, and
-                // where the card stood would mark this card's at `RIGHT`.
-                let other = scene
-                    .add_asset(device, queue, card(RIGHT, 0.5))
-                    .unwrap()
-                    .model;
-                place(
-                    device,
-                    queue,
-                    scene,
-                    other,
-                    Mat4::from_translation(Vec3::Y * 9.),
-                    Mobility::Moving,
-                );
-            },
-            &[LEFT],
+            &[RIGHT],
         ),
     ];
     let methods = [settings::Antialiasing::Taa, settings::Antialiasing::Fsr3];
     for method in methods {
         for (name, edit, marked) in edits {
-            if method != settings::Antialiasing::Taa && !matches!(name, "removed" | "added") {
+            if method != settings::Antialiasing::Taa && name != "added" {
                 continue;
             }
             let Some(mut frames) = renderer(&device, &queue, method) else {
@@ -327,35 +287,42 @@ fn a_changed_instance_marks_where_it_stood_and_stands_and_nothing_else() {
             }
             assert_eq!(at(&marks, FAR), 0, "{method:?} {name}: far from it");
             let after = frame(&device, &queue, &mut frames, &mut scene);
-            assert_eq!(
-                scene.footprints.pending(),
-                [0, 0],
-                "{method:?} {name}: retired"
-            );
+            assert_eq!(scene.footprints.pending(), 0, "{method:?} {name}: retired");
             assert!(
                 after.is_none(),
                 "{method:?} {name}: a frame later binds masks nothing marks"
             );
         }
     }
+    // Departures (removed, hidden) bind no masks when nothing else writes them (D-157).
+    let Some(mut frames) = renderer(&device, &queue, settings::Antialiasing::Taa) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let f = fixture(&device, &queue, &mut scene);
+    for _ in 0..2 {
+        frame(&device, &queue, &mut frames, &mut scene);
+    }
+    scene.remove_instance(f.card).unwrap();
+    assert!(
+        frame(&device, &queue, &mut frames, &mut scene).is_none(),
+        "removal binds no temporal masks (D-157)"
+    );
 }
 
 // Plausible defects (sgl#945; M-23, M-11): an edit of an instance's
 // material override, which changes its shading where it stands still,
 // leaving its pixels unmarked, or marking its plain sibling of the same
-// model and material; a fade's start leaving the opaque surface it removes
-// in the history, or its end the surface it adds; a faded instance, drawn
-// blended, not marking its coverage, or left with a footprint as well. The
-// oracle is M-23 and M-11: the frame after an override edit marks
-// transparency and composition 255 where the instance stands, as that after
-// a fade's start does where it stood opaque and that after its end where it
-// stands opaque, and 0 at its sibling and far from both; while it is faded,
-// each frame marks its coverage there, its base alpha, 1, times the
-// override's (0.5: 127.5 of 255; 0.25: 63.75), and no footprint, so an edit
-// that keeps it faded marks its new coverage alone; a TAA frame after
-// none of these binds no masks (F-15).
+// model and material; a faded instance, drawn blended, not marking its
+// coverage, or left with a footprint as well; a fade's end leaving the
+// restored opaque surface unmarked. The oracle is M-23 (D-157) and M-11:
+// the frame after an opaque tint or fade-end edit marks transparency and
+// composition 255 where the instance stands, and 0 at its sibling and far
+// from both; while it is faded, each frame marks its coverage there, its base
+// alpha, 1, times the override's (0.5: 127.5 of 255; 0.25: 63.75), with no
+// footprint; a TAA frame after none of these binds no masks (F-15).
 #[test]
-fn an_override_edit_marks_its_instance_and_a_fade_what_it_leaves_and_joins() {
+fn an_override_edit_marks_its_instance_and_a_fade_marks_its_coverage() {
     let Some((device, queue)) = test_support::device() else {
         return;
     };
@@ -386,7 +353,7 @@ fn an_override_edit_marks_its_instance_and_a_fade_what_it_leaves_and_joins() {
     // frame after that does (none: it binds no masks).
     let edits = [
         ("tinted", Some(tinted), 255, None),
-        ("faded", Some(alpha(0.5)), 255, Some(128)),
+        ("faded", Some(alpha(0.5)), 128, Some(128)),
         ("faded further", Some(alpha(0.25)), 64, Some(64)),
         ("restored", None, 255, None),
     ];
@@ -406,7 +373,7 @@ fn an_override_edit_marks_its_instance_and_a_fade_what_it_leaves_and_joins() {
         assert_eq!(at(&marks, RIGHT), 0, "{name}: its sibling");
         assert_eq!(at(&marks, FAR), 0, "{name}: far from it");
         let after = frame(&device, &queue, &mut frames, &mut scene);
-        assert_eq!(scene.footprints.pending(), [0, 0], "{name}: retired");
+        assert_eq!(scene.footprints.pending(), 0, "{name}: retired");
         match (after, later) {
             (None, None) => {}
             (Some(marks), Some(coverage)) => {
@@ -429,19 +396,17 @@ fn an_override_edit_marks_its_instance_and_a_fade_what_it_leaves_and_joins() {
     }
 }
 
-// Plausible defects: where an instance stood marked through what lies in
-// front of it, or where one stands left unmarked where the camera's cull
-// draws a coarser level whose surface lies behind the base level's; a
-// masked mesh's cut-out texels left unmarked though the frame before showed
-// what lay there; a deforming instance marked at its bind pose rather than
-// its deformed positions. The oracle is M-23's rule: where it stood is
-// drawn at or in front of the opaque depth, so a card behind a wall marks
-// nothing there; where it stands with no depth test, so a card appearing
-// behind the wall marks the wall's pixels it projects to; cut-out texels
-// are marked; a skinned card translated by its one joint marks where the
-// joint put it, and not where its bind pose lies.
+// Plausible defects: where a live instance stands left unmarked where the
+// camera's cull draws a coarser level whose surface lies behind the base
+// level's; a masked mesh's cut-out texels left unmarked on a stand edit; or a
+// deforming instance marked at its bind pose rather than its deformed
+// positions. The oracle is M-23's rule: where a changed live instance stands
+// is drawn with no depth test, so a card appearing behind a wall marks the
+// pixels it projects to; cut-out texels are marked; a skinned card translated
+// by its one joint marks where the joint put it on an override edit, and not
+// where its bind pose lies.
 #[test]
-fn footprints_follow_depth_cut_outs_and_deformation_as_drawn() {
+fn footprints_follow_depth_cut_outs_and_deformation_where_instances_stand() {
     let Some((device, queue)) = test_support::device() else {
         return;
     };
@@ -466,21 +431,7 @@ fn footprints_follow_depth_cut_outs_and_deformation_as_drawn() {
         .add_asset(&device, &queue, card(LEFT, 0.3))
         .unwrap()
         .model;
-    let hidden = place(
-        &device,
-        &queue,
-        &mut scene,
-        behind,
-        Mat4::IDENTITY,
-        Mobility::Moving,
-    );
     for _ in 0..3 {
-        frame(&device, &queue, &mut frames, &mut scene);
-    }
-    scene.remove_instance(hidden).unwrap();
-    let marks = frame(&device, &queue, &mut frames, &mut scene).unwrap();
-    assert_eq!(at(&marks, LEFT), 0, "where a card stood behind the wall");
-    for _ in 0..2 {
         frame(&device, &queue, &mut frames, &mut scene);
     }
     place(
@@ -494,7 +445,7 @@ fn footprints_follow_depth_cut_outs_and_deformation_as_drawn() {
     let marks = frame(&device, &queue, &mut frames, &mut scene).unwrap();
     assert_eq!(at(&marks, LEFT), 255, "where a card stands behind the wall");
 
-    // A masked card whose left half is cut out, removed.
+    // A masked card whose left half is cut out, edited in place.
     let mut scene = Scene::new(&device, &queue);
     let mut masked = card(RIGHT, 0.5);
     masked.images = vec![Image::Rgba8(test_support::half_cut_out())];
@@ -512,12 +463,21 @@ fn footprints_follow_depth_cut_outs_and_deformation_as_drawn() {
     for _ in 0..3 {
         frame(&device, &queue, &mut frames, &mut scene);
     }
-    scene.remove_instance(id).unwrap();
+    scene
+        .set_instance_material_override(
+            &queue,
+            id,
+            Some(crate::MaterialOverride {
+                tint: [1., 0.2, 0.2],
+                ..crate::MaterialOverride::default()
+            }),
+        )
+        .unwrap();
     let marks = frame(&device, &queue, &mut frames, &mut scene).unwrap();
     let cut_out = RIGHT - Vec3::X * 0.25;
-    assert_eq!(at(&marks, cut_out), 255, "a cut-out texel where it stood");
+    assert_eq!(at(&marks, cut_out), 255, "a cut-out texel where it stands");
 
-    // A skinned card at `LEFT` whose joint carries it to `RIGHT`, removed.
+    // A skinned card at `LEFT` whose joint carries it to `RIGHT`, edited in place.
     let mut scene = Scene::new(&device, &queue);
     let mut skinned = card(LEFT, 0.5);
     skinned.meshes[0].deformation = MeshDeformation {
@@ -546,7 +506,16 @@ fn footprints_follow_depth_cut_outs_and_deformation_as_drawn() {
     for _ in 0..3 {
         frame(&device, &queue, &mut frames, &mut scene);
     }
-    scene.remove_instance(id).unwrap();
+    scene
+        .set_instance_material_override(
+            &queue,
+            id,
+            Some(crate::MaterialOverride {
+                tint: [1., 0.2, 0.2],
+                ..crate::MaterialOverride::default()
+            }),
+        )
+        .unwrap();
     let marks = frame(&device, &queue, &mut frames, &mut scene).unwrap();
     assert_eq!(at(&marks, RIGHT), 255, "where the joint put it");
     assert_eq!(at(&marks, LEFT), 0, "its bind pose");

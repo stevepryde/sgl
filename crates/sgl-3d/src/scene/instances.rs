@@ -29,8 +29,7 @@ pub(crate) struct Instance {
     /// for a moving instance, which they test whole.
     pub casters: Vec<PosedClusters>,
     /// Its pose and model in the last submitted frame, when it was visible
-    /// in it: a moving instance's motion is measured from it, and a change
-    /// no motion vector describes marks where it stood (M-23).
+    /// in it: a moving instance's motion is measured from it.
     drawn: Option<(Mat4, ModelId)>,
     /// Its written record's motion is from before the last submitted frame.
     stale: bool,
@@ -51,29 +50,6 @@ pub(crate) struct Instance {
     /// What the frame being rendered draws of it, which a finished frame
     /// commits; none when it was added since the frame began.
     rendered: Option<Shown>,
-    /// What its footprints hold (M-23).
-    captured: Captured,
-}
-
-/// Which of its states an instance's footprints hold (M-23): where the
-/// last finished frame drew it and where the frame being rendered draws
-/// it, since those frames, and where it stands, since the last frame began.
-#[derive(Clone, Copy, Default)]
-struct Captured {
-    drawn: bool,
-    rendered: bool,
-    stands: bool,
-}
-
-/// A state a frame drew of an instance, for its footprint
-/// (`Instance::uncaptured`): its pose, its model, its deformed positions'
-/// slot in the scene source (zero for a rigid one) and their bounds in the
-/// model's space.
-pub(crate) struct Drawn {
-    pub pose: Mat4,
-    pub model: ModelId,
-    pub positions: u32,
-    pub bounds: Option<[Vec3; 2]>,
 }
 
 /// What a frame draws of an instance (`Scene::begin_frame`).
@@ -105,7 +81,6 @@ impl Instance {
             submitted_shader_data: None,
             shader_stale: false,
             rendered: None,
-            captured: Captured::default(),
         };
         instance.pose_casters(model);
         instance
@@ -170,75 +145,9 @@ impl Instance {
                 .is_none_or(|shown| shown.visible && shown.model == model)
     }
 
-    /// Whether a frame the next one may follow drew it with `model`, or it
-    /// is visible with it now.
+    /// Whether it is visible with `model` now.
     fn shows(&self, model: ModelId) -> bool {
-        self.drawn.is_some_and(|(_, drawn)| drawn == model)
-            || self
-                .rendered
-                .is_some_and(|shown| shown.visible && shown.model == model)
-            || (self.state.visible && self.state.model == model)
-    }
-
-    /// The states the frames the next one may follow drew of it that its
-    /// footprints do not hold yet (M-23), each drawn with a model `accepts`:
-    /// the last finished frame's and the frame being rendered's, each where
-    /// it was visible, with the deformed positions that frame showed, which
-    /// `models`' deformation lays out; and which of the two its footprints
-    /// hold once those states are kept. The frame being rendered's state is
-    /// left out where it is the last finished frame's and that is kept in
-    /// the same footprint, which then holds both.
-    pub(crate) fn uncaptured(
-        &self,
-        models: &super::models::Models,
-        accepts: impl Fn(ModelId) -> bool,
-    ) -> ([Option<Drawn>; 2], [bool; 2]) {
-        let shown = self.deformation.as_ref().map_or([None; 2], |deformation| {
-            let model = models.slots.get(self.state.model);
-            let model = model.and_then(|model| model.deformation.as_ref());
-            deformation.shown(model.expect("a deforming instance's model deforms"))
-        });
-        let drawn = |(pose, model): (Mat4, ModelId), slot: Option<(u32, [Vec3; 2])>| Drawn {
-            pose,
-            model,
-            positions: slot.map_or(0, |(word, _)| word),
-            bounds: slot.map(|(_, bounds)| bounds),
-        };
-        let finished = self
-            .drawn
-            .filter(|&(_, model)| !self.captured.drawn && accepts(model))
-            .map(|state| drawn(state, shown[0]));
-        let rendered = self
-            .rendered
-            .filter(|state| state.visible && !self.captured.rendered && accepts(state.model))
-            .map(|state| (state.pose, state.model));
-        // Only a footprint kept now holds the frame being rendered's state
-        // for as long as it does: one kept before the frame began retires
-        // when it is finished, before the next frame that follows it.
-        let folded = finished.is_some()
-            && rendered.is_some_and(|state| Some(state) == self.drawn && shown[1] == shown[0]);
-        let rendered = rendered
-            .filter(|_| !folded)
-            .map(|state| drawn(state, shown[1]));
-        let held = [finished.is_some(), rendered.is_some() || folded];
-        ([finished, rendered], held)
-    }
-
-    /// Its footprints now hold the last finished frame's state where
-    /// `drawn` and the frame being rendered's where `rendered`.
-    pub(crate) fn captured(&mut self, [drawn, rendered]: [bool; 2]) {
-        self.captured.drawn |= drawn;
-        self.captured.rendered |= rendered;
-    }
-
-    /// Whether its footprints do not yet mark where it stands.
-    pub(crate) fn stands_uncaptured(&self) -> bool {
-        !self.captured.stands
-    }
-
-    /// Its footprints mark where it stands until the next frame begins.
-    pub(crate) fn stands_captured(&mut self) {
-        self.captured.stands = true;
+        self.state.visible && self.state.model == model
     }
 
     /// The pose motion is measured from: a moving instance's pose in the
@@ -314,7 +223,7 @@ pub(crate) struct Instances {
     /// Live static and moving instances.
     counts: [usize; 2],
     /// Changes that no motion vector describes and no footprint marks
-    /// (M-9, `Scene::footprint_stood`), counted as raised: those past the
+    /// (M-9, `Scene::footprint_stands`), counted as raised: those past the
     /// footprints' cap, and those of an instance drawn with a shader that
     /// displaces its vertices and is not marked every frame. The count the
     /// frame being rendered saw, and the count the last finished frame saw:
@@ -393,10 +302,9 @@ impl Instances {
         self.rigid[RAISED] = self.rigid[RAISED].wrapping_add(1);
     }
 
-    /// The instances a frame the next one may follow drew with `model`, or
-    /// that are visible with it now, culled or not: those whose pixels a
-    /// replacement of its geometry, or an edit of what a material draws
-    /// on it, changes without a motion vector.
+    /// The instances visible with `model` now, culled or not: those whose
+    /// pixels a replacement of its geometry, or an edit of what a material
+    /// draws on it, changes without a motion vector.
     pub fn showing(&self, model: ModelId) -> Vec<InstanceId> {
         self.slots
             .iter()
@@ -504,7 +412,7 @@ impl Instances {
     /// Commits a submitted frame, as it drew each instance it drew
     /// (`prepare_frame`): its pose and model become where it was drawn
     /// while it was visible, which a moving instance's motion is measured
-    /// from and its footprints mark (M-23), its deformation the one its
+    /// from, its deformation the one its motion is measured from, and its
     /// motion is measured from, and its shader data the one its shaders'
     /// motion is. The view-wide changes and shader-data edits made before the
     /// frame began are retired. An instance added since commits nothing,
@@ -530,9 +438,6 @@ impl Instances {
             let on_gpu = instance.previous_pose();
             instance.drawn = shown.visible.then_some((shown.pose, shown.model));
             instance.stale |= instance.previous_pose() != on_gpu;
-            // The frame's state is where it was drawn now.
-            instance.captured.drawn = instance.captured.rendered;
-            instance.captured.rendered = false;
         }
     }
 
@@ -576,10 +481,6 @@ impl Instances {
                 visible: instance.state.visible,
                 shader_data: instance.shader_data,
             });
-            // The frame draws its own state, and marks where it stands from
-            // the edits before it.
-            instance.captured.rendered = false;
-            instance.captured.stands = false;
         }
     }
 }
@@ -741,16 +642,12 @@ impl Scene {
         let placed = instance.state.pose != state.pose || previous != state.model;
         // A moving instance whose last submitted pose applies to the new
         // state writes its move as motion, which TAA follows per pixel; any
-        // other change has no motion vector and marks where the instance
-        // stood and stands (M-23). Between a frame's submission and
-        // `finish_frame` that pose is the frame's own record as much as the
-        // last finished frame's.
+        // other change has no motion vector and marks where the live instance
+        // stands (M-23). Between a frame's submission and `finish_frame` that
+        // pose is the frame's own record as much as the last finished frame's.
         let motion_describes_it = state.visible && instance.last_pose_applies(state.model);
-        let unmoving = (old.visible || state.visible)
-            && (old.visible != state.visible || (placed && !motion_describes_it));
-        if unmoving {
-            self.footprint_stood(id, None);
-        }
+        let unmoving =
+            state.visible && (old.visible != state.visible || (placed && !motion_describes_it));
         let instance = self.instances.slots.get_mut(id).unwrap();
         instance.state = state;
         instance.stale = false;
@@ -760,17 +657,17 @@ impl Scene {
         self.write_instance(queue, id);
         if unmoving {
             self.footprint_stands(id);
+        } else if !state.visible {
+            self.footprints.remove(id);
         }
         Ok(())
     }
 
-    /// Removes an instance. Its index is reused under a new identity. Where
-    /// a frame drew it, the next marks where it stood (M-23), and a
-    /// deforming instance's positions stay until that frame is finished.
+    /// Removes an instance. Its index is reused under a new identity.
     pub fn remove_instance(&mut self, id: InstanceId) -> Result<(), SceneError> {
         self.edited();
         self.instances.get(id)?;
-        self.footprint_stood(id, None);
+        self.footprints.remove(id);
         let mut instance = self
             .instances
             .slots
@@ -778,8 +675,7 @@ impl Scene {
             .ok_or(SceneError::UnknownInstance)?;
         self.candidates.remove(id.index());
         if let Some(deformation) = instance.deformation.take() {
-            self.footprints
-                .free(&mut self.rays, deformation.into_words());
+            deformation.free(&mut self.rays);
         }
         let shaded = self.shaded_bounds(self.drawn_model(instance.state.model));
         let model = self
@@ -884,10 +780,6 @@ impl Scene {
                 deformed,
                 fades,
             )?;
-            // Where its opaque meshes stood or stand in the opaque depth,
-            // which they leave or join with no motion (M-23); the frames
-            // that drew them blended marked their coverage (M-11).
-            self.footprint_stood(id, None);
         }
         let instance = self.instances.slots.get_mut(id).expect("checked above");
         instance.material_override = desired;

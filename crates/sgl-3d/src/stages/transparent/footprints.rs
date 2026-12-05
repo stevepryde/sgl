@@ -1,16 +1,14 @@
 //! The transparent stage's instance footprints (the register's M-23): in
 //! the temporal composition pass, the view's footprint draws
 //! (`view::footprints`), marking transparency and composition 1 where
-//! changed instances stood, at or in front of the opaque depth, and where
-//! they stand, whatever lies in front of them. Two pipelines of one
-//! program, in a `Compiled` slot (AR-13), made in the first frame of a
+//! changed live instances stand, whatever lies in front of them. One
+//! pipeline in a `Compiled` slot (AR-13), made in the first frame of a
 //! view whose antialiasing reads the masks, planned or not, so the first
 //! instance edit creates nothing.
 use crate::shading::gbuffer::DEPTH;
 use crate::shading::vertex::{DRAW_INSTANCE_LAYOUT, DRAW_INSTANCE_SLOT};
 use crate::view::FrameViews;
 use crate::view::compile::{Compiled, Creation, Creator};
-use crate::view::footprints::FootprintDraw;
 use crate::view::frame::FrameContext;
 use crate::view::targets::composition_targets;
 
@@ -21,14 +19,11 @@ pub(crate) static FOOTPRINTS: crate::shading::Module = crate::shading::Module {
     deps: &[&crate::shading::BIND_UNLIT, &crate::shading::VERTEX_PULL],
 };
 
-/// The footprint pipelines.
+/// The footprint pipeline.
 pub(crate) struct Programs {
-    /// Where instances stood: at or in front of the opaque depth, where
-    /// what a frame drew of them can still show.
-    stood: wgpu::RenderPipeline,
-    /// Where instances stand: everywhere they project, since the camera's
-    /// cull may draw a coarser level whose surface lies on either side of
-    /// the base level's.
+    /// Where changed live instances stand: everywhere they project, since the
+    /// camera's cull may draw a coarser level whose surface lies on either
+    /// side of the base level's.
     stands: wgpu::RenderPipeline,
 }
 
@@ -49,9 +44,9 @@ impl Programs {
             immediate_size: 0,
         });
         let targets = composition_targets();
-        let pipeline = |label, depth_compare| {
-            creator.render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
+        creator
+            .render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("where instances stand"),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
@@ -65,13 +60,13 @@ impl Programs {
                     compilation_options: Default::default(),
                     targets: &targets,
                 }),
-                // Both faces: what a frame drew of a single-sided mesh lies
+                // Both faces: what a frame draws of a single-sided mesh lies
                 // within them.
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH,
                     depth_write_enabled: Some(false),
-                    depth_compare: Some(depth_compare),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -79,12 +74,7 @@ impl Programs {
                 multiview_mask: None,
                 cache: None,
             })
-        };
-        let stood = pipeline("where instances stood", wgpu::CompareFunction::GreaterEqual);
-        let stands = pipeline("where instances stand", wgpu::CompareFunction::Always);
-        stood
-            .zip(stands)
-            .map(move |(stood, stands)| Self { stood, stands })
+            .map(|stands| Self { stands })
     }
 }
 
@@ -114,22 +104,15 @@ impl Footprints {
         pass: &mut wgpu::RenderPass<'_>,
     ) {
         let list = &views.footprints;
-        pass.set_bind_group(0, camera_unlit, &[]);
-        pass.set_vertex_buffer(DRAW_INSTANCE_SLOT, views.instances.buffer().slice(..));
-        let draw = |pass: &mut wgpu::RenderPass<'_>, draws: &[FootprintDraw]| {
-            for draw in draws {
-                pass.draw(0..draw.vertices, draw.instance..draw.instance + 1);
-            }
-        };
-        if let Some(group) = scene.footprints.group().filter(|_| !list.stood.is_empty()) {
-            pass.set_pipeline(&programs.stood);
-            pass.set_bind_group(1, group, &[]);
-            draw(pass, &list.stood);
+        if list.stands.is_empty() {
+            return;
         }
-        if !list.stands.is_empty() {
-            pass.set_pipeline(&programs.stands);
-            pass.set_bind_group(1, &scene.scene_group, &[]);
-            draw(pass, &list.stands);
+        pass.set_pipeline(&programs.stands);
+        pass.set_bind_group(0, camera_unlit, &[]);
+        pass.set_bind_group(1, &scene.scene_group, &[]);
+        pass.set_vertex_buffer(DRAW_INSTANCE_SLOT, views.instances.buffer().slice(..));
+        for draw in &list.stands {
+            pass.draw(0..draw.vertices, draw.instance..draw.instance + 1);
         }
     }
 }

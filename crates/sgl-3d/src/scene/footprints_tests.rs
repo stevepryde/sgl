@@ -1,15 +1,14 @@
 //! Which edits leave instance footprints (the register's M-23), which raise
-//! the view-wide signal instead (M-9), and how long each, and the words a
-//! footprint names, last: observed through real scene edits and frames,
-//! never by setting either directly.
+//! the view-wide signal instead (M-9), and how long each lasts: observed
+//! through real scene edits and frames, never by setting either directly.
 use super::Scene;
 use crate::content::identity::ModelId;
 use crate::test_support;
 use crate::{InstanceState, Mobility, SurfaceMaterial};
 use glam::{Mat4, Vec3};
 
-/// The footprints pending: stood states and stands.
-fn pending(scene: &Scene) -> [usize; 2] {
+/// How many stand footprints are pending.
+fn pending(scene: &Scene) -> usize {
     scene.footprints.pending()
 }
 
@@ -26,15 +25,16 @@ fn at(x: f32) -> Mat4 {
     Mat4::from_translation(Vec3::new(x, 0., 0.))
 }
 
-// Plausible defects: a departure, a hiding or a geometry replacement left
-// unmarked, so what it uncovers keeps the instance's history; marks retired
-// before a frame begun after the edit is finished; repeated identical
-// writes marking anything. The oracle is M-23: each change no motion
-// vector describes leaves where the instance stood (a frame drew it) and
-// where it stands (visible now) until a frame begun after it is finished,
-// and raises nothing view-wide.
+// Plausible defects: an appearance or live edit left unmarked, a departure
+// creating an unnecessary stood-state mark (D-157), marks retired before a
+// frame begun after the edit is finished, or repeated identical writes marking
+// anything. The oracle is M-23: live visible changes no motion vector
+// describes mark where the instance stands until a frame begun after the edit
+// is finished, departures (hiding, removal, empty geometry replacement) leave
+// no footprint (handled natively by TAA/FSR), and none raises the view-wide
+// signal.
 #[test]
-fn footprints_track_departures_until_a_frame_is_finished_and_ignore_unchanged_poses() {
+fn footprints_track_stands_until_a_frame_is_finished_and_ignore_unchanged_poses() {
     let Some((device, queue)) = test_support::device() else {
         return;
     };
@@ -47,15 +47,11 @@ fn footprints_track_departures_until_a_frame_is_finished_and_ignore_unchanged_po
     let id = scene
         .add_instance(&device, &queue, state, Mobility::Moving)
         .unwrap();
-    assert_eq!(
-        pending(&scene),
-        [0, 1],
-        "an appearance marks where it stands"
-    );
+    assert_eq!(pending(&scene), 1, "an appearance marks where it stands");
     scene.test_frame(&device, &queue);
-    assert_eq!(pending(&scene), [0, 0], "a finished frame retires it");
+    assert_eq!(pending(&scene), 0, "a finished frame retires it");
     scene.set_instance(&queue, id, state).unwrap();
-    assert_eq!(pending(&scene), [0, 0], "a repeated pose marks nothing");
+    assert_eq!(pending(&scene), 0, "a repeated pose marks nothing");
     scene
         .set_model(
             &device,
@@ -66,57 +62,56 @@ fn footprints_track_departures_until_a_frame_is_finished_and_ignore_unchanged_po
         .unwrap();
     assert_eq!(
         pending(&scene),
-        [1, 0],
-        "geometry removed under an unchanged pose leaves where it stood"
+        0,
+        "empty geometry leaves no live meshes to mark"
     );
-    scene.test_frame(&device, &queue);
-    assert_eq!(pending(&scene), [0, 0]);
     let model = scene
         .add_asset(&device, &queue, test_support::cube())
         .unwrap()
         .model;
     state = shown(model);
     scene.set_instance(&queue, id, state).unwrap();
+    assert_eq!(pending(&scene), 1, "new model marks where it stands");
     scene.test_frame(&device, &queue);
     state.visible = false;
     scene.set_instance(&queue, id, state).unwrap();
-    assert_eq!(pending(&scene), [1, 0], "hiding marks where it stood");
+    assert_eq!(
+        pending(&scene),
+        0,
+        "hiding leaves no stood footprint (D-157)"
+    );
     scene.test_frame(&device, &queue);
     state.pose = at(1.);
     scene.set_instance(&queue, id, state).unwrap();
-    assert_eq!(
-        pending(&scene),
-        [0, 0],
-        "a hidden instance moved shows nothing"
-    );
+    assert_eq!(pending(&scene), 0, "a hidden instance moved shows nothing");
     state.visible = true;
     scene.set_instance(&queue, id, state).unwrap();
-    assert_eq!(pending(&scene), [0, 1], "showing marks where it stands");
-    scene.test_frame(&device, &queue);
-    scene.remove_instance(id).unwrap();
-    assert_eq!(pending(&scene), [1, 0], "removal keeps where it stood");
+    assert_eq!(pending(&scene), 1, "showing marks where it stands");
     assert!(!scene.rigid_objects_changed(), "nothing view-wide");
     scene.begin_frame(&device, &queue);
     let retried = scene.begin_frame(&device, &queue);
+    assert_eq!(pending(&scene), 1, "an unfinished frame retires nothing");
+    assert!(scene.finish_frame(retried));
+    assert_eq!(pending(&scene), 0, "a finished frame retires it");
+    scene.remove_instance(id).unwrap();
     assert_eq!(
         pending(&scene),
-        [1, 0],
-        "an unfinished frame retires nothing"
+        0,
+        "removal leaves no stood footprint (D-157)"
     );
-    assert!(scene.finish_frame(retried));
-    assert_eq!(pending(&scene), [0, 0], "a finished frame retires it");
+    assert!(!scene.rigid_objects_changed(), "nothing view-wide");
 }
 
 // Plausible defects: a moving instance's move, which its motion vectors
 // describe, leaving footprints (so a scene with anything moving marks it
-// every frame), or a change that writes no motion vector leaving none. The
-// expected values are M-9's old cases, now M-23's: a pose change of a
-// moving instance whose last submitted pose applies (visible in that frame
-// and now, the same model) leaves none, wherever it moves; every change M-5
-// and M-4 give no motion (another model, hidden, shown after a hidden frame,
-// a hidden new instance shown and moved before its first submitted frame, a
-// static instance moved) leaves them until a frame is submitted, and none
-// raises the view-wide signal.
+// every frame), or a live change that writes no motion vector leaving none.
+// The expected values are M-23's: a pose change of a moving instance whose
+// last submitted pose applies (visible in that frame and now, the same model)
+// leaves none, wherever it moves; every visible change M-5 and M-4 give no
+// motion (another model, shown after a hidden frame, a hidden new instance
+// shown and moved before its first submitted frame, a static instance moved)
+// leaves a stand footprint until a frame is submitted; hiding leaves none;
+// none raises the view-wide signal.
 #[test]
 fn footprints_leave_moves_with_motion_to_the_pixels() {
     let Some((device, queue)) = test_support::device() else {
@@ -143,14 +138,10 @@ fn footprints_leave_moves_with_motion_to_the_pixels() {
     scene.test_frame(&device, &queue);
     let expect = |scene: &mut Scene, change: InstanceState, id, marks: bool, what: &str| {
         scene.set_instance(&queue, id, change).unwrap();
-        assert_eq!(pending(scene) != [0, 0], marks, "{what}");
+        assert_eq!(pending(scene) > 0, marks, "{what}");
         assert!(!scene.rigid_objects_changed(), "{what}: nothing view-wide");
         scene.test_frame(&device, &queue);
-        assert_eq!(
-            pending(scene),
-            [0, 0],
-            "{what}: a finished frame retires it"
-        );
+        assert_eq!(pending(scene), 0, "{what}: a finished frame retires it");
     };
     for (x, what) in [
         (0.5, "a moving instance moved from its submitted pose"),
@@ -177,7 +168,13 @@ fn footprints_leave_moves_with_motion_to_the_pixels() {
         "the next move of the other model",
     );
     state.visible = false;
-    expect(&mut scene, state, moving, true, "a moving instance hidden");
+    expect(
+        &mut scene,
+        state,
+        moving,
+        false,
+        "a moving instance hidden leaves no stood footprint",
+    );
     state = InstanceState {
         pose: at(2.),
         ..shown(other)
@@ -210,11 +207,7 @@ fn footprints_leave_moves_with_motion_to_the_pixels() {
             Mobility::Moving,
         )
         .unwrap();
-    assert_eq!(
-        pending(&scene),
-        [0, 0],
-        "a hidden instance added shows nothing"
-    );
+    assert_eq!(pending(&scene), 0, "a hidden instance added shows nothing");
     scene
         .set_instance(
             &queue,
@@ -227,17 +220,18 @@ fn footprints_leave_moves_with_motion_to_the_pixels() {
         .unwrap();
     assert_eq!(
         pending(&scene),
-        [0, 1],
-        "an instance with no submitted frame shown and moved stands, and stood nowhere"
+        1,
+        "an instance with no submitted frame shown and moved marks where it stands"
     );
 }
 
-// Plausible defect: a material edit that adds or removes what its users
-// draw, with nothing moving, left unmarked, so the camera at rest fades the
-// change in over many frames. The expected values are M-23's: an edit
-// leaves footprints, until a submitted frame, exactly when it changes what
-// a visible instance's meshes draw; shading alone, or a material nothing
-// visible draws with, leaves none; none raises the view-wide signal.
+// Plausible defect: a material edit that changes what its users draw on a
+// live opaque/masked surface left unmarked, so the camera at rest fades the
+// change in over many frames. The expected values are M-23's: an edit marks
+// where visible opaque/masked instances stand until a submitted frame;
+// transitions to blended or time-reading shaders mark themselves via M-11 /
+// M-16; shading-only edits or materials nothing visible draws with leave none;
+// none raises the view-wide signal.
 #[test]
 fn material_edits_that_change_what_is_drawn_leave_footprints_until_a_frame_is_finished() {
     use crate::{AlphaMode, MaterialShader};
@@ -284,7 +278,9 @@ fn material_edits_that_change_what_is_drawn_leave_footprints_until_a_frame_is_fi
         ),
         ("opaque to masked", base, masked(0.5), true),
         ("mask cutoff", masked(0.5), masked(0.75), true),
-        ("opaque to blended", base, blended(false, false), true),
+        // Transition to blended marks itself via M-11; return to opaque marks stand.
+        ("opaque to blended", base, blended(false, false), false),
+        ("blended to opaque", blended(false, false), base, true),
         (
             "double-sided",
             base,
@@ -294,6 +290,7 @@ fn material_edits_that_change_what_is_drawn_leave_footprints_until_a_frame_is_fi
             },
             true,
         ),
+        // Transition to a time-reading shader marks itself every frame (M-16).
         (
             "a shader that reads the time",
             base,
@@ -304,7 +301,7 @@ fn material_edits_that_change_what_is_drawn_leave_footprints_until_a_frame_is_fi
                 }),
                 ..base
             },
-            true,
+            false,
         ),
         (
             "colour",
@@ -329,17 +326,13 @@ fn material_edits_that_change_what_is_drawn_leave_footprints_until_a_frame_is_fi
             scene.set_material(&queue, id, after).unwrap();
             let expected = draws && id == visible;
             assert_eq!(
-                pending(&scene) != [0, 0],
+                pending(&scene) > 0,
                 expected,
                 "{name} edit of a material {users} draws with"
             );
             assert!(!scene.rigid_objects_changed(), "{name}: nothing view-wide");
             scene.test_frame(&device, &queue);
-            assert_eq!(
-                pending(&scene),
-                [0, 0],
-                "{name}: retired by a finished frame"
-            );
+            assert_eq!(pending(&scene), 0, "{name}: retired by a finished frame");
         }
     }
 }
@@ -366,11 +359,11 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,params:ShaderParams)->M
 // would not mark it, left unmarked; or one that a footprint marks raising
 // the view-wide signal too. The oracle is M-9 with M-23: past 1024 pending
 // footprint draws, one for each marked mesh (a model of two meshes stands
-// in two, so 512 of them fill it), or the triangle cap, and for an
-// instance drawn with a shader
-// whose `displacement_bound` is positive and that reads no time, the
-// change raises the view-wide signal and adds no footprint; a shader that
-// reads the time is marked every frame (M-16) and needs neither.
+// in two, so 512 of them fill it), or the triangle cap, and for a live
+// instance drawn with a shader whose `displacement_bound` is positive and
+// that reads no time, the change raises the view-wide signal and adds no
+// footprint; a shader that reads the time is marked every frame (M-16) and
+// needs neither.
 #[test]
 fn past_the_cap_or_under_a_displacing_shader_a_change_rearms_the_view() {
     use super::footprints::{MAX_FOOTPRINT_DRAWS, MAX_FOOTPRINT_TRIANGLES};
@@ -387,14 +380,14 @@ fn past_the_cap_or_under_a_displacing_shader_a_change_rearms_the_view() {
             .add_instance(&device, &queue, shown(cube), Mobility::Moving)
             .unwrap();
     }
-    assert_eq!(pending(&scene), [0, MAX_FOOTPRINT_DRAWS / 2]);
+    assert_eq!(pending(&scene), MAX_FOOTPRINT_DRAWS / 2);
     assert!(!scene.rigid_objects_changed(), "up to the cap");
     scene
         .add_instance(&device, &queue, shown(cube), Mobility::Moving)
         .unwrap();
     assert_eq!(
         pending(&scene),
-        [0, MAX_FOOTPRINT_DRAWS / 2],
+        MAX_FOOTPRINT_DRAWS / 2,
         "past it, none added"
     );
     assert!(scene.rigid_objects_changed(), "past the cap");
@@ -412,7 +405,7 @@ fn past_the_cap_or_under_a_displacing_shader_a_change_rearms_the_view() {
     scene
         .add_instance(&device, &queue, shown(big), Mobility::Moving)
         .unwrap();
-    assert_eq!(pending(&scene), [0, 0], "too many triangles");
+    assert_eq!(pending(&scene), 0, "too many triangles");
     assert!(scene.rigid_objects_changed(), "past the triangle cap");
     scene.test_frame(&device, &queue);
 
@@ -435,112 +428,13 @@ fn past_the_cap_or_under_a_displacing_shader_a_change_rearms_the_view() {
             .add_instance(&device, &queue, shown(ids.model), Mobility::Moving)
             .unwrap();
         assert_eq!(scene.rigid_objects_changed(), view_wide, "{what}: added");
-        assert_eq!(pending(&scene), [0, 0], "{what}: no footprint");
+        assert_eq!(pending(&scene), 0, "{what}: no footprint");
         scene.test_frame(&device, &queue);
         scene.remove_instance(id).unwrap();
-        assert_eq!(scene.rigid_objects_changed(), view_wide, "{what}: removed");
-        assert_eq!(pending(&scene), [0, 0], "{what}: no footprint");
+        assert!(!scene.rigid_objects_changed(), "{what}: removed");
+        assert_eq!(pending(&scene), 0, "{what}: no footprint");
         scene.test_frame(&device, &queue);
     }
-}
-
-// Plausible defect: a removed instance's model, or a deforming instance's
-// positions, freed at once, so a model placed in the same window reuses
-// their words and the footprint of where the instance stood draws another
-// model's triangles (`footprints_tests` in the transparent stage shows
-// that in the frame); or kept for ever. The oracle is M-23: while a
-// footprint is pending the words wait, and a frame begun after the removal
-// and finished frees them; without one pending they are freed at once.
-#[test]
-fn a_removed_models_words_wait_while_a_footprint_may_name_them() {
-    let Some((device, queue)) = test_support::device() else {
-        return;
-    };
-    let mut scene = Scene::new(&device, &queue);
-    let model = scene
-        .add_asset(&device, &queue, test_support::cube())
-        .unwrap()
-        .model;
-    let id = scene
-        .add_instance(&device, &queue, shown(model), Mobility::Moving)
-        .unwrap();
-    scene.test_frame(&device, &queue);
-    scene.remove_instance(id).unwrap();
-    scene.remove_model(model).unwrap();
-    assert_eq!(scene.footprints.retiring(), 1, "kept while pending");
-    scene.test_frame(&device, &queue);
-    assert_eq!(scene.footprints.retiring(), 0, "freed once retired");
-    let other = scene
-        .add_asset(&device, &queue, test_support::cube())
-        .unwrap()
-        .model;
-    scene.remove_model(other).unwrap();
-    assert_eq!(
-        scene.footprints.retiring(),
-        0,
-        "nothing pending, freed at once"
-    );
-}
-
-// Plausible defects: the frame being rendered's state, where it is the last
-// finished frame's, counted as held by a footprint that does not hold it,
-// so a later edit keeps it again (a second record and draw), or, after the
-// model it was drawn with is removed in the submit-to-finish window, reads
-// that model and panics; or counted as held by a footprint kept before the
-// frame began, which retires when the frame is finished, so a removal in
-// the window leaves nothing where the next frame's predecessor drew the
-// instance. The oracle is M-23 with F-13: each state the next frame may
-// follow is kept once, in a footprint that lasts until a frame begun after
-// it is finished.
-#[test]
-fn a_state_the_window_keeps_is_kept_once_and_outlives_its_model() {
-    let Some((device, queue)) = test_support::device() else {
-        return;
-    };
-    let mut scene = Scene::new(&device, &queue);
-    let [a, b] = [(); 2].map(|_| {
-        scene
-            .add_asset(&device, &queue, test_support::cube())
-            .unwrap()
-            .model
-    });
-    let id = scene
-        .add_instance(&device, &queue, shown(a), Mobility::Static)
-        .unwrap();
-    scene.test_frame(&device, &queue);
-    // Frame f draws it as frame f-1 did; in its window it takes model B
-    // and model A goes.
-    let attempt = scene.begin_frame(&device, &queue);
-    scene.set_instance(&queue, id, shown(b)).unwrap();
-    assert_eq!(pending(&scene), [1, 1], "f-1's state, which is f's, and B");
-    scene.remove_model(a).unwrap();
-    assert!(scene.finish_frame(attempt));
-    assert_eq!(pending(&scene), [1, 1], "kept for the frame after f");
-    scene.remove_instance(id).unwrap();
-    assert_eq!(pending(&scene), [1, 1], "f's state is kept once");
-    scene.test_frame(&device, &queue);
-    assert_eq!(pending(&scene), [0, 0]);
-
-    // An edit before frame g keeps g-1's state, which retires with g; g
-    // draws it the same, and a removal in g's window keeps g's state.
-    let id = scene
-        .add_instance(&device, &queue, shown(b), Mobility::Static)
-        .unwrap();
-    scene.test_frame(&device, &queue);
-    let hidden = InstanceState {
-        visible: false,
-        ..shown(b)
-    };
-    scene.set_instance(&queue, id, hidden).unwrap();
-    scene.set_instance(&queue, id, shown(b)).unwrap();
-    let attempt = scene.begin_frame(&device, &queue);
-    scene.remove_instance(id).unwrap();
-    assert!(scene.finish_frame(attempt));
-    assert_eq!(
-        pending(&scene),
-        [1, 0],
-        "where frame g drew it, for the frame after g"
-    );
 }
 
 // Plausible defect: an instance added drawn with a material marked every
@@ -564,16 +458,103 @@ fn an_instance_needing_no_footprint_is_marked_once_an_edit_makes_it_need_one() {
     scene
         .add_instance(&device, &queue, shown(ids.model), Mobility::Moving)
         .unwrap();
-    assert_eq!(pending(&scene), [0, 0], "marked every frame by its shader");
+    assert_eq!(pending(&scene), 0, "marked every frame by its shader");
     let plain = SurfaceMaterial {
         shader: None,
         ..scene.material(material).unwrap()
     };
     scene.set_material(&queue, material, plain).unwrap();
+    assert_eq!(pending(&scene), 1, "a plain surface now: where it stands");
+    assert!(!scene.rigid_objects_changed());
+}
+
+// Plausible defects (AR-10 review of D-157):
+// 1. A follow-up edit in the same frame window escalating a plain stand to a
+//    displacing shader or over-cap mesh is skipped if the instance was already
+//    marked, silently dropping the view-wide signal.
+// 2. Re-editing an instance after an unfinished `begin_frame` duplicates its
+//    pending stand entry.
+// 3. Removing or hiding an instance before `begin_frame` leaves its dead stand
+//    charged against `MAX_FOOTPRINT_DRAWS`, causing spurious view-wide signals.
+#[test]
+fn follow_up_edits_escalate_deduplicate_and_release_cap_on_removal() {
+    use super::footprints::MAX_FOOTPRINT_DRAWS;
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let lifting = scene
+        .add_shader(crate::ShaderSource {
+            wgsl: LIFTING_SHADER.into(),
+            label: "lifting".into(),
+        })
+        .unwrap();
+    let plain_ids = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap();
+    let _id = scene
+        .add_instance(&device, &queue, shown(plain_ids.model), Mobility::Moving)
+        .unwrap();
+    assert_eq!(pending(&scene), 1);
+    assert!(!scene.rigid_objects_changed());
+
+    // 1. Same-window escalation to a non-time-reading displacing shader must
+    //    purge the stand and raise the view-wide signal.
+    test_support::set_shader(&mut scene, &queue, plain_ids.materials[0], (lifting, 0.5));
+    assert_eq!(pending(&scene), 0, "escalated stand purged");
+    assert!(
+        scene.rigid_objects_changed(),
+        "displacing shader escalation raises view-wide signal"
+    );
+    scene.test_frame(&device, &queue);
+    assert!(!scene.rigid_objects_changed());
+
+    // 2. Unfinished frame + re-edit must not duplicate the stand entry.
+    let cube = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap()
+        .model;
+    let re = scene
+        .add_instance(&device, &queue, shown(cube), Mobility::Static)
+        .unwrap();
+    assert_eq!(pending(&scene), 1);
+    let _dropped = scene.begin_frame(&device, &queue);
+    scene
+        .set_instance(
+            &queue,
+            re,
+            InstanceState {
+                pose: at(2.),
+                ..shown(cube)
+            },
+        )
+        .unwrap();
     assert_eq!(
         pending(&scene),
-        [0, 1],
-        "a plain surface now: where it stands"
+        1,
+        "re-edit after unfinished begin_frame must not duplicate stand"
     );
-    assert!(!scene.rigid_objects_changed());
+    scene.test_frame(&device, &queue);
+    assert_eq!(pending(&scene), 0);
+
+    // 3. Adding and removing instances before `begin_frame` must release their
+    //    cap budget so a subsequent full batch up to MAX_FOOTPRINT_DRAWS fits
+    //    without spuriously raising the view-wide signal.
+    for _ in 0..16 {
+        let tmp = scene
+            .add_instance(&device, &queue, shown(cube), Mobility::Moving)
+            .unwrap();
+        scene.remove_instance(tmp).unwrap();
+    }
+    assert_eq!(pending(&scene), 0, "removed stands freed immediately");
+    for _ in 0..MAX_FOOTPRINT_DRAWS {
+        scene
+            .add_instance(&device, &queue, shown(cube), Mobility::Moving)
+            .unwrap();
+    }
+    assert_eq!(pending(&scene), MAX_FOOTPRINT_DRAWS);
+    assert!(
+        !scene.rigid_objects_changed(),
+        "dead stands must not consume cap budget"
+    );
 }

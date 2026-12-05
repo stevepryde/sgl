@@ -66,14 +66,13 @@ pub(crate) enum Beauty<'a> {
 /// translucency (`samples/fsrapi/config/fsrapiconfig.json`, its render
 /// modules' order; SDK 1.1.4, MIT, see LICENSE-amd-fidelityfx.txt); in the
 /// same pass, where the view draws them, the instance footprints
-/// (`footprints`, the register's M-23): where changed instances stood, at
-/// or in front of the opaque depth, and where they stand.
+/// (`footprints`, the register's M-23): where changed live instances stand.
 ///
 /// Reads: the camera's blended draw list with its lit group 0 and the
 /// geometry pipelines, the camera's opaque draw list (its sets whose
 /// material's shading changes, with the temporal masks), its unlit group 0 (with the
-/// fog volume), the view's footprint draws with the scene's footprint
-/// records and object records (with the temporal masks), the opaque depth
+/// fog volume), the view's footprint draws with the scene's object records
+/// (with the temporal masks), the opaque depth
 /// (written by masked sprites' depth, copied into the surface depth, and
 /// tested by every other draw but the receiver pass), the surface depth
 /// and the screen-space method's result (receivers that are the surface),

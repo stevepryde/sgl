@@ -5211,3 +5211,51 @@ Use the [current specs](README.md) for implementation and the
   - `sloped_occlusion_gradient_keeps_history_and_resets_without_slow_channel`:
     zero false resets on `1/255` nudge across a `6x + 2y` gradient and exact
     1-frame reset on `+40/255` departure.
+- **D-157 — Remove stood-state geometry pipeline from `scene::footprints` and keep minimal `stands`-only mark (#1025, 2026-12-05).**
+  Context: Audit #1025 evaluated whether `scene::footprints` (`M-23`) was still
+  needed after D-151 (`#1023`) added jitter-aware Blackman-Harris
+  reconstruction, YCoCg variance clipping, and the outer RGB hull clamp to
+  TAA.
+  Decision: **Delete the entire stood-state (`Stood`) pipeline** and keep only
+  the minimal live-instance `stands`-only mark (`Vec<(Stand, bool)>` drawn
+  with one `Always` render pipeline over `scene.scene_group`).
+  Removed machinery:
+  - `Stood`, `FootprintMesh`, `Records` GPU buffer and second group-1 bind
+    group (`scene/footprints.rs`), along with its per-frame `Vec<ObjectUniform>`
+    allocation and `queue.write_buffer` in `begin_frame` (AR-14).
+  - Deferred `SceneRays::free` (`Footprints::retiring`, `Models::retire`,
+    `InstanceDeformation::into_words` / `shown` / `shown_bounds`); removed
+    models and deforming instances now free their scene-source words
+    immediately.
+  - `Instance.captured.{drawn, rendered}`, `Drawn`, `Instance::uncaptured`,
+    and `Instance::captured` snapshot bookkeeping (`scene/instances.rs`).
+  - `scene/origin.rs` footprint translation hooks (`moves_finitely`,
+    `move_origin`).
+  - `view::footprints::FootprintList::stood` and the second `GreaterEqual`
+    render pipeline in `stages::transparent::footprints`.
+  Empirical GPU evidence (headless, TAA + FSR3):
+  1. **Departures (`Stood`) are obsolete:** Disabling `scene::footprints`
+     completely passes all **8/8 Case 9** tests
+     (`appearance_and_departure_at_rest_resolve_within_the_hold`,
+     `a_static_instance_moved_at_rest_resolves_within_the_hold`,
+     `a_model_swap_at_rest_resolves_within_the_hold`,
+     `material_edits_at_rest_resolve_within_the_hold`) under both TAA (0–7
+     frames via D-151 clipping + depth disocclusion) and FSR3 (0–5 frames).
+     Removals and hidings now create zero footprints and bind no temporal
+     masks when no other writer is active.
+  2. **Identical-depth in-place shading edits (`Stands`) remain irreducible:**
+     Measured on `Scene::set_instance_material_override` at rest (`Δd = 0`):
+     - Flat 1-frame hit flash (`0.5 → 2.0 → 0.5`): without `stands`, TAA
+       dropped to `f0 = 1.092` (45% swallowed) and `recover_f1 = 0.709`; with
+       `stands`, both TAA and FSR3 hit exact `2.000` / `0.500`.
+     - Equal-luminance hue swap (`R: 0.50 → 0.05`): without `stands`, TAA
+       lagged (`f0 = 0.2069`, 6 frames to settle); with `stands`, both TAA and
+       FSR3 hit exact `0.0500` on frame 0.
+     - High-contrast striped card tint (`1.0 → 0.5`): without `stands`,
+       `local_span` suppresses the outer hull clamp and TAA left `0.1221` max
+       error after `HOLD`; with `stands`, max error dropped `3.6×` to `0.0342`
+       (guarded by `material_override_flash_and_tint_resolve_at_rest`).
+  Accepted limit: removing an instance at sub-threshold depth separation
+  (`Δd < 0.001`) directly in front of a high-contrast patterned wall now
+  relies on neighborhood/hull clipping and shading-change disocclusion rather
+  than a stood-state mask.

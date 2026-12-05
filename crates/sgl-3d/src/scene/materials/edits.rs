@@ -83,26 +83,7 @@ impl Scene {
                 return Err(SceneError::DeviceLimit);
             }
         }
-        // Where its users' instances stood, with what it drew before the
-        // edit, where the edit changes what is drawn (M-23): once it is
-        // known to take.
-        self.materials.validate_edit(
-            (
-                &self.shaders,
-                &self.render_textures,
-                &self.planar_reflectors,
-            ),
-            id,
-            &values,
-        )?;
-        let showing: Vec<(ModelId, Vec<crate::InstanceId>)> = if old.draws_other_geometry(&values) {
-            users
-                .iter()
-                .map(|&model| (model, self.footprint_model_stood(model)))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let geometry_changed = old.draws_other_geometry(&values);
         self.materials.set(
             queue,
             (
@@ -130,9 +111,11 @@ impl Scene {
         }
         self.candidates
             .material_changed(id, super::super::candidates::look(self.materials.get(id)?));
-        // And where they stand, drawn as it draws now.
-        for (model, showing) in &showing {
-            self.footprint_model_stands(*model, showing);
+        // Where its users' visible instances stand, drawn as it draws now (M-23).
+        if geometry_changed {
+            for &model in &users {
+                self.footprint_model_stands(model);
+            }
         }
         Ok(())
     }

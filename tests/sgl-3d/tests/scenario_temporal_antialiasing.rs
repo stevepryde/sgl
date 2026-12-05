@@ -3078,3 +3078,192 @@ fn the_sky_a_far_surface_leaves_is_a_disocclusion() {
         "TAA left {error} of the far card where it uncovered the sky, above {bound}: the sky was not a disocclusion"
     );
 }
+
+/// #1025 (D-157, M-23). Plausible defect: identical-depth (`Δd = 0`) in-place
+/// shading edits at rest (`Scene::set_instance_material_override` hit-flashes,
+/// equal-luminance hue swaps, and tint edits on high-contrast patterned
+/// surfaces) left unmarked, so motion-adaptive TAA's resting `box_strength`
+/// (0.1) and `hull_strength` (0.5) swallow ~45% of a 1-frame hit flash, smear
+/// equal-luma hue swaps for several frames, and ghost patterned tint edits
+/// beyond the hold.
+/// Oracle: with M-23 `stands` footprints active, a 1-frame hit flash (`0.5 ->
+/// 2.0 -> 0.5`) hits `2.0` on frame 0 and returns to `0.5` on frame 1 within
+/// `stores`; an equal-luminance red-to-cyan tint swap reaches its new red
+/// channel (`0.05`) on frame 0 within `stores`; and a high-contrast striped
+/// card (`[0.2, 0.9]` strips) tinted `1.0 -> 0.5` settles within the
+/// full-strength unclipped exponential decay bound
+/// `0.88^(HOLD + 1) * (0.9 * 0.5) ≈ 0.0856` of an identically tinted resting
+/// reference under TAA by the end of `HOLD`.
+fn material_override_flash_and_tint_resolve_at_rest(method: Antialiasing) {
+    use sgl_3d::MaterialOverride;
+    let Some(gpu) = device(method) else { return };
+    let (back, back_pose) = background();
+    let card_shape = Shape::card(Vec2::new(2.4, 1.6), 0.0, 0.5);
+    let card_pose = Pose::at(Vec3::new(0.0, 0.0, -4.0));
+    let script = move |_| vec![card_pose];
+    let scenario = Scenario {
+        shapes: vec![card_shape.clone()],
+        camera: &still,
+        script: &script,
+    };
+    let inside = scenario.inside(0, 0, 3.);
+    let mut failures = Failures::default();
+
+    // 1. 1-frame hit flash (`0.5 -> 2.0 -> 0.5`) at identical depth.
+    {
+        let mut rig = Rig::new(&gpu, VIEW, method, SKY);
+        rig.add(&back, back_pose, 0);
+        let id = rig.add(&card_shape, card_pose, 1);
+        rig.admit(3.0);
+        rig.look(still(0));
+        let mut frame = 0;
+        for _ in 0..(SETTLE + HOLD) {
+            rig.render(frame);
+            frame += 1;
+        }
+        rig.scene
+            .set_instance_material_override(
+                &rig.gpu.queue,
+                id,
+                Some(MaterialOverride {
+                    tint: [1., 1., 1.],
+                    alpha: 1.0,
+                    emissive: [1.5, 1.5, 1.5],
+                }),
+            )
+            .unwrap();
+        rig.render(frame);
+        frame += 1;
+        let flash_err = error_to(&rig.antialiased(), 2.0, &inside).max;
+        let flash_eps = stores(method) * 2.0 * HALF_STEP;
+        failures.check(flash_err <= flash_eps, || {
+            format!("{method:?} 1-frame flash f0 error {flash_err} exceeds {flash_eps}")
+        });
+        rig.scene
+            .set_instance_material_override(&rig.gpu.queue, id, None)
+            .unwrap();
+        rig.render(frame);
+        let recover_err = error_to(&rig.antialiased(), 0.5, &inside).max;
+        let recover_eps = stores(method) * 0.5 * HALF_STEP;
+        failures.check(recover_err <= recover_eps, || {
+            format!(
+                "{method:?} 1-frame flash recovery f1 error {recover_err} exceeds {recover_eps}"
+            )
+        });
+        failures.bounded(&rig, format!("{method:?} 1-frame hit flash"));
+    }
+
+    // 2. Equal-luminance hue swap (`[0.50, 0.05, 0.05] -> [0.05, 0.17, 0.17]`).
+    {
+        let mut rig = Rig::new(&gpu, VIEW, method, SKY);
+        rig.add(&back, back_pose, 0);
+        let id = rig.add(&card_shape, card_pose, 1);
+        rig.admit(2.0);
+        rig.scene
+            .set_instance_material_override(
+                &rig.gpu.queue,
+                id,
+                Some(MaterialOverride {
+                    tint: [1.0, 0.1, 0.1],
+                    alpha: 1.0,
+                    emissive: [0.; 3],
+                }),
+            )
+            .unwrap();
+        rig.look(still(0));
+        let mut frame = 0;
+        for _ in 0..(SETTLE + HOLD) {
+            rig.render(frame);
+            frame += 1;
+        }
+        rig.scene
+            .set_instance_material_override(
+                &rig.gpu.queue,
+                id,
+                Some(MaterialOverride {
+                    tint: [0.1, 0.34, 0.34],
+                    alpha: 1.0,
+                    emissive: [0.; 3],
+                }),
+            )
+            .unwrap();
+        rig.render(frame);
+        let resolved = rig.antialiased();
+        let max_r_err = inside
+            .iter()
+            .map(|p| (resolved.at(p)[0] - 0.05).abs())
+            .fold(0f32, f32::max);
+        let eps = stores(method) * 0.5 * HALF_STEP;
+        failures.check(max_r_err <= eps, || {
+            format!("{method:?} equal-luma hue swap f0 red error {max_r_err} exceeds {eps}")
+        });
+        failures.bounded(&rig, format!("{method:?} equal-luma hue swap"));
+    }
+
+    // 3. High-contrast striped card tint (`1.0 -> 0.5`) under TAA: without
+    // M-23 `stands`, `local_span` suppresses the outer hull clamp and resting
+    // feedback (`alpha = 0.964`) leaves ~0.122 max error after HOLD; with
+    // `stands`, full-strength feedback (`alpha = 0.88`) decays an unclipped
+    // step of `0.9 * 0.5 = 0.45` to at most `0.88^(HOLD + 1) * 0.45 ≈ 0.0856`.
+    if method == Antialiasing::Taa {
+        let px_m = VIEW.pixel_metres(4.0);
+        let striped = Shape::grating(Vec2::new(2.4, 1.6), 0.0, 0.2, 0.9, 1.5 * px_m, 3.0 * px_m);
+        let mut rig = Rig::new(&gpu, VIEW, method, SKY);
+        rig.add(&back, back_pose, 0);
+        let id = rig.add(&striped, card_pose, 1);
+        rig.admit(2.0);
+        rig.look(still(0));
+
+        let mut ref_rig = Rig::new(&gpu, VIEW, method, SKY);
+        ref_rig.add(&back, back_pose, 0);
+        let ref_id = ref_rig.add(&striped, card_pose, 1);
+        ref_rig.admit(2.0);
+        ref_rig
+            .scene
+            .set_instance_material_override(
+                &ref_rig.gpu.queue,
+                ref_id,
+                Some(MaterialOverride {
+                    tint: [0.5, 0.5, 0.5],
+                    alpha: 1.0,
+                    emissive: [0.; 3],
+                }),
+            )
+            .unwrap();
+        ref_rig.look(still(0));
+
+        let mut frame = 0;
+        for _ in 0..(SETTLE + HOLD) {
+            rig.render(frame);
+            ref_rig.render(frame);
+            frame += 1;
+        }
+        rig.scene
+            .set_instance_material_override(
+                &rig.gpu.queue,
+                id,
+                Some(MaterialOverride {
+                    tint: [0.5, 0.5, 0.5],
+                    alpha: 1.0,
+                    emissive: [0.; 3],
+                }),
+            )
+            .unwrap();
+        for _ in 0..=HOLD {
+            rig.render(frame);
+            ref_rig.render(frame);
+            frame += 1;
+        }
+        let final_err = error(&rig.antialiased(), &ref_rig.antialiased(), &inside).max;
+        let decay_bound = (1. - FEEDBACK).powi((HOLD + 1) as i32) * (0.9 * 0.5);
+        failures.check(final_err <= decay_bound, || {
+            format!(
+                "Taa striped card tint residual after HOLD is {final_err}, above full-strength decay bound {decay_bound}"
+            )
+        });
+        failures.bounded(&rig, "Taa striped card tint");
+    }
+
+    failures.assert();
+}
+every_method!(material_override_flash_and_tint_resolve_at_rest);
