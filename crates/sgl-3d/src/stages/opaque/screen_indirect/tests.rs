@@ -172,6 +172,7 @@ impl Pass {
         let mut view: crate::shading::uniforms::ViewUniform = bytemuck::Zeroable::zeroed();
         view.view = camera_view(rotated).to_cols_array_2d();
         view.projection = projection().to_cols_array_2d();
+        view.jitter = [history.camera.jitter[0] / 2., history.camera.jitter[1] / 2.];
         let mut encoder = device.create_command_encoder(&Default::default());
         pyramid.encode_depth_pyramid(
             device,
@@ -950,7 +951,7 @@ fn every_bounce_source_level_holds_the_frame_to_its_edges() {
     // The gather's load at the frame's bottom-right pixel, at each level it
     // reads: the full-size pixel itself, then the bounce sources' levels.
     let corner = SIZE.map(|side| (f64::from(side) - 0.5) / f64::from(side));
-    let queries: Vec<[[f32; 4]; 2]> = (0..=4)
+    let queries: Vec<[[f32; 4]; 2]> = (0..=super::SOURCE_MIPS)
         .map(|mip| {
             [
                 [corner[0] as f32, corner[1] as f32, mip as f32, 0.],
@@ -1112,6 +1113,24 @@ fn a_fragment_reads_the_light_kept_at_its_previous_position_and_none_across_an_e
             facing,
             left(0.4375),
         ),
+        // Same-depth 45-degree bevel between texels 1 and 2: fails the strict
+        // tangent-plane test yet shares depth and hemisphere, so the bevel
+        // fallback prevents odd-pixel bevels from flashing to unoccluded
+        // ambient while depth cliffs ("between them"), close foreground/
+        // background gaps ("close depth gap"), and opposing normals ("opposed")
+        // still return zero.
+        (
+            "same-depth bevel",
+            sample([3.5, 2.5], 2.),
+            Vec4::new(
+                std::f32::consts::FRAC_1_SQRT_2,
+                0.,
+                std::f32::consts::FRAC_1_SQRT_2,
+                0.,
+            ),
+            left(0.375),
+        ),
+        ("close depth gap", sample([2.5, 2.5], 2.03), facing, none),
     ];
     let queries: Vec<[[f32; 4]; 2]> = cases
         .iter()
@@ -2314,5 +2333,79 @@ fn a_change_reset_does_not_retrigger_on_the_next_frame() {
     assert!(
         c1 >= c0 + 0.7 && c2 >= c1 + 0.7,
         "spurious double-reset after change at frame {f0}: counts ({f0}:{c0:.2}, {f1}:{c1:.2}, {f2}:{c2:.2})"
+    );
+}
+
+// Plausible defect: when stationary under TAA jitter, `temporal` samples the
+// unjittered `previous_uv = receiver_uv(texel) - velocity.xy` so bilinear
+// weights collapse to (1, 0, 0, 0) and only tap 0 is tested. Where sub-pixel
+// jitter shifts a sharp step/bevel edge across an even pixel `2k`, tap 0 held
+// the opposite side on the previous frame and is rejected; without falling
+// back to the 2x2 bracket around `previous_uv + jitter_delta`, `count` resets
+// to 1 on every Halton phase flip.
+// Oracle: alternating +-0.45 px horizontal jitter across a vertical depth step
+// centred on even pixel 64 (texel 32) must preserve accumulated history
+// (`count >= 8.0` after 12 frames) on both jitter phases, rather than
+// resetting to `count == 1.0`.
+#[test]
+fn temporal_keeps_history_across_subpixel_jittered_bevel_edges() {
+    let Some(mut pass) = Pass::new() else {
+        return;
+    };
+    let proj = projection();
+    let pz = proj.z_axis.z;
+    let pw = proj.w_axis.z;
+    let mut previous_camera: Option<CameraFrame> = None;
+    let mut edge_counts = Vec::new();
+    for frame in 0..12u32 {
+        let jitter_px: f32 = if frame % 2 == 0 { -0.45 } else { 0.45 };
+        let jitter_ndc = [2.0 * jitter_px / SIZE[0] as f32, 0.0];
+        let edge_x = 64.5 + jitter_px;
+        let fragment = format!(
+            "let z = select(-4.0, -2.0, pixel.x < {edge_x});\
+             var o: Output;\
+             o.normal = gbuffer_encode_normals(vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, 1.0));\
+             o.color = vec4(0.2, 0.2, 0.2, 1.0);\
+             o.depth = ({pz} * z + {pw}) / (-z);\
+             return o;"
+        );
+        let targets = crate::stages::opaque::test_geometry::rasterize(
+            &pass.device,
+            &pass.queue,
+            SIZE,
+            &fragment,
+        );
+        let camera = CameraFrame {
+            view: Mat4::IDENTITY,
+            projection: proj,
+            jitter: jitter_ndc,
+        };
+        let stable = camera.projection * camera.view;
+        let h = HistoryFrame {
+            stable,
+            previous: stable,
+            previous_camera,
+            valid: frame > 0,
+            frames: frame,
+            camera,
+            origin: glam::DVec3::ZERO,
+            elapsed_seconds: 0.,
+            previous_elapsed_seconds: 0.,
+            visibility_mask: 0,
+            visibility_changed: false,
+            backdrop_yaw: None,
+            previous_backdrop_yaw: 0.,
+        };
+        let (kept, _) = pass.frame_of(targets, false, (ScreenSpaceIndirect::High, RADIUS), &h, true);
+        previous_camera = Some(camera);
+        let edge_count = kept.geometry[KeptTexels::index(32, 28)][1];
+        edge_counts.push((frame, edge_count));
+    }
+    println!("jittered step edge texel (32,28) counts: {edge_counts:?}");
+    let (_, c10) = edge_counts[10];
+    let (_, c11) = edge_counts[11];
+    assert!(
+        c10 >= 8.0 && c11 >= 8.0,
+        "sub-pixel jittered edge reset temporal history instead of keeping it via jittered 2x2 bracket: frame 10 count={c10:.2}, frame 11 count={c11:.2}"
     );
 }

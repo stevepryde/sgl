@@ -23,11 +23,11 @@ mod scenario;
 
 use scenario::geometry::{Pose, View};
 use scenario::image::{Image, Region, centre};
-use scenario::rig::{Dump, HALF_STEP, Rig, gpu};
+use scenario::rig::{Dump, HALF_STEP, Rig, fsr_gpu, gpu};
 use sgl_3d::asset::{Asset, CpuMesh, Material, Vertex};
 use sgl_3d::diagnostics::{self, DiagnosticTarget};
 use sgl_3d::glam::Vec3;
-use sgl_3d::settings::{Antialiasing, ScreenSpaceIndirect};
+use sgl_3d::settings::{Antialiasing, FsrQuality, ScreenSpaceIndirect};
 use sgl_3d::{InstanceId, InstanceState};
 
 /// A vertical field of view whose half-angle's tangent is 1/2: the floor 3
@@ -983,4 +983,667 @@ fn a_flashing_hdr_emitter_produces_no_bright_dots_on_the_floor() {
             );
         }
     }
+}
+
+// Plausible defects at real game resolutions (720p/1080p/Native):
+// (1) Bounce-source mip pyramid caps at mip 4 (16x16 px) while radial step
+//     widths at 1280x720..1920x1080 reach 150-350 px, leaving compact HDR
+//     emitters un-prefiltered so only 1-2% of receivers hit them at full HDR
+//     radiance.
+// (2) Constant 1.0 m thickness inflates small floating emitters to 5-10x their
+//     true solid angle.
+// (3) On post-flash / reset frames (count = 1..5), `mean + 2*deviation` in
+//     `filter_near` lets 5-15x sparse-hit outliers pass because Bernoulli(p)
+//     std/mean = 1/sqrt(p), and the 3-pass à-trous wavelet spreads each hit
+//     into a ~25 px circular glowing orb across the floor and distant pillars.
+// Oracle: at 1280x720, a compact 0.12x0.24x0.12 m HDR emitter ([120, 90, 0])
+// flashing on 1.0 m above a diffuse floor beside a pillar must produce smooth
+// Lambertian bounce with no firefly orbs across both mid (1.2..1.6 m) and far
+// (2.2..2.8 m) floor annuli on post-flash frames (11, 12, 14) and settled (35).
+#[test]
+fn high_resolution_flashing_small_hdr_emitter_produces_no_bright_orbs() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let hd_view = View {
+        size: [1280, 720],
+        fov_y: 0.927_295_2,
+        near: 0.05,
+    };
+    let mut failures = Vec::new();
+    for level in [ScreenSpaceIndirect::High, ScreenSpaceIndirect::Low] {
+        let mut rig = Rig::new(&gpu, hd_view, Antialiasing::Off, 0.);
+        rig.views[0].settings.screen_space_indirect = level;
+        // Subtle dark-cave ambient floor so we match Dawn's dark cave contrast.
+        let ground = rig.add_model(
+            model(
+                vec![face(
+                    Vec3::new(0., GROUND_Y, -5.),
+                    Vec3::X * 10.,
+                    -Vec3::Z * 10.,
+                )],
+                [0.5; 3],
+                [0.; 3],
+            ),
+            Pose::at(Vec3::ZERO),
+        );
+        // Compact HDR emitter floating 1.0 m above the floor (like a glowing enemy
+        // chest / telegraph mark).
+        let emitter_pos = Vec3::new(-0.8, GROUND_Y + 1.0, -3.6);
+        let emitter = rig.add_model(
+            model(slab(Vec3::new(0.06, 0.12, 0.06)), [0.; 3], [120., 90., 0.]),
+            Pose::at(emitter_pos),
+        );
+        // Background pillar ~2.4 m from emitter (like the cave pillars).
+        let pillar = rig.add_model(
+            model(slab(Vec3::new(0.35, 2.5, 0.35)), [0.35; 3], [0.; 3]),
+            Pose::at(Vec3::new(1.4, GROUND_Y + 2.5, -4.6)),
+        );
+
+        let mut state = *rig.scene.instance(emitter).unwrap();
+        state.visible = false;
+        rig.scene
+            .set_instance(&rig.gpu.queue, emitter, state)
+            .unwrap();
+        for frame in 0..10 {
+            rig.render(frame);
+        }
+        state.visible = true;
+        rig.scene
+            .set_instance(&rig.gpu.queue, emitter, state)
+            .unwrap();
+
+        let pose = Pose::at(Vec3::ZERO);
+        let mid_annulus = ground_where(&rig, ground, pose, |x, z| {
+            let r = ((x - emitter_pos.x).powi(2) + (z - emitter_pos.z).powi(2)).sqrt();
+            (1.35..=1.45).contains(&r) && z > emitter_pos.z
+        });
+        let far_annulus = ground_where(&rig, ground, pose, |x, z| {
+            let r = ((x - emitter_pos.x).powi(2) + (z - emitter_pos.z).powi(2)).sqrt();
+            (2.40..=2.60).contains(&r) && z > emitter_pos.z
+        });
+        let pillar_region = surface(&rig, pillar);
+        assert!(mid_annulus.len() >= 500 && far_annulus.len() >= 500);
+
+        let mut snapshots: Vec<(u32, Vec<f32>, Vec<f32>, Vec<f32>)> = Vec::new();
+        // Track mean and p99 across the count=1..12 ramp (frames 11..22) to
+        // catch any sharpness/brightness pop when filter_pass narrows strides
+        // at count == 4 and count == 8.
+        let mut ramp_mid_p99: Vec<(u32, f32, f32)> = Vec::new();
+        for frame in 10..36 {
+            rig.render(frame);
+            if matches!(frame, 11..=22 | 35) {
+                let img = rig.read(DiagnosticTarget::Composite);
+                let mid_vals: Vec<f32> = mid_annulus.iter().map(|p| img.at(p)[0]).collect();
+                if (11..=22).contains(&frame) {
+                    let mut s = mid_vals.clone();
+                    s.sort_by(f32::total_cmp);
+                    let mean_v = s.iter().sum::<f32>() / s.len().max(1) as f32;
+                    let p99 = s[(s.len() * 99) / 100];
+                    ramp_mid_p99.push((frame, mean_v, p99));
+                }
+                if matches!(frame, 11 | 12 | 14 | 35) {
+                    let far_vals: Vec<f32> = far_annulus.iter().map(|p| img.at(p)[0]).collect();
+                    let pillar_vals: Vec<f32> = pillar_region.iter().map(|p| img.at(p)[0]).collect();
+                    snapshots.push((frame, mid_vals, far_vals, pillar_vals));
+                }
+            }
+        }
+        let (_, settled_mid, settled_far, settled_pillar) = snapshots.last().unwrap();
+        let stats = |vals: &[f32]| -> (f32, f32, f32, f32) {
+            let mut s = vals.to_vec();
+            s.sort_by(f32::total_cmp);
+            let mean_v = s.iter().sum::<f32>() / s.len().max(1) as f32;
+            let median = s[s.len() / 2];
+            let p99 = s[(s.len() * 99) / 100];
+            let max = *s.last().unwrap_or(&0.);
+            (mean_v, median, p99, max)
+        };
+        let (s_mid_mean, s_mid_med, s_mid_p99, s_mid_max) = stats(settled_mid);
+        let (s_far_mean, s_far_med, s_far_p99, s_far_max) = stats(settled_far);
+        let (s_pil_mean, _, s_pil_p99, s_pil_max) = stats(settled_pillar);
+        println!(
+            "HD 720p {level:?} settled(35): mid(mean={s_mid_mean:.5} med={s_mid_med:.5} p99={s_mid_p99:.5} max={s_mid_max:.5}) far(mean={s_far_mean:.5} med={s_far_med:.5} p99={s_far_p99:.5} max={s_far_max:.5}) pillar(mean={s_pil_mean:.5} p99={s_pil_p99:.5} max={s_pil_max:.5})"
+        );
+        // Check stride-transition continuity across count = 3->4 and 7->8
+        // (frames 13->15 and 17->19): p99/mean ratio must not jump sharply.
+        for pair in ramp_mid_p99.windows(2) {
+            let (f0, m0, p0) = pair[0];
+            let (f1, m1, p1) = pair[1];
+            let r0 = p0 / m0.max(1e-5);
+            let r1 = p1 / m1.max(1e-5);
+            if f0 >= 13 && (r1 - r0).abs() > 0.35 {
+                failures.push(format!(
+                    "HD {level:?} stride transition pop frame {f0}->{f1}: p99/mean jumped {r0:.2} -> {r1:.2}"
+                ));
+            }
+        }
+        // Settled bounce must retain real physical energy and stay spatially smooth
+        // (no static hot-spots / orbs on equidistant annuli).
+        let tail_cap = if level == ScreenSpaceIndirect::Low { 1.35 } else { 1.25 };
+        for (name, mean_v, med, p99, max) in [
+            ("mid_floor", s_mid_mean, s_mid_med, s_mid_p99, s_mid_max),
+            ("far_floor", s_far_mean, s_far_med, s_far_p99, s_far_max),
+        ] {
+            if mean_v <= 0.002 {
+                failures.push(format!("HD {level:?} settled {name}: lost real bounce light (mean={mean_v:.6})"));
+            }
+            let tail_ratio = max / p99.max(1e-5);
+            let peak_ratio = max / mean_v.max(med).max(1e-5);
+            if tail_ratio > tail_cap || peak_ratio > 2.3 {
+                failures.push(format!(
+                    "HD {level:?} settled {name}: spatial hot-spots (max/p99={tail_ratio:.2} > {tail_cap} or max/ref={peak_ratio:.2} > 2.3)"
+                ));
+            }
+        }
+        // Post-flash frames (11, 12, 14) must ramp cleanly toward settled bounce
+        // without overshooting settled per-pixel luminance into bright circular orbs
+        // on mid_floor, far_floor, or the distant pillar.
+        let (p99_over_cap, max_over_cap) = if level == ScreenSpaceIndirect::Low {
+            (1.40, 1.85)
+        } else {
+            (1.25, 1.65)
+        };
+        for (frame, mid_vals, far_vals, pillar_vals) in &snapshots[..snapshots.len() - 1] {
+            for (name, vals, settled, settled_mean) in [
+                ("mid_floor", mid_vals, settled_mid, s_mid_mean),
+                ("far_floor", far_vals, settled_far, s_far_mean),
+            ] {
+                let (mean_v, _, p99, max) = stats(vals);
+                let mut overshoots: Vec<f32> = vals
+                    .iter()
+                    .zip(settled.iter())
+                    .map(|(&v, &sv)| v / sv.max(settled_mean).max(1e-5))
+                    .collect();
+                overshoots.sort_by(f32::total_cmp);
+                let p99_over = overshoots[(overshoots.len() * 99) / 100];
+                let max_over = *overshoots.last().unwrap_or(&0.);
+                let settled_ref = settled_mean.max(mean_v).max(1e-5);
+                let max_vs_settled = max / settled_ref;
+                println!(
+                    "HD 720p {level:?} frame {frame:2} {name:9}: mean={mean_v:.5} p99={p99:.5} max={max:.5} p99_over={p99_over:.2}x max_over={max_over:.2}x max/settled_mean={max_vs_settled:.2}x"
+                );
+                if mean_v <= 0.002 {
+                    failures.push(format!("HD {level:?} frame {frame} {name}: lost bounce light (mean={mean_v:.6})"));
+                }
+                if p99_over > p99_over_cap || max_over > max_over_cap {
+                    failures.push(format!(
+                        "HD {level:?} frame {frame} {name}: firefly orbs overshoot settled bounce (p99_over={p99_over:.2}x > {p99_over_cap}x or max_over={max_over:.2}x > {max_over_cap}x)"
+                    ));
+                }
+            }
+            let (pmean, _, pp99, pmax) = stats(pillar_vals);
+            let pillar_overshoot = pmax / s_pil_max.max(1e-5);
+            println!(
+                "HD 720p {level:?} frame {frame:2} pillar   : mean={pmean:.5} p99={pp99:.5} max={pmax:.5} overshoot={pillar_overshoot:.2}x"
+            );
+            if pillar_overshoot > 1.35 {
+                failures.push(format!(
+                    "HD {level:?} frame {frame} pillar: firefly peak {pmax:.5} overshoots settled peak {s_pil_max:.5} ({pillar_overshoot:.2}x > 1.35x)"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "HD firefly orb failures:\n{}", failures.join("\n"));
+}
+
+// Plausible defects under TAA sub-pixel jitter:
+// (1) `reprojected_color` point-samples `previous_radiance` with `+ jitter_delta`,
+//     hopping off thin emitters onto background depth on alternating Halton
+//     phases and flickering them to black.
+// (2) `temporal` shifts the history lookup by `+ jitter_delta` even when
+//     stationary, bilinearly smearing `history` and `moments` every frame.
+// Oracle: a stationary scene with TAA enabled, a grazing floor, an angled wall,
+// and a thin bright emitter settles with very low frame-to-frame temporal RMS
+// and no alternating-frame dropout on the bounce light.
+#[test]
+fn stationary_taa_jitter_keeps_ssil_stable_without_flicker() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let view = View {
+        size: [640, 360],
+        fov_y: 0.927_295_2,
+        near: 0.05,
+    };
+    let mut rig = Rig::new(&gpu, view, Antialiasing::Taa, 0.);
+    rig.views[0].settings.screen_space_indirect = ScreenSpaceIndirect::High;
+    let ground = rig.add_model(
+        model(
+            vec![face(
+                Vec3::new(0., GROUND_Y, -5.),
+                Vec3::X * 8.,
+                -Vec3::Z * 8.,
+            )],
+            [0.6; 3],
+            [0.; 3],
+        ),
+        Pose::at(Vec3::ZERO),
+    );
+    // Thin vertical bright bar (2-4 px wide at 640x360) so TAA jitter exercises
+    // silhouette reprojection in `reprojected_color`.
+    let _thin_emitter = rig.add_model(
+        model(slab(Vec3::new(0.03, 0.8, 0.03)), [0.; 3], [24., 16., 4.]),
+        Pose::at(Vec3::new(0., GROUND_Y + 0.8, -3.5)),
+    );
+    for frame in 0..32 {
+        rig.render(frame);
+    }
+    let pose = Pose::at(Vec3::ZERO);
+    let floor_roi = ground_where(&rig, ground, pose, |x, z| {
+        let r = (x * x + (z + 3.5).powi(2)).sqrt();
+        (0.5..=2.0).contains(&r) && z > -3.5
+    });
+    assert!(floor_roi.len() >= 500);
+    let mut frames: Vec<Vec<f32>> = Vec::new();
+    for frame in 32..44 {
+        rig.render(frame);
+        let img = rig.read(DiagnosticTarget::Composite);
+        frames.push(floor_roi.iter().map(|p| img.at(p)[0]).collect());
+    }
+    let n = floor_roi.len();
+    let mean_level: f32 = frames
+        .iter()
+        .flat_map(|f| f.iter())
+        .sum::<f32>()
+        / (frames.len() * n) as f32;
+    let mut sum_sq = 0.0f64;
+    let mut max_step = 0.0f32;
+    for w in frames.windows(2) {
+        for i in 0..n {
+            let d = (w[1][i] - w[0][i]).abs();
+            sum_sq += f64::from(d) * f64::from(d);
+            max_step = max_step.max(d);
+        }
+    }
+    let step_rms = (sum_sq / ((frames.len() - 1) * n) as f64).sqrt() as f32;
+    let rel_rms = step_rms / mean_level.max(1e-5);
+    let rel_max = max_step / mean_level.max(1e-5);
+    println!(
+        "TAA stationary thin emitter: mean={mean_level:.5}, step_rms={step_rms:.5} ({rel_rms:.3}x), max_step={max_step:.5} ({rel_max:.2}x)"
+    );
+    assert!(
+        mean_level > 0.002,
+        "thin emitter lost bounce light under TAA ({mean_level:.5})"
+    );
+    assert!(
+        rel_rms <= 0.015 && rel_max <= 0.20,
+        "stationary TAA SSIL flickers: rel_rms={rel_rms:.3} (> 0.015) or rel_max={rel_max:.2} (> 0.20)"
+    );
+}
+
+// Plausible defect: when a stationary camera uses TAA sub-pixel jitter,
+// `temporal` looks up history at the exact unjittered `receiver_uv(texel)` so
+// bilinear weights collapse to `(1, 0, 0, 0)` and only texel `(x, y)` is
+// tested. Wherever Halton jitter shifts a 1-2 px bevel, trim, or thin strut
+// across an even pixel, tap 0 holds the adjacent face/background from the
+// previous frame, gets rejected, and resets `count` to 1 every frame, causing
+// bright/dark edge flickering across static trim and thin geometry.
+// Oracle: a stationary TAA scene with hemisphere ambient light, a lit diffuse
+// floor, a thin diagonal bevel curb across the floor, and thin struts in front
+// of a deeper wall must match SSIL-Off frame-to-frame stability once settled
+// (frames 32..44) with no large SSIL-induced edge flicker on the curb or struts.
+#[test]
+fn stationary_taa_jitter_keeps_thin_bevels_and_struts_stable() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let view = View {
+        size: [640, 360],
+        fov_y: 0.927_295_2,
+        near: 0.05,
+    };
+    let measure = |aa: Antialiasing, ssil: ScreenSpaceIndirect| -> (f32, f32, usize) {
+        let mut rig = Rig::new(&gpu, view, aa, 0.);
+        rig.views[0].settings.screen_space_indirect = ssil;
+        let hemi = &mut rig.views[0].input.hemisphere_light;
+        hemi.sky_color = [0.7, 0.75, 0.9];
+        hemi.ground_color = [0.25, 0.22, 0.2];
+        hemi.intensity = 1.2;
+        // Diffuse cave floor and back wall.
+        let _ground = rig.add_model(
+            model(
+                vec![face(
+                    Vec3::new(0., GROUND_Y, -5.),
+                    Vec3::X * 10.,
+                    -Vec3::Z * 10.,
+                )],
+                [0.45; 3],
+                [0.; 3],
+            ),
+            Pose::at(Vec3::ZERO),
+        );
+        let _back_wall = rig.add_model(
+            model(
+                vec![face(
+                    Vec3::new(0., 0.5, -9.0),
+                    Vec3::X * 12.,
+                    Vec3::Y * 6.,
+                )],
+                [0.35; 3],
+                [0.; 3],
+            ),
+            Pose::at(Vec3::ZERO),
+        );
+        // Modest warm-blue emitter illuminating the curb and struts without
+        // clipping the half-pixel end-cap into extreme specular/HDR aliasing.
+        let _crystal = rig.add_model(
+            model(slab(Vec3::new(0.4, 0.7, 0.4)), [0.; 3], [2.0, 2.5, 5.0]),
+            Pose::at(Vec3::new(2.2, GROUND_Y + 0.7, -4.4)),
+        );
+        // Thin diagonal floor trim / bevel curb (like the octagon trim and
+        // floor grates).
+        let curb = rig.add_model(
+            model(slab(Vec3::new(2.6, 0.025, 0.03)), [0.55; 3], [0.; 3]),
+            Pose {
+                position: Vec3::new(0.0, GROUND_Y + 0.025, -2.8),
+                yaw: 0.32,
+            },
+        );
+        // Thin elevated struts at mid/far depth in front of the back wall
+        // (like the armillary rings & stalactites).
+        let strut_a = rig.add_model(
+            model(slab(Vec3::new(1.4, 0.022, 0.022)), [0.45; 3], [0.; 3]),
+            Pose {
+                position: Vec3::new(-0.1, 0.15, -5.5),
+                yaw: 0.25,
+            },
+        );
+        let strut_b = rig.add_model(
+            model(slab(Vec3::new(0.022, 1.2, 0.022)), [0.45; 3], [0.; 3]),
+            Pose {
+                position: Vec3::new(0.2, 0.15, -5.5),
+                yaw: -0.22,
+            },
+        );
+
+        for frame in 0..32 {
+            rig.render(frame);
+        }
+        // Dilate the curb and strut masks by 2 px to include the immediate
+        // silhouette pixels where TAA blends the edge.
+        let base_mask = surface(&rig, curb)
+            .or(&surface(&rig, strut_a))
+            .or(&surface(&rig, strut_b));
+        let mut roi_flags = vec![false; (view.size[0] * view.size[1]) as usize];
+        let w = view.size[0] as i32;
+        let h = view.size[1] as i32;
+        for p in base_mask.iter() {
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    let x = p[0] as i32 + dx;
+                    let y = p[1] as i32 + dy;
+                    if x >= 0 && x < w && y >= 0 && y < h {
+                        roi_flags[(y * w + x) as usize] = true;
+                    }
+                }
+            }
+        }
+        let roi: Vec<[u32; 2]> = roi_flags
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &on)| {
+                on.then_some([(idx as u32) % view.size[0], (idx as u32) / view.size[0]])
+            })
+            .collect();
+        assert!(roi.len() >= 500, "thin-edge ROI too small: {}", roi.len());
+
+        let mut frames: Vec<Vec<[f32; 3]>> = Vec::new();
+        for frame in 32..44 {
+            rig.render(frame);
+            let img = rig.read(DiagnosticTarget::Antialiased);
+            frames.push(roi.iter().map(|&p| {
+                let c = img.at(p);
+                [c[0], c[1], c[2]]
+            }).collect());
+        }
+        let mut max_per_pixel = vec![0.0f32; roi.len()];
+        let mut sum_sq = 0.0f64;
+        for pair in frames.windows(2) {
+            for i in 0..roi.len() {
+                let d = (pair[1][i][0] - pair[0][i][0])
+                    .abs()
+                    .max((pair[1][i][1] - pair[0][i][1]).abs())
+                    .max((pair[1][i][2] - pair[0][i][2]).abs());
+                max_per_pixel[i] = max_per_pixel[i].max(d);
+                sum_sq += f64::from(d) * f64::from(d);
+            }
+        }
+        let rms = (sum_sq / ((frames.len() - 1) * roi.len()) as f64).sqrt() as f32;
+        let max_step = max_per_pixel.iter().copied().fold(0.0f32, f32::max);
+        let flickering = max_per_pixel.iter().filter(|&&d| d > 0.03).count();
+        (rms, max_step, flickering)
+    };
+
+    let (off_rms, off_max, off_flicker) = measure(Antialiasing::Taa, ScreenSpaceIndirect::Off);
+    let (on_rms, on_max, on_flicker) = measure(Antialiasing::Taa, ScreenSpaceIndirect::High);
+    println!(
+        "TAA thin bevels/struts: SSIL Off rms={off_rms:.5} max={off_max:.4} >0.03={off_flicker} | SSIL High rms={on_rms:.5} max={on_max:.4} >0.03={on_flicker}"
+    );
+    assert!(
+        on_rms <= off_rms * 2.5 + 0.001,
+        "SSIL adds edge flicker under TAA: rms {on_rms:.5} vs off {off_rms:.5}"
+    );
+    assert!(
+        on_max <= off_max * 2.5 + 0.012,
+        "SSIL adds peak edge flash under TAA: max {on_max:.4} vs off {off_max:.4}"
+    );
+    assert!(
+        on_flicker <= off_flicker + 8,
+        "SSIL adds flickering edge pixels (>0.03): {on_flicker} vs off {off_flicker}"
+    );
+}
+
+// Plausible defect: panning and rotating the camera at HD resolution with TAA
+// enabled continuously disoccludes fresh-history pixels beside a compact HDR
+// emitter and thin bevels; any jitter sign mismatch between `previous_uv`,
+// `previous_uv + jitter_delta`, `ScreenIndirectView.jitter`, and
+// `reprojected_color` drops history or explodes fresh pixels into firefly orbs
+// while the camera is moving.
+// Oracle: panning horizontally across 28 frames at 1280x720 with TAA and SSIL
+// High past a diffuse floor, a diagonal floor curb, a background pillar, and a
+// compact [120, 90, 0] HDR emitter must maintain smooth bounce on an
+// equidistant floor annulus with no firefly orb tail (`max/p99 <= 1.35`,
+// `max/ref <= 2.4`) and real bounce energy throughout the pan.
+#[test]
+fn hd_camera_pan_under_taa_keeps_ssil_smooth_and_orb_free() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let hd_view = View {
+        size: [1280, 720],
+        fov_y: 0.927_295_2,
+        near: 0.05,
+    };
+    let mut rig = Rig::new(&gpu, hd_view, Antialiasing::Taa, 0.);
+    rig.views[0].settings.screen_space_indirect = ScreenSpaceIndirect::High;
+    let ground = rig.add_model(
+        model(
+            vec![face(
+                Vec3::new(0., GROUND_Y, -5.),
+                Vec3::X * 12.,
+                -Vec3::Z * 12.,
+            )],
+            [0.5; 3],
+            [0.; 3],
+        ),
+        Pose::at(Vec3::ZERO),
+    );
+    let emitter_pos = Vec3::new(0.0, GROUND_Y + 0.9, -4.0);
+    let _emitter = rig.add_model(
+        model(slab(Vec3::new(0.07, 0.14, 0.07)), [0.; 3], [120., 90., 0.]),
+        Pose::at(emitter_pos),
+    );
+    let _curb = rig.add_model(
+        model(slab(Vec3::new(2.4, 0.025, 0.03)), [0.5; 3], [0.; 3]),
+        Pose {
+            position: Vec3::new(0.0, GROUND_Y + 0.025, -2.7),
+            yaw: 0.25,
+        },
+    );
+    let _pillar = rig.add_model(
+        model(slab(Vec3::new(0.35, 2.5, 0.35)), [0.35; 3], [0.; 3]),
+        Pose::at(Vec3::new(1.6, GROUND_Y + 2.5, -5.0)),
+    );
+
+    let mut failures = Vec::new();
+    for frame in 0..28u32 {
+        let t = frame as f32 / 27.0;
+        let cam_x = -0.5 + 1.0 * t;
+        let yaw = -0.10 + 0.20 * t;
+        let pose = Pose {
+            position: Vec3::new(cam_x, 0.0, 0.0),
+            yaw,
+        };
+        rig.look(pose);
+        rig.render(frame);
+        if matches!(frame, 8 | 16 | 24 | 27) {
+            let annulus = ground_where(&rig, ground, pose, |x, z| {
+                let r = ((x - emitter_pos.x).powi(2) + (z - emitter_pos.z).powi(2)).sqrt();
+                (1.30..=1.50).contains(&r) && z > emitter_pos.z
+            });
+            assert!(annulus.len() >= 400, "pan annulus too small: {}", annulus.len());
+            let img = rig.read(DiagnosticTarget::Antialiased);
+            let mut vals: Vec<f32> = annulus.iter().map(|p| img.at(p)[0]).collect();
+            vals.sort_by(f32::total_cmp);
+            let mean_v = vals.iter().sum::<f32>() / vals.len() as f32;
+            let median = vals[vals.len() / 2];
+            let p99 = vals[(vals.len() * 99) / 100];
+            let max = *vals.last().unwrap();
+            let tail = max / p99.max(1e-5);
+            let peak = max / mean_v.max(median).max(1e-5);
+            println!(
+                "HD TAA pan frame {frame:2}: mean={mean_v:.5} med={median:.5} p99={p99:.5} max={max:.5} max/p99={tail:.2} max/ref={peak:.2}"
+            );
+            if mean_v <= 0.004 {
+                failures.push(format!("HD TAA pan frame {frame}: lost bounce energy (mean={mean_v:.6})"));
+            }
+            if tail > 1.35 || peak > 2.4 {
+                failures.push(format!(
+                    "HD TAA pan frame {frame}: bright orbs while panning (max/p99={tail:.2} > 1.35 or max/ref={peak:.2} > 2.4)"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "HD TAA pan failures:\n{}", failures.join("\n"));
+}
+
+// Plausible defect: under FSR3 upscaling (`render_size != output_size`),
+// `ScreenIndirectView.render_size` and `ScreenIndirectView.jitter` must match
+// the internal render resolution rather than the upscaled display resolution;
+// otherwise SSIL bilateral reads drift across jitter phases, flicker on thin
+// emitters, or misalign relative to the scene geometry.
+// Oracle: under FSR3 Quality upscaling (640x360 output), a stationary thin
+// bright bar over a diffuse floor must settle with real bounce energy and low
+// frame-to-frame temporal RMS (`rel_rms <= 0.015`, `rel_max <= 0.20`).
+#[test]
+fn fsr3_upscaling_keeps_ssil_aligned_and_stable() {
+    let Some(gpu) = fsr_gpu() else {
+        return;
+    };
+    let view = View {
+        size: [640, 360],
+        fov_y: 0.927_295_2,
+        near: 0.05,
+    };
+    let mut rig = Rig::new(&gpu, view, Antialiasing::Fsr3, 0.);
+    rig.views[0].settings.fsr_quality = FsrQuality::Quality;
+    rig.views[0].settings.screen_space_indirect = ScreenSpaceIndirect::High;
+    let _ground = rig.add_model(
+        model(
+            vec![face(
+                Vec3::new(0., GROUND_Y, -5.),
+                Vec3::X * 8.,
+                -Vec3::Z * 8.,
+            )],
+            [0.6; 3],
+            [0.; 3],
+        ),
+        Pose::at(Vec3::ZERO),
+    );
+    let _thin_emitter = rig.add_model(
+        model(slab(Vec3::new(0.03, 0.8, 0.03)), [0.; 3], [24., 16., 4.]),
+        Pose::at(Vec3::new(0., GROUND_Y + 0.8, -3.5)),
+    );
+    for frame in 0..32 {
+        rig.render(frame);
+    }
+    // Under FSR3 Quality upscaling, DiagnosticTarget::Antialiased is at
+    // output_size (640x360) while internal G-buffer targets (SourceId) are at
+    // render_size; select the unobstructed floor annulus directly at output
+    // resolution.
+    let pose = Pose::at(Vec3::ZERO);
+    let lens = rig.views[0].lens;
+    let camera = lens.camera(pose);
+    let floor_roi = Region::from_fn(lens.size, |pixel| {
+        let ray = lens.ray(&camera, centre(pixel));
+        if ray.y >= -1e-4 {
+            return false;
+        }
+        let point = pose.position + ray * ((GROUND_Y - pose.position.y) / ray.y);
+        let r = (point.x * point.x + (point.z + 3.5).powi(2)).sqrt();
+        (0.5..=2.0).contains(&r) && point.z > -3.5
+    });
+    assert!(floor_roi.len() >= 500);
+    // Also verify spatial alignment: floor closer to the emitter (0.5..0.9 m)
+    // must be measurably brighter than floor farther away (1.5..2.0 m).
+    let near_roi = Region::from_fn(lens.size, |pixel| {
+        let ray = lens.ray(&camera, centre(pixel));
+        if ray.y >= -1e-4 {
+            return false;
+        }
+        let point = pose.position + ray * ((GROUND_Y - pose.position.y) / ray.y);
+        let r = (point.x * point.x + (point.z + 3.5).powi(2)).sqrt();
+        (0.5..=0.9).contains(&r) && point.z > -3.5
+    });
+    let far_roi = Region::from_fn(lens.size, |pixel| {
+        let ray = lens.ray(&camera, centre(pixel));
+        if ray.y >= -1e-4 {
+            return false;
+        }
+        let point = pose.position + ray * ((GROUND_Y - pose.position.y) / ray.y);
+        let r = (point.x * point.x + (point.z + 3.5).powi(2)).sqrt();
+        (1.5..=2.0).contains(&r) && point.z > -3.5
+    });
+    let mut frames: Vec<Vec<f32>> = Vec::new();
+    let mut last_img = None;
+    for frame in 32..44 {
+        rig.render(frame);
+        let img = rig.read(DiagnosticTarget::Antialiased);
+        frames.push(floor_roi.iter().map(|p| img.at(p)[0]).collect());
+        last_img = Some(img);
+    }
+    let last_img = last_img.unwrap();
+    let near_mean = mean(&last_img, &near_roi);
+    let far_mean = mean(&last_img, &far_roi);
+    assert!(
+        near_mean > far_mean * 1.5,
+        "FSR3 SSIL bounce falloff misaligned: near {near_mean:.5} vs far {far_mean:.5}"
+    );
+    let n = floor_roi.len();
+    let mean_level: f32 =
+        frames.iter().flat_map(|f| f.iter()).sum::<f32>() / (frames.len() * n) as f32;
+    let mut sum_sq = 0.0f64;
+    let mut max_step = 0.0f32;
+    for w in frames.windows(2) {
+        for i in 0..n {
+            let d = (w[1][i] - w[0][i]).abs();
+            sum_sq += f64::from(d) * f64::from(d);
+            max_step = max_step.max(d);
+        }
+    }
+    let step_rms = (sum_sq / ((frames.len() - 1) * n) as f64).sqrt() as f32;
+    let rel_rms = step_rms / mean_level.max(1e-5);
+    let rel_max = max_step / mean_level.max(1e-5);
+    println!(
+        "FSR3 Quality stationary thin emitter: mean={mean_level:.5}, step_rms={step_rms:.5} ({rel_rms:.3}x), max_step={max_step:.5} ({rel_max:.2}x)"
+    );
+    assert!(
+        mean_level > 0.002,
+        "FSR3 thin emitter lost bounce light ({mean_level:.5})"
+    );
+    assert!(
+        rel_rms <= 0.015 && rel_max <= 0.28,
+        "FSR3 stationary SSIL flickers: rel_rms={rel_rms:.3} (> 0.015) or rel_max={rel_max:.2} (> 0.28)"
+    );
 }

@@ -22,6 +22,7 @@ pub(crate) static SCREEN_INDIRECT_PASS: crate::shading::Module = crate::shading:
 /// The entry points its pipelines are created with.
 pub(crate) const CAPTURE_ENTRY: &str = "capture_radiance";
 pub(crate) const PREFILTER_ENTRY: &str = "prefilter_sources";
+pub(crate) const PREFILTER_COARSE_ENTRY: &str = "prefilter_sources_coarse";
 pub(crate) const GATHER_ENTRY: &str = "gather";
 pub(crate) const TEMPORAL_ENTRY: &str = "temporal";
 pub(crate) const FILTER_NEAR_ENTRY: &str = "filter_near";
@@ -84,6 +85,8 @@ pub(crate) struct KeptView {
     pub rotation: [[f32; 4]; 3],
     pub projection_scale: [f32; 2],
     pub render_size: [f32; 2],
+    pub jitter: [f32; 2],
+    pub padding: [f32; 2],
 }
 
 impl KeptView {
@@ -98,13 +101,17 @@ impl KeptView {
             }),
             projection_scale: [camera.projection.x_axis.x, camera.projection.y_axis.y],
             render_size: size.map(|extent| extent as f32),
+            jitter: camera.jitter,
+            padding: [0.; 2],
         }
     }
 }
 
-/// The bounce sources' levels (`SCREEN_INDIRECT_SOURCE_MIPS`): one for each
-/// level the march reads past the full-size targets.
-const SOURCE_MIPS: u32 = 4;
+/// The bounce sources' levels (`SCREEN_INDIRECT_SOURCE_MIPS`): seven levels
+/// (2×2 through 128×128 full-size pixels) so far march steps at 1080p–4K read
+/// step-width-matched area-averaged bounce sources without aliasing compact HDR
+/// emitters.
+const SOURCE_MIPS: u32 = 7;
 /// The level-0 texels the last level's texel is made of, a side.
 const SOURCE_FOOTPRINT: u32 = 1 << (SOURCE_MIPS - 1);
 
@@ -232,6 +239,7 @@ pub(crate) struct Inputs<'a> {
 struct Programs {
     capture: wgpu::ComputePipeline,
     prefilter: wgpu::ComputePipeline,
+    prefilter_coarse: wgpu::ComputePipeline,
     gather: wgpu::ComputePipeline,
     temporal: wgpu::ComputePipeline,
     filter_near: wgpu::ComputePipeline,
@@ -244,6 +252,7 @@ struct Programs {
 struct Groups {
     capture: [CachedGroup; 2],
     prefilter: [CachedGroup; 2],
+    prefilter_coarse: CachedGroup,
     gather: [CachedGroup; 2],
     temporal: [CachedGroup; 2],
     filter_near: [CachedGroup; 2],
@@ -290,6 +299,7 @@ impl Programs {
         Creation::array([
             pipeline(CAPTURE_ENTRY),
             pipeline(PREFILTER_ENTRY),
+            pipeline(PREFILTER_COARSE_ENTRY),
             pipeline(GATHER_ENTRY),
             pipeline(TEMPORAL_ENTRY),
             pipeline(FILTER_NEAR_ENTRY),
@@ -302,6 +312,7 @@ impl Programs {
             |[
                 capture,
                 prefilter,
+                prefilter_coarse,
                 gather,
                 temporal,
                 filter_near,
@@ -314,6 +325,7 @@ impl Programs {
                 let groups = Groups {
                     capture: [group(&capture), group(&capture)],
                     prefilter: [group(&prefilter), group(&prefilter)],
+                    prefilter_coarse: group(&prefilter_coarse),
                     gather: [group(&gather), group(&gather)],
                     temporal: [group(&temporal), group(&temporal)],
                     filter_near: [group(&filter_near), group(&filter_near)],
@@ -323,6 +335,7 @@ impl Programs {
                 Self {
                     capture,
                     prefilter,
+                    prefilter_coarse,
                     gather,
                     temporal,
                     filter_near,
@@ -342,13 +355,17 @@ impl ScreenIndirect {
     pub(crate) fn forget_inputs(&mut self) {
         if let Some(programs) = self.programs.ready_mut() {
             let groups = &mut programs.groups;
-            for group in std::iter::once(&mut groups.filter_mid)
-                .chain(&mut groups.capture)
-                .chain(&mut groups.prefilter)
-                .chain(&mut groups.gather)
-                .chain(&mut groups.temporal)
-                .chain(&mut groups.filter_near)
-                .chain(&mut groups.filter_far)
+            for group in [
+                &mut groups.prefilter_coarse,
+                &mut groups.filter_mid,
+            ]
+            .into_iter()
+            .chain(&mut groups.capture)
+            .chain(&mut groups.prefilter)
+            .chain(&mut groups.gather)
+            .chain(&mut groups.temporal)
+            .chain(&mut groups.filter_near)
+            .chain(&mut groups.filter_far)
             {
                 group.forget();
             }
@@ -535,6 +552,11 @@ impl ScreenIndirect {
         let params = || (0, self.params.as_entire_binding());
         let texture = |binding, view| (binding, wgpu::BindingResource::TextureView(view));
         let workgroups = targets.half.map(|extent| extent.div_ceil(8));
+        let source_extent = targets
+            .half
+            .map(|extent| extent.next_multiple_of(SOURCE_FOOTPRINT));
+        let prefilter_workgroups = source_extent.map(|extent| extent.div_ceil(8));
+        let coarse_workgroups = source_extent.map(|extent| (extent / 16).div_ceil(8));
         let groups = &mut programs.groups;
         let group = groups.prefilter[current].get(
             device,
@@ -551,7 +573,31 @@ impl ScreenIndirect {
                 texture(8, &targets.source_levels[3]),
             ],
         );
-        dispatch(encoder, &programs.prefilter, group, workgroups, timing);
+        dispatch(
+            encoder,
+            &programs.prefilter,
+            group,
+            prefilter_workgroups,
+            timing,
+        );
+        let group = groups.prefilter_coarse.get(
+            device,
+            "screen-space indirect coarse bounce sources",
+            &[
+                params(),
+                texture(9, &targets.source_levels[3]),
+                texture(5, &targets.source_levels[4]),
+                texture(6, &targets.source_levels[5]),
+                texture(7, &targets.source_levels[6]),
+            ],
+        );
+        dispatch(
+            encoder,
+            &programs.prefilter_coarse,
+            group,
+            coarse_workgroups,
+            timing,
+        );
         let group = groups.gather[current].get(
             device,
             "screen-space indirect gather",
@@ -814,7 +860,7 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 2] {
             "screen_indirect_pass",
             "ScreenIndirectView",
             KeptView,
-            [rotation, projection_scale, render_size]
+            [rotation, projection_scale, render_size, jitter, padding]
         ),
     ]
 }

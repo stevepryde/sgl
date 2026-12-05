@@ -63,11 +63,14 @@ struct ScreenIndirectView {
  rotation:mat3x3<f32>,
  projection_scale:vec2<f32>,
  render_size:vec2<f32>,
+ jitter:vec2<f32>,
+ padding:vec2<f32>,
 }
 // The point at `uv` (y down) and positive view depth `depth` of `view`, in
-// its view space. A centred projection: the feature runs under no other.
+// its view space, with its raster jitter removed. A centred projection: the
+// feature runs under no other.
 fn screen_indirect_position(view:ScreenIndirectView,uv:vec2<f32>,depth:f32)->vec3<f32> {
- let ndc=vec2(uv.x*2.-1.,1.-uv.y*2.);
+ let ndc=vec2(uv.x*2.-1.,1.-uv.y*2.)-view.jitter;
  return vec3(ndc/view.projection_scale*depth,-depth);
 }
 // Whether `other`, with `other_normal`, may stand for `position`, with
@@ -140,6 +143,11 @@ fn screen_indirect_taps(kept:texture_2d<u32>,view:ScreenIndirectView,uv:vec2<f32
 // `screen_indirect_taps`, with no light or coverage where `view_depth <= 0`
 // or no texel passes. Measured throughout: the pass reads this frame's kept
 // result.
+// Same-object depth tolerance used only as a fallback in `screen_indirect_read`
+// when all four strict-plane half-res taps fail on a 1-2 px bevel or thin strut:
+// tight (1% of view depth) so it never crosses a foreground/background gap or
+// opposing normal.
+const SCREEN_INDIRECT_BEVEL_DEPTH_TOLERANCE:f32=.01;
 fn screen_indirect_read(kept:texture_2d<u32>,view:ScreenIndirectView,pixel_xy:vec2<f32>,view_depth:f32,normal:vec3<f32>)->ScreenIndirect {
  let nothing=ScreenIndirect(vec3(0.),0.,true);
  if view_depth<=0. {
@@ -150,7 +158,43 @@ fn screen_indirect_read(kept:texture_2d<u32>,view:ScreenIndirectView,pixel_xy:ve
   return nothing;
  }
  let position=screen_indirect_position(view,uv,view_depth);
- let taps=screen_indirect_taps(kept,view,uv,position,view.rotation*normal);
- // A coverage is a share of the hemisphere, whatever the texels hold.
- return ScreenIndirect(taps.value.rgb,clamp(taps.value.a,0.,1.),true);
+ let view_normal=view.rotation*normal;
+ let taps=screen_indirect_taps(kept,view,uv,position,view_normal);
+ if taps.weight>0. {
+  // A coverage is a share of the hemisphere, whatever the texels hold.
+  return ScreenIndirect(taps.value.rgb,clamp(taps.value.a,0.,1.),true);
+ }
+ // Fallback for 1-2 px bevels and trims whose strict tangent plane misses all
+ // four surrounding even-pixel receivers: accept same-depth, same-hemisphere
+ // taps weighted by bilinear weight and normal alignment so thin bevels do not
+ // flash to unoccluded ambient on alternating TAA jitter phases.
+ let size=vec2<i32>(textureDimensions(kept));
+ let at=(uv*view.render_size-.5)*.5;
+ let base=vec2<i32>(floor(at));
+ let f=at-floor(at);
+ let weights=vec4((1.-f.x)*(1.-f.y),f.x*(1.-f.y),(1.-f.x)*f.y,f.x*f.y);
+ var value=vec4(0.);
+ var weight=0.;
+ for (var i=0u;i<SCREEN_INDIRECT_TAPS;i++) {
+  let texel=screen_indirect_tap(base,i);
+  if any(texel<vec2(0)) || any(texel>=size) || weights[i]<=0. {
+   continue;
+  }
+  let tap=screen_indirect_unpack(textureLoad(kept,texel,0));
+  if tap.count<=0. {
+   continue;
+  }
+  let ndotn=dot(view_normal,tap.normal);
+  if ndotn<0. || abs(tap.depth-view_depth)>SCREEN_INDIRECT_BEVEL_DEPTH_TOLERANCE*view_depth {
+   continue;
+  }
+  let w=weights[i]*(ndotn+0.1);
+  value+=tap.value*w;
+  weight+=w;
+ }
+ if weight<=0. {
+  return nothing;
+ }
+ let fallback=value/weight;
+ return ScreenIndirect(fallback.rgb,clamp(fallback.a,0.,1.),true);
 }

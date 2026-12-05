@@ -63,8 +63,9 @@ const SCREEN_INDIRECT_SECTORS: u32 = 32u;
 const SCREEN_INDIRECT_THICKNESS: f32 = 1.0;
 // The bounce sources' mip levels and the coarsest level a sample reads:
 // level 0 reads the full-size targets, levels 1..=SCREEN_INDIRECT_LAST_MIP
-// read the bounce sources' SCREEN_INDIRECT_SOURCE_MIPS levels.
-const SCREEN_INDIRECT_SOURCE_MIPS: u32 = 4u;
+// read the bounce sources' SCREEN_INDIRECT_SOURCE_MIPS levels (2x2 through
+// 128x128 full-size pixels).
+const SCREEN_INDIRECT_SOURCE_MIPS: u32 = 7u;
 const SCREEN_INDIRECT_LAST_MIP: u32 = SCREEN_INDIRECT_SOURCE_MIPS;
 // The power a slice's sample spacing takes (xegtao_sample_s): XeGTAO's and
 // Bevy's 2, which sets the samples densest by the receiver, where a
@@ -141,7 +142,8 @@ fn floor_log2(x: f32) -> i32 {
     return i32((bitcast<u32>(x) & 0x7F800000u) >> 23u) - 127;
 }
 fn vec3_to_rgb9e5(rgb_in: vec3<f32>) -> u32 {
-    let rgb = clamp(rgb_in, vec3(0.0), vec3(MAX_RGB9E5));
+    let finite = select(vec3(0.0), rgb_in, rgb_in > vec3(0.0));
+    let rgb = min(finite, vec3(MAX_RGB9E5));
     let maxrgb = max(rgb.r, max(rgb.g, rgb.b));
     var exp_shared = max(-RGB9E5_EXP_BIAS - 1, floor_log2(maxrgb)) + 1 + RGB9E5_EXP_BIAS;
     var denom = exp2(f32(exp_shared - RGB9E5_EXP_BIAS - RGB9E5_MANTISSA_BITS));
@@ -226,6 +228,9 @@ fn sky_source() -> Source {
 fn pack_source(source: Source) -> vec4<u32> {
     return vec4(vec3_to_rgb9e5(source.color), pack2x16snorm(gbuffer_octahedral_encode(source.normal)), bitcast<u32>(source.depth), pack2x16unorm(source.at));
 }
+fn unpack_source(packed: vec4<u32>) -> Source {
+    return Source(rgb9e5_to_vec3(packed.x), bitcast<f32>(packed.z), gbuffer_octahedral_decode(unpack2x16snorm(packed.y)), unpack2x16unorm(packed.w));
+}
 // Captures this frame's lit colour (shared-exponent RGB9E5) and view depth
 // after opaque lighting so the next frame can gather same-frame SSIL before
 // its lighting pass (as Godot SSIL, SSRT3 and Wicked SSGI read last frame's
@@ -247,7 +252,9 @@ fn capture_radiance(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // Reprojects the previous finished frame's captured lit radiance onto
 // full-size pixel `q` at current view depth `z` via the G-buffer's motion,
-// returning zero where the surface was off-screen or disoccluded.
+// using a depth-validated 2x2 bilinear footprint so sub-pixel TAA jitter or
+// motion across thin emitters never flickers them to black, returning zero
+// where the surface was off-screen or disoccluded.
 fn reprojected_color(q: vec2<i32>, z: f32) -> vec3<f32> {
     let vel = textureLoad(motion, q, 0);
     let expected_depth = z + vel.z;
@@ -255,13 +262,39 @@ fn reprojected_color(q: vec2<i32>, z: f32) -> vec3<f32> {
     if vel.w <= 0.0 || expected_depth <= 0.0 || any(prev_uv < vec2(0.0)) || any(prev_uv > vec2(1.0)) {
         return vec3(0.0);
     }
-    let prev_q = clamp(vec2<i32>(prev_uv * vec2<f32>(p.size)), vec2(0), vec2<i32>(p.size) - 1);
-    let prev = textureLoad(previous_radiance, prev_q, 0);
-    let prev_z = bitcast<f32>(prev.y);
-    if prev_z >= SCREEN_INDIRECT_SKY_DEPTH || abs(prev_z - expected_depth) > SCREEN_INDIRECT_RADIANCE_DEPTH_TOLERANCE * expected_depth {
+    let last = vec2<i32>(p.size) - 1;
+    let tolerance = SCREEN_INDIRECT_RADIANCE_DEPTH_TOLERANCE * expected_depth;
+    let pos = prev_uv * vec2<f32>(p.size) - 0.5;
+    let base = vec2<i32>(floor(pos));
+    let f = pos - floor(pos);
+    if all(f == vec2(0.0)) {
+        let prev = textureLoad(previous_radiance, clamp(base, vec2(0), last), 0);
+        let prev_z = bitcast<f32>(prev.y);
+        if prev_z >= SCREEN_INDIRECT_SKY_DEPTH || abs(prev_z - expected_depth) > tolerance {
+            return vec3(0.0);
+        }
+        return rgb9e5_to_vec3(prev.x);
+    }
+    let weights = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+    var color = vec3(0.0);
+    var weight = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        let w = weights[i];
+        if w <= 0.0 {
+            continue;
+        }
+        let tap = clamp(base + vec2(i32(i & 1u), i32(i >> 1u)), vec2(0), last);
+        let prev = textureLoad(previous_radiance, tap, 0);
+        let prev_z = bitcast<f32>(prev.y);
+        if prev_z < SCREEN_INDIRECT_SKY_DEPTH && abs(prev_z - expected_depth) <= tolerance {
+            color += w * rgb9e5_to_vec3(prev.x);
+            weight += w;
+        }
+    }
+    if weight <= 0.0 {
         return vec3(0.0);
     }
-    return rgb9e5_to_vec3(prev.x);
+    return color / weight;
 }
 
 // The source of full-size pixel `q`.
@@ -380,6 +413,44 @@ fn prefilter_sources(@builtin(global_invocation_id) id: vec3<u32>, @builtin(loca
         source = merge_tile(local.xy, 4u);
         if all(id.xy / 8u < textureDimensions(sources_out3)) {
             textureStore(sources_out3, id.xy / 8u, pack_source(source));
+        }
+    }
+}
+fn coarse_child(q: vec2<i32>, last: vec2<i32>) -> Source {
+    return unpack_source(textureLoad(sources, clamp(q, vec2(0), last), 0));
+}
+// Builds levels 4, 5 and 6 (32x32, 64x64 and 128x128 full-size pixels) from
+// level 3 (bound at `sources`) through the same workgroup reduction.
+@compute @workgroup_size(8, 8)
+fn prefilter_sources_coarse(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_id) local: vec3<u32>) {
+    let last = vec2<i32>(textureDimensions(sources)) - 1;
+    let q = vec2<i32>(id.xy * 2u);
+    var source = merge_sources(array(
+        coarse_child(q, last),
+        coarse_child(q + vec2(1, 0), last),
+        coarse_child(q + vec2(0, 1), last),
+        coarse_child(q + vec2(1, 1), last),
+    ));
+    if all(id.xy < textureDimensions(sources_out0)) {
+        textureStore(sources_out0, id.xy, pack_source(source));
+    }
+    source_tile[local.x][local.y] = source;
+    workgroupBarrier();
+    if all(local.xy % vec2(2u) == vec2(0u)) {
+        source = merge_tile(local.xy, 1u);
+        if all(id.xy / 2u < textureDimensions(sources_out1)) {
+            textureStore(sources_out1, id.xy / 2u, pack_source(source));
+        }
+    }
+    workgroupBarrier();
+    if all(local.xy % vec2(2u) == vec2(0u)) {
+        source_tile[local.x][local.y] = source;
+    }
+    workgroupBarrier();
+    if all(local.xy % vec2(4u) == vec2(0u)) {
+        source = merge_tile(local.xy, 2u);
+        if all(id.xy / 4u < textureDimensions(sources_out2)) {
+            textureStore(sources_out2, id.xy / 4u, pack_source(source));
         }
     }
 }
@@ -897,14 +968,28 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocat
     let q = vec2<i32>(receiver_pixel(id.xy));
     let velocity = textureLoad(motion, q, 0);
     let expected_depth = packed.w + velocity.z;
-    let previous_uv = receiver_uv(texel) - velocity.xy + p.jitter_delta;
-    // No history behind the previous camera or off its screen (SI-4), as a
-    // fragment's read (screen_indirect_read).
+    // Sample history on the unjittered motion grid so stationary pixels stay
+    // locked 1:1 to their own half-res texel without TAA jitter smearing, while
+    // unprojecting the current sample at `previous_uv + p.jitter_delta` against
+    // `kept_view` (which undoes previous jitter) for exact plane similarity.
+    let previous_uv = receiver_uv(texel) - velocity.xy;
     let on_screen = all(previous_uv >= vec2(0.0)) && all(previous_uv <= vec2(1.0));
     if p.reset == 0u && velocity.w > 0.0 && expected_depth > 0.0 && on_screen {
         let world_normal = gbuffer_base_normal(textureLoad(normals, q, 0));
-        let previous = screen_indirect_position(kept_view, previous_uv, expected_depth);
-        let taps = screen_indirect_taps(kept, kept_view, previous_uv, previous, kept_view.rotation * world_normal);
+        let previous_normal = kept_view.rotation * world_normal;
+        let previous = screen_indirect_position(kept_view, previous_uv + p.jitter_delta, expected_depth);
+        var taps = screen_indirect_taps(kept, kept_view, previous_uv, previous, previous_normal);
+        // When stationary, `previous_uv` hits the exact 1:1 half-res texel
+        // (weights = (1, 0, 0, 0)) with zero bilinear smearing; if TAA jitter
+        // shifted a thin bevel or silhouette edge across `receiver_pixel(id)`,
+        // fall back to the 2x2 bracket around the true previous jittered UV so
+        // static edges keep their history instead of resetting to count = 1.
+        if taps.weight <= 0.0 {
+            let jittered_uv = previous_uv + p.jitter_delta;
+            if all(jittered_uv >= vec2(0.0)) && all(jittered_uv <= vec2(1.0)) {
+                taps = screen_indirect_taps(kept, kept_view, jittered_uv, previous, previous_normal);
+            }
+        }
         if taps.weight > 0.0 {
             // What was kept beside the result, from the texels its read
             // took, at their weights.
@@ -927,7 +1012,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocat
             // of values of variance v has variance v * r / (2 - r), and the
             // mean of n of them v / n.
             var fast = mix(kept.fast, wide_mean, SCREEN_INDIRECT_FAST_RATE);
-            if !apart_from_all {
+            if !apart_from_all && kept_count >= 2.0 {
                 let samples = worth / (SCREEN_INDIRECT_FAST_RATE / (2.0 - SCREEN_INDIRECT_FAST_RATE) + 1.0 / max(kept_count, 1.0));
                 let apart = chart_deviations(fast, kept.slow, kept.variance, samples);
                 let rejected = clamp((max(apart.x, apart.y) - SCREEN_INDIRECT_WARNING_DEVIATIONS) / (SCREEN_INDIRECT_ACTION_DEVIATIONS - SCREEN_INDIRECT_WARNING_DEVIATIONS), 0.0, 1.0);
@@ -992,7 +1077,42 @@ fn tap_offset(tap: u32) -> vec2<i32> {
 fn inside(texel: vec2<i32>) -> bool {
     return all(texel >= vec2(0)) && all(texel < vec2<i32>(p.half_size));
 }
-// The filter's pass `index` at `texel`, its taps 1 << `index` texels apart.
+fn clamp_firefly(tap_light: vec4<f32>, here: Guide, other: Guide) -> vec4<f32> {
+    // Suppress isolated HDR fireflies before the 3-pass à-trous wavelet
+    // spreads them into circular glowing orbs, preserving chromaticity and
+    // leaving history_out unbiased. At fresh history (count < 8), taking the
+    // larger of `here` and `other`'s 5x5 neighbourhood means avoids crushing
+    // isolated 1-hit texels whose own self-excluded mean is zero, while
+    // capping the allowed deviation term prevents heavy-tailed Bernoulli(p)
+    // emitters (std/mean = 1/sqrt(p) >> 1) from blowing `mean + 2*dev` wide
+    // open. Once settled (count >= 8), it blends back to `other.mean + 2*dev`
+    // so small-emitter energy stays preserved.
+    let tap_luma = luminance(tap_light.rgb);
+    let settle = clamp((min(here.count, other.count) - 1.0) / 7.0, 0.0, 1.0);
+    let fresh_mean = max(other.mean.x, here.mean.x);
+    let fresh_max = fresh_mean + SCREEN_INDIRECT_FIREFLY_DEVIATIONS * min(other.deviation.x, 0.5 * fresh_mean) + SCREEN_INDIRECT_HALF_STEP * fresh_mean + 1e-4;
+    let settled_max = other.mean.x + SCREEN_INDIRECT_FIREFLY_DEVIATIONS * other.deviation.x + SCREEN_INDIRECT_HALF_STEP * other.mean.x + 1e-4;
+    let max_luma = mix(fresh_max, settled_max, settle);
+    if tap_luma > max_luma {
+        return vec4(tap_light.rgb * (max_luma / tap_luma), tap_light.a);
+    }
+    return tap_light;
+}
+fn weight_5(d: i32) -> f32 {
+    let a = abs(d);
+    if a == 0 {
+        return 0.375;
+    }
+    if a == 1 {
+        return 0.25;
+    }
+    return 0.0625;
+}
+// The filter's pass `index` at `texel`, its taps 1 << `index` texels apart
+// once accumulated, widening smoothly when history is fresh (count < 4) on
+// high-resolution views so post-flash and disoccluded texels distribute sparse
+// bounce energy over their same-plane neighbourhood instead of blooming into
+// circular dots.
 fn filter_pass(texel: vec2<i32>, index: u32) -> Filtered {
     let here = unpack_guide(textureLoad(guide, texel, 0));
     if here.receiver.w >= SCREEN_INDIRECT_SKY_DEPTH {
@@ -1000,9 +1120,38 @@ fn filter_pass(texel: vec2<i32>, index: u32) -> Filtered {
     }
     let center = receiver_at(texel, here.receiver);
     let scale = SCREEN_INDIRECT_FILTER_DEVIATIONS * pow(SCREEN_INDIRECT_FILTER_REDUCTION, f32(index));
-    let stride = i32(1u << index);
+    let hd_view = max(p.half_size.x, p.half_size.y) >= 240u;
+    let fresh = hd_view && here.count < 4.0;
     var light = vec4(0.0);
     var weight = 0.0;
+    if index == 0u && fresh {
+        for (var dy = -2; dy <= 2; dy++) {
+            let wy = weight_5(dy);
+            for (var dx = -2; dx <= 2; dx++) {
+                let at = texel + vec2(dx, dy);
+                if !inside(at) {
+                    continue;
+                }
+                let other = unpack_guide(textureLoad(guide, at, 0));
+                if other.receiver.w >= SCREEN_INDIRECT_SKY_DEPTH {
+                    continue;
+                }
+                let tolerance = scale * max(here.deviation, other.deviation) + SCREEN_INDIRECT_HALF_STEP * max(here.mean, other.mean) + 1e-6;
+                let apart = abs(other.mean - here.mean) / tolerance;
+                let w = weight_5(dx) * wy * alike(center, receiver_at(at, other.receiver)) * exp(-apart.x - apart.y);
+                let tap_light = clamp_firefly(textureLoad(filter_light, at, 0), here, other);
+                light += w * tap_light;
+                weight += w;
+            }
+        }
+        return Filtered(light / weight, here);
+    }
+    var stride = i32(1u << index);
+    if fresh {
+        stride *= 2;
+    } else if hd_view && here.count < 8.0 && index > 0u {
+        stride = select(6, 3, index == 1u);
+    }
     for (var tap = 0u; tap < SCREEN_INDIRECT_FILTER_TAPS; tap++) {
         let at = texel + tap_offset(tap) * stride;
         if !inside(at) {
@@ -1019,14 +1168,7 @@ fn filter_pass(texel: vec2<i32>, index: u32) -> Filtered {
         let w = kernel(tap) * alike(center, receiver_at(at, other.receiver)) * exp(-apart.x - apart.y);
         var tap_light = textureLoad(filter_light, at, 0);
         if index == 0u {
-            // Suppress isolated single-texel HDR fireflies before the 3-pass
-            // à-trous wavelet spreads them into circular glowing dots,
-            // preserving chromaticity and leaving history_out unbiased.
-            let tap_luma = luminance(tap_light.rgb);
-            let max_luma = other.mean.x + SCREEN_INDIRECT_FIREFLY_DEVIATIONS * other.deviation.x + SCREEN_INDIRECT_HALF_STEP * other.mean.x + 1e-4;
-            if tap_luma > max_luma {
-                tap_light = vec4(tap_light.rgb * (max_luma / tap_luma), tap_light.a);
-            }
+            tap_light = clamp_firefly(tap_light, here, other);
         }
         light += w * tap_light;
         weight += w;
