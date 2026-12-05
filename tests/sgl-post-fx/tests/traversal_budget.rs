@@ -36,9 +36,11 @@ fn rays_that_run_out_of_lookups_miss() {
 fn regression(@builtin(global_invocation_id) id: vec3<u32>) {
     let origin = vec3<f32>(select(0.25, 0.999, id.x == 5u), 0.5, 0.5);
     let direction = vec3<f32>(0.5, 0.01, 0.05);
+    let ray_dir_ws = normalize(direction);
+    let receiver_normal_ws = LoadNormalWS(vec2<i32>(origin.xy * 64.0));
     var valid = false;
-    let hit = HierarchicalRaymarch(origin, direction, vec2<f32>(64.0), 0, id.x, &valid);
-    let confidence = ValidateHit(hit, origin.xy, normalize(direction), vec2<f32>(64.0), g_SSRAttribs.DepthBufferThickness);
+    let hit = HierarchicalRaymarch(origin, direction, ray_dir_ws, vec2<f32>(64.0), 0, id.x, &valid);
+    let confidence = ValidateHit(hit, origin.xy, receiver_normal_ws, ray_dir_ws, vec2<f32>(64.0), g_SSRAttribs.DepthBufferThickness);
     results[id.x * 2u] = vec4<f32>(hit, select(0.0, 1.0, valid));
     let accepted = select(0.0, confidence, valid);
     let radiance = LoadRadiance(vec2<i32>(hit.xy * 64.0));

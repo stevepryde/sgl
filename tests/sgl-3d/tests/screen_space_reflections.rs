@@ -21,11 +21,22 @@ const SIZE: [u32; 2] = [480, 320];
 /// A device, or `None` after printing why. `SGL_REQUIRE_GPU` turns the skip
 /// into a failure.
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    device_with_fsr(false)
+}
+
+fn device_with_fsr(fsr: bool) -> Option<(wgpu::Device, wgpu::Queue)> {
     let required = std::env::var("SGL_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0");
     let result = pollster::block_on(wgpu::Instance::default().request_adapter(&Default::default()))
         .map_err(|e| e.to_string())
         .and_then(|adapter| {
+            let required_features = if fsr {
+                sgl_3d::graphics_device::features(&adapter)
+                    | sgl_3d::graphics_device::fsr_features(&adapter)
+            } else {
+                wgpu::Features::empty()
+            };
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features,
                 required_limits: sgl_3d::graphics_device::limits(&adapter),
                 ..Default::default()
             }))
@@ -237,7 +248,34 @@ impl Frames {
         ssr: bool,
         size: [u32; 2],
     ) -> Option<Self> {
-        let (device, queue) = device()?;
+        Self::with_models_device(device()?, world, models, environment, ssr, size)
+    }
+
+    fn with_models_fsr(
+        world: Asset,
+        models: Vec<Asset>,
+        environment: EnvironmentMap,
+        ssr: bool,
+        size: [u32; 2],
+    ) -> Option<Self> {
+        Self::with_models_device(
+            device_with_fsr(true)?,
+            world,
+            models,
+            environment,
+            ssr,
+            size,
+        )
+    }
+
+    fn with_models_device(
+        (device, queue): (wgpu::Device, wgpu::Queue),
+        world: Asset,
+        models: Vec<Asset>,
+        environment: EnvironmentMap,
+        ssr: bool,
+        size: [u32; 2],
+    ) -> Option<Self> {
         let mut scene = Scene::new(&device, &queue);
         let world = scene.add_asset(&device, &queue, world).unwrap().model;
         scene
@@ -350,6 +388,48 @@ impl Frames {
             pixels.iter().flatten().all(|v| v.is_finite()),
             "composition must stay finite"
         );
+        pixels
+    }
+
+    /// Final 8-bit display output (post-TAA/FSR3), row-major.
+    fn output_rgba(&self) -> Vec<[u8; 4]> {
+        let texture = self.output.texture();
+        let [width, height] = [texture.width(), texture.height()];
+        let row = (width * 4).div_ceil(256) * 256;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("output readback"),
+            size: u64::from(row * height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(height),
+                },
+            },
+            texture.size(),
+        );
+        self.queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |result| result.unwrap());
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let bytes = slice.get_mapped_range().unwrap();
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        for y in 0..height as usize {
+            let start = y * row as usize;
+            for x in 0..width as usize {
+                let i = start + x * 4;
+                pixels.push([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+            }
+        }
         pixels
     }
 
@@ -1465,4 +1545,286 @@ fn crystal_stationary_floor_stability_and_departure_under_taa_jitter() {
             "crystal reflection failed to clear after departure (r={floor_roughness:.2}): {after_mean:.4}"
         );
     }
+}
+
+/// DFX-69: Crystal SSR preserves perpendicular contact reflections within 2 px
+/// of a shoreline/wall seam and passes through back-facing horizontal terrace
+/// top faces at mip 0 so stepped voxel geometry reflects continuously without
+/// sky gaps between blocks.
+#[test]
+fn crystal_reflects_shoreline_contact_and_stepped_terraces_without_gaps() {
+    let size = [256, 160];
+    let mut floor_mat = material([0.95, 0.95, 0.95, 1.], 1., 0.0);
+    floor_mat.double_sided = false;
+    let mut wall_mat = material([0.0, 0.0, 0.0, 1.], 0., 1.0);
+    wall_mat.unlit = true;
+    wall_mat.base = [2.0, 2.0, 2.0, 1.];
+    wall_mat.double_sided = false;
+
+    // Mirror floor y = 0 from z = 4 to z = -4, meeting a 2-step staircase:
+    // Step 1: low 0.15 m vertical shore lip at z = -4 (y = 0..0.15), horizontal
+    // top ledge y = 0.15 (z = -4..-5.0, normal +Y — back-facing to upward
+    // reflection rays).
+    // Step 2: vertical wall at z = -5.0 (y = 0.15..2.0, normal +Z).
+    let floor_quad = quad(
+        [
+            Vec3::new(-6., 0., 4.),
+            Vec3::new(6., 0., 4.),
+            Vec3::new(6., 0., -4.),
+            Vec3::new(-6., 0., -4.),
+        ],
+        Vec3::Y,
+        0,
+    );
+    let step1_wall = quad(
+        [
+            Vec3::new(-6., 0.0, -4.0),
+            Vec3::new(6., 0.0, -4.0),
+            Vec3::new(6., 0.15, -4.0),
+            Vec3::new(-6., 0.15, -4.0),
+        ],
+        Vec3::Z,
+        1,
+    );
+    let step1_top = quad(
+        [
+            Vec3::new(-6., 0.15, -4.0),
+            Vec3::new(6., 0.15, -4.0),
+            Vec3::new(6., 0.15, -5.0),
+            Vec3::new(-6., 0.15, -5.0),
+        ],
+        Vec3::Y,
+        1,
+    );
+    let step2_wall = quad(
+        [
+            Vec3::new(-6., 0.15, -5.0),
+            Vec3::new(6., 0.15, -5.0),
+            Vec3::new(6., 2.0, -5.0),
+            Vec3::new(-6., 2.0, -5.0),
+        ],
+        Vec3::Z,
+        1,
+    );
+    let world_asset = Asset {
+        meshes: vec![floor_quad, step1_wall, step1_top, step2_wall],
+        materials: vec![floor_mat, wall_mat],
+        images: Vec::new(),
+        rig: Default::default(),
+        ignored: Vec::new(),
+        lights: Default::default(),
+        instanced: Vec::new(),
+    };
+
+    let Some(mut frames) = Frames::new(world_asset, environment(0.0), true, size) else {
+        return;
+    };
+    frames.settings.reflection_method = settings::ReflectionMethod::Crystal;
+    frames.settings.screen_space_reflections = settings::ScreenSpaceReflections::Full;
+    frames.settings.antialiasing = settings::Antialiasing::Off;
+    frames.resize(size);
+    let eye = Vec3::new(0., 1.2, 2.5);
+    let target_pt = Vec3::new(0., 0.1, -4.5);
+    frames.input.camera.eye = eye;
+    frames.input.camera.view = camera::rh::view::look_at_mat4(eye, target_pt, Vec3::Y);
+    frames.render(8, true);
+
+    let composite = frames.composite();
+    let cx = size[0] / 2;
+    // Project the shoreline seam (0, 0, -4) into pixel Y.
+    let vp = frames.input.camera.projection * frames.input.camera.view;
+    let seam_clip = vp * Vec3::new(0., 0., -4.).extend(1.);
+    let seam_ndc_y = seam_clip.y / seam_clip.w;
+    let seam_y = ((0.5 - 0.5 * seam_ndc_y) * size[1] as f32).ceil() as u32;
+
+    // 1. Immediately below the seam (1..=3 px), the perpendicular contact
+    //    reflection must hit the bright step instead of dropping to black sky
+    //    from an unconditional 2 px self-reflection rejection.
+    let contact_min = (seam_y..=(seam_y + 2))
+        .map(|y| luminance(composite[(y * size[0] + cx) as usize]))
+        .fold(f32::INFINITY, f32::min);
+    eprintln!("crystal shoreline contact (seam_y={seam_y}): min_luma={contact_min:.4}");
+    assert!(
+        contact_min > 0.5,
+        "crystal dropped shoreline contact reflection within 2px of seam (seam_y={seam_y}, min_luma={contact_min:.4})"
+    );
+
+    // 2. Across the next 20 rows below the seam (spanning Step 1, the
+    //    horizontal top ledge, and Step 2), there must be zero black gaps
+    //    caused by stopping on the back-facing horizontal ledge.
+    let mut gap_rows = Vec::new();
+    for y in seam_y..(seam_y + 20) {
+        let luma = luminance(composite[(y * size[0] + cx) as usize]);
+        if luma < 0.5 {
+            gap_rows.push((y, luma));
+        }
+    }
+    eprintln!("crystal stepped terrace reflection gap rows in [seam_y..+20): {gap_rows:?}");
+    assert!(
+        gap_rows.is_empty(),
+        "crystal left sky gaps between reflected terraced steps: {gap_rows:?}"
+    );
+}
+
+/// U-12 / M-11: A blended receiver (water-like transmissive surface with
+/// `receives_screen_space_reflections: true` and `keeps_specular: true`) owns
+/// its depth and motion vectors in `receiver_fs` and must not permanently mark
+/// FSR3's reactive mask, so stationary water and its shoreline remain
+/// temporally stable under FSR3 NativeAa while departing reflections still
+/// clear cleanly.
+#[test]
+fn blended_receiver_is_temporally_stable_under_fsr3_and_clears_on_departure() {
+    let size = [256, 160];
+    let mut seabed_mat = material([0.08, 0.14, 0.16, 1.], 0., 0.9);
+    seabed_mat.unlit = true;
+    let mut water_mat = material([0.06, 0.18, 0.24, 0.6], 0., 0.0);
+    water_mat.transmission = 0.75;
+    water_mat.thickness = 1.0;
+    water_mat.ior = 1.333;
+    water_mat.alpha = sgl_3d::AlphaMode::Blend {
+        receives_screen_space_reflections: true,
+        keeps_specular: true,
+    };
+    let mut wall_mat = material([1.6, 1.4, 1.0, 1.], 0., 1.0);
+    wall_mat.unlit = true;
+
+    let seabed = quad(
+        [
+            Vec3::new(-8., -1.5, 4.),
+            Vec3::new(8., -1.5, 4.),
+            Vec3::new(8., -1.5, -16.),
+            Vec3::new(-8., -1.5, -16.),
+        ],
+        Vec3::Y,
+        0,
+    );
+    let water = quad(
+        [
+            Vec3::new(-8., 0., 4.),
+            Vec3::new(8., 0., 4.),
+            Vec3::new(8., 0., -8.),
+            Vec3::new(-8., 0., -8.),
+        ],
+        Vec3::Y,
+        1,
+    );
+    let wall = Asset {
+        meshes: vec![quad(
+            [
+                Vec3::new(-4., 0., -8.),
+                Vec3::new(4., 0., -8.),
+                Vec3::new(4., 3., -8.),
+                Vec3::new(-4., 3., -8.),
+            ],
+            Vec3::Z,
+            0,
+        )],
+        materials: vec![wall_mat],
+        images: Vec::new(),
+        rig: Default::default(),
+        ignored: Vec::new(),
+        lights: Default::default(),
+        instanced: Vec::new(),
+    };
+    let world_asset = Asset {
+        meshes: vec![seabed, water],
+        materials: vec![seabed_mat, water_mat],
+        images: Vec::new(),
+        rig: Default::default(),
+        ignored: Vec::new(),
+        lights: Default::default(),
+        instanced: Vec::new(),
+    };
+
+    let Some(mut frames) =
+        Frames::with_models_fsr(world_asset, vec![wall], environment(0.25), true, size)
+    else {
+        return;
+    };
+    let wall_model = frames.models[0];
+    let wall_instance = frames
+        .scene
+        .add_instance(
+            &frames.device,
+            &frames.queue,
+            shown(wall_model),
+            Mobility::Static,
+        )
+        .unwrap();
+    frames.settings.antialiasing = settings::Antialiasing::Fsr3;
+    frames.settings.fsr_quality = settings::FsrQuality::NativeAa;
+    frames.settings.reflection_method = settings::ReflectionMethod::Crystal;
+    frames.settings.screen_space_reflections = settings::ScreenSpaceReflections::Full;
+    frames.resize(size);
+    if frames.view.antialiasing_in_effect(&frames.settings) != settings::Antialiasing::Fsr3 {
+        eprintln!("skipping: FSR3 does not run on this adapter");
+        return;
+    }
+
+    let eye = Vec3::new(0., 1.1, 2.0);
+    let target_pt = Vec3::new(0., 0.1, -8.0);
+    frames.input.camera.eye = eye;
+    frames.input.camera.view = camera::rh::view::look_at_mat4(eye, target_pt, Vec3::Y);
+    frames.render(24, true);
+
+    let mut snaps: Vec<Vec<[u8; 4]>> = Vec::with_capacity(12);
+    for _ in 0..12 {
+        frames.render(1, false);
+        snaps.push(frames.output_rgba());
+    }
+    let mut max_ptp = 0u8;
+    let mut gt12 = 0usize;
+    let mut sum_sq = 0.0f64;
+    let mut count = 0usize;
+    // Lower half covers the water surface and shoreline reflection.
+    for y in (size[1] / 2 + 4)..(size[1] - 4) {
+        for x in 16..(size[0] - 16) {
+            let idx = (y * size[0] + x) as usize;
+            let mut d = 0u8;
+            for c in 0..3 {
+                let lo = snaps.iter().map(|s| s[idx][c]).min().unwrap();
+                let hi = snaps.iter().map(|s| s[idx][c]).max().unwrap();
+                d = d.max(hi - lo);
+            }
+            max_ptp = max_ptp.max(d);
+            if d > 12 {
+                gt12 += 1;
+            }
+            sum_sq += f64::from(d) * f64::from(d);
+            count += 1;
+        }
+    }
+    let rms = (sum_sq / count as f64).sqrt();
+    eprintln!(
+        "blended receiver FSR3 NativeAa stability: max_ptp={max_ptp}, gt12={gt12}, rms={rms:.3}"
+    );
+    assert!(
+        gt12 == 0 && rms < 2.0,
+        "blended receiver jittered under FSR3 NativeAa: max_ptp={max_ptp}, gt12={gt12}, rms={rms:.3}"
+    );
+
+    // Confirm the reflection is present before departure and clears after hiding the wall.
+    let probe_idx = ((size[1] * 3 / 4) * size[0] + size[0] / 2) as usize;
+    let before_luma = snaps.last().unwrap()[probe_idx][0];
+    frames
+        .scene
+        .set_instance(
+            &frames.queue,
+            wall_instance,
+            InstanceState {
+                model: wall_model,
+                pose: Mat4::IDENTITY,
+                visible: false,
+                capture_visible: false,
+            },
+        )
+        .unwrap();
+    frames.render(6, false);
+    let after = frames.output_rgba();
+    let after_luma = after[probe_idx][0];
+    eprintln!("blended receiver FSR3 departure: before_r={before_luma}, after_r={after_luma}");
+    assert!(
+        before_luma > after_luma.saturating_add(15),
+        "expected reflected wall to clear after departure: before_r={before_luma}, after_r={after_luma}"
+    );
 }

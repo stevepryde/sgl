@@ -176,8 +176,20 @@ fn IsBehindSurfaceThickness(Position: vec3<f32>, SurfaceDepth: f32) -> bool
     return distance(SurfaceVS, RayVS) * (1.0 / (SurfaceVS.z + FLT_EPS)) >= g_SSRAttribs.DepthBufferThickness;
 }
 
+// PROVENANCE.md DFX-69: whether a non-background depth cell faces away from the ray
+// (dot(HitNormalWS, RayDirectionWS) > 0), which ValidateHit rejects. Passing through at the most
+// detailed mip lets reflection rays over stepped geometry (e.g. horizontal voxel top faces)
+// continue to the front-facing vertical step behind them instead of falling back to the sky.
+fn IsBackFacingSurface(SurfaceDepth: f32, TexelCoords: vec2<i32>, RayDirectionWS: vec3<f32>) -> bool
+{
+    if (IsBackground(SurfaceDepth)) {
+        return false;
+    }
+    return dot(LoadNormalWS(TexelCoords), RayDirectionWS) > 0.0;
+}
+
 // Requires origin and direction of the ray to be in screen space [0, 1] x [0, 1]
-fn HierarchicalRaymarch(Origin: vec3<f32>, Direction: vec3<f32>, ScreenSize: vec2<f32>, MostDetailedMip: i32, MaxTraversalIntersections: u32, ValidHit: ptr<function, bool>) -> vec3<f32>
+fn HierarchicalRaymarch(Origin: vec3<f32>, Direction: vec3<f32>, RayDirectionWS: vec3<f32>, ScreenSize: vec2<f32>, MostDetailedMip: i32, MaxTraversalIntersections: u32, ValidHit: ptr<function, bool>) -> vec3<f32>
 {
     let InvDirection = vec3<f32>(
                     select(FLT_MAX, 1.0 / Direction.x, Direction.x != 0.0),
@@ -231,7 +243,7 @@ fn HierarchicalRaymarch(Origin: vec3<f32>, Direction: vec3<f32>, ScreenSize: vec
         let SurfaceDepth = LoadDepthHierarchy(vec2<i32>(CurrentMipPosition), CurrentMip);
 
         // DFX-18: as Godot's hierarchical SSR does, a ray behind the surface by more than the
-        // thickness passes behind it to the next cell at the same mip instead of ending there.
+        // thickness passes through to the next cell at the same mip instead of ending there.
         if (CurrentMip == MostDetailedMip && IsBehindSurfaceThickness(Position, SurfaceDepth))
         {
             var XYPlane = floor(CurrentMipPosition) + FloorOffset;
@@ -251,6 +263,20 @@ fn HierarchicalRaymarch(Origin: vec3<f32>, Direction: vec3<f32>, ScreenSize: vec
         if (!SkippedTile && IsBackground(SurfaceDepth)) {
             Position.z = DepthFarPlane;
             break;
+        }
+
+        // If the ray would terminate at the most detailed mip on a back-facing surface that
+        // ValidateHit rejects (whether entering from in front or behind), step past this cell
+        // instead of ending on a guaranteed miss.
+        if (!SkippedTile && CurrentMip == MostDetailedMip && IsBackFacingSurface(SurfaceDepth, vec2<i32>(ScreenSize * Position.xy), RayDirectionWS))
+        {
+            var XYPlane = floor(CurrentMipPosition) + FloorOffset;
+            XYPlane = XYPlane * InvCurrentMipResolution + UVOffset;
+            let T = XYPlane * InvDirection.xy - Origin.xy * InvDirection.xy;
+            CurrentT = min(T.x, T.y);
+            Position = Origin + CurrentT * Direction;
+            Idx += 1u;
+            continue;
         }
 
         // Don't increase mip further than this because we did not generate it
@@ -278,9 +304,9 @@ fn CalculateEdgeVignette(Hit: vec2<f32>, ScreenSize: vec2<f32>) -> f32
 }
 
 #if SSR_OPTION_PREVIOUS_FRAME
-fn ValidateHit(Hit: vec3<f32>, HitPrev: vec2<f32>, ScreenCoordUV: vec2<f32>, RayDirectionWS: vec3<f32>, ScreenSize: vec2<f32>, DepthBufferThickness: f32) -> f32
+fn ValidateHit(Hit: vec3<f32>, HitPrev: vec2<f32>, ScreenCoordUV: vec2<f32>, ReceiverNormalWS: vec3<f32>, RayDirectionWS: vec3<f32>, ScreenSize: vec2<f32>, DepthBufferThickness: f32) -> f32
 #else
-fn ValidateHit(Hit: vec3<f32>, ScreenCoordUV: vec2<f32>, RayDirectionWS: vec3<f32>, ScreenSize: vec2<f32>, DepthBufferThickness: f32) -> f32
+fn ValidateHit(Hit: vec3<f32>, ScreenCoordUV: vec2<f32>, ReceiverNormalWS: vec3<f32>, RayDirectionWS: vec3<f32>, ScreenSize: vec2<f32>, DepthBufferThickness: f32) -> f32
 #endif
 {
     // Reject hits outside the view frustum
@@ -288,14 +314,14 @@ fn ValidateHit(Hit: vec3<f32>, ScreenCoordUV: vec2<f32>, RayDirectionWS: vec3<f3
         return 0.0;
     }
 
-    // Reject the hit if we didn't advance the ray significantly to avoid immediate self reflection
-    let ManhattanDist = abs(Hit.xy - ScreenCoordUV);
-    if (ManhattanDist.x < (2.0f / ScreenSize.x) && ManhattanDist.y < (2.0f / ScreenSize.y)) {
+    // Never self-reflect the origin texel itself.
+    let OriginTexel = vec2<i32>(ScreenSize * ScreenCoordUV);
+    let TexelCoords = vec2<i32>(ScreenSize * Hit.xy);
+    if (all(TexelCoords == OriginTexel)) {
         return 0.0;
     }
 
     // Don't lookup radiance from the background.
-    let TexelCoords = vec2<i32>(ScreenSize * Hit.xy);
     let SurfaceDepth = LoadDepthHierarchy(TexelCoords, 0);
 
     if (IsBackground(SurfaceDepth)) {
@@ -305,6 +331,15 @@ fn ValidateHit(Hit: vec3<f32>, ScreenCoordUV: vec2<f32>, RayDirectionWS: vec3<f3
     // We check if we hit the surface from the back, these should be rejected.
     let HitNormalWS = LoadNormalWS(TexelCoords);
     if (dot(HitNormalWS, RayDirectionWS) > 0.0) {
+        return 0.0;
+    }
+
+    // PROVENANCE.md DFX-69: reject near-origin hits only on the same plane to avoid immediate
+    // self-reflection, while keeping genuine contact reflections against adjacent angled surfaces
+    // (such as a vertical or sloped shore wall meeting horizontal water).
+    let ManhattanDist = abs(Hit.xy - ScreenCoordUV);
+    if (ManhattanDist.x < (2.0f / ScreenSize.x) && ManhattanDist.y < (2.0f / ScreenSize.y)
+        && dot(HitNormalWS, ReceiverNormalWS) > 0.9) {
         return 0.0;
     }
 
@@ -460,16 +495,16 @@ fn ComputeIntersectionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let RayDirectionWS = (cbCameraAttribs.g_CurrCamera.mViewInv * vec4<f32>(RayDirectionVS.xyz, 0.0)).xyz;
 
     var ValidHit = false;
-    let SurfaceHitSS = HierarchicalRaymarch(RayOriginSS, RayDirectionSS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, MostDetailedMip, g_SSRAttribs.MaxTraversalIntersections, &ValidHit);
+    let SurfaceHitSS = HierarchicalRaymarch(RayOriginSS, RayDirectionSS, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, MostDetailedMip, g_SSRAttribs.MaxTraversalIntersections, &ValidHit);
     let SurfaceHitVS = ScreenXYDepthToViewSpace(SurfaceHitSS, cbCameraAttribs.g_CurrCamera.mProj);
 
 #if SSR_OPTION_PREVIOUS_FRAME
     let Motion = LoadMotion(vec2<i32>(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy * SurfaceHitSS.xy));
     let SurfaceHitSSPrev = SurfaceHitSS.xy - Motion;
-    let Confidence = select(0.0, ValidateHit(SurfaceHitSS, SurfaceHitSSPrev, ScreenCoordUV, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, g_SSRAttribs.DepthBufferThickness), ValidHit);
+    let Confidence = select(0.0, ValidateHit(SurfaceHitSS, SurfaceHitSSPrev, ScreenCoordUV, NormalWS, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, g_SSRAttribs.DepthBufferThickness), ValidHit);
     let ReflectionRadiance = select(vec3<f32>(0.0, 0.0, 0.0), LoadRadiance(vec2<i32>(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy * SurfaceHitSSPrev)), Confidence > 0.0f);
 #else
-    let Confidence = select(0.0, ValidateHit(SurfaceHitSS, ScreenCoordUV, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, g_SSRAttribs.DepthBufferThickness), ValidHit);
+    let Confidence = select(0.0, ValidateHit(SurfaceHitSS, ScreenCoordUV, NormalWS, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, g_SSRAttribs.DepthBufferThickness), ValidHit);
     let ReflectionRadiance = select(vec3<f32>(0.0, 0.0, 0.0), LoadRadiance(vec2<i32>(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy * SurfaceHitSS.xy)), Confidence > 0.0f);
 #endif
 

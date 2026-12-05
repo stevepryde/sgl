@@ -373,18 +373,18 @@ fn blended_reflectance(s:Surface)->f32 {
 // The temporal masks (view::targets::mask_targets): AMD's FSR documentation
 // (FidelityFX SDK 1.1.4, MIT, see LICENSE-amd-fidelityfx.txt,
 // docs/techniques/super-resolution-upscaler.md 131-132, 172, "Reactive
-// mask") asks that alpha-blended surfaces write their alpha as reactivity
-// (172: those that write motion vectors too), capped at 0.9
-// (temporal_reactive): the share of the pixel's light their motion vectors
-// do not describe. Receivers, which write their own depth and motion
-// (receiver_fs), mark it as the others do: what the pixel shows through
-// them follows no motion vector. A blended surface writes the share
-// of the pixel's light it gives itself (BlendedColor.own), its alpha
-// unless it is transmissive or keeps its specular. AMD's FSR sample writes
-// a translucent surface's alpha as its transparency and composition
-// (framework/rendermodules/translucency/shaders/translucencyps.hlsl); a
-// blended surface writes its coverage, the whole of a transmissive one's
-// pixel, whose refracted light follows no motion vector.
+// mask") asks that alpha-blended surfaces without their own depth and motion
+// write their alpha as reactivity, capped at 0.9 (temporal_reactive), and
+// AMD's sample writes alpha as transparency and composition
+// (framework/rendermodules/translucency/shaders/translucencyps.hlsl). A
+// blended receiver that owns the surface at its pixel (depth equal to
+// blended_surface_depth) already wrote its own depth and unjittered motion in
+// receiver_fs (M-12) and leaves both masks unmarked so FSR3 accumulation and
+// TAA's still-pixel hold remain intact across water and glass surfaces and
+// their 3x3 shorelines (U-12); any non-receiver blended surface, or a receiver
+// behind the nearest receiver, writes the share of the pixel's light it gives
+// itself (BlendedColor.own) as reactivity and its coverage as transparency and
+// composition.
 struct BlendedMasked {
  @location(0) color:vec4<f32>,
  @location(1) reactive:vec4<f32>,
@@ -392,7 +392,11 @@ struct BlendedMasked {
 }
 @fragment fn blended_masked_fs(i:Fragment,@builtin(front_facing) front:bool)->BlendedMasked {
  let blended=blended_color(i,front);
- return BlendedMasked(blended.color,temporal_reactive(blended.own),blended.coverage);
+ let receives=(material.flags&MATERIAL_RECEIVES_SCREEN_SPACE_REFLECTIONS)!=0u;
+ let owns_surface=receives && textureLoad(blended_surface_depth,vec2<i32>(i.clip.xy),0)==i.clip.z;
+ let reactive=select(temporal_reactive(blended.own),vec4(0.),owns_surface);
+ let composition=select(blended.coverage,0.,owns_surface);
+ return BlendedMasked(blended.color,reactive,composition);
 }
 // The temporal transparency and composition mask over an opaque or masked
 // surface whose shading changes in this frame where its geometry stands

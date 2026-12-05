@@ -78,11 +78,13 @@ contract a game follows:
   displaces its vertices and reads no time, they re-arm antialiasing across
   the view (M-9). Change `FrameInput::visibility_mask` only when the content
   changes: each change re-arms antialiasing across the view (F-10).
-- Expect surfaces under blended materials, blended sprites, glow, mist,
+- Expect surfaces under non-receiver blended materials, blended sprites, glow, mist,
   heat distortion and
   materials whose normal layers move or whose shader reads the time never to
   reach antialiasing's resting stability: they are marked as changing every
-  frame (M-11, M-16, M-17a to M-17c, M-22). Set a masked sprite batch's
+  frame (M-11, M-16, M-17a to M-17c, M-22). Blended receivers that own the
+  surface depth and motion at their pixel (`M-12`) leave both temporal masks
+  unmarked (U-12). Set a masked sprite batch's
   sprites only when they change (M-21). Set a shader's parameters and an
   instance's shader data only when they change: each change marks the
   material's surfaces for that frame (M-16); writing the values in effect
@@ -446,11 +448,11 @@ Geometry, the sky and blended receivers write unjittered motion into the G-buffe
 
 #### M-11 Blended surfaces write masks, not motion
 
-- **Rule.** Blended and transmissive surfaces that are not receivers write no depth and no motion, so their pixels reproject by the opaque surface behind. While the frame has the temporal masks, each blended draw, receivers included (U-12), writes reactive = its own share capped at 0.9, where its own share is its coverage less what it transmits and, for a material that keeps its specular, 1 − (1 − that) × (1 − its mean split-sum reflectance); and transparency and composition = its coverage (its alpha when blended, the whole pixel when transmissive). Transparency and composition accumulate as m × (1 − mask) + mask; reactivity as the same union in units of the cap, r + mask × (1 − r / 0.9), so a pixel's reactivity never exceeds 0.9 (U-10). The masks are cleared in each frame that binds them (F-15).
-- **Raised by.** Every blended or transmissive surface drawn, moving or not, the opaque meshes of an instance its material override fades among them (`Scene::set_instance_material_override`).
-- **Stays triggered while.** The surface is on screen: a still window is marked every frame, so TAA rectifies at its pixels in proportion to the marks and never fully settles there; FSR treats it as AMD documents.
-- **Source.** AMD FidelityFX SDK 1.1.4 FSR documentation (reactive mask: alpha for alpha-blended objects, at most about 0.9) and sample (`translucencyps.hlsl`; the union, `fsrapirendermodule.cpp`), Filament's blending. Code: `shading/geometry.wgsl` (`blended_color`, `blended_masked_fs`), `shading/temporal_masks.wgsl` (`temporal_reactive`), `view/targets.rs` (`mask_targets`).
-- **Guard.** `blended_surfaces_leave_depth_and_motion_unchanged`, `blended_surfaces_write_fsrs_masks` (`stages/transparent/blended_tests.rs`); `overlapping_reactive_writers_stay_within_amds_cap`, `a_receiver_marks_the_masks_as_a_blended_surface_does` (`stages/transparent/composition_tests.rs`).
+- **Rule.** Blended and transmissive surfaces that are not receivers write no depth and no motion, so their pixels reproject by the opaque surface behind. While the frame has the temporal masks, each non-receiver blended draw—and any receiver behind the nearest receiver at its pixel (`blended_surface_depth != i.clip.z`)—writes reactive = its own share capped at 0.9, where its own share is its coverage less what it transmits and, for a material that keeps its specular, 1 − (1 − that) × (1 − its mean split-sum reflectance); and transparency and composition = its coverage (its alpha when blended, the whole pixel when transmissive). A blended receiver that owns the surface at its pixel already wrote its own depth and unjittered motion in `receiver_fs` (M-12) and writes 0 to both masks (U-12). Transparency and composition accumulate as m × (1 − mask) + mask; reactivity as the same union in units of the cap, r + mask × (1 − r / 0.9), so a pixel's reactivity never exceeds 0.9 (U-10). The masks are cleared in each frame that binds them (F-15).
+- **Raised by.** Every non-receiver blended or transmissive surface drawn, moving or not, the opaque meshes of an instance its material override fades among them (`Scene::set_instance_material_override`), and any receiver drawn behind a nearer receiver.
+- **Stays triggered while.** The surface is on screen: a still non-receiver window is marked every frame, so TAA rectifies at its pixels in proportion to the marks and never fully settles there; FSR treats it as AMD documents.
+- **Source.** AMD FidelityFX SDK 1.1.4 FSR documentation (reactive mask: alpha for alpha-blended objects without their own motion, at most about 0.9) and sample (`translucencyps.hlsl`; the union, `fsrapirendermodule.cpp`), Filament's blending; surface-owning receiver exemption per U-12. Code: `shading/geometry.wgsl` (`blended_color`, `blended_masked_fs`), `shading/temporal_masks.wgsl` (`temporal_reactive`), `view/targets.rs` (`mask_targets`).
+- **Guard.** `blended_surfaces_leave_depth_and_motion_unchanged`, `blended_surfaces_write_fsrs_masks` (`stages/transparent/blended_tests.rs`); `overlapping_reactive_writers_stay_within_amds_cap`, `a_surface_owning_receiver_leaves_masks_clear_while_receivers_behind_it_mark_them` (`stages/transparent/composition_tests.rs`).
 - **Status.** Rule.
 
 #### M-16 Surfaces whose shading changes where they stand still are marked 1
@@ -1517,23 +1519,14 @@ binds none, and FSR3 reads AMD's zero default for both, which is the same input 
   in `crates/sgl-3d/src/stages/transparent/composition_tests.rs`.
 - **Status.** Rule.
 
-#### U-12 Blended receivers mark reactivity
+#### U-12 Surface-owning blended receivers leave temporal masks clear
 
-- **Rule.** Blended surfaces write reactive and T&C (M-11), receivers included, although a receiver writes its own
-  depth and motion (M-12): what the pixel shows through a receiver, and its traced reflection, follow no motion
-  vector, and AMD asks alpha-blended objects to write motion vectors and their alpha as reactivity both. FSR3
-  then weakens their history as U-43 says.
-- **Raised by.** Glass, canopies and water made `Blend` receivers.
-- **Stays triggered while.** A receiver is on screen, e.g. the followed vehicle's glass made a receiver.
-- **Source.** AMD FidelityFX SDK 1.1.4 `super-resolution-upscaler.md` 172 ("all opaque, alpha-tested and
-  alpha-blended objects should write their motion vectors… For alpha-blended objects it is also strongly advised
-  that the alpha value of each covered pixel is stored to the corresponding pixel in the reactive mask") and 131
-  (T&C for highly reflective surfaces); the sample's translucency (`translucencyps.hlsl`) for T&C. Code:
-  `crates/sgl-3d/src/shading/geometry.wgsl` (`blended_masked_fs`).
-- **Guard.** `a_receiver_marks_the_masks_as_a_blended_surface_does` in
-  `crates/sgl-3d/src/stages/transparent/composition_tests.rs`; `blended_surfaces_write_fsrs_masks` in
-  `crates/sgl-3d/src/stages/transparent/blended_tests.rs`.
-- **Status.** Rule (settled from O-5 by the 2026-11-18 history audit).
+- **Rule.** A blended receiver that owns the surface at its pixel (`blended_surface_depth == i.clip.z`) already wrote its own depth and unjittered motion vectors in `receiver_fs` (M-12) and writes 0 to both the reactive and transparency-and-composition masks in `blended_masked_fs`. Marking reactive up to 0.9 (especially with `keeps_specular`, where grazing Fresnel approaches the cap) collapses FSR3's accumulation counter to ~0.037 (U-43, U-46) and dilates 3×3 across shorelines, producing permanent Halton-phase jitter across stationary water and its shore, while marking T&C disables TAA's resting hold (T-25) over the same 3×3 footprint. Non-receiver blended surfaces and any receiver behind the nearest receiver still mark both masks (M-11). FSR3's automatic shading-change detector and YCoCg variance clipping continue to clear departing reflections and refracted changes.
+- **Raised by.** Glass, canopies and water made `Blend` receivers (`receives_screen_space_reflections: true`).
+- **Stays triggered while.** Nothing: surface-owning receivers accumulate normally like opaque reflective surfaces.
+- **Source.** SGL3D's own, revising the 2026-11-18 O-5 settlement after measuring permanent Halton jitter on stationary water and shorelines under FSR3 NativeAa and TAA. Code: `crates/sgl-3d/src/shading/geometry.wgsl` (`blended_masked_fs`).
+- **Guard.** `a_surface_owning_receiver_leaves_masks_clear_while_receivers_behind_it_mark_them` in `crates/sgl-3d/src/stages/transparent/composition_tests.rs`; `blended_receiver_is_temporally_stable_under_fsr3_and_clears_on_departure` in `tests/sgl-3d/tests/screen_space_reflections.rs`.
+- **Status.** Rule.
 
 #### U-13 Glow reactivity by its displayed light
 
@@ -2136,8 +2129,10 @@ rejection repeats (R-16, R-29).
 
 #### R-17 Crystal hit confidence
 
-- **Rule.** A ray's confidence is 0 when its hit lies outside the viewport, within 2 pixels of
-  its origin on both axes, on background, on a back face, or it ran out of lookups, left the
+- **Rule.** A ray's confidence is 0 when its hit lies outside the viewport, on the origin texel,
+  within 2 pixels of its origin on both axes on a coplanar surface (`dot(HitNormalWS, ReceiverNormalWS) > 0.9`, DFX-69),
+  on background, on a back face (at mip 0 `HierarchicalRaymarch` passes through back-facing cells
+  within the traversal budget, DFX-69), or it ran out of lookups, left the
   viewport or reached the far plane (DFX-22, DFX-26, DFX-38, DFX-61), or its normal's squared
   length is more than 0.1 from 1 (DFX-52). Otherwise it is
   (1 − smoothstep(0, `DepthBufferThickness` 0.025, distance / view z))² times an edge vignette
@@ -2147,9 +2142,10 @@ rejection repeats (R-16, R-29).
 - **Stays triggered while.** Hits that sit in the vignette or thickness band fluctuate under
   jitter, and the box clamp follows them.
 - **Source.** AMD SSSR `ValidateHit` through DiligentFX, faithful, plus DFX-18, 22, 26, 38, 41,
-  52, 58, 61. Code: `SSR_ComputeIntersection.wgsl` (`ValidateHit`, `ComputeIntersectionPS`).
+  52, 58, 61, 69. Code: `SSR_ComputeIntersection.wgsl` (`ValidateHit`, `HierarchicalRaymarch`, `ComputeIntersectionPS`).
 - **Guard.** `rays_that_run_out_of_lookups_miss`, `zero_normals_report_a_miss`,
-  `half_resolution_keeps_one_pixel_mirror_strips_beside_rough_surfaces`.
+  `half_resolution_keeps_one_pixel_mirror_strips_beside_rough_surfaces`,
+  `crystal_reflects_shoreline_contact_and_stepped_terraces_without_gaps`.
 - **Status.** Rule.
 
 #### R-18 Screen-space traces read this frame's radiance

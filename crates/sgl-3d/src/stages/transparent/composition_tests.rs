@@ -1026,20 +1026,26 @@ fn overlapping_reactive_writers_stay_within_amds_cap() {
     );
 }
 
-// Settles O-5 (specs/sgl3d-history.md, U-12). Plausible defect: a blended
-// receiver of screen-space reflections, which writes its own depth and
-// motion (M-12), is exempted from the reactive mask, or marks it otherwise
-// than a blended surface that writes none. The oracle is AMD's FSR
-// documentation (super-resolution-upscaler.md 172): alpha-blended objects
-// should write their motion vectors and, besides, store their alpha in the
-// reactive mask, since what shows through them follows another motion; and
-// its sample's translucency writes alpha as transparency and composition.
-// A receiver of alpha 0.4 and a plain blended square of alpha 0.4 both read
-// (0.4, 0.4). Geometry as in `overlapping_reactive_writers_stay_within_amds_cap`:
-// squares 0.2 m from their centre at 2 m, centred at (-0.6, 0.4) and
-// (0.6, 0.4), about columns 14.4 and 49.6 and row 20.3.
+// Guards U-12 / M-11 (`specs/sgl3d-history.md`). Plausible defect: a blended
+// receiver of screen-space reflections that owns the surface at its pixel
+// (having written its own depth and motion in `receiver_fs`, M-12) still marks
+// the reactive or transparency-and-composition masks every frame, collapsing
+// FSR3 accumulation and disabling TAA's resting hold across the entire water
+// surface and its 3x3 shoreline; or conversely a second receiver behind the
+// nearest receiver (which did not write depth/motion) goes unmarked.
+//
+// Geometry as in `overlapping_reactive_writers_stay_within_amds_cap`:
+// - Left (-0.6, 0.4): a single receiver at z=-2 (alpha 0.4) -> owns surface,
+//   reads (0.0, 0.0) at (14, 20).
+// - Right (0.6, 0.4): a plain non-receiver blended square at z=-2 (alpha 0.4)
+//   -> writes no motion, reads (0.4, 0.4) at (50, 20).
+// - Bottom (0.0, -0.5): a nearest receiver at z=-2 (alpha 0.4) in front of a
+//   second receiver at z=-2.5 (alpha 0.4, scaled 1.25x to cover the same
+//   texels): the nearest owns the surface and contributes (0, 0), while the
+//   receiver behind it does not own the surface and contributes (0.4, 0.4)
+//   at (32, 46).
 #[test]
-fn a_receiver_marks_the_masks_as_a_blended_surface_does() {
+fn a_surface_owning_receiver_leaves_masks_clear_while_receivers_behind_it_mark_them() {
     let Some((device, queue)) = test_support::device() else {
         return;
     };
@@ -1050,20 +1056,53 @@ fn a_receiver_marks_the_masks_as_a_blended_surface_does() {
     };
     let mut scene = Scene::new(&device, &queue);
     test_support::add_static(&device, &queue, &mut scene, square(-6., 8.));
-    for (x, receives) in [(-0.6, true), (0.6, false)] {
-        let mut asset = pane(-2., 0.2, 0.4);
+    let make_pane = |z, half, receives| {
+        let mut asset = pane(z, half, 0.4);
         asset.materials[0].alpha = AlphaMode::Blend {
             receives_screen_space_reflections: receives,
             keeps_specular: false,
         };
-        place(&device, &queue, &mut scene, asset, Vec3::new(x, 0.4, 0.));
-    }
+        asset
+    };
+    place(
+        &device,
+        &queue,
+        &mut scene,
+        make_pane(-2., 0.2, true),
+        Vec3::new(-0.6, 0.4, 0.),
+    );
+    place(
+        &device,
+        &queue,
+        &mut scene,
+        make_pane(-2., 0.2, false),
+        Vec3::new(0.6, 0.4, 0.),
+    );
+    place(
+        &device,
+        &queue,
+        &mut scene,
+        make_pane(-2., 0.2, true),
+        Vec3::new(0., -0.5, 0.),
+    );
+    place(
+        &device,
+        &queue,
+        &mut scene,
+        make_pane(-2.5, 0.25, true),
+        Vec3::new(0., -0.625, 0.),
+    );
     let masks = masks(&device, &queue, (&mut renderer, &settings), &mut scene, 1.);
     assert_masks(
         &masks,
         &[
-            ((14, 20), [0.4, 0.4], "a receiver of alpha 0.4"),
-            ((50, 20), [0.4, 0.4], "a blended square of alpha 0.4"),
+            ((14, 20), [0., 0.], "a surface-owning receiver of alpha 0.4"),
+            ((50, 20), [0.4, 0.4], "a plain blended square of alpha 0.4"),
+            (
+                (32, 46),
+                [0.4, 0.4],
+                "a receiver behind the surface-owning receiver",
+            ),
         ],
     );
 }
