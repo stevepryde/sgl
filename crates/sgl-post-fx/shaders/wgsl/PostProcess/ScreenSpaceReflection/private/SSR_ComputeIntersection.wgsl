@@ -418,12 +418,7 @@ fn SourceHistoryWeight(Pixel: vec2<i32>, ReceiverWS: vec3<f32>, Normal: vec3<f32
     let ExpectedZ = select((Prev.mView * vec4<f32>(SourceWS, 1.0)).z,
                            DepthToCameraZ(SourceDepth, Curr.mProj) + Motion.z, Motion.w > 0.0);
     if (!(Prev.mProj[2][3] * ExpectedZ + Prev.mProj[3][3] > 0.0)) { return 0.0; }
-    let SampledDepth = LoadPreviousDepth(g_TexturePreviousDepth, vec2<i32>(OldPixel));
-    // Sky never supplied a reflected source. At infinite far its view Z is
-    // unbounded, so exclude it before computing relative depth agreement.
-    if (IsBackground(SampledDepth)) { return 0.0; }
-    let OldZ = DepthToCameraZ(SampledDepth, Prev.mProj);
-    if (!(ComputeDisocclusion(ExpectedZ, OldZ) > SSR_DISOCCLUSION_THRESHOLD)) { return 0.0; }
+    if (!(PreviousSourceDepthDisocclusion(g_TexturePreviousDepth, OldPixel, ExpectedZ) > SSR_DISOCCLUSION_THRESHOLD)) { return 0.0; }
 
     let OldSourceWS = InvProjectPosition(vec3<f32>(OldPixel * Prev.f4ViewportSize.zw, CameraZToDepth(ExpectedZ, Prev.mProj)), Prev.mViewProjInv);
     let ImageWS = ReceiverWS + reflect(SourceWS - ReceiverWS, Normal);

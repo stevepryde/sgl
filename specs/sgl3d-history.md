@@ -1973,7 +1973,11 @@ rejection repeats (R-16, R-29).
   that distance. A tangential translation leaves it in place.
   At each confirmed source hit, motion XY and valid depth motion reconstruct the source's
   previous position. Without depth motion its previous camera-space depth comes from the
-  camera. Previous sky or a depth mismatch removes that ray's history support.
+  camera. Previous depth agreement is tested across the previous jittered depth buffer's 2×2
+  bilinear footprint (plus plane-exact bilinear device depth on continuous non-background
+  surfaces, DFX-68 / D-154) so sub-pixel jitter across a stationary silhouette does not
+  falsely zero source support; background or a depth mismatch across that footprint removes
+  that ray's history support.
   Otherwise Crystal reflects the source displacement across the receiver's tangent plane
   and measures overlap in the previous camera's image. Reconstruction averages this evidence
   over the contributing measured rays with the same BRDF, tone-map and confidence weights.
@@ -1991,7 +1995,9 @@ rejection repeats (R-16, R-29).
   `a_mirror_sliding_in_its_plane_keeps_the_stationary_lights_history`,
   `a_moving_panel_reveals_the_reflected_background`,
   `a_wall_appearing_over_infinite_sky_lights_its_reflection` and
-  `a_sign_moving_along_the_sightline_moves_in_the_floor_mirror` in `sgl-post-fx`.
+  `a_sign_moving_along_the_sightline_moves_in_the_floor_mirror` in `sgl-post-fx`, plus
+  `crystal_stationary_floor_stability_and_departure_under_taa_jitter` in
+  `tests/sgl-3d/tests/screen_space_reflections.rs`.
 - **Status.** Rule. The rejected surface-history workaround and the comparison with AMD’s
   denoiser are recorded in the [port notes](../crates/sgl-post-fx/PROVENANCE.md#crystal-reflection-history-819).
 
@@ -1999,8 +2005,12 @@ rejection repeats (R-16, R-29).
 
 - **Rule.** The temporal pass keeps history only when
   exp(−|Ze − Zp| / max(Ze, Zp)) > `SSR_DISOCCLUSION_THRESHOLD` (0.9), a relative depth
-  difference under 10.54 %, where Zp is the previous depth, point-sampled at the candidate, and
-  Ze the surface's expected depth in the previous camera (`LoadExpectedPrevDepth`). Where the
+  difference under 10.54 %, where Zp is evaluated in the previous frame's jittered depth
+  buffer at `PrevPos + (Prev.f2Jitter - Curr.f2Jitter) * NdcToPixels` (`PreviousDepthDisocclusion`,
+  DFX-68 / D-154: taking the higher agreement of the nearest non-background tap and, where all
+  four bilinear taps are continuous within 2× depth, the plane-exact bilinear device depth),
+  while radiance history stays on the unjittered `PrevPos` grid; and
+  Ze is the surface's expected depth in the previous camera (`LoadExpectedPrevDepth`). Where the
   motion input's W is above 0, Ze is the surface's camera Z now plus the depth motion in Z
   (previous minus current camera Z, NRD's viewZprev = viewZ + motion.z), which holds the
   surface's own motion and the camera's; a surface that was on or behind the previous camera's
@@ -2009,19 +2019,21 @@ rejection repeats (R-16, R-29).
   depth texel holds, with no jitter shift, DFX-64). Both are linearised
   with the previous projection (R-14). On failure R-11's search runs; if that fails, all history
   is discarded (radiance current, variance 1). Per pixel, one frame.
-- **Raised by.** Real disocclusion and silhouettes. Static surfaces the camera approaches and
-  surfaces the camera follows both pass. A surface without valid depth motion (behind the
-  previous camera, or a depth change beyond 65504 m) is judged as static.
+- **Raised by.** Real disocclusion and silhouettes. Static surfaces the camera approaches,
+  surfaces the camera follows, and sloped receivers under raster jitter all pass. A surface
+  without valid depth motion (behind the previous camera, or a depth change beyond 65504 m)
+  is judged as static.
 - **Stays triggered while.** Nothing in ordinary motion.
 - **Source.** DiligentFX (`ScreenSpaceReflection.cpp` binds `GetReprojectedDepth`), modified
-  (DFX-63, with DFX-43's projection fix): the surface's own depth, as AMD's reflection denoiser
+  (DFX-63, DFX-68, with DFX-43's projection fix): the surface's own depth, as AMD's reflection denoiser
   and Wicked compare history with this frame's depth, taken from depth motion as TAA's adaptive
-  test (T-15, `AdaptiveMotionExpectedDepth`) and the shared reprojection (R-21) take it.
-  Code: `SSR_ComputeTemporalAccumulation.wgsl` (`LoadExpectedPrevDepth`, `ComputeReprojection`,
-  `ComputeDisocclusion`), `sgl-post-fx/shaders/wgsl/Common/private/ComputeReprojectedDepth.wgsl`.
-- **Guard.** `a_surface_the_camera_follows_keeps_its_reflection_history`
-  (`sgl-post-fx/src/ssr_followed_surface_tests.rs`: a plane 2 m ahead of a camera that travelled
-  10 m along its axis keeps its history at every pixel, under both depth conventions);
+  test (T-15, `AdaptiveMotionExpectedDepth`) and the shared reprojection (R-21) take it, with
+  D-152's jitter-aligned plane-exact previous-depth lookup.
+  Code: `SSR_Reprojection.wgsl` (`PreviousDepthDisocclusion`), `SSR_ComputeTemporalAccumulation.wgsl`
+  (`LoadExpectedPrevDepth`, `ComputeReprojection`), `sgl-post-fx/shaders/wgsl/Common/private/ComputeReprojectedDepth.wgsl`.
+- **Guard.** `a_surface_the_camera_follows_keeps_its_reflection_history` and
+  `a_sloped_glossy_receiver_keeps_its_history_under_raster_jitter`
+  (`sgl-post-fx/src/ssr_followed_surface_tests.rs`);
   `a_changed_near_plane_keeps_history`, `surfaces_behind_the_previous_camera_take_no_history`
   (`sgl-post-fx/src/ssr_temporal_neighborhood_tests.rs`).
 - **Status.** Rule.
@@ -2030,7 +2042,8 @@ rejection repeats (R-16, R-29).
 
 - **Rule.** When R-10's test fails, the pass searches nine positions around the candidate: the
   candidate itself, then its four edge neighbours (up, left, right, down), then its four
-  corners, weighting each position's four bilinear taps by `ComputeDisocclusion` > 0.45
+  corners, weighting each position's four bilinear taps by `PreviousDepthDisocclusion` at each
+  tap's jitter-aligned depth coordinate > 0.45
   (relative difference under 79.9 %). A position replaces the best so far only with a strictly
   greater total weight, so ties keep the nearer position, and the search stops once the best
   exceeds 0.9. It succeeds when the best exceeds 0.1 and reads radiance from that position's

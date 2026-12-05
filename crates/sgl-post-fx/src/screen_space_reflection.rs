@@ -649,16 +649,19 @@ impl ScreenSpaceReflection {
             self.compute_stencil_mask_and_extract_roughness(render_attribs);
             self.compute_downsampled_stencil_mask(render_attribs);
             // PROVENANCE.md DFX-65: the intersection's rays are the noise's
-            // only reader, so the frame's noise is drawn for it.
-            render_attribs.post_fx_context.compute_blue_noise_texture(
-                &mut TextureOperationAttribs {
-                    device: render_attribs.device,
-                    device_context: render_attribs.device_context,
-                    timestamp_writes: render_attribs
-                        .pass_timestamps
-                        .and_then(|timestamps| timestamps("ComputeBlueNoiseTexture")),
-                },
-            );
+            // only reader, and full importance-sample bias traces the
+            // deterministic mirror peak without sampling it (DFX-20).
+            if render_attribs.ssr_attribs.ggx_importance_sample_bias < 1.0 {
+                render_attribs.post_fx_context.compute_blue_noise_texture(
+                    &mut TextureOperationAttribs {
+                        device: render_attribs.device,
+                        device_context: render_attribs.device_context,
+                        timestamp_writes: render_attribs
+                            .pass_timestamps
+                            .and_then(|timestamps| timestamps("ComputeBlueNoiseTexture")),
+                    },
+                );
+            }
             self.compute_intersection(render_attribs);
             self.classify_denoiser_tiles(render_attribs);
             self.compute_spatial_reconstruction(render_attribs);

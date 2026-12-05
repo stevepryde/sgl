@@ -163,17 +163,21 @@ fn ComputePixelStatistic(PixelCoord: vec2<i32>) -> PixelStatistic
 // PrevColor is the history already sampled at PrevPos (PROVENANCE.md DFX-66).
 fn ComputeReprojection(PrevPos: vec2<f32>, PrevColor: vec4<f32>, CurrDepth: f32) -> ProjectionDesc
 {
+    let Curr = cbCameraAttribs.g_CurrCamera;
+    let Prev = cbCameraAttribs.g_PrevCamera;
+    let NdcToPixels = F3NDC_XYZ_TO_UVD_SCALE.xy * Curr.f4ViewportSize.xy;
+    let JitterDeltaPixels = (Prev.f2Jitter - Curr.f2Jitter) * NdcToPixels;
+
     // DFX-43, DFX-63: CurrDepth is the surface's expected depth in the
     // previous camera (LoadExpectedPrevDepth).
-    let CurrCamZ = DepthToCameraZ(CurrDepth, cbCameraAttribs.g_PrevCamera.mProj);
+    let CurrCamZ = DepthToCameraZ(CurrDepth, Prev.mProj);
 
     var Desc: ProjectionDesc;
 
     {
-        let PrevCamZ = DepthToCameraZ(LoadPrevDepth(vec2<i32>(PrevPos)), cbCameraAttribs.g_PrevCamera.mProj);
         Desc.PrevCoord = PrevPos;
         Desc.Color     = PrevColor;
-        Desc.IsSuccess = ComputeDisocclusion(CurrCamZ, PrevCamZ) > SSR_DISOCCLUSION_THRESHOLD;
+        Desc.IsSuccess = PreviousDepthDisocclusion(g_TexturePrevDepth, PrevPos + JitterDeltaPixels, CurrCamZ) > SSR_DISOCCLUSION_THRESHOLD;
     }
 
     let DepthDim = vec2<i32>(textureDimensions(g_TextureCurrDepth));
@@ -203,15 +207,10 @@ fn ComputeReprojection(PrevPos: vec2<f32>, PrevColor: vec4<f32>, CurrDepth: f32)
             var Weights: vec4<f32>;
             GetBilinearSamplingInfoUC(Location, DepthDim, &FetchCoords, &Weights);
 
-            let PrevZ00 = DepthToCameraZ(LoadPrevDepth(FetchCoords.xy), cbCameraAttribs.g_PrevCamera.mProj);
-            let PrevZ10 = DepthToCameraZ(LoadPrevDepth(FetchCoords.zy), cbCameraAttribs.g_PrevCamera.mProj);
-            let PrevZ01 = DepthToCameraZ(LoadPrevDepth(FetchCoords.xw), cbCameraAttribs.g_PrevCamera.mProj);
-            let PrevZ11 = DepthToCameraZ(LoadPrevDepth(FetchCoords.zw), cbCameraAttribs.g_PrevCamera.mProj);
-
-            Weights.x *= select(0.0, 1.0, ComputeDisocclusion(CurrCamZ, PrevZ00) > (SSR_DISOCCLUSION_THRESHOLD / 2.0));
-            Weights.y *= select(0.0, 1.0, ComputeDisocclusion(CurrCamZ, PrevZ10) > (SSR_DISOCCLUSION_THRESHOLD / 2.0));
-            Weights.z *= select(0.0, 1.0, ComputeDisocclusion(CurrCamZ, PrevZ01) > (SSR_DISOCCLUSION_THRESHOLD / 2.0));
-            Weights.w *= select(0.0, 1.0, ComputeDisocclusion(CurrCamZ, PrevZ11) > (SSR_DISOCCLUSION_THRESHOLD / 2.0));
+            Weights.x *= select(0.0, 1.0, PreviousDepthDisocclusion(g_TexturePrevDepth, vec2<f32>(FetchCoords.xy) + 0.5 + JitterDeltaPixels, CurrCamZ) > (SSR_DISOCCLUSION_THRESHOLD / 2.0));
+            Weights.y *= select(0.0, 1.0, PreviousDepthDisocclusion(g_TexturePrevDepth, vec2<f32>(FetchCoords.zy) + 0.5 + JitterDeltaPixels, CurrCamZ) > (SSR_DISOCCLUSION_THRESHOLD / 2.0));
+            Weights.z *= select(0.0, 1.0, PreviousDepthDisocclusion(g_TexturePrevDepth, vec2<f32>(FetchCoords.xw) + 0.5 + JitterDeltaPixels, CurrCamZ) > (SSR_DISOCCLUSION_THRESHOLD / 2.0));
+            Weights.w *= select(0.0, 1.0, PreviousDepthDisocclusion(g_TexturePrevDepth, vec2<f32>(FetchCoords.zw) + 0.5 + JitterDeltaPixels, CurrCamZ) > (SSR_DISOCCLUSION_THRESHOLD / 2.0));
 
             let TotalWeight = dot(Weights, vec4<f32>(1.0, 1.0, 1.0, 1.0));
             if (TotalWeight > BestTotalWeight)
@@ -239,11 +238,11 @@ fn ComputeReprojection(PrevPos: vec2<f32>, PrevColor: vec4<f32>, CurrDepth: f32)
         }
     }
 
-    Desc.IsSuccess = Desc.IsSuccess && IsInsideScreen_f2(Desc.PrevCoord, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy);
+    Desc.IsSuccess = Desc.IsSuccess && IsInsideScreen_f2(Desc.PrevCoord, Curr.f4ViewportSize.xy);
     // PROVENANCE.md DFX-32: a surface the previous camera could not see (its
     // reprojected depth at or nearer than that camera's near plane) has no
     // history.
-    Desc.IsSuccess = Desc.IsSuccess && !IsAtOrNearerThanNearPlane(CurrDepth, cbCameraAttribs.g_PrevCamera.fNearPlaneDepth, cbCameraAttribs.g_PrevCamera.fFarPlaneDepth);
+    Desc.IsSuccess = Desc.IsSuccess && !IsAtOrNearerThanNearPlane(CurrDepth, Prev.fNearPlaneDepth, Prev.fFarPlaneDepth);
     return Desc;
 }
 

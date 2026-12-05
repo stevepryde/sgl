@@ -208,7 +208,11 @@ fn ComputeSpatialReconstructionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     }
     let RoughnessFactor = saturate(f32(SSR_SPATIAL_RECONSTRUCTION_ROUGHNESS_FACTOR) * Roughness);
     let Radius = mix(0.0, min(g_SSRAttribs.SpatialReconstructionRadius, f32(SSR_SPATIAL_RECONSTRUCTION_MAX_RADIUS)), RoughnessFactor);
-    let Rotator = ComputeBlurKernelRotation(vec2<u32>(PixelCoord), g_Camera.uiFrameIndex);
+    // When rays follow the deterministic mirror peak (GGXImportanceSampleBias >= 1.0,
+    // DFX-20), keep the Bayer spatial kernel rotation static across frames so glossy
+    // reflections do not shimmer on a stationary view (matching D-149).
+    let RotationFrame = select(g_Camera.uiFrameIndex, 0u, g_SSRAttribs.GGXImportanceSampleBias >= 1.0);
+    let Rotator = ComputeBlurKernelRotation(vec2<u32>(PixelCoord), RotationFrame);
 
     var PixelAreaStat: PixelAreaStatistic;
     PixelAreaStat.ColorSum = vec4<f32>(0.0, 0.0, 0.0, 0.0);

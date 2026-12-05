@@ -5084,3 +5084,46 @@ Use the [current specs](README.md) for implementation and the
   perspective-correct centroids, unbiased first-pass firefly clamping and
   the AO-11 fast-history reset remove the remaining dot and step-change
   artefacts.
+- **D-154 — Retain both Crystal and Velvet SSR and eliminate Crystal's stationary jitter under TAA/FSR3 (#1028, 2026-12-05).**
+  Context: The 2026-12-05 audit (#1028) questioned whether
+  `ReflectionMethod::Crystal` (`sgl-post-fx`) should be removed under D-76 /
+  RD-3 because of overlap with `ReflectionMethod::Velvet` and historical
+  stationary floor flicker notes (DFX-25), or fixed cleanly.
+  Decision: **Keep both `ReflectionMethod::Crystal` and
+  `ReflectionMethod::Velvet` permanently** (reaffirming D-17; future audits
+  must not re-propose removing either method), and fix Crystal's three
+  remaining stationary jitter defects in `sgl-post-fx` (`DFX-68`):
+  (1) `SSR_Reprojection.wgsl` adds shared `PreviousDepthDisocclusion`
+  (jitter-aligned `PrevPos + (Prev.f2Jitter - Curr.f2Jitter) * NdcToPixels`
+  with nearest + plane-exact bilinear perspective device depth, matching
+  D-152) and `PreviousSourceDepthDisocclusion` (2×2 bilinear footprint +
+  plane-exact bilinear depth for `SourceHistoryWeight` so sub-pixel jitter
+  across a stationary reflected silhouette does not falsely zero
+  `SourceWeight`), replacing uncompensated `vec2<i32>` depth loads in
+  `ComputeReprojection` and `SourceHistoryWeight`;
+  (2) `SSR_ComputeSpatialReconstruction.wgsl` holds the Bayer 4×4 spatial
+  kernel rotation static (`frame = 0u`, matching D-149) when rays follow the
+  deterministic mirror peak (`GGXImportanceSampleBias >= 1.0`, DFX-20);
+  (3) `ScreenSpaceReflection::execute` skips dispatching
+  `ComputeBlueNoiseTexture` when `ggx_importance_sample_bias >= 1.0`.
+  DFX-29's denoiser-tile pass is retained (measured ~2× denoiser speedup on
+  Apple M5, `1.62 → 0.66 ms`).
+  Visual rationale (owner judgment): Crystal delivers noticeably crisper,
+  sharper mirror and glossy reflections than Velvet's softer cone-blurred
+  mip chain, whereas Velvet reaches rougher surfaces (up to 0.7 perceptual
+  roughness) with distance-widened roughness blur; both approaches serve
+  distinct game aesthetics and performance profiles.
+  Measured headless (`crystal_stationary_floor_stability_and_departure_under_taa_jitter`,
+  192×128 grazing metal floor reflecting three bright pillars, pre-TAA
+  `DiagnosticTarget::Composite` over 16 Halton phases):
+  - Unjittered glossy (`r = 0.12`, 16 frames): max luminance delta dropped
+    from `0.133614` to `0.000000` (exact temporal invariance).
+  - TAA jittered mirror (`r = 0.00`, 1336 floor pixels): interior temporal
+    RMS dropped from `0.170116` to `0.011848` (`-93.0%`, whole reflective
+    floor `0.018136`) and max adjacent-frame step from `2.325968` to
+    `0.116256` (`-95.0%`), while hiding the pillars clears the floor from
+    `2.5001` to `0.1153` in 2 frames.
+  - TAA jittered glossy (`r = 0.12`, 1508 floor pixels): interior temporal
+    RMS dropped from `0.052236` to `0.017732` (`-66.1%`, whole reflective
+    floor `0.022456`) and max step from `0.623341` to `0.272760`, clearing
+    from `1.9795` to `0.1152` in 2 frames after departure.

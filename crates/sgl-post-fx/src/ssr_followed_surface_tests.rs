@@ -6,8 +6,8 @@
 //! point through the previous camera alone places it the camera's travel
 //! further away.
 use super::temporal_neighborhood_tests::{
-    SIZE, camera, depth, device, half, jittered, read_rgba16f, read_scalar, standing_at, texels,
-    texture,
+    SIZE, camera, depth, depth_values, device, half, jittered, read_rgba16f, read_scalar,
+    standing_at, texels, texture,
 };
 use super::*;
 use crate::{CameraAttribs, post_fx_context::FrameDesc};
@@ -275,4 +275,206 @@ fn the_fallback_search_keeps_a_followed_surfaces_history_in_place() {
         drifted.len(),
         drifted.first()
     );
+}
+
+// Plausible defect: ComputeReprojection compares the current jittered pixel's
+// expected previous depth against `g_TexturePrevDepth` at unjittered integer
+// `vec2<i32>(PrevPos)`, omitting the previous-minus-current jitter delta and
+// plane-exact bilinear interpolation. On a steep sloped plane under 0.9 px
+// Halton jitter, linear depth changes by 12%..40% per texel, causing false
+// primary disocclusion; on a fractional tangential pan (0.5 px along the
+// constant-depth axis), the unaligned 9-position fallback search shifts to the
+// adjacent depth-gradient neighbor (swapping the modulo-3 pattern).
+// Oracle: perspective device depth is strictly affine in unjittered screen
+// coordinates on any 3D plane, in both standard-Z and reversed-Z. Testing both
+// Y-sloped and X-sloped planes under +/-0.45 px jitter (at rest and with 0.5 px
+// tangential motion) proves the jitter-delta sign on both axes: every interior
+// pixel must keep its exact unshifted blend `0.95 * prev + 0.05 * curr` and
+// `variance == 0.925` within binary16 rounding (0.004).
+#[test]
+fn a_sloped_glossy_receiver_keeps_its_history_under_raster_jitter() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let pattern = |hi: f32, lo: f32| -> Vec<u8> {
+        (0..SIZE[1])
+            .flat_map(|y| {
+                (0..SIZE[0]).flat_map(move |x| {
+                    let v = if (x + y).is_multiple_of(3) { hi } else { lo };
+                    half(&[v, v, v, 1.])
+                })
+            })
+            .collect()
+    };
+    let pattern0 = pattern(0.85, 0.50);
+    let pattern1 = pattern(0.80, 0.30);
+
+    for reversed in [false, true] {
+        for axis in [0usize, 1usize] {
+            let mut ssr = ScreenSpaceReflection::new(&device);
+            let mut context = PostFXContext::new(&device, &queue, Default::default());
+            let context_flags = if reversed {
+                post_fx_context::FeatureFlags::REVERSED_DEPTH
+            } else {
+                post_fx_context::FeatureFlags::NONE
+            };
+            let jitters = if axis == 1 {
+                [
+                    [0.0f32, 2.0 * 0.45 / SIZE[1] as f32],
+                    [0.0, -2.0 * 0.45 / SIZE[1] as f32],
+                ]
+            } else {
+                [
+                    [2.0 * 0.45 / SIZE[0] as f32, 0.0f32],
+                    [-2.0 * 0.45 / SIZE[0] as f32, 0.0],
+                ]
+            };
+            let sloped_depth = |ndc_jitter: [f32; 2]| -> Vec<f32> {
+                let mut out = vec![0f32; (SIZE[0] * SIZE[1]) as usize];
+                for y in 0..SIZE[1] {
+                    for x in 0..SIZE[0] {
+                        let coord = if axis == 1 {
+                            (y as f32 + 0.5) / SIZE[1] as f32 + 0.5 * ndc_jitter[1]
+                        } else {
+                            (x as f32 + 0.5) / SIZE[0] as f32 - 0.5 * ndc_jitter[0]
+                        };
+                        let d = if reversed {
+                            (0.002 + 0.40 * coord).max(0.001)
+                        } else {
+                            (0.998 - 0.40 * coord).min(0.999)
+                        };
+                        out[(y * SIZE[0] + x) as usize] = d;
+                    }
+                }
+                out
+            };
+
+            let d0 = sloped_depth(jitters[0]);
+            let d1 = sloped_depth(jitters[1]);
+            let cam0 = jittered(camera(reversed, 0), jitters[0]);
+            let cam1 = jittered(camera(reversed, 1), jitters[1]);
+            let normal = texture(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba16Float,
+                &half(&[0., 0., -1., 0.]),
+            );
+            let material = texture(&device, &queue, wgpu::TextureFormat::R8Unorm, &[0]);
+            let motion = texture(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba16Float,
+                &half(&[0., 0., 0., 1.]),
+            );
+            let attribs = ScreenSpaceReflectionAttribs::default();
+            let mut result = None;
+
+            for index in 0..2u32 {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let curr_vals = if index == 0 { &d0 } else { &d1 };
+                let prev_vals = &d0;
+                let scene_depth = depth_values(&device, &queue, &mut encoder, curr_vals);
+                let prev_depth = depth_values(&device, &queue, &mut encoder, prev_vals);
+                let (curr_cam, prev_cam) = if index == 0 {
+                    (&cam0, &cam0)
+                } else {
+                    (&cam1, &cam0)
+                };
+                context.prepare_resources(
+                    &device,
+                    &FrameDesc {
+                        index,
+                        width: SIZE[0],
+                        height: SIZE[1],
+                        output_width: SIZE[0],
+                        output_height: SIZE[1],
+                    },
+                    context_flags,
+                );
+                ssr.prepare_resources(&device, &mut encoder, &mut context, FeatureFlags::NONE);
+                ssr.prepare_shaders_and_pso(&device);
+                context.execute(&mut post_fx_context::RenderAttributes {
+                    device: &device,
+                    queue: &queue,
+                    device_context: &mut encoder,
+                    curr_depth_buffer_srv: &scene_depth,
+                    prev_depth_buffer_srv: &prev_depth,
+                    curr_camera: Some(curr_cam),
+                    prev_camera: Some(prev_cam),
+                    camera_attribs_cb: None,
+                    pass_timestamps: None,
+                });
+                let resources = ssr.resources.as_mut().unwrap();
+                resources.resolved_radiance = texels(
+                    &device,
+                    &queue,
+                    wgpu::TextureFormat::Rgba16Float,
+                    if index == 0 { &pattern0 } else { &pattern1 },
+                );
+                resources.resolved_variance = texture(
+                    &device,
+                    &queue,
+                    wgpu::TextureFormat::R16Float,
+                    &half(&[0.25]),
+                );
+                let depth_bytes: Vec<u8> = curr_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                resources.resolved_depth =
+                    texels(&device, &queue, wgpu::TextureFormat::R32Float, &depth_bytes);
+                resources.denoiser_tiles =
+                    texture(&device, &queue, wgpu::TextureFormat::R8Unorm, &[255]);
+                let mut render = RenderAttributes {
+                    device: &device,
+                    queue: &queue,
+                    device_context: &mut encoder,
+                    post_fx_context: &mut context,
+                    color_buffer_srv: &normal,
+                    depth_buffer_srv: &scene_depth,
+                    normal_buffer_srv: &normal,
+                    material_buffer_srv: &material,
+                    motion_vectors_srv: &motion,
+                    ssr_attribs: &attribs,
+                    pass_timestamps: None,
+                    reset_accumulation: false,
+                    frame_time: 1. / 60.,
+                };
+                ssr.update_constant_buffer(&render, false);
+                ssr.reset_history(&mut render);
+                ssr.compute_stencil_mask_and_extract_roughness(&mut render);
+                ssr.compute_temporal_accumulation(&mut render);
+                queue.submit([encoder.finish()]);
+                if index == 1 {
+                    let r = ssr.resources();
+                    result = Some((
+                        read_rgba16f(&device, &queue, &r.radiance_history[1]),
+                        read_scalar(&device, &queue, &r.variance_history[1]),
+                    ));
+                }
+            }
+            let (radiance, variance) = result.unwrap();
+            let mut failed = 0usize;
+            let mut worst_rad = 0f32;
+            let mut worst_var = 0f32;
+            for y in 2..(SIZE[1] - 2) {
+                for x in 2..(SIZE[0] - 2) {
+                    let pixel = (y * SIZE[0] + x) as usize;
+                    let expected = if (x + y).is_multiple_of(3) {
+                        0.95 * 0.85 + 0.05 * 0.80
+                    } else {
+                        0.95 * 0.50 + 0.05 * 0.30
+                    };
+                    let rad_err = (radiance[pixel][0] - expected).abs();
+                    let var_err = (variance[pixel] - 0.925).abs();
+                    if rad_err > 0.004 || var_err > 0.004 {
+                        failed += 1;
+                    }
+                    worst_rad = worst_rad.max(rad_err);
+                    worst_var = worst_var.max(var_err);
+                }
+            }
+            assert_eq!(
+                failed, 0,
+                "reversed={reversed} axis={axis}: {failed} sloped pixels disoccluded or shifted under jitter (worst_rad={worst_rad:.5}, worst_var={worst_var:.5})"
+            );
+        }
+    }
 }

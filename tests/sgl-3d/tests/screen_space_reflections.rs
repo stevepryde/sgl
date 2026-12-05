@@ -1226,3 +1226,243 @@ fn sky_motion_follows_camera_rotation() {
 
 #[path = "support/coated_normals.rs"]
 mod coated_normals;
+
+// Mathematical stationary stability + step-change departure test for Crystal SSR
+// (specs/testing.md §Mathematical and signal-processing oracles #3 & #5).
+// Reads `DiagnosticTarget::Composite` (pre-TAA) so TAA cannot mask SSR flicker.
+// 1. With Antialiasing::Off, deterministic Crystal rays (`GGXImportanceSampleBias = 1.0`)
+//    must be strictly temporally invariant on a glossy floor (r = 0.12) across
+//    16 frames (`max_delta == 0.0` — fails when SpatialReconstruction rotates
+//    its Bayer kernel by `uiFrameIndex`).
+// 2. With Antialiasing::Taa (16 Halton jitter phases) on a grazing glossy floor
+//    (r = 0.0 and r = 0.12) reflecting a high-contrast vertical stripe wall,
+//    settled stationary temporal RMS and max step over 16 jitter phases must
+//    stay low, paired with fast clearing when the reflected wall is hidden.
+#[test]
+fn crystal_stationary_floor_stability_and_departure_under_taa_jitter() {
+    let size = [192, 128];
+    let make_floor = |floor_roughness: f32| -> Asset {
+        let floor_mat = material([0.9, 0.9, 0.9, 1.], 1., floor_roughness);
+        Asset {
+            materials: vec![floor_mat],
+            meshes: vec![quad(
+                [
+                    Vec3::new(-12., 0., 2.),
+                    Vec3::new(12., 0., 2.),
+                    Vec3::new(12., 0., -30.),
+                    Vec3::new(-12., 0., -30.),
+                ],
+                Vec3::Y,
+                0,
+            )],
+            images: Vec::new(),
+            rig: Default::default(),
+            lights: Default::default(),
+            instanced: Vec::new(),
+            ignored: Vec::new(),
+        }
+    };
+    let make_pillars = || -> Asset {
+        let mut wall_mat = material([4.0, 3.0, 2.0, 1.], 0., 1.);
+        wall_mat.unlit = true;
+        let meshes = [-1.8f32, 0.0, 1.8]
+            .into_iter()
+            .map(|x| {
+                quad(
+                    [
+                        Vec3::new(x - 0.35, 0., -6.),
+                        Vec3::new(x + 0.35, 0., -6.),
+                        Vec3::new(x + 0.35, 3.0, -6.),
+                        Vec3::new(x - 0.35, 3.0, -6.),
+                    ],
+                    Vec3::Z,
+                    0,
+                )
+            })
+            .collect();
+        Asset {
+            materials: vec![wall_mat],
+            meshes,
+            images: Vec::new(),
+            rig: Default::default(),
+            lights: Default::default(),
+            instanced: Vec::new(),
+            ignored: Vec::new(),
+        }
+    };
+
+    // Part 1: Unjittered glossy floor (r = 0.12) must be strictly temporally invariant.
+    {
+        let Some(mut frames) = Frames::new(make_floor(0.12), environment(0.125), true, size) else {
+            return;
+        };
+        let pillars = frames
+            .scene
+            .add_asset(&frames.device, &frames.queue, make_pillars())
+            .unwrap();
+        frames
+            .scene
+            .add_instance(
+                &frames.device,
+                &frames.queue,
+                InstanceState {
+                    model: pillars.model,
+                    pose: Mat4::IDENTITY,
+                    visible: true,
+                    capture_visible: true,
+                },
+                Mobility::Static,
+            )
+            .unwrap();
+        frames.settings.reflection_method = settings::ReflectionMethod::Crystal;
+        frames.settings.screen_space_reflections = settings::ScreenSpaceReflections::Full;
+        frames.settings.antialiasing = settings::Antialiasing::Off;
+        frames.resize(size);
+        let eye = Vec3::new(0., 0.65, 2.0);
+        let target_pt = Vec3::new(0., 0.45, -6.0);
+        frames.input.camera.eye = eye;
+        frames.input.camera.view = camera::rh::view::look_at_mat4(eye, target_pt, Vec3::Y);
+        frames.render(24, true);
+        let baseline = frames.composite();
+        let mut max_delta = 0f32;
+        for _ in 0..16 {
+            frames.render(1, false);
+            let cur = frames.composite();
+            // Lower half is the glossy floor.
+            for y in 74..(size[1] - 4) {
+                for x in 4..(size[0] - 4) {
+                    let i = (y * size[0] + x) as usize;
+                    let d = (luminance(cur[i]) - luminance(baseline[i])).abs();
+                    max_delta = max_delta.max(d);
+                }
+            }
+        }
+        eprintln!("crystal unjittered glossy (r=0.12) max_delta across 16 frames = {max_delta:.6}");
+        assert!(
+            max_delta < 1e-4,
+            "unjittered deterministic Crystal glossy floor varied by {max_delta:.6} across 16 frames"
+        );
+    }
+
+    // Part 2: Grazing floor under TAA (16 Halton jitter phases) at r = 0.0 and r = 0.12,
+    // paired with Part 3 (instant pillar removal convergence so stability is not freezing).
+    for floor_roughness in [0.0f32, 0.12] {
+        let Some(mut frames) =
+            Frames::new(make_floor(floor_roughness), environment(0.125), true, size)
+        else {
+            return;
+        };
+        let pillars = frames
+            .scene
+            .add_asset(&frames.device, &frames.queue, make_pillars())
+            .unwrap();
+        let pillar_instance = frames
+            .scene
+            .add_instance(
+                &frames.device,
+                &frames.queue,
+                InstanceState {
+                    model: pillars.model,
+                    pose: Mat4::IDENTITY,
+                    visible: true,
+                    capture_visible: true,
+                },
+                Mobility::Static,
+            )
+            .unwrap();
+        frames.settings.reflection_method = settings::ReflectionMethod::Crystal;
+        frames.settings.screen_space_reflections = settings::ScreenSpaceReflections::Full;
+        frames.settings.antialiasing = settings::Antialiasing::Taa;
+        frames.resize(size);
+        let eye = Vec3::new(0., 0.65, 2.0);
+        let target_pt = Vec3::new(0., 0.45, -6.0);
+        frames.input.camera.eye = eye;
+        frames.input.camera.view = camera::rh::view::look_at_mat4(eye, target_pt, Vec3::Y);
+        frames.render(32, true);
+
+        // Stay strictly below the rasterized base of the pillars (y = 68..70) so
+        // every pixel measured is purely the reflective floor surface.
+        let floor_indices: Vec<usize> = (74..(size[1] - 4))
+            .flat_map(|y| (4..(size[0] - 4)).map(move |x| (y * size[0] + x) as usize))
+            .collect();
+        let mut samples: Vec<Vec<f32>> = Vec::with_capacity(16);
+        for _ in 0..16 {
+            frames.render(1, false);
+            let cur = frames.composite();
+            samples.push(floor_indices.iter().map(|&i| luminance(cur[i])).collect());
+        }
+
+        let mut sum_var = 0.0f64;
+        let mut active = 0usize;
+        let mut max_step = 0.0f32;
+        let mut settled_mean = 0.0f64;
+        for p in 0..floor_indices.len() {
+            let mean: f64 = samples.iter().map(|f| f64::from(f[p])).sum::<f64>() / 16.0;
+            if mean > 0.35 {
+                let var: f64 = samples
+                    .iter()
+                    .map(|f| {
+                        let d = f64::from(f[p]) - mean;
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / 16.0;
+                sum_var += var;
+                settled_mean += mean;
+                active += 1;
+                for w in samples.windows(2) {
+                    max_step = max_step.max((w[1][p] - w[0][p]).abs());
+                }
+            }
+        }
+        let rms = (sum_var / active.max(1) as f64).sqrt();
+        settled_mean /= active.max(1) as f64;
+        eprintln!(
+            "crystal TAA jittered floor (r={floor_roughness:.2}): active={active}, settled_mean={settled_mean:.4}, temporal_rms={rms:.6}, max_step={max_step:.6}"
+        );
+        assert!(active > 1000, "too few reflective floor pixels: {active}");
+        assert!(
+            rms < 0.03,
+            "crystal TAA jittered floor (r={floor_roughness:.2}) temporal_rms={rms:.6} >= 0.03"
+        );
+        assert!(
+            max_step < 0.30,
+            "crystal TAA jittered floor (r={floor_roughness:.2}) max_step={max_step:.6} >= 0.30"
+        );
+
+        // Part 3: Hide the pillars; the reflection must clear quickly instead of
+        // lingering in frozen history.
+        frames
+            .scene
+            .set_instance(
+                &frames.queue,
+                pillar_instance,
+                InstanceState {
+                    model: pillars.model,
+                    pose: Mat4::IDENTITY,
+                    visible: false,
+                    capture_visible: false,
+                },
+            )
+            .unwrap();
+        frames.render(2, false);
+        let after = frames.composite();
+        let mut residual_sum = 0.0f64;
+        let mut residual_count = 0usize;
+        for (p, &idx) in floor_indices.iter().enumerate() {
+            let mean: f64 = samples.iter().map(|f| f64::from(f[p])).sum::<f64>() / 16.0;
+            if mean > 0.35 {
+                residual_sum += f64::from(luminance(after[idx]));
+                residual_count += 1;
+            }
+        }
+        let after_mean = residual_sum / residual_count.max(1) as f64;
+        eprintln!(
+            "  after pillar departure (2f, r={floor_roughness:.2}): mean={after_mean:.4} (was {settled_mean:.4})"
+        );
+        assert!(
+            after_mean < 0.25,
+            "crystal reflection failed to clear after departure (r={floor_roughness:.2}): {after_mean:.4}"
+        );
+    }
+}

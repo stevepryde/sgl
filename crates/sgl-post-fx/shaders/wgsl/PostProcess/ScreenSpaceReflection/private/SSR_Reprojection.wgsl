@@ -66,3 +66,89 @@ fn ComputeDisocclusion(CurrCameraZ_: f32, PrevCameraZ_: f32) -> f32
     let PrevCameraZ = abs(PrevCameraZ_);
     return exp(-abs(CurrCameraZ - PrevCameraZ) / max(max(CurrCameraZ, PrevCameraZ), 1e-6));
 }
+
+// Evaluates depth disocclusion against `PrevDepthTex` at `PrevDepthPos`
+// (in pixels on the previous frame's jittered depth grid, where texel (ix, iy)
+// has center (ix + 0.5, iy + 0.5)). Always evaluates the nearest texel
+// (preserving sharp silhouette cliffs and background boundaries) and, when
+// all four bilinear taps are continuous non-background surfaces (no depth
+// cliff > 2x across one texel), also evaluates the plane-exact bilinear
+// device depth (device depth is affine in screen coordinates on any 3D plane
+// under perspective projection, in both standard-Z and reversed-Z), taking
+// the higher agreement (matches SGL3D D-152).
+fn PreviousDepthDisocclusion(PrevDepthTex: texture_depth_2d, PrevDepthPos: vec2<f32>, ExpectedCamZ: f32) -> f32
+{
+    let Prev = cbCameraAttribs.g_PrevCamera;
+    let Dim = vec2<i32>(textureDimensions(PrevDepthTex));
+    let Last = Dim - vec2<i32>(1);
+    let Pos = PrevDepthPos - vec2<f32>(0.5);
+    let Base = vec2<i32>(floor(Pos));
+    let Frac = Pos - floor(Pos);
+    let D00 = LoadPreviousDepth(PrevDepthTex, clamp(Base, vec2<i32>(0), Last));
+    let D10 = LoadPreviousDepth(PrevDepthTex, clamp(Base + vec2<i32>(1, 0), vec2<i32>(0), Last));
+    let D01 = LoadPreviousDepth(PrevDepthTex, clamp(Base + vec2<i32>(0, 1), vec2<i32>(0), Last));
+    let D11 = LoadPreviousDepth(PrevDepthTex, clamp(Base + vec2<i32>(1, 1), vec2<i32>(0), Last));
+    let NearX0 = select(D00, D10, Frac.x >= 0.5);
+    let NearX1 = select(D01, D11, Frac.x >= 0.5);
+    let Nearest = select(NearX0, NearX1, Frac.y >= 0.5);
+    var Weight = select(0.0, ComputeDisocclusion(ExpectedCamZ, DepthToCameraZ(Nearest, Prev.mProj)), !IsBackground(Nearest));
+    if (!IsBackground(D00) && !IsBackground(D10) && !IsBackground(D01) && !IsBackground(D11))
+    {
+        let Z00 = abs(DepthToCameraZ(D00, Prev.mProj));
+        let Z10 = abs(DepthToCameraZ(D10, Prev.mProj));
+        let Z01 = abs(DepthToCameraZ(D01, Prev.mProj));
+        let Z11 = abs(DepthToCameraZ(D11, Prev.mProj));
+        let MinZ = min(min(Z00, Z10), min(Z01, Z11));
+        let MaxZ = max(max(Z00, Z10), max(Z01, Z11));
+        if (MinZ > 0.0 && MaxZ <= MinZ * 2.0)
+        {
+            let InterpD = mix(mix(D00, D10, Frac.x), mix(D01, D11, Frac.x), Frac.y);
+            let InterpZ = DepthToCameraZ(InterpD, Prev.mProj);
+            Weight = max(Weight, ComputeDisocclusion(ExpectedCamZ, InterpZ));
+        }
+    }
+    return Weight;
+}
+
+// Like PreviousDepthDisocclusion, for reflected-source visibility validation
+// (SourceHistoryWeight): at a stationary silhouette edge under raster jitter,
+// `PrevDepthPos` can shift across the sub-pixel boundary onto a background
+// texel while an adjacent tap in its 2x2 bilinear footprint still holds the
+// same surface depth. Taking the best agreement among the 2x2 taps (plus the
+// plane-exact bilinear depth on continuous surfaces) avoids false history
+// discards along jittered silhouettes while still rejecting newly appearing
+// surfaces whose entire 2x2 footprint held background or another depth.
+fn PreviousSourceDepthDisocclusion(PrevDepthTex: texture_depth_2d, PrevDepthPos: vec2<f32>, ExpectedCamZ: f32) -> f32
+{
+    let Prev = cbCameraAttribs.g_PrevCamera;
+    let Dim = vec2<i32>(textureDimensions(PrevDepthTex));
+    let Last = Dim - vec2<i32>(1);
+    let Pos = PrevDepthPos - vec2<f32>(0.5);
+    let Base = vec2<i32>(floor(Pos));
+    let Frac = Pos - floor(Pos);
+    let D00 = LoadPreviousDepth(PrevDepthTex, clamp(Base, vec2<i32>(0), Last));
+    let D10 = LoadPreviousDepth(PrevDepthTex, clamp(Base + vec2<i32>(1, 0), vec2<i32>(0), Last));
+    let D01 = LoadPreviousDepth(PrevDepthTex, clamp(Base + vec2<i32>(0, 1), vec2<i32>(0), Last));
+    let D11 = LoadPreviousDepth(PrevDepthTex, clamp(Base + vec2<i32>(1, 1), vec2<i32>(0), Last));
+    var Weight = 0.0;
+    if (!IsBackground(D00)) { Weight = max(Weight, ComputeDisocclusion(ExpectedCamZ, DepthToCameraZ(D00, Prev.mProj))); }
+    if (!IsBackground(D10)) { Weight = max(Weight, ComputeDisocclusion(ExpectedCamZ, DepthToCameraZ(D10, Prev.mProj))); }
+    if (!IsBackground(D01)) { Weight = max(Weight, ComputeDisocclusion(ExpectedCamZ, DepthToCameraZ(D01, Prev.mProj))); }
+    if (!IsBackground(D11)) { Weight = max(Weight, ComputeDisocclusion(ExpectedCamZ, DepthToCameraZ(D11, Prev.mProj))); }
+    if (!IsBackground(D00) && !IsBackground(D10) && !IsBackground(D01) && !IsBackground(D11))
+    {
+        let Z00 = abs(DepthToCameraZ(D00, Prev.mProj));
+        let Z10 = abs(DepthToCameraZ(D10, Prev.mProj));
+        let Z01 = abs(DepthToCameraZ(D01, Prev.mProj));
+        let Z11 = abs(DepthToCameraZ(D11, Prev.mProj));
+        let MinZ = min(min(Z00, Z10), min(Z01, Z11));
+        let MaxZ = max(max(Z00, Z10), max(Z01, Z11));
+        if (MinZ > 0.0 && MaxZ <= MinZ * 2.0)
+        {
+            let InterpD = mix(mix(D00, D10, Frac.x), mix(D01, D11, Frac.x), Frac.y);
+            let InterpZ = DepthToCameraZ(InterpD, Prev.mProj);
+            Weight = max(Weight, ComputeDisocclusion(ExpectedCamZ, InterpZ));
+        }
+    }
+    return Weight;
+}
