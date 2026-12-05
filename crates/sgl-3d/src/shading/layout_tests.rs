@@ -1719,25 +1719,30 @@ fn rust_constants_match_wgsl_twins() {
     .chain(super::shadow_mask::constants())
     .chain(super::sky::constants())
     .chain(crate::stages::sky::constants());
+    // Each program is parsed once, however many constants it holds: parsing
+    // a composed program per constant took this test past ten seconds.
     let programs = programs();
-    for constant in constants {
+    let mut parsed = std::collections::HashMap::new();
+    let mut module_of = |program: &str| -> std::rc::Rc<naga::Module> {
         let (label, source) = programs
             .iter()
-            .find(|(program, _)| *program == constant.program)
-            .unwrap_or_else(|| panic!("no program {}", constant.program));
+            .find(|(label, _)| *label == program)
+            .unwrap_or_else(|| panic!("no program {program}"));
+        parsed
+            .entry(*label)
+            .or_insert_with(|| std::rc::Rc::new(parse(label, source)))
+            .clone()
+    };
+    for constant in constants {
         assert_eq!(
-            wgsl_constant(&parse(label, source), constant.name),
+            wgsl_constant(&module_of(constant.program), constant.name),
             Some(constant.value),
             "{}",
             constant.name
         );
     }
     for (program, name, value) in super::sky::vector_constants() {
-        let (label, source) = programs
-            .iter()
-            .find(|(label, _)| *label == program)
-            .unwrap_or_else(|| panic!("no program {program}"));
-        let module = parse(label, source);
+        let module = module_of(program);
         let (_, constant) = module
             .constants
             .iter()

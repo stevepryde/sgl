@@ -2,7 +2,7 @@
 //! slot-stable entries traced against the f64 world-space oracle over many
 //! instances of both kinds, across edits, reused identities, replaced
 //! geometry and frames that trace nothing or are abandoned.
-use super::portable_tests::oracle_except;
+use super::portable_tests::WorldOracle;
 use super::tests::{Pose, asset, triangle};
 use crate::asset::Asset;
 use crate::content::identity::{Identity, InstanceId, ModelId};
@@ -251,10 +251,11 @@ fn compare(
             .map(Placed::pose)
             .collect()
     };
+    let oracle = |poses: Vec<Pose>| WorldOracle::new(assets, &poses);
     let (all, moving, statics) = (
-        shown(None),
-        shown(Some(Mobility::Moving)),
-        shown(Some(Mobility::Static)),
+        oracle(shown(None)),
+        oracle(shown(Some(Mobility::Moving))),
+        oracle(shown(Some(Mobility::Static))),
     );
     let receiver = |r: [u32; 4]| (r[0] != 0).then(|| (r[0] - 1, r[1], r[2]));
     let mut hits = 0;
@@ -273,32 +274,20 @@ fn compare(
                 );
             }
         };
-        let nearest = oracle_except(assets, &all, test.ray, false, None);
+        let nearest = all.nearest(test.ray, false, None);
         hits += usize::from(nearest.is_some());
         close(actual.nearest, nearest, "nearest");
         close(
             actual.moving,
-            oracle_except(
-                assets,
-                &moving,
-                test.ray,
-                false,
-                receiver(test.moving_receiver),
-            ),
+            moving.nearest(test.ray, false, receiver(test.moving_receiver)),
             "moving",
         );
         close(
             actual.all,
-            oracle_except(assets, &all, test.ray, false, receiver(test.all_receiver)),
+            all.nearest(test.ray, false, receiver(test.all_receiver)),
             "nearest except receiver",
         );
-        let blocked = oracle_except(
-            assets,
-            &statics,
-            test.ray,
-            true,
-            receiver(test.static_receiver),
-        );
+        let blocked = statics.nearest(test.ray, true, receiver(test.static_receiver));
         assert_eq!(
             actual.visible[0] == 1,
             blocked.is_none(),
@@ -447,12 +436,13 @@ fn two_level_traversal_matches_brute_force_over_edited_instances() {
     // Odd rays exclude the moving, static and any triangles they would meet
     // first, as a receiver's own triangle.
     let receivers = |assets: &[Asset], placed: &[Placed], rays: &mut [TestRay]| {
-        let kind = |mobility: Option<Mobility>| -> Vec<Pose> {
-            placed
+        let kind = |mobility: Option<Mobility>| {
+            let poses: Vec<_> = placed
                 .iter()
                 .filter(|p| p.capture_visible && mobility.is_none_or(|kind| p.mobility == kind))
                 .map(Placed::pose)
-                .collect()
+                .collect();
+            WorldOracle::new(assets, &poses)
         };
         let (moving, statics, all) = (
             kind(Some(Mobility::Moving)),
@@ -460,8 +450,9 @@ fn two_level_traversal_matches_brute_force_over_edited_instances() {
             kind(None),
         );
         for test in rays.iter_mut().skip(1).step_by(2) {
-            let first = |poses: &[Pose]| {
-                oracle_except(assets, poses, test.ray, false, None)
+            let first = |oracle: &WorldOracle| {
+                oracle
+                    .nearest(test.ray, false, None)
                     .map_or([0; 4], |(_, index, mesh, triangle)| {
                         [index + 1, mesh, triangle, 0]
                     })

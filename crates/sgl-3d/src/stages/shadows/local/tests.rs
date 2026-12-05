@@ -1893,7 +1893,12 @@ fn a_shaders_masked_casters_take_its_coverage() {
 // A material shader may derive coverage from any evaluated surface field.
 // Observe visibility behind a blocker whose MR/normal maps make it wholly
 // cut out or wholly kept; the old base-only caster inputs invert these
-// outcomes. Both binding tiers exercise their real caster pipelines.
+// outcomes. Both binding tiers exercise their real caster pipelines. Each
+// tier's cases share one scene, light and pair of shaders (validating a
+// shader composes and validates every program of the tier, most of this
+// test's time when done per case); each case's blocker is removed after it,
+// and the light seen unblocked before the next is placed, so no case's
+// shadow is a blocker left by the one before.
 #[test]
 fn masked_shader_coverage_reads_material_maps_and_mapped_normals() {
     let Some(adapter) = test_support::adapter() else {
@@ -1913,16 +1918,10 @@ fn masked_shader_coverage_reads_material_maps_and_mapped_normals() {
         }))
         .unwrap();
         let mut harness = Harness::on(device, queue);
-        for (normal, texel, expression, visibility, animated) in [
-            (false, [255, 0, 255, 255], "s.roughness>=.5", 1., false),
-            (false, [255; 4], "s.roughness>=.5", 0., false),
-            (true, [204, 128, 230, 255], "s.normal.x>.25", 0., false),
-            (true, [128, 128, 255, 255], "s.normal.x>.25", 1., false),
-            (true, [204, 128, 230, 255], "s.normal.x>.25", 0., true),
-        ] {
-            let (device, queue) = (&harness.device, &harness.queue);
-            let mut scene = Scene::new(device, queue);
-            let shader = scene.add_shader(crate::ShaderSource {
+        let (device, queue) = (&harness.device, &harness.queue);
+        let mut scene = Scene::new(device, queue);
+        let shader = |scene: &mut Scene, expression: &str| {
+            scene.add_shader(crate::ShaderSource {
                 label: "map-dependent coverage".into(),
                 wgsl: format!(r#"
 struct ShaderParams {{ value:vec4<f32>, }}
@@ -1933,7 +1932,28 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
  return out;
 }}
 "#),
-            }).unwrap();
+            }).unwrap()
+        };
+        let roughness = shader(&mut scene, "s.roughness>=.5");
+        let mapped_normal = shader(&mut scene, "s.normal.x>.25");
+        let light = scene
+            .add_light(device, queue, point(Vec3::new(0., 0., 1.), 4.))
+            .unwrap();
+        for (normal, texel, visibility, animated) in [
+            (false, [255, 0, 255, 255], 1., false),
+            (false, [255; 4], 0., false),
+            (true, [204, 128, 230, 255], 0., false),
+            (true, [128, 128, 255, 255], 1., false),
+            (true, [204, 128, 230, 255], 0., true),
+        ] {
+            harness.frame(&mut scene, &input());
+            harness.expect(
+                light,
+                &[(Vec3::new(0., 0., -1.), 1.)],
+                "no blocker before the case's",
+            );
+            let (device, queue) = (&harness.device, &harness.queue);
+            let shader = if normal { mapped_normal } else { roughness };
             let mut asset = blocker();
             asset.images = vec![asset::Image::Rgba8(image::RgbaImage::from_pixel(
                 1,
@@ -1973,11 +1993,8 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
             }
             let ids = scene.add_asset(device, queue, asset).unwrap();
             test_support::set_shader(&mut scene, queue, ids.materials[0], (shader, 0.));
-            scene
+            let instance = scene
                 .add_instance(device, queue, at(ids.model, Vec3::ZERO), Mobility::Static)
-                .unwrap();
-            let light = scene
-                .add_light(device, queue, point(Vec3::new(0., 0., 1.), 4.))
                 .unwrap();
             harness.frame(&mut scene, &input());
             harness.expect(
@@ -2039,6 +2056,7 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
                     harness.settings.diagnostics.disable.normal_maps = false;
                 }
             }
+            scene.remove_instance(instance).unwrap();
         }
     }
 }

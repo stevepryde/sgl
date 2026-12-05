@@ -193,49 +193,93 @@ pub(super) fn oracle_except(
     open_end: bool,
     except: Option<(u32, u32, u32)>,
 ) -> Option<(f64, u32, u32, u32)> {
-    let origin = DVec3::new(ray[0] as f64, ray[1] as f64, ray[2] as f64);
-    let direction = DVec3::new(ray[4] as f64, ray[5] as f64, ray[6] as f64);
-    let mut closest = None;
-    let mut maximum = ray[7] as f64;
-    for instance in poses {
-        let world = DMat4::from_cols_array(&instance.world.to_cols_array().map(f64::from));
-        for (mesh_id, mesh) in assets[instance.model].meshes.iter().enumerate() {
-            for (primitive, indices) in mesh.indices.chunks_exact(3).enumerate() {
-                if except == Some((instance.id, mesh_id as u32, primitive as u32)) {
-                    continue;
-                }
-                let mut p = [0, 1, 2].map(|i| {
-                    world.transform_point3(DVec3::from_array(
-                        mesh.vertices[indices[i] as usize].position.map(f64::from),
-                    ))
-                });
-                // Bake the pose with the loader's authored-side convention:
-                // mirrored geometry reverses indices. The oracle still solves
-                // world-space planes/edges independently of object-space MT.
-                if world.determinant() < 0. {
-                    p.swap(1, 2);
-                }
-                let normal = (p[1] - p[0]).cross(p[2] - p[0]);
-                let denom = normal.dot(direction);
-                if denom == 0.
-                    || (denom >= 0.
-                        && !assets[instance.model].materials[mesh.material].double_sided)
-                {
-                    continue;
-                }
-                let t = normal.dot(p[0] - origin) / denom;
-                if t < ray[3] as f64 || t > maximum || (open_end && t >= ray[7] as f64) {
-                    continue;
-                }
-                let point = origin + direction * t;
-                if (0..3).all(|i| (p[(i + 1) % 3] - p[i]).cross(point - p[i]).dot(normal) >= 0.) {
-                    maximum = t;
-                    closest = Some((t, instance.id, mesh_id as u32, primitive as u32));
+    WorldOracle::new(assets, poses).nearest(ray, open_end, except)
+}
+
+/// `oracle_except` over one set of posed instances, their triangles placed
+/// in world space once for every ray asked of them: a test tracing many rays
+/// through the same instances poses each triangle once, not once a ray.
+pub(super) struct WorldOracle {
+    triangles: Vec<WorldTriangle>,
+}
+
+/// A posed triangle: its world corners in raster winding, their edges, its
+/// unnormalised normal, whether its material is double-sided, and its
+/// instance's index, mesh and triangle.
+struct WorldTriangle {
+    corners: [DVec3; 3],
+    edges: [DVec3; 3],
+    normal: DVec3,
+    double_sided: bool,
+    identity: (u32, u32, u32),
+}
+
+impl WorldOracle {
+    pub(super) fn new(assets: &[Asset], poses: &[Pose]) -> Self {
+        let mut triangles = Vec::new();
+        for instance in poses {
+            let world = DMat4::from_cols_array(&instance.world.to_cols_array().map(f64::from));
+            let mirrored = world.determinant() < 0.;
+            for (mesh_id, mesh) in assets[instance.model].meshes.iter().enumerate() {
+                let double_sided = assets[instance.model].materials[mesh.material].double_sided;
+                for (primitive, indices) in mesh.indices.chunks_exact(3).enumerate() {
+                    let mut p = [0, 1, 2].map(|i| {
+                        world.transform_point3(DVec3::from_array(
+                            mesh.vertices[indices[i] as usize].position.map(f64::from),
+                        ))
+                    });
+                    // Bake the pose with the loader's authored-side convention:
+                    // mirrored geometry reverses indices. The oracle still solves
+                    // world-space planes/edges independently of object-space MT.
+                    if mirrored {
+                        p.swap(1, 2);
+                    }
+                    triangles.push(WorldTriangle {
+                        corners: p,
+                        edges: [0, 1, 2].map(|i| p[(i + 1) % 3] - p[i]),
+                        normal: (p[1] - p[0]).cross(p[2] - p[0]),
+                        double_sided,
+                        identity: (instance.id, mesh_id as u32, primitive as u32),
+                    });
                 }
             }
         }
+        Self { triangles }
     }
-    closest
+
+    /// The nearest hit of `ray`, as `oracle_except` gives it.
+    pub(super) fn nearest(
+        &self,
+        ray: [f32; 8],
+        open_end: bool,
+        except: Option<(u32, u32, u32)>,
+    ) -> Option<(f64, u32, u32, u32)> {
+        let origin = DVec3::new(ray[0] as f64, ray[1] as f64, ray[2] as f64);
+        let direction = DVec3::new(ray[4] as f64, ray[5] as f64, ray[6] as f64);
+        let mut closest = None;
+        let mut maximum = ray[7] as f64;
+        for triangle in &self.triangles {
+            if except == Some(triangle.identity) {
+                continue;
+            }
+            let (p, normal) = (&triangle.corners, triangle.normal);
+            let denom = normal.dot(direction);
+            if denom == 0. || (denom >= 0. && !triangle.double_sided) {
+                continue;
+            }
+            let t = normal.dot(p[0] - origin) / denom;
+            if t < ray[3] as f64 || t > maximum || (open_end && t >= ray[7] as f64) {
+                continue;
+            }
+            let point = origin + direction * t;
+            if (0..3).all(|i| triangle.edges[i].cross(point - p[i]).dot(normal) >= 0.) {
+                maximum = t;
+                let (index, mesh, primitive) = triangle.identity;
+                closest = Some((t, index, mesh, primitive));
+            }
+        }
+        closest
+    }
 }
 
 #[test]
