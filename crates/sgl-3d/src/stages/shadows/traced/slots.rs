@@ -38,30 +38,30 @@ pub(crate) struct SlotLight {
 }
 
 impl SlotLights {
-    /// The lights of a frame of `scene` seen as `input`, whose frame data
-    /// is `frame`, with the local lights the atlas placed `ranked`.
-    pub fn of(
+    /// Becomes the lights of a frame of `scene` seen as `input`, whose
+    /// frame data is `frame`, with the local lights the atlas placed
+    /// `ranked`, in the storage it holds, which grows only past the most
+    /// lights a frame has ranked (AR-14).
+    pub fn fill(
+        &mut self,
         input: &crate::FrameInput,
         frame: &FrameUniform,
         scene: &crate::Scene,
         ranked: &[LightId],
-    ) -> Self {
-        let directional = crate::view::directional_shadow(input, input.camera.eye)
+    ) {
+        self.directional = crate::view::directional_shadow(input, input.camera.eye)
             .map(|(index, _)| index)
             .filter(|&index| {
                 frame.directional_lights[index].shadow_opacity > SHADOW_OPACITY_CUTOFF
             });
-        let local = ranked
-            .iter()
-            .filter_map(|&id| {
-                let light = scene.light(id).ok()?;
-                (light.shadow_opacity > SHADOW_OPACITY_CUTOFF).then_some(SlotLight {
-                    id,
-                    baked: light.baked,
-                })
+        self.local.clear();
+        self.local.extend(ranked.iter().filter_map(|&id| {
+            let light = scene.light(id).ok()?;
+            (light.shadow_opacity > SHADOW_OPACITY_CUTOFF).then_some(SlotLight {
+                id,
+                baked: light.baked,
             })
-            .collect();
-        Self { directional, local }
+        }));
     }
 
     /// Whether no slot holds a light.

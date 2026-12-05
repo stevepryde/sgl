@@ -2881,17 +2881,22 @@ discard nothing a returning light could use, and the uniform-tile resets of movi
 - **Rule.** Each word's chain runs four lanes while any of its slots after the first holds a light,
   one lane (the word's first slot) otherwise, and none while the word holds no light; every shape
   of a word shares the word's targets, so its first slot continues and a light joining a later slot
-  is a newcomer with its restart bit (S-6). A word that holds no light keeps its targets; the next
-  light to take one of its slots carries a restart bit, so its stale moments are never read. A
+  is a newcomer with its restart bit (S-6). A word that holds no light keeps its targets for
+  `denoise::IDLE_FRAMES` (120) frames, counting frames the stage does not run, then lets go of
+  them (D-146); the next light to take one of its slots carries a restart bit, so neither its stale
+  moments nor those of targets made again are read. A
   change of `Settings::ray_traced_shadow_quality` changes only the number of filter passes and
   keeps every history.
 - **Raised by.** Local lights joining or leaving a word's slots.
 - **Stays triggered while.** Nothing beyond S-6.
-- **Source.** SGL3D's own (D-101). Code: `src/stages/shadows/traced/denoise.rs` (`Shape::of`,
-  `Targets::hold`), `src/stages/shadows/traced.rs` (`TracedShadows::encode`).
+- **Source.** SGL3D's own (D-101, D-146). Code: `src/stages/shadows/traced/denoise.rs`
+  (`Shape::of`, `Targets::hold`, `Targets::idle`), `src/stages/shadows/traced.rs`
+  (`TracedShadows::encode`).
 - **Guard.** `the_directional_light_keeps_its_history_across_the_denoiser_s_shapes`,
   `a_denoised_slot_keeps_its_light_s_history_and_restarts_alone`
-  (`src/stages/shadows/traced/tests.rs`).
+  (`src/stages/shadows/traced/tests.rs`),
+  `a_word_lets_go_of_its_targets_once_its_lights_have_been_gone_for_its_idle_frames`
+  (`src/stages/shadows/traced/tests/resources.rs`).
 - **Status.** Rule.
 
 ### Ray-traced shadows: AMD denoiser (every slot holding a light)

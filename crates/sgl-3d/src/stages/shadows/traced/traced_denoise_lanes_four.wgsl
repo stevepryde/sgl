@@ -7,8 +7,7 @@
 alias FfxDnsrFloat=vec4<f32>;
 alias FfxDnsrUint=vec4<u32>;
 alias FfxDnsrBool=vec4<bool>;
-// The lanes, and each lane's bit in a word of the group's votes.
-const FFX_DNSR_LANES:u32=4u;
+// Each lane's bit in a word of the group's votes.
 const FFX_DNSR_LANE_BITS:FfxDnsrUint=vec4(1u,2u,4u,8u);
 fn ffx_dnsr_all(lanes:FfxDnsrBool)->bool {
  return all(lanes);

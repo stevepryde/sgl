@@ -26,6 +26,17 @@ pub(crate) const FILTER_ENTRY: &str = "traced_denoise_filter";
 pub(super) const WORDS: usize = shadow_mask::LAYERS as usize;
 /// Each chain's bind groups: one for each half of the history pair.
 const GROUPS: usize = 2;
+/// The frames a word's targets outlive its last light: a word that has
+/// held no light for this many frames lets go of them, and makes them
+/// again, its history restarting, when a light next takes one of its
+/// slots, as any newcomer's does. Two seconds at 60 frames a second, the
+/// keep window an idle reflected view's targets have (D-77), so a light
+/// that leaves the atlas's ranking for a moment reallocates nothing
+/// (D-146).
+pub(super) const IDLE_FRAMES: u32 = 120;
+/// The moments' layers: each slot's mean, variance and temporal sample
+/// count, a layer each, a slot a channel (D-146).
+const MOMENT_LAYERS: u32 = 3;
 
 static UTIL: shading::Module = shading::Module {
     name: "ffx_denoiser_shadows_util",
@@ -161,9 +172,9 @@ pub(super) const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba1
 /// a layer a word, and each tracing pixel's shading normal, which the
 /// trace writes; the denoised visibility, four words a tracing pixel, word
 /// w its slots 4w to 4w + 3 as the trace packs them, which the upsample
-/// reads; and each word's own targets, made the first time the word holds
-/// a light, so that a frame whose lights fill one word allocates one
-/// word's.
+/// reads; and each word's own targets, made when the word comes to hold a
+/// light and let go `IDLE_FRAMES` frames after it last held one, so that
+/// a frame whose lights fill one word holds one word's.
 pub(super) struct Targets {
     reduced: [u32; 2],
     pub tiles: wgpu::TextureView,
@@ -174,6 +185,8 @@ pub(super) struct Targets {
     /// another, share it.
     scratch: wgpu::TextureView,
     words: [Option<WordTargets>; WORDS],
+    /// The frames since each word last held a light.
+    idle: [u32; WORDS],
 }
 
 /// A word's targets: each 8×8 group's metadata; the reprojected and
@@ -183,10 +196,11 @@ pub(super) struct Targets {
 /// pair whose halves alternate with the
 /// moments', so that a frame rendered again reads the history its last
 /// finished frame left (the History contract); the moments' pair, a layer
-/// a slot; and the uniform that names the word to the passes. The
-/// metadata and halves hold the word's slots in a texel's channels. Both
-/// shapes share them, so a slot's history continues from a frame of one
-/// shape to the next of another.
+/// a moment (`MOMENT_LAYERS`); and the uniform that names the word to the
+/// passes. The metadata, halves and moments hold the word's slots in a
+/// texel's channels. Both shapes share them, so a slot's history continues
+/// from a frame of one shape to the next of another. 80 bytes a tracing
+/// texel: about 41 MB at 1920×1080.
 struct WordTargets {
     metadata: wgpu::TextureView,
     history: [wgpu::TextureView; 2],
@@ -199,7 +213,6 @@ impl WordTargets {
         let [width, height] = reduced;
         let words = wgpu::TextureFormat::Rgba32Uint;
         let half = |label| texture(device, label, reduced, 1, words);
-        let lanes = shadow_mask::LAYERS;
         Self {
             metadata: texture(
                 device,
@@ -214,7 +227,7 @@ impl WordTargets {
                     device,
                     "ray-traced shadow moments",
                     reduced,
-                    lanes,
+                    MOMENT_LAYERS,
                     wgpu::TextureFormat::Rgba16Float,
                 )
             }),
@@ -266,22 +279,33 @@ impl Targets {
                 wgpu::TextureFormat::Rgba32Uint,
             ),
             words: Default::default(),
+            idle: [0; WORDS],
         }
     }
 
-    /// Makes word `word`'s targets, where it has none yet: before the
-    /// first frame it holds a light encodes its chain.
+    /// Makes word `word`'s targets, where it has none: before a frame in
+    /// which it holds a light encodes its chain.
     pub fn hold(&mut self, device: &wgpu::Device, word: usize) {
         let reduced = self.reduced;
+        self.idle[word] = 0;
         self.words[word].get_or_insert_with(|| WordTargets::new(device, reduced, word));
+    }
+
+    /// Counts a frame in which word `word` holds no light, and lets go of
+    /// its targets once it has held none for `IDLE_FRAMES` frames: whether
+    /// it let go of them in this one, so that the groups binding them are
+    /// forgotten too (`Denoiser::forget_word`).
+    pub fn idle(&mut self, word: usize) -> bool {
+        self.idle[word] = self.idle[word].saturating_add(1);
+        self.idle[word] >= IDLE_FRAMES && self.words[word].take().is_some()
     }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 impl Targets {
     /// Word `word`'s moments' half `half` of the pair, where it has
-    /// targets: a layer a slot of the word, each texel its mean, variance
-    /// and temporal sample count.
+    /// targets: its slots' means, variances and temporal sample counts, a
+    /// layer each, a slot a channel.
     pub fn moments(&self, word: usize, half: usize) -> Option<&wgpu::TextureView> {
         Some(&self.words[word].as_ref()?.moments[half])
     }
@@ -385,17 +409,36 @@ impl Denoiser {
     /// Lets go of every shape's bind groups, which hold the targets they
     /// bound, as the stage's targets are made anew.
     pub fn forget_groups(&mut self) {
+        for word in 0..WORDS {
+            self.forget_word(word);
+        }
+    }
+
+    /// Lets go of every shape's bind groups of word `word`, which hold its
+    /// targets, as the word lets go of them (`Targets::idle`).
+    pub fn forget_word(&mut self, word: usize) {
         for chain in self
             .chains
             .iter_mut()
             .filter_map(|(_, chain)| chain.ready_mut())
         {
             for pass in std::iter::once(&mut chain.classification).chain(&mut chain.filters) {
-                for group in &mut pass.groups {
+                for group in &mut pass.groups[word * GROUPS..(word + 1) * GROUPS] {
                     group.forget();
                 }
             }
         }
+    }
+
+    /// Every bind group its chains keep.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub fn cached_groups(&self) -> impl Iterator<Item = &wgpu::BindGroup> {
+        self.chains
+            .iter()
+            .filter_map(|(_, chain)| chain.ready())
+            .flat_map(|chain| std::iter::once(&chain.classification).chain(&chain.filters))
+            .flat_map(|pass| &pass.groups)
+            .filter_map(super::CachedGroup::cached)
     }
 
     /// Denoises the traced visibility of word `word`'s slots, at `shape`,

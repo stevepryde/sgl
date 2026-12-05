@@ -4,7 +4,6 @@
 alias FfxDnsrFloat=f32;
 alias FfxDnsrUint=u32;
 alias FfxDnsrBool=bool;
-const FFX_DNSR_LANES:u32=1u;
 const FFX_DNSR_LANE_BITS:FfxDnsrUint=1u;
 fn ffx_dnsr_all(lanes:FfxDnsrBool)->bool {
  return lanes;

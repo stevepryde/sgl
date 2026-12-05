@@ -1421,9 +1421,14 @@ last, after everything it may use, and refuses a directive in it.
   a frame of one shape to the next of another, and a slot that joins the
   four-lane shape is a newcomer whose restart bit is set; a change of
   quality keeps the history, both qualities running the same chain to
-  different lengths. A word's targets (its metadata, scratch, history and
-  moments pairs and the uniform naming it) are made in the first frame it
-  holds a light and kept until a resize; the tile masks, the
+  different lengths. A word's targets (its metadata, its history and
+  moments pairs, the moments a layer a moment and a slot a channel, and
+  the uniform naming it; 80 bytes a tracing texel) are made in a frame it
+  holds a light and let go once it has held none, the stage running or
+  not, for 120 frames (`denoise::IDLE_FRAMES`, D-77's keep window), with
+  the chains' groups that bind them, so a light that leaves the ranking
+  for a moment reallocates nothing and a view that has stopped using a
+  word holds none of its memory ([D-146](decisions.md)); the tile masks, the
   half-resolution depth and normals and the denoised visibility, a word
   of four slots a texel per word, which each chain's last pass writes and
   the upsample reads, are the stage's. Decision (#204, RD-2/RD-6), measured natively on Metal on an Apple M5 at
@@ -1441,11 +1446,15 @@ last, after everything it may use, and refuses a directive in it.
   the denoised slots' was smooth and right, mean error against the
   analytic share 0.109 against 0.064 and grain 0.079 against 0.002 in
   `a_soft_light_s_shadow_does_not_depend_on_its_slot`; denoised, the two
-  slots agree exactly. Each word the denoiser filters costs about 1.7 ms at
-  High and 1.4 ms at Low on the streaming routes, where the blend cost
-  0.7–0.8 ms for every slot after the first word together: a scene whose
-  lights fit one word saves the blend, and one that fills all four words
-  takes 8.5 against 4.2 ms at High. The denoiser
+  slots agree exactly. The denoiser's passes are created without WGSL's
+  zero-initialisation of workgroup memory, which each of their programs
+  writes before it reads: on Metal it cost every 8×8 group of a pass
+  about as much as its filtering, so that a filter pass took 0.45 ms with
+  nothing to filter. Each word the denoiser filters then costs about
+  0.5 ms at High and 0.4 ms at Low on the streaming routes, against 1.7
+  and 1.4 ms with it, so a scene that fills all four words takes the stage
+  about 3.6 ms at High, where it took 8.5 ms, and 4.2 ms with the blend
+  ([D-146](decisions.md)). The denoiser
   takes a pixel's history only where the stored depth there is its own
   surface's: the linear depth its surface is expected to have had from
   the last frame's camera, its depth now plus the G-buffer's depth motion

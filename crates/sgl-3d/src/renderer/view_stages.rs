@@ -106,6 +106,7 @@ pub(super) fn begin_view(
         outline,
         rendered,
         targets_generation,
+        traced_shadows,
         #[cfg(feature = "diagnostics")]
         probe,
         ..
@@ -211,7 +212,8 @@ pub(super) fn begin_view(
     // and its slots hold a light: the directional light with cascades and
     // the local lights the atlas placed. The frame then draws the shadow
     // maps something reads.
-    let slot_lights = SlotLights::of(input, &values.frame, scene, shadows.local.ranking());
+    let mut slot_lights = traced_shadows.take_slot_lights();
+    slot_lights.fill(input, &values.frame, scene, shadows.local.ranking());
     let narrowed =
         super::effective::shadow_stages(effective, prepare.hardware_rays(), &slot_lights);
     let traced =
@@ -448,6 +450,7 @@ pub(super) fn finish_view(
         &slot_lights,
         &mut ctx,
     );
+    traced_shadows.keep_slot_lights(slot_lights);
     // The camera's statistics, once both phases have appended to its sets.
     statistics.copy(
         device,

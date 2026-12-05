@@ -4808,3 +4808,63 @@ Use the [current specs](README.md) for implementation and the
   Rationale: the same rays and denoiser, spread over the block across
   frames, resolve the shadow at full resolution where the scene is still,
   at no cost in history.
+- **D-146** Decision, 2026-12-05 (#940): the ray-traced
+  shadow denoiser's passes run without WGSL's zero-initialisation of
+  workgroup memory; a word of the slot table lets go of its targets once
+  it has held no light for 120 frames; its moments are kept a layer a
+  moment; and the stage's frames make no bind group and fill the slot
+  lights without allocating once warm (AR-14).
+  Before. Each word holding a light cost about 1.7 ms at High and 1.4 ms
+  at Low (D-101) and kept 96 bytes a tracing texel (about 50 MB at
+  1920×1080) until the view was resized. Timed a word at a time on
+  `torches-1024`, a filter pass that returned at once still took 0.45 ms,
+  and a word whose tiles were all cleared 1.55 ms: the cost was the
+  zero-initialisation naga emits for the filter's 7 KB and the
+  classification's 3.8 KB of workgroup memory in each of their 8 100
+  groups, not the filtering. The moments' pair held four layers, a slot
+  each, of which the fourth channel was unused. The trace's group bound the
+  half of the depth pair the frame wrote, in a single cached slot, so it
+  was made again every frame, and the frame's slot lights were collected
+  into a new `Vec`.
+  Now. The classification and filter programs write every workgroup
+  variable before reading it (their atomics are stored 0 before use, the
+  shared input, depth, normals, quad and neighbourhood arrays filled
+  whole before a barrier), so their pipelines are created with
+  `zero_initialize_workgroup_memory` off; the trace, whose tile atomics
+  rely on it, keeps it. A word that holds no light for
+  `denoise::IDLE_FRAMES` (120) frames, counting frames the stage does not
+  run, drops its metadata, history and moments pairs and word uniform with
+  every chain's groups that bind them; a light that takes one of its
+  slots again is a newcomer, whose restart bit keeps it from reading
+  anything (S-8). The moments are three layers, mean, variance and count,
+  a slot a channel: the same half floats as before, 80 bytes a texel. The
+  depth pair is one texture of two layers, which the trace writes at
+  `TracedParams::current`, so its group binds the same view every frame;
+  the slot lights refill storage the stage lends each frame.
+  Measured natively on Metal on an Apple M5 at 1920×1080, streaming
+  example, 300 frames, median GPU frame time, the old and new builds
+  interleaved twice: `torches-1024` (four words) 18.46 → 13.13 ms at High
+  and 16.70 → 13.18 ms at Low; `walk` 12.16 → 9.86 ms at High. Pass groups
+  on the M5 attribute adjacent dispatches unreliably, so the frame is the
+  measure; timed a word at a time, a word's classification and filters
+  take about 0.4 and 0.12 ms at High, against 0.45 and 1.38 ms. The last
+  frame of each run is byte-identical before and after, at both
+  qualities, and every existing oracle test of the stage passes unchanged.
+  Low's frame time is now within the noise of High's on both routes.
+  Memory at 1920×1080, four words: 199 → 166 MB while they hold lights,
+  and nothing for a word 120 frames after its last light leaves.
+  Not taken: an explicit list of the tiles a word's lights reach, with
+  indirect dispatch. AMD's classification already clears every tile whose
+  region no light of the word reaches (its bits are all 0) and its filter
+  passes then return at the tile's metadata; with zero-initialisation
+  off, a word whose tiles are all cleared takes 0.21 ms (0.075
+  classification, 0.14 for three filter passes, which still write the
+  cleared values the neighbouring tiles and the next frame read), the most
+  such a list could save. Narrower moments (8-bit counts or means), which
+  change the result; and releasing the stage's own targets while it does
+  not run, which the opaque stage's cached shadow-mask group would keep
+  alive regardless (#1019).
+  Cost: none measured; the one-lane shape stores and loads three texels
+  of moments where it took one.
+  Rationale: the denoiser's cost now follows the tiles it filters, and its
+  memory the words a scene uses.

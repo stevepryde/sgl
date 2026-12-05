@@ -15,6 +15,7 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` ray-traced shadows (`Settings::ray_traced_shadows`): each group of four shadowed lights costs the denoiser about 0.5 ms a frame instead of 1.7 ms at 1920×1080 on an Apple M5, holds 80 bytes a half-resolution pixel instead of 96, and lets go of that memory 120 frames after its last light leaves, where it kept it until the view was resized ([D-146](specs/decisions.md)). The shadows are unchanged. No game-code changes are needed.
 - `sgl-2d` `Ui::begin` borrows the frame's input (`&UiInput`), where it took it by value, so a game keeps one `UiInput`, clears it after each frame and refills it without allocating. Migrate `ui.begin(&mut text, &mut list, input)` to `ui.begin(&mut text, &mut list, &input)`, binding a built input to a variable first.
 - `sgl-2d` `TextRenderer::end_frame` returns the changed pages as a `&[Handle<Texture>]` it reuses, where it returned a new `Vec`, and rewrites a changed page's pixels in place in its asset (new `Assets::get_mut`). Migrate `for page in text.end_frame(..)` to `for &page in text.end_frame(..)`, and pass the same `Assets` every frame.
 - `sgl-2d` `Renderer::encode_screen` and `Renderer::encode_blit_scene` record `render_screen`'s and `blit_scene`'s passes into the game's encoder, so a HUD over SGL3D is one submit a frame where it was three ([guide](crates/sgl-2d/README.md#ui-and-huds)). No game-code changes are needed.

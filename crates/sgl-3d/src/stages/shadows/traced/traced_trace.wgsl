@@ -109,7 +109,8 @@
 @group(3) @binding(2) var traced_f0:texture_2d<f32>;
 @group(3) @binding(3) var<uniform> traced:TracedParams;
 @group(3) @binding(4) var<uniform> shadow_mask_slots:ShadowMaskSlots;
-@group(3) @binding(5) var traced_half_depth:texture_storage_2d<r32float,write>;
+// The depth pair, a layer a frame: this frame's is TracedParams.current.
+@group(3) @binding(5) var traced_half_depth:texture_storage_2d_array<r32float,write>;
 // Each 8×4 tile's mask of the pixels that see each slot's light, slot s's
 // in channel s % 4 of layer s / 4 (tileclassification's
 // ReadRaytracedShadowMask, each of the denoiser's chains reading its
@@ -368,12 +369,12 @@ fn traced_pixel(q:vec2<u32>)->vec4<u32> {
  // upsample and the denoiser weigh it as a sky texel. The choice takes a
  // receiver wherever the block holds one.
  if z<=0. || !gbuffer_lit(textureLoad(traced_f0,pixel,0)) {
-  textureStore(traced_half_depth,q,vec4(TRACED_SKY_DEPTH));
+  textureStore(traced_half_depth,q,traced.current,vec4(TRACED_SKY_DEPTH));
   textureStore(traced_half_normal,q,vec4(0.));
   return vec4(0u);
  }
  let depth=traced_linear_depth(traced_position((vec2<f32>(pixel)+.5)*traced.full.zw,z));
- textureStore(traced_half_depth,q,vec4(depth));
+ textureStore(traced_half_depth,q,traced.current,vec4(depth));
  textureStore(traced_half_normal,q,vec4(gbuffer_base_normal(textureLoad(traced_normal,pixel,0)),f32(index)));
  return traced_cast(q,traced_block_pixel(q,traced_block_turn(q,index,depth)));
 }

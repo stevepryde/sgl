@@ -30,6 +30,9 @@ struct TracedParams {
  // whose depth motion is 0, whose view rays run along the camera's axis
  // and whose pixels span the same length at every depth).
  depth_motion:u32,
+ // The layer of the depth pair (traced.rs `Targets::depth`) this frame
+ // writes; the other holds the last frame's.
+ current:u32,
 }
 // The linear depth a texel the G-buffer drew nothing at records, which no
 // receiver holds under any projection. A receiver's linear depth says

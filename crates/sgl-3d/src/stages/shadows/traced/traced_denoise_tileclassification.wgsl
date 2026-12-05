@@ -36,8 +36,9 @@
 // sampled bilinearly from the scratch's two packed halves a lane
 // (traced_denoise_common.wgsl), where Wicked keeps it in R16G16 and
 // samples it through a linear sampler; and
-// the moments are kept in RGBA16F, a layer a slot, where Wicked keeps
-// R11G11B10, a lane reading and writing its own layer.
+// the moments are kept in RGBA16F, a layer a moment (mean, variance and
+// temporal sample count) and a slot a channel, a lane its own, where Wicked
+// keeps R11G11B10 a light (D-146).
 @group(0) @binding(0) var denoise_depth:texture_depth_2d;
 // The tracing pixels' shading normals the trace writes.
 @group(0) @binding(1) var denoise_normal:texture_2d<f32>;
@@ -164,20 +165,16 @@ fn FFX_DNSR_Shadows_ReadRaytracedShadowMask(linear_tile_index:u32)->FfxDnsrUint 
  let tiles=FFX_DNSR_Shadows_RoundedDivide(FFX_DNSR_Shadows_GetBufferDimensions().x,8u);
  return ffx_dnsr_uint(textureLoad(denoise_tiles,vec2(linear_tile_index%tiles,linear_tile_index/tiles),denoise_word,0));
 }
-// Each slot's previous moments, its lane's layer, zero in its first frame.
+// Each slot's previous moments, its lane's channel of each moment's layer,
+// zero in its first frame.
 fn FFX_DNSR_Shadows_ReadPreviousMomentsBuffer(history_pos:vec2<i32>)->FFX_DNSR_Shadows_Moments {
  let last=vec2<i32>(FFX_DNSR_Shadows_GetBufferDimensions())-1;
  let texel=clamp(history_pos,vec2(0),last);
- var layers=mat4x4<f32>();
- for (var lane=0u;lane<FFX_DNSR_LANES;lane++) {
-  layers[lane]=textureLoad(denoise_moments_previous,texel,lane,0);
- }
- let moments=transpose(layers);
  let first=FFX_DNSR_Shadows_IsFirstFrame();
  return FFX_DNSR_Shadows_Moments(
-  select(ffx_dnsr_float(moments[0]),FfxDnsrFloat(0.),first),
-  select(ffx_dnsr_float(moments[1]),FfxDnsrFloat(0.),first),
-  select(ffx_dnsr_float(moments[2]),FfxDnsrFloat(0.),first),
+  select(ffx_dnsr_float(textureLoad(denoise_moments_previous,texel,0u,0)),FfxDnsrFloat(0.),first),
+  select(ffx_dnsr_float(textureLoad(denoise_moments_previous,texel,1u,0)),FfxDnsrFloat(0.),first),
+  select(ffx_dnsr_float(textureLoad(denoise_moments_previous,texel,2u,0)),FfxDnsrFloat(0.),first),
  );
 }
 // The history's means at `texel`, a slot a lane.
@@ -201,12 +198,12 @@ fn FFX_DNSR_Shadows_ReadHistory(history_uv:vec2<f32>)->FfxDnsrFloat {
 fn FFX_DNSR_Shadows_WriteReprojectionResults(did:vec2<u32>,mean:FfxDnsrFloat,variance:FfxDnsrFloat) {
  textureStore(denoise_reprojection,did,traced_denoise_pack(mean,variance));
 }
-// Each slot's moments in its lane's layer.
+// Each slot's moments in its lane's channel of each moment's layer; one
+// lane leaves the word's other slots, which then hold no light, zero.
 fn FFX_DNSR_Shadows_WriteMoments(did:vec2<u32>,m:FfxDnsrFloat,s:FfxDnsrFloat,count:FfxDnsrFloat) {
- var moments=transpose(mat4x4(ffx_dnsr_float_texel(m),ffx_dnsr_float_texel(s),ffx_dnsr_float_texel(count),vec4(0.)));
- for (var lane=0u;lane<FFX_DNSR_LANES;lane++) {
-  textureStore(denoise_moments,did,lane,moments[lane]);
- }
+ textureStore(denoise_moments,did,0u,ffx_dnsr_float_texel(m));
+ textureStore(denoise_moments,did,1u,ffx_dnsr_float_texel(s));
+ textureStore(denoise_moments,did,2u,ffx_dnsr_float_texel(count));
 }
 fn FFX_DNSR_Shadows_WriteMetadata(idx:u32,mask:FfxDnsrUint) {
  let groups=FFX_DNSR_Shadows_RoundedDivide(FFX_DNSR_Shadows_GetBufferDimensions().x,8u);

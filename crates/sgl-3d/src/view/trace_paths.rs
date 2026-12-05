@@ -284,6 +284,16 @@ impl TracePaths {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+impl TracePaths {
+    /// The groups its paths keep, for tests that observe their reuse.
+    pub(crate) fn cached_groups(&self) -> impl Iterator<Item = &wgpu::BindGroup> {
+        self.paths
+            .iter()
+            .filter_map(|(_, path)| path.group.cached())
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::{BindingTier, DeviceRayForm, TracePaths};
     use crate::shading::{Module, RayQueryForm};

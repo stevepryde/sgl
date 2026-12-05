@@ -427,12 +427,14 @@ fn sample_counts(
         .expect("the stage ran and the slot's word holds a light");
     let size = moments.texture().size();
     let texels = (size.width * size.height) as usize;
-    // A layer a lane: mean, variance, count, 0 in half floats.
-    let layer = slot % 4;
+    // A layer a moment (mean, variance, count), a slot of the word a
+    // channel, in half floats: the counts' layer, the slot's channel.
+    const COUNT: usize = 2;
+    let channel = 2 * (slot % 4);
     test_support::read(device, queue, moments.texture(), 8)
-        [texels * 8 * layer..texels * 8 * (layer + 1)]
+        [texels * 8 * COUNT..texels * 8 * (COUNT + 1)]
         .chunks_exact(8)
-        .map(|texel| test_support::half(&texel[4..6]))
+        .map(|texel| test_support::half(&texel[channel..channel + 2]))
         .collect()
 }
 
@@ -3287,6 +3289,7 @@ fn a_normal_mapped_surface_does_not_shadow_itself() {
 mod casters;
 mod edges;
 mod history;
+mod resources;
 
 // Plausible defects (B-4 and B-27 of the 2026-11-18 history audit, S-25):
 // a frame rendered and not finished, its encoder dropped or its commands
