@@ -95,14 +95,14 @@ fn shade_surface(i:Fragment,raster_front:bool)->ShadedFragment {
 }
 // The frame's screen-space indirect light at a camera fragment whose
 // surface's normal is `normal`, from the program's provider
-// (camera_screen_indirect): the kept result's in the opaque stage's fused
-// and lighting passes while the pass has one, else none. A probe capture,
-// which composes the same programs, takes none.
+// (camera_screen_indirect): this frame's result in the opaque stage's
+// lighting pass while the pass ran, else none. A probe capture, which
+// composes the same programs, takes none.
 fn raster_screen_indirect(i:Fragment,normal:vec3<f32>)->ScreenIndirect {
  if (view.flags&VIEW_PROBE_CAPTURE)!=0u {
   return screen_indirect_none();
  }
- return camera_screen_indirect(i.previous_clip,normal);
+ return camera_screen_indirect(i.clip.xy,i.current_clip.w,normal);
 }
 // Probe captures, which keep their ambient light, occluded by their
 // material's occlusion, in color.
@@ -187,7 +187,6 @@ struct FusedOpaqueOutput {
  if s.unlit {
   shaded=shade_unlit(s);
  } else {
-  context.screen_indirect=raster_screen_indirect(i,s.normal);
   shaded=shade_lit(s,context);
  }
  return FusedOpaqueOutput(stable.normal,stable.material,stable.motion,stable.f0,camera_color(shaded),camera_ambient(shaded),i.source_id,stable.anisotropy);

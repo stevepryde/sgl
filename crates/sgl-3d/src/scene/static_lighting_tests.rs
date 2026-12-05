@@ -171,13 +171,7 @@ fn fused_lit_color(
             }),
             ..Default::default()
         });
-        renderer.draw_test_camera(
-            scene,
-            &mut pass,
-            GeometryPass::Fused {
-                screen_indirect: false,
-            },
-        );
+        renderer.draw_test_camera(scene, &mut pass, GeometryPass::Fused);
     }
     queue.submit([encoder.finish()]);
     scene.finish_open_frame();

@@ -15,19 +15,16 @@ pub(crate) enum GeometryPass {
     GBufferAnisotropy,
     /// Lit colour, its ambient light, motion and source identity over the
     /// G-buffer's depth, the camera's surfaces shadowed as `shadows` says,
-    /// and with `screen_indirect` the screen-space indirect light the last
-    /// finished frame kept, all bound at group 3 (`shading::bind::shadow_mask`
-    /// or `shading::bind::contact_shadow`, and
-    /// `shading::bind::screen_indirect`).
+    /// and with `screen_indirect` this frame's screen-space indirect light,
+    /// all bound at group 3 (`shading::bind::shadow_mask` or
+    /// `shading::bind::contact_shadow`, and `shading::bind::screen_indirect`).
     Lighting {
         shadows: crate::shading::programs::CameraShadows,
         screen_indirect: bool,
     },
-    /// `GBuffer` and `Lighting` in one pass, with `screen_indirect` as
-    /// `Lighting`'s.
-    Fused {
-        screen_indirect: bool,
-    },
+    /// `GBuffer` and `Lighting` in one pass (never used with screen-space
+    /// indirect light, which gathers against the G-buffer before lighting).
+    Fused,
     /// A GPU-built directional cascade's casters, pulled as the camera's
     /// are, their positions from the positions slab their set binds.
     DirectionalShadow,
@@ -92,11 +89,6 @@ impl GeometryPass {
     /// without one: the frame after a first frame's.
     pub(super) fn with_screen_indirect(self) -> Option<Self> {
         match self {
-            Self::Fused {
-                screen_indirect: false,
-            } => Some(Self::Fused {
-                screen_indirect: true,
-            }),
             Self::Lighting {
                 shadows,
                 screen_indirect: false,
@@ -122,8 +114,6 @@ impl GeometryPass {
             Self::Lighting {
                 screen_indirect: true,
                 ..
-            } | Self::Fused {
-                screen_indirect: true
             }
         )
     }
@@ -188,7 +178,7 @@ pub(crate) fn depth(pass: GeometryPass) -> (bool, wgpu::CompareFunction) {
         | GeometryPass::VolumeEntry
         | GeometryPass::VolumeExit
         | GeometryPass::VolumeSecondExit => (true, Greater),
-        GeometryPass::GBuffer | GeometryPass::Fused { .. } => (true, GreaterEqual),
+        GeometryPass::GBuffer | GeometryPass::Fused => (true, GreaterEqual),
         GeometryPass::GBufferAnisotropy
         | GeometryPass::Lighting { .. }
         | GeometryPass::TemporalComposition { footprint: false }
@@ -224,7 +214,7 @@ pub(super) fn targets(pass: GeometryPass, anisotropy_inline: bool) -> Vec<wgpu::
             gbuffer::MOTION,
             gbuffer::SOURCE_ID,
         ],
-        Fused { .. } => vec![
+        Fused => vec![
             gbuffer::NORMAL,
             gbuffer::MATERIAL,
             gbuffer::MOTION,

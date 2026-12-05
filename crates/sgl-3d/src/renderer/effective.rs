@@ -504,9 +504,13 @@ pub(super) fn resolve(
                 || content.hdr_effect
                 || depth_of_field.is_some()
                 || motion_blur.is_some()),
-        // Occlusion culling's late phase falls between the G-buffer passes,
-        // so the opaque stage takes its two-pass form.
-        fused: fused_supported && !disable.fused_opaque && !occlusion_culling,
+        // Occlusion culling's late phase and screen-space indirect light's
+        // same-frame gather fall between the G-buffer and lighting passes, so
+        // the opaque stage takes its two-pass form.
+        fused: fused_supported
+            && !disable.fused_opaque
+            && !occlusion_culling
+            && screen_indirect.is_none(),
         occlusion_culling,
         local_lights: !disable.local_lights,
         fog: fog(settings, input, content.fog_volumes, perspective),

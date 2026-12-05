@@ -1564,13 +1564,7 @@ fn lod_fused_source_preserves_pixels_and_uses_alternative_identity() {
                     }),
                     ..Default::default()
                 });
-                renderer.draw_test_camera(
-                    &scene,
-                    &mut pass,
-                    GeometryPass::Fused {
-                        screen_indirect: false,
-                    },
-                );
+                renderer.draw_test_camera(&scene, &mut pass, GeometryPass::Fused);
             }
             queue.submit([encoder.finish()]);
             evidence.push(

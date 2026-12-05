@@ -1,31 +1,35 @@
 //! Opaque: the sky, the G-buffer and lit colour (direct, baked, emitted and
-//! ambient light) over one depth, then ambient occlusion over the G-buffer's
-//! depth and normals, then, while it runs, screen-space indirect light over
-//! ambient occlusion's depth pyramid, the G-buffer's normals and the lit
-//! colour, kept for the next frame's lighting, which binds it at its group 3. Where the device has the colour attachments for it, the
-//! G-buffer and lighting are one fused pass; otherwise a G-buffer pass and a
-//! lighting pass at its depth write the same targets. Lit colour keeps its
-//! ambient light whole and records it apart, with the multiple scattering's
-//! share of it in its alpha, for source completion to occlude by this
-//! stage's visibility.
+//! ambient light) over one depth, ambient occlusion over the G-buffer's depth
+//! and normals, and, while it runs, screen-space indirect light over ambient
+//! occlusion's depth pyramid, the G-buffer's normals and the previous frame's
+//! motion-reprojected lit colour, consumed same-frame by the two-pass lighting
+//! pass at group 3, followed by full-size radiance capture for the next frame.
+//! Where the device has the colour attachments for it and none of occlusion
+//! culling, ray-traced shadows, contact shadows or screen-space indirect light
+//! runs, the G-buffer and lighting are one fused pass; otherwise a G-buffer
+//! pass and a lighting pass at its depth write the same targets. Lit colour
+//! keeps its ambient light whole and records it apart, with the multiple
+//! scattering's share of it in its alpha, for source completion to occlude by
+//! this stage's visibility.
 //!
 //! The renderer encodes it in the stage order's named parts: the G-buffer
-//! (`encode_gbuffer`), per phase of the camera's draw list, which leaves
-//! the G-buffer complete; the lighting (`encode_lighting`), the sky and the
-//! lighting pass at its depth over every phase's sets; then ambient
-//! occlusion (`encode_ambient_occlusion`), which builds the depth pyramid
-//! while either it or screen-space indirect light runs; then screen-space
-//! indirect light (`encode_screen_indirect`). The fused form's pass is its
-//! G-buffer part, and its lighting part encodes nothing. While occlusion
-//! culling runs, the stage takes its two-pass form, and the renderer encodes
-//! the cull stage's late phase between the early and late G-buffer passes,
-//! the late one loading the early one's targets. While ray-traced shadows
-//! run, the stage takes its two-pass form, the renderer encodes the
-//! ray-traced shadow stage between its G-buffer and lighting parts, and the
-//! lighting pass takes the lights the stage's mask holds from it, bound at
-//! its group 3. While contact shadows run, likewise the contact shadow
-//! stage, whose mask the lighting pass takes the directional light's
-//! shadow with, bound there.
+//! (`encode_gbuffer`), per phase of the camera's draw list, which leaves the
+//! G-buffer complete; in the fused form, `encode_lighting` releases any
+//! unused two-pass mask/indirect groups without drawing, followed by ambient
+//! occlusion (`encode_ambient_occlusion`); in the two-pass form, ambient
+//! occlusion (`encode_ambient_occlusion`, building the depth pyramid while
+//! either it or screen-space indirect light runs), screen-space indirect light
+//! (`encode_screen_indirect`), the sky and lighting pass (`encode_lighting`)
+//! at `Equal` depth over every phase's sets, and post-lighting radiance
+//! capture (`capture_screen_indirect_radiance`). While occlusion culling runs,
+//! the stage takes its two-pass form, and the renderer encodes the cull
+//! stage's late phase between the early and late G-buffer passes, the late one
+//! loading the early one's targets. While ray-traced shadows run, the stage
+//! takes its two-pass form, the renderer encodes the ray-traced shadow stage
+//! between its G-buffer and lighting parts, and the lighting pass takes the
+//! lights the stage's mask holds from it, bound at its group 3. While contact
+//! shadows run, likewise the contact shadow stage, whose mask the lighting
+//! pass takes the directional light's shadow with, bound there.
 //!
 //! Reads: the camera view and its draw list, group 0's camera lit and unlit
 //! groups, the geometry pipelines, the ray-traced shadow mask and slot table
@@ -64,8 +68,8 @@ pub(crate) struct Opaque {
     ambient_occlusion_ran: bool,
     /// Screen-space indirect light, made the first frame it runs.
     screen_indirect: Option<screen_indirect::ScreenIndirect>,
-    /// Whether the frame's camera lighting takes the last finished frame's
-    /// screen-space indirect light (`ScreenIndirect::begin`).
+    /// Whether this frame's two-pass lighting consumes same-frame
+    /// screen-space indirect light (`ScreenIndirect::begin` & `encode`).
     screen_indirect_read: bool,
     /// The lighting pass's group 3 while ray-traced shadows run
     /// (`shading::bind::shadow_mask`).
@@ -73,12 +77,12 @@ pub(crate) struct Opaque {
     /// The lighting pass's group 3 while contact shadows run
     /// (`shading::bind::contact_shadow`).
     contact_shadow: CachedGroup,
-    /// The fused and lighting passes' group 3 while they take screen-space
+    /// The two-pass lighting pass's group 3 while it takes screen-space
     /// indirect light, without a mask, with the shadow mask and with the
     /// contact mask (`shading::bind::screen_indirect`,
     /// `shading::bind::shadow_mask_screen_indirect`,
     /// `shading::bind::contact_shadow_screen_indirect`), for each half of
-    /// its pair they read.
+    /// its pair it reads.
     screen_indirect_groups: [[CachedGroup; 2]; 3],
 }
 
@@ -112,11 +116,10 @@ impl Opaque {
     }
 
     /// The stage over `unlit` group 0 for its sky, and the group 3 layouts
-    /// of its camera lighting: the lighting pass's while ray-traced shadows
-    /// run (`shadow_mask`) and while contact shadows run (`contact_shadow`),
-    /// the fused and lighting passes' while they take screen-space indirect
-    /// light (`screen_indirect`), and the lighting pass's with it and either
-    /// mask (`shadow_mask_screen_indirect`, `contact_screen_indirect`).
+    /// of its two-pass lighting: while ray-traced shadows run (`shadow_mask`),
+    /// while contact shadows run (`contact_shadow`), while screen-space
+    /// indirect light runs (`screen_indirect`), and with it and either mask
+    /// (`shadow_mask_screen_indirect`, `contact_screen_indirect`).
     pub fn new(
         unlit: &wgpu::BindGroupLayout,
         [
@@ -144,11 +147,12 @@ impl Opaque {
         }
     }
 
-    /// Begins the frame's screen-space indirect light, before any pass
-    /// lights a surface: whether the camera lighting takes the last
-    /// finished frame's (SI-1, SI-2). In a frame that does not run it, the
-    /// stage and the groups that bind its kept result go, so it holds
-    /// nothing while off, and the next frame that runs it restarts.
+    /// Begins the frame's screen-space indirect light before opaque passes
+    /// run: whether a previous frame's captured radiance exists so this
+    /// frame's pre-lighting gather and two-pass lighting read can run (SI-1,
+    /// SI-2). In a frame that does not run it, the stage and the groups that
+    /// bind its kept result go, so it holds nothing while off, and the next
+    /// frame that runs it restarts.
     fn begin_screen_indirect(&mut self, ctx: &mut FrameContext<'_>) {
         ctx.pipelines.plans_screen_indirect = false;
         let Some(settings) = ctx.effective.screen_indirect else {
@@ -176,10 +180,9 @@ impl Opaque {
         ctx.pipelines.plans_screen_indirect = !self.screen_indirect_read;
     }
 
-    /// The fused or lighting pass's group 3 while it takes the last
-    /// finished frame's screen-space indirect light, with `mask` where the
-    /// lighting pass takes the ray-traced shadow mask or the contact mask
-    /// too.
+    /// The two-pass lighting pass's group 3 while it takes this frame's
+    /// screen-space indirect light, with `mask` where it takes the
+    /// ray-traced shadow mask or the contact mask too.
     fn screen_indirect_group(
         &mut self,
         device: &wgpu::Device,
@@ -354,8 +357,8 @@ impl Opaque {
     }
 
     /// Screen-space indirect light over ambient occlusion's depth pyramid,
-    /// the G-buffer and the lit colour, kept for the next frame's lighting,
-    /// where the settings run it.
+    /// the G-buffer and the previous frame's captured radiance, run before
+    /// opaque lighting so this frame's lighting consumes it immediately.
     pub fn encode_screen_indirect(&mut self, ctx: &mut FrameContext<'_>) {
         let Some(settings) = ctx.effective.screen_indirect else {
             return;
@@ -368,6 +371,7 @@ impl Opaque {
         // asks for the pass's programs and leaves it out.
         let Some(ao) = self.ambient_occlusion.ready() else {
             bounce.plan(ctx.compiler);
+            self.screen_indirect_read = false;
             return;
         };
         let targets = ctx.targets;
@@ -375,10 +379,9 @@ impl Opaque {
             depth_pyramid: ao.depth_view().expect("the frame built the depth pyramid"),
             hilbert: ao.hilbert(),
             normals: &targets.normal,
-            color: &targets.color,
             motion: &targets.motion,
         };
-        bounce.encode(
+        self.screen_indirect_read = bounce.encode(
             (ctx.device, ctx.compiler),
             ctx.queue,
             ctx.encoder,
@@ -386,6 +389,30 @@ impl Opaque {
             &ctx.views.camera.view.uniform,
             &ctx.history,
             settings,
+            ctx.timing,
+        );
+    }
+
+    /// Captures this frame's lit colour and view depth after opaque lighting
+    /// for the next frame's screen-space indirect bounce sources.
+    pub fn capture_screen_indirect_radiance(&mut self, ctx: &mut FrameContext<'_>) {
+        if ctx.effective.screen_indirect.is_none() {
+            return;
+        }
+        let Some(bounce) = self.screen_indirect.as_mut() else {
+            return;
+        };
+        let Some(ao) = self.ambient_occlusion.ready() else {
+            return;
+        };
+        let Some(depth_pyramid) = ao.depth_view() else {
+            return;
+        };
+        bounce.capture_radiance(
+            ctx.device,
+            ctx.encoder,
+            depth_pyramid,
+            &ctx.targets.color,
             ctx.timing,
         );
     }
@@ -487,18 +514,10 @@ impl Opaque {
                 ..Default::default()
             });
             pass.set_bind_group(0, ctx.bindings.camera_lit(), &[]);
-            let screen_indirect = self.screen_indirect_group(ctx.device, None);
-            if let Some(group) = screen_indirect {
-                pass.set_bind_group(3, group, &[]);
-            }
-            ctx.views.camera.list.draw(
-                ctx.scene,
-                ctx.pipelines,
-                &mut pass,
-                GeometryPass::Fused {
-                    screen_indirect: screen_indirect.is_some(),
-                },
-            );
+            ctx.views
+                .camera
+                .list
+                .draw(ctx.scene, ctx.pipelines, &mut pass, GeometryPass::Fused);
         }
         ctx.views.camera.recorded_since(started);
     }

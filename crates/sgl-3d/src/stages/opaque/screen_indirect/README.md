@@ -3,19 +3,23 @@
 The opaque stage's near-field diffuse bounce (the architecture's
 [Screen-space indirect light](../../../../../../specs/sgl3d-architecture.md#designs-that-span-stages),
 [D-65](../../../../../../specs/decisions.md),
-[D-103](../../../../../../specs/decisions.md)): six dispatches at half the
+[D-103](../../../../../../specs/decisions.md),
+[D-153](../../../../../../specs/decisions.md)): six dispatches at half the
 render size, rounded up, each texel's receiver the full-size pixel at its
-upper left, in `screen_indirect.wgsl`, and the kept result's layout,
-similarity test and read in `src/shading/screen_indirect.wgsl`, which the
-pass and the lit programs both compose.
+upper left, before opaque lighting in the two-pass form, plus one full-size
+capture dispatch after opaque lighting, all in `screen_indirect.wgsl`, and
+the kept result's layout, similarity test and read in
+`src/shading/screen_indirect.wgsl`, which the pass and the lit programs both
+compose.
 
 | Dispatch | Reads | Writes |
 | --- | --- | --- |
-| `prefilter_sources` | depth, normals, lit colour | the bounce sources' four levels |
-| `gather` | depth, normals, lit colour, bounce sources | the frame's gather |
+| `prefilter_sources` | depth, normals, motion, previous captured radiance | the bounce sources' four levels |
+| `gather` | depth, normals, motion, previous captured radiance, bounce sources | the frame's gather |
 | `temporal` | depth, normals, gather, motion, last frame's kept result, accumulated light and moments | accumulated light, moments, the filter's guide |
 | `filter_near`, `filter_mid` | guide, light | filtered light |
-| `filter_far` | guide, light | the kept result |
+| `filter_far` | guide, light | the kept result (read same-frame by opaque lighting) |
+| `capture_radiance` | depth, lit colour (after opaque lighting) | packed `rgb9e5` radiance + `f32` view depth (`Rg32Uint`) for next frame |
 
 No dispatch writes more than four storage textures, WebGPU's default limit.
 
@@ -109,14 +113,17 @@ No dispatch writes more than four storage textures, WebGPU's default limit.
   (`an_open_plane_gathers_nothing`). SSRT3's `GTAOFastAcos` errs by up to
   0.008 rad, which leaves a receiver's own tangent plane covering a sliver
   of its horizon.
-- **Spacing and level** ([D-103](../../../../../../specs/decisions.md)).
+- **Spacing and level** ([D-103](../../../../../../specs/decisions.md),
+  [D-153](../../../../../../specs/decisions.md)).
   SSRT3 steps `radius / (steps + 1)` evenly from a jittered start and reads
   mip `min((j + 1) / 2, 4)`. Sample `k` of `n` sits at `((k + noise) / n)²`
   of the projected radius plus XeGTAO's 1.3-pixel floor (`xegtao_sample_s`),
   densest by the receiver, where a surface's solid angle is largest, and
-  reads the level `log2(offset) - 3.3`, XeGTAO's rule: the full-size targets
-  at level 0, so what lies by the receiver is resolved to the pixel, then
-  the bounce sources.
+  reads the bounce-source mip matching the radial gap to the next step
+  (`clamp(log2(max(step_width, 1.0)) - 1.0, 0, 4)`): the full-size targets
+  at level 0 beside the receiver, and area-averaged bounce sources at sparse
+  far steps so single-pixel HDR spikes do not alias into fireflies while thin
+  occluders stay resolved.
 - **Noise.** Bevy's Hilbert R2 noise turns the slices (`noise.x`) and jitters
   each slice's samples (`noise.y`, advanced by the golden ratio per slice,
   one value for all of a slice's samples so they stay in order outward) in
@@ -124,19 +131,30 @@ No dispatch writes more than four storage textures, WebGPU's default limit.
   third value by the golden ratio rounds the sectors' bounds.
 - **Bounce sources.** SSRT3's light and normal pyramids start at the full
   size; SGL3D's start at half (the pass's own size), the full-size targets
-  standing for level 0. One texel holds a source, so a sample makes one
-  load: the mean colour of its area, so a level holds the light the frame
-  does (the sky's share black); the normal of what lights it (the
-  children's mean by luminance); and the depth and place of its brightest
-  child where one stands out, so an emitter smaller than the texel stays
-  where it is, otherwise XeGTAO's depth filter of the children at the
-  texel's centre. Level 0 is allocated with each side rounded up to a
-  multiple of eight, so every level covers the frame exactly, and the
-  gather and the prefilter take each level's size from the texture.
-- **Light and coverage are kept, then read one frame late.** SSRT3 composes
-  in the same frame; SGL3D has no prepass to gather before shading (D-65).
+  standing for level 0 (with previous-frame captured radiance reprojected
+  through `motion` and validated within 5% relative view depth). One texel
+  holds a source, so a sample makes one load: the mean colour of its area, so
+  a level holds the light the frame does (the sky's share black); the normal
+  of what lights it (the children's mean by luminance); and the
+  perspective-correct (`1/z`) luminance-weighted centroid and depth of its
+  bright children (`light >= 0.5 * brightest`) where an emitter stands out,
+  so symmetric emitters stay centred and sloped planes stay exact, otherwise
+  XeGTAO's depth filter of the children at the texel's centre. Level 0 is
+  allocated with each side rounded up to a multiple of eight, so every level
+  covers the frame exactly, and the gather and the prefilter take each
+  level's size from the texture.
+- **Same-frame composition; previous-frame bounce radiance**
+  ([D-153](../../../../../../specs/decisions.md)). Like Godot's SSIL,
+  Wicked's SSGI and SSRT3, the pass runs after the two-pass G-buffer and
+  depth pyramid and before opaque lighting, so opaque lighting reads this
+  frame's filtered result bilaterally at each fragment's current screen
+  position with no receiver reprojection and no disocclusion silhouette
+  ghosting. After opaque lighting, `capture_radiance` packs full-size lit
+  colour (`rgb9e5`) and `f32` view depth into a parity-paired `Rg32Uint`
+  buffer for the next frame's bounce sources.
 - **A history the scene has left behind restarts**
-  ([D-103](../../../../../../specs/decisions.md), SI-7). SSRT3, Godot's SSIL
+  ([D-103](../../../../../../specs/decisions.md),
+  [D-153](../../../../../../specs/decisions.md), SI-7). SSRT3, Godot's SSIL
   and Wicked's SSGI accumulate the whole gather, and a moving occluder's
   coverage stays in that history where the occluder had been, a dark wake
   behind it for as long as the history lasts. SVGF has no rule for it
@@ -145,19 +163,27 @@ No dispatch writes more than four storage textures, WebGPU's default limit.
   it, the texel's own gather left out, at a rate of 1/2) and their
   accumulated mean, and reads one against the other as an EWMA control
   chart: within 2 standard deviations the history stands, past 3 it counts
-  for nothing and the accumulation restarts from the frame's gather. The
-  deviation is the lesser of the Gaussian ratio and the root of the Poisson
-  deviance (`chart_deviations`): a gather is a count of sectors found, and
-  a few bright finds of a small emitter are no change. Nothing is clamped
-  toward a mean, so the accumulated light stays a mean of gathers.
-- **The filter is guided by the neighbourhood's mean**
-  ([D-103](../../../../../../specs/decisions.md), SI-8). SVGF weighs a tap
+  for nothing, the accumulation restarts from the frame's gather, and the
+  fast mean resets toward the new surroundings mean (`mix(fast, wide_mean,
+  rejected)`, matching AO-11) so a lighting step does not re-trigger on the
+  next constant frame. The deviation is the lesser of the Gaussian ratio and
+  the root of the Poisson deviance (`chart_deviations`): a gather is a count
+  of sectors found, and a few bright finds of a small emitter are no change.
+  Nothing is clamped toward a mean, so the accumulated light stays a mean of
+  gathers.
+- **The filter is guided by the neighbourhood's mean with first-pass firefly
+  suppression** ([D-103](../../../../../../specs/decisions.md),
+  [D-153](../../../../../../specs/decisions.md), SI-8). SVGF weighs a tap
   by how far its own light lies from the texel's. A gather's noise is
   skewed, a few bright finds among many misses, and that weight keeps each
   find where it is and out of its neighbours. The pass compares the
   accumulated means of the two texels' 5×5 neighbourhoods instead, against
   the larger of their deviations, so a pair weigh each other alike and the
-  filter is a mean of the light. Light and coverage take one weight. A
+  filter is a mean of the light. On the first pass (`filter_near`), each
+  tap's luminance is clamped to its own accumulated 5×5 neighbourhood mean
+  plus two deviations (preserving chromaticity and leaving `history_out`
+  unbiased), preventing isolated HDR spikes from blooming into circular dots
+  across the three wavelet passes. Light and coverage take one weight. A
   pass's variance is taken as 3/8 of the last one's, the kernel's own
   reduction, in place of SVGF's filtered variance.
 

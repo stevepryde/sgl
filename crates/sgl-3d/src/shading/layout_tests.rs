@@ -419,6 +419,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         (
             si::SCREEN_INDIRECT_PASS.name,
             vec![
+                si::CAPTURE_ENTRY,
                 si::PREFILTER_ENTRY,
                 si::GATHER_ENTRY,
                 si::TEMPORAL_ENTRY,

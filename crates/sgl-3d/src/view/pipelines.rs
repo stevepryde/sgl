@@ -12,10 +12,10 @@
 //! pass while contact shadows run composes the contact provider
 //! (`shading::CONTACT_SHADOW`) and binds the contact mask there instead;
 //! every other pass composes the one that leaves the maps alone
-//! (`shading::CONTACT_SHADOW_NONE`). The fused and
-//! lighting passes while screen-space indirect light has a kept result
-//! compose its provider (`shading::CAMERA_SCREEN_INDIRECT`) and bind it at
-//! their group 3 too; every other pass composes the one that gives none.
+//! (`shading::CONTACT_SHADOW_NONE`). The two-pass lighting pass while
+//! screen-space indirect light runs composes its provider
+//! (`shading::CAMERA_SCREEN_INDIRECT`) and binds it at its group 3 too; every
+//! other pass (including the fused pass) composes the one that gives none.
 //! Those pipelines and their programs go in the first frame no view runs
 //! it (`screen_indirect_runs`). Every program
 //! composes the lit and material-map providers of the device's binding tier
@@ -165,15 +165,7 @@ impl GeometryPipelines {
             previous: None,
             screen_indirect: false,
             anisotropy_inline: attachments_fit(&limits, &targets(GeometryPass::GBuffer, true)),
-            fused_supported: attachments_fit(
-                &limits,
-                &targets(
-                    GeometryPass::Fused {
-                        screen_indirect: false,
-                    },
-                    true,
-                ),
-            ),
+            fused_supported: attachments_fit(&limits, &targets(GeometryPass::Fused, true)),
             unclipped_depth: device
                 .features()
                 .contains(wgpu::Features::DEPTH_CLIP_CONTROL),
@@ -263,7 +255,7 @@ impl GeometryPipelines {
             .get(&compiler, label, || job)
     }
 
-    /// Drops the fused and lighting pipelines that take screen-space
+    /// Drops the two-pass lighting pipelines that take screen-space
     /// indirect light, with their programs, in the first frame no view
     /// runs it (`running` false), so it holds nothing while off; whether it
     /// runs follows only the settings and the projection. The shadow-mask
@@ -373,16 +365,9 @@ impl GeometryPipelines {
                 },
                 "scene lighting",
             ),
-            Fused { screen_indirect } => (
-                Program::Geometry(GeometryForm::Camera {
-                    shadows: CameraShadows::Maps,
-                    screen_indirect,
-                }),
-                if screen_indirect {
-                    &self.lit_screen_indirect
-                } else {
-                    &self.lit
-                },
+            Fused => (
+                Program::Geometry(GeometryForm::Plain),
+                &self.lit,
                 "fused scene geometry and lighting",
             ),
             _ => (
@@ -456,7 +441,7 @@ impl GeometryPipelines {
             GBuffer => (SOURCE_VS_ENTRY, Some(STABLE_LEGACY_FS_ENTRY)),
             GBufferAnisotropy => (SOURCE_VS_ENTRY, Some(ANISOTROPY_FS_ENTRY)),
             Lighting { .. } => (SOURCE_VS_ENTRY, Some(SOURCE_FS_ENTRY)),
-            Fused { .. } => (SOURCE_VS_ENTRY, Some(FUSED_OPAQUE_FS_ENTRY)),
+            Fused => (SOURCE_VS_ENTRY, Some(FUSED_OPAQUE_FS_ENTRY)),
             CaptureShadow if !self.unclipped_depth => {
                 (SHADOW_UNCLIPPED_VS_ENTRY, Some(SHADOW_UNCLIPPED_FS_ENTRY))
             }

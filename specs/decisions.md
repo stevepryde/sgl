@@ -4988,3 +4988,99 @@ Use the [current specs](README.md) for implementation and the
   SSIL raise `MAX_HISTORY` from `16` to `32` (`-75%` AO stationary variance to
   `0.593/255`, `-30%..-57%` SSIL region RMS, `< 2.3%` post-removal residual
   after 4 frames).
+- **D-153** Decision, 2026-12-05 (#1029): screen-space indirect light
+  composes same-frame inside the opaque stage's two-pass form, selects
+  bounce-source mips by radial step width with a perspective-correct
+  centroid, suppresses HDR fireflies in the first filter pass, and resets
+  its fast history on SI-7 rejection.
+  Before. Three defects left moving scenes ghosted and floors speckled
+  with bright circular dots. (1) Under D-65/SI-2, screen-space indirect
+  light ran after opaque lighting and the next frame's fused or lighting
+  pass reprojected the previous frame's kept result per fragment. Every
+  pixel uncovered by a moving character, limb or weapon failed
+  `screen_indirect_similar` against the foreground mesh that hid it last
+  frame and fell back to `coverage = 0, light = 0` (SI-4), jumping to 100%
+  unoccluded ambient light and stamping a bright cutout silhouette of the
+  moving foreground onto the background. (2) Sparse fine-mip sampling
+  (`log2(offset) - 3.3`) of unclamped HDR lit colour (`MAX_RGB9E5 = 65408`)
+  combined with a mean-guided 3-pass à-trous filter (which does not
+  edge-stop against a single tap's own outlier value) spread isolated
+  single-texel HDR hits into ~15–25 px glowing circular dots across floors,
+  and `merge_sources` snapped high-contrast emitter positions to a single
+  corner child. (3) In SI-7 (`temporal`), rejecting stale history reset
+  `kept_moments.slow` to the new surroundings mean but left
+  `kept_moments.fast` half-way at the old value (unlike AO-11), causing
+  the chart to re-trigger on subsequent constant frames and pin `count` at
+  1 for 8+ frames after a lighting step.
+  Now. (1) While `Settings::screen_space_indirect` is on, the opaque stage
+  uses its existing two-pass form (`effective.fused` requires
+  `screen_indirect.is_none()`, removing the fused+SSIL pipeline variant):
+  G-buffer → traced/contact shadows → depth pyramid & ambient occlusion →
+  screen-space indirect light → opaque lighting (which reads this frame's
+  `kept[current]` bilaterally in current view space at the fragment's
+  current position, zero receiver reprojection) → `capture_radiance`,
+  which packs this frame's full-size lit colour (`rgb9e5`) and `f32` view
+  depth into a parity-paired `Rg32Uint` target for the next frame's
+  `prefilter_sources` and `gather` to reproject through `motion` (rejected
+  across a 5% relative view-depth mismatch or off screen). (2) `gather`
+  selects source mip `clamp(log2(max(step_width, 1.0)) - 1.0, 0, 4)` so
+  sparse steps read area-averaged bounce sources while thin occluders stay
+  resolved; `merge_sources` computes the perspective-correct (`1/z`)
+  luminance-weighted centroid of bright children (`light >= 0.5 * brightest`),
+  keeping sloped planes exact; and `filter_near` clamps each tap's
+  luminance (preserving chromaticity, leaving `history_out` unbiased) to
+  `other.mean.x + 2.0 * other.deviation.x` before the 3-pass wavelet runs.
+  (3) `temporal` resets `fast = mix(fast, wide_mean, rejected)` on SI-7
+  rejection, matching AO-11.
+  Measured headless:
+  - `a_disoccluded_surface_keeps_its_ambient_coverage_with_no_bright_silhouette`
+    (256×192, moving foreground blade uncovering occluded floor strip):
+    mean error vs standing reference dropped from `+0.1440` (`+0.95×` of
+    the wall's occlusion drop; `dyn 0.3072` vs `ref 0.1632`, unoccluded
+    `0.3141`) and p95 error `0.1902` (`1.26×` drop) to mean error `-0.0007`
+    (`-0.01×` drop; `dyn 0.1825` vs `ref 0.1831`) and p95 error `0.0063`
+    (`0.05×` drop).
+  - `a_flashing_hdr_emitter_produces_no_bright_dots_on_the_floor` (256×192,
+    radiance `[120, 90, 0]` box flashing above diffuse floor, narrow
+    equidistant annulus): flash-frame `max/median` dropped from `3.01`
+    (with XeGTAO mip offset) to `1.51` (frame 21), `1.60` (frame 22) and
+    `1.54` (frame 39 settled).
+  - `a_bright_small_emitter_produces_no_firefly_dots_on_the_floor`
+    (128×96, 0.1 m radiance-64 patch at 5 m radius): at Low, flash
+    `peak/oracle` dropped from `3.06` to `0.92`, settled `peak/oracle`
+    from `3.61` to `2.33`, and per-texel settled flicker RMS from `0.258`
+    to `0.114` (High: `0.184` → `0.075`) with energy share `0.677` / `0.673`.
+  - `a_change_reset_does_not_retrigger_on_the_next_frame`: counts after a
+    bright wall turns off went from `[(19, 16.0), (20, 1.0), (21, 1.0), …,
+    (27, 1.0)]` to `[(19, 16.0), (20, 1.0), (21, 2.0), (22, 3.0), (23, 4.0),
+    (24, 5.0), (25, 6.0), (26, 7.0), (27, 8.0)]`.
+  Sources. Godot 4 SSIL (`render_forward_clustered.cpp` / `ssil.glsl`),
+  Wicked Engine SSGI (`wiRenderPath3D.cpp` / `ssgiCS.hlsl`) and CDRIN
+  SSRT3 (`SSRTCS.compute`) all gather against the current frame's depth
+  prepass using last frame's colour and compose indirect light into the
+  same frame's lighting pass; `ambient_occlusion/temporal.wgsl` (AO-11)
+  already resets its fast history on rejection; read for the practice, no
+  code taken.
+  Not taken: reprojecting SSIL in post/completion (completion has no
+  diffuse albedo to separate indirect diffuse from specular/emissive);
+  3×3 rank-order Winsorization in `filter_near` (clipped 23.5% of
+  legitimate small-emitter energy at radius 1 m and raised first-frame MAE
+  from `0.0312` to `0.0358`); coarser `step_width` offset `0.5` (collapsed
+  thin dark post coverage in `a_history_lets_go_of_an_occluder_that_left`
+  from `0.119` to `0.037`).
+  Cost: takes the opaque stage's two-pass form while SSIL runs (matching
+  occlusion culling, traced shadows and contact shadows), adds one
+  full-size `capture_radiance` compute dispatch and a parity pair of
+  full-size `Rg32Uint` targets (+16 bytes per render pixel, ~49 bytes/pixel
+  total while on; freed when off), and drops the fused+SSIL pipeline
+  variant.
+  Accepted limits: bounce radiance from newly lit or newly revealed
+  emitters still lags by one frame because it reads the previous frame's
+  captured lit colour; SI-7's fast history (`rate = 0.5`) still takes 1–2
+  frames to clear a vacated band behind a walking occluder.
+  Rationale: same-frame composition over the two-pass G-buffer is the
+  standard engine design that eliminates disocclusion silhouette ghosting
+  at its root without inventing heuristics, while step-width mip selection,
+  perspective-correct centroids, unbiased first-pass firefly clamping and
+  the AO-11 fast-history reset remove the remaining dot and step-change
+  artefacts.

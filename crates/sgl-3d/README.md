@@ -1738,31 +1738,37 @@ input.screen_space_indirect_radius = 5.; // FrameInput: reach in metres, 1–25
 Off by default and in no preset. Diffuse light bouncing between nearby
 surfaces on screen, a lit wall onto the floor beside it, a coloured surface
 onto its neighbour: the scale the dynamic GI volume's probes are too far
-apart to hold. After ambient occlusion the opaque stage searches each
-half-size pixel's horizon (Low 24 samples, High 48) over ambient occlusion's
-depth pyramid, the G-buffer's normals and the frame's lit colour, which
-holds the last frame's bounce, so further bounces converge; accumulates up
-to 16 frames; and filters the result. Where what a surface gathers changes
-(a walking character over the ground, a light switched off, an emitter
-moved) its history restarts within a few frames, so occlusion and light
-leave no trail where they were. The next frame's opaque surfaces take that
-light as baked light, beneath their material's occlusion and outside the
-ambient light ambient occlusion occludes, and the share of their indirect
-diffuse light it covers (the environment's, the fill's, a bake's and the GI
-volumes') gives way to it, so no bounce is counted twice
+apart to hold. While it runs, the opaque stage uses its two-pass form: after
+the G-buffer and depth pyramid it searches each half-size pixel's horizon
+(Low 24 samples, High 48) over this frame's view depth and normals alongside
+the previous frame's motion-reprojected lit colour (which holds the previous
+frame's bounce, so further bounces converge), accumulates up to 32 frames,
+filters the result, and feeds it directly into this frame's opaque lighting
+pass; after lighting it captures this frame's lit radiance and view depth for
+the next frame. Where what a surface gathers changes (a walking character
+over the ground, a light switched off, an emitter moved) its history restarts
+within a few frames, so occlusion and light leave no trail where they were,
+and disoccluded surfaces behind moving objects keep their same-frame ambient
+coverage without bright silhouette cutouts. Opaque surfaces take that light
+as baked light, beneath their material's occlusion and outside the ambient
+light ambient occlusion occludes, and the share of their indirect diffuse
+light it covers (the environment's, the fill's, a bake's and the GI volumes')
+gives way to it, so no bounce is counted twice
 ([Screen-space indirect light](../../specs/sgl3d-architecture.md#designs-that-span-stages),
-[D-65](../../specs/decisions.md)).
+[D-65](../../specs/decisions.md), [D-153](../../specs/decisions.md)).
 
 Its limits are part of what it is:
 
 - It is screen-space. Light whose source is off screen, hidden or facing
   away from the receiver is absent, and appears and fades as the source
   enters and leaves the frame.
-- The bounce is one frame late. It follows a change within a few frames,
-  and one too slight to tell from its noise over about 16.
+- Receiver occlusion composes same-frame; bounce radiance from newly lit or
+  newly visible emitters is one frame late (read from the previous frame's
+  captured lit colour). It follows a change within a few frames, and one too
+  slight to tell from its noise over about 16.
 - A light or an occluder much smaller than the radius is found by few of a
   pixel's samples: at the default 5 m a small bright fixture close to a
-  surface gives about 60% of its light. A smaller radius resolves it.
+  surface gives about 60–68% of its light. A smaller radius resolves it.
 - It reads lit colour, so an emissive fixture whose light a scene light
   stands for (`emits_into_gi: false`) still lights what is near it, as
   Godot's SSIL does.
@@ -1773,14 +1779,15 @@ leaves it off. A camera cut, a resize, a level or radius change and a frame
 without it restart it (its history: [SI-1 to SI-8](../../specs/sgl3d-history.md)).
 It holds nothing while off (its targets, bind groups and pipelines go the
 first frame it does not run; call `Renderer::compile` after turning it back
-on, as after any settings change), and while on about 33 bytes a render
-pixel, with ambient occlusion's depth pyramid (about 5 bytes a render pixel)
-where ambient occlusion is off. On an Apple M5 at 1920×1080 its own passes
-take 3.5 ms a frame at `Low` and 4.2 ms at `High` (a wall beside a floor at
-the default radius, [D-103](../../specs/decisions.md)); reading the kept
-result costs the fused opaque pass 1.4 (1.3–2.1) ms on `bistro-daylight`'s
-`street` and 1.7 (1.6–2.4) ms on its `bevy`, and the split lighting pass 1.1
-(1.1–3.4) and 1.2 (1.1–1.5) ms. Measure the game's own routes.
+on, as after any settings change), and while on about 49 bytes a render
+pixel (including the parity-paired full-size captured radiance targets), with
+ambient occlusion's depth pyramid (about 5 bytes a render pixel) where
+ambient occlusion is off. On an Apple M5 at 1920×1080 its own passes take
+about 3.5 ms a frame at `Low` and 4.2 ms at `High` (a wall beside a floor at
+the default radius, [D-103](../../specs/decisions.md)), and it uses the
+opaque stage's two-pass form (where reading the kept result cost the split
+lighting pass 1.1–1.2 ms on `bistro-daylight`, plus the full-size radiance
+capture). Measure the game's own routes.
 [The port's provenance and departures](src/stages/opaque/screen_indirect/README.md).
 
 ## Baked specular probes

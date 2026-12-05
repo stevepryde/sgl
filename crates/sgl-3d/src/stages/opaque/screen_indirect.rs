@@ -1,15 +1,15 @@
 //! Screen-space indirect light: the opaque stage's bounce sources, gather,
-//! accumulation and filter at half the render size, after ambient
-//! occlusion, and the kept result the next frame's camera lighting reads
-//! (the architecture's Screen-space indirect light, D-65, D-103). See
-//! screen_indirect/README.md.
+//! accumulation and filter at half the render size before opaque lighting in
+//! the two-pass form, plus post-lighting full-size radiance capture for the
+//! next frame (the architecture's Screen-space indirect light, D-65, D-103,
+//! D-153). See screen_indirect/README.md.
 use crate::settings::ScreenSpaceIndirect;
 use crate::shading::uniforms::ViewUniform;
 use crate::view::cached_group::CachedGroup;
 use crate::view::compile::{Compiled, Compiler, Creation, Creator};
 use crate::view::history::{HistoryFrame, Kept, StageRun};
 
-/// The pass's six dispatches.
+/// The pass's seven dispatches.
 pub(crate) static SCREEN_INDIRECT_PASS: crate::shading::Module = crate::shading::Module {
     name: "screen_indirect_pass",
     source: sgl_post_fx::embed_wgsl!("screen_indirect.wgsl"),
@@ -20,6 +20,7 @@ pub(crate) static SCREEN_INDIRECT_PASS: crate::shading::Module = crate::shading:
     ],
 };
 /// The entry points its pipelines are created with.
+pub(crate) const CAPTURE_ENTRY: &str = "capture_radiance";
 pub(crate) const PREFILTER_ENTRY: &str = "prefilter_sources";
 pub(crate) const GATHER_ENTRY: &str = "gather";
 pub(crate) const TEMPORAL_ENTRY: &str = "temporal";
@@ -117,6 +118,10 @@ const SOURCE_FOOTPRINT: u32 = 1 << (SOURCE_MIPS - 1);
 struct Targets {
     size: [u32; 2],
     half: [u32; 2],
+    /// Full-size packed lit radiance (rgb9e5 in x, view depth in y) captured
+    /// after opaque lighting so the next frame gathers same-frame SSIL before
+    /// its lighting pass, parity-paired for unfinished-frame invariance (SI-6).
+    radiance: [wgpu::TextureView; 2],
     sources: wgpu::TextureView,
     source_levels: [wgpu::TextureView; SOURCE_MIPS as usize],
     gathered: wgpu::TextureView,
@@ -130,13 +135,13 @@ struct Targets {
 impl Targets {
     fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
         let half = size.map(|extent| extent.div_ceil(2).max(1));
-        let make = |label, format| {
+        let make_sized = |label, extent: [u32; 2], format| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
                     size: wgpu::Extent3d {
-                        width: half[0],
-                        height: half[1],
+                        width: extent[0],
+                        height: extent[1],
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
@@ -150,9 +155,11 @@ impl Targets {
                 })
                 .create_view(&Default::default())
         };
+        let make = |label, format| make_sized(label, half, format);
         let light = wgpu::TextureFormat::Rgba16Float;
         // Pairs of half floats, and a receiver's depth whole, one load each.
         let packed = wgpu::TextureFormat::Rgba32Uint;
+        let radiance_format = wgpu::TextureFormat::Rg32Uint;
         // Each side a multiple of the last level's footprint, so every level
         // covers the half-size frame exactly: the shader takes each level's
         // size from the texture, its one owner.
@@ -175,6 +182,13 @@ impl Targets {
         Self {
             size,
             half,
+            radiance: std::array::from_fn(|_| {
+                make_sized(
+                    "screen-space indirect captured radiance",
+                    size,
+                    radiance_format,
+                )
+            }),
             source_levels: std::array::from_fn(|level| {
                 sources.create_view(&wgpu::TextureViewDescriptor {
                     base_mip_level: level as u32,
@@ -195,8 +209,8 @@ impl Targets {
     }
 }
 
-/// What the frame's camera lighting reads: the last finished frame's kept
-/// result and the view it was kept in.
+/// What the frame's camera lighting reads: this frame's filtered result and
+/// its view.
 #[derive(Clone, Copy)]
 pub(crate) struct KeptRead<'a> {
     pub kept: &'a wgpu::TextureView,
@@ -205,33 +219,32 @@ pub(crate) struct KeptRead<'a> {
     pub half: usize,
 }
 
-/// What the frame's own inputs the pass reads.
+/// What the frame's own inputs the pre-lighting pass reads.
 pub(crate) struct Inputs<'a> {
     pub depth_pyramid: &'a wgpu::TextureView,
     pub hilbert: &'a wgpu::TextureView,
     pub normals: &'a wgpu::TextureView,
-    pub color: &'a wgpu::TextureView,
     pub motion: &'a wgpu::TextureView,
 }
 
 /// The pass's programs, apart from the kept result, which selects the
 /// camera lighting's pipeline whether or not they are compiled yet.
 struct Programs {
+    capture: wgpu::ComputePipeline,
     prefilter: wgpu::ComputePipeline,
     gather: wgpu::ComputePipeline,
     temporal: wgpu::ComputePipeline,
     filter_near: wgpu::ComputePipeline,
     filter_mid: wgpu::ComputePipeline,
     filter_far: wgpu::ComputePipeline,
-    /// The prefilter's and gather's groups, the filter's second pass's, and
-    /// for each half of the pairs the frame writes the accumulation's and
-    /// the filter's first and last passes'.
+    /// Cached bind groups per parity half (AR-14).
     groups: Groups,
 }
 
 struct Groups {
-    prefilter: CachedGroup,
-    gather: CachedGroup,
+    capture: [CachedGroup; 2],
+    prefilter: [CachedGroup; 2],
+    gather: [CachedGroup; 2],
     temporal: [CachedGroup; 2],
     filter_near: [CachedGroup; 2],
     filter_mid: CachedGroup,
@@ -244,7 +257,10 @@ const LABEL: &str = "screen-space indirect light";
 pub(crate) struct ScreenIndirect {
     programs: Compiled<Programs>,
     params: wgpu::Buffer,
+    /// Previous frame's camera, for temporal reprojection.
     kept_view: wgpu::Buffer,
+    /// Current frame's camera, for same-frame bilateral upsampling in lighting.
+    current_view: wgpu::Buffer,
     targets: Option<Targets>,
     /// The run, level and radius of the last finished frame's pass (SI-1,
     /// SI-6).
@@ -272,6 +288,7 @@ impl Programs {
             })
         };
         Creation::array([
+            pipeline(CAPTURE_ENTRY),
             pipeline(PREFILTER_ENTRY),
             pipeline(GATHER_ENTRY),
             pipeline(TEMPORAL_ENTRY),
@@ -283,6 +300,7 @@ impl Programs {
         // those are.
         .map(
             |[
+                capture,
                 prefilter,
                 gather,
                 temporal,
@@ -294,14 +312,16 @@ impl Programs {
                     CachedGroup::new(pipeline.get_bind_group_layout(0))
                 };
                 let groups = Groups {
-                    prefilter: group(&prefilter),
-                    gather: group(&gather),
+                    capture: [group(&capture), group(&capture)],
+                    prefilter: [group(&prefilter), group(&prefilter)],
+                    gather: [group(&gather), group(&gather)],
                     temporal: [group(&temporal), group(&temporal)],
                     filter_near: [group(&filter_near), group(&filter_near)],
                     filter_mid: group(&filter_mid),
                     filter_far: [group(&filter_far), group(&filter_far)],
                 };
                 Self {
+                    capture,
                     prefilter,
                     gather,
                     temporal,
@@ -322,15 +342,13 @@ impl ScreenIndirect {
     pub(crate) fn forget_inputs(&mut self) {
         if let Some(programs) = self.programs.ready_mut() {
             let groups = &mut programs.groups;
-            for group in [
-                &mut groups.prefilter,
-                &mut groups.gather,
-                &mut groups.filter_mid,
-            ]
-            .into_iter()
-            .chain(&mut groups.temporal)
-            .chain(&mut groups.filter_near)
-            .chain(&mut groups.filter_far)
+            for group in std::iter::once(&mut groups.filter_mid)
+                .chain(&mut groups.capture)
+                .chain(&mut groups.prefilter)
+                .chain(&mut groups.gather)
+                .chain(&mut groups.temporal)
+                .chain(&mut groups.filter_near)
+                .chain(&mut groups.filter_far)
             {
                 group.forget();
             }
@@ -359,6 +377,10 @@ impl ScreenIndirect {
                 "screen-space indirect kept view",
                 std::mem::size_of::<KeptView>() as u64,
             ),
+            current_view: uniform(
+                "screen-space indirect current view",
+                std::mem::size_of::<KeptView>() as u64,
+            ),
             targets: None,
             history: Kept::default(),
         }
@@ -366,9 +388,8 @@ impl ScreenIndirect {
 
     /// Begins a frame of a render of `size` whose history is `history`,
     /// with the pass running as `settings` says: leaves the frame's run
-    /// and returns whether its camera lighting takes the last finished
-    /// frame's kept result (`read`), where the frame continues it (SI-1,
-    /// SI-2). The opaque stage drops it in a frame that does not run it.
+    /// and returns whether a previous frame's captured radiance exists so
+    /// this frame will compute and read same-frame SSIL (SI-1).
     pub(crate) fn begin(
         &mut self,
         device: &wgpu::Device,
@@ -390,6 +411,12 @@ impl ScreenIndirect {
             });
         let run = StageRun::after(last.map(|(run, ..)| run), continues);
         self.history.leave((run, settings.level, settings.radius));
+        crate::counters::write_buffer(
+            queue,
+            &self.current_view,
+            0,
+            bytemuck::bytes_of(&KeptView::of(&history.camera, size)),
+        );
         let Some(previous) = history.previous_camera.filter(|_| run.count > 0) else {
             return false;
         };
@@ -402,43 +429,29 @@ impl ScreenIndirect {
         true
     }
 
-    /// What the frame's camera lighting reads, where it continues the last
-    /// finished frame's run (`begin`): that frame's kept result.
+    /// What this frame's camera lighting reads after `encode` wrote it:
+    /// this frame's filtered result and current view.
     pub(crate) fn read(&self) -> Option<KeptRead<'_>> {
         let &(run, ..) = self.history.left()?;
         if run.count == 0 {
             return None;
         }
-        let half = 1 - run.current;
+        let half = run.current;
         Some(KeptRead {
             kept: &self.targets.as_ref()?.kept[half],
-            view: &self.kept_view,
+            view: &self.current_view,
             half,
         })
     }
 
-    /// The frame's bounce sources, gather, accumulation and filter into the
-    /// halves of the pairs its run writes (`begin`), seen by `view`, at
-    /// `settings`, with the frame's `inputs`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn encode(
-        &mut self,
-        (device, compiler): (&wgpu::Device, &Compiler),
+    fn write_params(
+        &self,
         queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        inputs: &Inputs<'_>,
         view: &ViewUniform,
         history: &HistoryFrame,
         settings: crate::view::effective::ScreenIndirect,
-        timing: Option<&crate::timing::GpuTiming>,
+        reset: bool,
     ) {
-        let Some(programs) = self.programs.get(compiler, LABEL, || Programs::new) else {
-            return;
-        };
-        let &(run, ..) = self
-            .history
-            .left()
-            .expect("the frame began the pass (`begin`)");
         let targets = self.targets.as_ref().unwrap();
         let projection = view.projection;
         let tan_half = [1. / projection[0][0], 1. / projection[1][1]];
@@ -465,21 +478,73 @@ impl ScreenIndirect {
             radius: settings.radius,
             slices: slices(settings.level),
             noise_index: history.frames,
-            reset: u32::from(run.count == 0),
+            reset: u32::from(reset),
         };
         crate::counters::write_buffer(queue, &self.params, 0, bytemuck::bytes_of(&params));
+    }
+
+    /// Runs this frame's bounce sources, gather, accumulation and filter
+    /// before opaque lighting, reading the previous finished frame's
+    /// captured radiance (`targets.radiance[1 - current]`) and writing this
+    /// frame's result (`targets.kept[current]`). Returns whether this frame
+    /// wrote a result for camera lighting to bind.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode(
+        &mut self,
+        (device, compiler): (&wgpu::Device, &Compiler),
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        inputs: &Inputs<'_>,
+        view: &ViewUniform,
+        history: &HistoryFrame,
+        settings: crate::view::effective::ScreenIndirect,
+        timing: Option<&crate::timing::GpuTiming>,
+    ) -> bool {
+        let &(run, ..) = self
+            .history
+            .left()
+            .expect("the frame began the pass (`begin`)");
+        // Write params unconditionally so capture_radiance after lighting
+        // always has valid frame dimensions, even on frame 0 / cut / resize.
+        // On run.count == 1, previous radiance exists (from frame 0) while
+        // temporal history does not yet, so reset = true.
+        self.write_params(queue, view, history, settings, run.count <= 1);
+        let Some(_) = self.programs.get(compiler, LABEL, || Programs::new) else {
+            return false;
+        };
+        if run.count == 0 {
+            return false;
+        }
+        self.dispatch_passes(device, encoder, inputs, run.current, timing);
+        true
+    }
+
+    /// Dispatches the six half-resolution compute passes (prefilter, gather,
+    /// temporal, and the three à-trous filter passes) into `current`, reading
+    /// previous captured radiance and history from `1 - current`.
+    fn dispatch_passes(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        inputs: &Inputs<'_>,
+        current: usize,
+        timing: Option<&crate::timing::GpuTiming>,
+    ) {
+        let targets = self.targets.as_ref().unwrap();
+        let programs = self.programs.ready_mut().unwrap();
         let params = || (0, self.params.as_entire_binding());
         let texture = |binding, view| (binding, wgpu::BindingResource::TextureView(view));
         let workgroups = targets.half.map(|extent| extent.div_ceil(8));
         let groups = &mut programs.groups;
-        let group = groups.prefilter.get(
+        let group = groups.prefilter[current].get(
             device,
             "screen-space indirect bounce sources",
             &[
                 params(),
                 texture(1, inputs.depth_pyramid),
                 texture(2, inputs.normals),
-                texture(3, inputs.color),
+                texture(12, inputs.motion),
+                texture(25, &targets.radiance[1 - current]),
                 texture(5, &targets.source_levels[0]),
                 texture(6, &targets.source_levels[1]),
                 texture(7, &targets.source_levels[2]),
@@ -487,21 +552,21 @@ impl ScreenIndirect {
             ],
         );
         dispatch(encoder, &programs.prefilter, group, workgroups, timing);
-        let group = groups.gather.get(
+        let group = groups.gather[current].get(
             device,
             "screen-space indirect gather",
             &[
                 params(),
                 texture(1, inputs.depth_pyramid),
                 texture(2, inputs.normals),
-                texture(3, inputs.color),
                 texture(4, inputs.hilbert),
                 texture(9, &targets.sources),
+                texture(12, inputs.motion),
+                texture(25, &targets.radiance[1 - current]),
                 texture(10, &targets.gathered),
             ],
         );
         dispatch(encoder, &programs.gather, group, workgroups, timing);
-        let current = run.current;
         let group = groups.temporal[current].get(
             device,
             "screen-space indirect accumulation",
@@ -522,7 +587,7 @@ impl ScreenIndirect {
         );
         dispatch(encoder, &programs.temporal, group, workgroups, timing);
         // The filter: the accumulated light into the filtered target, that
-        // over the gather, and that into the kept result.
+        // over the gather, and that into this frame's kept result.
         let group = groups.filter_near[current].get(
             device,
             "screen-space indirect first filter",
@@ -558,6 +623,90 @@ impl ScreenIndirect {
         dispatch(encoder, &programs.filter_far, group, workgroups, timing);
     }
 
+    /// Captures this frame's lit colour and view depth after opaque lighting
+    /// into `targets.radiance[current]` for the next frame's pre-lighting
+    /// bounce sources.
+    pub(crate) fn capture_radiance(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        depth_pyramid: &wgpu::TextureView,
+        color: &wgpu::TextureView,
+        timing: Option<&crate::timing::GpuTiming>,
+    ) {
+        let Some(&(run, ..)) = self.history.left() else {
+            return;
+        };
+        self.capture_into(device, encoder, depth_pyramid, color, run.current, timing);
+    }
+
+    fn capture_into(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        depth_pyramid: &wgpu::TextureView,
+        color: &wgpu::TextureView,
+        slot: usize,
+        timing: Option<&crate::timing::GpuTiming>,
+    ) {
+        let Some(programs) = self.programs.ready_mut() else {
+            return;
+        };
+        let Some(targets) = self.targets.as_ref() else {
+            return;
+        };
+        let workgroups = targets.size.map(|extent| extent.div_ceil(8));
+        let group = programs.groups.capture[slot].get(
+            device,
+            "screen-space indirect capture radiance",
+            &[
+                (0, self.params.as_entire_binding()),
+                (1, wgpu::BindingResource::TextureView(depth_pyramid)),
+                (3, wgpu::BindingResource::TextureView(color)),
+                (
+                    24,
+                    wgpu::BindingResource::TextureView(&targets.radiance[slot]),
+                ),
+            ],
+        );
+        dispatch(encoder, &programs.capture, group, workgroups, timing);
+    }
+
+    /// Isolated unit-test helper: captures `color` into the opposite radiance
+    /// slot (`1 - run.current`) and dispatches the six half-resolution passes
+    /// directly (discarding temporal history when `run.count == 0`).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_for_test(
+        &mut self,
+        (device, compiler): (&wgpu::Device, &Compiler),
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        inputs: &Inputs<'_>,
+        color: &wgpu::TextureView,
+        view: &ViewUniform,
+        history: &HistoryFrame,
+        settings: crate::view::effective::ScreenIndirect,
+    ) {
+        let &(run, ..) = self
+            .history
+            .left()
+            .expect("the frame began the pass (`begin`)");
+        self.write_params(queue, view, history, settings, run.count == 0);
+        let Some(_) = self.programs.get(compiler, LABEL, || Programs::new) else {
+            return;
+        };
+        self.capture_into(
+            device,
+            encoder,
+            inputs.depth_pyramid,
+            color,
+            1 - run.current,
+            None,
+        );
+        self.dispatch_passes(device, encoder, inputs, run.current, None);
+    }
+
     /// Asks for the programs in a planning pass that cannot encode the
     /// pass yet (its depth pyramid's stage is still compiling).
     pub(crate) fn plan(&mut self, compiler: &Compiler) {
@@ -573,6 +722,18 @@ impl ScreenIndirect {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn holds_targets(&self) -> bool {
         self.targets.is_some()
+    }
+
+    /// The kept result the last finished frame wrote, which the current
+    /// frame's temporal pass reads (`1 - run.current`).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn previous_kept(&self) -> Option<(usize, &wgpu::TextureView)> {
+        let &(run, ..) = self.history.left()?;
+        if run.count == 0 {
+            return None;
+        }
+        let half = 1 - run.current;
+        Some((half, &self.targets.as_ref()?.kept[half]))
     }
 
     /// The kept result the last encoded frame wrote.

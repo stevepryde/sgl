@@ -62,12 +62,11 @@ pub(crate) enum CameraShadows {
 }
 
 /// Which geometry program a pass draws with: the one every pass but the
-/// opaque stage's camera lighting and the camera's blended draws takes;
-/// the camera lighting's (the fused pass and the lighting pass) with what
-/// it binds at its group 3: the shadow mask's provider while ray-traced
-/// shadows run, the contact provider while contact shadows run (the
-/// lighting pass's alone), and screen-space indirect light's while that
-/// pass has a kept result; and the blended draws', which on the Extended
+/// opaque stage's two-pass camera lighting and the camera's blended draws
+/// takes; the two-pass lighting pass's with what it binds at its group 3:
+/// the shadow mask's provider while ray-traced shadows run, the contact
+/// provider while contact shadows run, and screen-space indirect light's
+/// while that pass runs; and the blended draws', which on the Extended
 /// binding tier give a game's shader the opaque depth
 /// (shader_scene_depth.wgsl).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

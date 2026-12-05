@@ -116,12 +116,14 @@ struct Pass {
 impl Pass {
     fn new() -> Option<Self> {
         let (device, queue) = crate::test_support::device()?;
-        // No motion: no history is taken.
+        // Valid zero motion (still camera): reprojected_color reads the
+        // captured radiance at the same pixel; `history(false, ...)` still
+        // resets temporal accumulation via `p.reset`.
         let motion = crate::test_support::hdr_texture(
             &device,
             &queue,
             SIZE,
-            &vec![[0.; 4]; (SIZE[0] * SIZE[1]) as usize],
+            &vec![[0., 0., 0., 1.]; (SIZE[0] * SIZE[1]) as usize],
         );
         Some(Self {
             pyramid: AmbientOcclusion::new(&crate::view::compile::Creator::now(&device), &queue)
@@ -184,18 +186,17 @@ impl Pass {
             depth_pyramid: pyramid.depth_view().unwrap(),
             hilbert: pyramid.hilbert(),
             normals: &normals,
-            color: &color,
             motion,
         };
-        stage.encode(
+        stage.encode_for_test(
             (device, &crate::view::compile::Compiler::new(device)),
             queue,
             &mut encoder,
             &inputs,
+            &color,
             &view,
             history,
             settings,
-            None,
         );
         queue.submit([encoder.finish()]);
         let written = stage.written().unwrap().clone();
@@ -891,7 +892,6 @@ fn every_bounce_source_level_holds_the_frame_to_its_edges() {
             h = SIZE[1],
         ),
     );
-    let [_, _, lit] = targets.clone();
     pass.frame_of(
         targets,
         false,
@@ -977,8 +977,9 @@ fn observe_source(@builtin(global_invocation_id) id:vec3<u32>) {
         &[
             (0, pass.stage.params.as_entire_binding()),
             (1, view(pass.pyramid.depth_view().unwrap())),
-            (3, view(&lit)),
             (9, view(&targets.sources)),
+            (12, view(&pass.motion)),
+            (25, view(&targets.radiance[1])),
         ],
     );
     let last = SIZE.map(|side| side - 1);
@@ -1073,52 +1074,41 @@ fn a_fragment_reads_the_light_kept_at_its_previous_position_and_none_across_an_e
         projection,
         jitter: [0.; 2],
     };
-    // A point at render pixel position `pixel` (centres at .5) and view
-    // depth `depth`, as its last frame's clip position.
-    let clip = |pixel: [f32; 2], depth: f32| {
-        let ndc = [
-            pixel[0] / render[0] as f32 * 2. - 1.,
-            1. - pixel[1] / render[1] as f32 * 2.,
-        ];
-        let point = Vec3::new(
-            ndc[0] * depth / projection.x_axis.x,
-            ndc[1] * depth / projection.y_axis.y,
-            -depth,
-        );
-        projection * point.extend(1.)
-    };
+    // A point at render pixel position `pixel` (centres at .5) and positive
+    // view depth `depth`, packed as (pixel.x, pixel.y, depth, 0).
+    let sample = |pixel: [f32; 2], depth: f32| Vec4::new(pixel[0], pixel[1], depth, 0.);
     let facing = Vec4::Z;
     let none = [0.; 4];
     // The left surface's light with the ramp's blue `blue`.
     let left = |blue| [red[0], red[1], blue, red[3]];
     let cases = [
         // Texel 1.
-        ("left centre", clip([2.5, 2.5], 2.), facing, left(0.25)),
-        ("right centre", clip([12.5, 2.5], 4.), facing, green),
+        ("left centre", sample([2.5, 2.5], 2.), facing, left(0.25)),
+        ("right centre", sample([12.5, 2.5], 4.), facing, green),
         // Texel 3.5: half its weight on each surface's texels.
-        ("left at the edge", clip([7.5, 2.5], 2.), facing, left(0.75)),
-        ("right at the edge", clip([7.5, 2.5], 4.), facing, green),
-        ("between them", clip([7.5, 2.5], 3.), facing, none),
         (
-            "behind the camera",
-            Vec4::new(0., 0., 0.1, -1.),
+            "left at the edge",
+            sample([7.5, 2.5], 2.),
             facing,
-            none,
+            left(0.75),
         ),
-        ("off screen", clip([-4., 2.5], 2.), facing, none),
-        ("opposed", clip([2.5, 2.5], 2.), -Vec4::Z, none),
-        ("uncounted row", clip([2.5, 6.5], 2.), facing, none),
+        ("right at the edge", sample([7.5, 2.5], 4.), facing, green),
+        ("between them", sample([7.5, 2.5], 3.), facing, none),
+        ("behind the camera", sample([2.5, 2.5], -1.), facing, none),
+        ("off screen", sample([-4., 2.5], 2.), facing, none),
+        ("opposed", sample([2.5, 2.5], 2.), -Vec4::Z, none),
+        ("uncounted row", sample([2.5, 6.5], 2.), facing, none),
         // Texels 1.25 and 1.75: a quarter of the way from texel 1 to 2,
         // and three quarters.
         (
             "left a quarter on",
-            clip([3., 2.5], 2.),
+            sample([3., 2.5], 2.),
             facing,
             left(0.3125),
         ),
         (
             "left three quarters on",
-            clip([4., 2.5], 2.),
+            sample([4., 2.5], 2.),
             facing,
             left(0.4375),
         ),
@@ -1144,7 +1134,7 @@ fn a_fragment_reads_the_light_kept_at_its_previous_position_and_none_across_an_e
 @compute @workgroup_size(1)
 fn observe(@builtin(global_invocation_id) id:vec3<u32>) {
  let query=queries[id.x];
- let taken=screen_indirect_read(kept,kept_view,query[0],query[1].xyz);
+ let taken=screen_indirect_read(kept,kept_view,query[0].xy,query[0].z,query[1].xyz);
  results[id.x]=vec4(taken.light,taken.coverage);
 }
 "#
@@ -1240,10 +1230,13 @@ fn the_kept_result_survives_an_unfinished_frame() {
         true,
     );
     let kept_bytes = |pass: &Pass| {
-        let read = pass.stage.read().expect("the frame continues the last");
+        let (half, kept) = pass
+            .stage
+            .previous_kept()
+            .expect("the frame continues the last");
         (
-            read.half,
-            crate::test_support::read(&pass.device, &pass.queue, read.kept.texture(), 16),
+            half,
+            crate::test_support::read(&pass.device, &pass.queue, kept.texture(), 16),
         )
     };
     let plane = PlaneAndWall::plane();
@@ -2109,4 +2102,217 @@ fn stationary_ssil_has_low_variance_and_fast_post_removal_convergence() {
             "SSIL post-removal from 40-frame history too slow at tap {at}: {after:?} vs {before:?}"
         );
     }
+}
+
+// Defect: sparse fine-mip sampling of a small bright HDR emitter produces
+// isolated single-texel spikes that the mean-guided à-trous filter spreads
+// into glaring bright dots across the floor, especially on the first frame
+// after an emitter flashes on (count = 1), and leaves high per-texel flicker
+// even once settled. Oracle: independent f64 form-factor integral
+// (`patch_light`) on the 0.1 m radiance-64 emitter at the default 5 m radius,
+// paired with the equal-power smooth 0.4 m radiance-4 emitter. On the first
+// flash frame and once settled, peak/oracle and temporal impulse spikes stay
+// tightly bounded (`<= 2.5x` flash, `<= 2.5x` and `<= 1.75x` smooth settled,
+// temporal spike `<= 2.0x` Low / `<= 1.6x` High), per-texel flicker RMS stays
+// `<= 0.14` (Low) / `<= 0.09` (High), and total integrated energy is preserved.
+#[test]
+fn a_bright_small_emitter_produces_no_firefly_dots_on_the_floor() {
+    let Some(mut pass) = Pass::new() else {
+        return;
+    };
+    let receivers = below_patch();
+    let oracles: Vec<f64> = receivers
+        .iter()
+        .map(|&(_, [x, y])| patch_light(x, y, 0.1, 64., 5.))
+        .collect();
+    let dark = lit_patch(&pass, 0.1, 0.);
+    let lit = lit_patch(&pass, 0.1, 64.);
+    for (level, max_texel_flicker, max_temporal_spike) in [
+        (ScreenSpaceIndirect::Low, 0.14, 2.0),
+        (ScreenSpaceIndirect::High, 0.09, 1.6),
+    ] {
+        // Phase 1: settle dark, then flash the bright emitter on.
+        let mut flash_peak_ratio = 0.0f64;
+        let mut flash_ratios = Vec::new();
+        pass.still_frames(
+            SETTLED_FRAMES + 4,
+            (level, 5.),
+            |frame| {
+                if frame < SETTLED_FRAMES {
+                    dark.clone()
+                } else {
+                    lit.clone()
+                }
+            },
+            |frame, kept, _| {
+                if frame == SETTLED_FRAMES + 1 {
+                    for (idx, &([x, y], _)) in receivers.iter().enumerate() {
+                        let ratio = f64::from(kept.at(x, y)[0]) / oracles[idx].max(1e-6);
+                        flash_peak_ratio = flash_peak_ratio.max(ratio);
+                        flash_ratios.push(ratio);
+                    }
+                }
+            },
+        );
+        flash_ratios.sort_by(f64::total_cmp);
+        let flash_p95 = flash_ratios[(flash_ratios.len() * 95) / 100];
+
+        // Phase 2: settled frames (per-texel flicker + spatial peak ratio).
+        let mut settled_peak_ratio = 0.0f64;
+        let mut peak_info = ([0u32; 2], 0.0f64, 0.0f64);
+        let mut shown: Vec<Vec<f64>> = Vec::new();
+        pass.still_frames(
+            SETTLED_FRAMES + 32,
+            (level, 5.),
+            |_| lit.clone(),
+            |frame, kept, _| {
+                if frame >= SETTLED_FRAMES {
+                    let row: Vec<f64> = receivers
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, &([x, y], _))| {
+                            let v = f64::from(kept.at(x, y)[0]);
+                            let r = v / oracles[idx].max(1e-6);
+                            if r > settled_peak_ratio {
+                                settled_peak_ratio = r;
+                                peak_info = ([x, y], v, oracles[idx]);
+                            }
+                            v
+                        })
+                        .collect();
+                    shown.push(row);
+                }
+            },
+        );
+        let smooth = lit_patch(&pass, 0.4, 4.);
+        let smooth_oracles: Vec<f64> = receivers
+            .iter()
+            .map(|&(_, [x, y])| patch_light(x, y, 0.4, 4., 5.))
+            .collect();
+        let mut smooth_peak_ratio = 0.0f64;
+        pass.still_frames(
+            SETTLED_FRAMES + 32,
+            (level, 5.),
+            |_| smooth.clone(),
+            |frame, kept, _| {
+                if frame >= SETTLED_FRAMES {
+                    for (idx, &([x, y], _)) in receivers.iter().enumerate() {
+                        let r = f64::from(kept.at(x, y)[0]) / smooth_oracles[idx].max(1e-6);
+                        smooth_peak_ratio = smooth_peak_ratio.max(r);
+                    }
+                }
+            },
+        );
+        let frames = shown.len() as f64;
+        let means: Vec<f64> = (0..receivers.len())
+            .map(|i| shown.iter().map(|f| f[i]).sum::<f64>() / frames)
+            .collect();
+        let mean_settled = means.iter().sum::<f64>() / receivers.len() as f64;
+        let mean_oracle = oracles.iter().sum::<f64>() / receivers.len() as f64;
+        let texel_flicker = (0..receivers.len())
+            .map(|i| (shown.iter().map(|f| (f[i] - means[i]).powi(2)).sum::<f64>() / frames).sqrt())
+            .sum::<f64>()
+            / receivers.len() as f64
+            / mean_settled.max(1e-6);
+        let temporal_spike = (0..receivers.len())
+            .filter(|&i| means[i] > 0.25 * mean_settled)
+            .map(|i| shown.iter().map(|f| f[i]).fold(0.0f64, f64::max) / means[i])
+            .fold(0.0f64, f64::max);
+        let energy_share = mean_settled / mean_oracle;
+        println!(
+            "{level:?} small bright emitter: flash peak/oracle {flash_peak_ratio:.2} (p95 {flash_p95:.2}), settled peak/oracle {settled_peak_ratio:.2} at {:?} (v={:.4} vs oracle={:.4}; smooth 0.4m peak/oracle {smooth_peak_ratio:.2}), temporal spike {temporal_spike:.2}, texel flicker {texel_flicker:.3}, energy share {energy_share:.3}",
+            peak_info.0, peak_info.1, peak_info.2
+        );
+        assert!(
+            energy_share >= 0.5,
+            "{level:?}: small bright emitter lost too much energy ({energy_share:.3} of oracle)"
+        );
+        assert!(
+            flash_peak_ratio <= 2.5 && flash_p95 <= 1.8,
+            "{level:?}: post-flash bright firefly dots on floor: peak/oracle {flash_peak_ratio:.2}, p95 {flash_p95:.2}"
+        );
+        assert!(
+            settled_peak_ratio <= 2.5 && settled_peak_ratio <= smooth_peak_ratio * 1.75,
+            "{level:?}: settled bright firefly dots on floor: peak/oracle {settled_peak_ratio:.2} vs smooth 0.4m {smooth_peak_ratio:.2}"
+        );
+        assert!(
+            temporal_spike <= max_temporal_spike,
+            "{level:?}: random bright firefly dot spiked to {temporal_spike:.2}x its settled mean (limit {max_temporal_spike})"
+        );
+        assert!(
+            texel_flicker <= max_texel_flicker,
+            "{level:?}: settled per-texel flicker RMS {texel_flicker:.3} exceeds {max_texel_flicker}"
+        );
+    }
+}
+
+// Defect: when SI-7's control chart rejects stale history after a sudden
+// lighting step, `kept_moments.slow` resets to the new neighbourhood mean
+// while `kept_moments.fast` is left half-way at the old value. On the very
+// next constant frame `fast` still disagrees with `slow` and triggers a
+// spurious second reset back to count 1. Oracle: after settling 20 frames
+// beside a bright wall and switching the wall off at frame 20, once the
+// mean accumulated count drops (history reset), it must rise monotonically
+// on the next two constant frames rather than stalling or dropping again.
+#[test]
+fn a_change_reset_does_not_retrigger_on_the_next_frame() {
+    let Some(mut pass) = Pass::new() else {
+        return;
+    };
+    let lit = plane_and_wall(
+        &pass.device,
+        &pass.queue,
+        SIZE,
+        projection(),
+        &red_wall(Wall::Facing([4., 0., 0.])),
+    );
+    let dark = plane_and_wall(
+        &pass.device,
+        &pass.queue,
+        SIZE,
+        projection(),
+        &red_wall(Wall::Facing([0.; 3])),
+    );
+    let band = beside_wall();
+    let mut counts = Vec::new();
+    pass.still_frames(
+        28,
+        (ScreenSpaceIndirect::High, RADIUS),
+        |frame| {
+            if frame < 20 {
+                lit.clone()
+            } else {
+                dark.clone()
+            }
+        },
+        |frame, kept, _| {
+            if frame >= 19 {
+                let mean_count = band
+                    .iter()
+                    .map(|&([x, y], _)| f64::from(kept.geometry[KeptTexels::index(x, y)][1]))
+                    .sum::<f64>()
+                    / band.len() as f64;
+                counts.push((frame, mean_count));
+            }
+        },
+    );
+    println!("SI-7 step-change counts: {counts:?}");
+    let settled = counts[0].1;
+    assert!(
+        settled >= 12.0,
+        "history did not settle before step change: {settled}"
+    );
+    // Find the first frame where the step triggers a reset (count drops below
+    // half of settled).
+    let reset_idx = counts
+        .iter()
+        .position(|&(f, c)| f >= 20 && c < 0.5 * settled)
+        .expect("SI-7 never reset history after wall turned off");
+    let (f0, c0) = counts[reset_idx];
+    let (f1, c1) = counts[reset_idx + 1];
+    let (f2, c2) = counts[reset_idx + 2];
+    assert!(
+        c1 >= c0 + 0.7 && c2 >= c1 + 0.7,
+        "spurious double-reset after change at frame {f0}: counts ({f0}:{c0:.2}, {f1}:{c1:.2}, {f2}:{c2:.2})"
+    );
 }

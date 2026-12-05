@@ -235,11 +235,11 @@ fn a_lit_wall_bounces_onto_the_floor_beside_it_and_nothing_does_when_off() {
     }
 }
 
-// Plausible defects: the lighting takes the frame's own result, or a kept
-// result across a cut or a resize, which no longer stands for what is on
-// screen (SI-1, SI-2). Oracle: the first frame, the frame of a camera cut
-// and the frame after a resize show the floor exactly black, and the frame
-// after each shows the bounce.
+// Plausible defects: bounce radiance leaks across a cut or a resize from an
+// invalidated capture, which no longer stands for what is on screen (SI-1,
+// SI-2). Oracle: the first frame, the frame of a camera cut and the frame
+// after a resize show the floor exactly black (no prior radiance capture),
+// and the frame after each shows the bounce.
 #[test]
 fn the_bounce_is_one_frame_late_and_restarts_on_a_cut_and_a_resize() {
     let Some((mut rig, ids)) = stage(ScreenSpaceIndirect::Low, vec![floor(), wall()]) else {
@@ -274,12 +274,12 @@ fn the_bounce_is_one_frame_late_and_restarts_on_a_cut_and_a_resize() {
     assert_bounce(&image, &near, "after a resize");
 }
 
-// Plausible defects: the kept result is read at the fragment's current
-// position, or reprojected with the wrong camera, so under camera motion
-// the floor takes another surface's light or none (SI-3). Oracle: with the
-// camera moving sideways and back and turning each frame, the wall on
-// screen throughout, the floor by the wall takes the bounce, within its
-// bound, on every frame after the second.
+// Plausible defects: previous-frame radiance or temporal history reprojects
+// with the wrong motion or camera, so under camera motion the floor takes
+// another surface's light or none (SI-2, SI-3). Oracle: with the camera
+// moving sideways and back and turning each frame, the wall on screen
+// throughout, the floor by the wall takes the bounce, within its bound, on
+// every frame after the second.
 #[test]
 fn the_bounce_stays_under_camera_translation_and_rotation() {
     let Some((mut rig, ids)) = stage(ScreenSpaceIndirect::Low, vec![floor(), wall()]) else {
@@ -628,13 +628,15 @@ fn standing(
 
 /// `walker`'s post stands `POST_REST` frames, walks `POST_WALK` steps and
 /// stands again, under the still camera or the one that follows it, a metre
-/// to its right. The walk's last frame is held against the post standing
-/// still where it stood one frame before, the kept result being a frame
-/// late (SI-1), seen by that frame's camera: over the ground it left at
-/// least two steps ago, to a metre behind its path (the depth the search
-/// takes a surface to have, SCREEN_INDIRECT_THICKNESS), and over the ground
-/// within two steps of it. Three frames after it stops, the ground about it
-/// is held against the post standing there.
+/// to its right. While screen-space indirect light composes same-frame
+/// (SI-2), its fast history (`SCREEN_INDIRECT_FAST_RATE = 0.5`) takes ~1–2
+/// frames to clear a vacated band behind a moving occluder or emitter, so
+/// the walk's last frame is held against the post standing still at
+/// `last - 1`, seen by `last`'s camera: over the ground it left at least
+/// two steps before `last - 1`, to a metre behind its path (the depth the
+/// search takes a surface to have, SCREEN_INDIRECT_THICKNESS), and over the
+/// ground within two steps of it. Three frames after it stops, the ground
+/// about it is held against the post standing at `last`.
 ///
 /// Each is held to a share of what the post itself does to the ground about
 /// it, its mark: the standing view's difference there from the same view
@@ -782,4 +784,203 @@ fn a_moving_emitter_leaves_no_trail_of_light() {
         false,
         "a_moving_emitter_leaves_no_trail_of_light",
     );
+}
+
+// Plausible defect: SSIL reprojects the previous frame's kept result into
+// the current frame's lighting pass (SI-2 / SI-4). Any pixel uncovered by a
+// moving character, limb or weapon fails the depth similarity test against
+// the foreground mesh that hid it last frame and falls back to coverage = 0,
+// restoring 100% unoccluded sky ambient and stamping a bright cutout
+// silhouette of the moving object onto the background.
+// Oracle: a diffuse floor beside a dark wall under uniform ambient light,
+// crossed by a moving dark foreground bar. On frame N, the exact strip of
+// floor uncovered since frame N-1 must match a standing-still reference with
+// the bar at its frame-N position (within 20% of the wall's SSIL occlusion
+// drop on the mean and 35% on the 95th-percentile error), never jumping to
+// unoccluded ambient brightness.
+#[test]
+fn a_disoccluded_surface_keeps_its_ambient_coverage_with_no_bright_silhouette() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let setup = |bar_x: f32| {
+        let mut rig = Rig::new(&gpu, WALK_VIEW, Antialiasing::Off, 0.);
+        rig.views[0].settings.screen_space_indirect = ScreenSpaceIndirect::High;
+        let light = &mut rig.views[0].input.hemisphere_light;
+        light.sky_color = [1.; 3];
+        light.ground_color = [1.; 3];
+        light.intensity = 1.;
+        let floor_id = rig.add_model(floor(), Pose::at(Vec3::ZERO));
+        let dark_wall = model(
+            vec![face(
+                Vec3::new(WALL_X, 0., -1.65),
+                Vec3::Z * 1.35,
+                Vec3::Y * 3.,
+            )],
+            [0.; 3],
+            [0.; 3],
+        );
+        let _wall_id = rig.add_model(dark_wall, Pose::at(Vec3::ZERO));
+        // Thin dark vertical foreground blade (sword/limb) well in front of the
+        // floor (z = -1.8 vs floor z = -3.0) so moving sideways cleanly uncovers
+        // occluded floor pixels.
+        let blade = model(slab(Vec3::new(0.08, 0.9, 0.04)), [0.; 3], [0.; 3]);
+        let bar_id = rig.add_model(blade, Pose::at(Vec3::new(bar_x, 0., -1.8)));
+        (rig, floor_id, bar_id)
+    };
+
+    let start_x = 0.22;
+    let end_x = -0.10;
+
+    // 1. Dynamic run: settle with bar at start_x, then move bar to end_x on frame 20.
+    let (mut dyn_rig, floor_id, bar_id) = setup(start_x);
+    for frame in 0..20 {
+        dyn_rig.render(frame);
+    }
+    let prev_bar = surface(&dyn_rig, bar_id);
+    let state = InstanceState {
+        pose: Pose::at(Vec3::new(end_x, 0., -1.8)).matrix(),
+        ..*dyn_rig.scene.instance(bar_id).unwrap()
+    };
+    dyn_rig
+        .scene
+        .set_instance(&dyn_rig.gpu.queue, bar_id, state)
+        .unwrap();
+    dyn_rig.render(20);
+    let dyn_img = dyn_rig.read(DiagnosticTarget::Composite);
+    let uncovered = prev_bar.and(&surface(&dyn_rig, floor_id));
+    assert!(
+        uncovered.len() >= 100,
+        "too few uncovered floor pixels to test disocclusion: {}",
+        uncovered.len()
+    );
+
+    // 2. Standing-still reference with bar at end_x (same exact geometry on frame 20).
+    let (mut ref_rig, _, _) = setup(end_x);
+    for frame in 0..21 {
+        ref_rig.render(frame);
+    }
+    let ref_img = ref_rig.read(DiagnosticTarget::Composite);
+
+    // 3. Unoccluded reference (SSIL off) to measure the true ambient occlusion drop.
+    let (mut off_rig, _, _) = setup(end_x);
+    off_rig.views[0].settings.screen_space_indirect = ScreenSpaceIndirect::Off;
+    off_rig.render(0);
+    let off_img = off_rig.read(DiagnosticTarget::Composite);
+
+    let dyn_mean = mean(&dyn_img, &uncovered);
+    let ref_mean = mean(&ref_img, &uncovered);
+    let off_mean = mean(&off_img, &uncovered);
+    let occlusion_drop = off_mean - ref_mean;
+    assert!(
+        occlusion_drop > 0.02,
+        "wall did not occlude the uncovered floor strip enough to test: off {off_mean:.4}, ref {ref_mean:.4}"
+    );
+    let mut abs_errs: Vec<f32> = uncovered
+        .iter()
+        .map(|p| (dyn_img.at(p)[0] - ref_img.at(p)[0]).abs())
+        .collect();
+    abs_errs.sort_by(f32::total_cmp);
+    let p95_err = abs_errs[(abs_errs.len() * 95) / 100];
+    let mean_diff = dyn_mean - ref_mean;
+    println!(
+        "disoccluded strip ({} px): dyn {dyn_mean:.4}, ref {ref_mean:.4}, off {off_mean:.4}, drop {occlusion_drop:.4}, mean_diff {mean_diff:+.4} ({:+.2}x drop), p95_err {p95_err:.4} ({:.2}x drop)",
+        uncovered.len(),
+        mean_diff / occlusion_drop,
+        p95_err / occlusion_drop
+    );
+    assert!(
+        mean_diff.abs() <= 0.20 * occlusion_drop,
+        "disoccluded strip shows bright silhouette ghost: mean {dyn_mean:.4} vs standing ref {ref_mean:.4} (unoccluded {off_mean:.4})"
+    );
+    assert!(
+        p95_err <= 0.35 * occlusion_drop,
+        "disoccluded strip p95 error {p95_err:.4} exceeds 35% of occlusion drop {occlusion_drop:.4}"
+    );
+}
+
+// Plausible defect: a small intense HDR emitter flashing above a diffuse floor
+// produces sparse single-texel fireflies that the mean-guided à-trous filter
+// spreads into bright glowing circular dots all over the floor.
+// Oracle: a diffuse floor beneath a small bright yellow HDR box that flashes on
+// after 20 dark frames. Across a narrow equidistant floor annulus around the
+// box (0.85..=0.95 m, where true Lambertian bounce is radially symmetric and
+// smooth), the spatial peak-to-median ratio must stay bounded (`<= 2.2x` on
+// the post-flash frames and `<= 1.6x` once settled) while still receiving real
+// yellow bounce.
+#[test]
+fn a_flashing_hdr_emitter_produces_no_bright_dots_on_the_floor() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let mut rig = Rig::new(&gpu, WALK_VIEW, Antialiasing::Off, 0.);
+    rig.views[0].settings.screen_space_indirect = ScreenSpaceIndirect::High;
+    let ground = rig.add_model(
+        model(
+            vec![face(
+                Vec3::new(0., GROUND_Y, -5.),
+                Vec3::X * 8.,
+                -Vec3::Z * 8.,
+            )],
+            [0.5; 3],
+            [0.; 3],
+        ),
+        Pose::at(Vec3::ZERO),
+    );
+    // Small bright HDR emitter floating just above the floor (like a glowing
+    // enemy chest/flash).
+    let emitter_pos = Vec3::new(0., GROUND_Y + 0.55, -3.6);
+    let emitter = rig.add_model(
+        model(cube(0.10), [0.; 3], [120., 90., 0.]),
+        Pose::at(emitter_pos),
+    );
+    // Start hidden for 20 frames, then flash visible.
+    let mut state = *rig.scene.instance(emitter).unwrap();
+    state.visible = false;
+    rig.scene
+        .set_instance(&rig.gpu.queue, emitter, state)
+        .unwrap();
+    for frame in 0..20 {
+        rig.render(frame);
+    }
+    state.visible = true;
+    rig.scene
+        .set_instance(&rig.gpu.queue, emitter, state)
+        .unwrap();
+
+    // Narrow floor annulus 0.85..0.95 m from the emitter's foot (in front of
+    // it so the camera has an unobstructed view; true 1/(r²+h²)² falloff across
+    // this band varies by only ~13% from its median, so any large max/median
+    // spike comes purely from bright firefly dots).
+    let pose = Pose::at(Vec3::ZERO);
+    let annulus = ground_where(&rig, ground, pose, |x, z| {
+        let r = ((x - emitter_pos.x).powi(2) + (z - emitter_pos.z).powi(2)).sqrt();
+        (0.85..=0.95).contains(&r) && z > emitter_pos.z
+    });
+    assert!(annulus.len() >= 100, "annulus too small: {}", annulus.len());
+
+    for frame in 20..40 {
+        rig.render(frame);
+        if frame == 21 || frame == 22 || frame == 39 {
+            let img = rig.read(DiagnosticTarget::Composite);
+            let mut vals: Vec<f32> = annulus.iter().map(|p| img.at(p)[0]).collect();
+            vals.sort_by(f32::total_cmp);
+            let median = vals[vals.len() / 2];
+            let p99 = vals[(vals.len() * 99) / 100];
+            let max = *vals.last().unwrap();
+            let ratio = max / median.max(1e-5);
+            println!(
+                "flash frame {frame}: annulus median {median:.4}, p99 {p99:.4}, max {max:.4}, max/median {ratio:.2}"
+            );
+            assert!(
+                median > 0.002,
+                "frame {frame}: floor annulus received no bounce from flashing emitter ({median:.5})"
+            );
+            let cap = if frame == 39 { 1.6 } else { 2.2 };
+            assert!(
+                ratio <= cap,
+                "frame {frame}: bright firefly dots on floor (max {max:.4} / median {median:.4} = {ratio:.2} > {cap})"
+            );
+        }
+    }
 }

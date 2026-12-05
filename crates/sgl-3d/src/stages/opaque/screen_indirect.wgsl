@@ -1,6 +1,7 @@
 // Screen-space indirect light (the architecture's Screen-space indirect
 // light): the opaque stage's six dispatches at half the render size,
-// rounded up, each texel's receiver the full-size pixel at its upper left.
+// rounded up, each texel's receiver the full-size pixel at its upper left,
+// plus full-size post-lighting radiance capture for the next frame.
 // Provenance and the port's departures: screen_indirect/README.md.
 //
 // prefilter_sources: the bounce sources, the lit colour, normal and depth of
@@ -13,8 +14,9 @@
 // steps, thickness and sectors) with Bevy 9d12036
 // crates/bevy_pbr/src/ssao/ssao.wesl (updateSectors, processSample, the
 // slice setup, the Hilbert and R2 noise; MIT, src/LICENSE-bevy.txt) as the
-// WGSL model of the same search, at XeGTAO a5b1686's spacing and mip choice
-// (xegtao_kernels.wgsl; MIT, Intel). Its sectors are equal shares of the
+// WGSL model of the same search, at XeGTAO a5b1686's spacing
+// (xegtao_kernels.wgsl; MIT, Intel) and step-width-matched mip selection
+// (D-153). Its sectors are equal shares of the
 // measure GTAO integrates in a slice (Jimenez et al. 2016), so each weighs
 // the same and a sample's are counted, within the radius (D-65, D-103); an
 // emitter facing away gives none (Godot b130438
@@ -68,13 +70,20 @@ const SCREEN_INDIRECT_LAST_MIP: u32 = SCREEN_INDIRECT_SOURCE_MIPS;
 // Bevy's 2, which sets the samples densest by the receiver, where a
 // surface's solid angle is largest (D-103).
 const SCREEN_INDIRECT_SAMPLE_DISTRIBUTION_POWER: f32 = 2.0;
-// A sample `offset` pixels from its receiver reads level log2(offset) less
-// this: XeGTAO's depthMIPSamplingOffset (XeGTAO.h 112,
-// XE_GTAO_DEFAULT_DEPTH_MIP_SAMPLING_OFFSET), so a level's texel is about a
-// tenth of the distance across. A level as wide as the gap to the next
-// sample was measured against it and is not taken (D-103): it flickers less
-// and gives emitters of one power and different sizes different light.
-const SCREEN_INDIRECT_LEVEL_OFFSET: f32 = 3.3;
+// A sample reads the source mip whose texel width tracks the radial gap to
+// the next step (`step_width`), less `STEP_MIP_OFFSET`, so sparse steps read
+// area-averaged bounce sources instead of aliasing over single-pixel HDR
+// spikes while keeping thin occluders resolved (D-103 / #1029).
+const SCREEN_INDIRECT_STEP_MIP_OFFSET: f32 = 1.0;
+// Relative depth tolerance when validating reprojected previous-frame lit
+// radiance against expected previous view depth: rejects foreground/
+// background disocclusions while accommodating sub-pixel jitter on slopes.
+const SCREEN_INDIRECT_RADIANCE_DEPTH_TOLERANCE: f32 = 0.05;
+// Maximum luminance deviation above a texel's 5x5 same-plane accumulated
+// mean allowed into the first à-trous filter pass, suppressing isolated
+// single-texel HDR fireflies before the 3-pass wavelet spreads them into
+// circular blobs while keeping history_out unbiased.
+const SCREEN_INDIRECT_FIREFLY_DEVIATIONS: f32 = 2.0;
 // The frames accumulated at most.
 const SCREEN_INDIRECT_MOST_HISTORY: f32 = 32.0;
 // The view depth ambient occlusion's pyramid gives the sky (view_depth's
@@ -115,6 +124,11 @@ const HALF_PI: f32 = 1.57079632679489661923;
 @group(0) @binding(21) var filter_light: texture_2d<f32>;
 @group(0) @binding(22) var filtered_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(23) var kept_out: texture_storage_2d<rgba32uint, write>;
+// Full-size packed lit radiance (rgb9e5 in x) and view depth (bitcast f32 in y)
+// captured after opaque lighting and reprojected into the next frame's
+// pre-lighting bounce sources.
+@group(0) @binding(24) var radiance_out: texture_storage_2d<rg32uint, write>;
+@group(0) @binding(25) var previous_radiance: texture_2d<u32>;
 
 // Bevy 9d12036 crates/bevy_pbr/src/render/rgb9e5.wesl (MIT,
 // src/LICENSE-bevy.txt): EXT_texture_shared_exponent's shared-exponent
@@ -183,13 +197,13 @@ fn receiver_uv(texel: vec2<i32>) -> vec2<f32> {
 // the frame does; the sky's share of it is black, since the sky is no
 // surface a march can reach. The normal and the depth are those of what
 // gives the texel its light: the normal the children's mean by luminance,
-// and the depth the brightest child's where one stands out, so an emitter
-// smaller than the texel stays where it is, and otherwise XeGTAO's filter of
-// the children's (xegtao_depth_filter_weights), which leans to the farthest
-// and never brings a plane's texel in front of the plane. A depth stands at
-// the point it was read at: the brightest child's own, down to its pixel's
-// centre, and the texel's centre otherwise, so a march sample of a plane lies
-// on the plane whatever its slope and whatever is drawn on it.
+// and where a bright emitter stands out, the perspective-correct (1/z)
+// luminance-weighted centroid and depth of the bright children (>= 0.5 *
+// brightest), so an emitter smaller than the texel stays centred and a
+// march sample of any sloped plane stays exact on the plane; otherwise
+// XeGTAO's filter of the children's depths (xegtao_depth_filter_weights) at
+// the texel's centre, which leans to the farthest and never brings a
+// plane's texel in front of the plane.
 // The texels a source texel is made of (AR-12).
 const SCREEN_INDIRECT_SOURCE_CHILDREN: u32 = 4u;
 // A child stands out where its luminance is more than this many times the
@@ -212,6 +226,44 @@ fn sky_source() -> Source {
 fn pack_source(source: Source) -> vec4<u32> {
     return vec4(vec3_to_rgb9e5(source.color), pack2x16snorm(gbuffer_octahedral_encode(source.normal)), bitcast<u32>(source.depth), pack2x16unorm(source.at));
 }
+// Captures this frame's lit colour (shared-exponent RGB9E5) and view depth
+// after opaque lighting so the next frame can gather same-frame SSIL before
+// its lighting pass (as Godot SSIL, SSRT3 and Wicked SSGI read last frame's
+// colour against current depth/normals).
+@compute @workgroup_size(8, 8)
+fn capture_radiance(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= p.size) {
+        return;
+    }
+    let q = vec2<i32>(id.xy);
+    let z = textureLoad(depth_pyramid, q, 0).x;
+    if z >= SCREEN_INDIRECT_SKY_DEPTH {
+        textureStore(radiance_out, q, vec4(0u, bitcast<u32>(SCREEN_INDIRECT_SKY_DEPTH), 0u, 0u));
+        return;
+    }
+    let color = textureLoad(lit_color, q, 0).rgb;
+    textureStore(radiance_out, q, vec4(vec3_to_rgb9e5(color), bitcast<u32>(z), 0u, 0u));
+}
+
+// Reprojects the previous finished frame's captured lit radiance onto
+// full-size pixel `q` at current view depth `z` via the G-buffer's motion,
+// returning zero where the surface was off-screen or disoccluded.
+fn reprojected_color(q: vec2<i32>, z: f32) -> vec3<f32> {
+    let vel = textureLoad(motion, q, 0);
+    let expected_depth = z + vel.z;
+    let prev_uv = (vec2<f32>(q) + 0.5) * p.pixel_size - vel.xy + p.jitter_delta;
+    if vel.w <= 0.0 || expected_depth <= 0.0 || any(prev_uv < vec2(0.0)) || any(prev_uv > vec2(1.0)) {
+        return vec3(0.0);
+    }
+    let prev_q = clamp(vec2<i32>(prev_uv * vec2<f32>(p.size)), vec2(0), vec2<i32>(p.size) - 1);
+    let prev = textureLoad(previous_radiance, prev_q, 0);
+    let prev_z = bitcast<f32>(prev.y);
+    if prev_z >= SCREEN_INDIRECT_SKY_DEPTH || abs(prev_z - expected_depth) > SCREEN_INDIRECT_RADIANCE_DEPTH_TOLERANCE * expected_depth {
+        return vec3(0.0);
+    }
+    return rgb9e5_to_vec3(prev.x);
+}
+
 // The source of full-size pixel `q`.
 fn pixel_source(q: vec2<i32>) -> Source {
     let at = clamp(q, vec2(0), vec2<i32>(p.size) - 1);
@@ -219,7 +271,7 @@ fn pixel_source(q: vec2<i32>) -> Source {
     if z >= SCREEN_INDIRECT_SKY_DEPTH {
         return sky_source();
     }
-    return Source(textureLoad(lit_color, at, 0).rgb, z, view_normal(gbuffer_base_normal(textureLoad(normals, at, 0))), vec2(0.5));
+    return Source(reprojected_color(at, z), z, view_normal(gbuffer_base_normal(textureLoad(normals, at, 0))), vec2(0.5));
 }
 // The source texel made of `children`: its upper left, upper right, lower
 // left and lower right quarters.
@@ -229,10 +281,9 @@ fn merge_sources(children: array<Source, 4>) -> Source {
     var mean_normal = vec3(0.0);
     var depths = vec4(0.0);
     var surfaces = vec4(0.0);
+    var lights = vec4(0.0);
     var farthest = 0.0;
     var brightest = -1.0;
-    var brightest_depth = 0.0;
-    var brightest_at = vec2(0.5);
     var dimmest = 3.4e38;
     for (var i = 0u; i < SCREEN_INDIRECT_SOURCE_CHILDREN; i++) {
         let child = children[i];
@@ -245,12 +296,9 @@ fn merge_sources(children: array<Source, 4>) -> Source {
         mean_normal += child.normal;
         depths[i] = child.depth;
         surfaces[i] = 1.0;
+        lights[i] = light;
         farthest = max(farthest, child.depth);
-        if light > brightest || (light == brightest && child.depth > brightest_depth) {
-            brightest = light;
-            brightest_depth = child.depth;
-            brightest_at = (vec2(f32(i & 1u), f32(i >> 1u)) + child.at) * 0.5;
-        }
+        brightest = max(brightest, light);
         dimmest = min(dimmest, light);
     }
     if farthest <= 0.0 {
@@ -261,12 +309,32 @@ fn merge_sources(children: array<Source, 4>) -> Source {
         normal = mean_normal;
     }
     normal = select(normalize(normal), vec3(0.0, 0.0, -1.0), dot(normal, normal) <= 0.0);
-    var depth = brightest_depth;
-    var at = brightest_at;
-    if !(brightest > SCREEN_INDIRECT_EMITTER_CONTRAST * dimmest && brightest > SCREEN_INDIRECT_LEAST_EMITTER) {
+    var depth = farthest;
+    var at = vec2(0.5);
+    if brightest > SCREEN_INDIRECT_EMITTER_CONTRAST * dimmest && brightest > SCREEN_INDIRECT_LEAST_EMITTER {
+        // Perspective-correct centroid over bright emitter children so symmetric
+        // emitters center accurately while any sloped plane's (at, 1/z) remains
+        // exact on the plane.
+        let threshold = 0.5 * brightest;
+        var lit_weight = 0.0;
+        var lit_at = vec2(0.0);
+        var lit_inv_z = 0.0;
+        for (var i = 0u; i < SCREEN_INDIRECT_SOURCE_CHILDREN; i++) {
+            if surfaces[i] > 0.0 && lights[i] >= threshold {
+                let w = lights[i];
+                let child_at = (vec2(f32(i & 1u), f32(i >> 1u)) + children[i].at) * 0.5;
+                lit_weight += w;
+                lit_at += w * child_at;
+                lit_inv_z += w / depths[i];
+            }
+        }
+        if lit_weight > 0.0 && lit_inv_z > 0.0 {
+            at = lit_at / lit_weight;
+            depth = lit_weight / lit_inv_z;
+        }
+    } else {
         let weights = surfaces * xegtao_depth_filter_weights(depths, farthest, p.radius);
         depth = dot(weights, depths) / dot(weights, vec4(1.0));
-        at = vec2(0.5);
     }
     return Source(color * 0.25, depth, normal, at);
 }
@@ -348,7 +416,7 @@ fn sample_color(hit: SampleHit, mip: u32) -> vec3<f32> {
         return vec3(0.0);
     }
     if mip == 0u {
-        return textureLoad(lit_color, hit.pixel, 0).rgb;
+        return reprojected_color(hit.pixel, hit.depth);
     }
     return rgb9e5_to_vec3(hit.packed.x);
 }
@@ -518,8 +586,11 @@ fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
                 if any(sample_uv <= vec2(0.0)) || any(sample_uv >= vec2(1.0)) {
                     break;
                 }
-                // XeGTAO's choice (XeGTAO.hlsli 438): coarser the farther.
-                let mip = u32(clamp(log2(offset) - SCREEN_INDIRECT_LEVEL_OFFSET, 0.0, f32(SCREEN_INDIRECT_LAST_MIP)));
+                // Step-width-matched mip selection: tracks the radial gap to
+                // the next step so sparse steps read prefiltered bounce sources
+                // instead of aliasing over single-pixel HDR spikes.
+                let step_width = (2.0 * (f32(step) + jitter) + 1.0) / f32(SCREEN_INDIRECT_STEPS * SCREEN_INDIRECT_STEPS) * radius_pixels;
+                let mip = u32(clamp(log2(max(step_width, 1.0)) - SCREEN_INDIRECT_STEP_MIP_OFFSET, 0.0, f32(SCREEN_INDIRECT_LAST_MIP)));
                 let hit = sample_hit(sample_uv, mip);
                 if hit.depth >= SCREEN_INDIRECT_SKY_DEPTH {
                     continue;
@@ -855,12 +926,13 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocat
             // surroundings against their accumulated mean. An EWMA at rate r
             // of values of variance v has variance v * r / (2 - r), and the
             // mean of n of them v / n.
-            let fast = mix(kept.fast, wide_mean, SCREEN_INDIRECT_FAST_RATE);
+            var fast = mix(kept.fast, wide_mean, SCREEN_INDIRECT_FAST_RATE);
             if !apart_from_all {
                 let samples = worth / (SCREEN_INDIRECT_FAST_RATE / (2.0 - SCREEN_INDIRECT_FAST_RATE) + 1.0 / max(kept_count, 1.0));
                 let apart = chart_deviations(fast, kept.slow, kept.variance, samples);
                 let rejected = clamp((max(apart.x, apart.y) - SCREEN_INDIRECT_WARNING_DEVIATIONS) / (SCREEN_INDIRECT_ACTION_DEVIATIONS - SCREEN_INDIRECT_WARNING_DEVIATIONS), 0.0, 1.0);
                 kept_count *= 1.0 - rejected;
+                fast = mix(fast, wide_mean, rejected);
             }
             count = min(kept_count + 1.0, SCREEN_INDIRECT_MOST_HISTORY);
             value = mix(accumulated, current, 1.0 / count);
@@ -945,7 +1017,18 @@ fn filter_pass(texel: vec2<i32>, index: u32) -> Filtered {
         let tolerance = scale * max(here.deviation, other.deviation) + SCREEN_INDIRECT_HALF_STEP * max(here.mean, other.mean) + 1e-6;
         let apart = abs(other.mean - here.mean) / tolerance;
         let w = kernel(tap) * alike(center, receiver_at(at, other.receiver)) * exp(-apart.x - apart.y);
-        light += w * textureLoad(filter_light, at, 0);
+        var tap_light = textureLoad(filter_light, at, 0);
+        if index == 0u {
+            // Suppress isolated single-texel HDR fireflies before the 3-pass
+            // à-trous wavelet spreads them into circular glowing dots,
+            // preserving chromaticity and leaving history_out unbiased.
+            let tap_luma = luminance(tap_light.rgb);
+            let max_luma = other.mean.x + SCREEN_INDIRECT_FIREFLY_DEVIATIONS * other.deviation.x + SCREEN_INDIRECT_HALF_STEP * other.mean.x + 1e-4;
+            if tap_luma > max_luma {
+                tap_light = vec4(tap_light.rgb * (max_luma / tap_luma), tap_light.a);
+            }
+        }
+        light += w * tap_light;
         weight += w;
     }
     // The texel itself weighs its kernel's share, so the weight is never 0.
@@ -965,10 +1048,10 @@ fn filter_mid(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     textureStore(filtered_out, vec2<i32>(id.xy), filter_pass(vec2<i32>(id.xy), 1u).light);
 }
-// The last pass packs the kept result, what the next frame's lighting
-// takes. One slice may cover more than the hemisphere's measure, so a
-// coverage above 1 is brought to 1 with its light, here alone: the
-// accumulation keeps what was gathered.
+// The last pass packs the kept result, which this frame's two-pass lighting
+// reads same-frame and next frame's temporal pass reprojects. One slice may
+// cover more than the hemisphere's measure, so a coverage above 1 is brought
+// to 1 with its light, here alone: the accumulation keeps what was gathered.
 @compute @workgroup_size(8, 8)
 fn filter_far(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= p.half_size) {
@@ -985,7 +1068,8 @@ fn filter_far(@builtin(global_invocation_id) id: vec3<u32>) {
     let coverage = filtered.light.a;
     let shown = select(vec4(light, clamp(coverage, 0.0, 1.0)), vec4(light / coverage, 1.0), coverage > 1.0);
     // The normal in this frame's view space (x right, y up, -z forward),
-    // the space the next frame's readers find the kept texels in.
+    // the space both same-frame lighting and next frame's temporal pass find
+    // the kept texels in.
     let normal = vec3(receiver.xy, -receiver.z);
     textureStore(kept_out, texel, screen_indirect_pack(ScreenIndirectKept(shown, receiver.w, filtered.guide.count, normal)));
 }

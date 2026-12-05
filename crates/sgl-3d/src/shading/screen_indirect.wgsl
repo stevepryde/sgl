@@ -2,9 +2,9 @@
 // Screen-space indirect light): its layout, the similarity test that
 // chooses the texels a point takes from it, and the read. The opaque
 // stage's pass writes it and reads it back as it accumulates
-// (stages/opaque/screen_indirect.wgsl); the next frame's camera lighting
-// reads it through camera_screen_indirect.wgsl. It binds nothing: its
-// callers pass the kept result and the view it was kept in.
+// (stages/opaque/screen_indirect.wgsl); this frame's two-pass camera lighting
+// reads it same-frame through camera_screen_indirect.wgsl. It binds nothing:
+// its callers pass the kept result and the view it was written in.
 //
 // The kept result is one Rgba32Uint texture at half the render size,
 // rounded up, so a tap is one load. Each texel stands for its receiver, the
@@ -53,9 +53,10 @@ fn screen_indirect_unpack(texel:vec4<u32>)->ScreenIndirectKept {
  let geometry=unpack2x16float(texel.z);
  return ScreenIndirectKept(vec4(unpack2x16float(texel.x),unpack2x16float(texel.y)),geometry.x,geometry.y,gbuffer_octahedral_decode(unpack2x16snorm(texel.w)));
 }
-// The camera of the frame the kept result was written in, the last finished
-// frame's, in this frame's render frame: the rotation from world space to
-// its view space (x right, y up, -z forward), its projection's x and y
+// The camera of the frame the kept result was written in (this frame's for
+// same-frame lighting, or the last finished frame's for temporal
+// reprojection), in this frame's render frame: the rotation from world space
+// to its view space (x right, y up, -z forward), its projection's x and y
 // scales, and the render size the kept result was written at. Rust layout:
 // stages::opaque::screen_indirect::KeptView.
 struct ScreenIndirectView {
@@ -132,22 +133,23 @@ fn screen_indirect_taps(kept:texture_2d<u32>,view:ScreenIndirectView,uv:vec2<f32
  }
  return ScreenIndirectTaps(taps.value/taps.weight,taps.count/taps.weight,taps.weight,base,taps.weights/taps.weight);
 }
-// The light a point whose last frame's clip position, unjittered, was
-// `previous_clip` and whose world normal is `normal` takes from `kept`,
-// kept in `view`: no light or coverage where that position lay behind the
-// camera or off screen, or no texel about it passes (screen_indirect_taps).
-// Measured throughout: the pass reads a kept result.
-fn screen_indirect_read(kept:texture_2d<u32>,view:ScreenIndirectView,previous_clip:vec4<f32>,normal:vec3<f32>)->ScreenIndirect {
+// The light a camera fragment at pixel centre `pixel_xy` (y down, as
+// `@builtin(position).xy`), positive view depth `view_depth` and world normal
+// `normal` takes from this frame's `kept`, kept in `view`: bilaterally
+// upsampled from the half-resolution texels about it that pass
+// `screen_indirect_taps`, with no light or coverage where `view_depth <= 0`
+// or no texel passes. Measured throughout: the pass reads this frame's kept
+// result.
+fn screen_indirect_read(kept:texture_2d<u32>,view:ScreenIndirectView,pixel_xy:vec2<f32>,view_depth:f32,normal:vec3<f32>)->ScreenIndirect {
  let nothing=ScreenIndirect(vec3(0.),0.,true);
- if previous_clip.w<=0. {
+ if view_depth<=0. {
   return nothing;
  }
- let ndc=previous_clip.xy/previous_clip.w;
- if any(abs(ndc)>vec2(1.)) {
+ let uv=pixel_xy/view.render_size;
+ if any(uv<vec2(0.)) || any(uv>vec2(1.)) {
   return nothing;
  }
- let uv=vec2(ndc.x*.5+.5,.5-ndc.y*.5);
- let position=screen_indirect_position(view,uv,previous_clip.w);
+ let position=screen_indirect_position(view,uv,view_depth);
  let taps=screen_indirect_taps(kept,view,uv,position,view.rotation*normal);
  // A coverage is a share of the hemisphere, whatever the texels hold.
  return ScreenIndirect(taps.value.rgb,clamp(taps.value.a,0.,1.),true);
