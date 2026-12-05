@@ -175,27 +175,31 @@ noise out of the lighting input whose temporal upscaler can reject it as a
 shading change.
 
 Preserved: bilinear history with 1% relative depth rejection and minimum total
-weight 0.01; at most 16 accumulated samples; 3x3 visibility variance, gamma
-0.5–2.5 and motion factor 128. Each half of the history pair keeps three
-targets: the visibility and the depth, a whole float each (R32Float), and
-the count with the chart's statistics below, as half floats (RGBA16Float).
-The visibility a frame keeps is the stage's output, R32Float in 0 to 1,
-which lighting composition reads from the half the frame wrote: no target
-repeats it ([D-110](../../../../../../specs/decisions.md)). Unfiltered FP32
-history avoids re-quantizing the accumulating visibility each frame, and
-the 1% depth test keeps the depth's 32 bits. The stage's own targets take
-40 bytes a pixel: XeGTAO's working and denoised words 4 each, and each half
-of the history 16. Against the packed RGBA32Uint pair and its R32Uint copy
-the pass alone took 0.82 ms a frame where it took 0.96 (Apple M5,
-1920×1080, D-110).
+weight 0.01; 3x3 visibility variance, gamma 0.5–2.5 and motion factor 128
+(history cap raised from 16 to 32 alongside AO-11 departure detection,
+[D-152](../../../../../../specs/decisions.md)). Each half of the history pair
+keeps three targets: the visibility and the depth, a whole float each
+(R32Float), and the packed ReBLUR fast-history anti-lag state (`fast`,
+`deviation`, `count` in 11/10/11 bits of one R32Uint,
+[D-156](../../../../../../specs/decisions.md)). The visibility a frame keeps is
+the stage's output, R32Float in 0 to 1, which lighting composition reads from
+the half the frame wrote: no target repeats it
+([D-110](../../../../../../specs/decisions.md)). Unfiltered FP32 history avoids
+re-quantizing the accumulating visibility each frame, and the 1% depth test
+keeps the depth's 32 bits. The stage's own targets take 32 bytes a pixel (down
+from 40 after dropping the redundant `slow` channel and packing state into
+R32Uint, [D-156](../../../../../../specs/decisions.md)): XeGTAO's working and
+denoised words 4 each, and each half of the history 12.
 
-Added (SGL3D's own, [D-106](../../../../../../specs/decisions.md), AO-11 in the
+Added (SGL3D's own, [D-106](../../../../../../specs/decisions.md), simplified
+in [D-156](../../../../../../specs/decisions.md), AO-11 in the
 [history register](../../../../../../specs/sgl3d-history.md)): DiligentFX's
 variance gate scales the count by its motion factor, which is 1 at rest, so
-a still receiver kept an occluder's visibility after it had gone. A control
-chart reads a fast mean of the eight pixels about each pixel against their
-accumulated mean and restarts a history the scene has left behind, as
-screen-space indirect light's does.
+a still receiver kept an occluder's visibility after it had gone. ReBLUR-style
+fast-history anti-lag compares a fast mean of the eight pixels about each pixel
+directly against the main accumulated visibility (`accumulated.x`), normalized
+by the slope-removed temporal variance, and restarts a history the scene has
+left behind.
 
 Adaptations: SGL supplies current-minus-previous UV motion, so no NDC scale
 is needed. Reprojection subtracts motion and adds previous-minus-current

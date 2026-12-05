@@ -1345,14 +1345,16 @@ fn the_history_s_depth_test_reads_whole_floats() {
 
 // Defects: the accumulation keeping its visibility twice, in its history
 // and in a copy the frame reads (four bytes a pixel, sgl#960), a wider
-// history, or a frame that writes the half the next frame reads from.
+// history (the old RGBA16Float chart took 40 B/px before D-156 packed fast,
+// deviation and count into R32Uint), or a frame that writes the half the
+// next frame reads from.
 // Oracles: the budget the stage states (README, Temporal filtering): of its
 // own targets XeGTAO's working and denoised words take 4 bytes each and each
-// half of the history 16, a float of visibility, a float of depth and four
-// half floats, 40 bytes a pixel in all where the copy made it 44; and the
-// History contract's pair: the visibility a frame gives its readers is the
-// half it wrote, the next frame's is the other, and what the first frame
-// kept is still there, untouched, after the second.
+// half of the history 12, a float of visibility, a float of depth and one
+// packed R32Uint state word, 32 bytes a pixel in all; and the History
+// contract's pair: the visibility a frame gives its readers is the half it
+// wrote, the next frame's is the other, and what the first frame kept is
+// still there, untouched, after the second.
 #[test]
 fn the_accumulation_keeps_its_visibility_once() {
     let Some((device, queue)) = crate::test_support::device() else {
@@ -1430,7 +1432,7 @@ fn the_accumulation_keeps_its_visibility_once() {
             visibility_values(&device, &queue, output),
         ));
     }
-    assert_eq!(ao.bytes_per_pixel(), Some(40));
+    assert_eq!(ao.bytes_per_pixel(), Some(32));
     let [
         (first_half, first_view, first),
         (second_half, second_view, second),
@@ -1844,4 +1846,68 @@ fn stationary_ao_has_low_temporal_variance_and_fast_departure() {
         "AO-11 failed to reset immediately after 40-frame history: min={}",
         after_leave.iter().min().unwrap()
     );
+}
+
+// Defect (#1027, D-156): comparing the 8-neighbor fast history directly
+// against the pixel's own accumulated visibility (without a separate `slow`
+// channel) or quantizing the packed R32Uint state (11/10/11 bits) could
+// introduce bias or drift across a sloped contact-shadow gradient, causing
+// either spurious resets at rest or sluggish departure when an occluder
+// lifts.
+// Oracle: on a linear visibility plane v(x, y) = 40 + 6x + 2y, the 8-neighbor
+// mean equals the center identically and the slope-removed variance is zero.
+// After 36 still frames (past MAX_HISTORY = 32), a 1-step perturbation (+1)
+// must follow the 32-frame EMA without resetting (staying at the old 8-bit
+// value for 21 frames), while a +40/255 step (occluder departing across the
+// slope) must reset every interior pixel on frame 1.
+#[test]
+fn sloped_occlusion_gradient_keeps_history_and_resets_without_slow_channel() {
+    let size = [25u32, 25];
+    let Some(mut receiver) = StillReceiver::new(size) else {
+        return;
+    };
+    let ramp = |offset: u32| -> Vec<u32> {
+        let mut out = Vec::with_capacity((size[0] * size[1]) as usize);
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                out.push((40 + 6 * x + 2 * y + offset).min(255));
+            }
+        }
+        out
+    };
+    let base = ramp(0);
+    for _ in 0..36 {
+        receiver.frame(&base);
+    }
+    // One-step shift (+1/255) on the sloped gradient: must not falsely trigger
+    // anti-lag on any interior pixel, following the 32-frame EMA instead.
+    let nudged = ramp(1);
+    let after_nudge = receiver.frame(&nudged);
+    for y in 2..(size[1] - 2) {
+        for x in 2..(size[0] - 2) {
+            let idx = (y * size[0] + x) as usize;
+            assert_eq!(
+                after_nudge[idx], base[idx],
+                "sloped pixel ({x},{y}) falsely reset on a 1/255 nudge: got {}, expected {}",
+                after_nudge[idx], base[idx]
+            );
+        }
+    }
+    // Re-stabilize and apply a genuine +40/255 occluder departure across the
+    // slope: every interior pixel must reset immediately on frame 1.
+    for _ in 0..36 {
+        receiver.frame(&base);
+    }
+    let lifted = ramp(40);
+    let after_lift = receiver.frame(&lifted);
+    for y in 2..(size[1] - 2) {
+        for x in 2..(size[0] - 2) {
+            let idx = (y * size[0] + x) as usize;
+            assert_eq!(
+                after_lift[idx], lifted[idx],
+                "sloped pixel ({x},{y}) failed to reset on +40/255 departure: got {}, expected {}",
+                after_lift[idx], lifted[idx]
+            );
+        }
+    }
 }

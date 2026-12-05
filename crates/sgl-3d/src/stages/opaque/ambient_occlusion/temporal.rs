@@ -20,11 +20,12 @@ struct Params {
 }
 /// What a frame keeps of each pixel, in the formats its three targets take
 /// (`Kept` in temporal.wgsl): the accumulated visibility, which is also the
-/// stage's output, the receiver's view depth, and the control chart's
-/// statistics with the frames counted. Sixteen bytes a pixel.
+/// stage's output, the receiver's view depth, and the packed ReBLUR
+/// fast-history anti-lag state (`fast`, `deviation`, `count` in `R32Uint`).
+/// Twelve bytes a pixel (24 B/px for the pair).
 const VISIBILITY_FORMAT: wgpu::TextureFormat = AMBIENT_VISIBILITY_FORMAT;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
-const CHART_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const CHART_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 /// One half of the history pair.
 struct History {
     visibility: wgpu::TextureView,

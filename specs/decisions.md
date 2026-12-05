@@ -5166,3 +5166,48 @@ Use the [current specs](README.md) for implementation and the
     (vs `0.01122` before), `spatial_rms = 0.15835` (vs `0.15857` before).
   - `subpixel_moments_fetch_tracks_diagonal_strip_across_pan_speeds`
     (`0.1` and `0.4 px/f`): lag `< 0.12 px` at both speeds.
+- **D-156 — Simplify AO anti-lag to packed `R32Uint` fast-vs-main history (32 B/px) and retain SSIL `SI-7` (#1027, 2026-12-05).**
+  Context: Audit #1027 evaluated replacing SGL3D's custom EWMA control charts in
+  AO (`AO-11`, `temporal.wgsl`) and SSIL (`SI-7`, `screen_indirect.wgsl`) with
+  simpler standard NRD ReBLUR fast-history anti-lag.
+  Decision:
+  1. **Ambient occlusion (`AO-11`):** Drop the redundant `slow` channel and
+     compare the 8-neighbor `fast` history (`FAST_RATE = 0.5`) directly against
+     the main accumulated visibility (`accumulated.x`, ReBLUR-style), packing
+     `(fast: 11b, deviation: 10b, count: 11b)` into a single `R32Uint` target
+     instead of `Rgba16Float`. Retain the slope-removed 3×3 neighborhood
+     variance (`about` with planar slope subtraction). This cuts AO's stage
+     target footprint from **40 B/px to 32 B/px (-20% VRAM, -25% temporal
+     history bandwidth; saves 16.6 MB at 1080p and 66 MB at 4K)**.
+  2. **Screen-space indirect light (`SI-7`):** Retain the unbiased 10×10
+     block-pooled Poisson-deviance anti-lag (`5×5` blocks of `2×2` texels)
+     unchanged, and fix stale `16 → 32` history-cap prose across the AO/SSIL
+     docs and specs.
+  Alternatives tested headless and rejected:
+  - **AO pure per-pixel temporal variance** (`(curr - ref)²`, dropping the
+    3×3 slope-removed variance): failed the 16-frame noise-retention oracles
+    (`122/957` synthetic pixels and `479/14577` XeGTAO pixels falsely reset vs
+    the `0.27%` `3σ` tail bound) because a 2-DOF Student-t variance estimate
+    at frame 3 has heavy false-positive tails.
+  - **SSIL 5×5 local ReBLUR fast-history anti-lag** (dropping the 10×10
+    `2×2` block reduction and `Moments.w`): failed 4/22 SSIL unit tests
+    (`a_history_lets_go_of_an_occluder_that_left` left `0.0223` residual vs
+    `0.0027` baseline on Low 1-slice `0.037`-coverage occluder departure;
+    `stationary_ssil_has_low_variance_and_fast_post_removal_convergence`
+    failed departure; `a_change_reset_does_not_retrigger_on_the_next_frame`
+    double-reset `3.15 → 2.52`;
+    `a_bright_small_emitter_produces_no_firefly_dots_on_the_floor` spiked to
+    `2.12x` over the `2.0x` bound). Furthermore, ReBLUR-style value clamping
+    would bias sparse small emitters (`0.1 m @ rad 64`) toward zero.
+  Measured headless with packed `R32Uint` AO anti-lag (`31/31` AO tests,
+  `22/22` SSIL tests):
+  - `the_accumulation_keeps_its_visibility_once`: `bytes_per_pixel = 32` (was `40`).
+  - `stationary_ao_has_low_temporal_variance_and_fast_departure`: stationary
+    Low temporal RMS `0.002326 (0.593/255)` vs `0.002324 (0.593/255)` baseline,
+    1-frame departure reset after 40-frame warmup.
+  - `a_still_scenes_own_noise_keeps_its_history`: `31/14577` (`0.21%` < `0.27%`).
+  - `a_still_floor_follows_a_box_that_came_or_went`: residual `0.055` left /
+    `0.029` came (`< 0.25`).
+  - `sloped_occlusion_gradient_keeps_history_and_resets_without_slow_channel`:
+    zero false resets on `1/255` nudge across a `6x + 2y` gradient and exact
+    1-frame reset on `+40/255` departure.

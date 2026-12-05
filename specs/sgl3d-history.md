@@ -3056,8 +3056,9 @@ These rules redraw a cached face exactly; they cost time, not history.
 ## Ambient occlusion
 
 Ambient occlusion keeps a temporal history at the render size: accumulated visibility, a sample
-count of at most 32, the receiver's linear depth and three statistics of the pixels about it
-(AO-11), after DiligentFX's SSAO temporal accumulation over XeGTAO's spatially denoised result.
+count of at most 32, the receiver's linear depth and two anti-lag statistics of the pixels about it
+(`fast` and `deviation`, packed with `count` into one `R32Uint`, AO-11, [D-156](decisions.md)),
+after DiligentFX's SSAO temporal accumulation over XeGTAO's spatially denoised result.
 It reprojects with the G-buffer's motion and tests depth with the receiver's depth motion, so a
 surface the camera follows keeps its history. In a continuously running game the motion-scaled
 variance gate (AO-8) keeps the count low on streaming scenery, grazing distant ground loses taps
@@ -3071,7 +3072,7 @@ goes beside it (AO-11).
 - **Rule.** When the render size changed, the frame's history is not valid, the history count is not
   one more than the last frame ambient occlusion ran, or its quality or radius differs from the last
   frame's (exact comparison), the temporal pass takes no history: visibility is the current value and
-  the count 1 over the whole view. The count grows by 1 a frame to 16.
+  the count 1 over the whole view. The count grows by 1 a frame to 32.
 - **Raised by.** Camera cuts, resizes, scene switches, a frame with ambient occlusion off, quality or
   radius setting changes.
 - **Stays triggered while.** Nothing: it needs an event or a setting change.
@@ -3200,33 +3201,38 @@ goes beside it (AO-11).
 
 #### AO-11 A history the scene has left behind restarts
 
-- **Rule.** Beside the visibility the pass keeps, for each pixel, two means of the visibility of
-  the eight pixels about it, the pixel's own left out: a fast one, exponentially weighted at a
-  rate of 1/2, and one accumulated at the visibility's rate; and one of those pixels' variance
-  about the mean accumulated before each frame, less what the plane through the eight explains,
-  since a contact shadow's slope is not noise. Each frame, where the history counts three frames
-  or more, the fast mean is read against the accumulated mean in standard deviations of their
-  difference, `sqrt((variance + (1/255)²) · (1/3 + 1/frames))`, as an EWMA control chart reads a
-  process against its target: 1/255 is the visibility's 8-bit step, below which no variance is
-  known, and the mean of the eight is taken to vary as one of them does, since they pass through
-  one spatial denoise. To 2 deviations, the chart's warning limit, the history stands. Past 3,
-  its action limit, it counts for nothing: the accumulation restarts from the frame's visibility,
-  as on a revealed surface (AO-6), and the fast mean with it; between them the count is scaled
-  linearly. A history only ever counts for less. Motion does not enter: the rule holds at rest,
-  where AO-8 does nothing, and beside AO-8 under motion.
+- **Rule.** Beside the visibility the pass keeps, packed with `count` into one `R32Uint`
+  (11-bit `fast`, 10-bit `deviation`, 11-bit `count`, [D-156](decisions.md)), a fast mean of the
+  eight pixels about each pixel (the pixel's own left out, exponentially weighted at rate 1/2)
+  and their slope-removed variance about the accumulated visibility (the plane through the eight
+  subtracted, since a contact shadow's slope is not noise). Each frame, where the history counts
+  three frames or more, the fast mean is compared directly against the main accumulated visibility
+  (`accumulated.x`, ReBLUR-style, with no separate `slow` channel) in standard deviations of their
+  difference, `sqrt((variance + (1/255)²) · (1/3 + 1/frames))`: 1/255 is the visibility's 8-bit
+  step, below which no variance is known, and the mean of the eight is taken to vary as one of them
+  does, since they pass through one spatial denoise. To 2 deviations, the warning limit, the
+  history stands. Past 3, the action limit, it counts for nothing: the accumulation restarts from
+  the frame's visibility, as on a revealed surface (AO-6), and the fast mean resets toward the
+  current eight-neighbor mean; between them the count is scaled linearly. A history only ever
+  counts for less. Motion does not enter: the rule holds at rest, where AO-8 does nothing, and
+  beside AO-8 under motion.
 - **Raised by.** An occluder that comes, goes or moves within the radius of a receiver: whatever
   changes the visibility about a pixel by more than its noise.
 - **Stays triggered while.** The visibility about a pixel keeps changing. In a still scene
-  XeGTAO's noise stays within the warning limit, so the count reaches 16 as before.
-- **Source.** SGL3D's own ([D-106](decisions.md)), after SI-7's chart: SVGF's moments (Schied et
-  al. 2017, section 4.2), ReBLUR's fast history (Zhdan 2020) and the EWMA control chart (Roberts
-  1959). DiligentFX's gate (AO-8) scales the count by a motion factor that is 1 at rest, so a
-  still receiver kept an occluder's visibility after the occluder had gone, a sixteenth less each
-  frame. Code: `src/stages/opaque/ambient_occlusion/temporal.wgsl` (`resolve`).
+  XeGTAO's noise stays within the warning limit, so the count reaches 32 as before.
+- **Source.** SGL3D's own ([D-106](decisions.md), simplified to packed `R32Uint` fast-vs-main
+  anti-lag in [D-156](decisions.md)): ReBLUR's fast-history anti-lag (Zhdan 2020; Ray Tracing
+  Gems II Ch. 49) with slope-removed 3×3 variance to prevent 2-DOF Student-t false resets on
+  early noisy frames. DiligentFX's gate (AO-8) scales the count by a motion factor that is 1 at
+  rest, so a still receiver kept an occluder's visibility after it had gone. Code:
+  `src/stages/opaque/ambient_occlusion/temporal.wgsl` (`resolve`).
 - **Guard.** `a_still_receiver_lets_go_of_an_occluder_that_came_or_went`,
   `a_still_receiver_keeps_its_history_through_noise_and_lets_go_past_it`,
   `a_still_receiver_follows_one_step_of_visibility_at_the_accumulations_rate`,
-  `a_still_scenes_own_noise_keeps_its_history` and, for a history under three frames,
+  `a_still_scenes_own_noise_keeps_its_history`,
+  `stationary_ao_has_low_temporal_variance_and_fast_departure`,
+  `sloped_occlusion_gradient_keeps_history_and_resets_without_slow_channel`,
+  `the_accumulation_keeps_its_visibility_once` (32 B/px) and, for a history under three frames,
   `temporal_visibility_accumulates_and_rejects_invalid_history`
   (`src/stages/opaque/ambient_occlusion/tests.rs`);
   `a_still_floor_follows_a_box_that_came_or_went`
@@ -3389,11 +3395,12 @@ and the filter's output is never accumulated (SI-8).
 - **Stays triggered while.** What the surroundings gather keeps changing. In a still scene the
   chart stays within its warning limit, so a still emitter too small for every frame to find
   keeps its light through the frames that miss it.
-- **Source.** SGL3D's own ([D-103](decisions.md), fast-reset fix in [D-153](decisions.md)), of
-  SVGF's moments (Schied et al. 2017, section 4.2), ReBLUR's fast history (Zhdan 2020) and the
-  EWMA control chart (Roberts 1959). The whole gather accumulated without it kept a moving
-  occluder's coverage where the occluder had been for as long as the history lasted, a dark wake
-  behind it. Code: `src/stages/opaque/screen_indirect.wgsl` (`temporal`, `chart_deviations`).
+- **Source.** SGL3D's own ([D-103](decisions.md), fast-reset fix in [D-153](decisions.md),
+  audited and retained over 5×5 local ReBLUR anti-lag in [D-156](decisions.md)), of SVGF's moments
+  (Schied et al. 2017, section 4.2), ReBLUR's fast history (Zhdan 2020) and the EWMA control chart
+  (Roberts 1959). The whole gather accumulated without it kept a moving occluder's coverage where
+  the occluder had been for as long as the history lasted, a dark wake behind it. Code:
+  `src/stages/opaque/screen_indirect.wgsl` (`temporal`, `chart_deviations`).
 - **Guard.** `a_history_lets_go_of_an_occluder_that_left`,
   `a_change_reset_does_not_retrigger_on_the_next_frame` and the two small-emitter tests of SI-5
   (`src/stages/opaque/screen_indirect/tests.rs`); `a_walking_post_leaves_no_wake_under_a_still_camera`,

@@ -2954,8 +2954,8 @@ last, after everything it may use, and refuses a directive in it.
   covers nothing ([D-65](decisions.md)). An emitter facing away gives none
   (Godot b130438 `ssil.glsl` 214). The accumulation is SVGF's (Schied et al.
   2017): each texel's gather joins what the last finished frame accumulated
-  where its surface was then, by the G-buffer's motion, at most 16 frames,
-  beside the mean and variance of the gathers about it. A history the scene
+  where its surface was then, by the G-buffer's motion, at most 32 frames
+  ([D-152](decisions.md)), beside the mean and variance of the gathers about it. A history the scene
   has left behind restarts: the mean of the receiver's surroundings over the
   last few frames (ReBLUR's fast history, Zhdan 2020) is read against their
   accumulated mean as a control chart reads a process against its target;

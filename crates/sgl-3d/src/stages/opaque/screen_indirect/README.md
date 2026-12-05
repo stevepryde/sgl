@@ -66,14 +66,14 @@ No dispatch writes more than four storage textures, WebGPU's default limit.
   depth prefilter does; colour is packed shared-exponent by Bevy 9d12036's
   `crates/bevy_pbr/src/render/rgb9e5.wesl` (EXT_texture_shared_exponent).
 - **Accumulation.** Schied et al., "Spatiotemporal Variance-Guided
-  Filtering" (HPG 2017), section 4.1 and the moments of 4.2, at DiligentFX
-  f26cfe5's history cap of 16 (`SSAO_MAX_HISTORY_LENGTH`) and its least
-  total weight 0.01, as ambient occlusion's (AO-6, AO-7; Apache-2.0,
-  `src/LICENSE-diligent.txt`). The fast history is Zhdan's, "ReBLUR: A
-  Hierarchical Recurrent Denoiser" (GDC 2020), and the chart that reads it
-  Roberts', "Control Chart Tests Based on Geometric Moving Averages"
-  (Technometrics, 1959). The papers are implemented from their text; no
-  code of theirs is copied.
+  Filtering" (HPG 2017), section 4.1 and the moments of 4.2, with history cap
+  32 (raised from DiligentFX f26cfe5's 16 in [D-152](../../../../../../specs/decisions.md))
+  and DiligentFX's least total weight 0.01, as ambient occlusion's (AO-6,
+  AO-7; Apache-2.0, `src/LICENSE-diligent.txt`). The fast history is Zhdan's,
+  "ReBLUR: A Hierarchical Recurrent Denoiser" (GDC 2020), and the chart that
+  reads it Roberts', "Control Chart Tests Based on Geometric Moving Averages"
+  (Technometrics, 1959). The papers are implemented from their text; no code
+  of theirs is copied.
 - **Filter.** SVGF's edge-avoiding à-trous wavelet (section 4.4): the 3×3
   kernel, three passes 1, 2 and 4 texels apart, the normal weight (equation
   4, power 128) and the luminance weight's 4 deviations (equation 5).
