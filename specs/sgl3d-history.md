@@ -2874,35 +2874,39 @@ discard nothing a returning light could use, and the uniform-tile resets of movi
 
 #### S-38 The previous moments follow the history's point
 
-- **Rule.** The tile classification reads each lane's previous moments where it reads the
-  history (`history_uv`: the texel's centre less its quad's nearest-depth motion, S-19). Their
-  mean and their spread (the sum of squared deviations over the count, which samples of 0 and 1
-  keep within [0, 1/4]) are read by Catmull-Rom over the twelve texels about that point (the 4×4
-  less its corners, renormalised), each clamped to its bound; their count bilinearly from the
-  four texels about it; and their sum of squared deviations is the spread times that count. A
-  still view, or a motion of whole texels, reads the texel the point falls on, as upstream's load
-  does. It drops no history: it decides where the kept moments come from.
+- **Rule.** The tile classification stores each lane's mean (layer 0), normalized spread
+  `clamp(s / count, 0, 0.25)` (layer 1, Popoviciu's bound for binary visibility), and sample
+  count (layer 2) in `Rgba16Float` layers, and reads them where it reads the history
+  (`history_uv`: the texel's centre less its quad's nearest-depth motion, S-19). At exact
+  integer texel centres (still views and whole-texel moves) it takes a 3-`textureLoad` exact
+  fast path. Under sub-pixel motion it reads mean and normalized spread via Jimenez's 5-tap
+  hardware-bilinear Catmull-Rom filter (algebraically equivalent to the cornerless 4×4
+  Catmull-Rom kernel, each clamped to its bound) and count via 1-tap hardware bilinear (11
+  hardware-filtered fetches total, zero loops, zero per-tap divisions), reconstructing
+  `s = spread * count`. It drops no history: it decides where the kept moments come from.
 - **Raised by.** Every frame a receiver keeps its moments (S-17 and S-18 not raised).
 - **Stays triggered while.** Always.
-- **Source.** Modified ([D-147](decisions.md), #1015): AMD FidelityFX Denoiser
-  `ffx_denoiser_shadows_tileclassification.h`, through Wicked Engine's callback, loads the moments
-  at the texel `history_uv` falls in (`history_pos`), which holds them still under any motion of
-  less than half a texel a frame while the history moves with the image, so the variance the
-  filters weigh neighbours by trailed a slow pan and the settled shadow lagged it by about a
-  pixel. Read bilinearly, as SVGF reprojects its moments (Schied et al. 2017), they
-  followed it, but a step of a small fraction a frame spreads what bilinear reads carry to one
-  side, and the shadow stood up to two thirds of a pixel ahead at a twentieth of a pixel a frame.
-  Catmull-Rom is the filter temporal antialiasing reads its history through against that blur,
-  its corners dropped as Jimenez's five-tap form drops them ("Filmic SMAA", SIGGRAPH 2016; read
-  for the practice, no code taken). The history itself keeps Wicked's bilinear read: it is
-  clamped every frame (S-20), and a Catmull-Rom read of it measured no better. Code:
+- **Source.** Modified ([D-147](decisions.md), #1015; refined by [D-155](decisions.md), #1026):
+  AMD FidelityFX Denoiser `ffx_denoiser_shadows_tileclassification.h`, through Wicked Engine's
+  callback, loads the moments at the texel `history_uv` falls in (`history_pos`), which trails
+  slow sub-pixel pans by about a pixel. Plain 3-tap bilinear diffuses moments upwind (`-0.27`
+  to `-0.38` px ahead at `0.2 px/f`), and a 2-layer Bernoulli reconstruction
+  `spread = m * (1 - m)` injects spatial-gradient variance across hard edges (`-0.23` to
+  `-0.28` px ahead). Storing normalized `spread` in layer 1 enables Jimenez's 5-tap
+  hardware-bilinear Catmull-Rom ("Filmic SMAA", SIGGRAPH 2016; NRD SIGMA
+  `BicubicFilterNoCorners`, read for the practice, no code taken), replacing the 36-load
+  nested loop with 3 loads at rest and 11 hardware fetches under sub-pixel motion while
+  keeping full 11-bit fp16 precision for `spread`. Code:
   `src/stages/shadows/traced/traced_denoise_tileclassification.wgsl`
-  (`FFX_DNSR_Shadows_ReadPreviousMomentsBuffer`, `traced_denoise_spread`, `traced_catmull_rom`),
+  (`FFX_DNSR_Shadows_ReadPreviousMomentsBuffer`, `FFX_DNSR_Shadows_WriteMoments`),
+  `src/stages/shadows/traced/denoise.rs` (`Denoiser::linear`),
   `src/stages/shadows/traced/ffx_denoiser_shadows_tileclassification.wgsl`
   (`FFX_DNSR_Shadows_TileClassification`).
-- **Guard.** `a_thin_diagonal_shadow_settles_on_its_full_resolution_edge`
-  (`src/stages/shadows/traced/tests/edges.rs`, slots 0 and 1, panning a fifth of a pixel a frame
-  each way: each pan's mean error and the lag between them); a whole-texel move,
+- **Guard.** `a_thin_diagonal_shadow_settles_on_its_full_resolution_edge`,
+  `a_thin_diagonal_shadow_tracks_still_and_panning_under_taa_jitter` and
+  `subpixel_moments_fetch_tracks_diagonal_strip_across_pan_speeds`
+  (`src/stages/shadows/traced/tests/edges.rs`); `changing_shadow_coverage_keeps_variance_bounded`
+  (`src/stages/shadows/traced/tests/history.rs`); a whole-texel move,
   `history_follows_the_camera_and_odd_pixels_take_the_texels_about_them`
   (`src/stages/shadows/traced/tests.rs`).
 - **Status.** Rule.

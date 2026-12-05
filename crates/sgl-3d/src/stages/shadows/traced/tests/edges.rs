@@ -524,3 +524,108 @@ fn a_thin_diagonal_shadow_tracks_still_and_panning_under_taa_jitter() {
     eprintln!("TAA panning lag: {lag:+.3} px");
     assert!(lag.abs() < 0.1, "TAA panning lag too large: {lag:+.3} px");
 }
+
+// Guards D-155 / S-38 across slow (0.1 px/frame) and moderate (0.4 px/frame)
+// sub-pixel pan speeds: Jimenez's 5-tap hardware-bilinear Catmull-Rom moments
+// fetch must keep lag below 0.12 px at both speeds where plain bilinear leads
+// by > 0.25 px and nearest-texel lags by ~1 px.
+#[test]
+fn subpixel_moments_fetch_tracks_diagonal_strip_across_pan_speeds() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let size = [96, 96];
+    let direction = Vec3::new(0.1, -1., -0.05);
+    let plate = Plate {
+        centre: DVec3::new(-1.2, PLATE_HEIGHT, 0.6),
+        half_length: 2.5,
+        half_width: 0.045,
+        angle: 1.05,
+    };
+    let sun = DirectionalLight {
+        direction,
+        illuminance: 3.,
+        shadow: Some(DirectionalShadow::DEFAULT),
+        angular_diameter: 0.,
+        ..DirectionalLight::default()
+    };
+    let perspective = crate::perspective(0.9, 1., 0.1);
+    let eye = Vec3::new(0., 9., 4.);
+    let pixel_world = 2. * 9.85 * (0.45f32).tan() / size[0] as f32;
+    let settings = settings(true);
+
+    for speed_px in [0.1f32, 0.4] {
+        let mut offsets = [0.0f64; 2];
+        for (dir_idx, sign) in [1.0f32, -1.0].into_iter().enumerate() {
+            let (mut scene, _) = scene(gpu, 8., &[], &[]);
+            let cube = scene
+                .add_asset(&device, &queue, test_support::cube())
+                .unwrap()
+                .model;
+            scene
+                .add_instance(
+                    &device,
+                    &queue,
+                    InstanceState {
+                        pose: plate.pose(),
+                        ..InstanceState::new(cube)
+                    },
+                    Mobility::Static,
+                )
+                .unwrap();
+            let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+            const FRAMES: u32 = 32;
+            let cam = |frame: u32| {
+                let across = Vec3::X
+                    * (sign * speed_px * pixel_world * (frame as f32 - (FRAMES / 2) as f32));
+                Camera {
+                    view: glam::camera::rh::view::look_at_mat4(eye + across, across, Vec3::Y),
+                    projection: perspective,
+                    eye: eye + across,
+                }
+            };
+            for frame in 0..FRAMES - 1 {
+                let mut inp = input(cam(frame), Some(sun));
+                inp.camera_cut = frame == 0;
+                advance(gpu, &mut renderer, &mut scene, &inp, &settings);
+            }
+            let last = cam(FRAMES - 1);
+            let observed = render(
+                gpu,
+                &mut renderer,
+                &mut scene,
+                &input(last, Some(sun)),
+                &settings,
+            );
+            let slot = observed.slot(SHADOW_MASK_DIRECTIONAL);
+            let s = strip(
+                &observed,
+                slot,
+                &coverage(
+                    &last,
+                    size,
+                    plate,
+                    Toward::Direction(-direction.as_dvec3().normalize()),
+                ),
+            );
+            assert!(
+                s.rows > 20 && s.spread < 0.30 && s.weakest_row > 0.5,
+                "speed={speed_px} sign={sign}: strip degraded (rows={}, spread={:.3}, weakest={:.2})",
+                s.rows,
+                s.spread,
+                s.weakest_row
+            );
+            offsets[dir_idx] = s.offset;
+        }
+        let lag = (offsets[0] - offsets[1]) / 2.;
+        eprintln!(
+            "pan speed {speed_px:.2} px/f: +X={:+.3} px, -X={:+.3} px, lag={lag:+.3} px",
+            offsets[0], offsets[1]
+        );
+        assert!(
+            lag.abs() < 0.12,
+            "pan speed {speed_px:.2} px/f lag too large: {lag:+.3} px"
+        );
+    }
+}

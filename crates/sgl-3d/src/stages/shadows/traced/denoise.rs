@@ -381,6 +381,7 @@ impl Chain {
 #[derive(Default)]
 pub(super) struct Denoiser {
     chains: Vec<(Shape, Compiled<Chain>)>,
+    linear: Option<wgpu::Sampler>,
 }
 
 impl Denoiser {
@@ -480,6 +481,18 @@ impl Denoiser {
             .expect("the word's targets are held");
         let group = word * GROUPS + current;
         let (scratch_a, scratch_b) = (&targets.scratch, &own.history[current]);
+        let linear = self.linear.get_or_insert_with(|| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("ray-traced shadow moments linear"),
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                address_mode_w: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                ..Default::default()
+            })
+        });
         let classification = chain.classification.groups[group].get(
             device,
             "ray-traced shadow tile classification",
@@ -498,6 +511,7 @@ impl Denoiser {
                 (11, resource(&own.moments[current])),
                 (12, resource(inputs.half_depth)),
                 (13, own.word.as_entire_binding()),
+                (14, wgpu::BindingResource::Sampler(linear)),
             ],
         );
         dispatch(

@@ -5127,3 +5127,42 @@ Use the [current specs](README.md) for implementation and the
     RMS dropped from `0.052236` to `0.017732` (`-66.1%`, whole reflective
     floor `0.022456`) and max step from `0.623341` to `0.272760`, clearing
     from `1.9795` to `0.1152` in 2 frames after departure.
+- **D-155 — Replace 36-load RT shadow moments loop with normalized-spread Jimenez 5-tap hardware Catmull-Rom + 3-load still fast path (#1026, 2026-12-05).**
+  Context: D-147 (`S-38`) replaced AMD's single-texel moments load with a
+  manual 4×4 nested loop dropping 4 corners (36 `textureLoad`s + 12 `s / count`
+  divisions per active pixel, even on still frames) because moments layer 1
+  stored unnormalized `s = spread * count`.
+  Decision: Store normalized `spread = select(clamp(s / count, 0, 0.25), 0, count <= 0)`
+  in `Rgba16Float` layer 1 (`FFX_DNSR_Shadows_WriteMoments`), add one
+  persistent linear clamp sampler to `Denoiser` (binding 14, core WebGPU),
+  and replace the 36-load loop with:
+  (1) an exact 3-`textureLoad` fast path when `all(f == vec2(0.0))` (every
+  still pixel and exact integer shift — 12× fewer fetches), and
+  (2) Jimenez's standard 5-tap hardware-bilinear Catmull-Rom
+  (`BicubicFilterNoCorners`, matching NRD SIGMA and TAA) on mean and spread
+  plus 1-tap hardware bilinear on count (11 hardware fetches, 0 divisions,
+  0 loops — 3.3× fewer fetches on panning frames, algebraically identical to
+  the cornerless 4×4 Catmull-Rom kernel while keeping full 11-bit fp16
+  precision for `spread`).
+  Also fixed a latent layer-indexing bug in
+  `changing_shadow_coverage_keeps_variance_bounded` (`tests/history.rs`),
+  which had been reading pre-D-146 channels from layer 0 (always zero)
+  instead of layers 1 and 2.
+  Alternatives tested headless and rejected (128×128 thin diagonal strip,
+  `±0.2 px/frame`, after D-152 jittered depth alignment):
+  - Plain 3-tap hardware bilinear: failed the `< 0.1 px` lag oracle
+    (`-0.265 px` sun / `-0.379 px` point upwind lead, TAA `+0.2 px/f` offset
+    `-0.352 px`) due to O(h²) bilinear diffusion.
+  - 2-layer Bernoulli `spread = m * (1 - m)` with 5-tap Catmull-Rom on `m`:
+    failed the `< 0.1 px` lag oracle (`-0.278 px` sun / `-0.231 px` point
+    upwind lead, TAA `+0.2 px/f` offset `-0.366 px`) because interpolating
+    `m` across sharp hard-shadow edges injects spatial-gradient variance on
+    the leading side.
+  Measured headless with Jimenez 5-tap hardware Catmull-Rom:
+  - `a_thin_diagonal_shadow_tracks_still_and_panning_under_taa_jitter`:
+    `+0.014 px` panning lag (`+0.2 px/f` offset `-0.051 px`, `-0.2 px/f`
+    `-0.079 px`, worst `0.427 px` vs `0.441 px` before).
+  - `soft_shadow_sampling_is_unbiased_and_low_variance`: `temporal_rms = 0.01123`
+    (vs `0.01122` before), `spatial_rms = 0.15835` (vs `0.15857` before).
+  - `subpixel_moments_fetch_tracks_diagonal_strip_across_pan_speeds`
+    (`0.1` and `0.4 px/f`): lag `< 0.12 px` at both speeds.

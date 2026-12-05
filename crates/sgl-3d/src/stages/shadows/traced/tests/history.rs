@@ -517,6 +517,8 @@ fn changing_shadow_coverage_keeps_variance_bounded() {
     let (mut scene, _) = scene(gpu, 6., &grate(), &[]);
     let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
     let camera = looking_down(HEIGHT, crate::perspective(0.9, 1., 0.1));
+    let mut saw_spread = false;
+    let mut saw_accumulated = false;
     for frame in 0..16 {
         // Move the grate's hard shadow across the same floor receivers.
         let light = DirectionalLight {
@@ -532,17 +534,40 @@ fn changing_shadow_coverage_keeps_variance_bounded() {
         );
         let moments = renderer.traced_shadow_moments(0).unwrap().texture();
         let texels = (moments.width() * moments.height()) as usize;
-        for pixel in test_support::read(&device, &queue, moments, 8)[..texels * 8].chunks_exact(8) {
-            let deviation_sum = test_support::half(&pixel[2..4]);
-            let count = test_support::half(&pixel[4..6]);
-            // Binary visibility has population variance at most 1/4 for
-            // any sample weights. Allow rounding in the half-float history.
+        // D-146 / D-155 3-layer layout: layer 0 = mean, layer 1 = normalized
+        // spread (`clamp(s / count, 0, 0.25)`), layer 2 = count; slot 0 is
+        // channel 0 (`bytes[0..2]`).
+        let raw = test_support::read(&device, &queue, moments, 8);
+        let spread_layer = &raw[texels * 8..texels * 8 * 2];
+        let count_layer = &raw[texels * 8 * 2..texels * 8 * 3];
+        for (sp, ct) in spread_layer
+            .chunks_exact(8)
+            .zip(count_layer.chunks_exact(8))
+        {
+            let spread = test_support::half(&sp[0..2]);
+            let count = test_support::half(&ct[0..2]);
+            if spread > 0.05 {
+                saw_spread = true;
+            }
+            if count > 1.5 {
+                saw_accumulated = true;
+            }
+            // Binary visibility has population variance (spread) in [0, 0.25]
+            // (Popoviciu's bound). Allow binary16 rounding.
             assert!(
-                deviation_sum <= 0.251 * count + 0.001,
-                "frame {frame}: deviation sum {deviation_sum} for effective count {count}"
+                spread.is_finite() && (0.0..=0.251).contains(&spread),
+                "frame {frame}: normalized spread {spread} out of [0, 0.25] for count {count}"
+            );
+            assert!(
+                count.is_finite() && count >= 0.0,
+                "frame {frame}: invalid sample count {count}"
             );
         }
     }
+    assert!(
+        saw_spread && saw_accumulated,
+        "test never observed non-trivial changing shadow spread ({saw_spread}) or accumulated count ({saw_accumulated})"
+    );
 }
 
 /// The soft light over the grate: the watched light with a radius, whose

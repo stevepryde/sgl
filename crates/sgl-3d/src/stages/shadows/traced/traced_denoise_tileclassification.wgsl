@@ -62,6 +62,7 @@
 // The word of the slot table, the mask's layer, whose slots this chain
 // filters.
 @group(0) @binding(13) var<uniform> denoise_word:u32;
+@group(0) @binding(14) var denoise_linear:sampler;
 
 // Whether this is each of the word's slots' first frame: the stage's
 // history restarted, or the slot's light changed.
@@ -211,79 +212,63 @@ fn FFX_DNSR_Shadows_ReadRaytracedShadowMask(linear_tile_index:u32)->FfxDnsrUint 
  let tiles=FFX_DNSR_Shadows_RoundedDivide(FFX_DNSR_Shadows_GetBufferDimensions().x,8u);
  return ffx_dnsr_uint(textureLoad(denoise_tiles,vec2(linear_tile_index%tiles,linear_tile_index/tiles),denoise_word,0));
 }
-// Each slot's previous moments at `texel`, clamped to the edge, its lane's
-// channel of each moment's layer.
-fn traced_denoise_moments(texel:vec2<i32>)->FFX_DNSR_Shadows_Moments {
- let last=vec2<i32>(FFX_DNSR_Shadows_GetBufferDimensions())-1;
- let clamped=clamp(texel,vec2(0),last);
- return FFX_DNSR_Shadows_Moments(
-  ffx_dnsr_float(textureLoad(denoise_moments_previous,clamped,0u,0)),
-  ffx_dnsr_float(textureLoad(denoise_moments_previous,clamped,1u,0)),
-  ffx_dnsr_float(textureLoad(denoise_moments_previous,clamped,2u,0)),
- );
-}
-// The mean squared deviation of the samples moments `moments` hold about
-// their mean (their sum of squared deviations over their count), which
-// samples of 0 and 1 keep within [0, 1/4] (Popoviciu's bound), so a count
-// damped toward 0 (S-21) and its sum, which half floats no longer keep in
-// ratio there, give at most that; none where they hold no sample.
-fn traced_denoise_spread(moments:FFX_DNSR_Shadows_Moments)->FfxDnsrFloat {
- let spread=clamp(moments.s/moments.count,FfxDnsrFloat(0.),FfxDnsrFloat(.25));
- return select(spread,FfxDnsrFloat(0.),moments.count<=FfxDnsrFloat(0.));
-}
-// The texels along a side of the 4×4 about a reprojected point that the
-// previous moments' read weighs (AR-12): the bilinear pair, and one either
-// side of it.
-const TRACED_DENOISE_MOMENT_SIDE:i32=4;
-// The Catmull-Rom weights of the four texels along an axis about a point
-// at fraction `t` from the first of the bilinear pair to the second: 1 on
-// that texel at 0 and on the second at 1, the weights summing to 1 at
-// every fraction and their weighted offset `t` (the cubic reproduces a
-// line).
-fn traced_catmull_rom(t:f32)->vec4<f32> {
- return vec4(t*(-.5+t*(1.-.5*t)),1.+t*t*(-2.5+1.5*t),t*(.5+t*(2.-1.5*t)),t*t*(-.5+.5*t));
-}
 // Each slot's previous moments at `history_uv`, where the history is read,
-// zero in its first frame: the mean and the spread (traced_denoise_spread)
-// by Catmull-Rom over the twelve texels about the point (the 4×4 less its
-// corners, renormalised, as Jimenez's five-tap Catmull-Rom history drops
-// them), each held to its bound, and the count bilinearly from the four
-// about it, the sum of squared deviations their product. AMD and Wicked
-// load the moments at the texel `history_uv` falls in, which holds them
-// still under any motion of less than half a texel a frame while the image
-// moves on, so the variance the filters weigh their neighbours by trailed a
-// slow pan and pulled its shadow back by about a pixel; bilinear reads,
-// whose step of a small fraction a frame spreads what they carry to one
-// side, put it ahead by up to two thirds of one (D-147, the register's
-// S-38).
+// zero in its first frame: mean (layer 0) and normalized spread (layer 1,
+// `clamp(s / count, 0, 0.25)`) via Jimenez's 5-tap hardware-bilinear
+// Catmull-Rom filter (SIGGRAPH 2016; NRD SIGMA `BicubicFilterNoCorners`,
+// algebraically equivalent to the cornerless 4x4 Catmull-Rom kernel), and
+// sample count (layer 2) via hardware bilinear, taking a 3-load exact fast
+// path at integer texel centres (still views and exact integer shifts).
+// AMD and Wicked load a single nearest texel, which trails slow sub-pixel
+// pans by ~1 px; plain bilinear diffuses moments upwind and puts the shadow
+// 0.27–0.38 px ahead (D-147, S-38).
 fn FFX_DNSR_Shadows_ReadPreviousMomentsBuffer(history_uv:vec2<f32>)->FFX_DNSR_Shadows_Moments {
- let position=history_uv*vec2<f32>(FFX_DNSR_Shadows_GetBufferDimensions())-.5;
- let corner=vec2<i32>(floor(position))-1;
- let fraction=position-floor(position);
- let cubic_x=traced_catmull_rom(fraction.x);
- let cubic_y=traced_catmull_rom(fraction.y);
- let linear_x=vec4(0.,1.-fraction.x,fraction.x,0.);
- let linear_y=vec4(0.,1.-fraction.y,fraction.y,0.);
- var mean=FfxDnsrFloat(0.);
- var spread=FfxDnsrFloat(0.);
- var count=FfxDnsrFloat(0.);
- var total=0.;
- let edge=TRACED_DENOISE_MOMENT_SIDE-1;
- for (var j=0;j<TRACED_DENOISE_MOMENT_SIDE;j++) {
-  for (var i=0;i<TRACED_DENOISE_MOMENT_SIDE;i++) {
-   if (i==0 || i==edge) && (j==0 || j==edge) {
-    continue;
-   }
-   let moments=traced_denoise_moments(corner+vec2(i,j));
-   let weight=cubic_x[i]*cubic_y[j];
-   mean+=moments.m*weight;
-   spread+=traced_denoise_spread(moments)*weight;
-   count+=moments.count*(linear_x[i]*linear_y[j]);
-   total+=weight;
-  }
+ let dims=vec2<f32>(FFX_DNSR_Shadows_GetBufferDimensions());
+ let pos=history_uv*dims;
+ let center=floor(pos-.5)+.5;
+ let f=pos-center;
+ var mean:FfxDnsrFloat;
+ var spread:FfxDnsrFloat;
+ var count:FfxDnsrFloat;
+ if all(f==vec2(0.)) {
+  let q=clamp(vec2<i32>(center),vec2(0),vec2<i32>(dims)-1);
+  mean=ffx_dnsr_float(textureLoad(denoise_moments_previous,q,0u,0));
+  spread=ffx_dnsr_float(textureLoad(denoise_moments_previous,q,1u,0));
+  count=ffx_dnsr_float(textureLoad(denoise_moments_previous,q,2u,0));
+ } else {
+  let inv_dims=1./dims;
+  let f2=f*f;
+  let f3=f2*f;
+  let w0=-.5*f3+f2-.5*f;
+  let w1=1.5*f3-2.5*f2+1.;
+  let w2=-1.5*f3+2.*f2+.5*f;
+  let w3=.5*f3-.5*f2;
+  let w12=w1+w2;
+  let tc0=(center-1.)*inv_dims;
+  let tc12=(center+w2/w12)*inv_dims;
+  let tc3=(center+2.)*inv_dims;
+  let p0=w12.x*w0.y;
+  let p1=w0.x*w12.y;
+  let p2=w12.x*w12.y;
+  let p3=w3.x*w12.y;
+  let p4=w12.x*w3.y;
+  let inv_total=1./(p0+p1+p2+p3+p4);
+  mean=saturate((
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,vec2(tc12.x,tc0.y),0u,0.))*p0+
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,vec2(tc0.x,tc12.y),0u,0.))*p1+
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,tc12,0u,0.))*p2+
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,vec2(tc3.x,tc12.y),0u,0.))*p3+
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,vec2(tc12.x,tc3.y),0u,0.))*p4
+  )*inv_total);
+  spread=clamp((
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,vec2(tc12.x,tc0.y),1u,0.))*p0+
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,vec2(tc0.x,tc12.y),1u,0.))*p1+
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,tc12,1u,0.))*p2+
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,vec2(tc3.x,tc12.y),1u,0.))*p3+
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,vec2(tc12.x,tc3.y),1u,0.))*p4
+  )*inv_total,FfxDnsrFloat(0.),FfxDnsrFloat(.25));
+  count=ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,history_uv,2u,0.));
  }
- mean=saturate(mean/total);
- spread=clamp(spread/total,FfxDnsrFloat(0.),FfxDnsrFloat(.25));
  let first=FFX_DNSR_Shadows_IsFirstFrame();
  return FFX_DNSR_Shadows_Moments(
   select(mean,FfxDnsrFloat(0.),first),
@@ -315,8 +300,9 @@ fn FFX_DNSR_Shadows_WriteReprojectionResults(did:vec2<u32>,mean:FfxDnsrFloat,var
 // Each slot's moments in its lane's channel of each moment's layer; one
 // lane leaves the word's other slots, which then hold no light, zero.
 fn FFX_DNSR_Shadows_WriteMoments(did:vec2<u32>,m:FfxDnsrFloat,s:FfxDnsrFloat,count:FfxDnsrFloat) {
+ let spread=select(clamp(s/count,FfxDnsrFloat(0.),FfxDnsrFloat(.25)),FfxDnsrFloat(0.),count<=FfxDnsrFloat(0.));
  textureStore(denoise_moments,did,0u,ffx_dnsr_float_texel(m));
- textureStore(denoise_moments,did,1u,ffx_dnsr_float_texel(s));
+ textureStore(denoise_moments,did,1u,ffx_dnsr_float_texel(spread));
  textureStore(denoise_moments,did,2u,ffx_dnsr_float_texel(count));
 }
 fn FFX_DNSR_Shadows_WriteMetadata(idx:u32,mask:FfxDnsrUint) {
