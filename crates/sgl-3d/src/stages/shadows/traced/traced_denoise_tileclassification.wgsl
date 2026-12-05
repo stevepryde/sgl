@@ -35,7 +35,10 @@
 // zero, as Wicked clears its resources on its first frame; the history is
 // sampled bilinearly from the scratch's two packed halves a lane
 // (traced_denoise_common.wgsl), where Wicked keeps it in R16G16 and
-// samples it through a linear sampler; and
+// samples it through a linear sampler; the previous moments are read
+// where the history is, their mean and spread by Catmull-Rom and their
+// count bilinearly (FFX_DNSR_Shadows_ReadPreviousMomentsBuffer, D-147),
+// where Wicked loads the texel the history's point falls in; and
 // the moments are kept in RGBA16F, a layer a moment (mean, variance and
 // temporal sample count) and a slot a channel, a lane its own, where Wicked
 // keeps R11G11B10 a light (D-146).
@@ -165,16 +168,84 @@ fn FFX_DNSR_Shadows_ReadRaytracedShadowMask(linear_tile_index:u32)->FfxDnsrUint 
  let tiles=FFX_DNSR_Shadows_RoundedDivide(FFX_DNSR_Shadows_GetBufferDimensions().x,8u);
  return ffx_dnsr_uint(textureLoad(denoise_tiles,vec2(linear_tile_index%tiles,linear_tile_index/tiles),denoise_word,0));
 }
-// Each slot's previous moments, its lane's channel of each moment's layer,
-// zero in its first frame.
-fn FFX_DNSR_Shadows_ReadPreviousMomentsBuffer(history_pos:vec2<i32>)->FFX_DNSR_Shadows_Moments {
+// Each slot's previous moments at `texel`, clamped to the edge, its lane's
+// channel of each moment's layer.
+fn traced_denoise_moments(texel:vec2<i32>)->FFX_DNSR_Shadows_Moments {
  let last=vec2<i32>(FFX_DNSR_Shadows_GetBufferDimensions())-1;
- let texel=clamp(history_pos,vec2(0),last);
+ let clamped=clamp(texel,vec2(0),last);
+ return FFX_DNSR_Shadows_Moments(
+  ffx_dnsr_float(textureLoad(denoise_moments_previous,clamped,0u,0)),
+  ffx_dnsr_float(textureLoad(denoise_moments_previous,clamped,1u,0)),
+  ffx_dnsr_float(textureLoad(denoise_moments_previous,clamped,2u,0)),
+ );
+}
+// The mean squared deviation of the samples moments `moments` hold about
+// their mean (their sum of squared deviations over their count), which
+// samples of 0 and 1 keep within [0, 1/4] (Popoviciu's bound), so a count
+// damped toward 0 (S-21) and its sum, which half floats no longer keep in
+// ratio there, give at most that; none where they hold no sample.
+fn traced_denoise_spread(moments:FFX_DNSR_Shadows_Moments)->FfxDnsrFloat {
+ let spread=clamp(moments.s/moments.count,FfxDnsrFloat(0.),FfxDnsrFloat(.25));
+ return select(spread,FfxDnsrFloat(0.),moments.count<=FfxDnsrFloat(0.));
+}
+// The texels along a side of the 4×4 about a reprojected point that the
+// previous moments' read weighs (AR-12): the bilinear pair, and one either
+// side of it.
+const TRACED_DENOISE_MOMENT_SIDE:i32=4;
+// The Catmull-Rom weights of the four texels along an axis about a point
+// at fraction `t` from the first of the bilinear pair to the second: 1 on
+// that texel at 0 and on the second at 1, the weights summing to 1 at
+// every fraction and their weighted offset `t` (the cubic reproduces a
+// line).
+fn traced_catmull_rom(t:f32)->vec4<f32> {
+ return vec4(t*(-.5+t*(1.-.5*t)),1.+t*t*(-2.5+1.5*t),t*(.5+t*(2.-1.5*t)),t*t*(-.5+.5*t));
+}
+// Each slot's previous moments at `history_uv`, where the history is read,
+// zero in its first frame: the mean and the spread (traced_denoise_spread)
+// by Catmull-Rom over the twelve texels about the point (the 4×4 less its
+// corners, renormalised, as Jimenez's five-tap Catmull-Rom history drops
+// them), each held to its bound, and the count bilinearly from the four
+// about it, the sum of squared deviations their product. AMD and Wicked
+// load the moments at the texel `history_uv` falls in, which holds them
+// still under any motion of less than half a texel a frame while the image
+// moves on, so the variance the filters weigh their neighbours by trailed a
+// slow pan and pulled its shadow back by about a pixel; bilinear reads,
+// whose step of a small fraction a frame spreads what they carry to one
+// side, put it ahead by up to two thirds of one (D-147, the register's
+// S-38).
+fn FFX_DNSR_Shadows_ReadPreviousMomentsBuffer(history_uv:vec2<f32>)->FFX_DNSR_Shadows_Moments {
+ let position=history_uv*vec2<f32>(FFX_DNSR_Shadows_GetBufferDimensions())-.5;
+ let corner=vec2<i32>(floor(position))-1;
+ let fraction=position-floor(position);
+ let cubic_x=traced_catmull_rom(fraction.x);
+ let cubic_y=traced_catmull_rom(fraction.y);
+ let linear_x=vec4(0.,1.-fraction.x,fraction.x,0.);
+ let linear_y=vec4(0.,1.-fraction.y,fraction.y,0.);
+ var mean=FfxDnsrFloat(0.);
+ var spread=FfxDnsrFloat(0.);
+ var count=FfxDnsrFloat(0.);
+ var total=0.;
+ let edge=TRACED_DENOISE_MOMENT_SIDE-1;
+ for (var j=0;j<TRACED_DENOISE_MOMENT_SIDE;j++) {
+  for (var i=0;i<TRACED_DENOISE_MOMENT_SIDE;i++) {
+   if (i==0 || i==edge) && (j==0 || j==edge) {
+    continue;
+   }
+   let moments=traced_denoise_moments(corner+vec2(i,j));
+   let weight=cubic_x[i]*cubic_y[j];
+   mean+=moments.m*weight;
+   spread+=traced_denoise_spread(moments)*weight;
+   count+=moments.count*(linear_x[i]*linear_y[j]);
+   total+=weight;
+  }
+ }
+ mean=saturate(mean/total);
+ spread=clamp(spread/total,FfxDnsrFloat(0.),FfxDnsrFloat(.25));
  let first=FFX_DNSR_Shadows_IsFirstFrame();
  return FFX_DNSR_Shadows_Moments(
-  select(ffx_dnsr_float(textureLoad(denoise_moments_previous,texel,0u,0)),FfxDnsrFloat(0.),first),
-  select(ffx_dnsr_float(textureLoad(denoise_moments_previous,texel,1u,0)),FfxDnsrFloat(0.),first),
-  select(ffx_dnsr_float(textureLoad(denoise_moments_previous,texel,2u,0)),FfxDnsrFloat(0.),first),
+  select(mean,FfxDnsrFloat(0.),first),
+  select(spread*count,FfxDnsrFloat(0.),first),
+  select(count,FfxDnsrFloat(0.),first),
  );
 }
 // The history's means at `texel`, a slot a lane.

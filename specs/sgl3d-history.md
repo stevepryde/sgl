@@ -3161,6 +3161,41 @@ discard nothing a returning light could use, and the uniform-tile resets of movi
   upsample's grid) (`src/stages/shadows/traced/tests.rs`).
 - **Status.** Rule.
 
+#### S-38 The previous moments follow the history's point
+
+- **Rule.** The tile classification reads each lane's previous moments where it reads the
+  history (`history_uv`: the texel's centre less its quad's nearest-depth motion, S-19). Their
+  mean and their spread (the sum of squared deviations over the count, which samples of 0 and 1
+  keep within [0, 1/4]) are read by Catmull-Rom over the twelve texels about that point (the 4×4
+  less its corners, renormalised), each clamped to its bound; their count bilinearly from the
+  four texels about it; and their sum of squared deviations is the spread times that count. A
+  still view, or a motion of whole texels, reads the texel the point falls on, as upstream's load
+  does. It drops no history: it decides where the kept moments come from.
+- **Raised by.** Every frame a receiver keeps its moments (S-17 and S-18 not raised).
+- **Stays triggered while.** Always.
+- **Source.** Modified ([D-147](decisions.md), #1015): AMD FidelityFX Denoiser
+  `ffx_denoiser_shadows_tileclassification.h`, through Wicked Engine's callback, loads the moments
+  at the texel `history_uv` falls in (`history_pos`), which holds them still under any motion of
+  less than half a texel a frame while the history moves with the image, so the variance the
+  filters weigh neighbours by trailed a slow pan and the settled shadow lagged it by about a
+  pixel. Read bilinearly, as SVGF reprojects its moments (Schied et al. 2017), they
+  followed it, but a step of a small fraction a frame spreads what bilinear reads carry to one
+  side, and the shadow stood up to two thirds of a pixel ahead at a twentieth of a pixel a frame.
+  Catmull-Rom is the filter temporal antialiasing reads its history through against that blur,
+  its corners dropped as Jimenez's five-tap form drops them ("Filmic SMAA", SIGGRAPH 2016; read
+  for the practice, no code taken). The history itself keeps Wicked's bilinear read: it is
+  clamped every frame (S-20), and a Catmull-Rom read of it measured no better. Code:
+  `src/stages/shadows/traced/traced_denoise_tileclassification.wgsl`
+  (`FFX_DNSR_Shadows_ReadPreviousMomentsBuffer`, `traced_denoise_spread`, `traced_catmull_rom`),
+  `src/stages/shadows/traced/ffx_denoiser_shadows_tileclassification.wgsl`
+  (`FFX_DNSR_Shadows_TileClassification`).
+- **Guard.** `a_thin_diagonal_shadow_settles_on_its_full_resolution_edge`
+  (`src/stages/shadows/traced/tests/edges.rs`, slots 0 and 1, panning a fifth of a pixel a frame
+  each way: each pan's mean error and the lag between them); a whole-texel move,
+  `history_follows_the_camera_and_odd_pixels_take_the_texels_about_them`
+  (`src/stages/shadows/traced/tests.rs`).
+- **Status.** Rule.
+
 ### Local-light shadow atlas cache
 
 These rules redraw a cached face exactly; they cost time, not history.

@@ -15,6 +15,7 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` ray-traced shadows (`Settings::ray_traced_shadows`): a settled shadow follows a slowly panning camera, where it trailed it by about a pixel ([D-147](specs/decisions.md)). No game-code changes are needed.
 - `sgl-3d` rendering: a warmed view's frames create no bind group, buffer, texture or view and allocate no scratch lists, where transmission, local exposure without bloom, live probe refreshes, moving-instance ray uploads and the render loop's bookkeeping did every frame (AR-14, [D-144](specs/decisions.md)). No game-code changes are needed.
 - `sgl-3d` ray-traced shadows (`Settings::ray_traced_shadows`): each group of four shadowed lights costs the denoiser about 0.5 ms a frame instead of 1.7 ms at 1920×1080 on an Apple M5, holds 80 bytes a half-resolution pixel instead of 96, and lets go of that memory 120 frames after its last light leaves, where it kept it until the view was resized ([D-146](specs/decisions.md)). The shadows are unchanged. No game-code changes are needed.
 - `sgl-2d` `Ui::begin` borrows the frame's input (`&UiInput`), where it took it by value, so a game keeps one `UiInput`, clears it after each frame and refills it without allocating. Migrate `ui.begin(&mut text, &mut list, input)` to `ui.begin(&mut text, &mut list, &input)`, binding a built input to a variable first.

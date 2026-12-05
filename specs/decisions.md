@@ -4868,3 +4868,57 @@ Use the [current specs](README.md) for implementation and the
   of moments where it took one.
   Rationale: the denoiser's cost now follows the tiles it filters, and its
   memory the words a scene uses.
+- **D-147** Decision, 2026-12-05 (#1015): the ray-traced shadow
+  denoiser's tile classification reads each lane's previous moments where
+  it reads the history, their mean and spread by Catmull-Rom and their
+  count bilinearly (S-38).
+  Before. AMD's classification, through Wicked's callback, loaded the
+  moments at the texel the reprojected point falls in. Under any motion of
+  less than half a tracing texel a frame (a pixel at the render size) that
+  is the texel itself, so the moments stood still on the screen while the
+  history moved with the image, and the variance the edge-stopping filters
+  weigh neighbours by trailed the pan: a settled shadow lagged a slowly
+  panning camera by about a pixel. The lag was there with the temporal
+  blend turned off, and went with the moments read where the history is.
+  Now. The mean and the spread (sum of squared deviations over the count,
+  within [0, 1/4] for samples of 0 and 1) are read by Catmull-Rom over the
+  twelve texels about the point, the 4×4 less its corners, renormalised,
+  each clamped to its bound; the count bilinearly from the four about it,
+  never ringing across the jump between a cleared tile's count of 1 and
+  an accumulated one's thousands; the sum of squared deviations is their
+  product. A still view, or a whole-texel move, reads the texel the point
+  falls on, as before.
+  Measured headless (`a_thin_diagonal_shadow_settles_on_its_full_resolution_edge`
+  and the same scene panned at other rates, 128×128, hard sun and hard
+  point light, each row's shadow centroid against the analytic strip):
+  panning 0.2 px a frame each way, the mean error went from +0.96 and
+  −1.06 px (sun) and +0.70 and −0.98 px (point light) to −0.02 and −0.07,
+  and −0.03 and −0.16 px, the lag between the two pans from 1.01 and
+  0.84 px to 0.02 and 0.06 px; at 0.1 and 0.4 px a frame each way, the
+  mean error over frames 16 to 47, +0.23 and +1.10 px (sun) before, is
+  within 0.12 px. Still views are unchanged to the third decimal.
+  Sources. SVGF reprojects its moments with its colour through a bilinear
+  footprint (Schied et al. 2017); temporal antialiasing reads its history
+  by Catmull-Rom against bilinear's blur, its corner taps dropped
+  (Jimenez, "Filmic SMAA", SIGGRAPH 2016); read for the practice, no code
+  taken.
+  Not taken: bilinear moments, which followed the pan but, a frame's step
+  of a small fraction spreading what they carry to one side, put the
+  shadow up to 0.66 px ahead at 0.05 px a frame and 0.47 px at 0.2;
+  pooling the four texels' moments as Welford accumulators, or reading
+  normalised moments bilinearly, which did no better; a shorter moments
+  window (a count held at 8), which ended the lead but changes the
+  variance AMD's filters see in every still view; and a Catmull-Rom read
+  of the history, which its clamp (S-20) already holds and which measured
+  no better.
+  Cost: twelve texels of three layers a pixel where AMD loads one; measured
+  natively on Metal on an Apple M5 at 1920×1080 (`streaming`, 180 frames,
+  median): `torches-1024` (four words) 1.460 → 1.472 ms tile classification
+  and 13.024 → 13.014 ms GPU frame; `walk` 0.569 → 0.569 ms and 9.838 →
+  9.798 ms (within run-to-run noise).
+  Accepted limits: at a twentieth of a pixel a frame the strip still
+  stands up to 0.26 px ahead; the moments' Catmull-Rom read carries a
+  disoccluded neighbour's moments a texel further than a bilinear one,
+  as the history's bilinear read carries its value.
+  Rationale: the moments describe the history they sit beside, so they
+  move with it.

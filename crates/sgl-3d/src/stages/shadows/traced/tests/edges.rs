@@ -205,7 +205,9 @@ fn strip(observed: &Observed, slot: usize, analytic: &[Option<f64>]) -> Strip {
 // the denoiser reject; and the upsample placing each texel at its block's
 // even pixel when the texel holds the block's mean, which moves the image
 // half a pixel down and to the right, and this strip's rows 0.79 of a
-// pixel. The oracle is the geometry: the strip a plate casts on the floor
+// pixel; and a denoiser whose history or moments do not follow a motion of
+// a fraction of a texel a frame, which leaves the strip behind a pan
+// (#1015). The oracle is the geometry: the strip a plate casts on the floor
 // from the sun and a point light, both hard, each pixel's analytic share
 // of it from 8×8 points of the pixel, in f64. Once settled, each row of
 // the strip's middle carries its shadow (no row's darkness under half the
@@ -213,19 +215,22 @@ fn strip(observed: &Observed, slot: usize, analytic: &[Option<f64>]) -> Strip {
 // next to none) where the geometry puts it, its centroid within what
 // sampling every pixel's centre would leave: a root mean square of the
 // error about its mean under 1/√12 ≈ 0.29 of a pixel (a uniform error
-// over a pixel's width), and still, none half a pixel from that mean. The
+// over a pixel's width), and none half a pixel from that mean. The
 // denoiser's clamp keeps a strip this thin fainter than the geometry
 // (S-20) and changes how faint along it, so darkness is compared row
-// against row, not against the geometry's own. Three views: a perspective
+// against row, not against the geometry's own. Four views: a perspective
 // camera looking down at 66°, still and panning a fifth of a pixel a frame
-// across the strip, and an orthographic one looking straight down. Still,
-// the mean error is under 0.15 of a pixel, below what a misplaced texel
-// grid moves it, and no pixel's mask moves by a quarter of a step (64) in
-// the next frame, where a texel whose history the turn made the denoiser
-// reject would take most of its single ray (S-18) and swing by most of a
-// step across an edge. Panning, the strip lags behind the motion by most of a
-// pixel and its rows by up to about half a pixel more, before and after
-// #939 (#1015), so a pan is held to its spread and gaps alone.
+// across the strip each way, and an orthographic one looking straight
+// down. Still, the mean error is under 0.15 of a pixel, below what a
+// misplaced texel grid moves it, and no pixel's mask moves by a quarter of
+// a step (64) in the next frame, where a texel whose history the turn made
+// the denoiser reject would take most of its single ray (S-18) and swing
+// by most of a step across an edge. Panning, each pan's mean error is under 0.2 of a
+// pixel, and its lag, half the difference between the two pans' means of
+// a light, which the still view's offset does not enter, under 0.1: where
+// the denoiser's moments stood still under a motion of less than half a
+// texel a frame (S-38), the strip lagged each pan by 0.7 to 1.1 pixels, a
+// lag of about a pixel.
 #[test]
 fn a_thin_diagonal_shadow_settles_on_its_full_resolution_edge() {
     let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
@@ -267,20 +272,21 @@ fn a_thin_diagonal_shadow_settles_on_its_full_resolution_edge() {
     let pan = 0.2 * 2. * 9.85 * (0.45f32).tan() / size[0] as f32;
     let eye = Vec3::new(0., 9., 4.);
     type View = Box<dyn Fn(u32) -> Camera>;
-    let views: [(&str, bool, View); 3] = [
+    // The camera moving `pan` a frame along +X times `sign`.
+    let panning = move |sign: f32| -> View {
+        Box::new(move |frame| {
+            let across = Vec3::X * (sign * pan * frame as f32);
+            looking(eye + across, across, Vec3::Y, perspective)
+        })
+    };
+    let views: [(&str, bool, View); 4] = [
         (
             "perspective, still",
             true,
             Box::new(move |_| looking(eye, Vec3::ZERO, Vec3::Y, perspective)),
         ),
-        (
-            "perspective, panning",
-            false,
-            Box::new(move |frame| {
-                let across = Vec3::X * pan * frame as f32;
-                looking(eye + across, across, Vec3::Y, perspective)
-            }),
-        ),
+        ("perspective, panning to +X", false, panning(1.)),
+        ("perspective, panning to -X", false, panning(-1.)),
         (
             "orthographic, still",
             true,
@@ -293,6 +299,8 @@ fn a_thin_diagonal_shadow_settles_on_its_full_resolution_edge() {
     ];
     let settings = settings(true);
     let mut measures = Vec::new();
+    // Each panning view's mean error of each light, by the light's name.
+    let mut pans: Vec<(&str, f64)> = Vec::new();
     for (label, still, camera) in &views {
         let (mut scene, ids) = scene(gpu, 8., &[], &[point]);
         let cube = scene
@@ -353,10 +361,18 @@ fn a_thin_diagonal_shadow_settles_on_its_full_resolution_edge() {
                     .max()
                     .unwrap_or(0)
             });
+            if !still {
+                pans.push((name, strip.offset));
+            }
             let settled = strip.rows > 30
                 && strip.spread < 0.29
                 && strip.weakest_row > 0.5
-                && (!still || (strip.worst < 0.5 && strip.offset.abs() < 0.15 && moved < 64));
+                && strip.worst < 0.5
+                && if *still {
+                    strip.offset.abs() < 0.15 && moved < 64
+                } else {
+                    strip.offset.abs() < 0.2
+                };
             measures.push((
                 settled,
                 format!(
@@ -365,6 +381,21 @@ fn a_thin_diagonal_shadow_settles_on_its_full_resolution_edge() {
                 ),
             ));
         }
+    }
+    // Half the difference between the two pans' mean errors of a light.
+    for name in ["sun", "point light"] {
+        let [plus, minus] = [0, 1].map(|pan| {
+            pans.iter()
+                .filter(|(held, _)| *held == name)
+                .nth(pan)
+                .map(|(_, offset)| *offset)
+                .expect("each pan measures each light")
+        });
+        let lag = (plus - minus) / 2.;
+        measures.push((
+            lag.abs() < 0.1,
+            format!("panning, the {name}'s strip lags the motion by {lag:.3} px"),
+        ));
     }
     assert!(
         measures.iter().all(|(settled, _)| *settled),

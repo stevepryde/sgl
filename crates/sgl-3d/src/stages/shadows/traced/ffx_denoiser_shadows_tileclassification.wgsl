@@ -61,6 +61,10 @@ THE SOFTWARE.
 // is the caller's too (FFX_DNSR_Shadows_GetViewDirection), where upstream
 // takes it toward the eye (FFX_DNSR_Shadows_GetEye), which an orthographic
 // camera's rays do not meet at (D-134).
+// The previous moments are read where the history is, at history_uv
+// (FFX_DNSR_Shadows_ReadPreviousMomentsBuffer), where upstream loads them
+// at the texel it falls in (history_pos, dropped), which holds them still
+// under a motion of less than half a texel a frame (D-147).
 // IsDisoccluded's z_alignment is kept within [0, 1] (D-118), which
 // upstream leaves open (116–117): a shading normal facing away from the
 // view takes 1 - dot(view, N) to 2 and its eighth power to 256, so the
@@ -432,7 +436,6 @@ fn FFX_DNSR_Shadows_TileClassification(group_index:u32,gid:vec2<u32>) {
  let texel_size=FFX_DNSR_Shadows_GetInvBufferDimensions();
  let uv=(vec2<f32>(did)+.5)*texel_size;
  let history_uv=uv-velocity;
- let history_pos=vec2<i32>(history_uv*vec2<f32>(FFX_DNSR_Shadows_GetBufferDimensions()));
 
  let tile_index=FFX_DNSR_Shadows_GetTileIndexFromPixelPosition(did);
  let linear_tile_index=FFX_DNSR_Shadows_LinearTileIndex(tile_index,FFX_DNSR_Shadows_GetBufferDimensions().x);
@@ -453,7 +456,7 @@ fn FFX_DNSR_Shadows_TileClassification(group_index:u32,gid:vec2<u32>) {
    let is_disoccluded=FFX_DNSR_Shadows_IsDisoccluded(did,surface,depth,velocity);
    var previous_moments=FFX_DNSR_Shadows_Moments(FfxDnsrFloat(0.),FfxDnsrFloat(0.),FfxDnsrFloat(0.)); // Can't trust previous moments on disocclusion
    if !is_disoccluded {
-    previous_moments=FFX_DNSR_Shadows_ReadPreviousMomentsBuffer(history_pos);
+    previous_moments=FFX_DNSR_Shadows_ReadPreviousMomentsBuffer(history_uv);
    }
 
    let old_m=previous_moments.m;
