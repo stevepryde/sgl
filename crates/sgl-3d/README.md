@@ -394,8 +394,10 @@ frame.color_grading = ColorGrading {
   where it is narrower than 0.2. A section's gamma is at least 1e-4. Highlights do not affect the
   shadows-to-midtones transition. The default grading changes nothing. The output
   is dithered with Bevy's deband dither, up to half an 8-bit step per
-  channel, so smooth gradients do not band on an 8-bit surface; the
-  tone-mapped diagnostics capture is not. Timing group `tone map`.
+  channel, in the exact sRGB encoding, so smooth gradients do not band on
+  an 8-bit surface in its non-sRGB format; an `*Srgb` surface's attachment
+  encodes after the dither, and on Apple GPUs bands the darkest shadows
+  (D-143). The tone-mapped diagnostics capture is not dithered. Timing group `tone map`.
 - `ColorGrading::global.hue` rotates in radians, wrapping either direction
   every 2π; negative angles and multiple turns need no game-side wrapping.
 
@@ -3063,6 +3065,13 @@ describes each view's camera, the authored look and per-frame state in a
    A linear colour space with an sRGB attachment, or an unsupported colour
    space, returns `ViewError::UnsupportedSurfaceOutput`.
    Recreate the view when surface format or colour space changes.
+   Configure an SDR window's surface with its non-sRGB 8-bit format
+   (`Bgra8Unorm` or `Rgba8Unorm` from `surface_caps.formats`, as a browser
+   canvas already is), and give an 8-bit texture you show or capture
+   `Rgba8Unorm`: SGL3D then writes the exact sRGB encoding and its dither.
+   An `*Srgb` format works, but its attachment encodes, which Apple GPUs
+   quantise to about 0.8 of a code in the darkest shadows, so they band
+   there (D-143).
    Composition samples float outputs as linear and applies its final display
    transfer once; no material or exposure gamma correction is needed.
 4. Each frame, `set_instance` each moving instance with its pose and

@@ -878,7 +878,12 @@ Stages run in one order, written in one place in `renderer`:
    resolution (browser Auto is sRGB; native Auto RGBA16F is linear when
    supported, else sRGB). Renderer constructors identify texture versus
    surface once and pass that typed boundary to Post. Wide-gamut and PQ/HLG
-   spaces and linear transfer with an sRGB attachment are refused.
+   spaces and linear transfer with an sRGB attachment are refused. An
+   8-bit output in a non-sRGB format, a surface's or a texture's, is
+   written sRGB-encoded and dithered in that exact encoding
+   (`OUTPUT_ENCODES_SRGB`); an sRGB one is written the dithered linear
+   colour its attachment encodes. The first is SDR's presentation path,
+   native as in the browser ([D-143](decisions.md)).
    Where SMAA runs, tone mapping writes the
    scene size, SMAA antialiases that display colour, and it is resampled to
    the output and dithered, as Godot and Bevy run SMAA after tone mapping

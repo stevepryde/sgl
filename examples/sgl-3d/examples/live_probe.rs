@@ -28,7 +28,7 @@ use sgl_3d::{
 use std::{error::Error, path::PathBuf};
 
 const SIZE: [u32; 2] = [1280, 720];
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// The visibility group of the ball's material: frames show it, the
 /// probe hides it.
 const BALL_GROUP: u32 = 1;

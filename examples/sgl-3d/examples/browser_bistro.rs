@@ -617,7 +617,7 @@ async fn measured(descriptor: &str, options: &str) -> Result<Value, String> {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
@@ -885,7 +885,7 @@ async fn measured(descriptor: &str, options: &str) -> Result<Value, String> {
         "gi_observation":{"enabled":settings.diagnostics.dynamic_gi,"frames":gi_reports.len(),"last":gi_reports.last(),"reports":gi_reports,"timing_caveat":"GI observation writes per-ray costs and performs reduction/readback; instrumented runs are separate from clean performance runs"},
         "cpu_encode":summary(&cpu),"frame_complete_wall":summary(&wall),"camera_draws":{"min":draws.iter().copied().fold(f64::INFINITY,f64::min),"max":draws.iter().copied().fold(0.,f64::max)},
         "gpu":{"supported":timing.is_some(),"measured_frames":gpu_frames.len(),"missing_frames":frames.saturating_sub(gpu_frames.len()),"total":summary(&gpu_frames.iter().map(|f|f.total_ms).collect::<Vec<_>>()),"passes":passes,"missing_reason":if timing.is_none(){Some("TIMESTAMP_QUERY unavailable")}else if gpu_frames.is_empty(){Some("no timestamp readbacks completed")}else{None}},
-        "capture":{"width":size[0],"height":size[1],"frame":warmup+frames-1,"readback_ms":capture_ms,"excluded_from_timing":true,"color_format":"Rgba8UnormSrgb"},
+        "capture":{"width":size[0],"height":size[1],"frame":warmup+frames-1,"readback_ms":capture_ms,"excluded_from_timing":true,"color_format":"Rgba8Unorm"},
         "temporal_capture":{"frames":sequence_frames,"step_frames":sequence_step,"first_frame":warmup+frames-1+sequence_step,"frame_metadata":temporal_frames,"excluded_from_timing":true,"purpose":"deterministic motion inspection, not performance or an image oracle"},
         "resources":{"geometry_allocated_bytes":resources.geometry,"geometry_live_bytes":resources.geometry_live,"ray_source_allocated_bytes":resources.ray_source,"ray_source_used_bytes":resources.ray_source_used,"ray_source_live_bytes":resources.ray_source_live,"object_record_bytes":resources.object_records,"wasm_linear_memory_capacity_bytes":linear_memory,"texture_gpu_bytes":null,"render_target_gpu_bytes":null},
         "limitations":["Offscreen target excludes canvas presentation, display pacing and input latency","Serialized completion includes browser IPC and scheduling; not pure GPU time","WASM linear-memory capacity is not peak or total CPU/GPU memory","GPU resource observations are partial, not total VRAM","No hardware RT requested; dynamic GI needs explicit authored volume; requested FSR may fall back","Startup is process/session timing, not a guaranteed cold-cache download"],"errors":*errors.lock().unwrap()}),

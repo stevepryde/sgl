@@ -23,7 +23,7 @@ use std::{error::Error, path::PathBuf};
 
 const SIZE: [u32; 2] = [640, 360];
 const INSET: [u32; 2] = [192, 108];
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// An axis-aligned box at `center` of `size` in material `material`.
 fn cuboid(center: Vec3, size: Vec3, material: usize) -> CpuMesh {

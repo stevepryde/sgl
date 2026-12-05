@@ -225,6 +225,11 @@ settings SGL3D has today.
    textures in display-referred linear sRGB on both platforms.
    `View::new_surface` takes the actual surface configuration and
    capabilities and owns its display transfer; games never compensate with gamma in materials.
+   An 8-bit SDR output, a window's, a canvas's or a texture a game shows or
+   captures, takes its non-sRGB format (`Bgra8Unorm`, `Rgba8Unorm`), native
+   as in the browser: SGL3D writes it the exact sRGB encoding and dither.
+   An `*Srgb` output is accepted and its attachment encodes, which Apple
+   GPUs quantise in the dark toe ([D-143](decisions.md)).
    A render texture holds its view's displayed picture, display-referred:
    exposed, tone mapped and graded, stored sRGB-encoded
    (`RenderTexture::format`). The attachment encodes and sampling decodes,

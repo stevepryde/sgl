@@ -635,6 +635,141 @@ fn hardware_srgb_dither_spans_half_a_code_either_way_in_the_dark_toe() {
     }
 }
 
+// Defects: an SDR surface in its non-sRGB 8-bit format (D-143's
+// presentation path) given linear colour, so it shows dark and crushed;
+// given encoded colour undithered, so the dark toe bands; or dithered
+// outside the exact sRGB encoding, so the bands stay. The oracle is the sRGB
+// transfer function applied, in f64, to the undithered tone-mapped scene the
+// capture writes: over a dark ramp of codes 0.3 to 6.6, every stored code is
+// within a code of exact, and down each column the codes average to exact
+// within 0.05 of a code, a fifth of the 0.26 undithered rounding averages.
+// An Apple M5 measures 0.011 there, where its `Bgra8UnormSrgb` surface,
+// whose attachment encodes the toe in steps of about 0.8 of a code, averages
+// 0.20 with the same dither (#1005); that one is printed, not asserted, as
+// other GPUs encode it exactly.
+#[test]
+fn a_non_srgb_surface_presents_the_dark_toe_dithered_to_its_exact_codes() {
+    use super::super::Output;
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let size = [256, 64];
+    let surface = |format| wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        color_space: wgpu::SurfaceColorSpace::Auto,
+        width: size[0],
+        height: size[1],
+        present_mode: wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        view_formats: vec![],
+    };
+    // What a macOS window's surface lists for its 8-bit formats.
+    let formats = [
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+    ];
+    let capabilities = wgpu::SurfaceCapabilities {
+        formats: formats.to_vec(),
+        format_capabilities: formats
+            .iter()
+            .map(|&format| wgpu::SurfaceFormatCapabilities {
+                format,
+                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+            })
+            .collect(),
+        present_modes: vec![wgpu::PresentMode::Fifo],
+        alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
+        usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+    };
+    let backend = device.adapter_info().backend;
+    let inputs = Inputs::new(&device);
+    let unread_bloom = target(&device, "dark toe bloom", [1, 1], HDR);
+    let exposure = exposure_texture(&device, &queue, 1.);
+    // Greys the default curve (Khronos PBR Neutral, 6.25 × the grey squared
+    // below 0.08) takes to display-linear 0.0001 to 0.002, codes 0.3 to 6.6.
+    let texels: Vec<_> = (0..size[1])
+        .flat_map(|_| {
+            (0..size[0]).map(|x| {
+                let grey = 0.004 + 0.0139 * x as f32 / size[0] as f32;
+                [grey, grey, grey, 1.]
+            })
+        })
+        .collect();
+    let hdr = hdr_texture(&device, &queue, size, &texels);
+    let width = size[0] as usize;
+    let rows = f64::from(size[1]);
+    // The mean over the columns and channels of each column's mean error,
+    // and the stored codes, of a surface of `format`.
+    let present = |format| {
+        let output = Output::surface(&surface(format), &capabilities, backend)
+            .expect("an 8-bit surface in sRGB is supported");
+        let mut tone_map = ToneMap::new(&device, &inputs, output, size);
+        let stored = target(&device, "dark toe surface", size, format);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        tone_map.encode(
+            (&device, &crate::view::compile::Compiler::new(&device)),
+            &queue,
+            &mut encoder,
+            &inputs,
+            &hdr,
+            &unread_bloom,
+            &exposure,
+            &ColorGrading::default(),
+            ToneMapping::default(),
+            Destination::Output {
+                capture: true,
+                output: &stored,
+            },
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        let exact: Vec<f64> = read(&device, &queue, tone_map.tone_mapped().texture(), 8)
+            .chunks_exact(8)
+            .flat_map(|texel| {
+                (0..3).map(|channel| srgb_code(f64::from(half(&texel[channel * 2..]))))
+            })
+            .collect();
+        // BGRA in memory.
+        let codes: Vec<f64> = read(&device, &queue, stored.texture(), 4)
+            .chunks_exact(4)
+            .flat_map(|texel| [texel[2], texel[1], texel[0]].map(f64::from))
+            .collect();
+        let banding = |error: &dyn Fn(usize) -> f64| {
+            let mut columns = vec![0.; width * 3];
+            for index in 0..exact.len() {
+                columns[index / 3 % width * 3 + index % 3] += error(index) / rows;
+            }
+            columns.iter().map(|mean| mean.abs()).sum::<f64>() / columns.len() as f64
+        };
+        (
+            banding(&|index| codes[index] - exact[index]),
+            banding(&|index| exact[index].round() - exact[index]),
+            codes
+                .iter()
+                .zip(&exact)
+                .map(|(code, exact)| (code - exact).abs())
+                .fold(0., f64::max),
+        )
+    };
+    let (dithered, rounded, worst) = present(wgpu::TextureFormat::Bgra8Unorm);
+    let (hardware, ..) = present(wgpu::TextureFormat::Bgra8UnormSrgb);
+    eprintln!(
+        "{backend:?} {}: dark toe's mean column error: Bgra8Unorm {dithered}, \
+         Bgra8UnormSrgb {hardware}, undithered rounding {rounded} code values",
+        device.adapter_info().name
+    );
+    assert!(
+        worst < 1.,
+        "a stored code strays {worst} code values from exact"
+    );
+    assert!(
+        dithered < 0.05 && dithered < 0.2 * rounded,
+        "columns average {dithered} code values from exact, rounding {rounded}"
+    );
+}
+
 // Defects: a negative remainder passed to HSV-to-RGB, limiting the public
 // angle to one turn, or silently skipping hue rotation. The oracle is the
 // HSV colour wheel: rotating red by -4 radians gives (0, 1, 0.180281366),

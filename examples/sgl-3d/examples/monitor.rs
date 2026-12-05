@@ -29,7 +29,7 @@ use std::{error::Error, path::PathBuf};
 const SIZE: [u32; 2] = [1280, 720];
 /// The render texture's size, and so the feed view's.
 const FEED: [u32; 2] = [512, 288];
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// The screen's centre and its size in metres; it faces -Z, the player.
 const SCREEN: Vec3 = Vec3::new(0., 1.5, -2.);
 const SCREEN_SIZE: [f32; 2] = [2.4, 1.35];

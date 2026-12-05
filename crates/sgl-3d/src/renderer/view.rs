@@ -175,7 +175,9 @@ impl View {
     /// built for the frame `settings` describe. Float textures hold
     /// display-referred linear sRGB on both platforms. An sRGB attachment
     /// performs its transfer; other unorm outputs receive sRGB-encoded
-    /// colour. Use [`Self::new_surface`] for direct presentation.
+    /// colour, dithered in that exact encoding, which an 8-bit texture a
+    /// game shows or captures should take (`Rgba8Unorm`, D-143). Use
+    /// [`Self::new_surface`] for direct presentation.
     pub fn new(
         renderer: &Renderer,
         device: &wgpu::Device,
@@ -201,7 +203,12 @@ impl View {
     /// sRGB, extended sRGB and extended linear sRGB. Pass
     /// `surface.get_capabilities(&adapter)` from the configured surface so
     /// native Auto float output follows its actual linear/sRGB capability.
-    /// Recreate the view when the surface format or colour space changes.
+    /// Configure an SDR surface in its non-sRGB 8-bit format (`Bgra8Unorm`,
+    /// `Rgba8Unorm`), natively as a browser canvas is: the view writes it
+    /// the exact sRGB encoding and dither, where an `*Srgb` surface's
+    /// attachment encodes and, on Apple GPUs, bands the darkest shadows
+    /// (D-143). Recreate the view when the surface format or colour space
+    /// changes.
     pub fn new_surface(
         renderer: &Renderer,
         device: &wgpu::Device,

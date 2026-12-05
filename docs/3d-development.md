@@ -42,7 +42,9 @@ package manifests select features. Linear light values and HDR buffers must rema
 linear until final presentation conversion. `View::new` writes float
 composition textures in display-referred linear sRGB on either platform;
 `View::new_surface` takes the actual surface configuration and capabilities for direct
-window/canvas presentation. Choose `Settings::tone_mapping` independently
+window/canvas presentation. Configure an SDR surface in its non-sRGB 8-bit
+format (`Bgra8Unorm` or `Rgba8Unorm`), natively as a browser canvas is, so
+SGL3D writes the exact sRGB encoding and dither itself. Choose `Settings::tone_mapping` independently
 of the quality preset: Khronos PBR Neutral is the default, with ACES Filmic
 and AgX also available.
 

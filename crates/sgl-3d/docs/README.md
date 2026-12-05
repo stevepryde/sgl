@@ -77,8 +77,11 @@ captures on the same renderer reuse the cached pipelines.
    in physical pixels, the window's scale factor and the settings. Float
    composition textures stay linear on both platforms. Use `View::new_surface`
    with the actual surface configuration for direct window/canvas
-   presentation; it owns the display transfer. See the package README's frame
-   workflow.
+   presentation; it owns the display transfer. Configure an SDR surface,
+   and any 8-bit texture you show or capture, in its non-sRGB format
+   (`Bgra8Unorm`, `Rgba8Unorm`), native as in the browser, so SGL3D's exact
+   sRGB encoding and dither reach the display; an `*Srgb` one bands the
+   darkest shadows on Apple GPUs. See the package README's frame workflow.
    Import caps remain conservative by default. For a measured larger workload,
    use `asset::LoadOptions::budget` with checked `asset::LoadBudget::new` and
    `load_slice_with_options` or `load_with_options`; source and decoded caps

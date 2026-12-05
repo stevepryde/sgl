@@ -3227,7 +3227,8 @@ Use the [current specs](README.md) for implementation and the
   quantises for the display at a depth SGL3D does not see. Apple M-series
   sRGB attachments (measured on an M5) quantise the toe to steps of about
   0.8 of a code before rounding, so there the deepest shadows keep
-  hardware banding the dither cannot remove.
+  hardware banding the dither cannot remove; D-143 presents through a
+  non-sRGB format instead.
   Rationale: each is the standard's own definition, one statement each,
   at no cost.
 
@@ -4688,3 +4689,42 @@ Use the [current specs](README.md) for implementation and the
   Rationale: "never deeper" is a guarantee, so the slide, which makes the
   turn, makes it go no deeper, rather than the overlap's rule allowing a
   little deeper.
+- **D-143** Decision, 2026-12-05 (#1005): an SDR window or canvas presents
+  SGL3D through its non-sRGB 8-bit format (`Bgra8Unorm` or `Rgba8Unorm`),
+  native as in the browser, and an 8-bit texture a game shows or captures
+  is likewise non-sRGB, so the tone map's final pass writes the exact sRGB
+  encoding and its dither (D-117) and the stored codes are the shader's.
+  An `*Srgb` surface or texture is still accepted and its attachment
+  encodes, but Apple M-series attachments round linear input to steps of
+  about 1/4096 before encoding (#1005's probe on an M5), about 0.8 of a
+  code in the dark toe, so the
+  deepest shadows band there however the shader dithers. Measured on an
+  Apple M5 by
+  `a_non_srgb_surface_presents_the_dark_toe_dithered_to_its_exact_codes`
+  (a 256-column ramp over codes 0.3 to 6.6, the mean over columns of each
+  column's mean error against the exact sRGB codes): `Bgra8Unorm` 0.011 of
+  a code, `Bgra8UnormSrgb` with the same dither 0.197, undithered
+  rounding 0.264. An sgl-2d HUD loses nothing: SGL3D renders into the
+  canvas's `SCENE_FORMAT` (`Rgba8Unorm`, encoded by the shader), and the
+  blit to an sRGB swapchain decodes each code and the attachment
+  re-encodes it to the same code, all 256 of them on the M5.
+  Sources. Godot b130438 picks `B8G8R8A8_UNORM` or `R8G8B8A8_UNORM` in
+  `SRGB_NONLINEAR` for an SDR swapchain
+  (`drivers/vulkan/rendering_device_driver_vulkan.cpp`,
+  `_determine_swap_chain_format`) and encodes and debands in its tone map
+  and final blit (`effects/tonemap.glsl`, `blit.glsl`); Filament ef1a133
+  encodes in its colour grading and takes an sRGB swapchain only on the
+  opt-in `SwapChain::CONFIG_SRGB_COLORSPACE`. Bevy 9d12036 presents
+  through sRGB formats and dithers before the attachment's encoding, the
+  path that bands here.
+  Not taken: rendering through a non-sRGB view of an sRGB swapchain
+  (`view_formats`), which needs the game to create its view in the format
+  SGL3D chose and an API to say which, for the same stored codes the
+  non-sRGB surface gives with none, and which the browser, whose canvases
+  are non-sRGB, has no use for; refusing `*Srgb` outputs, which every
+  backend encodes correctly within its precision, and which a game may need
+  for its own linear-blended passes; and dithering coarser for Apple's
+  steps, which a non-sRGB output does not need.
+  Cost: none; the same pass writes either format.
+  Rationale: one presentation path on every platform, the one the
+  engines SGL3D follows take, whose stored codes the shader decides.

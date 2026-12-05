@@ -30,7 +30,7 @@ use sgl_3d::{
 use std::{error::Error, path::PathBuf};
 
 const SIZE: [u32; 2] = [1280, 720];
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// The mirror's centre and its size in metres; it faces +Z, the player.
 const MIRROR: Vec3 = Vec3::new(-2.5, 1.6, -6.);
 const MIRROR_SIZE: [f32; 2] = [3., 2.2];
