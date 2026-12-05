@@ -11,10 +11,11 @@ plane into ramps (#915), the mover step (#916), round bodies (balls and
 capsules) and convex colliders met through a convex kernel ported from
 Box2D and Box3D (#919, 19), planar bumps for vehicles (#921, 20), moving
 colliders: platforms that carry and push, bodies that block or nudge each
-other, and triggers (#920, 21), 3D surfaces for sight and ground:
-triangles, height fields and `ground_under` (#923, 22), and picking by a
-ray's closed spans (#930, 15). Walking on
-surfaces (#922) is planned in #914 and is not available until it lands.
+other, and triggers (#920, 21), 3D surfaces for sight, ground, and
+walking on `TriangleSet` meshes: triangles, height fields and
+`ground_under` (#923, #922, 22), and picking by a ray's closed spans
+(#930, 15). Active-edge seam handling for walking directly on a
+`HeightField` is not built until a game needs it.
 
 ## Requirements
 
