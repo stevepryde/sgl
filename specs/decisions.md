@@ -4522,3 +4522,106 @@ Use the [current specs](README.md) for implementation and the
   Rationale: one meaning of "into a face" for every sweep. What a slide
   turns along a face is not motion into it, whichever sweep reads the
   face next.
+- **D-141** Decision, 2026-12-05 (#1012): a slide takes a motion that
+  falls and is pushed across `up` into a face tilted toward `up` that is
+  not a floor (a slope too steep to stand on, or a step's nose a round
+  body meets on its curve) in two parts: the push is stopped as a wall
+  stops it, keeping only its part level along the face, and the fall is
+  projected onto the face. A body that rests on a floor when it meets
+  such a face meets that floor at once too, and the floor takes the fall.
+  The velocity's clip follows the same rules (physics.md 16, 17). It ends
+  the limit D-137 accepted that a body in the air pushed at such a face
+  hangs.
+  Before. The slide projected the whole motion onto the face, and where
+  that gained height (`push * (normal · up) > fall * |normal across up|`,
+  any push over `0.33 * tan(slope)` a second at 60 steps a second and
+  gravity 20) `without_climb` took the height back and moved the result
+  back onto the face along its level direction: nothing in 2D, the part
+  along the face in 3D. The fall went with the climb, the velocity lost it
+  alike, and each step started again from one step of gravity. A body in
+  the air pushed at such a face hung where it met it, `floor: None`, as
+  long as the push lasted.
+  Now. The push's part (`reject(motion, up)`) gives exactly what
+  `without_climb` gave a level push, the push less its part along the
+  face's normal across `up`; the fall's part (`up * (motion · up)`) is
+  projected onto the face, `f * (up − (normal · up) normal)`. The two are
+  orthogonal, and neither is longer than its part, so the motion never
+  grows. A body pressed to such a face in the air comes down it whatever
+  the push: with the push across reset every step by the game, its speed
+  down builds as `sin² · (v + g dt)` a step. A motion that is not
+  falling, or not pushed into the face, is projected whole as before, so
+  a fall alone (a step-up's settle) slides down the face, and a push away
+  from it keeps its whole length; the split there would add the fall's
+  part into the face to a motion already leaving it, and a body sliding
+  down a slope gathered speed beyond free fall
+  (`a_body_sliding_down_a_steep_slope_is_never_faster_than_free_fall`).
+  The floor that holds a fall. Taken apart alone, the fall of a body
+  resting at the slope's foot slid it down the slope's face and out a
+  little each step whenever its move met the slope before the floor,
+  which a move whose fall is longer than the skin does: the body pushed
+  at the foot of a 2 in 1 slope in `ramps.rs` moved 0.02 out and back
+  every step. So where the push goes into such a face the slide looks
+  `2 * skin / normal_threshold` along `-up` past any face that is not a
+  floor (`Rule::Floor`, D-137's probe) for a floor the body rests on,
+  within twice `skin` along that floor's normal (physics.md 13). Found,
+  the push is stopped, the fall is dropped, and the floor is met there
+  and then: recorded in the contacts, its rule turning what the face
+  left, and kept in the faces the step met, where the velocity's clip
+  finds it. Recording it matters: a box that came down to 0.018 above
+  the ground beside a 50 degree slope, its fall dropped but no floor
+  reported, hovered there with `floor: None`. The clip drops the fall at
+  such a face when any face the step met is a floor. A pure fall does
+  not look: a step-up's settle that met the slope a little above the
+  ground otherwise stood the body on the slope as a step.
+  Measured headless at 60 steps a second, gravity 20, skin 0.01, at
+  slopes of 50, 63 and 85 degrees: a box, two capsules and a ball, each
+  started in the air 0.05 short of the slope and pushed into it at 0.25,
+  1, 4 and 10 a second (and in 3D at 0, 30 and 60 degrees across it). Of
+  48 walks in 2D, 36 never reached the ground in four seconds before and
+  7 more reached it later than the slowest descent the rule allows; of
+  144 in 3D, 97 and 25. Now every one is on the ground within that bound
+  and then comes to rest at the slope's foot (moving on only along it, in
+  3D, by the push's part along it). #1012's box and capsule, which hung
+  at x = 1.9268744 and 2.0342762, stand at the foot after 46 and 38
+  steps.
+  Sources. Jolt's `CharacterVirtual` (`DetermineConstraints`,
+  jrouwe/JoltPhysics 864a3d0) gives a contact with a slope too steep to
+  stand on a second plane, its normal the contact's across `up`, and its
+  solver lets a plane stop only a velocity that approaches it: a push at
+  the slope meets that vertical plane and a fall slides on the slope's
+  own, which is the split here. Godot's `CharacterBody3D`
+  (`_move_and_slide_grounded`, godotengine/godot 099c7c9) with
+  `floor_block_on_wall` cancels the motion of a body that was on the
+  floor and, for one in the air, "allow[s] sliding when the body falls",
+  taking the motion slid along the wall when it still goes down. Quake's
+  and Source's `ClipVelocity` project the whole motion onto any face, so
+  a push climbs a steep one as far as gravity lets it.
+  Unreal's `HandleSlopeBoosting`, read for practice and not ported,
+  keeps a deflection from rising above the motion and makes the rest
+  level along the face, which is the rule this decision changes. Godot
+  keeps a grounded body still at the foot by its floor state, and Jolt
+  solves the floor's contact together with the slope's; a slide meets
+  faces one at a time and keeps no floor state, so it looks.
+  Frozen values: the 2D and 3D round slide walks and the 2D round mover
+  walk of `tests/sgl-physics/tests/parity.rs` are refrozen, the same on
+  native and `wasm32`; the 3D round mover walk and every box walk keep
+  their digests. It is a breaking change as D-96 says: a falling body at
+  such a face ends its steps elsewhere, and a body resting on a floor
+  there reports that floor.
+  Not taken: the issue's split alone, without the floor (the bob above);
+  dropping the fall without recording the floor (the hover above);
+  projecting the whole motion whenever the result still goes down, as
+  before and as Godot does for a body in the air, which lets a push that
+  cannot climb slow the fall; and keeping the fall's whole speed in the
+  velocity, as Godot's velocity does, which outruns free fall over the
+  height lost.
+  Cost: one short sweep against floors alone, on a pass whose motion
+  falls and is pushed into such a face; every other pass is as before.
+  Accepted limits: a body resting within twice the skin of a floor beside
+  such a face stays where it is, up to that far above the floor, until
+  the snap or a later move closes the gap; and a walking body's floor
+  rule keeps no fall in the velocity, so a body that slides down such a
+  face and lands in one step keeps none of the slide's speed outward.
+  Rationale: the two guarantees the spec states, a push that gains no
+  height and a fall that slides down, hold at once when each is kept to
+  the part of the motion it is about.

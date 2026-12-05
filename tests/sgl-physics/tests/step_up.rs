@@ -7,7 +7,9 @@
 //! foot of a slope too steep to stand on, used to cost it its floor, and
 //! with it the step-up. And the walk of a round body that ends a move
 //! inside the contact band of a step's nose (#1011, physics.md 19), which
-//! used to stop there for good.
+//! used to stop there for good. And a body in the air pushed at a slope too
+//! steep to stand on (#1012, physics.md 16), which used to hang where it
+//! met it.
 //!
 //! Every expected value is geometry worked in the test, the same step run
 //! with no step height (the plain move a step-up is defined against), or a
@@ -1465,4 +1467,278 @@ fn a_box_creeping_at_a_riser_climbs_it_once() {
             assert_eq!(climbs, 1, "{context}: {state:?}");
         }
     }
+}
+
+// ------------------------------------------- a fall pushed at a steep slope
+
+/// A vector from its x, y and z; 2D drops z.
+fn xyz<V: Vector>(x: f32, y: f32, z: f32) -> V {
+    let mut out = V::ZERO;
+    out[0] = x;
+    out[1] = y;
+    if V::AXES == 3 {
+        out[2] = z;
+    }
+    out
+}
+
+/// `slope`'s scene in either space: the ground's top at y = 0 (id 1) and a
+/// slope rising toward +x from the line x = 2 at `degrees` (id 2), its unit
+/// normal (-sin, cos).
+fn steep_scene<V: Vector>(degrees: f32) -> [Collider<V>; 2] {
+    let angle = degrees.to_radians();
+    let normal = xyz::<V>(-angle.sin(), angle.cos(), 0.0);
+    let offset = normal[0] * (2.0 - 5.0) + normal[1] * (0.0 - 3.0);
+    [
+        block(1, xyz(-60.0, -1.0, -60.0), xyz(60.0, 0.0, 60.0)),
+        block(2, xyz(2.0, 0.0, -60.0), xyz(8.0, 6.0, 60.0)).with_cut(Cut::new(normal, offset)),
+    ]
+}
+
+/// A body falling at a steep slope: its shape, half its height, and its
+/// half extent along x.
+struct Faller<V> {
+    name: &'static str,
+    shape: Shape<V>,
+    half_height: f32,
+    half_width: f32,
+}
+
+/// #1012's box and capsule, a slimmer capsule and a ball.
+fn fallers<V: Vector>() -> [Faller<V>; 4] {
+    let capsule = |name, radius: f32, half_axis: f32| Faller {
+        name,
+        shape: Shape::Capsule {
+            half_axis: xyz(0.0, half_axis, 0.0),
+            radius,
+        },
+        half_height: half_axis + radius,
+        half_width: radius,
+    };
+    [
+        Faller {
+            name: "box",
+            shape: Shape::Box {
+                half: xyz(0.5, 0.9, 0.5),
+            },
+            half_height: 0.9,
+            half_width: 0.5,
+        },
+        capsule("capsule", 0.5, 0.4),
+        capsule("slim capsule", 0.3, 0.6),
+        Faller {
+            name: "ball",
+            shape: Shape::Ball { radius: 0.5 },
+            half_height: 0.5,
+            half_width: 0.5,
+        },
+    ]
+}
+
+/// How far `faller` at `position` is from the slope's plane, through
+/// (2, 0) with unit normal `normal`, along that normal: negative inside
+/// it. Plain geometry: the plane's distance to the point of the shape
+/// furthest along `-normal`.
+fn clearance<V: Vector>(faller: &Faller<V>, position: V, normal: V) -> f32 {
+    let centre = (position[0] - 2.0) * normal[0] + position[1] * normal[1];
+    let support = match faller.shape {
+        Shape::Box { half } => (0..V::AXES)
+            .map(|axis| normal[axis].abs() * half[axis])
+            .sum(),
+        Shape::Capsule { half_axis, radius } => (half_axis[1] * normal[1]).abs() + radius,
+        Shape::Ball { radius } => radius,
+        Shape::Convex(_) => unreachable!("a faller is a box, a capsule or a ball"),
+    };
+    centre - support
+}
+
+/// One step as a game runs it with no step height: `walk` across, gravity,
+/// then the mover. Returns the velocity the game handed it and the
+/// contacts.
+fn fall_stride<V: Vector>(
+    faller: &Faller<V>,
+    state: &mut MoverState<V>,
+    world: &[Collider<V>],
+    walk: V,
+) -> (V, Contacts<V>) {
+    let mut velocity = walk;
+    velocity[1] = state.velocity[1] - GRAVITY * DT;
+    state.velocity = velocity;
+    let config = config(xyz(0.0, 1.0, 0.0), SKIN, THRESHOLD);
+    let contacts = move_and_slide(
+        state,
+        &faller.shape,
+        DT,
+        world,
+        &config,
+        &MoverOptions::default(),
+    )
+    .expect("a slice answers");
+    (velocity, contacts)
+}
+
+/// The most steps a body takes to come down `height` pressed against a
+/// slope whose angle has sine `sine`, at the slowest the rule lets it: a
+/// pressed step takes the push no height and projects the fall onto the
+/// face, so its velocity along `-up` goes from `v` to `sine² * (v + g dt)`
+/// and it moves down by `sine² * (v + g dt) * dt`. Free fall before the
+/// body reaches the slope comes down faster.
+fn steps_to_slide_down(height: f32, sine: f32) -> usize {
+    let (mut speed, mut fallen, mut steps) = (0.0f32, 0.0f32, 0);
+    while fallen < height {
+        speed = sine * sine * (speed + GRAVITY * DT);
+        fallen += speed * DT;
+        steps += 1;
+    }
+    steps
+}
+
+/// Walks every faller in `space`, from the air beside a slope too steep to
+/// stand on, pushed into it along `heading` degrees from +x toward +z (3D
+/// only) at each speed, until it stands at the foot.
+///
+/// Oracles: physics.md 16 and 17 as #1012 states the rule. A step that
+/// meets the slope alone (a wall and no floor) stops the push as a wall
+/// does, keeping only its part level along the face (its z), and projects
+/// the fall onto the face: with `f` the velocity the game handed it along
+/// `up`, the velocity left is `f * (cos * sin, sin²)` across and along `up`
+/// and the push's z, and the body moves along z by the push's z. While it
+/// has no floor every step brings it lower (it neither hangs nor climbs),
+/// and it is never inside the slope. It comes down no slower than
+/// `steps_to_slide_down` allows, then stands on the ground, resting within
+/// twice the skin of it (13), and comes to hold still across `up`: the
+/// floor holds the fall, and the push is stopped.
+fn falls_down_a_steep_slope<V: Vector>(space: &str, headings: &[f32]) {
+    for steep in [50.0f32, 63.0, 85.0] {
+        let world = steep_scene::<V>(steep);
+        let (sin, cos) = steep.to_radians().sin_cos();
+        let normal = xyz::<V>(-sin, cos, 0.0);
+        for faller in fallers::<V>() {
+            let (top, bottom) = (2.4, 2.4 - faller.half_height);
+            // 0.05 short of the slope at the body's bottom.
+            let x = 2.0 + bottom * cos / sin - faller.half_width - 0.05;
+            let most = steps_to_slide_down(bottom, sin) + 2;
+            for &degrees in headings {
+                for speed in [0.25, 1.0, 4.0, 10.0] {
+                    let angle = f32::to_radians(degrees);
+                    let walk = xyz::<V>(angle.cos() * speed, 0.0, angle.sin() * speed);
+                    let context = format!(
+                        "{space} {}, {steep} degrees, {degrees} at {speed}",
+                        faller.name
+                    );
+                    let mut state = MoverState {
+                        position: xyz(x, top, 0.0),
+                        velocity: V::ZERO,
+                        floor: None,
+                    };
+                    let (mut pressed, mut landed, mut last) = (0, None, Vec::new());
+                    for tick in 0..most + 30 {
+                        let before = state;
+                        let (asked, contacts) = fall_stride(&faller, &mut state, &world, walk);
+                        let context = format!("{context}, step {tick}: {before:?} to {state:?}");
+                        let gap = clearance(&faller, state.position, normal);
+                        assert!(gap >= -1e-4, "{context}: inside the slope by {gap}");
+                        if state.floor.is_none() {
+                            assert!(landed.is_none(), "{context}: left the ground");
+                            assert!(state.position[1] < before.position[1], "{context}");
+                        } else if landed.is_none() {
+                            assert_eq!(state.floor.map(|floor| floor.id), Some(1), "{context}");
+                            landed = Some(tick);
+                        }
+                        if contacts.wall && !contacts.floor && state.floor.is_none() {
+                            pressed += 1;
+                            let f = asked[1];
+                            let along = if V::AXES == 3 { walk[2] } else { 0.0 };
+                            let expected = xyz::<V>(f * cos * sin, f * sin * sin, along);
+                            let tolerance = 1e-4 * (speed + f.abs());
+                            for axis in 0..V::AXES {
+                                let error = (state.velocity[axis] - expected[axis]).abs();
+                                assert!(error <= tolerance, "{context}: axis {axis}, {expected:?}");
+                            }
+                            if V::AXES == 3 {
+                                let along = state.position[2] - before.position[2];
+                                let error = (along - walk[2] * DT).abs();
+                                assert!(error <= 1e-5, "{context}: moved {along} along z");
+                            }
+                        }
+                        if landed.is_some() {
+                            let rest = state.position[1] - faller.half_height;
+                            assert!((-1e-5..=2.0 * SKIN + 1e-5).contains(&rest), "{context}");
+                            assert_eq!(state.floor.map(|floor| floor.id), Some(1), "{context}");
+                            last.push((state.position[0], state.position[1]));
+                        }
+                    }
+                    assert!(
+                        pressed >= 3,
+                        "{context}: met the slope in the air {pressed} times"
+                    );
+                    let at = landed.unwrap_or_else(|| panic!("{context}: never landed"));
+                    assert!(at < most, "{context}: landed at step {at}, over {most}");
+                    let held = &last[last.len() - 10..];
+                    assert!(
+                        held.iter().all(|&place| place == held[0]),
+                        "{context}: {held:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Defect (#1012): a body in the air pushed at a slope too steep to stand
+/// on, faster than `0.33 * tan(slope)` a second at 60 steps a second and
+/// gravity 20, hung where it met the face with no floor: the climb the
+/// push's projection gained was taken back with the fall. In 2D the push
+/// is stopped whole; the fall must still slide down.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_fall_pushed_at_a_steep_slope_slides_down_it_in_2d() {
+    falls_down_a_steep_slope::<Vec2>("2D", &[0.0]);
+}
+
+/// Defect (#1012), in 3D, pushed straight at the slope and across it: a
+/// push with a part along the face keeps that part as a wall keeps it, and
+/// the fall still slides down.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_fall_pushed_at_a_steep_slope_slides_down_it_in_3d() {
+    falls_down_a_steep_slope::<Vec3>("3D", &[0.0, 30.0, 60.0]);
+}
+
+/// #1012's own cases: a box of half-extents (0.5, 0.9, 0.5) and a capsule
+/// of radius 0.5 and half-axis 0.4, from (1, 2.4) with no floor, pushed
+/// at 4 a second along +x at the 63 degree slope, hung at x = 1.9268744,
+/// 0.8598155 above the ground, and at x = 2.0342762, 0.68087363 above it,
+/// for as long as they were pushed. Oracle: as above; each stands on the
+/// ground within the second and then holds still for three more.
+fn the_issue_s_fall<V: Vector>(space: &str) {
+    let world = steep_scene::<V>(63.0);
+    let [cuboid, capsule, _, _] = fallers::<V>();
+    for faller in [cuboid, capsule] {
+        let mut state = MoverState {
+            position: xyz(1.0, 2.4, 0.0),
+            velocity: V::ZERO,
+            floor: None,
+        };
+        for _ in 0..60 {
+            fall_stride(&faller, &mut state, &world, xyz(4.0, 0.0, 0.0));
+        }
+        let context = format!("{space} {}: {state:?}", faller.name);
+        assert_eq!(state.floor.map(|floor| floor.id), Some(1), "{context}");
+        let rest = state.position[1] - faller.half_height;
+        assert!((-1e-5..=2.0 * SKIN + 1e-5).contains(&rest), "{context}");
+        let held = state.position;
+        for tick in 0..180 {
+            fall_stride(&faller, &mut state, &world, xyz(4.0, 0.0, 0.0));
+            assert_eq!(
+                state.position, held,
+                "{context}, held step {tick}: {state:?}"
+            );
+            assert_eq!(state.floor.map(|floor| floor.id), Some(1), "{context}");
+        }
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn the_box_and_the_capsule_of_1012_come_down_and_stand_at_the_foot() {
+    the_issue_s_fall::<Vec2>("2D");
+    the_issue_s_fall::<Vec3>("3D");
 }

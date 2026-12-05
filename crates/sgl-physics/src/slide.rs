@@ -36,8 +36,13 @@ const fn max_slides<V: Vector>() -> usize {
 /// ceiling, it is projected onto the face, which removes only its part into
 /// the face, so a body pushed into a wall keeps all of its fall and all of
 /// its run along the wall. A slope too steep to stand on is a wall that
-/// leans: the slide along it gains no height the motion did not ask for, so
-/// a body pushed at its foot stops there. A slide never moves the body into a
+/// leans: the slide along it gains no height the motion did not ask for. A
+/// falling motion pushed into it is taken apart: the push stops there as at
+/// a wall, keeping only its part level along the slope, and the fall
+/// slides down the slope whatever the push. A body that rests on a floor
+/// (one a probe along `-up` meets within twice `skin` along the floor's
+/// normal, past the slope) meets that floor too, which takes the fall, so
+/// a body pushed at the slope's foot stops there. A slide never moves the body into a
 /// face it has already touched in the same move: between two such faces it
 /// follows their crease (in 2D, where two faces meet at a point, it stops),
 /// and among three it stops; a face met again counts once. A move slides at
@@ -105,9 +110,10 @@ pub(crate) struct Faces<V> {
 const MAX_STAGE_SLIDES: usize = 4;
 
 /// Most faces one mover step meets: each pass of a slide meets at most one
-/// face, so a stage of [`MAX_STAGE_SLIDES`] slides of at most
-/// [`MAX_SLIDES_3D`] passes each, and the ground under where it ends.
-pub(crate) const MAX_STEP_FACES: usize = MAX_STAGE_SLIDES * MAX_SLIDES_3D + 1;
+/// face and the floor that holds a fall against it ([`along_face`]), so a
+/// stage of [`MAX_STAGE_SLIDES`] slides of at most [`MAX_SLIDES_3D`] passes
+/// each meets twice that many, and the ground under where it ends one more.
+pub(crate) const MAX_STEP_FACES: usize = 2 * MAX_STAGE_SLIDES * MAX_SLIDES_3D + 1;
 
 impl<V: Vector> Faces<V> {
     pub(crate) fn new() -> Self {
@@ -179,13 +185,28 @@ pub(crate) fn slide_faces<V: Vector, W: World<V> + ?Sized>(
         contacts.record(&hit, config);
         // Everything the pass did not apply, the skin back-off included.
         let unspent = remaining - applied;
+        let up = config.up();
+        let mut held = None;
         let slid = if config.is_floor(hit.normal) {
-            along_floor(unspent, hit.normal, config.up())
+            along_floor(unspent, hit.normal, up)
         } else {
-            along_face(unspent, hit.normal, config.up())
+            // Only a fall pushed into a face tilted toward `up` asks
+            // whether a floor holds it.
+            if pushed_falling(unspent, hit.normal, up) {
+                held = floor_rested_on(body, origin, offset + total, world, mask, config)?;
+            }
+            along_face(unspent, hit.normal, up, held.is_some())
         };
         remaining = clear_of(slid, hit.normal, faces.as_slice());
         faces.push(hit.normal);
+        // The floor that holds the fall is met at once, after the face: it
+        // turns what the face left along it.
+        if let Some(floor) = held {
+            contacts.record(&floor, config);
+            let slid = along_floor(remaining, floor.normal, up);
+            remaining = clear_of(slid, floor.normal, faces.as_slice());
+            faces.push(floor.normal);
+        }
     }
     contacts.applied(total, config);
     Ok(Some((total, contacts, faces)))
@@ -203,15 +224,16 @@ pub(crate) fn lands<V: Vector>(body: &Shape<V>, origin: V, offset: V, motion: V)
 /// `velocity` less the parts that point into the faces of unit normals
 /// `faces`, met in that order, by the rules a slide applies to the motion it
 /// has left: a wall, a ceiling or a slope too steep to stand on projects it
-/// onto the face when it points into it, gaining no height it did not have
-/// ([`along_face`]); a floor removes its part against `up` and keeps its
-/// part across, so a body standing on a ramp does not slide down it; and a
-/// later face
-/// never turns it into an earlier one, following their crease
-/// ([`clear_of`]). For a floor the earlier face is the level one its rule
-/// keeps the velocity out of, `up` itself.
+/// onto the face when it points into it, gaining no height it did not have,
+/// and a fall pushed into such a slope slides down it unless a floor among
+/// `faces` holds it ([`along_face`]); a floor removes its part against
+/// `up` and keeps its part across, so a body standing on a ramp does not
+/// slide down it; and a later face never turns it into an earlier one,
+/// following their crease ([`clear_of`]). For a floor the earlier face is
+/// the level one its rule keeps the velocity out of, `up` itself.
 pub(crate) fn clip_velocity<V: Vector>(velocity: V, faces: &[V], config: &MoverConfig<V>) -> V {
     let up = config.up();
+    let held = faces.iter().any(|&normal| config.is_floor(normal));
     let mut velocity = velocity;
     let mut met = Faces::new();
     for &normal in faces {
@@ -223,7 +245,7 @@ pub(crate) fn clip_velocity<V: Vector>(velocity: V, faces: &[V], config: &MoverC
             };
             (up, slid)
         } else if space::dot(velocity, normal) < 0.0 {
-            (normal, along_face(velocity, normal, up))
+            (normal, along_face(velocity, normal, up, held))
         } else {
             (normal, velocity)
         };
@@ -235,8 +257,46 @@ pub(crate) fn clip_velocity<V: Vector>(velocity: V, faces: &[V], config: &MoverC
 
 /// `motion` projected onto the face of unit `normal`, which removes its
 /// part into the face, kept from climbing a face too steep to stand on.
-fn along_face<V: Vector>(motion: V, normal: V, up: V) -> V {
-    without_climb(space::reject(motion, normal), motion, normal, up)
+///
+/// A falling motion pushed into a face tilted toward `up` (a slope too
+/// steep to stand on, or a step's nose met on a round bottom) is taken in
+/// two parts: its part across `up`, the push, is stopped as a wall stops
+/// it, keeping only what runs level along the face ([`without_climb`]);
+/// and its part along `-up`, the fall, is projected onto the face, so it
+/// slides down the slope whatever the push. The two results are orthogonal
+/// and neither is longer than its part, so the motion never grows.
+/// Projected whole, a push that outweighs the fall was turned into a climb,
+/// and taking the climb back took the fall with it (#1012). When the body
+/// is `held`, resting on a floor that takes its fall, only the stopped push
+/// is left, for that floor's rule to turn: a body pushed at the foot of
+/// such a slope stops there and holds still, whichever of the two faces
+/// its move meets first.
+///
+/// Any other motion (rising or level, or falling and not pushed into the
+/// face) and any other face is projected whole, gaining no height it did
+/// not ask for: a fall alone slides down the slope, as a body's settle
+/// after a step-up does.
+fn along_face<V: Vector>(motion: V, normal: V, up: V, held: bool) -> V {
+    if !pushed_falling(motion, normal, up) {
+        return without_climb(space::reject(motion, normal), motion, normal, up);
+    }
+    let push = space::reject(motion, up);
+    let stopped = without_climb(space::reject(push, normal), push, normal, up);
+    if held {
+        stopped
+    } else {
+        let height = space::dot(motion, up);
+        stopped + space::reject(up * height, normal)
+    }
+}
+
+/// Whether `motion` falls and is pushed across `up` into the face of unit
+/// `normal`, a face tilted toward `up`: the motion [`along_face`] takes
+/// apart.
+fn pushed_falling<V: Vector>(motion: V, normal: V, up: V) -> bool {
+    space::dot(motion, up) < 0.0
+        && space::dot(normal, up) > 0.0
+        && space::dot(space::reject(motion, up), normal) < 0.0
 }
 
 /// `motion` turned along the floor face of unit `normal`: its part across
@@ -435,6 +495,29 @@ pub(crate) fn ground<V: Vector, W: World<V> + ?Sized>(
 /// wall.
 fn rests_on<V: Vector>(probe: V, floor: &Hit<V>, skin: f32) -> bool {
     floor.t * space::dot(probe, floor.normal).abs() <= 2.0 * skin
+}
+
+/// The floor a body at `origin + offset` rests on ([`rests_on`]), looking
+/// along `-up` past any face that is not one, or `None`. The probe reaches
+/// twice `skin` along a floor at the steepest a floor may be. A probe whose
+/// end `f32` cannot hold finds none.
+fn floor_rested_on<V: Vector, W: World<V> + ?Sized>(
+    body: &Shape<V>,
+    origin: V,
+    offset: V,
+    world: &W,
+    mask: u32,
+    config: &MoverConfig<V>,
+) -> Result<Option<Hit<V>>, Unanswered> {
+    let probe = -config.up() * (2.0 * config.skin() / config.normal_threshold());
+    if probe == V::ZERO || !lands(body, origin, offset, probe) {
+        return Ok(None);
+    }
+    let rule = Rule::Floor(config);
+    Ok(
+        first_contact(body, origin, offset, probe, world, mask, rule)?
+            .filter(|floor| rests_on(probe, floor, config.skin())),
+    )
 }
 
 /// Stops on the swept segment with a `skin` gap along the contact normal.

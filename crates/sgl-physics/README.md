@@ -420,8 +420,10 @@ out of geometry it starts inside: it may leave or slide, never go deeper.
 After a floor (a face within `normal_threshold` of `up`, a walkable ramp
 included) the motion keeps all of its part across `up`, so ramps and
 landings do not slow a body; after a wall or a ceiling (a ramp too steep to
-stand on included) it slides along the face. Between two faces it follows
-their crease. `snap_to_ground` keeps a body on a ramp it walks down, and
+stand on included) it slides along the face. A ramp too steep to stand on
+gives a push no height: a body falling and pushed into one slides down it
+whatever the push, and one resting on the ground at its foot stops there.
+Between two faces it follows their crease. `snap_to_ground` keeps a body on a ramp it walks down, and
 on the ground beside a step's nose or at the foot of a slope too steep to
 stand on; it never takes a body past such a slope to a floor further down.
 `Contacts` reports floor, wall and ceiling contacts, the last floor,

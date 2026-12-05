@@ -530,6 +530,12 @@ fn round_extras_3d() -> [Collider<Vec3>; 3] {
 /// to move on across a step's edge instead: their walkers no longer run
 /// along the walls they slide on, and climb their steps from other
 /// places. The slide walks, which take no step, keep their digests.
+/// Both slide walks and the 2D mover walk were refrozen (#1012, D-141)
+/// when a fall pushed into a face tilted toward `up` (a slope too steep to
+/// stand on, or a nose a round body meets on its curve) began to slide
+/// down it, and a body resting on a floor to meet that floor with it:
+/// their walkers fall and walk into such faces. The 3D mover walk keeps
+/// its digest.
 #[wasm_bindgen_test(unsupported = test)]
 fn seeded_round_walks_through_fixed_levels_are_target_independent() {
     let level = level_2d();
@@ -608,15 +614,15 @@ fn seeded_round_walks_through_fixed_levels_are_target_independent() {
 
     assert_eq!(
         walked_2d,
-        "4dbf3d20d41db4e2032fbd90595d5b828f41cb5cb73606c98844314117914808"
+        "83d532f6954dca434b67bf2241cfb694fbdfd2989c57e9b0ad9f96784ee97c1c"
     );
     assert_eq!(
         walked_3d,
-        "18e803a4d94b71e72b7885089cb8c429aa214f81359182251f2008e54968d2ba"
+        "6b580348961ddcf2b4180ab064c10740ad8a95d145446955019c7dec722512e5"
     );
     assert_eq!(
         mover_2d,
-        "07c361c26f2a1a5ec09dbcf5815e521ea2cd78083dab05d5e307810394f0d127"
+        "ae61d64cf5bbf4e35e408c961c85f6d5c7766cf91c9bea39b54676a7f9d20adf"
     );
     assert_eq!(
         mover_3d,

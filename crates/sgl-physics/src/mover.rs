@@ -221,7 +221,9 @@ impl MoverOptions {
 ///    `up` (a landing zeroes the fall, and a body standing on a ramp does
 ///    not slide down it); a wall or a ceiling projects it onto the face (a
 ///    slide keeps the part along the wall, a head-bump zeroes the rise); a
-///    slope too steep to stand on does too, gaining no height; and a later
+///    slope too steep to stand on does too, gaining no height, and a fall
+///    pushed into it slides down it, building speed step to step, unless
+///    the step met a floor, which takes the fall; and a later
 ///    face never turns it back into an earlier one, so in a corner or a
 ///    wedge it follows the crease or stops. A carried body that ends the
 ///    step on no floor and touching no wall (it jumped, or walked off its

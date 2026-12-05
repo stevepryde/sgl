@@ -380,10 +380,19 @@ surfaces (#922) is planned in #914 and is not available until it lands.
       that face and keeps its horizontal length, so a walkable slope does
       not slow a body. Motion left after any other contact is projected onto
       the face (13), except that a face tilted toward `up` and too
-      steep to stand on gives it no height it did not already have: a body
-      pushed at the foot of such a slope stops there and holds still, and
-      one falling onto it slides down it. A slide never moves a body into a
-      face it has
+      steep to stand on (or the nose of a step a round body meets on its
+      curve) gives it no height it did not already have. A motion that
+      falls and is pushed across `up` into such a face is taken in two
+      parts (D-141): the push is stopped as a wall stops it, keeping only
+      its part level along the face, and the fall is projected onto the
+      face, so a body falling onto such a slope slides down it whatever
+      the push, and gains speed down it as it falls. A body pushed into
+      such a face while resting on a floor (one a probe along `-up` that
+      only a floor stops meets within twice `skin` along the floor's
+      normal, as in 13) meets that floor too, at once, which takes the
+      fall: a body pushed at the foot of such a slope stops there and
+      holds still, whichever face its move meets first, and the slide
+      reports the floor. A slide never moves a body into a face it has
       already touched in the same move: between two such faces the
       remaining motion follows their crease, and among three it stops. A
       face met again is one face: normals whose dot product is over
@@ -505,7 +514,9 @@ surfaces (#922) is planned in #914 and is not available until it lands.
       met, the part that points into it, by the rules `slide` applies to
       the motion it has left (13, 16): a floor removes the part against
       `up`; a wall or a ceiling projects it onto the face; a slope too
-      steep to stand on does too and gives it no height; and a later face
+      steep to stand on does too and gives it no height, a fall pushed into
+      it sliding down it as the motion's does (16) unless the step met a
+      floor, which takes the fall; and a later face
       never turns it into an earlier one (a floor counting as `up`), so it
       follows their crease or stops. A body wedged between faces, or
       pinned in a corner, keeps no velocity into any of them. A carried body
