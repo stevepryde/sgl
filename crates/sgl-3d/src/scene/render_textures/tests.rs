@@ -196,14 +196,14 @@ fn screens_are_the_shown_meshes_that_name_a_render_texture_with_all_they_may_dra
         .add_instance(&device, &queue, state, Mobility::Moving)
         .expect("an instance");
     assert!(
-        scene.screens().is_empty(),
+        gathered_screens(&scene).is_empty(),
         "no material names a render texture"
     );
     let texture = scene
         .add_render_texture(&device, RenderTexture::new([8, 4]))
         .expect("a render texture");
     name(&mut scene, &queue, cube.materials[0], Some(texture)).expect("a screen");
-    let screens = scene.screens();
+    let screens = gathered_screens(&scene);
     assert_eq!(screens.len(), 1, "one mesh of one shown instance");
     assert_eq!(screens[0].name, texture);
     assert_eq!(screens[0].pose, pose);
@@ -212,7 +212,7 @@ fn screens_are_the_shown_meshes_that_name_a_render_texture_with_all_they_may_dra
     let shader = test_support::add_test_shader(&mut scene);
     test_support::set_shader(&mut scene, &queue, cube.materials[0], (shader, 0.25));
     assert_eq!(
-        scene.screens()[0].bounds,
+        gathered_screens(&scene)[0].bounds,
         [Vec3::splat(-half - 0.25), Vec3::splat(half + 0.25)]
     );
     // A level of detail three times the size: the cull may draw it instead.
@@ -233,7 +233,7 @@ fn screens_are_the_shown_meshes_that_name_a_render_texture_with_all_they_may_dra
         )
         .expect("a level of detail");
     assert_eq!(
-        scene.screens()[0].bounds,
+        gathered_screens(&scene)[0].bounds,
         [
             Vec3::splat(-3. * half - 0.25),
             Vec3::splat(3. * half + 0.25)
@@ -250,5 +250,15 @@ fn screens_are_the_shown_meshes_that_name_a_render_texture_with_all_they_may_dra
             },
         )
         .expect("a hidden instance");
-    assert!(scene.screens().is_empty(), "a hidden instance is no screen");
+    assert!(
+        gathered_screens(&scene).is_empty(),
+        "a hidden instance is no screen"
+    );
+}
+
+/// The scene's screens, gathered afresh.
+fn gathered_screens(scene: &Scene) -> Vec<crate::scene::render_textures::Screen> {
+    let mut gathered = crate::scene::named_surfaces::Gathered::default();
+    scene.screens(&mut gathered);
+    gathered.surfaces
 }

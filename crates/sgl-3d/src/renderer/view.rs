@@ -143,6 +143,8 @@ pub struct View {
     /// showed (`renderer::reflected`), dropped when a frame stops showing
     /// theirs.
     pub(crate) reflected: Vec<super::reflected::ReflectedView>,
+    /// An empty list `reflected::keep` trades with `reflected` each frame.
+    pub(crate) reflected_spare: Vec<super::reflected::ReflectedView>,
     /// The numerical frame probe, once a frame asked for it.
     #[cfg(feature = "diagnostics")]
     pub(crate) probe: Option<crate::stages::frame_probe::FrameProbe>,
@@ -336,6 +338,7 @@ impl View {
             rendered: None,
             renderer,
             reflected: Vec::new(),
+            reflected_spare: Vec::new(),
             #[cfg(feature = "diagnostics")]
             probe: None,
             #[cfg(any(test, feature = "diagnostics"))]
@@ -400,6 +403,7 @@ impl View {
         if let Some(post_fx) = &mut self.post_fx {
             post_fx.forget_inputs();
         }
+        self.bindings.forget_refresh_groups();
         self.sizes = sizes;
         self.preset = settings.preset;
         self.pending_reset = true;

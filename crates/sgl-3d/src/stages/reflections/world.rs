@@ -7,7 +7,7 @@
 use crate::settings::WorldSpaceReflections;
 use crate::shading;
 use crate::shading::RayQueryForm;
-use crate::view::cached_group::CachedGroup;
+use crate::view::cached_group::{CachedGroup, joined};
 use crate::view::compile::{Compiled, Compiler, Creation, Creator};
 use crate::view::frame::HardwareRays;
 use crate::view::history::{HistoryFrame, StageHistory};
@@ -545,21 +545,22 @@ impl WorldReflections {
             PARAMS_RAYS,
             4,
         );
-        let trace_group = self.paths.group(
-            device,
-            hardware,
-            &[
-                receivers.as_slice(),
-                &[
-                    (6, view(input.source_id)),
-                    (9, view(&t.lists.rays)),
-                    (10, view(&t.indirect)),
-                    (11, view(&t.direction_pdf)),
-                    (12, view(&t.length)),
-                ],
-            ]
-            .concat(),
+        let traced: [_; 10] = joined(receivers.iter().cloned().chain([
+            (6, view(input.source_id)),
+            (9, view(&t.lists.rays)),
+            (10, view(&t.indirect)),
+            (11, view(&t.direction_pdf)),
+            (12, view(&t.length)),
+        ]));
+        // The receivers with the surface depth, which the temporal pass
+        // and the upsample bind.
+        let surface: [_; 6] = joined(
+            receivers
+                .iter()
+                .cloned()
+                .chain([(7, view(input.surface_depth))]),
         );
+        let trace_group = self.paths.group(device, hardware, &traced);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("world-space reflection rays"),
@@ -631,7 +632,7 @@ impl WorldReflections {
                 (41, view(&t.temporal_variance[current])),
                 (42, view(&t.depth[current])),
             ],
-            &[receivers.as_slice(), &[(7, view(input.surface_depth))]].concat(),
+            &surface,
             t.reduced,
             encoder,
         );
@@ -645,7 +646,7 @@ impl WorldReflections {
                 (51, view(&t.temporal_variance[current])),
                 (52, view(&t.output)),
             ],
-            &[receivers.as_slice(), &[(7, view(input.surface_depth))]].concat(),
+            &surface,
             t.full,
             encoder,
         );

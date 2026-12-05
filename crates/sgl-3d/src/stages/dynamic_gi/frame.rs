@@ -4,45 +4,68 @@
 use super::buffers::{BoundsUniform, MOST_MOVING_BOUNDS};
 use crate::Scene;
 use crate::content::dynamic_gi::DynamicGiVolume;
+use crate::content::identity::Identity;
 use glam::{Mat3, Mat4, Vec3, Vec4};
 
+/// A frame's moving bounds (`moving_bounds`), and the instances it chose
+/// them from by distance, kept from frame to frame so a frame allocates
+/// nothing once they have grown (AR-14).
+#[derive(Default)]
+pub(super) struct MovingBounds {
+    /// Each moving instance near the volume: its squared distance (doubled),
+    /// index and world bounds.
+    moving: Vec<(f32, usize, [Vec3; 2])>,
+    pub bounds: Vec<BoundsUniform>,
+}
+
 /// The world bounds of `scene`'s drawn moving instances that reach into the
-/// cells of `placement`'s probes, the nearest `eye` first, at most
-/// `MOST_MOVING_BOUNDS`: the probes about them trace as active ones do.
+/// cells of `placement`'s probes, the nearest `eye` first (equal distances
+/// by instance index), at most `MOST_MOVING_BOUNDS`: the probes about them
+/// trace as active ones do. Into `gathered.bounds`.
 pub(super) fn moving_bounds(
     scene: &Scene,
     placement: &DynamicGiVolume,
     eye: Vec3,
-) -> Vec<BoundsUniform> {
+    gathered: &mut MovingBounds,
+) {
+    let MovingBounds { moving, bounds } = gathered;
     let extent = [
         placement.origin - placement.spacing,
         placement.end() + placement.spacing,
     ];
-    let mut bounds: Vec<(f32, [Vec3; 2])> = scene
-        .instances
-        .slots
-        .iter()
-        .filter(|(_, instance)| {
-            instance.mobility == crate::Mobility::Moving && instance.state.visible
-        })
-        .map(|(_, instance)| {
-            let model = scene.drawn_model(instance.state.model);
-            crate::scene::static_edits::posed_bounds(instance.bounds(model), instance.state.pose)
-        })
-        .filter(|[min, max]| min.cmple(extent[1]).all() && max.cmpge(extent[0]).all())
-        .map(|[min, max]| ((min + max).distance_squared(eye * 2.), [min, max]))
-        .collect();
-    bounds.sort_by(|a, b| a.0.total_cmp(&b.0));
-    bounds
-        .into_iter()
-        .take(MOST_MOVING_BOUNDS as usize)
-        .map(|(_, [min, max])| BoundsUniform {
-            min: min.to_array(),
-            padding_min: 0.,
-            max: max.to_array(),
-            padding_max: 0.,
-        })
-        .collect()
+    moving.clear();
+    moving.extend(
+        scene
+            .instances
+            .slots
+            .iter()
+            .filter(|(_, instance)| {
+                instance.mobility == crate::Mobility::Moving && instance.state.visible
+            })
+            .map(|(id, instance)| {
+                let model = scene.drawn_model(instance.state.model);
+                let posed = crate::scene::static_edits::posed_bounds(
+                    instance.bounds(model),
+                    instance.state.pose,
+                );
+                (id.index(), posed)
+            })
+            .filter(|(_, [min, max])| min.cmple(extent[1]).all() && max.cmpge(extent[0]).all())
+            .map(|(index, [min, max])| ((min + max).distance_squared(eye * 2.), index, [min, max])),
+    );
+    moving.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    bounds.clear();
+    bounds.extend(
+        moving
+            .iter()
+            .take(MOST_MOVING_BOUNDS as usize)
+            .map(|&(_, _, [min, max])| BoundsUniform {
+                min: min.to_array(),
+                padding_min: 0.,
+                max: max.to_array(),
+                padding_max: 0.,
+            }),
+    );
 }
 
 /// Thomas Wang's hash, as Wicked's RNG seeds through it.

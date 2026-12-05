@@ -114,30 +114,10 @@ impl DrawList {
         self.instances.clear();
         self.batcher.clear();
         self.stats = GeometryStats::default();
-        // The blended population walks the instances the scene indexes as
-        // holding a blended mesh; the others walk every instance.
-        let walked: Box<dyn Iterator<Item = (usize, &Instance)>> = match population {
-            Population::Blended { .. } => Box::new(scene.candidates.blended().map(|index| {
-                let instance = scene.instances.slots.at(index);
-                (index, instance.expect("an indexed instance lives"))
-            })),
-            // A selection walks its own instances, those still in the scene.
-            Population::Selection { instances, .. } => Box::new(
-                instances
-                    .iter()
-                    .filter_map(|&id| Some((id.index(), scene.instances.slots.get(id)?))),
-            ),
-            _ => Box::new(
-                scene
-                    .instances
-                    .slots
-                    .iter()
-                    .map(|(id, instance)| (id.index(), instance)),
-            ),
-        };
-        for (index, instance) in walked {
+        // One instance the population walks, at its index.
+        let mut walk = |index: usize, instance: &Instance| {
             if !population.shows(instance) {
-                continue;
+                return;
             }
             let rank = self.batcher.rank(instance.state.model);
             let model = scene.drawn_model(instance.state.model);
@@ -168,6 +148,29 @@ impl DrawList {
                     ),
                 },
                 _ => self.object(scene, view, visibility_mask, &population, shown),
+            }
+        };
+        // The blended population walks the instances the scene indexes as
+        // holding a blended mesh; the others walk every instance.
+        match population {
+            Population::Blended { .. } => {
+                for index in scene.candidates.blended() {
+                    let instance = scene.instances.slots.at(index);
+                    walk(index, instance.expect("an indexed instance lives"));
+                }
+            }
+            // A selection walks its own instances, those still in the scene.
+            Population::Selection { instances, .. } => {
+                for &id in instances {
+                    if let Some(instance) = scene.instances.slots.get(id) {
+                        walk(id.index(), instance);
+                    }
+                }
+            }
+            _ => {
+                for (id, instance) in scene.instances.slots.iter() {
+                    walk(id.index(), instance);
+                }
             }
         }
         let merged = (&self.ranges[..], &mut self.batches, &mut self.instances);

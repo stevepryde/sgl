@@ -203,11 +203,15 @@ impl Heat {
             ],
         );
         let load = |view| super::loaded(attachment(view), true);
-        let mut attachments = vec![load(color)];
-        attachments.extend(temporal_masks.map(|[_, composition]| load(composition)));
+        // The colour, then the composition mask where it marks it.
+        let attachments = [
+            load(color),
+            temporal_masks.and_then(|[_, composition]| load(composition)),
+        ];
+        let count = 1 + usize::from(temporal_masks.is_some());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("camera heat before bloom and HUD"),
-            color_attachments: &attachments,
+            color_attachments: &attachments[..count],
             timestamp_writes: timing.and_then(|t| t.render_pass("heat distortion")),
             ..Default::default()
         });

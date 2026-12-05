@@ -201,8 +201,12 @@ struct Targets {
     /// The fixed passes' groups: grid blur x, y, slice; Gaussian x, y;
     /// upsample, which binds the sampler too.
     groups: [wgpu::BindGroup; 6],
-    /// The build's group for the last image and exposure views it read.
-    build: Option<(wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>,
+    /// The build's groups for the last two image and exposure views it
+    /// read, since a temporal antialiasing resolve hands it either half of
+    /// its history pair in turn (AR-14), and the slot the next new pair
+    /// replaces.
+    build: [Option<(wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>; 2],
+    replaced: usize,
 }
 
 #[derive(Default)]
@@ -452,7 +456,8 @@ impl Pipelines {
             mean,
             base,
             groups,
-            build: None,
+            build: [None, None],
+            replaced: 0,
         }
     }
 }
@@ -495,24 +500,28 @@ impl LocalExposure {
         let targets = self
             .targets
             .get_or_insert_with(|| pipelines.targets(device, scene_size));
-        let build = match &targets.build {
-            Some((s, e, group)) if s == scene && e == exposure => group.clone(),
-            _ => {
-                let build = group(
-                    device,
-                    &pipelines.build_layout,
-                    &[
-                        (0, scene),
-                        (1, exposure),
-                        (2, &targets.grid),
-                        (3, &targets.mean),
-                    ],
-                    None,
-                );
-                targets.build = Some((scene.clone(), exposure.clone(), build.clone()));
-                build
-            }
-        };
+        let held = targets
+            .build
+            .iter()
+            .position(|slot| matches!(slot, Some((s, e, _)) if s == scene && e == exposure));
+        let slot = held.unwrap_or_else(|| {
+            let slot = targets.replaced;
+            targets.replaced = 1 - slot;
+            let build = group(
+                device,
+                &pipelines.build_layout,
+                &[
+                    (0, scene),
+                    (1, exposure),
+                    (2, &targets.grid),
+                    (3, &targets.mean),
+                ],
+                None,
+            );
+            targets.build[slot] = Some((scene.clone(), exposure.clone(), build));
+            slot
+        });
+        let build = &targets.build[slot].as_ref().unwrap().2;
         let [x, y] = targets.cells;
         let base = [x * UPSAMPLE, y * UPSAMPLE];
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -520,7 +529,7 @@ impl LocalExposure {
             timestamp_writes: timing.and_then(|t| t.compute_pass("local exposure")),
         });
         pass.set_pipeline(&pipelines.build);
-        pass.set_bind_group(0, &build, &[]);
+        pass.set_bind_group(0, build, &[]);
         pass.dispatch_workgroups(x, y, 1);
         for (pipeline, group) in pipelines.blur_grid.iter().zip(&targets.groups[..3]) {
             pass.set_pipeline(pipeline);

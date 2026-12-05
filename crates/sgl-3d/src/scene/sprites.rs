@@ -139,12 +139,8 @@ impl Batch {
     /// submitted or rendered frame drew it, else one neither drew, made
     /// where there is none.
     fn writable(&mut self) -> usize {
-        let drawn: Vec<u64> = [self.submitted, self.rendered]
-            .into_iter()
-            .flatten()
-            .map(|(_, content)| content)
-            .collect();
-        let free = |slot: &Slot| !drawn.contains(&slot.content);
+        let drawn = [self.submitted, self.rendered].map(|frame| frame.map(|(_, content)| content));
+        let free = |slot: &Slot| !drawn.contains(&Some(slot.content));
         if free(&self.slots[self.current]) {
             return self.current;
         }
@@ -186,6 +182,9 @@ pub(crate) struct Sprites {
     layout: Option<wgpu::BindGroupLayout>,
     /// One sampler for each state a batch samples with.
     samplers: HashMap<Sampler, wgpu::Sampler>,
+    /// The records an edit writes, kept between edits so that a batch's
+    /// sprites set every frame allocate nothing once it has grown (AR-14).
+    records: Vec<SpriteRecord>,
 }
 
 impl Sprites {
@@ -234,7 +233,7 @@ impl Sprites {
                     sprite.position -= by;
                 }
                 footprint.bounds = bounds(look, sprites);
-                write_records(queue, records, sprites);
+                write_records(queue, records, sprites, &mut self.records);
             }
         }
         for (_, batch) in self.batches.iter_mut() {
@@ -245,7 +244,7 @@ impl Sprites {
                 }
                 slot.bounds = bounds(&look, &slot.sprites);
                 if let Some(records) = &slot.records {
-                    write_records(queue, records, &slot.sprites);
+                    write_records(queue, records, &slot.sprites, &mut self.records);
                 }
             }
         }
@@ -308,13 +307,20 @@ impl Sprites {
     }
 }
 
-/// Writes `sprites`' records at the start of `buffer`.
-fn write_records(queue: &wgpu::Queue, buffer: &wgpu::Buffer, sprites: &[Sprite]) {
+/// Writes `sprites`' records at the start of `buffer`, gathered in
+/// `records`.
+fn write_records(
+    queue: &wgpu::Queue,
+    buffer: &wgpu::Buffer,
+    sprites: &[Sprite],
+    records: &mut Vec<SpriteRecord>,
+) {
     if sprites.is_empty() {
         return;
     }
-    let records: Vec<SpriteRecord> = sprites.iter().map(SpriteRecord::new).collect();
-    crate::counters::write_buffer(queue, buffer, 0, bytemuck::cast_slice(&records));
+    records.clear();
+    records.extend(sprites.iter().map(SpriteRecord::new));
+    crate::counters::write_buffer(queue, buffer, 0, bytemuck::cast_slice(records));
 }
 
 /// The world box every corner of `sprites` lies in for any view, for a
@@ -566,7 +572,7 @@ impl Scene {
         target.bounds = bounds(&look, sprites);
         target.content = content;
         if let Some(records) = &target.records {
-            write_records(queue, records, sprites);
+            write_records(queue, records, sprites, &mut self.sprites.records);
         }
         batch.current = slot;
         Ok(())

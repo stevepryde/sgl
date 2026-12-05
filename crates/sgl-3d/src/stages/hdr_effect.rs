@@ -282,9 +282,12 @@ impl Pass {
         if self.written != Some(effect) {
             // A uniform block's size is a multiple of 16 bytes, which the
             // copy needs; its bytes past the parameters are padding.
-            let mut block = effect.parameters().to_vec();
-            block.resize(block.len().next_multiple_of(16).max(16), 0);
-            crate::counters::write_buffer(ctx.queue, &self.params, 0, &block);
+            // On the stack, as a game may change them every frame (AR-14).
+            let parameters = effect.parameters();
+            let mut block = [0u8; PARAMS_BYTES as usize];
+            block[..parameters.len()].copy_from_slice(parameters);
+            let size = parameters.len().next_multiple_of(16).max(16);
+            crate::counters::write_buffer(ctx.queue, &self.params, 0, &block[..size]);
             self.written = Some(effect);
         }
         if self

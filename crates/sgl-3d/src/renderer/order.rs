@@ -7,38 +7,77 @@ use super::reflected::Shown;
 use super::view::{ViewFrame, ViewOutput};
 use crate::Scene;
 use crate::content::identity::RenderTextureId;
+use crate::scene::named_surfaces::Gathered;
 use crate::scene::render_textures::Screen;
 use crate::view::culling::Frustum;
 use glam::Mat4;
 
+/// What ordering a frame's views gathers and works in, kept from frame to
+/// frame so that a frame whose views draw render textures allocates
+/// nothing once each list has grown (AR-14).
+#[derive(Default)]
+pub(super) struct Scratch {
+    /// Each view's render texture, if it draws one.
+    targets: Vec<Option<RenderTextureId>>,
+    /// The scene's screens.
+    screens: Gathered<RenderTextureId>,
+    /// For each view, the views it samples: as many lists as the most
+    /// views a frame has had, of which a frame uses its own.
+    samples: Vec<Vec<usize>>,
+    /// The render textures one view samples.
+    sampled: Vec<RenderTextureId>,
+    /// Which views render whatever samples them.
+    always: Vec<bool>,
+    work: Work,
+    /// The frame's order.
+    order: Vec<usize>,
+}
+
+/// The lists `order` works in.
+#[derive(Default)]
+struct Work {
+    rendered: Vec<bool>,
+    /// Whether view `from` samples view `to`, at `from * count + to`.
+    reaches: Vec<bool>,
+    remaining: Vec<usize>,
+}
+
 /// The views of `views` the frame of `scene` renders, as indices in render
-/// order; none for a frame none of whose views draws a render texture,
-/// which renders them all as listed.
+/// order, gathered in `scratch`; none for a frame none of whose views draws
+/// a render texture, which renders them all as listed.
 ///
 /// # Panics
 ///
 /// For a view that draws a render texture the scene does not hold or one
 /// of another size or format than its own, and for two views that draw one
 /// render texture.
-pub(super) fn of(
+pub(super) fn of<'a>(
     scene: &Scene,
     views: &[ViewFrame<'_>],
     reflections: &[Vec<Shown>],
-) -> Option<Vec<usize>> {
+    scratch: &'a mut Scratch,
+) -> Option<&'a [usize]> {
     if views
         .iter()
         .all(|frame| matches!(frame.output, ViewOutput::Texture(_)))
     {
         return None;
     }
-    let targets: Vec<Option<RenderTextureId>> = views
-        .iter()
-        .map(|frame| match frame.output {
-            ViewOutput::Texture(_) => None,
-            ViewOutput::RenderTexture(id) => Some(id),
-        })
-        .collect();
-    for (index, (frame, target)) in views.iter().zip(&targets).enumerate() {
+    let Scratch {
+        targets,
+        screens,
+        samples,
+        sampled,
+        always,
+        work,
+        order: ordered,
+    } = scratch;
+    targets.clear();
+    targets.extend(views.iter().map(|frame| match frame.output {
+        ViewOutput::Texture(_) => None,
+        ViewOutput::RenderTexture(id) => Some(id),
+    }));
+    for (index, (frame, target)) in views.iter().zip(targets.iter()).enumerate() {
         let Some(id) = *target else { continue };
         let held = scene
             .render_textures
@@ -54,41 +93,47 @@ pub(super) fn of(
             "one view draws a render texture in a frame"
         );
     }
-    let screens = scene.screens();
+    scene.screens(screens);
     // For each view, the listed views whose render textures it samples.
-    let samples: Vec<Vec<usize>> = views
-        .iter()
-        .zip(reflections)
-        .map(|(frame, reflections)| {
-            let sampled = sampled(frame, &screens, reflections);
+    if samples.len() < views.len() {
+        samples.resize_with(views.len(), Vec::new);
+    }
+    let samples = &mut samples[..views.len()];
+    for ((frame, reflections), samples) in views.iter().zip(reflections).zip(samples.iter_mut()) {
+        sample(frame, &screens.surfaces, reflections, sampled);
+        samples.clear();
+        samples.extend(
             (0..views.len())
-                .filter(|&producer| targets[producer].is_some_and(|id| sampled.contains(&id)))
-                .collect()
-        })
-        .collect();
-    let always: Vec<bool> = targets
-        .iter()
-        .enumerate()
-        .map(|(index, target)| index == 0 || target.is_none())
-        .collect();
-    Some(order(&always, &samples))
+                .filter(|&producer| targets[producer].is_some_and(|id| sampled.contains(&id))),
+        );
+    }
+    always.clear();
+    always.extend(
+        targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| index == 0 || target.is_none()),
+    );
+    order(always, samples, work, ordered);
+    Some(ordered)
 }
 
 /// The render textures a surface of `screens` samples within `frame`'s
-/// view: in its visibility mask and its frustum, which is widened by a
-/// render pixel on each side, more than antialiasing's jitter moves it, or
-/// in the frustum of one of its reflected views (`reflections`: the planar
-/// reflectors it shows), which render within its frame and show the screen
-/// in a mirror.
-fn sampled(
+/// view, into `sampled`: in its visibility mask and its frustum, which is
+/// widened by a render pixel on each side, more than antialiasing's jitter
+/// moves it, or in the frustum of one of its reflected views
+/// (`reflections`: the planar reflectors it shows), which render within
+/// its frame and show the screen in a mirror.
+fn sample(
     frame: &ViewFrame<'_>,
     screens: &[Screen],
     reflections: &[Shown],
-) -> Vec<RenderTextureId> {
+    sampled: &mut Vec<RenderTextureId>,
+) {
     let camera = &frame.input.camera;
     let widen = crate::view::culling::widening(frame.view.sizes.render);
     let widened = Mat4::from_scale(widen.extend(1.)) * camera.projection;
-    let mut sampled = Vec::new();
+    sampled.clear();
     for screen in screens {
         let reaches = |view: Mat4, projection: Mat4| {
             Frustum::new(view, projection, screen.pose, [0.; 2]).reaches(screen.bounds)
@@ -103,20 +148,26 @@ fn sampled(
             sampled.push(screen.name);
         }
     }
-    sampled
 }
 
-/// The views a frame renders, in render order. View `v` renders whatever
-/// samples it where `always[v]`; any other is a producer, and renders where
-/// a rendered view other than itself samples it (`samples[v]` lists the
-/// views `v` samples). Each step takes the first listed view all of whose
-/// producers still to render sample it in turn, directly or through other
-/// views: one that waits on no one, or one of a loop of views that feed
-/// each other, once everything the loop samples from outside has rendered.
-/// So only a view inside a loop ever samples a picture of the frame before.
-fn order(always: &[bool], samples: &[Vec<usize>]) -> Vec<usize> {
+/// The views a frame renders, in render order, into `ordered`. View `v`
+/// renders whatever samples it where `always[v]`; any other is a producer,
+/// and renders where a rendered view other than itself samples it
+/// (`samples[v]` lists the views `v` samples). Each step takes the first
+/// listed view all of whose producers still to render sample it in turn,
+/// directly or through other views: one that waits on no one, or one of a
+/// loop of views that feed each other, once everything the loop samples
+/// from outside has rendered. So only a view inside a loop ever samples a
+/// picture of the frame before.
+fn order(always: &[bool], samples: &[Vec<usize>], work: &mut Work, ordered: &mut Vec<usize>) {
     let count = always.len();
-    let mut rendered = always.to_vec();
+    let Work {
+        rendered,
+        reaches,
+        remaining,
+    } = work;
+    rendered.clear();
+    rendered.extend_from_slice(always);
     loop {
         let more = (0..count).find(|&producer| {
             !rendered[producer]
@@ -132,37 +183,46 @@ fn order(always: &[bool], samples: &[Vec<usize>]) -> Vec<usize> {
         }
     }
     // Whether view `a` samples view `b`, directly or through other views.
-    let mut reaches = vec![vec![false; count]; count];
+    reaches.clear();
+    reaches.resize(count * count, false);
     for (consumer, producers) in samples.iter().enumerate() {
         for &producer in producers {
-            reaches[consumer][producer] = true;
+            reaches[consumer * count + producer] = true;
         }
     }
     for through in 0..count {
         for from in 0..count {
             for to in 0..count {
-                reaches[from][to] |= reaches[from][through] && reaches[through][to];
+                reaches[from * count + to] |=
+                    reaches[from * count + through] && reaches[through * count + to];
             }
         }
     }
-    let mut remaining: Vec<usize> = (0..count).filter(|&view| rendered[view]).collect();
-    let mut order = Vec::with_capacity(remaining.len());
+    remaining.clear();
+    remaining.extend((0..count).filter(|&view| rendered[view]));
+    ordered.clear();
     while !remaining.is_empty() {
         let next = remaining.iter().position(|&view| {
             samples[view].iter().all(|&producer| {
-                producer == view || !remaining.contains(&producer) || reaches[producer][view]
+                producer == view
+                    || !remaining.contains(&producer)
+                    || reaches[producer * count + view]
             })
         });
         // A view of a loop nothing still to render feeds from outside
         // always qualifies.
-        order.push(remaining.remove(next.expect("a view waits on no view outside its loop")));
+        ordered.push(remaining.remove(next.expect("a view waits on no view outside its loop")));
     }
-    order
 }
 
 #[cfg(test)]
 mod tests {
-    use super::order;
+    /// The order of views `always` renders and `samples` samples.
+    fn order(always: &[bool], samples: &[Vec<usize>]) -> Vec<usize> {
+        let mut ordered = Vec::new();
+        super::order(always, samples, &mut super::Work::default(), &mut ordered);
+        ordered
+    }
 
     /// A main view (0) shows a monitor fed by view 1: the producer renders
     /// first though it is listed second.
@@ -254,5 +314,24 @@ mod tests {
             order(&[true, true, true], &[vec![], vec![], vec![]]),
             [0, 1, 2]
         );
+    }
+
+    /// The lists `order` works in are kept from frame to frame (AR-14): a
+    /// frame orders its views as fresh lists would, whatever frames of
+    /// other views came before. A loop's views reach each other; were that
+    /// kept, a later producer would seem to wait on its consumer.
+    #[test]
+    fn kept_lists_order_as_fresh_ones() {
+        let frames: [(&[bool], &[Vec<usize>]); 4] = [
+            (&[true, false, false], &[vec![1], vec![2], vec![1]]),
+            (&[true, false], &[vec![1], vec![]]),
+            (&[true], &[vec![]]),
+            (&[true, false, true], &[vec![1], vec![], vec![1]]),
+        ];
+        let (mut work, mut ordered) = (super::Work::default(), Vec::new());
+        for (always, samples) in frames {
+            super::order(always, samples, &mut work, &mut ordered);
+            assert_eq!(ordered, order(always, samples), "{samples:?}");
+        }
     }
 }

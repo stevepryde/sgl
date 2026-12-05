@@ -9,13 +9,14 @@
 //! §5.3.3). A deforming instance's entry, which only the hardware path
 //! reads, is written as any other.
 //!
-//! Entries set since the last traced frame are uploaded together: one write
-//! of them, packed, and a copy of each run of consecutive indices to its
-//! place, submitted through the queue, so moving instances among static
-//! ones cost one write rather than one each, as Bevy 9d12036 uploads the
-//! instance slots that changed in one sparse update
+//! Entries set since the last traced frame are uploaded together, as Bevy
+//! 9d12036 uploads the instance slots that changed in one sparse update
 //! (`bevy_solari/src/scene/binder/instances.rs`,
-//! `bevy_render/src/render_resource/sparse_buffer_vec.rs`). The BVHs are
+//! `bevy_render/src/render_resource/sparse_buffer_vec.rs`): one queue write
+//! of each run of set entries from the CPU copy, a run spanning gaps of a
+//! few unchanged entries, so moving instances among static ones cost a
+//! write a cluster rather than one each, and no command encoder or
+//! submission of their own (AR-14). The BVHs are
 //! built on the CPU with the model BVHs' builder and node record (`bvh`),
 //! each into its own range of the source, kept until it outgrows it: the
 //! moving one on every traced frame and the static one on the first traced
@@ -61,11 +62,32 @@ pub(crate) type Bounded = Primitive<InstanceLeaf>;
 
 /// A static BVH to build: over `instances`, the scene's static instances
 /// after `edits` static edits (`StaticEdits::edits`), whose entries are
-/// `covered`, in index order.
+/// `covered`, in index order. The build keeps `covered` and leaves the
+/// entries it held before in its place.
 pub(crate) struct StaticBuild<'a> {
     pub instances: &'a mut [Bounded],
     pub edits: u64,
+    pub covered: &'a mut Vec<u32>,
+}
+
+/// What a frame gathers for `RayInstances::update`, kept between frames so
+/// that gathering allocates nothing once it has grown (AR-14): the static
+/// instances' entries, the moving instances' bounds and, for a static
+/// build, the static instances' bounds.
+#[derive(Default)]
+pub(crate) struct Gathered {
     pub covered: Vec<u32>,
+    pub moving: Vec<Bounded>,
+    pub statics: Vec<Bounded>,
+}
+
+impl Gathered {
+    /// Empties each list, keeping its room.
+    pub fn clear(&mut self) {
+        self.covered.clear();
+        self.moving.clear();
+        self.statics.clear();
+    }
 }
 
 /// Instance `index`, whose model has triangles within `bounds`, at `pose`,
@@ -140,9 +162,6 @@ pub(crate) struct RayInstances {
     /// The indices of the dirty entries, each once, so frames that trace
     /// nothing keep at most one per entry however often they set it.
     written: Vec<u32>,
-    /// The entries an upload copies from, packed.
-    staging: wgpu::Buffer,
-    packed: Vec<InstanceEntry>,
     statics: InstanceBvh,
     moving: InstanceBvh,
     /// The static edits the static BVH bounds the scene after (`StaticEdits::
@@ -154,6 +173,8 @@ pub(crate) struct RayInstances {
     roots: [u32; 2],
     /// A build's words.
     words: Vec<u32>,
+    /// What the scene gathers for an update, kept here between frames.
+    pub gathered: Gathered,
 }
 
 impl RayInstances {
@@ -165,14 +186,13 @@ impl RayInstances {
             entries: Vec::new(),
             dirty: Vec::new(),
             written: Vec::new(),
-            staging: staging_buffer(device, 1),
-            packed: Vec::new(),
             statics: InstanceBvh::default(),
             moving: InstanceBvh::default(),
             statics_built: None,
             statics_covered: Vec::new(),
             roots: [0; 2],
             words: Vec::new(),
+            gathered: Gathered::default(),
         }
     }
 
@@ -283,7 +303,6 @@ impl RayInstances {
     /// frame's encoder, so an abandoned frame loses none of it.
     pub fn update(
         &mut self,
-        device: &wgpu::Device,
         queue: &wgpu::Queue,
         rays: &SceneRays,
         statics: Option<StaticBuild<'_>>,
@@ -292,14 +311,14 @@ impl RayInstances {
         if self.ray_data == crate::scene::RayData::Disabled {
             return;
         }
-        self.upload_entries(device, queue);
+        self.upload_entries(queue);
         if let Some(statics) = statics {
             step(BuildStep::StaticInstanceBvh, || {
                 self.statics
                     .build(queue, rays, statics.instances, &mut self.words)
             });
             self.statics_built = Some(statics.edits);
-            self.statics_covered = statics.covered;
+            std::mem::swap(&mut self.statics_covered, statics.covered);
         }
         step(BuildStep::MovingInstanceBvh, || {
             self.moving.build(queue, rays, moving, &mut self.words)
@@ -311,45 +330,37 @@ impl RayInstances {
         }
     }
 
-    /// Uploads the entries set since the last upload: one write of them,
-    /// packed in index order, then a copy of each run of consecutive indices
-    /// to its place. A queue write of the staging buffer lands after the
-    /// copies an earlier submission made from it.
-    fn upload_entries(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    /// Uploads the entries set since the last upload: a queue write of
+    /// each run of them in index order, from the CPU copy, a run going on
+    /// over fewer than `UPLOAD_GAP` unchanged entries, which it writes as
+    /// they are.
+    fn upload_entries(&mut self, queue: &wgpu::Queue) {
         if self.written.is_empty() {
             return;
         }
         self.written.sort_unstable();
-        self.packed.clear();
         for &index in &self.written {
             self.dirty[index as usize] = false;
-            self.packed.push(self.entries[index as usize]);
         }
         let stride = std::mem::size_of::<InstanceEntry>() as u64;
-        let capacity = self.staging.size() / stride;
-        if self.packed.len() as u64 > capacity {
-            self.staging = staging_buffer(device, (self.packed.len() as u64).max(capacity * 2));
-        }
-        crate::counters::write_buffer(queue, &self.staging, 0, bytemuck::cast_slice(&self.packed));
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("scene ray instance entries"),
-        });
-        let mut packed = 0;
-        for run in self.written.chunk_by(|a, b| a + 1 == *b) {
-            let len = run.len() as u64;
-            encoder.copy_buffer_to_buffer(
-                &self.staging,
-                packed * stride,
+        for run in self.written.chunk_by(|a, b| b - a <= UPLOAD_GAP) {
+            let (first, last) = (run[0] as usize, run[run.len() - 1] as usize);
+            crate::counters::write_buffer(
+                queue,
                 &self.buffer,
-                u64::from(run[0]) * stride,
-                len * stride,
+                first as u64 * stride,
+                bytemuck::cast_slice(&self.entries[first..=last]),
             );
-            packed += len;
         }
-        queue.submit([encoder.finish()]);
         self.written.clear();
     }
 }
+
+/// One more than the unchanged entries an upload writes over, at most,
+/// rather than start another write: a run spans gaps of up to 15 entries
+/// (1200 bytes), so moving instances interleaved with a few static ones
+/// take one write.
+const UPLOAD_GAP: u32 = 16;
 
 fn entry_buffer(device: &wgpu::Device, capacity: u64) -> wgpu::Buffer {
     crate::counters::buffer(
@@ -358,18 +369,6 @@ fn entry_buffer(device: &wgpu::Device, capacity: u64) -> wgpu::Buffer {
             label: Some("scene ray instance entries"),
             size: capacity * std::mem::size_of::<InstanceEntry>() as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
-    )
-}
-
-fn staging_buffer(device: &wgpu::Device, capacity: u64) -> wgpu::Buffer {
-    crate::counters::buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some("scene ray instance entry uploads"),
-            size: capacity * std::mem::size_of::<InstanceEntry>() as u64,
-            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         },
     )

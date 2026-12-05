@@ -110,8 +110,11 @@ impl ParamBlock {
         // rewrite is due where it changes.
         let on_gpu = self.committed.as_ref().unwrap_or(&self.bytes);
         self.stale |= on_gpu != rendered;
-        if self.committed.as_ref() != Some(rendered) {
-            self.committed = Some(rendered.clone());
+        // Into the block it held, whose room a block edited every frame
+        // keeps (AR-14).
+        match &mut self.committed {
+            Some(committed) => committed.clone_from(rendered),
+            None => self.committed = Some(rendered.clone()),
         }
     }
 

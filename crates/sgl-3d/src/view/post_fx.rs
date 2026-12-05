@@ -460,25 +460,22 @@ impl PostFx {
         }) {
             // What both programs read, then what only the traced surface
             // needs.
-            let mut entries = vec![
+            let entries = [
                 resource(3, &t.motion),
                 resource(4, surface.depth),
                 (5, self.planes.as_entire_binding()),
+                resource(0, &t.normal),
+                resource(1, &t.material),
+                resource(2, &t.f0),
+                resource(6, &t.depth),
+                resource(7, surface.receivers),
+                resource(8, covered),
             ];
-            if traced {
-                entries.extend([
-                    resource(0, &t.normal),
-                    resource(1, &t.material),
-                    resource(2, &t.f0),
-                    resource(6, &t.depth),
-                    resource(7, surface.receivers),
-                    resource(8, covered),
-                ]);
-            }
+            let entries = if traced { &entries[..] } else { &entries[..3] };
             let group = pass
                 .group
                 .get_or_insert_with(|| CachedGroup::new(pipeline.get_bind_group_layout(0)))
-                .get(device, "DiligentFX inputs", &entries);
+                .get(device, "DiligentFX inputs", entries);
             let attachment = |view| {
                 Some(wgpu::RenderPassColorAttachment {
                     view,
@@ -490,17 +487,23 @@ impl PostFx {
                     },
                 })
             };
-            let color_attachments: Vec<_> = inputs
-                .traced
-                .iter()
-                .flat_map(|traced| [&traced.normal, &traced.material])
-                .chain([&inputs.motion])
-                .map(attachment)
-                .collect();
+            // The traced surface's normal and material, then the motion.
+            let (traced_attachments, motion_attachment);
+            let color_attachments: &[_] = match &inputs.traced {
+                Some(traced) => {
+                    traced_attachments =
+                        [&traced.normal, &traced.material, &inputs.motion].map(attachment);
+                    &traced_attachments
+                }
+                None => {
+                    motion_attachment = [attachment(&inputs.motion)];
+                    &motion_attachment
+                }
+            };
             let depth = &inputs.depth[(self.frame_index & 1) as usize];
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("DiligentFX inputs"),
-                color_attachments: &color_attachments,
+                color_attachments,
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
                     depth_ops: Some(wgpu::Operations {
@@ -660,8 +663,10 @@ impl PostFx {
     ) -> &wgpu::TextureView {
         let taa = self.taa.as_mut().expect("PostFx::new with TAA");
         let inputs = self.inputs.as_ref().expect("PostFx::begin");
-        let masks: Vec<&wgpu::TextureView> =
-            responsive.masks.iter().flat_map(|m| m.iter()).collect();
+        let held = responsive
+            .masks
+            .map(|[reactive, composition]| [reactive, composition]);
+        let masks: &[&wgpu::TextureView] = held.as_ref().map_or(&[], |masks| masks);
         let timestamps =
             |pass: &'static str| timing.and_then(|timing| timing.render_pass(pass_group(pass)));
         // The resolve the frame does not bind too, made in the view's first
@@ -683,7 +688,7 @@ impl PostFx {
             color_buffer_srv: color,
             depth_buffer_srv: &inputs.depth[(self.frame_index & 1) as usize],
             motion_vectors_srv: &inputs.motion,
-            responsive_masks: &masks,
+            responsive_masks: masks,
             neighborhood_motion: Some(temporal_anti_aliasing::NeighborhoodMotion {
                 srv: responsive.reach,
                 tile_size: crate::shading::motion_tiles::TILE_SIZE,

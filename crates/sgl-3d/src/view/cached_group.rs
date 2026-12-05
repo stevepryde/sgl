@@ -3,13 +3,27 @@
 //! resize, a history swap or a new input, so making their groups every frame
 //! only costs encode time.
 
+/// The `N` entries `parts` yields, on the stack: a group's entries joined
+/// from lists a stage shares between its groups, gathered without
+/// allocating (AR-14).
+///
+/// # Panics
+///
+/// Where `parts` yields fewer than `N`.
+pub(crate) fn joined<'a, const N: usize>(
+    parts: impl IntoIterator<Item = (u32, wgpu::BindingResource<'a>)>,
+) -> [(u32, wgpu::BindingResource<'a>); N] {
+    let mut parts = parts.into_iter();
+    std::array::from_fn(|_| parts.next().expect("as many entries as the group binds"))
+}
+
 /// What one entry binds, by identity.
 enum Bound {
     View(wgpu::TextureView),
     Sampler(wgpu::Sampler),
     Buffer(wgpu::Buffer, wgpu::BufferAddress, Option<wgpu::BufferSize>),
     /// An acceleration structure the group's `structures` generation names
-    /// (`CachedGroup::get_with_structures`).
+    /// (`CachedGroup::get_from`).
     Structure,
     /// An array or other binding, which is never reused.
     Other,
@@ -85,41 +99,42 @@ impl CachedGroup {
         label: &str,
         entries: &[(u32, wgpu::BindingResource<'_>)],
     ) -> &wgpu::BindGroup {
-        self.get_with_structures(device, label, entries, None)
+        self.get_from(device, label, entries.iter().cloned(), None)
     }
 
-    /// The group binding `entries`, whose acceleration structures, which
-    /// wgpu gives no identity a binding can keep, are those of generation
-    /// `structures`: their owner's count of the structures it replaced, so
-    /// that the group is remade only when it replaces one. With none, a
-    /// group binding one is made again every time.
-    pub fn get_with_structures(
+    /// The group binding the entries `entries` yields, in order, whose
+    /// acceleration structures, which wgpu gives no identity a binding can
+    /// keep, are those of generation `structures`: their owner's count of
+    /// the structures it replaced, so that the group is remade only when it
+    /// replaces one. With none, a group binding one is made again every
+    /// time. A caller that joins or filters its entries
+    /// hands them over without gathering them, so a frame that keeps the
+    /// group allocates nothing (AR-14).
+    pub fn get_from<'a>(
         &mut self,
         device: &wgpu::Device,
         label: &str,
-        entries: &[(u32, wgpu::BindingResource<'_>)],
+        entries: impl Iterator<Item = (u32, wgpu::BindingResource<'a>)> + Clone,
         structures: Option<u64>,
     ) -> &wgpu::BindGroup {
-        let current = self.group.is_some()
-            && self.structures == structures
-            && self.bound.len() == entries.len()
-            && self.bound.iter().zip(entries).all(
-                |((bound_binding, bound), (binding, resource))| {
-                    bound_binding == binding && bound.binds(resource)
-                },
-            );
+        let current = self.group.is_some() && self.structures == structures && {
+            let mut bound = self.bound.iter();
+            entries.clone().all(|(binding, resource)| {
+                bound.next().is_some_and(|(bound_binding, bound)| {
+                    *bound_binding == binding && bound.binds(&resource)
+                })
+            }) && bound.next().is_none()
+        };
         if !current {
-            self.bound = entries
-                .iter()
-                .map(|(binding, resource)| (*binding, Bound::new(resource, structures.is_some())))
-                .collect();
+            self.bound.clear();
+            self.bound.extend(
+                entries.clone().map(|(binding, resource)| {
+                    (binding, Bound::new(&resource, structures.is_some()))
+                }),
+            );
             self.structures = structures;
             let entries: Vec<_> = entries
-                .iter()
-                .map(|(binding, resource)| wgpu::BindGroupEntry {
-                    binding: *binding,
-                    resource: resource.clone(),
-                })
+                .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
                 .collect();
             self.group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),

@@ -231,7 +231,7 @@ fn ray_dispatch(
     body: &str,
     count: usize,
 ) -> Vec<[f32; 4]> {
-    scene.update_rays(device, queue, 0, false);
+    scene.update_rays(queue, 0, false);
     let scene = &*scene;
     dispatch(
         device,

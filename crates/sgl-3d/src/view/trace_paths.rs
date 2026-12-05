@@ -269,14 +269,13 @@ impl TracePaths {
         let path = self.path(device, hardware.map(|rays| rays.form()));
         match hardware {
             None => path.group.get(device, label, entries),
-            Some(rays) => path.group.get_with_structures(
+            Some(rays) => path.group.get_from(
                 device,
                 label,
-                &[
-                    entries,
-                    &[(shading::bind::hardware::SCENE_TLAS, rays.tlas.as_binding())],
-                ]
-                .concat(),
+                entries.iter().cloned().chain(std::iter::once((
+                    shading::bind::hardware::SCENE_TLAS,
+                    rays.tlas.as_binding(),
+                ))),
                 Some(rays.tlas_generation),
             ),
         }

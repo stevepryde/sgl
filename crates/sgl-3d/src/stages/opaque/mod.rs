@@ -189,35 +189,51 @@ impl Opaque {
             return None;
         }
         let read = self.screen_indirect.as_ref()?.read()?;
-        let mut entries = vec![
+        // The kept result and its view, then the mask's: at most four, on
+        // the stack (AR-14).
+        let texture = wgpu::BindingResource::TextureView;
+        let kept = [
             (
                 crate::shading::bind::screen_indirect::KEPT,
-                wgpu::BindingResource::TextureView(read.kept),
+                texture(read.kept),
             ),
             (
                 crate::shading::bind::screen_indirect::VIEW,
                 read.view.as_entire_binding(),
             ),
         ];
-        match mask {
-            None => {}
-            Some(CameraMask::Traced(shadow_mask)) => entries.extend([
-                (
-                    crate::shading::bind::shadow_mask::MASK,
-                    wgpu::BindingResource::TextureView(shadow_mask.mask),
-                ),
-                (
-                    crate::shading::bind::shadow_mask::SLOTS,
-                    shadow_mask.slots.as_entire_binding(),
-                ),
-            ]),
-            Some(CameraMask::Contact(contact)) => entries.push((
-                crate::shading::bind::contact_shadow::MASK,
-                wgpu::BindingResource::TextureView(contact),
-            )),
-        }
+        let traced;
+        let contact;
+        let entries: &[_] = match mask {
+            None => &kept,
+            Some(CameraMask::Traced(shadow_mask)) => {
+                let [first, second] = kept;
+                traced = [
+                    first,
+                    second,
+                    (
+                        crate::shading::bind::shadow_mask::MASK,
+                        texture(shadow_mask.mask),
+                    ),
+                    (
+                        crate::shading::bind::shadow_mask::SLOTS,
+                        shadow_mask.slots.as_entire_binding(),
+                    ),
+                ];
+                &traced
+            }
+            Some(CameraMask::Contact(mask)) => {
+                let [first, second] = kept;
+                contact = [
+                    first,
+                    second,
+                    (crate::shading::bind::contact_shadow::MASK, texture(mask)),
+                ];
+                &contact
+            }
+        };
         let groups = &mut self.screen_indirect_groups[mask_index(mask)];
-        Some(groups[read.half].get(device, "screen-space indirect light", &entries))
+        Some(groups[read.half].get(device, "screen-space indirect light", entries))
     }
 
     /// The G-buffer part of `phase`: the sky and the fused pass, which

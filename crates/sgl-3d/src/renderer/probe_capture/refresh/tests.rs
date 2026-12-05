@@ -1829,10 +1829,13 @@ fn refreshes_read_nothing_back_and_upload_no_texels() {
     assert!(count(live, "RunRenderPass") >= publications * 6);
     assert!(count(live, "CopyTextureToTexture") >= publications);
     assert!(count(live, "RunComputePass") >= publications);
-    // What a warmed refresh still creates: each face's lit and unlit group
-    // 0, which bind what may change between calls (the view's shadow maps,
-    // the environment, the scene's probes and lights, the GI volume).
-    assert!(count(live, "CreateBindGroup") <= publications * 12);
+    // Nor a bind group: the view keeps each face's lit and unlit group 0
+    // while what they bind is unchanged (AR-14).
+    assert_eq!(
+        count(live, "CreateBindGroup"),
+        0,
+        "the live path made a bind group"
+    );
     // What it writes to buffers: the capture's view, frame, light list and
     // draw-instance records and the probe's metadata record, by size.
     let written: u64 = live

@@ -220,11 +220,15 @@ impl ValidationScope {
     }
 
     /// The scope's error, or the pop to ask again where wgpu reports later.
+    /// It is boxed only where it is still pending, so a dispatch whose
+    /// error wgpu reports at once allocates nothing of SGL's (AR-14).
     fn pop(self) -> Result<Option<wgpu::Error>, PendingError> {
-        let mut pending: PendingError = Box::pin(self.0.pop());
-        match ready(&mut pending) {
+        let mut popped = self.0.pop();
+        match std::pin::Pin::new(&mut popped)
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
             std::task::Poll::Ready(error) => Ok(error),
-            std::task::Poll::Pending => Err(pending),
+            std::task::Poll::Pending => Err(Box::pin(popped)),
         }
     }
 }

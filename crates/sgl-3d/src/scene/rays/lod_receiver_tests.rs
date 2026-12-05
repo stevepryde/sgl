@@ -74,7 +74,7 @@ fn trace(
             .prepare_acceleration_structures(device, queue, Vec3::ZERO, form)
             .unwrap();
     }
-    scene.update_rays(device, queue, u32::MAX, form.is_some());
+    scene.update_rays(queue, u32::MAX, form.is_some());
     let query = Query::with_path(device, form);
     let hits = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("LOD receiver geometric hits"),

@@ -422,7 +422,6 @@ impl Scene {
     /// (crates/bevy_solari/src/scene/blas.rs, `is_mesh_raytracing_compatible`).
     pub(crate) fn update_rays(
         &mut self,
-        device: &wgpu::Device,
         queue: &wgpu::Queue,
         visibility_mask: u32,
         hardware: bool,
@@ -432,8 +431,10 @@ impl Scene {
         }
         self.rays.set_visibility_mask(queue, visibility_mask);
         let tlas = self.acceleration.as_ref().filter(|_| hardware);
-        let mut covered = Vec::new();
-        let mut moving = Vec::new();
+        // The lists of the last update, emptied: taken from the instances
+        // for the gathering and handed back after.
+        let mut gathered = std::mem::take(&mut self.ray_instances.gathered);
+        gathered.clear();
         for (id, instance) in self.instances.slots.iter() {
             if !instance.state.capture_visible || instance.deformation.is_some() {
                 continue;
@@ -448,8 +449,8 @@ impl Scene {
                 continue;
             }
             match instance.mobility {
-                Mobility::Static => covered.push(id.index() as u32),
-                Mobility::Moving => moving.push(rays::instances::bounded(
+                Mobility::Static => gathered.covered.push(id.index() as u32),
+                Mobility::Moving => gathered.moving.push(rays::instances::bounded(
                     id.index(),
                     model.bounds,
                     instance.state.pose,
@@ -457,21 +458,26 @@ impl Scene {
             }
         }
         let edits = self.static_edits.edits();
-        let mut statics = Vec::new();
-        let rebuild_statics = self.ray_instances.statics_stale(edits, &covered);
+        let rebuild_statics = self.ray_instances.statics_stale(edits, &gathered.covered);
         if rebuild_statics {
-            statics.extend(covered.iter().map(|&index| {
-                let instance = self
-                    .instances
-                    .slots
-                    .at(index as usize)
-                    .expect("a covered instance lives");
-                let model = self.drawn_model(instance.state.model);
-                rays::instances::bounded(index as usize, model.bounds, instance.state.pose)
-            }));
+            gathered
+                .statics
+                .extend(gathered.covered.iter().map(|&index| {
+                    let instance = self
+                        .instances
+                        .slots
+                        .at(index as usize)
+                        .expect("a covered instance lives");
+                    let model = self.drawn_model(instance.state.model);
+                    rays::instances::bounded(index as usize, model.bounds, instance.state.pose)
+                }));
         }
+        let rays::instances::Gathered {
+            covered,
+            moving,
+            statics,
+        } = &mut gathered;
         self.ray_instances.update(
-            device,
             queue,
             &self.rays,
             rebuild_statics.then_some(rays::instances::StaticBuild {
@@ -479,8 +485,9 @@ impl Scene {
                 edits,
                 covered,
             }),
-            &mut moving,
+            moving,
         );
+        self.ray_instances.gathered = gathered;
     }
 
     /// Before a frame that builds the hardware path's acceleration

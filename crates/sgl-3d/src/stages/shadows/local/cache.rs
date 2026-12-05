@@ -114,6 +114,10 @@ pub(super) struct Cache {
     /// The scene's render origin what the slots and lights record is in.
     origin: DVec3,
     pending: Pending,
+    /// Lists of a face's moving casters that a face drawn again or an
+    /// abandoned frame let go of, emptied, which the next faces drawn take
+    /// (`casters`), so a face drawn every frame allocates none (AR-14).
+    spare: Vec<Vec<MovingCaster>>,
 }
 
 #[derive(Default)]
@@ -131,10 +135,15 @@ impl Cache {
     /// edits went unexamined, and what is kept is translated into the
     /// origin's render frame.
     pub fn begin(&mut self, scene: u64, slots: usize, finished: u64, origin: DVec3) {
-        self.pending = Pending {
-            examined: Some(finished),
-            ..Pending::default()
-        };
+        // Emptied in place, so its lists keep their room (AR-14).
+        for (_, content) in self.pending.slots.drain(..) {
+            if let Some((_, mut casters)) = content.face {
+                casters.clear();
+                self.spare.push(casters);
+            }
+        }
+        self.pending.lights.clear();
+        self.pending.examined = Some(finished);
         let current = self.scene == Some(scene)
             && self
                 .examined
@@ -194,17 +203,28 @@ impl Cache {
     /// This frame draws `slot` to hold `content`. Until the frame finishes,
     /// the slot holds nothing reusable.
     pub fn draw(&mut self, slot: usize, content: Slot) {
-        self.slots[slot] = Slot::default();
+        if let Some((_, mut casters)) = std::mem::take(&mut self.slots[slot]).face {
+            casters.clear();
+            self.spare.push(casters);
+        }
         self.pending.slots.push((slot, content));
+    }
+
+    /// An empty list for a face's moving casters: one let go of before,
+    /// where there is one.
+    pub fn casters(&mut self) -> Vec<MovingCaster> {
+        self.spare.pop().unwrap_or_default()
     }
 
     /// Commits the frame last begun, once submitted.
     pub fn finish(&mut self) {
-        let pending = std::mem::take(&mut self.pending);
-        for (slot, content) in pending.slots {
+        for (slot, content) in self.pending.slots.drain(..) {
             self.slots[slot] = content;
         }
-        self.lights = pending.lights;
-        self.examined = pending.examined.or(self.examined);
+        // The frame's lights become the finished ones, and the map they
+        // replace, emptied, the next frame's.
+        std::mem::swap(&mut self.lights, &mut self.pending.lights);
+        self.pending.lights.clear();
+        self.examined = self.pending.examined.take().or(self.examined);
     }
 }

@@ -209,7 +209,7 @@ pub(crate) fn observe_ray_hits(
         }],
     });
     renderer.prepare_test_frame(device, queue, scene, input, settings);
-    scene.update_rays(device, queue, input.visibility_mask, false);
+    scene.update_rays(queue, input.visibility_mask, false);
     let mut encoder = device.create_command_encoder(&Default::default());
     {
         let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -1028,7 +1028,7 @@ pub(crate) fn adapter() -> Option<wgpu::Adapter> {
 }
 
 /// `instance`'s default adapter, as `adapter` gives one.
-fn adapter_of(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
+pub(crate) fn adapter_of(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
     let required = std::env::var("SGL_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0");
     match pollster::block_on(instance.request_adapter(&Default::default())) {
         Ok(adapter) => Some(adapter),

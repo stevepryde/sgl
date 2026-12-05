@@ -453,7 +453,7 @@ fn frame(
     scene
         .prepare_acceleration_structures(device, queue, eye, form)
         .expect("the device holds a TLAS");
-    scene.update_rays(device, queue, mask, true);
+    scene.update_rays(queue, mask, true);
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut encoder = device.create_command_encoder(&Default::default());
     deform.dispatch(

@@ -1,0 +1,440 @@
+//! AR-14 at the frame boundary: a warmed view's frames, with every stage
+//! that keeps bind groups across frames running, create no GPU object, and
+//! a resize lets go of what the old size's targets were bound into.
+use crate::asset::{Asset, CpuMesh, Material, Vertex};
+use crate::baked_specular_probe::SpecularProbeBox;
+use crate::content::images::Image;
+use crate::heat_distortion::HeatDistortion;
+use crate::settings::{self, Settings};
+use crate::shading::bind::BindingTier;
+use crate::sprite::{Sprite, SpriteBatch, SpriteBlend};
+use crate::{
+    Camera, FrameInput, InstanceState, LiveSpecularProbe, Mobility, ProbeRefreshPace, Scene,
+    TestRenderer, test_support,
+};
+use glam::{Mat4, Vec2, Vec3};
+
+const SIZE: [u32; 2] = [64, 64];
+
+/// A square of `half` metres a side about the origin on the plane facing
+/// +Z, of `material`.
+fn square(half: f32, material: Material) -> Asset {
+    let mut asset = test_support::cube();
+    asset.meshes = vec![CpuMesh {
+        vertices: [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)]
+            .map(|(x, y)| Vertex {
+                uv1: [0.; 2],
+                tangent: [1., 0., 0., 1.],
+                lightmap_bounds: [0., 0., 1., 1.],
+                lightmap_uv: [0.; 2],
+                position: [x * half, y * half, 0.],
+                normal: [0., 0., 1.],
+                uv: [(x + 1.) / 2., (1. - y) / 2.],
+                color: [1.; 4],
+            })
+            .to_vec(),
+        indices: vec![0, 1, 2, 0, 2, 3],
+        material: 0,
+        deformation: Default::default(),
+    }];
+    asset.materials = vec![material];
+    asset
+}
+
+/// A smooth metal floor, which world-space reflections trace from.
+fn floor() -> Asset {
+    square(
+        8.,
+        Material {
+            base: [1.; 4],
+            metallic: 1.,
+            roughness: 0.1,
+            ..Material::default()
+        },
+    )
+}
+
+/// Clear glass, which the Extended tier refracts through a copy of the
+/// frame (`Transmission`).
+fn glass() -> Asset {
+    square(
+        0.4,
+        Material {
+            base: [1.; 4],
+            roughness: 0.,
+            transmission: 1.,
+            thickness: 0.1,
+            ..Material::default()
+        },
+    )
+}
+
+/// A half-transparent red pane, a blended surface.
+fn pane() -> Asset {
+    square(
+        0.3,
+        Material {
+            base: [1., 0., 0., 0.5],
+            alpha: crate::AlphaMode::Blend {
+                receives_screen_space_reflections: false,
+                keeps_specular: false,
+            },
+            double_sided: true,
+            ..Material::default()
+        },
+    )
+}
+
+/// What the frames see: a metal floor, glass, a blended pane, a moving
+/// cube that casts into a shadowed light and the sun, sprites, mist, heat
+/// shimmer and a live specular probe.
+struct Fixture {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    instance: wgpu::Instance,
+    scene: Scene,
+    renderer: TestRenderer,
+    settings: Settings,
+    input: FrameInput,
+    output: wgpu::TextureView,
+    cube: (crate::InstanceId, InstanceState),
+    probe: crate::LiveSpecularProbeId,
+    frames: u32,
+}
+
+impl Fixture {
+    fn new(trace: &std::path::Path) -> Option<Self> {
+        let instance = wgpu::Instance::default();
+        let adapter = test_support::adapter_of(&instance)?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: crate::graphics_device::features(&adapter),
+            required_limits: crate::graphics_device::limits(&adapter),
+            trace: wgpu::Trace::Directory(trace.to_path_buf()),
+            ..Default::default()
+        }))
+        .unwrap();
+        let settings = Settings {
+            antialiasing: settings::Antialiasing::Taa,
+            bloom: settings::Bloom::Off,
+            heat_distortion: true,
+            // World-space reflections trace where screen-space ones miss.
+            screen_space_reflections: settings::ScreenSpaceReflections::Half,
+            world_space_reflections: settings::WorldSpaceReflections::All,
+            dynamic_gi: settings::DynamicGiQuality::High,
+            ..Settings::default()
+        };
+        let renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+        if renderer.view.antialiasing_in_effect(&settings) != settings.antialiasing {
+            eprintln!("skipping: TAA does not run here");
+            return None;
+        }
+        let mut scene = Scene::new(&device, &queue);
+        scene
+            .set_dynamic_gi_volume(
+                &device,
+                Some(crate::DynamicGiVolume {
+                    origin: Vec3::new(-3., -1., -3.),
+                    spacing: Vec3::splat(2.),
+                    probes: [4, 3, 4],
+                }),
+            )
+            .unwrap();
+        let place = |scene: &mut Scene, asset, pose, mobility| {
+            let model = scene.add_asset(&device, &queue, asset).unwrap().model;
+            let state = InstanceState {
+                pose,
+                ..InstanceState::new(model)
+            };
+            let id = scene
+                .add_instance(&device, &queue, state, mobility)
+                .unwrap();
+            (id, state)
+        };
+        let flat = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        place(&mut scene, floor(), flat, Mobility::Static);
+        let at = Mat4::from_translation;
+        place(
+            &mut scene,
+            glass(),
+            at(Vec3::new(-0.5, 0.6, 1.)),
+            Mobility::Moving,
+        );
+        place(
+            &mut scene,
+            pane(),
+            at(Vec3::new(0.5, 0.6, 1.2)),
+            Mobility::Static,
+        );
+        let cube = place(
+            &mut scene,
+            test_support::cube(),
+            at(Vec3::new(0., 0.5, 0.)) * Mat4::from_scale(Vec3::splat(0.3)),
+            Mobility::Moving,
+        );
+        scene
+            .add_light(
+                &device,
+                &queue,
+                crate::Light {
+                    position: Vec3::new(0.4, 1.5, 0.6),
+                    range: 6.,
+                    intensity: 8.,
+                    casts_shadow: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let white = Image::Rgba8(image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4])));
+        let image = scene.add_sprite_image(&device, &queue, &white).unwrap();
+        for (blend, x) in [
+            (SpriteBlend::Blended, -0.3),
+            (SpriteBlend::Masked { cutoff: 0.5 }, 0.3),
+        ] {
+            let batch = scene
+                .add_sprite_batch(&SpriteBatch {
+                    blend,
+                    ..SpriteBatch::new(image)
+                })
+                .unwrap();
+            let sprites = [0., 0.4].map(|z| Sprite {
+                tint: [0.5, 0.8, 1., 0.6],
+                ..Sprite::new(Vec3::new(x, 1., z), Vec2::splat(0.25))
+            });
+            scene.set_sprites(&device, &queue, batch, &sprites).unwrap();
+        }
+        scene
+            .update_mist(
+                &device,
+                &[[-0.6, 0.3, 1.5], [0.6, 0.3, 1.5], [0., 0.3, 1.8]],
+            )
+            .unwrap();
+        let heat = [[-0.8, 0.2], [0.8, 0.2], [0., 1.4]].map(|[x, y]| HeatDistortion {
+            position: [x, y, 1.6],
+            displacement: [2., 0.],
+            weight: 0.6,
+        });
+        scene.update_heat_distortion(&queue, &heat).unwrap();
+        let probe = scene
+            .add_live_specular_probe(
+                &device,
+                &queue,
+                LiveSpecularProbe {
+                    center: Vec3::new(0., 1., 0.),
+                    world_to_local: Mat4::from_translation(-Vec3::new(0., 1., 0.)),
+                    influence: SpecularProbeBox {
+                        min: Vec3::splat(-2.),
+                        max: Vec3::splat(2.),
+                    },
+                    blend: Vec3::ZERO,
+                    proxy: None,
+                    face_size: 64,
+                    hidden_groups: 0,
+                },
+            )
+            .unwrap();
+        let eye = Vec3::new(0., 1.2, 3.);
+        let mut input = FrameInput::new(Camera {
+            view: glam::camera::rh::view::look_at_mat4(eye, Vec3::new(0., 0.5, 0.), Vec3::Y),
+            projection: crate::perspective(1., 1., 0.1),
+            eye,
+        });
+        input.directional_lights[0] = Some(crate::DirectionalLight {
+            direction: Vec3::new(0.3, -1., 0.2).normalize(),
+            color: [1.; 3],
+            illuminance: 2.,
+            shadow: Some(crate::DirectionalShadow {
+                distance: 20.,
+                cascades: 2,
+            }),
+            ..Default::default()
+        });
+        input.local_exposure = crate::LocalExposure {
+            highlight_contrast: 0.5,
+            shadow_contrast: 0.5,
+        };
+        input.atmosphere = true;
+        input.mist = crate::Mist {
+            thin_color: [0.6; 3],
+            dense_color: [0.9; 3],
+            opacity: 0.5,
+            ..crate::Mist::default()
+        };
+        let output = crate::view::targets::target(
+            &device,
+            "steady frames",
+            SIZE,
+            crate::shading::gbuffer::COLOR,
+        );
+        Some(Self {
+            device,
+            queue,
+            instance,
+            scene,
+            renderer,
+            settings,
+            input,
+            output,
+            cube,
+            probe,
+            frames: 0,
+        })
+    }
+
+    /// Renders, submits and finishes a frame, the cube moved between two
+    /// places and a face of the probe refreshed, then lets the device free
+    /// what nothing holds any more.
+    fn frame(&mut self) {
+        self.frames += 1;
+        let (cube, state) = self.cube;
+        let lift = Mat4::from_translation(Vec3::Y * 0.1 * (self.frames % 2) as f32);
+        self.scene
+            .set_instance(
+                &self.queue,
+                cube,
+                InstanceState {
+                    pose: lift * state.pose,
+                    ..state
+                },
+            )
+            .unwrap();
+        self.renderer
+            .renderer
+            .refresh_specular_probe(
+                &self.device,
+                &self.queue,
+                &mut self.scene,
+                &mut self.renderer.view,
+                &self.input,
+                &self.settings,
+                None,
+                self.probe,
+                ProbeRefreshPace::FacePerCall,
+            )
+            .unwrap();
+        self.input.elapsed_seconds += 1. / 60.;
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.renderer.render(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &mut self.scene,
+            &self.input,
+            &self.settings,
+            &self.output,
+            None,
+        );
+        self.queue.submit([encoder.finish()]);
+        self.renderer.finish_frame(&mut self.scene);
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+    }
+
+    fn resize(&mut self, size: [u32; 2]) {
+        self.renderer
+            .view
+            .resize(&self.device, size, 1., &self.settings);
+        self.output = crate::view::targets::target(
+            &self.device,
+            "steady frames",
+            size,
+            crate::shading::gbuffer::COLOR,
+        );
+    }
+
+    /// The bind groups, buffers, textures and texture views the device
+    /// holds.
+    fn held(&self) -> [usize; 4] {
+        let report = self.instance.generate_report().unwrap();
+        let hub = report.hub_report();
+        [
+            hub.bind_groups.num_allocated,
+            hub.buffers.num_allocated,
+            hub.textures.num_allocated,
+            hub.texture_views.num_allocated,
+        ]
+    }
+}
+
+/// How many times `name(` begins an action in a wgpu trace.
+fn count(trace: &str, name: &str) -> usize {
+    trace.matches(&format!("{name}(")).count()
+}
+
+// AR-14, D-144. Plausible defects: a stage that makes a bind group, a
+// buffer, a texture or a view every frame (or every other, one per history
+// parity) instead of keeping it while what it binds is unchanged: TAA's
+// resolve, local exposure's build, the transmission copy's source, the
+// local shadow atlas's copies, dynamic GI, world-space reflections, the
+// blended surfaces', mist's, sprites' and heat's draws, or a live probe
+// face's lit and unlit group 0; and a cached group that keeps the old
+// size's targets alive after a resize. The fixture runs all of them at
+// once, warmed for both history parities, the device polled after each
+// frame. The oracles: wgpu's API trace of the steady frames holds their
+// passes and no creation of a bind group, buffer, texture or view; and the
+// device's own report holds, after a resize away and back and one frame,
+// no more textures and views than in the steady frames before it.
+#[test]
+fn warmed_frames_create_nothing_and_a_resize_lets_go_of_the_old_targets() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("sgl-steady-state-trace-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let trace = || std::fs::read_to_string(directory.join("trace.ron")).unwrap();
+    let Some(mut fixture) = Fixture::new(&directory) else {
+        return;
+    };
+    if fixture.renderer.binding_tier() != BindingTier::Extended {
+        eprintln!("the Basic tier draws transmission without its copy");
+    }
+    for _ in 0..12 {
+        fixture.frame();
+    }
+    let held = fixture.held();
+    let warm = trace().len();
+    let steady = 6;
+    for _ in 0..steady {
+        fixture.frame();
+    }
+    let all = trace();
+    let frames = &all[warm..];
+    for created in [
+        "CreateBindGroup",
+        "CreateBuffer",
+        "CreateTexture",
+        "CreateTextureView",
+    ] {
+        assert_eq!(
+            count(frames, created),
+            0,
+            "steady frames recorded {created}"
+        );
+    }
+    // The control: the frames' work is in the trace, which records a
+    // creation when one happens (the resize's below).
+    assert!(count(frames, "RunRenderPass") >= steady);
+    assert!(count(frames, "RunComputePass") >= steady);
+    assert_eq!(
+        fixture.held(),
+        held,
+        "steady frames changed what the device holds"
+    );
+
+    let traced = trace().len();
+    fixture.resize([96, 80]);
+    for _ in 0..4 {
+        fixture.frame();
+    }
+    assert!(count(&trace()[traced..], "CreateTextureView") > 0);
+    fixture.resize(SIZE);
+    fixture.frame();
+    let [_, _, textures, views] = fixture.held();
+    let [.., steady_textures, steady_views] = held;
+    assert!(
+        textures <= steady_textures && views <= steady_views,
+        "after a resize away and back, the device holds {textures} textures and {views} views, \
+         where the steady frames held {steady_textures} and {steady_views}"
+    );
+    drop(fixture);
+    let _ = std::fs::remove_dir_all(&directory);
+}

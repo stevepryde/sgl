@@ -50,17 +50,44 @@ pub(crate) struct Decals {
     limit: u32,
 }
 
+/// The images a decal projects, each in the way it samples it: the first
+/// `count` of `held`, on the stack, so an edit of a decal gathers them
+/// without allocating (AR-14).
+#[derive(Clone, Copy)]
+struct Keys {
+    held: [AtlasKey; 3],
+    count: usize,
+}
+
+impl Keys {
+    fn as_slice(&self) -> &[AtlasKey] {
+        &self.held[..self.count]
+    }
+}
+
+impl IntoIterator for Keys {
+    type Item = AtlasKey;
+    type IntoIter = std::iter::Take<std::array::IntoIter<AtlasKey, 3>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.held.into_iter().take(self.count)
+    }
+}
+
 /// The images `decal` projects, each in the way it samples it.
-fn keys(decal: &Decal) -> impl Iterator<Item = AtlasKey> {
-    [
-        Some((decal.base_color, Sampling::Color)),
-        decal.normal.map(|image| (image, Sampling::Data)),
-        decal
-            .metallic_roughness
-            .map(|image| (image, Sampling::Data)),
-    ]
-    .into_iter()
-    .flatten()
+fn keys(decal: &Decal) -> Keys {
+    let mut keys = Keys {
+        held: [(decal.base_color, Sampling::Color); 3],
+        count: 1,
+    };
+    for image in [decal.normal, decal.metallic_roughness]
+        .into_iter()
+        .flatten()
+    {
+        keys.held[keys.count] = (image, Sampling::Data);
+        keys.count += 1;
+    }
+    keys
 }
 
 impl Decals {
@@ -224,13 +251,18 @@ impl Decals {
 
     /// Counts `decal`'s images as used once more, or once less.
     fn count_users(&mut self, decal: &Decal, more: bool) {
-        let mut images = vec![decal.base_color];
-        images.extend(decal.normal);
-        images.extend(decal.metallic_roughness);
-        images.sort_by_key(|image| image.index());
-        images.dedup();
-        for image in images {
-            self.count_image(image, more);
+        let images = [
+            Some(decal.base_color),
+            decal.normal,
+            decal.metallic_roughness,
+        ];
+        for (at, image) in images.iter().enumerate() {
+            // Each image once, however many of its maps name it.
+            if let Some(image) = *image
+                && !images[..at].contains(&Some(image))
+            {
+                self.count_image(image, more);
+            }
         }
     }
 
@@ -261,7 +293,7 @@ impl Decals {
         if !valid(decal) {
             return Err(SceneError::InvalidDecal);
         }
-        self.validate_images(&keys(decal).collect::<Vec<_>>())
+        self.validate_images(keys(decal).as_slice())
     }
 }
 
@@ -388,7 +420,7 @@ impl Scene {
         let room = self
             .decals
             .room(device, self.decals.slots.next_index() + 1)?;
-        let layout = self.place_atlas(&keys(&decal).collect::<Vec<_>>(), None, None)?;
+        let layout = self.place_atlas(keys(&decal).as_slice(), None, None)?;
         let decals = &mut self.decals;
         if let Some(records) = room {
             decals.buffer = decal_buffer(device, records);
@@ -421,7 +453,7 @@ impl Scene {
         }
         let old = *self.decals.get(id)?;
         self.decals.validate(&decal)?;
-        let layout = self.place_atlas(&keys(&decal).collect::<Vec<_>>(), Some(id), None)?;
+        let layout = self.place_atlas(keys(&decal).as_slice(), Some(id), None)?;
         let decals = &mut self.decals;
         decals.repack(layout);
         decals.count_users(&old, false);

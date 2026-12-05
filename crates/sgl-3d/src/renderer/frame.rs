@@ -11,10 +11,13 @@ use super::shared::Shared;
 use super::view::{ViewFrame, ViewOutput};
 use super::view_stages::{Drawn, Role, begin_view, finish_view};
 use crate::Scene;
+use crate::content::identity::PlanarReflectorId;
+use crate::scene::named_surfaces::Gathered;
 use crate::settings::Settings;
 use crate::stages::post::smaa::Tables as SmaaTables;
 use crate::stages::post::smaa_may_run;
 use crate::stages::prepare::Prepare;
+use crate::stages::reflections::planar::Picture;
 use crate::view::effective::Effective;
 use crate::view::history::HistoryFrame;
 use std::sync::Arc;
@@ -43,6 +46,49 @@ fn secondary(effective: Effective, primary: &Effective) -> Effective {
     }
 }
 
+/// The lists a frame gathers, kept on `Shared` from frame to frame so that
+/// a frame allocates none of them once each has grown (AR-14). Per-view
+/// lists hold as many lists as the most views a frame has had, of which a
+/// frame uses its own; a frame empties them all when it ends, so that
+/// nothing it bound (a render texture, a reflected view's picture) lives
+/// on in them (#1007).
+#[derive(Default)]
+pub(super) struct FrameScratch {
+    /// Each view's settings.
+    settings: Vec<Settings>,
+    /// The scene's surfaces that name a planar reflector.
+    mirrors: Gathered<PlanarReflectorId>,
+    /// Per view, the reflectors it shows.
+    shows: Vec<Vec<Shown>>,
+    /// The reflectors one view's `reflected::shown` tested.
+    tested: Vec<PlanarReflectorId>,
+    /// The frame's order of views.
+    order: super::order::Scratch,
+    /// Per view, its begun frame, while it renders.
+    begun: Vec<Option<(HistoryFrame, Effective)>>,
+    /// Per view, the reflectors it shows with their reflected views' begun
+    /// frames.
+    reflections: Vec<Vec<(Shown, (HistoryFrame, Effective))>>,
+    /// Per view, the render texture it draws into.
+    pictures: Vec<Option<wgpu::TextureView>>,
+    /// One view's reflected views' pictures.
+    shown_pictures: Vec<Picture>,
+}
+
+impl FrameScratch {
+    /// Empties every list, keeping its room.
+    fn clear(&mut self) {
+        self.settings.clear();
+        self.mirrors.clear();
+        self.shows.iter_mut().for_each(Vec::clear);
+        self.tested.clear();
+        self.begun.clear();
+        self.reflections.iter_mut().for_each(Vec::clear);
+        self.pictures.clear();
+        self.shown_pictures.clear();
+    }
+}
+
 /// Encodes one frame of `scene` seen by `views`, the first the primary:
 /// the scene's frame begins, the frame's order of views is settled, each
 /// view it renders begins its frame (settling its last render and beginning
@@ -59,60 +105,89 @@ pub(super) fn render(
 ) -> u64 {
     let planning = shared.compiler.planning();
     let attempt = scene.begin_frame(device, queue);
+    let mut scratch = std::mem::take(&mut shared.frame);
+    frame(
+        shared,
+        (device, queue, encoder),
+        scene,
+        views,
+        (attempt, finished),
+        planning,
+        &mut scratch,
+    );
+    scratch.clear();
+    shared.frame = scratch;
+    attempt
+}
+
+/// `render`'s frame, attempt `attempt` of `scene`, into the lists of
+/// `scratch`.
+#[allow(clippy::too_many_arguments)]
+fn frame(
+    shared: &mut Shared,
+    (device, queue, encoder): (&wgpu::Device, &wgpu::Queue, &mut wgpu::CommandEncoder),
+    scene: &mut Scene,
+    views: &mut [ViewFrame<'_>],
+    (attempt, finished): (u64, &Arc<AtomicBool>),
+    planning: bool,
+    scratch: &mut FrameScratch,
+) {
+    let FrameScratch {
+        settings,
+        mirrors,
+        shows,
+        tested,
+        order,
+        begun,
+        reflections,
+        pictures,
+        shown_pictures,
+    } = scratch;
+    let count = views.len();
     let primary_settings = *views[0].settings;
     // Each view's settings, with what a scene has one of the primary's.
-    let settings: Vec<Settings> = views
-        .iter()
-        .enumerate()
-        .map(|(index, frame)| match index {
-            0 => primary_settings,
-            _ => scene_wide(frame.settings, &primary_settings),
-        })
-        .collect();
+    settings.extend(views.iter().enumerate().map(|(index, frame)| match index {
+        0 => primary_settings,
+        _ => scene_wide(frame.settings, &primary_settings),
+    }));
     // The scene's surfaces that name a planar reflector: none, and nothing
     // more of this, where no material names one or no view's level asks
     // for a picture. Then, per view, the reflectors it shows.
     let pictured = settings
         .iter()
         .any(|settings| settings.planar_reflections != crate::settings::PlanarReflections::Off);
-    let mirrors = if pictured {
-        scene.mirrors()
-    } else {
-        Vec::new()
-    };
-    let mut shows: Vec<Vec<Shown>> = views
-        .iter()
-        .zip(&settings)
-        .map(|(frame, settings)| {
-            if mirrors.is_empty() {
-                return Vec::new();
-            }
-            let view = &*frame.view;
-            reflected::shown(
-                scene,
-                &mirrors,
-                (frame.input, settings, view.sizes.render),
-                |reflector| {
-                    view.reflected
-                        .iter()
-                        .find(|held| held.reflector == reflector)
-                        .map(|held| held.size)
-                },
-            )
-        })
-        .collect();
+    if pictured {
+        scene.mirrors(mirrors);
+    }
+    if shows.len() < count {
+        shows.resize_with(count, Vec::new);
+    }
+    if reflections.len() < count {
+        reflections.resize_with(count, Vec::new);
+    }
+    let (shows, reflections) = (&mut shows[..count], &mut reflections[..count]);
+    for ((frame, settings), shown) in views.iter().zip(settings.iter()).zip(shows.iter_mut()) {
+        let view = &*frame.view;
+        reflected::shown(
+            scene,
+            &mirrors.surfaces,
+            (frame.input, settings, view.sizes.render),
+            |reflector| {
+                view.reflected
+                    .iter()
+                    .find(|held| held.reflector == reflector)
+                    .map(|held| held.size)
+            },
+            (shown, tested),
+        );
+    }
     // The views the frame renders, in render order; none where no view
     // draws a render texture: all of them, as listed.
-    let order = super::order::of(scene, views, &shows);
-    let renders = |index: usize| order.as_ref().is_none_or(|order| order.contains(&index));
-    let mut begun: Vec<Option<(HistoryFrame, Effective)>> = Vec::with_capacity(views.len());
-    // Per view, the planar reflectors it shows, each with its reflected
-    // view's begun frame.
-    let mut reflections: Vec<Vec<(Shown, (HistoryFrame, Effective))>> =
-        Vec::with_capacity(views.len());
+    let order = super::order::of(scene, views, shows, order);
+    let renders = |index: usize| order.is_none_or(|order| order.contains(&index));
     let mut primary_effective = None;
     for (index, frame) in views.iter_mut().enumerate() {
-        let mut shows = std::mem::take(&mut shows[index]);
+        let shows = &mut shows[index];
         let settings = settings[index];
         // The view's reflected views: those of the reflectors it shows,
         // and those it showed within the idle period. A view the frame
@@ -127,7 +202,7 @@ pub(super) fn render(
                 (device, queue),
                 shared,
                 frame.view,
-                &shows,
+                shows,
                 (scene, &reflected_settings, full),
             );
             let held = &frame.view.reflected;
@@ -135,7 +210,6 @@ pub(super) fn render(
         }
         if !renders(index) {
             begun.push(None);
-            reflections.push(Vec::new());
             continue;
         }
         // What the view shows, for the stages that mark its surfaces.
@@ -157,32 +231,27 @@ pub(super) fn render(
         let primary = *primary_effective.get_or_insert(effective);
         begun.push(Some((history, effective)));
         let held = &mut frame.view.reflected;
-        reflections.push(
-            shows
-                .into_iter()
-                .filter_map(|shown| {
-                    let reflected = held
-                        .iter_mut()
-                        .find(|held| held.reflector == shown.reflector)?;
-                    let (history, effective) = reflected.view.begin(
-                        device,
-                        shared,
-                        scene,
-                        &shown.input,
-                        &reflected_settings,
-                        false,
-                    );
-                    #[allow(unused_mut)]
-                    let mut effective = secondary(effective, &primary);
-                    // The frame probe observes the views a game lists.
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        effective.frame_probe = false;
-                    }
-                    Some((shown, (history, effective)))
-                })
-                .collect(),
-        );
+        reflections[index].extend(shows.drain(..).filter_map(|shown| {
+            let reflected = held
+                .iter_mut()
+                .find(|held| held.reflector == shown.reflector)?;
+            let (history, effective) = reflected.view.begin(
+                device,
+                shared,
+                scene,
+                &shown.input,
+                &reflected_settings,
+                false,
+            );
+            #[allow(unused_mut)]
+            let mut effective = secondary(effective, &primary);
+            // The frame probe observes the views a game lists.
+            #[cfg(feature = "diagnostics")]
+            {
+                effective.frame_probe = false;
+            }
+            Some((shown, (history, effective)))
+        }));
     }
     let primary_effective = primary_effective.expect("the primary view renders");
     // SMAA's tables, made the first frame a view may run SMAA and shared
@@ -190,7 +259,7 @@ pub(super) fn render(
     // decode takes tens of kilobytes of debug stack (#893). A planning pass
     // makes them as a frame would. Reflected views run no antialiasing
     // (`reflected::settings`).
-    for (frame, begun) in views.iter_mut().zip(&begun) {
+    for (frame, begun) in views.iter_mut().zip(begun.iter()) {
         if let Some((_, effective)) = begun
             && smaa_may_run(effective, frame.view.sizes)
         {
@@ -224,7 +293,6 @@ pub(super) fn render(
     );
     // The render textures the frame's views draw into, whose pictures
     // change with it.
-    let mut pictures: Vec<Option<wgpu::TextureView>> = Vec::new();
     if order.is_some() {
         for (index, frame) in views.iter().enumerate() {
             pictures.push(match frame.output {
@@ -266,8 +334,8 @@ pub(super) fn render(
         begun[0].take().expect("the primary view began"),
         Role::Primary,
     ));
-    let mut listed = 0..views.len();
-    let mut ordered = order.iter().flatten().copied();
+    let mut listed = 0..count;
+    let mut ordered = order.unwrap_or(&[]).iter().copied();
     while let Some(index) = match &order {
         Some(_) => ordered.next(),
         None => listed.next(),
@@ -285,8 +353,8 @@ pub(super) fn render(
         // A planning pass's commands are never submitted.
         let timing = frame.timing.filter(|_| !planning);
         let mut held = std::mem::take(&mut frame.view.reflected);
-        let mut shown_pictures = Vec::new();
-        for (shown, began) in std::mem::take(&mut reflections[index]) {
+        shown_pictures.clear();
+        for (shown, began) in reflections[index].drain(..) {
             let Some(reflected) = held
                 .iter_mut()
                 .find(|held| held.reflector == shown.reflector)
@@ -339,7 +407,7 @@ pub(super) fn render(
             Drawn {
                 input: frame.input,
                 output: Some(output),
-                pictures: &shown_pictures,
+                pictures: shown_pictures,
                 // The planar method's targets and pipeline live as long as
                 // the reflected views it composites.
                 keeps_pictures,
@@ -349,5 +417,4 @@ pub(super) fn render(
             begun,
         );
     }
-    attempt
 }

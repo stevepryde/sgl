@@ -2,6 +2,7 @@
 //! against its views on the CPU: a render texture (a screen) or a planar
 //! reflector (a mirror).
 use super::Scene;
+use crate::content::identity::ModelId;
 use crate::content::material::SurfaceMaterial;
 
 /// A mesh of a visible instance drawn with a material that names `name`.
@@ -23,19 +24,46 @@ impl<K> Named<K> {
     }
 }
 
+/// The surfaces gathered for a frame, and the models drawn with a material
+/// that names something, kept from frame to frame so that gathering
+/// allocates nothing once they have grown (AR-14).
+pub(crate) struct Gathered<K> {
+    pub surfaces: Vec<Named<K>>,
+    models: Vec<ModelId>,
+}
+
+impl<K> Default for Gathered<K> {
+    fn default() -> Self {
+        Self {
+            surfaces: Vec::new(),
+            models: Vec::new(),
+        }
+    }
+}
+
+impl<K> Gathered<K> {
+    /// Empties both lists, keeping their room.
+    pub fn clear(&mut self) {
+        self.surfaces.clear();
+        self.models.clear();
+    }
+}
+
 impl Scene {
-    /// The surfaces whose material `names` something: none without such a
-    /// material. The cull draws a mesh, or the level of detail it chooses
-    /// in its place, by its own bounds, so a surface's hold them all.
-    /// `names` is given a mesh's material and whether its instance draws it
-    /// blended (`Instance::draws_blended`), false where it is asked of a
-    /// material alone.
+    /// The surfaces whose material `names` something, into `gathered`:
+    /// none without such a material. The cull draws a mesh, or the level of
+    /// detail it chooses in its place, by its own bounds, so a surface's
+    /// hold them all. `names` is given a mesh's material and whether its
+    /// instance draws it blended (`Instance::draws_blended`), false where it
+    /// is asked of a material alone.
     pub(crate) fn named_surfaces<K: Copy>(
         &self,
         names: impl Fn(&SurfaceMaterial, bool) -> Option<K>,
-    ) -> Vec<Named<K>> {
+        gathered: &mut Gathered<K>,
+    ) {
+        gathered.clear();
+        let Gathered { surfaces, models } = gathered;
         // The models drawn with a material that names something: few.
-        let mut models = Vec::new();
         for (_, material) in self.materials.slots.iter() {
             if names(&material.values, false).is_some() {
                 for &model in material.users.keys() {
@@ -45,9 +73,8 @@ impl Scene {
                 }
             }
         }
-        let mut surfaces = Vec::new();
         if models.is_empty() {
-            return surfaces;
+            return;
         }
         for (_, instance) in self.instances.slots.iter() {
             if !instance.state.visible || !models.contains(&instance.state.model) {
@@ -80,6 +107,5 @@ impl Scene {
                 });
             }
         }
-        surfaces
     }
 }

@@ -3,6 +3,7 @@
 //! architecture's Scene content, Planar reflector). The scene holds no GPU
 //! state for one: each view that shows a reflector renders its own picture
 //! (the architecture's Frame, "Planar reflections").
+use super::named_surfaces::Gathered;
 use super::slots::Slots;
 use super::{Scene, SceneError};
 use crate::content::identity::PlanarReflectorId;
@@ -74,16 +75,20 @@ pub(crate) type Mirror = super::named_surfaces::Named<PlanarReflectorId>;
 
 impl Scene {
     /// The surfaces that show a planar reflector, which a frame tests
-    /// against its views (`renderer::reflected`): none without a material
-    /// that names one. A mesh of an instance its material override fades is
+    /// against its views (`renderer::reflected`), into `gathered`: none
+    /// without a material that names one. A mesh of an instance its material override fades is
     /// none: drawn blended, it is no surface of the opaque depth, where a
     /// reflector's picture is composed, as a blended material names no
     /// reflector (`SceneError::BlendedPlanarReflector`).
-    pub(crate) fn mirrors(&self) -> Vec<Mirror> {
+    pub(crate) fn mirrors(&self, gathered: &mut Gathered<PlanarReflectorId>) {
         if !self.planar_reflectors.named() {
-            return Vec::new();
+            gathered.clear();
+            return;
         }
-        self.named_surfaces(|material, blended| material.planar_reflector.filter(|_| !blended))
+        self.named_surfaces(
+            |material, blended| material.planar_reflector.filter(|_| !blended),
+            gathered,
+        );
     }
 
     /// Adds a planar reflector: a plane whose materials' surfaces

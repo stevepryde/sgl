@@ -15,7 +15,7 @@
 //! rebuild theirs. What the device cannot hold (its limits, or memory) is
 //! left out and counted (`RayTracingStats`), never reaching wgpu's
 //! validation.
-use crate::content::identity::Identity;
+use crate::content::identity::{Identity, InstanceId};
 use crate::content::instance::Mobility;
 use crate::scene::instances::Instances;
 use crate::scene::models::Models;
@@ -86,20 +86,25 @@ struct TlasEntry {
 /// Orders `entries` so that those the TLAS keeps come first, and returns
 /// how many it keeps: none whose entry `index` is past the 24-bit custom
 /// index, and, where more remain than `capacity`, the nearest the camera by
-/// `distance`, so the farthest are left out.
+/// `distance`, so the farthest are left out. Sorts in place, entries of
+/// equal key by their `index`, so it needs no buffer (AR-14).
 fn keep<T>(
     entries: &mut [T],
     capacity: usize,
     index: impl Fn(&T) -> usize,
     distance: impl Fn(&T) -> f32,
 ) -> usize {
-    entries.sort_by_key(|entry| index(entry) >= CUSTOM_INDICES);
-    let named = entries.partition_point(|entry| index(entry) < CUSTOM_INDICES);
+    let unnamed = |entry: &T| index(entry) >= CUSTOM_INDICES;
+    if entries.iter().any(unnamed) {
+        entries.sort_unstable_by_key(|entry| (unnamed(entry), index(entry)));
+    }
+    let named = entries.partition_point(|entry| !unnamed(entry));
     if named <= capacity {
         return named;
     }
     // Distances are nonnegative, so their bits order as they do.
-    entries[..named].sort_by_cached_key(|entry| distance(entry).max(0.).to_bits());
+    entries[..named]
+        .sort_unstable_by_key(|entry| (distance(entry).max(0.).to_bits(), index(entry)));
     capacity
 }
 
@@ -116,7 +121,7 @@ pub(crate) struct AccelerationStructures {
     blases: Blases,
     tlas: wgpu::Tlas,
     /// Changes whenever `tlas` is replaced, so that a tracing pass's cached
-    /// group binds the TLAS it holds (`CachedGroup::get_with_structures`).
+    /// group binds the TLAS it holds (`CachedGroup::get_from`).
     tlas_generation: u64,
     /// The instances `tlas` can hold, and how many the last frame set.
     capacity: usize,
@@ -125,6 +130,15 @@ pub(crate) struct AccelerationStructures {
     /// the portable walk covers the capture-visible instances it does not.
     holds: Vec<bool>,
     frame: Option<FrameWork>,
+    /// What `prepare` gathers, kept between frames so that it allocates
+    /// nothing once they have grown (AR-14), and emptied after each: the
+    /// traced and the deforming instances, and the instances the TLAS may
+    /// hold.
+    traced: Vec<InstanceId>,
+    deforming: Vec<InstanceId>,
+    held_entries: Vec<TlasEntry>,
+    /// The builds' list of the last committed or skipped frame, empty.
+    spare_builds: Vec<BlasBuild>,
 }
 
 /// The distance from `eye` to the box `bounds`, zero inside it.
@@ -189,6 +203,10 @@ impl AccelerationStructures {
             held: 0,
             holds: Vec::new(),
             frame: None,
+            traced: Vec::new(),
+            deforming: Vec::new(),
+            held_entries: Vec::new(),
+            spare_builds: Vec::new(),
         })
     }
 
@@ -207,13 +225,21 @@ impl AccelerationStructures {
         (entries, eye, form): (usize, Vec3, RayQueryForm),
     ) -> RayTracingStats {
         let limits = device.limits();
-        self.frame = None;
+        // The last frame's builds' list, emptied, for this frame's.
+        let mut builds = match self.frame.take() {
+            Some(frame) => frame.builds,
+            None => std::mem::take(&mut self.spare_builds),
+        };
+        builds.clear();
         self.blases.forget_removed(models, instances, form);
         self.blases.compact(device, queue);
         let mut stats = RayTracingStats::default();
         // The capture-visible instances rays stop at, by what holds them.
-        let mut traced = Vec::new();
-        let mut deforming = Vec::new();
+        let (mut traced, mut deforming, mut held) = (
+            std::mem::take(&mut self.traced),
+            std::mem::take(&mut self.deforming),
+            std::mem::take(&mut self.held_entries),
+        );
         for (id, instance) in instances.slots.iter() {
             let model = models
                 .slots
@@ -231,10 +257,14 @@ impl AccelerationStructures {
                 stats.portable += 1;
             }
         }
-        let mut builds =
-            self.blases
-                .choose_models(device, &limits, models, instances, &traced, (eye, form));
-        let mut held = Vec::with_capacity(traced.len() + deforming.len());
+        self.blases.choose_models(
+            device,
+            &limits,
+            (models, instances),
+            &traced,
+            (eye, form),
+            &mut builds,
+        );
         for &id in &traced {
             let instance = instances.slots.get(id).expect("a live instance");
             let model = instance.state.model;
@@ -295,6 +325,11 @@ impl AccelerationStructures {
             builds,
             encoded: AtomicBool::new(false),
         });
+        // Emptied, so that they hold no BLAS past the frame.
+        traced.clear();
+        deforming.clear();
+        held.clear();
+        (self.traced, self.deforming, self.held_entries) = (traced, deforming, held);
         stats
     }
 
@@ -318,7 +353,10 @@ impl AccelerationStructures {
     /// which chooses it again, so nothing records it against the ray source
     /// as it is now.
     pub fn skip_frame(&mut self) {
-        self.frame = None;
+        if let Some(mut frame) = self.frame.take() {
+            frame.builds.clear();
+            self.spare_builds = frame.builds;
+        }
     }
 
     /// Sets the TLAS's instances to `held`, each named by its entry's
@@ -351,6 +389,9 @@ impl AccelerationStructures {
         let Some(frame) = &self.frame else {
             return;
         };
+        // wgpu takes each build's geometries as a list of their own
+        // (`BlasGeometries`), so a frame that builds a BLAS allocates those
+        // and this list of them; one that builds none allocates neither.
         let entries: Vec<_> = frame
             .builds
             .iter()
@@ -371,7 +412,9 @@ impl AccelerationStructures {
         if let Some(frame) = self.frame.take()
             && frame.encoded.into_inner()
         {
-            self.blases.commit(frame.builds);
+            let mut builds = frame.builds;
+            self.blases.commit(builds.drain(..));
+            self.spare_builds = builds;
         }
     }
 

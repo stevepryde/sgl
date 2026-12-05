@@ -47,7 +47,7 @@ use buffers::{
     CONVERGENCE_SUMS, MOST_MOVING_BOUNDS, UNIFORM_RAYS, UNIFORM_TRACED, VolumeUniform, budget,
     dispatch,
 };
-use frame::{frustum, moving_bounds, rotation};
+use frame::{MovingBounds, frustum, moving_bounds, rotation};
 use glam::{I64Vec3, IVec3};
 #[cfg(feature = "diagnostics")]
 pub use inputs::DynamicGiChanges;
@@ -95,6 +95,8 @@ pub(crate) struct DynamicGi {
     uniform: wgpu::Buffer,
     /// The moving instances' bounds the allocation takes.
     moving_bounds: wgpu::Buffer,
+    /// The bounds a frame writes to `moving_bounds`.
+    moving: MovingBounds,
     stand_in: wgpu::TextureView,
     /// The probes of the last submitted frame that ran the stage, and the
     /// frames since they started before it.
@@ -151,6 +153,7 @@ impl DynamicGi {
                     mapped_at_creation: false,
                 },
             ),
+            moving: MovingBounds::default(),
             stand_in: texture(device, "no dynamic GI probes", [1, 1], layout::FORMAT),
             layouts,
             committed: None,
@@ -333,7 +336,8 @@ impl DynamicGi {
             changed: 0,
             padding_changed: [0; 3],
         };
-        let bounds = moving_bounds(ctx.scene, &placement, camera.eye);
+        moving_bounds(ctx.scene, &placement, camera.eye, &mut self.moving);
+        let bounds = &self.moving.bounds;
         let inputs = Inputs::of(ctx, max_rays);
         let trace_group = trace.paths.group(
             ctx.device,
@@ -360,7 +364,7 @@ impl DynamicGi {
                 ctx.queue,
                 &self.moving_bounds,
                 0,
-                bytemuck::cast_slice(&bounds),
+                bytemuck::cast_slice(bounds),
             );
         }
         crate::counters::write_buffer(ctx.queue, &self.uniform, 0, bytemuck::bytes_of(&uniform));

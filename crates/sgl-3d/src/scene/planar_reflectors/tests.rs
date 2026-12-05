@@ -78,7 +78,9 @@ fn a_material_names_a_live_reflector_and_holds_it() {
         Err(SceneError::BlendedPlanarReflector)
     ));
     assert_eq!(scene.material(material).unwrap(), values);
-    assert!(scene.mirrors().is_empty());
+    let mut mirrors = crate::scene::named_surfaces::Gathered::default();
+    scene.mirrors(&mut mirrors);
+    assert!(mirrors.surfaces.is_empty());
     scene.set_material(&queue, material, named).unwrap();
     assert!(matches!(
         scene.remove_planar_reflector(id),

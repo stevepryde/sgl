@@ -38,6 +38,10 @@ pub(crate) struct Transient {
     pub fog_volume_corners: Vec<[Vec3; 8]>,
     /// The fog volumes as the game gave them.
     fog_volume_list: Vec<FogVolume>,
+    /// The records an update writes, kept between updates so that content
+    /// set every frame allocates nothing once it has grown (AR-14).
+    glow_records: Vec<GlowVertex>,
+    fog_volume_records: Vec<FogVolumeRecord>,
 }
 
 impl Transient {
@@ -70,6 +74,8 @@ impl Transient {
             fog_volumes: fog_volume_buffer(device, 1),
             fog_volume_corners: Vec::new(),
             fog_volume_list: Vec::new(),
+            glow_records: Vec::new(),
+            fog_volume_records: Vec::new(),
         }
     }
 
@@ -112,13 +118,18 @@ impl Transient {
 
     /// Writes accepted volumes into their reserved buffer.
     fn write_fog_volumes(&mut self, queue: &wgpu::Queue, volumes: &[FogVolume]) {
-        let records: Vec<_> = volumes.iter().map(FogVolumeRecord::new).collect();
-        let bytes: &[u8] = bytemuck::cast_slice(&records);
+        let records = &mut self.fog_volume_records;
+        records.clear();
+        records.extend(volumes.iter().map(FogVolumeRecord::new));
+        let bytes: &[u8] = bytemuck::cast_slice(records);
         if !bytes.is_empty() {
             crate::counters::write_buffer(queue, &self.fog_volumes, 0, bytes);
         }
-        self.fog_volume_corners = volumes.iter().map(fog::corners).collect();
-        self.fog_volume_list = volumes.to_vec();
+        self.fog_volume_corners.clear();
+        self.fog_volume_corners
+            .extend(volumes.iter().map(fog::corners));
+        self.fog_volume_list.clear();
+        self.fog_volume_list.extend_from_slice(volumes);
     }
 
     /// Replaces the mist's positions, which a view's buffer of the device's
@@ -129,7 +140,8 @@ impl Transient {
         positions: &[[f32; 3]],
     ) -> Result<(), SceneError> {
         record_bytes::<MistInstance>(positions.len(), device.limits().max_buffer_size)?;
-        self.mist_positions = positions.to_vec();
+        self.mist_positions.clear();
+        self.mist_positions.extend_from_slice(positions);
         Ok(())
     }
 
@@ -161,11 +173,14 @@ impl Transient {
 
     /// Writes accepted vertices into their reserved buffer.
     fn write_glow(&mut self, queue: &wgpu::Queue, vertices: &[Glow]) {
-        let records: Vec<_> = vertices.iter().map(GlowVertex::new).collect();
+        let records = &mut self.glow_records;
+        records.clear();
+        records.extend(vertices.iter().map(GlowVertex::new));
         if !records.is_empty() {
-            crate::counters::write_buffer(queue, &self.glow, 0, bytemuck::cast_slice(&records));
+            crate::counters::write_buffer(queue, &self.glow, 0, bytemuck::cast_slice(records));
         }
-        self.glow_vertices = vertices.to_vec();
+        self.glow_vertices.clear();
+        self.glow_vertices.extend_from_slice(vertices);
     }
 
     pub fn update_heat(
@@ -190,7 +205,8 @@ impl Transient {
         if self.heat_count > 0 {
             crate::counters::write_buffer(queue, &self.heat, 0, bytemuck::cast_slice(vertices));
         }
-        self.heat_vertices = vertices.to_vec();
+        self.heat_vertices.clear();
+        self.heat_vertices.extend_from_slice(vertices);
         Ok(())
     }
 

@@ -46,6 +46,8 @@ mod shader_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod size_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod steady_state_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod view_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod volume_path_tests;
@@ -78,6 +80,10 @@ pub struct Renderer {
     /// attempt and the flag `finish_frame` sets, which each view the frame
     /// rendered holds with its pending render.
     rendered: Option<(u64, Arc<AtomicBool>)>,
+    /// Every such flag made, which a render takes again once neither it nor
+    /// a view holds it any longer, so a render makes none in steady state
+    /// (AR-14).
+    flags: Vec<Arc<AtomicBool>>,
     /// What refreshing a scene's live specular probes holds, from the first
     /// refresh until a frame of a scene without live probes.
     refresh: Option<Box<probe_capture::LiveRefresh>>,
@@ -92,6 +98,7 @@ impl Renderer {
         Self {
             shared: Box::new(Shared::new(device)),
             rendered: None,
+            flags: Vec::new(),
             refresh: None,
             id: crate::scene::next_generation(),
         }
@@ -151,7 +158,9 @@ impl Renderer {
         {
             self.refresh = None;
         }
-        let finished = Arc::new(AtomicBool::new(false));
+        // This render supersedes the last one's frame attempt.
+        self.rendered = None;
+        let finished = self.unheld_flag();
         let attempt = frame::render(
             &mut self.shared,
             (device, queue, encoder),
@@ -249,7 +258,7 @@ impl Renderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("planning pass"),
         });
-        let finished = Arc::new(AtomicBool::new(false));
+        let finished = self.unheld_flag();
         let (jobs, pending) = compiler.plan(|| {
             frame::render(
                 &mut self.shared,
@@ -273,6 +282,18 @@ impl Renderer {
             pending,
             errors: compiler.take_errors(),
         }
+    }
+
+    /// A finished flag no render or view holds, cleared: one made before
+    /// where there is one, else a new one.
+    fn unheld_flag(&mut self) -> Arc<AtomicBool> {
+        if let Some(flag) = self.flags.iter().find(|flag| Arc::strong_count(flag) == 1) {
+            flag.store(false, Ordering::Relaxed);
+            return flag.clone();
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        self.flags.push(flag.clone());
+        flag
     }
 
     /// After the caller submitted the last rendered frame of `scene`: it

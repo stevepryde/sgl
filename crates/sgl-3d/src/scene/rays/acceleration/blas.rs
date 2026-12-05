@@ -277,19 +277,19 @@ impl Blases {
         }
     }
 
-    /// The model BLASes the frame builds under `form`, of the models of the
-    /// instances `traced` whose BLAS is pending (`admit`): never built, or
-    /// built for another geometry or opacity, which re-pends it. A model
-    /// the device cannot hold is left out.
+    /// The model BLASes the frame builds under `form`, into `builds`, of
+    /// the models of the instances `traced` whose BLAS is pending
+    /// (`admit`): never built, or built for another geometry or opacity,
+    /// which re-pends it. A model the device cannot hold is left out.
     pub fn choose_models(
         &mut self,
         device: &wgpu::Device,
         limits: &wgpu::Limits,
-        models: &Models,
-        instances: &Instances,
+        (models, instances): (&Models, &Instances),
         traced: &[InstanceId],
         (eye, form): (Vec3, RayQueryForm),
-    ) -> Vec<BlasBuild> {
+        builds: &mut Vec<BlasBuild>,
+    ) {
         let mut pending: HashMap<ModelId, Pending> = HashMap::new();
         for &id in traced {
             let instance = instances.slots.get(id).expect("a live instance");
@@ -315,7 +315,7 @@ impl Blases {
                     replaced: matches!(built, Some(ModelBlas::Built { .. })),
                 });
         }
-        let mut builds = Vec::new();
+        // None in a frame with no model pending: nothing here allocates.
         let mut held = Vec::with_capacity(pending.len());
         for pending in pending.into_values() {
             let model = models.slots.get(pending.id).expect("a pending model lives");
@@ -335,7 +335,6 @@ impl Blases {
                 None => self.leave_out(id, model),
             }
         }
-        builds
     }
 
     /// Leaves model `id`'s current geometry out of the TLAS.
@@ -464,7 +463,7 @@ impl Blases {
     /// Commits a submitted frame's `builds`: each model's BLAS is built and
     /// queued for compaction, each deforming instance's built as of its
     /// deformation.
-    pub fn commit(&mut self, builds: Vec<BlasBuild>) {
+    pub fn commit(&mut self, builds: impl Iterator<Item = BlasBuild>) {
         for build in builds {
             #[cfg(any(test, feature = "diagnostics"))]
             let triangles = build

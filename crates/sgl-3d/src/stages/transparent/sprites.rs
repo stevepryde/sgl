@@ -273,8 +273,10 @@ pub(crate) struct Sprites {
     /// The view's order of each blended batch it drew in its last frame.
     orders: HashMap<SpriteBatchId, Order>,
     order_layout: Option<wgpu::BindGroupLayout>,
-    /// Kept between frames for its capacity.
+    /// Kept between frames for their capacity: a batch's sprites by order
+    /// key, and their indices in that order.
     indices: Vec<(f32, u32)>,
+    order: Vec<u32>,
 }
 
 impl Sprites {
@@ -334,9 +336,14 @@ impl Sprites {
                     let key = order_key(sprite.position, normal, eye, eye_matters);
                     (key, index as u32)
                 }));
-            self.indices.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let indices: Vec<u32> = self.indices.iter().map(|&(_, index)| index).collect();
-            let bytes: &[u8] = bytemuck::cast_slice(&indices);
+            // Equal keys in the batch's order: each index once, so the sort
+            // needs no merge buffer (AR-14).
+            self.indices
+                .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            self.order.clear();
+            self.order
+                .extend(self.indices.iter().map(|&(_, index)| index));
+            let bytes: &[u8] = bytemuck::cast_slice(&self.order);
             let held = self.orders.remove(&listed.id);
             let (buffer, group) = match held {
                 Some(order) if order.buffer.size() >= bytes.len() as u64 => {
@@ -451,16 +458,12 @@ impl Sprites {
                 },
             })
         };
-        let mut attachments = vec![load(beauty, true)];
-        attachments.extend(
-            temporal_masks
-                .into_iter()
-                .flatten()
-                .map(|mask| load(mask, cleared)),
-        );
+        let (attachments, count) = super::with_masks(load(beauty, true), temporal_masks, |mask| {
+            load(mask, cleared)
+        });
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("masked sprites"),
-            color_attachments: &attachments,
+            color_attachments: &attachments[..count],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &ctx.targets.depth,
                 depth_ops: None,

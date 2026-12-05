@@ -25,6 +25,7 @@ pub(super) struct BatchKey {
 }
 
 /// One instance's draw of one mesh, before merging.
+#[derive(Clone)]
 pub(super) struct InstanceDraw {
     pub key: BatchKey,
     /// Its index ranges in its list's ranges.
@@ -77,6 +78,12 @@ pub(super) struct Batcher {
     bin_keys: FxHashMap<BinKey, u32>,
     /// Each walked model's rank, in the order the walk first met it.
     ranks: FxHashMap<ModelId, u32>,
+    /// A depth sort's keys with each draw's place in the walk, and the
+    /// draws in their sorted order, before they take the walk's place.
+    keyed: Vec<(f32, u32)>,
+    sorted: Vec<InstanceDraw>,
+    /// The bins in their batches' order.
+    bin_order: Vec<u32>,
 }
 
 impl Batcher {
@@ -95,19 +102,26 @@ impl Batcher {
         self.draws.push(draw);
     }
 
-    /// Orders the draws by `key`, ascending and stably.
+    /// Orders the draws by `key`, ascending and stably: equal keys keep
+    /// the walk's order, the sort's tie-break, so the sort needs no merge
+    /// buffer (AR-14).
     pub fn sort_by_depth(&mut self, key: impl Fn(&InstanceDraw) -> f32) {
-        let mut keyed: Vec<_> = self
-            .draws
-            .drain(..)
-            .map(|draw| (key(&draw), draw))
-            .collect();
-        keyed.sort_by(|(a, _), (b, _)| a.total_cmp(b));
-        self.draws.extend(
-            keyed
-                .into_iter()
-                .map(|(depth, draw)| InstanceDraw { depth, ..draw }),
+        self.keyed.clear();
+        self.keyed.extend(
+            self.draws
+                .iter()
+                .enumerate()
+                .map(|(walked, draw)| (key(draw), walked as u32)),
         );
+        self.keyed
+            .sort_unstable_by(|(a, i), (b, j)| a.total_cmp(b).then(i.cmp(j)));
+        self.sorted.clear();
+        self.sorted
+            .extend(self.keyed.iter().map(|&(depth, walked)| InstanceDraw {
+                depth,
+                ..self.draws[walked as usize].clone()
+            }));
+        std::mem::swap(&mut self.draws, &mut self.sorted);
     }
 
     /// Merges each draw into the batch before it where they are equal and
@@ -187,10 +201,12 @@ impl Batcher {
             self.bins[at as usize].count += 1;
             self.bin_of.push(at);
         }
-        let mut order: Vec<u32> = (0..self.bins.len() as u32).collect();
+        let order = &mut self.bin_order;
+        order.clear();
+        order.extend(0..self.bins.len() as u32);
         order.sort_unstable_by_key(|&bin| (self.bins[bin as usize].order, bin));
         let mut start = 0;
-        for &bin in &order {
+        for &bin in order.iter() {
             let bin = &mut self.bins[bin as usize];
             bin.start = start;
             start += bin.count;

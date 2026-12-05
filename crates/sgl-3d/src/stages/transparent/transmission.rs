@@ -12,6 +12,7 @@
 //! It is allocated in the first frame that needs it, and again after a
 //! resize, as heat distortion's snapshot is, and keeps no history.
 use crate::shading::gbuffer::COLOR;
+use crate::view::cached_group::CachedGroup;
 use crate::view::compile::{Creation, Creator};
 use crate::view::targets::{attachment, hold};
 
@@ -38,6 +39,9 @@ pub(crate) struct Transmission {
     downsample: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     levels: Option<Levels>,
+    /// The group binding the composed frame the first level copies, kept
+    /// while the targets keep that frame (AR-14).
+    source: CachedGroup,
 }
 
 /// The copy's texture, every level of it, and for each level but the first
@@ -113,13 +117,23 @@ impl Transmission {
             ..Default::default()
         });
         let levels = None;
+        let source = CachedGroup::new(layout.clone());
         copy.zip(downsample).map(move |(copy, downsample)| Self {
             copy,
             downsample,
             sampler,
             layout,
             levels,
+            source,
         })
+    }
+
+    /// Lets go of the copy and the group binding the composed frame, so
+    /// that the targets a resize replaced live no longer (#1007); the next
+    /// `encode` makes them again.
+    pub fn release(&mut self) {
+        self.levels = None;
+        self.source.forget();
     }
 
     /// Copies `composed` (the composed frame) into the copy's first level and
@@ -137,10 +151,17 @@ impl Transmission {
         let levels = hold(&mut self.levels, Levels::texture, size, || {
             Levels::new(device, layout, sampler, size)
         });
-        // The composed frame is bound afresh each frame, as heat's
-        // snapshot's source is, since the targets may replace it.
-        let source = group(device, layout, sampler, composed);
-        let passes = std::iter::once((&self.copy, &levels.first, &source)).chain(
+        // The composed frame's group is kept while the targets keep it,
+        // and made again when they replace it.
+        let source = self.source.get(
+            device,
+            "transmission copy source",
+            &[
+                (0, wgpu::BindingResource::TextureView(composed)),
+                (1, wgpu::BindingResource::Sampler(sampler)),
+            ],
+        );
+        let passes = std::iter::once((&self.copy, &levels.first, source)).chain(
             levels
                 .further
                 .iter()

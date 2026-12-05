@@ -461,21 +461,21 @@ impl Cull {
         views: &FrameViews,
         timing: Option<&crate::timing::GpuTiming>,
     ) {
-        let slots: Vec<_> = std::iter::once(&views.camera)
-            .chain(&views.cascades[..views.cascade_count])
-            .collect();
-        for slot in &slots {
+        // The camera, then each cascade in use.
+        let slots = || std::iter::once(&views.camera).chain(&views.cascades[..views.cascade_count]);
+        let count = 1 + views.cascade_count;
+        for slot in slots() {
             let started = crate::counters::Moment::now();
             slot.list.encode_reset(encoder);
             slot.culled_since(started);
         }
-        if slots.iter().all(|slot| !slot.list.culls()) {
+        if slots().all(|slot| !slot.list.culls()) {
             return;
         }
-        if self.groups.len() < slots.len() {
-            self.groups.resize_with(slots.len(), || None);
+        if self.groups.len() < count {
+            self.groups.resize_with(count, || None);
         }
-        for (at, slot) in slots.iter().enumerate() {
+        for (at, slot) in slots().enumerate() {
             self.prepare_groups(device, scene, at, slot.list.buffers());
         }
         let Some(early) = self.early.get(compiler, "cull", || {
@@ -495,7 +495,7 @@ impl Cull {
             label: Some("cull"),
             timestamp_writes: timing.and_then(|timing| timing.compute_pass("cull")),
         });
-        for (at, slot) in slots.iter().enumerate() {
+        for (at, slot) in slots().enumerate() {
             if !slot.list.culls() {
                 continue;
             }

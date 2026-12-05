@@ -7,7 +7,7 @@
 use super::ViewData;
 use super::culling::clip_intersects;
 use crate::Scene;
-use crate::content::identity::SpriteBatchId;
+use crate::content::identity::{Identity, SpriteBatchId};
 use crate::content::sprite::SpriteBlend;
 use glam::{Mat4, Vec3};
 
@@ -31,6 +31,8 @@ pub(crate) struct SpriteList {
     /// What masked batches drew that nothing draws now, meeting the clip
     /// volume: where the masked colour pass marks what they may have left.
     pub footprints: Vec<Mark>,
+    /// The blended batches' depths, back to front (`blended_depths`).
+    depths: Vec<f32>,
 }
 
 /// A footprint to mark.
@@ -95,15 +97,23 @@ impl SpriteList {
             });
         }
         // Masked batches first, nearest first, as opaque draws are ordered
-        // for the depth test; then blended ones back to front.
-        self.batches.sort_by(|a, b| {
-            b.masked.cmp(&a.masked).then(if a.masked {
-                b.depth.total_cmp(&a.depth)
-            } else {
-                a.depth.total_cmp(&b.depth)
-            })
+        // for the depth test; then blended ones back to front. Equal depths
+        // keep the scene's order, by index, as listed: a sort that needs
+        // no merge buffer (AR-14).
+        self.batches.sort_unstable_by(|a, b| {
+            b.masked
+                .cmp(&a.masked)
+                .then(if a.masked {
+                    b.depth.total_cmp(&a.depth)
+                } else {
+                    a.depth.total_cmp(&b.depth)
+                })
+                .then(Identity::index(a.id).cmp(&Identity::index(b.id)))
         });
         self.blended = self.batches.partition_point(|batch| batch.masked);
+        self.depths.clear();
+        self.depths
+            .extend(self.batches[self.blended..].iter().map(|batch| batch.depth));
     }
 
     pub fn masked(&self) -> &[ListedBatch] {
@@ -116,7 +126,7 @@ impl SpriteList {
 
     /// The blended batches' depths, back to front: where the blended list
     /// must not merge two draws, so each batch can be drawn between them.
-    pub fn blended_depths(&self) -> impl Iterator<Item = f32> + '_ {
-        self.blended().iter().map(|batch| batch.depth)
+    pub fn blended_depths(&self) -> &[f32] {
+        &self.depths
     }
 }

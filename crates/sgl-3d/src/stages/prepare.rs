@@ -256,7 +256,7 @@ impl Prepare {
             }
         }
         if traced {
-            scene.update_rays(device, queue, input.visibility_mask, self.hardware_rays);
+            scene.update_rays(queue, input.visibility_mask, self.hardware_rays);
         }
     }
 
@@ -453,7 +453,6 @@ impl Prepare {
         } else {
             views.footprints.clear();
         }
-        let barriers: Vec<f32> = views.sprites.blended_depths().collect();
         views.blended.build(
             &mut views.instances,
             scene,
@@ -462,7 +461,7 @@ impl Prepare {
             Population::Blended {
                 lod,
                 cull,
-                barriers: &barriers,
+                barriers: views.sprites.blended_depths(),
             },
         );
         let cascades = shadow.cascades.as_slice().iter();

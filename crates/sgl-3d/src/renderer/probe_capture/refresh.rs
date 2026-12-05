@@ -104,7 +104,8 @@ impl Renderer {
     /// faces and cascades draw with): none once [`Self::compile`] has
     /// readied a frame of the scene with `view` first and its jobs have
     /// run, since it plans a refresh of each live probe. A refresh of a warmed
-    /// probe creates only each face's two bind groups. It submits its own
+    /// probe creates nothing: `view` keeps each face's two bind groups from
+    /// one refresh to the next. It submits its own
     /// commands; pass a `timing` begun for the frame to time its passes
     /// (`probe refresh shadows`, `probe refresh faces`, `probe refresh
     /// filter`).
@@ -281,6 +282,8 @@ impl Renderer {
                 |_, _| {},
             );
         }
+        // The faces' groups bound this pass's own views, which it drops.
+        view.bindings.forget_refresh_groups();
     }
 }
 

@@ -142,8 +142,8 @@ impl GpuTiming {
         let _ = device.poll(wgpu::PollType::Poll);
         // An encoder abandoned before submission leaves its queries unwritten.
         self.recording = None;
-        let mut order: Vec<usize> = (0..SLOTS).collect();
-        order.sort_by_key(|&index| self.slots[index].frame);
+        let mut order: [usize; SLOTS] = std::array::from_fn(|index| index);
+        order.sort_unstable_by_key(|&index| (self.slots[index].frame, index));
         let mut encoder = None;
         for index in order {
             let slot = &mut self.slots[index];
@@ -265,12 +265,14 @@ impl GpuTiming {
         let Some(index) = self.recording.take() else {
             return;
         };
-        let names = std::mem::take(self.names.get_mut());
-        if names.is_empty() {
+        if self.names.get_mut().is_empty() {
             return;
         }
         let slot = &mut self.slots[index];
-        slot.names = names;
+        // The slot's old list, emptied, records the next frame's passes, so
+        // the lists keep their room (AR-14).
+        std::mem::swap(&mut slot.names, self.names.get_mut());
+        self.names.get_mut().clear();
         slot.frame = self.frame;
         slot.state = State::Running;
         slot.signal.store(PENDING, Ordering::Release);

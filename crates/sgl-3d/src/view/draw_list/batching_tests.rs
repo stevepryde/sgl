@@ -285,3 +285,55 @@ fn draws_merge_only_with_the_same_mobility() {
         "merged where adjacent"
     );
 }
+
+// Plausible defect: the blended list's depth sort, which keeps no merge
+// buffer (AR-14), reorders draws of equal depth, so coplanar blended
+// surfaces swap from frame to frame. The oracle is the standard library's
+// stable sort of the same draws: equal depths keep the walk's order.
+#[test]
+fn equal_depths_keep_the_walks_order() {
+    let key = BatchKey {
+        variant: Variant {
+            uv1: 0,
+            transformed: 0,
+            occlusion_specular: false,
+            cull: Cull::Back,
+            alpha: Alpha::Blend,
+            deformed: false,
+            shader_sampled: 0,
+        },
+        material: MaterialId::issue(0, 1),
+        geometry: Geometry::Clusters {
+            model: ModelId::issue(0, 1),
+            mesh: 0,
+        },
+        mobility: Mobility::Static,
+    };
+    // 200 draws over five depths, in a scrambled walk.
+    let depths: Vec<f32> = (0..200u32)
+        .map(|object| ((object * 7) % 5) as f32)
+        .collect();
+    let mut batcher = Batcher::default();
+    for (object, &depth) in depths.iter().enumerate() {
+        batcher.push(InstanceDraw {
+            key,
+            ranges: object..object + 1,
+            instance: DrawInstance {
+                object: object as u32,
+                ..Zeroable::zeroed()
+            },
+            order: (0, 0),
+            depth,
+        });
+    }
+    batcher.sort_by_depth(|draw| draw.depth);
+    let ranges: Vec<_> = (0..200u32)
+        .map(|object| object * 3..object * 3 + 3)
+        .collect();
+    let (mut batches, mut instances) = (Vec::new(), Vec::new());
+    batcher.merge_adjacent((&ranges, &mut batches, &mut instances), &[]);
+    let sorted: Vec<u32> = instances.iter().map(|drawn| drawn.object).collect();
+    let mut expected: Vec<u32> = (0..200).collect();
+    expected.sort_by(|&a, &b| depths[a as usize].total_cmp(&depths[b as usize]));
+    assert_eq!(sorted, expected);
+}

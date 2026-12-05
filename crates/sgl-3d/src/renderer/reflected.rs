@@ -160,27 +160,30 @@ fn in_front(plane: Vec4, eye: Vec3) -> bool {
 /// shows the first 255 that pass (`planar_coverage::PLACES`). A view whose
 /// projection is not a perspective one shows none: the picture's lookup
 /// and its clip take a view ray from the eye. `held` gives the size of the
-/// picture the view holds for a reflector.
+/// picture the view holds for a reflector. Into `shown`, cleared first,
+/// with the reflectors tested gathered in `tested`: both kept by the
+/// caller from frame to frame (AR-14).
 pub(super) fn shown(
     scene: &Scene,
     mirrors: &[Mirror],
     (input, settings, render): (&FrameInput, &Settings, [u32; 2]),
     held: impl Fn(PlanarReflectorId) -> Option<[u32; 2]>,
-) -> Vec<Shown> {
-    let mut shown: Vec<Shown> = Vec::new();
+    (shown, tested): (&mut Vec<Shown>, &mut Vec<PlanarReflectorId>),
+) {
+    shown.clear();
+    tested.clear();
     let Some(scale) = settings.planar_reflections.scale() else {
-        return shown;
+        return;
     };
     let camera = &input.camera;
     if mirrors.is_empty()
         || render.contains(&0)
         || !super::effective::perspective(camera.projection)
     {
-        return shown;
+        return;
     }
     let widen = crate::view::culling::widening(render);
     let widened = Mat4::from_scale(widen.extend(1.)) * camera.projection * camera.view;
-    let mut tested: Vec<PlanarReflectorId> = Vec::new();
     for mirror in mirrors {
         // The places the planar coverage mask holds.
         if shown.len() == crate::shading::planar_coverage::PLACES {
@@ -235,7 +238,6 @@ pub(super) fn shown(
             },
         });
     }
-    shown
 }
 
 /// How many frames a view keeps a reflector's reflected view after the
@@ -270,7 +272,11 @@ pub(super) fn keep(
     shows: &[Shown],
     (scene, settings, full): (&Scene, &Settings, Option<[u32; 2]>),
 ) {
-    let mut held = std::mem::take(&mut view.reflected);
+    // The views it held, and the spare list, empty, as the views it holds
+    // from now on: so the lists trade places each frame and neither grows
+    // again (AR-14).
+    let mut held = std::mem::take(&mut view.reflected_spare);
+    std::mem::swap(&mut held, &mut view.reflected);
     for shown in shows {
         let reflected = match held
             .iter()
@@ -307,7 +313,7 @@ pub(super) fn keep(
     // programs, their picture's targets and their shadow maps released the
     // first frame they are not shown, since those take about a millisecond
     // to make again where the view takes 8 to 15 (D-77).
-    for mut reflected in held {
+    for mut reflected in held.drain(..) {
         reflected.idle += 1;
         let kept = full == Some(reflected.full)
             && reflected.idle <= REFLECTED_VIEW_IDLE_FRAMES
@@ -321,4 +327,5 @@ pub(super) fn keep(
         }
         view.reflected.push(reflected);
     }
+    view.reflected_spare = held;
 }

@@ -1977,8 +1977,8 @@ match renderer.refresh_specular_probe(
   live probe through its first view from where the probe is, so after its
   jobs a first refresh through that view creates none; without it the
   first refresh creates them on its thread. A refresh of a warmed probe creates no
-  buffer, texture or pipeline: only each face's two bind groups, which bind
-  what may change between calls. Pass a `GpuTiming` begun for the frame as
+  buffer, texture, pipeline or bind group: `view` keeps each face's two
+  groups while what they bind is unchanged. Pass a `GpuTiming` begun for the frame as
   `timing` to see its passes (`probe refresh shadows`, `probe refresh
   faces`, `probe refresh filter`).
   `examples/sgl-3d/examples/live_probe.rs` is a moving object reflected by a

@@ -290,13 +290,17 @@ impl Transparent {
     }
 
     /// Rebinds the depth the glow reads, beside the frame's `exposure`, and
-    /// lets go of the heat's snapshot and the targets its group binds.
+    /// lets go of the heat's snapshot, the transmission copy and the targets
+    /// their groups bind.
     pub fn resize(&mut self, device: &wgpu::Device, targets: &SharedTargets) {
         if let (Some(effects), Some(group)) = (self.glow.ready(), &mut self.glow_group) {
             *group = effects.depth_group(device, &targets.depth, &self.exposure);
         }
         if let Some(heat) = self.heat.ready_mut() {
             heat.release();
+        }
+        if let Some(transmission) = self.transmission.ready_mut() {
+            transmission.release();
         }
         // The blended draws' groups and the volume layers' bind the depth
         // the resize replaced (#1007).
@@ -393,18 +397,13 @@ impl Transparent {
             })
             .flatten();
         if draw || (temporal_masks.is_some() && !cleared) {
-            let mut color = attachment(beauty).unwrap();
-            color.ops.load = wgpu::LoadOp::Load;
-            let mut attachments = vec![Some(color)];
-            attachments.extend(
-                temporal_masks
-                    .into_iter()
-                    .flatten()
-                    .map(|mask| loaded(attachment(mask), cleared)),
-            );
+            let (attachments, count) =
+                with_masks(loaded(attachment(beauty), true), temporal_masks, |mask| {
+                    loaded(attachment(mask), cleared)
+                });
             let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("additive effects"),
-                color_attachments: &attachments,
+                color_attachments: &attachments[..count],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &targets.depth,
                     depth_ops: None,
@@ -605,17 +604,13 @@ impl Transparent {
         group: Option<&wgpu::BindGroup>,
         sprites: &sprites::Sprites,
     ) {
-        let color = loaded(attachment(beauty), true);
-        let mut attachments = vec![color];
-        attachments.extend(
-            temporal_masks
-                .into_iter()
-                .flatten()
-                .map(|mask| loaded(attachment(mask), cleared)),
-        );
+        let (attachments, count) =
+            with_masks(loaded(attachment(beauty), true), temporal_masks, |mask| {
+                loaded(attachment(mask), cleared)
+            });
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("blended surfaces"),
-            color_attachments: &attachments,
+            color_attachments: &attachments[..count],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &ctx.targets.depth,
                 depth_ops: None,
@@ -771,6 +766,20 @@ mod transmission_tests;
 mod writers_tests;
 
 /// `target`, keeping what it holds when `load`.
+/// A pass's colour attachments, on the stack (AR-14), and how many it
+/// has: `first`, then the temporal `masks` as `mask` attaches each, where
+/// the pass writes them.
+fn with_masks<'a>(
+    first: Option<wgpu::RenderPassColorAttachment<'a>>,
+    masks: Option<&'a [wgpu::TextureView; 2]>,
+    mask: impl Fn(&'a wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'a>>,
+) -> ([Option<wgpu::RenderPassColorAttachment<'a>>; 3], usize) {
+    match masks {
+        Some([reactive, composition]) => ([first, mask(reactive), mask(composition)], 3),
+        None => ([first, None, None], 1),
+    }
+}
+
 fn loaded(
     mut target: Option<wgpu::RenderPassColorAttachment<'_>>,
     load: bool,

@@ -318,36 +318,60 @@ impl Renderer {
             sky.as_ref().map(|[sky_view, atlas]| [sky_view, atlas]),
         );
         // Surfaces here sample the installed probes (surface.wgsl).
-        let probes = scene
-            .specular_probes()
-            .unwrap_or(&view.bindings.empty_probes);
+        let dynamic_gi = dynamic_gi.map(|(_, probes)| probes).or_else(|| {
+            self.shared
+                .dynamic_gi
+                .as_ref()
+                .map(crate::stages::dynamic_gi::DynamicGi::stand_in)
+        });
         for face in &views.faces {
-            let lit = view.bindings.lit_group(
-                device,
-                scene,
-                &environment,
-                [views.face_view(*face), &views.frame],
-                probes,
-                views.clusters.buffer(),
-                match (&local, &frame_records) {
-                    (Some(local), _) => view.bindings.static_local_shadows(&local.records),
-                    (None, Some(records)) => view.bindings.frame_local_shadows(records),
-                    (None, None) => view.bindings.local_shadows(),
-                },
-                dynamic_gi.map(|(_, probes)| probes).or_else(|| {
-                    self.shared
-                        .dynamic_gi
-                        .as_ref()
-                        .map(crate::stages::dynamic_gi::DynamicGi::stand_in)
-                }),
-            );
-            let unlit = view.bindings.unlit_group(
-                device,
-                scene,
-                &environment,
-                views.face_view(*face),
-                &views.frame,
-            );
+            let buffers = [views.face_view(*face), &views.frame];
+            // A live refresh keeps each face's groups across its calls; a
+            // bake's and a planning capture's views are their own, so their
+            // groups are too.
+            let made;
+            let probes = || {
+                scene
+                    .specular_probes()
+                    .unwrap_or(&view.bindings.empty_probes)
+            };
+            let [lit, unlit] = match (&local, &frame_records) {
+                (None, Some(records)) => view.bindings.refresh_groups(
+                    device,
+                    face.face as usize,
+                    scene,
+                    &environment,
+                    buffers,
+                    views.clusters.buffer(),
+                    records,
+                    dynamic_gi,
+                ),
+                _ => {
+                    made = [
+                        view.bindings.lit_group(
+                            device,
+                            scene,
+                            &environment,
+                            buffers,
+                            probes(),
+                            views.clusters.buffer(),
+                            match &local {
+                                Some(local) => view.bindings.static_local_shadows(&local.records),
+                                None => view.bindings.local_shadows(),
+                            },
+                            dynamic_gi,
+                        ),
+                        view.bindings.unlit_group(
+                            device,
+                            scene,
+                            &environment,
+                            views.face_view(*face),
+                            &views.frame,
+                        ),
+                    ];
+                    [&made[0], &made[1]]
+                }
+            };
             view.opaque.encode_capture(
                 &self.shared.compiler,
                 encoder,
@@ -355,8 +379,8 @@ impl Renderer {
                 &mut self.shared.pipelines,
                 (&views.lists[face.list], &views.instances),
                 target,
-                &unlit,
-                &lit,
+                unlit,
+                lit,
                 timing,
             );
             face_done(encoder, face.face);

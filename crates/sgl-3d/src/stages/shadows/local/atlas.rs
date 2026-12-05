@@ -143,8 +143,10 @@ impl Atlas {
         let largest = quadrant_size / smallest_subdivision;
         let wanted = (quadrant_size as f32 * coverage.max(0.)).min(largest as f32) as u32;
         let desired_fit = wanted.next_power_of_two().min(largest);
-        // The quadrants it fits, and the best size among them.
-        let mut valid = Vec::with_capacity(4);
+        // The quadrants it fits, and the best size among them: at most the
+        // four, on the stack (AR-14).
+        let mut quadrants = [0; 4];
+        let mut fits = 0;
         let mut best_size = None;
         let mut best_subdivision = None;
         for &quadrant in &self.size_order {
@@ -153,7 +155,8 @@ impl Atlas {
             if best_size.is_some_and(|best| max_fit > best) {
                 break;
             }
-            valid.push(quadrant);
+            quadrants[fits] = quadrant;
+            fits += 1;
             best_subdivision = Some(subdivision);
             if max_fit >= desired_fit {
                 best_size = Some(max_fit);
@@ -173,7 +176,8 @@ impl Atlas {
                 old_subdivision = Some(SUBDIVISIONS[old.quadrant]);
             }
         }
-        let Some((quadrant, first)) = self.find(&valid, faces, old_subdivision, frame) else {
+        let Some((quadrant, first)) = self.find(&quadrants[..fits], faces, old_subdivision, frame)
+        else {
             return match old {
                 Some(old) if old.count == faces => Some(self.placement(old)),
                 Some(old) => {

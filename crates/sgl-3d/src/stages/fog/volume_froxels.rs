@@ -37,12 +37,16 @@ const MARGIN: f32 = 0.01;
 /// buffer the injection binds.
 pub(super) struct ReachedFroxels {
     pub(super) buffer: wgpu::Buffer,
+    /// A frame's froxels, kept between frames so that a frame allocates
+    /// nothing once it has grown (AR-14).
+    reached: Vec<FogVolumeFroxels>,
 }
 
 impl ReachedFroxels {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         Self {
             buffer: buffer(device, 0),
+            reached: Vec::new(),
         }
     }
 
@@ -58,12 +62,13 @@ impl ReachedFroxels {
         view_from_world: Mat4,
         froxel_volume: &FroxelVolumeUniform,
     ) -> u32 {
-        let reached = reached(corners, view_from_world, froxel_volume);
+        let reached = &mut self.reached;
+        gather(corners, view_from_world, froxel_volume, reached);
         if size_of_val(reached.as_slice()) as u64 > self.buffer.size() {
             self.buffer = buffer(device, reached.len());
         }
         if !reached.is_empty() {
-            crate::counters::write_buffer(queue, &self.buffer, 0, bytemuck::cast_slice(&reached));
+            crate::counters::write_buffer(queue, &self.buffer, 0, bytemuck::cast_slice(reached));
         }
         reached.len() as u32
     }
@@ -73,26 +78,29 @@ impl ReachedFroxels {
 /// each of the boxes with world corners `corners` reaches, in their order,
 /// for at most the first `MOST_VOLUMES` that reach any; none for a box
 /// behind the camera, beyond the volume, or wholly in front of the camera
-/// and beside the frame.
-fn reached(
+/// and beside the frame. Into `reached`, emptied first.
+fn gather(
     corners: &[[Vec3; 8]],
     view_from_world: Mat4,
     froxel_volume: &FroxelVolumeUniform,
-) -> Vec<FogVolumeFroxels> {
-    corners
-        .iter()
-        .enumerate()
-        .filter_map(|(volume, corners)| {
-            let [first, last] = bounds(corners, view_from_world, froxel_volume)?;
-            Some(FogVolumeFroxels {
-                first,
-                volume: volume as u32,
-                last,
-                padding: 0,
+    reached: &mut Vec<FogVolumeFroxels>,
+) {
+    reached.clear();
+    reached.extend(
+        corners
+            .iter()
+            .enumerate()
+            .filter_map(|(volume, corners)| {
+                let [first, last] = bounds(corners, view_from_world, froxel_volume)?;
+                Some(FogVolumeFroxels {
+                    first,
+                    volume: volume as u32,
+                    last,
+                    padding: 0,
+                })
             })
-        })
-        .take(MOST_VOLUMES)
-        .collect()
+            .take(MOST_VOLUMES),
+    );
 }
 
 /// The first and last froxels a box with world corners `corners` reaches:
@@ -222,7 +230,13 @@ mod tests {
             corners(Vec3::new(1.5, -1., 0.), Vec3::new(1., 1., 12.)),
             corners(in_view, Vec3::splat(2.)),
         ];
-        let reached = reached(&boxes, world_from_camera.inverse(), &froxel_volume);
+        let mut reached = Vec::new();
+        gather(
+            &boxes,
+            world_from_camera.inverse(),
+            &froxel_volume,
+            &mut reached,
+        );
         assert_eq!(
             reached
                 .iter()

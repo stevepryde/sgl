@@ -281,9 +281,9 @@ impl Scene {
         replacing: Option<LightId>,
     ) -> Result<Option<super::decal_atlas::AtlasLayout>, SceneError> {
         validate(light)?;
-        let adding: Vec<_> = cookie_key(light).into_iter().collect();
-        self.decals.validate_images(&adding)?;
-        self.place_atlas(&adding, None, replacing)
+        let adding = cookie_key(light);
+        self.decals.validate_images(adding.as_slice())?;
+        self.place_atlas(adding.as_slice(), None, replacing)
     }
 
     /// Counts `light` among the lights, once more or once less.

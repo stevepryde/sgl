@@ -171,8 +171,7 @@ impl Fixture {
             self.instances.set(pose.id as usize, model, pose.world);
             moving.push(bounded(pose.id as usize, bounds, pose.world));
         }
-        self.instances
-            .update(device, queue, &self.rays, None, &mut moving);
+        self.instances.update(queue, &self.rays, None, &mut moving);
     }
 
     /// Hangs fixture model `model` on the BVH at source word `root`, which

@@ -11,6 +11,7 @@ use crate::scene::environments::Environments;
 use crate::scene::probes::UploadedProbes;
 use crate::shading;
 use crate::shading::bind::{LitLayout, group0};
+use crate::view::cached_group::CachedGroup;
 use crate::{Scene, shading::uniforms::FrameUniform};
 use bytemuck::Zeroable;
 
@@ -205,6 +206,9 @@ pub(crate) struct FrameBindings {
     camera_view: wgpu::Buffer,
     cascades: [wgpu::BindGroup; super::cascades::MAX_SHADOW_CASCADES],
     groups: Option<SceneGroups>,
+    /// Each live probe refresh face's lit and unlit groups
+    /// (`refresh_groups`).
+    refresh: [[CachedGroup; 2]; 6],
 }
 
 impl FrameBindings {
@@ -255,6 +259,12 @@ impl FrameBindings {
             camera_view: views.camera.buffer.clone(),
             cascades,
             groups: None,
+            refresh: std::array::from_fn(|_| {
+                [
+                    CachedGroup::new(layouts.lit.layout.clone()),
+                    CachedGroup::new(layouts.unlit.clone()),
+                ]
+            }),
         }
     }
 
@@ -265,6 +275,7 @@ impl FrameBindings {
     pub fn release_shadow_maps(&mut self, shadows: ShadowMaps) {
         self.shadow_maps = shadows;
         self.groups = None;
+        self.forget_refresh_groups();
     }
 
     /// Rebuilds the camera's groups when `scene` is another scene, has
@@ -407,15 +418,6 @@ impl FrameBindings {
         }
     }
 
-    /// The frame's local-light shadows as `records` place them: what a live
-    /// probe's refresh samples (`shadows::local::Local::refresh_records`).
-    pub fn frame_local_shadows<'a>(&'a self, records: &'a wgpu::Buffer) -> LocalShadows<'a> {
-        LocalShadows {
-            atlas: &self.shadow_maps.local_atlas,
-            records,
-        }
-    }
-
     /// The local-light shadows' static layers, placed by `records`: what
     /// probe captures and ray hits sample.
     pub fn static_local_shadows<'a>(&'a self, records: &'a wgpu::Buffer) -> LocalShadows<'a> {
@@ -436,85 +438,22 @@ impl FrameBindings {
         device: &wgpu::Device,
         scene: &Scene,
         environment: &EnvironmentViews,
-        [view, frame]: [&wgpu::Buffer; 2],
+        buffers: [&wgpu::Buffer; 2],
         probes: &UploadedProbes,
         clusters: &wgpu::Buffer,
         local: LocalShadows<'_>,
         dynamic_gi: Option<&wgpu::TextureView>,
     ) -> wgpu::BindGroup {
-        let environments = &scene.environments;
-        let baked = &scene.static_lighting;
-        let texture = |binding, view| wgpu::BindGroupEntry {
-            binding,
-            resource: wgpu::BindingResource::TextureView(view),
-        };
-        let [view_entry, frame_entry] = shading::bind::uniforms(view, frame);
-        let entries = [
-            view_entry,
-            frame_entry,
-            texture(group0::STATIC_IRRADIANCE_ATLAS, &baked.atlas.irradiance),
-            texture(group0::STATIC_DIRECTION_ATLAS, &baked.atlas.direction),
-            texture(group0::STATIC_LIGHTMAP, &baked.lightmap.irradiance),
-            texture(group0::STATIC_LIGHTMAP_DIRECTION, &baked.lightmap.direction),
-            wgpu::BindGroupEntry {
-                binding: group0::BAKED_SAMPLER,
-                resource: wgpu::BindingResource::Sampler(&baked.sampler),
-            },
-            texture(
-                group0::DIRECTIONAL_SHADOW_MAP,
-                &self.shadow_maps.directional,
-            ),
-            texture(group0::LOCAL_SHADOW_ATLAS, local.atlas),
-            wgpu::BindGroupEntry {
-                binding: group0::LOCAL_SHADOWS,
-                resource: local.records.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: group0::SHADOW_SAMPLER,
-                resource: wgpu::BindingResource::Sampler(&self.shadow_maps.sampler),
-            },
-            texture(group0::ENVIRONMENT_MAP, &environment.pmrem),
-            wgpu::BindGroupEntry {
-                binding: group0::ENVIRONMENT_SAMPLER,
-                resource: wgpu::BindingResource::Sampler(&environments.sampler),
-            },
-            texture(group0::LOOKUP_TABLES, &scene.lookup_tables),
-            wgpu::BindGroupEntry {
-                binding: group0::LIGHTS,
-                resource: scene.lights.buffer().as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: group0::CLUSTERS,
-                resource: clusters.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: group0::DECALS,
-                resource: scene.decals.buffer().as_entire_binding(),
-            },
-            texture(group0::DECAL_ATLAS, &scene.decals.atlas.view),
-            wgpu::BindGroupEntry {
-                binding: group0::DECAL_SAMPLER,
-                resource: wgpu::BindingResource::Sampler(&scene.decals.sampler),
-            },
-            texture(group0::BAKED, &probes.view),
-            wgpu::BindGroupEntry {
-                binding: group0::COLLECTION,
-                resource: probes.metadata.as_entire_binding(),
-            },
-            texture(group0::FOG_VOLUME, &self.fog.0),
-            wgpu::BindGroupEntry {
-                binding: group0::FOG_SAMPLER,
-                resource: wgpu::BindingResource::Sampler(&self.fog.1),
-            },
-            texture(group0::IRRADIANCE_VOLUME, scene.irradiance_cells.view()),
-        ];
-        let entries: Vec<_> = entries
-            .into_iter()
-            .chain(dynamic_gi.map(|view| texture(group0::DYNAMIC_GI_PROBES, view)))
-            .filter(|entry| group0::tier(entry.binding) <= self.lit.tier)
+        let entries = lit_entries(
+            (&self.shadow_maps, &self.fog),
+            (scene, environment, buffers, probes),
+            (clusters, local, dynamic_gi),
+        );
+        let entries: Vec<_> = present(&entries, self.lit.tier)
+            .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
             .collect();
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scene lighting and local environment"),
+            label: Some(LIT_LABEL),
             layout: &self.lit.layout,
             entries: &entries,
         })
@@ -530,31 +469,61 @@ impl FrameBindings {
         view: &wgpu::Buffer,
         frame: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
-        let environments = &scene.environments;
-        let texture = |binding, view| wgpu::BindGroupEntry {
-            binding,
-            resource: wgpu::BindingResource::TextureView(view),
-        };
-        let [view_entry, frame_entry] = shading::bind::uniforms(view, frame);
+        let entries = unlit_entries(&self.fog, scene, environment, [view, frame]);
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sky and transient frame"),
+            label: Some(UNLIT_LABEL),
             layout: &self.unlit,
-            entries: &[
-                view_entry,
-                frame_entry,
-                texture(group0::BACKDROP_MAP, &environment.backdrop),
-                texture(group0::ENVIRONMENT_MAP, &environment.pmrem),
-                wgpu::BindGroupEntry {
-                    binding: group0::ENVIRONMENT_SAMPLER,
-                    resource: wgpu::BindingResource::Sampler(&environments.sampler),
-                },
-                texture(group0::FOG_VOLUME, &self.fog.0),
-                wgpu::BindGroupEntry {
-                    binding: group0::FOG_SAMPLER,
-                    resource: wgpu::BindingResource::Sampler(&self.fog.1),
-                },
-            ],
+            entries: &entries.map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource }),
         })
+    }
+
+    /// Live probe refresh face `face`'s lit and unlit groups, as
+    /// `lit_group` and `unlit_group` make them over the face's `buffers`
+    /// (its view, then the frame), with the scene's installed probes and
+    /// the frame's local-light shadow atlas placed by the refresh's
+    /// `records`: kept while they bind the
+    /// same resources, so a warmed refresh makes none (AR-14).
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_groups(
+        &mut self,
+        device: &wgpu::Device,
+        face: usize,
+        scene: &Scene,
+        environment: &EnvironmentViews,
+        buffers: [&wgpu::Buffer; 2],
+        clusters: &wgpu::Buffer,
+        records: &wgpu::Buffer,
+        dynamic_gi: Option<&wgpu::TextureView>,
+    ) -> [&wgpu::BindGroup; 2] {
+        let probes = scene.specular_probes().unwrap_or(&self.empty_probes);
+        // The frame's local-light shadows as `records` place them
+        // (`shadows::local::Local::refresh_records`).
+        let local = LocalShadows {
+            atlas: &self.shadow_maps.local_atlas,
+            records,
+        };
+        let lit = lit_entries(
+            (&self.shadow_maps, &self.fog),
+            (scene, environment, buffers, probes),
+            (clusters, local, dynamic_gi),
+        );
+        let unlit = unlit_entries(&self.fog, scene, environment, buffers);
+        let [lit_group, unlit_group] = &mut self.refresh[face];
+        [
+            lit_group.get_from(device, LIT_LABEL, present(&lit, self.lit.tier), None),
+            unlit_group.get(device, UNLIT_LABEL, &unlit),
+        ]
+    }
+
+    /// Lets go of the live probe refresh faces' groups and what they bind,
+    /// so that the targets and maps a resize or release replaced live no
+    /// longer (#1007); the next refresh makes them again.
+    pub fn forget_refresh_groups(&mut self) {
+        for groups in &mut self.refresh {
+            for group in groups {
+                group.forget();
+            }
+        }
     }
 
     /// A shadow group 0: `view` and `frame`.
@@ -570,4 +539,99 @@ impl FrameBindings {
             entries: &shading::bind::uniforms(view, frame),
         })
     }
+}
+
+/// Lit group 0's label.
+const LIT_LABEL: &str = "scene lighting and local environment";
+/// Unlit group 0's label.
+const UNLIT_LABEL: &str = "sky and transient frame";
+
+/// Every entry a lit group 0 may bind, a tier's or not, the dynamic GI
+/// probes where given: the shadow maps and fog volume, `scene`'s
+/// lighting, decals and irradiance volume, `environment`'s atlas, the
+/// `buffers` (the view, then the frame), `probes`, `clusters`, the `local`
+/// shadows and the `dynamic_gi` probes. `present` gives those a tier binds.
+fn lit_entries<'a>(
+    (shadow_maps, fog): (&'a ShadowMaps, &'a (wgpu::TextureView, wgpu::Sampler)),
+    (scene, environment, [view, frame], probes): (
+        &'a Scene,
+        &'a EnvironmentViews,
+        [&'a wgpu::Buffer; 2],
+        &'a UploadedProbes,
+    ),
+    (clusters, local, dynamic_gi): (
+        &'a wgpu::Buffer,
+        LocalShadows<'a>,
+        Option<&'a wgpu::TextureView>,
+    ),
+) -> [Option<(u32, wgpu::BindingResource<'a>)>; 25] {
+    let environments = &scene.environments;
+    let baked = &scene.static_lighting;
+    let texture = |binding, view| Some((binding, wgpu::BindingResource::TextureView(view)));
+    let sampler = |binding, sampler| Some((binding, wgpu::BindingResource::Sampler(sampler)));
+    let buffer = |binding, buffer: &'a wgpu::Buffer| Some((binding, buffer.as_entire_binding()));
+    [
+        buffer(group0::VIEW, view),
+        buffer(group0::FRAME, frame),
+        texture(group0::STATIC_IRRADIANCE_ATLAS, &baked.atlas.irradiance),
+        texture(group0::STATIC_DIRECTION_ATLAS, &baked.atlas.direction),
+        texture(group0::STATIC_LIGHTMAP, &baked.lightmap.irradiance),
+        texture(group0::STATIC_LIGHTMAP_DIRECTION, &baked.lightmap.direction),
+        sampler(group0::BAKED_SAMPLER, &baked.sampler),
+        texture(group0::DIRECTIONAL_SHADOW_MAP, &shadow_maps.directional),
+        texture(group0::LOCAL_SHADOW_ATLAS, local.atlas),
+        buffer(group0::LOCAL_SHADOWS, local.records),
+        sampler(group0::SHADOW_SAMPLER, &shadow_maps.sampler),
+        texture(group0::ENVIRONMENT_MAP, &environment.pmrem),
+        sampler(group0::ENVIRONMENT_SAMPLER, &environments.sampler),
+        texture(group0::LOOKUP_TABLES, &scene.lookup_tables),
+        buffer(group0::LIGHTS, scene.lights.buffer()),
+        buffer(group0::CLUSTERS, clusters),
+        buffer(group0::DECALS, scene.decals.buffer()),
+        texture(group0::DECAL_ATLAS, &scene.decals.atlas.view),
+        sampler(group0::DECAL_SAMPLER, &scene.decals.sampler),
+        texture(group0::BAKED, &probes.view),
+        buffer(group0::COLLECTION, &probes.metadata),
+        texture(group0::FOG_VOLUME, &fog.0),
+        sampler(group0::FOG_SAMPLER, &fog.1),
+        texture(group0::IRRADIANCE_VOLUME, scene.irradiance_cells.view()),
+        dynamic_gi.and_then(|view| texture(group0::DYNAMIC_GI_PROBES, view)),
+    ]
+}
+
+/// The entries of `entries` a lit group 0 of `tier` binds (`group0::tier`).
+fn present<'s, 'a: 's>(
+    entries: &'s [Option<(u32, wgpu::BindingResource<'a>)>],
+    tier: shading::bind::BindingTier,
+) -> impl Iterator<Item = (u32, wgpu::BindingResource<'a>)> + Clone + 's {
+    entries
+        .iter()
+        .flatten()
+        .filter(move |(binding, _)| group0::tier(*binding) <= tier)
+        .cloned()
+}
+
+/// An unlit group 0's entries: the `buffers` (the view, then the frame)
+/// with `environment`'s backdrop and PMREM atlas, `scene`'s environment
+/// sampler and the `fog` volume.
+fn unlit_entries<'a>(
+    fog: &'a (wgpu::TextureView, wgpu::Sampler),
+    scene: &'a Scene,
+    environment: &'a EnvironmentViews,
+    [view, frame]: [&'a wgpu::Buffer; 2],
+) -> [(u32, wgpu::BindingResource<'a>); 7] {
+    let texture = wgpu::BindingResource::TextureView;
+    let sampler = wgpu::BindingResource::Sampler;
+    [
+        (group0::VIEW, view.as_entire_binding()),
+        (group0::FRAME, frame.as_entire_binding()),
+        (group0::BACKDROP_MAP, texture(&environment.backdrop)),
+        (group0::ENVIRONMENT_MAP, texture(&environment.pmrem)),
+        (
+            group0::ENVIRONMENT_SAMPLER,
+            sampler(&scene.environments.sampler),
+        ),
+        (group0::FOG_VOLUME, texture(&fog.0)),
+        (group0::FOG_SAMPLER, sampler(&fog.1)),
+    ]
 }

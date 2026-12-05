@@ -529,14 +529,16 @@ fn a_removed_hdr_effect_applies_none_and_its_pipeline_goes() {
 // exactly two textures (the mask and the rows), two buffers (the view and
 // the outline), three bind groups and two render pipelines, and no compute
 // pipeline or shader module; the frame after, without it, holds what it
-// held before.
+// held before. The levels render four frames first, so the groups a view
+// keeps from frame to frame, one for each history parity (AR-14), have
+// settled before the count.
 #[test]
 fn an_outline_costs_nothing_unnamed_and_two_targets_named() {
     let (Some(mut plain), Some(mut holding)) = (Level::new(), Level::new()) else {
         return;
     };
     let selection = holding.scene.add_selection(&[holding.cubes[0]]).unwrap();
-    for along in [0., 0.1] {
+    for along in [0., 0.05, 0.1, 0.15] {
         let input = Level::input(along);
         let bytes = [plain.render(&input), holding.render(&input)];
         assert_eq!(plain.held(), holding.held(), "frame at {along}");

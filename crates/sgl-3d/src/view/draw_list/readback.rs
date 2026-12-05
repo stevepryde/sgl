@@ -53,8 +53,9 @@ pub(crate) struct StatisticsReadback {
     /// The frame rendered, until it is submitted.
     next: Option<Pending>,
     pending: VecDeque<Pending>,
-    /// Readback buffers to reuse.
-    spare: Vec<wgpu::Buffer>,
+    /// Readback buffers to reuse, each with the flag its map sets, which no
+    /// map holds any longer: a frame takes both and makes neither (AR-14).
+    spare: Vec<(wgpu::Buffer, Arc<AtomicU8>)>,
     latest: Option<Completed>,
 }
 
@@ -62,7 +63,7 @@ impl StatisticsReadback {
     /// Starts a frame: nothing copied yet.
     pub fn begin(&mut self) {
         if let Some(next) = self.next.take() {
-            self.spare.push(next.buffer);
+            self.spare.push((next.buffer, next.ready));
         }
     }
 
@@ -82,16 +83,27 @@ impl StatisticsReadback {
         let (draws, candidates) = list.statistics();
         let head = std::mem::size_of::<CullStatistics>() as u64;
         let size = head + candidates.map_or(0, |(_, count)| u64::from(count) * 8);
-        let buffer = match self.spare.iter().position(|spare| spare.size() >= size) {
-            Some(at) => self.spare.swap_remove(at),
-            None => crate::counters::buffer(
-                device,
-                &wgpu::BufferDescriptor {
-                    label: Some("geometry statistics readback"),
-                    size: size.next_power_of_two(),
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                },
+        let (buffer, ready) = match self
+            .spare
+            .iter()
+            .position(|(spare, _)| spare.size() >= size)
+        {
+            Some(at) => {
+                let (buffer, ready) = self.spare.swap_remove(at);
+                ready.store(PENDING, Ordering::Relaxed);
+                (buffer, ready)
+            }
+            None => (
+                crate::counters::buffer(
+                    device,
+                    &wgpu::BufferDescriptor {
+                        label: Some("geometry statistics readback"),
+                        size: size.next_power_of_two(),
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    },
+                ),
+                Arc::new(AtomicU8::new(PENDING)),
             ),
         };
         encoder.copy_buffer_to_buffer(draws, 0, &buffer, 0, head);
@@ -100,7 +112,7 @@ impl StatisticsReadback {
         }
         self.next = Some(Pending {
             buffer,
-            ready: Arc::new(AtomicU8::new(PENDING)),
+            ready,
             blended,
             #[cfg(feature = "diagnostics")]
             models,
@@ -174,7 +186,7 @@ impl StatisticsReadback {
                 }
             }
             pending.buffer.unmap();
-            self.spare.push(pending.buffer);
+            self.spare.push((pending.buffer, pending.ready));
             self.latest = Some(completed);
         }
     }

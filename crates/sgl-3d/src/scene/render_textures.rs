@@ -3,6 +3,7 @@
 //! whether a frame changed its picture, with the `Scene` operations that
 //! add, read, resize and remove them (the architecture's Scene content,
 //! Render texture, and its Frame, "Render textures").
+use super::named_surfaces::Gathered;
 use super::slots::Slots;
 use super::{Scene, SceneError, textures};
 use crate::content::identity::RenderTextureId;
@@ -112,10 +113,10 @@ pub(crate) type Screen = super::named_surfaces::Named<RenderTextureId>;
 
 impl Scene {
     /// The surfaces that sample a render texture, which a frame tests
-    /// against its views (`renderer::order`): none without a material that
-    /// names one.
-    pub(crate) fn screens(&self) -> Vec<Screen> {
-        self.named_surfaces(|material, _| material.emission_render_texture)
+    /// against its views (`renderer::order`), into `gathered`: none without
+    /// a material that names one.
+    pub(crate) fn screens(&self, gathered: &mut Gathered<RenderTextureId>) {
+        self.named_surfaces(|material, _| material.emission_render_texture, gathered);
     }
 
     /// Adds a render texture: a GPU texture of `texture.size` texels and

@@ -37,6 +37,8 @@ pub(super) struct Shared {
     /// SMAA's lookup tables, from the first frame a view may run SMAA
     /// (`frame::render`).
     pub smaa_tables: Option<SmaaTables>,
+    /// The lists a frame gathers, kept between frames (AR-14).
+    pub frame: super::frame::FrameScratch,
     /// The probe prefilter's programs, which every capture shares: a bake,
     /// a live refresh and `Renderer::compile`'s planning capture.
     pub probe_prefilter: PrefilterPrograms,
@@ -82,6 +84,7 @@ impl Shared {
             dynamic_gi,
             ray_form,
             smaa_tables: None,
+            frame: Default::default(),
             probe_prefilter: PrefilterPrograms::default(),
         }
     }

@@ -130,10 +130,13 @@ impl Mist {
                 .zip(0..)
                 .map(|(&center, index)| MistInstance { center, index }),
         );
-        self.positions.sort_by(|a, b| {
+        // Equal depths in the scene's order: each index once, so the sort
+        // needs no merge buffer (AR-14).
+        self.positions.sort_unstable_by(|a, b| {
             Vec3::from_array(a.center)
                 .dot(normal)
                 .total_cmp(&Vec3::from_array(b.center).dot(normal))
+                .then(a.index.cmp(&b.index))
         });
         let bytes: &[u8] = bytemuck::cast_slice(&self.positions);
         if bytes.len() as u64 > self.buffer.size() {
@@ -170,15 +173,10 @@ impl Mist {
                     },
                 })
             };
-            let attachments = match temporal_masks {
-                Some([reactive, composition]) => {
-                    vec![load(destination), load(reactive), load(composition)]
-                }
-                None => vec![load(destination)],
-            };
+            let (attachments, count) = super::with_masks(load(destination), temporal_masks, load);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ground mist"),
-                color_attachments: &attachments,
+                color_attachments: &attachments[..count],
                 // Tested, never written: read-only, as the glow's pass.
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
