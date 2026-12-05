@@ -4728,3 +4728,21 @@ Use the [current specs](README.md) for implementation and the
   Cost: none; the same pass writes either format.
   Rationale: one presentation path on every platform, the one the
   engines SGL3D follows take, whose stored codes the shader decides.
+- **D-144** Owner direction, 2026-12-05 (#1016, #1017, #1018): render hot
+  paths across SGL (`sgl-3d`, `sgl-post-fx`, `sgl-2d`, `sgl-webgpu`) perform
+  zero steady-state per-frame allocations — neither SGL-side CPU heap
+  allocations (`Vec`, `HashMap`, `String`/`format!`, `Box`, `Arc`,
+  `slice::sort_by` merge scratch) nor GPU resource creations (`create_buffer`,
+  `create_texture`, `create_texture_view`, `create_bind_group`, or redundant
+  `create_command_encoder` calls). Codified as **AR-14** in
+  [SGL3D architecture](sgl3d-architecture.md) and requirement 6 in
+  [architecture](architecture.md) / requirement 4 in
+  [rendering](rendering.md). Reuse struct-owned scratch buffers (`.clear()`),
+  fixed-size stack arrays, `sort_unstable_by` with deterministic tie-breaks,
+  and cached bind groups sized for ping-pong parity; grow only at high-water
+  marks or cold transitions (init, resize, feature toggle, scene edits), and
+  always drop replaced `TextureView` handles on resize or feature disable so
+  pooling never holds idle VRAM (#1007). Rationale: steady-state per-frame
+  allocations hurt frame pacing on both high-refresh native and WASM/WebGPU
+  (allocator churn and JS/GPU handle GC pressure) and are almost always
+  avoidable with simple reuse.

@@ -97,6 +97,14 @@ library; their rules, content, and process layouts stay with the games.
 5. Extract from working game code. Prefer one good implementation over four
    variants. Helpers take the game's tick rate, canvas size, wire identity,
    and types as parameters rather than baking one game's constants.
+6. Render hot paths do not allocate in steady state ([D-144](decisions.md)).
+   Once warmed up at a resolution, feature set and high-water mark, per-frame
+   rendering across `sgl-3d`, `sgl-post-fx`, `sgl-2d` (including `TextRenderer`
+   and `Ui`) and `sgl-webgpu` performs zero SGL-side CPU heap allocations and
+   zero GPU resource or bind-group creations. Reuse struct-owned scratch
+   buffers (`.clear()`), stack arrays and cached bind groups; grow only at
+   high-water marks or cold transitions, and release replaced GPU views on
+   resize or feature disable.
 
 For 3D contracts, see [SGL3D](sgl3d.md); for its internal structure,
 [SGL3D architecture](sgl3d-architecture.md). For consumer practice, see

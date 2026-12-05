@@ -193,6 +193,13 @@ compatibility shims solely to avoid updating consumers.
   loop earlier, never later, and a loop that reaches its cap fails safe (a
   ray reports a miss, a list stops). This covers traversal, ray marching,
   list walks, particles, linked lists, work queues and culling (AR-12).
+- Render hot paths across `sgl-3d`, `sgl-post-fx`, `sgl-2d` and `sgl-webgpu`
+  perform zero steady-state per-frame allocations: no SGL-side CPU heap
+  allocations (`Vec`, `HashMap`, `String`/`format!`, `Box`, `Arc`,
+  `slice::sort_by` scratch) and no GPU object or bind-group creations once
+  warmed up at a resolution, feature set and high-water mark (AR-14, D-144).
+  Reuse struct-owned scratch buffers (`.clear()`), stack arrays and parity-aware
+  cached bind groups, and drop replaced GPU views on resize or feature disable.
 - SGL3D rendering follows `specs/sgl3d.md` (RD-1–RD-7 and its roadmap): build
   foundations in roadmap order, follow what other game engines do (port their
   compatible-licensed implementation instead of inventing our own when the

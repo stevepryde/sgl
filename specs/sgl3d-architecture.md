@@ -4365,6 +4365,26 @@ last, after everything it may use, and refuses a directive in it.
     or the configuration that can run it), adds the content it draws to
     `Level::rich`, and names its jobs' labels in that configuration's
     `reaches`, which fails the guard if the fixture stops running it.
+14. **AR-14 — No steady-state per-frame allocations on the render hot path.**
+    Once a view has warmed up at a given resolution, feature set, and
+    high-water mark of scene content, steady-state rendering (`Renderer::render`,
+    `Renderer::finish_frame`, `Scene::prepare`, every stage's `prepare`/`encode`,
+    and `sgl-post-fx`'s `execute` — including camera motion, dynamic transforms,
+    lights, sprites, and ping-ponging temporal targets) performs **zero SGL-side
+    CPU heap allocations** (`Vec::new`, `vec![]`, `.collect()`, `HashMap::new`,
+    `String`/`format!()`, `Box::new`, `Arc::new`, `slice::sort_by` merge
+    scratch) and **zero GPU resource creations** (`create_buffer`,
+    `create_texture`, `create_texture_view`, `create_bind_group`, or extra
+    `create_command_encoder` calls). Prefer struct-owned scratch `Vec`s cleared
+    with `.clear()` (preserving capacity), fixed-size stack arrays, `sort_unstable_by`
+    with deterministic tie-breaks, and cached `BindGroup`s sized for alternating
+    parity slots (`[CachedGroup; 2]` where inputs ping-pong). Allowed outside
+    steady state: high-water-mark growth when a frame exceeds a prior peak,
+    first-frame/cold init, viewport resize, toggling a feature on or off, scene
+    asset/material edits, releasing idle resources, and driver/`wgpu`-internal
+    allocations SGL does not control. Cached bind groups must drop replaced
+    `TextureView` handles on resize or feature disable so pooling never holds
+    idle VRAM (#1007). See [D-144](decisions.md).
 
 ## Open questions
 

@@ -56,8 +56,13 @@ Their CPU-side contracts are in [client](client.md).
    default remains y-down logical pixels. `TextRenderer::draw_rotated` rotates a
    text run around a pivot into rotated sprite quads (delegating `0.0` to the
    snapped `draw` path).
-4. Pipelines, textures, the camera uniform, quad data, and instance allocation
-   persist across frames. The instance buffer grows only when required, and
+4. Pipelines, textures, bind groups, the camera uniform, quad data, instance
+   allocation, and CPU scratch buffers (`DrawList::sort`, `TextRenderer`, `Ui`,
+   `SpritePass`, `LightPass`) persist across frames ([D-144](decisions.md)):
+   once warmed up at a high-water mark of sprites, glyphs, lights and UI
+   widgets, steady-state frames perform zero SGL-side CPU heap allocations and
+   zero GPU resource or bind-group creations. The instance buffer grows only
+   when required, and
    never past the device's `max_buffer_size`: a frame with more instances
    than that holds draws the first that many in draw order (world, then
    screen) and drops the rest. The shadow vertex buffer is also capped by
