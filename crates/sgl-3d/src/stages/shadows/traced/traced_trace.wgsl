@@ -33,10 +33,13 @@
 // receiver that takes no baked lights, which the lighting never gives
 // them (the slot table's baked bits, the G-buffer's F0 flag), its slot
 // holding 1 there wherever the light reaches (traced_visible), where
-// Wicked traces no static light live at all; the depth and normals are the
-// G-buffer's at the full-resolution pixel tracing pixel q stands for
-// (traced_block_choice), where Wicked samples depth linearly between four
-// and its normals at pixel 2q; the side policy and
+// Wicked traces no static light live at all; the depth and normals the
+// passes after take are the G-buffer's at the full-resolution pixel tracing
+// pixel q stands for (traced_block_choice), where Wicked samples depth
+// linearly between four and its normals at pixel 2q, and the rays leave
+// each pixel of that surface in its block in turn, a pixel a frame, from
+// that pixel's own depth and normals (traced_block_turn), where Wicked's
+// leave one point every frame; the side policy and
 // cut-out texels are the shared predicate's, where Wicked's query culls
 // front faces and alpha-tests candidates; a material that casts no
 // directional shadow (asset::Material::casts_directional_shadow) is passed
@@ -86,6 +89,21 @@
 // surface behind by that depth test only where it lies more than its
 // disocclusion tolerance (1% of its depth, to 10% edge on,
 // ffx_denoiser_shadows_tileclassification.wgsl) in front.
+//
+// A texel's rays turn over its block's pixels of its surface, a pixel a
+// frame, while its depth, normals and motion stay those of the pixel it
+// stands for (traced_block_turn, #939): rays from one pixel of each block
+// sample a hard shadow at half resolution, so a diagonal edge stair-stepped
+// in 2-pixel blocks and a shadow thinner than a block broke into dashes,
+// whatever the upsample did, while the turn lets each texel's history hold
+// its block's mean, which the upsample places at the block's centre.
+// Kajiya turns the pixel its half-resolution passes take over a block's
+// four by the frame's index (EmbarkStudios/kajiya 9fdec0f
+// assets/shaders/inc/frame_constants.hlsl hi_px_subpixels; MIT/Apache-2.0,
+// read for the practice, none of its code is here), whatever surface each
+// pixel holds; here a pixel of another surface is left to its own, as the
+// choice leaves it, so what the denoiser compares and reprojects for a
+// texel is the same in every frame.
 @group(3) @binding(0) var traced_depth:texture_depth_2d;
 @group(3) @binding(1) var traced_normal:texture_2d<f32>;
 @group(3) @binding(2) var traced_f0:texture_2d<f32>;
@@ -288,45 +306,85 @@ fn traced_block_choice(q:vec2<u32>)->u32 {
  return chosen;
 }
 
+// The turn of a block's pixels a texel's rays leave from, a pixel a frame
+// by the stage's frame count, as XORs of the index (x, then y) of the
+// pixel the texel stands for: that pixel, the one diagonal to it, the one
+// beside it in x, then in y. Over four frames the texel's history holds
+// every pixel of its surface in its block once, where one fixed pixel
+// sampled a thin or diagonal shadow at half resolution (#939). Any two
+// frames in turn are diagonal to each other or, with the next two, cover
+// the block, so the mean of the frames a history weighs most is the
+// block's centre. A restart (frame count 0) casts from the pixel the
+// texel stands for.
+const TRACED_BLOCK_TURN=array<u32,TRACED_BLOCK_PIXELS>(0u,3u,1u,2u);
+// Whether full-resolution `pixel` holds a receiver of the surface at
+// linear depth `depth` (traced_closeness).
+fn traced_same_surface(pixel:vec2<u32>,depth:f32)->bool {
+ let drawn=traced_drawn_depth(pixel);
+ return traced_receives(pixel,drawn) && traced_closeness(drawn,depth)>TRACED_LEAST_WEIGHT;
+}
+// The index (x, then y) of the pixel of tracing texel `q`'s block whose
+// rays the texel casts this frame: the frame's turn from the pixel the
+// texel stands for, `chosen` (traced_block_choice), of linear depth
+// `depth` (TRACED_BLOCK_TURN); where that pixel is not of the same
+// surface, the first that is of the pixels beside it in x, beside it in y
+// and diagonal to it, so a block whose surface holds two of its pixels
+// takes each in two frames of four, and one that holds three takes one of
+// them twice. A pixel of another surface is no pixel of the texel's: its
+// receiver is another texel's to the denoiser's depth test, and the
+// upsample's search gives it the shadow of the blocks about it.
+fn traced_block_turn(q:vec2<u32>,chosen:u32,depth:f32)->u32 {
+ let turn=chosen^TRACED_BLOCK_TURN[traced.frame%TRACED_BLOCK_PIXELS];
+ for (var step=0u;step<TRACED_BLOCK_PIXELS;step++) {
+  let index=turn^step;
+  if index==chosen {
+   return index;
+  }
+  let pixel=q*2u+vec2(index&1u,index>>1u);
+  if all(pixel<vec2<u32>(traced.full.xy)) && traced_same_surface(pixel,depth) {
+   return index;
+  }
+ }
+ return chosen;
+}
+
 // The visibility words of tracing pixel `q`, each slot's 1 where its ray
-// is clear, and its linear depth, which it stores: none for a pixel
-// beyond the tracing size.
+// is clear, and its record, which it stores: the linear depth and the
+// shading normal of the pixel of its block it stands for
+// (traced_block_choice), which every pass after takes for its surface's,
+// and that pixel's index in its block (traced_texel_pixel). The rays leave
+// this frame's pixel of the block in turn (traced_block_turn), which is of
+// the same surface, so what the denoiser compares and reprojects is the
+// same in every frame of a turn. None for a pixel beyond the tracing size.
 fn traced_pixel(q:vec2<u32>)->vec4<u32> {
  if any(q>=vec2<u32>(traced.reduced.xy)) {
   return vec4(0u);
  }
  let index=traced_block_choice(q);
- if index==0u {
-  return traced_cast(q,traced_block_pixel(q,0u),0u);
- }
- return traced_cast(q,traced_block_pixel(q,index),index);
-}
-// The visibility words of tracing pixel `q`, standing for pixel `index`
-// of its block, `pixel`, and its linear depth, which it stores. A texel
-// standing for 2q calls it with that pixel written as 2q (traced_pixel),
-// not through the choice: Metal compiles with fast math, and given the
-// same pixel through the choice's index it changed the results of a
-// texel standing for 2q, 26,742 bytes of a static scene's mask of one
-// surface, where written so it leaves them as they were. This is what
-// that compiler did, not a guarantee of the language.
-fn traced_cast(q:vec2<u32>,pixel:vec2<u32>,index:u32)->vec4<u32> {
+ let pixel=traced_block_pixel(q,index);
  let z=textureLoad(traced_depth,pixel,0);
- var words=vec4(0u);
  // A pixel the G-buffer drew nothing lit at is no receiver: the lighting
  // reads none of its slots, and it records the sky's depth, so the
- // upsample and the denoiser weigh it as a sky texel.
- let f0=textureLoad(traced_f0,pixel,0);
- if z<=0. || !gbuffer_lit(f0) {
+ // upsample and the denoiser weigh it as a sky texel. The choice takes a
+ // receiver wherever the block holds one.
+ if z<=0. || !gbuffer_lit(textureLoad(traced_f0,pixel,0)) {
   textureStore(traced_half_depth,q,vec4(TRACED_SKY_DEPTH));
   textureStore(traced_half_normal,q,vec4(0.));
-  return words;
+  return vec4(0u);
  }
- let uv=(vec2<f32>(pixel)+.5)*traced.full.zw;
- let position=traced_position(uv,z);
- textureStore(traced_half_depth,q,vec4(traced_linear_depth(position)));
+ let depth=traced_linear_depth(traced_position((vec2<f32>(pixel)+.5)*traced.full.zw,z));
+ textureStore(traced_half_depth,q,vec4(depth));
+ textureStore(traced_half_normal,q,vec4(gbuffer_base_normal(textureLoad(traced_normal,pixel,0)),f32(index)));
+ return traced_cast(q,traced_block_pixel(q,traced_block_turn(q,index,depth)));
+}
+// The visibility words of tracing pixel `q`, its rays leaving
+// full-resolution `pixel`, a receiver, from its own depth and normals.
+fn traced_cast(q:vec2<u32>,pixel:vec2<u32>)->vec4<u32> {
+ var words=vec4(0u);
+ let f0=textureLoad(traced_f0,pixel,0);
+ let position=traced_position((vec2<f32>(pixel)+.5)*traced.full.zw,textureLoad(traced_depth,pixel,0));
  let normals=textureLoad(traced_normal,pixel,0);
  let normal=gbuffer_base_normal(normals);
- textureStore(traced_half_normal,q,vec4(normal,f32(index)));
  let coat_normal=gbuffer_coat_normal(normals);
  // One draw on every light a pixel and frame, where Wicked reads its blue
  // noise.

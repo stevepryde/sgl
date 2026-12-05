@@ -8,14 +8,15 @@
 // bilinearly weighted and each weighted again by how close its linear
 // depth is to the pixel's (1 less twice the difference in metres, at least
 // 0.001, traced_closeness), normalised. Changed at the port boundary:
-// SGL3D's tracing texel q holds a pixel of its block, 2q but where the
-// trace takes another (traced_texel_pixel), where Wicked's samples
-// between pixels 2q and 2q + 1, so pixel p's taps
-// are texels p / 2 and the next, at a fraction of half for an odd p and
-// none for an even one, the fraction of a grid of pixels 2q; Wicked's taps
-// (p / 2 and the next, at the fraction of a grid half a texel over) and
-// its top row (its gather order's x reversed) do not agree with its
-// fraction. Only the taps that hold a receiver are weighed, and a pixel
+// SGL3D's tracing texel q holds, over a turn of frames, the mean of its
+// block's pixels of its surface, whose rays it casts in turn
+// (traced_trace.wgsl traced_block_turn), so it stands at its block's
+// centre, 2q + 0.5 in pixels, where Wicked's trace samples, between pixels
+// 2q and 2q + 1: pixel p's taps are the texels about (p − 0.5) / 2,
+// (p + 1) / 2 − 1 and the next, at a fraction of 3/4 for an even p and 1/4
+// for an odd one, the fraction Wicked takes; Wicked's taps (p / 2 and the
+// next) and its top row (its gather order's x reversed) do not agree with
+// it. Only the taps that hold a receiver are weighed, and a pixel
 // with none about it takes 1 in every slot, the trace's rule for a pixel it
 // casts no ray from (traced_visible), where Wicked weighs every tap, at
 // least 0.001, and so carries what a sky texel holds (never written there,
@@ -89,8 +90,12 @@ fn upsample_store_lit(pixel:vec2<u32>) {
  let uv=(vec2<f32>(id.xy)+.5)*traced.full.zw;
  let depth=traced_linear_depth(traced_position(uv,z));
  let reduced=vec2<u32>(traced.reduced.xy);
- let base=id.xy/2u;
- let fraction=vec2<f32>(id.xy%2u)*.5;
+ let block=id.xy/2u;
+ // Texel q stands at its block's centre, 2q + 0.5 in pixels, so pixel p
+ // lies (p - 0.5) / 2 texels across: a quarter of a texel before its
+ // block's texel's centre for an even p, a quarter after for an odd.
+ let base=(vec2<i32>(id.xy)+1)/2-1;
+ let fraction=select(vec2(.75),vec2(.25),id.xy%2u==vec2(1u));
  // Each tap's weight, then its four words, each the four slots of a
  // layer, weighted at once.
  var sums=mat4x4<f32>();
@@ -98,7 +103,7 @@ fn upsample_store_lit(pixel:vec2<u32>) {
  // Whether a weighed tap is the pixel's surface.
  var represented=false;
  for (var tap=0u;tap<UPSAMPLE_TAPS;tap++) {
-  let texel=min(base+vec2(tap%2u,tap/2u),reduced-1u);
+  let texel=vec2<u32>(clamp(base+vec2(i32(tap%2u),i32(tap/2u)),vec2(0),vec2<i32>(reduced)-1));
   let along=select(1.-fraction,fraction,vec2(tap%2u,tap/2u)==vec2(1u));
   let tap_depth=textureLoad(upsample_half_depth,texel,0).x;
   let closeness=traced_closeness(tap_depth,depth);
@@ -113,7 +118,7 @@ fn upsample_store_lit(pixel:vec2<u32>) {
   var found_total=0.;
   let pixel=vec2<f32>(id.xy);
   for (var tap=0u;tap<UPSAMPLE_SEARCH_TAPS;tap++) {
-   let near=vec2<i32>(base)+vec2(i32(tap%3u)-1,i32(tap/3u)-1);
+   let near=vec2<i32>(block)+vec2(i32(tap%3u)-1,i32(tap/3u)-1);
    if any(near<vec2(0)) || any(near>=vec2<i32>(reduced)) {
     continue;
    }

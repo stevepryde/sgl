@@ -1487,10 +1487,13 @@ last, after everything it may use, and refuses a directive in it.
   and its upsample weighs the block's farthest depth; AMD's hybrid shadows
   sample traces every pixel; neither samples a feature one pixel wide at
   an odd column or row. Taking a block's nearest receiver instead gave
-  every occluder edge's blocks to the occluder. A texel standing for 2q
-  goes through the trace's arithmetic as before, its pixel written as 2q,
-  since Metal's fast-math compilation changed its results when it came
-  through the choice. The upsample keeps its four taps wherever one of
+  every occluder edge's blocks to the occluder. The texel keeps that
+  pixel's depth and normals in every frame, and casts its rays from each
+  of the block's pixels of the same surface in turn, one a frame over
+  four (`traced_block_turn`, S-37, D-145), so its history holds the
+  block's mean, where one point a block stair-steps a hard edge in
+  2-pixel blocks and breaks a shadow thinner than a block into dashes
+  (#939); a restart casts from the pixel it stands for. The upsample keeps its four taps wherever one of
   them is the pixel's surface, and only for a pixel none of whose weighed
   taps is (the even pixel behind a feature its block's texel took, a
   slit) searches the 3×3 texels about its block, a fixed nine, weighing
@@ -1517,9 +1520,10 @@ last, after everything it may use, and refuses a directive in it.
   projected depth through the inverse projection at every tap; AMD's
   kernel weights are constants, which its compiler folds; the denoised
   result is four words a tracing pixel, which the last filter pass of each
-  word's chain writes, a word whole and a slot a byte; the upsample's
-  bilinear fractions are those of the trace's grid, where Wicked's taps
-  and fractions disagree; the upsample reads each texel once and works on
+  word's chain writes, a word whole and a slot a byte; the upsample
+  places each texel at its block's centre (2q + 0.5), where the turn's
+  mean stands, taking Wicked's fractions with taps that agree with them,
+  where Wicked's taps (p / 2 and the next) do not; the upsample reads each texel once and works on
   a word's four slots together, skipping the words and layers whose slots
   hold no light, where Wicked's upsample writes the lights of the pixel's
   tile; a light's size is scaled by `FrameInput::shadow_softness`, as

@@ -60,12 +60,13 @@ fn traced_block_pixel(q:vec2<u32>,index:u32)->vec2<u32> {
  return min(q*2u+vec2(index&1u,index>>1u),vec2<u32>(traced.full.xy)-1u);
 }
 // The full-resolution pixel tracing texel `q` stands for, whose depth,
-// normals and motion every pass takes for it: the pixel of its block the
-// trace cast its rays from (traced_trace.wgsl traced_block_choice), pixel
-// 2q but where that holds no receiver or the block holds a feature in
-// front that the even pixels miss, whose index in the block the trace
-// records in the fourth component of the texel's half-resolution normals,
-// `record`.
+// normals and motion every pass takes for it: the pixel of its block whose
+// surface it holds (traced_trace.wgsl traced_block_choice), pixel 2q but
+// where that holds no receiver or the block holds a feature in front that
+// the even pixels miss, whose index in the block the trace records in the
+// fourth component of the texel's half-resolution normals, `record`. Its
+// rays leave each pixel of that surface in its block in turn
+// (traced_block_turn), the pixel it stands for in a restart's frame.
 fn traced_texel_pixel(q:vec2<u32>,record:vec4<f32>)->vec2<u32> {
  return traced_block_pixel(q,u32(record.w));
 }

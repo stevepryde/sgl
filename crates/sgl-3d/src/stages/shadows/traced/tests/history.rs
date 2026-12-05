@@ -62,7 +62,7 @@ fn looking_down(height: f32, projection: Mat4) -> Camera {
 /// An orthographic projection `half` metres to each side, from `near`
 /// metres along the view, behind the camera's plane where negative, to
 /// `far`.
-fn orthographic(half: f32, near: f32, far: f32) -> Mat4 {
+pub(super) fn orthographic(half: f32, near: f32, far: f32) -> Mat4 {
     orthographic_over([half; 2], near, far)
 }
 
@@ -486,7 +486,11 @@ fn a_light_that_leaves_the_view_restarts_its_slot_when_it_returns() {
     };
     let held = frame(-6., true);
     let slot = held.slot(key);
-    frame(-6., false);
+    // The rest of the turn but the frame away, so that the frame it returns
+    // in casts from the pixels the cut's after it does.
+    for _ in 2..TURN {
+        frame(-6., false);
+    }
     let left = frame(6., false);
     let (_, table) = left.mask.as_ref().expect("the sun keeps the stage running");
     assert!(
@@ -578,8 +582,10 @@ fn soft_sun() -> DirectionalLight {
 // pixel shows in a camera cut's frame, which holds no history: a texel
 // filtered from none of its neighbours holds its own ray, 6% of it at
 // most the neighbourhood's clamp (S-20, S-22), so a byte of 16 at most or
-// 236 at least after the contrast recovery, and only the filters put a
-// texel between.
+// 236 at least after the contrast recovery, and the upsample weighs its
+// own texel 9/16 at its even pixel, so only the filters put that pixel
+// across the middle from the texel's ray, as they do to more than one
+// texel in forty.
 #[test]
 fn receivers_behind_an_orthographic_camera_s_plane_are_denoised_as_those_in_front() {
     let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
@@ -612,7 +618,7 @@ fn receivers_behind_an_orthographic_camera_s_plane_are_denoised_as_those_in_fron
     let behind = looking_down(-20., orthographic(2.5, -40., 1.));
     let (front_cut, front_last, front_counts) = frames(in_front);
     let (cut, last, counts) = frames(behind);
-    // The even pixels, which the upsample gives their own texel's value.
+    // The even pixels, one a texel.
     let even = || {
         (0..size[1])
             .step_by(2)
@@ -638,22 +644,25 @@ fn receivers_behind_an_orthographic_camera_s_plane_are_denoised_as_those_in_fron
              their moments, to a count of {behind_highest}; in front {front_carried}, to \
              {front_highest}"
         );
-        // The filters: a cut frame's texels between a ray's two values.
+        // The filters: a cut frame's texels across the middle from their
+        // own ray. The upsample gives an even pixel its own texel's value
+        // with a weight of 9/16, and the others' together 7/16, so of
+        // unfiltered texels it keeps the pixel on its own ray's side.
         let between = |observed: &Observed| {
             even()
-                .filter(|&pixel| (17..236).contains(&observed.mask(slot, pixel)))
+                .filter(|&pixel| observed.hit(slot, pixel) != (observed.mask(slot, pixel) >= 128))
                 .count()
         };
         let (front_between, behind_between) = (between(&front_cut), between(&cut));
         assert!(
-            front_between * 4 > texels,
+            front_between * 40 > texels,
             "{light}: in front of the camera's plane the filters put only {front_between} of \
-             {texels} texels between a ray's two values"
+             {texels} texels across the middle from their own ray"
         );
         assert!(
             behind_between.abs_diff(front_between) * 100 <= texels,
             "{light}: behind the camera's plane the filters put {behind_between} of {texels} \
-             texels between a ray's two values; in front {front_between}"
+             texels across the middle from their own ray; in front {front_between}"
         );
         // The mask itself, after the six frames: the two views' rays leave
         // positions that differ by rounding alone.

@@ -4746,3 +4746,65 @@ Use the [current specs](README.md) for implementation and the
   allocations hurt frame pacing on both high-refresh native and WASM/WebGPU
   (allocator churn and JS/GPU handle GC pressure) and are almost always
   avoidable with simple reuse.
+- **D-145** Decision, 2026-12-05 (#939): a ray-traced
+  shadow texel casts its rays from each of its 2×2 block's pixels of its
+  surface in turn, one a frame over four, and the upsample places texels
+  at their blocks' centres (S-37).
+  Before. Each half-resolution texel cast every frame's rays from the one
+  pixel it stands for (`traced_block_choice`, #794), so a hard shadow was
+  sampled at half resolution: a diagonal edge stair-stepped in 2-pixel
+  blocks and a shadow thinner than a block broke into dashes. The
+  upsample weighed texels as if each stood at pixel 2q.
+  Now. The texel keeps the pixel it stands for as its record (linear
+  depth, shading normal and the index the denoiser reads its motion
+  through), so the denoiser compares and reprojects the same thing every
+  frame. Its rays leave, by the frame count modulo 4, that pixel, then
+  the one diagonal to it, beside it in x, beside it in y (XOR 0, 3, 1,
+  2 of its index, `TRACED_BLOCK_TURN`); where that pixel is not a
+  receiver within the upsample's same-surface distance (0.4995 m), the
+  first that is of those beside it in x, beside it in y and diagonal,
+  else the pixel it stands for. One, two or four such pixels share the
+  frames evenly; three take one twice. The history averages the turn, so
+  a texel holds its block's mean, which stands at the block's centre:
+  the upsample takes pixel p from texels (p + 1) / 2 − 1 and the next at
+  3/4 and 1/4 for an even p, 1/4 and 3/4 for an odd one. A restart
+  (count 0) casts from the pixel each texel stands for, so a cut's frame
+  matches a fresh renderer's.
+  Measured headless (`a_thin_diagonal_shadow_settles_on_its_full_resolution_edge`,
+  128×128, a plate 0.09 m wide, 60° to the rows, settled over 40 frames,
+  hard sun and hard point light, each row's shadow centroid against the
+  analytic edge from 8×8 subsamples a pixel): before, the weakest row
+  held 0.36–0.42 of the median row's darkness and the worst row's
+  centroid stood up to 1.03 px off; now the weakest holds 0.74–0.95, the
+  spread about the mean is 0.06–0.18 px, under the 0.29 px of
+  full-resolution point sampling, the worst 0.16–0.37 px still and the
+  mean within 0.11 px, perspective and orthographic. Panning at 0.2 px a
+  frame keeps the spread (0.17 px) and the rows (0.79–0.83), and the mean
+  lags the pan by 0.7–1 px, as before the change (#1015). Still and
+  settled, a pixel's mask moves by at most 36 of 255 in a frame, at the
+  thin shadow's edges.
+  Sources. Kajiya turns the pixel its half-resolution passes take over a
+  block's four by the frame's index (EmbarkStudios/kajiya 9fdec0f
+  `frame_constants.hlsl` `hi_px_subpixels`, MIT/Apache-2.0), read for
+  the practice, no code taken; Wicked traces one point a block and its
+  upsample takes the fractions kept here.
+  Not taken: Kajiya's turn whatever surface each pixel holds, which gives
+  a thin feature's texel the surface behind it (undoing #794) and feeds
+  the denoiser's depth test a surface it does not hold; moving the
+  record with the turn, which changes the depth, normal and motion the
+  denoiser compares and reprojects a texel by every frame; a turn by the frame count
+  modulo the number of same-surface pixels, which is not periodic over a
+  view's mix of blocks; and a phase free of the stage's count, under
+  which a cut's frame differs from a fresh renderer's.
+  Cost: up to four more depth and material loads a texel to find the
+  frame's pixel; the rays and the denoiser are unchanged.
+  Accepted limits: a hard edge crossing a block flickers by the
+  history's blend of each ray, a few hundredths of the step and up to
+  0.15 at a thin shadow; a surface holding three of a block's pixels
+  weighs one twice; a slot restarted alone mid-turn starts from another
+  pixel; the upsample's search for a pixel no tap represents still
+  measures its tent from the pixel each texel stands for; the pan lag is
+  #1015's.
+  Rationale: the same rays and denoiser, spread over the block across
+  frames, resolve the shadow at full resolution where the scene is still,
+  at no cost in history.

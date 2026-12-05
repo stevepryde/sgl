@@ -2776,7 +2776,7 @@ discard nothing a returning light could use, and the uniform-tile resets of movi
 - **Rule.** When the frame's history is not valid (the view's one reset: `camera_cut`, a
   resize that changed the targets, another `Scene`), the ray-traced shadow stage sets its frame
   count to 0, so every lane of every word's denoiser chain starts with zero moments and its current
-  value as history, over the whole stage. The previous
+  value as history, over the whole stage, and the trace's turn starts again (S-37). The previous
   frame is forgotten even in a frame the stage does not run. Accumulation resumes the next frame;
   the denoiser's history weight reaches its 0.05 floor after 8 frames (S-22).
 - **Raised by.** Camera cuts, resizes, scene switches.
@@ -3113,6 +3113,47 @@ discard nothing a returning light could use, and the uniform-tile resets of movi
 - **Stays triggered while.** Always.
 - **Source.** Modified: Wicked Engine reads blue noise. Code: `src/stages/shadows/traced/traced_trace.wgsl` (`traced_cast`).
 - **Guard.** None.
+- **Status.** Rule.
+
+#### S-37 A texel's rays turn over its block's pixels
+
+- **Rule.** Each tracing texel stands for one pixel of its 2×2 block (`traced_block_choice`),
+  whose linear depth, shading normal and motion the denoiser takes for it in every frame, and
+  casts its rays from one pixel of that pixel's surface in the block a frame, its own depth and
+  normals: by the stage's frame count modulo 4, the pixel it stands for, then the one diagonal
+  to it, the one beside it in x and the one beside it in y; where that pixel is no receiver of
+  the same surface (`traced_closeness`, 0.4995 m of linear depth), the first that is of those
+  beside it in x, beside it in y and diagonal to it, so a surface that holds two of the block's
+  pixels takes each in two frames of four and one that holds three takes one of them twice. A
+  pixel of another surface is never the texel's: the upsample's search gives it its own
+  surface's shadow (`traced_upsample.wgsl`). It drops no history: what the denoiser compares
+  and reprojects is the same in every frame of a turn, and the turn is one more source of the
+  per-frame variation S-26 describes, which the history averages, so a texel's history holds
+  its block's mean. The history is reprojected from the texel's centre, the block's centre, as
+  AMD's classification reprojects it, and the upsample places each texel there (2q + 0.5 in
+  pixels: pixel p takes texels (p + 1) / 2 − 1 and the next at 3/4 and 1/4 for an even p, 1/4
+  and 3/4 for an odd one). A restart (S-1 to S-7, frame count 0) casts from the pixel each texel
+  stands for; a slot restarted alone in a frame whose count is not a multiple of 4 starts from
+  another pixel of the turn. A hard edge across a block flickers by the history's blend of each
+  frame's ray at the 0.05 floor (S-22), clamped (S-20): settled and still, a pixel's mask moves
+  a few hundredths of the step at most (0.15 at a shadow thinner than a block), never most of
+  it, as a texel whose history were rejected would.
+- **Raised by.** Every frame.
+- **Stays triggered while.** Always.
+- **Source.** SGL3D's own ([D-145](decisions.md), #939): Wicked Engine traces one point a block
+  every frame, so a hard shadow is sampled at half resolution, its diagonal edges stair-stepping
+  in 2-pixel blocks and a shadow thinner than a block breaking into dashes. Kajiya turns the
+  pixel its half-resolution passes take over a block's four by the frame's index
+  (EmbarkStudios/kajiya 9fdec0f `assets/shaders/inc/frame_constants.hlsl` `hi_px_subpixels`,
+  MIT/Apache-2.0; read for the practice, no code taken), whatever surface each holds; SGL3D
+  keeps a texel to its surface, so the denoiser's depth test sees one surface a texel. Code:
+  `src/stages/shadows/traced/traced_trace.wgsl` (`TRACED_BLOCK_TURN`, `traced_block_turn`,
+  `traced_pixel`), `src/stages/shadows/traced/traced_upsample.wgsl`.
+- **Guard.** `a_thin_diagonal_shadow_settles_on_its_full_resolution_edge`
+  (`src/stages/shadows/traced/tests/edges.rs`, slots 0 and 1, perspective and orthographic,
+  still and panning, and how far a still view's mask moves in a frame); `the_mask_matches_a_cpu_oracle_of_occlusion` (every block's four pixels
+  over a turn) and `history_follows_the_camera_and_odd_pixels_take_the_texels_about_them` (the
+  upsample's grid) (`src/stages/shadows/traced/tests.rs`).
 - **Status.** Rule.
 
 ### Local-light shadow atlas cache
