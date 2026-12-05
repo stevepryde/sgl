@@ -2,7 +2,7 @@
 
 use crate::config::MoverConfig;
 use crate::contacts::Contacts;
-use crate::query::{Hit, Rule, first_contact, first_met};
+use crate::query::{Hit, Met, Rule, first_contact, first_met};
 use crate::shape::Shape;
 use crate::space::{self, Vector};
 use crate::world::{Unanswered, World};
@@ -56,7 +56,10 @@ const fn max_slides<V: Vector>() -> usize {
 /// A body that starts inside a solid collider (a spawn, a moved collider, or
 /// rounding at a contact) may move out of it or along it, never deeper; a
 /// round or convex body whose way out the kernel does not know (a ball
-/// whose centre is inside a box) does not move. A body inside a one-way
+/// whose centre is inside a box) does not move. The slide along the way
+/// out is lifted out of it by what rounding left of the turn going in, so
+/// it moves the body along the face rather than stopping it, and goes no
+/// deeper in exact arithmetic. A body inside a one-way
 /// platform is stopped only by a fall onto it from within `skin` (plus
 /// rounding) of its top face. `slide` never pushes a body out;
 /// [`move_and_slide`](crate::move_and_slide) does.
@@ -176,10 +179,11 @@ pub(crate) fn slide_faces<V: Vector, W: World<V> + ?Sized>(
         }
         let rule = Rule::Move(config);
         let from = offset + total;
-        let Some(hit) = first_contact(body, origin, from, remaining, world, mask, rule)? else {
+        let Some(met) = first_met(body, origin, from, remaining, world, mask, rule)? else {
             total = total + remaining;
             break;
         };
+        let hit = met.hit;
         let applied = back_off(remaining, &hit, config.skin());
         total = total + applied;
         contacts.record(&hit, config);
@@ -197,15 +201,15 @@ pub(crate) fn slide_faces<V: Vector, W: World<V> + ?Sized>(
             }
             along_face(unspent, hit.normal, up, held.is_some())
         };
-        remaining = clear_of(slid, hit.normal, faces.as_slice());
+        remaining = leaving(clear_of(slid, hit.normal, faces.as_slice()), &met);
         faces.push(hit.normal);
         // The floor that holds the fall is met at once, after the face: it
         // turns what the face left along it.
         if let Some(floor) = held {
-            contacts.record(&floor, config);
-            let slid = along_floor(remaining, floor.normal, up);
-            remaining = clear_of(slid, floor.normal, faces.as_slice());
-            faces.push(floor.normal);
+            contacts.record(&floor.hit, config);
+            let slid = along_floor(remaining, floor.hit.normal, up);
+            remaining = leaving(clear_of(slid, floor.hit.normal, faces.as_slice()), &floor);
+            faces.push(floor.hit.normal);
         }
     }
     contacts.applied(total, config);
@@ -401,6 +405,71 @@ fn crease<V: Vector>(motion: V, a: V, b: V) -> V {
     line * (space::dot(motion, line) / length)
 }
 
+/// Most nudges [`leaving`] gives a motion: each doubles the last, from one
+/// unit in the last place of the motion's largest component, so together
+/// they reach 4,095 of them, under a two-thousandth of that component.
+/// What rounding leaves of a turn along a face into its normal is a few
+/// units in the last place of the motion turned, and the dot product's own
+/// rounding a few more: one to four nudges lift nearly every turn, and
+/// eight the hardest the crate's tests make (a turn that kept little of a
+/// longer motion).
+const LEAVING_NUDGES: u32 = 12;
+
+/// `motion`, turned along the face of unit `normal` of `met`, made to go
+/// out of that face or along it and never into it when the body overlaps
+/// the collider met ([`Met::inside`]). The way out of an overlap lets no
+/// motion deeper by any amount (`specs/physics.md` 13, 19), and what
+/// rounding leaves of a turn along an oblique face (a ramp's plane, the
+/// normal between round cores) points into the normal as often as out:
+/// the next pass, from where the body stands, met it again at `t = 0`,
+/// turned it again and applied nothing, every pass and every step
+/// (#1014).
+///
+/// The motion is nudged out of the face along the axis its normal is
+/// largest along, by doubling steps from one unit in the last place of
+/// the motion's largest component, until it leaves the face by more than
+/// its dot product with the normal can round by ([`goes_no_deeper`]): in
+/// exact arithmetic, not only as rounded, it then goes no deeper. A motion
+/// that already does, and every motion of a body that is not inside what
+/// it met, is returned as it is. One that [`LEAVING_NUDGES`] do not lift
+/// (a turn that kept a tiny part of the motion it came from) is returned
+/// as it is too: the sweep then stops it where it stands, and the slide
+/// turns what is left again.
+fn leaving<V: Vector>(motion: V, met: &Met<V>) -> V {
+    let normal = met.hit.normal;
+    if !met.inside || goes_no_deeper(motion, normal) {
+        return motion;
+    }
+    let axis = (0..V::AXES).fold(0, |best, axis| {
+        if normal[axis].abs() > normal[best].abs() {
+            axis
+        } else {
+            best
+        }
+    });
+    let outward = if normal[axis] > 0.0 { 1.0 } else { -1.0 };
+    let mut step = f32::EPSILON * space::largest_abs(motion);
+    let mut out = motion;
+    for _ in 0..LEAVING_NUDGES {
+        out[axis] += outward * step;
+        if goes_no_deeper(out, normal) {
+            return out;
+        }
+        step *= 2.0;
+    }
+    motion
+}
+
+/// Whether `motion` goes out of the face of unit `normal` or along it in
+/// exact arithmetic: its dot product with the normal, as `f32` sums it, is
+/// at least twice `f32::EPSILON` times the sum of the products' sizes,
+/// more than the sum of three products can round by (`1.5 ε` of it) while
+/// none of them underflows.
+fn goes_no_deeper<V: Vector>(motion: V, normal: V) -> bool {
+    let size = (0..V::AXES).fold(0.0, |sum, axis| sum + (motion[axis] * normal[axis]).abs());
+    space::dot(motion, normal) >= 2.0 * f32::EPSILON * size
+}
+
 /// Probes `snap_distance` along `-up` from `position` and returns the
 /// translation that puts `body` back on the ground, or zero when no floor
 /// is within reach. Only colliders on a layer in `mask` take part.
@@ -508,16 +577,14 @@ fn floor_rested_on<V: Vector, W: World<V> + ?Sized>(
     world: &W,
     mask: u32,
     config: &MoverConfig<V>,
-) -> Result<Option<Hit<V>>, Unanswered> {
+) -> Result<Option<Met<V>>, Unanswered> {
     let probe = -config.up() * (2.0 * config.skin() / config.normal_threshold());
     if probe == V::ZERO || !lands(body, origin, offset, probe) {
         return Ok(None);
     }
     let rule = Rule::Floor(config);
-    Ok(
-        first_contact(body, origin, offset, probe, world, mask, rule)?
-            .filter(|floor| rests_on(probe, floor, config.skin())),
-    )
+    Ok(first_met(body, origin, offset, probe, world, mask, rule)?
+        .filter(|floor| rests_on(probe, &floor.hit, config.skin())))
 }
 
 /// Stops on the swept segment with a `skin` gap along the contact normal.
@@ -1532,6 +1599,79 @@ mod tests {
             exposed > PAIRS / 10,
             "only {exposed} pairs expose the defect"
         );
+    }
+
+    // ------------------------------------- a turn along a way out (#1014)
+
+    /// #1014: a turn along a face a body overlaps never goes into it.
+    /// Defect: the turn's rounding left a few units in the last place of the
+    /// motion into the face's normal, which the overlap's rule (no motion
+    /// deeper, however little) met again where the body stood, every pass;
+    /// and the hazard of a fix, a lift that is more than rounding. Oracles:
+    /// physics.md 13 and 19 (an overlapping body moves out or along, never
+    /// deeper) in exact arithmetic (each product of two `f32` is exact in
+    /// `f64`), and the requirement that the lift is rounding: no more than
+    /// 16 units in the last place of the motion before the turn, on the one
+    /// axis the normal is largest along. Motions of every size from 2^-20 to
+    /// 2^20 are turned along random tilted faces. A body that is not inside
+    /// what it met keeps its turn to the bit, and so does a turn along an
+    /// axis-aligned face, which leaves exactly nothing along it. A tenth of
+    /// the turns at least must go into the face as rounded (about half do).
+    #[wasm_bindgen_test(unsupported = test)]
+    #[allow(clippy::cast_possible_truncation)]
+    fn a_turn_along_a_face_the_body_is_inside_never_goes_into_it() {
+        const TURNS: u32 = 20_000;
+        let met = |normal, inside| Met {
+            hit: Hit {
+                t: 0.0,
+                normal,
+                id: 1,
+            },
+            on_floor_face: false,
+            inside,
+        };
+        let mut rng = SplitMix64::new(0x1014_0A7E);
+        let mut exposed = 0;
+        for turn in 0..TURNS {
+            let normal = narrow(tilted(&mut rng));
+            let size = 2f32.powi(between(&mut rng, -20.0, 20.0) as i32);
+            let motion = Vec3::new(signed(&mut rng), signed(&mut rng), signed(&mut rng)) * size;
+            let slid = space::reject(motion, normal);
+            assert_eq!(leaving(slid, &met(normal, false)), slid, "turn {turn}");
+            let out = leaving(slid, &met(normal, true));
+            let (before, after) = (wide(slid), wide(out));
+            exposed += u32::from(dot64(before, wide(normal)) < 0.0);
+            assert!(
+                dot64(after, wide(normal)) >= 0.0,
+                "turn {turn}: {slid} along {normal} left {out}, {} into it",
+                -dot64(after, wide(normal))
+            );
+            let largest = (0..3).fold(0, |best, axis| {
+                if normal[axis].abs() > normal[best].abs() {
+                    axis
+                } else {
+                    best
+                }
+            });
+            let unit = f64::from(f32::EPSILON * space::largest_abs(motion));
+            for axis in 0..3 {
+                let lift = (after[axis] - before[axis]).abs();
+                let allowed = if axis == largest { 16.0 * unit } else { 0.0 };
+                assert!(
+                    lift <= allowed,
+                    "turn {turn}: {slid} along {normal} lifted to {out}"
+                );
+            }
+        }
+        assert!(
+            exposed > TURNS / 10,
+            "only {exposed} turns expose the defect"
+        );
+        for normal in [Vec3::Y, Vec3::NEG_X, Vec3::Z] {
+            let slid = space::reject(Vec3::new(0.3, -0.7, 0.2), normal);
+            assert_eq!(leaving(slid, &met(normal, true)), slid, "{normal}");
+        }
+        assert_eq!(leaving(Vec3::ZERO, &met(Vec3::Y, true)), Vec3::ZERO);
     }
 
     /// The other side of [`SAME_FACE`]: faces two degrees apart are two

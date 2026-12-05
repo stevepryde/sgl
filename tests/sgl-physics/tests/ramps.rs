@@ -5,7 +5,8 @@
 //! plane) evaluated in `f64` by the test, or from a requirement, never from
 //! the crate's sweep. The hand-worked and walking tests run natively and in
 //! a wasm runtime; the property tests are native only.
-#![allow(clippy::cast_precision_loss)]
+// The oracles work in `f64` and hand the crate what they worked as `f32`.
+#![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 
 use sgl_core::math::{Vec2, Vec3};
 use sgl_physics::{
@@ -403,6 +404,249 @@ fn a_body_inside_a_ramp_may_leave_it_but_not_go_deeper() {
     let out = Vec2::new(-0.3, 0.4);
     let (moved, _) = slide(&shape(half), start, out, &world[..], ALL_LAYERS, &config).unwrap();
     assert_eq!(moved, out);
+}
+
+// ------------------------------------------------------------ overlapping
+
+/// The ramp of #1014 in `V`'s space: the box of half-extents 8 at the
+/// origin, cut by the plane through the origin with normal
+/// `(-sin a, cos a)` (`a` in degrees), and that plane's unit normal as the
+/// cut holds it, in `f64`: the plane the oracle reads is the cut's own.
+fn ramp_of<V: Vector>(degrees: f64) -> (Collider<V>, [f64; 3]) {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let mut normal = V::ZERO;
+    normal[0] = -sin as f32;
+    normal[1] = cos as f32;
+    let cut = Cut::new(normal, 0.0);
+    let mut half = V::ZERO;
+    for axis in 0..V::AXES {
+        half[axis] = 8.0;
+    }
+    let held = cut.normal();
+    let wide = [f64::from(held[0]), f64::from(held[1]), 0.0];
+    (Collider::new(1, shape(half), V::ZERO).with_cut(cut), wide)
+}
+
+/// `v · normal` in `f64`, over `V`'s axes: exact for an `f32` vector and a
+/// normal read from `f32`, to `f64` rounding.
+fn along<V: Vector>(v: V, normal: [f64; 3]) -> f64 {
+    (0..V::AXES)
+        .map(|axis| f64::from(v[axis]) * normal[axis])
+        .sum()
+}
+
+/// The bodies of #1014 and how far each reaches along `normal` from its
+/// centre: a ball of radius 0.3, and a box of half-extents 0.3, which
+/// reaches `0.3 (|n_x| + |n_y|)` along a normal in the xy plane.
+fn overlap_bodies<V: Vector>(normal: [f64; 3]) -> [(Shape<V>, f64); 2] {
+    let mut half = V::ZERO;
+    for axis in 0..V::AXES {
+        half[axis] = 0.3;
+    }
+    [
+        (Shape::Ball { radius: 0.3 }, 0.3),
+        (shape(half), 0.3 * (normal[0].abs() + normal[1].abs())),
+    ]
+}
+
+/// A motion of #1014's table at heading `heading` degrees: `(cos h, -1/3,
+/// sin h) / 60`, its z dropped in 2D.
+fn table_motion<V: Vector>(heading: f64) -> V {
+    let (sin, cos) = heading.to_radians().sin_cos();
+    let mut motion = V::ZERO;
+    motion[0] = (cos / 60.0) as f32;
+    motion[1] = (-1.0 / 180.0) as f32;
+    if V::AXES == 3 {
+        motion[2] = (sin / 60.0) as f32;
+    }
+    motion
+}
+
+/// #1014's table for one ramp and depth in `V`'s space: every body,
+/// placed over the point `(0.3 cos a, 0.3 sin a, 0.2)` of the plane and
+/// `depth` into it along its normal, slid by the table's motion at 360
+/// headings (in 2D the heading's run along x). Asserts, by the plane's
+/// geometry in `f64`, that a motion into the plane moves the body along
+/// it, keeping its run across `up`, and no motion takes it deeper; a
+/// motion out of the plane moves whole. Returns how many motions went
+/// into the plane.
+fn slide_inside_ramp<V: Vector>(degrees: f64, depth: f64) -> usize {
+    let config = mover(up::<V>(), 0.01, 0.1, 0.7, 1e-4);
+    let (ramp, normal) = ramp_of::<V>(degrees);
+    let world = [ramp];
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let mut into = 0;
+    for (body, reach) in overlap_bodies::<V>(normal) {
+        let mut at = V::ZERO;
+        let over = [0.3 * cos, 0.3 * sin, 0.2];
+        for axis in 0..V::AXES {
+            at[axis] = (over[axis] + normal[axis] * (reach - depth)) as f32;
+        }
+        let inside = reach - along(at, normal);
+        assert!(inside > 0.5 * depth, "the body starts inside: {inside}");
+        for step in 0..360u16 {
+            let heading = f64::from(step) + 0.5;
+            let delta: V = table_motion(heading);
+            let context = format!("{degrees} degrees, {body:?}, {depth} in, heading {heading}");
+            let (moved, contacts) =
+                slide(&body, at, delta, &world[..], ALL_LAYERS, &config).unwrap();
+            if along(delta, normal) >= 0.0 {
+                assert_eq!(moved, delta, "{context}: a motion out of the plane is free");
+                continue;
+            }
+            into += 1;
+            assert!(contacts.floor, "{context}: {contacts:?}");
+            // Along the plane: the run across `up` is kept, to rounding of
+            // the turn, and the body rises with the ramp.
+            let length = (0..V::AXES)
+                .map(|axis| f64::from(delta[axis]).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            for axis in (0..V::AXES).filter(|&axis| axis != 1) {
+                assert!(
+                    (f64::from(moved[axis]) - f64::from(delta[axis])).abs() <= 1e-6 * length,
+                    "{context}: moved {moved:?} for {delta:?}"
+                );
+            }
+            let rise = f64::from(delta[0]) * sin / cos;
+            assert!(
+                (f64::from(moved[1]) - rise).abs() <= 1e-6 * length,
+                "{context}: moved {moved:?}, a rise of {rise} along the plane"
+            );
+            never_deeper(moved, contacts.last_floor_normal, normal, &body, &context);
+        }
+    }
+    into
+}
+
+/// Asserts that `moved` goes no deeper, in exact arithmetic, along the way
+/// out `way_out` the slide reported, and that the way out is the plane's
+/// (unit `normal`): to the bit for a box, whose pair is closed-form, and
+/// to the kernel's accuracy, a millionth, for a ball.
+fn never_deeper<V: Vector>(moved: V, way_out: V, normal: [f64; 3], body: &Shape<V>, context: &str) {
+    let off = (0..V::AXES)
+        .map(|axis| (f64::from(way_out[axis]) - normal[axis]).abs())
+        .fold(0.0, f64::max);
+    let accuracy = if matches!(body, Shape::Box { .. }) {
+        0.0
+    } else {
+        1e-6
+    };
+    assert!(off <= accuracy, "{context}: way out {way_out:?}");
+    let mut out = [0.0; 3];
+    for axis in 0..V::AXES {
+        out[axis] = f64::from(way_out[axis]);
+    }
+    assert!(
+        along(moved, out) >= 0.0,
+        "{context}: {moved:?} goes {} into the way out",
+        -along(moved, out)
+    );
+}
+
+fn up<V: Vector>() -> V {
+    let mut up = V::ZERO;
+    up[1] = 1.0;
+    up
+}
+
+/// Defect (#1014): a ball or a box that overlaps a ramp was stopped for
+/// good by what rounding left of its slide along the way out. The overlap
+/// meets every motion into the plane at `t = 0`, the slide turns that
+/// motion along the plane, and the turn's rounding left a few millionths
+/// of it into the plane as often as out; the overlap's rule, which lets no
+/// motion deeper however little, met that again, and every pass applied
+/// nothing, step after step. Oracle: physics.md 13, 16 and 19 (a body
+/// inside a collider moves out of it or along it, never deeper; motion
+/// left after a floor keeps its part across `up`) and the plane's geometry
+/// in `f64`. The issue's table: a ball of radius 0.3 and a box of
+/// half-extents 0.3, 0.1 mm and 1 mm into ramps of 10, 20 and 35 degrees,
+/// slid by `(cos h, -1/3, sin h) / 60` at 360 headings. Before the fix,
+/// at either depth, 0, 6 and 12 of the ball's slides into the plane and 2,
+/// 6 and 8 of the box's applied nothing; now each moves along the plane,
+/// and none goes into its way out by any amount.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_body_inside_a_ramp_slides_along_it_at_every_heading() {
+    for depth in [1e-4, 1e-3] {
+        for (degrees, expected) in [(10.0, 360), (20.0, 312), (35.0, 236)] {
+            let into = slide_inside_ramp::<Vec3>(degrees, depth);
+            assert_eq!(into, 2 * expected, "{degrees} degrees, {depth} in");
+        }
+    }
+}
+
+/// Defect (#1014, in 2D): the same stop on a 2D ramp, whose box pairs are
+/// closed-form and whose ball pairs go through the 2D kernel. Oracle: as in
+/// 3D, with each heading's run along x.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_body_inside_a_2d_ramp_slides_along_it_at_every_heading() {
+    for depth in [1e-4, 1e-3] {
+        for degrees in [10.0, 20.0, 35.0] {
+            assert!(slide_inside_ramp::<Vec2>(degrees, depth) > 0);
+        }
+    }
+}
+
+/// Defect: a way out of #1014's stop that let a body in by a share of its
+/// motion each step (passing a motion with a millionth of its length into
+/// the way out, say), so a body sliding along a ramp it overlaps sank
+/// deeper step by step. Oracle: physics.md 13 and 19 (an overlapping body
+/// may move out or along, never deeper) and the plane's geometry in `f64`.
+/// A ball and a box 1 mm into a 35 degree ramp walk 90 steps at each of 36
+/// of the table's headings into the plane, each step from where the last
+/// ended. Every step goes no deeper along the way out it reports, in exact
+/// arithmetic; summed over the walk, the motions go no way into the plane
+/// (a ball's no more than its way out's millionth off the plane allows);
+/// and the body travels the walk's whole run across `up`.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_body_sliding_inside_a_ramp_never_sinks_into_it() {
+    let config = mover(Vec3::Y, 0.01, 0.1, 0.7, 1e-4);
+    let degrees = 35.0f64;
+    let (ramp, normal) = ramp_of::<Vec3>(degrees);
+    let world = [ramp];
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    for (body, reach) in overlap_bodies::<Vec3>(normal) {
+        let over = [0.3 * cos, 0.3 * sin, 0.2];
+        let start = Vec3::new(
+            (over[0] + normal[0] * (reach - 1e-3)) as f32,
+            (over[1] + normal[1] * (reach - 1e-3)) as f32,
+            0.2,
+        );
+        for step in (0..360u16).step_by(10) {
+            let heading = f64::from(step) + 0.5;
+            let delta: Vec3 = table_motion(heading);
+            if along(delta, normal) >= 0.0 {
+                continue;
+            }
+            let mut at = start;
+            let (mut sunk, mut travelled) = (0.0f64, 0.0f64);
+            for n in 0..90 {
+                let context = format!("{body:?}, heading {heading}, step {n}");
+                let (moved, contacts) =
+                    slide(&body, at, delta, &world[..], ALL_LAYERS, &config).unwrap();
+                never_deeper(moved, contacts.last_floor_normal, normal, &body, &context);
+                at += moved;
+                // The motions' own way into the plane, the rounding of the
+                // body's position left out: none for a box, whose way out
+                // is the plane's to the bit, and for a ball no more than
+                // its way out's millionth off the plane over the run.
+                sunk -= along(moved, normal);
+                travelled += f64::from(moved.length());
+                let allowed = if matches!(body, Shape::Box { .. }) {
+                    0.0
+                } else {
+                    1e-6 * travelled
+                };
+                assert!(sunk <= allowed, "{context}: the motions went {sunk} in");
+            }
+            let run = Vec3::new(delta.x, 0.0, delta.z) * 90.0;
+            let went = Vec3::new(at.x - start.x, 0.0, at.z - start.z);
+            assert!(
+                (went - run).length() < 1e-4,
+                "{body:?}, heading {heading}: ran {went} of {run}"
+            );
+        }
+    }
 }
 
 // ------------------------------------------------------------ the cut

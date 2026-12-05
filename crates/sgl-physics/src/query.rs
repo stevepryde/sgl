@@ -97,12 +97,14 @@ pub fn cast<V: Vector, W: World<V> + ?Sized>(
 /// Colliders block as they do for [`slide`](crate::slide): sensors and soft
 /// colliders ([`Push::Soft`](crate::Push::Soft)) never, a one-way platform
 /// only motion into its floor face, and a collider the body starts inside
-/// only motion deeper into it. Every collider is taken where it stands; its
-/// velocity is not read. A body stopped against a
-/// face and moved again along it is not blocked by that face. A non-finite
-/// `delta`, position or body size moves nothing, and so does a move whose
-/// end `f32` cannot hold (a finite position and motion whose sum is not
-/// finite).
+/// only motion deeper into it, by any amount: a motion the game turns
+/// along such a face is blocked if rounding leaves any of it going in,
+/// where [`slide`](crate::slide) lifts its own turn out of the face. Every
+/// collider is taken where it stands; its velocity is not read. A body
+/// stopped against a face and moved again along it is not blocked by that
+/// face. A non-finite `delta`, position or body size moves nothing, and so
+/// does a move whose end `f32` cannot hold (a finite position and motion
+/// whose sum is not finite).
 ///
 /// [`Unanswered`] when the world will not walk the motion's region: the
 /// body then moves nothing.
@@ -295,6 +297,10 @@ pub(crate) struct Met<V> {
     /// belongs to is a floor (a step's nose is the edge of its top). Always
     /// false under [`Rule::Cast`], which knows no up axis.
     pub on_floor_face: bool,
+    /// The body overlaps the solid collider met, and the contact is its way
+    /// out, which lets no motion deeper by any amount
+    /// ([`sweep::embedded`]). Always false under [`Rule::Cast`].
+    pub inside: bool,
 }
 
 /// [`first_contact`], with the place the contact was made ([`Met`]).
@@ -330,11 +336,12 @@ pub(crate) fn first_met<V: Vector, W: World<V> + ?Sized>(
             return;
         }
         let rel = (collider.position - origin) - offset;
-        let Some(contact) = contact(body, delta, collider, rel, rule) else {
+        let Some((contact, inside)) = contact(body, delta, collider, rel, rule) else {
             return;
         };
         let candidate = Candidate {
             contact,
+            inside,
             id: collider.id,
             position: collider.position,
             shape: collider.shape,
@@ -357,22 +364,25 @@ pub(crate) fn first_met<V: Vector, W: World<V> + ?Sized>(
                 best.contact.meets(|normal| config.is_floor(normal))
             }
         },
+        inside: best.inside,
     }))
 }
 
 /// The contact `body` moving by `delta` makes with `collider` at `rel`, as
-/// `rule` reads it.
+/// `rule` reads it, and whether it is the way out of a solid collider the
+/// body overlaps ([`Met::inside`]).
 fn contact<V: Vector>(
     body: &Shape<V>,
     delta: V,
     collider: &Collider<V>,
     rel: V,
     rule: Rule<'_, V>,
-) -> Option<Contact<V>> {
+) -> Option<(Contact<V>, bool)> {
     let (target, cut) = (&collider.shape, collider.cut.as_ref());
     let config = match rule {
         Rule::Cast if !sweep::overlap(body, target, cut, rel) => {
-            return sweep::sweep(body, delta, target, cut, rel, TIE_ORDER, Tolerance::Query);
+            return sweep::sweep(body, delta, target, cut, rel, TIE_ORDER, Tolerance::Query)
+                .map(|contact| (contact, false));
         }
         // A body whose edge equals a face in world coordinates can lie a
         // rounding step inside it once taken relative to the body: that is
@@ -385,7 +395,8 @@ fn contact<V: Vector>(
             let tolerance = Tolerance::Query;
             return sweep::resting(
                 body, delta, target, cut, rel, allowance, TIE_ORDER, tolerance, into,
-            );
+            )
+            .map(|contact| (contact, false));
         }
         Rule::Move(config) | Rule::Floor(config) => config,
     };
@@ -396,7 +407,8 @@ fn contact<V: Vector>(
     // contact's normal names, or, for a round or convex body meeting the
     // platform's edge, the top face whose edge it meets.
     let blocks_one_way = |normal: V| config.is_floor(normal) && space::dot(delta, normal) < 0.0;
-    let contact = if !sweep::overlap(body, target, cut, rel) {
+    let overlapping = sweep::overlap(body, target, cut, rel);
+    let contact = if !overlapping {
         sweep::sweep(body, delta, target, cut, rel, order, tolerance)
     } else if one_way {
         // Within `skin` (plus the rounding of the platform's own coordinates)
@@ -422,7 +434,7 @@ fn contact<V: Vector>(
     }
     let contact = on_surface(contact, target, delta)?;
     let passed = matches!(rule, Rule::Floor(_)) && !config.is_floor(contact.normal);
-    (!passed).then_some(contact)
+    (!passed).then_some((contact, overlapping && !one_way))
 }
 
 /// A mover's `contact` with `target` as a surface's triangle makes it: on
@@ -528,6 +540,7 @@ pub(crate) fn reaches<V: Vector>(min: V, max: V, delta: V, collider: &Collider<V
 #[derive(Clone, Copy)]
 struct Candidate<V> {
     contact: Contact<V>,
+    inside: bool,
     id: u64,
     position: V,
     shape: Shape<V>,

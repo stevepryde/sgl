@@ -2063,6 +2063,118 @@ fn a_ball_is_pushed_out_of_a_wall_at_an_angle() {
     assert!(into <= 0.0, "{into} at {}", state.position);
 }
 
+/// #1014 at a round collider in `V`'s space: a ball of radius 0.3 placed
+/// `depth` into a ball collider of radius 8 at the origin, `degrees` from
+/// its top toward `-x`, slid by `(cos h, -1/3, sin h) / 60` (z dropped in
+/// 2D) at 360 headings. A motion into the normal between the centres moves
+/// the ball, its part across `up` to the bit, and no motion takes it
+/// deeper along the way out the slide reports, in exact arithmetic, that
+/// way out being the line between the centres to a millionth; the depth
+/// between the centres (`8.3 - |centre|`, in `f64`) never grows. Returns
+/// how many motions went into the collider.
+#[allow(clippy::cast_possible_truncation)]
+fn slide_inside_a_round_collider<V: Vector>(degrees: f64, depth: f64) -> u32 {
+    let mut up = V::ZERO;
+    up[1] = 1.0;
+    let config = config(up);
+    let world = [Collider::new(1, ball(8.0), V::ZERO)];
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let way_out = [-sin, cos, 0.0];
+    let mut at = V::ZERO;
+    for axis in 0..2 {
+        at[axis] = (way_out[axis] * (8.3 - depth)) as f32;
+    }
+    let wide_of = |v: V| {
+        let mut out = [0.0; 3];
+        for axis in 0..V::AXES {
+            out[axis] = f64::from(v[axis]);
+        }
+        out
+    };
+    let centre = wide_of(at);
+    let inside = 8.3 - dot64(centre, centre).sqrt();
+    assert!(inside > 0.5 * depth, "the ball starts inside: {inside}");
+    let normal = unit64(centre);
+    let mut into = 0;
+    for step in 0..360u16 {
+        let (h_sin, h_cos) = (f64::from(step) + 0.5).to_radians().sin_cos();
+        let mut delta = V::ZERO;
+        delta[0] = (h_cos / 60.0) as f32;
+        delta[1] = (-1.0 / 180.0) as f32;
+        if V::AXES == 3 {
+            delta[2] = (h_sin / 60.0) as f32;
+        }
+        let context = format!("{degrees} degrees, {depth} in, heading {step}.5");
+        let (moved, contacts) =
+            slide(&ball(0.3), at, delta, &world[..], ALL_LAYERS, &config).unwrap();
+        if dot64(wide_of(delta), normal) >= 0.0 {
+            assert_eq!(moved, delta, "{context}: a motion out of it is free");
+            continue;
+        }
+        into += 1;
+        assert!(contacts.floor, "{context}: {contacts:?}");
+        for axis in (0..V::AXES).filter(|&axis| axis != 1) {
+            assert_eq!(
+                moved[axis].to_bits(),
+                delta[axis].to_bits(),
+                "{context}: moved {moved:?} for {delta:?}"
+            );
+        }
+        let reported = wide_of(contacts.last_floor_normal);
+        let off = add64(reported, normal, -1.0);
+        assert!(
+            dot64(off, off).sqrt() < 1e-6,
+            "{context}: way out {reported:?}"
+        );
+        let out = dot64(wide_of(moved), reported);
+        assert!(out >= 0.0, "{context}: {moved:?} goes {} in", -out);
+        let ended = add64(centre, wide_of(moved), 1.0);
+        assert!(8.3 - dot64(ended, ended).sqrt() <= inside, "{context}");
+    }
+    into
+}
+
+/// Defect (#1014, at a round collider): a ball that overlaps a ball
+/// collider was stopped for good by what rounding left of its slide along
+/// the way out. The overlap meets every motion into the normal between the
+/// centres at `t = 0`, the slide turns the motion along it, and the turn's
+/// rounding pointed into the normal as often as out; the overlap's rule,
+/// which lets no motion deeper however little, met that again, and every
+/// pass applied nothing. Oracle: physics.md 13, 16 and 19 (a body inside a
+/// collider moves out of it or along it, never deeper; motion left after a
+/// floor keeps its part across `up`) and the two balls' geometry in `f64`.
+/// A ball 0.1 mm and 1 mm into a ball of radius 8, 10, 20 and 35 degrees
+/// from its top, slid at 360 headings ([`slide_inside_a_round_collider`]).
+/// Before the fix, at either depth, none of the slides into the ball at 10
+/// degrees, 2 at 20 and 8 to 14 at 35 applied nothing (in 2D, as many).
+#[wasm_bindgen_test(unsupported = test)]
+fn a_ball_inside_a_round_collider_slides_along_its_way_out() {
+    for depth in [1e-4, 1e-3] {
+        for degrees in [10.0, 20.0, 35.0] {
+            let into = slide_inside_a_round_collider::<Vec3>(degrees, depth);
+            assert!(
+                into > 200,
+                "{degrees} degrees, {depth} in: {into} motions in"
+            );
+        }
+    }
+}
+
+/// Defect (#1014, in 2D): the same stop at a circle, whose pairs go through
+/// the 2D kernel. Oracle: as in 3D, each heading's run along x.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_ball_inside_a_round_collider_slides_along_its_way_out_in_2d() {
+    for depth in [1e-4, 1e-3] {
+        for degrees in [10.0, 20.0, 35.0] {
+            let into = slide_inside_a_round_collider::<Vec2>(degrees, depth);
+            assert!(
+                into > 200,
+                "{degrees} degrees, {depth} in: {into} motions in"
+            );
+        }
+    }
+}
+
 // ------------------------------------------------ shapes as data
 
 /// Defect: a collider whose numbers describe nothing that a query still

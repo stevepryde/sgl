@@ -4625,3 +4625,66 @@ Use the [current specs](README.md) for implementation and the
   Rationale: the two guarantees the spec states, a push that gains no
   height and a fall that slides down, hold at once when each is kept to
   the part of the motion it is about.
+- **D-142** Decision, 2026-12-05 (#1014): a slide lifts its turn along
+  the way out of a collider the body overlaps out of that face by what
+  rounding left of it going in, until it goes no deeper in exact
+  arithmetic (physics.md 13, 19). The overlap's rule is unchanged: it
+  still meets any motion into the way out, however little. It ends the
+  limit D-140 accepted that a body overlapping a ramp or a round
+  collider is stopped by a rounding's worth of its slide.
+  Before. A body inside a cut box or a round or convex collider meets
+  every motion into the way out at `t = 0` (`CutBox::embedded`,
+  `kernel::embedded`). The slide turned the motion along that face, and
+  rounding left a few units in the last place of it along the normal,
+  into it as often as out; the next pass, from the same place, met that
+  again, turned it again and applied nothing, every pass and every step.
+  Now. The query tells the slide when the contact is an overlap's way
+  out (`Met::inside`). The slide's turn is then nudged out of the face
+  on the axis the normal is largest along, by doubling steps from a unit
+  in the last place of the motion's largest component, until its dot
+  product with the normal, as `f32` sums it, is at least `2ε` times the
+  sum of the products' sizes, more than that sum can round by
+  (`slide::leaving`). At most 12 nudges, 4,095 such units together; a
+  turn they do not lift is handed on as it is, and the sweep stops it
+  where it stands, as before. A turn already out of the face, and every
+  turn after a contact that is not an overlap's, is untouched, so a body
+  within the contact band keeps D-140's rule and its bits.
+  Measured headless, `skin` 0.01, `snap_distance` 0.1, `normal_threshold`
+  0.7, on #1014's table (a ball of radius 0.3 and a box of half-extents
+  0.3, 0.1 mm and 1 mm into ramps of 10, 20 and 35 degrees, slid by
+  `(cos h, -1/3, sin h) / 60` at 360 headings): before, at either depth,
+  0, 6 and 12 of the ball's slides into the plane and 2, 6 and 8 of the
+  box's applied nothing, and at a ball of radius 8 none, 2 and 8 to 14;
+  now none, each keeps its run across `up`, and none goes into its way
+  out in exact arithmetic. One to four nudges lift nearly every turn,
+  eight the hardest in the crate's tests; none reached the cap. A body
+  walked 90 steps along a ramp it overlaps leaves it by about 1.4e-9 a
+  step, a rounding's worth.
+  Frozen values: no digest in `tests/sgl-physics/tests/parity.rs` moved,
+  on native and `wasm32`.
+  Sources. Godot's `move_and_slide` frees an overlapping body before it
+  moves, as `move_and_slide` here does (17); `slide` never pushes out
+  (13), so it keeps the rule itself.
+  Not taken: a share of the motion's length passed by the overlap's rule,
+  as the contact band passes one (D-140), which lets a body in by that
+  share each step; passing a motion whose part in is under the rounding
+  of the body's position, which the overlap's rule cannot measure (it
+  reads the target relative to the body) and which a body sliding for
+  long would still sink by; removing the part in once, exactly, on the
+  normal's largest axis, which the issue offered: the removal's own
+  rounding leaves the sign to chance again, and the nudges settle it;
+  and lifting every turn, which D-140 did not take, as it moves every
+  walk and the band rule already passes those turns.
+  Cost: on a pass that met an overlap's way out, one dot product and the
+  sum of its products' sizes, and one to a few nudges when the turn goes
+  in; every other pass is as before.
+  Accepted limits: `move_and_collide` turns nothing, so a motion a game
+  turns along such a face itself is still blocked when rounding leaves
+  any of it going in. A turn that kept under about a two-thousandth of
+  the motion it came from may not be lifted, and is turned again on the
+  next pass. A body whose cores overlap a round or convex collider's
+  reads its way out from its motion (physics.md 19), so a lifted turn
+  may meet another way out on the next pass.
+  Rationale: "never deeper" is a guarantee, so the slide, which makes the
+  turn, makes it go no deeper, rather than the overlap's rule allowing a
+  little deeper.

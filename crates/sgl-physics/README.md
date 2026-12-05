@@ -416,7 +416,8 @@ A move slides at most `MAX_SLIDES_2D` (3) times in 2D and `MAX_SLIDES_3D`
 (4) in 3D, stops a `skin` short of each contact along its path, breaks an
 exact tie between axes at a corner toward `up` (so a body landing exactly on
 a ledge's corner lands), and never pushes a body
-out of geometry it starts inside: it may leave or slide, never go deeper.
+out of geometry it starts inside: it may leave or slide, never go deeper,
+and rounding never stops that slide.
 After a floor (a face within `normal_threshold` of `up`, a walkable ramp
 included) the motion keeps all of its part across `up`, so ramps and
 landings do not slow a body; after a wall or a ceiling (a ramp too steep to

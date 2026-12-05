@@ -201,6 +201,12 @@ surfaces (#922) is planned in #914 and is not available until it lands.
     of a corner; raised by one each for ramps, #915), and never moves the
     body more than a rounding step into a solid collider. A body that starts inside one
     may move out or along it, and its least penetration depth never grows.
+    The way out meets any motion into it, however little, so a slide lifts
+    its turn along that face out of it by what rounding left going in: by
+    doubling nudges from a unit in the last place of the motion's largest
+    component, on the axis the face's normal is largest along, until the
+    motion goes no deeper in exact arithmetic, at most 4,095 such units
+    (D-142). Rounding never stops such a body or takes it deeper.
     A round or convex body inside a collider through the kernel may move
     where a way out is known and is otherwise not moved (19).
     `slide` does not push bodies out; `move_and_slide` does (17). Skin back-off
@@ -648,6 +654,9 @@ surfaces (#922) is planned in #914 and is not available until it lands.
       `slide`, `snap_to_ground` and `move_and_collide` let an overlapping
       body move along or out of a way out and block motion into it; with
       none known they block every motion, so the body does not move. A
+      slide's turn along a way out is lifted out of it (13), so rounding
+      does not stop it; `move_and_collide` turns nothing, and a motion a
+      game turns along the face itself is blocked if any of it goes in. A
       cast passes a collider the body overlaps by more than the slop
       measured back along its motion. `move_and_slide` pushes a body out
       (17), the kernel's way out among its candidates. Guaranteed: a body
