@@ -1,10 +1,78 @@
 //! What a material's values may be: the checks `Scene::add_materials` and
 //! `Scene::set_material` make before they change anything.
+use super::maps::{authored, normal_wrap};
 use crate::asset;
-use crate::asset::TextureWrap;
+use crate::asset::{Image, Material as AuthoredMaterial, TextureWrap};
 use crate::content::material::{AlphaMode, NormalLayer, SurfaceMaterial};
 use crate::scene::SceneError;
+use crate::scene::planar_reflectors::PlanarReflectors;
+use crate::scene::render_textures::RenderTextures;
+use crate::scene::shaders::Shaders;
+use crate::scene::textures;
+use crate::shading::bind::group2::MaterialMap;
 use crate::shading::material::{MAX_LAYER_CYCLES, layer_cycles};
+
+/// Validates `materials` and the images they were authored with, on every
+/// binding tier alike, without uploading (`Scene::add_materials`).
+pub(super) fn validate_authored(
+    device: &wgpu::Device,
+    materials: &[AuthoredMaterial],
+    images: &[Image],
+) -> Result<(), SceneError> {
+    for material in materials {
+        for map in MaterialMap::ALL {
+            if let Some(texture) = authored(material, map) {
+                let image = images.get(texture.image).ok_or(SceneError::MissingImage)?;
+                textures::validate(device, image)?;
+                validate_uv_transform(&texture.transform)?;
+            }
+        }
+        let values = SurfaceMaterial::authored(material);
+        validate_values(&values, 0, normal_wrap(material))?;
+    }
+    Ok(())
+}
+
+/// What `values` names, before the material it is for is looked up
+/// (`Scene::set_material`): a shader (`validate_shader`), a render texture
+/// and a planar reflector of the scene's or none, and no planar reflector
+/// on a blended material.
+pub(super) fn validate_references(
+    values: &SurfaceMaterial,
+    (shaders, render_textures, planar_reflectors): (&Shaders, &RenderTextures, &PlanarReflectors),
+) -> Result<(), SceneError> {
+    validate_shader(values, shaders)?;
+    if let Some(texture) = values.emission_render_texture {
+        render_textures.get(texture)?;
+    }
+    if let Some(reflector) = values.planar_reflector {
+        planar_reflectors.get(reflector)?;
+        if values.blended() {
+            return Err(SceneError::BlendedPlanarReflector);
+        }
+    }
+    Ok(())
+}
+
+/// The values a material may take, added or edited, on meshes of which
+/// `untangented` lack authored tangent frames, added with a normal map
+/// wrapped by `normal_wrap` (none without one), in the order a failure is
+/// reported.
+pub(super) fn validate_values(
+    values: &SurfaceMaterial,
+    untangented: u32,
+    normal_wrap: Option<[TextureWrap; 2]>,
+) -> Result<(), SceneError> {
+    validate_core(values)?;
+    validate_anisotropy(values, untangented)?;
+    validate_alpha(values)?;
+    validate_reflectance(values)?;
+    validate_iridescence(values)?;
+    validate_transmission(values)?;
+    validate_sheen(values)?;
+    validate_diffuse_transmission(values)?;
+    validate_normal_layers(values, normal_wrap)
+}
 
 /// The core values `values` may take, as glTF 2.0 and KHR_materials_
 /// clearcoat bound them: a metallic, roughness, clearcoat and clearcoat
@@ -12,7 +80,7 @@ use crate::shading::material::{MAX_LAYER_CYCLES, layer_cycles};
 /// and emission, which may exceed 1 (an unlit HDR surface, an emissive
 /// strength applied); a finite nonnegative environment scale; and finite
 /// normal, coat-normal and bump scales (signed scales are allowed).
-pub(super) fn validate_core(values: &SurfaceMaterial) -> Result<(), SceneError> {
+fn validate_core(values: &SurfaceMaterial) -> Result<(), SceneError> {
     let unit = |value: f32| (0.0..=1.0).contains(&value);
     let nonnegative = |value: &f32| value.is_finite() && *value >= 0.;
     if unit(values.metallic)
@@ -35,7 +103,7 @@ pub(super) fn validate_core(values: &SurfaceMaterial) -> Result<(), SceneError> 
 
 /// A map's transform: its offset, rotation and scale finite
 /// (`asset::UvTransform`), as KHR_texture_transform's numbers are.
-pub(super) fn validate_uv_transform(transform: &asset::UvTransform) -> Result<(), SceneError> {
+fn validate_uv_transform(transform: &asset::UvTransform) -> Result<(), SceneError> {
     let asset::UvTransform {
         offset,
         rotation,
@@ -55,10 +123,7 @@ pub(super) fn validate_uv_transform(transform: &asset::UvTransform) -> Result<()
 
 /// Anisotropy `values` may take on meshes of which `untangented` lack
 /// authored tangent frames.
-pub(super) fn validate_anisotropy(
-    values: &SurfaceMaterial,
-    untangented: u32,
-) -> Result<(), SceneError> {
+fn validate_anisotropy(values: &SurfaceMaterial, untangented: u32) -> Result<(), SceneError> {
     if !asset::valid_anisotropy(values.anisotropy_strength, values.anisotropy_rotation) {
         return Err(SceneError::InvalidAnisotropy);
     }
@@ -70,7 +135,7 @@ pub(super) fn validate_anisotropy(
 
 /// A masked material's cutoff, as glTF bounds `alphaCutoff`: finite and
 /// nonnegative. A NaN cutoff would cut out nothing.
-pub(super) fn validate_alpha(values: &SurfaceMaterial) -> Result<(), SceneError> {
+fn validate_alpha(values: &SurfaceMaterial) -> Result<(), SceneError> {
     match values.alpha {
         AlphaMode::Mask { cutoff } if !(cutoff.is_finite() && cutoff >= 0.) => {
             Err(SceneError::InvalidAlphaCutoff)
@@ -83,7 +148,7 @@ pub(super) fn validate_alpha(values: &SurfaceMaterial) -> Result<(), SceneError>
 /// least 1, infinity included (KHR_materials_ior; F0 is defined for none
 /// below), a specular strength and an occlusion strength in `0..=1`, as glTF
 /// bounds them, and a finite nonnegative specular colour.
-pub(super) fn validate_reflectance(values: &SurfaceMaterial) -> Result<(), SceneError> {
+fn validate_reflectance(values: &SurfaceMaterial) -> Result<(), SceneError> {
     if !(values.ior >= 1.
         && (0.0..=1.0).contains(&values.specular)
         && values
@@ -102,7 +167,7 @@ pub(super) fn validate_reflectance(values: &SurfaceMaterial) -> Result<(), Scene
 /// The thin film `values` may take (KHR_materials_iridescence): a strength
 /// in `0..=1`, a finite IOR of at least 1, and finite nonnegative
 /// thicknesses, the thinnest above the thickest allowed as glTF allows it.
-pub(super) fn validate_iridescence(values: &SurfaceMaterial) -> Result<(), SceneError> {
+fn validate_iridescence(values: &SurfaceMaterial) -> Result<(), SceneError> {
     if (0.0..=1.0).contains(&values.iridescence)
         && values.iridescence_ior.is_finite()
         && values.iridescence_ior >= 1.
@@ -123,7 +188,7 @@ pub(super) fn validate_iridescence(values: &SurfaceMaterial) -> Result<(), Scene
 /// takes no light; a finite nonnegative thickness and dispersion; a positive
 /// attenuation distance, infinity included; and an attenuation colour in
 /// `0..=1`.
-pub(super) fn validate_transmission(values: &SurfaceMaterial) -> Result<(), SceneError> {
+fn validate_transmission(values: &SurfaceMaterial) -> Result<(), SceneError> {
     let unit = |value: f32| (0.0..=1.0).contains(&value);
     let nonnegative = |value: f32| value.is_finite() && value >= 0.;
     if unit(values.transmission)
@@ -144,7 +209,7 @@ pub(super) fn validate_transmission(values: &SurfaceMaterial) -> Result<(), Scen
 
 /// The sheen `values` may take (KHR_materials_sheen): a colour and a
 /// roughness in `0..=1`, as glTF bounds them.
-pub(super) fn validate_sheen(values: &SurfaceMaterial) -> Result<(), SceneError> {
+fn validate_sheen(values: &SurfaceMaterial) -> Result<(), SceneError> {
     let unit = |value: &f32| (0.0..=1.0).contains(value);
     if values.sheen_color.iter().all(unit) && unit(&values.sheen_roughness) {
         Ok(())
@@ -156,7 +221,7 @@ pub(super) fn validate_sheen(values: &SurfaceMaterial) -> Result<(), SceneError>
 /// The diffuse transmission `values` may take
 /// (KHR_materials_diffuse_transmission): a share in `0..=1` and a finite
 /// nonnegative colour, as its schema bounds them.
-pub(super) fn validate_diffuse_transmission(values: &SurfaceMaterial) -> Result<(), SceneError> {
+fn validate_diffuse_transmission(values: &SurfaceMaterial) -> Result<(), SceneError> {
     if (0.0..=1.0).contains(&values.diffuse_transmission)
         && values
             .diffuse_transmission_color
@@ -174,7 +239,7 @@ pub(super) fn validate_diffuse_transmission(values: &SurfaceMaterial) -> Result<
 /// which must be there and repeat on both axes, at finite velocities and
 /// strengths, positive finite scales, and speeds whose whole repeats per
 /// period the record holds exactly.
-pub(super) fn validate_normal_layers(
+fn validate_normal_layers(
     values: &SurfaceMaterial,
     normal_wrap: Option<[TextureWrap; 2]>,
 ) -> Result<(), SceneError> {
@@ -199,10 +264,7 @@ pub(super) fn validate_normal_layers(
 
 /// The shader `values` names: one of the scene's, `shaders`, with a finite
 /// nonnegative displacement bound.
-pub(super) fn validate_shader(
-    values: &SurfaceMaterial,
-    shaders: &crate::scene::shaders::Shaders,
-) -> Result<(), SceneError> {
+fn validate_shader(values: &SurfaceMaterial, shaders: &Shaders) -> Result<(), SceneError> {
     let Some(shader) = values.shader else {
         return Ok(());
     };

@@ -65,7 +65,7 @@ impl Inputs {
         frame.elapsed_seconds = 0.;
         frame.previous_elapsed_seconds = 0.;
         frame.frame_count = 0;
-        if !ctx.scene.materials.holds_moving_records() {
+        if !ctx.scene.materials.counts.holds_moving_records() {
             frame.animation_phase = 0.;
         }
         frame.previous_animation_phase = frame.animation_phase;

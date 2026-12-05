@@ -488,7 +488,7 @@ impl View {
     ) -> (HistoryFrame, Effective) {
         self.settle(true);
         let history = self.begin_history(scene, input);
-        if scene.materials.holds_receivers() {
+        if scene.materials.counts.holds_receivers() {
             self.targets.hold_surface(device);
         }
         let effective = effective::resolve(

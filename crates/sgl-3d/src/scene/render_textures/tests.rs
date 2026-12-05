@@ -133,13 +133,13 @@ fn a_screen_counts_as_changing_while_its_picture_changes() {
     };
     let (mut scene, material) = scene_with_material(&device, &queue);
     let change = |scene: &Scene| scene.shading_changes().of(scene, material);
-    assert!(!scene.materials.holds_moving_surfaces());
+    assert!(!scene.materials.counts.holds_moving_surfaces());
     assert_eq!(change(&scene), ShadingChange::None);
     let texture = scene
         .add_render_texture(&device, RenderTexture::new([8, 4]))
         .expect("a render texture");
     name(&mut scene, &queue, material, Some(texture)).expect("a screen");
-    assert!(scene.materials.holds_moving_surfaces());
+    assert!(scene.materials.counts.holds_moving_surfaces());
     // New: black replaces whatever the material emitted before.
     assert_eq!(change(&scene), ShadingChange::Continuous);
     scene.test_frame(&device, &queue);
@@ -158,7 +158,7 @@ fn a_screen_counts_as_changing_while_its_picture_changes() {
         .expect("a resize");
     assert_eq!(change(&scene), ShadingChange::Continuous);
     name(&mut scene, &queue, material, None).expect("no screen");
-    assert!(!scene.materials.holds_moving_surfaces());
+    assert!(!scene.materials.counts.holds_moving_surfaces());
     assert_eq!(change(&scene), ShadingChange::None);
 }
 

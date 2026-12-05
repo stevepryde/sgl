@@ -52,7 +52,7 @@ pub(super) struct MapReaders {
     /// every light's shadow from the maps.
     pub blended: bool,
     /// A material passes diffuse light through
-    /// (`Materials::holds_diffuse_transmission`): a camera surface's other
+    /// (`Counts::holds_diffuse_transmission`): a camera surface's other
     /// side takes its shadow from the maps.
     pub transmission: bool,
     /// The scene holds a live probe, whose refresh samples the frame's
@@ -327,7 +327,7 @@ impl SceneContent {
         Self {
             ray_data: scene.ray_data(),
             fog_volumes: !scene.transient.fog_volume_corners.is_empty(),
-            receivers: scene.materials.holds_receivers(),
+            receivers: scene.materials.counts.holds_receivers(),
             dynamic_gi_volume: scene.dynamic_gi.is_some(),
             glow: scene.transient.glow_count > 0,
             mist: !scene.transient.mist_positions.is_empty(),

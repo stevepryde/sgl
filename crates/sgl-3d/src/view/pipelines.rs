@@ -194,7 +194,7 @@ impl GeometryPipelines {
                 occlusion_specular: false,
                 ..LitConstants::of(scene)
             },
-            scene.materials.holds_transmissive(),
+            scene.materials.counts.holds_transmissive(),
         );
         let changed = next != self.current;
         if changed {

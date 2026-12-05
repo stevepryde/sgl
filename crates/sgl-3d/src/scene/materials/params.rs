@@ -61,6 +61,21 @@ impl ParamBlock {
         }
     }
 
+    /// The blocks of `values`' shader, of its size, where it has one.
+    pub fn of_shader(
+        device: &wgpu::Device,
+        shaders: &crate::scene::shaders::Shaders,
+        values: &crate::content::material::SurfaceMaterial,
+    ) -> Option<Self> {
+        let shader = values.shader?;
+        let size = shaders
+            .get(shader.shader)
+            .expect("a validated material's shader lives")
+            .layout
+            .size;
+        Some(Self::new(device, size))
+    }
+
     /// This frame's block becomes `bytes`, of its size, and so the previous
     /// one too until the block was in a finished frame; returns whether it
     /// changed.

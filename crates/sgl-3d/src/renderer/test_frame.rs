@@ -265,7 +265,7 @@ impl TestRenderer {
             &mut view.views,
             &view.bindings.frame,
         );
-        if scene.materials.holds_receivers() {
+        if scene.materials.counts.holds_receivers() {
             view.targets.hold_surface(device);
         }
         let view = &mut self.view;

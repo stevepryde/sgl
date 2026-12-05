@@ -119,11 +119,11 @@ impl LitConstants {
         Self {
             rect_lights: scene.lights.holds_rect(),
             decals: !scene.decals.is_empty(),
-            films: scene.materials.holds_films(),
-            sheens: scene.materials.holds_sheens(),
-            diffuse_transmission: scene.materials.holds_diffuse_transmission(),
+            films: scene.materials.counts.holds_films(),
+            sheens: scene.materials.counts.holds_sheens(),
+            diffuse_transmission: scene.materials.counts.holds_diffuse_transmission(),
             light_cookies: scene.lights.holds_cookie(),
-            occlusion_specular: scene.materials.holds_occlusion_specular(),
+            occlusion_specular: scene.materials.counts.holds_occlusion_specular(),
         }
     }
 

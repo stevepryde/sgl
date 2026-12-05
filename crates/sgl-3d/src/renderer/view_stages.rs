@@ -222,7 +222,7 @@ pub(super) fn begin_view(
         &slot_lights,
         super::effective::MapReaders {
             blended: !views.blended.is_empty(),
-            transmission: scene.materials.holds_diffuse_transmission(),
+            transmission: scene.materials.counts.holds_diffuse_transmission(),
             live_probes: scene.has_live_probes(),
             planning: compiler.planning(),
         },

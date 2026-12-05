@@ -1130,11 +1130,11 @@ fn the_scene_holds_a_film_while_a_material_has_one() {
     let plain = scene
         .add_asset(&device, &queue, test_support::cube())
         .unwrap();
-    assert!(!scene.materials.holds_films());
+    assert!(!scene.materials.counts.holds_films());
     let mut filmed = test_support::cube();
     filmed.materials[0].iridescence = 0.5;
     let filmed = scene.add_asset(&device, &queue, filmed).unwrap();
-    assert!(scene.materials.holds_films(), "added with a film");
+    assert!(scene.materials.counts.holds_films(), "added with a film");
     let material = filmed.materials[0];
     let values = scene.material(material).unwrap();
     let bare = crate::SurfaceMaterial {
@@ -1142,14 +1142,14 @@ fn the_scene_holds_a_film_while_a_material_has_one() {
         ..values
     };
     scene.set_material(&queue, material, bare).unwrap();
-    assert!(!scene.materials.holds_films(), "edited out");
+    assert!(!scene.materials.counts.holds_films(), "edited out");
     scene
         .set_material(&queue, plain.materials[0], values)
         .unwrap();
-    assert!(scene.materials.holds_films(), "edited in");
+    assert!(scene.materials.counts.holds_films(), "edited in");
     scene.remove_model(plain.model).unwrap();
     scene.remove_material(plain.materials[0]).unwrap();
-    assert!(!scene.materials.holds_films(), "removed");
+    assert!(!scene.materials.counts.holds_films(), "removed");
 }
 
 // Plausible defects: a sheen or a share of diffuse light passed through
@@ -1167,7 +1167,7 @@ fn the_scene_holds_a_sheen_or_diffuse_transmission_while_a_material_has_one() {
     type Layer = (
         fn(&mut crate::asset::Material),
         fn(&mut crate::SurfaceMaterial),
-        fn(&crate::scene::materials::Materials) -> bool,
+        fn(&crate::scene::materials::Counts) -> bool,
     );
     let layers: [Layer; 2] = [
         (
@@ -1186,24 +1186,24 @@ fn the_scene_holds_a_sheen_or_diffuse_transmission_while_a_material_has_one() {
         let plain = scene
             .add_asset(&device, &queue, test_support::cube())
             .unwrap();
-        assert!(!holds(&scene.materials));
+        assert!(!holds(&scene.materials.counts));
         let mut layered = test_support::cube();
         add(&mut layered.materials[0]);
         let layered = scene.add_asset(&device, &queue, layered).unwrap();
-        assert!(holds(&scene.materials), "added with the layer");
+        assert!(holds(&scene.materials.counts), "added with the layer");
         let material = layered.materials[0];
         let values = scene.material(material).unwrap();
         let mut bare = values;
         strip(&mut bare);
         scene.set_material(&queue, material, bare).unwrap();
-        assert!(!holds(&scene.materials), "edited out");
+        assert!(!holds(&scene.materials.counts), "edited out");
         scene
             .set_material(&queue, plain.materials[0], values)
             .unwrap();
-        assert!(holds(&scene.materials), "edited in");
+        assert!(holds(&scene.materials.counts), "edited in");
         scene.remove_model(plain.model).unwrap();
         scene.remove_material(plain.materials[0]).unwrap();
-        assert!(!holds(&scene.materials), "removed");
+        assert!(!holds(&scene.materials.counts), "removed");
     }
 }
 

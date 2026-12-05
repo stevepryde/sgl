@@ -718,7 +718,8 @@ pub(crate) fn writers(
     let sprites = &views.sprites;
     CompositeDraws {
         blended: !views.blended.is_empty(),
-        moving_surfaces: (scene.materials.holds_moving_surfaces() || !views.mirrors.is_empty())
+        moving_surfaces: (scene.materials.counts.holds_moving_surfaces()
+            || !views.mirrors.is_empty())
             && composes(),
         sprites: !sprites.blended().is_empty()
             || !sprites.footprints.is_empty()
