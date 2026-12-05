@@ -7,8 +7,8 @@
 //! A technique is one graphics pipeline and the layout of its shader
 //! resources. Diligent binds resources through a shader resource binding
 //! (SRB) that outlives frames; `bind_group` makes a group for the technique's
-//! layout, which SSR keeps across frames (PROVENANCE.md DFX-66) and the other
-//! effects make when they draw.
+//! layout, and every pass keeps the groups it makes across frames
+//! (`KeptBindGroups`, PROVENANCE.md DFX-66, DFX-67).
 use crate::shaders::shader_source;
 use std::any::Any;
 use std::sync::{Arc, OnceLock};
@@ -362,10 +362,130 @@ impl PostFXRenderTechnique {
         label: &str,
         entries: &[wgpu::BindGroupEntry<'_>],
     ) -> wgpu::BindGroup {
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        BIND_GROUPS_MADE.with(|made| made.set(made.get() + 1));
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(label),
             layout: self.layout.as_ref().expect("initialized technique"),
             entries,
         })
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// The bind groups `PostFXRenderTechnique::bind_group` has made on this
+    /// thread: every group the effects make.
+    pub(crate) static BIND_GROUPS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// PROVENANCE.md DFX-67: one pass's bind groups, kept across frames as
+/// Diligent's shader resource bindings outlive them. It holds two, the
+/// period of the ping-pong histories and of a caller's alternating depth
+/// buffers, each with the layout and the resources it binds, which it
+/// holds so that none is freed and its identity reused while its group is
+/// kept. A group is found again by comparing those with the pass's entries,
+/// which allocates nothing; a pass whose entries match neither replaces the
+/// one used less recently, so a replaced resource is let go once the pass
+/// has bound two others. `clear` lets go of both.
+#[derive(Default)]
+pub(crate) struct KeptBindGroups {
+    kept: [Option<KeptBindGroup>; 2],
+    /// The one the last `get` returned.
+    last: usize,
+}
+
+struct KeptBindGroup {
+    layout: wgpu::BindGroupLayout,
+    bound: Vec<(u32, Bound)>,
+    group: wgpu::BindGroup,
+}
+
+/// A bound resource, held for its identity.
+enum Bound {
+    Buffer(wgpu::Buffer, wgpu::BufferAddress, Option<wgpu::BufferSize>),
+    View(wgpu::TextureView),
+    Sampler(wgpu::Sampler),
+}
+
+impl Bound {
+    fn of(resource: &wgpu::BindingResource<'_>) -> Self {
+        match resource {
+            wgpu::BindingResource::Buffer(binding) => {
+                Self::Buffer(binding.buffer.clone(), binding.offset, binding.size)
+            }
+            wgpu::BindingResource::TextureView(view) => Self::View((*view).clone()),
+            wgpu::BindingResource::Sampler(sampler) => Self::Sampler((*sampler).clone()),
+            _ => unreachable!("the effects bind buffers, texture views and samplers"),
+        }
+    }
+
+    fn is(&self, resource: &wgpu::BindingResource<'_>) -> bool {
+        match (self, resource) {
+            (Self::Buffer(buffer, offset, size), wgpu::BindingResource::Buffer(binding)) => {
+                buffer == binding.buffer && *offset == binding.offset && *size == binding.size
+            }
+            (Self::View(view), wgpu::BindingResource::TextureView(other)) => view == *other,
+            (Self::Sampler(sampler), wgpu::BindingResource::Sampler(other)) => sampler == *other,
+            _ => false,
+        }
+    }
+}
+
+impl KeptBindGroup {
+    fn binds(&self, layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry<'_>]) -> bool {
+        self.layout == *layout
+            && self.bound.len() == entries.len()
+            && self
+                .bound
+                .iter()
+                .zip(entries)
+                .all(|((binding, bound), entry)| {
+                    *binding == entry.binding && bound.is(&entry.resource)
+                })
+    }
+}
+
+impl KeptBindGroups {
+    /// `tech`'s group of `entries`: a kept one that binds them, or one made
+    /// in place of the group used less recently.
+    pub(crate) fn get(
+        &mut self,
+        device: &wgpu::Device,
+        tech: &PostFXRenderTechnique,
+        label: &str,
+        entries: &[wgpu::BindGroupEntry<'_>],
+    ) -> &wgpu::BindGroup {
+        let layout = tech.layout.as_ref().expect("initialized technique");
+        let found = self.kept.iter().position(|kept| {
+            kept.as_ref()
+                .is_some_and(|kept| kept.binds(layout, entries))
+        });
+        let slot = found.unwrap_or(1 - self.last);
+        if found.is_none() {
+            // What the replaced group bound goes before its successor is made.
+            self.kept[slot] = None;
+            self.kept[slot] = Some(KeptBindGroup {
+                layout: layout.clone(),
+                bound: entries
+                    .iter()
+                    .map(|entry| (entry.binding, Bound::of(&entry.resource)))
+                    .collect(),
+                group: tech.bind_group(device, label, entries),
+            });
+        }
+        self.last = slot;
+        &self.kept[slot].as_ref().expect("kept above").group
+    }
+
+    /// Lets go of the kept groups and what they bind.
+    pub(crate) fn clear(&mut self) {
+        self.kept = [None, None];
+    }
+
+    /// The kept groups.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn groups(&self) -> impl Iterator<Item = &wgpu::BindGroup> {
+        self.kept.iter().flatten().map(|kept| &kept.group)
     }
 }

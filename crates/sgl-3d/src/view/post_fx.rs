@@ -199,11 +199,18 @@ fn pass_group(pass: &str) -> &'static str {
 
 impl PostFx {
     /// Lets go of the groups that bind the view's targets, which its
-    /// resize replaced (#1007); the next frame that runs it makes them
-    /// again.
+    /// resize replaced (#1007), the effects' included (sgl-post-fx's
+    /// DFX-67); the next frame that runs it makes them again.
     pub fn forget_inputs(&mut self) {
         for pass in [&mut self.traced_pass, &mut self.temporal_pass] {
             pass.group = None;
+        }
+        self.context.forget_inputs();
+        if let Some(ssr) = &mut self.ssr {
+            ssr.forget_inputs();
+        }
+        if let Some(taa) = &mut self.taa {
+            taa.forget_inputs();
         }
     }
 

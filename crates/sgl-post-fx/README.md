@@ -114,6 +114,12 @@ The effects read the previous depth buffer handed to `context.execute`
 itself, so it must still hold the previous frame's depth when they execute
 (PROVENANCE.md, DFX-65).
 
+Each pass keeps its last two bind groups, which hold the views they bind, so
+a warmed frame makes none (DFX-67). `prepare_resources` lets go of them when
+the render size changes; a caller that replaces its views and then stops
+executing an effect calls `forget_inputs` on the context and each effect to
+free them at once.
+
 TAA runs the same way, after the context:
 
 ```rust,ignore

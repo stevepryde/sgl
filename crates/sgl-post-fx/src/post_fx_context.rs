@@ -11,8 +11,8 @@
 //! DFX-65). TAA finds the closest motion vectors itself (PROVENANCE.md
 //! DFX-13).
 use crate::render_technique::{
-    DepthStencilStateDesc, InPlace, Pipelines, PostFXRenderTechnique, Resource, Shader,
-    create_shader,
+    DepthStencilStateDesc, InPlace, KeptBindGroups, Pipelines, PostFXRenderTechnique, Resource,
+    Shader, create_shader,
 };
 use crate::structures::CameraAttribs;
 use std::collections::HashMap;
@@ -171,6 +171,11 @@ pub struct PostFXContext {
     previous_depth: Option<wgpu::TextureView>,
     point_clamp: wgpu::Sampler,
     linear_clamp: wgpu::Sampler,
+    /// The passes' kept bind groups (PROVENANCE.md DFX-67): the blue
+    /// noise's, the reprojected depth's, and the copies', by technique.
+    blue_noise_groups: KeptBindGroups,
+    reprojected_depth_groups: KeptBindGroups,
+    copy_groups: HashMap<RenderTechniqueKey, KeptBindGroups>,
 }
 
 fn texture_2d(
@@ -282,6 +287,9 @@ impl PostFXContext {
                 wgpu::FilterMode::Linear,
                 wgpu::MipmapFilterMode::Linear,
             ),
+            blue_noise_groups: KeptBindGroups::default(),
+            reprojected_depth_groups: KeptBindGroups::default(),
+            copy_groups: HashMap::new(),
         }
     }
 
@@ -322,6 +330,9 @@ impl PostFXContext {
         if resources_match {
             return;
         }
+        // PROVENANCE.md DFX-67: the caller's buffers of another size go
+        // with the groups that bind them.
+        self.forget_inputs();
 
         let (width, height) = (self.frame_desc.width, self.frame_desc.height);
         self.reprojected_depth = Some(view(&texture_2d(
@@ -372,6 +383,19 @@ impl PostFXContext {
 
     pub fn is_psos_ready(&self) -> bool {
         self.pso_ready
+    }
+
+    /// Lets go of what the context holds of the caller's (PROVENANCE.md
+    /// DFX-67): the kept bind groups that bind its buffers, its previous
+    /// depth buffer and its camera buffer. A caller whose buffers are
+    /// replaced (a resize) and that may not execute again soon calls this
+    /// so they are freed; the next `execute` makes what it needs again.
+    /// `prepare_resources` does it when the render size changes.
+    pub fn forget_inputs(&mut self) {
+        self.reprojected_depth_groups.clear();
+        self.copy_groups.clear();
+        self.previous_depth = None;
+        self.caller_constant_buffer = None;
     }
 
     pub fn get_transition_alpha(&self, elapsed_time: f32) -> f32 {
@@ -517,8 +541,9 @@ impl PostFXContext {
         if !render_tech.is_initialized_pso() {
             return;
         }
-        let group = render_tech.bind_group(
+        let group = self.copy_groups.entry(key).or_default().get(
             attribs.device,
+            render_tech,
             "PostFXContext::CopyTexture",
             &[
                 wgpu::BindGroupEntry {
@@ -540,7 +565,7 @@ impl PostFXContext {
             "PostFXContext::CopyTexture",
             &[rtv],
             render_tech,
-            &group,
+            group,
             0..3,
             attribs.timestamp_writes.take(),
         );
@@ -639,8 +664,9 @@ impl PostFXContext {
             feature_flags: self.feature_flags,
             texture_format: None,
         }];
-        let group = tech.bind_group(
+        let group = self.blue_noise_groups.get(
             device,
+            tech,
             "ComputeBlueNoiseTexture",
             &[
                 wgpu::BindGroupEntry {
@@ -658,7 +684,7 @@ impl PostFXContext {
             "ComputeBlueNoiseTexture",
             &[&self.blue_noise_textures[0], &self.blue_noise_textures[1]],
             tech,
-            &group,
+            group,
             blue_noise_vertices(self.frame_desc.index),
             attribs.timestamp_writes.take(),
         );
@@ -671,13 +697,19 @@ impl PostFXContext {
             feature_flags: self.feature_flags,
             texture_format: None,
         }];
-        let group = tech.bind_group(
+        let camera_attribs_cb = self
+            .caller_constant_buffer
+            .as_ref()
+            .or(self.owned_constant_buffer.as_ref())
+            .expect("executed context");
+        let group = self.reprojected_depth_groups.get(
             device,
+            tech,
             "ComputeReprojectedDepth",
             &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.get_camera_attribs_cb().as_entire_binding(),
+                    resource: camera_attribs_cb.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -690,9 +722,9 @@ impl PostFXContext {
         draw(
             render_attribs.device_context,
             "ComputeReprojectedDepth",
-            &[self.get_reprojected_depth()],
+            &[self.reprojected_depth.as_ref().expect("prepared resources")],
             tech,
-            &group,
+            group,
             0..3,
             render_attribs
                 .pass_timestamps
@@ -700,6 +732,9 @@ impl PostFXContext {
         );
     }
 }
+
+/// The most render targets a pass of the effects draws to.
+pub(crate) const MAX_RENDER_TARGETS: usize = 3;
 
 /// `SetRenderTargets`, `SetPipelineState`, `CommitShaderResources` and `Draw`
 /// without a depth-stencil view, for a draw that covers its targets and
@@ -715,23 +750,25 @@ pub(crate) fn draw(
     vertices: std::ops::Range<u32>,
     timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
 ) {
-    let attachments: Vec<_> = rtvs
-        .iter()
-        .map(|view| {
-            Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })
+    assert!(
+        rtvs.len() <= MAX_RENDER_TARGETS,
+        "{label}: too many targets"
+    );
+    // On the stack (PROVENANCE.md DFX-67).
+    let attachments: [_; MAX_RENDER_TARGETS] = std::array::from_fn(|index| {
+        rtvs.get(index).map(|view| wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
         })
-        .collect();
+    });
     let mut pass = device_context.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
-        color_attachments: &attachments,
+        color_attachments: &attachments[..rtvs.len()],
         timestamp_writes,
         ..Default::default()
     });

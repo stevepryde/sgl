@@ -941,13 +941,15 @@ fn measure_weight(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-// PROVENANCE.md DFX-66: the passes keep their bind groups across frames
-// while the views they bind are unchanged, and a changed view takes effect
-// at once. A still camera looks over a mirror floor at a wall lit at 1; its
-// depth buffers alternate frame to frame, as SGL3D's do. From the third
-// frame every group is one already kept. Then the colour view is replaced
-// by one of the wall lit at 2: the intersection must read it at once, and
-// the groups of the replaced view are released two frames later.
+// PROVENANCE.md DFX-66, DFX-67: the passes keep their bind groups across
+// frames while the views they bind are unchanged, and a changed view takes
+// effect at once. A still camera looks over a mirror floor at a wall lit
+// at 1; its depth buffers alternate frame to frame, as SGL3D's do. From the
+// third frame every group is one already kept, and no frame makes one.
+// Then the colour
+// view is replaced by one of the wall lit at 2: the intersection, its only
+// reader, must read it at once, and its two groups that bound the replaced
+// view are replaced by the frame after, every other group kept.
 #[test]
 fn kept_bind_groups_follow_the_views_they_bind() {
     let Some((device, queue)) = device() else {
@@ -1064,12 +1066,7 @@ fn kept_bind_groups_follow_the_views_they_bind() {
         });
         queue.submit([encoder.finish()]);
         // The kept groups, by identity.
-        let mut groups: Vec<wgpu::BindGroup> = ssr
-            .bind_groups
-            .groups
-            .values()
-            .map(|kept| kept.group.clone())
-            .collect();
+        let mut groups: Vec<wgpu::BindGroup> = ssr.bind_groups.groups().cloned().collect();
         groups.sort();
         groups
     };
@@ -1106,12 +1103,24 @@ fn kept_bind_groups_follow_the_views_they_bind() {
             .iter()
             .all(|light| (light - 1.).abs() < 0.01)
     );
+    let made = crate::render_technique::BIND_GROUPS_MADE.with(std::cell::Cell::get);
+    frame(&mut ssr, 5, &dim);
+    assert_eq!(
+        crate::render_technique::BIND_GROUPS_MADE.with(std::cell::Cell::get),
+        made,
+        "a frame with the views of the frame before last made bind groups"
+    );
 
+    // Not in both: the groups of one frame that the other lacks.
+    let differ = |a: &[wgpu::BindGroup], b: &[wgpu::BindGroup]| {
+        a.iter().filter(|group| !b.contains(group)).count()
+    };
     let bright = color(2.);
-    let changed = frame(&mut ssr, 5, &bright);
-    assert!(
-        changed.len() > kept[4].len(),
-        "the new colour view made no bind group"
+    let changed = frame(&mut ssr, 6, &bright);
+    assert_eq!(
+        (changed.len(), differ(&kept[4], &changed)),
+        (kept[4].len(), 1),
+        "the new colour view replaced other than the intersection's group"
     );
     let lights = reflected(&ssr);
     assert!(
@@ -1120,12 +1129,12 @@ fn kept_bind_groups_follow_the_views_they_bind() {
         lights.iter().find(|light| (*light - 2.).abs() >= 0.01)
     );
     let mut last = changed;
-    for index in 6..9 {
+    for index in 7..10 {
         last = frame(&mut ssr, index, &bright);
     }
     assert_eq!(
-        last.len(),
-        kept[4].len(),
-        "groups of the replaced colour view were kept"
+        (last.len(), differ(&kept[4], &last)),
+        (kept[4].len(), 2),
+        "the groups of the replaced colour view were kept"
     );
 }

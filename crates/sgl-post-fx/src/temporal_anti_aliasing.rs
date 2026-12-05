@@ -8,7 +8,8 @@
 //! Implements [temporal anti-aliasing post-process effect](https://github.com/DiligentGraphics/DiligentFX/tree/master/PostProcess/TemporalAntiAliasing).
 use crate::post_fx_context::{self, PostFXContext, TextureOperationAttribs, draw};
 use crate::render_technique::{
-    DepthStencilStateDesc, InPlace, Pipelines, PostFXRenderTechnique, Resource, create_shader,
+    DepthStencilStateDesc, InPlace, KeptBindGroups, Pipelines, PostFXRenderTechnique, Resource,
+    create_shader,
 };
 use crate::screen_space_reflection::PostFxExecutionStatus;
 use crate::structures::{CameraAttribs, TemporalAntiAliasingAttribs};
@@ -195,6 +196,9 @@ struct AccumulationBufferInfo {
     feature_flags: FeatureFlags,
 
     shader_attribs: TemporalAntiAliasingAttribs,
+    /// The resolve's kept bind groups, one per parity of the frame index
+    /// while its inputs stay the same (PROVENANCE.md DFX-67).
+    bind_groups: KeptBindGroups,
 }
 
 impl Default for AccumulationBufferInfo {
@@ -209,6 +213,7 @@ impl Default for AccumulationBufferInfo {
             last_frame_idx: None,
             feature_flags: FeatureFlags::NONE,
             shader_attribs: TemporalAntiAliasingAttribs::default(),
+            bind_groups: KeptBindGroups::default(),
         }
     }
 }
@@ -239,6 +244,9 @@ impl AccumulationBufferInfo {
         // DFX-53: the buffers created below hold no history, so the next
         // frame is a reset, as the first is.
         self.last_frame_idx = None;
+        // DFX-67: the groups bind the buffers replaced below, and the
+        // caller's of the old size.
+        self.bind_groups.clear();
 
         if self.constant_buffer.is_none() {
             self.constant_buffer = Some(device.create_buffer_init(
@@ -609,10 +617,10 @@ impl TemporalAntiAliasing {
 
         let all_psos_ready =
             self.all_psos_ready && resolve_ready && render_attribs.post_fx_context.is_psos_ready();
-        let acc_buffer = &self.accumulation_buffers[&render_attribs.accumulation_buffer_idx];
         if all_psos_ready {
-            self.compute_temporal_accumulation(render_attribs, acc_buffer, responsive);
+            self.compute_temporal_accumulation(render_attribs, responsive);
         } else {
+            let acc_buffer = &self.accumulation_buffers[&render_attribs.accumulation_buffer_idx];
             self.compute_placeholder_texture(render_attribs, acc_buffer, responsive);
         }
 
@@ -620,6 +628,17 @@ impl TemporalAntiAliasing {
             PostFxExecutionStatus::Ready
         } else {
             PostFxExecutionStatus::Pending
+        }
+    }
+
+    /// Lets go of the kept bind groups, and so of the caller's views they
+    /// bind (PROVENANCE.md DFX-67). A caller whose views are replaced (a
+    /// resize) and that may not execute again soon calls this so they are
+    /// freed; the next `execute` makes its groups again.
+    /// `prepare_resources` does it when the buffers are recreated.
+    pub fn forget_inputs(&mut self) {
+        for acc_buffer in self.accumulation_buffers.values_mut() {
+            acc_buffer.bind_groups.clear();
         }
     }
 
@@ -827,11 +846,14 @@ impl TemporalAntiAliasing {
     }
 
     fn compute_temporal_accumulation(
-        &self,
+        &mut self,
         render_attribs: &mut RenderAttributes<'_, '_>,
-        acc_buff: &AccumulationBufferInfo,
         responsive: Responsive,
     ) {
+        let acc_buff = self
+            .accumulation_buffers
+            .get_mut(&render_attribs.accumulation_buffer_idx)
+            .expect("prepared accumulation buffer");
         let ctx = &*render_attribs.post_fx_context;
         let tech = &self.render_tech[&RenderTechniqueKey {
             render_tech: RenderTech::ComputeTemporalAccumulation,
@@ -843,80 +865,99 @@ impl TemporalAntiAliasing {
         let frame_index = ctx.get_frame_desc().index;
         let curr_buff_idx = frame_index & 0x01;
         let prev_buff_idx = frame_index.wrapping_add(1) & 0x01;
-        let prev_buffer_srv = acc_buff.accumulated_buffer(prev_buff_idx);
-        let curr_buffer_rtv = acc_buff.accumulated_buffer(curr_buff_idx);
+        let buffers = acc_buff
+            .accumulated_buffers
+            .as_ref()
+            .expect("TemporalAntiAliasing::PrepareResources");
+        let closest_motion = acc_buff
+            .closest_motion
+            .as_ref()
+            .expect("TemporalAntiAliasing::PrepareResources");
+        let prev_buffer_srv = &buffers[prev_buff_idx as usize];
+        let curr_buffer_rtv = &buffers[curr_buff_idx as usize];
 
         let texture = wgpu::BindingResource::TextureView;
-        let mut responsive_entries: Vec<wgpu::BindGroupEntry<'_>> = render_attribs
+        // On the stack (PROVENANCE.md DFX-67): the ten the resolve always
+        // binds, then its responsive inputs, at most two masks and the
+        // neighbourhood motion. The spare entries repeat the first until
+        // they are filled.
+        let camera = wgpu::BindGroupEntry {
+            binding: 0,
+            resource: ctx.get_camera_attribs_cb().as_entire_binding(),
+        };
+        let mut entries = [
+            camera.clone(),
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: acc_buff
+                    .constant_buffer
+                    .as_ref()
+                    .expect("prepared buffer")
+                    .as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: texture(render_attribs.color_buffer_srv),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: texture(prev_buffer_srv),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: texture(render_attribs.motion_vectors_srv),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: texture(ctx.get_reprojected_depth()),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: texture(ctx.get_previous_depth()),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::Sampler(&self.linear_clamp),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: texture(&closest_motion[prev_buff_idx as usize]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: texture(render_attribs.depth_buffer_srv),
+            },
+            camera.clone(),
+            camera.clone(),
+            camera,
+        ];
+        let mut len = 10;
+        for (&mask, binding) in render_attribs
             .responsive_masks
             .iter()
             .take(responsive.masks as usize)
             .zip(10..)
-            .map(|(&mask, binding)| wgpu::BindGroupEntry {
+        {
+            entries[len] = wgpu::BindGroupEntry {
                 binding,
                 resource: texture(mask),
-            })
-            .collect();
+            };
+            len += 1;
+        }
         if responsive.neighborhood_tile > 0
             && let Some(neighborhood) = render_attribs.neighborhood_motion
         {
-            responsive_entries.push(wgpu::BindGroupEntry {
+            entries[len] = wgpu::BindGroupEntry {
                 binding: 12,
                 resource: texture(neighborhood.srv),
-            });
+            };
+            len += 1;
         }
-        let group = tech.bind_group(
+        let group = acc_buff.bind_groups.get(
             render_attribs.device,
+            tech,
             "ComputeTemporalAccumulation",
-            &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: ctx.get_camera_attribs_cb().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: acc_buff
-                        .constant_buffer
-                        .as_ref()
-                        .expect("prepared buffer")
-                        .as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: texture(render_attribs.color_buffer_srv),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: texture(prev_buffer_srv),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: texture(render_attribs.motion_vectors_srv),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: texture(ctx.get_reprojected_depth()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: texture(ctx.get_previous_depth()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_clamp),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: texture(acc_buff.closest_motion(prev_buff_idx)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: texture(render_attribs.depth_buffer_srv),
-                },
-            ]
-            .into_iter()
-            .chain(responsive_entries)
-            .collect::<Vec<_>>(),
+            &entries[..len],
         );
 
         // PROVENANCE.md DFX-13: the resolve also writes this frame's closest
@@ -924,9 +965,9 @@ impl TemporalAntiAliasing {
         draw(
             render_attribs.device_context,
             "TemporalAccumulation",
-            &[curr_buffer_rtv, acc_buff.closest_motion(curr_buff_idx)],
+            &[curr_buffer_rtv, &closest_motion[curr_buff_idx as usize]],
             tech,
-            &group,
+            group,
             0..3,
             render_attribs
                 .pass_timestamps
