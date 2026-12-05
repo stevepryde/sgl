@@ -588,16 +588,27 @@ plus a coarse 32-pixel tile `neighborhood_motion` pass to clear vacated pixels.
   with a post-YCoCg RGB neighbourhood clamp, and guards `SDRToHDR` against its
   `1.0` pole.
 - Keeps Filament's `TAA_ADAPTIVE_BOX_STRENGTH = 0.10` on the inner variance
-  box and adds a contrast-gated outer 3×3 RGB hull clamp
-  (`TAA_ADAPTIVE_HULL_STRENGTH = 0.50` when history exceeds `1.25×` the local
-  RGB span outside `[RGBMin, RGBMax]`), removing
-  `RenderAttributes::neighborhood_motion` / `NeighborhoodMotion` /
-  `TAA_OPTION_NEIGHBORHOOD_MOTION_TILE`, allowing SGL3D to delete its 3-pass
-  `TAA motion reach` stage while every fast-departure scenario clears to the
-  binary16 floor (`<= 0.0000122` sky / `<= 0.0000855` wall) and stationary
-  silhouettes (`std_dev 0.00628`) and speculars (`0.27%` rel std) stay rock
-  solid. Verified by
+  box (applied once, not twice) and adds a contrast-gated outer 3×3 RGB hull
+  clamp (`TAA_ADAPTIVE_HULL_STRENGTH = 0.50` when history exceeds `1.25×` the
+  local RGB span outside `[RGBMin, RGBMax]`, requiring two consecutive outlier
+  frames at rest when `hold == 0` so a single-phase Halton miss on sub-pixel
+  HDR geometry keeps Filament's resting `0.10` pull while multi-frame
+  departures still clear within the 12-frame hold; immediate during active
+  holds), removing `RenderAttributes::neighborhood_motion` /
+  `NeighborhoodMotion` / `TAA_OPTION_NEIGHBORHOOD_MOTION_TILE`, allowing SGL3D
+  to delete its 3-pass `TAA motion reach` stage while every fast-departure
+  scenario clears to the binary16 floor (`<= 0.0000122` sky / `<= 0.0000855`
+  wall) and stationary silhouettes (`std_dev 0.00628`) and speculars (`0.27%`
+  rel std) stay rock solid.
+- Requires the whole current 3×3 depth neighbourhood to be sky
+  (`current_max == 0. && history_min > 0.`) symmetrically with the arrival
+  branch (`current_min > 0. && history_max == 0.`) in `AdaptiveDisocclusion`,
+  matching its comment so a stationary sub-pixel sky sliver at a silhouette
+  cannot wipe history and arm a 12-frame hold.
+- Verified by
   `taa_jitter_reconstruction_recovers_signed_linear_ramp_both_axes`,
   `taa_subpixel_edge_nyquist_suppression_and_coverage_convergence` (71× Nyquist
-  suppression, 6.86× analytic coverage improvement), and
-  `taa_ycocg_hdr_impulse_energy_and_flat_chroma_stability`.
+  suppression, 6.86× analytic coverage improvement),
+  `taa_ycocg_hdr_impulse_energy_and_flat_chroma_stability`,
+  `taa_adaptive_subpixel_sky_sliver_at_rest_does_not_disocclude`, and
+  `taa_adaptive_single_frame_subpixel_miss_keeps_filament_box_and_departure_clears`.

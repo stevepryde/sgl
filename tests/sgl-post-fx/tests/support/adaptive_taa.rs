@@ -1834,3 +1834,312 @@ fn taa_ycocg_hdr_impulse_energy_and_flat_chroma_stability() {
         "flat-chroma YCoCg edge temporal std_dev {std} too noisy"
     );
 }
+
+/// Independent mathematical verification:
+///
+/// 1. A stationary sub-pixel sky sliver hitting only the centre texel of a
+///    far-surface silhouette (all 8 neighbours remain on the surface, so
+///    `current_max > 0`) must NOT trigger categorical sky disocclusion: the
+///    comment on `AdaptiveDisocclusion` requires the whole 3x3 neighbourhood
+///    (`current_max == 0 && history_min > 0`). With the centre-only check
+///    (`depths.Center == 0`), a single jittered sky texel wiped 100% of
+///    history and armed a 12-frame hold.
+///    Oracle: on the sliver frame, history keeps Filament's resting weight
+///    (`alpha = 1 - 0.12 * 0.3 = 0.964`) so SDR radiance drops by at most
+///    `1 - 0.964 = 3.6%` of the step (plus Blackman-Harris reconstruction
+///    blend with the surrounding surface).
+/// 2. When the ENTIRE 3x3 turns to sky (`current_max == 0 && history_min > 0`),
+///    categorical disocclusion still fires at 1.0 and resolves to the sky
+///    colour on that frame within binary16 rounding (`< 0.002`).
+#[test]
+fn taa_adaptive_subpixel_sky_sliver_at_rest_does_not_disocclude() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let (cx, cy) = (SIZE[0] / 2, SIZE[1] / 2);
+    let centre_idx = (cy * SIZE[0] + cx) as usize;
+    let surface_val = 0.8f32;
+    let sky_val = 0.05f32;
+    let motion = texture(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba32Float,
+        bytemuck::cast_slice(&[0f32, 0., 0., 1.]),
+    );
+    let mut surface_rgba = Vec::with_capacity((SIZE[0] * SIZE[1] * 4) as usize);
+    let mut sliver_rgba = Vec::with_capacity((SIZE[0] * SIZE[1] * 4) as usize);
+    let mut sky_rgba = Vec::with_capacity((SIZE[0] * SIZE[1] * 4) as usize);
+    for idx in 0..(SIZE[0] * SIZE[1]) as usize {
+        surface_rgba.extend_from_slice(&[surface_val, surface_val, surface_val, 1.0]);
+        let s = if idx == centre_idx {
+            sky_val
+        } else {
+            surface_val
+        };
+        sliver_rgba.extend_from_slice(&[s, s, s, 1.0]);
+        sky_rgba.extend_from_slice(&[sky_val, sky_val, sky_val, 1.0]);
+    }
+    let surface_color = texels(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba16Float,
+        &half(&surface_rgba),
+    );
+    let sliver_color = texels(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba16Float,
+        &half(&sliver_rgba),
+    );
+    let sky_color = texels(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba16Float,
+        &half(&sky_rgba),
+    );
+
+    for reversed in [false, true] {
+        let mut context = PostFXContext::new(&device, &queue, Default::default());
+        let mut taa = TemporalAntiAliasing::new(&device);
+        let base_cam = jittered_camera(reversed, 0, [0.; 2], 0.);
+        let surf_d = base_cam.m_proj[10] + base_cam.m_proj[14] / FAR_SURFACE_Z;
+        let sky_d = base_cam.f_far_plane_depth;
+
+        let mut enc = device.create_command_encoder(&Default::default());
+        let surface_depth = depth(&device, &mut enc, surf_d);
+        let mut sliver_depths = vec![surf_d; (SIZE[0] * SIZE[1]) as usize];
+        sliver_depths[centre_idx] = sky_d;
+        let sliver_depth = depth_values(&device, &queue, &mut enc, &sliver_depths);
+        let sky_depth = depth(&device, &mut enc, sky_d);
+        queue.submit([enc.finish()]);
+
+        let ctx_flags = if reversed {
+            post_fx_context::FeatureFlags::REVERSED_DEPTH
+        } else {
+            post_fx_context::FeatureFlags::NONE
+        };
+        let mut prev_cam = base_cam;
+        let mut prev_is_sliver = false;
+        let mut sliver_out = 0.0f32;
+        let mut whole_sky_out = 0.0f32;
+
+        // Frames 0..24 settle surface; frame 24 hits a 1-texel sky sliver at
+        // centre; frames 25..28 restore surface; frame 29 reveals whole sky.
+        for index in 0..30u32 {
+            let curr = jittered_camera(reversed, index, [0.; 2], 0.);
+            let (col, dep, is_sliver) = match index {
+                24 => (&sliver_color, &sliver_depth, true),
+                29 => (&sky_color, &sky_depth, false),
+                _ => (&surface_color, &surface_depth, false),
+            };
+            let prev_dep = if index == 0 {
+                &surface_depth
+            } else if prev_is_sliver {
+                &sliver_depth
+            } else {
+                &surface_depth
+            };
+            let mut encoder = device.create_command_encoder(&Default::default());
+            context.prepare_resources(
+                &device,
+                &FrameDesc {
+                    index,
+                    width: SIZE[0],
+                    height: SIZE[1],
+                    output_width: SIZE[0],
+                    output_height: SIZE[1],
+                },
+                ctx_flags,
+            );
+            taa.prepare_resources(&device, &mut encoder, &context, FULL_MODERN_TAA, 0);
+            context.execute(&mut RenderAttributes {
+                device: &device,
+                queue: &queue,
+                device_context: &mut encoder,
+                curr_depth_buffer_srv: dep,
+                prev_depth_buffer_srv: prev_dep,
+                curr_camera: Some(&curr),
+                prev_camera: Some(&prev_cam),
+                camera_attribs_cb: None,
+                pass_timestamps: None,
+            });
+            taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
+                device: &device,
+                queue: &queue,
+                device_context: &mut encoder,
+                post_fx_context: &mut context,
+                color_buffer_srv: col,
+                depth_buffer_srv: dep,
+                motion_vectors_srv: &motion,
+                responsive_masks: &[],
+                taa_attribs: &TemporalAntiAliasingAttribs {
+                    temporal_stability_factor: 0.88,
+                    ..Default::default()
+                },
+                accumulation_buffer_idx: 0,
+                pass_timestamps: None,
+            });
+            queue.submit([encoder.finish()]);
+            if index == 24 {
+                let out = read_rgba16f(&device, &queue, taa.get_accumulated_frame_srv(false, 0));
+                sliver_out = out[centre_idx][0];
+            } else if index == 29 {
+                let out = read_rgba16f(&device, &queue, taa.get_accumulated_frame_srv(false, 0));
+                whole_sky_out = out[centre_idx][0];
+            }
+            prev_cam = curr;
+            prev_is_sliver = is_sliver;
+        }
+
+        // Closed-form SDR check on the 1-texel sky sliver frame:
+        // Without disocclusion, alpha = 1 - 0.12 * 0.3 = 0.964, so even if
+        // current reconstruction were pure sky (0.05), SDR retains at least
+        // 96.4% of (sdr(0.8) - sdr(0.05)). A false disocclusion drops to 0%.
+        let sdr = |v: f32| v / (1.0 + v);
+        let retained = (sdr(sliver_out) - sdr(sky_val)) / (sdr(surface_val) - sdr(sky_val));
+        assert!(
+            retained >= 0.95,
+            "reversed={reversed}: 1-texel stationary sky sliver triggered disocclusion \
+             (out={sliver_out}, retained={retained:.4} < 0.95)"
+        );
+        // Whole-3x3 sky reveal still disoccludes immediately in 1 frame.
+        assert!(
+            (whole_sky_out - sky_val).abs() < 0.002,
+            "reversed={reversed}: whole-3x3 sky reveal failed to disocclude \
+             (out={whole_sky_out}, expected {sky_val})"
+        );
+    }
+}
+
+/// Independent mathematical verification:
+///
+/// 1. When a stationary sub-pixel HDR emitter (5.6 nit over 0.09 nit wall)
+///    misses the entire 3x3 neighbourhood on a single Halton phase at rest
+///    (`hold == 0`), two-frame confirmation suppresses the 0.50 outer-hull
+///    clamp and applies Filament's `TAA_ADAPTIVE_BOX_STRENGTH = 0.10` once
+///    (not twice).
+///    Closed-form oracle in `HDRToSDR` space (`v / (1 + v)`):
+///    `history_clamped = mix(H, C, 0.10) = C + 0.90 * (H - C)`
+///    `out_sdr = mix(C, history_clamped, 0.964) = C + 0.8676 * (H - C)`
+///    So retained SDR fraction is `0.8676` (vs `0.4338` with zero-hysteresis
+///    hull clamp and `0.7808` with double-applied `box_strength`).
+/// 2. When the emitter genuinely departs at identical depth for 12 consecutive
+///    frames (`HOLD = 12`), confirmation engages from the second frame onward
+///    (`0.8676 * 0.4338^11 ≈ 7.8e-5` residual) and clears within `< 0.001`.
+#[test]
+fn taa_adaptive_single_frame_subpixel_miss_keeps_filament_box_and_departure_clears() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let (cx, cy) = (SIZE[0] / 2, SIZE[1] / 2);
+    let centre_idx = (cy * SIZE[0] + cx) as usize;
+    let emitter_val = 5.6f32;
+    let wall_val = 0.09f32;
+    let mut context = PostFXContext::new(&device, &queue, Default::default());
+    let mut taa = TemporalAntiAliasing::new(&device);
+    let motion = texture(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba32Float,
+        bytemuck::cast_slice(&[0f32, 0., 0., 1.]),
+    );
+    let emitter_color = texture(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba16Float,
+        &half(&[emitter_val, emitter_val, emitter_val, 1.0]),
+    );
+    let wall_color = texture(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba16Float,
+        &half(&[wall_val, wall_val, wall_val, 1.0]),
+    );
+    let base_cam = jittered_camera(true, 0, [0.; 2], 0.);
+    let mut enc = device.create_command_encoder(&Default::default());
+    let const_depth = depth(
+        &device,
+        &mut enc,
+        base_cam.m_proj[10] + base_cam.m_proj[14] / 2.0,
+    );
+    queue.submit([enc.finish()]);
+
+    let mut prev_cam = base_cam;
+    let mut single_miss_out = 0.0f32;
+    let mut departure_out = 0.0f32;
+    // Frames 0..32: settle emitter (5.6);
+    // Frame 32: 1-frame full-3x3 miss (0.09);
+    // Frames 33..48: emitter returns (5.6);
+    // Frames 48..60: permanent departure (0.09) for 12 frames (HOLD).
+    for index in 0..60u32 {
+        let curr = jittered_camera(true, index, [0.; 2], 0.);
+        let col = if index == 32 || index >= 48 {
+            &wall_color
+        } else {
+            &emitter_color
+        };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        context.prepare_resources(
+            &device,
+            &FrameDesc {
+                index,
+                width: SIZE[0],
+                height: SIZE[1],
+                output_width: SIZE[0],
+                output_height: SIZE[1],
+            },
+            post_fx_context::FeatureFlags::REVERSED_DEPTH,
+        );
+        taa.prepare_resources(&device, &mut encoder, &context, FULL_MODERN_TAA, 0);
+        context.execute(&mut RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            curr_depth_buffer_srv: &const_depth,
+            prev_depth_buffer_srv: &const_depth,
+            curr_camera: Some(&curr),
+            prev_camera: Some(&prev_cam),
+            camera_attribs_cb: None,
+            pass_timestamps: None,
+        });
+        taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            post_fx_context: &mut context,
+            color_buffer_srv: col,
+            depth_buffer_srv: &const_depth,
+            motion_vectors_srv: &motion,
+            responsive_masks: &[],
+            taa_attribs: &TemporalAntiAliasingAttribs {
+                temporal_stability_factor: 0.88,
+                ..Default::default()
+            },
+            accumulation_buffer_idx: 0,
+            pass_timestamps: None,
+        });
+        queue.submit([encoder.finish()]);
+        if index == 32 {
+            let out = read_rgba16f(&device, &queue, taa.get_accumulated_frame_srv(false, 0));
+            single_miss_out = out[centre_idx][0];
+        } else if index == 59 {
+            let out = read_rgba16f(&device, &queue, taa.get_accumulated_frame_srv(false, 0));
+            departure_out = out[centre_idx][0];
+        }
+        prev_cam = curr;
+    }
+
+    let sdr = |v: f32| v / (1.0 + v);
+    let retained = (sdr(single_miss_out) - sdr(wall_val)) / (sdr(emitter_val) - sdr(wall_val));
+    let expected = 0.964 * 0.90; // alpha = 1 - 0.12 * 0.3, single Filament box_strength = 0.10
+    assert!(
+        (retained - expected).abs() < 0.015,
+        "1-frame miss retained SDR fraction {retained:.4} (out={single_miss_out:.3}) \
+         differs from exact single-box Filament retention {expected:.4}"
+    );
+    assert!(
+        (departure_out - wall_val).abs() < 0.001,
+        "12-frame identical-depth departure left residual {:.6} (out={departure_out:.6} vs {wall_val})",
+        (departure_out - wall_val).abs()
+    );
+}

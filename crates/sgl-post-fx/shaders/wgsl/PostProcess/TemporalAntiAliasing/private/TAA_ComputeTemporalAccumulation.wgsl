@@ -591,8 +591,7 @@ fn AdaptiveDisocclusion(position:vec2<f32>,previous_position:vec2<f32>,motion_pi
     // neighbourhood with no sky where every previous texel was sky, is a
     // disocclusion however little the depths differ. Requiring the whole
     // neighbourhood keeps jitter at a silhouette from flipping it.
-    let sky=AdaptiveDepth(depths.Center,camera)==0.;
-    if (sky && history_min>0.) || (current_min>0. && history_max==0.) {
+    if (current_max==0. && history_min>0.) || (current_min>0. && history_max==0.) {
         return 1.;
     }
     let jitter_explainable=(current_max-current_min)*(1.-smoothstep(TAA_ADAPTIVE_DEPTH_FADE_START_PIXELS,TAA_ADAPTIVE_DEPTH_FADE_END_PIXELS,motion_pixels));
@@ -744,9 +743,11 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let motion_pixels=length(Motion*cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy);
     let disocclusion=AdaptiveDisocclusion(Position,PrevPosition,motion_pixels,Depths);
     let previous_holds=PrevMotionAndHolds.zw;
+    let prev_hold=max(previous_holds.x,0.);
+    let prev_hull_outlier=max(-previous_holds.x,0.);
     // Preserve continuous confidence: an arbitrarily small f32 depth
     // residual must not become a full twelve-frame recovery event.
-    var hold=max(max(previous_holds.x-1.,0.),disocclusion*TAA_ADAPTIVE_HOLD_FRAMES);
+    var hold=max(max(prev_hold-1.,0.),disocclusion*TAA_ADAPTIVE_HOLD_FRAMES);
     // The established still-pixel threshold distinguishes motion from
     // projection/interpolation residue (DFX-19), rather than exact != 0.
     // The caller decides camera motion on the host, from the cameras it
@@ -779,7 +780,14 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let local_span=length(PixelStat.RGBMax-PixelStat.RGBMin);
     let hull_span=local_span*TAA_ADAPTIVE_HULL_SPAN_SCALE;
     let hull_outlier=smoothstep(hull_span+TAA_ADAPTIVE_HULL_MARGIN_LOW,hull_span+TAA_ADAPTIVE_HULL_MARGIN_HIGH,hull_overshoot);
-    let hull_history=mix(YCoCgSDRPrevColor,RGBToYCoCg(HullRGB),max(box_strength,hull_outlier*TAA_ADAPTIVE_HULL_STRENGTH));
+    // Require two consecutive frames outside the 3x3 RGB hull at rest (hold == 0)
+    // before applying the outer-hull pull: a stationary sub-pixel feature whose
+    // 3x3 misses on one Halton phase keeps Filament's single 0.10 box instead
+    // of dropping in half, while a departed surface stays outside every frame
+    // and clears within the 12-frame hold. During an active hold (motion or
+    // disocclusion), outlier rejection applies immediately.
+    let confirmed_outlier=select(min(prev_hull_outlier,hull_outlier),hull_outlier,hold>0.);
+    let hull_history=mix(YCoCgSDRPrevColor,RGBToYCoCg(HullRGB),confirmed_outlier*TAA_ADAPTIVE_HULL_STRENGTH);
     let history=mix(hull_history,YCoCgSDRClampedColor,box_strength);
     let current_weight=(1.-g_TAAAttribs.TemporalStabilityFactor)*alpha_strength;
     // PROVENANCE.md, Motion-adaptive TAA, disocclusion and confidence (#972):
@@ -791,7 +799,8 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     // colour as well would attenuate a partial disocclusion twice.
     let Alpha=min(RGBHDRPrevColor.a,max(1.-current_weight-MotionDiffRejection,0.))*(1.-disocclusion);
     let output=SDRToHDR(YCoCgToRGB(mix(YCoCgSDRCurrColor,history,Alpha)));
-    return PSOutput(vec4(output,ComputeCorrectedAlpha(Alpha,false)),vec4(ClosestMotion,hold,mask_hold));
+    let stored_hold=select(-hull_outlier,hold,hold>0.);
+    return PSOutput(vec4(output,ComputeCorrectedAlpha(Alpha,false)),vec4(ClosestMotion,stored_hold,mask_hold));
 #else
     // PROVENANCE.md DFX-14: Godot adds the rejection to its current weight
     // (blend_factor = RPC_16 + factor_disocclusion), so history keeps at most
