@@ -1,6 +1,7 @@
 //! What the ray-traced shadow stage holds on the device from frame to
 //! frame: a word of the slot table keeps its denoiser targets only while
-//! its lights come and go within `denoise::IDLE_FRAMES` frames (D-146), and
+//! its lights come and go within `denoise::IDLE_FRAMES` frames (D-146), the
+//! stage its own only while it runs or has run within as many (#1019), and
 //! frames that change nothing the stage binds make no bind group (AR-14).
 use super::*;
 use crate::shading::shadow_mask::SHADOW_MASK_EMPTY;
@@ -13,6 +14,21 @@ fn held(instance: &wgpu::Instance, device: &wgpu::Device) -> [usize; 2] {
     let report = instance.generate_report().unwrap();
     let hub = report.hub_report();
     [hub.texture_views.num_allocated, hub.buffers.num_allocated]
+}
+
+/// The textures, texture views, buffers and bind groups `instance`'s
+/// device holds (`wgpu::Instance::generate_report`), once its work is
+/// done. A view a cached group binds counts while the group keeps it.
+fn held_with_groups(instance: &wgpu::Instance, device: &wgpu::Device) -> [usize; 4] {
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let report = instance.generate_report().unwrap();
+    let hub = report.hub_report();
+    [
+        hub.textures.num_allocated,
+        hub.texture_views.num_allocated,
+        hub.buffers.num_allocated,
+        hub.bind_groups.num_allocated,
+    ]
 }
 
 /// A hard point light over the grate, which takes slot 4 behind the
@@ -112,6 +128,107 @@ fn a_word_lets_go_of_its_targets_once_its_lights_have_been_gone_for_its_idle_fra
     assert_eq!(
         differing, 0,
         "the returning light's slot differs from a camera cut's at {differing} pixels"
+    );
+}
+
+// Plausible defects: the stage's own targets (the shadow mask, the depth
+// pair, the tile masks, the normals, the denoised visibility and the
+// denoiser's scratch, about 59 MB at 1920×1080) kept until a resize after
+// it stops running (#1019); let go while a group still binds them, the
+// stage's own or the opaque stage's that take the mask (the lighting
+// pass's group 3, alone or with screen-space indirect light), so the device
+// holds them still; let go within the idle frames, so a setting toggled for
+// a moment reallocates them; or made again without restarting, so the
+// stage reads what it held before. The oracles: the device's own count of
+// what it holds, which returns to what the same renderer held before the
+// stage ever ran; and a renderer that never ran it, whose first frame with
+// the stage holds exactly the mask the re-enabled frame does.
+#[test]
+fn the_stage_lets_go_of_its_targets_once_it_has_not_run_for_its_idle_frames() {
+    let mut supported = false;
+    let Some((instance, device, queue)) = test_support::counted_device_choosing(|adapter, _| {
+        let features = crate::graphics_device::ray_tracing_features(adapter);
+        supported = !features.is_empty();
+        features
+    }) else {
+        return;
+    };
+    if !supported {
+        eprintln!("unsupported: the adapter has no hardware ray queries");
+        return;
+    }
+    let gpu = (&device, &queue);
+    let size = [64, 64];
+    let eye = Vec3::new(0., 9., 3.);
+    let (mut scene, _) = scene(gpu, 6., &grate(), &[watched(true)]);
+    // Screen-space indirect light, whose groups bind the mask beside its
+    // kept result while both run.
+    let off = Settings {
+        screen_space_indirect: settings::ScreenSpaceIndirect::Low,
+        ..settings(false)
+    };
+    let on = Settings {
+        ray_traced_shadows: true,
+        ..off
+    };
+    let input = input(camera(eye, Vec3::ZERO, size), None);
+    let mut renderer = TestRenderer::for_test(&device, &queue, size, &off);
+    let mut frame = |renderer: &mut TestRenderer, settings: &Settings| {
+        advance(gpu, renderer, &mut scene, &input, settings);
+        held_with_groups(&instance, &device)
+    };
+    // Screen-space indirect light reads its kept result from its second
+    // frame, each half of its pair from its third.
+    for _ in 0..3 {
+        frame(&mut renderer, &off);
+    }
+    let never = frame(&mut renderer, &off);
+    assert!(renderer.traced_shadows().is_none());
+    for _ in 0..3 {
+        frame(&mut renderer, &on);
+    }
+    let holding = frame(&mut renderer, &on);
+    assert!(renderer.traced_shadows().is_some(), "the stage runs");
+    assert!(
+        holding[1] > never[1] && holding[2] > never[2],
+        "the stage's targets show in the device's count: {holding:?} against {never:?}"
+    );
+    // Turned off, it keeps its targets for its idle frames, then lets go of
+    // them and of every group that binds them.
+    let kept = frame(&mut renderer, &off);
+    assert!(
+        renderer.traced_shadows().is_none(),
+        "the stage does not run"
+    );
+    assert!(
+        kept[1] > never[1] && kept[2] > never[2],
+        "the first frame without the stage keeps its targets: {kept:?} against {never:?}"
+    );
+    for idle in 2..IDLE_FRAMES {
+        let now = frame(&mut renderer, &off);
+        assert_eq!(now, kept, "{idle} frames after the stage last ran");
+    }
+    assert_eq!(
+        frame(&mut renderer, &off),
+        never,
+        "{IDLE_FRAMES} frames after the stage last ran, the device holds what it held before it ran"
+    );
+    // Turned on again, it makes its targets again and restarts as a
+    // renderer's first frame with it does.
+    let back = render(gpu, &mut renderer, &mut scene, &input, &on);
+    assert_eq!(
+        held_with_groups(&instance, &device)[..3],
+        holding[..3],
+        "the stage holds its targets again"
+    );
+    let mut fresh = TestRenderer::for_test(&device, &queue, size, &on);
+    let first = render(gpu, &mut fresh, &mut scene, &input, &on);
+    let (back, first) = (back.mask.unwrap(), first.mask.unwrap());
+    assert_eq!(back.1.lights, first.1.lights, "the slot table");
+    assert!(
+        back.0 == first.0,
+        "the re-enabled frame's mask differs from a fresh renderer's first frame's at {} bytes",
+        back.0.iter().zip(&first.0).filter(|(a, b)| a != b).count()
     );
 }
 

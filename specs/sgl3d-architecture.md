@@ -1431,7 +1431,15 @@ last, after everything it may use, and refuses a directive in it.
   word holds none of its memory ([D-146](decisions.md)); the tile masks, the
   half-resolution depth and normals and the denoised visibility, a word
   of four slots a texel per word, which each chain's last pass writes and
-  the upsample reads, are the stage's. Decision (#204, RD-2/RD-6), measured natively on Metal on an Apple M5 at
+  the upsample reads, are the stage's. They and the shadow mask (about
+  59 MB at 1920×1080) are made in the first frame the stage runs and let
+  go, with every group of its own that binds them, once it has not run
+  for those 120 frames, as the setting turned off or slots that hold no
+  light leave it; the opaque stage's groups that bind the mask (its
+  lighting pass's group 3, alone or with screen-space indirect light) let
+  it go in any frame that does not take it, so nothing keeps the dropped
+  targets alive (AR-14, #1019). The next frame that runs the stage makes
+  them again, a restart. Decision (#204, RD-2/RD-6), measured natively on Metal on an Apple M5 at
   1920×1080 on the props, streaming walk and streaming fly routes, median:
   slot 0 alone in three passes, where only the directional light held a
   slot of the first word, gave four lanes' output within 1/255 at about

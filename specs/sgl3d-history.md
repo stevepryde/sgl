@@ -2794,14 +2794,17 @@ discard nothing a returning light could use, and the uniform-tile resets of movi
   without hardware rays (`ctx.hardware_rays` absent, including a frame whose acceleration
   structures fail to prepare), with `Settings::ray_traced_shadows` off, or whose slots hold no
   light (`renderer::effective::shadow_stages`: no shadowed directional light and no placed casting
-  local light).
+  local light). Once it has not run for `denoise::IDLE_FRAMES` (120) frames it lets go of its
+  targets and the groups that bind them (#1019), and the next frame that runs it makes them again
+  (S-3), a restart all the same.
 - **Raised by.** The only casting light's shadow opacity crossing 0.001, toggling the setting,
   acceleration-structure preparation failing.
 - **Stays triggered while.** Nothing in steady play; a caster whose shadow opacity flickers about
   0.001, or intermittent preparation failures, restart the stage each time.
 - **Source.** SGL3D's own. Code: `src/stages/shadows/traced.rs` (`TracedShadows::encode`),
   `src/renderer/effective.rs` (`shadow_stages`).
-- **Guard.** None.
+- **Guard.** `the_stage_lets_go_of_its_targets_once_it_has_not_run_for_its_idle_frames`
+  (`src/stages/shadows/traced/tests/resources.rs`), for the restart after the targets go.
 - **Status.** Rule.
 
 #### S-3 Render-size change restarts the stage

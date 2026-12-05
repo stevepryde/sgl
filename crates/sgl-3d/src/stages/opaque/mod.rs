@@ -259,14 +259,27 @@ impl Opaque {
     /// shadow mask holds from it where the ray-traced shadow stage ran, or
     /// the directional light's shadow with the contact mask where the
     /// contact shadow stage ran (`mask`); nothing in the fused form, whose
-    /// G-buffer part lit the surfaces. Without a contact mask, its groups
-    /// let the last one go, which the contact shadow stage dropped.
+    /// G-buffer part lit the surfaces. The groups that bind a mask the
+    /// frame does not take let it go at once, so that they keep alive none
+    /// its stage drops: the contact shadow stage's in a frame it does not
+    /// run, the ray-traced shadow stage's once it has not run for its idle
+    /// frames (#1019).
     pub fn encode_lighting(&mut self, ctx: &mut FrameContext<'_>, mask: Option<CameraMask<'_>>) {
+        if !matches!(mask, Some(CameraMask::Traced(_))) {
+            self.shadow_mask.forget();
+        }
         if !matches!(mask, Some(CameraMask::Contact(_))) {
             self.contact_shadow.forget();
-            self.screen_indirect_groups[2]
-                .iter_mut()
-                .for_each(CachedGroup::forget);
+        }
+        // Screen-space indirect light's groups with a mask: the shadow
+        // mask's and the contact mask's.
+        let taken = mask_index(mask);
+        for index in [1, 2] {
+            if index != taken {
+                self.screen_indirect_groups[index]
+                    .iter_mut()
+                    .for_each(CachedGroup::forget);
+            }
         }
         if !ctx.effective.fused {
             self.encode_lighting_pass(ctx, mask);

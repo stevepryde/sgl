@@ -219,8 +219,9 @@ impl Pass {
 }
 
 /// The ray-traced shadow stage. Owns its pipelines, targets (reallocated
-/// when the render size changes), slot table and history, which continues
-/// across consecutive frames it runs in.
+/// when the render size changes, and let go `denoise::IDLE_FRAMES` frames
+/// after it last ran), slot table and history, which continues across
+/// consecutive frames it runs in.
 pub(crate) struct TracedShadows {
     /// The trace's programs, with its group 3.
     paths: TracePaths,
@@ -238,6 +239,8 @@ pub(crate) struct TracedShadows {
     written: usize,
     ran: bool,
     targets: Option<Targets>,
+    /// The frames since it last ran.
+    idle: u32,
     /// The history as the last finished frame left it.
     history: Kept<TracedKept>,
     /// The frame's slot lights' storage, lent for each frame
@@ -354,6 +357,7 @@ impl TracedShadows {
             written: 0,
             ran: false,
             targets: None,
+            idle: 0,
             history: Kept::default(),
             slot_lights: slots::SlotLights::default(),
         }
@@ -371,14 +375,25 @@ impl TracedShadows {
         self.slot_lights = lights;
     }
 
-    /// Counts a frame in which no word holds a light: each word's targets
-    /// go once it has held none for `denoise::IDLE_FRAMES` frames.
+    /// Counts a frame in which it does not run, and so no word holds a
+    /// light: each word's targets go once it has held none for
+    /// `denoise::IDLE_FRAMES` frames, and the stage's own with every group
+    /// that binds them once it has not run for as many, so that a view
+    /// that has stopped tracing holds none of its memory (#1019); the next
+    /// frame that runs it makes them again, a restart (S-2, S-3).
     fn idle(&mut self) {
-        if let Some(targets) = self.targets.as_mut() {
-            for word in 0..denoise::WORDS {
-                if targets.denoise.idle(word) {
-                    self.denoiser.forget_word(word);
-                }
+        let Some(targets) = self.targets.as_mut() else {
+            return;
+        };
+        self.idle = self.idle.saturating_add(1);
+        if self.idle >= denoise::IDLE_FRAMES {
+            self.targets = None;
+            self.forget_inputs();
+            return;
+        }
+        for word in 0..denoise::WORDS {
+            if targets.denoise.idle(word) {
+                self.denoiser.forget_word(word);
             }
         }
     }
@@ -407,6 +422,7 @@ impl TracedShadows {
             self.idle();
             return None;
         };
+        self.idle = 0;
         let size = ctx.sizes.render;
         let resized = self.targets.as_ref().is_none_or(|t| t.full != size);
         if resized {

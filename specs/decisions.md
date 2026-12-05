@@ -4863,7 +4863,9 @@ Use the [current specs](README.md) for implementation and the
   such a list could save. Narrower moments (8-bit counts or means), which
   change the result; and releasing the stage's own targets while it does
   not run, which the opaque stage's cached shadow-mask group would keep
-  alive regardless (#1019).
+  alive regardless (#1019, since taken: the stage lets go of them after
+  the same 120 frames without running, and the opaque stage's groups let
+  go of the mask in any frame that does not take it).
   Cost: none measured; the one-lane shape stores and loads three texels
   of moments where it took one.
   Rationale: the denoiser's cost now follows the tiles it filters, and its
