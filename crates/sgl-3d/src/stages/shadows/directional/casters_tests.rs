@@ -358,10 +358,7 @@ fn render_cascade_pair(
             &crate::shading::bind::scene(device),
             &crate::shading::bind::blended(device, tier),
             &crate::shading::bind::shadow_mask(device),
-            &crate::shading::bind::screen_indirect(device),
-            &crate::shading::bind::shadow_mask_screen_indirect(device),
             &crate::shading::bind::contact_shadow(device),
-            &crate::shading::bind::contact_shadow_screen_indirect(device),
             &crate::shading::bind::caster_positions(device),
         ],
     );
