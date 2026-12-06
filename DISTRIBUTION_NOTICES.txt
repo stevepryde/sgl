@@ -77,10 +77,8 @@ extended@0.1.0 — authors: Dietrich Epp <depp@zdome.net>
 fastrand@2.5.0 — authors: Stjepan Glavina <stjepang@gmail.com>
 fdeflate@0.3.7 — authors: The image-rs Developers
 find-msvc-tools@0.1.10
-fixedbitset@0.5.7 — authors: bluss
 flate2@1.1.10 — authors: Alex Crichton <alex@alexcrichton.com>, Josh Triplett <josh@joshtriplett.org>
 fnv@1.0.7 — authors: Alex Crichton <alex@alexcrichton.com>
-foldhash@0.1.5 — authors: Orson Peters <orsonpeters@gmail.com>
 foldhash@0.2.0 — authors: Orson Peters <orsonpeters@gmail.com>
 fontdue@0.9.4 — authors: Joe Cumbo <mooman219@gmail.com>
 foreign-types-macros@0.2.4 — authors: Steven Fackler <sfackler@gmail.com>
@@ -104,7 +102,6 @@ gltf@1.4.1 — authors: David Harvey-Macaulay <alteous@outlook.com>
 glutin_wgl_sys@0.6.1 — authors: Kirill Chibisov <contact@kchibisov.com>
 gpu-allocator@0.28.0 — authors: Traverse Research <opensource@traverseresearch.nl>
 half@2.7.1 — authors: Kathryn Long <squeeself@gmail.com>
-hashbrown@0.15.5 — authors: Amanieu d'Antras <amanieu@gmail.com>
 hashbrown@0.16.1 — authors: Amanieu d'Antras <amanieu@gmail.com>
 hashbrown@0.17.1
 hermit-abi@0.5.2 — authors: Stefan Lankes
@@ -183,7 +180,6 @@ ordered-float@5.3.0 — authors: Jonathan Reem <jonathan.reem@gmail.com>, Matt B
 parking_lot_core@0.9.12 — authors: Amanieu d'Antras <amanieu@gmail.com>
 parking_lot@0.12.5 — authors: Amanieu d'Antras <amanieu@gmail.com>
 percent-encoding@2.3.2 — authors: The rust-url developers
-petgraph@0.8.3 — authors: bluss, mitchmindtree
 pin-project-internal@1.1.13
 pin-project-lite@0.2.19
 pin-project@1.1.13
@@ -194,7 +190,6 @@ polling@3.11.0 — authors: Stjepan Glavina <stjepang@gmail.com>, John Nunley <d
 pollster@0.4.0 — authors: Joshua Barretto <joshua.s.barretto@gmail.com>
 portable-atomic-util@0.2.7
 portable-atomic@1.14.0
-pp-rs@0.2.1 — authors: pp-rs Developers
 ppv-lite86@0.2.21 — authors: The CryptoCorrosion Contributors
 presser@0.3.1 — authors: Embark <opensource@embark-studios.com>, Gray Olson <gray@grayolson.com
 proc-macro-crate@3.5.0 — authors: Bastian Köcher <git@kchr.de>
@@ -248,8 +243,8 @@ slotmap@1.1.1 — authors: Orson Peters <orsonpeters@gmail.com>
 smallvec@1.15.2 — authors: The Servo Project Developers
 smithay-client-toolkit@0.19.2 — authors: Elinor Berger <elinor@safaradeg.net>, i509VCB <mail@i509.me>, Ashley Wulber <ashley@system76.com>
 smol_str@0.2.2 — authors: Aleksey Kladov <aleksey.kladov@gmail.com>
-sp-fidelity-wgpu@0.3.4
-sp-fidelity@0.3.4
+sp-fidelity-wgpu@0.3.5
+sp-fidelity@0.3.5
 spirv@0.4.0+sdk-1.4.341.0 — authors: Lei Zhang <antiagainst@gmail.com>
 static_assertions@1.1.0 — authors: Nikolai Vazquez
 symphonia-bundle-mp3@0.5.5 — authors: Philip Deljanov <philip.deljanov@gmail.com>
@@ -260,7 +255,6 @@ symphonia-metadata@0.5.5 — authors: Philip Deljanov <philip.deljanov@gmail.com
 symphonia@0.5.5 — authors: Philip Deljanov <philip.deljanov@gmail.com>
 syn@2.0.119 — authors: David Tolnay <dtolnay@gmail.com>
 syn@3.0.3 — authors: David Tolnay <dtolnay@gmail.com>
-termcolor@1.4.1 — authors: Andrew Gallant <jamslam@gmail.com>
 thiserror-impl@1.0.69 — authors: David Tolnay <dtolnay@gmail.com>
 thiserror-impl@2.0.20 — authors: David Tolnay <dtolnay@gmail.com>
 thiserror@1.0.69 — authors: David Tolnay <dtolnay@gmail.com>
@@ -277,7 +271,6 @@ typenum@1.20.1
 unicode-ident@1.0.24 — authors: David Tolnay <dtolnay@gmail.com>
 unicode-segmentation@1.13.3 — authors: kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
 unicode-width@0.2.2 — authors: kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
-unicode-xid@0.2.6 — authors: erick.tryzelaar <erick.tryzelaar@gmail.com>, kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
 urlencoding@2.1.3 — authors: Kornel <kornel@geekhood.net>, Bertram Truong <b@bertramtruong.com>
 uuid@1.26.1 — authors: Ashley Mannix<ashleymannix@live.com.au>, Dylan DPC<dylan.dpc@gmail.com>, Hunar Roop Kahlon<hunar.roop@gmail.com>
 vec_map@0.8.2 — authors: Alex Crichton <alex@alexcrichton.com>, Jorge Aparicio <japaricious@gmail.com>, Alexis Beingessner <a.beingessner@gmail.com>, Brian Anderson <>, tbu- <>, Manish Goregaokar <>, Aaron Turon <aturon@mozilla.com>, Adolfo Ochagavía <>, Niko Matsakis <>, Steven Fackler <>, Chase Southwood <csouth3@illinois.edu>, Eduard Burtescu <>, Florian Wilkens <>, Félix Raimundo <>, Tibor Benke <>, Markus Siemens <markus@m-siemens.de>, Josh Branchaud <jbranchaud@gmail.com>, Huon Wilson <dbau.pp@gmail.com>, Corey Farwell <coref@rwell.org>, Aaron Liblong <>, Nick Cameron <nrc@ncameron.org>, Patrick Walton <pcwalton@mimiga.net>, Felix S Klock II <>, Andrew Paseltiner <apaseltiner@gmail.com>, Sean McArthur <sean.monstar@gmail.com>, Vadim Petrochenkov <>
@@ -3845,7 +3838,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
---- Applies to: ahash@0.8.12, arrayvec@0.7.8, atomic-waker@1.1.2, autocfg@1.5.1, base64@0.13.1, bitflags@1.3.2, bitflags@2.13.1, bumpalo@3.20.3, cc@1.4.2, cfg-if@1.0.4, concurrent-queue@2.5.0, core-foundation-sys@0.8.7, core-foundation@0.9.4, core-graphics-types@0.1.3, core-graphics@0.23.2, core_detect@1.0.0, coreaudio-rs@0.14.2, crossbeam-utils@0.8.22, equivalent@1.0.2, errno@0.3.14, fastrand@2.5.0, find-msvc-tools@0.1.10, fixedbitset@0.5.7, flate2@1.1.10, fnv@1.0.7, gethostname@1.1.0, glow@0.17.0, gltf-derive@1.4.1, gltf-json@1.4.1, gltf@1.4.1, hashbrown@0.15.5, hashbrown@0.16.1, hashbrown@0.17.1, hermit-abi@0.5.2, httparse@1.10.1, indexmap@2.14.0, jni@0.21.1, jobserver@0.1.35, js-sys@0.3.106, khronos-egl@6.0.0, lazy_static@1.5.0, linux-raw-sys@0.12.1, linux-raw-sys@0.4.15, lock_api@0.4.14, log@0.4.33, num-bigint@0.4.8, num-derive@0.4.2, num-integer@0.1.47, num-rational@0.4.2, num-traits@0.2.19, once_cell@1.21.4, parking_lot@0.12.5, parking_lot_core@0.9.12, percent-encoding@2.3.2, petgraph@0.8.3, pkg-config@0.3.33, plain@0.2.3, png@0.18.1, polling@3.11.0, pollster@0.4.0, renderdoc-sys@1.1.0, rustc-hash@1.1.0, rustc_version@0.4.1, rustix@0.38.44, rustix@1.1.4, scoped-tls@1.0.1, scopeguard@1.2.0, simd_cesu8@1.2.0, smallvec@1.15.2, smol_str@0.2.2, ttf-parser@0.25.1, tungstenite@0.29.0, unicode-segmentation@1.13.3, unicode-width@0.2.2, unicode-xid@0.2.6, uuid@1.26.1, version_check@0.9.5, wasi@0.11.1+wasi-snapshot-preview1, wasip2@1.0.4+wasi-0.2.12, wasm-bindgen-futures@0.4.79, wasm-bindgen-macro-support@0.2.129, wasm-bindgen-macro@0.2.129, wasm-bindgen-shared@0.2.129, wasm-bindgen@0.2.129, web-sys@0.3.106, wit-bindgen@0.57.1
+--- Applies to: ahash@0.8.12, arrayvec@0.7.8, atomic-waker@1.1.2, autocfg@1.5.1, base64@0.13.1, bitflags@1.3.2, bitflags@2.13.1, bumpalo@3.20.3, cc@1.4.2, cfg-if@1.0.4, concurrent-queue@2.5.0, core-foundation-sys@0.8.7, core-foundation@0.9.4, core-graphics-types@0.1.3, core-graphics@0.23.2, core_detect@1.0.0, coreaudio-rs@0.14.2, crossbeam-utils@0.8.22, equivalent@1.0.2, errno@0.3.14, fastrand@2.5.0, find-msvc-tools@0.1.10, flate2@1.1.10, fnv@1.0.7, gethostname@1.1.0, glow@0.17.0, gltf-derive@1.4.1, gltf-json@1.4.1, gltf@1.4.1, hashbrown@0.16.1, hashbrown@0.17.1, hermit-abi@0.5.2, httparse@1.10.1, indexmap@2.14.0, jni@0.21.1, jobserver@0.1.35, js-sys@0.3.106, khronos-egl@6.0.0, lazy_static@1.5.0, linux-raw-sys@0.12.1, linux-raw-sys@0.4.15, lock_api@0.4.14, log@0.4.33, num-bigint@0.4.8, num-derive@0.4.2, num-integer@0.1.47, num-rational@0.4.2, num-traits@0.2.19, once_cell@1.21.4, parking_lot@0.12.5, parking_lot_core@0.9.12, percent-encoding@2.3.2, pkg-config@0.3.33, plain@0.2.3, png@0.18.1, polling@3.11.0, pollster@0.4.0, renderdoc-sys@1.1.0, rustc-hash@1.1.0, rustc_version@0.4.1, rustix@0.38.44, rustix@1.1.4, scoped-tls@1.0.1, scopeguard@1.2.0, simd_cesu8@1.2.0, smallvec@1.15.2, smol_str@0.2.2, ttf-parser@0.25.1, tungstenite@0.29.0, unicode-segmentation@1.13.3, unicode-width@0.2.2, uuid@1.26.1, version_check@0.9.5, wasi@0.11.1+wasi-snapshot-preview1, wasip2@1.0.4+wasi-0.2.12, wasm-bindgen-futures@0.4.79, wasm-bindgen-macro-support@0.2.129, wasm-bindgen-macro@0.2.129, wasm-bindgen-shared@0.2.129, wasm-bindgen@0.2.129, web-sys@0.3.106, wit-bindgen@0.57.1
 
 Apache License
                         Version 2.0, January 2004
@@ -6834,38 +6827,6 @@ pub(crate) static GB18030_2022_OVERRIDE_BYTES: [[u8; 2]; 18] = [
     [0xFE, 0xA0],
 ];
 
---- Applies to: pp-rs@0.2.1
-
-BSD 3-Clause License
-
-Copyright (c) 2020, Corentin Wallez
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice, this
-   list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice,
-   this list of conditions and the following disclaimer in the documentation
-   and/or other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its
-   contributors may be used to endorse or promote products derived from
-   this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
 --- Applies to: encoding_rs@0.8.44
 
 Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).
@@ -6955,7 +6916,7 @@ The `cfg_aliases!` macro uses a lot of the code from [`tectonic_cfg_support::tar
     SOFTWARE.
 ---
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 # This file is part of the FidelityFX SDK.
 #
@@ -6986,7 +6947,7 @@ set(FSR2_API_BASE_ARGS
 # Compile hlsl shaders
 include("${FFX_GPU_PATH}/fsr2/CMakeCompileFSR2Shaders.txt")
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 # This file is part of the FidelityFX SDK.
 #
@@ -7041,7 +7002,7 @@ compile_shaders_with_depfile(
 
 add_shader_output("${DENOISER_PERMUTATION_OUTPUTS}")
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 # This file is part of the FidelityFX SDK.
 #
@@ -7071,7 +7032,7 @@ set(FRAMEINTERPOLATION_API_BASE_ARGS
 # Compile hlsl shaders
 include("${FFX_GPU_PATH}/frameinterpolation/CMakeCompileFrameinterpolationShaders.txt")
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 # This file is part of the FidelityFX SDK.
 #
@@ -7129,7 +7090,7 @@ compile_shaders_with_depfile(
 # add the header files they generate to the main list of dependencies
 add_shader_output("${FRAMEINTERPOLATION_PERMUTATION_OUTPUTS}")
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 # This file is part of the FidelityFX SDK.
 #
@@ -7159,7 +7120,7 @@ set(FSR3UPSCALER_API_BASE_ARGS
 # Compile hlsl shaders
 include("${FFX_GPU_PATH}/fsr3upscaler/CMakeCompileFSR3UpscalerShaders.txt")
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 # This file is part of the FidelityFX SDK.
 #
@@ -7189,7 +7150,7 @@ set(OPTICALFLOW_API_BASE_ARGS
 # Compile hlsl shaders
 include("${FFX_GPU_PATH}/opticalflow/CMakeCompileOpticalflowShaders.txt")
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 # This file is part of the FidelityFX SDK.
 #
@@ -7247,7 +7208,7 @@ compile_shaders_with_depfile(
 # add the header files they generate to the main list of dependencies
 add_shader_output("${OPTICALFLOW_PERMUTATION_OUTPUTS}")
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -7289,7 +7250,7 @@ fn FFX_DNSR_REFLECTIONS_SAMPLES_FOR_ROUGHNESS(r: FfxFloat) -> FfxFloat {
     return 1.0 - exp(-r * 100.0);
 }
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -7344,7 +7305,7 @@ fn setupFrameinterpolationResources(iPxPos: FfxInt32x2)
 
 #endif // FFX_FRAMEINTERPOLATION_SETUP_H
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -7388,7 +7349,7 @@ fn setupFrameinterpolationResources(iPxPos: FfxInt32x2)
 
 #endif // FFX_DNSR_REFLECTIONS_CONFIG
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -7441,7 +7402,7 @@ void setupFrameinterpolationResources(FfxInt32x2 iPxPos)
 
 #endif // FFX_FRAMEINTERPOLATION_SETUP_H
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -7468,7 +7429,7 @@ void setupFrameinterpolationResources(FfxInt32x2 iPxPos)
 #include "../fsr2/ffx_fsr2_callbacks_hlsl.h"
 #include "ffx_fsr3_resources.h"
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -7496,7 +7457,7 @@ void setupFrameinterpolationResources(FfxInt32x2 iPxPos)
 #include "../frameinterpolation/ffx_frameinterpolation_common.h"
 #include "../opticalflow/ffx_opticalflow_common.h"
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -7547,7 +7508,7 @@ void ffxSafeReleaseResource(FfxInterface* backendInterface, FfxResourceInternal 
     backendInterface->fpDestroyResource(backendInterface, resource, effectContextId);
 }
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -7594,7 +7555,7 @@ FfxErrorCode denoiserIsWave64(uint32_t permutationOptions, bool& isWave64);
 }
 #endif // #if defined(__cplusplus)
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -7642,7 +7603,7 @@ FfxErrorCode frameInterpolationIsWave64(uint32_t permutationOptions, bool& isWav
 }
 #endif // #if defined(__cplusplus)
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -7689,7 +7650,7 @@ FfxErrorCode fsr2IsWave64(uint32_t permutationOptions, bool& isWave64);
 }
 #endif // #if defined(__cplusplus)
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -7736,7 +7697,7 @@ FfxErrorCode fsr3UpscalerIsWave64(uint32_t permutationOptions, bool& isWave64);
 }
 #endif // #if defined(__cplusplus)
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -7783,7 +7744,7 @@ FfxErrorCode opticalflowIsWave64(uint32_t permutationOptions, bool& isWave64);
 }
 #endif // #if defined(__cplusplus)
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -7816,7 +7777,7 @@ D3D12_RESOURCE_STATES   ffxGetDX12StateFromResourceState(FfxResourceStates state
 
 FFX_API FfxErrorCode    ffxFrameInterpolationDebugPacing(const FfxPresentCallbackDescription* params);
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -7849,7 +7810,7 @@ D3D12_RESOURCE_STATES   ffxGetDX12StateFromResourceState(FfxResourceStates state
 
 FFX_API FfxErrorCode    ffxFrameInterpolationUiComposition(const FfxPresentCallbackDescription* params, void* unusedUserCtx);
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -7884,7 +7845,7 @@ VkFormat ffxGetVkFormatFromSurfaceFormat(FfxSurfaceFormat fmt);
 
 FFX_API FfxErrorCode ffxFrameInterpolationUiComposition(const FfxPresentCallbackDescription* params, void* unusedUserCtx);
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -7924,7 +7885,7 @@ VkFormat ffxGetVkFormatFromSurfaceFormat(FfxSurfaceFormat fmt);
 
 FFX_API FfxErrorCode ffxFrameInterpolationDebugPacing(const FfxPresentCallbackDescription* params, void* unusedUserCtx);
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -7965,7 +7926,7 @@ FFX_API void ffxSafeReleaseResource(FfxInterface* backendInterface, FfxResourceI
 }
 #endif  // #if defined(__cplusplus)
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -8014,7 +7975,7 @@ FfxErrorCode ffxIsWave64(FfxEffect effectId, uint32_t permutationOptions, bool& 
 }
 #endif // #if defined(__cplusplus)
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 // This file is part of the FidelityFX SDK.
 //
@@ -8568,7 +8529,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Applies to: sp-fidelity-wgpu@0.3.4
+--- Applies to: sp-fidelity-wgpu@0.3.5
 
 MIT License
 
@@ -8757,7 +8718,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Applies to: byteorder-lite@0.1.0, byteorder@1.5.0, memchr@2.8.3, termcolor@1.4.1, walkdir@2.5.0
+--- Applies to: byteorder-lite@0.1.0, byteorder@1.5.0, memchr@2.8.3, walkdir@2.5.0
 
 The MIT License (MIT)
 
@@ -9000,7 +8961,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
---- Applies to: sp-fidelity@0.3.4
+--- Applies to: sp-fidelity@0.3.5
 
 This file is part of the FidelityFX SDK.
 
@@ -9372,7 +9333,7 @@ the following restrictions:
 
  3. This notice may not be removed or altered from any source distribution.
 
---- Applies to: foldhash@0.1.5, foldhash@0.2.0
+--- Applies to: foldhash@0.2.0
 
 Copyright (c) 2024 Orson Peters
 
@@ -12604,7 +12565,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Applies to: unicode-segmentation@1.13.3, unicode-width@0.2.2, unicode-xid@0.2.6
+--- Applies to: unicode-segmentation@1.13.3, unicode-width@0.2.2
 
 Licensed under the Apache License, Version 2.0
 <LICENSE-APACHE or
