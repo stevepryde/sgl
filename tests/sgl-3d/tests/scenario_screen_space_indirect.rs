@@ -1065,7 +1065,13 @@ fn high_resolution_flashing_small_hdr_emitter_produces_no_bright_orbs() {
         let pillar_region = surface(&rig, pillar);
         assert!(mid_annulus.len() >= 500 && far_annulus.len() >= 500);
 
-        let mut snapshots: Vec<(u32, Vec<f32>, Vec<f32>, Vec<f32>)> = Vec::new();
+        struct HdSnapshot {
+            frame: u32,
+            mid: Vec<f32>,
+            far: Vec<f32>,
+            pillar: Vec<f32>,
+        }
+        let mut snapshots: Vec<HdSnapshot> = Vec::new();
         // Track mean and p99 across the count=1..12 ramp (frames 11..22) to
         // catch any sharpness/brightness pop when filter_pass narrows strides
         // at count == 4 and count == 8.
@@ -1084,12 +1090,20 @@ fn high_resolution_flashing_small_hdr_emitter_produces_no_bright_orbs() {
                 }
                 if matches!(frame, 11 | 12 | 14 | 35) {
                     let far_vals: Vec<f32> = far_annulus.iter().map(|p| img.at(p)[0]).collect();
-                    let pillar_vals: Vec<f32> = pillar_region.iter().map(|p| img.at(p)[0]).collect();
-                    snapshots.push((frame, mid_vals, far_vals, pillar_vals));
+                    let pillar_vals: Vec<f32> =
+                        pillar_region.iter().map(|p| img.at(p)[0]).collect();
+                    snapshots.push(HdSnapshot {
+                        frame,
+                        mid: mid_vals,
+                        far: far_vals,
+                        pillar: pillar_vals,
+                    });
                 }
             }
         }
-        let (_, settled_mid, settled_far, settled_pillar) = snapshots.last().unwrap();
+        let settled = snapshots.last().unwrap();
+        let (settled_mid, settled_far, settled_pillar) =
+            (&settled.mid, &settled.far, &settled.pillar);
         let stats = |vals: &[f32]| -> (f32, f32, f32, f32) {
             let mut s = vals.to_vec();
             s.sort_by(f32::total_cmp);
@@ -1120,13 +1134,19 @@ fn high_resolution_flashing_small_hdr_emitter_produces_no_bright_orbs() {
         }
         // Settled bounce must retain real physical energy and stay spatially smooth
         // (no static hot-spots / orbs on equidistant annuli).
-        let tail_cap = if level == ScreenSpaceIndirect::Low { 1.35 } else { 1.25 };
+        let tail_cap = if level == ScreenSpaceIndirect::Low {
+            1.35
+        } else {
+            1.25
+        };
         for (name, mean_v, med, p99, max) in [
             ("mid_floor", s_mid_mean, s_mid_med, s_mid_p99, s_mid_max),
             ("far_floor", s_far_mean, s_far_med, s_far_p99, s_far_max),
         ] {
             if mean_v <= 0.002 {
-                failures.push(format!("HD {level:?} settled {name}: lost real bounce light (mean={mean_v:.6})"));
+                failures.push(format!(
+                    "HD {level:?} settled {name}: lost real bounce light (mean={mean_v:.6})"
+                ));
             }
             let tail_ratio = max / p99.max(1e-5);
             let peak_ratio = max / mean_v.max(med).max(1e-5);
@@ -1144,7 +1164,9 @@ fn high_resolution_flashing_small_hdr_emitter_produces_no_bright_orbs() {
         } else {
             (1.25, 1.65)
         };
-        for (frame, mid_vals, far_vals, pillar_vals) in &snapshots[..snapshots.len() - 1] {
+        for snap in &snapshots[..snapshots.len() - 1] {
+            let frame = snap.frame;
+            let (mid_vals, far_vals, pillar_vals) = (&snap.mid, &snap.far, &snap.pillar);
             for (name, vals, settled, settled_mean) in [
                 ("mid_floor", mid_vals, settled_mid, s_mid_mean),
                 ("far_floor", far_vals, settled_far, s_far_mean),
@@ -1164,7 +1186,9 @@ fn high_resolution_flashing_small_hdr_emitter_produces_no_bright_orbs() {
                     "HD 720p {level:?} frame {frame:2} {name:9}: mean={mean_v:.5} p99={p99:.5} max={max:.5} p99_over={p99_over:.2}x max_over={max_over:.2}x max/settled_mean={max_vs_settled:.2}x"
                 );
                 if mean_v <= 0.002 {
-                    failures.push(format!("HD {level:?} frame {frame} {name}: lost bounce light (mean={mean_v:.6})"));
+                    failures.push(format!(
+                        "HD {level:?} frame {frame} {name}: lost bounce light (mean={mean_v:.6})"
+                    ));
                 }
                 if p99_over > p99_over_cap || max_over > max_over_cap {
                     failures.push(format!(
@@ -1184,7 +1208,11 @@ fn high_resolution_flashing_small_hdr_emitter_produces_no_bright_orbs() {
             }
         }
     }
-    assert!(failures.is_empty(), "HD firefly orb failures:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "HD firefly orb failures:\n{}",
+        failures.join("\n")
+    );
 }
 
 // Plausible defects under TAA sub-pixel jitter:
@@ -1242,16 +1270,13 @@ fn stationary_taa_jitter_keeps_ssil_stable_without_flicker() {
         frames.push(floor_roi.iter().map(|p| img.at(p)[0]).collect());
     }
     let n = floor_roi.len();
-    let mean_level: f32 = frames
-        .iter()
-        .flat_map(|f| f.iter())
-        .sum::<f32>()
-        / (frames.len() * n) as f32;
+    let mean_level: f32 =
+        frames.iter().flat_map(|f| f.iter()).sum::<f32>() / (frames.len() * n) as f32;
     let mut sum_sq = 0.0f64;
     let mut max_step = 0.0f32;
     for w in frames.windows(2) {
-        for i in 0..n {
-            let d = (w[1][i] - w[0][i]).abs();
+        for (&a, &b) in w[0].iter().zip(w[1].iter()) {
+            let d = (b - a).abs();
             sum_sq += f64::from(d) * f64::from(d);
             max_step = max_step.max(d);
         }
@@ -1315,11 +1340,7 @@ fn stationary_taa_jitter_keeps_thin_bevels_and_struts_stable() {
         );
         let _back_wall = rig.add_model(
             model(
-                vec![face(
-                    Vec3::new(0., 0.5, -9.0),
-                    Vec3::X * 12.,
-                    Vec3::Y * 6.,
-                )],
+                vec![face(Vec3::new(0., 0.5, -9.0), Vec3::X * 12., Vec3::Y * 6.)],
                 [0.35; 3],
                 [0.; 3],
             ),
@@ -1392,10 +1413,14 @@ fn stationary_taa_jitter_keeps_thin_bevels_and_struts_stable() {
         for frame in 32..44 {
             rig.render(frame);
             let img = rig.read(DiagnosticTarget::Antialiased);
-            frames.push(roi.iter().map(|&p| {
-                let c = img.at(p);
-                [c[0], c[1], c[2]]
-            }).collect());
+            frames.push(
+                roi.iter()
+                    .map(|&p| {
+                        let c = img.at(p);
+                        [c[0], c[1], c[2]]
+                    })
+                    .collect(),
+            );
         }
         let mut max_per_pixel = vec![0.0f32; roi.len()];
         let mut sum_sq = 0.0f64;
@@ -1502,7 +1527,11 @@ fn hd_camera_pan_under_taa_keeps_ssil_smooth_and_orb_free() {
                 let r = ((x - emitter_pos.x).powi(2) + (z - emitter_pos.z).powi(2)).sqrt();
                 (1.30..=1.50).contains(&r) && z > emitter_pos.z
             });
-            assert!(annulus.len() >= 400, "pan annulus too small: {}", annulus.len());
+            assert!(
+                annulus.len() >= 400,
+                "pan annulus too small: {}",
+                annulus.len()
+            );
             let img = rig.read(DiagnosticTarget::Antialiased);
             let mut vals: Vec<f32> = annulus.iter().map(|p| img.at(p)[0]).collect();
             vals.sort_by(f32::total_cmp);
@@ -1516,7 +1545,9 @@ fn hd_camera_pan_under_taa_keeps_ssil_smooth_and_orb_free() {
                 "HD TAA pan frame {frame:2}: mean={mean_v:.5} med={median:.5} p99={p99:.5} max={max:.5} max/p99={tail:.2} max/ref={peak:.2}"
             );
             if mean_v <= 0.004 {
-                failures.push(format!("HD TAA pan frame {frame}: lost bounce energy (mean={mean_v:.6})"));
+                failures.push(format!(
+                    "HD TAA pan frame {frame}: lost bounce energy (mean={mean_v:.6})"
+                ));
             }
             if tail > 1.35 || peak > 2.4 {
                 failures.push(format!(
@@ -1525,7 +1556,11 @@ fn hd_camera_pan_under_taa_keeps_ssil_smooth_and_orb_free() {
             }
         }
     }
-    assert!(failures.is_empty(), "HD TAA pan failures:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "HD TAA pan failures:\n{}",
+        failures.join("\n")
+    );
 }
 
 // Plausible defect: under FSR3 upscaling (`render_size != output_size`),
@@ -1626,8 +1661,8 @@ fn fsr3_upscaling_keeps_ssil_aligned_and_stable() {
     let mut sum_sq = 0.0f64;
     let mut max_step = 0.0f32;
     for w in frames.windows(2) {
-        for i in 0..n {
-            let d = (w[1][i] - w[0][i]).abs();
+        for (&a, &b) in w[0].iter().zip(w[1].iter()) {
+            let d = (b - a).abs();
             sum_sq += f64::from(d) * f64::from(d);
             max_step = max_step.max(d);
         }

@@ -355,17 +355,14 @@ impl ScreenIndirect {
     pub(crate) fn forget_inputs(&mut self) {
         if let Some(programs) = self.programs.ready_mut() {
             let groups = &mut programs.groups;
-            for group in [
-                &mut groups.prefilter_coarse,
-                &mut groups.filter_mid,
-            ]
-            .into_iter()
-            .chain(&mut groups.capture)
-            .chain(&mut groups.prefilter)
-            .chain(&mut groups.gather)
-            .chain(&mut groups.temporal)
-            .chain(&mut groups.filter_near)
-            .chain(&mut groups.filter_far)
+            for group in [&mut groups.prefilter_coarse, &mut groups.filter_mid]
+                .into_iter()
+                .chain(&mut groups.capture)
+                .chain(&mut groups.prefilter)
+                .chain(&mut groups.gather)
+                .chain(&mut groups.temporal)
+                .chain(&mut groups.filter_near)
+                .chain(&mut groups.filter_far)
             {
                 group.forget();
             }

@@ -2396,7 +2396,13 @@ fn temporal_keeps_history_across_subpixel_jittered_bevel_edges() {
             backdrop_yaw: None,
             previous_backdrop_yaw: 0.,
         };
-        let (kept, _) = pass.frame_of(targets, false, (ScreenSpaceIndirect::High, RADIUS), &h, true);
+        let (kept, _) = pass.frame_of(
+            targets,
+            false,
+            (ScreenSpaceIndirect::High, RADIUS),
+            &h,
+            true,
+        );
         previous_camera = Some(camera);
         let edge_count = kept.geometry[KeptTexels::index(32, 28)][1];
         edge_counts.push((frame, edge_count));

@@ -991,7 +991,6 @@ fn taa() -> Stages {
             "material mip chains",
             "mist",
             "motion blur",
-            "motion tiles",
             "outline",
             "planar reflection",
             "planar reflector coverage",
