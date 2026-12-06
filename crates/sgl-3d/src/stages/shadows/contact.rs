@@ -38,8 +38,10 @@ use crate::view::cached_group::CachedGroup;
 use crate::view::compile::{Compiled, Creator};
 use crate::view::frame::FrameContext;
 
-/// Godot's wave: the pixels a workgroup walks toward the light together.
-const WAVE_SIZE: i32 = 64;
+/// The pixels a workgroup walks toward the light together: 64 threads × 4
+/// consecutive pixels per thread, amortising the reach overhang across 256
+/// shaded pixels while keeping the 63/127/191-pixel reach unchanged.
+const WAVE_SIZE: i32 = 256;
 /// The contact mask's format: the visibility in red. `R8Unorm`, Godot's,
 /// is no core storage format.
 pub(crate) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;

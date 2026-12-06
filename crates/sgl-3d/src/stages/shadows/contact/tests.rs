@@ -1066,3 +1066,375 @@ fn contact_shadows_are_temporally_invariant_across_jittered_frames() {
         );
     }
 }
+
+// Brute-force scalar Bend/Godot reference march on the read-back depth buffer:
+// no 4-pixel sharing, no min/max hierarchy, no hard-shadow early-out, and no
+// uniform `sd_u` specialisation. Used as an independent oracle for the
+// optimised compute shader across Short, Medium and Long reaches.
+fn reference_contact_mask(
+    depth: &[f32],
+    size: [u32; 2],
+    params: super::Params,
+    waves: [u32; 2],
+    read_count: i32,
+) -> Vec<u8> {
+    const REACH_UNIT: i32 = 64;
+    const HARD: i32 = 4;
+    const FADE_OUT: i32 = 8;
+    const BILINEAR_THRESHOLD: f32 = 0.02;
+    const EDGE_SKIP: f32 = 1e20;
+    const SURFACE_THICKNESS: f32 = 0.01;
+    const Z_SIGN: f32 = -1.0;
+
+    let wave = super::WAVE_SIZE;
+    let sample_count = (read_count - 1) * REACH_UNIT - 1;
+    let fade_step = HARD + (sample_count - FADE_OUT - HARD) / 4 * 4;
+    let total_samples = wave + (read_count - 1) * REACH_UNIT;
+    let [w, h] = [size[0] as i32, size[1] as i32];
+    let light = glam::Vec4::from(params.light_coordinate);
+    let converging = -light.w;
+    let mut out = vec![255u8; (size[0] * size[1]) as usize];
+
+    let sample_depth = |px: i32, py: i32| -> f32 {
+        if px < 0 || py < 0 || px >= w || py >= h {
+            0.0
+        } else {
+            depth[(py * w + px) as usize]
+        }
+    };
+
+    let setup_ray = |gid: i32, gx: i32, gy: i32| -> (bool, glam::Vec2, glam::Vec2, f32, f32) {
+        if converging != 0.0 {
+            let light_xy = light.truncate().truncate().floor() + glam::Vec2::splat(0.5);
+            let frac = light.truncate().truncate() - light_xy;
+            let mut xy = glam::IVec2::new(
+                gx * wave + params.light_offset[0],
+                gy * wave + params.light_offset[1],
+            );
+            let sxy = glam::IVec2::new(xy.x.signum(), xy.y.signum());
+            let horiz = xy.y.abs() > xy.x.abs() || xy.x == xy.y;
+            let axis = if horiz {
+                glam::IVec2::new(-sxy.y, 0)
+            } else {
+                glam::IVec2::new(0, sxy.x)
+            };
+            xy += axis * gid;
+            let xy_f = xy.as_vec2();
+            let x_major = xy_f.x.abs() > xy_f.y.abs();
+            let main_axis = if x_major { xy_f.x } else { xy_f.y };
+            let mut ma_frac = if x_major { frac.x } else { frac.y };
+            if main_axis > 0.0 {
+                ma_frac = -ma_frac;
+            }
+            let ms = main_axis.abs() + ma_frac;
+            let me = (ms - wave as f32).max(0.0);
+            let ratio = me / ms;
+            let start = xy_f + light_xy;
+            let end = light.truncate().truncate().lerp(start, ratio);
+            let (d0, ds) = if converging > 0.0 {
+                (ms - (wave - 1) as f32, 1.0)
+            } else {
+                (ms, -1.0)
+            };
+            (x_major, start, end, d0, ds)
+        } else {
+            let mut xy = glam::IVec2::new(
+                gx * wave + params.light_offset[0],
+                gy * wave + params.light_offset[1],
+            );
+            let horiz = light.x.abs() > light.y.abs();
+            let axis = if horiz {
+                glam::IVec2::new(0, 1)
+            } else {
+                glam::IVec2::new(1, 0)
+            };
+            xy += axis * gid;
+            let start = xy.as_vec2();
+            let end = start + (wave as f32) * light.truncate().truncate();
+            (horiz, start, end, 0.0, 1.0)
+        }
+    };
+
+    let ray_pos = |start: glam::Vec2, end: glam::Vec2, k: i32| -> glam::Vec2 {
+        let sk = if converging > 0.0 {
+            (wave - 1 - k) as f32
+        } else {
+            k as f32
+        };
+        start.lerp(end, sk / wave as f32)
+    };
+
+    let mut shared = vec![0.0f32; total_samples as usize];
+    let mut primary_depth = vec![0.0f32; wave as usize];
+
+    for gy in 0..waves[1] as i32 {
+        for gx in 0..waves[0] as i32 {
+            let xy0 = [
+                gx * wave + params.light_offset[0],
+                gy * wave + params.light_offset[1],
+            ];
+            if converging != 0.0 && xy0 == [0, 0] {
+                let lp = light.truncate().truncate().floor().as_ivec2();
+                if lp.x >= 0 && lp.y >= 0 && lp.x < w && lp.y < h {
+                    out[(lp.y * w + lp.x) as usize] = 255;
+                }
+                continue;
+            }
+            for gid in 0..wave {
+                let (x_major, start, end, dist_origin, dist_step) = setup_ray(gid, gx, gy);
+                if start.max(end).cmplt(glam::Vec2::ZERO).any()
+                    || start
+                        .min(end)
+                        .cmpgt(glam::Vec2::new(w as f32, h as f32))
+                        .any()
+                {
+                    continue;
+                }
+                // Next converging ray for deterministic tie-breaking.
+                let next_ray = if converging != 0.0 {
+                    let sxy = glam::IVec2::new(xy0[0].signum(), xy0[1].signum());
+                    let horiz = xy0[1].abs() > xy0[0].abs() || xy0[0] == xy0[1];
+                    let axis = if horiz {
+                        glam::IVec2::new(-sxy.y, 0)
+                    } else {
+                        glam::IVec2::new(0, sxy.x)
+                    };
+                    let (nid, ngx, ngy) = if gid == wave - 1 {
+                        (0, gx + axis.x, gy + axis.y)
+                    } else {
+                        (gid + 1, gx, gy)
+                    };
+                    if ngx < 0
+                        || ngy < 0
+                        || ngx >= waves[0] as i32
+                        || ngy >= waves[1] as i32
+                        || (ngx * wave + params.light_offset[0] == 0
+                            && ngy * wave + params.light_offset[1] == 0)
+                    {
+                        None
+                    } else {
+                        let (_, ns, ne, _, _) = setup_ray(nid, ngx, ngy);
+                        if ns.max(ne).cmplt(glam::Vec2::ZERO).any()
+                            || ns.min(ne).cmpgt(glam::Vec2::new(w as f32, h as f32)).any()
+                        {
+                            None
+                        } else {
+                            Some((ns, ne))
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                for k in 0..total_samples {
+                    let dist = dist_origin + k as f32 * dist_step;
+                    let pos = ray_pos(start, end, k);
+                    if k >= wave && dist <= 0.0 {
+                        shared[k as usize] = EDGE_SKIP;
+                        continue;
+                    }
+                    let ri = pos.floor().as_ivec2();
+                    let frac_minor = if x_major {
+                        pos.y.fract()
+                    } else {
+                        pos.x.fract()
+                    };
+                    let bias = if frac_minor > 0.5 { 1 } else { -1 };
+                    let (nx, ny) = if x_major {
+                        (ri.x, ri.y + bias)
+                    } else {
+                        (ri.x + bias, ri.y)
+                    };
+                    let d0 = sample_depth(ri.x, ri.y);
+                    let d1 = sample_depth(nx, ny);
+                    if k < wave {
+                        primary_depth[k as usize] = d0;
+                    }
+                    let edge = (d0 - d1).abs() > d0.abs() * BILINEAR_THRESHOLD;
+                    let s = if edge {
+                        EDGE_SKIP
+                    } else {
+                        let sd = d0 + (d0 - d1).abs() * Z_SIGN;
+                        if converging != 0.0 {
+                            (sd - light.z) / dist
+                        } else {
+                            sd - light.z * dist
+                        }
+                    };
+                    shared[k as usize] = s;
+                }
+
+                for k in 0..wave {
+                    let d = primary_depth[k as usize];
+                    if d <= 0.0 {
+                        continue;
+                    }
+                    let wxy = ray_pos(start, end, k).floor().as_ivec2();
+                    if wxy.x < 0 || wxy.y < 0 || wxy.x >= w || wxy.y >= h {
+                        continue;
+                    }
+                    if let Some((ns, ne)) = next_ray
+                        && ray_pos(ns, ne, k).floor().as_ivec2() == wxy
+                    {
+                        continue;
+                    }
+                    let dist = dist_origin + k as f32 * dist_step;
+                    let thick = d.abs().max(1e-30);
+                    let (scale, start_d) = if converging != 0.0 {
+                        let sc = (1.0 / SURFACE_THICKNESS) * dist / thick;
+                        (sc, ((d - light.z) / dist) * sc - Z_SIGN)
+                    } else {
+                        let sc = (10.0 / SURFACE_THICKNESS) / thick;
+                        (sc, (d - light.z * dist) * sc - Z_SIGN)
+                    };
+                    let mut hard = 1.0f32;
+                    for i in 0..HARD {
+                        let v = (start_d - shared[(k + 1 + i) as usize] * scale).abs();
+                        hard = hard.min(v);
+                    }
+                    let mut sv = [1.0f32; 4];
+                    for i in HARD..fade_step {
+                        let b = ((i - HARD) % 4) as usize;
+                        let v = (start_d - shared[(k + 1 + i) as usize] * scale).abs();
+                        sv[b] = sv[b].min(v);
+                    }
+                    for i in fade_step..sample_count {
+                        let b = ((i - HARD) % 4) as usize;
+                        let fade_idx = i - (sample_count - FADE_OUT) + 1;
+                        let fade = if fade_idx > 0 {
+                            (fade_idx as f32 / (FADE_OUT + 1) as f32) * 0.75
+                        } else {
+                            0.0
+                        };
+                        let v = (start_d - shared[(k + 1 + i) as usize] * scale).abs() + fade;
+                        sv[b] = sv[b].min(v);
+                    }
+                    let hard_c = (hard * 2.0 - 1.0).clamp(0.0, 1.0);
+                    let soft = sv
+                        .iter()
+                        .map(|&x| (x * 2.0 - 1.0).clamp(0.0, 1.0) * 0.25)
+                        .sum::<f32>();
+                    let shadow = hard_c.min(soft);
+                    out[(wxy.y * w + wxy.x) as usize] = (shadow * 255.0).round() as u8;
+                }
+            }
+        }
+    }
+    out
+}
+
+// Plausible defects: the sliding 16-sample min/max hierarchy skipping a valid
+// caster (e.g. EDGE_SKIP polluting bounds or wrong sign on negative scales),
+// the hard-shadow early-out dropping a soft shadow, the 4-pixel-per-thread
+// bucket rotation mismatching the scalar stride-4 tracks, or the uniform
+// `light.z == 0` constant disagreeing with the general depth threshold.
+// The oracle: a brute-force scalar CPU implementation of the Bend/Godot march
+// over the same rendered depth buffer, checked pixel-by-pixel across Short,
+// Medium and Long reaches on a scene with hard, soft, fading and lit pixels.
+#[test]
+fn optimized_march_matches_reference_across_hard_soft_and_fading_shadows() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let post = Post {
+        side: 0.1,
+        height: 1.0,
+    };
+    let size = [320, 240];
+    let mut scene = scene(gpu, 20., Some(post));
+    let camera = camera(Vec3::new(-1.2, 2.5, 2.5), Vec3::new(-1.2, 0., 0.), size);
+    let toward_sun = toward(12_f32.to_radians(), 90_f32.to_radians());
+    let projected = (camera.projection.as_dmat4() * camera.view.as_dmat4())
+        * toward_sun.normalize().as_dvec3().extend(0.0);
+    let (params, waves) = super::Params::new(projected, size);
+    let mut renderer =
+        TestRenderer::for_test(&device, &queue, size, &settings(ContactShadows::Off));
+
+    for (level, read_count) in [
+        (ContactShadows::Short, 2),
+        (ContactShadows::Medium, 3),
+        (ContactShadows::Long, 4),
+    ] {
+        let s = settings(level);
+        let inp = input(camera, toward_sun, DirectionalShadow::DEFAULT, 1.);
+        let observed = render(gpu, &mut renderer, &mut scene, &inp, &s);
+        let expected = reference_contact_mask(&observed.depth, size, params, waves, read_count);
+        let mut max_diff = 0u8;
+        let mut hard_px = 0usize;
+        let mut soft_px = 0usize;
+        let mut lit_px = 0usize;
+        let mut worst = None;
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                let got = observed.mask([x, y]);
+                let exp = expected[(y * size[0] + x) as usize];
+                let d = got.abs_diff(exp);
+                if d > max_diff {
+                    max_diff = d;
+                    worst = Some((x, y, got, exp));
+                }
+                if exp == 0 {
+                    hard_px += 1;
+                } else if exp < 255 {
+                    soft_px += 1;
+                } else {
+                    lit_px += 1;
+                }
+            }
+        }
+        assert!(
+            hard_px >= 20 && soft_px >= 10 && lit_px >= 10_000,
+            "{level:?}: fixture must cover hard ({hard_px}), soft/fading ({soft_px}) and lit ({lit_px}) pixels"
+        );
+        assert!(
+            max_diff <= 1,
+            "{level:?}: optimised shader diverged from scalar reference by {max_diff}/255 (worst={worst:?})"
+        );
+    }
+}
+
+// Plausible defect: moving `setup_next_ray` superseding before the march
+// breaks tie-breaking along converging/diverging ray overlaps or introduces
+// write races between adjacent workgroups. The oracle: repeated stationary
+// renders across converging (sun behind), diverging (sun ahead) and parallel
+// (sun square to view) light regimes must produce byte-identical masks
+// (`max_delta == 0`) with zero frame-to-frame flicker.
+#[test]
+fn pre_march_superseding_is_race_free_across_converging_diverging_and_parallel_rays() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let mut scene = scene(gpu, 20., Some(POST));
+    let s = settings(ContactShadows::Medium);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &s);
+    let camera = camera(EYE, Vec3::ZERO, SIZE);
+    let [ahead, behind] = suns(&camera);
+    // Perpendicular to EYE -> origin (0, -0.6, -1.2) while standing above the
+    // floor so rays are parallel on screen (`clip_w == 0`) and cast a shadow.
+    let parallel = ("parallel", Vec3::new(1., 0.4, -0.2).normalize());
+    assert!(
+        clip_w(&camera, parallel.1).abs() < 1e-6,
+        "parallel regime (w={})",
+        clip_w(&camera, parallel.1)
+    );
+
+    for (label, toward_sun) in [ahead, behind, parallel] {
+        let inp = input(camera, toward_sun, DirectionalShadow::DEFAULT, 1.);
+        let first = render(gpu, &mut renderer, &mut scene, &inp, &s);
+        let mut max_delta = 0u8;
+        for _ in 1..8 {
+            let next = render(gpu, &mut renderer, &mut scene, &inp, &s);
+            for y in 0..SIZE[1] {
+                for x in 0..SIZE[0] {
+                    max_delta = max_delta.max(first.mask([x, y]).abs_diff(next.mask([x, y])));
+                }
+            }
+        }
+        assert_eq!(
+            max_delta, 0,
+            "{label} regime had non-deterministic mask flicker (max_delta={max_delta})"
+        );
+    }
+}
