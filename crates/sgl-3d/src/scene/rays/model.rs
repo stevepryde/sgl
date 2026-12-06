@@ -29,10 +29,9 @@ pub(crate) struct RayMesh<'a> {
 pub(crate) struct PreparedRayModel {
     words: Vec<u32>,
     meshes: usize,
-    /// Where its BVH starts in `words`, and its root, zero when it has no
-    /// triangles.
+    /// Where its BVH starts in `words`, and its built root/interior-word count.
     bvh: usize,
-    root: u32,
+    built_bvh: bvh::BuiltBvh,
     /// Where each mesh's vertices and indices lie in `words`.
     mesh_words: Vec<RayMeshWords>,
 }
@@ -148,17 +147,28 @@ pub(crate) fn prepare_model(
         Ok::<_, SceneError>((words, mesh_words, len))
     })?;
     debug_assert_eq!(words.len(), len, "a model's geometry fills its words");
-    // Its BVH's size follows its splits, so it grows the words it follows.
-    let bvh = words.len();
-    let root = match ray_data {
-        RayData::Enabled => step(BuildStep::RayBvh, || bvh::append(meshes, &mut words, 0)),
-        RayData::Disabled => 0,
+    // Align the BVH start to 16 words (64 bytes = one GPU cache line) so every
+    // interior node stays inside one cache line once placed at a 16-word base.
+    let (bvh, built) = match ray_data {
+        RayData::Enabled => {
+            words.resize(words.len().next_multiple_of(bvh::NODE_WORDS), 0);
+            let bvh = words.len();
+            let built = step(BuildStep::RayBvh, || bvh::append(meshes, &mut words, 0));
+            (bvh, built)
+        }
+        RayData::Disabled => (
+            words.len(),
+            bvh::BuiltBvh {
+                root: None,
+                interior_words: 0,
+            },
+        ),
     };
     Ok(PreparedRayModel {
         words,
         meshes: meshes.len(),
         bvh,
-        root,
+        built_bvh: built,
         mesh_words,
     })
 }
@@ -219,10 +229,13 @@ impl PreparedRayModel {
     /// each mesh's vertices and indices lie.
     pub(super) fn rebase(&mut self, base: u32, materials: &[u32]) -> (RayModel, Vec<RayMeshWords>) {
         rebase_records(&mut self.words[..self.meshes * MESH_WORDS], base, materials);
-        bvh::rebase(&mut self.words[self.bvh..], base);
+        bvh::rebase(
+            &mut self.words[self.bvh..self.bvh + self.built_bvh.interior_words],
+            base,
+        );
         let ray = RayModel {
             mesh_word: base,
-            bvh_root: if self.root == 0 { 0 } else { self.root + base },
+            bvh_root: self.built_bvh.rebased_root(base),
         };
         let meshes = self
             .mesh_words

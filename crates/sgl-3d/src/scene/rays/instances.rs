@@ -128,24 +128,37 @@ impl InstanceBvh {
             return Ok(false);
         }
         let capacity = instances.max(self.capacity * 2);
-        let range = rays.allocate(device, queue, bvh::words::<InstanceLeaf>(capacity))?;
+        let range = rays.allocate_aligned(
+            device,
+            queue,
+            bvh::words::<InstanceLeaf>(capacity),
+            bvh::NODE_WORDS as u32,
+        )?;
         rays.free(std::mem::replace(&mut self.range, range));
         self.capacity = capacity;
         self.root = 0;
         Ok(true)
     }
 
-    /// Builds the BVH over `instances` in its range, through `words`.
+    /// Builds the BVH over `instances` in its range, through `words` and
+    /// `leaf_scratch`.
     fn build(
         &mut self,
         queue: &wgpu::Queue,
         rays: &SceneRays,
         instances: &mut [Bounded],
         words: &mut Vec<u32>,
+        leaf_scratch: &mut Vec<u32>,
     ) {
         words.clear();
-        self.root =
-            bvh::append_primitives(instances, bvh::Split::EqualCounts, words, self.range.start);
+        let built = bvh::append_primitives(
+            instances,
+            bvh::Split::EqualCounts,
+            words,
+            leaf_scratch,
+            self.range.start,
+        );
+        self.root = built.rebased_root(0);
         debug_assert!(words.len() <= self.range.len(), "a BVH fits its range");
         rays.write(queue, self.range.start, words);
     }
@@ -171,8 +184,9 @@ pub(crate) struct RayInstances {
     statics_covered: Vec<u32>,
     /// The roots the source's header names.
     roots: [u32; 2],
-    /// A build's words.
+    /// A build's words and reusable leaf scratch (AR-14).
     words: Vec<u32>,
+    leaf_words: Vec<u32>,
     /// What the scene gathers for an update, kept here between frames.
     pub gathered: Gathered,
 }
@@ -192,6 +206,7 @@ impl RayInstances {
             statics_covered: Vec::new(),
             roots: [0; 2],
             words: Vec::new(),
+            leaf_words: Vec::new(),
             gathered: Gathered::default(),
         }
     }
@@ -314,14 +329,20 @@ impl RayInstances {
         self.upload_entries(queue);
         if let Some(statics) = statics {
             step(BuildStep::StaticInstanceBvh, || {
-                self.statics
-                    .build(queue, rays, statics.instances, &mut self.words)
+                self.statics.build(
+                    queue,
+                    rays,
+                    statics.instances,
+                    &mut self.words,
+                    &mut self.leaf_words,
+                )
             });
             self.statics_built = Some(statics.edits);
             std::mem::swap(&mut self.statics_covered, statics.covered);
         }
         step(BuildStep::MovingInstanceBvh, || {
-            self.moving.build(queue, rays, moving, &mut self.words)
+            self.moving
+                .build(queue, rays, moving, &mut self.words, &mut self.leaf_words)
         });
         let roots = [self.statics.root, self.moving.root];
         if roots != self.roots {

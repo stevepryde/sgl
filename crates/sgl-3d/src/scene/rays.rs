@@ -450,7 +450,8 @@ impl SceneRays {
         model: &mut PreparedRayModel,
         materials: &[u32],
     ) -> Result<RayModelWords, SceneError> {
-        let range = self.allocate_aligned(device, queue, model.len(), VERTEX_WORDS)?;
+        let align = VERTEX_WORDS.max(bvh::NODE_WORDS as u32);
+        let range = self.allocate_aligned(device, queue, model.len(), align)?;
         let (ray, meshes) = model.rebase(range.start, materials);
         Ok(RayModelWords { ray, range, meshes })
     }

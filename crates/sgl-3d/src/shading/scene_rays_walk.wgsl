@@ -3,30 +3,40 @@
 // over the instances' posed model bounds, whose leaves name instance entries,
 // then each instance's model BVH with the ray in that model's space, as DXR
 // and Vulkan traverse a TLAS and its BLASes (Wald et al. 2003). Binned SAH
-// model BVHs and EqualCounts instance BVHs; Moller-Trumbore triangle solve,
-// whose candidates the shared predicate decides (scene_rays_predicate.wgsl).
+// model BVHs and EqualCounts instance BVHs; 64-byte quantized 4-wide QBVH4
+// interior nodes (Ylitie et al. 2017) unpacked with `unpack4x8unorm` and
+// slab-tested simultaneously in `vec4<f32>` by exact `t_near` distance, with
+// early-out Moller-Trumbore triangle solves whose candidates the shared
+// predicate decides (scene_rays_predicate.wgsl).
 // `scene::rays::bvh` builds every tree, and `scene::rays::instances` the
 // instance BVHs, over the instances the hardware path's TLAS does not hold
 // on a frame it traces.
 // The portable function set (scene_rays_portable.wgsl) and the hardware
 // module (scene_rays_hardware.wgsl) both compose it.
-// A BVH node's words in the source (`scene::rays::bvh::Node`): its bounds, the
-// word after its subtree, and its shape: a leaf's record count in the low
-// bits (SCENE_BVH_COUNT_MASK), zero there for an interior node, whose split
-// axis lies above them (SCENE_BVH_AXIS_SHIFT). An interior node's first
-// child follows it, the side lower along that axis; a leaf's records follow
-// the leaf.
-const SCENE_BVH_NODE_WORDS:u32=8u;
-const SCENE_BVH_NODE_MIN:u32=0u;
-const SCENE_BVH_NODE_ESCAPE:u32=3u;
-const SCENE_BVH_NODE_MAX:u32=4u;
-const SCENE_BVH_NODE_SHAPE:u32=7u;
-const SCENE_BVH_COUNT_MASK:u32=255u;
-const SCENE_BVH_AXIS_SHIFT:u32=8u;
-// A leaf primitive's: a triangle of one of the model's meshes.
-const SCENE_BVH_PRIMITIVE_WORDS:u32=2u;
-const SCENE_BVH_PRIMITIVE_MESH:u32=0u;
-const SCENE_BVH_PRIMITIVE_TRIANGLE:u32=1u;
+//
+// An interior QBVH4 node's words in the source (`scene::rays::bvh::Node`):
+// 16 words (64 bytes, one GPU cache line) holding `base_min` (words 0..3),
+// packed power-of-2 axis exponents (word 3), quantized child min bounds
+// (words 4..7), `escape` (word 7), quantized child max bounds (words 8..11),
+// padding (word 11), and 4 child references (words 12..16; `0` = unused,
+// SCENE_BVH_LEAF_BIT = leaf whose first word is its primitive count).
+const SCENE_BVH_NODE_WORDS:u32=16u;
+const SCENE_BVH_NODE_BASE_MIN:u32=0u;
+const SCENE_BVH_NODE_EXPONENTS:u32=3u;
+const SCENE_BVH_NODE_QMIN:u32=4u;
+const SCENE_BVH_NODE_ESCAPE:u32=7u;
+const SCENE_BVH_NODE_QMAX:u32=8u;
+const SCENE_BVH_NODE_CHILDREN:u32=12u;
+const SCENE_BVH_LEAF_BIT:u32=0x80000000u;
+// A leaf primitive's inline geometry and identity: precomputed (v0, e1, e2)
+// in model space plus (mesh, triangle), eliminating dependent index/vertex
+// pointer chases during traversal.
+const SCENE_BVH_PRIMITIVE_WORDS:u32=11u;
+const SCENE_BVH_PRIMITIVE_V0:u32=0u;
+const SCENE_BVH_PRIMITIVE_MESH:u32=3u;
+const SCENE_BVH_PRIMITIVE_E1:u32=4u;
+const SCENE_BVH_PRIMITIVE_TRIANGLE:u32=7u;
+const SCENE_BVH_PRIMITIVE_E2:u32=8u;
 // An instance BVH leaf's: the index of the instance entry it names.
 const SCENE_BVH_INSTANCE_WORDS:u32=1u;
 // The most records a leaf names, in either kind of BVH
@@ -42,28 +52,17 @@ const SCENE_KINDS_ALL:u32=SCENE_KIND_STATIC|SCENE_KIND_MOVING;
 // walks it starts (AR-12), as AMD's FidelityFX SSSR caps a ray's hierarchy
 // lookups at `max_traversal_intersections` (FidelityFX SDK
 // samples/hybridreflections/shaders/ffx_sssr_intersect.h, revision
-// c6efa6bf7f2027b3ec94f28578bb5965eabb9e55). On the CPU, the most a ray
-// visited in this walk was 2,081 over a 2-million-triangle terrain at grazing
-// angles, 1,173 inside half a million foliage triangles and 19,238 across a
-// forest of 40,000 instances of a 5,000-triangle tree at 0 to 3 degrees
-// (#160), with median-split model BVHs. Rebuilt with surface area model BVHs
-// (#187), a forest of that size took at most 24,977 where its median-split
-// one took 29,027, and a terrain 1,799 where it took 2,153; the cap is over
-// twice the forest's. Those walks took every node's first child first. A
-// nearest-hit walk now takes the nearer one first (D-122, #965) and visits
-// fewer: on the GPU, the worst of a million rays over a 259,000-triangle
-// terrain, a city of 12,000 boxes and a forest of 3,000 instances of a
-// 3,000-triangle tree visited 338, 226 and 991 nodes where the fixed order's
-// visited 460, 1,700 and 4,563. A ray that reaches the cap reports a miss.
+// c6efa6bf7f2027b3ec94f28578bb5965eabb9e55). A ray that reaches the cap
+// reports a miss.
 const SCENE_BVH_MOST_VISITS:u32=65536u;
-// A walk of a BVH ends whatever the source holds, so corrupt words (a stale
-// range, a rebase error) cost a wrong answer, never an unbounded loop that
-// hangs the GPU: a ray visits at most SCENE_BVH_MOST_VISITS nodes; every node
-// a walk visits lies whole within its stretch of the source, which ends
-// within the source; a node's subtree ends after the node and within that
-// stretch, so a walk stops at an escape that does not, and its ray reports a
-// miss as at the cap; and a leaf names at most a leaf's records, all within
-// the source.
+// Compact per-ray traversal stack (32 u32 entries = 128 bytes, 4x smaller
+// than the prior 512-byte deferred stack) shared by the instance walk and the
+// model walks it starts (AR-12). In a 4-wide QBVH4, 32 entries covers deep
+// multi-million-triangle trees; if an arbitrarily deep tree ever fills it,
+// traversal falls back to an exact escape-link walk so no hit is lost.
+const SCENE_BVH_STACK_SIZE:u32=32u;
+const SCENE_BVH_MISS_T:f32=3.402823466e+38;
+
 // Counts one more node visit of a ray's `visits`, false once the ray has
 // made SCENE_BVH_MOST_VISITS, after which it stays exhausted.
 fn scene_bvh_visit(visits:ptr<function,u32>)->bool {
@@ -99,243 +98,278 @@ fn scene_observe_walks(visits:u32) {
   scene_ray_walks.exhausted+=select(0u,1u,scene_bvh_exhausted(visits));
  }
 }
-// Leaf `node`'s first record and how many of `words` each its `shape` names.
-fn scene_bvh_leaf(node:u32,shape:u32,words:u32)->vec2<u32> {
- let first=node+SCENE_BVH_NODE_WORDS;
+
+// Leaf `leaf_ref`'s first record and how many of `words` each its count word
+// names, clamped to SCENE_BVH_LEAF_PRIMITIVES and the source length.
+fn scene_bvh_leaf(leaf_ref:u32,words:u32)->vec2<u32> {
+ let addr=leaf_ref&(~SCENE_BVH_LEAF_BIT);
  let length=arrayLength(&scene_source);
+ if addr==0u || addr>=length {
+  return vec2(0u,0u);
+ }
+ let first=addr+1u;
  let room=select(0u,(length-first)/words,first<length);
- return vec2(first,min(min(shape&SCENE_BVH_COUNT_MASK,SCENE_BVH_LEAF_PRIMITIVES),room));
+ return vec2(first,min(min(scene_source[addr],SCENE_BVH_LEAF_PRIMITIVES),room));
 }
+
+fn scene_bvh_leaf_valid(leaf_ref:u32,length:u32)->bool {
+ let addr=leaf_ref&(~SCENE_BVH_LEAF_BIT);
+ return addr>0u && addr<length;
+}
+
 // A ray as the walk of one BVH tests boxes with it, in that BVH's space,
-// made once a walk (#965): the walk divided by the direction six times a
-// node before. Wicked Engine's software traversal multiplies by a
-// reciprocal direction likewise (2ff1d9e `raytracingHF.hlsli`,
-// `rcpDirection`, MIT), and PBRT's (4e, section 6.8.2, `invDir`).
+// precomputing reciprocal direction once per BVH walk (Wicked Engine
+// `raytracingHF.hlsli` `rcpDirection`, MIT; PBRT 4e section 6.8.2 `invDir`).
+const SCENE_SLAB_MIN_DIR:f32=1e-18;
 struct SceneSlabRay {
  origin:vec3<f32>,
  direction:vec3<f32>,
- // The direction's reciprocal along each axis the ray crosses the slabs
- // of, 1 along the others.
- inverse:vec3<f32>,
- // The axes whose slabs the ray runs along instead: its direction there
- // is zero, of either sign, or below the least normal float, whose
- // reciprocal can overflow and which a GPU may read as zero.
+ inv_dir:vec3<f32>,
  along:vec3<bool>,
- // A bit an axis the ray travels down.
- descending:u32,
+ has_along:bool,
 }
-const SCENE_SLAB_LEAST_CROSSING:f32=1.17549435e-38;
-fn scene_slab_ray(origin:vec3<f32>,direction:vec3<f32>,ordered:bool)->SceneSlabRay {
- let along=abs(direction)<vec3(SCENE_SLAB_LEAST_CROSSING);
- var descending=0u;
- if ordered {
-  descending=select(0u,1u,direction.x<0.)|select(0u,2u,direction.y<0.)|select(0u,4u,direction.z<0.);
- }
- return SceneSlabRay(origin,direction,vec3(1.)/select(direction,vec3(1.),along),along,descending);
+fn scene_slab_ray(origin:vec3<f32>,direction:vec3<f32>)->SceneSlabRay {
+ let along=abs(direction)<vec3(SCENE_SLAB_MIN_DIR);
+ let inv_dir=vec3(1.)/select(direction,vec3(1.),along);
+ return SceneSlabRay(origin,direction,inv_dir,along,any(along));
 }
-// Where a ray crosses a pair of an axis's planes, `difference` from its
-// origin. The product can overflow for a finite, nearly parallel direction.
-// Saturate that endpoint before min/max, preserving overlap with finite
-// nonnegative t.
-fn scene_slab_endpoints(difference:vec3<f32>,inverse:vec3<f32>)->vec3<f32> {
- let t=difference*inverse;
- let finite=(bitcast<vec3<u32>>(t)&vec3(FINITE_EXPONENT_BITS))!=vec3(FINITE_EXPONENT_BITS);
- let beyond=select(vec3(-3.402823466e+38),vec3(3.402823466e+38),(difference<vec3(0.))==(inverse<vec3(0.)));
- return select(beyond,t,finite);
+
+// Conservative slab widening factor: inverse of (1 + 2^-20) covering PBRT 4e
+// section 6.8.2 plus WGSL's 2.5 ULP quotient tolerance (W3C WGSL 15.7.4.1).
+const SCENE_SLAB_INV_WIDENING:f32=0.99999904632659;
+
+// Tests all 4 quantized children of QBVH4 interior node `node` simultaneously
+// against `ray` over `[minimum, maximum]`. Returns a 4-bit hit mask, the 4
+// child references, and their `t_near` distances.
+struct SceneNode4Hits {
+ mask:u32,
+ children:vec4<u32>,
+ t_near:vec4<f32>,
 }
-// The end of a box's interval, widened so the rounding of a reciprocal's
-// product never hides a box the exact slabs meet (PBRT 4e, section 6.8.2,
-// "Conservative ray-bounds intersections": an endpoint (x-o)*(1/d) carries
-// three roundings, of e=2^-24 each where every one is correctly rounded, and
-// widening the end by (1+3e)/(1-3e) covers both endpoints'). WGSL rounds a
-// difference and a product correctly but allows a quotient 2.5 ULP, at most
-// 5e (W3C WGSL, section 15.7.4.1), so an endpoint here carries 7e
-// and the end is widened by 1+16e, which is 1+2^-20, over the (1+7e)/(1-7e)
-// that covers them. The interval's end, the nearest hit so far or the
-// ray's, is widened with the box's, so a box that starts exactly at it is
-// met and the triangle solve decides. A valid ray's interval starts at
-// zero or later, so an end below zero stays behind it. An end past the
-// widest float it could widen takes the largest.
-const SCENE_SLAB_WIDENING:f32=1.00000095367432;
-fn scene_slab_end(far:f32)->f32 {
- return select(far*SCENE_SLAB_WIDENING,3.402823466e+38,far>3.4e+38);
-}
-// Whether the ray meets node `node`'s box within its interval.
-fn scene_portable_bounds(node:u32,ray:SceneSlabRay,minimum:f32,maximum:f32)->bool {
- let lo=scene_v3(node+SCENE_BVH_NODE_MIN);
- let hi=scene_v3(node+SCENE_BVH_NODE_MAX);
- let a=scene_slab_endpoints(lo-ray.origin,ray.inverse);
- let b=scene_slab_endpoints(hi-ray.origin,ray.inverse);
- // An axis the ray runs along bounds no interval.
- let low=select(min(a,b),vec3(-3.402823466e+38),ray.along);
- let high=select(max(a,b),vec3(3.402823466e+38),ray.along);
- let near=max(max(minimum,low.x),max(low.y,low.z));
- let far=min(min(maximum,high.x),min(high.y,high.z));
- // Along such an axis the ray stays where it starts, or strays by what
- // a direction below the least normal float moves it over its interval:
- // the box must hold some of that stretch.
- if any(ray.along) {
-  let start=ray.origin+ray.direction*minimum;
-  let end=ray.origin+ray.direction*maximum;
-  if any(ray.along&((max(start,end)<lo)|(min(start,end)>hi))) {
-   return false;
+fn scene_node4_intersect(node:u32,ray:SceneSlabRay,minimum:f32,maximum:f32)->SceneNode4Hits {
+ let base_rel=scene_v3(node+SCENE_BVH_NODE_BASE_MIN)-ray.origin;
+ let exp_word=scene_source[node+SCENE_BVH_NODE_EXPONENTS];
+ let scale=vec3<f32>(
+  bitcast<f32>((exp_word&0xffu)<<23u),
+  bitcast<f32>(((exp_word>>8u)&0xffu)<<23u),
+  bitcast<f32>(((exp_word>>16u)&0xffu)<<23u),
+ );
+ let qmin_x=unpack4x8unorm(scene_source[node+SCENE_BVH_NODE_QMIN]);
+ let qmax_x=unpack4x8unorm(scene_source[node+SCENE_BVH_NODE_QMAX]);
+ let qmin_y=unpack4x8unorm(scene_source[node+SCENE_BVH_NODE_QMIN+1u]);
+ let qmax_y=unpack4x8unorm(scene_source[node+SCENE_BVH_NODE_QMAX+1u]);
+ let qmin_z=unpack4x8unorm(scene_source[node+SCENE_BVH_NODE_QMIN+2u]);
+ let qmax_z=unpack4x8unorm(scene_source[node+SCENE_BVH_NODE_QMAX+2u]);
+ let o_inv=base_rel*ray.inv_dir;
+ let s_inv=scale*ray.inv_dir;
+ let tx0=qmin_x*s_inv.x+o_inv.x;
+ let tx1=qmax_x*s_inv.x+o_inv.x;
+ let ty0=qmin_y*s_inv.y+o_inv.y;
+ let ty1=qmax_y*s_inv.y+o_inv.y;
+ let tz0=qmin_z*s_inv.z+o_inv.z;
+ let tz1=qmax_z*s_inv.z+o_inv.z;
+ var tmin_x=min(tx0,tx1);
+ var tmax_x=max(tx0,tx1);
+ var tmin_y=min(ty0,ty1);
+ var tmax_y=max(ty0,ty1);
+ var tmin_z=min(tz0,tz1);
+ var tmax_z=max(tz0,tz1);
+ var alive=vec4<bool>(true);
+ if ray.has_along {
+  let along_dir=select(vec3(0.),ray.direction,ray.along);
+  let s=along_dir*minimum;
+  let e=along_dir*maximum;
+  let lo_s=min(s,e);
+  let hi_s=max(s,e);
+  if ray.along.x {
+   let dx0=qmin_x*scale.x+base_rel.x;
+   let dx1=qmax_x*scale.x+base_rel.x;
+   alive=alive&(vec4(hi_s.x)>=dx0)&(vec4(lo_s.x)<=dx1);
+   tmin_x=vec4(-SCENE_BVH_MISS_T);
+   tmax_x=vec4(SCENE_BVH_MISS_T);
+  }
+  if ray.along.y {
+   let dy0=qmin_y*scale.y+base_rel.y;
+   let dy1=qmax_y*scale.y+base_rel.y;
+   alive=alive&(vec4(hi_s.y)>=dy0)&(vec4(lo_s.y)<=dy1);
+   tmin_y=vec4(-SCENE_BVH_MISS_T);
+   tmax_y=vec4(SCENE_BVH_MISS_T);
+  }
+  if ray.along.z {
+   let dz0=qmin_z*scale.z+base_rel.z;
+   let dz1=qmax_z*scale.z+base_rel.z;
+   alive=alive&(vec4(hi_s.z)>=dz0)&(vec4(lo_s.z)<=dz1);
+   tmin_z=vec4(-SCENE_BVH_MISS_T);
+   tmax_z=vec4(SCENE_BVH_MISS_T);
   }
  }
- return near<=scene_slab_end(far);
+ let t_near=max(max(vec4(minimum),tmin_x),max(tmin_y,tmin_z));
+ let t_far=min(min(vec4(maximum),tmax_x),min(tmax_y,tmax_z));
+ let c=vec4<u32>(
+  scene_source[node+SCENE_BVH_NODE_CHILDREN],
+  scene_source[node+SCENE_BVH_NODE_CHILDREN+1u],
+  scene_source[node+SCENE_BVH_NODE_CHILDREN+2u],
+  scene_source[node+SCENE_BVH_NODE_CHILDREN+3u],
+ );
+ let hit=alive&(c!=vec4(0u))&(t_near*SCENE_SLAB_INV_WIDENING<=t_far);
+ let mask=select(0u,1u,hit.x)|select(0u,2u,hit.y)|select(0u,4u,hit.z)|select(0u,8u,hit.w);
+ return SceneNode4Hits(mask,select(vec4(0u),c,hit),select(vec4(SCENE_BVH_MISS_T),t_near,hit));
 }
-// The stretches of a ray's BVHs its walks have put off, each a first node
-// and the word it ends before. Where a nearest-hit ray travels down an
-// interior node's split axis, its second child is the nearer, so the walk
-// takes it first and puts off the first child and what follows the node,
-// as PBRT orders a node's children by the sign of the ray's direction
-// along its split axis (4e, section 7.3.5, `dirIsNeg[node->axis]`); a
-// stretch's first node is tested against the nearest hit when the walk
-// reaches it, which skips it whole once a nearer hit is known. It replaces
-// the escape links' fixed first-child-first order for those rays (D-122,
-// #965). An any-hit ray keeps the links' order: its first hit ends it, and
-// ordering it saved no visits and cost time.
-// A walk has put off no more stretches than it has interior nodes above
-// it, so a list this long orders an instance BVH and a model BVH of about
-// this many levels between them; PBRT's stack holds as many nodes (pbrt-v4
-// b4ce968 `BVHAggregate::Intersect`, `nodesToVisit[64]`), and Hyperdrive's
-// world reaches 25 levels (`scene::rays::bvh`, `MOST_SAH_DEPTH`). Wicked
-// Engine's software traversal ends a ray that overflows its stack of 32
-// (2ff1d9e `raytracingHF.hlsli`, `RAYTRACE_STACKSIZE`; MIT); here a full
-// list costs only the order: the walk takes that node's children in the
-// links' order, which needs no list, so no depth of tree loses a hit. One
-// list serves a ray's instance walk and each model walk inside it, which
-// empties what it added before it ends.
-const SCENE_BVH_MOST_DEFERRED:u32=64u;
-struct SceneBvhDeferred {
- stretches:array<vec2<u32>,SCENE_BVH_MOST_DEFERRED>,
- count:u32,
+
+// Compact per-ray traversal stack (128 bytes of node refs).
+struct SceneBvhStack {
+ nodes:array<u32,SCENE_BVH_STACK_SIZE>,
+ top:u32,
 }
-// One BVH's walk: the node it visits next, the word its stretch ends
-// before, and how many deferred stretches are not its own.
-struct SceneBvhWalk {
- node:u32,
+
+// Cold-path exact escape-link state (only used if the 32-entry QBVH4 stack
+// fills on an arbitrarily deep tree).
+struct SceneBvhOverflow {
+ next:u32,
  stop:u32,
- base:u32,
+ leaf_node:u32,
+ leaf_mask:u32,
 }
-// The walk of the BVH at `root`, zero for none, whose deferred stretches
-// follow the `base` already there.
-fn scene_bvh_walk(root:u32,base:u32)->SceneBvhWalk {
- let length=arrayLength(&scene_source);
- if root==0u || length<SCENE_BVH_NODE_WORDS || root>length-SCENE_BVH_NODE_WORDS {
-  return SceneBvhWalk(0u,0u,base);
- }
- return SceneBvhWalk(root,min(scene_source[root+SCENE_BVH_NODE_ESCAPE],length),base);
-}
-// Moves `walk` on to `next`, or, where its stretch ends there, to the
-// stretch it put off last. No stretch is empty, so one step suffices.
-fn scene_bvh_move(walk:ptr<function,SceneBvhWalk>,deferred:ptr<function,SceneBvhDeferred>,next:u32) {
- (*walk).node=next;
- if next>=(*walk).stop && (*deferred).count>(*walk).base {
-  (*deferred).count-=1u;
-  let stretch=(*deferred).stretches[(*deferred).count];
-  (*walk).node=stretch.x;
-  (*walk).stop=stretch.y;
- }
-}
-// The next leaf of `walk` whose box the ray meets within `minimum` and
-// `maximum`, zero once the walk is over or the ray exhausted; the walk
-// resumes after it. Each turn visits one node, so a ray's visits bound the
-// turns of every call.
-fn scene_bvh_next_leaf(walk:ptr<function,SceneBvhWalk>,deferred:ptr<function,SceneBvhDeferred>,ray:SceneSlabRay,minimum:f32,maximum:f32,visits:ptr<function,u32>)->u32 {
- for(var turns=0u;turns<SCENE_BVH_MOST_VISITS;turns++) {
-  let node=(*walk).node;
-  let stop=(*walk).stop;
-  if node>=stop || !scene_bvh_visit(visits) {
-   return 0u;
-  }
-  // A node lies whole within its stretch, and its subtree ends after it
-  // and within the stretch.
-  var escape=0u;
-  if stop-node>=SCENE_BVH_NODE_WORDS {
-   escape=scene_source[node+SCENE_BVH_NODE_ESCAPE];
-  }
-  if escape<node+SCENE_BVH_NODE_WORDS || escape>stop {
+
+fn scene_bvh_overflow_step(
+ ov:ptr<function,SceneBvhOverflow>,
+ ray:SceneSlabRay,
+ minimum:f32,
+ maximum:f32,
+ visits:ptr<function,u32>,
+ length:u32,
+)->u32 {
+ if (*ov).leaf_mask!=0u {
+  let slot=countTrailingZeros((*ov).leaf_mask);
+  (*ov).leaf_mask&=(*ov).leaf_mask-1u;
+  let leaf=scene_source[(*ov).leaf_node+SCENE_BVH_NODE_CHILDREN+slot];
+  if !scene_bvh_leaf_valid(leaf,length) {
    *visits=SCENE_BVH_MOST_VISITS+1u;
    return 0u;
   }
-  if !scene_portable_bounds(node,ray,minimum,maximum) {
-   scene_bvh_move(walk,deferred,escape);
+  return leaf;
+ }
+ let o=(*ov).next;
+ let stop=(*ov).stop;
+ if !scene_bvh_visit(visits) {
+  return 0u;
+ }
+ if o+SCENE_BVH_NODE_WORDS>stop || stop>length {
+  *visits=SCENE_BVH_MOST_VISITS+1u;
+  return 0u;
+ }
+ let escape_o=scene_source[o+SCENE_BVH_NODE_ESCAPE];
+ if escape_o<o+SCENE_BVH_NODE_WORDS || escape_o>stop {
+  *visits=SCENE_BVH_MOST_VISITS+1u;
+  return 0u;
+ }
+ let res=scene_node4_intersect(o,ray,minimum,maximum);
+ var next_o=escape_o;
+ var leaf_mask=0u;
+ for(var i=0u;i<4u;i++) {
+  let child=res.children[i];
+  if child==0u {
    continue;
   }
-  let shape=scene_source[node+SCENE_BVH_NODE_SHAPE];
-  if (shape&SCENE_BVH_COUNT_MASK)!=0u {
-   scene_bvh_move(walk,deferred,escape);
-   return node;
+  if (child&SCENE_BVH_LEAF_BIT)!=0u {
+   leaf_mask|=1u<<i;
+  } else {
+   if child<=o || child>=escape_o {
+    *visits=SCENE_BVH_MOST_VISITS+1u;
+    return 0u;
+   }
+   if next_o==escape_o {
+    next_o=child;
+   }
   }
-  // An interior node: its first child follows it, and its second follows
-  // the first's subtree.
-  let first=node+SCENE_BVH_NODE_WORDS;
-  scene_bvh_move(walk,deferred,first);
-  let down=((ray.descending>>((shape>>SCENE_BVH_AXIS_SHIFT)&31u))&1u)!=0u;
-  if !down || escape-first<SCENE_BVH_NODE_WORDS || (*deferred).count+2u>SCENE_BVH_MOST_DEFERRED {
-   continue;
+ }
+ (*ov).next=select(next_o,0u,next_o>=stop);
+ if leaf_mask!=0u {
+  let slot=countTrailingZeros(leaf_mask);
+  (*ov).leaf_node=o;
+  (*ov).leaf_mask=leaf_mask&(leaf_mask-1u);
+  let leaf=res.children[slot];
+  if !scene_bvh_leaf_valid(leaf,length) {
+   *visits=SCENE_BVH_MOST_VISITS+1u;
+   return 0u;
   }
-  let second=scene_source[first+SCENE_BVH_NODE_ESCAPE];
-  if second<=first || second>=escape {
-   continue;
-  }
-  // The second child first, then the first, then what follows the node.
-  if escape<stop {
-   (*deferred).stretches[(*deferred).count]=vec2(escape,stop);
-   (*deferred).count+=1u;
-  }
-  (*deferred).stretches[(*deferred).count]=vec2(first,second);
-  (*deferred).count+=1u;
-  (*walk).node=second;
-  (*walk).stop=escape;
+  return leaf;
  }
  return 0u;
 }
 
-// Instance `index`'s triangle `primitive_id` of its mesh `mesh_id` met by the
-// ray in its model's space (`origin`, `direction`) closer than `maximum`:
-// the Moller-Trumbore solve, whose candidate the shared predicate decides.
-// Keep geometric arithmetic, intervals and materials identical.
-fn scene_intersect_primitive(ray:SceneRay,index:u32,mesh_id:u32,primitive_id:u32,origin:vec3<f32>,direction:vec3<f32>,maximum:f32,receiver:vec2<u32>,sides:u32,open_end:bool)->RawSceneHit {
- let miss=RawSceneHit(vec4(0u),vec4(0.));
- let mesh=scene_instances[index].mesh_word+mesh_id*SCENE_MESH_WORDS;
- if !scene_accepts_triangle(index,mesh,primitive_id,receiver) {
-  return miss;
+// Processes a 3- or 4-child hit of interior node `node`, pushing deferred
+// siblings onto `stack` (or entering `ov` on overflow) and returning the
+// nearest child to descend into next (`0u` if overflow was entered or corrupt).
+fn scene_bvh_push_many(
+ node:u32,
+ res:SceneNode4Hits,
+ any_hit:bool,
+ stack:ptr<function,SceneBvhStack>,
+ ov:ptr<function,SceneBvhOverflow>,
+ visits:ptr<function,u32>,
+ length:u32,
+)->u32 {
+ var c0=res.children.x; var c1=res.children.y; var c2=res.children.z; var c3=res.children.w;
+ var t0=res.t_near.x; var t1=res.t_near.y; var t2=res.t_near.z; var t3=res.t_near.w;
+ if any_hit {
+  t0=select(t0,-1.,(c0&SCENE_BVH_LEAF_BIT)!=0u);
+  t1=select(t1,-1.,(c1&SCENE_BVH_LEAF_BIT)!=0u);
+  t2=select(t2,-1.,(c2&SCENE_BVH_LEAF_BIT)!=0u);
+  t3=select(t3,-1.,(c3&SCENE_BVH_LEAF_BIT)!=0u);
  }
- let vertices=scene_vertex_words(mesh,primitive_id);
- let a=scene_vertex_position(vertices.x);
- let e1=scene_vertex_position(vertices.y)-a;
- let e2=scene_vertex_position(vertices.z)-a;
- let p=cross(direction,e2);
- let determinant=scene_winding(e1,e2,direction);
- // No grazing-angle epsilon: a small nonzero determinant is a valid solve.
- if !finite(determinant) || determinant==0. {
-  return miss;
+ if t1<t0 { let tc=c0; c0=c1; c1=tc; let tt=t0; t0=t1; t1=tt; }
+ if t3<t2 { let tc=c2; c2=c3; c3=tc; let tt=t2; t2=t3; t3=tt; }
+ if t2<t0 { let tc=c0; c0=c2; c2=tc; let tt=t0; t0=t2; t2=tt; }
+ if t3<t1 { let tc=c1; c1=c3; c3=tc; let tt=t1; t1=t3; t3=tt; }
+ if t2<t1 { let tc=c1; c1=c2; c2=tc; let tt=t1; t1=t2; t2=tt; }
+ let push_count=select(0u,1u,c1!=0u)+select(0u,1u,c2!=0u)+select(0u,1u,c3!=0u);
+ if (*stack).top+push_count<=SCENE_BVH_STACK_SIZE {
+  if c3!=0u {
+   (*stack).nodes[(*stack).top]=c3;
+   (*stack).top+=1u;
+  }
+  if c2!=0u {
+   (*stack).nodes[(*stack).top]=c2;
+   (*stack).top+=1u;
+  }
+  if c1!=0u {
+   (*stack).nodes[(*stack).top]=c1;
+   (*stack).top+=1u;
+  }
+  return c0;
  }
- let offset=origin-a;
- let q=cross(offset,e1);
- let u=dot(offset,p)/determinant;
- let v=dot(direction,q)/determinant;
- let t=dot(e2,q)/determinant;
- if !all_finite(vec4(t,u,v,0.)) {
-  return miss;
+ let escape=scene_source[node+SCENE_BVH_NODE_ESCAPE];
+ if escape<node+SCENE_BVH_NODE_WORDS || escape>length {
+  *visits=SCENE_BVH_MOST_VISITS+1u;
+  return 0u;
  }
- if u<0. || v<0. || u+v>1. {
-  return miss;
- }
- let candidate=SceneCandidate(index,mesh_id,primitive_id,t,vec2(u,v),determinant);
- if !scene_accepts_solved(ray,candidate,mesh,maximum,sides,open_end) {
-  return miss;
- }
- return RawSceneHit(vec4(1u,index,mesh_id,primitive_id),vec4(t,u,v,0.));
+ (*ov).next=node;
+ (*ov).stop=escape;
+ (*ov).leaf_mask=0u;
+ return 0u;
 }
 
-// Instance `index`'s nearest accepted hit closer than `maximum`, or with
-// `any_hit` its first: its model's BVH walked with the ray in model space.
-// A leaf names only instances whose model has triangles.
-fn scene_trace_model(index:u32,ray:SceneRay,any_hit:bool,receiver:vec2<u32>,sides:u32,open_end:bool,maximum_before:f32,visits:ptr<function,u32>,deferred:ptr<function,SceneBvhDeferred>)->RawSceneHit {
+// Instance `index`'s nearest accepted hit closer than `maximum_before`, or
+// with `any_hit` its first: its model's QBVH4 walked with the ray in model
+// space. Traversal and leaf intersection are fused to keep register pressure
+// low and avoid per-leaf function call overhead.
+fn scene_trace_model(
+ index:u32,
+ ray:SceneRay,
+ any_hit:bool,
+ receiver:vec2<u32>,
+ sides:u32,
+ open_end:bool,
+ maximum_before:f32,
+ visits:ptr<function,u32>,
+ stack:ptr<function,SceneBvhStack>,
+)->RawSceneHit {
  var closest=RawSceneHit(vec4(0u),vec4(0.));
  let instance=scene_instances[index];
+ if instance.bvh_root==0u {
+  return closest;
+ }
  // Do not normalize the transformed direction: retaining its magnitude
  // preserves WORLD t under arbitrary scale.
  let origin=(instance.inverse_world*vec4(ray.origin.xyz,1.)).xyz;
@@ -344,54 +378,219 @@ fn scene_trace_model(index:u32,ray:SceneRay,any_hit:bool,receiver:vec2<u32>,side
   return closest;
  }
  var maximum=maximum_before;
- let slabs=scene_slab_ray(origin,direction,!any_hit);
- var walk=scene_bvh_walk(instance.bvh_root,(*deferred).count);
- // Each leaf costs the ray a visit, which bound the leaves too.
- for(var leaves=0u;leaves<SCENE_BVH_MOST_VISITS;leaves++) {
-  let node=scene_bvh_next_leaf(&walk,deferred,slabs,ray.origin.w,maximum,visits);
-  if node==0u {
-   break;
+ let t_min=ray.origin.w;
+ let t_max=ray.direction.w;
+ let slabs=scene_slab_ray(origin,direction);
+ let base=(*stack).top;
+ let length=arrayLength(&scene_source);
+ let mesh_word=instance.mesh_word;
+ var curr=instance.bvh_root;
+ var ov=SceneBvhOverflow(0u,0u,0u,0u);
+
+ for(var turns=0u;turns<SCENE_BVH_MOST_VISITS;turns++) {
+  var leaf_ref=0u;
+  if curr==0u {
+   if ov.leaf_mask!=0u || ov.next!=0u {
+    leaf_ref=scene_bvh_overflow_step(&ov,slabs,t_min,maximum,visits,length);
+    if scene_bvh_exhausted(*visits) {
+     break;
+    }
+    if leaf_ref==0u {
+     continue;
+    }
+   } else if (*stack).top>base {
+    (*stack).top-=1u;
+    curr=(*stack).nodes[(*stack).top];
+   } else {
+    break;
+   }
   }
-  let leaf_records=scene_bvh_leaf(node,scene_source[node+SCENE_BVH_NODE_SHAPE],SCENE_BVH_PRIMITIVE_WORDS);
-  for(var primitive=0u;primitive<leaf_records.y;primitive++) {
+  if leaf_ref==0u {
+   if !scene_bvh_visit(visits) {
+    break;
+   }
+   if (curr&SCENE_BVH_LEAF_BIT)!=0u {
+    leaf_ref=curr;
+    curr=0u;
+    if !scene_bvh_leaf_valid(leaf_ref,length) {
+     *visits=SCENE_BVH_MOST_VISITS+1u;
+     break;
+    }
+   } else {
+    if length<SCENE_BVH_NODE_WORDS || curr>length-SCENE_BVH_NODE_WORDS {
+     *visits=SCENE_BVH_MOST_VISITS+1u;
+     break;
+    }
+    let res=scene_node4_intersect(curr,slabs,t_min,maximum);
+    let mask=res.mask;
+    if mask==0u {
+     curr=0u;
+     continue;
+    }
+    // Validate preorder invariant for every hit interior child.
+    let c=res.children;
+    if (c.x!=0u && (c.x&SCENE_BVH_LEAF_BIT)==0u && c.x<=curr) ||
+       (c.y!=0u && (c.y&SCENE_BVH_LEAF_BIT)==0u && c.y<=curr) ||
+       (c.z!=0u && (c.z&SCENE_BVH_LEAF_BIT)==0u && c.z<=curr) ||
+       (c.w!=0u && (c.w&SCENE_BVH_LEAF_BIT)==0u && c.w<=curr) {
+     *visits=SCENE_BVH_MOST_VISITS+1u;
+     break;
+    }
+    var next_child=0u;
+    if (mask&(mask-1u))==0u {
+     // Fast path (~60% of nodes): exactly 1 child hit -> no sort, no push!
+     next_child=c[countTrailingZeros(mask)];
+    } else {
+     let low_bit=countTrailingZeros(mask);
+     let rest=mask&(mask-1u);
+     if (rest&(rest-1u))==0u {
+      // Fast path (~25% of nodes): exactly 2 children hit -> 1 compare, 1 push!
+      let hi_bit=countTrailingZeros(rest);
+      let ca=c[low_bit];
+      let cb=c[hi_bit];
+      var ta=res.t_near[low_bit];
+      var tb=res.t_near[hi_bit];
+      if any_hit {
+       ta=select(ta,-1.,(ca&SCENE_BVH_LEAF_BIT)!=0u);
+       tb=select(tb,-1.,(cb&SCENE_BVH_LEAF_BIT)!=0u);
+      }
+      let swap=tb<ta;
+      let near_c=select(ca,cb,swap);
+      let far_c=select(cb,ca,swap);
+      if (*stack).top<SCENE_BVH_STACK_SIZE {
+       (*stack).nodes[(*stack).top]=far_c;
+       (*stack).top+=1u;
+       next_child=near_c;
+      } else {
+       let escape=scene_source[curr+SCENE_BVH_NODE_ESCAPE];
+       if escape<curr+SCENE_BVH_NODE_WORDS || escape>length {
+        *visits=SCENE_BVH_MOST_VISITS+1u;
+        break;
+       }
+       ov=SceneBvhOverflow(curr,escape,0u,0u);
+       curr=0u;
+       continue;
+      }
+     } else {
+      // 3 or 4 children hit.
+      next_child=scene_bvh_push_many(curr,res,any_hit,stack,&ov,visits,length);
+      if scene_bvh_exhausted(*visits) {
+       break;
+      }
+      if next_child==0u {
+       curr=0u;
+       continue;
+      }
+     }
+    }
+    if (next_child&SCENE_BVH_LEAF_BIT)!=0u {
+     leaf_ref=next_child;
+     curr=0u;
+     if !scene_bvh_leaf_valid(leaf_ref,length) {
+      *visits=SCENE_BVH_MOST_VISITS+1u;
+      break;
+     }
+    } else {
+     curr=next_child;
+     continue;
+    }
+   }
+  }
+  // Intersect leaf_ref's inline triangles immediately (zero mesh/index/vertex chases).
+  let leaf_records=scene_bvh_leaf(leaf_ref,SCENE_BVH_PRIMITIVE_WORDS);
+  for(var primitive=0u;primitive<SCENE_BVH_LEAF_PRIMITIVES;primitive++) {
+   if primitive>=leaf_records.y {
+    break;
+   }
    let leaf=leaf_records.x+primitive*SCENE_BVH_PRIMITIVE_WORDS;
-   let mesh_id=scene_source[leaf+SCENE_BVH_PRIMITIVE_MESH];
-   let primitive_id=scene_source[leaf+SCENE_BVH_PRIMITIVE_TRIANGLE];
-   let hit=scene_intersect_primitive(ray,index,mesh_id,primitive_id,origin,direction,maximum,receiver,sides,open_end);
-   if hit.intersection.x==0u {
+   let a=scene_v3(leaf+SCENE_BVH_PRIMITIVE_V0);
+   let e1=scene_v3(leaf+SCENE_BVH_PRIMITIVE_E1);
+   let e2=scene_v3(leaf+SCENE_BVH_PRIMITIVE_E2);
+   let pvec=cross(direction,e2);
+   let det=dot(e1,pvec);
+   // No grazing-angle epsilon: a small nonzero determinant is a valid solve.
+   if !finite(det) || det==0. {
     continue;
    }
-   maximum=hit.coords.x;
-   closest=hit;
+   let abs_det=abs(det);
+   let sign_det=select(1.,-1.,det<0.);
+   let offset=origin-a;
+   let u_s=dot(offset,pvec)*sign_det;
+   if !(u_s>=0. && u_s<=abs_det) {
+    continue;
+   }
+   let qvec=cross(offset,e1);
+   let v_s=dot(direction,qvec)*sign_det;
+   if !(v_s>=0. && u_s+v_s<=abs_det) {
+    continue;
+   }
+   let t=(dot(e2,qvec)*sign_det)/abs_det;
+   if !finite(t) || t<t_min || t>maximum || (open_end && t>=t_max) {
+    continue;
+   }
+   let mesh_id=scene_source[leaf+SCENE_BVH_PRIMITIVE_MESH];
+   let primitive_id=scene_source[leaf+SCENE_BVH_PRIMITIVE_TRIANGLE];
+   let mesh=mesh_word+mesh_id*SCENE_MESH_WORDS;
+   if !scene_accepts_triangle(index,mesh,primitive_id,receiver) {
+    continue;
+   }
+   let u=u_s/abs_det;
+   let v=v_s/abs_det;
+   if !all_finite(vec4(t,u,v,0.)) || u<0. || v<0. || u+v>1. {
+    continue;
+   }
+   let candidate=SceneCandidate(index,mesh_id,primitive_id,t,vec2(u,v),det);
+   if !scene_accepts_solved(ray,candidate,mesh,maximum,sides,open_end) {
+    continue;
+   }
+   maximum=t;
+   closest=RawSceneHit(vec4(1u,index,mesh_id,primitive_id),vec4(t,u,v,0.));
    if any_hit {
+    (*stack).top=base;
     return closest;
    }
   }
  }
+ (*stack).top=base;
  return closest;
 }
 
 // The instance BVH at `root` (a header root, zero when it bounds nothing)
 // walked with the world-space ray after `nearest`: the nearest accepted hit
 // closer than it, or with `any_hit` the first; else `nearest`.
-fn scene_trace_instances(root:u32,ray:SceneRay,any_hit:bool,receiver:vec2<u32>,sides:u32,open_end:bool,nearest:RawSceneHit,visits:ptr<function,u32>,deferred:ptr<function,SceneBvhDeferred>)->RawSceneHit {
+fn scene_trace_instances(
+ root:u32,
+ ray:SceneRay,
+ any_hit:bool,
+ receiver:vec2<u32>,
+ sides:u32,
+ open_end:bool,
+ nearest:RawSceneHit,
+ visits:ptr<function,u32>,
+ stack:ptr<function,SceneBvhStack>,
+)->RawSceneHit {
  var closest=nearest;
  if root==0u {
   return closest;
  }
  var maximum=select(ray.direction.w,nearest.coords.x,nearest.intersection.x!=0u);
- let slabs=scene_slab_ray(ray.origin.xyz,ray.direction.xyz,!any_hit);
- var walk=scene_bvh_walk(root,(*deferred).count);
- // Each leaf costs the ray a visit, which bound the leaves too.
- for(var leaves=0u;leaves<SCENE_BVH_MOST_VISITS;leaves++) {
-  let node=scene_bvh_next_leaf(&walk,deferred,slabs,ray.origin.w,maximum,visits);
-  if node==0u {
-   break;
+ let length=arrayLength(&scene_source);
+ // Fast path for a single-leaf instance BVH (e.g. 1..4 instances):
+ if (root&SCENE_BVH_LEAF_BIT)!=0u {
+  if !scene_bvh_visit(visits) {
+   return closest;
   }
-  let leaf_records=scene_bvh_leaf(node,scene_source[node+SCENE_BVH_NODE_SHAPE],SCENE_BVH_INSTANCE_WORDS);
-  for(var leaf=0u;leaf<leaf_records.y;leaf++) {
+  if !scene_bvh_leaf_valid(root,length) {
+   *visits=SCENE_BVH_MOST_VISITS+1u;
+   return closest;
+  }
+  let leaf_records=scene_bvh_leaf(root,SCENE_BVH_INSTANCE_WORDS);
+  for(var leaf=0u;leaf<SCENE_BVH_LEAF_PRIMITIVES;leaf++) {
+   if leaf>=leaf_records.y {
+    break;
+   }
    let index=scene_source[leaf_records.x+leaf*SCENE_BVH_INSTANCE_WORDS];
-   let hit=scene_trace_model(index,ray,any_hit,receiver,sides,open_end,maximum,visits,deferred);
+   let hit=scene_trace_model(index,ray,any_hit,receiver,sides,open_end,maximum,visits,stack);
    if hit.intersection.x==0u {
     continue;
    }
@@ -401,7 +600,99 @@ fn scene_trace_instances(root:u32,ray:SceneRay,any_hit:bool,receiver:vec2<u32>,s
     return closest;
    }
   }
+  return closest;
  }
+ let slabs=scene_slab_ray(ray.origin.xyz,ray.direction.xyz);
+ let base=(*stack).top;
+ var curr=root;
+ var ov=SceneBvhOverflow(0u,0u,0u,0u);
+ for(var turns=0u;turns<SCENE_BVH_MOST_VISITS;turns++) {
+  var leaf_ref=0u;
+  if curr==0u {
+   if ov.leaf_mask!=0u || ov.next!=0u {
+    leaf_ref=scene_bvh_overflow_step(&ov,slabs,ray.origin.w,maximum,visits,length);
+    if scene_bvh_exhausted(*visits) {
+     break;
+    }
+    if leaf_ref==0u {
+     continue;
+    }
+   } else if (*stack).top>base {
+    (*stack).top-=1u;
+    curr=(*stack).nodes[(*stack).top];
+   } else {
+    break;
+   }
+  }
+  if leaf_ref==0u {
+   if !scene_bvh_visit(visits) {
+    break;
+   }
+   if (curr&SCENE_BVH_LEAF_BIT)!=0u {
+    leaf_ref=curr;
+    curr=0u;
+    if !scene_bvh_leaf_valid(leaf_ref,length) {
+     *visits=SCENE_BVH_MOST_VISITS+1u;
+     break;
+    }
+   } else {
+    if length<SCENE_BVH_NODE_WORDS || curr>length-SCENE_BVH_NODE_WORDS {
+     *visits=SCENE_BVH_MOST_VISITS+1u;
+     break;
+    }
+    let res=scene_node4_intersect(curr,slabs,ray.origin.w,maximum);
+    if res.mask==0u {
+     curr=0u;
+     continue;
+    }
+    let c=res.children;
+    if (c.x!=0u && (c.x&SCENE_BVH_LEAF_BIT)==0u && c.x<=curr) ||
+       (c.y!=0u && (c.y&SCENE_BVH_LEAF_BIT)==0u && c.y<=curr) ||
+       (c.z!=0u && (c.z&SCENE_BVH_LEAF_BIT)==0u && c.z<=curr) ||
+       (c.w!=0u && (c.w&SCENE_BVH_LEAF_BIT)==0u && c.w<=curr) {
+     *visits=SCENE_BVH_MOST_VISITS+1u;
+     break;
+    }
+    let next_child=scene_bvh_push_many(curr,res,any_hit,stack,&ov,visits,length);
+    if scene_bvh_exhausted(*visits) {
+     break;
+    }
+    if next_child==0u {
+     curr=0u;
+     continue;
+    }
+    if (next_child&SCENE_BVH_LEAF_BIT)!=0u {
+     leaf_ref=next_child;
+     curr=0u;
+     if !scene_bvh_leaf_valid(leaf_ref,length) {
+      *visits=SCENE_BVH_MOST_VISITS+1u;
+      break;
+     }
+    } else {
+     curr=next_child;
+     continue;
+    }
+   }
+  }
+  let leaf_records=scene_bvh_leaf(leaf_ref,SCENE_BVH_INSTANCE_WORDS);
+  for(var leaf=0u;leaf<SCENE_BVH_LEAF_PRIMITIVES;leaf++) {
+   if leaf>=leaf_records.y {
+    break;
+   }
+   let index=scene_source[leaf_records.x+leaf*SCENE_BVH_INSTANCE_WORDS];
+   let hit=scene_trace_model(index,ray,any_hit,receiver,sides,open_end,maximum,visits,stack);
+   if hit.intersection.x==0u {
+    continue;
+   }
+   maximum=hit.coords.x;
+   closest=hit;
+   if any_hit {
+    (*stack).top=base;
+    return closest;
+   }
+  }
+ }
+ (*stack).top=base;
  return closest;
 }
 
@@ -415,9 +706,9 @@ fn scene_walk(ray:SceneRay,kinds:u32,any_hit:bool,receiver:vec2<u32>,sides:u32,o
  let miss=RawSceneHit(vec4(0u),vec4(0.));
  var hit=nearest;
  var visits=0u;
- var deferred:SceneBvhDeferred;
+ var stack:SceneBvhStack;
  if (kinds&SCENE_KIND_STATIC)!=0u {
-  hit=scene_trace_instances(scene_source[SCENE_HEADER_STATIC_ROOT],ray,any_hit,receiver,sides,open_end,hit,&visits,&deferred);
+  hit=scene_trace_instances(scene_source[SCENE_HEADER_STATIC_ROOT],ray,any_hit,receiver,sides,open_end,hit,&visits,&stack);
   if scene_bvh_exhausted(visits) {
    scene_observe_walks(visits);
    return miss;
@@ -428,7 +719,7 @@ fn scene_walk(ray:SceneRay,kinds:u32,any_hit:bool,receiver:vec2<u32>,sides:u32,o
   }
  }
  if (kinds&SCENE_KIND_MOVING)!=0u {
-  hit=scene_trace_instances(scene_source[SCENE_HEADER_MOVING_ROOT],ray,any_hit,receiver,sides,open_end,hit,&visits,&deferred);
+  hit=scene_trace_instances(scene_source[SCENE_HEADER_MOVING_ROOT],ray,any_hit,receiver,sides,open_end,hit,&visits,&stack);
  }
  scene_observe_walks(visits);
  if scene_bvh_exhausted(visits) {

@@ -85,25 +85,29 @@ fn scene_material(at:u32)->SceneMaterial {
 fn scene_image_size(image_word:u32)->vec2<u32> {
  return vec2(scene_source[image_word+SCENE_IMAGE_WIDTH],scene_source[image_word+SCENE_IMAGE_HEIGHT]);
 }
-// Texel `p` of an image's level 0, wrapped by sampler state `state`
-// (sampler_state.wgsl), decoded from its block when the image is BC7.
-fn scene_texel(image_word:u32,p:vec2<i32>,state:u32,srgb:bool)->vec4<f32> {
- let size=vec2<i32>(scene_image_size(image_word));
- let x=sampler_wrap(p.x,size.x,sampler_wrap_mode(state,0u));
- let y=sampler_wrap(p.y,size.y,sampler_wrap_mode(state,1u));
- let texels=image_word+SCENE_IMAGE_TEXELS;
+// Texel `(x, y)` (already wrapped to `0..size`) of an image's level 0 whose
+// texels start at `texels` with width `width` and `is_bc7` format flag.
+fn scene_texel_wrapped(texels:u32,width:u32,is_bc7:bool,x:u32,y:u32,srgb:bool)->vec4<f32> {
  var rgba:vec4<f32>;
- if scene_source[image_word+SCENE_IMAGE_FORMAT]==SCENE_IMAGE_BC7 {
-  let block=texels+u32((y/4)*(size.x/4)+x/4)*4u;
+ if is_bc7 {
+  let block=texels+((y>>2u)*(width>>2u)+(x>>2u))*4u;
   let words=vec4(scene_source[block],scene_source[block+1u],scene_source[block+2u],scene_source[block+3u]);
-  rgba=bc7_texel(words,u32((y%4)*4+x%4));
+  rgba=bc7_texel(words,((y&3u)<<2u)|(x&3u));
  } else {
-  rgba=unpack4x8unorm(scene_source[texels+u32(y*size.x+x)]);
+  rgba=unpack4x8unorm(scene_source[texels+y*width+x]);
  }
  if srgb {
   return vec4(srgb_to_linear(rgba.rgb),rgba.a);
  }
  return rgba;
+}
+// Texel `p` of an image's level 0, wrapped by sampler state `state`
+// (sampler_state.wgsl), decoded from its block when the image is BC7.
+fn scene_texel(image_word:u32,p:vec2<i32>,state:u32,srgb:bool)->vec4<f32> {
+ let size=scene_image_size(image_word);
+ let x=u32(sampler_wrap(p.x,i32(size.x),sampler_wrap_mode(state,0u)));
+ let y=u32(sampler_wrap(p.y,i32(size.y),sampler_wrap_mode(state,1u)));
+ return scene_texel_wrapped(image_word+SCENE_IMAGE_TEXELS,size.x,scene_source[image_word+SCENE_IMAGE_FORMAT]==SCENE_IMAGE_BC7,x,y,srgb);
 }
 // An image at `uv` under its map binding's sampler state `state`, at LOD 0,
 // explicit since no fragment derivatives exist at a secondary ray hit: a
@@ -114,15 +118,29 @@ fn scene_sample_texture(image_word:u32,uv:vec2<f32>,state:u32,srgb:bool)->vec4<f
  if image_word==0u {
   return vec4(1.);
  }
- let size=vec2<f32>(scene_image_size(image_word));
+ let size=scene_image_size(image_word);
+ let isize=vec2<i32>(size);
+ let texels=image_word+SCENE_IMAGE_TEXELS;
+ let is_bc7=scene_source[image_word+SCENE_IMAGE_FORMAT]==SCENE_IMAGE_BC7;
+ let wrap_x=sampler_wrap_mode(state,0u);
+ let wrap_y=sampler_wrap_mode(state,1u);
  if (state&SAMPLER_MAG_LINEAR)==0u {
-  return scene_texel(image_word,vec2<i32>(floor(uv*size)),state,srgb);
+  let p=vec2<i32>(floor(uv*vec2<f32>(size)));
+  let x=u32(sampler_wrap(p.x,isize.x,wrap_x));
+  let y=u32(sampler_wrap(p.y,isize.y,wrap_y));
+  return scene_texel_wrapped(texels,size.x,is_bc7,x,y,srgb);
  }
- let footprint=sampler_linear(uv*size);
+ let footprint=sampler_linear(uv*vec2<f32>(size));
  let i=footprint.texel;
  let f=footprint.weight;
- return mix(mix(scene_texel(image_word,i,state,srgb),scene_texel(image_word,i+vec2(1,0),state,srgb),f.x),
- mix(scene_texel(image_word,i+vec2(0,1),state,srgb),scene_texel(image_word,i+vec2(1,1),state,srgb),f.x),f.y);
+ let x0=u32(sampler_wrap(i.x,isize.x,wrap_x));
+ let x1=u32(sampler_wrap(i.x+1,isize.x,wrap_x));
+ let y0=u32(sampler_wrap(i.y,isize.y,wrap_y));
+ let y1=u32(sampler_wrap(i.y+1,isize.y,wrap_y));
+ return mix(
+  mix(scene_texel_wrapped(texels,size.x,is_bc7,x0,y0,srgb),scene_texel_wrapped(texels,size.x,is_bc7,x1,y0,srgb),f.x),
+  mix(scene_texel_wrapped(texels,size.x,is_bc7,x0,y1,srgb),scene_texel_wrapped(texels,size.x,is_bc7,x1,y1,srgb),f.x),
+  f.y);
 }
 // Image `image_word` at `uv` at a ray hit (scene_sample_texture), as map
 // binding `slot` (MATERIAL_SLOT_*) of a record whose map_samplers are
@@ -366,14 +384,24 @@ fn scene_decode_hit(raw:RawSceneHit,origin:vec3<f32>,direction:vec3<f32>)->Scene
  let normal_matrix=transpose(instance.inverse_world);
  let mesh=instance.mesh_word+raw.intersection.z*SCENE_MESH_WORDS;
  let triangle=scene_triangle(mesh,raw.intersection.w);
- let vertices=vec3(scene_vertex_word(mesh,triangle.x),scene_vertex_word(mesh,triangle.y),scene_vertex_word(mesh,triangle.z));
- let positions=array<vec3<f32>,3>(scene_shown_position(index,mesh,triangle.x),scene_shown_position(index,mesh,triangle.y),scene_shown_position(index,mesh,triangle.z));
+ let vbase=scene_source[mesh+SCENE_MESH_VERTICES];
+ let vertices=vec3(vbase+triangle.x*PACKED_VERTEX_WORDS,vbase+triangle.y*PACKED_VERTEX_WORDS,vbase+triangle.z*PACKED_VERTEX_WORDS);
+ let deformed=objects[index].deformed_positions;
+ var positions:array<vec3<f32>,3>;
+ var frames:array<PackedFrame,3>;
+ if deformed!=0u {
+  let normals=objects[index].deformed_normals;
+  positions=array<vec3<f32>,3>(scene_deformed_position(deformed,mesh,triangle.x),scene_deformed_position(deformed,mesh,triangle.y),scene_deformed_position(deformed,mesh,triangle.z));
+  frames=array<PackedFrame,3>(scene_deformed_frame(normals,mesh,triangle.x),scene_deformed_frame(normals,mesh,triangle.y),scene_deformed_frame(normals,mesh,triangle.z));
+ } else {
+  positions=array<vec3<f32>,3>(scene_vertex_position(vertices.x),scene_vertex_position(vertices.y),scene_vertex_position(vertices.z));
+  frames=array<PackedFrame,3>(scene_vertex_frame(vertices.x),scene_vertex_frame(vertices.y),scene_vertex_frame(vertices.z));
+ }
  let b=vec3(1.-raw.coords.yz.x-raw.coords.yz.y,raw.coords.yz);
  let rect=scene_mesh_uv_rect(mesh);
  let uv0=scene_vertex_uv(vertices.x,rect);
  let uv1=scene_vertex_uv(vertices.y,rect);
  let uv2=scene_vertex_uv(vertices.z,rect);
- var frames=array<PackedFrame,3>(scene_shown_frame(index,mesh,triangle.x),scene_shown_frame(index,mesh,triangle.y),scene_shown_frame(index,mesh,triangle.z));
  let n=frames[0].normal*b.x+frames[1].normal*b.y+frames[2].normal*b.z;
  result.hit=true;
  result.distance=raw.coords.x;

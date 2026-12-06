@@ -534,18 +534,113 @@ fn portable_walk_takes_the_nearer_instances_first_along_every_axis() {
     }
 }
 
-/// The levels of the hand-built tree: more than any list a walk could keep
-/// (`SCENE_BVH_MOST_DEFERRED`), and more than a build makes
+/// The levels of the hand-built tree: more than any stack a walk could keep
+/// (`SCENE_BVH_STACK_SIZE`), and more than a build makes
 /// (`bvh::MOST_SAH_DEPTH`).
 const CHAIN: usize = 300;
 
-/// A node record as the ray source contract lays it out
-/// (`specs/sgl3d-architecture.md`, Ray source): its bounds' least corner,
-/// the word after its subtree, their greatest corner, and its shape.
-fn node(bounds: [Vec3; 2], escape: u32, shape: u32) -> [u32; 8] {
-    let [min, max] = bounds.map(|corner| corner.to_array().map(f32::to_bits));
+/// A QBVH4 interior node record with 2 active children (`left` in slot 0,
+/// `right` in slot 1) as the ray source contract lays it out.
+fn node(
+    left: [Vec3; 2],
+    left_child: u32,
+    right: [Vec3; 2],
+    right_child: u32,
+    escape: u32,
+) -> [u32; 16] {
+    let mut base_min = [0.0f32; 3];
+    let mut exps = [0u8; 3];
+    let mut qmin = [0u32; 3];
+    let mut qmax = [0u32; 3];
+    for axis in 0..3 {
+        let lo = left[0][axis].min(right[0][axis]);
+        let hi = left[1][axis].max(right[1][axis]);
+        let span = f64::from(hi) - f64::from(lo);
+        let mut exp: u32 = if span <= 0.0 {
+            0
+        } else {
+            let bits = (span as f32).min(f32::MAX).to_bits();
+            let e = bits >> 23;
+            let needed = if bits & 0x007f_ffff == 0 { e } else { e + 1 };
+            needed.clamp(1, 254)
+        };
+        while exp < 254 {
+            let scale = if exp == 0 {
+                0.0
+            } else {
+                f32::from_bits(exp << 23)
+            };
+            if lo + scale >= hi {
+                break;
+            }
+            exp = if exp == 0 { 1 } else { exp + 1 };
+        }
+        let scale = if exp == 0 {
+            0.0
+        } else {
+            f32::from_bits(exp << 23)
+        };
+        let inv = if scale > 0.0 {
+            255.0 / f64::from(scale)
+        } else {
+            0.0
+        };
+        base_min[axis] = lo;
+        exps[axis] = exp as u8;
+        let mins = [left[0][axis], right[0][axis]];
+        let maxs = [left[1][axis], right[1][axis]];
+        let mut qlo_w = 0u32;
+        let mut qhi_w = 0u32;
+        for i in 0..4 {
+            let (ql, qh) = if i < 2 {
+                let mut ql = if scale > 0.0 {
+                    ((f64::from(mins[i]) - f64::from(lo)) * inv)
+                        .floor()
+                        .clamp(0.0, 255.0) as u32
+                } else {
+                    0
+                };
+                while ql > 0 && lo + (ql as f32 / 255.0) * scale > mins[i] {
+                    ql -= 1;
+                }
+                let mut qh = if scale > 0.0 {
+                    ((f64::from(maxs[i]) - f64::from(lo)) * inv)
+                        .ceil()
+                        .clamp(0.0, 255.0) as u32
+                } else {
+                    0
+                };
+                while qh < 255 && lo + (qh as f32 / 255.0) * scale < maxs[i] {
+                    qh += 1;
+                }
+                (ql, qh)
+            } else {
+                (255, 0)
+            };
+            qlo_w |= ql << (i * 8);
+            qhi_w |= qh << (i * 8);
+        }
+        qmin[axis] = qlo_w;
+        qmax[axis] = qhi_w;
+    }
+    let exp_word = u32::from(exps[0]) | (u32::from(exps[1]) << 8) | (u32::from(exps[2]) << 16);
     [
-        min[0], min[1], min[2], escape, max[0], max[1], max[2], shape,
+        base_min[0].to_bits(),
+        base_min[1].to_bits(),
+        base_min[2].to_bits(),
+        exp_word,
+        qmin[0],
+        qmin[1],
+        qmin[2],
+        escape,
+        qmax[0],
+        qmax[1],
+        qmax[2],
+        0,
+        left_child,
+        right_child,
+        0,
+        0,
     ]
 }
 
@@ -566,24 +661,52 @@ fn bounds(triangles: &[[Vec3; 3]]) -> [Vec3; 2] {
     ]
 }
 
-/// The BVH of mesh 0's `triangles`, lowest first along `axis`, as deep as
-/// they are many, whose first word lies at source word `base`: each
-/// interior node's first child is a leaf of its lowest triangle and its
-/// second the node over the rest.
-fn chain(triangles: &[[Vec3; 3]], axis: u32, base: u32) -> Vec<u32> {
-    const NODE_WORDS: usize = 8;
-    const LEAF_WORDS: usize = NODE_WORDS + 2;
-    let len = (triangles.len() - 1) * (NODE_WORDS + LEAF_WORDS) + LEAF_WORDS;
-    let end = base + len as u32;
+/// The dual-child BVH2 of mesh 0's `triangles`, lowest first, as deep as
+/// they are many, whose first word lies at source word `base`: each interior
+/// node's left child is a leaf of its lowest triangle and its right child is
+/// the interior node over the rest (or the last triangle's leaf).
+fn chain(triangles: &[[Vec3; 3]], base: u32) -> Vec<u32> {
+    const NODE_WORDS: usize = super::bvh::NODE_WORDS;
+    const LEAF_WORDS: usize = 12; // [count=1, v0(3), mesh=0, e1(3), tri, e2(3)]
+    let interior_count = triangles.len() - 1;
+    let interior_words = interior_count * NODE_WORDS;
+    let len = interior_words + triangles.len() * LEAF_WORDS;
+    let interior_end = base + interior_words as u32;
+    let leaf_base = interior_end;
     let mut words = Vec::with_capacity(len);
-    for index in 0..triangles.len() {
-        if index + 1 < triangles.len() {
-            // The split axis above the leaf count's byte, which is zero.
-            words.extend(node(bounds(&triangles[index..]), end, axis << 8));
-        }
-        let after = base + (words.len() + LEAF_WORDS) as u32;
-        words.extend(node(bounds(&triangles[index..=index]), after, 1));
-        words.extend([0, index as u32]);
+    for index in 0..interior_count {
+        let left_leaf = super::bvh::LEAF_BIT | (leaf_base + (index * LEAF_WORDS) as u32);
+        let right_ref = if index + 1 < interior_count {
+            base + ((index + 1) * NODE_WORDS) as u32
+        } else {
+            super::bvh::LEAF_BIT | (leaf_base + ((index + 1) * LEAF_WORDS) as u32)
+        };
+        words.extend(node(
+            bounds(&triangles[index..=index]),
+            left_leaf,
+            bounds(&triangles[index + 1..]),
+            right_ref,
+            interior_end,
+        ));
+    }
+    for (index, tri) in triangles.iter().enumerate() {
+        let v0 = tri[0].to_array().map(f32::to_bits);
+        let e1 = (tri[1] - tri[0]).to_array().map(f32::to_bits);
+        let e2 = (tri[2] - tri[0]).to_array().map(f32::to_bits);
+        words.extend([
+            1,
+            v0[0],
+            v0[1],
+            v0[2],
+            0,
+            e1[0],
+            e1[1],
+            e1[2],
+            index as u32,
+            e2[0],
+            e2[1],
+            e2[2],
+        ]);
     }
     assert_eq!(words.len(), len);
     words
@@ -678,11 +801,266 @@ fn portable_walk_of_a_tree_deeper_than_its_deferred_list_loses_no_hit() {
         )
     };
     check("the model's build", &through(&mut scene));
-    let len = chain(&triangles, 2, 0).len();
+    let len = chain(&triangles, 0).len();
     let range = scene.rays.allocate(&device, &queue, len).unwrap();
     scene
         .rays
-        .write(&queue, range.start, &chain(&triangles, 2, range.start));
+        .write(&queue, range.start, &chain(&triangles, range.start));
     scene.set_bvh_root(0, range.start);
     check("the chain", &through(&mut scene));
+}
+
+// Plausible defects: a corrupt QBVH4 interior child pointing backward or to
+// itself (cycle), out-of-bounds interior child, out-of-bounds leaf reference,
+// or corrupt escape link causing an infinite GPU loop, out-of-bounds read, or
+// bogus hit instead of terminating safely within SCENE_BVH_MOST_VISITS and
+// reporting a miss (AR-12). The oracle is the AR-12 fail-safe contract: every
+// corrupt tree reports a miss for Nearest and visible (no blocker) for Visible.
+#[test]
+fn portable_walk_corrupt_links_fail_safe_as_miss() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let tri = facing(2, 0., [-1., -1.], 2.);
+    let assets = [asset(vec![mesh(&[tri])], true)];
+    let mut scene = Fixture::new(&device, &queue, &[&assets[0]]);
+    let poses = [Pose {
+        model: 0,
+        world: Mat4::IDENTITY,
+        id: 7,
+    }];
+    let box_all = [Vec3::splat(-2.), Vec3::splat(2.)];
+    let rays = [
+        [0.25, 0.25, 3., 0., 0., 0., -1., 10.],
+        [0.25, 0.25, -3., 0., 0., 0., 1., 10.],
+    ];
+    let range = scene.rays.allocate(&device, &queue, 16).unwrap();
+    let base = range.start;
+    let corrupt_cases = [
+        // Self-cycle interior child.
+        ("self-loop", node(box_all, base, box_all, 0, base + 16)),
+        // Backward interior child.
+        (
+            "backward-child",
+            node(box_all, base - 1, box_all, 0, base + 16),
+        ),
+        // Out-of-bounds interior child.
+        (
+            "oob-interior",
+            node(box_all, 0x3fff_0000, box_all, 0, base + 16),
+        ),
+        // Out-of-bounds leaf reference.
+        (
+            "oob-leaf",
+            node(
+                box_all,
+                super::bvh::LEAF_BIT | 0x3fff_0000,
+                box_all,
+                0,
+                base + 16,
+            ),
+        ),
+    ];
+    for (name, words) in corrupt_cases {
+        scene.rays.write(&queue, base, &words);
+        scene.set_bvh_root(0, base);
+        let nearest = query_through(
+            &device,
+            &queue,
+            &mut scene,
+            (None, Function::Nearest),
+            &poses,
+            &rays,
+        );
+        for (i, hit) in nearest.iter().enumerate() {
+            assert_eq!(hit[0], 0, "{name} nearest ray {i} must fail safe as miss");
+        }
+        let visible = query_through(
+            &device,
+            &queue,
+            &mut scene,
+            (None, Function::Visible),
+            &poses,
+            &rays,
+        );
+        for (i, vis) in visible.iter().enumerate() {
+            assert_eq!(
+                vis[0], 1,
+                "{name} visible ray {i} must fail safe as unoccluded"
+            );
+        }
+    }
+}
+
+// Plausible defects: QBVH4 quantization or slab rounding losing hits at large
+// coordinates, grazing angles, single-triangle models, empty scenes, or masked
+// alpha-cutout triangles (where a cut-out texel must be transparent to both
+// Nearest and Visible rays while an opaque texel blocks both).
+#[test]
+fn portable_walk_large_coords_grazing_single_tri_and_masked_parity() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    // Build a model with large coordinates (~50,000 m) and a single triangle.
+    let offset = Vec3::new(50_000., -25_000., 30_000.);
+    let big_tri = [
+        offset + Vec3::new(-2., -2., 0.),
+        offset + Vec3::new(2., -2., 0.),
+        offset + Vec3::new(0., 2., 0.),
+    ];
+    // Masked checkerboard asset: 2x2 texture where (0,0) and (1,1) are opaque
+    // (alpha=255) and (1,0) and (0,1) are cut out (alpha=0), plus an opaque
+    // backdrop behind it at z=-4.
+    let mut masked_asset = asset(
+        vec![triangle(0., -2., false, 0), triangle(0., -4., false, 1)],
+        true,
+    );
+    masked_asset.materials[0].alpha = crate::AlphaMode::Mask { cutoff: 0.5 };
+    masked_asset
+        .materials
+        .push(masked_asset.materials[0].clone());
+    masked_asset.materials[1].alpha = crate::AlphaMode::Opaque;
+    masked_asset.images[0] = crate::asset::Image::Rgba8(
+        image::RgbaImage::from_raw(
+            2,
+            2,
+            vec![
+                255, 0, 0, 255, // (0,0): opaque
+                0, 255, 0, 0, // (1,0): cut out
+                0, 0, 255, 0, // (0,1): cut out
+                255, 255, 0, 255, // (1,1): opaque
+            ],
+        )
+        .unwrap(),
+    );
+    let big_asset = asset(vec![mesh(&[big_tri])], true);
+    let assets = [big_asset, masked_asset];
+    let mut scene = Fixture::new(&device, &queue, &[&assets[0], &assets[1]]);
+
+    // Empty scene: every ray misses and is visible.
+    let empty_rays = [[0., 0., 0., 0., 0., 0., -1., 10.]];
+    assert_eq!(
+        query_through(
+            &device,
+            &queue,
+            &mut scene,
+            (None, Function::Nearest),
+            &[],
+            &empty_rays
+        )[0][0],
+        0
+    );
+    assert_eq!(
+        query_through(
+            &device,
+            &queue,
+            &mut scene,
+            (None, Function::Visible),
+            &[],
+            &empty_rays
+        )[0][0],
+        1
+    );
+
+    // Single-triangle large-coordinate + grazing + axis-aligned tests.
+    let big_poses = [Pose {
+        model: 0,
+        world: Mat4::IDENTITY,
+        id: 1,
+    }];
+    let big_rays = [
+        // Exact center along -Z (zero X/Y direction at 50,000 m).
+        [offset.x, offset.y, offset.z + 5., 0., 0., 0., -1., 20.],
+        // Exact vertex at (-2, -2, 0).
+        [
+            offset.x - 2.,
+            offset.y - 2.,
+            offset.z + 5.,
+            0.,
+            0.,
+            0.,
+            -1.,
+            20.,
+        ],
+        // Shallow grazing ray hitting near the center at t = 100.
+        [
+            offset.x - 99.9,
+            offset.y,
+            offset.z + 1.,
+            0.,
+            0.999,
+            0.,
+            -0.01,
+            200.,
+        ],
+        // Outside box at large coordinate.
+        [offset.x + 3., offset.y, offset.z + 5., 0., 0., 0., -1., 20.],
+    ];
+    let nearest = query_through(
+        &device,
+        &queue,
+        &mut scene,
+        (None, Function::Nearest),
+        &big_poses,
+        &big_rays,
+    );
+    let visible = query_through(
+        &device,
+        &queue,
+        &mut scene,
+        (None, Function::Visible),
+        &big_poses,
+        &big_rays,
+    );
+    for (i, ((r, hit), vis)) in big_rays.iter().zip(&nearest).zip(&visible).enumerate() {
+        let expected = oracle_except(&assets, &big_poses, *r, false, None);
+        assert_eq!(hit[0] != 0, expected.is_some(), "big ray {i}: {hit:?}");
+        assert_eq!(vis[0] != 0, expected.is_none(), "big vis {i}: {vis:?}");
+        if let Some((t, ..)) = expected {
+            assert!(
+                (f64::from(distance(hit)) - t).abs() <= 1e-3 * t.max(1.),
+                "big ray {i}: gpu={} oracle={t}",
+                distance(hit)
+            );
+        }
+    }
+
+    // Masked alpha-cutout vs opaque backdrop parity (Nearest and Visible).
+    let mask_poses = [Pose {
+        model: 1,
+        world: Mat4::IDENTITY,
+        id: 2,
+    }];
+    // Triangle corners: (-1,-1,z) uv=(0,0), (1,-1,z) uv=(1,0), (0,1,z) uv=(0.5,1).
+    // At (-0.5, -0.5): uv=(0.25, 0.25) -> exact center of opaque texel (0,0) -> hits z=-2 (t=2).
+    // At (+0.5, -0.5): uv=(0.75, 0.25) -> exact center of cut-out texel (1,0) -> backdrop z=-4 (t=4).
+    let mask_rays = [
+        [-0.5, -0.5, 0., 0., 0., 0., -1., 10.], // opaque texel -> t=2
+        [0.5, -0.5, 0., 0., 0., 0., -1., 10.],  // cut-out texel -> backdrop t=4
+        [0.5, -0.5, 0., 0., 0., 0., -1., 3.],   // cut-out texel, stops before backdrop -> miss
+    ];
+    let m_nearest = query_through(
+        &device,
+        &queue,
+        &mut scene,
+        (None, Function::Nearest),
+        &mask_poses,
+        &mask_rays,
+    );
+    let m_visible = query_through(
+        &device,
+        &queue,
+        &mut scene,
+        (None, Function::Visible),
+        &mask_poses,
+        &mask_rays,
+    );
+    assert_eq!(m_nearest[0][0], 1);
+    assert_eq!(distance(&m_nearest[0]), 2.);
+    assert_eq!(m_visible[0][0], 0);
+    assert_eq!(m_nearest[1][0], 1);
+    assert_eq!(distance(&m_nearest[1]), 4.);
+    assert_eq!(m_visible[1][0], 0);
+    assert_eq!(m_nearest[2][0], 0);
+    assert_eq!(m_visible[2][0], 1);
 }
