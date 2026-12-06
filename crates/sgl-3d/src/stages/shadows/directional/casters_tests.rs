@@ -302,3 +302,464 @@ fn a_gpu_built_cascade_draws_the_depth_its_cpu_built_casters_draw() {
         "the cascade drew sections of both kinds"
     );
 }
+
+/// Renders one directional shadow cascade through both `GpuList`
+/// (`GeometryPass::DirectionalShadow`) and CPU-built `DrawList`
+/// (`GeometryPass::CaptureShadow`), returning `(gpu_depth, cpu_depth)`.
+fn render_cascade_pair(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &mut Scene,
+    cascade: Mat4,
+    light: Mat4,
+) -> (Vec<f32>, Vec<f32>) {
+    scene.begin_frame(device, queue);
+    let mask = u32::MAX;
+    let compiler = crate::view::compile::Compiler::new(device);
+    let mut views = FrameViews::new(device);
+    let camera = ViewData::camera(ViewUniform {
+        view: light.to_cols_array_2d(),
+        projection: crate::perspective(1., 1., 0.1).to_cols_array_2d(),
+        ..ViewUniform::zeroed()
+    });
+    views.camera.list.prepare(
+        device,
+        queue,
+        scene,
+        camera_cull(&camera, [TEXELS; 2], mask, true),
+        false,
+        None,
+    );
+    crate::stages::prepare::set_cascades(
+        (device, queue),
+        scene,
+        &mut views,
+        mask,
+        std::iter::once(cascade),
+    );
+    let mut encoder = device.create_command_encoder(&Default::default());
+    crate::stages::deform::Deform::new(device).dispatch(
+        (device, &compiler),
+        queue,
+        &mut encoder,
+        scene,
+        None,
+    );
+    Cull::new(device).encode((device, &compiler), &mut encoder, scene, &views, None);
+    queue.submit([encoder.finish()]);
+
+    let tier = crate::shading::bind::BindingTier::of(&device.limits());
+    let mut pipelines = GeometryPipelines::new(
+        device,
+        &compiler,
+        &crate::shading::bind::lit(device, tier),
+        [
+            &crate::shading::bind::shadow(device),
+            &crate::shading::bind::scene(device),
+            &crate::shading::bind::blended(device, tier),
+            &crate::shading::bind::shadow_mask(device),
+            &crate::shading::bind::screen_indirect(device),
+            &crate::shading::bind::shadow_mask_screen_indirect(device),
+            &crate::shading::bind::contact_shadow(device),
+            &crate::shading::bind::contact_shadow_screen_indirect(device),
+            &crate::shading::bind::caster_positions(device),
+        ],
+    );
+    pipelines.specialise(LayerConstants::ALL, scene);
+    let frame = crate::scene::buffer(
+        device,
+        "frame",
+        bytemuck::bytes_of(&FrameUniform::zeroed()),
+        wgpu::BufferUsages::UNIFORM,
+    );
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("cascade"),
+        layout: &crate::shading::bind::shadow(device),
+        entries: &crate::shading::bind::uniforms(&views.cascades[0].buffer, &frame),
+    });
+    let depth = |draw: &mut dyn FnMut(&mut wgpu::RenderPass<'_>)| -> Vec<f32> {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("cascade"),
+            size: wgpu::Extent3d {
+                width: TEXELS,
+                height: TEXELS,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("cascade"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &group, &[]);
+            draw(&mut pass);
+        }
+        queue.submit([encoder.finish()]);
+        bytemuck::cast_slice(&test_support::read(device, queue, &texture, 4)).to_vec()
+    };
+    let gpu_built = depth(&mut |pass| {
+        views.cascades[0]
+            .list
+            .draw(scene, &mut pipelines, pass, GeometryPass::DirectionalShadow);
+    });
+    let mut captured = DrawList::default();
+    let mut instances = DrawInstances::default();
+    captured.build(
+        &mut instances,
+        scene,
+        &ViewData::shadow_cascade(cascade),
+        Some(mask),
+        Population::CaptureShadow(crate::view::population::Casters::All),
+    );
+    instances.upload(device, queue);
+    let cpu_built = depth(&mut |pass| {
+        captured.draw(
+            scene,
+            &mut pipelines,
+            &instances,
+            pass,
+            GeometryPass::CaptureShadow,
+        );
+    });
+    (gpu_built, cpu_built)
+}
+
+// Plausible defects: moving cascade frustum or moving/deforming instances
+// using stale instance uploads, wrong deformed vertex buffer slice/base_vertex,
+// or cluster culling dropping visible moving or morphed casters. The oracle
+// is CPU-built CaptureShadow at each frame step: depth agrees texel for texel.
+#[test]
+fn moving_cascade_and_moving_and_deforming_casters_match_cpu_built_depth() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    // Static background grid.
+    let static_model = scene.add_asset(&device, &queue, terrain(10)).unwrap().model;
+    scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                model: static_model,
+                pose: Mat4::IDENTITY,
+                visible: true,
+                capture_visible: true,
+            },
+            Mobility::Static,
+        )
+        .unwrap();
+    // Moving opaque cube.
+    let moving_model = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap()
+        .model;
+    let moving_inst = scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                model: moving_model,
+                pose: Mat4::from_translation(Vec3::new(-3., 3., 0.)),
+                visible: true,
+                capture_visible: true,
+            },
+            Mobility::Moving,
+        )
+        .unwrap();
+    // Deforming (morphed) mesh whose morph target shifts it +2 m in Y and X.
+    let mut morphed = test_support::cube();
+    let deltas = vec![
+        crate::deformation::MorphDelta {
+            position: [2., 2., 0.],
+            normal: [0.; 3],
+            tangent: [0.; 3],
+        };
+        morphed.meshes[0].vertices.len()
+    ];
+    morphed.meshes[0].deformation.morph_targets =
+        vec![crate::deformation::MorphTarget { deltas, weight: 0 }];
+    let morph_model = scene.add_asset(&device, &queue, morphed).unwrap().model;
+    let morph_inst = scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                model: morph_model,
+                pose: Mat4::from_translation(Vec3::new(2., 2., 1.)),
+                visible: true,
+                capture_visible: true,
+            },
+            Mobility::Moving,
+        )
+        .unwrap();
+    scene
+        .set_instance_deformation(&queue, morph_inst, &[], &[0.75])
+        .unwrap();
+
+    // Step both the cascade frustum (moving camera) and the moving instance.
+    for step in 0..3 {
+        let shift = step as f32 * 2.5 - 2.5;
+        scene
+            .set_instance(
+                &queue,
+                moving_inst,
+                InstanceState {
+                    model: moving_model,
+                    pose: Mat4::from_translation(Vec3::new(-3. + shift, 3., 0.5 * step as f32)),
+                    visible: true,
+                    capture_visible: true,
+                },
+            )
+            .unwrap();
+        let light = camera::rh::view::look_at_mat4(
+            Vec3::new(shift, 10., 0.),
+            Vec3::new(shift, 0., 0.),
+            Vec3::NEG_Z,
+        );
+        let cascade = camera::rh::proj::directx::orthographic(-8., 8., -8., 8., 20., 0.) * light;
+        let (gpu_built, cpu_built) =
+            render_cascade_pair(&device, &queue, &mut scene, cascade, light);
+        let covered = cpu_built.iter().filter(|&&d| d > 0.).count();
+        assert!(covered > 100, "step {step}: casters cover cascade");
+        let differing = gpu_built
+            .iter()
+            .zip(&cpu_built)
+            .filter(|(g, c)| g.to_bits() != c.to_bits())
+            .count();
+        assert_eq!(
+            differing, 0,
+            "step {step}: moving/deforming cascade depth differs from CPU oracle"
+        );
+    }
+}
+
+// Plausible defects: without DEPTH_CLIP_CONTROL, MaskedUnclippedCaster or
+// shadow_unclipped_vs failing to clamp depth above 1.0 or corrupting alpha
+// cutout. The oracle is CPU-built CaptureShadow on the same !DEPTH_CLIP_CONTROL
+// device, plus verifying casters behind the near plane write depth 1.0.
+#[test]
+fn unclipped_depth_emulation_without_depth_clip_control_matches_cpu_built_depth() {
+    let Some(adapter) = test_support::adapter() else {
+        return;
+    };
+    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("no depth clip control"),
+        required_features: wgpu::Features::empty(),
+        required_limits: crate::graphics_device::limits(&adapter),
+        ..Default::default()
+    })) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    // Opaque and masked casters placed at y = 14 (4 m behind the cascade's
+    // near plane at y = 10, toward the light at y = 10 -> z > 1 in reversed-Z).
+    let opaque_model = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap()
+        .model;
+    let masked_model = scene
+        .add_asset(
+            &device,
+            &queue,
+            test_support::masked(test_support::cube(), 0.5),
+        )
+        .unwrap()
+        .model;
+    scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                model: opaque_model,
+                pose: Mat4::from_translation(Vec3::new(-1.5, 14., 0.)),
+                visible: true,
+                capture_visible: true,
+            },
+            Mobility::Static,
+        )
+        .unwrap();
+    scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                model: masked_model,
+                pose: Mat4::from_translation(Vec3::new(1.5, 14., 0.)),
+                visible: true,
+                capture_visible: true,
+            },
+            Mobility::Static,
+        )
+        .unwrap();
+    let light = camera::rh::view::look_at_mat4(Vec3::new(0., 10., 0.), Vec3::ZERO, Vec3::NEG_Z);
+    let cascade = camera::rh::proj::directx::orthographic(-5., 5., -5., 5., 20., 0.) * light;
+    let (gpu_built, cpu_built) = render_cascade_pair(&device, &queue, &mut scene, cascade, light);
+    let clamped = gpu_built
+        .iter()
+        .filter(|&&d| (d - 1.0).abs() < 1e-6)
+        .count();
+    assert!(
+        clamped > 50,
+        "casters behind the near plane clamp to depth 1.0 ({clamped} texels)"
+    );
+    let differing = gpu_built
+        .iter()
+        .zip(&cpu_built)
+        .filter(|(g, c)| g.to_bits() != c.to_bits())
+        .count();
+    assert_eq!(
+        differing, 0,
+        "unclipped-depth cascade differs from CPU oracle"
+    );
+}
+
+// Plausible defects: scenes past MAX_INDEXED_INSTANCES falling back to the
+// GPU-pulled/paired cascade path with the plain !caster_has_shader fast path
+// and compact 3-float MaskedCaster varyings dropping geometry or diverging in
+// depth from CPU-built CaptureShadow.
+#[test]
+fn many_instance_cascade_falls_back_to_gpu_pulled_and_matches_cpu_built_depth() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let opaque_model = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap()
+        .model;
+    let masked_model = scene
+        .add_asset(
+            &device,
+            &queue,
+            test_support::masked(test_support::cube(), 0.5),
+        )
+        .unwrap()
+        .model;
+    // 72 instances (> 64 MAX_INDEXED_INSTANCES): mix of opaque, masked, mirrored.
+    for i in 0..72 {
+        let row = (i / 9) as f32 - 3.5;
+        let col = (i % 9) as f32 - 4.0;
+        let mirror = if i % 5 == 0 { -1. } else { 1. };
+        let model = if i % 3 == 0 {
+            masked_model
+        } else {
+            opaque_model
+        };
+        scene
+            .add_instance(
+                &device,
+                &queue,
+                InstanceState {
+                    model,
+                    pose: Mat4::from_translation(Vec3::new(
+                        col * 1.6,
+                        (i % 4) as f32 * 0.4,
+                        row * 1.6,
+                    )) * Mat4::from_scale(Vec3::new(mirror * 0.5, 0.5, 0.5)),
+                    visible: true,
+                    capture_visible: true,
+                },
+                Mobility::Static,
+            )
+            .unwrap();
+    }
+    let light = camera::rh::view::look_at_mat4(Vec3::new(0., 12., 0.), Vec3::ZERO, Vec3::NEG_Z);
+    let cascade = camera::rh::proj::directx::orthographic(-9., 9., -9., 9., 24., 0.) * light;
+    let (gpu_built, cpu_built) = render_cascade_pair(&device, &queue, &mut scene, cascade, light);
+    let covered = cpu_built.iter().filter(|&&d| d > 0.).count();
+    assert!(covered > 1000, "72 instances cover the cascade ({covered})");
+    let differing = gpu_built
+        .iter()
+        .zip(&cpu_built)
+        .filter(|(g, c)| g.to_bits() != c.to_bits())
+        .count();
+    assert_eq!(
+        differing, 0,
+        "GPU-pulled fallback cascade differs from CPU oracle"
+    );
+}
+
+// Plausible defects: plain-caster !caster_has_shader fast path accidentally
+// skipping material_vertex on custom-shader materials, or cluster culling
+// omitting displacement_bound growth.
+#[test]
+fn custom_material_vertex_shader_casters_match_cpu_built_depth() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let shader = test_support::add_test_shader(&mut scene);
+    let params = test_support::TestShaderParams {
+        direction: [-1., 0., 0.],
+        lift: 5.0,
+        ..Default::default()
+    };
+    let opaque_ids = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap();
+    let masked_ids = scene
+        .add_asset(
+            &device,
+            &queue,
+            test_support::masked(test_support::cube(), 0.5),
+        )
+        .unwrap();
+    for mat in [opaque_ids.materials[0], masked_ids.materials[0]] {
+        test_support::set_shader(&mut scene, &queue, mat, (shader, 6.0));
+        test_support::set_test_params(&mut scene, &queue, mat, params);
+    }
+    // Place both outside the cascade's +X edge at rest (x = 6.5, cascade edge = 4.0);
+    // the vertex shader moves them -5 m into x = 1.5, well inside the cascade.
+    for (model, z) in [(opaque_ids.model, -1.5), (masked_ids.model, 1.5)] {
+        scene
+            .add_instance(
+                &device,
+                &queue,
+                InstanceState {
+                    model,
+                    pose: Mat4::from_translation(Vec3::new(6.5, 2.0, z)),
+                    visible: true,
+                    capture_visible: true,
+                },
+                Mobility::Static,
+            )
+            .unwrap();
+    }
+    let light = camera::rh::view::look_at_mat4(Vec3::new(0., 10., 0.), Vec3::ZERO, Vec3::NEG_Z);
+    let cascade = camera::rh::proj::directx::orthographic(-4., 4., -4., 4., 20., 0.) * light;
+    let (gpu_built, cpu_built) = render_cascade_pair(&device, &queue, &mut scene, cascade, light);
+    let covered = cpu_built.iter().filter(|&&d| d > 0.).count();
+    assert!(
+        covered > 100,
+        "displaced custom-shader casters enter the cascade ({covered})"
+    );
+    let differing = gpu_built
+        .iter()
+        .zip(&cpu_built)
+        .filter(|(g, c)| g.to_bits() != c.to_bits())
+        .count();
+    assert_eq!(
+        differing, 0,
+        "custom-shader cascade differs from CPU oracle"
+    );
+}

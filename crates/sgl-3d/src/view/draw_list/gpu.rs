@@ -20,6 +20,7 @@
 //! paired sections over `PAIRED_INDICES`, so they keep the vertex reuse an indexed draw has.
 //! Only the camera culls a late phase, while occlusion culling runs; only
 //! the cascades pair.
+mod indexed;
 use super::Binder;
 use crate::Scene;
 use crate::content::identity::MaterialId;
@@ -95,6 +96,8 @@ pub(crate) struct GpuList {
     candidates: u32,
     candidate_statistics: bool,
     drawn: Vec<DrawnSet>,
+    /// Zero-copy cluster-culled indexed fast path for directional cascades.
+    indexed: Option<indexed::IndexedCascade>,
 }
 
 /// A buffer of at least `size` bytes, or `buffer` when it holds them.
@@ -180,6 +183,7 @@ impl GpuList {
             candidates: 0,
             candidate_statistics: false,
             drawn: Vec::new(),
+            indexed: None,
         }
     }
 
@@ -313,6 +317,14 @@ impl GpuList {
                 positions: key.positions,
             });
         }
+        let indexed = &mut self.indexed;
+        if !camera && paired {
+            indexed
+                .get_or_insert_with(|| indexed::IndexedCascade::new(device))
+                .prepare(device, queue, scene, &view);
+        } else if let Some(indexed) = indexed {
+            indexed.deactivate();
+        }
     }
 
     /// Starts the frame's lists in `encoder`, before the cull writes them:
@@ -382,6 +394,9 @@ impl GpuList {
     /// and one more per opaque set where it pairs.
     #[cfg(any(test, feature = "diagnostics"))]
     pub fn draws(&self) -> usize {
+        if let Some(indexed) = self.indexed.as_ref().filter(|i| i.active()) {
+            return indexed.draws();
+        }
         // The sets whose paired sections it draws indexed: the opaque ones
         // (`SET_PAIRS`).
         let paired = self
@@ -458,6 +473,12 @@ impl GpuList {
         phases: &[Phase],
         drawn: &dyn Fn(MaterialId) -> bool,
     ) -> usize {
+        if kind == GeometryPass::DirectionalShadow
+            && phases == [Phase::Early]
+            && let Some(indexed) = self.indexed.as_ref().filter(|i| i.active())
+        {
+            return indexed.issue(scene, pipelines, pass, drawn);
+        }
         if self.drawn.is_empty() {
             return 0;
         }

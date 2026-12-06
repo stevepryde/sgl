@@ -410,7 +410,10 @@ impl GeometryPipelines {
         if key.pass == PlanarCoverage {
             targets.push(shading::planar_coverage::target());
         }
-        let constants = key.constants();
+        let mut constants = key.constants();
+        if key.pass.caster() {
+            constants.push(("caster_has_shader", f64::from(u8::from(shaded))));
+        }
         let (depth_write, depth_compare) = depth(key.pass);
         let pulled = key.pass.pulled();
         let cull_mode = key.cull().face();

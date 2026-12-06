@@ -15,8 +15,13 @@
 // function (material_shader.wgsl) as the camera's are, from its position
 // and the rest of its vertex in the scene source; without a shader that is
 // its position, and the rest is read by nothing.
+// Whether this caster pipeline's material has a custom shader whose vertex
+// function may move or alter vertices: a pipeline constant (view::pipelines),
+// so plain casters skip loading unused normals, tangents, UVs, colours and
+// shader data from the scene source.
+override caster_has_shader:bool=false;
 fn caster_clip(position:vec3<f32>,drawn:DrawInstance)->vec4<f32> {
- return view.view_projection*objects[drawn.object].model*vec4(position,1.);
+ return view.view_projection*(objects[drawn.object].model*vec4(position,1.));
 }
 // Vertex `vertex_index` of the mesh `drawn` names at `position`, its slab's
 // or a deforming instance's deformed one, with its deformed frame where the
@@ -35,6 +40,9 @@ fn caster_vertex(position:vec3<f32>,drawn:DrawInstance,vertex_index:u32)->Materi
 // An indexed draw's vertex `index` at `position`: its vertex index is
 // `index` less the draw's base vertex.
 fn indexed_caster_clip(position:vec3<f32>,drawn:DrawInstance,index:u32)->vec4<f32> {
+ if !caster_has_shader {
+  return caster_clip(position,drawn);
+ }
  return caster_clip(caster_vertex(position,drawn,index-drawn.first_vertex).position,drawn);
 }
 @vertex fn shadow_vs(@location(0) position:vec3<f32>,drawn:DrawInstance,@builtin(vertex_index) index:u32)->@builtin(position) vec4<f32> {
@@ -60,7 +68,11 @@ fn pulled_caster_clip(drawn:DrawInstance,vertex:u32)->vec4<f32> {
   return SCENE_DUMMY_CLIP;
  }
  let vertex_index=scene_pulled_vertex(drawn.mesh,drawn_index(drawn,vertex));
- return caster_clip(caster_vertex(pulled_caster_position(drawn,vertex_index),drawn,vertex_index).position,drawn);
+ let position=pulled_caster_position(drawn,vertex_index);
+ if !caster_has_shader {
+  return caster_clip(position,drawn);
+ }
+ return caster_clip(caster_vertex(position,drawn,vertex_index).position,drawn);
 }
 @vertex fn shadow_pulled_vs(@builtin(vertex_index) vertex:u32,drawn:DrawInstance)->@builtin(position) vec4<f32> {
  return pulled_caster_clip(drawn,vertex);
@@ -130,13 +142,29 @@ fn unclipped_caster(clip:vec4<f32>)->UnclippedCaster {
 struct MaskedCaster {
  @builtin(position) position:vec4<f32>,
  @location(0) uv:vec2<f32>,
- @location(1) color:vec4<f32>,
+ @location(1) alpha:f32,
+}
+struct MaskedUnclippedCaster {
+ @builtin(position) position:vec4<f32>,
+ @location(0) uv:vec2<f32>,
+ @location(1) alpha:f32,
  @location(2) unclipped_depth:f32,
 }
 // Vertex `vertex_index` of the drawn mesh at `position`.
 fn masked_caster_vertex(position:vec3<f32>,drawn:DrawInstance,vertex_index:u32)->MaskedCaster {
- let v=caster_vertex(position,drawn,vertex_index);
  var out:MaskedCaster;
+ if !caster_has_shader {
+  out.position=caster_clip(position,drawn);
+  let vertex=scene_vertex_word(drawn.mesh,vertex_index);
+  if material_uv1_enabled {
+   out.uv=scene_vertex_uv1(drawn.mesh,vertex_index);
+  } else {
+   out.uv=scene_vertex_uv(vertex,scene_mesh_uv_rect(drawn.mesh));
+  }
+  out.alpha=scene_vertex_color(vertex).a*object_override_tint(drawn.object).a;
+  return out;
+ }
+ let v=caster_vertex(position,drawn,vertex_index);
  out.position=caster_clip(v.position,drawn);
  // The base map's UV set, which its fragment takes through the binding's
  // transform (material_base_color): a plain masked caster's pipelines
@@ -146,13 +174,14 @@ fn masked_caster_vertex(position:vec3<f32>,drawn:DrawInstance,vertex_index:u32)-
  if material_uv1_enabled {
   out.uv=scene_vertex_uv1(drawn.mesh,vertex_index);
  }
- out.color=v.color;
  // Its instance's material override's alpha, which the cut-out takes as
  // the camera's does (raster_material): constant over the instance, so the
- // fragment's interpolated colour carries it exactly.
- out.color.a*=object_override_tint(drawn.object).a;
- out.unclipped_depth=out.position.z;
+ // fragment's interpolated alpha carries it exactly.
+ out.alpha=v.color.a*object_override_tint(drawn.object).a;
  return out;
+}
+fn masked_unclipped(m:MaskedCaster)->MaskedUnclippedCaster {
+ return MaskedUnclippedCaster(vec4(m.position.xy,min(m.position.z,1.0),m.position.w),m.uv,m.alpha,m.position.z);
 }
 // An indexed draw's vertex `index`, less the draw's base vertex.
 fn masked_caster(position:vec3<f32>,drawn:DrawInstance,index:u32)->MaskedCaster {
@@ -172,24 +201,20 @@ fn pulled_masked_caster(drawn:DrawInstance,vertex:u32)->MaskedCaster {
 @vertex fn shadow_masked_vs(@location(0) position:vec3<f32>,drawn:DrawInstance,@builtin(vertex_index) index:u32)->MaskedCaster {
  return masked_caster(position,drawn,index);
 }
-@vertex fn shadow_masked_unclipped_vs(@location(0) position:vec3<f32>,drawn:DrawInstance,@builtin(vertex_index) index:u32)->MaskedCaster {
- var out=masked_caster(position,drawn,index);
- out.position.z=min(out.position.z,1.0);
- return out;
+@vertex fn shadow_masked_unclipped_vs(@location(0) position:vec3<f32>,drawn:DrawInstance,@builtin(vertex_index) index:u32)->MaskedUnclippedCaster {
+ return masked_unclipped(masked_caster(position,drawn,index));
 }
 @vertex fn shadow_pulled_masked_vs(@builtin(vertex_index) vertex:u32,drawn:DrawInstance)->MaskedCaster {
  return pulled_masked_caster(drawn,vertex);
 }
-@vertex fn shadow_pulled_masked_unclipped_vs(@builtin(vertex_index) vertex:u32,drawn:DrawInstance)->MaskedCaster {
- var out=pulled_masked_caster(drawn,vertex);
- out.position.z=min(out.position.z,1.0);
- return out;
+@vertex fn shadow_pulled_masked_unclipped_vs(@builtin(vertex_index) vertex:u32,drawn:DrawInstance)->MaskedUnclippedCaster {
+ return masked_unclipped(pulled_masked_caster(drawn,vertex));
 }
 @fragment fn shadow_masked_fs(in:MaskedCaster) {
- material_alpha_discard(material_base_color(in.uv,in.uv,in.color).a);
+ material_alpha_discard(material_base_color(in.uv,in.uv,vec4(1.,1.,1.,in.alpha)).a);
 }
-@fragment fn shadow_masked_unclipped_fs(in:MaskedCaster)->@builtin(frag_depth) f32 {
- material_alpha_discard(material_base_color(in.uv,in.uv,in.color).a);
+@fragment fn shadow_masked_unclipped_fs(in:MaskedUnclippedCaster)->@builtin(frag_depth) f32 {
+ material_alpha_discard(material_base_color(in.uv,in.uv,vec4(1.,1.,1.,in.alpha)).a);
  return min(in.unclipped_depth,1.0);
 }
 // A masked material's casters where it has a shader: its coverage is the
