@@ -203,12 +203,14 @@ impl AccumulationBufferInfo {
         curr_frame_idx: u32,
         feature_flags: FeatureFlags,
     ) {
-        let motion_format_changed =
-            closest_motion_format(self.feature_flags) != closest_motion_format(feature_flags);
+        let motion_adaptive_changed = self
+            .feature_flags
+            .contains(FeatureFlags::MOTION_ADAPTIVE_HISTORY)
+            != feature_flags.contains(FeatureFlags::MOTION_ADAPTIVE_HISTORY);
         self.feature_flags = feature_flags;
         self.current_frame_idx = curr_frame_idx;
 
-        if self.width == width && self.height == height && !motion_format_changed {
+        if self.width == width && self.height == height && !motion_adaptive_changed {
             return;
         }
 
@@ -245,7 +247,8 @@ impl AccumulationBufferInfo {
                     dimension: wgpu::TextureDimension::D2,
                     format,
                     // BIND_SHADER_RESOURCE | BIND_RENDER_TARGET; COPY_SRC lets
-                    // callers capture the result.
+                    // callers capture the result. Avoid STORAGE_BINDING so GPUs
+                    // keep lossless framebuffer compression on both targets.
                     usage: wgpu::TextureUsages::TEXTURE_BINDING
                         | wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::COPY_SRC,
@@ -410,6 +413,7 @@ pub struct TemporalAntiAliasing {
 
     all_psos_ready: bool,
     linear_clamp: wgpu::Sampler,
+    point_clamp: wgpu::Sampler,
 }
 
 impl TemporalAntiAliasing {
@@ -425,6 +429,13 @@ impl TemporalAntiAliasing {
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
                 mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                ..Default::default()
+            }),
+            point_clamp: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("Sam_PointClamp"),
+                mag_filter: wgpu::FilterMode::Nearest,
+                min_filter: wgpu::FilterMode::Nearest,
+                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
                 ..Default::default()
             }),
         }
@@ -762,9 +773,10 @@ impl TemporalAntiAliasing {
                     (7, Resource::Sampler { filtering: true }),
                     (8, Resource::Texture),
                     (9, Resource::DepthTexture),
+                    (10, Resource::Sampler { filtering: false }),
                 ]
                 .into_iter()
-                .chain((0..responsive.masks).map(|mask| (10 + mask, Resource::Texture)))
+                .chain((0..responsive.masks).map(|mask| (11 + mask, Resource::Texture)))
                 .collect::<Vec<_>>(),
                 &[
                     ACCUMULATED_BUFFER_FORMAT,
@@ -830,7 +842,7 @@ impl TemporalAntiAliasing {
         let curr_buffer_rtv = &buffers[curr_buff_idx as usize];
 
         let texture = wgpu::BindingResource::TextureView;
-        // On the stack (PROVENANCE.md DFX-67): the ten the resolve always
+        // On the stack (PROVENANCE.md DFX-67): the eleven the resolve always
         // binds, then at most two responsive masks. The spare entries repeat
         // the first until they are filled.
         let camera = wgpu::BindGroupEntry {
@@ -879,15 +891,19 @@ impl TemporalAntiAliasing {
                 binding: 9,
                 resource: texture(render_attribs.depth_buffer_srv),
             },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: wgpu::BindingResource::Sampler(&self.point_clamp),
+            },
             camera.clone(),
             camera,
         ];
-        let mut len = 10;
+        let mut len = 11;
         for (&mask, binding) in render_attribs
             .responsive_masks
             .iter()
             .take(responsive.masks as usize)
-            .zip(10..)
+            .zip(11..)
         {
             entries[len] = wgpu::BindGroupEntry {
                 binding,

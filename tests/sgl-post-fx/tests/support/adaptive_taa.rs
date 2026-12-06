@@ -2143,3 +2143,879 @@ fn taa_adaptive_single_frame_subpixel_miss_keeps_filament_box_and_departure_clea
         (departure_out - wall_val).abs()
     );
 }
+
+/// Helper: upload row-major texels at an arbitrary extent `[width, height]`.
+fn texels_sized(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    size: [u32; 2],
+    format: wgpu::TextureFormat,
+    data: &[u8],
+) -> wgpu::TextureView {
+    use wgpu::util::DeviceExt;
+    device
+        .create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            data,
+        )
+        .create_view(&Default::default())
+}
+
+/// Helper: create a cleared Depth32Float buffer at an arbitrary extent `[width, height]`.
+fn depth_sized(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    size: [u32; 2],
+    clear_depth: f32,
+) -> wgpu::TextureView {
+    let view = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: &view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(clear_depth),
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    });
+    view
+}
+
+/// Helper: read back an RGBA16F texture of arbitrary extent `[width, height]`.
+fn read_rgba16f_sized(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    view: &wgpu::TextureView,
+    size: [u32; 2],
+) -> Vec<[f32; 4]> {
+    let row_bytes = size[0] * 8;
+    let padded_row =
+        row_bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(padded_row) * u64::from(size[1]),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        view.texture().as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: None,
+            },
+        },
+        wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+    rx.recv().unwrap().unwrap();
+    let half_to_f32 = |h: u16| {
+        let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+        let exponent = i32::from((h >> 10) & 0x1f);
+        let mantissa = f32::from(h & 0x3ff);
+        if exponent == 0 {
+            sign * mantissa * 2f32.powi(-24)
+        } else if exponent == 0x1f {
+            if mantissa == 0.0 {
+                sign * f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        } else {
+            sign * (1.0 + mantissa / 1024.0) * 2f32.powi(exponent - 15)
+        }
+    };
+    let mapped = slice.get_mapped_range().unwrap();
+    let mut out = Vec::with_capacity((size[0] * size[1]) as usize);
+    for row in mapped.chunks_exact(padded_row as usize) {
+        for px in row[..row_bytes as usize].chunks_exact(8) {
+            let mut rgba = [0.0f32; 4];
+            for (c, bytes) in px.chunks_exact(2).enumerate() {
+                rgba[c] = half_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]));
+            }
+            out.push(rgba);
+        }
+    }
+    drop(mapped);
+    buffer.unmap();
+    out
+}
+
+/// Helper: jittered reversed-Z camera at an arbitrary extent `[width, height]`.
+fn camera_sized(size: [u32; 2], index: u32, jitter_px: [f32; 2]) -> CameraAttribs {
+    let far = 100.0f32;
+    let near = 0.1f32;
+    let aspect = size[0] as f32 / size[1] as f32;
+    let y = 1.0 / (0.5f32).tan();
+    let m22 = near / (near - far);
+    let m32 = -far * near / (near - far);
+    let j = [
+        2.0 * jitter_px[0] / size[0] as f32,
+        -2.0 * jitter_px[1] / size[1] as f32,
+    ];
+    let proj = [
+        y / aspect,
+        0.,
+        0.,
+        0.,
+        0.,
+        y,
+        0.,
+        0.,
+        j[0],
+        j[1],
+        m22,
+        1.,
+        0.,
+        0.,
+        m32,
+        0.,
+    ];
+    let proj_inv = [
+        aspect / y,
+        0.,
+        0.,
+        0.,
+        0.,
+        1. / y,
+        0.,
+        0.,
+        0.,
+        0.,
+        0.,
+        1. / m32,
+        -j[0] * aspect / y,
+        -j[1] / y,
+        1.,
+        -m22 / m32,
+    ];
+    let ident = [
+        1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+    ];
+    let mut c = CameraAttribs {
+        f4_viewport_size: [
+            size[0] as f32,
+            size[1] as f32,
+            1.0 / size[0] as f32,
+            1.0 / size[1] as f32,
+        ],
+        ui_frame_index: index,
+        f2_jitter: j,
+        m_view: ident,
+        m_proj: proj,
+        m_view_proj: proj,
+        m_view_inv: ident,
+        m_proj_inv: proj_inv,
+        m_view_proj_inv: proj_inv,
+        ..Default::default()
+    };
+    c.set_clip_planes(far, near);
+    c
+}
+
+/// Mathematical boundary test (#1030): at an odd, non-multiple-of-8 resolution
+/// (37x29), every pixel — including tile-seam coordinates (7, 8, 15, 16, 23, 24)
+/// and all four screen edges/corners — matches the exact closed-form clamped
+/// 3x3 Blackman-Harris reconstruction of a jittered linear ramp with zero seam
+/// discontinuities.
+#[test]
+fn taa_odd_resolution_and_tile_borders_match_analytic_reconstruction() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let size = [37u32, 29u32];
+    let sdr = |v: f32| v / (1.0 + v);
+    let hdr = |s: f32| s / (1.0 - s);
+    let bh = |r: f32| -> f32 {
+        if r >= 1.0 {
+            return 0.0;
+        }
+        let x = 1.0 - r;
+        (0.35875 - 0.48829 * (std::f32::consts::PI * x).cos()
+            + 0.14128 * (2.0 * std::f32::consts::PI * x).cos()
+            - 0.01168 * (3.0 * std::f32::consts::PI * x).cos())
+        .clamp(0.0, 1.0)
+    };
+    let eval_sdr = |x: f32, y: f32| (0.15 + 0.011 * x + 0.013 * y).clamp(0.05, 0.85);
+    let jitter = [0.31f32, -0.27f32];
+
+    let mut context = PostFXContext::new(&device, &queue, Default::default());
+    let mut taa = TemporalAntiAliasing::new(&device);
+    let motion_data: Vec<f32> = [0.0f32, 0.0, 0.0, 1.0]
+        .into_iter()
+        .cycle()
+        .take((size[0] * size[1] * 4) as usize)
+        .collect();
+    let motion = texels_sized(
+        &device,
+        &queue,
+        size,
+        wgpu::TextureFormat::Rgba32Float,
+        bytemuck::cast_slice(&motion_data),
+    );
+
+    let mut prev_cam = camera_sized(size, 0, [0.0, 0.0]);
+    let mut prev_depth = None;
+    for index in 0..2u32 {
+        let j = if index == 0 { [0.0, 0.0] } else { jitter };
+        let curr = camera_sized(size, index, j);
+        let mut color_f = Vec::with_capacity((size[0] * size[1] * 4) as usize);
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                let s = eval_sdr(x as f32 - j[0], y as f32 - j[1]);
+                let h = hdr(s);
+                color_f.extend_from_slice(&[h, h, h, 1.0]);
+            }
+        }
+        let color = texels_sized(
+            &device,
+            &queue,
+            size,
+            wgpu::TextureFormat::Rgba16Float,
+            &half(&color_f),
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let curr_depth = depth_sized(
+            &device,
+            &mut encoder,
+            size,
+            curr.m_proj[10] + curr.m_proj[14] / 2.0,
+        );
+        context.prepare_resources(
+            &device,
+            &FrameDesc {
+                index,
+                width: size[0],
+                height: size[1],
+                output_width: size[0],
+                output_height: size[1],
+            },
+            post_fx_context::FeatureFlags::REVERSED_DEPTH,
+        );
+        taa.prepare_resources(&device, &mut encoder, &context, FULL_MODERN_TAA, 0);
+        context.execute(&mut RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            curr_depth_buffer_srv: &curr_depth,
+            prev_depth_buffer_srv: prev_depth.as_ref().unwrap_or(&curr_depth),
+            curr_camera: Some(&curr),
+            prev_camera: Some(&prev_cam),
+            camera_attribs_cb: None,
+            pass_timestamps: None,
+        });
+        taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            post_fx_context: &mut context,
+            color_buffer_srv: &color,
+            depth_buffer_srv: &curr_depth,
+            motion_vectors_srv: &motion,
+            responsive_masks: &[],
+            taa_attribs: &TemporalAntiAliasingAttribs {
+                temporal_stability_factor: 0.0,
+                camera_motion: u32::from(index == 1),
+                ..Default::default()
+            },
+            accumulation_buffer_idx: 0,
+            pass_timestamps: None,
+        });
+        queue.submit([encoder.finish()]);
+        if index == 1 {
+            let out = read_rgba16f_sized(
+                &device,
+                &queue,
+                taa.get_accumulated_frame_srv(false, 0),
+                size,
+            );
+            let mut max_err = 0.0f32;
+            let mut worst = (0u32, 0u32);
+            for y in 0..size[1] {
+                for x in 0..size[0] {
+                    let mut sum_v = 0.0f32;
+                    let mut sum_w = 0.0f32;
+                    for oy in -1i32..=1 {
+                        for ox in -1i32..=1 {
+                            let sx = (x as i32 + ox).clamp(0, size[0] as i32 - 1);
+                            let sy = (y as i32 + oy).clamp(0, size[1] as i32 - 1);
+                            let dx = ox as f32 - j[0];
+                            let dy = oy as f32 - j[1];
+                            let w = bh(dx.hypot(dy));
+                            sum_v += w * eval_sdr(sx as f32 - j[0], sy as f32 - j[1]);
+                            sum_w += w;
+                        }
+                    }
+                    let expected_sdr = sum_v / sum_w;
+                    let got_sdr = sdr(out[(y * size[0] + x) as usize][0]);
+                    let err = (got_sdr - expected_sdr).abs();
+                    if err > max_err {
+                        max_err = err;
+                        worst = (x, y);
+                    }
+                }
+            }
+            assert!(
+                max_err < 1.5e-3,
+                "37x29 odd-extent / tile-border reconstruction max error {max_err:.6} at {worst:?}"
+            );
+        }
+        prev_cam = curr;
+        prev_depth = Some(curr_depth);
+    }
+}
+
+/// Mathematical identity test (#1030): at pixel center (`IsStill` ->
+/// `PrevPosition == Position`), the single-load `IsStill` fast path is
+/// mathematically identical to Catmull-Rom at `F == (0, 0)` even on a sharp
+/// high-contrast 1-pixel impulse where any sub-texel offset would ring.
+#[test]
+fn taa_is_still_fast_path_matches_catmull_rom_at_pixel_center() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let sdr = |v: f32| v / (1.0 + v);
+    let hdr = |s: f32| s / (1.0 - s);
+
+    // Sharp alternating stripes + isolated bright impulse at (16, 16) on frame 0;
+    // uniform gray on frame 1 with SkipRejection = 1 so the exact blended output
+    // depends only on PrevColor fetched at PixelCoord and CurrColor.
+    let mut frame0 = vec![0.0f32; (SIZE[0] * SIZE[1] * 4) as usize];
+    for y in 0..SIZE[1] {
+        for x in 0..SIZE[0] {
+            let idx = ((y * SIZE[0] + x) * 4) as usize;
+            let v = if x == 16 && y == 16 {
+                12.0
+            } else if (x + y) % 2 == 0 {
+                0.05
+            } else {
+                1.5
+            };
+            frame0[idx..idx + 4].copy_from_slice(&[v, v * 0.5, v * 0.25, 1.0]);
+        }
+    }
+    let curr_val = [0.3f32, 0.2, 0.4];
+    let frame1_color = texture(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba16Float,
+        &half(&[curr_val[0], curr_val[1], curr_val[2], 1.0]),
+    );
+    let frame0_color = texels(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba16Float,
+        &half(&frame0),
+    );
+    let zero_motion = texture(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba32Float,
+        bytemuck::cast_slice(&[0.0f32, 0.0, 0.0, 1.0]),
+    );
+
+    let mut context = PostFXContext::new(&device, &queue, Default::default());
+    let mut taa = TemporalAntiAliasing::new(&device);
+    let flags = temporal_anti_aliasing::FeatureFlags::BICUBIC_FILTER
+        | temporal_anti_aliasing::FeatureFlags::YCOCG_COLOR_SPACE
+        | temporal_anti_aliasing::FeatureFlags::MOTION_ADAPTIVE_HISTORY;
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let const_depth = depth(&device, &mut encoder, 0.5);
+    queue.submit([encoder.finish()]);
+
+    for index in 0..2u32 {
+        let cam = camera(true, index);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        context.prepare_resources(
+            &device,
+            &FrameDesc {
+                index,
+                width: SIZE[0],
+                height: SIZE[1],
+                output_width: SIZE[0],
+                output_height: SIZE[1],
+            },
+            post_fx_context::FeatureFlags::REVERSED_DEPTH,
+        );
+        taa.prepare_resources(&device, &mut encoder, &context, flags, 0);
+        context.execute(&mut RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            curr_depth_buffer_srv: &const_depth,
+            prev_depth_buffer_srv: &const_depth,
+            curr_camera: Some(&cam),
+            prev_camera: Some(&cam),
+            camera_attribs_cb: None,
+            pass_timestamps: None,
+        });
+        taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            post_fx_context: &mut context,
+            color_buffer_srv: if index == 0 {
+                &frame0_color
+            } else {
+                &frame1_color
+            },
+            depth_buffer_srv: &const_depth,
+            motion_vectors_srv: &zero_motion,
+            responsive_masks: &[],
+            taa_attribs: &TemporalAntiAliasingAttribs {
+                skip_rejection: u32::from(index == 1),
+                ..Default::default()
+            },
+            accumulation_buffer_idx: 0,
+            pass_timestamps: None,
+        });
+        queue.submit([encoder.finish()]);
+    }
+
+    // Frame 0 stores (frame0_color, alpha = 0.5). With SkipRejection = 1 and
+    // zero motion, Catmull-Rom at pixel center equals frame0[x, y] identically,
+    // so frame 1 must equal SDRToHDR(0.5 * HDRToSDR(curr) + 0.5 * HDRToSDR(prev)).
+    let out = read_rgba16f(&device, &queue, taa.get_accumulated_frame_srv(false, 0));
+    for &(x, y) in &[
+        (0u32, 0u32),
+        (15, 16),
+        (16, 16),
+        (17, 16),
+        (SIZE[0] - 1, SIZE[1] - 1),
+    ] {
+        let px_idx = (y * SIZE[0] + x) as usize;
+        for c in 0..3 {
+            let prev = frame0[px_idx * 4 + c];
+            let expected = hdr(0.5 * sdr(curr_val[c]) + 0.5 * sdr(prev));
+            let got = out[px_idx][c];
+            let tol = (expected * 2e-3).max(2e-3);
+            assert!(
+                (got - expected).abs() < tol,
+                "IsStill center mismatch at ({x}, {y}) ch {c}: got {got:.5}, expected {expected:.5}"
+            );
+        }
+    }
+}
+
+/// Boundary test (#1030): responsive mask 3x3 dilation via hardware
+/// `textureGather` across tile boundaries (7|8, 15|16) and opposite corners
+/// (0, 0) / (36, 28) at an odd resolution (37x29), combining both Mask0 and Mask1.
+#[test]
+fn taa_responsive_mask_dilation_across_tile_boundaries_and_odd_extent() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let size = [37u32, 29u32];
+    let marks0 = [(7u32, 7u32), (16u32, 15u32)];
+    let marks1 = [(8u32, 8u32), (0u32, 0u32), (36u32, 28u32)];
+    let mut m0_bytes = vec![0u8; (size[0] * size[1]) as usize];
+    let mut m1_bytes = vec![0u8; (size[0] * size[1]) as usize];
+    for &(mx, my) in &marks0 {
+        m0_bytes[(my * size[0] + mx) as usize] = 255;
+    }
+    for &(mx, my) in &marks1 {
+        m1_bytes[(my * size[0] + mx) as usize] = 255;
+    }
+    let mask0 = texels_sized(
+        &device,
+        &queue,
+        size,
+        wgpu::TextureFormat::R8Unorm,
+        &m0_bytes,
+    );
+    let mask1 = texels_sized(
+        &device,
+        &queue,
+        size,
+        wgpu::TextureFormat::R8Unorm,
+        &m1_bytes,
+    );
+    let zero_mask = texels_sized(
+        &device,
+        &queue,
+        size,
+        wgpu::TextureFormat::R8Unorm,
+        &vec![0u8; (size[0] * size[1]) as usize],
+    );
+    let motion_data: Vec<f32> = [0.0f32, 0.0, 0.0, 1.0]
+        .into_iter()
+        .cycle()
+        .take((size[0] * size[1] * 4) as usize)
+        .collect();
+    let motion = texels_sized(
+        &device,
+        &queue,
+        size,
+        wgpu::TextureFormat::Rgba32Float,
+        bytemuck::cast_slice(&motion_data),
+    );
+    let fill_color = |v: f32| {
+        let vals: Vec<f32> = [v, v, v, 1.0]
+            .into_iter()
+            .cycle()
+            .take((size[0] * size[1] * 4) as usize)
+            .collect();
+        texels_sized(
+            &device,
+            &queue,
+            size,
+            wgpu::TextureFormat::Rgba16Float,
+            &half(&vals),
+        )
+    };
+    let dark = fill_color(0.1);
+    let bright = fill_color(0.6);
+
+    let mut context = PostFXContext::new(&device, &queue, Default::default());
+    let mut taa = TemporalAntiAliasing::new(&device);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let const_depth = depth_sized(&device, &mut encoder, size, 0.5);
+    queue.submit([encoder.finish()]);
+
+    // Settle for 20 frames (past the 12-frame initial hold) on `dark`, then step
+    // to `bright` on frame 20 with both responsive masks active.
+    for index in 0..=20u32 {
+        let cam = camera_sized(size, index, [0.0, 0.0]);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        context.prepare_resources(
+            &device,
+            &FrameDesc {
+                index,
+                width: size[0],
+                height: size[1],
+                output_width: size[0],
+                output_height: size[1],
+            },
+            post_fx_context::FeatureFlags::REVERSED_DEPTH,
+        );
+        taa.prepare_resources(&device, &mut encoder, &context, FULL_MODERN_TAA, 0);
+        context.execute(&mut RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            curr_depth_buffer_srv: &const_depth,
+            prev_depth_buffer_srv: &const_depth,
+            curr_camera: Some(&cam),
+            prev_camera: Some(&cam),
+            camera_attribs_cb: None,
+            pass_timestamps: None,
+        });
+        let masks: [&wgpu::TextureView; 2] = if index == 20 {
+            [&mask0, &mask1]
+        } else {
+            [&zero_mask, &zero_mask]
+        };
+        taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            post_fx_context: &mut context,
+            color_buffer_srv: if index == 20 { &bright } else { &dark },
+            depth_buffer_srv: &const_depth,
+            motion_vectors_srv: &motion,
+            responsive_masks: &masks,
+            taa_attribs: &TemporalAntiAliasingAttribs {
+                temporal_stability_factor: 0.88,
+                ..Default::default()
+            },
+            accumulation_buffer_idx: 0,
+            pass_timestamps: None,
+        });
+        queue.submit([encoder.finish()]);
+    }
+
+    // With stability = 0.88 and flat history 0.1 stepping to 0.6:
+    // - Marked pixels (within 3x3 of any mark in Mask0 or Mask1): box_strength = 1.0,
+    //   history clamps to 0.6, so output equals 0.6 exactly.
+    // - Unmarked resting pixels: hold == 0, single-frame hull_outlier is unconfirmed,
+    //   box_strength = 0.10, alpha = 0.964 -> output stays near 0.14.
+    let out = read_rgba16f_sized(
+        &device,
+        &queue,
+        taa.get_accumulated_frame_srv(false, 0),
+        size,
+    );
+    let all_marks: Vec<(u32, u32)> = marks0.into_iter().chain(marks1).collect();
+    for y in 0..size[1] {
+        for x in 0..size[0] {
+            let in_3x3 = all_marks
+                .iter()
+                .any(|&(mx, my)| x.abs_diff(mx) <= 1 && y.abs_diff(my) <= 1);
+            let got = out[(y * size[0] + x) as usize][0];
+            if in_3x3 {
+                assert!(
+                    (got - 0.6).abs() < 5e-3,
+                    "marked 3x3 pixel ({x}, {y}) did not dilate across boundary: got {got:.4}"
+                );
+            } else {
+                assert!(
+                    got < 0.25,
+                    "unmarked pixel ({x}, {y}) leaked responsive mask dilation: got {got:.4}"
+                );
+            }
+        }
+    }
+}
+
+/// Mathematical boundary test (#1030): verifies that `AdaptiveDisocclusion`'s
+/// single-load fast path and 4-`textureGather` slow path agree with the exact
+/// 3x3 previous-depth contract — rescuing a pixel whose matching depth lies on
+/// a 3x3 neighbor while rejecting a genuine depth disocclusion.
+#[test]
+fn taa_adaptive_disocclusion_fast_path_and_gather_neighbor_rescue() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let size = [37u32, 29u32];
+    let far_d = 0.2f32;
+
+    // Tiny depth writer writing 0.8 at scissored 1x1 pixels.
+    let depth_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("write_near_depth"),
+        source: wgpu::ShaderSource::Wgsl(
+            r#"
+            @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+                let p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+                return vec4<f32>(p[i], 0.8, 1.0);
+            }
+            @fragment fn fs() {}
+            "#
+            .into(),
+        ),
+    });
+    let depth_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("write_near_depth"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &depth_shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &depth_shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[],
+        }),
+        primitive: Default::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let write_depth = |encoder: &mut wgpu::CommandEncoder, near_pixels: &[(u32, u32)]| {
+        let view = depth_sized(&device, encoder, size, far_d);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        pass.set_pipeline(&depth_pipe);
+        for &(nx, ny) in near_pixels {
+            pass.set_scissor_rect(nx, ny, 1, 1);
+            pass.draw(0..3, 0..1);
+        }
+        drop(pass);
+        view
+    };
+
+    // Rescue pixel (15, 14): frame 0 has near_d at its 3x3 neighbor (16, 15) ONLY
+    // (across the 15|16 boundary), while frame 1 has near_d at (15, 14).
+    // Disoccluded pixel (28, 14): frame 0 has far_d everywhere in its 3x3, while
+    // frame 1 has near_d at (28, 14).
+    // Fast-path interior pixel (6, 14): far_d on both frames.
+    let rescue = (15u32, 14u32);
+    let disoccluded = (28u32, 14u32);
+    let interior = (6u32, 14u32);
+
+    let mut enc = device.create_command_encoder(&Default::default());
+    let depth_f0 = write_depth(&mut enc, &[(16, 15)]);
+    // For disoccluded pixel, fill a 3x3 block of near_d on frame 1 so its own
+    // current_min == current_max == near_d (jitter_explainable == 0) AND it
+    // has no far_d in its current neighborhood, forcing genuine disocclusion.
+    let mut f1_near = vec![rescue];
+    for dy in -1i32..=1 {
+        for dx in -1i32..=1 {
+            f1_near.push((
+                (disoccluded.0 as i32 + dx) as u32,
+                (disoccluded.1 as i32 + dy) as u32,
+            ));
+        }
+    }
+    let depth_f1 = write_depth(&mut enc, &f1_near);
+    queue.submit([enc.finish()]);
+
+    let fill_color = |v: f32| {
+        let vals: Vec<f32> = [v, v, v, 1.0]
+            .into_iter()
+            .cycle()
+            .take((size[0] * size[1] * 4) as usize)
+            .collect();
+        texels_sized(
+            &device,
+            &queue,
+            size,
+            wgpu::TextureFormat::Rgba16Float,
+            &half(&vals),
+        )
+    };
+    // Invalid depth motion (W = 0) so only camera_expected governs disocclusion.
+    let motion_data: Vec<f32> = [0.0f32, 0.0, 0.0, 0.0]
+        .into_iter()
+        .cycle()
+        .take((size[0] * size[1] * 4) as usize)
+        .collect();
+    let motion = texels_sized(
+        &device,
+        &queue,
+        size,
+        wgpu::TextureFormat::Rgba32Float,
+        bytemuck::cast_slice(&motion_data),
+    );
+    let color0 = fill_color(0.2);
+    let color1 = fill_color(0.8);
+
+    let mut context = PostFXContext::new(&device, &queue, Default::default());
+    let mut taa = TemporalAntiAliasing::new(&device);
+
+    // Run 20 frames on (depth_f0, color0) to settle history past the initial hold,
+    // then frame 20 switches to (depth_f1, color1).
+    for index in 0..=20u32 {
+        let cam = camera_sized(size, index, [0.0, 0.0]);
+        let curr_d = if index == 20 { &depth_f1 } else { &depth_f0 };
+        let prev_d = &depth_f0;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        context.prepare_resources(
+            &device,
+            &FrameDesc {
+                index,
+                width: size[0],
+                height: size[1],
+                output_width: size[0],
+                output_height: size[1],
+            },
+            post_fx_context::FeatureFlags::REVERSED_DEPTH,
+        );
+        taa.prepare_resources(&device, &mut encoder, &context, FULL_MODERN_TAA, 0);
+        context.execute(&mut RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            curr_depth_buffer_srv: curr_d,
+            prev_depth_buffer_srv: prev_d,
+            curr_camera: Some(&cam),
+            prev_camera: Some(&cam),
+            camera_attribs_cb: None,
+            pass_timestamps: None,
+        });
+        taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            post_fx_context: &mut context,
+            color_buffer_srv: if index == 20 { &color1 } else { &color0 },
+            depth_buffer_srv: curr_d,
+            motion_vectors_srv: &motion,
+            responsive_masks: &[],
+            taa_attribs: &TemporalAntiAliasingAttribs {
+                temporal_stability_factor: 0.88,
+                ..Default::default()
+            },
+            accumulation_buffer_idx: 0,
+            pass_timestamps: None,
+        });
+        queue.submit([encoder.finish()]);
+    }
+
+    let out = read_rgba16f_sized(
+        &device,
+        &queue,
+        taa.get_accumulated_frame_srv(false, 0),
+        size,
+    );
+    let px = |p: (u32, u32)| out[(p.1 * size[0] + p.0) as usize];
+
+    // Disoccluded pixel: disocclusion == 1.0 -> Alpha == 0 -> confidence resets to 0.5
+    // and output equals current color (0.8).
+    let d_px = px(disoccluded);
+    assert!(
+        (d_px[0] - 0.8).abs() < 5e-3 && (d_px[3] - 0.5).abs() < 5e-3,
+        "genuinely disoccluded pixel should reset to (0.8, alpha=0.5), got {d_px:?}"
+    );
+
+    // Rescue pixel: h0 == far_d (so fast path is skipped), but slow 4-gather path
+    // finds near_d at neighbor (16, 15) -> disocclusion == 0 -> retains resting history
+    // identically to the fast-path interior pixel!
+    let r_px = px(rescue);
+    let i_px = px(interior);
+    assert!(
+        (r_px[0] - i_px[0]).abs() < 5e-3 && (r_px[3] - i_px[3]).abs() < 5e-3,
+        "3x3 neighbor rescue pixel {r_px:?} should match fast-path interior {i_px:?}"
+    );
+    assert!(
+        i_px[0] < 0.35 && i_px[3] > 0.9,
+        "fast-path interior pixel should keep settled resting history, got {i_px:?}"
+    );
+}

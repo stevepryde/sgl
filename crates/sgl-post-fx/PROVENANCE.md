@@ -612,3 +612,61 @@ plus a coarse 32-pixel tile `neighborhood_motion` pass to clear vacated pixels.
   `taa_ycocg_hdr_impulse_energy_and_flat_chroma_stability`,
   `taa_adaptive_subpixel_sky_sliver_at_rest_does_not_disocclude`, and
   `taa_adaptive_single_frame_subpixel_miss_keeps_filament_box_and_departure_clears`.
+
+### TAA resolve performance optimization (#1030)
+
+At 1920×1080 on Bistro `street` (Apple M5 Metal, Release), `TAA_ComputeTemporalAccumulation`
+took 3.066 ms median (p95 3.458 ms) due to:
+1. 48+ `HlslLoad` / `HlslLoadDepth` calls per pixel (each issuing two
+   `textureNumLevels` queries, one `textureDimensions` query and two branches on
+   already screen-clamped mip-0 coordinates), plus copying two 560-byte
+   `CameraAttribs` structs and two 64-byte projection matrices by value inside
+   `AdaptiveDisocclusion` and `AdaptiveMotionExpectedDepth`.
+2. Evaluating 27 `cos()` + 9 `sqrt()` + 9 `exp()` per pixel inside the 3×3
+   current-color statistics loop.
+3. Executing a 5-tap bilinear Catmull-Rom history fetch (up to 20 texels) even
+   on `IsStill` pixels (`PrevPosition == Position`), where Catmull-Rom at
+   `F == (0, 0)` reduces identically to a single texel load.
+4. Reading 9 scalar depths each from `g_TextureDepth`, `g_TexturePrevDepth`, and
+   up to two responsive masks per pixel.
+
+A tiled compute shader (`16×16` and `8×8` workgroups with 1-pixel halo in
+`var<workgroup>` shared memory caching color, depth, previous depth, masks, and
+workgroup-precomputed weights) was implemented and benchmarked first on the same
+scene (2.186 ms median at `16×16`, 2.257 ms at `8×8`). Adding
+`TextureUsages::STORAGE_BINDING` to `AccumulatedBuffer` and `ClosestMotion`
+disabled Apple Silicon TBDR lossless framebuffer compression on both RGBA16F
+targets, while dynamic LDS indexing and `workgroupBarrier()` synchronization
+limited occupancy.
+
+Keeping the fragment pass with lossless compressed MRT targets (no
+`STORAGE_BINDING`) and applying exact algebraic and hardware-gather
+optimizations proved 2.6× faster than the compute-LDS variant and **3.67× faster
+than baseline** (**3.066 ms → 0.835 ms median**, p95 **3.458 ms → 0.840 ms**,
+max 8-bit image delta 2/255 at 1 pixel of 2.07M, mean 0.00034):
+- Replace 9-tap scalar loops on `g_TextureDepth`, `g_TexturePrevDepth` (slow
+  path), and `g_TextureResponsiveMask0`/`1` with 4 hardware 2×2 `textureGather`
+  operations via a non-filtering clamp-to-edge sampler (`g_PointClampSampler`,
+  binding 10; responsive masks at bindings 11–12), preserving exact `(x outer,
+  y inner)` closest-depth tie-breaking and edge clamping.
+- Exact `IsStill` history fast path: when `IsStill` (`PrevPosition == Position`),
+  fetch `max(textureLoad(g_TexturePrevColor, PixelCoord, 0), 0.0)` instead of
+  5 bilinear Catmull-Rom taps.
+- Exact single-load `AdaptiveDisocclusion` fast path: load `h0 =
+  AdaptiveDepth(SamplePrevDepth(h))` first; when the categorical sky invariant
+  holds (`!(current_max == 0 && h0 > 0) && !(current_min > 0 && h0 <= 0)`) and
+  `camera_expected < 1` with `|h0 - camera_expected| <= jitter_explainable`
+  (or `motion_expected`), `AdaptiveEvidence <= 0` and disocclusion is
+  identically 0 regardless of the remaining 8 neighbors, skipping both the 4
+  previous-depth gathers and the secondary `g_TextureMotion` load.
+- Unroll the 3×3 current-color statistics pass with upfront `textureLoad`
+  issuance, Chebyshev 1-`cos()` Blackman-Harris evaluation (`d^2 < 1.0` early
+  out), and 3-`exp()` separable Gaussian weighting.
+- Eliminate by-value `CameraAttribs`/`mat4x4` struct copies and per-load
+  `HlslLoad` metadata queries on clamped mip-0 coordinates.
+- Verified by
+  `taa_odd_resolution_and_tile_borders_match_analytic_reconstruction`,
+  `taa_is_still_fast_path_matches_catmull_rom_at_pixel_center`,
+  `taa_responsive_mask_dilation_across_tile_boundaries_and_odd_extent`, and
+  `taa_adaptive_disocclusion_fast_path_and_gather_neighbor_rescue` alongside
+  the full `sgl-post-fx` and `sgl-3d` TAA scenario suites.
