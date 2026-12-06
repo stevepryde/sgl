@@ -3198,8 +3198,9 @@ goes beside it (AO-11).
 
 #### AO-11 A history the scene has left behind restarts
 
-- **Rule.** Beside the visibility the pass keeps, packed with `count` into one `R32Uint`
-  (11-bit `fast`, 10-bit `deviation`, 11-bit `count`, [D-156](decisions.md)), a fast mean of the
+- **Rule.** Beside the visibility the pass keeps, packed with the history depth and `count`
+  into one `Rg32Uint` (`x`: depth bits, `y`: 11-bit `fast`, 10-bit `deviation`, 11-bit `count`,
+  [D-156](decisions.md), [D-161](decisions.md)), a fast mean of the
   eight pixels about each pixel (the pixel's own left out, exponentially weighted at rate 1/2)
   and their slope-removed variance about the accumulated visibility (the plane through the eight
   subtracted, since a contact shadow's slope is not noise). Each frame, where the history counts
@@ -3222,14 +3223,14 @@ goes beside it (AO-11).
   Gems II Ch. 49) with slope-removed 3×3 variance to prevent 2-DOF Student-t false resets on
   early noisy frames. DiligentFX's gate (AO-8) scales the count by a motion factor that is 1 at
   rest, so a still receiver kept an occluder's visibility after it had gone. Code:
-  `src/stages/opaque/ambient_occlusion/temporal.wgsl` (`resolve`).
+  `src/stages/opaque/ambient_occlusion/temporal.wgsl` (`resolve_from_working`, `resolve`).
 - **Guard.** `a_still_receiver_lets_go_of_an_occluder_that_came_or_went`,
   `a_still_receiver_keeps_its_history_through_noise_and_lets_go_past_it`,
   `a_still_receiver_follows_one_step_of_visibility_at_the_accumulations_rate`,
   `a_still_scenes_own_noise_keeps_its_history`,
   `stationary_ao_has_low_temporal_variance_and_fast_departure`,
   `sloped_occlusion_gradient_keeps_history_and_resets_without_slow_channel`,
-  `the_accumulation_keeps_its_visibility_once` (32 B/px) and, for a history under three frames,
+  `the_accumulation_keeps_its_visibility_once` (28 B/px) and, for a history under three frames,
   `temporal_visibility_accumulates_and_rejects_invalid_history`
   (`src/stages/opaque/ambient_occlusion/tests.rs`);
   `a_still_floor_follows_a_box_that_came_or_went`
