@@ -3294,3 +3294,53 @@ fn local_soft_shadows_are_temporally_invariant_across_frames() {
         "point cube soft PCSS must have exact zero per-frame variance"
     );
 }
+
+// Guards the perspective `blocker >= 0.5 * receiver` condition on the local
+// soft-shadow pre-check's shadowed early-out: when a caster lies closer to the
+// light than halfway (1 m below a light 4 m above the floor, radius 0.2 m),
+// the penumbra (0.2 * 3 / 1 = 0.6 m) is 3x wider than the search disc (0.2 m).
+// At x = -0.30 m (outside the 0.2 m search disc, so all 9 pre-check taps are
+// occluded, yet strictly inside the 0.6 m penumbra), visibility must remain
+// partial rather than falsely early-outing to 0.0, for both spot and point
+// lights, while deep interiors (-0.90 m and +0.90 m) reach 0.0 and 1.0.
+#[test]
+fn local_soft_pcss_perspective_close_blocker_wide_penumbra_not_clipped() {
+    let Some(mut harness) = soft_harness(true) else {
+        return;
+    };
+    let (mut scene, _) = scene(&harness, edge_world(3., glam::Quat::IDENTITY, Vec3::ZERO));
+    let (device, queue) = (harness.device.clone(), harness.queue.clone());
+    let spot = scene.add_light(&device, &queue, spot_above(0.2)).unwrap();
+    let point_light = scene
+        .add_light(
+            &device,
+            &queue,
+            Light {
+                shape: LightShape::Point { radius: 0.2 },
+                ..point(Vec3::new(0., 4., 0.), 9.)
+            },
+        )
+        .unwrap();
+    harness.frame(&mut scene, &soft_input());
+    // [-0.90 m (deep shadow), -0.30 m (dark-side wide penumbra outside search=0.2 m), +0.90 m (fully lit)]
+    let receivers = [
+        Vec3::new(-0.90, 0., 0.),
+        Vec3::new(-0.30, 0., 0.),
+        Vec3::new(0.90, 0., 0.),
+    ];
+    for (label, light) in [("spot", spot), ("point", point_light)] {
+        let vis = harness.mean_visibility(light, &receivers);
+        assert!(
+            vis[0] < 0.01,
+            "{label}: deep shadow interior at -0.90 m should be dark: {vis:?}"
+        );
+        assert!(
+            (0.05..0.5).contains(&vis[1]),
+            "{label}: dark-side wide penumbra at -0.30 m (outside search=0.2 m, inside penumbra=0.6 m) must stay partial: {vis:?}"
+        );
+        assert!(
+            vis[2] > 0.99,
+            "{label}: fully lit interior at +0.90 m should be lit: {vis:?}"
+        );
+    }
+}

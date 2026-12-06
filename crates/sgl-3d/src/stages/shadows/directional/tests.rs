@@ -2481,3 +2481,105 @@ fn soft_pcss_penumbra_matches_analytic_disc_and_widens_monotonically() {
     );
     assert!(max_err < 0.06);
 }
+
+// Guards the dual-ring hardware PCF pre-check, the `search <= fixed`
+// short-circuit, and the orthogonal inverse-transpose receiver-plane slope:
+// 1. Uniform fully-lit and deep-shadow interiors return exact 1.0 and 0.0.
+// 2. Penumbra tails (`u = ±0.85, ±0.75, ±0.50`) match `analytic_disc_visibility`
+//    and stay strictly monotonic (never clipped by the pre-check).
+// 3. An oblique 45° slope (heading 35°) under a 10° sun with a caster 4 m above
+//    its foot matches geometric similar-triangle penumbra zones.
+// 4. A tiny sun (`0.05°`, where `search <= fixed`) matches `soft_shadows: Off`
+//    Castano '13 to `< 1e-5` across the shadow edge.
+#[test]
+fn soft_pcss_early_outs_preserve_interiors_penumbra_tails_and_oblique_slopes() {
+    let Some(device) = test_support::device() else {
+        return;
+    };
+    let mut fixture = soft_fixture(device, true, 4.);
+    let half_width = 4.0 * 5.0_f32.to_radians().tan();
+    let input = sun_frame(Vec3::ZERO, 10.);
+
+    // 1 & 2. Uniform interiors + outer penumbra tails.
+    let offsets = [
+        -1.5,
+        -0.85 * half_width,
+        -0.75 * half_width,
+        -0.50 * half_width,
+        0.50 * half_width,
+        0.75 * half_width,
+        0.85 * half_width,
+        1.5,
+    ];
+    let vis: Vec<f32> = camera_sun(&mut fixture, &input, &across_the_edge(&offsets, SOFT_DEPTH))
+        .into_iter()
+        .map(|v| v[0])
+        .collect();
+    assert_eq!(
+        vis[0], 0.0,
+        "deep shadow interior must be exact 0.0: {vis:?}"
+    );
+    assert_eq!(vis[7], 1.0, "fully lit interior must be exact 1.0: {vis:?}");
+    let tail_us = [-0.85_f32, -0.75, -0.50, 0.50, 0.75, 0.85];
+    for (&u, &measured) in tail_us.iter().zip(&vis[1..7]) {
+        let expected = analytic_disc_visibility(u);
+        assert!(
+            (measured - expected).abs() < 0.06,
+            "penumbra tail u={u:+.2}: measured={measured:.4}, analytic={expected:.4}"
+        );
+    }
+    for pair in vis[1..7].windows(2) {
+        assert!(
+            pair[1] > pair[0],
+            "penumbra tails must stay strictly monotonic: {:?}",
+            &vis[1..7]
+        );
+    }
+
+    // 3. Oblique 45° slope (heading 35°, non-axis-aligned) with a caster 4 m above foot.
+    let Some(device) = test_support::device() else {
+        return;
+    };
+    let mut slope_fixture = Fixture::with_settings(device, SIZE, soft_settings(true));
+    let foot = Vec3::new(0., SOFT_FLOOR, -SOFT_DEPTH);
+    let heading = 35.0_f32.to_radians();
+    let uphill = Vec3::new(heading.cos(), 0., heading.sin());
+    let (mesh, normal) = slope(foot, uphill);
+    slope_fixture.place(mesh, false);
+    slope_fixture.place(
+        rectangle(Vec3::new(-15., SOFT_FLOOR + 4., -5.), 15., 30.),
+        false,
+    );
+    // Move along X on the oblique plane: height changes by x * cos(35°).
+    let points = [0.6_f32, 0.15, -0.15, -0.6].map(|x| foot + Vec3::new(x, x * heading.cos(), 0.));
+    let obs = camera_sun_on(&mut slope_fixture, &input, &points, normal);
+    expect_zones(
+        &obs,
+        &[1., 0.5, 0.5, 0.],
+        "oblique 35° slope under 4 m edge",
+    );
+
+    // 4. Tiny sun (`0.05°`, `search <= fixed`) short-circuits directly to Castano '13.
+    let edge_offsets = [-0.02, -0.005, 0., 0.005, 0.02];
+    let observe_tiny = |soft| {
+        let dev = test_support::device()?;
+        let mut f = soft_fixture(dev, soft, 4.);
+        let inp = sun_frame(Vec3::ZERO, 0.05);
+        Some(camera_sun(
+            &mut f,
+            &inp,
+            &across_the_edge(&edge_offsets, SOFT_DEPTH),
+        ))
+    };
+    let (Some(on), Some(off)) = (observe_tiny(true), observe_tiny(false)) else {
+        return;
+    };
+    for (offset, (on, off)) in edge_offsets.iter().zip(on.iter().zip(&off)) {
+        assert!(
+            (on[0] - off[0]).abs() < 1e-5,
+            "tiny sun (search <= fixed) at {offset} m: on={} vs off={}",
+            on[0],
+            off[0]
+        );
+    }
+}
