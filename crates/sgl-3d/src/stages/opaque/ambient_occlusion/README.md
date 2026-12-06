@@ -24,9 +24,16 @@ The default small-radius fade, projected-normal 0.05 adjustment, pixel minimum
 
 ## Platform difference catalogue
 
-- HLSL becomes WGSL; FP32 precision is retained, including the upstream bitwise
-  fast-square-root approximation and fast acos. Shader compiler transcendental
-  rounding can differ between drivers; bitwise whole-image equality is not claimed.
+- HLSL becomes WGSL; FP32 precision is retained. Horizon integration replaces
+  upstream's `FastACos` and `cos(2*h - n)` / `cos(n ± pi/2)` calls with an
+  algebraic formulation (`horizon_f(c) = acos(c) - c * sqrt(1 - c^2)` via a
+  degree-3 minimax polynomial with max error `< 5.5e-6`, orthonormal slice basis
+  without `cross`/`vec3 normal` in the inner loop, rotation recurrence for slice
+  directions, `inverseSqrt` horizon projection, and exact IEEE-754 exponent mip
+  selection `depth_mip` without `log2`). Per-slice depth pyramid fetches are
+  batched back-to-back before horizon ALU for `steps == 2` and `steps == 3`.
+  Shader compiler transcendental rounding can differ between drivers; bitwise
+  whole-image equality is not claimed.
 - The mapped world-space base normal arrives as signed octahedral coordinates in RG of
   the RGBA16Float normal target, with the geometry coat normal in BA. The
   wrapper decodes the base normal before world-to-view rotation and
@@ -52,14 +59,25 @@ The default small-radius fade, projected-normal 0.05 adjustment, pixel minimum
   floor division, exactly as texture mip extents do.
 - Tiny targets allocate at least 16×16 backing depth storage so all five mips
   exist; the valid viewport and sample clamp remain the actual mip dimensions.
-- Explicit point-mip selection and clamped integer texture loads replace the
-  point/point/point sampler. Positions still use the original snapped UVs;
-  depth coordinate clamping does not change reconstructed sample XY.
-- Each denoise invocation filters two horizontally adjacent pixels, as
-  upstream, from twelve clamped integer loads of the 4×3 neighbourhood the
-  pair shares in place of its seven gathers; cardinal/diagonal neighbors,
-  symmetric edges, leak correction and summation order remain the original
-  denoiser.
+- Targets ≥16×16 sample the 5-mip working depth pyramid through a hardware
+  non-filtering point/clamp sampler (`textureSampleLevel`), while tiny (<16 px)
+  targets fall back to bounded integer mip loads via pipeline specialization
+  (`USE_SAMPLER`). `main_pass` caches the mip-0 depth tile in workgroup memory
+  for `xegtao_edges`.
+- On `Medium`, `High`, and `Ultra` at ≥16×16 (`CHECKERBOARD`), `main_pass` runs
+  lockstep half-width alternating-parity checkerboard evaluation (one evaluated
+  pixel per horizontal pair, full-resolution depth edges for both pixels,
+  half-width pair Hilbert indexing to avoid bipartite even/odd R2 bias),
+  packing both pixels of each horizontal pair into a single `R32Uint` word at
+  `(x >> 1, y)`. `Low` (1 slice) and tiny (<16 px) targets stay full-rate.
+- In production, spatial denoising and temporal accumulation fuse into a single
+  16×8 compute pass (`resolve_from_working`) sharing the single-owner working
+  word layout and bilateral denoise kernel in `working.wgsl`: it unpacks the
+  tile into workgroup memory (120 packed-pair loads vs 240 under checkerboard),
+  runs lockstep `eval`/`skip` bilateral denoising into a 18×10 LDS tile, and
+  immediately runs temporal accumulation with no intermediate denoised texture
+  roundtrip. The standalone `denoise` entry point (also LDS-tiled over 18×10)
+  is retained for single-pass unit tests.
 - One R32Uint working word holds the same 8-bit packed working visibility
   (bits 0–7) and the same packed R8 UNORM edge value (its 8-bit integer, bits
   8–15) that upstream writes to two R8 targets, so the main pass makes one
@@ -104,15 +122,14 @@ visibility value unchanged. Not taken:
   half path with FP32 depths, and Apple GPUs run f16 FMA at the f32 rate, so
   the gain would be registers alone, for `SHADER_F16` and a specialised
   pipeline.
-- `s*s` for the sample distribution power 2 and ∓sin(n) for the low-horizon
-  cosines: they changed a few pixels by 1/255 without a measurable saving.
-- A smaller temporal history than 16 bytes a half (sgl#960): each kept
-  value is read by the next frame. A half-float depth steps by a tenth of
-  the 1% depth test's threshold, 8-bit chart statistics stall
-  an exponential mean below half a step, and one depth target for both
-  halves is overwritten by a frame the game does not finish (AO-10).
-- Shared-memory tiling of the 3×3 denoise: unmeasured, and upstream does
-  not tile it either.
+- Shared-memory tiling of `main_pass` edges, fused `resolve_from_working`
+  (20×12 + 18×10 LDS, 1,680 B), packed-pair checkerboard on Medium/High/Ultra,
+  algebraic horizon integration, hardware point-clamp sampling, batched
+  per-slice depth fetches, `Rg32Uint` packed history depth+chart, parallel
+  history DRAM fetches, and stationary single-tap reprojection were measured on
+  Bistro `street` at 1920×1080 on Apple M5 (sgl#1033) and kept for >2× speedup
+  across Medium, High, and Ultra while maintaining full physical and temporal
+  acceptance.
 
 ## Predeclared numerical acceptance
 
@@ -177,19 +194,21 @@ shading change.
 Preserved: bilinear history with 1% relative depth rejection and minimum total
 weight 0.01; 3x3 visibility variance, gamma 0.5–2.5 and motion factor 128
 (history cap raised from 16 to 32 alongside AO-11 departure detection,
-[D-152](../../../../../../specs/decisions.md)). Each half of the history pair
-keeps three targets: the visibility and the depth, a whole float each
-(R32Float), and the packed ReBLUR fast-history anti-lag state (`fast`,
-`deviation`, `count` in 11/10/11 bits of one R32Uint,
-[D-156](../../../../../../specs/decisions.md)). The visibility a frame keeps is
-the stage's output, R32Float in 0 to 1, which lighting composition reads from
-the half the frame wrote: no target repeats it
-([D-110](../../../../../../specs/decisions.md)). Unfiltered FP32 history avoids
-re-quantizing the accumulating visibility each frame, and the 1% depth test
-keeps the depth's 32 bits. The stage's own targets take 32 bytes a pixel (down
-from 40 after dropping the redundant `slow` channel and packing state into
-R32Uint, [D-156](../../../../../../specs/decisions.md)): XeGTAO's working and
-denoised words 4 each, and each half of the history 12.
+[D-152](../../../../../../specs/decisions.md)). Each half of the history pair keeps two targets: the accumulated visibility
+(`R32Float`, also the stage's output, [D-110](../../../../../../specs/decisions.md))
+and a packed `Rg32Uint` target holding the whole-float view depth (`bitcast<u32>`)
+and the packed ReBLUR fast-history anti-lag state (`fast`, `deviation`, `count`
+in 11/10/11 bits, [D-156](../../../../../../specs/decisions.md)), cutting
+history texture reads/writes from three to two at the same 12 B/px per half.
+In production, fusing denoise into `resolve_from_working` drops the intermediate
+4 B/px denoised target for 28 B/px total across AO's own targets (32 B/px in
+tests that also allocate the standalone `denoise` output). Stationary pixels
+(`f == (0, 0)`) take a single-tap reprojection fast path, and depth+chart and
+visibility reads issue back-to-back to overlap DRAM latency. Under checkerboard
+evaluation, a zero-curvature 4-neighbor contrast (`((s00+s22)-(s20+s02))^2 / 4`
+for evaluated pixels, `((s21+s01)-(s12+s10))^2 / 4` for skipped pixels) prevents
+spatial correlation from underestimating noise variance without inflating
+variance on linear ramps or curved contact shadows.
 
 Added (SGL3D's own, [D-106](../../../../../../specs/decisions.md), simplified
 in [D-156](../../../../../../specs/decisions.md), AO-11 in the

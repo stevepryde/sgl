@@ -13,17 +13,39 @@ pub(crate) static XE_GTAO_KERNELS: crate::shading::Module = crate::shading::Modu
     source: sgl_post_fx::embed_wgsl!("xegtao_kernels.wgsl"),
     deps: &[],
 };
+/// Shared packed working-word layout and bilateral denoise kernel for ambient
+/// occlusion's main, standalone denoise, and fused temporal passes.
+static AO_WORKING: crate::shading::Module = crate::shading::Module {
+    name: "ao_working",
+    source: sgl_post_fx::embed_wgsl!("ambient_occlusion/working.wgsl"),
+    deps: &[&XE_GTAO_KERNELS],
+};
 /// XeGTAO's passes.
 pub(crate) static XE_GTAO: crate::shading::Module = crate::shading::Module {
     name: "ambient_occlusion",
     source: sgl_post_fx::embed_wgsl!("ambient_occlusion.wgsl"),
-    deps: &[&crate::shading::GBUFFER, &XE_GTAO_KERNELS],
+    deps: &[&crate::shading::GBUFFER, &XE_GTAO_KERNELS, &AO_WORKING],
 };
 /// The entry points XeGTAO's pipelines are created with.
 pub(crate) const PREFILTER_ENTRY: &str = "prefilter_depths";
 pub(crate) const PREFILTER_MIP4_ENTRY: &str = "prefilter_depth4";
 pub(crate) const MAIN_PASS_ENTRY: &str = "main_pass";
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const DENOISE_ENTRY: &str = "denoise";
+
+/// Whether `main_pass` and fused `temporal::resolve_from_working` use lockstep
+/// half-width alternating-parity checkerboard evaluation with packed pairs.
+/// `Low` (1 slice) and tiny (< 16px) targets stay full-rate.
+fn use_checkerboard(size: [u32; 2], quality: AmbientOcclusionQuality) -> bool {
+    size[0] >= 16
+        && size[1] >= 16
+        && matches!(
+            quality,
+            AmbientOcclusionQuality::Medium
+                | AmbientOcclusionQuality::High
+                | AmbientOcclusionQuality::Ultra
+        )
+}
 
 /// The least search radius in metres: the low end of XeGTAO's expected
 /// range (`XeGTAO.h` `GTAOImGuiSettings`) and of Godot's
@@ -69,15 +91,29 @@ struct Pyramid {
 struct Targets {
     size: [u32; 2],
     working: wgpu::TextureView,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     output: wgpu::TextureView,
 }
+#[cfg(all(test, not(target_arch = "wasm32")))]
+const PASS_GROUPS: usize = 4;
+#[cfg(not(all(test, not(target_arch = "wasm32"))))]
+const PASS_GROUPS: usize = 3;
 pub(crate) struct AmbientOcclusion {
     prefilter: wgpu::ComputePipeline,
     prefilter_mip4: wgpu::ComputePipeline,
-    main: wgpu::ComputePipeline,
+    /// Specialized `main_pass` pipelines sharing `groups[2]`'s explicit layout:
+    /// `[0]` full-rate with hardware sampler (Low, >= 16px),
+    /// `[1]` lockstep checkerboard with packed pairs (Medium/High/Ultra, >= 16px),
+    /// `[2]` full-rate with bounded integer mip loads (tiny < 16px targets).
+    main: [wgpu::ComputePipeline; 3],
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     denoise: wgpu::ComputePipeline,
-    /// One group per pass, retaining its inferred layout and bound identities.
-    groups: [CachedGroup; 4],
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    denoise_checker: wgpu::ComputePipeline,
+    /// One group per pass, retaining its layout and bound identities.
+    groups: [CachedGroup; PASS_GROUPS],
+    /// Non-filtering point/clamp sampler for hardware-accelerated depth pyramid reads.
+    point_sampler: wgpu::Sampler,
     /// The prefilter's parameters, apart from the main pass's.
     pyramid_params: wgpu::Buffer,
     params: wgpu::Buffer,
@@ -108,11 +144,11 @@ impl AmbientOcclusion {
         radius: f32,
         timing: Option<&crate::timing::GpuTiming>,
     ) {
-        self.temporal.encode(
+        self.temporal.encode_from_working(
             device,
             queue,
             encoder,
-            &self.targets.as_ref().unwrap().output,
+            &self.targets.as_ref().unwrap().working,
             depth,
             motion,
             history,
@@ -153,6 +189,75 @@ impl AmbientOcclusion {
             label: Some("XeGTAO FP32"),
             source: wgpu::ShaderSource::Wgsl(crate::shading::compose(&[&XE_GTAO]).into()),
         });
+        let main_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("XeGTAO main pass layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(
+                                std::mem::size_of::<Params>() as u64
+                            ),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::R32Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 11,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 12,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                        count: None,
+                    },
+                ],
+            });
+        let main_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("XeGTAO main pass pipeline layout"),
+            bind_group_layouts: &[Some(&main_bind_group_layout)],
+            immediate_size: 0,
+        });
         let pipeline = |name| {
             creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(name),
@@ -163,36 +268,166 @@ impl AmbientOcclusion {
                 cache: None,
             })
         };
-        let pipelines = Creation::array([
-            pipeline(PREFILTER_ENTRY),
-            pipeline(PREFILTER_MIP4_ENTRY),
-            pipeline(MAIN_PASS_ENTRY),
-            pipeline(DENOISE_ENTRY),
+        let main_pipeline = |label, use_sampler: bool, checkerboard: bool| {
+            let constants = [
+                ("USE_SAMPLER", f64::from(u8::from(use_sampler))),
+                ("CHECKERBOARD", f64::from(u8::from(checkerboard))),
+            ];
+            creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&main_pipeline_layout),
+                module: &module,
+                entry_point: Some(MAIN_PASS_ENTRY),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &constants,
+                    zero_initialize_workgroup_memory: true,
+                },
+                cache: None,
+            })
+        };
+        let pipelines =
+            Creation::array([pipeline(PREFILTER_ENTRY), pipeline(PREFILTER_MIP4_ENTRY)]);
+        let main_pipelines = Creation::array([
+            main_pipeline("main_pass (full)", true, false),
+            main_pipeline("main_pass (checkerboard)", true, true),
+            main_pipeline("main_pass (tiny)", false, false),
         ]);
+        let point_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("XeGTAO depth point sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
         let pyramid_params = params_buffer(device, "XeGTAO depth prefilter constants");
         let params = params_buffer(device, "XeGTAO constants");
         let hilbert_lut = hilbert_lut(device, queue);
-        // The groups' layouts are the pipelines', so they are made once
-        // those are.
-        pipelines.zip(temporal::Temporal::new(creator)).map(
-            |([prefilter, prefilter_mip4, main, denoise], temporal)| {
-                let groups = [&prefilter, &prefilter_mip4, &main, &denoise]
-                    .map(|pipeline| CachedGroup::new(pipeline.get_bind_group_layout(0)));
-                Self {
-                    prefilter,
-                    prefilter_mip4,
-                    main,
-                    denoise,
-                    groups,
-                    pyramid_params,
-                    params,
-                    hilbert_lut,
-                    pyramid: None,
-                    targets: None,
-                    temporal,
-                }
-            },
-        )
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        {
+            let denoise_bind_group_layout =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("XeGTAO denoise layout"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: wgpu::BufferSize::new(
+                                    std::mem::size_of::<Params>() as u64,
+                                ),
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 5,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::StorageTexture {
+                                access: wgpu::StorageTextureAccess::WriteOnly,
+                                format: wgpu::TextureFormat::R32Uint,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 6,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Uint,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+            let denoise_pipeline_layout =
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("XeGTAO denoise pipeline layout"),
+                    bind_group_layouts: &[Some(&denoise_bind_group_layout)],
+                    immediate_size: 0,
+                });
+            let denoise_pipeline = |label, checkerboard: bool| {
+                let constants = [("CHECKERBOARD", f64::from(u8::from(checkerboard)))];
+                creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&denoise_pipeline_layout),
+                    module: &module,
+                    entry_point: Some(DENOISE_ENTRY),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &constants,
+                        zero_initialize_workgroup_memory: true,
+                    },
+                    cache: None,
+                })
+            };
+            let denoise_pipelines = Creation::array([
+                denoise_pipeline("denoise (full)", false),
+                denoise_pipeline("denoise (checkerboard)", true),
+            ]);
+            pipelines
+                .zip(main_pipelines)
+                .zip(denoise_pipelines)
+                .zip(temporal::Temporal::new(creator))
+                .map(
+                    |(
+                        (([prefilter, prefilter_mip4], main), [denoise, denoise_checker]),
+                        temporal,
+                    )| {
+                        let groups = [
+                            CachedGroup::new(prefilter.get_bind_group_layout(0)),
+                            CachedGroup::new(prefilter_mip4.get_bind_group_layout(0)),
+                            CachedGroup::new(main_bind_group_layout),
+                            CachedGroup::new(denoise_bind_group_layout),
+                        ];
+                        Self {
+                            prefilter,
+                            prefilter_mip4,
+                            main,
+                            denoise,
+                            denoise_checker,
+                            groups,
+                            point_sampler,
+                            pyramid_params,
+                            params,
+                            hilbert_lut,
+                            pyramid: None,
+                            targets: None,
+                            temporal,
+                        }
+                    },
+                )
+        }
+        #[cfg(not(all(test, not(target_arch = "wasm32"))))]
+        {
+            pipelines
+                .zip(main_pipelines)
+                .zip(temporal::Temporal::new(creator))
+                .map(|(([prefilter, prefilter_mip4], main), temporal)| {
+                    let groups = [
+                        CachedGroup::new(prefilter.get_bind_group_layout(0)),
+                        CachedGroup::new(prefilter_mip4.get_bind_group_layout(0)),
+                        CachedGroup::new(main_bind_group_layout),
+                    ];
+                    Self {
+                        prefilter,
+                        prefilter_mip4,
+                        main,
+                        groups,
+                        point_sampler,
+                        pyramid_params,
+                        params,
+                        hilbert_lut,
+                        pyramid: None,
+                        targets: None,
+                        temporal,
+                    }
+                })
+        }
     }
     /// The depth pyramid and visibility of a frame, as the opaque stage
     /// encodes them in turn (`encode_depth_pyramid`, `encode_visibility`).
@@ -230,7 +465,25 @@ impl AmbientOcclusion {
             radius,
             noise_index,
             timing,
-        )
+        );
+        let targets = self.targets.as_ref().unwrap();
+        let denoise = if use_checkerboard(targets.size, quality) {
+            &self.denoise_checker
+        } else {
+            &self.denoise
+        };
+        encode_denoise(
+            denoise,
+            &self.params,
+            &mut self.groups[3],
+            device,
+            encoder,
+            &targets.working,
+            &targets.output,
+            targets.size,
+            timing,
+        );
+        &targets.output
     }
 
     /// XeGTAO_PrefilterDepths16x16 over `depth`, seen by `view`, its mips
@@ -331,28 +584,25 @@ impl AmbientOcclusion {
                 texture_entry(4, normals),
                 texture_entry(5, &targets.working),
                 texture_entry(11, &self.hilbert_lut),
+                (12, wgpu::BindingResource::Sampler(&self.point_sampler)),
             ],
         );
-        dispatch(
-            encoder,
-            &self.main,
-            group,
-            [size[0].div_ceil(8), size[1].div_ceil(8)],
-            timing,
-        );
-        // Split the stage fields so the denoiser can update only its own cache.
-        encode_denoise(
-            &self.denoise,
-            &self.params,
-            &mut self.groups[3],
-            device,
-            encoder,
-            &targets.working,
-            &targets.output,
-            size,
-            timing,
-        );
-        &targets.output
+        let tiny = size[0] < 16 || size[1] < 16;
+        let checkerboard = use_checkerboard(size, quality);
+        let main_index = if tiny {
+            2
+        } else if checkerboard {
+            1
+        } else {
+            0
+        };
+        let workgroups = if checkerboard {
+            [size[0].div_ceil(16), size[1].div_ceil(8)]
+        } else {
+            [size[0].div_ceil(8), size[1].div_ceil(8)]
+        };
+        dispatch(encoder, &self.main[main_index], group, workgroups, timing);
+        &targets.working
     }
 }
 /// A uniform buffer holding one `Params`.
@@ -418,6 +668,7 @@ fn params(
 }
 /// XeGTAO_Denoise's final pass from `working` into `output`, both
 /// `size`, with the parameters the frame's `encode` wrote.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[allow(clippy::too_many_arguments)]
 fn encode_denoise(
     pipeline: &wgpu::ComputePipeline,
@@ -585,6 +836,7 @@ impl Targets {
                 "XeGTAO packed working visibility",
                 wgpu::TextureFormat::R32Uint,
             ),
+            #[cfg(all(test, not(target_arch = "wasm32")))]
             output: make("XeGTAO visibility", wgpu::TextureFormat::R32Uint),
         }
     }

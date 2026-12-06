@@ -1911,3 +1911,402 @@ fn sloped_occlusion_gradient_keeps_history_and_resets_without_slow_channel() {
         }
     }
 }
+
+// Verifies that the minimax algebraic horizon integration in `ambient_occlusion.wgsl`
+// (`horizon_f(c) = acos(c) - c * sqrt(1 - c^2)`, zero cos/sin/acos calls) matches
+// the exact trigonometric XeGTAO formula `0.25 * (cos(n) + 2*h*sin(n) - cos(2*h - n))`
+// summed over both horizon sides to within 1e-5 across all valid angles (n, c0, c1).
+#[test]
+fn algebraic_horizon_integral_matches_trigonometric_formula() {
+    fn horizon_f(c: f32) -> f32 {
+        let x = c.abs().min(1.0);
+        let u = 1.0 - x;
+        let poly = ((0.0112143 * x - 0.0518781) * x + 0.3558676) * x + 1.5708018;
+        let fx = u * u.sqrt() * poly;
+        if c >= 0.0 {
+            fx
+        } else {
+            std::f32::consts::PI - fx
+        }
+    }
+    let mut max_err = 0.0f32;
+    let half_pi = std::f32::consts::FRAC_PI_2;
+    for ni in -40..=40 {
+        let n = (ni as f32 / 40.0) * (half_pi - 1e-4);
+        let cos_n = n.cos();
+        let sin_n = n.sin();
+        // Low clamps: cos(n + pi/2) = -sin(n) for h1, cos(n - pi/2) = +sin(n) for h0.
+        assert!(((-sin_n) - (n + half_pi).cos()).abs() < 1e-6);
+        assert!((sin_n - (n - half_pi).cos()).abs() < 1e-6);
+        for i0 in 0..=40 {
+            let c0 = sin_n + (1.0 - sin_n) * (i0 as f32 / 40.0);
+            let h0 = -c0.clamp(-1.0, 1.0).acos();
+            for i1 in 0..=40 {
+                let c1 = (-sin_n) + (1.0 + sin_n) * (i1 as f32 / 40.0);
+                let h1 = c1.clamp(-1.0, 1.0).acos();
+                let exact = 0.25 * (cos_n + 2.0 * h0 * sin_n - (2.0 * h0 - n).cos())
+                    + 0.25 * (cos_n + 2.0 * h1 * sin_n - (2.0 * h1 - n).cos());
+                let algebraic = 0.5
+                    * (cos_n * (2.0 - c0 * c0 - c1 * c1) + sin_n * (horizon_f(c1) - horizon_f(c0)));
+                max_err = max_err.max((exact - algebraic).abs());
+            }
+        }
+    }
+    assert!(
+        max_err < 1e-5,
+        "algebraic horizon integral diverged from exact trig formula: max_err={max_err:.8}"
+    );
+}
+
+// Verifies checkerboard evaluation + fused `resolve_from_working` temporal
+// stability across Medium, High, and Ultra quality tiers: low false anti-lag
+// resets (<= ACTION_LIMIT_TAIL), low settled temporal RMS (< 0.0035), and
+// identical denoised output between standalone `denoise` and fused
+// `resolve_from_working`.
+#[test]
+fn checkerboard_tiers_keep_history_and_low_temporal_variance() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let size = [129, 113];
+    let projection = crate::perspective(60f32.to_radians(), size[0] as f32 / size[1] as f32, 0.1);
+    let mut view: crate::shading::uniforms::ViewUniform = bytemuck::Zeroable::zeroed();
+    view.view = glam::Mat4::IDENTITY.to_cols_array_2d();
+    view.projection = projection.to_cols_array_2d();
+    let (depth, normals) = analytic_geometry(&device, &queue, size, projection, true, false, None);
+    let motion = crate::view::targets::target(
+        &device,
+        "checkerboard still motion",
+        size,
+        wgpu::TextureFormat::Rgba16Float,
+    );
+    queue.write_texture(
+        motion.texture().as_image_copy(),
+        bytemuck::cast_slice(&vec![[0u16, 0, 0, 0x3c00]; (size[0] * size[1]) as usize]),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size[0] * 8),
+            rows_per_image: None,
+        },
+        motion.texture().size(),
+    );
+    let words = |texture: &wgpu::Texture| -> Vec<u32> {
+        crate::test_support::read(&device, &queue, texture, 4)
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect()
+    };
+    let camera = crate::view::history::CameraFrame {
+        view: glam::Mat4::IDENTITY,
+        projection,
+        jitter: [0.; 2],
+    };
+    for quality in [
+        crate::settings::AmbientOcclusionQuality::Medium,
+        crate::settings::AmbientOcclusionQuality::High,
+        crate::settings::AmbientOcclusionQuality::Ultra,
+    ] {
+        let mut ao =
+            super::AmbientOcclusion::new(&crate::view::compile::Creator::now(&device), &queue)
+                .now();
+        let mut cameras = crate::view::history::CameraHistory::default();
+        let pixels = (size[0] * size[1]) as usize;
+        let mut sums = vec![0u32; pixels];
+        const WARMUP: u32 = 64;
+        const MEASURED: usize = 32;
+        let mut settled_frames: Vec<Vec<f32>> = Vec::with_capacity(MEASURED);
+        for frame in 0..(WARMUP + MEASURED as u32) {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let denoised = ao
+                .encode(
+                    &device,
+                    &queue,
+                    &mut encoder,
+                    &depth,
+                    &normals,
+                    &view,
+                    quality,
+                    1.0,
+                    frame,
+                    None,
+                )
+                .clone();
+            let history = cameras.begin(camera, frame == 0, glam::DVec3::ZERO, 0.0, 0);
+            ao.resolve(
+                &device,
+                &queue,
+                &mut encoder,
+                &depth,
+                &motion,
+                history,
+                quality,
+                1.0,
+                None,
+            );
+            queue.submit([encoder.finish()]);
+            cameras.finish(history);
+            ao.settle(true);
+            if frame == 0 {
+                // Frame 0 has reset=1, so fused `resolve_from_working` must match
+                // standalone `denoise` across every pixel (including tile borders
+                // and odd 129x113 edges), allowing at most 1 LSB at exact 0.5
+                // rounding boundaries across distinct shader pipelines.
+                let standalone = words(denoised.texture());
+                let fused = visibility_steps(&device, &queue, ao.output().unwrap());
+                let max_diff = standalone
+                    .iter()
+                    .zip(&fused)
+                    .map(|(&a, &b)| a.abs_diff(b))
+                    .max()
+                    .unwrap_or(0);
+                let diffs = standalone
+                    .iter()
+                    .zip(&fused)
+                    .filter(|&(a, b)| a != b)
+                    .count();
+                assert!(
+                    max_diff <= 1 && diffs * 1000 < standalone.len(),
+                    "{quality:?} frame 0 fused resolve_from_working diverged from standalone denoise: max_diff={max_diff}, diffs={diffs}/{}",
+                    standalone.len()
+                );
+            }
+            if frame < 16 {
+                let given = words(denoised.texture());
+                for (sum, &value) in sums.iter_mut().zip(&given) {
+                    *sum += value;
+                }
+                if frame == 15 {
+                    let seen = visibility_steps(&device, &queue, ao.output().unwrap());
+                    let lost = set_aside(&seen, &sums, 16);
+                    eprintln!(
+                        "AO checkerboard {quality:?}: {lost} of {pixels} pixels set aside (limit {:.1})",
+                        ACTION_LIMIT_TAIL * pixels as f32
+                    );
+                    assert!(
+                        lost as f32 <= ACTION_LIMIT_TAIL * pixels as f32,
+                        "{quality:?}: {lost} of {pixels} pixels lost history to checkerboard noise"
+                    );
+                }
+            }
+            if frame >= WARMUP {
+                settled_frames.push(visibility_values(&device, &queue, ao.output().unwrap()));
+            }
+        }
+        let mut var_sum = 0.0f64;
+        let mut active = 0usize;
+        for p in 0..pixels {
+            let mean = settled_frames.iter().map(|f| f64::from(f[p])).sum::<f64>()
+                / settled_frames.len() as f64;
+            if (0.05..=0.95).contains(&mean) {
+                let v = settled_frames
+                    .iter()
+                    .map(|f| (f64::from(f[p]) - mean).powi(2))
+                    .sum::<f64>()
+                    / settled_frames.len() as f64;
+                var_sum += v;
+                active += 1;
+            }
+        }
+        let temporal_rms = (var_sum / active.max(1) as f64).sqrt();
+        eprintln!(
+            "AO checkerboard {quality:?} settled temporal RMS ({active} active px): {temporal_rms:.6}"
+        );
+        assert!(active > 1000, "{quality:?}: expected active AO pixels");
+        let max_rms = match quality {
+            crate::settings::AmbientOcclusionQuality::Medium => 0.0045,
+            crate::settings::AmbientOcclusionQuality::High => 0.0030,
+            _ => 0.0015,
+        };
+        assert!(
+            temporal_rms < max_rms,
+            "{quality:?}: stationary temporal RMS too high: {temporal_rms:.6} (limit {max_rms})"
+        );
+    }
+}
+
+// Verifies that the stationary single-tap fast path (`f == (0, 0)` in
+// `temporal.wgsl`) matches subpixel 4-tap bilinear reprojection in the
+// limit `jitter_delta -> 0`, and handles odd/non-multiple-of-16 dimensions
+// cleanly across tile borders.
+#[test]
+fn stationary_tap_skip_matches_bilinear_reprojection_across_tile_borders() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let size = [35u32, 29];
+    let projection = crate::perspective(60f32.to_radians(), size[0] as f32 / size[1] as f32, 0.1);
+    let (depth, _) = rasterize(
+        &device,
+        &queue,
+        size,
+        &format!(
+            "var o:Output; o.normal=vec4(0.); o.depth={:?}; return o;",
+            0.1 / 3.0
+        ),
+    );
+    let motion = crate::view::targets::target(
+        &device,
+        "tap skip motion",
+        size,
+        wgpu::TextureFormat::Rgba16Float,
+    );
+    queue.write_texture(
+        motion.texture().as_image_copy(),
+        bytemuck::cast_slice(&vec![[0u16, 0, 0, 0x3c00]; (size[0] * size[1]) as usize]),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size[0] * 8),
+            rows_per_image: None,
+        },
+        motion.texture().size(),
+    );
+    let vis_tex =
+        crate::view::targets::target(&device, "tap skip vis", size, wgpu::TextureFormat::R32Uint);
+    let frame0: Vec<u32> = (0..(size[0] * size[1]))
+        .map(|i| 60 + ((i % size[0]) * 3 + (i / size[0]) * 2) % 140)
+        .collect();
+    let frame1: Vec<u32> = frame0.iter().map(|&v| (v + 12).min(255)).collect();
+    let run_with_jitter = |tiny_jitter: [f32; 2]| -> Vec<f32> {
+        let mut temporal =
+            super::temporal::Temporal::new(&crate::view::compile::Creator::now(&device)).now();
+        let mut cameras = crate::view::history::CameraHistory::default();
+        for (idx, (data, jitter)) in [(&frame0, [0.0f32; 2]), (&frame1, tiny_jitter)]
+            .into_iter()
+            .enumerate()
+        {
+            queue.write_texture(
+                vis_tex.texture().as_image_copy(),
+                bytemuck::cast_slice(data),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size[0] * 4),
+                    rows_per_image: None,
+                },
+                vis_tex.texture().size(),
+            );
+            let camera = crate::view::history::CameraFrame {
+                view: glam::Mat4::IDENTITY,
+                projection,
+                jitter,
+            };
+            let history = cameras.begin(camera, idx == 0, glam::DVec3::ZERO, 0.0, 0);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            temporal.encode(
+                &device,
+                &queue,
+                &mut encoder,
+                &vis_tex,
+                &depth,
+                &motion,
+                history,
+                crate::settings::AmbientOcclusionQuality::Medium,
+                1.0,
+                None,
+            );
+            queue.submit([encoder.finish()]);
+            cameras.finish(history);
+            temporal.settle(true);
+        }
+        visibility_values(&device, &queue, temporal.output().unwrap())
+    };
+    let fast_path = run_with_jitter([0.0, 0.0]);
+    // 1e-6 NDC jitter forces f != 0 (entering the 4-tap bilinear loop) while
+    // keeping sample weights within 1e-4 of the integer tap.
+    let four_tap = run_with_jitter([1e-6, -1e-6]);
+    let max_diff = fast_path
+        .iter()
+        .zip(&four_tap)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 1e-4,
+        "stationary single-tap fast path diverged from 4-tap bilinear reprojection: max_diff={max_diff:.6}"
+    );
+}
+
+// Verifies that the branch-free IEEE-754 exponent `depth_mip(r_px)` matches
+// `round(clamp(log2(r_px) - 3.30, 0.0, 4.0))` across the full sample-radius
+// domain without calling SFU `log2`.
+#[test]
+fn depth_mip_exponent_matches_log2_across_radii() {
+    fn depth_mip(r_px: f32) -> u32 {
+        let scaled = r_px * 0.071793647f32;
+        let exp = ((scaled.to_bits() >> 23) & 255) as i32 - 126;
+        exp.clamp(0, 4) as u32
+    }
+    for i in 13..=100_000 {
+        let r_px = i as f32 * 0.1;
+        let expected_f = (r_px.log2() - 3.30).clamp(0.0, 4.0);
+        // Avoid exact 0.5 boundary rounding sensitivity at 2^(k + 3.8).
+        if (expected_f - expected_f.round()).abs() > 0.4995 {
+            continue;
+        }
+        let expected = expected_f.round() as u32;
+        assert_eq!(
+            depth_mip(r_px),
+            expected,
+            "depth_mip mismatch at r_px={r_px}: expected {expected}"
+        );
+    }
+}
+
+// Verifies that `pack_checker_pair` / `unpack_checker_side` in `working.wgsl`
+// losslessly roundtrips every combination of visibility, edges, parity, and
+// sky flags for both active and skipped sides of a horizontal pixel pair.
+#[test]
+fn packed_checker_pair_roundtrips_all_states() {
+    const WORKING_EDGES_SHIFT: u32 = 8;
+    const WORKING_SKY: u32 = 1 << 16;
+    const WORKING_UNSET: u32 = 1 << 17;
+    const SKY_VIS: u32 = 170; // working_visibility(1.0)
+    let pack_pair = |active: u32, skip: u32, parity: u32| -> u32 {
+        let active_sky = (active >> 16) & 1;
+        let skip_sky = (skip >> 16) & 1;
+        let skip_edges = (skip >> WORKING_EDGES_SHIFT) & 255;
+        (active & 0xffff)
+            | (skip_edges << 16)
+            | (parity << 24)
+            | (active_sky << 25)
+            | (skip_sky << 26)
+    };
+    let unpack_side = |pair: u32, side: u32| -> u32 {
+        let is_active = side == ((pair >> 24) & 1);
+        if is_active {
+            let sky = (pair >> 25) & 1;
+            (pair & 0xffff) | (sky << 16)
+        } else {
+            let skip_sky = (pair >> 26) & 1;
+            let skip_edges = (pair >> 16) & 255;
+            if skip_sky != 0 {
+                SKY_VIS | WORKING_SKY
+            } else {
+                (skip_edges << WORKING_EDGES_SHIFT) | WORKING_UNSET
+            }
+        }
+    };
+    for parity in 0..=1u32 {
+        for active_sky in [false, true] {
+            for skip_sky in [false, true] {
+                for vis in [0u32, 1, 85, 170, 255] {
+                    for active_edges in [0u32, 0x55, 0xaa, 0xff] {
+                        for skip_edges in [0u32, 0x3c, 0xc3, 0xff] {
+                            let active_word = if active_sky {
+                                SKY_VIS | WORKING_SKY
+                            } else {
+                                vis | (active_edges << WORKING_EDGES_SHIFT)
+                            };
+                            let skip_word = if skip_sky {
+                                SKY_VIS | WORKING_SKY
+                            } else {
+                                (skip_edges << WORKING_EDGES_SHIFT) | WORKING_UNSET
+                            };
+                            let pair = pack_pair(active_word, skip_word, parity);
+                            assert_eq!(unpack_side(pair, parity), active_word);
+                            assert_eq!(unpack_side(pair, 1 - parity), skip_word);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

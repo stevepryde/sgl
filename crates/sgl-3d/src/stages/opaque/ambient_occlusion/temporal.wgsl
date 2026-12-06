@@ -14,19 +14,21 @@ struct Params {
 @group(0) @binding(1) var current_ao: texture_2d<u32>;
 @group(0) @binding(2) var depth: texture_depth_2d;
 @group(0) @binding(3) var motion: texture_2d<f32>;
-// What the last frame kept of a pixel and what this one keeps (`Kept`), a
-// target each for the visibility, the depth and the chart. The visibility
-// this frame keeps is the stage's output: no other target repeats it.
+// What the last frame kept of a pixel and what this one keeps (`Kept`): the
+// accumulated visibility (`r32float`, also the stage's output) and the packed
+// `(view_depth_bits, chart)` pair (`rg32uint`), cutting history reads/writes
+// from 3 textures to 2 at the same 12 B/px per half.
 @group(0) @binding(4) var previous_visibility: texture_2d<f32>;
-@group(0) @binding(5) var previous_depth: texture_2d<f32>;
-@group(0) @binding(6) var previous_chart: texture_2d<u32>;
-@group(0) @binding(7) var kept_visibility: texture_storage_2d<r32float, write>;
-@group(0) @binding(8) var kept_depth: texture_storage_2d<r32float, write>;
-@group(0) @binding(9) var kept_chart: texture_storage_2d<r32uint, write>;
+@group(0) @binding(5) var previous_depth_chart: texture_2d<u32>;
+@group(0) @binding(6) var kept_visibility: texture_storage_2d<r32float, write>;
+@group(0) @binding(7) var kept_depth_chart: texture_storage_2d<rg32uint, write>;
+
+// Specialized per quality tier: true for Medium/High/Ultra >= 16x16 (packed
+// checkerboard pairs in `current_ao`), false for Low and tiny targets.
+override CHECKERBOARD: bool = false;
 
 // DiligentFX's bilinear footprint and 3x3 variance neighborhood (AR-12).
 const REPROJECTION_TAPS: u32 = 4u;
-const STATISTIC_TAPS: u32 = 9u;
 const MAX_HISTORY: f32 = 32.0;
 const DEPTH_THRESHOLD: f32 = 0.01;
 // ReBLUR-style fast-history anti-lag (Zhdan 2020; Ray Tracing Gems II Ch. 49):
@@ -40,10 +42,9 @@ const ANTILAG_MIN_FRAMES: f32 = 3.0;
 // The visibility arrives in 8 bits: no variance is known below one step.
 const VISIBILITY_STEP: f32 = 1.0 / 255.0;
 
-// Packed 32-bit state (`r32uint`): fast (11 bits, [0, 1]), temporal
+// Packed 32-bit state (`rg32uint.y`): fast (11 bits, [0, 1]), temporal
 // deviation (10 bits, [0, 1]), and accumulated frame count (11 bits,
-// [0, MAX_HISTORY]). Eliminates the redundant `slow` channel and halves
-// state storage from 8 to 4 bytes/pixel.
+// [0, MAX_HISTORY]).
 struct Kept {
     visibility: f32,
     count: f32,
@@ -65,70 +66,175 @@ fn unpack_state(packed: u32) -> vec3<f32> {
 }
 fn keep(q: vec2<i32>, k: Kept) {
     textureStore(kept_visibility, q, vec4(k.visibility, 0.0, 0.0, 0.0));
-    textureStore(kept_depth, q, vec4(k.depth, 0.0, 0.0, 0.0));
-    textureStore(kept_chart, q, vec4(pack_state(k.fast, k.deviation, k.count), 0u, 0u, 0u));
-}
-// What the last frame kept at `q`, where it kept the depth `depth`.
-fn kept_at(q: vec2<i32>, depth: f32) -> Kept {
-    let s = unpack_state(textureLoad(previous_chart, q, 0).x);
-    return Kept(textureLoad(previous_visibility, q, 0).x, s.z, depth, s.x, s.y);
+    textureStore(
+        kept_depth_chart,
+        q,
+        vec4(bitcast<u32>(k.depth), pack_state(k.fast, k.deviation, k.count), 0u, 0u),
+    );
 }
 
 fn current_at(q: vec2<i32>) -> f32 {
-    return f32(textureLoad(current_ao, clamp(q, vec2(0), vec2<i32>(p.size)-1), 0).x)/255.0;
+    return f32(textureLoad(current_ao, clamp(q, vec2(0), vec2<i32>(p.size) - 1), 0).x) * VISIBILITY_STEP;
+}
+fn working_at(q: vec2<i32>) -> u32 {
+    return textureLoad(current_ao, clamp(q, vec2(0), vec2<i32>(p.size) - 1), 0).x;
 }
 
-@compute @workgroup_size(8,8)
-fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
+// 10x10 tile of current-frame visibility for standalone `resolve` (8x8 wg, 400 B).
+var<workgroup> current_tile: array<f32, 100>;
+// 20x12 packed working-word tile (960 B) + 18x10 denoised tile (720 B) for
+// fused `resolve_from_working` (16x8 workgroup = 4 SIMD groups, 1,680 B LDS).
+var<workgroup> work_tile: array<u32, 240>;
+var<workgroup> fused_tile: array<f32, 180>;
+
+// Low-register single-pixel denoise from `work_tile` (stride 20) for evaluated
+// pixels (`WORKING_UNSET == 0`). Exits immediately on sky pixels.
+fn denoise_eval_at(c: u32) -> f32 {
+    let wc = work_tile[c];
+    if (wc & WORKING_SKY) != 0u {
+        return 1.0;
+    }
+    let wl = work_tile[c - 1u];
+    let wr = work_tile[c + 1u];
+    let wt = work_tile[c - 20u];
+    let wb = work_tile[c + 20u];
+    let center = unpack_edges(wc);
+    let left = unpack_edges(wl);
+    let right = unpack_edges(wr);
+    let top = unpack_edges(wt);
+    let bottom = unpack_edges(wb);
+    let card_words = vec4(wl, wr, wt, wb);
+    let corn_words = vec4(work_tile[c - 21u], work_tile[c - 19u], work_tile[c + 19u], work_tile[c + 21u]);
+    let card_valid = vec4<f32>((card_words & vec4(WORKING_INVALID)) == vec4(0u));
+    let corn_valid = vec4<f32>((corn_words & vec4(WORKING_INVALID)) == vec4(0u));
+    let sym = center * vec4(left.y, right.x, top.w, bottom.z);
+    let edginess = clamp(1.5 - dot(sym, vec4(1.0)), 0.0, 1.0) * (0.5 / 1.5);
+    let eval_card = clamp(sym + edginess, vec4(0.0), vec4(1.0));
+    let w_corn = 0.425 * vec4(
+        eval_card.x * left.z + eval_card.z * top.x,
+        eval_card.z * top.y + eval_card.y * right.z,
+        eval_card.w * bottom.x + eval_card.x * left.w,
+        eval_card.y * right.w + eval_card.w * bottom.y,
+    ) * corn_valid;
+    let w_card = eval_card * card_valid;
+    let ao_c = f32(wc & 255u) / 255.0;
+    let sum = ao_c * 1.2 + dot(w_card, unpack_visibility(card_words)) + dot(w_corn, unpack_visibility(corn_words));
+    let weight = 1.2 + dot(w_card, vec4(1.0)) + dot(w_corn, vec4(1.0));
+    let q8 = min(255u, u32((sum / weight) * 1.5 * 255.0 + 0.5));
+    return f32(q8) * VISIBILITY_STEP;
+}
+// Cardinal-only denoise for checkerboard-unset pixels (`WORKING_UNSET != 0`):
+// skips all corner loads and full neighbor edge unpacks.
+fn denoise_skip_at(c: u32) -> f32 {
+    let wc = work_tile[c];
+    if (wc & WORKING_SKY) != 0u {
+        return 1.0;
+    }
+    return f32(denoise_cardinal_only(
+        wc,
+        work_tile[c - 1u],
+        work_tile[c + 1u],
+        work_tile[c - 20u],
+        work_tile[c + 20u],
+    )) * VISIBILITY_STEP;
+}
+
+fn resolve_samples(
+    id: vec3<u32>,
+    curr: f32,
+    s00: f32, s10: f32, s20: f32,
+    s01: f32,           s21: f32,
+    s02: f32, s12: f32, s22: f32,
+    checker_mode: u32,
+) {
     if any(id.xy >= p.size) { return; }
     let q = vec2<i32>(id.xy);
     let d = textureLoad(depth, q, 0);
-    let curr = current_at(q);
     if d <= 0.0 {
         // The sky keeps nothing (AO-2).
         keep(q, Kept(curr, 1.0, 0.0, 0.0, 0.0));
         return;
     }
-    var moments = vec2(0.0);
-    var slope = vec2(0.0);
-    for (var i = 0u; i < STATISTIC_TAPS; i++) {
-        let offset = vec2(i32(i / 3u) - 1, i32(i % 3u) - 1);
-        let sample = current_at(q + offset);
-        moments += vec2(sample, sample * sample);
-        slope += sample * vec2<f32>(offset);
+    let about_sum = s00 + s10 + s20 + s01 + s21 + s02 + s12 + s22;
+    let about_sq = s00 * s00 + s10 * s10 + s20 * s20
+        + s01 * s01 + s21 * s21
+        + s02 * s02 + s12 * s12 + s22 * s22;
+    let slope = vec2(
+        (s20 + s21 + s22) - (s00 + s01 + s02),
+        (s02 + s12 + s22) - (s00 + s10 + s20),
+    );
+    let about_x = about_sum * 0.125;
+    let about_base = about_sq * 0.125 - dot(slope, slope) / 48.0;
+    let moments = vec2(about_sum + curr, about_sq + curr * curr) * (1.0 / 9.0);
+    // Under checkerboard evaluation, 4 of the 8 neighbors are interpolated from
+    // the other 4, shrinking 8-neighbor spatial variance. Estimate noise
+    // variance from the 4 directly-evaluated neighbors via a zero-curvature
+    // contrast (`E[cross^2 / 4] = sigma^2`):
+    // - mode 1 (corners): `(s00 + s22) - (s20 + s02)` vanishes identically for
+    //   any separable profile `f(x) + g(y)` (linear ramps and straight box/wall
+    //   contact-shadow edges of any curvature).
+    // - mode 2 (cardinals): `(s21 + s01) - (s12 + s10)` vanishes for any linear
+    //   ramp or isotropic curvature `d*(x^2 + y^2)`.
+    var s4 = 0.0;
+    if checker_mode == 1u {
+        let cross = (s00 + s22) - (s20 + s02);
+        s4 = cross * cross * 0.25;
+    } else if checker_mode == 2u {
+        let cross = (s21 + s01) - (s12 + s10);
+        s4 = cross * cross * 0.25;
     }
-    let about = (moments - vec2(curr, curr * curr)) / 8.0;
-    moments /= 9.0;
     let linear_depth = p.depth_unpack.x / (d + p.depth_unpack.y);
-    let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(p.size);
+    let size_f = vec2<f32>(p.size);
     let velocity = textureLoad(motion, q, 0);
-    let previous_uv = uv - velocity.xy + p.jitter_delta;
-    let position = previous_uv * vec2<f32>(p.size) - 0.5;
+    // Avoids the / size * size roundtrip so stationary pixels hit exact integer
+    // coordinates (f == 0) and skip the three zero-weight bilinear taps.
+    let position = vec2<f32>(id.xy) + (p.jitter_delta - velocity.xy) * size_f;
     let base = vec2<i32>(floor(position));
-    let f = fract(position);
-    let weights = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
-    let offsets = array<vec2<i32>, 4>(vec2(0, 0), vec2(1, 0), vec2(0, 1), vec2(1, 1));
+    let f = position - vec2<f32>(base);
     let expected_depth = linear_depth + velocity.z;
     var total = 0.0;
     var accumulated = vec2(0.0);
     var state = vec2(0.0); // (fast, variance)
     if p.reset == 0u && velocity.w > 0.0 && expected_depth > 0.0 {
-        for (var i = 0u; i < REPROJECTION_TAPS; i++) {
-            let at = base + offsets[i];
-            if all(at >= vec2(0)) && all(at < vec2<i32>(p.size)) {
-                let old_depth = textureLoad(previous_depth, at, 0).x;
-                if old_depth > 0.0 && abs(1.0 - expected_depth / old_depth) < DEPTH_THRESHOLD {
-                    let old = kept_at(at, old_depth);
-                    accumulated += vec2(old.visibility, min(old.count + 1.0, MAX_HISTORY)) * weights[i];
-                    state += vec2(old.fast, old.deviation * old.deviation) * weights[i];
-                    total += weights[i];
+        let size_i = vec2<i32>(p.size);
+        if f.x == 0.0 && f.y == 0.0 {
+            if all(base >= vec2(0)) && all(base < size_i) {
+                // Issue depth+chart and visibility reads back-to-back so both
+                // DRAM fetches overlap instead of serializing on the depth test.
+                let dc = textureLoad(previous_depth_chart, base, 0);
+                let old_vis = textureLoad(previous_visibility, base, 0).x;
+                let old_depth = bitcast<f32>(dc.x);
+                if old_depth > 0.0 && abs(old_depth - expected_depth) < DEPTH_THRESHOLD * old_depth {
+                    let s = unpack_state(dc.y);
+                    accumulated = vec2(old_vis, min(s.z + 1.0, MAX_HISTORY));
+                    state = vec2(s.x, s.y * s.y);
+                    total = 1.0;
+                }
+            }
+        } else {
+            let weights = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+            let offsets = array<vec2<i32>, 4>(vec2(0, 0), vec2(1, 0), vec2(0, 1), vec2(1, 1));
+            for (var i = 0u; i < REPROJECTION_TAPS; i++) {
+                let w = weights[i];
+                if w <= 0.0 { continue; }
+                let at = base + offsets[i];
+                if all(at >= vec2(0)) && all(at < size_i) {
+                    let dc = textureLoad(previous_depth_chart, at, 0);
+                    let old_vis = textureLoad(previous_visibility, at, 0).x;
+                    let old_depth = bitcast<f32>(dc.x);
+                    if old_depth > 0.0 && abs(old_depth - expected_depth) < DEPTH_THRESHOLD * old_depth {
+                        let s = unpack_state(dc.y);
+                        accumulated += vec2(old_vis, min(s.z + 1.0, MAX_HISTORY)) * w;
+                        state += vec2(s.x, s.y * s.y) * w;
+                        total += w;
+                    }
                 }
             }
         }
     }
     var value = curr;
     var count = 1.0;
-    var fast = about.x;
+    var fast = about_x;
     var stands = 0.0;
     if total > 0.01 {
         accumulated /= total;
@@ -142,19 +248,149 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
         // history directly against the main accumulated visibility (`accumulated.x`)
         // with no separate `slow` channel, saving 8 B/px (40 -> 32 B/px).
         let kept_frames = accumulated.y - 1.0;
-        fast = mix(state.x, about.x, FAST_RATE);
+        fast = mix(state.x, about_x, FAST_RATE);
         if kept_frames >= ANTILAG_MIN_FRAMES {
             let expected_var = (state.y + VISIBILITY_STEP * VISIBILITY_STEP) * (FAST_RATE / (2.0 - FAST_RATE) + 1.0 / kept_frames);
             let apart = abs(fast - accumulated.x) / sqrt(expected_var);
             let rejected = clamp((apart - ANTILAG_WARNING_SIGMA) / (ANTILAG_ACTION_SIGMA - ANTILAG_WARNING_SIGMA), 0.0, 1.0);
             count = 1.0 + (count - 1.0) * (1.0 - rejected);
-            fast = mix(fast, about.x, rejected);
+            fast = mix(fast, about_x, rejected);
         }
         value = mix(accumulated.x, curr, 1.0 / count);
         stands = (count - 1.0) / kept_frames;
     }
-    let reference = mix(about.x, accumulated.x, stands);
-    let scatter = max(0.0, about.y - 2.0 * about.x * reference + reference * reference - dot(slope, slope) / 48.0);
+    let reference = mix(about_x, accumulated.x, stands);
+    let scatter = max(max(0.0, about_base - 2.0 * about_x * reference + reference * reference), s4);
     let variance = mix(state.y, scatter, 1.0 / count);
     keep(q, Kept(value, count, linear_depth, fast, sqrt(variance)));
+}
+
+@compute @workgroup_size(8, 8)
+fn resolve(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let tile_origin = vec2<i32>(wid.xy * 8u) - vec2(1, 1);
+    let tid = lid.y * 8u + lid.x;
+    let t0 = vec2<i32>(i32(tid % 10u), i32(tid / 10u));
+    current_tile[tid] = current_at(tile_origin + t0);
+    if tid < 36u {
+        let idx2 = tid + 64u;
+        let t1 = vec2<i32>(i32(idx2 % 10u), i32(idx2 / 10u));
+        current_tile[idx2] = current_at(tile_origin + t1);
+    }
+    workgroupBarrier();
+    let row0 = lid.y * 10u + lid.x;
+    let row1 = row0 + 10u;
+    let row2 = row1 + 10u;
+    resolve_samples(
+        id,
+        current_tile[row1 + 1u],
+        current_tile[row0], current_tile[row0 + 1u], current_tile[row0 + 2u],
+        current_tile[row1],                          current_tile[row1 + 2u],
+        current_tile[row2], current_tile[row2 + 1u], current_tile[row2 + 2u],
+        0u,
+    );
+}
+
+// Fused XeGTAO spatial denoise + DiligentFX/ReBLUR temporal accumulation:
+// 16x8 workgroup (4 SIMD groups) loads a 20x12 tile of packed working words
+// (960 B) into LDS, runs bilateral denoise over the inner 18x10 tile (720 B),
+// then runs temporal accumulation without writing or re-reading an intermediate
+// denoised texture.
+@compute @workgroup_size(16, 8)
+fn resolve_from_working(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let tile_origin = vec2<i32>(i32(wid.x * 16u) - 2, i32(wid.y * 8u) - 2);
+    let tid = lid.y * 16u + lid.x;
+    if CHECKERBOARD {
+        // 10x12 = 120 packed horizontal pairs cover the 20x12 tile in one
+        // global load per thread (halving `working` read bandwidth).
+        if tid < 120u {
+            let px = tid % 10u;
+            let py = tid / 10u;
+            let max_x = i32(p.size.x) - 1;
+            let y = clamp(tile_origin.y + i32(py), 0, i32(p.size.y) - 1);
+            let x0 = tile_origin.x + i32(px * 2u);
+            let x1 = x0 + 1;
+            let dst = py * 20u + px * 2u;
+            if x0 >= 0 && x1 <= max_x {
+                let pair = textureLoad(current_ao, vec2(x0 >> 1, y), 0).x;
+                work_tile[dst] = unpack_checker_side(pair, 0u);
+                work_tile[dst + 1u] = unpack_checker_side(pair, 1u);
+            } else {
+                let cx0 = clamp(x0, 0, max_x);
+                let cx1 = clamp(x1, 0, max_x);
+                let p0 = textureLoad(current_ao, vec2(cx0 >> 1, y), 0).x;
+                let p1 = textureLoad(current_ao, vec2(cx1 >> 1, y), 0).x;
+                work_tile[dst] = unpack_checker_side(p0, u32(cx0 & 1));
+                work_tile[dst + 1u] = unpack_checker_side(p1, u32(cx1 & 1));
+            }
+        }
+        workgroupBarrier();
+        // 9x10 = 90 horizontal pixel pairs in the 18x10 inner tile. On every
+        // interior pair one pixel is evaluated and the other is unset, so all
+        // lanes execute `denoise_eval_at` then `denoise_skip_at` in lockstep.
+        if tid < 90u {
+            let px = tid % 9u;
+            let py = tid / 9u;
+            let c0 = (py + 1u) * 20u + (px * 2u + 1u);
+            let c1 = c0 + 1u;
+            let p0_unset = (work_tile[c0] & WORKING_UNSET) != 0u;
+            let c_eval = select(c0, c1, p0_unset);
+            let c_other = select(c1, c0, p0_unset);
+            var v_eval = 1.0;
+            if (work_tile[c_eval] & WORKING_UNSET) != 0u {
+                v_eval = denoise_skip_at(c_eval);
+            } else {
+                v_eval = denoise_eval_at(c_eval);
+            }
+            var v_other = 1.0;
+            if (work_tile[c_other] & WORKING_UNSET) != 0u {
+                v_other = denoise_skip_at(c_other);
+            } else {
+                v_other = denoise_eval_at(c_other);
+            }
+            let out_idx = py * 18u + px * 2u;
+            fused_tile[out_idx] = select(v_eval, v_other, p0_unset);
+            fused_tile[out_idx + 1u] = select(v_other, v_eval, p0_unset);
+        }
+    } else {
+        let i0 = tid;
+        work_tile[i0] = working_at(tile_origin + vec2<i32>(i32(i0 % 20u), i32(i0 / 20u)));
+        if tid < 112u {
+            let i1 = tid + 128u;
+            work_tile[i1] = working_at(tile_origin + vec2<i32>(i32(i1 % 20u), i32(i1 / 20u)));
+        }
+        workgroupBarrier();
+        if tid < 90u {
+            let px = tid % 9u;
+            let py = tid / 9u;
+            let c0 = (py + 1u) * 20u + (px * 2u + 1u);
+            let out_idx = py * 18u + px * 2u;
+            fused_tile[out_idx] = denoise_eval_at(c0);
+            fused_tile[out_idx + 1u] = denoise_eval_at(c0 + 1u);
+        }
+    }
+    workgroupBarrier();
+    let row0 = lid.y * 18u + lid.x;
+    let row1 = row0 + 18u;
+    let row2 = row1 + 18u;
+    var checker_mode = 0u;
+    if CHECKERBOARD {
+        let wc_idx = (lid.y + 2u) * 20u + (lid.x + 2u);
+        checker_mode = select(1u, 2u, (work_tile[wc_idx] & WORKING_UNSET) != 0u);
+    }
+    resolve_samples(
+        id,
+        fused_tile[row1 + 1u],
+        fused_tile[row0], fused_tile[row0 + 1u], fused_tile[row0 + 2u],
+        fused_tile[row1],                        fused_tile[row1 + 2u],
+        fused_tile[row2], fused_tile[row2 + 1u], fused_tile[row2 + 2u],
+        checker_mode,
+    );
 }

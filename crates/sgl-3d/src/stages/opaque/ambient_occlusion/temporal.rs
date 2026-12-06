@@ -18,19 +18,16 @@ struct Params {
     reset: u32,
     padding: u32,
 }
-/// What a frame keeps of each pixel, in the formats its three targets take
-/// (`Kept` in temporal.wgsl): the accumulated visibility, which is also the
-/// stage's output, the receiver's view depth, and the packed ReBLUR
-/// fast-history anti-lag state (`fast`, `deviation`, `count` in `R32Uint`).
-/// Twelve bytes a pixel (24 B/px for the pair).
+/// What a frame keeps of each pixel, in the formats its two targets take
+/// (`Kept` in temporal.wgsl): the accumulated visibility (`R32Float`), which is
+/// also the stage's output, and the packed `(view_depth_bits, anti_lag_chart)`
+/// pair (`Rg32Uint`). Twelve bytes a pixel (24 B/px for the pair).
 const VISIBILITY_FORMAT: wgpu::TextureFormat = AMBIENT_VISIBILITY_FORMAT;
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
-const CHART_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
+const DEPTH_CHART_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
 /// One half of the history pair.
 struct History {
     visibility: wgpu::TextureView,
-    depth: wgpu::TextureView,
-    chart: wgpu::TextureView,
+    depth_chart: wgpu::TextureView,
 }
 struct Targets {
     size: [u32; 2],
@@ -38,9 +35,22 @@ struct Targets {
     /// The half the last encoded frame wrote.
     current: usize,
 }
+static TEMPORAL_MODULE: crate::shading::Module = crate::shading::Module {
+    name: "ao_temporal",
+    source: sgl_post_fx::embed_wgsl!("temporal.wgsl"),
+    deps: &[&super::XE_GTAO_KERNELS, &super::AO_WORKING],
+};
+
 pub(super) struct Temporal {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pipeline: wgpu::ComputePipeline,
+    /// Fused denoise + temporal pipelines sharing `fused_groups`'s explicit
+    /// layout: `[0]` full-rate (Low / tiny), `[1]` packed checkerboard
+    /// (Medium / High / Ultra >= 16px).
+    fused_pipelines: [wgpu::ComputePipeline; 2],
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     groups: [CachedGroup; 2],
+    fused_groups: [CachedGroup; 2],
     params: wgpu::Buffer,
     targets: Option<Targets>,
     /// The run, quality and radius of the last finished frame's
@@ -52,23 +62,127 @@ impl Temporal {
     /// resize replaced (#1007); the next frame that runs it makes them
     /// again.
     pub fn forget_inputs(&mut self) {
+        #[cfg(all(test, not(target_arch = "wasm32")))]
         self.groups.iter_mut().for_each(CachedGroup::forget);
+        self.fused_groups.iter_mut().for_each(CachedGroup::forget);
     }
 
     pub fn new(creator: &Creator<'_>) -> Creation<Self> {
         let device = creator.device();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("AO temporal accumulation"),
-            source: wgpu::ShaderSource::Wgsl(sgl_post_fx::embed_wgsl!("temporal.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(crate::shading::compose(&[&TEMPORAL_MODULE]).into()),
         });
-        let pipeline = creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("AO temporal accumulation"),
-            layout: None,
-            module: &module,
-            entry_point: Some("resolve"),
-            compilation_options: Default::default(),
-            cache: None,
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("AO temporal bind group layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<Params>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: VISIBILITY_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: DEPTH_CHART_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
         });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("AO temporal pipeline layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let make_fused = |label, checkerboard: bool| {
+            let constants = [("CHECKERBOARD", f64::from(u8::from(checkerboard)))];
+            creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some("resolve_from_working"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &constants,
+                    zero_initialize_workgroup_memory: true,
+                },
+                cache: None,
+            })
+        };
+        let fused = Creation::array([
+            make_fused("AO fused denoise + temporal (full)", false),
+            make_fused("AO fused denoise + temporal (checkerboard)", true),
+        ]);
         let params = crate::counters::buffer(
             device,
             &wgpu::BufferDescriptor {
@@ -78,14 +192,40 @@ impl Temporal {
                 mapped_at_creation: false,
             },
         );
-        // Its groups' layout is the pipeline's, so they are made once it is.
-        pipeline.map(|pipeline| Self {
-            groups: std::array::from_fn(|_| CachedGroup::new(pipeline.get_bind_group_layout(0))),
-            pipeline,
-            params,
-            targets: None,
-            history: Kept::default(),
-        })
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        {
+            let pipeline = creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("AO temporal accumulation"),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some("resolve"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            pipeline
+                .zip(fused)
+                .map(move |(pipeline, fused_pipelines)| Self {
+                    groups: std::array::from_fn(|_| CachedGroup::new(bind_group_layout.clone())),
+                    fused_groups: std::array::from_fn(|_| {
+                        CachedGroup::new(bind_group_layout.clone())
+                    }),
+                    pipeline,
+                    fused_pipelines,
+                    params,
+                    targets: None,
+                    history: Kept::default(),
+                })
+        }
+        #[cfg(not(all(test, not(target_arch = "wasm32"))))]
+        {
+            fused.map(move |fused_pipelines| Self {
+                fused_groups: std::array::from_fn(|_| CachedGroup::new(bind_group_layout.clone())),
+                fused_pipelines,
+                params,
+                targets: None,
+                history: Kept::default(),
+            })
+        }
     }
     /// Settles the last render's history: see `Kept::settle`.
     pub fn settle(&mut self, finished: bool) {
@@ -107,10 +247,13 @@ impl Temporal {
         targets
             .history
             .iter()
-            .flat_map(|half| [&half.visibility, &half.depth, &half.chart])
+            .flat_map(|half| [&half.visibility, &half.depth_chart])
             .map(texel)
             .sum()
     }
+    /// Encodes temporal accumulation from pre-denoised `0..255` visibility
+    /// (used directly by temporal unit tests).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -124,6 +267,48 @@ impl Temporal {
         quality: AmbientOcclusionQuality,
         radius: f32,
         timing: Option<&crate::timing::GpuTiming>,
+    ) {
+        self.encode_inner(
+            device, queue, encoder, ao, depth, motion, history, quality, radius, timing, false,
+        );
+    }
+
+    /// Encodes fused spatial XeGTAO denoise + temporal accumulation directly
+    /// from `main_pass`'s packed `working` buffer, eliminating the separate
+    /// denoise pass and intermediate `output` texture roundtrip.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_from_working(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        working: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        motion: &wgpu::TextureView,
+        history: HistoryFrame,
+        quality: AmbientOcclusionQuality,
+        radius: f32,
+        timing: Option<&crate::timing::GpuTiming>,
+    ) {
+        self.encode_inner(
+            device, queue, encoder, working, depth, motion, history, quality, radius, timing, true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        motion: &wgpu::TextureView,
+        history: HistoryFrame,
+        quality: AmbientOcclusionQuality,
+        radius: f32,
+        timing: Option<&crate::timing::GpuTiming>,
+        fused: bool,
     ) {
         let size = [depth.texture().width(), depth.texture().height()];
         let resized = self.targets.as_ref().is_none_or(|t| t.size != size);
@@ -141,8 +326,7 @@ impl Temporal {
                 size,
                 history: std::array::from_fn(|_| History {
                     visibility: make("AO accumulated visibility", VISIBILITY_FORMAT),
-                    depth: make("AO history depth", DEPTH_FORMAT),
-                    chart: make("AO history chart", CHART_FORMAT),
+                    depth_chart: make("AO history depth+chart", DEPTH_CHART_FORMAT),
                 }),
                 current: 0,
             });
@@ -174,28 +358,46 @@ impl Temporal {
         let t = self.targets.as_mut().unwrap();
         t.current = current;
         let (previous, kept) = (&t.history[1 - current], &t.history[current]);
-        let group = self.groups[current].get(
+        let checkerboard = super::use_checkerboard(size, quality);
+        let (pipeline, cached, label) = if fused {
+            (
+                &self.fused_pipelines[usize::from(checkerboard)],
+                &mut self.fused_groups[current],
+                "AO fused denoise + temporal accumulation",
+            )
+        } else {
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            {
+                (
+                    &self.pipeline,
+                    &mut self.groups[current],
+                    "AO temporal accumulation",
+                )
+            }
+            #[cfg(not(all(test, not(target_arch = "wasm32"))))]
+            {
+                unreachable!("non-fused temporal resolve is test-only")
+            }
+        };
+        let group = cached.get(
             device,
-            "AO temporal accumulation",
+            label,
             &[
                 (0, self.params.as_entire_binding()),
-                super::texture_entry(1, ao),
+                super::texture_entry(1, input),
                 super::texture_entry(2, depth),
                 super::texture_entry(3, motion),
                 super::texture_entry(4, &previous.visibility),
-                super::texture_entry(5, &previous.depth),
-                super::texture_entry(6, &previous.chart),
-                super::texture_entry(7, &kept.visibility),
-                super::texture_entry(8, &kept.depth),
-                super::texture_entry(9, &kept.chart),
+                super::texture_entry(5, &previous.depth_chart),
+                super::texture_entry(6, &kept.visibility),
+                super::texture_entry(7, &kept.depth_chart),
             ],
         );
-        super::dispatch(
-            encoder,
-            &self.pipeline,
-            group,
-            size.map(|s| s.div_ceil(8)),
-            timing,
-        );
+        let workgroups = if fused {
+            [size[0].div_ceil(16), size[1].div_ceil(8)]
+        } else {
+            size.map(|s| s.div_ceil(8))
+        };
+        super::dispatch(encoder, pipeline, group, workgroups, timing);
     }
 }
