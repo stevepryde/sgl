@@ -19,6 +19,10 @@ struct TracedParams {
  reduced:vec4<f32>,
  // The camera's position in xyz.
  eye:vec4<f32>,
+ // Fast linear depth unpack: `(z * x + y) / (z * z + w)` whenever `z != 0 || w != 0`
+ // (every non-oblique perspective or orthographic projection), else fallback to
+ // `traced_linear_depth(traced_position(uv, z))`.
+ depth_unpack:vec4<f32>,
  // Frames since the stage's history restarted; 0 restarts every slot.
  frame:u32,
  // Turns the rays' draws on the lights from frame to frame.
@@ -36,7 +40,15 @@ struct TracedParams {
  // Previous-minus-current raster jitter in +y-down UV space, aligning the
  // disocclusion depth read with the previous frame's jittered depth grid.
  jitter_delta:vec2<f32>,
- padding:vec2<f32>,
+ // Precomputed 2D Sobol (0, 2) temporal shift for `seed` (CPU-computed once per frame).
+ sobol:vec2<u32>,
+ // Bitmask of slots holding a light (bits 0..15).
+ active_slots:u32,
+ // Bitmask of words (layers 0..3) holding at least one light.
+ active_words:u32,
+ // Index of the directional light with DIRECTIONAL_LIGHT_SHADOW, or 2 for none.
+ directional_light:u32,
+ padding:u32,
 }
 // The linear depth a texel the G-buffer drew nothing at records, which no
 // receiver holds under any projection. A receiver's linear depth says
@@ -71,11 +83,11 @@ fn traced_block_pixel(q:vec2<u32>,index:u32)->vec2<u32> {
 // surface it holds (traced_trace.wgsl traced_block_choice), pixel 2q but
 // where that holds no receiver or the block holds a feature in front that
 // the even pixels miss, whose index in the block the trace records in the
-// fourth component of the texel's half-resolution normals, `record`. Its
+// fourth component of the texel's half-resolution normal, `record`. Its
 // rays leave each pixel of that surface in its block in turn
 // (traced_block_turn), the pixel it stands for in a restart's frame.
 fn traced_texel_pixel(q:vec2<u32>,record:vec4<f32>)->vec2<u32> {
- return traced_block_pixel(q,u32(record.w));
+ return traced_block_pixel(q,u32(round(record.w)));
 }
 // Wicked's globals.hlsli reconstruct_position: the world position of the
 // G-buffer's device depth `z` at full-resolution `uv`.
@@ -87,6 +99,17 @@ fn traced_position(uv:vec2<f32>,z:f32)->vec3<f32> {
 // projection.
 fn traced_linear_depth(position:vec3<f32>)->f32 {
  return -(traced.view*vec4(position,1.)).z;
+}
+// Metres along the camera's view axis for G-buffer device depth `z` at
+// full-resolution `pixel`: uses the exact 3-instruction projection unpack
+// for every non-oblique perspective or orthographic camera, falling back
+// to full matrix unprojection otherwise.
+fn traced_depth_to_linear(pixel:vec2<u32>,z:f32)->f32 {
+ let du=traced.depth_unpack;
+ if du.z!=0. || du.w!=0. {
+  return (z*du.x+du.y)/(z*du.z+du.w);
+ }
+ return traced_linear_depth(traced_position((vec2<f32>(pixel)+.5)*traced.full.zw,z));
 }
 // The view's extent under a projection whose view rays are parallel
 // (TracedParams.depth_motion 0, orthographic): the smaller of its width and
@@ -135,19 +158,7 @@ const TRACED_CHANNEL_SHIFTS:vec4<u32>=vec4(0u,8u,16u,24u);
 fn traced_unpack(word:u32)->vec4<f32> {
  return vec4<f32>((vec4(word)>>TRACED_CHANNEL_SHIFTS)&vec4(0xffu))/255.;
 }
-// A texel's four words' slots, word w's in column w.
-fn traced_unpack_words(words:vec4<u32>)->mat4x4<f32> {
- return mat4x4(traced_unpack(words.x),traced_unpack(words.y),traced_unpack(words.z),traced_unpack(words.w));
-}
 fn traced_pack(visibility:vec4<f32>)->u32 {
  let bytes=vec4<u32>(round(saturate(visibility)*255.))<<TRACED_CHANNEL_SHIFTS;
  return bytes.x|bytes.y|bytes.z|bytes.w;
-}
-// `words` with slot `slot`'s visibility, which they held as zero, set to
-// `visibility`.
-fn traced_store(words:vec4<u32>,slot:u32,visibility:f32)->vec4<u32> {
- var stored=words;
- let word=shadow_mask_layer(slot);
- stored[word]|=traced_pack(select(vec4(0.),vec4(visibility),shadow_mask_layer_slots(word)==vec4(slot)));
- return stored;
 }

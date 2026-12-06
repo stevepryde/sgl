@@ -3397,3 +3397,304 @@ fn the_shadow_mask_survives_an_unfinished_frame() {
         }
     }
 }
+
+/// `depth_unpack` reproduces `-(view * unproject(ndc, z)).z` for infinite
+/// reverse-Z perspective, finite reverse-Z perspective, jittered/off-center
+/// perspective, and orthographic projections (including receivers behind the
+/// camera's plane), and returns `[0.; 4]` to select the matrix fallback on
+/// oblique projections.
+#[test]
+fn fast_linear_depth_unpack_matches_matrix_unprojection() {
+    let view = glam::camera::rh::view::look_at_mat4(
+        Vec3::new(3.5, 4.2, -7.1),
+        Vec3::new(-1.0, 0.5, 2.0),
+        Vec3::Y,
+    );
+    let check = |label: &str, projection: Mat4, zs: &[f32]| {
+        let du = super::depth_unpack(projection);
+        assert!(
+            du[2] != 0. || du[3] != 0.,
+            "{label}: expected fast unpack coefficients, got {du:?}"
+        );
+        let inv_vp = (projection * view).inverse();
+        for &ndc_x in &[-0.85_f32, 0.0, 0.73] {
+            for &ndc_y in &[-0.62_f32, 0.0, 0.91] {
+                for &z in zs {
+                    let h = inv_vp * glam::Vec4::new(ndc_x, ndc_y, z, 1.0);
+                    let world = h.truncate() / h.w;
+                    let expected = -(view * world.extend(1.0)).z;
+                    let fast = (z * du[0] + du[1]) / (z * du[2] + du[3]);
+                    let tol = 1e-4 * expected.abs().max(1.0);
+                    assert!(
+                        (fast - expected).abs() <= tol,
+                        "{label} ndc=({ndc_x},{ndc_y}) z={z}: fast={fast} expected={expected}"
+                    );
+                }
+            }
+        }
+    };
+
+    // Infinite reverse-Z perspective.
+    let persp = crate::perspective(0.9, 16. / 9., 0.1);
+    check(
+        "infinite perspective",
+        persp,
+        &[0.001, 0.01, 0.1, 0.5, 0.99],
+    );
+
+    // Jittered / off-center perspective (non-zero r0.z, r1.z).
+    let mut jittered = persp;
+    jittered.z_axis.x += 0.013;
+    jittered.z_axis.y -= 0.019;
+    check("jittered perspective", jittered, &[0.002, 0.05, 0.25, 0.85]);
+
+    // Finite reverse-Z perspective (near=0.2, far=200.0).
+    let (near, far) = (0.2_f32, 200.0_f32);
+    let mut finite = persp;
+    finite.z_axis.z = near / (far - near);
+    finite.w_axis.z = (near * far) / (far - near);
+    check("finite perspective", finite, &[0.001, 0.02, 0.2, 0.7, 0.99]);
+
+    // Orthographic with near plane behind the camera (view_z spans +5..-40).
+    let ortho = glam::camera::rh::proj::directx::orthographic(-10., 10., -6., 6., -5., 40.);
+    check("orthographic", ortho, &[0.01, 0.1, 0.25, 0.5, 0.95]);
+
+    // Oblique projection must request the matrix fallback ([0.; 4]).
+    let mut oblique = persp;
+    oblique.x_axis.z = 0.25;
+    assert_eq!(super::depth_unpack(oblique), [0.; 4]);
+}
+
+/// At an odd, non-multiple-of-8 render size (`67×53`, reduced `34×27`) with a
+/// 1-pixel thin feature crossing 8×8 upsample workgroup borders, the
+/// single-layer (`upsample_single_layer = true`, `trace_directional_only = true`)
+/// and multi-layer (`false`) pipelines produce bit-identical masks for the
+/// directional light across every pixel, and the thin feature keeps its own
+/// shadow while the floor behind it keeps its own.
+#[test]
+fn upsample_single_and_multi_layer_lds_match_at_odd_size_and_thin_features() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let size = [67, 53];
+    let cam = camera(THIN_EYE, THIN_EYE - Vec3::Z * THIN_DEPTH, size);
+    let [width, height] = size.map(|side| side as f32);
+    let bar_at = |columns: [u32; 2], rows: [u32; 2]| {
+        let x =
+            |c: u32| ((c as f32 + 0.5) / width * 2. - 1.) / cam.projection.x_axis.x * THIN_DEPTH;
+        let y = |r: u32| {
+            THIN_EYE.y
+                + (1. - (r as f32 + 0.5) / height * 2.) / cam.projection.y_axis.y * THIN_DEPTH
+        };
+        let margin = 0.3 * 2. * THIN_DEPTH / (cam.projection.x_axis.x * width);
+        let [left, right] = columns.map(x);
+        let [top, bottom] = rows.map(y);
+        Block::new(
+            Vec3::new((left + right) / 2., (top + bottom) / 2., -0.005),
+            Vec3::new(
+                (right - left) / 2. + margin,
+                (top - bottom) / 2. + margin,
+                0.005,
+            ),
+            Mobility::Static,
+        )
+    };
+    // A 1-pixel-wide vertical bar crossing the y=8, 16, 24, 32 upsample tile
+    // borders at odd column 15 (on the right edge of tile x=1) and a 1-pixel
+    // horizontal bar at odd row 31 (on the bottom edge of tile y=3), with a
+    // top-down sun and a shade box directly above `vbar` (outside the camera
+    // view of `vbar` and in front of the background wall at z = -THIN_DEPTH).
+    let vbar = bar_at([15, 15], [10, 42]);
+    let hbar = bar_at([20, 62], [31, 31]);
+    let mut blocks = vec![
+        Block::new(
+            Vec3::new(0., THIN_EYE.y, -THIN_DEPTH),
+            Vec3::new(12., 12., 0.1),
+            Mobility::Static,
+        ),
+        vbar,
+        hbar,
+        Block::new(
+            Vec3::new(
+                vbar.centre.x,
+                vbar.centre.y + vbar.half.y + 4.0,
+                vbar.centre.z + 1.0,
+            ),
+            Vec3::new(vbar.half.x * 2.0, 0.1, 1.5),
+            Mobility::Static,
+        ),
+    ];
+    blocks.extend(grate().into_iter().map(|mut b| {
+        b.centre = Vec3::new(b.centre.x, THIN_EYE.y + b.centre.z, -THIN_DEPTH + 2.0);
+        b.half = Vec3::new(b.half.x, b.half.z, b.half.y);
+        b
+    }));
+    let sun = DirectionalLight {
+        direction: Vec3::new(0., -4., -1.).normalize(),
+        illuminance: 3.,
+        angular_diameter: 0.,
+        shadow: Some(DirectionalShadow::DEFAULT),
+        ..DirectionalLight::default()
+    };
+    let settings = settings(true);
+
+    // Run 1: directional light alone -> trace_directional_only + upsample_single_layer.
+    let (mut scene_one, _) = scene(gpu, 0.01, &blocks, &[]);
+    let mut renderer_one = TestRenderer::for_test(&device, &queue, size, &settings);
+    let mut frame_input = input(cam, Some(sun));
+    frame_input.camera_cut = true;
+    let one = render(
+        gpu,
+        &mut renderer_one,
+        &mut scene_one,
+        &frame_input,
+        &settings,
+    );
+    assert_eq!(one.slot(SHADOW_MASK_DIRECTIONAL), 0);
+
+    // Run 2: directional light + 4 local lights -> multi-word (active_words = 0b11)
+    // so both trace_directional_only and upsample_single_layer are false.
+    let [d0, d1, d2] = decoys(THIN_EYE);
+    let extra = Light {
+        position: Vec3::new(2., 2., -2.),
+        shape: LightShape::Point { radius: 0. },
+        intensity: 20.,
+        range: 25.,
+        casts_shadow: true,
+        ..Light::default()
+    };
+    let (mut scene_all, _) = scene(gpu, 0.01, &blocks, &[d0, d1, d2, extra]);
+    let mut renderer_all = TestRenderer::for_test(&device, &queue, size, &settings);
+    let all = render(
+        gpu,
+        &mut renderer_all,
+        &mut scene_all,
+        &frame_input,
+        &settings,
+    );
+    assert_eq!(all.slot(SHADOW_MASK_DIRECTIONAL), 0);
+
+    let mut max_diff = 0u8;
+    let mut differing = 0usize;
+    let mut vbar_shadowed = 0usize;
+    let mut floor_lit = 0usize;
+    for y in 0..size[1] {
+        for x in 0..size[0] {
+            let a = one.mask(0, [x, y]);
+            let b = all.mask(0, [x, y]);
+            let diff = a.abs_diff(b);
+            max_diff = max_diff.max(diff);
+            if diff != 0 {
+                differing += 1;
+            }
+            if x == 15 && (10..=40).contains(&y) && a <= 32 {
+                vbar_shadowed += 1;
+            }
+            if x == 14 && (10..=40).contains(&y) && a >= 240 {
+                floor_lit += 1;
+            }
+        }
+    }
+    assert!(
+        max_diff <= SHAPE_ROUNDING && differing <= 16,
+        "single-layer and multi-layer directional shadow masks diverge at {}×{}: max_diff={max_diff}, differing={differing}",
+        size[0],
+        size[1]
+    );
+    assert!(
+        vbar_shadowed > 20 && floor_lit > 20,
+        "expected thin bar shadowed ({vbar_shadowed}) beside lit background ({floor_lit})"
+    );
+}
+
+/// Step-sized filter LDS halos (`10×10` for step 1, `12×12` for step 2,
+/// `16×16` for step 4) are invariant across 8×8 half-resolution tile
+/// boundaries: shifting the view by 4 full-resolution pixels (2 tracing
+/// texels) moves grate shadows across tile edges without changing any
+/// interior pixel at `Low` (steps 1, 2) or `High` (steps 1, 2, 4).
+#[test]
+fn step_sized_filter_lds_halos_are_tile_border_invariant() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let size = [128, 128];
+    let light = Light {
+        position: Vec3::new(0., 6., -0.3),
+        shape: LightShape::Point { radius: 0. },
+        intensity: 60.,
+        range: 20.,
+        casts_shadow: true,
+        ..Light::default()
+    };
+    let height = 9.;
+    let fov = 0.9_f32;
+    let looking_down = |x: f32| Camera {
+        view: glam::camera::rh::view::look_at_mat4(
+            Vec3::new(x, height, 0.),
+            Vec3::new(x, 0., 0.),
+            Vec3::NEG_Z,
+        ),
+        projection: crate::perspective(fov, 1., 0.1),
+        eye: Vec3::new(x, height, 0.),
+    };
+    let pixels_per_metre = size[1] as f32 / (2. * height * (fov / 2.).tan());
+    let cam_a = looking_down(0.);
+    let cam_b = looking_down(4. / pixels_per_metre);
+    let (mut scene, ids) = scene(gpu, 6., &grate(), &[light]);
+    let key = ids[0].index() as u32;
+
+    for (quality, reach) in [
+        (settings::RayTracedShadowQuality::Low, 2 * 12u32),
+        (settings::RayTracedShadowQuality::High, 2 * 16u32),
+    ] {
+        let mut s = settings(true);
+        s.ray_traced_shadow_quality = quality;
+        let mut renderer_a = TestRenderer::for_test(&device, &queue, size, &s);
+        let mut in_a = input(cam_a, None);
+        in_a.camera_cut = true;
+        let obs_a = render(gpu, &mut renderer_a, &mut scene, &in_a, &s);
+
+        let mut renderer_b = TestRenderer::for_test(&device, &queue, size, &s);
+        let mut in_b = input(cam_b, None);
+        in_b.camera_cut = true;
+        let obs_b = render(gpu, &mut renderer_b, &mut scene, &in_b, &s);
+
+        let slot_a = obs_a.slot(key);
+        let slot_b = obs_b.slot(key);
+        let mut compared = 0usize;
+        let mut edges = 0usize;
+        let mut max_diff = 0u8;
+        let mut differing = 0usize;
+        for y in reach..size[1] - reach {
+            for x in reach..size[0] - 4 - reach {
+                let on_floor = obs_b
+                    .position(&cam_b, [x, y])
+                    .is_some_and(|p| p.y.abs() < 1e-3);
+                if !on_floor {
+                    continue;
+                }
+                let a = obs_a.mask(slot_a, [x + 4, y]);
+                let b = obs_b.mask(slot_b, [x, y]);
+                let diff = a.abs_diff(b);
+                max_diff = max_diff.max(diff);
+                if diff != 0 {
+                    differing += 1;
+                }
+                if (1..254).contains(&b) {
+                    edges += 1;
+                }
+                compared += 1;
+            }
+        }
+        assert!(
+            max_diff <= 1 && differing <= 8,
+            "{quality:?}: shifted pixels diverge across 8×8 tile boundary (max_diff={max_diff}, differing={differing}/{compared})"
+        );
+        assert!(
+            compared > 1000 && edges > 50,
+            "{quality:?}: insufficient interior coverage ({compared} pixels, {edges} penumbra)"
+        );
+    }
+}

@@ -211,15 +211,14 @@ struct WordTargets {
 impl WordTargets {
     fn new(device: &wgpu::Device, reduced: [u32; 2], word: usize) -> Self {
         let [width, height] = reduced;
-        let words = wgpu::TextureFormat::Rgba32Uint;
-        let half = |label| texture(device, label, reduced, 1, words);
+        let half = |label| texture(device, label, reduced, 4, wgpu::TextureFormat::R32Uint);
         Self {
             metadata: texture(
                 device,
                 "ray-traced shadow tile metadata",
                 [width.div_ceil(8), height.div_ceil(8)],
                 1,
-                words,
+                wgpu::TextureFormat::Rgba32Uint,
             ),
             history: [0, 1].map(|_| half("ray-traced shadow denoise history")),
             moments: [0, 1].map(|_| {
@@ -275,8 +274,8 @@ impl Targets {
                 device,
                 "ray-traced shadow denoise scratch",
                 reduced,
-                1,
-                wgpu::TextureFormat::Rgba32Uint,
+                4,
+                wgpu::TextureFormat::R32Uint,
             ),
             words: Default::default(),
             idle: [0; WORDS],

@@ -25,29 +25,20 @@ fn traced_denoise_linear_depth(p:vec2<u32>)->f32 {
 fn traced_denoise_record(p:vec2<u32>)->vec4<f32> {
  return textureLoad(denoise_normal,min(p,vec2<u32>(traced.reduced.xy)-1u),0);
 }
-// A texel of the denoiser's scratch (denoise.rs `WordTargets::scratch`):
-// a word's four slots' mean and variance, a slot a channel, the mean its
-// low half and the variance its high (pack2x16float), as Wicked keeps a
-// light's in R16G16; the passes' lanes (traced_denoise_lanes_*.wgsl) are
-// its first channels, and one lane leaves the others zero.
+fn traced_denoise_normal(record:vec4<f32>)->vec3<f32> {
+ return record.xyz;
+}
+// A texel of the denoiser's scratch (denoise.rs `Targets::scratch` /
+// `WordTargets::history`): four R32Uint layers, one per slot of the word,
+// each holding pack2x16float(mean, variance). One-lane programs touch only
+// layer 0 (4 bytes/texel).
 struct TracedDenoiseScratch {
  mean:FfxDnsrFloat,
  variance:FfxDnsrFloat,
 }
-fn traced_denoise_pack(mean_lanes:FfxDnsrFloat,variance_lanes:FfxDnsrFloat)->vec4<u32> {
- let mean=ffx_dnsr_float_texel(mean_lanes);
- let variance=ffx_dnsr_float_texel(variance_lanes);
- return vec4(
-  pack2x16float(vec2(mean.x,variance.x)),
-  pack2x16float(vec2(mean.y,variance.y)),
-  pack2x16float(vec2(mean.z,variance.z)),
-  pack2x16float(vec2(mean.w,variance.w)),
- );
+fn traced_denoise_pack(mean_lanes:FfxDnsrFloat,variance_lanes:FfxDnsrFloat)->FfxDnsrUint {
+ return ffx_dnsr_pack_scratch(mean_lanes,variance_lanes);
 }
-fn traced_denoise_unpack(words:vec4<u32>)->TracedDenoiseScratch {
- let x=unpack2x16float(words.x);
- let y=unpack2x16float(words.y);
- let z=unpack2x16float(words.z);
- let w=unpack2x16float(words.w);
- return TracedDenoiseScratch(ffx_dnsr_float(vec4(x.x,y.x,z.x,w.x)),ffx_dnsr_float(vec4(x.y,y.y,z.y,w.y)));
+fn traced_denoise_unpack(words:FfxDnsrUint)->TracedDenoiseScratch {
+ return TracedDenoiseScratch(ffx_dnsr_unpack_mean(words),ffx_dnsr_unpack_variance(words));
 }

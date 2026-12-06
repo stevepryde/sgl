@@ -33,12 +33,12 @@
 override filter_step:u32;
 override filter_final:bool;
 override filter_write_cleared:bool;
-// The tracing pixels' shading normals the trace writes.
+// The tracing pixels' packed shading normals the trace writes.
 @group(0) @binding(1) var denoise_normal:texture_2d<f32>;
 @group(0) @binding(2) var denoise_metadata:texture_2d<u32>;
-@group(0) @binding(3) var denoise_input:texture_2d<u32>;
+@group(0) @binding(3) var denoise_input:texture_2d_array<u32>;
 @group(0) @binding(4) var<uniform> traced:TracedParams;
-@group(0) @binding(5) var denoise_history:texture_storage_2d<rgba32uint,write>;
+@group(0) @binding(5) var denoise_history:texture_storage_2d_array<r32uint,write>;
 @group(0) @binding(6) var<storage,read_write> denoise_output:array<u32>;
 // The tracing resolution's linear depth this frame, the sky's where the
 // G-buffer drew nothing lit.
@@ -61,11 +61,12 @@ fn FFX_DNSR_Shadows_GetDepthSimilaritySigma()->f32 {
 }
 
 // Linear, the sky's for the sky and unlit pixels.
+// `p` is already clamped to `[0, reduced - 1]` by `FFX_DNSR_Shadows_LoadTexel`.
 fn FFX_DNSR_Shadows_ReadDepth(p:vec2<i32>)->f32 {
- return traced_denoise_linear_depth(vec2<u32>(p));
+ return textureLoad(denoise_half_depth,p,0).x;
 }
 fn FFX_DNSR_Shadows_ReadNormals(p:vec2<i32>)->vec3<f32> {
- return traced_denoise_record(vec2<u32>(p)).xyz;
+ return textureLoad(denoise_normal,p,0).xyz;
 }
 
 // Whether the pixel of linear depth `depth` (FFX_DNSR_Shadows_ReadDepth)
@@ -77,20 +78,28 @@ fn FFX_DNSR_Shadows_IsShadowReciever(depth:f32)->bool {
 // The lanes' mean and variance, packed as the scratch holds them
 // (traced_denoise_common.wgsl), and unpacked.
 fn FFX_DNSR_Shadows_ReadInput(p:vec2<i32>)->FfxDnsrUint {
- return ffx_dnsr_uint(textureLoad(denoise_input,p,0));
+ var words=vec4(textureLoad(denoise_input,p,0u,0).x,0u,0u,0u);
+ if FFX_DNSR_LANE_COUNT>1u {
+  words.y=textureLoad(denoise_input,p,1u,0).x;
+  words.z=textureLoad(denoise_input,p,2u,0).x;
+  words.w=textureLoad(denoise_input,p,3u,0).x;
+ }
+ return ffx_dnsr_uint(words);
 }
 fn FFX_DNSR_Shadows_UnpackInput(packed:FfxDnsrUint)->FFX_DNSR_Shadows_Input {
- let input=traced_denoise_unpack(ffx_dnsr_uint_texel(packed));
+ let input=traced_denoise_unpack(packed);
  return FFX_DNSR_Shadows_Input(input.mean,input.variance);
 }
+fn FFX_DNSR_Shadows_UnpackVariance(packed:FfxDnsrUint)->FfxDnsrFloat {
+ return ffx_dnsr_unpack_variance(packed);
+}
 
-// The metadata of the group's tile `p`: the group's first thread `gtid`
+// The metadata of the group's tile `gid`: the group's first thread `gtid`
 // reads it into the group's memory, one writer, and every thread takes it
 // from there, the load synchronising the group.
-fn FFX_DNSR_Shadows_ReadTileMetaData(p:u32,gtid:vec2<u32>)->FfxDnsrUint {
+fn FFX_DNSR_Shadows_ReadTileMetaData(gid:vec2<u32>,gtid:vec2<u32>)->FfxDnsrUint {
  if all(gtid==vec2(0u)) {
-  let groups=FFX_DNSR_Shadows_RoundedDivide(FFX_DNSR_Shadows_GetBufferDimensions().x,8u);
-  denoise_tile_meta_data=textureLoad(denoise_metadata,vec2(p%groups,p/groups),0);
+  denoise_tile_meta_data=textureLoad(denoise_metadata,gid,0);
  }
  return ffx_dnsr_uint(workgroupUniformLoad(&denoise_tile_meta_data));
 }
@@ -101,15 +110,26 @@ fn FFX_DNSR_Shadows_ReadTileMetaData(p:u32,gtid:vec2<u32>)->FfxDnsrUint {
   return;
  }
  if !filter_final {
-  textureStore(denoise_history,did.xy,traced_denoise_pack(filtered.results.mean,filtered.results.variance));
+  let packed=ffx_dnsr_uint_texel(traced_denoise_pack(filtered.results.mean,filtered.results.variance));
+  textureStore(denoise_history,did.xy,0u,vec4(packed.x,0u,0u,0u));
+  if FFX_DNSR_LANE_COUNT>1u {
+   textureStore(denoise_history,did.xy,1u,vec4(packed.y,0u,0u,0u));
+   textureStore(denoise_history,did.xy,2u,vec4(packed.z,0u,0u,0u));
+   textureStore(denoise_history,did.xy,3u,vec4(packed.w,0u,0u,0u));
+  }
  } else {
   // final pass:
-  // Recover some of the contrast lost during denoising
-  let shadow_remap=max(1.2-filtered.results.variance,FfxDnsrFloat(1.));
-  let mean=saturate(pow(abs(filtered.results.mean),shadow_remap));
+  // Recover some of the contrast lost during denoising; skip pow when every
+  // lane is already 0 or 1 (cleared, fully lit, or fully shadowed texels).
+  let raw_mean=abs(filtered.results.mean);
+  var mean=saturate(raw_mean);
+  if !ffx_dnsr_all((raw_mean<=FfxDnsrFloat(0.)) | (raw_mean>=FfxDnsrFloat(1.))) {
+   let shadow_remap=max(1.2-filtered.results.variance,FfxDnsrFloat(1.));
+   mean=saturate(pow(raw_mean,shadow_remap));
+  }
   let size=vec2<u32>(traced.reduced.xy);
   if all(did.xy<size) {
-   denoise_output[(did.y*size.x+did.x)*SHADOW_MASK_LAYERS+denoise_word]=traced_pack(ffx_dnsr_float_texel(mean));
+   denoise_output[denoise_word*(size.x*size.y)+did.y*size.x+did.x]=traced_pack(ffx_dnsr_float_texel(mean));
   }
  }
 }

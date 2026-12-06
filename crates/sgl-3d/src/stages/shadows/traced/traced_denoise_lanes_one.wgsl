@@ -26,3 +26,19 @@ fn ffx_dnsr_uint_texel(lanes:FfxDnsrUint)->vec4<u32> {
 fn ffx_dnsr_float_texel(lanes:FfxDnsrFloat)->vec4<f32> {
  return vec4(lanes,0.,0.,0.);
 }
+fn ffx_dnsr_bool_bits(lanes:FfxDnsrBool)->u32 {
+ return u32(lanes);
+}
+fn ffx_dnsr_bits_bool(bits:u32)->FfxDnsrBool {
+ return (bits&1u)!=0u;
+}
+const FFX_DNSR_LANE_COUNT:u32=1u;
+fn ffx_dnsr_pack_scratch(mean:FfxDnsrFloat,variance:FfxDnsrFloat)->FfxDnsrUint {
+ return pack2x16float(vec2(mean,variance));
+}
+fn ffx_dnsr_unpack_mean(word:FfxDnsrUint)->FfxDnsrFloat {
+ return unpack2x16float(word).x;
+}
+fn ffx_dnsr_unpack_variance(word:FfxDnsrUint)->FfxDnsrFloat {
+ return unpack2x16float(word).y;
+}

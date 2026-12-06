@@ -32,3 +32,34 @@ fn ffx_dnsr_uint_texel(lanes:FfxDnsrUint)->vec4<u32> {
 fn ffx_dnsr_float_texel(lanes:FfxDnsrFloat)->vec4<f32> {
  return lanes;
 }
+fn ffx_dnsr_bool_bits(lanes:FfxDnsrBool)->u32 {
+ return ffx_dnsr_or(select(vec4(0u),FFX_DNSR_LANE_BITS,lanes));
+}
+fn ffx_dnsr_bits_bool(bits:u32)->FfxDnsrBool {
+ return (vec4(bits)&FFX_DNSR_LANE_BITS)!=vec4(0u);
+}
+const FFX_DNSR_LANE_COUNT:u32=4u;
+fn ffx_dnsr_pack_scratch(mean:FfxDnsrFloat,variance:FfxDnsrFloat)->FfxDnsrUint {
+ return vec4(
+  pack2x16float(vec2(mean.x,variance.x)),
+  pack2x16float(vec2(mean.y,variance.y)),
+  pack2x16float(vec2(mean.z,variance.z)),
+  pack2x16float(vec2(mean.w,variance.w)),
+ );
+}
+fn ffx_dnsr_unpack_mean(words:FfxDnsrUint)->FfxDnsrFloat {
+ return vec4(
+  unpack2x16float(words.x).x,
+  unpack2x16float(words.y).x,
+  unpack2x16float(words.z).x,
+  unpack2x16float(words.w).x,
+ );
+}
+fn ffx_dnsr_unpack_variance(words:FfxDnsrUint)->FfxDnsrFloat {
+ return vec4(
+  unpack2x16float(words.x).y,
+  unpack2x16float(words.y).y,
+  unpack2x16float(words.z).y,
+  unpack2x16float(words.w).y,
+ );
+}

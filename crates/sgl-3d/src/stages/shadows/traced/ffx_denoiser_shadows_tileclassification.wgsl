@@ -91,31 +91,29 @@ THE SOFTWARE.
 // one light. The caller supplies the FFX_DNSR_Shadows_* callbacks
 // upstream's host shader does.
 
+const FFX_DNSR_SHADOWS_LOG2_E:f32=1.4426950408889634;
+const FFX_DNSR_SHADOWS_REGION_COLS:u32=3u;
+const FFX_DNSR_SHADOWS_REGION_ROWS:u32=6u;
+const FFX_DNSR_SHADOWS_REGION_TILES:u32=FFX_DNSR_SHADOWS_REGION_COLS*FFX_DNSR_SHADOWS_REGION_ROWS;
+
 var<workgroup> g_FFX_DNSR_Shadows_false_count:atomic<u32>;
-fn FFX_DNSR_Shadows_ThreadGroupAllTrue(val:bool)->bool {
- workgroupBarrier();
- atomicStore(&g_FFX_DNSR_Shadows_false_count,0u);
+fn FFX_DNSR_Shadows_ThreadGroupAllTrue(group_index:u32,val:bool)->bool {
+ if group_index==0u {
+  atomicStore(&g_FFX_DNSR_Shadows_false_count,0u);
+ }
  workgroupBarrier();
  if !val {
   atomicOr(&g_FFX_DNSR_Shadows_false_count,1u);
  }
  return workgroupUniformLoad(&g_FFX_DNSR_Shadows_false_count)==0u;
 }
-// ThreadGroupAllTrue for each lane: lane i's false vote is bit i of one
-// word (FFX_DNSR_LANE_BITS), which the group's invocations set by
-// atomicOr.
-var<workgroup> g_FFX_DNSR_Shadows_false_lanes:atomic<u32>;
-fn FFX_DNSR_Shadows_ThreadGroupAllTrueLanes(val:FfxDnsrBool)->FfxDnsrBool {
- workgroupBarrier();
- atomicStore(&g_FFX_DNSR_Shadows_false_lanes,0u);
- workgroupBarrier();
- let votes=select(FFX_DNSR_LANE_BITS,FfxDnsrUint(0u),val);
- let false_lanes=ffx_dnsr_or(votes);
- if false_lanes!=0u {
-  atomicOr(&g_FFX_DNSR_Shadows_false_lanes,false_lanes);
- }
- return (FfxDnsrUint(workgroupUniformLoad(&g_FFX_DNSR_Shadows_false_lanes))&FFX_DNSR_LANE_BITS)==FfxDnsrUint(0u);
-}
+
+// The 3×6 tile masks around the 8×8 group, loaded cooperatively once by the
+// first 18 threads and reused by region classification, local neighborhood
+// filtering, and the center tile lookup.
+var<workgroup> g_FFX_DNSR_Shadows_tiles:array<FfxDnsrUint,FFX_DNSR_SHADOWS_REGION_TILES>;
+// Uniform region flags packed by thread 0: low 4 bits = all_in_light, bits 4..7 = all_in_shadow.
+var<workgroup> g_FFX_DNSR_Shadows_region_flags:u32;
 
 // The lanes' moments: mean, variance and temporal sample count.
 struct FFX_DNSR_Shadows_Moments {
@@ -129,40 +127,31 @@ struct FFX_DNSR_Shadows_SpatialRegion {
  all_in_shadow:FfxDnsrBool,
 }
 
-fn FFX_DNSR_Shadows_SearchSpatialRegion(gid:vec2<u32>)->FFX_DNSR_Shadows_SpatialRegion {
- // The spatial passes can reach a total region of 1+2+4 = 7x7 around each block.
- // The masks are 8x4, so we need a larger vertical stride
-
- // Visualization - each x represents a 4x4 block, xx is one entire 8x4 mask as read from the raytracer result
- // Same for yy, these are the ones we are working on right now
-
- // xx xx xx
- // xx xx xx
- // xx yy xx <-- yy here is the base_tile below
- // xx yy xx
- // xx xx xx
- // xx xx xx
-
- // All of this should result in scalar ops
+fn FFX_DNSR_Shadows_SearchSpatialRegion(group_index:u32,gid:vec2<u32>)->FFX_DNSR_Shadows_SpatialRegion {
  let base_tile=vec2<i32>(FFX_DNSR_Shadows_GetTileIndexFromPixelPosition(gid*vec2(8u,8u)));
-
- // Load the entire region of masks in a scalar fashion
- var combined_or_mask=FfxDnsrUint(0u);
- var combined_and_mask=FfxDnsrUint(0xFFFFFFFFu);
  let dimensions=FFX_DNSR_Shadows_GetBufferDimensions();
  let tiles=vec2<i32>(vec2(FFX_DNSR_Shadows_RoundedDivide(dimensions.x,8u),FFX_DNSR_Shadows_RoundedDivide(dimensions.y,4u)));
- for (var j=-FFX_DNSR_SHADOWS_REGION_ROWS_ABOVE;j<=FFX_DNSR_SHADOWS_REGION_ROWS_BELOW;j++) {
-  for (var i=-FFX_DNSR_SHADOWS_REGION_COLUMNS;i<=FFX_DNSR_SHADOWS_REGION_COLUMNS;i++) {
-   let tile_index=clamp(base_tile+vec2(i,j),vec2(0),tiles-1);
-   let linear_tile_index=FFX_DNSR_Shadows_LinearTileIndex(vec2<u32>(tile_index),dimensions.x);
-   let shadow_mask=FFX_DNSR_Shadows_ReadRaytracedShadowMask(linear_tile_index);
-
+ if group_index<FFX_DNSR_SHADOWS_REGION_TILES {
+  let col=i32(group_index%FFX_DNSR_SHADOWS_REGION_COLS)-FFX_DNSR_SHADOWS_REGION_COLUMNS;
+  let row=i32(group_index/FFX_DNSR_SHADOWS_REGION_COLS)-FFX_DNSR_SHADOWS_REGION_ROWS_ABOVE;
+  let tile_index=vec2<u32>(clamp(base_tile+vec2(col,row),vec2(0),tiles-1));
+  g_FFX_DNSR_Shadows_tiles[group_index]=FFX_DNSR_Shadows_ReadRaytracedShadowMask(tile_index);
+ }
+ workgroupBarrier();
+ if group_index==0u {
+  var combined_or_mask=FfxDnsrUint(0u);
+  var combined_and_mask=FfxDnsrUint(0xFFFFFFFFu);
+  for (var idx=0u;idx<FFX_DNSR_SHADOWS_REGION_TILES;idx++) {
+   let shadow_mask=g_FFX_DNSR_Shadows_tiles[idx];
    combined_or_mask=combined_or_mask|shadow_mask;
    combined_and_mask=combined_and_mask&shadow_mask;
   }
+  let light_bits=ffx_dnsr_bool_bits(combined_and_mask==FfxDnsrUint(0xFFFFFFFFu));
+  let shadow_bits=ffx_dnsr_bool_bits(combined_or_mask==FfxDnsrUint(0u));
+  g_FFX_DNSR_Shadows_region_flags=light_bits|(shadow_bits<<4u);
  }
-
- return FFX_DNSR_Shadows_SpatialRegion(combined_and_mask==FfxDnsrUint(0xFFFFFFFFu),combined_or_mask==FfxDnsrUint(0u));
+ let flags=workgroupUniformLoad(&g_FFX_DNSR_Shadows_region_flags);
+ return FFX_DNSR_Shadows_SpatialRegion(ffx_dnsr_bits_bool(flags),ffx_dnsr_bits_bool(flags>>4u));
 }
 
 fn FFX_DNSR_Shadows_IsDisoccluded(did:vec2<u32>,surface:FFX_DNSR_Shadows_Surface,depth:f32,velocity:vec2<f32>)->bool {
@@ -176,13 +165,19 @@ fn FFX_DNSR_Shadows_IsDisoccluded(did:vec2<u32>,surface:FFX_DNSR_Shadows_Surface
   // Read the center values
   let normal=FFX_DNSR_Shadows_ReadNormals(surface);
 
-  // How aligned with the view vector? (the more Z aligned, the higher the depth errors)
-  let homogeneous=FFX_DNSR_Shadows_GetViewProjectionInverse()*vec4(ndc,depth,1.);
-  let world_position=homogeneous.xyz/homogeneous.w; // perspective divide
+  // Under perspective (depth_motion != 0), every point along the camera ray
+  // through `ndc` at positive depth shares the same unit vector toward the
+  // eye, and previous linear depth comes from `surface.linear_depth + motion.z`
+  // without needing `world_position` at the surface's exact depth.
+  let unproject_z=select(depth,1.,traced.depth_motion!=0u);
+  let homogeneous=FFX_DNSR_Shadows_GetViewProjectionInverse()*vec4(ndc,unproject_z,1.);
+  let world_position=homogeneous.xyz/homogeneous.w;
   let view_direction=FFX_DNSR_Shadows_GetViewDirection(world_position);
   // Kept within [0, 1], which upstream leaves open (the header, D-118).
-  var z_alignment=saturate(1.-dot(view_direction,normal));
-  z_alignment=pow(z_alignment,8.);
+  let z_align1=saturate(1.-dot(view_direction,normal));
+  let z_align2=z_align1*z_align1;
+  let z_align4=z_align2*z_align2;
+  let z_alignment=z_align4*z_align4;
 
   // Calculate the depth difference on the previous frame's jittered depth grid
   // while keeping history_uv on the stable unjittered grid.
@@ -199,14 +194,14 @@ fn FFX_DNSR_Shadows_IsDisoccluded(did:vec2<u32>,surface:FFX_DNSR_Shadows_Surface
  return is_disoccluded;
 }
 
-// The 2×2 quads' depths and velocities, exchanged across x and then y, as
+// The 2×2 quads' linear depths and velocities, exchanged across x and then y, as
 // QuadReadAcrossX and QuadReadAcrossY read them.
 var<workgroup> g_FFX_DNSR_Shadows_quad_depth:array<f32,64>;
 var<workgroup> g_FFX_DNSR_Shadows_quad_velocity:array<vec2<f32>,64>;
 
-fn FFX_DNSR_Shadows_GetClosestVelocity(surface:FFX_DNSR_Shadows_Surface,gtid:vec2<u32>,depth:f32)->vec2<f32> {
+fn FFX_DNSR_Shadows_GetClosestVelocity(surface:FFX_DNSR_Shadows_Surface,gtid:vec2<u32>,linear_depth:f32)->vec2<f32> {
  var closest_velocity=FFX_DNSR_Shadows_ReadVelocity(surface);
- var closest_depth=depth;
+ var closest_depth=linear_depth;
 
  let lane=gtid.y*8u+gtid.x;
  g_FFX_DNSR_Shadows_quad_depth[lane]=closest_depth;
@@ -214,8 +209,8 @@ fn FFX_DNSR_Shadows_GetClosestVelocity(surface:FFX_DNSR_Shadows_Surface,gtid:vec
  workgroupBarrier();
  var new_depth=g_FFX_DNSR_Shadows_quad_depth[lane^1u];
  var new_velocity=g_FFX_DNSR_Shadows_quad_velocity[lane^1u];
- // INVERTED_DEPTH_RANGE
- if new_depth>closest_depth {
+ // Smaller linear depth is nearer to the camera; sky holds TRACED_SKY_DEPTH.
+ if new_depth<closest_depth {
   closest_depth=new_depth;
   closest_velocity=new_velocity;
  }
@@ -226,8 +221,7 @@ fn FFX_DNSR_Shadows_GetClosestVelocity(surface:FFX_DNSR_Shadows_Surface,gtid:vec
  workgroupBarrier();
  new_depth=g_FFX_DNSR_Shadows_quad_depth[lane^8u];
  new_velocity=g_FFX_DNSR_Shadows_quad_velocity[lane^8u];
- // INVERTED_DEPTH_RANGE
- if new_depth>closest_depth {
+ if new_depth<closest_depth {
   closest_depth=new_depth;
   closest_velocity=new_velocity;
  }
@@ -279,34 +273,23 @@ fn FFX_DNSR_Shadows_AccumulateMoments(value:FfxDnsrFloat,weight:f32,moments:ptr<
  *moments+=value*weight;
 }
 
-// The horizontal part of a 17x17 local neighborhood kernel
-fn FFX_DNSR_Shadows_HorizontalNeighborhood(did:vec2<i32>)->FfxDnsrFloat {
- let base_did=did;
+// The horizontal part of a 17x17 local neighborhood kernel, reading its
+// three horizontal tiles from the group's 3×6 LDS cache.
+fn FFX_DNSR_Shadows_HorizontalNeighborhood(did:vec2<i32>,gid_x:u32,lds_row:u32)->FfxDnsrFloat {
+ let dimensions=FFX_DNSR_Shadows_GetBufferDimensions();
 
  // Prevent vertical out of bounds access
- if (base_did.y<0) || (base_did.y>=i32(FFX_DNSR_Shadows_GetBufferDimensions().y)) {
+ if (did.y<0) || (did.y>=i32(dimensions.y)) {
   return FfxDnsrFloat(0.);
  }
 
- let tile_index=FFX_DNSR_Shadows_GetTileIndexFromPixelPosition(vec2<u32>(base_did));
- let linear_tile_index=FFX_DNSR_Shadows_LinearTileIndex(tile_index,FFX_DNSR_Shadows_GetBufferDimensions().x);
+ let is_first_tile_in_row=gid_x==0u;
+ let is_last_tile_in_row=gid_x==(FFX_DNSR_Shadows_RoundedDivide(dimensions.x,8u)-1u);
+ let row_base=lds_row*FFX_DNSR_SHADOWS_REGION_COLS;
 
- let left_tile_index=i32(linear_tile_index)-1;
- let center_tile_index=i32(linear_tile_index);
- let right_tile_index=i32(linear_tile_index)+1;
-
- let is_first_tile_in_row=tile_index.x==0u;
- let is_last_tile_in_row=tile_index.x==(FFX_DNSR_Shadows_RoundedDivide(FFX_DNSR_Shadows_GetBufferDimensions().x,8u)-1u);
-
- var left_tile=FfxDnsrUint(0u);
- if !is_first_tile_in_row {
-  left_tile=FFX_DNSR_Shadows_ReadRaytracedShadowMask(u32(left_tile_index));
- }
- let center_tile=FFX_DNSR_Shadows_ReadRaytracedShadowMask(u32(center_tile_index));
- var right_tile=FfxDnsrUint(0u);
- if !is_last_tile_in_row {
-  right_tile=FFX_DNSR_Shadows_ReadRaytracedShadowMask(u32(right_tile_index));
- }
+ let left_tile=select(g_FFX_DNSR_Shadows_tiles[row_base],FfxDnsrUint(0u),is_first_tile_in_row);
+ let center_tile=g_FFX_DNSR_Shadows_tiles[row_base+1u];
+ let right_tile=select(g_FFX_DNSR_Shadows_tiles[row_base+2u],FfxDnsrUint(0u),is_last_tile_in_row);
 
  // Construct a single uint with the lowest 17bits containing the horizontal part of the local neighborhood.
 
@@ -321,25 +304,20 @@ fn FFX_DNSR_Shadows_HorizontalNeighborhood(did:vec2<i32>)->FfxDnsrFloat {
 
  // Make sure our pixel is at bit position 9 to get the highest contribution from the filter kernel
  let bit_index_in_row=u32(did.x)%8u;
- neighborhood=neighborhood>>FfxDnsrUint(bit_index_in_row); // Shift out bits to the right, so the center bit ends up at bit 9.
+ neighborhood=(neighborhood>>FfxDnsrUint(bit_index_in_row))&FfxDnsrUint(0x1FFFFu);
 
- var moment=FfxDnsrFloat(0.); // For one sample per pixel this is both, mean and variance
-
- // First 8 bits up to the center pixel
- var mask:u32;
- for (var i=0;i<FFX_DNSR_SHADOWS_TILE_ROW;i++) {
-  mask=1u<<u32(i);
-  moment+=select(FfxDnsrFloat(0.),FfxDnsrFloat(FFX_DNSR_Shadows_KernelWeight(f32(FFX_DNSR_SHADOWS_TILE_ROW-i))),(FfxDnsrUint(mask)&neighborhood)!=FfxDnsrUint(0u));
+ if ffx_dnsr_all(neighborhood==FfxDnsrUint(0u)) {
+  return FfxDnsrFloat(0.);
+ }
+ if ffx_dnsr_all(neighborhood==FfxDnsrUint(0x1FFFFu)) {
+  return FfxDnsrFloat(1.);
  }
 
- // Center pixel
- mask=1u<<u32(FFX_DNSR_SHADOWS_TILE_ROW);
- moment+=select(FfxDnsrFloat(0.),FfxDnsrFloat(FFX_DNSR_Shadows_KernelWeight(0.)),(FfxDnsrUint(mask)&neighborhood)!=FfxDnsrUint(0u));
-
- // Last 8 bits
- for (var i=1;i<=FFX_DNSR_SHADOWS_TILE_ROW;i++) {
-  mask=1u<<u32(FFX_DNSR_SHADOWS_TILE_ROW+i);
-  moment+=select(FfxDnsrFloat(0.),FfxDnsrFloat(FFX_DNSR_Shadows_KernelWeight(f32(i))),(FfxDnsrUint(mask)&neighborhood)!=FfxDnsrUint(0u));
+ var moment=select(FfxDnsrFloat(0.),FfxDnsrFloat(FFX_DNSR_SHADOWS_KERNEL_WEIGHTS[0u]),(neighborhood&FfxDnsrUint(1u<<u32(FFX_DNSR_SHADOWS_TILE_ROW)))!=FfxDnsrUint(0u));
+ for (var d=1u;d<=u32(FFX_DNSR_SHADOWS_TILE_ROW);d++) {
+  let left_hit=select(FfxDnsrFloat(0.),FfxDnsrFloat(1.),(neighborhood&FfxDnsrUint(1u<<(u32(FFX_DNSR_SHADOWS_TILE_ROW)-d)))!=FfxDnsrUint(0u));
+  let right_hit=select(FfxDnsrFloat(0.),FfxDnsrFloat(1.),(neighborhood&FfxDnsrUint(1u<<(u32(FFX_DNSR_SHADOWS_TILE_ROW)+d)))!=FfxDnsrUint(0u));
+  moment+=(left_hit+right_hit)*FFX_DNSR_SHADOWS_KERNEL_WEIGHTS[d];
  }
 
  return moment;
@@ -347,12 +325,13 @@ fn FFX_DNSR_Shadows_HorizontalNeighborhood(did:vec2<i32>)->FfxDnsrFloat {
 
 var<workgroup> g_FFX_DNSR_Shadows_neighborhood:array<array<FfxDnsrFloat,24>,8>;
 
-fn FFX_DNSR_Shadows_ComputeLocalNeighborhood(did:vec2<i32>,gtid:vec2<i32>)->FfxDnsrFloat {
+fn FFX_DNSR_Shadows_ComputeLocalNeighborhood(did:vec2<i32>,gtid:vec2<i32>,gid_x:u32)->FfxDnsrFloat {
  var local_neighborhood=FfxDnsrFloat(0.);
+ let tile_subrow=u32(gtid.y)>>2u;
 
- let upper=FFX_DNSR_Shadows_HorizontalNeighborhood(vec2(did.x,did.y-8));
- let center=FFX_DNSR_Shadows_HorizontalNeighborhood(vec2(did.x,did.y));
- let lower=FFX_DNSR_Shadows_HorizontalNeighborhood(vec2(did.x,did.y+8));
+ let upper=FFX_DNSR_Shadows_HorizontalNeighborhood(vec2(did.x,did.y-8),gid_x,tile_subrow);
+ let center=FFX_DNSR_Shadows_HorizontalNeighborhood(vec2(did.x,did.y),gid_x,2u+tile_subrow);
+ let lower=FFX_DNSR_Shadows_HorizontalNeighborhood(vec2(did.x,did.y+8),gid_x,4u+tile_subrow);
 
  g_FFX_DNSR_Shadows_neighborhood[gtid.x][gtid.y]=upper;
  g_FFX_DNSR_Shadows_neighborhood[gtid.x][gtid.y+8]=center;
@@ -362,17 +341,13 @@ fn FFX_DNSR_Shadows_ComputeLocalNeighborhood(did:vec2<i32>,gtid:vec2<i32>)->FfxD
 
  // First combine the own values.
  // KERNEL_RADIUS pixels up is own upper and KERNEL_RADIUS pixels down is own lower value
- FFX_DNSR_Shadows_AccumulateMoments(center,FFX_DNSR_Shadows_KernelWeight(0.),&local_neighborhood);
- FFX_DNSR_Shadows_AccumulateMoments(upper,FFX_DNSR_Shadows_KernelWeight(f32(KERNEL_RADIUS)),&local_neighborhood);
- FFX_DNSR_Shadows_AccumulateMoments(lower,FFX_DNSR_Shadows_KernelWeight(f32(KERNEL_RADIUS)),&local_neighborhood);
+ local_neighborhood+=center*FFX_DNSR_SHADOWS_KERNEL_WEIGHTS[0u]+(upper+lower)*FFX_DNSR_SHADOWS_KERNEL_WEIGHTS[u32(KERNEL_RADIUS)];
 
  // Then read the neighboring values.
  for (var i=1;i<KERNEL_RADIUS;i++) {
   let upper_value=g_FFX_DNSR_Shadows_neighborhood[gtid.x][8+gtid.y-i];
   let lower_value=g_FFX_DNSR_Shadows_neighborhood[gtid.x][8+gtid.y+i];
-  let weight=FFX_DNSR_Shadows_KernelWeight(f32(i));
-  FFX_DNSR_Shadows_AccumulateMoments(upper_value,weight,&local_neighborhood);
-  FFX_DNSR_Shadows_AccumulateMoments(lower_value,weight,&local_neighborhood);
+  local_neighborhood+=(upper_value+lower_value)*FFX_DNSR_SHADOWS_KERNEL_WEIGHTS[u32(i)];
  }
 
  return local_neighborhood;
@@ -383,7 +358,7 @@ fn FFX_DNSR_Shadows_WriteTileMetaData(gid:vec2<u32>,gtid:vec2<u32>,is_cleared:Ff
   let light_mask=select(FfxDnsrUint(0u),FfxDnsrUint(TILE_META_DATA_LIGHT_MASK),all_in_light);
   let clear_mask=select(FfxDnsrUint(0u),FfxDnsrUint(TILE_META_DATA_CLEAR_MASK),is_cleared);
   let mask=light_mask|clear_mask;
-  FFX_DNSR_Shadows_WriteMetadata(gid.y*FFX_DNSR_Shadows_RoundedDivide(FFX_DNSR_Shadows_GetBufferDimensions().x,8u)+gid.x,mask);
+  FFX_DNSR_Shadows_WriteMetadata(gid,mask);
  }
 }
 
@@ -402,21 +377,21 @@ fn FFX_DNSR_Shadows_TileClassification(group_index:u32,gid:vec2<u32>) {
  let receiver_depth=FFX_DNSR_Shadows_ReadReceiverDepth(did);
  let is_shadow_receiver=FFX_DNSR_Shadows_IsShadowReciever(receiver_depth);
 
- let skip_sky=FFX_DNSR_Shadows_ThreadGroupAllTrue(!is_shadow_receiver);
+ let skip_sky=FFX_DNSR_Shadows_ThreadGroupAllTrue(group_index,!is_shadow_receiver);
  if skip_sky {
   // We have to set all resources of the tile we skipped to sensible values as neighboring active denoiser tiles might want to read them.
   FFX_DNSR_Shadows_ClearTargets(did,gtid,gid,FfxDnsrFloat(0.),is_shadow_receiver,FfxDnsrBool(false));
   return;
  }
 
- let region=FFX_DNSR_Shadows_SearchSpatialRegion(gid);
+ let region=FFX_DNSR_Shadows_SearchSpatialRegion(group_index,gid);
  let all_in_light=region.all_in_light;
  let all_in_shadow=region.all_in_shadow;
  let shadow_value=select(FfxDnsrFloat(0.),FfxDnsrFloat(1.),all_in_light); // Either all_in_light or all_in_shadow must be true, otherwise we would not skip the tile.
 
- let can_skip=all_in_light|all_in_shadow;
- // We have to append the entire tile if there is a single lane that we can't skip
- let skip_tile=FFX_DNSR_Shadows_ThreadGroupAllTrueLanes(can_skip);
+ // `region` is already uniform across the workgroup (computed from the
+ // group's 3×6 tile region), so `skip_tile` needs no second reduction.
+ let skip_tile=all_in_light|all_in_shadow;
  if ffx_dnsr_all(skip_tile) {
   // We have to set all resources of the tile we skipped to sensible values as neighboring active denoiser tiles might want to read them.
   FFX_DNSR_Shadows_ClearTargets(did,gtid,gid,shadow_value,is_shadow_receiver,all_in_light);
@@ -428,17 +403,14 @@ fn FFX_DNSR_Shadows_TileClassification(group_index:u32,gid:vec2<u32>) {
 
  let surface=FFX_DNSR_Shadows_ReadSurface(did,receiver_depth);
  let depth=FFX_DNSR_Shadows_ReadDepth(surface);
- let velocity=FFX_DNSR_Shadows_GetClosestVelocity(surface,gtid,depth); // Must happen before we deactivate lanes
- let local_neighborhood=FFX_DNSR_Shadows_ComputeLocalNeighborhood(vec2<i32>(did),vec2<i32>(gtid));
+ let velocity=FFX_DNSR_Shadows_GetClosestVelocity(surface,gtid,receiver_depth); // Must happen before we deactivate lanes
+ let local_neighborhood=FFX_DNSR_Shadows_ComputeLocalNeighborhood(vec2<i32>(did),vec2<i32>(gtid),gid.x);
 
  let texel_size=FFX_DNSR_Shadows_GetInvBufferDimensions();
  let uv=(vec2<f32>(did)+.5)*texel_size;
  let history_uv=uv-velocity;
 
- let tile_index=FFX_DNSR_Shadows_GetTileIndexFromPixelPosition(did);
- let linear_tile_index=FFX_DNSR_Shadows_LinearTileIndex(tile_index,FFX_DNSR_Shadows_GetBufferDimensions().x);
-
- let shadow_tile=FFX_DNSR_Shadows_ReadRaytracedShadowMask(linear_tile_index);
+ let shadow_tile=g_FFX_DNSR_Shadows_tiles[(2u+(gtid.y>>2u))*FFX_DNSR_SHADOWS_REGION_COLS+1u];
 
  var moments_m=FfxDnsrFloat(0.);
  var moments_s=FfxDnsrFloat(0.);
@@ -489,7 +461,7 @@ fn FFX_DNSR_Shadows_TileClassification(group_index:u32,gid:vec2<u32>) {
    // Reduce history weighting
    let sigma=20.;
    let temporal_discontinuity=(shadow_previous-mean)/max(.5*std_deviation,FfxDnsrFloat(.001));
-   let sample_counter_damper=exp(-temporal_discontinuity*temporal_discontinuity/sigma);
+   let sample_counter_damper=exp2(-temporal_discontinuity*temporal_discontinuity*(FFX_DNSR_SHADOWS_LOG2_E/sigma));
    // Downweight the same samples in the squared-deviation sum. Keeping
    // their full sum with a nearly zero count can overflow the half-float
    // variance and spread a false shadow through the spatial filters.

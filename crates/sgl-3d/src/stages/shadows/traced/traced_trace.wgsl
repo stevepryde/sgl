@@ -104,6 +104,7 @@
 // pixel holds; here a pixel of another surface is left to its own, as the
 // choice leaves it, so what the denoiser compares and reprojects for a
 // texel is the same in every frame.
+override trace_directional_only:bool=false;
 @group(3) @binding(0) var traced_depth:texture_depth_2d;
 @group(3) @binding(1) var traced_normal:texture_2d<f32>;
 @group(3) @binding(2) var traced_f0:texture_2d<f32>;
@@ -116,8 +117,8 @@
 // ReadRaytracedShadowMask, each of the denoiser's chains reading its
 // word's layer).
 @group(3) @binding(6) var traced_tiles:texture_storage_2d_array<rgba32uint,write>;
-// Each tracing pixel's shading normal for the denoiser, Wicked's
-// half-resolution normals copy.
+// Each tracing pixel's packed 15+15-bit octahedral shading normal and
+// 2-bit block pixel index for the denoiser (traced_pack_normal_record).
 @group(3) @binding(7) var traced_half_normal:texture_storage_2d<rgba16float,write>;
 // Wicked's ray.TMin: where a shadow ray starts along its direction, in
 // metres, past its origin (traced_ray_origin).
@@ -165,42 +166,49 @@ fn traced_ray_origin(position:vec3<f32>,normal:vec3<f32>,coat_normal:vec3<f32>,d
  return select(i_pos,position+f_off,abs(position)<vec3(origin));
 }
 
-// The index of the directional light with the frame's cascades, which
-// slot 0 holds; FRAME_DIRECTIONAL_LIGHTS for none.
-fn traced_directional_light()->u32 {
- for (var index=0u;index<FRAME_DIRECTIONAL_LIGHTS;index++) {
-  if (frame.directional_lights[index].flags&DIRECTIONAL_LIGHT_SHADOW)!=0u {
-   return index;
+// Low-discrepancy spatio-temporal sampler for soft-shadow light-disc draws:
+// a 64x64 Hilbert-curve spatial R2 shift (Roberts 2018 plastic constant in
+// 32-bit fixed point) combined modulo 2^32 with the CPU-precomputed 2D
+// Sobol (0, 2)-sequence temporal shift (`traced.sobol`). Zero textures,
+// zero bindings.
+const TRACED_HILBERT_BITS:u32=6u;
+const TRACED_R2_STEP:vec2<u32>=vec2(0xC13FA9A9u,0x91E10DA6u);
+fn traced_hilbert_index(p:vec2<u32>)->u32 {
+ var x=p.x&63u;
+ var y=p.y&63u;
+ var d=0u;
+ for (var i=0u;i<TRACED_HILBERT_BITS;i++) {
+  let s=32u>>i;
+  let rx=u32((x&s)!=0u);
+  let ry=u32((y&s)!=0u);
+  d+=s*s*((3u*rx)^ry);
+  if ry==0u {
+   if rx==1u {
+    x=63u-x;
+    y=63u-y;
+   }
+   let tmp=x;
+   x=y;
+   y=tmp;
   }
  }
- return FRAME_DIRECTIONAL_LIGHTS;
+ return d;
+}
+fn traced_low_discrepancy(q:vec2<u32>)->vec2<f32> {
+ let spatial=traced_hilbert_index(q)*TRACED_R2_STEP;
+ let bits=spatial+traced.sobol;
+ return vec2<f32>(bits>>vec2(8u))*(1./16777216.);
 }
 
 // Whether slot `key`'s light is unoccluded from the surface at `position`
 // with base normal `normal` and coat normal `coat_normal` (G-buffer
 // normal.BA: the coat's mapped normal, else the geometry normal), along a
 // ray toward the point of the light `random` draws (light_surface.wgsl);
-// false where the light does not reach the surface. The reach test covers
-// both normals and the light's sphere or disc (light_faces): where both
-// face away from all of it, no lobe takes the light. It is never narrower
-// than the lighting's, which takes a coatless surface's base normal alone
-// (Surface): a coatless pixel keeps its geometry normal here, since its
-// texel carries onto the neighbours the upsample and denoiser share, whose
-// own mapped normals may face a light its own does not. Where `untraced`, a
-// baked light at a receiver that takes no baked lights, which the lighting
-// never gives it, no ray is cast and the light is unoccluded where it
-// reaches: a value no lighting at the pixel reads, chosen for the passes
-// after, whose upsample and denoiser carry a texel's value onto receivers
-// beside it that do take the light (a moving instance over a lightmapped
-// floor), where 1 leaves what their own rays see, as most of that floor's
-// rays found it, and 0 would darken their edges and take a light from a
-// receiver a few pixels across. The light's reach is kept, so a 1 never
-// stands where a light does not reach, whose lighting term is zero beside
-// it.
+// false where the light does not reach the surface.
 fn traced_visible(key:u32,untraced:bool,position:vec3<f32>,normal:vec3<f32>,coat_normal:vec3<f32>,random:vec2<f32>)->bool {
  if key==SHADOW_MASK_DIRECTIONAL {
-  let index=traced_directional_light();
-  if index>=2u {
+  let index=traced.directional_light;
+  if index>=FRAME_DIRECTIONAL_LIGHTS {
    return false;
   }
   let light=frame.directional_lights[index];
@@ -237,7 +245,7 @@ fn traced_drawn_depth(pixel:vec2<u32>)->f32 {
  if z<=0. {
   return TRACED_SKY_DEPTH;
  }
- return traced_linear_depth(traced_position((vec2<f32>(pixel)+.5)*traced.full.zw,z));
+ return traced_depth_to_linear(pixel,z);
 }
 // Whether full-resolution `pixel` holds a receiver: something lit drawn.
 fn traced_receives(pixel:vec2<u32>,depth:f32)->bool {
@@ -274,209 +282,233 @@ fn traced_missed(q:vec2<u32>,offset:vec2<u32>,depth:f32,even:f32)->bool {
  }
  return true;
 }
-// The index (x, then y) of the pixel of tracing texel `q`'s block the
-// texel stands for: 2q, but where 2q holds no receiver, the block's pixel
-// that does, and where another pixel of the block holds a receiver in
-// front that the even grid misses (traced_missed), that pixel; the
-// nearest of several, the lower index of equals. The trace makes the choice once; the other
-// passes read it (traced_texel_pixel).
-fn traced_block_choice(q:vec2<u32>)->u32 {
- let even_pixel=q*2u;
- let drawn=traced_drawn_depth(even_pixel);
- let receives=traced_receives(even_pixel,drawn);
- let even=select(TRACED_SKY_DEPTH,drawn,receives);
- var chosen=0u;
- var nearest=TRACED_SKY_DEPTH;
- for (var index=1u;index<TRACED_BLOCK_PIXELS;index++) {
-  let offset=vec2(index&1u,index>>1u);
-  let pixel=even_pixel+offset;
-  if any(pixel>=vec2<u32>(traced.full.xy)) {
-   continue;
-  }
-  let depth=traced_drawn_depth(pixel);
-  // Nothing in front of a receiving 2q is missed.
-  if depth>=nearest || (receives && !traced_nearer(depth,even)) {
-   continue;
-  }
-  if !traced_receives(pixel,depth) || (receives && !traced_missed(q,offset,depth,even)) {
-   continue;
-  }
-  chosen=index;
-  nearest=depth;
- }
- return chosen;
-}
 
 // The turn of a block's pixels a texel's rays leave from, a pixel a frame
 // by the stage's frame count, as XORs of the index (x, then y) of the
 // pixel the texel stands for: that pixel, the one diagonal to it, the one
-// beside it in x, then in y. Over four frames the texel's history holds
-// every pixel of its surface in its block once, where one fixed pixel
-// sampled a thin or diagonal shadow at half resolution (#939). Any two
-// frames in turn are diagonal to each other or, with the next two, cover
-// the block, so the mean of the frames a history weighs most is the
-// block's centre. A restart (frame count 0) casts from the pixel the
-// texel stands for.
+// beside it in x, then in y.
 const TRACED_BLOCK_TURN=array<u32,TRACED_BLOCK_PIXELS>(0u,3u,1u,2u);
-// Whether full-resolution `pixel` holds a receiver of the surface at
-// linear depth `depth` (traced_closeness).
-fn traced_same_surface(pixel:vec2<u32>,depth:f32)->bool {
- let drawn=traced_drawn_depth(pixel);
- return traced_receives(pixel,drawn) && traced_closeness(drawn,depth)>TRACED_LEAST_WEIGHT;
-}
-// The index (x, then y) of the pixel of tracing texel `q`'s block whose
-// rays the texel casts this frame: the frame's turn from the pixel the
-// texel stands for, `chosen` (traced_block_choice), of linear depth
-// `depth` (TRACED_BLOCK_TURN); where that pixel is not of the same
-// surface, the first that is of the pixels beside it in x, beside it in y
-// and diagonal to it, so a block whose surface holds two of its pixels
-// takes each in two frames of four, and one that holds three takes one of
-// them twice. A pixel of another surface is no pixel of the texel's: its
-// receiver is another texel's to the denoiser's depth test, and the
-// upsample's search gives it the shadow of the blocks about it.
-fn traced_block_turn(q:vec2<u32>,chosen:u32,depth:f32)->u32 {
- let turn=chosen^TRACED_BLOCK_TURN[traced.frame%TRACED_BLOCK_PIXELS];
- for (var step=0u;step<TRACED_BLOCK_PIXELS;step++) {
-  let index=turn^step;
-  if index==chosen {
-   return index;
-  }
-  let pixel=q*2u+vec2(index&1u,index>>1u);
-  if all(pixel<vec2<u32>(traced.full.xy)) && traced_same_surface(pixel,depth) {
-   return index;
-  }
- }
- return chosen;
-}
 
-// The visibility words of tracing pixel `q`, each slot's 1 where its ray
-// is clear, and its record, which it stores: the linear depth and the
-// shading normal of the pixel of its block it stands for
+// The visibility bitmask of tracing pixel `q` (bit s set where slot s's
+// ray is clear), and its record, which it stores: the linear depth and the
+// packed shading normal of the pixel of its block it stands for
 // (traced_block_choice), which every pass after takes for its surface's,
-// and that pixel's index in its block (traced_texel_pixel). The rays leave
-// this frame's pixel of the block in turn (traced_block_turn), which is of
-// the same surface, so what the denoiser compares and reprojects is the
-// same in every frame of a turn. None for a pixel beyond the tracing size.
-fn traced_pixel(q:vec2<u32>)->vec4<u32> {
+// and that pixel's index in its block (traced_texel_pixel). Each of the
+// block's four depths is read once and kept in registers; F0 is loaded
+// lazily only for pixels that can change the choice or become the turn's
+// ray origin.
+fn traced_pixel(q:vec2<u32>)->u32 {
  if any(q>=vec2<u32>(traced.reduced.xy)) {
-  return vec4(0u);
+  return 0u;
  }
- let index=traced_block_choice(q);
- let pixel=traced_block_pixel(q,index);
- let z=textureLoad(traced_depth,pixel,0);
- // A pixel the G-buffer drew nothing lit at is no receiver: the lighting
- // reads none of its slots, and it records the sky's depth, so the
- // upsample and the denoiser weigh it as a sky texel. The choice takes a
- // receiver wherever the block holds one.
- if z<=0. || !gbuffer_lit(textureLoad(traced_f0,pixel,0)) {
+ let full=vec2<u32>(traced.full.xy);
+ let last_full=full-1u;
+ let even_pixel=q*2u;
+ let p1=even_pixel+vec2(1u,0u);
+ let p2=even_pixel+vec2(0u,1u);
+ let p3=even_pixel+vec2(1u,1u);
+ let in_x=p1.x<full.x;
+ let in_y=p2.y<full.y;
+ // Issue all four depth loads in parallel across the 2×2 quad cache line,
+ // keeping live register state minimal across the ray query for occupancy.
+ let z0=textureLoad(traced_depth,even_pixel,0);
+ let z1=select(0.,textureLoad(traced_depth,min(p1,last_full),0),in_x);
+ let z2=select(0.,textureLoad(traced_depth,min(p2,last_full),0),in_y);
+ let z3=select(0.,textureLoad(traced_depth,min(p3,last_full),0),in_x && in_y);
+ if z0<=0. && z1<=0. && z2<=0. && z3<=0. {
   textureStore(traced_half_depth,q,traced.current,vec4(TRACED_SKY_DEPTH));
   textureStore(traced_half_normal,q,vec4(0.));
-  return vec4(0u);
+  return 0u;
  }
- let depth=traced_linear_depth(traced_position((vec2<f32>(pixel)+.5)*traced.full.zw,z));
- textureStore(traced_half_depth,q,traced.current,vec4(depth));
- textureStore(traced_half_normal,q,vec4(gbuffer_base_normal(textureLoad(traced_normal,pixel,0)),f32(index)));
- return traced_cast(q,traced_block_pixel(q,traced_block_turn(q,index,depth)));
-}
-// Low-discrepancy spatio-temporal sampler for soft-shadow light-disc draws:
-// a 64x64 Hilbert-curve spatial R2 shift (Roberts 2018 plastic constant in
-// 32-bit fixed point) combined modulo 2^32 with a 2D Sobol (0, 2)-sequence
-// in time whose low two bits rotate every four frames so both stride-1
-// frames and each subpixel of `traced_block_turn` (period 4) stratify the
-// unit square without locking to one quadrant. Zero textures, zero bindings.
-const TRACED_HILBERT_BITS:u32=6u;
-const TRACED_SOBOL_BITS:u32=32u;
-const TRACED_R2_STEP:vec2<u32>=vec2(0xC13FA9A9u,0x91E10DA6u);
-fn traced_hilbert_index(p:vec2<u32>)->u32 {
- var x=p.x&63u;
- var y=p.y&63u;
- var d=0u;
- for (var i=0u;i<TRACED_HILBERT_BITS;i++) {
-  let s=32u>>i;
-  let rx=u32((x&s)!=0u);
-  let ry=u32((y&s)!=0u);
-  d+=s*s*((3u*rx)^ry);
-  if ry==0u {
-   if rx==1u {
-    x=63u-x;
-    y=63u-y;
-   }
-   let tmp=x;
-   x=y;
-   y=tmp;
+ let zs=vec4(z0,z1,z2,z3);
+ var ds=vec4(TRACED_SKY_DEPTH);
+ var f0_mask=0u;
+ var lit_mask=0u;
+ var baked_mask=0u;
+ if z0>0. {
+  ds.x=traced_depth_to_linear(even_pixel,z0);
+  let f0=textureLoad(traced_f0,even_pixel,0);
+  f0_mask=1u;
+  if gbuffer_lit(f0) {
+   lit_mask=1u;
+  }
+  if !trace_directional_only && gbuffer_takes_baked_lights(f0) {
+   baked_mask=1u;
   }
  }
- return d;
-}
-fn traced_sobol2(seed:u32)->vec2<u32> {
- let pt=(seed&~3u)|((seed+(seed>>2u))&3u);
- let x=reverseBits(pt);
- var y=0u;
- var v=0x80000000u;
- var m=pt;
- for (var bit=0u;bit<TRACED_SOBOL_BITS;bit++) {
-  if m==0u {
+ let lit0=lit_mask!=0u;
+ let even=select(TRACED_SKY_DEPTH,ds.x,lit0);
+ let turn_xor=TRACED_BLOCK_TURN[traced.frame%TRACED_BLOCK_PIXELS];
+ let du=traced.depth_unpack;
+ let rev_z_persp=du.x==0. && du.y>0. && du.z>0. && du.w==0.;
+ var chosen=0u;
+ var nearest=TRACED_SKY_DEPTH;
+ for (var index=1u;index<TRACED_BLOCK_PIXELS;index++) {
+  let z=zs[index];
+  if z<=0. {
+   continue;
+  }
+  // On frame % 4 == 0 (turn_xor == 0) under reverse-Z perspective, a pixel
+  // with z <= z0 cannot be nearer than pixel 0 and is never visited by turn.
+  if lit0 && turn_xor==0u && rev_z_persp && z<=z0 {
+   continue;
+  }
+  let offset=vec2(index&1u,index>>1u);
+  let pixel=even_pixel+offset;
+  let d=traced_depth_to_linear(pixel,z);
+  ds[index]=d;
+  if d>=nearest || (lit0 && !traced_nearer(d,even)) {
+   continue;
+  }
+  let f0=textureLoad(traced_f0,pixel,0);
+  let bit=1u<<index;
+  f0_mask|=bit;
+  let is_lit=gbuffer_lit(f0);
+  if is_lit {
+   lit_mask|=bit;
+  }
+  if !trace_directional_only && gbuffer_takes_baked_lights(f0) {
+   baked_mask|=bit;
+  }
+  if !is_lit || (lit0 && !traced_missed(q,offset,d,even)) {
+   continue;
+  }
+  chosen=index;
+  nearest=d;
+ }
+ if chosen==0u && !lit0 {
+  textureStore(traced_half_depth,q,traced.current,vec4(TRACED_SKY_DEPTH));
+  textureStore(traced_half_normal,q,vec4(0.));
+  return 0u;
+ }
+ let depth=ds[chosen];
+ let pixel=even_pixel+vec2(chosen&1u,chosen>>1u);
+ let chosen_normals=textureLoad(traced_normal,pixel,0);
+ let chosen_base=gbuffer_base_normal(chosen_normals);
+ textureStore(traced_half_depth,q,traced.current,vec4(depth));
+ textureStore(traced_half_normal,q,vec4(chosen_base,f32(chosen)));
+ var turn_index=chosen;
+ if turn_xor!=0u {
+  let turn=chosen^turn_xor;
+  for (var step=0u;step<TRACED_BLOCK_PIXELS;step++) {
+   let idx=turn^step;
+   if idx==chosen {
+    turn_index=chosen;
+    break;
+   }
+   let td=ds[idx];
+   if !traced_holds_receiver(td) || traced_closeness(td,depth)<=TRACED_LEAST_WEIGHT {
+    continue;
+   }
+   let bit=1u<<idx;
+   if (f0_mask&bit)==0u {
+    let f0=textureLoad(traced_f0,even_pixel+vec2(idx&1u,idx>>1u),0);
+    f0_mask|=bit;
+    if gbuffer_lit(f0) {
+     lit_mask|=bit;
+    }
+    if !trace_directional_only && gbuffer_takes_baked_lights(f0) {
+     baked_mask|=bit;
+    }
+   }
+   if (lit_mask&bit)!=0u {
+    turn_index=idx;
+    break;
+   }
+  }
+ }
+ let turn_pixel=even_pixel+vec2(turn_index&1u,turn_index>>1u);
+ var normal=chosen_base;
+ var coat_normal:vec3<f32>;
+ if turn_index==chosen {
+  coat_normal=gbuffer_coat_normal(chosen_normals);
+ } else {
+  let turn_normals=textureLoad(traced_normal,turn_pixel,0);
+  normal=gbuffer_base_normal(turn_normals);
+  coat_normal=gbuffer_coat_normal(turn_normals);
+ }
+ if trace_directional_only {
+  let index=traced.directional_light;
+  if index>=FRAME_DIRECTIONAL_LIGHTS {
+   return 0u;
+  }
+  let light=frame.directional_lights[index];
+  let to_light=normalize(light.direction_to_light);
+  if !light_faces(normal,coat_normal,to_light,light.disc_radius) {
+   return 0u;
+  }
+  let position=traced_position((vec2<f32>(turn_pixel)+.5)*traced.full.zw,zs[turn_index]);
+  let soft_radius=light.disc_radius*frame.shadow_softness;
+  var direction=to_light;
+  if soft_radius>0. {
+   direction=directional_ray_direction(to_light,soft_radius,traced_low_discrepancy(q));
+  }
+  let origin=traced_ray_origin(position,normal,coat_normal,direction);
+  return u32(scene_segment_visible(origin,direction,TRACED_T_MIN,TRACED_FAR,SCENE_SIDES_DIRECTIONAL_SHADOW));
+ }
+ let position=traced_position((vec2<f32>(turn_pixel)+.5)*traced.full.zw,zs[turn_index]);
+ let random=traced_low_discrepancy(q);
+ let untraced=select(shadow_mask_slots.baked,0u,(baked_mask&(1u<<turn_index))!=0u);
+ var bits=0u;
+ var slot_mask=traced.active_slots;
+ for (var i=0u;i<RT_SHADOW_LIGHTS;i++) {
+  if slot_mask==0u {
    break;
   }
-  if (m&1u)!=0u {
-   y^=v;
-  }
-  m>>=1u;
-  v^=(v>>1u);
- }
- return vec2(x,y);
-}
-fn traced_low_discrepancy(q:vec2<u32>,seed:u32)->vec2<f32> {
- let spatial=traced_hilbert_index(q)*TRACED_R2_STEP;
- let bits=spatial+traced_sobol2(seed);
- return vec2<f32>(bits>>vec2(8u))*(1./16777216.);
-}
-// The visibility words of tracing pixel `q`, its rays leaving
-// full-resolution `pixel`, a receiver, from its own depth and normals.
-fn traced_cast(q:vec2<u32>,pixel:vec2<u32>)->vec4<u32> {
- var words=vec4(0u);
- let f0=textureLoad(traced_f0,pixel,0);
- let position=traced_position((vec2<f32>(pixel)+.5)*traced.full.zw,textureLoad(traced_depth,pixel,0));
- let normals=textureLoad(traced_normal,pixel,0);
- let normal=gbuffer_base_normal(normals);
- let coat_normal=gbuffer_coat_normal(normals);
- // Low-discrepancy spatio-temporal draw on every light a pixel and frame.
- let random=traced_low_discrepancy(q,traced.seed);
- // The slots whose baked light the receiver never takes, as the lighting
- // pass decides it (gbuffer_takes_baked_lights): no ray for them.
- let untraced=select(shadow_mask_slots.baked,0u,gbuffer_takes_baked_lights(f0));
- for (var slot=0u;slot<RT_SHADOW_LIGHTS;slot++) {
+  let slot=countTrailingZeros(slot_mask);
+  slot_mask&=slot_mask-1u;
   let key=shadow_mask_slot_key(slot);
-  if key!=SHADOW_MASK_EMPTY && traced_visible(key,((untraced>>slot)&1u)!=0u,position,normal,coat_normal,random) {
-   words=traced_store(words,slot,1.);
+  if traced_visible(key,((untraced>>slot)&1u)!=0u,position,normal,coat_normal,random) {
+   bits|=1u<<slot;
   }
  }
- return words;
+ return bits;
 }
 
 // The tile's bits of the pixels that see each slot's light.
 var<workgroup> traced_tile:array<atomic<u32>,RT_SHADOW_LIGHTS>;
 
-// A workgroup is one 8×4 tile of the denoiser: its pixels' bits are
-// gathered as Wicked's trace gathers them into its tile buffer (309–319),
-// lane (y % 4) · 8 + x % 8 (ffx_denoiser_shadows_util.h
-// FFX_DNSR_Shadows_GetBitMaskFromPixelPosition), and its first
-// SHADOW_MASK_LAYERS invocations store a layer each.
+// A workgroup is one 8×4 tile (32 threads = 1 SIMDgroup on Apple Silicon),
+// matching Wicked's 8×4 tile masks without cross-tile barrier stalls.
 @compute @workgroup_size(8,4) fn traced_shadow_rays(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup_id) tile:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
- let words=traced_pixel(id.xy);
- for (var slot=0u;slot<RT_SHADOW_LIGHTS;slot++) {
-  if ((words[shadow_mask_layer(slot)]>>(8u*shadow_mask_channel(slot)))&0xffu)!=0u {
-   atomicOr(&traced_tile[slot],1u<<lane);
+ if trace_directional_only {
+  if lane==0u {
+   atomicStore(&traced_tile[0],0u);
+  }
+ } else {
+  if lane<RT_SHADOW_LIGHTS {
+   atomicStore(&traced_tile[lane],0u);
   }
  }
  workgroupBarrier();
- if lane<SHADOW_MASK_LAYERS {
-  let slots=shadow_mask_layer_slots(lane);
-  textureStore(traced_tiles,tile.xy,lane,vec4(
-   atomicLoad(&traced_tile[slots.x]),
-   atomicLoad(&traced_tile[slots.y]),
-   atomicLoad(&traced_tile[slots.z]),
-   atomicLoad(&traced_tile[slots.w]),
-  ));
+ let bits=traced_pixel(id.xy);
+ if trace_directional_only {
+  if bits!=0u {
+   atomicOr(&traced_tile[0],1u<<lane);
+  }
+  workgroupBarrier();
+  if lane==0u {
+   textureStore(traced_tiles,tile.xy,0u,vec4(atomicLoad(&traced_tile[0]),0u,0u,0u));
+  }
+ } else {
+  var remaining=bits;
+  for (var i=0u;i<RT_SHADOW_LIGHTS;i++) {
+   if remaining==0u {
+    break;
+   }
+   let slot=countTrailingZeros(remaining);
+   remaining&=remaining-1u;
+   atomicOr(&traced_tile[slot],1u<<lane);
+  }
+  workgroupBarrier();
+  if lane<SHADOW_MASK_LAYERS && (traced.active_words&(1u<<lane))!=0u {
+   let slots=shadow_mask_layer_slots(lane);
+   textureStore(traced_tiles,tile.xy,lane,vec4(
+    atomicLoad(&traced_tile[slots.x]),
+    atomicLoad(&traced_tile[slots.y]),
+    atomicLoad(&traced_tile[slots.z]),
+    atomicLoad(&traced_tile[slots.w]),
+   ));
+  }
  }
 }

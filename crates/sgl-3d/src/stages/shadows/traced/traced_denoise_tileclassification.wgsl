@@ -43,18 +43,18 @@
 // temporal sample count) and a slot a channel, a lane its own, where Wicked
 // keeps R11G11B10 a light (D-146).
 @group(0) @binding(0) var denoise_depth:texture_depth_2d;
-// The tracing pixels' shading normals the trace writes.
+// The tracing pixels' packed shading normals and block indices the trace writes.
 @group(0) @binding(1) var denoise_normal:texture_2d<f32>;
 // Every word's tile masks, a layer a word.
 @group(0) @binding(2) var denoise_tiles:texture_2d_array<u32>;
 @group(0) @binding(3) var denoise_moments_previous:texture_2d_array<f32>;
-@group(0) @binding(4) var denoise_history:texture_2d<u32>;
+@group(0) @binding(4) var denoise_history:texture_2d_array<u32>;
 @group(0) @binding(5) var denoise_previous_depth:texture_2d<f32>;
 @group(0) @binding(6) var denoise_motion:texture_2d<f32>;
 @group(0) @binding(7) var<uniform> traced:TracedParams;
 @group(0) @binding(8) var<uniform> shadow_mask_slots:ShadowMaskSlots;
 @group(0) @binding(9) var denoise_metadata:texture_storage_2d<rgba32uint,write>;
-@group(0) @binding(10) var denoise_reprojection:texture_storage_2d<rgba32uint,write>;
+@group(0) @binding(10) var denoise_reprojection:texture_storage_2d_array<r32uint,write>;
 @group(0) @binding(11) var denoise_moments:texture_storage_2d_array<rgba16float,write>;
 // The tracing resolution's linear depth this frame, the sky's where the
 // G-buffer drew nothing lit.
@@ -126,6 +126,10 @@ fn FFX_DNSR_Shadows_PreviousDepthDifference(previous_depth_uv:vec2<f32>,expected
  let pos=previous_depth_uv*dims-.5;
  let base=vec2<i32>(floor(pos));
  let f=pos-floor(pos);
+ if all(f==vec2(0.)) {
+  let d00=FFX_DNSR_Shadows_ReadPreviousLinearDepth(base);
+  return select(TRACED_SKY_DEPTH,abs(d00-expected),traced_holds_receiver(d00));
+ }
  let d00=FFX_DNSR_Shadows_ReadPreviousLinearDepth(base);
  let d10=FFX_DNSR_Shadows_ReadPreviousLinearDepth(base+vec2(1,0));
  let d01=FFX_DNSR_Shadows_ReadPreviousLinearDepth(base+vec2(0,1));
@@ -189,8 +193,15 @@ struct FFX_DNSR_Shadows_Surface {
 fn FFX_DNSR_Shadows_ReadSurface(did:vec2<u32>,receiver_depth:f32)->FFX_DNSR_Shadows_Surface {
  let record=traced_denoise_record(did);
  let pixel=traced_texel_pixel(did,record);
- let depth=select(0.,textureLoad(denoise_depth,pixel,0),traced_holds_receiver(receiver_depth));
- return FFX_DNSR_Shadows_Surface(depth,receiver_depth,record.xyz,textureLoad(denoise_motion,pixel,0));
+ var depth=0.;
+ var normal=vec3(0.);
+ if traced_holds_receiver(receiver_depth) {
+  normal=traced_denoise_normal(record);
+  if traced.depth_motion==0u {
+   depth=textureLoad(denoise_depth,pixel,0);
+  }
+ }
+ return FFX_DNSR_Shadows_Surface(depth,receiver_depth,normal,textureLoad(denoise_motion,pixel,0));
 }
 fn FFX_DNSR_Shadows_ReadDepth(surface:FFX_DNSR_Shadows_Surface)->f32 {
  return surface.depth;
@@ -208,9 +219,8 @@ fn FFX_DNSR_Shadows_GetPreviousLinearDepth(surface:FFX_DNSR_Shadows_Surface,worl
  return traced_previous_depth(surface.linear_depth,surface.motion,world_position);
 }
 // The word's slots' masks of an 8×4 tile, a lane each.
-fn FFX_DNSR_Shadows_ReadRaytracedShadowMask(linear_tile_index:u32)->FfxDnsrUint {
- let tiles=FFX_DNSR_Shadows_RoundedDivide(FFX_DNSR_Shadows_GetBufferDimensions().x,8u);
- return ffx_dnsr_uint(textureLoad(denoise_tiles,vec2(linear_tile_index%tiles,linear_tile_index/tiles),denoise_word,0));
+fn FFX_DNSR_Shadows_ReadRaytracedShadowMask(tile_index:vec2<u32>)->FfxDnsrUint {
+ return ffx_dnsr_uint(textureLoad(denoise_tiles,tile_index,denoise_word,0));
 }
 // Each slot's previous moments at `history_uv`, where the history is read,
 // zero in its first frame: mean (layer 0) and normalized spread (layer 1,
@@ -278,24 +288,39 @@ fn FFX_DNSR_Shadows_ReadPreviousMomentsBuffer(history_uv:vec2<f32>)->FFX_DNSR_Sh
 }
 // The history's means at `texel`, a slot a lane.
 fn traced_denoise_history(texel:vec2<i32>)->FfxDnsrFloat {
- let last=vec2<i32>(FFX_DNSR_Shadows_GetBufferDimensions())-1;
- return traced_denoise_unpack(textureLoad(denoise_history,clamp(texel,vec2(0),last),0)).mean;
+ let p=clamp(texel,vec2(0),vec2<i32>(FFX_DNSR_Shadows_GetBufferDimensions())-1);
+ var words=vec4(textureLoad(denoise_history,p,0u,0).x,0u,0u,0u);
+ if FFX_DNSR_LANE_COUNT>1u {
+  words.y=textureLoad(denoise_history,p,1u,0).x;
+  words.z=textureLoad(denoise_history,p,2u,0).x;
+  words.w=textureLoad(denoise_history,p,3u,0).x;
+ }
+ return ffx_dnsr_unpack_mean(ffx_dnsr_uint(words));
 }
 // The history's means at `history_uv`, filtered bilinearly and clamped to
 // the edge, as Wicked's sampler_linear_clamp filters it, from its four
-// texels about it.
+// texels about it (1-load fast path at exact texel centres).
 fn FFX_DNSR_Shadows_ReadHistory(history_uv:vec2<f32>)->FfxDnsrFloat {
  let dims=vec2<f32>(FFX_DNSR_Shadows_GetBufferDimensions());
  let position=history_uv*dims-.5;
  let base=vec2<i32>(floor(position));
  let fraction=position-floor(position);
+ if all(fraction==vec2(0.)) {
+  return traced_denoise_history(base);
+ }
  let top=mix(traced_denoise_history(base),traced_denoise_history(base+vec2(1,0)),fraction.x);
  let bottom=mix(traced_denoise_history(base+vec2(0,1)),traced_denoise_history(base+vec2(1,1)),fraction.x);
  return mix(top,bottom,fraction.y);
 }
 
 fn FFX_DNSR_Shadows_WriteReprojectionResults(did:vec2<u32>,mean:FfxDnsrFloat,variance:FfxDnsrFloat) {
- textureStore(denoise_reprojection,did,traced_denoise_pack(mean,variance));
+ let packed=ffx_dnsr_uint_texel(traced_denoise_pack(mean,variance));
+ textureStore(denoise_reprojection,did,0u,vec4(packed.x,0u,0u,0u));
+ if FFX_DNSR_LANE_COUNT>1u {
+  textureStore(denoise_reprojection,did,1u,vec4(packed.y,0u,0u,0u));
+  textureStore(denoise_reprojection,did,2u,vec4(packed.z,0u,0u,0u));
+  textureStore(denoise_reprojection,did,3u,vec4(packed.w,0u,0u,0u));
+ }
 }
 // Each slot's moments in its lane's channel of each moment's layer; one
 // lane leaves the word's other slots, which then hold no light, zero.
@@ -305,9 +330,8 @@ fn FFX_DNSR_Shadows_WriteMoments(did:vec2<u32>,m:FfxDnsrFloat,s:FfxDnsrFloat,cou
  textureStore(denoise_moments,did,1u,ffx_dnsr_float_texel(spread));
  textureStore(denoise_moments,did,2u,ffx_dnsr_float_texel(count));
 }
-fn FFX_DNSR_Shadows_WriteMetadata(idx:u32,mask:FfxDnsrUint) {
- let groups=FFX_DNSR_Shadows_RoundedDivide(FFX_DNSR_Shadows_GetBufferDimensions().x,8u);
- textureStore(denoise_metadata,vec2(idx%groups,idx/groups),ffx_dnsr_uint_texel(mask));
+fn FFX_DNSR_Shadows_WriteMetadata(gid:vec2<u32>,mask:FfxDnsrUint) {
+ textureStore(denoise_metadata,gid,ffx_dnsr_uint_texel(mask));
 }
 
 @compute @workgroup_size(64) fn traced_denoise_tile_classification(@builtin(workgroup_id) gid:vec3<u32>,@builtin(local_invocation_index) group_index:u32) {

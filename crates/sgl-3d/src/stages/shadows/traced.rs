@@ -50,12 +50,78 @@ struct Params {
     full: [f32; 4],
     reduced: [f32; 4],
     eye: [f32; 4],
+    depth_unpack: [f32; 4],
     frame: u32,
     seed: u32,
     depth_motion: u32,
     current: u32,
     jitter_delta: [f32; 2],
-    padding: [f32; 2],
+    sobol: [u32; 2],
+    active_slots: u32,
+    active_words: u32,
+    directional_light: u32,
+    padding: u32,
+}
+
+/// Fast linear depth unpack coefficients `(nx, ny, dz, dw)` for `projection`
+/// such that `-view_z = (z * nx + ny) / (z * dz + dw)`. Valid for every
+/// non-oblique perspective or orthographic projection (including jittered and
+/// off-center projections and orthographic near planes behind the camera);
+/// returns `[0.0; 4]` for oblique or degenerate projections, which tells the
+/// shader to fall back to full `inverse_view_projection` + `view`.
+pub(super) fn depth_unpack(projection: glam::Mat4) -> [f32; 4] {
+    let r2 = projection.row(2);
+    let r3 = projection.row(3);
+    if r2.x != 0. || r2.y != 0. || r3.x != 0. || r3.y != 0. {
+        return [0.; 4];
+    }
+    let (nx, ny, dz, dw) = (
+        -f64::from(r3.w),
+        f64::from(r2.w),
+        -f64::from(r3.z),
+        f64::from(r2.z),
+    );
+    let det = f64::from(r2.z) * f64::from(r3.w) - f64::from(r2.w) * f64::from(r3.z);
+    if det == 0. || !det.is_finite() {
+        return [0.; 4];
+    }
+    let scale = if dz != 0. {
+        dz
+    } else if dw != 0. {
+        dw
+    } else {
+        return [0.; 4];
+    };
+    let out = [
+        (nx / scale) as f32,
+        (ny / scale) as f32,
+        (dz / scale) as f32,
+        (dw / scale) as f32,
+    ];
+    if out.iter().all(|v| v.is_finite()) {
+        out
+    } else {
+        [0.; 4]
+    }
+}
+
+/// 2D Sobol (0, 2)-sequence temporal shift for `seed` whose low two bits
+/// rotate every four frames so both stride-1 frames and each subpixel of
+/// `traced_block_turn` (period 4) stratify the unit square.
+fn sobol2(seed: u32) -> [u32; 2] {
+    let pt = (seed & !3) | (seed.wrapping_add(seed >> 2) & 3);
+    let x = pt.reverse_bits();
+    let mut y = 0u32;
+    let mut v = 0x8000_0000u32;
+    let mut m = pt;
+    while m != 0 {
+        if (m & 1) != 0 {
+            y ^= v;
+        }
+        m >>= 1;
+        v ^= v >> 1;
+    }
+    [x, y]
 }
 
 static COMMON: shading::Module = shading::Module {
@@ -220,6 +286,101 @@ impl Pass {
     }
 }
 
+/// The upsample's single-layer (word 0 alone) and multi-layer pipelines,
+/// sharing one explicit bind group layout and one pair of cached groups so
+/// switching layer counts creates neither pipelines nor bind groups (AR-14).
+struct Upsample {
+    one: wgpu::ComputePipeline,
+    all: wgpu::ComputePipeline,
+    groups: [CachedGroup; 2],
+}
+
+impl Upsample {
+    fn new(creator: &Creator<'_>) -> Creation<Self> {
+        let device = creator.device();
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty,
+            count: None,
+        };
+        let uniform = wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let sampled = |sample_type| wgpu::BindingType::Texture {
+            sample_type,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ray-traced shadow upsample"),
+            entries: &[
+                entry(
+                    0,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
+                entry(
+                    1,
+                    sampled(wgpu::TextureSampleType::Float { filterable: false }),
+                ),
+                entry(2, sampled(wgpu::TextureSampleType::Depth)),
+                entry(3, uniform),
+                entry(
+                    4,
+                    wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: shadow_mask::FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                    },
+                ),
+                entry(5, uniform),
+                entry(
+                    6,
+                    sampled(wgpu::TextureSampleType::Float { filterable: false }),
+                ),
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ray-traced shadow upsample"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(UPSAMPLE_ENTRY),
+            source: wgpu::ShaderSource::Wgsl(shading::compose(&[&UPSAMPLE]).into()),
+        });
+        let make = |label, single_layer: bool| {
+            creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                module: &shader,
+                entry_point: Some(UPSAMPLE_ENTRY),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[("upsample_single_layer", f64::from(u8::from(single_layer)))],
+                    zero_initialize_workgroup_memory: false,
+                },
+                cache: None,
+            })
+        };
+        let one = make("ray-traced shadow upsample (single layer)", true);
+        let all = make("ray-traced shadow upsample", false);
+        one.zip(all).map(move |(one, all)| Self {
+            one,
+            all,
+            groups: [
+                CachedGroup::new(bind_group_layout.clone()),
+                CachedGroup::new(bind_group_layout),
+            ],
+        })
+    }
+}
+
 /// The ray-traced shadow stage. Owns its pipelines, targets (reallocated
 /// when the render size changes, and let go `denoise::IDLE_FRAMES` frames
 /// after it last ran), slot table and history, which continues across
@@ -227,9 +388,9 @@ impl Pass {
 pub(crate) struct TracedShadows {
     /// The trace's programs, with its group 3.
     paths: TracePaths,
-    /// The trace's pipeline for each form a frame's rays took.
-    trace: TracePipelines<()>,
-    upsample: Compiled<Pass>,
+    /// The trace's pipelines for each form a frame's rays took: `[all, directional_only]`.
+    trace: TracePipelines<(), [wgpu::ComputePipeline; 2]>,
+    upsample: Compiled<Upsample>,
     /// AMD's shadow denoiser over the slots that hold a light.
     denoiser: denoise::Denoiser,
     params: wgpu::Buffer,
@@ -481,6 +642,30 @@ impl TracedShadows {
         // depth where the projection's w row is (0, 0, -1, 0), a
         // perspective projection, whose view rays meet at the eye.
         let depth_motion = ctx.input.camera.projection.row(3) == glam::Vec4::new(0., 0., -1., 0.);
+        let mut active_slots = 0u32;
+        let mut active_words = 0u32;
+        for (word, layer) in table.lights.iter().enumerate() {
+            let mut word_active = false;
+            for (channel, &key) in layer.iter().enumerate() {
+                if key != shadow_mask::SHADOW_MASK_EMPTY {
+                    active_slots |= 1u32 << (word * 4 + channel);
+                    word_active = true;
+                }
+            }
+            if word_active {
+                active_words |= 1u32 << word;
+            }
+        }
+        let directional_only =
+            active_slots == 1 && table.lights[0][0] == shadow_mask::SHADOW_MASK_DIRECTIONAL;
+        let single_layer = active_words == 1;
+        let directional_light =
+            ctx.values
+                .frame
+                .directional_lights
+                .iter()
+                .position(|light| (light.flags & shading::uniforms::DIRECTIONAL_LIGHT_SHADOW) != 0)
+                .unwrap_or(ctx.values.frame.directional_lights.len()) as u32;
         crate::counters::write_buffer(
             ctx.queue,
             &self.params,
@@ -497,42 +682,55 @@ impl TracedShadows {
                     1. / reduced_height,
                 ],
                 eye: [eye.x, eye.y, eye.z, 1.],
+                depth_unpack: depth_unpack(ctx.input.camera.projection),
                 frame: run.count,
                 seed,
                 depth_motion: u32::from(depth_motion),
                 current: run.current as u32,
                 jitter_delta,
-                padding: [0.; 2],
+                sobol: sobol2(seed),
+                active_slots,
+                active_words,
+                directional_light,
+                padding: 0,
             }),
         );
         let current = run.current;
         let previous = 1 - current;
         let shared = ctx.targets;
         let resource = wgpu::BindingResource::TextureView;
-        // The trace's pipeline for the device's form, made through
-        // `TracePaths::pipeline`, so that a candidate program that fails
-        // falls the device back to the baseline before the group is made.
+        // The trace's pipelines for the device's form (general and
+        // directional-only), made through `TracePaths::pipeline`, so that a
+        // candidate program that fails falls the device back to the baseline
+        // before the group is made.
         let form = self.paths.pipeline(
             (ctx.device, ctx.compiler),
             Some(hardware),
             (&mut self.trace, ()),
             "ray-traced shadow rays",
             |creator: &Creator<'_>, shader, layout| {
-                creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("ray-traced shadow rays"),
-                    layout: Some(layout),
-                    module: shader,
-                    entry_point: Some(TRACE_ENTRY),
-                    compilation_options: Default::default(),
-                    cache: None,
-                })
+                let make = |label, dir_only: bool| {
+                    creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some(label),
+                        layout: Some(layout),
+                        module: shader,
+                        entry_point: Some(TRACE_ENTRY),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &[("trace_directional_only", f64::from(u8::from(dir_only)))],
+                            zero_initialize_workgroup_memory: false,
+                        },
+                        cache: None,
+                    })
+                };
+                Creation::array([
+                    make("ray-traced shadow rays", false),
+                    make("ray-traced shadow rays (directional)", true),
+                ])
             },
         );
         let upsample = self
             .upsample
-            .get(ctx.compiler, "ray-traced shadow upsample", || {
-                |creator: &Creator<'_>| Pass::new(creator, &UPSAMPLE, UPSAMPLE_ENTRY, &[], 2)
-            });
+            .get(ctx.compiler, "ray-traced shadow upsample", || Upsample::new);
         // Every program is asked for before a planning pass that lacks one
         // leaves the stage's commands out: the lighting pass still takes
         // the mask, whose pipeline it selects.
@@ -565,11 +763,10 @@ impl TracedShadows {
                         .timing
                         .and_then(|t| t.compute_pass("ray-traced shadow rays")),
                 });
-            pass.set_pipeline(
-                self.trace[&((), form)]
-                    .ready()
-                    .expect("the trace's pipeline was made above"),
-            );
+            let pipelines = self.trace[&((), form)]
+                .ready()
+                .expect("the trace's pipeline was made above");
+            pass.set_pipeline(&pipelines[usize::from(directional_only)]);
             pass.set_bind_group(0, ctx.bindings.camera_lit(), &[]);
             pass.set_bind_group(1, &ctx.scene.scene_group, &[]);
             pass.set_bind_group(3, trace_group, &[]);
@@ -625,7 +822,11 @@ impl TracedShadows {
                         .timing
                         .and_then(|t| t.compute_pass("ray-traced shadow upsample")),
                 });
-            pass.set_pipeline(&upsample.pipeline);
+            pass.set_pipeline(if single_layer {
+                &upsample.one
+            } else {
+                &upsample.all
+            });
             pass.set_bind_group(0, upsample_group, &[]);
             pass.dispatch_workgroups(targets.full[0].div_ceil(8), targets.full[1].div_ceil(8), 1);
         }
@@ -691,11 +892,16 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 1] {
             full,
             reduced,
             eye,
+            depth_unpack,
             frame,
             seed,
             depth_motion,
             current,
             jitter_delta,
+            sobol,
+            active_slots,
+            active_words,
+            directional_light,
             padding
         ]
     )]
