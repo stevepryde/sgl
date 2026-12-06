@@ -136,7 +136,7 @@ fn a_word_lets_go_of_its_targets_once_its_lights_have_been_gone_for_its_idle_fra
 // denoiser's scratch, about 59 MB at 1920×1080) kept until a resize after
 // it stops running (#1019); let go while a group still binds them, the
 // stage's own or the opaque stage's that take the mask (the lighting
-// pass's group 3, alone or with screen-space indirect light), so the device
+// pass's group 3), so the device
 // holds them still; let go within the idle frames, so a setting toggled for
 // a moment reallocates them; or made again without restarting, so the
 // stage reads what it held before. The oracles: the device's own count of
@@ -161,12 +161,7 @@ fn the_stage_lets_go_of_its_targets_once_it_has_not_run_for_its_idle_frames() {
     let size = [64, 64];
     let eye = Vec3::new(0., 9., 3.);
     let (mut scene, _) = scene(gpu, 6., &grate(), &[watched(true)]);
-    // Screen-space indirect light, whose groups bind the mask beside its
-    // kept result while both run.
-    let off = Settings {
-        screen_space_indirect: settings::ScreenSpaceIndirect::Low,
-        ..settings(false)
-    };
+    let off = settings(false);
     let on = Settings {
         ray_traced_shadows: true,
         ..off
@@ -177,8 +172,6 @@ fn the_stage_lets_go_of_its_targets_once_it_has_not_run_for_its_idle_frames() {
         advance(gpu, renderer, &mut scene, &input, settings);
         held_with_groups(&instance, &device)
     };
-    // Screen-space indirect light reads its kept result from its second
-    // frame, each half of its pair from its third.
     for _ in 0..3 {
         frame(&mut renderer, &off);
     }

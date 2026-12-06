@@ -8,8 +8,8 @@ use crate::content::identity::PlanarReflectorId;
 use crate::scene::planar_reflectors::Mirror;
 use crate::settings::{
     AmbientOcclusionQuality, Antialiasing, Bloom, ContactShadows, DepthOfField, MotionBlur,
-    PlanarReflections, SceneResolution, ScreenSpaceIndirect, ScreenSpaceReflections, Settings,
-    ShadowQuality, Sharpening, Upscaling, WorldSpaceReflections,
+    PlanarReflections, SceneResolution, ScreenSpaceReflections, Settings, ShadowQuality,
+    Sharpening, Upscaling, WorldSpaceReflections,
 };
 use crate::shading::gbuffer;
 use crate::stages::reflections::planar::Picture;
@@ -132,7 +132,6 @@ pub(super) fn settings(settings: &Settings) -> Settings {
         depth_of_field: DepthOfField::Off,
         motion_blur: MotionBlur::Off,
         ambient_occlusion: AmbientOcclusionQuality::Off,
-        screen_space_indirect: ScreenSpaceIndirect::Off,
         screen_space_reflections: ScreenSpaceReflections::Off,
         world_space_reflections: WorldSpaceReflections::Off,
         planar_reflections: PlanarReflections::Off,

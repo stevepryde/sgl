@@ -5259,3 +5259,23 @@ Use the [current specs](README.md) for implementation and the
   (`Δd < 0.001`) directly in front of a high-contrast patterned wall now
   relies on neighborhood/hull clipping and shading-change disocclusion rather
   than a stood-state mask.
+- **D-158 — Remove screen-space indirect light (SSIL) and commit to world-space dynamic GI (DDGI) + XeGTAO (2026-12-06).**
+  Context: Re-evaluated `Settings::screen_space_indirect` (`ScreenSpaceIndirect`,
+  `FrameInput::screen_space_indirect_radius`, `stages/opaque/screen_indirect*`)
+  under **D-76** after real-game playtesting and SGL's own Bistro/Sponza
+  captures (`bistro-daylight.json`, `BISTRO.md`). Even after D-153 moved
+  composition same-frame, SSIL forced the opaque stage into its two-pass form,
+  cost ~3.5–4.2 ms/frame plus lighting-pass overhead, added view-dependent
+  occlusion shadows behind foreground objects (such as held weapons) and
+  darkening/flicker under camera motion, and produced no reliable visual win
+  over world-space DDGI (`Settings::dynamic_gi`) paired with XeGTAO
+  (`Settings::ambient_occlusion`, which already supplies GTAO diffuse
+  multi-bounce occlusion under D-110).
+  Decision: **Remove SSIL completely** (settings, frame input, opaque pass,
+  group-3 bind layouts and camera geometry shader variants, tests, and the
+  `CDRIN SSRT3` upstream notice; superseding D-65, D-103, and D-153).
+  Owner direction on GI: SGL will **not** maintain a screen-space GI
+  alternative to DDGI. Indirect diffuse illumination investment is focused on
+  **world-space dynamic GI (`DDGI`, using hardware ray tracing when available)**
+  so that dynamic GI handles scene-wide bounce cleanly and even baked lighting
+  becomes obsolete, with XeGTAO handling local contact occlusion.

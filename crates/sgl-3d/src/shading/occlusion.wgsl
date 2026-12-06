@@ -6,8 +6,7 @@
 // the frame's ambient occlusion occludes no direct light. Baked light takes
 // the material's occlusion alone, in lit shading (surface.wgsl). Occluded
 // diffuse light bounces between the surfaces that hide it
-// (occlusion_diffuse), unless the frame's screen-space indirect light
-// measures that bounce (D-110).
+// (occlusion_diffuse, D-110).
 // Screen-space and world-space hits are visible surfaces and stay
 // unoccluded, as in Filament. Source completion occludes the camera's
 // opaque surfaces' ambient light (stages/reflections/source.wgsl); lit
@@ -36,11 +35,9 @@ fn occlusion_multi_bounce(visibility:f32,albedo:vec3<f32>)->vec3<f32> {
  let c=2.7552*albedo+vec3(.6903);
  return max(vec3(visibility),((visibility*a+b)*visibility+c)*visibility);
 }
-// The albedo of a surface whose near-field bounce the frame's screen-space
-// indirect light measures (ScreenIndirect.measured): its occluded diffuse
-// light takes no multi-bounce (occlusion_diffuse), for the two estimate the
-// same light.
-const OCCLUSION_MEASURED_BOUNCE:f32=-1.;
+// Sentinel negative albedo for surfaces without diffuse multi-bounce (e.g.
+// unlit surfaces): occluded diffuse light takes visibility alone.
+const OCCLUSION_NO_BOUNCE:f32=-1.;
 // What a receiver's `visibility` lets through of its diffuse indirect
 // light, each channel: the visibility's multi-bounce on its diffuse colour
 // `albedo`, as Filament ef1a133 scales its diffuse indirect light
@@ -49,7 +46,7 @@ const OCCLUSION_MEASURED_BOUNCE:f32=-1.;
 // (crates/bevy_pbr/src/deferred/deferred_lighting.wesl, ssao_multibounce
 // on the base colour). Modified: never above 1, which the fit passes by
 // 1e-4 near full visibility; full visibility occludes nothing, as
-// occlusion_environment; and a negative albedo (OCCLUSION_MEASURED_BOUNCE)
+// occlusion_environment; and a negative albedo (OCCLUSION_NO_BOUNCE)
 // takes the visibility alone.
 fn occlusion_diffuse(visibility:f32,albedo:vec3<f32>)->vec3<f32> {
  if visibility>=1. {

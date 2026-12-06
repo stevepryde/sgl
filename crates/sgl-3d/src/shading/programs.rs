@@ -64,34 +64,25 @@ pub(crate) enum CameraShadows {
 /// Which geometry program a pass draws with: the one every pass but the
 /// opaque stage's two-pass camera lighting and the camera's blended draws
 /// takes; the two-pass lighting pass's with what it binds at its group 3:
-/// the shadow mask's provider while ray-traced shadows run, the contact
-/// provider while contact shadows run, and screen-space indirect light's
-/// while that pass runs; and the blended draws', which on the Extended
-/// binding tier give a game's shader the opaque depth
+/// the shadow mask's provider while ray-traced shadows run, or the contact
+/// provider while contact shadows run; and the blended draws', which on the
+/// Extended binding tier give a game's shader the opaque depth
 /// (shader_scene_depth.wgsl).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum GeometryForm {
     Plain,
-    Camera {
-        shadows: CameraShadows,
-        screen_indirect: bool,
-    },
+    Camera { shadows: CameraShadows },
     Blended,
 }
 
 impl GeometryForm {
     /// Whether this form's program on a device of `tier` with `shader`
-    /// differs from the plain one: the camera lighting's with a mask or
-    /// screen-space indirect light, the blended draws' only for a game's
-    /// shader on the
-    /// Extended tier.
+    /// differs from the plain one: the camera lighting's with a mask, and
+    /// the blended draws' only for a game's shader on the Extended tier.
     pub fn distinct(self, tier: BindingTier, shader: ProgramShader<'_>) -> bool {
         match self {
             Self::Plain => false,
-            Self::Camera {
-                shadows,
-                screen_indirect,
-            } => shadows != CameraShadows::Maps || screen_indirect,
+            Self::Camera { shadows } => shadows != CameraShadows::Maps,
             Self::Blended => {
                 tier == BindingTier::Extended && matches!(shader, ProgramShader::Game(_))
             }
@@ -100,9 +91,9 @@ impl GeometryForm {
 }
 
 /// Scene geometry's camera and probe-capture passes. A program composes it
-/// with one shadow-mask provider, one contact provider, one screen-space
-/// indirect light provider, one lit provider, one material-map provider and
-/// one transmission provider (`geometry_program`).
+/// with one shadow-mask provider, one contact provider, one lit provider,
+/// one material-map provider and one transmission provider
+/// (`geometry_program`).
 pub(crate) static GEOMETRY: Module = Module {
     name: "geometry",
     source: sgl_post_fx::embed_wgsl!("geometry.wgsl"),
@@ -146,25 +137,20 @@ pub(crate) const VOLUME_SECOND_EXIT_FS_ENTRY: &str = "volume_second_exit_fs";
 /// `GEOMETRY` with the shadow mask's provider for a camera form with the
 /// shadow mask, else with the provider that holds no slot; the contact
 /// provider for a camera form with the contact mask, else the one that
-/// leaves the maps alone; screen-space indirect light's provider for a
-/// camera form with it, else the one that gives none; the tier's lit,
-/// material-map and transmission providers; the occlusion and specular
-/// provider that samples those maps where `occlusion_specular`
-/// (`view::pipelines::Variant::occlusion_specular`), else their fallbacks';
-/// and the scene depth provider of a game's shader's blended draws on the
-/// Extended tier, else none.
+/// leaves the maps alone; the tier's lit, material-map and transmission
+/// providers; the occlusion and specular provider that samples those maps
+/// where `occlusion_specular` (`view::pipelines::Variant::occlusion_specular`),
+/// else their fallbacks'; and the scene depth provider of a game's shader's
+/// blended draws on the Extended tier, else none.
 pub(crate) fn geometry_program(
     form: GeometryForm,
     tier: BindingTier,
     shader: ProgramShader<'_>,
     occlusion_specular: bool,
 ) -> String {
-    let (shadows, screen_indirect) = match form {
-        GeometryForm::Camera {
-            shadows,
-            screen_indirect,
-        } => (shadows, screen_indirect),
-        _ => (CameraShadows::Maps, false),
+    let shadows = match form {
+        GeometryForm::Camera { shadows } => shadows,
+        _ => CameraShadows::Maps,
     };
     let mask = if shadows == CameraShadows::ShadowMask {
         &super::SHADOW_MASK
@@ -176,11 +162,6 @@ pub(crate) fn geometry_program(
     } else {
         &super::CONTACT_SHADOW_NONE
     };
-    let bounce = if screen_indirect {
-        &super::CAMERA_SCREEN_INDIRECT
-    } else {
-        &super::CAMERA_SCREEN_INDIRECT_NONE
-    };
     let depth = if form == GeometryForm::Blended && form.distinct(tier, shader) {
         &SHADER_SCENE_DEPTH
     } else {
@@ -191,7 +172,6 @@ pub(crate) fn geometry_program(
             &GEOMETRY,
             mask,
             contact,
-            bounce,
             super::lit_provider(tier),
             super::material_provider(tier),
             super::occlusion_specular_provider(tier, occlusion_specular),

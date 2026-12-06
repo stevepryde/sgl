@@ -622,16 +622,11 @@ pub(super) fn finish_view(
 }
 
 /// The opaque stage in the stage order's named parts: in the fused form
-/// (when occlusion culling, traced/contact shadows and screen-space indirect
-/// light are all off), one pass writes the G-buffer and lights it, followed
-/// by ambient occlusion. In the two-pass form, the G-buffer runs first (per
-/// phase with the cull stage between them while occlusion culling runs),
-/// then ray-traced or contact shadows, then ambient occlusion (and its depth
-/// pyramid) and screen-space indirect light (gathering same-frame occlusion
-/// and motion-reprojected previous-frame bounce radiance), then opaque
-/// lighting consumes this frame's indirect result directly, and finally
-/// screen-space indirect light captures this frame's lit radiance for the
-/// next frame.
+/// (when occlusion culling and traced/contact shadows are off), one pass
+/// writes the G-buffer and lights it, followed by ambient occlusion. In the
+/// two-pass form, the G-buffer runs first (per phase with the cull stage
+/// between them while occlusion culling runs), then ray-traced or contact
+/// shadows, then opaque lighting and ambient occlusion.
 pub(super) fn encode_opaque(
     opaque: &mut Opaque,
     cull: &mut Cull,
@@ -650,22 +645,8 @@ pub(super) fn encode_opaque(
     let mask = traced
         .map(CameraMask::Traced)
         .or(contact.map(CameraMask::Contact));
-    if ctx.effective.fused {
-        // Let encode_lighting drop any cached two-pass mask/indirect bind
-        // groups when a view returns to the fused form (AR-14 / #1019); it
-        // skips the split lighting pass itself while fused.
-        opaque.encode_lighting(ctx, mask);
-        opaque.encode_ambient_occlusion(ctx);
-    } else {
-        // Two-pass form: depth and normals are complete, so depth pyramid,
-        // ambient occlusion and same-frame screen-space indirect light run
-        // before opaque lighting consumes this frame's bounce, then this
-        // frame's lit radiance is captured for the next frame.
-        opaque.encode_ambient_occlusion(ctx);
-        opaque.encode_screen_indirect(ctx);
-        opaque.encode_lighting(ctx, mask);
-        opaque.capture_screen_indirect_radiance(ctx);
-    }
+    opaque.encode_lighting(ctx, mask);
+    opaque.encode_ambient_occlusion(ctx);
 }
 
 /// The view holding `kind`.

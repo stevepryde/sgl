@@ -595,8 +595,7 @@ every one as a job for the game's worker threads
 
 - **Ambient occlusion**: XeGTAO after opaque shading, which occludes ambient
   light (its diffuse share, less on a bright surface, whose neighbours
-  bounce light into its creases, unless screen-space indirect light
-  measures that bounce; and the specular multiple scattering a rough
+  bounce light into its creases; and the specular multiple scattering a rough
   metal reflects most of) and environment and probe reflections, and the
   volumes' sky visibility occludes the sky's reflection beyond its reach;
   turning it on draws no geometry again. Spatial and AO-owned temporal filtering run
@@ -604,13 +603,6 @@ every one as a job for the game's worker threads
   moving receivers eligible for history, and a still surface follows an
   occluder that comes or goes within a few frames.
   [Ambient occlusion](../README.md#ambient-occlusion).
-- **Screen-space indirect light**: opt-in diffuse bounce between nearby
-  surfaces on screen, a lit wall onto the floor beside it, gathered at half
-  resolution after ambient occlusion and lit one frame late as baked light;
-  light whose source is off screen, hidden or facing away is absent. Moving
-  objects and changed lights are followed within a few frames, without a
-  trail.
-  [Screen-space indirect light](../README.md#screen-space-indirect-light).
 - **Antialiasing**: SGL's DiligentFX-derived TAA in `sgl-post-fx`, SMAA at
   SMAA 2.8's Low, Medium, High or Ultra preset, or AMD FSR3.1 temporal upscaling (no frame generation).
   [Temporal anti-aliasing](../README.md#temporal-anti-aliasing).

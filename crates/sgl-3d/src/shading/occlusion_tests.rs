@@ -38,8 +38,7 @@ const CASES:u32={}u;
 // on another albedo or channel; its fit mistyped; a result below the
 // visibility (the fit dips under it on dark surfaces) or above 1 (it passes
 // 1 by 7e-5 at visibility 0.9999 on white); an unoccluded surface changed;
-// or a surface whose bounce screen-space indirect light measures bounced
-// all the same. The oracle is the fit Jimenez et al. publish (2016,
+// or a negative no-bounce albedo bounced all the same. The oracle is the fit Jimenez et al. publish (2016,
 // "Practical Real-Time Strategies for Accurate Indirect Occlusion"), each
 // value worked by hand: ((v a + b) v + c) v with a = 2.0404 ρ − 0.3324,
 // b = −4.7951 ρ + 0.6417, c = 2.7552 ρ + 0.6903, never under v. The bound is
@@ -57,7 +56,7 @@ fn occluded_diffuse_light_bounces_by_gtao_s_fit() {
         // The fit's 1.00007 lies over 1.
         ([0.9999, 1., 1., 1.], [1.; 3]),
         ([1., 0.3, 0.6, 0.9], [1.; 3]),
-        // Screen-space indirect light measures this surface's bounce.
+        // Negative sentinel albedo: no multi-bounce.
         ([0.5, -1., -1., -1.], [0.5; 3]),
     ];
     let inputs: Vec<[f32; 4]> = cases.iter().map(|(input, _)| *input).collect();
@@ -165,8 +164,7 @@ const SPLIT_SIZE: [u32; 2] = [256, 120];
 // float, which a device may flush to zero, or an infinity or NaN, which
 // reads back as anything; two codes that are one half float; the share and
 // the albedo exchanged or read at another scale; or no albedo read as
-// albedo 0, which bounces a surface screen-space indirect light already
-// measured. The oracle is the round trip through a real RGBA16F target:
+// albedo 0. The oracle is the round trip through a real RGBA16F target:
 // every share in 255ths with every albedo in 118ths and with none, written
 // by the lit shading's encoder into a target of the lit colour's format and
 // read by completion's decoder, is the share and albedo given, to f32

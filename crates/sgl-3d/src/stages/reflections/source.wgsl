@@ -95,9 +95,8 @@ struct CompletedSource {
 }
 // A lit receiver's ambient light (gbuffer_ambient) loses what its
 // `visibility` (source_visibility) hides: of its diffuse share, what the
-// visibility's multi-bounce on its albedo hides (occlusion_diffuse), the
-// visibility alone where the frame's screen-space indirect light measures
-// that bounce; of its multiple scattering, what its base lobe's specular
+// visibility's multi-bounce on its albedo hides (occlusion_diffuse), or the
+// visibility alone for a negative sentinel albedo; of its multiple scattering, what its base lobe's specular
 // occlusion hides (occlusion_ambient). A screen-space method's traced lobe takes no
 // environment specular here; the method's composition adds it by
 // confidence. Incident radiance includes both lobes so another receiver

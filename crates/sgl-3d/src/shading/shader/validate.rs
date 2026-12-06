@@ -98,8 +98,8 @@ const VOLUME_PATH: &str = "scene_volume_path";
 /// The validator wgpu creates modules with (`ValidationFlags::all()`), with
 /// the capabilities SGL3D's programs need and nothing more, so a game's
 /// module reaches no feature a device may lack: cube array textures, and
-/// WGSL's core `pack2x16float` and `unpack2x16float`, which screen-space
-/// indirect light's kept result packs with and which wgpu grants every
+/// WGSL's core `pack2x16float` and `unpack2x16float`, which the G-buffer's
+/// ambient split packs with (`gbuffer.wgsl`) and which wgpu grants every
 /// WebGPU-compliant adapter (`DownlevelFlags::SHADER_F16_IN_F32`).
 pub(crate) fn validator() -> naga::valid::Validator {
     naga::valid::Validator::new(
@@ -277,30 +277,16 @@ fn reads_time(module: &naga::Module, info: &naga::valid::ModuleInfo) -> bool {
 /// these programs accept is accepted there too; the layout tests validate
 /// those programs with a game's module.
 pub(crate) fn programs(tier: BindingTier, shader: ProgramShader<'_>) -> Vec<(String, String)> {
-    use crate::shading::programs::CameraShadows::{ContactMask, Maps, ShadowMask};
+    use crate::shading::programs::CameraShadows::{ContactMask, ShadowMask};
     let mut programs = vec![(
         "geometry".to_owned(),
         geometry_program(GeometryForm::Plain, tier, shader, false),
     )];
-    for (label, shadows, screen_indirect) in [
-        ("geometry with the shadow mask", ShadowMask, false),
-        ("geometry with the contact mask", ContactMask, false),
-        ("geometry with screen-space indirect light", Maps, true),
-        (
-            "geometry with the shadow mask and screen-space indirect light",
-            ShadowMask,
-            true,
-        ),
-        (
-            "geometry with the contact mask and screen-space indirect light",
-            ContactMask,
-            true,
-        ),
+    for (label, shadows) in [
+        ("geometry with the shadow mask", ShadowMask),
+        ("geometry with the contact mask", ContactMask),
     ] {
-        let form = GeometryForm::Camera {
-            shadows,
-            screen_indirect,
-        };
+        let form = GeometryForm::Camera { shadows };
         programs.push((
             label.to_owned(),
             geometry_program(form, tier, shader, false),

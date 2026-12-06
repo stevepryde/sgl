@@ -260,7 +260,7 @@ fn thin_sizes_render_with_fog() {
 // view's resize replaced, so a view resized and not rendered again (one a
 // game stops listing, a planar reflector's kept reflected view) holds its
 // old full-size targets alive. The fixture: a view under TAA with
-// occlusion culling, ambient occlusion, screen-space indirect light,
+// occlusion culling, ambient occlusion,
 // contact shadows from a shadowed sun and each screen-space reflection
 // method, rendered for three frames, then resized
 // smaller and not rendered, the device polled so that it holds only what
@@ -271,7 +271,7 @@ fn thin_sizes_render_with_fog() {
 fn a_resized_view_holds_no_target_it_replaced() {
     use crate::settings::{
         AmbientOcclusionQuality, Antialiasing, ContactShadows, ReflectionMethod,
-        ScreenSpaceIndirect, ScreenSpaceReflections,
+        ScreenSpaceReflections,
     };
     for reflection_method in [ReflectionMethod::Crystal, ReflectionMethod::Velvet] {
         let Some((instance, device, queue)) = test_support::counted_device() else {
@@ -282,7 +282,6 @@ fn a_resized_view_holds_no_target_it_replaced() {
         let settings = Settings {
             antialiasing: Antialiasing::Taa,
             ambient_occlusion: AmbientOcclusionQuality::High,
-            screen_space_indirect: ScreenSpaceIndirect::High,
             contact_shadows: ContactShadows::Medium,
             screen_space_reflections: ScreenSpaceReflections::Full,
             reflection_method,

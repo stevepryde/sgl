@@ -133,19 +133,9 @@ pub(crate) mod shadow_mask {
     pub(crate) const SLOTS: u32 = 9;
 }
 
-/// The opaque stage's fused and lighting passes' group 3 while screen-space
-/// indirect light has a kept result, as bind_screen_indirect.wgsl declares
-/// it: numbers clear of the blended group 3's and the shadow mask's, which
-/// the same program declares.
-pub(crate) mod screen_indirect {
-    pub(crate) const KEPT: u32 = 10;
-    pub(crate) const VIEW: u32 = 11;
-}
-
 /// The opaque stage's lighting pass's group 3 while contact shadows run, as
 /// bind_contact_shadow.wgsl declares it: a number clear of the blended
-/// group 3's and screen-space indirect light's, which the same program
-/// declares, and the shadow mask's.
+/// group 3's, which the same program declares, and the shadow mask's.
 pub(crate) mod contact_shadow {
     pub(crate) const MASK: u32 = 12;
 }
@@ -561,76 +551,10 @@ pub(crate) fn shadow_mask_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
     ]
 }
 
-/// The fused and lighting passes' group 3 while screen-space indirect
-/// light has a kept result: bind_screen_indirect.wgsl's kept result and its
-/// view.
-pub(crate) fn screen_indirect(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    layout(
-        device,
-        "screen-space indirect light",
-        &screen_indirect_entries(),
-    )
-}
-
-/// The lighting pass's group 3 while ray-traced shadows run and
-/// screen-space indirect light has a kept result: both providers'
-/// bindings.
-pub(crate) fn shadow_mask_screen_indirect(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    let entries: Vec<_> = shadow_mask_entries()
-        .into_iter()
-        .chain(screen_indirect_entries())
-        .collect();
-    layout(
-        device,
-        "ray-traced shadow mask and screen-space indirect light",
-        &entries,
-    )
-}
-
-/// Group 3's entries for screen-space indirect light's kept result.
-pub(crate) fn screen_indirect_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
-    [
-        wgpu::BindGroupLayoutEntry {
-            binding: screen_indirect::KEPT,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Uint,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        },
-        wgpu::BindGroupLayoutEntry {
-            binding: screen_indirect::VIEW,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        },
-    ]
-}
-
 /// The lighting pass's group 3 while contact shadows run:
 /// bind_contact_shadow.wgsl's contact mask.
 pub(crate) fn contact_shadow(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     layout(device, "contact shadow mask", &contact_shadow_entries())
-}
-
-/// The lighting pass's group 3 while contact shadows run and screen-space
-/// indirect light has a kept result: both providers' bindings.
-pub(crate) fn contact_shadow_screen_indirect(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    let entries: Vec<_> = contact_shadow_entries()
-        .into_iter()
-        .chain(screen_indirect_entries())
-        .collect();
-    layout(
-        device,
-        "contact shadow mask and screen-space indirect light",
-        &entries,
-    )
 }
 
 /// Group 3's entries for the lighting pass while contact shadows run.

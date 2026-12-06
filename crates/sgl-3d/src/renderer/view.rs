@@ -293,13 +293,7 @@ impl View {
             opaque: boxed(|| {
                 Opaque::new(
                     &bindings.unlit,
-                    [
-                        &bindings.shadow_mask,
-                        &bindings.contact_shadow,
-                        &bindings.screen_indirect,
-                        &bindings.shadow_mask_screen_indirect,
-                        &bindings.contact_shadow_screen_indirect,
-                    ],
+                    [&bindings.shadow_mask, &bindings.contact_shadow],
                 )
             }),
             traced_shadows: boxed(|| TracedShadows::new(device, &bindings.lit, &bindings.scene)),

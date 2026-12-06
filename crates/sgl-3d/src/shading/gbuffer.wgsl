@@ -240,8 +240,7 @@ fn gbuffer_multiscatter_share(diffuse:vec3<f32>,multi:vec3<f32>)->f32 {
 // Lit colour's alpha at a lit pixel, the split of its ambient light: the
 // multiple scattering's share of it, in 255ths, and the albedo its occluded
 // diffuse share bounces on (occlusion_albedo), in 118ths, or none for a
-// negative albedo, whose bounce the frame's screen-space indirect light
-// measures (OCCLUSION_MEASURED_BOUNCE). The G-buffer has no other channel
+// negative albedo (OCCLUSION_NO_BOUNCE, e.g. unlit surfaces). The G-buffer has no other channel
 // free, so the two share the alpha's half float as the bits of its code:
 // the share in the low 8 and, above it, 4 for no albedo or 5 more than the
 // albedo's step. Those are exactly the finite, normal half floats, 0x0400 to

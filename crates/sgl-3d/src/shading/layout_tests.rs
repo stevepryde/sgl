@@ -40,7 +40,7 @@ pub(crate) use mirror;
 
 /// Every program the crate composes, by its root module's name.
 fn programs() -> Vec<(&'static str, String)> {
-    let roots: [&'static super::Module; 46] = [
+    let roots: [&'static super::Module; 45] = [
         &crate::shading::PACKED_VERTEX,
         &crate::stages::reflections::planar::PLANAR,
         &crate::stages::opaque::backdrop::BACKDROP,
@@ -56,7 +56,6 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::transparent::heat::HEAT,
         &crate::stages::transparent::transmission::COPY,
         &crate::stages::opaque::ambient_occlusion::XE_GTAO,
-        &crate::stages::opaque::screen_indirect::SCREEN_INDIRECT_PASS,
         &crate::view::post_fx::INPUTS,
         &crate::stages::reflections::source::COMPLETION,
         &crate::stages::reflections::probe_culling::PROBE_CULLING,
@@ -100,17 +99,15 @@ fn programs() -> Vec<(&'static str, String)> {
     // The geometry program with each shadow-mask provider (exactly one, the
     // mask's for the lighting pass while ray-traced shadows run), each
     // contact provider (the contact mask's for the lighting pass while
-    // contact shadows run, never with the shadow mask), each screen-space
-    // indirect light provider (exactly one, the kept result's for the camera
-    // lighting while it has one), each binding tier's material-map provider
-    // and each occlusion and specular provider, and the caster program, each
-    // with the default shader provider and with a game's module (a fixture
-    // that reads every part of the contract), the blended draws' with its
-    // scene depth on Extended.
+    // contact shadows run, never with the shadow mask), each binding tier's
+    // material-map provider and each occlusion and specular provider, and the
+    // caster program, each with the default shader provider and with a game's
+    // module (a fixture that reads every part of the contract), the blended
+    // draws' with its scene depth on Extended.
     {
         use crate::shading::bind::BindingTier::{Basic, Extended};
         use crate::shading::programs::{
-            CameraShadows::{ContactMask, Maps, ShadowMask},
+            CameraShadows::{ContactMask, ShadowMask},
             GeometryForm::{Blended, Camera, Plain},
             ProgramShader::{Default, Game},
             caster_program, geometry_program,
@@ -120,12 +117,12 @@ fn programs() -> Vec<(&'static str, String)> {
             crate::shading::hdr_effect::program(crate::shading::hdr_effect::IDENTITY),
         ));
         let game = Game(crate::shading::shader::tests::FIXTURE);
-        let camera = |shadows, screen_indirect| Camera {
-            shadows,
-            screen_indirect,
+        let shadow_mask = Camera {
+            shadows: ShadowMask,
         };
-        let shadow_mask = camera(ShadowMask, false);
-        let contact = camera(ContactMask, false);
+        let contact = Camera {
+            shadows: ContactMask,
+        };
         programs.extend([
             (
                 "geometry",
@@ -142,26 +139,6 @@ fn programs() -> Vec<(&'static str, String)> {
             (
                 "geometry_shadow_mask_basic",
                 geometry_program(shadow_mask, Basic, Default, false),
-            ),
-            (
-                "geometry_screen_indirect",
-                geometry_program(camera(Maps, true), Extended, Default, false),
-            ),
-            (
-                "geometry_screen_indirect_basic",
-                geometry_program(camera(Maps, true), Basic, Default, false),
-            ),
-            (
-                "geometry_shadow_mask_screen_indirect_basic",
-                geometry_program(camera(ShadowMask, true), Basic, Default, false),
-            ),
-            (
-                "geometry_shader_screen_indirect",
-                geometry_program(camera(ShadowMask, true), Extended, game, false),
-            ),
-            (
-                "geometry_contact_shadow_screen_indirect_basic",
-                geometry_program(camera(ContactMask, true), Basic, Default, false),
             ),
             (
                 "geometry_contact_shadow",
@@ -203,7 +180,7 @@ fn programs() -> Vec<(&'static str, String)> {
             ),
             (
                 "geometry_occlusion_specular_shader",
-                geometry_program(camera(ShadowMask, true), Extended, game, true),
+                geometry_program(shadow_mask, Extended, game, true),
             ),
             (
                 "blended_occlusion_specular_shader",
@@ -257,7 +234,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
     use crate::shading::programs as view;
     use crate::stages::cull::{self, pyramid};
     use crate::stages::dynamic_gi::pipelines as gi;
-    use crate::stages::opaque::{ambient_occlusion as ao, backdrop, screen_indirect as si};
+    use crate::stages::opaque::{ambient_occlusion as ao, backdrop};
     use crate::stages::post::{bloom, inputs, local_exposure, smaa, tone_map};
     use crate::stages::reflections::{probe_culling, source, velvet, world};
     use crate::stages::shadows::{contact, local, traced, traced::denoise};
@@ -313,18 +290,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         ("geometry_shader", geometry.clone()),
         ("geometry_shader_basic", geometry.clone()),
         ("geometry_shader_shadow_mask", geometry.clone()),
-        ("geometry_screen_indirect", geometry.clone()),
-        ("geometry_screen_indirect_basic", geometry.clone()),
-        (
-            "geometry_shadow_mask_screen_indirect_basic",
-            geometry.clone(),
-        ),
-        ("geometry_shader_screen_indirect", geometry.clone()),
         ("geometry_shader_contact_shadow", geometry.clone()),
-        (
-            "geometry_contact_shadow_screen_indirect_basic",
-            geometry.clone(),
-        ),
         ("geometry_shader_blended", geometry.clone()),
         ("geometry_occlusion_specular", geometry.clone()),
         ("geometry_occlusion_specular_shader", geometry.clone()),
@@ -414,19 +380,6 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 ao::PREFILTER_MIP4_ENTRY,
                 ao::MAIN_PASS_ENTRY,
                 ao::DENOISE_ENTRY,
-            ],
-        ),
-        (
-            si::SCREEN_INDIRECT_PASS.name,
-            vec![
-                si::CAPTURE_ENTRY,
-                si::PREFILTER_ENTRY,
-                si::PREFILTER_COARSE_ENTRY,
-                si::GATHER_ENTRY,
-                si::TEMPORAL_ENTRY,
-                si::FILTER_NEAR_ENTRY,
-                si::FILTER_MID_ENTRY,
-                si::FILTER_FAR_ENTRY,
             ],
         ),
         (
@@ -1045,7 +998,6 @@ fn rust_mirrors_match_wgsl_layouts() {
     .chain(crate::stages::reflections::velvet::mirrors())
     .chain(crate::stages::reflections::planar::mirrors())
     .chain(crate::stages::opaque::ambient_occlusion::mirrors())
-    .chain(crate::stages::opaque::screen_indirect::mirrors())
     .chain(crate::stages::exposure::mirrors())
     .chain(super::hdr_effect::mirrors())
     .chain(crate::stages::depth_of_field::mirrors())
@@ -1377,8 +1329,7 @@ fn declared_bindings(label: &str, source: &str, group: u32) -> Vec<(String, u32)
 #[wasm_bindgen_test(unsupported = test)]
 fn rust_binding_names_match_wgsl_bindings() {
     use super::bind::{
-        self, blended, caster, contact_shadow, group0, group1, group2, hardware, screen_indirect,
-        shadow_mask,
+        self, blended, caster, contact_shadow, group0, group1, group2, hardware, shadow_mask,
     };
     let named = [
         (0, "view", group0::VIEW),
@@ -1467,8 +1418,6 @@ fn rust_binding_names_match_wgsl_bindings() {
         (3, "scene_tlas", hardware::SCENE_TLAS),
         (3, "shadow_mask", shadow_mask::MASK),
         (3, "shadow_mask_slots", shadow_mask::SLOTS),
-        (3, "screen_indirect_kept", screen_indirect::KEPT),
-        (3, "screen_indirect_view", screen_indirect::VIEW),
         (3, "contact_shadow_mask", contact_shadow::MASK),
     ];
     let numbers = |entries: &[wgpu::BindGroupLayoutEntry]| -> Vec<u32> {
@@ -1565,12 +1514,6 @@ fn rust_binding_names_match_wgsl_bindings() {
             &[&super::BIND_SHADOW_MASK],
             3,
             numbers(&bind::shadow_mask_entries()),
-        ),
-        (
-            "bind_screen_indirect",
-            &[&super::BIND_SCREEN_INDIRECT],
-            3,
-            numbers(&bind::screen_indirect_entries()),
         ),
         (
             "bind_contact_shadow",
@@ -1715,7 +1658,6 @@ fn rust_constants_match_wgsl_twins() {
     .chain(crate::stages::outline::constants())
     .chain(crate::stages::post::local_exposure::constants())
     .chain(crate::stages::opaque::ambient_occlusion::constants())
-    .chain(crate::stages::opaque::screen_indirect::constants())
     .chain(crate::stages::fog::constants())
     .chain(super::shadow_mask::constants())
     .chain(super::sky::constants())

@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` removes screen-space indirect light (`settings::ScreenSpaceIndirect`, `Settings::screen_space_indirect`, `FrameInput::screen_space_indirect_radius`) and its `CDRIN SSRT3` notice ([D-158](specs/decisions.md), [settings](crates/sgl-3d/docs/settings.md)). Remove `screen_space_indirect` from `Settings` literals/menus and `screen_space_indirect_radius` from `FrameInput` literals; use world-space dynamic GI (`Settings::dynamic_gi` with `Scene::set_dynamic_gi_volume`) alongside XeGTAO (`Settings::ambient_occlusion`, which applies diffuse multi-bounce occlusion) instead.
+
 ## 0.16.0 — 2026-12-06
 
 Move every SGL crate to `0.16.0` together and commit the updated `Cargo.lock`.

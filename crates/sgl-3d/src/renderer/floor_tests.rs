@@ -30,10 +30,9 @@ const EXTENDED_SAMPLED_TEXTURES: u32 = 48;
 // (transmissive, dispersive blended receivers of screen-space reflections
 // that between them carry every material map, one through a game's shader
 // that reads the scene depth, a masked wall through the same shader,
-// world-space reflections, ambient occlusion, screen-space indirect light,
-// whose second frame binds its kept result, fog under a procedural sky with
+// world-space reflections, ambient occlusion, fog under a procedural sky with
 // aerial perspective, contact shadows from a shadowed sun, whose lighting
-// pass binds the contact mask beside that kept result, and TAA, over an
+// pass binds the contact mask, and TAA, over an
 // irradiance volume and a dynamic GI volume) on a device of
 // those limits and no optional feature raise no validation error, the
 // device reports the Basic tier, and dynamic GI is reported off.
@@ -220,7 +219,6 @@ fn heaviest_frame(limits: wgpu::Limits, trace: wgpu::Trace) -> (BindingTier, Dyn
         world_space_reflections: settings::WorldSpaceReflections::Moving,
         dynamic_gi: DynamicGiQuality::High,
         ambient_occlusion: settings::AmbientOcclusionQuality::High,
-        screen_space_indirect: settings::ScreenSpaceIndirect::High,
         atmosphere: true,
         contact_shadows: settings::ContactShadows::Long,
         ..Settings::default()

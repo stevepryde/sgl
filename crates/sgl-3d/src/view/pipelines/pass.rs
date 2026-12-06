@@ -15,15 +15,12 @@ pub(crate) enum GeometryPass {
     GBufferAnisotropy,
     /// Lit colour, its ambient light, motion and source identity over the
     /// G-buffer's depth, the camera's surfaces shadowed as `shadows` says,
-    /// and with `screen_indirect` this frame's screen-space indirect light,
-    /// all bound at group 3 (`shading::bind::shadow_mask` or
-    /// `shading::bind::contact_shadow`, and `shading::bind::screen_indirect`).
+    /// bound at group 3 (`shading::bind::shadow_mask` or
+    /// `shading::bind::contact_shadow`).
     Lighting {
         shadows: crate::shading::programs::CameraShadows,
-        screen_indirect: bool,
     },
-    /// `GBuffer` and `Lighting` in one pass (never used with screen-space
-    /// indirect light, which gathers against the G-buffer before lighting).
+    /// `GBuffer` and `Lighting` in one pass.
     Fused,
     /// A GPU-built directional cascade's casters, pulled as the camera's
     /// are, their positions from the positions slab their set binds.
@@ -84,37 +81,10 @@ pub(crate) enum GeometryPass {
 }
 
 impl GeometryPass {
-    /// The pass as the camera's lighting takes it once screen-space
-    /// indirect light has a kept result, where this is that lighting
-    /// without one: the frame after a first frame's.
-    pub(super) fn with_screen_indirect(self) -> Option<Self> {
-        match self {
-            Self::Lighting {
-                shadows,
-                screen_indirect: false,
-            } => Some(Self::Lighting {
-                shadows,
-                screen_indirect: true,
-            }),
-            _ => None,
-        }
-    }
-
     pub(super) fn caster(self) -> bool {
         matches!(
             self,
             Self::DirectionalShadow | Self::PairedShadow | Self::CaptureShadow | Self::LocalShadow
-        )
-    }
-
-    /// Whether the pass reads screen-space indirect light's kept result.
-    pub(super) fn takes_screen_indirect(self) -> bool {
-        matches!(
-            self,
-            Self::Lighting {
-                screen_indirect: true,
-                ..
-            }
         )
     }
 

@@ -22,19 +22,16 @@ pub(super) enum Program {
     Caster,
 }
 
-/// The camera lighting's program slots: one for each combination of the
-/// providers `GeometryForm::Camera` composes, its shadows' three and
-/// screen-space indirect light's two.
-const CAMERA_SLOTS: usize = 6;
+/// The camera lighting's program slots: one for each of `CameraShadows`.
+const CAMERA_SLOTS: usize = 3;
 
-/// The camera lighting program's slot for its providers.
-fn camera_slot(shadows: CameraShadows, screen_indirect: bool) -> usize {
-    let shadows = match shadows {
+/// The camera lighting program's slot for its shadows provider.
+fn camera_slot(shadows: CameraShadows) -> usize {
+    match shadows {
         CameraShadows::Maps => 0,
         CameraShadows::ShadowMask => 1,
         CameraShadows::ContactMask => 2,
-    };
-    shadows * 2 + usize::from(screen_indirect)
+    }
 }
 
 type Slot = Option<SharedModule>;
@@ -109,26 +106,13 @@ impl ProgramSet {
         let programs = &mut self.programs[usize::from(occlusion_specular)];
         let (slot, name) = match program {
             Program::Geometry(GeometryForm::Plain) => (&mut programs.geometry, "geometry"),
-            Program::Geometry(GeometryForm::Camera {
-                shadows,
-                screen_indirect,
-            }) => {
-                let name = match (shadows, screen_indirect) {
-                    (CameraShadows::Maps, false) => "camera geometry",
-                    (CameraShadows::ShadowMask, false) => "geometry with the shadow mask",
-                    (CameraShadows::ContactMask, false) => "geometry with the contact mask",
-                    (CameraShadows::Maps, true) => "geometry with screen-space indirect light",
-                    (CameraShadows::ShadowMask, true) => {
-                        "geometry with the shadow mask and screen-space indirect light"
-                    }
-                    (CameraShadows::ContactMask, true) => {
-                        "geometry with the contact mask and screen-space indirect light"
-                    }
+            Program::Geometry(GeometryForm::Camera { shadows }) => {
+                let name = match shadows {
+                    CameraShadows::Maps => "camera geometry",
+                    CameraShadows::ShadowMask => "geometry with the shadow mask",
+                    CameraShadows::ContactMask => "geometry with the contact mask",
                 };
-                (
-                    &mut programs.camera[camera_slot(shadows, screen_indirect)],
-                    name,
-                )
+                (&mut programs.camera[camera_slot(shadows)], name)
             }
             Program::Geometry(GeometryForm::Blended) => (&mut programs.blended, "blended geometry"),
             Program::Caster => (&mut programs.caster, "casters"),
@@ -154,20 +138,6 @@ impl ProgramSet {
             })
         })
         .clone()
-    }
-
-    /// Lets go of its camera lighting programs that take screen-space
-    /// indirect light, with and without the occlusion and specular maps.
-    pub fn forget_screen_indirect(&mut self) {
-        for programs in &mut self.programs {
-            for shadows in [
-                CameraShadows::Maps,
-                CameraShadows::ShadowMask,
-                CameraShadows::ContactMask,
-            ] {
-                programs.camera[camera_slot(shadows, true)] = Slot::default();
-            }
-        }
     }
 
     /// How many modules it holds.

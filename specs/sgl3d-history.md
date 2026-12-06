@@ -43,7 +43,7 @@ A rule is in one of three states:
 Identifiers are stable. Their prefixes: `F` the frame, the renderer and its views, `M` motion
 vectors and the temporal masks' writers, `T` temporal antialiasing, `U` FSR
 upscaling, `R` reflections, `S` shadows, `AO` ambient occlusion, `SI`
-screen-space indirect light, `V` volumetric fog, `G` dynamic GI, `E` exposure, `X` other
+`V` volumetric fog, `G` dynamic GI, `E` exposure, `X` other
 stages.
 
 ## What a game does to keep history
@@ -154,11 +154,11 @@ Each view keeps its camera history (`View`, `view/history.rs`, `CameraHistory`):
 
 #### F-4 A frame in which a stage did not run restarts it
 
-- **Rule.** When the view's last finished frame did not run a stage (the DiligentFX context, FSR, Velvet, world-space rays, ambient occlusion's temporal pass, the ray-traced shadows, screen-space indirect light), the stage's kept state is none and it resets its history over the whole view; a reset in a frame the stage does not run needs nothing more, since after that frame is finished the stage keeps none. Accumulation resumes on the next frame. A frame that is not finished changes nothing kept, but a render in which a stage does not run releases some stages' GPU history at render, as a finished frame without them would, and those restart on the next frame although the render was not finished: the DiligentFX context (TAA and Crystal SSR) when the render ran neither TAA nor Crystal, and Crystal's histories alone when it ran TAA without Crystal (`renderer/view_stages.rs`, `begin_view`); Velvet and world-space rays when their method was off (`Reflections::resolve`); screen-space indirect light when its setting is off or the camera cannot run it (`Opaque::begin_screen_indirect`, which drops the stage and the groups that bind its kept result), and with it, where ambient occlusion has not run, the ambient occlusion stage and depth pyramid it made (`Opaque::encode_ambient_occlusion`), which hold no history (SI-1). Whether or not they ran, the whole DiligentFX context, Crystal's histories with it, is rebuilt at any render, finished or not, whose TAA flag differs from the context's (F-5): after a finished frame with TAA and Crystal, an unfinished render with antialiasing off or SMAA and Crystal on rebuilds it, the retry with TAA on rebuilds it again, and Crystal restarts although it ran in both. Stages that keep their objects across a render without them continue from their kept run: ambient occlusion's temporal pass and the ray-traced shadows; FSR too, since `Fsr::settle` ends its kept state only after an unfinished render that ran it (U-2). This follows the stages' own rule that a method that does not run keeps no history; moving the release to settle time would add machinery for a frame that is already a hitch.
+- **Rule.** When the view's last finished frame did not run a stage (the DiligentFX context, FSR, Velvet, world-space rays, ambient occlusion's temporal pass, the ray-traced shadows), the stage's kept state is none and it resets its history over the whole view; a reset in a frame the stage does not run needs nothing more, since after that frame is finished the stage keeps none. Accumulation resumes on the next frame. A frame that is not finished changes nothing kept, but a render in which a stage does not run releases some stages' GPU history at render, as a finished frame without them would, and those restart on the next frame although the render was not finished: the DiligentFX context (TAA and Crystal SSR) when the render ran neither TAA nor Crystal, and Crystal's histories alone when it ran TAA without Crystal (`renderer/view_stages.rs`, `begin_view`); Velvet and world-space rays when their method was off (`Reflections::resolve`). Whether or not they ran, the whole DiligentFX context, Crystal's histories with it, is rebuilt at any render, finished or not, whose TAA flag differs from the context's (F-5): after a finished frame with TAA and Crystal, an unfinished render with antialiasing off or SMAA and Crystal on rebuilds it, the retry with TAA on rebuilds it again, and Crystal restarts although it ran in both. Stages that keep their objects across a render without them continue from their kept run: ambient occlusion's temporal pass and the ray-traced shadows; FSR too, since `Fsr::settle` ends its kept state only after an unfinished render that ran it (U-2). This follows the stages' own rule that a method that does not run keeps no history; moving the release to settle time would add machinery for a frame that is already a hitch.
 - **Raised by.** A frame, finished or not, with a projection other than `perspective`'s infinite reversed-Z (TAA, Crystal SSR and FSR then do not run), diagnostics layers that disable TAA or FSR, a setting that switches the stage off for a frame.
 - **Stays triggered while.** Nothing: it lasts one frame after each gap.
 - **Source.** DiligentFX (DFX-12), applied to the last finished frame; the FSR side is SGL3D's adaptation of AMD's reset guidance. Code: `view/history.rs` (`Kept::settle`, `StageHistory::begin`), `view/post_fx.rs` (`PostFx::prepare`), `stages/antialiasing/fsr.rs` (`Fsr::prepare`).
-- **Guard.** `kept_state_survives_an_unfinished_frame_and_ends_when_the_stage_skips_one` (`view/history.rs`) guards the kept run; `turning_the_bounce_off_releases_what_it_made` (`stages/opaque/screen_indirect/tests.rs`) that screen-space indirect light releases what it made in a render without it; none guards which stages release their targets in an unfinished render.
+- **Guard.** `kept_state_survives_an_unfinished_frame_and_ends_when_the_stage_skips_one` (`view/history.rs`) guards the kept run; none guards which stages release their targets in an unfinished render.
 - **Status.** Rule.
 
 ### Antialiasing context and jitter
@@ -250,7 +250,7 @@ Each view keeps its camera history (`View`, `view/history.rs`, `CameraHistory`):
 
 #### F-17 A reflected view keeps no screen-space history
 
-- **Rule.** A planar reflector's reflected view (the architecture's Frame, "Planar reflections") runs without antialiasing, screen-space reflections, ambient occlusion, screen-space indirect light, occlusion culling and motion blur, so it accumulates nothing in screen space and its picture is each frame's own: nothing of it is rejected or restored. It is not jittered. What it does keep is a view's: its camera history (F-1), from which its G-buffer writes motion nothing reads, its local-light shadow cache and, while the frame's fog runs, the fog's froxel history (V-2 to V-8), all of which restart with it. It restarts, as any view (F-1, F-2, F-12): with its consumer's `camera_cut`, which its frame input carries; when its picture's size changes, the reflector's bounds on screen, with their guard band (D-128), having crossed a step of an eighth of the level's full size or the consumer having been resized or the level changed; and when its consumer shows the reflector again after a finished frame in which it did not, since the reflected view was dropped with everything it held. Its fog's medium begins at the reflector's plane (#887): a froxel wholly behind the plane (its box's farthest corner behind it, `fog_froxel_behind`) stores nothing and takes no history (V-6), and a froxel whose jittered sample lies behind it takes no medium at that sample but blends its history as any froxel does, so a froxel the plane crosses takes its share through the temporal blend, as at `Fog::start`. A froxel that crosses from wholly behind to in front, as the viewer or the reflector moves the plane through the reflected view's froxel grid, starts from that zero and fades its medium in over the blend (V-7), with no rejection; the slice filter spreads the medium across the plane's edge by up to three froxels of the slice, which at a shallow plane (water seen from low) smears where the medium begins by metres, as it does at `Fog::start`.
+- **Rule.** A planar reflector's reflected view (the architecture's Frame, "Planar reflections") runs without antialiasing, screen-space reflections, ambient occlusion, occlusion culling and motion blur, so it accumulates nothing in screen space and its picture is each frame's own: nothing of it is rejected or restored. It is not jittered. What it does keep is a view's: its camera history (F-1), from which its G-buffer writes motion nothing reads, its local-light shadow cache and, while the frame's fog runs, the fog's froxel history (V-2 to V-8), all of which restart with it. It restarts, as any view (F-1, F-2, F-12): with its consumer's `camera_cut`, which its frame input carries; when its picture's size changes, the reflector's bounds on screen, with their guard band (D-128), having crossed a step of an eighth of the level's full size or the consumer having been resized or the level changed; and when its consumer shows the reflector again after a finished frame in which it did not, since the reflected view was dropped with everything it held. Its fog's medium begins at the reflector's plane (#887): a froxel wholly behind the plane (its box's farthest corner behind it, `fog_froxel_behind`) stores nothing and takes no history (V-6), and a froxel whose jittered sample lies behind it takes no medium at that sample but blends its history as any froxel does, so a froxel the plane crosses takes its share through the temporal blend, as at `Fog::start`. A froxel that crosses from wholly behind to in front, as the viewer or the reflector moves the plane through the reflected view's froxel grid, starts from that zero and fades its medium in over the blend (V-7), with no rejection; the slice filter spreads the medium across the plane's edge by up to three froxels of the slice, which at a shallow plane (water seen from low) smears where the medium begins by metres, as it does at `Fog::start`.
 - **Raised by.** Turning away from a mirror and back (a reflected view kept while its reflector is away renders nothing and restarts when it returns, F-12, whether it was kept or made again: kept, it releases its targets and shadow maps the first frame it is not shown, and its local-light shadow cache and fog history with them); walking toward or away from one (a crop step); crossing its plane; changing `Settings::planar_reflections`; a camera cut; and, with fog, any motion of the viewer or the reflector, which moves the plane through the reflected view's froxel grid (the edge froxels re-converge over the blend).
 - **Stays triggered while.** The mirror's size on screen keeps crossing steps (walking toward or away from it): each restart redraws the local-light shadow cache's static layers, a cost, and, with fog, begins the froxel history again, so the fog seen in the mirror is that frame's unfiltered froxels until it accumulates (V-2). Without fog nothing visible: the picture itself has no history to lose.
 - **Source.** SGL3D's own; three.js r187 `ReflectorNode` and Wicked Engine 2ff1d9e render their planar reflections without temporal accumulation. Code: `renderer/reflected.rs` (`settings`, `keep`), `renderer/frame.rs`, `view/reflected_camera.rs` (`crop`), `stages/fog.wgsl` (`inject`, `integrate`), `shading/fog.wgsl` (`fog_in_medium`, `fog_froxel_behind`, `fog_medium_begins`).
@@ -3241,203 +3241,6 @@ goes beside it (AO-11).
   is not read, so a second change within two frames of a restart is followed at the count's
   rate. Where the eight pixels do not lie near one plane of visibility (a silhouette, a hard
   edge of occlusion) their spread counts as noise and the chart reads less.
-
-## Screen-space indirect light
-
-The pass runs inside the opaque stage's two-pass form after the G-buffer and depth pyramid and
-before opaque lighting ([D-153](decisions.md)). It keeps, at half the render size, the accumulated
-light and coverage, unfiltered; the moments of the gathers about each texel; and the kept result:
-the filtered light and coverage, a frame count of at most 32, and each receiver's depth and normal.
-Beside those, it keeps a full-size parity pair of captured lit radiance (`Rg32Uint`, packed
-`rgb9e5` colour and `f32` view depth) written right after opaque lighting. Each frame's prefilter
-reprojects the previous finished frame's captured radiance via the G-buffer's motion into this
-frame's bounce sources, temporal accumulation reprojects the previous half-size history via the
-G-buffer's motion, and opaque lighting reads this frame's kept result directly at the fragment's
-current position (no receiver reprojection). A history the scene has left behind restarts (SI-7),
-and the filter's output is never accumulated (SI-8).
-
-#### SI-1 Stage restart
-
-- **Rule.** When the render size changed, the frame's history is not valid, the last finished
-  frame of the view's scene did not run the pass, or its level or its radius differs from that
-  frame's (`run.count == 0`), no previous history or captured radiance exists: the pre-lighting
-  passes are skipped, opaque lighting takes no indirect light or coverage (keeping multi-bounce
-  ambient occlusion), and only `capture_radiance` runs after lighting to seed the next frame's
-  bounce sources. On the following frame (`run.count == 1`), same-frame gather, temporal
-  accumulation (starting at count 1) and filtering run before opaque lighting. Ambient occlusion's
-  setting and radius change nothing: the pass reads the depth pyramid's first level alone, the
-  view depth.
-- **Raised by.** Camera cuts, resizes, scene switches, the setting turned on, a level or radius
-  change.
-- **Stays triggered while.** Nothing: it needs an event.
-- **Source.** SGL3D's own, as AO-1. Code: `src/stages/opaque/screen_indirect.rs`
-  (`ScreenIndirect::begin`).
-- **Guard.** `the_bounce_is_one_frame_late_and_restarts_on_a_cut_and_a_resize`
-  (`tests/sgl-3d/tests/scenario_screen_space_indirect.rs`).
-- **Status.** Rule.
-
-#### SI-2 Bounce radiance is one frame late; receiver shading is same-frame
-
-- **Rule.** Opaque lighting reads this frame's kept result directly at each fragment's current
-  screen position and view depth (upsampled bilaterally in current view space), never reprojecting
-  a previous frame's receiver shading. Only the emissive/lit bounce radiance gathered by the
-  horizon search comes from the last finished frame's captured `Rg32Uint` radiance buffer,
-  reprojected through the G-buffer's motion and rejected across a 5% relative view-depth mismatch
-  (`SCREEN_INDIRECT_RADIANCE_DEPTH_TOLERANCE`) or off screen.
-- **Raised by.** Every frame.
-- **Stays triggered while.** Always.
-- **Source.** SGL3D's own ([D-65](decisions.md), updated by [D-153](decisions.md) to match Godot
-  SSIL, Wicked SSGI and SSRT3's same-frame composition over a prepass). Code:
-  `src/shading/screen_indirect.wgsl` (`screen_indirect_read`),
-  `src/stages/opaque/screen_indirect.wgsl` (`reprojected_color`, `capture_radiance`),
-  `src/renderer/view_stages.rs` (`encode_opaque`).
-- **Guard.** `the_bounce_is_one_frame_late_and_restarts_on_a_cut_and_a_resize` and
-  `a_disoccluded_surface_keeps_its_ambient_coverage_with_no_bright_silhouette`
-  (`tests/sgl-3d/tests/scenario_screen_space_indirect.rs`).
-- **Status.** Rule.
-
-#### SI-3 Similarity test
-
-- **Rule.** A kept texel is a tap only where its count is above 0, its normal does not oppose the
-  receiver's, and its point lies within 0.003 of the receiver's view depth from the receiver's
-  tangent plane. Temporal accumulation evaluates it in the previous view's space (at the
-  reprojected UV and expected previous depth); opaque lighting evaluates it in the current view's
-  space (at the fragment's current UV and view depth).
-- **Raised by.** Disocclusion (in temporal accumulation); edges between surfaces at half size (in
-  both accumulation and lighting upsampling).
-- **Stays triggered while.** Nothing in a still picture.
-- **Source.** Bevy `bevy_solari` `pixel_dissimilar`, faithful. Code:
-  `src/shading/screen_indirect.wgsl` (`screen_indirect_similar`).
-- **Guard.** `a_fragment_reads_the_light_kept_at_its_previous_position_and_none_across_an_edge`
-  (`src/stages/opaque/screen_indirect/tests.rs`), `a_revealed_surface_takes_none_of_what_hid_it`
-  and `a_disoccluded_surface_keeps_its_ambient_coverage_with_no_bright_silhouette`
-  (`tests/sgl-3d/tests/scenario_screen_space_indirect.rs`).
-- **Status.** Rule.
-
-#### SI-4 No valid tap
-
-- **Rule.** Where the sample point is behind the camera or off screen, or the passing taps'
-  weights sum to 0.01 or less, temporal accumulation takes no history (starting at count 1 from
-  this frame's gather, which still produces valid same-frame coverage and bounce for lighting) and
-  a lighting fragment falls back to no light and no coverage only where no half-res neighbour
-  matches its current surface. Because lighting reads this frame's kept result at the fragment's
-  current position, disoccluded pixels behind moving geometry keep their same-frame occlusion and
-  do not fall back to zero coverage.
-- **Raised by.** Disocclusion and leading screen edges under camera motion (in temporal
-  accumulation); sub-half-resolution thin features whose four surrounding half-res texels all lie
-  on other planes (in lighting upsampling).
-- **Stays triggered while.** The camera or foreground moves: disoccluded pixels restart at count 1
-  for one frame rather than dropping to unoccluded ambient.
-- **Source.** DiligentFX (`TotalWeight > 0.01`), as AO-6; same-frame composition per
-  [D-153](decisions.md). Code: `src/shading/screen_indirect.wgsl` (`screen_indirect_taps`,
-  `screen_indirect_read`), `src/stages/opaque/screen_indirect.wgsl` (`temporal`).
-- **Guard.** As SI-3, including
-  `a_disoccluded_surface_keeps_its_ambient_coverage_with_no_bright_silhouette`
-  (`tests/sgl-3d/tests/scenario_screen_space_indirect.rs`); none guards the pass's own off-screen
-  test.
-- **Status.** Rule.
-
-#### SI-5 Count capped at 32
-
-- **Rule.** The count is capped at 32, so at least 1/32 of the current gather enters every frame
-  (D-152, #1024). That is the slowest a change is followed; real occluder or emitter changes
-  are cleared in a few frames by the chart (SI-7). A texel's count is the frames its history
-  counts for after the chart, and the kept result carries it.
-- **Raised by.** Lighting changes, moving emitters.
-- **Stays triggered while.** Always once converged.
-- **Source.** SVGF's accumulation (Schied et al. 2017, section 4.1) raised from 16 to 32
-  alongside SI-7 departure detection, as AO-7. Code: `src/stages/opaque/screen_indirect.wgsl`
-  (`temporal`).
-- **Guard.** `stationary_ssil_has_low_variance_and_fast_post_removal_convergence`,
-  `a_small_emitter_keeps_its_light_at_the_least_radius`, and
-  `a_small_emitter_keeps_its_light_at_the_default_radius`
-  (`src/stages/opaque/screen_indirect/tests.rs`).
-- **Status.** Rule.
-
-#### SI-6 A frame not finished leaves the kept result as its last finished frame left it
-
-- **Rule.** As AO-10: a frame rendered again reads and writes the same halves of the pair (both
-  the half-size history/kept buffers and the full-size captured radiance buffer).
-- **Raised by.** A game that renders a frame and abandons or re-renders it.
-- **Stays triggered while.** Nothing.
-- **Source.** SGL3D's own. Code: `src/stages/opaque/screen_indirect.rs` (`ScreenIndirect::begin`,
-  `ScreenIndirect::settle`).
-- **Guard.** `the_kept_result_survives_an_unfinished_frame`
-  (`src/stages/opaque/screen_indirect/tests.rs`).
-- **Status.** Rule.
-
-#### SI-7 A history the scene has left behind restarts
-
-- **Rule.** Beside the accumulated light the pass keeps, for each texel, two means of what its
-  surroundings gather: the 5×5 blocks of 2×2 texels about it, a block's texels weighed by how
-  alike their receivers are to its first and each block by how alike that receiver is to the
-  texel's (SI-8's test), the texel's own gather left out. The fast mean is exponentially weighted
-  at a rate of 1/2; the accumulated one moves at the accumulation's rate. Each frame the fast mean is read against the accumulated mean, for
-  luminance and for coverage, in standard deviations of their difference: one gather's variance
-  about the accumulated mean of the 5×5 texels alike the receiver, also kept, over the texels the
-  surroundings are worth, as an EWMA control chart reads a process against its target. The
-  distance is the lesser of the difference over that deviation and the root of the Poisson
-  deviance, since a gather is a count of sectors found. To 2 deviations, the chart's warning
-  limit, the history stands. Past 3, its action limit, the history counts for nothing and the
-  accumulation restarts from the frame's gather, as on a revealed surface (SI-4); between them the
-  count is scaled linearly. When history is rejected (`rejected > 0`), the fast mean resets toward
-  the current surroundings mean (`mix(fast, wide_mean, rejected)`, matching AO-11) so a sudden
-  lighting step does not leave `fast` disagreeing with `slow` and re-triggering on subsequent
-  constant frames ([D-153](decisions.md)). A history only ever counts for less: no gather and no
-  history is drawn toward a mean, and the chart's statistics hold nothing of the texel's own
-  gather, so the accumulated light stays a mean of gathers weighed by nothing they hold.
-- **Raised by.** An occluder or an emitter that moves, appears or goes within the radius, a light
-  switched: whatever changes what a receiver's surroundings gather by more than their noise. A
-  camera's own motion raises nothing where the gather does not change.
-- **Stays triggered while.** What the surroundings gather keeps changing. In a still scene the
-  chart stays within its warning limit, so a still emitter too small for every frame to find
-  keeps its light through the frames that miss it.
-- **Source.** SGL3D's own ([D-103](decisions.md), fast-reset fix in [D-153](decisions.md),
-  audited and retained over 5×5 local ReBLUR anti-lag in [D-156](decisions.md)), of SVGF's moments
-  (Schied et al. 2017, section 4.2), ReBLUR's fast history (Zhdan 2020) and the EWMA control chart
-  (Roberts 1959). The whole gather accumulated without it kept a moving occluder's coverage where
-  the occluder had been for as long as the history lasted, a dark wake behind it. Code:
-  `src/stages/opaque/screen_indirect.wgsl` (`temporal`, `chart_deviations`).
-- **Guard.** `a_history_lets_go_of_an_occluder_that_left`,
-  `a_change_reset_does_not_retrigger_on_the_next_frame` and the two small-emitter tests of SI-5
-  (`src/stages/opaque/screen_indirect/tests.rs`); `a_walking_post_leaves_no_wake_under_a_still_camera`,
-  `a_walking_post_leaves_no_wake_under_a_camera_that_follows_it`,
-  `a_moving_emitter_leaves_no_trail_of_light` and `the_bounce_fades_after_its_source_leaves`
-  (`tests/sgl-3d/tests/scenario_screen_space_indirect.rs`).
-- **Status.** Rule. The chart reads a change that comes all at once (a source or an occluder
-  gone) within one to three frames and immediately resumes accumulating on the following frame.
-  One that comes on gradually, an occluder walking past, it reads one to two frames behind the
-  current position: under a still camera the ground a post walked off is within 1% of the post's
-  own occlusion at `last - 1`, where the accumulation alone left 51%. A change smaller than the
-  surroundings' noise is followed at SI-5's rate.
-
-#### SI-8 The filter's output is not accumulated
-
-- **Rule.** The kept result is the accumulated light and coverage after three passes of SVGF's
-  à-trous wavelet, a 3×3 kernel with taps 1, 2 and 4 texels apart. A tap weighs its kernel's
-  share, times how alike its receiver is to the texel's (its distance from the texel's tangent
-  plane against 0.003 of the view depth, Bevy's `pixel_dissimilar` threshold, and the normals'
-  cosine to the 128th power), times how near the two texels' accumulated neighbourhood means lie
-  (SI-7's 5×5 mean) against 4 deviations of the accumulated value, the larger of the two texels',
-  less by 3/8 a pass. Light and coverage take one weight. On the first pass (`filter_near`), each
-  tap's luminance is clamped to its own accumulated 5×5 same-plane neighbourhood mean plus 2
-  deviations (`SCREEN_INDIRECT_FIREFLY_DEVIATIONS`, chromaticity preserved), suppressing isolated
-  HDR firefly spikes before the 3-pass wavelet can spread them into bright circular dots while
-  leaving `history_out` unbiased ([D-153](decisions.md)). The accumulation reads and writes the
-  light before the filter, so no frame's filtering enters the next frame's history.
-- **Raised by.** Every frame.
-- **Stays triggered while.** Always.
-- **Source.** SVGF (Schied et al. 2017, section 4.4), guided by the neighbourhood's mean in place
-  of the texel's own light ([D-103](decisions.md), firefly clamp in [D-153](decisions.md)). Code:
-  `src/stages/opaque/screen_indirect.wgsl` (`filter_pass`, `alike`).
-- **Guard.** `a_wall_takes_none_of_its_own_light_across_the_corner`,
-  `a_bright_sky_lights_nothing_at_a_silhouette`,
-  `a_bright_small_emitter_produces_no_firefly_dots_on_the_floor` and the two small-emitter tests
-  of SI-5 (`src/stages/opaque/screen_indirect/tests.rs`);
-  `a_flashing_hdr_emitter_produces_no_bright_dots_on_the_floor`
-  (`tests/sgl-3d/tests/scenario_screen_space_indirect.rs`); none guards that the history is the
-  light before the filter.
-- **Status.** Rule.
 
 ## Volumetric fog
 

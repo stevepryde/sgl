@@ -78,9 +78,7 @@ pub(crate) struct AmbientOcclusion {
     denoise: wgpu::ComputePipeline,
     /// One group per pass, retaining its inferred layout and bound identities.
     groups: [CachedGroup; 4],
-    /// The prefilter's parameters, apart from the main pass's so the
-    /// pyramid can be built for screen-space indirect light alone, at its
-    /// radius, in a frame whose ambient occlusion is off.
+    /// The prefilter's parameters, apart from the main pass's.
     pyramid_params: wgpu::Buffer,
     params: wgpu::Buffer,
     hilbert_lut: wgpu::TextureView,
@@ -133,7 +131,7 @@ impl AmbientOcclusion {
     }
     /// The bytes a pixel takes in the stage's own targets: XeGTAO's working
     /// and denoised words and the accumulation's history pair, apart from
-    /// the depth pyramid screen-space indirect light shares.
+    /// the depth pyramid.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn bytes_per_pixel(&self) -> Option<u32> {
         let targets = self.targets.as_ref()?;
@@ -147,20 +145,6 @@ impl AmbientOcclusion {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn depth_pyramid(&self) -> Option<&wgpu::Texture> {
         self.pyramid.as_ref().map(|p| p.depth.texture())
-    }
-    /// The last encoded frame's working depth: view depth in metres, its
-    /// five mips filtered as XeGTAO filters them (`encode_depth_pyramid`).
-    pub(crate) fn depth_view(&self) -> Option<&wgpu::TextureView> {
-        self.pyramid.as_ref().map(|p| &p.depth)
-    }
-    /// Whether ambient occlusion has run here: its own targets exist, not
-    /// only the depth pyramid another pass asked for.
-    pub(crate) fn ran(&self) -> bool {
-        self.targets.is_some()
-    }
-    /// The Hilbert index table the searches' noise reads (`hilbert_lut`).
-    pub(crate) fn hilbert(&self) -> &wgpu::TextureView {
-        &self.hilbert_lut
     }
 
     pub(crate) fn new(creator: &Creator<'_>, queue: &wgpu::Queue) -> Creation<Self> {
@@ -250,10 +234,7 @@ impl AmbientOcclusion {
     }
 
     /// XeGTAO_PrefilterDepths16x16 over `depth`, seen by `view`, its mips
-    /// filtered for a search of `radius` metres: once a frame, for ambient
-    /// occlusion at its radius, or for screen-space indirect light at its
-    /// own where ambient occlusion is off, timed in that pass's group
-    /// (`timing_group`).
+    /// filtered for a search of `radius` metres, timed in `timing_group`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_depth_pyramid(
         &mut self,

@@ -1,10 +1,8 @@
 // XeGTAO, Copyright (C) 2016-2021 Intel Corporation, SPDX-License-Identifier: MIT.
-// XeGTAO's pure kernels, one owner for each (XeGTAO.hlsli a5b1686): those
-// ambient occlusion and screen-space indirect light both take (the Hilbert
-// R2 noise of SpatioTemporalNoise, where a slice's samples sit, and
-// XeGTAO_DepthMIPFilter's weights) and ambient occlusion's own
-// (XeGTAO_FastACos, XeGTAO_CalculateEdges and XeGTAO_PackEdges, and
-// XeGTAO_Denoise's edge weights). Binds nothing.
+// XeGTAO's pure kernels, one owner for each (XeGTAO.hlsli a5b1686): the Hilbert
+// R2 noise of SpatioTemporalNoise, where a slice's samples sit,
+// XeGTAO_DepthMIPFilter's weights, XeGTAO_FastACos, XeGTAO_CalculateEdges and
+// XeGTAO_PackEdges, and XeGTAO_Denoise's edge weights. Binds nothing.
 fn fast_acos(v:f32)->f32 {
     let x=abs(v);
     let root=bitcast<f32>(0x1fbd1df5i+(bitcast<i32>(1.0-x)>>1u));

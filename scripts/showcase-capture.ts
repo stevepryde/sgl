@@ -51,8 +51,7 @@ const showcaseQuality: Record<string, unknown> = {
   reflection_method: 'Crystal', // Velvet looked the same in matched captures
   world_space_reflections: 'All', // static surfaces reflect as they stand; Moving is a subset
   fog_quality: 'High',
-  // Left out: screen_space_indirect High darkened Bistro and darkened and
-  // desaturated Sponza. FSR and hardware ray tracing do not run in the browser.
+  // FSR and hardware ray tracing do not run in the browser.
 };
 const featureSettings = new Map([
   ['ao', 'ambient_occlusion'],

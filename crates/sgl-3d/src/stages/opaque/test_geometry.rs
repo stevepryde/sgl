@@ -10,8 +10,6 @@ use std::ops::Range;
 pub(crate) enum Wall {
     /// Facing the plane (normal -x), with this lit colour.
     Facing([f32; 3]),
-    /// The sky where the wall would be, with this colour.
-    Sky([f32; 3]),
 }
 
 /// The plane z = -3 m facing the camera (normal +z), with an optional wall
@@ -74,22 +72,20 @@ pub(crate) fn plane_and_wall(
     projection: glam::Mat4,
     fixture: &PlaneAndWall,
 ) -> [wgpu::TextureView; 3] {
-    let (wall, sky, wall_color) = match fixture.wall {
-        None => (false, false, [0.; 3]),
-        Some(Wall::Facing(color)) => (true, false, color),
-        Some(Wall::Sky(color)) => (false, true, color),
+    let (wall, wall_color) = match fixture.wall {
+        None => (false, [0.; 3]),
+        Some(Wall::Facing(color)) => (true, color),
     };
     let fragment = format!(
         r#"
  let uv=pixel.xy/vec2({width}.0,{height}.0);
  let ray=vec3((uv.x*2.-1.)/{px},(1.-uv.y*2.)/{py},-1.);
  var t=3.; var n=vec3(0.,0.,1.); var c={plane};
- var sky=false;
- if ({wall} || {sky}) && ray.x>0. {{ let wt=0.6/ray.x; if wt<t {{ t=wt; n=vec3(-1.,0.,0.); c={wall_color}; sky={sky}; }} }}
- if pixel.y>={plate_top}. && pixel.y<{plate_bottom}. {{ t=1.; n=vec3(0.,0.,{plate_normal}); c={plate}; sky=false; }}
+ if {wall} && ray.x>0. {{ let wt=0.6/ray.x; if wt<t {{ t=wt; n=vec3(-1.,0.,0.); c={wall_color}; }} }}
+ if pixel.y>={plate_top}. && pixel.y<{plate_bottom}. {{ t=1.; n=vec3(0.,0.,{plate_normal}); c={plate}; }}
  let z=ray.z*t;
  if {rotated} {{ n=vec3(-n.x,n.y,-n.z); }}
- var o:Output; o.normal=gbuffer_encode_normals(n,n); o.color=vec4(c,1.); o.depth=select(({pz}*z+{pw})/(-z),0.,sky); return o;
+ var o:Output; o.normal=gbuffer_encode_normals(n,n); o.color=vec4(c,1.); o.depth=({pz}*z+{pw})/(-z); return o;
 "#,
         width = size[0],
         height = size[1],

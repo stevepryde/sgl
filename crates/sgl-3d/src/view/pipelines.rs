@@ -12,12 +12,7 @@
 //! pass while contact shadows run composes the contact provider
 //! (`shading::CONTACT_SHADOW`) and binds the contact mask there instead;
 //! every other pass composes the one that leaves the maps alone
-//! (`shading::CONTACT_SHADOW_NONE`). The two-pass lighting pass while
-//! screen-space indirect light runs composes its provider
-//! (`shading::CAMERA_SCREEN_INDIRECT`) and binds it at its group 3 too; every
-//! other pass (including the fused pass) composes the one that gives none.
-//! Those pipelines and their programs go in the first frame no view runs
-//! it (`screen_indirect_runs`). Every program
+//! (`shading::CONTACT_SHADOW_NONE`). Every program
 //! composes the lit and material-map providers of the device's binding tier
 //! (`shading::lit_provider`, `shading::material_provider`), and every
 //! pipeline layout takes group 0's and group 2's layouts of that tier, fixed
@@ -52,14 +47,8 @@ pub(crate) struct GeometryPipelines {
     blended: wgpu::PipelineLayout,
     /// `lit`'s, then the shadow mask's group 3.
     shadow_masked: wgpu::PipelineLayout,
-    /// `lit`'s, then screen-space indirect light's group 3, without and
-    /// with the shadow mask's bindings.
-    lit_screen_indirect: wgpu::PipelineLayout,
-    shadow_masked_screen_indirect: wgpu::PipelineLayout,
-    /// `lit`'s, then the contact mask's group 3, without and with
-    /// screen-space indirect light's bindings.
+    /// `lit`'s, then the contact mask's group 3.
     contact_shadowed: wgpu::PipelineLayout,
-    contact_shadowed_screen_indirect: wgpu::PipelineLayout,
     /// Group 0 shadow, then scene and material.
     shadow: wgpu::PipelineLayout,
     /// `shadow`'s, then the caster positions group 3, for the GPU-built
@@ -74,17 +63,9 @@ pub(crate) struct GeometryPipelines {
     /// and a planning pass queues it as a compile job.
     cache: HashMap<PipelineKey, Compiled<wgpu::RenderPipeline>>,
     compiler: Compiler,
-    /// Whether the frame's camera lighting will take screen-space indirect
-    /// light's kept result from the next frame on and does not yet: a
-    /// planning pass then queues those pipelines beside this frame's.
-    pub plans_screen_indirect: bool,
     current: Specialisation,
     /// A light or material toggled back can reuse its previous pipelines.
     previous: Option<Specialisation>,
-    /// Whether `cache` may hold a pipeline that takes screen-space indirect
-    /// light, so the first frame no view runs it drops them
-    /// (`screen_indirect_runs`) and a frame after that does nothing.
-    screen_indirect: bool,
     /// Whether `GBuffer` writes anisotropy itself; otherwise
     /// `GBufferAnisotropy` does.
     pub anisotropy_inline: bool,
@@ -110,12 +91,9 @@ impl GeometryPipelines {
             scene,
             blended,
             shadow_mask,
-            screen_indirect,
-            shadow_mask_screen_indirect,
             contact_shadow,
-            contact_shadow_screen_indirect,
             positions,
-        ]: [&wgpu::BindGroupLayout; 9],
+        ]: [&wgpu::BindGroupLayout; 6],
     ) -> Self {
         let tier = lit.tier;
         let lit = &lit.layout;
@@ -135,21 +113,9 @@ impl GeometryPipelines {
                 "shadow-masked scene lighting",
                 &[lit, scene, material, shadow_mask],
             ),
-            lit_screen_indirect: layout(
-                "scene lighting with screen-space indirect light",
-                &[lit, scene, material, screen_indirect],
-            ),
-            shadow_masked_screen_indirect: layout(
-                "shadow-masked scene lighting with screen-space indirect light",
-                &[lit, scene, material, shadow_mask_screen_indirect],
-            ),
             contact_shadowed: layout(
                 "contact-shadowed scene lighting",
                 &[lit, scene, material, contact_shadow],
-            ),
-            contact_shadowed_screen_indirect: layout(
-                "contact-shadowed scene lighting with screen-space indirect light",
-                &[lit, scene, material, contact_shadow_screen_indirect],
             ),
             shadow: layout("shadow casters", &[shadow, scene, material]),
             pulled_shadow: layout(
@@ -160,10 +126,8 @@ impl GeometryPipelines {
             shader_programs: HashMap::new(),
             cache: HashMap::new(),
             compiler: compiler.clone(),
-            plans_screen_indirect: false,
             current: (LayerConstants::ALL, LitConstants::default(), false),
             previous: None,
-            screen_indirect: false,
             anisotropy_inline: attachments_fit(&limits, &targets(GeometryPass::GBuffer, true)),
             fused_supported: attachments_fit(&limits, &targets(GeometryPass::Fused, true)),
             unclipped_depth: device
@@ -220,15 +184,6 @@ impl GeometryPipelines {
     ) -> Option<T> {
         let (layers, lit, transmission) = self.current;
         let key = PipelineKey::new(pass, variant, shader, (layers, lit), transmission);
-        // The next frame's lighting, which a planning pass readies with
-        // this frame's.
-        if self.plans_screen_indirect
-            && self.compiler.planning()
-            && let Some(next) = pass.with_screen_indirect()
-        {
-            let next = PipelineKey::new(next, variant, shader, (layers, lit), transmission);
-            self.pipeline(scene, next);
-        }
         if let Some(pipeline) = self.cache.get(&key).and_then(Compiled::ready) {
             return Some(use_pipeline(pipeline));
         }
@@ -246,40 +201,12 @@ impl GeometryPipelines {
         {
             return self.cache.get_mut(&key).and_then(Compiled::ready_mut);
         }
-        self.screen_indirect |= key.pass.takes_screen_indirect();
         let (label, job) = self.job(scene, key);
         let compiler = self.compiler.clone();
         self.cache
             .entry(key)
             .or_default()
             .get(&compiler, label, || job)
-    }
-
-    /// Drops the two-pass lighting pipelines that take screen-space
-    /// indirect light, with their programs, in the first frame no view
-    /// runs it (`running` false), so it holds nothing while off; whether it
-    /// runs follows only the settings and the projection. The shadow-mask
-    /// and contact-mask pipelines stay with their specialisation, since
-    /// whether they run follows the scene's lights.
-    pub fn screen_indirect_runs(&mut self, running: bool) {
-        if running || !std::mem::take(&mut self.screen_indirect) {
-            return;
-        }
-        self.cache
-            .retain(|key, _| !key.pass.takes_screen_indirect());
-        self.programs.forget_screen_indirect();
-        self.shader_programs
-            .values_mut()
-            .for_each(ProgramSet::forget_screen_indirect);
-    }
-
-    /// The pipelines it holds that take screen-space indirect light.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub fn screen_indirect_held(&self) -> usize {
-        self.cache
-            .keys()
-            .filter(|key| key.pass.takes_screen_indirect())
-            .count()
     }
 
     /// The shader modules and pipelines it holds for game shaders.
@@ -347,21 +274,12 @@ impl GeometryPipelines {
                 &self.blended,
                 "second exit volume layer",
             ),
-            Lighting {
-                shadows,
-                screen_indirect,
-            } => (
-                Program::Geometry(GeometryForm::Camera {
-                    shadows,
-                    screen_indirect,
-                }),
-                match (shadows, screen_indirect) {
-                    (CameraShadows::Maps, false) => &self.lit,
-                    (CameraShadows::ShadowMask, false) => &self.shadow_masked,
-                    (CameraShadows::ContactMask, false) => &self.contact_shadowed,
-                    (CameraShadows::Maps, true) => &self.lit_screen_indirect,
-                    (CameraShadows::ShadowMask, true) => &self.shadow_masked_screen_indirect,
-                    (CameraShadows::ContactMask, true) => &self.contact_shadowed_screen_indirect,
+            Lighting { shadows } => (
+                Program::Geometry(GeometryForm::Camera { shadows }),
+                match shadows {
+                    CameraShadows::Maps => &self.lit,
+                    CameraShadows::ShadowMask => &self.shadow_masked,
+                    CameraShadows::ContactMask => &self.contact_shadowed,
                 },
                 "scene lighting",
             ),

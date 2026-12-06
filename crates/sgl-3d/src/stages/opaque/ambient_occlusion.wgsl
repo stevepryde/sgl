@@ -1,6 +1,6 @@
 // XeGTAO, Copyright (C) 2016-2021 Intel Corporation, SPDX-License-Identifier: MIT.
 // FP32 scalar-visibility port; exact authority and platform differences: ambient_occlusion/README.md.
-// Its kernels shared with screen-space indirect light: xegtao_kernels.wgsl.
+// Pure kernels: xegtao_kernels.wgsl.
 struct Params {
     view: mat4x4<f32>,
     size: vec2<u32>,

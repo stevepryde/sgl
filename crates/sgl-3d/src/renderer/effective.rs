@@ -5,16 +5,16 @@ use crate::FrameInput;
 use crate::scene::RayData;
 use crate::settings::{
     AmbientOcclusionQuality, Antialiasing, ContactShadows, DynamicGiQuality, FogQuality,
-    ReflectionMethod, RenderPreset, SceneResolution, ScreenSpaceIndirect, ScreenSpaceReflections,
-    Settings, ShadowQuality, Sharpening, Upscaling, WorldSpaceReflections,
+    ReflectionMethod, RenderPreset, SceneResolution, ScreenSpaceReflections, Settings,
+    ShadowQuality, Sharpening, Upscaling, WorldSpaceReflections,
 };
 use crate::shading::RayQueryForm;
 use crate::shading::bind::BindingTier;
 use crate::stages::reflections::velvet;
 use crate::view::effective::CompositeDraws;
 use crate::view::effective::{
-    AmbientOcclusion, Effective, HardwareRayTracing, ScreenIndirect, ScreenSpace, ShadowFilter,
-    ShadowMapDraws, Sizing, Trace,
+    AmbientOcclusion, Effective, HardwareRayTracing, ScreenSpace, ShadowFilter, ShadowMapDraws,
+    Sizing, Trace,
 };
 use crate::view::pipelines::LayerConstants;
 
@@ -392,22 +392,6 @@ pub(super) fn resolve(
             quality: settings.ambient_occlusion,
             radius: input.ambient_occlusion_radius,
         });
-    // Screen-space indirect light reconstructs its rays and reprojects as
-    // XeGTAO does, under the same cameras.
-    let screen_indirect = (settings.screen_space_indirect != ScreenSpaceIndirect::Off
-        && perspective
-        && p[2][0] == 0.
-        && p[2][1] == 0.
-        && p[2][2] >= 0.
-        && p[3][2] > 0.)
-        .then(|| {
-            let radius =
-                crate::stages::opaque::screen_indirect::radius(input.screen_space_indirect_radius);
-            ScreenIndirect {
-                level: settings.screen_space_indirect,
-                radius,
-            }
-        });
     // DiligentFX's and FSR's camera inputs are for `perspective`'s
     // infinite reversed-Z projection; with other cameras SSR is off and
     // SMAA replaces TAA, and FSR's render-size frame is presented as it
@@ -488,7 +472,6 @@ pub(super) fn resolve(
         shadow_quality: settings.shadow_quality,
         shadow_filter,
         ambient_occlusion,
-        screen_indirect,
         screen_space,
         trace,
         world_space: world_space(settings, content.ray_data, screen_space.is_some()),
@@ -504,13 +487,9 @@ pub(super) fn resolve(
                 || content.hdr_effect
                 || depth_of_field.is_some()
                 || motion_blur.is_some()),
-        // Occlusion culling's late phase and screen-space indirect light's
-        // same-frame gather fall between the G-buffer and lighting passes, so
-        // the opaque stage takes its two-pass form.
-        fused: fused_supported
-            && !disable.fused_opaque
-            && !occlusion_culling
-            && screen_indirect.is_none(),
+        // Occlusion culling's late phase falls between the G-buffer and
+        // lighting passes, so the opaque stage takes its two-pass form.
+        fused: fused_supported && !disable.fused_opaque && !occlusion_culling,
         occlusion_culling,
         local_lights: !disable.local_lights,
         fog: fog(settings, input, content.fog_volumes, perspective),

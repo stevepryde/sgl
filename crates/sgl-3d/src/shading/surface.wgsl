@@ -136,11 +136,6 @@ struct ShadeContext {
  // first level.
  position_dx:vec3<f32>,
  position_dy:vec3<f32>,
- // The frame's screen-space indirect light at the surface
- // (screen_indirect.wgsl): the camera's opaque surfaces' while the opaque
- // stage's pass has a kept result, read at the fragment's previous
- // position; none in every other view and context (screen_indirect_none).
- screen_indirect:ScreenIndirect,
 }
 // A shaded surface's outgoing radiance; the ambient light within it before
 // any occlusion, from the environment's diffuse light and the hemisphere
@@ -151,8 +146,7 @@ struct ShadeContext {
 // and the volumes' sky visibility a(n) at it, each volume's by its share, 1
 // in the share neither takes. Source completion occludes the main view's
 // ambient light by its visibility, the diffuse share by the visibility's
-// multi-bounce on `albedo` (occlusion_diffuse; OCCLUSION_MEASURED_BOUNCE
-// where the frame's screen-space indirect light measures the bounce, or
+// multi-bounce on `albedo` (occlusion_diffuse; OCCLUSION_NO_BOUNCE where
 // nothing is lit) and the multiple
 // scattering by its specular occlusion (occlusion_ambient), and its sky
 // specular by a(n) too (shading/gbuffer.wgsl, occlusion.wgsl); every other
@@ -174,7 +168,7 @@ fn unlit_surface(base:vec4<f32>,emission:vec3<f32>)->Surface {
  return s;
 }
 fn shade_unlit(s:Surface)->Shaded {
- return Shaded(s.base.rgb+s.emission,vec3(0.),vec3(0.),1.,OCCLUSION_MEASURED_BOUNCE);
+ return Shaded(s.base.rgb+s.emission,vec3(0.),vec3(0.),1.,OCCLUSION_NO_BOUNCE);
 }
 // The environment specular source completion adds at runtime, for views
 // without it (probe captures and ray hits): the installed baked probes, then
@@ -787,26 +781,11 @@ fn shade_lit(s:Surface,context:ShadeContext)->Shaded {
  let multi=select(ibl.multi*base_share,vec3(0.),probe_hit);
  let diffuse=ibl.diffuse*base_share+sheen;
  let response=diffuse+multi;
- var irradiance=surface_irradiance(s,n,reflectance.coat_fresnel,probe_hit);
- // The frame's screen-space indirect light (the architecture's Screen-space
- // indirect light) covers the share of the indirect diffuse light its
- // coverage says nearby surfaces hide, the baked light included, as Godot
- // b130438's forward pass scales its ambient light by one less its SSIL's
- // coverage (scene_forward_clustered.glsl 2278; MIT, src/LICENSE-godot.txt),
- // and adds their own light in its place, as baked light: by the one rule,
- // beneath the coat and the material's occlusion, outside the ambient light
- // ambient occlusion occludes, for it is the occluders' own light.
- let bounce=context.screen_indirect;
+ let irradiance=surface_irradiance(s,n,reflectance.coat_fresnel,probe_hit);
  // The diffuse colour occluded diffuse light bounces on between the
  // surfaces that hide it (occlusion_diffuse), Filament's pixel.diffuseColor
- // (ef1a133 shaders/src/surface_shading_lit.fs getCommonPixelParams); none
- // where the frame's screen-space indirect light measures that bounce.
- var albedo=vec3(OCCLUSION_MEASURED_BOUNCE);
- if !bounce.measured {
-  albedo=saturate(base.rgb*(1.-metallic));
- }
- irradiance.open*=1.-bounce.coverage;
- irradiance.baked=irradiance.baked*(1.-bounce.coverage)+bounce.light*(1.-reflectance.coat_fresnel);
+ // (ef1a133 shaders/src/surface_shading_lit.fs getCommonPixelParams).
+ let albedo=saturate(base.rgb*(1.-metallic));
  var color=response*irradiance.open;
  // The ambient light that ambient occlusion occludes: the environment's and
  // hemisphere fill's, or the volumes' irradiance in their place, its
@@ -902,9 +881,6 @@ fn shade_lit(s:Surface,context:ShadeContext)->Shaded {
  }
  // Source completion's occlusion of the ambient diffuse bounces on the one
  // albedo that stands for the diffuse colour in that light.
- var completion_albedo=OCCLUSION_MEASURED_BOUNCE;
- if !bounce.measured {
-  completion_albedo=occlusion_albedo(albedo,ambient);
- }
+ let completion_albedo=occlusion_albedo(albedo,ambient);
  return Shaded(color,ambient,ambient_multi,irradiance.sky_visibility,completion_albedo);
 }

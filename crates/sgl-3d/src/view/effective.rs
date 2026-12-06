@@ -4,8 +4,7 @@
 use super::pipelines::LayerConstants;
 use crate::settings::{
     AmbientOcclusionQuality, Antialiasing, ContactShadows, FogQuality, FsrQuality,
-    RayTracedShadowQuality, ReflectionMethod, ScreenSpaceIndirect, ShadowQuality, SmaaQuality,
-    WorldSpaceReflections,
+    RayTracedShadowQuality, ReflectionMethod, ShadowQuality, SmaaQuality, WorldSpaceReflections,
 };
 use crate::shading::RayQueryForm;
 
@@ -87,14 +86,6 @@ pub(crate) struct AmbientOcclusion {
     pub quality: AmbientOcclusionQuality,
     /// The frame's search radius in world metres, which XeGTAO's pass
     /// clamps to the radii it takes.
-    pub radius: f32,
-}
-
-/// Screen-space indirect light that runs: the level and the frame's reach
-/// in world metres, clamped to the radii the pass takes.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ScreenIndirect {
-    pub level: ScreenSpaceIndirect,
     pub radius: f32,
 }
 
@@ -180,9 +171,6 @@ pub(crate) struct Effective {
     /// The camera's shadow filter: the quality's, for the antialiasing.
     pub shadow_filter: ShadowFilter,
     pub ambient_occlusion: Option<AmbientOcclusion>,
-    /// Screen-space indirect light, under a centred reversed-Z perspective
-    /// projection.
-    pub screen_indirect: Option<ScreenIndirect>,
     pub screen_space: Option<ScreenSpace>,
     /// The cutoff and fade under which a surface's traced lobe takes the
     /// frame's method result: the screen-space method's while it runs, and

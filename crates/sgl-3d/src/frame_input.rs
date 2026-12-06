@@ -179,10 +179,6 @@ pub struct FrameInput {
     /// (NaN to 0.01). `Settings::ambient_occlusion` turns ambient occlusion
     /// off.
     pub ambient_occlusion_radius: f32,
-    /// How far screen-space indirect light reaches, in world metres,
-    /// clamped to 1..=25 (NaN to 5). `Settings::screen_space_indirect`
-    /// turns it on.
-    pub screen_space_indirect_radius: f32,
     /// Scales shadow-edge softness and contact-hardening penumbrae across
     /// directional and local shadows without changing specular light size.
     /// `0` gives crisp 2×2 hardware PCF edges; `1` (the default) uses the
@@ -197,9 +193,8 @@ impl FrameInput {
     /// or environment; the environment's diffuse lighting, reflections and
     /// backdrop unturned at intensity 1; baked lighting on and atmosphere
     /// off; a 60 Hz frame time; a fixed exposure of 0 stops and no local
-    /// exposure; no HDR effect or outline; and the default bloom, lens, motion blur and colour grading, an
-    /// ambient occlusion radius of 0.5 m and a screen-space indirect light
-    /// radius of 5 m.
+    /// exposure; no HDR effect or outline; and the default bloom, lens, motion blur and colour grading, and an
+    /// ambient occlusion radius of 0.5 m.
     pub fn new(camera: Camera) -> Self {
         Self {
             camera,
@@ -229,7 +224,6 @@ impl FrameInput {
             outline: None,
             color_grading: ColorGrading::default(),
             ambient_occlusion_radius: 0.5,
-            screen_space_indirect_radius: 5.,
             shadow_softness: 1.,
         }
     }
