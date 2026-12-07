@@ -185,7 +185,7 @@ fn sample(
         renderer,
         queries,
         &format!(
-            "{of}(dynamic_gi_irradiance(queries[id.x].position.xyz,normalize(queries[id.x].normal.xyz),normalize(queries[id.x].view.xyz),false,{moving}))"
+            "{of}(dynamic_gi_irradiance(queries[id.x].position.xyz,normalize(queries[id.x].normal.xyz),normalize(queries[id.x].view.xyz),0.,false,{moving}))"
         ),
     )
 }
@@ -305,7 +305,7 @@ fn indirect_of(position:vec3<f32>,moving:bool,lightmapped:bool)->vec4<f32> {
  for (var face=0u;face<6u;face++) {
   s.baked_irradiance[face]=vec4(.25);
  }
- let indirect=surface_indirect_diffuse(s,s.normal,false);
+ let indirect=surface_indirect_diffuse(s,s.normal,false,false);
  return select(vec4(indirect.baked,0.),indirect.dynamic_gi,indirect.dynamic_gi.a>0.);
 }
 "#;

@@ -43,7 +43,7 @@ A rule is in one of three states:
 Identifiers are stable. Their prefixes: `F` the frame, the renderer and its views, `M` motion
 vectors and the temporal masks' writers, `T` temporal antialiasing, `U` FSR
 upscaling, `R` reflections, `S` shadows, `AO` ambient occlusion, `SI`
-`V` volumetric fog, `G` dynamic GI, `E` exposure, `X` other
+`V` volumetric fog, `G` dynamic GI, `SP` screen probes, `E` exposure, `X` other
 stages.
 
 ## What a game does to keep history
@@ -154,7 +154,7 @@ Each view keeps its camera history (`View`, `view/history.rs`, `CameraHistory`):
 
 #### F-4 A frame in which a stage did not run restarts it
 
-- **Rule.** When the view's last finished frame did not run a stage (the DiligentFX context, FSR, Velvet, world-space rays, ambient occlusion's temporal pass, the ray-traced shadows), the stage's kept state is none and it resets its history over the whole view; a reset in a frame the stage does not run needs nothing more, since after that frame is finished the stage keeps none. Accumulation resumes on the next frame. A frame that is not finished changes nothing kept, but a render in which a stage does not run releases some stages' GPU history at render, as a finished frame without them would, and those restart on the next frame although the render was not finished: the DiligentFX context (TAA and Crystal SSR) when the render ran neither TAA nor Crystal, and Crystal's histories alone when it ran TAA without Crystal (`renderer/view_stages.rs`, `begin_view`); Velvet and world-space rays when their method was off (`Reflections::resolve`). Whether or not they ran, the whole DiligentFX context, Crystal's histories with it, is rebuilt at any render, finished or not, whose TAA flag differs from the context's (F-5): after a finished frame with TAA and Crystal, an unfinished render with antialiasing off or SMAA and Crystal on rebuilds it, the retry with TAA on rebuilds it again, and Crystal restarts although it ran in both. Stages that keep their objects across a render without them continue from their kept run: ambient occlusion's temporal pass and the ray-traced shadows; FSR too, since `Fsr::settle` ends its kept state only after an unfinished render that ran it (U-2). This follows the stages' own rule that a method that does not run keeps no history; moving the release to settle time would add machinery for a frame that is already a hitch.
+- **Rule.** When the view's last finished frame did not run a stage (the DiligentFX context, FSR, Velvet, world-space rays, ambient occlusion's temporal pass, the ray-traced shadows, the screen probes), the stage's kept state is none and it resets its history over the whole view; a reset in a frame the stage does not run needs nothing more, since after that frame is finished the stage keeps none. Accumulation resumes on the next frame. A frame that is not finished changes nothing kept, but a render in which a stage does not run releases some stages' GPU history at render, as a finished frame without them would, and those restart on the next frame although the render was not finished: the DiligentFX context (TAA and Crystal SSR) when the render ran neither TAA nor Crystal, and Crystal's histories alone when it ran TAA without Crystal (`renderer/view_stages.rs`, `begin_view`); Velvet and world-space rays when their method was off (`Reflections::resolve`); the screen probes, whose stage the view drops in a render that does not run them (`finish_view`, SP-1). Whether or not they ran, the whole DiligentFX context, Crystal's histories with it, is rebuilt at any render, finished or not, whose TAA flag differs from the context's (F-5): after a finished frame with TAA and Crystal, an unfinished render with antialiasing off or SMAA and Crystal on rebuilds it, the retry with TAA on rebuilds it again, and Crystal restarts although it ran in both. Stages that keep their objects across a render without them continue from their kept run: ambient occlusion's temporal pass and the ray-traced shadows; FSR too, since `Fsr::settle` ends its kept state only after an unfinished render that ran it (U-2). This follows the stages' own rule that a method that does not run keeps no history; moving the release to settle time would add machinery for a frame that is already a hitch.
 - **Raised by.** A frame, finished or not, with a projection other than `perspective`'s infinite reversed-Z (TAA, Crystal SSR and FSR then do not run), diagnostics layers that disable TAA or FSR, a setting that switches the stage off for a frame.
 - **Stays triggered while.** Nothing: it lasts one frame after each gap.
 - **Source.** DiligentFX (DFX-12), applied to the last finished frame; the FSR side is SGL3D's adaptation of AMD's reset guidance. Code: `view/history.rs` (`Kept::settle`, `StageHistory::begin`), `view/post_fx.rs` (`PostFx::prepare`), `stages/antialiasing/fsr.rs` (`Fsr::prepare`).
@@ -280,7 +280,7 @@ Each view keeps its camera history (`View`, `view/history.rs`, `CameraHistory`):
 
 #### F-16 Settings changes that restart history
 
-- **Rule.** A change of antialiasing choice, FSR quality, scene resolution or preset restarts every history (F-2); turning TAA on or off restarts TAA and Crystal SSR (F-5); leaving Crystal restarts Crystal SSR (F-6); `occlusion_culling` affects only the cull stage's early phase (F-14); turning world-space reflections on, or ray-traced shadows where hardware ray tracing is in effect, clears the camera cull's LOD selection and the blended list's, switching geometry to its base level with no history signal (M-13). Ray-traced shadow quality restarts nothing: it sets only how many filter passes the denoiser runs (S-8).
+- **Rule.** A change of antialiasing choice, FSR quality, scene resolution or preset restarts every history (F-2); turning TAA on or off restarts TAA and Crystal SSR (F-5); leaving Crystal restarts Crystal SSR (F-6); `occlusion_culling` affects only the cull stage's early phase (F-14); turning world-space reflections on, or ray-traced shadows where hardware ray tracing is in effect, or the screen probes (`DynamicGiQuality::Ultra`), clears the camera cull's LOD selection and the blended list's, switching geometry to its base level with no history signal (M-13); turning the screen probes on starts them afresh and turning them off drops their history (SP-1). Ray-traced shadow quality restarts nothing: it sets only how many filter passes the denoiser runs (S-8).
 - **Raised by.** A settings menu.
 - **Stays triggered while.** Nothing: each needs a setting change.
 - **Source.** SGL3D's own. Code: `renderer/view.rs` (`View::resize`), `renderer/view_stages.rs` (`begin_view`), `stages/prepare.rs` (`Prepare::run_view`).
@@ -398,8 +398,8 @@ Geometry, the sky and blended receivers write unjittered motion into the G-buffe
 
 #### M-13 LOD switches change geometry without a signal
 
-- **Rule.** The camera's GPU cull and the blended list choose each candidate's level every frame, the coarsest whose projected error is at most 0.5 px (`LOD_PIXELS`), with no hysteresis; a switch changes the triangles drawn while motion is measured on the new level, and raises neither the rigid-change signal nor a mask. While world-space reflections run or ray-traced shadows are in effect (`Effective::base_primary_geometry`), both use the base level only; a light taking or leaving a ray-traced shadow slot switches none.
-- **Raised by.** Camera distance or field-of-view changes, moving objects, toggling world-space reflections, ray-traced shadows or the hardware ray tracing they need.
+- **Rule.** The camera's GPU cull and the blended list choose each candidate's level every frame, the coarsest whose projected error is at most 0.5 px (`LOD_PIXELS`), with no hysteresis; a switch changes the triangles drawn while motion is measured on the new level, and raises neither the rigid-change signal nor a mask. While world-space reflections run, ray-traced shadows are in effect or the screen probes run (`Effective::base_primary_geometry`), both use the base level only; a light taking or leaving a ray-traced shadow slot switches none.
+- **Raised by.** Camera distance or field-of-view changes, moving objects, toggling world-space reflections, ray-traced shadows or the hardware ray tracing they need, or the screen probes (`DynamicGiQuality::Ultra`).
 - **Stays triggered while.** An object or camera holds near a threshold distance and flips level every frame; the change is bounded to half a pixel of error.
 - **Source.** SGL3D's own error metric over Bevy's meshlet culling form. Code: `stages/cull.wgsl` (`cull_level`), `view/lod.rs` (`LodSelector`), `stages/prepare.rs` (`Prepare::run_view`), `view/effective.rs` (`Effective::base_primary_geometry`).
 - **Guard.** `gpu_lod_is_never_coarser_than_the_cpu_admits` (`stages/cull/tests.rs`) guards selection only; `portable_primary_lod_matches_world_reflection_geometry` and `hardware_primary_lod_matches_world_reflection_geometry` (`scene/rays/lod_receiver_tests.rs`) and `a_far_mesh_with_levels_of_detail_does_not_shadow_itself` (`stages/shadows/traced/tests/casters.rs`) guard which settings keep the base level.
@@ -3585,6 +3585,141 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   (`src/stages/dynamic_gi/allocation_tests.rs`);
   `two_renderers_given_the_same_frames_hold_the_same_probes` and its `_tracing_in_hardware` twin
   (`src/stages/dynamic_gi/tests.rs`).
+- **Status.** Rule.
+
+## Screen probes
+
+The screen probe stage (`DynamicGiQuality::Ultra`) keeps two histories at the render size, each a
+pair it flips every frame it runs: each probe's header (position in the frame's render origin, view
+depth, normal) with its 8×8 radiance and hit distances, at one probe a 16-pixel tile; and each
+pixel's accumulated light with its frame count, at most 32, and view depth. Probes reproject by the
+G-buffer's motion to the last frame's lattice and take radiance from the kept probes that share
+their surface; pixels reproject by the same motion and test depth with the receiver's depth motion,
+as ambient occlusion does. The probes' rays are world rays, so nothing here reads the last frame's
+picture. In a continuously running game the lattice's moving offset makes a few probes fresh every
+frame on surfaces no kept probe stood on (SP-2), pixels a nearer object uncovers start from the
+frame's value (SP-3), and a light's change takes a history's length to arrive (SP-4).
+
+### Probes and pixels
+
+#### SP-1 Stage restart
+
+- **Rule.** When the render size changed, the frame's history is not valid (F-1), or the view's last
+  finished frame did not run the stage (F-4), the stage takes no history over the whole view: every
+  probe is fresh and holds the frame's rays alone, every pixel's light is the frame's gather with
+  count 1, and the lattice's offset starts its sequence again. The view drops the stage, targets and
+  history with it, in any render that does not run it, finished or not, and makes it anew in the next
+  that does. A fresh probe takes four times a kept one's share of the frame's rays, or every probe
+  the same share where the budget holds less; the texels it has not traced take the mean of those
+  it has, so the first frame's light is unbiased and noisy.
+- **Raised by.** Camera cuts, resizes, scene resolution changes, a view left out of a finished
+  frame, turning `Ultra` on, a frame with an orthographic camera, a scene whose last volume was
+  removed, a new device's views.
+- **Stays triggered while.** Nothing: it needs an event or a setting change.
+- **Source.** SGL3D's own (the stage contract, F-4); Brixelizer GI restarts on its context's
+  reset flag. Code: `src/stages/screen_probes.rs` (`ScreenProbes::encode`),
+  `src/renderer/view_stages.rs` (`finish_view`), `src/renderer/view.rs` (`View::resize`).
+- **Guard.** `a_cut_a_resize_and_a_stopped_view_restart_the_probes_history`
+  (`tests/sgl-3d/tests/scenario_screen_probes.rs`): after each, no pixel holds more than one frame
+  and the first frame's light is within a tenth of the settled light;
+  `an_origin_move_keeps_the_probes_history` (`src/stages/screen_probes/tests.rs`): every probe is
+  fresh after a cut; `the_frames_probe_rays_never_pass_their_budget` (same file) for the fresh
+  probes' shares.
+- **Status.** Rule.
+
+#### SP-2 A probe keeps radiance only from kept probes that share its surface
+
+- **Rule.** A probe's surface is reprojected by the G-buffer's motion and the jitter's change to
+  the last frame's lattice, and it takes radiance from the four kept probes about that place, each
+  by its bilinear weight times its surface weight: 1 less the kept probe's distance from the new
+  probe's tangent plane over 2% of the new probe's view depth, times the cosine of their normals
+  to the eighth power, none past either. A kept probe outside the lattice, a tile that held none,
+  invalid depth motion and the stage's first frame give none. Where the four sum to less than 0.05
+  the probe is fresh: it keeps nothing and traces four shares of rays. The kept positions are
+  translated by a render-origin move (F-11). A texel the frame traces holds its ray whole and none
+  of its history; the others hold the kept probes' texels, each hit point seen again from the new
+  probe's position, the nearest of those that fall in a texel standing for it.
+- **Raised by.** Disocclusion, camera and object motion, and the lattice's moving offset where it
+  sets a probe on a surface smaller than a tile (a prop's side, a step's riser).
+- **Stays triggered while.** A small or thin surface holds a probe only in some frames: its probes
+  are fresh each time (about 5 of 1,156 in the still test fixture).
+- **Source.** AMD FidelityFX Brixelizer GI c6efa6b `ffx_brixelizergi_main.h`
+  (`FfxBrixelizerGIReprojectScreenProbes` 607–854, `FfxBrixelizerGIWeight`, the 0.1 threshold),
+  modified: world positions and a plane distance by view depth in place of a cascade's voxel
+  size, the four lattice neighbours in place of the 3×3 about the best match, an atomic minimum
+  in place of quantised atomic sums, and no blend of a traced texel into its history
+  ([D-167](decisions.md)). Code: `src/stages/screen_probes/place.wgsl` (`place`),
+  `integrate.wgsl` (`integrate`), `common.wgsl` (`screen_probe_weight`, `SCREEN_PROBE_SHARED`).
+- **Guard.** `an_origin_move_keeps_the_probes_history` (`src/stages/screen_probes/tests.rs`): fewer
+  than a fiftieth of the probes are fresh at rest and after an origin move;
+  `a_moving_camera_carries_its_probes_light`, `a_thin_wall_leaks_nothing`,
+  `a_depth_edge_isolates_two_surfaces` (`tests/sgl-3d/tests/scenario_screen_probes.rs`);
+  `two_renderers_agree` and its `_tracing_in_hardware` twin (`src/stages/screen_probes/tests.rs`)
+  for the scatter's order.
+- **Status.** Rule.
+
+#### SP-3 A pixel's history is rejected by depth, per tap
+
+- **Rule.** A pixel reprojects by the G-buffer's motion and the jitter's change and reads its
+  history bilinearly. A tap is kept only where it lies inside the render size, its stored count is
+  above 0 and `|stored depth − (view depth + motion.z)| < threshold × stored depth`, the threshold
+  1% over the cosine between the pixel's normal and its view ray, at most 10%: a surface seen at a
+  slant changes depth across the pixel a jittered frame samples aside. The pixel takes no history
+  where depth motion is invalid, the expected depth is not positive, or the kept taps' weights sum
+  to 0.01 or less; it then holds the frame's gather with count 1. Sky and unlit pixels write light
+  0 and count 0, which no later frame takes as a tap. The stored depth is a view depth's float less
+  its six low bits (a relative step of 8e-6).
+- **Raised by.** Disocclusion: pixels a moving object or the camera uncovers; the picture's edges
+  under camera motion.
+- **Stays triggered while.** An object keeps moving: the pixels it uncovers each frame start from
+  one frame's gather, which within a tile of the object's outline is extrapolated from the probes
+  on the pixel's own side, and they keep that in their mean until 32 frames have replaced it (in
+  the moving-object scenario's steep gradient the uncovered pixels read 2% of the emitter's
+  radiance low on average, 16–33% of the light there).
+- **Source.** DiligentFX's SSAO temporal accumulation as AO-3 to AO-6 state it, with the slant's
+  widening SGL3D's own; Brixelizer GI reads a disocclusion mask (`FfxBrixelizerGIReprojectGI`
+  999–1051). Code: `src/stages/screen_probes/gather.wgsl` (`gather`), `common.wgsl`
+  (`screen_probe_previous_pixel`, `screen_probe_pack_state`).
+- **Guard.** `a_jittered_sloped_receiver_keeps_its_probe_history` (a slanted jittered receiver
+  holds 32 frames), `a_moving_object_leaves_no_trail` (uncovered pixels hold at most one frame),
+  `a_moving_camera_carries_its_probes_light`, `a_foreground_occluder_casts_no_halo`
+  (`tests/sgl-3d/tests/scenario_screen_probes.rs`).
+- **Status.** Rule.
+
+#### SP-4 A pixel's light is the mean of at most 32 frames, unclipped
+
+- **Rule.** A pixel with history takes `mix(history, gather, 1 / count)`, the count one more than
+  its history's and at most 32, so at least 1/32 of the frame's gather enters every frame. The
+  history is not clipped toward the frame's value. A pixel no probe shares a surface with this
+  frame (none of its four weighs 0.05 or more) keeps its history and count unchanged; without
+  history it shows the four probes' light by their depth alone with count 0, which no later frame
+  accumulates.
+- **Raised by.** Long accumulation; lighting changes.
+- **Stays triggered while.** Always once converged: a light that appears or goes reaches 90% of
+  its change in about 74 frames on a still surface (the probes' texels take up to twelve frames
+  to be traced again at 1920×1080, then the mean follows) and all of it by 300.
+- **Source.** Brixelizer GI (`FfxBrixelizerGIMAX_SAMPLES` 64, with `FfxBrixelizerGIClipAABB`),
+  modified: 32, and no clip, which kept the dim frames of a small bright source and lost the
+  bright ones ([D-167](decisions.md)). Code: `src/stages/screen_probes/gather.wgsl` (`gather`),
+  `common.wgsl` (`SCREEN_PROBE_MAX_HISTORY`).
+- **Guard.** `stationary_probes_have_low_variance_and_fast_departure`,
+  `a_light_that_appears_arrives_within_its_history`,
+  `a_pixel_without_a_probe_takes_its_neighbours_light`
+  (`tests/sgl-3d/tests/scenario_screen_probes.rs`).
+- **Status.** Rule.
+
+#### SP-5 A frame not finished leaves the probes as its last finished frame left them
+
+- **Rule.** A frame not finished leaves the stage's history as its last finished frame left it:
+  the stage keeps its run (count, the half of each pair it writes), lattice offset and render
+  origin as that frame left them (`Kept`), so a frame rendered again reads and writes the same
+  halves and traces the same rays. Source completion reads the half the frame wrote.
+- **Raised by.** A game that renders a frame and abandons or re-renders it.
+- **Stays triggered while.** Nothing.
+- **Source.** SGL3D's own. Code: `src/stages/screen_probes.rs` (`ScreenProbes::encode`,
+  `ScreenProbes::settle`).
+- **Guard.** `a_frame_left_unfinished_costs_the_probes_no_history`
+  (`tests/sgl-3d/tests/scenario_screen_probes.rs`).
 - **Status.** Rule.
 
 ## Exposure and other stages

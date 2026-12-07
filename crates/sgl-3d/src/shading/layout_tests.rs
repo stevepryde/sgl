@@ -40,7 +40,7 @@ pub(crate) use mirror;
 
 /// Every program the crate composes, by its root module's name.
 fn programs() -> Vec<(&'static str, String)> {
-    let roots: [&'static super::Module; 45] = [
+    let roots: [&'static super::Module; 49] = [
         &crate::shading::PACKED_VERTEX,
         &crate::stages::reflections::planar::PLANAR,
         &crate::stages::opaque::backdrop::BACKDROP,
@@ -73,6 +73,10 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::cull::pyramid::PYRAMID,
         &crate::stages::dynamic_gi::pipelines::ALLOCATE,
         &crate::stages::dynamic_gi::pipelines::UPDATE,
+        &crate::stages::screen_probes::PLACE,
+        &crate::stages::screen_probes::INTEGRATE,
+        &crate::stages::screen_probes::PROJECT,
+        &crate::stages::screen_probes::GATHER,
         &crate::stages::depth_of_field::DEPTH_OF_FIELD,
         &crate::stages::outline::OUTLINE,
         &crate::stages::motion_blur::MOTION_BLUR,
@@ -537,6 +541,22 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
             ],
         ),
         (
+            crate::stages::screen_probes::PLACE.name,
+            vec![crate::stages::screen_probes::PLACE_ENTRY],
+        ),
+        (
+            crate::stages::screen_probes::INTEGRATE.name,
+            vec![crate::stages::screen_probes::INTEGRATE_ENTRY],
+        ),
+        (
+            crate::stages::screen_probes::PROJECT.name,
+            vec![crate::stages::screen_probes::PROJECT_ENTRY],
+        ),
+        (
+            crate::stages::screen_probes::GATHER.name,
+            vec![crate::stages::screen_probes::GATHER_ENTRY],
+        ),
+        (
             crate::stages::depth_of_field::DEPTH_OF_FIELD.name,
             crate::stages::depth_of_field::ENTRY_POINTS.to_vec(),
         ),
@@ -617,6 +637,7 @@ fn traced_programs(form: Option<super::RayQueryForm>) -> Vec<Program> {
     let basic = &super::tiers::LIT_BASIC;
     let world = &crate::stages::reflections::world::TRACE;
     let gi = &crate::stages::dynamic_gi::pipelines::TRACE;
+    let screen_probes = &crate::stages::screen_probes::TRACE;
     let query = &crate::scene::rays::QUERY;
     let traced_shadows = &crate::stages::shadows::traced::TRACE;
     let label = |portable, baseline, candidates| match form {
@@ -657,6 +678,15 @@ fn traced_programs(form: Option<super::RayQueryForm>) -> Vec<Program> {
             ),
             compose(&[gi, root, extended]),
             vec![(Compute, crate::stages::dynamic_gi::pipelines::TRACE_ENTRY)],
+        ),
+        (
+            label(
+                screen_probes.name,
+                "screen_probes_trace_hardware",
+                "screen_probes_trace_candidates",
+            ),
+            compose(&[screen_probes, root, extended]),
+            vec![(Compute, crate::stages::screen_probes::TRACE_ENTRY)],
         ),
         (
             label(
@@ -1005,6 +1035,7 @@ fn rust_mirrors_match_wgsl_layouts() {
     .chain(crate::stages::fog::mirrors())
     .chain(super::dynamic_gi::mirrors())
     .chain(crate::stages::dynamic_gi::mirrors())
+    .chain(crate::stages::screen_probes::mirrors())
     .chain(crate::stages::fog::volume_froxels::mirrors())
     .chain(super::fog::mirrors())
     .chain(crate::stages::post::bloom::mirrors())
@@ -1649,6 +1680,7 @@ fn rust_constants_match_wgsl_twins() {
     .chain(crate::shading::deformation::constants())
     .chain(crate::scene::probe_grid::constants())
     .chain(crate::stages::dynamic_gi::constants())
+    .chain(crate::stages::screen_probes::constants())
     .chain(crate::stages::reflections::source::constants())
     .chain(crate::stages::reflections::probe_culling::constants())
     .chain(crate::stages::reflections::world::classify::constants())

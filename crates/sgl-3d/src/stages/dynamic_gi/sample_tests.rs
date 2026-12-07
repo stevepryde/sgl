@@ -227,7 +227,7 @@ struct Query {{ position:vec4<f32>, normal:vec4<f32>, view:vec4<f32>, answer:vec
 @group(0) @binding(3) var<storage,read_write> queries:array<Query>;
 @compute @workgroup_size(1) fn observe(@builtin(global_invocation_id) id:vec3<u32>) {{
  let query=queries[id.x];
- let light=dynamic_gi_irradiance(query.position.xyz,query.normal.xyz,query.view.xyz,query.normal.w>0.,query.position.w>0.);
+ let light=dynamic_gi_irradiance(query.position.xyz,query.normal.xyz,query.view.xyz,0.,query.normal.w>0.,query.position.w>0.);
  queries[id.x].answer=vec4(light.light.g,light.sky_visibility,light.share,0.);
 }}
 "#,

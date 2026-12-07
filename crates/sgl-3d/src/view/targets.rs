@@ -87,6 +87,17 @@ pub(crate) struct AmbientVisibility<'a> {
     pub half: usize,
 }
 
+/// The frame's screen probe light (`stages::screen_probes`), which source
+/// completion and composition read: each lit opaque pixel's irradiance / PI
+/// over its mapped normal in rgb and the sky's visibility there in alpha.
+/// It is the half its history pair wrote this frame, as the ambient
+/// visibility is.
+#[derive(Clone, Copy)]
+pub(crate) struct ScreenProbeLight<'a> {
+    pub view: &'a wgpu::TextureView,
+    pub half: usize,
+}
+
 /// The targets opaque writes and later stages read, at the render size.
 pub(crate) struct SharedTargets {
     pub color: wgpu::TextureView,

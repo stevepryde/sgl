@@ -155,6 +155,7 @@ fn ray_surface(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emission:vec3<
  var s:Surface;
  s.position=hit.position;
  s.view=outgoing;
+ s.viewer=hit.distance;
  s.normal=n;
  s.geometry_normal=hit.normal;
  s.base=vec4(decaled.base,base.a);

@@ -255,10 +255,14 @@ impl Opaque {
                 ..Default::default()
             });
             pass.set_bind_group(0, ctx.bindings.camera_lit(), &[]);
-            ctx.views
-                .camera
-                .list
-                .draw(ctx.scene, ctx.pipelines, &mut pass, GeometryPass::Fused);
+            ctx.views.camera.list.draw(
+                ctx.scene,
+                ctx.pipelines,
+                &mut pass,
+                GeometryPass::Fused {
+                    screen_probes: ctx.effective.screen_probes,
+                },
+            );
         }
         ctx.views.camera.recorded_since(started);
     }
@@ -451,7 +455,10 @@ impl Opaque {
             ctx.scene,
             ctx.pipelines,
             &mut pass,
-            GeometryPass::Lighting { shadows },
+            GeometryPass::Lighting {
+                shadows,
+                screen_probes: ctx.effective.screen_probes,
+            },
         );
         drop(pass);
         ctx.views.camera.recorded_since(started);

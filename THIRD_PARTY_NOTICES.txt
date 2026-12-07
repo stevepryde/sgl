@@ -27,7 +27,11 @@ ffx_sssr_prepare_indirect_args.h) to the world-space reflections'
 classification (stages/reflections/world/world_reflections_classify.wgsl).
 It also ports FSR1's EASU and RCAS (sdk/include/FidelityFX/gpu/fsr1/ffx_fsr1.h)
 and the scalar approximation helpers of ffx_core_gpu_common.h to
-stages/post/fsr1.wgsl, with integration in stages/post/fsr1.rs.
+stages/post/fsr1.wgsl, with integration in stages/post/fsr1.rs. The screen
+probes (stages/screen_probes.rs and stages/screen_probes/) port Brixelizer
+GI's screen probe passes (sdk/include/FidelityFX/gpu/brixelizergi/
+ffx_brixelizergi_main.h) over SGL3D's ray source and dynamic GI volume; each
+shader's header names the functions and lines it takes and what it changes.
 
 This file is part of the FidelityFX SDK.
 

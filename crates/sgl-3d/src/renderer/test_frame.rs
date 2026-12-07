@@ -551,6 +551,14 @@ impl TestRenderer {
         self.renderer.shared.pipelines.anisotropy_inline
     }
 
+    /// The screen probes, which the view holds while they run.
+    pub(crate) fn test_screen_probes(&mut self) -> &mut crate::stages::screen_probes::ScreenProbes {
+        self.view
+            .screen_probes
+            .as_deref_mut()
+            .expect("the screen probes, at DynamicGiQuality::Ultra")
+    }
+
     /// The reflections stage.
     pub(crate) fn test_reflections(&self) -> &crate::stages::reflections::Reflections {
         &self.view.reflections

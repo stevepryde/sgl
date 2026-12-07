@@ -307,6 +307,7 @@ fn source_environment_blends_overlapping_probes_and_the_sky_by_influence() {
                     lookup_tables: &lookup_tables,
                     ambient_occlusion: &visible(&device, &queue),
                     ambient_occlusion_half: 0,
+                    screen_probes: None,
                     environment: Environment {
                         sky: &sky,
                         sampler: &sampler,
@@ -712,7 +713,7 @@ fn a_pass_keeps_a_group_for_each_half_of_the_visibility_s_history() {
     let get = |groups: &mut HalfGroups, half: usize| {
         let entries = [(0, wgpu::BindingResource::TextureView(&halves[half]))];
         groups
-            .get(half, &device, "one visibility", &entries)
+            .get([half, 0], &device, "one visibility", &entries)
             .clone()
     };
     let made = [get(&mut groups, 0), get(&mut groups, 1)];

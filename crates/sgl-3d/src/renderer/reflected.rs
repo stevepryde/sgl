@@ -7,9 +7,9 @@ use super::view::View;
 use crate::content::identity::PlanarReflectorId;
 use crate::scene::planar_reflectors::Mirror;
 use crate::settings::{
-    AmbientOcclusionQuality, Antialiasing, Bloom, ContactShadows, DepthOfField, MotionBlur,
-    PlanarReflections, SceneResolution, ScreenSpaceReflections, Settings, ShadowQuality,
-    Sharpening, Upscaling, WorldSpaceReflections,
+    AmbientOcclusionQuality, Antialiasing, Bloom, ContactShadows, DepthOfField, DynamicGiQuality,
+    MotionBlur, PlanarReflections, SceneResolution, ScreenSpaceReflections, Settings,
+    ShadowQuality, Sharpening, Upscaling, WorldSpaceReflections,
 };
 use crate::shading::gbuffer;
 use crate::stages::reflections::planar::Picture;
@@ -139,6 +139,12 @@ pub(super) fn settings(settings: &Settings) -> Settings {
         contact_shadows: ContactShadows::Off,
         occlusion_culling: false,
         heat_distortion: false,
+        // Its surfaces take the volumes, as every view but the camera's
+        // does: a picture's own screen probes would cost a second gather.
+        dynamic_gi: match settings.dynamic_gi {
+            DynamicGiQuality::Ultra => DynamicGiQuality::High,
+            quality => quality,
+        },
         ..*settings
     }
 }

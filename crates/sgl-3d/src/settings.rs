@@ -281,7 +281,10 @@ impl FogQuality {
 /// whatever the tier; one whose light changes traces up to the most, and so
 /// settles faster and with less noise at High. Off traces none, and
 /// surfaces take their indirect diffuse light as without a volume. Without
-/// a volume nothing runs at any tier.
+/// a volume nothing runs at any tier. Ultra gathers each camera pixel's
+/// indirect diffuse light from screen-space radiance probes over the
+/// volumes: the volumes then light what the probes' rays reach, and every
+/// other view, as at High.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DynamicGiQuality {
     Off,
@@ -290,6 +293,15 @@ pub enum DynamicGiQuality {
     /// Up to 256 rays a probe, Wicked's default.
     #[default]
     High,
+    /// High's volumes, and screen-space radiance probes over them for the
+    /// camera's opaque surfaces: a probe every 16 pixels gathers the
+    /// radiance its world rays reach, and each pixel takes its irradiance
+    /// from the probes about it, so indirect light and its occlusion
+    /// resolve at the screen's scale, where the volumes' probes stand
+    /// metres apart. A perspective camera's views alone; a planar
+    /// reflector's reflected view, probe captures and blended surfaces take
+    /// the volumes as at High.
+    Ultra,
 }
 
 impl DynamicGiQuality {
@@ -299,7 +311,7 @@ impl DynamicGiQuality {
         match self {
             Self::Off => None,
             Self::Low => Some(most / 2),
-            Self::High => Some(most),
+            Self::High | Self::Ultra => Some(most),
         }
     }
 }

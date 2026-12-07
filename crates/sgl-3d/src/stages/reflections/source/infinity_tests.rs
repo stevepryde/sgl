@@ -232,6 +232,7 @@ fn infinite_lit_colour_completes_as_the_scene_colour_bound() {
             lookup_tables: &lookup_tables,
             ambient_occlusion: &visibility,
             ambient_occlusion_half: 0,
+            screen_probes: None,
             environment: Environment {
                 sky: &sky,
                 sampler: &sampler,

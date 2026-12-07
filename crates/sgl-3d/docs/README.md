@@ -274,7 +274,7 @@ over each view ray's path inside it, seen from outside and inside,
 in 16 m chunks about a moving camera, edited and remeshed, with the render
 origin following it, and what each scene operation costs, and
 [`examples/dynamic_gi.rs`](../../../examples/sgl-3d/examples/dynamic_gi.rs) a room lit by a dynamic
-GI volume, and
+GI volume (`--quality ultra`: with screen probes over it), and
 [`examples/irradiance_volume.rs`](../../../examples/sgl-3d/examples/irradiance_volume.rs) a block
 world's cave lit by the game's own light field, relit by region.
 [`examples/browser_smoke.rs`](../../../examples/sgl-3d/examples/browser_smoke.rs) is the

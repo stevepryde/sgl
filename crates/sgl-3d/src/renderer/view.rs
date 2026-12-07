@@ -10,8 +10,9 @@ use crate::stages::shadows::local::LocalShadowStats;
 use crate::stages::{
     antialiasing, cull::Cull, depth_of_field::DepthOfField, exposure::Exposure, fog::VolumetricFog,
     hdr_effect::HdrEffectStage, motion_blur::MotionBlur, opaque::Opaque, outline::OutlineStage,
-    post::Post, reflections::Reflections, shadows::Shadows, shadows::contact::ContactShadowStage,
-    shadows::traced::TracedShadows, sky::Sky, transparent::Transparent,
+    post::Post, reflections::Reflections, screen_probes::ScreenProbes, shadows::Shadows,
+    shadows::contact::ContactShadowStage, shadows::traced::TracedShadows, sky::Sky,
+    transparent::Transparent,
 };
 use crate::view::FrameViews;
 use crate::view::bindings::FrameBindings;
@@ -117,6 +118,8 @@ pub struct View {
     pub(crate) fog: Box<VolumetricFog>,
     pub(crate) opaque: Box<Opaque>,
     pub(crate) reflections: Box<Reflections>,
+    /// While the screen probes run (`Effective::screen_probes`).
+    pub(crate) screen_probes: Option<Box<ScreenProbes>>,
     pub(crate) transparent: Box<Transparent>,
     pub(crate) exposure: Box<Exposure>,
     pub(crate) antialiasing: Box<antialiasing::Antialiasing>,
@@ -299,6 +302,7 @@ impl View {
             traced_shadows: boxed(|| TracedShadows::new(device, &bindings.lit, &bindings.scene)),
             contact_shadows: boxed(|| ContactShadowStage::new(device)),
             reflections: boxed(|| Reflections::new(device, queue, render, &first_frame)),
+            screen_probes: None,
             transparent: boxed(|| {
                 Transparent::new(
                     device,
@@ -384,6 +388,9 @@ impl View {
         self.post.resize(device, sizes, sizing.bloom_targets);
         self.transparent.resize(device, &self.targets);
         self.reflections.resize(device, render);
+        if let Some(screen_probes) = &mut self.screen_probes {
+            screen_probes.forget_inputs();
+        }
         // Every other stage's groups that bind the replaced targets, which
         // a view resized and not rendered (a planar reflector's kept
         // reflected view) would otherwise keep alive (#1007).
@@ -590,6 +597,9 @@ impl View {
         self.antialiasing.settle(finished);
         self.sky.settle(finished);
         self.reflections.settle(finished);
+        if let Some(screen_probes) = &mut self.screen_probes {
+            screen_probes.settle(finished);
+        }
         self.opaque.settle(finished);
         self.traced_shadows.settle(finished);
     }

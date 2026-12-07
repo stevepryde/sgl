@@ -46,7 +46,12 @@
 // floor under that sky took 0.96-0.99 of it, and takes 0.998 with the bias.
 // A receiver nearer a wall than the bias, facing it and seen head-on, tests
 // visibility from beyond the wall (0.3 m from that wall with probes 2 m
-// apart: up to 0.11 of the sky; 2e-5 seen 60 degrees off its normal). Only
+// apart: up to 0.11 of the sky; 2e-5 seen 60 degrees off its normal). A
+// ray's hit is seen from its ray's origin, and the offset stops there
+// (`viewer`): a screen probe's ray that hits within the bias of the wall
+// the probe stands on would else test from behind that wall, and a room
+// behind a wall 0.1 m thick lit its far side's corners by 5e-4 of a lamp's
+// radiance (D-167). Only
 // visibility takes the offset point: G3D (DDGIVolume.glsl 313, 325) and
 // RTXGI (Irradiance.hlsl 76-87) also find the base cell and the trilinear
 // weights from it, where here they stay the receiver's own, as Wicked's are,
@@ -120,7 +125,7 @@ struct DdgiCascadeLight {
 // Cascade `layer`'s light at `position` along `normal`, seen from `view`
 // (toward the viewer), `cells` spacings from its first probe. A `moving`
 // receiver, on a moving instance, weighs dormant probes too.
-fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,moving:bool)->DdgiCascadeLight {
+fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,viewer:f32,moving:bool)->DdgiCascadeLight {
  let cascade=frame.dynamic_gi_cascades[layer];
  let origin=cascade.origin;
  let spacing=cascade.spacing;
@@ -138,7 +143,13 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,normal:vec3<f
  // The self-shadow bias, from the receiver toward its viewer and normal,
  // which moves the visibility test alone: the cell and the trilinear
  // weights above are the receiver's own.
- let bias=(normal*.2+view*.8)*(.75*min(spacing.x,min(spacing.y,spacing.z)))*DDGI_SELF_SHADOW_BIAS;
+ // Toward a viewer `viewer` away (a ray's origin) it reaches the viewer at
+ // most: past it lies whatever the ray left, and a hit nearer the surface a
+ // screen probe stands on than the bias would test the probes' visibility
+ // from behind that surface, and take the light beyond it.
+ let reach=.75*min(spacing.x,min(spacing.y,spacing.z))*DDGI_SELF_SHADOW_BIAS;
+ let toward=select(.8*reach,min(.8*reach,viewer),viewer>0.);
+ let bias=normal*(.2*reach)+view*toward;
  var sum_irradiance=vec3(0.);
  var sum_sky_visibility=0.;
  var sum_weight=0.;
@@ -220,7 +231,7 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,normal:vec3<f
 // own light and never from the sky's fallback. Any other receiver keeps its
 // fallback there. A `moving` receiver, on a moving instance, weighs dormant
 // probes too.
-fn dynamic_gi_irradiance(position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,probe_hit:bool,moving:bool)->VolumeLight {
+fn dynamic_gi_irradiance(position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,viewer:f32,probe_hit:bool,moving:bool)->VolumeLight {
  var light=VolumeLight(vec3(0.),1.,0.);
  if (frame.flags&FRAME_DYNAMIC_GI)==0u {
   return light;
@@ -241,7 +252,7 @@ fn dynamic_gi_irradiance(position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,prob
    continue;
   }
   reach+=(1.-reach)*share;
-  let lit=ddgi_cascade_light(layer,cells,position,normal,view,moving);
+  let lit=ddgi_cascade_light(layer,cells,position,normal,view,viewer,moving);
   if lit.weight>0. {
    let take=left*share;
    irradiance+=lit.irradiance/lit.weight*take;

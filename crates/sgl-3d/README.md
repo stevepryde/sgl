@@ -3430,6 +3430,9 @@ stage (each stage's documentation lists its own), are:
   cycle on its first frame and after a cut);
 - dynamic GI: `dynamic GI allocation`, `dynamic GI rays` and `dynamic GI
   blend`, while the scene holds a volume and `Settings::dynamic_gi` runs it;
+- screen probes: `screen probe placement`, `screen probe rays`, `screen
+  probe integration`, `screen probe projection` and `screen probe gather`,
+  in each view that runs them (`DynamicGiQuality::Ultra`);
 - shadows: `directional shadow cascade 0` to `directional shadow cascade 3`
   (one per cascade the frame has), `local shadow layers` (static layers) and
   `local shadows` (the frame's faces);
@@ -3831,8 +3834,9 @@ Placement:
   the one before it, or a volume another follows with fewer than five
   probes on an axis; either leaves the installed volumes as they were.
 
-`Settings::dynamic_gi` (`DynamicGiQuality`: `Off`, `Low`, `High`; `High` by
-default) sets the most rays a probe traces on a turn, 256 or 128, and the
+`Settings::dynamic_gi` (`DynamicGiQuality`: `Off`, `Low`, `High`, `Ultra`;
+`High` by default; `Ultra` is `High` with [screen probes](#screen-probes)
+over the volumes) sets the most rays a probe traces on a turn, 256 or 128, and the
 frame's budget of rays, fixed rays included, 32,768 or 16,384 (Wicked's
 surfel GI budget). A probe traces on its turns: every frame within a
 spacing of the camera, every eighth frame at 128 spacings and less often
@@ -3868,7 +3872,8 @@ it; `--timing` prints the stage's GPU time in each frame as its probes
 start and settle, `--counters` each frame's probes, rays, stride and BVH
 node visits (`Diagnostics::dynamic_gi`), `--still` parks the boxes so the
 volume pauses and `--edit N` moves the lamp at frame N, which starts it
-again, `--quality off` renders the room without the volume,
+again, `--quality off` renders the room without the volume and
+`--quality ultra` with the screen probes over it,
 `--scroll` walks the camera along the room with a shorter volume that
 scrolls to follow it, and `--cascades` adds a finer volume ahead of the
 camera, inside the room's, whose passes the timing groups then include:
@@ -3876,6 +3881,91 @@ camera, inside the room's, whose passes the timing groups then include:
 ```sh
 cargo run --release -p sgl-3d-examples --example dynamic_gi -- target/dynamic_gi.png --timing
 ```
+
+## Screen probes
+
+`DynamicGiQuality::Ultra` keeps the dynamic GI volumes as `High` does and
+adds screen-space radiance probes over them, a port of AMD FidelityFX
+Brixelizer GI's screen probes onto SGL3D's ray source and dynamic GI
+volumes ([D-167](../../specs/decisions.md)). The volumes' probes stand
+metres apart, so their light cannot follow a wall's foot, a prop's contact
+or a small emitter; the screen probes stand 16 render pixels apart on the
+surfaces the camera sees:
+
+```rust
+settings.dynamic_gi = DynamicGiQuality::Ultra;
+```
+
+Each frame, every 16×16 tile of the render size places a probe on the lit
+opaque surface under one of its pixels, the same pixel of every tile, which
+moves from frame to frame so that every pixel has probes near it over time.
+A probe holds the radiance that reaches its point over an 8×8 map of world
+directions. It traces rays through the scene's ray source, software or
+hardware, one a texel at most, drawn by the cosine to its normal; a hit is
+lit as a dynamic GI probe's hit is, by the lights with a shadow ray and by
+the volumes for every bounce past the first, and a miss takes the
+environment. A frame traces 32,768 probe rays at most in each view, the
+same again as the volumes' own budget: three rays a probe a frame at
+1920×1080 and eight at 1280×720, so the 35 or so texels over a probe's
+horizon are traced over twelve frames or five, and a probe on a surface
+that just came into view traces four times a kept probe's share. A probe keeps its radiance from frame to frame from the
+probes that stood about its surface in the last one. Each opaque pixel then
+takes its irradiance from the four probes about it, weighed by how far each
+lies from its tangent plane and how near their normals are, tilted to its
+own normal, and averages it over up to 32 frames while its surface stays in
+view.
+
+- **What it lights.** The indirect diffuse light of every lit opaque
+  surface of a perspective view, in place of the dynamic GI volumes'
+  sample, the frame's ambient and a moving instance's ambient cube, inside
+  the volumes' extent and beyond it. A lightmapped or atlas-charted surface
+  keeps its bake and a surface the irradiance volume lights keeps that
+  share. Probe captures, planar reflections' reflected views, blended
+  surfaces, an orthographic view, a transmissive surface's far side and
+  every ray hit take the volumes as at `High`. A secondary view of the
+  frame runs probes of its own.
+- **Occlusion.** The probes' rays find what hides their light, so their
+  light takes the material's occlusion map alone and never the frame's
+  ambient occlusion; ambient occlusion still darkens environment and probe
+  specular and whatever ambient light the probes do not give.
+- **Nothing from the last picture.** Every probe ray is a world ray:
+  nothing on screen lights itself, a light source out of view lights as one
+  in view does, and nothing changes as a surface leaves the view. An
+  instance hidden from the camera but present in the ray source still
+  blocks and bounces light, as it does for the volumes.
+- **Needs.** A dynamic GI volume in the scene (`Scene::set_dynamic_gi_volumes`),
+  the `Extended` binding tier and ray data. Without a volume `Ultra` runs
+  nothing, as `High` does. The camera's meshes draw at their base level
+  while the probes run, as they do under world-space reflections.
+- **Response time.** A light that appears or goes reaches 90% of its
+  change on a still surface in about 74 frames and all of it by 300: a
+  pixel's light is the mean of its last 32 frames, and a probe's map is
+  traced over several. A camera cut, a resize, turning `Ultra` on and a
+  view not rendered in the last finished frame start the probes afresh;
+  the first frame then already shows each probe's first rays, within a
+  tenth of the settled light in the measured fixtures.
+- **Limits.** One probe a tile cannot resolve what changes within a tile:
+  under an open sky, the light at a wall's foot errs in the nearest half
+  tile by at most 8% of the sky's radiance, where the volumes alone err by
+  36%, and a pixel
+  within a tile of a nearer object's outline takes its light from the
+  probes on its own side alone. Pixels a moving object uncovers start from
+  those and read up to a third low in a steep gradient until their history
+  fills. A surface thinner on screen than the probes' spacing may hold no
+  probe in some frames and then keeps its history, or without one shows
+  the nearest probes' light by depth until one lands on it.
+- **Cost.** At 1920×1080 on an Apple M5 in Intel Sponza's atrium, the five
+  passes take 5.6 ms with hardware rays and 8.5 ms with software rays (3.2
+  and 5.0 ms at 1280×720), of which the rays are 3.1 and 6.0 ms; the
+  opaque pass no longer samples the volumes at every fragment and sheds
+  8.1 ms there (5.2 ms at 1280×720), so that frame costs 2.5 ms less at
+  `Ultra` than at `High` with hardware rays and 0.5 ms more with software
+  rays. A scene with little overdraw sheds less. The probes' targets take
+  about 33 bytes a render pixel (68 MB at 1920×1080).
+- **Diagnostics.** `DiagnosticTarget::ScreenProbeLight` is each lit pixel's
+  irradiance over π from the probes and the sky's share of it;
+  `DiagnosticTarget::ScreenProbeHistory` holds the frames each pixel has
+  accumulated in its top six bits.
 
 ## Hardware ray tracing
 

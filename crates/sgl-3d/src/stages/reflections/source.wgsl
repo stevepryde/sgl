@@ -193,6 +193,32 @@ fn source_visibility(id:vec2<u32>,f0:vec4<f32>)->f32 {
 // each lit receiver's visibility hides out of the beauty
 // (complete_source), before adding specular.
 @group(0) @binding(24) var source_ambient:texture_2d<f32>;
+// The frame's screen probe light (stages/screen_probes): each lit opaque
+// pixel's irradiance / PI over its mapped normal (rgb) and the sky's
+// visibility there (a); one texel of 0 while the probes do not run, when no
+// pixel names a share of it. Where lit colour's alpha names the share they
+// take of a pixel's indirect diffuse light (gbuffer_probe_share), its
+// ambient texel holds its response to that light, which completion
+// multiplies by it and adds: nothing where the light is none. That light
+// takes the material's occlusion, which the response holds, and never the
+// frame's ambient occlusion, as the probes' own rays found what hides it
+// (D-167); the rest of the pixel's ambient light lit colour holds occluded
+// by its material's occlusion already, so completion leaves it.
+@group(0) @binding(28) var source_screen_probes:texture_2d<f32>;
+fn source_probe_light(p:vec2<i32>)->vec4<f32> {
+ let at=min(vec2<u32>(p),textureDimensions(source_screen_probes)-vec2(1u));
+ return finite_scene_color(textureLoad(source_screen_probes,at,0));
+}
+// A lit pixel's sky visibility from its ambient texel `ambient` and lit
+// colour's alpha `split`: the texel's, and where the screen probes light
+// it, their share times the visibility they found.
+fn source_sky_visibility(p:vec2<i32>,ambient:vec4<f32>,split:f32)->f32 {
+ let share=gbuffer_probe_share(split);
+ if share>0. {
+  return min(gbuffer_sky_visibility(ambient)+share*source_probe_light(p).a,1.);
+ }
+ return gbuffer_sky_visibility(ambient);
+}
 // False writes only the composite: no screen-space method runs to read the
 // incident radiance, and incident_output is a stand-in (reflections/source.rs).
 override incident_radiance_enabled:bool=true;
@@ -214,13 +240,20 @@ override incident_radiance_enabled:bool=true;
  var material=gbuffer_material(vec4(0.));
  var ambient=GBufferAmbient(vec3(0.),vec3(0.),1.,-1.);
  var visibility=1.;
+ var scene=max(vec3(0.),c.rgb);
  if z>0. && gbuffer_lit(f0) {
   normals=textureLoad(source_normal,p,0);
   material=gbuffer_material(textureLoad(receiver_material,p,0));
-  ambient=gbuffer_ambient(finite_scene_color(textureLoad(source_ambient,p,0)),c.a);
+  let stored=finite_scene_color(textureLoad(source_ambient,p,0));
+  if gbuffer_probe_share(c.a)>0. {
+   scene+=max(stored.rgb,vec3(0.))*source_probe_light(p).rgb;
+   ambient=GBufferAmbient(vec3(0.),vec3(0.),source_sky_visibility(p,stored,c.a),-1.);
+  } else {
+   ambient=gbuffer_ambient(stored,c.a);
+  }
   visibility=source_visibility(id.xy,f0);
  }
- let completed=complete_source(max(vec3(0.),c.rgb),c.a,ambient,normals,material,f0,textureLoad(source_anisotropy,p,0),z,id.xy,textureDimensions(source_output),source_camera,env.traced,visibility);
+ let completed=complete_source(scene,c.a,ambient,normals,material,f0,textureLoad(source_anisotropy,p,0),z,id.xy,textureDimensions(source_output),source_camera,env.traced,visibility);
  textureStore(source_output,p,completed.color);
  if incident_radiance_enabled {
   textureStore(incident_output,p,completed.incident);
@@ -272,7 +305,7 @@ override incident_radiance_enabled:bool=true;
  let traced_lobe=specular_traced_lobe(material.coat);
  let lobe=lobes[traced_lobe];
  if specular_traces(lobe.roughness,env.traced) {
-  let sky_visibility=gbuffer_sky_visibility(textureLoad(source_ambient,p,0));
+  let sky_visibility=source_sky_visibility(p,textureLoad(source_ambient,p,0),textureLoad(source_scene,p,0).a);
   let environment=source_occluded_environment(world,lobe,traced_lobe==SPECULAR_COAT,gbuffer_environment_scale(anisotropy),source_probes(id),visibility,sky_visibility,f0.rgb);
   let fallback=world_hit.rgb+environment*(1.-world_hit.a);
   let fade=specular_trace_fade(lobe.roughness,sqrt(env.traced),env.fade);

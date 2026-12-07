@@ -504,6 +504,18 @@ them through unrefracted. A probe captured on an
   the probes' rays and shows in reflections.
   `Settings::dynamic_gi` sets its rays and budget.
   [Dynamic GI](../README.md#dynamic-diffuse-gi).
+- **Screen probes** (`DynamicGiQuality::Ultra`, over the dynamic GI
+  volumes): a probe every 16 render pixels, on the opaque surface under it,
+  gathers the radiance its own world rays reach, each hit lit directly and
+  by the volumes, and every opaque pixel of a perspective view takes its
+  indirect diffuse light from the four probes about it, accumulated over
+  up to 32 frames. Bounce light, emitters' light and the occlusion of both
+  then resolve at the screen's scale: contact darkening under a wall or a
+  prop, a small emitter's pool of light, no light through a thin wall.
+  Nothing is read from the last frame's picture, so nothing lights itself
+  and nothing changes as it leaves the view. Probe captures, planar
+  reflections, blended surfaces and ray hits keep the volumes.
+  [Screen probes](../README.md#screen-probes).
 - **Baked specular probes**: parallax-corrected reflection cubes with blended
   influence boxes (`Scene::set_baked_specular_probes`), captured offline or
   while a level loads with `Renderer::capture_specular_probe_async`, which

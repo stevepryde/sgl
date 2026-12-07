@@ -8,7 +8,8 @@
 //!
 //! Run with `cargo run -p sgl-3d-examples --release --example dynamic_gi --
 //! target/dynamic_gi.png`. Optional `--frames N` (120), `--quality
-//! off|low|high` (`Settings::dynamic_gi`, High), `--probes X,Y,Z` (8,5,8)
+//! off|low|high|ultra` (`Settings::dynamic_gi`, High; Ultra adds the
+//! screen probes over the volume), `--probes X,Y,Z` (8,5,8)
 //! spreading that many probes over the room, and `--timing`, which prints
 //! the dynamic GI stage's GPU time in each frame, as its probes start and
 //! settle, and each pass's median and 95th percentile over the second half
@@ -87,7 +88,8 @@ impl Options {
                         Some("off") => DynamicGiQuality::Off,
                         Some("low") => DynamicGiQuality::Low,
                         Some("high") => DynamicGiQuality::High,
-                        _ => return Err("--quality requires off, low or high".into()),
+                        Some("ultra") => DynamicGiQuality::Ultra,
+                        _ => return Err("--quality requires off, low, high or ultra".into()),
                     }
                 }
                 "--probes" => {
@@ -111,7 +113,7 @@ impl Options {
                 }
                 "--help" | "-h" => {
                     println!(
-                        "dynamic_gi [output.png] [--frames N] [--quality off|low|high] [--probes X,Y,Z] [--timing] [--counters] [--still] [--scroll] [--cascades] [--edit N] [--hardware-ray-tracing]"
+                        "dynamic_gi [output.png] [--frames N] [--quality off|low|high|ultra] [--probes X,Y,Z] [--timing] [--counters] [--still] [--scroll] [--cascades] [--edit N] [--hardware-ray-tracing]"
                     );
                     std::process::exit(0);
                 }

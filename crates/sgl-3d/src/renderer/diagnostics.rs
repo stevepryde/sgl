@@ -32,6 +32,19 @@ impl View {
             }
             DiagnosticTarget::HdrEffect => return self.hdr_effect.output(),
             DiagnosticTarget::DepthOfField => return self.depth_of_field.output(),
+            DiagnosticTarget::ScreenProbeLight => {
+                return self
+                    .screen_probes
+                    .as_deref()
+                    .and_then(|probes| probes.output())
+                    .map(|light| light.view);
+            }
+            DiagnosticTarget::ScreenProbeHistory => {
+                return self
+                    .screen_probes
+                    .as_deref()
+                    .and_then(|probes| probes.state());
+            }
         })
     }
 

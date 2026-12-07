@@ -1022,14 +1022,38 @@ fn fsr(antialiasing: crate::settings::Antialiasing) -> Stages {
     }
 }
 
+/// The screen probes over software rays; `hardware_rays` runs them over
+/// hardware rays.
+fn screen_probes() -> Stages {
+    use crate::settings::*;
+    Stages {
+        name: "screen probes over the GI volume",
+        gpu: Gpu::Plain,
+        settings: Settings {
+            dynamic_gi: DynamicGiQuality::Ultra,
+            antialiasing: Antialiasing::Off,
+            screen_space_reflections: ScreenSpaceReflections::Off,
+            world_space_reflections: WorldSpaceReflections::Off,
+            motion_blur: MotionBlur::Off,
+            depth_of_field: DepthOfField::Off,
+            bloom: Bloom::Off,
+            ..fewer_passes()
+        },
+        sky: false,
+        feed: false,
+        extras: false,
+        reaches: &["dynamic GI rays", "screen probe rays", "screen probes"],
+    }
+}
+
 fn hardware_rays() -> Stages {
     Stages {
-        name: "hardware ray tracing: shadows, reflections and the GI volume",
+        name: "hardware ray tracing: shadows, reflections, the GI volume and the screen probes",
         gpu: Gpu::RayTracing,
         settings: Settings {
             hardware_ray_tracing: true,
             ray_traced_shadows: true,
-            dynamic_gi: crate::settings::DynamicGiQuality::Low,
+            dynamic_gi: crate::settings::DynamicGiQuality::Ultra,
             antialiasing: crate::settings::Antialiasing::Off,
             reflection_method: crate::settings::ReflectionMethod::Velvet,
             motion_blur: crate::settings::MotionBlur::Off,
@@ -1044,6 +1068,8 @@ fn hardware_rays() -> Stages {
             "ray-traced shadow denoiser",
             "ray-traced shadow rays",
             "ray-traced shadow upsample",
+            "screen probe rays",
+            "screen probes",
         ],
     }
 }
@@ -1515,6 +1541,11 @@ fn every_stage_compiles_in_jobs_at_the_low_preset_with_two_views() {
 #[test]
 fn every_stage_compiles_in_jobs_with_fsr3() {
     compiles_in_jobs(&fsr(crate::settings::Antialiasing::Fsr3));
+}
+
+#[test]
+fn every_stage_compiles_in_jobs_with_screen_probes() {
+    compiles_in_jobs(&screen_probes());
 }
 
 #[test]

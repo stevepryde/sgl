@@ -35,7 +35,13 @@
 //  its occlusion hides (occlusion_ambient). Zero where nothing lit was
 //  drawn. In alpha, the volumes' sky visibility a(n) at a lit pixel, each
 //  volume's by its share and 1 in the share neither takes, which
-//  completion's occlusion of the sky's specular reads.
+//  completion's occlusion of the sky's specular reads. Where the screen
+//  probes light a lit pixel (stages/screen_probes), lit colour's alpha is
+//  the share they take, negated (gbuffer_encode_probe_share), rgb holds the
+//  surface's response to their irradiance / PI, already occluded by its
+//  material's occlusion, in place of ambient light, which lit colour holds
+//  occluded by that occlusion alone, and alpha holds the sky visibility of
+//  the irradiance volume's share alone.
 // receiver (the Surface contract, specs/sgl3d-architecture.md): where a
 //  blended receiver is the surface, RG its traced lobe's normal as `normal`
 //  holds one and B that lobe's perceptual roughness. Read only under a
@@ -283,4 +289,18 @@ fn gbuffer_ambient(ambient:vec4<f32>,split:f32)->GBufferAmbient {
 // The volumes' sky visibility a(n) an ambient texel holds.
 fn gbuffer_sky_visibility(ambient:vec4<f32>)->f32 {
  return ambient.a;
+}
+// Lit colour's alpha at a lit pixel the screen probes light
+// (Shaded.probe_share above 0): the share of its indirect diffuse light
+// they take, negated, which no split code is (gbuffer_encode_ambient_split
+// writes positive normal half floats). Its ambient texel then holds its
+// response to the probes' irradiance / PI in rgb and the sky visibility of
+// the share the irradiance volume takes in alpha.
+fn gbuffer_encode_probe_share(share:f32)->f32 {
+ return -share;
+}
+// The share the screen probes take of a lit pixel's indirect diffuse light,
+// from lit colour's alpha `split`: 0 where they do not light it.
+fn gbuffer_probe_share(split:f32)->f32 {
+ return max(-split,0.);
 }

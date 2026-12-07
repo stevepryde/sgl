@@ -16,12 +16,18 @@ pub(crate) enum GeometryPass {
     /// Lit colour, its ambient light, motion and source identity over the
     /// G-buffer's depth, the camera's surfaces shadowed as `shadows` says,
     /// bound at group 3 (`shading::bind::shadow_mask` or
-    /// `shading::bind::contact_shadow`).
+    /// `shading::bind::contact_shadow`). With `screen_probes`
+    /// (`Effective::screen_probes`), the surfaces leave out the indirect
+    /// diffuse light the screen probes give them and write their response
+    /// to it in its place (`screen_probes_enabled`, surface.wgsl).
     Lighting {
         shadows: crate::shading::programs::CameraShadows,
+        screen_probes: bool,
     },
     /// `GBuffer` and `Lighting` in one pass.
-    Fused,
+    Fused {
+        screen_probes: bool,
+    },
     /// A GPU-built directional cascade's casters, pulled as the camera's
     /// are, their positions from the positions slab their set binds.
     DirectionalShadow,
@@ -148,7 +154,7 @@ pub(crate) fn depth(pass: GeometryPass) -> (bool, wgpu::CompareFunction) {
         | GeometryPass::VolumeEntry
         | GeometryPass::VolumeExit
         | GeometryPass::VolumeSecondExit => (true, Greater),
-        GeometryPass::GBuffer | GeometryPass::Fused => (true, GreaterEqual),
+        GeometryPass::GBuffer | GeometryPass::Fused { .. } => (true, GreaterEqual),
         GeometryPass::GBufferAnisotropy
         | GeometryPass::Lighting { .. }
         | GeometryPass::TemporalComposition { footprint: false }
@@ -184,7 +190,7 @@ pub(super) fn targets(pass: GeometryPass, anisotropy_inline: bool) -> Vec<wgpu::
             gbuffer::MOTION,
             gbuffer::SOURCE_ID,
         ],
-        Fused => vec![
+        Fused { .. } => vec![
             gbuffer::NORMAL,
             gbuffer::MATERIAL,
             gbuffer::MOTION,

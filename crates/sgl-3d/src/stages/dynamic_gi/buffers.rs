@@ -134,6 +134,7 @@ const _: () = {
         DynamicGiQuality::Off,
         DynamicGiQuality::Low,
         DynamicGiQuality::High,
+        DynamicGiQuality::Ultra,
     ];
     let mut tier = 0;
     while tier < tiers.len() {

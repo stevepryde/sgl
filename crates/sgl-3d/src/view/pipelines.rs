@@ -129,7 +129,15 @@ impl GeometryPipelines {
             current: (LayerConstants::ALL, LitConstants::default(), false),
             previous: None,
             anisotropy_inline: attachments_fit(&limits, &targets(GeometryPass::GBuffer, true)),
-            fused_supported: attachments_fit(&limits, &targets(GeometryPass::Fused, true)),
+            fused_supported: attachments_fit(
+                &limits,
+                &targets(
+                    GeometryPass::Fused {
+                        screen_probes: false,
+                    },
+                    true,
+                ),
+            ),
             unclipped_depth: device
                 .features()
                 .contains(wgpu::Features::DEPTH_CLIP_CONTROL),
@@ -274,7 +282,7 @@ impl GeometryPipelines {
                 &self.blended,
                 "second exit volume layer",
             ),
-            Lighting { shadows } => (
+            Lighting { shadows, .. } => (
                 Program::Geometry(GeometryForm::Camera { shadows }),
                 match shadows {
                     CameraShadows::Maps => &self.lit,
@@ -283,7 +291,7 @@ impl GeometryPipelines {
                 },
                 "scene lighting",
             ),
-            Fused => (
+            Fused { .. } => (
                 Program::Geometry(GeometryForm::Plain),
                 &self.lit,
                 "fused scene geometry and lighting",
@@ -359,7 +367,7 @@ impl GeometryPipelines {
             GBuffer => (SOURCE_VS_ENTRY, Some(STABLE_LEGACY_FS_ENTRY)),
             GBufferAnisotropy => (SOURCE_VS_ENTRY, Some(ANISOTROPY_FS_ENTRY)),
             Lighting { .. } => (SOURCE_VS_ENTRY, Some(SOURCE_FS_ENTRY)),
-            Fused => (SOURCE_VS_ENTRY, Some(FUSED_OPAQUE_FS_ENTRY)),
+            Fused { .. } => (SOURCE_VS_ENTRY, Some(FUSED_OPAQUE_FS_ENTRY)),
             CaptureShadow if !self.unclipped_depth => {
                 (SHADOW_UNCLIPPED_VS_ENTRY, Some(SHADOW_UNCLIPPED_FS_ENTRY))
             }

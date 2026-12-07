@@ -92,6 +92,7 @@ struct V { @invariant @builtin(position) position:vec4<f32>, @location(0) @inter
             pipeline(
                 depth(GeometryPass::Lighting {
                     shadows: super::CameraShadows::Maps,
+                    screen_probes: false,
                 })
                 .1,
             ),

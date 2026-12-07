@@ -187,6 +187,17 @@ pub enum DiagnosticTarget {
     /// of field, before motion blur, bloom and tone mapping, when depth of
     /// field ran.
     DepthOfField,
+    /// Rgba16Float: the screen probes' light at each lit pixel, when they
+    /// ran (`DynamicGiQuality::Ultra`): in RGB the irradiance about the
+    /// pixel's base normal over π, which is the radiance of a uniform
+    /// surrounding, and in A the share of it the sky gave.
+    ScreenProbeLight,
+    /// R32Uint: what the screen probes keep of each lit pixel beside its
+    /// light, when they ran: in the top six bits the frames its light has
+    /// accumulated, at most 32 (0: none, a pixel no probe shares a surface
+    /// with yet), below them the bits of its view depth's float less the
+    /// low six.
+    ScreenProbeHistory,
 }
 
 /// `texture`'s rows, `bpp` bytes a texel, without row padding, once the GPU

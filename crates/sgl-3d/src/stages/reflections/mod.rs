@@ -15,7 +15,9 @@ use crate::view::effective::{Effective, ScreenSpace};
 use crate::view::frame::FrameContext;
 use crate::view::pipelines::LitConstants;
 use crate::view::post_fx::PostFx;
-use crate::view::targets::{AMBIENT_VISIBILITY_FORMAT, AmbientVisibility, SharedTargets};
+use crate::view::targets::{
+    AMBIENT_VISIBILITY_FORMAT, AmbientVisibility, ScreenProbeLight, SharedTargets,
+};
 
 /// The virtual-point depth shared by the reflection methods.
 static REPROJECTION: crate::shading::Module = crate::shading::Module {
@@ -183,11 +185,14 @@ impl Reflections {
     /// ambient light occluded by `ambient_occlusion` (the opaque stage's
     /// visibility, when it ran), and environment and probe specular occluded
     /// by it, into the composite and, while a screen-space method runs, the
-    /// incident radiance.
+    /// incident radiance. Where the screen probes light a pixel, its
+    /// response to them times `screen_probes`, the frame's light from them,
+    /// joins the beauty, which the ambient occlusion leaves as it is.
     pub fn complete(
         &mut self,
         ctx: &mut FrameContext<'_>,
         ambient_occlusion: Option<AmbientVisibility<'_>>,
+        screen_probes: Option<ScreenProbeLight<'_>>,
     ) {
         // `traced`: alpha roughness below which SSR traces a receiver's
         // reflected lobe (the coat of a coated receiver, else the base); 0
@@ -231,6 +236,7 @@ impl Reflections {
             (fog, &sky),
             &self.environment_parameters,
             (&visibility.0, visibility.1),
+            screen_probes,
         );
         self.source.encode(
             ctx.encoder,
@@ -293,7 +299,10 @@ impl Reflections {
         &mut self,
         ctx: &mut FrameContext<'_>,
         post_fx: Option<&mut PostFx>,
-        ambient_occlusion: Option<AmbientVisibility<'_>>,
+        (ambient_occlusion, screen_probes): (
+            Option<AmbientVisibility<'_>>,
+            Option<ScreenProbeLight<'_>>,
+        ),
         (pictures, covered): (&[planar::Picture], &wgpu::TextureView),
     ) -> Option<wgpu::TextureView> {
         let screen_space = ctx.effective.screen_space;
@@ -435,6 +444,7 @@ impl Reflections {
             (fog, &sky),
             &self.environment_parameters,
             (&visibility.0, visibility.1),
+            screen_probes,
         );
         self.source.compose(
             ctx.encoder,
@@ -493,6 +503,7 @@ fn source_inputs<'a: 'p, 'p>(
     (fog, sky): (FogVolume<'p>, &'p wgpu::TextureView),
     parameters: &'p wgpu::Buffer,
     (visibility, visibility_half): (&'p wgpu::TextureView, usize),
+    screen_probes: Option<ScreenProbeLight<'p>>,
 ) -> source::Inputs<'p> {
     let t: &'a SharedTargets = ctx.targets;
     let scene: &'a crate::Scene = ctx.scene;
@@ -517,6 +528,7 @@ fn source_inputs<'a: 'p, 'p>(
         lookup_tables: &scene.lookup_tables,
         ambient_occlusion: visibility,
         ambient_occlusion_half: visibility_half,
+        screen_probes,
         environment: source::Environment {
             sky,
             sampler: &environments.sampler,

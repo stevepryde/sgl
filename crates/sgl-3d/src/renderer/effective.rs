@@ -462,6 +462,7 @@ pub(super) fn resolve(
     // narrows it to whether the stage runs (`shadow_stages`).
     let contact_shadows =
         Some(settings.contact_shadows).filter(|&level| level != ContactShadows::Off && perspective);
+    let dynamic_gi = dynamic_gi(settings, tier, content.ray_data);
     Effective {
         antialiasing,
         taa,
@@ -495,9 +496,11 @@ pub(super) fn resolve(
         fog: fog(settings, input, content.fog_volumes, perspective),
         fog_filter: settings.fog_filter,
         aerial_perspective: aerial_perspective(input, perspective),
-        dynamic_gi: dynamic_gi(settings, tier, content.ray_data)
-            .rays()
-            .filter(|_| content.dynamic_gi_volume),
+        dynamic_gi: dynamic_gi.rays().filter(|_| content.dynamic_gi_volume),
+        // The probes' reprojection takes clip w as view depth.
+        screen_probes: dynamic_gi == DynamicGiQuality::Ultra
+            && content.dynamic_gi_volume
+            && perspective,
         volume_paths: volume_paths(settings, tier),
         bloom: bloom(settings),
         hdr_effect: content.hdr_effect,
