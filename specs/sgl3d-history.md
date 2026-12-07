@@ -3383,16 +3383,19 @@ The dynamic GI stage keeps world-space probe state: each probe's irradiance esti
 moments, offset and class, stored at its lattice coordinate plus the volume's scroll. It takes no
 view reset; it restarts for another scene or lattice and after a finished frame without it,
 clears the planes a scroll brings in, and otherwise follows changes through Wicked's multiscale mean
-estimator. A continuously running game trips its scroll clearing (G-4) while travelling, and an
-unsnapped or float-noisy placement (G-2) restarts it every frame.
+estimator. A scene's volumes are its cascades, each with a lattice and probe state of its own, and
+every rule here holds for each. A continuously running game trips its scroll clearing (G-4) while
+travelling, and a spacing computed with rounding noise (G-2) restarts a volume every frame.
 
 ### Probe state
 
 #### G-1 Restart for another scene or lattice
 
-- **Rule.** When the scene's identity or its installed volume's lattice generation differs from the
-  committed probes', the stage starts fresh probes, all unblended, which light nothing until traced.
-  Unblended probes start nearest the camera first within the ray budget.
+- **Rule.** When the scene's identity differs from the committed probes', the stage starts fresh
+  probes for every volume, all unblended, which light nothing until traced; when an installed
+  volume's lattice generation is none of the committed ones, that volume's probes start so and the
+  other volumes keep theirs, in whichever place of the stack they now are. Unblended probes start
+  nearest the camera first within the ray budget.
 - **Raised by.** Scene switches; a new lattice (G-2).
 - **Stays triggered while.** As G-2.
 - **Source.** SGL3D's own, after RTXGI's scrolling volume (practice only). Code:
@@ -3401,19 +3404,21 @@ unsnapped or float-noisy placement (G-2) restarts it every frame.
   (`src/stages/dynamic_gi/tests.rs`).
 - **Status.** Rule.
 
-#### G-2 A placement off the lattice is a new lattice
+#### G-2 Another spacing or count is a new lattice
 
-- **Rule.** `Scene::set_dynamic_gi_volume` makes a new lattice, and so G-1's restart, when the
-  spacing or probe counts differ at all from the installed volume's, or when the new origin lies off
-  the lattice by more than 1e-3 spacings plus its f32 rounding; an origin moved by whole spacings
-  scrolls instead (G-4).
-- **Raised by.** A game installing the volume at an unsnapped position, or computing its spacing with rounding noise.
-- **Stays triggered while.** The game re-installs an unsnapped volume every frame: the probes restart
-  every frame and never light anything.
+- **Rule.** `Scene::set_dynamic_gi_volumes` makes a new lattice for a volume, and so G-1's restart
+  of it, when its spacing or probe counts differ at all from every installed volume's. An origin
+  anywhere keeps the lattice: the probes lie at its point nearest the origin given, within half a
+  spacing on each axis, which scrolls them by whole spacings (G-4), and the rest is the cascade's
+  fade ([D-166](decisions.md)).
+- **Raised by.** A game computing its spacing with rounding noise, or resizing a volume.
+- **Stays triggered while.** The game re-installs a volume of another spacing every frame: its
+  probes restart every frame and never light anything.
 - **Source.** SGL3D's own (RTXGI's scroll anchor practice). Code: `src/scene/dynamic_gi.rs`
-  (`Scene::set_dynamic_gi_volume`), `src/scene/lattice.rs` (`steps`).
+  (`Scene::set_dynamic_gi_volumes`), `src/scene/lattice.rs` (`nearest`).
 - **Guard.** `the_probes_restart_only_for_another_placement_or_scene_or_a_frame_without_them`,
-  `the_scene_refuses_a_placement_that_is_not_a_lattice_or_does_not_fit` (`src/stages/dynamic_gi/tests.rs`).
+  `the_scene_refuses_a_stack_that_is_not_ordered_or_does_not_fit` (`src/stages/dynamic_gi/tests.rs`),
+  `adding_or_removing_a_cascade_keeps_the_others_probes` (`src/stages/dynamic_gi/cascade_tests.rs`).
 - **Status.** Rule.
 
 #### G-3 A finished frame without the stage restarts it
@@ -3429,16 +3434,22 @@ unsnapped or float-noisy placement (G-2) restarts it every frame.
 
 #### G-4 A scroll clears the planes that enter
 
-- **Rule.** When the volume scrolls by whole spacings, the probes whose lattice coordinates entered
+- **Rule.** When a volume scrolls by whole spacings, the probes whose lattice coordinates entered
   are reset to fresh, unblended probes and their data texel zeroed before allocation; a move of a
-  whole lattice or more clears every probe. The others keep their state.
-- **Raised by.** A volume that follows the camera.
+  whole lattice or more clears every probe. The others keep their state, as do the other volumes'.
+- **Raised by.** A volume that follows the camera: its origin given passing half a spacing from its
+  first probe on an axis.
 - **Stays triggered while.** The camera travels: the leading planes are always fresh and light
-  nothing until traced; at speed with a small volume much of it is unconverged.
+  nothing until traced; at speed with a small volume much of it is unconverged. The planes of a
+  volume a coarser one follows enter where it has no share, so receivers there keep the coarser
+  one's light. An origin held at half a spacing from a probe scrolls back and forth and keeps one
+  plane fresh.
 - **Source.** RTXGI's `DDGIClearScrolledPlane` (practice only). Code: `src/stages/dynamic_gi.rs`
   (`DynamicGi::encode`), `src/stages/dynamic_gi/update.wgsl` (`scroll`, `ddgi_entered`).
 - **Guard.** `a_scroll_starts_only_the_probes_that_enter`, `a_scroll_keeps_each_probe_where_it_lies`
-  (`src/stages/dynamic_gi/tests.rs`).
+  (`src/stages/dynamic_gi/tests.rs`); `scrolling_one_cascade_leaves_the_others_word_for_word`
+  (`src/stages/dynamic_gi/cascade_tests.rs`), `a_scroll_step_moves_no_receivers_light`
+  (`src/stages/dynamic_gi/cascade_sample_tests.rs`).
 - **Status.** Rule.
 
 #### G-5 A probe's first blend starts afresh
@@ -3524,10 +3535,13 @@ unsnapped or float-noisy placement (G-2) restarts it every frame.
 
 - **Rule.** A volume pauses (traces nothing, its probes holding their light) once the mean
   variability over a window of 16 turns of its slowest active probe falls by less than a tenth from
-  the last window's, every probe has started and nothing changed. Any change in the scene's edit count,
-  deformation edits on the hardware path, the frame data other than cascades and clock, the bound
-  environment, a procedural sky's environment atlas revision (X-5), the ray budget or the
-  local-lights switch, or a restart, resets the window.
+  the last window's, every probe has started and nothing changed, and every other volume of the
+  scene had settled so too, since its hits take their light. Any change in the scene's edit count,
+  deformation edits on the hardware path, the frame data other than the shadow cascades, the clock
+  and the volumes' fades, the bound environment, a procedural sky's environment atlas revision
+  (X-5), the ray budget or the local-lights switch, or a restart, resets the window. A scroll
+  changes a volume's placement in the frame data and resets it; a fade, which moves with a camera
+  every frame between scrolls, does not.
 - **Raised by.** Any content edit, including any moving instance's pose; under a procedural sky,
   every frame that writes its environment atlas (X-5), including the cycle a change of the camera's
   height starts, whose own backdrop values in the frame data (`Inputs::of` zeroes them) the window

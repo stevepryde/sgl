@@ -291,7 +291,7 @@ fn entries() -> Vec<wgpu::BindGroupLayoutEntry> {
             texture(
                 DYNAMIC_GI_PROBES,
                 filterable,
-                wgpu::TextureViewDimension::D2,
+                wgpu::TextureViewDimension::D2Array,
             ),
             texture(
                 IRRADIANCE_VOLUME,

@@ -28,6 +28,7 @@
 //! filter), atmosphere, baked lighting, culling, world-space reflections,
 //! dynamic GI, hardware ray tracing and ray-traced shadows.
 //! Timing groups: none.
+use crate::content::dynamic_gi::Cascades;
 use crate::scene::dynamic_gi::ProbePlacement;
 use crate::scene::rays::acceleration::RayTracingStats;
 use crate::settings::WorldSpaceReflections;
@@ -206,7 +207,7 @@ impl Prepare {
     pub fn traces(scene: &Scene, effective: &Effective) -> bool {
         scene.ray_data() == crate::RayData::Enabled
             && (effective.world_space != WorldSpaceReflections::Off
-                || (effective.dynamic_gi.is_some() && scene.dynamic_gi_placement().is_some())
+                || (effective.dynamic_gi.is_some() && scene.dynamic_gi[0].is_some())
                 || effective.ray_traced_shadows)
     }
 
@@ -317,16 +318,17 @@ impl Prepare {
             history.frames,
             scene.origin(),
         );
-        let volume = scene
-            .dynamic_gi_placement()
-            .filter(|_| effective.dynamic_gi.is_some());
+        let cascades = match effective.dynamic_gi {
+            Some(_) => scene.dynamic_gi_placements(),
+            None => Default::default(),
+        };
         let mut frame = frame_uniform(
             input,
             camera.eye,
             (&scene.static_lighting, scene.irradiance_volume()),
             &shadow,
             effective.fog_layout(input),
-            volume.as_ref(),
+            &cascades,
         );
         // The last submitted frame's time, at which materials' vertex
         // functions evaluate the motion they write.
@@ -389,13 +391,16 @@ impl Prepare {
                 |decal| volume.reaches_decal(decal),
             );
         }
-        if let Some(volume) = volume {
-            // The probe rays' hits shade with the lights whose range reaches
-            // the volume's extent and the decals that reach it.
-            let extent = BoxVolume {
-                min: volume.volume.origin,
-                max: volume.volume.end(),
-            };
+        // The probe rays' hits shade with the lights whose range reaches
+        // the cascades' extent, the box about them all, and the decals that
+        // reach it.
+        let extent = cascades
+            .iter()
+            .flatten()
+            .map(|cascade| (cascade.volume.origin, cascade.volume.end()))
+            .reduce(|(min, max), (origin, end)| (min.min(origin), max.max(end)));
+        if let Some((min, max)) = extent {
+            let extent = BoxVolume { min, max };
             views.volume_lists.list(
                 device,
                 queue,
@@ -508,7 +513,7 @@ impl Prepare {
     /// groups `hidden`, which still cast into its cascades, with `input`'s
     /// lights, the directional shadow's cascades about `center` in maps of
     /// `cascade_size` texels and, when `local_lights`, the scene's lights,
-    /// without their shadow, lit by the `dynamic_gi` volume whose probes
+    /// without their shadow, lit by the `dynamic_gi` cascades whose probes
     /// group 0 binds. It writes `views`' buffers and creates none but to
     /// grow one. A capture has no fog: completion fogs what reflects it at
     /// the receiver.
@@ -523,7 +528,7 @@ impl Prepare {
         (center, content): (Vec3, Casters),
         (faces, culled, hidden): (std::ops::Range<u32>, bool, u32),
         cascade_size: u32,
-        dynamic_gi: Option<&ProbePlacement>,
+        dynamic_gi: &Cascades<ProbePlacement>,
         views: &mut CaptureViews,
     ) {
         let shadow = FrameShadow::capture(input, center, cascade_size, scene.origin());

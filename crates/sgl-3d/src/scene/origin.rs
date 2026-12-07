@@ -39,7 +39,7 @@ impl Scene {
         if to == Vec3::ZERO {
             return Ok(());
         }
-        // The dynamic GI volume's and the irradiance volume's origins are
+        // The dynamic GI volumes' and the irradiance volume's origins are
         // kept in the frame the scene was created in (`dynamic_gi`,
         // `irradiance_volume`), so they translate with the sum; the
         // irradiance volume's cells are about its origin.

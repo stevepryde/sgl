@@ -778,15 +778,15 @@ fn add_content(
     // Probes a metre apart over the ground about the box, which the
     // deforming box's ambient cube lies beneath.
     scene
-        .set_dynamic_gi_volume(
+        .set_dynamic_gi_volumes(
             device,
-            Some(DynamicGiVolume {
+            &[DynamicGiVolume {
                 origin: Vec3::new(-4., 0.25, -4.),
                 spacing: Vec3::ONE,
                 probes: [9, 3, 9],
-            }),
+            }],
         )
-        .map_err(|e| format!("set_dynamic_gi_volume: {e}"))?;
+        .map_err(|e| format!("set_dynamic_gi_volumes: {e}"))?;
     // An irradiance volume over the -x half of the ground, away from the
     // shadow check's points, written by region: a warm own light, and the
     // sky half hidden from its lower cells.

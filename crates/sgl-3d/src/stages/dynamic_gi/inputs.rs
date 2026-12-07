@@ -74,6 +74,13 @@ impl Inputs {
         // colour through the air, which also does, is the hits' light.
         frame.sky_camera_radius = 0.;
         frame.sky_discs = [[0.; 4]; 2];
+        // The cascades' fades, which follow a volume that follows the
+        // camera between its scrolls and move only where two cascades that
+        // have settled hand over; a scroll moves a cascade's origin, which
+        // counts.
+        for cascade in &mut frame.dynamic_gi_cascades {
+            cascade.fade = [0.; 3];
+        }
         Self {
             edits: ctx.scene.edits,
             deformation_edits: ctx.hardware_rays.map(|_| ctx.scene.deformation_edits),

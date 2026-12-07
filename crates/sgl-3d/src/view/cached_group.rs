@@ -78,6 +78,11 @@ impl CachedGroup {
         }
     }
 
+    /// Another group of the same layout, binding nothing yet.
+    pub fn sibling(&self) -> Self {
+        Self::new(self.layout.clone())
+    }
+
     /// The retained handle, for tests observing actual allocation and invalidation.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn cached(&self) -> Option<&wgpu::BindGroup> {

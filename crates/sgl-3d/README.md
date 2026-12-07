@@ -3654,13 +3654,36 @@ to `Off` (`Renderer::dynamic_gi_in_effect`). The game places a lattice of
 probes over the part of its world it wants lit by bounced light:
 
 ```rust
-scene.set_dynamic_gi_volume(
+scene.set_dynamic_gi_volumes(
     &device,
-    Some(DynamicGiVolume {
+    &[DynamicGiVolume {
         origin: Vec3::new(-4.7, -0.7, -4.7), // the first probe
         spacing: Vec3::splat(1.33),          // metres between probes
         probes: [8, 5, 8],
-    }),
+    }],
+)?;
+```
+
+A scene holds up to four volumes (`DYNAMIC_GI_MAX_CASCADES`), its cascades,
+given finest first: close probes about the camera for a room's detail, and
+coarser ones over the level beyond. A surface takes its light from the
+finest volume that reaches it and, over that volume's outermost cells, fades
+to the next, so each point's light is counted once; past the last it keeps
+its other indirect light. Give each volume's origin where the game wants it,
+unsnapped (about the camera, say): the probes lie at the nearest points of
+the volume's lattice and move by whole spacings, while the fade to the next
+volume follows the origin given, so nothing steps as the camera moves.
+
+```rust
+let about = |centre: Vec3, spacing: f32, probes: [u32; 3]| DynamicGiVolume {
+    origin: centre - (UVec3::from(probes) - 1).as_vec3() * spacing * 0.5,
+    spacing: Vec3::splat(spacing),
+    probes,
+};
+// Each frame: a metre lattice about the camera, a four-metre one beyond.
+scene.set_dynamic_gi_volumes(
+    &device,
+    &[about(eye, 1., [16, 8, 16]), about(eye, 4., [16, 8, 16])],
 )?;
 ```
 
@@ -3711,9 +3734,9 @@ and, in the share they leave, the frame's ambient, to which a moving
 instance adds its ambient cube. A bake therefore excludes the sky and the
 fill, or the game lowers them where its bake holds them. The camera's
 opaque and blended surfaces, probe captures, world-space ray hits and the
-probes' own hits sample the same volume. `SurfaceMaterial::environment_scale`
-scales the environment, not the volume. Beyond its extent the volume's share
-fades out over one spacing; ambient cubes stay the moving instances'
+probes' own hits sample the same volumes. `SurfaceMaterial::environment_scale`
+scales the environment, not the volume. Beyond the last volume's extent its
+share fades out over one spacing; ambient cubes stay the moving instances'
 fallback there, with `Settings::dynamic_gi` at `Off`, and without a volume.
 
 Each probe also records how much of the sky its rays reach about each
@@ -3764,16 +3787,30 @@ Placement:
   directional light without the frame's cascades) lights the probes as it
   lights surfaces, unoccluded, through walls too: give a light that should
   stay in its room a shadow.
-- To keep a volume about a moving camera, install it again each frame with
-  its origin moved by whole spacings (round the camera's position on the
-  lattice): the scene scrolls it, the probes that stay keeping their light
-  and those that enter starting afresh. An origin off the lattice by more
-  than a small tolerance of the spacing, or another spacing or count, is
-  another placement, which starts every probe afresh, as does a frame that
-  does not run them (another scene, the setting `Off`). Installing the same
-  placement changes nothing; camera cuts, resizes and `Scene::move_origin`
-  keep the probes, and after a move `Scene::dynamic_gi_volume` gives the
-  placement in the new frame to scroll from.
+- To keep a volume about a moving camera, install the volumes again each
+  frame with its origin where the camera has taken it, unsnapped. A volume
+  of the same spacing and counts as one installed is that volume moved,
+  whichever place it has in the slice: its probes lie at the points of its
+  lattice nearest the origin given, within half a spacing, so the scene
+  scrolls it by whole spacings, the probes that stay keeping their light
+  and those that enter starting afresh. Another spacing or count is another
+  volume, which starts every probe of its own afresh and leaves the other
+  volumes theirs, so a volume can be added or removed without the rest
+  restarting; a frame that does not run them (another scene, the setting
+  `Off`) restarts all. Installing the same placements changes nothing;
+  camera cuts, resizes and `Scene::move_origin` keep the probes, and
+  `Scene::dynamic_gi_volumes` gives each volume as it was given, in the
+  scene's current frame.
+- A volume a coarser one follows has at least five probes on each axis:
+  its light is whole from a spacing and a half inside each face and gone
+  half a spacing inside it, so the probes a scroll brings in, which light
+  nothing until traced, are never seen. The last volume fades out past its
+  faces instead, and its edge moves by a spacing when it scrolls: keep it
+  large enough that the edge is out of sight, or let it stand still.
+- The volumes share the frame's ray budget: the finest has half of it, each
+  coarser one half of the rest, and what a coarser volume does not use goes
+  to the finer ones. More volumes spread the rays; they do not add to
+  them.
 - A restart, or a scroll's entering planes, starts as many probes a frame
   as the frame's ray budget holds beside the probes already started (at
   least half of it), nearest the camera first: 128 a frame at the tier's
@@ -3784,10 +3821,15 @@ Placement:
 - Memory is about 9 KB a probe at High (7 KB at Low): its irradiance and
   depth maps, its share of the frame's ray results and the blends'
   history; and a ray list of the frame's budget, 256 KB at High (128 KB at
-  Low). A volume is refused with `SceneError::DeviceLimit` where its
+  Low), for each volume. The volumes' irradiance and depth maps are layers
+  of one texture, each the size of the largest volume's. The volumes are
+  refused with `SceneError::DeviceLimit` where one's
   probe texture (18 texels a probe along x times y) or its rays exceed the
   device's largest 2D texture, and with `SceneError::InvalidDynamicGiVolume`
-  for a spacing that is not positive or fewer than two probes on an axis.
+  for a spacing that is not positive, fewer than two probes on an axis,
+  more than four volumes, a volume whose longest spacing is under that of
+  the one before it, or a volume another follows with fewer than five
+  probes on an axis; either leaves the installed volumes as they were.
 
 `Settings::dynamic_gi` (`DynamicGiQuality`: `Off`, `Low`, `High`; `High` by
 default) sets the most rays a probe traces on a turn, 256 or 128, and the
@@ -3805,7 +3847,8 @@ near probes keep up the most. On Hyperdrive's 3,179-probe course at High
 the rays pass costs about 3.4 ms a frame in motion and 1.7 ms with the
 camera still on an Apple M5 at 1920x1080 (1.6 and 1.2 ms at Low).
 Once its light has converged, the volume pauses: it traces nothing and its
-probes hold their light, until something its light follows changes. That
+probes hold their light, until something its light follows changes. A
+scene's volumes pause together, once all have converged. That
 is any edit to the scene that changes what rays see or light (an instance
 that does not deform, a model, material, light, decal, environment, bake
 or the irradiance volume), the frame's directional lights, hemisphere fill
@@ -3825,9 +3868,10 @@ it; `--timing` prints the stage's GPU time in each frame as its probes
 start and settle, `--counters` each frame's probes, rays, stride and BVH
 node visits (`Diagnostics::dynamic_gi`), `--still` parks the boxes so the
 volume pauses and `--edit N` moves the lamp at frame N, which starts it
-again, `--quality off` renders the room without the volume, and
+again, `--quality off` renders the room without the volume,
 `--scroll` walks the camera along the room with a shorter volume that
-scrolls to follow it:
+scrolls to follow it, and `--cascades` adds a finer volume ahead of the
+camera, inside the room's, whose passes the timing groups then include:
 
 ```sh
 cargo run --release -p sgl-3d-examples --example dynamic_gi -- target/dynamic_gi.png --timing
@@ -4865,7 +4909,9 @@ and a cascade's second per opaque set, its paired sections' indexed draw),
 cascade's draw list took to build, preparing and encoding its cull, and to
 record), and `Diagnostics::dynamic_gi` with
 `Renderer::take_dynamic_gi_reports` (`diagnostics::DynamicGiReport`: each
-observed frame's number, its dynamic GI probes, rays, BVH node visits and
+observed frame's number and, for each of the scene's volumes
+(`DynamicGiReport::cascade`, its place in the scene's volumes), its dynamic
+GI probes, rays, BVH node visits and
 budget stride and what kept the volume awake, read back without blocking;
 take them each frame once its work completes, or a report counts the
 frames skipped while 8 readbacks waited). The `streaming` and

@@ -90,6 +90,14 @@ fn allocate_from(
         &vec![0; allocation_bytes(u64::from(count)) as usize],
     );
     let convergence = storage("convergence", &[0; std::mem::size_of::<Convergence>()]);
+    let volume = crate::scene::buffer(
+        &device,
+        "volume",
+        &[0; std::mem::size_of::<VolumeUniform>()],
+        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    );
+    // No instance moves: the count is 0.
+    let moving_bounds = storage("moving bounds", &[0; 32]);
     let list = super::volume::texture(
         &device,
         "ray list",
@@ -101,14 +109,14 @@ fn allocate_from(
         label: None,
         layout: &stage.layouts.allocate,
         entries: &[
-            entry(0, stage.uniform.as_entire_binding()),
+            entry(0, volume.as_entire_binding()),
             entry(1, variance.as_entire_binding()),
             entry(2, states.as_entire_binding()),
             entry(3, ray_counts.as_entire_binding()),
             entry(4, allocation.as_entire_binding()),
             entry(5, wgpu::BindingResource::TextureView(&list)),
             entry(6, traced_probes.as_entire_binding()),
-            entry(7, stage.moving_bounds.as_entire_binding()),
+            entry(7, moving_bounds.as_entire_binding()),
             entry(8, convergence.as_entire_binding()),
         ],
     });
@@ -132,15 +140,16 @@ fn allocate_from(
                 rays: 0,
                 budget: budget(MOST_RAYS),
                 traced: 0,
-                padding: 0,
+                carried: 0,
                 scroll: [0; 3],
-                padding_scroll: 0,
+                cascade: 0,
                 scrolled: [0; 3],
                 moving_count: 0,
                 changed: 1,
                 padding_changed: [0; 3],
+                settled: [1; 4],
             };
-            queue.write_buffer(&stage.uniform, 0, bytemuck::bytes_of(&uniform));
+            queue.write_buffer(&volume, 0, bytemuck::bytes_of(&uniform));
             let mut encoder = device.create_command_encoder(&Default::default());
             encoder.clear_buffer(&allocation, 0, None);
             encoder.clear_buffer(&convergence, 0, None);

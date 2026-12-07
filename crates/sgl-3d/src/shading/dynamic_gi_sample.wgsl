@@ -1,6 +1,6 @@
-// The dynamic GI volume's irradiance and sky visibility at a receiver, which
-// the one determination of indirect diffuse light takes (surface.wgsl).
-// Reads `frame`, `dynamic_gi_probes` and `baked_sampler`.
+// The dynamic GI cascades' irradiance and sky visibility at a receiver,
+// which the one determination of indirect diffuse light takes
+// (surface.wgsl). Reads `frame`, `dynamic_gi_probes` and `baked_sampler`.
 //
 // Ports Wicked Engine df44c3db4c4927492bc9c791eac715d98d7ed091's
 // ddgi_sample_irradiance (WickedEngine/shaders/ShaderInterop_DDGI.h
@@ -75,6 +75,17 @@
 // plane (cosine 0), and a probe at the receiver's visibility point is seen
 // without the depth lookup, which has no direction to take: Wicked's and
 // RTXGI's normalize a zero vector there.
+// Added, SGL3D's own: the cascades. A receiver takes each cascade's light at
+// that cascade's share of what the finer ones left it, the last cascade's
+// share the volume's above, after the blend weight NVIDIA RTXGI gives a
+// volume about a receiver (practice only). The share of a cascade a coarser
+// one follows fades inside its own extent, from half a spacing within each
+// face, so no cascade but the last gives a receiver light its probes do not
+// surround; that share lies about the origin the game gave and not the
+// lattice point the probes snapped to, so a scroll moves no receiver's
+// share, and the plane of probes a scroll brings in enters at no weight; and
+// a cascade none of whose probes about the receiver light takes nothing of
+// it, leaving its whole share to the next.
 // Majercik et al. 2021's TunableShadowBias (G3D's selfShadowBias), at its
 // default.
 const DDGI_SELF_SHADOW_BIAS:f32=.3;
@@ -82,32 +93,40 @@ const DDGI_SELF_SHADOW_BIAS:f32=.3;
 const DDGI_TRILINEAR_FLOOR:f32=.001;
 // The probes at the corners of a receiver's cell, which it blends.
 const DDGI_CELL_PROBES:u32=8u;
-// The volume's light at `position` along `normal`, seen from `view` (toward
-// the viewer): its irradiance / PI; its sky visibility a(n), the alpha of the
-// irradiance tap blended by the weights that blend the irradiance (D-59), 1
-// where it has no share; and its share of the receiver's indirect diffuse: 1
-// within the volume's extent, fading to 0 over the one spacing past it; 0
-// where the volume does not light the frame. Where no
-// probe about the receiver weighs (none blended and active), a `probe_hit`,
-// a dynamic GI probe ray's hit, takes the volume's own zero at that share,
-// as Wicked's and RTXGI's hits sample their volumes, so the probes' bounce
-// starts from their own light and never from the sky's fallback; any other
-// receiver keeps its fallback, its share 0. A `moving` receiver, on a
-// moving instance, weighs dormant probes too.
-fn dynamic_gi_irradiance(position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,probe_hit:bool,moving:bool)->VolumeLight {
- var light=VolumeLight(vec3(0.),1.,0.);
- if (frame.flags&FRAME_DYNAMIC_GI)==0u {
-  return light;
+// A cascade's share of a receiver `at` spacings from its first probe, of a
+// lattice whose last probe is `last` spacings from it. The last cascade's is
+// the volume's (volume_share.wgsl): whole within its extent, fading over the
+// spacing past each face. One a coarser cascade follows hands over inside
+// its extent: whole from a spacing and a half within each face, fading to
+// nothing half a spacing within it, about the origin the game gave, `fade`
+// spacings from the first probe, so its light is always between probes.
+fn ddgi_cascade_share(at:vec3<f32>,last:vec3<f32>,fade:vec3<f32>,followed:bool)->f32 {
+ if !followed {
+  return volume_share(at,last);
  }
- let origin=frame.dynamic_gi_origin;
- let spacing=frame.dynamic_gi_spacing;
- let probes=frame.dynamic_gi_probes;
- let cells=(position-origin)/spacing;
+ let low=.5+fade;
+ let high=last-.5+fade;
+ let within=saturate(min(at-low,high-at));
+ return within.x*within.y*within.z;
+}
+// One cascade's light at a receiver: the weighted sums of its cell's probes'
+// irradiance / PI and sky visibility, and the sum of their weights, 0 where
+// none lights the receiver.
+struct DdgiCascadeLight {
+ irradiance:vec3<f32>,
+ sky_visibility:f32,
+ weight:f32,
+}
+// Cascade `layer`'s light at `position` along `normal`, seen from `view`
+// (toward the viewer), `cells` spacings from its first probe. A `moving`
+// receiver, on a moving instance, weighs dormant probes too.
+fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,moving:bool)->DdgiCascadeLight {
+ let cascade=frame.dynamic_gi_cascades[layer];
+ let origin=cascade.origin;
+ let spacing=cascade.spacing;
+ let probes=cascade.probes;
  let last=vec3<f32>(probes-vec3(1u));
- let share=volume_share(cells,last);
- if share<=0. {
-  return light;
- }
+ // Every layer is the largest cascade's size.
  let size=vec2<f32>(textureDimensions(dynamic_gi_probes));
  // The receiver's cell, whose corners it blends: the first on an axis for
  // a receiver past its low face, and the last for one on or past its high
@@ -126,9 +145,9 @@ fn dynamic_gi_irradiance(position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,prob
  for (var i=0u;i<DDGI_CELL_PROBES;i++) {
   let offset=vec3(i,i>>1u,i>>2u)&vec3(1u);
   let probe_grid_coord=min(base_grid_coord+offset,probes-vec3(1u));
-  // Its texels, where the volume's scroll stores them.
-  let stored=ddgi_probe_stored(probe_grid_coord,probes,frame.dynamic_gi_scroll);
-  let data=textureLoad(dynamic_gi_probes,ddgi_probe_data_pixel(stored,probes),0);
+  // Its texels, where the cascade's scroll stores them.
+  let stored=ddgi_probe_stored(probe_grid_coord,probes,cascade.scroll);
+  let data=textureLoad(dynamic_gi_probes,ddgi_probe_data_pixel(stored,probes),layer,0);
   // A probe with nothing in its cell lights moving receivers alone.
   if data.a<=0. || (data.a<.75 && !moving) {
    continue;
@@ -154,7 +173,7 @@ fn dynamic_gi_irradiance(position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,prob
    let depth_uv=ddgi_probe_uv(ddgi_probe_depth_pixel(stored,probes),DDGI_DEPTH_RESOLUTION,probe_to_point,size);
    // In the depth moments' unit.
    let dist_to_probe=length(probe_to_point)/ddgi_depth_unit(spacing);
-   let moments=textureSampleLevel(dynamic_gi_probes,baked_sampler,depth_uv,0.).xy;
+   let moments=textureSampleLevel(dynamic_gi_probes,baked_sampler,depth_uv,layer,0.).xy;
    let mean=moments.x;
    let variance=abs(mean*mean-moments.y);
    let behind=max(dist_to_probe-mean,0.);
@@ -165,7 +184,7 @@ fn dynamic_gi_irradiance(position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,prob
   // Avoid zero weight.
   weight=max(.000001,weight);
   let color_uv=ddgi_probe_uv(ddgi_probe_color_pixel(stored,probes),DDGI_COLOR_RESOLUTION,normal,size);
-  let probe_irradiance=textureSampleLevel(dynamic_gi_probes,baked_sampler,color_uv,0.);
+  let probe_irradiance=textureSampleLevel(dynamic_gi_probes,baked_sampler,color_uv,layer,0.);
   // Crush tiny weights but keep the curve continuous, before the
   // trilinear weights.
   let crush_threshold=.2;
@@ -177,9 +196,73 @@ fn dynamic_gi_irradiance(position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,prob
   sum_sky_visibility+=weight*probe_irradiance.a;
   sum_weight+=weight;
  }
- if sum_weight<=0. {
-  light.share=select(0.,share,probe_hit);
+ return DdgiCascadeLight(sum_irradiance,sum_sky_visibility,sum_weight);
+}
+// The cascades' light at `position` along `normal`, seen from `view` (toward
+// the viewer): their irradiance / PI; their sky visibility a(n), the alpha
+// of the irradiance tap blended by the weights that blend the irradiance
+// (D-59), 1 where they have no share; and their share of the receiver's
+// indirect diffuse: 0 where no cascade lights the frame.
+//
+// The cascades are taken finest first. Each takes its share
+// (ddgi_cascade_share) of what the finer ones left, and what the last one
+// leaves is the receiver's fallback: with shares s, cascade c weighs
+// s_c (1 - s_0) ... (1 - s_(c-1)) and the fallback (1 - s_0) ... (1 - s_last),
+// which sum to 1. A cascade none of whose probes about the receiver weighs
+// (none blended and active) takes nothing, so the next takes the whole of
+// what it would have. The light and sky visibility are the mean over what
+// the cascades took, and the share is what they took.
+//
+// A `probe_hit`, a dynamic GI probe ray's hit, takes the share the cascades'
+// placement gives it whatever their probes hold, and the stack's own zero
+// where no cascade took it, at a sky visibility of 1, as Wicked's and
+// RTXGI's hits sample their volumes: the probes' bounce starts from their
+// own light and never from the sky's fallback. Any other receiver keeps its
+// fallback there. A `moving` receiver, on a moving instance, weighs dormant
+// probes too.
+fn dynamic_gi_irradiance(position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,probe_hit:bool,moving:bool)->VolumeLight {
+ var light=VolumeLight(vec3(0.),1.,0.);
+ if (frame.flags&FRAME_DYNAMIC_GI)==0u {
   return light;
  }
- return VolumeLight(sum_irradiance/sum_weight,sum_sky_visibility/sum_weight,share);
+ let count=min(frame.dynamic_gi_cascade_count,DDGI_MAX_CASCADES);
+ var irradiance=vec3(0.);
+ var sky_visibility=0.;
+ // What the cascades have taken, and what they have left the rest.
+ var taken=0.;
+ var left=1.;
+ // What their placement alone gives them, whatever their probes hold.
+ var reach=0.;
+ for (var layer=0u;layer<count;layer++) {
+  let cascade=frame.dynamic_gi_cascades[layer];
+  let cells=(position-cascade.origin)/cascade.spacing;
+  let share=ddgi_cascade_share(cells,vec3<f32>(cascade.probes-vec3(1u)),cascade.fade,layer+1u<count);
+  if share<=0. {
+   continue;
+  }
+  reach+=(1.-reach)*share;
+  let lit=ddgi_cascade_light(layer,cells,position,normal,view,moving);
+  if lit.weight>0. {
+   let take=left*share;
+   irradiance+=lit.irradiance/lit.weight*take;
+   sky_visibility+=lit.sky_visibility/lit.weight*take;
+   taken+=take;
+   left-=take;
+  }
+  // Nothing is left the coarser cascades.
+  if left<=0. {
+   break;
+  }
+ }
+ if probe_hit {
+  if reach<=0. {
+   return light;
+  }
+  // What no cascade took is black, and sees the whole sky.
+  return VolumeLight(irradiance/reach,(sky_visibility+max(reach-taken,0.))/reach,reach);
+ }
+ if taken<=0. {
+  return light;
+ }
+ return VolumeLight(irradiance/taken,sky_visibility/taken,taken);
 }

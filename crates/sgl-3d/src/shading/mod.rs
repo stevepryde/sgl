@@ -134,7 +134,7 @@ pub(crate) fn compose(roots: &[&'static Module]) -> String {
 pub(crate) static UNIFORMS: Module = Module {
     name: "uniforms",
     source: sgl_post_fx::embed_wgsl!("uniforms.wgsl"),
-    deps: &[&FOG],
+    deps: &[&FOG, &DYNAMIC_GI],
 };
 pub(crate) static BIND_LIT: Module = Module {
     name: "bind_lit",
@@ -312,8 +312,9 @@ pub(crate) static BAKED_LIGHTING: Module = Module {
     source: sgl_post_fx::embed_wgsl!("baked_lighting.wgsl"),
     deps: &[],
 };
-/// The dynamic GI volume's probes: where each lies and where its maps and
-/// data are in the probe texture.
+/// The dynamic GI cascades' probes: each cascade as the frame holds it,
+/// where each probe lies and where its maps and data are in the probe
+/// texture.
 pub(crate) static DYNAMIC_GI: Module = Module {
     name: "dynamic_gi",
     source: sgl_post_fx::embed_wgsl!("dynamic_gi.wgsl"),
@@ -327,7 +328,7 @@ pub(crate) static VOLUME_SHARE: Module = Module {
     source: sgl_post_fx::embed_wgsl!("volume_share.wgsl"),
     deps: &[],
 };
-/// The dynamic GI volume's irradiance at a receiver. Reads `frame`,
+/// The dynamic GI cascades' irradiance at a receiver. Reads `frame`,
 /// `dynamic_gi_probes` and `baked_sampler`.
 pub(crate) static DYNAMIC_GI_SAMPLE: Module = Module {
     name: "dynamic_gi_sample",

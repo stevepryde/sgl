@@ -9,6 +9,8 @@
 //! Every probe sees eight spacings in every direction, so none is occluded,
 //! and holds one light in every direction. Where the probes that weigh hold
 //! the same light the sample is that light, whatever their weights.
+use crate::content::dynamic_gi::{DYNAMIC_GI_MAX_CASCADES, DynamicGiVolume};
+use crate::scene::dynamic_gi::ProbePlacement;
 use crate::shading::{self, dynamic_gi as layout, uniforms};
 use crate::test_support;
 use glam::Vec3;
@@ -22,19 +24,19 @@ const SPACING: Vec3 = Vec3::new(2., 1., 4.);
 
 /// What one probe holds.
 #[derive(Clone, Copy)]
-struct Probe {
+pub(super) struct Probe {
     /// Its irradiance / PI, in every direction and channel.
-    light: f32,
+    pub light: f32,
     /// Its sky visibility, in every direction.
-    sky: f32,
+    pub sky: f32,
     /// The receivers it lights (dynamic_gi.wgsl's data region).
-    class: Class,
+    pub class: Class,
     /// Its relocated offset, in half spacings.
-    offset: [f32; 3],
+    pub offset: [f32; 3],
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Class {
+pub(super) enum Class {
     /// Not yet blended, or inactive: it lights nothing.
     Unlit,
     /// No surface in its cell: it lights moving receivers alone.
@@ -42,15 +44,22 @@ enum Class {
     Active,
 }
 
+/// One cascade of a hand-written stack: where it lies, and what its probe
+/// at each lattice coordinate holds.
+pub(super) struct Cascade<'a> {
+    pub placement: ProbePlacement,
+    pub probe: &'a dyn Fn([u32; 3]) -> Probe,
+}
+
 /// A light no sample may show: an unlit probe's.
-const UNLIT: Probe = Probe {
+pub(super) const UNLIT: Probe = Probe {
     light: 64.,
     sky: 0.,
     class: Class::Unlit,
     offset: [0.; 3],
 };
 
-fn lit(light: f32, sky: f32) -> Probe {
+pub(super) fn lit(light: f32, sky: f32) -> Probe {
     Probe {
         light,
         sky,
@@ -59,51 +68,65 @@ fn lit(light: f32, sky: f32) -> Probe {
     }
 }
 
-/// The probe texture of a lattice whose probe at each lattice coordinate is
-/// `probe`'s, laid out as dynamic_gi.wgsl's head states it, unscrolled.
+/// The probe texture of `cascades`, a layer to each as large as the
+/// largest's, each laid out as dynamic_gi.wgsl's head states it: a probe's
+/// texels are at its lattice coordinate plus its cascade's scroll, wrapping.
 fn probe_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    probe: impl Fn([u32; 3]) -> Probe,
+    cascades: &[Cascade<'_>],
 ) -> wgpu::TextureView {
-    let [nx, ny, nz] = PROBES;
-    let [width, height] = layout::texture_size(PROBES).map(|side| side as u32);
-    let mut texels = vec![[0u16; 4]; (width * height) as usize];
-    let mut put = |x: u32, y: u32, texel: [f32; 4]| {
-        texels[(y * width + x) as usize] = texel.map(test_support::to_half);
-    };
-    // The depth region: a mean of eight spacings, and its square.
-    for y in 0..nz * 18 {
-        for x in 0..width {
-            put(x, y, [8., 64., 0., 1.]);
+    let sizes = cascades
+        .iter()
+        .map(|cascade| layout::texture_size(cascade.placement.volume.probes));
+    let [width, height] = sizes
+        .reduce(|size, other| [size[0].max(other[0]), size[1].max(other[1])])
+        .expect("a cascade")
+        .map(|side| side as u32);
+    let layer = (width * height) as usize;
+    let mut texels = vec![[0u16; 4]; layer * cascades.len()];
+    for (cascade, layer) in cascades.iter().zip(texels.chunks_exact_mut(layer)) {
+        let [nx, ny, nz] = cascade.placement.volume.probes;
+        let scroll = cascade.placement.scroll;
+        let mut put = |x: u32, y: u32, texel: [f32; 4]| {
+            layer[(y * width + x) as usize] = texel.map(test_support::to_half);
+        };
+        // The depth region: a mean of eight spacings, and its square.
+        for y in 0..nz * 18 {
+            for x in 0..nx * ny * 18 {
+                put(x, y, [8., 64., 0., 1.]);
+            }
         }
-    }
-    for z in 0..nz {
-        for y in 0..ny {
-            for x in 0..nx {
-                let Probe {
-                    light,
-                    sky,
-                    class,
-                    offset,
-                } = probe([x, y, z]);
-                let column = ((z % 2) * nx * ny + x + y * nx) * 8;
-                let row = 18 * nz + (z / 2) * 8;
-                for v in 0..8 {
-                    for u in 0..8 {
-                        put(column + u, row + v, [light, light, light, sky]);
+        for lattice_z in 0..nz {
+            for lattice_y in 0..ny {
+                for lattice_x in 0..nx {
+                    let Probe {
+                        light,
+                        sky,
+                        class,
+                        offset,
+                    } = (cascade.probe)([lattice_x, lattice_y, lattice_z]);
+                    let x = (lattice_x + scroll[0]) % nx;
+                    let y = (lattice_y + scroll[1]) % ny;
+                    let z = (lattice_z + scroll[2]) % nz;
+                    let column = ((z % 2) * nx * ny + x + y * nx) * 8;
+                    let row = 18 * nz + (z / 2) * 8;
+                    for v in 0..8 {
+                        for u in 0..8 {
+                            put(column + u, row + v, [light, light, light, sky]);
+                        }
                     }
+                    let lights = match class {
+                        Class::Unlit => 0.,
+                        Class::Dormant => 0.5,
+                        Class::Active => 1.,
+                    };
+                    put(
+                        (z % 18) * nx * ny + x + y * nx,
+                        18 * nz + 8 * nz.div_ceil(2) + z / 18,
+                        [offset[0], offset[1], offset[2], lights],
+                    );
                 }
-                let lights = match class {
-                    Class::Unlit => 0.,
-                    Class::Dormant => 0.5,
-                    Class::Active => 1.,
-                };
-                put(
-                    (z % 18) * nx * ny + x + y * nx,
-                    18 * nz + 8 * nz.div_ceil(2) + z / 18,
-                    [offset[0], offset[1], offset[2], lights],
-                );
             }
         }
     }
@@ -115,7 +138,7 @@ fn probe_texture(
                 size: wgpu::Extent3d {
                     width,
                     height,
-                    depth_or_array_layers: 1,
+                    depth_or_array_layers: cascades.len() as u32,
                 },
                 mip_level_count: 1,
                 sample_count: 1,
@@ -127,17 +150,21 @@ fn probe_texture(
             wgpu::util::TextureDataOrder::LayerMajor,
             bytemuck::cast_slice(&texels),
         )
-        .create_view(&Default::default())
+        .create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        })
 }
 
 /// A receiver: where it lies, its normal, the direction toward its viewer,
-/// and whether it is on a moving instance.
+/// whether it is on a moving instance, and whether it is a probe ray's hit.
 #[derive(Clone, Copy)]
-struct Receiver {
-    position: Vec3,
-    normal: Vec3,
-    view: Vec3,
-    moving: bool,
+pub(super) struct Receiver {
+    pub position: Vec3,
+    pub normal: Vec3,
+    pub view: Vec3,
+    pub moving: bool,
+    pub probe_hit: bool,
 }
 
 /// A static receiver at lattice coordinate `cells` (in spacings from the
@@ -148,20 +175,45 @@ fn at(cells: [f32; 3], normal: Vec3) -> Receiver {
         normal,
         view: normal,
         moving: false,
+        probe_hit: false,
     }
 }
 
-/// What the volume gives a receiver.
+/// What the cascades give a receiver.
 #[derive(Clone, Copy, Debug)]
-struct Sample {
-    light: f32,
-    sky: f32,
-    share: f32,
+pub(super) struct Sample {
+    pub light: f32,
+    pub sky: f32,
+    pub share: f32,
 }
 
-/// `dynamic_gi_irradiance` at each of `receivers`, over the probes `probe`
-/// gives.
+/// `dynamic_gi_irradiance` at each of `receivers`, over the one unscrolled
+/// volume whose probes `probe` gives.
 fn sample(probe: impl Fn([u32; 3]) -> Probe, receivers: &[Receiver]) -> Option<Vec<Sample>> {
+    let placement = ProbePlacement {
+        volume: DynamicGiVolume {
+            origin: ORIGIN,
+            spacing: SPACING,
+            probes: PROBES,
+        },
+        scroll: [0; 3],
+        fade: Vec3::ZERO,
+    };
+    sample_stack(
+        &[Cascade {
+            placement,
+            probe: &probe,
+        }],
+        receivers,
+    )
+}
+
+/// `dynamic_gi_irradiance` at each of `receivers`, over `cascades`, the
+/// finest first.
+pub(super) fn sample_stack(
+    cascades: &[Cascade<'_>],
+    receivers: &[Receiver],
+) -> Option<Vec<Sample>> {
     let (device, queue) = test_support::device()?;
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("dynamic GI sample"),
@@ -169,13 +221,13 @@ fn sample(probe: impl Fn([u32; 3]) -> Probe, receivers: &[Receiver]) -> Option<V
             format!(
                 r#"{library}
 @group(0) @binding(0) var<uniform> frame:Frame;
-@group(0) @binding(1) var dynamic_gi_probes:texture_2d<f32>;
+@group(0) @binding(1) var dynamic_gi_probes:texture_2d_array<f32>;
 @group(0) @binding(2) var baked_sampler:sampler;
 struct Query {{ position:vec4<f32>, normal:vec4<f32>, view:vec4<f32>, answer:vec4<f32> }}
 @group(0) @binding(3) var<storage,read_write> queries:array<Query>;
 @compute @workgroup_size(1) fn observe(@builtin(global_invocation_id) id:vec3<u32>) {{
  let query=queries[id.x];
- let light=dynamic_gi_irradiance(query.position.xyz,query.normal.xyz,query.view.xyz,false,query.position.w>0.);
+ let light=dynamic_gi_irradiance(query.position.xyz,query.normal.xyz,query.view.xyz,query.normal.w>0.,query.position.w>0.);
  queries[id.x].answer=vec4(light.light.g,light.sky_visibility,light.share,0.);
 }}
 "#,
@@ -192,11 +244,14 @@ struct Query {{ position:vec4<f32>, normal:vec4<f32>, view:vec4<f32>, answer:vec
         compilation_options: Default::default(),
         cache: None,
     });
+    let mut packed = [bytemuck::Zeroable::zeroed(); DYNAMIC_GI_MAX_CASCADES];
+    for (packed, cascade) in packed.iter_mut().zip(cascades) {
+        *packed = layout::CascadeUniform::of(&cascade.placement);
+    }
     let frame = uniforms::FrameUniform {
         flags: uniforms::FRAME_DYNAMIC_GI,
-        dynamic_gi_origin: ORIGIN.to_array(),
-        dynamic_gi_spacing: SPACING.to_array(),
-        dynamic_gi_probes: PROBES,
+        dynamic_gi_cascades: packed,
+        dynamic_gi_cascade_count: cascades.len() as u32,
         ..bytemuck::Zeroable::zeroed()
     };
     let frame = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -204,7 +259,7 @@ struct Query {{ position:vec4<f32>, normal:vec4<f32>, view:vec4<f32>, answer:vec
         contents: bytemuck::bytes_of(&frame),
         usage: wgpu::BufferUsages::UNIFORM,
     });
-    let probes = probe_texture(&device, &queue, probe);
+    let probes = probe_texture(&device, &queue, cascades);
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
@@ -218,7 +273,10 @@ struct Query {{ position:vec4<f32>, normal:vec4<f32>, view:vec4<f32>, answer:vec
                     .position
                     .extend(f32::from(u8::from(receiver.moving)))
                     .to_array(),
-                receiver.normal.extend(0.).to_array(),
+                receiver
+                    .normal
+                    .extend(f32::from(u8::from(receiver.probe_hit)))
+                    .to_array(),
                 receiver.view.extend(0.).to_array(),
                 [0.; 4],
             ]
@@ -275,7 +333,7 @@ struct Query {{ position:vec4<f32>, normal:vec4<f32>, view:vec4<f32>, answer:vec
 }
 
 /// Normals along and against each axis, and one off them all.
-fn normals() -> [Vec3; 7] {
+pub(super) fn normals() -> [Vec3; 7] {
     [
         Vec3::X,
         Vec3::NEG_X,
@@ -416,6 +474,64 @@ fn a_receiver_past_a_face_takes_its_cells_other_probes_when_the_faces_light_noth
     }
 }
 
+/// One volume, the last of its stack, samples as the single volume did
+/// before a scene held cascades: its fade, which only a cascade a coarser
+/// one follows takes, plays no part; its probes are found where its scroll
+/// stores them; and taking its share of the whole and dividing by what was
+/// taken leaves the light and sky visibility every probe holds, and the
+/// volume's share by where the receiver lies, within two units in the last
+/// place. The receivers are those past a face whose probes light nothing,
+/// and within the volume.
+#[test]
+fn one_cascade_samples_as_the_single_volume_did() {
+    let placement = ProbePlacement {
+        volume: DynamicGiVolume {
+            origin: ORIGIN,
+            spacing: SPACING,
+            probes: PROBES,
+        },
+        scroll: [2, 1, 2],
+        fade: Vec3::new(0.25, -0.5, 0.375),
+    };
+    for (face, sign) in [(0, 1.), (2, -1.)] {
+        let face_cell = face as f32;
+        let places = [
+            ([1.5, 0.5, 0.5], 1.),
+            ([face_cell, 0.5, 0.5], 1.),
+            ([face_cell - sign * 0.25, 0.5, 1.5], 0.75),
+            ([face_cell - sign * 0.5, 1.25, 0.75], 0.5),
+            ([face_cell - sign * 0.875, 1., 1.], 0.125),
+            ([face_cell - sign * 0.5, -0.5, 0.5], 0.25),
+        ];
+        let receivers: Vec<Receiver> = places
+            .iter()
+            .flat_map(|&(cells, _)| normals().map(|normal| at(cells, normal)))
+            .collect();
+        let shares = places.iter().flat_map(|&(_, share)| [share; 7]);
+        let Some(samples) = sample_stack(
+            &[Cascade {
+                placement,
+                probe: &|[x, _, _]| if x == face { UNLIT } else { lit(LIGHT, SKY) },
+            }],
+            &receivers,
+        ) else {
+            return;
+        };
+        let ulps = |sample: f32, expected: f32| sample.to_bits().abs_diff(expected.to_bits());
+        for ((sample, receiver), share) in samples.iter().zip(&receivers).zip(shares) {
+            assert!(
+                ulps(sample.light, LIGHT) <= 2
+                    && ulps(sample.sky, SKY) <= 2
+                    && ulps(sample.share, share) <= 2,
+                "the receiver at {} facing {} took {sample:?}, not light {LIGHT} and sky {SKY} \
+                 at share {share}",
+                receiver.position,
+                receiver.normal
+            );
+        }
+    }
+}
+
 /// The two probes of the cell about (1.5, 1.5, 1.5) that light: one moved
 /// from (1, 1, 1) by `offset` half spacings, holding 1, and the one at
 /// (2, 2, 2), holding 0, so the sample is the first's share of the weight.
@@ -488,6 +604,7 @@ fn a_probe_at_the_receivers_visibility_point_is_seen() {
         normal: Vec3::Y,
         view: Vec3::Y,
         moving: false,
+        probe_hit: false,
     }];
     let Some(samples) = sample(
         |coord| {

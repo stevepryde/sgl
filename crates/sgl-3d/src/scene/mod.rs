@@ -138,8 +138,9 @@ pub struct Scene {
     probes: Option<probes::UploadedProbes>,
     /// The irradiance volume (`Scene::set_irradiance_volume`).
     pub(crate) irradiance_cells: Box<irradiance_volume::IrradianceCells>,
-    /// The dynamic GI volume's placement (`Scene::set_dynamic_gi_volume`).
-    pub(crate) dynamic_gi: Option<dynamic_gi::InstalledVolume>,
+    /// The dynamic GI volumes' placements, finest first
+    /// (`Scene::set_dynamic_gi_volumes`).
+    pub(crate) dynamic_gi: crate::content::dynamic_gi::Cascades<dynamic_gi::InstalledVolume>,
     /// This scene among every scene created: a renderer given another scene
     /// restarts its history.
     pub(crate) id: u64,
@@ -250,7 +251,7 @@ impl Scene {
             static_lighting: Box::new(static_lighting::StaticLighting::empty(device, queue)),
             probes: None,
             irradiance_cells: Box::new(irradiance_volume::IrradianceCells::new(device)),
-            dynamic_gi: None,
+            dynamic_gi: [None; crate::DYNAMIC_GI_MAX_CASCADES],
             id: next_generation(),
             resources: next_generation(),
             edits: 0,

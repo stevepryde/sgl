@@ -1,0 +1,264 @@
+//! Cascaded dynamic GI (`Scene::set_dynamic_gi_volumes`, the architecture's
+//! Dynamic diffuse GI) in the scenario harness (`specs/testing.md`, "SGL3D
+//! scenario harness"): what a finer volume inside a coarser one is for, and
+//! what it must not cost. Each test runs alone by name.
+//!
+//! Nothing lights these scenes but an emitting card, whose light reaches a
+//! lit surface through the probes alone: no sun, no fill, a black sky. The
+//! frames are read from the linear scene before tone mapping
+//! (`DiagnosticTarget::Composite`).
+#![cfg(not(target_arch = "wasm32"))]
+mod scenario;
+
+use scenario::geometry::{Pose, View};
+use scenario::image::{Image, pixels};
+use scenario::rig::{Gpu, Rig, gpu};
+use sgl_3d::asset::{Asset, CpuMesh, Material, Vertex};
+use sgl_3d::diagnostics::DiagnosticTarget;
+use sgl_3d::glam::{Vec2, Vec3};
+use sgl_3d::settings::{self, Antialiasing};
+use sgl_3d::{DynamicGiVolume, HemisphereLight, InstanceState, Mobility};
+
+/// A closed box about `centre`, `size` metres across, grey and rough, its
+/// faces seen from outside.
+fn slab(centre: Vec3, size: Vec3) -> Asset {
+    let half = size * 0.5;
+    let faces = [
+        (Vec3::X, Vec3::Y, Vec3::Z),
+        (Vec3::NEG_X, Vec3::Z, Vec3::Y),
+        (Vec3::Y, Vec3::Z, Vec3::X),
+        (Vec3::NEG_Y, Vec3::X, Vec3::Z),
+        (Vec3::Z, Vec3::X, Vec3::Y),
+        (Vec3::NEG_Z, Vec3::Y, Vec3::X),
+    ];
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for (normal, right, up) in faces {
+        let first = vertices.len() as u32;
+        for (u, v) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
+            vertices.push(Vertex {
+                uv1: [0.; 2],
+                position: (centre + (normal + right * u + up * v) * half).to_array(),
+                normal: normal.to_array(),
+                uv: [0.; 2],
+                color: [1.; 4],
+                tangent: [1., 0., 0., 1.],
+                lightmap_bounds: [0., 0., 1., 1.],
+                lightmap_uv: [0.; 2],
+            });
+        }
+        indices.extend([0, 1, 2, 0, 2, 3].map(|corner| first + corner));
+    }
+    Asset {
+        meshes: vec![CpuMesh {
+            vertices,
+            indices,
+            material: 0,
+            deformation: Default::default(),
+        }],
+        materials: vec![Material {
+            name: "cascade fixture".into(),
+            base: [ALBEDO, ALBEDO, ALBEDO, 1.],
+            metallic: 0.,
+            roughness: 1.,
+            ..Material::default()
+        }],
+        images: Vec::new(),
+        rig: Default::default(),
+        ignored: Vec::new(),
+        lights: Default::default(),
+        instanced: Vec::new(),
+    }
+}
+
+/// The slabs' diffuse reflectance.
+const ALBEDO: f32 = 0.7;
+
+/// A rig of one view through `lens` from `eye` looking along -Z, under a
+/// black sky with no fill, with dynamic GI at High over `volumes`.
+fn rig(gpu: &Gpu, lens: View, eye: Vec3, volumes: &[DynamicGiVolume]) -> Rig {
+    let mut rig = Rig::new(gpu, lens, Antialiasing::Off, 0.);
+    for view in &mut rig.views {
+        view.settings.dynamic_gi = settings::DynamicGiQuality::High;
+        view.input.hemisphere_light = HemisphereLight {
+            sky_color: [0.; 3],
+            ground_color: [0.; 3],
+            intensity: 0.,
+        };
+    }
+    rig.look(Pose::at(eye));
+    rig.scene
+        .set_dynamic_gi_volumes(&rig.gpu.device, volumes)
+        .expect("the cascades");
+    rig
+}
+
+/// Adds `asset` as a static instance where it was modelled.
+fn place(rig: &mut Rig, asset: Asset) {
+    let Gpu { device, queue } = &rig.gpu;
+    let model = rig.scene.add_asset(device, queue, asset).unwrap().model;
+    rig.scene
+        .add_instance(device, queue, InstanceState::new(model), Mobility::Static)
+        .unwrap();
+}
+
+/// `probes` probes an axis, `spacing` apart, about `centre`.
+fn about(centre: Vec3, spacing: f32, probes: u32) -> DynamicGiVolume {
+    DynamicGiVolume {
+        origin: centre - Vec3::splat((probes - 1) as f32 * spacing * 0.5),
+        spacing: Vec3::splat(spacing),
+        probes: [probes; 3],
+    }
+}
+
+/// The frames a scene's light takes to settle, with a margin: each bounce a
+/// turn of every probe, at most eight frames apart.
+const SETTLE: u32 = 240;
+
+fn settled(rig: &mut Rig) -> Image {
+    for frame in 0..SETTLE {
+        rig.render(frame);
+    }
+    rig.read(DiagnosticTarget::Composite)
+}
+
+/// The mean and the most of `image`'s radiance over the pixels `includes`.
+fn radiance(image: &Image, includes: impl Fn([u32; 2]) -> bool) -> (f32, f32) {
+    let values: Vec<f32> = pixels(image.size)
+        .filter(|&pixel| includes(pixel))
+        .map(|pixel| image.value(pixel))
+        .collect();
+    assert!(!values.is_empty());
+    let mean = values.iter().sum::<f32>() / values.len() as f32;
+    (mean, values.iter().copied().fold(0., f32::max))
+}
+
+/// The alcove's coarse volume: probes four metres apart, none within three
+/// metres of the alcove.
+fn coarse() -> DynamicGiVolume {
+    about(Vec3::ZERO, 4., 4)
+}
+
+/// An alcove a metre across, open toward +Z, a lamp against one of its
+/// walls, seen from its mouth: the back wall fills the view. Returns the back wall's
+/// mean radiance once the light of `volumes` has settled.
+fn alcove(gpu: &Gpu, volumes: &[DynamicGiVolume]) -> f32 {
+    let lens = View {
+        size: [64, 64],
+        fov_y: 0.5,
+        near: 0.05,
+    };
+    let mut rig = rig(gpu, lens, Vec3::new(0., 0., 1.2), volumes);
+    // Walls a quarter metre thick about the cubic metre at the origin.
+    for (centre, size) in [
+        (Vec3::new(0., 0., -0.625), Vec3::new(1.5, 1.5, 0.25)),
+        (Vec3::new(-0.625, 0., 0.), Vec3::new(0.25, 1.5, 1.)),
+        (Vec3::new(0.625, 0., 0.), Vec3::new(0.25, 1.5, 1.)),
+        (Vec3::new(0., 0.625, 0.), Vec3::new(1., 0.25, 1.)),
+        (Vec3::new(0., -0.625, 0.), Vec3::new(1., 0.25, 1.)),
+    ] {
+        place(&mut rig, slab(centre, size));
+    }
+    // The lamp stands against the wall toward -X, facing across the alcove.
+    let across = Pose {
+        position: Vec3::new(-0.45, 0., 0.),
+        yaw: std::f32::consts::FRAC_PI_2,
+    };
+    rig.add_emissive(Vec2::splat(0.6), [4.; 3], across);
+    let image = settled(&mut rig);
+    // The middle of the back wall, clear of the lamp and the side walls.
+    radiance(&image, |[x, y]| {
+        (24..40).contains(&x) && (28..44).contains(&y)
+    })
+    .0
+}
+
+/// Plausible defect: a finer volume inside a coarser one gives its
+/// receivers nothing, or the coarser one's light: the finer layer never
+/// sampled, its probes never traced, or its share lost where the two hand
+/// over. The fixture: an alcove a metre across, narrower than the coarse
+/// volume's four-metre spacing, so no coarse probe is inside it; a lamp
+/// against one of its walls lights its back wall, which only probes inside the
+/// alcove see lit. Comparative oracle: with a volume of probes a quarter
+/// metre apart about the alcove under the coarse one, the back wall is at
+/// least three times as bright as with the coarse volume alone, and as
+/// bright as with the fine volume alone, whose probes are the same.
+#[test]
+fn a_fine_cascade_lights_an_alcove_the_coarse_one_cannot() {
+    let Some(gpu) = gpu() else { return };
+    let fine = about(Vec3::ZERO, 0.25, 8);
+    let [one, two, alone] =
+        [&[coarse()][..], &[fine, coarse()], &[fine]].map(|volumes| alcove(&gpu, volumes));
+    eprintln!(
+        "the alcove's back wall: {one} coarse alone, {two} with the fine volume, {alone} fine alone"
+    );
+    assert!(
+        two > 3. * one && two > 0.05,
+        "the back wall reads {two} with two cascades and {one} with the coarse one alone"
+    );
+    assert!(
+        (two / alone - 1.).abs() < 0.02,
+        "the back wall reads {two} with two cascades and {alone} with the fine one alone"
+    );
+}
+
+/// The divider's faces' radiance: the lit face's mean, and the most of the
+/// dark face, once the light of `volumes` has settled.
+fn divider(gpu: &Gpu, volumes: &[DynamicGiVolume]) -> (f32, f32) {
+    // The dark face from three and a half metres: five metres of it across.
+    let lens = View {
+        size: [64, 64],
+        fov_y: 1.287,
+        near: 0.05,
+    };
+    let mut faces = [Vec3::new(0., 0., 3.5), Vec3::new(0., 0., -3.5)].map(|eye| {
+        let mut rig = rig(gpu, lens, eye, volumes);
+        // Eight metres across and 0.3 thick, between the probes' planes.
+        place(&mut rig, slab(Vec3::ZERO, Vec3::new(8., 8., 0.3)));
+        // A lamp a metre and a half before the face toward -Z, facing it.
+        rig.add_emissive(Vec2::splat(1.), [4.; 3], Pose::at(Vec3::new(0., 0., -1.5)));
+        if eye.z < 0. {
+            // Seen from behind the lamp, looking back along +Z.
+            rig.look(Pose {
+                position: eye,
+                yaw: std::f32::consts::PI,
+            });
+        }
+        settled(&mut rig)
+    });
+    let [dark, lit] = &mut faces;
+    // The lit face about the lamp's card, which hides its middle.
+    let (lit, _) = radiance(lit, |[x, y]| (4..20).contains(&x) && (24..40).contains(&y));
+    let (_, dark) = radiance(dark, |_| true);
+    (lit, dark)
+}
+
+/// Plausible defect: light crosses an opaque wall where two volumes hand
+/// over: a receiver takes a coarser volume's probes from the wall's other
+/// side at the share the finer one left it, or a probe ray's hit takes
+/// light from behind the surface it struck. The fixture: a divider 0.3 m
+/// thick with a lamp on one side and nothing on the other, so no light
+/// reaches its far face at all, across a fine volume's core, its fade and
+/// the coarse volume beyond. Physical oracle: the far face's brightest
+/// pixel is under a thousandth of the lit face's radiance. Comparative: it
+/// is no brighter than under the coarse volume alone.
+#[test]
+fn an_opaque_divider_between_cascades_leaks_nothing() {
+    let Some(gpu) = gpu() else { return };
+    let coarse = about(Vec3::ZERO, 2., 4);
+    let fine = about(Vec3::ZERO, 0.5, 8);
+    let (lit, dark) = divider(&gpu, &[fine, coarse]);
+    let (lit_alone, dark_alone) = divider(&gpu, &[coarse]);
+    eprintln!(
+        "the divider: lit face {lit}, dark face at most {dark}; coarse alone {lit_alone}, {dark_alone}"
+    );
+    assert!(lit > 0.05, "the lit face reads {lit}");
+    assert!(
+        dark < 1e-3 * lit,
+        "the dark face reads {dark} beside a lit face of {lit}"
+    );
+    assert!(
+        dark <= dark_alone + 1e-6,
+        "the dark face reads {dark} with two cascades and {dark_alone} with one"
+    );
+}

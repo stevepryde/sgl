@@ -319,13 +319,13 @@ fn both_modes_preserve_masked_deformed_raster_and_shadow_depth() {
                 )
                 .unwrap();
             scene
-                .set_dynamic_gi_volume(
+                .set_dynamic_gi_volumes(
                     &device,
-                    Some(DynamicGiVolume {
+                    &[DynamicGiVolume {
                         origin: Vec3::splat(-1.),
                         spacing: Vec3::splat(2.),
                         probes: [2; 3],
-                    }),
+                    }],
                 )
                 .unwrap();
             scene

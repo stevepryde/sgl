@@ -1,8 +1,9 @@
 // The dynamic GI stage's trace: each allocated ray from its probe through
 // the scene's ray source, a hit shaded as the probe-hit receiver kind
 // (surface_ray.wgsl's shade_ray_hit), a miss taking the environment and the
-// hemisphere fill along the ray. Group 0 is the volume's lit group, group 1
-// the scene's; the stage's own are at group 3.
+// hemisphere fill along the ray. Group 0 is the volume's lit group, whose
+// probe texture holds every cascade as the last frame left it, group 1 the
+// scene's; the stage's own, one cascade's, are at group 3.
 //
 // Ports Wicked Engine df44c3db4c4927492bc9c791eac715d98d7ed091,
 // WickedEngine/shaders/ddgi_raytraceCS.hlsl (spherical Fibonacci directions
@@ -93,7 +94,7 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
  let ray_index=entry.ray;
  let ray_count=entry.rays;
  let stored=ddgi_probe_coord(probe_index,volume.probes);
- let probe_data=textureLoad(dynamic_gi_probes,ddgi_probe_data_pixel(stored,volume.probes),0);
+ let probe_data=textureLoad(dynamic_gi_probes,ddgi_probe_data_pixel(stored,volume.probes),volume.cascade,0);
  let lattice=ddgi_probe_lattice(stored,volume.probes,volume.scroll);
  let probe_pos=ddgi_probe_position(lattice,volume.origin,volume.spacing,probe_data.rgb);
  // Seeded by the ray's own slot, which no other ray of the frame shares.

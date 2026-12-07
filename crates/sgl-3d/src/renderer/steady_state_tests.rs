@@ -99,6 +99,8 @@ struct Fixture {
     output: wgpu::TextureView,
     cube: (crate::InstanceId, InstanceState),
     probe: crate::LiveSpecularProbeId,
+    /// The scene's dynamic GI volumes, the finer first.
+    volumes: [crate::DynamicGiVolume; 2],
     frames: u32,
 }
 
@@ -129,16 +131,19 @@ impl Fixture {
             return None;
         }
         let mut scene = Scene::new(&device, &queue);
-        scene
-            .set_dynamic_gi_volume(
-                &device,
-                Some(crate::DynamicGiVolume {
-                    origin: Vec3::new(-3., -1., -3.),
-                    spacing: Vec3::splat(2.),
-                    probes: [4, 3, 4],
-                }),
-            )
-            .unwrap();
+        let volumes = [
+            crate::DynamicGiVolume {
+                origin: Vec3::new(-2., 0., -2.),
+                spacing: Vec3::ONE,
+                probes: [5; 3],
+            },
+            crate::DynamicGiVolume {
+                origin: Vec3::new(-3., -1., -3.),
+                spacing: Vec3::splat(2.),
+                probes: [4, 3, 4],
+            },
+        ];
+        scene.set_dynamic_gi_volumes(&device, &volumes).unwrap();
         let place = |scene: &mut Scene, asset, pose, mobility| {
             let model = scene.add_asset(&device, &queue, asset).unwrap().model;
             let state = InstanceState {
@@ -276,15 +281,25 @@ impl Fixture {
             output,
             cube,
             probe,
+            volumes,
             frames: 0,
         })
     }
 
     /// Renders, submits and finishes a frame, the cube moved between two
-    /// places and a face of the probe refreshed, then lets the device free
-    /// what nothing holds any more.
+    /// places, the finer dynamic GI volume scrolled a spacing between two
+    /// and a face of the probe refreshed, then lets the device free what
+    /// nothing holds any more.
     fn frame(&mut self) {
         self.frames += 1;
+        let [fine, coarse] = self.volumes;
+        let scrolled = crate::DynamicGiVolume {
+            origin: fine.origin + Vec3::X * fine.spacing.x * (self.frames % 2) as f32,
+            ..fine
+        };
+        self.scene
+            .set_dynamic_gi_volumes(&self.device, &[scrolled, coarse])
+            .unwrap();
         let (cube, state) = self.cube;
         let lift = Mat4::from_translation(Vec3::Y * 0.1 * (self.frames % 2) as f32);
         self.scene
@@ -365,7 +380,8 @@ fn count(trace: &str, name: &str) -> usize {
 // buffer, a texture or a view every frame (or every other, one per history
 // parity) instead of keeping it while what it binds is unchanged: TAA's
 // resolve, local exposure's build, the transmission copy's source, the
-// local shadow atlas's copies, dynamic GI, world-space reflections, the
+// local shadow atlas's copies, dynamic GI's two cascades, one scrolling
+// every frame, world-space reflections, the
 // blended surfaces', mist's, sprites' and heat's draws, or a live probe
 // face's lit and unlit group 0; and a cached group that keeps the old
 // size's targets alive after a resize. The fixture runs all of them at

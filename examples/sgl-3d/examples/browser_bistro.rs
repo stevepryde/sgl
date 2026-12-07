@@ -224,7 +224,7 @@ fn gi_report(report: &sgl_3d::diagnostics::DynamicGiReport) -> Value {
         "rays":report.rays,"fixed_rays":report.fixed_rays,"hits":report.hits,"visibility_rays":report.visibility_rays,
         "ray_visits":report.ray_visits,"most_ray_visits":report.most_ray_visits,"visibility_visits":report.visibility_visits,
         "most_visibility_visits":report.most_visibility_visits,"exhausted_queries":report.exhausted_queries,
-        "paused":report.paused,"converged":report.converged,"changes":format!("{:?}",report.changes),"scrolled":report.scrolled,"moving_bounds":report.moving_bounds})
+        "cascade":report.cascade,"paused":report.paused,"converged":report.converged,"changes":format!("{:?}",report.changes),"scrolled":report.scrolled,"moving_bounds":report.moving_bounds})
 }
 
 async fn capture(
@@ -540,7 +540,7 @@ async fn measured(descriptor: &str, options: &str) -> Result<Value, String> {
         .map(bistro_scene::volume_from_json)
         .transpose()?;
     scene
-        .set_dynamic_gi_volume(&device, gi_volume)
+        .set_dynamic_gi_volumes(&device, gi_volume.as_slice())
         .map_err(|e| e.to_string())?;
     let upload_cpu_ms = now() - start;
     queue.submit([]);

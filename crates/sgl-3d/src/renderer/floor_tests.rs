@@ -264,13 +264,13 @@ fn heaviest_frame(limits: wgpu::Limits, trace: wgpu::Trace) -> (BindingTier, Dyn
             .unwrap();
     }
     scene
-        .set_dynamic_gi_volume(
+        .set_dynamic_gi_volumes(
             &device,
-            Some(DynamicGiVolume {
+            &[DynamicGiVolume {
                 origin: Vec3::splat(-3.),
                 spacing: Vec3::splat(2.),
                 probes: [4, 4, 4],
-            }),
+            }],
         )
         .unwrap();
     scene

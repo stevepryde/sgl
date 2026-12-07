@@ -1,7 +1,10 @@
-// The dynamic GI volume's probes (the architecture's Dynamic diffuse GI):
-// where each probe of a lattice of `probes` lies, and where it is in the one
-// RGBA16F probe texture that holds them all, whose size shading::dynamic_gi
-// owns. The texture has three regions, top to bottom:
+// The dynamic GI cascades' probes (the architecture's Dynamic diffuse GI):
+// each cascade as the frame holds it, where each probe of a lattice of
+// `probes` lies, and where it is in its cascade's layer of the one RGBA16F
+// probe texture that holds them all, whose size shading::dynamic_gi owns.
+// Each layer is as large as the largest cascade's, and a cascade's regions
+// lie from its layer's first texel. A layer has three regions, top to
+// bottom:
 //
 // depth: each probe's bordered 18x18 octahedral map of the mean and the mean
 //  square of the distances its rays travel, in units of the volume's longest
@@ -43,6 +46,23 @@
 // any spacing, a miss's 1.5 and its square 2.25: in world units a miss's
 // square passes half's largest value (65504) once the spacing passes about
 // 170 m, and the sample's visibility test took no variance or none at all.
+// Added, SGL3D's own: the cascades, each a layer of the probe texture.
+// The most cascades a frame holds, which bounds every loop over them
+// whatever the frame says.
+const DDGI_MAX_CASCADES:u32=4u;
+// One cascade of the frame's (shading::dynamic_gi::CascadeUniform): its
+// first probe's position, the spacing of its probes, their count along each
+// axis, its scroll, where they are stored (ddgi_probe_stored), and its fade:
+// from its first probe to the origin the game gave it, in spacings, within
+// half of one on each axis, about which its share fades to the next
+// cascade's (dynamic_gi_sample.wgsl's ddgi_cascade_share).
+struct DdgiCascade {
+ origin:vec3<f32>,
+ spacing:vec3<f32>,
+ probes:vec3<u32>,
+ scroll:vec3<u32>,
+ fade:vec3<f32>,
+}
 const DDGI_COLOR_RESOLUTION:u32=6u;
 const DDGI_COLOR_TEXELS:u32=8u;
 const DDGI_DEPTH_RESOLUTION:u32=16u;

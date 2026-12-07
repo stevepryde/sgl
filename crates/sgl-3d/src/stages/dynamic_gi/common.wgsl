@@ -1,5 +1,6 @@
-// What the dynamic GI stage's passes share: the frame's volume
-// (stages/dynamic_gi.rs's VolumeUniform), a traced ray's packing and each
+// What the dynamic GI stage's passes share: one cascade of the frame's, a
+// volume (stages/dynamic_gi/buffers.rs's VolumeUniform), a traced ray's
+// packing and each
 // irradiance texel's estimator, Wicked's MultiscaleMeanEstimator.
 //
 // Ports Wicked Engine df44c3db4c4927492bc9c791eac715d98d7ed091,
@@ -41,7 +42,7 @@ const DDGI_COST_HIT:u32=0x80000u;
 const DDGI_COST_FIXED:u32=0x100000u;
 // A perspective frustum has six bounding planes; each is tested once (AR-12).
 const DDGI_FRUSTUM_PLANES:u32=6u;
-// The frame's volume.
+// One cascade of the frame's.
 struct DdgiVolume {
  origin:vec3<f32>,
  // The longest distance a ray's depth counts: Wicked's max_distance, 1.5
@@ -64,13 +65,19 @@ struct DdgiVolume {
  // The rays the frame traces, which the allocation counts and a copy
  // brings here before the trace.
  rays:u32,
- // The most rays the frame traces, fixed rays included.
+ // Its own part of the most rays the frame's cascades trace, fixed rays
+ // included (buffers.rs's budget_part).
  budget:u32,
  // The probes that trace rays this frame, which a copy brings here before
  // the blends.
  traced:u32,
+ // What the coarser cascades left of their own parts this frame, which it
+ // may trace too: a copy brings it here before its allocation.
+ carried:u32,
  // Where the probes are stored (ddgi_probe_stored).
  scroll:vec3<u32>,
+ // Its place among the frame's cascades: its layer of the probe texture.
+ cascade:u32,
  // The whole spacings the volume has moved since the last frame that ran
  // it, at most its probes on each axis: the planes that enter, which the
  // scroll pass clears.
@@ -80,8 +87,12 @@ struct DdgiVolume {
  moving_count:u32,
  // 1 where what the probes' light follows changed since the last frame
  // that ran them: the scene's content, the frame's lights and environment,
- // the volume's placement or the rays a probe may trace.
+ // the cascades' placements or the rays a probe may trace.
  changed:u32,
+ // For each of the frame's other cascades, whether it had settled in the
+ // last frame (DdgiAllocation::settled), which copies bring here; 1 for
+ // itself and where the frame has no cascade.
+ settled:vec4<u32>,
 }
 // Whether the volume has converged: NVIDIA RTXGI's probe variability, the
 // mean coefficient of variation of the active probes' irradiance texels,

@@ -55,11 +55,13 @@ impl DeviceRayForm {
     }
 }
 
-/// One path's program: its shader, its pipeline layout and its group 3.
+/// One path's program: its shader, its pipeline layout and its group 3s,
+/// one for each set of bindings its stage keeps at once
+/// (`TracePaths::group_at`), the first made with it.
 pub(crate) struct TracePath {
     shader: SharedModule,
     layout: wgpu::PipelineLayout,
-    group: CachedGroup,
+    groups: Vec<CachedGroup>,
 }
 
 impl TracePath {
@@ -118,7 +120,9 @@ impl TracePaths {
     /// again.
     pub fn forget_inputs(&mut self) {
         for (_, path) in &mut self.paths {
-            path.group.forget();
+            for group in &mut path.groups {
+                group.forget();
+            }
         }
     }
 
@@ -175,7 +179,7 @@ impl TracePaths {
                     TracePath {
                         shader,
                         layout,
-                        group: CachedGroup::new(group),
+                        groups: vec![CachedGroup::new(group)],
                     },
                 ));
                 self.paths.len() - 1
@@ -265,11 +269,27 @@ impl TracePaths {
         hardware: Option<HardwareRays<'_>>,
         entries: &[(u32, wgpu::BindingResource<'_>)],
     ) -> &wgpu::BindGroup {
+        self.group_at(device, hardware, 0, entries)
+    }
+
+    /// `group`, for a stage that binds several sets of entries in a frame:
+    /// the group of its set `set`, each kept apart from the others'.
+    pub fn group_at(
+        &mut self,
+        device: &wgpu::Device,
+        hardware: Option<HardwareRays<'_>>,
+        set: usize,
+        entries: &[(u32, wgpu::BindingResource<'_>)],
+    ) -> &wgpu::BindGroup {
         let label = self.label;
         let path = self.path(device, hardware.map(|rays| rays.form()));
+        while path.groups.len() <= set {
+            path.groups.push(path.groups[0].sibling());
+        }
+        let group = &mut path.groups[set];
         match hardware {
-            None => path.group.get(device, label, entries),
-            Some(rays) => path.group.get_from(
+            None => group.get(device, label, entries),
+            Some(rays) => group.get_from(
                 device,
                 label,
                 entries.iter().cloned().chain(std::iter::once((
@@ -288,7 +308,8 @@ impl TracePaths {
     pub(crate) fn cached_groups(&self) -> impl Iterator<Item = &wgpu::BindGroup> {
         self.paths
             .iter()
-            .filter_map(|(_, path)| path.group.cached())
+            .flat_map(|(_, path)| &path.groups)
+            .filter_map(CachedGroup::cached)
     }
 }
 

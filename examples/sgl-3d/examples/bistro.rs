@@ -522,7 +522,7 @@ mod native {
             // the scooter, not a claim that the source asset contains this light.
             local_light_ids.push(scene.add_light(&device, &queue, bistro_scene::rect_light())?);
         }
-        scene.set_dynamic_gi_volume(&device, gi_volume)?;
+        scene.set_dynamic_gi_volumes(&device, gi_volume.as_slice())?;
         let upload_ms = upload.elapsed().as_secs_f64() * 1000.;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Bistro output"),

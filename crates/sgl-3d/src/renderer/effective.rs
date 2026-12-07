@@ -328,7 +328,7 @@ impl SceneContent {
             ray_data: scene.ray_data(),
             fog_volumes: !scene.transient.fog_volume_corners.is_empty(),
             receivers: scene.materials.counts.holds_receivers(),
-            dynamic_gi_volume: scene.dynamic_gi.is_some(),
+            dynamic_gi_volume: scene.dynamic_gi[0].is_some(),
             glow: scene.transient.glow_count > 0,
             mist: !scene.transient.mist_positions.is_empty(),
             heat: scene.transient.heat_count > 0,

@@ -134,18 +134,13 @@ pub(crate) struct FrameUniform {
     /// WGSL aligns `lightmap_chart` to 16 bytes.
     pub padding_chart: f32,
     pub lightmap_chart: [f32; 4],
-    /// With `FRAME_DYNAMIC_GI`, the scene's dynamic GI volume: its first
-    /// probe's position, its probes' spacing and their count on each axis,
-    /// and its scroll, where they are stored.
-    pub dynamic_gi_origin: [f32; 3],
+    /// With `FRAME_DYNAMIC_GI`, the scene's dynamic GI cascades, finest
+    /// first, and how many of them the frame holds.
+    pub dynamic_gi_cascades:
+        [crate::shading::dynamic_gi::CascadeUniform; crate::DYNAMIC_GI_MAX_CASCADES],
+    pub dynamic_gi_cascade_count: u32,
     /// WGSL aligns each `vec3` to 16 bytes.
-    pub padding_origin: f32,
-    pub dynamic_gi_spacing: [f32; 3],
-    pub padding_spacing: f32,
-    pub dynamic_gi_probes: [u32; 3],
-    pub padding_probes: u32,
-    pub dynamic_gi_scroll: [u32; 3],
-    pub padding_scroll: u32,
+    pub padding_cascades: [u32; 3],
     /// With `FRAME_IRRADIANCE_VOLUME`, the scene's irradiance volume: its
     /// first cell's least corner, its cells' size and their count on each
     /// axis.

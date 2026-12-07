@@ -1,7 +1,9 @@
-//! The resources of one dynamic GI volume's probes and the layouts of the
+//! The resources of one dynamic GI volume's probes, a cascade of the
+//! frame's, the probe texture the cascades share and the layouts of the
 //! groups that bind them.
-use super::Key;
-use super::buffers::{CONVERGENCE_BYTES, allocation_bytes};
+use super::buffers::{
+    BoundsUniform, CONVERGENCE_BYTES, MOST_MOVING_BOUNDS, VolumeUniform, allocation_bytes,
+};
 use crate::scene::dynamic_gi::InstalledVolume;
 use crate::shading::dynamic_gi as layout;
 
@@ -104,17 +106,31 @@ impl Layouts {
     }
 }
 
-/// The resources of one volume's probes: the probe texture lit group 0
-/// binds, the blends' history, and this frame's rays.
+/// The resources of one volume's probes: its layer of the probe texture lit
+/// group 0 binds, the blends' history, and this frame's rays.
 pub(super) struct Volume {
-    pub key: Key,
     /// The placement the last frame that ran the probes gave them.
     pub installed: InstalledVolume,
-    /// What that frame's probes followed (`Inputs`).
-    pub inputs: Option<super::Inputs>,
+    /// The frames that ran the probes since they started: the next's
+    /// number.
+    pub frame: u32,
     /// The most rays a probe traces, which the rays' textures hold.
     pub max_rays: u32,
+    /// Its layer of the probe texture, which the blends write.
     pub probes: wgpu::TextureView,
+    pub buffers: Buffers,
+    /// The rays' textures and the groups that bind them, for `max_rays`.
+    pub rays: Rays,
+}
+
+/// A volume's buffers, which hold its probes' state from frame to frame.
+#[derive(Clone)]
+pub(super) struct Buffers {
+    /// The volume as its passes take it (`VolumeUniform`). Each cascade has
+    /// its own: a frame writes them all before any pass runs.
+    pub uniform: wgpu::Buffer,
+    /// The moving instances' bounds its allocation takes.
+    pub moving_bounds: wgpu::Buffer,
     /// Each irradiance texel's estimator.
     pub variance: wgpu::Buffer,
     /// Each depth texel's mean and mean square distance, in units of the
@@ -132,8 +148,6 @@ pub(super) struct Volume {
     pub convergence: wgpu::Buffer,
     /// The trace's indirect dispatch and the frame's ray count.
     pub allocation: wgpu::Buffer,
-    /// Made with the volume, and again for another most rays.
-    pub rays: Option<Rays>,
 }
 
 /// A frame's rays: the list the allocation writes and the trace reads, and
@@ -206,24 +220,88 @@ pub(super) fn texture(
         .create_view(&Default::default())
 }
 
+/// A probe texture of `layers` layers, each large enough for a lattice of
+/// any of `lattices`' probe counts, as lit group 0 binds it: every layer.
+/// A cascade's probes lie from its layer's first texel
+/// (shading/dynamic_gi.wgsl).
+pub(super) fn probe_texture(
+    device: &wgpu::Device,
+    label: &str,
+    lattices: impl Iterator<Item = [u32; 3]>,
+    layers: u32,
+) -> wgpu::TextureView {
+    let [width, height] = lattices
+        .map(layout::texture_size)
+        .fold([1, 1], |size, lattice| {
+            [size[0].max(lattice[0]), size[1].max(lattice[1])]
+        });
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: width as u32,
+                height: height as u32,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: layout::FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        })
+}
+
+/// Layer `layer` of the probe texture `probes` views, as a cascade's
+/// blends write it.
+fn probe_layer(probes: &wgpu::TextureView, layer: u32) -> wgpu::TextureView {
+    probes.texture().create_view(&wgpu::TextureViewDescriptor {
+        label: Some("dynamic GI cascade probes"),
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        base_array_layer: layer,
+        array_layer_count: Some(1),
+        ..Default::default()
+    })
+}
+
 impl Volume {
-    /// Fresh probes for `key`, every one unblended: what a restart starts
+    /// Fresh probes on `installed`'s lattice, every one unblended, in layer
+    /// `layer` of `probes`, which holds nothing yet: what a restart starts
     /// from, as Wicked clears its resources on its first frame.
     pub fn new(
         device: &wgpu::Device,
         layouts: &Layouts,
-        uniform: (&wgpu::Buffer, &wgpu::Buffer),
-        (key, installed): (Key, InstalledVolume),
+        (probes, layer): (&wgpu::TextureView, u32),
+        installed: InstalledVolume,
         max_rays: u32,
     ) -> Self {
         let count = probe_count(installed.probes);
         let irradiance_texels = u64::from(layout::COLOR_RESOLUTION * layout::COLOR_RESOLUTION);
         let depth_texels = u64::from(layout::DEPTH_RESOLUTION * layout::DEPTH_RESOLUTION);
-        let probes = texture(
+        let uniform = crate::counters::buffer(
             device,
-            "dynamic GI probes",
-            layout::texture_size(installed.probes),
-            layout::FORMAT,
+            &wgpu::BufferDescriptor {
+                label: Some("dynamic GI volume"),
+                size: std::mem::size_of::<VolumeUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        );
+        let moving_bounds = crate::counters::buffer(
+            device,
+            &wgpu::BufferDescriptor {
+                label: Some("dynamic GI moving bounds"),
+                size: MOST_MOVING_BOUNDS as u64 * std::mem::size_of::<BoundsUniform>() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
         );
         let variance = storage_buffer(
             device,
@@ -258,12 +336,9 @@ impl Volume {
                 mapped_at_creation: false,
             },
         );
-        let mut volume = Self {
-            key,
-            installed,
-            inputs: None,
-            max_rays,
-            probes,
+        let buffers = Buffers {
+            uniform,
+            moving_bounds,
             variance,
             depth_history,
             probe_states,
@@ -271,23 +346,91 @@ impl Volume {
             traced_probes,
             convergence,
             allocation,
-            rays: None,
         };
-        volume.rays = Some(volume.ray_groups(device, layouts, uniform, max_rays));
-        volume
+        buffers.volume(device, layouts, (probes, layer), (installed, 0), max_rays)
     }
 
-    /// The rays' textures for at most `max_rays` a probe, and the groups
-    /// that bind them with the volume's buffers: the results hold each
-    /// probe's slots, and the list a frame's rays, at most its budget.
-    pub fn ray_groups(
+    /// These probes in layer `layer` of another probe texture, `probes`,
+    /// which a frame copies their texels to: the same buffers, bound with
+    /// that layer and rays of their own for at most `max_rays` a probe.
+    /// This volume stays as it is, so a frame that abandons the other
+    /// leaves it whole.
+    pub fn continued(
         &self,
         device: &wgpu::Device,
         layouts: &Layouts,
-        (uniform, moving_bounds): (&wgpu::Buffer, &wgpu::Buffer),
+        (probes, layer): (&wgpu::TextureView, u32),
+        max_rays: u32,
+    ) -> Self {
+        self.buffers.clone().volume(
+            device,
+            layouts,
+            (probes, layer),
+            (self.installed, self.frame),
+            max_rays,
+        )
+    }
+
+    /// Makes its rays' textures again for at most `max_rays` a probe: they
+    /// hold nothing from frame to frame.
+    pub fn set_max_rays(&mut self, device: &wgpu::Device, layouts: &Layouts, max_rays: u32) {
+        self.rays = self.buffers.rays(
+            device,
+            layouts,
+            &self.probes,
+            self.installed.probes,
+            max_rays,
+        );
+        self.max_rays = max_rays;
+    }
+
+    /// The width and height its probes take of its layer.
+    pub fn extent(&self) -> wgpu::Extent3d {
+        let [width, height] = layout::texture_size(self.installed.probes);
+        wgpu::Extent3d {
+            width: width as u32,
+            height: height as u32,
+            depth_or_array_layers: 1,
+        }
+    }
+}
+
+impl Buffers {
+    /// The volume of these buffers in layer `layer` of `probes`, placed as
+    /// `installed` at frame `frame`.
+    fn volume(
+        self,
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        (probes, layer): (&wgpu::TextureView, u32),
+        (installed, frame): (InstalledVolume, u32),
+        max_rays: u32,
+    ) -> Volume {
+        let probes = probe_layer(probes, layer);
+        let rays = self.rays(device, layouts, &probes, installed.probes, max_rays);
+        Volume {
+            installed,
+            frame,
+            max_rays,
+            probes,
+            buffers: self,
+            rays,
+        }
+    }
+
+    /// The rays' textures for at most `max_rays` a probe of a lattice of
+    /// `lattice`, and the groups that bind them with the volume's buffers
+    /// and its layer `probes`: the results hold each probe's slots, and the
+    /// list a frame's rays, at most the frame's budget.
+    fn rays(
+        &self,
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        probes: &wgpu::TextureView,
+        lattice: [u32; 3],
         max_rays: u32,
     ) -> Rays {
-        let slots = probe_count(self.installed.probes) * u64::from(layout::ray_stride(max_rays));
+        let slots = probe_count(lattice) * u64::from(layout::ray_stride(max_rays));
         let list = texture(
             device,
             "dynamic GI ray list",
@@ -314,14 +457,14 @@ impl Volume {
                 "dynamic GI allocation",
                 &layouts.allocate,
                 &[
-                    buffer(0, uniform),
+                    buffer(0, &self.uniform),
                     buffer(1, &self.variance),
                     buffer(2, &self.probe_states),
                     buffer(3, &self.ray_counts),
                     buffer(4, &self.allocation),
                     view(5, &list),
                     buffer(6, &self.traced_probes),
-                    buffer(7, moving_bounds),
+                    buffer(7, &self.moving_bounds),
                     buffer(8, &self.convergence),
                 ],
             ),
@@ -329,13 +472,13 @@ impl Volume {
                 "dynamic GI blend",
                 &layouts.update,
                 &[
-                    buffer(0, uniform),
+                    buffer(0, &self.uniform),
                     buffer(1, &self.ray_counts),
                     view(2, &results),
                     buffer(3, &self.variance),
                     buffer(4, &self.depth_history),
                     buffer(5, &self.probe_states),
-                    view(6, &self.probes),
+                    view(6, probes),
                     buffer(7, &self.traced_probes),
                     buffer(8, &self.convergence),
                 ],

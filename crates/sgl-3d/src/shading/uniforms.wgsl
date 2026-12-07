@@ -110,14 +110,10 @@ struct Frame {
  shadow_softness:f32,
  // The lightmap's chart transform: chart UV = material UV * xy + zw.
  lightmap_chart:vec4<f32>,
- // With FRAME_DYNAMIC_GI, the scene's dynamic GI volume (dynamic_gi.wgsl):
- // its first probe's position, the spacing of its probes, their count
- // along each axis, and its scroll, where they are stored
- // (ddgi_probe_stored).
- dynamic_gi_origin:vec3<f32>,
- dynamic_gi_spacing:vec3<f32>,
- dynamic_gi_probes:vec3<u32>,
- dynamic_gi_scroll:vec3<u32>,
+ // With FRAME_DYNAMIC_GI, the scene's dynamic GI cascades (dynamic_gi.wgsl),
+ // finest first, and how many of them the frame holds.
+ dynamic_gi_cascades:array<DdgiCascade,DDGI_MAX_CASCADES>,
+ dynamic_gi_cascade_count:u32,
  // With FRAME_IRRADIANCE_VOLUME, the scene's irradiance volume
  // (irradiance_volume.wgsl): its first cell's least corner, the size of its
  // cells and their count along each axis.
@@ -151,8 +147,8 @@ const FRAME_IRRADIANCE_ATLAS:u32=4u;
 const FRAME_BACKDROP_COLOR:u32=8u;
 // The camera's shadows take one hardware 2x2 tap (the Low shadow quality).
 const FRAME_HARDWARE_SHADOW_FILTER:u32=32u;
-// The dynamic GI volume lights the frame: the scene holds one and
-// Settings::dynamic_gi runs it, and group 0 binds its probes.
+// The dynamic GI cascades light the frame: the scene holds one at least and
+// Settings::dynamic_gi runs them, and group 0 binds their probes.
 const FRAME_DYNAMIC_GI:u32=64u;
 // The irradiance volume lights the frame: the scene holds one and baked
 // lighting is on, and group 0 binds its cells.

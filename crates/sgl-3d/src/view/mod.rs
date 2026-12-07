@@ -268,8 +268,8 @@ impl FrameShadow {
 /// baked lighting, with the directional `shadow`; `fog` is the layout of
 /// the frame's fog volume while it has one (its fog or its sky's aerial
 /// perspective ran), from which draws then fog, and
-/// `dynamic_gi` the dynamic GI volume whose probes group 0 binds, which then
-/// lights the frame. Its directional lights are as they reach `eye`
+/// `dynamic_gi` the dynamic GI cascades whose probes group 0 binds, which
+/// then light the frame, none where they do not. Its directional lights are as they reach `eye`
 /// (`directional_light`).
 pub(crate) fn frame_uniform(
     input: &FrameInput,
@@ -277,7 +277,7 @@ pub(crate) fn frame_uniform(
     (baked, irradiance_volume): (&StaticLighting, Option<IrradianceVolume>),
     shadow: &FrameShadow,
     fog: Option<crate::shading::fog::FogLayout>,
-    dynamic_gi: Option<&ProbePlacement>,
+    dynamic_gi: &crate::content::dynamic_gi::Cascades<ProbePlacement>,
 ) -> FrameUniform {
     let irradiance_volume = irradiance_volume.filter(|_| input.baked_lighting);
     let cascades = shadow.cascades.as_slice();
@@ -377,21 +377,18 @@ pub(crate) fn frame_uniform(
                 shadow.filter == ShadowFilter::Hardware,
                 FRAME_HARDWARE_SHADOW_FILTER,
             )
-            | flag(dynamic_gi.is_some(), FRAME_DYNAMIC_GI)
+            | flag(dynamic_gi[0].is_some(), FRAME_DYNAMIC_GI)
             | flag(irradiance_volume.is_some(), FRAME_IRRADIANCE_VOLUME),
         shadow_cascade_count: cascades.len() as u32,
         frame_count: shadow.frame_count,
         animation_phase: crate::shading::material::animation_phase(input.elapsed_seconds),
-        dynamic_gi_origin: dynamic_gi
-            .map_or([0.; 3], |placement| placement.volume.origin.to_array()),
-        padding_origin: 0.,
-        dynamic_gi_spacing: dynamic_gi
-            .map_or([0.; 3], |placement| placement.volume.spacing.to_array()),
-        padding_spacing: 0.,
-        dynamic_gi_probes: dynamic_gi.map_or([0; 3], |placement| placement.volume.probes),
-        padding_probes: 0,
-        dynamic_gi_scroll: dynamic_gi.map_or([0; 3], |placement| placement.scroll),
-        padding_scroll: 0,
+        dynamic_gi_cascades: dynamic_gi.map(|placement| {
+            placement.map_or(bytemuck::Zeroable::zeroed(), |placement| {
+                crate::shading::dynamic_gi::CascadeUniform::of(&placement)
+            })
+        }),
+        dynamic_gi_cascade_count: dynamic_gi.iter().flatten().count() as u32,
+        padding_cascades: [0; 3],
         irradiance_volume_origin: irradiance_volume
             .map_or([0.; 3], |volume| volume.origin.to_array()),
         padding_volume_origin: 0.,

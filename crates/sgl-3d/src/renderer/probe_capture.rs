@@ -236,9 +236,9 @@ impl Renderer {
         mut face_done: impl FnMut(&mut wgpu::CommandEncoder, u32),
     ) {
         let local_lights = !settings.diagnostics_in_effect().disable.local_lights;
-        // The volume the committed probes light, and those probes: what the
-        // last submitted frame left, never a fresher frame's abandoned ones,
-        // while dynamic GI is in effect.
+        // The cascades the committed probes light, and those probes: what
+        // the last submitted frame left, never a fresher frame's abandoned
+        // ones, while dynamic GI is in effect.
         let dynamic_gi = self
             .shared
             .dynamic_gi
@@ -257,7 +257,7 @@ impl Renderer {
                 Capture::Refresh { hidden, .. } => (faces, true, *hidden),
             },
             settings.shadow_quality.cascade_size(),
-            dynamic_gi.map(|(volume, _)| volume).as_ref(),
+            &dynamic_gi.map_or(Default::default(), |(cascades, _)| cascades),
             views,
         );
         // A bake's lights' shadows sample static layers placed for the

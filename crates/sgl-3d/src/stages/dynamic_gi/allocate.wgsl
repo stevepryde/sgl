@@ -109,10 +109,21 @@
 @group(0) @binding(6) var<storage,read_write> traced_probes:array<u32>;
 @group(0) @binding(7) var<storage,read> moving_bounds:array<DdgiBounds>;
 @group(0) @binding(8) var<storage,read_write> convergence:DdgiConvergence;
-// Whether the volume pauses this frame: it has converged, nothing its light
-// follows has changed, and every probe has started.
+// Whether the volume has settled: it has converged and every probe has
+// started.
+fn ddgi_settled()->bool {
+ return convergence.converged!=0u && atomicLoad(&allocation.unblended)==0u;
+}
+// Whether the volume pauses this frame: it has settled, nothing its light
+// follows has changed, and the frame's other cascades, whose light its hits
+// take, had settled too.
 fn ddgi_paused()->bool {
- return volume.changed==0u && convergence.converged!=0u && atomicLoad(&allocation.unblended)==0u;
+ return volume.changed==0u && ddgi_settled() && all(volume.settled!=vec4(0u));
+}
+// The most rays the volume traces this frame, fixed rays included: its own
+// part of the frame's and what the coarser cascades left of theirs.
+fn ddgi_budget()->u32 {
+ return volume.budget+volume.carried;
 }
 // Whether a moving instance's bounds reach into the cell about a probe at
 // `position`.
@@ -143,7 +154,10 @@ const DDGI_PERIOD_CAP:f32=32.;
 // them may start, the probes not yet blended and the rays they start with;
 // whether the volume pauses, the stride the frame's periods take (as a
 // power of two), the rays the turns may take, the rays the shortened turns
-// may take, the blended probes' requests on their turns under each stride,
+// may take, the rays of its budget the frame left, which the next finer
+// cascade may trace, whether it has settled (ddgi_settled), which the other
+// cascades read in the next frame, the blended probes' requests on their
+// turns under each stride,
 // each bin's rays, and each block of the claim order's rays in each pool.
 struct DdgiAllocation {
  groups:array<u32,3>,
@@ -159,6 +173,8 @@ struct DdgiAllocation {
  stride:u32,
  turn_room:u32,
  spare:u32,
+ left:u32,
+ settled:u32,
  demand:array<atomic<u32>,DDGI_STRIDES>,
  bins:array<atomic<u32>,RAMP_BINS>,
  claims:array<vec4<u32>>,
@@ -332,7 +348,8 @@ fn rank(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroups) gro
 @compute @workgroup_size(1)
 fn threshold() {
  allocation.paused=select(0u,1u,ddgi_paused());
- let budget=volume.budget;
+ allocation.settled=select(0u,1u,ddgi_settled());
+ let budget=ddgi_budget();
  let unblended_rays=atomicLoad(&allocation.unblended_rays);
  let room=budget-min(unblended_rays,budget/2u);
  var stride=0u;
@@ -574,7 +591,7 @@ fn allocate(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_ind
 }
 // The trace's indirect dispatch, a workgroup for each DDGI_TRACE_THREADS
 // rays, and the blends', one for each probe that traces, in rows of
-// DDGI_GROUP_ROW.
+// DDGI_GROUP_ROW; and the rays of its budget the frame left.
 @compute @workgroup_size(1)
 fn prepare_trace() {
  let rays=atomicLoad(&allocation.rays);
@@ -586,4 +603,5 @@ fn prepare_trace() {
  allocation.blend_groups[0]=min(traced,DDGI_GROUP_ROW);
  allocation.blend_groups[1]=(traced+DDGI_GROUP_ROW-1u)/DDGI_GROUP_ROW;
  allocation.blend_groups[2]=1u;
+ allocation.left=ddgi_budget()-min(rays,ddgi_budget());
 }

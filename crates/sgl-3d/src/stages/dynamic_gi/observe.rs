@@ -4,12 +4,14 @@
 //! them, and the sums, the allocation's counts and the volume's convergence
 //! are copied for a readback whose map is requested once the frame is
 //! submitted and never waited on, as the instance visibility's are
-//! (`stages::visible_instances`). Counts are deterministic for a given
-//! scene, frame sequence and device. Each report carries its frame's number
-//! and how many observed frames were skipped before it, while readbacks
-//! were full.
+//! (`stages::visible_instances`). Each cascade is observed so, into its own
+//! part of the frame's one readback, and reported on its own. Counts are
+//! deterministic for a given scene, frame sequence and device. Each report
+//! carries its frame's number and how many observed frames were skipped
+//! before it, while readbacks were full.
 use super::buffers::{ALLOCATION_TRACED, Allocation, CONVERGENCE_BYTES, Convergence};
 use super::{DynamicGiChanges, volume};
+use crate::content::dynamic_gi::{Cascades, DYNAMIC_GI_MAX_CASCADES};
 use crate::diagnostics::DynamicGiReport;
 use crate::shading::RayQueryForm;
 use crate::view::frame::FrameContext;
@@ -52,6 +54,7 @@ const OBSERVATION_BYTES: u64 = std::mem::size_of::<Observation>() as u64;
 /// The allocation's counts the report takes: up to and including the
 /// probes not yet blended.
 const ALLOCATION_COUNTS: u64 = std::mem::offset_of!(Allocation, bins) as u64;
+/// A cascade's part of a frame's readback.
 const READBACK_BYTES: u64 = OBSERVATION_BYTES + ALLOCATION_COUNTS + CONVERGENCE_BYTES;
 
 /// Readbacks in flight at most; an observed frame past them is skipped,
@@ -62,11 +65,12 @@ const PENDING: u8 = 0;
 const READY: u8 = 1;
 const FAILED: u8 = 2;
 
-/// What the CPU knows of an observed frame.
+/// What the CPU knows of a cascade in an observed frame.
 #[derive(Clone, Copy)]
 pub(super) struct Frame {
     /// The frames the renderer finished before it.
     pub number: u64,
+    pub cascade: u32,
     pub probes: u32,
     pub changes: DynamicGiChanges,
     pub scrolled: [i32; 3],
@@ -76,7 +80,8 @@ pub(super) struct Frame {
 struct Pending {
     readback: wgpu::Buffer,
     ready: Arc<AtomicU8>,
-    frame: Frame,
+    /// The cascades the readback holds, each in its part.
+    frames: Cascades<Frame>,
     /// The observed frames skipped since the last one read back.
     skipped: u32,
 }
@@ -89,8 +94,8 @@ pub(super) struct Observer {
     /// The observed trace's pipelines for each set of lit constants.
     trace: HashMap<LitConstants, wgpu::ComputePipeline>,
     sums: wgpu::Buffer,
-    /// Each ray slot's costs, sized to the rays' textures.
-    costs: Option<wgpu::TextureView>,
+    /// Each cascade's ray slots' costs, sized to its rays' textures.
+    costs: Cascades<wgpu::TextureView>,
     next: Option<Pending>,
     pending: VecDeque<Pending>,
     spare: Vec<wgpu::Buffer>,
@@ -205,7 +210,7 @@ impl Observer {
             pipeline,
             trace: HashMap::new(),
             sums,
-            costs: None,
+            costs: Default::default(),
             next: None,
             pending: VecDeque::new(),
             spare: Vec::new(),
@@ -290,22 +295,22 @@ impl Observer {
         });
     }
 
-    /// Binds the observed trace's pipeline for `lit` and its ray costs,
-    /// sized for `rays`, at group 2.
+    /// Binds the observed trace's pipeline for `lit` and cascade
+    /// `cascade`'s ray costs, sized for its `rays`, at group 2.
     pub fn bind_trace(
         &mut self,
         device: &wgpu::Device,
         pass: &mut wgpu::ComputePass<'_>,
         lit: LitConstants,
-        rays: &volume::Rays,
+        (cascade, rays): (usize, &volume::Rays),
     ) {
         let size = rays.list.texture().size();
-        if self
-            .costs
+        let costs = &mut self.costs[cascade];
+        if costs
             .as_ref()
             .is_none_or(|costs| costs.texture().size() != size)
         {
-            self.costs = Some(volume::texture(
+            *costs = Some(volume::texture(
                 device,
                 "dynamic GI ray costs",
                 [u64::from(size.width), u64::from(size.height)],
@@ -317,87 +322,92 @@ impl Observer {
             layout: &self.costs_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::TextureView(self.costs.as_ref().unwrap()),
+                resource: wgpu::BindingResource::TextureView(costs.as_ref().unwrap()),
             }],
         });
         pass.set_pipeline(&self.trace[&lit]);
         pass.set_bind_group(2, &group, &[]);
     }
 
-    /// After the blends: sums the frame's ray costs and copies them, the
-    /// allocation's counts and the convergence for readback.
+    /// After the blends: sums each cascade's ray costs and copies them, its
+    /// allocation's counts and its convergence for readback.
     pub fn observe(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        (uniform, rays, volume): (&wgpu::Buffer, &volume::Rays, &volume::Volume),
-        frame: Frame,
+        cascades: Cascades<(&volume::Volume, Frame)>,
     ) {
-        let Some(costs) = &self.costs else {
-            return;
-        };
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("dynamic GI observation"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&rays.list),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(costs),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.sums.as_entire_binding(),
-                },
-            ],
-        });
-        encoder.clear_buffer(&self.sums, 0, None);
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("dynamic GI observation"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups_indirect(&volume.allocation, 0);
-        }
         let readback = self.spare.pop().unwrap_or_else(|| {
             crate::counters::buffer(
                 device,
                 &wgpu::BufferDescriptor {
                     label: Some("dynamic GI observation readback"),
-                    size: READBACK_BYTES,
+                    size: READBACK_BYTES * DYNAMIC_GI_MAX_CASCADES as u64,
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 },
             )
         });
-        encoder.copy_buffer_to_buffer(&self.sums, 0, &readback, 0, OBSERVATION_BYTES);
-        encoder.copy_buffer_to_buffer(
-            &volume.allocation,
-            0,
-            &readback,
-            OBSERVATION_BYTES,
-            ALLOCATION_COUNTS,
-        );
-        encoder.copy_buffer_to_buffer(
-            &volume.convergence,
-            0,
-            &readback,
-            OBSERVATION_BYTES + ALLOCATION_COUNTS,
-            CONVERGENCE_BYTES,
-        );
+        let mut frames = [None; DYNAMIC_GI_MAX_CASCADES];
+        for (cascade, observed) in cascades.into_iter().enumerate() {
+            let (Some((volume, frame)), Some(costs)) = (observed, &self.costs[cascade]) else {
+                continue;
+            };
+            let buffers = &volume.buffers;
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("dynamic GI observation"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffers.uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&volume.rays.list),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(costs),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.sums.as_entire_binding(),
+                    },
+                ],
+            });
+            encoder.clear_buffer(&self.sums, 0, None);
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("dynamic GI observation"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups_indirect(&buffers.allocation, 0);
+            }
+            let part = cascade as u64 * READBACK_BYTES;
+            encoder.copy_buffer_to_buffer(&self.sums, 0, &readback, part, OBSERVATION_BYTES);
+            encoder.copy_buffer_to_buffer(
+                &buffers.allocation,
+                0,
+                &readback,
+                part + OBSERVATION_BYTES,
+                ALLOCATION_COUNTS,
+            );
+            encoder.copy_buffer_to_buffer(
+                &buffers.convergence,
+                0,
+                &readback,
+                part + OBSERVATION_BYTES + ALLOCATION_COUNTS,
+                CONVERGENCE_BYTES,
+            );
+            frames[cascade] = Some(frame);
+        }
         self.next = Some(Pending {
             readback,
             ready: Arc::new(AtomicU8::new(PENDING)),
-            frame,
+            frames,
             skipped: 0,
         });
     }
@@ -423,7 +433,8 @@ impl Observer {
         }
     }
 
-    /// The reports read back since the last call, oldest first.
+    /// The reports read back since the last call, oldest first, each
+    /// frame's cascades finest first.
     pub fn take_reports(&mut self, device: &wgpu::Device) -> Vec<DynamicGiReport> {
         let _ = device.poll(wgpu::PollType::Poll);
         while let Some(front) = self.pending.front() {
@@ -433,24 +444,28 @@ impl Observer {
                 _ => panic!("dynamic GI observation readback failed"),
             }
             let pending = self.pending.pop_front().unwrap();
-            let report = {
+            {
                 let mapped = pending
                     .readback
                     .slice(..)
                     .get_mapped_range()
                     .expect("mapped observation readback");
-                report(&mapped, pending.frame, pending.skipped)
-            };
+                let parts = mapped.chunks_exact(READBACK_BYTES as usize);
+                self.reports.extend(
+                    parts
+                        .zip(pending.frames)
+                        .filter_map(|(part, frame)| Some(report(part, frame?, pending.skipped))),
+                );
+            }
             pending.readback.unmap();
             self.spare.push(pending.readback);
-            self.reports.push(report);
         }
         std::mem::take(&mut self.reports)
     }
 }
 
-/// The report of a frame `frame` describes from its readback `bytes`, with
-/// the observed frames `skipped` before it.
+/// The report of the cascade `frame` describes from its part `bytes` of its
+/// frame's readback, with the observed frames `skipped` before that frame.
 fn report(bytes: &[u8], frame: Frame, skipped: u32) -> DynamicGiReport {
     let (observation, rest) = bytes.split_at(OBSERVATION_BYTES as usize);
     let (allocation, convergence) = rest.split_at(ALLOCATION_COUNTS as usize);
@@ -464,6 +479,7 @@ fn report(bytes: &[u8], frame: Frame, skipped: u32) -> DynamicGiReport {
     let wide = |low: u32, high: u32| u64::from(high) << 32 | u64::from(low);
     DynamicGiReport {
         frame: frame.number,
+        cascade: frame.cascade,
         skipped,
         probes: frame.probes,
         traced_probes: word(ALLOCATION_TRACED),

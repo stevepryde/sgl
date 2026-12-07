@@ -1,10 +1,10 @@
-//! Dynamic GI: the scene's dynamic GI volume of probes, kept up by rays
-//! through the scene's ray source each frame, within a budget of rays, as
-//! Wicked Engine's DDGI keeps its own (`wiRenderer::DDGI`, df44c3d
-//! wiRenderer.cpp 12412–12618): each probe's rays allocated on its turns
-//! from its irradiance estimator, traced with each hit shaded as the
-//! probe-hit receiver kind, then blended into its irradiance and depth
-//! maps, the probe moving away from surfaces it nears.
+//! Dynamic GI: the scene's dynamic GI volumes of probes, its cascades, each
+//! kept up by rays through the scene's ray source each frame, within a
+//! budget of rays they share, as Wicked Engine's DDGI keeps its own
+//! (`wiRenderer::DDGI`, df44c3d wiRenderer.cpp 12412–12618): each probe's
+//! rays allocated on its turns from its irradiance estimator, traced with
+//! each hit shaded as the probe-hit receiver kind, then blended into its
+//! irradiance and depth maps, the probe moving away from surfaces it nears.
 //! The shaders are in `dynamic_gi/`, with their pipelines in `pipelines`
 //! and the buffers they share in `buffers`; the probe texture's layout and
 //! the sample are `shading::dynamic_gi`'s.
@@ -15,37 +15,47 @@
 //! no depth and no camera pass, and every view that shades reads it.
 //!
 //! Reads: the volume's lit group 0 (its lights and decals, the frame's
-//! directional lights, environment and hemisphere fill, and its own probes
-//! from the last frame for the bounce), the scene's group 1 (the ray
+//! directional lights, environment and hemisphere fill, and every cascade's
+//! probes from the last frame for the bounce), the scene's group 1 (the ray
 //! source), the camera (its frustum) and its own state.
-//! Writes: the probe texture, which lit group 0 lends every view that
-//! shades, and its state.
+//! Writes: the probe texture, a layer to each cascade, which lit group 0
+//! lends every view that shades, and its state.
 //! Honours: `Settings::dynamic_gi` (the most rays a probe traces), while
 //! the scene holds a volume.
 //! Timing groups: `dynamic GI allocation`, `dynamic GI rays`, `dynamic GI
-//! blend`.
+//! blend`, each every cascade's passes.
+//!
+//! Cascades: every cascade's rays are allocated, then every cascade's
+//! traced, then every cascade's blended, so each ray's hit takes every
+//! cascade's light as the last frame left it and no pass reads a layer
+//! another writes. The allocation runs from the coarsest cascade to the
+//! finest, each taking its own part of the frame's budget and what the
+//! coarser ones left of theirs (`buffers::budget_part`). A cascade pauses
+//! only while every other had settled too, since its hits take their light.
+//!
 //! History: the probes' state, world-space about each probe's centre. It
 //! takes no renderer reset: it is keyed on the scene's identity and the
-//! lattice its volume lies on, and starts afresh when either differs or
-//! after a submitted frame that did not run it. A scroll keeps it: probes
-//! are stored at their lattice coordinate plus the volume's scroll,
-//! wrapping, as RTXGI's infinite scrolling volume stores its probes (its
-//! probe scroll offsets; practice only), so the probes that stay keep their
-//! texels, and a frame that scrolls clears the planes that enter, which
-//! start as probes not yet blended. State that must agree with a submitted
-//! frame is on the GPU; the key and the placement are committed at
-//! `finish_frame`, so an abandoned frame leaves both as they were.
+//! lattices its cascades lie on, each cascade's on its own lattice, and a
+//! cascade starts afresh when its lattice is another, as all do for another
+//! scene or after a submitted frame that did not run the stage. A scroll
+//! keeps it: probes are stored at their lattice coordinate plus the volume's
+//! scroll, wrapping, as RTXGI's infinite scrolling volume stores its probes
+//! (its probe scroll offsets; practice only), so the probes that stay keep
+//! their texels, and a frame that scrolls clears the planes that enter,
+//! which start as probes not yet blended. State that must agree with a
+//! submitted frame is on the GPU; the key and the placements are committed
+//! at `finish_frame`, so an abandoned frame leaves both as they were.
 use crate::Scene;
+use crate::content::dynamic_gi::{Cascades, DYNAMIC_GI_MAX_CASCADES};
 use crate::scene::dynamic_gi::{InstalledVolume, ProbePlacement};
-use crate::shading::dynamic_gi as layout;
 use crate::view::compile::{Compiled, Creator};
 use crate::view::effective::Effective;
 use crate::view::frame::FrameContext;
 use crate::view::pipelines::LitConstants;
 use buffers::{
-    ALLOCATION_BLEND_GROUPS, ALLOCATION_RAYS, ALLOCATION_TRACED, BoundsUniform, CLAIM_THREADS,
-    CONVERGENCE_SUMS, MOST_MOVING_BOUNDS, UNIFORM_RAYS, UNIFORM_TRACED, VolumeUniform, budget,
-    dispatch,
+    ALLOCATION_BLEND_GROUPS, ALLOCATION_LEFT, ALLOCATION_RAYS, ALLOCATION_SETTLED,
+    ALLOCATION_TRACED, CLAIM_THREADS, CONVERGENCE_SUMS, UNIFORM_CARRIED, UNIFORM_RAYS,
+    UNIFORM_SETTLED, UNIFORM_TRACED, VolumeUniform, budget_part, dispatch,
 };
 use frame::{MovingBounds, frustum, moving_bounds, rotation};
 use glam::{I64Vec3, IVec3};
@@ -53,7 +63,7 @@ use glam::{I64Vec3, IVec3};
 pub use inputs::DynamicGiChanges;
 use inputs::Inputs;
 use pipelines::{Pipelines, Trace};
-use volume::{Layouts, Volume, texture};
+use volume::{Layouts, Volume, probe_texture};
 
 mod buffers;
 mod frame;
@@ -67,43 +77,124 @@ mod volume;
 /// volume's longest: Wicked's max_distance (wiScene.cpp 1037).
 const MAX_DISTANCE_SPACINGS: f32 = 1.5;
 
-/// What the probes' state is kept for: a scene and the lattice its volume
-/// lies on, which a scroll and a move of the render origin keep.
+/// What the probes' state is kept for: a scene and the lattices its
+/// cascades lie on, in their order, which a scroll and a move of the render
+/// origin keep.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Key {
     scene: u64,
-    lattice: u64,
+    lattices: Cascades<u64>,
 }
 
 impl Key {
-    /// `scene`'s installed volume's.
+    /// `scene`'s installed cascades', or none where it holds no volume.
     fn of(scene: &Scene) -> Option<Self> {
+        scene.dynamic_gi[0]?;
         Some(Self {
             scene: scene.id,
-            lattice: scene.dynamic_gi?.lattice,
+            lattices: scene
+                .dynamic_gi
+                .map(|volume| volume.map(|volume| volume.lattice)),
         })
     }
 }
 
-/// The dynamic GI stage. Owns its pipelines, the volume's probes and their
+/// A scene's cascades' probes: the probe texture every view samples and
+/// each cascade's volume, whose blends write its layer.
+struct Stack {
+    key: Key,
+    /// Every cascade's probes, a layer to each, as lit group 0 binds them.
+    probes: wgpu::TextureView,
+    volumes: Cascades<Volume>,
+    /// What the last frame that ran the probes followed (`Inputs`).
+    inputs: Option<Inputs>,
+}
+
+impl Stack {
+    /// Layer `layer` of its probe texture, as a copy names it.
+    fn layer(&self, layer: u32) -> wgpu::TexelCopyTextureInfo<'_> {
+        wgpu::TexelCopyTextureInfo {
+            texture: self.probes.texture(),
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: 0,
+                y: 0,
+                z: layer,
+            },
+            aspect: wgpu::TextureAspect::All,
+        }
+    }
+
+    /// The probes for `key`'s cascades, placed as `installed`, in a probe
+    /// texture of their own: each cascade's are `committed`'s on the same
+    /// lattice, while `committed` is the same scene's, and else fresh ones.
+    /// Returns with it the layer of `committed`'s texture each cascade's
+    /// probes continue from, which the frame copies into this one's.
+    fn new(
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        (key, installed): (Key, &Cascades<InstalledVolume>),
+        committed: Option<&Stack>,
+        max_rays: u32,
+    ) -> (Self, Cascades<u32>) {
+        let committed = committed.filter(|committed| committed.key.scene == key.scene);
+        let layers = installed.iter().flatten().count() as u32;
+        let probes = probe_texture(
+            device,
+            "dynamic GI probes",
+            installed.iter().flatten().map(|volume| volume.probes),
+            layers,
+        );
+        let mut continued = [None; DYNAMIC_GI_MAX_CASCADES];
+        let volumes = std::array::from_fn(|cascade| {
+            let installed = installed[cascade]?;
+            let layer = (&probes, cascade as u32);
+            let from = committed.and_then(|committed| {
+                let from = committed
+                    .key
+                    .lattices
+                    .iter()
+                    .position(|&lattice| lattice == Some(installed.lattice))?;
+                Some((from, committed.volumes[from].as_ref()?))
+            });
+            Some(match from {
+                Some((from, volume)) => {
+                    continued[cascade] = Some(from as u32);
+                    volume.continued(device, layouts, layer, max_rays)
+                }
+                None => Volume::new(device, layouts, layer, installed, max_rays),
+            })
+        });
+        (
+            Self {
+                key,
+                probes,
+                volumes,
+                inputs: None,
+            },
+            continued,
+        )
+    }
+}
+
+/// The dynamic GI stage. Owns its pipelines, the cascades' probes and their
 /// state, and a stand-in lit group 0 binds while no volume runs.
 pub(crate) struct DynamicGi {
     layouts: Layouts,
     pipelines: Compiled<Pipelines>,
     /// The trace's programs, laid out on the first frame that traces.
     trace: Option<Trace>,
-    uniform: wgpu::Buffer,
-    /// The moving instances' bounds the allocation takes.
-    moving_bounds: wgpu::Buffer,
-    /// The bounds a frame writes to `moving_bounds`.
+    /// The bounds a frame writes to each cascade's moving bounds.
     moving: MovingBounds,
     stand_in: wgpu::TextureView,
-    /// The probes of the last submitted frame that ran the stage, and the
-    /// frames since they started before it.
-    committed: Option<(Volume, u32)>,
+    /// The probes of the last submitted frame that ran the stage.
+    committed: Option<Stack>,
     /// What the frame being rendered does with them, which `finish_frame`
     /// commits; an abandoned frame's is dropped by the next.
     rendered: Option<Rendered>,
+    /// The placements of the cascades the rendered frame runs, which
+    /// `finish_frame` commits with them.
+    rendered_installed: Cascades<InstalledVolume>,
     /// What the rendered frame's probes followed, which `finish_frame`
     /// commits with them.
     rendered_inputs: Option<Inputs>,
@@ -111,7 +202,7 @@ pub(crate) struct DynamicGi {
     #[cfg(feature = "diagnostics")]
     observer: Option<observe::Observer>,
     /// The frames the renderer has finished: the number of the frame being
-    /// rendered, which its report carries.
+    /// rendered, which its reports carry.
     #[cfg(feature = "diagnostics")]
     finished: u64,
 }
@@ -120,11 +211,14 @@ pub(crate) struct DynamicGi {
 enum Rendered {
     /// It does not run the stage.
     Off,
-    /// It continues the committed probes, scrolled to this placement.
-    Continue(InstalledVolume),
-    /// It starts these fresh ones, leaving the committed probes as they were
-    /// until it is submitted.
-    Fresh(Box<Volume>),
+    /// It runs the scene's cascades (`DynamicGi::rendered_installed`).
+    On {
+        /// The probes it runs where the committed ones are not for these
+        /// cascades, which it leaves as they were until it is submitted,
+        /// and the layer of the committed probe texture each cascade's
+        /// continue from. Without them it continues the committed probes.
+        fresh: Option<Box<(Stack, Cascades<u32>)>>,
+    },
 }
 
 impl DynamicGi {
@@ -135,29 +229,12 @@ impl DynamicGi {
         Self {
             pipelines: Compiled::default(),
             trace: None,
-            uniform: crate::counters::buffer(
-                device,
-                &wgpu::BufferDescriptor {
-                    label: Some("dynamic GI volume"),
-                    size: std::mem::size_of::<VolumeUniform>() as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            ),
-            moving_bounds: crate::counters::buffer(
-                device,
-                &wgpu::BufferDescriptor {
-                    label: Some("dynamic GI moving bounds"),
-                    size: MOST_MOVING_BOUNDS as u64 * std::mem::size_of::<BoundsUniform>() as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            ),
             moving: MovingBounds::default(),
-            stand_in: texture(device, "no dynamic GI probes", [1, 1], layout::FORMAT),
+            stand_in: probe_texture(device, "no dynamic GI probes", std::iter::empty(), 1),
             layouts,
             committed: None,
             rendered: None,
+            rendered_installed: [None; DYNAMIC_GI_MAX_CASCADES],
             rendered_inputs: None,
             #[cfg(feature = "diagnostics")]
             observer: None,
@@ -166,28 +243,50 @@ impl DynamicGi {
         }
     }
 
+    /// The probes the frame being rendered runs, with their placements, or
+    /// none where it runs none or none is being rendered.
+    fn running(&self) -> Option<(&Stack, &Cascades<InstalledVolume>)> {
+        match &self.rendered {
+            Some(Rendered::On { fresh }) => Some((
+                match fresh {
+                    Some(fresh) => &fresh.0,
+                    None => self.committed.as_ref()?,
+                },
+                &self.rendered_installed,
+            )),
+            _ => None,
+        }
+    }
+
     /// The probes lit group 0 binds: the rendered frame's, else the
     /// committed ones, else a stand-in.
     pub fn probes(&self) -> &wgpu::TextureView {
         match &self.rendered {
-            Some(Rendered::Fresh(volume)) => &volume.probes,
             Some(Rendered::Off) => &self.stand_in,
-            Some(Rendered::Continue(_)) | None => self
+            Some(Rendered::On { .. }) => self
+                .running()
+                .map_or(&self.stand_in, |(stack, _)| &stack.probes),
+            None => self
                 .committed
                 .as_ref()
-                .map_or(&self.stand_in, |(volume, _)| &volume.probes),
+                .map_or(&self.stand_in, |stack| &stack.probes),
         }
     }
 
     /// The committed probes, those of the last submitted frame that ran
-    /// the stage, with the placement that frame gave them, while they are
-    /// for `scene`'s installed volume's lattice: what a probe capture
+    /// the stage, with the placements that frame gave them, while they are
+    /// for `scene`'s installed cascades' lattices: what a probe capture
     /// between frames is lit by. A frame rendered since and abandoned, and a
     /// scroll no frame has run, do not change them.
-    pub fn lights(&self, scene: &Scene) -> Option<(ProbePlacement, &wgpu::TextureView)> {
-        let (volume, _) = self.committed.as_ref()?;
-        (Some(volume.key) == Key::of(scene))
-            .then(|| (volume.installed.placement(scene.origin()), &volume.probes))
+    pub fn lights(&self, scene: &Scene) -> Option<(Cascades<ProbePlacement>, &wgpu::TextureView)> {
+        let stack = self.committed.as_ref()?;
+        (Some(stack.key) == Key::of(scene)).then(|| {
+            let placements = std::array::from_fn(|cascade| {
+                let volume = stack.volumes[cascade].as_ref()?;
+                Some(volume.installed.placement(scene.origin()))
+            });
+            (placements, &stack.probes)
+        })
     }
 
     /// What lit group 0 binds where no probes light the view.
@@ -196,42 +295,38 @@ impl DynamicGi {
     }
 
     /// Chooses the frame's probes: the committed ones where they are for
-    /// the scene and its placement, else fresh ones, and none while the
-    /// stage does not run.
+    /// the scene and its cascades' lattices, else a stack of each cascade's
+    /// committed probes or fresh ones, and none while the stage does not
+    /// run.
     pub fn prepare(&mut self, device: &wgpu::Device, scene: &Scene, effective: &Effective) {
         #[cfg(feature = "diagnostics")]
         if let Some(observer) = &mut self.observer {
             observer.begin();
         }
-        let (Some(max_rays), Some(key), Some(installed)) =
-            (effective.dynamic_gi, Key::of(scene), scene.dynamic_gi)
-        else {
+        let (Some(max_rays), Some(key)) = (effective.dynamic_gi, Key::of(scene)) else {
             self.rendered = Some(Rendered::Off);
             return;
         };
-        let rendered = match &mut self.committed {
-            Some((volume, _)) if volume.key == key => {
-                // The rays' textures hold nothing from frame to frame.
-                if volume.max_rays != max_rays {
-                    volume.rays = Some(volume.ray_groups(
-                        device,
-                        &self.layouts,
-                        (&self.uniform, &self.moving_bounds),
-                        max_rays,
-                    ));
-                    volume.max_rays = max_rays;
+        let installed = scene.dynamic_gi;
+        let fresh = match &mut self.committed {
+            Some(stack) if stack.key == key => {
+                for volume in stack.volumes.iter_mut().flatten() {
+                    if volume.max_rays != max_rays {
+                        volume.set_max_rays(device, &self.layouts, max_rays);
+                    }
                 }
-                Rendered::Continue(installed)
+                None
             }
-            _ => Rendered::Fresh(Box::new(Volume::new(
+            committed => Some(Box::new(Stack::new(
                 device,
                 &self.layouts,
-                (&self.uniform, &self.moving_bounds),
-                (key, installed),
+                (key, &installed),
+                committed.as_ref(),
                 max_rays,
             ))),
         };
-        self.rendered = Some(rendered);
+        self.rendered_installed = installed;
+        self.rendered = Some(Rendered::On { fresh });
     }
 
     /// After the caller submitted the rendered frame: its probes become the
@@ -248,16 +343,20 @@ impl DynamicGi {
         match self.rendered.take() {
             None => {}
             Some(Rendered::Off) => self.committed = None,
-            Some(Rendered::Continue(installed)) => {
-                if let Some((volume, frames)) = &mut self.committed {
-                    volume.installed = installed;
-                    volume.inputs = inputs;
-                    *frames = frames.wrapping_add(1);
+            Some(Rendered::On { fresh }) => {
+                if let Some(fresh) = fresh {
+                    self.committed = Some(fresh.0);
                 }
-            }
-            Some(Rendered::Fresh(mut volume)) => {
-                volume.inputs = inputs;
-                self.committed = Some((*volume, 0));
+                if let Some(stack) = &mut self.committed {
+                    stack.inputs = inputs;
+                    let installed = self.rendered_installed;
+                    for (volume, installed) in stack.volumes.iter_mut().zip(installed) {
+                        if let (Some(volume), Some(installed)) = (volume, installed) {
+                            volume.installed = installed;
+                            volume.frame = volume.frame.wrapping_add(1);
+                        }
+                    }
+                }
             }
         }
     }
@@ -267,30 +366,36 @@ impl DynamicGi {
         let Some(max_rays) = ctx.effective.dynamic_gi else {
             return;
         };
-        // The whole spacings the volume has moved since the committed frame.
-        let (volume, frame, installed, scrolled) = match (&self.rendered, &self.committed) {
-            (Some(Rendered::Fresh(volume)), _) => (&**volume, 0, volume.installed, I64Vec3::ZERO),
-            (Some(Rendered::Continue(installed)), Some((volume, frames))) => (
-                volume,
-                frames.wrapping_add(1),
-                *installed,
-                installed.scroll - volume.installed.scroll,
-            ),
-            _ => return,
+        let Self {
+            layouts,
+            pipelines,
+            trace,
+            moving,
+            committed,
+            rendered,
+            rendered_installed: installed,
+            rendered_inputs,
+            ..
+        } = self;
+        let Some(Rendered::On { fresh }) = &*rendered else {
+            return;
         };
-        let Some(rays) = volume.rays.as_ref() else {
+        let Some(stack) = fresh
+            .as_deref()
+            .map(|fresh| &fresh.0)
+            .or(committed.as_ref())
+        else {
             return;
         };
         let lit = LitConstants::of(ctx.scene);
         // Both sets are asked for before a planning pass that lacks one
         // leaves the update out.
-        let pipelines = self.pipelines.get(ctx.compiler, "dynamic GI", || {
-            let layouts = self.layouts.clone();
+        let pipelines = pipelines.get(ctx.compiler, "dynamic GI", || {
+            let layouts = layouts.clone();
             move |creator: &Creator<'_>| Pipelines::new(creator, &layouts)
         });
-        let trace = self.trace.get_or_insert_with(|| {
-            Trace::new(&self.layouts, &ctx.bindings.lit, &ctx.bindings.scene)
-        });
+        let trace = trace
+            .get_or_insert_with(|| Trace::new(layouts, &ctx.bindings.lit, &ctx.bindings.scene));
         let form = trace.pipeline((ctx.device, ctx.compiler), lit, ctx.hardware_rays);
         let (Some(pipelines), Some(form)) = (pipelines, form) else {
             return;
@@ -299,120 +404,183 @@ impl DynamicGi {
         let mut observer = observe::Observer::for_frame(
             &mut self.observer,
             &mut trace.paths,
-            &self.layouts.trace,
+            &layouts.trace,
             ctx,
             (lit, form),
         );
-        let ProbePlacement {
-            volume: placement,
-            scroll,
-        } = installed.placement(ctx.scene.origin());
-        // A move of a whole lattice or more clears every probe.
-        let probes = I64Vec3::from_array(placement.probes.map(i64::from));
-        let scrolled = scrolled.clamp(-probes, probes).as_ivec3();
-        let camera = ctx.input.camera;
-        let uniform = VolumeUniform {
-            origin: placement.origin.to_array(),
-            max_distance: placement.spacing.max_element() * MAX_DISTANCE_SPACINGS,
-            spacing: placement.spacing.to_array(),
-            max_rays,
-            probes: placement.probes,
-            probe_count: volume::probe_count(placement.probes) as u32,
-            rotation: rotation(frame).to_cols_array_2d().map(|column| {
-                let [x, y, z] = column;
-                [x, y, z, 0.]
-            }),
-            frustum: frustum(camera.projection * camera.view),
-            eye: camera.eye.to_array(),
-            frame,
-            rays: 0,
-            budget: budget(max_rays),
-            traced: 0,
-            padding: 0,
-            scroll,
-            padding_scroll: 0,
-            scrolled: scrolled.to_array(),
-            moving_count: 0,
-            changed: 0,
-            padding_changed: [0; 3],
-        };
-        moving_bounds(ctx.scene, &placement, camera.eye, &mut self.moving);
-        let bounds = &self.moving.bounds;
         let inputs = Inputs::of(ctx, max_rays);
-        let trace_group = trace.paths.group(
-            ctx.device,
-            ctx.hardware_rays,
-            &[
-                (0, self.uniform.as_entire_binding()),
-                (1, wgpu::BindingResource::TextureView(&rays.list)),
-                (2, wgpu::BindingResource::TextureView(&rays.results)),
-            ],
-        );
-        let changes = inputs.changes(match (&self.rendered, &self.committed) {
-            (Some(Rendered::Continue(_)), Some((volume, _))) => volume.inputs.as_ref(),
-            _ => None,
+        // A stack made for this frame restarts every cascade's convergence:
+        // one that starts or leaves changes the light the others' hits take.
+        let changes = inputs.changes(match fresh {
+            None => stack.inputs.as_ref(),
+            Some(_) => None,
         });
-        let changed = changes.any();
-        self.rendered_inputs = Some(inputs);
-        let uniform = VolumeUniform {
-            moving_count: bounds.len() as u32,
-            changed: u32::from(changed),
-            ..uniform
-        };
-        if !bounds.is_empty() {
-            crate::counters::write_buffer(
-                ctx.queue,
-                &self.moving_bounds,
-                0,
-                bytemuck::cast_slice(bounds),
-            );
-        }
-        crate::counters::write_buffer(ctx.queue, &self.uniform, 0, bytemuck::bytes_of(&uniform));
-        let probes = dispatch(uniform.probe_count);
+        *rendered_inputs = Some(inputs);
+        let camera = ctx.input.camera;
+        let count = installed.iter().flatten().count();
+        // Each cascade the frame runs: its volume, its uniform and its
+        // trace's group 3.
+        let cascades: Cascades<(&Volume, VolumeUniform, wgpu::BindGroup)> =
+            std::array::from_fn(|cascade| {
+                let (volume, installed) = (stack.volumes[cascade].as_ref()?, installed[cascade]?);
+                let ProbePlacement {
+                    volume: placement,
+                    scroll,
+                    ..
+                } = installed.placement(ctx.scene.origin());
+                // The whole spacings the volume has moved since the last
+                // frame that ran it; a move of a whole lattice or more
+                // clears every probe.
+                let probes = I64Vec3::from_array(placement.probes.map(i64::from));
+                let scrolled = (installed.scroll - volume.installed.scroll)
+                    .clamp(-probes, probes)
+                    .as_ivec3();
+                moving_bounds(ctx.scene, &placement, camera.eye, moving);
+                let uniform = VolumeUniform {
+                    origin: placement.origin.to_array(),
+                    max_distance: placement.spacing.max_element() * MAX_DISTANCE_SPACINGS,
+                    spacing: placement.spacing.to_array(),
+                    max_rays,
+                    probes: placement.probes,
+                    probe_count: volume::probe_count(placement.probes) as u32,
+                    rotation: rotation(volume.frame).to_cols_array_2d().map(|column| {
+                        let [x, y, z] = column;
+                        [x, y, z, 0.]
+                    }),
+                    frustum: frustum(camera.projection * camera.view),
+                    eye: camera.eye.to_array(),
+                    frame: volume.frame,
+                    rays: 0,
+                    budget: budget_part(max_rays, cascade, count),
+                    traced: 0,
+                    carried: 0,
+                    scroll,
+                    cascade: cascade as u32,
+                    scrolled: scrolled.to_array(),
+                    moving_count: moving.bounds.len() as u32,
+                    changed: u32::from(changes.any()),
+                    padding_changed: [0; 3],
+                    settled: [1; DYNAMIC_GI_MAX_CASCADES],
+                };
+                let buffers = &volume.buffers;
+                if !moving.bounds.is_empty() {
+                    crate::counters::write_buffer(
+                        ctx.queue,
+                        &buffers.moving_bounds,
+                        0,
+                        bytemuck::cast_slice(&moving.bounds),
+                    );
+                }
+                crate::counters::write_buffer(
+                    ctx.queue,
+                    &buffers.uniform,
+                    0,
+                    bytemuck::bytes_of(&uniform),
+                );
+                let trace_group = trace
+                    .paths
+                    .group_at(
+                        ctx.device,
+                        ctx.hardware_rays,
+                        cascade,
+                        &[
+                            (0, buffers.uniform.as_entire_binding()),
+                            (1, wgpu::BindingResource::TextureView(&volume.rays.list)),
+                            (2, wgpu::BindingResource::TextureView(&volume.rays.results)),
+                        ],
+                    )
+                    .clone();
+                Some((volume, uniform, trace_group))
+            });
         let timing = ctx.timing;
         let encoder = &mut *ctx.encoder;
-        encoder.clear_buffer(&volume.allocation, 0, None);
-        encoder.clear_buffer(&volume.convergence, 0, Some(CONVERGENCE_SUMS));
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("dynamic GI allocation"),
-                timestamp_writes: timing.and_then(|t| t.compute_pass("dynamic GI allocation")),
-            });
-            if scrolled != IVec3::ZERO {
-                pass.set_bind_group(0, &rays.update, &[]);
-                pass.set_pipeline(&pipelines.scroll);
-                pass.dispatch_workgroups(uniform.probe_count.div_ceil(64), 1, 1);
+        // A stack made for this frame takes the probes that continue from
+        // the committed one's layers.
+        if let (Some(fresh), Some(committed)) = (fresh, committed.as_ref()) {
+            for (cascade, (from, volume)) in fresh.1.iter().zip(&stack.volumes).enumerate() {
+                let (Some(from), Some(volume)) = (from, volume) else {
+                    continue;
+                };
+                encoder.copy_texture_to_texture(
+                    committed.layer(*from),
+                    stack.layer(cascade as u32),
+                    volume.extent(),
+                );
             }
-            pass.set_bind_group(0, &rays.allocate, &[]);
-            pass.set_pipeline(&pipelines.rank);
-            pass.dispatch_workgroups(uniform.probe_count.div_ceil(64), 1, 1);
-            pass.set_pipeline(&pipelines.threshold);
-            pass.dispatch_workgroups(1, 1, 1);
-            let claims = dispatch(uniform.probe_count.div_ceil(CLAIM_THREADS));
-            pass.set_pipeline(&pipelines.claim_sums);
-            pass.dispatch_workgroups(claims[0], claims[1], 1);
-            pass.set_pipeline(&pipelines.claim);
-            pass.dispatch_workgroups(claims[0], claims[1], 1);
-            pass.set_pipeline(&pipelines.allocate);
-            pass.dispatch_workgroups(probes[0], probes[1], 1);
-            pass.set_pipeline(&pipelines.prepare_trace);
-            pass.dispatch_workgroups(1, 1, 1);
         }
-        encoder.copy_buffer_to_buffer(
-            &volume.allocation,
-            ALLOCATION_RAYS,
-            &self.uniform,
-            UNIFORM_RAYS,
-            4,
-        );
-        encoder.copy_buffer_to_buffer(
-            &volume.allocation,
-            ALLOCATION_TRACED,
-            &self.uniform,
-            UNIFORM_TRACED,
-            4,
-        );
-        {
+        // Whether each other cascade had settled in the last frame, before
+        // this frame's allocations are cleared.
+        for (cascade, (volume, ..)) in cascades.iter().flatten().enumerate() {
+            for (other, (settled, ..)) in cascades.iter().flatten().enumerate() {
+                if other != cascade {
+                    encoder.copy_buffer_to_buffer(
+                        &settled.buffers.allocation,
+                        ALLOCATION_SETTLED,
+                        &volume.buffers.uniform,
+                        UNIFORM_SETTLED + 4 * other as u64,
+                        4,
+                    );
+                }
+            }
+        }
+        for (volume, ..) in cascades.iter().flatten() {
+            encoder.clear_buffer(&volume.buffers.allocation, 0, None);
+            encoder.clear_buffer(&volume.buffers.convergence, 0, Some(CONVERGENCE_SUMS));
+        }
+        // The allocations, from the coarsest cascade, each taking what the
+        // coarser ones left of the frame's budget.
+        for cascade in (0..count).rev() {
+            let Some((volume, uniform, _)) = &cascades[cascade] else {
+                continue;
+            };
+            let (buffers, rays) = (&volume.buffers, &volume.rays);
+            let probes = dispatch(uniform.probe_count);
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("dynamic GI allocation"),
+                    timestamp_writes: timing.and_then(|t| t.compute_pass("dynamic GI allocation")),
+                });
+                if IVec3::from_array(uniform.scrolled) != IVec3::ZERO {
+                    pass.set_bind_group(0, &rays.update, &[]);
+                    pass.set_pipeline(&pipelines.scroll);
+                    pass.dispatch_workgroups(uniform.probe_count.div_ceil(64), 1, 1);
+                }
+                pass.set_bind_group(0, &rays.allocate, &[]);
+                pass.set_pipeline(&pipelines.rank);
+                pass.dispatch_workgroups(uniform.probe_count.div_ceil(64), 1, 1);
+                pass.set_pipeline(&pipelines.threshold);
+                pass.dispatch_workgroups(1, 1, 1);
+                let claims = dispatch(uniform.probe_count.div_ceil(CLAIM_THREADS));
+                pass.set_pipeline(&pipelines.claim_sums);
+                pass.dispatch_workgroups(claims[0], claims[1], 1);
+                pass.set_pipeline(&pipelines.claim);
+                pass.dispatch_workgroups(claims[0], claims[1], 1);
+                pass.set_pipeline(&pipelines.allocate);
+                pass.dispatch_workgroups(probes[0], probes[1], 1);
+                pass.set_pipeline(&pipelines.prepare_trace);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            for (from, to) in [
+                (ALLOCATION_RAYS, UNIFORM_RAYS),
+                (ALLOCATION_TRACED, UNIFORM_TRACED),
+            ] {
+                encoder.copy_buffer_to_buffer(&buffers.allocation, from, &buffers.uniform, to, 4);
+            }
+            if let Some((finer, ..)) = cascade
+                .checked_sub(1)
+                .and_then(|finer| cascades[finer].as_ref())
+            {
+                encoder.copy_buffer_to_buffer(
+                    &buffers.allocation,
+                    ALLOCATION_LEFT,
+                    &finer.buffers.uniform,
+                    UNIFORM_CARRIED,
+                    4,
+                );
+            }
+        }
+        for cascade in cascades.iter().flatten() {
+            let (volume, _, trace_group) = cascade;
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("dynamic GI rays"),
                 timestamp_writes: timing.and_then(|t| t.compute_pass("dynamic GI rays")),
@@ -424,23 +592,29 @@ impl DynamicGi {
             );
             #[cfg(feature = "diagnostics")]
             if let Some(observer) = observer.as_deref_mut() {
-                observer.bind_trace(ctx.device, &mut pass, lit, rays);
+                observer.bind_trace(
+                    ctx.device,
+                    &mut pass,
+                    lit,
+                    (cascade.1.cascade as usize, &volume.rays),
+                );
             }
             pass.set_bind_group(0, ctx.bindings.volume_lit(), &[]);
             pass.set_bind_group(1, &ctx.scene.scene_group, &[]);
             pass.set_bind_group(3, trace_group, &[]);
-            pass.dispatch_workgroups_indirect(&volume.allocation, 0);
+            pass.dispatch_workgroups_indirect(&volume.buffers.allocation, 0);
         }
-        {
+        for (volume, ..) in cascades.iter().flatten() {
+            let allocation = &volume.buffers.allocation;
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("dynamic GI blend"),
                 timestamp_writes: timing.and_then(|t| t.compute_pass("dynamic GI blend")),
             });
-            pass.set_bind_group(0, &rays.update, &[]);
+            pass.set_bind_group(0, &volume.rays.update, &[]);
             pass.set_pipeline(&pipelines.update_irradiance);
-            pass.dispatch_workgroups_indirect(&volume.allocation, ALLOCATION_BLEND_GROUPS);
+            pass.dispatch_workgroups_indirect(allocation, ALLOCATION_BLEND_GROUPS);
             pass.set_pipeline(&pipelines.update_depth);
-            pass.dispatch_workgroups_indirect(&volume.allocation, ALLOCATION_BLEND_GROUPS);
+            pass.dispatch_workgroups_indirect(allocation, ALLOCATION_BLEND_GROUPS);
             pass.set_pipeline(&pipelines.settle);
             pass.dispatch_workgroups(1, 1, 1);
         }
@@ -449,19 +623,27 @@ impl DynamicGi {
             observer.observe(
                 ctx.device,
                 encoder,
-                (&self.uniform, rays, volume),
-                observe::Frame {
-                    number: self.finished,
-                    probes: uniform.probe_count,
-                    changes,
-                    scrolled: uniform.scrolled,
-                    moving_bounds: uniform.moving_count,
-                },
+                cascades.each_ref().map(|cascade| {
+                    cascade.as_ref().map(|(volume, uniform, _)| {
+                        (
+                            *volume,
+                            observe::Frame {
+                                number: self.finished,
+                                cascade: uniform.cascade,
+                                probes: uniform.probe_count,
+                                changes,
+                                scrolled: uniform.scrolled,
+                                moving_bounds: uniform.moving_count,
+                            },
+                        )
+                    })
+                }),
             );
         }
     }
 
-    /// The observed frames read back since the last call, oldest first.
+    /// The observed frames read back since the last call, oldest first,
+    /// each frame's cascades finest first.
     #[cfg(feature = "diagnostics")]
     pub fn take_reports(
         &mut self,
@@ -475,95 +657,119 @@ impl DynamicGi {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 impl DynamicGi {
-    /// The rays the last frame that ran the stage traced.
-    pub fn test_traced_rays(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> u32 {
-        let volume = match (&self.rendered, &self.committed) {
-            (Some(Rendered::Fresh(volume)), _) => volume,
-            (_, Some((volume, _))) => volume,
-            _ => return 0,
+    /// Cascade `cascade`'s volume in the last frame that ran the stage.
+    fn test_volume(&self, cascade: usize) -> Option<&Volume> {
+        let stack = match &self.rendered {
+            Some(Rendered::On {
+                fresh: Some(fresh), ..
+            }) => &fresh.0,
+            _ => self.committed.as_ref()?,
         };
-        crate::test_support::read_words(device, queue, &volume.allocation)
+        stack.volumes[cascade].as_ref()
+    }
+
+    /// The rays the last frame that ran the stage traced for `cascade`.
+    pub fn test_traced_rays(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cascade: usize,
+    ) -> u32 {
+        let Some(volume) = self.test_volume(cascade) else {
+            return 0;
+        };
+        crate::test_support::read_words(device, queue, &volume.buffers.allocation)
             [(ALLOCATION_RAYS / 4) as usize]
     }
 
-    /// Whether the last frame that ran the stage paused the volume.
-    pub fn test_paused(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
-        let volume = match (&self.rendered, &self.committed) {
-            (Some(Rendered::Fresh(volume)), _) => volume,
-            (_, Some((volume, _))) => volume,
-            _ => return false,
+    /// Whether the last frame that ran the stage paused `cascade`.
+    pub fn test_paused(&self, device: &wgpu::Device, queue: &wgpu::Queue, cascade: usize) -> bool {
+        let Some(volume) = self.test_volume(cascade) else {
+            return false;
         };
-        crate::test_support::read_words(device, queue, &volume.allocation)
+        crate::test_support::read_words(device, queue, &volume.buffers.allocation)
             [std::mem::offset_of!(buffers::Allocation, paused) / 4]
             != 0
     }
 
-    /// The rays each probe traced beside its fixed rays in the last frame
-    /// that ran the stage, by its stored index: none off its turn.
-    pub fn test_probe_rays(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u32> {
-        let volume = match (&self.rendered, &self.committed) {
-            (Some(Rendered::Fresh(volume)), _) => volume,
-            (_, Some((volume, _))) => volume,
-            _ => return Vec::new(),
+    /// The rays each probe of `cascade` traced beside its fixed rays in the
+    /// last frame that ran the stage, by its stored index: none off its
+    /// turn.
+    pub fn test_probe_rays(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cascade: usize,
+    ) -> Vec<u32> {
+        let Some(volume) = self.test_volume(cascade) else {
+            return Vec::new();
         };
         let count = volume::probe_count(volume.installed.probes) as usize;
-        crate::test_support::read_words(device, queue, &volume.ray_counts)[..count].to_vec()
+        crate::test_support::read_words(device, queue, &volume.buffers.ray_counts)[..count].to_vec()
     }
 
-    /// What the probes hold after the last frame that ran the stage, each
-    /// resource's words by its name: the probe texture every view samples,
-    /// the blends' history, the probes' states, the rays each traced and
-    /// their results.
+    /// What `cascade`'s probes hold after the last frame that ran the
+    /// stage, each resource's words by its name: its layer of the probe
+    /// texture every view samples, the blends' history, the probes' states,
+    /// the rays each traced and their results.
     pub fn test_state(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        cascade: usize,
     ) -> Vec<(&'static str, Vec<u32>)> {
-        let volume = match (&self.rendered, &self.committed) {
-            (Some(Rendered::Fresh(volume)), _) => volume,
-            (_, Some((volume, _))) => volume,
-            _ => return Vec::new(),
+        let Some(volume) = self.test_volume(cascade) else {
+            return Vec::new();
         };
         let words = |buffer| crate::test_support::read_words(device, queue, buffer);
-        let probes = crate::test_support::read(device, queue, volume.probes.texture(), 8);
-        let mut state = vec![
-            ("probe texture", bytemuck::pod_collect_to_vec(&probes)),
-            ("irradiance estimators", words(&volume.variance)),
-            ("depth moments", words(&volume.depth_history)),
-            ("probe states", words(&volume.probe_states)),
-            ("ray counts", words(&volume.ray_counts)),
-        ];
-        if let Some(rays) = &volume.rays {
-            let results = crate::test_support::read(device, queue, rays.results.texture(), 16);
-            state.push(("ray results", bytemuck::pod_collect_to_vec(&results)));
-        }
-        state
+        // The texture's layers follow one another.
+        let texture = volume.probes.texture();
+        let layers = crate::test_support::read(device, queue, texture, 8);
+        let layer = layers.len() / texture.size().depth_or_array_layers as usize;
+        let probes = &layers[cascade * layer..][..layer];
+        let buffers = &volume.buffers;
+        let results = crate::test_support::read(device, queue, volume.rays.results.texture(), 16);
+        vec![
+            ("probe texture", bytemuck::pod_collect_to_vec(probes)),
+            ("irradiance estimators", words(&buffers.variance)),
+            ("depth moments", words(&buffers.depth_history)),
+            ("probe states", words(&buffers.probe_states)),
+            ("ray counts", words(&buffers.ray_counts)),
+            ("ray results", bytemuck::pod_collect_to_vec(&results)),
+        ]
     }
 
-    /// Each probe's share of back faces (`DdgiProbe::backfaces`), by its
-    /// stored index, after the last frame that ran the stage.
-    pub fn test_backface_shares(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<f32> {
-        let volume = match (&self.rendered, &self.committed) {
-            (Some(Rendered::Fresh(volume)), _) => volume,
-            (_, Some((volume, _))) => volume,
-            _ => return Vec::new(),
+    /// Each probe of `cascade`'s share of back faces
+    /// (`DdgiProbe::backfaces`), by its stored index, after the last frame
+    /// that ran the stage.
+    pub fn test_backface_shares(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cascade: usize,
+    ) -> Vec<f32> {
+        let Some(volume) = self.test_volume(cascade) else {
+            return Vec::new();
         };
-        crate::test_support::read_words(device, queue, &volume.probe_states)
+        crate::test_support::read_words(device, queue, &volume.buffers.probe_states)
             .chunks_exact(4)
             .map(|state| f32::from_bits(state[2]))
             .collect()
     }
 
-    /// Each probe's relocated offset from its rest position
+    /// Each probe of `cascade`'s relocated offset from its rest position
     /// (`DdgiProbe::offset`), in half spacings, by its stored index, after
     /// the last frame that ran the stage.
-    pub fn test_offsets(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<[f32; 3]> {
-        let volume = match (&self.rendered, &self.committed) {
-            (Some(Rendered::Fresh(volume)), _) => volume,
-            (_, Some((volume, _))) => volume,
-            _ => return Vec::new(),
+    pub fn test_offsets(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cascade: usize,
+    ) -> Vec<[f32; 3]> {
+        let Some(volume) = self.test_volume(cascade) else {
+            return Vec::new();
         };
-        crate::test_support::read_words(device, queue, &volume.probe_states)
+        crate::test_support::read_words(device, queue, &volume.buffers.probe_states)
             .chunks_exact(4)
             .map(|state| {
                 let bytes: &[u8] = bytemuck::cast_slice(&state[..2]);
@@ -593,6 +799,10 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod allocation_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod cascade_sample_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod cascade_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod sample_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]

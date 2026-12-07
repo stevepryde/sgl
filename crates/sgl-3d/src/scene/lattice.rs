@@ -1,6 +1,7 @@
 //! Where a position lies on a volume's lattice: the one rule by which the
-//! dynamic GI volume and the irradiance volume tell a scroll from another
-//! placement, and the irradiance volume places a region it is written.
+//! irradiance volume tells a scroll from another placement and places a
+//! region it is written, and the lattice point a dynamic GI volume scrolls
+//! to.
 
 use glam::{DVec3, I64Vec3, Vec3};
 
@@ -23,4 +24,10 @@ pub(crate) fn steps(origin: DVec3, step: Vec3, at: DVec3, given: Vec3) -> Option
         .cmple(tolerance)
         .all()
         .then(|| nearest.as_i64vec3())
+}
+
+/// The whole steps of `step` from a lattice's `origin` to the lattice point
+/// nearest `at`: within half a step of it on each axis.
+pub(crate) fn nearest(origin: DVec3, step: Vec3, at: DVec3) -> I64Vec3 {
+    ((at - origin) / step.as_dvec3()).round().as_i64vec3()
 }

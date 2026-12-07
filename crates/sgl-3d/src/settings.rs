@@ -275,8 +275,8 @@ impl FogQuality {
     }
 }
 
-/// Dynamic diffuse GI from the scene's volume of probes
-/// (`Scene::set_dynamic_gi_volume`), Wicked Engine's DDGI: the most rays
+/// Dynamic diffuse GI from the scene's volumes of probes
+/// (`Scene::set_dynamic_gi_volumes`), Wicked Engine's DDGI: the most rays
 /// each probe traces a frame. A probe whose light has settled traces a few
 /// whatever the tier; one whose light changes traces up to the most, and so
 /// settles faster and with less noise at High. Off traces none, and

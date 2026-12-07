@@ -881,10 +881,8 @@ fn rust_mirrors_match_wgsl_layouts() {
                 animation_phase,
                 shadow_softness,
                 lightmap_chart,
-                dynamic_gi_origin,
-                dynamic_gi_spacing,
-                dynamic_gi_probes,
-                dynamic_gi_scroll,
+                dynamic_gi_cascades,
+                dynamic_gi_cascade_count,
                 irradiance_volume_origin,
                 irradiance_volume_cell_size,
                 irradiance_volume_cells,
@@ -1005,6 +1003,7 @@ fn rust_mirrors_match_wgsl_layouts() {
     .chain(crate::stages::motion_blur::mirrors())
     .chain(super::motion_tiles::mirrors())
     .chain(crate::stages::fog::mirrors())
+    .chain(super::dynamic_gi::mirrors())
     .chain(crate::stages::dynamic_gi::mirrors())
     .chain(crate::stages::fog::volume_froxels::mirrors())
     .chain(super::fog::mirrors())

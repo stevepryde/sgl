@@ -73,13 +73,17 @@ pub struct ViewTime {
     pub encode_ms: f64,
 }
 
-/// One frame of the dynamic GI stage, observed (`Diagnostics::dynamic_gi`,
-/// `Renderer::take_dynamic_gi_reports`). A probe's rays are those its
-/// irradiance takes; its fixed rays classify it.
+/// One cascade's frame of the dynamic GI stage, observed
+/// (`Diagnostics::dynamic_gi`, `Renderer::take_dynamic_gi_reports`): an
+/// observed frame brings one for each of the scene's dynamic GI volumes. A
+/// probe's rays are those its irradiance takes; its fixed rays classify it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DynamicGiReport {
     /// The frame's number: the frames the renderer finished before it.
     pub frame: u64,
+    /// Which of the scene's dynamic GI volumes it reports, the finest
+    /// being 0.
+    pub cascade: u32,
     /// The observed frames skipped since the last report, while 8 frames'
     /// readbacks waited to be taken; none where reports are taken each
     /// frame once its work has completed.
@@ -115,9 +119,9 @@ pub struct DynamicGiReport {
     /// visits (AR-12), or at a link that does not lead forward, and so
     /// reported a miss.
     pub exhausted_queries: u32,
-    /// Whether the volume paused, tracing nothing, having converged while
-    /// what its light follows held still, and whether it has converged
-    /// after the frame.
+    /// Whether the volume paused, tracing nothing, every volume having
+    /// converged while what their light follows held still, and whether it
+    /// has converged after the frame.
     pub paused: bool,
     pub converged: bool,
     /// What its light follows that changed since the last frame that ran

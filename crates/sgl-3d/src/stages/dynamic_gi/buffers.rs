@@ -27,13 +27,14 @@ pub(super) struct VolumeUniform {
     pub rays: u32,
     pub budget: u32,
     pub traced: u32,
-    pub padding: u32,
+    pub carried: u32,
     pub scroll: [u32; 3],
-    pub padding_scroll: u32,
+    pub cascade: u32,
     pub scrolled: [i32; 3],
     pub moving_count: u32,
     pub changed: u32,
     pub padding_changed: [u32; 3],
+    pub settled: [u32; crate::DYNAMIC_GI_MAX_CASCADES],
 }
 
 /// `DdgiBounds` in common.wgsl.
@@ -55,8 +56,9 @@ pub(super) const MOST_MOVING_BOUNDS: u32 = 256;
 /// trace's indirect dispatch and ray count, the blends' dispatch and the
 /// count of probes that trace, the starting probes' words and rays, whether
 /// the volume paused, the stride the frame's periods take, the rays the
-/// turns and the shortened turns may take, the blended probes' requests
-/// under each stride and the starting probes' bins; then, past this, each
+/// turns and the shortened turns may take, the rays of its budget the frame
+/// left, whether it has settled, the blended probes' requests under each
+/// stride and the starting probes' bins; then, past this, each
 /// block of `CLAIM_THREADS` probes' claims (`allocation_bytes`). The trace
 /// and the blends read the counts in the volume's uniform.
 #[repr(C)]
@@ -73,15 +75,19 @@ pub(super) struct Allocation {
     pub stride: u32,
     pub turn_room: u32,
     pub spare: u32,
+    pub left: u32,
+    pub settled: u32,
     pub demand: [u32; STRIDES as usize],
     pub bins: [u32; RAMP_BINS as usize],
     /// To the claims' four-word alignment.
-    pub padding_claims: u32,
+    pub padding_claims: [u32; 3],
 }
 pub(super) const ALLOCATION_RAYS: u64 = std::mem::offset_of!(Allocation, rays) as u64;
 pub(super) const ALLOCATION_BLEND_GROUPS: u64 =
     std::mem::offset_of!(Allocation, blend_groups) as u64;
 pub(super) const ALLOCATION_TRACED: u64 = std::mem::offset_of!(Allocation, traced) as u64;
+pub(super) const ALLOCATION_LEFT: u64 = std::mem::offset_of!(Allocation, left) as u64;
+pub(super) const ALLOCATION_SETTLED: u64 = std::mem::offset_of!(Allocation, settled) as u64;
 /// Probes to a block of the claim, each workgroup's (`DDGI_CLAIM_THREADS`).
 pub(super) const CLAIM_THREADS: u32 = 256;
 
@@ -147,13 +153,25 @@ const _: () = {
 /// rays, and more farther out, where a probe starts with fewer.
 pub(super) const BUDGET_PROBES: u32 = 128;
 
-/// The frame's most rays, fixed rays included, at the tier's `max_rays`:
-/// the ray list holds them.
+/// The frame's most rays, fixed rays included, at the tier's `max_rays`,
+/// which the scene's cascades share: a cascade's ray list holds them.
 pub(super) fn budget(max_rays: u32) -> u32 {
     max_rays * BUDGET_PROBES
 }
+
+/// Cascade `cascade` of `count`'s own part of the frame's budget, which no
+/// other cascade takes: half of it the finest's, half of what remains each
+/// coarser one's, and the last's the same as the one before it, so they sum
+/// to the budget and one cascade alone has all of it. A cascade also takes
+/// what the coarser ones left of theirs (`VolumeUniform::carried`), so the
+/// finest, about the camera, has the most and none waits on another.
+pub(super) fn budget_part(max_rays: u32, cascade: usize, count: usize) -> u32 {
+    budget(max_rays) >> (cascade + 1).min(count - 1)
+}
 pub(super) const UNIFORM_RAYS: u64 = std::mem::offset_of!(VolumeUniform, rays) as u64;
 pub(super) const UNIFORM_TRACED: u64 = std::mem::offset_of!(VolumeUniform, traced) as u64;
+pub(super) const UNIFORM_CARRIED: u64 = std::mem::offset_of!(VolumeUniform, carried) as u64;
+pub(super) const UNIFORM_SETTLED: u64 = std::mem::offset_of!(VolumeUniform, settled) as u64;
 
 /// The layouts this module mirrors.
 #[cfg(test)]
@@ -178,10 +196,13 @@ pub(super) fn mirrors() -> Vec<crate::shading::layout_tests::Mirror> {
                 rays,
                 budget,
                 traced,
+                carried,
                 scroll,
+                cascade,
                 scrolled,
                 moving_count,
                 changed,
+                settled,
             ]
         ),
         mirror!(
@@ -223,6 +244,8 @@ pub(super) fn mirrors() -> Vec<crate::shading::layout_tests::Mirror> {
                 stride,
                 turn_room,
                 spare,
+                left,
+                settled,
                 demand,
                 bins,
             ]

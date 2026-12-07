@@ -476,9 +476,11 @@ them through unrefracted. A probe captured on an
   which its sky visibility lets through; the visibility darkens the sky's
   share of their environment specular too.
   [Irradiance volume](../README.md#irradiance-volume).
-- **Dynamic diffuse GI** (on the `Extended` binding tier): a volume of
-  probes the game places (`Scene::set_dynamic_gi_volume`,
-  `DynamicGiVolume`), kept up by rays
+- **Dynamic diffuse GI** (on the `Extended` binding tier): up to four
+  volumes of probes the game places, finest first
+  (`Scene::set_dynamic_gi_volumes`, `DynamicGiVolume`): a surface takes the
+  finest that reaches it and fades to the next over its outermost cells.
+  They are kept up by rays
   through the scene (Wicked Engine's DDGI), near probes every frame and far
   ones in turn, within a per-frame budget of rays: coloured bounce light
   from the frame's and the scene's lights, emitters and the sky, shadowed
@@ -486,9 +488,11 @@ them through unrefracted. A probe captured on an
   and on moving instances in place of their ambient cubes and the frame's
   ambient, fading out over one spacing past the volume. The probes also
   record how much sky they see, which darkens the sky's share of those
-  surfaces' environment specular in shade and enclosed spaces. A new placement
-  starts its probes over a few frames, nearest the camera first; one moved
-  by whole spacings scrolls, keeping the probes that stay. Probes inside
+  surfaces' environment specular in shade and enclosed spaces. A new volume
+  starts its probes over a few frames, nearest the camera first; one given
+  again at another origin scrolls by whole spacings to the nearest points of
+  its lattice, keeping the probes that stay, and its fade to the next volume
+  follows the origin given, so it follows a camera without a step. Probes inside
   geometry or behind walls light nothing and cost little; those with no
   surface near them light moving instances alone. A sparse turn keeps
   unobserved texels' light and depth history; fresh depth texels start open.
@@ -712,7 +716,7 @@ size, and record counts must fit `u32`.
   `View::diagnostic_target` (among its targets `Antialiased`, the linear
   HDR scene as antialiasing leaves it), `take_frame_probe_reports`,
   `diagnostic_draws` and `diagnostic_view_times`, and
-  `Renderer::take_dynamic_gi_reports` (`Diagnostics::dynamic_gi`: the dynamic GI
+  `Renderer::take_dynamic_gi_reports` (`Diagnostics::dynamic_gi`: each dynamic GI
   volume's probes, rays, BVH visits and budget stride, by frame) return what
   they observed; `diagnostics::read_async` reads a target back (natively
   also blocking, `diagnostics::read`), and `diagnostics::read_map_async` a

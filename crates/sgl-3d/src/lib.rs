@@ -22,7 +22,7 @@ pub use content::baked_specular_probe::{
     BakedSpecularProbe, ProbeError, SpecularProbeBox, SpecularProbeRadiance, SpecularProbeTexels,
 };
 pub use content::decal::Decal;
-pub use content::dynamic_gi::DynamicGiVolume;
+pub use content::dynamic_gi::{DYNAMIC_GI_MAX_CASCADES, DynamicGiVolume};
 pub use content::hdr_effect::HdrEffect;
 pub use content::identity::{
     DecalId, DecalImageId, EnvironmentId, HdrEffectId, InstanceId, LightId, LiveSpecularProbeId,

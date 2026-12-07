@@ -1187,14 +1187,22 @@ impl Level {
                 }],
             )
             .unwrap();
+        // Two cascades.
         scene
-            .set_dynamic_gi_volume(
+            .set_dynamic_gi_volumes(
                 device,
-                Some(crate::DynamicGiVolume {
-                    origin: Vec3::splat(-3.),
-                    spacing: Vec3::splat(2.),
-                    probes: [4, 4, 4],
-                }),
+                &[
+                    crate::DynamicGiVolume {
+                        origin: Vec3::splat(-2.),
+                        spacing: Vec3::ONE,
+                        probes: [5; 3],
+                    },
+                    crate::DynamicGiVolume {
+                        origin: Vec3::splat(-3.),
+                        spacing: Vec3::splat(2.),
+                        probes: [4, 4, 4],
+                    },
+                ],
             )
             .unwrap();
         // A live probe among the cubes, which the guard refreshes after its

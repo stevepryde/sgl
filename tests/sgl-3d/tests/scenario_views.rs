@@ -554,13 +554,13 @@ fn place_lit_card(rig: &mut Rig, id: InstanceId, frame: u32) {
 /// A dynamic GI volume of 18 probes over the lit stage.
 fn add_volume(rig: &mut Rig) {
     rig.scene
-        .set_dynamic_gi_volume(
+        .set_dynamic_gi_volumes(
             &rig.gpu.device,
-            Some(DynamicGiVolume {
+            &[DynamicGiVolume {
                 origin: Vec3::new(-3., -0.4, -7.),
                 spacing: Vec3::splat(3.),
                 probes: [3, 2, 3],
-            }),
+            }],
         )
         .expect("a dynamic GI volume");
 }

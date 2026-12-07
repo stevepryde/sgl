@@ -771,13 +771,13 @@ fn the_volume_lights_receivers_below_charts_and_above_dynamic_gi_and_ambient_cub
             .unwrap();
     }
     scene
-        .set_dynamic_gi_volume(
+        .set_dynamic_gi_volumes(
             &device,
-            Some(DynamicGiVolume {
+            &[DynamicGiVolume {
                 origin: Vec3::splat(-3.),
                 spacing: Vec3::splat(2.),
                 probes: [4, 4, 4],
-            }),
+            }],
         )
         .unwrap();
     let volume = IrradianceVolume {
@@ -1276,13 +1276,13 @@ fn completion_occludes_the_skys_specular_by_the_visibility_the_dynamic_gi_volume
         }
         // Probes at -3, -1, 1 and 3 on each axis, all within the room.
         scene
-            .set_dynamic_gi_volume(
+            .set_dynamic_gi_volumes(
                 &device,
-                Some(DynamicGiVolume {
+                &[DynamicGiVolume {
                     origin: Vec3::splat(-3.),
                     spacing: Vec3::splat(2.),
                     probes: [4, 4, 4],
-                }),
+                }],
             )
             .unwrap();
         // No diffuse environment, so the frame's ambient adds nothing where

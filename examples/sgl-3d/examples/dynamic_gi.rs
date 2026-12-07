@@ -1,7 +1,7 @@
 //! Dynamic diffuse GI in a lit interior: a room with red and green walls,
 //! lit by the sun through a window and by a lamp under the ceiling, with two
 //! boxes moving through it. A dynamic GI volume of probes fills the room
-//! (`Scene::set_dynamic_gi_volume`), so the walls bounce coloured light onto
+//! (`Scene::set_dynamic_gi_volumes`), so the walls bounce coloured light onto
 //! each other and onto the moving boxes, and the corners away from the
 //! window stay dark; `--quality off` renders it with the frame's ambient
 //! alone for comparison.
@@ -23,7 +23,12 @@
 //! `--scroll` walks the camera along the room with a volume half as long
 //! that follows it, installed each frame with its origin moved by whole
 //! spacings, so it scrolls: the probes that stay keep their light, and those
-//! that enter start afresh. `--hardware-ray-tracing` opts in to hardware ray
+//! that enter start afresh. `--cascades` adds a second, finer volume under
+//! the room's: probes half as far apart about the middle of the view, which
+//! light what they surround and hand over to the room's volume at their
+//! edge; with `--scroll` it follows the camera, its origin given as it is
+//! and its probes kept on their lattice by the scene, and `--counters` then
+//! prints each volume's counts. `--hardware-ray-tracing` opts in to hardware ray
 //! tracing: the device is requested with its feature
 //! (`graphics_device::ray_tracing_features`, under wgpu's experimental
 //! token) and `Settings::hardware_ray_tracing` is on, so a device that has
@@ -51,6 +56,7 @@ struct Options {
     counters: bool,
     still: bool,
     scroll: bool,
+    cascades: bool,
     edit: Option<u32>,
     hardware: bool,
 }
@@ -66,6 +72,7 @@ impl Options {
             counters: false,
             still: false,
             scroll: false,
+            cascades: false,
             edit: None,
             hardware: false,
         };
@@ -97,13 +104,14 @@ impl Options {
                 "--counters" => options.counters = true,
                 "--still" => options.still = true,
                 "--scroll" => options.scroll = true,
+                "--cascades" => options.cascades = true,
                 "--hardware-ray-tracing" => options.hardware = true,
                 "--edit" => {
                     options.edit = Some(args.next().ok_or("--edit requires a frame")?.parse()?)
                 }
                 "--help" | "-h" => {
                     println!(
-                        "dynamic_gi [output.png] [--frames N] [--quality off|low|high] [--probes X,Y,Z] [--timing] [--counters] [--still] [--scroll] [--edit N] [--hardware-ray-tracing]"
+                        "dynamic_gi [output.png] [--frames N] [--quality off|low|high] [--probes X,Y,Z] [--timing] [--counters] [--still] [--scroll] [--cascades] [--edit N] [--hardware-ray-tracing]"
                     );
                     std::process::exit(0);
                 }
@@ -377,7 +385,24 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         };
         Vec3::new(0.6 + walk, 1.7, 3.6)
     };
-    scene.set_dynamic_gi_volume(&device, Some(volume_at(eye_at(0))))?;
+    // With `--cascades`, a finer volume first: eight probes an axis, half as
+    // far apart, about a point two and a half metres ahead of the camera.
+    // Its origin is given as it falls; the scene keeps its probes on their
+    // lattice and scrolls them as it moves.
+    let volumes_at = |eye: Vec3| {
+        let fine = DynamicGiVolume {
+            origin: eye + Vec3::new(0., -0.6, -2.5) - spacing * 0.5 * 3.5,
+            spacing: spacing * 0.5,
+            probes: [8; 3],
+        };
+        let room = volume_at(eye);
+        if options.cascades {
+            vec![fine, room]
+        } else {
+            vec![room]
+        }
+    };
+    scene.set_dynamic_gi_volumes(&device, &volumes_at(eye_at(0)))?;
     let environment = scene.add_environment(&device, &queue, &sky())?;
     let output = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("dynamic GI output"),
@@ -459,7 +484,7 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         if options.scroll {
             let eye = eye_at(frame_index);
             frame.camera = camera_at(eye);
-            scene.set_dynamic_gi_volume(&device, Some(volume_at(eye)))?;
+            scene.set_dynamic_gi_volumes(&device, &volumes_at(eye))?;
         }
         if options.edit == Some(frame_index) {
             let moved = Light {
@@ -579,9 +604,9 @@ fn report(times: &[FrameTime]) {
     }
 }
 
-/// Prints each observed frame's probes, rays and BVH node visits, then
-/// their medians over the second half of the frames and how many of those
-/// frames took each stride.
+/// Prints each observed frame's probes, rays and BVH node visits, volume by
+/// volume, then each volume's medians over the second half of its frames
+/// and how many of those frames took each stride.
 fn report_counts(reports: &[sgl_3d::diagnostics::DynamicGiReport]) {
     let per_ray = |visits: u64, rays: u32| visits as f64 / f64::from(rays.max(1));
     for r in reports {
@@ -589,8 +614,9 @@ fn report_counts(reports: &[sgl_3d::diagnostics::DynamicGiReport]) {
             println!("{} observed frames skipped", r.skipped);
         }
         println!(
-            "frame {}: probes {}/{} traced ({} unblended), blended asked {} rays, stride {}, by rays {:?}; rays {} + {} fixed, {} hits; visits/ray {:.1} (most {}); visibility rays {}, visits/ray {:.1} (most {}); exhausted {}; paused {}, converged {}, changes {:?}",
+            "frame {} volume {}: probes {}/{} traced ({} unblended), blended asked {} rays, stride {}, by rays {:?}; rays {} + {} fixed, {} hits; visits/ray {:.1} (most {}); visibility rays {}, visits/ray {:.1} (most {}); exhausted {}; paused {}, converged {}, changes {:?}",
             r.frame,
+            r.cascade,
             r.traced_probes,
             r.probes,
             r.unblended_probes,
@@ -611,16 +637,26 @@ fn report_counts(reports: &[sgl_3d::diagnostics::DynamicGiReport]) {
             r.changes,
         );
     }
-    let rest = &reports[reports.len() / 2..];
+    let volumes = reports.iter().map(|r| r.cascade + 1).max().unwrap_or(0);
+    for volume in 0..volumes {
+        let of: Vec<_> = reports.iter().filter(|r| r.cascade == volume).collect();
+        report_medians(volume, &of[of.len() / 2..]);
+    }
+}
+
+/// Prints the medians of volume `volume`'s reports `rest`, and how many of
+/// them took each stride.
+fn report_medians(volume: u32, rest: &[&sgl_3d::diagnostics::DynamicGiReport]) {
+    let per_ray = |visits: u64, rays: u32| visits as f64 / f64::from(rays.max(1));
     if rest.is_empty() {
         return;
     }
     let median = |value: &dyn Fn(&sgl_3d::diagnostics::DynamicGiReport) -> f64| {
-        let mut values: Vec<f64> = rest.iter().map(value).collect();
+        let mut values: Vec<f64> = rest.iter().map(|r| value(r)).collect();
         median_p95(&mut values).0
     };
     println!(
-        "second half medians: traced probes {:.0}, rays {:.0}, fixed rays {:.0}, visibility rays {:.0}, visits/ray {:.1}, visibility visits/ray {:.1}, node visits {:.0}",
+        "volume {volume}, second half medians: traced probes {:.0}, rays {:.0}, fixed rays {:.0}, visibility rays {:.0}, visits/ray {:.1}, visibility visits/ray {:.1}, node visits {:.0}",
         median(&|r| f64::from(r.traced_probes)),
         median(&|r| f64::from(r.rays)),
         median(&|r| f64::from(r.fixed_rays)),
@@ -633,7 +669,7 @@ fn report_counts(reports: &[sgl_3d::diagnostics::DynamicGiReport]) {
     for r in rest {
         *strides.entry(r.stride).or_insert(0) += 1;
     }
-    println!("second half strides (stride: frames): {strides:?}");
+    println!("volume {volume}, second half strides (stride: frames): {strides:?}");
 }
 
 fn read_pixels(

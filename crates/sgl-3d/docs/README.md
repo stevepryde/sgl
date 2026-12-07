@@ -72,7 +72,7 @@ captures on the same renderer reuse the cached pipelines.
    `add_decal_image` and `add_decal`, environments with
    `add_environment`, an irradiance volume with `set_irradiance_volume`
    (its cells written by region with `write_irradiance_cells`), and a
-   dynamic GI volume with `set_dynamic_gi_volume`. `Renderer::new` takes the
+   dynamic GI volumes with `set_dynamic_gi_volumes`. `Renderer::new` takes the
    device; `View::new` takes the renderer, the output format, the output size
    in physical pixels, the window's scale factor and the settings. Float
    composition textures stay linear on both platforms. Use `View::new_surface`

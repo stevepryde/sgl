@@ -15,8 +15,9 @@
 //! cubes, and in place of the frame's ambient; the probes continue across
 //! renderer resets, abandoned frames and render origin moves, light probe
 //! captures as the last submitted frame left them, and restart for another
-//! placement or scene or after a frame that did not run them; and the scene
-//! refuses a placement that is not a lattice or does not fit the device.
+//! lattice or scene or after a frame that did not run them, while an origin
+//! anywhere on a lattice scrolls it; and the scene refuses volumes that are
+//! not lattices, are out of order or do not fit the device.
 use super::buffers::BUDGET_PROBES;
 use crate::renderer::test_frame::TestRenderer;
 use crate::settings::{self, DynamicGiQuality, Settings};
@@ -27,9 +28,9 @@ use crate::{
 };
 use glam::{Mat4, Vec3};
 
-const SIZE: [u32; 2] = [64, 64];
+pub(super) const SIZE: [u32; 2] = [64, 64];
 
-fn settings(dynamic_gi: DynamicGiQuality) -> Settings {
+pub(super) fn settings(dynamic_gi: DynamicGiQuality) -> Settings {
     Settings {
         antialiasing: settings::Antialiasing::Off,
         bloom: settings::Bloom::Off,
@@ -39,7 +40,7 @@ fn settings(dynamic_gi: DynamicGiQuality) -> Settings {
 }
 
 /// A camera at `eye` looking down -Z, with no light, fill or environment.
-fn input(eye: Vec3) -> FrameInput {
+pub(super) fn input(eye: Vec3) -> FrameInput {
     let mut input = FrameInput::new(Camera {
         view: Mat4::from_translation(-eye),
         projection: crate::perspective(1., 1., 0.1),
@@ -55,7 +56,7 @@ fn input(eye: Vec3) -> FrameInput {
 }
 
 /// An environment of uniform radiance `radiance`.
-fn uniform_environment(
+pub(super) fn uniform_environment(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     scene: &mut Scene,
@@ -72,7 +73,7 @@ fn uniform_environment(
 }
 
 /// `frames` frames of `scene` seen as `input`, each submitted and finished.
-fn render(
+pub(super) fn render(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer: &mut TestRenderer,
@@ -103,7 +104,7 @@ fn render(
 /// along the normal, with the last frame's camera group 0, as a moving
 /// instance's receiver there takes it, the volume's sample of open space
 /// too: irradiance / PI in rgb, the volume's share in a.
-fn irradiance(
+pub(super) fn irradiance(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer: &TestRenderer,
@@ -113,7 +114,7 @@ fn irradiance(
 }
 
 /// Each (position, normal) of `queries`, seen along the normal.
-fn along(queries: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3, Vec3)> {
+pub(super) fn along(queries: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3, Vec3)> {
     queries
         .iter()
         .map(|&(position, normal)| (position, normal, normal))
@@ -123,7 +124,7 @@ fn along(queries: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3, Vec3)> {
 /// A receiver on a static instance, which skips probes with no surface in
 /// their cell, or on a moving one, which weighs them.
 #[derive(Clone, Copy)]
-enum Receiver {
+pub(super) enum Receiver {
     Static,
     Moving,
 }
@@ -131,7 +132,7 @@ enum Receiver {
 /// `dynamic_gi_irradiance` at each (position, normal, view toward the
 /// viewer) of `queries` as `receiver` takes it: irradiance / PI in rgb, the
 /// volume's share in a.
-fn irradiance_seen(
+pub(super) fn irradiance_seen(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer: &TestRenderer,
@@ -353,7 +354,7 @@ fn an_open_volume_holds_a_uniform_environments_radiance() {
     let mut scene = Scene::new(&device, &queue);
     let radiance = [0.5, 0.25, 0.125];
     let environment = uniform_environment(&device, &queue, &mut scene, radiance);
-    scene.set_dynamic_gi_volume(&device, Some(VOLUME)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
     let mut input = input(Vec3::new(0., 0., 8.));
     input.environment = crate::FrameEnvironment::Map(environment);
     let settings = settings(DynamicGiQuality::High);
@@ -403,7 +404,7 @@ fn an_open_volume_of_wide_spacing_keeps_finite_depth_moments() {
         spacing: VOLUME.spacing * scale,
         ..VOLUME
     };
-    scene.set_dynamic_gi_volume(&device, Some(volume)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[volume]).unwrap();
     let mut input = input(Vec3::new(0., 0., 8.));
     input.environment = crate::FrameEnvironment::Map(environment);
     let settings = settings(DynamicGiQuality::High);
@@ -435,7 +436,7 @@ fn an_open_volume_of_wide_spacing_keeps_finite_depth_moments() {
         &queue,
         &renderer,
         &texels,
-        "textureLoad(dynamic_gi_probes,ddgi_probe_depth_pixel(vec3<u32>(queries[id.x].position.xyz),frame.dynamic_gi_probes)+vec2<u32>(queries[id.x].normal.xy),0)",
+        "textureLoad(dynamic_gi_probes,ddgi_probe_depth_pixel(vec3<u32>(queries[id.x].position.xyz),frame.dynamic_gi_cascades[0].probes)+vec2<u32>(queries[id.x].normal.xy),0,0)",
     );
     for (texel, moments) in texels.iter().zip(&moments) {
         let [mean, square, ..] = *moments;
@@ -476,7 +477,7 @@ fn an_open_volume_holds_the_hemisphere_fills_irradiance() {
         return;
     };
     let mut scene = Scene::new(&device, &queue);
-    scene.set_dynamic_gi_volume(&device, Some(VOLUME)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
     let mut input = input(Vec3::new(0., 0., 8.));
     input.hemisphere_light = HemisphereLight {
         sky_color: [1., 0., 0.],
@@ -509,7 +510,7 @@ fn an_open_volume_holds_the_hemisphere_fills_irradiance() {
 
 /// A static instance of `test_support::cube` with `material`'s changes,
 /// posed by `pose`.
-fn add_cube(
+pub(super) fn add_cube(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     scene: &mut Scene,
@@ -580,7 +581,7 @@ fn light_outside_a_closed_room_reaches_its_probes_only_without_a_shadow() {
                 },
             )
             .unwrap();
-        scene.set_dynamic_gi_volume(&device, Some(VOLUME)).unwrap();
+        scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
         let mut input = input(Vec3::new(0., 0., 4.));
         input.directional_lights[0] = Some(crate::DirectionalLight {
             direction: Vec3::new(-1., -0.2, 0.1),
@@ -650,13 +651,13 @@ fn floor_under(
         scene.add_light(device, queue, light).unwrap();
     }
     scene
-        .set_dynamic_gi_volume(
+        .set_dynamic_gi_volumes(
             device,
-            Some(DynamicGiVolume {
+            &[DynamicGiVolume {
                 origin: Vec3::new(-4., 1., -4.),
                 spacing: Vec3::splat(2.),
                 probes: [5, 2, 5],
-            }),
+            }],
         )
         .unwrap();
     let mut input = input(Vec3::new(0., 2., 6.));
@@ -898,7 +899,7 @@ fn a_slab_that_casts_no_sun_shadow_leaves_the_probes_sunlit() {
 /// `asset` turned inside out and single-sided: each triangle's winding and
 /// each normal reversed, so its faces are seen from within, as a room built
 /// to be seen from inside is.
-fn inward(mut asset: crate::asset::Asset) -> crate::asset::Asset {
+pub(super) fn inward(mut asset: crate::asset::Asset) -> crate::asset::Asset {
     for mesh in &mut asset.meshes {
         for triangle in mesh.indices.chunks_exact_mut(3) {
             triangle.swap(1, 2);
@@ -914,7 +915,7 @@ fn inward(mut asset: crate::asset::Asset) -> crate::asset::Asset {
 }
 
 /// A static instance of `asset`, posed by `pose`.
-fn add_static(
+pub(super) fn add_static(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     scene: &mut Scene,
@@ -967,13 +968,13 @@ fn an_inward_facing_room_keeps_the_sky_outside() {
         Mat4::from_scale(Vec3::splat(6.)),
     );
     scene
-        .set_dynamic_gi_volume(
+        .set_dynamic_gi_volumes(
             &device,
-            Some(DynamicGiVolume {
+            &[DynamicGiVolume {
                 origin: Vec3::splat(-4.),
                 spacing: Vec3::splat(2.),
                 probes: [5, 5, 5],
-            }),
+            }],
         )
         .unwrap();
     let mut input = input(Vec3::new(0., 0., 1.));
@@ -1046,13 +1047,13 @@ fn a_floor_under_an_open_sky_takes_all_of_it() {
             * Mat4::from_scale(Vec3::new(20., 0.2, 20.)),
     );
     scene
-        .set_dynamic_gi_volume(
+        .set_dynamic_gi_volumes(
             &device,
-            Some(DynamicGiVolume {
+            &[DynamicGiVolume {
                 origin: Vec3::new(-4., -1., -4.),
                 spacing: Vec3::splat(2.),
                 probes: [5, 3, 5],
-            }),
+            }],
         )
         .unwrap();
     let mut input = input(Vec3::new(0., 1.5, 1.));
@@ -1117,13 +1118,13 @@ fn a_closed_room_holds_no_light_from_the_sky_beyond_it() {
         Mat4::from_scale(Vec3::splat(6.)),
     );
     scene
-        .set_dynamic_gi_volume(
+        .set_dynamic_gi_volumes(
             &device,
-            Some(DynamicGiVolume {
+            &[DynamicGiVolume {
                 origin: Vec3::splat(-4.),
                 spacing: Vec3::splat(2.),
                 probes: [5, 5, 5],
-            }),
+            }],
         )
         .unwrap();
     let mut input = input(Vec3::new(0., 0., 1.));
@@ -1193,13 +1194,13 @@ fn a_probe_records_the_share_of_its_rays_that_reach_the_sky() {
             * Mat4::from_scale(Vec3::new(200., 0.2, 200.)),
     );
     scene
-        .set_dynamic_gi_volume(
+        .set_dynamic_gi_volumes(
             &device,
-            Some(DynamicGiVolume {
+            &[DynamicGiVolume {
                 origin: Vec3::new(-4., -1., -4.),
                 spacing: Vec3::splat(2.),
                 probes: [5, 3, 5],
-            }),
+            }],
         )
         .unwrap();
     let mut input = input(Vec3::new(0., 1.5, 1.));
@@ -1253,7 +1254,7 @@ fn a_closed_room_records_no_sky_and_an_open_volume_all_of_it() {
         if room {
             add_room(&device, &queue, &mut scene);
         }
-        scene.set_dynamic_gi_volume(&device, Some(VOLUME)).unwrap();
+        scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
         let mut input = input(Vec3::new(0., 0., 4.));
         input.environment = crate::FrameEnvironment::Map(environment);
         let settings = settings(DynamicGiQuality::High);
@@ -1304,13 +1305,13 @@ fn probes_inside_closed_geometry_trace_the_fewest_rays() {
         Mat4::from_scale(Vec3::splat(4.)),
     );
     scene
-        .set_dynamic_gi_volume(
+        .set_dynamic_gi_volumes(
             &device,
-            Some(DynamicGiVolume {
+            &[DynamicGiVolume {
                 origin: Vec3::splat(-1.),
                 spacing: Vec3::ONE,
                 probes: [3, 3, 3],
-            }),
+            }],
         )
         .unwrap();
     let mut input = input(Vec3::new(0., 0., 6.));
@@ -1327,7 +1328,9 @@ fn probes_inside_closed_geometry_trace_the_fewest_rays() {
             &settings,
             1,
         );
-        renderer.test_dynamic_gi().test_probe_rays(&device, &queue)
+        renderer
+            .test_dynamic_gi()
+            .test_probe_rays(&device, &queue, 0)
     };
     let start = rays();
     assert!(
@@ -1378,13 +1381,13 @@ fn a_probes_class_holds_still_while_what_it_sees_does() {
         Mat4::from_scale(Vec3::splat(6.)),
     );
     scene
-        .set_dynamic_gi_volume(
+        .set_dynamic_gi_volumes(
             &device,
-            Some(DynamicGiVolume {
+            &[DynamicGiVolume {
                 origin: Vec3::splat(-5.),
                 spacing: Vec3::splat(2.5),
                 probes: [5, 5, 5],
-            }),
+            }],
         )
         .unwrap();
     let mut input = input(Vec3::new(0., 0., 1.));
@@ -1404,7 +1407,7 @@ fn a_probes_class_holds_still_while_what_it_sees_does() {
     );
     let first = renderer
         .test_dynamic_gi()
-        .test_backface_shares(&device, &queue);
+        .test_backface_shares(&device, &queue, 0);
     // Each probe's cycles of 8 turns, at most 8 frames apart while the
     // frame's budget holds every request (DDGI_FIXED_CYCLE,
     // DDGI_PERIOD_MAX), end within 64 frames.
@@ -1420,7 +1423,7 @@ fn a_probes_class_holds_still_while_what_it_sees_does() {
         );
         let shares = renderer
             .test_dynamic_gi()
-            .test_backface_shares(&device, &queue);
+            .test_backface_shares(&device, &queue, 0);
         assert_eq!(shares, first);
     }
     // Several of them lie about the threshold.
@@ -1468,7 +1471,7 @@ fn behind_a_plate(
             * Mat4::from_scale(Vec3::new(0.02, 2. * half, 2. * half)),
     );
     scene
-        .set_dynamic_gi_volume(device, Some(PLATE_VOLUME))
+        .set_dynamic_gi_volumes(device, &[PLATE_VOLUME])
         .unwrap();
     // Half a spacing from probe 0, so it takes a turn every frame, its
     // first with the tier's most rays.
@@ -1479,7 +1482,7 @@ fn behind_a_plate(
 fn offsets(device: &wgpu::Device, queue: &wgpu::Queue, renderer: &TestRenderer) -> Vec<Vec3> {
     renderer
         .test_dynamic_gi()
-        .test_offsets(device, queue)
+        .test_offsets(device, queue, 0)
         .into_iter()
         .map(|offset| Vec3::from(offset) * PLATE_VOLUME.spacing * 0.5)
         .collect()
@@ -1514,11 +1517,13 @@ fn a_back_face_beyond_wickeds_reach_moves_no_probe() {
             1,
         );
         if frame == 0 {
-            let rays = renderer.test_dynamic_gi().test_probe_rays(&device, &queue);
+            let rays = renderer
+                .test_dynamic_gi()
+                .test_probe_rays(&device, &queue, 0);
             assert_eq!(rays[0], MOST_RAYS, "probe 0's first turn");
             let share = renderer
                 .test_dynamic_gi()
-                .test_backface_shares(&device, &queue)[0];
+                .test_backface_shares(&device, &queue, 0)[0];
             assert!((0.1..=0.2).contains(&share), "back faces: {share}");
         }
         assert_eq!(
@@ -1570,11 +1575,13 @@ fn a_back_face_within_wickeds_reach_pushes_its_probe_as_wickeds_does() {
         );
         let offset = offsets(&device, &queue, &renderer)[0];
         if frame == 0 {
-            let rays = renderer.test_dynamic_gi().test_probe_rays(&device, &queue)[0];
+            let rays = renderer
+                .test_dynamic_gi()
+                .test_probe_rays(&device, &queue, 0)[0];
             assert_eq!(rays, MOST_RAYS, "probe 0's first turn");
             let share = renderer
                 .test_dynamic_gi()
-                .test_backface_shares(&device, &queue)[0];
+                .test_backface_shares(&device, &queue, 0)[0];
             assert!((0.1..=0.2).contains(&share), "back faces: {share}");
             let cap = 0.9 * distance / (KEEP + 0.01);
             let push = rays as f32 / 2.
@@ -1622,13 +1629,13 @@ fn a_static_receiver_by_a_rooms_edge_takes_nothing_from_beyond_its_walls() {
         Mat4::from_scale(Vec3::splat(6.)),
     );
     scene
-        .set_dynamic_gi_volume(
+        .set_dynamic_gi_volumes(
             &device,
-            Some(DynamicGiVolume {
+            &[DynamicGiVolume {
                 origin: Vec3::splat(-4.),
                 spacing: Vec3::splat(2.),
                 probes: [5, 5, 5],
-            }),
+            }],
         )
         .unwrap();
     let mut input = input(Vec3::new(0., 0., 1.));
@@ -1682,7 +1689,7 @@ fn a_moving_instance_in_open_space_is_lit_from_its_first_frame() {
     };
     let mut scene = Scene::new(&device, &queue);
     let environment = uniform_environment(&device, &queue, &mut scene, [0.5; 3]);
-    scene.set_dynamic_gi_volume(&device, Some(VOLUME)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
     let mut input = input(Vec3::new(0., 0., 8.));
     input.environment = crate::FrameEnvironment::Map(environment);
     let settings = settings(DynamicGiQuality::High);
@@ -1760,13 +1767,13 @@ fn dormant_probes_trace_the_fewest_rays_but_about_a_moving_instance() {
         // Probes at -4, -2, 0, 2 and 4: the box's bounds reach into the
         // cells of the 27 at -2, 0 and 2.
         scene
-            .set_dynamic_gi_volume(
+            .set_dynamic_gi_volumes(
                 &device,
-                Some(DynamicGiVolume {
+                &[DynamicGiVolume {
                     origin: Vec3::splat(-4.),
                     spacing: Vec3::splat(2.),
                     probes: [5, 5, 5],
-                }),
+                }],
             )
             .unwrap();
         let mut input = input(Vec3::new(0., 0., 10.));
@@ -1783,7 +1790,9 @@ fn dormant_probes_trace_the_fewest_rays_but_about_a_moving_instance() {
                 &settings,
                 1,
             );
-            renderer.test_dynamic_gi().test_probe_rays(&device, &queue)
+            renderer
+                .test_dynamic_gi()
+                .test_probe_rays(&device, &queue, 0)
         };
         let start = rays();
         assert!(
@@ -1846,13 +1855,13 @@ fn floor_scene(
         .unwrap();
     // Probes at y = -2, 0, 2 and 4.
     scene
-        .set_dynamic_gi_volume(
+        .set_dynamic_gi_volumes(
             device,
-            Some(DynamicGiVolume {
+            &[DynamicGiVolume {
                 origin: Vec3::new(-4., -2., -4.),
                 spacing: Vec3::splat(2.),
                 probes: [5, 4, 5],
-            }),
+            }],
         )
         .unwrap();
     let mut input = input(Vec3::new(0., 0.5, 3.5));
@@ -1881,7 +1890,7 @@ fn render_until_paused(
 ) -> Option<usize> {
     (1..=most).find(|_| {
         render(device, queue, renderer, scene, input, settings, 1);
-        renderer.test_dynamic_gi().test_paused(device, queue)
+        renderer.test_dynamic_gi().test_paused(device, queue, 0)
     })
 }
 
@@ -1921,11 +1930,13 @@ fn a_converged_volume_traces_nothing_until_what_its_light_follows_changes() {
             10,
         );
         assert!(
-            renderer.test_dynamic_gi().test_paused(&device, &queue),
+            renderer.test_dynamic_gi().test_paused(&device, &queue, 0),
             "a camera that moves"
         );
         assert_eq!(
-            renderer.test_dynamic_gi().test_traced_rays(&device, &queue),
+            renderer
+                .test_dynamic_gi()
+                .test_traced_rays(&device, &queue, 0),
             0,
             "a camera that moves"
         );
@@ -1963,7 +1974,7 @@ fn a_converged_volume_traces_nothing_until_what_its_light_follows_changes() {
             1,
         );
         assert!(
-            !renderer.test_dynamic_gi().test_paused(&device, &queue),
+            !renderer.test_dynamic_gi().test_paused(&device, &queue, 0),
             "{edit}"
         );
         let again = render_until_paused(gpu, &mut renderer, &mut scene, &input, &settings, 400);
@@ -1985,7 +1996,7 @@ fn a_converged_volume_traces_nothing_until_what_its_light_follows_changes() {
             1,
         );
         assert!(
-            !renderer.test_dynamic_gi().test_paused(&device, &queue),
+            !renderer.test_dynamic_gi().test_paused(&device, &queue, 0),
             "the scene's lights left out"
         );
     }
@@ -2069,7 +2080,7 @@ fn a_deformation_wakes_a_converged_volume_while_the_hardware_path_traces() {
             1,
         );
         assert_eq!(
-            !renderer.test_dynamic_gi().test_paused(&device, &queue),
+            !renderer.test_dynamic_gi().test_paused(&device, &queue, 0),
             hardware,
             "hardware {hardware}: a deformation wakes the volume"
         );
@@ -2100,7 +2111,7 @@ fn a_volume_does_not_pause_while_probes_have_yet_to_start() {
         spacing: Vec3::splat(2.),
         probes: [20, 12, 20],
     };
-    scene.set_dynamic_gi_volume(&device, Some(volume)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[volume]).unwrap();
     let mut input = input(Vec3::new(0., 0., 18.));
     input.environment = crate::FrameEnvironment::Map(environment);
     let settings = settings(DynamicGiQuality::High);
@@ -2155,7 +2166,7 @@ fn a_volume_pauses_only_once_every_active_probe_has_taken_its_windows_turns() {
         spacing: Vec3::splat(2.),
         probes: [2, 2, 16],
     };
-    scene.set_dynamic_gi_volume(&device, Some(volume)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[volume]).unwrap();
     let mut input = input(Vec3::new(0., 0.5, 1.));
     input.environment = crate::FrameEnvironment::Map(environment);
     let settings = settings(DynamicGiQuality::High);
@@ -2173,11 +2184,13 @@ fn a_volume_pauses_only_once_every_active_probe_has_taken_its_windows_turns() {
             &settings,
             1,
         );
-        if renderer.test_dynamic_gi().test_paused(&device, &queue) {
+        if renderer.test_dynamic_gi().test_paused(&device, &queue, 0) {
             paused = true;
             break;
         }
-        let rays = renderer.test_dynamic_gi().test_probe_rays(&device, &queue);
+        let rays = renderer
+            .test_dynamic_gi()
+            .test_probe_rays(&device, &queue, 0);
         for (turns, rays) in turns.iter_mut().zip(rays) {
             *turns += usize::from(rays > 0);
         }
@@ -2240,13 +2253,13 @@ fn a_probe_outside_an_inward_facing_box_takes_nothing_from_inside() {
     // Probes at -5, -2.5, 0, 2.5 and 5 along x and z, and at -1.2 and 1.3
     // along y, between the floor's top (-1.5) and the box and above it.
     scene
-        .set_dynamic_gi_volume(
+        .set_dynamic_gi_volumes(
             &device,
-            Some(DynamicGiVolume {
+            &[DynamicGiVolume {
                 origin: Vec3::new(-5., -1.2, -5.),
                 spacing: Vec3::new(2.5, 2.5, 2.5),
                 probes: [5, 2, 5],
-            }),
+            }],
         )
         .unwrap();
     let input = input(Vec3::new(0., 0., 4.));
@@ -2289,7 +2302,7 @@ fn the_volumes_share_fades_over_the_spacing_past_its_extent() {
     };
     let mut scene = Scene::new(&device, &queue);
     let environment = uniform_environment(&device, &queue, &mut scene, [0.5; 3]);
-    scene.set_dynamic_gi_volume(&device, Some(VOLUME)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
     let mut input = input(Vec3::new(0., 0., 8.));
     input.environment = crate::FrameEnvironment::Map(environment);
     let settings = settings(DynamicGiQuality::High);
@@ -2370,7 +2383,7 @@ fn the_volume_lights_receivers_below_charts_and_above_ambient_cubes() {
             material.metallic = 0.;
         },
     );
-    scene.set_dynamic_gi_volume(&device, Some(VOLUME)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
     let settings = settings(DynamicGiQuality::High);
     let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
     let inside = Vec3::new(0.3, -0.7, 1.1);
@@ -2457,7 +2470,7 @@ fn a_receiver_the_volume_lights_takes_it_in_place_of_the_frames_ambient() {
                 material.roughness = 1.;
             },
         );
-        scene.set_dynamic_gi_volume(&device, Some(VOLUME)).unwrap();
+        scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
         let mut input = input(Vec3::new(0., 0., 3.));
         input.hemisphere_light = HemisphereLight {
             sky_color: [1.; 3],
@@ -2505,22 +2518,22 @@ fn a_receiver_the_volume_lights_takes_it_in_place_of_the_frames_ambient() {
 
 /// A volume of 16 by 4 by 16 probes two metres apart: more than a frame
 /// starts.
-const LARGE: DynamicGiVolume = DynamicGiVolume {
+pub(super) const LARGE: DynamicGiVolume = DynamicGiVolume {
     origin: Vec3::new(-15., -3., -15.),
     spacing: Vec3::splat(2.),
     probes: [16, 4, 16],
 };
 /// The camera's position, within `LARGE`.
-const EYE: Vec3 = Vec3::new(0., 0., 14.);
+pub(super) const EYE: Vec3 = Vec3::new(0., 0., 14.);
 /// Near the camera, and at the volume's far corner.
 const NEAR: Vec3 = Vec3::new(0.3, 0.2, 12.9);
 const FAR: Vec3 = Vec3::new(-14.1, 0.2, -14.3);
 
 /// An open scene of uniform radiance holding `LARGE`, seen from `EYE`.
-fn large_scene(device: &wgpu::Device, queue: &wgpu::Queue) -> (Scene, FrameInput) {
+pub(super) fn large_scene(device: &wgpu::Device, queue: &wgpu::Queue) -> (Scene, FrameInput) {
     let mut scene = Scene::new(device, queue);
     let environment = uniform_environment(device, queue, &mut scene, [0.5; 3]);
-    scene.set_dynamic_gi_volume(device, Some(LARGE)).unwrap();
+    scene.set_dynamic_gi_volumes(device, &[LARGE]).unwrap();
     let mut input = input(EYE);
     input.environment = crate::FrameEnvironment::Map(environment);
     (scene, input)
@@ -2579,8 +2592,12 @@ fn a_restart_starts_the_probes_nearest_the_camera_first() {
     // Nothing else asks for rays, so the probes nearest the camera that
     // the frame's budget holds start: at least half of it at the most rays,
     // never more than all of it, and none farther than one that waits.
-    let rays = renderer.test_dynamic_gi().test_probe_rays(&device, &queue);
-    let traced = renderer.test_dynamic_gi().test_traced_rays(&device, &queue);
+    let rays = renderer
+        .test_dynamic_gi()
+        .test_probe_rays(&device, &queue, 0);
+    let traced = renderer
+        .test_dynamic_gi()
+        .test_traced_rays(&device, &queue, 0);
     assert!(traced <= BUDGET_PROBES * MOST_RAYS, "{traced} rays");
     let distance = |index: usize| {
         let [x, y] = [LARGE.probes[0] as usize, LARGE.probes[1] as usize];
@@ -2624,10 +2641,11 @@ fn a_restart_starts_the_probes_nearest_the_camera_first() {
 }
 
 // Once started, the probes continue through a camera cut and a resize,
-// which reset the view's history but not theirs, and through a frame
-// rendered for a scroll that would start them all and abandoned; another
-// placement, another scene and a frame that does not run them start them
-// afresh, the far probes not in the first frame.
+// which reset the view's history but not theirs, through a frame rendered
+// for a scroll that would start them all and abandoned, and through an
+// origin between the lattice's points, which they do not follow; another
+// placement, of another spacing, another scene and a frame that does not
+// run them start them afresh, the far probes not in the first frame.
 #[test]
 fn the_probes_restart_only_for_another_placement_or_scene_or_a_frame_without_them() {
     let Some((device, queue)) = test_support::device() else {
@@ -2673,7 +2691,7 @@ fn the_probes_restart_only_for_another_placement_or_scene_or_a_frame_without_the
         origin: LARGE.origin + Vec3::X * LARGE.spacing.x * LARGE.probes[0] as f32,
         ..LARGE
     };
-    scene.set_dynamic_gi_volume(&device, Some(away)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[away]).unwrap();
     let output = crate::view::targets::target(&device, "abandoned", SIZE, gbuffer::COLOR);
     let mut encoder = device.create_command_encoder(&Default::default());
     renderer.render(
@@ -2687,7 +2705,7 @@ fn the_probes_restart_only_for_another_placement_or_scene_or_a_frame_without_the
         None,
     );
     drop(encoder);
-    scene.set_dynamic_gi_volume(&device, Some(LARGE)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[LARGE]).unwrap();
     render(
         &device,
         &queue,
@@ -2698,12 +2716,29 @@ fn the_probes_restart_only_for_another_placement_or_scene_or_a_frame_without_the
         1,
     );
     assert!(!restarted(&renderer), "an abandoned frame");
-    // Another placement: off the lattice by a quarter spacing.
-    let moved = DynamicGiVolume {
+    // An origin a quarter spacing off the lattice: the probes stay at the
+    // lattice point nearest it.
+    let between = DynamicGiVolume {
         origin: LARGE.origin + Vec3::splat(0.5),
         ..LARGE
     };
-    scene.set_dynamic_gi_volume(&device, Some(moved)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[between]).unwrap();
+    render(
+        &device,
+        &queue,
+        &mut renderer,
+        &mut scene,
+        &input,
+        &settings,
+        1,
+    );
+    assert!(!restarted(&renderer), "an origin between lattice points");
+    // Another placement: another spacing.
+    let moved = DynamicGiVolume {
+        spacing: Vec3::splat(2.5),
+        ..LARGE
+    };
+    scene.set_dynamic_gi_volumes(&device, &[moved]).unwrap();
     render(
         &device,
         &queue,
@@ -2743,16 +2778,18 @@ fn the_probes_restart_only_for_another_placement_or_scene_or_a_frame_without_the
     assert!(restarted(&renderer), "another scene");
 }
 
-// A placement is refused, keeping the installed one, unless it is a finite
-// lattice of at least two probes along each axis, a positive spacing apart,
-// that fits the device's largest texture.
+// A stack is refused whole, keeping the installed one, unless each of its
+// volumes is a finite lattice of at least two probes along each axis, a
+// positive spacing apart, that fits the device's largest texture, and they
+// are at most four, the finest first, each that a coarser one follows of at
+// least five probes along each axis.
 #[test]
-fn the_scene_refuses_a_placement_that_is_not_a_lattice_or_does_not_fit() {
+fn the_scene_refuses_a_stack_that_is_not_ordered_or_does_not_fit() {
     let Some((device, queue)) = test_support::device() else {
         return;
     };
     let mut scene = Scene::new(&device, &queue);
-    scene.set_dynamic_gi_volume(&device, Some(VOLUME)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
     let largest = device.limits().max_texture_dimension_2d;
     for (refused, invalid) in [
         (
@@ -2800,7 +2837,7 @@ fn the_scene_refuses_a_placement_that_is_not_a_lattice_or_does_not_fit() {
         ),
     ] {
         let error = scene
-            .set_dynamic_gi_volume(&device, Some(refused))
+            .set_dynamic_gi_volumes(&device, &[refused])
             .unwrap_err();
         assert_eq!(
             matches!(error, crate::SceneError::InvalidDynamicGiVolume),
@@ -2811,10 +2848,75 @@ fn the_scene_refuses_a_placement_that_is_not_a_lattice_or_does_not_fit() {
             invalid || matches!(error, crate::SceneError::DeviceLimit),
             "{error}"
         );
-        assert_eq!(scene.dynamic_gi_volume(), Some(VOLUME));
+        assert_eq!(scene.dynamic_gi_volumes().next(), Some(VOLUME));
     }
-    scene.set_dynamic_gi_volume(&device, None).unwrap();
-    assert_eq!(scene.dynamic_gi_volume(), None);
+    // A volume of five probes an axis, and coarser ones about it.
+    let fine = DynamicGiVolume {
+        origin: Vec3::splat(-2.),
+        spacing: Vec3::ONE,
+        probes: [5; 3],
+    };
+    let coarser = |times: f32| DynamicGiVolume {
+        origin: fine.origin * times,
+        spacing: fine.spacing * times,
+        ..fine
+    };
+    let stack = [fine, coarser(2.), coarser(4.), coarser(8.)];
+    let five = [fine, coarser(2.), coarser(4.), coarser(8.), coarser(16.)];
+    // A coarser volume before a finer one, by its longest spacing.
+    let unordered = [coarser(2.), fine];
+    let longest = [
+        DynamicGiVolume {
+            spacing: Vec3::new(1., 3., 1.),
+            ..fine
+        },
+        coarser(2.),
+    ];
+    // Four probes on one axis of a volume a coarser one follows.
+    let thin = [
+        DynamicGiVolume {
+            probes: [5, 4, 5],
+            ..fine
+        },
+        coarser(2.),
+    ];
+    for refused in [&five[..], &unordered, &longest, &thin] {
+        let error = scene.set_dynamic_gi_volumes(&device, refused).unwrap_err();
+        assert!(
+            matches!(error, crate::SceneError::InvalidDynamicGiVolume),
+            "{refused:?}: {error}"
+        );
+        assert_eq!(scene.dynamic_gi_volumes().collect::<Vec<_>>(), [VOLUME]);
+    }
+    // One that does not fit, among those that do.
+    let error = scene
+        .set_dynamic_gi_volumes(
+            &device,
+            &[
+                fine,
+                DynamicGiVolume {
+                    probes: [largest / 18 + 1, 2, 2],
+                    ..coarser(2.)
+                },
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(error, crate::SceneError::DeviceLimit), "{error}");
+    assert_eq!(scene.dynamic_gi_volumes().collect::<Vec<_>>(), [VOLUME]);
+    // Four, the last of any count a lattice has, and volumes of one spacing.
+    scene.set_dynamic_gi_volumes(&device, &stack).unwrap();
+    assert_eq!(scene.dynamic_gi_volumes().collect::<Vec<_>>(), stack);
+    let last_thin = [
+        fine,
+        DynamicGiVolume {
+            probes: [2; 3],
+            ..fine
+        },
+    ];
+    scene.set_dynamic_gi_volumes(&device, &last_thin).unwrap();
+    assert_eq!(scene.dynamic_gi_volumes().collect::<Vec<_>>(), last_thin);
+    scene.set_dynamic_gi_volumes(&device, &[]).unwrap();
+    assert_eq!(scene.dynamic_gi_volumes().len(), 0);
 }
 
 // In a closed room whose walls emit and reflect half the light reaching
@@ -2847,13 +2949,13 @@ fn the_bounce_carries_light_between_the_walls_damped() {
     // Probes half a metre beyond the walls and between them, off every
     // surface, so the volume covers the walls.
     scene
-        .set_dynamic_gi_volume(
+        .set_dynamic_gi_volumes(
             &device,
-            Some(DynamicGiVolume {
+            &[DynamicGiVolume {
                 origin: Vec3::splat(-3.5),
                 spacing: Vec3::splat(7. / 3.),
                 probes: [4, 4, 4],
-            }),
+            }],
         )
         .unwrap();
     let input = input(Vec3::new(0., 0., 4.));
@@ -2920,27 +3022,29 @@ const SCROLLED: DynamicGiVolume = DynamicGiVolume {
 // The rays a probe traces beside its fixed rays on its turns once its light
 // has settled: the fewest, a bucket (DDGI_RAY_BUCKET_COUNT); and the fixed
 // rays it traces on each turn after its first.
-const SETTLED: u32 = 4;
+pub(super) const SETTLED: u32 = 4;
 const FIXED_RAYS: u32 = crate::shading::dynamic_gi::FIXED_RAYS_PER_FRAME;
 // The most rays at High, which a probe that starts afresh within a spacing
 // of the camera traces, and with its fixed rays; and the fewest a probe that
 // starts afresh traces, an eighth of them, as Wicked's farthest surfels
 // trace an eighth of its nearest's.
-const MOST_RAYS: u32 = crate::shading::dynamic_gi::MOST_RAYS;
+pub(super) const MOST_RAYS: u32 = crate::shading::dynamic_gi::MOST_RAYS;
 const STARTING_RAYS: u32 = MOST_RAYS + FIXED_RAYS;
-const STARTING_LEAST: u32 = MOST_RAYS / 8;
+pub(super) const STARTING_LEAST: u32 = MOST_RAYS / 8;
 // The frames within which every probe within 128 spacings of the camera
 // takes a turn while the frame's budget holds every request
 // (DDGI_PERIOD_MAX).
-const PERIOD: usize = 8;
+pub(super) const PERIOD: usize = 8;
 
 // Under an unchanging sky every probe's light settles, so each traces the
 // fewest rays on its turns and the volume then pauses; a probe that starts
 // afresh traces many, as a restart's do. A scroll by whole spacings
 // keeps the probes that stay, so only those of the planes that enter trace
 // the most: one plane forward, the planes of two axes at once, and after a
-// move of the render origin, in its new frame. An origin off the lattice is
-// another placement, and every probe starts again.
+// move of the render origin, in its new frame. An origin between the
+// lattice's points moves no probe, which lie at the point nearest it, so the
+// settled volume stays paused; another spacing is another placement, and
+// every probe starts again.
 #[test]
 fn a_scroll_starts_only_the_probes_that_enter() {
     let Some((device, queue)) = test_support::device() else {
@@ -2948,9 +3052,7 @@ fn a_scroll_starts_only_the_probes_that_enter() {
     };
     let mut scene = Scene::new(&device, &queue);
     let environment = uniform_environment(&device, &queue, &mut scene, [0.5; 3]);
-    scene
-        .set_dynamic_gi_volume(&device, Some(SCROLLED))
-        .unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[SCROLLED]).unwrap();
     let mut input = input(Vec3::new(0., 0., 6.));
     input.environment = crate::FrameEnvironment::Map(environment);
     let settings = settings(DynamicGiQuality::High);
@@ -2961,10 +3063,12 @@ fn a_scroll_starts_only_the_probes_that_enter() {
     // again.
     let mut scroll_to = |scene: &mut Scene, input: &FrameInput, origin: Vec3| {
         let volume = DynamicGiVolume { origin, ..SCROLLED };
-        scene.set_dynamic_gi_volume(&device, Some(volume)).unwrap();
+        scene.set_dynamic_gi_volumes(&device, &[volume]).unwrap();
         render(&device, &queue, &mut renderer, scene, input, &settings, 1);
-        let rays = renderer.test_dynamic_gi().test_probe_rays(&device, &queue);
-        let paused = renderer.test_dynamic_gi().test_paused(&device, &queue);
+        let rays = renderer
+            .test_dynamic_gi()
+            .test_probe_rays(&device, &queue, 0);
+        let paused = renderer.test_dynamic_gi().test_paused(&device, &queue, 0);
         render(&device, &queue, &mut renderer, scene, input, &settings, 100);
         let started = rays.iter().filter(|&&rays| rays >= STARTING_LEAST).count();
         let rest = rays
@@ -3006,7 +3110,7 @@ fn a_scroll_starts_only_the_probes_that_enter() {
     scene.move_origin(&device, &queue, to).unwrap();
     input.camera.eye -= to;
     input.camera.view = Mat4::from_translation(-input.camera.eye);
-    let moved = scene.dynamic_gi_volume().unwrap().origin;
+    let moved = scene.dynamic_gi_volumes().next().unwrap().origin;
     assert_eq!(
         scroll_to(&mut scene, &input, moved),
         (0, true, false),
@@ -3017,11 +3121,41 @@ fn a_scroll_starts_only_the_probes_that_enter() {
         (16, true, false),
         "a scroll after the move"
     );
-    // A quarter spacing off the lattice.
+    // A quarter spacing on from there: the same lattice point is nearest.
     let off = moved + Vec3::new(0., 0., 2.5);
     assert_eq!(
         scroll_to(&mut scene, &input, off),
-        (32, true, false),
+        (0, true, true),
+        "an origin between lattice points"
+    );
+    // Three quarters on, the next point is, and its plane enters.
+    assert_eq!(
+        scroll_to(&mut scene, &input, moved + Vec3::new(0., 0., 3.5)),
+        (16, true, false),
+        "the next lattice point"
+    );
+    // Another spacing.
+    let placement = DynamicGiVolume {
+        origin: off,
+        spacing: SCROLLED.spacing * 1.25,
+        ..SCROLLED
+    };
+    scene.set_dynamic_gi_volumes(&device, &[placement]).unwrap();
+    render(
+        &device,
+        &queue,
+        &mut renderer,
+        &mut scene,
+        &input,
+        &settings,
+        1,
+    );
+    let rays = renderer
+        .test_dynamic_gi()
+        .test_probe_rays(&device, &queue, 0);
+    assert_eq!(
+        rays.iter().filter(|&&rays| rays >= STARTING_LEAST).count(),
+        32,
         "another placement"
     );
 }
@@ -3068,7 +3202,7 @@ fn a_scroll_keeps_each_probe_where_it_lies() {
         spacing: Vec3::ONE,
         probes: [8, 2, 3],
     };
-    scene.set_dynamic_gi_volume(&device, Some(volume)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[volume]).unwrap();
     let mut input = input(Vec3::new(0., 0.5, 6.));
     input.environment = crate::FrameEnvironment::Map(environment);
     let settings = settings(DynamicGiQuality::High);
@@ -3101,9 +3235,7 @@ fn a_scroll_keeps_each_probe_where_it_lies() {
         origin: volume.origin + Vec3::X,
         ..volume
     };
-    scene
-        .set_dynamic_gi_volume(&device, Some(scrolled))
-        .unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[scrolled]).unwrap();
     for frames in [1, 60] {
         render(
             &device,
@@ -3145,9 +3277,9 @@ fn a_render_origin_move_translates_the_volume_and_keeps_its_probes() {
     );
     let to = Vec3::new(4096.25, -64., -8191.5);
     scene.move_origin(&device, &queue, to).unwrap();
-    let moved = scene.dynamic_gi_volume().unwrap();
+    let moved = scene.dynamic_gi_volumes().next().unwrap();
     assert_eq!(moved.origin, LARGE.origin - to);
-    scene.set_dynamic_gi_volume(&device, Some(moved)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[moved]).unwrap();
     input.camera.eye = EYE - to;
     input.camera.view = Mat4::from_translation(-input.camera.eye);
     render(
@@ -3240,7 +3372,7 @@ fn a_capture_takes_the_submitted_probes_not_an_abandoned_frames() {
             material.roughness = 1.;
         },
     );
-    scene.set_dynamic_gi_volume(&device, Some(VOLUME)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
     let input = input(Vec3::new(0., 0., 3.));
     let settings = settings(DynamicGiQuality::High);
     let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
@@ -3271,7 +3403,7 @@ fn a_capture_takes_the_submitted_probes_not_an_abandoned_frames() {
         origin: VOLUME.origin + Vec3::X * VOLUME.spacing.x * VOLUME.probes[0] as f32,
         ..VOLUME
     };
-    scene.set_dynamic_gi_volume(&device, Some(away)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[away]).unwrap();
     let output = crate::view::targets::target(&device, "abandoned", SIZE, gbuffer::COLOR);
     let mut encoder = device.create_command_encoder(&Default::default());
     renderer.render(
@@ -3294,7 +3426,7 @@ fn a_capture_takes_the_submitted_probes_not_an_abandoned_frames() {
         &settings,
     );
     assert_eq!(pending, submitted, "a scroll no frame has run");
-    scene.set_dynamic_gi_volume(&device, Some(VOLUME)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
     let after = capture_sum(
         &device,
         &queue,
@@ -3341,7 +3473,7 @@ fn room_probes(
             )
             .unwrap();
     }
-    scene.set_dynamic_gi_volume(device, Some(VOLUME)).unwrap();
+    scene.set_dynamic_gi_volumes(device, &[VOLUME]).unwrap();
     let mut input = input(Vec3::new(0., 0., 4.));
     input.environment = crate::FrameEnvironment::Map(environment);
     let settings = settings(DynamicGiQuality::High);
@@ -3452,7 +3584,7 @@ fn reports_number_their_frames_and_count_those_skipped() {
     };
     let mut scene = Scene::new(&device, &queue);
     let environment = uniform_environment(&device, &queue, &mut scene, [0.5; 3]);
-    scene.set_dynamic_gi_volume(&device, Some(VOLUME)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
     let mut input = input(Vec3::new(0., 0., 8.));
     input.environment = crate::FrameEnvironment::Map(environment);
     let mut settings = settings(DynamicGiQuality::High);
@@ -3462,7 +3594,9 @@ fn reports_number_their_frames_and_count_those_skipped() {
     let mut turns = vec![0u32; 64];
     let mut frame = |renderer: &mut TestRenderer, turns: &mut Vec<u32>| {
         render(&device, &queue, renderer, &mut scene, &input, &settings, 1);
-        let rays = renderer.test_dynamic_gi().test_probe_rays(&device, &queue);
+        let rays = renderer
+            .test_dynamic_gi()
+            .test_probe_rays(&device, &queue, 0);
         for (turns, &rays) in turns.iter_mut().zip(&rays) {
             *turns += u32::from(rays > 0);
         }
@@ -3510,7 +3644,9 @@ fn reports_number_their_frames_and_count_those_skipped() {
     assert_eq!(report.fixed_rays, fixed);
     assert_eq!(
         report.rays + report.fixed_rays,
-        renderer.test_dynamic_gi().test_traced_rays(&device, &queue)
+        renderer
+            .test_dynamic_gi()
+            .test_traced_rays(&device, &queue, 0)
     );
 }
 
@@ -3578,7 +3714,7 @@ fn the_clock_changes_the_probes_inputs_only_where_a_surface_moves() {
         material.unlit = unlit;
         material.alpha = alpha;
         test_support::add_static(&device, &queue, &mut scene, cube);
-        scene.set_dynamic_gi_volume(&device, Some(VOLUME)).unwrap();
+        scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
         let mut input = input(Vec3::new(0., 0., 8.));
         input.environment = crate::FrameEnvironment::Map(environment);
         for elapsed_seconds in [0., 1.] {
@@ -3634,7 +3770,7 @@ fn a_sky_atlas_refreshing_under_held_lights_changes_the_probes_environment() {
     let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
     let mut scene = Scene::new(&device, &queue);
     test_support::add_static(&device, &queue, &mut scene, test_support::cube());
-    scene.set_dynamic_gi_volume(&device, Some(VOLUME)).unwrap();
+    scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
     let mut input = input(Vec3::new(0., 0., 8.));
     input.environment = crate::FrameEnvironment::Sky(crate::Sky {
         ground_height: -10.,
@@ -3681,7 +3817,7 @@ fn a_sky_atlas_refreshing_under_held_lights_changes_the_probes_environment() {
 
 /// `floor_scene` with a point light beside the sun, so a probe hit draws
 /// which of the two lights it takes from the trace's random numbers.
-fn two_lights(device: &wgpu::Device, queue: &wgpu::Queue) -> (Scene, FrameInput) {
+pub(super) fn two_lights(device: &wgpu::Device, queue: &wgpu::Queue) -> (Scene, FrameInput) {
     let (mut scene, input, _) = floor_scene(device, queue);
     scene
         .add_light(
@@ -3703,12 +3839,12 @@ fn two_lights(device: &wgpu::Device, queue: &wgpu::Queue) -> (Scene, FrameInput)
 }
 
 /// Renders `frames` frames of the scene `make` builds on two renderers of
-/// one device, each with a scene of its own, returns the rays each probe
-/// blended in the first, and requires the two volumes
-/// to hold the same words after each frame: the probe texture every view
-/// samples, the blends' history, the probes' states, the rays each traced
-/// and their results.
-fn hold_the_same_probes(
+/// one device, each with a scene of its own, returns the rays each probe of
+/// the finest volume blended in the first, and requires the two scenes'
+/// volumes to hold the same words after each frame, cascade by cascade: the
+/// probe texture every view samples, the blends' history, the probes'
+/// states, the rays each traced and their results.
+pub(super) fn hold_the_same_probes(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     make: fn(&wgpu::Device, &wgpu::Queue) -> (Scene, FrameInput),
     settings: &Settings,
@@ -3727,7 +3863,12 @@ fn hold_the_same_probes(
                 renderer.ray_tracing_in_effect(settings, scene),
                 settings.hardware_ray_tracing
             );
-            renderer.test_dynamic_gi().test_state(device, queue)
+            let stage = renderer.test_dynamic_gi();
+            let cascades = 0..crate::DYNAMIC_GI_MAX_CASCADES;
+            let state: Vec<_> = cascades
+                .flat_map(|cascade| stage.test_state(device, queue, cascade))
+                .collect();
+            state
         });
         let names = |state: &[(&str, Vec<u32>)]| -> Vec<(String, usize)> {
             state
@@ -3748,7 +3889,7 @@ fn hold_the_same_probes(
             first_rays = renderers[0]
                 .2
                 .test_dynamic_gi()
-                .test_probe_rays(device, queue);
+                .test_probe_rays(device, queue, 0);
         }
     }
     first_rays
