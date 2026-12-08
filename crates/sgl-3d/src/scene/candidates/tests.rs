@@ -37,13 +37,14 @@ fn mesh(material: usize, need: u32) -> CandidateMesh {
         word: 0,
         chain: NO_CHAIN,
         positions: (0, 0),
+        indexed_caster: false,
     }
 }
 
 fn place(candidates: &mut Candidates, index: usize, meshes: &[CandidateMesh]) -> bool {
     let model = ModelId::issue(0, 1);
     candidates
-        .place(index, (model, meshes), false, None, false)
+        .place(index, (model, meshes), Taken::default(), None)
         .is_ok()
 }
 

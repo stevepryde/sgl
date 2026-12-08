@@ -164,10 +164,11 @@ fn cull_visible(first:u32,index:u32,mesh:u32,late:bool) {
 
 // The early instance cull: one invocation a candidate slot, dispatched
 // directly over the view's candidates (CullView.candidates, its workgroups
-// along x CullView.candidate_side). A candidate in the view's population
-// whose chain's bounds reach the view's clip volume takes its level and is
-// tested against the clip volume by that level's bounds; one that passes
-// and, where the early phase tests occlusion, is not hidden behind the
+// along x CullView.candidate_side). A cascade leaves the indexed casters its
+// CPU-built list draws. A candidate in the view's population whose chain's
+// bounds reach the view's clip volume takes its level and is tested
+// against the clip volume by that level's bounds; one that passes and,
+// where the early phase tests occlusion, is not hidden behind the
 // last submitted frame's depth at its previous pose joins the visible list
 // with its level's mesh (cull_visible), and one that is joins the late
 // list with its level's index in its chain. Each list holds a slot for
@@ -180,6 +181,9 @@ fn cull_instances(@builtin(workgroup_id) workgroup:vec3<u32>,@builtin(local_invo
  }
  let candidate=cull_candidates[index];
  if candidate.draw_set==NO_SET {
+  return;
+ }
+ if (cull_view.flags&CULL_INDEXED_CASTERS)!=0u && (candidate.flags&CANDIDATE_INDEXED_CASTER)!=0u {
   return;
  }
  let flags=cull_objects[candidate.object].flags;

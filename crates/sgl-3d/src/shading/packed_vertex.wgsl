@@ -3,14 +3,17 @@
 // reader loads the words and decodes them here: the position is three f32;
 // each 16-bit pair holds its first value in the low half.
 //
-// Godot b130438's decoding (MIT, see LICENSE-godot.txt):
-// Vector3::octahedron_decode (core/math/vector3.cpp) and axis_angle_to_tbn
-// and _unpack_vertex_attributes
-// (servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl).
+// The UVs, colour and lightmap UV decode as Godot b130438's
+// _unpack_vertex_attributes does (MIT, see LICENSE-godot.txt;
+// servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl);
+// the tangent frame as Filament ef1a133's toTangentFrame does
+// (shaders/src/common_math.glsl 159-174; Apache-2.0, see
+// LICENSE-filament.txt), from its three smallest components and the index
+// of the largest (D-180).
 const PACKED_VERTEX_WORDS:u32=8u;
 const PACKED_VERTEX_POSITION:u32=0u;
-const PACKED_VERTEX_AXIS:u32=3u;
-const PACKED_VERTEX_ANGLE_CHART:u32=4u;
+const PACKED_VERTEX_FRAME:u32=3u;
+const PACKED_VERTEX_FRAME_CHART:u32=4u;
 const PACKED_VERTEX_UV:u32=5u;
 const PACKED_VERTEX_COLOR:u32=6u;
 const PACKED_VERTEX_LIGHTMAP_UV:u32=7u;
@@ -20,34 +23,35 @@ struct PackedFrame {
  normal:vec3<f32>,
  tangent:vec4<f32>,
 }
-// The unit vector at `encoded` on Godot's octahedron (0..1 on each axis).
-fn packed_vertex_octahedral(encoded:vec2<f32>)->vec3<f32> {
- let f=encoded*2.-vec2(1.);
- var n=vec3(f,1.-abs(f.x)-abs(f.y));
- let fold=clamp(-n.z,0.,1.);
- n.x+=select(fold,-fold,n.x>=0.);
- n.y+=select(fold,-fold,n.y>=0.);
- return normalize(n);
+// A kept component of a frame's quaternion: 15 bits across +-1/sqrt(2),
+// the range of any component but the largest.
+fn packed_vertex_frame_component(bits:u32)->f32 {
+ return (f32(bits&0x7fffu)*(2./32767.)-1.)*0.70710678118654752;
 }
-// The frame of a vertex's `axis` and `angle_chart` words: the rows of the
-// rotation by the angle about the axis are its tangent, bitangent and
-// normal; the angle's half holds the handedness.
-fn packed_vertex_frame(axis:u32,angle_chart:u32)->PackedFrame {
- let rotation_axis=packed_vertex_octahedral(unpack2x16unorm(axis));
- let code=f32(angle_chart&0xffffu)/65535.;
- let handedness=select(-1.,1.,code>.5);
- let angle=abs(code*2.-1.)*3.14159265358979;
- let c=cos(angle);
- let s=sin(angle);
- let complement=(1.-c)*rotation_axis;
- let sine_axis=s*rotation_axis;
- let tangent=complement.x*rotation_axis+vec3(c,-sine_axis.z,sine_axis.y);
- let normal=complement.z*rotation_axis+vec3(-sine_axis.y,sine_axis.x,c);
- return PackedFrame(normal,vec4(tangent,handedness));
+// The frame of a vertex's `frame` and `frame_chart` words: the unit
+// quaternion whose rotation's columns are its tangent, bitangent and normal,
+// its largest component, left out and positive, rebuilt as the one that
+// makes it unit; the handedness is bit 15 of `frame_chart`. Products and
+// one square root, no sine or cosine.
+fn packed_vertex_frame(frame:u32,frame_chart:u32)->PackedFrame {
+ let kept=vec3(packed_vertex_frame_component(frame),packed_vertex_frame_component(frame>>15u),packed_vertex_frame_component(frame_chart));
+ let largest=sqrt(max(1.-dot(kept,kept),0.));
+ let at=frame>>30u;
+ var q=vec4(kept,largest);
+ if at==0u {
+  q=vec4(largest,kept);
+ } else if at==1u {
+  q=vec4(kept.x,largest,kept.yz);
+ } else if at==2u {
+  q=vec4(kept.xy,largest,kept.z);
+ }
+ let normal=vec3(0.,0.,1.)+vec3(2.,-2.,-2.)*q.x*q.zwx+vec3(2.,2.,-2.)*q.y*q.wzy;
+ let tangent=vec3(1.,0.,0.)+vec3(-2.,2.,-2.)*q.y*q.yxw+vec3(-2.,2.,2.)*q.z*q.zwx;
+ return PackedFrame(normal,vec4(tangent,select(-1.,1.,(frame_chart&0x8000u)!=0u)));
 }
 // The lightmap chart's index in its mesh's table.
-fn packed_vertex_chart(angle_chart:u32)->u32 {
- return angle_chart>>16u;
+fn packed_vertex_chart(frame_chart:u32)->u32 {
+ return frame_chart>>16u;
 }
 // The UV of `uv` across its mesh's rectangle `rect` (min in xy, extent in
 // zw).

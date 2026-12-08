@@ -38,7 +38,7 @@ const VERTEX: &str = r#"
  var o:Fragment;
  o.clip=vec4((v.color.x+(v.position.x-v.color.x)*v.color.y)/4.,v.position.y,0.,1.);
  let model=objects[0].model;
- o.world=(model*vec4(v.position,1.)).xyz;o.normal=object_normal(model,v.normal);o.tangent=object_tangent(model,v.tangent,v.normal);o.uv=v.uv;o.color=v.color;
+ o.world=(model*vec4(v.position,1.)).xyz;let mirrored=object_mirrored(0u);o.normal=object_normal(model,v.normal,mirrored);o.tangent=object_tangent(model,v.tangent,normalize(o.normal),mirrored);o.uv=v.uv;o.color=v.color;
  return o;
 }
 // The screen is the mesh's own positions, so raster's side is the

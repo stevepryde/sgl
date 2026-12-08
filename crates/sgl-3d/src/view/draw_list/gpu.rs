@@ -18,6 +18,8 @@
 //! visibility_buffer_raster_node.rs 592, visibility_buffer_hardware_raster.wesl),
 //! and for a cascade one `draw_indexed_indirect` per opaque set of its
 //! paired sections over `PAIRED_INDICES`, so they keep the vertex reuse an indexed draw has.
+//! A cascade draws its static instances' indexed casters from its CPU-built
+//! indexed list (`indexed`), which its cull leaves to it, in the same pass.
 //! Only the camera culls a late phase, while occlusion culling runs; only
 //! the cascades pair.
 mod indexed;
@@ -26,8 +28,9 @@ use crate::Scene;
 use crate::content::identity::MaterialId;
 use crate::shading::culling::{
     CANDIDATE_STATISTICS_WORDS, CULL_CAMERA, CULL_CANDIDATE_STATISTICS, CULL_DISPATCH_WORDS,
-    CULL_FRUSTUM, CULL_LOD, CULL_NEAR, CULL_PAIRED, CULL_WORKGROUP, CullListsHeader,
-    CullStatistics, CullView, DrawCommand, PAIRED_INDICES, dispatch_side, late_entries, words,
+    CULL_FRUSTUM, CULL_INDEXED_CASTERS, CULL_LOD, CULL_NEAR, CULL_PAIRED, CULL_WORKGROUP,
+    CullListsHeader, CullStatistics, CullView, DrawCommand, PAIRED_INDICES, dispatch_side,
+    late_entries, words,
 };
 use crate::shading::vertex::{DRAW_INSTANCE_SLOT, DrawInstance};
 use crate::view::ViewData;
@@ -96,7 +99,7 @@ pub(crate) struct GpuList {
     candidates: u32,
     candidate_statistics: bool,
     drawn: Vec<DrawnSet>,
-    /// Zero-copy cluster-culled indexed fast path for directional cascades.
+    /// A cascade's CPU-built indexed list of its indexed casters.
     indexed: Option<indexed::IndexedCascade>,
 }
 
@@ -304,7 +307,8 @@ impl GpuList {
                 material.enabled(Some(view.visibility_mask))
                     && (mirror.is_none() || material.values.planar_reflector != mirror)
             } else {
-                material.casts_directional_shadow(view.visibility_mask)
+                // A set of indexed casters alone is the CPU-built list's.
+                material.casts_directional_shadow(view.visibility_mask) && sets.pulled(index)
             };
             if !shown {
                 continue;
@@ -318,12 +322,12 @@ impl GpuList {
             });
         }
         let indexed = &mut self.indexed;
-        if !camera && paired {
+        if view.flags & CULL_INDEXED_CASTERS != 0 {
             indexed
                 .get_or_insert_with(|| indexed::IndexedCascade::new(device))
                 .prepare(device, queue, scene, &view);
         } else if let Some(indexed) = indexed {
-            indexed.deactivate();
+            indexed.clear();
         }
     }
 
@@ -390,13 +394,11 @@ impl GpuList {
         }
     }
 
-    /// The draws `draw` issues: one per set it draws and phase it culls,
-    /// and one more per opaque set where it pairs.
+    /// The draws `draw` issues: its indexed list's, one per set it draws
+    /// and phase it culls, and one more per opaque set where it pairs.
     #[cfg(any(test, feature = "diagnostics"))]
     pub fn draws(&self) -> usize {
-        if let Some(indexed) = self.indexed.as_ref().filter(|i| i.active()) {
-            return indexed.draws();
-        }
+        let indexed = self.indexed.as_ref().map_or(0, |indexed| indexed.draws());
         // The sets whose paired sections it draws indexed: the opaque ones
         // (`SET_PAIRS`).
         let paired = self
@@ -404,7 +406,7 @@ impl GpuList {
             .iter()
             .filter(|set| self.paired && set.variant.alpha == Alpha::Opaque)
             .count();
-        self.drawn.len() * self.phases().len() + paired
+        indexed + self.drawn.len() * self.phases().len() + paired
     }
 
     /// Issues every phase's draws in `pass`, whose group 0 the caller
@@ -456,7 +458,9 @@ impl GpuList {
         self.issue(scene, pipelines, pass, kind, &[phase], &|_| true)
     }
 
-    /// Per set whose material `drawn` holds for, in set order, one
+    /// Its indexed list's draws whose material `drawn` holds for, where it
+    /// has one and the early phase draws; then per set whose material
+    /// `drawn` holds for, in set order, one
     /// indirect draw of each of `phases`' commands, whose instances are the
     /// sections in the set's region of that phase's cluster list, with its
     /// pipeline and material and, in a pass whose casters pull from it, its
@@ -473,14 +477,15 @@ impl GpuList {
         phases: &[Phase],
         drawn: &dyn Fn(MaterialId) -> bool,
     ) -> usize {
-        if kind == GeometryPass::DirectionalShadow
-            && phases == [Phase::Early]
-            && let Some(indexed) = self.indexed.as_ref().filter(|i| i.active())
+        let mut issued = 0;
+        if phases.contains(&Phase::Early)
+            && let Some(indexed) = &self.indexed
         {
-            return indexed.issue(scene, pipelines, pass, drawn);
+            debug_assert_eq!(kind, GeometryPass::DirectionalShadow);
+            issued += indexed.issue(scene, pipelines, pass, drawn);
         }
         if self.drawn.is_empty() {
-            return 0;
+            return issued;
         }
         pass.set_bind_group(1, &scene.scene_group, &[]);
         let paired = self.paired && phases.contains(&Phase::Early);
@@ -493,7 +498,6 @@ impl GpuList {
         let command = std::mem::size_of::<DrawCommand>() as u64;
         let first = std::mem::size_of::<CullStatistics>() as u64;
         let mut positions = None;
-        let mut issued = 0;
         for set in self.drawn.iter().filter(|set| drawn(set.material)) {
             let bound = binder.bind(pass, scene, set.variant, set.material);
             if kind.binds_caster_positions() && positions != Some(set.positions) {
@@ -583,7 +587,8 @@ pub(crate) fn camera_cull(view: &ViewData, size: [u32; 2], mask: u32, culling: b
 /// its casters, against its clip volume without its near plane, since a
 /// caster between the light and the cascade casts into it (Bevy pushes a
 /// cascade frustum's near plane to infinity), at level 0, since shadows
-/// keep the original geometry, its paired sections drawn indexed.
+/// keep the original geometry, its paired sections drawn indexed and its
+/// indexed casters left to its CPU-built list.
 pub(crate) fn cascade_cull(view: &ViewData, mask: u32) -> CullView {
     let (planes, plane_errors) = Frustum::planes(
         Mat4::from_cols_array_2d(&view.uniform.view),
@@ -594,7 +599,7 @@ pub(crate) fn cascade_cull(view: &ViewData, mask: u32) -> CullView {
         planes,
         plane_errors,
         visibility_mask: mask,
-        flags: CULL_FRUSTUM | CULL_PAIRED,
+        flags: CULL_FRUSTUM | CULL_PAIRED | CULL_INDEXED_CASTERS,
         ..bytemuck::Zeroable::zeroed()
     }
 }

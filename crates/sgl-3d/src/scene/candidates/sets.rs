@@ -53,6 +53,9 @@ struct Set {
     /// the most among its levels.
     candidates: u32,
     need: u32,
+    /// Its candidates a cascade's cull may take: all but indexed casters
+    /// (`CANDIDATE_INDEXED_CASTER`), which its CPU-built list draws.
+    pulled: u32,
     region: Range<u32>,
 }
 
@@ -82,10 +85,11 @@ impl Sets {
         }
     }
 
-    /// Adds a candidate drawing at most `need` sections to the set of
-    /// `key`, whose material looks as `look` says, adding the set when there
-    /// is none; returns its index. Its region grows to hold them.
-    pub fn add(&mut self, key: SetKey, look: SetLook, need: u32) -> u32 {
+    /// Adds a candidate drawing at most `need` sections, an indexed caster
+    /// where `indexed` says, to the set of `key`, whose material looks as
+    /// `look` says, adding the set when there is none; returns its index.
+    /// Its region grows to hold them.
+    pub fn add(&mut self, key: SetKey, look: SetLook, need: u32, indexed: bool) -> u32 {
         let index = match self.by_key.get(&key) {
             Some(&index) => index,
             None => {
@@ -98,6 +102,7 @@ impl Sets {
                     look,
                     candidates: 0,
                     need: 0,
+                    pulled: 0,
                     region: 0..0,
                 });
                 self.by_key.insert(key, index);
@@ -107,18 +112,21 @@ impl Sets {
         let set = self.sets[index as usize].as_mut().unwrap();
         set.candidates += 1;
         set.need += need;
+        set.pulled += u32::from(!indexed);
         self.place(index);
         index
     }
 
-    /// Removes a candidate drawing at most `need` sections from set
-    /// `index`, ending the set with its last one.
-    pub fn remove(&mut self, index: u32, need: u32) {
+    /// Removes a candidate drawing at most `need` sections, an indexed
+    /// caster where `indexed` says, from set `index`, ending the set with
+    /// its last one.
+    pub fn remove(&mut self, index: u32, need: u32, indexed: bool) {
         let set = self.sets[index as usize]
             .as_mut()
             .expect("a candidate's set lives");
         set.candidates -= 1;
         set.need -= need;
+        set.pulled -= u32::from(!indexed);
         if set.candidates == 0 {
             let set = self.sets[index as usize].take().unwrap();
             self.regions.free(set.region);
@@ -184,6 +192,14 @@ impl Sets {
             set.as_ref()
                 .map(|set| (index as u32, set.key, set.region.clone()))
         })
+    }
+
+    /// Whether set `index` holds a candidate a cascade's cull may take,
+    /// so a cascade draws it.
+    pub fn pulled(&self, index: u32) -> bool {
+        self.sets[index as usize]
+            .as_ref()
+            .is_some_and(|set| set.pulled > 0)
     }
 
     /// The set records' buffer.

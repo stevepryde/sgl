@@ -42,33 +42,35 @@ fn material_shaded_vertex(object:u32,rest:MaterialVertex,previous:bool)->Materia
  return shaded;
 }
 // The fragment of vertex `rest` of the instance whose object record is at
-// index `object`, with its lightmap chart's UV and bounds. Motion is
+// index `object`, with its lightmap UV and its chart's word in the scene
+// source. Motion is
 // measured from `previous_position` at the instance's previous pose, where
 // the pipeline writes motion as the material's vertex function places it
 // at the last submitted frame, with this frame's normal and tangent.
-fn vertex(object:u32,rest:MaterialVertex,uv1:vec2<f32>,lightmap_uv:vec2<f32>,lightmap_bounds:vec4<f32>,previous_position:vec3<f32>)->Fragment {
+fn vertex(object:u32,rest:MaterialVertex,uv1:vec2<f32>,lightmap_uv:vec2<f32>,lightmap_chart:u32,previous_position:vec3<f32>)->Fragment {
  var o:Fragment;
  let model=objects[object].model;
  let v=material_shaded_vertex(object,rest,false);
  let p=object_world_point(object,v.position);
  o.clip=scene_raster_clip(p);
  o.world=p.xyz;
- o.normal=object_normal(model,v.normal);
- o.tangent=object_tangent(model,v.tangent,v.normal);
+ let mirrored=object_mirrored(object);
+ o.normal=object_normal(model,v.normal,mirrored);
+ o.tangent=object_tangent(model,v.tangent,normalize(o.normal),mirrored);
  o.uv=v.uv;
  o.uv1=uv1;
  o.color=v.color;
- o.custom=v.custom;
- o.instance=material_instance(object,false);
+ fragment_set_shader_inputs(&o,v.custom,material_instance(object,false));
  o.lightmap_uv=lightmap_uv;
- o.lightmap_bounds=lightmap_bounds;
- o.current_clip=view.stable_view_projection*p;
+ o.lightmap_chart=lightmap_chart;
+ let current=view.stable_view_projection*p;
+ o.current_clip=current.xyw;
  var previous=rest;
  previous.position=previous_position;
  if motion_vertices {
   previous=material_shaded_vertex(object,previous,true);
  }
- o.previous_clip=view.previous_view_projection*(objects[object].previous_model*vec4(previous.position,1));
+ o.previous_clip=(view.previous_view_projection*(objects[object].previous_model*vec4(previous.position,1))).xyw;
  return o;
 }
 // The unit view vector of the pass's view at `world` (pbr_view): toward its

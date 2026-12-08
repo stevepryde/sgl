@@ -135,7 +135,8 @@ impl GeometryPass {
     /// uses screen-space derivatives (the mapped normal, the
     /// variance-filtered roughness), by up to a few per cent, which FSR's
     /// history then keeps (#354). The same pass over pulled vertices is
-    /// bit-exact between encodes and between runs.
+    /// bit-exact between encodes and between runs, so camera passes that
+    /// read no primitive index stay pulled too (D-180).
     pub fn pulled(self) -> bool {
         !matches!(self, Self::CaptureShadow | Self::LocalShadow)
     }

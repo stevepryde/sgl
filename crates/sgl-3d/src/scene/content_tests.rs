@@ -415,7 +415,7 @@ fn sample(at:u32,mesh:u32,triangle:u32,origin:vec3<f32>) {{
  result[at]=hit.lightmap_bounds;
  result[at+1u]=vec4(select(0.,1.,hit.hit),f32(hit.mesh_id),f32(hit.primitive_id),0.);
  for(var corner=0u;corner<3u;corner++) {{
-  result[at+2u+corner]=scene_source_vertex({object}u,mesh,triangle*3u+corner).lightmap_bounds;
+  result[at+2u+corner]=scene_v4(scene_source_vertex({object}u,mesh,triangle*3u+corner,true).lightmap_chart);
  }}
 }}
 @compute @workgroup_size(1) fn observe() {{

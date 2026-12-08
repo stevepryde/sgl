@@ -41,6 +41,21 @@ pub(crate) const OBJECT_HAS_OVERRIDE: u32 = 16;
 /// `Object::flags`: its material override fades it
 /// (`MaterialOverride::fades`), so its opaque meshes draw blended.
 pub(crate) const OBJECT_OVERRIDE_BLENDED: u32 = 32;
+/// `Object::flags`: its pose mirrors, its determinant negative, as its
+/// pipeline variant's cull takes it (`object_mirrored`): a vertex's normal
+/// and tangent and a fragment's side read the bit, so neither stage takes
+/// the pose's determinant (D-180).
+pub(crate) const OBJECT_MIRRORED: u32 = 64;
+
+/// `OBJECT_MIRRORED` where `pose` mirrors, else 0: the one test of a pose's
+/// mirroring that its object record and its pipeline variant share.
+pub(crate) fn object_mirrored(pose: glam::Mat4) -> u32 {
+    if pose.determinant() < 0. {
+        OBJECT_MIRRORED
+    } else {
+        0
+    }
+}
 
 /// One rendered view (`View` in uniforms.wgsl).
 #[repr(C)]

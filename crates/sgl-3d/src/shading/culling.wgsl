@@ -22,19 +22,24 @@ const NO_CHAIN:u32=4294967295u;
 // A late list entry's level of a candidate drawn at its own mesh, rather
 // than at an alternative of its chain.
 const NO_LEVEL:u32=4294967295u;
+// DrawCandidate.flags: a static instance's mesh that cascades draw from
+// their CPU-built indexed list.
+const CANDIDATE_INDEXED_CASTER:u32=1u;
 // DrawSet.flags: its material casts the directional shadow; it is opaque,
 // so a cascade draws its paired sections indexed.
 const SET_CASTS_DIRECTIONAL_SHADOW:u32=1u;
 const SET_PAIRS:u32=2u;
 // CullView.flags: the camera's population (else a cascade's), the clip
 // volume test, its near plane, the level of detail, per-candidate
-// statistics, and paired sections appended to their sets' paired regions.
+// statistics, paired sections appended to their sets' paired regions, and
+// indexed casters left to the view's CPU-built list.
 const CULL_CAMERA:u32=1u;
 const CULL_FRUSTUM:u32=2u;
 const CULL_NEAR:u32=4u;
 const CULL_LOD:u32=8u;
 const CULL_CANDIDATE_STATISTICS:u32=16u;
 const CULL_PAIRED:u32=32u;
+const CULL_INDEXED_CASTERS:u32=64u;
 // CullOcclusion.flags: the early phase tests against the last submitted
 // frame's depth pyramid.
 const OCCLUSION_EARLY:u32=1u;
@@ -61,7 +66,8 @@ const CANDIDATE_STATISTICS_WORDS:u32=2u;
 // One instance's mesh, which a GPU-built view may draw: its bounds in its
 // model's space, its object record's index, its mesh's record word in the
 // scene source, its set, its level chain and its mesh's first vertex in its
-// set's positions slab, or NO_POSITIONS for a mesh without slab positions.
+// set's positions slab, or NO_POSITIONS for a mesh without slab positions,
+// and its flags.
 struct DrawCandidate {
  bounds_min:vec3<f32>,
  object:u32,
@@ -70,6 +76,7 @@ struct DrawCandidate {
  draw_set:u32,
  chain:u32,
  positions:u32,
+ flags:u32,
 }
 // One alternative of a mesh: its bounds in the base mesh's space, its error
 // bound in metres and its mesh's record word.

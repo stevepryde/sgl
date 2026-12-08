@@ -46,6 +46,8 @@ pub(super) struct PreparedMesh {
     pub positions: Vec<CasterVertex>,
     pub indices: Vec<u32>,
     pub ranges: MeshRanges,
+    /// Every section's triangles pair (`rays::paired`).
+    pub pairs: bool,
     /// None without triangles.
     pub clusters: Option<ClusteredIndices>,
 }
@@ -214,11 +216,15 @@ impl PreparedModel {
                             .collect()
                     }
                 });
+                let pairs = ranges.sections().all(|(_, section)| {
+                    rays::paired(&mesh.indices[section.start as usize..section.end as usize])
+                });
                 PreparedMesh {
                     material: mesh.material,
                     tangents,
                     positions,
                     ranges,
+                    pairs,
                     clusters: step(BuildStep::Clusters, || {
                         ClusteredIndices::new(&mesh.vertices, &mesh.indices)
                     }),

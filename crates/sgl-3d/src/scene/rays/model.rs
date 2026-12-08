@@ -297,7 +297,7 @@ pub(super) struct SectionRecord {
 pub(crate) const SECTION_PAIRED: u32 = 1 << 31;
 
 /// Whether `indices`, a section's, pair (`SECTION_PAIRED`).
-fn paired(indices: &[u32]) -> bool {
+pub(crate) fn paired(indices: &[u32]) -> bool {
     indices
         .chunks_exact(6)
         .all(|pair| pair[3] == pair[0] && pair[4] == pair[2])
@@ -426,7 +426,7 @@ mod record_tests {
                     &prepared.words[first + index * packed_words..][..packed_words],
                 ));
                 assert_eq!(packed.position, vertex.position);
-                let chart = (packed.angle_chart >> 16) as usize;
+                let chart = (packed.frame_chart >> 16) as usize;
                 let bounds: &[f32] = bytemuck::cast_slice(
                     &prepared.words[charts + chart * CHART_WORDS..][..CHART_WORDS],
                 );

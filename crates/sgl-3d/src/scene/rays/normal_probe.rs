@@ -78,6 +78,7 @@ pub(super) fn observe(device: &wgpu::Device, queue: &wgpu::Queue, probe: &Probe)
         label: Some("normal probe object"),
         contents: bytemuck::bytes_of(&ObjectUniform {
             model: probe.world.to_cols_array_2d(),
+            flags: shading::uniforms::object_mirrored(probe.world),
             ..bytemuck::Zeroable::zeroed()
         }),
         usage: wgpu::BufferUsages::STORAGE,

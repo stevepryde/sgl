@@ -337,7 +337,9 @@ them through unrefracted. A probe captured on an
   draw per material, pose kind and positions slab whatever the instance
   count, on native and in the browser alike; a cascade draws an opaque
   material's sections whose triangles pair as quads a second, indexed
-  way. A mesh holds at most 65,536 sections.
+  way, and a static instance's larger meshes whose triangles do not pair
+  indexed from their 16 m clusters, at any instance count. A mesh holds at
+  most 65,536 sections.
   `Scene::set_mesh_lods` registers up to 8 authored coarser chunks a mesh
   ([spatial mesh LOD](../README.md#spatial-mesh-lod)). While world-space
   reflections run or ray-traced shadows are in effect, primary draws retain

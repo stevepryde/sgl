@@ -37,6 +37,12 @@ pub(crate) const NO_SET: u32 = u32::MAX;
 /// `DrawCandidate::chain` of a mesh without alternatives.
 pub(crate) const NO_CHAIN: u32 = u32::MAX;
 
+/// `DrawCandidate::flags`: a static instance's mesh that directional
+/// cascades draw from their CPU-built indexed list
+/// (`Mesh::indexed_caster`), which a cascade's cull leaves
+/// (`CULL_INDEXED_CASTERS`).
+pub(crate) const CANDIDATE_INDEXED_CASTER: u32 = 1;
+
 /// `DrawSet::flags`: its material casts the directional shadow.
 pub(crate) const SET_CASTS_DIRECTIONAL_SHADOW: u32 = 1;
 /// `DrawSet::flags`: its material is opaque, so a cascade draws its paired
@@ -68,6 +74,9 @@ pub(crate) const CULL_CANDIDATE_STATISTICS: u32 = 16;
 /// region, which the view draws indexed over `PAIRED_INDICES`: a cascade's
 /// casters. The camera never draws indexed (`GeometryPass::pulled`).
 pub(crate) const CULL_PAIRED: u32 = 32;
+/// `CullView::flags`: candidates with `CANDIDATE_INDEXED_CASTER` are left
+/// to the view's CPU-built indexed list: a cascade's.
+pub(crate) const CULL_INDEXED_CASTERS: u32 = 64;
 
 /// The indices a paired draw's instance draws, over its slots: four a pair
 /// of its section's triangles, (a, b, c) then (a, c, d), the slots
@@ -103,7 +112,8 @@ pub(crate) const CULL_DISPATCH_WORDS: u32 = 9;
 /// deforming instance's deformed ones), its object record's index, its
 /// mesh's record word in the ray source, its set, its level chain and its
 /// mesh's first vertex in its set's positions slab (`scene::geometry`), or
-/// `NO_POSITIONS` for a mesh without slab positions.
+/// `NO_POSITIONS` for a mesh without slab positions, and its flags
+/// (`CANDIDATE_INDEXED_CASTER`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct DrawCandidate {
@@ -114,7 +124,7 @@ pub(crate) struct DrawCandidate {
     pub draw_set: u32,
     pub chain: u32,
     pub positions: u32,
-    pub padding: u32,
+    pub flags: u32,
 }
 
 impl DrawCandidate {
@@ -127,7 +137,7 @@ impl DrawCandidate {
         draw_set: NO_SET,
         chain: NO_CHAIN,
         positions: crate::shading::vertex::NO_POSITIONS,
-        padding: 0,
+        flags: 0,
     };
 }
 
@@ -347,6 +357,7 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
         ("CULL_MAX_WORKGROUPS", CULL_MAX_WORKGROUPS),
         ("NO_SET", NO_SET),
         ("NO_CHAIN", NO_CHAIN),
+        ("CANDIDATE_INDEXED_CASTER", CANDIDATE_INDEXED_CASTER),
         ("SET_CASTS_DIRECTIONAL_SHADOW", SET_CASTS_DIRECTIONAL_SHADOW),
         ("SET_PAIRS", SET_PAIRS),
         ("CULL_CAMERA", CULL_CAMERA),
@@ -355,6 +366,7 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
         ("CULL_LOD", CULL_LOD),
         ("CULL_CANDIDATE_STATISTICS", CULL_CANDIDATE_STATISTICS),
         ("CULL_PAIRED", CULL_PAIRED),
+        ("CULL_INDEXED_CASTERS", CULL_INDEXED_CASTERS),
         ("OCCLUSION_EARLY", OCCLUSION_EARLY),
         ("DISPATCH_EARLY_SECTIONS", DISPATCH_EARLY_SECTIONS),
         ("DISPATCH_LATE_INSTANCES", DISPATCH_LATE_INSTANCES),
@@ -398,7 +410,7 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 7] {
             "DrawCandidate",
             DrawCandidate,
             [
-                bounds_min, object, bounds_max, mesh, draw_set, chain, positions
+                bounds_min, object, bounds_max, mesh, draw_set, chain, positions, flags
             ]
         ),
         mirror!(

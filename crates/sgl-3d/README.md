@@ -1964,7 +1964,12 @@ whose triangles pair as quads do (each even triangle and the next are
 as the examples' meshers and Blender give them), so the corners a pair
 shares are shaded once: a depth-only pass is bound by the bytes and
 vertices it fetches. Other index orders, and masked materials, keep the
-pulled draw. The CPU walks no instance for these views: it builds
+pulled draw, except a static instance's mesh of more than one section that
+does not wholly pair: the cascade's cull leaves it, and the cascade draws it
+from a list the CPU builds over the mesh's 16 m caster clusters, indexed,
+so every vertex its triangles share is shaded once, at any number of
+instances. Beyond the static instances that hold such a mesh, the CPU
+walks no instance for these views: it builds
 the camera's blended list (culled per instance, sorted back to front), the
 local-light shadow faces and probe captures. Hardware culling preserves
 authored single/double-sided and mirrored materials. Each probe face uses
@@ -4956,7 +4961,8 @@ two with `Counters::since`, and compare versions by totals since lines move),
 draw candidates', sets', level chains' and each GPU-built view's cluster
 list's bytes), `View::diagnostic_draws` (the last frame's camera, blended
 and cascade draws as encoded: a GPU-built view's one per set and phase,
-and a cascade's second per opaque set, its paired sections' indexed draw),
+a cascade's second per opaque set, its paired sections' indexed draw, and
+a cascade's indexed casters' draws),
 `View::diagnostic_view_times` (the CPU time the camera's and each
 cascade's draw list took to build, preparing and encoding its cull, and to
 record), and `Diagnostics::dynamic_gi` with

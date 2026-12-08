@@ -34,7 +34,7 @@ mod layout;
 mod model;
 #[cfg(test)]
 pub(crate) use layout::{constants, mirrors};
-pub(crate) use model::{PreparedRayModel, RayMesh, prepare_model};
+pub(crate) use model::{PreparedRayModel, RayMesh, paired, prepare_model};
 #[cfg(test)]
 mod query;
 #[cfg(all(test, not(target_arch = "wasm32")))]

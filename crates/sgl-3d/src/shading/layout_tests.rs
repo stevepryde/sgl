@@ -1653,6 +1653,11 @@ fn rust_constants_match_wgsl_twins() {
             naga::Literal::U32(crate::shading::uniforms::OBJECT_OVERRIDE_BLENDED),
         ),
         Constant::new(
+            "geometry",
+            "OBJECT_MIRRORED",
+            naga::Literal::U32(crate::shading::uniforms::OBJECT_MIRRORED),
+        ),
+        Constant::new(
             "cull",
             "LOD_PIXELS",
             naga::Literal::F32(crate::shading::lod::LOD_PIXELS),

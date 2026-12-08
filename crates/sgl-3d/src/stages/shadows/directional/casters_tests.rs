@@ -102,6 +102,22 @@ fn terrain(seed: u32) -> Asset {
     asset
 }
 
+/// An asset of one small grid, `seed`'s, of two sections whose triangles
+/// do not pair, so a static instance's cascades draw it from their indexed
+/// list (`Mesh::indexed_caster`): single-sided and opaque, or double-sided
+/// and masked over `test_support::half_cut_out`.
+fn patch(seed: u32, masked: bool) -> Asset {
+    let mut asset = test_support::masked(test_support::cube(), 0.5);
+    if !masked {
+        let material = &mut asset.materials[0];
+        material.alpha = crate::AlphaMode::Opaque;
+        material.base_texture = None;
+        material.double_sided = false;
+    }
+    asset.meshes = vec![unpaired(grid(10, 1.2, seed, 0))];
+    asset
+}
+
 // Plausible defects: a GPU-built cascade's caster reading another mesh's
 // positions (the cull carrying no first vertex, or another mesh's), reading
 // at the wrong stride, reading another slab's (sets not keyed by their slab,
@@ -413,11 +429,20 @@ fn render_cascade_pair(
         queue.submit([encoder.finish()]);
         bytemuck::cast_slice(&test_support::read(device, queue, &texture, 4)).to_vec()
     };
+    let mut issued = 0;
     let gpu_built = depth(&mut |pass| {
-        views.cascades[0]
-            .list
-            .draw(scene, &mut pipelines, pass, GeometryPass::DirectionalShadow);
+        issued = views.cascades[0].list.draw(
+            scene,
+            &mut pipelines,
+            pass,
+            GeometryPass::DirectionalShadow,
+        );
     });
+    assert_eq!(
+        issued,
+        views.cascades[0].list.draws(),
+        "cascade draws() matches issued draws"
+    );
     let mut captured = DrawList::default();
     let mut instances = DrawInstances::default();
     captured.build(
@@ -568,46 +593,29 @@ fn unclipped_depth_emulation_without_depth_clip_control_matches_cpu_built_depth(
         return;
     };
     let mut scene = Scene::new(&device, &queue);
-    // Opaque and masked casters placed at y = 14 (4 m behind the cascade's
-    // near plane at y = 10, toward the light at y = 10 -> z > 1 in reversed-Z).
-    let opaque_model = scene
-        .add_asset(&device, &queue, test_support::cube())
-        .unwrap()
-        .model;
-    let masked_model = scene
-        .add_asset(
-            &device,
-            &queue,
-            test_support::masked(test_support::cube(), 0.5),
-        )
-        .unwrap()
-        .model;
-    scene
-        .add_instance(
-            &device,
-            &queue,
-            InstanceState {
-                model: opaque_model,
-                pose: Mat4::from_translation(Vec3::new(-1.5, 14., 0.)),
-                visible: true,
-                capture_visible: true,
-            },
-            Mobility::Static,
-        )
-        .unwrap();
-    scene
-        .add_instance(
-            &device,
-            &queue,
-            InstanceState {
-                model: masked_model,
-                pose: Mat4::from_translation(Vec3::new(1.5, 14., 0.)),
-                visible: true,
-                capture_visible: true,
-            },
-            Mobility::Static,
-        )
-        .unwrap();
+    // Opaque and masked indexed casters and a cube the GPU-built list draws,
+    // placed at y = 14 (4 m behind the cascade's near plane at y = 10,
+    // toward the light at y = 10 -> z > 1 in reversed-Z).
+    for (asset, at) in [
+        (patch(0, false), Vec3::new(-1.5, 14., 0.)),
+        (patch(1, true), Vec3::new(1.5, 14., 0.)),
+        (test_support::cube(), Vec3::new(0., 14., -2.5)),
+    ] {
+        let model = scene.add_asset(&device, &queue, asset).unwrap().model;
+        scene
+            .add_instance(
+                &device,
+                &queue,
+                InstanceState {
+                    model,
+                    pose: Mat4::from_translation(at),
+                    visible: true,
+                    capture_visible: true,
+                },
+                Mobility::Static,
+            )
+            .unwrap();
+    }
     let light = camera::rh::view::look_at_mat4(Vec3::new(0., 10., 0.), Vec3::ZERO, Vec3::NEG_Z);
     let cascade = camera::rh::proj::directx::orthographic(-5., 5., -5., 5., 20., 0.) * light;
     let (gpu_built, cpu_built) = render_cascade_pair(&device, &queue, &mut scene, cascade, light);
@@ -630,38 +638,38 @@ fn unclipped_depth_emulation_without_depth_clip_control_matches_cpu_built_depth(
     );
 }
 
-// Plausible defects: scenes past MAX_INDEXED_INSTANCES falling back to the
-// GPU-pulled/paired cascade path with the plain !caster_has_shader fast path
-// and compact 3-float MaskedCaster varyings dropping geometry or diverging in
-// depth from CPU-built CaptureShadow.
+// Plausible defects: a cascade's cull leaving an indexed caster that its
+// indexed list then does not draw (an instance missing from the scene's
+// index of them, or a cap on the instances the list walks, as the 64 the
+// list once had), or the list's plain opaque, masked or mirrored casters
+// diverging in depth from the CPU-built ones. Past 64 static instances,
+// cubes of one section stay on the GPU-built list while the patches are
+// indexed casters. The oracle is CPU-built CaptureShadow: depth agrees
+// texel for texel.
 #[test]
-fn many_instance_cascade_falls_back_to_gpu_pulled_and_matches_cpu_built_depth() {
+fn a_cascade_of_many_instances_draws_its_indexed_casters_as_cpu_built_casters_draw() {
     let Some((device, queue)) = test_support::device() else {
         return;
     };
     let mut scene = Scene::new(&device, &queue);
-    let opaque_model = scene
+    let cube_model = scene
         .add_asset(&device, &queue, test_support::cube())
         .unwrap()
         .model;
-    let masked_model = scene
-        .add_asset(
-            &device,
-            &queue,
-            test_support::masked(test_support::cube(), 0.5),
-        )
+    let opaque_model = scene
+        .add_asset(&device, &queue, patch(0, false))
         .unwrap()
         .model;
-    // 72 instances (> 64 MAX_INDEXED_INSTANCES): mix of opaque, masked, mirrored.
+    let masked_model = scene
+        .add_asset(&device, &queue, patch(1, true))
+        .unwrap()
+        .model;
+    // 72 instances: cubes and opaque and masked patches, some mirrored.
     for i in 0..72 {
         let row = (i / 9) as f32 - 3.5;
         let col = (i % 9) as f32 - 4.0;
         let mirror = if i % 5 == 0 { -1. } else { 1. };
-        let model = if i % 3 == 0 {
-            masked_model
-        } else {
-            opaque_model
-        };
+        let model = [cube_model, opaque_model, masked_model][i % 3];
         scene
             .add_instance(
                 &device,
@@ -683,6 +691,22 @@ fn many_instance_cascade_falls_back_to_gpu_pulled_and_matches_cpu_built_depth() 
     let light = camera::rh::view::look_at_mat4(Vec3::new(0., 12., 0.), Vec3::ZERO, Vec3::NEG_Z);
     let cascade = camera::rh::proj::directx::orthographic(-9., 9., -9., 9., 24., 0.) * light;
     let (gpu_built, cpu_built) = render_cascade_pair(&device, &queue, &mut scene, cascade, light);
+    let mut check_views = FrameViews::new(&device);
+    crate::stages::prepare::set_cascades(
+        (&device, &queue),
+        &scene,
+        &mut check_views,
+        u32::MAX,
+        std::iter::once(cascade),
+    );
+    // 48 indexed patch instances coalesce into 3 instanced indexed draws
+    // (unmirrored opaque, mirrored opaque, double-sided masked), plus 4
+    // GPU-built draws for the unmirrored and mirrored cube sets (pulled + paired).
+    assert_eq!(
+        check_views.cascades[0].list.draws(),
+        7,
+        "48 indexed patch instances coalesce into 3 instanced draws + 4 cube draws"
+    );
     let covered = cpu_built.iter().filter(|&&d| d > 0.).count();
     assert!(covered > 1000, "72 instances cover the cascade ({covered})");
     let differing = gpu_built
@@ -692,13 +716,13 @@ fn many_instance_cascade_falls_back_to_gpu_pulled_and_matches_cpu_built_depth() 
         .count();
     assert_eq!(
         differing, 0,
-        "GPU-pulled fallback cascade differs from CPU oracle"
+        "a cascade of many instances differs from CPU oracle"
     );
 }
 
 // Plausible defects: plain-caster !caster_has_shader fast path accidentally
-// skipping material_vertex on custom-shader materials, or cluster culling
-// omitting displacement_bound growth.
+// skipping material_vertex on custom-shader materials, or the indexed list's
+// cluster culling omitting displacement_bound growth.
 #[test]
 fn custom_material_vertex_shader_casters_match_cpu_built_depth() {
     let Some((device, queue)) = test_support::device() else {
@@ -711,16 +735,8 @@ fn custom_material_vertex_shader_casters_match_cpu_built_depth() {
         lift: 5.0,
         ..Default::default()
     };
-    let opaque_ids = scene
-        .add_asset(&device, &queue, test_support::cube())
-        .unwrap();
-    let masked_ids = scene
-        .add_asset(
-            &device,
-            &queue,
-            test_support::masked(test_support::cube(), 0.5),
-        )
-        .unwrap();
+    let opaque_ids = scene.add_asset(&device, &queue, patch(0, false)).unwrap();
+    let masked_ids = scene.add_asset(&device, &queue, patch(1, true)).unwrap();
     for mat in [opaque_ids.materials[0], masked_ids.materials[0]] {
         test_support::set_shader(&mut scene, &queue, mat, (shader, 6.0));
         test_support::set_test_params(&mut scene, &queue, mat, params);

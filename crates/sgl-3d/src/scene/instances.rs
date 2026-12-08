@@ -1,6 +1,7 @@
 //! Instances: each one's state, mobility, ambient cube, private motion
 //! history and deformation, its object record and its ray entry, with the
 //! `Scene` operations that add, read, change and remove them.
+use super::candidates::Taken;
 use super::deformation::InstanceDeformation;
 use super::models::Model;
 use super::objects::{Objects, ShaderData};
@@ -15,7 +16,7 @@ use crate::content::instance::{InstanceState, Mobility};
 use crate::content::material::{AlphaMode, MaterialOverride, SurfaceMaterial};
 use crate::shading::uniforms::{
     OBJECT_CAPTURE_VISIBLE, OBJECT_DEFORMING, OBJECT_HAS_OVERRIDE, OBJECT_OVERRIDE_BLENDED,
-    OBJECT_STATIC, OBJECT_VISIBLE, ObjectUniform,
+    OBJECT_STATIC, OBJECT_VISIBLE, ObjectUniform, object_mirrored,
 };
 use crate::static_lighting::AmbientCube;
 use glam::{Mat4, Vec3};
@@ -106,6 +107,7 @@ impl Instance {
             | bit(self.deformation.is_some(), OBJECT_DEFORMING)
             | bit(self.material_override.is_some(), OBJECT_HAS_OVERRIDE)
             | bit(self.fades(), OBJECT_OVERRIDE_BLENDED)
+            | object_mirrored(self.state.pose)
     }
 
     /// Whether its material override fades it (`MaterialOverride::fades`).
@@ -523,10 +525,15 @@ impl Scene {
         let deformed = deformation
             .as_ref()
             .map(|deformation| deformation.mesh_bounds.as_slice());
-        let mirrored = state.pose.determinant() < 0.;
-        if let Err(error) =
-            self.candidates
-                .place(index, (state.model, &meshes), mirrored, deformed, false)
+        let taken = Taken {
+            mirrored: crate::shading::uniforms::object_mirrored(state.pose) != 0,
+            deforms: deformed.is_some(),
+            faded: false,
+            stationary: mobility == Mobility::Static,
+        };
+        if let Err(error) = self
+            .candidates
+            .place(index, (state.model, &meshes), taken, deformed)
         {
             if let Some(deformation) = deformation {
                 deformation.free(&mut self.rays);
@@ -608,7 +615,7 @@ impl Scene {
         }
         // Its candidates name its model's meshes and, by whether its pose
         // mirrors, their sets.
-        let mirrored = |pose: glam::Mat4| pose.determinant() < 0.;
+        let mirrored = |pose: glam::Mat4| crate::shading::uniforms::object_mirrored(pose) != 0;
         if previous != state.model || mirrored(old.pose) != mirrored(state.pose) {
             let meshes = self.candidate_meshes(state.model, self.models.get(state.model)?);
             let instance = self.instances.get(id)?;
@@ -616,13 +623,12 @@ impl Scene {
                 .deformation
                 .as_ref()
                 .map(|deformation| deformation.mesh_bounds.as_slice());
-            self.candidates.place(
-                id.index(),
-                (state.model, &meshes),
-                mirrored(state.pose),
-                deformed,
-                instance.fades(),
-            )?;
+            let taken = Taken {
+                mirrored: mirrored(state.pose),
+                ..Taken::of(instance)
+            };
+            self.candidates
+                .place(id.index(), (state.model, &meshes), taken, deformed)?;
         }
         if previous != state.model {
             self.models.get_mut(previous)?.instances -= 1;
@@ -773,13 +779,12 @@ impl Scene {
                 .deformation
                 .as_ref()
                 .map(|deformation| deformation.mesh_bounds.as_slice());
-            self.candidates.place(
-                id.index(),
-                (model, &meshes),
-                instance.state.pose.determinant() < 0.,
-                deformed,
-                fades,
-            )?;
+            let taken = Taken {
+                faded: fades,
+                ..Taken::of(instance)
+            };
+            self.candidates
+                .place(id.index(), (model, &meshes), taken, deformed)?;
         }
         let instance = self.instances.slots.get_mut(id).expect("checked above");
         instance.material_override = desired;

@@ -1,56 +1,50 @@
-//! Zero-copy cluster-culled hardware-indexed directional shadow cascade list:
-//! for scenes with bounded capture-visible instances (e.g. large static worlds
-//! like Bistro plus moving characters), culls static meshes against the
-//! cascade's 5 frustum planes using their precomputed 16 m spatial clusters
-//! (`scene::shadow_clusters::MeshClusters`), coalesces adjacent cluster index
-//! ranges, and draws directly from `scene.geometry`'s existing 12-byte
-//! `CasterVertex` positions and `u32` index slabs via `GeometryPass::CaptureShadow`.
+//! A directional cascade's CPU-built indexed list (D-163, D-180): the
+//! static instances' indexed casters (`Mesh::indexed_caster`), which the
+//! cascade's GPU cull leaves to it (`CULL_INDEXED_CASTERS`). Each is culled
+//! against the cascade's 5 frustum planes by its precomputed 16 m spatial
+//! clusters (`scene::shadow_clusters::MeshClusters`), its 64 m groups
+//! first; adjacent visible clusters' index ranges coalesce per instance, and
+//! equal ranges across instances merge into one instanced `draw_indexed`
+//! straight from `scene.geometry`'s 12-byte `CasterVertex` positions and
+//! `u32` cluster index slabs via `GeometryPass::CaptureShadow`.
 //!
-//! This gives 100% hardware post-transform vertex cache reuse, zero dummy
-//! vertices, zero per-frame index compaction bandwidth, zero extra VRAM, and
-//! minimal state switches (all plain opaque casters share one group 2 binding
-//! and bind pipelines only per cull mode), while scenes with many instances
-//! (> `MAX_INDEXED_INSTANCES`) stay on the GPU-culled path.
+//! An indexed draw shades a vertex its triangles share once, where the
+//! GPU-built list pulls three vertices a triangle of a section that does
+//! not pair, with no compaction and no extra memory; plain opaque casters
+//! share one group 2 binding and bind pipelines only per cull mode. It
+//! walks only the instances the scene indexes as holding an indexed caster
+//! (`Candidates::indexed_casters`), and instances of the same mesh and
+//! visible cluster range share one instanced draw, so scattered static
+//! props issue one draw per mesh and cascade; the cascade's other casters
+//! stay on its GPU-built list in the same pass.
 use super::super::Binder;
+use crate::Scene;
 use crate::content::identity::{Identity, MaterialId};
-use crate::scene::static_edits::{posed_bounds, posed_grown};
+use crate::scene::static_edits::posed_grown;
 use crate::shading::culling::{CULL_FRUSTUM, CullView};
 use crate::shading::vertex::{CASTER_SLOT, DRAW_INSTANCE_SLOT, DrawInstance};
 use crate::view::pipelines::{Alpha, GeometryPass, GeometryPipelines, Variant};
 use crate::view::population::camera_variant;
-use crate::{Mobility, Scene};
 use glam::{Vec3, Vec4};
 use std::ops::Range;
 
-/// Maximum capture-visible instances handled by the zero-copy cluster-indexed
-/// cascade path; scenes beyond this stay on the GPU-culled indirect path.
-const MAX_INDEXED_INSTANCES: usize = 64;
-/// Maximum static cluster groups walked per cascade before falling back to the
-/// GPU-culled indirect path.
-const MAX_INDEXED_GROUPS: usize = 8192;
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Positions {
-    Slab(u32),
-    Deformed(u32),
-}
+type SortKey = (u8, bool, u8, u32, u32, u32, i32, u32, u32);
 
 struct IndexedCall {
-    sort_key: (u8, bool, u8, Positions, u32, u32),
+    sort_key: SortKey,
     variant: Variant,
     material: MaterialId,
     plain_opaque: bool,
-    positions: Positions,
+    positions: u32,
     index_slab: u32,
     indices: Range<u32>,
     base_vertex: i32,
-    instance_slot: u32,
+    instance: DrawInstance,
 }
 
-/// Zero-copy cluster-culled hardware-indexed draw list for one directional
-/// shadow cascade, reusing all CPU and GPU storage across frames (AR-14).
+/// One directional cascade's CPU-built indexed list, reusing all CPU and
+/// GPU storage across frames (AR-14).
 pub(crate) struct IndexedCascade {
-    active: bool,
     calls: Vec<IndexedCall>,
     instances: Vec<DrawInstance>,
     uploaded: Vec<DrawInstance>,
@@ -69,7 +63,6 @@ impl IndexedCascade {
             },
         );
         Self {
-            active: false,
             calls: Vec::new(),
             instances: Vec::new(),
             uploaded: Vec::new(),
@@ -77,76 +70,49 @@ impl IndexedCascade {
         }
     }
 
-    pub fn active(&self) -> bool {
-        self.active
-    }
-
-    pub fn deactivate(&mut self) {
-        self.active = false;
+    /// Ends its calls, for a view that does not draw them.
+    pub fn clear(&mut self) {
         self.calls.clear();
         self.instances.clear();
     }
 
     #[cfg(any(test, feature = "diagnostics"))]
     pub fn draws(&self) -> usize {
-        self.calls.len()
+        self.calls.chunk_by(|a, b| a.sort_key == b.sort_key).count()
     }
 
-    /// Builds the cascade's zero-copy hardware-indexed calls from `scene` and
-    /// `view`'s 5 frustum planes (`left, right, bottom, top, far`). Returns
-    /// whether this path is active; when false, the caller draws from the
-    /// GPU-culled indirect list.
+    /// Builds the cascade's indexed calls from `scene`'s indexed casters and
+    /// `view`'s 5 frustum planes (`left, right, bottom, top, far`).
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene: &Scene,
         view: &CullView,
-    ) -> bool {
-        self.calls.clear();
-        self.instances.clear();
-        self.active = false;
-
-        // O(bounded) check: bail out immediately if the scene has too many
-        // capture-visible instances or static cluster groups.
-        let mut instance_count = 0usize;
-        let mut group_count = 0usize;
-        for (_, instance) in scene.instances.slots.iter() {
-            if !instance.state.capture_visible {
-                continue;
-            }
-            instance_count += 1;
-            if instance_count > MAX_INDEXED_INSTANCES {
-                return false;
-            }
-            if instance.mobility == Mobility::Static && instance.deformation.is_none() {
-                for posed in &instance.casters {
-                    group_count += posed.groups.len();
-                    if group_count > MAX_INDEXED_GROUPS {
-                        return false;
-                    }
-                }
-            }
-        }
-
+    ) {
+        self.clear();
         let frustum_cull = view.flags & CULL_FRUSTUM != 0;
         let planes: [Vec4; 5] = std::array::from_fn(|i| Vec4::from_array(view.planes[i]));
         let errors: [Vec4; 5] = std::array::from_fn(|i| Vec4::from_array(view.plane_errors[i]));
+        let reaches = |bounds| !frustum_cull || world_reaches(bounds, &planes, &errors);
 
-        for (id, instance) in scene.instances.slots.iter() {
+        for index in scene.candidates.indexed_casters() {
+            let instance = scene
+                .instances
+                .slots
+                .at(index)
+                .expect("an indexed instance lives");
             if !instance.state.capture_visible {
                 continue;
             }
             let pose = instance.state.pose;
-            let mirrored = pose.determinant() < 0.;
-            let deformed = instance.deformation.is_some();
+            let mirrored = crate::shading::uniforms::object_mirrored(pose) != 0;
             let model = scene.drawn_model(instance.state.model);
-            let object = id.index() as u32;
-
             for (mesh_index, mesh) in model.meshes.iter().enumerate() {
-                if mesh.count == 0 {
+                let Some(clustered) = mesh.clusters.as_ref().filter(|_| mesh.indexed_caster())
+                else {
                     continue;
-                }
+                };
                 let material_id = mesh.material;
                 let material = scene.drawn_material(material_id);
                 if instance.draws_blended(&material.values)
@@ -154,163 +120,92 @@ impl IndexedCascade {
                 {
                     continue;
                 }
-                let variant = camera_variant(material, mirrored, deformed);
+                let variant = camera_variant(material, mirrored, false);
                 let shaded = material.values.shader.is_some();
                 let plain_opaque = variant.alpha == Alpha::Opaque && !shaded;
                 let grow = material.displacement_bound();
-                let alpha_rank = variant.alpha as u8;
-                let cull_rank = variant.cull as u8;
-                let mat_key = if plain_opaque {
+                let posed = &instance.casters[mesh_index];
+                let first_call = self.calls.len();
+                let positions = mesh.positions.slab;
+                let base_vertex = i32::try_from(mesh.positions.first)
+                    .expect("a slab's vertices fit a base vertex");
+                let index_slab = clustered.indices.slab;
+                let first_index = clustered.indices.first;
+                let material_key = if plain_opaque {
                     0
                 } else {
                     material_id.index() as u32
                 };
-
-                let (positions, index_slab, index_first, base_vertex, first_vertex) =
-                    if let Some(deformation) = &instance.deformation {
-                        let model_deform = model
-                            .deformation
-                            .as_ref()
-                            .expect("a deforming instance's model deforms");
-                        let word = deformation.positions(model_deform, mesh_index);
-                        if frustum_cull {
-                            let bounds = posed_grown(
-                                posed_bounds(deformation.mesh_bounds[mesh_index], pose),
-                                pose,
-                                grow,
-                            );
-                            if !world_reaches(bounds, &planes, &errors) {
-                                continue;
-                            }
-                        }
-                        (
-                            Positions::Deformed(word),
-                            mesh.indices.slab,
-                            mesh.indices.first,
-                            0i32,
-                            0u32,
-                        )
-                    } else if instance.mobility == Mobility::Static
-                        && frustum_cull
-                        && let Some(clustered) = &mesh.clusters
-                    {
-                        let posed = &instance.casters[mesh_index];
-                        let first_call = self.calls.len();
-                        let instance_slot = self.instances.len() as u32;
-                        let pos = Positions::Slab(mesh.positions.slab);
-                        let base_v = i32::try_from(mesh.positions.first)
-                            .expect("a slab's vertices fit a base vertex");
-                        let idx_slab = clustered.indices.slab;
-                        let idx_first = clustered.indices.first;
-                        let sort_key = (alpha_rank, shaded, cull_rank, pos, idx_slab, mat_key);
-
-                        for (group_index, group_bounds) in posed.groups.iter().enumerate() {
-                            if !world_reaches(
-                                posed_grown(*group_bounds, pose, grow),
-                                &planes,
-                                &errors,
-                            ) {
-                                continue;
-                            }
-                            let range = clustered.groups[group_index].clone();
-                            for (cluster, &cluster_bounds) in clustered.clusters[range.clone()]
-                                .iter()
-                                .zip(&posed.clusters[range])
-                            {
-                                if !world_reaches(
-                                    posed_grown(cluster_bounds, pose, grow),
-                                    &planes,
-                                    &errors,
-                                ) {
-                                    continue;
-                                }
-                                let start = idx_first + cluster.indices.start;
-                                let end = idx_first + cluster.indices.end;
-                                // Coalesce adjacent visible clusters into one indexed draw.
-                                if let Some(last) = self.calls[first_call..].last_mut()
-                                    && last.indices.end == start
-                                {
-                                    last.indices.end = end;
-                                } else {
-                                    self.calls.push(IndexedCall {
-                                        sort_key,
-                                        variant,
-                                        material: material_id,
-                                        plain_opaque,
-                                        positions: pos,
-                                        index_slab: idx_slab,
-                                        indices: start..end,
-                                        base_vertex: base_v,
-                                        instance_slot,
-                                    });
-                                }
-                            }
-                        }
-                        if self.calls.len() > first_call {
-                            self.instances.push(DrawInstance {
-                                object,
-                                mesh: model.ray.mesh_word(mesh_index),
-                                first_index: 0,
-                                triangles: mesh.count / 3,
-                                first_vertex: mesh.positions.first,
-                            });
-                        }
-                        continue;
-                    } else {
-                        if frustum_cull && let Some(local) = mesh.ranges.bounds() {
-                            let bounds = posed_grown(posed_bounds(local, pose), pose, grow);
-                            if !world_reaches(bounds, &planes, &errors) {
-                                continue;
-                            }
-                        }
-                        let base_v = i32::try_from(mesh.positions.first)
-                            .expect("a slab's vertices fit a base vertex");
-                        (
-                            Positions::Slab(mesh.positions.slab),
-                            mesh.indices.slab,
-                            mesh.indices.first,
-                            base_v,
-                            mesh.positions.first,
-                        )
-                    };
-
-                let instance_slot = self.instances.len() as u32;
-                self.instances.push(DrawInstance {
-                    object,
+                let draw_instance = DrawInstance {
+                    object: index as u32,
                     mesh: model.ray.mesh_word(mesh_index),
                     first_index: 0,
                     triangles: mesh.count / 3,
-                    first_vertex,
-                });
-                self.calls.push(IndexedCall {
-                    sort_key: (
-                        alpha_rank, shaded, cull_rank, positions, index_slab, mat_key,
-                    ),
-                    variant,
-                    material: material_id,
-                    plain_opaque,
-                    positions,
-                    index_slab,
-                    indices: index_first..index_first + mesh.count,
-                    base_vertex,
-                    instance_slot,
-                });
+                    first_vertex: mesh.positions.first,
+                };
+                for (group, &group_bounds) in posed.groups.iter().enumerate() {
+                    if !reaches(posed_grown(group_bounds, pose, grow)) {
+                        continue;
+                    }
+                    let range = clustered.groups[group].clone();
+                    for (cluster, &cluster_bounds) in clustered.clusters[range.clone()]
+                        .iter()
+                        .zip(&posed.clusters[range])
+                    {
+                        if !reaches(posed_grown(cluster_bounds, pose, grow)) {
+                            continue;
+                        }
+                        let start = first_index + cluster.indices.start;
+                        let end = first_index + cluster.indices.end;
+                        // Adjacent visible clusters coalesce into one draw.
+                        if let Some(last) = self.calls[first_call..].last_mut()
+                            && last.indices.end == start
+                        {
+                            last.indices.end = end;
+                            last.sort_key.8 = end;
+                        } else {
+                            self.calls.push(IndexedCall {
+                                sort_key: (
+                                    variant.alpha as u8,
+                                    shaded,
+                                    variant.cull as u8,
+                                    positions,
+                                    index_slab,
+                                    material_key,
+                                    base_vertex,
+                                    start,
+                                    end,
+                                ),
+                                variant,
+                                material: material_id,
+                                plain_opaque,
+                                positions,
+                                index_slab,
+                                indices: start..end,
+                                base_vertex,
+                                instance: draw_instance,
+                            });
+                        }
+                    }
+                }
             }
         }
 
-        // Unstable sort uses zero heap allocations (AR-14) and minimizes
-        // pipeline, vertex-buffer, index-buffer, and material switches.
+        // An unstable sort allocates nothing (AR-14), orders pipeline,
+        // vertex buffer, index buffer and material switches, and groups
+        // instances that draw the same cluster range so `issue` submits them
+        // as one instanced `draw_indexed`.
         self.calls.sort_unstable_by_key(|c| c.sort_key);
+        self.instances.extend(self.calls.iter().map(|c| c.instance));
 
         if !self.instances.is_empty() {
             let needed = (self.instances.len() * std::mem::size_of::<DrawInstance>()) as u64;
             let reallocated = if self.buffer.size() < needed {
-                let next = needed.next_power_of_two();
                 self.buffer = crate::counters::buffer(
                     device,
                     &wgpu::BufferDescriptor {
                         label: Some("cascade indexed instances"),
-                        size: next,
+                        size: needed.next_power_of_two(),
                         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
                     },
@@ -330,9 +225,6 @@ impl IndexedCascade {
                 self.uploaded.extend_from_slice(&self.instances);
             }
         }
-
-        self.active = true;
-        true
     }
 
     pub fn issue(
@@ -352,10 +244,22 @@ impl IndexedCascade {
         let mut index_slab = None;
         let mut opaque_material = None;
         let mut issued = 0;
-        for call in &self.calls {
+        let mut at = 0;
+        while at < self.calls.len() {
+            let call = &self.calls[at];
             if !filter(call.material) {
+                at += 1;
                 continue;
             }
+            let start = at as u32;
+            at += 1;
+            while at < self.calls.len()
+                && self.calls[at].sort_key == call.sort_key
+                && filter(self.calls[at].material)
+            {
+                at += 1;
+            }
+            let end = at as u32;
             // Plain opaque casters ignore group 2; keep one stable material
             // bound so Binder avoids redundant group 2 switches across opaque
             // materials.
@@ -366,11 +270,10 @@ impl IndexedCascade {
             };
             let bound = binder.bind(pass, scene, call.variant, material);
             if positions != Some(call.positions) {
-                let slice = match call.positions {
-                    Positions::Slab(slab) => scene.geometry.buffer(slab).slice(..),
-                    Positions::Deformed(word) => scene.rays.source().slice(u64::from(word) * 4..),
-                };
-                pass.set_vertex_buffer(CASTER_SLOT, slice);
+                pass.set_vertex_buffer(
+                    CASTER_SLOT,
+                    scene.geometry.buffer(call.positions).slice(..),
+                );
                 positions = Some(call.positions);
             }
             if index_slab != Some(call.index_slab) {
@@ -381,11 +284,7 @@ impl IndexedCascade {
                 index_slab = Some(call.index_slab);
             }
             if bound {
-                pass.draw_indexed(
-                    call.indices.clone(),
-                    call.base_vertex,
-                    call.instance_slot..call.instance_slot + 1,
-                );
+                pass.draw_indexed(call.indices.clone(), call.base_vertex, start..end);
             }
             issued += 1;
         }

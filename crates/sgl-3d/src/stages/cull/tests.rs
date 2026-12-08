@@ -558,8 +558,10 @@ fn a_level_in_view_is_drawn_whatever_the_rest_of_its_chain() {
 // is drawn. The oracle is the scene: every instance lies in the view of
 // the camera and of a cascade that holds 40 m across, so each view draws
 // each of its meshes' sections exactly once, a mesh of T triangles being
-// ceil(T / 128) sections whose triangles sum to T; and the camera's
-// statistics count them. 130 single-section quads take three workgroups'
+// ceil(T / 128) sections whose triangles sum to T, but for the cascade
+// the static grids, whose triangles do not pair, which it leaves to its
+// indexed list (`Mesh::indexed_caster`); and the camera's statistics
+// count them. 130 single-section quads take three workgroups'
 // threads, the last partial, beside grids of three sections, alone and
 // in a model with a quad; quads behind the camera are culled from it.
 #[test]
@@ -646,7 +648,8 @@ fn single_and_multi_section_candidates_draw_each_section_once() {
                 let firsts: BTreeSet<u32> =
                     sections.iter().map(|drawn| drawn.first_index).collect();
                 let summed: u32 = sections.iter().map(|drawn| drawn.triangles).sum();
-                let shown = view == 1 || ahead;
+                let indexed = view == 1 && model.meshes[mesh].indexed_caster();
+                let shown = (view == 1 || ahead) && !indexed;
                 let wanted = if shown { total.div_ceil(128) } else { 0 };
                 assert_eq!(
                     (sections.len() as u32, firsts.len() as u32, summed),

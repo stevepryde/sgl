@@ -26,7 +26,11 @@ for each of its triangles, then, past them, a dummy point outside the clip
 volume. A cascade draws an opaque set's section whose triangles pair,
 each even one and the next a quad split `[0, 1, 2, 0, 2, 3]`, as an
 instance of its set's indexed draw over one fixed pattern instead, four
-vertices a pair, so the corners a pair shares are shaded once. The CPU traversal
+vertices a pair, so the corners a pair shares are shaded once. A static
+instance's mesh of more than one section that does not wholly pair is an
+indexed caster: a cascade's cull leaves it, and the cascade draws it from a
+list the CPU builds over the mesh's 16 m caster clusters, indexed, at any
+number of instances (`src/view/draw_list/gpu/indexed.rs`). The CPU traversal
 accepts fully inside subtrees at once and merges adjacent visible ranges
 into a draw. Either permits rejection inside large batched meshes without
 renumbering source primitives. Assets whose triangle order jumps across the

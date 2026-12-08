@@ -214,7 +214,7 @@ impl DrawList {
         // The clip volume, built at the instance's first drawn mesh: a
         // population draws few of most instances' meshes, or none.
         let mut frustum = None;
-        let mirrored = pose.determinant() < 0.;
+        let mirrored = crate::shading::uniforms::object_mirrored(pose) != 0;
         for (mesh_index, mesh) in model.meshes.iter().enumerate() {
             let material_id = mesh.material;
             let material = scene.drawn_material(material_id);
@@ -290,7 +290,7 @@ impl DrawList {
     ) {
         let view_projection = view.view_projection();
         let pose = instance.state.pose;
-        let mirrored = pose.determinant() < 0.;
+        let mirrored = crate::shading::uniforms::object_mirrored(pose) != 0;
         let mut groups = reach.of(index).peekable();
         while let Some(&(mesh_index, _)) = groups.peek() {
             let mesh = &model.meshes[mesh_index];
@@ -364,7 +364,7 @@ impl DrawList {
         if !moving_caster_reaches(bounds, pose, view.view_projection(), light) {
             return;
         }
-        let mirrored = pose.determinant() < 0.;
+        let mirrored = crate::shading::uniforms::object_mirrored(pose) != 0;
         for (mesh_index, mesh) in model.meshes.iter().enumerate() {
             let material_id = mesh.material;
             let material = scene.drawn_material(material_id);

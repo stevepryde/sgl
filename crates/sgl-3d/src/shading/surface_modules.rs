@@ -106,8 +106,9 @@ pub(crate) static MATERIAL_SURFACE_RASTER: Module = Module {
         &OBJECT_OVERRIDE,
     ],
 };
-/// A rasterized fragment's `Surface`. Reads `view`, `object` and the
-/// material, and the Extended tier's maps through the material-map provider
+/// A rasterized fragment's `Surface`. Reads `view`, `object`, the
+/// material, the scene source for its lightmap chart's bounds where the
+/// irradiance atlas lights it, and the Extended tier's maps through the material-map provider
 /// the program composes (`material_provider`) and the occlusion and
 /// specular maps through its occlusion and specular provider
 /// (`occlusion_specular_provider`).
@@ -115,6 +116,7 @@ pub(crate) static SURFACE_RASTER: Module = Module {
     name: "surface_raster",
     source: sgl_post_fx::embed_wgsl!("surface_raster.wgsl"),
     deps: &[
+        &SCENE_RAYS,
         &VERTEX,
         &PBR,
         &ANISOTROPY,

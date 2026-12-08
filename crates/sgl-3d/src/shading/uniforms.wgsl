@@ -182,10 +182,13 @@ struct Object {
 // main camera draws it (InstanceState::visible); the other views show it
 // (InstanceState::capture_visible); it deforms; it has a material override
 // (Scene::set_instance_material_override), whose fields its record holds;
-// that override fades it, so its opaque meshes draw blended.
+// that override fades it, so its opaque meshes draw blended; its pose
+// mirrors (its determinant is negative, as the CPU finds it where it
+// chooses the instance's pipeline variant's cull).
 const OBJECT_STATIC:u32=1u;
 const OBJECT_VISIBLE:u32=2u;
 const OBJECT_CAPTURE_VISIBLE:u32=4u;
 const OBJECT_DEFORMING:u32=8u;
 const OBJECT_HAS_OVERRIDE:u32=16u;
 const OBJECT_OVERRIDE_BLENDED:u32=32u;
+const OBJECT_MIRRORED:u32=64u;

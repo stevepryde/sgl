@@ -7,7 +7,7 @@
 // those of rigid ones do not branch on it.
 override deformed_vertices:bool=false;
 struct PulledSceneVertex {
- position:vec3<f32>, previous_position:vec3<f32>, normal:vec3<f32>, uv:vec2<f32>, color:vec4<f32>, source_id:vec2<u32>, lightmap_uv:vec2<f32>, lightmap_bounds:vec4<f32>, tangent:vec4<f32>, shader_data:vec4<f32>, uv1:vec2<f32>,
+ position:vec3<f32>, previous_position:vec3<f32>, normal:vec3<f32>, uv:vec2<f32>, color:vec4<f32>, source_id:vec2<u32>, lightmap_uv:vec2<f32>, lightmap_chart:u32, tangent:vec4<f32>, shader_data:vec4<f32>, uv1:vec2<f32>,
 }
 // A GPU-built draw's vertex past its instance's triangles: a fixed finite
 // point outside the clip volume on every side (x, y, and depth past w),
@@ -43,14 +43,20 @@ fn scene_pulled_position(object:u32,mesh:u32,vertex_index:u32)->vec3<f32> {
 }
 // Vertex `index` of the drawn mesh whose record is at `mesh`, as the instance
 // whose object record is at index `object` shows it. Its source identity is
-// that index plus one, and its primitive's first index word.
-fn scene_source_vertex(object:u32,mesh:u32,index:u32)->PulledSceneVertex {
+// that index plus one, and its primitive's first index word. Its lightmap
+// UV and its chart's word are read where `atlas` (geometry.wgsl's
+// scene_vertex_takes_atlas), else zero.
+fn scene_source_vertex(object:u32,mesh:u32,index:u32,atlas:bool)->PulledSceneVertex {
  let vertex_index=scene_pulled_vertex(mesh,index);
  let vertex=scene_vertex_word(mesh,vertex_index);
  let position=scene_pulled_position(object,mesh,vertex_index);
  let primitive=scene_source[mesh+SCENE_MESH_INDICES]+(index/3u)*3u;
  var pulled=PulledSceneVertex(position,position,vec3(0.),scene_vertex_uv(vertex,scene_mesh_uv_rect(mesh)),scene_vertex_color(vertex),
-  vec2(object+1u,primitive),scene_vertex_lightmap_uv(vertex),scene_vertex_lightmap_bounds(mesh,vertex),vec4(0.),scene_vertex_shader_data(mesh,vertex_index),vec2(0.));
+  vec2(object+1u,primitive),vec2(0.),0u,vec4(0.),scene_vertex_shader_data(mesh,vertex_index),vec2(0.));
+ if atlas {
+  pulled.lightmap_uv=scene_vertex_lightmap_uv(vertex);
+  pulled.lightmap_chart=scene_vertex_lightmap_chart(mesh,vertex);
+ }
  // Its second UV set, read only for a material with a map on it.
  if material_uv1_enabled {
   pulled.uv1=scene_vertex_uv1(mesh,vertex_index);

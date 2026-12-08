@@ -98,7 +98,7 @@ fn vertex(views: Views) -> String {
  }}
  let clip=clip_from_world*vec4(o.world,1.);
  o.clip=vec4(clip.x*.5+select({left:?},{right:?},view==1u)*clip.w,clip.yzw);
- o.normal=object_normal(model,v.normal);o.tangent=object_tangent(model,v.tangent,v.normal);o.uv=v.uv;o.color=v.color;
+ let mirrored=object_mirrored(0u);o.normal=object_normal(model,v.normal,mirrored);o.tangent=object_tangent(model,v.tangent,normalize(o.normal),mirrored);o.uv=v.uv;o.color=v.color;
  return o;
 }}
 fn fixture_front(raster:bool)->bool {{

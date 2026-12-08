@@ -32,8 +32,23 @@ pub(crate) struct Mesh {
     pub lods: Vec<MeshLod>,
     /// Every vertex has an authored tangent frame.
     pub tangents: bool,
+    /// Every section's triangles pair (`scene::rays::paired`).
+    pub pairs: bool,
     /// None without triangles.
     pub clusters: Option<MeshClusters>,
+}
+
+impl Mesh {
+    /// Whether a static instance's directional cascades draw it from their
+    /// CPU-built indexed list (`view::draw_list::gpu::indexed`), its caster
+    /// clusters over its own indices, rather than from their GPU-built
+    /// one, which pulls three vertices a triangle where its sections do not
+    /// pair. A mesh of one section, or whose sections all pair, keeps the
+    /// GPU-built list, which draws it for no more than a draw call costs
+    /// (D-180).
+    pub fn indexed_caster(&self) -> bool {
+        self.clusters.is_some() && !self.pairs && self.ranges.section_count() > 1
+    }
 }
 
 pub(crate) struct Model {
@@ -306,6 +321,7 @@ impl Models {
                 count: mesh.indices.len() as u32,
                 material: mesh.material,
                 ranges: mesh.ranges,
+                pairs: mesh.pairs,
                 lods: Vec::new(),
                 tangents: mesh.tangents,
                 clusters: mesh

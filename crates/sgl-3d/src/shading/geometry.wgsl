@@ -15,6 +15,12 @@ struct SceneOutput {
  @location(0) color:vec4<f32>,
  @location(1) motion:vec4<f32>,
 }
+// The motion a fragment of the camera's passes writes (gbuffer.wgsl) from
+// its unjittered clip positions this frame and the last submitted one,
+// which the fragment carries as x, y and w, all that motion reads.
+fn fragment_velocity(i:Fragment)->vec4<f32> {
+ return gbuffer_encode_velocity(vec4(i.current_clip.xy,0.,i.current_clip.z),vec4(i.previous_clip.xy,0.,i.previous_clip.z));
+}
 struct StableMaterial {
  normal:vec4<f32>,
  material:vec4<f32>,
@@ -47,7 +53,7 @@ struct StableOutput {
 }
 fn stable_surface(i:Fragment,s:Surface)->StableOutput {
  let m=stable_material(s);
- return StableOutput(m.normal,m.material,gbuffer_encode_velocity(i.current_clip,i.previous_clip),m.f0,m.anisotropy);
+ return StableOutput(m.normal,m.material,fragment_velocity(i),m.f0,m.anisotropy);
 }
 // The G-buffer records no emission.
 fn stable_raster_surface(i:Fragment,front:bool)->Surface {
@@ -96,7 +102,7 @@ fn shade_surface(i:Fragment,raster_front:bool)->ShadedFragment {
   material_alpha_discard(alpha);
   shaded=shade_lit(s,context);
  }
- return ShadedFragment(shaded,alpha,gbuffer_encode_velocity(i.current_clip,i.previous_clip));
+ return ShadedFragment(shaded,alpha,fragment_velocity(i));
 }
 // Probe captures, which keep their ambient light, occluded by their
 // material's occlusion, in color.
@@ -137,15 +143,26 @@ struct LegacyStableOutput {
 // Each instance of a draw reads its own object record (DrawInstance); a
 // GPU-built draw's instance is a section, whose vertices past its triangles
 // are dummies.
+// Whether a vertex of the instance whose object record is at index `object`
+// reaches the irradiance atlas: a static instance's, while the frame has
+// baked lighting and an atlas, the only case in which shading reads its
+// lightmap UV and chart bounds (baked_diffuse_source: a moving receiver
+// takes its ambient cube, and without the atlas none takes it). Others
+// read zero in their place, which shades alike, so their vertices skip the
+// chart table's lookup in the scene source (D-180).
+fn scene_vertex_takes_atlas(object:u32)->bool {
+ let atlas=FRAME_BAKED_LIGHTING|FRAME_IRRADIANCE_ATLAS;
+ return (frame.flags&atlas)==atlas && (objects[object].flags&OBJECT_STATIC)!=0u;
+}
 @vertex fn source_vs(@builtin(vertex_index) draw_vertex:u32,drawn:DrawInstance)->Fragment {
  if drawn_dummy(drawn,draw_vertex) {
   var dummy:Fragment;
   dummy.clip=SCENE_DUMMY_CLIP;
   return dummy;
  }
- let v=scene_source_vertex(drawn.object,drawn.mesh,drawn_index(drawn,draw_vertex));
+ let v=scene_source_vertex(drawn.object,drawn.mesh,drawn_index(drawn,draw_vertex),scene_vertex_takes_atlas(drawn.object));
  let rest=MaterialVertex(v.position,v.normal,v.tangent,v.uv,v.color,v.shader_data,vec4(0.));
- var o=vertex(drawn.object,rest,v.uv1,v.lightmap_uv,v.lightmap_bounds,v.previous_position);
+ var o=vertex(drawn.object,rest,v.uv1,v.lightmap_uv,v.lightmap_chart,v.previous_position);
  o.source_id=v.source_id;
  return o;
 }
@@ -171,7 +188,7 @@ override depth_has_shader:bool=false;
  let index=drawn_index(drawn,draw_vertex);
  var position:vec3<f32>;
  if depth_has_shader {
-  let v=scene_source_vertex(drawn.object,drawn.mesh,index);
+  let v=scene_source_vertex(drawn.object,drawn.mesh,index,false);
   let rest=MaterialVertex(v.position,v.normal,v.tangent,v.uv,v.color,v.shader_data,vec4(0.));
   position=material_shaded_vertex(drawn.object,rest,false).position;
  } else {
@@ -238,7 +255,7 @@ struct ReceiverOutput {
  let front=object_front_face(i,raster_front);
  let recorded=stable_material(stable_raster_surface(i,front));
  let lobe=gbuffer_traced_lobe(recorded.normal,recorded.material,recorded.f0);
- return ReceiverOutput(gbuffer_encode_receiver(lobe),gbuffer_encode_velocity(i.current_clip,i.previous_clip));
+ return ReceiverOutput(gbuffer_encode_receiver(lobe),fragment_velocity(i));
 }
 
 // The volume layers (stages/transparent/volumes.rs): the blended materials

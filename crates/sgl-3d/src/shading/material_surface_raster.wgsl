@@ -8,6 +8,18 @@
 // through the program's material-map provider (material_maps_basic.wgsl,
 // material_maps_extended.wgsl) and its occlusion and specular provider
 // (material_occlusion_specular.wgsl, material_occlusion_specular_none.wgsl).
+// The index of the object record of the instance a fragment shows: its
+// source identity is that index plus one. Its fields are read where they are
+// used, so a stage loads only those.
+fn fragment_object(i:Fragment)->u32 {
+ return i.source_id.x-1u;
+}
+// Whether the face raster takes as `front` of fragment `i` is its
+// material's front (object_front).
+fn object_front_face(i:Fragment,front:bool)->bool {
+ return object_front(fragment_object(i),front);
+}
+// The fragment's tangent frame on the side shaded.
 fn surface_tangent_frame(i:Fragment,front:bool)->mat3x3<f32> {
  let f=pbr_tangent_frame(normalize(i.normal),i.tangent);
  let side=select(-1.,1.,front);
@@ -197,5 +209,5 @@ fn raster_material(i:Fragment,front:bool)->MaterialSurface {
 // What the material's shader function evaluates a fragment at
 // (material_context).
 fn material_surface_context(i:Fragment,front:bool)->SurfaceContext {
- return material_context(fragment_object(i),i.world,surface_geometry_normal(i,front),i.uv,i.color,i.custom,i.instance,front,i.clip.xy);
+ return material_context(fragment_object(i),i.world,surface_geometry_normal(i,front),i.uv,i.color,fragment_custom(i),fragment_instance(i),front,i.clip.xy);
 }

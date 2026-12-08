@@ -25,7 +25,9 @@ use super::models::{Model, Models};
 use super::ranges::Ranges;
 use crate::content::identity::{Identity, MaterialId, ModelId};
 use crate::lod::MeshLod;
-use crate::shading::culling::{ChainLevel, CullListsHeader, DrawCandidate};
+use crate::shading::culling::{
+    CANDIDATE_INDEXED_CASTER, ChainLevel, CullListsHeader, DrawCandidate,
+};
 use crate::shading::vertex::DrawInstance;
 use chains::Chains;
 use glam::Vec3;
@@ -61,29 +63,36 @@ pub(crate) struct CandidateMesh {
     pub word: u32,
     pub chain: u32,
     pub positions: (u32, u32),
+    /// `Mesh::indexed_caster`.
+    pub indexed_caster: bool,
 }
 
 /// One candidate a placement accounts for: its set's key, how its set's
-/// record takes its material, and the sections it draws at most.
-pub(crate) type CandidateKey = (SetKey, SetLook, u32);
+/// record takes its material, the sections it draws at most, and whether
+/// it is an indexed caster (`CANDIDATE_INDEXED_CASTER`).
+pub(crate) type CandidateKey = (SetKey, SetLook, u32, bool);
 
 /// How an instance takes its model's meshes as candidates: whether its pose
-/// mirrors, whether it deforms, and whether its material override fades it
-/// (`Instance::fades`), which draws its opaque meshes blended.
+/// mirrors, whether it deforms, whether its material override fades it
+/// (`Instance::fades`), which draws its opaque meshes blended, and whether
+/// it is static, whose indexed casters a cascade draws from its CPU-built
+/// list (`CANDIDATE_INDEXED_CASTER`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Taken {
     pub mirrored: bool,
     pub deforms: bool,
     pub faded: bool,
+    pub stationary: bool,
 }
 
 impl Taken {
     /// How `instance` takes its meshes now.
     pub fn of(instance: &super::instances::Instance) -> Self {
         Self {
-            mirrored: instance.state.pose.determinant() < 0.,
+            mirrored: crate::shading::uniforms::object_mirrored(instance.state.pose) != 0,
             deforms: instance.deformation.is_some(),
             faded: instance.fades(),
+            stationary: instance.mobility == crate::Mobility::Static,
         }
     }
 
@@ -114,28 +123,29 @@ fn keyed(
                 deforms,
                 positions: mesh.positions.0,
             };
-            (index, (key, mesh.look, mesh.need))
+            let indexed = taken.stationary && mesh.indexed_caster;
+            (index, (key, mesh.look, mesh.need, indexed))
         })
 }
 
 /// What a placement of one instance's candidates changes of the sets and the
-/// slots: its held candidates' (set, need) leave their sets and its slots
-/// are freed, then `keys` take new slots and join their sets. Returns the
-/// new slots and each key's set. A dry run (`Candidates::fit`) and a
-/// placement take the same steps, so they agree on what fits.
+/// slots: its held candidates' (set, need, indexed) leave their sets and
+/// its slots are freed, then `keys` take new slots and join their sets.
+/// Returns the new slots and each key's set. A dry run (`Candidates::fit`)
+/// and a placement take the same steps, so they agree on what fits.
 fn account(
     (sets, placed): (&mut Sets, &mut Ranges),
-    (held, slots): (&[(u32, u32)], Range<u32>),
+    (held, slots): (&[(u32, u32, bool)], Range<u32>),
     keys: &[CandidateKey],
 ) -> Option<(Range<u32>, Vec<u32>)> {
-    for &(set, need) in held {
-        sets.remove(set, need);
+    for &(set, need, indexed) in held {
+        sets.remove(set, need, indexed);
     }
     placed.free(slots);
     let range = placed.allocate(keys.len() as u32)?;
     let joined = keys
         .iter()
-        .map(|&(key, look, need)| sets.add(key, look, need))
+        .map(|&(key, look, need, indexed)| sets.add(key, look, need, indexed))
         .collect();
     Some((range, joined))
 }
@@ -148,6 +158,8 @@ pub(crate) struct Candidates {
     by_instance: Vec<Range<u32>>,
     /// The instances that draw a mesh blended, by index.
     blended: BTreeSet<u32>,
+    /// The instances with a `CANDIDATE_INDEXED_CASTER` candidate, by index.
+    indexed_casters: BTreeSet<u32>,
     pub(crate) sets: Sets,
     chains: Chains,
     /// The most candidate slots and draw instances in regions a device
@@ -184,6 +196,7 @@ impl Candidates {
             placed: Ranges::new(0),
             by_instance: Vec::new(),
             blended: BTreeSet::new(),
+            indexed_casters: BTreeSet::new(),
             sets: Sets::new(),
             chains: Chains::new(),
             most_slots: most(candidate, 0).min(most(entry, std::mem::size_of::<CullListsHeader>())),
@@ -193,15 +206,19 @@ impl Candidates {
         }
     }
 
-    /// The (set, need) of each candidate the instance at `index` holds, and
-    /// its slots.
-    fn held(&self, index: usize) -> (Vec<(u32, u32)>, Range<u32>) {
+    /// The (set, need, indexed) of each candidate the instance at `index`
+    /// holds, and its slots.
+    fn held(&self, index: usize) -> (Vec<(u32, u32, bool)>, Range<u32>) {
         let range = self.by_instance.get(index).cloned().unwrap_or(0..0);
         let held = range
             .clone()
             .map(|slot| {
-                let set = self.records.get(slot).draw_set;
-                (set, self.slots[slot as usize].need)
+                let record = self.records.get(slot);
+                (
+                    record.draw_set,
+                    self.slots[slot as usize].need,
+                    record.flags & CANDIDATE_INDEXED_CASTER != 0,
+                )
             })
             .collect();
         (held, range)
@@ -238,26 +255,20 @@ impl Candidates {
     }
 
     /// Places the candidates of the instance at `index`, of `model`'s
-    /// `meshes`, at a pose that is `mirrored`, with each mesh's bounds
-    /// `deformed` where it deforms, its opaque meshes left out where its
-    /// material override fades it (`faded`), replacing those it held. Fails
-    /// with nothing changed when they would pass what the device binds: the
+    /// `meshes`, as it takes them (`taken`), with each mesh's bounds
+    /// `deformed` where it deforms, replacing those it held. Fails with
+    /// nothing changed when they would pass what the device binds: the
     /// sets and slots are restored from copies taken before.
     pub fn place(
         &mut self,
         index: usize,
         (model, meshes): (ModelId, &[CandidateMesh]),
-        mirrored: bool,
+        taken: Taken,
         deformed: Option<&[[Vec3; 2]]>,
-        faded: bool,
     ) -> Result<(), SceneError> {
         #[cfg(not(feature = "diagnostics"))]
         let _ = model;
-        let taken = Taken {
-            mirrored,
-            deforms: deformed.is_some(),
-            faded,
-        };
+        debug_assert_eq!(taken.deforms, deformed.is_some());
         let placing: Vec<(usize, CandidateKey)> = keyed(meshes, taken).collect();
         let keys: Vec<CandidateKey> = placing.iter().map(|&(_, key)| key).collect();
         let (held, slots) = self.held(index);
@@ -277,10 +288,12 @@ impl Candidates {
         for slot in slots {
             self.free_slot(slot);
         }
-        for (slot, ((mesh, (_, _, need)), set)) in
+        let mut indexed = false;
+        for (slot, ((mesh, (_, _, need, indexed_caster)), set)) in
             range.clone().zip(placing.into_iter().zip(joined))
         {
             let shape = &meshes[mesh];
+            indexed |= indexed_caster;
             let bounds = deformed.map_or(shape.bounds, |deformed| deformed[mesh]);
             let record = DrawCandidate {
                 bounds_min: bounds[0].to_array(),
@@ -290,7 +303,11 @@ impl Candidates {
                 draw_set: set,
                 chain: shape.chain,
                 positions: shape.positions.1,
-                padding: 0,
+                flags: if indexed_caster {
+                    CANDIDATE_INDEXED_CASTER
+                } else {
+                    0
+                },
             };
             self.records.set(slot, record, DrawCandidate::FREE);
             if self.slots.len() <= slot as usize {
@@ -318,6 +335,11 @@ impl Candidates {
         } else {
             self.blended.remove(&(index as u32));
         }
+        if indexed {
+            self.indexed_casters.insert(index as u32);
+        } else {
+            self.indexed_casters.remove(&(index as u32));
+        }
         Ok(())
     }
 
@@ -336,6 +358,7 @@ impl Candidates {
     /// Removes the candidates of the instance at `index`.
     pub fn remove(&mut self, index: usize) {
         self.blended.remove(&(index as u32));
+        self.indexed_casters.remove(&(index as u32));
         let (held, slots) = self.held(index);
         account(
             (&mut self.sets, &mut self.placed),
@@ -421,6 +444,12 @@ impl Candidates {
         self.blended.iter().map(|&index| index as usize)
     }
 
+    /// The indices of the instances with an indexed caster
+    /// (`CANDIDATE_INDEXED_CASTER`), in order.
+    pub fn indexed_casters(&self) -> impl Iterator<Item = usize> + '_ {
+        self.indexed_casters.iter().map(|&index| index as usize)
+    }
+
     /// One past the last slot a candidate holds: the cull's candidates.
     pub fn end(&self) -> u32 {
         self.placed.end()
@@ -493,6 +522,7 @@ impl super::Scene {
                     bounds: mesh.ranges.bounds().unwrap_or([Vec3::ZERO; 2]),
                     word: model.ray.mesh_word(index),
                     chain: self.candidates.chains.of(id, index),
+                    indexed_caster: mesh.indexed_caster(),
                     positions: match mesh.positions {
                         GeometryRange { count: 0, .. } => (
                             GeometryRange::EMPTY.slab,
@@ -565,13 +595,7 @@ impl super::Scene {
                     .as_ref()
                     .map(|deformation| deformation.mesh_bounds.as_slice());
                 self.candidates
-                    .place(
-                        id.index(),
-                        (model, &meshes),
-                        taken.mirrored,
-                        deformed,
-                        taken.faded,
-                    )
+                    .place(id.index(), (model, &meshes), taken, deformed)
                     .expect("an edit's dry run found its candidates fit");
             }
         }

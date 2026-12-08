@@ -63,9 +63,9 @@ fn round_trip(vertices: &[(Vertex, UvRect, u16)]) -> Option<Vec<Decoded>> {
   return;
  }
  let at=i*PACKED_VERTEX_WORDS;
- let angle_chart=vertices[at+PACKED_VERTEX_ANGLE_CHART];
- let frame=packed_vertex_frame(vertices[at+PACKED_VERTEX_AXIS],angle_chart);
- decoded[i*4u]=vec4(frame.normal,f32(packed_vertex_chart(angle_chart)));
+ let frame_chart=vertices[at+PACKED_VERTEX_FRAME_CHART];
+ let frame=packed_vertex_frame(vertices[at+PACKED_VERTEX_FRAME],frame_chart);
+ decoded[i*4u]=vec4(frame.normal,f32(packed_vertex_chart(frame_chart)));
  decoded[i*4u+1u]=frame.tangent;
  decoded[i*4u+2u]=vec4(packed_vertex_uv(vertices[at+PACKED_VERTEX_UV],rects[i]),packed_vertex_lightmap_uv(vertices[at+PACKED_VERTEX_LIGHTMAP_UV]));
  decoded[i*4u+3u]=packed_vertex_color(vertices[at+PACKED_VERTEX_COLOR]);
@@ -154,15 +154,17 @@ fn sphere(count: usize) -> impl Iterator<Item = DVec3> {
     })
 }
 
-// Plausible defects: a frame quantised by truncation, as Godot's casts do,
-// or its axis and angle taken by a method that loses precision near 0° or
-// 180° of rotation; the frame's rows and columns, or the handedness's half,
-// taken the other way round by the encoder or the decoder; an oblique
-// tangent not projected onto the normal's plane. The oracle is the vertex
-// given: its normal, its tangent projected onto the normal's plane, and its
-// handedness, from frames all over the sphere at eight tangent turns and
-// from rotations about axes all over the sphere within 1e-7 rad of 0° and
-// 180°, decoded within the declared 0.01°.
+// Plausible defects: a frame quantised by truncation, or across a range
+// other than the kept components' +-1/sqrt(2); the largest component left
+// out at the wrong index, kept negative, or rebuilt with the wrong sign;
+// the frame's rows and columns, or the handedness's bit, taken the other
+// way round by the encoder or the decoder; an oblique tangent not projected
+// onto the normal's plane. The oracle is the vertex given: its normal, its
+// tangent projected onto the normal's plane, and its handedness, from
+// frames all over the sphere at eight tangent turns, from rotations about
+// axes all over the sphere within 1e-7 rad of 0° and 180°, and from
+// quaternions whose largest components tie or nearly tie, where the left
+// out one changes, decoded within the declared 0.01°.
 #[test]
 fn frames_decode_within_their_tolerance_at_every_rotation() {
     let mut vertices = Vec::new();
@@ -204,6 +206,35 @@ fn frames_decode_within_their_tolerance_at_every_rotation() {
                     normal,
                     [tangent.x, tangent.y, tangent.z, handedness],
                 ));
+            }
+        }
+    }
+    // Quaternions whose two, three or four largest components tie, and
+    // within a step of tying, on every pair of indices and every sign.
+    use std::f64::consts::FRAC_1_SQRT_2;
+    let ties = [
+        [0.5, 0.5, 0.5, 0.5],
+        [0.5, 0.5, 0.5, -0.5],
+        [0.6, 0.6, 0.3, 0.4],
+        [0.7, 0.70001, 0.1, 0.1],
+        [0.57735, 0.57735, 0.57735, 0.],
+        [FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0., 0.],
+        [FRAC_1_SQRT_2, 1e-8 - FRAC_1_SQRT_2, 0.001, 0.],
+    ];
+    for tie in ties {
+        for rotation in 0..4 {
+            for sign in [1., -1.] {
+                let mut q = tie;
+                q.rotate_left(rotation);
+                let q = DQuat::from_array(q.map(|value| value * sign)).normalize();
+                let frame = DMat3::from_quat(q);
+                let (tangent, normal) = (frame.x_axis, frame.z_axis);
+                for handedness in [1., -1.] {
+                    vertices.push(framed(
+                        normal,
+                        [tangent.x, tangent.y, tangent.z, handedness],
+                    ));
+                }
             }
         }
     }

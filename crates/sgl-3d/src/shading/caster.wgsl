@@ -249,8 +249,9 @@ fn shaded_masked_caster_vertex(position:vec3<f32>,drawn:DrawInstance,vertex_inde
  out.color=v.color;
  out.unclipped_depth=out.position.z;
  out.world=(model*vec4(v.position,1.)).xyz;
- out.normal=object_normal(model,v.normal);
- out.tangent=object_tangent(model,v.tangent,v.normal);
+ let mirrored=object_mirrored(drawn.object);
+ out.normal=object_normal(model,v.normal,mirrored);
+ out.tangent=object_tangent(model,v.tangent,normalize(out.normal),mirrored);
  out.custom=v.custom;
  out.object=drawn.object;
  out.instance=material_instance(drawn.object,false);
@@ -295,8 +296,7 @@ fn shaded_caster_coverage(in:ShadedMaskedCaster,raster_front:bool)->f32 {
  i.uv=in.uv;
  i.uv1=in.uv1;
  i.color=in.color;
- i.custom=in.custom;
- i.instance=in.instance;
+ fragment_set_shader_inputs(&i,in.custom,in.instance);
  i.source_id=vec2(in.object+1u,0u);
  return raster_material(i,front).base_color.a;
 }

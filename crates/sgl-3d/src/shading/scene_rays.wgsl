@@ -337,7 +337,7 @@ fn scene_vertex_position(at:u32)->vec3<f32> {
  return scene_v3(at+PACKED_VERTEX_POSITION);
 }
 fn scene_vertex_frame(at:u32)->PackedFrame {
- return packed_vertex_frame(scene_source[at+PACKED_VERTEX_AXIS],scene_source[at+PACKED_VERTEX_ANGLE_CHART]);
+ return packed_vertex_frame(scene_source[at+PACKED_VERTEX_FRAME],scene_source[at+PACKED_VERTEX_FRAME_CHART]);
 }
 fn scene_vertex_uv(at:u32,rect:vec4<f32>)->vec2<f32> {
  return packed_vertex_uv(scene_source[at+PACKED_VERTEX_UV],rect);
@@ -357,11 +357,15 @@ fn scene_vertex_uv1(mesh:u32,vertex:u32)->vec2<f32> {
  }
  return packed_vertex_uv(scene_source[at+SCENE_UV1_VERTICES+vertex],scene_v4(at+SCENE_UV1_RECT));
 }
-// Its lightmap chart's bounds, from the chart table of the mesh whose record
-// is at `mesh`.
+// The word where its lightmap chart's bounds lie, in the chart table of the
+// mesh whose record is at `mesh`: never 0, which the source's header holds.
+fn scene_vertex_lightmap_chart(mesh:u32,at:u32)->u32 {
+ let chart=packed_vertex_chart(scene_source[at+PACKED_VERTEX_FRAME_CHART]);
+ return scene_source[mesh+SCENE_MESH_CHARTS]+chart*SCENE_CHART_WORDS;
+}
+// Its lightmap chart's bounds.
 fn scene_vertex_lightmap_bounds(mesh:u32,at:u32)->vec4<f32> {
- let chart=packed_vertex_chart(scene_source[at+PACKED_VERTEX_ANGLE_CHART]);
- return scene_v4(scene_source[mesh+SCENE_MESH_CHARTS]+chart*SCENE_CHART_WORDS);
+ return scene_v4(scene_vertex_lightmap_chart(mesh,at));
 }
 // Vertex `vertex`'s shader data of the mesh whose record is at `mesh`: zero
 // for a mesh without any.

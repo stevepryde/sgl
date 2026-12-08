@@ -2,17 +2,24 @@
 //! source keeps a game's `asset::Vertex` in eight words. This module encodes;
 //! `packed_vertex.wgsl`, its twin, decodes.
 //!
-//! Everything but the position follows Godot b130438's attribute compression
-//! (`servers/rendering/rendering_server.cpp`, `_surface_set_data` and
-//! `_get_axis_angle` under `ARRAY_FLAG_COMPRESS_ATTRIBUTES`; MIT, see
-//! LICENSE-godot.txt), with these departures: positions stay `f32`; every
-//! value rounds to the nearest step, where Godot's casts truncate; the
-//! frame's axis and angle come from its unit quaternion rather than
-//! `Basis::get_axis_angle`, which loses precision approaching 0° and 180°;
-//! an absent tangent is Duff et al.'s orthonormal vector (glam's
-//! `any_orthonormal_vector`), where Godot's arbitrary one vanishes for
-//! normals along (1, 1, -1); UVs span each mesh's rectangle rather than a
-//! box about zero; and the colour is sRGB-encoded.
+//! The UVs, colour and lightmap UV follow Godot b130438's attribute
+//! compression (`servers/rendering/rendering_server.cpp`, `_surface_set_data`
+//! under `ARRAY_FLAG_COMPRESS_ATTRIBUTES`; MIT, see LICENSE-godot.txt), with
+//! these departures: positions stay `f32`; every value rounds to the nearest
+//! step, where Godot's casts truncate; UVs span each mesh's rectangle rather
+//! than a box about zero; and the colour is sRGB-encoded. The tangent frame
+//! is Filament ef1a133's: the unit quaternion whose rotation's columns are
+//! the tangent, bitangent and normal (`toTangentFrame`,
+//! `shaders/src/common_math.glsl` 159-174; Apache-2.0, see
+//! LICENSE-filament.txt), which decodes with products alone where Godot's
+//! axis and angle take a sine and a cosine. Filament keeps four 16-bit
+//! components with the handedness in the sign of one; the packed vertex has
+//! 48 bits for the frame, so it keeps the three smallest components at 15
+//! bits each, the index of the largest, which the decoder rebuilds as the
+//! one that makes the quaternion unit, and the handedness in a bit of its
+//! own (D-180). An absent tangent is Duff et al.'s orthonormal vector
+//! (glam's `any_orthonormal_vector`), where Godot's arbitrary one vanishes
+//! for normals along (1, 1, -1).
 use crate::content::asset::{Vertex, tangent_frame};
 use glam::{DMat3, DQuat, DVec2, DVec3, Vec2, Vec3};
 
@@ -23,12 +30,14 @@ use glam::{DMat3, DQuat, DVec2, DVec3, Vec2, Vec3};
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct PackedVertex {
     pub position: [f32; 3],
-    /// The axis of the frame's rotation, octahedral, as two unorm16s.
-    pub axis: u32,
-    /// The rotation's angle as a unorm16 whose half holds the bitangent's
-    /// handedness (low half), and the lightmap chart's index in its mesh's
+    /// The tangent frame's quaternion (`frame`): its first two kept
+    /// components (bits 0-14 and 15-29) and the index of the one left out
+    /// (bits 30-31).
+    pub frame: u32,
+    /// Its third kept component (bits 0-14) and the bitangent's handedness
+    /// (bit 15, set for +1), and the lightmap chart's index in its mesh's
     /// table (high half).
-    pub angle_chart: u32,
+    pub frame_chart: u32,
     /// The UV across its mesh's rectangle (`UvRect`), as two unorm16s.
     pub uv: u32,
     /// RGBA8: the colour sRGB-encoded, the alpha linear.
@@ -79,26 +88,21 @@ fn unorm16_pair(value: DVec2) -> u32 {
     unorm(value.x, 65535.) | unorm(value.y, 65535.) << 16
 }
 
-/// Unit `v` on Godot's octahedron, in 0..=1 on each axis
-/// (`Vector3::octahedron_encode`, `core/math/vector3.cpp`).
-fn octahedral(v: DVec3) -> DVec2 {
-    let n = v / (v.x.abs() + v.y.abs() + v.z.abs());
-    let sign = |x: f64| if x >= 0. { 1. } else { -1. };
-    let o = if n.z >= 0. {
-        DVec2::new(n.x, n.y)
-    } else {
-        DVec2::new((1. - n.y.abs()) * sign(n.x), (1. - n.x.abs()) * sign(n.y))
-    };
-    o * 0.5 + 0.5
+/// A kept quaternion component, within ±1/√2 since the largest is left out,
+/// as 15 bits across that range (packed_vertex.wgsl's
+/// `packed_vertex_frame_component`).
+fn frame_component(value: f64) -> u32 {
+    unorm(value * std::f64::consts::SQRT_2 * 0.5 + 0.5, 32767.)
 }
 
-/// The `axis` and `angle_chart` words (`chart` aside) of a vertex's frame:
-/// the rotation whose matrix rows are its tangent, its bitangent, the
-/// normal × tangent, and its normal, as Godot's `Basis` holds the frame in
-/// `_get_axis_angle`, with the handedness in the angle's half as Godot
-/// encodes it. The tangent is projected onto the normal's plane first; an
-/// absent one (`tangent_frame`) is any unit vector in that plane, of
-/// handedness +1. The normal must be finite and not zero.
+/// The `frame` and `frame_chart` words (`chart` aside) of a vertex's frame:
+/// the unit quaternion of the rotation whose columns are its tangent, its
+/// bitangent, the normal × tangent, and its normal (Filament's tangent
+/// frame), its largest component made positive and left out, the three
+/// others kept in order, and the handedness in a bit. The tangent is
+/// projected onto the normal's plane first; an absent one (`tangent_frame`)
+/// is any unit vector in that plane, of handedness +1. The normal must be
+/// finite and not zero.
 fn frame(vertex: &Vertex) -> (u32, u32) {
     let normal = DVec3::from_array(vertex.normal.map(f64::from))
         .try_normalize()
@@ -112,21 +116,22 @@ fn frame(vertex: &Vertex) -> (u32, u32) {
     } else {
         (normal.any_orthonormal_vector(), true)
     };
-    let rows = DMat3::from_cols(tangent, normal.cross(tangent), normal).transpose();
-    let mut rotation = DQuat::from_mat3(&rows);
-    if rotation.w < 0. {
-        rotation = -rotation;
+    let columns = DMat3::from_cols(tangent, normal.cross(tangent), normal);
+    let mut q = DQuat::from_mat3(&columns).normalize().to_array();
+    let largest = (0..4)
+        .max_by(|&a, &b| q[a].abs().total_cmp(&q[b].abs()))
+        .expect("a quaternion has components");
+    if q[largest] < 0. {
+        q = q.map(|component| -component);
     }
-    let (axis, angle) = rotation.to_axis_angle();
-    // Godot's halves: (angle / PI) / 2 above one half for +1, mirrored below
-    // it for -1, neither ever one half itself.
-    let half = angle / std::f64::consts::PI * 0.5;
-    let code = if positive {
-        unorm(half + 0.5, 65535.).max(32768)
-    } else {
-        unorm(0.5 - half, 65535.).min(32767)
-    };
-    (unorm16_pair(octahedral(axis)), code)
+    let mut kept = (0..4)
+        .filter(|&at| at != largest)
+        .map(|at| frame_component(q[at]));
+    let [a, b, c] = std::array::from_fn(|_| kept.next().expect("three are kept"));
+    (
+        a | b << 15 | (largest as u32) << 30,
+        c | u32::from(positive) << 15,
+    )
 }
 
 /// `uv` as two unorm16s across `rect`, the packed vertex's `uv` word and a
@@ -148,14 +153,14 @@ pub(crate) fn pack_uv(uv: [f32; 2], rect: &UvRect) -> u32 {
 /// `vertex`, whose normal is finite and not zero, packed with its UV across
 /// `uv` and its lightmap chart `chart` in its mesh's table.
 pub(crate) fn pack(vertex: &Vertex, uv: &UvRect, chart: u16) -> PackedVertex {
-    let (axis, angle) = frame(vertex);
+    let (frame, handed) = frame(vertex);
     let [r, g, b, a] = vertex.color.map(|channel| channel.clamp(0., 1.));
     let srgb = |value: f32| f64::from(super::srgb::from_linear(value));
     let lightmap = Vec2::from_array(vertex.lightmap_uv);
     PackedVertex {
         position: vertex.position,
-        axis,
-        angle_chart: angle | u32::from(chart) << 16,
+        frame,
+        frame_chart: handed | u32::from(chart) << 16,
         uv: pack_uv(vertex.uv, uv),
         color: unorm(srgb(r), 255.)
             | unorm(srgb(g), 255.) << 8
@@ -177,10 +182,10 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
     [
         ("PACKED_VERTEX_WORDS", size_of::<PackedVertex>()),
         ("PACKED_VERTEX_POSITION", offset_of!(PackedVertex, position)),
-        ("PACKED_VERTEX_AXIS", offset_of!(PackedVertex, axis)),
+        ("PACKED_VERTEX_FRAME", offset_of!(PackedVertex, frame)),
         (
-            "PACKED_VERTEX_ANGLE_CHART",
-            offset_of!(PackedVertex, angle_chart),
+            "PACKED_VERTEX_FRAME_CHART",
+            offset_of!(PackedVertex, frame_chart),
         ),
         ("PACKED_VERTEX_UV", offset_of!(PackedVertex, uv)),
         ("PACKED_VERTEX_COLOR", offset_of!(PackedVertex, color)),
