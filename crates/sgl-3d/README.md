@@ -268,7 +268,10 @@ frame.directional_lights[0] = Some(DirectionalLight {
   sky light. The atlas holds the sky without the lights' discs: each
   light's own highlight is its reflection.
 - The atlas follows a changing sky one refresh step a frame over a 16-step
-  cycle, and at once in the first sky frame and after a cut. A cycle under
+  cycle, and at once in the first sky frame and where
+  `FrameInput::camera_cut` comes with a changed sky (or during a cycle).
+  It is the world's sky, not the view's picture: a resize, and a cut under
+  the sky it already holds, refilter nothing. A cycle under
   way finishes before the next starts, so reflections (the sharp level) lag
   a moving sun or a climbing camera by up to 16 frames and diffuse
   environment light (the roughest level) by up to 31, and while a cycle runs
@@ -662,7 +665,16 @@ The fog is Godot's volumetric fog (b130438 `volumetric_fog_process.glsl` and
 Rendering in Frostbite" (2015). A volume of froxels fills the camera's
 frustum out to `length` metres of view depth, more of its slices near the
 camera (Godot's default detail spread, 2). Each frame, after shadows and
-before opaque, the fog stage:
+the opaque stage, whose depth it reads, the fog stage:
+
+- bounds each froxel column by the frame's opaque depth: a column that
+  opaque surfaces cover is lit, filtered and integrated only as far as a
+  pixel can read it (to its farthest surface and two slices more), and a
+  column with sky, or a surface at or beyond `length`, in it whole, so
+  the fog behind walls costs nothing and what is seen is unchanged
+  (Unreal's volumetric fog bounds its froxels by scene depth the same
+  way; Godot fills its whole volume). A froxel a moving surface or camera
+  uncovers takes the frame's light at once, without history;
 
 - sums each froxel's medium: the frame's, whose density halves every
   `1 / height_falloff` metres above `height` and which is absent nearer the
@@ -3436,7 +3448,7 @@ stage (each stage's documentation lists its own), are:
 - sky: `sky transmittance`, `sky multiscattering` and `sky view`, in a frame
   whose procedural sky's inputs changed, `aerial perspective` (every frame
   it is in effect) and `sky environment` (one atlas step a frame, the whole
-  cycle on its first frame and after a cut);
+  cycle on its first frame and at a cut to a changed sky);
 - dynamic GI: `dynamic GI allocation`, `dynamic GI rays` and `dynamic GI
   blend`, while the scene holds a volume and `Settings::dynamic_gi` runs it
   (a view that defers the volumes' sample takes it in `reflection source
@@ -3447,8 +3459,9 @@ stage (each stage's documentation lists its own), are:
 - a live probe's refresh, in a frame whose `GpuTiming` a
   `refresh_specular_probe` call was given: `probe refresh shadows` (its
   cascades), `probe refresh faces` and `probe refresh filter`;
-- volumetric fog: `fog injection`, `fog filter` and `fog integration`
-  (only `fog integration` while aerial perspective runs without the fog);
+- volumetric fog, after the opaque stage: `fog injection` (the column
+  bounds too), `fog filter` and `fog integration` (only `fog integration`
+  while aerial perspective runs without the fog);
 - opaque: `depth prepass` and `opaque geometry + lighting`, or `geometry`
   and `opaque lighting` where the device lacks the fused pass's colour
   attachments or ray-traced shadows run, the sky timed with the last; while
@@ -4087,7 +4100,9 @@ hardware.
   A frame draws a map only while one of them, or a surface that passes
   diffuse light through, reads it, and the local atlas while the scene has
   a live probe, whose refresh samples it: an opaque frame whose lights the
-  rays hold draws no cascades and no local shadow faces
+  rays hold draws no cascades and no local shadow faces, and the fog
+  reads the cascades only while the directional light's `fog_energy` is
+  above 0.001
   ([D-132](../../specs/decisions.md)). `Renderer::ray_traced_shadows_in_effect(&settings, &primary, &scene)`
   says whether the setting is in effect for a view whose frame's primary
   view has `primary` (whose hardware ray tracing the frame takes); they then run on the frames where

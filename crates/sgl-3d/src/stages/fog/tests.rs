@@ -20,6 +20,8 @@ use crate::{
 };
 use glam::{Mat4, Quat, Vec2, Vec3};
 
+mod bounds;
+
 const SIZE: [u32; 2] = [160, 90];
 const QUALITY: FogQuality = FogQuality::High;
 
@@ -315,7 +317,7 @@ fn froxel_ray(input: &FrameInput, size: [u32; 3], column: [u32; 2], slice: u32) 
     let u = (column[0] as f32 + 0.5) / size[0] as f32;
     let v = (column[1] as f32 + 0.5) / size[1] as f32;
     let unit = (slice as f32 + 0.5) / size[2] as f32;
-    let depth = input.fog.length * unit.powf(crate::shading::fog::DETAIL_SPREAD);
+    let depth = input.fog.length * unit * unit;
     (Vec2::new(u * 2. - 1., 1. - v * 2.), depth)
 }
 
@@ -607,7 +609,7 @@ fn a_still_point_light_holds_its_froxel_steady_over_the_jitter_cycle() {
     // space (the camera's view is the identity), from the frame's geometry.
     let corner = |unit: Vec3| {
         let ndc = Vec2::new(unit.x * 2. - 1., 1. - unit.y * 2.);
-        view_ray(&frame, ndc) * fog.length * unit.z.powf(crate::shading::fog::DETAIL_SPREAD)
+        view_ray(&frame, ndc) * fog.length * unit.z * unit.z
     };
     // Froxels about 4 m out, their slices 0.6 m deep and their columns about
     // 5 cm across: on the view's axis, and at the frame's top-left and
@@ -963,6 +965,25 @@ fn the_filter_blurs_each_slice_by_godots_gaussian_and_leaves_the_history_unfilte
 // directional light; froxels above it see it.
 #[test]
 fn shadowed_lights_scatter_almost_nothing_behind_their_occluder() {
+    slab_shadows(&[
+        ("local atlas", true, false),
+        ("directional cascades", false, false),
+    ]);
+}
+
+// Defect: a frame whose shadows are traced in hardware, which draws the
+// cascades for the fog alone (`effective::shadow_maps`), leaving them
+// undrawn although the medium takes the directional light, so the medium
+// under the slab is lit. The same geometry decides.
+#[test]
+fn the_medium_takes_the_cascades_beside_traced_shadows() {
+    slab_shadows(&[("directional cascades beside traced shadows", false, true)]);
+}
+
+/// Each case's light (the local spot, else the directional light; with
+/// shadows traced in hardware where asked and the adapter can) scatters
+/// above an opaque slab and not beneath it.
+fn slab_shadows(cases: &[(&str, bool, bool)]) {
     let Some((device, queue)) = test_support::device() else {
         return;
     };
@@ -972,18 +993,25 @@ fn shadowed_lights_scatter_almost_nothing_behind_their_occluder() {
         length: 20.,
         ..Fog::default()
     };
-    // The slab spans y 1.4..1.6 and x and z ±20 about (0, -10).
+    // The slab spans y 1.4..1.6, x ±20 and z -27.5..-7.5: it begins 7.5 m
+    // ahead, so the camera sees the medium under it and, over its near
+    // edge, the medium above it.
     let slab = |device: &wgpu::Device, queue: &wgpu::Queue| {
         let mut scene = Scene::new(device, queue);
         add_box(
             device,
             queue,
             &mut scene,
-            Vec3::new(0., 1.5, -10.),
-            Vec3::new(40., 0.2, 40.),
+            Vec3::new(0., 1.5, -17.5),
+            Vec3::new(40., 0.2, 20.),
         );
         scene
     };
+    // Whether the camera sees a point above the slab: its ray clears the
+    // near edge's top (y 1.6 at 7.5 m), by an eighth. The fog lights only
+    // the medium a pixel can read (D-179), so a froxel the slab hides from
+    // the camera holds nothing, whatever lights it.
+    let seen_above = |point: Vec3| point.y * 7.5 > 1.8 * -point.z;
     let spot = Vec3::new(0., 4., -10.);
     // Where each light reaches the medium.
     let reached = |local: bool, point: Vec3| {
@@ -994,17 +1022,28 @@ fn shadowed_lights_scatter_almost_nothing_behind_their_occluder() {
             below > 0.5 && across < below * 0.6f32.tan() && (spot - point).length() < 12.
         } else {
             // Beneath the slab, away from its edges along the light.
-            point.x.abs() < 15. && point.z < -2. && point.z > -25.
+            point.x.abs() < 15. && point.z < -9. && point.z > -25.
         }
     };
-    for (label, local) in [("local atlas", true), ("directional cascades", false)] {
-        let mut scene = slab(&device, &queue);
+    for &(label, local, traced) in cases {
+        let traced_gpu = traced.then(|| test_support::ray_tracing_device(|limits| limits));
+        let (device, queue) = match &traced_gpu {
+            Some(Some((device, queue))) => (device, queue),
+            Some(None) => continue,
+            None => (&device, &queue),
+        };
+        let settings = Settings {
+            hardware_ray_tracing: traced,
+            ray_traced_shadows: traced,
+            ..settings(true)
+        };
+        let mut scene = slab(device, queue);
         let mut frame = input(fog);
         if local {
             scene
                 .add_light(
-                    &device,
-                    &queue,
+                    device,
+                    queue,
                     Light {
                         position: spot,
                         shape: LightShape::Spot {
@@ -1035,9 +1074,9 @@ fn shadowed_lights_scatter_almost_nothing_behind_their_occluder() {
                 ..Default::default()
             });
         }
-        let renderer = render(&device, &queue, &mut scene, &frame, &settings(true), 1);
+        let renderer = render(device, queue, &mut scene, &frame, &settings, 1);
         let size = froxels(QUALITY, SIZE, device.limits().max_texture_dimension_3d);
-        let froxels = texels(&read(&device, &queue, renderer.fog_volumes()[0]));
+        let froxels = texels(&read(device, queue, renderer.fog_volumes()[0]));
         let (mut below, mut above) = (Vec::new(), Vec::new());
         for z in 0..size[2] {
             for y in 0..size[1] {
@@ -1046,10 +1085,14 @@ fn shadowed_lights_scatter_almost_nothing_behind_their_occluder() {
                     if !reached(local, point) || point.z > -1. {
                         continue;
                     }
-                    let light = froxels[((z * size[1] + y) * size[0] + x) as usize][0];
+                    let [light, _, _, extinction] =
+                        froxels[((z * size[1] + y) * size[0] + x) as usize];
                     if point.y < 0.4 {
+                        // The camera sees under the slab: the froxel holds
+                        // its medium, so its darkness is the shadow's.
+                        assert!(extinction > 0.09, "{label}: froxel {x},{y},{z} is unlit");
                         below.push(light);
-                    } else if point.y > 2.6 {
+                    } else if point.y > 2.6 && seen_above(point) {
                         above.push(light);
                     }
                 }
@@ -2331,10 +2374,9 @@ fn the_frames_medium_begins_its_start_distance_from_the_eye() {
         let (ndc, _) = froxel_ray(&frame, [SIZE[0], SIZE[1], 1], column, 0);
         let ray = view_ray(&frame, ndc).length();
         // The slice holding the start along this ray, and its length along
-        // the ray (depth = length × unit^spread).
-        let spread = crate::shading::fog::DETAIL_SPREAD;
-        let unit = (fog.start / ray / fog.length).powf(1. / spread);
-        let slice = fog.length * spread * unit.powf(spread - 1.) / slices * ray;
+        // the ray (depth = length × unit²).
+        let unit = (fog.start / ray / fog.length).sqrt();
+        let slice = fog.length * 2. * unit / slices * ray;
         let tolerance = fog.density * slice + 0.002;
         let expected = -fog.density * (metres - fog.start);
         let shown = fogged[pixel][0].ln();

@@ -119,13 +119,8 @@ fn bounds(
     if farthest <= 0. || nearest >= froxel_volume.length {
         return None;
     }
-    // The slice coordinate of a view depth: shading/fog.wgsl's
-    // fog_volume_coordinate, which inverts fog_slice_depth.
-    let slice = |depth: f32| {
-        (depth / froxel_volume.length)
-            .clamp(0., 1.)
-            .powf(froxel_volume.detail_spread.recip())
-    };
+    // The slice coordinate of a view depth.
+    let slice = |depth: f32| crate::shading::fog::slice_unit(depth, froxel_volume.length);
     let (low, high) = if nearest > 0. {
         let [scale_x, scale_y, offset_x, offset_y] = froxel_volume.projection;
         let scale = Vec2::new(scale_x, scale_y);
@@ -195,7 +190,7 @@ mod tests {
     fn only_boxes_that_may_reach_a_froxel_are_bounded() {
         let size = crate::stages::fog::froxels(crate::settings::FogQuality::High, [160, 90], 2048);
         let projection = crate::perspective(1., 160. / 90., 0.1);
-        let (length, detail_spread) = (20., 2.);
+        let length = 20.;
         let froxel_volume = FroxelVolumeUniform {
             projection: [
                 projection.x_axis.x,
@@ -205,7 +200,6 @@ mod tests {
             ],
             size,
             length,
-            detail_spread,
             ..Default::default()
         };
         let turn = Quat::from_rotation_y(0.7);
@@ -246,7 +240,7 @@ mod tests {
             "{reached:?}"
         );
         // Slice `slice` begins this deep, as the volume spaces its slices.
-        let depth = |slice: u32| length * (slice as f32 / size[2] as f32).powf(detail_spread);
+        let depth = |slice: u32| length * (slice as f32 / size[2] as f32).powi(2);
         let across = reached[0];
         assert_eq!(across.first, [0; 3], "{across:?}");
         assert_eq!(across.last[..2], [size[0] - 1, size[1] - 1], "{across:?}");

@@ -49,6 +49,12 @@ pub(super) fn shadow_stages(
 /// (`shadow_maps`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct MapReaders {
+    /// The fog takes the cascades' light: the directional slot's light
+    /// scatters in the medium, its fog energy above the cutoff at which the
+    /// injection leaves a light out, shadow lookup and all
+    /// (`stages::fog::ENERGY_CUTOFF`). The fog samples the cascades for no
+    /// other light.
+    pub fog_cascades: bool,
     /// The camera's blended list holds a surface: blended surfaces take
     /// every light's shadow from the maps.
     pub blended: bool,
@@ -69,9 +75,10 @@ pub(super) struct MapReaders {
 /// `traced` (its rays trace in hardware), whose slots hold `lights`, and
 /// whose other readers are `readers`: the frame draws a map unless the mask
 /// holds every light the camera's opaque surfaces take from it and nothing
-/// else reads it this frame: no fog, no world-space ray hits, no blended
-/// surface, no surface that passes diffuse light through, and, for the
-/// local-light atlas, no live probe. The cascades are the directional slot's
+/// else reads it this frame: no fog (for the cascades, none that takes
+/// their light, `MapReaders::fog_cascades`), no world-space ray hits, no
+/// blended surface, no surface that passes diffuse light through, and, for
+/// the local-light atlas, no live probe. The cascades are the directional slot's
 /// light's; the atlas's faces are the local lights it places, which the
 /// slots hold while they number no more than the local slots. A light the
 /// atlas places at or below the shadow-opacity cutoff has no slot, and no
@@ -83,16 +90,23 @@ pub(super) fn shadow_maps(
     readers: MapReaders,
 ) -> Effective {
     let masked = traced && effective.ray_traced_shadows;
-    let read = effective.fog.is_some()
-        || effective.world_space != WorldSpaceReflections::Off
+    let fog = effective.fog.is_some();
+    let read = effective.world_space != WorldSpaceReflections::Off
         || readers.blended
         || readers.transmission
         || readers.planning;
     let local_slots = crate::shading::shadow_mask::RT_SHADOW_LIGHTS - 1;
     Effective {
         shadow_maps: ShadowMapDraws {
-            directional: !masked || lights.directional.is_none() || read,
-            local: !masked || lights.local.len() > local_slots || read || readers.live_probes,
+            directional: !masked
+                || lights.directional.is_none()
+                || read
+                || (fog && readers.fog_cascades),
+            local: !masked
+                || lights.local.len() > local_slots
+                || read
+                || fog
+                || readers.live_probes,
         },
         ..effective
     }

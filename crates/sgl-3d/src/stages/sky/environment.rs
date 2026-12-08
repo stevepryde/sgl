@@ -12,7 +12,10 @@
 //! 4,096 texels (a level-1 face), 1.05 million samples. A cycle starts when
 //! the sky-view table has been computed since the last cycle's capture, so
 //! a still sky costs nothing once its cycle ends; the whole cycle runs in one
-//! frame on a new atlas and in a frame that restarts the view's history. The
+//! frame on a new atlas and where the game cuts the camera to a sky the atlas
+//! does not hold. The atlas is the world's sky, not the view's picture: a
+//! resize, or any other restart of the view's history, leaves the cycle as it
+//! is, and so does a cut under a sky the atlas already holds (D-179). The
 //! step and the atlas's revision advance when a frame is finished, so a frame
 //! rendered again runs the same step. Bevy refilters its whole cube every
 //! frame; Three filters once; Godot's `Sky.PROCESS_MODE_INCREMENTAL` updates
@@ -108,18 +111,27 @@ pub(crate) struct AtlasCycle {
     committed: Option<Cycle>,
     /// The atlas's revision as the last finished frame left it.
     revision: u64,
-    /// The frame being rendered's cycle and revision.
-    rendered: Option<(Cycle, u64)>,
+    /// The frame being rendered's cycle and revision, and whether it is a
+    /// cut's.
+    rendered: Option<(Cycle, u64, bool)>,
+    /// A cut whose frame was not finished: it was never shown, so the next
+    /// frame is the cut's (the register's F-1).
+    cut_owed: bool,
 }
 
 impl AtlasCycle {
     /// The steps a frame runs and leaves as its own: all of them where the
-    /// atlas holds nothing a finished frame completed or the view's history
-    /// restarts (`restart`); else the next of a cycle under way, or the
-    /// capture where the sky-view table has been computed since the last
-    /// capture (`view_computed`: in this frame, before its step), or none.
-    pub fn plan(&mut self, view_computed: bool, restart: bool) -> Range<usize> {
-        let (steps, cycle) = match self.committed.filter(|_| !restart) {
+    /// atlas holds nothing a finished frame completed, or where the game
+    /// cuts the camera (`cut`) and the atlas is behind the sky, a cycle
+    /// under way or the sky-view table computed since the last capture;
+    /// else the next of a cycle under way, or the capture where the
+    /// sky-view table has been computed since the last capture
+    /// (`view_computed`: in this frame, before its step), or none. A cut
+    /// under a sky the atlas holds runs nothing: the atlas is right already.
+    pub fn plan(&mut self, view_computed: bool, cut: bool) -> Range<usize> {
+        let cut = cut || self.cut_owed;
+        let behind = |cycle: &Cycle| cycle.next.is_some() || cycle.stale || view_computed;
+        let (steps, cycle) = match self.committed.filter(|cycle| !(cut && behind(cycle))) {
             None => (0..STEPS, Cycle::default()),
             Some(cycle) => {
                 let stale = cycle.stale || view_computed;
@@ -140,7 +152,7 @@ impl AtlasCycle {
             }
         };
         let revision = self.revision + u64::from(!steps.is_empty());
-        self.rendered = Some((cycle, revision));
+        self.rendered = Some((cycle, revision, cut));
         steps
     }
 
@@ -149,16 +161,19 @@ impl AtlasCycle {
     /// atlas.
     pub fn revision(&self) -> u64 {
         self.rendered
-            .map_or(self.revision, |(_, revision)| revision)
+            .map_or(self.revision, |(_, revision, _)| revision)
     }
 
     /// Settles the last render: a finished one's cycle and revision become
     /// the last finished frame's; an unfinished one's are dropped, so the
-    /// next frame runs its step again.
+    /// next frame runs its step again, as a cut's where the unfinished one
+    /// was.
     pub fn settle(&mut self, finished: bool) {
-        if let Some((cycle, revision)) = self.rendered.take()
-            && finished
-        {
+        let Some((cycle, revision, cut)) = self.rendered.take() else {
+            return;
+        };
+        self.cut_owed = cut && !finished;
+        if finished {
             self.committed = Some(cycle);
             self.revision = revision;
         }
@@ -169,6 +184,7 @@ impl AtlasCycle {
     pub fn forget(&mut self) {
         self.committed = None;
         self.rendered = None;
+        self.cut_owed = false;
     }
 }
 

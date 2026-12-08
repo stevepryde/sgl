@@ -405,7 +405,6 @@ pub(crate) fn frame_uniform(
         padding_sky: 0.,
         sky_discs,
         fog: fog.unwrap_or_else(|| crate::shading::fog::FogLayout::new(None, false)),
-        padding_fog: [0; 3],
     }
 }
 

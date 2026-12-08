@@ -374,6 +374,8 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         (
             fog::VOLUMETRIC_FOG.name,
             vec![
+                fog::BOUND_COLUMNS_ENTRY,
+                fog::SPREAD_BOUNDS_ENTRY,
                 fog::INJECT_ENTRY,
                 fog::FILTER_FROXELS_ENTRY,
                 fog::INTEGRATE_ENTRY,

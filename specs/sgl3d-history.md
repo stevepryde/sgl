@@ -3303,7 +3303,8 @@ The fog keeps its last froxel volume, unfiltered, in one of two alternating volu
 each froxel with where it was last frame by a fixed 0.9, after Godot. It has no neighbourhood clamp
 or change test, so moving lights and fog volumes trail rather than reject. A continuously running
 game drops it only by resets, resizes and frames without fog, and in a planar reflector's reflected
-view at the froxels wholly behind the reflector's plane (V-6, F-17); a changing `Fog::length` keeps it
+view at the froxels wholly behind the reflector's plane (V-6, F-17), and froxel by froxel where the
+last frame's opaque depth left the medium unlit (V-10); a changing `Fog::length` keeps it
 (V-3), and a moved or changed `Fog::start` trails through the history as a changed density does,
 with no restart. Under a procedural sky the integrated volume also holds aerial perspective (the fog over the
 air, and the fog alone for the sky); the integration composes it afresh each frame from that
@@ -3429,6 +3430,27 @@ frame's aerial volume, so its aerial slices are never reprojected and only the f
 - **Stays triggered while.** Always.
 - **Source.** Modified: Godot indexes by the global frame number. Code: `src/stages/fog.rs` (`VolumetricFog::encode`).
 - **Guard.** None.
+- **Status.** Rule.
+
+#### V-10 History only from froxels the last frame lit
+
+- **Rule.** The stage lights each froxel column only as far as a pixel of the frame's opaque depth
+  can read it (the architecture's Fog, [D-179](decisions.md)); a froxel past its column's bound stores nothing. The
+  injection takes a froxel's history only where the frame that wrote it lit every froxel the history
+  sample touches: the sample's four columns and its farther slice lie within that frame's injection
+  bounds, which each of the two volumes keeps beside it. A froxel that fails takes the frame's medium
+  and light whole and samples its centre without jitter, as V-6's. A still camera's froxels reproject
+  onto themselves and keep their own history up to the bound.
+- **Raised by.** An opaque surface that moved, was hidden or removed, or a camera move, uncovering
+  medium the last frame's opaque depth hid.
+- **Stays triggered while.** Nothing: the uncovered froxels for one frame. Their light has no
+  accumulated history that frame, so one jitter position's noise shows there until V-7 blends it.
+- **Source.** SGL3D's own ([D-179](decisions.md)): Godot fills its whole volume, so every froxel in the last frame's
+  frustum is history. Code: `src/stages/fog.wgsl` (`fog_history_holds`, `inject`, `bound_columns`,
+  `spread_bounds`), `src/stages/fog/volumes.rs` (`Volumes::bounds`).
+- **Guard.** `a_froxel_a_wall_uncovers_takes_the_medium_at_once`,
+  `a_wall_bounds_its_columns_and_leaves_the_frame_as_whole_columns_do`
+  (`src/stages/fog/tests/bounds.rs`). None guards a moving camera's taps at the bound.
 - **Status.** Rule.
 
 ## Dynamic GI
@@ -3758,11 +3780,11 @@ See M-11, M-16 and M-17a to M-17c.
 
 #### X-5 Sky environment atlas
 
-- **Rule.** The sky stage's environment atlas follows the sky-view table over a 16-step cycle, one step per finished frame, written in place. A cycle under way runs to its end before the next starts, so a change that arrives the frame after a capture reaches the sharp level 16 frames later, counting the frame of the change, and the roughest level, which diffuse environment light reads, 31 frames later; a change to an idle atlas reaches them in that frame and 15 frames later. During a cycle the faces and levels it has refiltered come from its capture and the rest from the cycle before, so neighbouring faces of a level can be a whole cycle apart; each level is filtered from the level before within one cycle, so a level's lineage is consistent. The whole cycle runs in the stage's first sky frame and in any frame that restarts the view's history. A bake's sky stage is its own, not a view's, and runs the whole cycle once; a live probe's refresh computes no sky and samples the atlas of the view it borrows as that view's last frame left it, mid-cycle or not. A frame rendered again runs the same step. An unfinished frame commits nothing of the cycle, and a sky-view table it computed is computed again in the next frame (X-4), which so starts the cycle that change needs.
-- **Raised by.** The sky-view table computed since the last cycle's capture (X-4).
-- **Stays triggered while.** The cycle runs; again while the table keeps changing.
+- **Rule.** The sky stage's environment atlas follows the sky-view table over a 16-step cycle, one step per finished frame, written in place. A cycle under way runs to its end before the next starts, so a change that arrives the frame after a capture reaches the sharp level 16 frames later, counting the frame of the change, and the roughest level, which diffuse environment light reads, 31 frames later; a change to an idle atlas reaches them in that frame and 15 frames later. During a cycle the faces and levels it has refiltered come from its capture and the rest from the cycle before, so neighbouring faces of a level can be a whole cycle apart; each level is filtered from the level before within one cycle, so a level's lineage is consistent. The whole cycle runs in one frame on a new atlas (the stage's first sky frame, or the first after a frame without a sky) and in a frame where the game cuts the camera (`FrameInput::camera_cut`) while the atlas is behind the sky: a cycle under way, or the sky-view table computed in that frame, by however little, since a change that continues across a cut cannot be told from one that jumps with it. A cut whose frame was not finished is the next frame's (F-1). The atlas is the world's sky, not the view's picture, so nothing else of the view's history restarts it ([D-179](decisions.md)): a resize (F-2), another scene's frame between, a skipped frame, and a cut under the sky the atlas holds all leave the cycle as it is. A bake's sky stage is its own, not a view's, and runs the whole cycle once; a live probe's refresh computes no sky and samples the atlas of the view it borrows as that view's last frame left it, mid-cycle or not. A frame rendered again runs the same step. An unfinished frame commits nothing of the cycle, and a sky-view table it computed is computed again in the next frame (X-4), which so starts the cycle that change needs.
+- **Raised by.** The sky-view table computed since the last cycle's capture (X-4); for the whole cycle, a new atlas or a game's cut to a sky the atlas does not hold.
+- **Stays triggered while.** The cycle runs; again while the table keeps changing. A game that leaves `camera_cut` set under a sky that changes every frame runs the whole cycle every frame.
 - **Source.** SGL3D's own schedule; Godot's incremental sky radiance update is the practice. Code: `src/stages/sky/environment.rs` (`AtlasCycle`).
-- **Guard.** The schedule test; `scenario_sky`'s 16-frame and cut scenarios.
+- **Guard.** `a_cycle_starts_when_the_sky_view_changes_and_idles_after`, `an_unfinished_frame_runs_its_step_again`, `a_cut_runs_the_whole_cycle_only_where_the_atlas_is_behind_the_sky` (`src/stages/sky/environment/tests.rs`); `the_atlas_keeps_its_sky_through_cuts_and_resizes_that_leave_the_sky_alone` (`src/stages/sky/tests.rs`); `scenario_sky`'s 16-frame and cut scenarios.
 - **Status.** Rule.
 
 #### X-6 Live specular probe cubes

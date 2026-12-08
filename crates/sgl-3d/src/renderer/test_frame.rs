@@ -312,7 +312,7 @@ impl TestRenderer {
             (device, &crate::view::compile::Compiler::new(device)),
             &input,
             input.camera.eye,
-            (!history.valid, effective.aerial_perspective),
+            effective.aerial_perspective,
         );
         let mut encoder = device.create_command_encoder(&Default::default());
         view.sky.encode_planned((queue, &mut encoder), None);

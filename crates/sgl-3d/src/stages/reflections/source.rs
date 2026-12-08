@@ -166,8 +166,6 @@ struct SourceCamera {
     /// WGSL aligns `fog` to 16 bytes.
     padding: [f32; 3],
     fog: crate::shading::fog::FogLayout,
-    /// WGSL rounds `SourceCamera` up to its 16-byte alignment.
-    padding_fog: [u32; 3],
 }
 /// `SourceCamera::flags`: completion and composition apply the fog.
 const SOURCE_FOG: u32 = 1;
@@ -202,7 +200,6 @@ impl SourceCamera {
                 || crate::shading::fog::FogLayout::new(None, false),
                 |fog| fog.layout,
             ),
-            padding_fog: [0; 3],
             flags: if fog.is_some() { SOURCE_FOG } else { 0 }
                 | if camera.proj[2][3] == 0. {
                     SOURCE_ORTHOGRAPHIC

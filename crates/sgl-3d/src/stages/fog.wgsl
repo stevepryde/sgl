@@ -125,6 +125,23 @@
 //   on it.
 // - Nothing fogs under an orthographic camera, which Godot's fog covers:
 //   froxels are placed by a perspective projection.
+// - The stage runs after the opaque stage, and each froxel column is lit,
+//   filtered and integrated only as deep as something reads it (bound_columns,
+//   spread_bounds; D-179), where Godot's runs before its opaque pass over
+//   every froxel. A column's readers are the frame's pixels, each sampling
+//   the integrated volume at or nearer than the opaque depth behind it
+//   (source completion at the surface or the receiver over it, every blended
+//   draw depth-tested against it) and across the columns beside its own, so
+//   a column is read to the farthest opaque depth of its own and its
+//   neighbours' pixels, and whole where any of them shows the sky, which
+//   takes the fog's last slice. Unreal's volumetric fog bounds its froxels
+//   the same way (r.VolumetricFog.ConservativeDepth, "use conservative
+//   depth to accelerate computations"; practice only, no code); the bound,
+//   its spread and the history rule below are SGL3D's own. A froxel beyond
+//   its column's bound stores nothing, as one behind a reflected view's
+//   plane does, and a froxel whose reprojection reaches one the last frame
+//   left so takes no history (fog_history_holds), so nothing accumulates
+//   from an empty froxel when geometry moves out of the way.
 
 // The froxels, first to last, that the scene's fog volume at `volume` in
 // fog_volumes reaches (stages/fog/volume_froxels.rs FogVolumeFroxels).
@@ -153,7 +170,9 @@ struct FroxelVolume {
  density:f32,
  render_size:vec2<f32>,
  length:f32,
- detail_spread:f32,
+ // How many columns a column's bound spreads to (spread_bounds), at most
+ // FOG_BOUND_REACH.
+ bound_reach:u32,
  height:f32,
  height_falloff:f32,
  anisotropy:f32,
@@ -169,8 +188,14 @@ struct FroxelVolume {
  previous_length:f32,
  // How far from the eye the frame's medium begins, metres (Fog::start).
  start:f32,
+ // The view-space z and w of a point at a frame position's NDC and device
+ // depth (the dot of each with (ndc, depth, 1)): the third and fourth rows
+ // of the inverse of the projection raster took, which a reflected view
+ // clips at its reflector's plane, so its depth needs the position too.
+ view_z_from_ndc:vec4<f32>,
+ view_w_from_ndc:vec4<f32>,
  // The integrated volume's slices (shading/fog.wgsl), last.
- @align(16) volume_layout:FogLayout,
+ volume_layout:FogLayout,
 }
 // The most fog volumes a frame's fog sums
 // (stages::fog::volume_froxels::MOST_VOLUMES).
@@ -181,7 +206,35 @@ const FOG_MOST_VOLUMES:u32=1024u;
 // ed1daf0bf001b61586d9930840f2f1394092c079), eight times its default of 64,
 // which both of FogQuality's volumes take.
 const FOG_MOST_SLICES:u32=512u;
+// The slices a column keeps past the one holding its farthest opaque depth:
+// the next, which a sample at that depth blends with across the slices, and
+// one more for the rounding between the depth a reader computes and the
+// depth target's.
+const FOG_GUARD_SLICES:u32=2u;
+// The most pixels across a froxel column's footprint on the depth target
+// that bound_columns reads, 65,536 loads an invocation (AR-12): a 128-froxel
+// volume's columns at a render size 32,768 pixels across, four times the
+// largest texture WebGPU guarantees. A wider column is read whole.
+const FOG_COLUMN_PIXELS:u32=256u;
+// The most columns a column's bound spreads to on each side, 121 loads an
+// invocation (AR-12; stages::fog MOST_BOUND_REACH): the filter's reach.
+const FOG_BOUND_REACH:i32=5;
+// A share of a froxel's side below which a history sample's taps count as
+// landing on one froxel: a still camera's froxels reproject onto themselves
+// to within rounding, and take their own history alone.
+const FOG_TAP_SLACK:f32=.001;
 @group(1) @binding(0) var<uniform> froxels:FroxelVolume;
+// The columns' bounds: the opaque depth they are taken from, each column's
+// own reach in slices, and the bounds they spread to, which the injection,
+// the filter and the integration read (bound 12) and the injection reads of
+// the last frame (bound 13). A bound packs the slices the column's readers
+// reach (low 16 bits) and those the stage lights and filters (high 16).
+@group(1) @binding(14) var opaque_depth:texture_depth_2d;
+@group(1) @binding(15) var column_reach:texture_storage_2d<r32uint,write>;
+@group(1) @binding(16) var column_reach_map:texture_2d<u32>;
+@group(1) @binding(17) var column_bounds:texture_storage_2d<r32uint,write>;
+@group(1) @binding(12) var froxel_bounds:texture_2d<u32>;
+@group(1) @binding(13) var previous_bounds:texture_2d<u32>;
 // Injection: the last frame's froxels and the sampler that reprojects them,
 // and this frame's.
 @group(1) @binding(1) var previous_scattering:texture_3d<f32>;
@@ -231,7 +284,8 @@ const FOG_ENERGY_CUTOFF:f32=.001;
 fn henyey_greenstein(cos_theta:f32,g:f32)->f32 {
  // 1 / (4 * PI)
  let k=.0795774715459;
- return k*(1.-g*g)/pow(1.+g*g-2.*g*cos_theta,1.5);
+ let d=1.+g*g-2.*g*cos_theta;
+ return k*(1.-g*g)/(d*sqrt(d));
 }
 // shading/fog.wgsl's column ray through this frame's projection.
 fn froxel_view_position(ndc:vec2<f32>,depth:f32)->vec3<f32> {
@@ -239,7 +293,7 @@ fn froxel_view_position(ndc:vec2<f32>,depth:f32)->vec3<f32> {
 }
 // The world position at a froxel's unit coordinates.
 fn froxel_world(unit:vec3<f32>)->vec3<f32> {
- let depth=fog_slice_depth(unit.z,froxels.length,froxels.detail_spread);
+ let depth=fog_slice_depth(unit.z,froxels.length);
  return (froxels.world_from_view*vec4(froxel_view_position(fog_froxel_ndc(unit.xy),depth),1.)).xyz;
 }
 // The frame's ambient light that an isotropic medium scatters: the mean of
@@ -301,6 +355,117 @@ fn fog_scene_light(index:u32,position:vec3<f32>,view_ray:vec3<f32>,pixel:vec2<f3
  return light*henyey_greenstein(dot(view_ray,sample.direction),froxels.anisotropy)*fog_energy;
 }
 
+// The slices of a froxel volume of `slices` that a pixel reads whose opaque
+// depth is the device depth `depth` at the frame position `ndc`: every one
+// where it shows the sky (the far depth, reversed-Z 0), which takes the
+// fog's last slice, or lies at or beyond the fog's length, where the aerial
+// slices and the last hold the whole column; else through the slice holding
+// its view depth and FOG_GUARD_SLICES more.
+fn fog_pixel_slices(ndc:vec2<f32>,depth:f32,slices:u32)->u32 {
+ if !(depth>0.) {
+  return slices;
+ }
+ let point=vec4(ndc,depth,1.);
+ let view_depth=-dot(froxels.view_z_from_ndc,point)/dot(froxels.view_w_from_ndc,point);
+ // A depth that is not a number, or not in front of the camera, reads the
+ // whole column.
+ if !(view_depth>0. && view_depth<froxels.length) {
+  return slices;
+ }
+ let unit=fog_slice_unit(view_depth,1./froxels.length);
+ return min(slices,u32(unit*f32(slices))+1u+FOG_GUARD_SLICES);
+}
+// Each froxel column's own reach: the most slices any pixel of the opaque
+// depth under it reads (fog_pixel_slices). A column covers the pixels whose
+// centres lie in it; the footprint takes every pixel it touches.
+@compute @workgroup_size(8,8,1) fn bound_columns(@builtin(global_invocation_id) id:vec3<u32>) {
+ let columns=froxels.size.xy;
+ if any(id.xy>=columns) {
+  return;
+ }
+ let slices=min(froxels.size.z,FOG_MOST_SLICES);
+ let pixels=textureDimensions(opaque_depth);
+ let first=id.xy*pixels/columns;
+ let end=min(((id.xy+vec2(1u))*pixels+columns-vec2(1u))/columns,pixels);
+ let extent=end-min(first,end);
+ var reach=0u;
+ // A footprint wider than the loops reach is read whole.
+ if any(extent>vec2(FOG_COLUMN_PIXELS)) {
+  reach=slices;
+ }
+ // At most FOG_COLUMN_PIXELS a side (AR-12), ending once a pixel reads the
+ // whole column.
+ for(var y=0u;y<FOG_COLUMN_PIXELS;y++) {
+  if y>=extent.y || reach>=slices {
+   break;
+  }
+  for(var x=0u;x<FOG_COLUMN_PIXELS;x++) {
+   if x>=extent.x || reach>=slices {
+    break;
+   }
+   let pixel=first+vec2(x,y);
+   let uv=(vec2<f32>(pixel)+vec2(.5))/vec2<f32>(pixels);
+   reach=max(reach,fog_pixel_slices(fog_froxel_ndc(uv),textureLoad(opaque_depth,pixel,0),slices));
+  }
+ }
+ textureStore(column_reach,id.xy,vec4(reach,0u,0u,0u));
+}
+// Each column's bounds from the columns' own reaches. A pixel samples the
+// integrated volume across the columns beside its own, so a column is read
+// as deep as any column within one of it reaches: the integration's bound.
+// The injection lights, and the filter filters, as deep as any column
+// within froxels.bound_reach reaches: what the read froxels take through
+// the filter's taps and, one column farther, through a moving camera's
+// history taps (stages/fog.rs bound_reach).
+@compute @workgroup_size(8,8,1) fn spread_bounds(@builtin(global_invocation_id) id:vec3<u32>) {
+ if any(id.xy>=froxels.size.xy) {
+  return;
+ }
+ let last=vec2<i32>(froxels.size.xy)-vec2(1);
+ let reach=min(i32(froxels.bound_reach),FOG_BOUND_REACH);
+ var read=0u;
+ var lit=0u;
+ // (2 × FOG_BOUND_REACH + 1)² columns at most (AR-12).
+ for(var y=-FOG_BOUND_REACH;y<=FOG_BOUND_REACH;y++) {
+  for(var x=-FOG_BOUND_REACH;x<=FOG_BOUND_REACH;x++) {
+   let away=max(abs(x),abs(y));
+   let at=vec2<i32>(id.xy)+vec2(x,y);
+   if away>reach || any(at<vec2(0)) || any(at>last) {
+    continue;
+   }
+   let slices=textureLoad(column_reach_map,at,0).r;
+   lit=max(lit,slices);
+   if away<=1 {
+    read=max(read,slices);
+   }
+  }
+ }
+ textureStore(column_bounds,id.xy,vec4(read|(lit<<16u),0u,0u,0u));
+}
+// The slices of column `column` the frame's readers reach, and those the
+// stage lights and filters (spread_bounds).
+fn fog_read_slices(column:vec2<i32>)->u32 {
+ return textureLoad(froxel_bounds,column,0).r&0xffffu;
+}
+fn fog_lit_slices(column:vec2<i32>)->u32 {
+ return textureLoad(froxel_bounds,column,0).r>>16u;
+}
+// Whether the last frame lit every froxel a linear sample of its volume at
+// `unit` takes: the taps' columns' bounds in that frame all lie past the
+// taps' farther slice. A froxel the last frame left beyond its column's
+// bound stores nothing, and is no history.
+fn fog_history_holds(unit:vec3<f32>)->bool {
+ let size=vec3<i32>(froxels.size);
+ let at=unit*vec3<f32>(size)-vec3(.5);
+ let low=clamp(vec3<i32>(floor(at+vec3(FOG_TAP_SLACK))),vec3(0),size-vec3(1));
+ let high=clamp(vec3<i32>(ceil(at-vec3(FOG_TAP_SLACK))),vec3(0),size-vec3(1));
+ let lit=min(
+  min(textureLoad(previous_bounds,low.xy,0).r,textureLoad(previous_bounds,vec2(high.x,low.y),0).r),
+  min(textureLoad(previous_bounds,vec2(low.x,high.y),0).r,textureLoad(previous_bounds,high.xy,0).r),
+ )>>16u;
+ return u32(high.z)<lit;
+}
+
 // The ambient light the medium scatters, the same at every froxel: one
 // invocation of each workgroup samples it.
 var<workgroup> fog_ambient_light:vec3<f32>;
@@ -315,11 +480,17 @@ var<workgroup> fog_ambient_light:vec3<f32>;
  if any(id>=froxels.size) {
   return;
  }
+ // A froxel beyond what its column's readers take holds nothing and does
+ // nothing more, as one behind a reflected view's plane.
+ if id.z>=fog_lit_slices(vec2<i32>(id.xy)) {
+  textureStore(scattering,id,vec4(0.));
+  return;
+ }
  let size=vec3<f32>(froxels.size);
  // The froxel's box: its slice's ends in view depth, and across the frame
  // its columns' corners (frame position plus the projection's offset).
- let z0=fog_slice_depth(f32(id.z)/size.z,froxels.length,froxels.detail_spread);
- let z1=fog_slice_depth(f32(id.z+1u)/size.z,froxels.length,froxels.detail_spread);
+ let z0=fog_slice_depth(f32(id.z)/size.z,froxels.length);
+ let z1=fog_slice_depth(f32(id.z+1u)/size.z,froxels.length);
  let n0=fog_froxel_ndc(vec2<f32>(id.xy)/size.xy)+froxels.projection.zw;
  let n1=fog_froxel_ndc(vec2<f32>(id.xy+vec2(1u))/size.xy)+froxels.projection.zw;
  // A froxel wholly behind a reflected view's plane holds nothing and does
@@ -339,8 +510,8 @@ var<workgroup> fog_ambient_light:vec3<f32>;
   // The last frame's clip w is its view depth.
   if previous.w>0. {
    let previous_uv=vec2(previous.x,-previous.y)/previous.w*.5+vec2(.5);
-   let previous_unit=fog_froxel_coordinate(previous_uv,previous.w,1./froxels.previous_length,1./froxels.detail_spread);
-   if all(previous_unit>vec3(0.)) && all(previous_unit<vec3(1.)) {
+   let previous_unit=fog_froxel_coordinate(previous_uv,previous.w,1./froxels.previous_length);
+   if all(previous_unit>vec3(0.)) && all(previous_unit<vec3(1.)) && fog_history_holds(previous_unit) {
     reprojected=textureSampleLevel(previous_scattering,history_sampler,previous_unit,0.);
     reproject_amount=froxels.temporal_blend;
     // Only a froxel that reprojects jitters.
@@ -395,7 +566,7 @@ var<workgroup> fog_ambient_light:vec3<f32>;
   // Its extent across the frame at the point's depth, along the view's
   // right and up, in the world: a spot cookie's footprint, so the level it
   // samples matches the froxel.
-  let extent=abs(n1-n0)*fog_slice_depth(unit.z,froxels.length,froxels.detail_spread)/froxels.projection.xy;
+  let extent=abs(n1-n0)*fog_slice_depth(unit.z,froxels.length)/froxels.projection.xy;
   let froxel_dx=(froxels.world_from_view*vec4(extent.x,0.,0.,0.)).xyz;
   let froxel_dy=(froxels.world_from_view*vec4(0.,extent.y,0.,0.)).xyz;
   let range=cluster_range(position,pixel);
@@ -442,6 +613,12 @@ fn filter_gauss(t0:vec4<f32>,t1:vec4<f32>,t2:vec4<f32>,t3:vec4<f32>,t4:vec4<f32>
  let last=vec3<i32>(froxels.size)-vec3(1);
  let pos=vec3<i32>(id)*(vec3(1)+offset*7);
  if any(pos>last) {
+  return;
+ }
+ // Nothing reads the run's froxels past the bound of the column four along
+ // it, which holds every bound within the filter's reach of the run
+ // (spread_bounds): the run is left as it was.
+ if u32(pos.z)>=fog_lit_slices(min(pos.xy+offset.xy*4,last.xy)) {
   return;
  }
  let t0=textureLoad(source_map,clamp(pos-offset*3,vec3(0),last),0);
@@ -546,20 +723,32 @@ fn store_integrated(position:vec3<u32>,value:vec4<f32>) {
  // At most FOG_MOST_SLICES and the volume's own, so the loop ends whatever
  // the size says (AR-12); none while the fog does not run.
  let slices=min(min(froxels.size.z,FOG_MOST_SLICES),textureDimensions(integrate_scattering).z);
+ // The slices the column's readers reach (spread_bounds): the integration
+ // stops there, and every slice past it holds the last one's fog, so a
+ // sample that strayed past the bound would take the fog to it.
+ var reached=slices;
+ if slices>0u {
+  reached=min(slices,fog_read_slices(vec2<i32>(id.xy)));
+ }
+ var stored=vec4(0.,0.,0.,1.);
  for(var z=0u;z<slices;z++) {
   let position=vec3(id.xy,z);
+  if z>=reached {
+   store_integrated(position,stored);
+   continue;
+  }
   let froxel=textureLoad(integrate_scattering,position,0);
-  let depth=fog_slice_depth((f32(z)+.5)/f32(froxels.size.z),froxels.length,froxels.detail_spread);
+  let depth=fog_slice_depth((f32(z)+.5)/f32(froxels.size.z),froxels.length);
   // Beer-Lambert over the step, and the light scattered within it,
   // integrated against its own extinction (Hillaire 2015).
   let transmittance=exp(-(depth-previous_depth)*ray_scale*froxel.a);
   accumulated=vec4(accumulated.rgb+(froxel.rgb-froxel.rgb*transmittance)/max(froxel.a,.00001)*accumulated.a,accumulated.a*transmittance);
   previous_depth=depth;
+  stored=accumulated;
   if aerial {
-   store_integrated(position,fog_over_air(accumulated,column_air(unit,depth*ray_scale,begins,before)));
-  } else {
-   store_integrated(position,accumulated);
+   stored=fog_over_air(accumulated,column_air(unit,depth*ray_scale,begins,before));
   }
+  store_integrated(position,stored);
  }
  if !aerial {
   return;
@@ -567,6 +756,11 @@ fn store_integrated(position:vec3<u32>,value:vec4<f32>) {
  // The aerial slices, at most AERIAL_SLICES (AR-12), then the fog alone.
  let aerial_slices=min(volume_layout.aerial_slices,AERIAL_SLICES);
  for(var k=0u;k<aerial_slices;k++) {
+  // Nothing in a bounded column lies past the fog's length.
+  if reached<slices {
+   store_integrated(vec3(id.xy,slices+k),stored);
+   continue;
+  }
   let depth=fog_layout_aerial_depth(k,volume_layout);
   let air=column_air(unit,depth*ray_scale,begins,before);
   store_integrated(vec3(id.xy,slices+k),fog_over_air(accumulated,air));

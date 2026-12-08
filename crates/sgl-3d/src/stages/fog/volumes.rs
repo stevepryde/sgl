@@ -1,9 +1,11 @@
 //! The fog's froxel volumes of one size: the two that alternate as the
 //! frame's froxels and their history, the integrated volume (the frame's
 //! one fog volume, which also holds the aerial slices while aerial
-//! perspective is in effect), and the filter's and integration's groups
-//! over them.
+//! perspective is in effect), the columns' bounds, which alternate with the
+//! froxels they bounded, and the bounds', the filter's and the integration's
+//! groups over them.
 use super::FORMAT;
+use super::layouts::{BOUNDS_FORMAT, Layouts};
 use crate::view::history::HistoryFrame;
 
 /// The volumes of one froxel size.
@@ -25,16 +27,28 @@ pub(super) struct Volumes {
     pub integrated_from: usize,
     /// Each column's integration.
     pub integrated: wgpu::TextureView,
+    /// Each column's own reach in slices, which the frame's bounds spread
+    /// from (`fog.wgsl` `bound_columns`).
+    reach: wgpu::TextureView,
+    /// The columns' bounds (`fog.wgsl` `spread_bounds`), alternating with
+    /// `scattering`: a frame writes those at its index, which say how deep
+    /// each column of its froxels was lit, and the next frame rejects its
+    /// history by them.
+    pub bounds: [wgpu::TextureView; 2],
+    /// The bounds' groups over the opaque depth they bind, until that is
+    /// replaced: the reach's, then the spread into `bounds[i]`.
+    bound: Option<(wgpu::TextureView, wgpu::BindGroup, [wgpu::BindGroup; 2])>,
     /// Injection into `scattering[i]` from the other, with the scene's fog
     /// volume buffer and the reached froxels' buffer they bind, until either
     /// is replaced.
     pub inject: Option<(wgpu::Buffer, wgpu::Buffer, [wgpu::BindGroup; 2])>,
-    /// Integration of `scattering[i]`, composing the aerial volume it binds
-    /// (the sky stage's, or a stand-in), until that is replaced.
-    pub integrate: Option<(wgpu::TextureView, [wgpu::BindGroup; 2])>,
-    /// The filter of `scattering[i]`: along x into `integrated`, then along
-    /// y into the other of `scattering`, which the injection has reprojected,
-    /// so the history it leaves is unfiltered.
+    /// Integration under `bounds[i]` of `scattering[j]`, at `[i][j]`,
+    /// composing the aerial volume it binds (the sky stage's, or a
+    /// stand-in), until that is replaced.
+    pub integrate: Option<(wgpu::TextureView, [[wgpu::BindGroup; 2]; 2])>,
+    /// The filter of `scattering[i]` under `bounds[i]`: along x into
+    /// `integrated`, then along y into the other of `scattering`, which the
+    /// injection has reprojected, so the history it leaves is unfiltered.
     pub filter: [[wgpu::BindGroup; 2]; 2],
 }
 
@@ -43,7 +57,7 @@ impl Volumes {
     /// `integrated_size`, whose filter groups bind `uniform`.
     pub fn new(
         device: &wgpu::Device,
-        filter_layout: &wgpu::BindGroupLayout,
+        layouts: &Layouts,
         uniform: &wgpu::Buffer,
         (size, integrated_size): ([u32; 3], [u32; 3]),
     ) -> Self {
@@ -51,8 +65,17 @@ impl Volumes {
             volume(device, "fog froxels", size),
             volume(device, "fog froxels", size),
         ];
-        let (integrated, filter) =
-            integrated(device, filter_layout, uniform, &scattering, integrated_size);
+        let bounds = [
+            columns(device, "fog column bounds", size),
+            columns(device, "fog column bounds", size),
+        ];
+        let (integrated, filter) = integrated(
+            device,
+            &layouts.filter,
+            uniform,
+            (&scattering, &bounds),
+            integrated_size,
+        );
         Self {
             size,
             integrated_size,
@@ -60,6 +83,9 @@ impl Volumes {
             holds: Holds::default(),
             integrated_from: 0,
             integrated,
+            reach: columns(device, "fog column reach", size),
+            bounds,
+            bound: None,
             inject: None,
             integrate: None,
             filter,
@@ -81,7 +107,7 @@ impl Volumes {
             device,
             filter_layout,
             uniform,
-            &self.scattering,
+            (&self.scattering, &self.bounds),
             integrated_size,
         );
         self.integrated_size = integrated_size;
@@ -104,46 +130,104 @@ impl Volumes {
             .is_none_or(|(bound, _)| bound != aerial)
         {
             let view = wgpu::BindingResource::TextureView;
-            let groups = [0, 1].map(|index| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("volumetric fog integration"),
-                    layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: uniform.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: view(&self.scattering[index]),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: view(&self.integrated),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 10,
-                            resource: view(aerial),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 11,
-                            resource: wgpu::BindingResource::Sampler(sampler),
-                        },
-                    ],
+            let groups = [0, 1].map(|bounds| {
+                [0, 1].map(|index| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("volumetric fog integration"),
+                        layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniform.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: view(&self.scattering[index]),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: view(&self.integrated),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 10,
+                                resource: view(aerial),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 11,
+                                resource: wgpu::BindingResource::Sampler(sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 12,
+                                resource: view(&self.bounds[bounds]),
+                            },
+                        ],
+                    })
                 })
             });
             self.integrate = Some((aerial.clone(), groups));
         }
     }
 
-    /// The integration's group of `scattering[index]`, once `bind_aerial`
-    /// has made it.
-    pub fn integrate_group(&self, index: usize) -> &wgpu::BindGroup {
+    /// The integration's group of `scattering[index]` under `bounds[bounds]`,
+    /// once `bind_aerial` has made it.
+    pub fn integrate_group(&self, bounds: usize, index: usize) -> &wgpu::BindGroup {
         &self
             .integrate
             .as_ref()
             .expect("bind_aerial before integrating")
-            .1[index]
+            .1[bounds][index]
+    }
+
+    /// The bounds' groups over the opaque depth `depth`, made unless they
+    /// bind it already: the columns' reach, and the spread into `bounds[i]`.
+    pub fn bound_groups(
+        &mut self,
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        uniform: &wgpu::Buffer,
+        depth: &wgpu::TextureView,
+    ) -> (&wgpu::BindGroup, &[wgpu::BindGroup; 2]) {
+        if self.bound.as_ref().is_none_or(|(bound, ..)| bound != depth) {
+            let group = |label, layout, entries: [(u32, &wgpu::TextureView); 2]| {
+                let [from, into] = entries.map(|(binding, texture)| wgpu::BindGroupEntry {
+                    binding,
+                    resource: wgpu::BindingResource::TextureView(texture),
+                });
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform.as_entire_binding(),
+                        },
+                        from,
+                        into,
+                    ],
+                })
+            };
+            let reach = group(
+                "volumetric fog column reach",
+                &layouts.reach,
+                [(14, depth), (15, &self.reach)],
+            );
+            let spread = [0, 1].map(|index| {
+                group(
+                    "volumetric fog column bounds",
+                    &layouts.spread,
+                    [(16, &self.reach), (17, &self.bounds[index])],
+                )
+            });
+            self.bound = Some((depth.clone(), reach, spread));
+        }
+        let (_, reach, spread) = self.bound.as_ref().unwrap();
+        (reach, spread)
+    }
+
+    /// Lets go of the groups that bind the view's depth, which its resize
+    /// replaced; the next frame the fog runs in makes them again.
+    pub fn forget_inputs(&mut self) {
+        self.bound = None;
     }
 }
 
@@ -169,18 +253,40 @@ fn volume(device: &wgpu::Device, label: &str, size: [u32; 3]) -> wgpu::TextureVi
         .create_view(&Default::default())
 }
 
+/// A map of the columns of a volume of `size`: their reaches or bounds.
+fn columns(device: &wgpu::Device, label: &str, size: [u32; 3]) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: BOUNDS_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
+}
+
 /// An integrated volume of `size` and the filter's groups over it and
-/// `scattering`, which bind `uniform`.
+/// `scattering` under `bounds`, which bind `uniform`.
 fn integrated(
     device: &wgpu::Device,
     filter_layout: &wgpu::BindGroupLayout,
     uniform: &wgpu::Buffer,
-    scattering: &[wgpu::TextureView; 2],
+    (scattering, bounds): (&[wgpu::TextureView; 2], &[wgpu::TextureView; 2]),
     size: [u32; 3],
 ) -> (wgpu::TextureView, [[wgpu::BindGroup; 2]; 2]) {
     let integrated = volume(device, "integrated fog", size);
     let view = wgpu::BindingResource::TextureView;
-    let filter_pass = |source, dest| {
+    let filter_pass = |source, dest, bounds| {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("volumetric fog filter"),
             layout: filter_layout,
@@ -197,13 +303,17 @@ fn integrated(
                     binding: 8,
                     resource: view(dest),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: view(bounds),
+                },
             ],
         })
     };
     let filter = [0, 1].map(|index| {
         [
-            filter_pass(&scattering[index], &integrated),
-            filter_pass(&integrated, &scattering[1 - index]),
+            filter_pass(&scattering[index], &integrated, &bounds[index]),
+            filter_pass(&integrated, &scattering[1 - index], &bounds[index]),
         ]
     });
     (integrated, filter)

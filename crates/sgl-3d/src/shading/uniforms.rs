@@ -169,8 +169,6 @@ pub(crate) struct FrameUniform {
     /// With `FRAME_FOG`, the frame's one fog volume's slices, which draws
     /// sample it by (`shading::fog::FogLayout`).
     pub fog: crate::shading::fog::FogLayout,
-    /// WGSL rounds `Frame` up to its 16-byte alignment.
-    pub padding_fog: [u32; 3],
 }
 
 /// One instance's record (`Object` in uniforms.wgsl), at its index in the

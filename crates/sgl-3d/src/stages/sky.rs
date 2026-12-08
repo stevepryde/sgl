@@ -19,18 +19,18 @@
 //! Then its environment atlas (`environment`): Three r185's PMREM atlas in
 //! the format a map supplies, refreshed in place one step a frame over a
 //! 16-step cycle that starts when the sky-view table has been computed since
-//! the last cycle's capture, and whole on a new atlas or a frame that
-//! restarts the view's history (X-5).
+//! the last cycle's capture, and whole on a new atlas or where the game
+//! cuts the camera to a sky the atlas does not hold (X-5).
 //!
 //! The pipelines are compiled and the tables and atlas made on the first
 //! frame whose environment is a sky; they are dropped on a rendered frame
-//! whose environment is not. They are not screen-sized, so a resize does
-//! not remake them; but a resize, like a cut and a frame that does not
-//! follow the view's last finished frame, restarts the view's history, and
-//! that frame runs the atlas's whole cycle.
+//! whose environment is not. They are the world's sky, not screen-sized
+//! and not the view's picture: a resize, and any other restart of the
+//! view's history, neither remakes them nor restarts the atlas's cycle
+//! (D-179).
 //!
 //! Reads: `FrameInput::environment`'s `Sky`, the frame's directional lights,
-//! the camera's eye and whether the view's history restarts.
+//! the camera's eye and whether the game cuts the camera.
 //! Writes: its three tables and the atlas; the sky-view table is what the
 //! opaque stage's backdrop draw shows (unlit group 0's backdrop binding),
 //! and the atlas what group 0 binds as the frame's environment.
@@ -471,16 +471,19 @@ impl Sky {
     /// Readies the stage for a frame of `input` seen from `eye`, and plans
     /// it: with a sky, its pipelines and tables, made once, the tables whose
     /// inputs differ from what they hold, the atlas's steps, all of them on
-    /// a new atlas or where the view's history restarts (`restart`), and,
+    /// a new atlas or where the game cuts the camera
+    /// (`FrameInput::camera_cut`) to a sky the atlas does not hold, and,
     /// where aerial perspective is in effect (`aerial`), the aerial volume,
     /// made on its first frame and dropped on a frame it is not; without a
-    /// sky, the tables, atlas and volume are dropped.
+    /// sky, the tables, atlas and volume are dropped. Nothing here follows
+    /// the view's history: the tables and the atlas hold the world's sky,
+    /// whatever the view's size or its history's restarts (X-5).
     pub fn prepare(
         &mut self,
         (device, compiler): (&wgpu::Device, &Compiler),
         input: &FrameInput,
         eye: Vec3,
-        (restart, aerial): (bool, bool),
+        aerial: bool,
     ) {
         self.plan = None;
         let FrameEnvironment::Sky(sky) = &input.environment else {
@@ -542,7 +545,7 @@ impl Sky {
         let inputs = SkyUniform::of(sky, input, eye);
         let computed = self.held.computes(&inputs);
         self.held.leave(inputs, computed);
-        let steps = self.cycle.plan(computed.sky_view, restart);
+        let steps = self.cycle.plan(computed.sky_view, input.camera_cut);
         self.plan = Some(Plan {
             inputs,
             computed,
@@ -659,6 +662,12 @@ impl Sky {
         self.plan
             .as_ref()
             .map_or_else(Computed::default, |plan| plan.computed)
+    }
+
+    /// The environment atlas's steps the last frame ran.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub fn atlas_steps(&self) -> Range<usize> {
+        self.plan.as_ref().map_or(0..0, |plan| plan.steps.clone())
     }
 
     /// The aerial volume's texture, while the stage holds it.

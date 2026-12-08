@@ -89,14 +89,14 @@ fn a_cycle_starts_when_the_sky_view_changes_and_idles_after() {
     assert_eq!(frame(&mut cycle, false), 0..0, "idle once it is captured");
 }
 
-// Plausible defects: a cut showing a stale sky for 16 frames, or an
-// unfinished frame's step advancing the cycle (so a frame rendered again
-// skips a step and leaves part of the atlas stale) or its revision. The
-// oracle is the contract (X-5, D-58): a frame that restarts the view's
-// history runs every step; a frame rendered again runs the same step, and
-// what it leaves is committed only when it is finished.
+// Plausible defect: an unfinished frame's step advancing the cycle (so a
+// frame rendered again skips a step and leaves part of the atlas stale) or
+// its revision, or a new atlas counted as captured by a frame that was
+// never shown. The oracle is the contract (X-5, D-58): a frame rendered
+// again runs the same step, and what it leaves is committed only when it is
+// finished.
 #[wasm_bindgen_test(unsupported = test)]
-fn a_restart_runs_every_step_and_an_unfinished_frame_runs_its_step_again() {
+fn an_unfinished_frame_runs_its_step_again() {
     let mut cycle = AtlasCycle::default();
     cycle.plan(false, false);
     cycle.settle(true);
@@ -108,16 +108,65 @@ fn a_restart_runs_every_step_and_an_unfinished_frame_runs_its_step_again() {
     assert_eq!(cycle.plan(false, false), 1..2, "rendered again");
     assert_eq!(cycle.revision(), revision);
     cycle.settle(true);
-    assert_eq!(
-        cycle.plan(false, true),
-        0..STEPS,
-        "the view's history restarts"
-    );
-    cycle.settle(true);
-    assert_eq!(cycle.plan(false, false), 0..0, "nothing left after the cut");
-    cycle.settle(true);
     cycle.forget();
     assert_eq!(cycle.plan(false, false), 0..STEPS, "a new atlas");
     cycle.settle(false);
     assert_eq!(cycle.plan(false, false), 0..STEPS, "until it is finished");
+}
+
+// Plausible defects: a cut refiltering a sky the atlas already holds (a
+// whole cycle in one frame for nothing, as every restart of the view's
+// history cost before D-179), a cut to a changed sky showing the old one
+// for 16 frames, or a cut whose frame was never shown losing its cycle.
+// The oracle is the contract (X-5, D-179): a cut runs the whole cycle
+// exactly where the atlas is behind the sky, the sky-view table computed in
+// the cut's frame or a cycle under way, and an unfinished cut is the next
+// frame's.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_cut_runs_the_whole_cycle_only_where_the_atlas_is_behind_the_sky() {
+    let mut cycle = AtlasCycle::default();
+    let frame = |cycle: &mut AtlasCycle, view_computed: bool, cut: bool, finished: bool| {
+        let before = cycle.revision();
+        let steps = cycle.plan(view_computed, cut);
+        assert_eq!(cycle.revision() != before, !steps.is_empty());
+        cycle.settle(finished);
+        steps
+    };
+    assert_eq!(frame(&mut cycle, true, true, true), 0..STEPS, "a new atlas");
+    assert_eq!(
+        frame(&mut cycle, false, true, true),
+        0..0,
+        "a cut under the sky the atlas holds"
+    );
+    assert_eq!(
+        frame(&mut cycle, true, true, true),
+        0..STEPS,
+        "a cut to a changed sky"
+    );
+    assert_eq!(
+        frame(&mut cycle, false, false, true),
+        0..0,
+        "and it is held"
+    );
+    assert_eq!(
+        frame(&mut cycle, true, false, true),
+        0..1,
+        "the sky changed"
+    );
+    assert_eq!(frame(&mut cycle, false, false, true), 1..2);
+    assert_eq!(
+        frame(&mut cycle, false, true, false),
+        0..STEPS,
+        "a cut during a cycle"
+    );
+    assert_eq!(
+        frame(&mut cycle, false, false, true),
+        0..STEPS,
+        "the cut's frame was never shown, so the next is the cut's"
+    );
+    assert_eq!(
+        frame(&mut cycle, false, false, true),
+        0..0,
+        "nothing is left"
+    );
 }

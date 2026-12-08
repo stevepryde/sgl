@@ -22,10 +22,13 @@ fn fog_froxel_view_position(projection:vec4<f32>,ndc:vec2<f32>,depth:f32)->vec3<
  return vec3((ndc+projection.zw)*depth/projection.xy,-depth);
 }
 // The view depth at `unit` (0 to 1 across the volume's slices) of a volume
-// reaching `length` metres with `detail_spread`. Its Rust inverse bounds the
-// fog volumes' froxels (stages/fog/volume_froxels.rs).
-fn fog_slice_depth(unit:f32,length:f32,detail_spread:f32)->f32 {
- return length*pow(unit,detail_spread);
+// reaching `length` metres: the slices are spaced by the square, so more of
+// them lie near the camera (Godot's default volumetric_fog_detail_spread of
+// 2, b130438 scene/resources/environment.h, written as a product and a
+// square root where Godot raises to the spread). Its Rust inverse bounds
+// the fog volumes' froxels (stages/fog/volume_froxels.rs).
+fn fog_slice_depth(unit:f32,length:f32)->f32 {
+ return length*unit*unit;
 }
 // The frame's one fog volume (stages/fog.wgsl integrate writes it): its
 // slices, in order, the fog's own (fog_slices, none while the fog does not
@@ -34,13 +37,10 @@ fn fog_slice_depth(unit:f32,length:f32,detail_spread:f32)->f32 {
 // to aerial_reach of view depth, spaced by the square, each the whole fog
 // over the air to its depth; and with them one last slice, the fog alone
 // over its whole length, which only the sky takes. Rust mirror:
-// shading::fog::FogLayout. A uniform holds it last, so nothing follows it
-// within the 16 bytes WGSL rounds a uniform's struct member up to.
+// shading::fog::FogLayout.
 struct FogLayout {
- // One over the fog's length (0 while the fog does not run) and over its
- // detail spread.
+ // One over the fog's length (0 while the fog does not run).
  inverse_length:f32,
- inverse_detail_spread:f32,
  // How far the aerial slices reach, metres of view depth.
  aerial_reach:f32,
  fog_slices:u32,
@@ -65,7 +65,7 @@ fn fog_volume_slice(view_depth:f32,volume_layout:FogLayout)->f32 {
  let fog=f32(volume_layout.fog_slices);
  let length=fog_layout_length(volume_layout);
  if view_depth<=length {
-  return fog*pow(clamp(view_depth*volume_layout.inverse_length,0.,1.),volume_layout.inverse_detail_spread)-.5;
+  return fog*fog_slice_unit(view_depth,volume_layout.inverse_length)-.5;
  }
  let aerial=f32(volume_layout.aerial_slices);
  let beyond=clamp((view_depth-length)/max(volume_layout.aerial_reach-length,1.),0.,1.);
@@ -78,14 +78,18 @@ fn fog_layout_aerial_depth(slice:u32,volume_layout:FogLayout)->f32 {
  let unit=(f32(slice)+.5)/f32(volume_layout.aerial_slices);
  return length+(volume_layout.aerial_reach-length)*unit*unit;
 }
+// Where among a volume's slices (0 to 1 across them) a point `view_depth`
+// metres deep lies, the volume reaching one over `inverse_length` metres:
+// fog_slice_depth's inverse, and beyond the volume its last slice. Its Rust
+// mirror bounds the fog volumes' froxels (stages/fog/volume_froxels.rs).
+fn fog_slice_unit(view_depth:f32,inverse_length:f32)->f32 {
+ return sqrt(clamp(view_depth*inverse_length,0.,1.));
+}
 // The froxel volume's coordinate of a point at `uv` on the frame and
-// `view_depth` metres deep, a volume reaching one over `inverse_length` metres
-// with one over `inverse_detail_spread`'s spread: beyond it, it is the last
-// slice. The fog's injection reprojects its froxels through it. Its slice's
-// Rust mirror bounds the fog volumes' froxels (stages/fog/volume_froxels.rs).
-fn fog_froxel_coordinate(uv:vec2<f32>,view_depth:f32,inverse_length:f32,inverse_detail_spread:f32)->vec3<f32> {
- let unit=clamp(view_depth*inverse_length,0.,1.);
- return vec3(uv,pow(unit,inverse_detail_spread));
+// `view_depth` metres deep, a volume reaching one over `inverse_length`
+// metres. The fog's injection reprojects its froxels through it.
+fn fog_froxel_coordinate(uv:vec2<f32>,view_depth:f32,inverse_length:f32)->vec3<f32> {
+ return vec3(uv,fog_slice_unit(view_depth,inverse_length));
 }
 // The frame's fog volume's coordinate of a point at `uv` on the frame and
 // `view_depth` metres deep. Without aerial slices it is the froxel volume's
@@ -93,7 +97,7 @@ fn fog_froxel_coordinate(uv:vec2<f32>,view_depth:f32,inverse_length:f32,inverse_
 // was; with them, fog_volume_slice's.
 fn fog_volume_coordinate(uv:vec2<f32>,view_depth:f32,volume_layout:FogLayout)->vec3<f32> {
  if volume_layout.aerial_slices==0u {
-  return fog_froxel_coordinate(uv,view_depth,volume_layout.inverse_length,volume_layout.inverse_detail_spread);
+  return fog_froxel_coordinate(uv,view_depth,volume_layout.inverse_length);
  }
  return vec3(uv,(fog_volume_slice(view_depth,volume_layout)+.5)/f32(fog_volume_slices(volume_layout)));
 }
@@ -102,7 +106,7 @@ fn fog_volume_coordinate(uv:vec2<f32>,view_depth:f32,volume_layout:FogLayout)->v
 // nearer samples that slice, the medium to its depth.
 fn fog_volume_first_depth(volume_layout:FogLayout)->f32 {
  if volume_layout.fog_slices>0u {
-  return fog_slice_depth(.5/f32(volume_layout.fog_slices),fog_layout_length(volume_layout),1./volume_layout.inverse_detail_spread);
+  return fog_slice_depth(.5/f32(volume_layout.fog_slices),fog_layout_length(volume_layout));
  }
  if volume_layout.aerial_slices>0u {
   return fog_layout_aerial_depth(0u,volume_layout);

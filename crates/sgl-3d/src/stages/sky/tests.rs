@@ -46,7 +46,7 @@ fn tables(device: &wgpu::Device, queue: &wgpu::Queue, input: &FrameInput) -> Sky
         (device, &crate::view::compile::Compiler::new(device)),
         input,
         input.camera.eye,
-        (true, false),
+        false,
     );
     let mut encoder = device.create_command_encoder(&Default::default());
     sky.encode_planned((queue, &mut encoder), None);
@@ -120,7 +120,7 @@ fn multiple_scattering_is_finite_and_non_negative_from_empty_to_dense_air() {
                     (&device, &crate::view::compile::Compiler::new(&device)),
                     &input,
                     Vec3::Y,
-                    (true, false),
+                    false,
                 );
                 let mut encoder = device.create_command_encoder(&Default::default());
                 sky.encode_planned((&queue, &mut encoder), None);
@@ -336,6 +336,89 @@ fn each_table_is_computed_when_its_inputs_change_and_a_frame_is_unfinished() {
     assert_eq!(frame(&mut renderer, &hazy, true), all, "the sky again");
 }
 
+// Plausible defect: the atlas refiltered whole, all 16 steps in one frame,
+// whenever the view's history restarts (a resize, a camera cut, a teleport)
+// although the sky it holds has not changed, as it was before D-179; or a
+// cut to a changed sky left showing the old one over a 16-frame cycle. The
+// oracle is the contract (X-5): the atlas is the world's sky, so a frame
+// runs the whole cycle on a new atlas and where the game cuts to a sky the
+// atlas does not hold, one step where the sky changes without a cut, and
+// nothing under the sky it holds, whatever became of the view.
+#[test]
+fn the_atlas_keeps_its_sky_through_cuts_and_resizes_that_leave_the_sky_alone() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let settings = Settings::default();
+    let mut scene = Scene::new(&device, &queue);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    let mut frame = |renderer: &mut TestRenderer, input: &FrameInput, size: [u32; 2]| {
+        renderer.view.resize(&device, size, 1., &settings);
+        let output = crate::view::targets::target(&device, "sky frames", size, gbuffer::COLOR);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render(
+            &device,
+            &queue,
+            &mut encoder,
+            &mut scene,
+            input,
+            &settings,
+            &output,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        renderer.finish_frame(&mut scene);
+        renderer.view.sky.atlas_steps()
+    };
+    let steps = super::environment::STEPS;
+    let eye = Vec3::new(0., 2., 0.);
+    let still = sky_input(SkyLook::default(), eye, 0.5);
+    let cut = |input: FrameInput| FrameInput {
+        camera_cut: true,
+        ..input
+    };
+    assert_eq!(
+        frame(&mut renderer, &cut(still), SIZE),
+        0..steps,
+        "a new atlas"
+    );
+    assert_eq!(frame(&mut renderer, &still, SIZE), 0..0, "a still sky");
+    assert_eq!(frame(&mut renderer, &cut(still), SIZE), 0..0, "a cut");
+    let teleported = FrameInput {
+        camera: camera(Vec3::new(300., 2., -400.)),
+        ..still
+    };
+    assert_eq!(
+        frame(&mut renderer, &cut(teleported), SIZE),
+        0..0,
+        "a cut to elsewhere under the same sky"
+    );
+    assert_eq!(frame(&mut renderer, &still, [16, 12]), 0..0, "a resize");
+    assert_eq!(
+        frame(&mut renderer, &cut(still), SIZE),
+        0..0,
+        "a resize in a cut's frame"
+    );
+    let lower = sky_input(SkyLook::default(), eye, 0.2);
+    assert_eq!(
+        frame(&mut renderer, &lower, [16, 12]),
+        0..1,
+        "the sun went lower as the view was resized"
+    );
+    assert_eq!(frame(&mut renderer, &lower, [16, 12]), 1..2, "its cycle");
+    let lowest = sky_input(SkyLook::default(), eye, 0.1);
+    assert_eq!(
+        frame(&mut renderer, &cut(lowest), [16, 12]),
+        0..steps,
+        "a cut to a lower sun"
+    );
+    assert_eq!(
+        frame(&mut renderer, &lowest, [16, 12]),
+        0..0,
+        "and it is held"
+    );
+}
+
 // Plausible defects: a filtered level reading the wrong level or an unwritten
 // part of the atlas (a wrong mip or origin), weights left unnormalised, or a
 // level never written. The oracle is a bound: each of levels 1 to 9 is a
@@ -432,7 +515,7 @@ fn level_aerial(
         (device, &crate::view::compile::Compiler::new(device)),
         &input,
         input.camera.eye,
-        (true, true),
+        true,
     );
     let mut encoder = device.create_command_encoder(&Default::default());
     sky.encode_planned((queue, &mut encoder), None);
@@ -543,7 +626,7 @@ fn a_sun_behind_an_off_light_gives_the_sky_it_gives_alone() {
             (&device, &crate::view::compile::Compiler::new(&device)),
             input,
             input.camera.eye,
-            (true, true),
+            true,
         );
         let mut encoder = device.create_command_encoder(&Default::default());
         sky.encode_planned((&queue, &mut encoder), None);

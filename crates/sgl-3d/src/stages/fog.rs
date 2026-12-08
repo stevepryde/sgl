@@ -13,26 +13,35 @@
 //! opaque surfaces, blended surfaces, effects and the sky (by
 //! `Fog::sky_affect`) take one fog.
 //!
-//! Placement: after shadows and before opaque, as Godot updates its
-//! volumetric fog before its opaque pass (`render_forward_clustered.cpp`
-//! `_pre_opaque_render`): it needs the frame's shadow maps and clusters and
-//! no depth.
+//! Placement: after opaque and before anything that fogs (masked sprites,
+//! receivers, reflections' source completion, the transparent stage). No
+//! opaque pass samples the fog volume, and the opaque depth bounds the work:
+//! each froxel column is lit, filtered and integrated only as deep as a
+//! pixel can read it, to the farthest opaque depth under it and the columns
+//! about it, and whole where one shows the sky (`fog.wgsl` `bound_columns`,
+//! `spread_bounds`; D-179). Godot updates its volumetric fog before its
+//! opaque pass, over every froxel (`render_forward_clustered.cpp`
+//! `_pre_opaque_render`); Unreal bounds its froxels by a conservative depth
+//! (`r.VolumetricFog.ConservativeDepth`; practice only).
 //!
-//! Reads: the camera's lit group 0 (its clusters, the scene's lights, the
-//! frame's local-light atlas and cascades, its directional lights, hemisphere
-//! fill and environment), the frame's `FrameInput::fog`, the scene's fog
-//! volumes, the camera history, and its own last volume.
-//! Writes: the froxels each fog volume reaches, its froxel volumes and the
-//! integrated volume, which group 0 lends draws and source completion
-//! samples.
+//! Reads: the camera's opaque depth, its lit group 0 (its clusters, the
+//! scene's lights, the frame's local-light atlas and cascades, its
+//! directional lights, hemisphere fill and environment), the frame's
+//! `FrameInput::fog`, the scene's fog volumes, the camera history, and its
+//! own last volume and bounds.
+//! Writes: the froxels each fog volume reaches, the columns' bounds, its
+//! froxel volumes and the integrated volume, which group 0 lends draws and
+//! source completion samples.
 //! Honours: the effective fog (`Settings::atmosphere`, `Settings::fog_quality`
 //! and `FrameInput::atmosphere`); without it, it does not run and nothing
 //! fogs. The filter runs with `Settings::fog_filter`.
-//! Timing groups: `fog injection`, `fog filter`, `fog integration`.
+//! Timing groups: `fog injection` (the bounds, then the injection),
+//! `fog filter`, `fog integration`.
 use crate::settings::FogQuality;
 use crate::view::bindings::FogVolume;
 use crate::view::compile::{Compiled, Creation, Creator};
 use crate::view::frame::FrameContext;
+use layouts::Layouts;
 use volumes::Volumes;
 
 /// The injection under the lit group 0, and the filter and integration,
@@ -55,6 +64,8 @@ pub(crate) static VOLUMETRIC_FOG: crate::shading::Module = crate::shading::Modul
     ],
 };
 /// The entry points the fog's pipelines are created with.
+pub(crate) const BOUND_COLUMNS_ENTRY: &str = "bound_columns";
+pub(crate) const SPREAD_BOUNDS_ENTRY: &str = "spread_bounds";
 pub(crate) const INJECT_ENTRY: &str = "inject";
 pub(crate) const FILTER_FROXELS_ENTRY: &str = "filter_froxels";
 pub(crate) const INTEGRATE_ENTRY: &str = "integrate";
@@ -68,8 +79,26 @@ const INJECT_GROUP: u32 = 4;
 const FILTER_GROUP: u32 = 8;
 /// The froxels each filter invocation filters along its pass's axis.
 const FILTER_RUN: u32 = 8;
-/// The integration's workgroup side, in columns along x and y.
+/// The integration's workgroup side, in columns along x and y, and the
+/// bounds' passes'.
 const INTEGRATE_GROUP: u32 = 8;
+/// The most columns a column's bound spreads to on each side
+/// (`FOG_BOUND_REACH` in fog.wgsl).
+const MOST_BOUND_REACH: u32 = 5;
+
+/// How many columns a column's own reach spreads to on each side, as the
+/// stage lights and filters its froxels (`fog.wgsl` `spread_bounds`). A
+/// pixel samples the integrated volume across the columns beside its own
+/// (1). Without the filter the injection lights one column farther, which a
+/// moving camera's history taps reach from those (2). With it, a read froxel
+/// takes the filter's three taps on each side along x and along y, so the
+/// injection lights 1 + 3 and that one column farther (5), and a filter
+/// invocation, which filters a run of `FILTER_RUN` froxels by the bound of
+/// the column four along it, covers the 1 about each of them from there
+/// (1 + 4).
+fn bound_reach(filter: bool) -> u32 {
+    if filter { MOST_BOUND_REACH } else { 2 }
+}
 /// Godot's `VolumetricFog::MAX_TEMPORAL_FRAMES`: the frames its froxel jitter
 /// cycles through.
 const TEMPORAL_FRAMES: u32 = 16;
@@ -79,6 +108,9 @@ const TEMPORAL_FRAMES: u32 = 16;
 const TEMPORAL_REPROJECT_AMOUNT: f32 = 0.9;
 /// Godot's anisotropy range.
 const MAX_ANISOTROPY: f32 = 0.9;
+/// The fog energy at or below which the injection leaves a light out of the
+/// medium, shadow lookup and all (`FOG_ENERGY_CUTOFF` in fog.wgsl; Godot's).
+pub(crate) const ENERGY_CUTOFF: f32 = 0.001;
 
 /// `FroxelVolume` in fog.wgsl.
 #[repr(C)]
@@ -96,7 +128,7 @@ pub(crate) struct FroxelVolumeUniform {
     density: f32,
     render_size: [f32; 2],
     length: f32,
-    detail_spread: f32,
+    bound_reach: u32,
     height: f32,
     height_falloff: f32,
     anisotropy: f32,
@@ -105,9 +137,11 @@ pub(crate) struct FroxelVolumeUniform {
     volume_count: u32,
     previous_length: f32,
     start: f32,
+    /// The third and fourth rows of the inverse of the projection raster
+    /// took: a pixel's view-space z and w from its NDC and device depth.
+    view_z_from_ndc: [f32; 4],
+    view_w_from_ndc: [f32; 4],
     volume_layout: crate::shading::fog::FogLayout,
-    /// WGSL rounds `FroxelVolume` up to its 16-byte alignment.
-    padding_layout: [u32; 3],
 }
 
 /// The layouts this stage mirrors.
@@ -129,7 +163,7 @@ pub(crate) fn mirrors() -> Vec<crate::shading::layout_tests::Mirror> {
             density,
             render_size,
             length,
-            detail_spread,
+            bound_reach,
             height,
             height_falloff,
             anisotropy,
@@ -138,19 +172,34 @@ pub(crate) fn mirrors() -> Vec<crate::shading::layout_tests::Mirror> {
             volume_count,
             previous_length,
             start,
+            view_z_from_ndc,
+            view_w_from_ndc,
             volume_layout,
         ]
     )]
 }
 
-/// The constant this stage shares with its shader.
+/// The constants this stage shares with its shader.
 #[cfg(test)]
-pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 1] {
-    [crate::shading::layout_tests::Constant::new(
-        "volumetric_fog",
-        "FOG_MOST_VOLUMES",
-        naga::Literal::U32(volume_froxels::MOST_VOLUMES as u32),
-    )]
+pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 3] {
+    use crate::shading::layout_tests::Constant;
+    [
+        Constant::new(
+            "volumetric_fog",
+            "FOG_MOST_VOLUMES",
+            naga::Literal::U32(volume_froxels::MOST_VOLUMES as u32),
+        ),
+        Constant::new(
+            "volumetric_fog",
+            "FOG_BOUND_REACH",
+            naga::Literal::I32(MOST_BOUND_REACH as i32),
+        ),
+        Constant::new(
+            "volumetric_fog",
+            "FOG_ENERGY_CUTOFF",
+            naga::Literal::F32(ENERGY_CUTOFF),
+        ),
+    ]
 }
 
 /// The froxels of `quality` for a frame of `render` pixels, each side no
@@ -167,6 +216,8 @@ pub(crate) fn froxels(quality: FogQuality, render: [u32; 2], largest: u32) -> [u
 }
 
 struct Pipelines {
+    /// The columns' reaches, then their bounds.
+    bounds: [wgpu::ComputePipeline; 2],
     inject: wgpu::ComputePipeline,
     /// Along x, then y.
     filter: [wgpu::ComputePipeline; 2],
@@ -178,9 +229,7 @@ pub(crate) struct VolumetricFog {
     /// The aerial volume the integration binds while aerial perspective is
     /// not in effect, which it then does not sample.
     no_aerial: wgpu::TextureView,
-    inject_layout: wgpu::BindGroupLayout,
-    filter_layout: wgpu::BindGroupLayout,
-    integrate_layout: wgpu::BindGroupLayout,
+    layouts: Layouts,
     uniform: wgpu::Buffer,
     reached: volume_froxels::ReachedFroxels,
     /// Linear and clamped: reprojection's and every draw's.
@@ -192,9 +241,13 @@ impl Pipelines {
     fn new(
         creator: &Creator<'_>,
         lit: &wgpu::BindGroupLayout,
-        inject_layout: &wgpu::BindGroupLayout,
-        filter_layout: &wgpu::BindGroupLayout,
-        integrate_layout: &wgpu::BindGroupLayout,
+        [
+            reach_layout,
+            spread_layout,
+            inject_layout,
+            filter_layout,
+            integrate_layout,
+        ]: [&wgpu::BindGroupLayout; 5],
     ) -> Creation<Self> {
         let device = creator.device();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -222,6 +275,20 @@ impl Pipelines {
                 cache: None,
             })
         };
+        let bounds = Creation::array([
+            pipeline(
+                "volumetric fog column reach",
+                &[None, Some(reach_layout)],
+                BOUND_COLUMNS_ENTRY,
+                &[],
+            ),
+            pipeline(
+                "volumetric fog column bounds",
+                &[None, Some(spread_layout)],
+                SPREAD_BOUNDS_ENTRY,
+                &[],
+            ),
+        ]);
         let inject = pipeline(
             "volumetric fog injection",
             &[Some(lit), Some(inject_layout)],
@@ -242,95 +309,21 @@ impl Pipelines {
             INTEGRATE_ENTRY,
             &[],
         );
-        inject
-            .zip(filter)
-            .zip(integrate)
-            .map(move |((inject, filter), integrate)| Self {
+        bounds.zip(inject).zip(filter).zip(integrate).map(
+            move |(((bounds, inject), filter), integrate)| Self {
+                bounds,
                 inject,
                 filter,
                 integrate,
-            })
+            },
+        )
     }
 }
 
 impl VolumetricFog {
     /// One froxel for group 0 until a frame uses fog.
     pub fn new(device: &wgpu::Device) -> Self {
-        let uniform = wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let texture = |binding, filterable| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable },
-                view_dimension: wgpu::TextureViewDimension::D3,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let storage = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::StorageTexture {
-                access: wgpu::StorageTextureAccess::WriteOnly,
-                format: FORMAT,
-                view_dimension: wgpu::TextureViewDimension::D3,
-            },
-            count: None,
-        };
-        let read_only_storage = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let inject_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("volumetric fog injection"),
-            entries: &[
-                uniform,
-                texture(1, true),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                storage(3),
-                read_only_storage(6),
-                read_only_storage(9),
-            ],
-        });
-        let filter_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("volumetric fog filter"),
-            entries: &[uniform, texture(7, false), storage(8)],
-        });
-        let integrate_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("volumetric fog integration"),
-            entries: &[
-                uniform,
-                texture(4, false),
-                storage(5),
-                texture(10, true),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 11,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+        let layouts = Layouts::new(device);
         let uniform = crate::counters::buffer(
             device,
             &wgpu::BufferDescriptor {
@@ -346,7 +339,7 @@ impl VolumetricFog {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let volumes = Volumes::new(device, &filter_layout, &uniform, ([1; 3], [1; 3]));
+        let volumes = Volumes::new(device, &layouts, &uniform, ([1; 3], [1; 3]));
         let no_aerial = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("no aerial perspective"),
@@ -366,9 +359,7 @@ impl VolumetricFog {
         Self {
             pipelines: Compiled::default(),
             no_aerial,
-            inject_layout,
-            filter_layout,
-            integrate_layout,
+            layouts,
             uniform,
             reached: volume_froxels::ReachedFroxels::new(device),
             sampler,
@@ -408,8 +399,7 @@ impl VolumetricFog {
                 let volumes = &mut self.volumes;
                 volumes.integrate = None;
                 if volumes.size == [1; 3] && volumes.integrated_size != [1; 3] {
-                    *volumes =
-                        Volumes::new(device, &self.filter_layout, &self.uniform, ([1; 3], [1; 3]));
+                    *volumes = Volumes::new(device, &self.layouts, &self.uniform, ([1; 3], [1; 3]));
                 }
                 return;
             }
@@ -417,14 +407,14 @@ impl VolumetricFog {
         if self.volumes.size != size {
             self.volumes = Volumes::new(
                 device,
-                &self.filter_layout,
+                &self.layouts,
                 &self.uniform,
                 (size, integrated_size),
             );
         } else if self.volumes.integrated_size != integrated_size {
             self.volumes.resize_integrated(
                 device,
-                &self.filter_layout,
+                &self.layouts.filter,
                 &self.uniform,
                 integrated_size,
             );
@@ -441,6 +431,12 @@ impl VolumetricFog {
             .as_ref()
             .is_some_and(|(bound, _)| *bound != self.no_aerial)
             || (volumes.size == [1; 3] && volumes.integrated_size != [1; 3])
+    }
+
+    /// Lets go of the groups that bind the view's targets, which its
+    /// resize replaced; the next frame the fog runs in makes them again.
+    pub fn forget_inputs(&mut self) {
+        self.volumes.forget_inputs();
     }
 
     /// The integrated volume and its sampler, which group 0 binds.
@@ -465,7 +461,8 @@ impl VolumetricFog {
     }
 
     /// Lights and integrates the frame's volume while the frame has fog,
-    /// and composes it over the sky stage's `aerial` volume into the
+    /// each column as deep as the frame's opaque depth lets a pixel read
+    /// it, and composes it over the sky stage's `aerial` volume into the
     /// frame's one fog volume while aerial perspective is in effect, the
     /// integration alone without the fog.
     pub fn encode(&mut self, ctx: &mut FrameContext<'_>, aerial: Option<&wgpu::TextureView>) {
@@ -479,16 +476,25 @@ impl VolumetricFog {
         };
         let aerial = aerial.filter(|_| layout.aerial_slices > 0);
         let Some(pipelines) = self.pipelines.get(ctx.compiler, "volumetric fog", || {
+            let Layouts {
+                reach,
+                spread,
+                inject,
+                filter,
+                integrate,
+            } = &self.layouts;
             let layouts = [
                 &ctx.bindings.lit.layout,
-                &self.inject_layout,
-                &self.filter_layout,
-                &self.integrate_layout,
+                reach,
+                spread,
+                inject,
+                filter,
+                integrate,
             ]
             .map(Clone::clone);
             move |creator: &Creator<'_>| {
-                let [lit, inject, filter, integrate] = &layouts;
-                Pipelines::new(creator, lit, inject, filter, integrate)
+                let [lit, layouts @ ..] = &layouts;
+                Pipelines::new(creator, lit, layouts.each_ref())
             }
         }) else {
             return;
@@ -496,6 +502,9 @@ impl VolumetricFog {
         let fog = ctx.input.fog;
         let camera = ctx.input.camera;
         let [width, height, _] = volumes.integrated_size;
+        // The projection raster took: the camera's, clipped at its
+        // reflector's plane in a reflected view.
+        let view_from_ndc = glam::Mat4::from_cols_array_2d(&ctx.values.view.projection).inverse();
         let mut uniform = FroxelVolumeUniform {
             world_from_view: camera.view.inverse().to_cols_array_2d(),
             previous_clip_from_world: history.previous.to_cols_array_2d(),
@@ -513,7 +522,7 @@ impl VolumetricFog {
             density: fog.density.max(0.),
             render_size: ctx.sizes.render.map(|v| v as f32),
             length: fog.length,
-            detail_spread: crate::shading::fog::DETAIL_SPREAD,
+            bound_reach: bound_reach(ctx.effective.fog_filter),
             height: fog.height,
             height_falloff: fog.height_falloff.max(0.),
             anisotropy: fog.anisotropy.clamp(-MAX_ANISOTROPY, MAX_ANISOTROPY),
@@ -528,12 +537,13 @@ impl VolumetricFog {
                 .and_then(|(_, previous)| previous)
                 .unwrap_or(fog.length),
             start: fog.effective_start(),
+            view_z_from_ndc: view_from_ndc.row(2).to_array(),
+            view_w_from_ndc: view_from_ndc.row(3).to_array(),
             volume_layout: layout,
-            padding_layout: [0; 3],
         };
         volumes.bind_aerial(
             ctx.device,
-            &self.integrate_layout,
+            &self.layouts.integrate,
             &self.uniform,
             (aerial.unwrap_or(&self.no_aerial), &self.sampler),
         );
@@ -552,7 +562,7 @@ impl VolumetricFog {
                     timestamp_writes: ctx.timing.and_then(|t| t.compute_pass("fog integration")),
                 });
             pass.set_pipeline(&pipelines.integrate);
-            pass.set_bind_group(1, volumes.integrate_group(0), &[]);
+            pass.set_bind_group(1, volumes.integrate_group(0, 0), &[]);
             pass.dispatch_workgroups(
                 width.div_ceil(INTEGRATE_GROUP),
                 height.div_ceil(INTEGRATE_GROUP),
@@ -578,7 +588,7 @@ impl VolumetricFog {
                 let view = wgpu::BindingResource::TextureView;
                 ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("volumetric fog injection"),
-                    layout: &self.inject_layout,
+                    layout: &self.layouts.inject,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
@@ -604,12 +614,19 @@ impl VolumetricFog {
                             binding: 9,
                             resource: reached.as_entire_binding(),
                         },
+                        wgpu::BindGroupEntry {
+                            binding: 12,
+                            resource: view(&volumes.bounds[index]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 13,
+                            resource: view(&volumes.bounds[1 - index]),
+                        },
                     ],
                 })
             });
             volumes.inject = Some((fog_volumes.clone(), reached.clone(), groups));
         }
-        let inject = &volumes.inject.as_ref().unwrap().2[index];
         crate::counters::write_buffer(ctx.queue, &self.uniform, 0, bytemuck::bytes_of(&uniform));
         let [x, y, z] = volumes.size;
         // Two passes, so the integration binds no group 0.
@@ -619,6 +636,17 @@ impl VolumetricFog {
                 label: Some("volumetric fog injection"),
                 timestamp_writes: ctx.timing.and_then(|t| t.compute_pass("fog injection")),
             });
+        // The columns' bounds from the opaque depth, which every dispatch
+        // after reads.
+        let (reach, spread) =
+            volumes.bound_groups(ctx.device, &self.layouts, &self.uniform, &ctx.targets.depth);
+        let columns = [x.div_ceil(INTEGRATE_GROUP), y.div_ceil(INTEGRATE_GROUP)];
+        for (pipeline, group) in pipelines.bounds.iter().zip([reach, &spread[index]]) {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(1, group, &[]);
+            pass.dispatch_workgroups(columns[0], columns[1], 1);
+        }
+        let inject = &volumes.inject.as_ref().unwrap().2[index];
         pass.set_pipeline(&pipelines.inject);
         pass.set_bind_group(0, ctx.bindings.camera_lit(), &[]);
         pass.set_bind_group(1, inject, &[]);
@@ -664,11 +692,16 @@ impl VolumetricFog {
                 timestamp_writes: ctx.timing.and_then(|t| t.compute_pass("fog integration")),
             });
         pass.set_pipeline(&pipelines.integrate);
-        pass.set_bind_group(1, volumes.integrate_group(volumes.integrated_from), &[]);
+        pass.set_bind_group(
+            1,
+            volumes.integrate_group(index, volumes.integrated_from),
+            &[],
+        );
         pass.dispatch_workgroups(x.div_ceil(INTEGRATE_GROUP), y.div_ceil(INTEGRATE_GROUP), 1);
     }
 }
 
+mod layouts;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 pub(crate) mod volume_froxels;

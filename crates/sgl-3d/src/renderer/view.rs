@@ -388,6 +388,7 @@ impl View {
         // a view resized and not rendered (a planar reflector's kept
         // reflected view) would otherwise keep alive (#1007).
         self.cull.forget_inputs();
+        self.fog.forget_inputs();
         self.opaque.forget_inputs();
         self.traced_shadows.forget_inputs();
         self.contact_shadows.forget_inputs();

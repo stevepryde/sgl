@@ -223,6 +223,10 @@ pub(super) fn begin_view(
         traced,
         &slot_lights,
         super::effective::MapReaders {
+            fog_cascades: slot_lights
+                .directional
+                .and_then(|light| input.directional_lights[light])
+                .is_some_and(|light| light.fog_energy > crate::stages::fog::ENERGY_CUTOFF),
             blended: !views.blended.is_empty(),
             transmission: scene.materials.counts.holds_diffuse_transmission(),
             live_probes: scene.has_live_probes(),
@@ -266,7 +270,7 @@ pub(super) fn begin_view(
         (device, compiler),
         input,
         input.camera.eye,
-        (!history.valid, effective.aerial_perspective),
+        effective.aerial_perspective,
     );
     // After prepare, the local shadows', the fog's, dynamic GI's and the
     // sky's, which may replace a light cluster buffer, a shadow map, the
@@ -339,10 +343,10 @@ pub(super) fn begin_view(
 }
 
 /// A view's remaining stages, after its head (`begun`), into `drawn`'s
-/// output: shadows, volumetric fog, opaque (with the cull stage's late
+/// output: shadows, opaque (with the cull stage's late
 /// phase and pyramid while occlusion culling runs, and the ray-traced
-/// shadows between its G-buffer and lighting while they run), the
-/// transparent stage's receivers and volume layers, the planar coverage
+/// shadows between its G-buffer and lighting while they run), volumetric
+/// fog, the transparent stage's receivers and volume layers, the planar coverage
 /// mask of the reflectors it shows, reflections with the
 /// transparent stage drawn into their input (while a screen-space method
 /// traces it) and onto their result, heat, exposure, antialiasing, the HDR
@@ -441,8 +445,6 @@ pub(super) fn finish_view(
     // The stage order's: the local-light atlas, then the directional cascades.
     shadows.encode_local(&mut ctx);
     shadows.encode_directional(&mut ctx);
-    // The fog over the sky stage's aerial volume, which the renderer lends.
-    fog.encode(&mut ctx, sky.aerial_volume());
     encode_opaque(
         opaque,
         cull,
@@ -450,6 +452,9 @@ pub(super) fn finish_view(
         &slot_lights,
         &mut ctx,
     );
+    // The fog, bounded by the opaque depth, over the sky stage's aerial
+    // volume, which the renderer lends: before anything that fogs.
+    fog.encode(&mut ctx, sky.aerial_volume());
     traced_shadows.keep_slot_lights(slot_lights);
     // The camera's statistics, once both phases have appended to its sets.
     statistics.copy(

@@ -1,14 +1,15 @@
 //! Rust mirror of fog.wgsl's fog volume record, which the scene packs and
-//! the fog stage reads, and the spread of the froxel volume's slices.
+//! the fog stage reads, and the spacing of the froxel volume's slices.
 use crate::content::transient::FogVolume;
 
-/// How the froxel volume spaces its depth slices, as fog.wgsl's
-/// `fog_slice_depth` takes it: above 1, more of them lie near the camera.
-/// Godot's default `volumetric_fog_detail_spread` (b130438
-/// `scene/resources/environment.h`, MIT). The frame's uniform carries it to
-/// draws, and the fog stage's to its passes and its fog volumes' froxel
-/// bounds.
-pub(crate) const DETAIL_SPREAD: f32 = 2.;
+/// Where among a volume's slices (0 to 1 across them) a point `view_depth`
+/// metres deep lies, the volume reaching `length` metres: fog.wgsl's
+/// `fog_slice_unit`, the inverse of its `fog_slice_depth`, which spaces the
+/// slices by the square (Godot's default `volumetric_fog_detail_spread` of
+/// 2, b130438 `scene/resources/environment.h`, MIT).
+pub(crate) fn slice_unit(view_depth: f32, length: f32) -> f32 {
+    (view_depth / length).clamp(0., 1.).sqrt()
+}
 
 /// `projection`'s x and y scales and x and y offsets, as fog.wgsl's
 /// `fog_froxel_view_position` takes them: the froxel columns' rays, which
@@ -27,10 +28,8 @@ pub(crate) fn froxel_projection(projection: glam::Mat4) -> [f32; 4] {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct FogLayout {
-    /// One over the fog's length (0 while the fog does not run) and over
-    /// its detail spread.
+    /// One over the fog's length (0 while the fog does not run).
     pub inverse_length: f32,
-    pub inverse_detail_spread: f32,
     /// How far the aerial slices reach, metres of view depth.
     pub aerial_reach: f32,
     pub fog_slices: u32,
@@ -44,7 +43,6 @@ impl FogLayout {
     pub fn new(fog: Option<(u32, f32)>, aerial: bool) -> Self {
         Self {
             inverse_length: fog.map_or(0., |(_, length)| length.recip()),
-            inverse_detail_spread: DETAIL_SPREAD.recip(),
             aerial_reach: super::sky::AERIAL_REACH,
             fog_slices: fog.map_or(0, |(slices, _)| slices),
             aerial_slices: if aerial { super::sky::AERIAL_SLICES } else { 0 },
@@ -120,13 +118,7 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 2] {
             "volumetric_fog",
             "FogLayout",
             FogLayout,
-            [
-                inverse_length,
-                inverse_detail_spread,
-                aerial_reach,
-                fog_slices,
-                aerial_slices
-            ]
+            [inverse_length, aerial_reach, fog_slices, aerial_slices]
         ),
         mirror!(
             "volumetric_fog",
