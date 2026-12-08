@@ -62,7 +62,7 @@ the Bistro terrace (`bevy`) and motorcycle (`bike`) views of
 settings it applies one showcase quality overlay, set at the top of the
 harness: showcase renders are single stills, so every quality level is at
 its highest and every feature that improved matched browser captures is on
-(Ultra AO, High GI, High soft shadows, 16× anisotropic filtering, sharpening,
+(Ultra AO, Ultra GI, High soft shadows, 16× anisotropic filtering, sharpening,
 Long contact shadows, full-resolution Crystal SSR and world-space reflections
 of the whole scene). Features that degraded a still, or that the browser
 cannot run, are listed there as left out. The overlay applies to the baseline

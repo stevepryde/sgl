@@ -381,7 +381,19 @@ fn main_pass(
             let i2 = tid + 128u;
             main_depth_tile[i2] = textureLoad(input_depth, clamp(tile_origin + vec2<i32>(i32(i2 % 18u), i32(i2 / 18u)), vec2(0), max_xy), 0).x;
         }
-        workgroupBarrier();
+    } else {
+        let tile_origin = vec2<i32>(wid.xy * 8u) - vec2(1, 1);
+        let t0 = vec2<i32>(i32(tid % 10u), i32(tid / 10u));
+        main_depth_tile[tid] = depth_at(tile_origin + t0, 0u);
+        if tid < 36u {
+            let idx2 = tid + 64u;
+            let t1 = vec2<i32>(i32(idx2 % 10u), i32(idx2 / 10u));
+            main_depth_tile[idx2] = depth_at(tile_origin + t1, 0u);
+        }
+    }
+    // Every invocation loads the tile before out-of-bounds lanes can return.
+    workgroupBarrier();
+    if CHECKERBOARD {
         let base_x = id.x * 2u;
         let y = id.y;
         if base_x >= p.size.x || y >= p.size.y { return; }
@@ -430,15 +442,6 @@ fn main_pass(
         textureStore(output_bent, vec2<i32>(i32(id.x), i32(y)), vec4(active_bent, 0u, 0u, 0u));
         return;
     }
-    let tile_origin = vec2<i32>(wid.xy * 8u) - vec2(1, 1);
-    let t0 = vec2<i32>(i32(tid % 10u), i32(tid / 10u));
-    main_depth_tile[tid] = depth_at(tile_origin + t0, 0u);
-    if tid < 36u {
-        let idx2 = tid + 64u;
-        let t1 = vec2<i32>(i32(idx2 % 10u), i32(idx2 / 10u));
-        main_depth_tile[idx2] = depth_at(tile_origin + t1, 0u);
-    }
-    workgroupBarrier();
     if any(id.xy >= p.size) { return; }
     let q = vec2<i32>(id.xy);
     let center_idx = (lid.y + 1u) * 10u + (lid.x + 1u);

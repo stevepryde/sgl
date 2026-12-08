@@ -41,7 +41,7 @@ const inputs = new Map([
 // matched browser capture (#845); what was tried and left out is beside it.
 const showcaseQuality: Record<string, unknown> = {
   ambient_occlusion: 'Ultra', // finer occlusion under chairs and planters
-  dynamic_gi: 'High',
+  dynamic_gi: 'Ultra',
   shadow_quality: 'High',
   soft_shadows: 'On',
   anisotropic_filtering: 'X16',
