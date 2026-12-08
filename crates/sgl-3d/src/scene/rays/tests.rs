@@ -172,10 +172,11 @@ impl Fixture {
                 previous_model: world,
                 ..bytemuck::Zeroable::zeroed()
             };
-            self.objects.write(queue, pose.id as usize, &record);
+            self.objects.set(pose.id as usize, &record);
             self.instances.set(pose.id as usize, model, pose.world);
             moving.push(bounded(pose.id as usize, bounds, pose.world));
         }
+        self.objects.upload(queue);
         self.instances.update(queue, &self.rays, None, &mut moving);
     }
 

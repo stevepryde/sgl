@@ -23,6 +23,7 @@ use crate::scene::ray_class::RayClass;
 use crate::scene::static_edits::posed_bounds;
 use crate::shading::RayQueryForm;
 use glam::{Mat4, Vec3};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod blas;
@@ -128,7 +129,12 @@ pub(crate) struct AccelerationStructures {
     held: usize,
     /// Whether the last prepared frame's TLAS holds each entry, by index:
     /// the portable walk covers the capture-visible instances it does not.
+    /// The last frame's, emptied, for the next frame to fill (AR-14).
     holds: Vec<bool>,
+    spare_holds: Vec<bool>,
+    /// Changes whenever the entries `holds` names change, so the portable
+    /// static BVH is built again only then (`RayInstances::statics_stale`).
+    holds_revision: u64,
     frame: Option<FrameWork>,
     /// What `prepare` gathers, kept between frames so that it allocates
     /// nothing once they have grown (AR-14), and emptied after each: the
@@ -139,6 +145,24 @@ pub(crate) struct AccelerationStructures {
     held_entries: Vec<TlasEntry>,
     /// The builds' list of the last committed or skipped frame, empty.
     spare_builds: Vec<BlasBuild>,
+    /// `encode`'s lists, empty between frames (AR-14).
+    encoding: Mutex<Encoding>,
+}
+
+/// The build entries `encode` passes wgpu, and each entry's geometry list,
+/// kept empty between frames so that they hold no borrow.
+#[derive(Default)]
+struct Encoding {
+    entries: Vec<wgpu::BlasBuildEntry<'static>>,
+    geometries: Vec<Vec<wgpu::BlasTriangleGeometry<'static>>>,
+}
+
+/// `list`, emptied, as a list of the same type under other lifetimes,
+/// keeping its room: the collect reuses the allocation in place, since the
+/// two types have one layout.
+fn relend<T, U>(mut list: Vec<T>) -> Vec<U> {
+    list.clear();
+    list.into_iter().map(|_| unreachable!("emptied")).collect()
 }
 
 /// The distance from `eye` to the box `bounds`, zero inside it.
@@ -202,11 +226,14 @@ impl AccelerationStructures {
             capacity: 1,
             held: 0,
             holds: Vec::new(),
+            spare_holds: Vec::new(),
+            holds_revision: crate::scene::next_generation(),
             frame: None,
             traced: Vec::new(),
             deforming: Vec::new(),
             held_entries: Vec::new(),
             spare_builds: Vec::new(),
+            encoding: Mutex::default(),
         })
     }
 
@@ -230,7 +257,9 @@ impl AccelerationStructures {
             Some(frame) => frame.builds,
             None => std::mem::take(&mut self.spare_builds),
         };
-        builds.clear();
+        for build in builds.drain(..) {
+            self.blases.abandon(build);
+        }
         self.blases.forget_removed(models, instances, form);
         self.blases.compact(device, queue);
         let mut stats = RayTracingStats::default();
@@ -362,13 +391,26 @@ impl AccelerationStructures {
     /// Sets the TLAS's instances to `held`, each named by its entry's
     /// index, and clears the slots the last frame set beyond them.
     fn hold(&mut self, held: &[TlasEntry]) {
-        self.holds.clear();
+        let mut holds = std::mem::take(&mut self.spare_holds);
+        holds.clear();
         for entry in held {
-            if self.holds.len() <= entry.index {
-                self.holds.resize(entry.index + 1, false);
+            if holds.len() <= entry.index {
+                holds.resize(entry.index + 1, false);
             }
-            self.holds[entry.index] = true;
+            holds[entry.index] = true;
         }
+        // The same entries, whatever falses trail either.
+        let (shorter, longer) = if holds.len() <= self.holds.len() {
+            (&holds, &self.holds)
+        } else {
+            (&self.holds, &holds)
+        };
+        let same = longer[..shorter.len()] == shorter[..]
+            && longer[shorter.len()..].iter().all(|&held| !held);
+        if !same {
+            self.holds_revision = crate::scene::next_generation();
+        }
+        self.spare_holds = std::mem::replace(&mut self.holds, holds);
         for (slot, entry) in held.iter().enumerate() {
             self.tlas[slot] = Some(wgpu::TlasInstance::new(
                 &entry.blas,
@@ -389,20 +431,47 @@ impl AccelerationStructures {
         let Some(frame) = &self.frame else {
             return;
         };
-        // wgpu takes each build's geometries as a list of their own
-        // (`BlasGeometries`), so a frame that builds a BLAS allocates those
-        // and this list of them; one that builds none allocates neither.
-        let entries: Vec<_> = frame
-            .builds
-            .iter()
-            .map(|build| build.entry(source))
-            .collect();
+        self.with_entries(frame, source, |entries| {
+            encoder.build_acceleration_structures(entries, [&self.tlas]);
+        });
         for build in &frame.builds {
             build.count();
         }
         crate::counters::tlas_build();
-        encoder.build_acceleration_structures(&entries, [&self.tlas]);
         frame.encoded.store(true, Ordering::Relaxed);
+    }
+
+    /// Calls `build` with `frame`'s build entries over `source`. wgpu takes
+    /// each build's geometries as a list of their own (`BlasGeometries`):
+    /// those and the list of entries are kept between frames (AR-14).
+    fn with_entries(
+        &self,
+        frame: &FrameWork,
+        source: &wgpu::Buffer,
+        build: impl FnOnce(&[wgpu::BlasBuildEntry<'_>]),
+    ) {
+        let mut encoding = self
+            .encoding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Encoding {
+            entries,
+            geometries,
+        } = &mut *encoding;
+        let mut lent: Vec<wgpu::BlasBuildEntry<'_>> = relend(std::mem::take(entries));
+        lent.extend(
+            frame
+                .builds
+                .iter()
+                .map(|build| build.entry(source, relend(geometries.pop().unwrap_or_default()))),
+        );
+        build(&lent);
+        for entry in lent.drain(..) {
+            if let wgpu::BlasGeometries::TriangleGeometries(list) = entry.geometry {
+                geometries.push(relend(list));
+            }
+        }
+        *entries = relend(lent);
     }
 
     /// Commits a submitted frame's builds; the compacted copies queued
@@ -422,6 +491,12 @@ impl AccelerationStructures {
     /// changes whenever it is replaced.
     pub fn tlas(&self) -> (&wgpu::Tlas, u64) {
         (&self.tlas, self.tlas_generation)
+    }
+
+    /// Changes whenever the entries the last prepared frame's TLAS holds
+    /// change.
+    pub fn holds_revision(&self) -> u64 {
+        self.holds_revision
     }
 
     /// Whether the last prepared frame's TLAS holds the instance whose

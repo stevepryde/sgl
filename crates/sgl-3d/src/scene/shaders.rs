@@ -120,7 +120,7 @@ impl Scene {
     /// pose would be: its local-light shadow caches hold its displacement.
     pub fn set_instance_shader_data(
         &mut self,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         id: InstanceId,
         data: [f32; 4],
     ) -> Result<(), SceneError> {
@@ -134,7 +134,7 @@ impl Scene {
             self.static_edits
                 .record(posed_bounds(bounds, instance.state.pose));
         }
-        self.instances.set_shader_data(queue, id, data);
+        self.instances.set_shader_data(id, data);
         Ok(())
     }
 

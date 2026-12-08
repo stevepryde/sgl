@@ -78,11 +78,30 @@ pub struct LocalShadowStats {
     pub draws: usize,
 }
 
-/// A face view's uniform and the shadow group 0 that binds it with the
-/// frame's uniform.
-struct FaceView {
-    buffer: wgpu::Buffer,
-    group: wgpu::BindGroup,
+/// The planned faces' view uniforms, in one buffer a face a `stride`, and
+/// the shadow group 0 of each, which binds its uniform with the frame's. A
+/// frame uploads every face's in one write (`LocalShadows::upload_views`),
+/// where a buffer a face took a write each; the buffer and groups grow to
+/// the most faces a frame has planned.
+struct FaceViews {
+    buffer: Option<wgpu::Buffer>,
+    stride: u64,
+    groups: Vec<wgpu::BindGroup>,
+    /// The upload's bytes, kept between frames (AR-14).
+    staging: Vec<u8>,
+}
+
+impl FaceViews {
+    /// Face `index`'s uniform in `buffer`.
+    fn binding(buffer: &wgpu::Buffer, stride: u64, index: usize) -> wgpu::BufferBinding<'_> {
+        wgpu::BufferBinding {
+            buffer,
+            offset: index as u64 * stride,
+            size: wgpu::BufferSize::new(
+                std::mem::size_of::<crate::shading::uniforms::ViewUniform>() as u64,
+            ),
+        }
+    }
 }
 
 /// A planned probe capture's local-light shadows: the shadow records its
@@ -135,7 +154,7 @@ pub(crate) struct Local {
     copy_layout: wgpu::BindGroupLayout,
     plan: plan::Plan,
     /// The view of each face drawn, by its place in the plan's faces.
-    views: Vec<FaceView>,
+    views: FaceViews,
 }
 
 /// The local shadow stage's own shaders: clearing a face and copying its
@@ -242,7 +261,15 @@ impl Local {
             copy: Compiled::default(),
             copy_layout,
             plan: plan::Plan::new(size),
-            views: Vec::new(),
+            views: FaceViews {
+                buffer: None,
+                stride: (std::mem::size_of::<crate::shading::uniforms::ViewUniform>() as u64)
+                    .next_multiple_of(u64::from(
+                        device.limits().min_uniform_buffer_offset_alignment,
+                    )),
+                groups: Vec::new(),
+                staging: Vec::new(),
+            },
         }
     }
 
@@ -476,9 +503,15 @@ impl Local {
                 bytemuck::cast_slice(self.plan.records()),
                 wgpu::BufferUsages::STORAGE,
             ),
-            groups: self.views[..faces]
-                .iter()
-                .map(|view| bindings.shadow_group(device, &view.buffer, uniform))
+            groups: (0..faces)
+                .map(|index| {
+                    let buffer = self.views.buffer.as_ref().expect("the faces' views");
+                    bindings.shadow_group_at(
+                        device,
+                        FaceViews::binding(buffer, self.views.stride, index),
+                        uniform,
+                    )
+                })
                 .collect(),
         }
     }
@@ -508,28 +541,48 @@ impl Local {
         self.plan.finish();
     }
 
-    /// Uploads the planned faces' views.
+    /// Uploads the planned faces' views, in one write.
     fn upload_views(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         bindings: &FrameBindings,
     ) {
-        for (index, face) in self.plan.faces().iter().enumerate() {
-            let uniform = bytemuck::bytes_of(&face.view.uniform);
-            if let Some(view) = self.views.get(index) {
-                crate::counters::write_buffer(queue, &view.buffer, 0, uniform);
-            } else {
-                let buffer = crate::scene::buffer(
-                    device,
-                    "local light shadow face",
-                    uniform,
-                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                );
-                let group = bindings.shadow_group(device, &buffer, &bindings.frame);
-                self.views.push(FaceView { buffer, group });
-            }
+        let faces = self.plan.faces();
+        if faces.is_empty() {
+            return;
         }
+        let views = &mut self.views;
+        if views.groups.len() < faces.len() {
+            let capacity = faces.len().next_power_of_two();
+            let buffer = crate::counters::buffer(
+                device,
+                &wgpu::BufferDescriptor {
+                    label: Some("local light shadow faces"),
+                    size: capacity as u64 * views.stride,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            );
+            views.groups = (0..capacity)
+                .map(|index| {
+                    bindings.shadow_group_at(
+                        device,
+                        FaceViews::binding(&buffer, views.stride, index),
+                        &bindings.frame,
+                    )
+                })
+                .collect();
+            views.buffer = Some(buffer);
+        }
+        let stride = views.stride as usize;
+        views.staging.clear();
+        views.staging.resize(faces.len() * stride, 0);
+        for (face, bytes) in faces.iter().zip(views.staging.chunks_mut(stride)) {
+            let uniform = bytemuck::bytes_of(&face.view.uniform);
+            bytes[..uniform.len()].copy_from_slice(uniform);
+        }
+        crate::counters::write_buffer(queue, views.buffer.as_ref().unwrap(), 0, &views.staging);
     }
 
     /// Draws the faces whose content changed: static layers first, then the
@@ -541,7 +594,7 @@ impl Local {
             &face_pipelines,
             ctx.encoder,
             ctx.timing,
-            |index| &self.views[index].group,
+            |index| &self.views.groups[index],
             (scene, pipelines, drawn),
         );
         let faces = self.plan.faces();
@@ -566,7 +619,7 @@ impl Local {
                     pass.set_pipeline(pipeline);
                     pass.draw(0..3, 0..1);
                 }
-                pass.set_bind_group(0, &self.views[index].group, &[]);
+                pass.set_bind_group(0, &self.views.groups[index], &[]);
                 draws += 1 + casters.draw(
                     scene,
                     pipelines,

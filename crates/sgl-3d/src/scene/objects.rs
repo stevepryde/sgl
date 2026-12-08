@@ -30,6 +30,93 @@ pub(crate) type ShaderData = [[f32; 4]; 2];
 pub(crate) struct Objects {
     buffer: wgpu::Buffer,
     shader_data: wgpu::Buffer,
+    /// The records and the shader data as last set, which the buffers
+    /// mirror once uploaded (`upload`).
+    records: Mirrored<ObjectUniform>,
+    shader: Mirrored<ShaderData>,
+}
+
+/// Records kept on the CPU and uploaded together at the frame's start, as
+/// the ray instance entries are (`rays::instances`): a set marks a record
+/// only where it changed, and an upload writes each run of marked records
+/// from the CPU copy, a run going on over fewer than `UPLOAD_GAP`
+/// unchanged ones, so a frame that poses moving instances among static ones
+/// writes a run a cluster, not a record an edit, and a record set again to
+/// what it holds writes nothing.
+struct Mirrored<T: bytemuck::Pod> {
+    values: Vec<T>,
+    /// Whether each value changed since the last upload, and the indices
+    /// of those that did, each once.
+    marked: Vec<bool>,
+    changed: Vec<u32>,
+    /// The buffer was replaced: the next upload writes every value.
+    whole: bool,
+}
+
+impl<T: bytemuck::Pod> Mirrored<T> {
+    fn new() -> Self {
+        Self {
+            values: Vec::new(),
+            marked: Vec::new(),
+            changed: Vec::new(),
+            whole: false,
+        }
+    }
+
+    /// Value `index`, growing the values with zeroes to reach it.
+    fn at(&mut self, index: usize) -> &mut T {
+        if self.values.len() <= index {
+            self.values.resize(index + 1, bytemuck::Zeroable::zeroed());
+            self.marked.resize(index + 1, false);
+        }
+        &mut self.values[index]
+    }
+
+    /// Sets value `index`, marking it where it changed.
+    fn set(&mut self, index: usize, value: T) {
+        let held = self.at(index);
+        if bytemuck::bytes_of(held) != bytemuck::bytes_of(&value) {
+            *held = value;
+            self.mark(index);
+        }
+    }
+
+    fn mark(&mut self, index: usize) {
+        if !self.marked[index] {
+            self.marked[index] = true;
+            self.changed.push(index as u32);
+        }
+    }
+
+    /// Writes the values changed since the last upload into `buffer`, or
+    /// every value where the buffer was replaced since.
+    fn upload(&mut self, queue: &wgpu::Queue, buffer: &wgpu::Buffer) {
+        let stride = std::mem::size_of::<T>() as u64;
+        if self.whole {
+            if !self.values.is_empty() {
+                crate::counters::write_buffer(queue, buffer, 0, bytemuck::cast_slice(&self.values));
+            }
+        } else {
+            self.changed.sort_unstable();
+            for run in self
+                .changed
+                .chunk_by(|a, b| b - a <= crate::scene::UPLOAD_GAP)
+            {
+                let (first, last) = (run[0] as usize, run[run.len() - 1] as usize);
+                crate::counters::write_buffer(
+                    queue,
+                    buffer,
+                    first as u64 * stride,
+                    bytemuck::cast_slice(&self.values[first..=last]),
+                );
+            }
+        }
+        for &index in &self.changed {
+            self.marked[index as usize] = false;
+        }
+        self.changed.clear();
+        self.whole = false;
+    }
 }
 
 impl Objects {
@@ -38,6 +125,8 @@ impl Objects {
         Self {
             buffer: object_buffer(device, 1),
             shader_data: shader_data_buffer(device, 1),
+            records: Mirrored::new(),
+            shader: Mirrored::new(),
         }
     }
 
@@ -49,12 +138,12 @@ impl Objects {
         &self.shader_data
     }
 
-    /// Room for `count` records. When the buffer is replaced, its records
-    /// are lost and the caller writes them again; returns whether it was.
-    pub fn reserve(&mut self, device: &wgpu::Device, count: usize) -> Result<bool, SceneError> {
+    /// Room for `count` records. A replaced buffer takes every record and
+    /// every instance's shader data at the next upload.
+    pub fn reserve(&mut self, device: &wgpu::Device, count: usize) -> Result<(), SceneError> {
         let capacity = self.buffer.size() / STRIDE;
         if count as u64 <= capacity {
-            return Ok(false);
+            return Ok(());
         }
         let limits = device.limits();
         let limit = limits
@@ -67,48 +156,36 @@ impl Objects {
         let records = (count as u64).max(capacity * 2).min(limit);
         self.buffer = object_buffer(device, records);
         self.shader_data = shader_data_buffer(device, records);
-        Ok(true)
+        self.records.whole = true;
+        self.shader.whole = true;
+        Ok(())
     }
 
-    pub fn write(&self, queue: &wgpu::Queue, index: usize, record: &ObjectUniform) {
-        crate::counters::write_buffer(
-            queue,
-            &self.buffer,
-            offset(index),
-            bytemuck::bytes_of(record),
-        );
+    /// Sets the record at `index`, which the next upload writes where it
+    /// changed.
+    pub fn set(&mut self, index: usize, record: &ObjectUniform) {
+        self.records.set(index, *record);
     }
 
-    /// Writes the shader data of the instance at `index`.
-    pub fn write_shader_data(&self, queue: &wgpu::Queue, index: usize, data: &ShaderData) {
-        crate::counters::write_buffer(
-            queue,
-            &self.shader_data,
-            index as u64 * SHADER_DATA_STRIDE,
-            bytemuck::cast_slice(data),
-        );
+    /// Sets the shader data of the instance at `index`.
+    pub fn set_shader_data(&mut self, index: usize, data: &ShaderData) {
+        self.shader.set(index, *data);
     }
 
-    /// Writes `records`, record `i` at index `i`, in one write.
-    pub fn write_all(&self, queue: &wgpu::Queue, records: &[ObjectUniform]) {
-        if !records.is_empty() {
-            crate::counters::write_buffer(queue, &self.buffer, 0, bytemuck::cast_slice(records));
-        }
+    /// Sets the ambient cube of the record at `index`.
+    pub fn set_baked_irradiance(&mut self, index: usize, cube: AmbientCube) {
+        let mut record = *self.records.at(index);
+        record.baked_irradiance = cube.packed();
+        self.records.set(index, record);
     }
 
-    pub fn write_baked_irradiance(&self, queue: &wgpu::Queue, index: usize, cube: AmbientCube) {
-        crate::counters::write_buffer(
-            queue,
-            &self.buffer,
-            offset(index) + std::mem::offset_of!(ObjectUniform, baked_irradiance) as u64,
-            bytemuck::cast_slice(&cube.packed()),
-        );
+    /// Uploads the records and shader data set since the last upload
+    /// (`Mirrored`): the scene's frame does at its start, and a probe
+    /// capture before it draws.
+    pub fn upload(&mut self, queue: &wgpu::Queue) {
+        self.records.upload(queue, &self.buffer);
+        self.shader.upload(queue, &self.shader_data);
     }
-}
-
-/// Record `index`'s byte offset.
-fn offset(index: usize) -> u64 {
-    index as u64 * STRIDE
 }
 
 fn shader_data_buffer(device: &wgpu::Device, records: u64) -> wgpu::Buffer {

@@ -213,15 +213,15 @@ impl Atlas {
     /// Forgets the lights `live` rejects, lights the scene removed, and
     /// frees their slots.
     pub fn retain(&mut self, live: impl Fn(LightId) -> bool) {
-        let ended: Vec<_> = self
-            .owners
-            .iter()
-            .filter(|(light, _)| !live(**light))
-            .map(|(&light, &allocation)| (light, allocation))
-            .collect();
-        for (light, allocation) in ended {
-            self.release(light, allocation);
-        }
+        // In place, collecting nothing (AR-14).
+        let quadrants = &mut self.quadrants;
+        self.owners.retain(|&light, &mut allocation| {
+            let keep = live(light);
+            if !keep {
+                free(quadrants, light, allocation);
+            }
+            keep
+        });
         self.seen.retain(|&light, _| live(light));
     }
 
@@ -287,12 +287,7 @@ impl Atlas {
 
     /// Frees `light`'s slots.
     fn release(&mut self, light: LightId, allocation: Allocation) {
-        let slots = &mut self.quadrants[allocation.quadrant];
-        for slot in &mut slots[allocation.first..allocation.first + allocation.count] {
-            if slot.owner == Some(light) {
-                *slot = Slot::default();
-            }
-        }
+        free(&mut self.quadrants, light, allocation);
         self.owners.remove(&light);
     }
 
@@ -300,6 +295,16 @@ impl Atlas {
     fn invalidate(&mut self, light: LightId) {
         if let Some(allocation) = self.owners.get(&light).copied() {
             self.release(light, allocation);
+        }
+    }
+}
+
+/// Frees the slots of `allocation` that `light` still holds.
+fn free(quadrants: &mut [Vec<Slot>; 4], light: LightId, allocation: Allocation) {
+    let slots = &mut quadrants[allocation.quadrant];
+    for slot in &mut slots[allocation.first..allocation.first + allocation.count] {
+        if slot.owner == Some(light) {
+            *slot = Slot::default();
         }
     }
 }

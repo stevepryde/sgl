@@ -223,11 +223,19 @@ impl Plan {
         moving.extend(
             scene
                 .instances
-                .slots
+                .moving
                 .iter()
-                .filter(|(_, instance)| {
-                    instance.mobility == Mobility::Moving && instance.state.capture_visible
+                .map(|&id| {
+                    (
+                        id,
+                        scene
+                            .instances
+                            .slots
+                            .get(id)
+                            .expect("a live moving instance"),
+                    )
                 })
+                .filter(|(_, instance)| instance.state.capture_visible)
                 .map(|(id, instance)| {
                     let model = scene.drawn_model(instance.state.model);
                     let caster = MovingCaster {

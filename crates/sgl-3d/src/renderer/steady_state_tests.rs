@@ -86,8 +86,8 @@ fn pane() -> Asset {
 }
 
 /// What the frames see: a metal floor, glass, a blended pane, a moving
-/// cube that casts into a shadowed light and the sun, sprites, mist, heat
-/// shimmer and a live specular probe.
+/// cube and a skinned one that cast into shadowed lights and the sun,
+/// sprites, mist, heat shimmer and a live specular probe.
 struct Fixture {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -98,6 +98,11 @@ struct Fixture {
     input: FrameInput,
     output: wgpu::TextureView,
     cube: (crate::InstanceId, InstanceState),
+    /// A skinned character posed every frame.
+    character: crate::InstanceId,
+    /// A shadowed light that casts every other frame, so its atlas place
+    /// is given up and taken again.
+    blinking: (crate::LightId, crate::Light),
     probe: crate::LiveSpecularProbeId,
     /// The scene's dynamic GI volumes, the finer first.
     volumes: [crate::DynamicGiVolume; 2],
@@ -190,6 +195,34 @@ impl Fixture {
                 },
             )
             .unwrap();
+        let blinking = crate::Light {
+            position: Vec3::new(-0.6, 1.2, 0.4),
+            range: 5.,
+            intensity: 6.,
+            casts_shadow: true,
+            ..Default::default()
+        };
+        let blinking = (
+            scene.add_light(&device, &queue, blinking).unwrap(),
+            blinking,
+        );
+        // A cube skinned whole to one joint.
+        let mut skinned = test_support::cube();
+        for mesh in &mut skinned.meshes {
+            mesh.deformation.influences = vec![
+                crate::deformation::Influence {
+                    joints: [0; 4],
+                    weights: [1., 0., 0., 0.],
+                };
+                mesh.vertices.len()
+            ];
+        }
+        let (character, _) = place(
+            &mut scene,
+            skinned,
+            at(Vec3::new(0.6, 0.3, 0.4)) * Mat4::from_scale(Vec3::splat(0.2)),
+            Mobility::Moving,
+        );
         let white = Image::Rgba8(image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4])));
         let image = scene.add_sprite_image(&device, &queue, &white).unwrap();
         for (blend, x) in [
@@ -281,6 +314,8 @@ impl Fixture {
             input,
             output,
             cube,
+            character,
+            blinking,
             probe,
             volumes,
             frames: 0,
@@ -310,6 +345,21 @@ impl Fixture {
                 InstanceState {
                     pose: lift * state.pose,
                     ..state
+                },
+            )
+            .unwrap();
+        let swing = Mat4::from_rotation_y(0.3 * (self.frames % 3) as f32);
+        self.scene
+            .set_instance_deformation(&self.queue, self.character, &[swing], &[])
+            .unwrap();
+        let (light, blinking) = self.blinking;
+        self.scene
+            .set_light(
+                &self.queue,
+                light,
+                crate::Light {
+                    casts_shadow: true,
+                    ..blinking
                 },
             )
             .unwrap();
@@ -381,7 +431,8 @@ fn count(trace: &str, name: &str) -> usize {
 // buffer, a texture or a view every frame (or every other, one per history
 // parity) instead of keeping it while what it binds is unchanged: TAA's
 // resolve, local exposure's build, the transmission copy's source, the
-// local shadow atlas's copies, dynamic GI's two cascades, one scrolling
+// local shadow atlas's copies or its places given up and taken again, a
+// deforming instance's deform pass, dynamic GI's two cascades, one scrolling
 // every frame, completion's deferred dynamic GI light, world-space reflections, the
 // blended surfaces', mist's, sprites' and heat's draws, or a live probe
 // face's lit and unlit group 0; and a cached group that keeps the old

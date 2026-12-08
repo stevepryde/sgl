@@ -217,6 +217,7 @@ impl Models {
                 material.users.remove(&model);
             }
             material.untangented -= u32::from(!mesh.tangents);
+            materials.reframe(mesh.material);
         }
         for mesh in meshes {
             self.clear_lods(materials, mesh.material, &mesh.lods);
@@ -240,6 +241,7 @@ impl Models {
                 .get_mut(material)
                 .expect("a used material lives")
                 .untangented -= u32::from(untangented);
+            materials.reframe(material);
         }
     }
 
@@ -375,6 +377,7 @@ impl Models {
                 .expect("a validated material");
             *material.users.entry(model).or_default() += 1;
             material.untangented += u32::from(!mesh.tangents);
+            materials.reframe(mesh.material);
         }
     }
 }
@@ -520,7 +523,9 @@ impl Scene {
         // Its instances' records say whether they deform now.
         self.candidates.remove_chains(id);
         self.place_candidates_of(&[id]);
-        self.instances.write_of_model(queue, id);
+        self.instances.write_of_model(id);
+        // Its instances' ray entries and the static ones it covers changed.
+        self.ray_instances.rebuild_statics();
         let model = self.models.get(id).unwrap();
         self.instances.pose_casters(model, id);
         // Rays see its instances' new geometry from their entries.

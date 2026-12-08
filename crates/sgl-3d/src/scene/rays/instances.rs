@@ -61,22 +61,20 @@ pub(crate) struct InstanceLeaf {
 pub(crate) type Bounded = Primitive<InstanceLeaf>;
 
 /// A static BVH to build: over `instances`, the scene's static instances
-/// after `edits` static edits (`StaticEdits::edits`), whose entries are
-/// `covered`, in index order. The build keeps `covered` and leaves the
-/// entries it held before in its place.
+/// after `edits` static edits (`StaticEdits::edits`), those the TLAS holds
+/// left out where a frame traces in hardware, as of its `holds` revision
+/// (`AccelerationStructures::holds_revision`).
 pub(crate) struct StaticBuild<'a> {
     pub instances: &'a mut [Bounded],
     pub edits: u64,
-    pub covered: &'a mut Vec<u32>,
+    pub holds: Option<u64>,
 }
 
 /// What a frame gathers for `RayInstances::update`, kept between frames so
-/// that gathering allocates nothing once it has grown (AR-14): the static
-/// instances' entries, the moving instances' bounds and, for a static
-/// build, the static instances' bounds.
+/// that gathering allocates nothing once it has grown (AR-14): the moving
+/// instances' bounds and, for a static build, the static instances'.
 #[derive(Default)]
 pub(crate) struct Gathered {
-    pub covered: Vec<u32>,
     pub moving: Vec<Bounded>,
     pub statics: Vec<Bounded>,
 }
@@ -84,7 +82,6 @@ pub(crate) struct Gathered {
 impl Gathered {
     /// Empties each list, keeping its room.
     pub fn clear(&mut self) {
-        self.covered.clear();
         self.moving.clear();
         self.statics.clear();
     }
@@ -178,10 +175,10 @@ pub(crate) struct RayInstances {
     statics: InstanceBvh,
     moving: InstanceBvh,
     /// The static edits the static BVH bounds the scene after (`StaticEdits::
-    /// edits`); none until it is built in its current range.
-    statics_built: Option<u64>,
-    /// The entries of the static instances it bounds, in index order.
-    statics_covered: Vec<u32>,
+    /// edits`) and the TLAS's holds revision it left out, none where no
+    /// TLAS was traced; none until it is built in its current range, or
+    /// once what it covers may have changed otherwise (`rebuild_statics`).
+    statics_built: Option<(u64, Option<u64>)>,
     /// The roots the source's header names.
     roots: [u32; 2],
     /// A build's words and reusable leaf scratch (AR-14).
@@ -203,7 +200,6 @@ impl RayInstances {
             statics: InstanceBvh::default(),
             moving: InstanceBvh::default(),
             statics_built: None,
-            statics_covered: Vec::new(),
             roots: [0; 2],
             words: Vec::new(),
             leaf_words: Vec::new(),
@@ -300,16 +296,20 @@ impl RayInstances {
     }
 
     /// The static BVH must be built again before a ray reads it: what it
-    /// bounds moved with the render origin.
+    /// bounds moved with the render origin, or which static instances it
+    /// covers may have changed without a static edit (a model's geometry or
+    /// ray class).
     pub fn rebuild_statics(&mut self) {
         self.statics_built = None;
     }
 
-    /// Whether the static BVH must be built again to bound the static
-    /// instances whose entries are `covered`, in index order, after `edits`
-    /// static edits (`StaticEdits::edits`).
-    pub fn statics_stale(&self, edits: u64, covered: &[u32]) -> bool {
-        self.statics_built != Some(edits) || self.statics_covered != covered
+    /// Whether the static BVH must be built again after `edits` static edits
+    /// (`StaticEdits::edits`), with the TLAS of `holds` revision traced: a
+    /// static instance changes what it covers only through a static edit,
+    /// a TLAS that holds it or not, or `rebuild_statics`, so a static scene
+    /// is never walked to find out (#1061).
+    pub fn statics_stale(&self, edits: u64, holds: Option<u64>) -> bool {
+        self.statics_built != Some((edits, holds))
     }
 
     /// Before a traced frame: uploads the entries set since the last update,
@@ -337,8 +337,7 @@ impl RayInstances {
                     &mut self.leaf_words,
                 )
             });
-            self.statics_built = Some(statics.edits);
-            std::mem::swap(&mut self.statics_covered, statics.covered);
+            self.statics_built = Some((statics.edits, statics.holds));
         }
         step(BuildStep::MovingInstanceBvh, || {
             self.moving
@@ -364,7 +363,10 @@ impl RayInstances {
             self.dirty[index as usize] = false;
         }
         let stride = std::mem::size_of::<InstanceEntry>() as u64;
-        for run in self.written.chunk_by(|a, b| b - a <= UPLOAD_GAP) {
+        for run in self
+            .written
+            .chunk_by(|a, b| b - a <= crate::scene::UPLOAD_GAP)
+        {
             let (first, last) = (run[0] as usize, run[run.len() - 1] as usize);
             crate::counters::write_buffer(
                 queue,
@@ -376,12 +378,6 @@ impl RayInstances {
         self.written.clear();
     }
 }
-
-/// One more than the unchanged entries an upload writes over, at most,
-/// rather than start another write: a run spans gaps of up to 15 entries
-/// (1200 bytes), so moving instances interleaved with a few static ones
-/// take one write.
-const UPLOAD_GAP: u32 = 16;
 
 fn entry_buffer(device: &wgpu::Device, capacity: u64) -> wgpu::Buffer {
     crate::counters::buffer(

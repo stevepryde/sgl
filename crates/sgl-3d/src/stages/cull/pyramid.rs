@@ -100,11 +100,18 @@ pub(crate) struct Builder {
     layouts: [wgpu::BindGroupLayout; 2],
     pipelines: [wgpu::ComputePipeline; 2],
     sampler: wgpu::Sampler,
-    /// A 1×1 R32Float storage view bound for the levels a small pyramid
-    /// does not have, as Bevy binds its dummy texture; never written, since
-    /// the passes stop at the pyramid's levels.
-    dummy: wgpu::TextureView,
+    /// A 1×1 R32Float storage view for each level binding of a pass, bound
+    /// where a small pyramid does not have that level, as Bevy binds its
+    /// dummy texture; never written, since the passes stop at the
+    /// pyramid's levels. One each, not one shared: WebGPU refuses a
+    /// dispatch whose group binds one texture at two writable bindings
+    /// ("Encoder bind groups alias a writable resource", #1067). The two
+    /// passes dispatch apart, so they share them.
+    stand_ins: [wgpu::TextureView; LEVELS_A_PASS],
 }
+
+/// The level bindings of each pass.
+const LEVELS_A_PASS: usize = FIRST_PASS_LEVELS as usize;
 
 impl Builder {
     pub fn new(creator: &Creator<'_>) -> Creation<Self> {
@@ -189,27 +196,29 @@ impl Builder {
             label: Some("depth pyramid source"),
             ..Default::default()
         });
-        let dummy = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("depth pyramid stand-in level"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Float,
-                usage: wgpu::TextureUsages::STORAGE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let stand_ins = std::array::from_fn(|_| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("depth pyramid stand-in level"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R32Float,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        });
         pipelines.map(move |pipelines| Self {
             layouts,
             pipelines,
             sampler,
-            dummy,
+            stand_ins,
         })
     }
 
@@ -318,6 +327,19 @@ impl Builder {
         }
     }
 
+    /// The views each pass writes, by binding: `pyramid`'s level where it
+    /// has it, else the binding's own stand-in.
+    fn written<'a>(&'a self, pyramid: &'a Pyramid) -> [[&'a wgpu::TextureView; LEVELS_A_PASS]; 2] {
+        std::array::from_fn(|pass| {
+            std::array::from_fn(|binding| {
+                pyramid
+                    .mips
+                    .get(pass * LEVELS_A_PASS + binding)
+                    .unwrap_or(&self.stand_ins[binding])
+            })
+        })
+    }
+
     /// The two passes' groups over `pyramid`'s levels and `depth`.
     fn groups(
         &self,
@@ -325,12 +347,12 @@ impl Builder {
         pyramid: &Pyramid,
         depth: &wgpu::TextureView,
     ) -> [wgpu::BindGroup; 2] {
-        let mip = |level: usize| pyramid.mips.get(level).unwrap_or(&self.dummy);
+        let [first_written, second_written] = self.written(pyramid);
         let view = wgpu::BindingResource::TextureView;
-        let mut first: Vec<_> = (0..6)
+        let mut first: Vec<_> = (0..LEVELS_A_PASS)
             .map(|level| wgpu::BindGroupEntry {
                 binding: level as u32 + 1,
-                resource: view(mip(level)),
+                resource: view(first_written[level]),
             })
             .collect();
         first.extend([
@@ -350,10 +372,10 @@ impl Builder {
         // The second pass samples the first's last level; a pyramid
         // without it never runs the second pass, and binds every level.
         let sampled = pyramid.mips.get(5).unwrap_or(&pyramid.all);
-        let mut second: Vec<_> = (0..6)
+        let mut second: Vec<_> = (0..LEVELS_A_PASS)
             .map(|level| wgpu::BindGroupEntry {
                 binding: level as u32 + 10,
-                resource: view(mip(level + 6)),
+                resource: view(second_written[level]),
             })
             .collect();
         second.extend([

@@ -29,7 +29,10 @@ use crate::scene::static_edits::posed_bounds;
 use crate::shading::RayQueryForm;
 use crate::shading::deformation::DEFORMED_POSITION_WORDS;
 pub(super) use build::BlasBuild;
-use build::{Built, GeometryStart, built_non_opaque, create, fits, model_build, non_opaque, sizes};
+use build::{
+    BuildLists, Built, GeometryStart, built_non_opaque, create, fits, model_build, non_opaque,
+    sizes,
+};
 use glam::Vec3;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -71,6 +74,49 @@ impl ModelBlas {
             } => *geometry == model.geometry && built.iter().copied().eq(non_opaque(model, form)),
             Self::LeftOut { geometry } => *geometry == model.geometry,
         }
+    }
+}
+
+/// The model BLASes, by their model's slot, so that a frame finds each
+/// traced instance's without hashing (AR-13).
+#[derive(Default)]
+struct ModelBlases(Vec<Option<(ModelId, ModelBlas)>>);
+
+impl ModelBlases {
+    fn get(&self, id: &ModelId) -> Option<&ModelBlas> {
+        match self.0.get(id.index()) {
+            Some(Some((held, blas))) if held == id => Some(blas),
+            _ => None,
+        }
+    }
+
+    fn get_mut(&mut self, id: &ModelId) -> Option<&mut ModelBlas> {
+        match self.0.get_mut(id.index()) {
+            Some(Some((held, blas))) if held == id => Some(blas),
+            _ => None,
+        }
+    }
+
+    fn insert(&mut self, id: ModelId, blas: ModelBlas) {
+        if self.0.len() <= id.index() {
+            self.0.resize_with(id.index() + 1, || None);
+        }
+        self.0[id.index()] = Some((id, blas));
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&ModelId, &mut ModelBlas) -> bool) {
+        for slot in &mut self.0 {
+            if let Some((id, blas)) = slot
+                && !keep(id, blas)
+            {
+                *slot = None;
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn values(&self) -> impl Iterator<Item = &ModelBlas> {
+        self.0.iter().flatten().map(|(_, blas)| blas)
     }
 }
 
@@ -155,11 +201,14 @@ fn admit(mut pending: Vec<Pending>) -> Vec<ModelId> {
 /// The BLASes of a scene's models and deforming instances.
 #[derive(Default)]
 pub(super) struct Blases {
-    models: HashMap<ModelId, ModelBlas>,
+    models: ModelBlases,
     deformed: HashMap<InstanceId, DeformedBlas>,
     compaction: VecDeque<Compaction>,
     /// The model BLASes the frame being prepared builds.
     building: HashMap<ModelId, wgpu::Blas>,
+    /// Built or abandoned builds' lists, emptied, for later builds to fill,
+    /// so that rebuilding deforming instances allocates nothing (AR-14).
+    spare_lists: Vec<BuildLists>,
 }
 
 impl Blases {
@@ -327,7 +376,8 @@ impl Blases {
         }
         for id in admit(held) {
             let model = models.slots.get(id).expect("a pending model lives");
-            match model_build(device, id, model, form) {
+            let lists = self.spare_lists.pop().unwrap_or_default();
+            match model_build(device, id, model, form, lists) {
                 Some(build) => {
                     self.building.insert(id, build.blas.clone());
                     builds.push(build);
@@ -350,7 +400,10 @@ impl Blases {
     /// The BLAS of model `id`'s current geometry as `form` builds it, built
     /// or building this frame.
     pub fn model(&self, models: &Models, id: ModelId, form: RayQueryForm) -> Option<&wgpu::Blas> {
-        if let Some(blas) = self.building.get(&id) {
+        // A frame that builds no model hashes nothing.
+        if !self.building.is_empty()
+            && let Some(blas) = self.building.get(&id)
+        {
             return Some(blas);
         }
         let model = models.slots.get(id).expect("a live model");
@@ -402,21 +455,30 @@ impl Blases {
                 if *revision == deformation.revision {
                     return Some(blas.clone());
                 }
-                blas.clone()
+                let blas = blas.clone();
+                let mut lists = self.spare_lists.pop().unwrap_or_default();
+                lists
+                    .0
+                    .extend(sizes(&model.ray_meshes, non_opaque(model, form)));
+                (blas, lists)
             }
             _ => {
-                let sizes = sizes(&model.ray_meshes, non_opaque(model, form));
+                let mut lists = self.spare_lists.pop().unwrap_or_default();
+                lists
+                    .0
+                    .extend(sizes(&model.ray_meshes, non_opaque(model, form)));
                 let created = fits(&model.ray_meshes, limits)
                     .then(|| {
                         create(
                             device,
                             "scene deformed BLAS",
-                            &sizes,
+                            &lists.0,
                             wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD,
                         )
                     })
                     .flatten();
                 let Some(blas) = created else {
+                    self.recycle(lists);
                     self.deformed.insert(
                         id,
                         DeformedBlas::LeftOut {
@@ -425,27 +487,23 @@ impl Blases {
                     );
                     return None;
                 };
-                blas
+                (blas, lists)
             }
         };
+        let (blas, (sizes, mut starts)) = blas;
         let rig = model.deformation.as_ref().expect("a deforming model");
-        let starts = model
-            .ray_meshes
-            .iter()
-            .enumerate()
-            .map(|(mesh, words)| {
-                let positions = deformation.positions(rig, mesh);
-                debug_assert_eq!(
-                    positions % DEFORMED_POSITION_WORDS,
-                    0,
-                    "positions are aligned"
-                );
-                GeometryStart {
-                    first_vertex: positions / DEFORMED_POSITION_WORDS,
-                    first_index: words.indices,
-                }
-            })
-            .collect();
+        starts.extend(model.ray_meshes.iter().enumerate().map(|(mesh, words)| {
+            let positions = deformation.positions(rig, mesh);
+            debug_assert_eq!(
+                positions % DEFORMED_POSITION_WORDS,
+                0,
+                "positions are aligned"
+            );
+            GeometryStart {
+                first_vertex: positions / DEFORMED_POSITION_WORDS,
+                first_index: words.indices,
+            }
+        }));
         builds.push(BlasBuild {
             built: Built::Deformed {
                 id,
@@ -453,11 +511,23 @@ impl Blases {
                 revision: deformation.revision,
             },
             blas: blas.clone(),
-            sizes: sizes(&model.ray_meshes, non_opaque(model, form)),
+            sizes,
             starts,
             stride: u64::from(DEFORMED_POSITION_WORDS) * 4,
         });
         Some(blas)
+    }
+
+    /// Keeps a build's emptied lists for a later build to fill.
+    fn recycle(&mut self, (mut sizes, mut starts): BuildLists) {
+        sizes.clear();
+        starts.clear();
+        self.spare_lists.push((sizes, starts));
+    }
+
+    /// Keeps the lists of a build never committed, its frame abandoned.
+    pub fn abandon(&mut self, build: BlasBuild) {
+        self.recycle(build.into_lists());
     }
 
     /// Commits a submitted frame's `builds`: each model's BLAS is built and
@@ -471,8 +541,14 @@ impl Blases {
                 .iter()
                 .map(|size| u64::from(size.index_count.unwrap_or(0) / 3))
                 .sum();
-            let non_opaque = built_non_opaque(&build.sizes);
-            match build.built {
+            let BlasBuild {
+                built,
+                blas,
+                sizes,
+                starts,
+                ..
+            } = build;
+            match built {
                 Built::Model {
                     id,
                     geometry,
@@ -481,9 +557,9 @@ impl Blases {
                     self.models.insert(
                         id,
                         ModelBlas::Built {
-                            blas: build.blas,
+                            blas,
                             geometry,
-                            non_opaque,
+                            non_opaque: built_non_opaque(&sizes).collect(),
                             #[cfg(any(test, feature = "diagnostics"))]
                             triangles,
                         },
@@ -500,19 +576,40 @@ impl Blases {
                     geometry,
                     revision,
                 } => {
-                    self.deformed.insert(
-                        id,
-                        DeformedBlas::Built {
-                            blas: build.blas,
-                            geometry,
-                            revision,
-                            non_opaque,
-                            #[cfg(any(test, feature = "diagnostics"))]
-                            triangles,
-                        },
-                    );
+                    // A rebuilt BLAS is updated in place, its opacity
+                    // list refilled.
+                    if let Some(DeformedBlas::Built {
+                        blas: held,
+                        geometry: held_geometry,
+                        revision: held_revision,
+                        non_opaque,
+                        #[cfg(any(test, feature = "diagnostics"))]
+                            triangles: held_triangles,
+                    }) = self.deformed.get_mut(&id)
+                    {
+                        (*held, *held_geometry, *held_revision) = (blas, geometry, revision);
+                        non_opaque.clear();
+                        non_opaque.extend(built_non_opaque(&sizes));
+                        #[cfg(any(test, feature = "diagnostics"))]
+                        {
+                            *held_triangles = triangles;
+                        }
+                    } else {
+                        self.deformed.insert(
+                            id,
+                            DeformedBlas::Built {
+                                blas,
+                                geometry,
+                                revision,
+                                non_opaque: built_non_opaque(&sizes).collect(),
+                                #[cfg(any(test, feature = "diagnostics"))]
+                                triangles,
+                            },
+                        );
+                    }
                 }
             }
+            self.recycle((sizes, starts));
         }
         self.building.clear();
     }

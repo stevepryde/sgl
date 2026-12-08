@@ -48,6 +48,21 @@ pub(crate) struct DeformDispatch {
     /// Where the instance's deformed positions and normals of the mesh go.
     pub positions: u32,
     pub normals: u32,
+    /// The first of the deform stage's workgroups that deform the mesh, 64
+    /// vertices each, counted over the frame's records before it; the
+    /// stage sets it.
+    pub first_workgroup: u32,
+}
+
+/// `DeformHeader` in deformation.wgsl: what the deform stage's one dispatch
+/// covers, ahead of its records (`DeformDispatches`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct DeformHeader {
+    /// The frame's records.
+    pub count: u32,
+    /// The workgroups that deform them, all of each record's in turn.
+    pub workgroups: u32,
 }
 
 /// Words of `T`.
@@ -100,21 +115,30 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
 }
 
 #[cfg(test)]
-pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 1] {
-    [crate::shading::layout_tests::mirror!(
-        "deform",
-        "DeformDispatch",
-        DeformDispatch,
-        [
-            vertices,
-            vertex_count,
-            influences,
-            morph_targets,
-            morph_target_count,
-            joints,
-            weights,
-            positions,
-            normals
-        ]
-    )]
+pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 2] {
+    [
+        crate::shading::layout_tests::mirror!(
+            "deform",
+            "DeformDispatch",
+            DeformDispatch,
+            [
+                vertices,
+                vertex_count,
+                influences,
+                morph_targets,
+                morph_target_count,
+                joints,
+                weights,
+                positions,
+                normals,
+                first_workgroup
+            ]
+        ),
+        crate::shading::layout_tests::mirror!(
+            "deform",
+            "DeformHeader",
+            DeformHeader,
+            [count, workgroups]
+        ),
+    ]
 }

@@ -189,6 +189,8 @@ impl Renderer {
         // decoded images their mip chains; materials take the frames their
         // meshes have now.
         scene.upload_decals(device, queue);
+        // Object records set since the last frame, which it draws.
+        scene.instances.objects.upload(queue);
         scene.materials.sync_frames(queue, &scene.rays);
         self.shared.build_mip_chains((device, queue), scene, timing);
         // Materials sample as the settings filter them, as a frame does.

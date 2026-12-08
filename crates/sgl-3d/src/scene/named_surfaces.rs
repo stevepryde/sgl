@@ -2,7 +2,7 @@
 //! against its views on the CPU: a render texture (a screen) or a planar
 //! reflector (a mirror).
 use super::Scene;
-use crate::content::identity::ModelId;
+use crate::content::identity::{Identity, InstanceId, ModelId};
 use crate::content::material::SurfaceMaterial;
 
 /// A mesh of a visible instance drawn with a material that names `name`.
@@ -30,6 +30,8 @@ impl<K> Named<K> {
 pub(crate) struct Gathered<K> {
     pub surfaces: Vec<Named<K>>,
     models: Vec<ModelId>,
+    /// Those models' instances, in index order.
+    instances: Vec<InstanceId>,
 }
 
 impl<K> Default for Gathered<K> {
@@ -37,15 +39,17 @@ impl<K> Default for Gathered<K> {
         Self {
             surfaces: Vec::new(),
             models: Vec::new(),
+            instances: Vec::new(),
         }
     }
 }
 
 impl<K> Gathered<K> {
-    /// Empties both lists, keeping their room.
+    /// Empties its lists, keeping their room.
     pub fn clear(&mut self) {
         self.surfaces.clear();
         self.models.clear();
+        self.instances.clear();
     }
 }
 
@@ -62,7 +66,11 @@ impl Scene {
         gathered: &mut Gathered<K>,
     ) {
         gathered.clear();
-        let Gathered { surfaces, models } = gathered;
+        let Gathered {
+            surfaces,
+            models,
+            instances,
+        } = gathered;
         // The models drawn with a material that names something: few.
         for (_, material) in self.materials.slots.iter() {
             if names(&material.values, false).is_some() {
@@ -73,11 +81,19 @@ impl Scene {
                 }
             }
         }
-        if models.is_empty() {
-            return;
+        // Their instances only, in index order, as a walk of every
+        // instance meets them.
+        for &model in models.iter() {
+            instances.extend_from_slice(self.instances.of_model(model));
         }
-        for (_, instance) in self.instances.slots.iter() {
-            if !instance.state.visible || !models.contains(&instance.state.model) {
+        instances.sort_unstable_by_key(|id| id.index());
+        for &id in instances.iter() {
+            let instance = self
+                .instances
+                .slots
+                .get(id)
+                .expect("a listed instance lives");
+            if !instance.state.visible {
                 continue;
             }
             let model = self.drawn_model(instance.state.model);

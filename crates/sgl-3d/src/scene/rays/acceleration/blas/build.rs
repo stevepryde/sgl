@@ -40,6 +40,12 @@ pub(super) struct GeometryStart {
     pub first_index: u32,
 }
 
+/// A build's geometry sizes and starts, kept for the next build to fill.
+pub(super) type BuildLists = (
+    Vec<wgpu::BlasTriangleGeometrySizeDescriptor>,
+    Vec<GeometryStart>,
+);
+
 /// One BLAS a frame builds: its geometries' sizes and starts, read with
 /// `stride` bytes between vertices.
 pub(in super::super) struct BlasBuild {
@@ -51,27 +57,37 @@ pub(in super::super) struct BlasBuild {
 }
 
 impl BlasBuild {
-    /// Its build entry over `source`, the ray source.
-    pub fn entry<'a>(&'a self, source: &'a wgpu::Buffer) -> wgpu::BlasBuildEntry<'a> {
+    /// Its build entry over `source`, the ray source, its geometries in
+    /// `geometries`, emptied first, whose room it keeps.
+    pub fn entry<'a>(
+        &'a self,
+        source: &'a wgpu::Buffer,
+        mut geometries: Vec<wgpu::BlasTriangleGeometry<'a>>,
+    ) -> wgpu::BlasBuildEntry<'a> {
+        geometries.clear();
+        geometries.extend(self.sizes.iter().zip(&self.starts).map(|(size, start)| {
+            wgpu::BlasTriangleGeometry {
+                size,
+                vertex_buffer: source,
+                first_vertex: start.first_vertex,
+                vertex_stride: self.stride,
+                index_buffer: Some(source),
+                first_index: Some(start.first_index),
+                transform_buffer: None,
+                transform_buffer_offset: None,
+            }
+        }));
         wgpu::BlasBuildEntry {
             blas: &self.blas,
-            geometry: wgpu::BlasGeometries::TriangleGeometries(
-                self.sizes
-                    .iter()
-                    .zip(&self.starts)
-                    .map(|(size, start)| wgpu::BlasTriangleGeometry {
-                        size,
-                        vertex_buffer: source,
-                        first_vertex: start.first_vertex,
-                        vertex_stride: self.stride,
-                        index_buffer: Some(source),
-                        first_index: Some(start.first_index),
-                        transform_buffer: None,
-                        transform_buffer_offset: None,
-                    })
-                    .collect(),
-            ),
+            geometry: wgpu::BlasGeometries::TriangleGeometries(geometries),
         }
+    }
+
+    /// Its lists, emptied, for another build to fill (AR-14).
+    pub(super) fn into_lists(mut self) -> BuildLists {
+        self.sizes.clear();
+        self.starts.clear();
+        (self.sizes, self.starts)
     }
 
     /// Counts the build (`counters`).
@@ -117,39 +133,34 @@ pub(super) fn fits(meshes: &[RayMeshWords], limits: &wgpu::Limits) -> bool {
 /// count its whole triangles only, as its BVH and culling ranges do: wgpu
 /// refuses a count that is not a multiple of three (`wgpu-core`
 /// `command/ray_tracing.rs` 755–760).
-pub(super) fn sizes(
-    meshes: &[RayMeshWords],
-    non_opaque: impl Iterator<Item = bool>,
-) -> Vec<wgpu::BlasTriangleGeometrySizeDescriptor> {
-    meshes
-        .iter()
-        .zip(non_opaque)
-        .map(
-            |(mesh, non_opaque)| wgpu::BlasTriangleGeometrySizeDescriptor {
-                vertex_format: wgpu::VertexFormat::Float32x3,
-                vertex_count: mesh.vertex_count,
-                index_format: Some(wgpu::IndexFormat::Uint32),
-                index_count: Some(mesh.index_count / 3 * 3),
-                flags: if non_opaque {
-                    wgpu::AccelerationStructureGeometryFlags::empty()
-                } else {
-                    wgpu::AccelerationStructureGeometryFlags::OPAQUE
-                },
+pub(super) fn sizes<'a>(
+    meshes: &'a [RayMeshWords],
+    non_opaque: impl Iterator<Item = bool> + 'a,
+) -> impl Iterator<Item = wgpu::BlasTriangleGeometrySizeDescriptor> + 'a {
+    meshes.iter().zip(non_opaque).map(|(mesh, non_opaque)| {
+        wgpu::BlasTriangleGeometrySizeDescriptor {
+            vertex_format: wgpu::VertexFormat::Float32x3,
+            vertex_count: mesh.vertex_count,
+            index_format: Some(wgpu::IndexFormat::Uint32),
+            index_count: Some(mesh.index_count / 3 * 3),
+            flags: if non_opaque {
+                wgpu::AccelerationStructureGeometryFlags::empty()
+            } else {
+                wgpu::AccelerationStructureGeometryFlags::OPAQUE
             },
-        )
-        .collect()
+        }
+    })
 }
 
 /// The geometries `sizes` builds without `OPAQUE`.
-pub(super) fn built_non_opaque(sizes: &[wgpu::BlasTriangleGeometrySizeDescriptor]) -> Vec<bool> {
-    sizes
-        .iter()
-        .map(|size| {
-            !size
-                .flags
-                .contains(wgpu::AccelerationStructureGeometryFlags::OPAQUE)
-        })
-        .collect()
+pub(super) fn built_non_opaque(
+    sizes: &[wgpu::BlasTriangleGeometrySizeDescriptor],
+) -> impl Iterator<Item = bool> + '_ {
+    sizes.iter().map(|size| {
+        !size
+            .flags
+            .contains(wgpu::AccelerationStructureGeometryFlags::OPAQUE)
+    })
 }
 
 /// A BLAS for `sizes` with `flags`, unless the device's memory cannot hold
@@ -182,8 +193,9 @@ pub(super) fn model_build(
     id: ModelId,
     model: &Model,
     form: RayQueryForm,
+    (mut sizes, mut starts): BuildLists,
 ) -> Option<BlasBuild> {
-    let sizes = sizes(&model.ray_meshes, non_opaque(model, form));
+    sizes.extend(self::sizes(&model.ray_meshes, non_opaque(model, form)));
     let blas = create(
         device,
         "scene model BLAS",
@@ -191,17 +203,13 @@ pub(super) fn model_build(
         wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
             | wgpu::AccelerationStructureFlags::ALLOW_COMPACTION,
     )?;
-    let starts = model
-        .ray_meshes
-        .iter()
-        .map(|mesh| {
-            debug_assert_eq!(mesh.vertices % VERTEX_WORDS, 0, "a vertex block is aligned");
-            GeometryStart {
-                first_vertex: mesh.vertices / VERTEX_WORDS,
-                first_index: mesh.indices,
-            }
-        })
-        .collect();
+    starts.extend(model.ray_meshes.iter().map(|mesh| {
+        debug_assert_eq!(mesh.vertices % VERTEX_WORDS, 0, "a vertex block is aligned");
+        GeometryStart {
+            first_vertex: mesh.vertices / VERTEX_WORDS,
+            first_index: mesh.indices,
+        }
+    }));
     Some(BlasBuild {
         built: Built::Model {
             id,
@@ -236,13 +244,10 @@ mod tests {
             indices: 0,
             index_count,
         };
-        let counts: Vec<_> = sizes(
-            &[mesh(7), mesh(6), mesh(2), mesh(0)],
-            [false; 4].into_iter(),
-        )
-        .iter()
-        .map(|size| size.index_count)
-        .collect();
+        let meshes = [mesh(7), mesh(6), mesh(2), mesh(0)];
+        let counts: Vec<_> = sizes(&meshes, [false; 4].into_iter())
+            .map(|size| size.index_count)
+            .collect();
         assert_eq!(counts, [Some(6), Some(6), Some(0), Some(0)]);
     }
 

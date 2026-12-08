@@ -109,6 +109,13 @@ impl LightReach {
         }
     }
 
+    /// The instances the groups belong to, each once, in index order.
+    pub(super) fn instances(&self) -> impl Iterator<Item = usize> + '_ {
+        self.groups
+            .chunk_by(|a, b| a.0 == b.0)
+            .map(|groups| groups[0].0 as usize)
+    }
+
     /// The groups of instance `index`, as (mesh, group).
     pub(super) fn of(&self, index: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
         let index = index as u32;

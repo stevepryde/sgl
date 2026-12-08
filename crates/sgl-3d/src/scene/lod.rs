@@ -83,6 +83,7 @@ impl Scene {
             let untangented = !self.models.lod_tangents(lod);
             self.models.get_mut(lod.model)?.lod_uses += 1;
             self.materials.get_mut(material)?.untangented += u32::from(untangented);
+            self.materials.reframe(material);
         }
         self.models.get_mut(model)?.meshes[mesh].lods = alternatives;
         // Its instances' candidates of the mesh name its chain and count

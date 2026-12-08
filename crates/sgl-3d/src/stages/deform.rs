@@ -7,7 +7,7 @@
 //! and the scene source. Writes: the deforming instances' deformed vertices
 //! in the scene source. Honours: nothing. Timing group: "deform".
 use crate::shading::culling::dispatch_side;
-use crate::shading::deformation::DeformDispatch;
+use crate::shading::deformation::{DeformDispatch, DeformHeader};
 use crate::view::compile::{Compiled, Compiler, Creation, Creator};
 use crate::view::frame::FrameContext;
 
@@ -24,25 +24,48 @@ pub(crate) static DEFORM: crate::shading::Module = crate::shading::Module {
 /// The entry point the deform stage's pipeline is created with.
 pub(crate) const DEFORM_ENTRY: &str = "deform";
 
-/// The workgroups along x and y that deform `vertex_count` vertices, one an
-/// invocation, 64 a workgroup, remapped to two dimensions as the cull's
-/// dispatches are; the shader linearises by `num_workgroups.x`.
-fn workgroups(vertex_count: u32) -> [u32; 2] {
-    dispatch_side(vertex_count.div_ceil(64))
+/// The workgroups that deform `vertex_count` vertices, one an invocation,
+/// 64 a workgroup.
+fn mesh_workgroups(vertex_count: u32) -> u32 {
+    vertex_count.div_ceil(64)
 }
 
-/// The bytes between dispatch records: a record rounded up to the device's
-/// uniform offset `alignment`, so every record's dynamic offset is aligned.
-fn stride(alignment: u32) -> u64 {
-    (std::mem::size_of::<DeformDispatch>() as u64).next_multiple_of(u64::from(alignment))
+/// The workgroups along x and y of a dispatch of `workgroups`, remapped to
+/// two dimensions as the cull's dispatches are, so none exceeds WebGPU's
+/// 65,535 a dimension; the shader linearises by `num_workgroups.x`.
+fn workgroups(workgroups: u32) -> [u32; 2] {
+    dispatch_side(workgroups)
+}
+
+/// Fills `staging` with the frame's header and `work`'s records, each with
+/// its first workgroup, the workgroups of the records before it: the
+/// workgroups of all of them follow one another, so one dispatch deforms
+/// every mesh. Returns the workgroups, or none where they pass a `u32`.
+fn pack(work: &[DeformDispatch], staging: &mut Vec<u8>) -> Option<u32> {
+    staging.clear();
+    let mut workgroups = 0u32;
+    staging.extend_from_slice(bytemuck::bytes_of(&DeformHeader::default()));
+    for record in work {
+        let record = DeformDispatch {
+            first_workgroup: workgroups,
+            ..*record
+        };
+        workgroups = workgroups.checked_add(mesh_workgroups(record.vertex_count))?;
+        staging.extend_from_slice(bytemuck::bytes_of(&record));
+    }
+    let header = DeformHeader {
+        count: work.len() as u32,
+        workgroups,
+    };
+    staging[..std::mem::size_of::<DeformHeader>()].copy_from_slice(bytemuck::bytes_of(&header));
+    Some(workgroups)
 }
 
 pub(crate) struct Deform {
     pipeline: Compiled<wgpu::ComputePipeline>,
     layout: wgpu::BindGroupLayout,
-    /// The frame's dispatch records, one per `stride`.
+    /// The frame's header and records (`pack`).
     records: wgpu::Buffer,
-    stride: u64,
     /// The bind group over the scene source it was made for and `records`.
     group: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     staging: Vec<u8>,
@@ -50,29 +73,28 @@ pub(crate) struct Deform {
 
 impl Deform {
     pub fn new(device: &wgpu::Device) -> Self {
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+        let entry = |binding, read_only| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Buffer {
-                ty,
-                has_dynamic_offset: binding == 1,
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
                 min_binding_size: None,
             },
             count: None,
         };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("deform"),
-            entries: &[
-                entry(0, wgpu::BufferBindingType::Storage { read_only: false }),
-                entry(1, wgpu::BufferBindingType::Uniform),
-            ],
+            entries: &[entry(0, false), entry(1, true)],
         });
-        let stride = stride(device.limits().min_uniform_buffer_offset_alignment);
         Self {
             pipeline: Compiled::default(),
             layout,
-            records: records(device, stride),
-            stride,
+            records: records(
+                device,
+                (std::mem::size_of::<DeformHeader>() + std::mem::size_of::<DeformDispatch>())
+                    as u64,
+            ),
             group: None,
             staging: Vec::new(),
         }
@@ -114,7 +136,8 @@ impl Deform {
         );
     }
 
-    /// Writes `scene`'s deformations for the frame it prepared.
+    /// Writes `scene`'s deformations for the frame it prepared: one
+    /// dispatch over every mesh's records (`pack`).
     pub(crate) fn dispatch(
         &mut self,
         (device, compiler): (&wgpu::Device, &Compiler),
@@ -134,19 +157,13 @@ impl Deform {
             return;
         };
         crate::counters::deformed(work.len());
-        let size = work.len() as u64 * self.stride;
+        let Some(total) = pack(work, &mut self.staging) else {
+            return;
+        };
+        let size = self.staging.len() as u64;
         if self.records.size() < size {
             self.records = records(device, size.next_power_of_two());
             self.group = None;
-        }
-        self.staging.clear();
-        self.staging.resize(size as usize, 0);
-        for (record, chunk) in work
-            .iter()
-            .zip(self.staging.chunks_mut(self.stride as usize))
-        {
-            chunk[..std::mem::size_of::<DeformDispatch>()]
-                .copy_from_slice(bytemuck::bytes_of(record));
         }
         crate::counters::write_buffer(queue, &self.records, 0, &self.staging);
         let source = scene.rays.source();
@@ -161,13 +178,7 @@ impl Deform {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.records,
-                            offset: 0,
-                            size: wgpu::BufferSize::new(
-                                std::mem::size_of::<DeformDispatch>() as u64
-                            ),
-                        }),
+                        resource: self.records.as_entire_binding(),
                     },
                 ],
             });
@@ -179,11 +190,9 @@ impl Deform {
             timestamp_writes: timing.and_then(|t| t.compute_pass("deform")),
         });
         pass.set_pipeline(pipeline);
-        for (index, record) in work.iter().enumerate() {
-            pass.set_bind_group(0, group, &[(index as u64 * self.stride) as u32]);
-            let [x, y] = workgroups(record.vertex_count);
-            pass.dispatch_workgroups(x, y, 1);
-        }
+        pass.set_bind_group(0, group, &[]);
+        let [x, y] = workgroups(total);
+        pass.dispatch_workgroups(x, y, 1);
     }
 }
 
@@ -193,7 +202,7 @@ fn records(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
         &wgpu::BufferDescriptor {
             label: Some("deform dispatches"),
             size,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         },
     )
@@ -204,36 +213,52 @@ mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
 
-    // Defect: a stride that holds a record but is not a multiple of the
-    // device's uniform offset alignment, so the second record's dynamic
-    // offset fails wgpu validation on a device reporting 32. The
-    // oracle is wgpu's rule: each dynamic offset is a multiple of the
-    // alignment, and records must not overlap.
+    // Defect: a frame's meshes past 65 535 × 64 vertices in all dispatched
+    // along x alone, which wgpu refuses on a device of WebGPU's default
+    // `max_compute_workgroups_per_dimension`, or a remap that leaves their
+    // last vertices undeformed. The oracle is that limit and the workgroup
+    // count: each dimension within the limit, reaching every workgroup.
     #[wasm_bindgen_test(unsupported = test)]
-    fn the_stride_is_aligned_and_holds_a_record() {
-        for alignment in [32, 64, 256] {
-            let stride = stride(alignment);
-            assert_eq!(stride % u64::from(alignment), 0, "alignment {alignment}");
-            assert!(stride >= std::mem::size_of::<DeformDispatch>() as u64);
+    fn a_large_dispatch_stays_within_the_limit_and_reaches_every_workgroup() {
+        let limit = wgpu::Limits::default().max_compute_workgroups_per_dimension;
+        // Up to the most a dispatch of two dimensions holds.
+        for total in [1, limit, limit + 1, limit * 3 + 7, limit * limit] {
+            let [x, y] = workgroups(total);
+            assert!(x <= limit && y <= limit, "{total}: {x} × {y}");
+            assert!(
+                u64::from(x) * u64::from(y) >= u64::from(total),
+                "{total}: {x} × {y}"
+            );
         }
     }
 
-    // Defect: a mesh past 65 535 × 64 vertices dispatched along x alone,
-    // which wgpu refuses on a device of WebGPU's default
-    // `max_compute_workgroups_per_dimension`, or a remap that leaves its last
-    // vertices undeformed. The oracle is that limit and the vertex count:
-    // each dimension within the limit, and 64 invocations a workgroup reach
-    // every vertex.
+    // Defect: a record's first workgroup counted from its own vertices or
+    // overlapping the one before, so two meshes' workgroups write one
+    // mesh's vertices and another's go undeformed; or the header's count
+    // or workgroups disagreeing with the records. The oracle is the
+    // vertex counts: each mesh takes the ceiling of its vertices over 64
+    // workgroups, consecutively from zero.
     #[wasm_bindgen_test(unsupported = test)]
-    fn a_large_mesh_dispatches_within_the_limit_and_reaches_every_vertex() {
-        let limit = wgpu::Limits::default().max_compute_workgroups_per_dimension;
-        for vertex_count in [1, limit * 64, limit * 64 + 1, u32::MAX] {
-            let [x, y] = workgroups(vertex_count);
-            assert!(x <= limit && y <= limit, "{vertex_count}: {x} × {y}");
-            assert!(
-                u64::from(x) * u64::from(y) * 64 >= u64::from(vertex_count),
-                "{vertex_count}: {x} × {y}"
-            );
-        }
+    fn each_mesh_takes_its_own_run_of_workgroups() {
+        let mesh = |vertex_count| DeformDispatch {
+            vertex_count,
+            ..Default::default()
+        };
+        let mut staging = Vec::new();
+        let total = pack(&[mesh(1), mesh(64), mesh(65), mesh(130)], &mut staging);
+        assert_eq!(total, Some(1 + 1 + 2 + 3));
+        let header: DeformHeader =
+            bytemuck::pod_read_unaligned(&staging[..std::mem::size_of::<DeformHeader>()]);
+        assert_eq!(header.count, 4);
+        assert_eq!(header.workgroups, 7);
+        let records: Vec<DeformDispatch> = staging[std::mem::size_of::<DeformHeader>()..]
+            .chunks(std::mem::size_of::<DeformDispatch>())
+            .map(bytemuck::pod_read_unaligned)
+            .collect();
+        let firsts: Vec<u32> = records.iter().map(|r| r.first_workgroup).collect();
+        assert_eq!(firsts, [0, 1, 2, 4]);
+        // Workgroups that pass a `u32` dispatch nothing: 65 meshes of 2^26.
+        assert_eq!(pack(&vec![mesh(u32::MAX); 65], &mut staging), None);
+        assert!(pack(&vec![mesh(u32::MAX); 63], &mut staging).is_some());
     }
 }

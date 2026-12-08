@@ -100,6 +100,14 @@ impl ParamBlock {
             .is_some_and(|committed| *committed != self.bytes)
     }
 
+    /// Whether frames change nothing of it until it is set again: the
+    /// block drawn, committed and held by `previous` is this frame's.
+    pub fn settled(&self) -> bool {
+        !self.stale
+            && self.rendered.as_ref() == Some(&self.bytes)
+            && self.committed.as_ref() == Some(&self.bytes)
+    }
+
     /// Commits a submitted frame: the block it drew becomes the last
     /// submitted one. A block the frame did not draw commits nothing.
     pub fn finish_frame(&mut self) {

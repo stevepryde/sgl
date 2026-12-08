@@ -59,10 +59,10 @@ fn a_move_translates_records_and_keeps_their_motion() {
         .set_instance(&queue, moving, at(Vec3::new(4092., 1., -8201.)))
         .unwrap();
     scene.move_origin(&device, &queue, MOVE).unwrap();
-    let record = uploaded_record(&device, &queue, &scene, fixed);
+    let record = uploaded_record(&device, &queue, &mut scene, fixed);
     assert_eq!(record.position, (fixed_at - MOVE).to_array());
     assert_eq!(record.motion, [0.; 3], "a static instance writes no motion");
-    let record = uploaded_record(&device, &queue, &scene, moving);
+    let record = uploaded_record(&device, &queue, &mut scene, moving);
     assert_eq!(record.position, [-4., 65., -9.]);
     assert_eq!(record.motion, [2., 0., -1.], "the move kept the motion");
     // The game poses it in the new frame: its motion is measured from the
@@ -71,7 +71,7 @@ fn a_move_translates_records_and_keeps_their_motion() {
     scene
         .set_instance(&queue, moving, at(Vec3::new(-1., 65., -9.)))
         .unwrap();
-    let record = uploaded_record(&device, &queue, &scene, moving);
+    let record = uploaded_record(&device, &queue, &mut scene, moving);
     assert_eq!(record.motion, [3., 0., 0.]);
     assert!(matches!(
         scene.move_origin(&device, &queue, Vec3::new(f32::NAN, 0., 0.)),

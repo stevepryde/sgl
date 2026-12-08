@@ -19,8 +19,9 @@ const DEFORMED_TANGENT:u32=3u;
 // One mesh of one deforming instance for the deform stage: the mesh's vertex
 // records, influences (zero when unskinned) and morph targets (their weight
 // indices, then each target's displacement of every vertex), the instance's
-// joint matrices and morph weights, and where its deformed positions and
-// normals of the mesh go.
+// joint matrices and morph weights, where its deformed positions and
+// normals of the mesh go, and the first of the stage's workgroups that
+// deform it.
 struct DeformDispatch {
  vertices:u32,
  vertex_count:u32,
@@ -31,4 +32,13 @@ struct DeformDispatch {
  weights:u32,
  positions:u32,
  normals:u32,
+ first_workgroup:u32,
 }
+// The deform stage's one dispatch: its records and their workgroups.
+struct DeformHeader {
+ count:u32,
+ workgroups:u32,
+}
+// The most steps a deform workgroup's binary search for its record takes
+// (AR-12): each halves the records, so 32 end a search over a `u32` count.
+const DEFORM_SEARCH_STEPS:u32=32u;

@@ -6,7 +6,7 @@ use super::{Binder, DrawBatch, DrawInstances, DrawList, Geometry};
 use crate::Scene;
 use crate::scene::geometry::GeometryRange;
 use crate::shading::vertex::{CASTER_SLOT, DRAW_INSTANCE_SLOT};
-use crate::view::pipelines::{GeometryPass, GeometryPipelines};
+use crate::view::pipelines::{Alpha, GeometryPass, GeometryPipelines};
 
 impl DrawList {
     /// Issues this list's draws in `pass`, whose group 0 the caller bound,
@@ -57,13 +57,26 @@ impl DrawList {
         let mut first_index = 0;
         let receivers = kind == GeometryPass::Receivers;
         let volumes = kind.volume();
+        // A local light's opaque casters without a shader draw depth from
+        // their vertices alone and ignore group 2: they keep the first one's
+        // bound, as a cascade's indexed casters do (`gpu::indexed`).
+        let shares_opaque = kind == GeometryPass::LocalShadow;
+        let mut opaque_material = None;
         for (batch, range) in self.calls(batches) {
             if (receivers && !receives(scene, batch)) || (volumes && !measures_volume(scene, batch))
             {
                 continue;
             }
             let key = batch.key;
-            let bound = binder.bind(pass, scene, key.variant, key.material);
+            let material = if shares_opaque
+                && key.variant.alpha == Alpha::Opaque
+                && scene.drawn_material(key.material).values.shader.is_none()
+            {
+                *opaque_material.get_or_insert(key.material)
+            } else {
+                key.material
+            };
+            let bound = binder.bind(pass, scene, key.variant, material);
             if !pulled && geometry != Some(key.geometry) {
                 let (vertices, indices) = match key.geometry {
                     Geometry::Mesh { model, mesh } => {

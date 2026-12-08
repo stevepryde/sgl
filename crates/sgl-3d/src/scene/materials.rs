@@ -40,6 +40,14 @@ pub(crate) struct Materials {
     pub counts: Counts,
     textures: Textures,
     groups: Groups,
+    /// The materials whose meshes' vertex frames may have changed since
+    /// `sync_frames` last ran, repeats and removed ones among them, so it
+    /// walks only those.
+    reframed: Vec<MaterialId>,
+    /// The materials whose shader parameter block a frame prepares and
+    /// commits, each once, removed ones among them until a finished frame
+    /// drops them: those whose block changed since it last settled.
+    moving_params: Vec<MaterialId>,
 }
 
 impl Materials {
@@ -50,6 +58,22 @@ impl Materials {
             counts: Counts::default(),
             textures: Textures::default(),
             groups: Groups::new(device, queue),
+            reframed: Vec::new(),
+            moving_params: Vec::new(),
+        }
+    }
+
+    /// Material `id`'s meshes' vertex frames may have changed
+    /// (`Material::untangented`): the next `sync_frames` looks at it.
+    pub fn reframe(&mut self, id: MaterialId) {
+        self.reframed.push(id);
+    }
+
+    /// Material `id`'s parameter block changed: frames prepare and commit
+    /// it until it settles.
+    fn move_params(&mut self, id: MaterialId) {
+        if !self.moving_params.contains(&id) {
+            self.moving_params.push(id);
         }
     }
 
@@ -78,6 +102,7 @@ impl Materials {
             .set(queue, bytes);
         if changed {
             material.parameters = super::next_generation();
+            self.move_params(id);
         }
     }
 
@@ -85,8 +110,8 @@ impl Materials {
     /// uploaded where it changed, and the block the frame draws recorded;
     /// and the materials' frames synchronised (`sync_frames`).
     pub fn prepare_frame(&mut self, queue: &wgpu::Queue, rays: &SceneRays) {
-        for (_, material) in self.slots.iter_mut() {
-            if let Some(params) = &mut material.params {
+        for &id in &self.moving_params {
+            if let Some(params) = self.slots.get_mut(id).and_then(|m| m.params.as_mut()) {
                 params.prepare_frame(queue);
             }
         }
@@ -98,7 +123,10 @@ impl Materials {
     /// a vertex frame, or lost their last, since takes the derivative frames
     /// or leaves them (`MATERIAL_BINDING_VERTEX_FRAMES`).
     pub fn sync_frames(&mut self, queue: &wgpu::Queue, rays: &SceneRays) {
-        for (_, material) in self.slots.iter_mut() {
+        for id in self.reframed.drain(..) {
+            let Some(material) = self.slots.get_mut(id) else {
+                continue;
+            };
             let flags = if material.untangented == 0 {
                 material.flags | MATERIAL_BINDING_VERTEX_FRAMES
             } else {
@@ -113,11 +141,14 @@ impl Materials {
     /// Commits a submitted frame: each shader parameter block as the frame
     /// drew it becomes the one its next frame's motion is measured from.
     pub fn finish_frame(&mut self) {
-        for (_, material) in self.slots.iter_mut() {
-            if let Some(params) = &mut material.params {
-                params.finish_frame();
-            }
-        }
+        let slots = &mut self.slots;
+        self.moving_params.retain(|&id| {
+            let Some(params) = slots.get_mut(id).and_then(|m| m.params.as_mut()) else {
+                return false;
+            };
+            params.finish_frame();
+            !params.settled()
+        });
     }
 
     /// The textures whose mip chains the mip chain stage has yet to build.
@@ -300,7 +331,7 @@ impl Materials {
         }
         self.counts.count(&values, uniform.surface_moves(), 1);
         self.counts.count_maps(maps.occlusion_specular(), 1);
-        Ok(self.slots.insert(Material {
+        let id = self.slots.insert(Material {
             values,
             normal_wrap: normal_wrap(material),
             group,
@@ -315,7 +346,10 @@ impl Materials {
             flags,
             parameters: 0,
             params: None,
-        }))
+        });
+        // Its vertex frames follow its meshes from the next frame.
+        self.reframe(id);
+        Ok(id)
     }
 
     /// Samples every material's maps with at most `anisotropy` anisotropic
@@ -412,6 +446,9 @@ impl Materials {
             let reshaded = shader(&old.0) != shader(&values);
             if reshaded {
                 material.params = ParamBlock::of_shader(device, shaders, &values);
+                if !self.moving_params.contains(&id) {
+                    self.moving_params.push(id);
+                }
             }
             if reshaded || old.0.emission_render_texture != values.emission_render_texture {
                 material.group = self

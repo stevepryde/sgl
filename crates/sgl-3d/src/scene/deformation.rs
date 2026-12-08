@@ -477,8 +477,25 @@ impl InstanceDeformation {
                 weights: self.weights_word(model),
                 positions: positions + mesh.first_vertex * DEFORMED_POSITION_WORDS,
                 normals: normals + mesh.first_vertex * DEFORMED_NORMAL_WORDS,
+                first_workgroup: 0,
             }));
         }
+    }
+
+    /// Whether the next frame would write nothing of it and show it as the
+    /// last one did: no deformation set since a submitted frame wrote it,
+    /// and its record already reads that slot as the next frame's would
+    /// (`prepare`), its motion from it.
+    pub fn settled(&self, model: &ModelDeformation) -> bool {
+        self.frame.is_none()
+            && !self.changed
+            && self.written.is_some_and(|written| {
+                let positions = self.slot_word(model, written);
+                let previous = self
+                    .motion
+                    .map_or(positions, |previous| self.slot_word(model, previous));
+                self.record == [positions, previous, self.slot_word(model, 2)]
+            })
     }
 
     /// The first word of mesh `mesh`'s positions in the frame being
@@ -535,6 +552,7 @@ impl Scene {
         deformation.set(queue, &self.rays, model, joints, morph_weights)?;
         // Its candidates take its deformed bounds.
         self.candidates.deformed(id.index(), deformation);
+        self.instances.activate(id);
         if seen {
             self.deformation_edited();
         }

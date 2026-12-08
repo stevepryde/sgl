@@ -1299,3 +1299,67 @@ pub(crate) fn magnified(uv: [f32; 2], sampler: Sampler) -> f32 {
         }
     }
 }
+
+/// The system allocator, counting the heap allocations a thread makes while
+/// it measures (`allocations`): the oracle of AR-14's CPU half.
+struct Counting;
+
+thread_local! {
+    static MEASURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn count_allocation() {
+    // `try_with`: a thread's locals may be gone while it exits.
+    let _ = MEASURING.try_with(|measuring| {
+        if measuring.get() {
+            ALLOCATIONS.with(|allocations| allocations.set(allocations.get() + 1));
+        }
+    });
+}
+
+#[allow(unsafe_code)]
+// SAFETY: every call is passed to the system allocator unchanged.
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        count_allocation();
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        count_allocation();
+        unsafe { std::alloc::System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        count_allocation();
+        unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// The heap allocations `work` makes on this thread.
+pub(crate) fn allocations(work: impl FnOnce()) -> usize {
+    ALLOCATIONS.with(|allocations| allocations.set(0));
+    MEASURING.with(|measuring| measuring.set(true));
+    work();
+    MEASURING.with(|measuring| measuring.set(false));
+    ALLOCATIONS.with(std::cell::Cell::get)
+}
+
+// Plausible defect: the count missing allocations, so every test that
+// expects none passes whatever the path does. A vector's first push
+// allocates.
+#[test]
+fn the_allocation_count_sees_an_allocation() {
+    let made = allocations(|| {
+        std::hint::black_box(vec![std::hint::black_box(1u8)]);
+    });
+    assert_eq!(made, 1);
+}

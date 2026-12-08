@@ -1,7 +1,11 @@
-// The deform stage: morphs and skins one mesh of one deforming instance per
-// dispatch, one vertex per invocation, from its model's vertex records into
-// the instance's deformed positions, normals and tangents in the scene
-// source, which every geometry pass then reads.
+// The deform stage: morphs and skins every deforming mesh of the frame in
+// one dispatch, one vertex per invocation, each workgroup 64 vertices of
+// one mesh, from its model's vertex records into the instance's deformed
+// positions, normals and tangents in the scene source, which every
+// geometry pass then reads. A workgroup finds its mesh's record by a binary
+// search over the records' first workgroups, so the meshes need no barrier
+// between them, where a dispatch a mesh on the shared read-write source
+// took one each.
 //
 // Ported from Bevy 9d12036, MIT OR Apache-2.0 (src/LICENSE-bevy.txt):
 // morph_vertex (crates/bevy_pbr/src/render/mesh.wesl, with morph.wesl's
@@ -20,7 +24,13 @@
 // skinningCS.hlsl (163, 170) takes the skin itself, which tilts a normal
 // under non-uniform scale.
 @group(0) @binding(0) var<storage,read_write> source:array<u32>;
-@group(0) @binding(1) var<uniform> dispatch:DeformDispatch;
+struct DeformDispatches {
+ header:DeformHeader,
+ records:array<DeformDispatch>,
+}
+@group(0) @binding(1) var<storage,read> dispatches:DeformDispatches;
+// The invocation's mesh, which its workgroup found.
+var<private> dispatch:DeformDispatch;
 
 fn source_f32(at:u32)->f32 {
  return bitcast<f32>(source[at]);
@@ -63,9 +73,27 @@ fn skin_normals(model:mat4x4<f32>,normal:vec3<f32>)->vec3<f32> {
 }
 // Past 65 535 workgroups a dispatch wraps into rows of `workgroups.x`
 // (`dispatch_side`); a direct dispatch's `num_workgroups` holds on DX12.
-@compute @workgroup_size(64) fn deform(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroups) workgroups:vec3<u32>) {
- let vertex_index=id.y*workgroups.x*64u+id.x;
- if vertex_index>=dispatch.vertex_count {
+@compute @workgroup_size(64) fn deform(@builtin(workgroup_id) group_id:vec3<u32>,@builtin(local_invocation_index) local:u32,@builtin(num_workgroups) workgroups:vec3<u32>) {
+ let group=group_id.y*workgroups.x+group_id.x;
+ let count=min(dispatches.header.count,arrayLength(&dispatches.records));
+ if group>=dispatches.header.workgroups||count==0u {
+  return;
+ }
+ // The last record whose first workgroup is at or before this one: the
+ // records' first workgroups ascend. Uniform across the workgroup.
+ var low=0u;
+ var high=count;
+ for (var step=0u; step<DEFORM_SEARCH_STEPS&&high-low>1u; step++) {
+  let middle=low+(high-low)/2u;
+  if dispatches.records[middle].first_workgroup<=group {
+   low=middle;
+  } else {
+   high=middle;
+  }
+ }
+ dispatch=dispatches.records[low];
+ let vertex_index=(group-dispatch.first_workgroup)*64u+local;
+ if group<dispatch.first_workgroup||vertex_index>=dispatch.vertex_count {
   return;
  }
  let vertex=dispatch.vertices+vertex_index*PACKED_VERTEX_WORDS;

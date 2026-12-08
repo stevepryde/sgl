@@ -422,59 +422,63 @@ impl Scene {
         }
         self.rays.set_visibility_mask(queue, visibility_mask);
         let tlas = self.acceleration.as_ref().filter(|_| hardware);
+        let holds = tlas.map(rays::acceleration::AccelerationStructures::holds_revision);
+        let edits = self.static_edits.edits();
+        let rebuild_statics = self.ray_instances.statics_stale(edits, holds);
         // The lists of the last update, emptied: taken from the instances
         // for the gathering and handed back after.
         let mut gathered = std::mem::take(&mut self.ray_instances.gathered);
         gathered.clear();
-        for (id, instance) in self.instances.slots.iter() {
+        // Whether the instance BVHs bound `instance`: what the TLAS does
+        // not hold, of a model with triangles that rays do not pass through.
+        let bounds = |id: crate::content::identity::InstanceId, instance: &instances::Instance| {
             if !instance.state.capture_visible || instance.deformation.is_some() {
-                continue;
+                return None;
             }
             let model = self.drawn_model(instance.state.model);
             if model.ray.bvh_root == 0 {
-                continue;
+                return None;
             }
             if let Some(tlas) = tlas
                 && (tlas.holds(id.index()) || model.ray_class == ray_class::RayClass::None)
             {
-                continue;
+                return None;
             }
-            match instance.mobility {
-                Mobility::Static => gathered.covered.push(id.index() as u32),
-                Mobility::Moving => gathered.moving.push(rays::instances::bounded(
-                    id.index(),
-                    model.bounds,
-                    instance.state.pose,
-                )),
-            }
-        }
-        let edits = self.static_edits.edits();
-        let rebuild_statics = self.ray_instances.statics_stale(edits, &gathered.covered);
+            Some(rays::instances::bounded(
+                id.index(),
+                model.bounds,
+                instance.state.pose,
+            ))
+        };
+        // The static instances only when what they cover may have changed:
+        // in index order, as before.
         if rebuild_statics {
-            gathered
-                .statics
-                .extend(gathered.covered.iter().map(|&index| {
-                    let instance = self
-                        .instances
-                        .slots
-                        .at(index as usize)
-                        .expect("a covered instance lives");
-                    let model = self.drawn_model(instance.state.model);
-                    rays::instances::bounded(index as usize, model.bounds, instance.state.pose)
-                }));
+            for (id, instance) in self.instances.slots.iter() {
+                if instance.mobility == Mobility::Static
+                    && let Some(bounded) = bounds(id, instance)
+                {
+                    gathered.statics.push(bounded);
+                }
+            }
         }
-        let rays::instances::Gathered {
-            covered,
-            moving,
-            statics,
-        } = &mut gathered;
+        for &id in &self.instances.moving {
+            let instance = self
+                .instances
+                .slots
+                .get(id)
+                .expect("a live moving instance");
+            if let Some(bounded) = bounds(id, instance) {
+                gathered.moving.push(bounded);
+            }
+        }
+        let rays::instances::Gathered { moving, statics } = &mut gathered;
         self.ray_instances.update(
             queue,
             &self.rays,
             rebuild_statics.then_some(rays::instances::StaticBuild {
                 instances: statics.as_mut_slice(),
                 edits,
-                covered,
+                holds,
             }),
             moving,
         );
@@ -602,7 +606,7 @@ impl Scene {
             return false;
         }
         self.frame.open = None;
-        self.instances.finish_frame();
+        self.instances.finish_frame(&self.models);
         self.materials.finish_frame();
         self.render_textures.finish_frame();
         self.sprites.finish_frame();
@@ -718,6 +722,13 @@ impl Scene {
         }
     }
 }
+
+/// One more than the unchanged records a mirrored buffer's upload writes
+/// over, at most, rather than start another write: a run spans gaps of up
+/// to 15 records, so moving instances interleaved with a few static ones
+/// take one write. The ray instance entries, the object records and
+/// shader data, and the draw candidates, sets and chains upload so.
+pub(crate) const UPLOAD_GAP: u32 = 16;
 
 /// A value no other scene, resource or identity generation has.
 pub(crate) fn next_generation() -> u64 {

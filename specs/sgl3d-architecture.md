@@ -2122,9 +2122,14 @@ last, after everything it may use, and refuses a directive in it.
   same way, with the previous frame's positions for motion. Prepare's deform
   stage morphs and skins each deforming instance whose deformation changed
   since the last submitted frame once, in one compute pass, one vertex an
-  invocation (a dispatch past 65,535 workgroups remapped to two dimensions
-  by the cull's `dispatch_side`, linearised by `num_workgroups.x`, which a
-  direct dispatch reports on every backend), from its packed
+  invocation, every mesh in one dispatch: the frame's meshes are packed
+  into one storage list of their records, each with its first workgroup,
+  the workgroups of the records before it, and an invocation finds its
+  record by a binary search capped at `DEFORM_SEARCH_STEPS` (AR-12), so
+  the pass places no barrier between meshes (a dispatch past 65,535
+  workgroups remapped to two dimensions by the cull's `dispatch_side`,
+  linearised by `num_workgroups.x`, which a direct dispatch reports on
+  every backend), from its packed
   rest pose into its own `f32` vertices in the ray source (Bevy's skinning
   and morph math, run once per frame as Wicked Engine's `skinningCS` runs
   it, chosen over skinning in every pass's vertex shader by measurement,
@@ -3868,7 +3873,11 @@ last, after everything it may use, and refuses a directive in it.
   WebGPU; no feature is requested for them and no device draws these views
   another way. Occlusion culling needs the pyramid's six storage textures
   per stage, which `graphics_device::limits` requests from the adapter
-  (WebGPU's default is four); a device with fewer culls by frustum alone,
+  (WebGPU's default is four); a pyramid of fewer levels than a pass writes
+  gives each binding past its levels a 1×1 R32Float stand-in of its own,
+  as the transmission copy's levels do, since WebGPU refuses a group
+  whose writable bindings alias one texture (#1067); a device with fewer
+  storage textures culls by frustum alone,
   and the effective configuration reports it
   (`View::occlusion_culling_in_effect`). The cull pipelines bind at
   most seven storage buffers to a compute stage, within S3D-1's floor of

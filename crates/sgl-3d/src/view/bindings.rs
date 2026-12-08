@@ -525,6 +525,23 @@ impl FrameBindings {
             entries: &shading::bind::uniforms(view, frame),
         })
     }
+
+    /// `shadow_group` over a view uniform at `view` within a buffer of
+    /// several.
+    pub fn shadow_group_at(
+        &self,
+        device: &wgpu::Device,
+        view: wgpu::BufferBinding<'_>,
+        frame: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        let [mut view_entry, frame_entry] = shading::bind::uniforms(view.buffer, frame);
+        view_entry.resource = wgpu::BindingResource::Buffer(view);
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow view"),
+            layout: &self.shadow,
+            entries: &[view_entry, frame_entry],
+        })
+    }
 }
 
 /// Lit group 0's label.

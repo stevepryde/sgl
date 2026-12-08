@@ -181,3 +181,37 @@ fn removed_lights_are_forgotten() {
             .all(|id| !atlas.seen.contains_key(id))
     );
 }
+
+// AR-14. Plausible defect: evicting lights collecting the ended ones into a
+// fresh vector, a heap allocation every frame a light leaves the view or
+// closes its cone. The oracle is the heap: once the atlas's maps have held
+// as many lights as the frames bring, a frame where a placed light leaves
+// and another returns allocates nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn evicting_a_placed_light_allocates_nothing_once_warm() {
+    let mut atlas = Atlas::new(SIZE);
+    let lights: Vec<_> = (0..8).map(light).collect();
+    let frame = |atlas: &mut Atlas, frame: u64| {
+        // Half the lights each frame, alternating halves.
+        let shown = |id: LightId| {
+            (lights.iter().position(|&l| l == id).unwrap() as u64 + frame).is_multiple_of(2)
+        };
+        for &id in &lights {
+            if shown(id) {
+                assert!(atlas.update(id, 0.5, 6, frame).is_some());
+            }
+        }
+        atlas.retain(shown);
+    };
+    for index in 1..4 {
+        frame(&mut atlas, index);
+    }
+    let made = crate::test_support::allocations(|| {
+        for index in 4..40 {
+            frame(&mut atlas, index);
+        }
+    });
+    assert_eq!(made, 0, "allocations in 36 frames that evict lights");
+    assert_eq!(atlas.owners.len(), 4);
+}

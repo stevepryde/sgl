@@ -174,3 +174,42 @@ fn every_level_of_a_uniform_depth_holds_it_where_loads_past_mip_6_read_zero() {
         );
     }
 }
+
+// #1067. Plausible defect: one stand-in view bound at two of a pass's
+// write-only level bindings where the pyramid lacks those levels (a 6- to
+// 10-level pyramid's second pass, one of fewer than 5 levels' first),
+// which WebGPU refuses at dispatch as a writable binding aliasing another;
+// wgpu's native validation does not check it, so a frame cannot show it.
+// The oracle is the subresources themselves: in each pass's group, no two
+// writable bindings name the same texture and level, for every pyramid
+// from one level to more than the passes write.
+#[test]
+fn no_two_writable_bindings_of_a_pass_share_a_subresource() {
+    let Some((device, _queue)) = crate::test_support::device() else {
+        return;
+    };
+    let builder = Builder::new(&Creator::now(&device)).now();
+    for side in (0..14).map(|power| 1u32 << power) {
+        let pyramid = Builder::pyramid(&device, [side, side.div_ceil(2).max(1)]);
+        let texture = pyramid.all.texture();
+        for (pass, written) in builder.written(&pyramid).iter().enumerate() {
+            // A pyramid level is its texture and its level; anything else
+            // is a whole texture of its own.
+            let subresource = |view: &wgpu::TextureView| {
+                let level = pyramid.mips.iter().position(|mip| mip == view);
+                assert_eq!(level.is_some(), view.texture() == texture);
+                (view.texture().clone(), level)
+            };
+            let bound: Vec<_> = written.iter().map(|view| subresource(view)).collect();
+            for (i, a) in bound.iter().enumerate() {
+                for b in &bound[i + 1..] {
+                    assert!(
+                        a != b,
+                        "a {side}-texel pyramid of {} levels binds one subresource twice in pass {pass}",
+                        pyramid.mips.len()
+                    );
+                }
+            }
+        }
+    }
+}

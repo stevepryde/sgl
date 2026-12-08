@@ -1,6 +1,7 @@
 //! A storage buffer of records the scene keeps on the CPU and mirrors to the
 //! GPU: an edit changes records and marks them, and the frame's prepare
-//! (`Scene::begin_frame`) uploads the marked ones through the queue, or
+//! (`Scene::begin_frame`) uploads the marked ones through the queue, a write
+//! a run of them spanning gaps under `UPLOAD_GAP`, or
 //! every record into a new buffer when they outgrew it. Nothing goes through
 //! a frame's encoder, so an abandoned frame loses no edit.
 use bytemuck::Pod;
@@ -112,15 +113,13 @@ impl<T: Pod> Mirror<T> {
         }
         let buffer = self.buffer.as_ref().unwrap();
         self.changed.sort_unstable();
-        let mut at = 0;
-        while at < self.changed.len() {
-            let start = self.changed[at];
-            let mut end = start + 1;
-            at += 1;
-            while at < self.changed.len() && self.changed[at] == end {
-                end += 1;
-                at += 1;
-            }
+        // A run goes on over fewer than `UPLOAD_GAP` unchanged records,
+        // which it writes as they are.
+        for run in self
+            .changed
+            .chunk_by(|a, b| b - a <= crate::scene::UPLOAD_GAP)
+        {
+            let (start, end) = (run[0], run[run.len() - 1] + 1);
             let records = &self.records[start as usize..end as usize];
             crate::counters::write_buffer(
                 queue,

@@ -171,6 +171,8 @@ impl Observer {
         scene: &mut Scene,
         rays: &[TestRay],
     ) -> Vec<Observed> {
+        // The records a frame uploads at its start, which ray hits read.
+        scene.instances.objects.upload(queue);
         scene.update_rays(queue, 0, false);
         let size = (rays.len() * std::mem::size_of::<Observed>()) as u64;
         let output = device.create_buffer(&wgpu::BufferDescriptor {

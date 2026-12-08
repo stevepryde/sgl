@@ -807,3 +807,102 @@ fn the_renderer_reports_whether_the_hardware_path_traces() {
         );
     }
 }
+
+// Characters posed every frame rebuild their BLASes every frame (Wicked's
+// rule). Plausible defects: each rebuild collecting its geometries' sizes,
+// starts, opacity or wgpu geometry descriptors into new lists, or the frame
+// its list of build entries, so that a scene of `K` deforming characters
+// allocates `K` or more blocks a frame for as long as it runs (AR-14). The
+// oracle is the allocator, counting on this thread while the frame's
+// structures are prepared, their build entries made and its builds
+// committed; wgpu's own recording of them is not SGL's.
+#[test]
+fn rebuilding_deforming_blases_allocates_nothing_once_warm() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let mut scene = Scene::new(&device, &queue);
+    let mut skinned = |meshes: u32| {
+        let meshes = (0..meshes)
+            .map(|_| {
+                let mut mesh = triangles(Vec3::ZERO, 2);
+                mesh.deformation.influences = vec![
+                    crate::deformation::Influence {
+                        joints: [0; 4],
+                        weights: [1., 0., 0., 0.],
+                    };
+                    6
+                ];
+                mesh
+            })
+            .collect();
+        scene
+            .add_asset(&device, &queue, asset(meshes))
+            .unwrap()
+            .model
+    };
+    // Characters of different mesh counts, so that reused lists must grow.
+    let models = [skinned(1), skinned(3), skinned(2)];
+    let characters: Vec<_> = (0..4)
+        .map(|index| {
+            place(
+                gpu,
+                &mut scene,
+                models[index % models.len()],
+                Mat4::from_translation(Vec3::X * index as f32 * 3.),
+                Mobility::Moving,
+            )
+        })
+        .collect();
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut counted = Vec::new();
+    for frame in 0..8 {
+        for &character in &characters {
+            scene
+                .set_instance_deformation(
+                    &queue,
+                    character,
+                    &[Mat4::from_translation(Vec3::Y * frame as f32)],
+                    &[],
+                )
+                .unwrap();
+        }
+        let before = crate::counters::snapshot();
+        let mut stats = None;
+        let mut allocations = test_support::allocations(|| {
+            stats = scene.prepare_acceleration_structures(
+                &device,
+                &queue,
+                Vec3::Z * 5.,
+                RayQueryForm::Baseline,
+            );
+        });
+        let acceleration = scene.acceleration.as_ref().expect("structures");
+        let work = acceleration.frame.as_ref().expect("a prepared frame");
+        allocations += test_support::allocations(|| {
+            acceleration.with_entries(work, scene.rays.source(), |entries| {
+                assert_eq!(entries.len(), characters.len());
+            });
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        scene.encode_acceleration_structures(&mut encoder);
+        queue.submit([encoder.finish()]);
+        let acceleration = scene.acceleration.as_mut().expect("structures");
+        allocations += test_support::allocations(|| acceleration.finish_frame());
+        scene.test_frame(&device, &queue);
+        assert_eq!(stats.expect("structures").hardware, 4);
+        assert_eq!(
+            crate::counters::snapshot()
+                .since(&before)
+                .deformed_blas_builds,
+            4,
+            "every character is rebuilt"
+        );
+        counted.push(allocations);
+    }
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let error = pollster::block_on(validation.pop());
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(counted[3..], [0; 5], "{counted:?}");
+}

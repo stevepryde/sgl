@@ -174,7 +174,11 @@ const MAX_TIMED_PASSES: u32 = 24;
 /// error when the scope is popped, so FSR falls back to TAA at once with
 /// wgpu's message. WebGPU resolves a pop after the call returns: the error is
 /// then read at the next dispatch (`Fsr::deferred_error`), and FSR falls back
-/// a frame late with the same message.
+/// a frame late with the same message. There a pop makes a promise and its
+/// callbacks, so only the context's creation and its first dispatch, which
+/// creates the port's helper pipelines, take a scope (`Fsr::scoped`); a
+/// later dispatch's failed job is still reported, by the port's job error,
+/// and a warmed frame allocates nothing for it (AR-14).
 struct ValidationScope(wgpu::ErrorScopeGuard);
 
 /// A popped scope whose error wgpu has not reported yet.
@@ -257,6 +261,9 @@ pub(crate) struct Fsr {
     /// command list by value, records into it: made at the first dispatch,
     /// never recorded into and kept, so no frame makes an encoder to drop.
     placeholder: Option<wgpu::CommandEncoder>,
+    /// Whether a dispatch has taken its validation scope: on WebGPU only
+    /// the first does (`ValidationScope`).
+    scoped: bool,
     reset: bool,
     /// The run of the view's last finished frame, where FSR ran in it.
     history: Kept<FsrRun>,
@@ -374,6 +381,7 @@ impl Fsr {
             jitter: [0.; 2],
             render_size,
             placeholder: None,
+            scoped: false,
             reset: true,
             history: Kept::default(),
         };
@@ -492,7 +500,9 @@ impl Fsr {
         if let Some(error) = self.deferred_error() {
             return Err(format!("FSR3 failed: {error}"));
         }
-        let scope = ValidationScope::push(device);
+        let scope = (cfg!(not(target_arch = "wasm32")) || !self.scoped)
+            .then(|| ValidationScope::push(device));
+        self.scoped = true;
         // The backend records into an encoder it owns while it dispatches;
         // lend it the frame's encoder and take it back afterwards.
         let placeholder = self.placeholder.take().unwrap_or_else(|| {
@@ -598,9 +608,11 @@ impl Fsr {
         // does.
         let job_error = backend.take_job_error();
         drop(backend);
-        let error = scope.pop().unwrap_or_else(|pending| {
-            self.pending.push(pending);
-            None
+        let error = scope.and_then(|scope| {
+            scope.pop().unwrap_or_else(|pending| {
+                self.pending.push(pending);
+                None
+            })
         });
         match (result, job_error, error) {
             (Ok(()), None, None) => Ok(()),

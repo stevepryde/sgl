@@ -134,9 +134,11 @@ pub(super) struct Record {
 pub(super) fn uploaded_record(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    scene: &Scene,
+    scene: &mut Scene,
     id: InstanceId,
 ) -> Record {
+    // As the next frame uploads the records set since the last.
+    scene.instances.objects.upload(queue);
     // The record vertex shading reads at the instance's index, applying the
     // two uploaded poses to the same point. This is not a copy of
     // history-selection logic.
@@ -685,20 +687,20 @@ fn instance_motion_uses_last_submitted_model_after_abandoned_updates() {
         // This model-B frame is abandoned; a second update must still compare to A.
         scene.set_instance(&queue, id, at(b, 5.)).unwrap();
         assert_eq!(
-            uploaded_record(&device, &queue, &scene, id).motion,
+            uploaded_record(&device, &queue, &mut scene, id).motion,
             [0., 0., 0.],
             "model replacement must leave no predecessor motion, even after an abandoned matching update"
         );
         // Returning to A without submitting B must recover A's last rendered pose.
         scene.set_instance(&queue, id, at(a, 7.)).unwrap();
         assert_eq!(
-            uploaded_record(&device, &queue, &scene, id).motion,
+            uploaded_record(&device, &queue, &mut scene, id).motion,
             [6., 0., 0.]
         );
         scene.test_frame(&device, &queue);
         scene.set_instance(&queue, id, at(a, 9.)).unwrap();
         assert_eq!(
-            uploaded_record(&device, &queue, &scene, id).motion,
+            uploaded_record(&device, &queue, &mut scene, id).motion,
             [2., 0., 0.]
         );
     });
@@ -730,8 +732,12 @@ fn static_instances_write_no_motion_and_moving_ones_measure_from_the_last_submit
     for id in [fixed, moving] {
         scene.set_instance(&queue, id, at(4.)).unwrap();
     }
-    let motion = |scene: &Scene, id| uploaded_record(&device, &queue, scene, id).motion;
-    assert_eq!(motion(&scene, fixed), [0.; 3], "a static instance moved");
+    let motion = |scene: &mut Scene, id| uploaded_record(&device, &queue, scene, id).motion;
+    assert_eq!(
+        motion(&mut scene, fixed),
+        [0.; 3],
+        "a static instance moved"
+    );
     // A static instance takes baked light from charts, never a cube.
     assert!(matches!(
         scene.set_instance_baked_irradiance(
@@ -744,15 +750,15 @@ fn static_instances_write_no_motion_and_moving_ones_measure_from_the_last_submit
         Err(SceneError::StaticInstance)
     ));
     assert_eq!(
-        uploaded_record(&device, &queue, &scene, fixed).cube,
+        uploaded_record(&device, &queue, &mut scene, fixed).cube,
         [0.; 3]
     );
-    assert_eq!(motion(&scene, moving), [3., 0., 0.]);
+    assert_eq!(motion(&mut scene, moving), [3., 0., 0.]);
     // Submitted, then not posed again: the next frame shows it still.
     scene.test_frame(&device, &queue);
     scene.begin_frame(&device, &queue);
     assert_eq!(
-        motion(&scene, moving),
+        motion(&mut scene, moving),
         [0.; 3],
         "a moving instance kept motion from before the last submitted frame"
     );
@@ -769,7 +775,50 @@ fn static_instances_write_no_motion_and_moving_ones_measure_from_the_last_submit
         .unwrap();
     scene.test_frame(&device, &queue);
     scene.set_instance(&queue, moving, at(8.)).unwrap();
-    assert_eq!(motion(&scene, moving), [0.; 3]);
+    assert_eq!(motion(&mut scene, moving), [0.; 3]);
+}
+
+// A frame prepares and commits only the instances edited since they
+// settled, so its cost follows what moves (#1061). Plausible defects: an
+// instance never settling, so every frame walks the whole scene again; or
+// one settling before its record's previous pose caught up with a move,
+// which then shows motion in every later frame. The oracles are the count
+// of instances the frames walk and the uploaded record's motion.
+#[test]
+fn frames_walk_only_instances_edited_since_they_settled() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let model = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap()
+        .model;
+    let at = |x: f32| state(model, Mat4::from_translation(Vec3::X * x));
+    for index in 0..64 {
+        scene
+            .add_instance(&device, &queue, at(index as f32), Mobility::Static)
+            .unwrap();
+    }
+    let moving = scene
+        .add_instance(&device, &queue, at(1.), Mobility::Moving)
+        .unwrap();
+    scene.test_frame(&device, &queue);
+    scene.test_frame(&device, &queue);
+    assert_eq!(scene.instances.active(), 0, "a settled scene is walked");
+    scene.set_instance(&queue, moving, at(4.)).unwrap();
+    assert_eq!(scene.instances.active(), 1);
+    scene.test_frame(&device, &queue);
+    // Its previous pose is the moved one only from the next frame.
+    assert_eq!(scene.instances.active(), 1);
+    scene.test_frame(&device, &queue);
+    assert_eq!(scene.instances.active(), 0);
+    let motion = uploaded_record(&device, &queue, &mut scene, moving).motion;
+    assert_eq!(motion, [0.; 3], "a settled instance kept its move's motion");
+    // Posed as it stands, as a game may every frame: it settles again.
+    scene.set_instance(&queue, moving, at(4.)).unwrap();
+    scene.test_frame(&device, &queue);
+    assert_eq!(scene.instances.active(), 0);
 }
 
 // Plausible defects: an operation accepts an identity whose content was
@@ -820,7 +869,7 @@ fn ended_and_foreign_identities_are_refused_and_change_nothing() {
             Err(SceneError::UnknownInstance)
         ));
     }
-    let record = uploaded_record(&device, &queue, &scene, current);
+    let record = uploaded_record(&device, &queue, &mut scene, current);
     assert_eq!(record.position, [2., 0., 0.]);
     assert_eq!(record.cube, [0.; 3]);
     assert_eq!(
@@ -902,7 +951,7 @@ fn reused_indices_show_no_earlier_geometry_record_or_motion() {
         .unwrap();
     assert_eq!(second.index(), first.index());
     assert_ne!(second, first);
-    let record = uploaded_record(&device, &queue, &scene, second);
+    let record = uploaded_record(&device, &queue, &mut scene, second);
     assert_eq!(
         record.motion, [0.; 3],
         "the new instance moved from the old one's pose"
@@ -1917,7 +1966,7 @@ fn baked_irradiance_rejects_invalid_channels_without_replacing_the_cube() {
         }
     }
     assert_eq!(
-        uploaded_record(&device, &queue, &scene, id).cube,
+        uploaded_record(&device, &queue, &mut scene, id).cube,
         cube.irradiance[0]
     );
 }
@@ -2062,10 +2111,12 @@ fn lightmap_rejects_nonfinite_charts_without_replacing_the_bake() {
 fn uploaded_shading(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    scene: &Scene,
+    scene: &mut Scene,
     instance: InstanceId,
     material: MaterialId,
 ) -> [[f32; 4]; 4] {
+    // As the next frame uploads the shader data set since the last.
+    scene.instances.objects.upload(queue);
     let [current, previous] = scene
         .materials
         .parameter_blocks(material)
@@ -2208,14 +2259,14 @@ fn a_frame_commits_what_it_drew() {
         model,
     } = recorded(&device, &queue);
     let at = |model, x: f32| state(model, Mat4::from_translation(Vec3::X * x));
-    let shading = |scene: &Scene| uploaded_shading(&device, &queue, scene, mover, material);
+    let shading = |scene: &mut Scene| uploaded_shading(&device, &queue, scene, mover, material);
     // A block that was in no finished frame measures from this frame's: a
     // material that gains a shader gets a new block.
     let shader = test_support::add_test_shader(&mut scene);
     test_support::set_shader(&mut scene, &queue, material, (shader, 0.));
     test_support::set_test_params(&mut scene, &queue, material, test_params(0.5));
     scene.begin_frame(&device, &queue);
-    let [_, _, current, previous] = shading(&scene);
+    let [_, _, current, previous] = shading(&mut scene);
     assert_eq!(current[0], 0.5, "the frame's parameters");
     assert_eq!(previous, current, "a block's first frame writes no motion");
     scene.finish_open_frame();
@@ -2287,14 +2338,14 @@ fn a_frame_commits_what_it_drew() {
         !scene.deformations.is_empty(),
         "a deformation set after the frame began is written in the next"
     );
-    let motion = |id| uploaded_record(&device, &queue, &scene, id).motion;
+    let mut motion = |id| uploaded_record(&device, &queue, &mut scene, id).motion;
     assert_eq!(motion(mover), [3., 0., 0.], "from the drawn pose at 2 to 5");
     assert_eq!(
         motion(hider),
         [2., 0., 0.],
         "the frame drew it visible at 1: hidden after it, shown at 3"
     );
-    let [data, previous_data, params, previous_params] = shading(&scene);
+    let [data, previous_data, params, previous_params] = shading(&mut scene);
     assert_eq!([data[0], previous_data[0]], [2., 1.], "shader data");
     assert_eq!([params[0], previous_params[0]], [2., 1.], "parameters");
 }
@@ -2388,10 +2439,10 @@ fn an_unfinished_frame_commits_nothing() {
     assert_eq!(scene.footprints.pending(), 1, "the static move");
     assert_eq!(scene.static_edits.pending().len(), 2);
     assert!(!scene.deformations.is_empty());
-    let motion = uploaded_record(&device, &queue, &scene, mover).motion;
+    let motion = uploaded_record(&device, &queue, &mut scene, mover).motion;
     assert_eq!(motion, [1., 0., 0.], "from the finished frame's pose at 1");
     let [data, previous_data, params, previous_params] =
-        uploaded_shading(&device, &queue, &scene, mover, material);
+        uploaded_shading(&device, &queue, &mut scene, mover, material);
     assert_eq!([data[0], previous_data[0]], [1., 0.], "shader data");
     assert_eq!([params[0], previous_params[0]], [1., 0.], "parameters");
     assert!(scene.finish_frame(retried));

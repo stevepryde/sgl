@@ -21,7 +21,7 @@
 //! renumbered, so source identities and motion are those of the instance.
 use super::ViewData;
 use super::culling::clip_intersects;
-use super::population::{LightReach, Population, moving_caster_reaches, within};
+use super::population::{Casters, LightReach, Population, moving_caster_reaches, within};
 use crate::content::identity::{Identity, ModelId};
 use crate::scene::instances::Instance;
 use crate::scene::models::{Mesh, Model};
@@ -165,6 +165,37 @@ impl DrawList {
                     if let Some(instance) = scene.instances.slots.get(id) {
                         walk(id.index(), instance);
                     }
+                }
+            }
+            // A local light's face walks the static instances whose groups
+            // its range reaches and the moving ones, merged in index order
+            // as walking every instance meets them: a static one outside
+            // the reach draws nothing, so a static scene is not walked a
+            // face (#1061).
+            Population::LocalShadow { casters, reach, .. } => {
+                let mut statics = reach
+                    .instances()
+                    .filter(|_| casters != Casters::Moving)
+                    .peekable();
+                let mut moving = scene
+                    .instances
+                    .moving
+                    .iter()
+                    .map(|id| id.index())
+                    .filter(|_| casters != Casters::Static)
+                    .peekable();
+                loop {
+                    let index = match (statics.peek(), moving.peek()) {
+                        (Some(&a), Some(&b)) if a < b => statics.next(),
+                        (Some(_), Some(_)) | (None, Some(_)) => moving.next(),
+                        (Some(_), None) => statics.next(),
+                        (None, None) => break,
+                    };
+                    let index = index.expect("a peeked instance");
+                    walk(
+                        index,
+                        scene.instances.slots.at(index).expect("a live caster"),
+                    );
                 }
             }
             _ => {

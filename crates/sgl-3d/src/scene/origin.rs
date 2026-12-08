@@ -45,7 +45,7 @@ impl Scene {
         // irradiance volume's cells are about its origin.
         self.origin += to.as_dvec3();
         self.instances
-            .move_origin(queue, to, &self.models, &mut self.ray_instances);
+            .move_origin(to, &self.models, &mut self.ray_instances);
         self.ray_instances.rebuild_statics();
         self.static_edits.move_origin(to);
         let decals = &self.decals;

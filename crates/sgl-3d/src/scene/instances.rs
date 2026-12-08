@@ -49,8 +49,11 @@ pub(crate) struct Instance {
     /// last submitted frame.
     shader_stale: bool,
     /// What the frame being rendered draws of it, which a finished frame
-    /// commits; none when it was added since the frame began.
+    /// commits; none when it was added since the frame began, or when it
+    /// was not active when it began.
     rendered: Option<Shown>,
+    /// Whether it is among `Instances::active`.
+    active: bool,
 }
 
 /// What a frame draws of an instance (`Scene::begin_frame`).
@@ -82,6 +85,7 @@ impl Instance {
             submitted_shader_data: None,
             shader_stale: false,
             rendered: None,
+            active: false,
         };
         instance.pose_casters(model);
         instance
@@ -195,6 +199,35 @@ impl Instance {
         ]
     }
 
+    /// Whether a frame would neither write nor commit anything of it: its
+    /// record's motion and its shader data are as the last submitted frame
+    /// left them, a moving instance was drawn where it stands, as it is
+    /// shown, and its deformation (of `model`'s rig) is written and shown as
+    /// the next frame would show it. Such an instance leaves the active
+    /// set: `prepare_frame` and `finish_frame` pass it by until it is
+    /// edited.
+    fn settled(&self, model: Option<&super::deformation::ModelDeformation>) -> bool {
+        let drawn_as_shown = match self.mobility {
+            Mobility::Moving => {
+                self.drawn
+                    == self
+                        .state
+                        .visible
+                        .then_some((self.state.pose, self.state.model))
+            }
+            // Its motion is never measured from where it was drawn.
+            Mobility::Static => true,
+        };
+        !self.stale
+            && !self.shader_stale
+            && self.rendered.is_none()
+            && self.submitted_shader_data == Some(self.shader_data)
+            && drawn_as_shown
+            && self.deformation.as_ref().is_none_or(|deformation| {
+                deformation.settled(model.expect("a deforming instance's model deforms"))
+            })
+    }
+
     /// Its bounds in its model's space: as deformed, when it deforms.
     pub fn bounds(&self, model: &Model) -> [Vec3; 2] {
         self.deformation
@@ -236,6 +269,21 @@ pub(crate) struct Instances {
     /// how many of them the frame being rendered saw.
     shader_edits: Vec<InstanceId>,
     shader_edits_rendered: usize,
+    /// The active instances, each once, removed ones among them until a
+    /// finished frame drops them: those edited since they last settled
+    /// (`Instance::settled`), which the frames prepare and commit, so a
+    /// frame's cost follows what moves and not the scene's size. How many
+    /// of them the frame being rendered prepared.
+    active: Vec<InstanceId>,
+    active_rendered: usize,
+    /// The live moving instances in index order, as walking every
+    /// instance finds them, which a traced frame bounds and the local
+    /// lights' shadows test every frame.
+    pub moving: Vec<InstanceId>,
+    /// Each model's live instances in index order, so that what walks a
+    /// model's instances every frame (`Scene::named_surfaces`) walks only
+    /// those.
+    of_model: std::collections::HashMap<ModelId, Vec<InstanceId>>,
 }
 
 /// `Instances::rigid`'s counts.
@@ -260,6 +308,31 @@ impl Instances {
             rigid: [0; 3],
             shader_edits: Vec::new(),
             shader_edits_rendered: 0,
+            active: Vec::new(),
+            active_rendered: 0,
+            moving: Vec::new(),
+            of_model: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Model `model`'s live instances, in index order.
+    pub fn of_model(&self, model: ModelId) -> &[InstanceId] {
+        self.of_model.get(&model).map_or(&[], Vec::as_slice)
+    }
+
+    /// Lists instance `id` among model `model`'s.
+    fn list(&mut self, model: ModelId, id: InstanceId) {
+        let listed = self.of_model.entry(model).or_default();
+        let at = listed.partition_point(|other| other.index() < id.index());
+        listed.insert(at, id);
+    }
+
+    /// Takes instance `id` from model `model`'s list.
+    fn unlist(&mut self, model: ModelId, id: InstanceId) {
+        let listed = self.of_model.get_mut(&model).expect("a listed model");
+        listed.retain(|&listed| listed != id);
+        if listed.is_empty() {
+            self.of_model.remove(&model);
         }
     }
 
@@ -267,22 +340,34 @@ impl Instances {
         self.slots.get(id).ok_or(SceneError::UnknownInstance)
     }
 
-    fn write(&self, queue: &wgpu::Queue, id: InstanceId) {
+    /// Sets instance `id`'s object record, which the next frame uploads.
+    fn write(&mut self, id: InstanceId) {
         let instance = self.slots.get(id).expect("a live instance");
-        self.objects.write(queue, id.index(), &instance.record());
+        self.objects.set(id.index(), &instance.record());
     }
 
-    fn write_shader_data(&self, queue: &wgpu::Queue, id: InstanceId) {
+    fn write_shader_data(&mut self, id: InstanceId) {
         let instance = self.slots.get(id).expect("a live instance");
         self.objects
-            .write_shader_data(queue, id.index(), &instance.shader_record());
+            .set_shader_data(id.index(), &instance.shader_record());
+    }
+
+    /// Makes instance `id` active (`active`): an edit changed what a frame
+    /// writes or commits of it.
+    pub fn activate(&mut self, id: InstanceId) {
+        let instance = self.slots.get_mut(id).expect("a live instance");
+        if !instance.active {
+            instance.active = true;
+            self.active.push(id);
+        }
     }
 
     /// Sets instance `id`'s shader data and writes it.
-    pub fn set_shader_data(&mut self, queue: &wgpu::Queue, id: InstanceId, data: [f32; 4]) {
+    pub fn set_shader_data(&mut self, id: InstanceId, data: [f32; 4]) {
         self.slots.get_mut(id).expect("a live instance").shader_data = data;
         self.shader_edits.push(id);
-        self.write_shader_data(queue, id);
+        self.write_shader_data(id);
+        self.activate(id);
     }
 
     /// The live instances whose shader data differs from the last
@@ -315,31 +400,18 @@ impl Instances {
             .collect()
     }
 
-    /// Rewrites the object records of `model`'s instances.
-    pub fn write_of_model(&self, queue: &wgpu::Queue, model: ModelId) {
-        for (id, instance) in self.slots.iter() {
+    /// Rewrites the object records of `model`'s instances, which the next
+    /// frame prepares again.
+    pub fn write_of_model(&mut self, model: ModelId) {
+        for (id, instance) in self.slots.iter_mut() {
             if instance.state.model == model {
-                self.objects.write(queue, id.index(), &instance.record());
+                self.objects.set(id.index(), &instance.record());
+                if !instance.active {
+                    instance.active = true;
+                    self.active.push(id);
+                }
             }
         }
-    }
-
-    /// Room for `count` records, rewriting every record and every instance's
-    /// shader data when the buffers grow.
-    fn reserve(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        count: usize,
-    ) -> Result<(), SceneError> {
-        if self.objects.reserve(device, count)? {
-            for (id, instance) in self.slots.iter() {
-                self.objects.write(queue, id.index(), &instance.record());
-                self.objects
-                    .write_shader_data(queue, id.index(), &instance.shader_record());
-            }
-        }
-        Ok(())
     }
 
     /// Places the caster bounds of the static instances of `model` (`id`)
@@ -377,18 +449,15 @@ impl Instances {
     /// Moves the render origin by `by` (`Scene::move_origin`): each
     /// instance's pose and the pose its motion is measured from, so a
     /// static instance still writes no motion and a moving one the same, a
-    /// static instance's caster bounds, every object record in one write,
-    /// and each rigid instance's ray entry. The write zeroes the records of
-    /// removed indices below the highest live one, which no draw or ray
-    /// reads until an instance reuses the index and writes its own.
+    /// static instance's caster bounds, every object record, which the next
+    /// frame uploads in one write, and each rigid instance's ray entry. An
+    /// instance's settledness does not change: its poses all move alike.
     pub fn move_origin(
         &mut self,
-        queue: &wgpu::Queue,
         by: Vec3,
         models: &super::models::Models,
         rays: &mut RayInstances,
     ) {
-        let mut records = Vec::new();
         for (id, instance) in self.slots.iter_mut() {
             instance.state.pose = translated(instance.state.pose, by);
             if let Some((pose, _)) = &mut instance.drawn {
@@ -403,53 +472,72 @@ impl Instances {
                 .expect("an instance's model lives");
             instance.pose_casters(model);
             rays.set(id.index(), model.ray, instance.state.pose);
-            if records.len() <= id.index() {
-                records.resize(id.index() + 1, bytemuck::Zeroable::zeroed());
-            }
-            records[id.index()] = instance.record();
+            self.objects.set(id.index(), &instance.record());
         }
-        self.objects.write_all(queue, &records);
     }
 
     /// Commits a submitted frame, as it drew each instance it drew
     /// (`prepare_frame`): its pose and model become where it was drawn
     /// while it was visible, which a moving instance's motion is measured
     /// from, its deformation the one its motion is measured from, and its
-    /// motion is measured from, and its shader data the one its shaders'
-    /// motion is. The view-wide changes and shader-data edits made before the
-    /// frame began are retired. An instance added since commits nothing,
-    /// and edits made since stay for the next frame.
-    pub fn finish_frame(&mut self) {
+    /// shader data the one its shaders' motion is. The view-wide changes
+    /// and shader-data edits made before the frame began are retired. An
+    /// instance added since commits nothing, and edits made since stay for
+    /// the next frame. Only the active instances drew anything to commit:
+    /// a settled one's commit would change nothing. Those that settle with
+    /// it leave the active set; `models` gives the deforming ones' rigs.
+    pub fn finish_frame(&mut self, models: &super::models::Models) {
         self.rigid[COMMITTED] = self.rigid[RENDERED];
         self.shader_edits.drain(..self.shader_edits_rendered);
         self.shader_edits_rendered = 0;
-        for (_, instance) in self.slots.iter_mut() {
-            let Some(shown) = instance.rendered.take() else {
-                continue;
+        let rendered = std::mem::take(&mut self.active_rendered);
+        let slots = &mut self.slots;
+        let mut position = 0;
+        self.active.retain(|&id| {
+            let at = position;
+            position += 1;
+            // Removed, its index perhaps another instance's.
+            let Some(instance) = slots.get_mut(id) else {
+                return false;
             };
-            // What the written records hold as previous, which a later
-            // write keeps current: a rewrite is due where it changes.
-            let shader_on_gpu = instance
-                .submitted_shader_data
-                .unwrap_or(instance.shader_data);
-            instance.shader_stale |= shader_on_gpu != shown.shader_data;
-            instance.submitted_shader_data = Some(shown.shader_data);
-            if let Some(deformation) = &mut instance.deformation {
-                deformation.finish(shown.visible);
+            if at >= rendered {
+                return true;
             }
-            let on_gpu = instance.previous_pose();
-            instance.drawn = shown.visible.then_some((shown.pose, shown.model));
-            instance.stale |= instance.previous_pose() != on_gpu;
-        }
+            if let Some(shown) = instance.rendered.take() {
+                // What the written records hold as previous, which a later
+                // write keeps current: a rewrite is due where it changes.
+                let shader_on_gpu = instance
+                    .submitted_shader_data
+                    .unwrap_or(instance.shader_data);
+                instance.shader_stale |= shader_on_gpu != shown.shader_data;
+                instance.submitted_shader_data = Some(shown.shader_data);
+                if let Some(deformation) = &mut instance.deformation {
+                    deformation.finish(shown.visible);
+                }
+                let on_gpu = instance.previous_pose();
+                instance.drawn = shown.visible.then_some((shown.pose, shown.model));
+                instance.stale |= instance.previous_pose() != on_gpu;
+            }
+            let rig = models
+                .slots
+                .get(instance.state.model)
+                .and_then(|model| model.deformation.as_ref());
+            instance.active = !instance.settled(rig);
+            instance.active
+        });
     }
 
-    /// Begins a frame: rewrites the records of moving instances not posed
-    /// since the last submitted frame, whose motion it ended, and of
-    /// deforming instances, whose deformed vertices this frame shows, and
-    /// the shader data of instances whose data the last submitted frame
-    /// changed, replaces `work` with the deformations the frame writes,
-    /// and records what the frame draws of each instance, with the rigid
-    /// changes and shader-data edits made so far, for `finish_frame`.
+    /// Begins a frame for the active instances (`active`): rewrites the
+    /// records of moving instances not posed since the last submitted
+    /// frame, whose motion it ended, and of deforming instances, whose
+    /// deformed vertices this frame shows, and the shader data of instances
+    /// whose data the last submitted frame changed, replaces `work` with
+    /// the deformations the frame writes, and records what the frame draws
+    /// of each, with the rigid changes and shader-data edits made so far,
+    /// for `finish_frame`; then uploads every record and shader data set
+    /// since the last frame (`Objects::upload`). A settled instance's
+    /// record, deformation and drawn pose already hold what this would
+    /// write, so it is passed by.
     pub fn prepare_frame(
         &mut self,
         queue: &wgpu::Queue,
@@ -459,7 +547,17 @@ impl Instances {
         work.clear();
         self.rigid[RENDERED] = self.rigid[RAISED];
         self.shader_edits_rendered = self.shader_edits.len();
-        for (id, instance) in self.slots.iter_mut() {
+        self.active_rendered = self.active.len();
+        let Self {
+            slots,
+            objects,
+            active,
+            ..
+        } = self;
+        for &id in active.iter() {
+            let Some(instance) = slots.get_mut(id) else {
+                continue;
+            };
             let deforms = if let Some(deformation) = &mut instance.deformation {
                 let model = models.slots.get(instance.state.model);
                 let model = model.and_then(|model| model.deformation.as_ref());
@@ -470,12 +568,11 @@ impl Instances {
             };
             if instance.stale || deforms {
                 instance.stale = false;
-                self.objects.write(queue, id.index(), &instance.record());
+                objects.set(id.index(), &instance.record());
             }
             if instance.shader_stale {
                 instance.shader_stale = false;
-                self.objects
-                    .write_shader_data(queue, id.index(), &instance.shader_record());
+                objects.set_shader_data(id.index(), &instance.shader_record());
             }
             instance.rendered = Some(Shown {
                 pose: instance.state.pose,
@@ -484,6 +581,13 @@ impl Instances {
                 shader_data: instance.shader_data,
             });
         }
+        objects.upload(queue);
+    }
+
+    /// The active instances, which tests count.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub fn active(&self) -> usize {
+        self.active.len()
     }
 }
 
@@ -509,7 +613,7 @@ impl Scene {
         let reserved = self
             .ray_instances
             .reserve(device, queue, &mut self.rays, count, mobility, kind_count)
-            .and_then(|_| self.instances.reserve(device, queue, count))
+            .and_then(|_| self.instances.objects.reserve(device, count))
             .and_then(|_| {
                 let model = self.models.get(state.model)?;
                 model
@@ -551,18 +655,25 @@ impl Scene {
             .slots
             .insert(Instance::new(state, mobility, model, deformation));
         self.instances.counts[kind(mobility)] += 1;
-        self.write_instance(queue, id);
+        if mobility == Mobility::Moving {
+            let moving = &mut self.instances.moving;
+            let at = moving.partition_point(|other| other.index() < id.index());
+            moving.insert(at, id);
+        }
+        self.instances.list(state.model, id);
+        self.write_instance(id);
         // Its index may be a removed instance's.
-        self.instances.write_shader_data(queue, id);
+        self.instances.write_shader_data(id);
+        self.instances.activate(id);
         // An appearance writes no motion (M-5): its footprint marks it.
         self.footprint_stands(id);
         Ok(id)
     }
 
-    /// Writes instance `id`'s object record and its ray entry, which the
+    /// Sets instance `id`'s object record and its ray entry, which the
     /// hardware path reads for a deforming instance too.
-    fn write_instance(&mut self, queue: &wgpu::Queue, id: InstanceId) {
-        self.instances.write(queue, id);
+    fn write_instance(&mut self, id: InstanceId) {
+        self.instances.write(id);
         let instance = self.instances.slots.get(id).expect("a live instance");
         let (ray, pose) = (
             self.drawn_model(instance.state.model).ray,
@@ -592,7 +703,7 @@ impl Scene {
     /// rigid model with a deforming one: remove and add it instead.
     pub fn set_instance(
         &mut self,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         id: InstanceId,
         state: InstanceState,
     ) -> Result<(), SceneError> {
@@ -633,6 +744,8 @@ impl Scene {
         if previous != state.model {
             self.models.get_mut(previous)?.instances -= 1;
             self.models.get_mut(state.model)?.instances += 1;
+            self.instances.unlist(previous, id);
+            self.instances.list(state.model, id);
         }
         let before = self.shaded_bounds(self.models.get(previous)?);
         let after = self.shaded_bounds(self.models.get(state.model)?);
@@ -660,7 +773,8 @@ impl Scene {
         if placed {
             instance.pose_casters(self.models.get(state.model)?);
         }
-        self.write_instance(queue, id);
+        self.write_instance(id);
+        self.instances.activate(id);
         if unmoving {
             self.footprint_stands(id);
         } else if !state.visible {
@@ -690,6 +804,10 @@ impl Scene {
             .expect("an instance's model lives");
         model.instances -= 1;
         self.instances.counts[kind(instance.mobility)] -= 1;
+        if instance.mobility == Mobility::Moving {
+            self.instances.moving.retain(|&moving| moving != id);
+        }
+        self.instances.unlist(instance.state.model, id);
         if instance.mobility == Mobility::Static {
             self.static_edits
                 .record(posed_bounds(shaded, instance.state.pose));
@@ -705,7 +823,7 @@ impl Scene {
     /// finite `0..=65504` range, retaining the instance's previous cube.
     pub fn set_instance_baked_irradiance(
         &mut self,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         id: InstanceId,
         cube: AmbientCube,
     ) -> Result<(), SceneError> {
@@ -724,7 +842,7 @@ impl Scene {
         instance.baked_irradiance = cube;
         self.instances
             .objects
-            .write_baked_irradiance(queue, id.index(), cube);
+            .set_baked_irradiance(id.index(), cube);
         Ok(())
     }
 
@@ -755,7 +873,7 @@ impl Scene {
     /// device cannot hold; either leaves the instance as it was.
     pub fn set_instance_material_override(
         &mut self,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         id: InstanceId,
         override_: Option<MaterialOverride>,
     ) -> Result<(), SceneError> {
@@ -798,7 +916,7 @@ impl Scene {
         if seen_by_rays {
             self.edited();
         }
-        self.instances.write(queue, id);
+        self.instances.write(id);
         // Its shading changed where it stands still (M-23).
         self.footprint_stands(id);
         Ok(())
