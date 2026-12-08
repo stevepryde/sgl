@@ -3295,8 +3295,9 @@ fn local_soft_shadows_are_temporally_invariant_across_frames() {
     );
 }
 
-// Guards the perspective `blocker >= 0.5 * receiver` condition on the local
-// soft-shadow pre-check's shadowed early-out: when a caster lies closer to the
+// Guards the local soft-shadow pre-check's shadowed early-out, which holds
+// only where the taps at the capped penumbra's reach are dark too (D-171;
+// a blocker-distance condition before it): when a caster lies closer to the
 // light than halfway (1 m below a light 4 m above the floor, radius 0.2 m),
 // the penumbra (0.2 * 3 / 1 = 0.6 m) is 3x wider than the search disc (0.2 m).
 // At x = -0.30 m (outside the 0.2 m search disc, so all 9 pre-check taps are
@@ -3346,7 +3347,7 @@ fn local_soft_pcss_perspective_close_blocker_wide_penumbra_not_clipped() {
 }
 
 // Guards the multi-caster contact-hardening blocker ratio (f^2 weighting),
-// the 5-tap depth-verified shadowed early-out, the regular-octagon precheck,
+// the shadowed early-out at the capped penumbra's reach, the regular-octagon precheck,
 // and the wide-penumbra antipodal Vogel expansion + Hilbert-golden rotation:
 // A close fixture blocker (0.365 m below a light of radius 0.18 m at y = 0.20 m)
 // sits over a wider plinth (y = -1.25 m) whose edge projects 0.12 m past the
@@ -3526,5 +3527,270 @@ fn local_soft_lit_precheck_boundary_has_no_rotational_stipple_or_cliff() {
             );
             prev_mean = mean;
         }
+    }
+}
+
+/// A point light of `radius` metres 4 m above the floor at the origin.
+fn point_above(radius: f32) -> Light {
+    Light {
+        shape: LightShape::Point { radius },
+        ..point(Vec3::new(0., 4., 0.), 9.)
+    }
+}
+
+/// `spot_profile` for any `light` above the floor: its mean visibility at
+/// points `offsets` metres across the shadow of an edge `height` metres
+/// above the floor, as a camera `back` metres behind the origin sees it,
+/// with soft shadows on where `soft`.
+fn light_profile(
+    soft: bool,
+    light: Light,
+    height: f32,
+    back: f32,
+    offsets: &[f32],
+) -> Option<Vec<f32>> {
+    let mut harness = soft_harness(soft)?;
+    let (mut scene, _) = scene(
+        &harness,
+        edge_world(height, glam::Quat::IDENTITY, Vec3::ZERO),
+    );
+    let (device, queue) = (harness.device.clone(), harness.queue.clone());
+    let light = scene.add_light(&device, &queue, light).unwrap();
+    let eye = Vec3::Z * back;
+    let mut input = soft_input();
+    input.camera.view = Mat4::from_translation(-eye);
+    input.camera.eye = eye;
+    harness.frame(&mut scene, &input);
+    let receivers: Vec<_> = offsets.iter().map(|&x| Vec3::new(x, 0., 0.)).collect();
+    Some(harness.mean_visibility(light, &receivers))
+}
+
+// A caster far nearer its light than its receiver keeps its whole capped
+// penumbra, and is fully dark only beyond it (#1050). Plausible defects of
+// the full-shadow rule: returning 0 wherever the search disc is dark, which
+// cuts the penumbra off at the light's radius from the hard edge; its
+// further taps placed nearer than the widest filter, compared at the wrong
+// depth or clamped onto dark texels, which cuts its tail off in a step; or
+// never dark, leaving a residue in the umbra. The fixture: lights of radius
+// 0.2 m 4 m above the floor and an edge 0.3 m below them (0.075 of the way
+// to the floor), whose hard shadow edge lies beneath the lights. On the
+// shadowed side, beyond the 0.2 m search disc, every search tap finds the
+// caster, so the filter is the capped disc of 2.25 x 0.2 = 0.45 m (the cap
+// 144522b9 states). The oracles there:
+// - analytic: 0.25 m in, a disc of radius 0.45 m is lit over the segment
+//   beyond a chord at u = 0.25 / 0.45, 0.5 - (u sqrt(1 - u^2) + asin u) / pi
+//   = 0.165, which the 16-tap disc matches within D-149's 0.06;
+// - continuity: across steps of 0.025 m the mean never rises (but for 0.02
+//   of noise) and never falls by more than 0.064, twice the disc's steepest
+//   fall there (2 sqrt(1 - u^2) / (pi 0.45) = 1.27 per metre at u = 0.44),
+//   where a cut-off tail steps by the 0.1 to 0.2 it removes;
+// - full shadow: from 0.5 m in, past the disc's 0.45 m and a texel of the
+//   maps (under 2 cm), every pixel reads exactly 0.
+#[test]
+fn a_close_casters_capped_penumbra_is_whole_to_its_reach_and_dark_beyond() {
+    let Some(mut harness) = soft_harness(true) else {
+        return;
+    };
+    let (mut scene, _) = scene(&harness, edge_world(3.7, glam::Quat::IDENTITY, Vec3::ZERO));
+    let (device, queue) = (harness.device.clone(), harness.queue.clone());
+    let radius = 0.2_f32;
+    let reach = 2.25 * radius;
+    let spot = scene
+        .add_light(&device, &queue, spot_above(radius))
+        .unwrap();
+    let point_light = scene
+        .add_light(&device, &queue, point_above(radius))
+        .unwrap();
+    harness.frame(&mut scene, &soft_input());
+    const STEP: f32 = 0.025;
+    const BLOCK: u32 = 16;
+    let depths: Vec<f32> = (0..17).map(|i| 0.2 + i as f32 * STEP).collect();
+    let queries: Vec<_> = depths
+        .iter()
+        .flat_map(|&depth| {
+            (0..BLOCK * BLOCK).map(move |i| {
+                (
+                    Vec3::new(-depth, 0., 0.),
+                    Vec3::ZERO,
+                    [i % BLOCK, i / BLOCK],
+                )
+            })
+        })
+        .collect();
+    let lit_segment = |depth: f32| {
+        let u = depth / reach;
+        0.5 - (u * (1. - u * u).sqrt() + u.asin()) / std::f32::consts::PI
+    };
+    for (label, light) in [("spot", spot), ("point", point_light)] {
+        let samples = harness.pixel_visibility(light, &queries, Seen::Camera, Side::Own);
+        let blocks: Vec<_> = samples.chunks((BLOCK * BLOCK) as usize).collect();
+        let means: Vec<f32> = blocks
+            .iter()
+            .map(|block| block.iter().sum::<f32>() / block.len() as f32)
+            .collect();
+        let partial = means[2];
+        assert!(
+            (partial - lit_segment(depths[2])).abs() < 0.06,
+            "{label}: {partial} at {} m into the shadow, where the capped disc is lit over {}: {means:?}",
+            depths[2],
+            lit_segment(depths[2])
+        );
+        for (pair, depth) in means.windows(2).zip(&depths[1..]) {
+            assert!(
+                pair[1] <= pair[0] + 0.02 && pair[0] - pair[1] <= 0.064,
+                "{label}: a step from {} to {} at {depth} m into the shadow: {means:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        for (block, &depth) in blocks.iter().zip(&depths) {
+            if depth >= 0.5 {
+                let most = block.iter().copied().fold(0f32, f32::max);
+                assert!(
+                    most == 0.,
+                    "{label}: {most} at {depth} m into the shadow, beyond the filter's {reach} m"
+                );
+            }
+        }
+    }
+}
+
+// The full-shadow rule does not depend on a cube's faces (#1050). Plausible
+// defects: its taps at the filter's reach looked up in the receiver's face
+// alone (past its edge they clamp to it), or at the receiver's depth in
+// another face's measure, so a shadow whose lit side lies in the next face
+// reads fully dark near the faces' edge, or one in a face not drawn reads
+// dark. The oracle is equivalence by rotation, as
+// `a_cube_shadow_does_not_depend_on_its_faces`: the close caster's fixture
+// above (an edge 0.3 m below a point light of radius 0.2 m, 4 m above the
+// floor) observed across its capped penumbra's dark side where the
+// receivers lie at the centre of the light's downward face, and with the
+// whole arrangement turned 45 degrees about the light so they straddle the
+// edge between two faces: the profiles agree within 0.08 (one tap of
+// sixteen, and rounding), and hold the partial light the rule must keep.
+#[test]
+fn a_close_casters_capped_penumbra_does_not_depend_on_a_cubes_faces() {
+    let light_position = Vec3::new(0., 4., 0.);
+    let offsets = [-0.6, -0.45, -0.35, -0.25, -0.15, 0.];
+    let profile = |turn: glam::Quat| {
+        let mut harness = soft_harness(true)?;
+        let (mut scene, _) = scene(&harness, edge_world(3.7, turn, light_position));
+        let (device, queue) = (harness.device.clone(), harness.queue.clone());
+        let light = scene.add_light(&device, &queue, point_above(0.2)).unwrap();
+        harness.frame(&mut scene, &soft_input());
+        let receivers: Vec<_> = offsets
+            .iter()
+            .map(|&x| light_position + turn * (Vec3::new(x, 0., 0.) - light_position))
+            .collect();
+        Some(harness.mean_visibility(light, &receivers))
+    };
+    let (Some(centred), Some(straddling)) = (
+        profile(glam::Quat::IDENTITY),
+        profile(glam::Quat::from_rotation_z(45f32.to_radians())),
+    ) else {
+        return;
+    };
+    assert!(
+        centred[0] == 0. && (0.05..0.4).contains(&centred[3]),
+        "the receivers cross the capped penumbra's dark side: {centred:?}"
+    );
+    for (offset, (centred, straddling)) in offsets.iter().zip(centred.iter().zip(&straddling)) {
+        assert!(
+            (centred - straddling).abs() < 0.08,
+            "{offset} m across the edge: {centred} at a face's centre, {straddling} across a face's edge"
+        );
+    }
+}
+
+// A penumbra that cannot pass the fixed filter's radius is the fixed
+// filter (#1050). Plausible defects: the soft filter's pre-check returning
+// its 0 or 1 where the fixed kernel, wider than the search disc, still
+// holds partial light, so a small light's shadow edge is harder with soft
+// shadows on than off; or the rule comparing the wrong radii, so it takes
+// the fixed filter from a light whose penumbra does pass it. The oracle is
+// the contract's equivalence: lights of radius 5 mm, 4 m above the floor,
+// cast from an edge 1 m below them a capped penumbra of 2.25 x 5 mm = 1.1
+// cm, inside the fixed filter's 1.9 texels of at least 1 cm each, so their
+// visibility with the setting on equals the setting off at the same pixels,
+// across the fixed kernel's partial light; lights of radius 0.2 m there,
+// whose penumbra is 45 cm, differ from the fixed filter 0.3 m into the
+// shadow, as `local_soft_pcss_perspective_close_blocker_wide_penumbra_not_clipped`
+// requires.
+#[test]
+fn a_penumbra_within_the_fixed_filter_is_the_fixed_filter() {
+    let offsets = [-0.3, -0.03, -0.02, -0.01, 0., 0.01, 0.02, 0.03];
+    for (label, light) in [
+        ("spot", spot_above as fn(f32) -> Light),
+        ("point", point_above),
+    ] {
+        let profile = |soft, radius| light_profile(soft, light(radius), 3., 0., &offsets);
+        let (Some(small_on), Some(small_off), Some(large_on)) = (
+            profile(true, 0.005),
+            profile(false, 0.005),
+            profile(true, 0.2),
+        ) else {
+            return;
+        };
+        assert!(
+            small_off[1..]
+                .iter()
+                .filter(|v| (0.05..0.95).contains(*v))
+                .count()
+                >= 2,
+            "{label}: the receivers cross the fixed kernel's partial light: {small_off:?}"
+        );
+        for (offset, (on, off)) in offsets.iter().zip(small_on.iter().zip(&small_off)) {
+            assert!(
+                (on - off).abs() < 1e-5,
+                "{label}, {offset} m across the edge: {on} with soft shadows, {off} without"
+            );
+        }
+        assert!(
+            small_off[0] < 0.01 && large_on[0] > 0.05,
+            "{label}: 0.3 m into the shadow a 0.2 m light's penumbra reads {}, the fixed filter {}",
+            large_on[0],
+            small_off[0]
+        );
+    }
+}
+
+// A light in one of the atlas's small slots keeps the fixed filter (#1050).
+// Plausible defects: the rule reading the atlas's size for the face's, so
+// every light or none loses the soft filter; or taking the soft filter in a
+// slot the rule names. The oracle is the contract's equivalence and its
+// converse on one fixture: a point light of radius 0.2 m reaching 9 m, 4 m
+// above the floor, and an edge 1 m below it. Seen from the origin its
+// coverage takes the largest slot, 512 texels, and 0.3 m into the shadow
+// its penumbra holds partial light the fixed filter does not
+// (`local_soft_pcss_perspective_close_blocker_wide_penumbra_not_clipped`).
+// Seen from 300 m its 18 m reach covers 18 / (1.09 x 300) = 0.055 of the
+// view's half extents, which asks for 0.055 x 2048 = 113 texels: a
+// 128-texel slot (`Atlas::update`), where its visibility with soft shadows
+// on equals the setting off at every receiver.
+#[test]
+fn a_light_in_a_small_slot_keeps_the_fixed_filter() {
+    let offsets = [-0.6, -0.3, -0.15, 0., 0.15, 0.3, 0.6];
+    let profile = |soft, back| light_profile(soft, point_above(0.2), 3., back, &offsets);
+    let (Some(near_on), Some(near_off), Some(far_on), Some(far_off)) = (
+        profile(true, 0.),
+        profile(false, 0.),
+        profile(true, 300.),
+        profile(false, 300.),
+    ) else {
+        return;
+    };
+    assert!(
+        near_on[1] > 0.05 && near_off[1] < 0.01,
+        "in the largest slot the soft filter widens the penumbra: {near_on:?} against {near_off:?}"
+    );
+    assert!(
+        far_off[0] < 0.01 && far_off[6] > 0.99,
+        "the receivers cross the edge's shadow in the small slot: {far_off:?}"
+    );
+    for (offset, (on, off)) in offsets.iter().zip(far_on.iter().zip(&far_off)) {
+        assert!(
+            (on - off).abs() < 1e-5,
+            "{offset} m across the edge in a 128-texel slot: {on} with soft shadows, {off} without"
+        );
     }
 }

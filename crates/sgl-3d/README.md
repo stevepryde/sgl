@@ -1279,7 +1279,12 @@ disc rotated by static spatial IGN: the penumbra is the radius times
 receiver, as Godot, Bevy and Filament search, falling back to Castaño's
 Gaussian where no wider penumbra applies. A caster nearer the light
 than half way to the receiver casts a wider penumbra than that search
-reaches, so its lit side is cut off about the radius from the hard edge. A spot's taps lie on its face; a point light's lie across the
+reaches, so its lit side is cut off about the radius from the hard edge. No
+penumbra is wider than 2.25 times the radius at the receiver: where the
+search disc and four more taps at that reach are all dark, the shadow is full
+without the search; and a light whose reach lies within the fixed filter's
+radius, or whose faces are at most 128 texels across (the atlas's two
+smallest slot sizes), keeps the fixed filter (D-171). A spot's taps lie on its face; a point light's lie across the
 direction to it, each in the cube face it falls in, so a shadow is the same
 across a face's edge. Either's taps are compared at the depth the
 receiver's plane has where they land, no steeper than 10 m toward the

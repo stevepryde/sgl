@@ -205,11 +205,6 @@ fn sample_shadow_map_castano_thirteen_sized(shadow_map:texture_depth_2d_array,co
  return sum*(1.0/144.0);
 }
 
-fn sample_shadow_map_castano_thirteen(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,array_index:i32,bounds:vec4<f32>)->f32 {
- let shadow_map_size=vec2<f32>(textureDimensions(shadow_map));
- return sample_shadow_map_castano_thirteen_sized(shadow_map,comparison,light_local,depth,array_index,bounds,shadow_map_size,1.0/shadow_map_size);
-}
-
 fn map(min1:f32,max1:f32,min2:f32,max2:f32,value:f32)->f32 {
  return min2+(value-min1)*(max2-min2)/(max1-min1);
 }
@@ -306,12 +301,18 @@ fn sample_shadow_map_vogel(shadow_map:texture_depth_2d_array,comparison:sampler_
 }
 
 // Fixed shadow-map lookup for `shadow_filtering`: one hardware 2x2 tap at Low
-// (or zero shadow softness), else Castano '13's static 9-tap Gaussian kernel.
-fn sample_shadow_map(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,array_index:i32,bounds:vec4<f32>,shadow_filtering:u32)->f32 {
+// (or zero shadow softness), else Castano '13's static 9-tap Gaussian kernel,
+// on a map of `shadow_map_size` texels.
+fn sample_shadow_map_sized(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,array_index:i32,bounds:vec4<f32>,shadow_filtering:u32,shadow_map_size:vec2<f32>,inv_shadow_map_size:vec2<f32>)->f32 {
  if shadow_filtering==SHADOW_FILTER_HARDWARE_2X2 || frame.shadow_softness<=0.0 {
   return sample_shadow_map_hardware(shadow_map,comparison,light_local,depth,array_index,bounds);
  }
- return sample_shadow_map_castano_thirteen(shadow_map,comparison,light_local,depth,array_index,bounds);
+ return sample_shadow_map_castano_thirteen_sized(shadow_map,comparison,light_local,depth,array_index,bounds,shadow_map_size,inv_shadow_map_size);
+}
+
+fn sample_shadow_map(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,array_index:i32,bounds:vec4<f32>,shadow_filtering:u32)->f32 {
+ let shadow_map_size=vec2<f32>(textureDimensions(shadow_map));
+ return sample_shadow_map_sized(shadow_map,comparison,light_local,depth,array_index,bounds,shadow_filtering,shadow_map_size,1.0/shadow_map_size);
 }
 
 // The soft filter's rule (contact-hardening PCSS with a fixed-kernel floor):
@@ -459,6 +460,21 @@ fn shadow_soft_precheck(shadow_map:texture_depth_2d_array,comparison:sampler_com
   return -1.0;
  }
  return 0.0;
+}
+
+// Whether the four hardware 2x2 PCF taps `reach` from `light_local` along
+// the rotation's axes are all occluded, compared as the pre-check's are.
+// Where the pre-check finds the search disc dark, a perspective map's soft
+// filter asks this at the widest its filter can be (local_shadow.wgsl's
+// capped penumbra) before it returns full shadow. It stops at the first lit
+// tap.
+fn shadow_soft_reach_dark(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,slope:vec2<f32>,array_index:i32,bounds:vec4<f32>,rotation:mat2x2<f32>,reach:vec2<f32>)->bool {
+ let r0=rotation[0]*reach;
+ let r1=rotation[1]*reach;
+ return sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,r0,depth,slope,array_index,bounds)<=0.0
+  && sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,-r0,depth,slope,array_index,bounds)<=0.0
+  && sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,r1,depth,slope,array_index,bounds)<=0.0
+  && sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,-r1,depth,slope,array_index,bounds)<=0.0;
 }
 
 // The soft filter's blocker test at one tap with hoisted map dimensions: the

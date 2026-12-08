@@ -26,7 +26,7 @@ use scenario::rig::{Dump, HALF_STEP, Rig, gpu};
 use sgl_3d::asset::{Asset, CpuMesh, Image as Picture, Material, Vertex};
 use sgl_3d::diagnostics::DiagnosticTarget;
 use sgl_3d::glam::{Vec2, Vec3};
-use sgl_3d::settings::Antialiasing;
+use sgl_3d::settings::{Antialiasing, SoftShadows};
 use sgl_3d::{Decal, DecalImageId, FogVolume, Light, LightCookie, LightId, LightShape};
 
 /// The camera's lens: a vertical field of view whose half-angle's tangent
@@ -222,6 +222,11 @@ fn wall_region(includes: impl Fn(Vec3) -> bool) -> Region {
 fn in_cone(point: Vec3) -> bool {
     let depth = SPOT.z - point.z;
     (point - SPOT).truncate().length() < 0.9 * depth * INNER.tan()
+}
+
+/// The wall points well inside the cone.
+fn in_cone_region() -> Region {
+    wall_region(in_cone)
 }
 
 /// The wall points well inside the cone and more than `margin` metres
@@ -625,6 +630,94 @@ fn a_cookie_leaves_other_lights_and_its_shadow_alone() {
     assert_lit(&dark, &black(), &near_other.and(&unlit), "the second light");
     assert_agrees(&with, &without, &lit, "the white half, shadow and all");
     assert_agrees(&with, &dark, &unlit, "the black half, the second light's");
+}
+
+// Plausible defects, now that a light takes its cookie before its shadow
+// (#1050): a cookied light's shadow skipped or replaced where its image is
+// not black, the soft filter's among them; or its shadow's lookup deciding
+// what the cookie scales, so a shadow lying across the image's split
+// darkens or lights the wrong half. The oracle is the contract's
+// independence with the soft filter running: a split cookie on a shadowed
+// spot of radius 0.1 m, and a card 1 m from it, 0.3 m above its axis, whose
+// shadow on the wall (four times as far out and as wide: 1.2 m across,
+// centred 1.2 m above the axis) lies across the split with a penumbra
+// 0.3 m wide each side. Over the white half the frame equals the spot's
+// without a cookie, shadow and penumbra and all; over the black half it
+// equals the frame with the spot off, inside the shadow and outside it.
+#[test]
+fn a_shadow_across_a_cookie_s_split_darkens_its_white_half_alone() {
+    let card = quad(Vec3::new(0., 0.3, -3.), Vec2::splat(0.15));
+    let shadowed = |cookie| Light {
+        casts_shadow: true,
+        shape: LightShape::Spot {
+            direction: Vec3::NEG_Z,
+            inner_angle: INNER,
+            outer_angle: OUTER,
+            radius: 0.1,
+        },
+        ..spot(cookie, Vec3::Y)
+    };
+    let Some(mut stage) = Stage::new(vec![wall_mesh(), card], shadowed(None)) else {
+        return;
+    };
+    stage.rig.views[0].settings.soft_shadows = SoftShadows::On;
+    let without = stage.shot(shadowed(None));
+    let dark = stage.shot(off(shadowed(None)));
+    let image = stage.image(split());
+    let with = stage.shot(shadowed(Some(image)));
+    let dump = Dump::new("a_shadow_across_a_cookie_s_split_darkens_its_white_half_alone");
+    dump.image("without", &without);
+    dump.image("off", &dark);
+    dump.image("split", &with);
+    let margin = split_margin();
+    let (lit, unlit) = (half(true, margin), half(false, margin));
+    // The fixture holds what the oracle needs: the uncookied spot's shadow
+    // in both halves (its umbra above the card as the camera sees it,
+    // darker than half each half's light beside it), a penumbra between
+    // them in the white half, and the spot's light across the black half
+    // for the cookie to take away.
+    let mean = |image: &Image, region: &Region| {
+        region.iter().map(|pixel| image.value(pixel)).sum::<f32>() / region.len() as f32
+    };
+    let umbra = |sign: f32| {
+        wall_region(move |point| {
+            (0.15..0.4).contains(&(sign * point.x)) && (1.1..1.5).contains(&point.y)
+        })
+    };
+    let beside =
+        |sign: f32| wall_region(move |point| sign * point.x > 1.1 && (1.1..1.5).contains(&point.y));
+    for sign in [-1., 1.] {
+        assert!(
+            mean(&without, &umbra(sign))
+                < 0.5 * mean(&without, &beside(sign).and(&in_cone_region())),
+            "no shadow {sign} of the split"
+        );
+    }
+    let penumbra =
+        wall_region(|point| (0.5..0.7).contains(&point.x) && (1.1..1.5).contains(&point.y));
+    let partial = mean(&without, &penumbra) / mean(&without, &beside(1.).and(&in_cone_region()));
+    assert!(
+        (0.1..0.9).contains(&partial),
+        "no penumbra in the white half: {partial} of its light"
+    );
+    assert_lit(
+        &without,
+        &dark,
+        &beside(-1.).and(&unlit),
+        "the spot's light in the black half",
+    );
+    assert_agrees(
+        &with,
+        &without,
+        &lit,
+        "the white half, shadow and penumbra and all",
+    );
+    assert_agrees(
+        &with,
+        &dark,
+        &unlit,
+        "the black half, inside the shadow and outside it",
+    );
 }
 
 // Plausible defect: a light's record left naming its cookie's place in an

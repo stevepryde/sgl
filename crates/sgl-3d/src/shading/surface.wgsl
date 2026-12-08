@@ -876,10 +876,14 @@ fn shade_lit(s:Surface,context:ShadeContext)->Shaded {
   if takes_baked_lights(s.baked,s.lightmap_uv,s.moving) {
    end+=lights.baked;
   }
-  for (var at=lights.first;at<end;at++) {
-   let light=scene_light_sample(cluster_item(at),s.position,n,coat_n,s.geometry_normal,context.pixel,context.receiver,transmits,back,0.,context.position_dx,context.position_dy);
-   if light.visibility>0. || light.transmitted_visibility>0. {
-    color+=surface_direct_light(s,reflectance,light);
+  if lights.first<end {
+   // What the lights' shadow lookups share at this pixel, found once.
+   let shadow_pixel=local_shadow_pixel(context.pixel,context.receiver);
+   for (var at=lights.first;at<end;at++) {
+    let light=scene_light_sample_at(cluster_item(at),s.position,n,coat_n,s.geometry_normal,context.pixel,context.receiver,transmits,back,0.,context.position_dx,context.position_dy,shadow_pixel);
+    if light.visibility>0. || light.transmitted_visibility>0. {
+     color+=surface_direct_light(s,reflectance,light);
+    }
    }
   }
  }
