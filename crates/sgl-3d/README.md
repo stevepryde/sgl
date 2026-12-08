@@ -3472,9 +3472,8 @@ stage (each stage's documentation lists its own), are:
 - depth of field: `depth of field`;
 - motion blur: `motion blur`;
 - post: `bloom`, `SMAA` and `tone map`;
-- DiligentFX's post-effect context, for TAA and Crystal: `DiligentFX inputs`
-  and `DiligentFX reprojected depth`, and while Crystal runs
-  `DiligentFX blue noise`.
+- DiligentFX's post-effect context, for TAA and Crystal: `DiligentFX inputs`,
+  and while Crystal runs `DiligentFX blue noise`.
 
 Inactive work reports nothing.
 

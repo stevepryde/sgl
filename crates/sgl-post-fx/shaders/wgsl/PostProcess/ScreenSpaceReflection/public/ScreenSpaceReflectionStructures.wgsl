@@ -98,4 +98,29 @@ struct ScreenSpaceReflectionAttribs
     AlphaInterpolation: f32,
 }
 
+// PROVENANCE.md DFX-70: the mips of the depth hierarchy, its top mip SSR_DEPTH_HIERARCHY_MAX_MIP
+// (src/screen_space_reflection.rs).
+#define SSR_DEPTH_HIERARCHY_MIPS 7
+
+// PROVENANCE.md DFX-70: the constant buffer the host writes (SsrConstants,
+// src/screen_space_reflection.rs): the attributes, which a pass that reads them alone binds as
+// ScreenSpaceReflectionAttribs, and what the host computes from them and the frame's size once
+// rather than at each pixel.
+struct SSRConstants
+{
+    Attribs: ScreenSpaceReflectionAttribs,
+    // Per mip of the depth hierarchy: its size in texels (max(1, size >> mip), DFX-54) and that
+    // size's reciprocal.
+    DepthHierarchyMips: array<vec4<f32>, SSR_DEPTH_HIERARCHY_MIPS>,
+    // The bilateral cleanup's spatial weights exp(-0.5 r^2 / Sigma^2), Sigma its
+    // BilateralCleanupSpatialSigmaFactor, at the squared tap distances r^2 its kernel of radius
+    // SSR_BILATERAL_MAX_RADIUS reaches, 0, 1, 2, 4, 5 and 8, in order.
+    BilateralSpatialWeights: array<vec4<f32>, 2>,
+    // DFX-52: the hierarchy's top mip.
+    DepthHierarchyTopMip: u32,
+    Padding0: u32,
+    Padding1: u32,
+    Padding2: u32,
+}
+
 #endif //_SCREEN_SPACE_REFLECTION_STRUCTURES_FXH_

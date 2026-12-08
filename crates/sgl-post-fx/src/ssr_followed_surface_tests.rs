@@ -81,7 +81,6 @@ pub(super) fn followed(
             &half(&f.motion),
         );
         context.prepare_resources(
-            device,
             &FrameDesc {
                 index,
                 width: SIZE[0],
@@ -97,12 +96,9 @@ pub(super) fn followed(
             device,
             queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &scene_depth,
             prev_depth_buffer_srv: &previous_depth,
-            curr_camera: Some(&current),
-            prev_camera: Some(&previous),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &current,
+            prev_camera: &previous,
         });
         let radiance = if index == 0 { f.history } else { f.current };
         let input: Vec<u8> = (0..SIZE[1])
@@ -381,7 +377,6 @@ fn a_sloped_glossy_receiver_keeps_its_history_under_raster_jitter() {
                     (&cam1, &cam0)
                 };
                 context.prepare_resources(
-                    &device,
                     &FrameDesc {
                         index,
                         width: SIZE[0],
@@ -397,12 +392,9 @@ fn a_sloped_glossy_receiver_keeps_its_history_under_raster_jitter() {
                     device: &device,
                     queue: &queue,
                     device_context: &mut encoder,
-                    curr_depth_buffer_srv: &scene_depth,
                     prev_depth_buffer_srv: &prev_depth,
-                    curr_camera: Some(curr_cam),
-                    prev_camera: Some(prev_cam),
-                    camera_attribs_cb: None,
-                    pass_timestamps: None,
+                    curr_camera: curr_cam,
+                    prev_camera: prev_cam,
                 });
                 let resources = ssr.resources.as_mut().unwrap();
                 resources.resolved_radiance = texels(

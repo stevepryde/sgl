@@ -142,7 +142,6 @@ fn trace_mirror_floor(
     );
     let mut ssr = ScreenSpaceReflection::new(device);
     context.prepare_resources(
-        device,
         &FrameDesc {
             index: 0,
             width: SIZE[0],
@@ -157,12 +156,9 @@ fn trace_mirror_floor(
         device,
         queue,
         device_context: &mut encoder,
-        curr_depth_buffer_srv: &scene_depth,
         prev_depth_buffer_srv: &previous_depth,
-        curr_camera: Some(&camera),
-        prev_camera: Some(&camera),
-        camera_attribs_cb: None,
-        pass_timestamps: None,
+        curr_camera: &camera,
+        prev_camera: &camera,
     });
     ssr.execute(&mut RenderAttributes {
         device,
@@ -611,7 +607,6 @@ fn trace_moving_wall(
         let mut encoder = device.create_command_encoder(&Default::default());
         let depth = depth_values(device, queue, &mut encoder, &depths);
         ctx.prepare_resources(
-            device,
             &FrameDesc {
                 index,
                 width: SIZE[0],
@@ -626,12 +621,9 @@ fn trace_moving_wall(
             device,
             queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &depth,
             prev_depth_buffer_srv: previous_depth.as_ref().unwrap_or(&depth),
-            curr_camera: Some(&current),
-            prev_camera: Some(&camera),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &current,
+            prev_camera: &camera,
         });
         ssr.execute(&mut RenderAttributes {
             device,
@@ -1022,7 +1014,6 @@ fn kept_bind_groups_follow_the_views_they_bind() {
     let mut frame = |ssr: &mut ScreenSpaceReflection, index: u32, color: &wgpu::TextureView| {
         let mut encoder = device.create_command_encoder(&Default::default());
         context.prepare_resources(
-            &device,
             &FrameDesc {
                 index,
                 width: SIZE[0],
@@ -1042,12 +1033,9 @@ fn kept_bind_groups_follow_the_views_they_bind() {
             device: &device,
             queue: &queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: current,
             prev_depth_buffer_srv: &depth_buffers[((index + 1) & 1) as usize],
-            curr_camera: Some(&camera),
-            prev_camera: Some(&camera),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &camera,
+            prev_camera: &camera,
         });
         ssr.execute(&mut RenderAttributes {
             device: &device,

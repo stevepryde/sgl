@@ -40,7 +40,8 @@ fn regression(@builtin(global_invocation_id) id: vec3<u32>) {
     let receiver_normal_ws = LoadNormalWS(vec2<i32>(origin.xy * 64.0));
     var valid = false;
     let hit = HierarchicalRaymarch(origin, direction, ray_dir_ws, vec2<f32>(64.0), 0, id.x, &valid);
-    let confidence = ValidateHit(hit, origin.xy, receiver_normal_ws, ray_dir_ws, vec2<f32>(64.0), g_SSRAttribs.DepthBufferThickness);
+    var surface_depth = 0.0;
+    let confidence = ValidateHit(hit, origin.xy, receiver_normal_ws, ray_dir_ws, vec2<f32>(64.0), g_SSR.Attribs.DepthBufferThickness, &surface_depth);
     results[id.x * 2u] = vec4<f32>(hit, select(0.0, 1.0, valid));
     let accepted = select(0.0, confidence, valid);
     let radiance = LoadRadiance(vec2<i32>(hit.xy * 64.0));
@@ -66,8 +67,21 @@ fn regression(@builtin(global_invocation_id) id: vec3<u32>) {
             usage: wgpu::BufferUsages::UNIFORM,
         })
     };
-    let camera = uniform(bytemuck::cast_slice(&[camera, camera]));
-    let attrs = uniform(bytemuck::bytes_of(&attrs));
+    let camera = uniform(bytemuck::bytes_of(
+        &sgl_post_fx::structures::FrameCameraAttribs::new(&camera, &camera),
+    ));
+    // The pass's SSRConstants (DFX-70): the attributes, then the depth
+    // hierarchy's seven mips of the 64 x 64 texture below (size and its
+    // reciprocal), the cleanup's weights, which tracing does not read, and
+    // the top mip.
+    let mut constants: Vec<u8> = bytemuck::bytes_of(&attrs).to_vec();
+    for mip in 0..7 {
+        let size = (64u32 >> mip) as f32;
+        constants.extend_from_slice(bytemuck::cast_slice(&[size, size, 1.0 / size, 1.0 / size]));
+    }
+    constants.extend_from_slice(&[0; 32]);
+    constants.extend_from_slice(bytemuck::cast_slice(&[6u32, 0, 0, 0]));
+    let attrs = uniform(&constants);
     let texture = |format, channels: usize, pixel: &[f32], levels: u32| {
         let data: Vec<f32> = (0..levels)
             .flat_map(|mip| {

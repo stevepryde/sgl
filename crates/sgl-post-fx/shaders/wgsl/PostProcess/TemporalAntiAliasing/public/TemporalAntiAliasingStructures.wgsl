@@ -61,8 +61,10 @@ struct TemporalAntiAliasingAttribs
     RigidObjectMotion: u32,
     CameraMotion: u32,
     Padding0: u32,
-    Padding1: u32,
-    Padding2: u32,
+    // PROVENANCE.md DFX-70: the factor of the motion vectors' XY that makes
+    // them NDC motion (current - previous); (1, 1) for NDC motion, (2, -2)
+    // for UV motion (+y down).
+    MotionScale: vec2<f32>,
 }
 
 #endif //_TEMPORAL_ANTI_ALIASING_STRUCTURES_FXH_

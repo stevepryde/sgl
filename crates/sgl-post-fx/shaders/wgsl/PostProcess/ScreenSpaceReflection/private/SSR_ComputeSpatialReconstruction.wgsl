@@ -151,6 +151,15 @@ fn ReconstructionTapCoord(Position: vec2<f32>, Offset: vec2<f32>) -> vec2<i32>
 #endif
 }
 
+// PROVENANCE.md DFX-70: each Poisson tap's spatial weight,
+// ComputeSpatialWeight(z * z, SSR_SPATIAL_RECONSTRUCTION_SIGMA) of its distance z (the
+// third component of Poisson below), exp(-z^2 / (2 * 0.9^2)), evaluated in double precision
+// and rounded to f32, in the order of the taps: constants, so no pixel evaluates them.
+const SSR_SPATIAL_RECONSTRUCTION_WEIGHTS = array<f32, SSR_SPATIAL_RECONSTRUCTION_SAMPLES>(
+    0.772831798, 0.570022464, 0.838854373, 0.769187391,
+    0.758268833, 0.940613329, 0.613583684, 0.650469303,
+);
+
 @fragment
 fn ComputeSpatialReconstructionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
 {
@@ -228,7 +237,7 @@ fn ComputeSpatialReconstructionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     {
         let Xi = RotateVector(Rotator, Poisson[SampleIdx].xy);
         let SampleCoord = ReconstructionTapCoord(Position.xy, Radius * Xi);
-        let WeightS = ComputeSpatialWeight(Poisson[SampleIdx].z * Poisson[SampleIdx].z, SSR_SPATIAL_RECONSTRUCTION_SIGMA);
+        let WeightS = SSR_SPATIAL_RECONSTRUCTION_WEIGHTS[SampleIdx];
         let WeightLength = ComputeWeightRayLength(SampleCoord, ViewWS, NormalWS, Roughness, NdotV, WeightS);
         var SampleColor = HlslLoad(g_TextureIntersectSpecular, SampleCoord, 0);
         // DFX-16: tone-map before averaging so a single bright hit cannot dominate;

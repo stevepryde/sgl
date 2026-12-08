@@ -6,15 +6,16 @@
 //! origins and implementation notes are recorded in PROVENANCE.md.
 //!
 //! Per-frame resources shared by the post effects: the camera constant buffer,
-//! the blue-noise textures, the depth reprojected into the previous frame and
-//! the previous frame's depth, which is the caller's buffer (PROVENANCE.md
-//! DFX-65). TAA finds the closest motion vectors itself (PROVENANCE.md
-//! DFX-13).
+//! with the current camera's clip space carried into the previous camera's,
+//! from which the effects reproject a depth where they read it (PROVENANCE.md
+//! DFX-70), the blue-noise textures and the previous frame's depth, which is
+//! the caller's buffer (PROVENANCE.md DFX-65). TAA finds the closest motion
+//! vectors itself (PROVENANCE.md DFX-13).
 use crate::render_technique::{
     DepthStencilStateDesc, InPlace, KeptBindGroups, Pipelines, PostFXRenderTechnique, Resource,
     Shader, create_shader,
 };
-use crate::structures::CameraAttribs;
+use crate::structures::{CameraAttribs, FrameCameraAttribs};
 use std::collections::HashMap;
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -26,11 +27,6 @@ pub struct FeatureFlags(pub u32);
 impl FeatureFlags {
     pub const NONE: Self = Self(0);
     pub const REVERSED_DEPTH: Self = Self(1 << 0);
-    /// An R16Unorm reprojected depth, to whose steps the effects round the
-    /// previous depth they load (PROVENANCE.md DFX-65). The device needs
-    /// `TEXTURE_FORMAT_16BIT_NORM`, `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`
-    /// and an adapter that renders to R16Unorm.
-    pub const HALF_PRECISION_DEPTH: Self = Self(1 << 1);
     pub const TEMPORAL_UPSCALING: Self = Self(1 << 2);
 
     pub fn contains(self, flag: Self) -> bool {
@@ -62,24 +58,17 @@ pub type PassTimestamps<'a> =
 
 /// `PostFXContext::RenderAttributes`. The device context is the encoder the
 /// passes record into and the queue that uploads constants.
-pub struct RenderAttributes<'a, 'p> {
+pub struct RenderAttributes<'a> {
     pub device: &'a wgpu::Device,
     pub queue: &'a wgpu::Queue,
     pub device_context: &'a mut wgpu::CommandEncoder,
-    pub curr_depth_buffer_srv: &'a wgpu::TextureView,
     /// The previous frame's depth buffer, a depth-format view the effects
     /// bind as it is (PROVENANCE.md DFX-65): its contents must stay the
     /// previous frame's until the effects that follow this `execute` have
     /// run.
     pub prev_depth_buffer_srv: &'a wgpu::TextureView,
-    pub curr_camera: Option<&'a CameraAttribs>,
-    pub prev_camera: Option<&'a CameraAttribs>,
-    /// Two `CameraAttribs`, current then previous, used instead of
-    /// `curr_camera` and `prev_camera`. The context only reads this buffer;
-    /// subsequent frames may switch back to inline cameras.
-    pub camera_attribs_cb: Option<&'a wgpu::Buffer>,
-    /// Per-pass timestamps (the upstream debug groups), when profiling.
-    pub pass_timestamps: Option<&'a PassTimestamps<'p>>,
+    pub curr_camera: &'a CameraAttribs,
+    pub prev_camera: &'a CameraAttribs,
 }
 
 /// `PostFXContext::TextureOperationAttribs`.
@@ -126,7 +115,6 @@ impl Default for CreateInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum RenderTech {
     ComputeBlueNoiseTexture,
-    ComputeReprojectedDepth,
     CopyDepth,
     CopyColor,
 }
@@ -164,17 +152,17 @@ pub struct PostFXContext {
     /// Whether the blue-noise textures hold the frame's noise: drawn where
     /// an effect first asks for it after `execute` (PROVENANCE.md DFX-65).
     blue_noise_computed: bool,
-    owned_constant_buffer: Option<wgpu::Buffer>,
-    caller_constant_buffer: Option<wgpu::Buffer>,
-    reprojected_depth: Option<wgpu::TextureView>,
+    /// The latest `execute`'s cameras and the transform between them
+    /// (`FrameCameraAttribs`), which the effects' camera uniform holds.
+    cameras: FrameCameraAttribs,
+    constant_buffer: Option<wgpu::Buffer>,
     /// The caller's previous depth buffer of the latest `execute`.
     previous_depth: Option<wgpu::TextureView>,
     point_clamp: wgpu::Sampler,
     linear_clamp: wgpu::Sampler,
     /// The passes' kept bind groups (PROVENANCE.md DFX-67): the blue
-    /// noise's, the reprojected depth's, and the copies', by technique.
+    /// noise's and the copies', by technique.
     blue_noise_groups: KeptBindGroups,
-    reprojected_depth_groups: KeptBindGroups,
     copy_groups: HashMap<RenderTechniqueKey, KeptBindGroups>,
 }
 
@@ -273,9 +261,8 @@ impl PostFXContext {
             ),
             blue_noise_textures: [blue_noise(), blue_noise()],
             blue_noise_computed: false,
-            owned_constant_buffer: None,
-            caller_constant_buffer: None,
-            reprojected_depth: None,
+            cameras: bytemuck::Zeroable::zeroed(),
+            constant_buffer: None,
             previous_depth: None,
             point_clamp: sampler(
                 "Sam_PointClamp",
@@ -288,7 +275,6 @@ impl PostFXContext {
                 wgpu::MipmapFilterMode::Linear,
             ),
             blue_noise_groups: KeptBindGroups::default(),
-            reprojected_depth_groups: KeptBindGroups::default(),
             copy_groups: HashMap::new(),
         }
     }
@@ -300,73 +286,38 @@ impl PostFXContext {
         self.pipelines = pipelines;
     }
 
-    /// Records the latest frame description, rebuilding the render-size
-    /// reprojected depth only when its dimensions or format change.
-    pub fn prepare_resources(
-        &mut self,
-        device: &wgpu::Device,
-        desc: &FrameDesc,
-        feature_flags: FeatureFlags,
-    ) {
+    /// Records the latest frame description. The context holds no
+    /// render-size resource of its own (PROVENANCE.md DFX-70): a change of
+    /// the render size only lets go of the caller's buffers it binds.
+    pub fn prepare_resources(&mut self, desc: &FrameDesc, feature_flags: FeatureFlags) {
         self.feature_flags = feature_flags;
-
-        let depth_format = if feature_flags.contains(FeatureFlags::HALF_PRECISION_DEPTH) {
-            wgpu::TextureFormat::R16Unorm
-        } else {
-            wgpu::TextureFormat::R32Float
-        };
-        // Upstream compares only the size; a toggled HALF_PRECISION_DEPTH
-        // must recreate the depth too, or the pipeline keyed by the new
-        // flags targets the old format (PROVENANCE.md DFX-1).
-        let resources_match = self.frame_desc.width == desc.width
-            && self.frame_desc.height == desc.height
-            && self
-                .reprojected_depth
-                .as_ref()
-                .is_some_and(|depth| depth.texture().format() == depth_format);
-        // Output-only changes describe this frame without changing the
-        // render-size resources (unlike upstream's early return).
+        let resized = self.frame_desc.width != desc.width || self.frame_desc.height != desc.height;
         self.frame_desc = *desc;
-        if resources_match {
-            return;
+        if resized {
+            // PROVENANCE.md DFX-67: the caller's buffers of another size go
+            // with the groups that bind them.
+            self.forget_inputs();
         }
-        // PROVENANCE.md DFX-67: the caller's buffers of another size go
-        // with the groups that bind them.
-        self.forget_inputs();
-
-        let (width, height) = (self.frame_desc.width, self.frame_desc.height);
-        self.reprojected_depth = Some(view(&texture_2d(
-            device,
-            "PostFXContext::ReprojectedDepth",
-            width,
-            height,
-            depth_format,
-        )));
     }
 
-    pub fn execute(&mut self, render_attribs: &mut RenderAttributes<'_, '_>) {
-        self.caller_constant_buffer = render_attribs.camera_attribs_cb.cloned();
-        if self.caller_constant_buffer.is_none() {
-            let curr = render_attribs
-                .curr_camera
-                .expect("RenderAttribs.pCurrCamera must not be null");
-            let prev = render_attribs
-                .prev_camera
-                .expect("RenderAttribs.pPrevCamera must not be null");
-            let buffer = self.owned_constant_buffer.get_or_insert_with(|| {
-                render_attribs
-                    .device
-                    .create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("PostFXContext::CameraAttibsConstantBuffer"),
-                        size: 2 * size_of::<CameraAttribs>() as u64,
-                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    })
-            });
+    pub fn execute(&mut self, render_attribs: &mut RenderAttributes<'_>) {
+        // PROVENANCE.md DFX-70: the cameras, and the current camera's clip
+        // space carried into the previous camera's, in one uniform.
+        self.cameras =
+            FrameCameraAttribs::new(render_attribs.curr_camera, render_attribs.prev_camera);
+        let buffer = self.constant_buffer.get_or_insert_with(|| {
             render_attribs
-                .queue
-                .write_buffer(buffer, 0, bytemuck::cast_slice(&[*curr, *prev]));
-        }
+                .device
+                .create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("PostFXContext::CameraAttibsConstantBuffer"),
+                    size: size_of::<FrameCameraAttribs>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+        });
+        render_attribs
+            .queue
+            .write_buffer(buffer, 0, bytemuck::bytes_of(&self.cameras));
 
         // PROVENANCE.md DFX-65: the effects read the caller's previous depth
         // buffer, and the frame's blue noise is drawn where an effect asks
@@ -375,10 +326,6 @@ impl PostFXContext {
         self.blue_noise_computed = false;
 
         self.pso_ready = self.prepare_shaders_and_pso(render_attribs.device, self.feature_flags);
-
-        if self.pso_ready {
-            self.compute_reprojected_depth(render_attribs);
-        }
     }
 
     pub fn is_psos_ready(&self) -> bool {
@@ -386,16 +333,14 @@ impl PostFXContext {
     }
 
     /// Lets go of what the context holds of the caller's (PROVENANCE.md
-    /// DFX-67): the kept bind groups that bind its buffers, its previous
-    /// depth buffer and its camera buffer. A caller whose buffers are
+    /// DFX-67): the kept bind groups that bind its buffers and its previous
+    /// depth buffer. A caller whose buffers are
     /// replaced (a resize) and that may not execute again soon calls this
     /// so they are freed; the next `execute` makes what it needs again.
     /// `prepare_resources` does it when the render size changes.
     pub fn forget_inputs(&mut self) {
-        self.reprojected_depth_groups.clear();
         self.copy_groups.clear();
         self.previous_depth = None;
-        self.caller_constant_buffer = None;
     }
 
     pub fn get_transition_alpha(&self, elapsed_time: f32) -> f32 {
@@ -411,10 +356,6 @@ impl PostFXContext {
         &self.blue_noise_textures[dimension as usize]
     }
 
-    pub fn get_reprojected_depth(&self) -> &wgpu::TextureView {
-        self.reprojected_depth.as_ref().expect("prepared resources")
-    }
-
     /// The previous frame's depth: the latest `execute`'s
     /// `prev_depth_buffer_srv` itself, a depth texture (PROVENANCE.md
     /// DFX-65).
@@ -422,11 +363,16 @@ impl PostFXContext {
         self.previous_depth.as_ref().expect("executed context")
     }
 
+    /// The uniform of the latest `execute`'s cameras: `FrameCameraAttribs`,
+    /// whose first member a pass that reads the current camera alone binds
+    /// as a `CameraAttribs`.
     pub fn get_camera_attribs_cb(&self) -> &wgpu::Buffer {
-        self.caller_constant_buffer
-            .as_ref()
-            .or(self.owned_constant_buffer.as_ref())
-            .expect("executed context")
+        self.constant_buffer.as_ref().expect("executed context")
+    }
+
+    /// The latest `execute`'s current camera.
+    pub fn get_curr_camera(&self) -> &CameraAttribs {
+        &self.cameras.curr
     }
 
     pub fn get_supported_features(&self) -> &SupportedDeviceFeatures {
@@ -613,39 +559,9 @@ impl PostFXContext {
                 );
             }
         }
-        // The target's format, as upstream reads it from the texture.
-        let reprojected_depth_format = self.get_reprojected_depth().texture().format();
-        {
-            let tech = self.render_technique(RenderTech::ComputeReprojectedDepth, feature_flags);
-            if !tech.is_initialized_pso() {
-                let ps = create_shader(
-                    "ComputeReprojectedDepth.fx",
-                    "ComputeReprojectedDepthPS",
-                    &[],
-                );
-                tech.initialize_pso(
-                    &*pipelines,
-                    device,
-                    "PreparePostFX::ComputeReprojectedDepth",
-                    &vs(),
-                    &ps,
-                    &[(0, Resource::ConstantBuffer), (1, Resource::DepthTexture)],
-                    &[reprojected_depth_format],
-                    None,
-                    DepthStencilStateDesc::DisableDepth,
-                );
-            }
-        }
         // Ready once every technique has its pipeline (PROVENANCE DFX-2).
-        [
-            RenderTech::ComputeBlueNoiseTexture,
-            RenderTech::ComputeReprojectedDepth,
-        ]
-        .into_iter()
-        .all(|tech| {
-            self.render_technique(tech, feature_flags)
-                .is_initialized_pso()
-        })
+        self.render_technique(RenderTech::ComputeBlueNoiseTexture, feature_flags)
+            .is_initialized_pso()
     }
 
     /// Draws the frame's blue noise (`get_2d_blue_noise_srv`), once a frame
@@ -687,48 +603,6 @@ impl PostFXContext {
             group,
             blue_noise_vertices(self.frame_desc.index),
             attribs.timestamp_writes.take(),
-        );
-    }
-
-    fn compute_reprojected_depth(&mut self, render_attribs: &mut RenderAttributes<'_, '_>) {
-        let device = render_attribs.device;
-        let tech = &self.render_tech[&RenderTechniqueKey {
-            render_tech: RenderTech::ComputeReprojectedDepth,
-            feature_flags: self.feature_flags,
-            texture_format: None,
-        }];
-        let camera_attribs_cb = self
-            .caller_constant_buffer
-            .as_ref()
-            .or(self.owned_constant_buffer.as_ref())
-            .expect("executed context");
-        let group = self.reprojected_depth_groups.get(
-            device,
-            tech,
-            "ComputeReprojectedDepth",
-            &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: camera_attribs_cb.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(
-                        render_attribs.curr_depth_buffer_srv,
-                    ),
-                },
-            ],
-        );
-        draw(
-            render_attribs.device_context,
-            "ComputeReprojectedDepth",
-            &[self.reprojected_depth.as_ref().expect("prepared resources")],
-            tech,
-            group,
-            0..3,
-            render_attribs
-                .pass_timestamps
-                .and_then(|timestamps| timestamps("ComputeReprojectedDepth")),
         );
     }
 }

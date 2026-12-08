@@ -1,7 +1,8 @@
 //! DiligentFX's inputs converted from SGL3D's surface (`post_fx_inputs.wgsl`):
 //! their targets at one render size and the pass's program, which
-//! `PostFx::begin` draws: the depth and the motion every frame, the normal
-//! and the material only in a frame Crystal SSR runs in.
+//! `PostFx::begin` draws: the depth every frame, and the normal with the
+//! roughness and the motion only in a frame Crystal SSR runs in. TAA reads
+//! the G-buffer's motion itself.
 use crate::shading;
 
 /// SGL3D's G-buffer as DiligentFX's inputs.
@@ -23,10 +24,9 @@ pub(crate) const FS_TEMPORAL_ENTRY: &str = "fs_temporal";
 /// DiligentFX's inputs converted from SGL3D's G-buffer, at one render size.
 pub(super) struct Inputs {
     pub size: [u32; 2],
-    pub motion: wgpu::TextureView,
     /// Depth under the effect camera's finite-far projection, alternating by
     /// frame index as Hydrogent swaps its two depth buffers: the frame's is
-    /// `pCurrDepthBufferSRV` and `pDepthBufferSRV`, the other the previous
+    /// `pDepthBufferSRV`, the other the previous
     /// frame's, `pPrevDepthBufferSRV`.
     pub depth: [wgpu::TextureView; 2],
     /// What Crystal SSR reads beside them, held only while it runs: TAA
@@ -34,10 +34,12 @@ pub(super) struct Inputs {
     pub traced: Option<Traced>,
 }
 
-/// The surface Crystal SSR traces from.
+/// The surface Crystal SSR traces from, and its motion in NDC.
 pub(super) struct Traced {
+    /// The world normal in RGB and the perceptual roughness in A: SSR's
+    /// normal and material inputs both.
     pub normal: wgpu::TextureView,
-    pub material: wgpu::TextureView,
+    pub motion: wgpu::TextureView,
 }
 
 fn target(
@@ -68,12 +70,6 @@ impl Inputs {
     pub fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
         Self {
             size,
-            motion: target(
-                device,
-                size,
-                "DiligentFX input motion vectors",
-                MOTION_FORMAT,
-            ),
             depth: std::array::from_fn(|_| {
                 target(
                     device,
@@ -90,22 +86,27 @@ impl Inputs {
 impl Traced {
     pub fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
         Self {
-            normal: target(device, size, "DiligentFX input normal", NORMAL_FORMAT),
-            material: target(
+            normal: target(
                 device,
                 size,
-                "DiligentFX input material parameters",
-                MATERIAL_FORMAT,
+                "DiligentFX input normal and roughness",
+                NORMAL_FORMAT,
+            ),
+            motion: target(
+                device,
+                size,
+                "DiligentFX input motion vectors",
+                MOTION_FORMAT,
             ),
         }
     }
 }
 
+/// The normal, and the roughness, which the G-buffer and the receiver layer
+/// hold at binary16 too: DiligentFX's traced test (roughness <= threshold,
+/// made once by its mask for every pass, DFX-62) sees the roughness SGL3D's
+/// composition tests.
 pub(super) const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-// Full precision, so DiligentFX's traced test (roughness <= threshold, made
-// once by its mask for every pass, DFX-62) sees the roughness SGL3D's
-// composition tests.
-pub(super) const MATERIAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
-/// Screen motion in RG and the G-buffer's depth motion in BA, which TAA's
-/// `MOTION_ADAPTIVE_HISTORY` reads; SSR reads RG.
+/// Screen motion in RG and the G-buffer's depth motion in BA, which SSR's
+/// temporal pass reads.
 pub(super) const MOTION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;

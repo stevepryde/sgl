@@ -511,7 +511,6 @@ fn departed_reflections_cannot_support_current_dark_history() {
                         .collect::<Vec<_>>(),
                 );
                 context.prepare_resources(
-                    &device,
                     &FrameDesc {
                         index,
                         width: 64,
@@ -529,12 +528,9 @@ fn departed_reflections_cannot_support_current_dark_history() {
                     device: &device,
                     queue: &queue,
                     device_context: &mut encoder,
-                    curr_depth_buffer_srv: &scene_depth,
                     prev_depth_buffer_srv: &previous_depth,
-                    curr_camera: Some(&current_camera),
-                    prev_camera: Some(&previous_camera),
-                    camera_attribs_cb: None,
-                    pass_timestamps: None,
+                    curr_camera: &current_camera,
+                    prev_camera: &previous_camera,
                 });
                 // Intersections at this boundary are exact black/white samples.
                 // Zero ray length makes reconstruction's minimum weight apply;
@@ -761,7 +757,6 @@ fn resolved_depth_is_the_virtual_point_along_the_view_ray() {
             let mut encoder = device.create_command_encoder(&Default::default());
             let scene_depth = depth(&device, &mut encoder, project(surface));
             context.prepare_resources(
-                &device,
                 &FrameDesc {
                     index: index as u32,
                     width: SIZE[0],
@@ -781,12 +776,9 @@ fn resolved_depth_is_the_virtual_point_along_the_view_ray() {
                 device: &device,
                 queue: &queue,
                 device_context: &mut encoder,
-                curr_depth_buffer_srv: &scene_depth,
                 prev_depth_buffer_srv: &scene_depth,
-                curr_camera: Some(&camera),
-                prev_camera: Some(&camera),
-                camera_attribs_cb: None,
-                pass_timestamps: None,
+                curr_camera: &camera,
+                prev_camera: &camera,
             });
             // The rays' direction scaled by their length, PDF 1, at the
             // reconstruction boundary.
@@ -886,7 +878,6 @@ fn missed_rays_do_not_move_the_reflections_virtual_point() {
         let mut encoder = device.create_command_encoder(&Default::default());
         let scene_depth = depth(&device, &mut encoder, project([0., 0., 2.]));
         context.prepare_resources(
-            &device,
             &FrameDesc {
                 index: 0,
                 width: SIZE[0],
@@ -902,12 +893,9 @@ fn missed_rays_do_not_move_the_reflections_virtual_point() {
             device: &device,
             queue: &queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &scene_depth,
             prev_depth_buffer_srv: &scene_depth,
-            curr_camera: Some(&camera),
-            prev_camera: Some(&camera),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &camera,
+            prev_camera: &camera,
         });
         let [width, height] = if flags.contains(FeatureFlags::HALF_RESOLUTION) {
             [SIZE[0] / 2, SIZE[1] / 2]
@@ -1160,7 +1148,6 @@ fn a_mirror_reconstructs_its_own_ray_texel() {
                 let scene_depth = depth(&device, &mut encoder, plane_depth);
                 let material = texture(&device, &queue, wgpu::TextureFormat::R8Unorm, &[roughness]);
                 context.prepare_resources(
-                    &device,
                     &FrameDesc {
                         index: 0,
                         width: SIZE[0],
@@ -1176,12 +1163,9 @@ fn a_mirror_reconstructs_its_own_ray_texel() {
                     device: &device,
                     queue: &queue,
                     device_context: &mut encoder,
-                    curr_depth_buffer_srv: &scene_depth,
                     prev_depth_buffer_srv: &scene_depth,
-                    curr_camera: Some(&camera),
-                    prev_camera: Some(&camera),
-                    camera_attribs_cb: None,
-                    pass_timestamps: None,
+                    curr_camera: &camera,
+                    prev_camera: &camera,
                 });
                 let resources = ssr.resources.as_mut().unwrap();
                 resources.ray_direction_pdf = ray_texture(wgpu::TextureFormat::Rgba16Float, &rays);
@@ -1353,7 +1337,6 @@ fn denoise_frame_over(
         ]),
     );
     context.prepare_resources(
-        device,
         &FrameDesc {
             index,
             width: SIZE[0],
@@ -1374,12 +1357,9 @@ fn denoise_frame_over(
         device,
         queue,
         device_context: &mut encoder,
-        curr_depth_buffer_srv: &scene_depth,
         prev_depth_buffer_srv: &previous_depth,
-        curr_camera: Some(&camera),
-        prev_camera: Some(&previous),
-        camera_attribs_cb: None,
-        pass_timestamps: None,
+        curr_camera: &camera,
+        prev_camera: &previous,
     });
     let [width, height] = if flags.contains(FeatureFlags::HALF_RESOLUTION) {
         [SIZE[0] / 2, SIZE[1] / 2]
@@ -2116,7 +2096,6 @@ fn offscreen_candidates_cannot_discard_valid_reflection_history() {
                     &motion_data,
                 );
                 context.prepare_resources(
-                    &device,
                     &FrameDesc {
                         index,
                         width: SIZE[0],
@@ -2132,12 +2111,9 @@ fn offscreen_candidates_cannot_discard_valid_reflection_history() {
                     device: &device,
                     queue: &queue,
                     device_context: &mut encoder,
-                    curr_depth_buffer_srv: &scene_depth,
                     prev_depth_buffer_srv: &previous_depth,
-                    curr_camera: Some(&current),
-                    prev_camera: Some(&previous_camera),
-                    camera_attribs_cb: None,
-                    pass_timestamps: None,
+                    curr_camera: &current,
+                    prev_camera: &previous_camera,
                 });
                 let input: Vec<u8> = (0..SIZE[1])
                     .flat_map(|y| {

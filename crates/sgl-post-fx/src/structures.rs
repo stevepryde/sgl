@@ -98,6 +98,39 @@ impl CameraAttribs {
     }
 }
 
+/// The uniform the context gives the effects (PROVENANCE.md DFX-9, DFX-70):
+/// the current and previous cameras and `curr_clip_to_prev_clip`, the
+/// previous camera's view-projection after the inverse of the current one's
+/// (`PrevViewProj * CurrViewProjInv`), which carries a current clip
+/// position (a depth texel's NDC with w = 1) to the previous camera's clip
+/// space in one product. Computed in double precision from the cameras the
+/// caller gives `PostFXContext::execute`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct FrameCameraAttribs {
+    pub curr: CameraAttribs,
+    pub prev: CameraAttribs,
+    pub curr_clip_to_prev_clip: [f32; 16],
+}
+
+impl FrameCameraAttribs {
+    pub fn new(curr: &CameraAttribs, prev: &CameraAttribs) -> Self {
+        // Column-major arrays of column-vector matrices (see above):
+        // element (row r, column c) is at c * 4 + r.
+        let a = prev.m_view_proj.map(f64::from);
+        let b = curr.m_view_proj_inv.map(f64::from);
+        let curr_clip_to_prev_clip = std::array::from_fn(|i| {
+            let (c, r) = (i / 4, i % 4);
+            (0..4).map(|k| a[k * 4 + r] * b[c * 4 + k]).sum::<f64>() as f32
+        });
+        Self {
+            curr: *curr,
+            prev: *prev,
+            curr_clip_to_prev_clip,
+        }
+    }
+}
+
 /// `ScreenSpaceReflectionStructures.fxh` `ScreenSpaceReflectionAttribs`.
 /// `BOOL` is four bytes, as in the C++ half of `ShaderDefinitions.fxh`.
 #[repr(C)]
@@ -194,8 +227,14 @@ pub struct TemporalAntiAliasingAttribs {
     pub camera_motion: u32,
 
     pub padding0: u32,
-    pub padding1: u32,
-    pub padding2: u32,
+
+    /// The factor of the motion vectors' XY that makes them NDC motion
+    /// (current − previous), the convention the resolve reads, applied where
+    /// it loads them: `[1, 1]` (the default) for NDC motion, `[2, -2]` for
+    /// a caller whose motion is UV (current − previous, +y down), such as
+    /// SGL3D's G-buffer, which so need not be converted in a pass of its own
+    /// (PROVENANCE.md DFX-70). The depth motion in Z and W is read as given.
+    pub motion_scale: [f32; 2],
 }
 
 impl Default for TemporalAntiAliasingAttribs {
@@ -207,13 +246,13 @@ impl Default for TemporalAntiAliasingAttribs {
             rigid_object_motion: 0,
             camera_motion: 0,
             padding0: 0,
-            padding1: 0,
-            padding2: 0,
+            motion_scale: [1.0, 1.0],
         }
     }
 }
 
 // CHECK_STRUCT_ALIGNMENT
 const _: () = assert!(size_of::<CameraAttribs>().is_multiple_of(16));
+const _: () = assert!(size_of::<FrameCameraAttribs>().is_multiple_of(16));
 const _: () = assert!(size_of::<ScreenSpaceReflectionAttribs>().is_multiple_of(16));
 const _: () = assert!(size_of::<TemporalAntiAliasingAttribs>().is_multiple_of(16));

@@ -186,11 +186,8 @@ impl Effects {
             output_width: inputs.size[0],
             output_height: inputs.size[1],
         };
-        self.context.prepare_resources(
-            device,
-            &desc,
-            post_fx_context::FeatureFlags::REVERSED_DEPTH,
-        );
+        self.context
+            .prepare_resources(&desc, post_fx_context::FeatureFlags::REVERSED_DEPTH);
         self.taa
             .prepare_resources(device, encoder, &self.context, TAA_FLAGS, 0);
         self.ssr
@@ -222,12 +219,9 @@ impl Effects {
                 device,
                 queue,
                 device_context: &mut encoder,
-                curr_depth_buffer_srv: current,
                 prev_depth_buffer_srv: &inputs.depth[(index.wrapping_add(1) & 1) as usize],
-                curr_camera: Some(&camera),
-                prev_camera: Some(&camera),
-                camera_attribs_cb: None,
-                pass_timestamps: None,
+                curr_camera: &camera,
+                prev_camera: &camera,
             });
         let ssr = self
             .ssr

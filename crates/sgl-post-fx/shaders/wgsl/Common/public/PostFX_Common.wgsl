@@ -119,18 +119,32 @@ fn ClampScreenCoord(PixelCoord: vec2<i32>, Dimension: vec2<i32>) -> vec2<i32>
 }
 
 // PROVENANCE.md DFX-65: the previous frame's depth, loaded from the caller's
-// depth buffer (PostFXContext::GetPreviousDepth). Under the context's
-// HALF_PRECISION_DEPTH it is rounded to the R16Unorm steps that hold the
-// reprojected depth, as upstream's R16Unorm copy of it was, so the two
-// depths of one surface still compare equal.
+// depth buffer (PostFXContext::GetPreviousDepth).
 fn LoadPreviousDepth(Texture: texture_depth_2d, Location: vec2<i32>) -> f32
 {
-    let Depth = HlslLoadDepth(Texture, Location, 0);
-#if POSTFX_OPTION_HALF_PRECISION_DEPTH
-    return round(Depth * 65535.0) / 65535.0;
-#else
-    return Depth;
-#endif
+    return HlslLoadDepth(Texture, Location, 0);
+}
+
+// PROVENANCE.md DFX-70: the depth the previous camera gives the surface a
+// current depth texel holds, its centre `UV` at `Depth`, which upstream's
+// ComputeReprojectedDepth pass drew into a render-size target for every
+// pixel. `CurrClipToPrevClip` (the previous camera's view-projection after
+// the inverse of the current one's, the context's) carries the texel's
+// clip position to the previous camera's in one product; the inverse's w,
+// the reciprocal of a visible surface's positive clip w, cancels in the
+// division and keeps the sign of the previous w. DFX-64: the centre, without
+// upstream's jitter shift. DFX-32: a surface on or behind the previous
+// camera's plane (clip w <= 0) had no depth in its frame; dividing by a
+// negative w would mirror it to a depth as far in front. It takes the
+// previous camera's near-plane depth, which the temporal passes read as
+// disoccluded (IsAtOrNearerThanNearPlane).
+fn ReprojectDepth(UV: vec2<f32>, Depth: f32, CurrClipToPrevClip: mat4x4<f32>, PrevNearPlaneDepth: f32) -> f32
+{
+    let PrevClip = CurrClipToPrevClip * vec4<f32>(TexUVToNormalizedDeviceXY(UV), DepthToNormalizedDeviceZ(Depth), 1.0);
+    if (!(PrevClip.w > 0.0)) {
+        return PrevNearPlaneDepth;
+    }
+    return NormalizedDeviceZToDepth(PrevClip.z / PrevClip.w);
 }
 
 fn ComputeSpatialWeight(Distance: f32, Sigma: f32) -> f32
@@ -148,9 +162,8 @@ fn IsOnOrBehindCameraPlane(Position: vec3<f32>, ViewProj: mat4x4<f32>) -> bool
 
 // PROVENANCE.md DFX-32: whether `Depth` lies on or nearer than the near plane
 // of a camera whose near and far planes have depths `NearPlaneDepth` and
-// `FarPlaneDepth`, where the camera drew nothing. ComputeReprojectedDepth
-// writes the previous camera's near-plane depth for a surface on or behind
-// that camera.
+// `FarPlaneDepth`, where the camera drew nothing. ReprojectDepth gives the
+// previous camera's near-plane depth for a surface on or behind that camera.
 fn IsAtOrNearerThanNearPlane(Depth: f32, NearPlaneDepth: f32, FarPlaneDepth: f32) -> bool
 {
     return (Depth - NearPlaneDepth) * (FarPlaneDepth - NearPlaneDepth) <= 0.0;

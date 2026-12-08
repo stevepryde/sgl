@@ -8,16 +8,16 @@
 //! converts SGL3D's surface (the receivers' over the G-buffer's) and camera
 //! into DiligentFX's inputs in one fullscreen pass and runs
 //! `PostFXContext::Execute` once for every effect; SSR and TAA then read that
-//! context. The pass writes the depth and the motion, and in a frame Crystal
-//! SSR runs in the normal and the material it traces from, which TAA does
-//! not read.
+//! context. The pass writes the depth, and in a frame Crystal SSR runs in the
+//! normal and roughness it traces from and the motion in NDC; TAA reads the
+//! G-buffer's motion itself, scaled to NDC (`motion_scale`).
 mod inputs;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
 use crate::view::compile::{Creation, Creator};
 pub(crate) use inputs::{FS_MAIN_ENTRY, FS_TEMPORAL_ENTRY, INPUTS};
-use inputs::{Inputs, MATERIAL_FORMAT, MOTION_FORMAT, NORMAL_FORMAT, Traced};
+use inputs::{Inputs, MOTION_FORMAT, NORMAL_FORMAT, Traced};
 
 use super::cached_group::CachedGroup;
 use super::compile::{Compiled, Compiler};
@@ -45,7 +45,8 @@ pub(crate) const FAR_PLANE: f32 = 10_000.;
 /// included as in AMD's SSSR sample, with the traversal budget of Diligent's
 /// own renderer, Hydrogent (`HnPostProcessTaskParams`:
 /// `MaxTraversalIntersections` 64), and the material input `begin` writes:
-/// perceptual roughness in channel 0, as Hydrogent supplies it.
+/// perceptual roughness, as Hydrogent supplies it, in the normal's alpha
+/// (channel 3).
 /// `ScreenSpaceReflection` sets `AlphaInterpolation` itself.
 ///
 /// Each ray follows its lobe's peak, the mirror direction
@@ -58,7 +59,7 @@ pub(crate) const FAR_PLANE: f32 = 10_000.;
 pub(crate) fn ssr_attribs() -> ScreenSpaceReflectionAttribs {
     ScreenSpaceReflectionAttribs {
         is_roughness_perceptual: 1,
-        roughness_channel: 0,
+        roughness_channel: 3,
         max_traversal_intersections: 64,
         ggx_importance_sample_bias: 1.,
         ..Default::default()
@@ -184,7 +185,6 @@ fn camera_attribs(
 fn pass_group(pass: &str) -> &'static str {
     match pass {
         "ComputeBlueNoiseTexture" => "DiligentFX blue noise",
-        "ComputeReprojectedDepth" => "DiligentFX reprojected depth",
         "ComputeHierarchicalDepthBuffer" => "SSR depth hierarchy",
         "ComputeStencilMaskAndExtractRoughness" => "SSR mask and roughness",
         "ComputeDownsampledStencilMask" => "SSR half-resolution mask",
@@ -269,7 +269,8 @@ impl PostFx {
     }
 
     /// The inputs pass's pipeline: with `traced`, of a frame Crystal SSR
-    /// runs in, which also writes the normal and the material.
+    /// runs in, which also writes the normal and roughness and the motion;
+    /// else the depth alone.
     fn inputs_pipeline(creator: &Creator<'_>, traced: bool) -> Creation<wgpu::RenderPipeline> {
         let module = creator
             .device()
@@ -284,17 +285,12 @@ impl PostFx {
                 write_mask: wgpu::ColorWrites::ALL,
             })
         };
-        let traced_targets = [
-            target(NORMAL_FORMAT),
-            target(MATERIAL_FORMAT),
-            target(MOTION_FORMAT),
-        ];
-        let temporal_targets = [target(MOTION_FORMAT)];
+        let traced_targets = [target(NORMAL_FORMAT), target(MOTION_FORMAT)];
         creator.render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(if traced {
                 "DiligentFX inputs from the G-buffer"
             } else {
-                "DiligentFX depth and motion from the G-buffer"
+                "DiligentFX depth from the G-buffer"
             }),
             layout: None,
             vertex: wgpu::VertexState {
@@ -311,11 +307,7 @@ impl PostFx {
                     FS_TEMPORAL_ENTRY
                 }),
                 compilation_options: Default::default(),
-                targets: if traced {
-                    &traced_targets
-                } else {
-                    &temporal_targets
-                },
+                targets: if traced { &traced_targets } else { &[] },
             }),
             primitive: Default::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -369,7 +361,6 @@ impl PostFx {
         self.history.leave(frame_index);
         self.frame_index = frame_index;
         self.context.prepare_resources(
-            device,
             &FrameDesc {
                 index: frame_index,
                 width: size[0],
@@ -408,8 +399,8 @@ impl PostFx {
     /// `perspective`'s infinite reversed-Z form with the frame's jitter
     /// applied; `previous` is the view's camera history, the previous
     /// camera. `traced` is whether Crystal SSR runs this frame
-    /// (`screen_space_reflections`): only then are the normal and the
-    /// material it traces from held and written.
+    /// (`screen_space_reflections`): only then are the normal and roughness
+    /// it traces from and the motion it reads held and written.
     #[allow(clippy::too_many_arguments)]
     pub fn begin(
         &mut self,
@@ -461,9 +452,9 @@ impl PostFx {
             // What both programs read, then what only the traced surface
             // needs.
             let entries = [
-                resource(3, &t.motion),
                 resource(4, surface.depth),
                 (5, self.planes.as_entire_binding()),
+                resource(3, &t.motion),
                 resource(0, &t.normal),
                 resource(1, &t.material),
                 resource(2, &t.f0),
@@ -471,7 +462,7 @@ impl PostFx {
                 resource(7, surface.receivers),
                 resource(8, covered),
             ];
-            let entries = if traced { &entries[..] } else { &entries[..3] };
+            let entries = if traced { &entries[..] } else { &entries[..2] };
             let group = pass
                 .group
                 .get_or_insert_with(|| CachedGroup::new(pipeline.get_bind_group_layout(0)))
@@ -487,18 +478,14 @@ impl PostFx {
                     },
                 })
             };
-            // The traced surface's normal and material, then the motion.
-            let (traced_attachments, motion_attachment);
+            // The traced surface's normal and roughness, then the motion.
+            let traced_attachments;
             let color_attachments: &[_] = match &inputs.traced {
                 Some(traced) => {
-                    traced_attachments =
-                        [&traced.normal, &traced.material, &inputs.motion].map(attachment);
+                    traced_attachments = [&traced.normal, &traced.motion].map(attachment);
                     &traced_attachments
                 }
-                None => {
-                    motion_attachment = [attachment(&inputs.motion)];
-                    &motion_attachment
-                }
+                None => &[],
             };
             let depth = &inputs.depth[(self.frame_index & 1) as usize];
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -520,7 +507,6 @@ impl PostFx {
             render_pass.draw(0..3, 0..1);
         }
 
-        let depth_view = &inputs.depth[(self.frame_index & 1) as usize];
         let previous_depth = &inputs.depth[(self.frame_index.wrapping_add(1) & 1) as usize];
         let camera = camera_attribs(view, projection, self.jitter, size, self.frame_index);
         let reset_accumulation = self.reset_accumulation;
@@ -554,19 +540,14 @@ impl PostFx {
             _ => camera,
         };
         self.camera_moved = TemporalAntiAliasing::camera_moved(&camera, &previous_camera);
-        let timestamps =
-            |pass: &'static str| timing.and_then(|timing| timing.render_pass(pass_group(pass)));
         self.context
             .execute(&mut post_fx_context::RenderAttributes {
                 device,
                 queue,
                 device_context: encoder,
-                curr_depth_buffer_srv: depth_view,
                 prev_depth_buffer_srv: previous_depth,
-                curr_camera: Some(&camera),
-                prev_camera: Some(&previous_camera),
-                camera_attribs_cb: None,
-                pass_timestamps: Some(&timestamps),
+                curr_camera: &camera,
+                prev_camera: &previous_camera,
             });
     }
 
@@ -617,8 +598,8 @@ impl PostFx {
             color_buffer_srv: radiance,
             depth_buffer_srv: depth_view,
             normal_buffer_srv: &traced.normal,
-            material_buffer_srv: &traced.material,
-            motion_vectors_srv: &inputs.motion,
+            material_buffer_srv: &traced.normal,
+            motion_vectors_srv: &traced.motion,
             ssr_attribs: &ssr_attribs(),
             pass_timestamps: Some(&timestamps),
             reset_accumulation: self.reset_accumulation,
@@ -627,12 +608,12 @@ impl PostFx {
         ssr.get_ssr_radiance_srv()
     }
 
-    /// What Crystal SSR's last frame traced from, the material (perceptual
-    /// roughness in red), and its result.
+    /// What Crystal SSR's last frame traced from, the normal (perceptual
+    /// roughness in alpha), and its result.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn traced_from_and_result(&self) -> Option<[&wgpu::TextureView; 2]> {
         let traced = self.inputs.as_ref()?.traced.as_ref()?;
-        Some([&traced.material, self.ssr.as_ref()?.get_ssr_radiance_srv()])
+        Some([&traced.normal, self.ssr.as_ref()?.get_ssr_radiance_srv()])
     }
 
     /// The anti-aliased frame of the last `temporal_anti_aliasing`.
@@ -644,7 +625,9 @@ impl PostFx {
     }
 
     /// DiligentFX TAA of `color`, the frame's linear HDR before bloom and
-    /// tone mapping, after `begin`. Requires a context created with `taa`.
+    /// tone mapping, after `begin`, with `motion`, the G-buffer's (current -
+    /// previous UV, and its depth motion). Requires a context created with
+    /// `taa`.
     /// `responsive` marks what changes without a motion vector of its own:
     /// the frame's temporal masks, while it has them, as TAA's responsive
     /// masks; `rigid_object_motion` what changed across the view without one.
@@ -656,6 +639,7 @@ impl PostFx {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         color: &wgpu::TextureView,
+        motion: &wgpu::TextureView,
         rigid_object_motion: bool,
         responsive: Responsive<'_>,
         timing: Option<&crate::timing::GpuTiming>,
@@ -685,9 +669,12 @@ impl PostFx {
             post_fx_context: &mut self.context,
             color_buffer_srv: color,
             depth_buffer_srv: &inputs.depth[(self.frame_index & 1) as usize],
-            motion_vectors_srv: &inputs.motion,
+            motion_vectors_srv: motion,
             responsive_masks: masks,
             taa_attribs: &TemporalAntiAliasingAttribs {
+                // UV (+y down) to NDC (+y up), as the inputs pass scales
+                // SSR's.
+                motion_scale: [2., -2.],
                 reset_accumulation: u32::from(self.reset_accumulation),
                 temporal_stability_factor: 0.88,
                 rigid_object_motion: u32::from(rigid_object_motion),

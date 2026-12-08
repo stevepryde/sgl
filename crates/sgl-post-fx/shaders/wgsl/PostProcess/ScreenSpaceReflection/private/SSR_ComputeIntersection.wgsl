@@ -20,8 +20,8 @@
 
 #include "SSR_Reprojection.fxh"
 
-// cbuffer cbScreenSpaceReflectionAttribs
-@group(0) @binding(1) var<uniform> g_SSRAttribs: ScreenSpaceReflectionAttribs;
+// cbuffer cbScreenSpaceReflectionAttribs, with the hierarchy's mip sizes (DFX-70).
+@group(0) @binding(1) var<uniform> g_SSR: SSRConstants;
 
 struct PSOutput
 {
@@ -47,9 +47,10 @@ struct PSOutput
 
 // PROVENANCE.md DFX-54: a mip's cells are its texels, max(1, size >> mip) a side, as Godot's
 // compute_cell_count counts them, not size / 2^mip, which addresses past the last texel.
-fn GetMipResolution(MipLevel: i32) -> vec2<f32>
+// DFX-70: that size and its reciprocal, as the host computed them for the hierarchy.
+fn GetMipResolution(MipLevel: i32) -> vec4<f32>
 {
-    return vec2<f32>(textureDimensions(g_TextureDepthHierarchy, MipLevel));
+    return g_SSR.DepthHierarchyMips[MipLevel];
 }
 
 fn LoadRandomVector2D(PixelCoord: vec2<i32>) -> vec2<f32>
@@ -173,7 +174,7 @@ fn IsBehindSurfaceThickness(Position: vec3<f32>, SurfaceDepth: f32) -> bool
     }
     let SurfaceVS = ScreenXYDepthToViewSpace(vec3<f32>(Position.xy, SurfaceDepth), cbCameraAttribs.g_CurrCamera.mProj);
     let RayVS = ScreenXYDepthToViewSpace(Position, cbCameraAttribs.g_CurrCamera.mProj);
-    return distance(SurfaceVS, RayVS) * (1.0 / (SurfaceVS.z + FLT_EPS)) >= g_SSRAttribs.DepthBufferThickness;
+    return distance(SurfaceVS, RayVS) * (1.0 / (SurfaceVS.z + FLT_EPS)) >= g_SSR.Attribs.DepthBufferThickness;
 }
 
 // PROVENANCE.md DFX-69: whether a non-background depth cell faces away from the ray
@@ -215,11 +216,11 @@ fn HierarchicalRaymarch(Origin: vec3<f32>, Direction: vec3<f32>, RayDirectionWS:
     // Initially advance ray to avoid immediate self intersections.
     var CurrentT: f32;
     var Position: vec3<f32>;
-    InitialAdvanceRay(Origin, Direction, InvDirection, MostDetailedMipResolution, 1.0 / MostDetailedMipResolution, FloorOffset, UVOffset, &Position, &CurrentT);
+    InitialAdvanceRay(Origin, Direction, InvDirection, MostDetailedMipResolution.xy, MostDetailedMipResolution.zw, FloorOffset, UVOffset, &Position, &CurrentT);
 
     // DFX-52: the hierarchy's top mip, SSR_DEPTH_HIERARCHY_MAX_MIP (screen_space_reflection.rs)
     // or lower where the screen's longer side is under 64 pixels.
-    let TopMip = i32(textureNumLevels(g_TextureDepthHierarchy)) - 1;
+    let TopMip = i32(g_SSR.DepthHierarchyTopMip);
 
     // DFX-30: at most SSR_MAX_TRAVERSAL_INTERSECTIONS lookups.
     let MostIntersections = min(MaxTraversalIntersections, u32(SSR_MAX_TRAVERSAL_INTERSECTIONS));
@@ -236,9 +237,11 @@ fn HierarchicalRaymarch(Origin: vec3<f32>, Direction: vec3<f32>, RayDirectionWS:
         if (IsBackground(Position.z)) {
             break;
         }
-        // DFX-54: as Godot does, per lookup; nearly every lookup changes the mip.
-        let CurrentMipResolution = GetMipResolution(CurrentMip);
-        let InvCurrentMipResolution = 1.0 / CurrentMipResolution;
+        // DFX-54: as Godot does, per lookup; nearly every lookup changes the mip. DFX-70: read,
+        // not measured or divided.
+        let CurrentMipSize = GetMipResolution(CurrentMip);
+        let CurrentMipResolution = CurrentMipSize.xy;
+        let InvCurrentMipResolution = CurrentMipSize.zw;
         let CurrentMipPosition = CurrentMipResolution * Position.xy;
         let SurfaceDepth = LoadDepthHierarchy(vec2<i32>(CurrentMipPosition), CurrentMip);
 
@@ -303,10 +306,12 @@ fn CalculateEdgeVignette(Hit: vec2<f32>, ScreenSize: vec2<f32>) -> f32
     return Border.x * Border.y;
 }
 
+// DFX-70: `SurfaceDepth` receives the most detailed depth at the hit's texel, which a hit of
+// non-zero confidence has loaded, for SourceHistoryWeight.
 #if SSR_OPTION_PREVIOUS_FRAME
-fn ValidateHit(Hit: vec3<f32>, HitPrev: vec2<f32>, ScreenCoordUV: vec2<f32>, ReceiverNormalWS: vec3<f32>, RayDirectionWS: vec3<f32>, ScreenSize: vec2<f32>, DepthBufferThickness: f32) -> f32
+fn ValidateHit(Hit: vec3<f32>, HitPrev: vec2<f32>, ScreenCoordUV: vec2<f32>, ReceiverNormalWS: vec3<f32>, RayDirectionWS: vec3<f32>, ScreenSize: vec2<f32>, DepthBufferThickness: f32, SurfaceDepthOut: ptr<function, f32>) -> f32
 #else
-fn ValidateHit(Hit: vec3<f32>, ScreenCoordUV: vec2<f32>, ReceiverNormalWS: vec3<f32>, RayDirectionWS: vec3<f32>, ScreenSize: vec2<f32>, DepthBufferThickness: f32) -> f32
+fn ValidateHit(Hit: vec3<f32>, ScreenCoordUV: vec2<f32>, ReceiverNormalWS: vec3<f32>, RayDirectionWS: vec3<f32>, ScreenSize: vec2<f32>, DepthBufferThickness: f32, SurfaceDepthOut: ptr<function, f32>) -> f32
 #endif
 {
     // Reject hits outside the view frustum
@@ -323,6 +328,7 @@ fn ValidateHit(Hit: vec3<f32>, ScreenCoordUV: vec2<f32>, ReceiverNormalWS: vec3<
 
     // Don't lookup radiance from the background.
     let SurfaceDepth = LoadDepthHierarchy(TexelCoords, 0);
+    *SurfaceDepthOut = SurfaceDepth;
 
     if (IsBackground(SurfaceDepth)) {
         return 0.0;
@@ -378,7 +384,7 @@ fn SampleReflectionVector(View: vec3<f32>, Normal: vec3<f32>, Roughness: f32, Pi
     var Xi = LoadRandomVector2D(PixelCoord);
     // DFX-40: the noise is generated below 1 ((255 + 0.5) / 256), but its unorm storage rounds that
     // to 1, where the sampler's cap shrinks to a point opposite the view and can sum to zero.
-    Xi.y = mix(min(Xi.y, 255.5 / 256.0), 0.0, g_SSRAttribs.GGXImportanceSampleBias);
+    Xi.y = mix(min(Xi.y, 255.5 / 256.0), 0.0, g_SSR.Attribs.GGXImportanceSampleBias);
 
     let ViewDirTS = View * TangentToWorld;
     // DFX-20: at full bias the ray follows the lobe's peak, the mirror direction, as Godot's SSR
@@ -386,7 +392,7 @@ fn SampleReflectionVector(View: vec3<f32>, Normal: vec3<f32>, Roughness: f32, Pi
     // DFX-40: so does a delta lobe (alpha 0), whose only micro-normal is the normal; the sampler
     // would normalize a zero vector for it.
     var MicroNormalTS = vec3<f32>(0.0, 0.0, 1.0);
-    if (g_SSRAttribs.GGXImportanceSampleBias < 1.0 && AlphaRoughness > 0.0) {
+    if (g_SSR.Attribs.GGXImportanceSampleBias < 1.0 && AlphaRoughness > 0.0) {
         MicroNormalTS = SmithGGXSampleVisibleNormalHemisphere(ViewDirTS, AlphaRoughness, Xi);
     }
     let SampleDirTS = reflect(-ViewDirTS, MicroNormalTS);
@@ -438,12 +444,12 @@ fn SelectReflectiveHalfResolutionPixel(Block: vec2<f32>) -> vec2<f32>
 
 // The tracer knows the exact source texel, including on a coarse receiver grid.
 // Validate its previous visibility independently of the reflector's depth.
-fn SourceHistoryWeight(Pixel: vec2<i32>, ReceiverWS: vec3<f32>, Normal: vec3<f32>) -> f32
+// `SourceDepth` is the texel's most detailed depth, which ValidateHit loaded (DFX-70).
+fn SourceHistoryWeight(Pixel: vec2<i32>, SourceDepth: f32, ReceiverWS: vec3<f32>, Normal: vec3<f32>) -> f32
 {
     let Curr = cbCameraAttribs.g_CurrCamera;
     let Prev = cbCameraAttribs.g_PrevCamera;
     let Center = vec2<f32>(Pixel) + 0.5;
-    let SourceDepth = LoadDepthHierarchy(Pixel, 0);
     let SourceWS = InvProjectPosition(vec3<f32>(Center * Curr.f4ViewportSize.zw, SourceDepth), Curr.mViewProjInv);
     let Motion = HlslLoad(g_TextureMotion, Pixel, 0);
     let OldPixel = PreviousMotionPixel(Center, Motion.xy);
@@ -484,8 +490,8 @@ fn ComputeIntersectionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let Roughness = LoadRoughness(vec2<i32>(Position));
 
     let IsMirror = IsMirrorReflection(Roughness);
-    let MostDetailedMip = select(i32(g_SSRAttribs.MostDetailedMip), 0, IsMirror);
-    let MipResolution = GetMipResolution(MostDetailedMip);
+    let MostDetailedMip = select(i32(g_SSR.Attribs.MostDetailedMip), 0, IsMirror);
+    let MipResolution = GetMipResolution(MostDetailedMip).xy;
 
     let RayOriginSS = vec3<f32>(ScreenCoordUV, LoadDepthHierarchy(vec2<i32>(ScreenCoordUV * MipResolution), MostDetailedMip));
     let RayOriginVS = ScreenXYDepthToViewSpace(RayOriginSS, cbCameraAttribs.g_CurrCamera.mProj);
@@ -495,16 +501,18 @@ fn ComputeIntersectionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let RayDirectionWS = (cbCameraAttribs.g_CurrCamera.mViewInv * vec4<f32>(RayDirectionVS.xyz, 0.0)).xyz;
 
     var ValidHit = false;
-    let SurfaceHitSS = HierarchicalRaymarch(RayOriginSS, RayDirectionSS, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, MostDetailedMip, g_SSRAttribs.MaxTraversalIntersections, &ValidHit);
+    let SurfaceHitSS = HierarchicalRaymarch(RayOriginSS, RayDirectionSS, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, MostDetailedMip, g_SSR.Attribs.MaxTraversalIntersections, &ValidHit);
     let SurfaceHitVS = ScreenXYDepthToViewSpace(SurfaceHitSS, cbCameraAttribs.g_CurrCamera.mProj);
 
 #if SSR_OPTION_PREVIOUS_FRAME
     let Motion = LoadMotion(vec2<i32>(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy * SurfaceHitSS.xy));
     let SurfaceHitSSPrev = SurfaceHitSS.xy - Motion;
-    let Confidence = select(0.0, ValidateHit(SurfaceHitSS, SurfaceHitSSPrev, ScreenCoordUV, NormalWS, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, g_SSRAttribs.DepthBufferThickness), ValidHit);
+    var SourceDepth = 0.0;
+    let Confidence = select(0.0, ValidateHit(SurfaceHitSS, SurfaceHitSSPrev, ScreenCoordUV, NormalWS, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, g_SSR.Attribs.DepthBufferThickness, &SourceDepth), ValidHit);
     let ReflectionRadiance = select(vec3<f32>(0.0, 0.0, 0.0), LoadRadiance(vec2<i32>(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy * SurfaceHitSSPrev)), Confidence > 0.0f);
 #else
-    let Confidence = select(0.0, ValidateHit(SurfaceHitSS, ScreenCoordUV, NormalWS, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, g_SSRAttribs.DepthBufferThickness), ValidHit);
+    var SourceDepth = 0.0;
+    let Confidence = select(0.0, ValidateHit(SurfaceHitSS, ScreenCoordUV, NormalWS, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, g_SSR.Attribs.DepthBufferThickness, &SourceDepth), ValidHit);
     let ReflectionRadiance = select(vec3<f32>(0.0, 0.0, 0.0), LoadRadiance(vec2<i32>(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy * SurfaceHitSS.xy)), Confidence > 0.0f);
 #endif
 
@@ -514,7 +522,7 @@ fn ComputeIntersectionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     if (Confidence > 0.0) {
         let SourcePixel = vec2<i32>(SurfaceHitSS.xy * cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy);
         let ReceiverWS = (cbCameraAttribs.g_CurrCamera.mViewInv * vec4<f32>(RayOriginVS, 1.0)).xyz;
-        Output.SourceMotionDisagreement = 1.0 - SourceHistoryWeight(SourcePixel, ReceiverWS, normalize(NormalWS));
+        Output.SourceMotionDisagreement = 1.0 - SourceHistoryWeight(SourcePixel, SourceDepth, ReceiverWS, normalize(NormalWS));
     }
     // DFX-17: radiance premultiplied by confidence, so averages of hits and misses keep both consistent.
     Output.Specular = vec4<f32>(ReflectionRadiance * Confidence, Confidence);

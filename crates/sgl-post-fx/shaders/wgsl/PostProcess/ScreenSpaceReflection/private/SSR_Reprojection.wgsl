@@ -7,11 +7,14 @@
 
 // WGSL: one uniform holds the constant buffer's two cameras, so the upstream
 // g_CurrCamera and g_PrevCamera read as cbCameraAttribs.g_CurrCamera and
-// cbCameraAttribs.g_PrevCamera.
+// cbCameraAttribs.g_PrevCamera. PROVENANCE.md DFX-70: with the transform
+// from the current camera's clip space to the previous one's
+// (FrameCameraAttribs, src/structures.rs).
 struct CameraAttribsPair
 {
     g_CurrCamera: CameraAttribs,
     g_PrevCamera: CameraAttribs,
+    mCurrClipToPrevClip: mat4x4<f32>,
 }
 @group(0) @binding(0) var<uniform> cbCameraAttribs: CameraAttribsPair;
 
@@ -78,7 +81,6 @@ fn ComputeDisocclusion(CurrCameraZ_: f32, PrevCameraZ_: f32) -> f32
 // the higher agreement (matches SGL3D D-152).
 fn PreviousDepthDisocclusion(PrevDepthTex: texture_depth_2d, PrevDepthPos: vec2<f32>, ExpectedCamZ: f32) -> f32
 {
-    let Prev = cbCameraAttribs.g_PrevCamera;
     let Dim = vec2<i32>(textureDimensions(PrevDepthTex));
     let Last = Dim - vec2<i32>(1);
     let Pos = PrevDepthPos - vec2<f32>(0.5);
@@ -88,6 +90,14 @@ fn PreviousDepthDisocclusion(PrevDepthTex: texture_depth_2d, PrevDepthPos: vec2<
     let D10 = LoadPreviousDepth(PrevDepthTex, clamp(Base + vec2<i32>(1, 0), vec2<i32>(0), Last));
     let D01 = LoadPreviousDepth(PrevDepthTex, clamp(Base + vec2<i32>(0, 1), vec2<i32>(0), Last));
     let D11 = LoadPreviousDepth(PrevDepthTex, clamp(Base + vec2<i32>(1, 1), vec2<i32>(0), Last));
+    return PreviousTapsDisocclusion(D00, D10, D01, D11, Frac, ExpectedCamZ);
+}
+
+// PreviousDepthDisocclusion of the 2x2 previous depths D00 (its lower
+// corner), D10, D01 and D11 about a position `Frac` beyond D00's centre.
+fn PreviousTapsDisocclusion(D00: f32, D10: f32, D01: f32, D11: f32, Frac: vec2<f32>, ExpectedCamZ: f32) -> f32
+{
+    let Prev = cbCameraAttribs.g_PrevCamera;
     let NearX0 = select(D00, D10, Frac.x >= 0.5);
     let NearX1 = select(D01, D11, Frac.x >= 0.5);
     let Nearest = select(NearX0, NearX1, Frac.y >= 0.5);

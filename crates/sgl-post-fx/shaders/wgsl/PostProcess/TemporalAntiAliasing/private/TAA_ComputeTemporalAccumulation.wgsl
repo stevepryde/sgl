@@ -98,27 +98,38 @@ const TAA_MIN_CHROMA_BOX_HALF_WIDTH = 0.002;
 const TAA_VARIANCE_GAMMA_REST = 1.25;
 const TAA_VARIANCE_GAMMA_MOVING = 0.75;
 
-// exp(-3.0 / 4.0) for separable 3x3 Gaussian variance weights.
-const TAA_GAUSSIAN_UNIT_DECAY = 0.4723665527410147;
-
 // WGSL: one uniform holds the constant buffer's two cameras, so the upstream
 // g_CurrCamera and g_PrevCamera read as cbCameraAttribs.g_CurrCamera and
-// cbCameraAttribs.g_PrevCamera.
+// cbCameraAttribs.g_PrevCamera. PROVENANCE.md DFX-70: with the transform
+// from the current camera's clip space to the previous one's
+// (FrameCameraAttribs, src/structures.rs).
 struct CameraAttribsPair
 {
     g_CurrCamera: CameraAttribs,
     g_PrevCamera: CameraAttribs,
+    mCurrClipToPrevClip: mat4x4<f32>,
 }
 @group(0) @binding(0) var<uniform> cbCameraAttribs: CameraAttribsPair;
 
-// cbuffer cbTemporalAntiAliasingAttribs
-@group(0) @binding(1) var<uniform> g_TAAAttribs: TemporalAntiAliasingAttribs;
+// cbuffer cbTemporalAntiAliasingAttribs, with the frame's jitter weights
+// (PROVENANCE.md DFX-70; TaaConstants, src/temporal_anti_aliasing.rs): the
+// 3x3 current-frame reconstruction's normalized Blackman-Harris weights and
+// the variance statistics' normalized Gaussian weights, row y in
+// [y].xyz for x = -1, 0, 1, computed once a frame from the jitter, which is
+// the same at every pixel.
+struct TAAConstants
+{
+    Attribs: TemporalAntiAliasingAttribs,
+    FilterWeights: array<vec4<f32>, 3>,
+    VarianceWeights: array<vec4<f32>, 3>,
+}
+@group(0) @binding(1) var<uniform> g_TAA: TAAConstants;
 
 @group(0) @binding(2) var g_TextureCurrColor: texture_2d<f32>;
 @group(0) @binding(3) var g_TexturePrevColor: texture_2d<f32>;
-// PROVENANCE.md DFX-13: the motion vectors, of which the resolve finds the closest.
+// PROVENANCE.md DFX-13: the motion vectors, of which the resolve finds the
+// closest, their XY scaled by MotionScale (DFX-70).
 @group(0) @binding(4) var g_TextureMotion: texture_2d<f32>;
-@group(0) @binding(5) var g_TextureCurrDepth: texture_2d<f32>;
 // PROVENANCE.md DFX-65: the caller's previous depth buffer, a depth texture.
 @group(0) @binding(6) var g_TexturePrevDepth: texture_depth_2d;
 
@@ -229,24 +240,23 @@ fn SampleCurrColor(PixelCoord: vec2<i32>) -> vec3<f32>
     return clamp(textureLoad(g_TextureCurrColor, PixelCoord, 0).rgb, vec3<f32>(0.0), vec3<f32>(HALF_MAX));
 }
 
-fn SampleCurrDepth(PixelCoord: vec2<i32>) -> f32
+// PROVENANCE.md DFX-70: the depth the previous camera gives the surface at
+// the pixel whose centre is `Position`, its depth `Depth` (ReprojectDepth).
+fn ReprojectPixelDepth(Position: vec2<f32>, Depth: f32) -> f32
 {
-    return textureLoad(g_TextureCurrDepth, PixelCoord, 0).x;
+    return ReprojectDepth(Position * cbCameraAttribs.g_CurrCamera.f4ViewportSize.zw, Depth,
+                          cbCameraAttribs.mCurrClipToPrevClip, cbCameraAttribs.g_PrevCamera.fNearPlaneDepth);
 }
 
 fn SamplePrevDepth(PixelCoord: vec2<i32>) -> f32
 {
-    let Depth = textureLoad(g_TexturePrevDepth, PixelCoord, 0);
-#if POSTFX_OPTION_HALF_PRECISION_DEPTH
-    return round(Depth * 65535.0) / 65535.0;
-#else
-    return Depth;
-#endif
+    return textureLoad(g_TexturePrevDepth, PixelCoord, 0);
 }
 
+// PROVENANCE.md DFX-70: NDC motion, the caller's XY scaled by MotionScale.
 fn SampleMotion(PixelCoord: vec2<i32>) -> vec2<f32>
 {
-    return textureLoad(g_TextureMotion, PixelCoord, 0).xy;
+    return textureLoad(g_TextureMotion, PixelCoord, 0).xy * g_TAA.Attribs.MotionScale;
 }
 
 // Helper for closest-depth update preserving exact (x outer, y inner) tie-breaking.
@@ -342,10 +352,11 @@ fn ComputeDepthDisocclusionWeight(CurrDepth: f32, PrevDepth: f32) -> f32
     return exp(-LinearDepthDelta / max(MaxLinearDepth, 1e-6));
 }
 
-fn ComputeDepthDisocclusion(Position: vec2<f32>, PrevPosition: vec2<f32>) -> f32
+// `Depth` is the pixel's own depth, which DFX-70 reprojects here.
+fn ComputeDepthDisocclusion(Position: vec2<f32>, Depth: f32, PrevPosition: vec2<f32>) -> f32
 {
     let PrevPositioni = vec2<i32>(PrevPosition);
-    let CurrDepth = SampleCurrDepth(vec2<i32>(Position));
+    let CurrDepth = ReprojectPixelDepth(Position, Depth);
     // PROVENANCE.md DFX-32: a surface the previous camera could not see (its
     // reprojected depth at or nearer than that camera's near plane) is
     // disoccluded.
@@ -421,22 +432,6 @@ fn SamplePrevColor(Position: vec2<f32>) -> vec4<f32>
 #endif
 }
 
-// Exact 4-term Blackman-Harris window with radius 1.0 pixel (MJP / Karis 2014),
-// evaluated via Chebyshev identities cos(2t) = 2c^2 - 1 and cos(3t) = c(4c^2 - 3)
-// so only 1 cos() and 1 sqrt() are executed, and only for taps with d^2 < 1.0
-// (typically 1-4 of the 9 taps for sub-pixel jitter).
-fn BlackmanHarrisSq(dist_sq: f32) -> f32
-{
-    if (dist_sq >= 1.0) {
-        return 0.0;
-    }
-    let c1 = -cos(M_PI * sqrt(dist_sq));
-    let c1_sq = c1 * c1;
-    let c2 = 2.0 * c1_sq - 1.0;
-    let c3 = c1 * (4.0 * c1_sq - 3.0);
-    return saturate(0.35875 - 0.48829 * c1 + 0.14128 * c2 - 0.01168 * c3);
-}
-
 fn ComputePixelStatisticYCoCgSDR(PixelCoord: vec2<i32>, ViewportDim: vec2<i32>, JitterPx: vec2<f32>) -> PixelStatistic
 {
     let x0 = max(PixelCoord.x - 1, 0);
@@ -458,27 +453,17 @@ fn ComputePixelStatisticYCoCgSDR(PixelCoord: vec2<i32>, ViewportDim: vec2<i32>, 
     let c12 = HDRToSDR(SampleCurrColor(vec2<i32>(x1, y2)));
     let c22 = HDRToSDR(SampleCurrColor(vec2<i32>(x2, y2)));
 
-    // Precompute squared distances to the unjittered pixel center.
-    let dx = vec3<f32>(-1.0 - JitterPx.x, -JitterPx.x, 1.0 - JitterPx.x);
-    let dy = vec3<f32>(-1.0 - JitterPx.y, -JitterPx.y, 1.0 - JitterPx.y);
-    let dx2 = dx * dx;
-    let dy2 = dy * dy;
-
-    let wf00 = BlackmanHarrisSq(dx2.x + dy2.x);
-    let wf10 = BlackmanHarrisSq(dx2.y + dy2.x);
-    let wf20 = BlackmanHarrisSq(dx2.z + dy2.x);
-    let wf01 = BlackmanHarrisSq(dx2.x + dy2.y);
-    let wf11 = BlackmanHarrisSq(dx2.y + dy2.y);
-    let wf21 = BlackmanHarrisSq(dx2.z + dy2.y);
-    let wf02 = BlackmanHarrisSq(dx2.x + dy2.z);
-    let wf12 = BlackmanHarrisSq(dx2.y + dy2.z);
-    let wf22 = BlackmanHarrisSq(dx2.z + dy2.z);
-
-    let FilteredSum =
-        c00 * wf00 + c10 * wf10 + c20 * wf20 +
-        c01 * wf01 + c11 * wf11 + c21 * wf21 +
-        c02 * wf02 + c12 * wf12 + c22 * wf22;
-    let FilterWeightSum = wf00 + wf10 + wf20 + wf01 + wf11 + wf21 + wf02 + wf12 + wf22;
+    // PROVENANCE.md DFX-70: the jitter-aware reconstruction's normalized
+    // 4-term Blackman-Harris weights of radius 1 px (MJP / Karis 2014) about
+    // the sample position, the pixel's own sample alone where they sum to
+    // nothing, computed once a frame (TaaConstants::filter_weights).
+    let wf0 = g_TAA.FilterWeights[0].xyz;
+    let wf1 = g_TAA.FilterWeights[1].xyz;
+    let wf2 = g_TAA.FilterWeights[2].xyz;
+    let ReconstructedRGB =
+        c00 * wf0.x + c10 * wf0.y + c20 * wf0.z +
+        c01 * wf1.x + c11 * wf1.y + c21 * wf1.z +
+        c02 * wf2.x + c12 * wf2.y + c22 * wf2.z;
 
     let RGBMin = min(min(min(c00, c10), min(c20, c01)), min(min(c11, c21), min(min(c02, c12), c22)));
     let RGBMax = max(max(max(c00, c10), max(c20, c01)), max(max(c11, c21), max(max(c02, c12), c22)));
@@ -501,21 +486,12 @@ fn ComputePixelStatisticYCoCgSDR(PixelCoord: vec2<i32>, ViewportDim: vec2<i32>, 
     let BoxMax = max(CrossMax, CornerMax);
 
 #if TAA_OPTION_GAUSSIAN_WEIGHTING
-    // Separable Gaussian weights: exp(-0.75 * ((x - jx)^2 + (y - jy)^2))
-    // computed with only 3 exp() calls instead of 9.
-    let e0 = exp(-0.75 * dot(JitterPx, JitterPx));
-    let ex = exp(1.5 * JitterPx.x);
-    let ey = exp(1.5 * JitterPx.y);
-    let gx0 = TAA_GAUSSIAN_UNIT_DECAY / ex;
-    let gx1 = 1.0;
-    let gx2 = TAA_GAUSSIAN_UNIT_DECAY * ex;
-    let gy0 = e0 * TAA_GAUSSIAN_UNIT_DECAY / ey;
-    let gy1 = e0;
-    let gy2 = e0 * TAA_GAUSSIAN_UNIT_DECAY * ey;
-
-    let w00 = gy0 * gx0; let w10 = gy0 * gx1; let w20 = gy0 * gx2;
-    let w01 = gy1 * gx0; let w11 = gy1 * gx1; let w21 = gy1 * gx2;
-    let w02 = gy2 * gx0; let w12 = gy2 * gx1; let w22 = gy2 * gx2;
+    // PROVENANCE.md DFX-70: normalized Gaussian weights
+    // exp(-0.75 * ((x - jx)^2 + (y - jy)^2)), computed once a frame
+    // (TaaConstants::variance_weights).
+    let w00 = g_TAA.VarianceWeights[0].x; let w10 = g_TAA.VarianceWeights[0].y; let w20 = g_TAA.VarianceWeights[0].z;
+    let w01 = g_TAA.VarianceWeights[1].x; let w11 = g_TAA.VarianceWeights[1].y; let w21 = g_TAA.VarianceWeights[1].z;
+    let w02 = g_TAA.VarianceWeights[2].x; let w12 = g_TAA.VarianceWeights[2].y; let w22 = g_TAA.VarianceWeights[2].z;
 
     let M1 =
         y00 * w00 + y10 * w10 + y20 * w20 +
@@ -525,7 +501,7 @@ fn ComputePixelStatisticYCoCgSDR(PixelCoord: vec2<i32>, ViewportDim: vec2<i32>, 
         y00 * y00 * w00 + y10 * y10 * w10 + y20 * y20 * w20 +
         y01 * y01 * w01 + y11 * y11 * w11 + y21 * y21 * w21 +
         y02 * y02 * w02 + y12 * y12 * w12 + y22 * y22 * w22;
-    let invWeightSum = 1.0 / ((gx0 + gx1 + gx2) * (gy0 + gy1 + gy2));
+    let invWeightSum = 1.0;
 #else
     let M1 = y00 + y10 + y20 + y01 + y11 + y21 + y02 + y12 + y22;
     let M2 =
@@ -535,7 +511,6 @@ fn ComputePixelStatisticYCoCgSDR(PixelCoord: vec2<i32>, ViewportDim: vec2<i32>, 
     let invWeightSum = 1.0 / 9.0;
 #endif
 
-    let ReconstructedRGB = select(c11, FilteredSum / FilterWeightSum, FilterWeightSum > 1e-4);
     let DeringedRGB = clamp(ReconstructedRGB, RGBMin, RGBMax);
 
     let RawCrossMin = min(c11, min(min(c10, c01), min(c21, c12)));
@@ -576,10 +551,10 @@ fn ComputeVarianceGamma(Speed: f32) -> f32
 fn ComputeMaxAlpha(IsStill: bool) -> f32
 {
 #if TAA_OPTION_MOTION_ADAPTIVE_HISTORY
-    return 1.0 - (1.0 - g_TAAAttribs.TemporalStabilityFactor) * TAA_ADAPTIVE_ALPHA_STRENGTH;
+    return 1.0 - (1.0 - g_TAA.Attribs.TemporalStabilityFactor) * TAA_ADAPTIVE_ALPHA_STRENGTH;
 #else
     // PROVENANCE.md DFX-19: still pixels accumulate up to TAA_STILL_HISTORY_FACTOR.
-    return select(g_TAAAttribs.TemporalStabilityFactor, TAA_STILL_HISTORY_FACTOR, IsStill);
+    return select(g_TAA.Attribs.TemporalStabilityFactor, TAA_STILL_HISTORY_FACTOR, IsStill);
 #endif
 }
 
@@ -668,7 +643,8 @@ fn AdaptiveDisocclusion(
     // and camera_expected is valid with |h0 - camera_expected| <= jitter_explainable,
     // then AdaptiveEvidence(camera_expected, ...) <= 0 and the result is
     // identically 0.0 regardless of history_min, history_max, or motion_expected.
-    let camera_expected = AdaptiveDepth(SampleCurrDepth(p), prev_far, prev_inv_range);
+    // DFX-70: the pixel's own depth reprojected (ReprojectDepth).
+    let camera_expected = AdaptiveDepth(ReprojectPixelDepth(vec2<f32>(p) + 0.5, depths.Center), prev_far, prev_inv_range);
     let h0 = AdaptiveDepth(SamplePrevDepth(h), prev_far, prev_inv_range);
     let sky_ok = !(current_max == 0.0 && h0 > 0.0) && !(current_min > 0.0 && h0 <= 0.0);
     if (sky_ok && camera_expected < 1.0 && abs(h0 - camera_expected) <= jitter_explainable) {
@@ -677,6 +653,7 @@ fn AdaptiveDisocclusion(
 
     var center_depth_motion = closest_motion_zw;
     if (any(depths.ClosestCoord != p)) {
+        // Depth motion (ZW), which MotionScale does not scale.
         center_depth_motion = textureLoad(g_TextureMotion, p, 0).zw;
     }
     let motion_expected = AdaptiveMotionExpectedDepth(center_depth_motion, depths.Center, prev_far, prev_inv_range);
@@ -690,16 +667,10 @@ fn AdaptiveDisocclusion(
     // Slow path (disocclusions, silhouettes, high parallax): gather full 3x3
     // previous depth neighborhood with 4 hardware 2x2 textureGather calls.
     let hf = vec2<f32>(h);
-    var g0 = textureGather(g_TexturePrevDepth, g_PointClampSampler, hf * inv_size);
-    var g1 = textureGather(g_TexturePrevDepth, g_PointClampSampler, (hf + vec2<f32>(1.0, 0.0)) * inv_size);
-    var g2 = textureGather(g_TexturePrevDepth, g_PointClampSampler, (hf + vec2<f32>(0.0, 1.0)) * inv_size);
-    var g3 = textureGather(g_TexturePrevDepth, g_PointClampSampler, (hf + vec2<f32>(1.0, 1.0)) * inv_size);
-#if POSTFX_OPTION_HALF_PRECISION_DEPTH
-    g0 = round(g0 * 65535.0) / 65535.0;
-    g1 = round(g1 * 65535.0) / 65535.0;
-    g2 = round(g2 * 65535.0) / 65535.0;
-    g3 = round(g3 * 65535.0) / 65535.0;
-#endif
+    let g0 = textureGather(g_TexturePrevDepth, g_PointClampSampler, hf * inv_size);
+    let g1 = textureGather(g_TexturePrevDepth, g_PointClampSampler, (hf + vec2<f32>(1.0, 0.0)) * inv_size);
+    let g2 = textureGather(g_TexturePrevDepth, g_PointClampSampler, (hf + vec2<f32>(0.0, 1.0)) * inv_size);
+    let g3 = textureGather(g_TexturePrevDepth, g_PointClampSampler, (hf + vec2<f32>(1.0, 1.0)) * inv_size);
     let vmin = min(min(g0, g1), min(g2, g3));
     let vmax = max(max(g0, g1), max(g2, g3));
     let raw_min = min(min(vmin.x, vmin.y), min(vmin.z, vmin.w));
@@ -811,7 +782,8 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     // pixel's 3x3 neighbourhood, which the adaptive depth test reads again.
     let Depths = LoadDepthNeighborhood(PixelCoord, ViewportDim, InvSize);
     let ClosestMotion4 = textureLoad(g_TextureMotion, Depths.ClosestCoord, 0);
-    let ClosestMotion = ClosestMotion4.xy;
+    // DFX-70: NDC motion; the depth motion (ZW) is not scaled.
+    let ClosestMotion = ClosestMotion4.xy * g_TAA.Attribs.MotionScale;
     let Motion = ClosestMotion * F3NDC_XYZ_TO_UVD_SCALE.xy;
 #if TAA_OPTION_MOTION_ADAPTIVE_HISTORY
     let reset_motion = vec4<f32>(ClosestMotion, TAA_ADAPTIVE_HOLD_FRAMES, 0.0);
@@ -827,7 +799,7 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let IsStill = MotionPixels.x < TAA_STILL_MOTION_PIXELS && MotionPixels.y < TAA_STILL_MOTION_PIXELS;
     let PrevPosition = select(Position - Motion * ViewportSize, Position, IsStill);
 
-    if (!IsInsideScreen_f2(PrevPosition, ViewportSize) || g_TAAAttribs.ResetAccumulation != 0u) {
+    if (!IsInsideScreen_f2(PrevPosition, ViewportSize) || g_TAA.Attribs.ResetAccumulation != 0u) {
         return PSOutput(vec4<f32>(SampleCurrColor(PixelCoord), 0.5), reset_motion);
     }
 
@@ -849,7 +821,7 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     }
     let YCoCgSDRPrevColor = RGBToYCoCg(HDRToSDR(RGBHDRPrevColor.xyz));
 
-    if (g_TAAAttribs.SkipRejection != 0u)
+    if (g_TAA.Attribs.SkipRejection != 0u)
     {
         let YCoCgSDRColor = RGBToYCoCg(HDRToSDR(SampleCurrColor(PixelCoord)));
         let RGBHDROutput = SDRToHDR(YCoCgToRGB(mix(YCoCgSDRColor, YCoCgSDRPrevColor, RGBHDRPrevColor.a)));
@@ -857,6 +829,8 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     }
 
     let VarianceGamma = ComputeVarianceGamma(length(Motion));
+    // The jitter in pixels, which the cross's ramp compensation reads; the
+    // reconstruction's weights already hold it (DFX-70).
     let JitterPx = cbCameraAttribs.g_CurrCamera.f2Jitter * F3NDC_XYZ_TO_UVD_SCALE.xy * ViewportSize;
     // DFX-65: the neighbourhood's loads include the pixel's own colour and
     // the jitter-aware 3x3 current-frame reconstruction.
@@ -909,7 +883,7 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     // projection/interpolation residue (DFX-19), rather than exact != 0.
     // The caller decides camera motion on the host, from the cameras it
     // supplied (TemporalAntiAliasing::camera_moved, PROVENANCE.md).
-    if g_TAAAttribs.CameraMotion != 0u || g_TAAAttribs.RigidObjectMotion != 0u || !IsStill {
+    if g_TAA.Attribs.CameraMotion != 0u || g_TAA.Attribs.RigidObjectMotion != 0u || !IsStill {
         hold = TAA_ADAPTIVE_HOLD_FRAMES;
     }
     // PROVENANCE.md, Motion-adaptive TAA, responsive inputs: content that
@@ -977,7 +951,7 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let hull_history = mix(YCoCgSDRPrevColor, RGBToYCoCg(HullRGB), confirmed_outlier * TAA_ADAPTIVE_HULL_STRENGTH);
     let boxed_history = mix(hull_history, YCoCgSDRClampedColor, box_strength);
     let history = mix(boxed_history, YCoCgSDRCurrColor, shading_residual * TAA_ADAPTIVE_SHADING_STRENGTH);
-    let current_weight = (1.0 - g_TAAAttribs.TemporalStabilityFactor) * alpha_strength;
+    let current_weight = (1.0 - g_TAA.Attribs.TemporalStabilityFactor) * alpha_strength;
     let rejection = max(disocclusion, shading_residual * TAA_ADAPTIVE_SHADING_REJECTION);
     let Alpha = min(RGBHDRPrevColor.a, max(1.0 - current_weight - MotionDiffRejection, 0.0)) * (1.0 - rejection);
     let output = SDRToHDR(YCoCgToRGB(mix(YCoCgSDRCurrColor, history, Alpha)));
@@ -992,7 +966,7 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
 #else
     var DepthFactor = 1.0;
     if (!IsStill) {
-        DepthFactor = ComputeDepthDisocclusion(Position, PrevPosition);
+        DepthFactor = ComputeDepthDisocclusion(Position, Depths.Center, PrevPosition);
     }
     let Alpha = min(RGBHDRPrevColor.a * DepthFactor, max(ComputeMaxAlpha(IsStill) - MotionDiffRejection, 0.0));
     let RGBHDROutput = SDRToHDR(YCoCgToRGB(mix(YCoCgSDRCurrColor, YCoCgSDRClampedColor, Alpha)));

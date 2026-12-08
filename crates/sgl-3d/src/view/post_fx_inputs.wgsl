@@ -18,21 +18,16 @@
 struct Inputs {
  // Depth under the effect's finite-far reversed projection (pDepthBufferSRV).
  @builtin(frag_depth) depth:f32,
- // World normal in [-1, 1] (pNormalBufferSRV, read as .xyz).
- @location(0) normal:vec4<f32>,
- // Perceptual roughness in channel 0 (pMaterialBufferSRV, IsRoughnessPerceptual).
- @location(1) material:vec4<f32>,
+ // World normal in [-1, 1] (pNormalBufferSRV, read as .xyz), and the
+ // perceptual roughness in alpha (pMaterialBufferSRV, RoughnessChannel 3,
+ // IsRoughnessPerceptual). The roughness is the G-buffer's or the receiver
+ // layer's, both binary16, or 1: stored exactly, so DiligentFX's traced test
+ // (roughness <= threshold, DFX-62) decides as SGL3D's composition does.
+ @location(0) normal_roughness:vec4<f32>,
  // NDC current - previous position in xy, and the G-buffer's depth motion
  // (previous - current positive view depth in metres, the effect camera's
  // view z) and its validity in zw (pMotionVectorsSRV).
- @location(2) motion:vec4<f32>,
-}
-// A frame without Crystal SSR (fs_temporal): TAA reads the depth and the
-// motion alone, so the normal and the material are neither loaded nor
-// written.
-struct TemporalInputs {
- @builtin(frag_depth) depth:f32,
- @location(0) motion:vec4<f32>,
+ @location(1) motion:vec4<f32>,
 }
 // SGL3D's infinite reversed-Z depth is near / z; the same z under a far
 // plane F is (F d - near) / (F - near). Beyond F (the sky included) is the
@@ -57,9 +52,10 @@ fn inputs_motion(p:vec2<i32>)->vec4<f32> {
  // A planar reflector's surface is not traced either: it takes that
  // roughness.
  let roughness=select(lobe.roughness,1.,planar_coverage_place(reflector_coverage,p)!=0u);
- return Inputs(inputs_depth(d),vec4(lobe.normal,0.),vec4(roughness),inputs_motion(p));
+ return Inputs(inputs_depth(d),vec4(lobe.normal,roughness),inputs_motion(p));
 }
-@fragment fn fs_temporal(@builtin(position) position:vec4<f32>)->TemporalInputs {
- let p=vec2<i32>(position.xy);
- return TemporalInputs(inputs_depth(textureLoad(surface_depth,p,0)),inputs_motion(p));
+// A frame without Crystal SSR: TAA reads the G-buffer's motion itself
+// (TemporalAntiAliasingAttribs::motion_scale), so the depth alone.
+@fragment fn fs_temporal(@builtin(position) position:vec4<f32>)->@builtin(frag_depth) f32 {
+ return inputs_depth(textureLoad(surface_depth,vec2<i32>(position.xy),0));
 }

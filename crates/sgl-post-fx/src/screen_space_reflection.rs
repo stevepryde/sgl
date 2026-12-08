@@ -111,9 +111,60 @@ struct RenderTechniqueKey {
     render_tech: RenderTech,
     feature_flags: FeatureFlags,
     use_reverse_depth: bool,
-    /// The context's `HALF_PRECISION_DEPTH`, whose steps the previous depth
-    /// is rounded to (PROVENANCE.md DFX-65).
-    half_precision_depth: bool,
+}
+
+/// The shaders' `SSR_DEPTH_HIERARCHY_MIPS`: the most mips the depth
+/// hierarchy has.
+const DEPTH_HIERARCHY_MIPS: usize = SSR_DEPTH_HIERARCHY_MAX_MIP as usize + 1;
+
+/// The shaders' `SSRConstants` (PROVENANCE.md DFX-70): the attributes, and
+/// what is computed from them and the frame's size once on the host rather
+/// than at each pixel.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct SsrConstants {
+    attribs: ScreenSpaceReflectionAttribs,
+    /// Per mip of the depth hierarchy: its size in texels and that size's
+    /// reciprocal; zero past its top mip.
+    depth_hierarchy_mips: [[f32; 4]; DEPTH_HIERARCHY_MIPS],
+    /// The bilateral cleanup's `exp(-0.5 r² / σ²)` at the squared tap
+    /// distances 0, 1, 2, 4, 5 and 8, its kernel's (`SSR_BILATERAL_MAX_RADIUS`
+    /// 2); the last two entries unused.
+    bilateral_spatial_weights: [f32; 8],
+    depth_hierarchy_top_mip: u32,
+    padding: [u32; 3],
+}
+
+const _: () = assert!(size_of::<SsrConstants>().is_multiple_of(16));
+
+impl SsrConstants {
+    fn new(attribs: ScreenSpaceReflectionAttribs, width: u32, height: u32, mip_count: u32) -> Self {
+        let mut depth_hierarchy_mips = [[0.0; 4]; DEPTH_HIERARCHY_MIPS];
+        for (mip, entry) in depth_hierarchy_mips
+            .iter_mut()
+            .enumerate()
+            .take(mip_count as usize)
+        {
+            // DFX-54: a mip's size as the texture's, at least one texel.
+            let size = [(width >> mip).max(1) as f32, (height >> mip).max(1) as f32];
+            *entry = [size[0], size[1], 1.0 / size[0], 1.0 / size[1]];
+        }
+        let sigma = f64::from(attribs.bilateral_cleanup_spatial_sigma_factor);
+        let mut bilateral_spatial_weights = [0.0; 8];
+        for (weight, distance_sq) in bilateral_spatial_weights
+            .iter_mut()
+            .zip([0.0_f64, 1.0, 2.0, 4.0, 5.0, 8.0])
+        {
+            *weight = (-0.5 * distance_sq / (sigma * sigma)).exp() as f32;
+        }
+        Self {
+            attribs,
+            depth_hierarchy_mips,
+            bilateral_spatial_weights,
+            depth_hierarchy_top_mip: mip_count.saturating_sub(1),
+            padding: [0; 3],
+        }
+    }
 }
 
 const DEPTH_HIERARCHY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
@@ -198,7 +249,7 @@ pub struct ScreenSpaceReflection {
     bind_groups: BindGroups,
     /// Who creates the techniques' pipelines.
     pipelines: Pipelines,
-    ssr_attribs: ScreenSpaceReflectionAttribs,
+    constants: SsrConstants,
     constant_buffer: wgpu::Buffer,
     resources: Option<Resources>,
     hierarchical_depth_mip_map_rtv: Vec<wgpu::TextureView>,
@@ -209,7 +260,6 @@ pub struct ScreenSpaceReflection {
 
     feature_flags: FeatureFlags,
     use_reverse_depth: bool,
-    half_precision_depth: bool,
 
     /// Seconds since the transition restarted, summed from
     /// `RenderAttributes::frame_time` (`m_FrameTimer`; PROVENANCE.md
@@ -344,12 +394,12 @@ fn draw_pass(
 impl ScreenSpaceReflection {
     /// Creates a new instance of the ScreenSpaceReflection class.
     pub fn new(device: &wgpu::Device) -> Self {
-        let ssr_attribs = ScreenSpaceReflectionAttribs::default();
+        let constants = SsrConstants::new(ScreenSpaceReflectionAttribs::default(), 0, 0, 0);
         let constant_buffer = {
             use wgpu::util::DeviceExt;
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("ScreenSpaceReflection::ConstantBuffer"),
-                contents: bytemuck::bytes_of(&ssr_attribs),
+                contents: bytemuck::bytes_of(&constants),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             })
         };
@@ -357,7 +407,7 @@ impl ScreenSpaceReflection {
             render_tech: HashMap::new(),
             bind_groups: BindGroups::default(),
             pipelines: Arc::new(InPlace),
-            ssr_attribs,
+            constants,
             constant_buffer,
             resources: None,
             hierarchical_depth_mip_map_rtv: Vec::new(),
@@ -366,7 +416,6 @@ impl ScreenSpaceReflection {
             back_buffer_height: 0,
             feature_flags: FeatureFlags::NONE,
             use_reverse_depth: false,
-            half_precision_depth: false,
             frame_timer: None,
             last_frame_idx: None,
             history_reset: false,
@@ -407,9 +456,6 @@ impl ScreenSpaceReflection {
         let use_reverse_depth = post_fx_context
             .get_feature_flags()
             .contains(post_fx_context::FeatureFlags::REVERSED_DEPTH);
-        self.half_precision_depth = post_fx_context
-            .get_feature_flags()
-            .contains(post_fx_context::FeatureFlags::HALF_PRECISION_DEPTH);
         if self.feature_flags != feature_flags || self.use_reverse_depth != use_reverse_depth {
             if self.feature_flags.contains(FeatureFlags::HALF_RESOLUTION)
                 != feature_flags.contains(FeatureFlags::HALF_RESOLUTION)
@@ -708,7 +754,6 @@ impl ScreenSpaceReflection {
             render_tech,
             feature_flags: self.feature_flags,
             use_reverse_depth: self.use_reverse_depth,
-            half_precision_depth: self.half_precision_depth,
         }
     }
 
@@ -721,10 +766,6 @@ impl ScreenSpaceReflection {
             // TextureSubresourceViews
             ("SUPPORTED_SHADER_SRV", "1"),
             ("SSR_OPTION_INVERTED_DEPTH", flag(self.use_reverse_depth)),
-            (
-                "POSTFX_OPTION_HALF_PRECISION_DEPTH",
-                flag(self.half_precision_depth),
-            ),
             (
                 "SSR_OPTION_PREVIOUS_FRAME",
                 flag(self.feature_flags.contains(FeatureFlags::PREVIOUS_FRAME)),
@@ -941,7 +982,6 @@ impl ScreenSpaceReflection {
                         (1, Resource::ConstantBuffer),
                         (2, Resource::Texture),
                         (3, Resource::Texture),
-                        (4, Resource::Texture),
                         (5, Resource::Texture),
                         (6, Resource::Texture),
                         // DFX-65: the caller's previous depth buffer.
@@ -1054,15 +1094,23 @@ impl ScreenSpaceReflection {
         let mut attribs = *render_attribs.ssr_attribs;
         attribs.alpha_interpolation = alpha;
         // DFX-52: at most the depth hierarchy's top mip.
-        let top_mip = self.hierarchical_depth_mip_map_srv.len().saturating_sub(1) as u32;
-        attribs.most_detailed_mip = attribs.most_detailed_mip.min(top_mip);
-        let update_required = bytemuck::bytes_of(&attribs) != bytemuck::bytes_of(&self.ssr_attribs);
+        let mip_count = self.hierarchical_depth_mip_map_srv.len() as u32;
+        attribs.most_detailed_mip = attribs.most_detailed_mip.min(mip_count.saturating_sub(1));
+        // DFX-70: the hierarchy's mips and the cleanup's spatial weights
+        // change only with the frame's size and the attributes.
+        let constants = SsrConstants::new(
+            attribs,
+            self.back_buffer_width,
+            self.back_buffer_height,
+            mip_count,
+        );
+        let update_required = bytemuck::bytes_of(&constants) != bytemuck::bytes_of(&self.constants);
         if update_required {
-            self.ssr_attribs = attribs;
+            self.constants = constants;
             render_attribs.queue.write_buffer(
                 &self.constant_buffer,
                 0,
-                bytemuck::bytes_of(&self.ssr_attribs),
+                bytemuck::bytes_of(&self.constants),
             );
         }
     }
@@ -1434,10 +1482,6 @@ impl ScreenSpaceReflection {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: texture(&r.resolved_depth),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: texture(ctx.get_reprojected_depth()),
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,

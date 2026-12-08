@@ -103,9 +103,9 @@ See [Building games with SGL](../../docs/README.md) for dependency setup.
 As DiligentFX's README describes, per frame:
 
 ```rust,ignore
-context.prepare_resources(&device, &FrameDesc { index, width, height, .. }, post_fx_context::FeatureFlags::REVERSED_DEPTH);
+context.prepare_resources(&FrameDesc { index, width, height, .. }, post_fx_context::FeatureFlags::REVERSED_DEPTH);
 ssr.prepare_resources(&device, &mut encoder, &mut context, FeatureFlags::NONE);
-context.execute(&mut post_fx_context::RenderAttributes { /* depths, cameras */ });
+context.execute(&mut post_fx_context::RenderAttributes { /* previous depth, cameras */ });
 ssr.execute(&mut screen_space_reflection::RenderAttributes { /* G-buffer, attribs */ });
 // ssr.get_ssr_radiance_srv(): rgb reflected radiance, a confidence
 ```
@@ -140,16 +140,19 @@ pipeline the effect leaves its passes out and `execute` returns
 `PostFxExecutionStatus::Pending`, as DiligentFX's effects do while their
 pipelines compile asynchronously (PROVENANCE DFX-2).
 
-`post_fx_context::RenderAttributes::camera_attribs_cb` supplies a read-only
-current/previous camera pair instead of inline `curr_camera` and `prev_camera`.
-A context may alternate between these sources each frame; it uploads inline
-cameras only into its own buffer and never changes the caller’s buffer.
+The context takes the frame's `curr_camera` and `prev_camera` and uploads
+them with the transform from the current camera's clip space to the previous
+one's (`FrameCameraAttribs`), through which SSR's and TAA's temporal passes
+reproject a surface's depth where they read it (DFX-70).
 
 The caller supplies Diligent's conventions: a left-handed camera (view space
 +z forward) with a finite far plane, the depth buffer as a depth texture,
 unit world normals (SSR traces a normal that is not unit length as a miss,
 DFX-52), NDC motion vectors (current − previous) and the
-previous frame's depth. SSR's temporal pass needs four-channel motion
+previous frame's depth. TAA takes motion in another unit, such as SGL3D's
+current − previous UV, through `TemporalAntiAliasingAttribs::motion_scale`,
+which makes its XY NDC (`[2, -2]` for UV with +y down; DFX-70). SSR's
+temporal pass needs four-channel motion
 vectors (such as `Rgba16Float`; it panics on fewer), as motion-adaptive
 TAA does: XY the NDC motion, Z the surface's previous minus current
 camera-space Z, its own and the camera's motion included, and W that depth
@@ -167,8 +170,8 @@ left at `Default`'s 0 they keep no history; SSR's intersection clips rays
 towards the camera at the near plane (DFX-39), just in front of the camera
 when it is left at 0. The SSR output composites as
 `(F0 · LUT.x + LUT.y) · lerp(environment, rgb, a)`.
-`RenderAttributes::pass_timestamps` optionally supplies per-pass timestamp
-writes by the name of each pass's upstream debug group.
+The effects' `RenderAttributes::pass_timestamps` optionally supplies per-pass
+timestamp writes by the name of each pass's upstream debug group.
 `screen_space_reflection::RenderAttributes::frame_time` is the seconds since
 the previous execution, which time the transition fade instead of a clock
 (DFX-24): pass the measured frame time, or create the context with

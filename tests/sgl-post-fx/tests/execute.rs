@@ -273,7 +273,6 @@ fn every_feature_permutation_executes() {
             let previous_depth = depth(&device, &mut encoder, plane);
             for index in 0..3 {
                 context.prepare_resources(
-                    &device,
                     &FrameDesc {
                         index,
                         width: SIZE[0],
@@ -290,12 +289,9 @@ fn every_feature_permutation_executes() {
                     device: &device,
                     queue: &queue,
                     device_context: &mut encoder,
-                    curr_depth_buffer_srv: &current_depth,
                     prev_depth_buffer_srv: &previous_depth,
-                    curr_camera: Some(&curr),
-                    prev_camera: Some(&prev),
-                    camera_attribs_cb: None,
-                    pass_timestamps: None,
+                    curr_camera: &curr,
+                    prev_camera: &prev,
                 });
                 let status = ssr.execute(&mut screen_space_reflection::RenderAttributes {
                     device: &device,
@@ -365,7 +361,6 @@ fn every_taa_feature_permutation_executes() {
             let previous_depth = depth(&device, &mut encoder, plane);
             for index in 0..4 {
                 context.prepare_resources(
-                    &device,
                     &FrameDesc {
                         index,
                         width: SIZE[0],
@@ -382,12 +377,9 @@ fn every_taa_feature_permutation_executes() {
                     device: &device,
                     queue: &queue,
                     device_context: &mut encoder,
-                    curr_depth_buffer_srv: &current_depth,
                     prev_depth_buffer_srv: &previous_depth,
-                    curr_camera: Some(&curr),
-                    prev_camera: Some(&prev),
-                    camera_attribs_cb: None,
-                    pass_timestamps: None,
+                    curr_camera: &curr,
+                    prev_camera: &prev,
                 });
                 let status = taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
                     device: &device,
@@ -524,7 +516,6 @@ fn taa_rejects_history_gradually_by_motion_change_not_speed() {
         let camera = camera(true, 0);
         for index in 0..8u32 {
             context.prepare_resources(
-                &device,
                 &FrameDesc {
                     index,
                     width: SIZE[0],
@@ -545,12 +536,9 @@ fn taa_rejects_history_gradually_by_motion_change_not_speed() {
                 device: &device,
                 queue: &queue,
                 device_context: &mut encoder,
-                curr_depth_buffer_srv: &current_depth,
                 prev_depth_buffer_srv: &previous_depth,
-                curr_camera: Some(&camera),
-                prev_camera: Some(&camera),
-                camera_attribs_cb: None,
-                pass_timestamps: None,
+                curr_camera: &camera,
+                prev_camera: &camera,
             });
             taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
                 device: &device,
@@ -640,7 +628,6 @@ fn taa_still_frames(
     };
     for index in 0..3u32 {
         context.prepare_resources(
-            device,
             &FrameDesc {
                 index,
                 width: SIZE[0],
@@ -661,12 +648,9 @@ fn taa_still_frames(
             device,
             queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &current_depth,
             prev_depth_buffer_srv: &previous_depth,
-            curr_camera: Some(&camera),
-            prev_camera: Some(&camera),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &camera,
+            prev_camera: &camera,
         });
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device,
@@ -836,7 +820,6 @@ fn taa_surfaces_behind_the_previous_camera_take_no_history() {
     for index in 0..8u32 {
         let moved = index == 7;
         context.prepare_resources(
-            &device,
             &FrameDesc {
                 index,
                 width: SIZE[0],
@@ -857,16 +840,13 @@ fn taa_surfaces_behind_the_previous_camera_take_no_history() {
             device: &device,
             queue: &queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &current_depth,
             prev_depth_buffer_srv: if moved {
                 &previous_depth
             } else {
                 &current_depth
             },
-            curr_camera: Some(&camera),
-            prev_camera: Some(if moved { &previous } else { &camera }),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &camera,
+            prev_camera: if moved { &previous } else { &camera },
         });
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device: &device,
@@ -933,7 +913,6 @@ fn taa_a_changed_near_plane_keeps_history() {
         for index in 0..8u32 {
             let changed = index == 7;
             context.prepare_resources(
-                &device,
                 &FrameDesc {
                     index,
                     width: SIZE[0],
@@ -954,16 +933,13 @@ fn taa_a_changed_near_plane_keeps_history() {
                 device: &device,
                 queue: &queue,
                 device_context: &mut encoder,
-                curr_depth_buffer_srv: &current_depth,
                 prev_depth_buffer_srv: if changed {
                     &previous_depth
                 } else {
                     &current_depth
                 },
-                curr_camera: Some(&camera),
-                prev_camera: Some(if changed { &previous } else { &camera }),
-                camera_attribs_cb: None,
-                pass_timestamps: None,
+                curr_camera: &camera,
+                prev_camera: if changed { &previous } else { &camera },
             });
             taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
                 device: &device,
@@ -1215,7 +1191,6 @@ fn ssr_radiance_with_material(
     );
     let mut ssr = ScreenSpaceReflection::new(device);
     context.prepare_resources(
-        device,
         &FrameDesc {
             index: 0,
             width: SIZE[0],
@@ -1234,12 +1209,9 @@ fn ssr_radiance_with_material(
         device,
         queue,
         device_context: &mut encoder,
-        curr_depth_buffer_srv: &current_depth,
         prev_depth_buffer_srv: &previous_depth,
-        curr_camera: Some(camera),
-        prev_camera: Some(camera),
-        camera_attribs_cb: None,
-        pass_timestamps: None,
+        curr_camera: camera,
+        prev_camera: camera,
     });
     ssr.execute(&mut screen_space_reflection::RenderAttributes {
         device,
@@ -2008,9 +1980,13 @@ fn ssr_roughness_zero_reflection_rays_are_finite() {
         ggx_importance_sample_bias: 0.0,
         ..Default::default()
     };
+    // The attributes lead the pass's constants (DFX-70); the rest, which
+    // the sampler does not read, stays zero.
+    let mut constants = vec![0u8; 256];
+    constants[..size_of_val(&attribs)].copy_from_slice(bytemuck::bytes_of(&attribs));
     let attribs = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
-        contents: bytemuck::bytes_of(&attribs),
+        contents: &constants,
         usage: wgpu::BufferUsages::UNIFORM,
     });
     // The blue noise's format, at its largest second value.
@@ -2131,7 +2107,6 @@ fn taa_reprojecting_a_step_by_a_fraction_of_a_pixel_stays_within_its_levels() {
         let mut extremes = [f32::MAX, f32::MIN];
         for index in 0..4u32 {
             context.prepare_resources(
-                &device,
                 &FrameDesc {
                     index,
                     width: SIZE[0],
@@ -2146,12 +2121,9 @@ fn taa_reprojecting_a_step_by_a_fraction_of_a_pixel_stays_within_its_levels() {
                 device: &device,
                 queue: &queue,
                 device_context: &mut encoder,
-                curr_depth_buffer_srv: &current_depth,
                 prev_depth_buffer_srv: &previous_depth,
-                curr_camera: Some(&camera),
-                prev_camera: Some(&camera),
-                camera_attribs_cb: None,
-                pass_timestamps: None,
+                curr_camera: &camera,
+                prev_camera: &camera,
             });
             taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
                 device: &device,
@@ -2226,7 +2198,6 @@ fn taa_infinite_input_texel_keeps_its_output_finite() {
         let previous_depth = depth(&device, &mut encoder, 0.95);
         for index in 0..4 {
             context.prepare_resources(
-                &device,
                 &FrameDesc {
                     index,
                     width: SIZE[0],
@@ -2243,12 +2214,9 @@ fn taa_infinite_input_texel_keeps_its_output_finite() {
                 device: &device,
                 queue: &queue,
                 device_context: &mut encoder,
-                curr_depth_buffer_srv: &current_depth,
                 prev_depth_buffer_srv: &previous_depth,
-                curr_camera: Some(&curr),
-                prev_camera: Some(&prev),
-                camera_attribs_cb: None,
-                pass_timestamps: None,
+                curr_camera: &curr,
+                prev_camera: &prev,
             });
             taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
                 device: &device,
@@ -2309,7 +2277,6 @@ fn taa_first_frame_takes_an_unfilterable_colour() {
     for index in 0..2 {
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         context.prepare_resources(
-            &device,
             &FrameDesc {
                 index,
                 width: SIZE[0],
@@ -2332,12 +2299,9 @@ fn taa_first_frame_takes_an_unfilterable_colour() {
             device: &device,
             queue: &queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &current_depth,
             prev_depth_buffer_srv: &previous_depth,
-            curr_camera: Some(&curr),
-            prev_camera: Some(&prev),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &curr,
+            prev_camera: &prev,
         });
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device: &device,
@@ -2408,7 +2372,6 @@ fn taa_feature_change_restarts_confidence_and_convergence() {
         let previous_depth = depth(&device, &mut encoder, 0.95);
         for index in 0..6 {
             context.prepare_resources(
-                &device,
                 &FrameDesc {
                     index,
                     width: SIZE[0],
@@ -2424,12 +2387,9 @@ fn taa_feature_change_restarts_confidence_and_convergence() {
                 device: &device,
                 queue: &queue,
                 device_context: &mut encoder,
-                curr_depth_buffer_srv: &current_depth,
                 prev_depth_buffer_srv: &previous_depth,
-                curr_camera: Some(&curr),
-                prev_camera: Some(&prev),
-                camera_attribs_cb: None,
-                pass_timestamps: None,
+                curr_camera: &curr,
+                prev_camera: &prev,
             });
             for (track, taa) in effects.iter_mut().enumerate() {
                 // Control creates this pipeline during warm-up; the other
@@ -2557,7 +2517,7 @@ fn taa_a_resize_resets_accumulation() {
             output_width: width,
             output_height: height,
         };
-        context.prepare_resources(&device, &frame, post_fx_context::FeatureFlags::NONE);
+        context.prepare_resources(&frame, post_fx_context::FeatureFlags::NONE);
         taa.prepare_resources(
             &device,
             &mut encoder,
@@ -2569,12 +2529,9 @@ fn taa_a_resize_resets_accumulation() {
             device: &device,
             queue: &queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &current_depth,
             prev_depth_buffer_srv: &previous_depth,
-            curr_camera: Some(&camera),
-            prev_camera: Some(&camera),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &camera,
+            prev_camera: &camera,
         });
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device: &device,
@@ -2683,260 +2640,11 @@ fn ssr_infinite_reflected_texels_keep_its_output_finite() {
     }
 }
 
-/// A device that renders to R16Unorm, as `HALF_PRECISION_DEPTH` requires,
-/// or `None` when the adapter cannot (or, as `device`, when none exists).
-fn half_precision_depth_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let required = std::env::var("SGL_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0");
-    let adapter =
-        match pollster::block_on(wgpu::Instance::default().request_adapter(&Default::default())) {
-            Ok(adapter) => adapter,
-            Err(error) => {
-                assert!(
-                    !required,
-                    "SGL_REQUIRE_GPU is set but no adapter exists: {error}"
-                );
-                return None;
-            }
-        };
-    let features = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
-        | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
-    let renders = adapter
-        .get_texture_format_features(wgpu::TextureFormat::R16Unorm)
-        .allowed_usages
-        .contains(wgpu::TextureUsages::RENDER_ATTACHMENT);
-    if !adapter.features().contains(features) || !renders {
-        eprintln!("skipped: the adapter cannot render to R16Unorm");
-        return None;
-    }
-    Some(
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: features,
-            ..Default::default()
-        }))
-        .unwrap(),
-    )
-}
-
-#[test]
-fn toggling_half_precision_depth_recreates_the_reprojected_depth() {
-    let Some((device, queue)) = half_precision_depth_device() else {
-        return;
-    };
-    let mut context = PostFXContext::new(&device, &queue, Default::default());
-    let reversed = post_fx_context::FeatureFlags::REVERSED_DEPTH;
-    let half = reversed | post_fx_context::FeatureFlags::HALF_PRECISION_DEPTH;
-    // The flag turns on at a constant size, the frame resizes, then the flag
-    // turns off at the new size.
-    for (index, (flags, width, height)) in [
-        (reversed, SIZE[0], SIZE[1]),
-        (half, SIZE[0], SIZE[1]),
-        (half, 80, 60),
-        (reversed, 80, 60),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let index = index as u32;
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let current_depth = depth(&device, &mut encoder, 0.05);
-        let previous_depth = depth(&device, &mut encoder, 0.05);
-        context.prepare_resources(
-            &device,
-            &FrameDesc {
-                index,
-                width,
-                height,
-                output_width: width,
-                output_height: height,
-            },
-            flags,
-        );
-        let expected = if flags.contains(post_fx_context::FeatureFlags::HALF_PRECISION_DEPTH) {
-            wgpu::TextureFormat::R16Unorm
-        } else {
-            wgpu::TextureFormat::R32Float
-        };
-        assert_eq!(
-            context.get_reprojected_depth().texture().format(),
-            expected,
-            "frame {index}: reprojected depth"
-        );
-        let curr = camera(true, index);
-        let prev = camera(true, index.saturating_sub(1));
-        // wgpu's validation panics if a pipeline targets another format.
-        context.execute(&mut RenderAttributes {
-            device: &device,
-            queue: &queue,
-            device_context: &mut encoder,
-            curr_depth_buffer_srv: &current_depth,
-            prev_depth_buffer_srv: &previous_depth,
-            curr_camera: Some(&curr),
-            prev_camera: Some(&prev),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
-        });
-        queue.submit([encoder.finish()]);
-    }
-}
-
-// Camera source changes must bind that frame's cameras without ever writing
-// inline cameras into a caller's allocation. Validation exposes a write into
-// a read-only caller buffer; readback exposes silent writes into a writable one.
-fn context_alternates_camera_sources(caller_usage: wgpu::BufferUsages) {
-    use wgpu::util::DeviceExt;
-    let Some((device, queue)) = device() else {
-        return;
-    };
-    let identity = [
-        1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
-    ];
-    let curr = CameraAttribs {
-        m_view_proj_inv: identity,
-        m_view_proj: identity,
-        ..camera(false, 0)
-    };
-    let original = [curr, curr];
-    let caller = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("caller camera buffer"),
-        contents: bytemuck::cast_slice(&original),
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_SRC | caller_usage,
-    });
-    let bytes = size_of_val(&original) as u64;
-    let caller_readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: bytes,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let depth_readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: 4,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let sampled_depth = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: 4,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: None,
-        source: wgpu::ShaderSource::Wgsl(
-            r#"
-            @group(0) @binding(0) var depth: texture_2d<f32>;
-            @group(0) @binding(1) var<storage, read_write> output: f32;
-            @compute @workgroup_size(1)
-            fn main() { output = textureLoad(depth, vec2<i32>(32, 24), 0).r; }
-        "#
-            .into(),
-        ),
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: None,
-        layout: None,
-        module: &shader,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    let mut context = PostFXContext::new(&device, &queue, Default::default());
-    // Orthographic identity reconstruction makes a surface at z=.25. The
-    // inline previous camera translates it by +.5 or -.125; the caller's
-    // camera does not move it. These are geometric depths, not buffer contents.
-    for (index, offset) in [None, Some(0.5), None, Some(-0.125)]
-        .into_iter()
-        .enumerate()
-    {
-        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let depth = depth(&device, &mut encoder, 0.25);
-        let mut prev = curr;
-        prev.m_view_proj[14] = offset.unwrap_or(0.0);
-        context.prepare_resources(
-            &device,
-            &FrameDesc {
-                index: index as u32,
-                width: SIZE[0],
-                height: SIZE[1],
-                output_width: SIZE[0],
-                output_height: SIZE[1],
-            },
-            post_fx_context::FeatureFlags::NONE,
-        );
-        context.execute(&mut RenderAttributes {
-            device: &device,
-            queue: &queue,
-            device_context: &mut encoder,
-            curr_depth_buffer_srv: &depth,
-            prev_depth_buffer_srv: &depth,
-            curr_camera: Some(&curr),
-            prev_camera: Some(&prev),
-            camera_attribs_cb: offset.is_none().then_some(&caller),
-            pass_timestamps: None,
-        });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(context.get_reprojected_depth()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: sampled_depth.as_entire_binding(),
-                },
-            ],
-        });
-        {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
-        }
-        encoder.copy_buffer_to_buffer(&sampled_depth, 0, &depth_readback, 0, 4);
-        encoder.copy_buffer_to_buffer(&caller, 0, &caller_readback, 0, bytes);
-        queue.submit([encoder.finish()]);
-        if let Some(error) = pollster::block_on(validation.pop()) {
-            panic!("camera source frame {index}: {error}");
-        }
-        depth_readback.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
-        caller_readback.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        {
-            let read = depth_readback.get_mapped_range(..).unwrap();
-            let z = f32::from_le_bytes(read[..4].try_into().unwrap());
-            assert!(
-                (z - [0.25, 0.75, 0.25, 0.125][index]).abs() < 1e-5,
-                "frame {index} reprojected depth is {z}"
-            );
-            let read = caller_readback.get_mapped_range(..).unwrap();
-            assert!(
-                &*read == bytemuck::cast_slice(&original),
-                "frame {index} changed caller cameras"
-            );
-        }
-        depth_readback.unmap();
-        caller_readback.unmap();
-    }
-}
-
-#[test]
-fn context_alternates_read_only_caller_and_inline_cameras() {
-    context_alternates_camera_sources(wgpu::BufferUsages::empty());
-}
-
-#[test]
-fn context_alternates_writable_caller_and_inline_cameras() {
-    context_alternates_camera_sources(wgpu::BufferUsages::COPY_DST);
-}
-
 // Defect: the unchanged render-size fast path leaves the previous output
 // dimensions visible to callers. An output-only resize must be reported
-// immediately while preserving the render-size depth resource.
+// immediately.
 #[test]
-fn context_tracks_output_only_resizes_without_rebuilding_the_depth() {
+fn context_tracks_output_only_resizes() {
     let Some((device, queue)) = device() else {
         return;
     };
@@ -2949,21 +2657,15 @@ fn context_tracks_output_only_resizes_without_rebuilding_the_depth() {
         output_height: 96,
     };
     let flags = post_fx_context::FeatureFlags::TEMPORAL_UPSCALING;
-    context.prepare_resources(&device, &first, flags);
-    let depth = context.get_reprojected_depth().clone();
+    context.prepare_resources(&first, flags);
     let resized = FrameDesc {
         index: 8,
         output_width: 192,
         output_height: 108,
         ..first
     };
-    context.prepare_resources(&device, &resized, flags);
+    context.prepare_resources(&resized, flags);
     assert_eq!(*context.get_frame_desc(), resized);
-    assert_eq!(
-        context.get_reprojected_depth(),
-        &depth,
-        "output resize keeps the render-size depth resource"
-    );
 }
 
 /// PROVENANCE.md DFX-64. Defect: the reprojected depth of a texel taken at a
@@ -2976,27 +2678,35 @@ fn context_tracks_output_only_resizes_without_rebuilding_the_depth() {
 /// jitter's, times 2 m over the projection's scale. The previous camera
 /// stood 0.3 m to the side and 0.5 m back, turned 20 degrees about the
 /// vertical: the point's distance along its axis, which its height does
-/// not change, gives the depth its projection writes. The context's f32
-/// path agrees within a few rounding steps of a depth (under 2e-6); with
-/// the shift the turn takes the half-pixel offset into depth, 1e-4 to
-/// 2.5e-4 off across the screen.
+/// not change, gives the depth its projection writes. The shaders'
+/// `ReprojectDepth` at each texel centre, through the host's
+/// `FrameCameraAttribs` matrix (DFX-70), agrees within a few rounding steps
+/// of a depth (under 2e-6); with the shift the turn takes the half-pixel
+/// offset into depth, 1e-4 to 2.5e-4 off across the screen.
 #[test]
 fn reprojected_depth_is_of_the_surface_a_jittered_texel_holds() {
     let Some((device, queue)) = device() else {
         return;
     };
+    // The shaders' own ReprojectDepth, at each texel centre of a plane
+    // whose every texel holds `depth`.
+    let source = sgl_post_fx::shaders::shader_source("PostFX_Common.fxh", &[])
+        + "
+        struct Inputs { clip_to_prev_clip: mat4x4<f32>, depth: f32 }
+        @group(0) @binding(0) var<uniform> inputs: Inputs;
+        @group(0) @binding(1) var<storage, read_write> output: array<f32>;
+        @compute @workgroup_size(8, 8)
+        fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+            let size = vec2<u32>("
+        + &format!("{}u, {}u", SIZE[0], SIZE[1])
+        + ");
+            let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(size);
+            output[id.y * size.x + id.x] =
+                ReprojectDepth(uv, inputs.depth, inputs.clip_to_prev_clip, 0.0);
+        }";
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
-        source: wgpu::ShaderSource::Wgsl(
-            "@group(0) @binding(0) var depth: texture_2d<f32>;
-             @group(0) @binding(1) var<storage, read_write> output: array<f32>;
-             @compute @workgroup_size(8, 8)
-             fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-                 let size = textureDimensions(depth);
-                 output[id.y * size.x + id.x] = textureLoad(depth, id.xy, 0).r;
-             }"
-            .into(),
-        ),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
     });
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: None,
@@ -3022,35 +2732,18 @@ fn reprojected_depth_is_of_the_surface_a_jittered_texel_holds() {
         let prev = moved(camera(reversed, 0), EYE, yaw);
         let depth_at = |z: f64| f64::from(curr.m_proj[10]) + f64::from(curr.m_proj[14]) / z;
 
-        let mut context = PostFXContext::new(&device, &queue, Default::default());
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let plane = depth(&device, &mut encoder, depth_at(PLANE) as f32);
-        context.prepare_resources(
-            &device,
-            &FrameDesc {
-                index: 1,
-                width: SIZE[0],
-                height: SIZE[1],
-                output_width: SIZE[0],
-                output_height: SIZE[1],
-            },
-            if reversed {
-                post_fx_context::FeatureFlags::REVERSED_DEPTH
-            } else {
-                post_fx_context::FeatureFlags::NONE
-            },
+        use wgpu::util::DeviceExt;
+        let mut inputs = [0f32; 20];
+        inputs[..16].copy_from_slice(
+            &sgl_post_fx::structures::FrameCameraAttribs::new(&curr, &prev).curr_clip_to_prev_clip,
         );
-        context.execute(&mut RenderAttributes {
-            device: &device,
-            queue: &queue,
-            device_context: &mut encoder,
-            curr_depth_buffer_srv: &plane,
-            prev_depth_buffer_srv: &plane,
-            curr_camera: Some(&curr),
-            prev_camera: Some(&prev),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+        inputs[16] = depth_at(PLANE) as f32;
+        let inputs = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&inputs),
+            usage: wgpu::BufferUsages::UNIFORM,
         });
+        let mut encoder = device.create_command_encoder(&Default::default());
         let sampled = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: bytes,
@@ -3069,7 +2762,7 @@ fn reprojected_depth_is_of_the_surface_a_jittered_texel_holds() {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(context.get_reprojected_depth()),
+                    resource: inputs.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -3152,7 +2845,7 @@ fn taa_run(
             output_width: SIZE[0],
             output_height: SIZE[1],
         };
-        context.prepare_resources(device, &frame, post_fx_context::FeatureFlags::NONE);
+        context.prepare_resources(&frame, post_fx_context::FeatureFlags::NONE);
         taa.prepare_resources(
             device,
             &mut encoder,
@@ -3164,12 +2857,9 @@ fn taa_run(
             device,
             queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &current_depth,
             prev_depth_buffer_srv: &previous_depth,
-            curr_camera: Some(&camera),
-            prev_camera: Some(&camera),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &camera,
+            prev_camera: &camera,
         });
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device,

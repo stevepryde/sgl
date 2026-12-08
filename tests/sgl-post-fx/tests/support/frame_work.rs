@@ -1,7 +1,7 @@
-//! #973 (PROVENANCE.md DFX-65): the work a frame of the context and TAA
-//! does, and that TAA's result is unchanged by doing less of it: the passes
-//! drawn, the textures held, the previous depth read from the caller's
-//! buffer, and the 3x3 neighbourhoods loaded once.
+//! #973 (PROVENANCE.md DFX-65) and #1057 (DFX-70): the work a frame of the
+//! context and TAA does, and that TAA's result is unchanged by doing less of
+//! it: the passes drawn, the textures held, the previous depth read from the
+//! caller's buffer, and the 3x3 neighbourhoods loaded once.
 use super::*;
 use std::cell::RefCell;
 
@@ -24,12 +24,33 @@ fn resolve(
     taa_flags: temporal_anti_aliasing::FeatureFlags,
     frames: &[Frame<'_>],
 ) -> Vec<[f32; 4]> {
+    resolve_with(
+        device,
+        queue,
+        camera,
+        (context_flags, taa_flags),
+        &TemporalAntiAliasingAttribs::default(),
+        frames,
+    )
+}
+
+/// `resolve` with `taa_attribs`.
+fn resolve_with(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    camera: &CameraAttribs,
+    (context_flags, taa_flags): (
+        post_fx_context::FeatureFlags,
+        temporal_anti_aliasing::FeatureFlags,
+    ),
+    taa_attribs: &TemporalAntiAliasingAttribs,
+    frames: &[Frame<'_>],
+) -> Vec<[f32; 4]> {
     let mut context = PostFXContext::new(device, queue, Default::default());
     let mut taa = TemporalAntiAliasing::new(device);
     for (index, frame) in frames.iter().enumerate() {
         let mut encoder = device.create_command_encoder(&Default::default());
         context.prepare_resources(
-            device,
             &FrameDesc {
                 index: index as u32,
                 width: SIZE[0],
@@ -44,12 +65,9 @@ fn resolve(
             device,
             queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: frame.depth,
             prev_depth_buffer_srv: frame.previous_depth,
-            curr_camera: Some(camera),
-            prev_camera: Some(camera),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: camera,
+            prev_camera: camera,
         });
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device,
@@ -60,7 +78,7 @@ fn resolve(
             depth_buffer_srv: frame.depth,
             motion_vectors_srv: frame.motion,
             responsive_masks: &[],
-            taa_attribs: &TemporalAntiAliasingAttribs::default(),
+            taa_attribs,
             accumulation_buffer_idx: 0,
             pass_timestamps: None,
         });
@@ -98,9 +116,10 @@ const FIRST_RESOLVE_CONFIDENCE: f32 = 1.0 / 1.5;
 
 // Defect: a frame draws passes nothing reads. Before #973 the context copied
 // the previous depth buffer into a texture of its own and drew the blue
-// noise every frame, which only SSR's rays read. Oracle, from the
-// requirement: a frame of TAA alone draws the reprojected depth and the
-// resolve, and nothing else; a frame with SSR also draws the noise, once,
+// noise every frame, which only SSR's rays read; before #1057 it drew a
+// reprojected depth the resolve and SSR's temporal pass can compute where
+// they read it. Oracle, from the requirement: a frame of TAA alone draws
+// the resolve, and nothing else; a frame with SSR also draws the noise, once,
 // before the intersection that reads it. The passes are those the effects
 // ask the profiling hook to time, one call per pass drawn.
 #[test]
@@ -156,7 +175,6 @@ fn a_frame_draws_only_the_passes_its_effects_read() {
             };
             let mut encoder = device.create_command_encoder(&Default::default());
             context.prepare_resources(
-                &device,
                 &FrameDesc {
                     index,
                     width: SIZE[0],
@@ -180,12 +198,9 @@ fn a_frame_draws_only_the_passes_its_effects_read() {
                 device: &device,
                 queue: &queue,
                 device_context: &mut encoder,
-                curr_depth_buffer_srv: &depth_buffer,
                 prev_depth_buffer_srv: &depth_buffer,
-                curr_camera: Some(&camera),
-                prev_camera: Some(&camera),
-                camera_attribs_cb: None,
-                pass_timestamps: Some(&record),
+                curr_camera: &camera,
+                prev_camera: &camera,
             });
             if let Some(ssr) = &mut ssr {
                 ssr.execute(&mut screen_space_reflection::RenderAttributes {
@@ -236,22 +251,19 @@ fn a_frame_draws_only_the_passes_its_effects_read() {
                 "the previous depth is the caller's buffer: {drawn:?}"
             );
         } else {
-            assert_eq!(
-                drawn,
-                ["ComputeReprojectedDepth", "TemporalAccumulation"],
-                "a frame of TAA alone"
-            );
+            assert_eq!(drawn, ["TemporalAccumulation"], "a frame of TAA alone");
         }
     }
 }
 
-// Defect: the context keeps a render-size copy of the previous depth beside
-// the reprojected depth (before #973, and upstream). Oracle: wgpu's own
-// count of the device's textures (`wgpu::Instance::generate_report`) rises
-// by one when the context prepares a frame's resources, the reprojected
-// depth; the previous depth is the caller's buffer.
+// Defect: the context keeps a render-size copy of the previous depth (before
+// #973, and upstream) or a reprojected depth (before #1057). Oracle: wgpu's
+// own count of the device's textures (`wgpu::Instance::generate_report`)
+// does not rise when the context prepares a frame's resources: the previous
+// depth is the caller's buffer, and the effects reproject depth where they
+// read it.
 #[test]
-fn the_context_holds_one_render_size_depth() {
+fn the_context_holds_no_render_size_texture() {
     let instance = wgpu::Instance::default();
     let required = std::env::var("SGL_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0");
     let adapter = match pollster::block_on(instance.request_adapter(&Default::default())) {
@@ -272,7 +284,6 @@ fn the_context_holds_one_render_size_depth() {
     let mut context = PostFXContext::new(&device, &queue, Default::default());
     let before = textures();
     context.prepare_resources(
-        &device,
         &FrameDesc {
             index: 0,
             width: SIZE[0],
@@ -282,7 +293,7 @@ fn the_context_holds_one_render_size_depth() {
         },
         post_fx_context::FeatureFlags::REVERSED_DEPTH,
     );
-    assert_eq!(textures() - before, 1, "the reprojected depth alone");
+    assert_eq!(textures(), before, "no texture of the frame's size");
 }
 
 // DFX-65. Defect: TAA's depth test reading another texture than the caller's
@@ -369,61 +380,79 @@ impl Clone for Frame<'_> {
 }
 impl Copy for Frame<'_> {}
 
-// DFX-65. Defect: under `HALF_PRECISION_DEPTH` the previous depth read at
-// the caller's full precision and compared with the reprojected depth's
-// R16Unorm steps, so a surface that has not moved in depth reads as another
-// one where the steps are coarse. Oracle: one plane in both depth buffers is
-// not a disocclusion, whatever the context stores its depth in. The plane is
-// 50 m ahead under a 1 mm near plane and a 100 m far one: its depth, 1.0e-5,
-// is 0.66 of an R16Unorm step, which rounds to one whole step, the depth of
-// a surface 39.6 m ahead. Against the unrounded 50 m the test's weight is
-// exp(-10.4 / 50) = 0.81, under its 0.9: every pixel would lose its history
-// and store 0.5. Rounded alike, the two depths are equal and the pixels that
-// came from on screen keep it.
+// DFX-70. Defect: `motion_scale` applied to some of the resolve's motion
+// reads and not others (the pixel's, the closest depth's, the placeholder's
+// it stores for the next frame), or with another sign. Oracle: the motion
+// given as SGL3D gives it, current - previous UV (+y down), with the scale
+// [2, -2] is the motion given in NDC (+y up) with the default scale, so TAA
+// resolves both alike, texel for texel, over a pan of 2 pixels right and 3
+// up a frame, with motion-adaptive history, which reads the depth motion
+// unscaled too. Every motion is exact in binary16 and its scaling exact in
+// binary32.
 #[test]
-fn half_precision_depth_compares_the_previous_depth_in_its_own_steps() {
-    let Some((device, queue)) = half_precision_depth_device() else {
+fn taa_motion_in_uv_with_its_scale_resolves_as_in_ndc() {
+    let Some((device, queue)) = device() else {
         return;
     };
-    let camera = camera_with_near(true, 0, 0.001);
-    let plane = depth_at(&camera, 50.0);
-    let steps = plane * 65535.0;
-    assert!(
-        (0.6..0.7).contains(&steps),
-        "the fixture's depth is {steps} R16Unorm steps"
-    );
     let mut encoder = device.create_command_encoder(&Default::default());
-    let depth_buffer = depth(&device, &mut encoder, plane);
+    let depth_buffer = depth(&device, &mut encoder, 0.05);
     queue.submit([encoder.finish()]);
-    let color = texture(
-        &device,
-        &queue,
-        wgpu::TextureFormat::Rgba16Float,
-        &half(&[4.0, 2.0, 1.0, 1.0]),
-    );
-    let motion = pan(&device, &queue);
-    let frame = Frame {
-        color: &color,
-        motion: &motion,
-        depth: &depth_buffer,
-        previous_depth: &depth_buffer,
+    let pictures: Vec<_> = (0..3)
+        .map(|frame| {
+            colors(&device, &queue, move |x, y| {
+                [
+                    ((x + 2 * frame) % 7) as f32 * 0.25,
+                    ((y + 48 - 3 * frame) % 5) as f32 * 0.5,
+                    1.0,
+                ]
+            })
+        })
+        .collect();
+    let ndc = [4.0 / SIZE[0] as f32, 6.0 / SIZE[1] as f32];
+    let motion = |xy: [f32; 2]| {
+        texture(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba16Float,
+            &half(&[xy[0], xy[1], 0.25, 1.0]),
+        )
     };
-    let texels = resolve(
-        &device,
-        &queue,
-        &camera,
-        post_fx_context::FeatureFlags::REVERSED_DEPTH
-            | post_fx_context::FeatureFlags::HALF_PRECISION_DEPTH,
-        temporal_anti_aliasing::FeatureFlags::NONE,
-        &[frame, frame],
-    );
+    let in_ndc = motion(ndc);
+    let in_uv = motion([ndc[0] / 2.0, ndc[1] / -2.0]);
+    let run = |motion: &wgpu::TextureView, motion_scale: [f32; 2]| {
+        let frames: Vec<_> = pictures
+            .iter()
+            .map(|color| Frame {
+                color,
+                motion,
+                depth: &depth_buffer,
+                previous_depth: &depth_buffer,
+            })
+            .collect();
+        resolve_with(
+            &device,
+            &queue,
+            &camera(true, 0),
+            (
+                post_fx_context::FeatureFlags::REVERSED_DEPTH,
+                temporal_anti_aliasing::FeatureFlags::BICUBIC_FILTER
+                    | temporal_anti_aliasing::FeatureFlags::MOTION_ADAPTIVE_HISTORY,
+            ),
+            &TemporalAntiAliasingAttribs {
+                motion_scale,
+                ..Default::default()
+            },
+            &frames,
+        )
+    };
+    let from_ndc = run(&in_ndc, [1.0, 1.0]);
+    let from_uv = run(&in_uv, [2.0, -2.0]);
     for y in 0..SIZE[1] {
-        // Column 0 came from off screen.
-        for x in 1..SIZE[0] {
-            let confidence = texels[texel(x, y)][3];
-            assert!(
-                (confidence - FIRST_RESOLVE_CONFIDENCE).abs() < 1e-3,
-                "({x}, {y}) stores confidence {confidence}: the plane lost its history"
+        for x in 0..SIZE[0] {
+            assert_eq!(
+                from_uv[texel(x, y)],
+                from_ndc[texel(x, y)],
+                "({x}, {y}) resolves otherwise from UV motion"
             );
         }
     }

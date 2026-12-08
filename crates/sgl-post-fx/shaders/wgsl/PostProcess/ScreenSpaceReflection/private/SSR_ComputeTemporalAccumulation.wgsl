@@ -22,7 +22,6 @@
 @group(0) @binding(2) var g_TextureMotion: texture_2d<f32>;
 @group(0) @binding(3) var g_TextureHitDepth: texture_2d<f32>;
 
-@group(0) @binding(4) var g_TextureCurrDepth: texture_2d<f32>;
 @group(0) @binding(5) var g_TextureCurrRadiance: texture_2d<f32>;
 @group(0) @binding(6) var g_TextureCurrVariance: texture_2d<f32>;
 
@@ -62,11 +61,6 @@ struct PSOutput
     @location(1) Variance: f32,
 }
 
-fn LoadCurrDepth(PixelCoord: vec2<i32>) -> f32
-{
-    return HlslLoad(g_TextureCurrDepth, PixelCoord, 0).x;
-}
-
 // PROVENANCE.md DFX-63: the surface's own depth in the previous camera's
 // device depth. Where the motion's depth motion is valid (W > 0) it is the
 // surface's view Z now plus that motion (previous minus current view Z,
@@ -74,16 +68,17 @@ fn LoadCurrDepth(PixelCoord: vec2<i32>) -> f32
 // movement as well as the camera's, so a surface the camera follows keeps
 // its depth; on or behind the previous camera's plane it is that camera's
 // near-plane depth, which ComputeReprojection rejects (DFX-32). Elsewhere it
-// is the context's reprojected depth, which moves the surface with the
-// camera alone, as TAA's adaptive test falls back to it.
-fn LoadExpectedPrevDepth(PixelCoord: vec2<i32>) -> f32
+// is the surface's depth reprojected through the cameras (ReprojectDepth,
+// DFX-70), which moves the surface with the camera alone, as TAA's adaptive
+// test falls back to it. `Depth` is the pixel's own depth.
+fn LoadExpectedPrevDepth(PixelCoord: vec2<i32>, Depth: f32, DepthMotion: vec2<f32>) -> f32
 {
-    let DepthMotion = HlslLoad(g_TextureMotion, PixelCoord, 0).zw;
     if (!(DepthMotion.y > 0.0)) {
-        return LoadCurrDepth(PixelCoord);
+        let UV = (vec2<f32>(PixelCoord) + 0.5) * cbCameraAttribs.g_CurrCamera.f4ViewportSize.zw;
+        return ReprojectDepth(UV, Depth, cbCameraAttribs.mCurrClipToPrevClip, cbCameraAttribs.g_PrevCamera.fNearPlaneDepth);
     }
     let PrevProj = cbCameraAttribs.g_PrevCamera.mProj;
-    let PrevCamZ = DepthToCameraZ(HlslLoadDepth(g_TextureDepth, PixelCoord, 0), cbCameraAttribs.g_CurrCamera.mProj) + DepthMotion.x;
+    let PrevCamZ = DepthToCameraZ(Depth, cbCameraAttribs.g_CurrCamera.mProj) + DepthMotion.x;
     if (!(PrevProj[2][3] * PrevCamZ + PrevProj[3][3] > 0.0)) {
         return cbCameraAttribs.g_PrevCamera.fNearPlaneDepth;
     }
@@ -103,11 +98,6 @@ fn LoadHitDepth(PixelCoord: vec2<i32>) -> f32
 fn LoadCurrRadiance(PixelCoord: vec2<i32>) -> vec4<f32>
 {
     return HlslLoad(g_TextureCurrRadiance, PixelCoord, 0);
-}
-
-fn LoadCurrVariance(PixelCoord: vec2<i32>) -> f32
-{
-    return HlslLoad(g_TextureCurrVariance, PixelCoord, 0).x;
 }
 
 fn LoadPrevRadiance(PixelCoord: vec2<i32>) -> vec4<f32>
@@ -160,6 +150,38 @@ fn ComputePixelStatistic(PixelCoord: vec2<i32>) -> PixelStatistic
     return Desc;
 }
 
+// Whether the fallback search's bilinear corner at `FetchCoord` holds the
+// surface: its previous depth agrees with `CurrCamZ` to half the threshold.
+fn SearchCornerPasses(FetchCoord: vec2<i32>, JitterDeltaPixels: vec2<f32>, CurrCamZ: f32) -> bool
+{
+    return PreviousDepthDisocclusion(g_TexturePrevDepth, vec2<f32>(FetchCoord) + 0.5 + JitterDeltaPixels, CurrCamZ) > (SSR_DISOCCLUSION_THRESHOLD / 2.0);
+}
+
+// PROVENANCE.md DFX-70: SearchCornerPasses of a corner, once. The nine
+// search positions are the reprojected one and its neighbours, whole pixels
+// apart, so their bilinear corners lie on the 4x4 grid of fetch coordinates
+// from `Origin`, and each of those that two to four positions share is
+// tested once: bit y * 4 + x of `Known` says whether Origin + (x, y) was
+// tested and of `Passed` whether it passed. The result depends on the
+// coordinate alone, so it is the test's own; a corner off the grid (a
+// clamped one) is tested where it is read.
+fn SearchCornerWeight(FetchCoord: vec2<i32>, Origin: vec2<i32>, Known: ptr<function, u32>, Passed: ptr<function, u32>,
+                      JitterDeltaPixels: vec2<f32>, CurrCamZ: f32) -> f32
+{
+    let Cell = FetchCoord - Origin;
+    if (any(Cell < vec2<i32>(0)) || any(Cell > vec2<i32>(3))) {
+        return select(0.0, 1.0, SearchCornerPasses(FetchCoord, JitterDeltaPixels, CurrCamZ));
+    }
+    let Bit = 1u << u32(Cell.y * 4 + Cell.x);
+    if ((*Known & Bit) == 0u) {
+        *Known |= Bit;
+        if (SearchCornerPasses(FetchCoord, JitterDeltaPixels, CurrCamZ)) {
+            *Passed |= Bit;
+        }
+    }
+    return select(0.0, 1.0, (*Passed & Bit) != 0u);
+}
+
 // PrevColor is the history already sampled at PrevPos (PROVENANCE.md DFX-66).
 fn ComputeReprojection(PrevPos: vec2<f32>, PrevColor: vec4<f32>, CurrDepth: f32) -> ProjectionDesc
 {
@@ -180,9 +202,13 @@ fn ComputeReprojection(PrevPos: vec2<f32>, PrevColor: vec4<f32>, CurrDepth: f32)
         Desc.IsSuccess = PreviousDepthDisocclusion(g_TexturePrevDepth, PrevPos + JitterDeltaPixels, CurrCamZ) > SSR_DISOCCLUSION_THRESHOLD;
     }
 
-    let DepthDim = vec2<i32>(textureDimensions(g_TextureCurrDepth));
+    let DepthDim = vec2<i32>(textureDimensions(g_TextureDepth));
     if (!Desc.IsSuccess)
     {
+        // DFX-70: the corners' tests, each made once (SearchCornerWeight).
+        let Origin = vec2<i32>(floor(PrevPos - 0.5)) - vec2<i32>(1);
+        var Known = 0u;
+        var Passed = 0u;
         var BestWeights     = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         var BestFetchCoords = vec4<i32>(0, 0, 0, 0);
         var BestTotalWeight = 0.0;
@@ -207,10 +233,10 @@ fn ComputeReprojection(PrevPos: vec2<f32>, PrevColor: vec4<f32>, CurrDepth: f32)
             var Weights: vec4<f32>;
             GetBilinearSamplingInfoUC(Location, DepthDim, &FetchCoords, &Weights);
 
-            Weights.x *= select(0.0, 1.0, PreviousDepthDisocclusion(g_TexturePrevDepth, vec2<f32>(FetchCoords.xy) + 0.5 + JitterDeltaPixels, CurrCamZ) > (SSR_DISOCCLUSION_THRESHOLD / 2.0));
-            Weights.y *= select(0.0, 1.0, PreviousDepthDisocclusion(g_TexturePrevDepth, vec2<f32>(FetchCoords.zy) + 0.5 + JitterDeltaPixels, CurrCamZ) > (SSR_DISOCCLUSION_THRESHOLD / 2.0));
-            Weights.z *= select(0.0, 1.0, PreviousDepthDisocclusion(g_TexturePrevDepth, vec2<f32>(FetchCoords.xw) + 0.5 + JitterDeltaPixels, CurrCamZ) > (SSR_DISOCCLUSION_THRESHOLD / 2.0));
-            Weights.w *= select(0.0, 1.0, PreviousDepthDisocclusion(g_TexturePrevDepth, vec2<f32>(FetchCoords.zw) + 0.5 + JitterDeltaPixels, CurrCamZ) > (SSR_DISOCCLUSION_THRESHOLD / 2.0));
+            Weights.x *= SearchCornerWeight(FetchCoords.xy, Origin, &Known, &Passed, JitterDeltaPixels, CurrCamZ);
+            Weights.y *= SearchCornerWeight(FetchCoords.zy, Origin, &Known, &Passed, JitterDeltaPixels, CurrCamZ);
+            Weights.z *= SearchCornerWeight(FetchCoords.xw, Origin, &Known, &Passed, JitterDeltaPixels, CurrCamZ);
+            Weights.w *= SearchCornerWeight(FetchCoords.zw, Origin, &Known, &Passed, JitterDeltaPixels, CurrCamZ);
 
             let TotalWeight = dot(Weights, vec4<f32>(1.0, 1.0, 1.0, 1.0));
             if (TotalWeight > BestTotalWeight)
@@ -280,12 +306,18 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
         return PSOutput(vec4<f32>(0.0), 1.0);
     }
 
-    // Secondary reprojection based on ray lengths:
-    // https://www.ea.com/seed/news/seed-dd18-presentation-slides-raytracing (Slide 45)
-    let PixelStat = ComputePixelStatistic(vec2<i32>(Position.xy));
-    let HitDepth = LoadHitDepth(vec2<i32>(Position.xy));
     let Pixel = vec2<i32>(Position.xy);
     let Current = LoadCurrRadiance(Pixel);
+    // PROVENANCE.md DFX-49: a reset history is no history, as where reprojection fails: the
+    // frame takes the current radiance, as TAA's resolve does on a reset. DFX-70: nothing of
+    // the history is read then.
+    if (g_HistoryReset != 0u) {
+        return PSOutput(Current, 1.0);
+    }
+
+    // Secondary reprojection based on ray lengths:
+    // https://www.ea.com/seed/news/seed-dd18-presentation-slides-raytracing (Slide 45)
+    let HitDepth = LoadHitDepth(Pixel);
     let CurrentLuminance = Luminance(Current.rgb);
     let Motion = HlslLoad(g_TextureMotion, Pixel, 0);
     let Curr = cbCameraAttribs.g_CurrCamera;
@@ -321,14 +353,14 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let UseIncidentPoint = !HitInside || (IncidentInside && (!HasSeparateHit || PrevDistanceIncidentPoint < PrevDistanceReflectionHit));
     let PrevCoord = select(PrevReflectionHit, PrevIncidentPoint, UseIncidentPoint);
     let PrevColor = select(PrevColorReflectionHit, PrevColorIncidentPoint, UseIncidentPoint);
-    let ExpectedPrevDepth = LoadExpectedPrevDepth(Pixel);
+    let ExpectedPrevDepth = LoadExpectedPrevDepth(Pixel, SurfaceDepth, Motion.zw);
     let Reprojection = ComputeReprojection(PrevCoord, PrevColor, ExpectedPrevDepth);
 
     var Output: PSOutput;
-    // PROVENANCE.md DFX-49: a reset history is no history, as where reprojection fails: the
-    // frame takes the current radiance, as TAA's resolve does on a reset.
-    if (g_HistoryReset == 0u && Reprojection.IsSuccess)
+    if (Reprojection.IsSuccess)
     {
+        // DFX-70: the neighbourhood's statistics, which only a history clamps to.
+        let PixelStat = ComputePixelStatistic(Pixel);
         let ColorMin = PixelStat.Mean - SSR_TEMPORAL_VARIANCE_GAMMA * PixelStat.StdDev;
         let ColorMax = PixelStat.Mean + SSR_TEMPORAL_VARIANCE_GAMMA * PixelStat.StdDev;
         let PrevRadiance = clamp(Reprojection.Color, ColorMin, ColorMax);
@@ -354,10 +386,12 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
                 }
             }
         }
-        let SourceWeight = 1.0 - HlslLoad(g_TextureCurrVariance, Pixel, 0).g;
+        // The variance (R) and the source's motion disagreement (G), in one load.
+        let CurrVariance = HlslLoad(g_TextureCurrVariance, Pixel, 0);
+        let SourceWeight = 1.0 - CurrVariance.g;
         Output.Radiance = mix(Current, PrevRadiance,
                               g_SSRAttribs.TemporalRadianceStabilityFactor * ReceiverWeight * SourceWeight);
-        Output.Variance = mix(LoadCurrVariance(vec2<i32>(Position.xy)), PrevVariance, g_SSRAttribs.TemporalVarianceStabilityFactor);
+        Output.Variance = mix(CurrVariance.r, PrevVariance, g_SSRAttribs.TemporalVarianceStabilityFactor);
     }
     else
     {

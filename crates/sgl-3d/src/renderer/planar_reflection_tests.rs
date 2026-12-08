@@ -295,7 +295,7 @@ impl Stage {
         let (roughness, [from, result]) = match self.settings.reflection_method {
             ReflectionMethod::Crystal => {
                 let post_fx = self.main.post_fx.as_ref().unwrap();
-                (0, post_fx.traced_from_and_result().unwrap())
+                (3, post_fx.traced_from_and_result().unwrap())
             }
             ReflectionMethod::Velvet => {
                 let velvet = self.main.reflections.velvet().unwrap();

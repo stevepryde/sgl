@@ -173,7 +173,6 @@ fn sequence(
             temporal_anti_aliasing::FeatureFlags::NONE
         };
         context.prepare_resources(
-            device,
             &FrameDesc {
                 index,
                 width: SIZE[0],
@@ -193,12 +192,9 @@ fn sequence(
             device,
             queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &current_depth,
             prev_depth_buffer_srv: prev_depth,
-            curr_camera: Some(&curr),
-            prev_camera: Some(&previous_camera),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &curr,
+            prev_camera: &previous_camera,
         });
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device,
@@ -552,7 +548,6 @@ fn taa_adaptive_resting_thin_occluder_departure_does_not_leave_a_ghost() {
                 }
                 let curr = jittered_camera(reversed, index, jitter, 0.);
                 context.prepare_resources(
-                    &device,
                     &FrameDesc {
                         index,
                         width: SIZE[0],
@@ -571,12 +566,9 @@ fn taa_adaptive_resting_thin_occluder_departure_does_not_leave_a_ghost() {
                     device: &device,
                     queue: &queue,
                     device_context: &mut encoder,
-                    curr_depth_buffer_srv: &current_depth,
                     prev_depth_buffer_srv: prev_depth.as_ref().unwrap_or(&current_depth),
-                    curr_camera: Some(&curr),
-                    prev_camera: Some(&prev_camera),
-                    camera_attribs_cb: None,
-                    pass_timestamps: None,
+                    curr_camera: &curr,
+                    prev_camera: &prev_camera,
                 });
                 taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
                     device: &device,
@@ -691,7 +683,6 @@ fn depth_motion_sequence(
         let mut encoder = device.create_command_encoder(&Default::default());
         let current_depth = depth(device, &mut encoder, curr.m_proj[10] + curr.m_proj[14] / z);
         context.prepare_resources(
-            device,
             &FrameDesc {
                 index,
                 width: SIZE[0],
@@ -710,12 +701,9 @@ fn depth_motion_sequence(
             device,
             queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &current_depth,
             prev_depth_buffer_srv: previous_depth.as_ref().unwrap_or(&current_depth),
-            curr_camera: Some(&curr),
-            prev_camera: Some(&previous_camera),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &curr,
+            prev_camera: &previous_camera,
         });
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device,
@@ -895,7 +883,6 @@ fn step_sequence(
             camera.m_proj[10] + camera.m_proj[14] / 2.,
         );
         context.prepare_resources(
-            device,
             &FrameDesc {
                 index,
                 width: SIZE[0],
@@ -914,12 +901,9 @@ fn step_sequence(
             device,
             queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &current_depth,
             prev_depth_buffer_srv: previous_depth.as_ref().unwrap_or(&current_depth),
-            curr_camera: Some(&camera),
-            prev_camera: Some(&camera),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &camera,
+            prev_camera: &camera,
         });
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device,
@@ -1152,7 +1136,6 @@ fn confidence_sequence(
                 + frame.depth * (camera.f_near_plane_depth - camera.f_far_plane_depth),
         );
         context.prepare_resources(
-            device,
             &FrameDesc {
                 index,
                 width: SIZE[0],
@@ -1171,12 +1154,9 @@ fn confidence_sequence(
             device,
             queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &current_depth,
             prev_depth_buffer_srv: previous_depth.as_ref().unwrap_or(&current_depth),
-            curr_camera: Some(&camera),
-            prev_camera: Some(&camera),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &camera,
+            prev_camera: &camera,
         });
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device,
@@ -1387,7 +1367,6 @@ fn taa_jitter_reconstruction_recovers_signed_linear_ramp_both_axes() {
                 curr.m_proj[10] + curr.m_proj[14] / 2.0,
             );
             context.prepare_resources(
-                &device,
                 &FrameDesc {
                     index,
                     width: SIZE[0],
@@ -1402,12 +1381,9 @@ fn taa_jitter_reconstruction_recovers_signed_linear_ramp_both_axes() {
                 device: &device,
                 queue: &queue,
                 device_context: &mut encoder,
-                curr_depth_buffer_srv: &current_depth,
                 prev_depth_buffer_srv: prev_depth.as_ref().unwrap_or(&current_depth),
-                curr_camera: Some(&curr),
-                prev_camera: Some(&prev_cam),
-                camera_attribs_cb: None,
-                pass_timestamps: None,
+                curr_camera: &curr,
+                prev_camera: &prev_cam,
             });
             taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
                 device: &device,
@@ -1558,7 +1534,6 @@ fn taa_subpixel_edge_nyquist_suppression_and_coverage_convergence() {
             curr.m_proj[10] + curr.m_proj[14] / 2.0,
         );
         context.prepare_resources(
-            &device,
             &FrameDesc {
                 index,
                 width: SIZE[0],
@@ -1573,12 +1548,9 @@ fn taa_subpixel_edge_nyquist_suppression_and_coverage_convergence() {
             device: &device,
             queue: &queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &current_depth,
             prev_depth_buffer_srv: prev_depth.as_ref().unwrap_or(&current_depth),
-            curr_camera: Some(&curr),
-            prev_camera: Some(&prev_cam),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &curr,
+            prev_camera: &prev_cam,
         });
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device: &device,
@@ -1734,7 +1706,6 @@ fn taa_ycocg_hdr_impulse_energy_and_flat_chroma_stability() {
             curr.m_proj[10] + curr.m_proj[14] / 2.0,
         );
         context.prepare_resources(
-            &device,
             &FrameDesc {
                 index,
                 width: SIZE[0],
@@ -1749,12 +1720,9 @@ fn taa_ycocg_hdr_impulse_energy_and_flat_chroma_stability() {
             device: &device,
             queue: &queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &current_depth,
             prev_depth_buffer_srv: prev_depth.as_ref().unwrap_or(&current_depth),
-            curr_camera: Some(&curr),
-            prev_camera: Some(&prev_cam),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &curr,
+            prev_camera: &prev_cam,
         });
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device: &device,
@@ -1941,7 +1909,6 @@ fn taa_adaptive_subpixel_sky_sliver_at_rest_does_not_disocclude() {
             };
             let mut encoder = device.create_command_encoder(&Default::default());
             context.prepare_resources(
-                &device,
                 &FrameDesc {
                     index,
                     width: SIZE[0],
@@ -1956,12 +1923,9 @@ fn taa_adaptive_subpixel_sky_sliver_at_rest_does_not_disocclude() {
                 device: &device,
                 queue: &queue,
                 device_context: &mut encoder,
-                curr_depth_buffer_srv: dep,
                 prev_depth_buffer_srv: prev_dep,
-                curr_camera: Some(&curr),
-                prev_camera: Some(&prev_cam),
-                camera_attribs_cb: None,
-                pass_timestamps: None,
+                curr_camera: &curr,
+                prev_camera: &prev_cam,
             });
             taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
                 device: &device,
@@ -2080,7 +2044,6 @@ fn taa_adaptive_single_frame_subpixel_miss_keeps_filament_box_and_departure_clea
         };
         let mut encoder = device.create_command_encoder(&Default::default());
         context.prepare_resources(
-            &device,
             &FrameDesc {
                 index,
                 width: SIZE[0],
@@ -2095,12 +2058,9 @@ fn taa_adaptive_single_frame_subpixel_miss_keeps_filament_box_and_departure_clea
             device: &device,
             queue: &queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &const_depth,
             prev_depth_buffer_srv: &const_depth,
-            curr_camera: Some(&curr),
-            prev_camera: Some(&prev_cam),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &curr,
+            prev_camera: &prev_cam,
         });
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device: &device,
@@ -2430,7 +2390,6 @@ fn taa_odd_resolution_and_tile_borders_match_analytic_reconstruction() {
             curr.m_proj[10] + curr.m_proj[14] / 2.0,
         );
         context.prepare_resources(
-            &device,
             &FrameDesc {
                 index,
                 width: size[0],
@@ -2445,12 +2404,9 @@ fn taa_odd_resolution_and_tile_borders_match_analytic_reconstruction() {
             device: &device,
             queue: &queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &curr_depth,
             prev_depth_buffer_srv: prev_depth.as_ref().unwrap_or(&curr_depth),
-            curr_camera: Some(&curr),
-            prev_camera: Some(&prev_cam),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &curr,
+            prev_camera: &prev_cam,
         });
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device: &device,
@@ -2575,7 +2531,6 @@ fn taa_is_still_fast_path_matches_catmull_rom_at_pixel_center() {
         let cam = camera(true, index);
         let mut encoder = device.create_command_encoder(&Default::default());
         context.prepare_resources(
-            &device,
             &FrameDesc {
                 index,
                 width: SIZE[0],
@@ -2590,12 +2545,9 @@ fn taa_is_still_fast_path_matches_catmull_rom_at_pixel_center() {
             device: &device,
             queue: &queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &const_depth,
             prev_depth_buffer_srv: &const_depth,
-            curr_camera: Some(&cam),
-            prev_camera: Some(&cam),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &cam,
+            prev_camera: &cam,
         });
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device: &device,
@@ -2726,7 +2678,6 @@ fn taa_responsive_mask_dilation_across_tile_boundaries_and_odd_extent() {
         let cam = camera_sized(size, index, [0.0, 0.0]);
         let mut encoder = device.create_command_encoder(&Default::default());
         context.prepare_resources(
-            &device,
             &FrameDesc {
                 index,
                 width: size[0],
@@ -2741,12 +2692,9 @@ fn taa_responsive_mask_dilation_across_tile_boundaries_and_odd_extent() {
             device: &device,
             queue: &queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &const_depth,
             prev_depth_buffer_srv: &const_depth,
-            curr_camera: Some(&cam),
-            prev_camera: Some(&cam),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &cam,
+            prev_camera: &cam,
         });
         let masks: [&wgpu::TextureView; 2] = if index == 20 {
             [&mask0, &mask1]
@@ -2948,7 +2896,6 @@ fn taa_adaptive_disocclusion_fast_path_and_gather_neighbor_rescue() {
         let prev_d = &depth_f0;
         let mut encoder = device.create_command_encoder(&Default::default());
         context.prepare_resources(
-            &device,
             &FrameDesc {
                 index,
                 width: size[0],
@@ -2963,12 +2910,9 @@ fn taa_adaptive_disocclusion_fast_path_and_gather_neighbor_rescue() {
             device: &device,
             queue: &queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: curr_d,
             prev_depth_buffer_srv: prev_d,
-            curr_camera: Some(&cam),
-            prev_camera: Some(&cam),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &cam,
+            prev_camera: &cam,
         });
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device: &device,
@@ -3103,7 +3047,6 @@ fn taa_adaptive_textured_tile_and_dark_grout_dim_and_flicker_without_contrast_in
         let cam = camera_sized(size, index, jitter);
         let mut encoder = device.create_command_encoder(&Default::default());
         context.prepare_resources(
-            &device,
             &FrameDesc {
                 index,
                 width: size[0],
@@ -3118,12 +3061,9 @@ fn taa_adaptive_textured_tile_and_dark_grout_dim_and_flicker_without_contrast_in
             device: &device,
             queue: &queue,
             device_context: &mut encoder,
-            curr_depth_buffer_srv: &const_depth,
             prev_depth_buffer_srv: &const_depth,
-            curr_camera: Some(&cam),
-            prev_camera: Some(&prev_cam),
-            camera_attribs_cb: None,
-            pass_timestamps: None,
+            curr_camera: &cam,
+            prev_camera: &prev_cam,
         });
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device: &device,

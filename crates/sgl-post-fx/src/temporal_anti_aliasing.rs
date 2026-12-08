@@ -65,12 +65,12 @@ pub struct RenderAttributes<'a, 'p> {
     /// Shader resource view of the source color, in any float format: it is
     /// read with loads, so it need not be filterable.
     pub color_buffer_srv: &'a wgpu::TextureView,
-    /// Shader resource view of the depth buffer, the context's
-    /// `curr_depth_buffer_srv`, in which the closest motion vectors are
-    /// found (PROVENANCE.md DFX-13).
+    /// Shader resource view of the frame's depth buffer, in which the
+    /// closest motion vectors are found (PROVENANCE.md DFX-13).
     pub depth_buffer_srv: &'a wgpu::TextureView,
     /// Shader resource view of the motion vectors, in a filterable float
-    /// format: NDC motion (current − previous) in XY. Under
+    /// format: NDC motion (current − previous) in XY, or what
+    /// [`TemporalAntiAliasingAttribs::motion_scale`] makes NDC motion. Under
     /// [`FeatureFlags::MOTION_ADAPTIVE_HISTORY`] it must have four channels
     /// (such as `Rgba16Float`): Z holds the surface's previous minus
     /// current camera-space Z (the cameras' view units, positive in front),
@@ -168,7 +168,9 @@ struct AccumulationBufferInfo {
     last_frame_idx: Option<u32>,
     feature_flags: FeatureFlags,
 
-    shader_attribs: TemporalAntiAliasingAttribs,
+    /// What the constant buffer holds: the last execution's attributes, its
+    /// reset included, and its jitter weights.
+    constants: TaaConstants,
     /// The resolve's kept bind groups, one per parity of the frame index
     /// while its inputs stay the same (PROVENANCE.md DFX-67).
     bind_groups: KeptBindGroups,
@@ -185,7 +187,10 @@ impl Default for AccumulationBufferInfo {
             current_frame_idx: 0,
             last_frame_idx: None,
             feature_flags: FeatureFlags::NONE,
-            shader_attribs: TemporalAntiAliasingAttribs::default(),
+            constants: TaaConstants {
+                attribs: TemporalAntiAliasingAttribs::default(),
+                ..bytemuck::Zeroable::zeroed()
+            },
             bind_groups: KeptBindGroups::default(),
         }
     }
@@ -227,7 +232,7 @@ impl AccumulationBufferInfo {
             self.constant_buffer = Some(device.create_buffer_init(
                 &wgpu::util::BufferInitDescriptor {
                     label: Some("TemporalAntiAliasing::ConstantBuffer"),
-                    contents: bytemuck::bytes_of(&self.shader_attribs),
+                    contents: bytemuck::bytes_of(&self.constants),
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 },
             ));
@@ -283,34 +288,35 @@ impl AccumulationBufferInfo {
         }));
     }
 
+    /// `camera` is the context's current camera, whose jitter the frame's
+    /// weights follow.
     fn update_constant_buffer(
         &mut self,
         queue: &wgpu::Queue,
         attribs: &TemporalAntiAliasingAttribs,
+        camera: &CameraAttribs,
     ) {
         // No history on the first frame, after the buffers' recreation, nor
         // if frames were skipped (PROVENANCE.md DFX-50, DFX-53). A repeated
         // index repeats that frame, its reset included: it reads the same
-        // history and writes the same buffer (DFX-12). `shader_attribs`
-        // holds the last execution's reset.
+        // history and writes the same buffer (DFX-12). `constants` holds
+        // the last execution's reset.
         let reset_accumulation = match self.last_frame_idx {
             Some(last) if self.current_frame_idx == last => {
-                self.shader_attribs.reset_accumulation != 0
+                self.constants.attribs.reset_accumulation != 0
             }
             Some(last) => self.current_frame_idx != last.wrapping_add(1),
             None => true,
         } || attribs.reset_accumulation != 0; // Reset history if requested
 
-        let update_required = reset_accumulation != (self.shader_attribs.reset_accumulation != 0)
-            || bytemuck::bytes_of(&self.shader_attribs) != bytemuck::bytes_of(attribs);
-
-        if update_required {
-            self.shader_attribs = *attribs;
-            self.shader_attribs.reset_accumulation = u32::from(reset_accumulation);
+        let mut constants = TaaConstants::new(attribs, camera);
+        constants.attribs.reset_accumulation = u32::from(reset_accumulation);
+        if bytemuck::bytes_of(&constants) != bytemuck::bytes_of(&self.constants) {
+            self.constants = constants;
             queue.write_buffer(
                 self.constant_buffer.as_ref().expect("prepared buffer"),
                 0,
-                bytemuck::bytes_of(&self.shader_attribs),
+                bytemuck::bytes_of(&self.constants),
             );
         }
 
@@ -338,16 +344,84 @@ struct ContextDepth {
     /// `REVERSED_DEPTH`, which the closest-motion search follows
     /// (PROVENANCE.md DFX-13).
     reversed: bool,
-    /// `HALF_PRECISION_DEPTH`, whose steps the previous depth is rounded to
-    /// (PROVENANCE.md DFX-65).
-    half_precision: bool,
 }
 
 fn context_depth(post_fx_context: &PostFXContext) -> ContextDepth {
     let flags = post_fx_context.get_feature_flags();
     ContextDepth {
         reversed: flags.contains(post_fx_context::FeatureFlags::REVERSED_DEPTH),
-        half_precision: flags.contains(post_fx_context::FeatureFlags::HALF_PRECISION_DEPTH),
+    }
+}
+
+/// The resolve's constant buffer (`TAAConstants` in
+/// `TAA_ComputeTemporalAccumulation.wgsl`): the caller's attributes and the
+/// frame's jitter weights (PROVENANCE.md DFX-70). Each weight array holds
+/// the 3×3 neighbourhood's row `y` (offsets −1, 0, 1) in `[y][0..3]`, the
+/// columns' offsets −1, 0, 1 in order.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct TaaConstants {
+    attribs: TemporalAntiAliasingAttribs,
+    /// The current-frame reconstruction's 4-term Blackman-Harris weights,
+    /// radius 1 px (MJP / Karis 2014), about the frame's sample position,
+    /// normalized; the pixel's own sample alone where they sum to no more
+    /// than 1e-4.
+    filter_weights: [[f32; 4]; 3],
+    /// The variance statistics' Gaussian weights
+    /// `exp(-0.75 · ((x − jx)² + (y − jy)²))`, normalized.
+    variance_weights: [[f32; 4]; 3],
+}
+
+impl TaaConstants {
+    /// `attribs` with the weights of `camera`'s jitter: the same at every
+    /// pixel of the frame, so computed once here, in double precision,
+    /// rather than at each pixel.
+    fn new(attribs: &TemporalAntiAliasingAttribs, camera: &CameraAttribs) -> Self {
+        // The jitter in pixels, as the resolve takes it: NDC to UV, times
+        // the viewport.
+        let jitter = [0, 1].map(|axis| {
+            f64::from(camera.f2_jitter[axis])
+                * [0.5, -0.5][axis]
+                * f64::from(camera.f4_viewport_size[axis])
+        });
+        let taps = |weight: &dyn Fn(f64, f64) -> f64| -> [[f64; 3]; 3] {
+            std::array::from_fn(|y| {
+                std::array::from_fn(|x| {
+                    weight(x as f64 - 1. - jitter[0], y as f64 - 1. - jitter[1])
+                })
+            })
+        };
+        let normalized = |weights: [[f64; 3]; 3], sum: f64| {
+            weights.map(|row| {
+                let [a, b, c] = row.map(|w| (w / sum) as f32);
+                [a, b, c, 0.]
+            })
+        };
+        let blackman_harris = taps(&|dx, dy| {
+            let d2 = dx * dx + dy * dy;
+            if d2 >= 1. {
+                return 0.;
+            }
+            let c1 = -(std::f64::consts::PI * d2.sqrt()).cos();
+            let c2 = 2. * c1 * c1 - 1.;
+            let c3 = c1 * (4. * c1 * c1 - 3.);
+            (0.35875 - 0.48829 * c1 + 0.14128 * c2 - 0.01168 * c3).clamp(0., 1.)
+        });
+        let filter_sum: f64 = blackman_harris.iter().flatten().sum();
+        let filter_weights = if filter_sum > 1e-4 {
+            normalized(blackman_harris, filter_sum)
+        } else {
+            let mut centre = [[0.; 4]; 3];
+            centre[1][1] = 1.;
+            centre
+        };
+        let gaussian = taps(&|dx, dy| (-0.75 * (dx * dx + dy * dy)).exp());
+        let variance_weights = normalized(gaussian, gaussian.iter().flatten().sum());
+        Self {
+            attribs: *attribs,
+            filter_weights,
+            variance_weights,
+        }
     }
 }
 
@@ -580,7 +654,11 @@ impl TemporalAntiAliasing {
             .accumulation_buffers
             .get_mut(&render_attribs.accumulation_buffer_idx)
             .unwrap();
-        acc_buffer.update_constant_buffer(render_attribs.queue, render_attribs.taa_attribs);
+        acc_buffer.update_constant_buffer(
+            render_attribs.queue,
+            render_attribs.taa_attribs,
+            render_attribs.post_fx_context.get_curr_camera(),
+        );
 
         let all_psos_ready =
             self.all_psos_ready && resolve_ready && render_attribs.post_fx_context.is_psos_ready();
@@ -740,10 +818,6 @@ impl TemporalAntiAliasing {
                     "POSTFX_OPTION_INVERTED_DEPTH",
                     if depth.reversed { "1" } else { "0" },
                 ),
-                (
-                    "POSTFX_OPTION_HALF_PRECISION_DEPTH",
-                    if depth.half_precision { "1" } else { "0" },
-                ),
                 ("TAA_OPTION_RESPONSIVE_MASKS", &responsive_masks),
             ];
 
@@ -767,7 +841,6 @@ impl TemporalAntiAliasing {
                     (2, Resource::Texture),
                     (3, Resource::FilterableTexture),
                     (4, Resource::Texture),
-                    (5, Resource::Texture),
                     // DFX-65: the caller's previous depth buffer.
                     (6, Resource::DepthTexture),
                     (7, Resource::Sampler { filtering: true }),
@@ -787,7 +860,7 @@ impl TemporalAntiAliasing {
             );
 
             // PROVENANCE.md DFX-47: the placeholder reads the colour through
-            // the resolve's unfilterable binding.
+            // the resolve's unfilterable binding, and DFX-70 the motion scale.
             let placeholder_ps = ps.with_entry_point("ComputePlaceholderPS");
             self.render_tech
                 .entry(key(RenderTech::ComputePlaceholder))
@@ -798,7 +871,11 @@ impl TemporalAntiAliasing {
                     "TemporalAntiAliasing::ComputePlaceholder",
                     &vs,
                     &placeholder_ps,
-                    &[(2, Resource::Texture), (4, Resource::Texture)],
+                    &[
+                        (1, Resource::ConstantBuffer),
+                        (2, Resource::Texture),
+                        (4, Resource::Texture),
+                    ],
                     &[
                         ACCUMULATED_BUFFER_FORMAT,
                         closest_motion_format(feature_flags),
@@ -842,7 +919,7 @@ impl TemporalAntiAliasing {
         let curr_buffer_rtv = &buffers[curr_buff_idx as usize];
 
         let texture = wgpu::BindingResource::TextureView;
-        // On the stack (PROVENANCE.md DFX-67): the eleven the resolve always
+        // On the stack (PROVENANCE.md DFX-67): the ten the resolve always
         // binds, then at most two responsive masks. The spare entries repeat
         // the first until they are filled.
         let camera = wgpu::BindGroupEntry {
@@ -872,10 +949,6 @@ impl TemporalAntiAliasing {
                 resource: texture(render_attribs.motion_vectors_srv),
             },
             wgpu::BindGroupEntry {
-                binding: 5,
-                resource: texture(ctx.get_reprojected_depth()),
-            },
-            wgpu::BindGroupEntry {
                 binding: 6,
                 resource: texture(ctx.get_previous_depth()),
             },
@@ -898,7 +971,7 @@ impl TemporalAntiAliasing {
             camera.clone(),
             camera,
         ];
-        let mut len = 11;
+        let mut len = 10;
         for (&mask, binding) in render_attribs
             .responsive_masks
             .iter()
@@ -957,6 +1030,14 @@ impl TemporalAntiAliasing {
             render_attribs.device,
             "ComputePlaceholder",
             &[
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: acc_buff
+                        .constant_buffer
+                        .as_ref()
+                        .expect("prepared buffer")
+                        .as_entire_binding(),
+                },
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(render_attribs.color_buffer_srv),

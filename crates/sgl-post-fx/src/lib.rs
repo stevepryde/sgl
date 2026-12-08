@@ -27,5 +27,7 @@ mod steady_state_tests;
 
 pub use post_fx_context::PostFXContext;
 pub use screen_space_reflection::ScreenSpaceReflection;
-pub use structures::{CameraAttribs, ScreenSpaceReflectionAttribs, TemporalAntiAliasingAttribs};
+pub use structures::{
+    CameraAttribs, FrameCameraAttribs, ScreenSpaceReflectionAttribs, TemporalAntiAliasingAttribs,
+};
 pub use temporal_anti_aliasing::TemporalAntiAliasing;

@@ -118,7 +118,7 @@ Each view keeps its camera history (`View`, `view/history.rs`, `CameraHistory`):
 | `Scene::rigid_objects_changed()` | `Scene::footprint_stands` (`Instances::raise_view_wide`), for a live change its footprints cannot mark | see M-9 | a finished frame, for what was raised before it began (`Scene::finish_frame`) | TAA's `rigid_object_motion` only; FSR never sees it |
 | Instance footprints (`Scene::footprints`) | `Scene::add_instance`, `set_instance`, `set_model`, `set_material`, `set_instance_material_override` | see M-23 | a finished frame begun after the edit (`Footprints::finish_frame`) | the transparent stage's temporal composition, into the temporal masks |
 | TAA camera motion | `PostFx::begin` (`TemporalAntiAliasing::camera_moved`) | see T-20 | per frame | TAA's `camera_motion` only |
-| G-buffer motion: UV motion RG, depth motion B, its validity A | geometry passes, the sky, masked sprites' depth pass (M-21), the receiver pass | every pixel, every frame | per frame | TAA (through the DiligentFX inputs pass), FSR, motion blur, TAA's motion reach, ambient occlusion, the reflection methods |
+| G-buffer motion: UV motion RG, depth motion B, its validity A | geometry passes, the sky, masked sprites' depth pass (M-21), the receiver pass | every pixel, every frame | per frame | TAA (scaled to NDC as it reads it, M-18), FSR, motion blur, TAA's motion reach, ambient occlusion, the reflection methods |
 | Temporal masks: reactive, transparency and composition | the transparent stage's draws (M-11, M-16, M-17a–c, M-21, M-22, M-23) | while `Effective::temporal_masks` | cleared by the first writer each frame | FSR always; TAA's responsive masks |
 | TAA motion reach | `stages/antialiasing/reach.rs` | every frame TAA runs | per frame | TAA's neighbourhood motion |
 | Jitter (`HistoryFrame::camera.jitter`) | the DiligentFX context's `prepare` (TAA) or FSR's `prepare` | TAA: zero on its reset frames; FSR: every frame | committed with the camera at `finish_frame` | raster, the DiligentFX previous camera, the cull stage's pyramid reprojection |
@@ -493,7 +493,7 @@ Geometry, the sky and blended receivers write unjittered motion into the G-buffe
 
 #### M-21 Masked sprites write depth and the camera's motion, and mark what changed
 
-- **Rule.** A masked sprite batch's sprites (`SpriteBlend::Masked`) write the opaque depth and the G-buffer's motion at Frame item 7, before the receiver pass and the DiligentFX inputs copy them. Their motion is the camera's reprojection of the point a sprite covers this frame (the corner placed with this frame's facing and sizing, by the last submitted frame's unjittered view-projection): exact for a still sprite sized in metres while the view only translates; off by the facing's turn while the view rotates, and for a sprite kept on screen (`SpriteSizing::Fixed`) by its scaling with view depth while the view moves along it, both sub-pixel at a walking camera's speed, which TAA's rectification absorbs; it never carries the sprite's own movement, which SGL3D does not know. So, while the frame has the temporal masks, a batch whose look or sprites changed since the last submitted frame, or that no submitted frame drew, marks transparency and composition 1, leaving reactivity, over its sprites where they pass the cutoff; and a masked batch whose sprites changed marks it over the whole quads of the last submitted frame's sprites where they meet the view, cut-out texels included, at or in front of the opaque depth, whether or not it draws now (cleared, or moved out of view). The batch keeps those sprites for it: an edit writes a buffer neither the last submitted frame nor a frame rendered and not yet finished drew. An unchanged batch marks nothing and accumulates as opaque geometry does. Removing a masked batch a submitted or rendered frame drew with sprites, or changing its look (its facing, sizing, cutoff or image may move or cut out what it showed), marks the whole quads it drew under its old look the same way (`Sprites::departed`: the scene keeps their buffers, and an old look's own placement where its facing or sizing changed, until a frame begun after the edit is finished, then frees them), and raises nothing view-wide. Scope: the batch's pixels, this frame's and the last's. Recovery: the frame after the batch stops changing, TAA's hold rejecting what its marks left (T-28).
+- **Rule.** A masked sprite batch's sprites (`SpriteBlend::Masked`) write the opaque depth and the G-buffer's motion at Frame item 7, before the receiver pass, the DiligentFX inputs and TAA read them. Their motion is the camera's reprojection of the point a sprite covers this frame (the corner placed with this frame's facing and sizing, by the last submitted frame's unjittered view-projection): exact for a still sprite sized in metres while the view only translates; off by the facing's turn while the view rotates, and for a sprite kept on screen (`SpriteSizing::Fixed`) by its scaling with view depth while the view moves along it, both sub-pixel at a walking camera's speed, which TAA's rectification absorbs; it never carries the sprite's own movement, which SGL3D does not know. So, while the frame has the temporal masks, a batch whose look or sprites changed since the last submitted frame, or that no submitted frame drew, marks transparency and composition 1, leaving reactivity, over its sprites where they pass the cutoff; and a masked batch whose sprites changed marks it over the whole quads of the last submitted frame's sprites where they meet the view, cut-out texels included, at or in front of the opaque depth, whether or not it draws now (cleared, or moved out of view). The batch keeps those sprites for it: an edit writes a buffer neither the last submitted frame nor a frame rendered and not yet finished drew. An unchanged batch marks nothing and accumulates as opaque geometry does. Removing a masked batch a submitted or rendered frame drew with sprites, or changing its look (its facing, sizing, cutoff or image may move or cut out what it showed), marks the whole quads it drew under its old look the same way (`Sprites::departed`: the scene keeps their buffers, and an old look's own placement where its facing or sizing changed, until a frame begun after the edit is finished, then frees them), and raises nothing view-wide. Scope: the batch's pixels, this frame's and the last's. Recovery: the frame after the batch stops changing, TAA's hold rejecting what its marks left (T-28).
 - **Raised by.** A game moving, adding, removing, clearing or animating (a flipbook's `region`) masked sprites; restyling or removing a masked batch.
 - **Stays triggered while.** The game calls `Scene::set_sprites` with different sprites every frame (identical sprites change nothing), or `set_sprite_batch` with a different look every frame (a dissolve by cutoff marks the batch's pixels each frame).
 - **Source.** Godot b130438 billboards measure motion with this frame's billboard placement; AMD FidelityFX SDK 1.1.4 sample animated textures (transparency and composition 1 for shading motion vectors do not follow) and the footprint of an edited masked material (M-16). Code: `stages/transparent/sprites.rs` (`Sprites::encode_depth`, `Sprites::encode_masked`), `stages/transparent/sprites.wgsl`, `view/sprites.rs` (`SpriteList::footprints`), `scene/sprites.rs` (`Batch::changed`, `Batch::previous`, `Batch::writable`, `Scene::set_sprite_batch`, `Scene::remove_sprite_batch`).
@@ -542,11 +542,11 @@ Geometry, the sky and blended receivers write unjittered motion into the G-buffe
 
 #### M-18 The DiligentFX inputs pass
 
-- **Rule.** Every frame the DiligentFX context runs, its inputs pass converts the surface's motion to NDC (RG × (2, −2)) and passes depth motion and validity through, and converts depth to a projection with its far plane at 10 000 m (`FAR_PLANE`): surfaces beyond it are at the far plane, which TAA and Crystal SSR treat as background. The pass writes that depth into the one of its two depth targets the frame's index selects, and the effects read the other as the previous depth, itself (`sgl-post-fx` PROVENANCE DFX-65). Only a frame Crystal SSR runs in also holds and writes the normal and the material it traces from.
+- **Rule.** Every frame the DiligentFX context runs, its inputs pass converts depth to a projection with its far plane at 10 000 m (`FAR_PLANE`): surfaces beyond it are at the far plane, which TAA and Crystal SSR treat as background. The pass writes that depth into the one of its two depth targets the frame's index selects, and the effects read the other as the previous depth, itself (`sgl-post-fx` PROVENANCE DFX-65). TAA reads the G-buffer's motion itself, its RG made NDC by `TemporalAntiAliasingAttribs::motion_scale` (2, −2), depth motion and validity as they are (DFX-70). Only a frame Crystal SSR runs in also holds and writes what it reads: the normal with the traced lobe's perceptual roughness in alpha, stored exactly (the G-buffer and receiver layer hold it at binary16), and the motion converted the same way.
 - **Raised by.** Every TAA or Crystal frame; scenery beyond 10 km.
 - **Stays triggered while.** Scenery beyond 10 km is on screen: TAA treats it as sky.
 - **Source.** SGL3D's adapter; the far plane per `sgl-post-fx` PROVENANCE DFX-33. Code: `view/post_fx_inputs.wgsl` (`fs_main` in a frame Crystal SSR runs in, else `fs_temporal`), `view/post_fx.rs` (`PostFx::begin`).
-- **Guard.** `the_inputs_are_the_surfaces_depth_and_motion_under_the_effects_camera`, `only_a_frame_crystal_ssr_runs_in_holds_its_normal_and_material` (`view/post_fx/tests.rs`).
+- **Guard.** `the_inputs_are_the_surfaces_depth_and_motion_under_the_effects_camera`, `only_a_frame_crystal_ssr_runs_in_holds_its_inputs` (`view/post_fx/tests.rs`); `taa_motion_in_uv_with_its_scale_resolves_as_in_ndc` (`tests/sgl-post-fx/tests/support/frame_work.rs`).
 - **Status.** Rule.
 
 ## Temporal antialiasing (TAA)
@@ -897,7 +897,7 @@ pixel's motion hold is set to 12.
 - **Stays triggered while.** Nothing in SGL3D, which does not use these flags.
 - **Source.** DiligentFX, faithful, with DFX-32, DFX-42 and DFX-43.
   Code: `TAA_ComputeTemporalAccumulation.wgsl` (`ComputeDepthDisocclusion`);
-  `ComputeReprojectedDepth.wgsl` (near-plane sentinel).
+  `PostFX_Common.wgsl` (`ReprojectDepth`, near-plane sentinel).
 - **Guard.** `taa_surfaces_behind_the_previous_camera_take_no_history`,
   `taa_a_changed_near_plane_keeps_history` (`tests/sgl-post-fx/tests/execute.rs`).
 - **Status.** Rule.
@@ -1000,7 +1000,7 @@ pixel's motion hold is set to 12.
   modified: Filament skips the test where an object moves; SGL3D keeps it with the
   surface's own expected depth.
   Code: `TAA_ComputeTemporalAccumulation.wgsl` (`AdaptiveDisocclusion`, `AdaptiveEvidence`);
-  `ComputeReprojectedDepth.wgsl`.
+  `PostFX_Common.wgsl` (`ReprojectDepth`).
 - **Guard.** `taa_adaptive_depth_disocclusion_rearms_zero_motion_background`,
   `taa_adaptive_border_depth_alignment_keeps_valid_stable_history`
   (`tests/sgl-post-fx/tests/support/adaptive_taa.rs`);
@@ -1862,9 +1862,8 @@ rejection repeats (R-16, R-29).
 
 - **Rule.** When the render size changes, `FeatureFlags::HALF_RESOLUTION` toggles or reversed
   depth toggles, `ScreenSpaceReflection::prepare_resources` recreates every history zeroed and
-  sets `last_frame_idx` to `None`, so the next execution resets as R-1; the context recreates
-  its reprojected depth on a size or format change, and SGL3D's inputs their two depths, the
-  frame's and the previous one, on a size change. Whole stage; one frame.
+  sets `last_frame_idx` to `None`, so the next execution resets as R-1; SGL3D's inputs
+  recreate their two depths, the frame's and the previous one, on a size change. Whole stage; one frame.
 - **Raised by.** Resizes; `Settings::screen_space_reflections` Half <-> Full.
 - **Stays triggered while.** Nothing: it needs a setting change or resize.
 - **Source.** DiligentFX recreates on size; the reset on recreation is SGL3D's (DFX-49, DFX-59).
@@ -2041,7 +2040,7 @@ rejection repeats (R-16, R-29).
   (previous minus current camera Z, NRD's viewZprev = viewZ + motion.z), which holds the
   surface's own motion and the camera's; a surface that was on or behind the previous camera's
   plane takes that camera's near-plane depth (R-13). Where W is 0, Ze is this frame's point
-  projected through the previous camera alone (`ComputeReprojectedDepth`: the surface the
+  projected through the previous camera alone (`ReprojectDepth`, DFX-70: the surface the
   depth texel holds, with no jitter shift, DFX-64). Both are linearised
   with the previous projection (R-14). On failure R-11's search runs; if that fails, all history
   is discarded (radiance current, variance 1). Per pixel, one frame.
@@ -2056,7 +2055,7 @@ rejection repeats (R-16, R-29).
   test (T-15, `AdaptiveMotionExpectedDepth`) and the shared reprojection (R-21) take it, with
   D-152's jitter-aligned plane-exact previous-depth lookup.
   Code: `SSR_Reprojection.wgsl` (`PreviousDepthDisocclusion`), `SSR_ComputeTemporalAccumulation.wgsl`
-  (`LoadExpectedPrevDepth`, `ComputeReprojection`), `sgl-post-fx/shaders/wgsl/Common/private/ComputeReprojectedDepth.wgsl`.
+  (`LoadExpectedPrevDepth`, `ComputeReprojection`), `sgl-post-fx/shaders/wgsl/Common/public/PostFX_Common.wgsl` (`ReprojectDepth`).
 - **Guard.** `a_surface_the_camera_follows_keeps_its_reflection_history` and
   `a_sloped_glossy_receiver_keeps_its_history_under_raster_jitter`
   (`sgl-post-fx/src/ssr_followed_surface_tests.rs`);
@@ -2106,12 +2105,12 @@ rejection repeats (R-16, R-29).
 
 - **Rule.** A surface on or behind the previous camera's plane has the previous camera's
   near-plane depth as its expected depth (R-10): `LoadExpectedPrevDepth` writes it where the
-  depth motion puts the surface there, and `ComputeReprojectedDepth` where W is 0 and the camera
+  depth motion puts the surface there, and `ReprojectDepth` where W is 0 and the camera
   does. The temporal pass discards all history where the expected depth is at or nearer than
   that plane (`IsAtOrNearerThanNearPlane`). One frame per pixel.
 - **Raised by.** A camera that moves and turns so a surface was behind it last frame.
 - **Stays triggered while.** Nothing: it lasts one frame.
-- **Source.** SGL3D's own (DFX-32). Code: `ComputeReprojectedDepth.wgsl`,
+- **Source.** SGL3D's own (DFX-32). Code: `PostFX_Common.wgsl` (`ReprojectDepth`),
   `SSR_ComputeTemporalAccumulation.wgsl` (`ComputeReprojection`).
 - **Guard.** `surfaces_behind_the_previous_camera_take_no_history`.
 - **Status.** Rule.

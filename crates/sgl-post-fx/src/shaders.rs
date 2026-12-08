@@ -29,7 +29,6 @@ const MODULES: &[(&str, &str)] = modules![
     "Common/private/FullScreenTriangleVSOutput.wgsl",
     "Common/private/FullScreenTriangleVS.wgsl",
     "Common/private/ComputeBlueNoiseTexture.wgsl",
-    "Common/private/ComputeReprojectedDepth.wgsl",
     "PostProcess/Common/src/PostFXContext_ScreenTriangleVS.wgsl",
     "PostProcess/Common/src/PostFXContext_CopyTexturePS.wgsl",
     "PostProcess/ScreenSpaceReflection/public/ScreenSpaceReflectionStructures.wgsl",

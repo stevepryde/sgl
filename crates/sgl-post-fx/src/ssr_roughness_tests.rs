@@ -193,7 +193,6 @@ fn current_materials_control_full_and_half_resolution_masks() {
         let mut context = PostFXContext::new(&device, &queue, Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
         context.prepare_resources(
-            &device,
             &FrameDesc {
                 index: 0,
                 width: 64,
