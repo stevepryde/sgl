@@ -88,34 +88,40 @@ fn unorm16_pair(value: DVec2) -> u32 {
     unorm(value.x, 65535.) | unorm(value.y, 65535.) << 16
 }
 
-/// A kept quaternion component, within ±1/√2 since the largest is left out,
-/// as 15 bits across that range (packed_vertex.wgsl's
-/// `packed_vertex_frame_component`).
-fn frame_component(value: f64) -> u32 {
-    unorm(value * std::f64::consts::SQRT_2 * 0.5 + 0.5, 32767.)
+const FRAME_STEPS: f64 = 32766.;
+
+/// Decodes `[a, b, c]` and `largest` exactly as `packed_vertex.wgsl`'s
+/// `packed_vertex_frame` does, returning `(normal, tangent)`.
+fn decode_frame(largest: usize, [a, b, c]: [u32; 3]) -> (DVec3, DVec3) {
+    let comp = |bits: u32| {
+        ((bits as f64 * (2. / FRAME_STEPS) - 1.).clamp(-1., 1.)) * std::f64::consts::FRAC_1_SQRT_2
+    };
+    let kept = [comp(a), comp(b), comp(c)];
+    let sq = kept[0] * kept[0] + kept[1] * kept[1] + kept[2] * kept[2];
+    let top = (1. - sq).max(0.).sqrt();
+    let [qx, qy, qz, qw] = match largest {
+        0 => [top, kept[0], kept[1], kept[2]],
+        1 => [kept[0], top, kept[1], kept[2]],
+        2 => [kept[0], kept[1], top, kept[2]],
+        _ => [kept[0], kept[1], kept[2], top],
+    };
+    let normal = DVec3::new(
+        2. * qx * qz + 2. * qy * qw,
+        -2. * qx * qw + 2. * qy * qz,
+        1. - 2. * qx * qx - 2. * qy * qy,
+    );
+    let tangent = DVec3::new(
+        1. - 2. * qy * qy - 2. * qz * qz,
+        2. * qy * qx + 2. * qz * qw,
+        -2. * qy * qw + 2. * qz * qx,
+    );
+    (normal, tangent)
 }
 
-/// The `frame` and `frame_chart` words (`chart` aside) of a vertex's frame:
-/// the unit quaternion of the rotation whose columns are its tangent, its
-/// bitangent, the normal × tangent, and its normal (Filament's tangent
-/// frame), its largest component made positive and left out, the three
-/// others kept in order, and the handedness in a bit. The tangent is
-/// projected onto the normal's plane first; an absent one (`tangent_frame`)
-/// is any unit vector in that plane, of handedness +1. The normal must be
-/// finite and not zero.
-fn frame(vertex: &Vertex) -> (u32, u32) {
-    let normal = DVec3::from_array(vertex.normal.map(f64::from))
-        .try_normalize()
-        .expect("a packed vertex's normal is finite and not zero");
-    let (tangent, positive) = if tangent_frame(vertex) {
-        let tangent = Vec3::from_slice(&vertex.tangent[..3]).as_dvec3();
-        (
-            (tangent - normal * normal.dot(tangent)).normalize(),
-            vertex.tangent[3] > 0.,
-        )
-    } else {
-        (normal.any_orthonormal_vector(), true)
-    };
+/// Quantizes unit frame `(tangent, normal)` into `(largest, [a, b, c])`,
+/// testing the surrounding 15-bit lattice corners so nonlinear coupling
+/// through `sqrt(1 - dot(kept, kept))` picks the closest decoded frame.
+fn quantize_frame(normal: DVec3, tangent: DVec3, match_tangent: bool) -> (usize, [u32; 3], f64) {
     let columns = DMat3::from_cols(tangent, normal.cross(tangent), normal);
     let mut q = DQuat::from_mat3(&columns).normalize().to_array();
     let largest = (0..4)
@@ -124,10 +130,61 @@ fn frame(vertex: &Vertex) -> (u32, u32) {
     if q[largest] < 0. {
         q = q.map(|component| -component);
     }
-    let mut kept = (0..4)
+    let mut raw = (0..4)
         .filter(|&at| at != largest)
-        .map(|at| frame_component(q[at]));
-    let [a, b, c] = std::array::from_fn(|_| kept.next().expect("three are kept"));
+        .map(|at| (q[at] * std::f64::consts::SQRT_2 * 0.5 + 0.5).clamp(0., 1.) * FRAME_STEPS);
+    let coords: [f64; 3] = std::array::from_fn(|_| raw.next().expect("three are kept"));
+    let bounds = coords.map(|v| [v.floor() as u32, (v.ceil() as u32).min(FRAME_STEPS as u32)]);
+    let mut best = ([bounds[0][0], bounds[1][0], bounds[2][0]], f64::INFINITY);
+    for &a in &bounds[0] {
+        for &b in &bounds[1] {
+            for &c in &bounds[2] {
+                let (dec_n, dec_t) = decode_frame(largest, [a, b, c]);
+                let mut err = (dec_n - normal).length_squared();
+                if match_tangent {
+                    err += (dec_t - tangent).length_squared();
+                }
+                if err < best.1 {
+                    best = ([a, b, c], err);
+                }
+            }
+        }
+    }
+    (largest, best.0, best.1)
+}
+
+/// The `frame` and `frame_chart` words (`chart` aside) of a vertex's frame:
+/// the unit quaternion of the rotation whose columns are its tangent, its
+/// bitangent, the normal × tangent, and its normal (Filament's tangent
+/// frame), its largest component made positive and left out, the three
+/// others kept in order, and the handedness in a bit. The tangent is
+/// projected onto the normal's plane first; an absent one (`tangent_frame`)
+/// chooses the roll in that plane (starting from Duff et al.'s orthonormal
+/// vector, of handedness +1) whose 15-bit quaternion decodes closest to
+/// `normal`. The normal must be finite and not zero.
+fn frame(vertex: &Vertex) -> (u32, u32) {
+    let normal = DVec3::from_array(vertex.normal.map(f64::from))
+        .try_normalize()
+        .expect("a packed vertex's normal is finite and not zero");
+    let (largest, [a, b, c], positive) = if tangent_frame(vertex) {
+        let tangent = Vec3::from_slice(&vertex.tangent[..3]).as_dvec3();
+        let tangent = (tangent - normal * normal.dot(tangent)).normalize();
+        let (largest, abc, _) = quantize_frame(normal, tangent, true);
+        (largest, abc, vertex.tangent[3] > 0.)
+    } else {
+        let across = normal.any_orthonormal_vector();
+        let up = normal.cross(across);
+        let mut best = quantize_frame(normal, across, false);
+        for step in 1..16 {
+            let angle = step as f64 * (std::f64::consts::TAU / 16.);
+            let tangent = across * angle.cos() + up * angle.sin();
+            let candidate = quantize_frame(normal, tangent, false);
+            if candidate.2 < best.2 {
+                best = candidate;
+            }
+        }
+        (best.0, best.1, true)
+    };
     (
         a | b << 15 | (largest as u32) << 30,
         c | u32::from(positive) << 15,
