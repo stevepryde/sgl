@@ -18,6 +18,7 @@ use super::{Pass, texture};
 use crate::settings::RayTracedShadowQuality;
 use crate::shading::{self, shadow_mask};
 use crate::view::compile::{Compiled, Compiler, Creation, Creator};
+use crate::view::compute_groups::ComputeGroups;
 
 /// The entry points the denoiser's pipelines are created with.
 pub(crate) const TILE_CLASSIFICATION_ENTRY: &str = "traced_denoise_tile_classification";
@@ -444,11 +445,12 @@ impl Denoiser {
     /// Denoises the traced visibility of word `word`'s slots, at `shape`,
     /// whose tiles `targets` holds, into its word of the denoised
     /// visibility; its passes are `prepare`'s and its targets `hold`'s.
+    /// The classification and the filters are dispatches of the stage's
+    /// run (`passes`), each in its timing group.
     pub fn encode(
         &mut self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        timing: Option<&crate::timing::GpuTiming>,
+        passes: &mut ComputeGroups<'_>,
         (word, shape): (usize, Shape),
         targets: &Targets,
         inputs: &Inputs<'_>,
@@ -463,14 +465,11 @@ impl Denoiser {
         let (current, previous) = (inputs.current, 1 - inputs.current);
         let [width, height] = targets.reduced;
         let groups = [width.div_ceil(8), height.div_ceil(8), 1];
-        let dispatch = |encoder: &mut wgpu::CommandEncoder,
+        let dispatch = |passes: &mut ComputeGroups<'_>,
                         pipeline: &wgpu::ComputePipeline,
                         group: &wgpu::BindGroup,
                         label: &'static str| {
-            let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes: timing.and_then(|t| t.compute_pass(label)),
-            });
+            let compute = passes.group(label);
             compute.set_pipeline(pipeline);
             compute.set_bind_group(0, group, &[]);
             compute.dispatch_workgroups(groups[0], groups[1], groups[2]);
@@ -514,7 +513,7 @@ impl Denoiser {
             ],
         );
         dispatch(
-            encoder,
+            passes,
             &chain.classification.pipeline,
             classification,
             "ray-traced shadow tile classification",
@@ -544,7 +543,7 @@ impl Denoiser {
                     (8, own.word.as_entire_binding()),
                 ],
             );
-            dispatch(encoder, &pass.pipeline, group, "ray-traced shadow filter");
+            dispatch(passes, &pass.pipeline, group, "ray-traced shadow filter");
         }
     }
 }

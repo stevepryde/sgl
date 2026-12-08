@@ -20,6 +20,7 @@ mod targets;
 use crate::shading::Module;
 use crate::view::cached_group::CachedGroup;
 use crate::view::compile::{Creation, Creator};
+use crate::view::compute_groups::ComputeGroups;
 use crate::view::history::StageHistory;
 use crate::view::reflection_camera;
 use glam::{Mat4, Vec4};
@@ -473,17 +474,18 @@ impl Velvet {
         );
         let groups = self.groups.as_mut().unwrap();
         let view = wgpu::BindingResource::TextureView;
-        let dispatch = |encoder: &mut wgpu::CommandEncoder,
+        // Every dispatch of the stage, with no encoder command between
+        // them, each in the timing group its label names.
+        let mut passes = ComputeGroups::new(encoder, timing, "Godot SSR");
+        let passes = &mut passes;
+        let dispatch = |passes: &mut ComputeGroups<'_>,
                         pipeline: &wgpu::ComputePipeline,
                         group: &mut CachedGroup,
                         label: &'static str,
                         entries: &[(u32, wgpu::BindingResource)],
                         grid: [u32; 2]| {
             let group = group.get(device, label, entries);
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes: timing.and_then(|t| t.compute_pass(label)),
-            });
+            let pass = passes.group(label);
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(grid[0].div_ceil(8), grid[1].div_ceil(8), 1);
@@ -511,7 +513,7 @@ impl Velvet {
             (&self.inputs_full, &inputs[..])
         };
         dispatch(
-            encoder,
+            passes,
             inputs_pipeline,
             &mut groups.inputs,
             "Godot SSR inputs",
@@ -522,7 +524,7 @@ impl Velvet {
             (&t.normal_roughness_half, &t.motion_half)
         {
             dispatch(
-                encoder,
+                passes,
                 &self.downsample,
                 &mut groups.downsample,
                 "Godot SSR downsample",
@@ -538,8 +540,10 @@ impl Velvet {
             );
         }
         {
+            // A chain's levels are dispatches, each from the level before
+            // it, where Godot's begin a pass a level.
             let label = "Godot SSR hi-z";
-            let mut pass = chain_pass(encoder, label, timing);
+            let pass = passes.group(label);
             pass.set_pipeline(&self.hiz);
             for (m, group) in (1..t.hiz_levels as usize).zip(&mut groups.hiz) {
                 let entries = [(0, view(&t.hiz_mips[m - 1])), (1, view(&t.hiz_mips[m]))];
@@ -554,7 +558,7 @@ impl Velvet {
             .unwrap_or(&t.normal_roughness);
         let motion = t.motion_half.as_ref().unwrap_or(input.motion);
         dispatch(
-            encoder,
+            passes,
             &self.trace,
             &mut groups.trace,
             "Godot SSR main",
@@ -572,7 +576,7 @@ impl Velvet {
             t.size,
         );
         dispatch(
-            encoder,
+            passes,
             &self.temporal,
             &mut groups.temporal[current],
             "Godot SSR temporal",
@@ -597,7 +601,7 @@ impl Velvet {
         let ssr_mips = &t.history_mips[current];
         {
             let label = "Godot SSR roughness filter";
-            let mut pass = chain_pass(encoder, label, timing);
+            let pass = passes.group(label);
             pass.set_pipeline(&self.filter);
             for (m, group) in (1..t.mipmaps as usize).zip(&mut groups.filter[current]) {
                 let entries = [
@@ -613,7 +617,7 @@ impl Velvet {
         }
         if let Some(normal_roughness_half) = &t.normal_roughness_half {
             dispatch(
-                encoder,
+                passes,
                 &self.resolve_half,
                 &mut groups.resolve[current],
                 "Godot SSR resolve",
@@ -631,7 +635,7 @@ impl Velvet {
             );
         } else {
             dispatch(
-                encoder,
+                passes,
                 &self.resolve_full,
                 &mut groups.resolve[current],
                 "Godot SSR resolve",
@@ -646,19 +650,6 @@ impl Velvet {
         }
         &t.output
     }
-}
-
-/// A chain's levels encode in one pass, each a dispatch from the level
-/// before it, where Godot's begin a pass a level.
-fn chain_pass<'a>(
-    encoder: &'a mut wgpu::CommandEncoder,
-    label: &'static str,
-    timing: Option<&crate::timing::GpuTiming>,
-) -> wgpu::ComputePass<'a> {
-    encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some(label),
-        timestamp_writes: timing.and_then(|t| t.compute_pass(label)),
-    })
 }
 
 #[cfg(test)]

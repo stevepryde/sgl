@@ -3450,8 +3450,12 @@ spans overlap. Each pass is therefore charged from the later of its start and
 the end of every earlier timed pass (including the previous frame's) to its
 end; a group sums its passes, and groups sum to at most `total_ms`, which runs
 from the frame's first charged start to its last timed end. Untimed work
-between timed passes is charged to the next timed pass. SGL3D's groups, by
-stage (each stage's documentation lists its own), are:
+between timed passes is charged to the next timed pass. A timed frame gives
+each compute group a pass of its own; an untimed one records a stage's
+consecutive compute groups in one pass (volumetric fog, Velvet, the dynamic
+GI update, ray-traced shadows, and world-space reflections' rays and
+denoise), so it begins fewer passes than the frame that measures it.
+SGL3D's groups, by stage (each stage's documentation lists its own), are:
 
 - prepare: `deform` (the frame's skinning and morphing, while an instance's
   deformation changed) and `cull` (the GPU-built lists' early phase);
@@ -3481,7 +3485,7 @@ stage (each stage's documentation lists its own), are:
 - ray-traced shadows, after the opaque stage's G-buffer passes and their
   culling and before `opaque lighting` while they run: `ray-traced shadow rays`, the
   denoiser's `ray-traced shadow tile classification` and
-  `ray-traced shadow filter` (three passes, two at Low), both once for
+  `ray-traced shadow filter` (three dispatches, two at Low), both once for
   each group of four slots that holds a light, and
   `ray-traced shadow upsample`;
 - contact shadows, after the opaque stage's depth parts and their culling

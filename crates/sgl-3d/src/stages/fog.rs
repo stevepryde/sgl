@@ -36,10 +36,12 @@
 //! and `FrameInput::atmosphere`); without it, it does not run and nothing
 //! fogs. The filter runs with `Settings::fog_filter`.
 //! Timing groups: `fog injection` (the bounds, then the injection),
-//! `fog filter`, `fog integration`.
+//! `fog filter`, `fog integration`: a pass each in a timed frame, one pass
+//! for the three otherwise.
 use crate::settings::FogQuality;
 use crate::view::bindings::FogVolume;
 use crate::view::compile::{Compiled, Creation, Creator};
+use crate::view::compute_groups::ComputeGroups;
 use crate::view::frame::FrameContext;
 use layouts::Layouts;
 use volumes::Volumes;
@@ -555,12 +557,8 @@ impl VolumetricFog {
                 0,
                 bytemuck::bytes_of(&uniform),
             );
-            let mut pass = ctx
-                .encoder
-                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("volumetric fog integration"),
-                    timestamp_writes: ctx.timing.and_then(|t| t.compute_pass("fog integration")),
-                });
+            let mut passes = ComputeGroups::new(ctx.encoder, ctx.timing, "volumetric fog");
+            let pass = passes.group("fog integration");
             pass.set_pipeline(&pipelines.integrate);
             pass.set_bind_group(1, volumes.integrate_group(0, 0), &[]);
             pass.dispatch_workgroups(
@@ -629,13 +627,13 @@ impl VolumetricFog {
         }
         crate::counters::write_buffer(ctx.queue, &self.uniform, 0, bytemuck::bytes_of(&uniform));
         let [x, y, z] = volumes.size;
-        // Two passes, so the integration binds no group 0.
-        let mut pass = ctx
-            .encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("volumetric fog injection"),
-                timestamp_writes: ctx.timing.and_then(|t| t.compute_pass("fog injection")),
-            });
+        // The injection, the filter and the integration, with no encoder
+        // command between them. Only the injection's layout has a group 0,
+        // the lit one, which samples the volume the integration writes: a
+        // dispatch's usage scope is the groups its pipeline's layout names,
+        // so the group may stay set where they share a pass.
+        let mut passes = ComputeGroups::new(ctx.encoder, ctx.timing, "volumetric fog");
+        let pass = passes.group("fog injection");
         // The columns' bounds from the opaque depth, which every dispatch
         // after reads.
         let (reach, spread) =
@@ -655,17 +653,11 @@ impl VolumetricFog {
             y.div_ceil(INJECT_GROUP),
             z.div_ceil(INJECT_GROUP),
         );
-        drop(pass);
         // Godot's filter, after the history is kept and before integration
         // (fog.cpp volumetric_fog_update).
         volumes.integrated_from = index;
         if ctx.effective.fog_filter {
-            let mut pass = ctx
-                .encoder
-                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("volumetric fog filter"),
-                    timestamp_writes: ctx.timing.and_then(|t| t.compute_pass("fog filter")),
-                });
+            let pass = passes.group("fog filter");
             // A pass's invocations each filter a run along its axis.
             let groups = |side: u32, along: bool| {
                 side.div_ceil(FILTER_GROUP * if along { FILTER_RUN } else { 1 })
@@ -685,12 +677,7 @@ impl VolumetricFog {
             volumes.holds.filtered(index);
             volumes.integrated_from = 1 - index;
         }
-        let mut pass = ctx
-            .encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("volumetric fog integration"),
-                timestamp_writes: ctx.timing.and_then(|t| t.compute_pass("fog integration")),
-            });
+        let pass = passes.group("fog integration");
         pass.set_pipeline(&pipelines.integrate);
         pass.set_bind_group(
             1,

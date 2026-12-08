@@ -140,24 +140,25 @@ impl AmbientOcclusion {
         self.temporal.forget_inputs();
     }
 
+    /// The denoise and accumulation of the visibility `encode_visibility`
+    /// left, into the frame's `pass`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        pass: &mut wgpu::ComputePass<'_>,
         depth: &wgpu::TextureView,
         motion: &wgpu::TextureView,
         history: crate::view::history::HistoryFrame,
         quality: AmbientOcclusionQuality,
         radius: f32,
-        timing: Option<&crate::timing::GpuTiming>,
     ) {
         let targets = self.targets.as_ref().unwrap();
         self.temporal.encode_from_working(
             device,
             queue,
-            encoder,
+            pass,
             &targets.working,
             targets.bent_normals.then_some(&targets.bent),
             depth,
@@ -165,7 +166,6 @@ impl AmbientOcclusion {
             history,
             quality,
             radius,
-            timing,
         );
     }
     /// Settles the last render's accumulation: see `Kept::settle`.
@@ -461,7 +461,8 @@ impl AmbientOcclusion {
         }
     }
     /// The depth pyramid and visibility of a frame, as the opaque stage
-    /// encodes them in turn (`encode_depth_pyramid`, `encode_visibility`).
+    /// encodes them in turn (`encode_depth_pyramid`, `encode_visibility`),
+    /// and the standalone denoise, in one pass.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode(
@@ -477,25 +478,17 @@ impl AmbientOcclusion {
         noise_index: u32,
         timing: Option<&crate::timing::GpuTiming>,
     ) -> &wgpu::TextureView {
-        self.encode_depth_pyramid(
-            device,
-            queue,
-            encoder,
-            depth,
-            view,
-            radius,
-            (timing, TIMING_GROUP),
-        );
+        let mut pass = pass(encoder, timing);
+        self.encode_depth_pyramid(device, queue, &mut pass, depth, view, radius);
         self.encode_visibility(
             device,
             queue,
-            encoder,
+            &mut pass,
             normals,
             view,
             (quality, true),
             radius,
             noise_index,
-            timing,
         );
         let targets = self.targets.as_ref().unwrap();
         let denoise = if use_checkerboard(targets.size, quality) {
@@ -508,27 +501,24 @@ impl AmbientOcclusion {
             &self.params,
             &mut self.groups[3],
             device,
-            encoder,
+            &mut pass,
             &targets.working,
             &targets.output,
             targets.size,
-            timing,
         );
         &targets.output
     }
 
     /// XeGTAO_PrefilterDepths16x16 over `depth`, seen by `view`, its mips
-    /// filtered for a search of `radius` metres, timed in `timing_group`.
-    #[allow(clippy::too_many_arguments)]
+    /// filtered for a search of `radius` metres, into the frame's `pass`.
     pub(crate) fn encode_depth_pyramid(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        pass: &mut wgpu::ComputePass<'_>,
         depth: &wgpu::TextureView,
         view: &ViewUniform,
         radius: f32,
-        (timing, timing_group): (Option<&crate::timing::GpuTiming>, &'static str),
     ) {
         let size = [depth.texture().width(), depth.texture().height()];
         if self.pyramid.as_ref().is_none_or(|p| p.size != size) {
@@ -550,12 +540,11 @@ impl AmbientOcclusion {
             ],
         );
         // An 8x8 group filters a 16x16 tile.
-        dispatch_in(
-            encoder,
+        dispatch(
+            pass,
             &self.prefilter,
             group,
             [size[0].div_ceil(16), size[1].div_ceil(16)],
-            (timing, timing_group),
         );
         let group = self.groups[1].get(
             device,
@@ -566,12 +555,11 @@ impl AmbientOcclusion {
                 texture_entry(10, &pyramid.mips[4]),
             ],
         );
-        dispatch_in(
-            encoder,
+        dispatch(
+            pass,
             &self.prefilter_mip4,
             group,
             size.map(|extent| (extent >> (DEPTH_MIPS - 1)).max(1).div_ceil(8)),
-            (timing, timing_group),
         );
     }
 
@@ -579,19 +567,18 @@ impl AmbientOcclusion {
     /// frame built (`encode_depth_pyramid`, at the same `radius`) and
     /// `normals`, seen by `view`, with its bent normals where `bent_normals`
     /// holds: where the view defers its dynamic GI sample, which alone
-    /// reads them.
+    /// reads them. Into the frame's `pass`, after the pyramid's dispatches.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_visibility(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        pass: &mut wgpu::ComputePass<'_>,
         normals: &wgpu::TextureView,
         view: &ViewUniform,
         (quality, bent_normals): (AmbientOcclusionQuality, bool),
         radius: f32,
         noise_index: u32,
-        timing: Option<&crate::timing::GpuTiming>,
     ) -> &wgpu::TextureView {
         let pyramid = self
             .pyramid
@@ -635,11 +622,10 @@ impl AmbientOcclusion {
             [size[0].div_ceil(8), size[1].div_ceil(8)]
         };
         dispatch(
-            encoder,
+            pass,
             &self.main[usize::from(bent_normals)][main_index],
             group,
             workgroups,
-            timing,
         );
         &targets.working
     }
@@ -714,11 +700,10 @@ fn encode_denoise(
     params: &wgpu::Buffer,
     group: &mut CachedGroup,
     device: &wgpu::Device,
-    encoder: &mut wgpu::CommandEncoder,
+    pass: &mut wgpu::ComputePass<'_>,
     working: &wgpu::TextureView,
     output: &wgpu::TextureView,
     size: [u32; 2],
-    timing: Option<&crate::timing::GpuTiming>,
 ) {
     let group = group.get(
         device,
@@ -731,11 +716,10 @@ fn encode_denoise(
     );
     // Each invocation denoises two horizontally adjacent pixels.
     dispatch(
-        encoder,
+        pass,
         pipeline,
         group,
         [size[0].div_ceil(16), size[1].div_ceil(8)],
-        timing,
     );
 }
 /// `XeGTAO.h` `HilbertIndex`: the cell's place along the Hilbert curve
@@ -790,29 +774,24 @@ fn hilbert_lut(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView 
 fn texture_entry(binding: u32, view: &wgpu::TextureView) -> (u32, wgpu::BindingResource<'_>) {
     (binding, wgpu::BindingResource::TextureView(view))
 }
-/// Ambient occlusion's timing group.
-pub(crate) const TIMING_GROUP: &str = "ambient occlusion";
-fn dispatch(
-    encoder: &mut wgpu::CommandEncoder,
-    pipeline: &wgpu::ComputePipeline,
-    group: &wgpu::BindGroup,
-    workgroups: [u32; 2],
+/// The one pass a frame's ambient occlusion takes, in its timing group:
+/// the depth pyramid's dispatches, the horizon integration's and the
+/// accumulation's, each reading what the one before wrote (D-184).
+pub(crate) fn pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
     timing: Option<&crate::timing::GpuTiming>,
-) {
-    dispatch_in(encoder, pipeline, group, workgroups, (timing, TIMING_GROUP));
+) -> wgpu::ComputePass<'a> {
+    encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("XeGTAO"),
+        timestamp_writes: timing.and_then(|t| t.compute_pass("ambient occlusion")),
+    })
 }
-/// `dispatch`, timed in `timing_group`.
-fn dispatch_in(
-    encoder: &mut wgpu::CommandEncoder,
+fn dispatch(
+    pass: &mut wgpu::ComputePass<'_>,
     pipeline: &wgpu::ComputePipeline,
     group: &wgpu::BindGroup,
     workgroups: [u32; 2],
-    (timing, timing_group): (Option<&crate::timing::GpuTiming>, &'static str),
 ) {
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some("XeGTAO"),
-        timestamp_writes: timing.and_then(|t| t.compute_pass(timing_group)),
-    });
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, group, &[]);
     pass.dispatch_workgroups(workgroups[0], workgroups[1], 1);

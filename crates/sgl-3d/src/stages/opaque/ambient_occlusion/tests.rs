@@ -402,11 +402,10 @@ fn denoise(
         &ao.params,
         &mut ao.groups[3],
         device,
-        &mut encoder,
+        &mut super::pass(&mut encoder, None),
         &working.create_view(&Default::default()),
         &output.create_view(&Default::default()),
         size,
-        None,
     );
     queue.submit([encoder.finish()]);
     crate::test_support::read(device, queue, &output, 4)
@@ -1439,13 +1438,12 @@ fn the_accumulation_keeps_its_visibility_once() {
         ao.resolve(
             &device,
             &queue,
-            &mut encoder,
+            &mut super::pass(&mut encoder, None),
             &depth,
             &motion,
             history,
             quality,
             1.0,
-            None,
         );
         queue.submit([encoder.finish()]);
         cameras.finish(history);
@@ -1736,13 +1734,12 @@ fn a_still_scenes_own_noise_keeps_its_history() {
         ao.resolve(
             &device,
             &queue,
-            &mut encoder,
+            &mut super::pass(&mut encoder, None),
             &depth,
             &motion,
             history,
             quality,
             1.0,
-            None,
         );
         queue.submit([encoder.finish()]);
         cameras.finish(history);
@@ -1829,13 +1826,12 @@ fn stationary_ao_has_low_temporal_variance_and_fast_departure() {
         ao.resolve(
             &device,
             &queue,
-            &mut encoder,
+            &mut super::pass(&mut encoder, None),
             &depth,
             &motion,
             history,
             quality,
             1.0,
-            None,
         );
         queue.submit([encoder.finish()]);
         cameras.finish(history);
@@ -2074,13 +2070,12 @@ fn checkerboard_tiers_keep_history_and_low_temporal_variance() {
             ao.resolve(
                 &device,
                 &queue,
-                &mut encoder,
+                &mut super::pass(&mut encoder, None),
                 &depth,
                 &motion,
                 history,
                 quality,
                 1.0,
-                None,
             );
             queue.submit([encoder.finish()]);
             cameras.finish(history);
@@ -2427,13 +2422,12 @@ fn bent_normals_lean_to_the_open_directions() {
             ao.resolve(
                 &device,
                 &queue,
-                &mut encoder,
+                &mut super::pass(&mut encoder, None),
                 depth,
                 &motion,
                 history,
                 quality,
                 1.0,
-                None,
             );
             queue.submit([encoder.finish()]);
             cameras.finish(history);

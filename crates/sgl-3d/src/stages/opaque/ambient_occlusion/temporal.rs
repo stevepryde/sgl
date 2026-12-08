@@ -305,14 +305,13 @@ impl Temporal {
         self.encode_inner(
             device,
             queue,
-            encoder,
+            &mut super::pass(encoder, timing),
             (ao, Some(ao)),
             depth,
             motion,
             history,
             quality,
             radius,
-            timing,
             false,
         );
     }
@@ -320,13 +319,14 @@ impl Temporal {
     /// Encodes fused spatial XeGTAO denoise + temporal accumulation directly
     /// from `main_pass`'s packed `working` buffer and its bent normals where
     /// it computed them (`bent`), eliminating the separate denoise pass and
-    /// intermediate `output` texture roundtrip.
+    /// intermediate `output` texture roundtrip. A dispatch of the frame's
+    /// `pass`, after `main_pass`'s.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_from_working(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        pass: &mut wgpu::ComputePass<'_>,
         working: &wgpu::TextureView,
         bent: Option<&wgpu::TextureView>,
         depth: &wgpu::TextureView,
@@ -334,19 +334,17 @@ impl Temporal {
         history: HistoryFrame,
         quality: AmbientOcclusionQuality,
         radius: f32,
-        timing: Option<&crate::timing::GpuTiming>,
     ) {
         self.encode_inner(
             device,
             queue,
-            encoder,
+            pass,
             (working, bent),
             depth,
             motion,
             history,
             quality,
             radius,
-            timing,
             true,
         );
     }
@@ -356,14 +354,13 @@ impl Temporal {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        pass: &mut wgpu::ComputePass<'_>,
         (input, bent): (&wgpu::TextureView, Option<&wgpu::TextureView>),
         depth: &wgpu::TextureView,
         motion: &wgpu::TextureView,
         history: HistoryFrame,
         quality: AmbientOcclusionQuality,
         radius: f32,
-        timing: Option<&crate::timing::GpuTiming>,
         fused: bool,
     ) {
         let size = [depth.texture().width(), depth.texture().height()];
@@ -457,6 +454,6 @@ impl Temporal {
         } else {
             size.map(|s| s.div_ceil(8))
         };
-        super::dispatch(encoder, pipeline, group, workgroups, timing);
+        super::dispatch(pass, pipeline, group, workgroups);
     }
 }

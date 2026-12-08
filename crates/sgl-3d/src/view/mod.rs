@@ -13,7 +13,8 @@
 //! here too: the frame's context (`frame`), the effective configuration
 //! (`effective`), the sizes and shared targets (`targets`), group 0
 //! (`bindings`), DiligentFX's post-effect context (`post_fx`), the bind
-//! group cache stages keep for their own passes (`cached_group`), a
+//! group cache stages keep for their own passes (`cached_group`), the
+//! passes a stage's run of compute dispatches takes (`compute_groups`), a
 //! tracing stage's programs for each path its rays take (`trace_paths`),
 //! and the slot and compiler of programs compiled ahead of a frame
 //! (`compile`).
@@ -22,6 +23,7 @@ pub(crate) mod cached_group;
 pub(crate) mod cascades;
 pub(crate) mod clusters;
 pub(crate) mod compile;
+pub(crate) mod compute_groups;
 pub(crate) mod culling;
 pub(crate) mod draw_list;
 pub(crate) mod effective;

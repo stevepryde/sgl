@@ -24,14 +24,15 @@
 //! trace in hardware, and their quality.
 //! Timing groups: `ray-traced shadow rays`, `ray-traced shadow tile
 //! classification` and `ray-traced shadow filter` (for each word of the
-//! slot table that holds a light: three filter passes, or two at Low),
-//! `ray-traced shadow upsample`.
+//! slot table that holds a light: three filter dispatches, or two at Low,
+//! in one pass), `ray-traced shadow upsample`.
 pub(crate) mod denoise;
 pub(crate) mod slots;
 
 use crate::shading::{self, shadow_mask};
 use crate::view::cached_group::CachedGroup;
 use crate::view::compile::{Compiled, Creation, Creator};
+use crate::view::compute_groups::ComputeGroups;
 use crate::view::frame::{FrameContext, ShadowMask};
 use crate::view::history::{Kept, StageRun};
 use crate::view::trace_paths::{TracePaths, TracePipelines};
@@ -735,15 +736,11 @@ impl TracedShadows {
                 (7, resource(&targets.denoise.normal)),
             ],
         );
+        // The rays, each word's denoise and the upsample, with no encoder
+        // command between them.
+        let mut passes = ComputeGroups::new(ctx.encoder, ctx.timing, "ray-traced shadows");
         {
-            let mut pass = ctx
-                .encoder
-                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("ray-traced shadow rays"),
-                    timestamp_writes: ctx
-                        .timing
-                        .and_then(|t| t.compute_pass("ray-traced shadow rays")),
-                });
+            let pass = passes.group("ray-traced shadow rays");
             let pipelines = self.trace[&((), form)]
                 .ready()
                 .expect("the trace's pipeline was made above");
@@ -773,8 +770,7 @@ impl TracedShadows {
             if let Some(shape) = shape {
                 self.denoiser.encode(
                     ctx.device,
-                    ctx.encoder,
-                    ctx.timing,
+                    &mut passes,
                     (word, shape),
                     &targets.denoise,
                     &inputs,
@@ -795,14 +791,7 @@ impl TracedShadows {
             ],
         );
         {
-            let mut pass = ctx
-                .encoder
-                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("ray-traced shadow upsample"),
-                    timestamp_writes: ctx
-                        .timing
-                        .and_then(|t| t.compute_pass("ray-traced shadow upsample")),
-                });
+            let pass = passes.group("ray-traced shadow upsample");
             pass.set_pipeline(if single_layer {
                 &upsample.one
             } else {

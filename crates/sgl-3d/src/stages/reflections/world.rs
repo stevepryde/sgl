@@ -9,6 +9,7 @@ use crate::shading;
 use crate::shading::RayQueryForm;
 use crate::view::cached_group::{CachedGroup, joined};
 use crate::view::compile::{Compiled, Compiler, Creation, Creator};
+use crate::view::compute_groups::ComputeGroups;
 use crate::view::frame::HardwareRays;
 use crate::view::history::{HistoryFrame, StageHistory};
 use crate::view::pipelines::{LitConstants, PipelineSpecialisations};
@@ -611,6 +612,10 @@ impl WorldReflections {
             },
             timing,
         );
+        // The trace reads its ray count as a parameter: it already binds
+        // the eight storage buffers a WebGPU stage is sure of (S3D-1), so
+        // the count cannot be a ninth, and this copy is what parts the
+        // classification's pass from the trace's (D-184).
         encoder.copy_buffer_to_buffer(
             &t.lists.count,
             classify::RAYS_OFFSET,
@@ -634,11 +639,11 @@ impl WorldReflections {
                 .chain([(7, view(input.surface_depth))]),
         );
         let trace_group = self.paths.group(device, hardware, &traced);
+        // The rays and the denoiser's three dispatches, with no encoder
+        // command between them.
+        let mut passes = ComputeGroups::new(encoder, timing, "world-space reflections");
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("world-space reflection rays"),
-                timestamp_writes: timing.and_then(|t| t.compute_pass("world reflection rays")),
-            });
+            let pass = passes.group("world reflection rays");
             pass.set_pipeline(
                 self.trace[&((lit_constants, all), form)]
                     .ready()
@@ -660,16 +665,13 @@ impl WorldReflections {
                         entries: &[(u32, wgpu::BindingResource)],
                         receivers: &[(u32, wgpu::BindingResource)],
                         arguments: wgpu::BufferAddress,
-                        encoder: &mut wgpu::CommandEncoder| {
+                        passes: &mut ComputeGroups<'_>| {
             let bind = denoise.groups[slot].get(device, label, entries);
             let receiver_group =
                 denoise
                     .receivers
                     .get(device, "world reflection receivers", receivers);
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes: timing.and_then(|t| t.compute_pass("world reflection denoise")),
-            });
+            let pass = passes.group("world reflection denoise");
             pass.set_pipeline(&denoise.pipeline);
             pass.set_bind_group(0, bind, &[]);
             pass.set_bind_group(3, receiver_group, &[]);
@@ -691,7 +693,7 @@ impl WorldReflections {
             ],
             &receivers,
             classify::TILE_GROUPS_OFFSET,
-            encoder,
+            &mut passes,
         );
         dispatch(
             &mut programs.temporal,
@@ -713,7 +715,7 @@ impl WorldReflections {
             ],
             &surface,
             classify::TILE_GROUPS_OFFSET,
-            encoder,
+            &mut passes,
         );
         dispatch(
             &mut programs.upsample,
@@ -728,7 +730,7 @@ impl WorldReflections {
             ],
             &surface,
             classify::UPSAMPLE_GROUPS_OFFSET,
-            encoder,
+            &mut passes,
         );
     }
 }

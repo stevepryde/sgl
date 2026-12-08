@@ -157,36 +157,34 @@ impl Opaque {
         else {
             return;
         };
+        let mut pass = ambient_occlusion::pass(ctx.encoder, ctx.timing);
         ao.encode_depth_pyramid(
             ctx.device,
             ctx.queue,
-            ctx.encoder,
+            &mut pass,
             &targets.depth,
             &ctx.views.camera.view.uniform,
             settings.radius,
-            (ctx.timing, ambient_occlusion::TIMING_GROUP),
         );
         ao.encode_visibility(
             ctx.device,
             ctx.queue,
-            ctx.encoder,
+            &mut pass,
             &targets.normal,
             &ctx.views.camera.view.uniform,
             (settings.quality, ctx.effective.deferred_gi),
             settings.radius,
             ctx.history.frames,
-            ctx.timing,
         );
         ao.resolve(
             ctx.device,
             ctx.queue,
-            ctx.encoder,
+            &mut pass,
             &targets.depth,
             &targets.motion,
             ctx.history,
             settings.quality,
             settings.radius,
-            ctx.timing,
         );
     }
 
