@@ -917,6 +917,7 @@ fn taa() -> Stages {
             "depth of field",
             "fused scene geometry and lighting",
             "instance footprints",
+            "light culling",
             "local exposure",
             "local shadow clear",
             "local shadow layer copy",
@@ -973,6 +974,7 @@ fn smaa() -> Stages {
             "depth pyramid",
             "fused scene geometry and lighting",
             "late cull",
+            "light culling",
             "opaque depth prepass",
         ],
     }

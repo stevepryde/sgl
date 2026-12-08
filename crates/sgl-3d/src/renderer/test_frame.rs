@@ -428,6 +428,7 @@ impl TestRenderer {
         super::view_stages::encode_opaque(
             &mut self.view.opaque,
             &mut self.view.cull,
+            &mut self.view.light_culling,
             (
                 &mut self.view.traced_shadows,
                 &mut self.view.contact_shadows,

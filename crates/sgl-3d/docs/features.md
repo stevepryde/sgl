@@ -379,9 +379,9 @@ them through unrefracted. A probe captured on an
   never picks among authored suns. A light without a range reaches 4096 m.
   [Authored glTF lights](../README.md#authored-gltf-lights).
 - **Point, spot and rectangle lights**: scene content (`Scene::add_light`,
-  `Light`, `LightShape`), clustered on the CPU each frame so each pixel
-  pays only for the lights that reach it, up to 8,192 lights and decals a
-  cluster (a probe capture's cluster is the whole scene, a ray hit's the
+  `Light`, `LightShape`), culled on the GPU into 32-pixel screen tiles
+  over the opaque depth each frame so each pixel pays only for the lights
+  that reach it, up to 8,192 lights and decals in view (a probe capture's cluster is the whole scene, a ray hit's the
   view, a dynamic GI probe ray's the volume). A `baked` light lights only
   receivers without baked lighting (moving instances, and static ones with
   no lightmap or assigned atlas chart), leaving the rest to the game's bake,

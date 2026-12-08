@@ -1060,8 +1060,9 @@ crates/sgl-3d/src/LICENSE-wicked.txt
 
 Wicked Engine, https://github.com/turanszkij/WickedEngine
 Revision 4323a33c94d021d45404adaf863e9b01673ab365, LICENSE.txt. SGL3D ports the
-probe culling of WickedEngine/shaders/lightCullingCS.hlsl in probe_culling.wgsl,
-its motion blur (motionblur_tileMaxVelocity_horizontalCS.hlsl,
+light, decal and probe culling of WickedEngine/shaders/lightCullingCS.hlsl, with
+wiRenderer.cpp's sphere about a spot light's cone, in stages/light_culling.wgsl,
+view/clusters/volumes.rs and probe_culling.wgsl, its motion blur (motionblur_tileMaxVelocity_horizontalCS.hlsl,
 motionblur_tileMaxVelocity_verticalCS.hlsl, motionblur_neighborhoodMaxVelocityCS.hlsl,
 motionblurCS.hlsl and globals.hlsli's BayerMatrix8 and dither) in
 stages/motion_blur.wgsl and shading/motion_tiles.wgsl, whose tile passes TAA's

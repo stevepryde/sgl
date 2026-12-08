@@ -1,5 +1,5 @@
-//! Clusters judged by brute force, through the production assignment,
-//! upload and shader lookup.
+//! Clusters judged by brute force, through the production lists, upload,
+//! light culling and shader lookup.
 use super::*;
 use crate::scene::buffer;
 use crate::shading::{self, bind::group0, uniforms::ViewUniform};
@@ -158,19 +158,43 @@ fn inside(decal: &Decal, point: Vec3) -> bool {
     local.abs().cmplt(decal.size * 0.5 * 0.999).all()
 }
 
-/// One camera to judge: its view and projection at `screen` pixels.
+/// One camera to judge: its view and unjittered raster projection at
+/// `screen` pixels, with optional subpixel jitter and an unclipped
+/// projection where an oblique reflection plane clips `projection`.
+#[derive(Clone, Copy)]
 struct Camera {
     label: &'static str,
     view: Mat4,
     projection: Mat4,
+    unclipped: Option<Mat4>,
+    jitter: [f32; 2],
     screen: [u32; 2],
+}
+
+impl Camera {
+    fn plain(label: &'static str, view: Mat4, projection: Mat4, screen: [u32; 2]) -> Self {
+        Self {
+            label,
+            view,
+            projection,
+            unclipped: None,
+            jitter: [0.; 2],
+            screen,
+        }
+    }
+
+    /// The rasterized view-projection (`vertex.wgsl` adds `2 * jitter * w`).
+    fn raster(&self) -> Mat4 {
+        Mat4::from_translation(Vec3::new(2. * self.jitter[0], 2. * self.jitter[1], 0.))
+            * self.projection
+            * self.view
+    }
 }
 
 /// A point the camera sees and the pixel it lands on, or None.
 fn seen(camera: &Camera, point: Vec3) -> Option<[f32; 2]> {
-    let view = camera.view.transform_point3(point);
     let orthographic = camera.projection.w_axis.w == 1.;
-    let clip = camera.projection * view.extend(1.);
+    let clip = camera.raster() * point.extend(1.);
     let ndc = clip.xyz() / clip.w;
     let inside = clip.w > 0.
         && ndc.x.abs() < 1.
@@ -196,7 +220,7 @@ fn samples(
     lights: &[Light],
     decals: &[Decal],
 ) -> Vec<(Vec3, [f32; 2])> {
-    let inverse = (camera.projection * camera.view).inverse();
+    let inverse = camera.raster().inverse();
     let orthographic = camera.projection.w_axis.w == 1.;
     let mut samples = Vec::new();
     while samples.len() < 512 {
@@ -231,12 +255,12 @@ fn samples(
     samples
 }
 
-/// The production shader's cluster range for each sample.
+/// The production shader's cluster range for each sample, over `clusters`.
 fn look_up(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     camera: &Camera,
-    clusters: &Clusters,
+    clusters: &wgpu::Buffer,
     samples: &[(Vec3, [f32; 2])],
 ) -> Vec<[u32; 4]> {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -266,14 +290,10 @@ fn look_up(
         compilation_options: Default::default(),
         cache: None,
     });
-    let view = ViewUniform {
-        view: camera.view.to_cols_array_2d(),
-        ..bytemuck::Zeroable::zeroed()
-    };
     let view = buffer(
         device,
         "lookup view",
-        bytemuck::bytes_of(&view),
+        bytemuck::bytes_of(&view_uniform(camera)),
         wgpu::BufferUsages::UNIFORM,
     );
     let points: Vec<[f32; 4]> = samples
@@ -286,17 +306,10 @@ fn look_up(
         bytemuck::cast_slice(&points),
         wgpu::BufferUsages::STORAGE,
     );
-    let bytes = (samples.len() * 16) as u64;
     let ranges = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: bytes,
+        size: (samples.len() * 16) as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: bytes,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -309,7 +322,7 @@ fn look_up(
             },
             wgpu::BindGroupEntry {
                 binding: group0::CLUSTERS,
-                resource: clusters.buffer().as_entire_binding(),
+                resource: clusters.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
@@ -328,48 +341,220 @@ fn look_up(
         pass.set_bind_group(0, &group, &[]);
         pass.dispatch_workgroups((samples.len() as u32).div_ceil(64), 1, 1);
     }
-    encoder.copy_buffer_to_buffer(&ranges, 0, &readback, 0, bytes);
     queue.submit([encoder.finish()]);
-    let (send, receive) = std::sync::mpsc::channel();
-    readback
-        .slice(..)
-        .map_async(wgpu::MapMode::Read, move |result| {
-            send.send(result).unwrap()
-        });
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    receive.recv().unwrap().unwrap();
-    bytemuck::cast_slice(&readback.slice(..).get_mapped_range().unwrap()).to_vec()
+    crate::test_support::read_words(device, queue, &ranges)
+        .chunks_exact(4)
+        .map(|range| [range[0], range[1], range[2], range[3]])
+        .collect()
 }
 
-/// Clusters `lights` and `decals` for `camera` as a frame does and checks
-/// every sample.
+/// The camera's view uniform, carrying its unjittered raster projection and
+/// subpixel jitter as `prepare` writes them.
+fn view_uniform(camera: &Camera) -> ViewUniform {
+    ViewUniform {
+        view: camera.view.to_cols_array_2d(),
+        projection: camera.projection.to_cols_array_2d(),
+        jitter: camera.jitter,
+        viewport: camera.screen.map(|side| side as f32),
+        ..bytemuck::Zeroable::zeroed()
+    }
+}
+
+/// An opaque plane: its unit normal and offset (`normal · x + offset` is
+/// 0 on it), seen from either side.
+type Plane = (Vec3, f32);
+
+/// The camera's reversed-Z device depth at each pixel's centre, rows top
+/// to bottom, of the nearest of `planes` its ray meets; 0, the sky's,
+/// where it meets none.
+fn depths(camera: &Camera, planes: &[Plane]) -> Vec<f32> {
+    let clip = camera.raster();
+    let inverse = clip.inverse();
+    let [width, height] = camera.screen;
+    let mut depths = Vec::with_capacity((width * height) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let ndc = Vec2::new(
+                (x as f32 + 0.5) / width as f32 * 2. - 1.,
+                1. - (y as f32 + 0.5) / height as f32 * 2.,
+            );
+            let origin = inverse.project_point3(ndc.extend(1.));
+            let toward = inverse.project_point3(ndc.extend(0.5)) - origin;
+            let nearest = planes
+                .iter()
+                .map(|&(normal, offset)| -(normal.dot(origin) + offset) / normal.dot(toward))
+                .filter(|t| t.is_finite() && *t > 0.)
+                .min_by(f32::total_cmp);
+            let depth = nearest.map_or(0., |t| clip.project_point3(origin + toward * t).z);
+            depths.push(if depth > 0. && depth <= 1. { depth } else { 0. });
+        }
+    }
+    depths
+}
+
+/// Points on the opaque surfaces `depths` holds, at pixel centres, and
+/// their pixels: where the opaque stage shades, through the tiles'
+/// masked lists.
+fn surface_samples(
+    random: &mut Random,
+    camera: &Camera,
+    depths: &[f32],
+    count: usize,
+) -> Vec<(Vec3, [f32; 2])> {
+    let inverse = camera.raster().inverse();
+    let [width, height] = camera.screen;
+    let mut samples = Vec::new();
+    for _ in 0..count * 8 {
+        if samples.len() == count {
+            break;
+        }
+        let x = ((random.unit() * width as f32) as u32).min(width - 1);
+        let y = ((random.unit() * height as f32) as u32).min(height - 1);
+        let depth = depths[(y * width + x) as usize];
+        if depth == 0. {
+            continue;
+        }
+        let pixel = [x as f32 + 0.5, y as f32 + 0.5];
+        let ndc = Vec2::new(
+            pixel[0] / width as f32 * 2. - 1.,
+            1. - pixel[1] / height as f32 * 2.,
+        );
+        samples.push((inverse.project_point3(ndc.extend(depth)), pixel));
+    }
+    samples
+}
+
+/// Fills `clusters`' tiles over the camera's depth `depths` with the light
+/// culling stage's shader, as the stage binds it, into `target`: the
+/// clusters' buffer, or a copy of its start too short for every tile's
+/// lists.
+fn cull(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    camera: &Camera,
+    scene: &Scene,
+    clusters: &Clusters,
+    depths: &[f32],
+    target: &wgpu::Buffer,
+) {
+    let Some(tiles) = clusters.tile_layout() else {
+        return;
+    };
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("light culling"),
+        source: wgpu::ShaderSource::Wgsl(
+            shading::compose(&[&crate::stages::light_culling::LIGHT_CULLING]).into(),
+        ),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &shader,
+        entry_point: Some(crate::stages::light_culling::ENTRY),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let depth = crate::test_support::depth_texture(device, queue, camera.screen, depths);
+    let view = buffer(
+        device,
+        "culling view",
+        bytemuck::bytes_of(&view_uniform(camera)),
+        wgpu::BufferUsages::UNIFORM,
+    );
+    let allocated = buffer(device, "allocated", &[0; 4], wgpu::BufferUsages::STORAGE);
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: view.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&depth),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: scene.lights.buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: scene.decals.buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: target.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: allocated.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    if target != clusters.buffer() {
+        encoder.copy_buffer_to_buffer(clusters.buffer(), 0, target, 0, target.size());
+    }
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(tiles.tiles[0], tiles.tiles[1], 1);
+    }
+    queue.submit([encoder.finish()]);
+}
+
+/// Lists `lights` and `decals` as the camera's tiles over the opaque
+/// `planes` and checks every sample, near the lights and decals, anywhere
+/// in front of or behind the planes, and on them.
 fn judge(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     random: &mut Random,
     camera: &Camera,
-    lights: &[Light],
-    decals: &[Decal],
+    (lights, decals): (&[Light], &[Decal]),
+    planes: &[Plane],
 ) {
-    let samples = samples(random, camera, lights, decals);
+    let depths = depths(camera, planes);
+    let mut samples = samples(random, camera, lights, decals);
+    samples.extend(surface_samples(random, camera, &depths, 1024));
     judge_samples(
         (device, queue),
         camera,
         (lights, decals),
         (&samples, None),
         |clusters, scene| {
-            clusters.cluster(
-                device,
-                queue,
-                &scene.lights,
-                true,
-                &scene.decals,
-                camera.view,
-                camera.projection,
-                camera.screen,
-                CAMERA_CLUSTERS,
+            camera_tiles(device, queue, camera, clusters, scene);
+            cull(
+                (device, queue),
+                camera,
+                scene,
+                clusters,
+                &depths,
+                clusters.buffer(),
             );
+            None
         },
+    );
+}
+
+/// The camera's candidates, as prepare lists them.
+fn camera_tiles(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    camera: &Camera,
+    clusters: &mut Clusters,
+    scene: &Scene,
+) {
+    clusters.tiles(
+        device,
+        queue,
+        &scene.lights,
+        true,
+        &scene.decals,
+        camera.view,
+        camera.unclipped.unwrap_or(camera.projection),
+        camera.screen,
     );
 }
 
@@ -377,14 +562,16 @@ fn judge(
 /// holds them, and checks that each of `samples` finds through the
 /// shader's lookup, seen from `camera`, every light that reaches it and
 /// every decal that holds it; beyond the box `beyond`, only those that
-/// reach the box too.
+/// reach the box too. `build` may return a buffer the clusters were
+/// written to in place of their own. Returns each sample's lights and
+/// decals, by index in `lights` and `decals`.
 fn judge_samples(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     camera: &Camera,
     (lights, decals): (&[Light], &[Decal]),
     (samples, beyond): (&[(Vec3, [f32; 2])], Option<&BoxVolume>),
-    build: impl FnOnce(&mut Clusters, &Scene),
-) {
+    build: impl FnOnce(&mut Clusters, &Scene) -> Option<wgpu::Buffer>,
+) -> Vec<(Vec<usize>, Vec<usize>)> {
     let mut scene = Scene::new(device, queue);
     let ids: Vec<_> = lights
         .iter()
@@ -403,48 +590,87 @@ fn judge_samples(
             scene.add_decal(device, queue, decal).unwrap()
         })
         .collect();
+    // The decals' records, as a frame's prepare writes them.
+    scene.upload_decals(device, queue);
     let mut clusters = Clusters::new(device, "judged clusters");
-    build(&mut clusters, &scene);
-    let ranges = look_up(device, queue, camera, &clusters, samples);
-    let data = clusters.data();
+    let written = build(&mut clusters, &scene);
+    let written = written.as_ref().unwrap_or(clusters.buffer());
+    let ranges = look_up(device, queue, camera, written, samples);
+    let words = crate::test_support::read_words(device, queue, written);
+    let data = &words[GRID_WORDS..];
     let (mut reached, mut covered) = (0, 0);
+    let mut listed = Vec::with_capacity(samples.len());
+    // Each sample's listed lights (marked live or baked) and decals, by
+    // index in the scene, cleared after it.
+    let mut light_marks = vec![0u8; ids.iter().map(|id| id.index() + 1).max().unwrap_or(0)];
+    let mut decal_marks = vec![false; decal_ids.iter().map(|id| id.index() + 1).max().unwrap_or(0)];
     for ((point, pixel), [first, live, baked, decal_count]) in samples.iter().zip(ranges) {
         let first = first as usize;
         let live_end = first + live as usize;
         let baked_end = live_end + baked as usize;
-        let live_lights = &data[first..live_end];
-        let baked_lights = &data[live_end..baked_end];
-        let listed_decals = &data[baked_end..baked_end + decal_count as usize];
+        let decals_end = baked_end + decal_count as usize;
+        let mark = |marks: &mut [u8], at: usize, value: u8| {
+            if let Some(mark) = marks.get_mut(data[at] as usize) {
+                *mark |= value;
+            }
+        };
+        for at in first..live_end {
+            mark(&mut light_marks, at, 1);
+        }
+        for at in live_end..baked_end {
+            mark(&mut light_marks, at, 2);
+        }
+        for &decal in &data[baked_end..decals_end] {
+            if let Some(mark) = decal_marks.get_mut(decal as usize) {
+                *mark = true;
+            }
+        }
         let outside = beyond.filter(|bounds| point.clamp(bounds.min, bounds.max) != *point);
-        for (light, id) in lights.iter().zip(&ids) {
+        let mut sample_lights = Vec::new();
+        for (index, (light, id)) in lights.iter().zip(&ids).enumerate() {
+            let found = light_marks[id.index()] & if light.baked { 2 } else { 1 } != 0;
+            if found {
+                sample_lights.push(index);
+            }
             if !reaches(light, *point) || outside.is_some_and(|bounds| !bounds.reaches(light)) {
                 continue;
             }
             reached += 1;
-            let listed = if light.baked {
-                baked_lights
-            } else {
-                live_lights
-            };
             assert!(
-                listed.contains(&(id.index() as u32)),
+                found,
                 "{}: {light:?} reaches {point} (pixel {pixel:?}) but is not in its cluster's {} lights",
                 camera.label,
                 if light.baked { "baked" } else { "live" },
             );
         }
-        for (decal, id) in decals.iter().zip(&decal_ids) {
+        let mut sample_decals = Vec::new();
+        for (index, (decal, id)) in decals.iter().zip(&decal_ids).enumerate() {
+            let found = decal_marks[id.index()];
+            if found {
+                sample_decals.push(index);
+            }
             if !inside(decal, *point) || outside.is_some_and(|bounds| !bounds.overlaps_decal(decal))
             {
                 continue;
             }
             covered += 1;
             assert!(
-                listed_decals.contains(&(id.index() as u32)),
+                found,
                 "{}: {decal:?} holds {point} (pixel {pixel:?}) but is not in its cluster's decals",
                 camera.label,
             );
         }
+        for &item in &data[first..baked_end] {
+            if let Some(mark) = light_marks.get_mut(item as usize) {
+                *mark = 0;
+            }
+        }
+        for &decal in &data[baked_end..decals_end] {
+            if let Some(mark) = decal_marks.get_mut(decal as usize) {
+                *mark = false;
+            }
+        }
+        listed.push((sample_lights, sample_decals));
     }
     // Most samples were drawn near lights and inside decals, so the checks
     // above are not vacuous.
@@ -462,26 +688,38 @@ fn judge_samples(
             camera.label
         );
     }
+    listed
 }
 
-// Plausible defects: a plane, slice or tile that the CPU assignment and the
-// shader's lookup place differently; a sphere refinement or cone test that
-// drops a cluster a light reaches; a decal's bound that misses a corner of
-// its box; a far slice that ends before a light or decal; live lights,
-// baked lights and decals in each other's range. The oracle is a
-// brute-force distance and angle test of every light, and a containment
-// test of every decal's box, against points the camera sees.
+/// Opaque planes about a random camera at `eye`: a floor below it and a
+/// wall across its view, some way off.
+fn random_planes(random: &mut Random, eye: Vec3) -> Vec<Plane> {
+    let floor = eye.y - random.range(0.5, 10.);
+    let normal = Vec3::new(random.range(-1., 1.), 0., random.range(-1., 1.)).normalize_or(Vec3::X);
+    let wall = eye + normal * random.range(5., 80.);
+    vec![(Vec3::Y, -floor), (normal, -normal.dot(wall))]
+}
+
+// Plausible defects: a tile's planes, box, slices or depth bounds that the
+// shader's culling and its lookup place differently; a spot's cone or
+// sphere, a rectangle's face or a decal's box test that drops a tile it
+// reaches; a list's header that counts the wrong kind; a point in front of
+// or behind the opaque surface (fog, glass) taking a list culled to the
+// surface. The oracle is a brute-force distance and angle test of every
+// light, and a containment test of every decal's box, against points the
+// camera sees: near the lights, inside the decals, on the opaque planes
+// whose depth the culling reads, and anywhere in front of or behind them.
 #[test]
-fn every_light_and_decal_reaching_a_point_is_in_its_cluster() {
+fn every_light_and_decal_reaching_a_point_is_in_its_tile() {
     let Some((device, queue)) = crate::test_support::device() else {
         return;
     };
     let mut random = Random(0x2545_f491);
-    for (index, screen) in [[1920, 1080], [1280, 720], [333, 777], [64, 48], [1, 1]]
+    for (index, screen) in [[1920, 1080], [333, 777], [64, 48], [1, 1]]
         .into_iter()
         .enumerate()
     {
-        for _ in 0..3 {
+        for round in 0..2 {
             let eye = Vec3::new(
                 random.range(-50., 50.),
                 random.range(-5., 20.),
@@ -494,15 +732,22 @@ fn every_light_and_decal_reaching_a_point_is_in_its_cluster() {
                 Vec3::Y
             };
             let aspect = screen[0] as f32 / screen[1] as f32;
+            let jitter = if round == 0 {
+                [
+                    random.range(-0.5, 0.5) / screen[0] as f32,
+                    random.range(-0.5, 0.5) / screen[1] as f32,
+                ]
+            } else {
+                [0.; 2]
+            };
             let camera = Camera {
-                label: ["1920x1080", "1280x720", "333x777", "64x48", "1x1"][index],
-                view: camera::rh::view::look_at_mat4(eye, target, up),
-                projection: crate::perspective(
-                    random.range(0.3, 2.),
-                    aspect,
-                    random.range(0.05, 1.),
-                ),
-                screen,
+                jitter,
+                ..Camera::plain(
+                    ["1920x1080", "333x777", "64x48", "1x1"][index],
+                    camera::rh::view::look_at_mat4(eye, target, up),
+                    crate::perspective(random.range(0.3, 2.), aspect, random.range(0.05, 1.)),
+                    screen,
+                )
             };
             let lights: Vec<_> = (0..200)
                 .map(|_| random_light(&mut random, eye, Vec3::splat(60.)))
@@ -510,7 +755,21 @@ fn every_light_and_decal_reaching_a_point_is_in_its_cluster() {
             let decals: Vec<_> = (0..100)
                 .map(|_| random_decal(&mut random, eye, Vec3::splat(60.)))
                 .collect();
-            judge(&device, &queue, &mut random, &camera, &lights, &decals);
+            // The second round sees only the sky, as the two-pass form's
+            // culling before its G-buffer pass does.
+            let planes = if round == 0 {
+                random_planes(&mut random, eye)
+            } else {
+                Vec::new()
+            };
+            judge(
+                &device,
+                &queue,
+                &mut random,
+                &camera,
+                (&lights, &decals),
+                &planes,
+            );
         }
     }
     // Down a lit corridor 3 km long: fixtures on its ceiling and walls every
@@ -583,6 +842,13 @@ fn every_light_and_decal_reaching_a_point_is_in_its_cluster() {
             ));
         }
     }
+    // Its floor, walls and ceiling.
+    let corridor = [
+        (Vec3::Y, 0.),
+        (Vec3::X, 6.),
+        (Vec3::NEG_X, 6.),
+        (Vec3::NEG_Y, 9.),
+    ];
     for (label, eye, target) in [
         ("corridor", Vec3::new(0., 2.5, 6.), Vec3::new(0., 2., -100.)),
         (
@@ -591,56 +857,65 @@ fn every_light_and_decal_reaching_a_point_is_in_its_cluster() {
             Vec3::new(5., 3., -340.),
         ),
     ] {
-        let camera = Camera {
+        let camera = Camera::plain(
             label,
-            view: camera::rh::view::look_at_mat4(eye, target, Vec3::Y),
-            projection: crate::perspective(1.1, 16. / 9., 0.1),
-            screen: [1920, 1080],
-        };
-        judge(&device, &queue, &mut random, &camera, &lights, &decals);
+            camera::rh::view::look_at_mat4(eye, target, Vec3::Y),
+            crate::perspective(1.1, 16. / 9., 0.1),
+            [1280, 720],
+        );
+        judge(
+            &device,
+            &queue,
+            &mut random,
+            &camera,
+            (&lights, &decals),
+            &corridor,
+        );
     }
-    // Every light ends within the first depth slice (5 m), so the slicing
-    // has no farther light to reach.
-    let camera = Camera {
-        label: "lights within the first slice",
-        view: camera::rh::view::look_at_mat4(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y),
-        projection: crate::perspective(1.2, 16. / 9., 0.1),
-        screen: [1280, 720],
-    };
-    let lights: Vec<_> = (0..100)
-        .map(|_| {
-            let mut light = random_light(&mut random, Vec3::new(0., 0., -2.), Vec3::splat(1.5));
-            light.range = random.range(0.3, 1.4);
-            light
-        })
-        .collect();
-    judge(&device, &queue, &mut random, &camera, &lights, &[]);
-    // Decals alone: the slicing reaches as far as the farthest decal.
+    // Decals alone.
+    let camera = Camera::plain(
+        "decals alone",
+        camera::rh::view::look_at_mat4(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y),
+        crate::perspective(1.2, 16. / 9., 0.1),
+        [1280, 720],
+    );
     let decals: Vec<_> = (0..100)
         .map(|_| random_decal(&mut random, Vec3::new(0., 0., -40.), Vec3::splat(30.)))
         .collect();
-    let camera = Camera {
-        label: "decals alone",
-        ..camera
-    };
-    judge(&device, &queue, &mut random, &camera, &[], &decals);
+    let ground = [(Vec3::Y, 5.)];
+    judge(
+        &device,
+        &queue,
+        &mut random,
+        &camera,
+        (&[], &decals),
+        &ground,
+    );
     // Orthographic, reversed Z (near 1, far 0).
     let eye = Vec3::new(10., 30., 10.);
-    let camera = Camera {
-        label: "orthographic",
-        view: camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y),
-        projection: camera::rh::proj::directx::orthographic(-40., 40., -25., 25., 200., 0.5),
-        screen: [1600, 1000],
-    };
+    let camera = Camera::plain(
+        "orthographic",
+        camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y),
+        camera::rh::proj::directx::orthographic(-40., 40., -25., 25., 200., 0.5),
+        [800, 500],
+    );
     let lights: Vec<_> = (0..200)
         .map(|_| random_light(&mut random, Vec3::ZERO, Vec3::splat(40.)))
         .collect();
     let decals: Vec<_> = (0..100)
         .map(|_| random_decal(&mut random, Vec3::ZERO, Vec3::splat(40.)))
         .collect();
-    judge(&device, &queue, &mut random, &camera, &lights, &decals);
+    let ground = [(Vec3::Y, 10.)];
+    judge(
+        &device,
+        &queue,
+        &mut random,
+        &camera,
+        (&lights, &decals),
+        &ground,
+    );
     // Orthographic with its near plane 40 m behind the eye: lights behind the
-    // eye reach what it sees.
+    // eye reach what it sees, and so does the ground there.
     let camera = Camera {
         label: "orthographic, near plane behind the eye",
         projection: camera::rh::proj::directx::orthographic(-40., 40., -25., 25., 200., -40.),
@@ -652,7 +927,269 @@ fn every_light_and_decal_reaching_a_point_is_in_its_cluster() {
     let decals: Vec<_> = (0..100)
         .map(|_| random_decal(&mut random, eye, Vec3::splat(40.)))
         .collect();
-    judge(&device, &queue, &mut random, &camera, &lights, &decals);
+    let ground = [(Vec3::Y, -45.)];
+    judge(
+        &device,
+        &queue,
+        &mut random,
+        &camera,
+        (&lights, &decals),
+        &ground,
+    );
+    // A cropped, flipped and oblique reflected camera (`view::reflected_camera`).
+    let viewer_eye = Vec3::new(2., 4., 12.);
+    let viewer = crate::Camera {
+        view: camera::rh::view::look_at_mat4(viewer_eye, Vec3::new(0., 1., -10.), Vec3::Y),
+        projection: crate::perspective(1.1, 16. / 9., 0.1),
+        eye: viewer_eye,
+    };
+    let mirror_normal = Vec3::new(0.15, 1., 0.1).normalize();
+    let mirror_plane = mirror_normal.extend(0.);
+    let reflected = crate::view::reflected_camera::camera(
+        &viewer,
+        mirror_plane,
+        crate::view::reflected_camera::Rect {
+            min: Vec2::new(-0.6, -0.7),
+            max: Vec2::new(0.4, 0.3),
+        },
+    );
+    let clipped =
+        crate::view::reflected_camera::oblique(reflected.projection, reflected.view, mirror_plane)
+            .expect("mirror plane lies in front of the reflected frustum");
+    let reflected_cam = Camera {
+        label: "cropped oblique reflected",
+        view: reflected.view,
+        projection: clipped,
+        unclipped: Some(reflected.projection),
+        jitter: [0.; 2],
+        screen: [480, 320],
+    };
+    let center = Vec3::new(0., 6., -8.);
+    let lights: Vec<_> = (0..200)
+        .map(|_| random_light(&mut random, center, Vec3::new(25., 12., 25.)))
+        .collect();
+    let decals: Vec<_> = (0..100)
+        .map(|_| random_decal(&mut random, center, Vec3::new(25., 12., 25.)))
+        .collect();
+    let ceiling_and_wall = [(Vec3::NEG_Y, 14.), (Vec3::Z, 24.)];
+    judge(
+        &device,
+        &queue,
+        &mut random,
+        &reflected_cam,
+        (&lights, &decals),
+        &ceiling_and_wall,
+    );
+}
+
+/// A wall 10 m ahead of a camera at the origin looking down -z, and what
+/// lights it: the camera, the wall and its depth.
+fn wall() -> (Camera, Vec<Plane>) {
+    (
+        Camera::plain(
+            "wall",
+            camera::rh::view::look_at_mat4(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y),
+            crate::perspective(1.1, 16. / 9., 0.1),
+            [1920, 1080],
+        ),
+        vec![(Vec3::Z, 10.)],
+    )
+}
+
+/// A light of `shape` at `position` with `range`.
+fn light(position: Vec3, shape: LightShape, range: f32) -> Light {
+    Light {
+        position,
+        shape,
+        color: [1.; 3],
+        intensity: 1.,
+        range,
+        baked: false,
+        specular: 1.,
+        casts_shadow: false,
+        ..Default::default()
+    }
+}
+
+// Plausible defects: a tile whose opaque pixels' depths are not used, so it
+// lists a light wholly behind or in front of its surfaces; a spot listed by
+// its range's sphere alone, or a rectangle wherever its range reaches,
+// behind its face too; a decal listed by its bounding sphere, which lights
+// the wall a flat marking juts from 59 times its thickness above and below
+// it; and, in getting those, a point in front of the wall (fog, glass) or
+// behind it that loses one. Oracle: the geometry of each light and decal
+// against points on the wall, and the brute-force test of `judge_samples`
+// against points on and about the wall.
+#[test]
+fn a_tile_lists_for_its_surfaces_only_what_reaches_them() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let (camera, planes) = wall();
+    let point = LightShape::Point {
+        radius: LightShape::DEFAULT_RADIUS,
+    };
+    let spot = |direction: Vec3, outer_angle: f32| LightShape::Spot {
+        direction,
+        inner_angle: 0.,
+        outer_angle,
+        radius: LightShape::DEFAULT_RADIUS,
+    };
+    let lights = [
+        // Behind the wall, 11 to 17 m away.
+        light(Vec3::new(0., 0., -14.), point, 3.),
+        // In front of it, 3 to 7 m away.
+        light(Vec3::new(-3., 1., -5.), point, 2.),
+        // A narrow spot 1 m before the wall, on it at its centre.
+        light(Vec3::new(0., 0., -9.), spot(Vec3::NEG_Z, 0.1), 5.),
+        // A wide one to its right.
+        light(Vec3::new(5., 0., -9.), spot(Vec3::NEG_Z, 1.5), 3.),
+        // A rectangle half a metre before the wall, facing away from it.
+        light(
+            Vec3::new(-5., 0., -9.5),
+            LightShape::Rect {
+                direction: Vec3::Z,
+                width_axis: Vec3::X,
+                width: 1.,
+                height: 1.,
+            },
+            3.,
+        ),
+    ];
+    let decals = [
+        // A flat marking jutting from the wall below its centre, 4 m wide,
+        // 0.4 m deep and 2 cm thick.
+        decal(
+            Vec3::new(0., -2., -10.),
+            Quat::IDENTITY,
+            Vec3::new(4., 0.02, 0.4),
+        ),
+        // A box behind the wall.
+        decal(Vec3::new(0., 2., -15.), Quat::IDENTITY, Vec3::splat(2.)),
+    ];
+    let depths = depths(&camera, &planes);
+    let mut random = Random(0x051a_b1e5);
+    let mut on_wall = surface_samples(&mut random, &camera, &depths, 8192);
+    // Where the narrow spot lights the wall, and the marking meets it.
+    on_wall.extend((0..256).filter_map(|index| {
+        let point = if index % 2 == 0 {
+            let (sin, cos) = random.range(0., std::f32::consts::TAU).sin_cos();
+            Vec3::new(cos, sin, 0.) * random.range(0., 0.09) + Vec3::new(0., 0., -10.)
+        } else {
+            Vec3::new(random.range(-1.9, 1.9), random.range(-2.009, -1.991), -10.)
+        };
+        seen(&camera, point).map(|pixel| (point, pixel))
+    }));
+    let mut samples = on_wall.clone();
+    samples.extend(self::samples(&mut random, &camera, &lights, &decals));
+    // Fog and glass in front of the wall, before the lights there.
+    samples.extend((0..256).filter_map(|_| {
+        let point = Vec3::new(
+            random.range(-3., 3.),
+            random.range(-2., 2.),
+            random.range(-9.9, -1.),
+        );
+        seen(&camera, point).map(|pixel| (point, pixel))
+    }));
+    let listed = judge_samples(
+        (&device, &queue),
+        &camera,
+        (&lights, &decals),
+        (&samples, None),
+        |clusters, scene| {
+            camera_tiles(&device, &queue, &camera, clusters, scene);
+            cull(
+                (&device, &queue),
+                &camera,
+                scene,
+                clusters,
+                &depths,
+                clusters.buffer(),
+            );
+            None
+        },
+    );
+    for ((point, pixel), (lights_listed, decals_listed)) in on_wall.iter().zip(&listed) {
+        let beside = |center: Vec3| (*point - center).truncate().length();
+        let absent = [
+            (0, "the light behind the wall", true),
+            (1, "the light in front of the wall", true),
+            (
+                2,
+                "the narrow spot, a metre off its axis",
+                beside(Vec3::new(0., 0., -10.)) > 1.,
+            ),
+            // Its range meets the wall 2.83 m about its centre; a tile there
+            // is 0.37 m a side.
+            (
+                3,
+                "the wide spot, past its range",
+                beside(Vec3::new(5., 0., -10.)) > 3.5,
+            ),
+            (4, "the rectangle, behind its face", true),
+        ];
+        for (light, what, away) in absent {
+            assert!(
+                !away || !lights_listed.contains(&light),
+                "{point} (pixel {pixel:?}) on the wall lists {what}",
+            );
+        }
+        assert!(
+            (point.y + 2.).abs() <= 0.6 || !decals_listed.contains(&0),
+            "{point} (pixel {pixel:?}) on the wall lists the marking",
+        );
+        assert!(
+            !decals_listed.contains(&1),
+            "{point} (pixel {pixel:?}) on the wall lists the box behind it",
+        );
+    }
+}
+
+// Plausible defect: a tile whose lists do not fit the clusters' buffer
+// left empty, or reading past it, where it must take every candidate.
+// Oracle: the brute-force test of `judge_samples`, through a copy of the
+// clusters' start with room for the tiles' headers and a few items.
+#[test]
+fn a_tile_without_room_takes_every_candidate() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let (camera, planes) = wall();
+    let mut random = Random(0x0ddb_a110);
+    let lights: Vec<_> = (0..100)
+        .map(|_| random_light(&mut random, Vec3::new(0., 0., -10.), Vec3::new(8., 5., 4.)))
+        .collect();
+    let decals: Vec<_> = (0..50)
+        .map(|_| random_decal(&mut random, Vec3::new(0., 0., -10.), Vec3::new(8., 5., 4.)))
+        .collect();
+    let depths = depths(&camera, &planes);
+    let mut samples = samples(&mut random, &camera, &lights, &decals);
+    samples.extend(surface_samples(&mut random, &camera, &depths, 1024));
+    judge_samples(
+        (&device, &queue),
+        &camera,
+        (&lights, &decals),
+        (&samples, None),
+        |clusters, scene| {
+            camera_tiles(&device, &queue, &camera, clusters, scene);
+            let tiles = clusters.tile_layout().unwrap();
+            let words = GRID_WORDS
+                + CLUSTER_HEADER_WORDS
+                + tiles.candidates as usize
+                + (tiles.tiles[0] * tiles.tiles[1]) as usize * CLUSTER_TILE_WORDS
+                + 64;
+            let short = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("short clusters"),
+                size: (words * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            cull((&device, &queue), &camera, scene, clusters, &depths, &short);
+            Some(short)
+        },
+    );
 }
 
 // A cluster past CLUSTER_MOST_ITEMS keeps its first items, live lights
@@ -751,12 +1288,7 @@ fn every_light_and_decal_reaching_a_point_is_in_its_world_cell() {
             samples.push((point, [0.; 2]));
         }
         // The lookup reads no view for a world grid.
-        let camera = Camera {
-            label,
-            view: Mat4::IDENTITY,
-            projection: Mat4::IDENTITY,
-            screen: [1, 1],
-        };
+        let camera = Camera::plain(label, Mat4::IDENTITY, Mat4::IDENTITY, [1, 1]);
         judge_samples(
             (&device, &queue),
             &camera,
@@ -764,6 +1296,7 @@ fn every_light_and_decal_reaching_a_point_is_in_its_world_cell() {
             (&samples, Some(&world.bounds())),
             |clusters, scene| {
                 clusters.grid(&device, &queue, &scene.lights, true, &scene.decals, &extent);
+                None
             },
         );
     }

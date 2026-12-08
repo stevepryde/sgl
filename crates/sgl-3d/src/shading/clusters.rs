@@ -1,17 +1,18 @@
 //! Rust mirror of clusters.wgsl: a view's cluster grid, and the words of a
-//! cluster's header.
+//! cluster's header and of a camera's tile.
 
 /// A view's cluster grid (`ClusterGrid` in clusters.wgsl).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct ClusterGrid {
-    /// Clusters along x, y and z.
+    /// A camera's tiles along x and y, or a world grid's cells along x, y
+    /// and z; 1 along an axis the clusters do not split.
     pub dimensions: [u32; 3],
-    /// How a point finds its cluster: `CLUSTER_PERSPECTIVE`,
-    /// `CLUSTER_ORTHOGRAPHIC` or `CLUSTER_WORLD`.
+    /// How a point finds its cluster: `CLUSTER_LIST`, `CLUSTER_TILES` or
+    /// `CLUSTER_WORLD`.
     pub kind: u32,
-    /// A view's: clusters per pixel along x and y, then the z slicing's
-    /// factors. A world grid's: its cells' origin, then one over their side.
+    /// A world grid's cells' origin, then one over their side; zero
+    /// otherwise.
     pub factors: [f32; 4],
 }
 
@@ -19,15 +20,25 @@ impl ClusterGrid {
     /// One cluster: culled lists, whatever the point.
     pub const LIST: Self = Self {
         dimensions: [1; 3],
-        kind: CLUSTER_PERSPECTIVE,
+        kind: CLUSTER_LIST,
         factors: [0.; 4],
     };
+
+    /// A camera's `tiles` along x and y (`CLUSTER_TILES`).
+    pub fn tiles(tiles: [u32; 2]) -> Self {
+        Self {
+            dimensions: [tiles[0], tiles[1], 1],
+            kind: CLUSTER_TILES,
+            factors: [0.; 4],
+        }
+    }
 }
 
-/// A perspective view's grid (`CLUSTER_PERSPECTIVE`).
-pub(crate) const CLUSTER_PERSPECTIVE: u32 = 0;
-/// An orthographic view's grid (`CLUSTER_ORTHOGRAPHIC`).
-pub(crate) const CLUSTER_ORTHOGRAPHIC: u32 = 1;
+/// One cluster, whatever the point (`CLUSTER_LIST`).
+pub(crate) const CLUSTER_LIST: u32 = 0;
+/// A camera's tiles, which the light culling stage fills
+/// (`CLUSTER_TILES`).
+pub(crate) const CLUSTER_TILES: u32 = 1;
 /// A world-space grid of cubic cells, and one cluster after them for a
 /// point outside (`CLUSTER_WORLD`).
 pub(crate) const CLUSTER_WORLD: u32 = 2;
@@ -43,19 +54,31 @@ pub(crate) const CLUSTER_HEADER_WORDS: usize = 4;
 /// cluster lists a probe capture's every light and decal in the scene and a
 /// ray hit's every one reaching the view, and a dynamic GI probe ray's hit
 /// outside the cascades' box every one reaching it, so this is a scene's
-/// limit there.
+/// limit there; a camera's candidates, every light and decal its frustum
+/// may hold, number no more, and so neither does a tile's list.
 /// Past it a cluster keeps its live lights, then its baked lights, then its
 /// decals, in the scene's order.
 pub(crate) const CLUSTER_MOST_ITEMS: usize = 8192;
+/// A camera's tiles' side in pixels (`CLUSTER_TILE_SIZE`): Wicked Engine
+/// 4323a33's (`TILED_CULLING_BLOCKSIZE`), one light culling workgroup a
+/// tile. Measured against 16 (D-183), the opaque lighting took no less
+/// time and the culling three times as long.
+pub(crate) const CLUSTER_TILE_SIZE: u32 = 32;
+/// The words of a camera's tile (`CLUSTER_TILE_WORDS`): its depth-masked
+/// list's header, its frustum list's header, where its slices begin, the
+/// slices per metre, its occupied slices, and one spare.
+pub(crate) const CLUSTER_TILE_WORDS: usize = 12;
 
 #[cfg(test)]
-pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 5] {
+pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 7] {
     use crate::shading::layout_tests::Constant;
     [
         ("CLUSTER_HEADER_WORDS", CLUSTER_HEADER_WORDS as u32),
         ("CLUSTER_MOST_ITEMS", CLUSTER_MOST_ITEMS as u32),
-        ("CLUSTER_PERSPECTIVE", CLUSTER_PERSPECTIVE),
-        ("CLUSTER_ORTHOGRAPHIC", CLUSTER_ORTHOGRAPHIC),
+        ("CLUSTER_TILE_SIZE", CLUSTER_TILE_SIZE),
+        ("CLUSTER_TILE_WORDS", CLUSTER_TILE_WORDS as u32),
+        ("CLUSTER_LIST", CLUSTER_LIST),
+        ("CLUSTER_TILES", CLUSTER_TILES),
         ("CLUSTER_WORLD", CLUSTER_WORLD),
     ]
     .map(|(name, value)| Constant::new("geometry", name, naga::Literal::U32(value)))

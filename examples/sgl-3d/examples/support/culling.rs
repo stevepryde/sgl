@@ -61,11 +61,13 @@ impl Options {
 }
 
 /// The opaque stage's timing groups before ambient occlusion, fused and
-/// two-pass, the late depth parts' among them; the sky is timed with the
-/// last.
-const OPAQUE: [&str; 6] = [
+/// two-pass, the late depth parts' among them, and the light culling
+/// between its parts; the sky is timed with the last.
+const OPAQUE: [&str; 8] = [
     "depth prepass",
     "depth prepass late",
+    "light culling",
+    "light culling before geometry",
     "opaque geometry + lighting",
     "geometry",
     "geometry late",

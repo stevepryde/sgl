@@ -7,8 +7,9 @@
 //! dynamic GI and ray-traced shadows) and, while
 //! hardware ray tracing is in effect, chooses those frames'
 //! acceleration-structure builds, which it records after the deform pass
-//! (`encode_acceleration_structures`), clusters the
-//! scene's lights and decals for the camera and culls them for ray hits and
+//! (`encode_acceleration_structures`), lists the candidate lights and
+//! decals for the camera's tiles (filled by `stages::light_culling`) and
+//! culls them for ray hits and
 //! the dynamic GI volume's probe hits, builds the camera's blended draw list
 //! (culled, LOD-selected, sorted back to front) on the CPU, and prepares
 //! the GPU-built lists of the camera's opaque and masked surfaces and each
@@ -34,7 +35,7 @@ use crate::scene::rays::acceleration::RayTracingStats;
 use crate::settings::WorldSpaceReflections;
 use crate::shading::uniforms::{FrameValues, ViewUniform};
 use crate::view::cascades::MAX_SHADOW_CASCADES;
-use crate::view::clusters::{BoxVolume, CAMERA_CLUSTERS, Clusters, ViewVolume};
+use crate::view::clusters::{BoxVolume, Clusters, ViewVolume};
 use crate::view::draw_list::gpu::{camera_cull, cascade_cull};
 use crate::view::draw_list::{DrawInstances, DrawList};
 use crate::view::effective::{Effective, HardwareRayTracing};
@@ -366,7 +367,9 @@ impl Prepare {
         crate::counters::write_buffer(queue, frame_buffer, 0, bytemuck::bytes_of(&frame));
         views.camera.set(queue, ViewData::camera(view));
         let world_space = effective.world_space != WorldSpaceReflections::Off;
-        views.clusters.cluster(
+        // The camera's candidates, whose tiles the light culling stage
+        // fills once the opaque depth is complete.
+        views.clusters.tiles(
             device,
             queue,
             &scene.lights,
@@ -375,7 +378,6 @@ impl Prepare {
             camera.view,
             camera.projection,
             render_size,
-            CAMERA_CLUSTERS,
         );
         if world_space {
             // Ray hits shade with the lights and decals in the camera's

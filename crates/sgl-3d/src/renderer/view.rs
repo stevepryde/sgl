@@ -9,9 +9,10 @@ use crate::settings::{Antialiasing, RenderPreset, Settings};
 use crate::stages::shadows::local::LocalShadowStats;
 use crate::stages::{
     antialiasing, cull::Cull, depth_of_field::DepthOfField, exposure::Exposure, fog::VolumetricFog,
-    hdr_effect::HdrEffectStage, motion_blur::MotionBlur, opaque::Opaque, outline::OutlineStage,
-    post::Post, reflections::Reflections, shadows::Shadows, shadows::contact::ContactShadowStage,
-    shadows::traced::TracedShadows, sky::Sky, transparent::Transparent,
+    hdr_effect::HdrEffectStage, light_culling::LightCulling, motion_blur::MotionBlur,
+    opaque::Opaque, outline::OutlineStage, post::Post, reflections::Reflections, shadows::Shadows,
+    shadows::contact::ContactShadowStage, shadows::traced::TracedShadows, sky::Sky,
+    transparent::Transparent,
 };
 use crate::view::FrameViews;
 use crate::view::bindings::FrameBindings;
@@ -114,6 +115,7 @@ pub struct View {
     pub(crate) shadows: Box<Shadows>,
     pub(crate) traced_shadows: Box<TracedShadows>,
     pub(crate) contact_shadows: Box<ContactShadowStage>,
+    pub(crate) light_culling: Box<LightCulling>,
     pub(crate) fog: Box<VolumetricFog>,
     pub(crate) opaque: Box<Opaque>,
     pub(crate) reflections: Box<Reflections>,
@@ -298,6 +300,7 @@ impl View {
             }),
             traced_shadows: boxed(|| TracedShadows::new(device, &bindings.lit, &bindings.scene)),
             contact_shadows: boxed(|| ContactShadowStage::new(device)),
+            light_culling: boxed(|| LightCulling::new(device)),
             reflections: boxed(|| Reflections::new(device, queue, render, &first_frame)),
             transparent: boxed(|| {
                 Transparent::new(
@@ -392,6 +395,7 @@ impl View {
         self.opaque.forget_inputs();
         self.traced_shadows.forget_inputs();
         self.contact_shadows.forget_inputs();
+        self.light_culling.forget_inputs();
         self.outline.forget_inputs();
         if let Some(post_fx) = &mut self.post_fx {
             post_fx.forget_inputs();

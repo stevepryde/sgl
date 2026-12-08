@@ -9,6 +9,7 @@ use super::view::{Pending, View};
 use crate::settings::ReflectionMethod;
 use crate::shading::uniforms::FrameValues;
 use crate::stages::cull::Cull;
+use crate::stages::light_culling::{CullDepth, LightCulling};
 use crate::stages::opaque::Opaque;
 use crate::stages::prepare::Prepare;
 use crate::stages::shadows::contact::ContactShadowStage;
@@ -395,6 +396,7 @@ pub(super) fn finish_view(
         shadows,
         traced_shadows,
         contact_shadows,
+        light_culling,
         fog,
         opaque,
         reflections,
@@ -448,6 +450,7 @@ pub(super) fn finish_view(
     encode_opaque(
         opaque,
         cull,
+        light_culling,
         (traced_shadows, contact_shadows),
         &slot_lights,
         &mut ctx,
@@ -629,23 +632,30 @@ pub(super) fn finish_view(
 /// The opaque stage in the stage order's named parts: its depth part (the
 /// fused form's depth prepass, or the two-pass form's G-buffer pass), per
 /// phase with the cull stage's late phase between them while occlusion
-/// culling runs; then ray-traced shadows (the two-pass form alone, whose
-/// G-buffer they read) or contact shadows; then the lighting part (the
-/// fused pass, or the lighting pass), each with the sky; then ambient
-/// occlusion.
+/// culling runs; then light culling over the complete depth; then
+/// ray-traced shadows (the two-pass form alone, whose G-buffer they read)
+/// or contact shadows; then the lighting part (the fused pass, or the
+/// lighting pass), each with the sky; then ambient occlusion. The two-pass
+/// form's G-buffer pass applies the decals, before the depth is complete:
+/// while the scene holds one, light culling first runs over the sky.
 pub(super) fn encode_opaque(
     opaque: &mut Opaque,
     cull: &mut Cull,
+    light_culling: &mut LightCulling,
     (traced_shadows, contact_shadows): (&mut TracedShadows, &mut ContactShadowStage),
     slot_lights: &SlotLights,
     ctx: &mut FrameContext<'_>,
 ) {
+    if !ctx.effective.fused && !ctx.scene.decals.is_empty() {
+        light_culling.encode(ctx, CullDepth::Sky);
+    }
     opaque.encode_gbuffer(ctx, Phase::Early);
     if ctx.effective.occlusion_culling {
         cull.encode_late(ctx);
         opaque.encode_gbuffer(ctx, Phase::Late);
         cull.encode_pyramid(ctx);
     }
+    light_culling.encode(ctx, CullDepth::Opaque);
     let traced = traced_shadows.encode(ctx, slot_lights);
     let contact = contact_shadows.encode(ctx, slot_lights.directional);
     let mask = traced

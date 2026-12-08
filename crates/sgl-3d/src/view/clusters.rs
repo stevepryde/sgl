@@ -1,8 +1,10 @@
 //! Clusters: which scene lights and decals can reach each part of a view,
-//! as shading's accessor reads them (`shading/clusters.wgsl`). The main
-//! camera's are Bevy's clustered forward grid, assigned on the CPU every
-//! frame, with decals as Bevy assigns its clustered decals. Probe captures
-//! and world-space ray hits take one cluster holding culled lists, as Wicked
+//! as shading's accessor reads them (`shading/clusters.wgsl`). A camera's
+//! are its screen's 32-pixel tiles, which the light culling stage fills on
+//! the GPU from its depth (`stages::light_culling`); here the CPU lists the
+//! tiles' candidates, every light and decal whose bounds reach the camera's
+//! frustum, and sizes the tiles' lists for them. Probe captures and
+//! world-space ray hits take one cluster holding culled lists, as Wicked
 //! Engine's ray hits loop over the frame's culled lights
 //! (`rtreflectionCS.hlsl`). Dynamic GI probe rays' hits take a world-space
 //! grid of cubic cells over the cascades' box (`Clusters::grid`), as
@@ -14,11 +16,7 @@
 //! lights before its baked ones, so a receiver with baked lighting stops
 //! after the live ones, and its decals after both.
 //!
-//! The grid's configuration ports Bevy 9d12036's `ClusterConfig::FixedZ`
-//! (`crates/bevy_light/src/cluster/mod.rs`), MIT OR Apache-2.0
-//! (`src/LICENSE-bevy.txt`); the assignment, a port of Bevy's clustered
-//! forward assignment, is in `assign`, and culling by range in `volumes`.
-mod assign;
+//! Culling by range and box is in `volumes`.
 mod volumes;
 
 use crate::content::decal::Decal;
@@ -27,53 +25,11 @@ use crate::content::light::Light;
 use crate::scene::decals::Decals;
 use crate::scene::lights::Lights;
 use crate::shading::clusters::{
-    CLUSTER_HEADER_WORDS, CLUSTER_MOST_ITEMS, CLUSTER_WORLD, ClusterGrid,
+    CLUSTER_HEADER_WORDS, CLUSTER_MOST_ITEMS, CLUSTER_TILE_SIZE, CLUSTER_TILE_WORDS, CLUSTER_WORLD,
+    ClusterGrid,
 };
-use assign::{Clusterable, Scratch};
-use glam::{Mat4, UVec2, UVec3, Vec3};
+use glam::{Mat4, UVec3, Vec3};
 pub(crate) use volumes::{BoxVolume, ViewVolume};
-
-/// Bevy's `ClusterConfig::FixedZ`: at most `total` clusters, `z_slices` of
-/// them in depth and the rest square on the screen, the first slice
-/// reaching `first_slice_depth` metres.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ClusterConfig {
-    pub total: u32,
-    pub z_slices: u32,
-    pub first_slice_depth: f32,
-}
-
-/// The camera's grid: Bevy's 4096 clusters and first slice, with twice its
-/// 24 depth slices. Measured on Hyperdrive's tunnel route, the lights whose
-/// range reaches a pixel set most of its cost; twice the slices took 2% off
-/// opaque lighting there at no CPU cost, and four times the clusters 5% for
-/// about a sixth more CPU time per frame.
-pub(crate) const CAMERA_CLUSTERS: ClusterConfig = ClusterConfig {
-    total: 4096,
-    z_slices: 48,
-    first_slice_depth: 5.,
-};
-
-impl ClusterConfig {
-    /// `ClusterConfig::dimensions_for_screen_size`.
-    fn dimensions_for_screen_size(&self, screen_size: UVec2) -> UVec3 {
-        let aspect_ratio = screen_size.x as f32 / screen_size.y as f32;
-        let z_slices = self.z_slices.min(self.total);
-        let per_layer = self.total as f32 / z_slices as f32;
-        let y = (per_layer / aspect_ratio).sqrt();
-        let mut x = (y * aspect_ratio) as u32;
-        let mut y = y as u32;
-        if x == 0 {
-            x = 1;
-            y = per_layer as u32;
-        }
-        if y == 0 {
-            x = per_layer as u32;
-            y = 1;
-        }
-        UVec3::new(x, y, z_slices)
-    }
-}
 
 /// Marks a baked light's index in a (cluster, item) pair.
 const BAKED: u32 = 1 << 31;
@@ -84,12 +40,7 @@ const KIND: u32 = BAKED | DECAL;
 /// The lights and decals a view may list: its lights that are on, when
 /// `lights_enabled`, live ones first, then every decal; each light's or
 /// decal's index marked with its kind.
-fn clusterables(
-    lights: &Lights,
-    lights_enabled: bool,
-    decals: &Decals,
-    out: &mut Vec<Clusterable>,
-) {
+fn clusterables(lights: &Lights, lights_enabled: bool, decals: &Decals, out: &mut Vec<u32>) {
     out.clear();
     if lights_enabled {
         for baked in [false, true] {
@@ -97,18 +48,11 @@ fn clusterables(
                 lights
                     .on()
                     .filter(|(_, light)| light.baked == baked)
-                    .map(|(id, light)| {
-                        let kind = if baked { BAKED } else { 0 };
-                        Clusterable::light(id.index() as u32 | kind, light)
-                    }),
+                    .map(|(id, _)| id.index() as u32 | if baked { BAKED } else { 0 }),
             );
         }
     }
-    out.extend(
-        decals
-            .iter()
-            .map(|(id, decal)| Clusterable::decal(id.index() as u32 | DECAL, decal)),
-    );
+    out.extend(decals.iter().map(|(id, _)| id.index() as u32 | DECAL));
 }
 
 /// The words of the grid at the front of a view's clusters buffer.
@@ -160,20 +104,47 @@ fn pack(cluster_count: usize, pairs: &[(u32, u32)], cursor: &mut Vec<u32>, words
     }
 }
 
+/// A camera's tiles as `Clusters::tiles` last laid them out, which the
+/// light culling stage fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tiles {
+    /// Tiles along x and y.
+    pub tiles: [u32; 2],
+    /// The candidates the tiles cull: none leaves every tile empty, and
+    /// the stage then runs no pass.
+    pub candidates: u32,
+}
+
+/// The camera's tiles for a render of `screen` pixels.
+pub(crate) fn tile_count(screen: [u32; 2]) -> [u32; 2] {
+    screen.map(|side| side.max(1).div_ceil(CLUSTER_TILE_SIZE))
+}
+
 /// The most cells of the dynamic GI probe rays' grid (`Clusters::grid`),
 /// 16 × 8 × 16 over a box twice as wide as it is high, besides the one for a
 /// hit outside it.
 pub(crate) const VOLUME_GRID_CELLS: u64 = 2048;
 
 /// One view's clusters on the GPU: its grid and its data, as clusters.wgsl's
-/// `Clusters` holds them, uploaded together. The buffer grows as the lists
-/// do.
+/// `Clusters` holds them. The buffer grows as the lists do.
 pub(crate) struct Clusters {
     label: &'static str,
     buffer: wgpu::Buffer,
-    /// `GRID_WORDS` of the grid, then `Clusters::data` (`pack`).
+    /// What the CPU writes: `GRID_WORDS` of the grid, then
+    /// `Clusters::data` (`pack`), or a camera's candidates (`tiles`).
     words: Vec<u32>,
-    scratch: Scratch,
+    /// `words` as the buffer holds them since the last write, which a
+    /// write of the same words skips.
+    uploaded: Vec<u32>,
+    /// The scene's marked indices a list or grid takes, or a camera's
+    /// candidates' (`clusterables`).
+    objects: Vec<u32>,
+    /// (cluster, item) pairs, in `objects`' order.
+    pairs: Vec<(u32, u32)>,
+    cursor: Vec<u32>,
+    /// The camera's tiles, which the last `tiles` laid out; none after a
+    /// list or a grid.
+    tiles: Option<Tiles>,
 }
 
 impl Clusters {
@@ -182,20 +153,36 @@ impl Clusters {
             label,
             buffer: clusters_buffer(device, label, GRID_BYTES + 16),
             words: Vec::new(),
-            scratch: Scratch::default(),
+            uploaded: Vec::new(),
+            objects: Vec::new(),
+            pairs: Vec::new(),
+            cursor: Vec::new(),
+            tiles: None,
         }
     }
 
-    /// The buffer group 0 binds, which `cluster` and `list` may replace.
+    /// The buffer group 0 binds, which `tiles`, `list` and `grid` may
+    /// replace.
     pub fn buffer(&self) -> &wgpu::Buffer {
         &self.buffer
     }
 
-    /// Assigns the scene's lights, when `lights_enabled`, and its decals to
-    /// the clusters of the camera `view` and unjittered `projection` at
-    /// `screen` pixels, with `config`, and uploads them.
+    /// The camera's tiles the last `tiles` laid out.
+    pub fn tile_layout(&self) -> Option<Tiles> {
+        self.tiles
+    }
+
+    /// Lists as the camera's candidates the scene's lights, when
+    /// `lights_enabled`, and its decals whose bounds reach the clip volume
+    /// of `view` and the unjittered, unclipped `projection`, live lights,
+    /// then baked lights, then decals, at most `CLUSTER_MOST_ITEMS`; lays
+    /// out the tiles of a render of `screen` pixels, with room for each
+    /// tile's two lists of the candidates whose bounds reach it on screen,
+    /// and uploads the candidates. The light culling stage fills the tiles
+    /// (`stages::light_culling`); without candidates the clusters list
+    /// nothing, and it has none to fill.
     #[allow(clippy::too_many_arguments)]
-    pub fn cluster(
+    pub fn tiles(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -205,25 +192,52 @@ impl Clusters {
         view: Mat4,
         projection: Mat4,
         screen: [u32; 2],
-        config: ClusterConfig,
     ) {
-        clusterables(lights, lights_enabled, decals, &mut self.scratch.objects);
-        let grid = assign::assign(
-            view,
-            projection,
-            UVec2::from_array(screen).max(UVec2::ONE),
-            config,
-            &mut self.scratch,
-        );
-        let [x, y, z] = grid.dimensions;
-        let scratch = &mut self.scratch;
-        pack(
-            (x * y * z) as usize,
-            &scratch.pairs,
-            &mut scratch.cursor,
-            &mut self.words,
-        );
-        self.upload(device, queue, grid);
+        let tiles = tile_count(screen);
+        let frame = volumes::CameraFrame::new(view, projection, screen, tiles);
+        clusterables(lights, lights_enabled, decals, &mut self.objects);
+        self.words.clear();
+        self.words.resize(GRID_WORDS + CLUSTER_HEADER_WORDS, 0);
+        let mut counts = [0u32; 3];
+        // The tiles' items, both lists, at most: each candidate in both of
+        // every tile its bounds reach on screen.
+        let mut room = 0u64;
+        for &object in &self.objects {
+            if self.words.len() - GRID_WORDS - CLUSTER_HEADER_WORDS == CLUSTER_MOST_ITEMS {
+                break;
+            }
+            let index = (object & !KIND) as usize;
+            let reach = if object & DECAL == 0 {
+                frame.light_tiles(lights.slots.at(index).unwrap())
+            } else {
+                frame.decal_tiles(decals.slots.at(index).unwrap())
+            };
+            let Some(reach) = reach else {
+                continue;
+            };
+            room += 2 * u64::from(reach);
+            counts[match object & KIND {
+                0 => 0,
+                BAKED => 1,
+                _ => 2,
+            }] += 1;
+            self.words.push(object & !KIND);
+        }
+        let candidates = counts.iter().sum::<u32>();
+        let data = &mut self.words[GRID_WORDS..];
+        data[0] = CLUSTER_HEADER_WORDS as u32;
+        data[1..4].copy_from_slice(&counts);
+        let (grid, total) = if candidates == 0 {
+            (ClusterGrid::LIST, self.words.len() as u64)
+        } else {
+            let headers = u64::from(tiles[0] * tiles[1]) * CLUSTER_TILE_WORDS as u64;
+            (
+                ClusterGrid::tiles(tiles),
+                self.words.len() as u64 + headers + room,
+            )
+        };
+        self.tiles = Some(Tiles { tiles, candidates }).filter(|_| candidates > 0);
+        self.upload(device, queue, grid, total);
     }
 
     /// One cluster listing the scene's lights, when `lights_enabled`, that
@@ -240,22 +254,22 @@ impl Clusters {
         decals: &Decals,
         keep_decal: impl Fn(&Decal) -> bool,
     ) {
-        let scratch = &mut self.scratch;
-        clusterables(lights, lights_enabled, decals, &mut scratch.objects);
-        scratch.pairs.clear();
-        for object in &scratch.objects {
-            let index = (object.index & !KIND) as usize;
-            let keep = if object.index & DECAL == 0 {
+        clusterables(lights, lights_enabled, decals, &mut self.objects);
+        self.pairs.clear();
+        for &object in &self.objects {
+            let index = (object & !KIND) as usize;
+            let keep = if object & DECAL == 0 {
                 keep_light(lights.slots.at(index).unwrap())
             } else {
                 keep_decal(decals.slots.at(index).unwrap())
             };
             if keep {
-                scratch.pairs.push((0, object.index));
+                self.pairs.push((0, object));
             }
         }
-        pack(1, &scratch.pairs, &mut scratch.cursor, &mut self.words);
-        self.upload(device, queue, ClusterGrid::LIST);
+        pack(1, &self.pairs, &mut self.cursor, &mut self.words);
+        self.tiles = None;
+        self.upload(device, queue, ClusterGrid::LIST, self.words.len() as u64);
     }
 
     /// A world-space grid of cubic cells over `extent` (`WorldGrid`),
@@ -275,12 +289,11 @@ impl Clusters {
     ) {
         let world = WorldGrid::over(extent);
         let cells = world.cells();
-        let scratch = &mut self.scratch;
-        clusterables(lights, lights_enabled, decals, &mut scratch.objects);
-        scratch.pairs.clear();
-        for object in &scratch.objects {
-            let index = (object.index & !KIND) as usize;
-            let reach = if object.index & DECAL == 0 {
+        clusterables(lights, lights_enabled, decals, &mut self.objects);
+        self.pairs.clear();
+        for &object in &self.objects {
+            let index = (object & !KIND) as usize;
+            let reach = if object & DECAL == 0 {
                 Reach::Light(lights.slots.at(index).unwrap())
             } else {
                 Reach::Decal(decals.slots.at(index).unwrap())
@@ -292,14 +305,14 @@ impl Clusters {
             if !reaches(&world.bounds()) {
                 continue;
             }
-            scratch.pairs.push((cells, object.index));
+            self.pairs.push((cells, object));
             let (low, high) = world.span(&reach.bounds());
             for z in low.z..=high.z {
                 for y in low.y..=high.y {
                     for x in low.x..=high.x {
                         let cell = UVec3::new(x, y, z);
                         if reaches(&world.cell(cell)) {
-                            scratch.pairs.push((world.index(cell), object.index));
+                            self.pairs.push((world.index(cell), object));
                         }
                     }
                 }
@@ -307,36 +320,46 @@ impl Clusters {
         }
         pack(
             cells as usize + 1,
-            &scratch.pairs,
-            &mut scratch.cursor,
+            &self.pairs,
+            &mut self.cursor,
             &mut self.words,
         );
-        self.upload(device, queue, world.uniform());
+        self.tiles = None;
+        self.upload(device, queue, world.uniform(), self.words.len() as u64);
     }
 
-    /// Uploads the grid and the data `pack` left in `words` in one write.
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: ClusterGrid) {
-        let bytes = 4 * self.words.len() as u64;
+    /// Puts `grid` before the words the CPU wrote and uploads them in one
+    /// write, unless the buffer already holds them, growing the buffer to
+    /// hold at least `total` words, the CPU's and what the GPU writes after
+    /// them.
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        grid: ClusterGrid,
+        total: u64,
+    ) {
+        self.words[..GRID_WORDS].copy_from_slice(bytemuck::cast_slice(bytemuck::bytes_of(&grid)));
+        let bytes = 4 * total;
         if bytes > self.buffer.size() {
             let limits = device.limits();
             let limit = limits
                 .max_storage_buffer_binding_size
                 .min(limits.max_buffer_size);
             // Lists beyond the device's binding are cut short, losing the
-            // farthest clusters' last items; a scene that fills one is far
-            // past any lighting budget.
+            // farthest clusters' last items, and a camera's tiles past its
+            // room take its candidates; a scene that fills one is far past
+            // any lighting budget.
             let size = bytes.next_power_of_two().min(limit & !3);
             self.buffer = clusters_buffer(device, self.label, size);
+            self.uploaded.clear();
         }
         self.words.truncate((self.buffer.size() / 4) as usize);
-        self.words[..GRID_WORDS].copy_from_slice(bytemuck::cast_slice(bytemuck::bytes_of(&grid)));
+        if self.words == self.uploaded {
+            return;
+        }
         crate::counters::write_buffer(queue, &self.buffer, 0, bytemuck::cast_slice(&self.words));
-    }
-
-    /// `Clusters::data` as the last upload wrote it.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    fn data(&self) -> &[u32] {
-        &self.words[GRID_WORDS..]
+        self.uploaded.clone_from(&self.words);
     }
 }
 
@@ -458,12 +481,16 @@ impl WorldGrid {
 }
 
 fn clusters_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+    // Tests read the GPU's tiles back.
+    #[cfg(test)]
+    let usage = usage | wgpu::BufferUsages::COPY_SRC;
     crate::counters::buffer(
         device,
         &wgpu::BufferDescriptor {
             label: Some(label),
             size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage,
             mapped_at_creation: false,
         },
     )

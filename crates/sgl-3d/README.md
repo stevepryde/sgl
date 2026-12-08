@@ -949,11 +949,15 @@ sun on water shows a disc.
       ..*scene.light(lamp)?
   })?;
   ```
-- Each frame the renderer assigns the lights, with the
-  [decals](#decals), to clusters of the camera's view on the CPU, as Bevy's
-  clustered forward rendering does: a grid of render-target tiles and depth
-  slices spaced logarithmically from 5 m to the farthest light's or decal's
-  reach. A pixel loops over its cluster's lights, live ones
+- Each frame the renderer culls the lights, with the
+  [decals](#decals), on the GPU into the camera's render-target tiles of
+  32 pixels once the opaque depth is complete, as Wicked Engine's tiled
+  light culling does: each tile lists those that reach its pixels' depths
+  for its opaque surfaces, and those that reach its frustum for blended
+  surfaces and the fog. A decal is tested by its own box. Timing group
+  `light culling`, and `light culling before geometry` in the two-pass
+  opaque form while the scene holds a decal. A pixel loops
+  over its tile's lights, live ones
   first; a receiver with baked lighting stops there. Probe captures shade
   every light that is on; world-space ray hits shade the lights that reach
   the camera's view, as Wicked Engine's ray-traced reflections do. A
