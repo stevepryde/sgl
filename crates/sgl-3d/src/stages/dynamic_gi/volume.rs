@@ -2,7 +2,8 @@
 //! frame's, the probe texture the cascades share and the layouts of the
 //! groups that bind them.
 use super::buffers::{
-    BoundsUniform, CONVERGENCE_BYTES, MOST_MOVING_BOUNDS, VolumeUniform, allocation_bytes,
+    BoundsUniform, CONVERGENCE_BYTES, LEDGER_BYTES, MOST_MOVING_BOUNDS, VolumeUniform,
+    allocation_bytes, budget,
 };
 use crate::scene::dynamic_gi::InstalledVolume;
 use crate::shading::dynamic_gi as layout;
@@ -12,7 +13,7 @@ use crate::shading::dynamic_gi as layout;
 pub(super) struct Layouts {
     pub allocate: wgpu::BindGroupLayout,
     /// The trace's group 3, which `TracePaths` lays out for each path.
-    pub trace: [wgpu::BindGroupLayoutEntry; 3],
+    pub trace: [wgpu::BindGroupLayoutEntry; 4],
     pub update: wgpu::BindGroupLayout,
 }
 
@@ -81,12 +82,14 @@ impl Layouts {
                     storage(6, false),
                     storage(7, true),
                     storage(8, false),
+                    storage(9, false),
                 ],
             ),
             trace: [
                 uniform,
                 rays(1),
                 written(2, wgpu::TextureFormat::Rgba32Uint),
+                storage(3, true),
             ],
             update: layout(
                 "dynamic GI blend",
@@ -100,6 +103,7 @@ impl Layouts {
                     written(6, layout::FORMAT),
                     storage(7, true),
                     storage(8, false),
+                    storage(9, true),
                 ],
             ),
         }
@@ -116,12 +120,10 @@ pub(super) struct Volume {
     pub frame: u32,
     /// The most rays the quality asks a probe to trace.
     pub max_rays: u32,
-    /// The most rays a probe traces, which the rays' textures hold: the
-    /// quality's, or as many as the lattice's results hold within the
-    /// device's limits (`held_rays`).
-    pub held_rays: u32,
     /// Its layer of the probe texture, which the blends write.
     pub probes: wgpu::TextureView,
+    /// Its stack's ledger (`LEDGER_BYTES`), which its allocation binds.
+    ledger: wgpu::Buffer,
     pub buffers: Buffers,
     /// The rays' textures and the groups that bind them, for `max_rays`.
     pub rays: Rays,
@@ -146,17 +148,19 @@ pub(super) struct Buffers {
     /// Each probe's request and periods, then the rays it traces this
     /// frame beside its fixed rays.
     pub ray_counts: wgpu::Buffer,
-    /// The probes that trace this frame, which the blends gather.
+    /// The probes that trace this frame and where their rays start in the
+    /// ray results (`DdgiTracedProbe`), which the blends gather.
     pub traced_probes: wgpu::Buffer,
     /// The volume's variability (`DdgiConvergence` in update.wgsl).
     pub convergence: wgpu::Buffer,
-    /// The trace's indirect dispatch and the frame's ray count.
+    /// The trace's indirect dispatch and the frame's ray count, which the
+    /// trace, the blends and the observation also bind read-only.
     pub allocation: wgpu::Buffer,
 }
 
 /// A frame's rays: the list the allocation writes and the trace reads, and
-/// the results the trace writes and the blends read, with the groups that
-/// bind them.
+/// the results the trace writes and the blends read, each the frame's rays
+/// one after another (`ray_texels`), with the groups that bind them.
 pub(super) struct Rays {
     pub allocate: wgpu::BindGroup,
     /// The list the allocation writes and the trace reads, and the results
@@ -196,6 +200,19 @@ fn storage_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer
 /// How many probes a lattice of `probes` holds.
 pub(super) fn probe_count(probes: [u32; 3]) -> u64 {
     probes.iter().map(|&n| u64::from(n)).product()
+}
+
+/// The texels of the ray list and ray results of a lattice of `probes` at
+/// `max_rays`: the most rays its probes trace in a frame, every one at its
+/// most, or the frame's budget, which the allocation never passes,
+/// whichever is fewer.
+pub(super) fn ray_texels(probes: [u32; 3], max_rays: u32) -> u64 {
+    (probe_count(probes) * u64::from(layout::ray_stride(max_rays))).min(u64::from(budget(max_rays)))
+}
+
+/// A stack's ledger, which each of its cascades' allocations binds.
+pub(super) fn ledger(device: &wgpu::Device) -> wgpu::Buffer {
+    storage_buffer(device, "dynamic GI ledger", LEDGER_BYTES)
 }
 
 pub(super) fn texture(
@@ -282,7 +299,7 @@ impl Volume {
     pub fn new(
         device: &wgpu::Device,
         layouts: &Layouts,
-        (probes, layer): (&wgpu::TextureView, u32),
+        (probes, ledger, layer): (&wgpu::TextureView, &wgpu::Buffer, u32),
         installed: InstalledVolume,
         max_rays: u32,
     ) -> Self {
@@ -316,7 +333,7 @@ impl Volume {
             storage_buffer(device, "dynamic GI depth moments", count * depth_texels * 4);
         let probe_states = storage_buffer(device, "dynamic GI probe states", count * 16);
         let ray_counts = storage_buffer(device, "dynamic GI ray counts", count * 4);
-        let traced_probes = storage_buffer(device, "dynamic GI traced probes", count * 4);
+        let traced_probes = storage_buffer(device, "dynamic GI traced probes", count * 8);
         let convergence = crate::counters::buffer(
             device,
             &wgpu::BufferDescriptor {
@@ -351,25 +368,32 @@ impl Volume {
             convergence,
             allocation,
         };
-        buffers.volume(device, layouts, (probes, layer), (installed, 0), max_rays)
+        buffers.volume(
+            device,
+            layouts,
+            (probes, ledger, layer),
+            (installed, 0),
+            max_rays,
+        )
     }
 
     /// These probes in layer `layer` of another probe texture, `probes`,
     /// which a frame copies their texels to: the same buffers, bound with
-    /// that layer and rays of their own for at most `max_rays` a probe.
+    /// that layer, that stack's `ledger` and rays of their own for at most
+    /// `max_rays` a probe.
     /// This volume stays as it is, so a frame that abandons the other
     /// leaves it whole.
     pub fn continued(
         &self,
         device: &wgpu::Device,
         layouts: &Layouts,
-        (probes, layer): (&wgpu::TextureView, u32),
+        (probes, ledger, layer): (&wgpu::TextureView, &wgpu::Buffer, u32),
         max_rays: u32,
     ) -> Self {
         self.buffers.clone().volume(
             device,
             layouts,
-            (probes, layer),
+            (probes, ledger, layer),
             (self.installed, self.frame),
             max_rays,
         )
@@ -378,16 +402,14 @@ impl Volume {
     /// Makes its rays' textures again for at most `max_rays` a probe: they
     /// hold nothing from frame to frame.
     pub fn set_max_rays(&mut self, device: &wgpu::Device, layouts: &Layouts, max_rays: u32) {
-        let held_rays = layout::held_rays(self.installed.probes, &device.limits(), max_rays);
         self.rays = self.buffers.rays(
             device,
             layouts,
-            &self.probes,
+            (&self.probes, &self.ledger),
             self.installed.probes,
-            (held_rays, max_rays),
+            max_rays,
         );
         self.max_rays = max_rays;
-        self.held_rays = held_rays;
     }
 
     /// The width and height its probes take of its layer.
@@ -402,60 +424,57 @@ impl Volume {
 }
 
 impl Buffers {
-    /// The volume of these buffers in layer `layer` of `probes`, placed as
-    /// `installed` at frame `frame`.
+    /// The volume of these buffers in layer `layer` of `probes`, with its
+    /// stack's `ledger`, placed as `installed` at frame `frame`.
     fn volume(
         self,
         device: &wgpu::Device,
         layouts: &Layouts,
-        (probes, layer): (&wgpu::TextureView, u32),
+        (probes, ledger, layer): (&wgpu::TextureView, &wgpu::Buffer, u32),
         (installed, frame): (InstalledVolume, u32),
         max_rays: u32,
     ) -> Volume {
         let probes = probe_layer(probes, layer);
-        let held_rays = layout::held_rays(installed.probes, &device.limits(), max_rays);
         let rays = self.rays(
             device,
             layouts,
-            &probes,
+            (&probes, ledger),
             installed.probes,
-            (held_rays, max_rays),
+            max_rays,
         );
         Volume {
             installed,
             frame,
             max_rays,
-            held_rays,
             probes,
+            ledger: ledger.clone(),
             buffers: self,
             rays,
         }
     }
 
-    /// The rays' textures for at most `held_rays` a probe of a lattice of
-    /// `lattice`, and the groups that bind them with the volume's buffers
-    /// and its layer `probes`: the results hold each probe's slots, and the
-    /// list a frame's rays, at most the frame's budget at the quality's
-    /// `max_rays`.
+    /// The rays' textures for a lattice of `lattice` at `max_rays` a probe
+    /// (`ray_texels`), and the groups that bind them with the volume's
+    /// buffers, its layer `probes` and its stack's `ledger`.
     fn rays(
         &self,
         device: &wgpu::Device,
         layouts: &Layouts,
-        probes: &wgpu::TextureView,
+        (probes, ledger): (&wgpu::TextureView, &wgpu::Buffer),
         lattice: [u32; 3],
-        (held_rays, max_rays): (u32, u32),
+        max_rays: u32,
     ) -> Rays {
-        let slots = probe_count(lattice) * u64::from(layout::ray_stride(held_rays));
+        let size = layout::ray_texture_size(ray_texels(lattice, max_rays));
         let list = texture(
             device,
             "dynamic GI ray list",
-            layout::ray_texture_size(slots.min(u64::from(super::buffers::budget(max_rays)))),
+            size,
             wgpu::TextureFormat::Rg32Uint,
         );
         let results = texture(
             device,
             "dynamic GI ray results",
-            layout::ray_texture_size(slots),
+            size,
             wgpu::TextureFormat::Rgba32Uint,
         );
         let buffer = buffer_entry;
@@ -481,6 +500,7 @@ impl Buffers {
                     buffer(6, &self.traced_probes),
                     buffer(7, &self.moving_bounds),
                     buffer(8, &self.convergence),
+                    buffer(9, ledger),
                 ],
             ),
             update: group(
@@ -496,6 +516,7 @@ impl Buffers {
                     view(6, probes),
                     buffer(7, &self.traced_probes),
                     buffer(8, &self.convergence),
+                    buffer(9, &self.allocation),
                 ],
             ),
             list,

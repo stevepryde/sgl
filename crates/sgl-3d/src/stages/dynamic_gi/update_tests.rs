@@ -106,8 +106,9 @@ impl State {
 }
 
 /// One probe of a lattice of one, of spacing 1 and longest ray 1.5, before
-/// a turn: the rays in its slots, the first `ray_count` the ones it blends
-/// and the rest its fixed rays, `old_depth` in every depth texel,
+/// a turn: the rays it traced, as the list placed them from the ray
+/// results' first texel, the first `ray_count` the ones it blends and the
+/// rest its fixed rays, `old_depth` in every depth texel,
 /// `old_variance` in every irradiance texel, and its state.
 struct Probe {
     rays: Vec<[u32; 4]>,
@@ -232,7 +233,6 @@ impl Blends {
             max_rays: probe.ray_count.max(MOST_RAYS),
             probes: [1; 3],
             probe_count: 1,
-            traced: 1,
             ..bytemuck::Zeroable::zeroed()
         };
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -241,7 +241,12 @@ impl Blends {
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let ray_counts = storage(bytemuck::cast_slice(&[probe.ray_count]));
-        let traced = storage(bytemuck::cast_slice(&[0u32]));
+        // Probe 0, its rays from the first texel.
+        let traced = storage(bytemuck::cast_slice(&[0u32, 0]));
+        // The allocation's words: one probe traces.
+        let mut allocation = [0u32; 8];
+        allocation[(super::buffers::ALLOCATION_TRACED / 4) as usize] = 1;
+        let allocation = storage(bytemuck::cast_slice(&allocation));
         let convergence = storage(&[0; std::mem::size_of::<Convergence>()]);
         let depths = storage(bytemuck::cast_slice(&[probe.old_depth; 16 * 16]));
         let variance_words: Vec<u32> = probe
@@ -272,6 +277,7 @@ impl Blends {
                 entry(6, wgpu::BindingResource::TextureView(&output)),
                 entry(7, traced.as_entire_binding()),
                 entry(8, convergence.as_entire_binding()),
+                entry(9, allocation.as_entire_binding()),
             ],
         });
         let mut encoder = device.create_command_encoder(&Default::default());

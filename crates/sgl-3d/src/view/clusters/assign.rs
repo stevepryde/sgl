@@ -28,7 +28,7 @@ use super::ClusterConfig;
 use super::volumes::{HalfSpace, Sphere, decal_sphere, frustum, intersects_sphere};
 use crate::content::decal::Decal;
 use crate::content::light::{Light, LightShape};
-use crate::shading::clusters::ClusterGrid;
+use crate::shading::clusters::{CLUSTER_ORTHOGRAPHIC, CLUSTER_PERSPECTIVE, ClusterGrid};
 use glam::{Mat4, UVec2, UVec3, Vec2, Vec3, Vec4, Vec4Swizzles};
 
 /// A light or decal as the assignment sees it.
@@ -157,7 +157,11 @@ pub(super) fn assign(
     );
     let grid = ClusterGrid {
         dimensions: dimensions.to_array(),
-        orthographic: u32::from(is_orthographic),
+        kind: if is_orthographic {
+            CLUSTER_ORTHOGRAPHIC
+        } else {
+            CLUSTER_PERSPECTIVE
+        },
         factors: [
             dimensions.x as f32 / screen_size.x as f32,
             dimensions.y as f32 / screen_size.y as f32,

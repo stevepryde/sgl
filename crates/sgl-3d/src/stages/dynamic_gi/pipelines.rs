@@ -26,7 +26,8 @@ pub(crate) const RANK_ENTRY: &str = "rank";
 pub(crate) const THRESHOLD_ENTRY: &str = "threshold";
 pub(crate) const CLAIM_SUMS_ENTRY: &str = "claim_sums";
 pub(crate) const CLAIM_ENTRY: &str = "claim";
-pub(crate) const ALLOCATE_ENTRY: &str = "allocate";
+pub(crate) const LIST_ENTRY: &str = "list";
+pub(crate) const LIST_RAYS_ENTRY: &str = "list_rays";
 pub(crate) const PREPARE_TRACE_ENTRY: &str = "prepare_trace";
 /// The trace: the volume's lit group 0 of the Extended binding tier, whose
 /// probe texture it samples for the bounce, the scene's group 1 and the
@@ -66,7 +67,8 @@ pub(super) struct Pipelines {
     pub threshold: wgpu::ComputePipeline,
     pub claim_sums: wgpu::ComputePipeline,
     pub claim: wgpu::ComputePipeline,
-    pub allocate: wgpu::ComputePipeline,
+    pub list: wgpu::ComputePipeline,
+    pub list_rays: wgpu::ComputePipeline,
     pub prepare_trace: wgpu::ComputePipeline,
     pub update_irradiance: wgpu::ComputePipeline,
     pub update_depth: wgpu::ComputePipeline,
@@ -138,11 +140,17 @@ impl Pipelines {
             &allocate_shader,
             CLAIM_ENTRY,
         );
-        let allocate = pipeline(
-            "dynamic GI allocation",
+        let list = pipeline(
+            "dynamic GI list",
             &layouts.allocate,
             &allocate_shader,
-            ALLOCATE_ENTRY,
+            LIST_ENTRY,
+        );
+        let list_rays = pipeline(
+            "dynamic GI list rays",
+            &layouts.allocate,
+            &allocate_shader,
+            LIST_RAYS_ENTRY,
         );
         let prepare_trace = pipeline(
             "dynamic GI dispatch",
@@ -177,8 +185,8 @@ impl Pipelines {
         rank.zip(threshold)
             .zip(claim_sums)
             .zip(claim)
-            .zip(allocate)
-            .zip(prepare_trace)
+            .zip(list)
+            .zip(list_rays.zip(prepare_trace))
             .zip(update_irradiance)
             .zip(update_depth)
             .zip(settle)
@@ -189,8 +197,8 @@ impl Pipelines {
                         (
                             (
                                 (
-                                    ((((rank, threshold), claim_sums), claim), allocate),
-                                    prepare_trace,
+                                    ((((rank, threshold), claim_sums), claim), list),
+                                    (list_rays, prepare_trace),
                                 ),
                                 update_irradiance,
                             ),
@@ -204,7 +212,8 @@ impl Pipelines {
                     threshold,
                     claim_sums,
                     claim,
-                    allocate,
+                    list,
+                    list_rays,
                     prepare_trace,
                     update_irradiance,
                     update_depth,

@@ -23,15 +23,19 @@
 //! Honours: `Settings::dynamic_gi` (the most rays a probe traces), while
 //! the scene holds a volume.
 //! Timing groups: `dynamic GI allocation`, `dynamic GI rays`, `dynamic GI
-//! blend`, each every cascade's passes.
+//! blend`, each one pass over every cascade.
 //!
 //! Cascades: every cascade's rays are allocated, then every cascade's
-//! traced, then every cascade's blended, so each ray's hit takes every
-//! cascade's light as the last frame left it and no pass reads a layer
-//! another writes. The allocation runs from the coarsest cascade to the
-//! finest, each taking its own part of the frame's budget and what the
-//! coarser ones left of theirs (`buffers::budget_part`). A cascade pauses
-//! only while every other had settled too, since its hits take their light.
+//! traced, then every cascade's blended, a compute pass each, so each ray's
+//! hit takes every cascade's light as the last frame left it and no pass
+//! reads a layer another writes. The allocation runs from the coarsest
+//! cascade to the finest, each taking its own part of the frame's budget
+//! and what the coarser ones left of theirs, which the stack's ledger
+//! carries from one to the next (`buffers::budget_part`). The trace and the
+//! blends read the counts the allocation left in its own buffer, so no copy
+//! divides the passes. A paused cascade's trace and blends dispatch no
+//! workgroups. A cascade pauses only while every other had settled too,
+//! since its hits take their light.
 //!
 //! History: the probes' state, world-space about each probe's centre. It
 //! takes no renderer reset: it is keyed on the scene's identity and the
@@ -53,9 +57,8 @@ use crate::view::effective::Effective;
 use crate::view::frame::FrameContext;
 use crate::view::pipelines::LitConstants;
 use buffers::{
-    ALLOCATION_BLEND_GROUPS, ALLOCATION_LEFT, ALLOCATION_RAYS, ALLOCATION_SETTLED,
-    ALLOCATION_TRACED, CLAIM_THREADS, CONVERGENCE_SUMS, UNIFORM_CARRIED, UNIFORM_RAYS,
-    UNIFORM_SETTLED, UNIFORM_TRACED, VolumeUniform, budget_part, dispatch,
+    ALLOCATION_BLEND_GROUPS, ALLOCATION_SETTLED, CLAIM_THREADS, CONVERGENCE_SUMS, UNIFORM_SETTLED,
+    VolumeUniform, budget_part, dispatch,
 };
 use frame::{MovingBounds, frustum, moving_bounds, rotation};
 use glam::{I64Vec3, IVec3};
@@ -63,7 +66,7 @@ use glam::{I64Vec3, IVec3};
 pub use inputs::DynamicGiChanges;
 use inputs::Inputs;
 use pipelines::{Pipelines, Trace};
-use volume::{Layouts, Volume, probe_texture};
+use volume::{Layouts, Volume, ledger, probe_texture};
 
 mod buffers;
 mod frame;
@@ -139,6 +142,7 @@ impl Stack {
     ) -> (Self, Cascades<u32>) {
         let committed = committed.filter(|committed| committed.key.scene == key.scene);
         let layers = installed.iter().flatten().count() as u32;
+        let ledger = ledger(device);
         let probes = probe_texture(
             device,
             "dynamic GI probes",
@@ -148,7 +152,7 @@ impl Stack {
         let mut continued = [None; DYNAMIC_GI_MAX_CASCADES];
         let volumes = std::array::from_fn(|cascade| {
             let installed = installed[cascade]?;
-            let layer = (&probes, cascade as u32);
+            let layer = (&probes, &ledger, cascade as u32);
             let from = committed.and_then(|committed| {
                 let from = committed
                     .key
@@ -440,7 +444,7 @@ impl DynamicGi {
                     origin: placement.origin.to_array(),
                     max_distance: placement.spacing.max_element() * MAX_DISTANCE_SPACINGS,
                     spacing: placement.spacing.to_array(),
-                    max_rays: volume.held_rays,
+                    max_rays,
                     probes: placement.probes,
                     probe_count: volume::probe_count(placement.probes) as u32,
                     rotation: rotation(volume.frame).to_cols_array_2d().map(|column| {
@@ -450,16 +454,14 @@ impl DynamicGi {
                     frustum: frustum(camera.projection * camera.view),
                     eye: camera.eye.to_array(),
                     frame: volume.frame,
-                    rays: 0,
                     budget: budget_part(max_rays, cascade, count),
-                    traced: 0,
-                    carried: 0,
+                    moving_count: moving.bounds.len() as u32,
+                    changed: u32::from(changes.any()),
+                    padding_changed: 0,
                     scroll,
                     cascade: cascade as u32,
                     scrolled: scrolled.to_array(),
-                    moving_count: moving.bounds.len() as u32,
-                    changed: u32::from(changes.any()),
-                    padding_changed: [0; 3],
+                    padding_scrolled: 0,
                     settled: [1; DYNAMIC_GI_MAX_CASCADES],
                 };
                 let buffers = &volume.buffers;
@@ -487,6 +489,7 @@ impl DynamicGi {
                             (0, buffers.uniform.as_entire_binding()),
                             (1, wgpu::BindingResource::TextureView(&volume.rays.list)),
                             (2, wgpu::BindingResource::TextureView(&volume.rays.results)),
+                            (3, buffers.allocation.as_entire_binding()),
                         ],
                     )
                     .clone();
@@ -528,18 +531,14 @@ impl DynamicGi {
             encoder.clear_buffer(&volume.buffers.convergence, 0, Some(CONVERGENCE_SUMS));
         }
         // The allocations, from the coarsest cascade, each taking what the
-        // coarser ones left of the frame's budget.
-        for cascade in (0..count).rev() {
-            let Some((volume, uniform, _)) = &cascades[cascade] else {
-                continue;
-            };
-            let (buffers, rays) = (&volume.buffers, &volume.rays);
-            let probes = dispatch(uniform.probe_count);
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("dynamic GI allocation"),
-                    timestamp_writes: timing.and_then(|t| t.compute_pass("dynamic GI allocation")),
-                });
+        // coarser ones left of the frame's budget (the ledger).
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("dynamic GI allocation"),
+                timestamp_writes: timing.and_then(|t| t.compute_pass("dynamic GI allocation")),
+            });
+            for (volume, uniform, _) in cascades.iter().rev().flatten() {
+                let rays = &volume.rays;
                 if IVec3::from_array(uniform.scrolled) != IVec3::ZERO {
                     pass.set_bind_group(0, &rays.update, &[]);
                     pass.set_pipeline(&pipelines.scroll);
@@ -550,37 +549,19 @@ impl DynamicGi {
                 pass.dispatch_workgroups(uniform.probe_count.div_ceil(64), 1, 1);
                 pass.set_pipeline(&pipelines.threshold);
                 pass.dispatch_workgroups(1, 1, 1);
-                let claims = dispatch(uniform.probe_count.div_ceil(CLAIM_THREADS));
-                pass.set_pipeline(&pipelines.claim_sums);
-                pass.dispatch_workgroups(claims[0], claims[1], 1);
-                pass.set_pipeline(&pipelines.claim);
-                pass.dispatch_workgroups(claims[0], claims[1], 1);
-                pass.set_pipeline(&pipelines.allocate);
+                let blocks = dispatch(uniform.probe_count.div_ceil(CLAIM_THREADS));
+                for pipeline in [&pipelines.claim_sums, &pipelines.claim, &pipelines.list] {
+                    pass.set_pipeline(pipeline);
+                    pass.dispatch_workgroups(blocks[0], blocks[1], 1);
+                }
+                let probes = dispatch(uniform.probe_count);
+                pass.set_pipeline(&pipelines.list_rays);
                 pass.dispatch_workgroups(probes[0], probes[1], 1);
                 pass.set_pipeline(&pipelines.prepare_trace);
                 pass.dispatch_workgroups(1, 1, 1);
             }
-            for (from, to) in [
-                (ALLOCATION_RAYS, UNIFORM_RAYS),
-                (ALLOCATION_TRACED, UNIFORM_TRACED),
-            ] {
-                encoder.copy_buffer_to_buffer(&buffers.allocation, from, &buffers.uniform, to, 4);
-            }
-            if let Some((finer, ..)) = cascade
-                .checked_sub(1)
-                .and_then(|finer| cascades[finer].as_ref())
-            {
-                encoder.copy_buffer_to_buffer(
-                    &buffers.allocation,
-                    ALLOCATION_LEFT,
-                    &finer.buffers.uniform,
-                    UNIFORM_CARRIED,
-                    4,
-                );
-            }
         }
-        for cascade in cascades.iter().flatten() {
-            let (volume, _, trace_group) = cascade;
+        {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("dynamic GI rays"),
                 timestamp_writes: timing.and_then(|t| t.compute_pass("dynamic GI rays")),
@@ -590,33 +571,38 @@ impl DynamicGi {
                     .ready()
                     .expect("the trace's pipeline was made above"),
             );
-            #[cfg(feature = "diagnostics")]
-            if let Some(observer) = observer.as_deref_mut() {
-                observer.bind_trace(
-                    ctx.device,
-                    &mut pass,
-                    lit,
-                    (cascade.1.cascade as usize, &volume.rays),
-                );
+            for cascade in cascades.iter().flatten() {
+                let (volume, _, trace_group) = cascade;
+                #[cfg(feature = "diagnostics")]
+                if let Some(observer) = observer.as_deref_mut() {
+                    observer.bind_trace(
+                        ctx.device,
+                        &mut pass,
+                        lit,
+                        (cascade.1.cascade as usize, &volume.rays),
+                    );
+                }
+                pass.set_bind_group(0, ctx.bindings.volume_lit(), &[]);
+                pass.set_bind_group(1, &ctx.scene.scene_group, &[]);
+                pass.set_bind_group(3, trace_group, &[]);
+                pass.dispatch_workgroups_indirect(&volume.buffers.allocation, 0);
             }
-            pass.set_bind_group(0, ctx.bindings.volume_lit(), &[]);
-            pass.set_bind_group(1, &ctx.scene.scene_group, &[]);
-            pass.set_bind_group(3, trace_group, &[]);
-            pass.dispatch_workgroups_indirect(&volume.buffers.allocation, 0);
         }
-        for (volume, ..) in cascades.iter().flatten() {
-            let allocation = &volume.buffers.allocation;
+        {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("dynamic GI blend"),
                 timestamp_writes: timing.and_then(|t| t.compute_pass("dynamic GI blend")),
             });
-            pass.set_bind_group(0, &volume.rays.update, &[]);
-            pass.set_pipeline(&pipelines.update_irradiance);
-            pass.dispatch_workgroups_indirect(allocation, ALLOCATION_BLEND_GROUPS);
-            pass.set_pipeline(&pipelines.update_depth);
-            pass.dispatch_workgroups_indirect(allocation, ALLOCATION_BLEND_GROUPS);
-            pass.set_pipeline(&pipelines.settle);
-            pass.dispatch_workgroups(1, 1, 1);
+            for (volume, ..) in cascades.iter().flatten() {
+                let allocation = &volume.buffers.allocation;
+                pass.set_bind_group(0, &volume.rays.update, &[]);
+                pass.set_pipeline(&pipelines.update_irradiance);
+                pass.dispatch_workgroups_indirect(allocation, ALLOCATION_BLEND_GROUPS);
+                pass.set_pipeline(&pipelines.update_depth);
+                pass.dispatch_workgroups_indirect(allocation, ALLOCATION_BLEND_GROUPS);
+                pass.set_pipeline(&pipelines.settle);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
         }
         #[cfg(feature = "diagnostics")]
         if let Some(observer) = observer {
@@ -679,7 +665,7 @@ impl DynamicGi {
             return 0;
         };
         crate::test_support::read_words(device, queue, &volume.buffers.allocation)
-            [(ALLOCATION_RAYS / 4) as usize]
+            [(buffers::ALLOCATION_RAYS / 4) as usize]
     }
 
     /// Whether the last frame that ran the stage paused `cascade`.

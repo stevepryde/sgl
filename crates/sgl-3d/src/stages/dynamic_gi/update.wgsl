@@ -86,7 +86,14 @@
 // push, in ray order, and each ray that classifies the probe is counted
 // once, by the lane that loads it. The irradiance blend's 28 lanes about
 // its 6×6 texels load rays and copy the border but walk none, where
-// Wicked's walk them all and discard the result.
+// Wicked's walk them all and discard the result. Changed: a probe's rays
+// are read from where the list placed them (DdgiTracedProbe), where
+// Wicked's are at its probe's slot of DDGI_RAYCOUNT rays. Changed: the
+// depth blend's weight, a ray's cosine to the texel raised to Wicked's
+// sharpness of 64, is found by six squarings where Wicked calls pow, and
+// only for a ray whose cosine passes DDGI_DEPTH_COSINE, below which the
+// weight is under DDGI_WEIGHT_EPSILON and Wicked's blend takes nothing from
+// it: about 93% of a sphere of rays about any texel.
 @group(0) @binding(0) var<uniform> volume:DdgiVolume;
 @group(0) @binding(1) var<storage,read> ray_counts:array<u32>;
 @group(0) @binding(2) var ray_results:texture_2d<u32>;
@@ -94,19 +101,26 @@
 @group(0) @binding(4) var<storage,read_write> depth_history:array<u32>;
 @group(0) @binding(5) var<storage,read_write> probe_states:array<vec4<u32>>;
 @group(0) @binding(6) var probes_out:texture_storage_2d<rgba16float,write>;
-@group(0) @binding(7) var<storage,read> traced_probes:array<u32>;
+@group(0) @binding(7) var<storage,read> traced_probes:array<DdgiTracedProbe>;
 @group(0) @binding(8) var<storage,read_write> convergence:DdgiConvergence;
+// The allocation's buffer, its words as they stand after the allocation:
+// the probes that trace (DDGI_ALLOCATION_TRACED).
+@group(0) @binding(9) var<storage,read> ray_allocation:array<u32>;
 // Fixed-point units of variability in the sums, and the most a texel adds,
 // which keeps the sum of a lattice's worth within a word.
 const DDGI_VARIABILITY_UNIT:f32=1024.;
 const DDGI_MOST_VARIABILITY:f32=4.;
 var<workgroup> probe_variability:atomic<u32>;
+// The probes that trace this frame.
+fn ddgi_traced()->u32 {
+ return ray_allocation[DDGI_ALLOCATION_TRACED];
+}
 // The probe a workgroup of the blends' dispatch over the probes that trace
-// blends, or none past them.
-fn traced_probe(group:vec3<u32>)->u32 {
+// blends, or none past them (probe volume.probe_count).
+fn traced_probe(group:vec3<u32>)->DdgiTracedProbe {
  let slot=ddgi_group_probe(group);
- if slot>=volume.traced {
-  return volume.probe_count;
+ if slot>=ddgi_traced() {
+  return DdgiTracedProbe(volume.probe_count,0u);
  }
  return traced_probes[slot];
 }
@@ -214,9 +228,9 @@ const DDGI_DEPTH_BORDER_OFFSETS=array<vec4<u32>,DDGI_DEPTH_BORDER_COPIES>(
  vec4(16u,1u,0u,17u),
  vec4(1u,1u,17u,17u),
 );
-// Ray `ray` of probe `probe` in the ray results.
-fn ddgi_load_ray(probe:u32,ray:u32)->DdgiRay {
- return ddgi_unpack_ray(textureLoad(ray_results,ddgi_ray_texel(ddgi_ray_slot(probe,ray,volume.max_rays)),0));
+// Ray `ray` of a probe whose rays start at `first` in the ray results.
+fn ddgi_load_ray(first:u32,ray:u32)->DdgiRay {
+ return ddgi_unpack_ray(textureLoad(ray_results,ddgi_ray_texel(first+ray),0));
 }
 fn ddgi_load_variance(index:u32)->DdgiVariance {
  let at=index*DDGI_VARIANCE_WORDS;
@@ -237,7 +251,8 @@ var<workgroup> irradiance_cache:array<DdgiRay,IRRADIANCE_CACHE>;
 var<workgroup> shared_texels:array<vec4<f32>,IRRADIANCE_CACHE>;
 @compute @workgroup_size(IRRADIANCE_THREADS,IRRADIANCE_THREADS)
 fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) thread:vec3<u32>,@builtin(local_invocation_index) group_index:u32) {
- let probe_index=traced_probe(group);
+ let traced=traced_probe(group);
+ let probe_index=traced.probe;
  if probe_index>=volume.probe_count {
   return;
  }
@@ -264,7 +279,7 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
  while remaining_rays>0u {
   let num_rays=min(IRRADIANCE_CACHE,remaining_rays);
   if group_index<num_rays {
-   irradiance_cache[group_index]=ddgi_load_ray(probe_index,group_index+offset);
+   irradiance_cache[group_index]=ddgi_load_ray(traced.first,group_index+offset);
   }
   workgroupBarrier();
   // Every lane reaches both barriers; only the interior's walk the cache.
@@ -342,7 +357,8 @@ fn settle() {
   convergence.converged=0u;
  }
  // A frame whose blends did not run adds nothing.
- if volume.traced==0u {
+ let traced=ddgi_traced();
+ if traced==0u {
   return;
  }
  let probes=atomicLoad(&convergence.probes);
@@ -351,7 +367,7 @@ fn settle() {
   average=f32(atomicLoad(&convergence.variability))/(f32(probes)*DDGI_VARIABILITY_UNIT);
  }
  convergence.average=average;
- let share=f32(volume.traced)/f32(max(volume.probe_count,1u));
+ let share=f32(traced)/f32(max(volume.probe_count,1u));
  convergence.window_sum+=average*share;
  convergence.window_updates+=share;
  convergence.window_turns+=1./f32(max(atomicLoad(&convergence.longest),1u));
@@ -371,6 +387,25 @@ fn ddgi_in_cell(ray:DdgiRay)->bool {
  let reach_axes=volume.spacing/max(abs(ray.direction),vec3(.000001));
  let reach=min(reach_axes.x,min(reach_axes.y,reach_axes.z));
  return !ray.backface && ddgi_ray_hit(ray) && ray.depth<=reach;
+}
+// The cosine at or below which a ray's depth weight, the cosine to the 64th
+// power, is under DDGI_WEIGHT_EPSILON: 1e-4^(1/64) is 0.86596, and 0.865^64
+// is 9.3e-5.
+const DDGI_DEPTH_COSINE:f32=.865;
+// A ray's weight in a depth texel at cosine `cosine` to it: Wicked's
+// pow(saturate(cosine), 64), by six squarings, 0 at or below
+// DDGI_DEPTH_COSINE.
+fn ddgi_depth_weight(cosine:f32)->f32 {
+ if cosine<=DDGI_DEPTH_COSINE {
+  return 0.;
+ }
+ var weight=cosine*cosine;
+ weight*=weight;
+ weight*=weight;
+ weight*=weight;
+ weight*=weight;
+ weight*=weight;
+ return weight;
 }
 const DEPTH_THREADS:u32=16u;
 const DEPTH_CACHE:u32=DEPTH_THREADS*DEPTH_THREADS;
@@ -395,7 +430,8 @@ fn ddgi_count_class(ray:DdgiRay) {
 }
 @compute @workgroup_size(DEPTH_THREADS,DEPTH_THREADS)
 fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) thread:vec3<u32>,@builtin(local_invocation_index) group_index:u32) {
- let probe_index=traced_probe(group);
+ let traced=traced_probe(group);
+ let probe_index=traced.probe;
  if probe_index>=volume.probe_count {
   return;
  }
@@ -423,7 +459,7 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
  while remaining_rays>0u {
   let num_rays=min(DEPTH_CACHE,remaining_rays);
   if group_index<num_rays {
-   let ray=ddgi_load_ray(probe_index,group_index+offset);
+   let ray=ddgi_load_ray(traced.first,group_index+offset);
    depth_cache[group_index]=ray;
    if !probe.blended {
     ddgi_count_class(ray);
@@ -448,7 +484,7 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
      probe_offset_new-=ray.direction*(probe_offset_distance-keep_depth);
     }
    }
-   let weight=pow(saturate(dot(texel_direction,ray.direction)),64.);
+   let weight=ddgi_depth_weight(dot(texel_direction,ray.direction));
    if weight>DDGI_WEIGHT_EPSILON {
     let moment=depth/depth_unit;
     result+=vec2(moment,moment*moment)*weight;
@@ -480,7 +516,7 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
  // The fixed rays the probe traced this turn, after the rays it blends.
  let fixed_rays=ddgi_turn_fixed_rays(probe);
  if group_index<fixed_rays {
-  ddgi_count_class(ddgi_load_ray(probe_index,ray_count+group_index));
+  ddgi_count_class(ddgi_load_ray(traced.first,ray_count+group_index));
  }
  workgroupBarrier();
  // Copy the depth borders.

@@ -10,16 +10,26 @@
 // rectangle lights, split into live and baked lights, then the decals, as
 // Bevy's clusterable objects share one list, and the grid read from the
 // bound clusters.
-// A view's cluster grid: Bevy's cluster_dimensions and cluster_factors.
+// A view's cluster grid: Bevy's cluster_dimensions and cluster_factors; or
+// a world-space grid of cubic cells (view::clusters's WorldGrid), which a
+// dynamic GI probe ray's hit takes, as Godot's SDFGI bins its probes' lights
+// in a world-space grid (practice only).
 struct ClusterGrid {
  // Clusters along x, y and z.
  dimensions:vec3<u32>,
- // 1 for an orthographic view, 0 for a perspective one.
- orthographic:u32,
- // Clusters per pixel along x and y, then the z slicing's factors
- // (Bevy's calculate_cluster_factors).
+ // How a point finds its cluster: CLUSTER_PERSPECTIVE, CLUSTER_ORTHOGRAPHIC
+ // or CLUSTER_WORLD.
+ kind:u32,
+ // A view's: clusters per pixel along x and y, then the z slicing's factors
+ // (Bevy's calculate_cluster_factors). A world grid's: its cells' origin,
+ // then one over their side.
  factors:vec4<f32>,
 }
+const CLUSTER_PERSPECTIVE:u32=0u;
+const CLUSTER_ORTHOGRAPHIC:u32=1u;
+// A world-space grid: its cells, x fastest, then one cluster for a point
+// outside them, which lists every light and decal that reaches their box.
+const CLUSTER_WORLD:u32=2u;
 // A view's clusters. `data` holds, for each cluster in grid order, a header
 // of CLUSTER_HEADER_WORDS: the offset in `data` of its first item, then its
 // live lights', baked lights' and decals' counts; then the clusters' items,
@@ -46,7 +56,7 @@ struct ClusterRange {
 fn cluster_view_z_to_z_slice(view_z:f32)->u32 {
  let grid=clusters.grid;
  var z_slice=0u;
- if grid.orthographic!=0u {
+ if grid.kind==CLUSTER_ORTHOGRAPHIC {
   z_slice=u32(floor((view_z-grid.factors.z)*grid.factors.w));
  } else {
   // -view_z keeps the logarithm's argument positive.
@@ -56,9 +66,25 @@ fn cluster_view_z_to_z_slice(view_z:f32)->u32 {
  // in it.
  return min(z_slice,grid.dimensions.z-1u);
 }
-// The cluster of a point at `position` seen at the view's `pixel`.
+// The cluster of a world grid that holds a point at `position`: its cell,
+// or the cluster after them where it lies outside them (or is not a
+// number).
+fn cluster_world_index(position:vec3<f32>)->u32 {
+ let grid=clusters.grid;
+ let cell=floor((position-grid.factors.xyz)*grid.factors.w);
+ if all(cell>=vec3(0.)) && all(cell<vec3<f32>(grid.dimensions)) {
+  let at=vec3<u32>(cell);
+  return (at.z*grid.dimensions.y+at.y)*grid.dimensions.x+at.x;
+ }
+ return grid.dimensions.x*grid.dimensions.y*grid.dimensions.z;
+}
+// The cluster of a point at `position` seen at the view's `pixel`; a world
+// grid's ignores the pixel.
 fn cluster_index(position:vec3<f32>,pixel:vec2<f32>)->u32 {
  let grid=clusters.grid;
+ if grid.kind==CLUSTER_WORLD {
+  return cluster_world_index(position);
+ }
  let view_z=(view.view*vec4(position,1.)).z;
  let xy=vec2<u32>(floor(pixel*grid.factors.xy));
  let z_slice=cluster_view_z_to_z_slice(view_z);

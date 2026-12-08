@@ -94,7 +94,15 @@
 // fixed order (`claim`), an exclusive prefix sum over the probes that
 // compete for it, the deterministic form of stream compaction (Harris,
 // Sengupta and Owens, GPU Gems 3 chapter 39), so the probes that trace,
-// and how many rays each, are a function of the frame alone.
+// and how many rays each, are a function of the frame alone; and the list
+// places the probes that trace, and where each one's rays start, by a
+// second such sum in the same order (`list`, over the claim's block sums of
+// the rays it granted), so where a ray lies in the list (`list_rays`), and
+// its result in the ray results, are too. The results hold the
+// frame's rays in the list's order, as RTXGI's probe ray data holds only
+// the rays its volume traces each update (practice only), where Wicked's
+// ray buffer holds a slot for every ray each probe may trace, which at 512
+// rays a probe passed the largest texture on a large lattice (D-169).
 @group(0) @binding(0) var<uniform> volume:DdgiVolume;
 @group(0) @binding(1) var<storage,read> variance:array<u32>;
 @group(0) @binding(2) var<storage,read> probe_states:array<vec4<u32>>;
@@ -105,10 +113,17 @@
 @group(0) @binding(3) var<storage,read_write> ray_counts:array<u32>;
 @group(0) @binding(4) var<storage,read_write> allocation:DdgiAllocation;
 @group(0) @binding(5) var ray_list:texture_storage_2d<rg32uint,write>;
-// The probes that trace rays this frame, which the blends gather.
-@group(0) @binding(6) var<storage,read_write> traced_probes:array<u32>;
+// The probes that trace rays this frame and where their rays start, which
+// the blends gather.
+@group(0) @binding(6) var<storage,read_write> traced_probes:array<DdgiTracedProbe>;
 @group(0) @binding(7) var<storage,read> moving_bounds:array<DdgiBounds>;
 @group(0) @binding(8) var<storage,read_write> convergence:DdgiConvergence;
+// The frame's ledger, which its cascades share: for each, the rays of its
+// budget its allocation left (`prepare_trace`), which the next finer one
+// may trace too, and past the coarsest a word nothing writes, 0. The
+// allocations run from the coarsest, so each reads the coarser one's word
+// as this frame left it.
+@group(0) @binding(9) var<storage,read_write> ledger:array<u32>;
 // Whether the volume has settled: it has converged and every probe has
 // started.
 fn ddgi_settled()->bool {
@@ -123,7 +138,7 @@ fn ddgi_paused()->bool {
 // The most rays the volume traces this frame, fixed rays included: its own
 // part of the frame's and what the coarser cascades left of theirs.
 fn ddgi_budget()->u32 {
- return volume.budget+volume.carried;
+ return volume.budget+ledger[volume.cascade+1u];
 }
 // Whether a moving instance's bounds reach into the cell about a probe at
 // `position`.
@@ -154,11 +169,11 @@ const DDGI_PERIOD_CAP:f32=32.;
 // them may start, the probes not yet blended and the rays they start with;
 // whether the volume pauses, the stride the frame's periods take (as a
 // power of two), the rays the turns may take, the rays the shortened turns
-// may take, the rays of its budget the frame left, which the next finer
-// cascade may trace, whether it has settled (ddgi_settled), which the other
+// may take, whether it has settled (ddgi_settled), which the other
 // cascades read in the next frame, the blended probes' requests on their
 // turns under each stride,
-// each bin's rays, and each block of the claim order's rays in each pool.
+// each bin's rays, and each block of the claim order's rays in each pool,
+// then each block's rays and probes that trace in the list (`claim`).
 struct DdgiAllocation {
  groups:array<u32,3>,
  rays:atomic<u32>,
@@ -173,17 +188,14 @@ struct DdgiAllocation {
  stride:u32,
  turn_room:u32,
  spare:u32,
- left:u32,
  settled:u32,
  demand:array<atomic<u32>,DDGI_STRIDES>,
  bins:array<atomic<u32>,RAMP_BINS>,
+ // Each block's claims in each pool (`claim_sums`), then from
+ // ddgi_list_sums_at each block's rays in the list and probes that trace
+ // them (`claim`).
  claims:array<vec4<u32>>,
 }
-const ALLOCATION_THREADS:u32=32u;
-var<workgroup> shared_entry_rays:u32;
-var<workgroup> shared_traced:u32;
-var<workgroup> shared_ray_allocation:u32;
-var<workgroup> shared_cycle:u32;
 // Whether a sphere about `center` of `radius` reaches the camera's frustum.
 fn camera_frustum_intersects(center:vec3<f32>,radius:f32)->bool {
  for (var plane=0u;plane<DDGI_FRUSTUM_PLANES;plane++) {
@@ -251,8 +263,9 @@ fn ddgi_most_rays(spacings:f32)->u32 {
  return clamp(buckets*DDGI_RAY_BUCKET_COUNT,DDGI_RAY_BUCKET_COUNT,u32(most));
 }
 // The rays a probe traces on its turn beside `fixed_rays` fixed rays, of
-// `rays` it asks for: within the slots each probe's rays take
-// (ddgi_ray_slot), which its turn tracing all its fixed rays may cut.
+// `rays` it asks for: within the most rays a probe traces a turn, its most
+// and DDGI_FIXED_RAYS_PER_FRAME (shading::dynamic_gi::ray_stride), which
+// its turn tracing all its fixed rays may cut.
 fn ddgi_turn_rays(rays:u32,fixed_rays:u32)->u32 {
  let slots=min(volume.max_rays,DDGI_MOST_RAYS)+DDGI_FIXED_RAYS_PER_FRAME;
  return min(rays,max(slots,fixed_rays+DDGI_RAY_BUCKET_COUNT)-fixed_rays);
@@ -472,10 +485,10 @@ fn ddgi_claimant(position:u32)->u32 {
 // The claim's workgroups each take DDGI_CLAIM_THREADS probes of the claim
 // order, a block.
 const DDGI_CLAIM_THREADS:u32=256u;
-// The blocks each invocation of `claim` sums before its own block, at
-// most: 256 times 256 blocks of 256 probes, past the 16.5 million probes
-// whose rays at the most fit a u32 (`shading::dynamic_gi::fits`), the most
-// a volume holds (AR-12).
+// The blocks each invocation of `claim` and `list` sums before its own
+// block, at most: 256 times 256 blocks of 256 probes, past the 8.3 million
+// probes whose rays at the most fit a u32 (`shading::dynamic_gi::fits`),
+// the most a volume holds (AR-12).
 const DDGI_CLAIM_WALK:u32=256u;
 var<workgroup> claim_rays:array<vec4<u32>,DDGI_CLAIM_THREADS>;
 var<workgroup> claim_earlier:array<vec4<u32>,DDGI_CLAIM_THREADS>;
@@ -499,6 +512,11 @@ fn claim_sums(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_i
  if lane==0u && block*DDGI_CLAIM_THREADS<volume.probe_count {
   allocation.claims[block]=claim_rays[0];
  }
+}
+// Where the claims hold block `block`'s rays in the list and probes that
+// trace them: after every block's claims in each pool.
+fn ddgi_list_sums_at(block:u32)->u32 {
+ return (volume.probe_count+DDGI_CLAIM_THREADS-1u)/DDGI_CLAIM_THREADS+block;
 }
 // Grants each probe its claim where it fits its pool: where the rays of the
 // probes before it in the claim order that claim in its pool, and its own,
@@ -544,54 +562,137 @@ fn claim(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index)
   claim_rays[lane]+=behind;
  }
  workgroupBarrier();
- if position>=volume.probe_count {
-  return;
+ var listed=0u;
+ if position<volume.probe_count {
+  // Every pool's rays claimed before this probe's.
+  let before=claim_earlier[0]+claim_rays[lane]-rays;
+  var granted=ask.traced>0u;
+  if ask.pool!=DDGI_POOL_NONE {
+   // A block past the walk's cap refuses: its sum would be short.
+   granted=block<=DDGI_CLAIM_WALK*DDGI_CLAIM_THREADS && before[ask.pool]+ask.traced<=ddgi_pool_room(ask.pool);
+  }
+  let claimant=ddgi_claimant(position);
+  let blended=select(0u,ask.blended,granted);
+  ray_counts[claimant]=blended;
+  listed=ddgi_listed_rays(claimant,blended);
  }
- // Every pool's rays claimed before this probe's.
- let before=claim_earlier[0]+claim_rays[lane]-rays;
- var granted=ask.traced>0u;
- if ask.pool!=DDGI_POOL_NONE {
-  // A block past the walk's cap refuses: its sum would be short.
-  granted=block<=DDGI_CLAIM_WALK*DDGI_CLAIM_THREADS && before[ask.pool]+ask.traced<=ddgi_pool_room(ask.pool);
- }
- ray_counts[ddgi_claimant(position)]=select(0u,ask.blended,granted);
-}
-// Lists the rays of each probe its claim granted: the rays it blends, then
-// its fixed rays, and the probes that trace them.
-@compute @workgroup_size(ALLOCATION_THREADS)
-fn allocate(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) group_index:u32) {
- let probe_index=ddgi_group_probe(group);
- if probe_index>=volume.probe_count {
-  return;
- }
- if group_index==0u {
-  let probe=ddgi_unpack_probe(probe_states[probe_index]);
-  // The rays it blends, before its fixed rays, its fixed rays, and which of
-  // its cycle's it traces, a whole cycle's marked DDGI_FIXED_CYCLE. A
-  // probe not yet blended traces none.
-  let blended=ray_counts[probe_index];
-  let fixed_rays=select(0u,ddgi_turn_fixed_rays(probe),blended>0u);
-  let traced=blended+fixed_rays;
-  shared_entry_rays=blended;
-  shared_traced=traced;
-  shared_cycle=select(probe.fixed_frames,DDGI_FIXED_CYCLE,fixed_rays==DDGI_FIXED_RAYS);
-  shared_ray_allocation=atomicAdd(&allocation.rays,traced);
-  if traced>0u {
-   traced_probes[atomicAdd(&allocation.traced,1u)]=probe_index;
+ // The block's rays in the list and the probes among them that trace,
+ // which `list` sums over the blocks before its own, and the frame's
+ // totals: the rays it traces and the probes that trace them, integer sums
+ // whatever order the blocks add them in.
+ workgroupBarrier();
+ claim_rays[lane]=vec4(listed,select(0u,1u,listed>0u),0u,0u);
+ for (var half=DDGI_CLAIM_THREADS/2u;half>0u;half/=2u) {
+  workgroupBarrier();
+  if lane<half {
+   claim_rays[lane]+=claim_rays[lane+half];
   }
  }
- let entry_rays=workgroupUniformLoad(&shared_entry_rays);
- let ray_allocation=workgroupUniformLoad(&shared_ray_allocation);
- let cycle=workgroupUniformLoad(&shared_cycle);
- // At most a probe's slots, whatever the buffers hold (AR-12).
- let traced=min(workgroupUniformLoad(&shared_traced),DDGI_MOST_RAYS+DDGI_FIXED_RAYS_PER_FRAME);
- for (var i=group_index;i<traced;i+=ALLOCATION_THREADS) {
-  textureStore(ray_list,ddgi_ray_texel(ray_allocation+i),vec4(ddgi_pack_ray_entry(DdgiRayEntry(probe_index,i,entry_rays,cycle)),0u,0u));
+ if lane==0u && block*DDGI_CLAIM_THREADS<volume.probe_count {
+  let sums=claim_rays[0];
+  allocation.claims[ddgi_list_sums_at(block)]=sums;
+  atomicAdd(&allocation.rays,sums.x);
+  atomicAdd(&allocation.traced,sums.y);
+ }
+}
+// The most rays one probe lists in a frame, its most and
+// DDGI_FIXED_RAYS_PER_FRAME (ddgi_turn_rays), whatever the buffers hold,
+// which also caps each lane's walk over its probe's rays in `list_rays`
+// (AR-12).
+const DDGI_LIST_MOST_RAYS:u32=DDGI_MOST_RAYS+DDGI_FIXED_RAYS_PER_FRAME;
+// A probe's rays in the frame's list: the `blended` rays its claim granted
+// it, then its fixed rays this turn; none where it traces none.
+fn ddgi_listed_rays(probe_index:u32,blended:u32)->u32 {
+ if blended==0u {
+  return 0u;
+ }
+ let fixed_rays=ddgi_turn_fixed_rays(ddgi_unpack_probe(probe_states[probe_index]));
+ return min(blended+fixed_rays,DDGI_LIST_MOST_RAYS);
+}
+// Lists the probes that trace, each with where its rays start in the list:
+// each probe's after those of the probes before it in the claim order, the
+// blocks before its own summed (`claim`'s list sums) and its own block's
+// through a scan, as `claim` sums its pools. `list_rays` then lists their
+// rays.
+@compute @workgroup_size(DDGI_CLAIM_THREADS)
+fn list(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+ let block=ddgi_group_probe(group);
+ let position=block*DDGI_CLAIM_THREADS+lane;
+ var listed=0u;
+ var claimant=0u;
+ if position<volume.probe_count {
+  claimant=ddgi_claimant(position);
+  listed=ddgi_listed_rays(claimant,ray_counts[claimant]);
+ }
+ let rays=vec4(listed,select(0u,1u,listed>0u),0u,0u);
+ // The earlier blocks' rays and probes, summed by the workgroup.
+ var earlier=vec4(0u);
+ for (var walk=0u;walk<DDGI_CLAIM_WALK;walk++) {
+  let before=lane+walk*DDGI_CLAIM_THREADS;
+  if before>=block {
+   break;
+  }
+  earlier+=allocation.claims[ddgi_list_sums_at(before)];
+ }
+ claim_earlier[lane]=earlier;
+ claim_rays[lane]=rays;
+ for (var half=DDGI_CLAIM_THREADS/2u;half>0u;half/=2u) {
+  workgroupBarrier();
+  if lane<half {
+   claim_earlier[lane]+=claim_earlier[lane+half];
+  }
+ }
+ // The block's own, in the claim order (Hillis and Steele's scan).
+ for (var reach=1u;reach<DDGI_CLAIM_THREADS;reach*=2u) {
+  workgroupBarrier();
+  var behind=vec4(0u);
+  if lane>=reach {
+   behind=claim_rays[lane-reach];
+  }
+  workgroupBarrier();
+  claim_rays[lane]+=behind;
+ }
+ workgroupBarrier();
+ // A block past the walk's cap lists nothing: its sum would be short.
+ if listed==0u || block>DDGI_CLAIM_WALK*DDGI_CLAIM_THREADS {
+  return;
+ }
+ let before=claim_earlier[0]+claim_rays[lane]-rays;
+ traced_probes[before.y]=DdgiTracedProbe(claimant,before.x);
+}
+// The lanes of a workgroup of `list_rays`, each listing every
+// DDGI_LIST_LANES-th ray of its probe.
+const DDGI_LIST_LANES:u32=32u;
+// Lists the rays of the probe that traces at the workgroup's place in the
+// list of probes (`list`): the rays its claim granted it, which it blends,
+// then its fixed rays, from where `list` placed them: a workgroup a probe,
+// so each probe's rays are written in parallel. The places past the
+// frame's probes that trace list nothing.
+@compute @workgroup_size(DDGI_LIST_LANES)
+fn list_rays(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+ let place=ddgi_group_probe(group);
+ if place>=min(atomicLoad(&allocation.traced),volume.probe_count) {
+  return;
+ }
+ let traced=traced_probes[place];
+ let blended=ray_counts[traced.probe];
+ let listed=ddgi_listed_rays(traced.probe,blended);
+ let probe=ddgi_unpack_probe(probe_states[traced.probe]);
+ // Which of its cycle's fixed rays it traces, a whole cycle's marked
+ // DDGI_FIXED_CYCLE.
+ let cycle=select(probe.fixed_frames,DDGI_FIXED_CYCLE,ddgi_turn_fixed_rays(probe)==DDGI_FIXED_RAYS);
+ for (var step=0u;step<(DDGI_LIST_MOST_RAYS+DDGI_LIST_LANES-1u)/DDGI_LIST_LANES;step++) {
+  let ray=lane+step*DDGI_LIST_LANES;
+  if ray>=listed {
+   break;
+  }
+  textureStore(ray_list,ddgi_ray_texel(traced.first+ray),vec4(ddgi_pack_ray_entry(DdgiRayEntry(traced.probe,ray,blended,cycle)),0u,0u));
  }
 }
 // The trace's indirect dispatch, a workgroup for each DDGI_TRACE_THREADS
 // rays, and the blends', one for each probe that traces, in rows of
-// DDGI_GROUP_ROW; and the rays of its budget the frame left.
+// DDGI_GROUP_ROW; and the rays of its budget the frame left, in the ledger
+// for the next finer cascade.
 @compute @workgroup_size(1)
 fn prepare_trace() {
  let rays=atomicLoad(&allocation.rays);
@@ -603,5 +704,5 @@ fn prepare_trace() {
  allocation.blend_groups[0]=min(traced,DDGI_GROUP_ROW);
  allocation.blend_groups[1]=(traced+DDGI_GROUP_ROW-1u)/DDGI_GROUP_ROW;
  allocation.blend_groups[2]=1u;
- allocation.left=ddgi_budget()-min(rays,ddgi_budget());
+ ledger[volume.cascade]=ddgi_budget()-min(rays,ddgi_budget());
 }

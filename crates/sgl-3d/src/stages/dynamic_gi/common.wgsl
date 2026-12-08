@@ -62,26 +62,9 @@ struct DdgiVolume {
  eye:vec3<f32>,
  // Frames since the volume restarted: the rays' random numbers.
  frame:u32,
- // The rays the frame traces, which the allocation counts and a copy
- // brings here before the trace.
- rays:u32,
  // Its own part of the most rays the frame's cascades trace, fixed rays
  // included (buffers.rs's budget_part).
  budget:u32,
- // The probes that trace rays this frame, which a copy brings here before
- // the blends.
- traced:u32,
- // What the coarser cascades left of their own parts this frame, which it
- // may trace too: a copy brings it here before its allocation.
- carried:u32,
- // Where the probes are stored (ddgi_probe_stored).
- scroll:vec3<u32>,
- // Its place among the frame's cascades: its layer of the probe texture.
- cascade:u32,
- // The whole spacings the volume has moved since the last frame that ran
- // it, at most its probes on each axis: the planes that enter, which the
- // scroll pass clears.
- scrolled:vec3<i32>,
  // The moving instances' bounds in moving_bounds, at most
  // DDGI_MOST_MOVING_BOUNDS.
  moving_count:u32,
@@ -89,6 +72,15 @@ struct DdgiVolume {
  // that ran them: the scene's content, the frame's lights and environment,
  // the cascades' placements or the rays a probe may trace.
  changed:u32,
+ // Where the probes are stored (ddgi_probe_stored).
+ scroll:vec3<u32>,
+ // Its place among the frame's cascades: its layer of the probe texture,
+ // and its word of the frame's ledger (allocate.wgsl).
+ cascade:u32,
+ // The whole spacings the volume has moved since the last frame that ran
+ // it, at most its probes on each axis: the planes that enter, which the
+ // scroll pass clears.
+ scrolled:vec3<i32>,
  // For each of the frame's other cascades, whether it had settled in the
  // last frame (DdgiAllocation::settled), which copies bring here; 1 for
  // itself and where the frame has no cascade.
@@ -155,6 +147,20 @@ fn ddgi_pack_ray_entry(entry:DdgiRayEntry)->vec2<u32> {
 }
 fn ddgi_unpack_ray_entry(words:vec2<u32>)->DdgiRayEntry {
  return DdgiRayEntry(words.x,words.y&0xfffu,words.y>>16u,(words.y>>12u)&0xfu);
+}
+// The words of the allocation's buffer (allocate.wgsl's DdgiAllocation)
+// that hold the rays the frame traces and the probes that trace them, which
+// the trace, the blends and the observation read from it as it stands
+// after the allocation, bound read-only beside the dispatch it drives.
+const DDGI_ALLOCATION_RAYS:u32=3u;
+const DDGI_ALLOCATION_TRACED:u32=7u;
+// A probe that traces this frame, as the blends gather it: its stored
+// index and where its rays start in the frame's ray results, which hold
+// each such probe's rays, the rays it blends and then its fixed rays, one
+// after another in the frame's claim order (allocate.wgsl's list).
+struct DdgiTracedProbe {
+ probe:u32,
+ first:u32,
 }
 // The probe a workgroup of a two-dimensional dispatch over probes serves.
 fn ddgi_group_probe(group:vec3<u32>)->u32 {

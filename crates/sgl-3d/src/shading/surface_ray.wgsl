@@ -368,7 +368,13 @@ const PROBE_HIT_DRAW_MOST:f32=.99999994;
 fn probe_hit_light(s:Surface,list:ClusterRange,random:vec3<f32>)->vec3<f32> {
  // The surface's reflectance as shade_lit derives it, its DFG lookup at the
  // view included, so each light is shaded as every receiver's lights are.
- let reflectance=surface_reflectance(s,surface_dfg(specular_nv(s.normal,s.view),s.roughness));
+ return probe_hit_light_reflecting(s,surface_reflectance(s,surface_dfg(specular_nv(s.normal,s.view),s.roughness)),list,random);
+}
+// probe_hit_light with the surface's reflectance as shade_lit derives it,
+// which shade_ray_hit finds once for both. Each light's diffuse light alone
+// is evaluated (surface_direct_diffuse), as surface_direct_light gives it
+// at LightSample.specular 0.
+fn probe_hit_light_reflecting(s:Surface,reflectance:SurfaceReflectance,list:ClusterRange,random:vec3<f32>)->vec3<f32> {
  let transmits=surface_transmits(s);
  let back=surface_transmitted_point(s);
  // The lights taken so far: their luminances' sum, the one drawn among
@@ -405,9 +411,8 @@ fn probe_hit_light(s:Surface,list:ClusterRange,random:vec3<f32>)->vec3<f32> {
    if sample.visibility<=0. && sample.transmitted_visibility<=0. {
     continue;
    }
-   sample.specular=0.;
   }
-  let light=surface_direct_light(s,reflectance,sample);
+  let light=surface_direct_diffuse(s,reflectance,sample);
   let weight=luminance(light);
   // A light that brings nothing is never drawn, and weighs nothing.
   if !(weight>0.) {
@@ -511,9 +516,10 @@ fn shade_ray_hit(hit:SceneHit,outgoing:vec3<f32>,receiver:u32,random:vec3<f32>,c
  }
  let context=ShadeContext(vec2(0.),receiver,!probe_hit,true,cluster_range(hit.position,vec2(0.)),untraced_reflection(),vec3(0.),vec3(0.));
  let s=ray_surface(hit,material,base,emission,outgoing,context.clusters,cone);
- var color=shade_lit(s,context).color;
+ let reflectance=surface_reflectance(s,surface_dfg(specular_nv(s.normal,s.view),s.roughness));
+ var color=shade_lit_reflecting(s,context,reflectance).color;
  if probe_hit {
-  color+=probe_hit_light(s,context.clusters,random);
+  color+=probe_hit_light_reflecting(s,reflectance,context.clusters,random);
  }
  return max(vec3(0.),color);
 }

@@ -7,6 +7,8 @@
 @group(0) @binding(1) var ray_list:texture_2d<u32>;
 @group(0) @binding(2) var ray_costs:texture_2d<u32>;
 @group(0) @binding(3) var<storage,read_write> observation:DdgiObservation;
+// The allocation's buffer: the rays the frame traces (DDGI_ALLOCATION_RAYS).
+@group(0) @binding(4) var<storage,read> ray_allocation:array<u32>;
 // The probes' bins of rays traced beside their fixed rays: 4, 5-8, 9-16,
 // 17-32, 33-64, 65-128, 129 to one fewer than DDGI_MOST_RAYS, and
 // DDGI_MOST_RAYS.
@@ -33,7 +35,7 @@ struct DdgiObservation {
 @compute @workgroup_size(DDGI_TRACE_THREADS)
 fn observe(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
  let id=ddgi_group_probe(group)*DDGI_TRACE_THREADS+lane;
- if id>=volume.rays {
+ if id>=ray_allocation[DDGI_ALLOCATION_RAYS] {
   return;
  }
  let entry=ddgi_unpack_ray_entry(textureLoad(ray_list,ddgi_ray_texel(id),0).xy);

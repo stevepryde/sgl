@@ -29,14 +29,26 @@
 // darkens a probe that sees back faces rather than brightening it. The
 // fifth is the depth map's alone: the relocation takes such a hit at
 // Wicked's 0.9 (common.wgsl's ddgi_ray_keep_depth, #954).
-// Changed: each ray's random numbers are seeded by its slot, its probe and
-// its index among the probe's rays, where Wicked seeds them by the ray's
-// place in the frame's list (`rng.init(DTid.xx, ...)`, 4323a33 47), which
-// its atomic allocation orders differently on every run, so the same
-// frames lit the probes differently (D-85).
+// Changed: each ray's random numbers are seeded by its probe and its index
+// among the probe's rays (ddgi_ray_seed), where Wicked seeds them by the
+// ray's place in the frame's list (`rng.init(DTid.xx, ...)`, 4323a33 47),
+// which its atomic allocation orders differently on every run, so the same
+// frames lit the probes differently (D-85). Changed: a ray's result is at
+// its place in the frame's list, which holds each probe's rays one after
+// another (allocate.wgsl's list), where Wicked's is at its probe's slot of
+// DDGI_RAYCOUNT rays.
 @group(3) @binding(0) var<uniform> volume:DdgiVolume;
 @group(3) @binding(1) var ray_list:texture_2d<u32>;
 @group(3) @binding(2) var ray_results:texture_storage_2d<rgba32uint,write>;
+// The allocation's buffer, its words as they stand after the allocation:
+// the rays the frame traces (DDGI_ALLOCATION_RAYS).
+@group(3) @binding(3) var<storage,read> ray_allocation:array<u32>;
+// A number no other ray of the frame's shares, which seeds its random
+// numbers: ray `ray` of probe `probe`, each probe's `max_rays` and its
+// fixed rays apart, whatever its place in the frame's list.
+fn ddgi_ray_seed(probe:u32,ray:u32,max_rays:u32)->u32 {
+ return probe*(max_rays+DDGI_FIXED_RAYS_PER_FRAME)+ray;
+}
 // Wicked's RNG: xoroshiro64*, seeded through Thomas Wang's hash.
 struct DdgiRng {
  s:vec2<u32>,
@@ -87,10 +99,9 @@ const DDGI_RAY_SPHERE:f32=12.566370614359172;
 fn ddgi_ray_cone_spread(rays:u32)->f32 {
  return sqrt(DDGI_RAY_SPHERE/f32(max(rays,1u)));
 }
-// A traced ray: where its result goes, the result, and with ray
-// observation what its walks cost (ddgi_trace_ray).
+// A traced ray: the result, and with ray observation what its walks cost
+// (ddgi_trace_ray).
 struct DdgiTraced {
- texel:vec2<u32>,
  ray:DdgiRay,
  fixed:bool,
  // The probe ray's own query, and the visibility query its hit cast.
@@ -107,8 +118,7 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
  let probe_data=textureLoad(dynamic_gi_probes,ddgi_probe_data_pixel(stored,volume.probes),volume.cascade,0);
  let lattice=ddgi_probe_lattice(stored,volume.probes,volume.scroll);
  let probe_pos=ddgi_probe_position(lattice,volume.origin,volume.spacing,probe_data.rgb);
- // Seeded by the ray's own slot, which no other ray of the frame shares.
- var rng=ddgi_rng_init(vec2(0u,ddgi_ray_slot(probe_index,ray_index,volume.max_rays)),volume.frame);
+ var rng=ddgi_rng_init(vec2(0u,ddgi_ray_seed(probe_index,ray_index,volume.max_rays)),volume.frame);
  // Past its rays, its fixed rays, unrotated, which classify it and bring
  // no light: this turn's of its cycle, or all of them where the turn
  // traces a whole cycle's (DDGI_FIXED_CYCLE).
@@ -146,16 +156,16 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
   }
  }
  let visibility=SceneRayWalks(scene_ray_walks.queries-nearest.queries,scene_ray_walks.visits-nearest.visits,scene_ray_walks.exhausted-nearest.exhausted);
- return DdgiTraced(ddgi_ray_texel(ddgi_ray_slot(probe_index,ray_index,volume.max_rays)),ray,fixed,nearest,visibility);
+ return DdgiTraced(ray,fixed,nearest,visibility);
 }
 @compute @workgroup_size(DDGI_TRACE_THREADS)
 fn trace(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
  let id=ddgi_group_probe(group)*DDGI_TRACE_THREADS+lane;
- if id>=volume.rays {
+ if id>=ray_allocation[DDGI_ALLOCATION_RAYS] {
   return;
  }
  let traced=ddgi_trace_ray(id);
- textureStore(ray_results,traced.texel,ddgi_pack_ray(traced.ray));
+ textureStore(ray_results,ddgi_ray_texel(id),ddgi_pack_ray(traced.ray));
 }
 // A query's cost in a word of ray_costs (DDGI_COST_*).
 fn ddgi_pack_ray_cost(walks:SceneRayWalks,fixed:bool,hit:bool)->u32 {
@@ -174,11 +184,11 @@ fn ddgi_pack_ray_cost(walks:SceneRayWalks,fixed:bool,hit:bool)->u32 {
 @compute @workgroup_size(DDGI_TRACE_THREADS)
 fn trace_observed(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
  let id=ddgi_group_probe(group)*DDGI_TRACE_THREADS+lane;
- if id>=volume.rays {
+ if id>=ray_allocation[DDGI_ALLOCATION_RAYS] {
   return;
  }
  let traced=ddgi_trace_ray(id);
- textureStore(ray_results,traced.texel,ddgi_pack_ray(traced.ray));
+ textureStore(ray_results,ddgi_ray_texel(id),ddgi_pack_ray(traced.ray));
  let hit=ddgi_ray_hit(traced.ray);
  textureStore(ray_costs,ddgi_ray_texel(id),vec4(ddgi_pack_ray_cost(traced.nearest,traced.fixed,hit),ddgi_pack_ray_cost(traced.visibility,false,false),0u,0u));
 }

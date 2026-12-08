@@ -351,6 +351,40 @@ fn judge(
     lights: &[Light],
     decals: &[Decal],
 ) {
+    let samples = samples(random, camera, lights, decals);
+    judge_samples(
+        (device, queue),
+        camera,
+        (lights, decals),
+        (&samples, None),
+        |clusters, scene| {
+            clusters.cluster(
+                device,
+                queue,
+                &scene.lights,
+                true,
+                &scene.decals,
+                camera.view,
+                camera.projection,
+                camera.screen,
+                CAMERA_CLUSTERS,
+            );
+        },
+    );
+}
+
+/// Lists `lights` and `decals` in clusters `build` makes of a scene that
+/// holds them, and checks that each of `samples` finds through the
+/// shader's lookup, seen from `camera`, every light that reaches it and
+/// every decal that holds it; beyond the box `beyond`, only those that
+/// reach the box too.
+fn judge_samples(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    camera: &Camera,
+    (lights, decals): (&[Light], &[Decal]),
+    (samples, beyond): (&[(Vec3, [f32; 2])], Option<&BoxVolume>),
+    build: impl FnOnce(&mut Clusters, &Scene),
+) {
     let mut scene = Scene::new(device, queue);
     let ids: Vec<_> = lights
         .iter()
@@ -370,29 +404,20 @@ fn judge(
         })
         .collect();
     let mut clusters = Clusters::new(device, "judged clusters");
-    clusters.cluster(
-        device,
-        queue,
-        &scene.lights,
-        true,
-        &scene.decals,
-        camera.view,
-        camera.projection,
-        camera.screen,
-        CAMERA_CLUSTERS,
-    );
-    let samples = samples(random, camera, lights, decals);
-    let ranges = look_up(device, queue, camera, &clusters, &samples);
+    build(&mut clusters, &scene);
+    let ranges = look_up(device, queue, camera, &clusters, samples);
+    let data = clusters.data();
     let (mut reached, mut covered) = (0, 0);
     for ((point, pixel), [first, live, baked, decal_count]) in samples.iter().zip(ranges) {
         let first = first as usize;
         let live_end = first + live as usize;
         let baked_end = live_end + baked as usize;
-        let live_lights = &clusters.data[first..live_end];
-        let baked_lights = &clusters.data[live_end..baked_end];
-        let listed_decals = &clusters.data[baked_end..baked_end + decal_count as usize];
+        let live_lights = &data[first..live_end];
+        let baked_lights = &data[live_end..baked_end];
+        let listed_decals = &data[baked_end..baked_end + decal_count as usize];
+        let outside = beyond.filter(|bounds| point.clamp(bounds.min, bounds.max) != *point);
         for (light, id) in lights.iter().zip(&ids) {
-            if !reaches(light, *point) {
+            if !reaches(light, *point) || outside.is_some_and(|bounds| !bounds.reaches(light)) {
                 continue;
             }
             reached += 1;
@@ -409,7 +434,8 @@ fn judge(
             );
         }
         for (decal, id) in decals.iter().zip(&decal_ids) {
-            if !inside(decal, *point) {
+            if !inside(decal, *point) || outside.is_some_and(|bounds| !bounds.overlaps_decal(decal))
+            {
                 continue;
             }
             covered += 1;
@@ -640,8 +666,9 @@ fn a_full_cluster_keeps_its_live_lights_then_its_baked_lights() {
     pairs.extend((0..3).map(|light| (0, (most + light) | BAKED)));
     pairs.extend((0..2).map(|decal| (0, decal | DECAL)));
     pairs.push((1, 9 | DECAL));
-    let (mut cursor, mut data) = (Vec::new(), Vec::new());
-    pack(2, &pairs, &mut cursor, &mut data);
+    let (mut cursor, mut words) = (Vec::new(), Vec::new());
+    pack(2, &pairs, &mut cursor, &mut words);
+    let data = &words[GRID_WORDS..];
     let header = |cluster: usize| &data[cluster * CLUSTER_HEADER_WORDS..][..CLUSTER_HEADER_WORDS];
     assert_eq!(header(0)[1..], [most - 2, 2, 0]);
     assert_eq!(header(1)[1..], [1, 0, 1]);
@@ -652,4 +679,130 @@ fn a_full_cluster_keeps_its_live_lights_then_its_baked_lights() {
     let next = header(1)[0] as usize;
     assert_eq!(next, first + CLUSTER_MOST_ITEMS);
     assert_eq!(data[next..], [7, 9]);
+}
+
+// Plausible defects: a cell the CPU's grid and the shader's lookup place
+// differently, at a face or along an axis; a decal whose turned box
+// overlaps a cell its separating-axis test leaves out; a light or decal
+// that reaches the box but not the cluster a point outside it takes. The
+// oracle is the brute-force distance, angle and containment test of
+// `judge`, at points inside the cascades' box (on cell faces and corners
+// too), and outside it. A dynamic GI probe ray's hit takes the grid's
+// cluster.
+#[test]
+fn every_light_and_decal_reaching_a_point_is_in_its_world_cell() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let mut random = Random(0x9e37_79b9);
+    // A wide, low box, as cascades about a camera are, and a thin one.
+    for (label, extent) in [
+        (
+            "wide box",
+            BoxVolume {
+                min: Vec3::new(-48., -6., -40.),
+                max: Vec3::new(48., 18., 40.),
+            },
+        ),
+        (
+            "thin box",
+            BoxVolume {
+                min: Vec3::new(-20., 0., -3.),
+                max: Vec3::new(20., 0.5, 3.),
+            },
+        ),
+    ] {
+        let center = (extent.min + extent.max) * 0.5;
+        let half = (extent.max - extent.min) * 0.5;
+        let lights: Vec<_> = (0..200)
+            .map(|_| random_light(&mut random, center, half * 1.3))
+            .collect();
+        let decals: Vec<_> = (0..100)
+            .map(|_| random_decal(&mut random, center, half * 1.3))
+            .collect();
+        let world = WorldGrid::over(&extent);
+        assert!(u64::from(world.cells()) <= VOLUME_GRID_CELLS, "{label}");
+        let mut samples = Vec::new();
+        while samples.len() < 4096 {
+            let point = match samples.len() % 4 {
+                // Anywhere about the box, some outside it.
+                0 => {
+                    center
+                        + half
+                            * 1.5
+                            * Vec3::new(
+                                random.range(-1., 1.),
+                                random.range(-1., 1.),
+                                random.range(-1., 1.),
+                            )
+                }
+                // On a cell's face, edge or corner.
+                1 => {
+                    let cell = Vec3::new(random.unit(), random.unit(), random.unit())
+                        * world.dimensions.as_vec3();
+                    world.origin + cell.floor() * world.side
+                }
+                2 => {
+                    let light = &lights[samples.len() % lights.len()];
+                    light.position + random.direction() * light.range * random.unit().sqrt()
+                }
+                _ => point_in(&mut random, &decals[samples.len() % decals.len()]),
+            };
+            samples.push((point, [0.; 2]));
+        }
+        // The lookup reads no view for a world grid.
+        let camera = Camera {
+            label,
+            view: Mat4::IDENTITY,
+            projection: Mat4::IDENTITY,
+            screen: [1, 1],
+        };
+        judge_samples(
+            (&device, &queue),
+            &camera,
+            (&lights, &decals),
+            (&samples, Some(&world.bounds())),
+            |clusters, scene| {
+                clusters.grid(&device, &queue, &scene.lights, true, &scene.decals, &extent);
+            },
+        );
+    }
+}
+
+// Plausible defect: a decal's box against a cell's box decided by its
+// bounding sphere or its axis-aligned bounds, which list a turned flat
+// marking in cells it never touches, or a separating-axis test that drops
+// a cell it does touch. Oracle: containment of points sampled densely
+// through the decal's box: a cell holding one overlaps; a cell the decal's
+// box, a 0.05 m marking turned 45 degrees, passes well clear of does not.
+#[test]
+fn a_turned_flat_decal_overlaps_only_the_cells_it_crosses() {
+    let marking = decal(
+        Vec3::new(0.5, 0.5, 0.5),
+        Quat::from_rotation_y(std::f32::consts::FRAC_PI_4),
+        Vec3::new(4., 0.05, 0.4),
+    );
+    let unit = |x: f32, y: f32, z: f32| BoxVolume {
+        min: Vec3::new(x, y, z),
+        max: Vec3::new(x + 1., y + 1., z + 1.),
+    };
+    let mut random = Random(7);
+    for _ in 0..2000 {
+        let point = point_in(&mut random, &marking);
+        let floor = point.floor();
+        assert!(
+            unit(floor.x, floor.y, floor.z).overlaps_decal(&marking),
+            "{point} is in the decal"
+        );
+    }
+    // Above and below its plane, and beside it across its width, which its
+    // bounding sphere reaches and its axis-aligned bounds cover.
+    for cell in [
+        unit(0., 1., 0.),
+        unit(0., -1., 0.),
+        unit(1., 0., 1.),
+        unit(-1., 0., -1.),
+    ] {
+        assert!(!cell.overlaps_decal(&marking), "{cell:?}");
+    }
 }

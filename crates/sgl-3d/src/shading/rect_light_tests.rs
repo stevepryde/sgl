@@ -505,3 +505,129 @@ fn a_diffuse_only_rect_lights_a_coated_base_whole() {
         );
     }
 }
+
+// Plausible defect: a probe hit's diffuse-only light (surface_direct_diffuse,
+// which surface_ray.wgsl's probe_hit_light takes) drifting from the light
+// every receiver takes at LightSample.specular 0 (surface_direct_light):
+// a rectangle's form factor, horizon clip or micro-shadow, a transmitted
+// lobe or a layer's dimming taken differently. The oracle is
+// surface_direct_light itself, which the probe hit's light must equal
+// exactly, over rectangle and point lights, both sides of a transmitting
+// surface, coats, sheens and occlusion.
+#[test]
+fn a_diffuse_only_light_is_the_direct_light_without_its_specular() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let lights = [
+        rect(Vec3::new(0., 3., 0.), Vec3::NEG_Y, Vec3::X, 2., 0.5),
+        rect(
+            Vec3::new(0.4, 2.5, -0.3),
+            Vec3::new(0.3, -1., 0.2),
+            Vec3::new(0.1, 0.2, 1.),
+            4.,
+            0.3,
+        ),
+        rect(
+            Vec3::new(0., 1.2, 0.),
+            Vec3::new(0., -1., 0.1),
+            Vec3::Z,
+            3.,
+            3.,
+        ),
+        Light {
+            position: Vec3::new(-0.5, 2., 0.4),
+            shape: LightShape::Point { radius: 0.2 },
+            intensity: 40.,
+            range: 100.,
+            casts_shadow: false,
+            ..Default::default()
+        },
+    ];
+    let mut scene = Scene::new(&device, &queue);
+    for light in lights {
+        scene.add_light(&device, &queue, light).unwrap();
+    }
+    let mut cases: Vec<[[f32; 4]; 5]> = Vec::new();
+    for light in 0..lights.len() {
+        for position in [Vec3::ZERO, Vec3::new(1.5, 0., 0.8)] {
+            // Facing the lights, tilted toward their horizon, and away from
+            // them.
+            for normal in [
+                Vec3::Y,
+                tilted(DVec3::Y, DVec3::new(1., 0., 0.3), 1.2).as_vec3(),
+                Vec3::NEG_Y,
+            ] {
+                let view = tilted(normal.as_dvec3(), DVec3::new(-0.4, 0., 1.), 0.6).as_vec3();
+                for (coat, transmitted, occlusion, sheen) in [
+                    (0., 0., 1., 0.),
+                    (1., 0., 0.5, 0.),
+                    (0., 0.8, 1., 0.),
+                    (1., 0.8, 0.5, 0.6),
+                    (0., 0., 0.7, 0.6),
+                ] {
+                    cases.push([
+                        normal.extend(0.6).to_array(),
+                        view.extend(0.3).to_array(),
+                        position.extend(light as f32).to_array(),
+                        [0.04, 0.8, coat, 0.05],
+                        [transmitted, occlusion, sheen, 0.],
+                    ]);
+                }
+            }
+        }
+    }
+    let observation = r#"
+struct Case { n:vec4<f32>,v:vec4<f32>,p:vec4<f32>,f:vec4<f32>,t:vec4<f32> }
+@group(0) @binding(3) var<storage,read> cases:array<Case>;
+@group(0) @binding(4) var<storage,read_write> result:array<vec4<f32>>;
+@compute @workgroup_size(64) fn observe(@builtin(global_invocation_id) id:vec3<u32>) {
+ if id.x>=arrayLength(&cases) { return; }
+ let c=cases[id.x];
+ var surface:Surface;
+ surface.position=c.p.xyz;
+ surface.normal=c.n.xyz;
+ surface.geometry_normal=c.n.xyz;
+ surface.coat_normal=c.n.xyz;
+ surface.view=c.v.xyz;
+ surface.roughness=c.n.w;
+ surface.coat=c.f.z;
+ surface.coat_roughness=c.v.w;
+ surface.dielectric_f0=vec3(c.f.x);
+ surface.specular=1.;
+ surface.occlusion=c.t.y;
+ surface.sheen=vec3(c.t.z);
+ surface.sheen_roughness=.5;
+ surface.base=vec4(vec3(c.f.y),1.);
+ surface.diffuse_transmission=c.t.x;
+ surface.diffuse_transmission_color=vec3(1.);
+ let reflectance=surface_reflectance(surface,surface_dfg(specular_nv(surface.normal,surface.view),surface.roughness));
+ var light=scene_light_sample(u32(c.p.w),c.p.xyz,c.n.xyz,c.n.xyz,c.n.xyz,vec2(0.),SHADOW_RECEIVER_PROBE_HIT,surface_transmits(surface),c.p.xyz,0.,vec3(0.),vec3(0.));
+ light.specular=0.;
+ result[2u*id.x]=vec4(surface_direct_diffuse(surface,reflectance,light),0.);
+ result[2u*id.x+1u]=vec4(surface_direct_light(surface,reflectance,light),0.);
+}
+"#;
+    let rows = crate::test_support::observe_surface(
+        &device,
+        &queue,
+        &scene,
+        bytemuck::cast_slice(&cases),
+        observation,
+        cases.len().div_ceil(64) as u32,
+        2 * cases.len(),
+    );
+    let mut lit = 0;
+    for (case, pair) in cases.iter().zip(rows.chunks(2)) {
+        let (diffuse, direct) = (pair[0], pair[1]);
+        assert_eq!(
+            diffuse.map(f32::to_bits),
+            direct.map(f32::to_bits),
+            "{case:?}: {diffuse:?} against {direct:?}"
+        );
+        lit += usize::from(direct[1] > 0.);
+    }
+    // Most cases face a light or pass one's light through, so the
+    // comparison is not of zeros.
+    assert!(lit >= cases.len() / 2, "only {lit} of {} lit", cases.len());
+}

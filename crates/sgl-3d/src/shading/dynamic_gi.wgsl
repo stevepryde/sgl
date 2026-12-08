@@ -70,7 +70,8 @@ const DDGI_DEPTH_TEXELS:u32=18u;
 // The data region's slabs to a row: the depth region's width over the
 // lattice's columns.
 const DDGI_DATA_SLABS:u32=18u;
-// Texels to a row of the dynamic GI stage's ray list and ray results.
+// Texels to a row of the dynamic GI stage's ray list and ray results,
+// which hold the frame's rays one after another.
 const DDGI_RAY_ROW:u32=2048u;
 // The most rays a probe traces a frame at any quality, which bounds every
 // loop over a probe's rays whatever the volume says.
@@ -142,13 +143,8 @@ fn ddgi_probe_data_pixel(coord:vec3<u32>,probes:vec3<u32>)->vec2<u32> {
  let row=probes.z*DDGI_DEPTH_TEXELS+(probes.z+1u)/2u*DDGI_COLOR_TEXELS+coord.z/DDGI_DATA_SLABS;
  return vec2((coord.z%DDGI_DATA_SLABS)*probes.x*probes.y+ddgi_probe_column(coord,probes),row);
 }
-// Ray `ray` of probe `probe` among all the probes' rays, each probe's
-// `max_rays` and then its fixed rays.
-fn ddgi_ray_slot(probe:u32,ray:u32,max_rays:u32)->u32 {
- return probe*(max_rays+DDGI_FIXED_RAYS_PER_FRAME)+ray;
-}
-// The texel of the ray list and ray results that holds ray `ray` of all
-// the probes' rays.
+// The texel of the ray list and ray results that holds ray `ray` of the
+// frame's.
 fn ddgi_ray_texel(ray:u32)->vec2<u32> {
  return vec2(ray%DDGI_RAY_ROW,ray/DDGI_RAY_ROW);
 }

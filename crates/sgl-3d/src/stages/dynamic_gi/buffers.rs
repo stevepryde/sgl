@@ -24,16 +24,15 @@ pub(super) struct VolumeUniform {
     pub frustum: [[f32; 4]; 6],
     pub eye: [f32; 3],
     pub frame: u32,
-    pub rays: u32,
     pub budget: u32,
-    pub traced: u32,
-    pub carried: u32,
+    pub moving_count: u32,
+    pub changed: u32,
+    /// WGSL aligns each `vec3` to 16 bytes.
+    pub padding_changed: u32,
     pub scroll: [u32; 3],
     pub cascade: u32,
     pub scrolled: [i32; 3],
-    pub moving_count: u32,
-    pub changed: u32,
-    pub padding_changed: [u32; 3],
+    pub padding_scrolled: u32,
     pub settled: [u32; crate::DYNAMIC_GI_MAX_CASCADES],
 }
 
@@ -56,11 +55,13 @@ pub(super) const MOST_MOVING_BOUNDS: u32 = 256;
 /// trace's indirect dispatch and ray count, the blends' dispatch and the
 /// count of probes that trace, the starting probes' words and rays, whether
 /// the volume paused, the stride the frame's periods take, the rays the
-/// turns and the shortened turns may take, the rays of its budget the frame
-/// left, whether it has settled, the blended probes' requests under each
-/// stride and the starting probes' bins; then, past this, each
-/// block of `CLAIM_THREADS` probes' claims (`allocation_bytes`). The trace
-/// and the blends read the counts in the volume's uniform.
+/// turns and the shortened turns may take, whether it has settled, the
+/// blended probes' requests under each stride and the starting probes'
+/// bins, which end on the claims' four-word alignment; then, past this, each
+/// block of `CLAIM_THREADS` probes' claims, and after them each block's
+/// rays in the list (`allocation_bytes`). The trace, the blends and
+/// the observation read the counts from it (`DDGI_ALLOCATION_RAYS`,
+/// `DDGI_ALLOCATION_TRACED`).
 #[repr(C)]
 pub(super) struct Allocation {
     pub groups: [u32; 3],
@@ -75,26 +76,25 @@ pub(super) struct Allocation {
     pub stride: u32,
     pub turn_room: u32,
     pub spare: u32,
-    pub left: u32,
     pub settled: u32,
     pub demand: [u32; STRIDES as usize],
     pub bins: [u32; RAMP_BINS as usize],
-    /// To the claims' four-word alignment.
-    pub padding_claims: [u32; 3],
 }
+#[cfg(test)]
 pub(super) const ALLOCATION_RAYS: u64 = std::mem::offset_of!(Allocation, rays) as u64;
 pub(super) const ALLOCATION_BLEND_GROUPS: u64 =
     std::mem::offset_of!(Allocation, blend_groups) as u64;
+#[cfg(any(test, feature = "diagnostics"))]
 pub(super) const ALLOCATION_TRACED: u64 = std::mem::offset_of!(Allocation, traced) as u64;
-pub(super) const ALLOCATION_LEFT: u64 = std::mem::offset_of!(Allocation, left) as u64;
 pub(super) const ALLOCATION_SETTLED: u64 = std::mem::offset_of!(Allocation, settled) as u64;
 /// Probes to a block of the claim, each workgroup's (`DDGI_CLAIM_THREADS`).
 pub(super) const CLAIM_THREADS: u32 = 256;
 
-/// The allocation's buffer for `probes` probes: its counts and each
-/// block's claims in each pool, four words.
+/// The allocation's buffer for `probes` probes: its counts, each block's
+/// claims in each pool, and each block's rays in the list and probes that
+/// trace them, four words each.
 pub(super) fn allocation_bytes(probes: u64) -> u64 {
-    std::mem::size_of::<Allocation>() as u64 + probes.div_ceil(u64::from(CLAIM_THREADS)) * 16
+    std::mem::size_of::<Allocation>() as u64 + probes.div_ceil(u64::from(CLAIM_THREADS)) * 32
 }
 
 /// `DdgiConvergence` in common.wgsl: the frame's sums of the active probes'
@@ -125,9 +125,9 @@ const FIXED_RAYS: u32 = 32;
 /// A probe traces its other rays in buckets of this many
 /// (`DDGI_RAY_BUCKET_COUNT`).
 const RAY_BUCKET_COUNT: u32 = 4;
-// Every tier's probe slots (`ray_stride`) hold the turn that traces all of a
-// probe's fixed rays and at least a bucket of its others (`ddgi_turn_rays`);
-// fewer would write that turn's rays into the next probe's slots.
+// Every tier's most rays a probe traces a turn (`ray_stride`) hold the turn
+// that traces all of a probe's fixed rays and at least a bucket of its
+// others (`ddgi_turn_rays`); fewer would cut that turn's rays.
 const _: () = {
     use crate::settings::DynamicGiQuality;
     let tiers = [
@@ -155,7 +155,8 @@ const _: () = {
 pub(super) const BUDGET_PROBES: u32 = 128;
 
 /// The frame's most rays, fixed rays included, at the tier's `max_rays`,
-/// which the scene's cascades share: a cascade's ray list holds them.
+/// which the scene's cascades share: a cascade's ray list and ray results
+/// hold them (`volume::ray_texels`).
 pub(super) fn budget(max_rays: u32) -> u32 {
     max_rays * BUDGET_PROBES
 }
@@ -164,14 +165,16 @@ pub(super) fn budget(max_rays: u32) -> u32 {
 /// other cascade takes: half of it the finest's, half of what remains each
 /// coarser one's, and the last's the same as the one before it, so they sum
 /// to the budget and one cascade alone has all of it. A cascade also takes
-/// what the coarser ones left of theirs (`VolumeUniform::carried`), so the
-/// finest, about the camera, has the most and none waits on another.
+/// what the coarser ones left of theirs (the stack's ledger, `LEDGER_BYTES`),
+/// so the finest, about the camera, has the most and none waits on another.
 pub(super) fn budget_part(max_rays: u32, cascade: usize, count: usize) -> u32 {
     budget(max_rays) >> (cascade + 1).min(count - 1)
 }
-pub(super) const UNIFORM_RAYS: u64 = std::mem::offset_of!(VolumeUniform, rays) as u64;
-pub(super) const UNIFORM_TRACED: u64 = std::mem::offset_of!(VolumeUniform, traced) as u64;
-pub(super) const UNIFORM_CARRIED: u64 = std::mem::offset_of!(VolumeUniform, carried) as u64;
+/// The stack's ledger (`ledger` in allocate.wgsl): a word for each cascade,
+/// the rays of its budget its allocation left, which the next finer
+/// cascade's takes, and one past the coarsest that nothing writes and that
+/// stays 0.
+pub(super) const LEDGER_BYTES: u64 = 4 * (crate::DYNAMIC_GI_MAX_CASCADES as u64 + 1);
 pub(super) const UNIFORM_SETTLED: u64 = std::mem::offset_of!(VolumeUniform, settled) as u64;
 
 /// The layouts this module mirrors.
@@ -194,15 +197,12 @@ pub(super) fn mirrors() -> Vec<crate::shading::layout_tests::Mirror> {
                 frustum,
                 eye,
                 frame,
-                rays,
                 budget,
-                traced,
-                carried,
+                moving_count,
+                changed,
                 scroll,
                 cascade,
                 scrolled,
-                moving_count,
-                changed,
                 settled,
             ]
         ),
@@ -245,7 +245,6 @@ pub(super) fn mirrors() -> Vec<crate::shading::layout_tests::Mirror> {
                 stride,
                 turn_room,
                 spare,
-                left,
                 settled,
                 demand,
                 bins,
@@ -263,6 +262,16 @@ pub(super) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
             "dynamic_gi_trace",
             "DDGI_GROUP_ROW",
             naga::Literal::U32(GROUP_ROW),
+        ),
+        Constant::new(
+            "dynamic_gi_trace",
+            "DDGI_ALLOCATION_RAYS",
+            naga::Literal::U32((ALLOCATION_RAYS / 4) as u32),
+        ),
+        Constant::new(
+            "dynamic_gi_trace",
+            "DDGI_ALLOCATION_TRACED",
+            naga::Literal::U32((ALLOCATION_TRACED / 4) as u32),
         ),
         Constant::new(
             "dynamic_gi_allocate",

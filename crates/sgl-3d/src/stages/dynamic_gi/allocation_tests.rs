@@ -84,7 +84,9 @@ fn allocate_from(
     let states = vec![state; count as usize];
     let states = storage("probe states", bytemuck::cast_slice(&states));
     let ray_counts = storage("ray counts", &vec![0; count as usize * 4]);
-    let traced_probes = storage("traced probes", &vec![0; count as usize * 4]);
+    let traced_probes = storage("traced probes", &vec![0; count as usize * 8]);
+    // One cascade: nothing carried.
+    let ledger = storage("ledger", &[0; super::buffers::LEDGER_BYTES as usize]);
     let allocation = storage(
         "allocation",
         &vec![0; allocation_bytes(u64::from(count)) as usize],
@@ -118,6 +120,7 @@ fn allocate_from(
             entry(6, traced_probes.as_entire_binding()),
             entry(7, moving_bounds.as_entire_binding()),
             entry(8, convergence.as_entire_binding()),
+            entry(9, ledger.as_entire_binding()),
         ],
     });
     let view = Mat4::from_translation(-eye);
@@ -137,16 +140,14 @@ fn allocate_from(
                 frustum: frustum(projection * view),
                 eye: eye.to_array(),
                 frame,
-                rays: 0,
                 budget: budget(MOST_RAYS),
-                traced: 0,
-                carried: 0,
+                moving_count: 0,
+                changed: 1,
+                padding_changed: 0,
                 scroll: [0; 3],
                 cascade: 0,
                 scrolled: [0; 3],
-                moving_count: 0,
-                changed: 1,
-                padding_changed: [0; 3],
+                padding_scrolled: 0,
                 settled: [1; 4],
             };
             queue.write_buffer(&volume, 0, bytemuck::bytes_of(&uniform));
@@ -165,8 +166,7 @@ fn allocate_from(
                 pass.dispatch_workgroups(x, y, 1);
                 pass.set_pipeline(&pipelines.claim);
                 pass.dispatch_workgroups(x, y, 1);
-                pass.set_pipeline(&pipelines.allocate);
-                let [x, y] = dispatch(count);
+                pass.set_pipeline(&pipelines.list);
                 pass.dispatch_workgroups(x, y, 1);
             }
             queue.submit([encoder.finish()]);

@@ -392,23 +392,21 @@ impl Prepare {
             );
         }
         // The probe rays' hits shade with the lights whose range reaches
-        // the cascades' extent, the box about them all, and the decals that
-        // reach it.
+        // their cell of a grid over the cascades' extent, the box about them
+        // all, and the decals that overlap it.
         let extent = cascades
             .iter()
             .flatten()
             .map(|cascade| (cascade.volume.origin, cascade.volume.end()))
             .reduce(|(min, max), (origin, end)| (min.min(origin), max.max(end)));
         if let Some((min, max)) = extent {
-            let extent = BoxVolume { min, max };
-            views.volume_lists.list(
+            views.volume_lists.grid(
                 device,
                 queue,
                 &scene.lights,
                 effective.local_lights,
-                |light| extent.reaches(light),
                 &scene.decals,
-                |decal| extent.reaches_decal(decal),
+                &BoxVolume { min, max },
             );
         }
         let mask = frame.visibility_mask;

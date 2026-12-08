@@ -403,6 +403,37 @@ fn surface_direct_light(surface:Surface,reflectance:SurfaceReflectance,light:Lig
  }
  return lit*light.radiance;
 }
+// surface_direct_light for a diffuse-only light (LightSample.specular 0),
+// which lights the base whole: its Lambertian lobe coupled to the specular
+// (surface_diffuse_coupling) and micro-shadowed (surface_diffuse_brdf,
+// surface_rect_diffuse), and its transmitted lobe, at the visibilities
+// surface_direct_light takes. At specular 0 surface_direct_light's
+// specular, sheen and coat lobes are all zero and the layers dim nothing,
+// so the two agree, the specular lobes left unevaluated here; a dynamic GI
+// probe hit takes its lights through this (surface_ray.wgsl's
+// probe_hit_light).
+fn surface_direct_diffuse(surface:Surface,reflectance:SurfaceReflectance,light:LightSample)->vec3<f32> {
+ var lit=vec3(0.);
+ let front=light.visibility;
+ if light.rect!=NO_RECT_LIGHT {
+  let rect=lights[light.rect];
+  if front>0. {
+   let form=rect_light_form(rect.position-surface.position,rect.half_width,light_rect_half_height(rect));
+   lit+=surface_rect_diffuse(surface,reflectance,form,light.direction)*front;
+  }
+  if light.transmitted_visibility>0. {
+   lit+=surface_rect_light_transmitted(surface,reflectance,rect,light.direction,0.)*light.transmitted_visibility;
+  }
+  return lit*light.radiance;
+ }
+ if front>0. {
+  lit+=surface_diffuse_brdf(surface,reflectance,light.direction,surface_shadowed_cosine(surface,light.direction))*front;
+ }
+ if light.transmitted_visibility>0. {
+  lit+=surface_transmitted_brdf(surface,reflectance,light.direction,0.)*light.transmitted_visibility;
+ }
+ return lit*light.radiance;
+}
 // What a light whose specular lobes `specular` scales (LightSample.specular)
 // leaves of the base beneath the sheen: the sheen's scaling at the view
 // (SurfaceReflectance.sheen_scaling), as Filament ef1a133 scales the base
@@ -507,9 +538,8 @@ fn surface_diffuse_coupling(surface:Surface,reflectance:SurfaceReflectance,direc
 // the coat's on the coat normal (D-66, D-125), so a lobe a light reaches
 // is shadowed less as the occlusion nears 1, and whole at 1.
 fn surface_direct_brdf(surface:Surface,reflectance:SurfaceReflectance,light_direction:vec3<f32>,size:f32,specular:f32)->vec3<f32> {
- let cosine=clamp(dot(surface.normal,light_direction),0.,1.);
- let shadowed_cosine=cosine*occlusion_micro_shadow(cosine,surface.occlusion);
- var base=reflectance.diffuse/3.14159265359*surface_diffuse_coupling(surface,reflectance,light_direction)*shadowed_cosine;
+ let shadowed_cosine=surface_shadowed_cosine(surface,light_direction);
+ var base=surface_diffuse_brdf(surface,reflectance,light_direction,shadowed_cosine);
  if specular>0. {
   let alphas=pbr_anisotropic_alphas(surface.roughness,surface.anisotropy.w);
   let sized=pbr_sized_light(light_direction,size,reflect(-surface.view,surface.normal),surface.view,alphas);
@@ -533,6 +563,19 @@ fn surface_direct_brdf(surface:Surface,reflectance:SurfaceReflectance,light_dire
   coat=surface.coat*coat_specular*sized.intensity*coat_cosine*occlusion_micro_shadow(coat_cosine,surface.occlusion)*specular;
  }
  return base*surface_coat_dimming(reflectance,specular)+coat;
+}
+// The cosine a light toward `light_direction` lights the base normal at,
+// micro-shadowed by the surface's occlusion (occlusion_micro_shadow), which
+// the diffuse and sheen lobes take.
+fn surface_shadowed_cosine(surface:Surface,light_direction:vec3<f32>)->f32 {
+ let cosine=clamp(dot(surface.normal,light_direction),0.,1.);
+ return cosine*occlusion_micro_shadow(cosine,surface.occlusion);
+}
+// The Lambertian lobe of surface_direct_brdf, coupled to the specular
+// (surface_diffuse_coupling), at `shadowed_cosine`
+// (surface_shadowed_cosine).
+fn surface_diffuse_brdf(surface:Surface,reflectance:SurfaceReflectance,light_direction:vec3<f32>,shadowed_cosine:f32)->vec3<f32> {
+ return reflectance.diffuse/3.14159265359*surface_diffuse_coupling(surface,reflectance,light_direction)*shadowed_cosine;
 }
 // The most specular lobes a rectangle light evaluates: the base's and a
 // coat's.
@@ -561,6 +604,8 @@ fn surface_rect_light(surface:Surface,reflectance:SurfaceReflectance,rect:Light,
  let center=rect.position-surface.position;
  let half_height=light_rect_half_height(rect);
  let form=rect_light_form(center,rect.half_width,half_height);
+ // Its diffuse lobe unshadowed: the micro-shadowing below takes the base's
+ // lobes together.
  var base=reflectance.diffuse*surface_diffuse_coupling(surface,reflectance,center_direction)*ltc_horizon_clip(form,dot(surface.normal,form));
  var coat=vec3(0.);
  // Specular lobes in turn: the base GGX lobe, then a coat's.
@@ -587,6 +632,15 @@ fn surface_rect_light(surface:Surface,reflectance:SurfaceReflectance,rect:Light,
   return base;
  }
  return base*surface_coat_dimming(reflectance,specular)+coat*surface_rect_micro_shadow(surface,form,surface.coat_normal);
+}
+// The diffuse lobe of surface_rect_light alone, for a face of vector form
+// factor `form` (rect_light_form) whose centre lies toward
+// `center_direction`, micro-shadowed as surface_rect_light shadows the
+// base's lobes.
+fn surface_rect_diffuse(surface:Surface,reflectance:SurfaceReflectance,form:vec3<f32>,center_direction:vec3<f32>)->vec3<f32> {
+ var base=reflectance.diffuse*surface_diffuse_coupling(surface,reflectance,center_direction)*ltc_horizon_clip(form,dot(surface.normal,form));
+ base*=surface_rect_micro_shadow(surface,form,surface.normal);
+ return base;
 }
 // The micro-shadowing a surface's occlusion casts (occlusion_micro_shadow)
 // on its lobes about normal `n` under a rectangle of vector form factor
@@ -774,6 +828,12 @@ fn surface_transmitted_ambient(s:Surface,reflectance:SurfaceReflectance,kept:vec
  return s.diffuse_transmission_color*s.diffuse_transmission*surface_volume_transmittance(s)*kept*base_share*(irradiance.open+irradiance.baked);
 }
 fn shade_lit(s:Surface,context:ShadeContext)->Shaded {
+ return shade_lit_reflecting(s,context,surface_reflectance(s,surface_dfg(specular_nv(s.normal,s.view),s.roughness)));
+}
+// shade_lit with the surface's reflectance as surface_reflectance derives
+// it at its view's DFG lookup, which a caller that shades the surface's
+// lights again finds once for both (surface_ray.wgsl's shade_ray_hit).
+fn shade_lit_reflecting(s:Surface,context:ShadeContext,reflectance:SurfaceReflectance)->Shaded {
  let base=s.base;
  let metallic=s.metallic;
  let n=s.normal;
@@ -783,8 +843,7 @@ fn shade_lit(s:Surface,context:ShadeContext)->Shaded {
  let coat_rough=s.coat_roughness;
  let emission=s.emission;
  let v=s.view;
- let dfg=surface_dfg(specular_nv(n,v),rough);
- let reflectance=surface_reflectance(s,dfg);
+ let dfg=reflectance.view_dfg;
  let f0=reflectance.f0;
  let probe_hit=context.receiver==SHADOW_RECEIVER_PROBE_HIT;
  // Every source of indirect irradiance lights the surface by one rule

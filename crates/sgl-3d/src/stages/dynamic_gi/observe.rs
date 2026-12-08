@@ -152,6 +152,14 @@ impl Observer {
                         min_binding_size: None,
                     },
                 ),
+                entry(
+                    4,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
             ],
         });
         let costs_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -373,6 +381,10 @@ impl Observer {
                     wgpu::BindGroupEntry {
                         binding: 3,
                         resource: self.sums.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: buffers.allocation.as_entire_binding(),
                     },
                 ],
             });

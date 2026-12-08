@@ -4,9 +4,15 @@
 //! frame, with decals as Bevy assigns its clustered decals. Probe captures
 //! and world-space ray hits take one cluster holding culled lists, as Wicked
 //! Engine's ray hits loop over the frame's culled lights
-//! (`rtreflectionCS.hlsl`). Every list holds its live lights before its
-//! baked ones, so a receiver with baked lighting stops after the live ones,
-//! and its decals after both.
+//! (`rtreflectionCS.hlsl`). Dynamic GI probe rays' hits take a world-space
+//! grid of cubic cells over the cascades' box (`Clusters::grid`), as
+//! Godot's SDFGI bins the lights its probes' rays take into a world-space
+//! grid about its cascades (`sdfgi_preprocess.glsl`'s light process; practice
+//! only), each cell listing the lights whose range reaches it and the
+//! decals whose box overlaps it, and one more cell after them listing every
+//! one that reaches the box, for a hit outside it. Every list holds its live
+//! lights before its baked ones, so a receiver with baked lighting stops
+//! after the live ones, and its decals after both.
 //!
 //! The grid's configuration ports Bevy 9d12036's `ClusterConfig::FixedZ`
 //! (`crates/bevy_light/src/cluster/mod.rs`), MIT OR Apache-2.0
@@ -20,9 +26,11 @@ use crate::content::identity::Identity;
 use crate::content::light::Light;
 use crate::scene::decals::Decals;
 use crate::scene::lights::Lights;
-use crate::shading::clusters::{CLUSTER_HEADER_WORDS, CLUSTER_MOST_ITEMS, ClusterGrid};
+use crate::shading::clusters::{
+    CLUSTER_HEADER_WORDS, CLUSTER_MOST_ITEMS, CLUSTER_WORLD, ClusterGrid,
+};
 use assign::{Clusterable, Scratch};
-use glam::{Mat4, UVec2, UVec3};
+use glam::{Mat4, UVec2, UVec3, Vec3};
 pub(crate) use volumes::{BoxVolume, ViewVolume};
 
 /// Bevy's `ClusterConfig::FixedZ`: at most `total` clusters, `z_slices` of
@@ -103,16 +111,22 @@ fn clusterables(
     );
 }
 
-/// Writes clusters.wgsl's `Clusters::data` for `cluster_count` clusters
-/// from (cluster, item) `pairs`, which hold every live light's pair before
-/// any baked light's (marked `BAKED`), and those before any decal's (marked
-/// `DECAL`): each cluster's header (its first item, then its live lights',
-/// baked lights' and decals' counts), then the clusters' items, live lights
-/// then baked lights then decals, at most `CLUSTER_MOST_ITEMS` a cluster:
-/// its first pairs. A stable counting sort; `cursor` is its scratch.
-fn pack(cluster_count: usize, pairs: &[(u32, u32)], cursor: &mut Vec<u32>, data: &mut Vec<u32>) {
-    data.clear();
-    data.resize(cluster_count * CLUSTER_HEADER_WORDS, 0);
+/// The words of the grid at the front of a view's clusters buffer.
+const GRID_WORDS: usize = std::mem::size_of::<ClusterGrid>() / 4;
+
+/// Writes clusters.wgsl's `Clusters` for `cluster_count` clusters from
+/// (cluster, item) `pairs`, which hold every live light's pair before any
+/// baked light's (marked `BAKED`), and those before any decal's (marked
+/// `DECAL`): `GRID_WORDS` for the grid, which `Clusters::upload` fills, then
+/// `Clusters::data`, each cluster's header (its first item in `data`, then
+/// its live lights', baked lights' and decals' counts), then the clusters'
+/// items, live lights then baked lights then decals, at most
+/// `CLUSTER_MOST_ITEMS` a cluster: its first pairs. A stable counting sort;
+/// `cursor` is its scratch.
+fn pack(cluster_count: usize, pairs: &[(u32, u32)], cursor: &mut Vec<u32>, words: &mut Vec<u32>) {
+    words.clear();
+    words.resize(GRID_WORDS + cluster_count * CLUSTER_HEADER_WORDS, 0);
+    let data = &mut words[GRID_WORDS..];
     for &(cluster, item) in pairs {
         let header = &mut data[cluster as usize * CLUSTER_HEADER_WORDS..][..CLUSTER_HEADER_WORDS];
         if (header[1] + header[2] + header[3]) as usize == CLUSTER_MOST_ITEMS {
@@ -132,7 +146,8 @@ fn pack(cluster_count: usize, pairs: &[(u32, u32)], cursor: &mut Vec<u32>, data:
         cursor.push(offset);
         offset += cluster[1] + cluster[2] + cluster[3];
     }
-    data.resize(offset as usize, 0);
+    words.resize(GRID_WORDS + offset as usize, 0);
+    let data = &mut words[GRID_WORDS..];
     for &(cluster, item) in pairs {
         let header = &data[cluster as usize * CLUSTER_HEADER_WORDS..][..CLUSTER_HEADER_WORDS];
         let end = header[0] + header[1] + header[2] + header[3];
@@ -145,12 +160,19 @@ fn pack(cluster_count: usize, pairs: &[(u32, u32)], cursor: &mut Vec<u32>, data:
     }
 }
 
-/// One view's clusters on the GPU: its grid and `data`, as clusters.wgsl's
-/// `Clusters` holds them. The buffer grows as the lists do.
+/// The most cells of the dynamic GI probe rays' grid (`Clusters::grid`),
+/// 16 × 8 × 16 over a box twice as wide as it is high, besides the one for a
+/// hit outside it.
+pub(crate) const VOLUME_GRID_CELLS: u64 = 2048;
+
+/// One view's clusters on the GPU: its grid and its data, as clusters.wgsl's
+/// `Clusters` holds them, uploaded together. The buffer grows as the lists
+/// do.
 pub(crate) struct Clusters {
     label: &'static str,
     buffer: wgpu::Buffer,
-    data: Vec<u32>,
+    /// `GRID_WORDS` of the grid, then `Clusters::data` (`pack`).
+    words: Vec<u32>,
     scratch: Scratch,
 }
 
@@ -159,7 +181,7 @@ impl Clusters {
         Self {
             label,
             buffer: clusters_buffer(device, label, GRID_BYTES + 16),
-            data: Vec::new(),
+            words: Vec::new(),
             scratch: Scratch::default(),
         }
     }
@@ -199,7 +221,7 @@ impl Clusters {
             (x * y * z) as usize,
             &scratch.pairs,
             &mut scratch.cursor,
-            &mut self.data,
+            &mut self.words,
         );
         self.upload(device, queue, grid);
     }
@@ -232,12 +254,69 @@ impl Clusters {
                 scratch.pairs.push((0, object.index));
             }
         }
-        pack(1, &scratch.pairs, &mut scratch.cursor, &mut self.data);
+        pack(1, &scratch.pairs, &mut scratch.cursor, &mut self.words);
         self.upload(device, queue, ClusterGrid::LIST);
     }
 
+    /// A world-space grid of cubic cells over `extent` (`WorldGrid`),
+    /// listing in each cell the scene's lights, when `lights_enabled`, whose
+    /// range reaches it and its decals whose box overlaps it, and in one
+    /// more cell after them every one that reaches the cells' box, which a
+    /// point outside it takes; and uploads it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn grid(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        lights: &Lights,
+        lights_enabled: bool,
+        decals: &Decals,
+        extent: &BoxVolume,
+    ) {
+        let world = WorldGrid::over(extent);
+        let cells = world.cells();
+        let scratch = &mut self.scratch;
+        clusterables(lights, lights_enabled, decals, &mut scratch.objects);
+        scratch.pairs.clear();
+        for object in &scratch.objects {
+            let index = (object.index & !KIND) as usize;
+            let reach = if object.index & DECAL == 0 {
+                Reach::Light(lights.slots.at(index).unwrap())
+            } else {
+                Reach::Decal(decals.slots.at(index).unwrap())
+            };
+            let reaches = |cell: &BoxVolume| match reach {
+                Reach::Light(light) => cell.reaches(light),
+                Reach::Decal(decal) => cell.overlaps_decal(decal),
+            };
+            if !reaches(&world.bounds()) {
+                continue;
+            }
+            scratch.pairs.push((cells, object.index));
+            let (low, high) = world.span(&reach.bounds());
+            for z in low.z..=high.z {
+                for y in low.y..=high.y {
+                    for x in low.x..=high.x {
+                        let cell = UVec3::new(x, y, z);
+                        if reaches(&world.cell(cell)) {
+                            scratch.pairs.push((world.index(cell), object.index));
+                        }
+                    }
+                }
+            }
+        }
+        pack(
+            cells as usize + 1,
+            &scratch.pairs,
+            &mut scratch.cursor,
+            &mut self.words,
+        );
+        self.upload(device, queue, world.uniform());
+    }
+
+    /// Uploads the grid and the data `pack` left in `words` in one write.
     fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: ClusterGrid) {
-        let bytes = GRID_BYTES + 4 * self.data.len() as u64;
+        let bytes = 4 * self.words.len() as u64;
         if bytes > self.buffer.size() {
             let limits = device.limits();
             let limit = limits
@@ -249,21 +328,134 @@ impl Clusters {
             let size = bytes.next_power_of_two().min(limit & !3);
             self.buffer = clusters_buffer(device, self.label, size);
         }
-        let room = ((self.buffer.size() - GRID_BYTES) / 4) as usize;
-        self.data.truncate(room);
-        crate::counters::write_buffer(queue, &self.buffer, 0, bytemuck::bytes_of(&grid));
-        if !self.data.is_empty() {
-            crate::counters::write_buffer(
-                queue,
-                &self.buffer,
-                GRID_BYTES,
-                bytemuck::cast_slice(&self.data),
-            );
-        }
+        self.words.truncate((self.buffer.size() / 4) as usize);
+        self.words[..GRID_WORDS].copy_from_slice(bytemuck::cast_slice(bytemuck::bytes_of(&grid)));
+        crate::counters::write_buffer(queue, &self.buffer, 0, bytemuck::cast_slice(&self.words));
+    }
+
+    /// `Clusters::data` as the last upload wrote it.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn data(&self) -> &[u32] {
+        &self.words[GRID_WORDS..]
     }
 }
 
 const GRID_BYTES: u64 = std::mem::size_of::<ClusterGrid>() as u64;
+
+/// A light's range or a decal's box, as `Clusters::grid` places it.
+#[derive(Clone, Copy)]
+enum Reach<'a> {
+    Light(&'a Light),
+    Decal(&'a Decal),
+}
+
+impl Reach<'_> {
+    /// The box about it.
+    fn bounds(self) -> BoxVolume {
+        match self {
+            Self::Light(light) => BoxVolume {
+                min: light.position - light.range,
+                max: light.position + light.range,
+            },
+            Self::Decal(decal) => BoxVolume::about_decal(decal),
+        }
+    }
+}
+
+/// A world-space grid of cubic cells over a box, at most `VOLUME_GRID_CELLS`
+/// of them: from `origin`, `dimensions` cells of side `side` along each
+/// axis, which cover the box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WorldGrid {
+    pub origin: Vec3,
+    pub side: f32,
+    pub dimensions: UVec3,
+}
+
+impl WorldGrid {
+    /// The grid of the least side whose cells over `extent` number at most
+    /// `VOLUME_GRID_CELLS`, its cells as near to cubes of equal volume as
+    /// whole cells along each axis allow.
+    pub fn over(extent: &BoxVolume) -> Self {
+        let size = (extent.max - extent.min).max(Vec3::ZERO);
+        let count = |side: f32| (size / side).ceil().max(Vec3::ONE).as_uvec3();
+        let cells = |side: f32| {
+            let [x, y, z] = count(side).to_array().map(u64::from);
+            x * y * z
+        };
+        // Bisect the side between one under which a cell along the longest
+        // axis alone passes the most, and the longest, one cell. Each step
+        // halves the interval; 32 resolve it to f32's precision.
+        let longest = size.max_element().max(f32::MIN_POSITIVE);
+        let (mut low, mut high) = (longest / VOLUME_GRID_CELLS as f32 / 2., longest);
+        for _ in 0..32 {
+            let middle = 0.5 * (low + high);
+            if cells(middle) <= VOLUME_GRID_CELLS {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        Self {
+            origin: extent.min,
+            side: high,
+            dimensions: count(high),
+        }
+    }
+
+    /// Its cells, which `pack` follows with one for a point outside them.
+    pub fn cells(&self) -> u32 {
+        self.dimensions.element_product()
+    }
+
+    /// The box its cells cover.
+    pub fn bounds(&self) -> BoxVolume {
+        BoxVolume {
+            min: self.origin,
+            max: self.origin + self.dimensions.as_vec3() * self.side,
+        }
+    }
+
+    /// Cell `cell`'s box, grown by a thousandth of its side, so a point the
+    /// shader's rounding places in it at its face is within it here.
+    pub fn cell(&self, cell: UVec3) -> BoxVolume {
+        let min = self.origin + cell.as_vec3() * self.side;
+        BoxVolume {
+            min,
+            max: min + self.side,
+        }
+        .grown(self.side * 1e-3)
+    }
+
+    /// The first and last cells on each axis that `reach` overlaps, within
+    /// the grid.
+    pub fn span(&self, reach: &BoxVolume) -> (UVec3, UVec3) {
+        let last = self.dimensions - 1;
+        let at = |point: Vec3| {
+            ((point - self.origin) / self.side)
+                .floor()
+                .max(Vec3::ZERO)
+                .as_uvec3()
+                .min(last)
+        };
+        (at(reach.min), at(reach.max))
+    }
+
+    /// Cell `cell`'s index, x fastest (clusters.wgsl's cluster_index).
+    pub fn index(&self, cell: UVec3) -> u32 {
+        (cell.z * self.dimensions.y + cell.y) * self.dimensions.x + cell.x
+    }
+
+    /// The grid as clusters.wgsl's lookup takes it: the cells' origin and
+    /// one over their side in its factors.
+    pub fn uniform(&self) -> ClusterGrid {
+        ClusterGrid {
+            dimensions: self.dimensions.to_array(),
+            kind: CLUSTER_WORLD,
+            factors: [self.origin.x, self.origin.y, self.origin.z, 1. / self.side],
+        }
+    }
+}
 
 fn clusters_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
     crate::counters::buffer(

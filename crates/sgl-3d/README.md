@@ -3830,14 +3830,14 @@ Placement:
   fewer rays. Until a probe has started it lights nothing, and the
   surfaces about it keep their other indirect light. Wicked starts every
   probe in one frame, a hitch on a large volume.
-- Memory is about 9 KB a probe at High (7 KB at Low): its irradiance and
-  depth maps, its share of the frame's ray results and the blends'
-  history; and a ray list of the frame's budget, 256 KB at High (128 KB at
-  Low), for each volume. The volumes' irradiance and depth maps are layers
+- Memory is about 5 KB a probe: its irradiance and depth maps and the
+  blends' history; and a ray list and ray results of the frame's budget,
+  768 KB at High (384 KB at Low, 1.5 MB at Ultra), for each volume, or
+  less where its probes' most rays come to fewer. The volumes' irradiance and depth maps are layers
   of one texture, each the size of the largest volume's. The volumes are
   refused with `SceneError::DeviceLimit` where one's
-  probe texture (18 texels a probe along x times y) or its rays exceed the
-  device's largest 2D texture, and with `SceneError::InvalidDynamicGiVolume`
+  probe texture (18 texels a probe along x times y) exceeds the device's
+  largest 2D texture, and with `SceneError::InvalidDynamicGiVolume`
   for a spacing that is not positive, fewer than two probes on an axis,
   more than four volumes, a volume whose longest spacing is under that of
   the one before it, or a volume another follows with fewer than five
@@ -3846,9 +3846,7 @@ Placement:
 `Settings::dynamic_gi` (`DynamicGiQuality`: `Off`, `Low`, `High`, `Ultra`;
 `High` by default) sets the most rays a probe traces on a turn, 512, 256 or
 128, and the frame's budget of rays, fixed rays included, 65,536, 32,768 or
-16,384 (Wicked's surfel GI budget); a lattice too large for 512 rays a probe
-within the device's largest texture takes the most it holds at `Ultra`,
-never fewer than 256. A probe traces on its turns: every frame within a
+16,384 (Wicked's surfel GI budget). A probe traces on its turns: every frame within a
 spacing of the camera, every eighth frame at 128 spacings and less often
 beyond, with an eighth of the most rays out there. On a turn it traces
 rays by how consistent its irradiance is, a tenth of that outside the
