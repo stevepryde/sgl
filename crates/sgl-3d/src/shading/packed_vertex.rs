@@ -88,7 +88,7 @@ fn unorm16_pair(value: DVec2) -> u32 {
     unorm(value.x, 65535.) | unorm(value.y, 65535.) << 16
 }
 
-const FRAME_STEPS: f64 = 32766.;
+const FRAME_STEPS: f64 = 32767.;
 
 /// Decodes `[a, b, c]` and `largest` exactly as `packed_vertex.wgsl`'s
 /// `packed_vertex_frame` does, returning `(normal, tangent)`.
@@ -159,9 +159,8 @@ fn quantize_frame(normal: DVec3, tangent: DVec3, match_tangent: bool) -> (usize,
 /// frame), its largest component made positive and left out, the three
 /// others kept in order, and the handedness in a bit. The tangent is
 /// projected onto the normal's plane first; an absent one (`tangent_frame`)
-/// chooses the roll in that plane (starting from Duff et al.'s orthonormal
-/// vector, of handedness +1) whose 15-bit quaternion decodes closest to
-/// `normal`. The normal must be finite and not zero.
+/// is Duff et al.'s orthonormal vector in that plane, of handedness +1. The
+/// normal must be finite and not zero.
 fn frame(vertex: &Vertex) -> (u32, u32) {
     let normal = DVec3::from_array(vertex.normal.map(f64::from))
         .try_normalize()
@@ -172,18 +171,9 @@ fn frame(vertex: &Vertex) -> (u32, u32) {
         let (largest, abc, _) = quantize_frame(normal, tangent, true);
         (largest, abc, vertex.tangent[3] > 0.)
     } else {
-        let across = normal.any_orthonormal_vector();
-        let up = normal.cross(across);
-        let mut best = quantize_frame(normal, across, false);
-        for step in 1..16 {
-            let angle = step as f64 * (std::f64::consts::TAU / 16.);
-            let tangent = across * angle.cos() + up * angle.sin();
-            let candidate = quantize_frame(normal, tangent, false);
-            if candidate.2 < best.2 {
-                best = candidate;
-            }
-        }
-        (best.0, best.1, true)
+        let tangent = normal.any_orthonormal_vector();
+        let (largest, abc, _) = quantize_frame(normal, tangent, false);
+        (largest, abc, true)
     };
     (
         a | b << 15 | (largest as u32) << 30,

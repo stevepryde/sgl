@@ -23,11 +23,10 @@ struct PackedFrame {
  normal:vec3<f32>,
  tangent:vec4<f32>,
 }
-// A kept component of a frame's quaternion: 15 bits across +-1/sqrt(2)
-// (0..=32766, so 0 and +-1/sqrt(2) are exact), the range of any component
-// but the largest.
+// A kept component of a frame's quaternion: 15 bits across +-1/sqrt(2),
+// the range of any component but the largest.
 fn packed_vertex_frame_component(bits:u32)->f32 {
- return clamp(f32(bits&0x7fffu)*(2./32766.)-1.,-1.,1.)*0.70710678118654752;
+ return (f32(bits&0x7fffu)*(2./32767.)-1.)*0.70710678118654752;
 }
 // The frame of a vertex's `frame` and `frame_chart` words: the unit
 // quaternion whose rotation's columns are its tangent, bitangent and normal,
