@@ -1,11 +1,12 @@
 //! Material textures: each image materials were added with, as the sampled
-//! textures raster binds and as its level 0 in the ray source. Materials
+//! textures raster binds and as its levels in the ray source. Materials
 //! added together share them; a texture lives while a material uses it. A
 //! decoded image's mip chain is built on the GPU by the mip chain stage
 //! (`stages::mip_chains`), which takes the textures waiting here
-//! (`Chains`); prepared and block-compressed chains are uploaded as stored.
+//! (`Chains`) and copies their levels into the ray source's chains;
+//! prepared and block-compressed chains are uploaded as stored.
 use super::SceneError;
-use super::rays::SceneRays;
+use super::rays::{ChainCopy, SceneRays};
 use crate::asset::{CompressedFormat, CompressedImage, Image};
 use std::ops::Range;
 
@@ -121,7 +122,7 @@ pub(crate) fn upload_color(
     chains: &mut Chains,
 ) -> wgpu::TextureView {
     match image {
-        Image::Rgba8(image) => chains.upload(device, queue, image, true),
+        Image::Rgba8(image) => chains.upload(device, queue, image, true, None),
         Image::Rgba8Mips(image) => upload_rgba8_levels(device, queue, image.levels(true), true),
         Image::Compressed(image) => {
             let [color, _] = upload_compressed(device, queue, image, [true, false]);
@@ -159,26 +160,37 @@ fn upload_rgba8_levels(
 #[derive(Default)]
 pub(crate) struct Chains {
     waiting: Vec<wgpu::Texture>,
+    /// Waiting textures whose levels below the first a ray image's chain
+    /// copies once built (`SceneRays::copy_chain`).
+    copies: Vec<(wgpu::Texture, ChainCopy)>,
 }
 
 impl Chains {
     /// A decoded image as a texture with every level down to one texel,
     /// its first written and the rest waiting for the mip chain stage,
-    /// which draws each into the texture.
+    /// which draws each into the texture and then copies them into `ray`,
+    /// the ray image's chain of this use, if it has one.
     pub(crate) fn upload(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         image: &image::RgbaImage,
         srgb: bool,
+        ray: Option<ChainCopy>,
     ) -> wgpu::TextureView {
         let levels = 32 - image.width().max(image.height()).leading_zeros();
         if levels == 1 {
             return upload(device, queue, image, srgb);
         }
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let usage = match ray {
+            Some(_) => wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            None => wgpu::TextureUsages::RENDER_ATTACHMENT,
+        };
         let texture = rgba8_texture(device, queue, image, (levels, usage), srgb);
         let view = texture.create_view(&Default::default());
+        if let Some(ray) = ray {
+            self.copies.push((texture.clone(), ray));
+        }
         self.waiting.push(texture);
         view
     }
@@ -230,6 +242,20 @@ impl Chains {
         view
     }
 
+    /// Names the ray image chain `ray` as the one the waiting texture behind
+    /// `view` copies its levels into once built.
+    #[cfg(target_arch = "wasm32")]
+    fn copy_into(&mut self, view: &wgpu::TextureView, ray: Option<ChainCopy>) {
+        if let Some(ray) = ray
+            && let Some(texture) = self
+                .waiting
+                .iter()
+                .find(|texture| *texture == view.texture())
+        {
+            self.copies.push((texture.clone(), ray));
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.waiting.is_empty()
     }
@@ -240,11 +266,16 @@ impl Chains {
     /// spent on it.
     pub fn forget(&mut self, texture: &wgpu::Texture) {
         self.waiting.retain(|waiting| waiting != texture);
+        self.copies.retain(|(waiting, _)| waiting != texture);
     }
 
-    /// The textures waiting, which the caller builds: none wait after.
-    pub fn take(&mut self) -> Vec<wgpu::Texture> {
-        std::mem::take(&mut self.waiting)
+    /// The textures waiting, which the caller builds, and the ray image
+    /// chains to copy from them after: none wait after.
+    pub fn take(&mut self) -> (Vec<wgpu::Texture>, Vec<(wgpu::Texture, ChainCopy)>) {
+        (
+            std::mem::take(&mut self.waiting),
+            std::mem::take(&mut self.copies),
+        )
     }
 }
 
@@ -378,7 +409,7 @@ pub(crate) struct Texture {
     pub color: Option<wgpu::TextureView>,
     /// Sampled as linear data, when a material uses it for data.
     pub data: Option<wgpu::TextureView>,
-    /// Its record and level 0 in the ray source.
+    /// Its record, level 0 and chains in the ray source.
     pub ray: Range<u32>,
     /// Materials using it.
     users: usize,
@@ -405,15 +436,16 @@ impl Textures {
     ) -> Result<usize, SceneError> {
         let (ray, [color, data]) = match image {
             Image::Rgba8(texels) => {
-                let ray = rays.add_image(device, queue, image)?;
+                let ray = rays.add_image(device, queue, image, [color, data])?;
+                let [color_ray, data_ray] = ray.waiting;
                 let views = [
-                    color.then(|| self.chains.upload(device, queue, texels, true)),
-                    data.then(|| self.chains.upload(device, queue, texels, false)),
+                    color.then(|| self.chains.upload(device, queue, texels, true, color_ray)),
+                    data.then(|| self.chains.upload(device, queue, texels, false, data_ray)),
                 ];
-                (ray, views)
+                (ray.range, views)
             }
             Image::Rgba8Mips(levels) => {
-                let ray = rays.add_image(device, queue, image)?;
+                let ray = rays.add_image(device, queue, image, [color, data])?.range;
                 let views = [
                     color.then(|| upload_rgba8_levels(device, queue, levels.levels(true), true)),
                     data.then(|| upload_rgba8_levels(device, queue, levels.levels(false), false)),
@@ -421,13 +453,13 @@ impl Textures {
                 (ray, views)
             }
             Image::Compressed(compressed) => {
-                let ray = rays.add_image(device, queue, image)?;
+                let ray = rays.add_image(device, queue, image, [color, data])?.range;
                 (
                     ray,
                     upload_compressed(device, queue, compressed, [color, data]),
                 )
             }
-            // Its level 0 reaches the ray source from its texture.
+            // Its levels reach the ray source from its textures.
             #[cfg(target_arch = "wasm32")]
             Image::Browser(browser) => {
                 let views = [
@@ -440,13 +472,21 @@ impl Textures {
                     .next()
                     .expect("a texture is added for a use")
                     .texture();
-                let ray = rays.add_texture_image(device, queue, source);
-                if ray.is_err() {
-                    for view in views.iter().flatten() {
-                        self.chains.forget(view.texture());
+                let ray = match rays.add_texture_image(device, queue, source, [color, data]) {
+                    Ok(ray) => ray,
+                    Err(error) => {
+                        for view in views.iter().flatten() {
+                            self.chains.forget(view.texture());
+                        }
+                        return Err(error);
+                    }
+                };
+                for (view, chain) in views.iter().zip(ray.waiting) {
+                    if let Some(view) = view {
+                        self.chains.copy_into(view, chain);
                     }
                 }
-                (ray?, views)
+                (ray.range, views)
             }
         };
         let texture = Texture {

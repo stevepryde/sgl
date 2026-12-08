@@ -193,29 +193,34 @@ fn source_visibility(id:vec2<u32>,f0:vec4<f32>)->f32 {
 // each lit receiver's visibility hides out of the beauty
 // (complete_source), before adding specular.
 @group(0) @binding(24) var source_ambient:texture_2d<f32>;
-// The frame's screen probe light (stages/screen_probes): each lit opaque
-// pixel's irradiance / PI over its mapped normal (rgb) and the sky's
-// visibility there (a); one texel of 0 while the probes do not run, when no
-// pixel names a share of it. Where lit colour's alpha names the share they
-// take of a pixel's indirect diffuse light (gbuffer_probe_share), its
-// ambient texel holds its response to that light, which completion
-// multiplies by it and adds: nothing where the light is none. That light
-// takes the material's occlusion, which the response holds, and never the
-// frame's ambient occlusion, as the probes' own rays found what hides it
-// (D-167); the rest of the pixel's ambient light lit colour holds occluded
-// by its material's occlusion already, so completion leaves it.
-@group(0) @binding(28) var source_screen_probes:texture_2d<f32>;
-fn source_probe_light(p:vec2<i32>)->vec4<f32> {
- let at=min(vec2<u32>(p),textureDimensions(source_screen_probes)-vec2(1u));
- return finite_scene_color(textureLoad(source_screen_probes,at,0));
+// The frame's deferred dynamic GI light (the opaque stage's resolve,
+// stages/opaque/dynamic_gi.wgsl): at each lit opaque pixel that left its
+// open indirect diffuse light to it (gbuffer_deferred), that light's
+// irradiance / PI (rgb) and the sky's visibility there (a); one texel of 0
+// while the stage resolves none, when no pixel is deferred. Completion
+// multiplies the pixel's response (its ambient texel) by it, the ambient
+// light the camera's lighting would have given it inline, and occludes it
+// as it occludes that (D-169).
+@group(0) @binding(28) var source_dynamic_gi:texture_2d<f32>;
+fn source_dynamic_gi_light(p:vec2<i32>)->vec4<f32> {
+ let at=min(vec2<u32>(p),textureDimensions(source_dynamic_gi)-vec2(1u));
+ return finite_scene_color(textureLoad(source_dynamic_gi,at,0));
+}
+// A lit pixel's ambient light from its ambient texel `stored` and lit
+// colour's alpha `split`: the texel's own, or a deferred pixel's response
+// times the resolve's light.
+fn source_ambient_light(p:vec2<i32>,stored:vec4<f32>,split:f32)->GBufferAmbient {
+ if gbuffer_deferred(split) {
+  return gbuffer_deferred_ambient(stored,split,source_dynamic_gi_light(p));
+ }
+ return gbuffer_ambient(stored,split);
 }
 // A lit pixel's sky visibility from its ambient texel `ambient` and lit
-// colour's alpha `split`: the texel's, and where the screen probes light
-// it, their share times the visibility they found.
+// colour's alpha `split`: the texel's, or a deferred pixel's from the
+// resolve.
 fn source_sky_visibility(p:vec2<i32>,ambient:vec4<f32>,split:f32)->f32 {
- let share=gbuffer_probe_share(split);
- if share>0. {
-  return min(gbuffer_sky_visibility(ambient)+share*source_probe_light(p).a,1.);
+ if gbuffer_deferred(split) {
+  return source_dynamic_gi_light(p).a;
  }
  return gbuffer_sky_visibility(ambient);
 }
@@ -245,11 +250,11 @@ override incident_radiance_enabled:bool=true;
   normals=textureLoad(source_normal,p,0);
   material=gbuffer_material(textureLoad(receiver_material,p,0));
   let stored=finite_scene_color(textureLoad(source_ambient,p,0));
-  if gbuffer_probe_share(c.a)>0. {
-   scene+=max(stored.rgb,vec3(0.))*source_probe_light(p).rgb;
-   ambient=GBufferAmbient(vec3(0.),vec3(0.),source_sky_visibility(p,stored,c.a),-1.);
-  } else {
-   ambient=gbuffer_ambient(stored,c.a);
+  ambient=source_ambient_light(p,stored,c.a);
+  // The light the camera's lighting left to the resolve joins the beauty
+  // here, whole, before completion occludes it with the rest.
+  if gbuffer_deferred(c.a) {
+   scene+=ambient.diffuse+ambient.multi;
   }
   visibility=source_visibility(id.xy,f0);
  }

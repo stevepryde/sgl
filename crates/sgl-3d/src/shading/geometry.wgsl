@@ -67,15 +67,13 @@ struct ShadedFragment {
 // ambient light, and that light's split in lit colour's alpha, which source
 // completion reads (shading/gbuffer.wgsl).
 fn camera_color(shaded:Shaded)->vec4<f32> {
- if shaded.probe_share>0. {
-  return vec4(shaded.color,gbuffer_encode_probe_share(shaded.probe_share));
+ let split=gbuffer_encode_ambient_split(shaded.ambient,shaded.multi,shaded.albedo);
+ if shaded.deferred {
+  return vec4(shaded.color,gbuffer_encode_deferred_split(split));
  }
- return vec4(shaded.color,gbuffer_encode_ambient_split(shaded.ambient,shaded.multi,shaded.albedo));
+ return vec4(shaded.color,split);
 }
 fn camera_ambient(shaded:Shaded)->vec4<f32> {
- if shaded.probe_share>0. {
-  return vec4(max(shaded.probe_response,vec3(0.)),shaded.sky_visibility);
- }
  return gbuffer_encode_ambient(shaded.ambient,shaded.multi,shaded.sky_visibility);
 }
 fn shade_surface(i:Fragment,raster_front:bool)->ShadedFragment {

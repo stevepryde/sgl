@@ -10,6 +10,7 @@ use super::asset::Result;
 use super::load_budget::{Budget, LoadBudget, MAX_IMAGE_SIDE};
 
 mod mips;
+pub(crate) use mips::rgba8_levels;
 pub use mips::{ImageError, Rgba8MipChain};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use mips::{area_means, noise};
@@ -31,7 +32,7 @@ pub enum Image {
     /// A PNG or JPEG the browser decoded (`asset::load_slice_in_browser`,
     /// `asset::decode_image_in_browser`). The scene copies it into its
     /// texture on the GPU, where its mip chain is built as `Rgba8`'s is,
-    /// and its level 0 into the ray source on the GPU. It has no CPU
+    /// and its levels into the ray source on the GPU. It has no CPU
     /// texels, so `Scene::add_decal_image` refuses it.
     #[cfg(target_arch = "wasm32")]
     Browser(BrowserImage),

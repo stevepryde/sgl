@@ -497,10 +497,9 @@ pub(super) fn resolve(
         fog_filter: settings.fog_filter,
         aerial_perspective: aerial_perspective(input, perspective),
         dynamic_gi: dynamic_gi.rays().filter(|_| content.dynamic_gi_volume),
-        // The probes' reprojection takes clip w as view depth.
-        screen_probes: dynamic_gi == DynamicGiQuality::Ultra
+        deferred_gi: dynamic_gi.rays().is_some()
             && content.dynamic_gi_volume
-            && perspective,
+            && !disable.deferred_gi,
         volume_paths: volume_paths(settings, tier),
         bloom: bloom(settings),
         hdr_effect: content.hdr_effect,

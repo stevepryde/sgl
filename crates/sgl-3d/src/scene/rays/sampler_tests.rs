@@ -1,7 +1,7 @@
 //! A ray hit's sample of a material map under its sampler state (specs/
-//! sgl3d-architecture.md, Material samplers): level 0, the only level rays
-//! hold, at an explicit level of detail of 0, which Vulkan's texel
-//! filtering magnifies.
+//! sgl3d-architecture.md, Material samplers) by a ray with no cone: level 0,
+//! at an explicit level of detail of 0, which Vulkan's texel filtering
+//! magnifies (the levels a cone takes: `cone_tests`).
 use super::tests::{Fixture, triangle};
 use crate::asset::{Asset, Material, MaterialTexture, Sampler, TextureFilter, TextureWrap};
 use crate::test_support::{labelled, magnified};
@@ -47,9 +47,9 @@ struct Probe { material:u32, map:u32, uv:vec2<f32> }
  let m=scene_material(probe.material);
  let map=test_map(m,probe.map);
  if map.y<MATERIAL_FIRST_MORE_SLOT {
-  colors[id.x]=scene_sample_map(m.values.map_samplers,map.x,map.y,probe.uv,true);
+  colors[id.x]=scene_sample_map(m.values.map_samplers,map.x,map.y,probe.uv,true,0.);
  } else {
-  colors[id.x]=scene_sample_texture(map.x,probe.uv,material_more_map_sampler(scene_material_more_maps(m),map.y),true);
+  colors[id.x]=scene_sample_texture(map.x,probe.uv,material_more_map_sampler(scene_material_more_maps(m),map.y),true,0.);
  }
 }
 "#;

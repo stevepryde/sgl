@@ -1022,12 +1022,13 @@ fn fsr(antialiasing: crate::settings::Antialiasing) -> Stages {
     }
 }
 
-/// The screen probes over software rays; `hardware_rays` runs them over
-/// hardware rays.
-fn screen_probes() -> Stages {
+/// The dynamic GI cascades at `Ultra` over software rays, which the
+/// camera's opaque lighting leaves to the per-pixel resolve; `hardware_rays`
+/// traces them over hardware rays.
+fn deferred_gi() -> Stages {
     use crate::settings::*;
     Stages {
-        name: "screen probes over the GI volume",
+        name: "Ultra dynamic GI and its per-pixel resolve",
         gpu: Gpu::Plain,
         settings: Settings {
             dynamic_gi: DynamicGiQuality::Ultra,
@@ -1042,13 +1043,13 @@ fn screen_probes() -> Stages {
         sky: false,
         feed: false,
         extras: false,
-        reaches: &["dynamic GI rays", "screen probe rays", "screen probes"],
+        reaches: &["dynamic GI rays", "dynamic GI resolve"],
     }
 }
 
 fn hardware_rays() -> Stages {
     Stages {
-        name: "hardware ray tracing: shadows, reflections, the GI volume and the screen probes",
+        name: "hardware ray tracing: shadows, reflections and the GI volume",
         gpu: Gpu::RayTracing,
         settings: Settings {
             hardware_ray_tracing: true,
@@ -1068,8 +1069,6 @@ fn hardware_rays() -> Stages {
             "ray-traced shadow denoiser",
             "ray-traced shadow rays",
             "ray-traced shadow upsample",
-            "screen probe rays",
-            "screen probes",
         ],
     }
 }
@@ -1544,8 +1543,8 @@ fn every_stage_compiles_in_jobs_with_fsr3() {
 }
 
 #[test]
-fn every_stage_compiles_in_jobs_with_screen_probes() {
-    compiles_in_jobs(&screen_probes());
+fn every_stage_compiles_in_jobs_with_deferred_dynamic_gi() {
+    compiles_in_jobs(&deferred_gi());
 }
 
 #[test]

@@ -64,8 +64,8 @@ const TRACE: &str = r#"
   return;
  }
  let m=scene_material(hit.material_word);
- let base=scene_base_color(m,hit.uv,hit.uv1,vec4(1.));
- let emission=scene_sample_map(m.values.map_samplers,m.textures[SCENE_TEXTURE_EMISSION],MATERIAL_SLOT_EMISSION,scene_map_uv(m,MATERIAL_SLOT_EMISSION,hit.uv,hit.uv1),true);
+ let base=scene_base_color(m,hit.uv,hit.uv1,vec4(1.),0.);
+ let emission=scene_sample_map(m.values.map_samplers,m.textures[SCENE_TEXTURE_EMISSION],MATERIAL_SLOT_EMISSION,scene_map_uv(m,MATERIAL_SLOT_EMISSION,hit.uv,hit.uv1),true,0.);
  colors[id.x]=vec4(base.r,emission.g,0.,1.);
 }
 "#;
@@ -163,7 +163,7 @@ const TRACE_MORE: &str = r#"
   return;
  }
  let m=scene_material(hit.material_word);
- let occlusion=scene_sample_more_map(scene_hit_more_maps(hit,m),hit.uv,m,scene_material_texture(m,SCENE_TEXTURE_OCCLUSION),MATERIAL_SLOT_OCCLUSION,true);
+ let occlusion=scene_sample_more_map(scene_hit_more_maps(hit,m),hit.uv,m,scene_material_texture(m,SCENE_TEXTURE_OCCLUSION),MATERIAL_SLOT_OCCLUSION,true,0.);
  colors[id.x]=vec4(occlusion.r,0.,0.,1.);
 }
 "#;
@@ -305,10 +305,10 @@ struct Probe { material:u32, map:u32, uv:vec2<f32>, uv1:vec2<f32> }
  let m=scene_material(probe.material);
  let map=test_map(m,probe.map);
  if map.y<MATERIAL_FIRST_MORE_SLOT {
-  colors[id.x]=scene_sample_map(m.values.map_samplers,map.x,map.y,scene_map_uv(m,map.y,probe.uv,probe.uv1),true);
+  colors[id.x]=scene_sample_map(m.values.map_samplers,map.x,map.y,scene_map_uv(m,map.y,probe.uv,probe.uv1),true,0.);
  } else {
   let word=scene_material_more_maps(m);
-  colors[id.x]=scene_sample_texture(map.x,scene_more_map_uv(m,word,map.y,probe.uv,probe.uv1),material_more_map_sampler(word,map.y),true);
+  colors[id.x]=scene_sample_texture(map.x,scene_more_map_uv(m,word,map.y,probe.uv,probe.uv1),material_more_map_sampler(word,map.y),true,0.);
  }
 }
 "#;

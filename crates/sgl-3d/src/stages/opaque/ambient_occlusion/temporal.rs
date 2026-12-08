@@ -19,9 +19,10 @@ struct Params {
     padding: u32,
 }
 /// What a frame keeps of each pixel, in the formats its two targets take
-/// (`Kept` in temporal.wgsl): the accumulated visibility (`R32Float`), which is
-/// also the stage's output, and the packed `(view_depth_bits, anti_lag_chart)`
-/// pair (`Rg32Uint`). Twelve bytes a pixel (24 B/px for the pair).
+/// (`Kept` in temporal.wgsl): the accumulated visibility and bent normal
+/// (`Rgba32Float`), which is also the stage's output, and the packed
+/// `(view_depth_bits, anti_lag_chart)` pair (`Rg32Uint`). Twenty-four bytes a
+/// pixel (48 B/px for the pair).
 const VISIBILITY_FORMAT: wgpu::TextureFormat = AMBIENT_VISIBILITY_FORMAT;
 const DEPTH_CHART_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
 /// One half of the history pair.
@@ -158,6 +159,16 @@ impl Temporal {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -252,7 +263,7 @@ impl Temporal {
             .sum()
     }
     /// Encodes temporal accumulation from pre-denoised `0..255` visibility
-    /// (used directly by temporal unit tests).
+    /// without bent normals (used directly by temporal unit tests).
     #[cfg(all(test, not(target_arch = "wasm32")))]
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
@@ -268,14 +279,16 @@ impl Temporal {
         radius: f32,
         timing: Option<&crate::timing::GpuTiming>,
     ) {
+        // `resolve` reads no bent normals; `ao` fills their binding.
         self.encode_inner(
-            device, queue, encoder, ao, depth, motion, history, quality, radius, timing, false,
+            device, queue, encoder, ao, ao, depth, motion, history, quality, radius, timing, false,
         );
     }
 
     /// Encodes fused spatial XeGTAO denoise + temporal accumulation directly
-    /// from `main_pass`'s packed `working` buffer, eliminating the separate
-    /// denoise pass and intermediate `output` texture roundtrip.
+    /// from `main_pass`'s packed `working` buffer and its bent normals,
+    /// eliminating the separate denoise pass and intermediate `output`
+    /// texture roundtrip.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_from_working(
         &mut self,
@@ -283,6 +296,7 @@ impl Temporal {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         working: &wgpu::TextureView,
+        bent: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         motion: &wgpu::TextureView,
         history: HistoryFrame,
@@ -291,7 +305,8 @@ impl Temporal {
         timing: Option<&crate::timing::GpuTiming>,
     ) {
         self.encode_inner(
-            device, queue, encoder, working, depth, motion, history, quality, radius, timing, true,
+            device, queue, encoder, working, bent, depth, motion, history, quality, radius, timing,
+            true,
         );
     }
 
@@ -302,6 +317,7 @@ impl Temporal {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         input: &wgpu::TextureView,
+        bent: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         motion: &wgpu::TextureView,
         history: HistoryFrame,
@@ -391,6 +407,7 @@ impl Temporal {
                 super::texture_entry(5, &previous.depth_chart),
                 super::texture_entry(6, &kept.visibility),
                 super::texture_entry(7, &kept.depth_chart),
+                super::texture_entry(8, bent),
             ],
         );
         let workgroups = if fused {

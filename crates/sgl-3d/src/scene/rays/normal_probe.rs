@@ -347,9 +347,9 @@ override fixture_observe:u32=0u;
 @compute @workgroup_size(64) fn fixture_compute(@builtin(global_invocation_id) id:vec3<u32>) {
  if id.x>=arrayLength(&fixture_rays) {return;}
  let ray=fixture_rays[id.x];let hit=scene_decode_hit(fixture_hits[id.x],ray.origin.xyz,ray.direction.xyz);
- let m=scene_material(hit.material_word);let n=ray_normal(hit,m);
+ let m=scene_material(hit.material_word);let n=ray_normal(hit,m,RayCone(0.,1.));
  if fixture_observe==1u {fixture_normals[id.x]=pbr_resolve_anisotropy(n,ray_tangent_frame(hit),m.values.anisotropy_strength,m.values.anisotropy_rotation,true,vec3(.5,1.,1.));}
- else if fixture_observe==2u {fixture_normals[id.x]=vec4(ray_coat_normal(hit,m),select(-1.,1.,hit.front_face));}
+ else if fixture_observe==2u {fixture_normals[id.x]=vec4(ray_coat_normal(hit,m,RayCone(0.,1.)),select(-1.,1.,hit.front_face));}
  else {fixture_normals[id.x]=vec4(n,select(-1.,1.,hit.front_face));}
 }
 "#).into()),

@@ -381,8 +381,8 @@ var<workgroup> shared_depths:array<vec2<f32>,DEPTH_CACHE>;
 // surfaces from behind and front faces within its cell: on its first turn
 // the rays it blends, after that its fixed rays (ddgi_turn_fixed_rays).
 // Each is counted once, by the lane that loads it: the blend's DEPTH_CACHE
-// lanes hold every ray it blends (DDGI_MOST_RAYS) and every fixed ray
-// (DDGI_FIXED_RAYS), one to a lane.
+// lanes load the rays it blends (up to DDGI_MOST_RAYS) and every fixed ray
+// (DDGI_FIXED_RAYS) in chunks of one ray a lane.
 var<workgroup> class_backfaces:atomic<u32>;
 var<workgroup> class_nearby:atomic<u32>;
 fn ddgi_count_class(ray:DdgiRay) {

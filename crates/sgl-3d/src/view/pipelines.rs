@@ -131,12 +131,7 @@ impl GeometryPipelines {
             anisotropy_inline: attachments_fit(&limits, &targets(GeometryPass::GBuffer, true)),
             fused_supported: attachments_fit(
                 &limits,
-                &targets(
-                    GeometryPass::Fused {
-                        screen_probes: false,
-                    },
-                    true,
-                ),
+                &targets(GeometryPass::Fused { deferred_gi: false }, true),
             ),
             unclipped_depth: device
                 .features()

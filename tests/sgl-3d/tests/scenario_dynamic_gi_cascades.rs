@@ -17,11 +17,27 @@ use sgl_3d::asset::{Asset, CpuMesh, Material, Vertex};
 use sgl_3d::diagnostics::DiagnosticTarget;
 use sgl_3d::glam::{Vec2, Vec3};
 use sgl_3d::settings::{self, Antialiasing};
-use sgl_3d::{DynamicGiVolume, HemisphereLight, InstanceState, Mobility};
+use sgl_3d::{DynamicGiVolume, HemisphereLight, InstanceState, IrradianceVolume, Mobility};
 
 /// A closed box about `centre`, `size` metres across, grey and rough, its
 /// faces seen from outside.
 fn slab(centre: Vec3, size: Vec3) -> Asset {
+    slab_of(
+        centre,
+        size,
+        Material {
+            name: "cascade fixture".into(),
+            base: [ALBEDO, ALBEDO, ALBEDO, 1.],
+            metallic: 0.,
+            roughness: 1.,
+            ..Material::default()
+        },
+    )
+}
+
+/// A closed box about `centre`, `size` metres across, of `material`, its
+/// faces seen from outside.
+fn slab_of(centre: Vec3, size: Vec3, material: Material) -> Asset {
     let half = size * 0.5;
     let faces = [
         (Vec3::X, Vec3::Y, Vec3::Z),
@@ -56,13 +72,7 @@ fn slab(centre: Vec3, size: Vec3) -> Asset {
             material: 0,
             deformation: Default::default(),
         }],
-        materials: vec![Material {
-            name: "cascade fixture".into(),
-            base: [ALBEDO, ALBEDO, ALBEDO, 1.],
-            metallic: 0.,
-            roughness: 1.,
-            ..Material::default()
-        }],
+        materials: vec![material],
         images: Vec::new(),
         rig: Default::default(),
         ignored: Vec::new(),
@@ -261,4 +271,255 @@ fn an_opaque_divider_between_cascades_leaks_nothing() {
         dark <= dark_alone + 1e-6,
         "the dark face reads {dark} with two cascades and {dark_alone} with one"
     );
+}
+
+/// The deferred resolve's largest relative departure from inline sampling
+/// the parity test allows: three roundings to half precision, each of at
+/// most one part in 1024, lie between them (the response the deferring
+/// view's G-buffer stores in place of its ambient light, and each view's
+/// completed scene), and nothing else.
+const PARITY: f32 = 3. / 1024.;
+
+/// Plausible defect: the deferred dynamic GI resolve lights a surface
+/// otherwise than its own fragment would: the cascades sampled at another
+/// point or normal, the frame's ambient missing or counted twice in the
+/// share they leave, a coat's or metal's response lost, or a surface that
+/// keeps its own light (unlit, emissive, an irradiance volume's) lit again
+/// by the resolve. The fixture: under a sky fill, a lamp lights a floor
+/// and a wall half inside a volume of probes and half beyond it, through
+/// its fade, with a metal, a coated, an unlit and an emissive block on the
+/// floor and an irradiance volume about one of them. Comparative oracle:
+/// two views of the same frame from the same eye, one deferring and one
+/// with the resolve switched off (`DisabledLayers::deferred_gi`), so that
+/// every fragment samples the cascades itself, agree to `PARITY` of each
+/// pixel's radiance (of 0.001 at the least), ambient occlusion off. The deferring view's resolve
+/// lights the surfaces in the volume, so the comparison is not vacuous.
+#[test]
+fn the_deferred_resolve_lights_every_surface_as_its_fragment_would() {
+    let Some(gpu) = gpu() else { return };
+    let lens = View {
+        size: [128, 96],
+        fov_y: 1.,
+        near: 0.05,
+    };
+    let eye = Vec3::new(0., 1.6, 3.);
+    let mut rig = Rig::new(&gpu, lens, Antialiasing::Off, 0.);
+    rig.add_view(lens, Antialiasing::Off);
+    for (index, view) in rig.views.iter_mut().enumerate() {
+        view.settings.dynamic_gi = settings::DynamicGiQuality::High;
+        view.settings.diagnostics.disable.deferred_gi = index == 1;
+        view.input.hemisphere_light = HemisphereLight {
+            sky_color: [0.3, 0.35, 0.4],
+            ground_color: [0.1, 0.08, 0.06],
+            intensity: 1.,
+        };
+    }
+    for index in 0..2 {
+        rig.look_view(index, Pose::at(eye));
+    }
+    // The volume covers the scene's left half; its fade crosses the middle.
+    let volume = DynamicGiVolume {
+        origin: Vec3::new(-4., -0.5, -3.),
+        spacing: Vec3::splat(0.5),
+        probes: [9, 8, 9],
+    };
+    rig.scene
+        .set_dynamic_gi_volumes(&rig.gpu.device, &[volume])
+        .expect("the volume");
+    let Gpu { device, queue } = &rig.gpu;
+    rig.scene
+        .set_irradiance_volume(
+            device,
+            queue,
+            Some(IrradianceVolume {
+                origin: Vec3::new(1., 0., -1.5),
+                cell_size: Vec3::splat(0.5),
+                cells: [2, 2, 2],
+            }),
+        )
+        .expect("the irradiance volume");
+    let grey = |base: f32| Material {
+        name: "parity fixture".into(),
+        base: [base, base, base, 1.],
+        roughness: 0.8,
+        ..Material::default()
+    };
+    place(
+        &mut rig,
+        slab_of(Vec3::new(0., -0.1, -1.), Vec3::new(8., 0.2, 6.), grey(0.6)),
+    );
+    place(
+        &mut rig,
+        slab_of(Vec3::new(0., 2., -3.1), Vec3::new(8., 4., 0.2), grey(0.5)),
+    );
+    let blocks = [
+        (
+            -2.2,
+            Material {
+                metallic: 1.,
+                roughness: 0.4,
+                ..grey(0.9)
+            },
+        ),
+        (
+            -0.8,
+            Material {
+                clearcoat: 1.,
+                coat_roughness: 0.1,
+                base: [0.7, 0.2, 0.1, 1.],
+                ..grey(0.)
+            },
+        ),
+        (
+            0.4,
+            Material {
+                unlit: true,
+                ..grey(0.4)
+            },
+        ),
+        (
+            1.5,
+            Material {
+                emissive: [1.5, 0.8, 0.2],
+                ..grey(0.3)
+            },
+        ),
+    ];
+    for (x, material) in blocks {
+        place(
+            &mut rig,
+            slab_of(Vec3::new(x, 0.4, -1.2), Vec3::splat(0.8), material),
+        );
+    }
+    rig.add_emissive(
+        Vec2::splat(1.),
+        [6.; 3],
+        Pose {
+            position: Vec3::new(-3.5, 1.5, -1.),
+            yaw: std::f32::consts::FRAC_PI_2,
+        },
+    );
+    for frame in 0..SETTLE {
+        rig.render(frame);
+    }
+    let resolved = rig.read_view(0, DiagnosticTarget::DynamicGiLight);
+    let lit = pixels(resolved.size)
+        .filter(|&pixel| resolved.at(pixel)[..3].iter().any(|&c| c > 0.))
+        .count();
+    let [deferred, inline] = [0, 1].map(|index| rig.read_view(index, DiagnosticTarget::Composite));
+    let mut most = (0f32, [0; 2]);
+    let mut peak = 0f32;
+    let mut within = [0usize; 2];
+    for pixel in pixels(deferred.size) {
+        let [d, i] = [deferred.at(pixel), inline.at(pixel)];
+        for c in 0..3 {
+            peak = peak.max(i[c]);
+            let departure = (d[c] - i[c]).abs() / i[c].abs().max(1e-3);
+            within[usize::from(departure <= 1e-3)] += 1;
+            if departure > most.0 {
+                most = (departure, pixel);
+            }
+        }
+    }
+    eprintln!(
+        "{lit} pixels resolved; {} of {} channels within 1e-3; the views depart by at most {} \
+         of a pixel's radiance at {:?} (deferred {:?}, inline {:?}); the brightest reads {peak}",
+        within[1],
+        within[0] + within[1],
+        most.0,
+        most.1,
+        deferred.at(most.1),
+        inline.at(most.1)
+    );
+    assert!(
+        lit > (lens.size[0] * lens.size[1] / 4) as usize,
+        "the resolve lit {lit} pixels"
+    );
+    assert!(
+        most.0 <= PARITY,
+        "the deferred view departs from the inline one by {} at {:?}",
+        most.0,
+        most.1
+    );
+}
+
+/// Plausible defect: the deferred resolve occludes the light it gathers
+/// along a bent normal, which source completion occludes again, or loses
+/// it where ambient occlusion has no bent normal to give: an occluded
+/// corner then takes less light than the open floor from a sky that is the
+/// same in every direction. The fixture: a corner of a floor and two walls
+/// under a uniform sky fill and no other light, ambient occlusion at High,
+/// beyond a volume of probes, so every pixel's light is the frame's
+/// ambient gathered along its bent normal. Furnace oracle: the resolve
+/// gives every surface it lights the same light, to 1e-4 of it, in the
+/// open and deep in the corner; ambient occlusion bends the normals there,
+/// so the comparison is not vacuous.
+#[test]
+fn a_uniform_sky_lights_every_bent_normal_alike() {
+    let Some(gpu) = gpu() else { return };
+    let lens = View {
+        size: [96, 96],
+        fov_y: 1.,
+        near: 0.05,
+    };
+    let mut rig = Rig::new(&gpu, lens, Antialiasing::Off, 0.);
+    for view in &mut rig.views {
+        view.settings.dynamic_gi = settings::DynamicGiQuality::High;
+        view.settings.ambient_occlusion = settings::AmbientOcclusionQuality::High;
+        view.input.diffuse_environment.intensity = 0.;
+        view.input.hemisphere_light = HemisphereLight {
+            sky_color: [0.4; 3],
+            ground_color: [0.4; 3],
+            intensity: 1.,
+        };
+    }
+    rig.look(Pose::at(Vec3::new(1.2, 1.2, 1.8)));
+    // The probes stand twenty metres away.
+    rig.scene
+        .set_dynamic_gi_volumes(&rig.gpu.device, &[about(Vec3::splat(20.), 1., 4)])
+        .expect("the volume");
+    for (centre, size) in [
+        (Vec3::new(0., -0.1, 0.), Vec3::new(6., 0.2, 6.)),
+        (Vec3::new(-1.1, 1., 0.), Vec3::new(0.2, 2., 6.)),
+        (Vec3::new(0., 1., -1.1), Vec3::new(6., 2., 0.2)),
+    ] {
+        place(&mut rig, slab(centre, size));
+    }
+    for frame in 0..32 {
+        rig.render(frame);
+    }
+    let occlusion = rig.read(DiagnosticTarget::AmbientOcclusion);
+    let light = rig.read(DiagnosticTarget::DynamicGiLight);
+    let lit: Vec<_> = pixels(light.size)
+        .filter(|&pixel| light.at(pixel)[0] > 0.)
+        .collect();
+    let bent = lit
+        .iter()
+        .filter(|&&pixel| {
+            let [visibility, x, y, z] = occlusion.at(pixel);
+            visibility < 0.8 && Vec3::new(x, y, z).length() > 0.5
+        })
+        .count();
+    let mean = lit.iter().map(|&pixel| light.at(pixel)[0]).sum::<f32>() / lit.len() as f32;
+    let most = lit
+        .iter()
+        .map(|&pixel| {
+            let [r, g, b, _] = light.at(pixel);
+            [r, g, b]
+                .iter()
+                .map(|&c| (c / mean - 1.).abs())
+                .fold(0., f32::max)
+        })
+        .fold(0., f32::max);
+    eprintln!(
+        "{} pixels resolved, {bent} of them occluded and bent; light {mean}, departing by at most {most}",
+        lit.len()
+    );
+    assert!(
+        lit.len() > 96 * 96 / 2,
+        "the resolve lit {} pixels",
+        lit.len()
+    );
+    assert!(bent > 100, "ambient occlusion bent {bent} normals");
+    assert!(most <= 1e-4, "the light departs from its mean by {most}");
 }

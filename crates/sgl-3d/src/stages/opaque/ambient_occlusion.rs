@@ -91,6 +91,9 @@ struct Pyramid {
 struct Targets {
     size: [u32; 2],
     working: wgpu::TextureView,
+    /// `main_pass`'s world-space bent normals beside `working`
+    /// (`pack_bent` in working.wgsl).
+    bent: wgpu::TextureView,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     output: wgpu::TextureView,
 }
@@ -144,11 +147,13 @@ impl AmbientOcclusion {
         radius: f32,
         timing: Option<&crate::timing::GpuTiming>,
     ) {
+        let targets = self.targets.as_ref().unwrap();
         self.temporal.encode_from_working(
             device,
             queue,
             encoder,
-            &self.targets.as_ref().unwrap().working,
+            &targets.working,
+            &targets.bent,
             depth,
             motion,
             history,
@@ -166,13 +171,18 @@ impl AmbientOcclusion {
         self.temporal.output()
     }
     /// The bytes a pixel takes in the stage's own targets: XeGTAO's working
-    /// and denoised words and the accumulation's history pair, apart from
-    /// the depth pyramid.
+    /// and denoised words, its bent normals and the accumulation's history
+    /// pair, apart from the depth pyramid.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn bytes_per_pixel(&self) -> Option<u32> {
         let targets = self.targets.as_ref()?;
         let texel = |view: &wgpu::TextureView| view.texture().format().block_copy_size(None);
-        Some(texel(&targets.working)? + texel(&targets.output)? + self.temporal.bytes_per_pixel()?)
+        Some(
+            texel(&targets.working)?
+                + texel(&targets.bent)?
+                + texel(&targets.output)?
+                + self.temporal.bytes_per_pixel()?,
+        )
     }
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn raw(&self) -> Option<&wgpu::TextureView> {
@@ -249,6 +259,16 @@ impl AmbientOcclusion {
                         binding: 12,
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 13,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::R32Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
                         count: None,
                     },
                 ],
@@ -585,6 +605,7 @@ impl AmbientOcclusion {
                 texture_entry(5, &targets.working),
                 texture_entry(11, &self.hilbert_lut),
                 (12, wgpu::BindingResource::Sampler(&self.point_sampler)),
+                texture_entry(13, &targets.bent),
             ],
         );
         let tiny = size[0] < 16 || size[1] < 16;
@@ -836,6 +857,7 @@ impl Targets {
                 "XeGTAO packed working visibility",
                 wgpu::TextureFormat::R32Uint,
             ),
+            bent: make("XeGTAO working bent normals", wgpu::TextureFormat::R32Uint),
             #[cfg(all(test, not(target_arch = "wasm32")))]
             output: make("XeGTAO visibility", wgpu::TextureFormat::R32Uint),
         }

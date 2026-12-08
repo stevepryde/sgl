@@ -141,7 +141,7 @@ fn opaque_surfaces_under_a_receiver_keep_their_environment_specular_once() {
             lookup_tables: &lookup_tables,
             ambient_occlusion: &visibility,
             ambient_occlusion_half: 0,
-            screen_probes: None,
+            dynamic_gi: None,
             environment: Environment {
                 sky: &sky,
                 sampler: &sampler,

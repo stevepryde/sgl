@@ -154,6 +154,11 @@ impl TestRenderer {
         &self.view.targets
     }
 
+    /// The deferred dynamic GI light the last frame resolved, where it ran.
+    pub(crate) fn dynamic_gi_light(&self) -> Option<&wgpu::TextureView> {
+        self.view.opaque.dynamic_gi().map(|light| light.view)
+    }
+
     /// The fog's froxels the last frame wrote, the froxels it integrated
     /// and its integrated volume.
     pub(crate) fn fog_volumes(&self) -> [&wgpu::TextureView; 3] {
@@ -549,14 +554,6 @@ impl TestRenderer {
     /// Whether the G-buffer pass writes anisotropy itself.
     pub(crate) fn test_anisotropy_inline(&self) -> bool {
         self.renderer.shared.pipelines.anisotropy_inline
-    }
-
-    /// The screen probes, which the view holds while they run.
-    pub(crate) fn test_screen_probes(&mut self) -> &mut crate::stages::screen_probes::ScreenProbes {
-        self.view
-            .screen_probes
-            .as_deref_mut()
-            .expect("the screen probes, at DynamicGiQuality::Ultra")
     }
 
     /// The reflections stage.

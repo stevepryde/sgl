@@ -52,6 +52,21 @@ fn unpack_checker_side(pair: u32, side: u32) -> u32 {
         skip_sky != 0u,
     );
 }
+// The working bent normal (R32Uint beside the working word): a world-space
+// unit vector in XeGTAO_EncodeVisibilityBentNormal's 8 bits an axis (signed
+// here, so 0 is the zero vector, which marks none: sky, skipped, degenerate).
+fn pack_bent(bent: vec3<f32>) -> u32 {
+    return pack4x8snorm(vec4(bent, 0.0));
+}
+fn unpack_bent(word: u32) -> vec3<f32> {
+    return unpack4x8snorm(word).xyz;
+}
+// `v` normalized, or 0 where it has no direction (XeGTAO_Output's normalize,
+// guarded: a sum of no bent normals stays none).
+fn unit_or_zero(v: vec3<f32>) -> vec3<f32> {
+    let length_sq = dot(v, v);
+    return select(vec3(0.0), v * inverseSqrt(max(length_sq, 1e-12)), length_sq > 1e-12);
+}
 fn sky_of(words: vec4<u32>) -> vec4<f32> {
     return vec4<f32>((words & vec4(WORKING_SKY)) != vec4(0u));
 }
@@ -123,6 +138,14 @@ fn denoise_pixel(
 // pixels and skips all work on sky pixels. Produces identical results to
 // `denoise_pixel`.
 fn denoise_cardinal_only(wc: u32, wl: u32, wr: u32, wt: u32, wb: u32) -> u32 {
+    let w_card = denoise_cardinal_weights(wc, wl, wr, wt, wb);
+    let weight = dot(w_card, vec4(1.0));
+    let vis = select(1.0 / 1.5, dot(w_card, unpack_visibility(vec4(wl, wr, wt, wb))) / weight, weight > 1e-4);
+    return min(255u, u32(vis * 1.5 * 255.0 + 0.5));
+}
+// `denoise_cardinal_only`'s weights for the left, right, top and bottom
+// neighbours, which the bent normal shares.
+fn denoise_cardinal_weights(wc: u32, wl: u32, wr: u32, wt: u32, wb: u32) -> vec4<f32> {
     let center = unpack_edges(wc);
     let card_words = vec4(wl, wr, wt, wb);
     let card_valid = vec4<f32>((card_words & vec4(WORKING_INVALID)) == vec4(0u));
@@ -136,13 +159,10 @@ fn denoise_cardinal_only(wc: u32, wl: u32, wr: u32, wt: u32, wb: u32) -> u32 {
         / 3.0;
     let sym_v = sym * card_valid;
     let own_v = center * card_valid;
-    let w_card = select(
+    return select(
         select(card_valid, own_v, dot(own_v, vec4(1.0)) > 1e-4),
         sym_v,
         dot(sym_v, vec4(1.0)) > 1e-4,
     );
-    let weight = dot(w_card, vec4(1.0));
-    let vis = select(1.0 / 1.5, dot(w_card, unpack_visibility(card_words)) / weight, weight > 1e-4);
-    return min(255u, u32(vis * 1.5 * 255.0 + 0.5));
 }
 

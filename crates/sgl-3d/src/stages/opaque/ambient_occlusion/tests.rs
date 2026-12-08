@@ -931,12 +931,24 @@ fn visibility_values(
     queue: &wgpu::Queue,
     visibility: crate::view::targets::AmbientVisibility<'_>,
 ) -> Vec<f32> {
-    bytemuck::pod_collect_to_vec(&crate::test_support::read(
-        device,
-        queue,
-        visibility.view.texture(),
-        4,
-    ))
+    visibility_texels(device, queue, visibility.view.texture())
+        .into_iter()
+        .map(|texel| texel[0])
+        .collect()
+}
+
+/// An ambient visibility target's texels, row-major: visibility, then the
+/// world-space bent normal.
+fn visibility_texels(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+) -> Vec<[f32; 4]> {
+    assert_eq!(
+        texture.format(),
+        crate::view::targets::AMBIENT_VISIBILITY_FORMAT
+    );
+    bytemuck::pod_collect_to_vec(&crate::test_support::read(device, queue, texture, 16))
 }
 
 // Defects: temporal pass-through, stale history across disocclusion/reset,
@@ -1422,17 +1434,13 @@ fn the_accumulation_keeps_its_visibility_once() {
         cameras.finish(history);
         ao.settle(true);
         let output = ao.output().expect("it resolved a frame");
-        assert_eq!(
-            output.view.texture().format(),
-            wgpu::TextureFormat::R32Float
-        );
         frames.push((
             output.half,
             output.view.clone(),
             visibility_values(&device, &queue, output),
         ));
     }
-    assert_eq!(ao.bytes_per_pixel(), Some(32));
+    assert_eq!(ao.bytes_per_pixel(), Some(60));
     let [
         (first_half, first_view, first),
         (second_half, second_view, second),
@@ -1445,12 +1453,10 @@ fn the_accumulation_keeps_its_visibility_once() {
     // XeGTAO's noise differs between the frames, so the second's holds
     // another value somewhere; the first's still holds its own.
     assert!(first != second, "the fixture's frames must differ");
-    let kept: Vec<f32> = bytemuck::pod_collect_to_vec(&crate::test_support::read(
-        &device,
-        &queue,
-        first_view.texture(),
-        4,
-    ));
+    let kept: Vec<f32> = visibility_texels(&device, &queue, first_view.texture())
+        .into_iter()
+        .map(|texel| texel[0])
+        .collect();
     assert!(&kept == first, "the second frame wrote the first's half");
 }
 
@@ -2306,6 +2312,202 @@ fn packed_checker_pair_roundtrips_all_states() {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+// Defects: the bent normal leaves an unoccluded receiver's normal (a slice
+// frame, view-to-world transform or sign off), turns toward an occluder
+// rather than away, stops short of a contact (the denoiser blends the other
+// face's across the edge), or reaches the output as NaN. Oracles, from the
+// cosine-weighted mean of the visible directions (Jimenez et al. 2016,
+// Algorithm 2): an open plane's whole hemisphere is visible, so its mean is
+// its normal; at the fixture's 90-degree wall-floor corner each face's
+// visible directions near the contact line are the quarter-space between the
+// two faces, so its mean leans to the open quadrant's diagonal (exactly the
+// diagonal at contact) and away from the other face. Each holds full-rate
+// (Low) and checkerboard (Ultra), with world normals both ways round (the
+// rotated camera), through the temporal accumulation. The sky holds the
+// stand-in (1, 0, 0, 0).
+#[test]
+fn bent_normals_lean_to_the_open_directions() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    use crate::settings::AmbientOcclusionQuality as Quality;
+    let size = [129u32, 113];
+    let projection = crate::perspective(60f32.to_radians(), size[0] as f32 / size[1] as f32, 0.1);
+    let motion = crate::view::targets::target(
+        &device,
+        "still scene motion",
+        size,
+        wgpu::TextureFormat::Rgba16Float,
+    );
+    queue.write_texture(
+        motion.texture().as_image_copy(),
+        bytemuck::cast_slice(&vec![[0u16, 0, 0, 0x3c00]; (size[0] * size[1]) as usize]),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size[0] * 8),
+            rows_per_image: None,
+        },
+        motion.texture().size(),
+    );
+    let run = |quality,
+               rotated: bool,
+               depth: &wgpu::TextureView,
+               normals: &wgpu::TextureView,
+               frames: u32| {
+        let mut view: crate::shading::uniforms::ViewUniform = bytemuck::Zeroable::zeroed();
+        let turn = if rotated {
+            glam::Mat4::from_diagonal(glam::Vec4::new(-1.0, 1.0, -1.0, 1.0))
+        } else {
+            glam::Mat4::IDENTITY
+        };
+        view.view = turn.to_cols_array_2d();
+        view.projection = projection.to_cols_array_2d();
+        let mut ao =
+            super::AmbientOcclusion::new(&crate::view::compile::Creator::now(&device), &queue)
+                .now();
+        let mut cameras = crate::view::history::CameraHistory::default();
+        let camera = crate::view::history::CameraFrame {
+            view: turn,
+            projection,
+            jitter: [0.; 2],
+        };
+        for frame in 0..frames {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            ao.encode(
+                &device,
+                &queue,
+                &mut encoder,
+                depth,
+                normals,
+                &view,
+                quality,
+                1.0,
+                frame,
+                None,
+            );
+            let history = cameras.begin(camera, frame == 0, glam::DVec3::ZERO, 0.0, 0);
+            ao.resolve(
+                &device,
+                &queue,
+                &mut encoder,
+                depth,
+                &motion,
+                history,
+                quality,
+                1.0,
+                None,
+            );
+            queue.submit([encoder.finish()]);
+            cameras.finish(history);
+            ao.settle(true);
+        }
+        let output = ao.output().expect("it resolved a frame");
+        visibility_texels(&device, &queue, output.view.texture())
+    };
+    let dot = |a: [f32; 4], n: glam::Vec3| glam::Vec3::new(a[1], a[2], a[3]).dot(n);
+    for quality in [Quality::Low, Quality::Medium, Quality::High, Quality::Ultra] {
+        for rotated in [false, true] {
+            // The fixture's world normals: the camera's turn flips x and z.
+            let flip = if rotated { -1.0 } else { 1.0 };
+            let floor = glam::Vec3::new(0., 0., flip);
+            let wall = glam::Vec3::new(-flip, 0., 0.);
+            let diagonal = (floor + wall).normalize();
+            let (depth, normals) =
+                analytic_geometry(&device, &queue, size, projection, false, rotated, None);
+            let open = run(quality, rotated, &depth, &normals, 32);
+            let least = open
+                .iter()
+                .map(|&texel| dot(texel, floor))
+                .fold(f32::INFINITY, f32::min);
+            let error = open.iter().map(|t| 1. - t[0]).sum::<f32>() / open.len() as f32;
+            println!(
+                "{quality:?} rotated={rotated}: open plane least bent.n {least:.6}, visibility error {error:.4}"
+            );
+            for (i, texel) in open.iter().enumerate() {
+                assert!(
+                    texel.iter().all(|c| c.is_finite()),
+                    "open texel {i} {texel:?}"
+                );
+            }
+            // The open-plane budget (README.md); Low takes one slice a frame,
+            // so only its accumulation averages the slice's direction away.
+            assert!(error <= 0.025, "open plane occluded: {error}");
+            let bound = if quality == Quality::Low { 0.99 } else { 0.999 };
+            assert!(least > bound, "open plane's bent normal leaves it: {least}");
+
+            let (depth, normals) =
+                analytic_geometry(&device, &queue, size, projection, true, rotated, None);
+            let corner = run(quality, rotated, &depth, &normals, 32);
+            assert!(
+                corner.iter().flatten().all(|c| c.is_finite()),
+                "NaN at the corner"
+            );
+            // Each row's floor (x < 0.6 m on the plane) and wall pixels by
+            // the fixture's own ray, within 0.25 m of the contact line.
+            let (mut floor_least, mut wall_least) = (f32::INFINITY, f32::INFINITY);
+            let mut contacts = Vec::new();
+            for y in 8..size[1] - 8 {
+                let mut last_floor = None;
+                let mut first_wall = None;
+                for x in 0..size[0] {
+                    let ray_x = ((x as f32 + 0.5) / size[0] as f32 * 2. - 1.) / projection.x_axis.x;
+                    let texel = corner[(y * size[0] + x) as usize];
+                    let on_wall = ray_x > 0. && 0.6 / ray_x < 3.;
+                    if on_wall {
+                        first_wall.get_or_insert(texel);
+                        // The wall point's height above the floor.
+                        let above = 3. - 0.6 / ray_x;
+                        if above <= 0.25 {
+                            wall_least = wall_least.min(dot(texel, diagonal) - wall.dot(diagonal));
+                        }
+                    } else {
+                        last_floor = Some(texel);
+                        if 0.6 - 3. * ray_x <= 0.25 {
+                            floor_least =
+                                floor_least.min(dot(texel, diagonal) - floor.dot(diagonal));
+                        }
+                    }
+                }
+                let (floor_contact, wall_contact) = (last_floor.unwrap(), first_wall.unwrap());
+                contacts.push([dot(floor_contact, diagonal), dot(wall_contact, diagonal)]);
+            }
+            let contact_least = contacts
+                .iter()
+                .flatten()
+                .copied()
+                .fold(f32::INFINITY, f32::min);
+            println!(
+                "{quality:?} rotated={rotated}: corner bent.diagonal - n.diagonal floor {floor_least:.4} wall {wall_least:.4}; contact pixels' least bent.diagonal {contact_least:.4} (normal's {:.4})",
+                floor.dot(diagonal)
+            );
+            assert!(floor_least > 0., "a floor bent normal leans to the wall");
+            assert!(wall_least > 0., "a wall bent normal leans to the floor");
+            assert!(
+                contact_least > floor.dot(diagonal) && contact_least > 0.25,
+                "a contact pixel's bent normal stops short: {contact_least}"
+            );
+        }
+    }
+
+    // The sky above a plane's lower half: (1, 0, 0, 0) there, no NaN.
+    let fragment = format!(
+        "let sky=pixel.y<{half}.; let n=vec3(0.,0.,1.); \
+         var o:Output; o.normal=gbuffer_encode_normals(n,n); o.depth=select({near}/3.,0.,sky); return o;",
+        half = size[1] / 2,
+        near = projection.w_axis.z,
+    );
+    let (depth, normals) = rasterize(&device, &queue, size, &fragment);
+    for quality in [Quality::Low, Quality::Ultra] {
+        let texels = run(quality, false, &depth, &normals, 4);
+        for (i, texel) in texels.iter().enumerate() {
+            assert!(texel.iter().all(|c| c.is_finite()), "texel {i} {texel:?}");
+            if (i as u32) < size[0] * (size[1] / 2) {
+                assert_eq!(*texel, [1., 0., 0., 0.], "{quality:?}: sky texel {i}");
             }
         }
     }

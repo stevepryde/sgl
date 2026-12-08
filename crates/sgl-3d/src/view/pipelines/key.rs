@@ -323,12 +323,12 @@ impl PipelineKey {
             ) && !self.pass.volume();
             constants.push(("motion_vertices", f64::from(u8::from(motion))));
         }
-        // The camera's opaque lighting alone leaves its indirect diffuse
-        // light to the screen probes.
-        if let GeometryPass::Lighting { screen_probes, .. }
-        | GeometryPass::Fused { screen_probes } = self.pass
+        // The camera's opaque lighting alone leaves the dynamic GI cascades'
+        // light to the opaque stage's resolve.
+        if let GeometryPass::Lighting { deferred_gi, .. } | GeometryPass::Fused { deferred_gi } =
+            self.pass
         {
-            constants.push(("screen_probes_enabled", f64::from(u8::from(screen_probes))));
+            constants.push(("deferred_gi_enabled", f64::from(u8::from(deferred_gi))));
         }
         if samples_maps(self.pass, self.variant.alpha) {
             constants.push(masked);

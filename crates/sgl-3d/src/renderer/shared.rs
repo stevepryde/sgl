@@ -127,7 +127,12 @@ impl Shared {
         scene: &mut Scene,
         timing: Option<&crate::timing::GpuTiming>,
     ) {
-        self.mip_chains
-            .build(&self.compiler, gpu, scene.materials.chains(), timing);
+        self.mip_chains.build(
+            &self.compiler,
+            gpu,
+            scene.materials.chains(),
+            &scene.rays,
+            timing,
+        );
     }
 }

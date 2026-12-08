@@ -291,3 +291,57 @@ fn the_ambient_split_survives_the_lit_colour_target() {
         assert_eq!(sky_visibility, 0.5);
     }
 }
+
+// Plausible defects: the normal turned by the visibility rather than the
+// occlusion (1 - visibility), the stand-in target (1, 0, 0, 0) or a texel
+// without a bent normal turning the normal toward +Z or to NaN, or a bent
+// normal behind the surface turning it. Each expected value is worked by
+// hand from occlusion_bent_normal's contract (view/targets.rs
+// AMBIENT_VISIBILITY_FORMAT); the bound is f32 rounding.
+#[test]
+fn the_bent_normal_turns_the_normal_as_far_as_it_is_occluded() {
+    let up = [0., 0., 1., 0.];
+    let diagonal = std::f32::consts::FRAC_1_SQRT_2;
+    // (texel, normal), and the direction it gathers from.
+    let cases = [
+        ([1., 0., 0., 0.], up, [0., 0., 1.]),
+        ([0.5, 0., 0., 0.], up, [0., 0., 1.]),
+        ([0.5, 0., 0., -1.], up, [0., 0., 1.]),
+        ([0.5, 1., 0., 0.], up, [0., 0., 1.]),
+        ([1., 0.6, 0., 0.8], up, [0., 0., 1.]),
+        ([0., 0.6, 0., 0.8], up, [0.6, 0., 0.8]),
+        // Halfway between the normal and a bent normal 45 degrees off it.
+        (
+            [0.5, diagonal, 0., diagonal],
+            up,
+            [0.382_683_4, 0., 0.923_879_5],
+        ),
+        // (0, 0.8, 0.4) normalized: (0, 2, 1) / sqrt(5).
+        (
+            [0.5, 0., 0.6, 0.8],
+            [0., 1., 0., 0.],
+            [0., 0.894_427_2, 0.447_213_6],
+        ),
+    ];
+    let inputs: Vec<[f32; 4]> = cases
+        .iter()
+        .flat_map(|(texel, normal, _)| [*texel, *normal])
+        .collect();
+    let Some(rows) = observe(
+        &inputs,
+        r#" for (var i=0u;i<CASES/2u;i++) {
+  result[i]=vec4(occlusion_bent_normal(cases[2u*i],cases[2u*i+1u].xyz),0.);
+ }"#,
+        cases.len(),
+    ) else {
+        return;
+    };
+    for ((texel, normal, expected), row) in cases.iter().zip(&rows) {
+        for channel in 0..3 {
+            assert!(
+                (row[channel] - expected[channel]).abs() <= 1e-6,
+                "texel {texel:?} on normal {normal:?} gathers from {row:?}, not {expected:?}"
+            );
+        }
+    }
+}

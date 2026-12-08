@@ -164,7 +164,8 @@ pub enum DiagnosticTarget {
     SourceId,
     /// The linear HDR scene after reflections and transparent effects.
     Composite,
-    /// R32Float: the frame's accumulated XeGTAO visibility, 0 to 1, when
+    /// Rgba32Float: the frame's accumulated XeGTAO visibility, 0 to 1, in R
+    /// and its world-space unit bent normal in GBA (0 where none), when
     /// ambient occlusion ran.
     AmbientOcclusion,
     /// Rgba16Float at the output size: the tone-mapped scene before
@@ -187,17 +188,13 @@ pub enum DiagnosticTarget {
     /// of field, before motion blur, bloom and tone mapping, when depth of
     /// field ran.
     DepthOfField,
-    /// Rgba16Float: the screen probes' light at each lit pixel, when they
-    /// ran (`DynamicGiQuality::Ultra`): in RGB the irradiance about the
-    /// pixel's base normal over π, which is the radiance of a uniform
-    /// surrounding, and in A the share of it the sky gave.
-    ScreenProbeLight,
-    /// R32Uint: what the screen probes keep of each lit pixel beside its
-    /// light, when they ran: in the top six bits the frames its light has
-    /// accumulated, at most 32 (0: none, a pixel no probe shares a surface
-    /// with yet), below them the bits of its view depth's float less the
-    /// low six.
-    ScreenProbeHistory,
+    /// Rgba32Float: the dynamic GI light the opaque stage resolves once a
+    /// pixel, when the resolve ran (not with `DisabledLayers::deferred_gi`): at each lit opaque pixel the camera's
+    /// lighting left it to, in RGB the irradiance the cascades and, in the
+    /// share they leave, the frame's ambient give it about its bent base
+    /// normal over π, which is the radiance of a uniform surrounding, and in
+    /// A the sky's visibility there; 0 elsewhere.
+    DynamicGiLight,
 }
 
 /// `texture`'s rows, `bpp` bytes a texel, without row padding, once the GPU
@@ -294,7 +291,10 @@ pub async fn read_map_async(
     let rays = if ray.is_empty() {
         None
     } else {
-        let bytes = crate::scene::rays::SceneRays::image_texel_bytes(&ray);
+        let bytes = crate::scene::rays::SceneRays::image_texel_bytes(
+            &ray,
+            [texture.width(), texture.height()],
+        );
         let buffer = crate::counters::buffer(
             device,
             &wgpu::BufferDescriptor {

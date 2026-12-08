@@ -114,8 +114,12 @@ pub(super) struct Volume {
     /// The frames that ran the probes since they started: the next's
     /// number.
     pub frame: u32,
-    /// The most rays a probe traces, which the rays' textures hold.
+    /// The most rays the quality asks a probe to trace.
     pub max_rays: u32,
+    /// The most rays a probe traces, which the rays' textures hold: the
+    /// quality's, or as many as the lattice's results hold within the
+    /// device's limits (`held_rays`).
+    pub held_rays: u32,
     /// Its layer of the probe texture, which the blends write.
     pub probes: wgpu::TextureView,
     pub buffers: Buffers,
@@ -374,14 +378,16 @@ impl Volume {
     /// Makes its rays' textures again for at most `max_rays` a probe: they
     /// hold nothing from frame to frame.
     pub fn set_max_rays(&mut self, device: &wgpu::Device, layouts: &Layouts, max_rays: u32) {
+        let held_rays = layout::held_rays(self.installed.probes, &device.limits(), max_rays);
         self.rays = self.buffers.rays(
             device,
             layouts,
             &self.probes,
             self.installed.probes,
-            max_rays,
+            (held_rays, max_rays),
         );
         self.max_rays = max_rays;
+        self.held_rays = held_rays;
     }
 
     /// The width and height its probes take of its layer.
@@ -407,30 +413,39 @@ impl Buffers {
         max_rays: u32,
     ) -> Volume {
         let probes = probe_layer(probes, layer);
-        let rays = self.rays(device, layouts, &probes, installed.probes, max_rays);
+        let held_rays = layout::held_rays(installed.probes, &device.limits(), max_rays);
+        let rays = self.rays(
+            device,
+            layouts,
+            &probes,
+            installed.probes,
+            (held_rays, max_rays),
+        );
         Volume {
             installed,
             frame,
             max_rays,
+            held_rays,
             probes,
             buffers: self,
             rays,
         }
     }
 
-    /// The rays' textures for at most `max_rays` a probe of a lattice of
+    /// The rays' textures for at most `held_rays` a probe of a lattice of
     /// `lattice`, and the groups that bind them with the volume's buffers
     /// and its layer `probes`: the results hold each probe's slots, and the
-    /// list a frame's rays, at most the frame's budget.
+    /// list a frame's rays, at most the frame's budget at the quality's
+    /// `max_rays`.
     fn rays(
         &self,
         device: &wgpu::Device,
         layouts: &Layouts,
         probes: &wgpu::TextureView,
         lattice: [u32; 3],
-        max_rays: u32,
+        (held_rays, max_rays): (u32, u32),
     ) -> Rays {
-        let slots = probe_count(lattice) * u64::from(layout::ray_stride(max_rays));
+        let slots = probe_count(lattice) * u64::from(layout::ray_stride(held_rays));
         let list = texture(
             device,
             "dynamic GI ray list",

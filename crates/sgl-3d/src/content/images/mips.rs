@@ -171,7 +171,7 @@ impl Transfer {
 
 /// An image's mip chain filtered on the CPU: each level the area-weighted
 /// mean of the level above (`footprint`), RGB in linear light where `srgb`.
-fn rgba8_levels(image: &image::RgbaImage, srgb: bool) -> Vec<image::RgbaImage> {
+pub(crate) fn rgba8_levels(image: &image::RgbaImage, srgb: bool) -> Vec<image::RgbaImage> {
     let transfer = Transfer::get();
     let mut levels = vec![image.clone()];
     loop {

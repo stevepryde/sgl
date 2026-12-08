@@ -113,7 +113,7 @@ fn fused_and_split_opaque_write_the_same_targets() {
             let visibility = renderer
                 .view
                 .diagnostic_target(DiagnosticTarget::AmbientOcclusion)
-                .map(|view| test_support::read(&device, &queue, view.texture(), 4));
+                .map(|view| test_support::read(&device, &queue, view.texture(), 16));
             assert_eq!(
                 visibility.is_some(),
                 ambient_occlusion != AmbientOcclusionQuality::Off,

@@ -100,8 +100,8 @@ fn blocked(block: &Block, to: DVec3, margin: f64) -> bool {
 }
 
 /// Every draw of `lamps` at the hit, about `block`: `probe_hit_light`'s
-/// light for 4,096 random triples drawn as a screen probe's ray draws its
-/// own (trace.wgsl), `seed` standing for the frame.
+/// light for 4,096 random triples drawn as a dynamic GI probe's ray draws
+/// its own (stages/dynamic_gi/trace.wgsl), `seed` standing for the frame.
 fn draws(lamps: &[Lamp], block: Option<&Block>, seed: u32) -> Option<Vec<DVec3>> {
     let (device, queue) = test_support::device()?;
     // World-space reflections' frames cull the scene's lights for ray hits
@@ -232,8 +232,8 @@ fn idle() -> [Lamp; 7] {
 
 // Plausible defects: the draw is uniform among a cluster's lights (the
 // defect #1042 reports: with one light of N lighting a hit, N - 1 draws of N
-// return nothing and one N times the light, which a screen probe's texel
-// holds raw), or the weight a draw returns is not the sum over the drawn
+// return nothing and one N times the light, which a probe's ray holds
+// raw), or the weight a draw returns is not the sum over the drawn
 // light's luminance (N, or the count of lights that passed). The oracle is
 // the light's closed form: with one lamp of eight lighting the hit,
 // wherever it stands in the scene's list, every one of 4,096 draws returns

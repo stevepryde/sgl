@@ -50,10 +50,15 @@ pub(crate) const DATA_SLABS: u32 = DEPTH_TEXELS;
 /// The probe texture's format: RGBA16F, which filters and stores from
 /// compute on every device.
 pub(crate) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// The most rays a probe traces a frame at any quality: Wicked Engine's
-/// default `DDGI_RAYCOUNT` (df44c3d wiRenderer.cpp 143), High's
+/// The most rays a probe traces a frame at any quality: Ultra's, twice
+/// Wicked Engine's default `DDGI_RAYCOUNT` (df44c3d wiRenderer.cpp 143)
 /// (`DDGI_MOST_RAYS`).
-pub(crate) const MOST_RAYS: u32 = 256;
+pub(crate) const MOST_RAYS: u32 = 512;
+/// The rays a probe traces a frame at most at which every lattice a device
+/// admits holds its rays (`fits`): High's, Wicked Engine's default
+/// `DDGI_RAYCOUNT`. A lattice whose results cannot hold more takes fewer at
+/// Ultra (`held_rays`).
+pub(crate) const ADMITTED_RAYS: u32 = 256;
 /// The fixed rays each probe traces a frame beside its others, which
 /// classify it and are not blended (`DDGI_FIXED_RAYS_PER_FRAME`).
 pub(crate) const FIXED_RAYS_PER_FRAME: u32 = 4;
@@ -96,7 +101,7 @@ pub(crate) fn ray_texture_size(rays: u64) -> [u64; 2] {
 }
 
 /// Whether a lattice of `probes` fits `limits`: its probe texture and its
-/// rays at `MOST_RAYS` within the largest 2D texture, and its history
+/// rays at `ADMITTED_RAYS` within the largest 2D texture, and its history
 /// within one storage binding.
 pub(crate) fn fits(probes: [u32; 3], limits: &wgpu::Limits) -> bool {
     let count = probes.iter().map(|&n| u64::from(n)).product::<u64>();
@@ -106,13 +111,25 @@ pub(crate) fn fits(probes: [u32; 3], limits: &wgpu::Limits) -> bool {
         .min(limits.max_buffer_size);
     let textures = [
         texture_size(probes),
-        ray_texture_size(count * u64::from(ray_stride(MOST_RAYS))),
+        ray_texture_size(count * u64::from(ray_stride(ADMITTED_RAYS))),
     ];
     textures
         .iter()
         .all(|size| size.iter().all(|&side| side <= largest))
         && count * HISTORY_BYTES <= binding
-        && count * u64::from(ray_stride(MOST_RAYS)) <= u64::from(u32::MAX)
+        && count * u64::from(ray_stride(ADMITTED_RAYS)) <= u64::from(u32::MAX)
+}
+
+/// The most rays up to `max_rays` a probe of a lattice of `probes` that
+/// `fits` `limits` traces a frame: as many as its ray results hold within
+/// the largest 2D texture and the slots' 32-bit indices, never fewer than
+/// `ADMITTED_RAYS`, for which `fits` holds room.
+pub(crate) fn held_rays(probes: [u32; 3], limits: &wgpu::Limits, max_rays: u32) -> u32 {
+    let count = probes.iter().map(|&n| u64::from(n)).product::<u64>().max(1);
+    let slots =
+        (u64::from(limits.max_texture_dimension_2d) * u64::from(RAY_ROW)).min(u64::from(u32::MAX));
+    let held = (slots / count).saturating_sub(u64::from(FIXED_RAYS_PER_FRAME));
+    max_rays.min(u32::try_from(held).unwrap_or(u32::MAX).max(ADMITTED_RAYS))
 }
 
 /// The layout this module mirrors.
@@ -144,4 +161,40 @@ pub(crate) fn constants() -> Vec<super::layout_tests::Constant> {
     .into_iter()
     .map(|(name, value)| Constant::new("geometry", name, naga::Literal::U32(value)))
     .collect()
+}
+
+/// Plausible defect: Ultra's rays overrun a large lattice's ray results,
+/// a texture past the device's largest, or Ultra takes fewer rays than its
+/// lattice holds. Oracle: under WebGPU's default limits, a lattice that
+/// `fits` but whose results cannot hold 512 rays a probe takes the most
+/// rays whose results still lie within the largest 2D texture, one more
+/// would not, and never fewer than High's; a small one takes Ultra's 512.
+#[test]
+fn ultra_takes_the_most_rays_a_lattice_holds_within_the_device() {
+    let limits = wgpu::Limits::default();
+    let largest = u64::from(limits.max_texture_dimension_2d);
+    let rows = |probes: [u32; 3], rays: u32| {
+        let count = probes.iter().map(|&n| u64::from(n)).product::<u64>();
+        ray_texture_size(count * u64::from(ray_stride(rays)))[1]
+    };
+    let small = [16, 10, 16];
+    assert!(fits(small, &limits));
+    assert_eq!(held_rays(small, &limits, MOST_RAYS), MOST_RAYS);
+    let large = [21, 21, 100];
+    assert!(fits(large, &limits));
+    assert!(
+        rows(large, MOST_RAYS) > largest,
+        "the lattice holds Ultra's rays"
+    );
+    let held = held_rays(large, &limits, MOST_RAYS);
+    assert!((ADMITTED_RAYS..MOST_RAYS).contains(&held), "{held} rays");
+    assert!(
+        rows(large, held) <= largest,
+        "{held} rays overrun the results"
+    );
+    assert!(
+        rows(large, held + 1) > largest,
+        "{held} rays leave room for more"
+    );
+    assert_eq!(held_rays(large, &limits, ADMITTED_RAYS), ADMITTED_RAYS);
 }

@@ -368,7 +368,7 @@ fn occlusion_and_specular_maps_shade_as_their_products() {
   ray.direction=vec4(normalize(vec3(targets[q],-4.)),100.);
   let hit=scene_decode_hit(scene_trace_nearest(ray,SCENE_SIDES_AS_RASTER),ray.origin.xyz,ray.direction.xyz);
   let material=scene_material(hit.material_word);
-  let s=ray_surface(hit,material,ray_base_color(hit,material),vec3(0.),-ray.direction.xyz,cluster_range(hit.position,vec2(0.)));
+  let s=ray_surface(hit,material,ray_base_color(hit,material,RayCone(0.,1.)),vec3(0.),-ray.direction.xyz,cluster_range(hit.position,vec2(0.)),RayCone(0.,1.));
   output[q]=vec4(s.dielectric_f0,s.specular);
   output[4u+q]=vec4(s.occlusion,0.,0.,0.);
  }
@@ -682,7 +682,7 @@ fn an_occlusion_map_samples_its_own_set_transform_and_state() {
   ray.direction=vec4(normalize(vec3(targets[q],-4.)),100.);
   let hit=scene_decode_hit(scene_trace_nearest(ray,SCENE_SIDES_AS_RASTER),ray.origin.xyz,ray.direction.xyz);
   let material=scene_material(hit.material_word);
-  let s=ray_surface(hit,material,ray_base_color(hit,material),vec3(0.),-ray.direction.xyz,cluster_range(hit.position,vec2(0.)));
+  let s=ray_surface(hit,material,ray_base_color(hit,material,RayCone(0.,1.)),vec3(0.),-ray.direction.xyz,cluster_range(hit.position,vec2(0.)),RayCone(0.,1.));
   output[q]=vec4(s.dielectric_f0,s.occlusion);
  }
 }

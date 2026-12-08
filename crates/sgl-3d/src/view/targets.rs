@@ -77,25 +77,32 @@ pub(crate) fn composition_targets() -> [Option<wgpu::ColorTargetState>; 2] {
 
 /// The frame's ambient visibility, which the opaque stage's ambient
 /// occlusion accumulates and source completion and composition read: 0 to 1
-/// in the red of an R32Float target. It is the half its history pair wrote
+/// in the red of an Rgba32Float target, and XeGTAO's world-space unit bent
+/// normal in green, blue and alpha (0 where it has none), which
+/// `occlusion_bent_normal` (shading/occlusion.wgsl) reads. A target the stage
+/// did not write holds (1, 0, 0, 0). It is the half its history pair wrote
 /// this frame, which no copy repeats, so `half` names it and a reader keeps
 /// a bind group a half.
-pub(crate) const AMBIENT_VISIBILITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+pub(crate) const AMBIENT_VISIBILITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 #[derive(Clone, Copy)]
 pub(crate) struct AmbientVisibility<'a> {
     pub view: &'a wgpu::TextureView,
     pub half: usize,
 }
 
-/// The frame's screen probe light (`stages::screen_probes`), which source
-/// completion and composition read: each lit opaque pixel's irradiance / PI
-/// over its mapped normal in rgb and the sky's visibility there in alpha.
-/// It is the half its history pair wrote this frame, as the ambient
-/// visibility is.
+/// The frame's deferred dynamic GI light (the opaque stage's resolve,
+/// `stages::opaque::dynamic_gi`), which source completion and composition
+/// read: at each lit opaque pixel that left the cascades' light to it
+/// (shading/gbuffer.wgsl's deferred split), the light the cascades and, in
+/// the share they leave, the frame's ambient give it, irradiance / PI, in
+/// rgb, and the sky's visibility there in alpha. At full precision: the
+/// response it multiplies is already rounded to half precision in the
+/// G-buffer, so a second rounding would double the deferred light's
+/// departure from the inline light it stands for (D-169).
+pub(crate) const DYNAMIC_GI_LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 #[derive(Clone, Copy)]
-pub(crate) struct ScreenProbeLight<'a> {
+pub(crate) struct DynamicGiLight<'a> {
     pub view: &'a wgpu::TextureView,
-    pub half: usize,
 }
 
 /// The targets opaque writes and later stages read, at the render size.

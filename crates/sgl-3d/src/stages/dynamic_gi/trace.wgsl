@@ -77,6 +77,16 @@ fn ddgi_spherical_fibonacci(i:f32,n:f32)->vec3<f32> {
  let sin_theta=sqrt(clamp(1.-cos_theta*cos_theta,0.,1.));
  return vec3(cos(phi)*sin_theta,sin(phi)*sin_theta,cos_theta);
 }
+// The angle a probe's ray spreads by, one of `rays` over the sphere: the
+// side of the solid angle each covers, 4 pi / rays, so the cone's footprint
+// at a hit is that share of the sphere seen from the probe, and the hit's
+// textures are read at the level of detail the probe's whole set of rays
+// resolves (surface_ray.wgsl, ray_cone), as Ray Tracing Gems ch. 20's ray
+// cones (Akenine-Möller et al., 2019) give a ray its spread.
+const DDGI_RAY_SPHERE:f32=12.566370614359172;
+fn ddgi_ray_cone_spread(rays:u32)->f32 {
+ return sqrt(DDGI_RAY_SPHERE/f32(max(rays,1u)));
+}
 // A traced ray: where its result goes, the result, and with ray
 // observation what its walks cost (ddgi_trace_ray).
 struct DdgiTraced {
@@ -131,7 +141,7 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
    }
    if !fixed {
     let random=vec3(ddgi_rng_next_float(&rng),ddgi_rng_next_float(&rng),ddgi_rng_next_float(&rng));
-    ray.radiance=shade_ray_hit(hit,-direction,SHADOW_RECEIVER_PROBE_HIT,random);
+    ray.radiance=shade_ray_hit(hit,-direction,SHADOW_RECEIVER_PROBE_HIT,random,ddgi_ray_cone_spread(ray_count));
    }
   }
  }

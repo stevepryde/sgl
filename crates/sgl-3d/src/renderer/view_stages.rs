@@ -11,7 +11,6 @@ use crate::shading::uniforms::FrameValues;
 use crate::stages::cull::Cull;
 use crate::stages::opaque::Opaque;
 use crate::stages::prepare::Prepare;
-use crate::stages::screen_probes::ScreenProbes;
 use crate::stages::shadows::contact::ContactShadowStage;
 use crate::stages::shadows::traced::TracedShadows;
 use crate::stages::shadows::traced::slots::SlotLights;
@@ -395,7 +394,6 @@ pub(super) fn finish_view(
         fog,
         opaque,
         reflections,
-        screen_probes,
         transparent,
         exposure,
         antialiasing,
@@ -453,24 +451,6 @@ pub(super) fn finish_view(
         &mut ctx,
     );
     traced_shadows.keep_slot_lights(slot_lights);
-    // The screen probes, from the opaque depth, normals and motion, before
-    // the receiver pass draws over the motion. A view that does not run
-    // them keeps neither their targets nor their history.
-    if ctx.effective.screen_probes {
-        screen_probes
-            .get_or_insert_with(|| {
-                Box::new(ScreenProbes::new(
-                    device,
-                    &ctx.bindings.lit,
-                    &ctx.bindings.scene,
-                    ctx.sizes.render,
-                ))
-            })
-            .encode(&mut ctx);
-    } else {
-        *screen_probes = None;
-    }
-    let probe_light = screen_probes.as_deref().and_then(ScreenProbes::output);
     // The camera's statistics, once both phases have appended to its sets.
     statistics.copy(
         device,
@@ -530,7 +510,8 @@ pub(super) fn finish_view(
         );
     }
     let ambient_occlusion = opaque.visibility();
-    reflections.complete(&mut ctx, ambient_occlusion, probe_light);
+    let dynamic_gi = opaque.dynamic_gi();
+    reflections.complete(&mut ctx, ambient_occlusion, dynamic_gi);
     // Blended surfaces, additive effects and mist belong to both what the
     // camera sees and what reflections see, where a screen-space method
     // traces them.
@@ -543,7 +524,7 @@ pub(super) fn finish_view(
     let reflected = reflections.resolve(
         &mut ctx,
         post_fx.as_deref_mut(),
-        (ambient_occlusion, probe_light),
+        (ambient_occlusion, dynamic_gi),
         (pictures, &covered),
     );
     transparent.encode(
@@ -646,7 +627,8 @@ pub(super) fn finish_view(
 /// writes the G-buffer and lights it, followed by ambient occlusion. In the
 /// two-pass form, the G-buffer runs first (per phase with the cull stage
 /// between them while occlusion culling runs), then ray-traced or contact
-/// shadows, then opaque lighting and ambient occlusion.
+/// shadows, then opaque lighting and ambient occlusion. Either form ends
+/// with the dynamic GI resolve where the view defers it.
 pub(super) fn encode_opaque(
     opaque: &mut Opaque,
     cull: &mut Cull,
@@ -667,6 +649,7 @@ pub(super) fn encode_opaque(
         .or(contact.map(CameraMask::Contact));
     opaque.encode_lighting(ctx, mask);
     opaque.encode_ambient_occlusion(ctx);
+    opaque.encode_dynamic_gi(ctx);
 }
 
 /// The view holding `kind`.

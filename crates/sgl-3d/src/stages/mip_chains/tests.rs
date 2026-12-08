@@ -69,6 +69,7 @@ fn a_built_chain_is_the_area_mean_of_each_level_above() {
             &Compiler::new(&device),
             (&device, &queue),
             scene.materials.chains(),
+            &scene.rays,
             None,
         );
         for (texture, srgb) in textures.iter().zip([true, false]) {
@@ -130,6 +131,7 @@ fn textures_drawn_together_each_build_their_own_chain() {
         &Compiler::new(&device),
         (&device, &queue),
         scene.materials.chains(),
+        &scene.rays,
         None,
     );
     for (index, source) in images.iter().enumerate() {
@@ -173,6 +175,7 @@ fn colour_is_averaged_in_linear_light_and_data_and_alpha_as_stored() {
         &Compiler::new(&device),
         (&device, &queue),
         scene.materials.chains(),
+        &scene.rays,
         None,
     );
     let within = |code: u8, expected: f64| (f64::from(code) - expected).abs() <= 1.;
@@ -239,7 +242,13 @@ fn prepared_and_compressed_chains_are_uploaded_as_stored_and_build_nothing() {
     let mut stage = MipChains::default();
     let compiler = Compiler::new(&device);
     let before = pipelines();
-    stage.build(&compiler, (&device, &queue), scene.materials.chains(), None);
+    stage.build(
+        &compiler,
+        (&device, &queue),
+        scene.materials.chains(),
+        &scene.rays,
+        None,
+    );
     assert_eq!(pipelines(), before, "nothing to build creates no program");
     for (texture, srgb) in textures.iter().zip([true, false]) {
         assert_eq!(levels(&device, &queue, texture), chain.levels(srgb));
@@ -249,6 +258,7 @@ fn prepared_and_compressed_chains_are_uploaded_as_stored_and_build_nothing() {
         &compiler,
         (&device, &queue),
         decoded.materials.chains(),
+        &decoded.rays,
         None,
     );
     assert!(
@@ -312,7 +322,7 @@ fn a_frames_chains_are_one_timed_span() {
     };
     let mut chains = crate::scene::textures::Chains::default();
     for seed in 0..5 {
-        chains.upload(&device, &queue, &noise(8, 8, seed), true);
+        chains.upload(&device, &queue, &noise(8, 8, seed), true, None);
     }
     let mut stage = MipChains::default();
     let _ = timing.begin_frame(&device, &queue);
@@ -320,6 +330,7 @@ fn a_frames_chains_are_one_timed_span() {
         &Compiler::new(&device),
         (&device, &queue),
         &mut chains,
+        &crate::scene::rays::SceneRays::with_ray_data(&device, crate::scene::RayData::Disabled),
         Some(&timing),
     );
     timing.submitted(&queue);

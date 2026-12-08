@@ -256,7 +256,7 @@ fn rays_decode_every_bc7_mode_and_partition_as_level_0_samples() {
     let texture = scene.materials.texture(0);
     let ray_words = (texture.ray.end - texture.ray.start) as usize;
     assert!(
-        ray_words * 4 <= image.levels[0].len() + 16,
+        ray_words * 4 <= image.levels[0].len() + 24,
         "the ray image takes {ray_words} words for {} bytes of blocks",
         image.levels[0].len()
     );
@@ -618,8 +618,12 @@ fn browser_formats_sample_stored_mips_and_rgba_ray_companions() {
             .add_materials(&device, &queue, &[material], &[Image::Compressed(image)])
             .unwrap();
         let texture = scene.materials.texture(0);
-        // A 12-byte header and exactly four bytes per companion texel.
-        assert_eq!((texture.ray.end - texture.ray.start) * 4, 12 + 4 * 4 * 4);
+        // A 24-byte header, exactly four bytes per companion texel, and the
+        // colour and data chains filtered from it, 2x2 and 1x1 each.
+        assert_eq!(
+            (texture.ray.end - texture.ray.start) * 4,
+            24 + 4 * 4 * 4 + 2 * (2 * 2 + 1) * 4
+        );
         let rays = ray_texels(&device, &queue, &scene, texture.ray.start, [4, 4]);
         for ray in rays {
             assert_eq!(

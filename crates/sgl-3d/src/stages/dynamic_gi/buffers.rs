@@ -145,7 +145,7 @@ const _: () = {
     }
 };
 /// The frame's most rays, fixed rays included, in probes at the tier's
-/// most: 32,768 at High, 16,384 at Low. Wicked's surfel GI traces at most
+/// most: 65,536 at Ultra, 32,768 at High, 16,384 at Low. Wicked's surfel GI traces at most
 /// 100,000 a frame (4323a33c `SURFEL_RAY_BUDGET`) on hardware ray tracing;
 /// on SGL3D's portable walk this many cost Hyperdrive's 3,179-probe course
 /// about 3.4 ms a frame in motion on an Apple M5 (#196). A restart starts

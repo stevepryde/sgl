@@ -1,5 +1,5 @@
 // The scene source's layout: a header, then the ranges content owns
-// (scene::rays): each image's level 0, each material's record, each model's
+// (scene::rays): each image's levels, each material's record, each model's
 // consecutive mesh records, each mesh's chart table, each mesh's section
 // table, each mesh's packed vertices (packed_vertex.wgsl) and indices, and
 // its BVH (`scene_rays_portable.wgsl`), a deforming model's influences and morph
@@ -12,15 +12,26 @@
 const SCENE_HEADER_VISIBILITY_MASK:u32=0u;
 const SCENE_HEADER_STATIC_ROOT:u32=1u;
 const SCENE_HEADER_MOVING_ROOT:u32=2u;
-// An image's: its size and format, then its level 0 row by row: RGBA8
-// texels, or BC7's 4x4 blocks as stored, four words each.
+// An image's: its size and format; the levels each of its chains holds,
+// level 0 among them (1: level 0 alone); the words past its first where
+// its colour chain's (sRGB, averaged in linear light) and its data chain's
+// (averaged as stored) level 1 start, 0 for a use it has no chain for;
+// then its level 0 row by row: RGBA8 texels, or BC7's 4x4 blocks as stored,
+// four words each. A chain's levels follow one another the same way, each
+// half the one above's size, at least 1 texel a side.
 const SCENE_IMAGE_WIDTH:u32=0u;
 const SCENE_IMAGE_HEIGHT:u32=1u;
 const SCENE_IMAGE_FORMAT:u32=2u;
-const SCENE_IMAGE_TEXELS:u32=3u;
+const SCENE_IMAGE_LEVELS:u32=3u;
+const SCENE_IMAGE_COLOR_CHAIN:u32=4u;
+const SCENE_IMAGE_DATA_CHAIN:u32=5u;
+const SCENE_IMAGE_TEXELS:u32=6u;
 // An image's formats.
 const SCENE_IMAGE_RGBA8:u32=0u;
 const SCENE_IMAGE_BC7:u32=1u;
+// The most levels an image's chain holds: a 16384-texel side's
+// (`content::load_budget::MAX_IMAGE_SIDE`).
+const SCENE_IMAGE_MOST_LEVELS:u32=15u;
 // A mesh record's: its packed vertices', indices' and material record's
 // words; its first vertex among its model's, where a deforming instance's
 // vertices of it start (deformation.wgsl); the word where its own chart

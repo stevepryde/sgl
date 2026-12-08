@@ -100,10 +100,10 @@ pub(crate) struct Inputs<'a> {
     /// The half of its history pair that holds it
     /// (`AmbientVisibility::half`), 0 for one that has none.
     pub ambient_occlusion_half: usize,
-    /// The frame's screen probe light, in a frame they run in: what each
-    /// pixel they light gains by its response to it (the ambient target's,
-    /// shading/gbuffer.wgsl).
-    pub screen_probes: Option<crate::view::targets::ScreenProbeLight<'a>>,
+    /// The frame's deferred dynamic GI light, in a frame the opaque stage
+    /// resolved it: what each pixel that left it to the resolve gains by its
+    /// response to it (the ambient target's, shading/gbuffer.wgsl).
+    pub dynamic_gi: Option<crate::view::targets::DynamicGiLight<'a>>,
     pub environment: Environment<'a>,
 }
 
@@ -205,55 +205,40 @@ impl Completion {
     }
 }
 
-/// A pass's group for each pairing of the halves its inputs' history pairs
-/// wrote: the ambient visibility's (`Inputs::ambient_occlusion_half`) and
-/// the screen probe light's (`Inputs::screen_probes`), so the frames that
-/// alternate the halves make no group. It keeps the pairing a frame reads
-/// and the one the frame before it read; a pairing read twice running is
-/// not alternating (neither input has a pair, or a frame was rendered
-/// again), and the other's group then lets go of what it binds.
+/// A pass's group for each half of the ambient visibility's history pair
+/// (`Inputs::ambient_occlusion_half`), so the frames that alternate the
+/// halves make no group. A half read twice running is not alternating
+/// (ambient occlusion is off, or a frame was rendered again), and the other
+/// half's group then lets go of what it binds.
 struct HalfGroups {
-    groups: [CachedGroup; 4],
-    /// The pairing the last frame read, and the one before it.
-    last: [Option<usize>; 2],
+    groups: [CachedGroup; 2],
+    last: Option<usize>,
 }
 
 impl HalfGroups {
     fn new(layout: &wgpu::BindGroupLayout) -> Self {
         Self {
-            groups: [0; 4].map(|_| CachedGroup::new(layout.clone())),
-            last: [None; 2],
+            groups: [0, 1].map(|_| CachedGroup::new(layout.clone())),
+            last: None,
         }
     }
 
     fn forget(&mut self) {
         self.groups.iter_mut().for_each(CachedGroup::forget);
-        self.last = [None; 2];
+        self.last = None;
     }
 
-    /// The group of the pairing `halves`: the ambient visibility's half and
-    /// the screen probe light's.
     fn get(
         &mut self,
-        halves: [usize; 2],
+        half: usize,
         device: &wgpu::Device,
         label: &str,
         entries: &[(u32, wgpu::BindingResource<'_>)],
     ) -> &wgpu::BindGroup {
-        let pairing = halves[0] * 2 + halves[1];
-        let [last, before] = self.last;
-        if last == Some(pairing) {
-            if let Some(before) = before {
-                self.groups[before].forget();
-            }
-            self.last = [last, None];
-        } else {
-            if let Some(before) = before.filter(|&before| before != pairing) {
-                self.groups[before].forget();
-            }
-            self.last = [Some(pairing), last];
+        if self.last.replace(half) == Some(half) {
+            self.groups[1 - half].forget();
         }
-        self.groups[pairing].get(device, label, entries)
+        self.groups[half].get(device, label, entries)
     }
 }
 
@@ -360,7 +345,7 @@ pub(crate) struct ReflectionSource {
     /// stand-in that completion binds and does not write.
     pub(super) incident: wgpu::TextureView,
     /// Bound as world-space reflections while none are traced, and as the
-    /// screen probe light while the probes do not run.
+    /// deferred dynamic GI light while the opaque stage resolves none.
     no_world: wgpu::TextureView,
 }
 impl ReflectionSource {
@@ -538,16 +523,8 @@ impl ReflectionSource {
             (26, wgpu::BindingResource::Sampler(fog.sampler)),
             (
                 28,
-                texture(
-                    input
-                        .screen_probes
-                        .map_or(&self.no_world, |light| light.view),
-                ),
+                texture(input.dynamic_gi.map_or(&self.no_world, |light| light.view)),
             ),
-        ];
-        let halves = [
-            input.ambient_occlusion_half,
-            input.screen_probes.map_or(0, |light| light.half),
         ];
         let Some(completion) = self
             .completions
@@ -556,9 +533,12 @@ impl ReflectionSource {
         else {
             return;
         };
-        let group = completion
-            .groups
-            .get(halves, device, "reflection source inputs", &resources);
+        let group = completion.groups.get(
+            input.ambient_occlusion_half,
+            device,
+            "reflection source inputs",
+            &resources,
+        );
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("reflection source completion"),
             timestamp_writes: timing.and_then(|t| t.compute_pass("reflection source completion")),
@@ -618,11 +598,7 @@ impl ReflectionSource {
             (27, texture(surface_depth)),
             (
                 28,
-                texture(
-                    input
-                        .screen_probes
-                        .map_or(&self.no_world, |light| light.view),
-                ),
+                texture(input.dynamic_gi.map_or(&self.no_world, |light| light.view)),
             ),
         ];
         // Not in a planning pass whose completion is still compiling.
@@ -638,10 +614,7 @@ impl ReflectionSource {
             .as_mut()
             .expect("the variant composes a method's result");
         let group = composition.groups.get(
-            [
-                input.ambient_occlusion_half,
-                input.screen_probes.map_or(0, |light| light.half),
-            ],
+            input.ambient_occlusion_half,
             device,
             "screen-space reflection composition",
             &resources,

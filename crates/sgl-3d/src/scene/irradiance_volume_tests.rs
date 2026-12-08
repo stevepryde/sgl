@@ -1094,17 +1094,25 @@ fn the_sky_visibility_occludes_the_skys_specular_and_not_a_probes() {
 fn centre(gpu: Gpu, renderer: &TestRenderer) -> [f32; 4] {
     let (device, queue) = gpu;
     let targets = renderer.targets();
-    let at = ((SIZE[1] / 2) * SIZE[0] + SIZE[0] / 2) as usize * 8;
+    let pixel = ((SIZE[1] / 2) * SIZE[0] + SIZE[0] / 2) as usize;
+    let at = pixel * 8;
     let composite = test_support::read(device, queue, targets.composite.texture(), 8);
-    let ambient = test_support::read(device, queue, targets.ambient.texture(), 8);
     let rgb: [f32; 3] =
         std::array::from_fn(|channel| test_support::half(&composite[at + channel * 2..]));
-    [
-        rgb[0],
-        rgb[1],
-        rgb[2],
-        test_support::half(&ambient[at + 6..]),
-    ]
+    // A pixel that left its light to the deferred resolve (a negative lit
+    // colour alpha) holds its sky visibility in the resolve's alpha.
+    let color = test_support::read(device, queue, targets.color.texture(), 8);
+    let visibility = match renderer.dynamic_gi_light() {
+        Some(light) if test_support::half(&color[at + 6..]) < 0. => {
+            let light = test_support::read(device, queue, light.texture(), 16);
+            f32::from_le_bytes(light[pixel * 16 + 12..pixel * 16 + 16].try_into().unwrap())
+        }
+        _ => {
+            let ambient = test_support::read(device, queue, targets.ambient.texture(), 8);
+            test_support::half(&ambient[at + 6..])
+        }
+    };
+    [rgb[0], rgb[1], rgb[2], visibility]
 }
 
 // Plausible defects: the opaque pass leaves the ambient target's alpha at
@@ -1206,7 +1214,8 @@ fn completion_occludes_the_skys_specular_by_the_visibility_the_opaque_pass_recor
 }
 
 // Plausible defects: the dynamic GI volume's sky visibility never reaches
-// the ambient target's alpha, so completion reflects the sky in full inside
+// completion (the ambient target's alpha, or the deferred resolve's), so
+// completion reflects the sky in full inside
 // a closed room; or it occludes a probe's specular too. The oracle is
 // Lagarde's occlusion at visibility 0, which is 0 for any lobe: a glossy
 // black wall in a closed, unlit room under a bright sky, whose probes see

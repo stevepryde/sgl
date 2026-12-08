@@ -8,8 +8,7 @@
 //!
 //! Run with `cargo run -p sgl-3d-examples --release --example dynamic_gi --
 //! target/dynamic_gi.png`. Optional `--frames N` (120), `--quality
-//! off|low|high|ultra` (`Settings::dynamic_gi`, High; Ultra adds the
-//! screen probes over the volume), `--probes X,Y,Z` (8,5,8)
+//! off|low|high|ultra` (`Settings::dynamic_gi`, High), `--probes X,Y,Z` (8,5,8)
 //! spreading that many probes over the room, and `--timing`, which prints
 //! the dynamic GI stage's GPU time in each frame, as its probes start and
 //! settle, and each pass's median and 95th percentile over the second half

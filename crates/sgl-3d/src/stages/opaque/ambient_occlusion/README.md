@@ -1,4 +1,4 @@
-# XeGTAO FP32 visibility with temporal filtering
+# XeGTAO FP32 visibility and bent normals with temporal filtering
 
 Authority: Intel GameTechDev/XeGTAO commit
 [`a5b1686c7ea37788eeb3576b5be47f7c03db532c`](https://github.com/GameTechDev/XeGTAO/tree/a5b1686c7ea37788eeb3576b5be47f7c03db532c).
@@ -7,7 +7,8 @@ are preserved in the repository under `reference/`. They are MIT licensed, copyr
 Intel Corporation. The WGSL adaptation retains that license.
 
 Configuration is full-resolution FP32 (`XE_GTAO_FP32_DEPTHS`,
-`XE_GTAO_USE_HALF_FLOAT_PRECISION=0`), scalar visibility, supplied normals,
+`XE_GTAO_USE_HALF_FLOAT_PRECISION=0`), visibility with bent normals
+(`XE_GTAO_COMPUTE_BENT_NORMALS`, see below), supplied normals,
 the Hilbert lookup texture (`XE_GTAO_HILBERT_LUT_AVAILABLE`,
 vaGTAO's 64×64 R16Uint table of `HilbertIndex`), and the upstream default
 one final denoise pass (beta 1.2).
@@ -104,8 +105,31 @@ The default small-radius fade, projected-normal 0.05 adjustment, pixel minimum
 - `NoiseIndex` follows the camera history frame count in every AA mode. The
   original `288 * (NoiseIndex % 64)` Hilbert/R2 offset is unchanged. A camera
   cut restarts that count. AO owns temporal accumulation before lighting.
-- Optional bent normals, generated normals and debug visualizations are not
-  enabled configurations; no replacement AO algorithm is introduced.
+- Bent normals (`XE_GTAO_COMPUTE_BENT_NORMALS`, `XeGTAO.hlsli` 319–322,
+  547–561, 714–717; Jimenez et al. 2016 Algorithm 2) are enabled. `t0` and `t1`
+  are upstream's, evaluated from the horizon cosines by angle-sum and
+  triple-angle identities (the horizons' sines from `sqrt(1 - c²)`, `n`'s from
+  the slice basis) rather than `sin`/`cos` of `FastACos` angles, as the
+  visibility integral above is. Upstream rotates each slice's local vector by
+  `XeGTAO_RotFromToMatrix((0, 0, -1), viewVec)` and sums; the rotation is
+  linear and the same for every slice, so the port sums the local vectors and
+  rotates once. Replacing that rotation with the exact slice basis
+  (`ortho_unit`, `view_vec`) was measured and rejected: it moved the open
+  plane's least `bent · n` from 0.99918 to 0.99717 at Ultra. The bent normal
+  leaves the main pass in world space (the view rotation transposed, after
+  the RH-to-positive-depth reflection) rather than view space, so temporal
+  accumulation across camera rotation blends like directions.
+- The working bent normal is a second `R32Uint` target beside the working
+  word, at the same coordinates (one a checkerboard pair, the active
+  pixel's): `pack4x8snorm` of the world vector, 8 bits an axis as upstream's
+  `XeGTAO_EncodeVisibilityBentNormal`, signed so that 0 is the zero vector,
+  which marks no bent normal (sky, skipped pixel, degenerate sum). The
+  denoiser sums bent normals under the visibility's own weights
+  (`AddSample` over `AOTermType`) and normalizes them (`XeGTAO_Output`),
+  0 staying 0. Skipped checkerboard pixels take their cardinal-only weights'
+  sum.
+- Generated normals and debug visualizations are not enabled configurations;
+  no replacement AO algorithm is introduced.
 
 ## Cost decisions
 
@@ -123,13 +147,18 @@ visibility value unchanged. Not taken:
   the gain would be registers alone, for `SHADER_F16` and a specialised
   pipeline.
 - Shared-memory tiling of `main_pass` edges, fused `resolve_from_working`
-  (20×12 + 18×10 LDS, 1,680 B), packed-pair checkerboard on Medium/High/Ultra,
+  (20×12 + 18×10 LDS, 1,680 B before bent normals' 3,360 B), packed-pair checkerboard on Medium/High/Ultra,
   algebraic horizon integration, hardware point-clamp sampling, batched
   per-slice depth fetches, `Rg32Uint` packed history depth+chart, parallel
   history DRAM fetches, and stationary single-tap reprojection were measured on
   Bistro `street` at 1920×1080 on Apple M5 (sgl#1033) and kept for >2× speedup
   across Medium, High, and Ultra while maintaining full physical and temporal
   acceptance.
+
+Bent normals (sgl#1043) cost the `ambient occlusion` timing group, on Bistro
+`street` at Ultra (`--max-quality`, 240 frames, Apple M5, alternating runs),
+a median of 0.90 ms before against 1.01–1.12 ms with them at 1280×720, and
+2.03–2.11 ms against 2.29–2.48 ms at 1920×1080.
 
 ## Predeclared numerical acceptance
 
@@ -166,13 +195,23 @@ to Rust `hilbert_index`, which fills the lookup texture, and
 to `prefilter_depths` and `prefilter_depth4`. The active scalar,
 supplied-normal `MainPass` branches map to `main_pass`, including
 `CalculateEdges`, `PackEdges`, `FastSqrt`/`FastACos`, and `OutputWorkingTerm`,
-which stores through `pack_working`.
+which stores through `pack_working` and `pack_bent`. `RotFromToMatrix` maps to
+`rotate_from_view_axis`, applied to the bent normal's slice sum.
 `UnpackEdges` maps to `unpack_edges`; `AddSample` and final `Output` map to
 `denoise_pixel`, which `denoise` runs for each pixel of its pair.
 The signed arithmetic right shift in `FastSqrt` is retained exactly.
 The raster-jitter reconstruction correction and intentional
 storage/dispatch/normal-coordinate differences are catalogued above. No other
 active-branch mathematical deviations are known after this audit.
+
+Bent normals (`bent_normals_lean_to_the_open_directions`, 129×113, 32
+accumulated frames, both world orientations): the open plane's least
+`bent · n` is 0.99915/0.99915/0.99917 at Medium/High/Ultra and 0.99028 at
+Low, whose one slice a frame only accumulation averages; at the wall–floor
+corner every bent normal within 0.25 m of the contact leans further to the
+open quadrant's diagonal than its normal does (least margin 0.043 floor,
+0.117 wall), and the contact pixels' least `bent · diagonal` is 0.90–0.94
+against the normal's 0.7071. The sky holds (1, 0, 0, 0); no texel is NaN.
 
 The numerical GPU fixture passed with fixed thresholds: open-plane mean error
 0.009444 at 129×113 and 0.005403 at 17×19; junction final mean/max error
@@ -195,13 +234,19 @@ Preserved: bilinear history with 1% relative depth rejection and minimum total
 weight 0.01; 3x3 visibility variance, gamma 0.5–2.5 and motion factor 128
 (history cap raised from 16 to 32 alongside AO-11 departure detection,
 [D-152](../../../../../../specs/decisions.md)). Each half of the history pair keeps two targets: the accumulated visibility
-(`R32Float`, also the stage's output, [D-110](../../../../../../specs/decisions.md))
+in R and world-space unit bent normal in GBA (`Rgba32Float`, also the stage's
+output, [D-110](../../../../../../specs/decisions.md); 0 where there is none)
 and a packed `Rg32Uint` target holding the whole-float view depth (`bitcast<u32>`)
 and the packed ReBLUR fast-history anti-lag state (`fast`, `deviation`, `count`
-in 11/10/11 bits, [D-156](../../../../../../specs/decisions.md)), cutting
-history texture reads/writes from three to two at the same 12 B/px per half.
+in 11/10/11 bits, [D-156](../../../../../../specs/decisions.md)): 24 B/px per
+half. The bent normal takes the visibility's bilinear weights, depth
+rejection and `1 / count` blend, then is normalized (SGL3D's own: upstream
+has no temporal pass). It is a vector rather than an octahedral pair, so
+blending it is linear and 0 can mark none. Visibility stays 32-bit: at
+f16's 2⁻¹¹ step near 1, a `1 / 32` blend of a difference under two 8-bit
+steps rounds to no change.
 In production, fusing denoise into `resolve_from_working` drops the intermediate
-4 B/px denoised target for 28 B/px total across AO's own targets (32 B/px in
+4 B/px denoised target for 56 B/px total across AO's own targets (60 B/px in
 tests that also allocate the standalone `denoise` output). Stationary pixels
 (`f == (0, 0)`) take a single-tap reprojection fast path, and depth+chart and
 visibility reads issue back-to-back to overlap DRAM latency. Under checkerboard

@@ -1,6 +1,7 @@
 // A world-space ray hit's Surface (surface.wgsl). The hit supplies its actual
 // position, authored material and triangle UV differential frames; textures are
-// pulled from the scene's ray buffers at LOD 0, each where its map binding
+// pulled from the scene's ray buffers at the level of detail the ray's cone
+// gives them (ray_cone, ray_map_footprint), each where its map binding
 // samples (ray_map_uv; a normal map's scrolling
 // layers where the frame's time puts them, as raster's), and the decals its
 // list holds (decals.wgsl) sample the atlas's level 0. The outgoing
@@ -39,6 +40,60 @@ fn ray_slot_frame(hit:SceneHit,material:SceneMaterial,slot:u32)->MapUvFrame {
  }
  return frame;
 }
+// A ray's cone at its hit (Akenine-Möller et al., "Texture Level of Detail
+// Strategies for Real-Time Ray Tracing", Ray Tracing Gems ch. 20, 2019, a
+// cone of no width at its origin): its width there, the
+// distance it travelled times `spread`, the angle it spreads by, and the
+// absolute cosine between it and the surface's geometric normal, at least
+// RAY_CONE_LEAST_COSINE, so a grazing hit's footprint stays bounded. A
+// spread of 0 is a ray with no cone, which samples level 0 exactly as before
+// cones existed.
+struct RayCone {
+ width:f32,
+ cosine:f32,
+}
+const RAY_CONE_LEAST_COSINE:f32=.1;
+fn ray_cone(hit:SceneHit,outgoing:vec3<f32>,spread:f32)->RayCone {
+ return RayCone(hit.distance*spread,max(abs(dot(hit.geometric_normal,outgoing)),RAY_CONE_LEAST_COSINE));
+}
+// The share of its UV square map binding `slot`'s coordinates the cone
+// covers at the hit: the cone's cross-section, its width squared, over the
+// surface's area a unit of those coordinates spans (the cross product of
+// the binding's position derivatives, ray_slot_frame) times the cosine,
+// as Ray Tracing Gems ch. 20 relates a triangle's texel and world areas; 0
+// where the cone has no width or the coordinates do not span the triangle,
+// which samples level 0.
+fn ray_frame_footprint(frame:MapUvFrame,cone:RayCone)->f32 {
+ let area=length(cross(frame.du,frame.dv));
+ if cone.width<=0. || !(area>0.) {
+  return 0.;
+ }
+ return cone.width*cone.width/(area*cone.cosine);
+}
+fn ray_map_footprint(hit:SceneHit,material:SceneMaterial,slot:u32,cone:RayCone)->f32 {
+ if cone.width<=0. {
+  return 0.;
+ }
+ return ray_frame_footprint(ray_slot_frame(hit,material,slot),cone);
+}
+// ray_map_footprint's twin for a binding past the record's sixteen, read
+// from `more` (scene_hit_more_maps). A binding on the second UV set takes
+// the hit's frame along it, which scene_decode_hit derives only where one of
+// the first sixteen samples that set too; elsewhere it reads zero and the
+// binding samples level 0.
+fn ray_more_map_footprint(hit:SceneHit,material:SceneMaterial,more:SceneMoreMaps,slot:u32,cone:RayCone)->f32 {
+ if cone.width<=0. {
+  return 0.;
+ }
+ var frame=MapUvFrame(hit.tangent,hit.bitangent);
+ if material_more_map_on_uv1(more.word,slot) {
+  frame=MapUvFrame(hit.tangent1,hit.bitangent1);
+ }
+ if material_more_map_transformed(more.word,slot) {
+  frame=map_uv_frame(scene_map_uv_rows(material.word,slot),frame.du,frame.dv);
+ }
+ return ray_frame_footprint(frame,cone);
+}
 // Whether the hit has a frame relief binding `slot`'s texel can be taken
 // on: an authored tangent frame (ray_authored_frame), else a UV
 // differential frame of nonzero axes.
@@ -73,22 +128,25 @@ fn ray_map_frame(hit:SceneHit,material:SceneMaterial,slot:u32)->mat3x3<f32> {
  let frame=ray_slot_frame(hit,material,slot);
  return map_uv_relief_frame(frame.du,frame.dv,hit.normal,hit.geometric_normal);
 }
-fn ray_normal(hit:SceneHit,material:SceneMaterial)->vec3<f32> {
+fn ray_normal(hit:SceneHit,material:SceneMaterial,cone:RayCone)->vec3<f32> {
  var n=hit.normal;
  if !ray_has_map_frame(hit,material,MATERIAL_SLOT_RELIEF) {
   return n;
  }
  let uv=ray_map_uv(hit,material,MATERIAL_SLOT_RELIEF);
+ // A normal map's layers and a bump map's differences take the binding's
+ // footprint.
+ let footprint=ray_map_footprint(hit,material,MATERIAL_SLOT_RELIEF,cone);
  if normal_maps_enabled && (material.values.maps&MATERIAL_MAP_NORMAL)!=0u {
   let normal_map=material.textures[SCENE_TEXTURE_NORMAL];
   var mapped:vec3<f32>;
   if (material.values.flags&MATERIAL_NORMAL_LAYERS)!=0u {
    let phase=frame.animation_phase;
-   let first=scene_sample_map(material.values.map_samplers,normal_map,MATERIAL_SLOT_RELIEF,material_normal_layer_uv(material.values.normal_layers[0],uv,phase),false);
-   let second=scene_sample_map(material.values.map_samplers,normal_map,MATERIAL_SLOT_RELIEF,material_normal_layer_uv(material.values.normal_layers[1],uv,phase),false);
+   let first=scene_sample_map(material.values.map_samplers,normal_map,MATERIAL_SLOT_RELIEF,material_normal_layer_uv(material.values.normal_layers[0],uv,phase),false,footprint);
+   let second=scene_sample_map(material.values.map_samplers,normal_map,MATERIAL_SLOT_RELIEF,material_normal_layer_uv(material.values.normal_layers[1],uv,phase),false,footprint);
    mapped=material_layered_normal(material.values,first,second);
   } else {
-   mapped=material_mapped_normal(material.values,scene_sample_map(material.values.map_samplers,normal_map,MATERIAL_SLOT_RELIEF,uv,false));
+   mapped=material_mapped_normal(material.values,scene_sample_map(material.values.map_samplers,normal_map,MATERIAL_SLOT_RELIEF,uv,false,footprint));
   }
   n=normalize(ray_map_frame(hit,material,MATERIAL_SLOT_RELIEF)*mapped);
  }
@@ -105,8 +163,8 @@ fn ray_normal(hit:SceneHit,material:SceneMaterial)->vec3<f32> {
   let frame=ray_slot_frame(hit,material,MATERIAL_SLOT_RELIEF);
   let du=frame.du;
   let dv=frame.dv;
-  let dhdu=(scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_BUMP],MATERIAL_SLOT_RELIEF,uv+u,false).r-scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_BUMP],MATERIAL_SLOT_RELIEF,uv-u,false).r)/(2.*step.x)*material.values.bump_scale;
-  let dhdv=(scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_BUMP],MATERIAL_SLOT_RELIEF,uv+v,false).r-scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_BUMP],MATERIAL_SLOT_RELIEF,uv-v,false).r)/(2.*step.y)*material.values.bump_scale;
+  let dhdu=(scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_BUMP],MATERIAL_SLOT_RELIEF,uv+u,false,footprint).r-scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_BUMP],MATERIAL_SLOT_RELIEF,uv-u,false,footprint).r)/(2.*step.x)*material.values.bump_scale;
+  let dhdv=(scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_BUMP],MATERIAL_SLOT_RELIEF,uv+v,false,footprint).r-scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_BUMP],MATERIAL_SLOT_RELIEF,uv-v,false,footprint).r)/(2.*step.y)*material.values.bump_scale;
   // Match Three's faceDirection correction while retaining the physical UV
   // height-gradient contract and current central-difference samples.
   let a=cross(dv,n);
@@ -118,20 +176,20 @@ fn ray_normal(hit:SceneHit,material:SceneMaterial)->vec3<f32> {
 }
 // The coat's normal (Surface.coat_normal), as surface_coat_normal takes it,
 // on ray_map_frame where the hit has one.
-fn ray_coat_normal(hit:SceneHit,material:SceneMaterial)->vec3<f32> {
+fn ray_coat_normal(hit:SceneHit,material:SceneMaterial,cone:RayCone)->vec3<f32> {
  if normal_maps_enabled && (material.values.maps&MATERIAL_MAP_COAT_NORMAL)!=0u && ray_has_map_frame(hit,material,MATERIAL_SLOT_COAT_NORMAL) {
-  return normalize(ray_map_frame(hit,material,MATERIAL_SLOT_COAT_NORMAL)*material_coat_normal(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_COAT_NORMAL],MATERIAL_SLOT_COAT_NORMAL,ray_map_uv(hit,material,MATERIAL_SLOT_COAT_NORMAL),false)));
+  return normalize(ray_map_frame(hit,material,MATERIAL_SLOT_COAT_NORMAL)*material_coat_normal(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_COAT_NORMAL],MATERIAL_SLOT_COAT_NORMAL,ray_map_uv(hit,material,MATERIAL_SLOT_COAT_NORMAL),false,ray_map_footprint(hit,material,MATERIAL_SLOT_COAT_NORMAL,cone))));
  }
  return hit.normal;
 }
 // A hit's base colour and emission, with its instance's material override
 // (object_override.wgsl) as raster_material applies it: the base colour and
 // alpha times its tint, the emission plus its own.
-fn ray_base_color(hit:SceneHit,material:SceneMaterial)->vec4<f32> {
- return scene_base_color(material,hit.uv,hit.uv1,hit.color)*object_override_tint(hit.instance_id);
+fn ray_base_color(hit:SceneHit,material:SceneMaterial,cone:RayCone)->vec4<f32> {
+ return scene_base_color(material,hit.uv,hit.uv1,hit.color,ray_map_footprint(hit,material,MATERIAL_SLOT_BASE,cone))*object_override_tint(hit.instance_id);
 }
-fn ray_emission(hit:SceneHit,material:SceneMaterial)->vec3<f32> {
- var emission=material.values.emission*scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_EMISSION],MATERIAL_SLOT_EMISSION,ray_map_uv(hit,material,MATERIAL_SLOT_EMISSION),true).rgb+object_override_emission(hit.instance_id);
+fn ray_emission(hit:SceneHit,material:SceneMaterial,cone:RayCone)->vec3<f32> {
+ var emission=material.values.emission*scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_EMISSION],MATERIAL_SLOT_EMISSION,ray_map_uv(hit,material,MATERIAL_SLOT_EMISSION),true,ray_map_footprint(hit,material,MATERIAL_SLOT_EMISSION,cone)).rgb+object_override_emission(hit.instance_id);
  // A hit's flags are its object record's, so a hit is moving exactly where
  // raster's object.flags say so.
  if !instance_emission_enabled && (hit.instance_flags&OBJECT_STATIC)==0u {
@@ -139,18 +197,19 @@ fn ray_emission(hit:SceneHit,material:SceneMaterial)->vec3<f32> {
  }
  return emission;
 }
-// Its decals are those of `clusters`, the ray hits' lists.
-fn ray_surface(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emission:vec3<f32>,outgoing:vec3<f32>,clusters:ClusterRange)->Surface {
- let mr=scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_METALLIC_ROUGHNESS],MATERIAL_SLOT_METALLIC_ROUGHNESS,ray_map_uv(hit,material,MATERIAL_SLOT_METALLIC_ROUGHNESS),false);
+// Its decals are those of `clusters`, the ray hits' lists; its maps are
+// sampled where `cone` covers them (ray_map_footprint).
+fn ray_surface(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emission:vec3<f32>,outgoing:vec3<f32>,clusters:ClusterRange,cone:RayCone)->Surface {
+ let mr=scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_METALLIC_ROUGHNESS],MATERIAL_SLOT_METALLIC_ROUGHNESS,ray_map_uv(hit,material,MATERIAL_SLOT_METALLIC_ROUGHNESS),false,ray_map_footprint(hit,material,MATERIAL_SLOT_METALLIC_ROUGHNESS,cone));
  let unlit=(material.values.flags&MATERIAL_UNLIT)!=0u;
- var decaled=DecalSurface(base.rgb,ray_normal(hit,material),material.values.roughness*mr.g,material.values.metallic*mr.b);
+ var decaled=DecalSurface(base.rgb,ray_normal(hit,material,cone),material.values.roughness*mr.g,material.values.metallic*mr.b);
  if !unlit {
   decaled=decal_surface(decaled,clusters,hit.position,hit.normal,vec3(0.),vec3(0.));
  }
  let n=decaled.normal;
  var anisotropy=vec4(0.);
  if material.values.anisotropy_strength>0. {
-  anisotropy=pbr_resolve_anisotropy(n,ray_tangent_frame(hit),material.values.anisotropy_strength,material.values.anisotropy_rotation,(material.values.maps&MATERIAL_MAP_ANISOTROPY)!=0u,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_ANISOTROPY],MATERIAL_SLOT_ANISOTROPY,ray_map_uv(hit,material,MATERIAL_SLOT_ANISOTROPY),false).rgb);
+  anisotropy=pbr_resolve_anisotropy(n,ray_tangent_frame(hit),material.values.anisotropy_strength,material.values.anisotropy_rotation,(material.values.maps&MATERIAL_MAP_ANISOTROPY)!=0u,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_ANISOTROPY],MATERIAL_SLOT_ANISOTROPY,ray_map_uv(hit,material,MATERIAL_SLOT_ANISOTROPY),false,ray_map_footprint(hit,material,MATERIAL_SLOT_ANISOTROPY,cone)).rgb);
  }
  var s:Surface;
  s.position=hit.position;
@@ -173,13 +232,13 @@ fn ray_surface(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emission:vec3<
   if (maps&(MATERIAL_MAP_SPECULAR|MATERIAL_MAP_SPECULAR_COLOR|MATERIAL_MAP_OCCLUSION))!=0u {
    let more=scene_hit_more_maps(hit,material);
    if (maps&MATERIAL_MAP_SPECULAR)!=0u {
-    specular=scene_sample_more_map(more,hit.uv,material,scene_material_texture(material,SCENE_TEXTURE_SPECULAR),MATERIAL_SLOT_SPECULAR,false);
+    specular=scene_sample_more_map(more,hit.uv,material,scene_material_texture(material,SCENE_TEXTURE_SPECULAR),MATERIAL_SLOT_SPECULAR,false,ray_more_map_footprint(hit,material,more,MATERIAL_SLOT_SPECULAR,cone));
    }
    if (maps&MATERIAL_MAP_SPECULAR_COLOR)!=0u {
-    specular_color=scene_sample_more_map(more,hit.uv,material,scene_material_texture(material,SCENE_TEXTURE_SPECULAR_COLOR),MATERIAL_SLOT_SPECULAR_COLOR,true);
+    specular_color=scene_sample_more_map(more,hit.uv,material,scene_material_texture(material,SCENE_TEXTURE_SPECULAR_COLOR),MATERIAL_SLOT_SPECULAR_COLOR,true,ray_more_map_footprint(hit,material,more,MATERIAL_SLOT_SPECULAR_COLOR,cone));
    }
    if (maps&MATERIAL_MAP_OCCLUSION)!=0u {
-    occlusion=scene_sample_more_map(more,hit.uv,material,scene_material_texture(material,SCENE_TEXTURE_OCCLUSION),MATERIAL_SLOT_OCCLUSION,false);
+    occlusion=scene_sample_more_map(more,hit.uv,material,scene_material_texture(material,SCENE_TEXTURE_OCCLUSION),MATERIAL_SLOT_OCCLUSION,false,ray_more_map_footprint(hit,material,more,MATERIAL_SLOT_OCCLUSION,cone));
    }
   }
  }
@@ -191,9 +250,9 @@ fn ray_surface(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emission:vec3<
  var coat_roughness=material.values.coat_roughness;
  s.coat_normal=hit.normal;
  if material.values.coat>0. {
-  s.coat=material_coat(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_CLEARCOAT],MATERIAL_SLOT_CLEARCOAT,ray_map_uv(hit,material,MATERIAL_SLOT_CLEARCOAT),false));
-  coat_roughness=material_coat_roughness(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_COAT_ROUGHNESS],MATERIAL_SLOT_COAT_ROUGHNESS,ray_map_uv(hit,material,MATERIAL_SLOT_COAT_ROUGHNESS),false));
-  s.coat_normal=ray_coat_normal(hit,material);
+  s.coat=material_coat(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_CLEARCOAT],MATERIAL_SLOT_CLEARCOAT,ray_map_uv(hit,material,MATERIAL_SLOT_CLEARCOAT),false,ray_map_footprint(hit,material,MATERIAL_SLOT_CLEARCOAT,cone)));
+  coat_roughness=material_coat_roughness(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_COAT_ROUGHNESS],MATERIAL_SLOT_COAT_ROUGHNESS,ray_map_uv(hit,material,MATERIAL_SLOT_COAT_ROUGHNESS),false,ray_map_footprint(hit,material,MATERIAL_SLOT_COAT_ROUGHNESS,cone)));
+  s.coat_normal=ray_coat_normal(hit,material,cone);
  }
  // A coatless surface's coat normal is its base normal (Surface).
  if s.coat<=0. {
@@ -204,16 +263,16 @@ fn ray_surface(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emission:vec3<
  // sRGB.
  var sheen_roughness=material.values.sheen_roughness;
  if any(material.values.sheen>vec3(0.)) {
-  s.sheen=material_sheen(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_SHEEN_COLOR],MATERIAL_SLOT_SHEEN_COLOR,ray_map_uv(hit,material,MATERIAL_SLOT_SHEEN_COLOR),true));
-  sheen_roughness=material_sheen_roughness(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_SHEEN_ROUGHNESS],MATERIAL_SLOT_SHEEN_ROUGHNESS,ray_map_uv(hit,material,MATERIAL_SLOT_SHEEN_ROUGHNESS),false));
+  s.sheen=material_sheen(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_SHEEN_COLOR],MATERIAL_SLOT_SHEEN_COLOR,ray_map_uv(hit,material,MATERIAL_SLOT_SHEEN_COLOR),true,ray_map_footprint(hit,material,MATERIAL_SLOT_SHEEN_COLOR,cone)));
+  sheen_roughness=material_sheen_roughness(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_SHEEN_ROUGHNESS],MATERIAL_SLOT_SHEEN_ROUGHNESS,ray_map_uv(hit,material,MATERIAL_SLOT_SHEEN_ROUGHNESS),false,ray_map_footprint(hit,material,MATERIAL_SLOT_SHEEN_ROUGHNESS,cone)));
  }
  s.sheen_roughness=clamp(sheen_roughness,PBR_MIN_PERCEPTUAL_ROUGHNESS,1.);
  s.diffuse_transmission_color=material.values.diffuse_transmission_color;
  if material.values.diffuse_transmission>0. {
-  s.diffuse_transmission=material_diffuse_transmission(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_DIFFUSE_TRANSMISSION],MATERIAL_SLOT_DIFFUSE_TRANSMISSION,ray_map_uv(hit,material,MATERIAL_SLOT_DIFFUSE_TRANSMISSION),false));
-  s.diffuse_transmission_color=material_diffuse_transmission_color(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_DIFFUSE_TRANSMISSION_COLOR],MATERIAL_SLOT_DIFFUSE_TRANSMISSION_COLOR,ray_map_uv(hit,material,MATERIAL_SLOT_DIFFUSE_TRANSMISSION_COLOR),true));
+  s.diffuse_transmission=material_diffuse_transmission(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_DIFFUSE_TRANSMISSION],MATERIAL_SLOT_DIFFUSE_TRANSMISSION,ray_map_uv(hit,material,MATERIAL_SLOT_DIFFUSE_TRANSMISSION),false,ray_map_footprint(hit,material,MATERIAL_SLOT_DIFFUSE_TRANSMISSION,cone)));
+  s.diffuse_transmission_color=material_diffuse_transmission_color(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_DIFFUSE_TRANSMISSION_COLOR],MATERIAL_SLOT_DIFFUSE_TRANSMISSION_COLOR,ray_map_uv(hit,material,MATERIAL_SLOT_DIFFUSE_TRANSMISSION_COLOR),true,ray_map_footprint(hit,material,MATERIAL_SLOT_DIFFUSE_TRANSMISSION_COLOR,cone)));
   // Its volume, as raster_surface takes it.
-  let thickness=material_thickness(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_THICKNESS],MATERIAL_SLOT_THICKNESS,ray_map_uv(hit,material,MATERIAL_SLOT_THICKNESS),false));
+  let thickness=material_thickness(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_THICKNESS],MATERIAL_SLOT_THICKNESS,ray_map_uv(hit,material,MATERIAL_SLOT_THICKNESS),false,ray_map_footprint(hit,material,MATERIAL_SLOT_THICKNESS,cone)));
   s.volume_thickness=transmission_world_thickness(thickness,objects[hit.instance_id].model);
   s.volume_attenuation=material.values.attenuation;
  }
@@ -230,8 +289,8 @@ fn ray_surface(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emission:vec3<
  s.lightmap_bounds=hit.lightmap_bounds;
  s.baked_irradiance=objects[hit.instance_id].baked_irradiance;
  if films_enabled && material.values.iridescence>0. {
-  let strength=material_iridescence(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_IRIDESCENCE],MATERIAL_SLOT_IRIDESCENCE,ray_map_uv(hit,material,MATERIAL_SLOT_IRIDESCENCE),false));
-  let thickness=material_iridescence_thickness(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_IRIDESCENCE_THICKNESS],MATERIAL_SLOT_IRIDESCENCE_THICKNESS,ray_map_uv(hit,material,MATERIAL_SLOT_IRIDESCENCE_THICKNESS),false));
+  let strength=material_iridescence(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_IRIDESCENCE],MATERIAL_SLOT_IRIDESCENCE,ray_map_uv(hit,material,MATERIAL_SLOT_IRIDESCENCE),false,ray_map_footprint(hit,material,MATERIAL_SLOT_IRIDESCENCE,cone)));
+  let thickness=material_iridescence_thickness(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_IRIDESCENCE_THICKNESS],MATERIAL_SLOT_IRIDESCENCE_THICKNESS,ray_map_uv(hit,material,MATERIAL_SLOT_IRIDESCENCE_THICKNESS),false,ray_map_footprint(hit,material,MATERIAL_SLOT_IRIDESCENCE_THICKNESS,cone)));
   s.film=surface_film(s,strength,material.values.iridescence_ior,thickness);
  }
  return s;
@@ -241,7 +300,7 @@ fn ray_surface(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emission:vec3<
 // DDGI shadow ray's TMin (ddgi_raytraceCS.hlsl).
 const PROBE_HIT_T_MIN:f32=.001;
 // A probe ray's hit's direct light (SHADOW_RECEIVER_PROBE_HIT), the
-// dynamic GI probes' and the screen probes': one light of the frame's
+// dynamic GI probes': one light of the frame's
 // directional lights and the lights of `list` the surface takes, drawn by
 // `random.x` in proportion to the luminance of the diffuse light it would
 // bring unshadowed, f, the light's own f times the sum W of every light's
@@ -286,8 +345,7 @@ const PROBE_HIT_T_MIN:f32=.001;
 // Biometrika 69(3), 1982), its one random number mapped back to [0, 1)
 // after each light's outcome. Where one light of a cluster's N gives most
 // of a hit's light, a uniform draw returned nothing for N - 1 hits of N and
-// N times the light for one, which a screen probe's texel held raw until
-// its next ray. Not
+// N times the light for one, which the probe's ray held raw. Not
 // taken: NVIDIA RTXGI's shading of every light at a hit (practice only),
 // which casts a shadow ray for each. The allocation measures a
 // texel's inconsistency against its own deviation, so less noise leaves it
@@ -416,7 +474,9 @@ fn probe_hit_light(s:Surface,list:ClusterRange,random:vec3<f32>)->vec3<f32> {
 // fixed filter, and its environment specular from the installed probes and
 // the reflection sky beyond them, as a probe capture's surfaces take it. A
 // probe ray's hit takes its diffuse light alone and the one light `random`
-// draws (probe_hit_light); other hits ignore `random`.
+// draws (probe_hit_light); other hits ignore `random`. Its maps are sampled
+// at the level of detail of the ray's cone, which spreads by `cone_spread`
+// radians from its origin (ray_cone); 0 samples level 0.
 //
 // A probe ray's hit on a material that does not emit into global
 // illumination (MATERIAL_EMITS_INTO_GI clear, from
@@ -432,24 +492,25 @@ fn probe_hit_light(s:Surface,list:ClusterRange,random:vec3<f32>)->vec3<f32> {
 // Unreal's Affect Dynamic Indirect Lighting, which take the whole object out
 // of GI, occluder and bounce too. A reflection ray's hit keeps it: a
 // reflection shows the fixture as it glows.
-fn shade_ray_hit(hit:SceneHit,outgoing:vec3<f32>,receiver:u32,random:vec3<f32>)->vec3<f32> {
+fn shade_ray_hit(hit:SceneHit,outgoing:vec3<f32>,receiver:u32,random:vec3<f32>,cone_spread:f32)->vec3<f32> {
  let material=scene_material(hit.material_word);
+ let cone=ray_cone(hit,outgoing,cone_spread);
  let probe_hit=receiver==SHADOW_RECEIVER_PROBE_HIT;
  let own_light=!probe_hit || (material.values.flags&MATERIAL_EMITS_INTO_GI)!=0u;
  let unlit=(material.values.flags&MATERIAL_UNLIT)!=0u;
  if unlit && !own_light {
   return vec3(0.);
  }
- let base=ray_base_color(hit,material);
+ let base=ray_base_color(hit,material,cone);
  var emission=vec3(0.);
  if own_light {
-  emission=ray_emission(hit,material);
+  emission=ray_emission(hit,material,cone);
  }
  if unlit {
   return shade_unlit(unlit_surface(base,emission)).color;
  }
  let context=ShadeContext(vec2(0.),receiver,!probe_hit,true,cluster_range(hit.position,vec2(0.)),untraced_reflection(),vec3(0.),vec3(0.));
- let s=ray_surface(hit,material,base,emission,outgoing,context.clusters);
+ let s=ray_surface(hit,material,base,emission,outgoing,context.clusters,cone);
  var color=shade_lit(s,context).color;
  if probe_hit {
   color+=probe_hit_light(s,context.clusters,random);

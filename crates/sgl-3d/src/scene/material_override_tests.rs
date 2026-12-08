@@ -255,9 +255,9 @@ fn rays_take_an_instances_material_override() {
   output[column*4u]=vec4(select(-1.,hit.distance,hit.hit),select(0.,1.,unshadowed),0.,0.);
   if hit.hit {
    let material=scene_material(hit.material_word);
-   output[column*4u+1u]=ray_base_color(hit,material);
-   output[column*4u+2u]=vec4(ray_emission(hit,material),0.);
-   output[column*4u+3u]=vec4(shade_ray_hit(hit,-down,SHADOW_RECEIVER_CAMERA,vec3(0.)),0.);
+   output[column*4u+1u]=ray_base_color(hit,material,RayCone(0.,1.));
+   output[column*4u+2u]=vec4(ray_emission(hit,material,RayCone(0.,1.)),0.);
+   output[column*4u+3u]=vec4(shade_ray_hit(hit,-down,SHADOW_RECEIVER_CAMERA,vec3(0.),0.),0.);
   }
  }
 }

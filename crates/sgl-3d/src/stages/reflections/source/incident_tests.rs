@@ -181,7 +181,7 @@ fn incident_environment_is_complete_without_doubling_primary() {
                         lookup_tables: &lookup_tables,
                         ambient_occlusion: &visibility,
                         ambient_occlusion_half: 0,
-                        screen_probes: None,
+                        dynamic_gi: None,
                         environment: Environment {
                             sky: &sky,
                             sampler: &sampler,

@@ -171,13 +171,7 @@ fn fused_lit_color(
             }),
             ..Default::default()
         });
-        renderer.draw_test_camera(
-            scene,
-            &mut pass,
-            GeometryPass::Fused {
-                screen_probes: false,
-            },
-        );
+        renderer.draw_test_camera(scene, &mut pass, GeometryPass::Fused { deferred_gi: false });
     }
     queue.submit([encoder.finish()]);
     scene.finish_open_frame();
@@ -695,7 +689,7 @@ fn moving_cube_uses_shaded_normals_in_raster_and_secondary() {
  let origin=vec3<f32>({x},{y},{eye_z});let direction=vec3(0.,0.,-1.);
  let raw=scene_trace_nearest(SceneRay(vec4(origin,0.),vec4(direction,2.*{eye_z})),SCENE_SIDES_AS_RASTER);
  let hit=scene_decode_hit(raw,origin,direction);
- output[0]=vec4(shade_ray_hit(hit,-direction,SHADOW_RECEIVER_CAPTURE,vec3(0.)),select(0.,1.,hit.hit));
+ output[0]=vec4(shade_ray_hit(hit,-direction,SHADOW_RECEIVER_CAPTURE,vec3(0.),0.),select(0.,1.,hit.hit));
 }}
 "#
                 );
@@ -855,7 +849,7 @@ fn fixed_bakes_use_material_normal_texels_in_raster_and_secondary() {
  let origin=vec3<f32>({x},{y},{eye_z});let direction=vec3(0.,0.,-1.);
  let raw=scene_trace_nearest(SceneRay(vec4(origin,0.),vec4(direction,2.*{eye_z})),SCENE_SIDES_AS_RASTER);
  let hit=scene_decode_hit(raw,origin,direction);
- output[0]=vec4(shade_ray_hit(hit,-direction,SHADOW_RECEIVER_CAPTURE,vec3(0.)),select(0.,1.,hit.hit));
+ output[0]=vec4(shade_ray_hit(hit,-direction,SHADOW_RECEIVER_CAPTURE,vec3(0.),0.),select(0.,1.,hit.hit));
 }}
 "#
                 );
@@ -972,7 +966,7 @@ fn a_coat_dims_baked_diffuse_and_emission_by_its_fresnel() {
  let origin=vec3<f32>({:?},{:?},{:?});let direction=vec3<f32>({:?},{:?},{:?});
  let raw=scene_trace_nearest(SceneRay(vec4(origin,0.),vec4(direction,10.)),SCENE_SIDES_AS_RASTER);
  let hit=scene_decode_hit(raw,origin,direction);
- output[0]=vec4(shade_ray_hit(hit,-direction,SHADOW_RECEIVER_CAPTURE,vec3(0.)),select(0.,1.,hit.hit));
+ output[0]=vec4(shade_ray_hit(hit,-direction,SHADOW_RECEIVER_CAPTURE,vec3(0.),0.),select(0.,1.,hit.hit));
 }}
 "#,
             start.x, start.y, start.z, -backward.x, -backward.y, -backward.z
@@ -1548,7 +1542,7 @@ fn observed(origin:vec3<f32>)->vec2<f32> {{
  let raw=scene_trace_nearest(SceneRay(vec4(origin,0.),vec4(direction,10.)),SCENE_SIDES_AS_RASTER);
  let hit=scene_decode_hit(raw,origin,direction);
  let m=scene_material(hit.material_word);
- return vec2(ray_base_color(hit,m).r,ray_emission(hit,m).g);
+ return vec2(ray_base_color(hit,m,RayCone(0.,1.)).r,ray_emission(hit,m,RayCone(0.,1.)).g);
 }}
 @compute @workgroup_size(1) fn observe() {{
  output[0]=vec4(observed({a}),observed({b}));
@@ -1907,9 +1901,9 @@ fn observed(x:f32,coat:bool)->vec3<f32> {
  }
  let m=scene_material(hit.material_word);
  if coat {
-  return ray_coat_normal(hit,m);
+  return ray_coat_normal(hit,m,RayCone(0.,1.));
  }
- return ray_normal(hit,m);
+ return ray_normal(hit,m,RayCone(0.,1.));
 }
 // The squares' centres, in their order, the last three's coats observed;
 // one call site, so the compiler keeps one copy of the hit's shading.

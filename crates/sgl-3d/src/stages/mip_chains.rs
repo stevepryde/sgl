@@ -15,10 +15,13 @@
 //! abandoned frame or a planning pass loses no chain.
 //!
 //! Reads: the scene's waiting textures (`scene::textures::Chains`).
-//! Writes: their levels below the first. Honours: nothing. Timing group:
+//! Writes: their levels below the first, and those levels into the ray
+//! source's image chains that wait for them (`SceneRays::copy_chain`), so
+//! rays sample the chain raster does. Honours: nothing. Timing group:
 //! "mip chains", in the frame's (or live probe refresh's) timing, one span
 //! from its first pass's start to its last pass's end, since a scene's
 //! chains can take more passes than a frame times.
+use crate::scene::rays::SceneRays;
 use crate::scene::textures::Chains;
 use crate::view::compile::{Compiled, Compiler, Creation, Creator};
 use crate::view::targets::attachment;
@@ -212,8 +215,9 @@ fn format_index(texture: &wgpu::Texture) -> usize {
 }
 
 impl MipChains {
-    /// Builds the chains of the textures waiting in `chains` and submits
-    /// them, after which none wait, timed in `timing`. In a planning pass
+    /// Builds the chains of the textures waiting in `chains`, copies those
+    /// a ray image's chain waits for into `rays`, and submits them, after
+    /// which none wait, timed in `timing`. In a planning pass
     /// that finds the stage's programs missing it queues their job and
     /// leaves the textures waiting.
     pub fn build(
@@ -221,6 +225,7 @@ impl MipChains {
         compiler: &Compiler,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         chains: &mut Chains,
+        rays: &SceneRays,
         timing: Option<&crate::timing::GpuTiming>,
     ) {
         if chains.is_empty() {
@@ -239,7 +244,7 @@ impl MipChains {
         // to a pass, and those left over a pass each.
         let key =
             |texture: &wgpu::Texture| (format_index(texture), texture.width(), texture.height());
-        let mut waiting = chains.take();
+        let (mut waiting, copies) = chains.take();
         waiting.sort_by_key(key);
         let groups: Vec<&[wgpu::Texture]> = waiting
             .chunk_by(|a, b| key(a) == key(b))
@@ -259,6 +264,9 @@ impl MipChains {
         };
         for group in groups {
             programs.encode(device, &mut encoder, group, &mut span);
+        }
+        for (texture, chain) in copies {
+            rays.copy_chain((device, queue), &mut encoder, &texture, chain);
         }
         queue.submit([encoder.finish()]);
     }

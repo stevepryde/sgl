@@ -236,11 +236,11 @@ pub(crate) struct Effective {
     /// The most rays a probe of the dynamic GI volume traces, while it
     /// runs: the scene holds a volume and `Settings::dynamic_gi` is not Off.
     pub dynamic_gi: Option<u32>,
-    /// The screen probe stage runs, and the camera's opaque surfaces take
-    /// their indirect diffuse light from it in place of the dynamic GI
-    /// volume's: `Settings::dynamic_gi` is `Ultra`, dynamic GI runs and the
-    /// camera's projection is a perspective one.
-    pub screen_probes: bool,
+    /// The camera's opaque lighting leaves the dynamic GI cascades' light to
+    /// the opaque stage's per-pixel resolve (`stages::opaque::dynamic_gi`):
+    /// dynamic GI runs (`dynamic_gi`), the scene holds a volume and
+    /// `DisabledLayers::deferred_gi` is clear.
+    pub deferred_gi: bool,
     /// The transparent stage draws the volume layers where the camera's
     /// blended list holds a material whose shader reads its volume path:
     /// `Settings::volume_paths` on a device of the Extended binding tier.
@@ -295,16 +295,14 @@ impl Effective {
     }
 
     /// Whether the camera's primary draws keep every mesh's base level:
-    /// while rays leave its surfaces, world-space reflections', ray-traced
-    /// shadows' or the screen probes', which trace the base level alone (the
+    /// while rays leave its surfaces, world-space reflections' or ray-traced
+    /// shadows', which trace the base level alone (the
     /// architecture's *Primary ray receivers*). Ray-traced shadows count
     /// while they are in effect, as prepare and the outline read it before
     /// the frame narrows them to whether a light holds a slot
     /// (`renderer::effective::shadow_stages`), so a light that takes or
     /// leaves a slot switches no level (the register's M-13).
     pub fn base_primary_geometry(&self) -> bool {
-        self.world_space != WorldSpaceReflections::Off
-            || self.ray_traced_shadows
-            || self.screen_probes
+        self.world_space != WorldSpaceReflections::Off || self.ray_traced_shadows
     }
 }

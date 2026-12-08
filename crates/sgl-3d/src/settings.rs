@@ -279,12 +279,12 @@ impl FogQuality {
 /// (`Scene::set_dynamic_gi_volumes`), Wicked Engine's DDGI: the most rays
 /// each probe traces a frame. A probe whose light has settled traces a few
 /// whatever the tier; one whose light changes traces up to the most, and so
-/// settles faster and with less noise at High. Off traces none, and
-/// surfaces take their indirect diffuse light as without a volume. Without
-/// a volume nothing runs at any tier. Ultra gathers each camera pixel's
-/// indirect diffuse light from screen-space radiance probes over the
-/// volumes: the volumes then light what the probes' rays reach, and every
-/// other view, as at High.
+/// settles faster and with less noise at High, faster still at Ultra. Off
+/// traces none, and surfaces take their indirect diffuse light as without a
+/// volume. Without a volume nothing runs at any tier. At every tier but
+/// Off, each camera pixel of a static opaque surface takes the volumes'
+/// light once, after the G-buffer, at its own point and normal, rather than
+/// at every fragment drawn (D-169).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DynamicGiQuality {
     Off,
@@ -293,25 +293,21 @@ pub enum DynamicGiQuality {
     /// Up to 256 rays a probe, Wicked's default.
     #[default]
     High,
-    /// High's volumes, and screen-space radiance probes over them for the
-    /// camera's opaque surfaces: a probe every 16 pixels (more above
-    /// 1920×1080) gathers the radiance its world rays reach, and each pixel takes its irradiance
-    /// from the probes about it, so indirect light and its occlusion
-    /// resolve at the screen's scale, where the volumes' probes stand
-    /// metres apart. A perspective camera's views alone; a planar
-    /// reflector's reflected view, probe captures and blended surfaces take
-    /// the volumes as at High.
+    /// Up to 512 rays a probe, and twice High's rays a frame: a probe's
+    /// light settles with half the noise of High's for its rays. A lattice
+    /// too large for the device to hold 512 rays a probe takes as many as
+    /// it holds, never fewer than High's.
     Ultra,
 }
 
 impl DynamicGiQuality {
     /// The most rays a probe traces a frame, while it runs.
     pub(crate) const fn rays(self) -> Option<u32> {
-        let most = crate::shading::dynamic_gi::MOST_RAYS;
         match self {
             Self::Off => None,
-            Self::Low => Some(most / 2),
-            Self::High | Self::Ultra => Some(most),
+            Self::Low => Some(128),
+            Self::High => Some(256),
+            Self::Ultra => Some(crate::shading::dynamic_gi::MOST_RAYS),
         }
     }
 }
@@ -734,6 +730,10 @@ mod diagnostics {
         /// The fused G-buffer and lighting pass: the two run as separate
         /// passes, as on devices without its attachments.
         pub fused_opaque: bool,
+        /// The deferred dynamic GI resolve: every lit opaque fragment
+        /// samples the dynamic GI cascades itself, as transparent surfaces,
+        /// probe captures and ray hits do.
+        pub deferred_gi: bool,
         /// The camera's view culling: every LOD-selected draw is submitted,
         /// its GPU cull accepting every candidate and section.
         pub culling: bool,

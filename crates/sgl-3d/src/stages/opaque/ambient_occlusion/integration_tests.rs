@@ -73,15 +73,12 @@ fn visibility(
         .diagnostic_target(diagnostics::DiagnosticTarget::AmbientOcclusion)?;
     assert_eq!(
         target.texture().format(),
-        wgpu::TextureFormat::R32Float,
+        wgpu::TextureFormat::Rgba32Float,
         "the visibility is kept whole"
     );
-    Some(bytemuck::pod_collect_to_vec(&read(
-        device,
-        queue,
-        target.texture(),
-        4,
-    )))
+    let texels: Vec<[f32; 4]> =
+        bytemuck::pod_collect_to_vec(&read(device, queue, target.texture(), 16));
+    Some(texels.into_iter().map(|texel| texel[0]).collect())
 }
 
 /// The most the multi-bounce of a visibility on `albedo` changes with the
@@ -491,7 +488,7 @@ fn a_radius_outside_its_range_occludes_as_its_nearer_end() {
             .view
             .diagnostic_target(diagnostics::DiagnosticTarget::AmbientOcclusion)
             .unwrap_or_else(|| panic!("radius {radius} turned ambient occlusion off"));
-        read(&device, &queue, target.texture(), 4)
+        read(&device, &queue, target.texture(), 16)
     };
     let least = visibility(0.01);
     for radius in [0., -1., f32::NAN] {
@@ -1046,7 +1043,7 @@ fn gtao_temporal_accumulation_restarts_on_camera_cuts() {
                         .diagnostic_target(DiagnosticTarget::AmbientOcclusion)
                         .unwrap()
                         .texture(),
-                    4,
+                    16,
                 );
                 snapshots.push((snapshot, ao));
             }
@@ -1075,7 +1072,7 @@ fn gtao_temporal_accumulation_restarts_on_camera_cuts() {
                 .diagnostic_target(DiagnosticTarget::AmbientOcclusion)
                 .unwrap()
                 .texture(),
-            4,
+            16,
         );
         assert!(
             snapshots[0].0.geometry == reset.geometry,
@@ -1168,7 +1165,7 @@ fn accumulated_visibility_survives_an_unfinished_frame() {
                         .diagnostic_target(diagnostics::DiagnosticTarget::AmbientOcclusion)
                         .expect("ambient occlusion ran")
                         .texture(),
-                    4,
+                    16,
                 ));
             }
         }
@@ -1269,10 +1266,10 @@ fn a_still_floor_follows_a_box_that_came_or_went() {
                     .diagnostic_target(diagnostics::DiagnosticTarget::AmbientOcclusion)
                     .expect("ambient occlusion ran")
                     .texture(),
-                4,
+                16,
             )
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()) * 255.)
+            .chunks_exact(16)
+            .map(|b| f32::from_le_bytes(b[..4].try_into().unwrap()) * 255.)
             .collect();
             last = (visibility, snapshot.geometry[0].clone());
         }

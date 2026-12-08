@@ -18,13 +18,16 @@ override diffuse_transmission_enabled:bool=true;
 // takes them by material, through its occlusion and specular provider, and
 // reads no such constant.
 override occlusion_specular_maps_enabled:bool=true;
-// Whether the screen probes light the pass's surfaces: the camera's opaque
-// lighting under `Effective::screen_probes` (GeometryPass's `screen_probes`,
-// stages/screen_probes). shade_lit then leaves out the indirect diffuse
-// light of the share the irradiance volume leaves (IndirectDiffuse.screen)
-// and returns its response to that light in its place (Shaded.probe_response),
-// which source completion multiplies by the probes' irradiance / PI.
-override screen_probes_enabled:bool=false;
+// Whether the pass leaves the dynamic GI cascades' light to the opaque
+// stage's per-pixel resolve: the camera's opaque lighting under
+// `Effective::deferred_gi` (GeometryPass's `deferred_gi`,
+// stages/opaque/dynamic_gi.rs). shade_lit then leaves out the open indirect
+// diffuse light of a surface that the cascades and the frame's ambient
+// light whole (IndirectDiffuse.deferred) and returns its response to that
+// light in its place (Shaded.deferred), which source completion multiplies
+// by the resolve's light, so the cascades are sampled once a visible pixel
+// and not at every fragment drawn (D-169).
+override deferred_gi_enabled:bool=false;
 struct Surface {
  position:vec3<f32>,
  // Unit direction toward the viewer: the camera for a fragment, back along
@@ -162,23 +165,21 @@ struct ShadeContext {
 // scattering by its specular occlusion (occlusion_ambient), and its sky
 // specular by a(n) too (shading/gbuffer.wgsl, occlusion.wgsl); every other
 // view's radiance holds its ambient light occluded so by its material's
-// occlusion alone (ShadeContext.material_occlusion). Where the screen probes
-// light the surface (`probe_share` above 0: the share of its indirect
-// diffuse light they take, screen_probes_enabled), `color` holds none of
-// that share's light, its ambient light within `color` is occluded by its
-// material's occlusion already, and `probe_response` is what `color` gains
-// for each unit of the probes' irradiance / PI: its diffuse share and
-// multiple scattering beneath the coat, occluded by its material's
-// occlusion and times the share; `sky_visibility` then holds the irradiance
-// volume's part alone, to which completion adds the share times the probes'.
+// occlusion alone (ShadeContext.material_occlusion). Where the pass leaves
+// the surface's open indirect diffuse light to the opaque stage's resolve
+// (`deferred`, deferred_gi_enabled), `color` holds none of it, and
+// `ambient` and `multi` hold what its diffuse share and its multiple
+// scattering gain for each unit of that light's irradiance / PI, beneath the
+// coat and unoccluded: source completion multiplies them by the resolve's
+// light and occludes them as it occludes the ambient light it is given, and
+// takes the sky visibility from the resolve too.
 struct Shaded {
  color:vec3<f32>,
  ambient:vec3<f32>,
  multi:vec3<f32>,
  sky_visibility:f32,
  albedo:f32,
- probe_response:vec3<f32>,
- probe_share:f32,
+ deferred:bool,
 }
 // A surface described by its base color and emission alone.
 fn unlit_surface(base:vec4<f32>,emission:vec3<f32>)->Surface {
@@ -189,7 +190,7 @@ fn unlit_surface(base:vec4<f32>,emission:vec3<f32>)->Surface {
  return s;
 }
 fn shade_unlit(s:Surface)->Shaded {
- return Shaded(s.base.rgb+s.emission,vec3(0.),vec3(0.),1.,OCCLUSION_NO_BOUNCE,vec3(0.),0.);
+ return Shaded(s.base.rgb+s.emission,vec3(0.),vec3(0.),1.,OCCLUSION_NO_BOUNCE,false);
 }
 // The environment specular source completion adds at runtime, for views
 // without it (probe captures and ray hits): the installed baked probes, then
@@ -655,11 +656,11 @@ fn directional_light_sample(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_n
 // receiver hands over at its border without a seam. Its sky visibility is
 // each volume's a(n) by its share and 1 in the share neither takes (D-59);
 // a charted receiver's is 1, as a chart holds no sky (D-56). Where the
-// screen probes light the pass (`screen`), they take the whole share the
-// irradiance volume leaves, in place of the dynamic GI volume, the frame's
-// ambient and a moving instance's cube (D-167): `screen` holds it, the
-// frame's ambient is the irradiance volume's part alone, and so is the sky
-// visibility, to which source completion adds the probes' by their share.
+// pass leaves the cascades' light to the opaque stage's resolve
+// (`deferred`), a static receiver with no chart that the irradiance volume
+// does not reach takes from the dynamic GI cascades and the frame's ambient
+// alone, the light the resolve gives it once a pixel
+// (surface_deferred_gi_light): it takes none here and `deferred` says so.
 struct IndirectDiffuse {
  // The chart's irradiance / PI, or the cube's times the share the volumes
  // leave it.
@@ -675,25 +676,25 @@ struct IndirectDiffuse {
  // The volumes' sky visibility a(n), each's by its share, 1 in the share
  // neither takes.
  sky_visibility:f32,
- // The share the screen probes take: 0 where they do not light the pass.
- screen:f32,
+ // The resolve lights the receiver's open light: it takes none here.
+ deferred:bool,
 }
-fn surface_indirect_diffuse(s:Surface,normal:vec3<f32>,probe_hit:bool,screen:bool)->IndirectDiffuse {
+fn surface_indirect_diffuse(s:Surface,normal:vec3<f32>,probe_hit:bool,deferred:bool)->IndirectDiffuse {
  let source=baked_diffuse_source(s.baked,s.lightmap_uv,s.moving);
  let baked=surface_fixed_irradiance(s.baked,s.uv,s.lightmap_uv,s.lightmap_bounds,normal,s.front,s.moving,s.baked_irradiance);
- var indirect=IndirectDiffuse(baked,vec3(0.),vec4(0.),1.,1.,0.);
+ var indirect=IndirectDiffuse(baked,vec3(0.),vec4(0.),1.,1.,false);
  if source==BAKED_LIGHTMAP || source==BAKED_ATLAS {
   return indirect;
  }
  // The irradiance volume steps half a cell along the geometry normal.
  let field=irradiance_volume_light(s.position,s.geometry_normal,normal);
  let rest=1.-field.share;
- if screen && rest>0. {
+ // A moving receiver weighs dormant probes and may take its ambient cube,
+ // which the resolve does not see: it keeps its own sample.
+ if deferred && field.share<=0. && source==BAKED_NONE && !s.moving {
   indirect.baked=vec3(0.);
-  indirect.field=field.light*field.share;
-  indirect.ambient=field.sky_visibility*field.share;
-  indirect.sky_visibility=indirect.ambient;
-  indirect.screen=rest;
+  indirect.ambient=0.;
+  indirect.deferred=true;
   return indirect;
  }
  var dynamic_gi=VolumeLight(vec3(0.),1.,0.);
@@ -728,41 +729,23 @@ const DYNAMIC_GI_BOUNCE:f32=.95;
 // visibility a(n). A probe hit takes the dynamic GI volume's
 // last frame damped, as Wicked's bounce is, and no coat: it takes diffuse
 // light alone, beneath neither layer, as it takes no sheen. Neither
-// volume's irradiance takes environment_scale. `screen` is the share the
-// screen probes take where they light the pass (IndirectDiffuse.screen),
-// whose light none of the others hold.
+// volume's irradiance takes environment_scale. `deferred`: the pass leaves
+// the open light to the opaque stage's resolve (IndirectDiffuse.deferred),
+// and `open` holds none of it.
 struct SurfaceIrradiance {
  open:vec3<f32>,
  baked:vec3<f32>,
  sky_visibility:f32,
- screen:f32,
+ deferred:bool,
 }
-fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,probe_hit:bool,screen:bool)->SurfaceIrradiance {
- let indirect=surface_indirect_diffuse(s,normal,probe_hit,screen);
+fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,probe_hit:bool,deferred:bool)->SurfaceIrradiance {
+ let indirect=surface_indirect_diffuse(s,normal,probe_hit,deferred);
  let under_coat=select(1.-coat_fresnel,1.,probe_hit);
- let fallback=indirect.ambient*under_coat;
- let environment=diffuse_environment(normal)*s.environment_scale*fallback;
- let hemisphere=pbr_hemisphere(normal,frame.hemisphere_sky_color,frame.hemisphere_ground_color,frame.hemisphere_intensity)/3.14159265359*fallback;
+ let fallback=frame_ambient(normal,s.environment_scale)*(indirect.ambient*under_coat);
  let dynamic_gi=indirect.dynamic_gi;
  let bounce=select(1.,DYNAMIC_GI_BOUNCE,probe_hit);
  let volumes=(indirect.field+dynamic_gi.rgb*dynamic_gi.a*bounce)*under_coat;
- return SurfaceIrradiance(environment+hemisphere+volumes,indirect.baked*under_coat,indirect.sky_visibility,indirect.screen);
-}
-// The light the screen probes stand for at a camera's surface point at
-// `position`, seen along `view` (toward the camera), by the same
-// determination (surface_indirect_diffuse's `screen` share): what the
-// dynamic GI volume gives it along `normal` and, in the share the volume
-// leaves, the frame's ambient, as irradiance / PI (rgb), with the sky
-// visibility of the two (a). It is what a static surface of environment
-// scale 1 with no bake takes where the screen probes do not light it
-// (surface_irradiance), over the share the irradiance volume leaves it. A
-// screen probe's texels that hold no ray take it (stages/screen_probes,
-// D-167).
-fn surface_screen_share_light(position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>)->vec4<f32> {
- let dynamic_gi=dynamic_gi_irradiance(position,normal,view,0.,false,false);
- let fallback=1.-dynamic_gi.share;
- let ambient=diffuse_environment(normal)+pbr_hemisphere(normal,frame.hemisphere_sky_color,frame.hemisphere_ground_color,frame.hemisphere_intensity)/3.14159265359;
- return vec4(dynamic_gi.light*dynamic_gi.share+ambient*fallback,dynamic_gi.sky_visibility*dynamic_gi.share+fallback);
+ return SurfaceIrradiance(fallback+volumes,indirect.baked*under_coat,indirect.sky_visibility,indirect.deferred);
 }
 // The indirect light a surface's transmitted lobe takes
 // (surface_transmitted_brdf): the irradiance on its other side by the same
@@ -785,8 +768,8 @@ fn surface_transmitted_ambient(s:Surface,reflectance:SurfaceReflectance,kept:vec
  back.geometry_normal=-s.geometry_normal;
  back.view=-s.view;
  back.front=!s.front;
- // The other side lies outside what the screen probes gathered: it takes
- // the volumes.
+ // The other side lies outside the pixel the resolve lights: it takes the
+ // volumes here.
  let irradiance=surface_irradiance(back,-s.normal,reflectance.coat_fresnel,probe_hit,false);
  return s.diffuse_transmission_color*s.diffuse_transmission*surface_volume_transmittance(s)*kept*base_share*(irradiance.open+irradiance.baked);
 }
@@ -835,12 +818,10 @@ fn shade_lit(s:Surface,context:ShadeContext)->Shaded {
  let multi=select(ibl.multi*base_share,vec3(0.),probe_hit);
  let diffuse=ibl.diffuse*base_share+sheen;
  let response=diffuse+multi;
- let irradiance=surface_irradiance(s,n,reflectance.coat_fresnel,probe_hit,screen_probes_enabled && !probe_hit);
+ let irradiance=surface_irradiance(s,n,reflectance.coat_fresnel,probe_hit,deferred_gi_enabled && !probe_hit);
  // What the material's occlusion lets reach the surface, where this view
- // occludes by it (ShadeContext.material_occlusion), and where the screen
- // probes light the surface, whose ambient light source completion then
- // leaves as it is (D-167).
- let visibility=select(1.,s.occlusion,context.material_occlusion || irradiance.screen>0.);
+ // occludes by it (ShadeContext.material_occlusion).
+ let visibility=select(1.,s.occlusion,context.material_occlusion);
  // The diffuse colour occluded diffuse light bounces on between the
  // surfaces that hide it (occlusion_diffuse), Filament's pixel.diffuseColor
  // (ef1a133 shaders/src/surface_shading_lit.fs getCommonPixelParams).
@@ -938,12 +919,16 @@ fn shade_lit(s:Surface,context:ShadeContext)->Shaded {
   let multi_occlusion=occlusion_multiscatter(specular_nv(n,v),rough,visibility,base_lobe.f0);
   color=occlusion_ambient(color,ambient,ambient_multi,occlusion_diffuse(visibility,albedo),multi_occlusion);
  }
+ if irradiance.deferred {
+  // The response to the open light the resolve gives: what `ambient` and
+  // `ambient_multi` would hold for each unit of it beneath the coat, as
+  // surface_irradiance's `under_coat` takes it. The diffuse colour in that
+  // light is the response's, whatever the light's colour.
+  let under_coat=1.-reflectance.coat_fresnel;
+  return Shaded(color,diffuse*under_coat,multi*under_coat,1.,occlusion_albedo(albedo,diffuse),true);
+ }
  // Source completion's occlusion of the ambient diffuse bounces on the one
  // albedo that stands for the diffuse colour in that light.
  let completion_albedo=occlusion_albedo(albedo,ambient);
- // The screen probes' light takes the material's occlusion as baked light
- // does, and never the frame's ambient occlusion: the probes' own rays
- // hold what hides it (D-167).
- let probe_response=(diffuse*occlusion_diffuse(s.occlusion,albedo)+baked_multi)*(irradiance.screen*(1.-reflectance.coat_fresnel));
- return Shaded(color,ambient,ambient_multi,irradiance.sky_visibility,completion_albedo,probe_response,irradiance.screen);
+ return Shaded(color,ambient,ambient_multi,irradiance.sky_visibility,completion_albedo,false);
 }

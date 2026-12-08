@@ -1,5 +1,6 @@
 // XeGTAO, Copyright (C) 2016-2021 Intel Corporation, SPDX-License-Identifier: MIT.
-// FP32 scalar-visibility port; exact authority and platform differences: ambient_occlusion/README.md.
+// FP32 port with XE_GTAO_COMPUTE_BENT_NORMALS; exact authority and platform
+// differences: ambient_occlusion/README.md.
 // Pure kernels: xegtao_kernels.wgsl.
 struct Params {
     view: mat4x4<f32>,
@@ -55,6 +56,9 @@ const LEAST_PROJECTED_LENGTH: f32 = 1e-6;
 @group(0) @binding(10) var output_depth4: texture_storage_2d<r32float, write>;
 @group(0) @binding(11) var hilbert_lut: texture_2d<u32>;
 @group(0) @binding(12) var depth_sampler: sampler;
+// The main pass's world-space bent normal (`pack4x8snorm`, 0 where none),
+// beside `output_ao` and at its coordinates.
+@group(0) @binding(13) var output_bent: texture_storage_2d<r32uint, write>;
 fn sat(x:f32)->f32 { return clamp(x,0.0,1.0); }
 fn bounded(q:vec2<i32>,size:vec2<u32>)->vec2<i32> { return clamp(q,vec2(0),vec2<i32>(size)-1); }
 fn mip_size(mip:u32)->vec2<u32> { return max(vec2(1u),p.size >> vec2(mip)); }
@@ -197,9 +201,26 @@ fn apply_step(
     let sample_horizon = vec2(dot(delta0, view_vec) * inv0, dot(delta1, view_vec) * inv1);
     return max(horizon, mix(low, sample_horizon, weight));
 }
+// XeGTAO_RotFromToMatrix (XeGTAO.hlsli 211-243; Moller and Hughes 1999)
+// applied to `x`, for its one use: from (0, 0, -1) to `to`. Identity past
+// upstream's 1 - 0.0003 threshold, as upstream.
+fn rotate_from_view_axis(to: vec3<f32>, x: vec3<f32>) -> vec3<f32> {
+    let e = -to.z;
+    let v = vec3(to.y, -to.x, 0.0);
+    let h = 1.0 / (1.0 + e);
+    let rotated = e * x + cross(v, x) + (h * dot(v, x)) * v;
+    return select(rotated, x, abs(e) > 1.0 - 0.0003);
+}
+// One pixel's XeGTAO result: its packed working word and its world-space
+// bent normal (`pack4x8snorm`, 0 where degenerate).
+struct Evaluated {
+    word: u32,
+    bent: u32,
+}
 // Evaluates XeGTAO's horizon integral for one surface pixel `id` at view depth
-// `z_raw`, returning its packed working word (visibility + `packed` edges).
-fn evaluate_ao(id: vec2<u32>, z_raw: f32, packed: u32) -> u32 {
+// `z_raw`, returning its packed working word (visibility + `packed` edges) and
+// its bent normal.
+fn evaluate_ao(id: vec2<u32>, z_raw: f32, packed: u32) -> Evaluated {
     let q = vec2<i32>(id);
     let z = z_raw * 0.99999;
     let uv = (vec2<f32>(id) + 0.5) * p.pixel_size;
@@ -229,6 +250,10 @@ fn evaluate_ao(id: vec2<u32>, z_raw: f32, packed: u32) -> u32 {
     let rot = vec2(cos(delta_phi), sin(delta_phi));
     let step_phi = f32(steps) * 0.6180339887498948482;
     var slice_noise = local_noise.y;
+    // Algorithm 2's bent normal (XeGTAO.hlsli 547-561) in the slices' shared
+    // frame, whose view axis is (0, 0, -1): one rotation after the loop
+    // replaces upstream's rotation a slice, as rotation is linear.
+    var bent = vec3(0.0);
     for (var slice = 0u; slice < slices; slice++) {
         // Orthonormal slice basis (view_vec, ortho / |ortho|, axis):
         // |ortho|^2 = 1 - (dir . view_vec.xy)^2,
@@ -306,12 +331,34 @@ fn evaluate_ao(id: vec2<u32>, z_raw: f32, packed: u32) -> u32 {
         // where c1 = horizon.x, c0 = horizon.y, F(c) = acos(c) - c * sqrt(1 - c^2).
         let f_vals = horizon_f(horizon);
         let arc = 0.5 * (cos_norm * (2.0 - dot(horizon, horizon)) + sin_norm * (f_vals.x - f_vals.y));
-        visibility += mix(projected_length, 1.0, 0.05) * arc;
+        let weight = mix(projected_length, 1.0, 0.05);
+        visibility += weight * arc;
+        // Upstream's t0 and t1 with h1 = acos(horizon.x), h0 = -acos(horizon.y)
+        // and n = sign * acos(cos_norm), by angle sums and triple angles from
+        // the cosines, as the integral above avoids acos.
+        let ch = horizon;
+        let root = sqrt(max(vec2(0.0), vec2(1.0) - ch * ch));
+        let sh = vec2(root.x, -root.y);
+        let sin_h_minus_n = sh * cos_norm - ch * sin_norm;
+        let sin_h_plus_n = sh * cos_norm + ch * sin_norm;
+        let cos_h_plus_n = ch * cos_norm - sh * sin_norm;
+        let sin_3h = sh * (3.0 - 4.0 * sh * sh);
+        let cos_3h = ch * (4.0 * ch * ch - 3.0);
+        let sin_3h_minus_n = sin_3h * cos_norm - cos_3h * sin_norm;
+        let cos_3h_minus_n = cos_3h * cos_norm + sin_3h * sin_norm;
+        let t0 = (dot(6.0 * sin_h_minus_n - sin_3h_minus_n - 3.0 * sin_h_plus_n, vec2(1.0)) + 16.0 * sin_norm) / 12.0;
+        let t1 = (8.0 * cos_norm - dot(cos_3h_minus_n + 3.0 * cos_h_plus_n, vec2(1.0))) / 12.0;
+        bent += weight * vec3(dir * t0, -t1);
         dir = vec2(dir.x * rot.x - dir.y * rot.y, dir.x * rot.y + dir.y * rot.x);
         slice_noise += 0.6180339887498948482;
     }
     visibility = max(0.03, pow(visibility * inv_slices, 2.2));
-    return pack_working(working_visibility(visibility), packed);
+    // To world space through the view's rotation transposed, from this pass's
+    // positive-depth view space.
+    let view_bent = rotate_from_view_axis(view_vec, bent);
+    let rotation = mat3x3(p.view[0].xyz, p.view[1].xyz, p.view[2].xyz);
+    let world_bent = unit_or_zero(vec3(view_bent.xy, -view_bent.z) * rotation);
+    return Evaluated(pack_working(working_visibility(visibility), packed), pack_bent(world_bent));
 }
 // 18x10 mip-0 depth tile (720 B): used as 10x10 for full-rate 8x8 tiles and
 // 18x10 for checkerboard 16x8 pixel-pair tiles.
@@ -360,6 +407,7 @@ fn main_pass(
         }
         let z_active = main_depth_tile[active_idx];
         var active_word = pack_working(working_visibility(1.0), 0u) | WORKING_SKY;
+        var active_bent = 0u;
         if z_active < SKY_VIEW_DEPTH {
             let edges_active = xegtao_edges(
                 z_active,
@@ -370,12 +418,16 @@ fn main_pass(
                     main_depth_tile[active_idx + 18u],
                 ),
             );
-            active_word = evaluate_ao(vec2(active_x, y), z_active, xegtao_pack_edges(edges_active));
+            let evaluated = evaluate_ao(vec2(active_x, y), z_active, xegtao_pack_edges(edges_active));
+            active_word = evaluated.word;
+            active_bent = evaluated.bent;
         }
         // Pack both pixels of the horizontal pair into one coalesced R32Uint
         // store at `(id.x, y)`, halving `working` write and read bandwidth.
         let pair_word = pack_checker_pair(active_word, skip_word, parity);
         textureStore(output_ao, vec2<i32>(i32(id.x), i32(y)), vec4(pair_word, 0u, 0u, 0u));
+        // The pair's one bent normal, its active pixel's.
+        textureStore(output_bent, vec2<i32>(i32(id.x), i32(y)), vec4(active_bent, 0u, 0u, 0u));
         return;
     }
     let tile_origin = vec2<i32>(wid.xy * 8u) - vec2(1, 1);
@@ -397,6 +449,7 @@ fn main_pass(
     // blending it into a surface.
     if z >= SKY_VIEW_DEPTH {
         textureStore(output_ao, q, vec4(pack_working(working_visibility(1.0), 0u) | WORKING_SKY, 0u, 0u, 0u));
+        textureStore(output_bent, q, vec4(0u));
         return;
     }
     let edges = xegtao_edges(
@@ -409,8 +462,9 @@ fn main_pass(
         ),
     );
     let packed = xegtao_pack_edges(edges);
-    let word = evaluate_ao(id.xy, z, packed);
-    textureStore(output_ao, q, vec4(word, 0u, 0u, 0u));
+    let evaluated = evaluate_ao(id.xy, z, packed);
+    textureStore(output_ao, q, vec4(evaluated.word, 0u, 0u, 0u));
+    textureStore(output_bent, q, vec4(evaluated.bent, 0u, 0u, 0u));
 }
 fn working_at(q: vec2<i32>) -> u32 {
     let c = bounded(q, p.size);

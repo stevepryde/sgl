@@ -74,7 +74,7 @@ const DDGI_DATA_SLABS:u32=18u;
 const DDGI_RAY_ROW:u32=2048u;
 // The most rays a probe traces a frame at any quality, which bounds every
 // loop over a probe's rays whatever the volume says.
-const DDGI_MOST_RAYS:u32=256u;
+const DDGI_MOST_RAYS:u32=512u;
 // The fixed rays each probe traces a frame beside its others, which classify
 // it and are not blended.
 const DDGI_FIXED_RAYS_PER_FRAME:u32=4u;

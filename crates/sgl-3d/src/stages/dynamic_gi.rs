@@ -440,7 +440,7 @@ impl DynamicGi {
                     origin: placement.origin.to_array(),
                     max_distance: placement.spacing.max_element() * MAX_DISTANCE_SPACINGS,
                     spacing: placement.spacing.to_array(),
-                    max_rays,
+                    max_rays: volume.held_rays,
                     probes: placement.probes,
                     probe_count: volume::probe_count(placement.probes) as u32,
                     rotation: rotation(volume.frame).to_cols_array_2d().map(|column| {

@@ -97,9 +97,14 @@ struct SourceHeader {
     padding: u32,
 }
 
-/// An image's record in the source, followed by its level 0 row by row:
-/// RGBA8 texels, or a BC7 image's blocks as stored, which rays decode texel
-/// by texel.
+/// An image's record in the source, followed by its level 0 row by row
+/// (RGBA8 texels, or a BC7 image's blocks as stored, which rays decode
+/// texel by texel) and then by its mip chain below level 0 for each use it
+/// serves: sRGB colour, filtered in linear light, and linear data, filtered
+/// as stored (the architecture's Material mip chains), each level row by
+/// row in the format of level 0, so a ray hit filters a texture by its
+/// cone's footprint (scene_rays.wgsl, scene_sample_texture). A BC7 image's
+/// stored levels serve both uses, as its texture's do.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ImageHeader {
@@ -107,12 +112,77 @@ struct ImageHeader {
     height: u32,
     /// `IMAGE_RGBA8` or `IMAGE_BC7`.
     format: u32,
+    /// The levels each of its chains holds, level 0 among them: 1 where it
+    /// holds level 0 alone, or while its chains wait for the GPU
+    /// (`ChainCopy`).
+    levels: u32,
+    /// Where its chain for samples as sRGB colour, and as linear data,
+    /// starts (its level 1), in words past the record's first: 0 where that
+    /// use reads level 0 alone.
+    color: u32,
+    data: u32,
 }
 
 /// `ImageHeader::format` of RGBA8 texels.
 const IMAGE_RGBA8: u32 = 0;
 /// `ImageHeader::format` of BC7 blocks.
 const IMAGE_BC7: u32 = 1;
+/// The most levels a chain holds, a full chain's of the content limit's
+/// side (`SCENE_IMAGE_MOST_LEVELS`, which caps the walk to a level in
+/// scene_rays.wgsl); a chain keeps its first levels to it.
+const IMAGE_MOST_LEVELS: u32 = 32 - crate::content::load_budget::MAX_IMAGE_SIDE.leading_zeros();
+
+/// Level `level`'s size of an image `size` texels at level 0: each side
+/// halved, at least one texel.
+fn level_size([width, height]: [u32; 2], level: u32) -> [u32; 2] {
+    [(width >> level).max(1), (height >> level).max(1)]
+}
+
+/// The words level `level` of an image `size` texels at level 0 takes in
+/// `format`: a word an RGBA8 texel, four a BC7 block, a level's edge blocks
+/// whole.
+fn level_words(size: [u32; 2], format: u32, level: u32) -> usize {
+    let [width, height] = level_size(size, level);
+    if format == IMAGE_BC7 {
+        width.div_ceil(4) as usize * height.div_ceil(4) as usize * 4
+    } else {
+        width as usize * height as usize
+    }
+}
+
+/// The levels of a full chain of an image `size` texels at level 0.
+fn full_levels([width, height]: [u32; 2]) -> u32 {
+    (32 - width.max(height).max(1).leading_zeros()).min(IMAGE_MOST_LEVELS)
+}
+
+/// The words a chain of `levels` levels takes below level 0.
+fn chain_words(size: [u32; 2], format: u32, levels: u32) -> usize {
+    (1..levels)
+        .map(|level| level_words(size, format, level))
+        .sum()
+}
+
+/// An image the source holds: its record's range, and the chains below its
+/// level 0 that the GPU builds into its texture and `ChainCopy` copies in,
+/// for an image whose texels the scene uploads as they are (`Image::Rgba8`,
+/// `Image::Browser`).
+pub(crate) struct RayImage {
+    pub range: Range<u32>,
+    /// Each use's waiting chain, `[colour, data]`, where it has one.
+    pub waiting: [Option<ChainCopy>; 2],
+}
+
+/// A chain below level 0 that waits in the ray source for its texture's,
+/// which the mip chain stage builds on the GPU (`stages::mip_chains`) and
+/// then copies in (`SceneRays::copy_chain`): the image's record, where the
+/// chain starts in it, its levels, and whether it is the colour chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChainCopy {
+    pub image: u32,
+    pub start: u32,
+    pub levels: u32,
+    pub color: bool,
+}
 
 /// A material's record in the source: its values (its maps' sampler states
 /// among them), its textures, its binding flags (`MATERIAL_BINDING_*`:
@@ -174,6 +244,19 @@ pub(crate) struct SceneRays {
     /// The largest source the device binds, in words.
     word_limit: u64,
     visibility_mask: u32,
+}
+
+/// A chain's levels below the first, each's bytes as stored.
+type StoredLevels<'a> = Vec<&'a [u8]>;
+
+/// The levels below the first of filtered `levels`, if there are any.
+fn below_first(levels: &Option<Vec<image::RgbaImage>>) -> Option<StoredLevels<'_>> {
+    levels.as_ref().map(|levels| {
+        levels[1..]
+            .iter()
+            .map(|level| level.as_raw().as_slice())
+            .collect()
+    })
 }
 
 impl SceneRays {
@@ -276,130 +359,323 @@ impl SceneRays {
         }
     }
 
-    /// An image's record and level 0, as stored; its word starts the range.
+    /// An image's record, its level 0 and its chains for `uses`
+    /// (`[colour, data]`, at least one), as `ImageHeader` lays them out; its
+    /// word starts the range. Stored chains (prepared RGBA8 levels, a
+    /// compressed image's) are written here, a decoded ETC2 or ASTC image's
+    /// are filtered here from its decoded level 0, and a decoded RGBA8
+    /// image's wait for its texture's (`RayImage::waiting`), which the GPU
+    /// builds by the same rule.
     pub fn add_image(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         image: &Image,
-    ) -> Result<Range<u32>, SceneError> {
+        uses: [bool; 2],
+    ) -> Result<RayImage, SceneError> {
         if self.ray_data == RayData::Disabled {
-            return Ok(0..0);
+            return Ok(RayImage {
+                range: 0..0,
+                waiting: [None; 2],
+            });
         }
-        let [width, height] = image.size();
-        let texels;
-        let (format, bytes) = match image {
-            Image::Rgba8(image) => (IMAGE_RGBA8, image.as_raw().as_slice()),
-            Image::Rgba8Mips(image) => (IMAGE_RGBA8, image.levels(false)[0].as_raw().as_slice()),
+        let size = image.size();
+        let filtered;
+        // Level 0's texels, and each use's chain below it as stored: the
+        // stored chains' levels, or none where the use has none.
+        let (format, first, chains): (u32, &[u8], [Option<StoredLevels>; 2]) = match image {
+            Image::Rgba8(image) => (IMAGE_RGBA8, image.as_raw().as_slice(), [None, None]),
+            Image::Rgba8Mips(image) => {
+                let chain = |srgb| {
+                    Some(
+                        image.levels(srgb)[1..]
+                            .iter()
+                            .map(|level| level.as_raw().as_slice())
+                            .collect(),
+                    )
+                };
+                (
+                    IMAGE_RGBA8,
+                    image.levels(false)[0].as_raw().as_slice(),
+                    [chain(true), chain(false)],
+                )
+            }
             Image::Compressed(image) => match image.format {
-                CompressedFormat::Bc7 => (IMAGE_BC7, image.levels[0].as_slice()),
+                CompressedFormat::Bc7 => {
+                    let chain: Vec<&[u8]> = image.levels[1..].iter().map(Vec::as_slice).collect();
+                    (
+                        IMAGE_BC7,
+                        image.levels[0].as_slice(),
+                        [Some(chain.clone()), Some(chain)],
+                    )
+                }
                 CompressedFormat::Etc2Rgba8 | CompressedFormat::Astc4x4 => {
-                    texels = image
+                    let decoded = image
                         .decoded_level_0
                         .as_ref()
                         .ok_or(SceneError::MissingDecodedImage)?;
-                    (IMAGE_RGBA8, texels.as_raw().as_slice())
+                    let filter = |(used, srgb): (bool, bool)| {
+                        used.then(|| crate::content::images::rgba8_levels(decoded, srgb))
+                    };
+                    filtered = [filter((uses[0], true)), filter((uses[1], false))];
+                    (
+                        IMAGE_RGBA8,
+                        decoded.as_raw().as_slice(),
+                        [below_first(&filtered[0]), below_first(&filtered[1])],
+                    )
                 }
             },
             #[cfg(target_arch = "wasm32")]
             Image::Browser(_) => {
                 unreachable!(
-                    "a browser image's level 0 is copied from its texture (`add_texture_image`)"
+                    "a browser image's texels are copied from its texture (`add_texture_image`)"
                 )
             }
         };
-        let header = ImageHeader {
-            width,
-            height,
-            format,
+        // A use the image does not serve keeps no chain; a BC7 image's one
+        // chain serves both of its uses.
+        let chains = [0, 1].map(|at| chains[at].clone().filter(|_| uses[at]));
+        let decoded = matches!(image, Image::Rgba8(_));
+        let levels = if decoded {
+            full_levels(size)
+        } else {
+            chains
+                .iter()
+                .flatten()
+                .map(|chain| chain.len() as u32 + 1)
+                .max()
+                .unwrap_or(1)
+                .min(IMAGE_MOST_LEVELS)
         };
-        let range = self.allocate(device, queue, words::<ImageHeader>() + bytes.len() / 4)?;
-        let mut record = Vec::with_capacity(range.len());
+        let shared = format == IMAGE_BC7;
+        let chain_len = chain_words(size, format, levels);
+        let header_words = words::<ImageHeader>();
+        let first_words = first.len() / 4;
+        // Where each use's chain starts, past the record's first word.
+        let mut at = (header_words + first_words) as u32;
+        let mut starts = [0u32; 2];
+        for use_at in 0..2 {
+            let served = if decoded {
+                uses[use_at]
+            } else {
+                chains[use_at].is_some()
+            };
+            if levels > 1 && served {
+                if shared && use_at == 1 && starts[0] != 0 {
+                    starts[1] = starts[0];
+                } else {
+                    starts[use_at] = at;
+                    at += chain_len as u32;
+                }
+            }
+        }
+        let range = self.allocate(device, queue, at as usize)?;
+        let header = ImageHeader {
+            width: size[0],
+            height: size[1],
+            format,
+            levels: if decoded { 1 } else { levels },
+            color: if decoded { 0 } else { starts[0] },
+            data: if decoded { 0 } else { starts[1] },
+        };
+        let mut record = Vec::with_capacity(at as usize);
         record.extend_from_slice(bytemuck::cast_slice(&[header]));
-        record.extend(
-            bytes
-                .chunks_exact(4)
-                .map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])),
-        );
+        let words_of = |bytes: &[u8], record: &mut Vec<u32>| {
+            record.extend(
+                bytes
+                    .chunks_exact(4)
+                    .map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])),
+            );
+        };
+        words_of(first, &mut record);
+        if !decoded {
+            for (use_at, chain) in chains.iter().enumerate() {
+                if let Some(chain) = chain
+                    && starts[use_at] as usize == record.len()
+                {
+                    for level in chain.iter().take(levels as usize - 1) {
+                        words_of(level, &mut record);
+                    }
+                }
+            }
+        }
         self.write(queue, range.start, &record);
-        Ok(range)
+        let waiting = [0, 1].map(|use_at| {
+            (decoded && starts[use_at] != 0).then_some(ChainCopy {
+                image: range.start,
+                start: range.start + starts[use_at],
+                levels,
+                color: use_at == 0,
+            })
+        });
+        Ok(RayImage { range, waiting })
     }
 
     /// A browser image's record, its level 0 copied on the GPU from
     /// `texture`'s first level, where the browser decoded it
-    /// (`Image::Browser`); its word starts the range. `texture` is RGBA8
-    /// and can be copied from. The copy is submitted, so it lands after the
-    /// browser's and before any frame that reads it.
+    /// (`Image::Browser`), and room for its chains for `uses`, which wait
+    /// for its textures' (`RayImage::waiting`); its word starts the range.
+    /// `texture` is RGBA8 and can be copied from. The copy is submitted, so
+    /// it lands after the browser's and before any frame that reads it.
     #[cfg(target_arch = "wasm32")]
     pub fn add_texture_image(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         texture: &wgpu::Texture,
-    ) -> Result<Range<u32>, SceneError> {
+        uses: [bool; 2],
+    ) -> Result<RayImage, SceneError> {
         if self.ray_data == RayData::Disabled {
-            return Ok(0..0);
+            return Ok(RayImage {
+                range: 0..0,
+                waiting: [None; 2],
+            });
         }
-        let (width, height) = (texture.width(), texture.height());
+        let size = [texture.width(), texture.height()];
+        let levels = full_levels(size);
+        let chain_len = chain_words(size, IMAGE_RGBA8, levels) as u32;
+        let mut at = (words::<ImageHeader>() + level_words(size, IMAGE_RGBA8, 0)) as u32;
+        let mut starts = [0u32; 2];
+        for (use_at, start) in starts.iter_mut().enumerate() {
+            if levels > 1 && uses[use_at] {
+                *start = at;
+                at += chain_len;
+            }
+        }
         let header = ImageHeader {
-            width,
-            height,
+            width: size[0],
+            height: size[1],
             format: IMAGE_RGBA8,
+            levels: 1,
+            color: 0,
+            data: 0,
         };
-        let texels = width as usize * height as usize;
-        let range = self.allocate(device, queue, words::<ImageHeader>() + texels)?;
+        let range = self.allocate(device, queue, at as usize)?;
         self.write(queue, range.start, bytemuck::cast_slice(&[header]));
-        let start = u64::from(range.start) * 4 + std::mem::size_of::<ImageHeader>() as u64;
-        let row = width * 4;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("browser image ray texels"),
         });
-        let mut copy = |origin_y: u32, rows: u32| {
-            encoder.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: origin_y,
-                        z: 0,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &self.source,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: start + u64::from(origin_y) * u64::from(row),
-                        bytes_per_row: (rows > 1).then_some(row),
-                        rows_per_image: None,
-                    },
-                },
-                wgpu::Extent3d {
-                    width,
-                    height: rows,
-                    depth_or_array_layers: 1,
-                },
-            );
-        };
-        // A buffer copy's rows lie 256 bytes apart; the record's are packed,
-        // so a row whose bytes are not a multiple of 256 is copied alone.
-        if row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT == 0 {
-            copy(0, height);
-        } else {
-            for y in 0..height {
-                copy(y, 1);
-            }
-        }
+        self.copy_level(
+            device,
+            &mut encoder,
+            texture,
+            0,
+            range.start + words::<ImageHeader>() as u32,
+        );
         queue.submit([encoder.finish()]);
-        Ok(range)
+        let waiting = [0, 1].map(|use_at| {
+            (starts[use_at] != 0).then_some(ChainCopy {
+                image: range.start,
+                start: range.start + starts[use_at],
+                levels,
+                color: use_at == 0,
+            })
+        });
+        Ok(RayImage { range, waiting })
     }
 
-    /// The source's bytes holding the texels of the image record at
-    /// `range`, after its header.
+    /// Encodes the copy of `texture`'s level `level`, RGBA8, into the
+    /// source at word `start`, row by row packed.
+    fn copy_level(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        level: u32,
+        start: u32,
+    ) {
+        let [width, height] = level_size([texture.width(), texture.height()], level);
+        let start = u64::from(start) * 4;
+        let row = width * 4;
+        // A buffer copy's rows lie a multiple of 256 bytes apart; the
+        // record's are packed. A level whose row is not such a multiple
+        // lands in a buffer of padded rows first, each then copied into
+        // place: one texture copy a row lands at the wrong offset on Metal
+        // (wgpu 30) for some rows' offsets.
+        let pitch = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let padded = (pitch != row).then(|| {
+            crate::counters::buffer(
+                device,
+                &wgpu::BufferDescriptor {
+                    label: Some("ray image level rows"),
+                    size: u64::from(pitch) * u64::from(height),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                },
+            )
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: padded.as_ref().unwrap_or(&self.source),
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: if padded.is_some() { 0 } else { start },
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        if let Some(padded) = padded {
+            for y in 0..u64::from(height) {
+                encoder.copy_buffer_to_buffer(
+                    &padded,
+                    y * u64::from(pitch),
+                    &self.source,
+                    start + y * u64::from(row),
+                    u64::from(row),
+                );
+            }
+        }
+    }
+
+    /// Copies the levels below the first of `texture`, whose chain the GPU
+    /// has built (or whose encoder builds it before this), into the chain
+    /// `chain` waits in, and names the chain in its image's header, so a ray
+    /// samples it from the next submission on.
+    pub fn copy_chain(
+        &self,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        chain: ChainCopy,
+    ) {
+        let size = [texture.width(), texture.height()];
+        let levels = chain.levels.min(texture.mip_level_count());
+        let mut at = chain.start;
+        for level in 1..levels {
+            self.copy_level(device, encoder, texture, level, at);
+            at += level_words(size, IMAGE_RGBA8, level) as u32;
+        }
+        let header = |field: usize| chain.image + (field / 4) as u32;
+        self.write(
+            queue,
+            header(std::mem::offset_of!(ImageHeader, levels)),
+            &[levels],
+        );
+        let field = if chain.color {
+            std::mem::offset_of!(ImageHeader, color)
+        } else {
+            std::mem::offset_of!(ImageHeader, data)
+        };
+        self.write(queue, header(field), &[chain.start - chain.image]);
+    }
+
+    /// The source's bytes holding level 0 of the RGBA8 image record at
+    /// `range`, `size` texels, after its header.
     #[cfg(any(test, feature = "diagnostics"))]
-    pub fn image_texel_bytes(range: &Range<u32>) -> Range<u64> {
-        u64::from(range.start) * 4 + std::mem::size_of::<ImageHeader>() as u64
-            ..u64::from(range.end) * 4
+    pub fn image_texel_bytes(range: &Range<u32>, size: [u32; 2]) -> Range<u64> {
+        let start = u64::from(range.start) * 4 + std::mem::size_of::<ImageHeader>() as u64;
+        start..start + level_words(size, IMAGE_RGBA8, 0) as u64 * 4
     }
 
     /// A material's record with binding flags `flags`
@@ -526,6 +802,8 @@ mod instance_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod lod_receiver_tests;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod cone_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod map_uv_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]

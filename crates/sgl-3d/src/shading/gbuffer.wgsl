@@ -35,13 +35,13 @@
 //  its occlusion hides (occlusion_ambient). Zero where nothing lit was
 //  drawn. In alpha, the volumes' sky visibility a(n) at a lit pixel, each
 //  volume's by its share and 1 in the share neither takes, which
-//  completion's occlusion of the sky's specular reads. Where the screen
-//  probes light a lit pixel (stages/screen_probes), lit colour's alpha is
-//  the share they take, negated (gbuffer_encode_probe_share), rgb holds the
-//  surface's response to their irradiance / PI, already occluded by its
-//  material's occlusion, in place of ambient light, which lit colour holds
-//  occluded by that occlusion alone, and alpha holds the sky visibility of
-//  the irradiance volume's share alone.
+//  completion's occlusion of the sky's specular reads. Where a lit pixel
+//  left its open indirect diffuse light to the opaque stage's dynamic GI
+//  resolve (Shaded.deferred), lit colour's alpha is its split negated
+//  (gbuffer_encode_deferred_split), rgb holds its response to that light's
+//  irradiance / PI in place of the light, unoccluded, and alpha is unused:
+//  completion multiplies the response by the resolve's light, which also
+//  holds the sky visibility (gbuffer_deferred_ambient).
 // receiver (the Surface contract, specs/sgl3d-architecture.md): where a
 //  blended receiver is the surface, RG its traced lobe's normal as `normal`
 //  holds one and B that lobe's perceptual roughness. Read only under a
@@ -290,17 +290,20 @@ fn gbuffer_ambient(ambient:vec4<f32>,split:f32)->GBufferAmbient {
 fn gbuffer_sky_visibility(ambient:vec4<f32>)->f32 {
  return ambient.a;
 }
-// Lit colour's alpha at a lit pixel the screen probes light
-// (Shaded.probe_share above 0): the share of its indirect diffuse light
-// they take, negated, which no split code is (gbuffer_encode_ambient_split
-// writes positive normal half floats). Its ambient texel then holds its
-// response to the probes' irradiance / PI in rgb and the sky visibility of
-// the share the irradiance volume takes in alpha.
-fn gbuffer_encode_probe_share(share:f32)->f32 {
- return -share;
+// Lit colour's alpha at a lit pixel that left its open indirect diffuse
+// light to the dynamic GI resolve (Shaded.deferred): the split of its
+// response (gbuffer_encode_ambient_split) negated, a negative normal half
+// float, which no other split is. Its ambient texel holds the response.
+fn gbuffer_encode_deferred_split(split:f32)->f32 {
+ return -split;
 }
-// The share the screen probes take of a lit pixel's indirect diffuse light,
-// from lit colour's alpha `split`: 0 where they do not light it.
-fn gbuffer_probe_share(split:f32)->f32 {
- return max(-split,0.);
+// Whether lit colour's alpha `split` names a pixel the resolve lights.
+fn gbuffer_deferred(split:f32)->bool {
+ return split<0.;
+}
+// A deferred pixel's ambient light (gbuffer_ambient) from its ambient
+// texel `response`, its `split` and the resolve's `light`: irradiance / PI
+// in rgb and the sky's visibility in alpha.
+fn gbuffer_deferred_ambient(response:vec4<f32>,split:f32,light:vec4<f32>)->GBufferAmbient {
+ return gbuffer_ambient(vec4(max(response.rgb,vec3(0.))*max(light.rgb,vec3(0.)),light.a),-split);
 }

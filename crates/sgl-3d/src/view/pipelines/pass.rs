@@ -16,17 +16,18 @@ pub(crate) enum GeometryPass {
     /// Lit colour, its ambient light, motion and source identity over the
     /// G-buffer's depth, the camera's surfaces shadowed as `shadows` says,
     /// bound at group 3 (`shading::bind::shadow_mask` or
-    /// `shading::bind::contact_shadow`). With `screen_probes`
-    /// (`Effective::screen_probes`), the surfaces leave out the indirect
-    /// diffuse light the screen probes give them and write their response
-    /// to it in its place (`screen_probes_enabled`, surface.wgsl).
+    /// `shading::bind::contact_shadow`). With `deferred_gi`
+    /// (`Effective::deferred_gi`), the surfaces the dynamic GI cascades
+    /// light whole leave that light out and write their response to it in
+    /// its place, which the opaque stage's resolve lights once a pixel
+    /// (`deferred_gi_enabled`, surface.wgsl).
     Lighting {
         shadows: crate::shading::programs::CameraShadows,
-        screen_probes: bool,
+        deferred_gi: bool,
     },
     /// `GBuffer` and `Lighting` in one pass.
     Fused {
-        screen_probes: bool,
+        deferred_gi: bool,
     },
     /// A GPU-built directional cascade's casters, pulled as the camera's
     /// are, their positions from the positions slab their set binds.

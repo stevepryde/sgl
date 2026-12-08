@@ -1567,9 +1567,7 @@ fn lod_fused_source_preserves_pixels_and_uses_alternative_identity() {
                 renderer.draw_test_camera(
                     &scene,
                     &mut pass,
-                    GeometryPass::Fused {
-                        screen_probes: false,
-                    },
+                    GeometryPass::Fused { deferred_gi: false },
                 );
             }
             queue.submit([encoder.finish()]);

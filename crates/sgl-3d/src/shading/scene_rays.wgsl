@@ -85,12 +85,13 @@ fn scene_material(at:u32)->SceneMaterial {
 fn scene_image_size(image_word:u32)->vec2<u32> {
  return vec2(scene_source[image_word+SCENE_IMAGE_WIDTH],scene_source[image_word+SCENE_IMAGE_HEIGHT]);
 }
-// Texel `(x, y)` (already wrapped to `0..size`) of an image's level 0 whose
-// texels start at `texels` with width `width` and `is_bc7` format flag.
+// Texel `(x, y)` (already wrapped to `0..size`) of an image's level whose
+// texels start at `texels` with width `width` and `is_bc7` format flag; a
+// BC7 level's row holds its edge's block whole.
 fn scene_texel_wrapped(texels:u32,width:u32,is_bc7:bool,x:u32,y:u32,srgb:bool)->vec4<f32> {
  var rgba:vec4<f32>;
  if is_bc7 {
-  let block=texels+((y>>2u)*(width>>2u)+(x>>2u))*4u;
+  let block=texels+((y>>2u)*((width+3u)>>2u)+(x>>2u))*4u;
   let words=vec4(scene_source[block],scene_source[block+1u],scene_source[block+2u],scene_source[block+3u]);
   rgba=bc7_texel(words,((y&3u)<<2u)|(x&3u));
  } else {
@@ -109,22 +110,43 @@ fn scene_texel(image_word:u32,p:vec2<i32>,state:u32,srgb:bool)->vec4<f32> {
  let y=u32(sampler_wrap(p.y,i32(size.y),sampler_wrap_mode(state,1u)));
  return scene_texel_wrapped(image_word+SCENE_IMAGE_TEXELS,size.x,scene_source[image_word+SCENE_IMAGE_FORMAT]==SCENE_IMAGE_BC7,x,y,srgb);
 }
-// An image at `uv` under its map binding's sampler state `state`, at LOD 0,
-// explicit since no fragment derivatives exist at a secondary ray hit: a
-// sample at level of detail 0 is magnified (Vulkan, Texel Filtering), so it
-// takes the state's magnification filter and wrapping. Decode color texels
-// before filtering, matching sRGB sampled textures.
-fn scene_sample_texture(image_word:u32,uv:vec2<f32>,state:u32,srgb:bool)->vec4<f32> {
- if image_word==0u {
-  return vec4(1.);
+// Level `level`'s size of an image `size` texels at level 0: each side
+// halved, at least one texel (scene::rays, level_size).
+fn scene_level_size(size:vec2<u32>,level:u32)->vec2<u32> {
+ return max(size>>vec2(level),vec2(1u));
+}
+// The words level `level` of an image `size` texels at level 0 takes: a
+// word an RGBA8 texel, four a BC7 block, its edge blocks whole.
+fn scene_level_words(size:vec2<u32>,is_bc7:bool,level:u32)->u32 {
+ let at=scene_level_size(size,level);
+ if is_bc7 {
+  return ((at.x+3u)>>2u)*((at.y+3u)>>2u)*4u;
  }
- let size=scene_image_size(image_word);
+ return at.x*at.y;
+}
+// The word where level `level` of the image at `image_word` starts: level
+// 0 after its header, a level below it in the chain starting `chain` words
+// past the image's first, after the chain's levels above it, at most
+// SCENE_IMAGE_MOST_LEVELS.
+fn scene_level_texels(image_word:u32,size:vec2<u32>,is_bc7:bool,chain:u32,level:u32)->u32 {
+ if level==0u {
+  return image_word+SCENE_IMAGE_TEXELS;
+ }
+ var at=image_word+chain;
+ for (var above=1u;above<min(level,SCENE_IMAGE_MOST_LEVELS);above++) {
+  at+=scene_level_words(size,is_bc7,above);
+ }
+ return at;
+}
+// One level of an image, `size` texels, whose texels start at `texels`, at
+// `uv`, wrapped as sampler state `state` says and filtered bilinearly where
+// `linear`, else by its nearest texel. Colour texels are decoded before
+// filtering, as an sRGB texture's are.
+fn scene_sample_level(texels:u32,size:vec2<u32>,is_bc7:bool,uv:vec2<f32>,state:u32,linear:bool,srgb:bool)->vec4<f32> {
  let isize=vec2<i32>(size);
- let texels=image_word+SCENE_IMAGE_TEXELS;
- let is_bc7=scene_source[image_word+SCENE_IMAGE_FORMAT]==SCENE_IMAGE_BC7;
  let wrap_x=sampler_wrap_mode(state,0u);
  let wrap_y=sampler_wrap_mode(state,1u);
- if (state&SAMPLER_MAG_LINEAR)==0u {
+ if !linear {
   let p=vec2<i32>(floor(uv*vec2<f32>(size)));
   let x=u32(sampler_wrap(p.x,isize.x,wrap_x));
   let y=u32(sampler_wrap(p.y,isize.y,wrap_y));
@@ -142,11 +164,77 @@ fn scene_sample_texture(image_word:u32,uv:vec2<f32>,state:u32,srgb:bool)->vec4<f
   mix(scene_texel_wrapped(texels,size.x,is_bc7,x0,y1,srgb),scene_texel_wrapped(texels,size.x,is_bc7,x1,y1,srgb),f.x),
   f.y);
 }
-// Image `image_word` at `uv` at a ray hit (scene_sample_texture), as map
-// binding `slot` (MATERIAL_SLOT_*) of a record whose map_samplers are
-// `samplers` samples it.
-fn scene_sample_map(samplers:vec4<u32>,image_word:u32,slot:u32,uv:vec2<f32>,srgb:bool)->vec4<f32> {
- return scene_sample_texture(image_word,uv,material_map_sampler(samplers,slot),srgb);
+// An image at `uv` under its map binding's sampler state `state`, where a
+// ray's cone covers `footprint` of its UV square (surface_ray.wgsl,
+// ray_map_footprint), its level of detail explicit, since no fragment
+// derivatives exist at a ray hit: half the log2 of the texels the footprint
+// covers, the level whose texel spans the footprint's side, as ray cones
+// give a hit its level of detail from the texel and world areas of its
+// triangle and the cone's width and angle at it (Akenine-Möller et al.,
+// "Texture Level of Detail Strategies for Real-Time Ray Tracing", Ray
+// Tracing Gems ch. 20, 2019), here with the cone's cross-section over the
+// surface's area per unit of the map's coordinates. A level of detail at or
+// below 0, a footprint of 0 among them, is magnified: level 0 by the state's
+// magnification filter (Vulkan 1.3, Texel Filtering). Above 0 it is
+// minified by the state's minification filter and mipmap filter, by the
+// same rule: none takes level 0, nearest the level ceil(lod + 0.5) - 1,
+// linear the blend of the two levels around it, the level of detail clamped
+// to the chain the sample's use has (`SCENE_IMAGE_COLOR_CHAIN` for colour,
+// else `SCENE_IMAGE_DATA_CHAIN`); an image without one has level 0 alone.
+fn scene_sample_texture(image_word:u32,uv:vec2<f32>,state:u32,srgb:bool,footprint:f32)->vec4<f32> {
+ if image_word==0u {
+  return vec4(1.);
+ }
+ let size=scene_image_size(image_word);
+ let is_bc7=scene_source[image_word+SCENE_IMAGE_FORMAT]==SCENE_IMAGE_BC7;
+ let first=image_word+SCENE_IMAGE_TEXELS;
+ var lod=0.;
+ if footprint>0. {
+  lod=.5*log2(footprint*f32(size.x)*f32(size.y));
+ }
+ if !(lod>0.) {
+  return scene_sample_level(first,size,is_bc7,uv,state,(state&SAMPLER_MAG_LINEAR)!=0u,srgb);
+ }
+ let linear=(state&SAMPLER_MIN_LINEAR)!=0u;
+ var chain=scene_source[image_word+SCENE_IMAGE_DATA_CHAIN];
+ if srgb {
+  chain=scene_source[image_word+SCENE_IMAGE_COLOR_CHAIN];
+ }
+ let mip=sampler_mip_filter(state);
+ var last=0u;
+ if chain!=0u && mip!=SAMPLER_MIP_NONE {
+  last=min(scene_source[image_word+SCENE_IMAGE_LEVELS],SCENE_IMAGE_MOST_LEVELS)-1u;
+ }
+ if last==0u {
+  return scene_sample_level(first,size,is_bc7,uv,state,linear,srgb);
+ }
+ let clamped=min(lod,f32(last));
+ if mip==SAMPLER_MIP_NEAREST {
+  let level=min(u32(max(ceil(clamped+.5)-1.,0.)),last);
+  let at=scene_level_size(size,level);
+  return scene_sample_level(scene_level_texels(image_word,size,is_bc7,chain,level),at,is_bc7,uv,state,linear,srgb);
+ }
+ let upper=min(u32(floor(clamped)),last);
+ let lower=min(upper+1u,last);
+ let upper_texels=scene_level_texels(image_word,size,is_bc7,chain,upper);
+ let above=scene_sample_level(upper_texels,scene_level_size(size,upper),is_bc7,uv,state,linear,srgb);
+ if lower==upper {
+  return above;
+ }
+ // The level below follows it in the chain; level 1 starts the chain.
+ var lower_texels=upper_texels+scene_level_words(size,is_bc7,upper);
+ if upper==0u {
+  lower_texels=image_word+chain;
+ }
+ let below=scene_sample_level(lower_texels,scene_level_size(size,lower),is_bc7,uv,state,linear,srgb);
+ return mix(above,below,clamped-f32(upper));
+}
+// Image `image_word` at `uv` at a ray hit whose cone covers `footprint` of
+// its UV square (scene_sample_texture), as map binding `slot`
+// (MATERIAL_SLOT_*) of a record whose map_samplers are `samplers` samples
+// it.
+fn scene_sample_map(samplers:vec4<u32>,image_word:u32,slot:u32,uv:vec2<f32>,srgb:bool,footprint:f32)->vec4<f32> {
+ return scene_sample_texture(image_word,uv,material_map_sampler(samplers,slot),srgb,footprint);
 }
 // Map binding `slot`'s transform of the material whose record is at word
 // `at`.
@@ -226,16 +314,17 @@ fn scene_hit_more_maps(hit:SceneHit,material:SceneMaterial)->SceneMoreMaps {
 // Image `image_word` at a hit whose first UV set is `uv` as map binding
 // `slot` of `material`, one past the record's sixteen, samples it: at its
 // set and transform (scene_more_map_uv) in its sampler state, from `more`
-// (scene_hit_more_maps); scene_map_uv's and scene_sample_map's twin for
-// those bindings.
-fn scene_sample_more_map(more:SceneMoreMaps,uv:vec2<f32>,material:SceneMaterial,image_word:u32,slot:u32,srgb:bool)->vec4<f32> {
- return scene_sample_texture(image_word,scene_more_map_uv(material,more.word,slot,uv,more.uv1),material_more_map_sampler(more.word,slot),srgb);
+// (scene_hit_more_maps), where the ray's cone covers `footprint` of its UV
+// square; scene_map_uv's and scene_sample_map's twin for those bindings.
+fn scene_sample_more_map(more:SceneMoreMaps,uv:vec2<f32>,material:SceneMaterial,image_word:u32,slot:u32,srgb:bool,footprint:f32)->vec4<f32> {
+ return scene_sample_texture(image_word,scene_more_map_uv(material,more.word,slot,uv,more.uv1),material_more_map_sampler(more.word,slot),srgb,footprint);
 }
 // A ray hit's base colour, where its first and second UV sets are `uv` and
 // `uv1`, with vertex colour `color`: the material's base times the vertex
-// colour and its base map at its binding's coordinates at LOD 0.
-fn scene_base_color(material:SceneMaterial,uv:vec2<f32>,uv1:vec2<f32>,color:vec4<f32>)->vec4<f32> {
- return material.values.base*color*scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_BASE],MATERIAL_SLOT_BASE,scene_map_uv(material,MATERIAL_SLOT_BASE,uv,uv1),true);
+// colour and its base map at its binding's coordinates, where the ray's
+// cone covers `footprint` of the map's UV square (0: level 0).
+fn scene_base_color(material:SceneMaterial,uv:vec2<f32>,uv1:vec2<f32>,color:vec4<f32>,footprint:f32)->vec4<f32> {
+ return material.values.base*color*scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_BASE],MATERIAL_SLOT_BASE,scene_map_uv(material,MATERIAL_SLOT_BASE,uv,uv1),true,footprint);
 }
 // The rectangle the packed UVs of the mesh whose record is at `mesh` span
 // (min in xy, extent in zw).

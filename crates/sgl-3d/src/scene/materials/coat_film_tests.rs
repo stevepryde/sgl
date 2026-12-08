@@ -173,7 +173,7 @@ fn clearcoat_and_iridescence_maps_scale_their_factors() {
  ray.direction=vec4(0.,0.,-1.,100.);
  let hit=scene_decode_hit(scene_trace_nearest(ray,SCENE_SIDES_AS_RASTER),ray.origin.xyz,ray.direction.xyz);
  let material=scene_material(hit.material_word);
- let s=ray_surface(hit,material,ray_base_color(hit,material),vec3(0.),vec3(0.,0.,1.),cluster_range(hit.position,vec2(0.)));
+ let s=ray_surface(hit,material,ray_base_color(hit,material,RayCone(0.,1.)),vec3(0.),vec3(0.,0.,1.),cluster_range(hit.position,vec2(0.)),RayCone(0.,1.));
  output[0]=vec4(s.coat,s.coat_roughness,0.,0.);
  output[1]=vec4(surface_f0(s),0.);
  output[2]=vec4(s.coat_normal,0.);

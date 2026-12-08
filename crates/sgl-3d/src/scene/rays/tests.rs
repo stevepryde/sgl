@@ -43,7 +43,12 @@ impl Fixture {
             let images: Vec<_> = asset
                 .images
                 .iter()
-                .map(|image| rays.add_image(device, queue, image).unwrap().start)
+                .map(|image| {
+                    rays.add_image(device, queue, image, [true, true])
+                        .unwrap()
+                        .range
+                        .start
+                })
                 .collect();
             let words: Vec<_> = asset
                 .materials
@@ -392,7 +397,7 @@ struct TestResult { position_t:vec4<f32>, normal_front:vec4<f32>, ids:vec4<f32>,
   let m=scene_material(h.material_word);
   out.position_t=vec4(h.position,h.distance);out.normal_front=vec4(h.normal,select(0.,1.,h.front_face));
   out.ids=vec4(f32(h.instance_id),f32(h.mesh_id),0.,1.);
-  out.uv_sample=vec4(h.uv,h.color.xy);out.tex_color=scene_sample_map(m.values.map_samplers,m.textures[0],MATERIAL_SLOT_BASE,h.uv,true);
+  out.uv_sample=vec4(h.uv,h.color.xy);out.tex_color=scene_sample_map(m.values.map_samplers,m.textures[0],MATERIAL_SLOT_BASE,h.uv,true,0.);
  }
  test_results[id.x]=out;
 }

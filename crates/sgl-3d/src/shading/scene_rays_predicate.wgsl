@@ -137,7 +137,7 @@ fn scene_accepts_solved(ray:SceneRay,candidate:SceneCandidate,mesh:u32,maximum:f
    uv1=scene_interpolated_uv1(mesh,scene_triangle(mesh,candidate.primitive_id),b);
   }
   let color=scene_interpolated_color(vertices,b);
-  if material_cut_out(material.values,scene_base_color(material,uv,uv1,color).a*object_override_tint(candidate.index).a) {
+  if material_cut_out(material.values,scene_base_color(material,uv,uv1,color,0.).a*object_override_tint(candidate.index).a) {
    return false;
   }
  }

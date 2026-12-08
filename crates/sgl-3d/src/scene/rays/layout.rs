@@ -4,7 +4,8 @@ use super::charts::Chart;
 use super::instances::{InstanceEntry, InstanceLeaf};
 use super::model::{MeshRecord, SectionRecord};
 use super::{
-    IMAGE_BC7, IMAGE_RGBA8, ImageHeader, MaterialRecord, MaterialTextures, SourceHeader, bvh,
+    IMAGE_BC7, IMAGE_MOST_LEVELS, IMAGE_RGBA8, ImageHeader, MaterialRecord, MaterialTextures,
+    SourceHeader, bvh,
 };
 use crate::shading::map_uvs::MapUv;
 use crate::shading::material::{MaterialUniform, NormalLayerUniform};
@@ -33,6 +34,9 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
         ("SCENE_IMAGE_WIDTH", offset_of!(ImageHeader, width)),
         ("SCENE_IMAGE_HEIGHT", offset_of!(ImageHeader, height)),
         ("SCENE_IMAGE_FORMAT", offset_of!(ImageHeader, format)),
+        ("SCENE_IMAGE_LEVELS", offset_of!(ImageHeader, levels)),
+        ("SCENE_IMAGE_COLOR_CHAIN", offset_of!(ImageHeader, color)),
+        ("SCENE_IMAGE_DATA_CHAIN", offset_of!(ImageHeader, data)),
         ("SCENE_IMAGE_TEXELS", size_of::<ImageHeader>()),
         ("SCENE_MESH_WORDS", size_of::<MeshRecord>()),
         ("SCENE_MESH_VERTICES", offset_of!(MeshRecord, vertices)),
@@ -332,6 +336,7 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
             [
                 ("geometry", "SCENE_IMAGE_RGBA8", IMAGE_RGBA8),
                 ("geometry", "SCENE_IMAGE_BC7", IMAGE_BC7),
+                ("geometry", "SCENE_IMAGE_MOST_LEVELS", IMAGE_MOST_LEVELS),
                 ("cull", "SCENE_SECTION_PAIRED", super::model::SECTION_PAIRED),
                 (
                     "world_reflections",

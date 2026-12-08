@@ -3,7 +3,7 @@ use super::asset::Result;
 
 /// Maximum decoded image side, independent of untrusted file dimensions.
 /// The scene still checks the actual device's (possibly lower) limit.
-pub(super) const MAX_IMAGE_SIDE: u32 = 16384;
+pub(crate) const MAX_IMAGE_SIDE: u32 = 16384;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) const DEFAULT_LOAD_BYTES: u64 = 4 << 30;

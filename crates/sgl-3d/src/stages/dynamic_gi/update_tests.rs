@@ -11,7 +11,12 @@
 use super::buffers::{Convergence, VolumeUniform};
 use super::pipelines::UPDATE;
 use super::volume::{Layouts, texture};
-use crate::shading::dynamic_gi::MOST_RAYS;
+use crate::settings::DynamicGiQuality;
+/// The most rays a probe traces at High, which these blends take.
+const MOST_RAYS: u32 = match DynamicGiQuality::High.rays() {
+    Some(rays) => rays,
+    None => 0,
+};
 use crate::{shading, test_support};
 use wgpu::util::DeviceExt;
 
@@ -224,7 +229,7 @@ impl Blends {
         let uniform = VolumeUniform {
             max_distance: 1.5,
             spacing: [1.; 3],
-            max_rays: MOST_RAYS,
+            max_rays: probe.ray_count.max(MOST_RAYS),
             probes: [1; 3],
             probe_count: 1,
             traced: 1,
@@ -616,15 +621,22 @@ fn a_first_turn_classifies_and_moves_a_probe_by_every_ray_it_blends() {
     let blends = Blends::new(&device);
     let back_depth = 0.02;
     let back_push = 0.15 - (0.9 * as_half(back_depth) / 0.2 - 0.01);
-    // (front faces' depth, back faces, light it gives, surfaced)
-    for (front_depth, backfaces, lights, surfaced) in [
-        (0., 64, 1., true),
-        (0., 65, 0., true),
-        (1.25, 64, 0.5, false),
-    ] {
-        let rays: Vec<_> = (0..MOST_RAYS as usize)
+    // At High's rays, and Ultra's, which the depth blend's lanes load in
+    // two passes. (front faces' depth, back faces, light it gives,
+    // surfaced)
+    for (most, (front_depth, quarter, lights, surfaced)) in
+        [DynamicGiQuality::High, DynamicGiQuality::Ultra]
+            .map(|quality| quality.rays().unwrap())
+            .into_iter()
+            .flat_map(|most| {
+                [(0., 0, 1., true), (0., 1, 0., true), (1.25, 0, 0.5, false)]
+                    .map(|case| (most, case))
+            })
+    {
+        let backfaces = most as usize / 4 + quarter;
+        let rays: Vec<_> = (0..most as usize)
             .map(|slot| {
-                if slot >= MOST_RAYS as usize - backfaces {
+                if slot >= most as usize - backfaces {
                     ray([0., -1., 0.], back_depth, 1., true)
                 } else if slot >= 128 {
                     ray([0., 0., 1.], front_depth, 1., false)
@@ -633,19 +645,19 @@ fn a_first_turn_classifies_and_moves_a_probe_by_every_ray_it_blends() {
                 }
             })
             .collect();
-        let fronts = MOST_RAYS as usize - backfaces - 128;
+        let fronts = most as usize - backfaces - 128;
         let probe = Probe {
             rays,
-            ray_count: MOST_RAYS,
+            ray_count: most,
             old_depth: half2(1., 1.),
             old_variance: old_variance(),
             state: State::fresh(),
         };
         let turn = blends.turn(&device, &queue, &probe);
-        let case = format!("{backfaces} back faces, front faces at {front_depth}");
+        let case = format!("{backfaces} of {most} back faces, front faces at {front_depth}");
         assert_eq!(
             turn.state.backfaces,
-            backfaces as f32 / MOST_RAYS as f32,
+            backfaces as f32 / most as f32,
             "{case}: the share of back faces"
         );
         assert_eq!(turn.state.surfaced, surfaced, "{case}: surfaced");
@@ -659,7 +671,8 @@ fn a_first_turn_classifies_and_moves_a_probe_by_every_ray_it_blends() {
         ];
         for (axis, (actual, expected)) in [x, y, z].into_iter().zip(expected).enumerate() {
             assert!(
-                (actual - expected).abs() <= 3e-4,
+                // The state holds the offset at half precision.
+                (actual - expected).abs() <= f32::max(3e-4, expected.abs() / 1024.),
                 "{case}: offset axis {axis} {actual}, expected {expected}"
             );
         }

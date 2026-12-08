@@ -142,25 +142,6 @@ pub(crate) fn irradiance_seen(
     sample(device, queue, renderer, queries, receiver, "light_of")
 }
 
-/// What a static surface with no bake takes as indirect diffuse light at
-/// each (position, normal, view toward the viewer) of `queries` where no
-/// screen probe lights it, as `DynamicGiQuality::High` shades it
-/// (`surface_irradiance`): irradiance / PI in rgb, its sky visibility in a.
-pub(crate) fn surface_irradiance_seen(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    renderer: &TestRenderer,
-    queries: &[(Vec3, Vec3, Vec3)],
-) -> Vec<[f32; 4]> {
-    observe(
-        device,
-        queue,
-        renderer,
-        queries,
-        "irradiance_of(queries[id.x].position.xyz,normalize(queries[id.x].normal.xyz),normalize(queries[id.x].view.xyz))",
-    )
-}
-
 /// `dynamic_gi_irradiance` at each (position, normal) of `queries`, seen
 /// from above, as a moving receiver takes it: its sky visibility and its
 /// share.
@@ -312,18 +293,6 @@ fn light_of(light:VolumeLight)->vec4<f32> {
 }
 fn sky_of(light:VolumeLight)->vec4<f32> {
  return vec4(light.sky_visibility,light.share,0.,0.);
-}
-fn irradiance_of(position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>)->vec4<f32> {
- var s:Surface;
- s.position=position;
- s.normal=normal;
- s.geometry_normal=normal;
- s.view=view;
- s.lightmap_uv=vec2(-1.);
- s.environment_scale=1.;
- s.front=true;
- let irradiance=surface_irradiance(s,normal,0.,false,false);
- return vec4(irradiance.open+irradiance.baked,irradiance.sky_visibility);
 }
 fn indirect_of(position:vec3<f32>,moving:bool,lightmapped:bool)->vec4<f32> {
  var s:Surface;
@@ -3059,7 +3028,10 @@ const FIXED_RAYS: u32 = crate::shading::dynamic_gi::FIXED_RAYS_PER_FRAME;
 // of the camera traces, and with its fixed rays; and the fewest a probe that
 // starts afresh traces, an eighth of them, as Wicked's farthest surfels
 // trace an eighth of its nearest's.
-pub(super) const MOST_RAYS: u32 = crate::shading::dynamic_gi::MOST_RAYS;
+pub(super) const MOST_RAYS: u32 = match DynamicGiQuality::High.rays() {
+    Some(rays) => rays,
+    None => 0,
+};
 const STARTING_RAYS: u32 = MOST_RAYS + FIXED_RAYS;
 pub(super) const STARTING_LEAST: u32 = MOST_RAYS / 8;
 // The frames within which every probe within 128 spacings of the camera

@@ -306,7 +306,7 @@ pub(crate) static PROBE_GRID: Module = Module {
 pub(crate) static ENVIRONMENT: Module = Module {
     name: "environment",
     source: sgl_post_fx::embed_wgsl!("environment.wgsl"),
-    deps: &[&PROBE_SAMPLING],
+    deps: &[&PROBE_SAMPLING, &PBR],
 };
 /// Reads `frame`, the lightmap, the irradiance atlas and `baked_sampler`.
 pub(crate) static BAKED_LIGHTING: Module = Module {
