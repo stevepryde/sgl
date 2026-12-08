@@ -12,25 +12,34 @@
 //!    by push order, PR-2).
 //! 2. [`TextRenderer::end_frame`] republishes each dirty page into its one
 //!    [`Texture`] asset, in place under a handle that stays stable for the
-//!    page's lifetime, flushes the queued quads into the `DrawList`, and
+//!    page's lifetime (only the part of the page that gained glyphs is
+//!    copied), flushes the queued quads into the `DrawList`, and
 //!    returns the changed pages' handles (a slice it reuses every frame), which the app passes to
 //!    `Renderer::upload_texture` or `SpritePass::upload` before rendering
 //!    (an already-uploaded page has its GPU pixels replaced in place). A
 //!    page costs one asset and one texture however often it changes;
 //!    unchanged pages and other textures are not uploaded again.
 //!
-//! **Outline** (Godot `outline_size`) is done by re-drawing the glyph quads
-//! offset along concentric rings of the outline radius, in the outline
-//! color, before the fill — no font metrics involved. **Shadow** (Godot
+//! **Outline** (Godot `outline_size`) is the glyph re-drawn offset along
+//! concentric rings of the outline radius, in the outline color, under the
+//! fill — no font metrics involved. An opaque outline up to
+//! [`MAX_BAKED_OUTLINE_PX`] target pixels wide on unrotated text is stamped
+//! once, into the glyph page beside the glyph, when the glyph is rasterized:
+//! the same copies, composited into one coverage cell that the glyph's quad
+//! draws under its fill ([`Underlay`]), so such text costs one quad per
+//! glyph, and a second for a glyph whose outline touches the glyph before
+//! it (that outline must lie under the earlier fill, so it is queued ahead
+//! of the fills). Any other outline queues a quad per copy. **Shadow** (Godot
 //! `shadow_offset`/`shadow_size`) is a copy drawn first at the shadow
 //! offset, with its own ring spread.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
 
 use crate::assets::{Assets, Handle, Texture};
 use crate::canvas::atlas::{PADDING, ShelfPacker};
-use crate::canvas::draw::{DrawList, Rect, SpriteInstance};
+use crate::canvas::draw::{DrawList, Rect, SpriteInstance, Underlay};
 use sgl_core::math::Vec2;
 
 /// Pixel size of one (square) glyph atlas page. Comfortably holds the 84 px
@@ -173,11 +182,82 @@ impl std::error::Error for TextError {}
 
 /// Cache key: character + the exact raster size's bits. A glyph's bitmap,
 /// bearings and advance all depend on the size, so sizes never share a slot:
-/// a shared slot would lay out text by whichever size filled it first.
+/// a shared slot would lay out text by whichever size filled it first. A
+/// glyph with a baked outline is a slot of its own per outline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphKey {
     c: char,
     px_bits: u32,
+    /// The baked outline's width and pixel scale bits ([`Bake`]); both zero
+    /// for a plain glyph.
+    outline_bits: u32,
+    scale_bits: u32,
+}
+
+/// The glyph cache's hasher: a multiply per key word (Fibonacci hashing)
+/// in place of the default `SipHash`, which costs more than the rest of a
+/// cached glyph's layout. Keys are the renderer's own, so nothing depends on
+/// resisting chosen collisions.
+#[derive(Default)]
+struct GlyphHasher(u64);
+
+impl Hasher for GlyphHasher {
+    fn finish(&self) -> u64 {
+        // The multiply carries entropy upward; fold it back onto the low
+        // bits the table indexes with.
+        self.0 ^ (self.0 >> 32)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u32(u32::from(byte));
+        }
+    }
+
+    fn write_u32(&mut self, word: u32) {
+        // 2^64 / the golden ratio.
+        self.0 = (self.0 ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+/// An outline to bake beside each glyph of a line: its width in layout
+/// pixels (capped at [`MAX_RING_WIDTH`]) and the pixel scale it is drawn at.
+#[derive(Debug, Clone, Copy)]
+struct Bake {
+    width: f32,
+    scale: f32,
+}
+
+impl Bake {
+    /// The outline `draw` bakes for `style` at pixel scale `scale`, if it
+    /// bakes one: an opaque outline (translucent copies do not composite to
+    /// one coverage) no wider than [`MAX_BAKED_OUTLINE_PX`] target pixels.
+    fn for_style(style: &TextStyle, scale: f32) -> Option<Self> {
+        let outline = style.outline?;
+        let width = outline.width.min(MAX_RING_WIDTH);
+        (outline.color[3] == 1.0 && width > 0.25 && width * scale <= MAX_BAKED_OUTLINE_PX)
+            .then_some(Self { width, scale })
+    }
+
+    /// Call `shift` with the whole target pixels each ring copy of the
+    /// outline lands from the glyph. A copy drawn `o` target pixels from a
+    /// pixel-snapped glyph covers the pixel centers from `o` on, so under
+    /// the 1:1 nearest sampling text is drawn with it is the glyph moved by
+    /// `ceil(o − ½)` pixels.
+    fn for_each_shift(self, mut shift: impl FnMut(i32, i32)) {
+        for_each_ring_offset(self.width, |o| {
+            let px = o * self.scale - Vec2::splat(0.5);
+            shift(px.x.ceil() as i32, px.y.ceil() as i32);
+        });
+    }
+
+    /// The farthest a copy lands from the glyph on either axis, in target
+    /// pixels: the margin the baked outline needs around the glyph.
+    fn pad(self) -> u32 {
+        let mut pad = 0;
+        self.for_each_shift(|x, y| pad = pad.max(x.unsigned_abs()).max(y.unsigned_abs()));
+        pad
+    }
 }
 
 /// A rasterized glyph's page placement + the metrics needed to position it.
@@ -193,6 +273,29 @@ struct GlyphBitmap {
     xmin: f32,
     /// …and the y-up offset of the bitmap *bottom* from the baseline.
     ymin: f32,
+    /// A baked outline's margin in pixels, when the glyph has one: the
+    /// bitmap then sits inside a transparent margin this wide (the fill
+    /// cell), and the outline's coverage fills a cell of the same size
+    /// directly to its right.
+    ring: Option<u32>,
+}
+
+impl GlyphBitmap {
+    /// The bitmap's rect in page pixels.
+    fn ink(&self) -> Rect {
+        Rect::new(self.x as f32, self.y as f32, self.w as f32, self.h as f32)
+    }
+
+    /// The fill cell of a glyph baked with margin `pad`: the bitmap and its
+    /// margin, centered on the bitmap.
+    fn fill_cell(&self, pad: u32) -> Rect {
+        Rect::new(
+            (self.x - pad) as f32,
+            (self.y - pad) as f32,
+            (self.w + 2 * pad) as f32,
+            (self.h + 2 * pad) as f32,
+        )
+    }
 }
 
 /// A glyph's layout: advance always; bitmap only when it has ink (space etc.
@@ -202,6 +305,27 @@ struct GlyphBitmap {
 struct GlyphSlot {
     bitmap: Option<GlyphBitmap>,
     advance: f32,
+    /// The font's glyph index, for kerning against its neighbours.
+    index: u16,
+}
+
+/// One character of a shaped line: the kerning before it and its glyph.
+#[derive(Debug, Clone, Copy)]
+struct Shaped {
+    kern: Option<f32>,
+    slot: GlyphSlot,
+}
+
+/// One inked glyph of a laid-out line.
+#[derive(Debug, Clone, Copy)]
+struct Placed {
+    bitmap: GlyphBitmap,
+    /// The bitmap's top-left in layout pixels.
+    pos: Vec2,
+    /// The glyph's baked outline reaches the ink of an earlier glyph, so it
+    /// is drawn as a quad of its own under every fill of the line rather
+    /// than under its own fill alone.
+    split: bool,
 }
 
 /// One CPU-side atlas page: pixels + packer + the publish state.
@@ -216,7 +340,8 @@ struct GlyphPage {
     /// RGBA8: white RGB, glyph coverage in alpha (the shader multiplies the
     /// instance color in, so one page serves every text color).
     pixels: Vec<u8>,
-    dirty: bool,
+    /// The pixel rect `[x0, y0, x1, y1)` written since the last publish.
+    dirty: Option<[u32; 4]>,
     /// The page's asset handle (`None` until first publish), stable from
     /// then on: republishing replaces the asset in place.
     handle: Option<Handle<Texture>>,
@@ -233,7 +358,7 @@ impl GlyphPage {
             dedicated,
             packer: ShelfPacker::new(side, side),
             pixels: vec![0; page_bytes(side)],
-            dirty: false,
+            dirty: None,
             handle: None,
             last_used: frame,
         }
@@ -250,6 +375,14 @@ impl GlyphPage {
         }
         self.packer = ShelfPacker::new(side, side);
         self.last_used = frame;
+        // Every earlier glyph is gone from the published pixels too.
+        self.dirty = Some([0, 0, side, side]);
+    }
+
+    /// Record that the `w × h` pixels at `(x, y)` changed.
+    fn mark(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        let [x0, y0, x1, y1] = self.dirty.unwrap_or([x, y, x + w, y + h]);
+        self.dirty = Some([x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h)]);
     }
 }
 
@@ -274,6 +407,8 @@ struct Quad {
     /// bit-identical to the pre-scale default).
     scale: f32,
     color: [f32; 4],
+    /// The glyph's baked outline, drawn under it by the same quad.
+    underlay: Option<Underlay>,
     z: f32,
     screen: bool,
     /// Clip rect captured from [`TextRenderer::set_clip`] at queue time
@@ -290,10 +425,12 @@ pub struct TextRenderer {
     /// and scramble glyphs).
     instance: u64,
     pages: Vec<GlyphPage>,
-    glyphs: HashMap<GlyphKey, GlyphSlot>,
+    glyphs: HashMap<GlyphKey, GlyphSlot, BuildHasherDefault<GlyphHasher>>,
     queued: Vec<Quad>,
-    /// A line's laid-out glyphs, reused by every draw (D-144).
-    placed: Vec<(GlyphBitmap, Vec2)>,
+    /// A line's characters and its laid-out glyphs, reused by every draw
+    /// (D-144).
+    shaped: Vec<Shaped>,
+    placed: Vec<Placed>,
     /// The pages [`end_frame`](Self::end_frame) republished, reused.
     changed: Vec<Handle<Texture>>,
     /// Current clip rect applied to newly queued quads (scrollable UI).
@@ -326,8 +463,9 @@ impl TextRenderer {
             font,
             instance,
             pages: Vec::new(),
-            glyphs: HashMap::new(),
+            glyphs: HashMap::default(),
             queued: Vec::new(),
+            shaped: Vec::new(),
             placed: Vec::new(),
             changed: Vec::new(),
             clip: None,
@@ -434,62 +572,152 @@ impl TextRenderer {
         z: f32,
         channel: TextChannel,
     ) {
-        // Layout pass: absolute, pixel-snapped fill positions (glyphs are
-        // pre-antialiased at the target size; placement snaps to the
-        // physical-pixel grid — the `1/pixel_scale` layout grid — so they
-        // stay crisp under the nearest-sampled 1:1 target mapping). At
-        // `pixel_scale = 1` every operation below is bit-identical to the
-        // pre-scale layout (multiplying/dividing by 1.0 is exact).
         let s = self.pixel_scale;
         let raster_px = style.px * s;
         if !drawable_px(raster_px) {
             return;
         }
-        let snap = |v: f32| (v * s).round() / s;
-        let baseline = top_left.y + self.ascent(raster_px) / s;
-        let mut placed = std::mem::take(&mut self.placed);
-        placed.clear();
-        let mut pen = top_left.x;
-        let mut prev: Option<char> = None;
+        self.shape(text, raster_px, Bake::for_style(style, s));
+        self.place_snapped(top_left, raster_px);
+        self.queue_line(style, z, channel, None);
+    }
+
+    /// Shape one line at raster size `raster_px` into `self.shaped`: each
+    /// character's glyph (rasterized now if it is new, with `bake`'s outline
+    /// beside it) and the kerning before it. The only walk of a draw that
+    /// touches the font and the glyph cache.
+    fn shape(&mut self, text: &str, raster_px: f32, bake: Option<Bake>) {
+        self.shaped.clear();
+        let mut prev: Option<u16> = None;
         for c in text.chars() {
-            if let Some(p) = prev
-                && let Some(kern) = self.font.horizontal_kern(p, c, raster_px)
-            {
-                pen += kern / s;
-            }
-            let slot = self.glyph(c, raster_px);
+            let slot = self.glyph(c, raster_px, bake);
             if let Some(b) = slot.bitmap {
                 // In use this frame: never recycled before its quads flush.
                 self.pages[b.page].last_used = self.frame;
-                let gx = snap(pen + b.xmin / s);
-                let gy = snap(baseline - b.ymin / s - b.h as f32 / s);
-                placed.push((b, Vec2::new(gx, gy)));
             }
-            pen += slot.advance / s;
-            prev = Some(c);
+            let kern =
+                prev.and_then(|p| self.font.horizontal_kern_indexed(p, slot.index, raster_px));
+            self.shaped.push(Shaped { kern, slot });
+            prev = Some(slot.index);
         }
+    }
 
-        // Emission passes: each queues every placed glyph at an extra offset.
-        let screen = channel == TextChannel::Screen;
-        let clip = self.clip;
-        let queued = &mut self.queued;
-        emit_styled(style, |offset, color| {
-            for (b, pos) in &placed {
-                let size = Vec2::new(b.w as f32, b.h as f32) / s;
-                queued.push(Quad {
-                    page: b.page,
-                    src: Rect::new(b.x as f32, b.y as f32, b.w as f32, b.h as f32),
-                    center: *pos + offset + size * 0.5,
-                    rot: 0.0,
-                    scale: 1.0 / s,
-                    color,
-                    z,
-                    screen,
-                    clip,
+    /// Lay the shaped line out from `top_left` into `self.placed`:
+    /// absolute, pixel-snapped glyph positions (glyphs are pre-antialiased
+    /// at the target size; placement snaps to the physical-pixel grid — the
+    /// `1/pixel_scale` layout grid — so they stay crisp under the
+    /// nearest-sampled 1:1 target mapping). At `pixel_scale = 1` every
+    /// operation is bit-identical to the pre-scale layout
+    /// (multiplying/dividing by 1.0 is exact).
+    fn place_snapped(&mut self, top_left: Vec2, raster_px: f32) {
+        let s = self.pixel_scale;
+        let snap = |v: f32| (v * s).round() / s;
+        let baseline = top_left.y + self.ascent(raster_px) / s;
+        self.placed.clear();
+        let mut pen = top_left.x;
+        // The right edge of the ink placed so far.
+        let mut inked = f32::NEG_INFINITY;
+        for shaped in &self.shaped {
+            if let Some(kern) = shaped.kern {
+                pen += kern / s;
+            }
+            if let Some(bitmap) = shaped.slot.bitmap {
+                let gx = snap(pen + bitmap.xmin / s);
+                let gy = snap(baseline - bitmap.ymin / s - bitmap.h as f32 / s);
+                let split = bitmap.ring.is_some_and(|pad| gx - pad as f32 / s < inked);
+                inked = inked.max(gx + bitmap.w as f32 / s);
+                self.placed.push(Placed {
+                    bitmap,
+                    pos: Vec2::new(gx, gy),
+                    split,
                 });
             }
-        });
-        self.placed = placed;
+            pen += shaped.slot.advance / s;
+        }
+    }
+
+    /// Queue the laid-out line's quads: every glyph at the shadow's offsets,
+    /// then at the outline's, then the fills, so a line's fills cover all
+    /// its outlines and those its shadow. A glyph with a baked outline
+    /// draws it under its own fill in one quad, unless that outline reaches
+    /// an earlier glyph's ink (`Placed::split`), where it is a quad of its
+    /// own among the outlines. `turn` rotates the line about a pivot.
+    fn queue_line(
+        &mut self,
+        style: &TextStyle,
+        z: f32,
+        channel: TextChannel,
+        turn: Option<(Vec2, f32)>,
+    ) {
+        let s = self.pixel_scale;
+        let screen = channel == TextChannel::Screen;
+        let clip = self.clip;
+        let turn = turn.map(|(pivot, angle)| (pivot, angle, Vec2::from_angle(angle)));
+        let placed = &self.placed;
+        let queued = &mut self.queued;
+        // One quad showing page rect `src`, centered on glyph `g`'s bitmap
+        // moved by `offset`.
+        let mut push = |g: &Placed, src: Rect, offset: Vec2, color, underlay| {
+            let size = Vec2::new(g.bitmap.w as f32, g.bitmap.h as f32) / s;
+            let local = g.pos + offset + size * 0.5;
+            let (center, rot) = match turn {
+                Some((pivot, angle, rot)) => (pivot + rot.rotate(local - pivot), angle),
+                None => (local, 0.0),
+            };
+            queued.push(Quad {
+                page: g.bitmap.page,
+                src,
+                center,
+                rot,
+                scale: 1.0 / s,
+                color,
+                underlay,
+                z,
+                screen,
+                clip,
+            });
+        };
+
+        if let Some(shadow) = style.shadow {
+            for_each_ring_offset(shadow.spread, |o| {
+                for g in placed {
+                    push(g, g.bitmap.ink(), shadow.offset + o, shadow.color, None);
+                }
+            });
+            for g in placed {
+                push(g, g.bitmap.ink(), shadow.offset, shadow.color, None);
+            }
+        }
+        if let Some(outline) = style.outline {
+            for_each_ring_offset(outline.width, |o| {
+                for g in placed.iter().filter(|g| g.bitmap.ring.is_none()) {
+                    push(g, g.bitmap.ink(), o, outline.color, None);
+                }
+            });
+            for g in placed.iter().filter(|g| g.split) {
+                if let Some(pad) = g.bitmap.ring {
+                    let cell = g.bitmap.fill_cell(pad);
+                    let outline_cell = Rect {
+                        min: cell.min + Vec2::new(cell.size().x, 0.0),
+                        max: cell.max + Vec2::new(cell.size().x, 0.0),
+                    };
+                    push(g, outline_cell, Vec2::ZERO, outline.color, None);
+                }
+            }
+        }
+        for g in placed {
+            match (g.bitmap.ring, style.outline) {
+                (Some(pad), Some(outline)) if !g.split => {
+                    let cell = g.bitmap.fill_cell(pad);
+                    let underlay = Underlay {
+                        offset: Vec2::new(cell.size().x, 0.0),
+                        color: outline.color,
+                    };
+                    push(g, cell, Vec2::ZERO, style.color, Some(underlay));
+                }
+                _ => push(g, g.bitmap.ink(), Vec2::ZERO, style.color, None),
+            }
+        }
     }
 
     /// Queue one line of text whose unrotated top-left is `top_left`, rotated
@@ -523,54 +751,28 @@ impl TextRenderer {
         if !drawable_px(raster_px) {
             return;
         }
+        self.shape(text, raster_px, None);
         let baseline = top_left.y + self.ascent(raster_px) / s;
-        let mut placed = std::mem::take(&mut self.placed);
-        placed.clear();
+        self.placed.clear();
         let mut pen = top_left.x;
-        let mut prev: Option<char> = None;
-        for c in text.chars() {
-            if let Some(p) = prev
-                && let Some(kern) = self.font.horizontal_kern(p, c, raster_px)
-            {
+        for shaped in &self.shaped {
+            if let Some(kern) = shaped.kern {
                 pen += kern / s;
             }
-            let slot = self.glyph(c, raster_px);
-            if let Some(b) = slot.bitmap {
-                // In use this frame: never recycled before its quads flush.
-                self.pages[b.page].last_used = self.frame;
+            if let Some(bitmap) = shaped.slot.bitmap {
                 // Unsnapped in text-local space so inter-glyph spacing stays
                 // uniform at arbitrary rotation angles.
-                let gx = pen + b.xmin / s;
-                let gy = baseline - b.ymin / s - b.h as f32 / s;
-                placed.push((b, Vec2::new(gx, gy)));
-            }
-            pen += slot.advance / s;
-            prev = Some(c);
-        }
-
-        let rot = Vec2::from_angle(rotation);
-        let screen = channel == TextChannel::Screen;
-        let clip = self.clip;
-        let queued = &mut self.queued;
-        emit_styled(style, |offset, color| {
-            for (b, pos) in &placed {
-                let size = Vec2::new(b.w as f32, b.h as f32) / s;
-                let local_center = *pos + offset + size * 0.5;
-                let center = pivot + rot.rotate(local_center - pivot);
-                queued.push(Quad {
-                    page: b.page,
-                    src: Rect::new(b.x as f32, b.y as f32, b.w as f32, b.h as f32),
-                    center,
-                    rot: rotation,
-                    scale: 1.0 / s,
-                    color,
-                    z,
-                    screen,
-                    clip,
+                let gx = pen + bitmap.xmin / s;
+                let gy = baseline - bitmap.ymin / s - bitmap.h as f32 / s;
+                self.placed.push(Placed {
+                    bitmap,
+                    pos: Vec2::new(gx, gy),
+                    split: false,
                 });
             }
-        });
-        self.placed = placed;
+            pen += shaped.slot.advance / s;
+        }
+        self.queue_line(style, z, channel, Some((pivot, rotation)));
     }
 
     /// Queue one line aligned inside `rect` — how Godot labels position text
@@ -586,7 +788,29 @@ impl TextRenderer {
         z: f32,
         channel: TextChannel,
     ) {
-        let size = self.measure(text, style.px);
+        let s = self.pixel_scale;
+        let raster_px = style.px * s;
+        if !drawable_px(raster_px) {
+            return;
+        }
+        self.shape(text, raster_px, Bake::for_style(style, s));
+        // The line's size as `measure` reports it, from the shaped line
+        // where that is the same number: at a power-of-two scale the raster
+        // metrics are the layout metrics times the scale exactly, so
+        // dividing each by it restores them. Any other scale asks the font
+        // again at the layout size.
+        let size = if s.to_bits().trailing_zeros() >= f32::MANTISSA_DIGITS - 1 {
+            let mut width = 0.0;
+            for shaped in &self.shaped {
+                if let Some(kern) = shaped.kern {
+                    width += kern / s;
+                }
+                width += shaped.slot.advance / s;
+            }
+            Vec2::new(width, self.line_height(style.px))
+        } else {
+            self.measure(text, style.px)
+        };
         let space = rect.size();
         let x = match h_align {
             HAlign::Left => rect.min.x,
@@ -598,12 +822,13 @@ impl TextRenderer {
             VAlign::Center => rect.min.y + (space.y - size.y) * 0.5,
             VAlign::Bottom => rect.max.y - size.y,
         };
-        self.draw(text, Vec2::new(x, y), style, z, channel);
+        self.place_snapped(Vec2::new(x, y), raster_px);
+        self.queue_line(style, z, channel, None);
     }
 
     /// Publish dirty pages into their texture assets and flush the queued
-    /// quads into `list`. Each page keeps one asset, its pixels rewritten in
-    /// place, so its handle never changes. Returns the handles of the pages
+    /// quads into `list`. Each page keeps one asset, the pixels that changed
+    /// rewritten in place, so its handle never changes. Returns the handles of the pages
     /// that changed this frame — the app must upload each
     /// (`Renderer::upload_texture` or `SpritePass::upload`, which replace an
     /// already-uploaded page's pixels under its handle) before rendering the
@@ -623,16 +848,26 @@ impl TextRenderer {
     ) -> &[Handle<Texture>] {
         self.changed.clear();
         for (i, page) in self.pages.iter_mut().enumerate() {
-            if !page.dirty {
+            let Some([x0, y0, x1, y1]) = page.dirty.take() else {
                 continue;
-            }
+            };
             let published = page.handle.and_then(|handle| {
                 let texture = assets.get_mut(handle)?;
-                texture.width = page.side;
-                texture.height = page.side;
-                // Grows only when a reset page outgrew its asset.
-                texture.rgba.clear();
-                texture.rgba.extend_from_slice(&page.pixels);
+                if texture.width == page.side && texture.rgba.len() == page.pixels.len() {
+                    // The asset holds every earlier publish: copy what
+                    // changed since.
+                    let stride = page.side as usize * 4;
+                    for row in y0 as usize..y1 as usize {
+                        let span = row * stride + x0 as usize * 4..row * stride + x1 as usize * 4;
+                        texture.rgba[span.clone()].copy_from_slice(&page.pixels[span]);
+                    }
+                } else {
+                    texture.width = page.side;
+                    texture.height = page.side;
+                    // Grows only when a reset page outgrew its asset.
+                    texture.rgba.clear();
+                    texture.rgba.extend_from_slice(&page.pixels);
+                }
                 Some(handle)
             });
             let handle = published.unwrap_or_else(|| {
@@ -647,7 +882,6 @@ impl TextRenderer {
                 )
             });
             page.handle = Some(handle);
-            page.dirty = false;
             self.changed.push(handle);
         }
 
@@ -660,6 +894,7 @@ impl TextRenderer {
                 rot: quad.rot,
                 scale: Vec2::splat(quad.scale),
                 color: quad.color,
+                underlay: quad.underlay,
                 z: quad.z,
                 clip: quad.clip,
                 ..SpriteInstance::new(handle, quad.center)
@@ -674,16 +909,22 @@ impl TextRenderer {
         &self.changed
     }
 
-    /// Fetch (or rasterize + pack) the glyph for `c` at `px`.
-    fn glyph(&mut self, c: char, px: f32) -> GlyphSlot {
+    /// Fetch (or rasterize + pack) the glyph for `c` at `px`, with `bake`'s
+    /// outline stamped beside it when one is given. A glyph too large for
+    /// its fill and outline cells to share a standard page is returned
+    /// plain, so its outline is drawn copy by copy like an unbaked one.
+    fn glyph(&mut self, c: char, px: f32, bake: Option<Bake>) -> GlyphSlot {
         let key = GlyphKey {
             c,
             px_bits: px.to_bits(),
+            outline_bits: bake.map_or(0, |bake| bake.width.to_bits()),
+            scale_bits: bake.map_or(0, |bake| bake.scale.to_bits()),
         };
         if let Some(slot) = self.glyphs.get(&key) {
             return *slot;
         }
-        let metrics = self.font.metrics(c, px);
+        let index = self.font.lookup_glyph_index(c);
+        let metrics = self.font.metrics_indexed(index, px);
         // A size fontdue reports past `u32` (a negative size wraps its
         // dimensions near `usize::MAX`) is not drawn, like one past the cap.
         let dims = u32::try_from(metrics.width)
@@ -694,25 +935,76 @@ impl TextRenderer {
                     && h != 0
                     && u64::from(w.max(h)) + u64::from(PADDING) <= u64::from(MAX_GLYPH_PAGE_SIZE)
             });
-        let bitmap = if dims.is_none() {
-            None
-        } else {
-            let (metrics, coverage) = self.font.rasterize(c, px);
-            let (w, h) = (metrics.width as u32, metrics.height as u32);
-            let (page, x, y) = self.place(w, h);
-            let stride = self.pages[page].side as usize;
-            let pixels = &mut self.pages[page].pixels;
-            for row in 0..metrics.height {
-                for col in 0..metrics.width {
-                    let a = coverage[row * metrics.width + col];
-                    let at = ((y as usize + row) * stride + x as usize + col) * 4;
-                    // White ink, coverage in alpha (straight alpha — the
-                    // sprite pass premultiplies on upload).
+        let Some((w, h)) = dims else {
+            // A bitmap-less slot is cheap to recompute and nothing would
+            // evict it: not cached.
+            return GlyphSlot {
+                bitmap: None,
+                advance: metrics.advance_width,
+                index,
+            };
+        };
+        let pad = match bake {
+            None => None,
+            Some(bake) => {
+                let pad = bake.pad();
+                if (2 * (w + 2 * pad)).max(h + 2 * pad) + PADDING > GLYPH_PAGE_SIZE {
+                    // Shares the plain glyph's bitmap, and its eviction.
+                    let slot = self.glyph(c, px, None);
+                    self.glyphs.insert(key, slot);
+                    return slot;
+                }
+                Some(pad)
+            }
+        };
+
+        let (metrics, coverage) = self.font.rasterize_indexed(index, px);
+        let margin = pad.unwrap_or(0);
+        // The fill cell, and the outline cell beside it when baking.
+        let (cell_w, cell_h) = (w + 2 * margin, h + 2 * margin);
+        let cells_w = if pad.is_some() { 2 * cell_w } else { cell_w };
+        let (page, cell_x, cell_y) = self.place(cells_w, cell_h);
+        let (x, y) = (cell_x + margin, cell_y + margin);
+        let stride = self.pages[page].side as usize;
+        let pixels = &mut self.pages[page].pixels;
+        for row in 0..metrics.height {
+            for col in 0..metrics.width {
+                let a = coverage[row * metrics.width + col];
+                let at = ((y as usize + row) * stride + x as usize + col) * 4;
+                // White ink, coverage in alpha (straight alpha — the
+                // sprite pass premultiplies on upload).
+                pixels[at..at + 4].copy_from_slice(&[255, 255, 255, a]);
+            }
+        }
+        if let Some(bake) = bake.filter(|_| pad.is_some()) {
+            // What the ring copies leave uncovered at each outline-cell
+            // pixel: every copy drawn over the last multiplies it by one
+            // minus its own coverage.
+            let (cw, ch) = (cell_w as usize, cell_h as usize);
+            let mut uncovered = vec![1.0_f32; cw * ch];
+            bake.for_each_shift(|dx, dy| {
+                // No shift exceeds the margin, so a copy stays in the cell.
+                for row in 0..metrics.height {
+                    let v = (row + margin as usize).wrapping_add_signed(dy as isize);
+                    for col in 0..metrics.width {
+                        let u = (col + margin as usize).wrapping_add_signed(dx as isize);
+                        let a = f32::from(coverage[row * metrics.width + col]) / 255.0;
+                        uncovered[v * cw + u] *= 1.0 - a;
+                    }
+                }
+            });
+            let outline_x = (cell_x + cell_w) as usize;
+            for (v, row) in uncovered.chunks_exact(cw).enumerate() {
+                for (u, uncovered) in row.iter().enumerate() {
+                    let a = ((1.0 - uncovered) * 255.0).round() as u8;
+                    let at = ((cell_y as usize + v) * stride + outline_x + u) * 4;
                     pixels[at..at + 4].copy_from_slice(&[255, 255, 255, a]);
                 }
             }
-            self.pages[page].dirty = true;
-            Some(GlyphBitmap {
+        }
+        self.pages[page].mark(cell_x, cell_y, cells_w, cell_h);
+        let slot = GlyphSlot {
+            bitmap: Some(GlyphBitmap {
                 page,
                 x,
                 y,
@@ -720,16 +1012,12 @@ impl TextRenderer {
                 h,
                 xmin: metrics.xmin as f32,
                 ymin: metrics.ymin as f32,
-            })
-        };
-        let slot = GlyphSlot {
-            bitmap,
+                ring: pad,
+            }),
             advance: metrics.advance_width,
+            index,
         };
-        // A bitmap-less slot is cheap to recompute and nothing would evict it.
-        if slot.bitmap.is_some() {
-            self.glyphs.insert(key, slot);
-        }
+        self.glyphs.insert(key, slot);
         slot
     }
 
@@ -811,17 +1099,12 @@ fn for_each_ring_offset(width: f32, mut offset: impl FnMut(Vec2)) {
     }
 }
 
-/// Run a text style's emission passes in shadow → outline → fill order.
-fn emit_styled(style: &TextStyle, mut emit: impl FnMut(Vec2, [f32; 4])) {
-    if let Some(shadow) = style.shadow {
-        for_each_ring_offset(shadow.spread, |o| emit(shadow.offset + o, shadow.color));
-        emit(shadow.offset, shadow.color);
-    }
-    if let Some(outline) = style.outline {
-        for_each_ring_offset(outline.width, |o| emit(o, outline.color));
-    }
-    emit(Vec2::ZERO, style.color);
-}
+/// Widest outline, in target pixels (its width times the pixel scale),
+/// stamped into the glyph page when a glyph is rasterized instead of being
+/// drawn as a quad per ring copy. Covers the 1 and 2 px outlines of UI and
+/// HUD text at up to twice the layout scale; a wider one is rarer, changes
+/// more with its width, and would take its margin out of every glyph cell.
+pub const MAX_BAKED_OUTLINE_PX: f32 = 4.0;
 
 /// Whether text at `px` is drawn: a size that is not positive and finite is
 /// not (fontdue's metrics for a negative size are meaningless).
@@ -836,32 +1119,38 @@ mod tests {
 
     /// #255: `draw_in_rect` alignment is exact for every corner and the
     /// center against `measure`, and a 1 px outline ring is the classic
-    /// eight directions at radius 1.
+    /// eight directions at radius 1. #1063: it is as exact at a pixel scale
+    /// that is a power of two, where the line's size comes from the shaped
+    /// glyphs, as at one that is not, where the font is measured again.
     #[wasm_bindgen_test(unsupported = test)]
     fn alignment_and_the_unit_outline_ring_are_exact() {
         let mut r = renderer();
         let style = TextStyle::new(16.0, [1.0; 4]);
-        let text = "Hg";
+        let text = "Hg AV";
         let size = r.measure(text, 16.0);
         let rect = Rect::new(100.0, 100.0, 200.0, 80.0);
         let mut assets: Assets<Texture> = Assets::new();
         let mut anchors = Vec::new();
-        for (h, v, expected) in [
-            (HAlign::Left, VAlign::Top, Vec2::new(100.0, 100.0)),
-            (
-                HAlign::Right,
-                VAlign::Bottom,
-                Vec2::new(300.0 - size.x, 180.0 - size.y),
-            ),
-            (
-                HAlign::Center,
-                VAlign::Center,
-                Vec2::new(
-                    100.0 + (200.0 - size.x) * 0.5,
-                    100.0 + (80.0 - size.y) * 0.5,
+        for (scale, (h, v, expected)) in [1.0, 2.0, 1.5].into_iter().flat_map(|scale| {
+            [
+                (HAlign::Left, VAlign::Top, Vec2::new(100.0, 100.0)),
+                (
+                    HAlign::Right,
+                    VAlign::Bottom,
+                    Vec2::new(300.0 - size.x, 180.0 - size.y),
                 ),
-            ),
-        ] {
+                (
+                    HAlign::Center,
+                    VAlign::Center,
+                    Vec2::new(
+                        100.0 + (200.0 - size.x) * 0.5,
+                        100.0 + (80.0 - size.y) * 0.5,
+                    ),
+                ),
+            ]
+            .map(|case| (scale, case))
+        }) {
+            r.set_pixel_scale(scale);
             let mut list = DrawList::new();
             r.draw_in_rect(text, rect, h, v, &style, 0.0, TextChannel::Screen);
             r.end_frame(&mut assets, &mut list);
@@ -869,7 +1158,7 @@ mod tests {
             r.draw(text, expected, &style, 0.0, TextChannel::Screen);
             r.end_frame(&mut assets, &mut direct);
             let centers = |l: &DrawList| l.screen.iter().map(|q| q.pos).collect::<Vec<_>>();
-            assert_eq!(centers(&list), centers(&direct), "{h:?} {v:?}");
+            assert_eq!(centers(&list), centers(&direct), "{h:?} {v:?} at {scale}");
             anchors.push(centers(&list));
         }
         assert_ne!(anchors[0], anchors[1]);
@@ -926,7 +1215,7 @@ mod tests {
         let mut tr = renderer();
         for px in [84.0, 72.0, 48.0] {
             for c in ('A'..='Z').chain('a'..='z').chain('0'..='9') {
-                let slot = tr.glyph(c, px);
+                let slot = tr.glyph(c, px, None);
                 if let Some(b) = slot.bitmap {
                     assert!(b.x + b.w <= GLYPH_PAGE_SIZE, "{c}@{px} escapes page x");
                     assert!(b.y + b.h <= GLYPH_PAGE_SIZE, "{c}@{px} escapes page y");
@@ -939,8 +1228,8 @@ mod tests {
             tr.page_count()
         );
         // The cache is stable: re-requesting returns the same placement.
-        let a = tr.glyph('A', 84.0).bitmap.unwrap();
-        let b = tr.glyph('A', 84.0).bitmap.unwrap();
+        let a = tr.glyph('A', 84.0, None).bitmap.unwrap();
+        let b = tr.glyph('A', 84.0, None).bitmap.unwrap();
         assert_eq!((a.page, a.x, a.y), (b.page, b.x, b.y));
     }
 
@@ -948,7 +1237,7 @@ mod tests {
     #[wasm_bindgen_test(unsupported = test)]
     fn space_has_advance_but_no_bitmap() {
         let mut tr = renderer();
-        let slot = tr.glyph(' ', 24.0);
+        let slot = tr.glyph(' ', 24.0, None);
         assert!(slot.bitmap.is_none());
         assert!(slot.advance > 0.0);
     }
@@ -984,19 +1273,22 @@ mod tests {
         assert_eq!(third, first, "a page keeps its handle");
     }
 
-    /// Outline and shadow multiply the quad count (ring copies + fill), and
-    /// push order is shadow → outline → fill.
+    /// #1063: a thin opaque outline rides on each glyph's own quad, under
+    /// its fill; a shadow is a copy pushed first. An outline that cannot be
+    /// one coverage cell (translucent, wider than the baked cap, or on
+    /// rotated text) is still a quad per ring copy, pushed before the fills.
     #[wasm_bindgen_test(unsupported = test)]
-    fn outline_and_shadow_add_ring_copies() {
+    fn a_thin_opaque_outline_is_one_quad_and_others_add_ring_copies() {
         let mut tr = renderer();
         let mut assets: Assets<Texture> = Assets::new();
         let mut list = DrawList::new();
+        let black = [0.0, 0.0, 0.0, 1.0];
+        let yellow = [1.0, 1.0, 0.0, 1.0];
 
-        let plain = TextStyle::new(24.0, [1.0, 1.0, 0.0, 1.0]);
+        let plain = TextStyle::new(24.0, yellow);
         tr.draw("AB", Vec2::ZERO, &plain, 0.0, TextChannel::Screen);
         tr.end_frame(&mut assets, &mut list);
-        let plain_count = list.screen.len();
-        assert_eq!(plain_count, 2);
+        assert_eq!(list.screen.len(), 2);
 
         list.clear();
         let fancy = plain
@@ -1004,11 +1296,51 @@ mod tests {
             .with_shadow(Vec2::new(5.0, 5.0), 0.0);
         tr.draw("AB", Vec2::ZERO, &fancy, 0.0, TextChannel::Screen);
         tr.end_frame(&mut assets, &mut list);
-        // 8-dir outline ring + 1 shadow copy + 1 fill = 10 per glyph.
-        assert_eq!(list.screen.len(), 2 * (8 + 1 + 1));
-        // Push order: shadow (black) first, fill (yellow) last.
-        assert_eq!(list.screen.first().unwrap().color, [0.0, 0.0, 0.0, 1.0]);
-        assert_eq!(list.screen.last().unwrap().color, [1.0, 1.0, 0.0, 1.0]);
+        // One shadow copy, then one quad for fill and outline, per glyph.
+        let drawn: Vec<_> = list
+            .screen
+            .iter()
+            .map(|q| (q.color, q.underlay.map(|u| u.color)))
+            .collect();
+        assert_eq!(
+            drawn,
+            [
+                (black, None),
+                (black, None),
+                (yellow, Some(black)),
+                (yellow, Some(black))
+            ]
+        );
+
+        let copies = |tr: &mut TextRenderer, style: &TextStyle, rotation: f32| {
+            let mut list = DrawList::new();
+            let mut assets: Assets<Texture> = Assets::new();
+            tr.draw_rotated(
+                "AB",
+                Vec2::ZERO,
+                Vec2::ZERO,
+                rotation,
+                style,
+                0.0,
+                TextChannel::Screen,
+            );
+            tr.end_frame(&mut assets, &mut list);
+            assert!(list.screen.iter().all(|q| q.underlay.is_none()));
+            assert_eq!(list.screen.last().unwrap().color, yellow);
+            list.screen.len()
+        };
+        let outlined = |width, color| TextStyle {
+            outline: Some(Outline { width, color }),
+            ..plain
+        };
+        let translucent = outlined(1.0, [0.0, 0.0, 0.0, 0.5]);
+        assert_eq!(copies(&mut tr, &translucent, 0.0), 2 * (8 + 1));
+        let wide = outlined(10.0, black);
+        assert_eq!(
+            copies(&mut tr, &wide, 0.0),
+            2 * (ring_offsets(10.0).len() + 1)
+        );
+        assert_eq!(copies(&mut tr, &outlined(1.0, black), 0.5), 2 * (8 + 1));
     }
 
     /// Rect alignment lands the line inside the rect per the PR-9 title
@@ -1310,7 +1642,7 @@ mod tests {
     #[wasm_bindgen_test(unsupported = test)]
     fn a_glyph_beyond_the_page_cap_is_skipped() {
         let mut tr = renderer();
-        let slot = tr.glyph('W', 40_000.0);
+        let slot = tr.glyph('W', 40_000.0, None);
         assert!(slot.bitmap.is_none());
         assert!(slot.advance > 0.0);
         assert_eq!(tr.page_count(), 0);
@@ -1326,7 +1658,7 @@ mod tests {
         let px = 10_400.0;
         let m = tr.font.metrics('W', px);
         assert!(m.width.max(m.height) as u32 + PADDING > limit);
-        let slot = tr.glyph('W', px);
+        let slot = tr.glyph('W', px, None);
         assert!(slot.bitmap.is_none());
         assert!(slot.advance > 0.0);
         assert_eq!(tr.page_count(), 0);
@@ -1558,7 +1890,7 @@ mod tests {
             {
                 pen += kern;
             }
-            let slot = tr.glyph(c, style.px);
+            let slot = tr.glyph(c, style.px, None);
             if let Some(b) = slot.bitmap {
                 let gx = pen + b.xmin;
                 let gy = baseline - b.ymin - b.h as f32;

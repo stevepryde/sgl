@@ -579,7 +579,9 @@ impl UiFrame<'_> {
         })
     }
 
-    /// A flat colored rectangle (the 1×1 white texture scaled).
+    /// A flat colored rectangle (the 1×1 white texture scaled). It samples
+    /// no texture page, so it shares a draw call with the text and widgets
+    /// around it.
     pub fn rect(&mut self, rect: Rect, color: [f32; 4]) {
         let z = self.next_z();
         let size = rect.size();

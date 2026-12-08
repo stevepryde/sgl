@@ -61,8 +61,13 @@ Aseprite loader. The GPU pipeline itself is in [rendering](rendering.md).
    `max_texture_dimension_2d` that `Gpu` requests) is not drawn; its advance
    applies. Text whose raster size (`px × pixel_scale`) is not positive and
    finite draws nothing and measures zero.
-   Outline and shadow are offset copies of the glyph quads, at most
-   `MAX_RING_WIDTH` wide; a non-finite width draws no ring. `pixel_scale = 1`
+   An opaque outline up to four target pixels wide on unrotated text is
+   composited into a coverage cell beside the glyph's and drawn under the fill
+   by the glyph's quad (`SpriteInstance::underlay`, plus one underlay quad
+   before the line's fills where it reaches an earlier glyph's ink,
+   [D-173](decisions.md)); translucent, wider or rotated outlines and shadows
+   are offset copies of the glyph quads, at most `MAX_RING_WIDTH` wide; a
+   non-finite width draws no ring. `pixel_scale = 1`
    is bit-identical to unscaled rendering. `draw_rotated` rotates a text line
    (and its outline/shadow offsets) about a pivot; `0.0` delegates to `draw`
    and a non-finite rotation draws nothing.

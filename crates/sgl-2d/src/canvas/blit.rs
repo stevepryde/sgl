@@ -7,8 +7,9 @@
 //!    the fixed logical resolution: **albedo** (the base scene, full-bright),
 //!    a screen-space **normal** target and a **light-mask** target (see
 //!    `sprite.wgsl`).
-//! 2. **light passes** — per-light additive accumulation with occluder
-//!    shadows (see [`render::light`](crate::canvas::light)).
+//! 2. **light passes** — a shadow-mask pass per four shadowed lights, then
+//!    one additive accumulation pass over every light (see
+//!    [`render::light`](crate::canvas::light)).
 //! 3. **composite** — `albedo × (canvas_modulate + light_accum)` into the
 //!    **composited** target (Godot add-mode; the identity when unlit).
 //! 4. **screen pass** — the screen-channel sprites (UI/HUD) drawn over the
@@ -18,7 +19,11 @@
 //!    allowed; the bars come from the swapchain clear outside the viewport).
 //!
 //! [`Renderer::render_lit`] runs all five; [`Renderer::render_scene`] runs
-//! 1–4. A game that produces the canvas picture itself (an SGL3D view, its
+//! 1–4. An **unlit frame** under [`LightingSpace::Gamma`] (a white
+//! `canvas_modulate` and no lights, or nothing in the world channel) would
+//! composite the albedo unchanged, so 1–4 are one pass for it: the world
+//! channel and then the screen channel, straight onto the composited
+//! target, with the same pixels. A game that produces the canvas picture itself (an SGL3D view, its
 //! own passes) renders it into [`Renderer::scene_view`] in place of 1–3,
 //! then runs 4 with [`Renderer::render_screen`] and 5 with
 //! [`Renderer::blit_scene`], or records both into its own encoder with
@@ -93,10 +98,10 @@ pub fn composite_linear(albedo: [f32; 3], modulate: [f32; 3], accum: [f32; 3]) -
 ///
 /// The composited target exists from construction. The world channel's MRT
 /// targets (albedo, normal, light mask) and the light targets (accumulation,
-/// shadow mask) are allocated on the first [`render_scene`](Self::render_scene)
-/// or [`render_lit`](Self::render_lit), so a renderer that only draws the
+/// shadow masks) are allocated by the first frame that needs the lit passes,
+/// so a renderer that only draws unlit frames (see the module docs), or the
 /// screen channel over a game's own picture
-/// ([`render_screen`](Self::render_screen)) never holds them.
+/// ([`render_screen`](Self::render_screen)), never holds them.
 ///
 /// **Per-scene resolution (D-26)**: game scenes render at the fixed logical
 /// resolution and letterbox-blit up (PR-1, parity-locked). The editor scene
@@ -122,7 +127,7 @@ pub struct Renderer {
     /// The scene clear color in the albedo target's space (as given in
     /// `Gamma`, converted to linear in `Linear`).
     clear_color: wgpu::Color,
-    /// The world channel's MRT targets, from the first world frame.
+    /// The world channel's MRT targets, from the first lit frame.
     world: Option<WorldTargets>,
     /// Lit scene + UI; what the blit and [`Self::capture_scene`] read.
     composited_texture: wgpu::Texture,
@@ -411,14 +416,14 @@ impl CompositePass {
 }
 
 /// Pixel-area budget for the offscreen scene targets (16.7 Mpx = 4096²).
-/// A renderer that draws the world channel owns six full-size targets
+/// A renderer that lights the world channel owns six full-size targets
 /// (albedo/normal/mask/composited at 4 B/px — the albedo 8 B/px under
-/// `LightingSpace::Linear` — fp16 light accumulation at 8 B/px, R8 shadow
-/// mask — ~29–33 B/px total; one that only draws the screen channel owns
-/// the composited target alone), so
+/// `LightingSpace::Linear` — fp16 light accumulation at 8 B/px, the RGBA8
+/// shadow masks at 4 B/px per four shadowed lights — ~32–40 B/px total; one
+/// that never draws a lit frame owns the composited target alone), so
 /// unbounded native-res rendering scales quadratically:
-/// a 5K surface (~14.7 Mpx, ~425 MiB) still fits the budget, an 8K one
-/// (~33 Mpx, ~950 MiB) does not. See [`clamp_target_size`].
+/// a 5K surface (~14.7 Mpx, ~470–590 MiB) still fits the budget, an 8K one
+/// (~33 Mpx, over 1 GiB) does not. See [`clamp_target_size`].
 const MAX_TARGET_AREA: u64 = 4096 * 4096;
 
 /// Defensive size policy for [`Renderer::set_target_size`]. Today its only
@@ -907,7 +912,9 @@ impl Renderer {
     /// targets through `camera`, the light passes from `lighting`, the
     /// composite (`albedo × (modulate + lights)`), the screen channel (UI —
     /// unlit) on top, then the letterbox blit into the swapchain `frame`
-    /// (bars are the swapchain clear, black). Sorts `list` by z (AR-6/PR-2).
+    /// (bars are the swapchain clear, black). An unlit frame (see the
+    /// module docs) draws both channels in one pass instead, to the same
+    /// result. Sorts `list` by z (AR-6/PR-2).
     /// Submits to `ctx`'s queue; the caller presents.
     ///
     /// `frame` is `None` when no swapchain texture is available (e.g. the
@@ -1028,7 +1035,47 @@ impl Renderer {
         gpu.queue.submit(Some(encoder.finish()));
     }
 
-    /// Encode the scene, light, composite and screen passes into `encoder`.
+    /// Whether the lit passes would composite this frame's world channel
+    /// unchanged, so it can be drawn straight to the composited target. The
+    /// composite is `albedo × (canvas_modulate + lights)`: with a white
+    /// modulate that is the albedo wherever no light adds to it, which is
+    /// everywhere without lights, and with nothing in the world channel for
+    /// them to light (the background takes none). Only under
+    /// [`LightingSpace::Gamma`], where the albedo target holds what the
+    /// composited one does; a linear albedo is encoded by the composite.
+    fn is_unlit(&self, list: &DrawList, lighting: &LightFrame) -> bool {
+        self.lighting_space == LightingSpace::Gamma
+            && lighting.canvas_modulate[..3] == [1.0; 3]
+            && (lighting.lights.is_empty() || list.world.is_empty())
+    }
+
+    /// Encode an [unlit](Self::is_unlit) frame: the world channel and then
+    /// the screen channel in one pass on the composited target. The world
+    /// and light targets are neither needed nor allocated.
+    fn encode_unlit(&self, encoder: &mut wgpu::CommandEncoder) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("unlit scene pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.composited_view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    // Opaque, like the composite's output.
+                    load: wgpu::LoadOp::Clear(self.clear_color),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        self.sprites.draw_world_unlit(&mut pass);
+        self.sprites.draw_screen(&mut pass);
+    }
+
+    /// Encode the scene, light, composite and screen passes into `encoder`,
+    /// or the one pass of an [unlit](Self::is_unlit) frame.
     fn encode_scene(
         &mut self,
         gpu: &Gpu,
@@ -1038,10 +1085,6 @@ impl Renderer {
         lighting: &LightFrame,
     ) {
         list.sort();
-        if self.world.is_none() {
-            self.attach_world_targets(&gpu.device);
-        }
-
         let world_vp = camera.view_proj();
         let (screen_vp, ui_scale) = self.screen_view_proj();
         // The world channel and lights are laid out in the camera's units
@@ -1057,6 +1100,13 @@ impl Renderer {
             (self.logical_width, self.logical_height),
             ui_scale,
         );
+        if self.is_unlit(list, lighting) {
+            self.encode_unlit(encoder);
+            return;
+        }
+        if self.world.is_none() {
+            self.attach_world_targets(&gpu.device);
+        }
         self.lights.prepare(
             &gpu.device,
             &gpu.queue,
@@ -1950,15 +2000,28 @@ mod gpu_tests {
         renderer
     }
 
-    /// #996 (rendering.md 8): a renderer that only draws the screen channel
-    /// holds no world or light target. wgpu's own live-texture count does
-    /// not move across `render_screen` frames; the first world frame adds
-    /// the five world and light targets, and later ones add none.
+    /// A frame of lighting that takes the lit passes and adds nothing to
+    /// the picture: a white modulate and one light far outside any test
+    /// canvas, which the light pass culls.
+    fn inert_lighting() -> LightFrame {
+        LightFrame {
+            lights: vec![PointLight::analytic(Vec2::splat(-1.0e6), 1.0, 0.0)],
+            ..LightFrame::default()
+        }
+    }
+
+    /// #996 (rendering.md 8), #1063: a renderer that only draws the screen
+    /// channel or unlit frames holds no world or light target. wgpu's own
+    /// live-texture count does not move across `render_screen` frames or
+    /// unlit `render_scene` frames; the first lit frame adds the five world
+    /// and light targets, and later frames of either kind add none.
     #[test]
-    fn screen_only_renderer_allocates_no_world_or_light_targets() {
+    fn unlit_and_screen_only_frames_allocate_no_world_or_light_targets() {
         let Some(gpu) = gpu() else { return };
         let textures = || gpu.device.get_internal_counters().hal.textures.read();
         let mut renderer = compose(&gpu, (64, 32), Rect::new(8.0, 4.0, 20.0, 12.0));
+        let mut assets: Assets<Texture> = Assets::new();
+        let white = renderer.white_texture(&gpu, &mut assets);
         let screen_only = textures();
         let mut hud = DrawList::new();
         for _ in 0..3 {
@@ -1966,11 +2029,20 @@ mod gpu_tests {
         }
         assert_eq!(textures(), screen_only, "render_screen allocated a texture");
         let camera = Camera::new(64, 32);
-        renderer.render_scene(&gpu, &mut DrawList::new(), &camera, &LightFrame::default());
+        let mut world = DrawList::new();
+        Overlay::new(white).fill_rect(&mut world.world, Rect::new(0.0, 0.0, 8.0, 8.0));
+        renderer.render_scene(&gpu, &mut world, &camera, &LightFrame::default());
+        assert_eq!(
+            textures(),
+            screen_only,
+            "an unlit frame allocated a texture"
+        );
+        renderer.render_scene(&gpu, &mut world, &camera, &inert_lighting());
         let lit = textures();
-        assert_eq!(lit - screen_only, 5, "the first world frame's targets");
-        renderer.render_scene(&gpu, &mut DrawList::new(), &camera, &LightFrame::default());
-        assert_eq!(textures(), lit, "a later world frame allocated");
+        assert_eq!(lit - screen_only, 5, "the first lit frame's targets");
+        renderer.render_scene(&gpu, &mut world, &camera, &inert_lighting());
+        renderer.render_scene(&gpu, &mut world, &camera, &LightFrame::default());
+        assert_eq!(textures(), lit, "a later frame allocated");
     }
 
     /// #996: world and light targets allocated after `set_target_size`
@@ -1991,7 +2063,7 @@ mod gpu_tests {
                 &mut list.world,
                 Rect::new(0.0, 0.0, (w / 2) as f32, h as f32),
             );
-            renderer.render_scene(&gpu, &mut list, &Camera::new(w, h), &LightFrame::default());
+            renderer.render_scene(&gpu, &mut list, &Camera::new(w, h), &inert_lighting());
             let pixels = renderer.read_scene(&gpu).unwrap();
             assert_eq!(pixels.len(), (w * h * 4) as usize);
             for (i, px) in pixels.chunks_exact(4).enumerate() {
@@ -2285,5 +2357,437 @@ mod gpu_tests {
             !has_ink(70..128, 15..55),
             "unrotated horizontal region should have no ink"
         );
+    }
+    fn plex() -> crate::canvas::text::TextRenderer {
+        crate::canvas::text::TextRenderer::new(include_bytes!(
+            "../../tests/fixtures/IBMPlexSans-Regular.ttf"
+        ))
+        .expect("test font should parse")
+    }
+
+    /// Flush `text`'s frame into `list`, upload the glyph pages it
+    /// republished, render `list` unlit and read the canvas back.
+    fn render_text(
+        gpu: &Gpu,
+        renderer: &mut Renderer,
+        assets: &mut Assets<Texture>,
+        text: &mut crate::canvas::text::TextRenderer,
+        list: &mut DrawList,
+    ) -> Vec<u8> {
+        let unlit = LightFrame::default();
+        render_text_lit(gpu, renderer, assets, text, list, &unlit)
+    }
+
+    /// [`render_text`] under `lighting`.
+    fn render_text_lit(
+        gpu: &Gpu,
+        renderer: &mut Renderer,
+        assets: &mut Assets<Texture>,
+        text: &mut crate::canvas::text::TextRenderer,
+        list: &mut DrawList,
+        lighting: &LightFrame,
+    ) -> Vec<u8> {
+        for &page in text.end_frame(assets, list) {
+            renderer
+                .upload_texture(gpu, page, assets.get(page).unwrap())
+                .unwrap();
+        }
+        let (width, height) = renderer.target_size();
+        let camera = Camera::new(width, height);
+        renderer.render_scene(gpu, list, &camera, lighting);
+        renderer.read_scene(gpu).expect("scene readback")
+    }
+
+    /// #1063: a UI rect or border samples no texture page, so it draws in
+    /// the same call as the glyph-page text it is interleaved with. Twelve
+    /// rows of a filled rect, a border and an outlined label (36 widgets)
+    /// are one draw of at most two quads a glyph, and each row still shows
+    /// its fill, its border, the label's ink and the label's outline.
+    #[test]
+    fn a_ui_panel_of_rects_borders_and_labels_is_one_draw() {
+        use crate::canvas::text::{HAlign, TextStyle, VAlign};
+        use crate::ui::{Ui, UiInput};
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = Renderer::headless(&gpu, 128, 256, [0.0; 3], LightingSpace::Gamma);
+        let mut assets: Assets<Texture> = Assets::new();
+        let mut ui = Ui::new(&mut assets);
+        let white = ui.white_texture();
+        renderer
+            .upload_texture(&gpu, white, assets.get(white).unwrap())
+            .unwrap();
+        let mut text = plex();
+        let mut list = DrawList::new();
+        let style = TextStyle::new(14.0, [1.0; 4]).with_outline(1.0);
+        let row = |i: u32| Rect::new(8.0, 8.0 + 20.0 * i as f32, 112.0, 16.0);
+        let input = UiInput::default();
+        let mut frame = ui.begin(&mut text, &mut list, &input);
+        for i in 0..12 {
+            frame.rect(row(i), [0.2, 0.4, 0.6, 1.0]);
+            frame.border(row(i), 1.0, [1.0, 0.0, 0.0, 1.0]);
+            frame.label(row(i), "Label", &style, HAlign::Center, VAlign::Center);
+        }
+        frame.end();
+        let pixels = render_text(&gpu, &mut renderer, &mut assets, &mut text, &mut list);
+        // A rect, four border strips and five glyphs a row, each glyph one
+        // quad, or two where its outline touches the glyph before it.
+        let stats = renderer.sprites.draw_stats().screen;
+        assert_eq!(stats.draws, 1);
+        assert!(
+            (12 * (1 + 4 + 5)..=12 * (1 + 4 + 2 * 5)).contains(&stats.instances),
+            "{} instances",
+            stats.instances
+        );
+
+        let at = |x: u32, y: u32| {
+            let i = ((y * 128 + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        for i in 0..12 {
+            let top = 8 + 20 * i;
+            // Left of the centered label: the fill, its border, the clear.
+            assert_eq!(at(12, top + 8), [51, 102, 153, 255], "row {i} fill");
+            assert_eq!(at(7, top + 8), [255, 0, 0, 255], "row {i} border");
+            assert_eq!(at(5, top + 8), [0, 0, 0, 255], "row {i} outside");
+            let inside = || (top..top + 16).flat_map(|y| (8..120).map(move |x| at(x, y)));
+            assert!(
+                inside().any(|p| p[..3].iter().all(|&v| v > 200)),
+                "row {i} label ink"
+            );
+            assert!(
+                inside().any(|p| p[..3].iter().all(|&v| v < 30)),
+                "row {i} label outline"
+            );
+        }
+    }
+
+    /// #1063: a glyph page that gains one glyph uploads that glyph's cell,
+    /// not the page. The page's first rewrite is whole and leaves the pass
+    /// a copy to compare against; the next one, a frame that adds `C`,
+    /// writes a rect inside the page rect `C`'s quad samples, and the
+    /// canvas matches a fresh renderer given the whole page once.
+    #[test]
+    fn a_glyph_page_that_gains_a_glyph_uploads_only_its_cell() {
+        use crate::canvas::text::{TextChannel, TextStyle};
+        let Some(gpu) = gpu() else { return };
+        let headless = || Renderer::headless(&gpu, 96, 48, [0.0; 3], LightingSpace::Gamma);
+        let mut renderer = headless();
+        let mut assets: Assets<Texture> = Assets::new();
+        let mut text = plex();
+        let style = TextStyle::new(32.0, [1.0; 4]);
+        let mut frames = Vec::new();
+        for line in ["A", "AB", "ABC"] {
+            let mut list = DrawList::new();
+            text.draw(line, Vec2::new(4.0, 4.0), &style, 0.0, TextChannel::Screen);
+            let pixels = render_text(&gpu, &mut renderer, &mut assets, &mut text, &mut list);
+            frames.push((list, pixels, renderer.sprites.last_write()));
+        }
+        let (mut list, incremental, written) = frames.pop().unwrap();
+        let (_, before, whole) = frames.pop().unwrap();
+        assert_eq!(whole, Some([0, 0, 512, 512]), "the first rewrite");
+        assert!(incremental != before, "the new glyph is not drawn");
+
+        let cell = list.screen.last().unwrap().src.expect("a glyph quad");
+        let [x, y, w, h] = written.expect("the page was written").map(|v| v as f32);
+        assert!(w > 0.0 && h > 0.0);
+        assert!(
+            x >= cell.min.x && y >= cell.min.y && x + w <= cell.max.x && y + h <= cell.max.y,
+            "wrote {written:?}, outside the new glyph's cell {cell:?}"
+        );
+
+        let mut fresh = headless();
+        let page = list.screen[0].texture;
+        fresh
+            .upload_texture(&gpu, page, assets.get(page).unwrap())
+            .unwrap();
+        fresh.render_scene(
+            &gpu,
+            &mut list,
+            &Camera::new(96, 48),
+            &LightFrame::default(),
+        );
+        assert!(
+            incremental == fresh.read_scene(&gpu).unwrap(),
+            "the partly uploaded page draws differently from a whole one"
+        );
+    }
+
+    /// #1063: a thin opaque outline is baked beside each glyph and drawn
+    /// under it by the glyph's own quad. The picture is that of the copies
+    /// it replaces: each glyph quad at the eight ring offsets in the outline
+    /// color, under the fills. Where no outline reaches a neighbour's ink
+    /// the line is one quad per glyph; where one does (`AV`), that outline
+    /// is a quad of its own and still lies under the neighbour's fill. The
+    /// same holds through each pipeline that draws it: the screen channel
+    /// and the lit world channel, in both lighting spaces. The world cases
+    /// are lit over an opaque backdrop on the text's light layer, so every
+    /// pixel takes the light whole: on their own, nine stacked quads sum
+    /// their coverage on the light mask where one quad has its true
+    /// coverage (`a_baked_outline_takes_light_by_its_coverage`).
+    #[test]
+    fn a_baked_outline_matches_its_ring_copies() {
+        use crate::canvas::text::{Outline, TextChannel, TextStyle};
+        use LightingSpace::{Gamma, Linear};
+        use TextChannel::{Screen, World};
+        let Some(gpu) = gpu() else { return };
+        let outline_color = [0.1, 0.0, 0.6, 1.0];
+        // (line, size, outline width, pixel scale, fill alpha, kerned into
+        // each other, lighting space, channel)
+        for (line, px, width, scale, alpha, touching, space, channel) in [
+            ("Hi Ho", 24.0, 1.0, 1.0, 1.0, false, Gamma, Screen),
+            ("Hi Ho", 24.0, 1.0, 1.0, 0.5, false, Gamma, Screen),
+            ("Hi Ho", 16.0, 1.0, 2.0, 1.0, false, Gamma, Screen),
+            ("Hi Ho", 24.0, 2.0, 1.0, 1.0, false, Gamma, Screen),
+            ("AVAT", 40.0, 2.0, 1.0, 0.5, true, Gamma, Screen),
+            ("Hi Ho", 24.0, 1.0, 1.0, 0.5, false, Gamma, World),
+            ("Hi Ho", 24.0, 1.0, 1.0, 0.5, false, Linear, Screen),
+            ("Hi Ho", 24.0, 1.0, 1.0, 0.5, false, Linear, World),
+        ] {
+            let case =
+                format!("{line:?} {px} px, outline {width}, scale {scale}, {space:?} {channel:?}");
+            let (w, h) = ((120.0 * scale) as u32, (56.0 * scale) as u32);
+            let mut renderer = Renderer::headless(&gpu, w, h, [0.2, 0.5, 0.3], space);
+            renderer.set_ui_scale(scale);
+            // The world channel under a light that reaches every pixel.
+            let lighting = LightFrame {
+                lights: vec![PointLight {
+                    energy: 0.5,
+                    ..PointLight::analytic(Vec2::new(60.0, 28.0), 400.0, 0.0)
+                }],
+                ..LightFrame::default()
+            };
+            let world = channel == World;
+            let quads = |list: &DrawList| -> Vec<SpriteInstance> {
+                if world {
+                    list.world.clone()
+                } else {
+                    list.screen.clone()
+                }
+            };
+            let mut assets: Assets<Texture> = Assets::new();
+            let white = renderer.white_texture(&gpu, &mut assets);
+            let backdrop = SpriteInstance {
+                scale: Vec2::new(w as f32, h as f32),
+                color: [0.3, 0.3, 0.3, 1.0],
+                z: -1.0,
+                ..SpriteInstance::new(white, Vec2::new(w as f32, h as f32) * 0.5)
+            };
+            let mut text = plex();
+            text.set_pixel_scale(scale);
+            let fill = TextStyle::new(px, [1.0, 0.9, 0.2, alpha]);
+            let outlined = TextStyle {
+                outline: Some(Outline {
+                    width,
+                    color: outline_color,
+                }),
+                ..fill
+            };
+            let at = Vec2::new(8.0, 6.0);
+
+            let mut render = |text: &mut crate::canvas::text::TextRenderer, list: &mut DrawList| {
+                if world {
+                    list.push(backdrop);
+                }
+                render_text_lit(&gpu, &mut renderer, &mut assets, text, list, &lighting)
+            };
+            let mut baked = DrawList::new();
+            text.draw(line, at, &outlined, 0.0, channel);
+            let picture = render(&mut text, &mut baked);
+
+            let mut fills = DrawList::new();
+            text.draw(line, at, &fill, 0.0, channel);
+            let plain = render(&mut text, &mut fills);
+            let fills: Vec<SpriteInstance> = quads(&fills)
+                .into_iter()
+                .filter(|quad| quad.texture != white)
+                .collect();
+            let mut copies = DrawList::new();
+            let mut push = |glyph: SpriteInstance| {
+                if world {
+                    copies.push(glyph);
+                } else {
+                    copies.push_screen(glyph);
+                }
+            };
+            for k in 0..8 {
+                let offset = Vec2::from_angle(std::f32::consts::TAU * k as f32 / 8.0) * width;
+                for glyph in &fills {
+                    push(SpriteInstance {
+                        pos: glyph.pos + offset,
+                        color: outline_color,
+                        ..*glyph
+                    });
+                }
+            }
+            for glyph in &fills {
+                push(*glyph);
+            }
+            let expected = render(&mut text, &mut copies);
+
+            let baked = quads(&baked).len() - usize::from(world);
+            let glyphs = fills.len();
+            if touching {
+                assert!(
+                    baked > glyphs && baked <= 2 * glyphs,
+                    "{case}: {baked} quads for {glyphs} glyphs"
+                );
+            } else {
+                assert_eq!(baked, glyphs, "{case}: quads");
+            }
+            assert!(picture != plain, "{case}: no outline drawn");
+            // The copies round to 8 bits after each of eight blends, the
+            // baked outline once: up to half a step apart per blend.
+            let worst = picture
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max();
+            assert!(worst <= Some(4), "{case}: {worst:?} steps from the copies");
+        }
+    }
+
+    /// #1063: a baked outline is lit by its own coverage. World text with
+    /// an outline, over a background no light reaches, under one white
+    /// light: a pixel the outline alone covers whole shows the outline
+    /// color unlit, and under the light that color times `1 + energy ×
+    /// attenuation` there.
+    #[test]
+    fn a_baked_outline_takes_light_by_its_coverage() {
+        use crate::canvas::light::analytic_attenuation;
+        use crate::canvas::text::{Outline, TextChannel, TextStyle};
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = Renderer::headless(&gpu, 120, 56, [0.0; 3], LightingSpace::Gamma);
+        let mut assets: Assets<Texture> = Assets::new();
+        let mut text = plex();
+        let style = TextStyle {
+            outline: Some(Outline {
+                width: 2.0,
+                color: [0.2, 0.4, 0.6, 1.0],
+            }),
+            ..TextStyle::new(24.0, [1.0; 4])
+        };
+        let (center, radius, energy) = (Vec2::new(60.0, 28.0), 400.0, 0.5);
+        let lit = LightFrame {
+            lights: vec![PointLight {
+                energy,
+                ..PointLight::analytic(center, radius, 0.0)
+            }],
+            ..LightFrame::default()
+        };
+        let mut frame = |lighting: &LightFrame| {
+            let mut list = DrawList::new();
+            text.draw(
+                "Hi Ho",
+                Vec2::new(8.0, 6.0),
+                &style,
+                0.0,
+                TextChannel::World,
+            );
+            render_text_lit(
+                &gpu,
+                &mut renderer,
+                &mut assets,
+                &mut text,
+                &mut list,
+                lighting,
+            )
+        };
+        let unlit = frame(&LightFrame::default());
+        let lit = frame(&lit);
+        let solid: Vec<usize> = unlit
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(_, p)| *p == [51, 102, 153, 255])
+            .map(|(i, _)| i)
+            .collect();
+        assert!(!solid.is_empty(), "no pixel is outline alone");
+        for i in solid {
+            let at = Vec2::new((i % 120) as f32 + 0.5, (i / 120) as f32 + 0.5);
+            let gain = 1.0 + energy * analytic_attenuation(at.distance(center), radius, 0.0);
+            for (channel, base) in [51.0, 102.0, 153.0].into_iter().enumerate() {
+                let got = f32::from(lit[i * 4 + channel]);
+                assert!(
+                    (got - base * gain).abs() <= 1.5,
+                    "pixel {at}: channel {channel} is {got}, lit {base} is {}",
+                    base * gain
+                );
+            }
+        }
+    }
+
+    /// #1063: an unlit frame draws both channels in one pass on the
+    /// composited target and shows what the lit passes show for the same
+    /// list: translucent, textured, rotated and rounded sprites in the
+    /// world under a translucent HUD rect, compared byte for byte with the
+    /// frame the scene, light and composite passes make of it under a light
+    /// that reaches nothing.
+    #[test]
+    fn an_unlit_frame_matches_the_lit_passes_pixel_for_pixel() {
+        use crate::canvas::draw::Shape;
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = Renderer::headless(&gpu, 64, 32, [0.3, 0.55, 0.8], LightingSpace::Gamma);
+        let mut assets: Assets<Texture> = Assets::new();
+        let white = renderer.white_texture(&gpu, &mut assets);
+        let checker = assets.insert(
+            PathBuf::from("checker.png"),
+            Texture {
+                width: 2,
+                height: 2,
+                rgba: [
+                    [255, 0, 0, 255],
+                    [0, 255, 0, 128],
+                    [0, 0, 255, 64],
+                    [9, 9, 9, 0],
+                ]
+                .concat(),
+            },
+        );
+        renderer
+            .upload_texture(&gpu, checker, assets.get(checker).unwrap())
+            .unwrap();
+        let mut list = DrawList::new();
+        list.push(SpriteInstance {
+            scale: Vec2::new(30.0, 20.0),
+            color: [0.9, 0.4, 0.1, 0.6],
+            ..SpriteInstance::new(white, Vec2::new(20.0, 14.0))
+        });
+        list.push(SpriteInstance {
+            scale: Vec2::splat(9.0),
+            rot: 0.4,
+            color: [1.0, 1.0, 1.0, 0.8],
+            ..SpriteInstance::new(checker, Vec2::new(30.3, 15.7))
+        });
+        list.push(SpriteInstance {
+            scale: Vec2::new(22.0, 14.0),
+            color: [0.1, 0.8, 0.7, 0.7],
+            shape: Some(Shape {
+                radius: 5.0,
+                border: 2.0,
+                border_color: [1.0, 1.0, 0.0, 0.5],
+            }),
+            ..SpriteInstance::new(white, Vec2::new(44.5, 18.0))
+        });
+        list.push_screen(SpriteInstance {
+            scale: Vec2::new(40.0, 6.0),
+            color: [0.0, 0.0, 0.0, 0.5],
+            ..SpriteInstance::new(white, Vec2::new(32.0, 26.0))
+        });
+        let camera = Camera::new(64, 32);
+
+        renderer.render_scene(&gpu, &mut list, &camera, &LightFrame::default());
+        let unlit = renderer.read_scene(&gpu).unwrap();
+        assert!(
+            renderer.world.is_none(),
+            "the unlit frame took the lit passes"
+        );
+        renderer.render_scene(&gpu, &mut list, &camera, &inert_lighting());
+        let lit = renderer.read_scene(&gpu).unwrap();
+        assert!(
+            renderer.world.is_some(),
+            "the lit frame took the unlit pass"
+        );
+        assert!(unlit == lit, "the unlit pass and the lit passes differ");
+        // The clear, and something drawn over it.
+        assert_eq!(unlit[..4], [77, 140, 204, 255]);
+        assert!(unlit.chunks_exact(4).any(|p| p != [77, 140, 204, 255]));
     }
 }

@@ -18,11 +18,14 @@
 //   weight) — Godot lights unmapped sprites at full strength.
 // - coverage: the mask target's rgb (per-pixel light-layer coverage, layers
 //   1/2/4) dotted with the light's layer selectors, clamped to 1.
-// - shadow: a 3×3 box tap over the shared shadow-mask target (soft, PCF-ish
+// - shadow: a 3×3 box tap over the light's own shadow mask (soft, PCF-ish
 //   edge ≈ Godot's smooth filter), or 1 for shadowless lights.
 //
 // vs_shadow/fs_shadow: CPU-extruded occluder triangles (world space) written
-// as 0 into the R8 shadow-mask target (cleared to 1 per shadowed light).
+// as 0 into the light's shadow mask: one channel of one layer of the RGBA8
+// shadow-mask array, cleared to 1. Four lights share a layer, each through a
+// pipeline that writes its channel alone, so a layer's masks render in one
+// pass and every mask is ready before the one accumulation pass.
 //
 // The screen-space inputs (normal/mask/shadow targets) are the same size as
 // the render target, so they are read with textureLoad at the fragment's own
@@ -32,13 +35,16 @@ const MAX_LIGHTS: u32 = 32u;
 // A 3×3 box filter: the nested loops make nine taps in total (AR-12).
 const SHADOW_TAP_RADIUS: i32 = 1;
 const SHADOW_TAP_COUNT: i32 = (2 * SHADOW_TAP_RADIUS + 1) * (2 * SHADOW_TAP_RADIUS + 1);
+// Shadow masks per layer of the mask array: its channels (light.rs
+// `SHADOW_LIGHTS_PER_LAYER`).
+const SHADOW_LIGHTS_PER_LAYER: u32 = 4u;
 
 struct Light {
     // Light position xy, half footprint zw (the world camera's units).
     pos_half: vec4<f32>,
     // Light color rgb (as authored), energy in w.
     color_energy: vec4<f32>,
-    // x = height (normal shading z), y = shadow flag, z = analytic radius
+    // x = height (normal shading z), y = shadow mask slot + 1 (0 = none), z = analytic radius
     // (0 = cookie light), w = analytic falloff.
     params: vec4<f32>,
     // rgb = item-mask layer selectors (layers 1/2/4), w pad.
@@ -56,7 +62,7 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var normal_tex: texture_2d<f32>;
 @group(0) @binding(2) var mask_tex: texture_2d<f32>;
-@group(0) @binding(3) var shadow_tex: texture_2d<f32>;
+@group(0) @binding(3) var shadow_tex: texture_2d_array<f32>;
 
 @group(1) @binding(0) var cookie_tex: texture_2d<f32>;
 @group(1) @binding(1) var cookie_samp: sampler;
@@ -119,19 +125,25 @@ fn fs_light(in: LightVsOut) -> @location(0) vec4<f32> {
     }
     let factor = mix(1.0, dotf, msk.a);
 
-    // Occluder shadow: 3×3 box tap for a soft, PCF-ish edge. Shadowless
-    // lights (flag 0, uniform per draw) skip the taps: mix(1, x, 0) = 1.
-    // textureLoad needs no derivatives, so the branch is safe.
+    // Occluder shadow: 3×3 box tap for a soft, PCF-ish edge, over the
+    // light's own mask: channel `slot % 4` of layer `slot / 4`. Shadowless
+    // lights (slot 0, uniform per draw) skip the taps. textureLoad needs no
+    // derivatives, so the branch is safe.
     var shadow = 1.0;
     if (light.params.y > 0.0) {
+        let slot = u32(light.params.y) - 1u;
+        let layer = slot / SHADOW_LIGHTS_PER_LAYER;
+        let channel = vec4<f32>(
+            vec4<u32>(slot % SHADOW_LIGHTS_PER_LAYER) == vec4<u32>(0u, 1u, 2u, 3u),
+        );
         var lit = 0.0;
         for (var dy = -SHADOW_TAP_RADIUS; dy <= SHADOW_TAP_RADIUS; dy = dy + 1) {
             for (var dx = -SHADOW_TAP_RADIUS; dx <= SHADOW_TAP_RADIUS; dx = dx + 1) {
                 let p = clamp(pix + vec2<i32>(dx, dy), vec2<i32>(0, 0), bounds);
-                lit = lit + textureLoad(shadow_tex, p, 0).r;
+                lit = lit + dot(textureLoad(shadow_tex, p, layer, 0), channel);
             }
         }
-        shadow = mix(1.0, lit / f32(SHADOW_TAP_COUNT), light.params.y);
+        shadow = lit / f32(SHADOW_TAP_COUNT);
     }
 
     // Intensity: the cookie (the shipped cookies carry the falloff in alpha
@@ -164,5 +176,7 @@ fn vs_shadow(@location(0) pos: vec2<f32>) -> ShadowVsOut {
 
 @fragment
 fn fs_shadow() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0, 0.0, 0.0, 0.0); // 0 = shadowed (target cleared to 1)
+    // 0 = shadowed (the layer is cleared to 1); the pipeline's write mask
+    // keeps it to the light's channel.
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
 }

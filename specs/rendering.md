@@ -71,7 +71,9 @@ Their CPU-side contracts are in [client](client.md).
    not fit, it and subsequent edges are dropped. Retained edges still emit
    complete quads or pentagons, and remaining lights render unshadowed.
 5. Adjacent sprites on the same texture page (atlas page or standalone
-   texture) and clip share a draw call. `SpritePass::draw_stats` reports
+   texture) and clip share a draw call; shapes and sprites of a 1×1 opaque
+   white texture draw without sampling and join the current batch without
+   switching pages ([D-173](decisions.md)). `SpritePass::draw_stats` reports
    each channel's draw calls and instances as encoded for the latest
    `prepare`, after culling sprites with unknown textures or clips that
    cover no target pixel. Nearest sampling and premultiplied-alpha blending
@@ -102,11 +104,14 @@ Their CPU-side contracts are in [client](client.md).
    swapchain frame as `render_lit` does. `encode_screen` and
    `encode_blit_scene` record the same passes into the game's encoder, so
    the picture, the HUD and the blit go to the queue in one submit. `read_scene_async` returns that
-   same composed picture, with or without a surface frame. Such a renderer
-   holds the composited target only: the five world-channel and light
-   targets (albedo, normal, light mask, light accumulation, shadow mask) are
-   allocated at the current target size by the first `render_scene` or
-   `render_lit`, and follow `set_target_size` from then on.
+   same composed picture, with or without a surface frame. Under
+   `LightingSpace::Gamma`, a frame with a white `canvas_modulate` and no lights
+   (or an empty world channel) renders in one pass directly on the composited
+   target; the world-channel and light targets (albedo, normal, light mask,
+   light accumulation, and the `Rgba8Unorm` shadow-mask array, four shadowed
+   lights per layer, [D-173](decisions.md)) are allocated at the current target
+   size by the first lit frame (or `LightingSpace::Linear` world frame), and
+   follow `set_target_size` from then on.
 
 ## Acceptance
 

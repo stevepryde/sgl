@@ -58,7 +58,7 @@ pub mod text;
 pub use blit::CaptureError;
 pub use blit::Renderer;
 pub use camera::{Camera, WorldUnits};
-pub use draw::{DrawList, Rect, Shape, SpriteInstance};
+pub use draw::{DrawList, Rect, Shape, SpriteInstance, Underlay};
 pub use gpu::{Context, Frame, Gpu, GpuError, RendererInitError};
 pub use letterbox::{Letterbox, fit_fractional};
 pub use light::{LightFrame, PointLight};

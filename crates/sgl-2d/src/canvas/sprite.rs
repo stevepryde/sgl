@@ -26,6 +26,18 @@
 //! and batches with sprites; it never samples its page and so joins the
 //! current batch's page rather than opening a new draw.
 //!
+//! **Flat quads**: a sprite of a 1×1 opaque white texture (the shared
+//! `white_texture` every UI rect, overlay line and fade scales up) is the
+//! instance color alone, so it is drawn without sampling and joins the
+//! current batch's page the same way. A run of such page-free instances
+//! that opens a batch takes the page of the first textured sprite after it,
+//! so UI rects interleaved by z with glyph-page text stay one draw.
+//!
+//! **In-place updates**: a texture uploaded again under its handle at the
+//! same size keeps a CPU copy from then on, and each later upload writes
+//! only the rows and columns that differ from it. A glyph page that gained
+//! one glyph uploads that glyph, not the page.
+//!
 //! [`SpritePass::draw_stats`] reports the draws the last `prepare` set up
 //! per channel ([`SpriteDrawStats`]).
 //!
@@ -59,7 +71,6 @@
 //! sample first. Its `screen_format` may be an sRGB format, in which case it
 //! writes linear values for the target to encode.
 
-use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -107,10 +118,13 @@ struct InstanceRaw {
     color: [f32; 4],
     /// rgb = light-mask layer bits, w = has-normal-map flag (R-6).
     misc: [f32; 4],
-    /// Shape instances: half size, corner radius, border width in local
-    /// pixels; all zero for textured sprites (`x > 0` selects the shape).
+    /// `x` selects what the fragment draws. `x > 0`: a shape, with half
+    /// size, corner radius and border width in local pixels. `0`: a textured
+    /// sprite. [`MODE_UNDERLAY`]: a textured sprite over an underlay, `yz`
+    /// the underlay's page-UV offset. [`MODE_SOLID`]: the color alone, the
+    /// page not sampled.
     shape: [f32; 4],
-    /// Shape border RGBA (straight alpha).
+    /// Shape border or underlay RGBA (straight alpha).
     border_color: [f32; 4],
     /// Where the normal map's +X and +Y point in the normal target
     /// ([`normal_axes`]), xy and zw.
@@ -118,6 +132,21 @@ struct InstanceRaw {
     // Pad the stride to 16-byte alignment.
     _pad: [f32; 2],
 }
+
+/// `InstanceRaw::shape.x` of a sprite drawn over an [`Underlay`]
+/// (`sprite.wgsl` tests the same value).
+///
+/// [`Underlay`]: crate::canvas::draw::Underlay
+const MODE_UNDERLAY: f32 = -1.0;
+
+/// `InstanceRaw::shape.x` of a sprite whose texture is one opaque white
+/// texel: the fragment uses white in place of the page sample.
+const MODE_SOLID: f32 = -2.0;
+
+/// Largest texture, in RGBA bytes, the pass keeps a CPU copy of once it is
+/// uploaded a second time (a 1024×1024 page). Larger ones are written whole
+/// on every upload.
+const RETAINED_MAX_BYTES: usize = 4 << 20;
 
 /// One GPU texture page (a shared atlas or a standalone texture): its
 /// diffuse texture + optional companion normal page, the bind group, and
@@ -146,6 +175,17 @@ struct Entry {
     size: Vec2,
     /// The registered companion normal-map handle, if any (R-6).
     normal: Option<Handle<Texture>>,
+    /// The texture is one opaque white texel, so a sprite of it needs no
+    /// page ([`MODE_SOLID`]).
+    solid: bool,
+    /// The straight-alpha pixels last written to this placement, kept from
+    /// the texture's second upload on so later ones write only what changed.
+    retained: Option<Vec<u8>>,
+}
+
+/// Whether `tex` is a single opaque white texel.
+fn is_solid_white(tex: &Texture) -> bool {
+    tex.width == 1 && tex.height == 1 && tex.rgba == [255; 4]
 }
 
 /// A batched draw run: `count` instances starting at `first`, all on `page`,
@@ -157,6 +197,8 @@ struct Batch {
     first: u32,
     count: u32,
     scissor: Option<[u32; 4]>,
+    /// No instance so far samples the page: the first that does may choose it.
+    page_free: bool,
 }
 
 /// The draws [`SpritePass::draw_world`] and [`SpritePass::draw_screen`]
@@ -175,8 +217,10 @@ pub struct SpriteDrawStats {
 pub struct ChannelDrawStats {
     /// Instanced draw calls: one per run of z-order-adjacent instances that
     /// share a texture page (an atlas page or a standalone texture) and a
-    /// clip, so a texture-page or clip change starts another. Zero when the
-    /// channel has nothing to draw, in which case it encodes no commands.
+    /// clip, so a texture-page or clip change starts another. Shapes and
+    /// sprites of the 1×1 white texture sample no page and never start one.
+    /// Zero when the channel has nothing to draw, in which case it encodes
+    /// no commands.
     pub draws: u32,
     /// Sprite instances (quads) across those draws.
     pub instances: u32,
@@ -313,7 +357,8 @@ pub struct SpritePass {
     /// Standalone page indices a resized texture released, reused before a
     /// new page is opened.
     free_pages: Vec<usize>,
-    entries: HashMap<Handle<Texture>, Entry>,
+    /// Each uploaded texture's placement, at its handle's index.
+    entries: Vec<Option<Entry>>,
     /// Scratch reused every frame.
     raw: Vec<InstanceRaw>,
     batches: Vec<Batch>,
@@ -324,6 +369,9 @@ pub struct SpritePass {
     target_size: (u32, u32),
     /// The space pages store and sample in (their format and premultiply).
     space: LightingSpace,
+    /// The page-pixel rect `[x, y, w, h]` of the latest diffuse write.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    last_write: Option<[u32; 4]>,
 }
 
 /// The static unit quad: two triangles spanning `[0,1]²`.
@@ -589,18 +637,34 @@ impl SpritePass {
             pages: Vec::new(),
             atlases: Vec::new(),
             free_pages: Vec::new(),
-            entries: HashMap::new(),
+            entries: Vec::new(),
             raw: Vec::new(),
             batches: Vec::new(),
             premultiplied: Vec::new(),
             target_size: (0, 0),
             space,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            last_write: None,
         }
     }
 
     /// Whether `handle` has been uploaded already.
     pub fn has_texture(&self, handle: Handle<Texture>) -> bool {
-        self.entries.contains_key(&handle)
+        self.entry(handle).is_some()
+    }
+
+    /// `handle`'s placement, once uploaded.
+    fn entry(&self, handle: Handle<Texture>) -> Option<&Entry> {
+        self.entries.get(handle.index())?.as_ref()
+    }
+
+    /// Record `entry` as `handle`'s placement.
+    fn set_entry(&mut self, handle: Handle<Texture>, entry: Entry) {
+        let index = handle.index();
+        if index >= self.entries.len() {
+            self.entries.resize_with(index + 1, || None);
+        }
+        self.entries[index] = Some(entry);
     }
 
     /// Upload a decoded texture to the GPU under its asset `handle`:
@@ -621,12 +685,12 @@ impl SpritePass {
         handle: Handle<Texture>,
         tex: &Texture,
     ) -> Result<(), TextureError> {
-        if self.entries.contains_key(&handle) {
+        if self.has_texture(handle) {
             return self.replace(device, queue, handle, tex).map(drop);
         }
         TextureError::check(device, tex)?;
         let entry = self.place(device, queue, tex);
-        self.entries.insert(handle, entry);
+        self.set_entry(handle, entry);
         Ok(())
     }
 
@@ -642,7 +706,9 @@ impl SpritePass {
     ///
     /// - **Same dimensions** write into the existing placement: no texture,
     ///   page or bind group is created, and a registered normal map stays
-    ///   associated.
+    ///   associated. From the second such write on, only the pixels that
+    ///   changed since the last one are uploaded (textures up to 4 MiB of
+    ///   RGBA, of which the pass keeps a copy).
     /// - **Changed dimensions** move the texture to a new placement, because
     ///   atlas placements have fixed extents; crossing [`MAX_ATLAS_DIM`]
     ///   moves it between a shared atlas page and a standalone page in
@@ -665,16 +731,15 @@ impl SpritePass {
         let size = Vec2::new(tex.width as f32, tex.height as f32);
         let mut found = false;
 
-        if let Some(entry) = self.entries.get(&handle) {
+        if let Some(entry) = self.entry(handle) {
             found = true;
-            let (page, offset) = (entry.page, entry.offset);
             if entry.size == size {
-                self.write_diffuse(queue, page, offset.x as u32, offset.y as u32, tex);
+                self.rewrite_diffuse(queue, handle, tex);
             } else {
-                let old = page;
+                let old = entry.page;
                 self.release_if_exclusive(device, handle, old, tex);
                 let entry = self.place(device, queue, tex);
-                self.entries.insert(handle, entry);
+                self.set_entry(handle, entry);
             }
         }
 
@@ -683,9 +748,11 @@ impl SpritePass {
         let owners: Vec<_> = self
             .entries
             .iter()
+            .enumerate()
             .filter_map(|(diffuse, entry)| {
+                let entry = entry.as_ref()?;
                 (entry.normal == Some(handle)).then_some((
-                    *diffuse,
+                    diffuse,
                     entry.page,
                     entry.offset,
                     entry.size,
@@ -695,8 +762,8 @@ impl SpritePass {
         found |= !owners.is_empty();
         for (diffuse, page, offset, diffuse_size) in owners {
             if diffuse_size != size {
-                self.entries
-                    .get_mut(&diffuse)
+                self.entries[diffuse]
+                    .as_mut()
                     .expect("normal owner came from entries")
                     .normal = None;
                 continue;
@@ -724,10 +791,9 @@ impl SpritePass {
         tex: &Texture,
     ) {
         let shared = self.atlases.iter().any(|atlas| atlas.page == page)
-            || self
-                .entries
-                .iter()
-                .any(|(other, entry)| *other != handle && entry.page == page);
+            || self.entries.iter().enumerate().any(|(other, entry)| {
+                other != handle.index() && entry.as_ref().is_some_and(|e| e.page == page)
+            });
         if shared {
             return;
         }
@@ -749,6 +815,8 @@ impl SpritePass {
                 offset: Vec2::new(x as f32, y as f32),
                 size: Vec2::new(w as f32, h as f32),
                 normal: None,
+                solid: is_solid_white(tex),
+                retained: None,
             }
         } else {
             let label = "standalone sprite page";
@@ -764,6 +832,8 @@ impl SpritePass {
                 offset: Vec2::ZERO,
                 size: Vec2::new(w as f32, h as f32),
                 normal: None,
+                solid: false,
+                retained: None,
             }
         }
     }
@@ -774,15 +844,56 @@ impl SpritePass {
     /// only to the largest texture written (D-144: a glyph page republished
     /// each time new glyphs land allocates nothing).
     fn write_diffuse(&mut self, queue: &wgpu::Queue, page: usize, x: u32, y: u32, tex: &Texture) {
-        premultiply_into(self.space, &tex.rgba, &mut self.premultiplied);
-        write_rgba(
-            queue,
-            &self.pages[page].texture,
-            x,
-            y,
-            tex,
-            &self.premultiplied,
-        );
+        self.premultiplied.clear();
+        self.premultiplied.extend_from_slice(&tex.rgba);
+        self.write_premultiplied(queue, page, [x, y, tex.width, tex.height]);
+    }
+
+    /// Premultiply the straight-alpha pixels gathered in the scratch for
+    /// the page's space and write them to page-pixel `rect` (`[x, y, w, h]`)
+    /// of diffuse page `page`.
+    fn write_premultiplied(&mut self, queue: &wgpu::Queue, page: usize, rect: [u32; 4]) {
+        premultiply(self.space, &mut self.premultiplied);
+        write_rgba(queue, &self.pages[page].texture, rect, &self.premultiplied);
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        {
+            self.last_write = Some(rect);
+        }
+    }
+
+    /// Write `tex` into `handle`'s existing placement of the same size. The
+    /// first such write keeps a copy of the pixels (up to
+    /// [`RETAINED_MAX_BYTES`]); each later one uploads only the rectangle
+    /// that differs from the copy, and nothing when none does.
+    fn rewrite_diffuse(&mut self, queue: &wgpu::Queue, handle: Handle<Texture>, tex: &Texture) {
+        let index = handle.index();
+        let entry = self.entries[index]
+            .as_mut()
+            .expect("the caller found the entry");
+        let (page, x, y) = (entry.page, entry.offset.x as u32, entry.offset.y as u32);
+        entry.solid = is_solid_white(tex);
+        let mut retained = entry.retained.take();
+        if let Some(previous) = &mut retained {
+            if let Some([x0, y0, x1, y1]) = changed_rect(previous, &tex.rgba, tex.width) {
+                self.premultiplied.clear();
+                for row in y0..y1 {
+                    let start = ((row * tex.width + x0) * 4) as usize;
+                    let end = start + ((x1 - x0) * 4) as usize;
+                    self.premultiplied.extend_from_slice(&tex.rgba[start..end]);
+                    previous[start..end].copy_from_slice(&tex.rgba[start..end]);
+                }
+                self.write_premultiplied(queue, page, [x + x0, y + y0, x1 - x0, y1 - y0]);
+            }
+        } else {
+            self.write_diffuse(queue, page, x, y, tex);
+            if tex.rgba.len() <= RETAINED_MAX_BYTES {
+                retained = Some(tex.rgba.clone());
+            }
+        }
+        self.entries[index]
+            .as_mut()
+            .expect("the caller found the entry")
+            .retained = retained;
     }
 
     /// Register `normal_handle`/`tex` as the companion normal map of the
@@ -809,7 +920,7 @@ impl SpritePass {
         tex: &Texture,
     ) -> Result<(), TextureError> {
         TextureError::check(device, tex)?;
-        let Some(entry) = self.entries.get(&diffuse) else {
+        let Some(entry) = self.entry(diffuse) else {
             return Err(TextureError::DiffuseNotUploaded);
         };
         if entry.normal == Some(normal_handle) {
@@ -829,8 +940,8 @@ impl SpritePass {
             .as_ref()
             .expect("ensure_page_normal just created it");
         write_pixels(queue, normal_tex, x, y, tex);
-        self.entries
-            .get_mut(&diffuse)
+        self.entries[diffuse.index()]
+            .as_mut()
             .expect("entry checked above")
             .normal = Some(normal_handle);
         Ok(())
@@ -1050,7 +1161,11 @@ impl SpritePass {
                 if self.raw.len() as u64 >= max_instances {
                     break 'convert; // over the device's buffer limit: drop the rest
                 }
-                let Some(entry) = self.entries.get(&inst.texture) else {
+                let Some(entry) = self
+                    .entries
+                    .get(inst.texture.index())
+                    .and_then(Option::as_ref)
+                else {
                     continue; // never uploaded — skip, never panic mid-frame
                 };
                 let scissor = match &inst.clip {
@@ -1068,36 +1183,43 @@ impl SpritePass {
                     },
                     None => None,
                 };
+                // The page the instance samples; `None` for a shape or a
+                // flat white quad, which sample none and so never split a
+                // run of draws.
                 let (page, raw) = match &inst.shape {
-                    None => (
-                        entry.page,
-                        to_raw(inst, entry, self.pages[entry.page].size, units),
-                    ),
+                    None => {
+                        let raw = to_raw(inst, entry, self.pages[entry.page].size, units);
+                        ((raw.shape[0] != MODE_SOLID).then_some(entry.page), raw)
+                    }
                     Some(shape) => {
                         let Some(raw) = shape_raw(inst, shape, entry, units) else {
                             continue; // empty box — nothing to draw
                         };
-                        // A shape never samples its page: stay on the
-                        // current batch's page so it does not split a run.
-                        let page = match self.batches.last() {
-                            Some(b) if b.camera == camera && b.scissor == scissor => b.page,
-                            _ => entry.page,
-                        };
-                        (page, raw)
+                        (None, raw)
                     }
                 };
                 let index = self.raw.len() as u32;
                 self.raw.push(raw);
                 match self.batches.last_mut() {
-                    Some(b) if b.camera == camera && b.page == page && b.scissor == scissor => {
+                    Some(b)
+                        if b.camera == camera
+                            && b.scissor == scissor
+                            && page.is_none_or(|page| b.page_free || b.page == page) =>
+                    {
+                        // A run that has sampled no page yet takes this one.
+                        if let Some(page) = page {
+                            b.page = page;
+                            b.page_free = false;
+                        }
                         b.count += 1;
                     }
                     _ => self.batches.push(Batch {
                         camera,
-                        page,
+                        page: page.unwrap_or(entry.page),
                         first: index,
                         count: 1,
                         scissor,
+                        page_free: page.is_none(),
                     }),
                 }
             }
@@ -1158,6 +1280,12 @@ impl SpritePass {
         self.instance_capacity
     }
 
+    /// The page-pixel rect `[x, y, w, h]` of the latest diffuse write.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn last_write(&self) -> Option<[u32; 4]> {
+        self.last_write
+    }
+
     /// Texture pages (shared atlas + standalone) opened so far.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn page_count(&self) -> usize {
@@ -1173,6 +1301,15 @@ impl SpritePass {
     /// single-target) UI pass.
     pub fn draw_screen(&self, pass: &mut wgpu::RenderPass<'_>) {
         self.draw_channel(pass, &self.screen_pipeline, 1);
+    }
+
+    /// Encode the world-channel batches into a single `screen_format`
+    /// target: the albedo alone, with no normal or light-mask output. Under
+    /// [`LightingSpace::Gamma`] the screen pipeline's color is the scene
+    /// pipeline's albedo, so an unlit frame drawn this way holds the pixels
+    /// the lit passes would composite from an identity `LightFrame`.
+    pub(crate) fn draw_world_unlit(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.draw_channel(pass, &self.screen_pipeline, 0);
     }
 
     fn draw_channel(
@@ -1244,18 +1381,12 @@ impl PassEncoder for wgpu::RenderPass<'_> {
 
 /// Write a decoded texture's pixels into `texture` at `(x, y)` as given.
 fn write_pixels(queue: &wgpu::Queue, texture: &wgpu::Texture, x: u32, y: u32, tex: &Texture) {
-    write_rgba(queue, texture, x, y, tex, &tex.rgba);
+    write_rgba(queue, texture, [x, y, tex.width, tex.height], &tex.rgba);
 }
 
-/// Write `rgba`, `tex`'s size, into `texture` at `(x, y)`.
-fn write_rgba(
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    x: u32,
-    y: u32,
-    tex: &Texture,
-    rgba: &[u8],
-) {
+/// Write tightly packed `rgba` into `texture`'s pixel rect `[x, y, w, h]`.
+fn write_rgba(queue: &wgpu::Queue, texture: &wgpu::Texture, rect: [u32; 4], rgba: &[u8]) {
+    let [x, y, width, height] = rect;
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture,
@@ -1266,26 +1397,55 @@ fn write_rgba(
         rgba,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(4 * tex.width),
-            rows_per_image: Some(tex.height),
+            bytes_per_row: Some(4 * width),
+            rows_per_image: Some(height),
         },
         wgpu::Extent3d {
-            width: tex.width,
-            height: tex.height,
+            width,
+            height,
             depth_or_array_layers: 1,
         },
     );
 }
 
-/// Straight-alpha RGBA8 `rgba` premultiplied for a page in `space` into
-/// `out` (replacing its contents), alpha kept: gamma pages hold `c × a`,
-/// linear pages the linear premultiplied color re-encoded,
-/// `encode(decode(c) × a)`, which their sRGB view decodes to `decode(c) × a`.
-/// Both round to the nearest byte, so opaque and fully transparent texels
-/// are exact.
-fn premultiply_into(space: LightingSpace, rgba: &[u8], out: &mut Vec<u8>) {
-    out.clear();
-    out.extend_from_slice(rgba);
+/// The smallest pixel rect `[x0, y0, x1, y1)` holding every pixel at which
+/// `previous` and `current` (RGBA8 images `width` pixels wide, of equal
+/// length) differ; `None` when they are equal.
+fn changed_rect(previous: &[u8], current: &[u8], width: u32) -> Option<[u32; 4]> {
+    let width = width as usize;
+    let rows = || {
+        previous
+            .chunks_exact(width * 4)
+            .zip(current.chunks_exact(width * 4))
+    };
+    let top = rows().position(|(a, b)| a != b)?;
+    let bottom = rows().rposition(|(a, b)| a != b)?;
+    // Each row narrows the search: only pixels left of `x0` can lower it and
+    // only pixels from `x1` on can raise it.
+    let (mut x0, mut x1) = (width, 0);
+    for (a, b) in rows().take(bottom + 1).skip(top) {
+        let pixels = |from: usize, to: usize| {
+            a[from * 4..to * 4]
+                .chunks_exact(4)
+                .zip(b[from * 4..to * 4].chunks_exact(4))
+        };
+        if let Some(first) = pixels(0, x0).position(|(p, q)| p != q) {
+            x0 = first;
+        }
+        if let Some(last) = pixels(x1, width).rposition(|(p, q)| p != q) {
+            x1 += last + 1;
+        }
+    }
+    Some([x0 as u32, top as u32, x1 as u32, bottom as u32 + 1])
+}
+
+/// Premultiply straight-alpha RGBA8 `rgba` in place for a page in `space`,
+/// alpha kept: gamma pages hold `c × a`, linear pages the linear
+/// premultiplied color re-encoded, `encode(decode(c) × a)`, which their sRGB
+/// view decodes to `decode(c) × a`. Both round to the nearest byte, so
+/// opaque and fully transparent texels are exact.
+fn premultiply(space: LightingSpace, rgba: &mut [u8]) {
+    let out = rgba;
     match space {
         LightingSpace::Gamma => {
             for px in out.chunks_exact_mut(4) {
@@ -1377,6 +1537,21 @@ fn to_raw(inst: &SpriteInstance, entry: &Entry, page_size: Vec2, units: WorldUni
     let has_normal = inst.normal.is_some() && inst.normal == entry.normal;
     let bits = mask_bits(inst.light_mask);
 
+    let (shape, border_color) = if let Some(underlay) = inst.underlay {
+        let offset = underlay.offset / page_size;
+        ([MODE_UNDERLAY, offset.x, offset.y, 0.0], underlay.color)
+    } else if entry.solid
+        && !has_normal
+        && inst
+            .src
+            .is_none_or(|src| src.min.cmpge(Vec2::ZERO).all() && src.max.cmple(entry.size).all())
+    {
+        // Every sample of a white texel is white: the page is not needed.
+        ([MODE_SOLID, 0.0, 0.0, 0.0], [0.0; 4])
+    } else {
+        ([0.0; 4], [0.0; 4])
+    };
+
     InstanceRaw {
         model_x: affine.matrix2.x_axis.to_array(),
         model_y: affine.matrix2.y_axis.to_array(),
@@ -1392,8 +1567,8 @@ fn to_raw(inst: &SpriteInstance, entry: &Entry, page_size: Vec2, units: WorldUni
             bits[2],
             if has_normal { 1.0 } else { 0.0 },
         ],
-        shape: [0.0; 4],
-        border_color: [0.0; 4],
+        shape,
+        border_color,
         normal_axes: normal_axes(affine, inst.flip_x, inst.flip_y, units),
         _pad: [0.0; 2],
     }
@@ -1567,9 +1742,8 @@ mod tests {
     #[wasm_bindgen_test(unsupported = test)]
     fn premultiply_keeps_opaque_texels_and_clears_transparent_ones() {
         let premultiplied = |space, rgba: &[u8]| {
-            // Stale, longer contents must not survive into the result.
-            let mut out = vec![7; rgba.len() + 12];
-            premultiply_into(space, rgba, &mut out);
+            let mut out = rgba.to_vec();
+            premultiply(space, &mut out);
             out
         };
         let opaque: Vec<u8> = (0..=255u8).flat_map(|c| [c, 255 - c, c / 2, 255]).collect();
@@ -2720,6 +2894,56 @@ mod gpu_tests {
         }
     }
 
+    /// #1063: a sprite of a 1×1 opaque white texture samples no page, so it
+    /// never starts a draw: it joins the run before it, and a run that opens
+    /// with such sprites is drawn with the page of the first textured sprite
+    /// after them. The list below is three draws, where a draw per page
+    /// change (white and `a` on the atlas, `big` alone) would be four.
+    #[test]
+    fn flat_white_quads_never_start_a_draw() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut pass = SpritePass::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
+            LightingSpace::Gamma,
+        );
+        let grey = [128, 128, 128, 255];
+        let mut assets = Assets::<Texture>::new();
+        let white = assets.insert("white.png".into(), flat(1, 1, [255; 4]));
+        let a = assets.insert("a.png".into(), flat(1, 1, grey));
+        let big = assets.insert("big.png".into(), flat(MAX_ATLAS_DIM + 1, 1, grey));
+        for handle in [white, a, big] {
+            pass.upload(&device, &queue, handle, assets.get(handle).unwrap())
+                .unwrap();
+        }
+        let mut list = DrawList::new();
+        for texture in [white, white, big, white, a, white, big] {
+            list.push_screen(SpriteInstance::new(texture, Vec2::splat(4.0)));
+        }
+        pass.prepare(
+            &device,
+            &queue,
+            &list,
+            Mat4::IDENTITY,
+            WorldUnits::default(),
+            Mat4::IDENTITY,
+            (64, 32),
+            1.0,
+        );
+        let mut screen = Recorder::default();
+        pass.draw_channel(&mut screen, &pass.screen_pipeline, 1);
+        let runs: Vec<usize> = screen.draws.iter().map(|(r, ..)| r.len()).collect();
+        // [white, white, big, white], [a, white], [big].
+        assert_eq!(runs, [4, 2, 1]);
+        assert_eq!(pass.draw_stats().screen, screen.observed());
+        assert_eq!(screen.draws[0].1, screen.draws[2].1, "big's page");
+        assert_ne!(screen.draws[0].1, screen.draws[1].1, "the atlas page");
+    }
+
     /// #271: the reported draws equal the draw calls observed on the pass,
     /// and both match the counts that follow from this list's construction
     /// across two texture pages, clipped content, culled and unknown
@@ -2736,11 +2960,14 @@ mod gpu_tests {
             wgpu::TextureFormat::Rgba8Unorm,
             LightingSpace::Gamma,
         );
+        // Not white: a 1×1 white texture samples no page and so never
+        // starts a draw (`flat_white_quads_never_start_a_draw`).
+        let grey = [128, 128, 128, 255];
         let mut assets = Assets::<Texture>::new();
-        let a = assets.insert("a.png".into(), flat(1, 1, [255; 4]));
-        let b = assets.insert("b.png".into(), flat(1, 1, [255; 4]));
-        let big = assets.insert("big.png".into(), flat(MAX_ATLAS_DIM + 1, 1, [255; 4]));
-        let missing = assets.insert("missing.png".into(), flat(1, 1, [255; 4]));
+        let a = assets.insert("a.png".into(), flat(1, 1, grey));
+        let b = assets.insert("b.png".into(), flat(1, 1, grey));
+        let big = assets.insert("big.png".into(), flat(MAX_ATLAS_DIM + 1, 1, grey));
+        let missing = assets.insert("missing.png".into(), flat(1, 1, grey));
         for handle in [a, b, big] {
             pass.upload(&device, &queue, handle, assets.get(handle).unwrap())
                 .unwrap();

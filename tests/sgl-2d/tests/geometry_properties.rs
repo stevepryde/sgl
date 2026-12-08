@@ -594,8 +594,10 @@ fn overlay_primitives_stay_within_their_bounds() {
 /// Defect: `measure` and `draw` disagreeing on advances or kerning, glyphs
 /// escaping the line box, or outline and shadow copies drifting from the
 /// fill. Oracle: the fill quads lie inside the measured box (to the pixel
-/// snap and glyph bearing), every outline quad is a fill quad displaced by
-/// at most its width, and every shadow quad by its offset plus spread.
+/// snap, glyph bearing and outline reach); a thin opaque outline is drawn by
+/// each fill quad from the page cell beside its own, or, where it reaches
+/// the glyph before it, by a quad of that cell where the fill is; and every
+/// shadow quad is the glyph displaced by its offset plus spread.
 #[test]
 fn text_quads_fit_the_measured_box_and_decorations_are_displaced_fills() {
     let strategy = (
@@ -627,8 +629,11 @@ fn text_quads_fit_the_measured_box_and_decorations_are_displaced_fills() {
             max: top_left + measured,
         };
         // Glyph bitmaps overhang their advances by a bearing and the box by a
-        // pixel of snap; `margin` bounds that independently of the renderer.
-        let margin = 1.5 + px * 0.15;
+        // pixel of snap; a fill quad that draws the glyph's outline too is
+        // larger by the outline's reach, its width to the nearest pixel.
+        // `margin` bounds all three independently of the renderer.
+        let margin = 1.5 + px * 0.15 + outline.map_or(0.0, |width| width + 0.5);
+        let black = [0.0, 0.0, 0.0, 1.0];
         let fills: Vec<&SpriteInstance> = list
             .screen
             .iter()
@@ -638,31 +643,58 @@ fn text_quads_fit_the_measured_box_and_decorations_are_displaced_fills() {
             !fills.is_empty() || text.trim().is_empty(),
             "no fill quads for {text:?}"
         );
+        // `outer`'s page rect is `inner`'s grown by the same margin on every
+        // side and moved `shift` cells of its own width to the right.
+        let grown = |outer: &SpriteInstance, inner: &SpriteInstance, shift: f32| {
+            let (Some(a), Some(b)) = (outer.src, inner.src) else {
+                return false;
+            };
+            let growth = a.size() - b.size();
+            outer.scale == inner.scale
+                && growth == Vec2::splat(growth.x)
+                && growth.x >= 0.0
+                && a.min + a.max == b.min + b.max + Vec2::new(2.0 * shift * a.size().x, 0.0)
+        };
+        // The outline of `fill`, drawn as a quad of its own where it is.
+        let outline_of = |q: &SpriteInstance, fill: &SpriteInstance| {
+            same_color(q.color, black)
+                && fill.underlay.is_none()
+                && q.pos == fill.pos
+                && grown(q, fill, 1.0)
+        };
         for fill in &fills {
             prop_assert!(
                 inside(&quad_rect(fill), &line_box, margin),
                 "glyph {:?} escapes {line_box:?} (margin {margin})",
                 quad_rect(fill)
             );
+            let cell = fill.src.expect("glyph quads have a page rect");
+            let beside = fill.underlay.is_some_and(|u| {
+                same_color(u.color, black) && u.offset == Vec2::new(cell.size().x, 0.0)
+            });
+            let own_quad = list.screen.iter().any(|q| outline_of(q, fill));
+            prop_assert!(
+                if outline.is_some() {
+                    beside || own_quad
+                } else {
+                    fill.underlay.is_none()
+                },
+                "fill quad {fill:?} has the wrong outline"
+            );
         }
-        let displaced = |q: &SpriteInstance, offset: Vec2, slack: f32| {
-            fills.iter().any(|f| {
-                (q.pos - f.pos - offset).length() <= slack + 1e-3
-                    && q.src == f.src
-                    && q.scale == f.scale
-            })
-        };
         for q in list
             .screen
             .iter()
             .filter(|q| !same_color(q.color, style.color))
         {
-            let ok_outline = outline.is_some_and(|width| {
-                same_color(q.color, [0.0, 0.0, 0.0, 1.0])
-                    && displaced(q, Vec2::ZERO, width * std::f32::consts::SQRT_2)
-            });
+            let ok_outline = outline.is_some() && fills.iter().any(|f| outline_of(q, f));
+            // The glyph alone: an outlined fill's page rect without its
+            // margin.
             let ok_shadow = shadow.is_some_and(|(offset, spread)| {
-                displaced(q, offset, spread * std::f32::consts::SQRT_2)
+                fills.iter().any(|f| {
+                    (q.pos - f.pos - offset).length() <= spread * std::f32::consts::SQRT_2 + 1e-3
+                        && grown(f, q, 0.0)
+                })
             });
             prop_assert!(
                 ok_outline || ok_shadow,

@@ -37,6 +37,15 @@ lights, bounded by the device's `max_buffer_size` and u32 draw range. When
 an entire occluder edge does not fit, it and subsequent edges are dropped;
 lights with no retained shadow geometry render unshadowed.
 
+Sprites that follow each other in z order on one texture page and clip
+share a draw call. A shape and a sprite of a 1×1 opaque white texture (the
+`white_texture` flat quads, UI rects and overlays scale up) sample no page
+and never start one, so UI rects between lines of text cost no draws. Under
+the default gamma lighting a frame with a white `canvas_modulate` and no
+lights, or nothing in the world channel, is one render pass and needs no
+light targets; a lit frame adds one shadow-mask pass per four shadowed
+lights and one pass for all the lights.
+
 ## Assets and text
 
 [`assets`](src/assets.rs) owns texture handles and CPU texture loading;
@@ -48,7 +57,12 @@ loader reads trailing digits first, stripping a final extension only when
 the key does not end in digits. Indices must cover `0..len` exactly; a
 single-frame export may omit the index. The canvas text renderer rasterizes
 TTF glyphs into atlas pages; upload pages it marks changed after `end_frame`
-to the same renderer or sprite pass, which updates them in place.
+to the same renderer or sprite pass, which updates them in place: a texture
+uploaded again at the same size is written whole once, and from then on only
+where its pixels changed. An opaque outline up to four target pixels wide on
+unrotated text is rasterized beside each glyph and drawn by the glyph's own
+quad (`SpriteInstance::underlay`), or by one more where it touches the glyph
+before it; other outlines, and shadows, are a quad per copy.
 See the [client contract](../../specs/client.md) for handle identity, loader
 limits, text, and coordinate conventions.
 

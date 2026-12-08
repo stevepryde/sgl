@@ -136,6 +136,28 @@ pub struct SpriteInstance {
     /// Draw an anti-aliased rounded rectangle instead of the texture — see
     /// [`Shape`]. `None` (the default) is an ordinary textured sprite.
     pub shape: Option<Shape>,
+    /// Draw a second rect of the same texture beneath the sprite, in the
+    /// same quad — see [`Underlay`]. `None` (the default) draws the sprite
+    /// alone. Ignored by a [`Shape`] instance.
+    pub underlay: Option<Underlay>,
+}
+
+/// A second sample of a [`SpriteInstance`]'s texture, drawn beneath the
+/// sprite inside the same quad: the texel `offset` texture pixels from each
+/// point of `src` gives its alpha as coverage of `color`, and the sprite is
+/// composited over that. One quad then draws a mask and the picture on top
+/// of it, as `TextRenderer` does for an outlined glyph (the glyph's dilated
+/// coverage under its fill). The shifted rect must lie inside the texture,
+/// and the underlay never reads a normal map: on the lit world channel it is
+/// unmapped albedo on the sprite's light-mask layers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Underlay {
+    /// From `src` to the underlay's rect of the same size, in texture
+    /// pixels (unaffected by the instance's flips).
+    pub offset: Vec2,
+    /// Underlay RGBA (straight alpha), in the same space as the instance's
+    /// `color`; multiplied by the shifted texel's alpha.
+    pub color: [f32; 4],
 }
 
 /// A signed-distance rounded rectangle drawn by a [`SpriteInstance`] in
@@ -183,6 +205,7 @@ impl SpriteInstance {
             light_mask: 1,
             clip: None,
             shape: None,
+            underlay: None,
         }
     }
 }

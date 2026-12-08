@@ -49,9 +49,16 @@
 //!   the light past its footprint ([`shadow_triangles`]); the union over
 //!   all edges darkens everything *behind* the first surface seen from the
 //!   light — matching Godot's 1D shadow map occlusion shape. Per shadow-casting light the triangles render
-//!   into a shared R8 mask target (white = lit, black = shadow), which the
-//!   light pass samples with a 3×3 box tap for a soft, PCF-ish edge
-//!   (approximating Godot's `filter smooth 5.0`).
+//!   into that light's mask (1 = lit, 0 = shadow), which the light pass
+//!   samples with a 3×3 box tap for a soft, PCF-ish edge (approximating
+//!   Godot's `filter smooth 5.0`). A mask is one channel of one layer of an
+//!   RGBA8 array texture: four lights share a layer and render into it in
+//!   one pass, each through a pipeline that writes its channel alone, and
+//!   every light then accumulates in one pass. A frame with `S` shadowed
+//!   lights is `⌈S / 4⌉ + 1` passes, where a mask rendered and read per
+//!   light took `2S + 1`. The array has a layer per four shadowed lights
+//!   the renderer has drawn in one frame, so a game with at most four holds
+//!   one.
 //!
 //! **Budget**: up to [`MAX_LIGHTS`] lights per frame after view culling;
 //! shadows on the first [`MAX_SHADOW_LIGHTS`] shadow-casting lights (extras
@@ -66,7 +73,10 @@ use wgpu::util::DeviceExt;
 
 mod shadows;
 pub use shadows::shadow_triangles;
-use shadows::{ShadowVertex, grown_shadow_capacity, max_shadow_vertices, shadow_triangles_limited};
+use shadows::{
+    ShadowVertex, grown_shadow_capacity, max_shadow_vertices, occluder_bounds,
+    shadow_triangles_limited,
+};
 
 use crate::assets::{Handle, Texture};
 use crate::canvas::camera::WorldUnits;
@@ -91,8 +101,14 @@ const SHADOW_FAR: f32 = 4096.0;
 /// past 1.0 before the composite clamps (Godot's additive behavior).
 pub const ACCUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-/// The per-light shadow mask format (1 = lit, 0 = shadowed).
-pub const SHADOW_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+/// The shadow-mask array's format: each channel of a layer is one light's
+/// mask (1 = lit, 0 = shadowed).
+pub const SHADOW_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// Shadow masks per layer of the mask array, one per channel of
+/// [`SHADOW_MASK_FORMAT`] (`light.wgsl` divides a light's mask slot by the
+/// same number).
+const SHADOW_LIGHTS_PER_LAYER: usize = 4;
 
 /// One additive point light (the Godot `Light2D` in "add" mode, PR-4).
 ///
@@ -322,8 +338,8 @@ struct LightRaw {
     pos_half: [f32; 4],
     /// Light color rgb (as authored, see the module docs), energy in w.
     color_energy: [f32; 4],
-    /// x = height, y = shadow flag (0/1), z = analytic radius (0 = cookie
-    /// light), w = analytic falloff.
+    /// x = height, y = the light's shadow mask slot + 1 (0 = unshadowed),
+    /// z = analytic radius (0 = cookie light), w = analytic falloff.
     params: [f32; 4],
     /// rgb = item-mask layer selectors, w pad.
     mask: [f32; 4],
@@ -361,19 +377,23 @@ struct LightDraw {
     index: u32,
     /// The cookie to bind; `None` binds the shared white dummy (analytic).
     cookie: Option<Handle<Texture>>,
-    /// Shadow-geometry vertex range in the shadow VB, when shadowed.
+    /// Shadow-geometry vertex range in the shadow VB, when shadowed. The
+    /// plan's `n`th shadowed draw owns mask slot `n`: channel `n % 4` of
+    /// layer `n / 4`.
     shadow: Option<std::ops::Range<u32>>,
 }
 
 /// Owns the per-light additive pipeline, the shadow-extrusion pipeline,
 /// the uploaded cookies and, once [`LightPass::set_targets`] attaches them,
-/// the light-accumulation and shared shadow-mask targets.
+/// the light-accumulation target and the shadow-mask array.
 pub struct LightPass {
     /// The size-dependent targets; `None` until [`LightPass::set_targets`].
     targets: Option<LightTargets>,
 
     light_pipeline: wgpu::RenderPipeline,
-    shadow_pipeline: wgpu::RenderPipeline,
+    /// The shadow-extrusion pipeline per mask channel: each writes only its
+    /// channel, so four lights' masks share a layer and a pass.
+    shadow_pipelines: [wgpu::RenderPipeline; SHADOW_LIGHTS_PER_LAYER],
     uniform: wgpu::Buffer,
     /// Layout of the targets' frame bind group.
     frame_bgl: wgpu::BindGroupLayout,
@@ -390,10 +410,16 @@ pub struct LightPass {
 
     shadow_vb: wgpu::Buffer,
     shadow_capacity: u64,
+    /// Layers the shadow-mask array is created with: enough for the most
+    /// shadowed lights any frame has planned.
+    shadow_layers: u32,
 
     // Per-frame scratch (allocations persist).
     verts: Vec<ShadowVertex>,
     plan: Vec<LightDraw>,
+    /// The frame's occluder bounding boxes, computed for its first
+    /// shadow-casting light and shared by the rest.
+    bounds: Vec<Option<(Vec2, Vec2)>>,
 }
 
 const INITIAL_SHADOW_VERTS: u64 = 1024;
@@ -401,52 +427,76 @@ const INITIAL_SHADOW_VERTS: u64 = 1024;
 /// The light pass's targets at one pixel size, and the group-0 bind group
 /// over them and the scene pass's MRT outputs.
 struct LightTargets {
+    size: (u32, u32),
     /// The accumulation texture (`COPY_SRC` so it can be read back).
     accum_texture: wgpu::Texture,
     accum_view: wgpu::TextureView,
-    shadow_mask_view: wgpu::TextureView,
+    /// Each layer of the shadow-mask array, as a mask pass's attachment.
+    shadow_layers: Vec<wgpu::TextureView>,
+    /// The scene pass's normal and light-mask views, kept to bind again
+    /// when the shadow-mask array grows a layer.
+    normal_view: wgpu::TextureView,
+    mask_view: wgpu::TextureView,
     /// Uniform + normal/mask/shadow-mask textures (light pass, group 0).
     frame_bind_group: wgpu::BindGroup,
 }
 
-/// Create the light pass's accumulation texture and shadow-mask view at the
-/// given pixel size.
-fn light_targets(
+/// A light-pass target at `size` pixels with `layers` array layers.
+fn light_target(
     device: &wgpu::Device,
-    width: u32,
-    height: u32,
-) -> (wgpu::Texture, wgpu::TextureView) {
-    let target = |label: &str, format: wgpu::TextureFormat, extra: wgpu::TextureUsages| {
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | extra,
-            view_formats: &[],
+    label: &str,
+    size: (u32, u32),
+    layers: u32,
+    format: wgpu::TextureFormat,
+    extra: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: layers,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | extra,
+        view_formats: &[],
+    })
+}
+
+/// Create the shadow-mask array at `size` pixels with `layers` layers: the
+/// array view the light pass reads, and each layer's view for the mask pass
+/// that renders it.
+fn shadow_masks(
+    device: &wgpu::Device,
+    size: (u32, u32),
+    layers: u32,
+) -> (wgpu::TextureView, Vec<wgpu::TextureView>) {
+    let texture = light_target(
+        device,
+        "shadow mask array",
+        size,
+        layers,
+        SHADOW_MASK_FORMAT,
+        wgpu::TextureUsages::empty(),
+    );
+    let view = |dimension, base_array_layer, array_layer_count| {
+        texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(dimension),
+            base_array_layer,
+            array_layer_count: Some(array_layer_count),
+            ..Default::default()
         })
     };
     (
-        // Readable (tests / debug capture) like the composited target.
-        target(
-            "light accumulation target",
-            ACCUM_FORMAT,
-            wgpu::TextureUsages::COPY_SRC,
-        ),
-        target(
-            "shadow mask target",
-            SHADOW_MASK_FORMAT,
-            wgpu::TextureUsages::empty(),
-        )
-        .create_view(&wgpu::TextureViewDescriptor::default()),
+        view(wgpu::TextureViewDimension::D2Array, 0, layers),
+        (0..layers)
+            .map(|layer| view(wgpu::TextureViewDimension::D2, layer, 1))
+            .collect(),
     )
 }
 
@@ -546,10 +596,24 @@ impl LightPass {
             count: None,
         };
 
-        // Group 0 (light pass): uniform + the three screen-space inputs.
+        // Group 0 (light pass): uniform + the three screen-space inputs,
+        // the last the shadow-mask array.
+        let shadow_masks_entry = wgpu::BindGroupLayoutEntry {
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            ..tex_entry(3)
+        };
         let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("light frame bgl"),
-            entries: &[uniform_entry, tex_entry(1), tex_entry(2), tex_entry(3)],
+            entries: &[
+                uniform_entry,
+                tex_entry(1),
+                tex_entry(2),
+                shadow_masks_entry,
+            ],
         });
 
         // Group 0 (shadow pass): the uniform alone — the shadow mask is this
@@ -669,37 +733,47 @@ impl LightPass {
             bind_group_layouts: &[Some(&shadow_bgl)],
             immediate_size: 0,
         });
-        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("shadow mask pipeline"),
-            layout: Some(&shadow_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_shadow"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<ShadowVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x2],
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_shadow"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: SHADOW_MASK_FORMAT,
-                    blend: None, // shadow fragments overwrite with 0
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
+        let channels = [
+            wgpu::ColorWrites::RED,
+            wgpu::ColorWrites::GREEN,
+            wgpu::ColorWrites::BLUE,
+            wgpu::ColorWrites::ALPHA,
+        ];
+        let shadow_pipelines = channels.map(|channel| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("shadow mask pipeline"),
+                layout: Some(&shadow_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_shadow"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: size_of::<ShadowVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+                    })],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_shadow"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: SHADOW_MASK_FORMAT,
+                        blend: None, // shadow fragments overwrite with 0
+                        // Only this light's mask: its layer's other channels
+                        // belong to other lights.
+                        write_mask: channel,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
         });
 
         let shadow_capacity =
@@ -714,7 +788,7 @@ impl LightPass {
         Self {
             targets: None,
             light_pipeline,
-            shadow_pipeline,
+            shadow_pipelines,
             uniform,
             frame_bgl,
             shadow_bind_group,
@@ -724,12 +798,14 @@ impl LightPass {
             analytic_bind_group,
             shadow_vb,
             shadow_capacity,
+            shadow_layers: 1,
             verts: Vec::new(),
             plan: Vec::new(),
+            bounds: Vec::new(),
         }
     }
 
-    /// Create the size-dependent targets (accumulation + shadow mask) at
+    /// Create the size-dependent targets (accumulation + shadow masks) at
     /// `width × height`, replacing any earlier ones, and bind them with the
     /// caller's scene-pass MRT views (`normal_view`/`mask_view`, the same
     /// size). Pipelines, cookies, and buffers survive.
@@ -741,21 +817,57 @@ impl LightPass {
         width: u32,
         height: u32,
     ) {
-        let (accum_texture, shadow_mask_view) = light_targets(device, width, height);
+        let size = (width, height);
+        // Readable (tests / debug capture) like the composited target.
+        let accum_texture = light_target(
+            device,
+            "light accumulation target",
+            size,
+            1,
+            ACCUM_FORMAT,
+            wgpu::TextureUsages::COPY_SRC,
+        );
+        let (shadow_array, shadow_layers) = shadow_masks(device, size, self.shadow_layers);
         let frame_bind_group = frame_bind_group(
             device,
             &self.frame_bgl,
             &self.uniform,
             normal_view,
             mask_view,
-            &shadow_mask_view,
+            &shadow_array,
         );
         self.targets = Some(LightTargets {
+            size,
             accum_view: accum_texture.create_view(&wgpu::TextureViewDescriptor::default()),
             accum_texture,
-            shadow_mask_view,
+            shadow_layers,
+            normal_view: normal_view.clone(),
+            mask_view: mask_view.clone(),
             frame_bind_group,
         });
+    }
+
+    /// Give the shadow-mask array a layer per four of `shadowed` lights.
+    /// It only grows: a frame with more shadowed lights than any before it
+    /// replaces the array, and later frames reuse it.
+    fn reserve_shadow_masks(&mut self, device: &wgpu::Device, shadowed: usize) {
+        let layers = shadowed.div_ceil(SHADOW_LIGHTS_PER_LAYER) as u32;
+        if layers <= self.shadow_layers {
+            return;
+        }
+        self.shadow_layers = layers;
+        if let Some(targets) = &mut self.targets {
+            let (shadow_array, shadow_layers) = shadow_masks(device, targets.size, layers);
+            targets.frame_bind_group = frame_bind_group(
+                device,
+                &self.frame_bgl,
+                &self.uniform,
+                &targets.normal_view,
+                &targets.mask_view,
+                &shadow_array,
+            );
+            targets.shadow_layers = shadow_layers;
+        }
     }
 
     /// The light-accumulation target view (the composite pass samples it),
@@ -849,6 +961,7 @@ impl LightPass {
     ) {
         self.plan.clear();
         self.verts.clear();
+        self.bounds.clear();
         let max_vertices = max_shadow_vertices(device.limits().max_buffer_size);
 
         // The world rectangle the camera shows (ortho: unproject the corners
@@ -906,11 +1019,17 @@ impl LightPass {
                 }
 
                 let shadow = if light.shadows && shadow_count < MAX_SHADOW_LIGHTS && !shadow_full {
+                    if self.bounds.is_empty() {
+                        self.bounds
+                            .extend(frame.occluders.iter().map(|poly| occluder_bounds(poly)));
+                    }
+                    let bounds = &self.bounds;
                     let start = self.verts.len() as u32;
                     shadow_full = shadow_triangles_limited(
                         light.pos,
                         half,
                         &frame.occluders,
+                        |occluder| bounds[occluder],
                         // Always extrude past the footprint: an analytic
                         // radius is caller-chosen and may exceed SHADOW_FAR
                         // (in the camera's units).
@@ -920,6 +1039,8 @@ impl LightPass {
                     );
                     let end = self.verts.len() as u32;
                     if end > start {
+                        // Now the light's mask slot + 1, as the shader
+                        // reads it.
                         shadow_count += 1;
                         Some(start..end)
                     } else {
@@ -938,7 +1059,11 @@ impl LightPass {
                     color_energy: [light.color[0], light.color[1], light.color[2], light.energy],
                     params: [
                         light.height,
-                        if shadow.is_some() { 1.0 } else { 0.0 },
+                        if shadow.is_some() {
+                            shadow_count as f32
+                        } else {
+                            0.0
+                        },
                         radius,
                         falloff,
                     ],
@@ -963,6 +1088,7 @@ impl LightPass {
             lights: raw,
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&[uniform]));
+        self.reserve_shadow_masks(device, shadow_count);
 
         if !self.verts.is_empty() {
             let needed = self.verts.len() as u64;
@@ -994,24 +1120,30 @@ impl LightPass {
         self.shadow_capacity
     }
 
-    /// Encode the light passes planned by [`prepare`](Self::prepare):
-    /// clear the accumulation target and add every unshadowed light, then per
-    /// shadowed light re-render the shared shadow mask and add the light.
+    /// Encode the light passes planned by [`prepare`](Self::prepare): a
+    /// mask pass per four shadowed lights, each light's shadow geometry
+    /// written to its own channel of the layer, then one pass that clears
+    /// the accumulation target and adds every light.
     /// Encodes nothing before [`set_targets`](Self::set_targets).
     pub fn run(&self, encoder: &mut wgpu::CommandEncoder) {
         let Some(targets) = &self.targets else {
             return;
         };
-        // --- Clear + all unshadowed lights in one pass.
-        {
+        // --- Shadow masks: a layer per pass, a channel per light.
+        let shadows = || self.plan.iter().filter_map(|draw| draw.shadow.as_ref());
+        for (layer, view) in targets.shadow_layers.iter().enumerate() {
+            let first = layer * SHADOW_LIGHTS_PER_LAYER;
+            if shadows().nth(first).is_none() {
+                break;
+            }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("light accumulation pass"),
+                label: Some("shadow mask pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.accum_view,
+                    view,
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1020,58 +1152,36 @@ impl LightPass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.light_pipeline);
-            pass.set_bind_group(0, &targets.frame_bind_group, &[]);
-            for draw in self.plan.iter().filter(|d| d.shadow.is_none()) {
-                pass.set_bind_group(1, self.cookie_bind_group_for(draw), &[]);
-                pass.draw(0..6, draw.index..draw.index + 1);
+            pass.set_bind_group(0, &self.shadow_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.shadow_vb.slice(..));
+            let layer_shadows = shadows().skip(first).take(SHADOW_LIGHTS_PER_LAYER);
+            for (pipeline, range) in self.shadow_pipelines.iter().zip(layer_shadows) {
+                pass.set_pipeline(pipeline);
+                pass.draw(range.clone(), 0..1);
             }
         }
 
-        // --- Shadowed lights: shadow mask pass + additive light pass each.
-        for draw in &self.plan {
-            let Some(range) = &draw.shadow else { continue };
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("shadow mask pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &targets.shadow_mask_view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&self.shadow_pipeline);
-                pass.set_bind_group(0, &self.shadow_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.shadow_vb.slice(..));
-                pass.draw(range.clone(), 0..1);
-            }
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("shadowed light pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &targets.accum_view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&self.light_pipeline);
-                pass.set_bind_group(0, &targets.frame_bind_group, &[]);
+        // --- Clear + every light, the unshadowed first.
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("light accumulation pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &targets.accum_view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.light_pipeline);
+        pass.set_bind_group(0, &targets.frame_bind_group, &[]);
+        for shadowed in [false, true] {
+            for draw in self.plan.iter().filter(|d| d.shadow.is_some() == shadowed) {
                 pass.set_bind_group(1, self.cookie_bind_group_for(draw), &[]);
                 pass.draw(0..6, draw.index..draw.index + 1);
             }
@@ -1384,6 +1494,77 @@ mod gpu_tests {
             .unwrap();
         if let Some(error) = pollster::block_on(validation.pop()) {
             panic!("{error}");
+        }
+    }
+
+    /// #1063: shadowed lights share mask passes four to a layer, one
+    /// channel each, and every light reads its own mask. Five lights left of
+    /// a wall and one right of it each cast a different shadow, so a frame
+    /// of the first four (one layer), and then of all six (a second layer,
+    /// added to a pass that has drawn), accumulate what the lights
+    /// accumulate one at a time, each then alone on the first channel.
+    #[test]
+    fn shadowed_lights_sharing_mask_layers_keep_their_own_shadows() {
+        let Some(mut rig) = rig() else { return };
+        let light = |x: f32, y: f32| PointLight {
+            shadows: true,
+            energy: 0.25,
+            ..PointLight::analytic(Vec2::new(x, y), 90.0, 0.0)
+        };
+        let lights = vec![
+            light(8.5, 6.5),
+            light(8.5, 18.5),
+            light(8.5, 30.5),
+            light(8.5, 42.5),
+            light(8.5, 54.5),
+            light(56.5, 32.5),
+        ];
+        let frame = |lights: &[PointLight]| LightFrame {
+            lights: lights.to_vec(),
+            occluders: vec![vec![
+                Vec2::new(31.0, 24.0),
+                Vec2::new(33.0, 24.0),
+                Vec2::new(33.0, 40.0),
+                Vec2::new(31.0, 40.0),
+            ]],
+            ..LightFrame::default()
+        };
+        let four = rig.render(&frame(&lights[..4]));
+        let six = rig.render(&frame(&lights));
+        let alone: Vec<Vec<f32>> = lights
+            .iter()
+            .map(|light| rig.render(&frame(std::slice::from_ref(light))))
+            .collect();
+
+        // Each light is blocked somewhere and lights elsewhere, and no two
+        // are blocked over the same pixels: a light reading another's mask
+        // would change the sum.
+        let shadowed: Vec<Vec<bool>> = alone
+            .iter()
+            .map(|px| px.chunks_exact(4).map(|p| p[0] == 0.0).collect())
+            .collect();
+        for (i, shadow) in shadowed.iter().enumerate() {
+            assert!(shadow.contains(&true), "light {i} casts no shadow");
+            assert!(shadow.contains(&false), "light {i} lights nothing");
+            for (j, other) in shadowed.iter().enumerate().skip(i + 1) {
+                assert_ne!(shadow, other, "lights {i} and {j} cast the same shadow");
+            }
+        }
+
+        // Half-float accumulation rounds each of up to six additions to
+        // about 0.001 at these sums (at most 1.5).
+        let tolerance = 0.01;
+        for (picture, count) in [(&four, 4), (&six, 6)] {
+            // Color only: alpha is the clear's, whatever the lights.
+            for (i, got) in picture.iter().enumerate().filter(|(i, _)| i % 4 != 3) {
+                let expected: f32 = alone[..count].iter().map(|px| px[i]).sum();
+                assert!(
+                    (got - expected).abs() <= tolerance,
+                    "{count} lights, pixel {} channel {}: {got} vs {expected}",
+                    i / 4,
+                    i % 4
+                );
+            }
         }
     }
 

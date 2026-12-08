@@ -41,16 +41,37 @@ pub fn shadow_triangles(
     far: f32,
     out: &mut Vec<[f32; 2]>,
 ) {
-    shadow_triangles_limited(light_pos, half_extent, occluders, far, out, u64::MAX);
+    shadow_triangles_limited(
+        light_pos,
+        half_extent,
+        occluders,
+        |i| occluder_bounds(&occluders[i]),
+        far,
+        out,
+        u64::MAX,
+    );
+}
+
+/// An occluder polygon's bounding box `(min, max)`; `None` for one with no
+/// edge (fewer than two points), which casts nothing.
+pub(super) fn occluder_bounds(poly: &[Vec2]) -> Option<(Vec2, Vec2)> {
+    let (first, rest) = poly.split_first().filter(|(_, rest)| !rest.is_empty())?;
+    Some(
+        rest.iter()
+            .fold((*first, *first), |(min, max), p| (min.min(*p), max.max(*p))),
+    )
 }
 
 /// Append complete edge extrusions until the frame-wide vertex budget is full.
 /// Stop at the first edge that does not fit; never emit a partial quad/pentagon.
 /// Return true on exhaustion so later lights also drop their geometry.
+/// `bounds(i)` is [`occluder_bounds`] of `occluders[i]`: a frame computes
+/// them once for all its lights.
 pub(super) fn shadow_triangles_limited(
     light_pos: Vec2,
     half_extent: Vec2,
     occluders: &[Vec<Vec2>],
+    bounds: impl Fn(usize) -> Option<(Vec2, Vec2)>,
     far: f32,
     out: &mut Vec<[f32; 2]>,
     max_vertices: u64,
@@ -60,17 +81,11 @@ pub(super) fn shadow_triangles_limited(
     }
     let range_min = light_pos - half_extent;
     let range_max = light_pos + half_extent;
-    for poly in occluders {
-        if poly.len() < 2 {
+    for (index, poly) in occluders.iter().enumerate() {
+        let Some((min, max)) = bounds(index) else {
             continue;
-        }
+        };
         // AABB cull against the light footprint.
-        let mut min = poly[0];
-        let mut max = poly[0];
-        for p in &poly[1..] {
-            min = min.min(*p);
-            max = max.max(*p);
-        }
         if min.x > range_max.x || max.x < range_min.x || min.y > range_max.y || max.y < range_min.y
         {
             continue;
@@ -141,6 +156,27 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test;
 
     // --- shadow extrusion -----------------------------------------------------
+
+    /// [`shadow_triangles_limited`] over occluders whose bounds nothing has
+    /// computed yet.
+    fn limited(
+        light_pos: Vec2,
+        half_extent: Vec2,
+        occluders: &[Vec<Vec2>],
+        far: f32,
+        out: &mut Vec<[f32; 2]>,
+        max_vertices: u64,
+    ) -> bool {
+        shadow_triangles_limited(
+            light_pos,
+            half_extent,
+            occluders,
+            |i| occluder_bounds(&occluders[i]),
+            far,
+            out,
+            max_vertices,
+        )
+    }
 
     fn square() -> Vec<Vec2> {
         vec![
@@ -306,7 +342,7 @@ mod tests {
                 let byte_limit = (retained + spare) * 8 + 3;
                 let budget = max_shadow_vertices(byte_limit);
                 let mut verts = Vec::new();
-                assert!(shadow_triangles_limited(
+                assert!(limited(
                     Vec2::ZERO,
                     Vec2::splat(100.0),
                     std::slice::from_ref(&wall),
@@ -328,7 +364,7 @@ mod tests {
         // Accumulation across lights consumes the same remaining budget.
         let mut verts = Vec::new();
         let budget = max_shadow_vertices(14 * 8);
-        assert!(!shadow_triangles_limited(
+        assert!(!limited(
             Vec2::ZERO,
             Vec2::splat(100.0),
             &[vec![Vec2::new(2.0, -0.5), Vec2::new(2.0, 0.5)]],
@@ -336,7 +372,7 @@ mod tests {
             &mut verts,
             budget,
         ));
-        assert!(shadow_triangles_limited(
+        assert!(limited(
             Vec2::ZERO,
             Vec2::splat(100.0),
             &[vec![Vec2::new(-20.0, 2.0), Vec2::new(20.0, 2.0)]],

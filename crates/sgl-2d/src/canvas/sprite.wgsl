@@ -57,6 +57,15 @@
 // point samples and takes derivatives unconditionally (uniform control
 // flow) and only then selects, so textured instances are unchanged. On the
 // world channel a shape writes the flat normal and its light mask.
+//
+// Two more modes ride on shape.x for textured instances (sprite.rs
+// `MODE_UNDERLAY`, `MODE_SOLID`):
+// - shape.x = -1: the sprite is composited over an **underlay**, the alpha
+//   of the page `shape.yz` (page UV) away from each sample, tinted
+//   `border_color`. One quad then draws what two stacked sprites would: a
+//   glyph over its baked outline. The underlay writes the flat normal.
+// - shape.x = -2: the page texel is replaced by opaque white, so the
+//   instance is its color alone and may be drawn with any page bound.
 
 struct Camera {
     view_proj: mat4x4<f32>,
@@ -96,9 +105,10 @@ struct InstanceInput {
     @location(6) color: vec4<f32>,
     // rgb = light-mask layer bits (1/2/4), w = has-normal-map flag (R-6).
     @location(7) misc: vec4<f32>,
-    // Shape instances: half size, radius, border (zero for sprites).
+    // x > 0: a shape's half size, radius, border. x = 0: a sprite. x = -1:
+    // a sprite over an underlay yz away in page UV. x = -2: a flat quad.
     @location(8) shape: vec4<f32>,
-    // Shape border RGBA (straight alpha).
+    // Shape border or underlay RGBA (straight alpha).
     @location(9) border_color: vec4<f32>,
     // Where the normal map's +X (xy) and +Y (zw) point on the screen,
     // y-down: unit vectors (sprite.rs `normal_axes`).
@@ -174,6 +184,25 @@ fn shape_rgba(in: VertexOutput) -> vec4<f32> {
     return mix(edge, fill, inner) * outer;
 }
 
+// The page texel of a textured instance: opaque white for a flat quad
+// (shape.x = -2), which then never depends on the bound page.
+fn sprite_texel(in: VertexOutput, sampled: vec4<f32>) -> vec4<f32> {
+    return select(sampled, vec4<f32>(1.0), in.shape.x == -2.0);
+}
+
+// The premultiplied underlay of an instance with shape.x = -1 at page UV
+// `uv`: its color through the alpha of the texel shape.yz away. Zero for
+// every other instance. The sample names its level, so it may sit in a
+// branch and costs other instances nothing.
+fn underlay_rgba(in: VertexOutput, uv: vec2<f32>) -> vec4<f32> {
+    if in.shape.x != -1.0 {
+        return vec4<f32>(0.0);
+    }
+    let a = textureSampleLevel(page_tex, page_samp, uv + in.shape.yz, 0.0).a
+        * in.border_color.a;
+    return vec4<f32>(in.border_color.rgb * a, a);
+}
+
 // IEC 61966-2-1 decode and encode (the functions the letterbox blit and
 // composite use).
 fn srgb_to_linear3(c: vec3<f32>) -> vec3<f32> {
@@ -197,13 +226,16 @@ fn unpremultiply(c: vec4<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    var texel = textureSample(page_tex, page_samp, page_uv(in));
+    let uv = page_uv(in);
+    var texel = sprite_texel(in, textureSample(page_tex, page_samp, uv));
     let shape = shape_rgba(in);
     if PAGE_LINEAR {
         texel = vec4<f32>(linear_to_srgb3(unpremultiply(texel)) * texel.a, texel.a);
     }
-    // The straight-alpha modulate over the premultiplied texel.
-    let sprite = vec4<f32>(texel.rgb * in.color.rgb * in.color.a, texel.a * in.color.a);
+    // The straight-alpha modulate over the premultiplied texel, over the
+    // underlay where the instance has one.
+    var sprite = vec4<f32>(texel.rgb * in.color.rgb * in.color.a, texel.a * in.color.a);
+    sprite += (1.0 - sprite.a) * underlay_rgba(in, uv);
     var out = select(sprite, shape, in.shape.x > 0.0);
     if TARGET_SRGB {
         out = vec4<f32>(srgb_to_linear3(unpremultiply(out)) * out.a, out.a);
@@ -257,10 +289,17 @@ fn shape_scene_output(in: VertexOutput, rgba: vec4<f32>) -> SceneOutput {
 @fragment
 fn fs_scene(in: VertexOutput) -> SceneOutput {
     let uv = page_uv(in);
-    let out = scene_output(in, uv, textureSample(page_tex, page_samp, uv));
+    let texel = sprite_texel(in, textureSample(page_tex, page_samp, uv));
+    var out = scene_output(in, uv, texel);
     let shape = shape_rgba(in);
     if in.shape.x > 0.0 {
         return shape_scene_output(in, shape);
     }
+    // The underlay shows through what the sprite leaves uncovered, with
+    // the flat normal and the instance's light layers.
+    let under = (1.0 - out.albedo.a) * underlay_rgba(in, uv);
+    out.albedo += under;
+    out.normal += vec4<f32>(vec3<f32>(0.5, 0.5, 1.0) * under.a, under.a);
+    out.mask += vec4<f32>(in.misc.rgb * under.a, 0.0);
     return out;
 }

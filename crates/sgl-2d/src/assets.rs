@@ -177,6 +177,12 @@ impl<T> Handle<T> {
             _marker: PhantomData,
         }
     }
+
+    /// The asset's slot in its [`Assets`]: dense from zero, so a renderer
+    /// can index a table with it instead of hashing the handle.
+    pub(crate) fn index(self) -> usize {
+        self.index
+    }
 }
 
 /// A path-keyed cache of assets of type `T`.
