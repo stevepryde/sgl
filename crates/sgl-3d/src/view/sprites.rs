@@ -4,12 +4,22 @@
 //! `Transparent3d` key places a mesh (crates/bevy_core_pipeline/src/
 //! core_3d/mod.rs; MIT OR Apache-2.0). Built in prepare, beside the blended
 //! list, which it splits where a blended batch stands (`blended_depths`).
+//! A batch kept its size on screen (`SpriteSizing::Fixed`) is listed where
+//! its sprites' positions, grown by the most the view can size them, meet
+//! the clip volume (`fixed_seen`, D-174).
 use super::ViewData;
 use super::culling::clip_intersects;
 use crate::Scene;
 use crate::content::identity::{Identity, SpriteBatchId};
 use crate::content::sprite::SpriteBlend;
+use crate::scene::sprites::Anchors;
+use crate::shading::uniforms::ViewUniform;
 use glam::{Mat4, Vec3};
+
+/// What `fixed_seen` widens the view's image by on each side, in NDC,
+/// beyond its bound: room for the rounding of the positions' projection,
+/// which the bound takes as exact.
+const FIXED_SLACK: f32 = 0.01;
 
 /// One batch the camera draws.
 #[derive(Clone, Copy, Debug)]
@@ -47,8 +57,8 @@ pub(crate) enum Mark {
 
 impl SpriteList {
     /// Replaces the list with the batches of `scene` that have sprites and
-    /// that `view`'s clip volume meets; a batch kept its size on screen is
-    /// always listed, its reach unknown until a view sizes it.
+    /// that `view`'s clip volume meets; a batch kept its size on screen by
+    /// the reach this view gives its sprites (`fixed_seen`).
     pub fn build(&mut self, scene: &Scene, view: &ViewData) {
         self.batches.clear();
         self.footprints.clear();
@@ -78,17 +88,13 @@ impl SpriteList {
             if batch.sprites().is_empty() || batch.group().is_none() {
                 continue;
             }
-            let centre = match batch.bounds() {
-                Some(bounds) if !clip_intersects(bounds, clip_from_world) => continue,
-                Some([min, max]) => (min + max) * 0.5,
-                None => {
-                    batch
-                        .sprites()
-                        .iter()
-                        .map(|sprite| sprite.position)
-                        .sum::<Vec3>()
-                        / batch.sprites().len() as f32
-                }
+            let centre = match (batch.bounds(), batch.anchors()) {
+                (Some(bounds), _) if !clip_intersects(bounds, clip_from_world) => continue,
+                (Some([min, max]), _) => (min + max) * 0.5,
+                (None, Some(anchors)) if !fixed_seen(&anchors, &view.uniform) => continue,
+                (None, Some(anchors)) => anchors.centre,
+                // A batch with sprites has one or the other.
+                (None, None) => continue,
             };
             self.batches.push(ListedBatch {
                 id,
@@ -129,4 +135,78 @@ impl SpriteList {
     pub fn blended_depths(&self) -> &[f32] {
         &self.depths
     }
+}
+
+/// Whether a sprite of a batch kept its size on screen, standing in
+/// `anchors`, may show in the view of `uniform`: false only where no
+/// position in the box can put a corner in the clip volume.
+///
+/// Under an orthographic projection such a sprite has its size in metres
+/// (sprite.wgsl's `sprite_corner`), so the box grown by the reach is the
+/// test's. Under a perspective one a sprite at view depth d > 0 spans at
+/// most `reach`·d from its position, across the view and, axis-locked,
+/// along it, and one at or behind the eye has no size. A corner that
+/// shows lies at a depth d' <= d(1 + reach) with |x'| <= (1 + o)·d'/|P00|,
+/// o the projection's offset from its axis (TAA's jitter with it), and
+/// its position within reach·d of it, so the position's NDC x is at most
+/// (1 + o)(1 + reach) + |P00|·reach + o from the axis, and likewise in y.
+/// The box is tested against those four planes and the eye's, all linear
+/// in the position, as `clip_intersects` tests a box. A projection of any
+/// other form than a perspective one's (a sheared or mirrored-depth one a
+/// game built) lists the batch, as every such batch was.
+fn fixed_seen(anchors: &Anchors, uniform: &ViewUniform) -> bool {
+    let clip_from_world = Mat4::from_cols_array_2d(&uniform.view_projection);
+    let projection = Mat4::from_cols_array_2d(&uniform.projection);
+    let [min, max] = anchors.bounds;
+    let reach = anchors.reach;
+    if projection.z_axis.w == 0. {
+        return clip_intersects([min - reach, max + reach], clip_from_world);
+    }
+    let (x, y, z, w) = (
+        projection.x_axis,
+        projection.y_axis,
+        projection.z_axis,
+        projection.w_axis,
+    );
+    let perspective = x.y == 0.
+        && x.w == 0.
+        && y.x == 0.
+        && y.w == 0.
+        && z.w == -1.
+        && w.x == 0.
+        && w.y == 0.
+        && w.w == 0.;
+    if !perspective || !reach.is_finite() {
+        return true;
+    }
+    // The widest NDC a position may have on each axis.
+    let widest = |scale: f32, offset: f32, jitter: f32| {
+        let offset = offset.abs() + 2. * jitter.abs();
+        (1. + offset) * (1. + reach) + scale.abs() * reach + offset + FIXED_SLACK
+    };
+    let wide = [
+        widest(x.x, z.x, uniform.jitter[0]),
+        widest(y.y, z.y, uniform.jitter[1]),
+    ];
+    let mut outside = [true; 5];
+    for corner in 0..8 {
+        let p = Vec3::new(
+            [min, max][corner & 1].x,
+            [min, max][(corner >> 1) & 1].y,
+            [min, max][(corner >> 2) & 1].z,
+        );
+        let c = clip_from_world * p.extend(1.);
+        let planes = [
+            c.x + wide[0] * c.w,
+            wide[0] * c.w - c.x,
+            c.y + wide[1] * c.w,
+            wide[1] * c.w - c.y,
+        ];
+        for (out, plane) in outside.iter_mut().zip(planes) {
+            *out &= plane < 0.;
+        }
+        // No size at or behind the eye.
+        outside[4] &= c.w <= 0.;
+    }
+    !outside.into_iter().any(|out| out)
 }

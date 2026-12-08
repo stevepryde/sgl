@@ -545,7 +545,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "opaque lighting",
         "temporal composition",
         "transmission copy",
-        "blended",
+        "transparent",
         "TAA motion reach",
         "TAA",
     ] {

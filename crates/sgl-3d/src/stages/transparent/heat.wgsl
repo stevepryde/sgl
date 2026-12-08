@@ -1,5 +1,9 @@
 // Sousa, GPU Gems 2 §19.1 snapshot/offset; §19.2 rejection with opaque depth
 // replacing the alpha mask. Every contributing bilinear tap is checked.
+// The snapshot (`source`) holds this frame's colour wherever a fragment
+// reads it, its own pixel and its taps, and nothing current beyond: the
+// pass copies what the heat can reach and the scissor keeps its fragments
+// there (stages/transparent/heat.rs, `reach`).
 // Bilinear interpolation has two taps per axis, four total across these nested loops (AR-12).
 const HEAT_TAPS_PER_AXIS:i32=2;
 struct View {

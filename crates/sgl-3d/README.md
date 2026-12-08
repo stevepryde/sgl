@@ -3463,10 +3463,11 @@ stage (each stage's documentation lists its own), are:
   `SSR` passes (named after DiligentFX's debug groups), Velvet's `Godot SSR`
   passes, `world reflection classify`, `world reflection rays`,
   `world reflection denoise` and `reflection composition`;
-- transparent: `receivers` (the receiver pass, after opaque); `blended`
-  (blended surfaces) and `transparent` (additive effects and mist), each
-  drawn into the reflection input while screen-space reflections run and onto
-  the composed frame; and `heat distortion`;
+- transparent: `receivers` (the receiver pass, after opaque);
+  `transparent` (masked sprites' colour, blended surfaces and sprites,
+  additive effects and mist, one pass), drawn into the reflection input
+  while screen-space reflections run and onto the composed frame;
+  `transmission copy`, in a frame that makes it; and `heat distortion`;
 - exposure: `exposure`, while automatic;
 - antialiasing: `TAA` or `FSR3` (all passes of the upscaler);
 - depth of field: `depth of field`;

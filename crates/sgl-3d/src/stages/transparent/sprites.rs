@@ -3,9 +3,10 @@
 //! item 7), their colour at that depth and the blended batches' among the
 //! blended surfaces (item 9), each one instanced draw. Each view orders a
 //! blended batch's sprites back to front along the batch's facing normal
-//! and uploads that order only when the batch or the view's eye or facing
-//! changed. Nothing runs, and nothing is created, in a frame without
-//! sprites; the pipelines are one program set in a `Compiled` slot (AR-13).
+//! and uploads that order only when the batch changed or the view's eye or
+//! facing moved by more than rounding (`super::steady`). Nothing runs, and
+//! nothing is created, in a frame without sprites; the pipelines are one
+//! program set in a `Compiled` slot (AR-13).
 use crate::content::identity::SpriteBatchId;
 use crate::content::sprite::{SpriteBlend, SpriteFacing};
 use crate::shading::gbuffer::{COLOR as HDR, DEPTH, MOTION};
@@ -258,13 +259,25 @@ struct Order {
 }
 
 /// What a batch's order follows: its revision, the view's facing normal
-/// and, where the order depends on it (`order_key`), the view's eye, bit
-/// for bit.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// and, where the order depends on it (`order_key`), the view's eye, as
+/// they were when it was sorted.
+#[derive(Clone, Copy)]
 struct OrderKey {
     revision: (u64, u64),
-    eye: [u32; 3],
-    normal: [u32; 3],
+    eye: [f32; 3],
+    normal: [f32; 3],
+}
+
+impl OrderKey {
+    /// Whether an order sorted for `self` serves `now`: the same sprites
+    /// and look, the eye and normal where they were but for rounding
+    /// (`super::steady`). The kept key is the one sorted for, so a slow
+    /// drift is followed once it passes that.
+    fn serves(&self, now: &Self) -> bool {
+        self.revision == now.revision
+            && super::steady(&self.eye, &now.eye)
+            && super::steady(&self.normal, &now.normal)
+    }
 }
 
 #[derive(Default)]
@@ -292,9 +305,10 @@ impl Sprites {
     }
 
     /// Orders each of the camera's blended batches back to front from its
-    /// eye, re-sorting and uploading only a batch whose sprites or look, or
-    /// the view's eye or facing normal, changed since this view last
-    /// ordered it, and forgets the orders of batches it no longer draws.
+    /// eye, re-sorting and uploading only a batch whose sprites or look
+    /// changed, or which the view's eye or facing normal moved from by more
+    /// than rounding, since this view last ordered it, and forgets the
+    /// orders of batches it no longer draws.
     pub fn order(&mut self, ctx: &FrameContext<'_>) {
         let listed = ctx.views.sprites.blended();
         self.orders
@@ -316,17 +330,13 @@ impl Sprites {
             let eye_matters = perspective && matches!(batch.look.facing, SpriteFacing::Axis(_));
             let key = OrderKey {
                 revision: batch.revision(),
-                eye: if eye_matters {
-                    eye.to_array().map(f32::to_bits)
-                } else {
-                    [0; 3]
-                },
-                normal: normal.to_array().map(f32::to_bits),
+                eye: if eye_matters { eye.to_array() } else { [0.; 3] },
+                normal: normal.to_array(),
             };
             if self
                 .orders
                 .get(&listed.id)
-                .is_some_and(|order| order.key == key)
+                .is_some_and(|order| order.key.serves(&key))
             {
                 continue;
             }
@@ -421,84 +431,62 @@ impl Sprites {
         true
     }
 
-    /// Frame item 9's masked colour: the camera's masked batches onto
-    /// `beauty` at the depth `encode_depth` wrote, tested and not written,
-    /// and onto the `temporal_masks` where the frame has them, which this
-    /// pass clears unless they were `cleared`: a changed batch's pixels, and
-    /// the quads of the last submitted frame's sprites of each batch the
-    /// view lists as a footprint. Returns whether it drew.
-    pub fn encode_masked(
-        &mut self,
-        ctx: &mut FrameContext<'_>,
-        beauty: &wgpu::TextureView,
-        temporal_masks: Option<&[wgpu::TextureView; 2]>,
-        cleared: bool,
-    ) -> bool {
-        let footprints = &ctx.views.sprites.footprints;
-        if ctx.views.sprites.masked().is_empty()
-            && (temporal_masks.is_none() || footprints.is_empty())
-        {
-            return false;
-        }
-        let Some(programs) = self.programs(ctx) else {
-            return false;
+    /// Whether Frame item 9's masked colour draws this frame
+    /// (`draw_masked`): the camera has masked batches, or footprints to
+    /// mark in a frame with the temporal masks (`masks`), and the programs
+    /// are ready, compiled here where a frame needs them (none in a
+    /// planning pass whose job is still queued).
+    pub fn ready_masked(&mut self, ctx: &FrameContext<'_>, masks: bool) -> bool {
+        let sprites = &ctx.views.sprites;
+        (!sprites.masked().is_empty() || (masks && !sprites.footprints.is_empty()))
+            && self.programs(ctx).is_some()
+    }
+
+    /// Frame item 9's masked colour, in the transparent stage's pass
+    /// `pass` onto its beauty: the camera's (`views`) masked batches at the
+    /// depth `encode_depth` wrote, tested and not written, and, where the
+    /// pass writes the temporal masks (`masks`), a changed batch's pixels
+    /// and the quads of the last submitted frame's sprites of each batch
+    /// the view lists as a footprint. Nothing unless `ready_masked` said
+    /// so.
+    pub fn draw_masked(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        scene: &crate::Scene,
+        views: &crate::view::FrameViews,
+        camera_unlit: &wgpu::BindGroup,
+        masks: bool,
+    ) {
+        let Some(programs) = self.programs.ready() else {
+            return;
         };
-        let load = |view, load: bool| {
-            Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: if load {
-                        wgpu::LoadOp::Load
-                    } else {
-                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-                    },
-                    store: wgpu::StoreOp::Store,
-                },
-            })
-        };
-        let (attachments, count) = super::with_masks(load(beauty, true), temporal_masks, |mask| {
-            load(mask, cleared)
-        });
-        let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("masked sprites"),
-            color_attachments: &attachments[..count],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &ctx.targets.depth,
-                depth_ops: None,
-                stencil_ops: None,
-            }),
-            timestamp_writes: ctx.timing.and_then(|t| t.render_pass("sprites")),
-            ..Default::default()
-        });
-        pass.set_bind_group(0, ctx.bindings.camera_unlit(), &[]);
-        for listed in ctx.views.sprites.masked() {
-            let marks = match temporal_masks {
-                None => Marks::None,
-                Some(_) if batch_changed(ctx.scene, listed) => Marks::Marked,
-                Some(_) => Marks::Unmarked,
+        pass.set_bind_group(0, camera_unlit, &[]);
+        for listed in views.sprites.masked() {
+            let marks = match masks {
+                false => Marks::None,
+                true if batch_changed(scene, listed) => Marks::Marked,
+                true => Marks::Unmarked,
             };
             pass.set_pipeline(&programs.masked[marks as usize]);
-            draw(&mut pass, ctx.scene, listed, None);
+            draw(pass, scene, listed, None);
         }
         // Where changed batches' sprites stood in the last submitted frame,
         // their cut-out texels included, whether or not the batch draws now
         // (cleared, or moved out of view), and what removed or restyled
         // batches drew: what they may have left.
-        if temporal_masks.is_some() {
+        if masks {
             pass.set_pipeline(&programs.footprint);
-            for mark in footprints {
+            for mark in &views.sprites.footprints {
                 let (group, count) = match *mark {
                     Mark::Previous(id) => {
-                        let batch = ctx.scene.sprites.batches.get(id);
+                        let batch = scene.sprites.batches.get(id);
                         let Some(previous) = batch.and_then(|batch| batch.previous()) else {
                             continue;
                         };
                         (previous.group, previous.count)
                     }
                     Mark::Departed(index) => {
-                        let (footprint, _) = &ctx.scene.sprites.departed[index];
+                        let (footprint, _) = &scene.sprites.departed[index];
                         (&footprint.group, footprint.count)
                     }
                 };
@@ -506,7 +494,6 @@ impl Sprites {
                 pass.draw(0..6, 0..count);
             }
         }
-        true
     }
 
     /// Whether the blended batches can be drawn this frame: the camera has

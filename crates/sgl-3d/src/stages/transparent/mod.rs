@@ -13,11 +13,12 @@ use crate::content::material::AlphaMode;
 use crate::scene::shaders::{ShadingChange, ShadingChanges};
 use crate::shading::bind::{self, BindingTier, BlendedTrace};
 use crate::view::FrameViews;
+use crate::view::bindings::FrameBindings;
 use crate::view::cached_group::CachedGroup;
 use crate::view::compile::{Compiled, Creator};
 use crate::view::effective::CompositeDraws;
 use crate::view::frame::FrameContext;
-use crate::view::pipelines::GeometryPass;
+use crate::view::pipelines::{GeometryPass, GeometryPipelines};
 use crate::view::targets::{SharedTargets, attachment};
 
 /// The beauty a transparent draw composes onto.
@@ -46,14 +47,17 @@ pub(crate) enum Beauty<'a> {
 /// blended materials whose shader reads its volume path, which both blended
 /// draws read; then masked sprites' colour, blended surfaces,
 /// transmissive ones among them, and blended sprite batches back to
-/// front, and additive glow and ground mist, drawn (`encode`) into the
-/// reflections' incident radiance while they trace it and onto the
-/// composite, each fogged from the frame's fog volume where it lies, then
-/// heat distortion (`encode_heat`). On a device of the Extended binding tier, in a frame
-/// whose blended list holds a transmissive material, the draw onto the
-/// composite first copies it with its mips (`transmission`), which the
-/// transmissive surfaces sample; elsewhere, and in the draw into the
-/// incident radiance, they blend the light behind them through. While the frame has the
+/// front, and additive glow and ground mist, drawn (`encode`) in one pass
+/// into the reflections' incident radiance while they trace it and in one
+/// onto the composite (D-174), each fogged from the frame's fog volume
+/// where it lies, then heat distortion (`encode_heat`), over the pixels
+/// its plumes reach alone. On a device of the Extended binding tier, in a
+/// frame whose blended list holds a transmissive material, the draw onto
+/// the composite copies it with its mips (`transmission`) after masked
+/// sprites' colour, which then has a pass of its own, and before the rest;
+/// the transmissive surfaces sample the copy. Elsewhere, and in the draw
+/// into the incident radiance, they blend the light behind them through.
+/// While the frame has the
 /// temporal masks and the scene
 /// holds an opaque or masked material whose shading may change where its
 /// geometry stands still (its normal layers move or it has a game's
@@ -91,12 +95,11 @@ pub(crate) enum Beauty<'a> {
 /// Honours: the receiver pass and volume paths (the effective
 /// configuration's), atmosphere (mist), heat distortion, the temporal masks,
 /// the effects and atmosphere diagnostics layers.
-/// Timing groups: `sprites` (masked sprites' depth and colour),
-/// `receivers`, `volume layers`, `temporal composition` (the
-/// moving opaque surfaces' mask and the instance footprints),
-/// `transmission copy`, `blended` (blended surfaces and blended sprites,
-/// both draws), `transparent` (glow and mist, both draws), `heat
-/// distortion`.
+/// Timing groups: `sprites` (masked sprites' depth), `receivers`,
+/// `volume layers`, `temporal composition` (the moving opaque surfaces'
+/// mask and the instance footprints), `transmission copy`, `transparent`
+/// (masked sprites' colour, blended surfaces and sprites, glow and mist,
+/// both draws), `heat distortion`.
 /// History: none; the receiver pass rebuilds the surface, the volume layers
 /// are drawn from the frame's geometry and the copy is made again every
 /// frame they run.
@@ -275,14 +278,17 @@ impl Transparent {
         if ctx.effective.composite.mist {
             let mist = self.mist.get(ctx.compiler, "mist", || {
                 let unlit = ctx.bindings.unlit.clone();
-                move |creator: &Creator<'_>| mist::Mist::new(creator, &unlit)
+                let queue = ctx.queue.clone();
+                move |creator: &Creator<'_>| mist::Mist::new(creator, &queue, &unlit)
             });
             if let Some(mist) = mist {
+                let depth = ctx.targets.depth.texture();
                 mist.order(
                     ctx.device,
                     ctx.queue,
                     &ctx.scene.transient,
-                    &glam::Mat4::from_cols_array_2d(&ctx.values.view.view),
+                    ctx.values,
+                    [depth.width(), depth.height()],
                 );
             }
         }
@@ -309,7 +315,11 @@ impl Transparent {
         self.volumes.release();
     }
 
-    /// Blended surfaces, glow and mist onto `beauty`.
+    /// Masked sprites' colour, blended surfaces and sprites, glow and mist
+    /// onto `beauty`, in one pass (`begin`), since all write the same
+    /// attachments and test the same depth; in two where the draw copies
+    /// the composed frame for transmission, which masked sprites' colour
+    /// precedes and the rest follows.
     pub fn encode(&mut self, ctx: &mut FrameContext<'_>, beauty: Beauty<'_>) {
         let targets: &SharedTargets = ctx.targets;
         // The draw's slot in `blended`, and the method's result it composes.
@@ -327,8 +337,8 @@ impl Transparent {
         }
         // The first pass that writes the temporal masks clears them: the
         // temporal composition's where the view's frame marks a surface
-        // whose shading changes or a footprint, else the blended surfaces',
-        // else the additive effects'.
+        // whose shading changes or a footprint, else the first pass onto
+        // the beauty.
         let composite = ctx.effective.composite;
         let composition =
             temporal_masks.filter(|_| composite.moving_surfaces || composite.footprints);
@@ -336,54 +346,63 @@ impl Transparent {
             self.encode_composition(ctx, masks);
         }
         let mut cleared = composition.is_some();
-        // Masked sprites' colour, at the depth their depth pass wrote, before
-        // the transmission copy, so transmissive surfaces show them.
-        cleared |= self
-            .sprites
-            .encode_masked(ctx, beauty, temporal_masks, cleared)
-            && temporal_masks.is_some();
+        let masks = temporal_masks.is_some();
+        // What the pass draws is made ready before it begins: the sprites'
+        // programs, the copy and the blended group, the glow's programs
+        // and group, and the mist, none where it does not draw, and in a
+        // planning pass while they are missing.
+        let mut masked = self.sprites.ready_masked(ctx, masks);
         let sprites = self.sprites.ready_blended(ctx);
-        if !ctx.views.blended.is_empty() || sprites {
-            // The copy of the composed frame, before anything is drawn onto
-            // it, where a transmissive surface shows.
-            let copy = (trace == 1
-                && self.tier == BindingTier::Extended
-                && ctx.views.blended.holds_transmissive(ctx.scene))
-            .then(|| {
-                let transmission = self.transmission.get(ctx.compiler, "transmission", || {
-                    transmission::Transmission::new
-                })?;
-                Some(
-                    transmission
-                        .encode(ctx.device, ctx.encoder, &targets.composite, ctx.timing)
-                        .clone(),
-                )
+        let surfaces = !ctx.views.blended.is_empty();
+        // The copy of the composed frame, where a transmissive surface
+        // shows, after masked sprites' colour, at the depth their depth
+        // pass wrote, so transmissive surfaces show them, and before
+        // anything else is drawn onto it.
+        let mut copy = None;
+        if trace == 1
+            && self.tier == BindingTier::Extended
+            && ctx.views.blended.holds_transmissive(ctx.scene)
+            && let Some(transmission) = self.transmission.get(ctx.compiler, "transmission", || {
+                transmission::Transmission::new
             })
-            .flatten();
-            let group = (!ctx.views.blended.is_empty()).then(|| {
-                Self::blended_group(
-                    ctx,
-                    &mut self.blended[trace],
-                    &self.no_reflections,
-                    (reflections, copy.as_ref(), self.volumes.held()),
-                    self.tier,
-                )
-                .clone()
-            });
-            Self::encode_blended(
-                ctx,
-                beauty,
-                temporal_masks,
-                cleared,
-                group.as_ref(),
-                &self.sprites,
+        {
+            if masked {
+                let mut pass = begin(
+                    ctx.encoder,
+                    ctx.timing,
+                    "masked sprites",
+                    (beauty, &targets.depth),
+                    temporal_masks,
+                    cleared,
+                );
+                self.sprites.draw_masked(
+                    &mut pass,
+                    ctx.scene,
+                    ctx.views,
+                    ctx.bindings.camera_unlit(),
+                    masks,
+                );
+                cleared = true;
+                masked = false;
+            }
+            copy = Some(
+                transmission
+                    .encode(ctx.device, ctx.encoder, &targets.composite, ctx.timing)
+                    .clone(),
             );
-            cleared = true;
         }
-        let draw = ctx.effective.composite.glow;
-        // The glow's programs, before its pass begins: none where it does
-        // not draw, and in a planning pass while they are missing.
-        let glow = draw
+        let group = surfaces.then(|| {
+            Self::blended_group(
+                ctx,
+                &mut self.blended[trace],
+                &self.no_reflections,
+                (reflections, copy.as_ref(), self.volumes.held()),
+                self.tier,
+            )
+            .clone()
+        });
+        let glow = composite
+            .glow
             .then(|| {
                 let effects = self.glow.get(ctx.compiler, "additive glow", || {
                     let unlit = ctx.bindings.unlit.clone();
@@ -395,46 +414,62 @@ impl Transparent {
                 Some((&*effects, &*group))
             })
             .flatten();
-        if draw || (temporal_masks.is_some() && !cleared) {
-            let (attachments, count) =
-                with_masks(loaded(attachment(beauty), true), temporal_masks, |mask| {
-                    loaded(attachment(mask), cleared)
-                });
-            let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("additive effects"),
-                color_attachments: &attachments[..count],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &targets.depth,
-                    depth_ops: None,
-                    stencil_ops: None,
-                }),
-                timestamp_writes: ctx.timing.and_then(|t| t.render_pass("transparent")),
-                ..Default::default()
-            });
-            if let Some((effects, depth_group)) = glow {
-                effects.draw(
-                    &mut pass,
-                    ctx.bindings.camera_unlit(),
-                    depth_group,
-                    &ctx.scene.transient,
-                    temporal_masks.is_some(),
-                );
-            }
+        // Ordered before drawing, but in a planning pass whose mist is
+        // still compiling.
+        let mist = composite
+            .mist
+            .then(|| self.mist.ready())
+            .flatten()
+            .filter(|mist| mist.shown());
+        // A frame with the temporal masks that nothing has cleared clears
+        // them here, whatever it draws.
+        if !(masked
+            || surfaces
+            || sprites
+            || composite.glow
+            || mist.is_some()
+            || (masks && !cleared))
+        {
+            return;
         }
-        if ctx.effective.composite.mist {
-            // Ordered before drawing, but in a planning pass whose mist is
-            // still compiling.
-            if let Some(mist) = self.mist.ready() {
-                mist.encode(
-                    ctx.encoder,
-                    ctx.bindings.camera_unlit(),
-                    beauty,
-                    &targets.depth,
-                    temporal_masks,
-                    ctx.timing,
-                    "transparent",
-                );
-            }
+        let mut pass = begin(
+            ctx.encoder,
+            ctx.timing,
+            "transparent draws",
+            (beauty, &targets.depth),
+            temporal_masks,
+            cleared,
+        );
+        if masked {
+            self.sprites.draw_masked(
+                &mut pass,
+                ctx.scene,
+                ctx.views,
+                ctx.bindings.camera_unlit(),
+                masks,
+            );
+        }
+        if surfaces || sprites {
+            Self::draw_blended(
+                (ctx.scene, ctx.views, &*ctx.bindings),
+                ctx.pipelines,
+                &mut pass,
+                masks,
+                group.as_ref(),
+                &self.sprites,
+            );
+        }
+        if let Some((effects, depth_group)) = glow {
+            effects.draw(
+                &mut pass,
+                ctx.bindings.camera_unlit(),
+                depth_group,
+                &ctx.scene.transient,
+                masks,
+            );
+        }
+        if let Some(mist) = mist {
+            mist.draw(&mut pass, ctx.bindings.camera_unlit(), masks);
         }
     }
 
@@ -481,21 +516,27 @@ impl Transparent {
         }
         let reflections = traced.map_or(no_reflections, |(_, view)| view);
         let texture = wgpu::BindingResource::TextureView;
-        let mut entries = vec![
-            (bind::blended::REFLECTIONS, texture(reflections)),
-            (bind::blended::SURFACE_DEPTH, texture(ctx.surface.depth)),
-            (bind::blended::TRACE, blended.trace.as_entire_binding()),
-        ];
+        // The group's entries on the stack, as many as the tier binds
+        // (AR-14).
+        let mut entries: [_; BLENDED_ENTRIES] = std::array::from_fn(|_| (0, texture(reflections)));
+        let mut len = 0;
+        let mut push = |binding, resource| {
+            entries[len] = (binding, resource);
+            len += 1;
+        };
+        push(bind::blended::REFLECTIONS, texture(reflections));
+        push(bind::blended::SURFACE_DEPTH, texture(ctx.surface.depth));
+        push(bind::blended::TRACE, blended.trace.as_entire_binding());
         if bind::blended::tier(bind::blended::TRANSMISSION) <= tier {
-            entries.push((
+            push(
                 bind::blended::TRANSMISSION,
                 texture(copy.unwrap_or(no_reflections)),
-            ));
+            );
         }
         // The opaque depth, which the draws test read-only, as the glow
         // samples it: a game's shader's scene depth (shader_scene_depth.wgsl).
         if bind::blended::tier(bind::blended::SCENE_DEPTH) <= tier {
-            entries.push((bind::blended::SCENE_DEPTH, texture(&ctx.targets.depth)));
+            push(bind::blended::SCENE_DEPTH, texture(&ctx.targets.depth));
         }
         // The volume layers a game's shader measures its path from
         // (shader_scene_depth.wgsl's scene_volume_path).
@@ -503,18 +544,16 @@ impl Transparent {
             let layer = |held: fn(&volumes::Layers) -> &wgpu::TextureView| {
                 texture(volumes.map_or(&ctx.targets.depth, held))
             };
-            entries.extend([
-                (bind::blended::VOLUME_ENTRY, layer(|layers| &layers.entry)),
-                (bind::blended::VOLUME_EXIT, layer(|layers| &layers.exit)),
-                (
-                    bind::blended::VOLUME_SECOND_EXIT,
-                    layer(|layers| &layers.second_exit),
-                ),
-            ]);
+            push(bind::blended::VOLUME_ENTRY, layer(|layers| &layers.entry));
+            push(bind::blended::VOLUME_EXIT, layer(|layers| &layers.exit));
+            push(
+                bind::blended::VOLUME_SECOND_EXIT,
+                layer(|layers| &layers.second_exit),
+            );
         }
         blended
             .group
-            .get(ctx.device, "blended reflections", &entries)
+            .get(ctx.device, "blended reflections", &entries[..len])
     }
 
     /// The temporal `masks`, cleared, with the camera's opaque and masked
@@ -589,70 +628,41 @@ impl Transparent {
         ctx.views.camera.recorded_since(started);
     }
 
-    /// The camera's blended surfaces and blended sprite batches onto
-    /// `beauty`, back to front, tested against the opaque depth without
-    /// writing it, the surfaces with their group 3 `group` (none while the
-    /// list is empty), each sprite batch between the surfaces farther and
-    /// nearer than it (`DrawList::batches_before`), and onto the
-    /// `temporal_masks`, which this pass clears unless they were `cleared`.
-    fn encode_blended(
-        ctx: &mut FrameContext<'_>,
-        beauty: &wgpu::TextureView,
-        temporal_masks: Option<&[wgpu::TextureView; 2]>,
-        cleared: bool,
+    /// The camera's blended surfaces and blended sprite batches, in the
+    /// stage's pass `pass` onto its beauty, back to front, tested against
+    /// the opaque depth without writing it, the surfaces with their group 3
+    /// `group` (none while the list is empty), each sprite batch between
+    /// the surfaces farther and nearer than it (`DrawList::batches_before`),
+    /// and onto the temporal masks where the pass writes them (`masked`).
+    fn draw_blended(
+        (scene, views, bindings): (&crate::Scene, &FrameViews, &FrameBindings),
+        pipelines: &mut GeometryPipelines,
+        pass: &mut wgpu::RenderPass<'_>,
+        masked: bool,
         group: Option<&wgpu::BindGroup>,
         sprites: &sprites::Sprites,
     ) {
-        let (attachments, count) =
-            with_masks(loaded(attachment(beauty), true), temporal_masks, |mask| {
-                loaded(attachment(mask), cleared)
-            });
-        let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("blended surfaces"),
-            color_attachments: &attachments[..count],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &ctx.targets.depth,
-                depth_ops: None,
-                stencil_ops: None,
-            }),
-            timestamp_writes: ctx.timing.and_then(|t| t.render_pass("blended")),
-            ..Default::default()
-        });
-        let masked = temporal_masks.is_some();
         let kind = GeometryPass::Blended {
             temporal_masks: masked,
         };
-        let list = &ctx.views.blended;
+        let list = &views.blended;
         // The surfaces' batches `range`, their groups bound again after a
         // sprite batch's.
         let mut surfaces = |pass: &mut wgpu::RenderPass<'_>, range: std::ops::Range<usize>| {
             if let Some(group) = group.filter(|_| !range.is_empty()) {
-                pass.set_bind_group(0, ctx.bindings.camera_lit(), &[]);
+                pass.set_bind_group(0, bindings.camera_lit(), &[]);
                 pass.set_bind_group(3, group, &[]);
-                list.draw_batches(
-                    ctx.scene,
-                    ctx.pipelines,
-                    &ctx.views.instances,
-                    pass,
-                    kind,
-                    range,
-                );
+                list.draw_batches(scene, pipelines, &views.instances, pass, kind, range);
             }
         };
         let mut drawn = 0;
-        for listed in ctx.views.sprites.blended() {
+        for listed in views.sprites.blended() {
             let farther = list.batches_before(listed.depth);
-            surfaces(&mut pass, drawn..farther);
+            surfaces(pass, drawn..farther);
             drawn = drawn.max(farther);
-            sprites.draw_blended(
-                &mut pass,
-                ctx.scene,
-                ctx.bindings.camera_unlit(),
-                listed,
-                masked,
-            );
+            sprites.draw_blended(pass, scene, bindings.camera_unlit(), listed, masked);
         }
-        surfaces(&mut pass, drawn..list.batch_count());
+        surfaces(pass, drawn..list.batch_count());
     }
 
     /// Heat distortion of the completed scene `color` in place, marking
@@ -678,6 +688,57 @@ impl Transparent {
             ctx.timing,
         );
     }
+}
+
+/// The bindings a blended draw's group 3 has at most
+/// (`shading::bind::blended`, the Extended tier's).
+const BLENDED_ENTRIES: usize = 8;
+
+/// A pass of the stage's draws onto `beauty`, labelled `label`, in timing
+/// group `transparent`: the beauty kept, the temporal `masks` after it
+/// where the frame has them, kept where a pass `cleared` them this frame
+/// and cleared otherwise, and `depth` tested and never written, read-only,
+/// which the glow and a game's shader sample.
+fn begin<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    timing: Option<&crate::timing::GpuTiming>,
+    label: &str,
+    (beauty, depth): (&wgpu::TextureView, &wgpu::TextureView),
+    masks: Option<&[wgpu::TextureView; 2]>,
+    cleared: bool,
+) -> wgpu::RenderPass<'e> {
+    let (attachments, count) = with_masks(loaded(attachment(beauty), true), masks, |mask| {
+        loaded(attachment(mask), cleared)
+    });
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &attachments[..count],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth,
+            depth_ops: None,
+            stencil_ops: None,
+        }),
+        timestamp_writes: timing.and_then(|t| t.render_pass("transparent")),
+        ..Default::default()
+    })
+}
+
+/// Whether each of `now` is where `was` is but for rounding: within four
+/// units in the last place of the larger, or of 1 for values below it.
+/// A view's orders of what it draws back to front are kept while its eye,
+/// axes and projection are steady (`sprites::Sprites::order`,
+/// `mist::Mist::order`), so a camera a game recomputes every frame, whose
+/// values wander in their last bits, sorts and uploads nothing while it
+/// stands still; the order then departs from an exact one only between
+/// quads whose depths lie that close, where either order draws the same
+/// (D-174). A value that is not a number is never steady.
+fn steady(was: &[f32], now: &[f32]) -> bool {
+    const ROUNDING: f32 = 4. * f32::EPSILON;
+    was.len() == now.len()
+        && was
+            .iter()
+            .zip(now)
+            .all(|(a, b)| (a - b).abs() <= ROUNDING * a.abs().max(b.abs()).max(1.))
 }
 
 /// The temporal masks, while the frame binds them

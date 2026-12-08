@@ -3,7 +3,8 @@ Revision d7531ae47d8b36a5d4025663e731a47a38be882f (SDK 1.0), LICENSE.txt. SGL3D
 ports the Single Pass Downsampler v2.1 (sdk/include/FidelityFX/gpu/spd/ffx_spd.h,
 SpdDownsample), as Bevy 9d12036 ports it in
 crates/bevy_core_pipeline/src/mip_generation/experimental/downsample_depth.wesl,
-into stages/cull/pyramid.wgsl.
+into stages/cull/pyramid.wgsl, and adapts its reduction of a tile in workgroup
+memory in stages/transparent/transmission.wgsl.
 
 Copyright © 2023 Advanced Micro Devices, Inc.
 

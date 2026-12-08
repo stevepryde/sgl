@@ -31,9 +31,23 @@ struct SpriteImage {
 struct Slot {
     sprites: Vec<Sprite>,
     bounds: Option<[Vec3; 2]>,
+    anchors: Option<Anchors>,
     records: Option<wgpu::Buffer>,
     group: Option<wgpu::BindGroup>,
     content: u64,
+}
+
+/// Where the sprites of a batch kept its size on screen stand, whose reach
+/// only a view decides (`SpriteSizing::Fixed`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Anchors {
+    /// The box of their positions.
+    pub bounds: [Vec3; 2],
+    /// The mean of their positions, which a view orders the batch by.
+    pub centre: Vec3,
+    /// The farthest a corner of any lies from its position at one metre of
+    /// view depth, in metres, whichever way it faces.
+    pub reach: f32,
 }
 
 /// The last submitted frame's sprites of a batch, where an edit since
@@ -76,6 +90,12 @@ impl Batch {
     /// the box of every corner any view can give them.
     pub fn bounds(&self) -> Option<[Vec3; 2]> {
         self.slots[self.current].bounds
+    }
+
+    /// Where its sprites stand while it is kept its size on screen and has
+    /// any, found when they were set, as `bounds` is.
+    pub fn anchors(&self) -> Option<Anchors> {
+        self.slots[self.current].anchors
     }
 
     /// The group its draws bind; none while it never held sprites.
@@ -243,6 +263,7 @@ impl Sprites {
                     sprite.position -= by;
                 }
                 slot.bounds = bounds(&look, &slot.sprites);
+                slot.anchors = anchors(&look, &slot.sprites);
                 if let Some(records) = &slot.records {
                     write_records(queue, records, &slot.sprites, &mut self.records);
                 }
@@ -339,6 +360,30 @@ fn bounds(look: &SpriteBatch, sprites: &[Sprite]) -> Option<[Vec3; 2]> {
         max = max.max(sprite.position + reach);
     }
     Some([min, max])
+}
+
+/// Where `sprites` stand, for a batch kept its size on screen
+/// (`Anchors`): each sprite's reach is `bounds`'s, at one metre of view
+/// depth.
+fn anchors(look: &SpriteBatch, sprites: &[Sprite]) -> Option<Anchors> {
+    if look.sizing != SpriteSizing::Fixed || sprites.is_empty() {
+        return None;
+    }
+    let mut min = Vec3::INFINITY;
+    let mut max = Vec3::NEG_INFINITY;
+    let mut sum = Vec3::ZERO;
+    let mut reach = 0f32;
+    for sprite in sprites {
+        min = min.min(sprite.position);
+        max = max.max(sprite.position);
+        sum += sprite.position;
+        reach = reach.max((((sprite.pivot - 0.5).abs() + 0.5) * sprite.size).length());
+    }
+    Some(Anchors {
+        bounds: [min, max],
+        centre: sum / sprites.len() as f32,
+        reach,
+    })
 }
 
 impl Scene {
@@ -475,6 +520,7 @@ impl Scene {
         entry.look_revision += 1;
         for slot in &mut entry.slots {
             slot.bounds = bounds(batch, &slot.sprites);
+            slot.anchors = anchors(batch, &slot.sprites);
         }
         if let Some(uniform) = &entry.uniform {
             crate::counters::write_buffer(
@@ -570,6 +616,7 @@ impl Scene {
         target.sprites.clear();
         target.sprites.extend_from_slice(sprites);
         target.bounds = bounds(&look, sprites);
+        target.anchors = anchors(&look, sprites);
         target.content = content;
         if let Some(records) = &target.records {
             write_records(queue, records, sprites, &mut self.sprites.records);

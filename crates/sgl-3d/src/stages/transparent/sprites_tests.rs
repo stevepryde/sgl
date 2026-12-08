@@ -1037,6 +1037,168 @@ fn a_fixed_size_axis_locked_card_behind_the_eye_draws_nothing() {
     }
 }
 
+// Plausible defect (#1060): a view's order of a blended batch keyed on its
+// facing bit for bit, so a camera a game recomputes every frame, whose
+// matrix wanders in its last bit while it stands still, sorts and uploads
+// the batch's order in every frame; or the tolerance so wide that a camera
+// that turned keeps a stale order. Oracle: the library's count of the
+// uploads the view's ordering makes (stages/transparent/sprites.rs's call
+// site): one in the batch's first frame, none in a frame whose view matrix
+// differs from it by one unit in the last place of two elements (so the
+// facing differs in its bits), and one after the camera turns by a
+// hundredth of its distance.
+#[test]
+fn a_camera_wandering_in_its_last_bit_keeps_a_views_sprite_order() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let sprites = [-4., -6.].map(|z| Sprite::new(Vec3::new(1.2, 0.4, z), Vec2::splat(1.)));
+    batch(
+        &device,
+        &queue,
+        &mut scene,
+        &white(),
+        SpriteBlend::Blended,
+        &sprites,
+    );
+    let mut frames = Frames::new(&device, &queue, settings(settings::Antialiasing::Off));
+    let mut uploads = |scene: &mut Scene, camera: Camera| {
+        let started = crate::counters::snapshot();
+        frames.render(&device, &queue, scene, camera);
+        crate::counters::snapshot()
+            .since(&started)
+            .uploads
+            .iter()
+            .filter(|site| site.file.ends_with("stages/transparent/sprites.rs"))
+            .map(|site| site.writes)
+            .sum::<u64>()
+    };
+    let still = camera(Vec3::ZERO, Vec3::new(0.3, 0.1, -1.));
+    let mut wandered = still;
+    // The view's right and up axes, which the facing comes from.
+    let next = |value: f32| f32::from_bits(value.to_bits() + 1);
+    wandered.view.x_axis.x = next(still.view.x_axis.x);
+    wandered.view.y_axis.y = next(still.view.y_axis.y);
+    let facing = |camera: &Camera| {
+        crate::shading::sprite::facing_normal(&camera.view, SpriteFacing::Camera).to_array()
+    };
+    assert_ne!(
+        facing(&still).map(f32::to_bits),
+        facing(&wandered).map(f32::to_bits),
+        "the fixture's cameras face alike, bit for bit"
+    );
+    assert_eq!(uploads(&mut scene, still), 1, "the batch's first frame");
+    assert_eq!(uploads(&mut scene, wandered), 0, "a wander in the last bit");
+    assert_eq!(uploads(&mut scene, still), 0, "and back");
+    let turned = camera(Vec3::ZERO, Vec3::new(0.31, 0.1, -1.));
+    assert_eq!(uploads(&mut scene, turned), 1, "the camera turned");
+}
+
+// Plausible defects (#1060): a batch kept its size on screen listed, and
+// its temporal masks bound, in a view none of its sprites can reach, as
+// every such batch was; or culled by its sprites' positions alone, so a
+// sprite standing outside the view whose quad reaches into it (by its
+// size, by a pivot off the quad, or along the axis a card is locked to)
+// vanishes at the frame's edge. Oracle, from the camera: at the origin
+// looking down -Z, 1 rad across a 64 pixel frame, so 10 m ahead the view
+// is 5.46 m to each side and a pixel 0.171 m.
+//  - A masked sprite 0.4 m at 1 m, at (6, 0, -10), stands outside and is
+//    4 m wide there: it spans 4 to 8 m, columns 55.4 on, across the middle
+//    rows.
+//  - One at (8, 0, -10) pivoted a width right of its right edge spans 2 to
+//    6 m: columns 43.7 on.
+//  - A card 0.1 by 0.4 m at 1 m, at (7, 0, -10), locked to (1, 0, 1), runs
+//    2 m along that axis each way, back to (5.59, 0, -11.41), where the
+//    view is 6.24 m to each side: column 60.7 on, 0.5 m above and below
+//    the axis.
+//  - A blended one 0.2 m at 1 m at (30, 0, -10) reaches 29 m at the
+//    nearest, and one 10 m behind the eye has no size: neither binds the
+//    masks a drawn blended batch binds under TAA in every frame; moved to
+//    (6, 0, -10) it does.
+#[test]
+fn a_fixed_size_batch_is_drawn_only_where_its_sprites_reach_the_view() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let eye = camera(Vec3::ZERO, Vec3::NEG_Z);
+    let fixed = |scene: &mut Scene, blend: SpriteBlend, facing: SpriteFacing, sprite: Sprite| {
+        let id = batch(&device, &queue, scene, &white(), blend, &[sprite]);
+        let image = scene.sprites.batches.get(id).unwrap().look.image;
+        let look = SpriteBatch {
+            facing,
+            sizing: SpriteSizing::Fixed,
+            sampler: PIXEL_ART,
+            blend,
+            ..SpriteBatch::new(image)
+        };
+        scene.set_sprite_batch(&device, &queue, id, &look).unwrap();
+        id
+    };
+    let reaching = Vec3::new(6., 0., -10.);
+    for (facing, sprite, inside, outside) in [
+        (
+            SpriteFacing::Camera,
+            Sprite::new(reaching, Vec2::splat(0.4)),
+            60.,
+            50.,
+        ),
+        (
+            SpriteFacing::Camera,
+            Sprite {
+                pivot: Vec2::new(1.5, 0.5),
+                ..Sprite::new(Vec3::new(8., 0., -10.), Vec2::splat(0.4))
+            },
+            50.,
+            40.,
+        ),
+        (
+            SpriteFacing::Axis(Vec3::new(1., 0., 1.)),
+            Sprite::new(Vec3::new(7., 0., -10.), Vec2::new(0.1, 0.4)),
+            62.,
+            58.,
+        ),
+    ] {
+        let mut scene = Scene::new(&device, &queue);
+        fixed(&mut scene, MASKED, facing, sprite);
+        let mut frames = Frames::new(&device, &queue, settings(settings::Antialiasing::Off));
+        frames.render(&device, &queue, &mut scene, eye);
+        let depth = frames.depth(&device, &queue);
+        assert!(
+            at(&depth, Vec2::new(inside, 32.)) > 0.,
+            "{facing:?} at {}: column {inside} holds no depth",
+            sprite.position
+        );
+        assert_eq!(
+            at(&depth, Vec2::new(outside, 32.)),
+            0.,
+            "{facing:?} at {}: column {outside} holds depth",
+            sprite.position
+        );
+    }
+    let mut scene = Scene::new(&device, &queue);
+    let far = Sprite::new(Vec3::new(30., 0., -10.), Vec2::splat(0.2));
+    let id = fixed(&mut scene, SpriteBlend::Blended, SpriteFacing::Camera, far);
+    let mut frames = Frames::new(&device, &queue, settings(settings::Antialiasing::Taa));
+    let mut bound = |scene: &mut Scene| {
+        frames.render(&device, &queue, scene, eye);
+        frames.renderer.targets().temporal_masks().is_some()
+    };
+    for frame in 0..2 {
+        assert!(!bound(&mut scene), "frame {frame}: far outside the view");
+    }
+    let place = |scene: &mut Scene, position: Vec3| {
+        let sprite = Sprite::new(position, Vec2::splat(0.4));
+        scene.set_sprites(&device, &queue, id, &[sprite]).unwrap();
+    };
+    place(&mut scene, reaching);
+    for frame in 0..2 {
+        assert!(bound(&mut scene), "frame {frame}: reaching into the view");
+    }
+    place(&mut scene, Vec3::new(0., 0., 10.));
+    assert!(!bound(&mut scene), "behind the eye");
+}
+
 #[test]
 fn additive_sprites_sum_their_light_without_writing_depth() {
     let Some((device, queue)) = test_support::device() else {

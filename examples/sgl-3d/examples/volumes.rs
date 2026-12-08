@@ -617,7 +617,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "opaque lighting",
         "volume layers",
         "transmission copy",
-        "blended",
+        "transparent",
         "TAA",
     ] {
         if let Some(times) = groups.get_mut(group) {

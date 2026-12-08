@@ -371,7 +371,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
             vec![
                 FULLSCREEN_VS_ENTRY,
                 transmission::COPY_FS_ENTRY,
-                transmission::DOWNSAMPLE_FS_ENTRY,
+                transmission::DOWNSAMPLE_ENTRY,
             ],
         ),
         (

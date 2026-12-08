@@ -624,7 +624,9 @@ Stages run in one order, written in one place in `renderer`:
    transmissive surfaces sample ([Blended surfaces](#designs-that-span-stages));
    before that copy, the camera's masked sprite batches' colour, at the
    depth item 7 wrote, tested and not written; blended sprite batches are
-   drawn in the blended pass, each batch among the blended surfaces by the
+   drawn in the pass of the blended surfaces, which is the pass of all the
+   stage draws onto a target but for masked sprites' colour ahead of a
+   copy (D-174), each batch among the blended surfaces by the
    view depth of its bounds' centre (Bevy's key) and its sprites back to
    front, exact for its parallel quads: along its planes' normal, and for
    an axis-locked batch under a perspective projection by its planes'
@@ -1766,9 +1768,10 @@ last, after everything it may use, and refuses a directive in it.
   on a device of the Extended binding tier, in a frame whose blended list
   holds a transmissive material, the draw onto the composed frame first
   copies it, in its format (Rgba16Float) at the render size, and builds its
-  mips to one texel, a render pass a level sampling the level above
-  bilinearly, as three.js r185's WebGPU backend builds a framebuffer copy's
-  mips (`ViewportTextureNode.js`, `WebGPUTexturePassUtils.js`); allocated
+  mips to one texel, each the level above sampled bilinearly at its texel
+  centres, as three.js r185's WebGPU backend builds a framebuffer copy's
+  mips (`ViewportTextureNode.js`, `WebGPUTexturePassUtils.js`), in one
+  compute pass where three.js draws a render pass a level (D-174); allocated
   in the first frame that needs it and after a resize, as heat
   distortion's snapshot is, it keeps no history, and frames without a
   transmissive material neither copy nor pay. It holds the opaque frame,

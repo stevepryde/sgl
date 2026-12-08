@@ -722,6 +722,102 @@ fn an_infinite_composed_texel_leaves_every_level_of_the_copy_finite() {
     }
 }
 
+// Plausible defects (#1060): a level the copy reduces in workgroup memory
+// holding something other than three.js's filter of the level above it: a
+// 2x2 mean taken where the level above has an odd side (its last row or
+// column dropped, every texel shifted), a tap or a mean crossing a
+// workgroup's tile or reading a tile's memory beyond the frame's edge, a
+// level no dispatch writes; or the copy going back to a pass a level.
+// Oracles: three.js's filter, each level's texel the level above (as read
+// back) sampled bilinearly at the texel's centre, edges clamped, worked on
+// the CPU; and the grouping rule counted by hand, a level after the first
+// joining the one above while that has even sides, four at most: 200x88
+// (100x44, 50x22, 25x11 | 12x5 | 6x2, 3x1 | 1x1) four dispatches for its
+// seven further levels, 37x21 (18x10, 9x5 | 4x2, 2x1 | 1x1) three for
+// five, 256x256 two for eight. The levels span many of a dispatch's
+// 8-texel tiles, the last ones partly.
+#[test]
+fn every_level_of_the_copy_is_the_level_above_filtered_at_its_texel_centres() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut transmission =
+        super::transmission::Transmission::new(&crate::view::compile::Creator::now(&device)).now();
+    for (size, dispatches) in [([200u32, 88], 4), ([37, 21], 3), ([256, 256], 2)] {
+        // Unrelated texels in 0..1: a misplaced tap reads another value.
+        let mut state = 0x2545_f491_u32;
+        let texels: Vec<[f32; 4]> = (0..size[0] * size[1])
+            .map(|_| {
+                let mut channel = || {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (state >> 8) as f32 / (1u32 << 24) as f32
+                };
+                [channel(), channel(), channel(), 1.]
+            })
+            .collect();
+        let composed = test_support::hdr_texture(&device, &queue, size, &texels);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let copy = transmission
+            .encode(&device, &mut encoder, &composed, None)
+            .texture()
+            .clone();
+        queue.submit([encoder.finish()]);
+        assert_eq!(
+            transmission.dispatch_count(),
+            Some(dispatches),
+            "{size:?}: dispatches"
+        );
+        let level = |level: u32| -> Vec<f32> {
+            test_support::read_mip(&device, &queue, &copy, level)
+                .chunks_exact(2)
+                .map(test_support::half)
+                .collect()
+        };
+        let mut above = level(0);
+        for index in 1..copy.mip_level_count() {
+            let [wide, high] = size.map(|side| (side >> (index - 1)).max(1) as usize);
+            let [width, height] = size.map(|side| (side >> index).max(1) as usize);
+            let below = level(index);
+            assert_eq!(below.len(), width * height * 4, "{size:?} level {index}");
+            // Where the level above is twice this one, every tap lies
+            // midway between texels, exact in any filter; elsewhere a
+            // device may weigh a tap in 256ths.
+            let tolerance = if wide % 2 == 0 && high % 2 == 0 {
+                0.002
+            } else {
+                0.01
+            };
+            // The texels about `at` of `side` texels above, and its part
+            // of the way from the first to the second.
+            let taps = |at: usize, side: usize, above: usize| {
+                let u = (at as f32 + 0.5) / side as f32 * above as f32 - 0.5;
+                let low = u.floor();
+                let clamp = |texel: f32| texel.clamp(0., above as f32 - 1.) as usize;
+                ([clamp(low), clamp(low + 1.)], u - low)
+            };
+            for y in 0..height {
+                let (rows, v) = taps(y, height, high);
+                for x in 0..width {
+                    let (columns, u) = taps(x, width, wide);
+                    for channel in 0..4 {
+                        let texel = |x: usize, y: usize| above[(y * wide + x) * 4 + channel];
+                        let row =
+                            |y: usize| texel(columns[0], y) * (1. - u) + texel(columns[1], y) * u;
+                        let expected = row(rows[0]) * (1. - v) + row(rows[1]) * v;
+                        let actual = below[(y * width + x) * 4 + channel];
+                        assert!(
+                            (actual - expected).abs() <= tolerance,
+                            "{size:?} level {index} texel ({x}, {y}) channel {channel}: \
+                             {actual}, the filter gives {expected}"
+                        );
+                    }
+                }
+            }
+            above = below;
+        }
+    }
+}
+
 /// The frame column, in texels, at which a world point `x` metres right of
 /// the view axis and `depth` metres ahead shows, through the camera's
 /// projection in f64.

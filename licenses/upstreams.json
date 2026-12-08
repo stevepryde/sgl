@@ -9,7 +9,7 @@
     "component": "AMD FidelityFX",
     "path": "crates/sgl-3d/src/LICENSE-amd-spd.txt",
     "url": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/d7531ae47d8b36a5d4025663e731a47a38be882f/LICENSE.txt",
-    "prefix": "AMD FidelityFX SDK, https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK\nRevision d7531ae47d8b36a5d4025663e731a47a38be882f (SDK 1.0), LICENSE.txt. SGL3D\nports the Single Pass Downsampler v2.1 (sdk/include/FidelityFX/gpu/spd/ffx_spd.h,\nSpdDownsample), as Bevy 9d12036 ports it in\ncrates/bevy_core_pipeline/src/mip_generation/experimental/downsample_depth.wesl,\ninto stages/cull/pyramid.wgsl.\n\n"
+    "prefix": "AMD FidelityFX SDK, https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK\nRevision d7531ae47d8b36a5d4025663e731a47a38be882f (SDK 1.0), LICENSE.txt. SGL3D\nports the Single Pass Downsampler v2.1 (sdk/include/FidelityFX/gpu/spd/ffx_spd.h,\nSpdDownsample), as Bevy 9d12036 ports it in\ncrates/bevy_core_pipeline/src/mip_generation/experimental/downsample_depth.wesl,\ninto stages/cull/pyramid.wgsl, and adapts its reduction of a tile in workgroup\nmemory in stages/transparent/transmission.wgsl.\n\n"
   },
   {
     "component": "AMD FidelityFX Denoiser",

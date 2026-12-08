@@ -210,6 +210,13 @@ impl Transient {
         Ok(())
     }
 
+    /// The heat triangles as the game gave them, `heat_count` vertices: the
+    /// heat pass bounds what it copies and draws by them
+    /// (`stages::transparent::heat`).
+    pub fn heat_vertices(&self) -> &[HeatDistortion] {
+        &self.heat_vertices
+    }
+
     /// Whether `move_origin(by)` keeps every position it translates finite.
     pub fn moves_finitely(&self, by: Vec3) -> bool {
         let glow = self.glow_vertices.iter().flat_map(|vertex| {

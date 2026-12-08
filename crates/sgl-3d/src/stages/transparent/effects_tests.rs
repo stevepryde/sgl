@@ -329,3 +329,167 @@ fn mist_billboards_fade_out_at_their_edges_with_their_own_noise() {
         "the second listed changed its pattern"
     );
 }
+
+// Plausible defects (#1060): the mist ordered and uploaded in every frame
+// though nothing it depends on changed; its order keyed on the jittered
+// matrices, so antialiasing's jitter uploads it every frame all the same;
+// or kept when the camera moved, the game replaced the positions, or the
+// billboards changed size, so a stale order or set is drawn. Oracle: the
+// library's count of the uploads this file makes
+// (stages/transparent/mist.rs's call sites) in each frame of a view under
+// TAA, whose jitter differs from frame to frame: some in the first, none
+// in a frame where the camera, the positions (even submitted again) and
+// the size are what they were, and one buffer write in each frame after
+// one of them changed.
+#[test]
+fn still_mist_under_a_still_camera_is_ordered_and_uploaded_once() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let size = [64u32, 32];
+    let settings = Settings {
+        antialiasing: crate::settings::Antialiasing::Taa,
+        ..Settings::default()
+    };
+    let output =
+        crate::view::targets::target(&device, "mist", size, crate::shading::gbuffer::COLOR);
+    let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+    let mut scene = Scene::new(&device, &queue);
+    let camera = |eye: glam::Vec3| Camera {
+        view: Mat4::from_translation(-eye),
+        projection: crate::perspective(1., 2., 0.1),
+        eye,
+    };
+    let mut input = FrameInput::new(camera(glam::Vec3::ZERO));
+    input.atmosphere = true;
+    input.mist = crate::Mist {
+        width: 4.,
+        height: 4.,
+        ..crate::Mist::default()
+    };
+    let positions = [[-2., 0., -8.], [2., 0., -12.], [0., 1., -20.]];
+    scene.update_mist(&device, &positions).unwrap();
+    let mut uploads = |scene: &mut Scene, input: &FrameInput| {
+        let started = crate::counters::snapshot();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render(
+            &device,
+            &queue,
+            &mut encoder,
+            scene,
+            input,
+            &settings,
+            &output,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        renderer.finish_frame(scene);
+        crate::counters::snapshot()
+            .since(&started)
+            .uploads
+            .iter()
+            .filter(|site| site.file.ends_with("transparent/mist.rs"))
+            .map(|site| site.writes)
+            .sum::<u64>()
+    };
+    assert!(uploads(&mut scene, &input) > 0, "the first frame");
+    for frame in 0..3 {
+        assert_eq!(uploads(&mut scene, &input), 0, "still frame {frame}");
+    }
+    scene.update_mist(&device, &positions).unwrap();
+    assert_eq!(uploads(&mut scene, &input), 0, "the same positions again");
+    input.camera = camera(glam::Vec3::new(0.25, 0., 0.));
+    assert_eq!(uploads(&mut scene, &input), 1, "the camera moved");
+    assert_eq!(uploads(&mut scene, &input), 0, "the camera still again");
+    let moved = [positions[0], [2., 0., -6.], positions[2]];
+    scene.update_mist(&device, &moved).unwrap();
+    assert_eq!(uploads(&mut scene, &input), 1, "a position moved");
+    input.mist.width = 5.;
+    assert_eq!(uploads(&mut scene, &input), 1, "the billboards widened");
+    assert_eq!(uploads(&mut scene, &input), 0, "nothing changed since");
+}
+
+// Plausible defects (#1060): mist culled by its positions alone, so a
+// billboard whose centre stands outside the view but whose quad reaches
+// into it vanishes at the frame's edge; a billboard the view cannot show
+// still ordered, uploaded and drawn; and the billboards numbered after the
+// cull, so one's noise pattern changes as another leaves the view. Oracle,
+// from the frame's geometry: the orthographic view of the test above, 8 by
+// 4 m over 64 by 32 pixels and 0.1 to 100 m deep, and 4 m billboards. One
+// centred 5 m right of the axis spans 3 to 7 m, the frame's last 8 columns,
+// though its centre is 1 m outside; one 20 m right, and one 50 m behind
+// the eye, reach no pixel. The billboard listed second shows one pattern
+// whether the first stands in the view or far outside it.
+#[test]
+fn mist_is_drawn_where_its_billboards_reach_the_view() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let size = [64u32, 32];
+    let color = crate::view::targets::target(&device, "mist", size, crate::shading::gbuffer::COLOR);
+    let mut renderer = TestRenderer::for_test(&device, &queue, size, &Settings::default());
+    let depth = renderer.targets().depth.clone();
+    let mut input = FrameInput::new(Camera {
+        view: Mat4::IDENTITY,
+        projection: camera::rh::proj::directx::orthographic(-4., 4., -2., 2., 100., 0.1),
+        eye: glam::Vec3::ZERO,
+    });
+    input.atmosphere = true;
+    input.mist = crate::Mist {
+        thin_color: [1000.; 3],
+        dense_color: [1000.; 3],
+        opacity: 1.,
+        width: 4.,
+        height: 4.,
+        ..crate::Mist::default()
+    };
+    // The frame's red, row by row, and the billboards the view drew.
+    let mut frame = |positions: &[[f32; 3]]| {
+        let mut scene = Scene::new(&device, &queue);
+        scene.update_mist(&device, positions).unwrap();
+        let prepared =
+            renderer.prepare_test_frame(&device, &queue, &mut scene, &input, &Settings::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[crate::view::targets::attachment(&color)],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        renderer.encode_test_transparent(&device, &queue, &mut encoder, &scene, &prepared, &color);
+        queue.submit([encoder.finish()]);
+        let red: Vec<f32> = crate::test_support::read(&device, &queue, color.texture(), 8)
+            .chunks(8)
+            .map(crate::test_support::half)
+            .collect();
+        let drawn = renderer.view.transparent.mist.ready().unwrap().drawn();
+        (red, drawn)
+    };
+    let (left, right) = ([-2., 0., -2.], [2., 0., -3.]);
+    let (edge, far, behind) = ([5., 0., -2.], [20., 0., -2.], [0., 0., 50.]);
+    let (shown, drawn) = frame(&[edge, far, behind]);
+    assert_eq!(drawn, 1, "billboards drawn of one at the edge and two out");
+    let lit = |x: usize| (0..32).any(|y| shown[y * 64 + x] > 0.);
+    assert!((56..64).any(lit), "the billboard at the frame's edge shows");
+    assert!(!(0..56).any(lit), "mist shows left of the billboard's quad");
+    let (shown, drawn) = frame(&[far, behind]);
+    assert_eq!(drawn, 0, "billboards drawn of two the view cannot show");
+    assert!(shown.iter().all(|&red| red == 0.), "they show");
+    let (beside, drawn_beside) = frame(&[left, right]);
+    let (alone, drawn_alone) = frame(&[far, right]);
+    assert_eq!([drawn_beside, drawn_alone], [2, 1], "billboards drawn");
+    let right_half =
+        |red: &[f32]| -> Vec<f32> { red.chunks(64).flat_map(|row| row[32..].to_vec()).collect() };
+    assert!(right_half(&beside).iter().any(|&red| red > 0.));
+    assert_eq!(
+        right_half(&beside),
+        right_half(&alone),
+        "the second listed changed its pattern as the first left the view"
+    );
+}

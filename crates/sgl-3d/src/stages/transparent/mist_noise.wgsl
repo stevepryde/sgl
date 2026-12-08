@@ -1,4 +1,5 @@
-// MaterialX 2D gradient noise, translated from Three.js mx_noise.js (MIT).
+// MaterialX 2D gradient noise's hash, translated from Three.js mx_noise.js
+// (MIT), which the vertex stage seeds each billboard's noise with (mist.wgsl).
 fn rotate(x:u32,k:u32)->u32 {return (x<<k)|(x>>(32u-k));}
 fn hash_final(aa:u32,bb:u32,cc:u32)->u32 {
  var a=aa;var b=bb;var c=cc;
@@ -6,14 +7,18 @@ fn hash_final(aa:u32,bb:u32,cc:u32)->u32 {
  c=(c^b)-rotate(b,16u);a=(a^c)-rotate(c,4u);b=(b^a)-rotate(a,14u);
  return (c^b)-rotate(b,24u);
 }
-fn gradient2(p:vec2<i32>,f:vec2<f32>)->f32 {
- let seed=0xdeadbeefu+21u;let h=hash_final(seed+bitcast<u32>(p.x),seed+bitcast<u32>(p.y),seed)&7u;
- let u=select(f.y,f.x,h<4u);let v=2.*select(f.x,f.y,h<4u);
- return select(u,-u,(h&1u)!=0u)+select(v,-v,(h&2u)!=0u);
-}
+// The noise: a table of that gradient noise (stages/transparent/mist.rs,
+// `noise_table`), read bilinearly, where every pixel evaluated twelve
+// lattice hashes (D-174). Its lattice repeats every MIST_NOISE_PERIOD
+// cells, more than the finest octave spans of a billboard, and the table
+// holds MIST_NOISE_TEXELS texels a side, sixteen a cell, texel (i, j) the
+// noise at lattice point (i, j) / 16, from -1 to 1 as 0 to 1.
+const MIST_NOISE_PERIOD:f32=32.;
+const MIST_NOISE_TEXELS:f32=512.;
+@group(1) @binding(0) var mist_noise:texture_2d<f32>;
+@group(1) @binding(1) var mist_noise_sampler:sampler;
 fn noise2(p:vec2<f32>)->f32 {
- let i=vec2<i32>(floor(p));let f=fract(p);let u=f*f*f*(f*(f*6.-vec2(15.))+vec2(10.));
- return .6616*mix(mix(gradient2(i,f),gradient2(i+vec2(1,0),f-vec2(1.,0.)),u.x),mix(gradient2(i+vec2(0,1),f-vec2(0.,1.)),gradient2(i+vec2(1,1),f-vec2(1.,1.)),u.x),u.y);
+ return textureSampleLevel(mist_noise,mist_noise_sampler,p/MIST_NOISE_PERIOD+vec2(.5/MIST_NOISE_TEXELS),0.).r*2.-1.;
 }
 
 /*

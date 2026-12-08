@@ -1,6 +1,11 @@
 //! Bounded camera-path heat shimmer, following Sousa, GPU Gems 2 chapter 19.
 //! The caller supplies the vector field (the scene's transient heat
 //! geometry); this is not physical refractive transport.
+//!
+//! The pass snapshots and draws only where the heat can reach (`reach`,
+//! D-174): its triangles' bounds on the frame, as the outline stage bounds
+//! its passes (`stages::outline`'s `scissor`), and around them the farthest
+//! a fragment reads.
 use crate::content::transient::HeatDistortion;
 use crate::scene::transient::Transient;
 use crate::shading::gbuffer::COLOR as HDR;
@@ -39,7 +44,85 @@ pub(crate) struct Heat {
     /// The camera, the snapshot and the depth, remade when either target is.
     group: CachedGroup,
     view: wgpu::Buffer,
+    /// The snapshot: this frame's colour wherever this frame's heat reads
+    /// it (`Reach::read`), and whatever an earlier frame left elsewhere.
     source: Option<wgpu::TextureView>,
+}
+
+/// Where a frame's heat reaches, each `[x, y, width, height]` in pixels of
+/// the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reach {
+    /// Every pixel a fragment that warps can cover: the pass's scissor.
+    drawn: [u32; 4],
+    /// Every texel of the snapshot such a fragment reads: what the pass
+    /// copies.
+    read: [u32; 4],
+}
+
+/// Where the heat triangles `vertices` reach in a frame of `size` seen
+/// through `clip_from_world`, their displacement scaled by
+/// `render_per_scene` (heat.wgsl's `vs`); none where no triangle warps a
+/// pixel of it.
+///
+/// A triangle whose weights are all 0, or whose displacements are, warps
+/// nothing (heat.wgsl discards its fragments) and is left out. The others'
+/// fragments lie within their vertices' bounds on the frame, taken a pixel
+/// wider for the rounding of this projection against raster's, and the
+/// scissor holds them there. A fragment reads its own pixel and the four
+/// texels about its pixel displaced by its interpolated displacement times
+/// its interpolated weight, at most the largest displacement times the
+/// largest weight of any vertex of its triangle on each axis: the drawn
+/// pixels grown by that, rounded up, and a texel for the bilinear tap. A
+/// triangle with a vertex at or behind the eye reaches the whole frame.
+fn reach(
+    vertices: &[HeatDistortion],
+    clip_from_world: glam::Mat4,
+    size: [u32; 2],
+    render_per_scene: [f32; 2],
+) -> Option<Reach> {
+    use glam::Vec2;
+    let frame = Vec2::new(size[0] as f32, size[1] as f32);
+    let mut min = Vec2::INFINITY;
+    let mut max = Vec2::NEG_INFINITY;
+    let mut shift = Vec2::ZERO;
+    for triangle in vertices.chunks_exact(3) {
+        let weight = triangle.iter().map(|v| v.weight).fold(0., f32::max);
+        let displacement = triangle
+            .iter()
+            .map(|v| Vec2::from_array(v.displacement).abs())
+            .fold(Vec2::ZERO, Vec2::max);
+        if weight <= 0. || displacement == Vec2::ZERO {
+            continue;
+        }
+        shift = shift.max(displacement * weight * Vec2::from_array(render_per_scene));
+        for vertex in triangle {
+            let clip = clip_from_world * glam::Vec3::from_array(vertex.position).extend(1.);
+            if clip.w <= f32::EPSILON {
+                (min, max) = (Vec2::ZERO, frame);
+                continue;
+            }
+            let ndc = clip.truncate().truncate() / clip.w;
+            let pixel = Vec2::new(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * frame;
+            min = min.min(pixel);
+            max = max.max(pixel);
+        }
+    }
+    // `[x, y, width, height]` of the pixels from `low` to `high`, within
+    // the frame.
+    let rectangle = |low: Vec2, high: Vec2| {
+        let (low, high) = (low.max(Vec2::ZERO), high.min(frame));
+        (low.x < high.x && low.y < high.y).then(|| {
+            let (x, y) = (low.x as u32, low.y as u32);
+            [x, y, high.x as u32 - x, high.y as u32 - y]
+        })
+    };
+    let (low, high) = (min.floor() - 1., max.ceil() + 1.);
+    let pad = shift.ceil() + 1.;
+    Some(Reach {
+        drawn: rectangle(low, high)?,
+        read: rectangle(low - pad, high + pad)?,
+    })
 }
 impl Heat {
     pub fn new(creator: &Creator<'_>) -> Creation<Self> {
@@ -158,6 +241,8 @@ impl Heat {
     /// covers (its weight above 0, in front of `depth`), `temporal_masks`, which
     /// the transparent draws wrote this frame, also take its weight as
     /// transparency and composition, as those draws accumulate theirs.
+    /// Nothing is copied or drawn beyond where the heat reaches (`reach`),
+    /// and nothing at all where it reaches none of the frame.
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -176,6 +261,15 @@ impl Heat {
             return;
         }
         let size = [color.texture().width(), color.texture().height()];
+        let render_per_scene = [0, 1].map(|axis| size[axis] as f32 / scene[axis] as f32);
+        let Some(reach) = reach(
+            transient.heat_vertices(),
+            glam::Mat4::from_cols_array_2d(matrix),
+            size,
+            render_per_scene,
+        ) else {
+            return;
+        };
         let source = hold(
             &mut self.source,
             wgpu::TextureView::texture,
@@ -184,14 +278,24 @@ impl Heat {
         );
         let view = View {
             camera: *matrix,
-            render_per_scene: [0, 1].map(|axis| size[axis] as f32 / scene[axis] as f32),
+            render_per_scene,
             _pad: [0.; 2],
         };
         crate::counters::write_buffer(queue, &self.view, 0, bytemuck::bytes_of(&view));
+        // The texels the heat reads, at their own place in the snapshot.
+        let [x, y, width, height] = reach.read;
+        let at = |texture| wgpu::TexelCopyTextureInfo {
+            origin: wgpu::Origin3d { x, y, z: 0 },
+            ..wgpu::Texture::as_image_copy(texture)
+        };
         encoder.copy_texture_to_texture(
-            color.texture().as_image_copy(),
-            source.texture().as_image_copy(),
-            color.texture().size(),
+            at(color.texture()),
+            at(source.texture()),
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
         );
         let group = self.group.get(
             device,
@@ -220,6 +324,8 @@ impl Heat {
         } else {
             &self.pipeline
         });
+        let [x, y, width, height] = reach.drawn;
+        pass.set_scissor_rect(x, y, width, height);
         pass.set_bind_group(0, group, &[]);
         pass.set_vertex_buffer(0, transient.heat.slice(..));
         pass.draw(0..transient.heat_count, 0..1);
@@ -784,5 +890,144 @@ mod tests {
         assert_eq!(nan, 0, "NaN channels in the warped composite");
         // Heat moved the infinite texels, so it ran over them.
         assert_ne!(actual, bytemuck::cast_slice::<_, u8>(&halves));
+    }
+
+    // Plausible defects (#1060): the snapshot copied only where the heat
+    // is drawn, so a pixel at the plume's edge reads texels beside it that
+    // this frame never copied, an earlier frame's or none; the copy or the
+    // draw placed elsewhere than the plume; or the whole frame copied as
+    // before. Oracle: a frame of one colour, 7, warped everywhere first, so
+    // the snapshot holds 7 in every texel; then a linear ramp with a plume
+    // over pixels 40..48 by 16..24 alone, off the centre of a 64 by 32
+    // frame, displacing by 2.5 and 1.5 pixels. Inside it every pixel shows
+    // the ramp 2.5 and 1.5 pixels on, its last column from texels 49 and
+    // 50 and its last row from 25 and 26, beyond what is drawn; outside it
+    // the ramp is untouched; and the snapshot far from the plume still
+    // holds 7, where nothing reads it.
+    #[test]
+    fn a_small_plume_copies_what_it_reads_and_no_more() {
+        let Some((device, queue)) = crate::test_support::device() else {
+            return;
+        };
+        let size = [64u32, 32];
+        let color = target(&device, "ramp", size, HDR);
+        let depth = target(
+            &device,
+            "opaque depth",
+            size,
+            wgpu::TextureFormat::Depth32Float,
+        );
+        let mut heat = Heat::new(&crate::view::compile::Creator::now(&device)).now();
+        let mut transient = Transient::new(&device);
+        let seven = crate::test_support::to_half(7.);
+        let poison: Vec<u16> = (0..size[0] * size[1])
+            .flat_map(|_| [seven, seven, 0, 0x3c00])
+            .collect();
+        let ramp: Vec<u16> = (0..size[1])
+            .flat_map(|y| {
+                (0..size[0])
+                    .flat_map(move |x| [0x3c00 + x as u16 * 16, 0x3c00 + y as u16 * 16, 0, 0x3c00])
+            })
+            .collect();
+        // Two triangles over NDC `min` to `max` at device depth 0.5, in
+        // front of the depth's 0.2.
+        let plume = |min: [f32; 2], max: [f32; 2]| {
+            [
+                [min[0], min[1]],
+                [max[0], min[1]],
+                [min[0], max[1]],
+                [min[0], max[1]],
+                [max[0], min[1]],
+                [max[0], max[1]],
+            ]
+            .map(|[x, y]| HeatDistortion {
+                position: [x, y, 0.5],
+                displacement: [2.5, 1.5],
+                weight: 1.,
+            })
+        };
+        let mut frame = |texels: &[u16], vertices: &[HeatDistortion]| {
+            queue.write_texture(
+                color.texture().as_image_copy(),
+                bytemuck::cast_slice(texels),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size[0] * 8),
+                    rows_per_image: Some(size[1]),
+                },
+                color.texture().size(),
+            );
+            transient.update_heat(&queue, vertices).unwrap();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.2),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            heat.encode(
+                &device,
+                &queue,
+                &mut encoder,
+                &transient,
+                &glam::Mat4::IDENTITY.to_cols_array_2d(),
+                size,
+                &color,
+                &depth,
+                None,
+                None,
+            );
+            queue.submit([encoder.finish()]);
+            let snapshot = heat.source.as_ref().unwrap().texture();
+            [color.texture(), snapshot].map(|texture| {
+                crate::test_support::read(&device, &queue, texture, 8)
+                    .chunks_exact(2)
+                    .map(crate::test_support::half)
+                    .collect::<Vec<f32>>()
+            })
+        };
+        let at = |texels: &[f32], x: u32, y: u32| {
+            let i = ((y * size[0] + x) * 4) as usize;
+            [texels[i], texels[i + 1]]
+        };
+        let [_, snapshot] = frame(&poison, &plume([-1.; 2], [1.; 2]));
+        assert_eq!(at(&snapshot, 2, 2), [7.; 2], "the first frame's snapshot");
+        // NDC 0.25..0.5 by -0.5..0: pixels 40..48 by 16..24.
+        let [shown, snapshot] = frame(&ramp, &plume([0.25, -0.5], [0.5, 0.]));
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                let [red, green] = at(&shown, x, y);
+                let inside = (40..48).contains(&x) && (16..24).contains(&y);
+                let shift = if inside { [2.5, 1.5] } else { [0.; 2] };
+                let expected = [
+                    1. + (x as f32 + shift[0]) / 64.,
+                    1. + (y as f32 + shift[1]) / 64.,
+                ];
+                let tolerance = if inside { 0.001 } else { 0. };
+                assert!(
+                    (red - expected[0]).abs() <= tolerance
+                        && (green - expected[1]).abs() <= tolerance,
+                    "({x}, {y}): ({red}, {green}), expected {expected:?}"
+                );
+            }
+        }
+        for [x, y] in [[2, 2], [20, 20], [60, 4], [44, 30]] {
+            assert_eq!(
+                at(&snapshot, x, y),
+                [7.; 2],
+                "the snapshot at ({x}, {y}), which no pixel of the plume reads"
+            );
+        }
+        assert_eq!(
+            at(&snapshot, 50, 26),
+            [1. + 50. / 64., 1. + 26. / 64.],
+            "the snapshot at the plume's furthest tap"
+        );
     }
 }

@@ -923,7 +923,6 @@ impl Times {
             "reflection composition",
             "transmission copy",
             "temporal composition",
-            "blended",
             "transparent",
             "TAA motion reach",
             "TAA",
