@@ -72,26 +72,23 @@ struct MotionBlur {
 @group(0) @binding(6) var<uniform> settings:MotionBlur;
 @group(0) @binding(7) var sampler_linear_clamp:sampler;
 
-var<private> BayerMatrix8:array<array<f32,8>,8>=array<array<f32,8>,8>(
- array<f32,8>(1.0/65.0,49.0/65.0,13.0/65.0,61.0/65.0,4.0/65.0,52.0/65.0,16.0/65.0,64.0/65.0),
- array<f32,8>(33.0/65.0,17.0/65.0,45.0/65.0,29.0/65.0,36.0/65.0,20.0/65.0,48.0/65.0,32.0/65.0),
- array<f32,8>(9.0/65.0,57.0/65.0,5.0/65.0,53.0/65.0,12.0/65.0,60.0/65.0,8.0/65.0,56.0/65.0),
- array<f32,8>(41.0/65.0,25.0/65.0,37.0/65.0,21.0/65.0,44.0/65.0,28.0/65.0,40.0/65.0,24.0/65.0),
- array<f32,8>(3.0/65.0,51.0/65.0,15.0/65.0,63.0/65.0,2.0/65.0,50.0/65.0,14.0/65.0,62.0/65.0),
- array<f32,8>(35.0/65.0,19.0/65.0,47.0/65.0,31.0/65.0,34.0/65.0,18.0/65.0,46.0/65.0,30.0/65.0),
- array<f32,8>(11.0/65.0,59.0/65.0,7.0/65.0,55.0/65.0,10.0/65.0,58.0/65.0,6.0/65.0,54.0/65.0),
- array<f32,8>(43.0/65.0,27.0/65.0,39.0/65.0,23.0/65.0,42.0/65.0,26.0/65.0,38.0/65.0,22.0/65.0),
-);
-
+// Wicked's dither: BayerMatrix8[pixel.x % 8][pixel.y % 8], the 8x8 ordered
+// dither matrix's entry, 1 to 64, over 65. The entry less 1 interleaves the
+// bits of x ^ y and y, each from its lowest as the entry's highest, which
+// is how the matrix is built (Bayer 1973); every one of Wicked's 64 is
+// that, so the table, a private array each invocation built, is left out.
 fn dither(pixel:vec2<u32>)->f32 {
- return BayerMatrix8[pixel.x%8u][pixel.y%8u];
+ let y=pixel.y&7u;
+ let x=(pixel.x&7u)^y;
+ let entry=((x&1u)<<5u)|((y&1u)<<4u)|((x&2u)<<2u)|((y&2u)<<1u)|((x&4u)>>1u)|((y&4u)>>2u);
+ return f32(entry+1u)/65.0;
 }
 
-// Linear view depth in metres at `pixel` of the frame; very far where
-// nothing was drawn.
-fn motionblur_lineardepth(pixel:vec2<i32>)->f32 {
- let frame_pixel=clamp(pixel,vec2(0),vec2<i32>(textureDimensions(input))-1);
- let texel=min(vec2<u32>((vec2<f32>(frame_pixel)+0.5)*motion_tiles.render_scale),textureDimensions(texture_depth)-1u);
+// Linear view depth in metres at `pixel` of `frame`, whose depth target's
+// last texel is `depth_last`; very far where nothing was drawn.
+fn motionblur_lineardepth(pixel:vec2<i32>,frame:MotionFrame,depth_last:vec2<u32>)->f32 {
+ let frame_pixel=clamp(pixel,vec2(0),frame.last);
+ let texel=min(vec2<u32>((vec2<f32>(frame_pixel)+0.5)*motion_tiles.render_scale),depth_last);
  return linear_depth(settings.near,textureLoad(texture_depth,texel,0));
 }
 
@@ -114,8 +111,8 @@ const MOTIONBLUR_PAIRS=8;
 
 // The frame's colour filtered at `position`, in pixels, edge pixels beyond
 // it; from texels read through finite_scene_color where `bounded`.
-fn motionblur_color(position:vec2<f32>,bounded:bool)->vec3<f32> {
- let uv=position/vec2<f32>(textureDimensions(input));
+fn motionblur_color(position:vec2<f32>,frame:MotionFrame,bounded:bool)->vec3<f32> {
+ let uv=position/vec2<f32>(frame.last+1);
  if bounded {
   return bounded_filter(input,uv,vec2(0)).rgb;
  }
@@ -123,8 +120,11 @@ fn motionblur_color(position:vec2<f32>,bounded:bool)->vec3<f32> {
 }
 
 // main's sampling of the blur and its mix with the centre, with each sample
-// read through finite_scene_color where `bounded`.
+// read through finite_scene_color where `bounded`. The targets' sizes are
+// taken once here, not by every sample.
 fn motionblur_gather(pixel:vec2<u32>,center_color:vec4<f32>,cheap:bool,sampling_direction:vec2<f32>,center_velocity_magnitude:f32,center_depth:f32,random_offset:f32,bounded:bool)->vec4<f32> {
+ let frame=motion_frame();
+ let depth_last=textureDimensions(texture_depth)-1u;
  let center=vec2<f32>(pixel)+0.5;
  var sum=vec4(0.0);
  for (var i=0;i<MOTIONBLUR_PAIRS;i+=1) {
@@ -133,17 +133,17 @@ fn motionblur_gather(pixel:vec2<u32>,center_color:vec4<f32>,cheap:bool,sampling_
   let offset=sampling_direction*(f32(i)+random_offset)/f32(2*MOTIONBLUR_PAIRS);
   let pixel1=vec2<i32>(floor(center+offset));
   let pixel2=vec2<i32>(floor(center-offset));
-  let color1=motionblur_color(center+offset,bounded);
-  let color2=motionblur_color(center-offset,bounded);
+  let color1=motionblur_color(center+offset,frame,bounded);
+  let color2=motionblur_color(center-offset,frame,bounded);
   if cheap {
    sum+=vec4(color1,1.0);
    sum+=vec4(color2,1.0);
    continue;
   }
-  let depth1=motionblur_lineardepth(pixel1);
-  let velocity_magnitude1=length(motionblur_velocity(pixel1));
-  let depth2=motionblur_lineardepth(pixel2);
-  let velocity_magnitude2=length(motionblur_velocity(pixel2));
+  let depth1=motionblur_lineardepth(pixel1,frame,depth_last);
+  let velocity_magnitude1=length(motionblur_velocity(pixel1,frame));
+  let depth2=motionblur_lineardepth(pixel2,frame,depth_last);
+  let velocity_magnitude2=length(motionblur_velocity(pixel2,frame));
   // The pair's offset in sample steps, and sample steps per pixel.
   let offset_length=f32(i)+random_offset;
   let pixel_to_sample_units_scale=f32(2*MOTIONBLUR_PAIRS)/max(length(sampling_direction),1e-30);
@@ -181,9 +181,10 @@ fn motionblur(@builtin(global_invocation_id) DTid:vec3<u32>) {
  let neighborhood_tile=vec2<i32>(floor((vec2<f32>(pixel)+(dither(pixel)-0.5)*16.0)/f32(MOTIONBLUR_TILESIZE)));
  let tile_dim=vec2<i32>(textureDimensions(tiles));
  let neighborhood_velocity=textureLoad(tiles,clamp(neighborhood_tile,vec2(0),tile_dim-1),0).xy;
- let center_velocity=motionblur_velocity(vec2<i32>(pixel));
+ let frame=motion_frame();
+ let center_velocity=motionblur_velocity(vec2<i32>(pixel),frame);
  let center_velocity_magnitude=length(center_velocity);
- let center_depth=motionblur_lineardepth(vec2<i32>(pixel));
+ let center_depth=motionblur_lineardepth(vec2<i32>(pixel),frame,textureDimensions(texture_depth)-1u);
  let random_offset=interleaved_gradient_noise(vec2<f32>(pixel),settings.frame);
  // MOTIONBLUR_CHEAP samples along the pixel's own velocity.
  let sampling_direction=select(neighborhood_velocity,center_velocity,cheap);

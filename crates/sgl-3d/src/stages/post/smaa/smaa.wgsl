@@ -13,7 +13,9 @@
 // distances, rounded as SMAA.hlsl rounds its own; the input is tone-mapped,
 // display-linear colour, whose sRGB encoding edges are detected on
 // (`encoded`) and which blending mixes linearly, as SMAA.hlsl asks of its
-// colour input. Local contrast keeps SMAAColorEdgeDetectionPS's centre-to-
+// colour input; and where SMAA's is the frame's last pass, blending
+// writes the output, with its transfer and dither (`blend_direct`,
+// dither.wgsl; D-175). Local contrast keeps SMAAColorEdgeDetectionPS's centre-to-
 // left-left/top-top pairs (iryoku/smaa 27fad0b, SMAA.hlsl), as Three does.
 // SMAALumaEdgeDetectionPS instead compares each neighbour with its next one;
 // that luma-specific arithmetic does not belong in this colour detector.
@@ -360,7 +362,7 @@ fn detect_vertical_corner_pattern(weights: vec2<f32>, coords: vec4<f32>, d: vec2
 // blend (SMAA 2.7's) took from the heavier side alone. Each of the two
 // fetches is offset from the pixel's centre by its weight, so the linear
 // sampler mixes the pixel with that neighbour.
-@fragment fn blend(v: Varyings) -> @location(0) vec4<f32> {
+fn blended(v: Varyings) -> vec4<f32> {
     let px = inverse_size;
     let uv = v.uv;
     let center = textureSampleLevel(weights,linear_sampler,uv,0.0);
@@ -376,4 +378,15 @@ fn detect_vertical_corner_pattern(weights: vec2<f32>, coords: vec4<f32>, d: vec2
     share /= dot(share,vec2<f32>(1.0));
     let coord = offset*vec4<f32>(px,-px)+uv.xyxy;
     return share.x*color(coord.xy)+share.y*color(coord.zw);
+}
+// Into SMAA's own target, which a later pass resamples, upscales or
+// sharpens to the output.
+@fragment fn blend(v: Varyings) -> @location(0) vec4<f32> {
+    return blended(v);
+}
+// To the output, where the scene is at its size and nothing follows SMAA:
+// as the tone map's resample of SMAA's own target wrote it there texel for
+// texel (present_rounded), without that target or pass.
+@fragment fn blend_direct(v: Varyings) -> @location(0) vec4<f32> {
+    return present_rounded(blended(v).rgb, v.position.xy);
 }

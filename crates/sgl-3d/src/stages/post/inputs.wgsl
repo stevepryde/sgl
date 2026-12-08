@@ -3,8 +3,10 @@ struct Output {
  @builtin(position) position:vec4<f32>,
  @location(0) uv:vec2<f32>,
 }
-// What bloom's composite reads: Bevy's blend constant of its last upsample,
-// the share of the completed scene the bloom replaces.
+// What the tone map's read of the scene mixes bloom in by (tone_map.wgsl
+// hdr_scene), and local exposure's build alike: Bevy's blend constant of
+// its last upsample, the share of the completed scene the bloom replaces,
+// 0 in a frame without bloom.
 struct BloomSettings {
  composite_blend:f32,
 }

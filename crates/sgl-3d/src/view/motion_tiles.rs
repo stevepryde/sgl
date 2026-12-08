@@ -10,9 +10,7 @@ use crate::view::targets::target_with_usage;
 /// The tile targets for one frame size.
 struct Targets {
     size: [u32; 2],
-    /// Each tile column's longest velocity and spread per frame row.
-    horizontal: wgpu::TextureView,
-    /// Each tile's.
+    /// Each tile's longest velocity and spread.
     tiles: wgpu::TextureView,
     /// Each tile neighbourhood's.
     neighborhood: wgpu::TextureView,
@@ -32,7 +30,6 @@ impl Targets {
         };
         Self {
             size,
-            horizontal: target("motion tile columns", [tiles[0], size[1]]),
             tiles: target("motion tiles", tiles),
             neighborhood: target("motion tile neighbourhoods", tiles),
         }
@@ -42,14 +39,14 @@ impl Targets {
 pub(crate) struct MotionTiles {
     /// The passes' pipelines, apart from the targets: the neighbourhood
     /// they write is handed on whether or not they are compiled yet.
-    pipelines: Compiled<[wgpu::ComputePipeline; 3]>,
+    pipelines: Compiled<[wgpu::ComputePipeline; 2]>,
     /// The program composing `motion_tiles` they are entry points of.
     module: SharedModule,
     uniform: wgpu::Buffer,
     targets: Option<Targets>,
     /// Each pass's group for a motion target and a frame, until the targets
     /// or the views are replaced.
-    groups: Vec<(wgpu::TextureView, wgpu::TextureView, [wgpu::BindGroup; 3])>,
+    groups: Vec<(wgpu::TextureView, wgpu::TextureView, [wgpu::BindGroup; 2])>,
 }
 
 impl MotionTiles {
@@ -86,7 +83,7 @@ impl MotionTiles {
     fn pipelines(
         creator: &Creator<'_>,
         module: &wgpu::ShaderModule,
-    ) -> Creation<[wgpu::ComputePipeline; 3]> {
+    ) -> Creation<[wgpu::ComputePipeline; 2]> {
         Creation::array(ENTRY_POINTS.map(|entry| {
             creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
@@ -145,16 +142,13 @@ impl MotionTiles {
             return &self.targets.as_ref().unwrap().neighborhood;
         };
         let groups = self.groups(device, &pipelines, motion, frame);
+        // A workgroup a tile, then `GROUP_SIZE` tiles a side.
         let tiles = size.map(|v| v.div_ceil(TILE_SIZE));
-        let dispatches = [[tiles[0], size[1]], tiles, tiles];
-        for ((pipeline, group), extent) in pipelines.iter().zip(&groups).zip(dispatches) {
+        let dispatches = [tiles, tiles.map(|v| v.div_ceil(GROUP_SIZE))];
+        for ((pipeline, group), [x, y]) in pipelines.iter().zip(&groups).zip(dispatches) {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(
-                extent[0].div_ceil(GROUP_SIZE),
-                extent[1].div_ceil(GROUP_SIZE),
-                1,
-            );
+            pass.dispatch_workgroups(x, y, 1);
         }
         &self.targets.as_ref().unwrap().neighborhood
     }
@@ -164,10 +158,10 @@ impl MotionTiles {
     fn groups(
         &mut self,
         device: &wgpu::Device,
-        pipelines: &[wgpu::ComputePipeline; 3],
+        pipelines: &[wgpu::ComputePipeline; 2],
         motion: &wgpu::TextureView,
         frame: &wgpu::TextureView,
-    ) -> [wgpu::BindGroup; 3] {
+    ) -> [wgpu::BindGroup; 2] {
         if let Some((.., groups)) = self
             .groups
             .iter()
@@ -183,10 +177,6 @@ impl MotionTiles {
                 entry(0, self.uniform.as_entire_binding()),
                 entry(1, view(motion)),
                 entry(3, view(frame)),
-                entry(5, view(&targets.horizontal)),
-            ],
-            vec![
-                entry(4, view(&targets.horizontal)),
                 entry(5, view(&targets.tiles)),
             ],
             vec![

@@ -1,15 +1,19 @@
 //! Deterministic SMAA 1x at SMAA 2.8's quality presets; Medium is Three.js's
 //! SMAANode with SMAA 2.8's search table addressing, edge mask and two-sided
 //! blending. Input is tone-mapped, display-linear colour, whose sRGB
-//! encoding edges are detected on; HUD follows output. See README.md and the
-//! adjacent upstream licenses for shader/atlas provenance.
+//! encoding edges are detected on; blending writes SMAA's own target, or
+//! the output where SMAA's is the frame's last pass (`Destination`). HUD
+//! follows output. See README.md and the adjacent upstream licenses for
+//! shader/atlas provenance.
+use super::Output;
 use crate::settings::SmaaQuality;
+use crate::shading::gbuffer::COLOR as HDR;
 use crate::view::compile::{Compiled, Compiler, Creation, Creator, SharedModule};
 
 pub(crate) static SMAA: crate::shading::Module = crate::shading::Module {
     name: "smaa",
     source: sgl_post_fx::embed_wgsl!("smaa.wgsl"),
-    deps: &[&crate::shading::SRGB],
+    deps: &[&super::tone_map::DITHER],
 };
 /// The entry points SMAA's pipelines are created with: each pass's
 /// fragment and vertex.
@@ -18,7 +22,17 @@ pub(crate) const DETECT_VERTEX_ENTRY: &str = "detect_vertex";
 pub(crate) const CALCULATE_ENTRY: &str = "calculate";
 pub(crate) const CALCULATE_VERTEX_ENTRY: &str = "calculate_vertex";
 pub(crate) const BLEND_ENTRY: &str = "blend";
+pub(crate) const BLEND_DIRECT_ENTRY: &str = "blend_direct";
 pub(crate) const BLEND_VERTEX_ENTRY: &str = "blend_vertex";
+
+/// Where blending writes.
+#[derive(Clone, Copy)]
+pub(crate) enum Destination<'a> {
+    /// A display-linear RGBA16F target a later pass presents.
+    Linear(&'a wgpu::TextureView),
+    /// The output, at the scene's size, with its transfer and dither.
+    Output(&'a wgpu::TextureView),
+}
 
 /// The targets' formats, SMAA.hlsl's: two edge flags, four blending
 /// weights, and the stencil that masks the weight pass (usage notes 1 and
@@ -38,7 +52,10 @@ enum Mask {
 }
 
 struct Bindings {
+    /// The input and whether blending writes the output, whose pipeline
+    /// has its own group.
     input: wgpu::TextureView,
+    direct: bool,
     groups: [wgpu::BindGroup; 3],
 }
 /// What SMAA holds at the scene size, only while it runs.
@@ -69,10 +86,12 @@ pub(crate) struct Smaa {
     tables: Option<Tables>,
     linear: wgpu::Sampler,
     point: wgpu::Sampler,
-    output_format: wgpu::TextureFormat,
+    output: Output,
     shader: SharedModule,
-    /// Blending, the same at every preset.
+    /// Blending, the same at every preset: into SMAA's own target, and to
+    /// the output, each from the first frame that blends there.
     blend: Compiled<wgpu::RenderPipeline>,
+    blend_direct: Compiled<wgpu::RenderPipeline>,
     /// The edge detection and weight pipelines of the preset last asked
     /// for, `asked`: another one replaces them, compiled or still a job.
     preset: Compiled<Preset>,
@@ -334,12 +353,9 @@ fn sampler(binding: u32, sampler: &wgpu::Sampler) -> wgpu::BindGroupEntry<'_> {
 impl Smaa {
     /// SMAA, holding no program: the first frame it runs asks for them.
     /// It runs once it holds the renderer's tables (`hold_tables`).
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        width: u32,
-        height: u32,
-        output_format: wgpu::TextureFormat,
-    ) -> Self {
+    /// `output` is the output blending writes where SMAA's is the last
+    /// pass.
+    pub(crate) fn new(device: &wgpu::Device, width: u32, height: u32, output: Output) -> Self {
         let size = [width.max(1), height.max(1)];
         Self {
             size,
@@ -356,9 +372,10 @@ impl Smaa {
                 label: Some("SMAA point clamp"),
                 ..Default::default()
             }),
-            output_format,
+            output,
             shader: SharedModule::composed("SMAA 1x", &SMAA),
             blend: Compiled::default(),
+            blend_direct: Compiled::default(),
             preset: Compiled::default(),
             asked: None,
         }
@@ -428,14 +445,15 @@ impl Smaa {
         }
     }
 
-    /// Source and destination must be distinct views with the current frame size.
-    /// Each preset runs the same three passes with no temporal state or jitter.
+    /// `input` antialiased into `destination`: distinct views with the
+    /// current frame size. Each preset runs the same three passes with no
+    /// temporal state or jitter.
     pub(crate) fn encode(
         &mut self,
         (device, compiler): (&wgpu::Device, &Compiler),
         encoder: &mut wgpu::CommandEncoder,
         input: &wgpu::TextureView,
-        output: &wgpu::TextureView,
+        destination: Destination<'_>,
         quality: SmaaQuality,
         timing: Option<&crate::timing::GpuTiming>,
     ) {
@@ -449,17 +467,33 @@ impl Smaa {
             self.preset.clear();
             self.bindings = None;
         }
-        let (shader, output_format) = (&self.shader, self.output_format);
-        let blend = self.blend.get(compiler, "SMAA blend", || {
+        let (shader, output) = (&self.shader, self.output);
+        let (direct, written) = match destination {
+            Destination::Linear(view) => (false, view),
+            Destination::Output(view) => (true, view),
+        };
+        let (blend, entry, format, encodes) = if direct {
+            let encodes = f64::from(output.encodes_srgb);
+            (
+                &mut self.blend_direct,
+                BLEND_DIRECT_ENTRY,
+                output.format,
+                encodes,
+            )
+        } else {
+            (&mut self.blend, BLEND_ENTRY, HDR, 0.)
+        };
+        let blend = blend.get(compiler, "SMAA blend", || {
             let shader = shader.clone();
             move |creator: &Creator<'_>| {
+                let [a, b, c, d, e, f] = preset(quality);
                 pipeline(
                     creator,
                     shader.get(creator.device()),
-                    BLEND_ENTRY,
+                    entry,
                     BLEND_VERTEX_ENTRY,
-                    output_format,
-                    &preset(quality),
+                    format,
+                    &[a, b, c, d, e, f, ("OUTPUT_ENCODES_SRGB", encodes)],
                     None,
                 )
             }
@@ -489,7 +523,7 @@ impl Smaa {
         let bindings = &mut self.bindings;
         if bindings
             .as_ref()
-            .is_none_or(|bindings| bindings.input != *input)
+            .is_none_or(|bindings| bindings.input != *input || bindings.direct != direct)
         {
             let detect = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("SMAA detect input"),
@@ -533,6 +567,7 @@ impl Smaa {
             });
             *bindings = Some(Bindings {
                 input: input.clone(),
+                direct,
                 groups: [detect, calculate, blend],
             });
         }
@@ -545,7 +580,7 @@ impl Smaa {
                 &targets.weights,
                 Some(MASKED),
             ),
-            (pipelines.blend, blend, output, None),
+            (pipelines.blend, blend, written, None),
         ] {
             let mask = mask.map(|ops| (&targets.mask, ops));
             draw(encoder, pipeline, group, view, mask, timing);

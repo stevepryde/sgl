@@ -36,13 +36,16 @@ use crate::view::targets::target_with_usage;
 /// Frame pixels per tile side: the gather's largest radius, which a tile's
 /// 3x3 neighbourhood reaches (`DOF_TILESIZE`).
 pub(crate) const TILE_SIZE: u32 = 32;
-/// Threads along each side of a workgroup.
+/// Threads along each side of a workgroup, in every pass but the tile
+/// pass, whose workgroup is one tile.
 const GROUP_SIZE: u32 = 8;
+/// The presort: the background's share of each half-size pixel's weight.
+/// WebGPU has no storage R8.
+const PRESORT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// The passes and their entry points in `depth_of_field.wgsl`, in order.
-pub(crate) const ENTRY_POINTS: [&str; 7] = [
-    "dof_tile_horizontal",
-    "dof_tile_vertical",
+pub(crate) const ENTRY_POINTS: [&str; 6] = [
+    "dof_tiles",
     "dof_neighborhood",
     "dof_prepass",
     "dof_main",
@@ -139,8 +142,6 @@ const LABEL: &str = "depth of field";
 /// The targets for one frame size.
 struct Targets {
     size: [u32; 2],
-    /// Each tile column's per frame row.
-    horizontal: wgpu::TextureView,
     tiles: wgpu::TextureView,
     neighborhood: wgpu::TextureView,
     /// Half the frame's size.
@@ -154,23 +155,23 @@ struct Targets {
 
 impl Targets {
     fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
-        let target = |label, size| {
+        let stored = |label, size, format| {
             target_with_usage(
                 device,
                 label,
                 size,
-                COLOR,
+                format,
                 wgpu::TextureUsages::STORAGE_BINDING,
             )
         };
+        let target = |label, size| stored(label, size, COLOR);
         let tiles = size.map(|v| v.div_ceil(TILE_SIZE));
         let half = size.map(|v| v.div_ceil(2));
         Self {
             size,
-            horizontal: target("depth of field tile columns", [tiles[0], size[1]]),
             tiles: target("depth of field tiles", tiles),
             neighborhood: target("depth of field tile neighbourhoods", tiles),
-            presort: target("depth of field presort", half),
+            presort: stored("depth of field presort", half, PRESORT),
             prefilter: target("depth of field prefilter", half),
             main: target("depth of field gather", half),
             postfilter: target("depth of field postfilter", half),
@@ -178,24 +179,25 @@ impl Targets {
         }
     }
 
-    /// Each pass's dispatch, in threads.
-    fn extents(&self) -> [[u32; 2]; 7] {
+    /// Each pass's dispatch, in workgroups: a tile each in the tile pass,
+    /// and `GROUP_SIZE` threads a side over the pass's target in the rest.
+    fn workgroups(&self) -> [[u32; 2]; 6] {
         let tiles = self.size.map(|v| v.div_ceil(TILE_SIZE));
         let half = self.size.map(|v| v.div_ceil(2));
+        let groups = |extent: [u32; 2]| extent.map(|v| v.div_ceil(GROUP_SIZE));
         [
-            [tiles[0], self.size[1]],
             tiles,
-            tiles,
-            half,
-            half,
-            half,
-            self.size,
+            groups(tiles),
+            groups(half),
+            groups(half),
+            groups(half),
+            groups(self.size),
         ]
     }
 }
 
 struct Filter {
-    pipelines: [wgpu::ComputePipeline; 7],
+    pipelines: [wgpu::ComputePipeline; 6],
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     targets: Option<Targets>,
@@ -203,7 +205,7 @@ struct Filter {
     replaced: bool,
     /// Each pass's group for each frame view focused (TAA alternates two)
     /// and surface depth, until the targets or the views are replaced.
-    groups: Vec<(wgpu::TextureView, wgpu::TextureView, [wgpu::BindGroup; 7])>,
+    groups: Vec<(wgpu::TextureView, wgpu::TextureView, [wgpu::BindGroup; 6])>,
 }
 
 impl Filter {
@@ -339,19 +341,15 @@ impl Filter {
             self.groups.clear();
         }
         let groups = self.groups(device, frame, depth);
-        let extents = self.targets.as_ref().unwrap().extents();
+        let workgroups = self.targets.as_ref().unwrap().workgroups();
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("depth of field"),
             timestamp_writes: timing.and_then(|t| t.compute_pass("depth of field")),
         });
-        for ((pipeline, group), extent) in self.pipelines.iter().zip(&groups).zip(extents) {
+        for ((pipeline, group), [x, y]) in self.pipelines.iter().zip(&groups).zip(workgroups) {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(
-                extent[0].div_ceil(GROUP_SIZE),
-                extent[1].div_ceil(GROUP_SIZE),
-                1,
-            );
+            pass.dispatch_workgroups(x, y, 1);
         }
     }
 
@@ -363,7 +361,7 @@ impl Filter {
         device: &wgpu::Device,
         frame: &wgpu::TextureView,
         depth: &wgpu::TextureView,
-    ) -> [wgpu::BindGroup; 7] {
+    ) -> [wgpu::BindGroup; 6] {
         if let Some((.., groups)) = self
             .groups
             .iter()
@@ -381,17 +379,16 @@ impl Filter {
                 settings(),
                 entry(1, view(depth)),
                 entry(2, view(frame)),
-                entry(4, view(&t.horizontal)),
+                entry(4, view(&t.tiles)),
             ],
-            vec![entry(3, view(&t.horizontal)), entry(4, view(&t.tiles))],
             vec![entry(3, view(&t.tiles)), entry(4, view(&t.neighborhood))],
             vec![
                 settings(),
                 entry(1, view(depth)),
                 entry(2, view(frame)),
                 entry(3, view(&t.neighborhood)),
-                entry(4, view(&t.presort)),
-                entry(5, view(&t.prefilter)),
+                entry(4, view(&t.prefilter)),
+                entry(5, view(&t.presort)),
                 sampler(),
             ],
             vec![

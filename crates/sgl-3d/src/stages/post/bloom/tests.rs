@@ -3,6 +3,53 @@ use super::*;
 use crate::stages::post::tests::exposure_texture;
 use crate::test_support::{half, hdr_texture, read, read_mip, to_half};
 
+/// The scene with bloom as the tone map reads it: its `hdr_scene`
+/// (`tone_map.wgsl`) of `completed` and bloom's `halo`, by the blend
+/// `inputs`' uniform holds, at each texel of an RGBA16F target of
+/// `completed`'s size. The composite is the tone map's own read of the
+/// scene, so its oracles read it there, before the curve.
+pub(in crate::stages::post) fn composited(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    inputs: &Inputs,
+    completed: &wgpu::TextureView,
+    halo: &wgpu::TextureView,
+) -> wgpu::TextureView {
+    static READ: crate::shading::Module = crate::shading::Module {
+        name: "tone_map_scene_read",
+        source: "@fragment fn read_scene(i:Output)->@location(0) vec4<f32> {\n \
+                 return vec4(hdr_scene(i.uv),1.);\n}\n",
+        deps: &[&crate::stages::post::tone_map::TONE_MAP],
+    };
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("the tone map's scene read"),
+        source: wgpu::ShaderSource::Wgsl(crate::shading::compose(&[&READ]).into()),
+    });
+    let pipeline = pipeline(
+        &crate::view::compile::Creator::now(device),
+        &[Some(inputs.layout())],
+        &shader,
+        "read_scene",
+        &[HDR],
+        (None, &[]),
+    )
+    .now();
+    let size = completed.texture().size();
+    let combined =
+        crate::view::targets::target(device, "scene with bloom", [size.width, size.height], HDR);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    super::super::inputs::draw(
+        &mut encoder,
+        &pipeline,
+        &inputs.group(device, completed, halo),
+        &combined,
+        "the tone map's scene read",
+        None,
+    );
+    queue.submit([encoder.finish()]);
+    combined
+}
+
 /// Rec. 709 luminance summed over an RGBA16F readback.
 fn total_luminance(texels: &[u8]) -> f64 {
     texels
@@ -70,7 +117,7 @@ fn conserves(device: &wgpu::Device, queue: &wgpu::Queue) {
             bytemuck::bytes_of(&settings(&parameters)),
         );
         let mut encoder = device.create_command_encoder(&Default::default());
-        let combined = bloom.encode(
+        bloom.encode(
             (device, &crate::view::compile::Compiler::new(device)),
             &mut encoder,
             &inputs,
@@ -80,6 +127,7 @@ fn conserves(device: &wgpu::Device, queue: &wgpu::Queue) {
             None,
         );
         queue.submit([encoder.finish()]);
+        let combined = composited(device, queue, &inputs, &scene, bloom.halo());
         let actual = read(device, queue, combined.texture(), 8);
         if parameters.intensity == 0. {
             assert_eq!(actual, input, "intensity 0 must leave the scene unchanged");
@@ -179,7 +227,7 @@ fn infinite_texels_leave_every_mip_finite() {
             bytemuck::bytes_of(&settings(&parameters)),
         );
         let mut encoder = device.create_command_encoder(&Default::default());
-        let combined = bloom.encode(
+        bloom.encode(
             (&device, &crate::view::compile::Compiler::new(&device)),
             &mut encoder,
             &inputs,
@@ -189,6 +237,7 @@ fn infinite_texels_leave_every_mip_finite() {
             None,
         );
         queue.submit([encoder.finish()]);
+        let combined = composited(&device, &queue, &inputs, &scene, bloom.halo());
         let mut failures = Vec::new();
         for (mip, view) in bloom.targets.mips.iter().enumerate() {
             let size = view
@@ -304,7 +353,8 @@ impl Rig {
     }
 
     /// Bloom of the scene holding `texel(x, y)`, in a frame the tone map
-    /// exposes by `exposure`, timed where `timing` is given.
+    /// exposes by `exposure`, timed where `timing` is given: the scene with
+    /// it, as the tone map reads it.
     fn encode(
         &mut self,
         texel: impl Fn(u32, u32) -> [f32; 3],
@@ -314,7 +364,7 @@ impl Rig {
         let scene = self.scene(texel);
         let exposure = exposure_texture(&self.device, &self.queue, exposure);
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let combined = self.bloom.encode(
+        self.bloom.encode(
             (&self.device, &self.compiler),
             &mut encoder,
             &self.inputs,
@@ -324,7 +374,13 @@ impl Rig {
             timing,
         );
         self.queue.submit([encoder.finish()]);
-        combined
+        composited(
+            &self.device,
+            &self.queue,
+            &self.inputs,
+            &scene,
+            self.bloom.halo(),
+        )
     }
 
     /// The luminance the first downsample alone writes to mip 0 at the
@@ -354,7 +410,7 @@ impl Rig {
         );
         let exposure = self.bloom.exposure(&self.device, &exposure);
         let targets = &self.bloom.targets;
-        let group = self.inputs.group(&self.device, &scene, &targets.combined);
+        let group = self.inputs.group(&self.device, &scene, &scene);
         pass(
             &mut encoder,
             None,
@@ -600,12 +656,12 @@ fn the_chain_stays_finite_and_in_range_at_any_exposure() {
 
 // Plausible defect: a pass of the chain left out of the `bloom` timing
 // group, as every downsample after the first and every upsample was, so
-// the group reported the first downsample and the composite alone and the
-// rest of bloom's GPU time fell between the frame's groups. Oracle: the
-// architecture's timing contract (every pass belongs to its stage's group)
-// and the passes the algorithm makes over a chain of n levels: one write
-// of each level going down, one of each but the coarsest coming back up,
-// and the composite, 2n.
+// the group reported the first downsample alone and the rest of bloom's
+// GPU time fell between the frame's groups. Oracle: the architecture's
+// timing contract (every pass belongs to its stage's group) and the passes
+// the algorithm makes over a chain of n levels: one write of each level
+// going down and one of each but the coarsest coming back up, 2n - 1; the
+// composite is the tone map's read of the scene, not a pass.
 #[test]
 fn every_pass_of_the_chain_is_in_the_bloom_timing_group() {
     let Some(gpu) = crate::test_support::device_choosing(|adapter| {
@@ -635,7 +691,7 @@ fn every_pass_of_the_chain_is_in_the_bloom_timing_group() {
                 .iter()
                 .map(|group| (group.name, group.passes))
                 .collect();
-            assert_eq!(timed, [("bloom", 2 * levels)]);
+            assert_eq!(timed, [("bloom", 2 * levels - 1)]);
             return;
         }
     }

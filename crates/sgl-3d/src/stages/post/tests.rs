@@ -402,6 +402,82 @@ fn smaa_antialiases_the_displayed_image_whatever_the_exposure() {
     }
 }
 
+// Defects: SMAA's blend to the output (the scene at the output's size,
+// nothing after SMAA) presents another image than SMAA's own target
+// resampled there does (no output transfer, another blend), or still
+// holds that target. The oracle is the other path, whose passes are its own:
+// the same frame with the diagnostics capture, which blends into SMAA's
+// target, resamples it into the capture and copies that to the output. An
+// 8-bit output that stores what is written takes both through the sRGB
+// encoding and the dither; they may differ by the one code the half-float
+// rounding WGSL leaves open allows (`present_rounded`). SMAA must also have
+// changed the image, so the comparison is of an antialiased one.
+#[test]
+fn smaa_at_the_output_size_presents_as_through_its_own_target() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let size = [48, 40];
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut post = with_tables(
+        &device,
+        &queue,
+        Post::new(&device, Output::texture(format), sizes(size), false),
+    );
+    let output = target(&device, "SMAA direct result", size, format);
+    let texels: Vec<[f32; 4]> = (0..size[1])
+        .flat_map(|y| {
+            (0..size[0]).map(move |x| {
+                let value = if 3 * x > 5 * y + 10 { 0.8 } else { 0.05 };
+                [value, 0.5 * value, 0.25 * value, 1.]
+            })
+        })
+        .collect();
+    let scene = crate::test_support::hdr_texture(&device, &queue, size, &texels);
+    let exposure = exposure_texture(&device, &queue, 1.);
+    let mut present = |smaa: Option<SmaaQuality>, capture: bool| {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        post.present(
+            (&device, &crate::view::compile::Compiler::new(&device)),
+            &queue,
+            &mut encoder,
+            &scene,
+            Presentation {
+                bloom: false,
+                smaa,
+                capture,
+                spatial: false,
+                sharpness: None,
+            },
+            look(&exposure),
+            &output,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        let held = post
+            .smaa_targets
+            .as_ref()
+            .is_some_and(|targets| targets.antialiased.is_some());
+        (read(&device, &queue, output.texture(), 4), held)
+    };
+    let (through_target, held) = present(Some(SmaaQuality::Medium), true);
+    assert!(held, "the capture reads SMAA's own target");
+    let (direct, held) = present(Some(SmaaQuality::Medium), false);
+    assert!(!held, "SMAA's own target is held with nothing reading it");
+    let (aliased, _) = present(None, false);
+    assert!(direct != aliased, "SMAA must change the diagonal");
+    let apart = direct
+        .iter()
+        .zip(&through_target)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap();
+    assert!(
+        apart <= 1,
+        "SMAA's blend to the output is {apart} codes from its own target's presentation"
+    );
+}
+
 #[test]
 fn spatial_upscaling_is_opt_in_and_does_not_replace_temporal_reconstruction() {
     use crate::settings::Upscaling;

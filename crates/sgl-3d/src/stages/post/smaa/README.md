@@ -69,16 +69,21 @@ A renderer decodes and uploads both once (`smaa::Tables::new`), the first
 frame one of its views may run SMAA (`renderer::frame::render`, a planning
 pass included), and every view shares them (`hold_tables`); a renderer
 whose views never run SMAA holds none. Call
-`Smaa::new(device, width, height, output_format, quality)`, then
-`resize(width, height)` when target size changes and `set_quality` when the
-preset does, which rebuilds the detection and weight pipelines.
-`encode(device, encoder, input, output, timing)` performs
-edge detection, weight calculation, and blending, making the scene-size edge,
-mask and weight targets on its first call at a size; `release` frees them while
-SMAA does not run, as does a resize. Input and output must be
-distinct equally sized views; input must be filterable and texture-bindable.
+`Smaa::new(device, width, height, output)`, then
+`resize(width, height)` when target size changes.
+`encode((device, compiler), encoder, input, destination, quality, timing)`
+performs edge detection, weight calculation, and blending, making the
+scene-size edge, mask and weight targets on its first call at a size and the
+detection and weight pipelines of a preset where it first runs; `release`
+frees the targets while SMAA does not run, as does a resize. Input and
+destination must be distinct equally sized views; input must be filterable
+and texture-bindable. Blending writes SMAA's own RGBA16F target
+(`Destination::Linear`), which a later pass resamples, upscales or sharpens
+to the output, or the output itself with its transfer and dither
+(`Destination::Output`), where the scene is at the output's size and no pass
+follows SMAA.
 Input is tone-mapped, display-linear colour (RGBA16F at the scene size, before
-the resample to the output and its dither). Edge detection compares its sRGB
+the output's transfer and dither). Edge detection compares its sRGB
 encoding, the gamma-space colour `SMAA.hlsl`'s colour edge detection and
 thresholds require; blending mixes the linear colour, as `SMAA.hlsl` asks of
 its neighbourhood blending. Godot 4's SMAA runs at the same place, on its tone

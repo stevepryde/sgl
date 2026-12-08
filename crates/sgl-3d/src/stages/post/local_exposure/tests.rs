@@ -556,7 +556,13 @@ fn local_exposure_reads_the_bloomed_scene() {
         Some(&bloom),
     );
     let mut plain = post(&device);
-    let combined = bloomed.bloom.combined().clone();
+    let combined = super::super::bloom::tests::composited(
+        &device,
+        &queue,
+        &bloomed.inputs,
+        &scene,
+        bloomed.bloom.halo(),
+    );
     let without = present(&mut plain, &device, &queue, &combined, 1., contrasts, None);
     for (i, (a, b)) in with_bloom.iter().zip(&without).enumerate() {
         let [x, y] = [i as u32 % SIZE[0], i as u32 / SIZE[0]];

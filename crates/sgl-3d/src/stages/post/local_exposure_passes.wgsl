@@ -7,16 +7,25 @@
 // sections 2.3 and 3); see local_exposure.wgsl.
 
 // The build reads the image and the frame's 1x1 exposure multiplier and
-// writes the grid's sums and the cells' mean V.
+// writes the grid's sums and the cells' mean V. The image is the completed
+// scene with the frame's bloom, as the tone map reads it (tone_map.wgsl
+// hdr_scene): mip 0 of bloom's chain through its tent, by the blend
+// `bloom::BloomSettings` holds, 0 in a frame without bloom.
 @group(0) @binding(0) var local_exposure_scene:texture_2d<f32>;
 @group(0) @binding(1) var local_exposure_exposure:texture_2d<f32>;
 @group(0) @binding(2) var local_exposure_grid_out:texture_storage_3d<rgba16float,write>;
 @group(0) @binding(3) var local_exposure_mean_out:texture_storage_2d<rgba16float,write>;
+@group(0) @binding(9) var local_exposure_bloom:texture_2d<f32>;
+struct LocalExposureBloom {
+ composite_blend:f32,
+}
+@group(0) @binding(10) var<uniform> local_exposure_bloom_settings:LocalExposureBloom;
 // The grid blur reads one grid and writes the other.
 @group(0) @binding(4) var local_exposure_grid_in:texture_3d<f32>;
 @group(0) @binding(5) var local_exposure_grid_blurred:texture_storage_3d<rgba16float,write>;
 // The Gaussian and the upsample read one 2D image and write another; the
-// upsample filters it through an edge-clamping linear sampler.
+// upsample filters it through an edge-clamping linear sampler, which the
+// build filters the bloom through.
 @group(0) @binding(6) var local_exposure_image_in:texture_2d<f32>;
 @group(0) @binding(7) var local_exposure_image_out:texture_storage_2d<rgba16float,write>;
 @group(0) @binding(8) var local_exposure_linear:sampler;
@@ -38,6 +47,17 @@ const LOCAL_EXPOSURE_GRID_TAPS:i32=5;
 // third of it, 27 taps.
 const LOCAL_EXPOSURE_GAUSSIAN_RADIUS:i32=13;
 const LOCAL_EXPOSURE_GAUSSIAN_SIGMA:f32=13./3.;
+// Its weight at each distance from the centre, 0 to the radius:
+// exp(-d² / (2 sigma²)), evaluated when the shader is compiled.
+const LOCAL_EXPOSURE_GAUSSIAN_FALLOFF:f32=-1./(2.*LOCAL_EXPOSURE_GAUSSIAN_SIGMA*LOCAL_EXPOSURE_GAUSSIAN_SIGMA);
+const LOCAL_EXPOSURE_GAUSSIAN_WEIGHTS=array<f32,LOCAL_EXPOSURE_GAUSSIAN_RADIUS+1>(
+ exp(0.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),exp(1.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),
+ exp(4.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),exp(9.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),
+ exp(16.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),exp(25.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),
+ exp(36.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),exp(49.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),
+ exp(64.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),exp(81.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),
+ exp(100.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),exp(121.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),
+ exp(144.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),exp(169.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF));
 // The upsample's factor each way.
 const LOCAL_EXPOSURE_UPSAMPLE:u32=4u;
 
@@ -69,16 +89,31 @@ fn local_exposure_build(
  let steps=(extent+stride-1u)/stride;
  let count=steps.x*steps.y;
  let exposure=textureLoad(local_exposure_exposure,vec2(0),0).r;
+ let blend=local_exposure_bloom_settings.composite_blend;
  var sums:array<vec2<f32>,LOCAL_EXPOSURE_SLICES>;
  var total=0.;
+ // The thread's texels, every BUILD_THREADS-th of the cell's in row
+ // order: texel k is step (k % steps.x, k / steps.x), walked by adding
+ // the stride's own remainder and quotient, one division a thread
+ // instead of one a texel.
+ var step=vec2(thread%steps.x,thread/steps.x);
+ let advance=vec2(LOCAL_EXPOSURE_BUILD_THREADS%steps.x,LOCAL_EXPOSURE_BUILD_THREADS/steps.x);
  // At most TILE_SIDE x TILE_SIDE texels a cell, shared by the threads.
  for (var i=0u;i<LOCAL_EXPOSURE_TILE_SIDE*LOCAL_EXPOSURE_TILE_SIDE/LOCAL_EXPOSURE_BUILD_THREADS;i++) {
-  let k=thread+i*LOCAL_EXPOSURE_BUILD_THREADS;
-  if k>=count {
+  if step.y>=steps.y {
    break;
   }
-  let p=start+vec2(k%steps.x,k/steps.x)*stride;
-  let color=finite_scene_color(textureLoad(local_exposure_scene,p,0)).rgb;
+  let p=start+step*stride;
+  step+=advance;
+  if step.x>=steps.x {
+   step-=vec2(steps.x,0u);
+   step.y+=1u;
+  }
+  var color=finite_scene_color(textureLoad(local_exposure_scene,p,0)).rgb;
+  if blend>0. {
+   let uv=(vec2<f32>(p)+.5)/vec2<f32>(size);
+   color=mix(color,sample_input_3x3_tent(local_exposure_bloom,local_exposure_linear,uv),blend);
+  }
   let v=local_exposure_v(max(color,vec3(0.))*exposure);
   let z=local_exposure_slice(v);
   let lower=min(u32(z),LOCAL_EXPOSURE_SLICES-2u);
@@ -156,7 +191,7 @@ fn local_exposure_gaussian(@builtin(global_invocation_id) id:vec3<u32>) {
  var sum=0.;
  var weights=0.;
  for (var t=-LOCAL_EXPOSURE_GAUSSIAN_RADIUS;t<=LOCAL_EXPOSURE_GAUSSIAN_RADIUS;t++) {
-  let w=exp(-f32(t*t)/(2.*LOCAL_EXPOSURE_GAUSSIAN_SIGMA*LOCAL_EXPOSURE_GAUSSIAN_SIGMA));
+  let w=LOCAL_EXPOSURE_GAUSSIAN_WEIGHTS[abs(t)];
   let q=clamp(p+t*axis,vec2(0),size-1);
   sum+=w*textureLoad(local_exposure_image_in,q,0).r;
   weights+=w;

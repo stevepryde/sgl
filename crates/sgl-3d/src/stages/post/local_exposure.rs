@@ -17,7 +17,8 @@
 //! nothing else is ported.
 //!
 //! Passes, one compute pass of dispatches (timing group `local exposure`):
-//! the build (one workgroup a cell, every texel visited once), the grid's
+//! the build (one workgroup a cell, every texel visited once, each with
+//! the frame's bloom mixed in as the tone map mixes it), the grid's
 //! blur along x, y and slice, the means' Gaussian along x and y, and the
 //! upsample. Targets: two RGBA16F grids of cells x slices, two RGBA16F
 //! cell-mean images and the upsampled base, under 1 MB at any scene size.
@@ -36,7 +37,11 @@ pub(crate) static LOCAL_EXPOSURE: crate::shading::Module = crate::shading::Modul
 pub(crate) static LOCAL_EXPOSURE_PASSES: crate::shading::Module = crate::shading::Module {
     name: "local_exposure_passes",
     source: sgl_post_fx::embed_wgsl!("local_exposure_passes.wgsl"),
-    deps: &[&LOCAL_EXPOSURE, &crate::shading::SCENE_COLOR],
+    deps: &[
+        &LOCAL_EXPOSURE,
+        &crate::shading::SCENE_COLOR,
+        &super::bloom::BLOOM_TENT,
+    ],
 };
 /// The entry points the passes' pipelines are created with.
 pub(crate) const BUILD_ENTRY: &str = "local_exposure_build";
@@ -201,12 +206,26 @@ struct Targets {
     /// The fixed passes' groups: grid blur x, y, slice; Gaussian x, y;
     /// upsample, which binds the sampler too.
     groups: [wgpu::BindGroup; 6],
-    /// The build's groups for the last two image and exposure views it
-    /// read, since a temporal antialiasing resolve hands it either half of
-    /// its history pair in turn (AR-14), and the slot the next new pair
+    /// The build's groups for the last two scene, bloom and exposure views
+    /// it read, since a temporal antialiasing resolve hands it either half
+    /// of its history pair in turn (AR-14), and the slot the next new set
     /// replaces.
-    build: [Option<(wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>; 2],
+    build: [Option<([wgpu::TextureView; 3], wgpu::BindGroup)>; 2],
     replaced: usize,
+}
+
+/// The image the build reads: what the tone map is about to read.
+#[derive(Clone, Copy)]
+pub(super) struct Image<'a> {
+    /// The completed scene.
+    pub scene: &'a wgpu::TextureView,
+    /// Mip 0 of bloom's chain, which the tone map's composite mixes into
+    /// the scene, and `bloom::BloomSettings`, by which it does: a blend of
+    /// 0 in a frame without bloom, where the view is not read.
+    pub bloom: &'a wgpu::TextureView,
+    pub blend: &'a wgpu::Buffer,
+    /// The frame's exposure multiplier.
+    pub exposure: &'a wgpu::TextureView,
 }
 
 #[derive(Default)]
@@ -224,7 +243,8 @@ struct Pipelines {
     grid_layout: wgpu::BindGroupLayout,
     image_layout: wgpu::BindGroupLayout,
     upsample_layout: wgpu::BindGroupLayout,
-    /// The upsample's edge-clamping linear sampler.
+    /// The upsample's edge-clamping linear sampler, and the build's of
+    /// the bloom.
     sampler: wgpu::Sampler,
 }
 
@@ -264,13 +284,15 @@ fn storage_entry(
     }
 }
 
-/// A group of `layout` binding `views` at their bindings, and `sampler` at
-/// binding 8 where given.
+/// A group of `layout` binding `views` at their bindings, `sampler` at
+/// binding 8 where given and `blend` (`bloom::BloomSettings`) at binding 10
+/// where given.
 fn group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     views: &[(u32, &wgpu::TextureView)],
     sampler: Option<&wgpu::Sampler>,
+    blend: Option<&wgpu::Buffer>,
 ) -> wgpu::BindGroup {
     let entries: Vec<_> = views
         .iter()
@@ -281,6 +303,10 @@ fn group(
         .chain(sampler.map(|sampler| wgpu::BindGroupEntry {
             binding: 8,
             resource: wgpu::BindingResource::Sampler(sampler),
+        }))
+        .chain(blend.map(|blend| wgpu::BindGroupEntry {
+            binding: 10,
+            resource: blend.as_entire_binding(),
         }))
         .collect();
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -306,6 +332,12 @@ impl Pipelines {
                 entries,
             })
         };
+        let sampler_entry = wgpu::BindGroupLayoutEntry {
+            binding: 8,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
         let build_layout = layout(
             "local exposure build",
             &[
@@ -313,6 +345,18 @@ impl Pipelines {
                 texture_entry(1, D2, false),
                 storage_entry(2, D3),
                 storage_entry(3, D2),
+                sampler_entry,
+                texture_entry(9, D2, true),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         );
         let grid_layout = layout(
@@ -328,16 +372,11 @@ impl Pipelines {
             &[
                 texture_entry(6, D2, true),
                 storage_entry(7, D2),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 8,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                sampler_entry,
             ],
         );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("local exposure upsample"),
+            label: Some("local exposure linear clamp"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
@@ -416,11 +455,13 @@ impl Pipelines {
                 &self.grid_layout,
                 &[(4, &grid), (5, &grid_blurred)],
                 None,
+                None,
             ),
             group(
                 device,
                 &self.grid_layout,
                 &[(4, &grid_blurred), (5, &grid)],
+                None,
                 None,
             ),
             group(
@@ -428,11 +469,13 @@ impl Pipelines {
                 &self.grid_layout,
                 &[(4, &grid), (5, &grid_blurred)],
                 None,
+                None,
             ),
             group(
                 device,
                 &self.image_layout,
                 &[(6, &mean), (7, &mean_blurred)],
+                None,
                 None,
             ),
             group(
@@ -440,12 +483,14 @@ impl Pipelines {
                 &self.image_layout,
                 &[(6, &mean_blurred), (7, &mean)],
                 None,
+                None,
             ),
             group(
                 device,
                 &self.upsample_layout,
                 &[(6, &mean), (7, &base)],
                 Some(&self.sampler),
+                None,
             ),
         ];
         Targets {
@@ -474,16 +519,15 @@ impl LocalExposure {
         self.targets = None;
     }
 
-    /// The base layer of `scene`, the image the tone map is about to read
-    /// at `scene_size`, under the frame's `exposure`: the blurred grid and
-    /// the upsampled Gaussian, which the tone map's lookup samples.
+    /// The base layer of `image`, what the tone map is about to read at
+    /// `scene_size`, under the frame's exposure: the blurred grid and the
+    /// upsampled Gaussian, which the tone map's lookup samples.
     /// None in a planning pass while its pipelines are missing.
     pub fn encode(
         &mut self,
         (device, compiler): (&wgpu::Device, &Compiler),
         encoder: &mut wgpu::CommandEncoder,
-        scene: &wgpu::TextureView,
-        exposure: &wgpu::TextureView,
+        image: Image<'_>,
         scene_size: [u32; 2],
         timing: Option<&crate::timing::GpuTiming>,
     ) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
@@ -500,10 +544,10 @@ impl LocalExposure {
         let targets = self
             .targets
             .get_or_insert_with(|| pipelines.targets(device, scene_size));
-        let held = targets
-            .build
-            .iter()
-            .position(|slot| matches!(slot, Some((s, e, _)) if s == scene && e == exposure));
+        let read = [image.scene, image.bloom, image.exposure];
+        let held = targets.build.iter().position(
+            |slot| matches!(slot, Some((views, _)) if views.iter().eq(read.iter().copied())),
+        );
         let slot = held.unwrap_or_else(|| {
             let slot = targets.replaced;
             targets.replaced = 1 - slot;
@@ -511,17 +555,19 @@ impl LocalExposure {
                 device,
                 &pipelines.build_layout,
                 &[
-                    (0, scene),
-                    (1, exposure),
+                    (0, image.scene),
+                    (1, image.exposure),
                     (2, &targets.grid),
                     (3, &targets.mean),
+                    (9, image.bloom),
                 ],
-                None,
+                Some(&pipelines.sampler),
+                Some(image.blend),
             );
-            targets.build[slot] = Some((scene.clone(), exposure.clone(), build));
+            targets.build[slot] = Some((read.map(Clone::clone), build));
             slot
         });
-        let build = &targets.build[slot].as_ref().unwrap().2;
+        let build = &targets.build[slot].as_ref().unwrap().1;
         let [x, y] = targets.cells;
         let base = [x * UPSAMPLE, y * UPSAMPLE];
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {

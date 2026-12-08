@@ -5,27 +5,39 @@
 //! that would be wider than the device allows), each level by a 13-tap filter,
 //! the first with a Karis average in the frame's exposed light (D-113); the
 //! chain is upsampled back by a 3×3 tent, each level blended into the next
-//! finer one by Bevy's blend factor for it; and the last upsample is mixed
-//! into the completed scene at the scene size. Every pass is in the `bloom`
-//! timing group.
+//! finer one by Bevy's blend factor for it. The last upsample, of mip 0
+//! into the completed scene, is not a pass: the tone map takes it as it
+//! reads the scene (`tone_map.wgsl` `hdr_scene`), and local exposure's
+//! build alike, by `BloomSettings::composite_blend`, so the scene with
+//! bloom is never a target of its own (D-175). Every pass is in the
+//! `bloom` timing group; the composite's share is the tone map's.
 use super::inputs::{Inputs, pipeline, sampled};
 use crate::BloomParameters;
 use crate::shading::gbuffer::COLOR as HDR;
 use crate::view::compile::{Compiled, Compiler, Creation, Creator};
-use crate::view::targets::target;
 
-/// The downsamples, upsamples and composite.
+/// The upsample filter the chain, the tone map's composite and local
+/// exposure's build share.
+pub(crate) static BLOOM_TENT: crate::shading::Module = crate::shading::Module {
+    name: "bloom_tent",
+    source: sgl_post_fx::embed_wgsl!("bloom_tent.wgsl"),
+    deps: &[],
+};
+/// The downsamples and upsamples.
 pub(crate) static BLOOM: crate::shading::Module = crate::shading::Module {
     name: "bloom",
     source: sgl_post_fx::embed_wgsl!("bloom.wgsl"),
-    deps: &[&super::inputs::INPUTS, &crate::shading::LUMINANCE],
+    deps: &[
+        &super::inputs::INPUTS,
+        &crate::shading::LUMINANCE,
+        &BLOOM_TENT,
+    ],
 };
 /// The entry points bloom's pipelines are created with, beside
 /// `inputs::VS_ENTRY`.
 pub(crate) const DOWNSAMPLE_FIRST_ENTRY: &str = "downsample_first";
 pub(crate) const DOWNSAMPLE_ENTRY: &str = "downsample";
 pub(crate) const UPSAMPLE_ENTRY: &str = "upsample";
-pub(crate) const COMPOSITE_ENTRY: &str = "composite";
 
 /// Bevy's default `max_mip_dimension`: mip 0's height.
 const MAX_MIP_DIMENSION: u32 = 512;
@@ -39,19 +51,15 @@ const LOW_FREQUENCY_BOOST: f32 = 0.7;
 const LOW_FREQUENCY_BOOST_CURVATURE: f32 = 0.95;
 const HIGH_PASS_FREQUENCY: f32 = 1.;
 
-/// `BloomSettings` in `inputs.wgsl`: what bloom's composite reads.
+/// `BloomSettings` in `inputs.wgsl`: what the tone map's composite and
+/// local exposure's build read. The default is a frame without bloom.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct BloomSettings {
     /// Bevy's blend factor of the last upsample: the share of the completed
-    /// scene the bloom replaces.
+    /// scene the bloom replaces, 0 in a frame without bloom, which reads
+    /// no bloom.
     composite_blend: f32,
-}
-
-impl Default for BloomSettings {
-    fn default() -> Self {
-        settings(&BloomParameters::default())
-    }
 }
 
 /// The settings uniform for the frame's `bloom`.
@@ -65,12 +73,21 @@ pub(crate) fn settings(bloom: &BloomParameters) -> BloomSettings {
 #[cfg(test)]
 pub(crate) fn mirrors() -> Vec<crate::shading::layout_tests::Mirror> {
     use crate::shading::layout_tests::mirror;
-    vec![mirror!(
-        "bloom",
-        "BloomSettings",
-        BloomSettings,
-        [composite_blend]
-    )]
+    vec![
+        mirror!("bloom", "BloomSettings", BloomSettings, [composite_blend]),
+        mirror!(
+            "tone_map",
+            "BloomSettings",
+            BloomSettings,
+            [composite_blend]
+        ),
+        mirror!(
+            "local_exposure_passes",
+            "LocalExposureBloom",
+            BloomSettings,
+            [composite_blend]
+        ),
+    ]
 }
 
 /// Bevy's `compute_blend_factor` for its energy-conserving composite: the
@@ -116,8 +133,6 @@ const CHAIN_READBACK: wgpu::TextureUsages = wgpu::TextureUsages::empty();
 struct Targets {
     /// One view per mip of the chain.
     mips: Vec<wgpu::TextureView>,
-    /// The completed scene with bloom, at the scene size.
-    combined: wgpu::TextureView,
     /// Made for bloom that runs.
     enabled: bool,
 }
@@ -129,11 +144,11 @@ impl Targets {
         scene_size: [u32; 2],
         enabled: bool,
     ) -> Self {
-        let (size, mip_count, combined) = if enabled {
+        let (size, mip_count) = if enabled {
             let largest = device.limits().max_texture_dimension_2d;
-            (chain_size(scene_size, largest), MIP_COUNT, scene_size)
+            (chain_size(scene_size, largest), MIP_COUNT)
         } else {
-            ([1, 1], 1, [1, 1])
+            ([1, 1], 1)
         };
         let chain = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("bloom mip chain"),
@@ -161,7 +176,6 @@ impl Targets {
                     })
                 })
                 .collect(),
-            combined: target(device, "HDR scene with bloom", combined, HDR),
             enabled,
         }
     }
@@ -184,7 +198,6 @@ struct Pipelines {
     downsample_first: wgpu::RenderPipeline,
     downsample: wgpu::RenderPipeline,
     upsample: wgpu::RenderPipeline,
-    composite: wgpu::RenderPipeline,
 }
 
 impl Pipelines {
@@ -223,13 +236,11 @@ impl Pipelines {
             pipeline(&exposed[..], DOWNSAMPLE_FIRST_ENTRY, format, None),
             pipeline(&input, DOWNSAMPLE_ENTRY, format, None),
             pipeline(&input, UPSAMPLE_ENTRY, format, Some(blend)),
-            pipeline(&input, COMPOSITE_ENTRY, HDR, None),
         ])
-        .map(|[downsample_first, downsample, upsample, composite]| Self {
+        .map(|[downsample_first, downsample, upsample]| Self {
             downsample_first,
             downsample,
             upsample,
-            composite,
         })
     }
 }
@@ -265,15 +276,10 @@ impl Bloom {
         self.targets = Targets::new(device, self.format, scene_size, enabled);
     }
 
-    /// Mip 0, which every post group binds as its bloom view.
+    /// Mip 0, which every post group binds as its bloom view: the bloom
+    /// the tone map's composite upsamples into the completed scene.
     pub fn halo(&self) -> &wgpu::TextureView {
         &self.targets.mips[0]
-    }
-
-    /// The scene with bloom mixed in, as the last `encode` left it.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub fn combined(&self) -> &wgpu::TextureView {
-        &self.targets.combined
     }
 
     /// Sizes the targets for whether bloom runs this frame. True when the
@@ -307,8 +313,8 @@ impl Bloom {
 
     /// After `prepare` with bloom on: `completed`, which the tone map will
     /// expose by `exposure`, down the mip chain and back up as `bloom`
-    /// blends it, then mixed into the combined target, which it returns.
-    /// The composite's blend is `settings(bloom)` in the inputs' uniform.
+    /// blends it, into mip 0 (`halo`), which the tone map's composite then
+    /// mixes into the scene by `settings(bloom)` in the inputs' uniform.
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -319,25 +325,24 @@ impl Bloom {
         exposure: &wgpu::TextureView,
         bloom: &BloomParameters,
         timing: Option<&crate::timing::GpuTiming>,
-    ) -> wgpu::TextureView {
+    ) {
         let exposure = self.exposure(device, exposure);
         let t = &self.targets;
         let format = self.format;
-        // A planning pass that lacks the pipelines leaves the passes out:
-        // the combined target is handed on either way.
+        // A planning pass that lacks the pipelines leaves the passes out.
         let Some(pipelines) = self.pipelines.get(compiler, "bloom", || {
             let layout = inputs.layout().clone();
             let exposure = self.exposure_layout.clone();
             move |creator: &Creator<'_>| Pipelines::new(creator, &layout, &exposure, format)
         }) else {
-            return t.combined.clone();
+            return;
         };
         let mut draw = |label, pipeline, groups: &[&wgpu::BindGroup], target, blend| {
             pass(encoder, timing, label, pipeline, groups, target, blend);
         };
-        // Mip passes bind the combined target, which none of them writes, as
-        // the group's unread bloom view.
-        let group = inputs.group(device, completed, &t.combined);
+        // A mip pass reads no bloom: its group binds the level it reads as
+        // the bloom view too, which the pass does not write.
+        let group = inputs.group(device, completed, completed);
         draw(
             "bloom first downsample",
             &pipelines.downsample_first,
@@ -346,7 +351,7 @@ impl Bloom {
             None,
         );
         for mip in 1..t.mips.len() {
-            let group = inputs.group(device, &t.mips[mip - 1], &t.combined);
+            let group = inputs.group(device, &t.mips[mip - 1], &t.mips[mip - 1]);
             draw(
                 "bloom downsample",
                 &pipelines.downsample,
@@ -357,7 +362,7 @@ impl Bloom {
         }
         let max_mip = t.mips.len() as u32 - 1;
         for mip in (1..t.mips.len()).rev() {
-            let group = inputs.group(device, &t.mips[mip], &t.combined);
+            let group = inputs.group(device, &t.mips[mip], &t.mips[mip]);
             draw(
                 "bloom upsample",
                 &pipelines.upsample,
@@ -366,15 +371,6 @@ impl Bloom {
                 Some(blend_factor(bloom, mip as u32, max_mip)),
             );
         }
-        let group = inputs.group(device, completed, &t.mips[0]);
-        draw(
-            "bloom composite",
-            &pipelines.composite,
-            &[&group],
-            &t.combined,
-            None,
-        );
-        t.combined.clone()
     }
 }
 
@@ -427,4 +423,4 @@ fn pass(
 #[cfg(test)]
 mod sizing_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests;
+pub(super) mod tests;

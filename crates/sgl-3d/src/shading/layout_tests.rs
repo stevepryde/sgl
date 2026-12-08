@@ -434,6 +434,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 smaa::CALCULATE_ENTRY,
                 smaa::BLEND_VERTEX_ENTRY,
                 smaa::BLEND_ENTRY,
+                smaa::BLEND_DIRECT_ENTRY,
             ],
         ),
         (
@@ -450,7 +451,6 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 bloom::DOWNSAMPLE_FIRST_ENTRY,
                 bloom::DOWNSAMPLE_ENTRY,
                 bloom::UPSAMPLE_ENTRY,
-                bloom::COMPOSITE_ENTRY,
             ],
         ),
         (

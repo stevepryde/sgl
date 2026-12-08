@@ -1,9 +1,13 @@
-//! Post: bloom, whose first downsample weighs the scene as the frame's
-//! exposure shows it, then local exposure's base where the frame asks for it
-//! (`local_exposure`), then tone mapping with the frame's exposure, local
-//! exposure and colour grading, dithered to the output; where SMAA runs (or stands in for TAA
-//! that did not run), tone mapping at the scene size, SMAA, then the
-//! antialiased scene resampled and dithered to the output. Opt-in spatial
+//! Post: bloom's chain, whose first downsample weighs the scene as the
+//! frame's exposure shows it, then local exposure's base where the frame
+//! asks for it (`local_exposure`), then tone mapping, which mixes the
+//! chain's mip 0 into the scene as it reads it (bloom's composite, D-175),
+//! with the frame's exposure, local exposure and colour grading, dithered
+//! to the output; where SMAA runs (or stands in for TAA
+//! that did not run), tone mapping at the scene size, then SMAA, whose
+//! blend writes the output, dithered, where the scene is at its size and
+//! nothing follows; else the antialiased scene resampled and dithered to
+//! the output. Opt-in spatial
 //! upscaling reconstructs a smaller scene with AMD FSR1 EASU, in the final
 //! pass where nothing sharpens it. Where sharpening is in effect, the final
 //! pass, which writes the output transfer and the dither, runs AMD's RCAS
@@ -19,13 +23,16 @@
 //! (`inputs`), which antialiasing completed it (`Completed`), and the
 //! frame's exposure (`stages::exposure`).
 //! Writes: its own bloom chain, local exposure's grid and base while it
-//! runs, combined HDR, SMAA, tone-mapped scene,
+//! runs, SMAA, tone-mapped scene,
 //! antialiased and tone-mapped targets, EASU's output-size target where RCAS
 //! sharpens it, the sharpening input, and the output. The diagnostic output-size
 //! tone-mapped target exists only while capture is enabled, and holds the
 //! final image, sharpened where sharpening runs, undithered. The tone-mapped
-//! scene, antialiased and SMAA's edge, mask and weight targets are made the first
-//! frame SMAA runs at the scene size; SMAA's own are released when it stops.
+//! scene and SMAA's edge, mask
+//! and weight targets are made the first frame SMAA runs at the scene size,
+//! and the antialiased scene the first frame a pass after SMAA reads it (a
+//! resample to another size, EASU, RCAS or the diagnostics capture); SMAA's
+//! own are released when it stops.
 //! The output-size sharpening input is made the first frame that sharpens
 //! without SMAA or EASU, and released the first that does not.
 //! Honours: bloom (and the frame's authored bloom parameters, and the
@@ -35,7 +42,9 @@
 //! sharpness, the bloom and SMAA diagnostics layers and the diagnostics
 //! tone-map capture.
 //! Timing groups: `bloom`, `local exposure`, `SMAA`, `tone map`, `spatial
-//! upscale`, `sharpening`. `tone map` includes local exposure's lookup. While SMAA runs, `tone map` also times the resample after
+//! upscale`, `sharpening`. `tone map` includes bloom's composite and local
+//! exposure's lookup. While SMAA runs and is not the last pass, `tone map`
+//! also times the resample after
 //! it, so its passes are not consecutive; the group sums them. `spatial
 //! upscale` times EASU, in the final pass where it runs there; `sharpening`
 //! times the final pass where it runs RCAS, and `tone map` the final pass
@@ -81,7 +90,7 @@ struct Look<'a> {
 }
 
 /// Tone mapping's scene-size output for SMAA or spatial upscaling, and
-/// SMAA's output only while it runs.
+/// SMAA's output only while it runs and a pass after it reads one.
 struct SmaaTargets {
     /// The tone-mapped scene.
     tone_mapped: wgpu::TextureView,
@@ -100,6 +109,9 @@ impl SmaaTargets {
 pub(crate) struct Post {
     inputs: inputs::Inputs,
     bloom: bloom::Bloom,
+    /// The bloom settings the inputs' uniform holds, once a frame wrote
+    /// them.
+    blend: Option<bloom::BloomSettings>,
     smaa: smaa::Smaa,
     scene_size: [u32; 2],
     output_size: [u32; 2],
@@ -120,7 +132,8 @@ impl Post {
         let inputs = inputs::Inputs::new(device);
         Self {
             bloom: bloom::Bloom::new(device, sizes.scene, bloom_enabled),
-            smaa: smaa::Smaa::new(device, sizes.scene[0], sizes.scene[1], HDR),
+            blend: None,
+            smaa: smaa::Smaa::new(device, sizes.scene[0], sizes.scene[1], output),
             scene_size: sizes.scene,
             output_size: sizes.output,
             fsr1: fsr1::Fsr1::default(),
@@ -226,14 +239,23 @@ impl Post {
             self.inputs.forget();
         }
         // Without bloom, or at intensity 0 where Bevy skips its node, the
-        // completed scene goes to tone mapping.
-        let combined = if presentation.bloom && look.bloom.intensity != 0. {
+        // tone map reads the completed scene alone: a blend of 0.
+        let blooms = presentation.bloom && look.bloom.intensity != 0.;
+        let blend = if blooms {
+            bloom::settings(look.bloom)
+        } else {
+            bloom::BloomSettings::default()
+        };
+        if self.blend != Some(blend) {
             crate::counters::write_buffer(
                 queue,
                 &self.inputs.settings,
                 0,
-                bytemuck::bytes_of(&bloom::settings(look.bloom)),
+                bytemuck::bytes_of(&blend),
             );
+            self.blend = Some(blend);
+        }
+        if blooms {
             self.bloom.encode(
                 (device, compiler),
                 encoder,
@@ -242,19 +264,21 @@ impl Post {
                 look.exposure,
                 look.bloom,
                 timing,
-            )
-        } else {
-            completed.clone()
-        };
-        let combined = &combined;
+            );
+        }
         // Local exposure's base, from the image the tone map is about to
-        // read, at the frame's exposure.
+        // read, the completed scene with the frame's bloom, at the frame's
+        // exposure.
         let lookup = look.local_exposure.contrasts().and_then(|contrasts| {
             let (grid, base) = self.local_exposure.encode(
                 (device, compiler),
                 encoder,
-                combined,
-                look.exposure,
+                local_exposure::Image {
+                    scene: completed,
+                    bloom: self.bloom.halo(),
+                    blend: &self.inputs.settings,
+                    exposure: look.exposure,
+                },
                 self.scene_size,
                 timing,
             )?;
@@ -303,7 +327,7 @@ impl Post {
                     queue,
                     encoder,
                     &self.inputs,
-                    combined,
+                    completed,
                     self.bloom.halo(),
                     look.exposure,
                     look.grading,
@@ -324,7 +348,7 @@ impl Post {
                 queue,
                 encoder,
                 &self.inputs,
-                combined,
+                completed,
                 self.bloom.halo(),
                 look.exposure,
                 look.grading,
@@ -350,12 +374,23 @@ impl Post {
         let targets = self
             .smaa_targets
             .get_or_insert_with(|| SmaaTargets::new(device, scene_size));
+        // SMAA's blend is the frame's last pass where the scene is at the
+        // output's size and nothing sharpens or captures it: it writes the
+        // output, and its own target is neither made nor resampled
+        // (D-175).
+        let last = presentation.smaa.is_some()
+            && scene_size == output_size
+            && presentation.sharpness.is_none()
+            && !presentation.capture;
+        if (presentation.smaa.is_none() || last) && targets.antialiased.take().is_some() {
+            self.inputs.forget();
+        }
         self.tone_map.encode(
             (device, compiler),
             queue,
             encoder,
             &self.inputs,
-            combined,
+            completed,
             self.bloom.halo(),
             look.exposure,
             look.grading,
@@ -363,10 +398,19 @@ impl Post {
             tone_map::Destination::Intermediate(&targets.tone_mapped),
             timing,
         );
-        if presentation.smaa.is_none() && targets.antialiased.take().is_some() {
-            self.inputs.forget();
-        }
         let scene = if let Some(quality) = presentation.smaa {
+            if last {
+                self.tone_map.release_capture(&self.inputs);
+                self.smaa.encode(
+                    (device, compiler),
+                    encoder,
+                    &targets.tone_mapped,
+                    smaa::Destination::Output(output),
+                    quality,
+                    timing,
+                );
+                return;
+            }
             let antialiased = targets
                 .antialiased
                 .get_or_insert_with(|| target(device, "antialiased scene", scene_size, HDR));
@@ -374,7 +418,7 @@ impl Post {
                 (device, compiler),
                 encoder,
                 &targets.tone_mapped,
-                antialiased,
+                smaa::Destination::Linear(antialiased),
                 quality,
                 timing,
             );

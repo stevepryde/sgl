@@ -374,7 +374,8 @@ frame.color_grading = ColorGrading {
   moves, so emitters bloom by being bright, with no threshold. The chain is
   `Rg11b10Ufloat` where the device renders to it
   (`graphics_device::features`), else RGBA16F. Timing group `bloom`, which
-  holds every pass of the chain.
+  holds every pass of the chain; the mix into the scene is taken by the
+  tone map as it reads the scene, and timed with it.
 - The tone map multiplies by the exposure, applies Bevy's `ColorGrading`
   (hue, white balance, and saturation, contrast and ASC CDL for shadows,
   midtones and highlights), then `Settings::tone_mapping`, followed by the

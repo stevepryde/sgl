@@ -78,11 +78,23 @@
 //   in its own, in rgba16float storage targets (WebGPU has no storage
 //   R11G11B10 or R8); tiles hold (smallest depth, largest and smallest
 //   circle of confusion) of their pixels, or neighbourhood, in one target.
+// - One tile pass (dof_tiles), a workgroup a tile, reduces the tile's
+//   pixels through workgroup memory, where Wicked's horizontal and
+//   vertical passes reduce them through a target of the tile columns' rows:
+//   the same smallest and largest of the same pixels, without that target
+//   or its pass (D-175).
+// - The presort is the background weight alone, 8 bits (rgba8unorm: WebGPU
+//   has no storage R8), and the circle of confusion rides in the
+//   prefilter's alpha: the gather takes a tap's SampleAlpha from that
+//   radius and its foreground weight as the rest, where Wicked reads the
+//   radius and both products from an R11G11B10 presort. An early-exit
+//   pixel's radius is DOF_NO_TAP, which weighs nothing, as Wicked's cleared
+//   presort does (D-175).
 // - The postfilter's median is of the 3x3 half-size pixels its circle of
 //   offsets point-samples, which Smith 1996's network gives in any order.
-// - Every loop runs a fixed count (a tile's DOF_TILESIZE pixels, 3x3 tiles,
-//   DOF_PREFILTER_TAPS) or at most DOF_MAX_SAMPLES, the 4-ring disc, whatever
-//   the uniform says (AR-12).
+// - Every loop runs a fixed count (a thread's rows of a tile's
+//   DOF_TILESIZE pixels, 3x3 tiles, DOF_PREFILTER_TAPS) or at most
+//   DOF_MAX_SAMPLES, the 4-ring disc, whatever the uniform says (AR-12).
 
 struct DepthOfField {
  // The perspective projection's near plane.
@@ -102,14 +114,16 @@ struct DepthOfField {
 @group(0) @binding(1) var texture_depth:texture_depth_2d;
 // The antialiased frame, at the scene size.
 @group(0) @binding(2) var input:texture_2d<f32>;
-// The previous tile pass's tiles, or the tile neighbourhoods: smallest
-// depth, largest and smallest circle of confusion.
+// The tile pass's tiles, or the tile neighbourhoods: smallest depth,
+// largest and smallest circle of confusion.
 @group(0) @binding(3) var tiles:texture_2d<f32>;
 @group(0) @binding(4) var output:texture_storage_2d<rgba16float,write>;
-@group(0) @binding(5) var output_b:texture_storage_2d<rgba16float,write>;
-// The prepass's: circle of confusion, background and foreground weights.
+@group(0) @binding(5) var output_presort:texture_storage_2d<rgba8unorm,write>;
+// The prepass's presort: the background's share of the pixel's weight
+// (DepthCmp2), the foreground's being the rest.
 @group(0) @binding(6) var texture_presort:texture_2d<f32>;
-// The prepass's prefiltered colour.
+// The prepass's prefiltered colour, and in alpha the pixel's circle of
+// confusion, or DOF_NO_TAP.
 @group(0) @binding(7) var texture_prefilter:texture_2d<f32>;
 // The main pass's colour and alpha.
 @group(0) @binding(8) var texture_main:texture_2d<f32>;
@@ -130,6 +144,9 @@ const DOF_MAX_DEPTH:f32=60000.0;
 // The circle of confusion, in half-size pixels, under which a pixel is in
 // focus: one frame pixel of radius, Filament's MAX_IN_FOCUS_COC.
 const DOF_IN_FOCUS_COC:f32=0.5;
+// The circle of confusion the prepass stores for an early-exit pixel: a
+// tap there weighs nothing in the gather.
+const DOF_NO_TAP:f32=-1.0;
 // The prepass's ring: the disc's first.
 const DOF_PREFILTER_TAPS:u32=8u;
 const DOF_MAX_RINGS:u32=4u;
@@ -218,50 +235,57 @@ const disc=array<vec3<f32>,80>(
 const ringSampleCount=array<u32,5>(0u,8u,24u,48u,80u);
 const ringNormFactor=array<f32,5>(1.0,0.111111,0.040000,0.020408,0.012346);
 
-// The tile pass over one row of a tile column: its pixels' smallest depth
-// and largest and smallest circle of confusion.
-@compute @workgroup_size(8,8,1)
-fn dof_tile_horizontal(@builtin(global_invocation_id) DTid:vec3<u32>) {
- if any(DTid.xy>=textureDimensions(output)) {
-  return;
- }
- let size=textureDimensions(input);
- var min_depth=DOF_MAX_DEPTH;
- var max_coc=0.0;
- var min_coc=1000000.0;
- for (var i=0u;i<DOF_TILESIZE;i+=1u) {
-  let pixel=vec2(DTid.x*DOF_TILESIZE+i,DTid.y);
-  if all(pixel<size) {
-   let depth=dof_depth(vec2<f32>(pixel)+0.5);
-   let coc=get_coc(depth);
-   min_depth=min(min_depth,depth);
-   max_coc=max(max_coc,coc);
-   min_coc=min(min_coc,coc);
-  }
- }
- textureStore(output,DTid.xy,vec4(min_depth,max_coc,min_coc,0.0));
-}
+// The threads of the tile pass's workgroup, which is one tile: one down
+// each of its rows.
+const DOF_TILE_THREADS:u32=32u;
+// A tile's reduction: the bits of its threads' smallest depth and largest
+// and smallest circle of confusion. None is negative, so the bits order as
+// the values do.
+var<workgroup> dof_tile_min_depth:atomic<u32>;
+var<workgroup> dof_tile_max_coc:atomic<u32>;
+var<workgroup> dof_tile_min_coc:atomic<u32>;
 
-// The tile pass down a tile column's rows.
-@compute @workgroup_size(8,8,1)
-fn dof_tile_vertical(@builtin(global_invocation_id) DTid:vec3<u32>) {
- if any(DTid.xy>=textureDimensions(output)) {
-  return;
+// The tile pass: a tile's pixels' smallest depth and largest and smallest
+// circle of confusion. Each thread takes the tile's pixels along
+// DOF_TILESIZE / DOF_TILE_THREADS of its rows (rounded up, within the
+// tile), as Wicked's horizontal pass takes a row, and the workgroup the
+// smallest and largest of its threads'.
+@compute @workgroup_size(1,DOF_TILE_THREADS,1)
+fn dof_tiles(@builtin(workgroup_id) tile:vec3<u32>,@builtin(local_invocation_index) index:u32) {
+ if index==0u {
+  atomicStore(&dof_tile_min_depth,bitcast<u32>(DOF_MAX_DEPTH));
+  atomicStore(&dof_tile_max_coc,bitcast<u32>(0.0));
+  atomicStore(&dof_tile_min_coc,bitcast<u32>(1000000.0));
  }
- let dimensions=textureDimensions(tiles);
+ workgroupBarrier();
+ let size=textureDimensions(input);
+ let rows=(DOF_TILESIZE+DOF_TILE_THREADS-1u)/DOF_TILE_THREADS;
  var min_depth=DOF_MAX_DEPTH;
  var max_coc=0.0;
  var min_coc=1000000.0;
- for (var i=0u;i<DOF_TILESIZE;i+=1u) {
-  let pixel=vec2(DTid.x,DTid.y*DOF_TILESIZE+i);
-  if all(pixel<dimensions) {
-   let tile=textureLoad(tiles,pixel,0);
-   min_depth=min(min_depth,tile.x);
-   max_coc=max(max_coc,tile.y);
-   min_coc=min(min_coc,tile.z);
+ for (var y=0u;y<rows;y+=1u) {
+  for (var x=0u;x<DOF_TILESIZE;x+=1u) {
+   let within=vec2(x,index*rows+y);
+   let pixel=tile.xy*DOF_TILESIZE+within;
+   if all(within<vec2(DOF_TILESIZE)) && all(pixel<size) {
+    let depth=dof_depth(vec2<f32>(pixel)+0.5);
+    let coc=get_coc(depth);
+    min_depth=min(min_depth,depth);
+    max_coc=max(max_coc,coc);
+    min_coc=min(min_coc,coc);
+   }
   }
  }
- textureStore(output,DTid.xy,vec4(min_depth,max_coc,min_coc,0.0));
+ atomicMin(&dof_tile_min_depth,bitcast<u32>(min_depth));
+ atomicMax(&dof_tile_max_coc,bitcast<u32>(max_coc));
+ atomicMin(&dof_tile_min_coc,bitcast<u32>(min_coc));
+ workgroupBarrier();
+ if index==0u {
+  textureStore(output,tile.xy,vec4(
+   bitcast<f32>(atomicLoad(&dof_tile_min_depth)),
+   bitcast<f32>(atomicLoad(&dof_tile_max_coc)),
+   bitcast<f32>(atomicLoad(&dof_tile_min_coc)),0.0));
+ }
 }
 
 // Each tile's 3x3 neighbourhood.
@@ -307,21 +331,20 @@ fn dof_prepass(@builtin(global_invocation_id) DTid:vec3<u32>) {
  // below and right of that corner, whose depth the presort takes too.
  let center_color=dof_input_texel(2u*pixel+1u);
  var prefilter=center_color;
- // DEPTHOFFIELD_EARLYEXIT: nothing reaches the tile; the presort is
- // Wicked's cleared target.
+ // DEPTHOFFIELD_EARLYEXIT: nothing reaches the tile, and a tap on it
+ // weighs nothing, as Wicked's cleared presort has it, whatever the
+ // presort holds there.
  if neighborhood.y<DOF_IN_FOCUS_COC {
-  textureStore(output,pixel,vec4(0.0));
-  textureStore(output_b,pixel,vec4(prefilter,1.0));
+  textureStore(output,pixel,vec4(prefilter,DOF_NO_TAP));
   return;
  }
  let mindepth=neighborhood.x;
  let center_depth=dof_depth(position+0.5);
  let coc=get_coc(center_depth);
- let alpha=SampleAlpha(coc);
+ // Wicked's backgroundFactor and foregroundFactor, SampleAlpha(coc) times
+ // each of these, are the gather's to form (dof_weights).
  let depthcmp=DepthCmp2(center_depth,mindepth);
- let backgroundFactor=alpha*depthcmp.x;
- let foregroundFactor=alpha*depthcmp.y;
- textureStore(output,pixel,vec4(coc,backgroundFactor,foregroundFactor,0.0));
+ textureStore(output_presort,pixel,vec4(depthcmp.x,0.0,0.0,0.0));
  // Wicked's `if (backgroundFactor < 1)`, always true (SampleAlpha is at
  // most 0.64), is left out. In half-size pixels:
  let ringScale=0.5*coc;
@@ -333,13 +356,23 @@ fn dof_prepass(@builtin(global_invocation_id) DTid:vec3<u32>) {
   prefilter+=mix(color,center_color,weight);
  }
  prefilter*=ringNormFactor[1];
- textureStore(output_b,pixel,vec4(prefilter,1.0));
+ textureStore(output,pixel,vec4(prefilter,coc));
 }
 
 // The half-size texel at `position` (half-size pixels), edge texels beyond.
 fn dof_texel(position:vec2<f32>)->vec2<u32> {
  let dimensions=textureDimensions(texture_prefilter);
  return min(vec2<u32>(max(position,vec2(0.0))),dimensions-1u);
+}
+
+// Wicked's presort weights of half-size texel `texel`, whose circle of
+// confusion is `coc` (the prefilter's alpha): its SampleAlpha, split
+// between the background and the foreground as the presort says; none for
+// DOF_NO_TAP.
+fn dof_weights(texel:vec2<u32>,coc:f32)->vec2<f32> {
+ let background=textureLoad(texture_presort,texel,0).r;
+ let alpha=select(SampleAlpha(coc),0.0,coc<0.0);
+ return alpha*vec2(background,1.0-background);
 }
 
 // The near and far gather of each half-size pixel.
@@ -352,7 +385,8 @@ fn dof_main(@builtin(global_invocation_id) DTid:vec3<u32>) {
  }
  let neighborhood=dof_neighborhood_of(pixel);
  let maxcoc=neighborhood.y;
- let center_color=textureLoad(texture_prefilter,pixel,0).rgb;
+ let center_prefilter=textureLoad(texture_prefilter,pixel,0);
+ let center_color=center_prefilter.rgb;
  // DEPTHOFFIELD_EARLYEXIT: no foreground covers the tile, so its coverage
  // is 0 (Wicked's is 1).
  if maxcoc<DOF_IN_FOCUS_COC {
@@ -382,20 +416,21 @@ fn dof_main(@builtin(global_invocation_id) DTid:vec3<u32>) {
   color*=ringNormFactor[ringCount];
   alpha=0.0;
  } else {
-  let center_presort=textureLoad(texture_presort,pixel,0).rgb;
-  var background=center_presort.g*vec4(center_color,1.0);
-  var foreground=center_presort.b*vec4(center_color,1.0);
+  let center_weights=dof_weights(pixel,center_prefilter.a);
+  var background=center_weights.x*vec4(center_color,1.0);
+  var foreground=center_weights.y*vec4(center_color,1.0);
   for (var i=0u;i<DOF_MAX_SAMPLES;i+=1u) {
    if i>=samples {
     break;
    }
    let offsetCoc=disc[i].z;
    let texel=dof_texel(center+ringScale*disc[i].xy);
-   let sample_color=vec4(textureLoad(texture_prefilter,texel,0).rgb,1.0);
-   let presort=textureLoad(texture_presort,texel,0).rgb;
-   let spreadCmp=SpreadCmp(offsetCoc,presort.r,spreadScale);
-   background+=presort.g*spreadCmp*sample_color;
-   foreground+=presort.b*spreadCmp*sample_color;
+   let prefilter=textureLoad(texture_prefilter,texel,0);
+   let sample_color=vec4(prefilter.rgb,1.0);
+   let weights=dof_weights(texel,prefilter.a);
+   let spreadCmp=SpreadCmp(offsetCoc,prefilter.a,spreadScale);
+   background+=weights.x*spreadCmp*sample_color;
+   foreground+=weights.y*spreadCmp*sample_color;
   }
   background=vec4(background.rgb/max(0.00001,background.a),background.a);
   foreground=vec4(foreground.rgb/max(0.00001,foreground.a),foreground.a);

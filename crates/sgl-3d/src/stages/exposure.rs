@@ -79,7 +79,10 @@ pub(crate) struct AutoExposureUniform {
     stops: f32,
     reset: u32,
     compensation_points: u32,
-    _padding: [u32; 2],
+    /// `exp2(stops)` and `exp2(min_log_lum)`, which the histogram would
+    /// otherwise raise for every pixel it meters.
+    stops_scale: f32,
+    min_lum: f32,
     compensation: [[f32; 4]; CompensationCurve::MAX_POINTS / 2],
 }
 
@@ -129,7 +132,8 @@ impl AutoExposureUniform {
             stops,
             reset: u32::from(reset),
             compensation_points: points.len() as u32,
-            _padding: [0; 2],
+            stops_scale: stops.exp2(),
+            min_lum: MIN_LOG_LUMINANCE.exp2(),
             compensation,
         }
     }
@@ -158,6 +162,8 @@ pub(crate) fn mirrors() -> Vec<crate::shading::layout_tests::Mirror> {
             stops,
             reset,
             compensation_points,
+            stops_scale,
+            min_lum,
             compensation,
         ]
     )]

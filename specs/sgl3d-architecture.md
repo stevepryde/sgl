@@ -857,8 +857,9 @@ Stages run in one order, written in one place in `renderer`:
    and Wicked Engine run it after TAA. Its tile and neighbourhood maximum
    passes are the shared `motion_tiles` module (`shading`, run by
    `view::motion_tiles`).
-15. **Post**: bloom, then the selected tone mapping with exposure and colour
-   grading, dithered to the output. Between bloom and the tone map, while
+15. **Post**: bloom's chain, then the selected tone mapping, which mixes the
+   chain into the scene as it reads it ([D-175](decisions.md)), with
+   exposure and colour grading, dithered to the output. Between bloom and the tone map, while
    `FrameInput::local_exposure` asks for it, post computes the frame's local
    exposure from the image the tone map is about to read, bloom mixed in
    (D-131), at the frame's exposure: a base layer of its log2 luminance in stops about middle grey
@@ -890,8 +891,10 @@ Stages run in one order, written in one place in `renderer`:
    colour its attachment encodes. The first is SDR's presentation path,
    native as in the browser ([D-143](decisions.md)).
    Where SMAA runs, tone mapping writes the
-   scene size, SMAA antialiases that display colour, and it is resampled to
-   the output and dithered, as Godot and Bevy run SMAA after tone mapping
+   scene size, SMAA antialiases that display colour, and its blend writes
+   the output, dithered, where the scene is at the output's size and no
+   pass follows it, else it is resampled to
+   the output and dithered ([D-175](decisions.md)), as Godot and Bevy run SMAA after tone mapping
    and before upscaling, so its thresholds see what is displayed. Its colour
    detector follows `SMAAColorEdgeDetectionPS`, including centre-to-left-left
    and centre-to-top-top local contrasts; the luma detector's neighbour-to-

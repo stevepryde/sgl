@@ -39,6 +39,10 @@ struct AutoExposure {
  // Nonzero when history restarts: the correction takes its target.
  reset:u32,
  compensation_points:u32,
+ // exp2(stops) and exp2(min_log_lum): the two powers every metered pixel
+ // took, once a frame (AutoExposureUniform::new, D-175).
+ stops_scale:f32,
+ min_lum:f32,
  // The compensation curve's points, two per vector: log2 luminance, stops.
  compensation:array<vec4<f32>,EXPOSURE_COMPENSATION_POINTS/2u>,
 }
@@ -53,9 +57,9 @@ struct AutoExposure {
 var<workgroup> histogram_shared:array<atomic<u32>,64>;
 // The histogram bin of a colour.
 fn color_to_bin(hdr:vec3<f32>)->u32 {
- let lum=luminance(hdr)*exp2(settings.stops);
+ let lum=luminance(hdr)*settings.stops_scale;
  // Negated, so a NaN luminance also takes the near-black bin.
- if !(lum>=exp2(settings.min_log_lum)) {
+ if !(lum>=settings.min_lum) {
   return 0u;
  }
  // Log2 luminance in [0, 1] over the histogram's range.

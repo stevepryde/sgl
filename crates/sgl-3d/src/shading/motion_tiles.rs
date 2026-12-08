@@ -10,12 +10,11 @@ pub(crate) static MOTION_TILES: Module = Module {
     deps: &[],
 };
 
-/// The tile passes' entry points, in the order they run: each tile column's
-/// longest velocity and spread per frame row, each tile's, and each tile
+/// The tile passes' entry points, in the order they run: each tile's
+/// longest velocity and spread, a workgroup a tile, and each tile
 /// neighbourhood's.
-pub(crate) const ENTRY_POINTS: [&str; 3] = [
-    "motionblur_tileMaxVelocity_horizontal",
-    "motionblur_tileMaxVelocity_vertical",
+pub(crate) const ENTRY_POINTS: [&str; 2] = [
+    "motionblur_tileMaxVelocity",
     "motionblur_neighborhoodMaxVelocity",
 ];
 
@@ -24,7 +23,8 @@ pub(crate) const ENTRY_POINTS: [&str; 3] = [
 /// a tile from every pixel of its centre tile.
 pub(crate) const TILE_SIZE: u32 = 32;
 
-/// The shader's workgroup side.
+/// The shader's workgroup side, in every pass but the tile pass, whose
+/// workgroup is one tile.
 pub(crate) const GROUP_SIZE: u32 = 8;
 
 /// `MotionTiles` in `motion_tiles.wgsl`.

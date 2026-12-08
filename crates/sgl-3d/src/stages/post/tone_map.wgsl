@@ -34,14 +34,7 @@
 // evaluated; the looks' zero CDL offset is left out; a look saturates about
 // the luminance after its slope and power (agx_look, D-117).
 //
-// The deband dither ports Bevy 9d12036's DebandDither::Enabled
-// (crates/bevy_core_pipeline/src/tonemapping.wesl screen_space_dither, after
-// Vlachos 2015, "Advanced VR Rendering", slide 49, and its use in
-// tonemapping/tonemapping_frag.wesl), MIT OR Apache-2.0
-// (src/LICENSE-bevy.txt). Changes: it dithers the output, not the
-// tone-mapped target, so diagnostics capture the undithered scene and the
-// copy from it dithers as the direct path does; and in the exact sRGB
-// encoding, not a 2.2 power (D-117).
+// The output's deband dither and transfer are dither.wgsl's.
 struct ColorGrading {
  balance:mat3x3<f32>,
  saturation:vec3<f32>,
@@ -54,6 +47,10 @@ struct ColorGrading {
  post_saturation:f32,
  // TONE_KHRONOS_NEUTRAL, TONE_ACES_FILMIC or an AGX_LOOK value.
  tone_mapping:u32,
+ // Nonzero where the three sections grade nothing
+ // (ColorGradingUniform::new): sectional_color_grading is then the
+ // identity and runs none of its arithmetic.
+ neutral:u32,
 }
 // The frame's exposure multiplier (`stages::exposure`).
 @group(1) @binding(0) var exposure:texture_2d<f32>;
@@ -114,7 +111,14 @@ fn saturation(color:vec3<f32>,saturation_amount:f32)->vec3<f32> {
 // where Bevy's fixed margins overlap and highlights jump from none to half
 // at its end; a range that is empty or reversed has no crossfades.
 // Each section's gamma is at least 1e-4 (ColorGradingUniform::new).
+// Sections that are all neutral (saturation, contrast, gamma and gain 1,
+// lift 0: `grading.neutral`) leave the colour as it is, which the
+// arithmetic below would only round: none of it runs then, its power
+// included, and the colour takes the scene's bound alone (D-175).
 fn sectional_color_grading(in:vec3<f32>)->vec3<f32> {
+ if grading.neutral!=0u {
+  return clamp(in,vec3(0.),vec3(SCENE_COLOR_MAX));
+ }
  var color=in;
  let level=(color.r+color.g+color.b)/3.;
  var levels=vec3(0.);
@@ -288,53 +292,28 @@ fn tone_map(hdr:vec3<f32>,uv:vec2<f32>)->vec3<f32> {
  color=saturation(color,grading.post_saturation);
  return clamp(color,vec3(0.),vec3(1.));
 }
-// Bevy's screen_space_dither: up to half an 8-bit step either way per
-// channel, from the output pixel's position.
-fn screen_space_dither(frag_coord:vec2<f32>)->vec3<f32> {
- var dither=vec3(dot(vec2(171.,231.),frag_coord));
- dither=fract(dither/vec3(103.,71.,97.));
- return (dither-.5)/255.;
-}
-// Whether the output stores what is written, so its colour is written
-// sRGB-encoded (post::Output): a pipeline constant of the
-// pipelines that write the output.
-override OUTPUT_ENCODES_SRGB:bool=false;
-// Display-referred `color` as the output takes it, dithered at the output
-// pixel `frag_coord` as Bevy's tonemapping_frag.wesl does, against banding
-// where it quantizes to 8 bits: in the sRGB encoding written here where the
-// output stores what is written (OUTPUT_ENCODES_SRGB), as sgl-2d's blit
-// encodes for such a surface; else linear, dithered in the sRGB encoding
-// its attachment then performs, where Bevy dithers in a 2.2 power
-// approximation of it, a fifth to two thirds as far in the dark toe
-// (D-117).
-fn dither(color:vec3<f32>,frag_coord:vec2<f32>)->vec3<f32> {
- let encoded=linear_to_srgb(max(color,vec3(0.)))+screen_space_dither(frag_coord);
- if OUTPUT_ENCODES_SRGB {
-  return encoded;
- }
- return srgb_to_linear(max(encoded,vec3(0.)));
-}
 // The tone-mapped target is already at output resolution: the copy dithers
 // each texel as the direct path does, encoded for the output alike.
 @fragment fn copy_pixel(i:Output)->@location(0) vec4<f32> {
  let color=textureLoad(scene,vec2<i32>(i.position.xy),0);
  return vec4(dither(color.rgb,i.position.xy),color.a);
 }
-// Display-referred `color` written to the output pixel `frag_coord` as the
-// tone-mapped target's copy writes it: rounded through half floats as the
-// RGBA16F target holds them (within one 8-bit code of it; WGSL leaves the
-// conversion's rounding open), then dithered, without an otherwise
-// redundant full-resolution image.
-fn present_rounded(color:vec3<f32>,frag_coord:vec2<f32>)->vec4<f32> {
- let rg=unpack2x16float(pack2x16float(color.rg));
- let ba=unpack2x16float(pack2x16float(vec2(color.b,1.)));
- return vec4(dither(vec3(rg,ba.x),frag_coord),ba.y);
-}
-// The completed scene, or it with bloom, at `uv`, within the bound the
-// passes after composition read it within (finite_filtered,
-// shading/scene_color_filter.wgsl).
+// The completed scene at `uv`, within the bound the passes after
+// composition read it within (finite_filtered,
+// shading/scene_color_filter.wgsl), with the frame's bloom: Bevy's last
+// upsample (bloom.wesl upsample, its blend constant
+// `bloom_settings.composite_blend`), mip 0 of the chain through the tent
+// mixed into the scene, taken here as the scene is read where Bevy blends
+// it into the scene's own target in a pass (D-175). A frame without bloom
+// has a blend of 0 and reads no bloom. Both are bounded (the scene by
+// finite_filtered, the chain by BLOOM_MAX), so their mix is.
 fn hdr_scene(uv:vec2<f32>)->vec3<f32> {
- return finite_filtered(scene,textureSample(scene,linear_sampler,uv),uv,vec2(0)).rgb;
+ let completed=finite_filtered(scene,textureSampleLevel(scene,linear_sampler,uv,0.),uv,vec2(0)).rgb;
+ let blend=bloom_settings.composite_blend;
+ if blend>0. {
+  return mix(completed,sample_input_3x3_tent(bloom,linear_sampler,uv),blend);
+ }
+ return completed;
 }
 @fragment fn present(i:Output)->@location(0) vec4<f32> {
  return vec4(tone_map(hdr_scene(i.uv),i.uv),1.);

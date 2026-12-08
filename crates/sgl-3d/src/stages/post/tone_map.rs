@@ -16,14 +16,22 @@ use crate::view::compile::{Compiler, SharedModule};
 use crate::view::targets::target;
 use glam::{Mat3, Vec2, Vec3, vec2, vec3};
 
+/// The output's deband dither and transfer (`dither.wgsl`), which the tone
+/// map's final passes and SMAA's last pass write the output through.
+pub(crate) static DITHER: crate::shading::Module = crate::shading::Module {
+    name: "post_dither",
+    source: sgl_post_fx::embed_wgsl!("dither.wgsl"),
+    deps: &[&crate::shading::SRGB],
+};
 /// Exposure, grading, tone mapping and the tone-mapped target's copy.
 pub(crate) static TONE_MAP: crate::shading::Module = crate::shading::Module {
     name: "tone_map",
     source: sgl_post_fx::embed_wgsl!("tone_map.wgsl"),
     deps: &[
         &inputs::INPUTS,
+        &super::bloom::BLOOM_TENT,
         &crate::shading::LUMINANCE,
-        &crate::shading::SRGB,
+        &DITHER,
         &super::fsr1::FSR1,
         &super::local_exposure::LOCAL_EXPOSURE,
     ],
@@ -90,7 +98,10 @@ pub(crate) struct ColorGradingUniform {
     post_saturation: f32,
     /// Khronos Neutral, ACES Filmic, or an AgX look.
     tone_mapping: u32,
-    _padding5: [u32; 3],
+    /// 1 where every section is neutral, so the sections' grading is the
+    /// identity and the shader runs none of it.
+    neutral: u32,
+    _padding5: [u32; 2],
 }
 
 /// The least gamma a section takes: `sectional_color_grading` raises to
@@ -130,6 +141,15 @@ impl ColorGradingUniform {
         let sections = [grading.shadows, grading.midtones, grading.highlights];
         let by_section =
             |value: fn(&crate::ColorGradingSection) -> f32| sections.each_ref().map(value);
+        // A section that leaves a colour as it is: luma + 1 (c - luma),
+        // 0.5 + (c - 0.5) 1 and (c 1 + 0)^(1 / 1).
+        let neutral = sections.iter().all(|section| {
+            section.saturation == 1.
+                && section.contrast == 1.
+                && section.gamma == 1.
+                && section.gain == 1.
+                && section.lift == 0.
+        });
         Self {
             balance: balance.to_cols_array_2d().map(|[x, y, z]| [x, y, z, 0.]),
             saturation: by_section(|section| section.saturation),
@@ -150,6 +170,7 @@ impl ColorGradingUniform {
                     AgxLook::Golden => 4,
                 },
             },
+            neutral: u32::from(neutral),
             ..Default::default()
         }
     }
@@ -175,6 +196,7 @@ pub(crate) fn mirrors() -> Vec<crate::shading::layout_tests::Mirror> {
                 hue,
                 post_saturation,
                 tone_mapping,
+                neutral,
             ]
         ),
         mirror!(

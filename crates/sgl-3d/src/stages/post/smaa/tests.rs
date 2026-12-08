@@ -26,6 +26,27 @@ fn image_target(device: &wgpu::Device, size: [u32; 2]) -> wgpu::Texture {
     })
 }
 
+/// One frame of SMAA at `quality` over `input`, display-linear, into
+/// `output`, its own RGBA16F target.
+fn antialias(
+    smaa: &mut Smaa,
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    input: &wgpu::TextureView,
+    output: &wgpu::TextureView,
+    quality: SmaaQuality,
+) {
+    let mut encoder = device.create_command_encoder(&Default::default());
+    smaa.encode(
+        (device, &crate::view::compile::Compiler::new(device)),
+        &mut encoder,
+        input,
+        Destination::Linear(output),
+        quality,
+        None,
+    );
+    queue.submit([encoder.finish()]);
+}
+
 /// SMAA's presets, as `Settings::smaa_quality` names them.
 const QUALITIES: [SmaaQuality; 4] = [
     SmaaQuality::Low,
@@ -52,7 +73,7 @@ fn color_local_contrast_matches_reference_pixel_pairs() {
         return;
     };
     let size = [8, 8];
-    let mut smaa = Smaa::new(&device, size[0], size[1], FORMAT);
+    let mut smaa = Smaa::new(&device, size[0], size[1], Output::texture(FORMAT));
     smaa.hold_tables(&Tables::new(&device, &queue));
     let output = image_target(&device, size).create_view(&Default::default());
     for quality in QUALITIES {
@@ -75,16 +96,7 @@ fn color_local_contrast_matches_reference_pixel_pairs() {
                         }
                     }
                     let input = hdr_texture(&device, &queue, size, &texels);
-                    let mut encoder = device.create_command_encoder(&Default::default());
-                    smaa.encode(
-                        (&device, &crate::view::compile::Compiler::new(&device)),
-                        &mut encoder,
-                        &input,
-                        &output,
-                        quality,
-                        None,
-                    );
-                    queue.submit([encoder.finish()]);
+                    antialias(&mut smaa, (&device, &queue), &input, &output, quality);
                     let edges = read(
                         &device,
                         &queue,
@@ -224,16 +236,13 @@ fn coverage(
     let supersampled = image_target(device, [size[0] * 16, size[1] * 16]);
     render(&input);
     render(&supersampled);
-    let mut encoder = device.create_command_encoder(&Default::default());
-    smaa.encode(
-        (device, &crate::view::compile::Compiler::new(device)),
-        &mut encoder,
+    antialias(
+        smaa,
+        (device, queue),
         &input.create_view(&Default::default()),
         &output.create_view(&Default::default()),
         quality,
-        None,
     );
-    queue.submit([encoder.finish()]);
     // Each texel's red channel, in 8-bit code values.
     let red = |texture: &wgpu::Texture| -> Vec<f64> {
         read(device, queue, texture, 8)
@@ -288,7 +297,7 @@ fn every_preset_approaches_supersampled_rasterization() {
     let Some((device, queue)) = crate::test_support::device() else {
         return;
     };
-    let mut smaa = Smaa::new(&device, 1, 1, FORMAT);
+    let mut smaa = Smaa::new(&device, 1, 1, Output::texture(FORMAT));
     smaa.hold_tables(&Tables::new(&device, &queue));
     let faint_edge = Edge {
         level: faint(),
@@ -517,20 +526,17 @@ fn stepped_boundary(
 /// SMAA at 16x8 after one Medium frame of `stepped_boundary`.
 fn after_stepped_boundary(device: &wgpu::Device, queue: &wgpu::Queue) -> Smaa {
     let size = [16, 8];
-    let mut smaa = Smaa::new(device, size[0], size[1], FORMAT);
+    let mut smaa = Smaa::new(device, size[0], size[1], Output::texture(FORMAT));
     smaa.hold_tables(&Tables::new(device, queue));
     let input = stepped_boundary(device, queue, 0.06);
     let output = image_target(device, size).create_view(&Default::default());
-    let mut encoder = device.create_command_encoder(&Default::default());
-    smaa.encode(
-        (device, &crate::view::compile::Compiler::new(device)),
-        &mut encoder,
+    antialias(
+        &mut smaa,
+        (device, queue),
         &input,
         &output,
         SmaaQuality::Medium,
-        None,
     );
-    queue.submit([encoder.finish()]);
     smaa
 }
 
@@ -681,18 +687,15 @@ fn a_line_one_pixel_wide_blends_with_both_sides_alike() {
     }
     let input = hdr_texture(&device, &queue, size, &texels);
     let output = image_target(&device, size);
-    let mut smaa = Smaa::new(&device, size[0], size[1], FORMAT);
+    let mut smaa = Smaa::new(&device, size[0], size[1], Output::texture(FORMAT));
     smaa.hold_tables(&Tables::new(&device, &queue));
-    let mut encoder = device.create_command_encoder(&Default::default());
-    smaa.encode(
-        (&device, &crate::view::compile::Compiler::new(&device)),
-        &mut encoder,
+    antialias(
+        &mut smaa,
+        (&device, &queue),
         &input,
         &output.create_view(&Default::default()),
         SmaaQuality::Medium,
-        None,
     );
-    queue.submit([encoder.finish()]);
     let bytes = read(&device, &queue, &output, 8);
     let pixel = |x: u32, y: u32| -> [f32; 3] {
         let texel = ((y * size[0] + x) * 8) as usize;
