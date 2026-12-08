@@ -3363,7 +3363,8 @@ scene.set_material(&queue, marble, SurfaceMaterial {
   reflector (`SceneError::BlendedPlanarReflector`).
 - **What it costs.** Each view that shows a reflector renders the scene
   again for it, from the mirrored eye: its own shadows (at `Low`'s sizes
-  below `Full`), opaque, fog and transparent passes, lit as the view is,
+  below `Full`), opaque, fog (at `FogQuality::Low` below `Full`) and
+  transparent passes, lit as the view is,
   without antialiasing, ambient occlusion, screen-space effects, exposure
   or post. That picture covers
   only the reflector's bounds on screen and a guard band about them (a

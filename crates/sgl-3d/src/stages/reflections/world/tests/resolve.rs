@@ -490,7 +490,7 @@ fn resolved_rays(
         length.texture().size(),
     );
     let resolve = target("resolve", hdr, written | wgpu::TextureUsages::COPY_SRC);
-    let variance = target("resolve variance", hdr, written);
+    let variance = target("resolve variance", r32, written);
     let reprojection = target("hit depth", r32, written);
     let depth = crate::view::targets::target(
         device,
@@ -517,6 +517,7 @@ fn resolved_rays(
             previous_near: 0.1,
             fade: 0.1,
             jitter_delta: [0.; 2],
+            ..super::super::Params::sequenced(0)
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
@@ -532,7 +533,8 @@ fn resolved_rays(
         compilation_options: Default::default(),
         cache: None,
     });
-    let bind = |index, entries: &[(u32, &wgpu::TextureView)], buffer: Option<u32>| {
+    let (tiles, groups) = super::every_tile(device, size, 1);
+    let bind = |index, entries: &[(u32, &wgpu::TextureView)], buffer: (u32, &wgpu::Buffer)| {
         let mut entries = entries
             .iter()
             .map(|&(binding, view)| wgpu::BindGroupEntry {
@@ -540,10 +542,10 @@ fn resolved_rays(
                 resource: wgpu::BindingResource::TextureView(view),
             })
             .collect::<Vec<_>>();
-        entries.extend(buffer.map(|binding| wgpu::BindGroupEntry {
-            binding,
-            resource: params.as_entire_binding(),
-        }));
+        entries.push(wgpu::BindGroupEntry {
+            binding: buffer.0,
+            resource: buffer.1.as_entire_binding(),
+        });
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipeline.get_bind_group_layout(index),
@@ -560,12 +562,12 @@ fn resolved_rays(
             (21, &variance),
             (22, &reprojection),
         ],
-        None,
+        (60, &tiles),
     );
     let receivers = bind(
         3,
         &[(0, &depth), (1, &normal), (2, &material), (3, &f0)],
-        Some(4),
+        (4, &params),
     );
     let mut encoder = device.create_command_encoder(&Default::default());
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -585,7 +587,7 @@ fn resolved_rays(
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &inputs, &[]);
         pass.set_bind_group(3, &receivers, &[]);
-        pass.dispatch_workgroups(reduced[0].div_ceil(8), reduced[1].div_ceil(8), 1);
+        pass.dispatch_workgroups(groups[0], groups[1], 1);
     }
     queue.submit([encoder.finish()]);
     test_support::read(device, queue, resolve.texture(), 8)

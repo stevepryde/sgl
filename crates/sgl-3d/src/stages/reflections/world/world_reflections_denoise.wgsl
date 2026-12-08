@@ -97,11 +97,19 @@ fn world_in_grid(p:vec2<i32>,size:vec4<f32>)->bool {
 }
 
 // Resolve.
+// The denoiser's tile list (world_reflections_classify.wgsl,
+// world_prepare_tiles), over which each pass dispatches in rows of
+// WORLD_GROUP_ROW workgroups, `per` workgroups a tile: the entry workgroup
+// `group` takes, which past the list's end is WORLD_TILE_NONE.
+@group(0) @binding(60) var<storage,read> denoise_tiles:array<u32>;
+fn world_denoise_entry(group:vec2<u32>,per:u32)->u32 {
+ return denoise_tiles[(group.y*WORLD_GROUP_ROW+group.x)/per];
+}
 @group(0) @binding(10) var ray_indirect:texture_2d<f32>;
 @group(0) @binding(11) var ray_direction_pdf:texture_2d<f32>;
 @group(0) @binding(12) var ray_length:texture_2d<f32>;
 @group(0) @binding(20) var resolve_output:texture_storage_2d<rgba16float,write>;
-@group(0) @binding(21) var resolve_variance_output:texture_storage_2d<rgba16float,write>;
+@group(0) @binding(21) var resolve_variance_output:texture_storage_2d<r32float,write>;
 @group(0) @binding(22) var reprojection_output:texture_storage_2d<r32float,write>;
 // The side, in tracing texels, of the square the resolve scatters its reused
 // rays over, at perceptual roughness 0 and from 0.2. Wicked's is 2 to 8
@@ -148,11 +156,20 @@ fn world_hammersley(index:u32,count:u32,random:vec2<u32>)->vec2<f32> {
  let radical=f32(bits^random.y)*2.3283064365386963e-10;
  return vec2(fract(f32(index)/f32(count)+f32(random.x&0xffffu)/65536.),radical);
 }
-@compute @workgroup_size(8,8) fn world_resolve(@builtin(global_invocation_id) id:vec3<u32>) {
- if !world_in_grid(vec2<i32>(id.xy),world.reduced) {
+// A workgroup a listed tile; a retiring tile's texels cleared.
+@compute @workgroup_size(WORLD_TILE,WORLD_TILE) fn world_resolve(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) local:vec3<u32>) {
+ let entry=world_denoise_entry(group.xy,1u);
+ let id=world_unpack_tile(entry)*WORLD_TILE+local.xy;
+ if entry==WORLD_TILE_NONE || !world_in_grid(vec2<i32>(id),world.reduced) {
   return;
  }
- let p=vec2<i32>(id.xy);
+ let p=vec2<i32>(id);
+ if (entry&WORLD_TILE_RETIRES)!=0u {
+  textureStore(resolve_output,p,vec4(0.));
+  textureStore(resolve_variance_output,p,vec4(0.));
+  textureStore(reprojection_output,p,vec4(0.));
+  return;
+ }
  let downscale=i32(WORLD_DOWNSCALE);
  let receiver=world_receiver(p*downscale);
  if !receiver.traced {
@@ -161,7 +178,7 @@ fn world_hammersley(index:u32,count:u32,random:vec2<u32>)->vec2<f32> {
   textureStore(reprojection_output,p,vec4(0.));
   return;
  }
- let uv=(vec2<f32>(id.xy)+.5)*world.reduced.zw;
+ let uv=(vec2<f32>(id)+.5)*world.reduced.zw;
  let position=world_position(uv,receiver.depth);
  let v=normalize(world.eye.xyz-position);
  let n=receiver.normal;
@@ -173,7 +190,7 @@ fn world_hammersley(index:u32,count:u32,random:vec2<u32>)->vec2<f32> {
  var mean=0.;
  var s=0.;
  var closest_length=0.;
- let random=world_random_bits(id.xy,world.frame+7u);
+ let random=world_random_bits(id,world.resolve_sequence);
  for(var i=0u;i<RESOLVE_SPATIAL_RECONSTRUCTION_COUNT;i++) {
   // The first tap is the texel's own ray, the one drawn for this receiver;
   // the others scatter about the texel's centre, so a footprint under one
@@ -303,9 +320,24 @@ fn world_texel_edge(p:vec2<i32>,at:vec2<u32>)->bool {
  let texel=world_tile(at);
  return world_axis_edge(p,at,texel,vec2(1,0)) || world_axis_edge(p,at,texel,vec2(0,1));
 }
-@compute @workgroup_size(8,8)
-fn world_temporal(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) local:vec3<u32>) {
- let p=vec2<i32>(id.xy);
+// A workgroup a listed tile; a retiring tile's texels cleared, its depth
+// the sky's, which disocclusion rejects.
+@compute @workgroup_size(WORLD_TILE,WORLD_TILE)
+fn world_temporal(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) local:vec3<u32>) {
+ let entry=world_denoise_entry(group.xy,1u);
+ if entry==WORLD_TILE_NONE {
+  return;
+ }
+ let origin=world_unpack_tile(entry)*WORLD_TILE;
+ let p=vec2<i32>(origin+local.xy);
+ if (entry&WORLD_TILE_RETIRES)!=0u {
+  if world_in_grid(p,world.reduced) {
+   textureStore(temporal_output,p,vec4(0.));
+   textureStore(temporal_variance_output,p,vec4(0.));
+   textureStore(temporal_depth_output,p,vec4(0.));
+  }
+  return;
+ }
  let downscale=i32(WORLD_DOWNSCALE);
  let last=vec2<i32>(world.reduced.xy)-vec2(1);
  let receiver=world_receiver(min(p,last)*downscale);
@@ -313,7 +345,7 @@ fn world_temporal(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup
  let thread=local.y*8u+local.x;
  if thread<32u {
   let at=world_tile_border(thread);
-  let t=vec2<i32>(group.xy*8u+at)-vec2(1);
+  let t=vec2<i32>(origin+at)-vec2(1);
   world_tile_store(at,world_receiver(clamp(t,vec2(0),last)*downscale));
  }
  workgroupBarrier();
@@ -372,8 +404,8 @@ const UPSAMPLE_BILATERAL_SIGMA:f32=.9;
 // once, a texel a thread. Their pixels and blur taps span the group and
 // UPSAMPLE_RADIUS_MAX pixels each side, 12 in all, whose bilinear reads take
 // 8 texels on each axis where the reduced grid has at most half the pixels,
-// so the window is the group's size. world.rs dispatches the denoise passes
-// in groups of 8 by 8.
+// so the window is the group's size. Four to a denoiser tile, whose side
+// is twice the group's.
 const UPSAMPLE_GROUP:u32=8u;
 // Not 0 where a texel of the window holds no rays or is at an edge.
 var<workgroup> upsample_edge:atomic<u32>;
@@ -382,8 +414,9 @@ var<workgroup> upsample_edge:atomic<u32>;
 fn world_reduced_coord(uv:vec2<f32>)->vec2<f32> {
  return uv*world.reduced.xy-.5;
 }
-// The first texel of workgroup `group`'s window: the first that the read at
-// its first blur tap takes.
+// The first texel of the window of the workgroup over the square `group`
+// of the full grid's UPSAMPLE_GROUP-pixel squares: the first that the read
+// at its first blur tap takes.
 fn world_window_first(group:vec2<u32>)->vec2<i32> {
  let first=vec2<i32>(group*UPSAMPLE_GROUP)-vec2(i32(UPSAMPLE_RADIUS_MAX));
  return vec2<i32>(floor(world_reduced_coord((vec2<f32>(first)+.5)*world.full.zw)));
@@ -458,9 +491,24 @@ fn world_upsample_read(reduced:texture_2d<f32>,uv:vec2<f32>,footprint:WorldFootp
   +textureLoad(reduced,clamp(t+vec2(0,1),vec2(0),last),0)*w.z
   +textureLoad(reduced,clamp(t+vec2(1,1),vec2(0),last),0)*w.w)/total;
 }
+// Four workgroups a listed tile, a quarter each; a retiring tile's pixels
+// cleared.
 @compute @workgroup_size(UPSAMPLE_GROUP,UPSAMPLE_GROUP)
-fn world_upsample(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) local:vec3<u32>) {
- let texel=world_texel_clamped(world_window_first(group.xy)+vec2<i32>(local.xy));
+fn world_upsample(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) local:vec3<u32>) {
+ let entry=world_denoise_entry(group.xy,4u);
+ if entry==WORLD_TILE_NONE {
+  return;
+ }
+ let quarter=(group.y*WORLD_GROUP_ROW+group.x)%4u;
+ let square=world_unpack_tile(entry)*2u+vec2(quarter%2u,quarter/2u);
+ let id=square*UPSAMPLE_GROUP+local.xy;
+ if (entry&WORLD_TILE_RETIRES)!=0u {
+  if world_in_grid(vec2<i32>(id),world.full) {
+   textureStore(upsample_output,vec2<i32>(id),vec4(0.));
+  }
+  return;
+ }
+ let texel=world_texel_clamped(world_window_first(square)+vec2<i32>(local.xy));
  if textureLoad(upsample_variance,texel,0).y!=1. {
   atomicOr(&upsample_edge,1u);
  }
@@ -468,10 +516,10 @@ fn world_upsample(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup
  // Every texel of the window holds rays and none is at an edge: every read
  // is the hardware's, as Wicked's.
  let whole=atomicLoad(&upsample_edge)==0u;
- if !world_in_grid(vec2<i32>(id.xy),world.full) {
+ if !world_in_grid(vec2<i32>(id),world.full) {
   return;
  }
- let p=vec2<i32>(id.xy);
+ let p=vec2<i32>(id);
  let receiver=world_receiver(p);
  if !receiver.traced {
   textureStore(upsample_output,p,vec4(0.));
@@ -479,7 +527,7 @@ fn world_upsample(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup
  }
  let linear_depth=world_linear_depth(receiver.depth);
  let n=receiver.normal;
- let uv=(vec2<f32>(id.xy)+.5)*world.full.zw;
+ let uv=(vec2<f32>(id)+.5)*world.full.zw;
  var output=vec4(0.);
  var variance=0.;
  if whole {
@@ -502,14 +550,20 @@ fn world_upsample(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup
   for(var d=0;d<2;d++) {
    let direction=select(vec2(0,1),vec2(1,0),d<1);
    for(var r=-effective;r<=effective;r++) {
+    // The centre, read above, counts at weight 1 on each axis.
+    if r==0 {
+     result+=output;
+     weight_sum+=1.;
+     continue;
+    }
     let q=p+direction*r;
     if !world_in_grid(q,world.full) {
      continue;
     }
     let sample=world_receiver(q);
     // Don't let invalid roughness samples interfere, nor a neighbour under
-    // a receiver, which holds no rays; the centre, traced, always counts.
-    if !sample.traced || (r!=0 && world_under_receiver(q,sample.depth)) {
+    // a receiver, which holds no rays.
+    if !sample.traced || world_under_receiver(q,sample.depth) {
      continue;
     }
     let sample_uv=(vec2<f32>(q)+.5)*world.full.zw;
@@ -525,8 +579,7 @@ fn world_upsample(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup
     let normal_error=pow(clamp(dot(sample.normal,n),0.,1.),4.);
     let normal_weight=clamp(1.-(1.-normal_error)*UPSAMPLE_NORMAL_THRESHOLD,0.,1.);
     let gaussian=exp(-(f32(r)/sigma)*(f32(r)/sigma));
-    // Skip the centre Gaussian peak.
-    let weight=select(gaussian*depth_weight*normal_weight,1.,r==0);
+    let weight=gaussian*depth_weight*normal_weight;
     result+=color*weight;
     weight_sum+=weight;
    }

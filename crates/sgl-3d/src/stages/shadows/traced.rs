@@ -105,25 +105,6 @@ pub(super) fn depth_unpack(projection: glam::Mat4) -> [f32; 4] {
     }
 }
 
-/// 2D Sobol (0, 2)-sequence temporal shift for `seed` whose low two bits
-/// rotate every four frames so both stride-1 frames and each subpixel of
-/// `traced_block_turn` (period 4) stratify the unit square.
-fn sobol2(seed: u32) -> [u32; 2] {
-    let pt = (seed & !3) | (seed.wrapping_add(seed >> 2) & 3);
-    let x = pt.reverse_bits();
-    let mut y = 0u32;
-    let mut v = 0x8000_0000u32;
-    let mut m = pt;
-    while m != 0 {
-        if (m & 1) != 0 {
-            y ^= v;
-        }
-        m >>= 1;
-        v ^= v >> 1;
-    }
-    [x, y]
-}
-
 static COMMON: shading::Module = shading::Module {
     name: "traced_shadows_common",
     source: sgl_post_fx::embed_wgsl!("traced/traced_common.wgsl"),
@@ -688,7 +669,7 @@ impl TracedShadows {
                 depth_motion: u32::from(depth_motion),
                 current: run.current as u32,
                 jitter_delta,
-                sobol: sobol2(seed),
+                sobol: crate::view::sequence::sobol2(seed),
                 active_slots,
                 active_words,
                 directional_light,

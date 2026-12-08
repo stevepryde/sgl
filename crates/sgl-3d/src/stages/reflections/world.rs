@@ -60,15 +60,50 @@ struct Params {
     previous_near: f32,
     fade: f32,
     jitter_delta: [f32; 2],
+    jitter: [u32; 2],
+    ray_sequence: [u32; 2],
+    resolve_sequence: [u32; 2],
+    half: u32,
+    padding: u32,
+}
+
+/// The terms of the stage's spatio-temporal sequence that are the same at
+/// every pixel of a frame (world_reflections_common.wgsl's sampler): on
+/// frame `frame` of the stage's run, the Sobol point
+/// (`view::sequence::sobol2`), which each pixel's Hilbert-curve R2 shift
+/// offsets. The jitter
+/// takes the frame's point, the rays' lobe the next and the resolve's
+/// scatter the seventh after.
+#[derive(Clone, Copy)]
+struct FrameSequence {
+    jitter: [u32; 2],
+    ray: [u32; 2],
+    resolve: [u32; 2],
+}
+impl FrameSequence {
+    fn new(frame: u32) -> Self {
+        // The point's top 24 bits as a fraction below 1, scaled to the
+        // block's pixels, as world_random reads it (exact in f32).
+        let jitter = crate::view::sequence::sobol2(frame).map(|bits| {
+            let fraction = (bits >> 8) as f32 * (1. / 16_777_216.);
+            ((fraction * DOWNSCALE as f32).floor() as u32).min(DOWNSCALE - 1)
+        });
+        Self {
+            jitter,
+            ray: crate::view::sequence::sobol2(frame.wrapping_add(1)),
+            resolve: crate::view::sequence::sobol2(frame.wrapping_add(7)),
+        }
+    }
 }
 impl Params {
     /// The stage's parameters for `camera`, whose history `frame` holds, on
-    /// frame `count` of the stage's run (0 restarts it), over the `full`
-    /// and `reduced` grids; `rays` is copied in after the classification.
+    /// frame `count` of the stage's run (0 restarts it), writing history
+    /// `half`, over the `full` and `reduced` grids; `rays` is copied in
+    /// after the classification.
     fn new(
         camera: &reflection_camera::Camera,
         frame: &HistoryFrame,
-        count: u32,
+        [count, half]: [u32; 2],
         [full, reduced]: [[u32; 2]; 2],
         [traced, fade]: [f32; 2],
     ) -> Self {
@@ -85,6 +120,7 @@ impl Params {
         } else {
             [0.; 2]
         };
+        let sequence = FrameSequence::new(count);
         Self {
             inverse_view_projection: camera.inverse_view_proj,
             reprojection: reprojection.clip,
@@ -98,9 +134,29 @@ impl Params {
             previous_near: reprojection.previous_near,
             fade,
             jitter_delta,
+            jitter: sequence.jitter,
+            ray_sequence: sequence.ray,
+            resolve_sequence: sequence.resolve,
+            half,
+            padding: 0,
         }
     }
 }
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl Params {
+    /// Parameters holding frame `frame`'s sequence terms alone, writing
+    /// history half 0, for a test's own parameters to take the rest from.
+    fn sequenced(frame: u32) -> Self {
+        let sequence = FrameSequence::new(frame);
+        Self {
+            jitter: sequence.jitter,
+            ray_sequence: sequence.ray,
+            resolve_sequence: sequence.resolve,
+            ..bytemuck::Zeroable::zeroed()
+        }
+    }
+}
+
 /// Where the listed rays' count lies in the parameters, which the trace
 /// reads it from.
 const PARAMS_RAYS: wgpu::BufferAddress = std::mem::offset_of!(Params, rays) as u64;
@@ -169,14 +225,23 @@ impl Targets {
             ),
             length: half("world reflection ray length", float, storage),
             resolve: half("world reflection resolve", hdr, storage),
-            resolve_variance: half("world reflection resolve variance", hdr, storage),
+            // One channel, in the narrowest format WebGPU stores without a
+            // feature.
+            resolve_variance: half("world reflection resolve variance", float, storage),
             reprojection: half("world reflection reprojection depth", float, storage),
             temporal: [0, 1].map(|_| half("world reflection temporal", hdr, storage)),
             temporal_variance: [0, 1]
                 .map(|_| half("world reflection temporal variance", hdr, storage)),
             depth: [0, 1].map(|_| half("world reflection depth history", float, storage)),
-            output: texture(device, "world reflections", full, hdr, storage),
-            lists: classify::Lists::new(device, reduced),
+            // Read back by the tests.
+            output: texture(
+                device,
+                "world reflections",
+                full,
+                hdr,
+                storage | wgpu::TextureUsages::COPY_SRC,
+            ),
+            lists: classify::Lists::new(device, full, reduced),
         }
     }
 }
@@ -516,7 +581,7 @@ impl WorldReflections {
             bytemuck::bytes_of(&Params::new(
                 &input.camera,
                 &history,
-                run.count,
+                [run.count, run.current as u32],
                 [t.full, t.reduced],
                 [input.traced, input.fade],
             )),
@@ -534,7 +599,6 @@ impl WorldReflections {
         programs.classify.encode(
             device,
             encoder,
-            t.reduced,
             classify::Bindings {
                 targets: [&t.indirect, &t.direction_pdf, &t.length],
                 lists: &t.lists,
@@ -586,13 +650,16 @@ impl WorldReflections {
             pass.dispatch_workgroups_indirect(&t.lists.count, classify::GROUPS_OFFSET);
         }
         let sampler = || wgpu::BindingResource::Sampler(&self.sampler);
-        // `slot`: the half of the history pair a pass that binds it writes.
+        // `slot`: the half of the history pair a pass that binds it writes;
+        // `arguments`: where its indirect arguments lie in the count, a
+        // workgroup a listed tile or, for the upsample, four. Each binds the
+        // tile list at 60.
         let dispatch = |denoise: &mut Denoise,
                         slot: usize,
                         label: &'static str,
                         entries: &[(u32, wgpu::BindingResource)],
                         receivers: &[(u32, wgpu::BindingResource)],
-                        grid: [u32; 2],
+                        arguments: wgpu::BufferAddress,
                         encoder: &mut wgpu::CommandEncoder| {
             let bind = denoise.groups[slot].get(device, label, entries);
             let receiver_group =
@@ -606,8 +673,9 @@ impl WorldReflections {
             pass.set_pipeline(&denoise.pipeline);
             pass.set_bind_group(0, bind, &[]);
             pass.set_bind_group(3, receiver_group, &[]);
-            pass.dispatch_workgroups(grid[0].div_ceil(8), grid[1].div_ceil(8), 1);
+            pass.dispatch_workgroups_indirect(&t.lists.count, arguments);
         };
+        let tiles = || t.lists.tiles.as_entire_binding();
         dispatch(
             &mut programs.resolve,
             0,
@@ -619,9 +687,10 @@ impl WorldReflections {
                 (20, view(&t.resolve)),
                 (21, view(&t.resolve_variance)),
                 (22, view(&t.reprojection)),
+                (60, tiles()),
             ],
             &receivers,
-            t.reduced,
+            classify::TILE_GROUPS_OFFSET,
             encoder,
         );
         dispatch(
@@ -640,9 +709,10 @@ impl WorldReflections {
                 (40, view(&t.temporal[current])),
                 (41, view(&t.temporal_variance[current])),
                 (42, view(&t.depth[current])),
+                (60, tiles()),
             ],
             &surface,
-            t.reduced,
+            classify::TILE_GROUPS_OFFSET,
             encoder,
         );
         dispatch(
@@ -654,9 +724,10 @@ impl WorldReflections {
                 (50, view(&t.temporal[current])),
                 (51, view(&t.temporal_variance[current])),
                 (52, view(&t.output)),
+                (60, tiles()),
             ],
             &surface,
-            t.full,
+            classify::UPSAMPLE_GROUPS_OFFSET,
             encoder,
         );
     }
@@ -698,6 +769,11 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 1] {
             previous_near,
             fade,
             jitter_delta,
+            jitter,
+            ray_sequence,
+            resolve_sequence,
+            half,
+            padding,
         ]
     )]
 }

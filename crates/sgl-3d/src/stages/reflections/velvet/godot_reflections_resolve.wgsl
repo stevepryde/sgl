@@ -13,7 +13,10 @@
 // retaining interior weights, and clamp color and metadata together at all borders.
 // The inverse tone map is godot_reflections_tone_map.wgsl's, which decodes the
 // confidence with the radiance (D-120) and keeps a trace value that rounded
-// to 1.0 in RGBA16F finite (#322).
+// to 1.0 in RGBA16F finite (#322). resolve_half writes nothing but 0 for a
+// pixel the trace does not trace (the sky, roughness at or above
+// ROUGHNESS_CUTOFF), whose reflection composition and the receivers take
+// none of, before it reads its four samples; Godot's resolves every pixel.
 
 // SGL3D's surface depth, which the half-size depth was taken from.
 @group(0) @binding(0) var source_depth: texture_depth_2d;
@@ -65,9 +68,17 @@ fn resolve_half(@builtin(global_invocation_id) global_id: vec3<u32>) {
 	}
 
 	let depth = textureLoad(source_depth, pixel_pos, 0);
+	if (depth == 0.0) {
+		textureStore(output_color, pixel_pos, vec4<f32>(0.0));
+		return;
+	}
 	let normal_roughness = textureLoad(source_normal_roughness, pixel_pos, 0);
-	let normal = normalize(normal_roughness.xyz * 2.0 - 1.0);
 	let roughness = normal_roughness.w;
+	if (roughness >= ROUGHNESS_CUTOFF) {
+		textureStore(output_color, pixel_pos, vec4<f32>(0.0));
+		return;
+	}
+	let normal = normalize(normal_roughness.xyz * 2.0 - 1.0);
 
 	// Convert the full-resolution pixel center to half-resolution texel centers.
 	let half_tex_coord = (vec2<f32>(pixel_pos) + 0.5) * 0.5 - 0.5;

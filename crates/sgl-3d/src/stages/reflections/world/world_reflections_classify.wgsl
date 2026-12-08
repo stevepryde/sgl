@@ -20,9 +20,12 @@
 // a texture and its count reaches the trace through WorldParams (world.rs),
 // since the trace's compute stage holds S3D-1's storage buffers already;
 // the count is cleared each frame before the classification rather than
-// reset here; no denoiser tile list, since the denoise passes run over the
-// whole grid (the architecture's Reflections says why); and the indirect
-// dispatch runs in rows of WORLD_GROUP_ROW workgroups.
+// reset here; the indirect dispatch runs in rows of WORLD_GROUP_ROW
+// workgroups; and the denoiser's tile list, which FidelityFX SSSR fills
+// with the tiles that hold a ray (ClassifyTiles' StoreDenoiserTile), holds
+// every tile within a tile of one that does, since the denoise passes read
+// their neighbours, and lists apart the tiles whose outputs hold an earlier
+// frame's work, to be cleared (world_prepare_tiles).
 // The screen-space method's result: a receiver whose lobe composition
 // takes whole from the method, or an opaque one under a blended receiver
 // (world_under_receiver), traces nothing.
@@ -33,9 +36,15 @@
 @group(0) @binding(13) var classify_rays:texture_storage_2d<r32uint,write>;
 // The rays listed, cleared each frame before the classification (world.rs),
 // and the trace's indirect arguments.
+// The denoiser's tiles listed and the indirect dispatches over them: a
+// workgroup a tile for the resolve and the temporal pass, four for the
+// upsample.
 struct WorldRayCount {
  rays:atomic<u32>,
  groups:array<u32,3>,
+ tiles:atomic<u32>,
+ tile_groups:array<u32,3>,
+ upsample_groups:array<u32,3>,
 }
 @group(0) @binding(14) var<storage,read_write> world_ray_count:WorldRayCount;
 
@@ -47,10 +56,26 @@ fn world_needs_ray(tracing:vec2<u32>)->bool {
  }
  return !world_under_receiver(pixel,textureLoad(world_depth,pixel,0));
 }
+// Each tile's flag, 1 where a pixel of it needs a ray, which
+// world_prepare_tiles reads.
+@group(0) @binding(15) var<storage,read_write> world_tile_rays:array<u32>;
+// Each tile's record of what its outputs hold: WORLD_TILE_HALF << h where
+// the temporal pass's half h holds a frame's work, and
+// WORLD_TILE_SINGLE where the resolve's and the upsample's targets do.
+// Zero where they hold nothing, as on allocation.
+@group(0) @binding(16) var<storage,read_write> world_tile_state:array<u32>;
+const WORLD_TILE_HALF:u32=1u;
+const WORLD_TILE_SINGLE:u32=4u;
+// The denoiser's tile list (world_pack_tile), WORLD_TILE_NONE past its end
+// to the end of its last row of workgroups.
+@group(0) @binding(17) var<storage,read_write> world_denoise_tiles:array<u32>;
+fn world_tile_index(tile:vec2<u32>)->u32 {
+ return tile.y*world_tile_grid().x+tile.x;
+}
 var<workgroup> tile_rays:atomic<u32>;
 var<workgroup> tile_base:u32;
 @compute @workgroup_size(WORLD_TILE,WORLD_TILE)
-fn world_classify(@builtin(global_invocation_id) id:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+fn world_classify(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
  let tracing=id.xy;
  var needs_ray=false;
  if all(tracing<vec2<u32>(world.reduced.xy)) {
@@ -65,7 +90,9 @@ fn world_classify(@builtin(global_invocation_id) id:vec3<u32>,@builtin(local_inv
  }
  workgroupBarrier();
  if lane==0u {
-  tile_base=atomicAdd(&world_ray_count.rays,atomicLoad(&tile_rays));
+  let rays=atomicLoad(&tile_rays);
+  tile_base=atomicAdd(&world_ray_count.rays,rays);
+  world_tile_rays[world_tile_index(group.xy)]=select(0u,1u,rays>0u);
  }
  let base=workgroupUniformLoad(&tile_base);
  if needs_ray {
@@ -73,13 +100,77 @@ fn world_classify(@builtin(global_invocation_id) id:vec3<u32>,@builtin(local_inv
  }
 }
 
-// The trace's indirect dispatch: a workgroup each WORLD_TRACE_THREADS
-// listed rays, in rows of WORLD_GROUP_ROW.
+// The denoiser's tile list, a thread a tile: a tile within a tile of one
+// that holds a ray is denoised, its outputs recorded as holding this
+// frame's work; another whose outputs still hold an earlier frame's (the
+// temporal pass's half this frame writes, or the single targets) retires,
+// its outputs cleared and recorded empty, so that a history read there
+// finds no depth (the sky's 0, which disocclusion rejects), composition
+// finds no world-space rays and no pass reads a stale neighbour. A tile
+// that holds nothing is left out. The record is the outputs' own, not the
+// stage's history's, so it holds whichever half a frame writes.
+var<workgroup> tiles_listed:atomic<u32>;
+var<workgroup> tiles_base:u32;
+// A tile and its neighbours on each side.
+const WORLD_TILE_REACH:i32=1;
+@compute @workgroup_size(WORLD_TRACE_THREADS)
+fn world_prepare_tiles(@builtin(global_invocation_id) id:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+ let grid=world_tile_grid();
+ var entry=WORLD_TILE_NONE;
+ if id.x<grid.x*grid.y {
+  let tile=vec2(id.x%grid.x,id.x/grid.x);
+  var near_rays=false;
+  for(var y=-WORLD_TILE_REACH;y<=WORLD_TILE_REACH;y++) {
+   for(var x=-WORLD_TILE_REACH;x<=WORLD_TILE_REACH;x++) {
+    let near=vec2<i32>(tile)+vec2(x,y);
+    if all(near>=vec2(0)) && all(near<vec2<i32>(grid)) && world_tile_rays[world_tile_index(vec2<u32>(near))]!=0u {
+     near_rays=true;
+    }
+   }
+  }
+  let written=(WORLD_TILE_HALF<<world.half)|WORLD_TILE_SINGLE;
+  let state=world_tile_state[id.x];
+  if near_rays {
+   world_tile_state[id.x]=state|written;
+   entry=world_pack_tile(tile,false);
+  } else if (state&written)!=0u {
+   world_tile_state[id.x]=state&~written;
+   entry=world_pack_tile(tile,true);
+  }
+ }
+ var slot=0u;
+ if entry!=WORLD_TILE_NONE {
+  slot=atomicAdd(&tiles_listed,1u);
+ }
+ workgroupBarrier();
+ if lane==0u {
+  tiles_base=atomicAdd(&world_ray_count.tiles,atomicLoad(&tiles_listed));
+ }
+ let base=workgroupUniformLoad(&tiles_base);
+ if entry!=WORLD_TILE_NONE {
+  world_denoise_tiles[base+slot]=entry;
+ }
+}
+
+// `groups` workgroups in rows of WORLD_GROUP_ROW.
+fn world_rows(groups:u32)->array<u32,3> {
+ return array(min(groups,WORLD_GROUP_ROW),(groups+WORLD_GROUP_ROW-1u)/WORLD_GROUP_ROW,1u);
+}
+// The trace's indirect dispatch, a workgroup each WORLD_TRACE_THREADS
+// listed rays, and the denoise passes', a workgroup a listed tile for the
+// resolve and the temporal pass and four for the upsample, each in rows of
+// WORLD_GROUP_ROW; the tile list's end marked to the end of its last row
+// (world_denoise_entry), at most a row's entries (AR-12).
 @compute @workgroup_size(1)
 fn world_prepare_rays() {
  let rays=min(atomicLoad(&world_ray_count.rays),u32(world.reduced.x)*u32(world.reduced.y));
- let groups=(rays+WORLD_TRACE_THREADS-1u)/WORLD_TRACE_THREADS;
- world_ray_count.groups[0]=min(groups,WORLD_GROUP_ROW);
- world_ray_count.groups[1]=(groups+WORLD_GROUP_ROW-1u)/WORLD_GROUP_ROW;
- world_ray_count.groups[2]=1u;
+ world_ray_count.groups=world_rows((rays+WORLD_TRACE_THREADS-1u)/WORLD_TRACE_THREADS);
+ let grid=world_tile_grid();
+ let tiles=min(atomicLoad(&world_ray_count.tiles),grid.x*grid.y);
+ world_ray_count.tile_groups=world_rows(tiles);
+ world_ray_count.upsample_groups=world_rows(tiles*4u);
+ let end=min(tiles+WORLD_GROUP_ROW,arrayLength(&world_denoise_tiles));
+ for(var entry=tiles;entry<end;entry++) {
+  world_denoise_tiles[entry]=WORLD_TILE_NONE;
+ }
 }

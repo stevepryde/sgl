@@ -10,6 +10,27 @@ use glam::{Mat4, Vec3};
 
 mod resolve;
 
+/// Every denoiser tile of a `full`-pixel frame, listed as
+/// world_prepare_tiles lists a frame whose every tile is near a ray, the
+/// list's end marked to a row past it as world_prepare_rays marks it; and
+/// the workgroups a denoise pass dispatches over it, `per` a tile, in rows.
+fn every_tile(device: &wgpu::Device, full: [u32; 2], per: u32) -> (wgpu::Buffer, [u32; 2]) {
+    use wgpu::util::DeviceExt;
+    let [columns, rows] = super::classify::tile_grid(full);
+    let row = super::classify::GROUP_ROW;
+    let entries: Vec<u32> = (0..rows)
+        .flat_map(|y| (0..columns).map(move |x| x | y << 15))
+        .chain(std::iter::repeat_n(u32::MAX, row as usize))
+        .collect();
+    let groups = columns * rows * per;
+    let list = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("every denoiser tile"),
+        contents: bytemuck::cast_slice(&entries),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    (list, [groups.min(row), groups.div_ceil(row)])
+}
+
 const SIZE: [u32; 2] = [64, 64];
 
 // Plausible defect: the world resolve adds a Euclidean hit length to axial
@@ -88,6 +109,7 @@ fn resolved_virtual_points_preserve_reflected_ray_length() {
             previous_near: 0.1,
             fade: 0.1,
             jitter_delta: [0.; 2],
+            ..super::Params::sequenced(0)
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
@@ -117,6 +139,7 @@ fn resolved_virtual_points_preserve_reflected_ray_length() {
         })
     };
     let texture = wgpu::BindingResource::TextureView;
+    let (tiles, groups) = every_tile(&device, size, 1);
     let inputs = bind(
         0,
         &[
@@ -126,6 +149,7 @@ fn resolved_virtual_points_preserve_reflected_ray_length() {
             (20, texture(&targets.resolve)),
             (21, texture(&targets.resolve_variance)),
             (22, texture(&reprojection)),
+            (60, tiles.as_entire_binding()),
         ],
     );
     let receivers = bind(
@@ -156,7 +180,7 @@ fn resolved_virtual_points_preserve_reflected_ray_length() {
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &inputs, &[]);
         pass.set_bind_group(3, &receivers, &[]);
-        pass.dispatch_workgroups(reduced[0].div_ceil(8), reduced[1].div_ceil(8), 1);
+        pass.dispatch_workgroups(groups[0], groups[1], 1);
     }
     queue.submit([encoder.finish()]);
     let bytes = test_support::read(&device, &queue, reprojection.texture(), 4);
@@ -858,6 +882,50 @@ fn every_tracing_pixel_over_the_mirror_hits_and_every_mirror_pixel_reflects() {
     );
 }
 
+// Plausible defect: the denoise passes run over the listed tiles alone, so
+// a region whose rays stop keeps the reflection its outputs last held
+// unless its tiles are cleared as they leave the list. The oracle is the
+// stage's output contract: where no receiver traces (the rough floor
+// alone, past the cutoff), composition finds no world-space rays, 0 at
+// every pixel, as when the passes ran over the whole frame; the frame
+// before, with the mirror, reflects the wall.
+#[test]
+fn a_region_whose_rays_stop_keeps_no_old_reflection() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let size = [96, 64];
+    let settings = mirror_settings(Moving);
+    let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+    let mut frame = mirror_scene(gpu, size);
+    frame.input.camera_cut = true;
+    let mut largest = Vec::new();
+    for removed in [false, true] {
+        if removed {
+            frame.scene.remove_instance(frame.mirror).unwrap();
+            frame.input.camera_cut = false;
+        }
+        render_mirror(gpu, &mut renderer, &mut frame, &settings, size);
+        let output = renderer
+            .world_reflections()
+            .expect("world-space reflections run")
+            .output();
+        largest.push(
+            test_support::read(&device, &queue, output.texture(), 8)
+                .chunks_exact(2)
+                .map(|half| test_support::half(half).abs())
+                .fold(0f32, f32::max),
+        );
+    }
+    assert!(
+        largest[0] > 0.5,
+        "the mirror reflects the wall: {}",
+        largest[0]
+    );
+    assert_eq!(largest[1], 0., "no receiver traces once the mirror is gone");
+}
+
 /// The rays the classification lists over a `size` frame of one receiver
 /// everywhere: lit, traced perceptual `roughness`, uncoated, under no
 /// blended receiver, where the screen-space method returned `confidence`
@@ -929,6 +997,7 @@ fn listed_rays(
             previous_near: 0.1,
             fade: crate::stages::reflections::velvet::ROUGHNESS_FADE,
             jitter_delta: [0.; 2],
+            ..super::Params::sequenced(0)
         }),
     );
     let mut classify =
@@ -936,7 +1005,6 @@ fn listed_rays(
     classify.encode(
         device,
         &mut encoder,
-        targets.reduced,
         super::classify::Bindings {
             targets: [&targets.indirect, &targets.direction_pdf, &targets.length],
             lists: &targets.lists,
@@ -1020,6 +1088,7 @@ fn traced_pixels(
                 previous_near: 0.1,
                 fade: 0.,
                 jitter_delta: [0.; 2],
+                ..super::Params::sequenced(frame)
             }),
             usage: wgpu::BufferUsages::UNIFORM,
         },
@@ -1394,6 +1463,7 @@ fn temporal_output(
             (left..left + RECEIVER_WIDTH).contains(&x) && RECEIVER_ROWS.contains(&y)
         })
     };
+    let (tiles, groups) = every_tile(device, size, 1);
     let mut written = 0;
     for (index, frame) in frames.iter().enumerate() {
         written = index % 2;
@@ -1446,7 +1516,7 @@ fn temporal_output(
                     camera.jittered_projection(),
                 ),
                 &history_frame,
-                frame.count,
+                [frame.count, 0],
                 [size, reduced],
                 [0.49, 0.1],
             )),
@@ -1481,6 +1551,7 @@ fn temporal_output(
                 (40, texture(&colour[written])),
                 (41, texture(&variance[written])),
                 (42, texture(&depth_history[written])),
+                (60, tiles.as_entire_binding()),
             ],
         );
         let receivers = bind(
@@ -1499,7 +1570,7 @@ fn temporal_output(
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &inputs, &[]);
             pass.set_bind_group(3, &receivers, &[]);
-            pass.dispatch_workgroups(reduced[0].div_ceil(8), reduced[1].div_ceil(8), 1);
+            pass.dispatch_workgroups(groups[0], groups[1], 1);
         }
         queue.submit([encoder.finish()]);
     }
@@ -1954,7 +2025,7 @@ fn upsampled_plane(
     );
     let storage = wgpu::TextureUsages::STORAGE_BINDING;
     let resolve = super::texture(device, "resolve", reduced, hdr, storage);
-    let resolve_variance = super::texture(device, "resolve variance", reduced, hdr, storage);
+    let resolve_variance = super::texture(device, "resolve variance", reduced, r32, storage);
     let reprojection = super::texture(device, "hit depth", reduced, r32, storage);
     let temporal = super::texture(device, "temporal", reduced, hdr, storage);
     let temporal_variance = super::texture(device, "temporal variance", reduced, hdr, storage);
@@ -2008,6 +2079,7 @@ fn upsampled_plane(
             previous_near: 0.1,
             fade: 0.1,
             jitter_delta: [0.; 2],
+            ..super::Params::sequenced(0)
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
@@ -2078,8 +2150,11 @@ fn upsampled_plane(
     let mut dispatch = |entry_point,
                         inputs: &[(u32, wgpu::BindingResource)],
                         receivers: &[(u32, wgpu::BindingResource)],
-                        grid: [u32; 2]| {
+                        per: u32| {
         let pipeline = pipeline(entry_point);
+        let (tiles, groups) = every_tile(device, size, per);
+        let inputs = [inputs, &[(60, tiles.as_entire_binding())]].concat();
+        let inputs = inputs.as_slice();
         let bind = |index, entries: &[(u32, wgpu::BindingResource)]| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
@@ -2098,7 +2173,7 @@ fn upsampled_plane(
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &inputs, &[]);
         pass.set_bind_group(3, &receivers, &[]);
-        pass.dispatch_workgroups(grid[0].div_ceil(8), grid[1].div_ceil(8), 1);
+        pass.dispatch_workgroups(groups[0], groups[1], 1);
     };
     dispatch(
         super::WORLD_RESOLVE_ENTRY,
@@ -2111,7 +2186,7 @@ fn upsampled_plane(
             (22, texture(&reprojection)),
         ],
         &receivers,
-        reduced,
+        1,
     );
     let surfaces = [receivers.as_slice(), &[(7, texture(&surface_depth))]].concat();
     // A first frame, whose history the pass does not read.
@@ -2134,7 +2209,7 @@ fn upsampled_plane(
             (42, texture(&depth_history[1])),
         ],
         &surfaces,
-        reduced,
+        1,
     );
     dispatch(
         super::WORLD_UPSAMPLE_ENTRY,
@@ -2145,7 +2220,7 @@ fn upsampled_plane(
             (52, texture(&output)),
         ],
         &surfaces,
-        size,
+        4,
     );
     queue.submit([encoder.finish()]);
     test_support::read(device, queue, output.texture(), 8)

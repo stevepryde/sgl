@@ -1,7 +1,8 @@
 //! The classification of the world-space reflection rays' tracing grid
 //! (world_reflections_classify.wgsl; the architecture's Reflections), as
 //! FidelityFX SSSR classifies its tiles: which tracing pixels trace a ray,
-//! listed for the trace's indirect dispatch.
+//! listed for the trace's indirect dispatch, and which tiles the denoiser
+//! runs over, listed for its indirect dispatches.
 use crate::shading;
 use crate::view::cached_group::CachedGroup;
 use crate::view::compile::{Creation, Creator};
@@ -9,13 +10,18 @@ use crate::view::compile::{Creation, Creator};
 /// Tracing pixels on a side of the classification's tiles, its workgroups
 /// (WGSL `WORLD_TILE`).
 pub(crate) const TILE: u32 = 8;
-/// The trace's threads in a workgroup and its workgroups in a row of its
-/// indirect dispatch, which the WGSL owns (`WORLD_TRACE_THREADS`,
-/// `WORLD_GROUP_ROW`), twins for the tests.
-#[cfg(test)]
+/// The trace's threads in a workgroup, and the tile list's threads, and
+/// the workgroups in a row of the indirect dispatches (`WORLD_TRACE_THREADS`,
+/// `WORLD_GROUP_ROW`).
 pub(crate) const TRACE_THREADS: u32 = 64;
-#[cfg(test)]
 pub(crate) const GROUP_ROW: u32 = 64;
+
+/// The denoiser's tiles over a `full`-pixel frame (WGSL
+/// `world_tile_grid`): squares of `TILE` tracing pixels, covering the last
+/// column or row of an odd side, which holds no tracing pixel.
+pub(crate) fn tile_grid(full: [u32; 2]) -> [u32; 2] {
+    full.map(|side| side.div_ceil(TILE * super::DOWNSCALE))
+}
 
 pub(crate) static CLASSIFY: shading::Module = shading::Module {
     name: "world_reflections_classify",
@@ -24,6 +30,7 @@ pub(crate) static CLASSIFY: shading::Module = shading::Module {
 };
 /// The entry points the classification's pipelines are created with.
 pub(crate) const CLASSIFY_ENTRY: &str = "world_classify";
+pub(crate) const PREPARE_TILES_ENTRY: &str = "world_prepare_tiles";
 pub(crate) const PREPARE_RAYS_ENTRY: &str = "world_prepare_rays";
 
 /// `WorldRayCount` in world_reflections_classify.wgsl.
@@ -32,21 +39,35 @@ pub(crate) const PREPARE_RAYS_ENTRY: &str = "world_prepare_rays";
 pub(crate) struct RayCount {
     rays: u32,
     groups: [u32; 3],
+    tiles: u32,
+    tile_groups: [u32; 3],
+    upsample_groups: [u32; 3],
 }
-/// Where the ray count's rays and the trace's indirect arguments lie in it.
+/// Where the ray count's rays and the indirect arguments of the trace, of
+/// the resolve and temporal pass, and of the upsample lie in it.
 pub(super) const RAYS_OFFSET: wgpu::BufferAddress = std::mem::offset_of!(RayCount, rays) as u64;
 pub(super) const GROUPS_OFFSET: wgpu::BufferAddress = std::mem::offset_of!(RayCount, groups) as u64;
+pub(super) const TILE_GROUPS_OFFSET: wgpu::BufferAddress =
+    std::mem::offset_of!(RayCount, tile_groups) as u64;
+pub(super) const UPSAMPLE_GROUPS_OFFSET: wgpu::BufferAddress =
+    std::mem::offset_of!(RayCount, upsample_groups) as u64;
 
-/// The classification's outputs for a tracing grid of `reduced` pixels: the
-/// ray list, a texel a ray, at most one a tracing pixel, and the rays
-/// listed with the trace's indirect arguments.
+/// The classification's outputs for a `full`-pixel frame traced over a
+/// grid of `reduced` pixels: the ray list, a texel a ray, at most one a
+/// tracing pixel; the rays and tiles listed with the indirect arguments;
+/// each tile's flag and its outputs' record, which lasts as they do; and
+/// the denoiser's tile list, with a row of workgroups' room past its end.
 pub(super) struct Lists {
     pub rays: wgpu::TextureView,
     pub count: wgpu::Buffer,
+    pub tile_rays: wgpu::Buffer,
+    pub tile_state: wgpu::Buffer,
+    pub tiles: wgpu::Buffer,
+    pub tile_grid: [u32; 2],
 }
 
 impl Lists {
-    pub fn new(device: &wgpu::Device, reduced: [u32; 2]) -> Self {
+    pub fn new(device: &wgpu::Device, full: [u32; 2], reduced: [u32; 2]) -> Self {
         let rays = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("world reflection ray list"),
@@ -75,16 +96,41 @@ impl Lists {
                 mapped_at_creation: false,
             },
         );
-        Self { rays, count }
+        let tile_grid = tile_grid(full);
+        let tile_count = u64::from(tile_grid[0] * tile_grid[1]);
+        let words = |label, count: u64| {
+            crate::counters::buffer(
+                device,
+                &wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: count * 4,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                },
+            )
+        };
+        Self {
+            rays,
+            count,
+            tile_rays: words("world reflection tile rays", tile_count),
+            tile_state: words("world reflection tile record", tile_count),
+            tiles: words(
+                "world reflection denoiser tiles",
+                tile_count + u64::from(GROUP_ROW),
+            ),
+            tile_grid,
+        }
     }
 }
 
 /// The classification's pipelines and their groups.
 pub(super) struct Classify {
     classify: wgpu::ComputePipeline,
+    prepare_tiles: wgpu::ComputePipeline,
     prepare: wgpu::ComputePipeline,
     /// Group 0 and 3 of each.
     classify_groups: [CachedGroup; 2],
+    prepare_tiles_groups: [CachedGroup; 2],
     prepare_groups: [CachedGroup; 2],
 }
 
@@ -110,6 +156,7 @@ impl Classify {
     pub fn forget_inputs(&mut self) {
         self.classify_groups
             .iter_mut()
+            .chain(&mut self.prepare_tiles_groups)
             .chain(&mut self.prepare_groups)
             .for_each(CachedGroup::forget);
     }
@@ -136,25 +183,29 @@ impl Classify {
         };
         // The groups' layouts are the pipelines', so they are made once
         // those are.
-        pipeline(CLASSIFY_ENTRY)
-            .zip(pipeline(PREPARE_RAYS_ENTRY))
-            .map(move |(classify, prepare)| Self {
-                classify_groups: groups(&classify),
-                prepare_groups: groups(&prepare),
-                classify,
-                prepare,
-            })
+        Creation::array([
+            pipeline(CLASSIFY_ENTRY),
+            pipeline(PREPARE_TILES_ENTRY),
+            pipeline(PREPARE_RAYS_ENTRY),
+        ])
+        .map(move |[classify, prepare_tiles, prepare]| Self {
+            classify_groups: groups(&classify),
+            prepare_tiles_groups: groups(&prepare_tiles),
+            prepare_groups: groups(&prepare),
+            classify,
+            prepare_tiles,
+            prepare,
+        })
     }
 
-    /// Records the classification over a tracing grid of `reduced` pixels
-    /// into `encoder`, after clearing the count: the trace then dispatches
-    /// over `lists.count`'s arguments, and its count is copied into the
-    /// parameters (world.rs).
+    /// Records the classification over `lists`' tiles into `encoder`,
+    /// after clearing the count, and the denoiser's tile list: the trace
+    /// and the denoise passes then dispatch over `lists.count`'s arguments,
+    /// and its count is copied into the parameters (world.rs).
     pub fn encode(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        reduced: [u32; 2],
         bindings: Bindings<'_>,
         timing: Option<&crate::timing::GpuTiming>,
     ) {
@@ -163,6 +214,7 @@ impl Classify {
         encoder.clear_buffer(&lists.count, 0, None);
         let [indirect, direction_pdf, length] = bindings.targets;
         let [classify_0, classify_3] = &mut self.classify_groups;
+        let [tiles_0, tiles_3] = &mut self.prepare_tiles_groups;
         let [prepare_0, prepare_3] = &mut self.prepare_groups;
         let classify_0 = classify_0.get(
             device,
@@ -173,6 +225,7 @@ impl Classify {
                 (12, view(length)),
                 (13, view(&lists.rays)),
                 (14, lists.count.as_entire_binding()),
+                (15, lists.tile_rays.as_entire_binding()),
             ],
         );
         let classify_3 = classify_3.get(
@@ -187,10 +240,28 @@ impl Classify {
                 (7, view(bindings.surface_depth)),
             ],
         );
+        let tiles_0 = tiles_0.get(
+            device,
+            "world reflection denoiser tiles",
+            &[
+                (14, lists.count.as_entire_binding()),
+                (15, lists.tile_rays.as_entire_binding()),
+                (16, lists.tile_state.as_entire_binding()),
+                (17, lists.tiles.as_entire_binding()),
+            ],
+        );
+        let tiles_3 = tiles_3.get(
+            device,
+            "world reflection denoiser tiles parameters",
+            &[(4, bindings.params.as_entire_binding())],
+        );
         let prepare_0 = prepare_0.get(
             device,
             "world reflection ray arguments",
-            &[(14, lists.count.as_entire_binding())],
+            &[
+                (14, lists.count.as_entire_binding()),
+                (17, lists.tiles.as_entire_binding()),
+            ],
         );
         let prepare_3 = prepare_3.get(
             device,
@@ -204,7 +275,12 @@ impl Classify {
         pass.set_pipeline(&self.classify);
         pass.set_bind_group(0, classify_0, &[]);
         pass.set_bind_group(3, classify_3, &[]);
-        pass.dispatch_workgroups(reduced[0].div_ceil(TILE), reduced[1].div_ceil(TILE), 1);
+        let [columns, rows] = lists.tile_grid;
+        pass.dispatch_workgroups(columns, rows, 1);
+        pass.set_pipeline(&self.prepare_tiles);
+        pass.set_bind_group(0, tiles_0, &[]);
+        pass.set_bind_group(3, tiles_3, &[]);
+        pass.dispatch_workgroups((columns * rows).div_ceil(TRACE_THREADS), 1, 1);
         pass.set_pipeline(&self.prepare);
         pass.set_bind_group(0, prepare_0, &[]);
         pass.set_bind_group(3, prepare_3, &[]);
@@ -247,6 +323,6 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 1] {
         "world_reflections_classify",
         "WorldRayCount",
         RayCount,
-        [rays, groups]
+        [rays, groups, tiles, tile_groups, upsample_groups]
     )]
 }

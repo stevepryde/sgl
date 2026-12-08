@@ -75,10 +75,11 @@ fn compute_cell_count(level: i32) -> vec2<f32> {
 	return vec2<f32>(f32(cell_count_x), f32(cell_count_y));
 }
 
+// SGL3D: the inverse projection's z and w rows alone, which Godot's whole
+// product at x = y = 0 reduces to.
 fn linearize_depth(depth: f32) -> f32 {
-	var pos = vec4<f32>(0.0, 0.0, depth, 1.0);
-	pos = scene_data.inv_projection * pos;
-	return pos.z / pos.w;
+	let m = scene_data.inv_projection;
+	return (m[2].z * depth + m[3].z) / (m[2].w * depth + m[3].w);
 }
 
 fn compute_view_pos(screen_pos: vec3<f32>) -> vec3<f32> {
@@ -247,6 +248,9 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
 		var cur_level = 0;
 		var cur_iteration = min(params.num_steps, MOST_STEPS);
+		// SGL3D: the hierarchy keeps every level, the roughness filter's
+		// chain only those the mip level reaches (params.mipmaps).
+		let hiz_levels = i32(textureNumLevels(source_hiz));
 
 		// Advance the start point to the closest next cell to prevent immediate self intersection.
 		var t: f32;
@@ -294,7 +298,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 				t = edge_t;
 			}
 
-			cur_level = min(cur_level + mip_offset, params.mipmaps - 1);
+			cur_level = min(cur_level + mip_offset, hiz_levels - 1);
 			cur_iteration -= 1;
 		}
 

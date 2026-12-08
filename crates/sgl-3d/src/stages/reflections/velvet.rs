@@ -40,7 +40,7 @@ static HIZ: Module = Module {
     source: sgl_post_fx::embed_wgsl!("velvet/godot_reflections_hiz.wgsl"),
     deps: &[],
 };
-/// The roughness cutoff the trace and the temporal pass share.
+/// The roughness cutoff the trace, the temporal pass and the resolve share.
 static CUTOFF: Module = Module {
     name: "godot_reflections_cutoff",
     source: sgl_post_fx::embed_wgsl!("velvet/godot_reflections_cutoff.wgsl"),
@@ -71,7 +71,7 @@ static FILTER: Module = Module {
 static RESOLVE: Module = Module {
     name: "godot_reflections_resolve",
     source: sgl_post_fx::embed_wgsl!("velvet/godot_reflections_resolve.wgsl"),
-    deps: &[&TONE_MAP],
+    deps: &[&TONE_MAP, &CUTOFF],
 };
 /// The entry points the programs' pipelines are created with: each one's
 /// `main`, and the inputs' and the resolve's at half and at full size.
@@ -255,7 +255,7 @@ impl Velvet {
     /// again.
     pub fn forget_inputs(&mut self) {
         if let Some(targets) = &self.targets {
-            self.groups = Some(self.groups(targets.mipmaps, targets.half));
+            self.groups = Some(self.groups(targets));
         }
     }
 
@@ -364,12 +364,12 @@ impl Velvet {
         Some([&targets.normal_roughness, &targets.output])
     }
 
-    /// Empty groups for targets with `mipmaps` mips, at half resolution with
-    /// `half`.
-    fn groups(&self, mipmaps: u32, half: bool) -> Groups {
+    /// Empty groups for `targets`.
+    fn groups(&self, targets: &Targets) -> Groups {
+        let half = targets.half;
         let group =
             |pipeline: &wgpu::ComputePipeline| CachedGroup::new(pipeline.get_bind_group_layout(0));
-        let chain = |pipeline| (1..mipmaps).map(|_| group(pipeline)).collect();
+        let chain = |pipeline, levels: u32| (1..levels).map(|_| group(pipeline)).collect();
         let resolve = if half {
             &self.resolve_half
         } else {
@@ -382,10 +382,13 @@ impl Velvet {
                 &self.inputs_full
             }),
             downsample: group(&self.downsample),
-            hiz: chain(&self.hiz),
+            hiz: chain(&self.hiz, targets.hiz_levels),
             trace: group(&self.trace),
             temporal: [group(&self.temporal), group(&self.temporal)],
-            filter: [chain(&self.filter), chain(&self.filter)],
+            filter: [
+                chain(&self.filter, targets.mipmaps),
+                chain(&self.filter, targets.mipmaps),
+            ],
             resolve: [group(resolve), group(resolve)],
         }
     }
@@ -410,7 +413,7 @@ impl Velvet {
             .is_none_or(|t| t.full != size || t.half != half);
         if resized {
             let targets = Targets::new(device, size, half);
-            self.groups = Some(self.groups(targets.mipmaps, half));
+            self.groups = Some(self.groups(&targets));
             self.targets = Some(targets);
             self.history.forget();
         }
@@ -534,18 +537,16 @@ impl Velvet {
                 t.size,
             );
         }
-        for (m, group) in (1..t.mipmaps).zip(&mut groups.hiz) {
-            dispatch(
-                encoder,
-                &self.hiz,
-                group,
-                "Godot SSR hi-z",
-                &[
-                    (0, view(&t.hiz_mips[m as usize - 1])),
-                    (1, view(&t.hiz_mips[m as usize])),
-                ],
-                mip_size(m),
-            );
+        {
+            let label = "Godot SSR hi-z";
+            let mut pass = chain_pass(encoder, label, timing);
+            pass.set_pipeline(&self.hiz);
+            for (m, group) in (1..t.hiz_levels as usize).zip(&mut groups.hiz) {
+                let entries = [(0, view(&t.hiz_mips[m - 1])), (1, view(&t.hiz_mips[m]))];
+                pass.set_bind_group(0, group.get(device, label, &entries), &[]);
+                let [x, y] = mip_size(m as u32);
+                pass.dispatch_workgroups(x.div_ceil(8), y.div_ceil(8), 1);
+            }
         }
         let normal_roughness = t
             .normal_roughness_half
@@ -594,20 +595,21 @@ impl Velvet {
         // in the half this frame wrote, which the resolve reads.
         let ssr = &t.history[current];
         let ssr_mips = &t.history_mips[current];
-        for (m, group) in (1..t.mipmaps).zip(&mut groups.filter[current]) {
-            dispatch(
-                encoder,
-                &self.filter,
-                group,
-                "Godot SSR roughness filter",
-                &[
-                    (0, view(&ssr_mips[m as usize - 1])),
-                    (1, view(&ssr_mips[m as usize])),
-                    (2, t.filter_params[m as usize].as_entire_binding()),
+        {
+            let label = "Godot SSR roughness filter";
+            let mut pass = chain_pass(encoder, label, timing);
+            pass.set_pipeline(&self.filter);
+            for (m, group) in (1..t.mipmaps as usize).zip(&mut groups.filter[current]) {
+                let entries = [
+                    (0, view(&ssr_mips[m - 1])),
+                    (1, view(&ssr_mips[m])),
+                    (2, t.filter_params[m].as_entire_binding()),
                     (3, wgpu::BindingResource::Sampler(&self.linear)),
-                ],
-                mip_size(m),
-            );
+                ];
+                pass.set_bind_group(0, group.get(device, label, &entries), &[]);
+                let [x, y] = mip_size(m as u32);
+                pass.dispatch_workgroups(x.div_ceil(8), y.div_ceil(8), 1);
+            }
         }
         if let Some(normal_roughness_half) = &t.normal_roughness_half {
             dispatch(
@@ -644,6 +646,19 @@ impl Velvet {
         }
         &t.output
     }
+}
+
+/// A chain's levels encode in one pass, each a dispatch from the level
+/// before it, where Godot's begin a pass a level.
+fn chain_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    label: &'static str,
+    timing: Option<&crate::timing::GpuTiming>,
+) -> wgpu::ComputePass<'a> {
+    encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some(label),
+        timestamp_writes: timing.and_then(|t| t.compute_pass(label)),
+    })
 }
 
 #[cfg(test)]

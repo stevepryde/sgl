@@ -20,6 +20,8 @@ fn resolve_borders_match_hardware_filtering_and_clamp_metadata() {
         label: Some("production Godot resolve"),
         source: wgpu::ShaderSource::Wgsl(
             [
+                include_str!("../../../crates/sgl-3d/src/stages/reflections/velvet/godot_reflections_cutoff.wgsl"),
+                "\n",
                 include_str!("../../../crates/sgl-3d/src/stages/reflections/velvet/godot_reflections_tone_map.wgsl"),
                 include_str!("../../../crates/sgl-3d/src/stages/reflections/velvet/godot_reflections_resolve.wgsl"),
                 PROBES,

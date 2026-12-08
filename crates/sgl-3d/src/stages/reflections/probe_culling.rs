@@ -23,6 +23,7 @@ struct CullingCamera {
     inverse_view: [[f32; 4]; 4],
     inverse_projection: [[f32; 4]; 4],
     z_near: [f32; 4],
+    depth: [f32; 4],
 }
 impl CullingCamera {
     /// Wicked's culling works in a left-handed view space with depth forward;
@@ -40,6 +41,11 @@ impl CullingCamera {
         let projection = camera.unclipped.unwrap_or(camera.proj);
         let inverse_projection = mirror * glam::Mat4::from_cols_array_2d(&projection).inverse();
         let near = inverse_projection * glam::Vec4::new(0., 0., 1., 1.);
+        // A device depth's view depth at the screen's top-left corner
+        // (clip x -1, y 1), as the cull reads it: z over w, each affine in
+        // the depth.
+        let corner = inverse_projection * glam::Vec4::new(-1., 1., 0., 1.);
+        let along = inverse_projection.z_axis;
         Self {
             view: (mirror * view).to_cols_array_2d(),
             inverse_view: (view.inverse() * mirror).to_cols_array_2d(),
@@ -50,6 +56,7 @@ impl CullingCamera {
                 0.,
                 0.,
             ],
+            depth: [along.z, corner.z, along.w, corner.w],
         }
     }
 }
@@ -200,7 +207,7 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 1] {
         "probe_culling",
         "CullingCamera",
         CullingCamera,
-        [view, inverse_view, inverse_projection, z_near]
+        [view, inverse_view, inverse_projection, z_near, depth]
     )]
 }
 

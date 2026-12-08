@@ -276,7 +276,10 @@ override incident_radiance_enabled:bool=true;
 // blended receiver (the surface depth nearer than the opaque depth) the
 // method traced the receiver, which composes its result itself, and world
 // rays skipped the pixel: the opaque lobe takes its environment and probe
-// specular alone.
+// specular alone. A pixel whose traced lobe the method does not trace (the
+// sky, an unlit surface, a lobe at or above the cutoff) adds nothing and is
+// discarded before anything else is read, as is the environment where the
+// method's result and world rays leave the fallback no share.
 @group(0) @binding(20) var screen_space:texture_2d<f32>;
 // World-space reflection rays (world_reflections.wgsl): radiance premultiplied
 // by the share of rays that hit what they reach (a); probes and sky fill the rest.
@@ -288,13 +291,17 @@ override incident_radiance_enabled:bool=true;
  let z=textureLoad(source_depth,p,0);
  let f0=textureLoad(source_f0,p,0);
  if z<=0. || !gbuffer_lit(f0) {
-  return vec4(0.);
+  discard;
+ }
+ let material=gbuffer_material(textureLoad(receiver_material,p,0));
+ // The traced lobe's roughness as source_lobes gives it.
+ if !specular_traces(gbuffer_traced_roughness(material,true),env.traced) {
+  discard;
  }
  let under_receiver=gbuffer_under_receiver(textureLoad(source_surface_depth,p,0),z);
  let id=vec2<u32>(p);
  let size=textureDimensions(source_depth);
  let world=source_world(z,id,size,source_camera);
- let material=gbuffer_material(textureLoad(receiver_material,p,0));
  let anisotropy=textureLoad(source_anisotropy,p,0);
  let lobes=source_lobes(textureLoad(source_normal,p,0),material,f0,anisotropy,world,source_camera);
  var reflected=vec4(0.);
@@ -305,16 +312,18 @@ override incident_radiance_enabled:bool=true;
    world_hit=textureLoad(world_space,p,0);
   }
  }
- let visibility=source_visibility(f0,source_ambient_texel(id));
- var specular=vec3(0.);
  let traced_lobe=specular_traced_lobe(material.coat);
  let lobe=lobes[traced_lobe];
- if specular_traces(lobe.roughness,env.traced) {
+ let fade=specular_trace_fade(lobe.roughness,sqrt(env.traced),env.fade);
+ var fallback=world_hit.rgb;
+ // The environment's share of the lobe: none where the method's result
+ // and the world rays hold all of it.
+ if specular_fallback_share(reflected.a,fade)*(1.-world_hit.a)!=0. {
+  let visibility=source_visibility(f0,source_ambient_texel(id));
   let sky_visibility=source_sky_visibility(p,textureLoad(source_ambient,p,0),textureLoad(source_scene,p,0).a);
   let environment=source_occluded_environment(world,lobe,traced_lobe==SPECULAR_COAT,gbuffer_environment_scale(anisotropy),source_probes(id),visibility,sky_visibility,f0.rgb);
-  let fallback=world_hit.rgb+environment*(1.-world_hit.a);
-  let fade=specular_trace_fade(lobe.roughness,sqrt(env.traced),env.fade);
-  specular=specular_traced(lobe,reflected,fade,fallback);
+  fallback+=environment*(1.-world_hit.a);
  }
+ let specular=specular_traced(lobe,reflected,fade,fallback);
  return vec4(specular*source_fog(source_view_depth(world,source_camera),id,size,source_camera).a,0.);
 }

@@ -33,6 +33,15 @@ struct WorldParams {
  // Previous-minus-current raster jitter in +y-down UV space, aligning the
  // depth disocclusion lookup with the previous frame's jittered depth grid.
  jitter_delta:vec2<f32>,
+ // The frame's sequence terms (world.rs FrameSequence, world_random): the
+ // pixel of each block that traces, then the Sobol points the rays' lobe
+ // and the resolve's scatter take.
+ jitter:vec2<u32>,
+ ray_sequence:vec2<u32>,
+ resolve_sequence:vec2<u32>,
+ // The half of the history pair this frame writes.
+ half:u32,
+ padding:u32,
 }
 @group(3) @binding(0) var world_depth:texture_depth_2d;
 @group(3) @binding(1) var world_normal:texture_2d<f32>;
@@ -179,10 +188,11 @@ fn world_fallback_share(p:vec2<i32>,confidence:f32)->f32 {
 }
 // Low-discrepancy spatio-temporal sampler: a 64x64 Hilbert-curve spatial R2
 // shift (Roberts 2018 plastic constant in 32-bit fixed point) combined
-// modulo 2^32 with a permuted 2D Sobol (0, 2)-sequence in time. Zero
-// textures, zero bindings, AR-12 bounded loops.
+// modulo 2^32 with a permuted 2D Sobol (0, 2)-sequence in time, whose point
+// for the frame is the same at every pixel, so the CPU computes it
+// (world.rs FrameSequence). Zero textures, zero bindings, AR-12 bounded
+// loops.
 const WORLD_HILBERT_BITS:u32=6u;
-const WORLD_SOBOL_BITS:u32=32u;
 const WORLD_R2_STEP:vec2<u32>=vec2(0xC13FA9A9u,0x91E10DA6u);
 fn world_hilbert_index(p:vec2<u32>)->u32 {
  var x=p.x&63u;
@@ -205,38 +215,40 @@ fn world_hilbert_index(p:vec2<u32>)->u32 {
  }
  return d;
 }
-fn world_sobol2(frame:u32)->vec2<u32> {
- let pt=(frame&~3u)|((frame+(frame>>2u))&3u);
- let x=reverseBits(pt);
- var y=0u;
- var v=0x80000000u;
- var m=pt;
- for (var bit=0u;bit<WORLD_SOBOL_BITS;bit++) {
-  if m==0u {
-   break;
-  }
-  if (m&1u)!=0u {
-   y^=v;
-  }
-  m>>=1u;
-  v^=(v>>1u);
- }
- return vec2(x,y);
+// Pixel `p`'s bits of the frame's `sequence` point (world.ray_sequence or
+// world.resolve_sequence).
+fn world_random_bits(p:vec2<u32>,sequence:vec2<u32>)->vec2<u32> {
+ return world_hilbert_index(p)*WORLD_R2_STEP+sequence;
 }
-fn world_random_bits(p:vec2<u32>,frame:u32)->vec2<u32> {
- return world_hilbert_index(p)*WORLD_R2_STEP+world_sobol2(frame);
-}
-fn world_random(p:vec2<u32>,frame:u32)->vec2<f32> {
- return vec2<f32>(world_random_bits(p,frame)>>vec2(8u))*(1./16777216.);
+fn world_random(p:vec2<u32>,sequence:vec2<u32>)->vec2<f32> {
+ return vec2<f32>(world_random_bits(p,sequence)>>vec2(8u))*(1./16777216.);
 }
 // The full-resolution pixel tracing pixel `tracing` traces this frame: one
-// jitter a frame chooses which pixel of each block traces, so that
-// upscaling does not reuse the same pixels. world_random reaches 1, so the
-// jitter is capped at the block's last pixel; the pixel is clamped to the
-// frame, which a block of a 1-pixel side overhangs.
+// jitter a frame (world.jitter) chooses which pixel of each block traces,
+// so that upscaling does not reuse the same pixels; the pixel is clamped to
+// the frame, which a block of a 1-pixel side overhangs.
 fn world_traced_pixel(tracing:vec2<u32>)->vec2<i32> {
- let jitter=min(vec2<u32>(floor(world_random(vec2(0u),world.frame)*f32(WORLD_DOWNSCALE))),vec2(WORLD_DOWNSCALE-1u));
- return world_clamped(vec2<i32>(jitter+tracing*WORLD_DOWNSCALE));
+ return world_clamped(vec2<i32>(world.jitter+tracing*WORLD_DOWNSCALE));
+}
+// The denoiser's tiles: squares of WORLD_TILE tracing pixels, the
+// classification's workgroups and the resolve's and temporal pass's, 2 by 2
+// of the upsample's, over the full-resolution frame, whose last column or
+// row on an odd side holds no tracing pixel but lies in a tile.
+fn world_tile_grid()->vec2<u32> {
+ let side=WORLD_TILE*WORLD_DOWNSCALE;
+ return (vec2<u32>(world.full.xy)+vec2(side-1u))/side;
+}
+// A denoiser tile list's entry (world_reflections_classify.wgsl,
+// world_prepare_tiles): the tile's coordinates in 15 bits each and
+// WORLD_TILE_RETIRES where the tile's outputs are cleared rather than
+// denoised; WORLD_TILE_NONE past the list's end.
+const WORLD_TILE_RETIRES:u32=0x80000000u;
+const WORLD_TILE_NONE:u32=0xffffffffu;
+fn world_pack_tile(tile:vec2<u32>,retires:bool)->u32 {
+ return tile.x|(tile.y<<15u)|select(0u,WORLD_TILE_RETIRES,retires);
+}
+fn world_unpack_tile(entry:u32)->vec2<u32> {
+ return vec2(entry&0x7fffu,(entry>>15u)&0x7fffu);
 }
 // A listed ray: its tracing pixel's coordinates in 16 bits each, as
 // FidelityFX SSSR packs its denoiser tiles' (ffx_sssr_callbacks_hlsl.h

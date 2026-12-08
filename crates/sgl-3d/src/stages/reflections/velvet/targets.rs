@@ -22,6 +22,10 @@ pub(super) struct Targets {
     pub(super) half: bool,
     /// The traced size: full, or half with `half`.
     pub(super) size: [u32; 2],
+    /// The depth hierarchy's levels, down to a texel's row or column.
+    pub(super) hiz_levels: u32,
+    /// The roughness filter's chain: the levels the trace's mip level
+    /// reaches (`reachable_mips`).
     pub(super) mipmaps: u32,
     /// Godot's normal-roughness buffer at full resolution. Its depth there
     /// is SGL3D's surface depth, which the passes read as it is.
@@ -61,13 +65,14 @@ impl Targets {
         } else {
             full
         };
-        let mut mipmaps = 1;
+        let mut hiz_levels = 1;
         let [mut width, mut height] = size;
         while width > 1 && height > 1 {
             width /= 2;
             height /= 2;
-            mipmaps += 1;
+            hiz_levels += 1;
         }
+        let mipmaps = reachable_mips(size).min(hiz_levels);
         let texture = |label, size: [u32; 2], format, mips| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -108,7 +113,7 @@ impl Targets {
             "Godot SSR hi-z",
             size,
             wgpu::TextureFormat::R32Float,
-            mipmaps,
+            hiz_levels,
         );
         let history = [0, 1].map(|_| {
             texture(
@@ -122,6 +127,7 @@ impl Targets {
             full,
             half,
             size,
+            hiz_levels,
             mipmaps,
             normal_roughness: view(texture(
                 "Godot SSR normal roughness",
@@ -145,7 +151,7 @@ impl Targets {
                     1,
                 ))
             }),
-            hiz_mips: mip_views(&hiz, mipmaps),
+            hiz_mips: mip_views(&hiz, hiz_levels),
             hiz: view(hiz),
             filter_params: (0..mipmaps)
                 .map(|m| {
@@ -196,4 +202,36 @@ impl Targets {
             }),
         }
     }
+}
+
+/// The levels of the roughness filter's chain the trace's mip level can
+/// reach at a traced `size` (godot_reflections_trace.wgsl): its mip is
+/// log2(r(g) L M / 16 + 1), faded by (1.25 - L)^0.2, for a ray of screen
+/// length L (in UV) and the larger side M, where r(g) L is the radius of the
+/// sphere in the roughness's cone (Godot's blur radius), greatest at the
+/// cutoff, since no traced roughness reaches it; the fade is 0 from L =
+/// 1.25. The resolve's trilinear read takes the level above the mip, so the
+/// chain holds every level to the ceiling of the greatest mip. Godot
+/// filters the chain to the hierarchy's last level, which no mip reaches:
+/// at 1920 pixels a side the greatest is about 4.75, so 6 of 11 levels.
+pub(super) fn reachable_mips(size: [u32; 2]) -> u32 {
+    use std::f32::consts::FRAC_PI_2;
+    // The cone's opposite side per unit length, at the cutoff.
+    let opposite = 2. * (super::ROUGHNESS_CUTOFF * FRAC_PI_2).tan();
+    // Godot's blur radius per unit length.
+    let radius = opposite * ((opposite * opposite + 4.).sqrt() - opposite) / 4.;
+    let side = size[0].max(size[1]) as f32;
+    // The fade's end, and the steps the length is searched in: the mip is
+    // smooth in L, so its peak lies within a thousandth of a level of the
+    // greatest step's.
+    const FADE_END: f32 = 1.25;
+    const STEPS: u32 = 4096;
+    let greatest = (0..=STEPS)
+        .map(|step| {
+            let length = FADE_END * step as f32 / STEPS as f32;
+            let fade = (FADE_END - length).clamp(0., 1.).powf(0.2);
+            (radius * length * side / 16. + 1.).log2() * fade
+        })
+        .fold(0., f32::max);
+    (greatest + 0.01).ceil() as u32 + 1
 }

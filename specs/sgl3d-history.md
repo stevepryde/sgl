@@ -2436,7 +2436,8 @@ rejection repeats (R-16, R-29).
   fallback a share above 0.001 and no receiver covers the pixel; every texel starts as a miss.
   The resolve gives neighbours without a ray no weight, so a texel without its own ray takes the
   rays of listed neighbours within its reconstruction reach, and writes 1e-5 where none has one;
-  the temporal pass accumulates either as a valid sample wherever the lobe is traced. When the
+  the temporal pass accumulates either as a valid sample wherever the lobe is traced, in the
+  tiles the denoise passes run over (R-32); beyond them a texel keeps nothing. When the
   screen-space method then lets go of the texel, world rays start over that history and fill in
   over up to about 45 frames.
 - **Raised by.** Screen-space confidence dropping: reflections leaving the screen, the vignette
@@ -2458,6 +2459,31 @@ rejection repeats (R-16, R-29).
 - **Guard.** `confident_receivers_in_the_roughness_fade_still_trace_world_rays`
   (`sgl-3d/src/stages/reflections/world/tests.rs`: the gate lists rays wherever the screen-space
   method leaves a share).
+- **Status.** Rule.
+
+#### R-32 Tiles beyond a tile of any ray keep nothing
+
+- **Rule.** The denoise passes run over the classification's tile list: every tile of 8×8
+  texels (16×16 pixels) within a tile, diagonals included, of one where a ray is listed this
+  frame. The first frame a tile is out of the list, its outputs that hold an earlier frame's
+  work are cleared: the resolve's, the temporal pass's colour, variance and depth (0) in the
+  half that frame writes, and the upsample's pixels, each half once, as a per-tile record of
+  what the outputs hold tells. While out, nothing touches it. Where rays return, the temporal
+  pass reads depth 0 there, which R-21's disocclusion rejects, and starts from its current
+  rays with variance 1 (R-29), as a texel a receiver uncovers does (R-28); traced texels there
+  had accumulated R-30's 1e-5 when the passes ran over the whole grid, which the box clamp
+  held at the same value. Composition finds no world-space rays at a tile out of the list: 0,
+  where the whole-grid upsample wrote 0 or 1e-5.
+- **Raised by.** World rays leaving a region: the screen-space method becoming confident,
+  receivers turning rough or leaving, the camera turning away.
+- **Stays triggered while.** Nothing: a returning tile restarts once.
+- **Source.** FidelityFX SSSR's denoiser tile list (`ffx_sssr_classify_tiles.h`
+  `StoreDenoiserTile`), dilated by a tile since SGL3D's passes read their neighbours; the record
+  and the clearing are SGL3D's own. Code: `world_reflections_classify.wgsl` (`world_classify`,
+  `world_prepare_tiles`), `world_reflections_denoise.wgsl` (`world_resolve`, `world_temporal`,
+  `world_upsample`).
+- **Guard.** `a_region_whose_rays_stop_keeps_no_old_reflection`
+  (`sgl-3d/src/stages/reflections/world/tests.rs`).
 - **Status.** Rule.
 
 ### Receivers

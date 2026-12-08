@@ -187,11 +187,21 @@ fn traces_that_run_out_of_steps_miss() {
             resource: wgpu::BindingResource::TextureView(&reprojection),
         },
     ]);
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &layout,
-        entries: &bindings,
-    });
+    // The trace walks every level of the hierarchy it is given, so a run
+    // of `mips` levels binds a view of that many.
+    let group = |mips: u32| {
+        let hierarchy = depth.create_view(&wgpu::TextureViewDescriptor {
+            mip_level_count: Some(mips),
+            ..Default::default()
+        });
+        let mut entries = bindings.clone();
+        entries[1].resource = wgpu::BindingResource::TextureView(&hierarchy);
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &layout,
+            entries: &entries,
+        })
+    };
     let upload = |t: &wgpu::Texture, bytes: &[u8], stride| {
         queue.write_texture(
             t.as_image_copy(),
@@ -288,7 +298,7 @@ fn traces_that_run_out_of_steps_miss() {
             {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &group, &[]);
+                pass.set_bind_group(0, &group(mips), &[]);
                 pass.dispatch_workgroups(SIZE / 8, SIZE / 8, 1);
             }
             encoder.copy_texture_to_buffer(

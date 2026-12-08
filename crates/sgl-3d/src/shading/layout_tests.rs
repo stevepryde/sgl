@@ -453,6 +453,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
             world::classify::CLASSIFY.name,
             vec![
                 world::classify::CLASSIFY_ENTRY,
+                world::classify::PREPARE_TILES_ENTRY,
                 world::classify::PREPARE_RAYS_ENTRY,
             ],
         ),

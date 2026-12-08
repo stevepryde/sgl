@@ -35,6 +35,7 @@ pub(crate) mod population;
 pub(crate) mod post_fx;
 pub(crate) mod reflected_camera;
 pub(crate) mod reflection_camera;
+pub(crate) mod sequence;
 pub(crate) mod sprites;
 pub(crate) mod targets;
 pub(crate) mod trace_paths;

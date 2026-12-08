@@ -7,9 +7,9 @@ use super::view::View;
 use crate::content::identity::PlanarReflectorId;
 use crate::scene::planar_reflectors::Mirror;
 use crate::settings::{
-    AmbientOcclusionQuality, Antialiasing, Bloom, ContactShadows, DepthOfField, MotionBlur,
-    PlanarReflections, SceneResolution, ScreenSpaceReflections, Settings, ShadowQuality,
-    Sharpening, Upscaling, WorldSpaceReflections,
+    AmbientOcclusionQuality, Antialiasing, Bloom, ContactShadows, DepthOfField, FogQuality,
+    MotionBlur, PlanarReflections, SceneResolution, ScreenSpaceReflections, Settings,
+    ShadowQuality, Sharpening, Upscaling, WorldSpaceReflections,
 };
 use crate::shading::gbuffer;
 use crate::stages::reflections::planar::Picture;
@@ -112,17 +112,20 @@ impl Shown {
 /// The reflected view's settings for a viewer's `settings`: what it has no
 /// need of off (its picture is sampled before the viewer's own exposure,
 /// antialiasing and post), and one level deep. Everything that lights the
-/// scene stays the viewer's, but for the shadow maps' sizes below `Full`:
-/// a picture of at most half the viewer's texels a side takes `Low`'s
-/// maps, a quarter of the memory (a view holds its cascades from when it
-/// is made: 16 MiB at `Low`, 64 MiB at `High`).
+/// scene stays the viewer's, but for the shadow maps' sizes and the fog's
+/// froxels below `Full`: a picture of at most half the viewer's texels a
+/// side takes `Low`'s maps, a quarter of the memory (a view holds its
+/// cascades from when it is made: 16 MiB at `Low`, 64 MiB at `High`), and
+/// `Low`'s froxel volume, a quarter of the froxels, since the volume's
+/// froxels across do not shrink with the picture.
 pub(super) fn settings(settings: &Settings) -> Settings {
-    let shadow_quality = match settings.planar_reflections {
-        PlanarReflections::Full => settings.shadow_quality,
-        _ => ShadowQuality::Low,
+    let (shadow_quality, fog_quality) = match settings.planar_reflections {
+        PlanarReflections::Full => (settings.shadow_quality, settings.fog_quality),
+        _ => (ShadowQuality::Low, FogQuality::Low),
     };
     Settings {
         shadow_quality,
+        fog_quality,
         scene_resolution: SceneResolution::Full,
         upscaling: Upscaling::Off,
         antialiasing: Antialiasing::Off,

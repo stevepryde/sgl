@@ -32,7 +32,10 @@
 // CameraComponent::UpdateCamera), while its velocity
 // (visibility_velocityCS.hlsl) removes both frames': history is one pixel
 // grid, which the motion addresses without jitter (M-20), so a still view
-// reads each pixel's own history through either reprojection (D-115).
+// reads each pixel's own history through either reprojection (D-115). The
+// chosen candidate's colour is the one its luminance was judged by, where
+// Wicked's samples it again, and the vicinity search tests the eight
+// candidates about the first, which it has already tested.
 // Reads `temporal_current`, `temporal_history`, `temporal_depth_history` and
 // `linear_sampler`.
 const TEMPORAL_RESPONSE:f32=.95;
@@ -134,9 +137,11 @@ fn temporal_history_disocclusion(view:TemporalView,uv:vec2<f32>,depth:f32)->f32 
 // A history colour, the disocclusion weight where it was read (0 when
 // disoccluded) and its UV.
 struct TemporalHistory { color:vec4<f32>, disocclusion:f32, uv:vec2<f32> }
-fn temporal_previous_color(view:TemporalView,previous_uv:vec2<f32>,depth:f32)->TemporalHistory {
+// The history at `previous_uv`, whose colour `sampled` the caller has read
+// there.
+fn temporal_previous_color(view:TemporalView,previous_uv:vec2<f32>,sampled:vec4<f32>,depth:f32)->TemporalHistory {
  var uv=previous_uv;
- var color=textureSampleLevel(temporal_history,linear_sampler,uv,0.);
+ var color=sampled;
  var disocclusion=temporal_history_disocclusion(view,uv,depth);
  if disocclusion>DISOCCLUSION_THRESHOLD {
   return TemporalHistory(color,disocclusion,uv);
@@ -147,6 +152,9 @@ fn temporal_previous_color(view:TemporalView,previous_uv:vec2<f32>,depth:f32)->T
   let texel=view.size.zw;
   for(var y=-1;y<=1;y++) {
    for(var x=-1;x<=1;x++) {
+    if x==0 && y==0 {
+     continue;
+    }
     let candidate=uv+vec2<f32>(vec2(x,y))*texel;
     let weight=temporal_history_disocclusion(view,candidate,depth);
     if weight>disocclusion {
@@ -229,7 +237,7 @@ fn temporal_accumulate(view:TemporalView,p:vec2<i32>,current:vec4<f32>,motion:ve
  // A clamp-to-edge colour outside the viewport is no history candidate,
  // even when its luminance fits better (as Crystal's DFX-57 selection).
  let use_velocity=!hit_inside || (velocity_inside && distance_velocity<distance_hit);
- let previous=temporal_previous_color(view,select(by_hit,by_velocity,use_velocity),previous_depth);
+ let previous=temporal_previous_color(view,select(by_hit,by_velocity,use_velocity),select(color_hit,color_velocity,use_velocity),previous_depth);
  var result=current;
  if previous.disocclusion>DISOCCLUSION_THRESHOLD && temporal_saturated(previous.uv) {
   // Colour box clamp.

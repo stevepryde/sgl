@@ -48,7 +48,7 @@ fn world_trace_ray(tracing:vec2<u32>)->WorldRay {
  let uv=(vec2<f32>(pixel)+.5)*world.full.zw;
  let p=world_position(uv,receiver.depth);
  let v=normalize(world.eye.xyz-p);
- let ggx=world_reflection_ggx(v,receiver.normal,receiver.roughness,world_random(tracing,world.frame+1u));
+ let ggx=world_reflection_ggx(v,receiver.normal,receiver.roughness,world_random(tracing,world.ray_sequence));
  let direction=normalize(ggx.xyz);
  output.direction_pdf=vec4(direction,ggx.w);
  let ray=SceneRay(vec4(p,.01),vec4(direction,world.range));
