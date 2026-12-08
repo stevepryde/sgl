@@ -25,14 +25,16 @@ impl Layouts {
             ty,
             count: None,
         };
-        let uniform = entry(
-            0,
-            wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-        );
+        let uniform = |binding| {
+            entry(
+                binding,
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+            )
+        };
         let storage = |binding, read_only| {
             entry(
                 binding,
@@ -73,7 +75,7 @@ impl Layouts {
             allocate: layout(
                 "dynamic GI allocation",
                 &[
-                    uniform,
+                    uniform(0),
                     storage(1, true),
                     storage(2, true),
                     storage(3, false),
@@ -86,15 +88,15 @@ impl Layouts {
                 ],
             ),
             trace: [
-                uniform,
+                uniform(0),
                 rays(1),
                 written(2, wgpu::TextureFormat::Rgba32Uint),
-                storage(3, true),
+                uniform(3),
             ],
             update: layout(
                 "dynamic GI blend",
                 &[
-                    uniform,
+                    uniform(0),
                     storage(1, true),
                     rays(2),
                     storage(3, false),
@@ -351,6 +353,7 @@ impl Volume {
                 label: Some("dynamic GI ray allocation"),
                 size: allocation_bytes(count),
                 usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::UNIFORM
                     | wgpu::BufferUsages::INDIRECT
                     | wgpu::BufferUsages::COPY_DST
                     | wgpu::BufferUsages::COPY_SRC,

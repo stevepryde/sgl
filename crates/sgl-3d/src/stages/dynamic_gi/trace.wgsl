@@ -40,9 +40,11 @@
 @group(3) @binding(0) var<uniform> volume:DdgiVolume;
 @group(3) @binding(1) var ray_list:texture_2d<u32>;
 @group(3) @binding(2) var ray_results:texture_storage_2d<rgba32uint,write>;
-// The allocation's buffer, its words as they stand after the allocation:
-// the rays the frame traces (DDGI_ALLOCATION_RAYS).
-@group(3) @binding(3) var<storage,read> ray_allocation:array<u32>;
+// The allocation's first four words as they stand after the allocation:
+// the trace's indirect groups and the rays the frame traces
+// (DDGI_ALLOCATION_RAYS = 3), bound as a uniform so the trace stays within
+// S3D-1's eight storage buffers.
+@group(3) @binding(3) var<uniform> ray_allocation:vec4<u32>;
 // A number no other ray of the frame's shares, which seeds its random
 // numbers: ray `ray` of probe `probe`, each probe's `max_rays` and its
 // fixed rays apart, whatever its place in the frame's list.

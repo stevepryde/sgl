@@ -491,7 +491,14 @@ impl DynamicGi {
                             (0, buffers.uniform.as_entire_binding()),
                             (1, wgpu::BindingResource::TextureView(&volume.rays.list)),
                             (2, wgpu::BindingResource::TextureView(&volume.rays.results)),
-                            (3, buffers.allocation.as_entire_binding()),
+                            (
+                                3,
+                                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &buffers.allocation,
+                                    offset: 0,
+                                    size: std::num::NonZeroU64::new(16),
+                                }),
+                            ),
                         ],
                     )
                     .clone();
