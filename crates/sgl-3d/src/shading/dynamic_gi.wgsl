@@ -105,10 +105,12 @@ fn ddgi_probe_coord(index:u32,probes:vec3<u32>)->vec3<u32> {
  let rest=index-z*slab;
  return vec3(rest%probes.x,rest/probes.x,z);
 }
-// Where the probe at lattice coordinate `coord` is stored, with the volume
-// scrolled by `scroll` (in [0, probes) on each axis).
+// Where the probe at lattice coordinate `coord` (in [0, probes) on each
+// axis) is stored, with the volume scrolled by `scroll` (in [0, probes) on
+// each axis): their sum wraps at most once, so one subtraction wraps it.
 fn ddgi_probe_stored(coord:vec3<u32>,probes:vec3<u32>,scroll:vec3<u32>)->vec3<u32> {
- return (coord+scroll)%probes;
+ let sum=coord+scroll;
+ return select(sum,sum-probes,sum>=probes);
 }
 // The lattice coordinate of the probe stored at `stored`.
 fn ddgi_probe_lattice(stored:vec3<u32>,probes:vec3<u32>,scroll:vec3<u32>)->vec3<u32> {
@@ -148,10 +150,15 @@ fn ddgi_probe_data_pixel(coord:vec3<u32>,probes:vec3<u32>)->vec2<u32> {
 fn ddgi_ray_texel(ray:u32)->vec2<u32> {
  return vec2(ray%DDGI_RAY_ROW,ray/DDGI_RAY_ROW);
 }
+// Where unit `direction` lies in a probe's map of `resolution` interior
+// texels, in texels from its first interior texel.
+fn ddgi_probe_oct_texels(resolution:u32,direction:vec3<f32>)->vec2<f32> {
+ return (ddgi_encode_oct(direction)*.5+.5)*f32(resolution);
+}
 // Where `direction` lies in a probe's map of `resolution` interior texels
 // from `pixel`, in UV of a texture of `size` texels: Wicked's
 // ddgi_probe_color_uv and ddgi_probe_depth_uv.
 fn ddgi_probe_uv(pixel:vec2<u32>,resolution:u32,direction:vec3<f32>,size:vec2<f32>)->vec2<f32> {
- let at=vec2<f32>(pixel)+(ddgi_encode_oct(normalize(direction))*.5+.5)*f32(resolution);
+ let at=vec2<f32>(pixel)+ddgi_probe_oct_texels(resolution,normalize(direction));
  return at/size;
 }

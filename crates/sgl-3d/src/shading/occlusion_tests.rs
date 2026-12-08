@@ -293,11 +293,11 @@ fn the_ambient_split_survives_the_lit_colour_target() {
 }
 
 // Plausible defects: the normal turned by the visibility rather than the
-// occlusion (1 - visibility), the stand-in target (1, 0, 0, 0) or a texel
+// occlusion (1 - visibility), the stand-in word's (1, 0, 0, 0) or a texel
 // without a bent normal turning the normal toward +Z or to NaN, or a bent
 // normal behind the surface turning it. Each expected value is worked by
-// hand from occlusion_bent_normal's contract (view/targets.rs
-// AMBIENT_VISIBILITY_FORMAT); the bound is f32 rounding.
+// hand from occlusion_bent_normal's contract (shading/occlusion.wgsl); the
+// bound is f32 rounding.
 #[test]
 fn the_bent_normal_turns_the_normal_as_far_as_it_is_occluded() {
     let up = [0., 0., 1., 0.];

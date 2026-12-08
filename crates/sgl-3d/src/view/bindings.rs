@@ -258,6 +258,12 @@ impl FrameBindings {
         self.forget_refresh_groups();
     }
 
+    /// The dynamic GI volume's probes lit groups 0 bind, on the Extended
+    /// binding tier.
+    pub fn dynamic_gi_probes(&self) -> Option<&wgpu::TextureView> {
+        self.dynamic_gi.as_ref()
+    }
+
     /// Rebuilds the camera's groups when `scene` is another scene, has
     /// replaced a resource they bind, `environment` (the frame's, resolved
     /// by `EnvironmentViews::resolve`) binds other textures, `views`

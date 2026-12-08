@@ -27,6 +27,10 @@ override USE_SAMPLER: bool = true;
 // and bilateral reconstruction in denoise/temporal. False for Low (1 slice)
 // and tiny (< 16px) targets so Low keeps 1 full slice per pixel.
 override CHECKERBOARD: bool = false;
+// Whether the pass computes XeGTAO's bent normal: where the view defers its
+// dynamic GI sample, the bent normal's only reader (D-178). Without it the
+// pass writes none and `output_bent` is a stand-in.
+override BENT_NORMALS: bool = true;
 // XeGTAO's default sample distribution (XeGTAO.h 109,
 // XE_GTAO_DEFAULT_SAMPLE_DISTRIBUTION_POWER): "small crevices more
 // important than big surfaces".
@@ -336,28 +340,33 @@ fn evaluate_ao(id: vec2<u32>, z_raw: f32, packed: u32) -> Evaluated {
         // Upstream's t0 and t1 with h1 = acos(horizon.x), h0 = -acos(horizon.y)
         // and n = sign * acos(cos_norm), by angle sums and triple angles from
         // the cosines, as the integral above avoids acos.
-        let ch = horizon;
-        let root = sqrt(max(vec2(0.0), vec2(1.0) - ch * ch));
-        let sh = vec2(root.x, -root.y);
-        let sin_h_minus_n = sh * cos_norm - ch * sin_norm;
-        let sin_h_plus_n = sh * cos_norm + ch * sin_norm;
-        let cos_h_plus_n = ch * cos_norm - sh * sin_norm;
-        let sin_3h = sh * (3.0 - 4.0 * sh * sh);
-        let cos_3h = ch * (4.0 * ch * ch - 3.0);
-        let sin_3h_minus_n = sin_3h * cos_norm - cos_3h * sin_norm;
-        let cos_3h_minus_n = cos_3h * cos_norm + sin_3h * sin_norm;
-        let t0 = (dot(6.0 * sin_h_minus_n - sin_3h_minus_n - 3.0 * sin_h_plus_n, vec2(1.0)) + 16.0 * sin_norm) / 12.0;
-        let t1 = (8.0 * cos_norm - dot(cos_3h_minus_n + 3.0 * cos_h_plus_n, vec2(1.0))) / 12.0;
-        bent += weight * vec3(dir * t0, -t1);
+        if BENT_NORMALS {
+            let ch = horizon;
+            let root = sqrt(max(vec2(0.0), vec2(1.0) - ch * ch));
+            let sh = vec2(root.x, -root.y);
+            let sin_h_minus_n = sh * cos_norm - ch * sin_norm;
+            let sin_h_plus_n = sh * cos_norm + ch * sin_norm;
+            let cos_h_plus_n = ch * cos_norm - sh * sin_norm;
+            let sin_3h = sh * (3.0 - 4.0 * sh * sh);
+            let cos_3h = ch * (4.0 * ch * ch - 3.0);
+            let sin_3h_minus_n = sin_3h * cos_norm - cos_3h * sin_norm;
+            let cos_3h_minus_n = cos_3h * cos_norm + sin_3h * sin_norm;
+            let t0 = (dot(6.0 * sin_h_minus_n - sin_3h_minus_n - 3.0 * sin_h_plus_n, vec2(1.0)) + 16.0 * sin_norm) / 12.0;
+            let t1 = (8.0 * cos_norm - dot(cos_3h_minus_n + 3.0 * cos_h_plus_n, vec2(1.0))) / 12.0;
+            bent += weight * vec3(dir * t0, -t1);
+        }
         dir = vec2(dir.x * rot.x - dir.y * rot.y, dir.x * rot.y + dir.y * rot.x);
         slice_noise += 0.6180339887498948482;
     }
     visibility = max(0.03, pow(visibility * inv_slices, 2.2));
     // To world space through the view's rotation transposed, from this pass's
     // positive-depth view space.
-    let view_bent = rotate_from_view_axis(view_vec, bent);
-    let rotation = mat3x3(p.view[0].xyz, p.view[1].xyz, p.view[2].xyz);
-    let world_bent = unit_or_zero(vec3(view_bent.xy, -view_bent.z) * rotation);
+    var world_bent = vec3(0.0);
+    if BENT_NORMALS {
+        let view_bent = rotate_from_view_axis(view_vec, bent);
+        let rotation = mat3x3(p.view[0].xyz, p.view[1].xyz, p.view[2].xyz);
+        world_bent = unit_or_zero(vec3(view_bent.xy, -view_bent.z) * rotation);
+    }
     return Evaluated(pack_working(working_visibility(visibility), packed), pack_bent(world_bent));
 }
 // 18x10 mip-0 depth tile (720 B): used as 10x10 for full-rate 8x8 tiles and
@@ -439,7 +448,9 @@ fn main_pass(
         let pair_word = pack_checker_pair(active_word, skip_word, parity);
         textureStore(output_ao, vec2<i32>(i32(id.x), i32(y)), vec4(pair_word, 0u, 0u, 0u));
         // The pair's one bent normal, its active pixel's.
-        textureStore(output_bent, vec2<i32>(i32(id.x), i32(y)), vec4(active_bent, 0u, 0u, 0u));
+        if BENT_NORMALS {
+            textureStore(output_bent, vec2<i32>(i32(id.x), i32(y)), vec4(active_bent, 0u, 0u, 0u));
+        }
         return;
     }
     if any(id.xy >= p.size) { return; }
@@ -452,7 +463,9 @@ fn main_pass(
     // blending it into a surface.
     if z >= SKY_VIEW_DEPTH {
         textureStore(output_ao, q, vec4(pack_working(working_visibility(1.0), 0u) | WORKING_SKY, 0u, 0u, 0u));
-        textureStore(output_bent, q, vec4(0u));
+        if BENT_NORMALS {
+            textureStore(output_bent, q, vec4(0u));
+        }
         return;
     }
     let edges = xegtao_edges(
@@ -467,7 +480,9 @@ fn main_pass(
     let packed = xegtao_pack_edges(edges);
     let evaluated = evaluate_ao(id.xy, z, packed);
     textureStore(output_ao, q, vec4(evaluated.word, 0u, 0u, 0u));
-    textureStore(output_bent, q, vec4(evaluated.bent, 0u, 0u, 0u));
+    if BENT_NORMALS {
+        textureStore(output_bent, q, vec4(evaluated.bent, 0u, 0u, 0u));
+    }
 }
 fn working_at(q: vec2<i32>) -> u32 {
     let c = bounded(q, p.size);

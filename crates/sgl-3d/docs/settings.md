@@ -203,5 +203,5 @@ is done (its algorithm and internal parameters) is SGL3D's.
   changes what a surface is, never how SGL3D renders it.
 
 With the `diagnostics` feature, `Settings::diagnostics` holds investigation
-switches (layers off, the frame probe, the tone-target capture, the
-dynamic GI observer). It is not serialized and is never shown to players.
+switches (layers off, the frame probe, the tone-target and deferred dynamic
+GI light captures, the dynamic GI observer). It is not serialized and is never shown to players.

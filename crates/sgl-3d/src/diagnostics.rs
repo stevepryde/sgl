@@ -164,9 +164,12 @@ pub enum DiagnosticTarget {
     SourceId,
     /// The linear HDR scene after reflections and transparent effects.
     Composite,
-    /// Rgba32Float: the frame's accumulated XeGTAO visibility, 0 to 1, in R
-    /// and its world-space unit bent normal in GBA (0 where none), when
-    /// ambient occlusion ran.
+    /// R32Uint: the frame's accumulated XeGTAO visibility and world-space
+    /// bent normal, one word a pixel, which [`ambient_visibility`] decodes,
+    /// when ambient occlusion ran. The bent normal is none where XeGTAO
+    /// found none, and at every pixel of a view that leaves no dynamic GI
+    /// sample to source completion (`DisabledLayers::deferred_gi`, or no
+    /// dynamic GI volume), which alone reads it.
     AmbientOcclusion,
     /// Rgba16Float at the output size: the tone-mapped scene before
     /// presentation, when the frame captured it
@@ -188,13 +191,35 @@ pub enum DiagnosticTarget {
     /// of field, before motion blur, bloom and tone mapping, when depth of
     /// field ran.
     DepthOfField,
-    /// Rgba32Float: the dynamic GI light the opaque stage resolves once a
-    /// pixel, when the resolve ran (not with `DisabledLayers::deferred_gi`): at each lit opaque pixel the camera's
-    /// lighting left it to, in RGB the irradiance the cascades and, in the
-    /// share they leave, the frame's ambient give it about its bent base
-    /// normal over π, which is the radiance of a uniform surrounding, and in
-    /// A the sky's visibility there; 0 elsewhere.
+    /// Rgba32Float: the dynamic GI light reflection source completion
+    /// computes once a pixel, when it kept it
+    /// (`Diagnostics::capture_dynamic_gi_light`, in a frame that leaves the
+    /// sample to it, so not with `DisabledLayers::deferred_gi`): at each lit
+    /// opaque pixel the camera's lighting left it to, in RGB the irradiance
+    /// the cascades and, in the share they leave, the frame's ambient give
+    /// it about its bent base normal over π, which is the radiance of a
+    /// uniform surrounding, and in A the sky's visibility there; 0
+    /// elsewhere.
     DynamicGiLight,
+}
+
+/// An `AmbientOcclusion` word's visibility, 0 to 1, and world-space unit
+/// bent normal, 0 where it has none: 16-bit unorm visibility in the low
+/// half, and above it the bent normal's signed octahedral coordinates as
+/// two 8-bit snorms, x first, 0x80 in x where it has none
+/// (shading/ambient_visibility.wgsl).
+pub fn ambient_visibility(word: u32) -> [f32; 4] {
+    let visibility = (word & 0xffff) as f32 / 65535.;
+    if word & 0x00ff_0000 == 0x0080_0000 {
+        return [visibility, 0., 0., 0.];
+    }
+    let [x, y] = [16, 24].map(|shift| (f32::from((word >> shift) as u8 as i8) / 127.).max(-1.));
+    // octahedral_decode (shading/octahedral.wgsl).
+    let z = 1. - x.abs() - y.abs();
+    let t = (-z).clamp(0., 1.);
+    let fold = |v: f32| if v >= 0. { v - t } else { v + t };
+    let n = glam::Vec3::new(fold(x), fold(y), z).normalize();
+    [visibility, n.x, n.y, n.z]
 }
 
 /// `texture`'s rows, `bpp` bytes a texel, without row padding, once the GPU

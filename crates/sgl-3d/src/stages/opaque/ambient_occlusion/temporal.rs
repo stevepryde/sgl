@@ -19,10 +19,10 @@ struct Params {
     padding: u32,
 }
 /// What a frame keeps of each pixel, in the formats its two targets take
-/// (`Kept` in temporal.wgsl): the accumulated visibility and bent normal
-/// (`Rgba32Float`), which is also the stage's output, and the packed
-/// `(view_depth_bits, anti_lag_chart)` pair (`Rg32Uint`). Twenty-four bytes a
-/// pixel (48 B/px for the pair).
+/// (`Kept` in temporal.wgsl): the accumulated visibility and bent normal in
+/// one ambient visibility word (`R32Uint`), which is also the stage's
+/// output, and the packed `(view_depth_bits, anti_lag_chart)` pair
+/// (`Rg32Uint`). Twelve bytes a pixel (24 B/px for the pair).
 const VISIBILITY_FORMAT: wgpu::TextureFormat = AMBIENT_VISIBILITY_FORMAT;
 const DEPTH_CHART_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
 /// One half of the history pair.
@@ -39,16 +39,21 @@ struct Targets {
 static TEMPORAL_MODULE: crate::shading::Module = crate::shading::Module {
     name: "ao_temporal",
     source: sgl_post_fx::embed_wgsl!("temporal.wgsl"),
-    deps: &[&super::XE_GTAO_KERNELS, &super::AO_WORKING],
+    deps: &[
+        &super::XE_GTAO_KERNELS,
+        &super::AO_WORKING,
+        &crate::shading::AMBIENT_VISIBILITY,
+    ],
 };
 
 pub(super) struct Temporal {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pipeline: wgpu::ComputePipeline,
     /// Fused denoise + temporal pipelines sharing `fused_groups`'s explicit
-    /// layout: `[0]` full-rate (Low / tiny), `[1]` packed checkerboard
-    /// (Medium / High / Ultra >= 16px).
-    fused_pipelines: [wgpu::ComputePipeline; 2],
+    /// layout, without and with bent normals (`BENT_NORMALS`), each `[0]`
+    /// full-rate (Low / tiny), `[1]` packed checkerboard (Medium / High /
+    /// Ultra >= 16px).
+    fused_pipelines: [[wgpu::ComputePipeline; 2]; 2],
     #[cfg(all(test, not(target_arch = "wasm32")))]
     groups: [CachedGroup; 2],
     fused_groups: [CachedGroup; 2],
@@ -123,7 +128,7 @@ impl Temporal {
                     binding: 4,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        sample_type: wgpu::TextureSampleType::Uint,
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -176,8 +181,11 @@ impl Temporal {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        let make_fused = |label, checkerboard: bool| {
-            let constants = [("CHECKERBOARD", f64::from(u8::from(checkerboard)))];
+        let make_fused = |label, checkerboard: bool, bent: bool| {
+            let constants = [
+                ("CHECKERBOARD", f64::from(u8::from(checkerboard))),
+                ("BENT_NORMALS", f64::from(u8::from(bent))),
+            ];
             creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -191,8 +199,18 @@ impl Temporal {
             })
         };
         let fused = Creation::array([
-            make_fused("AO fused denoise + temporal (full)", false),
-            make_fused("AO fused denoise + temporal (checkerboard)", true),
+            Creation::array([
+                make_fused("AO fused denoise + temporal (full)", false, false),
+                make_fused("AO fused denoise + temporal (checkerboard)", true, false),
+            ]),
+            Creation::array([
+                make_fused("AO fused denoise + temporal (full, bent)", false, true),
+                make_fused(
+                    "AO fused denoise + temporal (checkerboard, bent)",
+                    true,
+                    true,
+                ),
+            ]),
         ]);
         let params = crate::counters::buffer(
             device,
@@ -250,16 +268,20 @@ impl Temporal {
             half: targets.current,
         })
     }
-    /// The bytes a pixel takes in the targets it holds, both halves.
+    /// The bytes the targets it holds take, both halves.
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub fn bytes_per_pixel(&self) -> Option<u32> {
+    pub fn bytes(&self) -> Option<u64> {
         let targets = self.targets.as_ref()?;
-        let texel = |view: &wgpu::TextureView| view.texture().format().block_copy_size(None);
+        let bytes = |view: &wgpu::TextureView| {
+            let texture = view.texture();
+            let texel = texture.format().block_copy_size(None)?;
+            Some(u64::from(texture.width()) * u64::from(texture.height()) * u64::from(texel))
+        };
         targets
             .history
             .iter()
             .flat_map(|half| [&half.visibility, &half.depth_chart])
-            .map(texel)
+            .map(bytes)
             .sum()
     }
     /// Encodes temporal accumulation from pre-denoised `0..255` visibility
@@ -281,14 +303,24 @@ impl Temporal {
     ) {
         // `resolve` reads no bent normals; `ao` fills their binding.
         self.encode_inner(
-            device, queue, encoder, ao, ao, depth, motion, history, quality, radius, timing, false,
+            device,
+            queue,
+            encoder,
+            (ao, Some(ao)),
+            depth,
+            motion,
+            history,
+            quality,
+            radius,
+            timing,
+            false,
         );
     }
 
     /// Encodes fused spatial XeGTAO denoise + temporal accumulation directly
-    /// from `main_pass`'s packed `working` buffer and its bent normals,
-    /// eliminating the separate denoise pass and intermediate `output`
-    /// texture roundtrip.
+    /// from `main_pass`'s packed `working` buffer and its bent normals where
+    /// it computed them (`bent`), eliminating the separate denoise pass and
+    /// intermediate `output` texture roundtrip.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_from_working(
         &mut self,
@@ -296,7 +328,7 @@ impl Temporal {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         working: &wgpu::TextureView,
-        bent: &wgpu::TextureView,
+        bent: Option<&wgpu::TextureView>,
         depth: &wgpu::TextureView,
         motion: &wgpu::TextureView,
         history: HistoryFrame,
@@ -305,7 +337,16 @@ impl Temporal {
         timing: Option<&crate::timing::GpuTiming>,
     ) {
         self.encode_inner(
-            device, queue, encoder, working, bent, depth, motion, history, quality, radius, timing,
+            device,
+            queue,
+            encoder,
+            (working, bent),
+            depth,
+            motion,
+            history,
+            quality,
+            radius,
+            timing,
             true,
         );
     }
@@ -316,8 +357,7 @@ impl Temporal {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        input: &wgpu::TextureView,
-        bent: &wgpu::TextureView,
+        (input, bent): (&wgpu::TextureView, Option<&wgpu::TextureView>),
         depth: &wgpu::TextureView,
         motion: &wgpu::TextureView,
         history: HistoryFrame,
@@ -375,9 +415,11 @@ impl Temporal {
         t.current = current;
         let (previous, kept) = (&t.history[1 - current], &t.history[current]);
         let checkerboard = super::use_checkerboard(size, quality);
+        // Without bent normals the pass reads none: `input` fills the binding.
+        let (bent_normals, bent) = bent.map_or((false, input), |bent| (true, bent));
         let (pipeline, cached, label) = if fused {
             (
-                &self.fused_pipelines[usize::from(checkerboard)],
+                &self.fused_pipelines[usize::from(bent_normals)][usize::from(checkerboard)],
                 &mut self.fused_groups[current],
                 "AO fused denoise + temporal accumulation",
             )

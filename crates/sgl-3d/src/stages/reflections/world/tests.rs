@@ -1771,7 +1771,7 @@ impl Near {
 /// The floor's normal, facing the camera.
 const FACING: [f32; 3] = [0., 0., 1.];
 
-/// `normal` as the G-buffer encodes it (gbuffer_octahedral_encode), for
+/// `normal` as the G-buffer encodes it (octahedral_encode), for
 /// normals in the upper hemisphere (z at least 0), whose encoding is the
 /// projection onto the octahedron.
 fn octahedral([x, y, z]: [f32; 3]) -> [f32; 2] {

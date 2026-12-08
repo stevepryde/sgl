@@ -122,7 +122,7 @@ impl Fixture {
             // World-space reflections trace where screen-space ones miss.
             screen_space_reflections: settings::ScreenSpaceReflections::Half,
             world_space_reflections: settings::WorldSpaceReflections::All,
-            // Ultra's volumes and the deferred resolve.
+            // Ultra's volumes and the deferred dynamic GI light.
             dynamic_gi: settings::DynamicGiQuality::Ultra,
             ..Settings::default()
         };
@@ -382,7 +382,7 @@ fn count(trace: &str, name: &str) -> usize {
 // parity) instead of keeping it while what it binds is unchanged: TAA's
 // resolve, local exposure's build, the transmission copy's source, the
 // local shadow atlas's copies, dynamic GI's two cascades, one scrolling
-// every frame, the deferred dynamic GI resolve, world-space reflections, the
+// every frame, completion's deferred dynamic GI light, world-space reflections, the
 // blended surfaces', mist's, sprites' and heat's draws, or a live probe
 // face's lit and unlit group 0; and a cached group that keeps the old
 // size's targets alive after a resize. The fixture runs all of them at

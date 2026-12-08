@@ -3084,8 +3084,10 @@ These rules redraw a cached face exactly; they cost time, not history.
 ## Ambient occlusion
 
 Ambient occlusion keeps a temporal history at the render size: accumulated visibility and bent
-normal (the normal taking the visibility's taps, weights and blend, then normalized), a sample
-count of at most 32, the receiver's linear depth and two anti-lag statistics of the pixels about it
+normal in one `R32Uint` word (16-bit visibility, octahedral bent normal in 8 bits an axis,
+`shading/ambient_visibility.wgsl`; the normal taking the visibility's taps and weights, a blend
+of at least 1/8 (AO-12), then normalized; none in a view that does not defer its dynamic GI
+sample, [D-178](decisions.md)), a sample count of at most 32, the receiver's linear depth and two anti-lag statistics of the pixels about it
 (`fast` and `deviation`, packed with `count` into one `R32Uint`, AO-11, [D-156](decisions.md)),
 after DiligentFX's SSAO temporal accumulation over XeGTAO's spatially denoised result.
 It reprojects with the G-buffer's motion and tests depth with the receiver's depth motion, so a
@@ -3262,7 +3264,8 @@ goes beside it (AO-11).
   `a_still_scenes_own_noise_keeps_its_history`,
   `stationary_ao_has_low_temporal_variance_and_fast_departure`,
   `sloped_occlusion_gradient_keeps_history_and_resets_without_slow_channel`,
-  `the_accumulation_keeps_its_visibility_once` (28 B/px) and, for a history under three frames,
+  `the_accumulation_keeps_its_visibility_once` (32 B/px at full rate, 28 under the
+  checkerboard) and, for a history under three frames,
   `temporal_visibility_accumulates_and_rejects_invalid_history`
   (`src/stages/opaque/ambient_occlusion/tests.rs`);
   `a_still_floor_follows_a_box_that_came_or_went`
@@ -3274,6 +3277,25 @@ goes beside it (AO-11).
   is not read, so a second change within two frames of a restart is followed at the count's
   rate. Where the eight pixels do not lie near one plane of visibility (a silhouette, a hard
   edge of occlusion) their spread counts as noise and the chart reads less.
+
+#### AO-12 The bent normal blends at least an eighth a frame
+
+- **Rule.** The accumulated bent normal takes the frame's at `max(1/count, 1/8)` where the
+  visibility takes `1/count` (AO-7), then is normalized and kept octahedral in 8 bits an axis.
+  The visibility is kept in 16 bits, which follows one 8-bit step of its input at AO-7's rate.
+- **Raised by.** A history of more than eight frames.
+- **Stays triggered while.** Always once converged.
+- **Source.** SGL3D's own ([D-178](decisions.md)). A running mean stored in steps of 1/127 cannot move by less
+  than half a step a frame, so at weight w it holds still up to 1/(254 w) short of its input's
+  mean: at 1/32 sixteen steps (about 8 degrees), at 1/8 four (under 2 degrees about the
+  normal). XeGTAO keeps its bent normal in 8 bits an axis (`XeGTAO_EncodeVisibilityBentNormal`).
+  Code: `src/stages/opaque/ambient_occlusion/temporal.wgsl` (`BENT_LEAST_WEIGHT`, `resolve`).
+- **Guard.** `bent_normals_lean_to_the_open_directions`
+  (`src/stages/opaque/ambient_occlusion/tests.rs`), whose open plane's bound adds the octahedral
+  encoding's 0.95-degree worst case to the accumulation's own lean; it does not isolate the
+  weight's floor.
+- **Status.** Rule. A Low-quality bent normal, one slice a frame, averages over about eight
+  frames rather than 32.
 
 ## Volumetric fog
 

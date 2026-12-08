@@ -38,9 +38,13 @@ macro_rules! mirror {
 }
 pub(crate) use mirror;
 
+/// Source completion's program with the deferred dynamic GI light's
+/// provider.
+const SOURCE_DEFERRED_GI: &str = "reflection_source_deferred_gi";
+
 /// Every program the crate composes, by its root module's name.
 fn programs() -> Vec<(&'static str, String)> {
-    let roots: [&'static super::Module; 46] = [
+    let roots: [&'static super::Module; 44] = [
         &crate::shading::PACKED_VERTEX,
         &crate::stages::reflections::planar::PLANAR,
         &crate::stages::opaque::backdrop::BACKDROP,
@@ -57,7 +61,6 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::transparent::transmission::COPY,
         &crate::stages::opaque::ambient_occlusion::XE_GTAO,
         &crate::view::post_fx::INPUTS,
-        &crate::stages::reflections::source::COMPLETION,
         &crate::stages::reflections::probe_culling::PROBE_CULLING,
         &crate::stages::reflections::world::DENOISE,
         &crate::stages::reflections::world::classify::CLASSIFY,
@@ -73,7 +76,6 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::cull::pyramid::PYRAMID,
         &crate::stages::dynamic_gi::pipelines::ALLOCATE,
         &crate::stages::dynamic_gi::pipelines::UPDATE,
-        &crate::stages::opaque::dynamic_gi::RESOLVE,
         &crate::stages::depth_of_field::DEPTH_OF_FIELD,
         &crate::stages::outline::OUTLINE,
         &crate::stages::motion_blur::MOTION_BLUR,
@@ -113,6 +115,18 @@ fn programs() -> Vec<(&'static str, String)> {
             ProgramShader::{Default, Game},
             caster_program, geometry_program,
         };
+        // Source completion with each provider of its deferred dynamic GI
+        // light.
+        programs.extend([
+            (
+                crate::stages::reflections::source::COMPLETION.name,
+                crate::stages::reflections::source::program(false),
+            ),
+            (
+                SOURCE_DEFERRED_GI,
+                crate::stages::reflections::source::program(true),
+            ),
+        ]);
         programs.push((
             "hdr_effect",
             crate::shading::hdr_effect::program(crate::shading::hdr_effect::IDENTITY),
@@ -414,6 +428,14 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
             ],
         ),
         (
+            SOURCE_DEFERRED_GI,
+            vec![
+                source::MAIN_ENTRY,
+                FULLSCREEN_VS_ENTRY,
+                source::COMPOSE_SCREEN_SPACE_ENTRY,
+            ],
+        ),
+        (
             probe_culling::PROBE_CULLING.name,
             vec![probe_culling::MAIN_ENTRY],
         ),
@@ -544,10 +566,6 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 gi::SETTLE_ENTRY,
                 gi::SCROLL_ENTRY,
             ],
-        ),
-        (
-            crate::stages::opaque::dynamic_gi::RESOLVE.name,
-            vec![crate::stages::opaque::dynamic_gi::RESOLVE_ENTRY],
         ),
         (
             crate::stages::depth_of_field::DEPTH_OF_FIELD.name,

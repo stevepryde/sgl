@@ -1,7 +1,9 @@
 // Source completion: each opaque receiver's ambient occlusion of its ambient
 // light, and its environment and probe specular, which the forward pass
 // excludes, as probe captures do; and the composition that blends a
-// screen-space method's reflections over it.
+// screen-space method's reflections over it. A program composes it with
+// the deferred dynamic GI light's provider, source_gi.wgsl or
+// source_gi_none.wgsl, exactly one.
 
 // Source-completion camera. With SOURCE_FOG, the frame's fog volume fogs
 // what completion and composition write; `fog` holds its slices (fog.wgsl's
@@ -33,8 +35,10 @@ struct ReflectionEnvironment {
  fade:f32,
  traced:f32,
 }
-@group(0) @binding(8) var sky_map:texture_2d_array<f32>;
-@group(0) @binding(10) var env_sampler:sampler;
+// The frame environment's PMREM atlas and its sampler, as lit group 0
+// binds them (environment.wgsl reads them by these names).
+@group(0) @binding(8) var environment_map:texture_2d_array<f32>;
+@group(0) @binding(10) var environment_sampler:sampler;
 @group(0) @binding(12) var<uniform> env:ReflectionEnvironment;
 @group(0) @binding(13) var receiver_material:texture_2d<f32>;
 
@@ -44,8 +48,8 @@ struct ReflectionEnvironment {
 fn source_lobes(normals:vec4<f32>,material:GBufferMaterial,f0:vec4<f32>,anisotropy:vec4<f32>,world:vec3<f32>,camera:SourceCamera)->array<SpecularLobe,2> {
  let view=pbr_view(world,camera.eye.xyz,-camera.forward,(camera.flags&SOURCE_ORTHOGRAPHIC)==0u);
  let normal=gbuffer_base_normal(normals);
- let base_dfg=lookup_dfg(source_lookup_tables,env_sampler,specular_nv(normal,view),material.roughness);
- return specular_lobes(normal,gbuffer_coat_normal(normals),view,f0.rgb,material.f90,material.roughness,base_dfg,material.coat,material.coat_roughness,gbuffer_anisotropy(anisotropy),source_lookup_tables,env_sampler);
+ let base_dfg=lookup_dfg(source_lookup_tables,environment_sampler,specular_nv(normal,view),material.roughness);
+ return specular_lobes(normal,gbuffer_coat_normal(normals),view,f0.rgb,material.f90,material.roughness,base_dfg,material.coat,material.coat_roughness,gbuffer_anisotropy(anisotropy),source_lookup_tables,environment_sampler);
 }
 // A lobe's environment and probe specular at `world` along `lobe`, occluded
 // (occlusion_environment): the probes' by the receiver's `visibility`
@@ -168,23 +172,26 @@ fn source_environment(world:vec3<f32>,direction:vec3<f32>,rough:f32,sky_scale:f3
  }
  var sum=ProbeSum(vec3(0.),0.);
  for(var bucket=0u;bucket<collection_buckets();bucket++) {
-  sum=collection_bucket(sum,bucket,probe_tiles[tile+bucket],world,direction,rough,env_sampler);
+  sum=collection_bucket(sum,bucket,probe_tiles[tile+bucket],world,direction,rough,environment_sampler);
  }
- return collection_resolve(sum,direction,rough,sky_scale,sky_map,env_sampler,env.yaw,env.intensity);
+ return collection_resolve(sum,direction,rough,sky_scale,environment_map,environment_sampler,env.yaw,env.intensity);
 }
-// The frame's accumulated XeGTAO visibility, 0 to 1 (the opaque stage's
-// ambient occlusion keeps it whole, AO-6), or one texel of 1 when ambient
+// The frame's accumulated XeGTAO visibility and bent normal
+// (ambient_visibility.wgsl; the opaque stage's ambient occlusion keeps it
+// whole, AO-6), or one word of AMBIENT_VISIBILITY_OPEN when ambient
 // occlusion is off.
-@group(0) @binding(22) var source_ambient_occlusion:texture_2d<f32>;
-fn source_ambient_visibility(id:vec2<u32>)->f32 {
+@group(0) @binding(22) var source_ambient_occlusion:texture_2d<u32>;
+// Pixel `id`'s ambient visibility texel: its visibility in x, its bent
+// normal in yzw.
+fn source_ambient_texel(id:vec2<u32>)->vec4<f32> {
  let p=min(id,textureDimensions(source_ambient_occlusion)-vec2(1u));
- return textureLoad(source_ambient_occlusion,p,0).x;
+ return ambient_visibility_decode(textureLoad(source_ambient_occlusion,p,0).x);
 }
-// A lit receiver's visibility at pixel `id` with G-buffer F0 `f0`: the
-// lesser of its material's occlusion and the frame's ambient occlusion
-// (occlusion_visibility).
-fn source_visibility(id:vec2<u32>,f0:vec4<f32>)->f32 {
- return occlusion_visibility(gbuffer_occlusion(f0),source_ambient_visibility(id));
+// A lit receiver's visibility with G-buffer F0 `f0` and ambient visibility
+// texel `occlusion`: the lesser of its material's occlusion and the frame's
+// ambient occlusion (occlusion_visibility).
+fn source_visibility(f0:vec4<f32>,occlusion:vec4<f32>)->f32 {
+ return occlusion_visibility(gbuffer_occlusion(f0),occlusion.x);
 }
 @group(0) @binding(14) var incident_output:texture_storage_2d<rgba16float,write>;
 // The ambient light within source_scene before occlusion, and in alpha the
@@ -193,34 +200,17 @@ fn source_visibility(id:vec2<u32>,f0:vec4<f32>)->f32 {
 // each lit receiver's visibility hides out of the beauty
 // (complete_source), before adding specular.
 @group(0) @binding(24) var source_ambient:texture_2d<f32>;
-// The frame's deferred dynamic GI light (the opaque stage's resolve,
-// stages/opaque/dynamic_gi.wgsl): at each lit opaque pixel that left its
-// open indirect diffuse light to it (gbuffer_deferred), that light's
-// irradiance / PI (rgb) and the sky's visibility there (a); one texel of 0
-// while the stage resolves none, when no pixel is deferred. Completion
-// multiplies the pixel's response (its ambient texel) by it, the ambient
-// light the camera's lighting would have given it inline, and occludes it
-// as it occludes that (D-169).
-@group(0) @binding(28) var source_dynamic_gi:texture_2d<f32>;
-fn source_dynamic_gi_light(p:vec2<i32>)->vec4<f32> {
- let at=min(vec2<u32>(p),textureDimensions(source_dynamic_gi)-vec2(1u));
- return finite_scene_color(textureLoad(source_dynamic_gi,at,0));
-}
-// A lit pixel's ambient light from its ambient texel `stored` and lit
-// colour's alpha `split`: the texel's own, or a deferred pixel's response
-// times the resolve's light.
-fn source_ambient_light(p:vec2<i32>,stored:vec4<f32>,split:f32)->GBufferAmbient {
- if gbuffer_deferred(split) {
-  return gbuffer_deferred_ambient(stored,split,source_dynamic_gi_light(p));
- }
- return gbuffer_ambient(stored,split);
-}
+// The sky visibility completion found at each deferred pixel
+// (source_gi.wgsl's source_gi_sky), which composition reads; one texel
+// while no pixel is deferred or no method's result is composed.
+@group(0) @binding(28) var source_deferred_sky:texture_2d<f32>;
 // A lit pixel's sky visibility from its ambient texel `ambient` and lit
-// colour's alpha `split`: the texel's, or a deferred pixel's from the
-// resolve.
+// colour's alpha `split`: the texel's, or a deferred pixel's as completion
+// found it.
 fn source_sky_visibility(p:vec2<i32>,ambient:vec4<f32>,split:f32)->f32 {
  if gbuffer_deferred(split) {
-  return source_dynamic_gi_light(p).a;
+  let at=min(vec2<u32>(p),textureDimensions(source_deferred_sky)-vec2(1u));
+  return textureLoad(source_deferred_sky,at,0).r;
  }
  return gbuffer_sky_visibility(ambient);
 }
@@ -238,27 +228,37 @@ override incident_radiance_enabled:bool=true;
   return;
  }
  let p=vec2<i32>(id.xy);
+ let size=textureDimensions(source_output);
  let c=finite_scene_color(textureLoad(source_scene,p,0));
  let z=textureLoad(source_depth,p,0);
  let f0=textureLoad(source_f0,p,0);
+ let anisotropy=textureLoad(source_anisotropy,p,0);
  var normals=vec4(0.);
  var material=gbuffer_material(vec4(0.));
  var ambient=GBufferAmbient(vec3(0.),vec3(0.),1.,-1.);
  var visibility=1.;
  var scene=max(vec3(0.),c.rgb);
+ // The deferred dynamic GI light, 0 where the pixel has none.
+ var deferred=vec4(0.);
  if z>0. && gbuffer_lit(f0) {
   normals=textureLoad(source_normal,p,0);
   material=gbuffer_material(textureLoad(receiver_material,p,0));
   let stored=finite_scene_color(textureLoad(source_ambient,p,0));
-  ambient=source_ambient_light(p,stored,c.a);
-  // The light the camera's lighting left to the resolve joins the beauty
-  // here, whole, before completion occludes it with the rest.
+  let occlusion=source_ambient_texel(id.xy);
   if gbuffer_deferred(c.a) {
+   // The cascades' light the camera's lighting left here, times the
+   // response it recorded, joins the beauty whole, before completion
+   // occludes it with the rest.
+   deferred=source_deferred_light(id.xy,size,z,normals,occlusion,anisotropy,source_camera);
+   ambient=gbuffer_deferred_ambient(stored,c.a,deferred);
    scene+=ambient.diffuse+ambient.multi;
+  } else {
+   ambient=gbuffer_ambient(stored,c.a);
   }
-  visibility=source_visibility(id.xy,f0);
+  visibility=source_visibility(f0,occlusion);
  }
- let completed=complete_source(scene,c.a,ambient,normals,material,f0,textureLoad(source_anisotropy,p,0),z,id.xy,textureDimensions(source_output),source_camera,env.traced,visibility);
+ source_deferred_keep(p,deferred);
+ let completed=complete_source(scene,c.a,ambient,normals,material,f0,anisotropy,z,id.xy,size,source_camera,env.traced,visibility);
  textureStore(source_output,p,completed.color);
  if incident_radiance_enabled {
   textureStore(incident_output,p,completed.incident);
@@ -305,7 +305,7 @@ override incident_radiance_enabled:bool=true;
    world_hit=textureLoad(world_space,p,0);
   }
  }
- let visibility=source_visibility(id,f0);
+ let visibility=source_visibility(f0,source_ambient_texel(id));
  var specular=vec3(0.);
  let traced_lobe=specular_traced_lobe(material.coat);
  let lobe=lobes[traced_lobe];

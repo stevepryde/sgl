@@ -273,26 +273,26 @@ fn an_opaque_divider_between_cascades_leaks_nothing() {
     );
 }
 
-/// The deferred resolve's largest relative departure from inline sampling
+/// The deferred light's largest relative departure from inline sampling
 /// the parity test allows: three roundings to half precision, each of at
 /// most one part in 1024, lie between them (the response the deferring
 /// view's G-buffer stores in place of its ambient light, and each view's
 /// completed scene), and nothing else.
 const PARITY: f32 = 3. / 1024.;
 
-/// Plausible defect: the deferred dynamic GI resolve lights a surface
+/// Plausible defect: the deferred dynamic GI light lights a surface
 /// otherwise than its own fragment would: the cascades sampled at another
 /// point or normal, the frame's ambient missing or counted twice in the
 /// share they leave, a coat's or metal's response lost, or a surface that
 /// keeps its own light (unlit, emissive, an irradiance volume's) lit again
-/// by the resolve. The fixture: under a sky fill, a lamp lights a floor
+/// by completion. The fixture: under a sky fill, a lamp lights a floor
 /// and a wall half inside a volume of probes and half beyond it, through
 /// its fade, with a metal, a coated, an unlit and an emissive block on the
 /// floor and an irradiance volume about one of them. Comparative oracle:
 /// two views of the same frame from the same eye, one deferring and one
-/// with the resolve switched off (`DisabledLayers::deferred_gi`), so that
+/// with the deferral switched off (`DisabledLayers::deferred_gi`), so that
 /// every fragment samples the cascades itself, agree to `PARITY` of each
-/// pixel's radiance (of 0.001 at the least), ambient occlusion off. The deferring view's resolve
+/// pixel's radiance (of 0.001 at the least), ambient occlusion off. The deferring view's completion
 /// lights the surfaces in the volume, so the comparison is not vacuous.
 #[test]
 fn the_deferred_resolve_lights_every_surface_as_its_fragment_would() {
@@ -308,6 +308,7 @@ fn the_deferred_resolve_lights_every_surface_as_its_fragment_would() {
     for (index, view) in rig.views.iter_mut().enumerate() {
         view.settings.dynamic_gi = settings::DynamicGiQuality::High;
         view.settings.diagnostics.disable.deferred_gi = index == 1;
+        view.settings.diagnostics.capture_dynamic_gi_light = true;
         view.input.hemisphere_light = HemisphereLight {
             sky_color: [0.3, 0.35, 0.4],
             ground_color: [0.1, 0.08, 0.06],
@@ -422,7 +423,7 @@ fn the_deferred_resolve_lights_every_surface_as_its_fragment_would() {
         }
     }
     eprintln!(
-        "{lit} pixels resolved; {} of {} channels within 1e-3; the views depart by at most {} \
+        "{lit} pixels deferred; {} of {} channels within 1e-3; the views depart by at most {} \
          of a pixel's radiance at {:?} (deferred {:?}, inline {:?}); the brightest reads {peak}",
         within[1],
         within[0] + within[1],
@@ -433,7 +434,7 @@ fn the_deferred_resolve_lights_every_surface_as_its_fragment_would() {
     );
     assert!(
         lit > (lens.size[0] * lens.size[1] / 4) as usize,
-        "the resolve lit {lit} pixels"
+        "completion lit {lit} pixels"
     );
     assert!(
         most.0 <= PARITY,
@@ -443,14 +444,14 @@ fn the_deferred_resolve_lights_every_surface_as_its_fragment_would() {
     );
 }
 
-/// Plausible defect: the deferred resolve occludes the light it gathers
+/// Plausible defect: completion's deferred light occludes the light it gathers
 /// along a bent normal, which source completion occludes again, or loses
 /// it where ambient occlusion has no bent normal to give: an occluded
 /// corner then takes less light than the open floor from a sky that is the
 /// same in every direction. The fixture: a corner of a floor and two walls
 /// under a uniform sky fill and no other light, ambient occlusion at High,
 /// beyond a volume of probes, so every pixel's light is the frame's
-/// ambient gathered along its bent normal. Furnace oracle: the resolve
+/// ambient gathered along its bent normal. Furnace oracle: completion
 /// gives every surface it lights the same light, to 1e-4 of it, in the
 /// open and deep in the corner; ambient occlusion bends the normals there,
 /// so the comparison is not vacuous.
@@ -466,6 +467,7 @@ fn a_uniform_sky_lights_every_bent_normal_alike() {
     for view in &mut rig.views {
         view.settings.dynamic_gi = settings::DynamicGiQuality::High;
         view.settings.ambient_occlusion = settings::AmbientOcclusionQuality::High;
+        view.settings.diagnostics.capture_dynamic_gi_light = true;
         view.input.diffuse_environment.intensity = 0.;
         view.input.hemisphere_light = HemisphereLight {
             sky_color: [0.4; 3],
@@ -512,12 +514,12 @@ fn a_uniform_sky_lights_every_bent_normal_alike() {
         })
         .fold(0., f32::max);
     eprintln!(
-        "{} pixels resolved, {bent} of them occluded and bent; light {mean}, departing by at most {most}",
+        "{} pixels deferred, {bent} of them occluded and bent; light {mean}, departing by at most {most}",
         lit.len()
     );
     assert!(
         lit.len() > 96 * 96 / 2,
-        "the resolve lit {} pixels",
+        "completion lit {} pixels",
         lit.len()
     );
     assert!(bent > 100, "ambient occlusion bent {bent} normals");

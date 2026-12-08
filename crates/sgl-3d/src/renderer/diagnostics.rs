@@ -33,7 +33,7 @@ impl View {
             DiagnosticTarget::HdrEffect => return self.hdr_effect.output(),
             DiagnosticTarget::DepthOfField => return self.depth_of_field.output(),
             DiagnosticTarget::DynamicGiLight => {
-                return self.opaque.dynamic_gi().map(|light| light.view);
+                return self.reflections.deferred_light();
             }
         })
     }

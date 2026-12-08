@@ -239,9 +239,9 @@ pub(crate) struct Effective {
     /// runs: the scene holds a volume and `Settings::dynamic_gi` is not Off.
     pub dynamic_gi: Option<u32>,
     /// The camera's opaque lighting leaves the dynamic GI cascades' light to
-    /// the opaque stage's per-pixel resolve (`stages::opaque::dynamic_gi`):
-    /// dynamic GI runs (`dynamic_gi`), the scene holds a volume and
-    /// `DisabledLayers::deferred_gi` is clear.
+    /// reflection source completion, which samples them once a pixel
+    /// (`stages::reflections::source`): dynamic GI runs (`dynamic_gi`), the
+    /// scene holds a volume and `DisabledLayers::deferred_gi` is clear.
     pub deferred_gi: bool,
     /// The transparent stage draws the volume layers where the camera's
     /// blended list holds a material whose shader reads its volume path:
@@ -282,6 +282,9 @@ pub(crate) struct Effective {
     pub dynamic_gi_observation: bool,
     /// Tone mapping writes a target before presentation, for diagnostics.
     pub capture_tone_target: bool,
+    /// Source completion keeps the deferred dynamic GI light, for
+    /// diagnostics, while `deferred_gi`.
+    pub capture_dynamic_gi_light: bool,
 }
 
 impl Effective {

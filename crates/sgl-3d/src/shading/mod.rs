@@ -593,7 +593,21 @@ pub(crate) static MATERIAL_SHADER: Module = Module {
 pub(crate) static GBUFFER: Module = Module {
     name: "gbuffer",
     source: sgl_post_fx::embed_wgsl!("gbuffer.wgsl"),
-    deps: &[&SPECULAR_LOBES, &LUMINANCE],
+    deps: &[&SPECULAR_LOBES, &LUMINANCE, &OCTAHEDRAL],
+};
+/// Octahedral unit-vector encoding, which the G-buffer and the ambient
+/// visibility's bent normal take.
+pub(crate) static OCTAHEDRAL: Module = Module {
+    name: "octahedral",
+    source: sgl_post_fx::embed_wgsl!("octahedral.wgsl"),
+    deps: &[],
+};
+/// The frame's ambient visibility word: its encode and decode functions
+/// (`view::targets::AMBIENT_VISIBILITY_FORMAT`).
+pub(crate) static AMBIENT_VISIBILITY: Module = Module {
+    name: "ambient_visibility",
+    source: sgl_post_fx::embed_wgsl!("ambient_visibility.wgsl"),
+    deps: &[&OCTAHEDRAL],
 };
 /// The full-screen triangle: each vertex's corner and clip position, for a
 /// vertex entry point of a pass's own.

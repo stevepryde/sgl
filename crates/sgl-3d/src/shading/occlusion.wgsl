@@ -153,12 +153,13 @@ fn occlusion_micro_shadow(nl:f32,visibility:f32)->f32 {
  return micro_shadow*micro_shadow;
 }
 // The direction a receiver of unit `normal` gathers its ambient light from,
-// given its texel of the frame's ambient visibility (`.x` visibility, `.yzw`
-// XeGTAO's world-space unit bent normal, Jimenez et al. 2016 Algorithm 2;
-// view/targets.rs AMBIENT_VISIBILITY_FORMAT): the normal turned toward the
-// bent normal as far as the receiver is occluded (SGL3D's own, #1043).
+// given its texel of the frame's ambient visibility as
+// ambient_visibility_decode gives it (`.x` visibility, `.yzw` XeGTAO's
+// world-space unit bent normal, Jimenez et al. 2016 Algorithm 2): the
+// normal turned toward the bent normal as far as the receiver is occluded
+// (SGL3D's own, #1043).
 // Exactly `normal` where nothing occludes it (visibility 1, as the stand-in
-// target holds), it has no bent normal (0), or that faces away from it.
+// word holds), it has no bent normal (0), or that faces away from it.
 fn occlusion_bent_normal(texel:vec4<f32>,normal:vec3<f32>)->vec3<f32> {
  let length_sq=dot(texel.yzw,texel.yzw);
  if texel.x>=1. || length_sq<1e-12 {

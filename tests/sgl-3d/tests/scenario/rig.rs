@@ -997,13 +997,28 @@ impl Rig {
         self.read_view(0, target)
     }
 
-    /// `target` of view `index`'s last frame, decoded.
+    /// `target` of view `index`'s last frame, decoded: the ambient
+    /// occlusion's words as visibility and bent normal
+    /// (`diagnostics::ambient_visibility`).
     pub fn read_view(&self, index: usize, target: DiagnosticTarget) -> Image {
         let view = self.views[index]
             .view
             .diagnostic_target(target)
             .unwrap_or_else(|| panic!("{target:?} did not run"));
-        read(&self.gpu, view.texture())
+        let texture = view.texture();
+        if target == DiagnosticTarget::AmbientOcclusion {
+            let raw = diagnostics::read(&self.gpu.device, &self.gpu.queue, texture, 4);
+            return Image {
+                size: [texture.width(), texture.height()],
+                texels: raw
+                    .chunks_exact(4)
+                    .map(|t| {
+                        diagnostics::ambient_visibility(u32::from_le_bytes(t.try_into().unwrap()))
+                    })
+                    .collect(),
+            };
+        }
+        read(&self.gpu, texture)
     }
 
     /// The last frame's `Antialiased` target, measured against the bound

@@ -11,9 +11,10 @@
 //! records it apart, with the multiple scattering's share of it in its
 //! alpha, for source completion to occlude by this stage's visibility.
 //! Where `Effective::deferred_gi` holds, a static surface the dynamic GI
-//! cascades light records its response to their light in its place, and
-//! the dynamic GI resolve (`encode_dynamic_gi`, D-169) samples the cascades
-//! once a visible pixel for source completion to light it by.
+//! cascades light records its response to their light in its place, which
+//! source completion lights by sampling the cascades once a visible pixel
+//! (D-169, D-178), and ambient occlusion computes its bent normals, which
+//! that sample alone reads.
 //!
 //! The renderer encodes it in the stage order's named parts: the depth
 //! (`encode_gbuffer`), per phase of the camera's draw list, which leaves
@@ -22,11 +23,11 @@
 //! and late parts while occlusion culling runs, and the contact or
 //! ray-traced shadow stage); then the lighting part (`encode_lighting`):
 //! the fused pass, or the lighting pass, over every phase's sets, each with
-//! the sky; then ambient occlusion (`encode_ambient_occlusion`) and the
-//! dynamic GI resolve (`encode_dynamic_gi`). While ray-traced shadows run,
-//! whose stage reads the G-buffer's normals and F0 and the motion, the
-//! stage takes its two-pass form, and the lighting pass takes the lights
-//! the stage's mask holds from it, bound at its group 3. While contact
+//! the sky; then ambient occlusion (`encode_ambient_occlusion`). While
+//! ray-traced shadows run, whose stage reads the G-buffer's normals and F0
+//! and the motion, the stage takes its two-pass form, and the lighting pass
+//! takes the lights the stage's mask holds from it, bound at its group 3.
+//! While contact
 //! shadows run, whose stage reads the depth alone, the lighting part, in
 //! either form, takes the directional light's shadow with the contact mask,
 //! bound there.
@@ -37,17 +38,16 @@
 //! capture face (`encode_capture`), the capture's draw list and the face's
 //! groups.
 //! Writes: the shared G-buffer, colour, ambient light, source identity and
-//! depth; its own ambient occlusion and dynamic GI light targets.
+//! depth; its own ambient occlusion targets.
 //! Honours: ambient occlusion (quality and radius), the fused form (device
 //! capability, diagnostics), the diagnostics layers compiled into the geometry
 //! pipelines.
 //! Timing groups: fused `depth prepass`, `depth prepass late` (occlusion
 //! culling), `opaque geometry + lighting`; two-pass `geometry`,
 //! `geometry late` (occlusion culling), `opaque lighting`; the sky is timed
-//! with the last; then `ambient occlusion`, `dynamic GI resolve`.
+//! with the last; then `ambient occlusion`.
 pub(crate) mod ambient_occlusion;
 pub(crate) mod backdrop;
-pub(crate) mod dynamic_gi;
 
 use crate::counters::Moment;
 use crate::view::cached_group::CachedGroup;
@@ -64,9 +64,6 @@ pub(crate) struct Opaque {
     ambient_occlusion: Compiled<ambient_occlusion::AmbientOcclusion>,
     /// Whether ambient occlusion ran this frame.
     ambient_occlusion_ran: bool,
-    dynamic_gi: Compiled<dynamic_gi::DynamicGi>,
-    /// Whether the dynamic GI resolve ran this frame.
-    dynamic_gi_ran: bool,
     /// The lighting pass's group 3 while ray-traced shadows run
     /// (`shading::bind::shadow_mask`).
     shadow_mask: CachedGroup,
@@ -85,9 +82,6 @@ impl Opaque {
         if let Some(ambient_occlusion) = self.ambient_occlusion.ready_mut() {
             ambient_occlusion.forget_inputs();
         }
-        if let Some(dynamic_gi) = self.dynamic_gi.ready_mut() {
-            dynamic_gi.forget_inputs();
-        }
     }
 
     /// The stage over `unlit` group 0 for its sky, and the group 3 layouts
@@ -101,8 +95,6 @@ impl Opaque {
             backdrop: backdrop::BackdropDraw::new(unlit),
             ambient_occlusion: Compiled::default(),
             ambient_occlusion_ran: false,
-            dynamic_gi: Compiled::default(),
-            dynamic_gi_ran: false,
             shadow_mask: CachedGroup::new(shadow_mask.clone()),
             contact_shadow: CachedGroup::new(contact_shadow.clone()),
         }
@@ -180,7 +172,7 @@ impl Opaque {
             ctx.encoder,
             &targets.normal,
             &ctx.views.camera.view.uniform,
-            settings.quality,
+            (settings.quality, ctx.effective.deferred_gi),
             settings.radius,
             ctx.history.frames,
             ctx.timing,
@@ -203,44 +195,6 @@ impl Opaque {
         if let Some(ambient_occlusion) = self.ambient_occlusion.ready_mut() {
             ambient_occlusion.settle(finished);
         }
-    }
-
-    /// The dynamic GI cascades' light once a visible pixel the lit pass
-    /// left it (D-169), where `Effective::deferred_gi` holds, after the
-    /// G-buffer and lighting.
-    pub fn encode_dynamic_gi(&mut self, ctx: &mut FrameContext<'_>) {
-        self.dynamic_gi_ran = false;
-        if !ctx.effective.deferred_gi {
-            return;
-        }
-        let ambient_occlusion = self
-            .ambient_occlusion
-            .ready()
-            .filter(|_| self.ambient_occlusion_ran)
-            .and_then(|ambient_occlusion| ambient_occlusion.output());
-        let Some(resolve) = self.dynamic_gi.get(ctx.compiler, "dynamic GI resolve", || {
-            let lit = ctx.bindings.lit.layout.clone();
-            let queue = ctx.queue.clone();
-            move |creator: &Creator<'_>| dynamic_gi::DynamicGi::new(creator, &queue, &lit)
-        }) else {
-            return;
-        };
-        resolve.encode(
-            ctx.device,
-            ctx.encoder,
-            (ctx.targets, ctx.sizes.render),
-            (ctx.bindings.camera_lit(), ambient_occlusion),
-            ctx.timing,
-        );
-        self.dynamic_gi_ran = true;
-    }
-
-    /// This frame's dynamic GI light, when its resolve ran.
-    pub fn dynamic_gi(&self) -> Option<crate::view::targets::DynamicGiLight<'_>> {
-        self.dynamic_gi
-            .ready()
-            .filter(|_| self.dynamic_gi_ran)
-            .and_then(dynamic_gi::DynamicGi::light)
     }
 
     /// This frame's ambient visibility, when ambient occlusion ran.

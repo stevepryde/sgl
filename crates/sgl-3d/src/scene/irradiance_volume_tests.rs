@@ -35,6 +35,12 @@ fn settings() -> Settings {
         screen_space_reflections: settings::ScreenSpaceReflections::Off,
         world_space_reflections: settings::WorldSpaceReflections::Off,
         dynamic_gi: DynamicGiQuality::Off,
+        // `centre` reads a deferred pixel's sky visibility in the light
+        // completion keeps.
+        diagnostics: settings::Diagnostics {
+            capture_dynamic_gi_light: true,
+            ..Default::default()
+        },
         ..Settings::default()
     }
 }
@@ -1099,8 +1105,8 @@ fn centre(gpu: Gpu, renderer: &TestRenderer) -> [f32; 4] {
     let composite = test_support::read(device, queue, targets.composite.texture(), 8);
     let rgb: [f32; 3] =
         std::array::from_fn(|channel| test_support::half(&composite[at + channel * 2..]));
-    // A pixel that left its light to the deferred resolve (a negative lit
-    // colour alpha) holds its sky visibility in the resolve's alpha.
+    // A pixel that left its light to source completion (a negative lit
+    // colour alpha) holds its sky visibility in the kept light's alpha.
     let color = test_support::read(device, queue, targets.color.texture(), 8);
     let visibility = match renderer.dynamic_gi_light() {
         Some(light) if test_support::half(&color[at + 6..]) < 0. => {
@@ -1214,7 +1220,7 @@ fn completion_occludes_the_skys_specular_by_the_visibility_the_opaque_pass_recor
 }
 
 // Plausible defects: the dynamic GI volume's sky visibility never reaches
-// completion (the ambient target's alpha, or the deferred resolve's), so
+// completion (the ambient target's alpha, or its deferred light's), so
 // completion reflects the sky in full inside
 // a closed room; or it occludes a probe's specular too. The oracle is
 // Lagarde's occlusion at visibility 0, which is 0 for any lobe: a glossy

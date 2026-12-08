@@ -112,6 +112,8 @@ fn opaque_surfaces_under_a_receiver_keep_their_environment_specular_once() {
             environment: true,
             incident: true,
             composition: true,
+            deferred_gi: false,
+            capture_light: false,
         },
     );
     let output = ReflectionSource::target(&device, size, "complete opaque beauty");
@@ -141,7 +143,7 @@ fn opaque_surfaces_under_a_receiver_keep_their_environment_specular_once() {
             lookup_tables: &lookup_tables,
             ambient_occlusion: &visibility,
             ambient_occlusion_half: 0,
-            dynamic_gi: None,
+            deferred_gi: None,
             environment: Environment {
                 sky: &sky,
                 sampler: &sampler,

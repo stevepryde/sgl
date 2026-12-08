@@ -1,7 +1,8 @@
 //! Source completion: ambient occlusion of opaque receivers' ambient light,
-//! and their environment and probe specular from the probes that tiled
-//! culling finds for each screen tile; and the composition that blends a
-//! screen-space method's reflections over it.
+//! the deferred dynamic GI light of those whose lit pass left it to
+//! completion (D-169, D-178), and their environment and probe specular
+//! from the probes that tiled culling finds for each screen tile; and the
+//! composition that blends a screen-space method's reflections over it.
 use super::probe_culling::ProbeCulling;
 use crate::shading;
 use crate::view::bindings::FogVolume;
@@ -10,7 +11,8 @@ use crate::view::compile::{Compiled, Compiler, Creation, Creator, SharedModule};
 use crate::view::reflection_camera;
 
 /// Source completion (`main`) and screen-space composition
-/// (`fullscreen_vs`, `compose_screen_space`).
+/// (`fullscreen_vs`, `compose_screen_space`), which a program composes with
+/// one provider of the deferred dynamic GI light (`program`).
 pub(crate) static COMPLETION: shading::Module = shading::Module {
     name: "reflection_source",
     source: sgl_post_fx::embed_wgsl!("source.wgsl"),
@@ -23,8 +25,46 @@ pub(crate) static COMPLETION: shading::Module = shading::Module {
         &shading::FULLSCREEN_VS,
         &shading::FOG,
         &shading::SCENE_COLOR,
+        &shading::AMBIENT_VISIBILITY,
     ],
 };
+/// Completion's deferred dynamic GI light where the view defers the sample
+/// (`Effective::deferred_gi`): the cascades' sample at each deferred pixel,
+/// over its own group 1.
+pub(crate) static DEFERRED_GI: shading::Module = shading::Module {
+    name: "reflection_source_gi",
+    source: sgl_post_fx::embed_wgsl!("source_gi.wgsl"),
+    deps: &[
+        &shading::UNIFORMS,
+        &shading::DYNAMIC_GI_SAMPLE,
+        &shading::ENVIRONMENT,
+        &shading::GBUFFER,
+        &shading::OCCLUSION,
+        &shading::PBR,
+    ],
+};
+/// Completion's provider where the view defers no sample: no light.
+pub(crate) static DEFERRED_GI_NONE: shading::Module = shading::Module {
+    name: "reflection_source_gi_none",
+    source: sgl_post_fx::embed_wgsl!("source_gi_none.wgsl"),
+    deps: &[],
+};
+/// Completion's and composition's program, with the deferred dynamic GI
+/// light where `deferred_gi`.
+pub(crate) fn program(deferred_gi: bool) -> String {
+    let provider = if deferred_gi {
+        &DEFERRED_GI
+    } else {
+        &DEFERRED_GI_NONE
+    };
+    shading::compose(&[&COMPLETION, provider])
+}
+/// The deferred dynamic GI light's format where completion keeps it
+/// (`DiagnosticTarget::DynamicGiLight`): irradiance / PI in rgb and the sky
+/// visibility in alpha, as completion computed them.
+pub(crate) const DEFERRED_LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+/// The deferred pixels' sky visibility's format, which composition reads.
+const DEFERRED_SKY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 /// The entry points the program's pipelines are created with:
 /// completion's `main`, and composition's beside
 /// `shading::FULLSCREEN_VS_ENTRY`.
@@ -100,11 +140,18 @@ pub(crate) struct Inputs<'a> {
     /// The half of its history pair that holds it
     /// (`AmbientVisibility::half`), 0 for one that has none.
     pub ambient_occlusion_half: usize,
-    /// The frame's deferred dynamic GI light, in a frame the opaque stage
-    /// resolved it: what each pixel that left it to the resolve gains by its
-    /// response to it (the ambient target's, shading/gbuffer.wgsl).
-    pub dynamic_gi: Option<crate::view::targets::DynamicGiLight<'a>>,
+    /// What the cascades' sample reads, where the variant defers it.
+    pub deferred_gi: Option<DeferredGi<'a>>,
     pub environment: Environment<'a>,
+}
+
+/// What completion's deferred dynamic GI light reads beside its own group:
+/// lit group 0's frame uniform, dynamic GI probes and baked sampler.
+#[derive(Clone, Copy)]
+pub(crate) struct DeferredGi<'a> {
+    pub frame: &'a wgpu::Buffer,
+    pub probes: &'a wgpu::TextureView,
+    pub sampler: &'a wgpu::Sampler,
 }
 
 /// Source completion's camera; matches `SourceCamera` in source.wgsl.
@@ -178,6 +225,12 @@ pub(crate) struct Variant {
     /// A method's result is composed: a screen-space method's, a planar
     /// reflector's picture, or both.
     pub composition: bool,
+    /// The view defers its dynamic GI sample to completion
+    /// (`Effective::deferred_gi`).
+    pub deferred_gi: bool,
+    /// Completion keeps the deferred light for diagnostics
+    /// (`Effective::capture_dynamic_gi_light`), where it defers it.
+    pub capture_light: bool,
 }
 
 /// Source completion and screen-space composition compiled for one variant,
@@ -185,6 +238,8 @@ pub(crate) struct Variant {
 struct Completion {
     pipeline: wgpu::ComputePipeline,
     groups: HalfGroups,
+    /// Its group 1 where the variant defers the dynamic GI sample.
+    deferred_gi: Option<CachedGroup>,
     /// Only the variants that compose a method's result have a composition
     /// pass.
     composition: Option<Composition>,
@@ -199,6 +254,9 @@ impl Completion {
     /// Lets go of both passes' groups and the targets they bind.
     fn forget(&mut self) {
         self.groups.forget();
+        if let Some(group) = &mut self.deferred_gi {
+            group.forget();
+        }
         if let Some(composition) = &mut self.composition {
             composition.groups.forget();
         }
@@ -248,16 +306,18 @@ fn completion(
     shader: &wgpu::ShaderModule,
     variant: Variant,
 ) -> Creation<Completion> {
-    let constants = [
-        (
-            "application_environment_enabled",
-            f64::from(u8::from(variant.environment)),
-        ),
-        (
-            "incident_radiance_enabled",
-            f64::from(u8::from(variant.incident)),
-        ),
+    let flag = |on: bool| f64::from(u8::from(on));
+    let mut constants = vec![
+        ("application_environment_enabled", flag(variant.environment)),
+        ("incident_radiance_enabled", flag(variant.incident)),
     ];
+    // The deferred light's provider alone declares these.
+    if variant.deferred_gi {
+        constants.extend([
+            ("source_gi_light_enabled", flag(variant.capture_light)),
+            ("source_gi_sky_enabled", flag(variant.composition)),
+        ]);
+    }
     let compilation_options = || wgpu::PipelineCompilationOptions {
         constants: &constants,
         ..Default::default()
@@ -278,8 +338,11 @@ fn completion(
     // Its group's layout is the pipeline's, so it is made once that is.
     pipeline
         .zip(composition)
-        .map(|(pipeline, composition)| Completion {
+        .map(move |(pipeline, composition)| Completion {
             groups: HalfGroups::new(&pipeline.get_bind_group_layout(0)),
+            deferred_gi: variant
+                .deferred_gi
+                .then(|| CachedGroup::new(pipeline.get_bind_group_layout(1))),
             pipeline,
             composition,
         })
@@ -332,7 +395,8 @@ fn composition(
 pub(crate) struct ReflectionSource {
     /// Culls the probe collection per screen tile before completion.
     culling: ProbeCulling,
-    shader: SharedModule,
+    /// The program without and with the deferred dynamic GI light.
+    shaders: [SharedModule; 2],
     /// Each variant's passes, a compile job a variant.
     completions: std::collections::HashMap<Variant, Compiled<Completion>>,
     /// The variant used for this frame.
@@ -344,9 +408,18 @@ pub(crate) struct ReflectionSource {
     /// specular: at the render size while completion writes it, else a 1x1
     /// stand-in that completion binds and does not write.
     pub(super) incident: wgpu::TextureView,
-    /// Bound as world-space reflections while none are traced, and as the
-    /// deferred dynamic GI light while the opaque stage resolves none.
+    /// Bound as world-space reflections while none are traced.
     no_world: wgpu::TextureView,
+    /// The deferred light completion keeps for diagnostics: at the render
+    /// size while its variant keeps it, else a 1×1 stand-in it binds and
+    /// does not write.
+    deferred_light: wgpu::TextureView,
+    /// Whether the last `encode` wrote `deferred_light`.
+    light_kept: bool,
+    /// The deferred pixels' sky visibility, which composition reads: at the
+    /// render size while the variant defers the sample and composes a
+    /// method's result, else a 1×1 stand-in.
+    deferred_sky: wgpu::TextureView,
 }
 impl ReflectionSource {
     /// Culling, and completion and composition for `variant`, at `size`.
@@ -354,7 +427,9 @@ impl ReflectionSource {
         let mut source = Self {
             culling: ProbeCulling::new(device, size),
             completions: Default::default(),
-            shader: SharedModule::composed("reflection source completion", &COMPLETION),
+            shaders: [false, true].map(|deferred_gi| {
+                SharedModule::new("reflection source completion", move || program(deferred_gi))
+            }),
             variant,
             camera: crate::counters::buffer(
                 device,
@@ -368,6 +443,9 @@ impl ReflectionSource {
             size,
             incident: Self::target(device, [1, 1], "incident radiance"),
             no_world: Self::target(device, [1, 1], "no world-space reflections"),
+            deferred_light: deferred_target(device, [1, 1], DEFERRED_LIGHT_FORMAT),
+            light_kept: false,
+            deferred_sky: deferred_target(device, [1, 1], DEFERRED_SKY_FORMAT),
         };
         source.fit_incident(device);
         source
@@ -394,7 +472,7 @@ impl ReflectionSource {
             .create_view(&Default::default())
     }
     /// Selects a variant, releases its predecessor's input groups, and
-    /// sizes the incident radiance for it.
+    /// sizes the incident radiance and the deferred light's targets for it.
     pub fn use_variant(&mut self, device: &wgpu::Device, variant: Variant) {
         if self.variant != variant {
             let old = self.completions.get_mut(&self.variant);
@@ -420,7 +498,7 @@ impl ReflectionSource {
     }
 
     fn passes(&mut self, compiler: &Compiler, variant: Variant) -> Option<&mut Completion> {
-        let shader = &self.shader;
+        let shader = &self.shaders[usize::from(variant.deferred_gi)];
         self.completions.entry(variant).or_default().get(
             compiler,
             "reflection source completion",
@@ -450,17 +528,33 @@ impl ReflectionSource {
     pub fn incident(&self) -> Option<&wgpu::TextureView> {
         self.variant.incident.then_some(&self.incident)
     }
-    /// Reallocates the incident radiance when its size differs from the
-    /// variant's: the render size while completion writes it, else 1x1.
+    /// The deferred light completion kept for diagnostics in the last
+    /// frame it encoded, where its variant keeps it.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub fn deferred_light(&self) -> Option<&wgpu::TextureView> {
+        self.light_kept.then_some(&self.deferred_light)
+    }
+    /// Reallocates the incident radiance and the deferred light's targets
+    /// when their sizes differ from the variant's: the render size while
+    /// completion writes them, else 1x1.
     fn fit_incident(&mut self, device: &wgpu::Device) {
-        let size = if self.variant.incident {
-            self.size
-        } else {
-            [1, 1]
+        let variant = self.variant;
+        let size = |written: bool| if written { self.size } else { [1, 1] };
+        let sized = |view: &wgpu::TextureView, size: [u32; 2]| {
+            let texture = view.texture();
+            [texture.width(), texture.height()] == size
         };
-        let texture = self.incident.texture();
-        if [texture.width(), texture.height()] != size {
-            self.incident = Self::target(device, size, "incident radiance");
+        let incident = size(variant.incident);
+        if !sized(&self.incident, incident) {
+            self.incident = Self::target(device, incident, "incident radiance");
+        }
+        let light = size(variant.deferred_gi && variant.capture_light);
+        if !sized(&self.deferred_light, light) {
+            self.deferred_light = deferred_target(device, light, DEFERRED_LIGHT_FORMAT);
+        }
+        let sky = size(variant.deferred_gi && variant.composition);
+        if !sized(&self.deferred_sky, sky) {
+            self.deferred_sky = deferred_target(device, sky, DEFERRED_SKY_FORMAT);
         }
     }
     pub fn encode(
@@ -521,11 +615,8 @@ impl ReflectionSource {
             (24, texture(input.ambient)),
             (25, texture(fog.view)),
             (26, wgpu::BindingResource::Sampler(fog.sampler)),
-            (
-                28,
-                texture(input.dynamic_gi.map_or(&self.no_world, |light| light.view)),
-            ),
         ];
+        self.light_kept = false;
         let Some(completion) = self
             .completions
             .get_mut(&self.variant)
@@ -539,14 +630,34 @@ impl ReflectionSource {
             "reflection source inputs",
             &resources,
         );
+        let deferred_gi = completion.deferred_gi.as_mut().map(|cached| {
+            let gi = input
+                .deferred_gi
+                .expect("a variant that defers the sample has its inputs");
+            cached.get(
+                device,
+                "reflection source deferred dynamic GI",
+                &[
+                    (0, gi.frame.as_entire_binding()),
+                    (1, texture(gi.probes)),
+                    (2, wgpu::BindingResource::Sampler(gi.sampler)),
+                    (3, texture(&self.deferred_light)),
+                    (4, texture(&self.deferred_sky)),
+                ],
+            )
+        });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("reflection source completion"),
             timestamp_writes: timing.and_then(|t| t.compute_pass("reflection source completion")),
         });
         pass.set_pipeline(&completion.pipeline);
         pass.set_bind_group(0, group, &[]);
+        if let Some(group) = deferred_gi {
+            pass.set_bind_group(1, group, &[]);
+        }
         let [width, height] = self.size;
         pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        self.light_kept = self.variant.deferred_gi && self.variant.capture_light;
     }
 
     /// Adds each traced lobe's specular into `input.output`: its split-sum
@@ -596,10 +707,7 @@ impl ReflectionSource {
             (25, texture(fog.view)),
             (26, wgpu::BindingResource::Sampler(fog.sampler)),
             (27, texture(surface_depth)),
-            (
-                28,
-                texture(input.dynamic_gi.map_or(&self.no_world, |light| light.view)),
-            ),
+            (28, texture(&self.deferred_sky)),
         ];
         // Not in a planning pass whose completion is still compiling.
         let Some(passes) = self
@@ -639,6 +747,21 @@ impl ReflectionSource {
     }
 }
 
+/// A target completion's deferred light provider writes, of `format`.
+fn deferred_target(
+    device: &wgpu::Device,
+    size: [u32; 2],
+    format: wgpu::TextureFormat,
+) -> wgpu::TextureView {
+    crate::view::targets::target_with_usage(
+        device,
+        "reflection source deferred dynamic GI",
+        size,
+        format,
+        wgpu::TextureUsages::STORAGE_BINDING,
+    )
+}
+
 #[cfg(test)]
 pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 2] {
     use crate::shading::layout_tests::mirror;
@@ -660,9 +783,14 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 2] {
 
 /// The constants with WGSL twins.
 #[cfg(test)]
-pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 2] {
+pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 3] {
     use crate::shading::layout_tests::Constant;
     [
+        Constant::new(
+            "reflection_source",
+            "AMBIENT_VISIBILITY_OPEN",
+            naga::Literal::U32(crate::view::targets::AMBIENT_VISIBILITY_OPEN),
+        ),
         Constant::new(
             "reflection_source",
             "SOURCE_FOG",

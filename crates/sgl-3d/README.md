@@ -1727,9 +1727,10 @@ details approximations and numerical evidence.
 
 With `diagnostics`,
 `View::diagnostic_target(DiagnosticTarget::AmbientOcclusion)` returns the
-last frame's Rgba32Float texture, visibility (0 to 1) in R and the world-space
-bent normal in GBA (0 where there is none), or `None` when AO did not
-run. It shares the dimensions and receiver correspondence of the `Depth` and
+last frame's R32Uint texture, one word a pixel that `diagnostics::ambient_visibility`
+decodes to the visibility (0 to 1) and the world-space bent normal (0 where
+there is none, and everywhere in a view that does not defer its dynamic GI
+sample, its only reader), or `None` when AO did not run. It shares the dimensions and receiver correspondence of the `Depth` and
 `Normal` targets; it does not perform readback.
 
 ## Baked specular probes
@@ -3437,9 +3438,9 @@ stage (each stage's documentation lists its own), are:
   it is in effect) and `sky environment` (one atlas step a frame, the whole
   cycle on its first frame and after a cut);
 - dynamic GI: `dynamic GI allocation`, `dynamic GI rays` and `dynamic GI
-  blend`, while the scene holds a volume and `Settings::dynamic_gi` runs it,
-  and `dynamic GI resolve` in each view that defers the volumes' sample to
-  it;
+  blend`, while the scene holds a volume and `Settings::dynamic_gi` runs it
+  (a view that defers the volumes' sample takes it in `reflection source
+  completion`);
 - shadows: `directional shadow cascade 0` to `directional shadow cascade 3`
   (one per cascade the frame has), `local shadow layers` (static layers) and
   `local shadows` (the frame's faces);
@@ -3890,25 +3891,27 @@ camera, inside the room's, whose passes the timing groups then include:
 cargo run --release -p sgl-3d-examples --example dynamic_gi -- target/dynamic_gi.png --timing
 ```
 
-### Deferred resolve, bent normals and ray cones
+### Deferred sample, bent normals and ray cones
 
 On the Extended tier, a view whose scene holds a volume samples it once for
 each visible opaque pixel rather than at every fragment the opaque pass
-shades: the pass records the surface's response, and one compute pass after
-ambient occlusion (`dynamic GI resolve`) samples the volumes there, at
+shades: the pass records the surface's response, and reflection source
+completion (`reflection source completion`) samples the volumes there, at
 ambient occlusion's bent normal, the mean open direction above the pixel,
 so light in a corner or under a ledge comes from where it is open (a planar
-reflection's view, which runs no ambient occlusion, resolves at the plain
-normal). Moving surfaces, transparent ones, probe captures and ray hits
-sample the volumes where they are shaded, as before; both paths give the
-same light. `DiagnosticTarget::DynamicGiLight` is the resolve's light (irradiance
-over π) and sky visibility; `DisabledLayers::deferred_gi` samples every
-fragment inline instead. A probe ray's hit samples textures at the level of
+reflection's view, which runs no ambient occlusion, samples at the plain
+normal), and applies the light at once, with no target between. Moving
+surfaces, transparent ones, probe captures and ray hits sample the volumes
+where they are shaded, as before; both paths give the same light. With
+`Diagnostics::capture_dynamic_gi_light`, `DiagnosticTarget::DynamicGiLight`
+is that light (irradiance over π) and sky visibility;
+`DisabledLayers::deferred_gi` samples every fragment inline instead. A probe ray's hit samples textures at the level of
 detail its ray cone covers, so thin bright details such as emissive cracks
 light the probes by their mean rather than flicker. In Intel Sponza's atrium
 on an Apple M5 the frame costs about 4 ms less at `High` at 1280×720 and 6 ms
-less at 1920×1080 than with a sample at every fragment; the resolve's target
-takes 16 bytes a render pixel.
+less at 1920×1080 than with a sample at every fragment, and sampling it in
+completion rather than in a pass of its own saves about 0.4 ms more there
+and 16 bytes a render pixel (D-178).
 
 ## Hardware ray tracing
 
@@ -4848,7 +4851,7 @@ The procedural example supports `--anisotropy 0.5` to exercise this path.
 
 Stable normal RGBA16F stores signed octahedral world-space base normals in RG and coat
 normals (the clearcoat normal map's, else the geometry normal) in BA. Each pair uses Bevy's signed `[-1, 1]` octahedral
-coordinates and `gbuffer_octahedral_decode` (see `src/shading/gbuffer.wgsl`);
+coordinates and `octahedral_decode` (see `src/shading/octahedral.wgsl`);
 there is no unsigned remapping, preserving binary16 precision around zero.
 Stable material RGBA16F stores coat roughness, base
 roughness, coat strength and the base's grazing reflectance (F90). Metallic

@@ -80,6 +80,11 @@
 // plane (cosine 0), and a probe at the receiver's visibility point is seen
 // without the depth lookup, which has no direction to take: Wicked's and
 // RTXGI's normalize a zero vector there.
+// Changed, SGL3D's own (D-178): every probe's weight is found before any
+// irradiance is fetched, and a probe carrying no more than
+// DDGI_LEAST_PROBE_SHARE of its cell's weight, which Chebyshev visibility
+// crushed behind a wall, fetches none and leaves the mean to the rest,
+// where Wicked's and RTXGI's fetch every probe's.
 // Added, SGL3D's own: the cascades. A receiver takes each cascade's light at
 // that cascade's share of what the finer ones left it, the last cascade's
 // share the volume's above, after the blend weight NVIDIA RTXGI gives a
@@ -104,6 +109,15 @@ const DDGI_CELL_NORMAL_BIAS:f32=1e-3;
 const DDGI_CELL_ROUNDING_STEPS:f32=7.6293945e-6; // 64 * f32::EPSILON
 // The probes at the corners of a receiver's cell, which it blends.
 const DDGI_CELL_PROBES:u32=8u;
+// The least share of its cell's weight a probe's irradiance is fetched
+// for: below it, a probe a wall hides (its Chebyshev weight crushed),
+// whose irradiance would move the cell's mean by less than this share of
+// the probes' contrast (D-178).
+const DDGI_LEAST_PROBE_SHARE:f32=1e-5;
+// Probe `i`'s corner of a receiver's cell, 0 or 1 on each axis.
+fn ddgi_cell_offset(i:u32)->vec3<u32> {
+ return vec3(i,i>>1u,i>>2u)&vec3(1u);
+}
 // A cascade's share of a receiver `at` spacings from its first probe, of a
 // lattice whose last probe is `last` spacings from it. The last cascade's is
 // the volume's (volume_share.wgsl): whole within its extent, fading over the
@@ -170,11 +184,16 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
  let reach=.75*min_spacing*DDGI_SELF_SHADOW_BIAS;
  let toward=select(.8*reach,min(.8*reach,viewer),viewer>0.);
  let bias=normal*(.2*reach)+view*toward;
- var sum_irradiance=vec3(0.);
- var sum_sky_visibility=0.;
- var sum_weight=0.;
+ // What every probe shares: where the receiver's normal lies in each
+ // probe's irradiance map, and the depth moments' unit.
+ let normal_texels=ddgi_probe_oct_texels(DDGI_COLOR_RESOLUTION,normalize(normal));
+ let inv_depth_unit=1./ddgi_depth_unit(spacing);
+ // Each probe's weight first, 0 for one that lights nothing, then the
+ // irradiance of those that carry a share of the cell's light.
+ var weights:array<f32,DDGI_CELL_PROBES>;
+ var total=0.;
  for (var i=0u;i<DDGI_CELL_PROBES;i++) {
-  let offset=vec3(i,i>>1u,i>>2u)&vec3(1u);
+  let offset=ddgi_cell_offset(i);
   let probe_grid_coord=min(base_grid_coord+offset,probes-vec3(1u));
   // Its texels, where the cascade's scroll stores them.
   let stored=ddgi_probe_stored(probe_grid_coord,probes,cascade.scroll);
@@ -200,11 +219,14 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
   weight*=wrap*wrap+.2;
   // Moment visibility test, which a probe at the visibility point
   // passes: no depth is nearer than it.
-  if dot(probe_to_point,probe_to_point)>0. {
-   let depth_uv=ddgi_probe_uv(ddgi_probe_depth_pixel(stored,probes),DDGI_DEPTH_RESOLUTION,probe_to_point,size);
+  let probe_distance_sq=dot(probe_to_point,probe_to_point);
+  if probe_distance_sq>0. {
+   // One reciprocal root gives both the direction and the distance.
+   let inverse_distance=inverseSqrt(probe_distance_sq);
+   let depth_at=vec2<f32>(ddgi_probe_depth_pixel(stored,probes))+ddgi_probe_oct_texels(DDGI_DEPTH_RESOLUTION,probe_to_point*inverse_distance);
    // In the depth moments' unit.
-   let dist_to_probe=length(probe_to_point)/ddgi_depth_unit(spacing);
-   let moments=textureSampleLevel(dynamic_gi_probes,baked_sampler,depth_uv,layer,0.).xy;
+   let dist_to_probe=probe_distance_sq*inverse_distance*inv_depth_unit;
+   let moments=textureSampleLevel(dynamic_gi_probes,baked_sampler,depth_at/size,layer,0.).xy;
    let mean=moments.x;
    let variance=abs(mean*mean-moments.y);
    let behind=max(dist_to_probe-mean,0.);
@@ -214,8 +236,6 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
   }
   // Avoid zero weight.
   weight=max(.000001,weight);
-  let color_uv=ddgi_probe_uv(ddgi_probe_color_pixel(stored,probes),DDGI_COLOR_RESOLUTION,normal,size);
-  let probe_irradiance=textureSampleLevel(dynamic_gi_probes,baked_sampler,color_uv,layer,0.);
   // Crush tiny weights but keep the curve continuous, before the
   // trilinear weights.
   let crush_threshold=.2;
@@ -223,6 +243,26 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
    weight*=weight*weight/(crush_threshold*crush_threshold);
   }
   weight*=trilinear.x*trilinear.y*trilinear.z;
+  weights[i]=weight;
+  total+=weight;
+ }
+ // A probe carrying no more than DDGI_LEAST_PROBE_SHARE of the cell's
+ // weight, one a wall hides from the receiver, fetches no irradiance and
+ // leaves the mean to the rest. The heaviest probe carries at least an
+ // eighth, so a cell that lights the receiver always keeps one.
+ let least=total*DDGI_LEAST_PROBE_SHARE;
+ var sum_irradiance=vec3(0.);
+ var sum_sky_visibility=0.;
+ var sum_weight=0.;
+ for (var i=0u;i<DDGI_CELL_PROBES;i++) {
+  let weight=weights[i];
+  if weight<=least {
+   continue;
+  }
+  let probe_grid_coord=min(base_grid_coord+ddgi_cell_offset(i),probes-vec3(1u));
+  let stored=ddgi_probe_stored(probe_grid_coord,probes,cascade.scroll);
+  let color_at=vec2<f32>(ddgi_probe_color_pixel(stored,probes))+normal_texels;
+  let probe_irradiance=textureSampleLevel(dynamic_gi_probes,baked_sampler,color_at/size,layer,0.);
   sum_irradiance+=weight*probe_irradiance.rgb;
   sum_sky_visibility+=weight*probe_irradiance.a;
   sum_weight+=weight;

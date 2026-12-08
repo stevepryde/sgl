@@ -121,13 +121,16 @@ The default small-radius fade, projected-normal 0.05 adjustment, pixel minimum
   accumulation across camera rotation blends like directions.
 - The working bent normal is a second `R32Uint` target beside the working
   word, at the same coordinates (one a checkerboard pair, the active
-  pixel's): `pack4x8snorm` of the world vector, 8 bits an axis as upstream's
+  pixel's; both half the render width under the checkerboard, which writes
+  no more): `pack4x8snorm` of the world vector, 8 bits an axis as upstream's
   `XeGTAO_EncodeVisibilityBentNormal`, signed so that 0 is the zero vector,
   which marks no bent normal (sky, skipped pixel, degenerate sum). The
   denoiser sums bent normals under the visibility's own weights
   (`AddSample` over `AOTermType`) and normalizes them (`XeGTAO_Output`),
   0 staying 0. Skipped checkerboard pixels take their cardinal-only weights'
-  sum.
+  sum. A view that does not defer its dynamic GI sample, the bent normal's
+  only reader, compiles the main and temporal passes without it
+  (`BENT_NORMALS`), binds a 1×1 stand-in and keeps no bent normal (D-178).
 - Generated normals and debug visualizations are not enabled configurations;
   no replacement AO algorithm is introduced.
 
@@ -211,7 +214,7 @@ Low, whose one slice a frame only accumulation averages; at the wall–floor
 corner every bent normal within 0.25 m of the contact leans further to the
 open quadrant's diagonal than its normal does (least margin 0.043 floor,
 0.117 wall), and the contact pixels' least `bent · diagonal` is 0.90–0.94
-against the normal's 0.7071. The sky holds (1, 0, 0, 0); no texel is NaN.
+against the normal's 0.7071. The sky decodes to visibility 1 with no bent normal; no texel is NaN.
 
 The numerical GPU fixture passed with fixed thresholds: open-plane mean error
 0.009444 at 129×113 and 0.005403 at 17×19; junction final mean/max error
@@ -233,21 +236,29 @@ shading change.
 Preserved: bilinear history with 1% relative depth rejection and minimum total
 weight 0.01; 3x3 visibility variance, gamma 0.5–2.5 and motion factor 128
 (history cap raised from 16 to 32 alongside AO-11 departure detection,
-[D-152](../../../../../../specs/decisions.md)). Each half of the history pair keeps two targets: the accumulated visibility
-in R and world-space unit bent normal in GBA (`Rgba32Float`, also the stage's
-output, [D-110](../../../../../../specs/decisions.md); 0 where there is none)
-and a packed `Rg32Uint` target holding the whole-float view depth (`bitcast<u32>`)
-and the packed ReBLUR fast-history anti-lag state (`fast`, `deviation`, `count`
-in 11/10/11 bits, [D-156](../../../../../../specs/decisions.md)): 24 B/px per
-half. The bent normal takes the visibility's bilinear weights, depth
-rejection and `1 / count` blend, then is normalized (SGL3D's own: upstream
-has no temporal pass). It is a vector rather than an octahedral pair, so
-blending it is linear and 0 can mark none. Visibility stays 32-bit: at
-f16's 2⁻¹¹ step near 1, a `1 / 32` blend of a difference under two 8-bit
-steps rounds to no change.
+[D-152](../../../../../../specs/decisions.md)). Each half of the history pair keeps two targets: one
+`R32Uint` word of the accumulated visibility in 16 bits and the world-space
+unit bent normal, octahedral in 8 bits an axis, in the other 16
+(`shading/ambient_visibility.wgsl`, the stage's output,
+[D-110](../../../../../../specs/decisions.md), D-178; none where there is
+none), and a packed `Rg32Uint` target holding the whole-float view depth
+(`bitcast<u32>`) and the packed ReBLUR fast-history anti-lag state (`fast`,
+`deviation`, `count` in 11/10/11 bits,
+[D-156](../../../../../../specs/decisions.md)): 12 B/px per half. The bent
+normal takes the visibility's bilinear weights and depth rejection, is
+blended as a vector by `max(1 / count, 1 / 8)` and normalized (SGL3D's own:
+upstream has no temporal pass; AO-12 in the
+[history register](../../../../../../specs/sgl3d-history.md)): a running
+mean kept in octahedral steps of 1/127 holds still up to 1 / (254 w) short
+of its input at weight w, sixteen steps at `1 / 32` and four at `1 / 8`.
+The visibility keeps 16 bits: at 14, a `1 / 32` blend of the last half of
+an 8-bit step rounds to no change, and the history lags its input by a
+frame or more (`a_still_receiver_follows_one_step_of_visibility_at_the_accumulations_rate`).
 In production, fusing denoise into `resolve_from_working` drops the intermediate
-4 B/px denoised target for 56 B/px total across AO's own targets (60 B/px in
-tests that also allocate the standalone `denoise` output). Stationary pixels
+4 B/px denoised target, and AO's own targets take 28 B/px under the
+checkerboard (Medium, High, Ultra: 2 B/px each of working word and bent
+normal, 24 of history) and 32 at full rate (Low), 26 and 28 without bent
+normals; tests that also allocate the standalone `denoise` output add 4. Stationary pixels
 (`f == (0, 0)`) take a single-tap reprojection fast path, and depth+chart and
 visibility reads issue back-to-back to overlap DRAM latency. Under checkerboard
 evaluation, a zero-curvature 4-neighbor contrast (`((s00+s22)-(s20+s02))^2 / 4`

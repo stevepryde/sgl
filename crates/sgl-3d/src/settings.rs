@@ -693,6 +693,10 @@ mod diagnostics {
         /// (`DiagnosticTarget::ToneMapped`), which is then presented, instead
         /// of tone mapping straight to the output. The output is identical.
         pub capture_tone_target: bool,
+        /// Reflection source completion keeps the deferred dynamic GI light
+        /// it computes (`DiagnosticTarget::DynamicGiLight`) in a target of
+        /// its own, which it otherwise never writes. The image is identical.
+        pub capture_dynamic_gi_light: bool,
         /// Each frame that runs the dynamic GI volume counts its probes,
         /// its rays and the BVH walks they and their visibility rays make,
         /// read back without blocking: `Renderer::take_dynamic_gi_reports`.
@@ -731,9 +735,9 @@ mod diagnostics {
         /// The fused G-buffer and lighting pass: the two run as separate
         /// passes, as on devices without its attachments.
         pub fused_opaque: bool,
-        /// The deferred dynamic GI resolve: every lit opaque fragment
-        /// samples the dynamic GI cascades itself, as transparent surfaces,
-        /// probe captures and ray hits do.
+        /// The dynamic GI sample deferred to reflection source completion:
+        /// every lit opaque fragment samples the dynamic GI cascades
+        /// itself, as transparent surfaces, probe captures and ray hits do.
         pub deferred_gi: bool,
         /// The camera's view culling: every LOD-selected draw is submitted,
         /// its GPU cull accepting every candidate and section.

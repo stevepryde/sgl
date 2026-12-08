@@ -16,7 +16,7 @@ use crate::view::frame::FrameContext;
 use crate::view::pipelines::LitConstants;
 use crate::view::post_fx::PostFx;
 use crate::view::targets::{
-    AMBIENT_VISIBILITY_FORMAT, AmbientVisibility, DynamicGiLight, SharedTargets,
+    AMBIENT_VISIBILITY_FORMAT, AMBIENT_VISIBILITY_OPEN, AmbientVisibility, SharedTargets,
 };
 
 /// The virtual-point depth shared by the reflection methods.
@@ -152,7 +152,7 @@ impl Reflections {
                     view_formats: &[],
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
-                bytemuck::bytes_of(&[1f32, 0., 0., 0.]),
+                bytemuck::bytes_of(&AMBIENT_VISIBILITY_OPEN),
             )
             .create_view(&Default::default()),
             uncovered: crate::shading::planar_coverage::none(device, queue),
@@ -174,6 +174,14 @@ impl Reflections {
         }
     }
 
+    /// The deferred dynamic GI light completion kept in the last frame for
+    /// `DiagnosticTarget::DynamicGiLight`, where the view defers its sample
+    /// and `Diagnostics::capture_dynamic_gi_light` asks for it.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub fn deferred_light(&self) -> Option<&wgpu::TextureView> {
+        self.source.deferred_light()
+    }
+
     /// Incident radiance for the screen-space method, including environment
     /// and probe specular; `None` while no method runs. The transparent
     /// stage draws into it between `complete` and `resolve`.
@@ -185,15 +193,14 @@ impl Reflections {
     /// ambient light occluded by `ambient_occlusion` (the opaque stage's
     /// visibility, when it ran), and environment and probe specular occluded
     /// by it, into the composite and, while a screen-space method runs, the
-    /// incident radiance. Where a pixel left the dynamic GI cascades' light
-    /// to the opaque stage's resolve, its response to it times
-    /// `dynamic_gi`, the resolve's light, joins its ambient light, which the
-    /// ambient occlusion occludes as the rest of it.
+    /// incident radiance. Where a pixel's lit pass left the dynamic GI
+    /// cascades' light to completion (`Effective::deferred_gi`), completion
+    /// samples them there and its response to that light joins its ambient
+    /// light, which the ambient occlusion occludes as the rest of it.
     pub fn complete(
         &mut self,
         ctx: &mut FrameContext<'_>,
         ambient_occlusion: Option<AmbientVisibility<'_>>,
-        dynamic_gi: Option<DynamicGiLight<'_>>,
     ) {
         // `traced`: alpha roughness below which SSR traces a receiver's
         // reflected lobe (the coat of a coated receiver, else the base); 0
@@ -231,13 +238,14 @@ impl Reflections {
         let visibility = visibility(&self.full_visibility, ambient_occlusion);
         let fog = ctx.bindings.fog();
         let sky = ctx.bindings.environment().pmrem.clone();
+        let deferred_gi = deferred_gi(ctx.effective, ctx.bindings, ctx.scene);
         let inputs = source_inputs(
             ctx,
             probes,
             (fog, &sky),
             &self.environment_parameters,
             (&visibility.0, visibility.1),
-            dynamic_gi,
+            deferred_gi,
         );
         self.source.encode(
             ctx.encoder,
@@ -300,10 +308,7 @@ impl Reflections {
         &mut self,
         ctx: &mut FrameContext<'_>,
         post_fx: Option<&mut PostFx>,
-        (ambient_occlusion, dynamic_gi): (
-            Option<AmbientVisibility<'_>>,
-            Option<DynamicGiLight<'_>>,
-        ),
+        ambient_occlusion: Option<AmbientVisibility<'_>>,
         (pictures, covered): (&[planar::Picture], &wgpu::TextureView),
     ) -> Option<wgpu::TextureView> {
         let screen_space = ctx.effective.screen_space;
@@ -439,13 +444,14 @@ impl Reflections {
         let visibility = visibility(&self.full_visibility, ambient_occlusion);
         let fog = ctx.bindings.fog();
         let sky = ctx.bindings.environment().pmrem.clone();
+        let deferred_gi = deferred_gi(ctx.effective, ctx.bindings, ctx.scene);
         let inputs = source_inputs(
             ctx,
             probes,
             (fog, &sky),
             &self.environment_parameters,
             (&visibility.0, visibility.1),
-            dynamic_gi,
+            deferred_gi,
         );
         self.source.compose(
             ctx.encoder,
@@ -467,6 +473,8 @@ fn source_variant(effective: &Effective) -> source::Variant {
         // Only the method reads it; world-space rays run only with one.
         incident: effective.screen_space.is_some(),
         composition: effective.trace.is_some(),
+        deferred_gi: effective.deferred_gi,
+        capture_light: effective.capture_dynamic_gi_light,
     }
 }
 
@@ -494,6 +502,23 @@ fn visibility(
     )
 }
 
+/// What completion's deferred dynamic GI light reads where `effective`
+/// defers the sample.
+fn deferred_gi<'p>(
+    effective: &Effective,
+    bindings: &'p crate::view::bindings::FrameBindings,
+    scene: &'p crate::Scene,
+) -> Option<source::DeferredGi<'p>> {
+    let probes = bindings
+        .dynamic_gi_probes()
+        .filter(|_| effective.deferred_gi)?;
+    Some(source::DeferredGi {
+        frame: &bindings.frame,
+        probes,
+        sampler: &scene.static_lighting.sampler,
+    })
+}
+
 /// Source completion's and composition's inputs: `probes`, the frame's
 /// `fog` volume, the frame environment's PMREM atlas (`sky`, as group 0
 /// binds it) and `parameters` (`source::ReflectionEnvironment`) with the
@@ -504,7 +529,7 @@ fn source_inputs<'a: 'p, 'p>(
     (fog, sky): (FogVolume<'p>, &'p wgpu::TextureView),
     parameters: &'p wgpu::Buffer,
     (visibility, visibility_half): (&'p wgpu::TextureView, usize),
-    dynamic_gi: Option<DynamicGiLight<'p>>,
+    deferred_gi: Option<source::DeferredGi<'p>>,
 ) -> source::Inputs<'p> {
     let t: &'a SharedTargets = ctx.targets;
     let scene: &'a crate::Scene = ctx.scene;
@@ -529,7 +554,7 @@ fn source_inputs<'a: 'p, 'p>(
         lookup_tables: &scene.lookup_tables,
         ambient_occlusion: visibility,
         ambient_occlusion_half: visibility_half,
-        dynamic_gi,
+        deferred_gi,
         environment: source::Environment {
             sky,
             sampler: &environments.sampler,

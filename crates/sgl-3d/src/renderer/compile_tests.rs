@@ -1044,7 +1044,7 @@ fn deferred_gi() -> Stages {
         sky: false,
         feed: false,
         extras: false,
-        reaches: &["dynamic GI rays", "dynamic GI resolve"],
+        reaches: &["dynamic GI rays", "reflection source completion"],
     }
 }
 

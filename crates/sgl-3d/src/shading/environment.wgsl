@@ -17,7 +17,7 @@ fn diffuse_environment(normal:vec3<f32>)->vec3<f32> {
 // The frame's ambient along `normal` as irradiance / PI: the environment's
 // diffuse light, scaled by the receiver's `environment_scale`, and the
 // hemisphere fill, which a receiver takes in the share the volumes leave it
-// (surface_irradiance; the opaque stage's dynamic GI resolve).
+// (surface_irradiance; source completion's deferred dynamic GI light).
 fn frame_ambient(normal:vec3<f32>,environment_scale:f32)->vec3<f32> {
  return diffuse_environment(normal)*environment_scale+pbr_hemisphere(normal,frame.hemisphere_sky_color,frame.hemisphere_ground_color,frame.hemisphere_intensity)/3.14159265359;
 }

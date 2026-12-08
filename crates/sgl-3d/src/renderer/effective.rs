@@ -520,6 +520,7 @@ pub(super) fn resolve(
         #[cfg(feature = "diagnostics")]
         dynamic_gi_observation: diagnostics.dynamic_gi,
         capture_tone_target: diagnostics.frame_probe || diagnostics.capture_tone_target,
+        capture_dynamic_gi_light: diagnostics.capture_dynamic_gi_light,
     }
 }
 

@@ -36,48 +36,32 @@
 //  drawn. In alpha, the volumes' sky visibility a(n) at a lit pixel, each
 //  volume's by its share and 1 in the share neither takes, which
 //  completion's occlusion of the sky's specular reads. Where a lit pixel
-//  left its open indirect diffuse light to the opaque stage's dynamic GI
-//  resolve (Shaded.deferred), lit colour's alpha is its split negated
+//  left its open indirect diffuse light to source completion
+//  (Shaded.deferred), lit colour's alpha is its split negated
 //  (gbuffer_encode_deferred_split), rgb holds its response to that light's
 //  irradiance / PI in place of the light, unoccluded, and alpha is unused:
-//  completion multiplies the response by the resolve's light, which also
-//  holds the sky visibility (gbuffer_deferred_ambient).
+//  completion multiplies the response by the light it samples there, which
+//  also holds the sky visibility (gbuffer_deferred_ambient).
 // receiver (the Surface contract, specs/sgl3d-architecture.md): where a
 //  blended receiver is the surface, RG its traced lobe's normal as `normal`
 //  holds one and B that lobe's perceptual roughness. Read only under a
 //  receiver, where the surface depth is nearer than the opaque depth.
 //
-// Octahedral unit-vector encoding from Bevy b56fc29d3016e641754765244b5ba3f9cc504671,
-// crates/bevy_pbr/src/render/utils.wgsl (MIT, see LICENSE-bevy.txt).
-// Modified: prefixed names, signed coordinates for float storage (no UNORM
-// remap), octahedral_decode_signed, clamp in place of saturate.
-// Cigolle et al. 2014, "A Survey of Efficient Representations for Independent
-// Unit Vectors", https://jcgt.org/published/0003/02/01/paper.pdf.
-fn gbuffer_octahedral_encode(v:vec3<f32>)->vec2<f32> {
- let n=v/(abs(v.x)+abs(v.y)+abs(v.z));
- let wrap=(1.-abs(n.yx))*select(vec2(-1.),vec2(1.),n.xy>vec2(0.));
- return select(wrap,n.xy,n.z>=0.);
-}
-fn gbuffer_octahedral_decode(v:vec2<f32>)->vec3<f32> {
- var n=vec3(v,1.-abs(v.x)-abs(v.y));
- let t=clamp(-n.z,0.,1.);
- n=vec3(n.xy+select(vec2(t),vec2(-t),n.xy>=vec2(0.)),n.z);
- return normalize(n);
-}
+// Its normals and tangents are octahedral (octahedral.wgsl).
 fn gbuffer_encode_normals(base:vec3<f32>,coat:vec3<f32>)->vec4<f32> {
- return vec4(gbuffer_octahedral_encode(base),gbuffer_octahedral_encode(coat));
+ return vec4(octahedral_encode(base),octahedral_encode(coat));
 }
 fn gbuffer_base_normal(packed:vec4<f32>)->vec3<f32> {
- return gbuffer_octahedral_decode(packed.xy);
+ return octahedral_decode(packed.xy);
 }
 fn gbuffer_coat_normal(packed:vec4<f32>)->vec3<f32> {
- return gbuffer_octahedral_decode(packed.zw);
+ return octahedral_decode(packed.zw);
 }
 // The normal of the lobe reflections trace (specular_traced_lobe): the
 // coat's on a coated receiver, else the base's.
 fn gbuffer_reflection_normal(packed:vec4<f32>,coat:f32)->vec3<f32> {
  let coated=specular_traced_lobe(coat)==SPECULAR_COAT;
- return gbuffer_octahedral_decode(select(packed.xy,packed.zw,coated));
+ return octahedral_decode(select(packed.xy,packed.zw,coated));
 }
 
 struct GBufferMaterial {
@@ -99,7 +83,7 @@ fn gbuffer_material(packed:vec4<f32>)->GBufferMaterial {
 fn gbuffer_encode_anisotropy(anisotropy:vec4<f32>,environment_scale:f32)->vec4<f32> {
  var tangent=vec2(0.);
  if anisotropy.w>0. {
-  tangent=gbuffer_octahedral_encode(anisotropy.xyz);
+  tangent=octahedral_encode(anisotropy.xyz);
  }
  return vec4(tangent,anisotropy.w,environment_scale);
 }
@@ -109,7 +93,7 @@ fn gbuffer_anisotropy(packed:vec4<f32>)->vec4<f32> {
  if packed.z<=0. {
   return vec4(0.);
  }
- return vec4(gbuffer_octahedral_decode(packed.xy),packed.z);
+ return vec4(octahedral_decode(packed.xy),packed.z);
 }
 fn gbuffer_environment_scale(packed:vec4<f32>)->f32 {
  return packed.w;
@@ -137,7 +121,7 @@ fn gbuffer_traced_lobe(normals:vec4<f32>,material:vec4<f32>,f0:vec4<f32>)->GBuff
  return GBufferTracedLobe(gbuffer_reflection_normal(normals,decoded.coat),gbuffer_traced_roughness(decoded,gbuffer_lit(f0)));
 }
 fn gbuffer_encode_receiver(lobe:GBufferTracedLobe)->vec4<f32> {
- return vec4(gbuffer_octahedral_encode(lobe.normal),lobe.roughness,0.);
+ return vec4(octahedral_encode(lobe.normal),lobe.roughness,0.);
 }
 // Whether a pixel is under a receiver: its surface depth is nearer than its
 // opaque depth (reversed Z).
@@ -149,7 +133,7 @@ fn gbuffer_under_receiver(surface_depth:f32,opaque_depth:f32)->bool {
 // records.
 fn gbuffer_surface_lobe(surface_depth:f32,opaque_depth:f32,receiver:vec4<f32>,normals:vec4<f32>,material:vec4<f32>,f0:vec4<f32>)->GBufferTracedLobe {
  if gbuffer_under_receiver(surface_depth,opaque_depth) {
-  return GBufferTracedLobe(gbuffer_octahedral_decode(receiver.xy),receiver.z);
+  return GBufferTracedLobe(octahedral_decode(receiver.xy),receiver.z);
  }
  return gbuffer_traced_lobe(normals,material,f0);
 }
@@ -291,13 +275,13 @@ fn gbuffer_sky_visibility(ambient:vec4<f32>)->f32 {
  return ambient.a;
 }
 // Lit colour's alpha at a lit pixel that left its open indirect diffuse
-// light to the dynamic GI resolve (Shaded.deferred): the split of its
+// light to source completion (Shaded.deferred): the split of its
 // response (gbuffer_encode_ambient_split) negated, a negative normal half
 // float, which no other split is. Its ambient texel holds the response.
 fn gbuffer_encode_deferred_split(split:f32)->f32 {
  return -split;
 }
-// Whether lit colour's alpha `split` names a pixel the resolve lights.
+// Whether lit colour's alpha `split` names a pixel completion lights.
 fn gbuffer_deferred(split:f32)->bool {
  return split<0.;
 }

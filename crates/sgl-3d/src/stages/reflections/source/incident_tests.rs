@@ -104,6 +104,8 @@ fn incident_environment_is_complete_without_doubling_primary() {
                 environment: true,
                 incident: true,
                 composition: true,
+                deferred_gi: false,
+                capture_light: false,
             },
         );
         let output = ReflectionSource::target(&device, size, "complete opaque beauty");
@@ -181,7 +183,7 @@ fn incident_environment_is_complete_without_doubling_primary() {
                         lookup_tables: &lookup_tables,
                         ambient_occlusion: &visibility,
                         ambient_occlusion_half: 0,
-                        dynamic_gi: None,
+                        deferred_gi: None,
                         environment: Environment {
                             sky: &sky,
                             sampler: &sampler,

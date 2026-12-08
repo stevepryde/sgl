@@ -18,15 +18,15 @@ override diffuse_transmission_enabled:bool=true;
 // takes them by material, through its occlusion and specular provider, and
 // reads no such constant.
 override occlusion_specular_maps_enabled:bool=true;
-// Whether the pass leaves the dynamic GI cascades' light to the opaque
-// stage's per-pixel resolve: the camera's opaque lighting under
+// Whether the pass leaves the dynamic GI cascades' light to reflection
+// source completion: the camera's opaque lighting under
 // `Effective::deferred_gi` (GeometryPass's `deferred_gi`,
-// stages/opaque/dynamic_gi.rs). shade_lit then leaves out the open indirect
-// diffuse light of a surface that the cascades and the frame's ambient
-// light whole (IndirectDiffuse.deferred) and returns its response to that
-// light in its place (Shaded.deferred), which source completion multiplies
-// by the resolve's light, so the cascades are sampled once a visible pixel
-// and not at every fragment drawn (D-169).
+// stages/reflections/source_gi.wgsl). shade_lit then leaves out the open
+// indirect diffuse light of a surface that the cascades and the frame's
+// ambient light whole (IndirectDiffuse.deferred) and returns its response
+// to that light in its place (Shaded.deferred), which completion
+// multiplies by the light it samples there, so the cascades are sampled
+// once a visible pixel and not at every fragment drawn (D-169, D-178).
 override deferred_gi_enabled:bool=false;
 struct Surface {
  position:vec3<f32>,
@@ -710,11 +710,12 @@ fn directional_light_sample(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_n
 // receiver hands over at its border without a seam. Its sky visibility is
 // each volume's a(n) by its share and 1 in the share neither takes (D-59);
 // a charted receiver's is 1, as a chart holds no sky (D-56). Where the
-// pass leaves the cascades' light to the opaque stage's resolve
-// (`deferred`), a static receiver with no chart that the irradiance volume
-// does not reach takes from the dynamic GI cascades and the frame's ambient
-// alone, the light the resolve gives it once a pixel
-// (surface_deferred_gi_light): it takes none here and `deferred` says so.
+// pass leaves the cascades' light to source completion (`deferred`), a
+// static receiver with no chart that the irradiance volume does not reach
+// takes from the dynamic GI cascades and the frame's ambient alone, the
+// light completion gives it once a pixel (source_deferred_light,
+// stages/reflections/source_gi.wgsl): it takes none here and `deferred`
+// says so.
 struct IndirectDiffuse {
  // The chart's irradiance / PI, or the cube's times the share the volumes
  // leave it.
@@ -784,7 +785,7 @@ const DYNAMIC_GI_BOUNCE:f32=.95;
 // last frame damped, as Wicked's bounce is, and no coat: it takes diffuse
 // light alone, beneath neither layer, as it takes no sheen. Neither
 // volume's irradiance takes environment_scale. `deferred`: the pass leaves
-// the open light to the opaque stage's resolve (IndirectDiffuse.deferred),
+// the open light to source completion (IndirectDiffuse.deferred),
 // and `open` holds none of it.
 struct SurfaceIrradiance {
  open:vec3<f32>,
@@ -983,7 +984,7 @@ fn shade_lit_reflecting(s:Surface,context:ShadeContext,reflectance:SurfaceReflec
   color=occlusion_ambient(color,ambient,ambient_multi,occlusion_diffuse(visibility,albedo),multi_occlusion);
  }
  if irradiance.deferred {
-  // The response to the open light the resolve gives: what `ambient` and
+  // The response to the open light completion gives: what `ambient` and
   // `ambient_multi` would hold for each unit of it beneath the coat, as
   // surface_irradiance's `under_coat` takes it. The diffuse colour in that
   // light is the response's, whatever the light's colour.

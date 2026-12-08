@@ -13,6 +13,8 @@ const ENVIRONMENT: Variant = Variant {
     environment: true,
     incident: false,
     composition: false,
+    deferred_gi: false,
+    capture_light: false,
 };
 
 /// Full ambient visibility, which `Scene` binds while ambient occlusion is off.
@@ -35,7 +37,7 @@ pub(super) fn visible(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Textu
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
-            bytemuck::bytes_of(&[1f32, 0., 0., 0.]),
+            bytemuck::bytes_of(&crate::view::targets::AMBIENT_VISIBILITY_OPEN),
         )
         .create_view(&Default::default())
 }
@@ -307,7 +309,7 @@ fn source_environment_blends_overlapping_probes_and_the_sky_by_influence() {
                     lookup_tables: &lookup_tables,
                     ambient_occlusion: &visible(&device, &queue),
                     ambient_occlusion_half: 0,
-                    dynamic_gi: None,
+                    deferred_gi: None,
                     environment: Environment {
                         sky: &sky,
                         sampler: &sampler,
@@ -694,7 +696,7 @@ fn a_pass_keeps_a_group_for_each_half_of_the_visibility_s_history() {
             binding: 0,
             visibility: wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                sample_type: wgpu::TextureSampleType::Uint,
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: false,
             },

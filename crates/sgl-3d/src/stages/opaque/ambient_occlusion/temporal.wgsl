@@ -2,9 +2,11 @@
 // Apache-2.0; see LICENSE-diligent.txt and ambient_occlusion/README.md.
 // Modified: the ReBLUR-style fast-history anti-lag below is SGL3D's own
 // (AO-11, D-106, simplified to packed R32Uint in D-156), and the history is
-// three targets a half, its visibility the stage's output (D-110). The bent
+// two targets a half, its visibility the stage's output (D-110). The bent
 // normal (XE_GTAO_COMPUTE_BENT_NORMALS) is reprojected and blended with the
-// visibility's weights, as XeGTAO's denoise filters it with them.
+// visibility's weights, as XeGTAO's denoise filters it with them, where
+// BENT_NORMALS holds; the visibility and bent normal share one R32Uint word
+// (shading/ambient_visibility.wgsl, D-178).
 struct Params {
     size: vec2<u32>,
     jitter_delta: vec2<f32>,
@@ -17,20 +19,25 @@ struct Params {
 @group(0) @binding(2) var depth: texture_depth_2d;
 @group(0) @binding(3) var motion: texture_2d<f32>;
 // What the last frame kept of a pixel and what this one keeps (`Kept`): the
-// accumulated visibility in `.x` and world-space unit bent normal in `.yzw`
-// (`rgba32float`, 0 where none; also the stage's output) and the packed
-// `(view_depth_bits, chart)` pair (`rg32uint`).
-@group(0) @binding(4) var previous_visibility: texture_2d<f32>;
+// accumulated visibility and world-space unit bent normal in one ambient
+// visibility word (`r32uint`, ambient_visibility.wgsl; also the stage's
+// output) and the packed `(view_depth_bits, chart)` pair (`rg32uint`).
+@group(0) @binding(4) var previous_visibility: texture_2d<u32>;
 @group(0) @binding(5) var previous_depth_chart: texture_2d<u32>;
-@group(0) @binding(6) var kept_visibility: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(6) var kept_visibility: texture_storage_2d<r32uint, write>;
 @group(0) @binding(7) var kept_depth_chart: texture_storage_2d<rg32uint, write>;
 // `main_pass`'s bent normals beside `current_ao` (`pack_bent`), one a
-// checkerboard pair at the pair's coordinates.
+// checkerboard pair at the pair's coordinates; a stand-in nothing reads
+// without BENT_NORMALS.
 @group(0) @binding(8) var current_bent: texture_2d<u32>;
 
 // Specialized per quality tier: true for Medium/High/Ultra >= 16x16 (packed
 // checkerboard pairs in `current_ao`), false for Low and tiny targets.
 override CHECKERBOARD: bool = false;
+// Whether the bent normal is accumulated beside the visibility: where the
+// view defers its dynamic GI sample, the bent normal's only reader. Without
+// it every kept word has none.
+override BENT_NORMALS: bool = true;
 
 // DiligentFX's bilinear footprint and 3x3 variance neighborhood (AR-12).
 const REPROJECTION_TAPS: u32 = 4u;
@@ -46,6 +53,14 @@ const ANTILAG_ACTION_SIGMA: f32 = 3.0;
 const ANTILAG_MIN_FRAMES: f32 = 3.0;
 // The visibility arrives in 8 bits: no variance is known below one step.
 const VISIBILITY_STEP: f32 = 1.0 / 255.0;
+// The bent normal's least weight a frame (SGL3D's own, D-178). Its
+// running mean is kept in steps of AMBIENT_VISIBILITY_BENT_STEP, so a
+// frame cannot move it by less than half a step, and at weight w it holds
+// still up to step / (2 w) short of its input's mean: at 1 / count that
+// is sixteen steps a full history (an eighth of the octahedron's half
+// width, about 8 degrees), at 1 / 8 four (under 2 degrees about the
+// normal), where the 8-bit working bent normal's own step lies.
+const BENT_LEAST_WEIGHT: f32 = 1.0 / 8.0;
 
 // Packed 32-bit state (`rg32uint.y`): fast (11 bits, [0, 1]), temporal
 // deviation (10 bits, [0, 1]), and accumulated frame count (11 bits,
@@ -71,7 +86,7 @@ fn unpack_state(packed: u32) -> vec3<f32> {
     return vec3(f, d, c);
 }
 fn keep(q: vec2<i32>, k: Kept) {
-    textureStore(kept_visibility, q, vec4(k.visibility, k.bent));
+    textureStore(kept_visibility, q, vec4(ambient_visibility_encode(k.visibility, k.bent), 0u, 0u, 0u));
     textureStore(
         kept_depth_chart,
         q,
@@ -86,7 +101,13 @@ fn working_at(q: vec2<i32>) -> u32 {
     return textureLoad(current_ao, clamp(q, vec2(0), vec2<i32>(p.size) - 1), 0).x;
 }
 fn bent_at(q: vec2<i32>) -> u32 {
+    if !BENT_NORMALS {
+        return 0u;
+    }
     return textureLoad(current_bent, clamp(q, vec2(0), vec2<i32>(p.size) - 1), 0).x;
+}
+fn previous_at(q: vec2<i32>) -> vec4<f32> {
+    return ambient_visibility_decode(textureLoad(previous_visibility, q, 0).x);
 }
 // A checkerboard pair's bent normal for `side`: the pair's own where `side`
 // is its active pixel, none where it is skipped.
@@ -112,6 +133,9 @@ struct Denoised {
     bent: vec3<f32>,
 }
 fn tile_bent(c: u32) -> vec3<f32> {
+    if !BENT_NORMALS {
+        return vec3(0.0);
+    }
     return unpack_bent(bent_tile[c]);
 }
 
@@ -237,7 +261,7 @@ fn resolve_samples(
                 // Issue depth+chart and visibility reads back-to-back so both
                 // DRAM fetches overlap instead of serializing on the depth test.
                 let dc = textureLoad(previous_depth_chart, base, 0);
-                let old = textureLoad(previous_visibility, base, 0);
+                let old = previous_at(base);
                 let old_depth = bitcast<f32>(dc.x);
                 if old_depth > 0.0 && abs(old_depth - expected_depth) < DEPTH_THRESHOLD * old_depth {
                     let s = unpack_state(dc.y);
@@ -256,7 +280,7 @@ fn resolve_samples(
                 let at = base + offsets[i];
                 if all(at >= vec2(0)) && all(at < size_i) {
                     let dc = textureLoad(previous_depth_chart, at, 0);
-                    let old = textureLoad(previous_visibility, at, 0);
+                    let old = previous_at(at);
                     let old_depth = bitcast<f32>(dc.x);
                     if old_depth > 0.0 && abs(old_depth - expected_depth) < DEPTH_THRESHOLD * old_depth {
                         let s = unpack_state(dc.y);
@@ -296,7 +320,7 @@ fn resolve_samples(
             fast = mix(fast, about_x, rejected);
         }
         value = mix(accumulated.x, curr, 1.0 / count);
-        bent = mix(accumulated_bent, curr_bent, 1.0 / count);
+        bent = mix(accumulated_bent, curr_bent, max(1.0 / count, BENT_LEAST_WEIGHT));
         stands = (count - 1.0) / kept_frames;
     }
     let reference = mix(about_x, accumulated.x, stands);
@@ -361,7 +385,10 @@ fn resolve_from_working(
             let dst = py * 20u + px * 2u;
             if x0 >= 0 && x1 <= max_x {
                 let pair = textureLoad(current_ao, vec2(x0 >> 1, y), 0).x;
-                let bent = textureLoad(current_bent, vec2(x0 >> 1, y), 0).x;
+                var bent = 0u;
+                if BENT_NORMALS {
+                    bent = textureLoad(current_bent, vec2(x0 >> 1, y), 0).x;
+                }
                 work_tile[dst] = unpack_checker_side(pair, 0u);
                 work_tile[dst + 1u] = unpack_checker_side(pair, 1u);
                 bent_tile[dst] = bent_side(pair, bent, 0u);
@@ -371,8 +398,12 @@ fn resolve_from_working(
                 let cx1 = clamp(x1, 0, max_x);
                 let p0 = textureLoad(current_ao, vec2(cx0 >> 1, y), 0).x;
                 let p1 = textureLoad(current_ao, vec2(cx1 >> 1, y), 0).x;
-                let b0 = textureLoad(current_bent, vec2(cx0 >> 1, y), 0).x;
-                let b1 = textureLoad(current_bent, vec2(cx1 >> 1, y), 0).x;
+                var b0 = 0u;
+                var b1 = 0u;
+                if BENT_NORMALS {
+                    b0 = textureLoad(current_bent, vec2(cx0 >> 1, y), 0).x;
+                    b1 = textureLoad(current_bent, vec2(cx1 >> 1, y), 0).x;
+                }
                 work_tile[dst] = unpack_checker_side(p0, u32(cx0 & 1));
                 work_tile[dst + 1u] = unpack_checker_side(p1, u32(cx1 & 1));
                 bent_tile[dst] = bent_side(p0, b0, u32(cx0 & 1));

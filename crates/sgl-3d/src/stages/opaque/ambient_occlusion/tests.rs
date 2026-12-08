@@ -64,12 +64,20 @@ fn ambient_occlusion_matches_independent_hemisphere_integral() {
                     "unoccluded pixels darkened or unwritten"
                 );
             } else {
-                let raw_bytes =
-                    crate::test_support::read(&device, &queue, ao.raw().unwrap().texture(), 4);
-                let raw: Vec<_> = raw_bytes
-                    .chunks_exact(4)
-                    .map(|b| (u32::from_le_bytes(b.try_into().unwrap()) & 255) as f64 / 255.0 * 1.5)
-                    .collect();
+                // Ultra's checkerboard pairs: a word at (x >> 1, y), whose
+                // active pixel (bit 24) holds the evaluated visibility.
+                let raw_texture = ao.raw().unwrap().texture();
+                let raw_width = raw_texture.width();
+                let raw: Vec<u32> = bytemuck::pod_collect_to_vec(&crate::test_support::read(
+                    &device,
+                    &queue,
+                    raw_texture,
+                    4,
+                ));
+                let raw_at = |x: u32, y: u32| {
+                    let word = raw[(y * raw_width + x / 2) as usize];
+                    ((word >> 24) & 1 == x & 1).then(|| f64::from(word & 255) / 255.0 * 1.5)
+                };
                 let mut errors = Vec::new();
                 let mut raw_errors = Vec::new();
                 let mut noop_errors = Vec::new();
@@ -84,8 +92,9 @@ fn ambient_occlusion_matches_independent_hemisphere_integral() {
                         let expected = wall_visibility(distance, 1.0);
                         let measured = values[(y * size[0] + x) as usize] as f64 / 255.0;
                         errors.push((measured - expected).abs());
-                        raw_errors
-                            .push((raw[(y * size[0] + x) as usize].min(1.0) - expected).abs());
+                        if let Some(raw) = raw_at(x, y) {
+                            raw_errors.push((raw.min(1.0) - expected).abs());
+                        }
                         noop_errors.push(1.0 - expected);
                     }
                 }
@@ -938,7 +947,7 @@ fn visibility_values(
 }
 
 /// An ambient visibility target's texels, row-major: visibility, then the
-/// world-space bent normal.
+/// world-space bent normal (`diagnostics::ambient_visibility`).
 fn visibility_texels(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -948,7 +957,12 @@ fn visibility_texels(
         texture.format(),
         crate::view::targets::AMBIENT_VISIBILITY_FORMAT
     );
-    bytemuck::pod_collect_to_vec(&crate::test_support::read(device, queue, texture, 16))
+    let words: Vec<u32> =
+        bytemuck::pod_collect_to_vec(&crate::test_support::read(device, queue, texture, 4));
+    words
+        .into_iter()
+        .map(crate::diagnostics::ambient_visibility)
+        .collect()
 }
 
 // Defects: temporal pass-through, stale history across disocclusion/reset,
@@ -1357,22 +1371,25 @@ fn the_history_s_depth_test_reads_whole_floats() {
 
 // Defects: the accumulation keeping its visibility twice, in its history
 // and in a copy the frame reads (four bytes a pixel, sgl#960), a wider
-// history (the old RGBA16Float chart took 40 B/px before D-156 packed fast,
-// deviation and count into R32Uint), or a frame that writes the half the
-// next frame reads from.
+// history (the Rgba32Float visibility and bent normal took 56 B/px before
+// D-178 packed them into one R32Uint word), working and bent targets at
+// full width under the checkerboard, which writes half of them, or a frame
+// that writes the half the next frame reads from.
 // Oracles: the budget the stage states (README, Temporal filtering): of its
-// own targets XeGTAO's working and denoised words take 4 bytes each and each
-// half of the history 12, a float of visibility, a float of depth and one
-// packed R32Uint state word, 32 bytes a pixel in all; and the History
-// contract's pair: the visibility a frame gives its readers is the half it
-// wrote, the next frame's is the other, and what the first frame kept is
-// still there, untouched, after the second.
+// own targets XeGTAO's working word and bent normal take 4 bytes each a
+// pixel at full rate (Low) and 2 under the checkerboard (Medium), and each
+// half of the history 12, a word of visibility and bent normal, a float of
+// depth and one packed R32Uint state word: 32 and 28 bytes a pixel; and the
+// History contract's pair: the visibility a frame gives its readers is the
+// half it wrote, the next frame's is the other, and what the first frame
+// kept is still there, untouched, after the second.
 #[test]
 fn the_accumulation_keeps_its_visibility_once() {
     let Some((device, queue)) = crate::test_support::device() else {
         return;
     };
-    let size = [33, 17];
+    // Even, so the checkerboard's pairs fill its width.
+    let size = [34, 17];
     let projection = crate::perspective(60f32.to_radians(), size[0] as f32 / size[1] as f32, 0.1);
     let mut view: crate::shading::uniforms::ViewUniform = bytemuck::Zeroable::zeroed();
     view.view = glam::Mat4::IDENTITY.to_cols_array_2d();
@@ -1440,7 +1457,7 @@ fn the_accumulation_keeps_its_visibility_once() {
             visibility_values(&device, &queue, output),
         ));
     }
-    assert_eq!(ao.bytes_per_pixel(), Some(60));
+    assert_eq!(ao.bytes_per_pixel(), Some(32.));
     let [
         (first_half, first_view, first),
         (second_half, second_view, second),
@@ -1458,6 +1475,22 @@ fn the_accumulation_keeps_its_visibility_once() {
         .map(|texel| texel[0])
         .collect();
     assert!(&kept == first, "the second frame wrote the first's half");
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let checkerboard = crate::settings::AmbientOcclusionQuality::Medium;
+    ao.encode(
+        &device,
+        &queue,
+        &mut encoder,
+        &depth,
+        &normals,
+        &view,
+        checkerboard,
+        1.0,
+        2,
+        None,
+    );
+    queue.submit([encoder.finish()]);
+    assert_eq!(ao.bytes_per_pixel(), Some(28.));
 }
 
 /// The pixels whose accumulated visibility is not the mean of the `frames`
@@ -2436,8 +2469,16 @@ fn bent_normals_lean_to_the_open_directions() {
             }
             // The open-plane budget (README.md); Low takes one slice a frame,
             // so only its accumulation averages the slice's direction away.
+            // The kept bent normal is octahedral in 8 bits an axis, whose
+            // rounding turns a unit vector by under 0.95 degrees anywhere
+            // on the sphere, on top of the accumulation's own lean.
             assert!(error <= 0.025, "open plane occluded: {error}");
-            let bound = if quality == Quality::Low { 0.99 } else { 0.999 };
+            let lean = if quality == Quality::Low {
+                0.99f32
+            } else {
+                0.999
+            };
+            let bound = (lean.acos() + 0.95f32.to_radians()).cos();
             assert!(least > bound, "open plane's bent normal leaves it: {least}");
 
             let (depth, normals) =

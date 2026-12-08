@@ -154,9 +154,10 @@ impl TestRenderer {
         &self.view.targets
     }
 
-    /// The deferred dynamic GI light the last frame resolved, where it ran.
+    /// The deferred dynamic GI light the last frame kept, where it kept it
+    /// (`Diagnostics::capture_dynamic_gi_light`).
     pub(crate) fn dynamic_gi_light(&self) -> Option<&wgpu::TextureView> {
-        self.view.opaque.dynamic_gi().map(|light| light.view)
+        self.view.reflections.deferred_light()
     }
 
     /// The fog's froxels the last frame wrote, the froxels it integrated

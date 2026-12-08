@@ -510,8 +510,7 @@ pub(super) fn finish_view(
         );
     }
     let ambient_occlusion = opaque.visibility();
-    let dynamic_gi = opaque.dynamic_gi();
-    reflections.complete(&mut ctx, ambient_occlusion, dynamic_gi);
+    reflections.complete(&mut ctx, ambient_occlusion);
     // Blended surfaces, additive effects and mist belong to both what the
     // camera sees and what reflections see, where a screen-space method
     // traces them.
@@ -524,7 +523,7 @@ pub(super) fn finish_view(
     let reflected = reflections.resolve(
         &mut ctx,
         post_fx.as_deref_mut(),
-        (ambient_occlusion, dynamic_gi),
+        ambient_occlusion,
         (pictures, &covered),
     );
     transparent.encode(
@@ -628,7 +627,7 @@ pub(super) fn finish_view(
 /// culling runs; then ray-traced shadows (the two-pass form alone, whose
 /// G-buffer they read) or contact shadows; then the lighting part (the
 /// fused pass, or the lighting pass), each with the sky; then ambient
-/// occlusion and the dynamic GI resolve where the view defers it.
+/// occlusion.
 pub(super) fn encode_opaque(
     opaque: &mut Opaque,
     cull: &mut Cull,
@@ -649,7 +648,6 @@ pub(super) fn encode_opaque(
         .or(contact.map(CameraMask::Contact));
     opaque.encode_lighting(ctx, mask);
     opaque.encode_ambient_occlusion(ctx);
-    opaque.encode_dynamic_gi(ctx);
 }
 
 /// The view holding `kind`.
