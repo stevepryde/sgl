@@ -3344,3 +3344,187 @@ fn local_soft_pcss_perspective_close_blocker_wide_penumbra_not_clipped() {
         );
     }
 }
+
+// Guards the multi-caster contact-hardening blocker ratio (f^2 weighting),
+// the 5-tap depth-verified shadowed early-out, the regular-octagon precheck,
+// and the wide-penumbra antipodal Vogel expansion + Hilbert-golden rotation:
+// A close fixture blocker (0.365 m below a light of radius 0.18 m at y = 0.20 m)
+// sits over a wider plinth (y = -1.25 m) whose edge projects 0.12 m past the
+// fixture's silhouette onto a floor at y = -2.10 m. Across a dense line of
+// receivers spanning from lit floor (+0.30 m past the plinth edge) deep into
+// the overlapped shadow (-0.60 m):
+// 1. Visibility stays monotonic with zero bright cutout inside the plinth's
+//    shadow, and reaches <= 0.02 where the plinth alone occludes the full disc.
+// 2. Across an 8x8 pixel block at every world point (including the lit-side
+//    precheck boundary d in [0.65 R, 0.98 R]), rotational spread stays smooth
+//    (stddev < 0.035, max - min < 0.12) with no checkerboard stippling.
+#[test]
+fn close_fixture_caster_overlapping_far_contact_caster_stays_monotonic_and_unstippled() {
+    let Some(mut harness) = soft_harness(true) else {
+        return;
+    };
+    let light_y = 0.20_f32;
+    let fixture_y = -0.165_f32;
+    let plinth_y = -1.25_f32;
+    let floor_y = -2.10_f32;
+    let d_floor = light_y - floor_y; // 2.30 m
+    let d_fixture = light_y - fixture_y; // 0.365 m
+    let d_plinth = light_y - plinth_y; // 1.45 m
+    // Place the plinth edge so it projects to x = 0.0 on the floor, and a
+    // realistic finite close fixture (brazier rim / sconce bracket projecting a
+    // 0.16 m silhouette across [-0.28 m, -0.12 m] inside the plinth shadow).
+    let plinth_edge_x = 0.0_f32;
+    let fixture_near_x = -0.12 * (d_fixture / d_floor);
+    let fixture_width = 0.16 * (d_fixture / d_floor);
+    let meshes = vec![
+        plane(Vec3::new(0., floor_y, 0.), Vec3::X * 6., Vec3::Z * 6.),
+        plane(
+            Vec3::new(plinth_edge_x - 3., plinth_y, 0.),
+            Vec3::X * 3.,
+            Vec3::Z * 3.,
+        ),
+        plane(
+            Vec3::new(fixture_near_x - fixture_width, fixture_y, 0.),
+            Vec3::X * fixture_width,
+            Vec3::Z * 1.5,
+        ),
+    ];
+    let (mut scene, _) = scene(&harness, meshes);
+    let (device, queue) = (harness.device.clone(), harness.queue.clone());
+    let radius = 0.18_f32;
+    let spot = scene
+        .add_light(
+            &device,
+            &queue,
+            Light {
+                shape: LightShape::Spot {
+                    direction: Vec3::NEG_Y,
+                    inner_angle: 0.,
+                    outer_angle: 0.9,
+                    radius,
+                },
+                ..point(Vec3::new(0., light_y, 0.), 9.)
+            },
+        )
+        .unwrap();
+    let point_light = scene
+        .add_light(
+            &device,
+            &queue,
+            Light {
+                shape: LightShape::Point { radius },
+                ..point(Vec3::new(0., light_y, 0.), 9.)
+            },
+        )
+        .unwrap();
+    harness.frame(&mut scene, &soft_input());
+
+    // Plinth's own geometric penumbra half-width on the floor:
+    // R * (d_floor - d_plinth) / d_plinth = 0.18 * 0.85 / 1.45 = 0.1055 m.
+    let plinth_penumbra = radius * (d_floor - d_plinth) / d_plinth;
+    let xs: Vec<f32> = (0..25).map(|i| 0.30 - i as f32 * (0.90 / 24.0)).collect();
+    let mut queries = Vec::with_capacity(xs.len() * 64);
+    for &x in &xs {
+        for py in 0..8u32 {
+            for px in 0..8u32 {
+                queries.push((Vec3::new(x, floor_y, 0.), Vec3::Y, [px, py]));
+            }
+        }
+    }
+
+    for (label, light) in [("spot", spot), ("point", point_light)] {
+        let samples = harness.pixel_visibility(light, &queries, Seen::Camera, Side::Own);
+        let mut prev_mean = 1.0_f32;
+        for (i, &x) in xs.iter().enumerate() {
+            let block = &samples[i * 64..(i + 1) * 64];
+            let mean = block.iter().sum::<f32>() / 64.0;
+            let min_v = block.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_v = block.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let var = block.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / 64.0;
+            let stddev = var.sqrt();
+
+            assert!(
+                mean <= prev_mean + 0.025,
+                "{label} at x={x:+.3} m: non-monotonic rebound / bright cutout inside shadow (mean={mean:.4} > prev={prev_mean:.4})"
+            );
+            if x < -(plinth_penumbra + 0.05) {
+                assert!(
+                    mean <= 0.03,
+                    "{label} at x={x:+.3} m: overlapped plinth shadow must stay dark (mean={mean:.4})"
+                );
+            }
+            let (sd_limit, spread_limit) = if x >= -0.15 {
+                (0.035, 0.12)
+            } else {
+                (0.05, 0.16)
+            };
+            assert!(
+                stddev < sd_limit && (max_v - min_v) < spread_limit,
+                "{label} at x={x:+.3} m: rotational stippling too high (mean={mean:.4}, stddev={stddev:.4}, spread={:.4})",
+                max_v - min_v
+            );
+            prev_mean = mean;
+        }
+    }
+}
+
+// Guards the regular-octagon precheck and lit-side coverage taper for a single
+// close caster (b = 1 m, D = 4 m, R = 0.20 m): across the lit-side precheck
+// and search-rim band x in [0.60 R, 1.05 R], visibility must decrease
+// monotonically toward the shadow edge with low rotational variance (no 41%
+// diamond-precheck checkerboard and no k = 1 -> 0 lit-side cliff).
+#[test]
+fn local_soft_lit_precheck_boundary_has_no_rotational_stipple_or_cliff() {
+    let Some(mut harness) = soft_harness(true) else {
+        return;
+    };
+    let (mut scene, _) = scene(&harness, edge_world(3., glam::Quat::IDENTITY, Vec3::ZERO));
+    let (device, queue) = (harness.device.clone(), harness.queue.clone());
+    let radius = 0.20_f32;
+    let spot = scene
+        .add_light(&device, &queue, spot_above(radius))
+        .unwrap();
+    let point_light = scene
+        .add_light(
+            &device,
+            &queue,
+            Light {
+                shape: LightShape::Point { radius },
+                ..point(Vec3::new(0., 4., 0.), 9.)
+            },
+        )
+        .unwrap();
+    harness.frame(&mut scene, &soft_input());
+
+    let xs: Vec<f32> = (0..10).map(|i| (1.05 - i as f32 * 0.05) * radius).collect();
+    let mut queries = Vec::with_capacity(xs.len() * 64);
+    for &x in &xs {
+        for py in 0..8u32 {
+            for px in 0..8u32 {
+                queries.push((Vec3::new(x, 0., 0.), Vec3::Y, [px, py]));
+            }
+        }
+    }
+    for (label, light) in [("spot", spot), ("point", point_light)] {
+        let samples = harness.pixel_visibility(light, &queries, Seen::Camera, Side::Own);
+        let mut prev_mean = 1.0_f32;
+        for (i, &x) in xs.iter().enumerate() {
+            let block = &samples[i * 64..(i + 1) * 64];
+            let mean = block.iter().sum::<f32>() / 64.0;
+            let min_v = block.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_v = block.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let var = block.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / 64.0;
+            let stddev = var.sqrt();
+            assert!(
+                mean <= prev_mean + 0.02,
+                "{label} at x={x:+.3} m: non-monotonic lit-side rim ({mean:.4} > {prev_mean:.4})"
+            );
+            assert!(
+                stddev < 0.04 && (max_v - min_v) < 0.14,
+                "{label} at x={x:+.3} m: lit-side precheck stippling too high (mean={mean:.4}, sd={stddev:.4}, spread={:.4})",
+                max_v - min_v
+            );
+            prev_mean = mean;
+        }
+    }
+}

@@ -96,6 +96,12 @@
 const DDGI_SELF_SHADOW_BIAS:f32=.3;
 // RTXGI's floor on a probe's trilinear weight along each axis.
 const DDGI_TRILINEAR_FLOOR:f32=.001;
+// Ties on or within float reconstruction noise of a probe plane step into the
+// cell on the receiver's front side (1e-3 of the cascade's least spacing, and
+// at least 64 f32 ULPs of the coordinates so the tie-break holds at any
+// distance from the render origin, far below the 0.1 m thin-wall bound).
+const DDGI_CELL_NORMAL_BIAS:f32=1e-3;
+const DDGI_CELL_ROUNDING_STEPS:f32=7.6293945e-6; // 64 * f32::EPSILON
 // The probes at the corners of a receiver's cell, which it blends.
 const DDGI_CELL_PROBES:u32=8u;
 // A cascade's share of a receiver `at` spacings from its first probe, of a
@@ -122,10 +128,11 @@ struct DdgiCascadeLight {
  sky_visibility:f32,
  weight:f32,
 }
-// Cascade `layer`'s light at `position` along `normal`, seen from `view`
-// (toward the viewer), `cells` spacings from its first probe. A `moving`
-// receiver, on a moving instance, weighs dormant probes too.
-fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,viewer:f32,moving:bool)->DdgiCascadeLight {
+// Cascade `layer`'s light at `position` along `normal` on a surface with
+// unmapped `geometry_normal`, seen from `view` (toward the viewer), `cells`
+// spacings from its first probe. A `moving` receiver, on a moving instance,
+// weighs dormant probes too.
+fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_normal:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,viewer:f32,moving:bool)->DdgiCascadeLight {
  let cascade=frame.dynamic_gi_cascades[layer];
  let origin=cascade.origin;
  let spacing=cascade.spacing;
@@ -133,10 +140,23 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,normal:vec3<f
  let last=vec3<f32>(probes-vec3(1u));
  // Every layer is the largest cascade's size.
  let size=vec2<f32>(textureDimensions(dynamic_gi_probes));
- // The receiver's cell, whose corners it blends: the first on an axis for
- // a receiver past its low face, and the last for one on or past its high
- // face, so the faces are alike.
- let base_grid_coord=vec3<u32>(clamp(floor(cells),vec3(0.),max(last-1.,vec3(0.))));
+ // The receiver's cell, whose corners it blends: ties on or within depth-
+ // reconstruction rounding of an interior probe plane step into the cell on
+ // the receiver's front side along `geometry_normal`, plus a small open-air
+ // nudge toward the viewer (clamped by `viewer` on short probe rays) and
+ // shading `normal` so 2-axis and 3-axis room corner seams step inside on
+ // every axis. Trilinear weights, backface and Chebyshev visibility stay at
+ // `position` so lighting never swims as the camera moves.
+ let min_spacing=min(spacing.x,min(spacing.y,spacing.z));
+ let max_coord=max(
+  max(abs(position.x),max(abs(position.y),abs(position.z))),
+  max(abs(origin.x),max(abs(origin.y),abs(origin.z))),
+ );
+ let cell_bias=max(DDGI_CELL_NORMAL_BIAS*min_spacing,DDGI_CELL_ROUNDING_STEPS*max(1.,max_coord));
+ let view_bias=select(.15*cell_bias,min(.15*cell_bias,.5*viewer),viewer>0.);
+ let cell_pos=position+geometry_normal*(.75*cell_bias)+view*view_bias+normal*(.10*cell_bias);
+ let cell_cells=(cell_pos-origin)/spacing;
+ let base_grid_coord=vec3<u32>(clamp(floor(cell_cells),vec3(0.),max(last-1.,vec3(0.))));
  // Taking the rest pose, as Wicked does.
  let reference_probe_pos=ddgi_probe_position_rest(base_grid_coord,origin,spacing);
  let alpha=saturate((position-reference_probe_pos)/spacing);
@@ -147,7 +167,7 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,normal:vec3<f
  // most: past it lies whatever the ray left, and a hit nearer a surface by
  // its probe than the bias would test the probes' visibility from behind
  // that surface, and take the light beyond it.
- let reach=.75*min(spacing.x,min(spacing.y,spacing.z))*DDGI_SELF_SHADOW_BIAS;
+ let reach=.75*min_spacing*DDGI_SELF_SHADOW_BIAS;
  let toward=select(.8*reach,min(.8*reach,viewer),viewer>0.);
  let bias=normal*(.2*reach)+view*toward;
  var sum_irradiance=vec3(0.);
@@ -231,7 +251,7 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,normal:vec3<f
 // own light and never from the sky's fallback. Any other receiver keeps its
 // fallback there. A `moving` receiver, on a moving instance, weighs dormant
 // probes too.
-fn dynamic_gi_irradiance(position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,viewer:f32,probe_hit:bool,moving:bool)->VolumeLight {
+fn dynamic_gi_irradiance(position:vec3<f32>,geometry_normal:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,viewer:f32,probe_hit:bool,moving:bool)->VolumeLight {
  var light=VolumeLight(vec3(0.),1.,0.);
  if (frame.flags&FRAME_DYNAMIC_GI)==0u {
   return light;
@@ -252,7 +272,7 @@ fn dynamic_gi_irradiance(position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,view
    continue;
   }
   reach+=(1.-reach)*share;
-  let lit=ddgi_cascade_light(layer,cells,position,normal,view,viewer,moving);
+  let lit=ddgi_cascade_light(layer,cells,position,geometry_normal,normal,view,viewer,moving);
   if lit.weight>0. {
    let take=left*share;
    irradiance+=lit.irradiance/lit.weight*take;

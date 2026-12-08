@@ -699,7 +699,7 @@ fn surface_indirect_diffuse(s:Surface,normal:vec3<f32>,probe_hit:bool,deferred:b
  }
  var dynamic_gi=VolumeLight(vec3(0.),1.,0.);
  if rest>0. {
-  dynamic_gi=dynamic_gi_irradiance(s.position,normal,s.view,s.viewer,probe_hit,s.moving);
+  dynamic_gi=dynamic_gi_irradiance(s.position,s.geometry_normal,normal,s.view,s.viewer,probe_hit,s.moving);
   dynamic_gi.share*=rest;
  }
  let fallback=rest-dynamic_gi.share;

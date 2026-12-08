@@ -808,7 +808,7 @@ fn the_volume_lights_receivers_below_charts_and_above_dynamic_gi_and_ambient_cub
   s.moving=moving[i];
   s.baked=lightmapped[i];
   let indirect=surface_indirect_diffuse(s,s.normal,false,false);
-  let dynamic_gi=dynamic_gi_irradiance(s.position,s.normal,s.view,0.,false,s.moving);
+  let dynamic_gi=dynamic_gi_irradiance(s.position,s.geometry_normal,s.normal,s.view,0.,false,s.moving);
   output[2u*i]=vec4(indirect.baked.r,indirect.field.r,indirect.dynamic_gi.r,indirect.dynamic_gi.a);
   output[2u*i+1u]=vec4(indirect.ambient,indirect.sky_visibility,dynamic_gi.sky_visibility,0.);
  }}"#,

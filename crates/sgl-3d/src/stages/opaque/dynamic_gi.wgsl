@@ -34,12 +34,14 @@ fn resolve(@builtin(global_invocation_id) id:vec3<u32>) {
   let uv=(vec2<f32>(id.xy)+.5)/vec2<f32>(size);
   let h=view.inverse_view_projection*vec4(uv*vec2(2.,-2.)+vec2(-1.,1.),z,1.);
   let world=h.xyz/h.w;
-  let base=gbuffer_base_normal(textureLoad(gi_normal,p,0));
+  let packed_normal=textureLoad(gi_normal,p,0);
+  let base=gbuffer_base_normal(packed_normal);
+  let geometry_normal=gbuffer_coat_normal(packed_normal);
   let occlusion=textureLoad(gi_ambient_occlusion,min(p,vec2<i32>(textureDimensions(gi_ambient_occlusion))-1),0);
   let normal=occlusion_bent_normal(occlusion,base);
   let backward=vec3(view.view[0].z,view.view[1].z,view.view[2].z);
   let v=pbr_view(world,view.eye,backward,projection_perspective(view.projection));
-  let gi=dynamic_gi_irradiance(world,normal,v,0.,false,false);
+  let gi=dynamic_gi_irradiance(world,geometry_normal,normal,v,0.,false,false);
   let rest=1.-gi.share;
   let scale=gbuffer_environment_scale(textureLoad(gi_anisotropy,p,0));
   light=vec4(gi.light*gi.share+frame_ambient(normal,scale)*rest,min(gi.sky_visibility*gi.share+rest,1.));

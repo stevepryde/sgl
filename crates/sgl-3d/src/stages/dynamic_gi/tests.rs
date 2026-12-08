@@ -185,7 +185,7 @@ fn sample(
         renderer,
         queries,
         &format!(
-            "{of}(dynamic_gi_irradiance(queries[id.x].position.xyz,normalize(queries[id.x].normal.xyz),normalize(queries[id.x].view.xyz),0.,false,{moving}))"
+            "{of}(dynamic_gi_irradiance(queries[id.x].position.xyz,normalize(queries[id.x].normal.xyz),normalize(queries[id.x].normal.xyz),normalize(queries[id.x].view.xyz),0.,false,{moving}))"
         ),
     )
 }

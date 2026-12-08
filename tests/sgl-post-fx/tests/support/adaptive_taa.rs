@@ -3019,3 +3019,153 @@ fn taa_adaptive_disocclusion_fast_path_and_gather_neighbor_rescue() {
         "fast-path interior pixel should keep settled resting history, got {i_px:?}"
     );
 }
+
+/// Guards T-35 coherent 5-tap '+' cross shading-change rejection on textured
+/// surfaces at rest: a 32x32 floor of 6x6 bright tiles (`HDR 1.40`) separated
+/// by 1 px dark grout lines (`HDR 0.45`) settles past the 12-frame hold, then
+/// undergoes a 5x light dropout (`Tile -> 0.28`, `Grout -> 0.09`) followed by
+/// rapid ON/OFF flickering, all with zero camera/object motion and constant
+/// depth. Without coherent envelope rejection, `local_span` suppresses
+/// `hull_outlier` on grout lines so grout stays near `~0.34` while tiles drop
+/// to `~0.29`, inverting the grout into a glowing grid. With T-35:
+/// 1. Every grout pixel stays strictly darker than every tile interior pixel
+///    on every single frame (zero contrast inversion).
+/// 2. Within 3 frames of the dim, both tile interior and grout converge within
+///    `0.03` SDR of their dimmed targets.
+#[test]
+fn taa_adaptive_textured_tile_and_dark_grout_dim_and_flicker_without_contrast_inversion() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let size = [32u32, 32u32];
+    let tile_base = 1.40f32;
+    let grout_base = 0.45f32;
+    let is_grout = |x: u32, y: u32| x.is_multiple_of(7) || y.is_multiple_of(7);
+    let make_floor = |scale: f32| {
+        let mut vals = Vec::with_capacity((size[0] * size[1] * 4) as usize);
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                let v = if is_grout(x, y) {
+                    grout_base * scale
+                } else {
+                    tile_base * scale
+                };
+                vals.extend_from_slice(&[v, v, v, 1.0]);
+            }
+        }
+        texels_sized(
+            &device,
+            &queue,
+            size,
+            wgpu::TextureFormat::Rgba16Float,
+            &half(&vals),
+        )
+    };
+    let lit_floor = make_floor(1.0);
+    let dim_floor = make_floor(0.20);
+    let motion_data: Vec<f32> = [0.0f32, 0.0, 0.0, 1.0]
+        .into_iter()
+        .cycle()
+        .take((size[0] * size[1] * 4) as usize)
+        .collect();
+    let motion = texels_sized(
+        &device,
+        &queue,
+        size,
+        wgpu::TextureFormat::Rgba32Float,
+        bytemuck::cast_slice(&motion_data),
+    );
+    let mut context = PostFXContext::new(&device, &queue, Default::default());
+    let mut taa = TemporalAntiAliasing::new(&device);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let const_depth = depth_sized(&device, &mut encoder, size, 0.5);
+    queue.submit([encoder.finish()]);
+
+    // 32 frames lit (settle well past 12-frame hold), 6 frames dim,
+    // 2 frames lit, 2 frames dim, 4 frames lit.
+    let schedule: Vec<bool> = (0..32)
+        .map(|_| true)
+        .chain((0..6).map(|_| false))
+        .chain((0..2).map(|_| true))
+        .chain((0..2).map(|_| false))
+        .chain((0..4).map(|_| true))
+        .collect();
+
+    let sdr = |v: f32| v / (1.0 + v);
+    let tile_interior = (10u32, 10u32);
+    let grout_h = (10u32, 14u32);
+    let grout_v = (14u32, 10u32);
+
+    let mut prev_cam = camera_sized(size, 0, [halton(2, 1), halton(3, 1)]);
+    for (frame, &is_lit) in schedule.iter().enumerate() {
+        let index = frame as u32;
+        let jitter = [halton(2, (index % 16) + 1), halton(3, (index % 16) + 1)];
+        let cam = camera_sized(size, index, jitter);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        context.prepare_resources(
+            &device,
+            &FrameDesc {
+                index,
+                width: size[0],
+                height: size[1],
+                output_width: size[0],
+                output_height: size[1],
+            },
+            post_fx_context::FeatureFlags::REVERSED_DEPTH,
+        );
+        taa.prepare_resources(&device, &mut encoder, &context, FULL_MODERN_TAA, 0);
+        context.execute(&mut RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            curr_depth_buffer_srv: &const_depth,
+            prev_depth_buffer_srv: &const_depth,
+            curr_camera: Some(&cam),
+            prev_camera: Some(&prev_cam),
+            camera_attribs_cb: None,
+            pass_timestamps: None,
+        });
+        taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
+            device: &device,
+            queue: &queue,
+            device_context: &mut encoder,
+            post_fx_context: &mut context,
+            color_buffer_srv: if is_lit { &lit_floor } else { &dim_floor },
+            depth_buffer_srv: &const_depth,
+            motion_vectors_srv: &motion,
+            responsive_masks: &[],
+            taa_attribs: &TemporalAntiAliasingAttribs {
+                temporal_stability_factor: 0.88,
+                ..Default::default()
+            },
+            accumulation_buffer_idx: 0,
+            pass_timestamps: None,
+        });
+        queue.submit([encoder.finish()]);
+        prev_cam = cam;
+
+        if frame >= 31 {
+            let out = read_rgba16f_sized(
+                &device,
+                &queue,
+                taa.get_accumulated_frame_srv(false, 0),
+                size,
+            );
+            let at = |(x, y): (u32, u32)| out[(y * size[0] + x) as usize][0];
+            let tile_v = at(tile_interior);
+            let grout_v_max = at(grout_h).max(at(grout_v));
+            assert!(
+                grout_v_max < tile_v,
+                "frame {frame} (lit={is_lit}): grout inverted brighter than tile ({grout_v_max:.4} >= {tile_v:.4})"
+            );
+            if frame == 35 {
+                let tile_err = (sdr(tile_v) - sdr(tile_base * 0.20)).abs();
+                let grout_err = (sdr(grout_v_max) - sdr(grout_base * 0.20)).abs();
+                assert!(
+                    tile_err < 0.03 && grout_err < 0.03,
+                    "3 frames after dim, tile ({tile_v:.4}, err={tile_err:.4}) and grout ({grout_v_max:.4}, err={grout_err:.4}) must both converge"
+                );
+            }
+        }
+    }
+}

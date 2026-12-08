@@ -3267,3 +3267,184 @@ fn material_override_flash_and_tint_resolve_at_rest(method: Antialiasing) {
     failures.assert();
 }
 every_method!(material_override_flash_and_tint_resolve_at_rest);
+
+/// Guards T-35 coherent 5-tap '+' cross shading-change rejection end to end in
+/// `sgl-3d`: a stationary camera views a high-contrast tiled wall (bright tiles
+/// separated by dark grout strips) lit by a `Scene::set_light` point light
+/// alongside an unlit silhouette card outside the light's range. After settling
+/// past `SETTLE + HOLD`, stepping the point light intensity down 10x and
+/// flickering it must:
+/// 1. Never invert dark grout strips brighter than adjacent tile interiors on
+///    any frame.
+/// 2. Keep the unlit silhouette card outside the light's range at resting TAA
+///    stability.
+#[test]
+fn a_flickering_light_over_a_high_contrast_floor_at_rest_never_inverts_grout_and_keeps_unlit_edges_still()
+ {
+    let Some(gpu) = gpu() else { return };
+    use sgl_3d::asset::{Asset, CpuMesh, Image as AssetImage, Material, MaterialTexture, Vertex};
+    use sgl_3d::{InstanceState, Light, LightShape, Mobility};
+
+    let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Taa, SKY);
+    rig.admit(0.0);
+    rig.admit(4.0);
+    rig.look(still(0));
+
+    // Build a 64x64 sRGB tile/grout texture: 8x8 texel tiles (bright 0.85) with
+    // 1-texel dark grout lines (0.25) mapped onto a lit diffuse quad on the left.
+    let tex_w = 64u32;
+    let mut rgba = Vec::with_capacity((tex_w * tex_w * 4) as usize);
+    for y in 0..tex_w {
+        for x in 0..tex_w {
+            let v: u8 = if x % 8 == 0 || y % 8 == 0 { 130 } else { 235 };
+            rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let quad = |x0: f32, x1: f32, y0: f32, y1: f32, z: f32| {
+        let v = |x, y, u, vv| Vertex {
+            position: [x, y, z],
+            normal: [0., 0., 1.],
+            uv: [u, vv],
+            uv1: [0.; 2],
+            color: [1.; 4],
+            tangent: [1., 0., 0., 1.],
+            lightmap_bounds: [0., 0., 1., 1.],
+            lightmap_uv: [0.; 2],
+        };
+        CpuMesh {
+            vertices: vec![
+                v(x0, y0, 0., 0.),
+                v(x1, y0, 1., 0.),
+                v(x1, y1, 1., 1.),
+                v(x0, y1, 0., 1.),
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            material: 0,
+            deformation: Default::default(),
+        }
+    };
+    let lit_asset = Asset {
+        meshes: vec![quad(-3.2, -0.2, -1.8, 1.8, -4.0)],
+        materials: vec![Material {
+            name: "tiled wall".into(),
+            base: [1.; 4],
+            base_texture: Some(MaterialTexture::new(0)),
+            metallic: 0.,
+            roughness: 0.9,
+            ..Default::default()
+        }],
+        images: vec![AssetImage::Rgba8(
+            ::image::RgbaImage::from_raw(tex_w, tex_w, rgba).expect("tile image"),
+        )],
+        rig: Default::default(),
+        ignored: Vec::new(),
+        lights: Default::default(),
+        instanced: Vec::new(),
+    };
+    let lit_model = rig
+        .scene
+        .add_asset(&rig.gpu.device, &rig.gpu.queue, lit_asset)
+        .unwrap()
+        .model;
+    rig.scene
+        .add_instance(
+            &rig.gpu.device,
+            &rig.gpu.queue,
+            InstanceState::new(lit_model),
+            Mobility::Static,
+        )
+        .unwrap();
+
+    // Unlit silhouette card on the right (outside the point light's range).
+    let sil_card = Shape::card(Vec2::new(1.2, 1.2), 0.0, CARD);
+    rig.add(&sil_card, Pose::at(Vec3::new(1.6, 0.0, -4.0)), 1);
+
+    let make_light = |intensity: f32| Light {
+        position: Vec3::new(-1.7, 0.0, -2.6),
+        shape: LightShape::Point { radius: 0.0 },
+        color: [1., 1., 1.],
+        intensity,
+        range: 3.0,
+        casts_shadow: false,
+        ..Default::default()
+    };
+    let light_id = rig
+        .scene
+        .add_light(&rig.gpu.device, &rig.gpu.queue, make_light(28.0))
+        .unwrap();
+
+    let mut frame = 0u32;
+    for _ in 0..(SETTLE + HOLD) {
+        rig.render(frame);
+        frame += 1;
+    }
+    let settled = rig.antialiased();
+    // Identify tile interior vs grout pixels inside the lit left quad from the
+    // settled bright frame (strictly inside the quad, clear of its border).
+    let mut lit_region: Vec<([u32; 2], f32)> = Vec::new();
+    for y in (VIEW.size[1] / 4)..(VIEW.size[1] * 3 / 4) {
+        for x in (VIEW.size[0] / 8)..(VIEW.size[0] * 3 / 8) {
+            lit_region.push(([x, y], settled.value([x, y])));
+        }
+    }
+    lit_region.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let grout_px: Vec<[u32; 2]> = lit_region[..lit_region.len() / 12]
+        .iter()
+        .map(|&(p, _)| p)
+        .collect();
+    let tile_px: Vec<[u32; 2]> = lit_region[lit_region.len() * 3 / 4..]
+        .iter()
+        .map(|&(p, _)| p)
+        .collect();
+    let mean_of = |img: &Image, pts: &[[u32; 2]]| -> f32 {
+        pts.iter().map(|&p| img.value(p)).sum::<f32>() / pts.len() as f32
+    };
+    let settled_grout = mean_of(&settled, &grout_px);
+    let settled_tile = mean_of(&settled, &tile_px);
+    assert!(
+        settled_tile > settled_grout * 1.6,
+        "fixture must distinguish tile ({settled_tile:.4}) from dark grout ({settled_grout:.4})"
+    );
+
+    // Sample silhouette pixels on the unlit right half to verify resting stability.
+    let right_pixels: Vec<[u32; 2]> = ((VIEW.size[1] / 3)..(VIEW.size[1] * 2 / 3))
+        .flat_map(|y| ((VIEW.size[0] * 5 / 8)..(VIEW.size[0] * 7 / 8)).map(move |x| [x, y]))
+        .collect();
+    let settled_right: Vec<f32> = right_pixels.iter().map(|&p| settled.value(p)).collect();
+
+    // Flicker schedule: 6 dim, 2 bright, 2 dim, 4 bright.
+    let schedule = [
+        2.5, 2.5, 2.5, 2.5, 2.5, 2.5, 28.0, 28.0, 2.5, 2.5, 28.0, 28.0, 28.0, 28.0,
+    ];
+    let mut max_right_drift = 0.0_f32;
+    for (step, &intensity) in schedule.iter().enumerate() {
+        rig.scene
+            .set_light(&rig.gpu.queue, light_id, make_light(intensity))
+            .unwrap();
+        rig.render(frame);
+        frame += 1;
+        let img = rig.antialiased();
+        let g = mean_of(&img, &grout_px);
+        let t = mean_of(&img, &tile_px);
+        assert!(
+            g < t,
+            "flicker step {step} (intensity={intensity}): grout inverted brighter than tile ({g:.4} >= {t:.4})"
+        );
+        if step == 5 {
+            assert!(
+                g < settled_grout * 0.35 && t < settled_tile * 0.35,
+                "after 6 dim frames, both grout ({g:.4} vs {settled_grout:.4}) and tile ({t:.4} vs {settled_tile:.4}) must dim together"
+            );
+        }
+        for (&p, &base) in right_pixels.iter().zip(&settled_right) {
+            max_right_drift = max_right_drift.max((sdr(img.value(p)) - sdr(base)).abs());
+        }
+    }
+    assert!(
+        max_right_drift < 0.03,
+        "unlit silhouette card outside the flickering light's range drifted by {max_right_drift:.4} in SDR"
+    );
+    let mut failures = Failures::default();
+    failures.bounded(&rig, "flickering light over tiled floor");
+    failures.assert();
+}

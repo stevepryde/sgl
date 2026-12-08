@@ -523,3 +523,132 @@ fn a_uniform_sky_lights_every_bent_normal_alike() {
     assert!(bent > 100, "ambient occlusion bent {bent} normals");
     assert!(most <= 1e-4, "the light departs from its mean by {most}");
 }
+
+/// A room whose six inward-facing single-sided walls lie directly on interior
+/// probe planes of a larger DDGI volume (so probes on the walls themselves
+/// become inactive and probes behind the walls are dormant void) must never
+/// drop out to pitch black when panning across the walls or 3-axis corners,
+/// under either deferred GI (depth-reconstructed `world`) or inline shading.
+#[test]
+fn panning_across_walls_coincident_with_interior_probe_planes_produces_no_black_dropouts() {
+    let Some(gpu) = gpu() else { return };
+    let lens = View {
+        size: [96, 72],
+        fov_y: 75f32.to_radians(),
+        near: 0.1,
+    };
+    // 5x5x5 volume, spacing 2 m, planes at -4, -2, 0, +2, +4 on every axis.
+    // Room walls lie strictly on interior planes -2 and +2; -4 and +4 are void.
+    let volume = about(Vec3::ZERO, 2.0, 5);
+    let mut rig = rig(&gpu, lens, Vec3::new(0.2, 0.1, 0.3), &[volume]);
+    for view in &mut rig.views {
+        view.settings.ambient_occlusion = settings::AmbientOcclusionQuality::High;
+        view.input.diffuse_environment.intensity = 0.;
+    }
+    // Six inward-facing single-sided walls at ±2 on X, Y, Z (CCW: right × up == normal).
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let faces = [
+        (Vec3::NEG_X, Vec3::Z, Vec3::Y),     // +X wall facing -X
+        (Vec3::X, Vec3::NEG_Z, Vec3::Y),     // -X wall facing +X
+        (Vec3::NEG_Y, Vec3::X, Vec3::Z),     // +Y ceiling facing -Y
+        (Vec3::Y, Vec3::X, Vec3::NEG_Z),     // -Y floor facing +Y
+        (Vec3::NEG_Z, Vec3::NEG_X, Vec3::Y), // +Z wall facing -Z
+        (Vec3::Z, Vec3::X, Vec3::Y),         // -Z wall facing +Z
+    ];
+    for (normal, right, up) in faces {
+        let first = vertices.len() as u32;
+        let centre = -normal * 2.0;
+        for (u, v) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
+            vertices.push(Vertex {
+                uv1: [0.; 2],
+                position: (centre + (right * u + up * v) * 2.0).to_array(),
+                normal: normal.to_array(),
+                uv: [(u + 1.) * 0.5, (v + 1.) * 0.5],
+                color: [1.; 4],
+                tangent: [right.x, right.y, right.z, 1.],
+                lightmap_bounds: [0., 0., 1., 1.],
+                lightmap_uv: [0.; 2],
+            });
+        }
+        indices.extend([0, 1, 2, 0, 2, 3].map(|c| first + c));
+    }
+    place(
+        &mut rig,
+        Asset {
+            meshes: vec![CpuMesh {
+                vertices,
+                indices,
+                material: 0,
+                deformation: Default::default(),
+            }],
+            materials: vec![Material {
+                name: "room walls".into(),
+                base: [ALBEDO, ALBEDO, ALBEDO, 1.],
+                metallic: 0.,
+                roughness: 1.,
+                ..Material::default()
+            }],
+            images: Vec::new(),
+            rig: Default::default(),
+            ignored: Vec::new(),
+            lights: Default::default(),
+            instanced: Vec::new(),
+        },
+    );
+    // Internal emissive cube lighting the room strictly via DDGI bounce.
+    place(
+        &mut rig,
+        slab_of(
+            Vec3::new(0., -1.3, 0.),
+            Vec3::splat(0.6),
+            Material {
+                name: "lamp".into(),
+                base: [1.; 4],
+                emissive: [18., 14., 10.],
+                roughness: 1.,
+                ..Material::default()
+            },
+        ),
+    );
+
+    let eye = Vec3::new(0.15, 0.25, 0.2);
+    let orient = |yaw_deg: f32| Pose {
+        position: eye,
+        yaw: yaw_deg.to_radians(),
+    };
+
+    rig.look(orient(0.));
+    let mut frame = 0u32;
+    for _ in 0..20 {
+        rig.render(frame);
+        frame += 1;
+    }
+
+    // Pan 360° across all walls (+Z, -Z, +X, -X), ceiling (+Y), and 3-axis corners.
+    let yaws = [0.0_f32, 22., 45., 90., 135., 180., 225., 270., 315.];
+    for &yaw in &yaws {
+        rig.look(orient(yaw));
+        rig.render(frame);
+        frame += 1;
+        let composite = rig.read(DiagnosticTarget::Composite);
+        let mut min_luma = f32::INFINITY;
+        let mut sum_luma = 0.0_f32;
+        let mut black_count = 0usize;
+        let total = (composite.size[0] * composite.size[1]) as usize;
+        for pixel in pixels(composite.size) {
+            let [r, g, b, _] = composite.at(pixel);
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            min_luma = min_luma.min(luma);
+            sum_luma += luma;
+            if luma < 1e-4 {
+                black_count += 1;
+            }
+        }
+        let mean_luma = sum_luma / total as f32;
+        assert!(
+            mean_luma > 0.05 && black_count == 0 && min_luma > mean_luma * 0.05,
+            "yaw={yaw}: deferred GI dropped out on probe-aligned wall (black={black_count}/{total}, min={min_luma:.5}, mean={mean_luma:.5})"
+        );
+    }
+}

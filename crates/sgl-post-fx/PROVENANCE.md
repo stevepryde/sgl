@@ -612,6 +612,14 @@ plus a coarse 32-pixel tile `neighborhood_motion` pass to clear vacated pixels.
   `taa_ycocg_hdr_impulse_energy_and_flat_chroma_stability`,
   `taa_adaptive_subpixel_sky_sliver_at_rest_does_not_disocclude`, and
   `taa_adaptive_single_frame_subpixel_miss_keeps_filament_box_and_departure_clears`.
+- Adds coherent 5-tap `+` cross SDR RGB envelope shift rejection (`T-35`) with
+  second-derivative-gated linear-ramp jitter compensation and signed two-frame
+  confirmation at rest (disjointly encoded in `ClosestMotion.z` as `[-2, -1)`
+  darkening / `[-3, -2)` brightening vs `[-1, 0)` `hull_outlier`), applying
+  `0.55` current-color contraction and `0.50` `Alpha` attenuation only where
+  local contrast suppressed `hull_outlier` so flickering lights and moving
+  shadows dim textured tile interiors and dark grout in lockstep without
+  contrast inversion (`taa_adaptive_textured_tile_and_dark_grout_dim_and_flicker_without_contrast_inversion`).
 
 ### TAA resolve performance optimization (#1030)
 

@@ -2583,3 +2583,63 @@ fn soft_pcss_early_outs_preserve_interiors_penumbra_tails_and_oblique_slopes() {
         );
     }
 }
+
+// Guards the regular-octagon soft-shadow pre-check and Hilbert-golden rotation
+// against diamond convex-hull anisotropy on directional shadows: under a 10°
+// sun with an edge 4 m above the floor (penumbra half-width ~ 0.35 m), every
+// individual pixel in a 16x16 rotation block across the outer penumbra tails
+// (u = ±0.72, ±0.80, ±0.90) must stay smooth (max - min < 0.10, stddev < 0.03),
+// with zero checkerboard early-out discontinuities.
+#[test]
+fn directional_soft_precheck_boundary_has_no_rotational_stipple() {
+    let Some(device) = test_support::device() else {
+        return;
+    };
+    let mut fixture = soft_fixture(device, true, 4.);
+    let half_width = 4.0 * 5.0_f32.to_radians().tan();
+    let input = sun_frame(Vec3::ZERO, 10.);
+
+    let (device, queue) = (&fixture.device, &fixture.queue);
+    let prepared = fixture.renderer.prepare_test_frame(
+        device,
+        queue,
+        &mut fixture.scene,
+        &input,
+        &fixture.settings,
+    );
+    let mut encoder = device.create_command_encoder(&Default::default());
+    fixture.renderer.encode_test_shadows(
+        device,
+        queue,
+        &mut encoder,
+        &fixture.scene,
+        &prepared,
+        None,
+    );
+    queue.submit([encoder.finish()]);
+
+    for u in [-0.90_f32, -0.80, -0.72, 0.72, 0.80, 0.90] {
+        let point = Vec3::new(u * half_width, SOFT_FLOOR, -SOFT_DEPTH);
+        let statement = format!(
+            "var mn = 1.; var mx = 0.; var sum = 0.; var sum2 = 0.;\n\
+             let p = vec3({:?},{:?},{:?});\n\
+             for (var y = 0u; y < 16u; y++) {{\n\
+              for (var x = 0u; x < 16u; x++) {{\n\
+               let v = directional_shadow_visibility(0u, p, vec3(0., 1., 0.), vec2(f32(x), f32(y)), SHADOW_RECEIVER_CAMERA);\n\
+               mn = min(mn, v); mx = max(mx, v); sum += v; sum2 += v * v;\n\
+              }}\n\
+             }}\n\
+             let mean = sum / 256.;\n\
+             let sd = sqrt(max(sum2 / 256. - mean * mean, 0.));\n\
+             output[0] = vec4(mean, mn, mx, sd);",
+            point.x, point.y, point.z
+        );
+        let stats = observe_shadow(device, queue, &fixture.renderer, &fixture.scene, &statement);
+        let (mean, mn, mx, sd) = (stats[0], stats[1], stats[2], stats[3]);
+        let spread = mx - mn;
+        assert!(
+            spread < 0.10 && sd < 0.03,
+            "u={u:+.2}: directional soft precheck rotational stipple too high (mean={mean:.4}, min={mn:.4}, max={mx:.4}, spread={spread:.4}, sd={sd:.4})"
+        );
+    }
+}

@@ -76,6 +76,16 @@ const TAA_ADAPTIVE_DEPTH_THRESHOLD = 0.001;
 const TAA_ADAPTIVE_HOLD_FRAMES = 12.0;
 const TAA_ADAPTIVE_DEPTH_FADE_START_PIXELS = 1.0;
 const TAA_ADAPTIVE_DEPTH_FADE_END_PIXELS = 2.0;
+// Coherent 5-tap '+' cross SDR RGB envelope shift rejection (T-35): rejects
+// stale history proportionally when both min and max of a pixel's 5-tap cross
+// shift in the same direction (flickering lights, moving shadows) while leaving
+// stationary silhouettes, sub-pixel wires/grout, and planar gradients untouched.
+const TAA_SHADING_CHANGE_ABS_FLOOR = 0.004;
+const TAA_SHADING_CHANGE_SCALE_FLOOR = 0.02;
+const TAA_SHADING_CHANGE_REL_LOW = 0.10;
+const TAA_SHADING_CHANGE_REL_HIGH = 0.40;
+const TAA_ADAPTIVE_SHADING_STRENGTH = 0.55;
+const TAA_ADAPTIVE_SHADING_REJECTION = 0.50;
 
 // Filament's minimum box half-width (taa.mat kMinBoxHalfWidth), applied to
 // YCoCg chroma axes (Co, Cg) so flat-chroma neighborhoods do not trigger
@@ -146,8 +156,12 @@ struct PixelStatistic
     // (equals the center sample when unjittered).
     Filtered: vec3<f32>,
     // 3x3 tonemapped RGB gamut bounds for deringing and YCoCg gamut clamping.
-    RGBMin:   vec3<f32>,
-    RGBMax:   vec3<f32>,
+    RGBMin:      vec3<f32>,
+    RGBMax:      vec3<f32>,
+    // Jitter-compensated 5-tap '+' cross tonemapped RGB bounds for coherent
+    // shading-change detection (T-35).
+    CrossRGBMin: vec3<f32>,
+    CrossRGBMax: vec3<f32>,
 }
 
 // PROVENANCE.md DFX-65: the depth buffer's 3x3 neighbourhood of a pixel,
@@ -524,10 +538,25 @@ fn ComputePixelStatisticYCoCgSDR(PixelCoord: vec2<i32>, ViewportDim: vec2<i32>, 
     let ReconstructedRGB = select(c11, FilteredSum / FilterWeightSum, FilterWeightSum > 1e-4);
     let DeringedRGB = clamp(ReconstructedRGB, RGBMin, RGBMax);
 
+    let RawCrossMin = min(c11, min(min(c10, c01), min(c21, c12)));
+    let RawCrossMax = max(c11, max(max(c10, c01), max(c21, c12)));
+    let CrossSpan = RawCrossMax - RawCrossMin;
+    // Apply linear-ramp jitter compensation only where the 1D profile is
+    // actually linear (small second derivative); on a step edge or ridge the
+    // raw 5-tap min/max envelope is already jitter-invariant and shifting it
+    // would introduce a false coherent drop/rise.
+    let lin_x = saturate(vec3<f32>(1.0) - abs(2.0 * c11 - c01 - c21) / max(abs(c21 - c01), vec3<f32>(1e-4)));
+    let lin_y = saturate(vec3<f32>(1.0) - abs(2.0 * c11 - c10 - c12) / max(abs(c12 - c10), vec3<f32>(1e-4)));
+    let GradX = 0.5 * (c21 - c01) * lin_x;
+    let GradY = 0.5 * (c12 - c10) * lin_y;
+    let JitterShift = clamp(GradX * JitterPx.x + GradY * JitterPx.y, -0.5 * CrossSpan, 0.5 * CrossSpan);
+
     var Desc: PixelStatistic;
     Desc.Filtered = RGBToYCoCg(DeringedRGB);
     Desc.RGBMin = RGBMin;
     Desc.RGBMax = RGBMax;
+    Desc.CrossRGBMin = RawCrossMin + JitterShift;
+    Desc.CrossRGBMax = RawCrossMax + JitterShift;
     Desc.Min = mix(CrossMin, BoxMin, 0.5);
     Desc.Max = mix(CrossMax, BoxMax, 0.5);
     Desc.Mean = M1 * invWeightSum;
@@ -862,7 +891,17 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let disocclusion = AdaptiveDisocclusion(PixelCoord, PrevPosition, motion_pixels, Depths, ClosestMotion4.zw, ViewportDim, InvSize);
     let previous_holds = PrevMotionAndHolds.zw;
     let prev_hold = max(previous_holds.x, 0.0);
-    let prev_hull_outlier = max(-previous_holds.x, 0.0);
+    // Pending confirmation encoded in ClosestMotion.z when hold == 0:
+    //   [-1.0,  0.0): hull_outlier only (f16-floor sensitive; never arms shading)
+    //   [-2.0, -1.0): coherent shading darkening (-1.0 - shading_down)
+    //   [-3.0, -2.0): coherent shading brightening (-2.0 - shading_up)
+    let prev_hull_outlier = select(
+        0.0,
+        select(1.0, clamp(-previous_holds.x, 0.0, 1.0), previous_holds.x >= -1.0),
+        previous_holds.x < 0.0,
+    );
+    let prev_shading_down = select(0.0, clamp(-(previous_holds.x + 1.0), 0.0, 1.0), previous_holds.x < -1.0 && previous_holds.x >= -2.0);
+    let prev_shading_up = select(0.0, clamp(-(previous_holds.x + 2.0), 0.0, 1.0), previous_holds.x < -2.0);
     // Preserve continuous confidence: an arbitrarily small f32 depth
     // residual must not become a full twelve-frame recovery event.
     var hold = max(max(prev_hold - 1.0, 0.0), disocclusion * TAA_ADAPTIVE_HOLD_FRAMES);
@@ -888,19 +927,67 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let strength = max(max(motion_amount, hold / TAA_ADAPTIVE_HOLD_FRAMES), responsive_strength);
     let box_strength = max(mix(TAA_ADAPTIVE_BOX_STRENGTH, 1.0, strength), disocclusion);
     let alpha_strength = max(mix(TAA_ADAPTIVE_ALPHA_STRENGTH, 1.0, strength), disocclusion);
+
     let PrevRGB = YCoCgToRGB(YCoCgSDRPrevColor);
+    // Coherent 5-tap '+' cross SDR RGB envelope shift (T-35): detects lighting
+    // flickers and moving shadows on textured/high-contrast pixels (such as
+    // dark tile grout whose 3x3 span suppresses hull_outlier) without falsely
+    // tripping on stationary silhouettes, sub-pixel wires, or linear ramps.
+    let HistCenter = select(ClampScreenCoord(vec2<i32>(PrevPosition), ViewportDim), PixelCoord, IsStill);
+    let hx0 = max(HistCenter.x - 1, 0);
+    let hx1 = HistCenter.x;
+    let hx2 = min(HistCenter.x + 1, ViewportDim.x - 1);
+    let hy0 = max(HistCenter.y - 1, 0);
+    let hy1 = HistCenter.y;
+    let hy2 = min(HistCenter.y + 1, ViewportDim.y - 1);
+    let p10 = HDRToSDR(clamp(textureLoad(g_TexturePrevColor, vec2<i32>(hx1, hy0), 0).rgb, vec3<f32>(0.0), vec3<f32>(HALF_MAX)));
+    let p01 = HDRToSDR(clamp(textureLoad(g_TexturePrevColor, vec2<i32>(hx0, hy1), 0).rgb, vec3<f32>(0.0), vec3<f32>(HALF_MAX)));
+    let p21 = HDRToSDR(clamp(textureLoad(g_TexturePrevColor, vec2<i32>(hx2, hy1), 0).rgb, vec3<f32>(0.0), vec3<f32>(HALF_MAX)));
+    let p12 = HDRToSDR(clamp(textureLoad(g_TexturePrevColor, vec2<i32>(hx1, hy2), 0).rgb, vec3<f32>(0.0), vec3<f32>(HALF_MAX)));
+    let PrevCrossMin = min(PrevRGB, min(min(p10, p01), min(p21, p12)));
+    let PrevCrossMax = max(PrevRGB, max(max(p10, p01), max(p21, p12)));
+    let min_scale = max(max(PrevCrossMin, PixelStat.CrossRGBMin), vec3<f32>(TAA_SHADING_CHANGE_SCALE_FLOOR));
+    let max_scale = max(max(PrevCrossMax, PixelStat.CrossRGBMax), vec3<f32>(TAA_SHADING_CHANGE_SCALE_FLOOR));
+    let rel_drop_min = max(vec3<f32>(0.0), PrevCrossMin - PixelStat.CrossRGBMin - vec3<f32>(TAA_SHADING_CHANGE_ABS_FLOOR)) / min_scale;
+    let rel_drop_max = max(vec3<f32>(0.0), PrevCrossMax - PixelStat.CrossRGBMax - vec3<f32>(TAA_SHADING_CHANGE_ABS_FLOOR)) / max_scale;
+    let rel_drop_vec = min(rel_drop_min, rel_drop_max);
+    let rel_drop = max(rel_drop_vec.r, max(rel_drop_vec.g, rel_drop_vec.b));
+    let rel_rise_min = max(vec3<f32>(0.0), PixelStat.CrossRGBMin - PrevCrossMin - vec3<f32>(TAA_SHADING_CHANGE_ABS_FLOOR)) / min_scale;
+    let rel_rise_max = max(vec3<f32>(0.0), PixelStat.CrossRGBMax - PrevCrossMax - vec3<f32>(TAA_SHADING_CHANGE_ABS_FLOOR)) / max_scale;
+    let rel_rise_vec = min(rel_rise_min, rel_rise_max);
+    let rel_rise = max(rel_rise_vec.r, max(rel_rise_vec.g, rel_rise_vec.b));
+    let shading_down = smoothstep(TAA_SHADING_CHANGE_REL_LOW, TAA_SHADING_CHANGE_REL_HIGH, rel_drop);
+    let shading_up = smoothstep(TAA_SHADING_CHANGE_REL_LOW, TAA_SHADING_CHANGE_REL_HIGH, rel_rise);
+
     let HullRGB = clamp(PrevRGB, PixelStat.RGBMin, PixelStat.RGBMax);
     let hull_overshoot = length(PrevRGB - HullRGB);
     let local_span = length(PixelStat.RGBMax - PixelStat.RGBMin);
     let hull_span = local_span * TAA_ADAPTIVE_HULL_SPAN_SCALE;
     let hull_outlier = smoothstep(hull_span + TAA_ADAPTIVE_HULL_MARGIN_LOW, hull_span + TAA_ADAPTIVE_HULL_MARGIN_HIGH, hull_overshoot);
     let confirmed_outlier = select(min(prev_hull_outlier, hull_outlier), hull_outlier, hold > 0.0);
+    let confirmed_shading = select(
+        max(min(prev_shading_down, shading_down), min(prev_shading_up, shading_up)),
+        max(shading_down, shading_up),
+        hold > 0.0 || marked,
+    );
+    // Apply coherent shading pull only where local contrast suppressed
+    // hull_outlier so flat regions keep exact D-151/D-159 behavior while dark
+    // grout and textured edges track smooth tiles in lockstep.
+    let shading_residual = max(confirmed_shading - confirmed_outlier, 0.0);
     let hull_history = mix(YCoCgSDRPrevColor, RGBToYCoCg(HullRGB), confirmed_outlier * TAA_ADAPTIVE_HULL_STRENGTH);
-    let history = mix(hull_history, YCoCgSDRClampedColor, box_strength);
+    let boxed_history = mix(hull_history, YCoCgSDRClampedColor, box_strength);
+    let history = mix(boxed_history, YCoCgSDRCurrColor, shading_residual * TAA_ADAPTIVE_SHADING_STRENGTH);
     let current_weight = (1.0 - g_TAAAttribs.TemporalStabilityFactor) * alpha_strength;
-    let Alpha = min(RGBHDRPrevColor.a, max(1.0 - current_weight - MotionDiffRejection, 0.0)) * (1.0 - disocclusion);
+    let rejection = max(disocclusion, shading_residual * TAA_ADAPTIVE_SHADING_REJECTION);
+    let Alpha = min(RGBHDRPrevColor.a, max(1.0 - current_weight - MotionDiffRejection, 0.0)) * (1.0 - rejection);
     let output = SDRToHDR(YCoCgToRGB(mix(YCoCgSDRCurrColor, history, Alpha)));
-    let stored_hold = select(-hull_outlier, hold, hold > 0.0);
+    var pending_code = -hull_outlier;
+    if shading_down >= shading_up && shading_down > 0.0 {
+        pending_code = -1.0 - shading_down;
+    } else if shading_up > 0.0 {
+        pending_code = -2.0 - shading_up;
+    }
+    let stored_hold = select(pending_code, hold, hold > 0.0);
     return PSOutput(vec4<f32>(output, ComputeCorrectedAlpha(Alpha, false)), vec4<f32>(ClosestMotion, stored_hold, mask_hold));
 #else
     var DepthFactor = 1.0;

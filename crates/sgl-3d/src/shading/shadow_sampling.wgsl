@@ -214,12 +214,36 @@ fn map(min1:f32,max1:f32,min2:f32,max2:f32,value:f32)->f32 {
  return min2+(value-min1)*(max2-min2)/(max1-min1);
 }
 
-// Creates a frame-independent per-pixel rotation matrix using static spatial
-// interleaved gradient noise (constant frame 1u, never `frame.frame_count`).
-//
-// See: https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/
+// Creates a frame-independent per-pixel rotation matrix using a zero-texture
+// 64x64 Hilbert curve + 1D golden-ratio sequence (D-152), avoiding the
+// period-15 diagonal phase seams and checkerboard correlation of static IGN
+// while keeping stationary shadows completely frame-independent (D-149).
+const SHADOW_HILBERT_BITS:u32=6u;
+const SHADOW_GOLDEN_STEP:u32=0x9E3779B9u;
+fn shadow_hilbert_index(p:vec2<u32>)->u32 {
+ var x=p.x&63u;
+ var y=p.y&63u;
+ var d=0u;
+ for(var i=0u;i<SHADOW_HILBERT_BITS;i++) {
+  let s=32u>>i;
+  let rx=u32((x&s)!=0u);
+  let ry=u32((y&s)!=0u);
+  d+=s*s*((3u*rx)^ry);
+  if ry==0u {
+   if rx==1u {
+    x=63u-x;
+    y=63u-y;
+   }
+   let tmp=x;
+   x=y;
+   y=tmp;
+  }
+ }
+ return d;
+}
 fn random_rotation_matrix(pixel:vec2<f32>)->mat2x2<f32> {
- let random_angle=2.0*3.141592653589793*interleaved_gradient_noise(pixel,1u);
+ let h=shadow_hilbert_index(vec2<u32>(max(pixel,vec2(0.))))*SHADOW_GOLDEN_STEP;
+ let random_angle=6.283185307179586*(f32(h>>8u)*(1.0/16777216.0));
  let m=vec2(sin(random_angle),cos(random_angle));
  return mat2x2(
   m.y,-m.x,
@@ -240,19 +264,41 @@ fn calculate_uv_offset_scale_jimenez_fourteen(shadow_map:texture_depth_2d_array,
  return calculate_uv_offset_scale_jimenez_fourteen_sized(vec2<f32>(textureDimensions(shadow_map)),texel_size,blur_size);
 }
 
-// The 16-tap Vogel disc, turned by `rotation_matrix` (static spatial IGN,
-// never per frame), its unit offsets `uv_offset_scale` long in UV, each tap
-// compared at the depth the receiver's plane has there (`slope`,
-// receiver_plane_depth). Loop bound SOFT_SHADOW_TAPS is a compile-time
-// constant (AR-12).
-fn sample_shadow_map_vogel_rotated(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,slope:vec2<f32>,array_index:i32,bounds:vec4<f32>,rotation_matrix:mat2x2<f32>,uv_offset_scale:vec2<f32>)->f32 {
+// Wide-penumbra antipodal Vogel expansion thresholds (in shadow-map texels):
+// tight contact shadows (<= 6 texels) run 16 taps at zero extra cost; wider
+// penumbrae fade smoothly into the 16 antipodal taps (32 area-uniform taps
+// total) across 6..12 texels, halving quantization steps without a contour.
+const SOFT_SHADOW_WIDE_START_TEXELS:f32=6.0;
+const SOFT_SHADOW_WIDE_FULL_TEXELS:f32=12.0;
+
+// The 16-tap Vogel disc (expanding smoothly to 32 antipodal taps when the
+// filter radius exceeds SOFT_SHADOW_WIDE_START_TEXELS), turned by
+// `rotation_matrix` (frame-independent Hilbert-golden blue noise), its unit
+// offsets `uv_offset_scale` long in UV, each tap compared at the depth the
+// receiver's plane has there (`slope`, receiver_plane_depth). Loop bound
+// SOFT_SHADOW_TAPS is a compile-time constant (AR-12).
+fn sample_shadow_map_vogel_rotated_sized(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,slope:vec2<f32>,array_index:i32,bounds:vec4<f32>,rotation_matrix:mat2x2<f32>,uv_offset_scale:vec2<f32>,shadow_map_size:vec2<f32>)->f32 {
  let scaled=mat2x2(rotation_matrix[0]*uv_offset_scale,rotation_matrix[1]*uv_offset_scale);
  var sum=0.0;
  for(var tap=0u;tap<SOFT_SHADOW_TAPS;tap++) {
   let sample_offset=scaled*vogel_offset(tap);
   sum+=sample_shadow_map_plane(shadow_map,comparison,light_local,sample_offset,depth,slope,array_index,bounds);
  }
+ let radius_texels=max(uv_offset_scale.x*shadow_map_size.x,uv_offset_scale.y*shadow_map_size.y);
+ if radius_texels>SOFT_SHADOW_WIDE_START_TEXELS {
+  let w_wide=smoothstep(SOFT_SHADOW_WIDE_START_TEXELS,SOFT_SHADOW_WIDE_FULL_TEXELS,radius_texels);
+  var sum_wide=0.0;
+  for(var tap=0u;tap<SOFT_SHADOW_TAPS;tap++) {
+   let sample_offset=-(scaled*vogel_offset(tap));
+   sum_wide+=sample_shadow_map_plane(shadow_map,comparison,light_local,sample_offset,depth,slope,array_index,bounds);
+  }
+  return (sum+w_wide*sum_wide)/(f32(SOFT_SHADOW_TAPS)*(1.0+w_wide));
+ }
  return sum/f32(SOFT_SHADOW_TAPS);
+}
+
+fn sample_shadow_map_vogel_rotated(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,slope:vec2<f32>,array_index:i32,bounds:vec4<f32>,rotation_matrix:mat2x2<f32>,uv_offset_scale:vec2<f32>)->f32 {
+ return sample_shadow_map_vogel_rotated_sized(shadow_map,comparison,light_local,depth,slope,array_index,bounds,rotation_matrix,uv_offset_scale,vec2<f32>(textureDimensions(shadow_map)));
 }
 
 fn sample_shadow_map_vogel(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,slope:vec2<f32>,array_index:i32,bounds:vec4<f32>,frag_coord_xy:vec2<f32>,uv_offset_scale:vec2<f32>)->f32 {
@@ -271,8 +317,8 @@ fn sample_shadow_map(shadow_map:texture_depth_2d_array,comparison:sampler_compar
 // The soft filter's rule (contact-hardening PCSS with a fixed-kernel floor):
 // within `fixed` (including zero penumbra when no blocker is found), take
 // Castano '13's static Gaussian kernel; above it, take the frame-independent
-// 16-tap Vogel disc at `soft_shadow_radius(fixed, penumbra)` along the
-// receiver's plane (`slope`).
+// Vogel disc at `soft_shadow_radius(fixed, penumbra)` along the receiver's
+// plane (`slope`).
 fn sample_shadow_map_soft_sized(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,slope:vec2<f32>,array_index:i32,bounds:vec4<f32>,rotation_matrix:mat2x2<f32>,fixed:vec2<f32>,penumbra:vec2<f32>,shadow_map_size:vec2<f32>,inv_shadow_map_size:vec2<f32>)->f32 {
  if frame.shadow_softness<=0.0 {
   return sample_shadow_map_hardware(shadow_map,comparison,light_local,depth,array_index,bounds);
@@ -280,7 +326,7 @@ fn sample_shadow_map_soft_sized(shadow_map:texture_depth_2d_array,comparison:sam
  if all(penumbra<=fixed) {
   return sample_shadow_map_castano_thirteen_sized(shadow_map,comparison,light_local,depth,array_index,bounds,shadow_map_size,inv_shadow_map_size);
  }
- return sample_shadow_map_vogel_rotated(shadow_map,comparison,light_local,depth,slope,array_index,bounds,rotation_matrix,soft_shadow_radius(fixed,penumbra));
+ return sample_shadow_map_vogel_rotated_sized(shadow_map,comparison,light_local,depth,slope,array_index,bounds,rotation_matrix,soft_shadow_radius(fixed,penumbra),shadow_map_size);
 }
 
 fn sample_shadow_map_soft(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,slope:vec2<f32>,array_index:i32,bounds:vec4<f32>,frag_coord_xy:vec2<f32>,texel_size:f32,penumbra:vec2<f32>)->f32 {
@@ -379,15 +425,16 @@ fn sample_shadow_map_plane_blocker(shadow_map:texture_depth_2d_array,comparison:
  return textureSampleCompareLevel(shadow_map,comparison,sample_uv,array_index,max(depth,receiver_plane_depth(depth,slope,sample_uv-light_local)));
 }
 
-// Dual-ring hardware 2x2 PCF pre-check across the search disc (up to 9 taps =
-// 36 texels, rotated by static spatial IGN): checks center plus four orthogonal
-// outer taps at SOFT_SHADOW_OUTER_PROBE; if those five agree, checks four
-// diagonal mid-ring taps at SOFT_SHADOW_INNER_PROBE so thin casters and small
-// light gaps inside the disc are not missed. Returns +1.0 when all 36 texels
-// are lit, -1.0 when all 36 are occluded, and 0.0 on any boundary that needs
-// the full 16-tap blocker search and Vogel PCF filter.
-const SOFT_SHADOW_OUTER_PROBE:f32=0.92;
-const SOFT_SHADOW_INNER_DIAG:f32=0.33941125; // 0.48 * sqrt(0.5)
+// Regular-octagon hardware 2x2 PCF pre-check across the search disc (up to 9
+// taps = 36 texels, rotated by Hilbert-golden blue noise): checks center plus
+// four cardinal outer taps at SOFT_SHADOW_OUTER_PROBE; if those five agree,
+// checks four diagonal outer taps at the same circumradius (inradius
+// 0.985 * cos(22.5 deg) = 0.910 * search, matching the Vogel disc's 0.984
+// outer tap without diamond convex-hull anisotropy). Returns +1.0 when all 36
+// texels are lit, -1.0 when all 36 are occluded, and 0.0 on any boundary that
+// needs the full 16-tap blocker search and Vogel PCF filter.
+const SOFT_SHADOW_OUTER_PROBE:f32=0.985;
+const SOFT_SHADOW_OUTER_DIAG:f32=0.69650018; // 0.985 * sqrt(0.5)
 fn shadow_soft_precheck(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,slope:vec2<f32>,array_index:i32,bounds:vec4<f32>,rotation:mat2x2<f32>,search:vec2<f32>)->f32 {
  let r0=rotation[0]*(SOFT_SHADOW_OUTER_PROBE*search);
  let r1=rotation[1]*(SOFT_SHADOW_OUTER_PROBE*search);
@@ -399,16 +446,16 @@ fn shadow_soft_precheck(shadow_map:texture_depth_2d_array,comparison:sampler_com
  if sum>0.0 && sum<5.0 {
   return 0.0;
  }
- let d0=(rotation[0]+rotation[1])*(SOFT_SHADOW_INNER_DIAG*search);
- let d1=(rotation[0]-rotation[1])*(SOFT_SHADOW_INNER_DIAG*search);
- var inner=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,d0,depth,slope,array_index,bounds);
- inner+=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,-d0,depth,slope,array_index,bounds);
- inner+=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,d1,depth,slope,array_index,bounds);
- inner+=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,-d1,depth,slope,array_index,bounds);
- if sum>=5.0 && inner>=4.0 {
+ let d0=(rotation[0]+rotation[1])*(SOFT_SHADOW_OUTER_DIAG*search);
+ let d1=(rotation[0]-rotation[1])*(SOFT_SHADOW_OUTER_DIAG*search);
+ var diag=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,d0,depth,slope,array_index,bounds);
+ diag+=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,-d0,depth,slope,array_index,bounds);
+ diag+=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,d1,depth,slope,array_index,bounds);
+ diag+=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,-d1,depth,slope,array_index,bounds);
+ if sum>=5.0 && diag>=4.0 {
   return 1.0;
  }
- if sum<=0.0 && inner<=0.0 {
+ if sum<=0.0 && diag<=0.0 {
   return -1.0;
  }
  return 0.0;

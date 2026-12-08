@@ -909,7 +909,8 @@ pixel's motion hold is set to 12.
 - **Rule.** Each pixel's strength is the largest of its motion amount (T-24), its motion
   hold over 12 (T-19) and its mask strength (T-25). Box strength is
   `max(mix(0.1, 1, s), disocclusion)` (with T-13's contrast-gated `0.50` outer-hull clamp for
-  vacated background), alpha strength `max(mix(0.3, 1, s), disocclusion)`
+  vacated background and T-35's coherent 5-tap cross shading-change pull for textured
+  lighting changes), alpha strength `max(mix(0.3, 1, s), disocclusion)`
   and current weight `0.12 × alpha strength`. Every other adaptive rule acts through it.
 - **Raised by.** The rules that feed it.
 - **Stays triggered while.** Any of its inputs does.
@@ -1037,6 +1038,37 @@ pixel's motion hold is set to 12.
 - **Guard.** `taa_adaptive_a_whole_disocclusion_restarts_the_running_mean`,
   `taa_adaptive_a_partial_disocclusion_scales_the_history_kept_once`
   (`tests/sgl-post-fx/tests/support/adaptive_taa.rs`); and as T-17.
+- **Status.** Rule.
+
+#### T-35 Coherent shading-change rejection
+
+- **Rule.** Each adaptive resolve compares the pixel's 5-tap `+` cross SDR RGB min/max
+  envelope in the current frame (with second-derivative-gated linear-ramp jitter
+  compensation so hard step edges and ridges are never shifted) against the previous
+  frame's 5-tap `+` cross SDR RGB min/max envelope around the reprojected history pixel.
+  When both `min` and `max` of the cross shift in the same direction by more than
+  `0.004` SDR and `10%..40%` relative to `max(prev, curr, 0.02)` (separately for
+  darkening and brightening), the resolve sets `shading_down` / `shading_up` in `[0, 1]`.
+  At rest (`hold == 0` and unmarked), confirmation requires two consecutive frames of
+  the same sign (encoded in `ClosestMotion.z` as `[-2, -1)` for darkening and `[-3, -2)`
+  for brightening, disjoint from `[-1, 0)` `hull_outlier` so binary16 rounding never arms
+  shading rejection); during an active hold or on marked pixels confirmation is immediate.
+  Where local texture contrast suppressed `hull_outlier` (`residual = max(confirmed_shading
+  − confirmed_outlier, 0)`), history is pulled toward the reconstructed current pixel by
+  `0.55 × residual` and temporal weight `Alpha` is scaled by `1 − 0.50 × residual`. Scope:
+  per pixel; does not arm the 12-frame hold.
+- **Raised by.** Sudden local illumination changes (flickering lights, moving shadows)
+  across textured or high-contrast surfaces (e.g. bright tiles with dark mortar grout).
+- **Stays triggered while.** Both min and max of the pixel's 5-tap cross keep shifting in
+  the same direction by more than 10% relative; stationary silhouettes, sub-pixel wires,
+  grout lines under steady light, and linear ramps have `0` shift.
+- **Source.** SGL's own, complementing D-151's contrast-gated outer-hull clamp.
+  Code: `TAA_ComputeTemporalAccumulation.wgsl` (`ComputePixelStatisticYCoCgSDR`,
+  `ComputeTemporalAccumulationPS`).
+- **Guard.** `taa_adaptive_textured_tile_and_dark_grout_dim_and_flicker_without_contrast_inversion`
+  (`tests/sgl-post-fx/tests/support/adaptive_taa.rs`);
+  `a_flickering_light_over_a_high_contrast_floor_at_rest_never_inverts_grout_and_keeps_unlit_edges_still`
+  (`tests/sgl-3d/tests/scenario_temporal_antialiasing.rs`).
 - **Status.** Rule.
 
 ### Recovery hold

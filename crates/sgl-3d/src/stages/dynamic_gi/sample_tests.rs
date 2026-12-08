@@ -223,11 +223,11 @@ pub(super) fn sample_stack(
 @group(0) @binding(0) var<uniform> frame:Frame;
 @group(0) @binding(1) var dynamic_gi_probes:texture_2d_array<f32>;
 @group(0) @binding(2) var baked_sampler:sampler;
-struct Query {{ position:vec4<f32>, normal:vec4<f32>, view:vec4<f32>, answer:vec4<f32> }}
+struct Query {{ position:vec4<f32>, geometry_normal:vec4<f32>, normal:vec4<f32>, view:vec4<f32>, answer:vec4<f32> }}
 @group(0) @binding(3) var<storage,read_write> queries:array<Query>;
 @compute @workgroup_size(1) fn observe(@builtin(global_invocation_id) id:vec3<u32>) {{
  let query=queries[id.x];
- let light=dynamic_gi_irradiance(query.position.xyz,query.normal.xyz,query.view.xyz,0.,query.normal.w>0.,query.position.w>0.);
+ let light=dynamic_gi_irradiance(query.position.xyz,query.geometry_normal.xyz,query.normal.xyz,query.view.xyz,0.,query.normal.w>0.,query.position.w>0.);
  queries[id.x].answer=vec4(light.light.g,light.sky_visibility,light.share,0.);
 }}
 "#,
@@ -273,6 +273,7 @@ struct Query {{ position:vec4<f32>, normal:vec4<f32>, view:vec4<f32>, answer:vec
                     .position
                     .extend(f32::from(u8::from(receiver.moving)))
                     .to_array(),
+                receiver.normal.extend(0.).to_array(),
                 receiver
                     .normal
                     .extend(f32::from(u8::from(receiver.probe_hit)))
@@ -322,11 +323,11 @@ struct Query {{ position:vec4<f32>, normal:vec4<f32>, view:vec4<f32>, answer:vec
     let words = test_support::read_words(&device, &queue, &queries);
     Some(
         words
-            .chunks_exact(16)
+            .chunks_exact(20)
             .map(|query| Sample {
-                light: f32::from_bits(query[12]),
-                sky: f32::from_bits(query[13]),
-                share: f32::from_bits(query[14]),
+                light: f32::from_bits(query[16]),
+                sky: f32::from_bits(query[17]),
+                share: f32::from_bits(query[18]),
             })
             .collect(),
     )
@@ -623,5 +624,246 @@ fn a_probe_at_the_receivers_visibility_point_is_seen() {
         &receivers,
         &[1.],
         "the one probe that lights is at the visibility point",
+    );
+}
+
+/// A static wall, ceiling, or 2-axis/3-axis room corner sitting on an interior
+/// probe lattice plane (`k = 1` facing `+Z`, or `k = 2` facing `-Z`) with only
+/// dormant/unlit void probes behind it and unlit probes on the wall plane itself
+/// must deterministically step into its interior cell across floating-point
+/// depth-reconstruction jitter (`±1e-6` cells) and even under a 75° tilted
+/// normal map / bent normal (so deferred and inline GI never crawl with
+/// `(0, 0, 0)` dropouts as the camera pans).
+#[test]
+fn a_wall_on_an_interior_lattice_plane_with_void_behind_it_takes_its_interior_cell_across_float_jitter()
+ {
+    let (device, queue) = match test_support::device() {
+        Some(gpu) => gpu,
+        None => return,
+    };
+    let placement = ProbePlacement {
+        volume: DynamicGiVolume {
+            origin: ORIGIN,
+            spacing: SPACING,
+            probes: PROBES,
+        },
+        scroll: [0; 3],
+        fade: Vec3::ZERO,
+    };
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("dynamic GI plane tie-break"),
+        source: wgpu::ShaderSource::Wgsl(
+            format!(
+                r#"{library}
+@group(0) @binding(0) var<uniform> frame:Frame;
+@group(0) @binding(1) var dynamic_gi_probes:texture_2d_array<f32>;
+@group(0) @binding(2) var baked_sampler:sampler;
+struct Query {{ position:vec4<f32>, geometry_normal:vec4<f32>, normal:vec4<f32>, view:vec4<f32>, answer:vec4<f32> }}
+@group(0) @binding(3) var<storage,read_write> queries:array<Query>;
+@compute @workgroup_size(1) fn observe(@builtin(global_invocation_id) id:vec3<u32>) {{
+ let query=queries[id.x];
+ let light=dynamic_gi_irradiance(query.position.xyz,query.geometry_normal.xyz,query.normal.xyz,query.view.xyz,0.,false,false);
+ queries[id.x].answer=vec4(light.light.g,light.sky_visibility,light.share,0.);
+}}
+"#,
+                library = shading::compose(&[&shading::UNIFORMS, &shading::DYNAMIC_GI_SAMPLE]),
+            )
+            .into(),
+        ),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("dynamic GI plane tie-break"),
+        layout: None,
+        module: &shader,
+        entry_point: Some("observe"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let mut packed = [bytemuck::Zeroable::zeroed(); DYNAMIC_GI_MAX_CASCADES];
+    packed[0] = layout::CascadeUniform::of(&placement);
+    let frame_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::bytes_of(&uniforms::FrameUniform {
+            flags: uniforms::FRAME_DYNAMIC_GI,
+            dynamic_gi_cascades: packed,
+            dynamic_gi_cascade_count: 1,
+            ..bytemuck::Zeroable::zeroed()
+        }),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let run = |probe_fn: &dyn Fn([u32; 3]) -> Probe,
+               cases: &[(&str, [f32; 3], Vec3, Vec3, Vec3)]| {
+        let probes = probe_texture(
+            &device,
+            &queue,
+            &[Cascade {
+                placement,
+                probe: probe_fn,
+            }],
+        );
+        let words: Vec<f32> = cases
+            .iter()
+            .flat_map(|&(_, cells, geom_n, shade_n, view)| {
+                let pos = ORIGIN + Vec3::from(cells) * SPACING;
+                [
+                    pos.extend(0.).to_array(),
+                    geom_n.normalize().extend(0.).to_array(),
+                    shade_n.normalize().extend(0.).to_array(),
+                    view.normalize().extend(0.).to_array(),
+                    [0.; 4],
+                ]
+            })
+            .flatten()
+            .collect();
+        let queries = crate::scene::buffer(
+            &device,
+            "plane tie-break queries",
+            bytemuck::cast_slice(&words),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        );
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: frame_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&probes),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: queries.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(cases.len() as u32, 1, 1);
+        }
+        queue.submit([encoder.finish()]);
+        let out = test_support::read_words(&device, &queue, &queries);
+        for (&(label, cells, _, _, _), chunk) in cases.iter().zip(out.as_chunks::<20>().0) {
+            let light = f32::from_bits(chunk[16]);
+            let sky = f32::from_bits(chunk[17]);
+            let share = f32::from_bits(chunk[18]);
+            assert!(
+                (light - LIGHT).abs() <= 1e-5
+                    && (sky - SKY).abs() <= 1e-5
+                    && (share - 1.).abs() <= 1e-5,
+                "{label} at cells {cells:?}: expected ({LIGHT}, {SKY}, 1.0), got ({light}, {sky}, {share})"
+            );
+        }
+    };
+
+    // Case 1: +Z wall on plane z = 1; void behind (z = 0 dormant), wall plane (z = 1) unlit,
+    // interior room slab (z = 2) active lit. Also tests a 3-axis room corner at (1, 2, 1)
+    // and a 75°-tilted normal map / bent normal pointing almost parallel to the wall.
+    let tilted_pos_z = Vec3::new(0.9659, 0.0, 0.2588); // 75 deg off +Z
+    let dormant = Probe {
+        class: Class::Dormant,
+        ..lit(0.0, 0.0)
+    };
+    run(
+        &|coord| {
+            if coord[2] == 2 && coord[0] >= 1 && coord[1] <= 2 {
+                lit(LIGHT, SKY)
+            } else if coord[2] == 0 {
+                dormant
+            } else {
+                UNLIT
+            }
+        },
+        &[
+            (
+                "+Z wall -1e-6",
+                [1.5, 1.5, 1.0 - 1e-6],
+                Vec3::Z,
+                Vec3::Z,
+                Vec3::Z,
+            ),
+            ("+Z wall exact", [1.5, 1.5, 1.0], Vec3::Z, Vec3::Z, Vec3::Z),
+            (
+                "+Z wall +1e-6",
+                [1.5, 1.5, 1.0 + 1e-6],
+                Vec3::Z,
+                Vec3::Z,
+                Vec3::Z,
+            ),
+            (
+                "+Z wall 75deg bent/mapped normal",
+                [1.5, 1.5, 1.0 - 1e-6],
+                Vec3::Z,
+                tilted_pos_z,
+                Vec3::new(0.5, -0.3, 0.8),
+            ),
+            (
+                "+Z 3-axis corner seam",
+                [1.0 - 1e-6, 2.0 + 1e-6, 1.0 - 1e-6],
+                Vec3::Z,
+                Vec3::Z,
+                Vec3::new(0.5, -0.5, 0.7),
+            ),
+        ],
+    );
+
+    // Case 2: -Z wall on plane z = 2; void behind (z = 3 dormant), wall plane (z = 2) unlit,
+    // interior room slab (z = 1) active lit. Even with exact z = 2.0 (zero float jitter),
+    // raw `floor(2.0) == 2` previously fell into the void cell [2, 3] and went pitch black!
+    let tilted_neg_z = Vec3::new(0.9659, 0.0, -0.2588);
+    run(
+        &|coord| {
+            if coord[2] == 1 {
+                lit(LIGHT, SKY)
+            } else if coord[2] == 3 {
+                dormant
+            } else {
+                UNLIT
+            }
+        },
+        &[
+            (
+                "-Z wall -1e-6",
+                [1.5, 1.5, 2.0 - 1e-6],
+                Vec3::NEG_Z,
+                Vec3::NEG_Z,
+                Vec3::NEG_Z,
+            ),
+            (
+                "-Z wall exact",
+                [1.5, 1.5, 2.0],
+                Vec3::NEG_Z,
+                Vec3::NEG_Z,
+                Vec3::NEG_Z,
+            ),
+            (
+                "-Z wall +1e-6",
+                [1.5, 1.5, 2.0 + 1e-6],
+                Vec3::NEG_Z,
+                Vec3::NEG_Z,
+                Vec3::NEG_Z,
+            ),
+            (
+                "-Z wall 75deg bent/mapped normal",
+                [1.5, 1.5, 2.0 + 1e-6],
+                Vec3::NEG_Z,
+                tilted_neg_z,
+                Vec3::new(-0.4, 0.2, -0.9),
+            ),
+        ],
     );
 }
