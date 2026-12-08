@@ -181,8 +181,8 @@ frame.backdrop = Backdrop::Environment { yaw: 0.5, brightness: 1. };
   border, which read as edges, do not shadow themselves, and a caster's
   outline against a surface well behind it casts none, so a caster only a
   few pixels wide casts a thinner shadow away from where it stands
-  ([D-69](../../specs/decisions.md)). While it runs the opaque stage takes
-  its two-pass form. It needs a `perspective` camera, and gives way to
+  ([D-69](../../specs/decisions.md)). It runs between the opaque
+  stage's depth prepass and its lit pass, in either form. It needs a `perspective` camera, and gives way to
   ray-traced shadows.
   Timing group `contact shadows`.
 - `hemisphere_light` is Three.js's `HemisphereLight`: diffuse irradiance
@@ -1971,14 +1971,14 @@ culling to the camera's list, as Bevy's GPU culling runs it: the early phase
 also tests each instance and section at its last frame's pose against the
 last submitted frame's depth pyramid (each texel the farthest depth it
 covers), and sets aside what lies behind it; the opaque stage draws the
-rest into the G-buffer; the late phase builds the pyramid from that depth
-and tests what was set aside again, at this frame's pose; the G-buffer pass
-draws what it passes, and the pyramid is built once more from the complete
-depth for the next frame. Lighting then shades both sets once. Something
+rest into its depth (the depth prepass, or the G-buffer pass); the late
+phase builds the pyramid from that depth and tests what was set aside
+again, at this frame's pose; the same pass draws what it passes, and the
+pyramid is built once more from the complete depth for the next frame.
+The lit pass then shades both sets once. Something
 hidden last frame and visible now is drawn in the same frame, so nothing
-appears late; a camera cut or a resize tests nothing early. The opaque stage
-runs as two passes while it is on (the fused pass cannot be split), so it
-pays only where a frame submits much hidden geometry. On an Apple M5 at
+appears late; a camera cut or a resize tests nothing early. It costs a
+late depth pass, two pyramid builds and the culls, so it pays only where a frame submits much hidden geometry. On an Apple M5 at
 1920×1080 it cost 0.2–0.5 ms a frame natively on Metal on the `streaming`
 and `irradiance_volume` examples' routes, though it culled up to 92% of the
 camera's triangles, and saved 0.9–1.4 ms in Chrome over a headroom-sized
@@ -2426,12 +2426,12 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,params:ShaderParams)->M
 ```
 
 - **The vertex function** runs in every pass's vertex shader, after
-  skinning and morphing and before the pose: the G-buffer, lighting and
-  fused passes, the receiver pass, both blended draws, FSR's composition
+  skinning and morphing and before the pose: the depth prepass, the
+  G-buffer, lighting and fused passes, the receiver pass, both blended draws, FSR's composition
   pass, probe-capture faces, the directional cascades and the local-light
   shadow faces. The camera's
-  passes that write motion (all but the blended draws and FSR's
-  composition mask) evaluate it again at the last submitted frame, with
+  passes that write motion (all but the depth prepass, the blended draws
+  and FSR's composition mask) evaluate it again at the last submitted frame, with
   `ctx.previous` true and that frame's time, phase, parameters, instance
   data and pose, so TAA, FSR and motion blur reproject what it moves; the
   game writes no motion. A function that displaces writes matching normals
@@ -2441,7 +2441,8 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,params:ShaderParams)->M
   record and maps at a fragment, before decals, roughness filtering and the
   coat's normal, in every pass that builds a surface (an unlit material's
   base colour and emission among them), and for coverage alone in FSR's
-  composition pass and a masked material's shadow casters. Custom caster
+  composition pass and a masked material's depth prepass and shadow
+  casters. Custom caster
   coverage receives the same mapped material fields and mapped base normal
   as camera coverage, on the device's material binding tier. Cached local
   shadows track changes to those fields and animated normal layers too. A field it does
@@ -3447,19 +3448,20 @@ stage (each stage's documentation lists its own), are:
   cascades), `probe refresh faces` and `probe refresh filter`;
 - volumetric fog: `fog injection`, `fog filter` and `fog integration`
   (only `fog integration` while aerial perspective runs without the fog);
-- opaque: `sky` and `opaque geometry + lighting`, or `geometry`, `sky` and
-  `opaque lighting` where the device lacks the fused pass's colour
-  attachments or occlusion culling, ray-traced shadows or contact shadows
-  run; while
+- opaque: `depth prepass` and `opaque geometry + lighting`, or `geometry`
+  and `opaque lighting` where the device lacks the fused pass's colour
+  attachments or ray-traced shadows run, the sky timed with the last; while
   occlusion culling runs, `depth pyramid` (twice), `cull late` and
-  `geometry late` between `geometry` and `sky`; then `ambient occlusion`;
+  `depth prepass late` (or `geometry late`) after the first; then
+  `ambient occlusion`;
 - ray-traced shadows, after the opaque stage's G-buffer passes and their
-  culling and before `sky` while they run: `ray-traced shadow rays`, the
+  culling and before `opaque lighting` while they run: `ray-traced shadow rays`, the
   denoiser's `ray-traced shadow tile classification` and
   `ray-traced shadow filter` (three passes, two at Low), both once for
   each group of four slots that holds a light, and
   `ray-traced shadow upsample`;
-- contact shadows, in the same place while they run: `contact shadows`;
+- contact shadows, after the opaque stage's depth parts and their culling
+  and before its last pass while they run: `contact shadows`;
 - reflections: `probe culling`, `reflection source completion`, Crystal's
   `SSR` passes (named after DiligentFX's debug groups), Velvet's `Godot SSR`
   passes, `world reflection classify`, `world reflection rays`,
@@ -4077,8 +4079,9 @@ hardware.
   at pixel scale, or where the features either side are wider than about
   two pixels. The opaque
   stage takes its two-pass form while they run (a G-buffer pass, then a
-  lighting pass), so the setting costs the second geometry pass besides
-  the rays. The volumetric fog, blended surfaces, probe captures,
+  lighting pass), so the setting costs evaluating each material in both
+  passes, where the fused form's depth prepass places positions alone,
+  besides the rays. The volumetric fog, blended surfaces, probe captures,
   reflections' ray hits and the lights beyond those sixteen keep the maps.
   A frame draws a map only while one of them, or a surface that passes
   diffuse light through, reads it, and the local atlas while the scene has

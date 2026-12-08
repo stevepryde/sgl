@@ -156,6 +156,7 @@ fn fused_lit_color(
     let depth = view::targets::target(device, "fused depth", size, shading::gbuffer::DEPTH);
     renderer.prepare_test_frame(device, queue, scene, input, settings);
     let mut encoder = device.create_command_encoder(&Default::default());
+    renderer.encode_test_depth_prepass(scene, &mut encoder, &depth);
     {
         let attachments: Vec<_> = targets.iter().map(view::targets::attachment).collect();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -164,14 +165,21 @@ fn fused_lit_color(
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &depth,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(0.),
+                    load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
             }),
             ..Default::default()
         });
-        renderer.draw_test_camera(scene, &mut pass, GeometryPass::Fused { deferred_gi: false });
+        renderer.draw_test_camera(
+            scene,
+            &mut pass,
+            GeometryPass::Fused {
+                shadows: crate::shading::programs::CameraShadows::Maps,
+                deferred_gi: false,
+            },
+        );
     }
     queue.submit([encoder.finish()]);
     scene.finish_open_frame();

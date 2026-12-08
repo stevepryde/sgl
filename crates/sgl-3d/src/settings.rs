@@ -408,8 +408,9 @@ impl RayTracedShadowQuality {
 /// frame's cascades: how far toward the light each pixel of the camera's
 /// opaque surfaces looks for a caster in the frame's depth, in render
 /// pixels, so small casters the cascades miss (a chair leg, a kerb) shadow
-/// what they stand on. Off by default and in no preset: while they run the
-/// opaque stage takes its two-pass form. They need a `perspective` camera
+/// what they stand on. Off by default and in no preset: while they run one
+/// compute march runs between the opaque stage's depth parts and its lit pass.
+/// They need a `perspective` camera
 /// and give way to ray-traced shadows (`Settings::ray_traced_shadows`),
 /// whose rays resolve contact already. The reach is in render pixels, so it
 /// covers less of the scene at a higher scene resolution.
@@ -560,7 +561,7 @@ pub struct Settings {
     /// surfaces, off by default and in every preset: what was hidden last
     /// frame is tested again this frame against what the frame draws first,
     /// so nothing visible is lost, and what stays hidden is not drawn. It
-    /// runs the opaque stage's G-buffer and lighting as two passes and
+    /// runs a late depth pass between the early depth pass and the lit pass and
     /// builds two depth pyramids a frame, which pays only where a frame
     /// submits much hidden geometry; a device without six storage textures
     /// a stage culls by frustum alone (`View::occlusion_culling_in_effect`).

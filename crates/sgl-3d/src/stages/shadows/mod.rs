@@ -1,8 +1,9 @@
 //! Shadows: the directional light's shadow cascades and the local-light
 //! shadow atlas, drawn from draw lists of the views they prepare. The
 //! ray-traced shadow stage (`traced`) and the contact shadow stage
-//! (`contact`) are stages of their own, which run inside the opaque stage's
-//! two-pass form.
+//! (`contact`) are stages of their own, which run between the opaque stage's
+//! depth parts and its lighting part (ray-traced shadows in its two-pass
+//! form, contact shadows in either form).
 //!
 //! Reads: the cascade views and their draw lists (`FrameViews`), the scene's
 //! lights and instances, group 0's shadow groups, the geometry pipelines.

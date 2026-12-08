@@ -61,9 +61,11 @@ impl Options {
 }
 
 /// The opaque stage's timing groups before ambient occlusion, fused and
-/// two-pass, the late G-buffer pass's among them.
-const OPAQUE: [&str; 5] = [
-    "sky",
+/// two-pass, the late depth parts' among them; the sky is timed with the
+/// last.
+const OPAQUE: [&str; 6] = [
+    "depth prepass",
+    "depth prepass late",
     "opaque geometry + lighting",
     "geometry",
     "geometry late",
@@ -222,7 +224,7 @@ impl Culling {
                 .sum()
         };
         row("frame", &|(total, _)| *total);
-        row("opaque stage (sky, geometry, lighting)", &|(_, groups)| {
+        row("opaque stage (geometry, lighting, sky)", &|(_, groups)| {
             sum(groups, &|name| OPAQUE.contains(&name))
         });
         row("directional shadow cascades", &|(_, groups)| {

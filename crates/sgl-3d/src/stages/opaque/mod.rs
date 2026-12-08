@@ -1,32 +1,35 @@
-//! Opaque: the sky, the G-buffer and lit colour (direct, baked, emitted and
-//! ambient light) over one depth, and ambient occlusion over the G-buffer's
-//! depth and normals. Where the device has the colour attachments for it and
-//! none of occlusion culling, ray-traced shadows or contact shadows runs, the
-//! G-buffer and lighting are one fused pass; otherwise a G-buffer pass and a
-//! lighting pass at its depth write the same targets. Lit colour keeps its
-//! ambient light whole and records it apart, with the multiple scattering's
-//! share of it in its alpha, for source completion to occlude by this stage's
-//! visibility. Where `Effective::deferred_gi` holds, a static surface the
-//! dynamic GI cascades light records its response to their light in its
-//! place, and the dynamic GI resolve (`encode_dynamic_gi`, D-169) samples
-//! the cascades once a visible pixel for source completion to light it by.
+//! Opaque: the G-buffer and lit colour (direct, baked, emitted and ambient
+//! light) over one depth, the sky where no surface is, and ambient occlusion
+//! over the G-buffer's depth and normals. Where the device has the colour
+//! attachments for it and ray-traced shadows do not run, the stage takes its
+//! fused form: a depth prepass with no colour target, then one fused pass
+//! that writes the G-buffer and lights it at that depth, tested `Equal`, so
+//! each pixel is shaded once. Otherwise it takes its two-pass form: a
+//! G-buffer pass, then a lighting pass at its depth, which write the same
+//! targets. Either last pass draws the sky after the surfaces, where they
+//! left the cleared far depth. Lit colour keeps its ambient light whole and
+//! records it apart, with the multiple scattering's share of it in its
+//! alpha, for source completion to occlude by this stage's visibility.
+//! Where `Effective::deferred_gi` holds, a static surface the dynamic GI
+//! cascades light records its response to their light in its place, and
+//! the dynamic GI resolve (`encode_dynamic_gi`, D-169) samples the cascades
+//! once a visible pixel for source completion to light it by.
 //!
-//! The renderer encodes it in the stage order's named parts: the G-buffer
-//! (`encode_gbuffer`), per phase of the camera's draw list, which leaves the
-//! G-buffer complete; in the fused form, `encode_lighting` releases any
-//! unused two-pass mask groups without drawing, followed by ambient occlusion
-//! (`encode_ambient_occlusion`); in the two-pass form, the sky and lighting
-//! pass (`encode_lighting`) at `Equal` depth over every phase's sets, and
-//! ambient occlusion (`encode_ambient_occlusion`); then, in either form, the
-//! dynamic GI resolve (`encode_dynamic_gi`). While occlusion culling
-//! runs, the stage takes its two-pass form, and the renderer encodes the cull
-//! stage's late phase between the early and late G-buffer passes, the late one
-//! loading the early one's targets. While ray-traced shadows run, the stage
-//! takes its two-pass form, the renderer encodes the ray-traced shadow stage
-//! between its G-buffer and lighting parts, and the lighting pass takes the
-//! lights the stage's mask holds from it, bound at its group 3. While contact
-//! shadows run, likewise the contact shadow stage, whose mask the lighting
-//! pass takes the directional light's shadow with, bound there.
+//! The renderer encodes it in the stage order's named parts: the depth
+//! (`encode_gbuffer`), per phase of the camera's draw list, which leaves
+//! the depth complete, and in the two-pass form the G-buffer with it; then
+//! what reads that depth (the cull stage's late phase between the early
+//! and late parts while occlusion culling runs, and the contact or
+//! ray-traced shadow stage); then the lighting part (`encode_lighting`):
+//! the fused pass, or the lighting pass, over every phase's sets, each with
+//! the sky; then ambient occlusion (`encode_ambient_occlusion`) and the
+//! dynamic GI resolve (`encode_dynamic_gi`). While ray-traced shadows run,
+//! whose stage reads the G-buffer's normals and F0 and the motion, the
+//! stage takes its two-pass form, and the lighting pass takes the lights
+//! the stage's mask holds from it, bound at its group 3. While contact
+//! shadows run, whose stage reads the depth alone, the lighting part, in
+//! either form, takes the directional light's shadow with the contact mask,
+//! bound there.
 //!
 //! Reads: the camera view and its draw list, group 0's camera lit and unlit
 //! groups, the geometry pipelines, the ray-traced shadow mask and slot table
@@ -38,9 +41,10 @@
 //! Honours: ambient occlusion (quality and radius), the fused form (device
 //! capability, diagnostics), the diagnostics layers compiled into the geometry
 //! pipelines.
-//! Timing groups: fused `sky`, `opaque geometry + lighting`; split
-//! `geometry`, `geometry late` (occlusion culling), `sky`,
-//! `opaque lighting`; then `ambient occlusion`, `dynamic GI resolve`.
+//! Timing groups: fused `depth prepass`, `depth prepass late` (occlusion
+//! culling), `opaque geometry + lighting`; two-pass `geometry`,
+//! `geometry late` (occlusion culling), `opaque lighting`; the sky is timed
+//! with the last; then `ambient occlusion`, `dynamic GI resolve`.
 pub(crate) mod ambient_occlusion;
 pub(crate) mod backdrop;
 pub(crate) mod dynamic_gi;
@@ -53,6 +57,7 @@ use crate::view::draw_list::{DrawInstances, DrawList};
 use crate::view::frame::{CameraMask, FrameContext};
 use crate::view::pipelines::{CameraShadows, GeometryPass, GeometryPipelines};
 use crate::view::targets::{CaptureFace, attachment};
+use backdrop::BackdropPass;
 
 pub(crate) struct Opaque {
     backdrop: backdrop::BackdropDraw,
@@ -86,7 +91,7 @@ impl Opaque {
     }
 
     /// The stage over `unlit` group 0 for its sky, and the group 3 layouts
-    /// of its two-pass lighting: while ray-traced shadows run (`shadow_mask`)
+    /// of its lighting part: while ray-traced shadows run (`shadow_mask`)
     /// and while contact shadows run (`contact_shadow`).
     pub fn new(
         unlit: &wgpu::BindGroupLayout,
@@ -103,31 +108,28 @@ impl Opaque {
         }
     }
 
-    /// The G-buffer part of `phase`: the sky and the fused pass, which
-    /// lights the surfaces as it writes the G-buffer, or the G-buffer pass
-    /// over the phase's sets and, after the frame's last, where the device
-    /// cannot write anisotropy in it, the anisotropy fallback at `Equal`
-    /// over every phase's. The fused form has the early phase alone.
+    /// The depth part of `phase`: in the fused form, the depth prepass over
+    /// the phase's sets; in the two-pass form, the G-buffer pass over them
+    /// and, after the frame's last, where the device cannot write
+    /// anisotropy in it, the anisotropy fallback at `Equal` over every
+    /// phase's.
     pub fn encode_gbuffer(&mut self, ctx: &mut FrameContext<'_>, phase: Phase) {
         if ctx.effective.fused {
-            if phase == Phase::Early {
-                self.encode_fused(ctx);
-            }
+            Self::encode_depth_prepass(ctx, phase);
         } else {
             Self::encode_gbuffer_pass(ctx, phase);
         }
     }
 
-    /// The lighting part: in the two-pass form, the sky and the lighting
-    /// pass at the G-buffer's depth, taking the lights the ray-traced
-    /// shadow mask holds from it where the ray-traced shadow stage ran, or
-    /// the directional light's shadow with the contact mask where the
-    /// contact shadow stage ran (`mask`); nothing in the fused form, whose
-    /// G-buffer part lit the surfaces. The groups that bind a mask the
-    /// frame does not take let it go at once, so that they keep alive none
-    /// its stage drops: the contact shadow stage's in a frame it does not
-    /// run, the ray-traced shadow stage's once it has not run for its idle
-    /// frames (#1019).
+    /// The lighting part at the depth part's depth, then the sky: the fused
+    /// pass, or in the two-pass form the lighting pass, taking the lights
+    /// the ray-traced shadow mask holds from it where the ray-traced
+    /// shadow stage ran, or the directional light's shadow with the contact
+    /// mask where the contact shadow stage ran (`mask`). The groups that
+    /// bind a mask the frame does not take let it go at once, so that they
+    /// keep alive none its stage drops: the contact shadow stage's in a
+    /// frame it does not run, the ray-traced shadow stage's once it has not
+    /// run for its idle frames (#1019).
     pub fn encode_lighting(&mut self, ctx: &mut FrameContext<'_>, mask: Option<CameraMask<'_>>) {
         if !matches!(mask, Some(CameraMask::Traced(_))) {
             self.shadow_mask.forget();
@@ -135,7 +137,10 @@ impl Opaque {
         if !matches!(mask, Some(CameraMask::Contact(_))) {
             self.contact_shadow.forget();
         }
-        if !ctx.effective.fused {
+        if ctx.effective.fused {
+            debug_assert!(!matches!(mask, Some(CameraMask::Traced(_))));
+            self.encode_fused(ctx, mask);
+        } else {
             self.encode_lighting_pass(ctx, mask);
         }
     }
@@ -246,30 +251,53 @@ impl Opaque {
             .and_then(|ambient_occlusion| ambient_occlusion.output())
     }
 
-    fn encode_fused(&mut self, ctx: &mut FrameContext<'_>) {
-        let targets = ctx.targets;
-        {
-            let backdrop = self.backdrop.pipeline(ctx.compiler);
-            let sky = [attachment(&targets.color), attachment(&targets.motion)];
-            let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("fused scene sky and depth clear"),
-                color_attachments: &sky,
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &targets.depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
+    /// The fused form's depth prepass over the camera's sets of `phase`,
+    /// with no colour target: the early one clearing the depth, the late
+    /// one loading it.
+    fn encode_depth_prepass(ctx: &mut FrameContext<'_>, phase: Phase) {
+        let late = phase == Phase::Late;
+        let (label, group) = if late {
+            ("opaque depth prepass, late set", "depth prepass late")
+        } else {
+            ("opaque depth prepass", "depth prepass")
+        };
+        let started = Moment::now();
+        let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &ctx.targets.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: if late {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(0.)
+                    },
+                    store: wgpu::StoreOp::Store,
                 }),
-                timestamp_writes: ctx.timing.and_then(|t| t.render_pass("sky")),
-                ..Default::default()
-            });
-            if let Some(backdrop) = &backdrop {
-                backdrop::BackdropDraw::draw(backdrop, &mut pass, ctx.bindings.camera_unlit());
-            }
-        }
-        let views = [
+                stencil_ops: None,
+            }),
+            timestamp_writes: ctx.timing.and_then(|t| t.render_pass(group)),
+            ..Default::default()
+        });
+        pass.set_bind_group(0, ctx.bindings.camera_lit(), &[]);
+        ctx.views.camera.list.draw_phase(
+            ctx.scene,
+            ctx.pipelines,
+            &mut pass,
+            GeometryPass::Depth,
+            phase,
+        );
+        drop(pass);
+        ctx.views.camera.recorded_since(started);
+    }
+
+    /// The fused pass at the depth prepass's depth over every phase's sets,
+    /// with `mask` at its group 3 where contact shadows ran, then the sky
+    /// where no surface is.
+    fn encode_fused(&mut self, ctx: &mut FrameContext<'_>, mask: Option<CameraMask<'_>>) {
+        let targets = ctx.targets;
+        let attachments = [
             &targets.normal,
             &targets.material,
             &targets.motion,
@@ -278,44 +306,85 @@ impl Opaque {
             &targets.ambient,
             &targets.source_id,
             &targets.anisotropy,
-        ];
-        // Motion and color (indices 2 and 4) keep the sky drawn above.
-        let attachments = std::array::from_fn::<_, 8, _>(|index| {
-            let mut target = attachment(views[index]);
-            if matches!(index, 2 | 4) {
-                target.as_mut().unwrap().ops.load = wgpu::LoadOp::Load;
-            }
-            target
-        });
+        ]
+        .map(attachment);
+        let backdrop = self.backdrop.pipeline(ctx.compiler, BackdropPass::Fused);
         let started = Moment::now();
-        {
-            let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("fused opaque material and lighting"),
-                color_attachments: &attachments,
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &targets.depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
+        let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("fused opaque material and lighting"),
+            color_attachments: &attachments,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &targets.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
                 }),
-                timestamp_writes: ctx
-                    .timing
-                    .and_then(|t| t.render_pass("opaque geometry + lighting")),
-                ..Default::default()
-            });
-            pass.set_bind_group(0, ctx.bindings.camera_lit(), &[]);
-            ctx.views.camera.list.draw(
-                ctx.scene,
-                ctx.pipelines,
-                &mut pass,
-                GeometryPass::Fused {
-                    deferred_gi: ctx.effective.deferred_gi,
-                },
-            );
+                stencil_ops: None,
+            }),
+            timestamp_writes: ctx
+                .timing
+                .and_then(|t| t.render_pass("opaque geometry + lighting")),
+            ..Default::default()
+        });
+        pass.set_bind_group(0, ctx.bindings.camera_lit(), &[]);
+        let shadows = self.bind_mask(ctx.device, &mut pass, mask);
+        ctx.views.camera.list.draw(
+            ctx.scene,
+            ctx.pipelines,
+            &mut pass,
+            GeometryPass::Fused {
+                shadows,
+                deferred_gi: ctx.effective.deferred_gi,
+            },
+        );
+        if let Some(backdrop) = &backdrop {
+            backdrop::BackdropDraw::draw(backdrop, &mut pass, ctx.bindings.camera_unlit());
         }
+        drop(pass);
         ctx.views.camera.recorded_since(started);
+    }
+
+    /// Binds `mask` at `pass`'s group 3, where the frame has one, and
+    /// returns where the camera's surfaces take their shadows from.
+    fn bind_mask(
+        &mut self,
+        device: &wgpu::Device,
+        pass: &mut wgpu::RenderPass<'_>,
+        mask: Option<CameraMask<'_>>,
+    ) -> CameraShadows {
+        match mask {
+            None => CameraShadows::Maps,
+            Some(CameraMask::Traced(shadow_mask)) => {
+                let group = self.shadow_mask.get(
+                    device,
+                    "ray-traced shadow mask",
+                    &[
+                        (
+                            crate::shading::bind::shadow_mask::MASK,
+                            wgpu::BindingResource::TextureView(shadow_mask.mask),
+                        ),
+                        (
+                            crate::shading::bind::shadow_mask::SLOTS,
+                            shadow_mask.slots.as_entire_binding(),
+                        ),
+                    ],
+                );
+                pass.set_bind_group(3, group, &[]);
+                CameraShadows::ShadowMask
+            }
+            Some(CameraMask::Contact(contact)) => {
+                let group = self.contact_shadow.get(
+                    device,
+                    "contact shadow mask",
+                    &[(
+                        crate::shading::bind::contact_shadow::MASK,
+                        wgpu::BindingResource::TextureView(contact),
+                    )],
+                );
+                pass.set_bind_group(3, group, &[]);
+                CameraShadows::ContactMask
+            }
+        }
     }
 
     /// The G-buffer pass over the camera's sets of `phase`: the early one
@@ -407,49 +476,20 @@ impl Opaque {
         }
     }
 
-    /// The sky, then the lighting pass at the G-buffer's depth, with
-    /// `mask` at its group 3 where ray-traced or contact shadows ran.
+    /// The lighting pass at the G-buffer's depth, with `mask` at its group
+    /// 3 where ray-traced or contact shadows ran, then the sky where no
+    /// surface is. It keeps the motion the G-buffer pass wrote.
     fn encode_lighting_pass(&mut self, ctx: &mut FrameContext<'_>, mask: Option<CameraMask<'_>>) {
         let targets = ctx.targets;
-        // The sky writes color and motion; opaque geometry then writes color,
-        // ambient light and identity together once, and its motion over the
-        // sky's.
-        {
-            let mut motion = attachment(&targets.motion);
-            motion.as_mut().unwrap().ops.load = wgpu::LoadOp::Load;
-            let backdrop = self.backdrop.pipeline(ctx.compiler);
-            let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("source sky background"),
-                color_attachments: &[attachment(&targets.color), motion],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &targets.depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: ctx.timing.and_then(|t| t.render_pass("sky")),
-                ..Default::default()
-            });
-            if let Some(backdrop) = &backdrop {
-                backdrop::BackdropDraw::draw(backdrop, &mut pass, ctx.bindings.camera_unlit());
-            }
-        }
-        let colors = [
+        let mut attachments = [
             &targets.color,
             &targets.ambient,
             &targets.motion,
             &targets.source_id,
-        ];
-        // Color and motion (indices 0 and 2) keep the sky drawn above.
-        let attachments = std::array::from_fn::<_, 4, _>(|index| {
-            let mut target = attachment(colors[index]);
-            if matches!(index, 0 | 2) {
-                target.as_mut().unwrap().ops.load = wgpu::LoadOp::Load;
-            }
-            target
-        });
+        ]
+        .map(attachment);
+        attachments[2].as_mut().unwrap().ops.load = wgpu::LoadOp::Load;
+        let backdrop = self.backdrop.pipeline(ctx.compiler, BackdropPass::Lighting);
         let started = Moment::now();
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("opaque HDR with stable depth ownership"),
@@ -466,42 +506,7 @@ impl Opaque {
             ..Default::default()
         });
         pass.set_bind_group(0, ctx.bindings.camera_lit(), &[]);
-        match mask {
-            None => {}
-            Some(CameraMask::Traced(shadow_mask)) => {
-                let group = self.shadow_mask.get(
-                    ctx.device,
-                    "ray-traced shadow mask",
-                    &[
-                        (
-                            crate::shading::bind::shadow_mask::MASK,
-                            wgpu::BindingResource::TextureView(shadow_mask.mask),
-                        ),
-                        (
-                            crate::shading::bind::shadow_mask::SLOTS,
-                            shadow_mask.slots.as_entire_binding(),
-                        ),
-                    ],
-                );
-                pass.set_bind_group(3, group, &[]);
-            }
-            Some(CameraMask::Contact(contact)) => {
-                let group = self.contact_shadow.get(
-                    ctx.device,
-                    "contact shadow mask",
-                    &[(
-                        crate::shading::bind::contact_shadow::MASK,
-                        wgpu::BindingResource::TextureView(contact),
-                    )],
-                );
-                pass.set_bind_group(3, group, &[]);
-            }
-        }
-        let shadows = match mask {
-            None => CameraShadows::Maps,
-            Some(CameraMask::Traced(_)) => CameraShadows::ShadowMask,
-            Some(CameraMask::Contact(_)) => CameraShadows::ContactMask,
-        };
+        let shadows = self.bind_mask(ctx.device, &mut pass, mask);
         ctx.views.camera.list.draw(
             ctx.scene,
             ctx.pipelines,
@@ -511,13 +516,16 @@ impl Opaque {
                 deferred_gi: ctx.effective.deferred_gi,
             },
         );
+        if let Some(backdrop) = &backdrop {
+            backdrop::BackdropDraw::draw(backdrop, &mut pass, ctx.bindings.camera_unlit());
+        }
         drop(pass);
         ctx.views.camera.recorded_since(started);
     }
 
-    /// Probe capture face `face`: the sky under `unlit`, then `list`'s lit
-    /// colour and motion with depth under `lit`, from the capture's draw
-    /// instances; a live refresh's `timing` times it as `probe refresh
+    /// Probe capture face `face`: `list`'s lit colour and motion with depth
+    /// under `lit`, from the capture's draw instances, then the sky under
+    /// `unlit`; a live refresh's `timing` times it as `probe refresh
     /// faces`.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_capture(
@@ -546,21 +554,21 @@ impl Opaque {
             }),
             ..Default::default()
         });
-        self.draw_backdrop(compiler, &mut pass, unlit);
         pass.set_bind_group(0, lit, &[]);
         list.0
             .draw(scene, pipelines, list.1, &mut pass, GeometryPass::Forward);
+        self.draw_backdrop(compiler, &mut pass, unlit);
     }
 
-    /// The sky under `unlit`, in the caller's pass, as a probe capture face
-    /// draws it first.
+    /// The sky under `unlit`, in the caller's pass of a probe capture face's
+    /// targets (`GeometryPass::Forward`), after its surfaces.
     pub fn draw_backdrop(
         &mut self,
         compiler: &Compiler,
         pass: &mut wgpu::RenderPass<'_>,
         unlit: &wgpu::BindGroup,
     ) {
-        if let Some(backdrop) = self.backdrop.pipeline(compiler) {
+        if let Some(backdrop) = self.backdrop.pipeline(compiler, BackdropPass::Capture) {
             backdrop::BackdropDraw::draw(&backdrop, pass, unlit);
         }
     }

@@ -318,7 +318,7 @@ Geometry, the sky and blended receivers write unjittered motion into the G-buffe
 - **Rule.** `gbuffer_encode_velocity` writes previous minus current view depth (clip w) in B and 1 in A only when the previous w is above 0 and the depth change is at most 65504 m; otherwise B and A are 0. The sky always writes 0 and 0. Ambient occlusion rejects its history where A is 0; TAA's depth test then uses the camera reprojection alone. An orthographic camera gives B 0 and A 1, and no consumer of depth motion runs with one.
 - **Raised by.** Points behind the previous camera, the sky.
 - **Stays triggered while.** On the sky, every frame, by design.
-- **Source.** NRD's 2.5D motion convention. Code: `shading/gbuffer.wgsl` (`gbuffer_encode_velocity`), `stages/opaque/backdrop.wgsl` (`backdrop_fs`).
+- **Source.** NRD's 2.5D motion convention. Code: `shading/gbuffer.wgsl` (`gbuffer_encode_velocity`), `stages/opaque/backdrop.wgsl` (`sky_motion`, `backdrop_fs`, `backdrop_lighting_fs`, `backdrop_fused_fs`).
 - **Guard.** `temporal_visibility_accumulates_and_rejects_invalid_history` (`stages/opaque/ambient_occlusion/tests.rs`).
 - **Status.** Rule.
 

@@ -251,6 +251,8 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         view::ANISOTROPY_FS_ENTRY,
         view::SOURCE_FS_ENTRY,
         view::FUSED_OPAQUE_FS_ENTRY,
+        view::DEPTH_VS_ENTRY,
+        view::DEPTH_MASKED_FS_ENTRY,
         view::BLENDED_FS_ENTRY,
         view::BLENDED_MASKED_FS_ENTRY,
         view::RECEIVER_FS_ENTRY,
@@ -303,7 +305,12 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         (view::CASTER.name, caster),
         (
             backdrop::BACKDROP.name,
-            vec![backdrop::BACKDROP_VS_ENTRY, backdrop::BACKDROP_FS_ENTRY],
+            vec![
+                backdrop::BACKDROP_VS_ENTRY,
+                backdrop::BACKDROP_FS_ENTRY,
+                backdrop::BACKDROP_LIGHTING_FS_ENTRY,
+                backdrop::BACKDROP_FUSED_FS_ENTRY,
+            ],
         ),
         (sky::TRANSMITTANCE.name, vec![sky::TRANSMITTANCE_ENTRY]),
         (sky::MULTISCATTERING.name, vec![sky::MULTISCATTERING_ENTRY]),

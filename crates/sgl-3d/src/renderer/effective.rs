@@ -23,9 +23,10 @@ use crate::view::pipelines::LayerConstants;
 /// where the setting asks for it, the rays trace in hardware and a slot
 /// holds a light; the contact shadow stage runs where the setting asks for
 /// it, a directional light holds the frame's cascades and the ray-traced
-/// shadow stage does not run, whose rays resolve contact already. The
-/// opaque stage takes its two-pass form while either runs, the stage
-/// between its parts.
+/// shadow stage does not run, whose rays resolve contact already. Either
+/// runs between the opaque stage's depth and lighting parts; the opaque
+/// stage takes its two-pass form while the ray-traced shadow stage runs,
+/// which reads the G-buffer.
 pub(super) fn shadow_stages(
     effective: Effective,
     hardware: bool,
@@ -38,7 +39,7 @@ pub(super) fn shadow_stages(
     Effective {
         ray_traced_shadows,
         contact_shadows,
-        fused: effective.fused && !ray_traced_shadows && contact_shadows.is_none(),
+        fused: effective.fused && !ray_traced_shadows,
         ..effective
     }
 }
@@ -488,9 +489,9 @@ pub(super) fn resolve(
                 || content.hdr_effect
                 || depth_of_field.is_some()
                 || motion_blur.is_some()),
-        // Occlusion culling's late phase falls between the G-buffer and
-        // lighting passes, so the opaque stage takes its two-pass form.
-        fused: fused_supported && !disable.fused_opaque && !occlusion_culling,
+        // Occlusion culling's late phase falls between the early and late
+        // depth parts in either form.
+        fused: fused_supported && !disable.fused_opaque,
         occlusion_culling,
         local_lights: !disable.local_lights,
         fog: fog(settings, input, content.fog_volumes, perspective),
@@ -872,8 +873,9 @@ mod contact_shadow_tests {
     // directional light with the frame's cascades above the opacity
     // cutoff, or beside the ray-traced shadow stage, whose mask the
     // lighting pass binds in its place; a level other than the setting's;
-    // or the opaque stage keeps its fused form, which has no pass between
-    // its G-buffer and lighting. The oracle is the Contact shadows design's
+    // or the opaque stage leaves its fused form for them, though they read
+    // its depth alone, or keeps it beside the ray-traced shadow stage, which
+    // reads its G-buffer. The oracle is the Contact shadows design's
     // conditions as a table.
     #[wasm_bindgen_test(unsupported = test)]
     fn contact_shadows_run_as_the_design_says() {
@@ -955,11 +957,7 @@ mod contact_shadow_tests {
             );
             let case = format!("{level:?} {lights:?} traced {traced}");
             assert_eq!(resolved.contact_shadows, expected, "{case}");
-            assert_eq!(
-                resolved.fused,
-                expected.is_none() && !resolved.ray_traced_shadows,
-                "{case}"
-            );
+            assert_eq!(resolved.fused, !resolved.ray_traced_shadows, "{case}");
         }
     }
 }

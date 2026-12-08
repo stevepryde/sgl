@@ -622,13 +622,13 @@ pub(super) fn finish_view(
     outline.encode(&mut ctx, output, (*output_format, *output_encodes_srgb));
 }
 
-/// The opaque stage in the stage order's named parts: in the fused form
-/// (when occlusion culling and traced/contact shadows are off), one pass
-/// writes the G-buffer and lights it, followed by ambient occlusion. In the
-/// two-pass form, the G-buffer runs first (per phase with the cull stage
-/// between them while occlusion culling runs), then ray-traced or contact
-/// shadows, then opaque lighting and ambient occlusion. Either form ends
-/// with the dynamic GI resolve where the view defers it.
+/// The opaque stage in the stage order's named parts: its depth part (the
+/// fused form's depth prepass, or the two-pass form's G-buffer pass), per
+/// phase with the cull stage's late phase between them while occlusion
+/// culling runs; then ray-traced shadows (the two-pass form alone, whose
+/// G-buffer they read) or contact shadows; then the lighting part (the
+/// fused pass, or the lighting pass), each with the sky; then ambient
+/// occlusion and the dynamic GI resolve where the view defers it.
 pub(super) fn encode_opaque(
     opaque: &mut Opaque,
     cull: &mut Cull,

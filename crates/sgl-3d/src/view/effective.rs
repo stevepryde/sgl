@@ -189,7 +189,8 @@ pub(crate) struct Effective {
     /// in effect, so the frame traces rays. Once the frame knows whether
     /// its rays trace in hardware and its slots hold a light, it is whether
     /// the ray-traced shadow stage runs (`renderer::effective::shadow_stages`),
-    /// and the opaque stage then takes its two-pass form.
+    /// and the opaque stage then takes its two-pass form, whose G-buffer
+    /// the stage reads.
     pub ray_traced_shadows: bool,
     /// How the ray-traced shadow stage denoises, while it runs: the
     /// setting resolved for the preset, Low or High.
@@ -200,8 +201,8 @@ pub(crate) struct Effective {
     /// runs, it is whether the contact shadow stage runs: a directional
     /// light holds the frame's cascades above the shadow-opacity cutoff and
     /// the ray-traced shadow stage does not run
-    /// (`renderer::effective::shadow_stages`), and the opaque stage then
-    /// takes its two-pass form.
+    /// (`renderer::effective::shadow_stages`), between the opaque stage's
+    /// depth and lighting parts in either form.
     pub contact_shadows: Option<ContactShadows>,
     /// The shadow maps the frame draws: every one until the frame knows
     /// what reads them, then those something reads
@@ -211,12 +212,13 @@ pub(crate) struct Effective {
     /// screen-space reflections, and a screen-space method, TAA, FSR, the
     /// HDR effect, depth of field or motion blur reads the surface it draws.
     pub receivers: bool,
-    /// The G-buffer and lighting are one pass: the device has the
-    /// attachments, unless occlusion culling, the ray-traced shadow stage or
-    /// the contact shadow stage runs between them.
+    /// The opaque stage takes its fused form, a depth prepass and the
+    /// G-buffer and lighting in one pass at its depth: the device has the
+    /// attachments, unless the ray-traced shadow stage, which reads the
+    /// G-buffer, runs between them.
     pub fused: bool,
-    /// The camera culls occlusion in two phases, its opaque stage in its
-    /// two-pass form: `Settings::occlusion_culling` on a device with the
+    /// The camera culls occlusion in two phases, the opaque stage's depth
+    /// part in two: `Settings::occlusion_culling` on a device with the
     /// pyramid's storage textures, while the camera culls against its view.
     pub occlusion_culling: bool,
     /// The scene's point and spot lights render (a diagnostics layer).

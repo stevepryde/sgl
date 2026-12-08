@@ -922,6 +922,7 @@ fn taa() -> Stages {
             "local shadow layer copy",
             "material mip chains",
             "mist",
+            "opaque depth prepass",
             "motion blur",
             "outline",
             "planar reflection",
@@ -944,7 +945,7 @@ fn taa() -> Stages {
 fn smaa() -> Stages {
     use crate::settings::*;
     Stages {
-        name: "SMAA, Velvet reflections, two opaque passes with occlusion culling, \
+        name: "SMAA, Velvet reflections, the fused opaque pass with occlusion culling and \
                contact shadows, a scene below the output's size",
         gpu: Gpu::Plain,
         settings: Settings {
@@ -970,9 +971,9 @@ fn smaa() -> Stages {
             "Velvet reflections",
             "contact shadows",
             "depth pyramid",
+            "fused scene geometry and lighting",
             "late cull",
-            "lit scene geometry",
-            "scene lighting",
+            "opaque depth prepass",
         ],
     }
 }
@@ -1066,9 +1067,11 @@ fn hardware_rays() -> Stages {
         feed: false,
         extras: false,
         reaches: &[
+            "lit scene geometry",
             "ray-traced shadow denoiser",
             "ray-traced shadow rays",
             "ray-traced shadow upsample",
+            "scene lighting",
         ],
     }
 }

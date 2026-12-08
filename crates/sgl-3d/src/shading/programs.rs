@@ -62,8 +62,8 @@ pub(crate) enum CameraShadows {
 }
 
 /// Which geometry program a pass draws with: the one every pass but the
-/// opaque stage's two-pass camera lighting and the camera's blended draws
-/// takes; the two-pass lighting pass's with what it binds at its group 3:
+/// opaque stage's camera lighting (fused or two-pass) and the camera's blended
+/// draws takes; the camera lighting pass's with what it binds at its group 3:
 /// the shadow mask's provider while ray-traced shadows run, or the contact
 /// provider while contact shadows run; and the blended draws', which on the
 /// Extended binding tier give a game's shader the opaque depth
@@ -122,6 +122,10 @@ pub(crate) const STABLE_LEGACY_FS_ENTRY: &str = "stable_legacy_fs";
 pub(crate) const ANISOTROPY_FS_ENTRY: &str = "anisotropy_fs";
 pub(crate) const SOURCE_FS_ENTRY: &str = "source_fs";
 pub(crate) const FUSED_OPAQUE_FS_ENTRY: &str = "fused_opaque_fs";
+/// The fused form's depth prepass: an opaque material's vertices by
+/// position alone, a masked one's coverage.
+pub(crate) const DEPTH_VS_ENTRY: &str = "depth_vs";
+pub(crate) const DEPTH_MASKED_FS_ENTRY: &str = "depth_masked_fs";
 pub(crate) const BLENDED_FS_ENTRY: &str = "blended_fs";
 pub(crate) const BLENDED_MASKED_FS_ENTRY: &str = "blended_masked_fs";
 pub(crate) const RECEIVER_FS_ENTRY: &str = "receiver_fs";

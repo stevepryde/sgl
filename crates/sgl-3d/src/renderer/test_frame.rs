@@ -481,14 +481,21 @@ impl TestRenderer {
     }
 
     /// Draws the camera's GPU-built draw list with `kind` into `pass` under
-    /// the camera's lit group 0; `Forward` draws the sky first, as a probe
-    /// capture face does.
+    /// the camera's lit group 0; `Forward` draws the sky after it, as a
+    /// probe capture face does. `Fused` shades at the depth a prepass left
+    /// (`encode_test_depth_prepass`).
     pub(crate) fn draw_test_camera(
         &mut self,
         scene: &Scene,
         pass: &mut wgpu::RenderPass<'_>,
         kind: GeometryPass,
     ) {
+        pass.set_bind_group(0, self.view.bindings.camera_lit(), &[]);
+        self.view
+            .views
+            .camera
+            .list
+            .draw(scene, &mut self.renderer.shared.pipelines, pass, kind);
         if kind == GeometryPass::Forward {
             self.view.opaque.draw_backdrop(
                 &self.renderer.shared.compiler,
@@ -496,12 +503,31 @@ impl TestRenderer {
                 self.view.bindings.camera_unlit(),
             );
         }
-        pass.set_bind_group(0, self.view.bindings.camera_lit(), &[]);
-        self.view
-            .views
-            .camera
-            .list
-            .draw(scene, &mut self.renderer.shared.pipelines, pass, kind);
+    }
+
+    /// The fused form's depth prepass of the camera's GPU-built draw list
+    /// into `depth`, cleared first, for a pass that then draws `Fused` at it
+    /// with `draw_test_camera`, loading it.
+    pub(crate) fn encode_test_depth_prepass(
+        &mut self,
+        scene: &Scene,
+        encoder: &mut wgpu::CommandEncoder,
+        depth: &wgpu::TextureView,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("test depth prepass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        self.draw_test_camera(scene, &mut pass, GeometryPass::Depth);
     }
 
     /// The camera's lit group 0, as the frame binds it.

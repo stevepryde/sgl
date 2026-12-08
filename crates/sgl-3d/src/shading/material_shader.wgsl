@@ -50,7 +50,7 @@ fn vertex(object:u32,rest:MaterialVertex,uv1:vec2<f32>,lightmap_uv:vec2<f32>,lig
  var o:Fragment;
  let model=objects[object].model;
  let v=material_shaded_vertex(object,rest,false);
- let p=model*vec4(v.position,1);
+ let p=object_world_point(object,v.position);
  o.clip=scene_raster_clip(p);
  o.world=p.xyz;
  o.normal=object_normal(model,v.normal);

@@ -540,6 +540,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     for group in [
         "directional shadow",
         "local shadows",
+        "depth prepass",
         "opaque geometry + lighting",
         "geometry",
         "opaque lighting",

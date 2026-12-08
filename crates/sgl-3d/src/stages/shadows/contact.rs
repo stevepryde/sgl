@@ -4,7 +4,8 @@
 //! ray-traced shadow stage does not run (`Effective::contact_shadows`), one
 //! compute pass over the opaque depth finds the small casters the cascades
 //! miss and writes the directional light's visibility into the contact
-//! mask, which the opaque stage's lighting pass reads at its group 3
+//! mask, which the opaque stage's lighting part (fused or lighting pass)
+//! reads at its group 3
 //! (`shading::bind::contact_shadow`). It ports Godot b130438's screen-space
 //! contact shadows (contact/contact.wgsl), with the dispatch of
 //! `SSEffects::screen_space_contact_shadows` (`ss_effects.cpp` 1794–1876)
@@ -24,11 +25,12 @@
 //! shader also takes bend_sss_gpu.h's `IgnoreEdgePixels`, which Godot
 //! leaves out (D-69).
 //!
-//! Reads: the opaque depth (the G-buffer's, complete) and the frame's
+//! Reads: the opaque depth (complete, from the depth prepass or G-buffer)
+//! and the frame's
 //! jittered view-projection and shadowed directional light.
 //! Writes: its own contact mask, held only while the stage runs and
 //! reallocated when the render size changes, which it lends to the opaque
-//! stage's lighting pass.
+//! stage's lighting part.
 //! Honours: the effective contact shadows' reach (frame-independent, no
 //! per-frame dither).
 //! Timing group: `contact shadows`.

@@ -181,6 +181,14 @@ fn scaled_and_mirrored_instances_preserve_normals_and_material_sides() {
                             draws.push((2, targets.as_slice()));
                         }
                         for (kind, targets) in draws {
+                            // The fused pass shades at its depth prepass's depth.
+                            if kind == 2 {
+                                renderer.encode_test_depth_prepass(
+                                    &scene,
+                                    &mut encoder,
+                                    &depth_view,
+                                );
+                            }
                             let views: Vec<_> = targets
                                 .iter()
                                 .map(|texture| texture.create_view(&Default::default()))
@@ -206,7 +214,11 @@ fn scaled_and_mirrored_instances_preserve_normals_and_material_sides() {
                                     wgpu::RenderPassDepthStencilAttachment {
                                         view: &depth_view,
                                         depth_ops: Some(wgpu::Operations {
-                                            load: wgpu::LoadOp::Clear(0.),
+                                            load: if kind == 2 {
+                                                wgpu::LoadOp::Load
+                                            } else {
+                                                wgpu::LoadOp::Clear(0.)
+                                            },
                                             store: wgpu::StoreOp::Store,
                                         }),
                                         stencil_ops: None,
@@ -228,7 +240,10 @@ fn scaled_and_mirrored_instances_preserve_normals_and_material_sides() {
                                 _ => renderer.draw_test_camera(
                                     &scene,
                                     &mut pass,
-                                    GeometryPass::Fused { deferred_gi: false },
+                                    GeometryPass::Fused {
+                                        shadows: crate::shading::programs::CameraShadows::Maps,
+                                        deferred_gi: false,
+                                    },
                                 ),
                             }
                         }

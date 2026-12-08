@@ -6,7 +6,7 @@
 //! candidates, its finalize, then the section cull over the candidates it
 //! passed, appending their sections to their sets' draws (cull.wgsl).
 //! While occlusion culling runs, the renderer encodes its other two parts
-//! between the opaque stage's G-buffer passes: the late phase
+//! between the opaque stage's depth parts: the late phase
 //! (`encode_late`: the depth pyramid from the early set's depth, then the
 //! late instance cull, its finalize and the late section cull) and the
 //! pyramid again from the complete depth (`encode_pyramid`), which the next
@@ -347,7 +347,7 @@ impl Cull {
         );
     }
 
-    /// The late phase, after the G-buffer pass over the early set: the
+    /// The late phase, after the depth part over the early set: the
     /// pyramid from its depth, then, in one compute pass, the camera's late
     /// instance cull over the early phase's late list, its finalize and the
     /// late section cull over the candidates it passed and the late section
@@ -404,8 +404,8 @@ impl Cull {
         ctx.views.camera.culled_since(started);
     }
 
-    /// The pyramid again, from the complete opaque depth after the G-buffer
-    /// pass over the late set, for the next frame's early phase. Nothing
+    /// The pyramid again, from the complete opaque depth after the depth
+    /// part over the late set, for the next frame's early phase. Nothing
     /// where the camera's list culls no late phase.
     pub fn encode_pyramid(&mut self, ctx: &mut FrameContext<'_>) {
         if !ctx.views.camera.list.late() {

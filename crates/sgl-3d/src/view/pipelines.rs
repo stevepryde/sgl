@@ -34,8 +34,8 @@ mod variant;
 pub(crate) use crate::shading::programs::CameraShadows;
 pub(crate) use key::{LayerConstants, LitConstants};
 use key::{PipelineKey, Specialisation};
-pub(crate) use pass::{GeometryPass, depth};
-use pass::{attachments_fit, targets};
+use pass::attachments_fit;
+pub(crate) use pass::{GeometryPass, depth, targets};
 use programs::{Program, ProgramSet};
 pub(crate) use retention::PipelineSpecialisations;
 pub(crate) use variant::{Alpha, Cull, Variant};
@@ -80,6 +80,15 @@ pub(crate) struct GeometryPipelines {
 }
 
 impl GeometryPipelines {
+    /// The camera lighting's layout, with what `shadows` binds at group 3.
+    fn camera_layout(&self, shadows: CameraShadows) -> &wgpu::PipelineLayout {
+        match shadows {
+            CameraShadows::Maps => &self.lit,
+            CameraShadows::ShadowMask => &self.shadow_masked,
+            CameraShadows::ContactMask => &self.contact_shadowed,
+        }
+    }
+
     /// Create the shared layouts for this device and leave the cache empty
     /// until a frame or probe capture binds a geometry pipeline.
     pub fn new(
@@ -131,7 +140,13 @@ impl GeometryPipelines {
             anisotropy_inline: attachments_fit(&limits, &targets(GeometryPass::GBuffer, true)),
             fused_supported: attachments_fit(
                 &limits,
-                &targets(GeometryPass::Fused { deferred_gi: false }, true),
+                &targets(
+                    GeometryPass::Fused {
+                        shadows: CameraShadows::Maps,
+                        deferred_gi: false,
+                    },
+                    true,
+                ),
             ),
             unclipped_depth: device
                 .features()
@@ -279,17 +294,18 @@ impl GeometryPipelines {
             ),
             Lighting { shadows, .. } => (
                 Program::Geometry(GeometryForm::Camera { shadows }),
-                match shadows {
-                    CameraShadows::Maps => &self.lit,
-                    CameraShadows::ShadowMask => &self.shadow_masked,
-                    CameraShadows::ContactMask => &self.contact_shadowed,
-                },
+                self.camera_layout(shadows),
                 "scene lighting",
             ),
-            Fused { .. } => (
+            Fused { shadows, .. } => (
+                Program::Geometry(GeometryForm::Camera { shadows }),
+                self.camera_layout(shadows),
+                "fused scene geometry and lighting",
+            ),
+            Depth => (
                 Program::Geometry(GeometryForm::Plain),
                 &self.lit,
-                "fused scene geometry and lighting",
+                "opaque depth prepass",
             ),
             _ => (
                 Program::Geometry(GeometryForm::Plain),
@@ -297,6 +313,7 @@ impl GeometryPipelines {
                 "lit scene geometry",
             ),
         };
+        let layout = layout.clone();
         let tier = self.tier;
         let programs = match key.shader {
             Some(id) => self
@@ -306,7 +323,6 @@ impl GeometryPipelines {
             None => &mut self.programs,
         };
         let module = programs.module(tier, program, key.variant.occlusion_specular);
-        let layout = layout.clone();
         // Casters are depth-only: their cull selects the side that casts. A
         // directional cascade's depth is unclipped, so casters between the
         // light and the cascade are drawn at its near plane, as Bevy's
@@ -358,6 +374,10 @@ impl GeometryPipelines {
                 (SHADOW_MASKED_VS_ENTRY, Some(SHADOW_MASKED_FS_ENTRY))
             }
             Forward => (SOURCE_VS_ENTRY, Some(FS_ENTRY)),
+            // A masked material's prepass evaluates its coverage, which
+            // takes the whole fragment.
+            Depth if masked => (SOURCE_VS_ENTRY, Some(DEPTH_MASKED_FS_ENTRY)),
+            Depth => (DEPTH_VS_ENTRY, None),
             GBuffer if self.anisotropy_inline => (SOURCE_VS_ENTRY, Some(STABLE_FS_ENTRY)),
             GBuffer => (SOURCE_VS_ENTRY, Some(STABLE_LEGACY_FS_ENTRY)),
             GBufferAnisotropy => (SOURCE_VS_ENTRY, Some(ANISOTROPY_FS_ENTRY)),
@@ -390,13 +410,20 @@ impl GeometryPipelines {
         // (crates/bevy_pbr/src/render/mesh.rs 3534–3541).
         let blend = matches!(key.pass, Blended { .. })
             .then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        // The lighting pass keeps the motion its G-buffer pass wrote at the
+        // same depth (location 2), which the sky in its pass completes.
         let mut targets: Vec<_> = targets(key.pass, self.anisotropy_inline)
             .into_iter()
-            .map(|format| {
+            .enumerate()
+            .map(|(location, format)| {
                 Some(wgpu::ColorTargetState {
                     format,
                     blend,
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: if matches!(key.pass, Lighting { .. }) && location == 2 {
+                        wgpu::ColorWrites::empty()
+                    } else {
+                        wgpu::ColorWrites::ALL
+                    },
                 })
             })
             .collect();
@@ -416,6 +443,9 @@ impl GeometryPipelines {
         let mut constants = key.constants();
         if key.pass.caster() {
             constants.push(("caster_has_shader", f64::from(u8::from(shaded))));
+        }
+        if key.pass == Depth && !masked {
+            constants.push(("depth_has_shader", f64::from(u8::from(shaded))));
         }
         let (depth_write, depth_compare) = depth(key.pass);
         let pulled = key.pass.pulled();

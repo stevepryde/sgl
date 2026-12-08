@@ -912,6 +912,7 @@ impl Times {
             "deform",
             "cull",
             "directional shadow",
+            "depth prepass",
             "opaque geometry + lighting",
             "geometry",
             "opaque lighting",

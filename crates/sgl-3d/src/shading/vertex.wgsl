@@ -87,6 +87,12 @@ fn object_front_face(i:Fragment,front:bool)->bool {
 fn side_normal(normal:vec3<f32>,front:bool)->vec3<f32> {
  return normalize(normal)*select(-1.0,1.0,front);
 }
+// The world-space point of `position` on the instance whose object record is
+// at index `object`. Both `vertex` and `depth_vs` place their `@invariant`
+// raster clip position through this and `scene_raster_clip`.
+fn object_world_point(object:u32,position:vec3<f32>)->vec4<f32> {
+ return objects[object].model*vec4(position,1.);
+}
 // Where raster draws the world point `world`: its clip position, which
 // the view's jitter offsets in xy by 2 * jitter * w. The transmitted light's
 // exit point projects through it too (transmission.wgsl).

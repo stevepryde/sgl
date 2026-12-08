@@ -10,6 +10,12 @@ pub(crate) enum GeometryPass {
     Forward,
     /// The G-buffer and depth.
     GBuffer,
+    /// Depth alone, with no colour target: the fused form's prepass
+    /// (`stages::opaque`), whose depth the fused pass shades at `Equal`.
+    /// An opaque material's vertices are placed by position alone
+    /// (`depth_vs`), a masked one's cut-out texels discarded
+    /// (`depth_masked_fs`).
+    Depth,
     /// Anisotropy over the G-buffer's depth, on devices whose attachment
     /// budget leaves it out of `GBuffer`.
     GBufferAnisotropy,
@@ -25,8 +31,14 @@ pub(crate) enum GeometryPass {
         shadows: crate::shading::programs::CameraShadows,
         deferred_gi: bool,
     },
-    /// `GBuffer` and `Lighting` in one pass.
+    /// `GBuffer` and `Lighting` in one pass at the depth prepass's depth
+    /// (`Depth`), tested `Equal` without writing it, so each pixel is
+    /// shaded once, its surfaces shadowed as `shadows` says, bound at group
+    /// 3: the maps, or the contact mask (`shading::bind::contact_shadow`).
+    /// The ray-traced shadow mask is never one: its stage reads the
+    /// G-buffer this pass writes.
     Fused {
+        shadows: crate::shading::programs::CameraShadows,
         deferred_gi: bool,
     },
     /// A GPU-built directional cascade's casters, pulled as the camera's
@@ -155,9 +167,10 @@ pub(crate) fn depth(pass: GeometryPass) -> (bool, wgpu::CompareFunction) {
         | GeometryPass::VolumeEntry
         | GeometryPass::VolumeExit
         | GeometryPass::VolumeSecondExit => (true, Greater),
-        GeometryPass::GBuffer | GeometryPass::Fused { .. } => (true, GreaterEqual),
+        GeometryPass::GBuffer | GeometryPass::Depth => (true, GreaterEqual),
         GeometryPass::GBufferAnisotropy
         | GeometryPass::Lighting { .. }
+        | GeometryPass::Fused { .. }
         | GeometryPass::TemporalComposition { footprint: false }
         | GeometryPass::PlanarCoverage => (false, Equal),
         GeometryPass::Blended { .. } | GeometryPass::TemporalComposition { footprint: true } => {
@@ -167,8 +180,9 @@ pub(crate) fn depth(pass: GeometryPass) -> (bool, wgpu::CompareFunction) {
 }
 
 /// The colour targets `pass` writes, `GBuffer` with anisotropy when
-/// `anisotropy_inline`.
-pub(super) fn targets(pass: GeometryPass, anisotropy_inline: bool) -> Vec<wgpu::TextureFormat> {
+/// `anisotropy_inline`: the layout of its render pass, which the backdrop
+/// draws drawn in that pass take too (`stages::opaque::backdrop`).
+pub(crate) fn targets(pass: GeometryPass, anisotropy_inline: bool) -> Vec<wgpu::TextureFormat> {
     use GeometryPass::*;
     match pass {
         Forward => vec![gbuffer::COLOR, gbuffer::MOTION],
@@ -201,7 +215,7 @@ pub(super) fn targets(pass: GeometryPass, anisotropy_inline: bool) -> Vec<wgpu::
             gbuffer::SOURCE_ID,
             gbuffer::ANISOTROPY,
         ],
-        DirectionalShadow | PairedShadow | CaptureShadow | LocalShadow => Vec::new(),
+        Depth | DirectionalShadow | PairedShadow | CaptureShadow | LocalShadow => Vec::new(),
         Blended { .. } => vec![gbuffer::COLOR],
         Receivers => vec![gbuffer::RECEIVER, gbuffer::MOTION],
         TemporalComposition { .. }

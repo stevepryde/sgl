@@ -1536,6 +1536,7 @@ fn lod_fused_source_preserves_pixels_and_uses_alternative_identity() {
             }
             renderer.prepare_test_frame(&device, &queue, &mut scene, &input, &Settings::default());
             let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.encode_test_depth_prepass(&scene, &mut encoder, &views[8]);
             let attachments: Vec<_> = views[..8]
                 .iter()
                 .map(|view| {
@@ -1557,7 +1558,7 @@ fn lod_fused_source_preserves_pixels_and_uses_alternative_identity() {
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &views[8],
                         depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(0.),
+                            load: wgpu::LoadOp::Load,
                             store: wgpu::StoreOp::Store,
                         }),
                         stencil_ops: None,
@@ -1567,7 +1568,10 @@ fn lod_fused_source_preserves_pixels_and_uses_alternative_identity() {
                 renderer.draw_test_camera(
                     &scene,
                     &mut pass,
-                    GeometryPass::Fused { deferred_gi: false },
+                    GeometryPass::Fused {
+                        shadows: crate::shading::programs::CameraShadows::Maps,
+                        deferred_gi: false,
+                    },
                 );
             }
             queue.submit([encoder.finish()]);

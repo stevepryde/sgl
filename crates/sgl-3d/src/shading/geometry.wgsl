@@ -1,8 +1,10 @@
 // Scene geometry's camera and probe-capture passes, all over pulled vertices
-// (source_vs): the G-buffer (stable_fs and its fallbacks), lit color with
-// motion (fs), lit color with its ambient light, motion and exact primitive
-// identity (source_fs), the G-buffer and source_fs's outputs at once
-// (fused_opaque_fs), blended receivers as the surface (receiver_fs),
+// (source_vs, or depth_vs's position alone): the fused form's depth prepass
+// (depth_vs, depth_masked_fs), the G-buffer (stable_fs and its fallbacks),
+// lit color with motion (fs), lit color with its ambient light, motion and
+// exact primitive identity (source_fs), the G-buffer and source_fs's outputs
+// at once at the prepass's depth (fused_opaque_fs), blended receivers as the
+// surface (receiver_fs),
 // blended surfaces' colour (blended_fs), the temporal transparency and
 // composition mask over moving opaque surfaces (temporal_composition_fs) and
 // the volume layers' depth (volume_entry_fs, volume_exit_fs,
@@ -147,6 +149,41 @@ struct LegacyStableOutput {
  o.source_id=v.source_id;
  return o;
 }
+// The fused form's depth prepass (stages/opaque), which the fused pass then
+// shades at Equal depth without writing it, as Godot b130438's colour pass
+// follows its depth prepass (servers/rendering/renderer_rd/forward_clustered/
+// scene_shader_forward_clustered.cpp 451-457) and Wicked 4323a33's main pass
+// its (DSSTYPE_DEPTHREADEQUAL, WickedEngine/wiRenderer.cpp 2055, 2495-2496):
+// an opaque material's vertex by its position alone, with no varying, where
+// source_vs pulls its whole vertex. Its position is
+// source_vs's, the same pulled position placed by the same functions
+// (vertex), and @invariant, so the fused pass's depth equals it exactly in
+// another program and pipeline (WGSL's invariant attribute; wgpu's Metal
+// backend compiles with preserveInvariance). A material with a vertex
+// function (depth_has_shader, a pipeline constant) pulls the vertex that
+// function takes; one without passes its position through unchanged
+// (shader_default.wgsl), so its depth needs the position alone.
+override depth_has_shader:bool=false;
+@vertex fn depth_vs(@builtin(vertex_index) draw_vertex:u32,drawn:DrawInstance)->@invariant @builtin(position) vec4<f32> {
+ if drawn_dummy(drawn,draw_vertex) {
+  return SCENE_DUMMY_CLIP;
+ }
+ let index=drawn_index(drawn,draw_vertex);
+ var position:vec3<f32>;
+ if depth_has_shader {
+  let v=scene_source_vertex(drawn.object,drawn.mesh,index);
+  let rest=MaterialVertex(v.position,v.normal,v.tangent,v.uv,v.color,v.shader_data,vec4(0.));
+  position=material_shaded_vertex(drawn.object,rest,false).position;
+ } else {
+  position=scene_pulled_position(drawn.object,drawn.mesh,scene_pulled_vertex(drawn.mesh,index));
+ }
+ return scene_raster_clip(object_world_point(drawn.object,position));
+}
+// A masked material's prepass fragment, through source_vs: its cut-out
+// texels discarded, so its depth is its coverage's.
+@fragment fn depth_masked_fs(i:Fragment,@builtin(front_facing) raster_front:bool) {
+ material_alpha_discard(raster_material(i,object_front_face(i,raster_front)).base_color.a);
+}
 struct SourceOutput {
  @location(0) color:vec4<f32>,
  @location(1) ambient:vec4<f32>,
@@ -158,7 +195,10 @@ struct SourceOutput {
  return SourceOutput(camera_color(s.shaded),camera_ambient(s.shaded),s.motion,i.source_id);
 }
 
-// One depth owner writes both the stable inputs and their primary source.
+// One pass writes both the stable inputs and their primary source, at the
+// depth prepass's depth: each pixel's surface once. A masked material's
+// fragment still discards its cut-out texels, so one coplanar with the
+// surface the prepass kept leaves it.
 struct FusedOpaqueOutput {
  @location(0) normal:vec4<f32>,
  @location(1) material:vec4<f32>,

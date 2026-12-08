@@ -171,8 +171,10 @@ pub(crate) struct PipelineKey {
 }
 
 impl PipelineKey {
-    /// Shader-driven masked casters take material-map diagnostics; other
-    /// casters and the volume layers take no layer or lit constants;
+    /// Shader-driven masked casters and depth-prepass draws take the
+    /// diagnostics that can affect their alpha discard; other
+    /// casters, plain depth-prepass draws and the volume layers take no layer
+    /// or lit constants;
     /// indexed casters read the positions they are given, deformed or not,
     /// and pulled ones pull a deforming instance's deformed positions. Only
     /// the blended passes take `transmission`.
@@ -183,14 +185,16 @@ impl PipelineKey {
         (layers, lit): (LayerConstants, LitConstants),
         transmission: bool,
     ) -> Self {
-        let constant = pass.caster() || pass.volume();
-        let shaded_mask = pass.caster() && variant.alpha == Alpha::Mask && shader.is_some();
-        // The map bindings the pass's programs sample: none for a caster of
-        // an opaque material, the base map alone for a masked material's
-        // caster without a shader (material_base_color), else every one.
+        let depth_only = pass.caster() || pass == GeometryPass::Depth;
+        let constant = depth_only || pass.volume();
+        let shaded_mask = variant.alpha == Alpha::Mask && shader.is_some();
+        // The map bindings the pass's programs sample: none for a caster or
+        // the depth prepass of an opaque material, the base map alone for a
+        // masked material's without a shader (material_base_color), else
+        // every one.
         let sampled: u32 = if !samples_maps(pass, variant.alpha) {
             0
-        } else if pass.caster() && shader.is_none() {
+        } else if depth_only && shader.is_none() {
             1 << group2::map_slot(group2::BASE_MAP)
         } else {
             u32::MAX
@@ -198,8 +202,9 @@ impl PipelineKey {
         // Whether the pass's programs read the occlusion and specular maps:
         // every pass that samples every map but those whose outputs take
         // neither occlusion nor F0 (the receivers' traced lobe, which takes
-        // only the G-buffer's lit bit of them, the temporal composition's
-        // and the planar reflectors' coverage and the anisotropy target),
+        // only the G-buffer's lit bit of them, the depth prepass's, the
+        // temporal composition's and the planar reflectors' coverage and the
+        // anisotropy target),
         // unless a game's shader, which
         // may read them for coverage, runs there; never the volume layers,
         // which evaluate no material. Where they are not read, their
@@ -211,6 +216,7 @@ impl PipelineKey {
                 || !matches!(
                     pass,
                     GeometryPass::Receivers
+                        | GeometryPass::Depth
                         | GeometryPass::TemporalComposition { .. }
                         | GeometryPass::PlanarCoverage
                         | GeometryPass::GBufferAnisotropy
@@ -244,8 +250,13 @@ impl PipelineKey {
                 occlusion_specular: variant.occlusion_specular && reads_occlusion_specular,
                 ..variant
             },
-            layers: if shaded_mask {
+            layers: if pass.caster() && shaded_mask {
                 layers.material_maps()
+            } else if pass == GeometryPass::Depth && shaded_mask {
+                LayerConstants {
+                    baked_lighting: true,
+                    ..layers
+                }
             } else if constant {
                 LayerConstants::ALL
             } else {
@@ -296,8 +307,8 @@ impl PipelineKey {
     /// material_raster.wgsl), for the pulled passes deformed vertices, and
     /// for the camera and probe passes the layers and the lit constants and
     /// whether they write motion (`motion_vertices`, material_shader.wgsl:
-    /// not the blended draws, the temporal composition mask, the planar
-    /// coverage mask or the volume layers), and for the
+    /// not the blended draws, the depth prepass, the temporal composition
+    /// mask, the planar coverage mask or the volume layers), and for the
     /// blended passes whether transmission is compiled in.
     pub(super) fn constants(self) -> Vec<(&'static str, f64)> {
         // The temporal composition's footprint marks cut-out texels too.
@@ -318,6 +329,7 @@ impl PipelineKey {
             let motion = !matches!(
                 self.pass,
                 GeometryPass::Blended { .. }
+                    | GeometryPass::Depth
                     | GeometryPass::TemporalComposition { .. }
                     | GeometryPass::PlanarCoverage
             ) && !self.pass.volume();
@@ -325,8 +337,8 @@ impl PipelineKey {
         }
         // The camera's opaque lighting alone leaves the dynamic GI cascades'
         // light to the opaque stage's resolve.
-        if let GeometryPass::Lighting { deferred_gi, .. } | GeometryPass::Fused { deferred_gi } =
-            self.pass
+        if let GeometryPass::Lighting { deferred_gi, .. }
+        | GeometryPass::Fused { deferred_gi, .. } = self.pass
         {
             constants.push(("deferred_gi_enabled", f64::from(u8::from(deferred_gi))));
         }
@@ -374,8 +386,8 @@ fn occlusion_specular_slots() -> u32 {
 /// Whether `pass`'s programs sample a material of `alpha`'s maps
 /// (material_raster.wgsl), so take its `alpha_mask`,
 /// `material_shader_sampled_maps`, `material_uv1_enabled` and
-/// `material_transforms_enabled` constants: every pass but a caster of an
-/// opaque material, which reads no texel.
+/// `material_transforms_enabled` constants: every pass but a caster or the
+/// depth prepass of an opaque material, which reads no texel.
 fn samples_maps(pass: GeometryPass, alpha: Alpha) -> bool {
-    !pass.caster() || alpha == Alpha::Mask
+    !(pass.caster() || pass == GeometryPass::Depth) || alpha == Alpha::Mask
 }
