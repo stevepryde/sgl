@@ -155,9 +155,32 @@ upstream defects fixed and the browser features mapped last.
   command buffer's handle, sets each colour attachment's store op twice,
   and copies an encoder's label into a Rust `String` at `finish`. The port
   gathers them on the stack (`with_js_slice`: 8, or 16 bind group entries,
-  before it spills into a `Vec`), submits one command buffer by reference,
-  sets the store op once, and reads the label and passes it on as a JS
-  string (`ext_bindings`), so those calls allocate nothing in Rust.
+  before it spills into a `Vec`) and sets the store op once, so those calls
+  allocate nothing in Rust.
+- **Per-frame JS garbage (SGL, #1064, [D-170](../../specs/decisions.md)).**
+  wasm-bindgen's generated glue builds a JS object for every descriptor and
+  dictionary, an array for every slice of handles, a `Uint8Array` or
+  `Uint32Array` view for every byte slice, offset slice and string, and a
+  closure and `arguments` object for every `catch` binding, so every pass,
+  buffer write, dynamic-offset bind, encoder and submit left garbage on the
+  JS heap. Upstream also asks the browser for a buffer's size and usage on
+  every `write_buffer_with`, reads an encoder's label back at `finish`, and
+  allocates every staging buffer. The port routes those calls through
+  helpers in `ext_bindings.rs`, one call apiece, whose JavaScript is an
+  `inline_js` module: `writeBuffer` and `setBindGroup` read the bytes and
+  offsets in place from the wasm memory (`memory.buffer`, read at each
+  call, so a grown memory's detached buffer is never passed); render pass,
+  compute pass, command encoder and command buffer descriptors, their
+  attachments, clear colours and timestamp writes, and submit arrays of up
+  to 8 command buffers are objects made once and refilled, each handle
+  cleared as the call returns so none is kept past it; an unlabelled,
+  untimed compute pass and an unlabelled encoder and `finish` pass no
+  descriptor; exceptions are caught in the helpers; and labels are kept as
+  JS strings per thread, the last 128 matched by text. `WebBuffer` keeps
+  its size and usage, `WebCommandEncoder` its label, and `WebQueue` up to
+  four staging buffers for reuse. More than 8 colour attachments take
+  upstream's mapping, and more than 8 command buffers `with_js_slice`. A
+  game serves wasm-bindgen's whole output, `snippets/` included.
 - **Texture format tiers (SGL addition, [D-82](../../specs/decisions.md)).**
   Upstream maps neither of the browser's `texture-formats-tier1` and
   `texture-formats-tier2`, so a device could not use the storage formats and

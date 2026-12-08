@@ -53,6 +53,10 @@ web backend does. SPIR-V, GLSL and naga IR shader sources need this crate's
   for example) returns wgpu's "handle unavailable" error, and the browser's
   reason goes to the console.
 - wgpu's `fragile-send-sync-non-atomic-wasm` feature is not supported.
+- The crate carries a small JavaScript module, so `wasm-bindgen` writes a
+  `snippets/` directory beside the game's `.js` and `.wasm`: serve the whole
+  output directory. Its passes, buffer writes, dynamic offsets and submits
+  leave no garbage on the JS heap once warmed (PROVENANCE.md).
 
 [PROVENANCE.md](PROVENANCE.md) lists where the port departs from upstream and
 how to port a wgpu upgrade.

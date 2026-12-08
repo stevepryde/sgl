@@ -160,8 +160,30 @@ pub async fn run() -> String {
         "asynchronous pipeline error",
         async_pipeline_error(&gpu).await,
     );
+    hot_paths(&mut report, &gpu).await;
     device_handlers(&mut report, &gpu).await;
     report
+}
+
+/// The checks of the per-frame calls that read the wasm memory in place and
+/// reuse JS descriptors (#1064).
+async fn hot_paths(report: &mut String, gpu: &Gpu) {
+    record(
+        report,
+        "writes across memory growth",
+        writes_across_memory_growth(gpu).await,
+    );
+    record(
+        report,
+        "dynamic offsets across memory growth",
+        dynamic_offsets_across_memory_growth(gpu).await,
+    );
+    record(report, "render pass shapes", render_pass_shapes(gpu).await);
+    record(
+        report,
+        "frame without JS garbage",
+        frame_without_js_garbage(gpu),
+    );
 }
 
 /// The checks of a device's uncaptured-error and device-lost handlers, each
@@ -1741,4 +1763,723 @@ async fn device_lost_callback(gpu: &Gpu) -> Result<String, String> {
     let ran = earlier.load(Ordering::Relaxed);
     ensure!(ran == 0, "earlier callbacks ran {ran} times");
     Ok(format!("{reason:?}: {message:?}"))
+}
+
+// --- Hot paths without JS garbage (#1064) ---
+// The backend reads written bytes and dynamic offsets in place from the wasm
+// memory's `ArrayBuffer`, which growing the memory detaches and replaces, and
+// fills reused JS descriptors. These checks grow the memory between calls,
+// change a render pass's shape from one pass to the next, and watch the
+// browser's own entry points over warmed frames.
+
+/// 256 pages, 16 MiB, each time a check grows the memory.
+const GROW_PAGES: u32 = 256;
+/// Dynamic-offset entries sit 256 bytes apart, WebGPU's default alignment.
+const STRIDE: u32 = 256;
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+/// What `Tints` draws for each uniform entry, in order.
+const TINTS: [[u8; 4]; 4] = [RED, GREEN, BLUE, WHITE];
+
+/// Grows the wasm memory by `GROW_PAGES` from JS, which detaches the
+/// `ArrayBuffer` every view of the memory made before stood on.
+fn grow_memory() -> Result<(), String> {
+    let memory: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
+    let before: js_sys::ArrayBuffer = memory.buffer().unchecked_into();
+    memory.grow(GROW_PAGES);
+    ensure!(
+        before.byte_length() == 0,
+        "growing the memory left its old buffer attached"
+    );
+    Ok(())
+}
+
+fn write_with(gpu: &Gpu, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) -> Result<(), String> {
+    let size = NonZeroU64::new(data.len() as u64).ok_or("an empty write")?;
+    gpu.queue
+        .write_buffer_with(buffer, offset, size)
+        .ok_or("write_buffer_with refused the write")?
+        .copy_from_slice(data);
+    Ok(())
+}
+
+/// `write_buffer` and `write_buffer_with` before and right after the memory
+/// grows put their exact bytes where they say.
+async fn writes_across_memory_growth(gpu: &Gpu) -> Result<String, String> {
+    const LEN: usize = 256;
+    let pattern = |seed: u8| -> Vec<u8> {
+        (0..=u8::MAX)
+            .map(|i| i.wrapping_mul(seed).wrapping_add(seed / 2))
+            .collect()
+    };
+    let parts = [pattern(3), pattern(5), pattern(7), pattern(11)];
+    let size = (LEN * parts.len()) as u64;
+    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("written"),
+        size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    gpu.queue.write_buffer(&buffer, 0, &parts[0]);
+    write_with(gpu, &buffer, LEN as u64, &parts[1])?;
+    grow_memory()?;
+    gpu.queue.write_buffer(&buffer, 2 * LEN as u64, &parts[2]);
+    write_with(gpu, &buffer, 3 * LEN as u64, &parts[3])?;
+    // A second staging buffer, which the first one's return supplies.
+    write_with(gpu, &buffer, 3 * LEN as u64 + 16, &parts[0][..32])?;
+
+    let readback = readback_buffer(gpu, size);
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    encoder.copy_buffer_to_buffer(&buffer, 0, &readback, 0, size);
+    gpu.queue.submit([encoder.finish()]);
+    let got = read(&readback, 0..size).await?;
+    let mut expected = parts.concat();
+    expected[3 * LEN + 16..3 * LEN + 48].copy_from_slice(&parts[0][..32]);
+    for (at, (&got, &expected)) in got.iter().zip(&expected).enumerate() {
+        ensure!(got == expected, "byte {at} is {got}, expected {expected}");
+    }
+    Ok(format!(
+        "{size} bytes from write_buffer and write_buffer_with, half after {} MiB of growth",
+        GROW_PAGES / 16
+    ))
+}
+
+/// A compute pipeline whose uniform entry (index, value) at one dynamic
+/// offset is stored at that index of the storage region at a second.
+struct Picks {
+    pipeline: wgpu::ComputePipeline,
+    bind_group: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
+    out: wgpu::Buffer,
+}
+
+/// Each `Picks` uniform entry `k` holds index `k` and value `PICK_BASE + k`.
+const PICK_BASE: u32 = 0xa0;
+
+impl Picks {
+    fn new(gpu: &Gpu) -> Self {
+        let module = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("picks"),
+                source: wgpu::ShaderSource::Wgsl(
+                    "
+struct Pick { index: u32, value: u32, pad: vec2<u32> }
+@group(0) @binding(0) var<uniform> pick: Pick;
+@group(0) @binding(1) var<storage, read_write> out: array<u32, 4>;
+
+@compute @workgroup_size(1)
+fn main() {
+    out[pick.index] = pick.value;
+}
+"
+                    .into(),
+                ),
+            });
+        let entry = |binding, ty, size| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty,
+                has_dynamic_offset: true,
+                min_binding_size: NonZeroU64::new(size),
+            },
+            count: None,
+        };
+        let layout = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("picks"),
+                entries: &[
+                    entry(0, wgpu::BufferBindingType::Uniform, 16),
+                    entry(1, wgpu::BufferBindingType::Storage { read_only: false }, 16),
+                ],
+            });
+        let pipeline_layout = gpu
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("picks"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+        let pipeline = gpu
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("picks"),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+        let mut contents = vec![0u8; 4 * STRIDE as usize];
+        for k in 0..4u32 {
+            let at = (k * STRIDE) as usize;
+            contents[at..at + 4].copy_from_slice(&k.to_le_bytes());
+            contents[at + 4..at + 8].copy_from_slice(&(PICK_BASE + k).to_le_bytes());
+        }
+        let uniform = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("picks"),
+                contents: &contents,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let out = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("picked"),
+            size: u64::from(4 * STRIDE),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let binding = |binding, buffer| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer,
+                offset: 0,
+                size: NonZeroU64::new(16),
+            }),
+        };
+        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("picks"),
+            layout: &layout,
+            entries: &[binding(0, &uniform), binding(1, &out)],
+        });
+        Self {
+            pipeline,
+            bind_group,
+            uniform,
+            out,
+        }
+    }
+}
+
+/// A render pipeline that fills what the scissor leaves with the colour of
+/// the uniform entry at its dynamic offset, one of `TINTS`.
+struct Tints {
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
+}
+
+impl Tints {
+    fn new(gpu: &Gpu) -> Self {
+        let module = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("tints"),
+                source: wgpu::ShaderSource::Wgsl(
+                    "
+@group(0) @binding(0) var<uniform> tint: vec4<f32>;
+
+@vertex
+fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    var positions = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    return vec4(positions[index], 0.0, 1.0);
+}
+
+@fragment
+fn fs() -> @location(0) vec4<f32> {
+    return tint;
+}
+"
+                    .into(),
+                ),
+            });
+        let layout = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("tints"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(16),
+                    },
+                    count: None,
+                }],
+            });
+        let pipeline_layout = gpu
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("tints"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+        let pipeline = gpu
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("tints"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+        let mut contents = vec![0u8; TINTS.len() * STRIDE as usize];
+        for (k, tint) in TINTS.iter().enumerate() {
+            for (channel, &value) in tint.iter().enumerate() {
+                let at = k * STRIDE as usize + channel * 4;
+                contents[at..at + 4].copy_from_slice(&(f32::from(value) / 255.0).to_le_bytes());
+            }
+        }
+        let uniform = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tints"),
+                contents: &contents,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tints"),
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniform,
+                    offset: 0,
+                    size: NonZeroU64::new(16),
+                }),
+            }],
+        });
+        Self {
+            pipeline,
+            bind_group,
+            uniform,
+        }
+    }
+}
+
+fn tint_target(gpu: &Gpu) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = target(
+        gpu,
+        wgpu::TextureFormat::Rgba8Unorm,
+        1,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
+/// Checks that column `x` of `texture` is `TINTS[order[x]]` everywhere.
+async fn columns(
+    gpu: &Gpu,
+    texture: &wgpu::Texture,
+    order: [u32; 4],
+    what: &str,
+) -> Result<(), String> {
+    for (index, got) in texels(gpu, texture, 0).await?.into_iter().enumerate() {
+        let x = index % SIZE as usize;
+        let expected = TINTS[order[x] as usize];
+        ensure!(
+            got == expected,
+            "{what}: pixel ({x}, {}) is {got:?}, expected {expected:?} (tint {})",
+            index / SIZE as usize,
+            order[x]
+        );
+    }
+    Ok(())
+}
+
+/// Dynamic offsets given to a compute pass, a render pass and a render
+/// bundle encoder, half before and half after the memory grows, select
+/// exactly the entries they name.
+async fn dynamic_offsets_across_memory_growth(gpu: &Gpu) -> Result<String, String> {
+    // (uniform entry, storage region) for each dispatch, and the tint of
+    // each column drawn directly and from bundles.
+    const PLAN: [(u32, u32); 4] = [(0, 2), (1, 0), (2, 3), (3, 1)];
+    const DIRECT: [u32; 4] = [2, 0, 3, 1];
+    const BUNDLED: [u32; 4] = [1, 3, 0, 2];
+    let picks = Picks::new(gpu);
+    let tints = Tints::new(gpu);
+    let (direct, direct_view) = tint_target(gpu);
+    let (from_bundles, from_bundles_view) = tint_target(gpu);
+
+    let mut bundles = Vec::new();
+    for (x, tint) in BUNDLED.into_iter().enumerate() {
+        if x == 2 {
+            grow_memory()?;
+        }
+        let mut encoder =
+            gpu.device
+                .create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                    label: Some("tint column"),
+                    color_formats: &[Some(wgpu::TextureFormat::Rgba8Unorm)],
+                    depth_stencil: None,
+                    sample_count: 1,
+                    multiview: None,
+                });
+        encoder.set_pipeline(&tints.pipeline);
+        encoder.set_bind_group(0, &tints.bind_group, &[tint * STRIDE]);
+        encoder.draw(0..3, 0..1);
+        bundles.push(encoder.finish(&wgpu::RenderBundleDescriptor {
+            label: Some("tint column"),
+        }));
+    }
+
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("picks"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&picks.pipeline);
+        for (i, (entry, region)) in PLAN.into_iter().enumerate() {
+            if i == 2 {
+                grow_memory()?;
+            }
+            pass.set_bind_group(0, &picks.bind_group, &[entry * STRIDE, region * STRIDE]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+    }
+    for (view, use_bundles) in [(&direct_view, false), (&from_bundles_view, true)] {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("tint columns"),
+            color_attachments: &[Some(color_attachment(view, None))],
+            ..Default::default()
+        });
+        for x in 0..SIZE {
+            pass.set_scissor_rect(x, 0, 1, SIZE);
+            if use_bundles {
+                pass.execute_bundles([&bundles[x as usize]]);
+                continue;
+            }
+            if x == 2 {
+                grow_memory()?;
+            }
+            pass.set_pipeline(&tints.pipeline);
+            pass.set_bind_group(0, &tints.bind_group, &[DIRECT[x as usize] * STRIDE]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+    let size = u64::from(4 * STRIDE);
+    let readback = readback_buffer(gpu, size);
+    encoder.copy_buffer_to_buffer(&picks.out, 0, &readback, 0, size);
+    gpu.queue.submit([encoder.finish()]);
+
+    let bytes = read(&readback, 0..size).await?;
+    let mut expected = vec![0u32; (size / 4) as usize];
+    for (entry, region) in PLAN {
+        expected[(region * STRIDE / 4 + entry) as usize] = PICK_BASE + entry;
+    }
+    for (word, (got, &expected)) in bytes.chunks_exact(4).zip(&expected).enumerate() {
+        let got = u32::from_le_bytes([got[0], got[1], got[2], got[3]]);
+        ensure!(
+            got == expected,
+            "storage word {word} is {got:#x}, expected {expected:#x}"
+        );
+    }
+    columns(gpu, &direct, DIRECT, "render pass").await?;
+    columns(gpu, &from_bundles, BUNDLED, "render bundles").await?;
+    Ok(format!(
+        "4 compute dispatches with 2 offsets each, 4 draws and 4 bundles, {} MiB of growth between halves",
+        GROW_PAGES / 16
+    ))
+}
+
+fn clear<T>(value: T, store: wgpu::StoreOp) -> wgpu::Operations<T> {
+    wgpu::Operations {
+        load: wgpu::LoadOp::Clear(value),
+        store,
+    }
+}
+
+/// A pass with two multisampled colour attachments around an empty slot,
+/// resolve targets and a depth-stencil attachment, then a pass with one
+/// single-sampled attachment that loads and nothing else: the second keeps
+/// nothing of the first. A kept resolve target, depth-stencil attachment or
+/// clear would fail validation or change the second target's texels.
+async fn render_pass_shapes(gpu: &Gpu) -> Result<String, String> {
+    let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    let copied = attachment | wgpu::TextureUsages::COPY_SRC;
+    let rgba = wgpu::TextureFormat::Rgba8Unorm;
+    let [ms0, ms2] = [0; 2].map(|_| target(gpu, rgba, 4, attachment));
+    let [resolved0, resolved2] = [0; 2].map(|_| target(gpu, rgba, 1, copied));
+    let depth = target(gpu, wgpu::TextureFormat::Depth24PlusStencil8, 4, attachment);
+    let view =
+        |texture: &wgpu::Texture| texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let [ms0, ms2, resolved0_view, resolved2_view, depth] =
+        [&ms0, &ms2, &resolved0, &resolved2, &depth].map(view);
+    let pipeline = draw_pipeline(gpu, 1);
+
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("render pass shapes"),
+        });
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("shapes: multisampled targets"),
+        color_attachments: &[
+            Some(wgpu::RenderPassColorAttachment {
+                view: &ms0,
+                depth_slice: None,
+                resolve_target: Some(&resolved0_view),
+                ops: clear(wgpu::Color::BLUE, wgpu::StoreOp::Discard),
+            }),
+            None,
+            Some(wgpu::RenderPassColorAttachment {
+                view: &ms2,
+                depth_slice: None,
+                resolve_target: Some(&resolved2_view),
+                ops: clear(wgpu::Color::WHITE, wgpu::StoreOp::Store),
+            }),
+        ],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: &depth,
+            depth_ops: Some(clear(0.25, wgpu::StoreOp::Store)),
+            stencil_ops: Some(clear(7, wgpu::StoreOp::Store)),
+        }),
+        ..Default::default()
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("shapes: one target"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &resolved2_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&pipeline);
+        pass.draw(3..6, 0..1);
+    }
+    gpu.queue.submit([encoder.finish()]);
+    if let Some(error) = scope.pop().await {
+        return Err(format!("the passes failed validation: {error}"));
+    }
+
+    for (index, got) in texels(gpu, &resolved0, 0).await?.into_iter().enumerate() {
+        ensure!(
+            got == BLUE,
+            "first resolve target pixel {index} is {got:?}, expected blue"
+        );
+    }
+    for (index, got) in texels(gpu, &resolved2, 0).await?.into_iter().enumerate() {
+        let x = index % SIZE as usize;
+        let expected = if x < 2 { WHITE } else { GREEN };
+        ensure!(
+            got == expected,
+            "second target pixel ({x}, {}) is {got:?}, expected {expected:?}",
+            index / SIZE as usize
+        );
+    }
+    Ok("a 4x pass with slots 0 and 2, resolves and depth-stencil, then one loaded target drawn half green".into())
+}
+
+// Watches the browser's entry points the backend calls: typed-array views
+// made by `subarray` (wasm-bindgen's glue makes one for every slice and
+// string it hands JS), and the descriptor, array, data and offsets objects
+// each call is given, which must be the same reused objects every call and
+// hold no handle once the call returns.
+#[wasm_bindgen(inline_js = r#"
+export function watchCalls() {
+  const state = {
+    views: 0, render: new Set(), compute: new Set(), encoders: new Set(),
+    submits: new Set(), data: new Set(), offsets: new Set(), restore: [],
+  };
+  const wrap = (proto, name, note) => {
+    const original = proto[name];
+    proto[name] = function (...args) {
+      note(args);
+      return original.apply(this, args);
+    };
+    state.restore.push(() => { proto[name] = original; });
+  };
+  wrap(Object.getPrototypeOf(Uint8Array.prototype), "subarray", () => state.views++);
+  wrap(GPUCommandEncoder.prototype, "beginRenderPass", (args) => state.render.add(args[0]));
+  wrap(GPUCommandEncoder.prototype, "beginComputePass", (args) => state.compute.add(args[0]));
+  wrap(GPUDevice.prototype, "createCommandEncoder", (args) => state.encoders.add(args[0]));
+  wrap(GPUCommandEncoder.prototype, "finish", (args) => state.encoders.add(args[0]));
+  wrap(GPUQueue.prototype, "submit", (args) => state.submits.add(args[0]));
+  wrap(GPUQueue.prototype, "writeBuffer", (args) => state.data.add(args[2]));
+  for (const encoder of [GPURenderPassEncoder, GPUComputePassEncoder, GPURenderBundleEncoder]) {
+    wrap(encoder.prototype, "setBindGroup", (args) => { if (args.length > 2) state.offsets.add(args[2]); });
+  }
+  return state;
+}
+
+export function stopWatching(state) {
+  for (const restore of state.restore) restore();
+  const problems = [];
+  const one = (set, what) => { if (set.size !== 1) problems.push(`${set.size} distinct ${what}`); };
+  if (state.views !== 0) problems.push(`${state.views} typed-array views made`);
+  one(state.render, "render pass descriptors");
+  for (const desc of state.render) {
+    if (desc.colorAttachments.some((attachment) => attachment !== null)
+        || desc.depthStencilAttachment !== undefined || desc.occlusionQuerySet !== undefined
+        || desc.timestampWrites !== undefined || desc.label !== undefined) {
+      problems.push("a render pass descriptor kept an attachment, query set or label");
+    }
+  }
+  const computes = [...state.compute].filter((desc) => desc !== undefined);
+  if (!state.compute.has(undefined)) problems.push("an unlabelled compute pass took a descriptor");
+  one(new Set(computes), "labelled compute pass descriptors");
+  for (const desc of computes) {
+    if (desc.label !== undefined || desc.timestampWrites !== undefined) problems.push("a compute pass descriptor kept its label");
+  }
+  one(state.encoders, "command encoder and buffer descriptors");
+  for (const desc of state.encoders) {
+    if (desc?.label !== undefined) problems.push("a command encoder descriptor kept its label");
+  }
+  one(state.submits, "submit arrays");
+  for (const list of state.submits) {
+    if (list.some((buffer) => buffer !== null)) problems.push("a submit array kept a command buffer");
+  }
+  one(state.data, "writeBuffer sources");
+  for (const data of state.data) {
+    if (!(data instanceof ArrayBuffer)) problems.push(`writeBuffer was given a ${data?.constructor?.name}`);
+  }
+  one(state.offsets, "dynamic offset arrays");
+  for (const offsets of state.offsets) {
+    if (!(offsets instanceof Uint32Array) || offsets.byteOffset !== 0 || offsets.byteLength !== offsets.buffer.byteLength) {
+      problems.push("dynamic offsets were not a view of the whole memory");
+    }
+  }
+  return problems.join("; ");
+}
+"#)]
+extern "C" {
+    #[wasm_bindgen(js_name = watchCalls)]
+    fn watch_calls() -> JsValue;
+    #[wasm_bindgen(js_name = stopWatching)]
+    fn stop_watching(state: &JsValue) -> String;
+}
+
+/// What a frame of `frame_without_js_garbage` draws with.
+struct Frame {
+    picks: Picks,
+    tints: Tints,
+    targets: [wgpu::TextureView; 3],
+    depth: wgpu::TextureView,
+    tint: Vec<u8>,
+    pick: Vec<u8>,
+}
+
+fn encode_frame(gpu: &Gpu, frame: &Frame) -> Result<(), String> {
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("frame"),
+        });
+    gpu.queue
+        .write_buffer(&frame.tints.uniform, u64::from(3 * STRIDE), &frame.tint);
+    write_with(
+        gpu,
+        &frame.picks.uniform,
+        u64::from(3 * STRIDE),
+        &frame.pick,
+    )?;
+    let color = |view| {
+        Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::GREEN),
+                store: wgpu::StoreOp::Store,
+            },
+        })
+    };
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("frame: targets"),
+        color_attachments: &[color(&frame.targets[0]), color(&frame.targets[1])],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: &frame.depth,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(1.0),
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("frame: tint"),
+            color_attachments: &[color(&frame.targets[2])],
+            ..Default::default()
+        });
+        pass.set_pipeline(&frame.tints.pipeline);
+        pass.set_bind_group(0, &frame.tints.bind_group, &[STRIDE]);
+        pass.draw(0..3, 0..1);
+    }
+    for label in [Some("frame: picks"), None] {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label,
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&frame.picks.pipeline);
+        pass.set_bind_group(0, &frame.picks.bind_group, &[3 * STRIDE, STRIDE]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    gpu.queue.submit([encoder.finish()]);
+    Ok(())
+}
+
+/// Warmed frames of buffer writes, labelled and unlabelled passes,
+/// dynamic-offset binds and a submit make no typed-array view, and hand the
+/// browser the same descriptor objects every frame, holding no handle after
+/// each call.
+fn frame_without_js_garbage(gpu: &Gpu) -> Result<String, String> {
+    const WARM: usize = 3;
+    const WATCHED: usize = 5;
+    let rgba = wgpu::TextureFormat::Rgba8Unorm;
+    let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    let view = |format| {
+        target(gpu, format, 1, attachment).create_view(&wgpu::TextureViewDescriptor::default())
+    };
+    let frame = Frame {
+        picks: Picks::new(gpu),
+        tints: Tints::new(gpu),
+        targets: [view(rgba), view(rgba), view(rgba)],
+        depth: view(wgpu::TextureFormat::Depth32Float),
+        tint: [1.0f32, 1.0, 1.0, 1.0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect(),
+        pick: [3u32, PICK_BASE + 3, 0, 0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect(),
+    };
+    for _ in 0..WARM {
+        encode_frame(gpu, &frame)?;
+    }
+    let state = watch_calls();
+    let mut result = Ok(());
+    for _ in 0..WATCHED {
+        result = encode_frame(gpu, &frame);
+        if result.is_err() {
+            break;
+        }
+    }
+    let problems = stop_watching(&state);
+    result?;
+    ensure!(problems.is_empty(), "{problems}");
+    Ok(format!(
+        "{WATCHED} frames of 2 writes, 2 render and 2 compute passes and a submit: no typed-array view, one reused descriptor of each kind"
+    ))
 }

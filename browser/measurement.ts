@@ -23,7 +23,9 @@ export async function runMeasurement(options: {
       // Asset serving is confined to basenames, or the fixed Compressed/ folder,
       // inside the explicitly selected fixture directory.
       const asset = options.assetDir && /^\/assets\/(?:Compressed\/)?[a-zA-Z0-9_.-]+\.(glb|ktx2|json|png|rgba16|txt)$/.test(path);
-      if (path !== "/" && !asset && !/^\/[a-zA-Z0-9_]+\.(js|wasm)$/.test(path)) {
+      // wasm-bindgen's output: the module, its wasm and its `snippets/`.
+      const module = /^\/(?:snippets\/[a-zA-Z0-9_-]+\/)?[a-zA-Z0-9_]+\.(js|wasm)$/.test(path);
+      if (path !== "/" && !asset && !module) {
         return new Response("not found", { status: 404 });
       }
       const file = path === "/" ? `browser/${options.page}.html` : asset ? `${options.assetDir}/${path.slice("/assets/".length)}` : `${options.dist}${path}`;

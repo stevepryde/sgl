@@ -42,7 +42,10 @@ export async function runStartup(options: StartupOptions) {
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
       const path = new URL(request.url).pathname;
-      const file = files[path] && Bun.file(files[path]);
+      // wasm-bindgen's `snippets/` beside the module (sgl-webgpu's helpers).
+      const snippet = /^\/snippets\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_]+\.js$/.test(path) ? `${options.wasmDir}${path}` : undefined;
+      const source = files[path] ?? snippet;
+      const file = source && Bun.file(source);
       if (!file || !(await file.exists())) return new Response("not found", { status: 404 });
       // Cacheable, so the warm load finds every file in the HTTP cache.
       return new Response(file, { headers: { "content-type": TYPES[path.slice(path.lastIndexOf("."))], "cache-control": "max-age=3600",

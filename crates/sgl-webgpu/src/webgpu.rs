@@ -1447,7 +1447,11 @@ fn future_request_device(
                     create_async: Cell::new(false),
                 }
                 .into(),
-                WebQueue { inner: queue }.into(),
+                WebQueue {
+                    inner: queue,
+                    staging: Rc::default(),
+                }
+                .into(),
             )
         })
         .map_err(|error_value| {
@@ -1716,6 +1720,54 @@ impl Drop for DeviceHandlers {
 #[derive(Debug, Clone)]
 pub struct WebQueue {
     pub(crate) inner: webgpu_sys::GpuQueue,
+    /// SGL: the staging buffers `write_buffer_with` has returned, reused
+    /// where upstream allocates one for every write (#1064, PROVENANCE.md).
+    staging: Rc<StagingPool>,
+}
+
+/// SGL: the most staging buffers a queue keeps for reuse.
+const STAGING_POOL_BUFFERS: usize = 4;
+
+/// SGL: a queue's staging buffers not in use.
+#[derive(Default)]
+struct StagingPool(RefCell<Vec<Vec<u8>>>);
+
+impl fmt::Debug for StagingPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StagingPool")
+            .field("buffers", &self.0.borrow().len())
+            .finish()
+    }
+}
+
+impl StagingPool {
+    /// A zeroed buffer of `size` bytes, the smallest kept that holds it.
+    fn take(&self, size: usize) -> Vec<u8> {
+        let mut buffers = self.0.borrow_mut();
+        let fit = buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, buffer)| buffer.capacity() >= size)
+            .min_by_key(|(_, buffer)| buffer.capacity())
+            .map(|(index, _)| index);
+        let mut buffer = match fit {
+            Some(index) => buffers.swap_remove(index),
+            None => buffers.pop().unwrap_or_default(),
+        };
+        buffer.clear();
+        buffer.resize(size, 0);
+        buffer
+    }
+
+    fn give_back(&self, buffer: Vec<u8>) {
+        let mut buffers = self.0.borrow_mut();
+        if buffers.len() < STAGING_POOL_BUFFERS {
+            if buffers.capacity() == 0 {
+                buffers.reserve_exact(STAGING_POOL_BUFFERS);
+            }
+            buffers.push(buffer);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1758,6 +1810,10 @@ pub struct WebBuffer {
     pub(crate) inner: webgpu_sys::GpuBuffer,
     /// The mapped array buffer and mapped range.
     mapping: Rc<RefCell<WebBufferMapState>>,
+    /// SGL: the buffer's size and usage, which `validate_write_buffer` reads
+    /// here where upstream asks the browser on every write (#1064).
+    size: wgt::BufferAddress,
+    usage: wgt::BufferUsages,
 }
 
 impl WebBuffer {
@@ -1769,6 +1825,8 @@ impl WebBuffer {
                 mapped_buffer: None,
                 range: 0..desc.size,
             })),
+            size: desc.size,
+            usage: desc.usage,
         }
     }
 
@@ -1960,6 +2018,8 @@ pub struct WebPipelineCache {}
 #[derive(Debug, Clone)]
 pub struct WebCommandEncoder {
     pub(crate) inner: webgpu_sys::GpuCommandEncoder,
+    /// SGL: the encoder's label as a JS string, for `finish` (#1064).
+    label: Option<js_sys::JsString>,
 }
 
 #[derive(Debug)]
@@ -2008,7 +2068,9 @@ pub struct WebSurfaceOutputDetail {}
 
 #[derive(Debug)]
 pub struct WebQueueWriteBuffer {
-    inner: Box<[u8]>,
+    inner: Vec<u8>,
+    /// SGL: where the buffer goes back when it drops (#1064).
+    pool: Rc<StagingPool>,
 }
 
 #[derive(Debug)]
@@ -2905,17 +2967,15 @@ impl dispatch::DeviceInterface for WebDevice {
         &self,
         desc: &wgpu::CommandEncoderDescriptor<'_>,
     ) -> dispatch::DispatchCommandEncoder {
-        let mapped_desc = webgpu_sys::GpuCommandEncoderDescriptor::new();
-        if let Some(label) = desc.label {
-            mapped_desc.set_label(label);
-        }
-
-        let command_encoder = self
-            .inner
-            .create_command_encoder_with_descriptor(&mapped_desc);
+        // SGL: no descriptor for an unlabelled encoder, and a labelled one's
+        // through a reused descriptor with the label kept for `finish`
+        // (`ext_bindings`, #1064).
+        let (command_encoder, label) =
+            ext_bindings::create_command_encoder(&self.inner, desc.label);
 
         WebCommandEncoder {
             inner: command_encoder,
+            label,
         }
         .into()
     }
@@ -3086,24 +3146,20 @@ impl dispatch::QueueInterface for WebQueue {
         data: &[u8],
     ) {
         let buffer = buffer.as_web();
-        self.inner
-            .write_buffer_with_f64_and_u8_slice_and_f64_and_f64(
-                &buffer.inner,
-                offset as f64,
-                data,
-                0f64,
-                data.len() as f64,
-            )
-            .unwrap();
+        // SGL: the bytes are read in place from the wasm memory, where the
+        // generated binding makes a `Uint8Array` for every write (#1064).
+        ext_bindings::write_buffer(&self.inner, &buffer.inner, offset, data);
     }
 
     fn create_staging_buffer(
         &self,
         size: wgpu::BufferSize,
     ) -> Option<dispatch::DispatchQueueWriteBuffer> {
+        // SGL: from the queue's pool, where upstream allocates (#1064).
         Some(
             WebQueueWriteBuffer {
-                inner: vec![0; size.get() as usize].into_boxed_slice(),
+                inner: self.staging.take(size.get() as usize),
+                pool: self.staging.clone(),
             }
             .into(),
         )
@@ -3117,7 +3173,9 @@ impl dispatch::QueueInterface for WebQueue {
     ) -> Option<()> {
         let buffer = buffer.as_web();
 
-        let usage = wgt::BufferUsages::from_bits_truncate(buffer.inner.usage());
+        // SGL: the size and usage are the buffer's own, where upstream asks
+        // the browser for both (#1064).
+        let usage = buffer.usage;
         // TODO: actually send this down the error scope
         if !usage.contains(wgt::BufferUsages::COPY_DST) {
             log::error!("Destination buffer is missing the `COPY_DST` usage flag");
@@ -3134,8 +3192,8 @@ impl dispatch::QueueInterface for WebQueue {
             );
             return None;
         }
-        if write_size + offset > buffer.inner.size() as u64 {
-            log::error!("copy of {}..{} would end up overrunning the bounds of the destination buffer of size {}", offset, offset + write_size, buffer.inner.size());
+        if write_size + offset > buffer.size {
+            log::error!("copy of {}..{} would end up overrunning the bounds of the destination buffer of size {}", offset, offset + write_size, buffer.size);
             return None;
         }
         Some(())
@@ -3197,25 +3255,9 @@ impl dispatch::QueueInterface for WebQueue {
         &self,
         command_buffers: &mut dyn Iterator<Item = dispatch::DispatchCommandBuffer>,
     ) -> u64 {
-        // SGL: none or one command buffer, a frame's usual submit, passes
-        // without a `Vec` or a cloned handle; more gather on the stack
-        // (`with_js_slice`).
-        let Some(first) = command_buffers.next() else {
-            self.inner.submit(&[]);
-            return 0;
-        };
-        match command_buffers.next() {
-            None => self
-                .inner
-                .submit(core::slice::from_ref(&first.as_web().inner)),
-            Some(second) => {
-                let buffers = [first, second]
-                    .into_iter()
-                    .chain(command_buffers)
-                    .map(|buffer| buffer.as_web().inner.clone());
-                with_js_slice::<_, _, 8>(buffers, |buffers| self.inner.submit(buffers));
-            }
-        }
+        // SGL: up to 8 command buffers pass through a reused JS array, more
+        // gather on the stack (`ext_bindings`, #1064).
+        ext_bindings::submit(&self.inner, command_buffers);
 
         0
     }
@@ -3558,24 +3600,9 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
         &self,
         desc: &wgpu::ComputePassDescriptor<'_>,
     ) -> dispatch::DispatchComputePass {
-        let mapped_desc = webgpu_sys::GpuComputePassDescriptor::new();
-        if let Some(label) = desc.label {
-            mapped_desc.set_label(label);
-        }
-
-        if let Some(ref timestamp_writes) = desc.timestamp_writes {
-            let query_set = timestamp_writes.query_set.as_web();
-            let writes = webgpu_sys::GpuComputePassTimestampWrites::new(&query_set.inner);
-            if let Some(index) = timestamp_writes.beginning_of_pass_write_index {
-                writes.set_beginning_of_pass_write_index(index);
-            }
-            if let Some(index) = timestamp_writes.end_of_pass_write_index {
-                writes.set_end_of_pass_write_index(index);
-            }
-            mapped_desc.set_timestamp_writes(&writes);
-        }
-
-        let compute_pass = self.inner.begin_compute_pass_with_descriptor(&mapped_desc);
+        // SGL: no descriptor for an unlabelled, untimed pass, and a reused
+        // one otherwise (`ext_bindings`, #1064).
+        let compute_pass = ext_bindings::begin_compute_pass(&self.inner, desc);
 
         WebComputePassEncoder {
             inner: compute_pass,
@@ -3587,6 +3614,13 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
         &self,
         desc: &wgpu::RenderPassDescriptor<'_>,
     ) -> dispatch::DispatchRenderPass {
+        // SGL: through reused JS descriptors (`ext_bindings`, #1064); more
+        // colour attachments than WebGPU allows are mapped as upstream does,
+        // for the browser to reject.
+        if let Some(render_pass) = ext_bindings::begin_render_pass(&self.inner, desc) {
+            return WebRenderPassEncoder { inner: render_pass }.into();
+        }
+
         let mapped_color_attachments =
             desc.color_attachments
                 .iter()
@@ -3712,17 +3746,11 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
     }
 
     fn finish(&mut self) -> dispatch::DispatchCommandBuffer {
-        // SGL: the label stays the JS string it is, where upstream copies it
-        // into a Rust `String` on every finish (PROVENANCE.md).
-        let label = self.inner.command_encoder_label();
-        let buffer = if label.length() == 0 {
-            self.inner.finish()
-        } else {
-            let mapped_desc = webgpu_sys::GpuCommandBufferDescriptor::new();
-            mapped_desc.set_command_buffer_label(&label);
-
-            self.inner.finish_with_descriptor(&mapped_desc)
-        };
+        // SGL: the label is the JS string the encoder was created with,
+        // passed through a reused descriptor, where upstream reads it from
+        // the browser and copies it into a Rust `String` on every finish
+        // (`ext_bindings`, #1064).
+        let buffer = ext_bindings::finish(&self.inner, self.label.as_ref());
 
         WebCommandBuffer { inner: buffer }.into()
     }
@@ -3854,15 +3882,10 @@ impl dispatch::ComputePassInterface for WebComputePassEncoder {
         if offsets.is_empty() {
             self.inner.set_bind_group(index, bind_group);
         } else {
-            self.inner
-                .set_bind_group_with_u32_slice_and_f64_and_dynamic_offsets_data_length(
-                    index,
-                    bind_group,
-                    offsets,
-                    0f64,
-                    offsets.len() as u32,
-                )
-                .unwrap();
+            // SGL: the offsets are read in place from the wasm memory, where
+            // the generated binding makes a `Uint32Array` for every call
+            // (`ext_bindings`, #1064).
+            ext_bindings::set_bind_group(self.inner.as_ref(), index, bind_group, offsets);
         }
     }
 
@@ -3950,15 +3973,10 @@ impl dispatch::RenderPassInterface for WebRenderPassEncoder {
         if offsets.is_empty() {
             self.inner.set_bind_group(index, bind_group);
         } else {
-            self.inner
-                .set_bind_group_with_u32_slice_and_f64_and_dynamic_offsets_data_length(
-                    index,
-                    bind_group,
-                    offsets,
-                    0f64,
-                    offsets.len() as u32,
-                )
-                .unwrap();
+            // SGL: the offsets are read in place from the wasm memory, where
+            // the generated binding makes a `Uint32Array` for every call
+            // (`ext_bindings`, #1064).
+            ext_bindings::set_bind_group(self.inner.as_ref(), index, bind_group, offsets);
         }
     }
 
@@ -4240,15 +4258,10 @@ impl dispatch::RenderBundleEncoderInterface for WebRenderBundleEncoder {
         if offsets.is_empty() {
             self.inner.set_bind_group(index, bind_group);
         } else {
-            self.inner
-                .set_bind_group_with_u32_slice_and_f64_and_dynamic_offsets_data_length(
-                    index,
-                    bind_group,
-                    offsets,
-                    0f64,
-                    offsets.len() as u32,
-                )
-                .unwrap();
+            // SGL: the offsets are read in place from the wasm memory, where
+            // the generated binding makes a `Uint32Array` for every call
+            // (`ext_bindings`, #1064).
+            ext_bindings::set_bind_group(self.inner.as_ref(), index, bind_group, offsets);
         }
     }
 
@@ -4813,14 +4826,15 @@ impl dispatch::QueueWriteBufferInterface for WebQueueWriteBuffer {
     #[inline]
     #[allow(unsafe_code, reason = "wgpu's interface declares it unsafe")]
     unsafe fn write_slice(&mut self) -> WriteOnly<'_, [u8]> {
-        WriteOnly::from_mut(&mut *self.inner)
+        WriteOnly::from_mut(&mut self.inner[..])
     }
 }
 impl Drop for WebQueueWriteBuffer {
     fn drop(&mut self) {
         // The api struct calls write_staging_buffer
 
-        // no-op
+        // SGL: the buffer goes back to its queue's pool (#1064).
+        self.pool.give_back(core::mem::take(&mut self.inner));
     }
 }
 

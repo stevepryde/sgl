@@ -390,8 +390,8 @@ Cargo dependency notices and any game-asset licences in the shipped files.
 
 Build the browser game with a profile of its own (Cargo ignores a
 dependency's profile), run `wasm-bindgen --target web` on the module without
-`wasm-opt`, and serve the `.wasm` brotli-encoded, or gzip where the server
-cannot:
+`wasm-opt`, ship the whole output directory (`snippets/` included), and serve
+the `.wasm` brotli-encoded, or gzip where the server cannot:
 
 ```toml
 [profile.web]          # cargo build --profile web --target wasm32-unknown-unknown
