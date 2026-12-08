@@ -40,7 +40,7 @@ pub(crate) use mirror;
 
 /// Every program the crate composes, by its root module's name.
 fn programs() -> Vec<(&'static str, String)> {
-    let roots: [&'static super::Module; 49] = [
+    let roots: [&'static super::Module; 50] = [
         &crate::shading::PACKED_VERTEX,
         &crate::stages::reflections::planar::PLANAR,
         &crate::stages::opaque::backdrop::BACKDROP,
@@ -75,6 +75,7 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::dynamic_gi::pipelines::UPDATE,
         &crate::stages::screen_probes::PLACE,
         &crate::stages::screen_probes::INTEGRATE,
+        &crate::stages::screen_probes::FILTER,
         &crate::stages::screen_probes::PROJECT,
         &crate::stages::screen_probes::GATHER,
         &crate::stages::depth_of_field::DEPTH_OF_FIELD,
@@ -547,6 +548,10 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         (
             crate::stages::screen_probes::INTEGRATE.name,
             vec![crate::stages::screen_probes::INTEGRATE_ENTRY],
+        ),
+        (
+            crate::stages::screen_probes::FILTER.name,
+            vec![crate::stages::screen_probes::FILTER_ENTRY],
         ),
         (
             crate::stages::screen_probes::PROJECT.name,

@@ -505,7 +505,8 @@ them through unrefracted. A probe captured on an
   `Settings::dynamic_gi` sets its rays and budget.
   [Dynamic GI](../README.md#dynamic-diffuse-gi).
 - **Screen probes** (`DynamicGiQuality::Ultra`, over the dynamic GI
-  volumes): a probe every 16 render pixels, on the opaque surface under it,
+  volumes): a probe every 16 render pixels (more above 1920×1080), on the
+  opaque surface under it,
   gathers the radiance its own world rays reach, each hit lit directly and
   by the volumes, and every opaque pixel of a perspective view takes its
   indirect diffuse light from the four probes about it, accumulated over

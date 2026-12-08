@@ -806,7 +806,7 @@ mod cascade_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod sample_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod update_tests;

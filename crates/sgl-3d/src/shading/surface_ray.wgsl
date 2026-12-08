@@ -240,13 +240,20 @@ fn ray_surface(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emission:vec3<
 // short of the light it ends (light_visibility_ray), in metres: Wicked's
 // DDGI shadow ray's TMin (ddgi_raytraceCS.hlsl).
 const PROBE_HIT_T_MIN:f32=.001;
-// A dynamic GI probe ray's hit's direct light (SHADOW_RECEIVER_PROBE_HIT):
-// one light drawn uniformly by `random.x` from the frame's directional
-// lights and the lights of `list` the surface takes, times their count; its
-// diffuse light alone, unoccluded by a map, and, for a light that casts a
-// shadow, its visibility one any-hit ray toward it through the one
-// acceptance predicate over both kinds of instance and both sides of every
-// triangle, at its shadow opacity, the ray not cast at or below the cutoff.
+// A probe ray's hit's direct light (SHADOW_RECEIVER_PROBE_HIT), the
+// dynamic GI probes' and the screen probes': one light of the frame's
+// directional lights and the lights of `list` the surface takes, drawn by
+// `random.x` in proportion to the luminance of the diffuse light it would
+// bring unshadowed, f, the light's own f times the sum W of every light's
+// luminance over its own; its diffuse light alone, unoccluded by a map,
+// and, for a light that casts a shadow, its visibility one any-hit ray
+// toward it through the one acceptance predicate over both kinds of
+// instance and both sides of every triangle, at its shadow opacity, the
+// ray not cast at or below the cutoff. The estimate's mean is the sum of
+// every light's shadowed light, as a uniform draw's is; its luminance is W
+// at most, where a uniform draw of one light of N returned N times a
+// light's, and a hit one light alone reaches returns that light's exactly
+// (D-167).
 // A light that casts no shadow lights the hit unoccluded, as it lights every
 // other receiver, as Godot's VoxelGI traces a light only where it has one
 // (b13043816a0f234985030ec035363a005bc86c32,
@@ -270,33 +277,99 @@ const PROBE_HIT_T_MIN:f32=.001;
 // opacity applies, a light without a shadow casts no ray, and the ray's
 // end is drawn on the light as SGL3D's ray-traced shadows draw it and
 // ends its TMin short of it, so the light's own fixture never occludes it
-// (#228). Not
+// (#228). Changed (#1042): the light is drawn in proportion to its
+// unshadowed light's luminance where Wicked draws it uniformly, as Shirley,
+// Wang and Zimmerman choose one light of many by its estimated
+// contribution ("Monte Carlo Techniques for Direct Lighting Calculations",
+// ACM TOG 15(1), 1996), in one pass over the lights by a weighted reservoir
+// of one (Chao, "A General Purpose Unequal Probability Sampling Plan",
+// Biometrika 69(3), 1982), its one random number mapped back to [0, 1)
+// after each light's outcome. Where one light of a cluster's N gives most
+// of a hit's light, a uniform draw returned nothing for N - 1 hits of N and
+// N times the light for one, which a screen probe's texel held raw until
+// its next ray. Not
 // taken: NVIDIA RTXGI's shading of every light at a hit (practice only),
-// which removes the noise of the light's choice. The allocation measures a
+// which casts a shadow ray for each. The allocation measures a
 // texel's inconsistency against its own deviation, so less noise leaves it
 // as it was: in a static room with two shadowed lights a probe still traced
 // about 63 rays a frame at High after 250 frames with one light per hit and
 // 76 with every light, each hit casting a shadow ray per light.
+// The light a probe hit drew (probe_hit_light): its unshadowed light at
+// the hit and that light's luminance, its direction, and which light it
+// is, a directional light's index or a scene light's.
+struct ProbeHitPick {
+ light:vec3<f32>,
+ weight:f32,
+ direction:vec3<f32>,
+ index:u32,
+ directional:bool,
+}
+// The largest f32 below 1: a draw at 1, which a hash's word near 2^32
+// rounds to, would pass over a light that is certain.
+const PROBE_HIT_DRAW_MOST:f32=.99999994;
 fn probe_hit_light(s:Surface,list:ClusterRange,random:vec3<f32>)->vec3<f32> {
- var directional=array<u32,FRAME_DIRECTIONAL_LIGHTS>();
- var directional_count=0u;
- for (var index=0u;index<FRAME_DIRECTIONAL_LIGHTS;index++) {
-  if frame.directional_lights[index].illuminance>0. {
-   directional[directional_count]=index;
-   directional_count++;
-  }
- }
+ // The surface's reflectance as shade_lit derives it, its DFG lookup at the
+ // view included, so each light is shaded as every receiver's lights are.
+ let reflectance=surface_reflectance(s,surface_dfg(specular_nv(s.normal,s.view),s.roughness));
+ let transmits=surface_transmits(s);
+ let back=surface_transmitted_point(s);
+ // The lights taken so far: their luminances' sum, the one drawn among
+ // them, and the draw, uniform in [0, 1) whatever the lights before it
+ // came to.
+ var total=0.;
+ var pick=ProbeHitPick(vec3(0.),0.,vec3(0.),0u,false);
+ var draw=min(random.x,PROBE_HIT_DRAW_MOST);
  var scene_count=list.live;
  if takes_baked_lights(s.baked,s.lightmap_uv,s.moving) {
   scene_count+=list.baked;
  }
- let light_count=directional_count+scene_count;
- if light_count==0u {
+ // The directional lights, then the cluster's, in their lists' order: at
+ // most FRAME_DIRECTIONAL_LIGHTS and CLUSTER_MOST_ITEMS (cluster_range).
+ for (var at=0u;at<FRAME_DIRECTIONAL_LIGHTS+scene_count;at++) {
+  var sample:LightSample;
+  var index=at;
+  let directional=at<FRAME_DIRECTIONAL_LIGHTS;
+  if directional {
+   let light=frame.directional_lights[at];
+   if light.illuminance<=0. {
+    continue;
+   }
+   let direction=normalize(light.direction_to_light);
+   let behind=dot(s.normal,direction)<=0.;
+   if behind && !transmits {
+    continue;
+   }
+   sample=LightSample(direction,light.color*light.illuminance,select(1.,0.,behind),select(0.,1.,behind),0.,NO_RECT_LIGHT,0.);
+  } else {
+   index=cluster_item(list.first+at-FRAME_DIRECTIONAL_LIGHTS);
+   // A probe hit takes diffuse light alone, which its base normal bounds.
+   sample=scene_light_sample(index,s.position,s.normal,s.normal,s.geometry_normal,vec2(0.),SHADOW_RECEIVER_PROBE_HIT,transmits,back,0.,vec3(0.),vec3(0.));
+   if sample.visibility<=0. && sample.transmitted_visibility<=0. {
+    continue;
+   }
+   sample.specular=0.;
+  }
+  let light=surface_direct_light(s,reflectance,sample);
+  let weight=luminance(light);
+  // A light that brings nothing is never drawn, and weighs nothing.
+  if !(weight>0.) {
+   continue;
+  }
+  total+=weight;
+  // The light replaces the one drawn so far by its share of the sum; the
+  // draw's place within the outcome it fell in is uniform again. The
+  // first light with a weight is certain.
+  let share=weight/total;
+  if pick.weight<=0. || draw<share {
+   pick=ProbeHitPick(light,weight,sample.direction,index,directional);
+   draw=min(draw/share,PROBE_HIT_DRAW_MOST);
+  } else {
+   draw=min((draw-share)/(1.-share),PROBE_HIT_DRAW_MOST);
+  }
+ }
+ if pick.weight<=0. {
   return vec3(0.);
  }
- let pick=min(u32(floor(random.x*f32(light_count))),light_count-1u);
- var sample:LightSample;
- var direction=vec3(0.);
  // The visibility ray's direction: toward where it ends on the light.
  var ray=vec3(0.);
  // A light at infinity: Wicked's FLT_MAX.
@@ -307,49 +380,32 @@ fn probe_hit_light(s:Surface,list:ClusterRange,random:vec3<f32>)->vec3<f32> {
  var sides=SCENE_SIDES_BOTH;
  // Where the visibility ray leaves: the hit, or, toward a light behind a
  // hit that passes light through, its transmitted lobe's point.
- let transmits=surface_transmits(s);
- let back=surface_transmitted_point(s);
  var origin=s.position;
- if pick<directional_count {
-  let light=frame.directional_lights[directional[pick]];
-  direction=normalize(light.direction_to_light);
-  let behind=dot(s.normal,direction)<=0.;
-  if behind && !transmits {
-   return vec3(0.);
-  }
-  sample=LightSample(direction,light.color*light.illuminance,select(1.,0.,behind),select(0.,1.,behind),0.,NO_RECT_LIGHT,0.);
-  origin=select(s.position,back,behind);
+ if pick.directional {
+  let light=frame.directional_lights[pick.index];
+  origin=select(s.position,back,dot(s.normal,pick.direction)<=0.);
   // The light with the frame's cascades is the one directional light
   // that casts a shadow. Its visibility ray leaves within its disc.
   opacity=select(0.,light.shadow_opacity,(light.flags&DIRECTIONAL_LIGHT_SHADOW)!=0u);
-  ray=directional_ray_direction(direction,light.disc_radius,random.yz);
+  ray=directional_ray_direction(pick.direction,light.disc_radius,random.yz);
   // Its ray passes what casts no directional shadow, as the cascades do.
   sides=SCENE_SIDES_DIRECTIONAL_BOTH;
  } else {
-  let index=cluster_item(list.first+pick-directional_count);
-  // A probe hit takes diffuse light alone, which its base normal bounds.
-  sample=scene_light_sample(index,s.position,s.normal,s.normal,s.geometry_normal,vec2(0.),SHADOW_RECEIVER_PROBE_HIT,transmits,back,0.,vec3(0.),vec3(0.));
-  if sample.visibility<=0. && sample.transmitted_visibility<=0. {
-   return vec3(0.);
-  }
-  origin=select(s.position,back,transmits && dot(s.normal,sample.direction)<0.);
-  let light=lights[index];
+  origin=select(s.position,back,transmits && dot(s.normal,pick.direction)<0.);
+  let light=lights[pick.index];
   let visibility_ray=light_visibility_ray(light,origin,random.yz,PROBE_HIT_T_MIN);
   ray=visibility_ray.xyz;
   distance=visibility_ray.w;
   opacity=select(0.,light.shadow_opacity,(light.flags&LIGHT_CASTS_SHADOW)!=0u);
  }
- sample.specular=0.;
+ var visibility=1.;
  if opacity>SHADOW_OPACITY_CUTOFF {
   let visible=scene_segment_visible(origin,ray,PROBE_HIT_T_MIN,distance,sides);
-  let visibility=shadow_opacity_visibility(select(0.,1.,visible),opacity);
-  sample.visibility*=visibility;
-  sample.transmitted_visibility*=visibility;
+  visibility=shadow_opacity_visibility(select(0.,1.,visible),opacity);
  }
- // The surface's reflectance as shade_lit derives it, its DFG lookup at the
- // view included, so the one light is shaded as every receiver's lights are.
- let reflectance=surface_reflectance(s,surface_dfg(specular_nv(s.normal,s.view),s.roughness));
- return surface_direct_light(s,reflectance,sample)*f32(light_count);
+ // One visibility scales the light's front and transmitted lobes alike,
+ // as its one ray saw both.
+ return pick.light*(visibility*(total/pick.weight));
 }
 // Radiance leaving a ray hit toward `outgoing` as `receiver`, a world-space
 // reflection ray's hit (SHADOW_RECEIVER_CAPTURE) or a dynamic GI probe

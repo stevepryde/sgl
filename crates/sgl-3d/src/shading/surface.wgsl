@@ -748,6 +748,22 @@ fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,probe_hit:bool
  let volumes=(indirect.field+dynamic_gi.rgb*dynamic_gi.a*bounce)*under_coat;
  return SurfaceIrradiance(environment+hemisphere+volumes,indirect.baked*under_coat,indirect.sky_visibility,indirect.screen);
 }
+// The light the screen probes stand for at a camera's surface point at
+// `position`, seen along `view` (toward the camera), by the same
+// determination (surface_indirect_diffuse's `screen` share): what the
+// dynamic GI volume gives it along `normal` and, in the share the volume
+// leaves, the frame's ambient, as irradiance / PI (rgb), with the sky
+// visibility of the two (a). It is what a static surface of environment
+// scale 1 with no bake takes where the screen probes do not light it
+// (surface_irradiance), over the share the irradiance volume leaves it. A
+// screen probe's texels that hold no ray take it (stages/screen_probes,
+// D-167).
+fn surface_screen_share_light(position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>)->vec4<f32> {
+ let dynamic_gi=dynamic_gi_irradiance(position,normal,view,0.,false,false);
+ let fallback=1.-dynamic_gi.share;
+ let ambient=diffuse_environment(normal)+pbr_hemisphere(normal,frame.hemisphere_sky_color,frame.hemisphere_ground_color,frame.hemisphere_intensity)/3.14159265359;
+ return vec4(dynamic_gi.light*dynamic_gi.share+ambient*fallback,dynamic_gi.sky_visibility*dynamic_gi.share+fallback);
+}
 // The indirect light a surface's transmitted lobe takes
 // (surface_transmitted_brdf): the irradiance on its other side by the same
 // determination (surface_irradiance), along the reversed normal, with its

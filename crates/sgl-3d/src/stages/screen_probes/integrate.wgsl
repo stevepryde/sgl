@@ -77,7 +77,7 @@ fn integrate(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id
  if probe.valid {
   source=textureLoad(probe_source,tile,0);
  }
- let footprint=screen_probe_footprint(source.xy,probes.previous_lattice,probes.size);
+ let footprint=screen_probe_footprint(source.xy,probes.previous_lattice,probes);
  for(var tap=0u;tap<SCREEN_PROBE_TAPS;tap++) {
   atomicStore(&integrate_seen[tap][index],INTEGRATE_NONE);
   kept_weights[tap]=0.;

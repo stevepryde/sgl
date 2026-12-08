@@ -15,9 +15,9 @@ use glam::{Mat4, Vec3};
 
 /// A render size whose probes, 34 a side, want more rays than a frame's
 /// budget: 64 each would be 73,984.
-const SIZE: [u32; 2] = [512, 512];
+pub(super) const SIZE: [u32; 2] = [512, 512];
 
-fn settings(hardware_ray_tracing: bool) -> Settings {
+pub(super) fn settings(hardware_ray_tracing: bool) -> Settings {
     Settings {
         antialiasing: settings::Antialiasing::Off,
         bloom: settings::Bloom::Off,
@@ -40,7 +40,7 @@ fn camera(along: f32) -> Camera {
 /// A floor, a wall behind it and a cube on it, which fill the view, under a
 /// uniform sky, a shadowed sun and a shadowed point light, so a ray's hit
 /// draws which of the two lights it takes, within a dynamic GI volume.
-fn fixture(device: &wgpu::Device, queue: &wgpu::Queue) -> (Scene, FrameInput) {
+pub(super) fn fixture(device: &wgpu::Device, queue: &wgpu::Queue) -> (Scene, FrameInput) {
     let mut scene = Scene::new(device, queue);
     let texel: Vec<u8> = [0.5, 0.5, 0.5, 1.]
         .iter()
@@ -116,7 +116,7 @@ fn fixture(device: &wgpu::Device, queue: &wgpu::Queue) -> (Scene, FrameInput) {
 }
 
 /// One frame of `scene` seen as `input`, submitted and finished.
-fn render(
+pub(super) fn render(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     renderer: &mut TestRenderer,
     scene: &mut Scene,
@@ -160,17 +160,17 @@ fn traced((device, queue): (&wgpu::Device, &wgpu::Queue), renderer: &mut TestRen
 }
 
 // Plausible defects: the probes' shares of the budget sum past it (a fresh
-// probe's four shares counted as one, the placement's counts a frame
-// late), a probe is left without a ray while others take several, or
-// probes that outnumber the budget all trace anyway. The oracle is the
-// count of the rays target's texels the frame stamped: 1,156 probes that
-// each want 64 rays trace at most the budget together, more than half of
-// it, and at least one each, in the frames that start them, those that
-// continue them and after a camera cut; under a budget of 3,000, which
-// holds two rays a probe and not one for each of a fresh probe's four
-// shares, a cut's frame still traces more than half of it and every probe;
-// under a budget of 100 a frame traces at most 100, and every probe exactly
-// once in the twelve frames that take the turns round.
+// probe's whole 64 rays counted beside the kept probes' shares, the
+// placement's counts a frame late), a probe is left without a ray while
+// others take several, or probes that outnumber the budget all trace
+// anyway. The oracle is the count of the rays target's texels the frame
+// stamped: 1,156 probes that each want 64 rays trace at most the budget
+// together, more than half of it, and at least one each, in the frames
+// that start them, those that continue them and after a camera cut; under
+// a budget of 3,000, which holds two rays a probe and no fresh probe's
+// whole 64, a cut's frame still traces more than half of it and every
+// probe; under a budget of 100 a frame traces at most 100, and every probe
+// exactly once in the twelve frames that take the turns round.
 #[test]
 fn the_frames_probe_rays_never_pass_their_budget() {
     let Some((device, queue)) = test_support::device() else {

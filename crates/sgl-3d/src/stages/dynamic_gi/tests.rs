@@ -124,7 +124,7 @@ pub(super) fn along(queries: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3, Vec3)> {
 /// A receiver on a static instance, which skips probes with no surface in
 /// their cell, or on a moving one, which weighs them.
 #[derive(Clone, Copy)]
-pub(super) enum Receiver {
+pub(crate) enum Receiver {
     Static,
     Moving,
 }
@@ -132,7 +132,7 @@ pub(super) enum Receiver {
 /// `dynamic_gi_irradiance` at each (position, normal, view toward the
 /// viewer) of `queries` as `receiver` takes it: irradiance / PI in rgb, the
 /// volume's share in a.
-pub(super) fn irradiance_seen(
+pub(crate) fn irradiance_seen(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer: &TestRenderer,
@@ -140,6 +140,25 @@ pub(super) fn irradiance_seen(
     receiver: Receiver,
 ) -> Vec<[f32; 4]> {
     sample(device, queue, renderer, queries, receiver, "light_of")
+}
+
+/// What a static surface with no bake takes as indirect diffuse light at
+/// each (position, normal, view toward the viewer) of `queries` where no
+/// screen probe lights it, as `DynamicGiQuality::High` shades it
+/// (`surface_irradiance`): irradiance / PI in rgb, its sky visibility in a.
+pub(crate) fn surface_irradiance_seen(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &TestRenderer,
+    queries: &[(Vec3, Vec3, Vec3)],
+) -> Vec<[f32; 4]> {
+    observe(
+        device,
+        queue,
+        renderer,
+        queries,
+        "irradiance_of(queries[id.x].position.xyz,normalize(queries[id.x].normal.xyz),normalize(queries[id.x].view.xyz))",
+    )
 }
 
 /// `dynamic_gi_irradiance` at each (position, normal) of `queries`, seen
@@ -293,6 +312,18 @@ fn light_of(light:VolumeLight)->vec4<f32> {
 }
 fn sky_of(light:VolumeLight)->vec4<f32> {
  return vec4(light.sky_visibility,light.share,0.,0.);
+}
+fn irradiance_of(position:vec3<f32>,normal:vec3<f32>,view:vec3<f32>)->vec4<f32> {
+ var s:Surface;
+ s.position=position;
+ s.normal=normal;
+ s.geometry_normal=normal;
+ s.view=view;
+ s.lightmap_uv=vec2(-1.);
+ s.environment_scale=1.;
+ s.front=true;
+ let irradiance=surface_irradiance(s,normal,0.,false,false);
+ return vec4(irradiance.open+irradiance.baked,irradiance.sky_visibility);
 }
 fn indirect_of(position:vec3<f32>,moving:bool,lightmapped:bool)->vec4<f32> {
  var s:Surface;

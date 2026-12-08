@@ -294,8 +294,8 @@ pub enum DynamicGiQuality {
     #[default]
     High,
     /// High's volumes, and screen-space radiance probes over them for the
-    /// camera's opaque surfaces: a probe every 16 pixels gathers the
-    /// radiance its world rays reach, and each pixel takes its irradiance
+    /// camera's opaque surfaces: a probe every 16 pixels (more above
+    /// 1920×1080) gathers the radiance its world rays reach, and each pixel takes its irradiance
     /// from the probes about it, so indirect light and its occlusion
     /// resolve at the screen's scale, where the volumes' probes stand
     /// metres apart. A perspective camera's views alone; a planar

@@ -40,6 +40,8 @@ pub(crate) mod motion_tiles;
 mod occlusion_tests;
 pub(crate) mod planar_coverage;
 pub(crate) mod pmrem_filter;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod probe_hit_light_tests;
 pub(crate) mod tiers;
 pub(crate) use tiers::{
     lit_provider, material_provider, occlusion_specular_provider, transmission_provider,

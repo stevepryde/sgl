@@ -1,5 +1,5 @@
 // Screen probes: what the stage's passes share. A lattice of probes, one a
-// tile of SCREEN_PROBE_TILE pixels, each on the opaque surface under its
+// tile of ScreenProbeParams.tile pixels, each on the opaque surface under its
 // pixel, holds the radiance that reaches its point over an 8×8 equal-area
 // octahedral map of world directions (basis.rs), traced through the scene's
 // ray source, and its irradiance over the normals about its own in a small
@@ -19,8 +19,8 @@
 // differ share a texel for a texel and a pixel evaluates a probe along its
 // own mapped normal.
 
-// A tile's side in pixels, a probe's side in texels and its texels.
-const SCREEN_PROBE_TILE:u32=16u;
+// A probe's side in texels and its texels. A tile's side in pixels is the
+// frame's (ScreenProbeParams.tile).
 const SCREEN_PROBE_SIDE:u32=8u;
 const SCREEN_PROBE_TEXELS:u32=64u;
 // The cells of a texel, a grid of SCREEN_PROBE_COSINE_SIDE a side, at
@@ -42,9 +42,17 @@ const SCREEN_PROBE_MAP_SINE:f32=.8;
 // The pixels of its tile a probe tries before it gives the tile up
 // (Brixelizer GI's max_attempts, SpawnScreenProbes).
 const SCREEN_PROBE_PLACE_ATTEMPTS:u32=8u;
-// The rays a probe without history traces for each one a probe with
-// history does.
-const SCREEN_PROBE_FRESH_RAYS:u32=4u;
+// The rays a probe with history keeps each frame while the frame's probes
+// without take more than their share (screen_probe_rays), where the budget
+// holds as many for every probe, as the tile's side makes it at the stage's
+// own budget (screen_probes::tile): a probe's 32 to 40 texels over its
+// horizon (whatever its normal) are then traced again within fourteen
+// frames, under half the frames a pixel accumulates
+// (SCREEN_PROBE_MAX_HISTORY).
+const SCREEN_PROBE_LEAST_RAYS:u32=3u;
+// The most texels a probe traces, whatever its normal: those over its
+// horizon (screen_probe_traces), 32 to 40 of the 64.
+const SCREEN_PROBE_MOST_TRACED:u32=40u;
 // A probe traces the texels whose centres lie above this sine below its
 // tangent plane: a texel is about 25 degrees across, so one whose centre is
 // under 9 degrees below still holds directions above the plane. A texel
@@ -86,6 +94,9 @@ const SCREEN_PROBE_NEAR:f32=.001;
 const SCREEN_PROBE_FAR:f32=15000.;
 const SCREEN_PROBE_DISTANT:f32=22500.;
 const SCREEN_PROBE_RADIANCE_MAX:f32=65504.;
+// What a texel of the filtered radiance holds in alpha where it holds
+// nothing (filter.wgsl): below every share of misses, 0 to 1.
+const SCREEN_PROBE_NONE:f32=-1.;
 // The frames a pixel accumulates (Brixelizer GI's FfxBrixelizerGIMAX_SAMPLES
 // is 64) and the relative depth its history may differ by (the ambient
 // occlusion's DEPTH_THRESHOLD, AO-5).
@@ -102,8 +113,8 @@ struct ScreenProbeParams {
  // The render size, and the lattice's in tiles.
  size:vec2<u32>,
  tiles:vec2<u32>,
- // The lattice's offset in pixels, each below SCREEN_PROBE_TILE: this
- // frame's and the last's.
+ // The lattice's offset in pixels, each below `tile`: this frame's and
+ // the last's.
  lattice:vec2<u32>,
  previous_lattice:vec2<u32>,
  // The change in the antialiasing jitter, last frame's less this frame's in
@@ -116,6 +127,11 @@ struct ScreenProbeParams {
  shift:vec3<f32>,
  // The frames since the stage's history restarted: 0 restarts it.
  run:u32,
+ // The camera's position, which a probe's surface is seen from, and a
+ // tile's side in pixels, 16 or more: the least that leaves every probe
+ // SCREEN_PROBE_LEAST_RAYS rays of the stage's budget at the render size.
+ eye:vec3<f32>,
+ tile:u32,
  // This encode's number, which the trace stamps its rays with.
  serial:u32,
  // The rays a frame may trace, and its probes without and with history,
@@ -236,19 +252,19 @@ struct ScreenProbeFootprint {
  weights:vec4<f32>,
 }
 const SCREEN_PROBE_TAP_OFFSETS:array<vec2<i32>,SCREEN_PROBE_TAPS> =array<vec2<i32>,SCREEN_PROBE_TAPS>(vec2(0,0),vec2(1,0),vec2(0,1),vec2(1,1));
-// The pixel the lattice offset by `lattice` pixels gives tile `tile` of a
-// picture of `size`: the lattice's points SCREEN_PROBE_TILE apart, from the
-// one before the picture to the one past it, those two brought to its
-// border, so that every pixel lies between four probes.
-fn screen_probe_lattice_pixel(tile:vec2<i32>,lattice:vec2<u32>,size:vec2<u32>)->vec2<i32> {
- return clamp((tile-1)*i32(SCREEN_PROBE_TILE)+vec2<i32>(lattice),vec2(0),vec2<i32>(size)-1);
+// The pixel the lattice offset by `lattice` pixels gives tile `tile` of
+// `p`'s picture: the lattice's points a tile's side apart, from the one
+// before the picture to the one past it, those two brought to its border,
+// so that every pixel lies between four probes.
+fn screen_probe_lattice_pixel(tile:vec2<i32>,lattice:vec2<u32>,p:ScreenProbeParams)->vec2<i32> {
+ return clamp((tile-1)*i32(p.tile)+vec2<i32>(lattice),vec2(0),vec2<i32>(p.size)-1);
 }
 // The footprint of the pixel position `pixel` (a pixel's index is its
 // centre) among the probes of that lattice, by where its pixels are.
-fn screen_probe_footprint(pixel:vec2<f32>,lattice:vec2<u32>,size:vec2<u32>)->ScreenProbeFootprint {
- let base=vec2<i32>(floor((pixel-vec2<f32>(lattice))/f32(SCREEN_PROBE_TILE)))+1;
- let low=vec2<f32>(screen_probe_lattice_pixel(base,lattice,size));
- let high=vec2<f32>(screen_probe_lattice_pixel(base+1,lattice,size));
+fn screen_probe_footprint(pixel:vec2<f32>,lattice:vec2<u32>,p:ScreenProbeParams)->ScreenProbeFootprint {
+ let base=vec2<i32>(floor((pixel-vec2<f32>(lattice))/f32(p.tile)))+1;
+ let low=vec2<f32>(screen_probe_lattice_pixel(base,lattice,p));
+ let high=vec2<f32>(screen_probe_lattice_pixel(base+1,lattice,p));
  let f=saturate((pixel-low)/max(high-low,vec2(1.)));
  return ScreenProbeFootprint(base,vec4((1.-f.x)*(1.-f.y),f.x*(1.-f.y),(1.-f.x)*f.y,f.x*f.y));
 }
@@ -258,28 +274,34 @@ fn screen_probe_previous_pixel(pixel:vec2<u32>,motion:vec4<f32>,p:ScreenProbePar
  return vec2<f32>(pixel)+(p.jitter_delta-motion.xy)*vec2<f32>(p.size);
 }
 // The rays the probe of tile `tile` traces this frame, `fresh` without
-// history: the budget over the frame's probes, a fresh one weighing
-// SCREEN_PROBE_FRESH_RAYS, at most a ray a texel; where the budget holds
-// less than a ray for each weight (every probe fresh after a cut, at a
-// large render size), the same share for every probe; where the probes
-// outnumber the rays, one ray for the tiles whose turn it is. The frame's
-// rays sum to the budget at most, whatever the counts hold.
+// history: at most a ray a texel, the frame's together the budget at most,
+// whatever the placement counted. A fresh probe traces every texel over its
+// horizon (SCREEN_PROBE_MOST_TRACED at most, so it is counted no ray it
+// cannot trace) where the budget holds that beside what the kept probes
+// keep, SCREEN_PROBE_LEAST_RAYS each or the budget's even share where that
+// is less, and else what is left of the budget over the fresh ones, never
+// less than the even share's rays it can trace; the kept probes share what
+// the fresh ones leave. Where every probe is fresh (after a cut) each takes
+// the even share, and where the probes outnumber the rays, one ray the
+// tiles whose turn it is.
 fn screen_probe_rays(tile:vec2<u32>,fresh:bool,p:ScreenProbeParams)->u32 {
  let placed=p.fresh+p.kept;
  if placed==0u {
   return 0u;
  }
- let kept=min(p.budget/(SCREEN_PROBE_FRESH_RAYS*p.fresh+p.kept),SCREEN_PROBE_TEXELS);
- if kept>0u {
-  return select(kept,min(kept*SCREEN_PROBE_FRESH_RAYS,SCREEN_PROBE_TEXELS),fresh);
- }
  let each=min(p.budget/placed,SCREEN_PROBE_TEXELS);
- if each>0u {
-  return each;
+ if each==0u {
+  let tiles=p.tiles.x*p.tiles.y;
+  let period=(tiles+p.budget-1u)/max(p.budget,1u);
+  return select(0u,1u,p.budget>0u && (tile.y*p.tiles.x+tile.x+p.run)%period==0u);
  }
- let tiles=p.tiles.x*p.tiles.y;
- let period=(tiles+p.budget-1u)/max(p.budget,1u);
- return select(0u,1u,p.budget>0u && (tile.y*p.tiles.x+tile.x+p.run)%period==0u);
+ // No more than the budget: `each` times the probes placed is within it.
+ let kept=min(each,SCREEN_PROBE_LEAST_RAYS)*p.kept;
+ let whole=min((p.budget-kept)/max(p.fresh,1u),SCREEN_PROBE_MOST_TRACED);
+ if fresh {
+  return whole;
+ }
+ return min((p.budget-whole*p.fresh)/max(p.kept,1u),SCREEN_PROBE_TEXELS);
 }
 // A probe's header: its world position and view depth (0: the tile holds
 // no probe), its normal, and whether it found no history.

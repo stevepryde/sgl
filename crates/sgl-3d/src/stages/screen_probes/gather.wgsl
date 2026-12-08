@@ -65,7 +65,7 @@ fn gather(@builtin(global_invocation_id) id:vec3<u32>) {
  let maps=vec2<f32>(textureDimensions(probe_light));
  // The four probes: by the surface they share with the pixel, and by
  // their depth alone.
- let footprint=screen_probe_footprint(vec2<f32>(pixel),probes.lattice,probes.size);
+ let footprint=screen_probe_footprint(vec2<f32>(pixel),probes.lattice,probes);
  var lights:array<vec4<f32>,SCREEN_PROBE_TAPS>;
  var sharing:array<f32,SCREEN_PROBE_TAPS>;
  var near:array<f32,SCREEN_PROBE_TAPS>;

@@ -1,12 +1,15 @@
 //! Screen probes: the camera's opaque surfaces' indirect diffuse light at
 //! `DynamicGiQuality::Ultra`, in place of the dynamic GI volume's sample at
-//! each pixel (D-167). A lattice of probes, one a tile of 16 pixels, each on
-//! the surface under its pixel, traces the scene's ray source over an 8×8
-//! equal-area octahedral map of world directions (`basis`), a hit shaded as
-//! the dynamic GI probes' hits are, so the volume's cascades carry every
-//! bounce past the first; each probe keeps its radiance across frames and
-//! sums it to its irradiance over the normals about its own; each pixel
-//! takes its irradiance from the four probes about it and accumulates it. It ports
+//! each pixel (D-167, D-168). A lattice of probes, one a tile of 16 pixels or more
+//! (`tile`), each on the surface under its pixel, traces the scene's ray
+//! source over an 8×8 equal-area octahedral map of world directions
+//! (`basis`), a hit shaded as the dynamic GI probes' hits are, so the
+//! volume's cascades carry every bounce past the first; each probe keeps
+//! its radiance across frames, shares it with the probes beside it on its
+//! surface and sums it to its irradiance over the normals about its own,
+//! the volume's light standing for the directions it holds no ray for;
+//! each pixel takes its irradiance from the four probes about it and
+//! accumulates it. It ports
 //! the screen probes of AMD FidelityFX Brixelizer GI (`screen_probes/`'s
 //! shaders name what each takes and changes) over SGL3D's ray source and
 //! dynamic GI volume in place of Brixelizer's distance field and brick
@@ -26,7 +29,8 @@
 //! Honours: `Effective::screen_probes` (the view makes the stage while it
 //! holds and drops it otherwise).
 //! Timing groups: `screen probe placement`, `screen probe rays`, `screen
-//! probe integration`, `screen probe projection`, `screen probe gather`.
+//! probe integration`, `screen probe filter`, `screen probe projection`,
+//! `screen probe gather`.
 //! History (SP-1 to SP-5, specs/sgl3d-history.md): each probe's radiance
 //! and header, and each pixel's light, depth and frame count, a pair of
 //! each, continued from the view's last finished frame where the stage ran
@@ -46,13 +50,44 @@ use std::collections::HashMap;
 
 pub(crate) mod basis;
 
-/// A tile's side in pixels: `SCREEN_PROBE_TILE`.
-const TILE: u32 = 16;
+/// The least side of a tile in pixels.
+const LEAST_TILE: u32 = 16;
+/// The rays the budget holds for every probe each frame:
+/// `SCREEN_PROBE_LEAST_RAYS`.
+const LEAST_RAYS: u32 = 3;
 /// A probe's irradiance map's side in texels: `SCREEN_PROBE_MAP_SIDE`.
 const MAP_SIDE: u32 = 3;
 /// The rays a frame's probes trace at most (`ScreenProbeParams::budget`):
 /// what `DynamicGiQuality::High`'s volumes trace.
 pub(crate) const SCREEN_PROBE_RAY_BUDGET: u32 = 32_768;
+
+/// The lattice's size in tiles of `tile` pixels a side over a picture of
+/// `size`: a tile for each of the lattice's points across the picture, the
+/// one before it and the one past it (`screen_probe_lattice_pixel`).
+fn lattice_tiles(size: [u32; 2], tile: u32) -> [u32; 2] {
+    size.map(|side| side.div_ceil(tile) + 2)
+}
+
+/// A tile's side in pixels at the render size `size`
+/// (`ScreenProbeParams::tile`): the least, from `LEAST_TILE` on, whose
+/// lattice leaves each of its probes `LEAST_RAYS` rays of
+/// `SCREEN_PROBE_RAY_BUDGET`, so a probe's texels are traced again as often
+/// at every render size (16 to 1920×1080, 20 at 2560×1600, 29 at
+/// 3840×2160); a lattice of three tiles a side, which every size comes to,
+/// always does.
+fn tile(size: [u32; 2]) -> u32 {
+    let mut tile = LEAST_TILE;
+    while lattice_tiles(size, tile)
+        .iter()
+        .map(|&tiles| u64::from(tiles))
+        .product::<u64>()
+        * u64::from(LEAST_RAYS)
+        > u64::from(SCREEN_PROBE_RAY_BUDGET)
+    {
+        tile += 1;
+    }
+    tile
+}
 
 /// What the stage's passes share.
 pub(crate) static COMMON: shading::Module = shading::Module {
@@ -79,11 +114,16 @@ pub(crate) static TRACE: shading::Module = shading::Module {
         &COMMON,
     ],
 };
-/// The integration, the projection and the gather, each at the stage's own
-/// group 0.
+/// The integration, the filter, the projection and the gather, each at the
+/// stage's own group 0.
 pub(crate) static INTEGRATE: shading::Module = shading::Module {
     name: "screen_probes_integrate",
     source: sgl_post_fx::embed_wgsl!("screen_probes/integrate.wgsl"),
+    deps: &[&COMMON],
+};
+pub(crate) static FILTER: shading::Module = shading::Module {
+    name: "screen_probes_filter",
+    source: sgl_post_fx::embed_wgsl!("screen_probes/filter.wgsl"),
     deps: &[&COMMON],
 };
 pub(crate) static PROJECT: shading::Module = shading::Module {
@@ -100,6 +140,7 @@ pub(crate) static GATHER: shading::Module = shading::Module {
 pub(crate) const PLACE_ENTRY: &str = "place";
 pub(crate) const TRACE_ENTRY: &str = "trace";
 pub(crate) const INTEGRATE_ENTRY: &str = "integrate";
+pub(crate) const FILTER_ENTRY: &str = "share";
 pub(crate) const PROJECT_ENTRY: &str = "project";
 pub(crate) const GATHER_ENTRY: &str = "gather";
 
@@ -116,6 +157,8 @@ struct Params {
     depth_unpack: [f32; 2],
     shift: [f32; 3],
     run: u32,
+    eye: [f32; 3],
+    tile: u32,
     serial: u32,
     budget: u32,
     fresh: u32,
@@ -134,16 +177,18 @@ struct Basis {
 }
 
 /// The lattice's offset in pixels on frame `count` of the stage's run, each
-/// below a tile's side: the R2 sequence (Roberts 2018, "The Unreasonable
-/// Effectiveness of Quasirandom Sequences"), which fills a tile evenly
-/// however many frames a pixel accumulates.
-fn lattice(count: u32) -> [u32; 2] {
+/// below `tile`, a tile's side: the R2 sequence (Roberts 2018, "The
+/// Unreasonable Effectiveness of Quasirandom Sequences"), which fills a
+/// tile evenly however many frames a pixel accumulates.
+fn lattice(count: u32, tile: u32) -> [u32; 2] {
     const STEPS: [f64; 2] = [0.754_877_666_246_693, 0.569_840_290_998_053];
-    STEPS.map(|step| ((0.5 + step * f64::from(count)).fract() * f64::from(TILE)) as u32)
+    STEPS.map(|step| ((0.5 + step * f64::from(count)).fract() * f64::from(tile)) as u32)
 }
 
 struct Targets {
     size: [u32; 2],
+    /// A tile's side in pixels (`tile`) and the lattice's size in tiles.
+    tile: u32,
     tiles: [u32; 2],
     /// Each probe's header, a pair (`screen_probe_unpack`), and where it lay
     /// among the last frame's probes.
@@ -153,6 +198,12 @@ struct Targets {
     /// The frame's rays, and each probe's radiance, a pair.
     rays: wgpu::TextureView,
     radiance: [wgpu::TextureView; 2],
+    /// Each probe's light from the dynamic GI volume and the frame's
+    /// ambient, which the trace writes.
+    fallback: wgpu::TextureView,
+    /// The frame's radiance as the filter shares it between probes: the
+    /// frame's alone, never a history.
+    filtered: wgpu::TextureView,
     /// Each probe's irradiance map (`SCREEN_PROBE_MAP_SIDE`).
     map: wgpu::TextureView,
     /// Each pixel's light, the stage's output, and its depth and frame
@@ -196,20 +247,22 @@ const STATE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 impl Targets {
     fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
         let size = size.map(|side| side.max(1));
-        // A tile for each of the lattice's points across the picture, the
-        // one before it and the one past it (`screen_probe_lattice_pixel`).
-        let tiles = size.map(|side| side.div_ceil(TILE) + 2);
+        let tile = tile(size);
+        let tiles = lattice_tiles(size, tile);
         let side = basis::SIDE as u32;
         let atlas = tiles.map(|tiles| tiles * side);
         let pair = |label, size, format| [0, 1].map(|_| texture(device, label, size, format));
         Self {
             size,
+            tile,
             tiles,
             position: pair("screen probe positions", tiles, FLOAT_FORMAT),
             normal: pair("screen probe normals", tiles, HALF_FORMAT),
             source: texture(device, "screen probe sources", tiles, FLOAT_FORMAT),
             rays: texture(device, "screen probe rays", atlas, RAYS_FORMAT),
             radiance: pair("screen probe radiance", atlas, HALF_FORMAT),
+            fallback: texture(device, "screen probe volume light", tiles, HALF_FORMAT),
+            filtered: texture(device, "screen probe filtered radiance", atlas, HALF_FORMAT),
             map: texture(
                 device,
                 "screen probe irradiance",
@@ -229,11 +282,12 @@ struct Pass {
     groups: [CachedGroup; 2],
 }
 
-/// The placement's, the integration's, the projection's and the gather's
-/// programs, which compile apart from the trace's.
+/// The placement's, the integration's, the filter's, the projection's and
+/// the gather's programs, which compile apart from the trace's.
 struct Programs {
     place: Pass,
     integrate: Pass,
+    filter: Pass,
     project: Pass,
     gather: Pass,
 }
@@ -349,6 +403,18 @@ impl Programs {
                 entry(8, written(HALF_FORMAT)),
             ],
         );
+        let filter = pass(
+            "screen probe filter",
+            &FILTER,
+            FILTER_ENTRY,
+            &[
+                entry(0, uniform()),
+                entry(1, float()),
+                entry(2, float()),
+                entry(3, float()),
+                entry(4, written(HALF_FORMAT)),
+            ],
+        );
         let project = pass(
             "screen probe projection",
             &PROJECT,
@@ -360,6 +426,7 @@ impl Programs {
                 entry(3, float()),
                 entry(4, float()),
                 entry(5, written(HALF_FORMAT)),
+                entry(6, float()),
             ],
         );
         let gather = pass(
@@ -388,10 +455,11 @@ impl Programs {
                 ),
             ],
         );
-        Creation::array([place, integrate, project, gather]).map(
-            |[place, integrate, project, gather]| Self {
+        Creation::array([place, integrate, filter, project, gather]).map(
+            |[place, integrate, filter, project, gather]| Self {
                 place,
                 integrate,
+                filter,
                 project,
                 gather,
             },
@@ -453,6 +521,7 @@ impl ScreenProbes {
             entry(2, float()),
             entry(3, written(RAYS_FORMAT)),
             entry(4, uniform()),
+            entry(5, written(HALF_FORMAT)),
         ];
         Self {
             paths: TracePaths::new("screen probe rays", &TRACE, &trace, lit, scene),
@@ -512,6 +581,7 @@ impl ScreenProbes {
             for pass in [
                 &mut programs.place,
                 &mut programs.integrate,
+                &mut programs.filter,
                 &mut programs.project,
                 &mut programs.gather,
             ] {
@@ -598,7 +668,7 @@ impl ScreenProbes {
         let last = self.history.last().copied();
         let continues = ctx.history.valid && last.is_some();
         let run = StageRun::after(last.as_ref().map(|state| &state.run), continues);
-        let offset = lattice(run.count);
+        let offset = lattice(run.count, self.targets.tile);
         let kept = last.filter(|_| continues);
         self.history.leave(State {
             run,
@@ -628,6 +698,11 @@ impl ScreenProbes {
                     (state.origin - ctx.history.origin).as_vec3().to_array()
                 }),
                 run: run.count,
+                eye: {
+                    let [x, y, z, _] = ctx.views.reflection_camera.camera_position;
+                    [x, y, z]
+                },
+                tile: t.tile,
                 serial: self.serial,
                 budget: self.budget,
                 fresh: 0,
@@ -687,6 +762,7 @@ impl ScreenProbes {
                     (2, view(&t.normal[current])),
                     (3, view(&t.rays)),
                     (4, self.basis.as_entire_binding()),
+                    (5, view(&t.fallback)),
                 ],
             );
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -722,6 +798,19 @@ impl ScreenProbes {
         );
         dispatch(
             encoder,
+            &mut programs.filter,
+            "screen probe filter",
+            &[
+                (0, self.params.as_entire_binding()),
+                (1, view(&t.position[current])),
+                (2, view(&t.normal[current])),
+                (3, view(&t.radiance[current])),
+                (4, view(&t.filtered)),
+            ],
+            t.tiles,
+        );
+        dispatch(
+            encoder,
             &mut programs.project,
             "screen probe projection",
             &[
@@ -729,8 +818,9 @@ impl ScreenProbes {
                 (1, self.basis.as_entire_binding()),
                 (2, view(&t.position[current])),
                 (3, view(&t.normal[current])),
-                (4, view(&t.radiance[current])),
+                (4, view(&t.filtered)),
                 (5, view(&t.map)),
+                (6, view(&t.fallback)),
             ],
             t.tiles.map(|tiles| tiles.div_ceil(8)),
         );
@@ -772,20 +862,22 @@ impl ScreenProbes {
         self.targets.tiles
     }
 
+    /// A tile's side in pixels.
+    pub(crate) fn test_tile(&self) -> u32 {
+        self.targets.tile
+    }
+
     /// The last encode's number, which its rays hold in their third word.
     pub(crate) fn test_serial(&self) -> u32 {
         self.serial
     }
 
-    /// What the last encoded frame left, each target's bytes by its name:
-    /// the probes' headers, the rays (an Rgba32Uint texel for each texel of
-    /// each probe, tile by tile), the probes' radiance and irradiance maps,
-    /// and each pixel's light and state.
-    pub(crate) fn test_bytes(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) -> Vec<(&'static str, Vec<u8>)> {
+    /// The targets the last encoded frame left, each by its name with its
+    /// bytes a texel: the probes' headers, the rays (an Rgba32Uint texel
+    /// for each texel of each probe, tile by tile), the probes' radiance,
+    /// their light from the volume, their filtered radiance and their
+    /// irradiance maps, and each pixel's light and state.
+    fn test_targets(&self) -> [(&'static str, &wgpu::TextureView, u32); 9] {
         let current = self
             .history
             .left()
@@ -797,17 +889,45 @@ impl ScreenProbes {
             ("normals", &t.normal[current], 8),
             ("rays", &t.rays, 16),
             ("radiance", &t.radiance[current], 8),
+            ("volume light", &t.fallback, 8),
+            ("filtered radiance", &t.filtered, 8),
             ("irradiance maps", &t.map, 8),
             ("light", &t.light[current], 8),
             ("pixel state", &t.state[current], 4),
         ]
-        .map(|(name, view, bytes)| {
-            (
-                name,
-                crate::test_support::read(device, queue, view.texture(), bytes),
-            )
-        })
-        .to_vec()
+    }
+
+    /// What the last encoded frame left in each of its targets
+    /// (`test_targets`).
+    pub(crate) fn test_bytes(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Vec<(&'static str, Vec<u8>)> {
+        self.test_targets()
+            .map(|(name, view, bytes)| {
+                (
+                    name,
+                    crate::test_support::read(device, queue, view.texture(), bytes),
+                )
+            })
+            .to_vec()
+    }
+
+    /// What the last encoded frame left in its target `name`
+    /// (`test_targets`).
+    pub(crate) fn test_target(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        name: &str,
+    ) -> Vec<u8> {
+        let (_, view, bytes) = self
+            .test_targets()
+            .into_iter()
+            .find(|(target, ..)| *target == name)
+            .expect("a target of the stage");
+        crate::test_support::read(device, queue, view.texture(), bytes)
     }
 }
 
@@ -829,6 +949,8 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 2] {
                 depth_unpack,
                 shift,
                 run,
+                eye,
+                tile,
                 serial,
                 budget,
                 fresh,
@@ -851,8 +973,8 @@ pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 4] {
     [
         Constant::new(
             "screen_probes_integrate",
-            "SCREEN_PROBE_TILE",
-            naga::Literal::U32(TILE),
+            "SCREEN_PROBE_LEAST_RAYS",
+            naga::Literal::U32(LEAST_RAYS),
         ),
         Constant::new(
             "screen_probes_integrate",
@@ -873,4 +995,16 @@ pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 4] {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod fill_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod filter_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod project_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod retrace_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+#[cfg(test)]
+mod tile_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod truth_tests;

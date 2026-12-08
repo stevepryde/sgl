@@ -3591,14 +3591,17 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
 
 The screen probe stage (`DynamicGiQuality::Ultra`) keeps two histories at the render size, each a
 pair it flips every frame it runs: each probe's header (position in the frame's render origin, view
-depth, normal) with its 8×8 radiance and hit distances, at one probe a 16-pixel tile; and each
+depth, normal) with its 8×8 radiance and hit distances, at one probe a tile (16 pixels a side to
+1920×1080, more above it: the render size's alone, so a history never mixes two); and each
 pixel's accumulated light with its frame count, at most 32, and view depth. Probes reproject by the
 G-buffer's motion to the last frame's lattice and take radiance from the kept probes that share
 their surface; pixels reproject by the same motion and test depth with the receiver's depth motion,
 as ambient occlusion does. The probes' rays are world rays, so nothing here reads the last frame's
 picture. In a continuously running game the lattice's moving offset makes a few probes fresh every
 frame on surfaces no kept probe stood on (SP-2), pixels a nearer object uncovers start from the
-frame's value (SP-3), and a light's change takes a history's length to arrive (SP-4).
+frame's value (SP-3), and a light's change takes a history's length to arrive (SP-4). The probe
+filter's and the volume fill's targets are each frame's own, written before they are read, and no
+history: the filtered radiance is never written back into a probe's.
 
 ### Probes and pixels
 
@@ -3609,9 +3612,13 @@ frame's value (SP-3), and a light's change takes a history's length to arrive (S
   probe is fresh and holds the frame's rays alone, every pixel's light is the frame's gather with
   count 1, and the lattice's offset starts its sequence again. The view drops the stage, targets and
   history with it, in any render that does not run it, finished or not, and makes it anew in the next
-  that does. A fresh probe takes four times a kept one's share of the frame's rays, or every probe
-  the same share where the budget holds less; the texels it has not traced take the mean of those
-  it has, so the first frame's light is unbiased and noisy.
+  that does. A fresh probe traces every texel over its horizon where the frame's budget holds that
+  beside three rays for each kept probe, and else its share of what is left; where every probe is
+  fresh (a restart) each takes the budget's even share. The texels a probe holds nothing in take
+  the light the dynamic GI volumes and the frame's ambient give its surface, what `High` shades
+  there, so the first frame's light is the volumes' where no ray has gone and a probe's rays
+  replace it direction by direction ([D-168](decisions.md); the mean of the texels a probe had
+  traced, before it, extrapolated a few rays over the hemisphere).
 - **Raised by.** Camera cuts, resizes, scene resolution changes, a view left out of a finished
   frame, turning `Ultra` on, a frame with an orthographic camera, a scene whose last volume was
   removed, a new device's views.
@@ -3624,7 +3631,10 @@ frame's value (SP-3), and a light's change takes a history's length to arrive (S
   and the first frame's light is within a tenth of the settled light;
   `an_origin_move_keeps_the_probes_history` (`src/stages/screen_probes/tests.rs`): every probe is
   fresh after a cut; `the_frames_probe_rays_never_pass_their_budget` (same file) for the fresh
-  probes' shares.
+  probes' shares; `a_probe_without_rays_holds_the_volumes_light`
+  (`src/stages/screen_probes/fill_tests.rs`) and `project_tests.rs` for the fill;
+  `a_turning_camera_s_new_pixels_take_no_more_than_their_light` (`truth_tests.rs`) for the pixels a
+  turn brings in.
 - **Status.** Rule.
 
 #### SP-2 A probe keeps radiance only from kept probes that share its surface
@@ -3635,7 +3645,7 @@ frame's value (SP-3), and a light's change takes a history's length to arrive (S
   probe's tangent plane over 2% of the new probe's view depth, times the cosine of their normals
   to the eighth power, none past either. A kept probe outside the lattice, a tile that held none,
   invalid depth motion and the stage's first frame give none. Where the four sum to less than 0.05
-  the probe is fresh: it keeps nothing and traces four shares of rays. The kept positions are
+  the probe is fresh: it keeps nothing and traces every texel the budget holds (SP-1). The kept positions are
   translated by a render-origin move (F-11). A texel the frame traces holds its ray whole and none
   of its history; the others hold the kept probes' texels, each hit point seen again from the new
   probe's position, the nearest of those that fall in a texel standing for it.
@@ -3696,8 +3706,9 @@ frame's value (SP-3), and a light's change takes a history's length to arrive (S
   accumulates.
 - **Raised by.** Long accumulation; lighting changes.
 - **Stays triggered while.** Always once converged: a light that appears or goes reaches 90% of
-  its change in about 74 frames on a still surface (the probes' texels take up to twelve frames
-  to be traced again at 1920×1080, then the mean follows) and all of it by 300.
+  its change in about 74 frames on a still surface (the probes' texels take up to fourteen frames
+  to be traced again at three rays a probe, the least at any render size, then the mean follows)
+  and all of it by 300.
 - **Source.** Brixelizer GI (`FfxBrixelizerGIMAX_SAMPLES` 64, with `FfxBrixelizerGIClipAABB`),
   modified: 32, and no clip, which kept the dim frames of a small bright source and lost the
   bright ones ([D-167](decisions.md)). Code: `src/stages/screen_probes/gather.wgsl` (`gather`),

@@ -2,7 +2,8 @@
 // under the tile's pixel of the frame's lattice, or under another pixel of
 // the tile where that one holds none, with its position, view depth and
 // normal, and whether the last frame's probes about where it lay hold its
-// surface, which a probe without (a fresh one) makes up for with more rays.
+// surface, which a probe without (a fresh one) makes up for with a ray for
+// every texel where the frame's budget holds them (screen_probe_rays).
 //
 // Ports FfxBrixelizerGISpawnScreenProbes (ffx_brixelizergi_main.h 444–502,
 // see common.wgsl): a probe on a pixel of its tile, up to max_attempts
@@ -48,12 +49,12 @@ fn place(@builtin(global_invocation_id) id:vec3<u32>) {
  if any(tile>=probes.tiles) {
   return;
  }
- var pixel=vec2<u32>(screen_probe_lattice_pixel(vec2<i32>(tile),probes.lattice,probes.size));
+ var pixel=vec2<u32>(screen_probe_lattice_pixel(vec2<i32>(tile),probes.lattice,probes));
  var found=place_lit(pixel);
  // The later attempts fall within half a tile of the lattice's point.
- let first=(vec2<i32>(tile)-1)*i32(SCREEN_PROBE_TILE)+vec2<i32>(probes.lattice)-i32(SCREEN_PROBE_TILE/2u);
+ let first=(vec2<i32>(tile)-1)*i32(probes.tile)+vec2<i32>(probes.lattice)-i32(probes.tile/2u);
  for(var attempt=1u;attempt<SCREEN_PROBE_PLACE_ATTEMPTS && !found;attempt++) {
-  let at=hash33(vec3(tile.y*probes.tiles.x+tile.x,probes.run,attempt)).xy%vec2(SCREEN_PROBE_TILE);
+  let at=hash33(vec3(tile.y*probes.tiles.x+tile.x,probes.run,attempt)).xy%vec2(probes.tile);
   pixel=vec2<u32>(clamp(first+vec2<i32>(at),vec2(0),vec2<i32>(probes.size)-1));
   found=place_lit(pixel);
  }
@@ -72,7 +73,7 @@ fn place(@builtin(global_invocation_id) id:vec3<u32>) {
  // that hold its surface.
  let motion=textureLoad(place_motion,pixel,0);
  let previous=screen_probe_previous_pixel(pixel,motion,probes);
- let footprint=screen_probe_footprint(previous,probes.previous_lattice,probes.size);
+ let footprint=screen_probe_footprint(previous,probes.previous_lattice,probes);
  var sharing=0.;
  if probes.run>0u && motion.w>0. {
   for(var tap=0u;tap<SCREEN_PROBE_TAPS;tap++) {

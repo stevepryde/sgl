@@ -575,7 +575,7 @@ Stages run in one order, written in one place in `renderer`:
    before its opaque pass (`render_forward_clustered.cpp` 1715).
    **Screen probes** follow, in a view where `Effective::screen_probes`
    holds, as a stage of their own (`stages::screen_probes`): placement,
-   rays, integration, projection and gather, from the opaque depth, the
+   rays, integration, filter, projection and gather, from the opaque depth, the
    G-buffer's normals, lit flags and motion, before item 7 draws the
    receivers' motion over the opaque surfaces', and before the reflection
    stage's completion (item 8), which adds their light
@@ -2690,8 +2690,15 @@ last, after everything it may use, and refuses a directive in it.
   within Wicked's keep distance (G-8, #954). A hit is shaded through
   `shade_ray_hit` for its diffuse
   radiance alone, as the fourth shadow receiver kind, the probe hit: its
-  direct light is one light drawn uniformly from the frame's directional
-  lights and the volume list's lights the hit takes, times their count, its
+  direct light is one light drawn from the frame's directional lights and
+  the volume list's lights the hit takes, each by its share of the
+  luminance of the diffuse light they give the hit unshadowed (a weighted
+  reservoir over the lists with one random number, mapped back to [0, 1)
+  after each light), and returned over that share, so the hit's unshadowed
+  light is exact whatever the draw, a dim light among bright ones is not
+  multiplied by their count, and only the drawn light's shadow is sampled
+  (`probe_hit_light`, [D-168](decisions.md); uniformly, times their count,
+  before it), its
   visibility one any-hit ray from the hit toward the light (a point's or
   spot's position, a directional light's direction, and for a rectangle a
   point drawn uniformly on its face, as Wicked draws it), from 0.001 past
@@ -2959,7 +2966,7 @@ last, after everything it may use, and refuses a directive in it.
   surfaces take their indirect diffuse light from a lattice of screen-space
   radiance probes over the dynamic GI volumes, in place of the volumes'
   sample at each pixel ([D-167](decisions.md), refining
-  [D-158](decisions.md)): a port of AMD FidelityFX Brixelizer GI's screen
+  [D-158](decisions.md), and [D-168](decisions.md)): a port of AMD FidelityFX Brixelizer GI's screen
   probe passes (SDK 1.1.4 c6efa6b `ffx_brixelizergi_main.h`:
   `SpawnScreenProbes`, `ReprojectScreenProbes`, `FillScreenProbes`,
   `ProjectScreenProbes`, `InterpolateScreenProbes`, `ReprojectGI`), with the
@@ -2978,9 +2985,14 @@ last, after everything it may use, and refuses a directive in it.
   view. `High`'s volumes run unchanged beneath: they light what the probes'
   rays hit, every bounce past the first, and every receiver the probes do
   not.
-  *Probes.* The render size is cut into tiles of `SCREEN_PROBE_TILE` (16)
-  pixels and a probe stands on the lit opaque surface under one pixel of
-  each: the same pixel of every tile, the frame's lattice offset, which
+  *Probes.* The render size is cut into square tiles and a probe stands on
+  the lit opaque surface under one pixel of each. A tile's side is the
+  least, from 16 pixels on, whose lattice leaves every probe
+  `SCREEN_PROBE_LEAST_RAYS` (3) rays of the budget below
+  (`screen_probes::tile`, `ScreenProbeParams.tile`): 16 to 1920×1080, 20 at
+  2560×1600, 24 at 3024×1964 and 29 at 3840×2160, so a probe's texels are
+  traced again as often at every render size. The probe's pixel is the same
+  pixel of every tile, the frame's lattice offset, which
   the R2 sequence moves each frame (`screen_probes::lattice`), so the
   probes are a regular lattice a pixel's four weigh bilinearly in and every
   pixel has probes near it over the frames it accumulates; the lattice has
@@ -2995,19 +3007,28 @@ last, after everything it may use, and refuses a directive in it.
   and `screen_probe_square` its WGSL twins, which a test holds to it), so
   every texel covers 4π/64 and probes whose normals differ share a
   direction texel for texel; a probe traces the texels whose centres lie
-  above `SCREEN_PROBE_HORIZON` (a sine, 0.15) below its tangent plane,
-  about 35 of the 64.
+  above `SCREEN_PROBE_HORIZON` (a sine, 0.15) below its tangent plane, 32
+  to 40 of the 64 (`SCREEN_PROBE_MOST_TRACED`).
   *Rays.* A frame's probes trace `SCREEN_PROBE_RAY_BUDGET` (32,768) rays at
-  most, the volumes' own budget again (`screen_probe_rays`): the budget
-  over the frame's probes, a probe without history (fresh) weighing
-  `SCREEN_PROBE_FRESH_RAYS` (4), a ray a texel at most; the placement
-  counts the two kinds with atomics and the trace reads the counts from the
-  parameters, so the sum never passes the budget whatever the counts; where
-  the budget holds less than a ray for each weight (every probe fresh after
-  a cut at a large render size) every probe takes the same share, and
-  where the probes outnumber the rays the tiles take turns of one ray. A
-  probe takes its texels in an order that spreads any run of them over the
-  sphere, each frame the run after the last frame's. A ray's direction is
+  most, the volumes' own budget again (`screen_probe_rays`), a ray a texel
+  at most. A probe without history (fresh) traces every texel over its
+  horizon where the budget holds that beside the
+  `SCREEN_PROBE_LEAST_RAYS` each probe with history keeps, and else what
+  is left over the fresh ones; the kept probes share what the fresh ones
+  leave. The placement counts the two kinds with atomics and the trace
+  reads the counts from the parameters, so the sum never passes the budget
+  whatever the counts; where every probe is fresh (after a cut) each takes
+  the budget's even share, and where the probes outnumber the rays the
+  tiles take turns of one ray. A probe takes its texels in an order that
+  spreads any run of them over the sphere; a frame's rays lie evenly over
+  that order, each a whole place or more past the one before, and start a
+  place past the last frame's, so no two rays of a frame take one texel
+  and every texel is traced again within ⌈texels / rays⌉ frames, fourteen
+  at three rays. Each probe also takes, with or without rays, the light
+  the dynamic GI volumes and the frame's ambient give its surface along
+  its normal (`surface_screen_share_light`, what `High` shades there),
+  which the projection gives the texels it holds no radiance for. A ray's
+  direction is
   drawn within its texel by the cosine to the probe's normal, over the
   texel's sixteen cells (`ScreenProbeBasis`), so a texel holds the mean of
   its radiance by that cosine; it starts `SCREEN_PROBE_BIAS` of the probe's
@@ -3035,11 +3056,32 @@ last, after everything it may use, and refuses a directive in it.
   bits of its distance and its index, and the four kept probes' are then
   summed in one order, so the result does not depend on the threads' order
   ([D-85](decisions.md)).
+  *Filter.* Before the projection each probe's texel takes the mean of its
+  own and the eight probes' about it in the lattice, by a 3×3 tent (1, 2,
+  1 a side) times `screen_probe_weight` to the probe's surface, from
+  `SCREEN_PROBE_SHARED` on, into a target of its own that only the
+  projection reads: the history keeps the unfiltered radiance, so the
+  filter never compounds from frame to frame (`filter.wgsl`,
+  [D-168](decisions.md)). A neighbour's texel is left out where it holds
+  nothing or where the two probes stand further apart than
+  `SCREEN_PROBE_PARALLAX` of the nearer of the two texels' hit distances,
+  since probes that far apart for that hit see it under different
+  directions. The test takes both hits, so it is the same from either
+  probe: taking the neighbour's hit alone, a probe beside an emitter
+  shared its neighbours' misses while they did not share its hit, and an
+  appearing light settled at a third of its truth. Lumen's screen probe
+  filter is the practice it follows (no code taken). A texel the probe
+  itself holds nothing in stays empty and takes the projection's fill.
   *Projection.* Each probe's irradiance over π about its own normal is its
   texels' sum by their cosine shares, each the mean clamped cosine over the
   texel's sixteen cells, as the rays were drawn, so a uniform surrounding
-  gives its radiance exactly; the texels that hold nothing take the mean of
-  those that do. About a normal beside the probe's it is that and its first
+  gives its radiance exactly; the texels that hold nothing take the light
+  the trace stored for the probe from the dynamic GI volumes and the
+  frame's ambient, in the sum and in its change with the normal alike, so
+  a probe without a ray holds exactly what `High` shades at its point and
+  a probe's first rays replace that light direction by direction, where
+  the mean of the texels it had traced extrapolated a few rays over the
+  hemisphere. About a normal beside the probe's it is that and its first
   order of change, the vector irradiance of the texels above the plane, a
   plane over the normal's two components across the probe's, stored at the
   3×3 texels of the probe's irradiance map (`SCREEN_PROBE_MAP_SIDE`, to a
@@ -3081,9 +3123,11 @@ last, after everything it may use, and refuses a directive in it.
   probes' positions and resets nothing.
   *Rules.* Every loop runs to a named constant (AR-12:
   `SCREEN_PROBE_TAPS`, `SCREEN_PROBE_TEXELS`, `SCREEN_PROBE_COSINE_SAMPLES`,
-  `SCREEN_PROBE_PLACE_ATTEMPTS`, the map's nine texels). The trace's
+  `SCREEN_PROBE_PLACE_ATTEMPTS`, the map's nine texels, the filter's nine
+  probes; a hit's light pick runs to `FRAME_DIRECTIONAL_LIGHTS` and the
+  cluster's `CLUSTER_MOST_ITEMS`). The trace's
   pipeline, one for each of the scene's lit constants and ray form, and the
-  other four passes' programs are `Compiled` slots (AR-13,
+  other five passes' programs are `Compiled` slots (AR-13,
   `every_stage_compiles_in_jobs_with_screen_probes` and
   `_with_hardware_rays`); a frame that meets an empty slot outside a
   planning pass creates it in place, so no frame lacks the probes' light.
@@ -3093,12 +3137,14 @@ last, after everything it may use, and refuses a directive in it.
   Each ray's random numbers come from its texel and the stage's frame
   count, so two renderers given the same frames hold the same targets byte
   for byte (D-85, `two_renderers_agree` and its `_tracing_in_hardware`
-  twin). The targets take about 33 bytes a render pixel.
+  twin). The targets take about 35 bytes a render pixel at a 16-pixel
+  tile (73 MB at 1920×1080).
   *Not taken* ([D-167](decisions.md) has each with its measurement):
   Brixelizer GI's hemisphere map about each probe's normal, its nine
   spherical harmonics a probe, its blend of a quarter of each ray into a
   texel's history, its quantised atomic sums, its clip of bright rays and
-  of the pixel's history, and its spatial filter; a screen-space march
+  of the pixel's history, and its spatial filter of the pixels' light; a
+  screen-space march
   before the world ray, which a later phase may add where a measurement
   earns it; and a ninth G-buffer attachment for the probes' response.
 - **Hardware ray tracing.** Where the device has wgpu's

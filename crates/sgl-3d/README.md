@@ -3431,8 +3431,9 @@ stage (each stage's documentation lists its own), are:
 - dynamic GI: `dynamic GI allocation`, `dynamic GI rays` and `dynamic GI
   blend`, while the scene holds a volume and `Settings::dynamic_gi` runs it;
 - screen probes: `screen probe placement`, `screen probe rays`, `screen
-  probe integration`, `screen probe projection` and `screen probe gather`,
-  in each view that runs them (`DynamicGiQuality::Ultra`);
+  probe integration`, `screen probe filter`, `screen probe projection` and
+  `screen probe gather`, in each view that runs them
+  (`DynamicGiQuality::Ultra`);
 - shadows: `directional shadow cascade 0` to `directional shadow cascade 3`
   (one per cascade the frame has), `local shadow layers` (static layers) and
   `local shadows` (the frame's faces);
@@ -3694,7 +3695,8 @@ Each frame the dynamic GI stage, first after prepare, traces rays from the
 probes through the scene's ray source (static and moving instances that do
 not deform), from either side of every triangle. A hit is lit by one light
 drawn from the frame's directional lights and the scene lights whose range
-reaches the volume, with one ray toward it for its shadow at the light's
+reaches the volume, each as likely as its share of the light they give the
+hit, so a dim light beside bright ones adds no speckle, with one ray toward it for its shadow at the light's
 shadow opacity where the light casts a shadow (no shadow map, so nothing it
 lights leaks through walls into the probes; a material whose
 `casts_directional_shadow` is off stops no ray toward the directional
@@ -3890,13 +3892,13 @@ Brixelizer GI's screen probes onto SGL3D's ray source and dynamic GI
 volumes ([D-167](../../specs/decisions.md)). The volumes' probes stand
 metres apart, so their light cannot follow a wall's foot, a prop's contact
 or a small emitter; the screen probes stand 16 render pixels apart on the
-surfaces the camera sees:
+surfaces the camera sees (20 at 2560×1600, 29 at 3840×2160):
 
 ```rust
 settings.dynamic_gi = DynamicGiQuality::Ultra;
 ```
 
-Each frame, every 16×16 tile of the render size places a probe on the lit
+Each frame, every tile of the render size places a probe on the lit
 opaque surface under one of its pixels, the same pixel of every tile, which
 moves from frame to frame so that every pixel has probes near it over time.
 A probe holds the radiance that reaches its point over an 8×8 map of world
@@ -3905,11 +3907,17 @@ hardware, one a texel at most, drawn by the cosine to its normal; a hit is
 lit as a dynamic GI probe's hit is, by the lights with a shadow ray and by
 the volumes for every bounce past the first, and a miss takes the
 environment. A frame traces 32,768 probe rays at most in each view, the
-same again as the volumes' own budget: three rays a probe a frame at
-1920×1080 and eight at 1280×720, so the 35 or so texels over a probe's
-horizon are traced over twelve frames or five, and a probe on a surface
-that just came into view traces four times a kept probe's share. A probe keeps its radiance from frame to frame from the
-probes that stood about its surface in the last one. Each opaque pixel then
+same again as the volumes' own budget. A tile is 16 pixels a side up to
+1920×1080 and larger above it, the least that leaves every probe three
+rays a frame, so the 32 to 40 texels over a probe's horizon are traced
+again within fourteen frames at any render size (five at 1280×720, where
+a probe has eight rays). A probe on a surface that just came into view
+traces every texel at once where the budget holds that, and takes the
+dynamic GI volumes' light, as `High` shades it there, for the directions
+it has no ray for yet. A probe keeps its radiance from frame to frame from
+the probes that stood about its surface in the last one, and shares each
+direction's radiance with the probes beside it on its surface before it is
+read, which the kept radiance does not take part in. Each opaque pixel then
 takes its irradiance from the four probes about it, weighed by how far each
 lies from its tangent plane and how near their normals are, tilted to its
 own normal, and averages it over up to 32 frames while its surface stays in
@@ -3954,14 +3962,17 @@ view.
   fills. A surface thinner on screen than the probes' spacing may hold no
   probe in some frames and then keeps its history, or without one shows
   the nearest probes' light by depth until one lands on it.
-- **Cost.** At 1920×1080 on an Apple M5 in Intel Sponza's atrium, the five
-  passes take 5.6 ms with hardware rays and 8.5 ms with software rays (3.2
-  and 5.0 ms at 1280×720), of which the rays are 3.1 and 6.0 ms; the
-  opaque pass no longer samples the volumes at every fragment and sheds
-  8.1 ms there (5.2 ms at 1280×720), so that frame costs 2.5 ms less at
-  `Ultra` than at `High` with hardware rays and 0.5 ms more with software
-  rays. A scene with little overdraw sheds less. The probes' targets take
-  about 33 bytes a render pixel (68 MB at 1920×1080).
+- **Cost.** At 1920×1080 on an Apple M5 in Intel Sponza's atrium, the six
+  passes take about 6.3 ms with hardware rays and 9.6 ms with software
+  rays (3.2 and 5.1 ms at 1280×720), most of it the rays; the opaque pass
+  no longer samples the volumes at every fragment and sheds 8.1 ms there
+  (5.2 ms at 1280×720), so that frame costs 1.8 ms less at `Ultra` than at
+  `High` with hardware rays and 1.6 ms more with software rays. A scene
+  with little overdraw sheds less, and one with many local lights pays
+  more for its rays: each hit shades every light that reaches it to draw
+  the one it shadows (1.6–1.9 ms more in Sponza with 22 shadowed lamps at
+  1280×720). The probes' targets take about 35 bytes a render pixel at a
+  16-pixel tile (73 MB at 1920×1080).
 - **Diagnostics.** `DiagnosticTarget::ScreenProbeLight` is each lit pixel's
   irradiance over π from the probes and the sky's share of it;
   `DiagnosticTarget::ScreenProbeHistory` holds the frames each pixel has

@@ -15,10 +15,17 @@
 // hit is shaded, where Brixelizer GI marches its distance field and reads
 // its brick cache's radiance at the hit (FfxBrixelizerGISampleRadianceCacheSH);
 // the dynamic GI volume stands for that cache in the hit's bounce. A probe
-// traces the frame's budget's share (screen_probe_rays) of the texels that
-// lie over its horizon, in an order that spreads any run of them over the
-// sphere, where Brixelizer GI traces a sixteenth of the probes whole, by a
-// checkerboard, and every new one (FfxBrixelizerGIIsCheckerboard); a ray's
+// with history traces the frame's budget's share (screen_probe_rays) of
+// the texels that lie over its horizon, spread evenly over an order that
+// spreads any run of them over the sphere, a place on each frame, where
+// Brixelizer GI traces a sixteenth of the probes whole, by a checkerboard;
+// a new probe traces every texel, as Brixelizer GI's does (910–916, `skip`:
+// a probe is skipped only off the checkerboard and with a reprojection),
+// where the budget holds them. Each probe also takes the light the dynamic
+// GI volume and the frame's ambient give its surface
+// (surface_screen_share_light), which stands for the texels it holds no
+// ray for (project.wgsl), where Brixelizer GI's take the mean of those it
+// does (1081–1083, the probe's `stat`). A ray's
 // direction is jittered within its texel, and no clip toward the probe's
 // mean removes bright rays (Brixelizer GI's "crude firefly removal", 994),
 // which would darken a probe by what it removed. A ray that meets a
@@ -35,6 +42,9 @@
 // traced.
 @group(3) @binding(3) var probe_rays:texture_storage_2d<rgba32uint,write>;
 @group(3) @binding(4) var<uniform> basis:ScreenProbeBasis;
+// Each probe's light from the dynamic GI volume and the frame's ambient
+// along its normal: irradiance / PI (rgb) and sky visibility (a).
+@group(3) @binding(5) var probe_fallback:texture_storage_2d<rgba16float,write>;
 
 // The place of texel `texel` (0 to 63, row by row) in the order a probe
 // takes its texels in: 29 is odd, so the order holds each once, and
@@ -52,7 +62,15 @@ fn trace(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index)
  }
  let probe=screen_probe_unpack(textureLoad(probe_position,tile,0),textureLoad(probe_normal,tile,0));
  if !probe.valid {
+  if lane==0u {
+   textureStore(probe_fallback,tile,vec4(0.));
+  }
   return;
+ }
+ // Whatever rays the probe traces, none included.
+ if lane==0u {
+  let light=surface_screen_share_light(probe.position,probe.normal,normalize(probes.eye-probe.position));
+  textureStore(probe_fallback,tile,clamp(light,vec4(0.),vec4(vec3(SCREEN_PROBE_RADIANCE_MAX),1.)));
  }
  let rays=screen_probe_rays(tile,probe.fresh,probes);
  if lane>=rays {
@@ -68,12 +86,18 @@ fn trace(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index)
    count++;
   }
  }
- if lane>=count {
+ let lanes=min(rays,count);
+ if lane>=lanes {
   return;
  }
- // Each frame takes the run of the order after the last frame's.
- let first=(probes.run*rays+base_hash(vec3(tile,0u)))%count;
- let texel=traced[(first+lane)%count];
+ // The frame's rays lie evenly over the order, a lane `count` / `lanes` of
+ // it past the one before, a whole place or more, so no two take one
+ // texel; and they start a place past the last frame's. Every texel is
+ // then traced again within ceil(count / lanes) frames while the probe's
+ // rays stay as many, and within `count` frames however they change: the
+ // first lane's place passes every texel.
+ let first=(probes.run%count+base_hash(vec3(tile,0u))%count)%count;
+ let texel=traced[(first+lane*count/lanes)%count];
  let at=screen_probe_atlas(tile,texel);
  // The ray's direction: in one of the texel's SCREEN_PROBE_COSINE_SAMPLES
  // cells, drawn by its cosine to the probe's normal, anywhere in the cell,
