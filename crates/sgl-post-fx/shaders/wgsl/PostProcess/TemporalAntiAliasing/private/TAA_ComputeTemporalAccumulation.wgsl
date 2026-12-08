@@ -84,6 +84,7 @@ const TAA_SHADING_CHANGE_ABS_FLOOR = 0.004;
 const TAA_SHADING_CHANGE_SCALE_FLOOR = 0.02;
 const TAA_SHADING_CHANGE_REL_LOW = 0.10;
 const TAA_SHADING_CHANGE_REL_HIGH = 0.40;
+const TAA_SHADING_CHANGE_SURFACE_DEPTH_RATIO = 0.75;
 const TAA_ADAPTIVE_SHADING_STRENGTH = 0.55;
 const TAA_ADAPTIVE_SHADING_REJECTION = 0.50;
 
@@ -903,35 +904,52 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let alpha_strength = max(mix(TAA_ADAPTIVE_ALPHA_STRENGTH, 1.0, strength), disocclusion);
 
     let PrevRGB = YCoCgToRGB(YCoCgSDRPrevColor);
-    // Coherent 5-tap '+' cross SDR RGB envelope shift (T-35): detects lighting
-    // flickers and moving shadows on textured/high-contrast pixels (such as
+    // Coherent SDR RGB envelope shift (T-35): detects lighting flickers and
+    // moving shadows on a continuous textured/high-contrast surface (such as
     // dark tile grout whose 3x3 span suppresses hull_outlier) without falsely
-    // tripping on stationary silhouettes, sub-pixel wires, or linear ramps.
-    let HistCenter = select(ClampScreenCoord(vec2<i32>(PrevPosition), ViewportDim), PixelCoord, IsStill);
-    let hx0 = max(HistCenter.x - 1, 0);
-    let hx1 = HistCenter.x;
-    let hx2 = min(HistCenter.x + 1, ViewportDim.x - 1);
-    let hy0 = max(HistCenter.y - 1, 0);
-    let hy1 = HistCenter.y;
-    let hy2 = min(HistCenter.y + 1, ViewportDim.y - 1);
-    let p10 = HDRToSDR(clamp(textureLoad(g_TexturePrevColor, vec2<i32>(hx1, hy0), 0).rgb, vec3<f32>(0.0), vec3<f32>(HALF_MAX)));
-    let p01 = HDRToSDR(clamp(textureLoad(g_TexturePrevColor, vec2<i32>(hx0, hy1), 0).rgb, vec3<f32>(0.0), vec3<f32>(HALF_MAX)));
-    let p21 = HDRToSDR(clamp(textureLoad(g_TexturePrevColor, vec2<i32>(hx2, hy1), 0).rgb, vec3<f32>(0.0), vec3<f32>(HALF_MAX)));
-    let p12 = HDRToSDR(clamp(textureLoad(g_TexturePrevColor, vec2<i32>(hx1, hy2), 0).rgb, vec3<f32>(0.0), vec3<f32>(HALF_MAX)));
-    let PrevCrossMin = min(PrevRGB, min(min(p10, p01), min(p21, p12)));
-    let PrevCrossMax = max(PrevRGB, max(max(p10, p01), max(p21, p12)));
-    let min_scale = max(max(PrevCrossMin, PixelStat.CrossRGBMin), vec3<f32>(TAA_SHADING_CHANGE_SCALE_FLOOR));
-    let max_scale = max(max(PrevCrossMax, PixelStat.CrossRGBMax), vec3<f32>(TAA_SHADING_CHANGE_SCALE_FLOOR));
-    let rel_drop_min = max(vec3<f32>(0.0), PrevCrossMin - PixelStat.CrossRGBMin - vec3<f32>(TAA_SHADING_CHANGE_ABS_FLOOR)) / min_scale;
-    let rel_drop_max = max(vec3<f32>(0.0), PrevCrossMax - PixelStat.CrossRGBMax - vec3<f32>(TAA_SHADING_CHANGE_ABS_FLOOR)) / max_scale;
-    let rel_drop_vec = min(rel_drop_min, rel_drop_max);
-    let rel_drop = max(rel_drop_vec.r, max(rel_drop_vec.g, rel_drop_vec.b));
-    let rel_rise_min = max(vec3<f32>(0.0), PixelStat.CrossRGBMin - PrevCrossMin - vec3<f32>(TAA_SHADING_CHANGE_ABS_FLOOR)) / min_scale;
-    let rel_rise_max = max(vec3<f32>(0.0), PixelStat.CrossRGBMax - PrevCrossMax - vec3<f32>(TAA_SHADING_CHANGE_ABS_FLOOR)) / max_scale;
-    let rel_rise_vec = min(rel_rise_min, rel_rise_max);
-    let rel_rise = max(rel_rise_vec.r, max(rel_rise_vec.g, rel_rise_vec.b));
-    let shading_down = smoothstep(TAA_SHADING_CHANGE_REL_LOW, TAA_SHADING_CHANGE_REL_HIGH, rel_drop);
-    let shading_up = smoothstep(TAA_SHADING_CHANGE_REL_LOW, TAA_SHADING_CHANGE_REL_HIGH, rel_rise);
+    // tripping on geometric silhouettes across depth discontinuities, tilted
+    // sub-pixel strips/wires present in the 3x3 box corners, or linear ramps.
+    let curr_far = cbCameraAttribs.g_CurrCamera.fFarPlaneDepth;
+    let curr_inv_range = 1.0 / (cbCameraAttribs.g_CurrCamera.fNearPlaneDepth - curr_far);
+    let depth_bounds = vec2<f32>(
+        AdaptiveDepth(Depths.Min, curr_far, curr_inv_range),
+        AdaptiveDepth(Depths.Max, curr_far, curr_inv_range),
+    );
+    let depth_min = min(1.0, min(depth_bounds.x, depth_bounds.y));
+    let depth_max = max(0.0, max(depth_bounds.x, depth_bounds.y));
+    var shading_down = 0.0;
+    var shading_up = 0.0;
+    if depth_max > 0.0 && depth_min >= TAA_SHADING_CHANGE_SURFACE_DEPTH_RATIO * depth_max {
+        let HistCenter = select(ClampScreenCoord(vec2<i32>(PrevPosition), ViewportDim), PixelCoord, IsStill);
+        let hx0 = max(HistCenter.x - 1, 0);
+        let hx1 = HistCenter.x;
+        let hx2 = min(HistCenter.x + 1, ViewportDim.x - 1);
+        let hy0 = max(HistCenter.y - 1, 0);
+        let hy1 = HistCenter.y;
+        let hy2 = min(HistCenter.y + 1, ViewportDim.y - 1);
+        let p10 = HDRToSDR(clamp(textureLoad(g_TexturePrevColor, vec2<i32>(hx1, hy0), 0).rgb, vec3<f32>(0.0), vec3<f32>(HALF_MAX)));
+        let p01 = HDRToSDR(clamp(textureLoad(g_TexturePrevColor, vec2<i32>(hx0, hy1), 0).rgb, vec3<f32>(0.0), vec3<f32>(HALF_MAX)));
+        let p21 = HDRToSDR(clamp(textureLoad(g_TexturePrevColor, vec2<i32>(hx2, hy1), 0).rgb, vec3<f32>(0.0), vec3<f32>(HALF_MAX)));
+        let p12 = HDRToSDR(clamp(textureLoad(g_TexturePrevColor, vec2<i32>(hx1, hy2), 0).rgb, vec3<f32>(0.0), vec3<f32>(HALF_MAX)));
+        let PrevCrossMin = min(PrevRGB, min(min(p10, p01), min(p21, p12)));
+        let PrevCrossMax = max(PrevRGB, max(max(p10, p01), max(p21, p12)));
+        let CurrRiseMin = min(PixelStat.RGBMin, PixelStat.CrossRGBMin);
+        let CurrDropMax = max(PixelStat.RGBMax, PixelStat.CrossRGBMax);
+        let drop_min_scale = max(max(PrevCrossMin, PixelStat.CrossRGBMin), vec3<f32>(TAA_SHADING_CHANGE_SCALE_FLOOR));
+        let drop_max_scale = max(max(PrevCrossMax, CurrDropMax), vec3<f32>(TAA_SHADING_CHANGE_SCALE_FLOOR));
+        let rel_drop_min = max(vec3<f32>(0.0), PrevCrossMin - PixelStat.CrossRGBMin - vec3<f32>(TAA_SHADING_CHANGE_ABS_FLOOR)) / drop_min_scale;
+        let rel_drop_max = max(vec3<f32>(0.0), PrevCrossMax - CurrDropMax - vec3<f32>(TAA_SHADING_CHANGE_ABS_FLOOR)) / drop_max_scale;
+        let rel_drop_vec = min(rel_drop_min, rel_drop_max);
+        let rel_drop = max(rel_drop_vec.r, max(rel_drop_vec.g, rel_drop_vec.b));
+        let rise_min_scale = max(max(PrevCrossMin, CurrRiseMin), vec3<f32>(TAA_SHADING_CHANGE_SCALE_FLOOR));
+        let rise_max_scale = max(max(PrevCrossMax, PixelStat.CrossRGBMax), vec3<f32>(TAA_SHADING_CHANGE_SCALE_FLOOR));
+        let rel_rise_min = max(vec3<f32>(0.0), CurrRiseMin - PrevCrossMin - vec3<f32>(TAA_SHADING_CHANGE_ABS_FLOOR)) / rise_min_scale;
+        let rel_rise_max = max(vec3<f32>(0.0), PixelStat.CrossRGBMax - PrevCrossMax - vec3<f32>(TAA_SHADING_CHANGE_ABS_FLOOR)) / rise_max_scale;
+        let rel_rise_vec = min(rel_rise_min, rel_rise_max);
+        let rel_rise = max(rel_rise_vec.r, max(rel_rise_vec.g, rel_rise_vec.b));
+        shading_down = smoothstep(TAA_SHADING_CHANGE_REL_LOW, TAA_SHADING_CHANGE_REL_HIGH, rel_drop);
+        shading_up = smoothstep(TAA_SHADING_CHANGE_REL_LOW, TAA_SHADING_CHANGE_REL_HIGH, rel_rise);
+    }
 
     let HullRGB = clamp(PrevRGB, PixelStat.RGBMin, PixelStat.RGBMax);
     let hull_overshoot = length(PrevRGB - HullRGB);

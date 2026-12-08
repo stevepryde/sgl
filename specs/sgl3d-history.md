@@ -1042,12 +1042,16 @@ pixel's motion hold is set to 12.
 
 #### T-35 Coherent shading-change rejection
 
-- **Rule.** Each adaptive resolve compares the pixel's 5-tap `+` cross SDR RGB min/max
-  envelope in the current frame (with second-derivative-gated linear-ramp jitter
-  compensation so hard step edges and ridges are never shifted) against the previous
-  frame's 5-tap `+` cross SDR RGB min/max envelope around the reprojected history pixel.
-  When both `min` and `max` of the cross shift in the same direction by more than
-  `0.004` SDR and `10%..40%` relative to `max(prev, curr, 0.02)` (separately for
+- **Rule.** On pixels whose current `3×3` normalized depth neighbourhood lies on a
+  continuous surface (`depth_max > 0` and `depth_min ≥ 0.75 × depth_max` in
+  `AdaptiveDepth`, skipping sky pixels and silhouettes across depth discontinuities),
+  each adaptive resolve compares the current SDR RGB envelope (5-tap `+` cross with
+  second-derivative-gated linear-ramp jitter compensation, bounded outward by the full
+  `3×3` `RGBMax` for darkening's upper bound and `RGBMin` for brightening's lower bound so
+  tilted sub-pixel strips present in the `3×3` corners are not mistaken for a drop or rise)
+  against the previous frame's 5-tap `+` cross SDR RGB min/max envelope around the
+  reprojected history pixel. When both `min` and `max` shift in the same direction by more
+  than `0.004` SDR and `10%..40%` relative to `max(prev, curr, 0.02)` (separately for
   darkening and brightening), the resolve sets `shading_down` / `shading_up` in `[0, 1]`.
   At rest (`hold == 0` and unmarked), confirmation requires two consecutive frames of
   the same sign (encoded in `ClosestMotion.z` as `[-2, -1)` for darkening and `[-3, -2)`
@@ -1059,16 +1063,21 @@ pixel's motion hold is set to 12.
   per pixel; does not arm the 12-frame hold.
 - **Raised by.** Sudden local illumination changes (flickering lights, moving shadows)
   across textured or high-contrast surfaces (e.g. bright tiles with dark mortar grout).
-- **Stays triggered while.** Both min and max of the pixel's 5-tap cross keep shifting in
-  the same direction by more than 10% relative; stationary silhouettes, sub-pixel wires,
-  grout lines under steady light, and linear ramps have `0` shift.
-- **Source.** SGL's own, complementing D-151's contrast-gated outer-hull clamp.
+- **Stays triggered while.** Both min and max of a continuous surface pixel's envelope keep
+  shifting in the same direction by more than 10% relative; stationary silhouettes, tilted
+  sub-pixel strips/wires, grout lines under steady light, and linear ramps have `0` shift.
+- **Source.** SGL's own, complementing D-151's contrast-gated outer-hull clamp (#1065, #1066).
   Code: `TAA_ComputeTemporalAccumulation.wgsl` (`ComputePixelStatisticYCoCgSDR`,
   `ComputeTemporalAccumulationPS`).
 - **Guard.** `taa_adaptive_textured_tile_and_dark_grout_dim_and_flicker_without_contrast_inversion`
   (`tests/sgl-post-fx/tests/support/adaptive_taa.rs`);
-  `a_flickering_light_over_a_high_contrast_floor_at_rest_never_inverts_grout_and_keeps_unlit_edges_still`
-  (`tests/sgl-3d/tests/scenario_temporal_antialiasing.rs`).
+  `a_flickering_light_over_a_high_contrast_floor_at_rest_never_inverts_grout_and_keeps_unlit_edges_still`,
+  `at_rest_taa_holds_silhouettes_against_the_sky_still`
+  (`tests/sgl-3d/tests/scenario_temporal_antialiasing.rs`);
+  `a_changed_instance_keeps_the_rest_of_the_views_history`
+  (`tests/sgl-3d/tests/scenario_history_masks.rs`);
+  `removing_a_masked_batch_keeps_the_rest_of_the_views_history`
+  (`tests/sgl-3d/tests/scenario_sprites.rs`).
 - **Status.** Rule.
 
 ### Recovery hold
