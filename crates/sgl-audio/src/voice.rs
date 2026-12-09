@@ -15,6 +15,7 @@
 
 #![cfg(feature = "playback")]
 
+use crate::engine::Bus;
 use crate::spatial::SpatialMix;
 
 /// Time a voice takes to reach newly set gains, so a moving source, a volume
@@ -93,6 +94,20 @@ impl VoiceGains {
     pub(crate) fn mono(self) -> (f32, f32) {
         (self.ll + self.lr, self.rl + self.rr)
     }
+}
+
+/// Everything a live voice follows besides its clip: its mix, the bus whose
+/// pause holds it, its playback rate and its low-pass cutoff.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct VoiceParams {
+    pub mix: VoiceMix,
+    pub bus: Bus,
+    /// Playback rate in [`crate::MIN_PITCH`]`..=`[`crate::MAX_PITCH`], or
+    /// `0.0` to hold the clip in place.
+    pub rate: f32,
+    /// Low-pass cutoff in Hz, in
+    /// [`crate::LOWPASS_MIN_HZ`]`..=`[`crate::LOWPASS_MAX_HZ`].
+    pub cutoff_hz: f32,
 }
 
 /// What a backend answers when asked to start a voice.

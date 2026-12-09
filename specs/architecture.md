@@ -65,7 +65,8 @@ library; their rules, content, and process layouts stay with the games.
      renderer
    - `sgl-audio` — deterministic 3D spatialization (zero-dependency core) and
      click-free stereo-panned audio playback on native (`rodio`), browser
-     (Web Audio), and headless targets ([package guide](../crates/sgl-audio/README.md))
+     (Web Audio), and headless targets, with mixer buses and per-voice pitch,
+     start phase and low-pass muffling ([package guide](../crates/sgl-audio/README.md))
    - `sgl-input` — controller discovery and normalized events/state, independent
      of rendering; games retain focus, assignment and binding policy
    - `sgl-net` — opaque UDP, WebSocket, in-memory, and simulated transports

@@ -6,7 +6,11 @@
 //! - [`AudioEngine`] manages audio clips decoded once, tracked looping and
 //!   one-shot emitters, and live playback on native targets (`rodio`'s mixer)
 //!   and browsers (`wasm32` Web Audio API), with the same gains on both and
-//!   zero `unsafe` code.
+//!   zero `unsafe` code. Emitters and one-shots play on a [`Bus`] with its
+//!   own volume, mute and pause, at a pitch and start phase of their own,
+//!   muffled by a low-pass filter for occlusion and air absorption.
+//! - [`doppler_pitch`] and [`lowpass_cutoff_hz`] are the pure formulas
+//!   behind moving and muffled sources.
 
 mod engine;
 #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
@@ -17,8 +21,11 @@ mod voice;
 #[cfg(all(feature = "playback", target_arch = "wasm32"))]
 mod web;
 
-pub use engine::{AudioEngine, AudioError, EmitterState};
-pub use spatial::{Listener3d, SpatialMix, spatialize};
+pub use engine::{AudioEngine, AudioError, Bus, ClipId, EmitterState, Oneshot};
+pub use spatial::{
+    LOWPASS_MAX_HZ, LOWPASS_MIN_HZ, Listener3d, MAX_PITCH, MIN_PITCH, SpatialMix, doppler_pitch,
+    lowpass_cutoff_hz, spatialize,
+};
 
 #[cfg(test)]
 mod tests {
@@ -97,16 +104,16 @@ mod tests {
         }
 
         let mut engine = AudioEngine::headless();
-        engine.load_clip("torch", vec![1, 2, 3]);
+        let torch = engine.load_clip("torch", vec![1, 2, 3]);
         engine.sync_emitter(
             1,
             EmitterState {
-                clip: "torch".to_owned(),
+                clip: torch,
                 position: Some(Vec3::new(1.0, 0.0, 0.0)),
                 range: f32::NAN,
-                volume: 1.0,
                 playing: true,
                 looping: true,
+                ..EmitterState::default()
             },
         );
         assert_eq!(engine.emitter_mix(1), Some(SpatialMix::SILENT));
@@ -115,11 +122,11 @@ mod tests {
     #[test]
     fn master_volume_mute_and_pause_show_in_the_mix_without_update() {
         let mut engine = AudioEngine::headless();
-        engine.load_clip("music", vec![1, 2, 3]);
+        let music = engine.load_clip("music", vec![1, 2, 3]);
         engine.sync_emitter(
             1,
             EmitterState {
-                clip: "music".to_owned(),
+                clip: music,
                 playing: true,
                 ..EmitterState::default()
             },
@@ -198,35 +205,33 @@ mod tests {
         assert!(engine.is_headless());
         assert!(!engine.has_clip("torch"));
 
-        engine.load_clip("torch", vec![1, 2, 3]);
+        let torch = engine.load_clip("torch", vec![1, 2, 3]);
         assert!(engine.has_clip("torch"));
-        assert!(engine.play_oneshot("torch", 0.75, Some((Vec3::new(2.0, 0.0, 0.0), 10.0))));
-        assert!(!engine.play_oneshot("missing", 1.0, None));
+        assert!(engine.play_oneshot(torch, 0.75, Some((Vec3::new(2.0, 0.0, 0.0), 10.0))));
+        assert!(!engine.play_oneshot(ClipId::NONE, 1.0, None));
 
         // Hot-reload clip bytes
-        engine.load_clip("torch", vec![4, 5, 6, 7]);
+        assert_eq!(engine.load_clip("torch", vec![4, 5, 6, 7]), torch);
         assert!(engine.has_clip("torch"));
 
         engine.sync_emitter(
             1,
             EmitterState {
-                clip: "torch".to_owned(),
+                clip: torch,
                 position: Some(Vec3::new(5.0, 0.0, 0.0)),
                 range: 10.0,
-                volume: 1.0,
                 playing: true,
                 looping: true,
+                ..EmitterState::default()
             },
         );
         engine.sync_emitter(
             2,
             EmitterState {
-                clip: "torch".to_owned(),
-                position: None,
-                range: 0.0,
+                clip: torch,
                 volume: 0.5,
                 playing: true,
-                looping: false,
+                ..EmitterState::default()
             },
         );
 
@@ -278,12 +283,11 @@ mod tests {
         engine.sync_emitter(
             1,
             EmitterState {
-                clip: "torch".to_owned(),
+                clip: torch,
                 position: Some(Vec3::new(5.0, 0.0, 0.0)),
                 range: 10.0,
-                volume: 1.0,
-                playing: false,
                 looping: true,
+                ..EmitterState::default()
             },
         );
         assert_eq!(engine.emitter_mix(1).unwrap(), SpatialMix::SILENT);
@@ -299,5 +303,156 @@ mod tests {
 
         engine.remove_clip("torch");
         assert!(!engine.has_clip("torch"));
+    }
+
+    #[test]
+    fn clip_ids_survive_reloads_and_play_nothing_once_removed() {
+        let mut engine = AudioEngine::headless();
+        let torch = engine.load_clip("torch", vec![1]);
+        let drip = engine.load_clip(String::from("drip"), vec![2]);
+        assert!(!torch.is_none() && torch != drip);
+        assert_eq!(engine.clip_id("torch"), Some(torch));
+        assert_eq!(engine.load_clip("torch", vec![3]), torch);
+
+        engine.remove_clip("torch");
+        assert!(!engine.has_clip("torch"));
+        assert_eq!(engine.clip_id("torch"), None);
+        assert!(!engine.play_oneshot(torch, 1.0, None));
+        assert!(engine.play_oneshot(drip, 1.0, None));
+
+        assert_eq!(engine.load_clip("torch", vec![4]), torch);
+        assert!(engine.play_oneshot(torch, 1.0, None));
+        assert!(!engine.play_oneshot(ClipId::default(), 1.0, None));
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)] // Exact: clamp bounds and products of powers of two.
+    fn buses_scale_mute_and_pause_only_their_own_emitters() {
+        let mut engine = AudioEngine::headless();
+        let clip = engine.load_clip("clip", vec![1]);
+        for (id, bus) in (1_u64..).zip(Bus::ALL) {
+            engine.sync_emitter(
+                id,
+                EmitterState {
+                    clip,
+                    bus,
+                    playing: true,
+                    ..EmitterState::default()
+                },
+            );
+        }
+        let gains = |engine: &AudioEngine| {
+            [1, 2, 3, 4].map(|id| engine.emitter_mix(id).expect("tracked").gain)
+        };
+        assert_eq!(gains(&engine), [1.0; 4]);
+
+        engine.set_bus_volume(Bus::Music, 0.5);
+        engine.set_master_volume(0.5);
+        assert_eq!(gains(&engine), [0.5, 0.5, 0.25, 0.5]);
+        assert_eq!(engine.bus_volume(Bus::Music), 0.5);
+
+        engine.set_bus_muted(Bus::Ambience, true);
+        engine.set_bus_paused(Bus::Sfx, true);
+        assert!(engine.is_bus_muted(Bus::Ambience) && engine.is_bus_paused(Bus::Sfx));
+        assert_eq!(gains(&engine), [0.0, 0.0, 0.25, 0.5]);
+
+        engine.set_bus_paused(Bus::Sfx, false);
+        engine.set_bus_muted(Bus::Ambience, false);
+        for volume in [-1.0, f32::NAN, f32::INFINITY] {
+            engine.set_bus_volume(Bus::Ui, volume);
+            assert_eq!(engine.bus_volume(Bus::Ui), 0.0);
+        }
+        assert_eq!(gains(&engine), [0.5, 0.5, 0.25, 0.0]);
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)] // Exact: clamp bounds and products of powers of two.
+    fn doppler_pitch_rises_as_source_and_listener_close_and_falls_as_they_part() {
+        let listener = Listener3d::default();
+        let ahead = Vec3::new(0.0, 0.0, -10.0);
+        let c = 340.0;
+        let toward_listener = Vec3::new(0.0, 0.0, 34.0);
+        let pitch = |listener_velocity, source_velocity| {
+            doppler_pitch(&listener, listener_velocity, ahead, source_velocity, c)
+        };
+        // A source closing at a tenth of c: c / (c - v).
+        assert_close(pitch(Vec3::ZERO, toward_listener), 340.0 / 306.0, 1e-6);
+        assert_close(pitch(Vec3::ZERO, -toward_listener), 340.0 / 374.0, 1e-6);
+        // A listener closing at a tenth of c: (c + v) / c.
+        assert_close(pitch(-toward_listener, Vec3::ZERO), 1.1, 1e-6);
+        assert_close(pitch(toward_listener, Vec3::ZERO), 0.9, 1e-6);
+        // Moving together, or across the line between them: no shift.
+        assert_close(pitch(toward_listener, toward_listener), 1.0, 1e-6);
+        assert_close(pitch(Vec3::X * 50.0, Vec3::Y * 80.0), 1.0, 1e-6);
+        // Clamped to two octaves either way.
+        assert_eq!(pitch(Vec3::ZERO, toward_listener * 20.0), 4.0);
+        assert_eq!(pitch(toward_listener * 9.0, Vec3::ZERO), 0.25);
+
+        let still =
+            |position, c| doppler_pitch(&listener, Vec3::ZERO, position, toward_listener, c);
+        assert_eq!(still(Vec3::ZERO, c), 1.0);
+        assert_eq!(still(ahead, 0.0), 1.0);
+        assert_eq!(still(ahead, f32::NAN), 1.0);
+        assert_eq!(still(Vec3::splat(f32::INFINITY), c), 1.0);
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)] // Exact: clamp bounds and products of powers of two.
+    fn cutoff_falls_geometrically_with_occlusion_and_distant_air() {
+        assert_eq!(lowpass_cutoff_hz(0.0, 0.0, 5.0, 10.0), LOWPASS_MAX_HZ);
+        assert_eq!(lowpass_cutoff_hz(1.0, 0.0, 5.0, 10.0), LOWPASS_MIN_HZ);
+        // Half way between 400 and 20000 Hz in octaves: sqrt(400 * 20000).
+        assert_close(lowpass_cutoff_hz(0.5, 0.0, 0.0, 10.0), 2_828.427, 0.01);
+        // Air at the edge of the range muffles by 0.35.
+        assert_close(
+            lowpass_cutoff_hz(0.0, 1.0, 10.0, 10.0),
+            20_000.0 * 0.02_f32.powf(0.35),
+            0.01,
+        );
+        assert_eq!(lowpass_cutoff_hz(0.0, 1.0, 0.0, 10.0), LOWPASS_MAX_HZ);
+        // A source without a place in the world has no distance to absorb.
+        assert_eq!(lowpass_cutoff_hz(0.0, 1.0, 10.0, 0.0), LOWPASS_MAX_HZ);
+        assert_eq!(lowpass_cutoff_hz(2.0, 0.0, 0.0, 0.0), LOWPASS_MIN_HZ);
+        assert_eq!(
+            lowpass_cutoff_hz(f32::NAN, f32::NAN, 1.0, 1.0),
+            LOWPASS_MAX_HZ
+        );
+
+        let mut engine = AudioEngine::headless();
+        let clip = engine.load_clip("hum", vec![1]);
+        engine.sync_emitter(
+            7,
+            EmitterState {
+                clip,
+                position: Some(Vec3::new(0.0, 0.0, -10.0)),
+                range: 20.0,
+                air_absorption: 1.0,
+                occlusion: 0.25,
+                playing: true,
+                ..EmitterState::default()
+            },
+        );
+        let expected = |distance| lowpass_cutoff_hz(0.25, 1.0, distance, 20.0);
+        assert_eq!(engine.emitter_cutoff_hz(7), Some(expected(10.0)));
+        engine.set_listener(Listener3d {
+            position: Vec3::new(0.0, 0.0, -5.0),
+            ..Listener3d::default()
+        });
+        engine.update();
+        assert_eq!(engine.emitter_cutoff_hz(7), Some(expected(5.0)));
+        assert!(engine.emitter_cutoff_hz(8).is_none());
+    }
+
+    #[test]
+    fn retain_emitters_by_keeps_those_the_predicate_accepts() {
+        let mut engine = AudioEngine::headless();
+        for id in 1..=6 {
+            engine.sync_emitter(id, EmitterState::default());
+        }
+        engine.retain_emitters_by(|id| id % 2 == 0);
+        let kept: Vec<u64> = (1..=6)
+            .filter(|&id| engine.emitter_mix(id).is_some())
+            .collect();
+        assert_eq!(kept, [2, 4, 6]);
     }
 }

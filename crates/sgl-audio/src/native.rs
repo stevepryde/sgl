@@ -3,9 +3,12 @@
 
 #![cfg(all(feature = "playback", not(target_arch = "wasm32")))]
 
-use crate::voice::{GAIN_RAMP_MICROS, VoiceMix, VoiceStart};
+use crate::engine::{Bus, ClipId};
+use crate::spatial::LOWPASS_MAX_HZ;
+use crate::voice::{GAIN_RAMP_MICROS, VoiceMix, VoiceParams, VoiceStart};
+use core::f64::consts::{FRAC_1_SQRT_2, TAU};
 use core::num::NonZero;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 use rodio::mixer::Mixer;
 use rodio::source::UniformSourceIterator;
@@ -53,6 +56,12 @@ impl Pcm {
         self.samples.len() / usize::from(self.channels.get())
     }
 
+    /// [`Self::frames`], to step a fractional cursor over.
+    #[allow(clippy::cast_precision_loss)] // Exact below 2^53 frames.
+    fn frames_f64(&self) -> f64 {
+        self.frames() as f64
+    }
+
     /// The pair `(x0, x1)` a voice plays for `frame` (see [`crate::voice`]).
     fn pair(&self, frame: usize) -> (Sample, Sample) {
         let per_frame = usize::from(self.channels.get());
@@ -93,14 +102,41 @@ const SIGN: u32 = 1 << 31;
 /// The packed word of a mix with no output.
 const SILENT_WORD: u64 = 0;
 
+/// The pause bit of the whole engine in [`NativeBackend::paused`]; bus `i`
+/// has bit `i`.
+const ENGINE_PAUSED: u8 = 1 << 4;
+
+fn pause_bit(bus: Bus) -> u8 {
+    1 << bus.index()
+}
+
 /// What the engine and one voice on the audio thread share.
 struct VoiceControl {
     /// The packed [`VoiceMix`] the voice ramps towards.
     mix: AtomicU64,
+    /// The [`pause_bit`] of the voice's bus.
+    bus: AtomicU8,
+    /// The playback rate, as `f32` bits.
+    rate: AtomicU32,
+    /// The low-pass cutoff in Hz the voice ramps towards, as `f32` bits.
+    cutoff: AtomicU32,
     /// Set by the engine to fade the voice out and end it.
     stopped: AtomicBool,
     /// Set by the voice once it will produce no more samples.
     finished: AtomicBool,
+}
+
+impl VoiceControl {
+    fn new(params: VoiceParams) -> Self {
+        Self {
+            mix: AtomicU64::new(pack(params.mix)),
+            bus: AtomicU8::new(pause_bit(params.bus)),
+            rate: AtomicU32::new(params.rate.to_bits()),
+            cutoff: AtomicU32::new(params.cutoff_hz.to_bits()),
+            stopped: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+        }
+    }
 }
 
 /// The engine's handle to a playing voice. Dropping it fades the voice out
@@ -110,8 +146,14 @@ pub(crate) struct NativeVoice {
 }
 
 impl NativeVoice {
-    pub(crate) fn set_mix(&self, mix: VoiceMix) {
-        self.control.mix.store(pack(mix), Ordering::Relaxed);
+    pub(crate) fn set(&self, params: VoiceParams) {
+        let control = &self.control;
+        control.mix.store(pack(params.mix), Ordering::Relaxed);
+        control.bus.store(pause_bit(params.bus), Ordering::Relaxed);
+        control.rate.store(params.rate.to_bits(), Ordering::Relaxed);
+        control
+            .cutoff
+            .store(params.cutoff_hz.to_bits(), Ordering::Relaxed);
     }
 
     pub(crate) fn has_ended(&self) -> bool {
@@ -125,14 +167,153 @@ impl Drop for NativeVoice {
     }
 }
 
-/// One playing voice: a cursor over a clip's cached PCM that the mixer pulls
-/// as interleaved stereo, with no allocation and no lock.
+/// Highest cutoff the low-pass filter runs at, as a share of the sample
+/// rate: just below Nyquist, where the bilinear transform's coefficients
+/// stay stable.
+const MAX_CUTOFF_SHARE: f64 = 0.49;
+
+/// How close an open filter's output must come to its input, on both
+/// channels at once, for the voice to stop filtering without a click.
+const BYPASS_TOLERANCE: f64 = 1e-4;
+
+/// Normalized coefficients of a biquad.
+#[derive(Clone, Copy)]
+struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+}
+
+impl Biquad {
+    /// A second-order Butterworth low-pass (`Q = 1/sqrt(2)`) at `cutoff_hz`,
+    /// from the RBJ Audio EQ Cookbook.
+    fn lowpass(cutoff_hz: f32, sample_rate: f64) -> Self {
+        let cutoff = f64::from(cutoff_hz).min(MAX_CUTOFF_SHARE * sample_rate);
+        let (sin, cos) = (TAU * cutoff / sample_rate).sin_cos();
+        let alpha = sin / (2.0 * FRAC_1_SQRT_2);
+        let a0 = 1.0 + alpha;
+        let b1 = (1.0 - cos) / a0;
+        Self {
+            b0: b1 * 0.5,
+            b1,
+            b2: b1 * 0.5,
+            a1: -2.0 * cos / a0,
+            a2: (1.0 - alpha) / a0,
+        }
+    }
+}
+
+/// A voice's stereo low-pass filter, which moves to a new cutoff
+/// geometrically over the gain ramp and steps aside while fully open.
+struct Lowpass {
+    sample_rate: f64,
+    /// The cutoff bits `target` was last read from.
+    seen: u32,
+    cutoff: f32,
+    target: f32,
+    /// What `cutoff` is multiplied by each frame of a ramp.
+    step: f32,
+    ramp_left: u16,
+    biquad: Biquad,
+    /// Each channel's last two inputs and outputs: `[x1, x2, y1, y2]`.
+    history: [[f64; 4]; 2],
+    /// Whether the input passes through untouched.
+    bypassed: bool,
+}
+
+impl Lowpass {
+    fn new(cutoff_bits: u32, sample_rate: SampleRate) -> Self {
+        let sample_rate = f64::from(sample_rate.get());
+        let cutoff = f32::from_bits(cutoff_bits);
+        Self {
+            sample_rate,
+            seen: cutoff_bits,
+            cutoff,
+            target: cutoff,
+            step: 1.0,
+            ramp_left: 0,
+            biquad: Biquad::lowpass(cutoff, sample_rate),
+            history: [[0.0; 4]; 2],
+            bypassed: cutoff >= LOWPASS_MAX_HZ,
+        }
+    }
+
+    fn process(&mut self, input: (f32, f32), cutoff_bits: u32, ramp_frames: u16) -> (f32, f32) {
+        if cutoff_bits != self.seen {
+            self.seen = cutoff_bits;
+            self.target = f32::from_bits(cutoff_bits);
+            self.step = (self.target / self.cutoff).powf(1.0 / f32::from(ramp_frames));
+            self.ramp_left = ramp_frames;
+        }
+        if self.ramp_left > 0 {
+            self.ramp_left -= 1;
+            self.cutoff = if self.ramp_left == 0 {
+                self.target
+            } else {
+                self.cutoff * self.step
+            };
+            self.biquad = Biquad::lowpass(self.cutoff, self.sample_rate);
+            if self.bypassed {
+                // As if the filter had always run on a signal holding at
+                // this frame: its first output is its input.
+                let (left, right) = input;
+                self.history = [[f64::from(left); 4], [f64::from(right); 4]];
+                self.bypassed = false;
+            }
+        }
+        if self.bypassed {
+            return input;
+        }
+        let left = self.filter(0, input.0);
+        let right = self.filter(1, input.1);
+        if self.ramp_left == 0
+            && self.cutoff >= LOWPASS_MAX_HZ
+            && (left - f64::from(input.0)).abs() < BYPASS_TOLERANCE
+            && (right - f64::from(input.1)).abs() < BYPASS_TOLERANCE
+        {
+            self.bypassed = true;
+        }
+        (narrow(left), narrow(right))
+    }
+
+    fn filter(&mut self, channel: usize, input: f32) -> f64 {
+        let Biquad { b0, b1, b2, a1, a2 } = self.biquad;
+        let [x1, x2, y1, y2] = self.history[channel];
+        let x = f64::from(input);
+        let y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        self.history[channel] = [x, x1, y, y1];
+        y
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)] // A sample's precision.
+fn narrow(sample: f64) -> f32 {
+    sample as f32
+}
+
+/// The frame a cursor at `position` is in.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn frame_at(position: f64) -> usize {
+    // Never negative, and below the clip's frame count.
+    position as usize
+}
+
+/// One playing voice: a fractional cursor over a clip's cached PCM that the
+/// mixer pulls as interleaved stereo, with no allocation and no lock.
 struct VoiceSource {
     pcm: Pcm,
-    frame: usize,
+    frames: usize,
+    /// `frames`, to compare the cursor with.
+    length: f64,
+    /// Where in the clip the next frame is read, in frames: between two, it
+    /// is interpolated linearly.
+    position: f64,
     looping: bool,
     control: Arc<VoiceControl>,
-    paused: Arc<AtomicBool>,
+    /// The engine's and buses' pause bits.
+    paused: Arc<AtomicU8>,
     /// The packed mix `target` was last derived from.
     seen: u64,
     /// The gains in use: `[ll, lr, rl, rr]`.
@@ -142,6 +323,7 @@ struct VoiceSource {
     /// Frames left until `gains` reaches `target`.
     ramp_left: u16,
     ramp_frames: u16,
+    lowpass: Lowpass,
     pending_right: Option<Sample>,
     done: bool,
 }
@@ -152,14 +334,28 @@ fn gains_of(word: u64) -> [f32; 4] {
 }
 
 impl VoiceSource {
-    fn new(pcm: Pcm, looping: bool, control: Arc<VoiceControl>, paused: Arc<AtomicBool>) -> Self {
+    fn new(
+        pcm: Pcm,
+        looping: bool,
+        start_phase: f32,
+        control: Arc<VoiceControl>,
+        paused: Arc<AtomicU8>,
+    ) -> Self {
         let seen = control.mix.load(Ordering::Relaxed);
         let gains = gains_of(seen);
         let ramp_frames =
             u64::from(pcm.sample_rate.get()) * u64::from(GAIN_RAMP_MICROS) / 1_000_000;
+        let frames = pcm.frames();
+        let length = pcm.frames_f64();
+        let position = (f64::from(start_phase) * length)
+            .floor()
+            .clamp(0.0, length - 1.0);
+        let lowpass = Lowpass::new(control.cutoff.load(Ordering::Relaxed), pcm.sample_rate);
         Self {
             pcm,
-            frame: 0,
+            frames,
+            length,
+            position,
             looping,
             control,
             paused,
@@ -169,6 +365,7 @@ impl VoiceSource {
             step: [0.0; 4],
             ramp_left: 0,
             ramp_frames: u16::try_from(ramp_frames).unwrap_or(u16::MAX).max(1),
+            lowpass,
             pending_right: None,
             done: false,
         }
@@ -180,6 +377,26 @@ impl VoiceSource {
         None
     }
 
+    /// The clip's pair at the cursor, interpolated between the frames
+    /// either side of it.
+    fn read(&self) -> (Sample, Sample) {
+        let index = frame_at(self.position);
+        let next = if index + 1 < self.frames {
+            index + 1
+        } else if self.looping {
+            0
+        } else {
+            index
+        };
+        let (a0, a1) = self.pcm.pair(index);
+        if next == index {
+            return (a0, a1);
+        }
+        let (b0, b1) = self.pcm.pair(next);
+        let fraction = narrow(self.position.fract());
+        (a0 + (b0 - a0) * fraction, a1 + (b1 - a1) * fraction)
+    }
+
     fn next_frame(&mut self) -> Option<(Sample, Sample)> {
         if self.done {
             return None;
@@ -187,7 +404,8 @@ impl VoiceSource {
         // A stopped or paused voice fades to silence, then ends or holds its
         // place in the clip.
         let stopped = self.control.stopped.load(Ordering::Relaxed);
-        let held = stopped || self.paused.load(Ordering::Relaxed);
+        let pause_bits = ENGINE_PAUSED | self.control.bus.load(Ordering::Relaxed);
+        let held = stopped || self.paused.load(Ordering::Relaxed) & pause_bits != 0;
         let word = if held {
             SILENT_WORD
         } else {
@@ -209,14 +427,17 @@ impl VoiceSource {
             return Some((0.0, 0.0));
         }
 
-        if self.frame == self.pcm.frames() {
+        if self.position >= self.length {
             if !self.looping {
                 return self.finish();
             }
-            self.frame = 0;
+            self.position %= self.length;
         }
-        let (x0, x1) = self.pcm.pair(self.frame);
-        self.frame += 1;
+        let pair = self.read();
+        let rate = f32::from_bits(self.control.rate.load(Ordering::Relaxed));
+        self.position += f64::from(rate);
+        let cutoff = self.control.cutoff.load(Ordering::Relaxed);
+        let (x0, x1) = self.lowpass.process(pair, cutoff, self.ramp_frames);
 
         if self.ramp_left > 0 {
             self.ramp_left -= 1;
@@ -283,10 +504,10 @@ struct CachedClip {
 /// clips its voices read.
 pub(crate) struct NativeBackend {
     mixer: Mixer,
-    clips: HashMap<String, CachedClip>,
-    /// Read by every voice, so a pause takes effect without the engine
-    /// visiting them.
-    paused: Arc<AtomicBool>,
+    clips: HashMap<ClipId, CachedClip>,
+    /// [`ENGINE_PAUSED`] and each paused bus's [`pause_bit`]. Read by every
+    /// voice, so a pause takes effect without the engine visiting them.
+    paused: Arc<AtomicU8>,
     /// The output stream the mixer feeds. `None` when a test pulls the mixer
     /// itself.
     _device: Option<MixerDeviceSink>,
@@ -306,7 +527,7 @@ impl NativeBackend {
         Self {
             mixer,
             clips: HashMap::new(),
-            paused: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicU8::new(0)),
             _device: device,
             #[cfg(test)]
             locked: Arc::new(AtomicBool::new(false)),
@@ -315,40 +536,39 @@ impl NativeBackend {
 
     /// Decodes `bytes` once; every later play of `(id, revision)` reads the
     /// result.
-    pub(crate) fn load_clip(&mut self, id: &str, revision: u64, bytes: Vec<u8>) {
+    pub(crate) fn load_clip(&mut self, id: ClipId, revision: u64, bytes: Vec<u8>) {
         let pcm = Pcm::decode(bytes);
-        self.clips
-            .insert(id.to_owned(), CachedClip { revision, pcm });
+        self.clips.insert(id, CachedClip { revision, pcm });
     }
 
-    pub(crate) fn remove_clip(&mut self, id: &str) {
-        self.clips.remove(id);
+    pub(crate) fn remove_clip(&mut self, id: ClipId) {
+        self.clips.remove(&id);
     }
 
+    /// Starts a voice of `(clip, revision)` at `start_phase` (in `0.0..1.0`)
+    /// of the clip.
     pub(crate) fn start(
         &self,
-        clip: &str,
+        clip: ClipId,
         revision: u64,
         looping: bool,
-        mix: VoiceMix,
+        start_phase: f32,
+        params: VoiceParams,
         _transient: bool,
     ) -> VoiceStart<NativeVoice> {
         let Some(pcm) = self
             .clips
-            .get(clip)
+            .get(&clip)
             .filter(|cached| cached.revision == revision)
             .and_then(|cached| cached.pcm.as_ref())
         else {
             return VoiceStart::Unavailable;
         };
-        let control = Arc::new(VoiceControl {
-            mix: AtomicU64::new(pack(mix)),
-            stopped: AtomicBool::new(false),
-            finished: AtomicBool::new(false),
-        });
+        let control = Arc::new(VoiceControl::new(params));
         self.mixer.add(VoiceSource::new(
             pcm.clone(),
             looping,
+            start_phase,
             Arc::clone(&control),
             Arc::clone(&self.paused),
         ));
@@ -356,7 +576,19 @@ impl NativeBackend {
     }
 
     pub(crate) fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Relaxed);
+        self.set_pause_bit(ENGINE_PAUSED, paused);
+    }
+
+    pub(crate) fn set_bus_paused(&self, bus: Bus, paused: bool) {
+        self.set_pause_bit(pause_bit(bus), paused);
+    }
+
+    fn set_pause_bit(&self, bit: u8, paused: bool) {
+        if paused {
+            self.paused.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            self.paused.fetch_and(!bit, Ordering::Relaxed);
+        }
     }
 
     /// Whether the output refuses to run until the user interacts with the
@@ -385,7 +617,7 @@ mod tests;
 pub(crate) mod testing {
     //! A native backend whose mixer a test pulls, in place of a device.
 
-    use super::{Arc, AtomicBool, ChannelCount, NativeBackend, NonZero, Ordering};
+    use super::{Arc, AtomicBool, ChannelCount, ClipId, NativeBackend, NonZero, Ordering};
     use rodio::mixer::MixerSource;
 
     /// The stereo output of an offline [`NativeBackend`].
@@ -411,8 +643,8 @@ pub(crate) mod testing {
 
         /// How many owners the decoded samples of `id` have: the cache, and
         /// one for each voice playing them.
-        pub(crate) fn sample_owners(&self, id: &str) -> Option<usize> {
-            let pcm = self.clips.get(id)?.pcm.as_ref()?;
+        pub(crate) fn sample_owners(&self, id: ClipId) -> Option<usize> {
+            let pcm = self.clips.get(&id)?.pcm.as_ref()?;
             Some(Arc::strong_count(&pcm.samples))
         }
 
@@ -420,7 +652,7 @@ pub(crate) mod testing {
         /// layout the test's WAV writer does not produce.
         pub(crate) fn insert_pcm(
             &mut self,
-            id: &str,
+            id: ClipId,
             revision: u64,
             samples: &[f32],
             channels: u16,
@@ -432,7 +664,7 @@ pub(crate) mod testing {
                 sample_rate: NonZero::new(sample_rate).expect("a sample rate above zero"),
             };
             self.clips.insert(
-                id.to_owned(),
+                id,
                 super::CachedClip {
                     revision,
                     pcm: Some(pcm),
@@ -442,8 +674,8 @@ pub(crate) mod testing {
 
         /// The decoded interleaved samples, channel count and sample rate of
         /// `id`.
-        pub(crate) fn decoded(&self, id: &str) -> Option<(Vec<f32>, u16, u32)> {
-            let pcm = self.clips.get(id)?.pcm.as_ref()?;
+        pub(crate) fn decoded(&self, id: ClipId) -> Option<(Vec<f32>, u16, u32)> {
+            let pcm = self.clips.get(&id)?.pcm.as_ref()?;
             Some((
                 pcm.samples.to_vec(),
                 pcm.channels.get(),

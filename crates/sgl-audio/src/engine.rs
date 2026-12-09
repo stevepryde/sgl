@@ -1,9 +1,9 @@
 //! Retained audio engine supporting live native playback, browser Web Audio
 //! playback (`wasm32`), and deterministic headless mode.
 
+use crate::spatial::{Listener3d, SpatialMix, lowpass_cutoff_hz, sanitize_pitch, spatialize};
 #[cfg(feature = "playback")]
-use crate::spatial::has_place;
-use crate::spatial::{Listener3d, SpatialMix, spatialize};
+use crate::spatial::{has_place, sanitize_phase};
 use core::fmt;
 use glam::Vec3;
 use std::collections::{HashMap, HashSet};
@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
 use crate::native::{NativeBackend as LiveBackend, NativeVoice as Voice};
 #[cfg(feature = "playback")]
-use crate::voice::{VoiceMix, VoiceStart};
+use crate::voice::{VoiceMix, VoiceParams, VoiceStart};
 #[cfg(all(feature = "playback", target_arch = "wasm32"))]
 use crate::web::{WebAudioBackend as LiveBackend, WebVoice as Voice};
 
@@ -33,11 +33,81 @@ impl fmt::Display for AudioError {
 
 impl std::error::Error for AudioError {}
 
+/// A loaded clip's handle, from [`AudioEngine::load_clip`].
+///
+/// A name keeps its `ClipId` for the engine's life: reloading it gives the
+/// same one, and a removed clip's `ClipId` plays nothing until its name is
+/// loaded again. [`Self::NONE`] (the default) never names a clip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ClipId(pub(crate) u32);
+
+impl ClipId {
+    /// No clip: an emitter or one-shot of it is silent.
+    pub const NONE: Self = Self(0);
+
+    /// Whether this is [`Self::NONE`].
+    #[must_use]
+    pub const fn is_none(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// A mixer bus: a group of emitters and one-shots with its own volume, mute
+/// and pause, applied on top of the engine's master controls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Bus {
+    /// Sound effects, the default.
+    #[default]
+    Sfx,
+    /// Environmental loops and beds.
+    Ambience,
+    Music,
+    /// Interface feedback, such as menu clicks.
+    Ui,
+}
+
+impl Bus {
+    /// Every bus, in index order.
+    pub const ALL: [Self; 4] = [Self::Sfx, Self::Ambience, Self::Music, Self::Ui];
+
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// One bus's controls.
+#[derive(Clone, Copy)]
+struct BusControls {
+    volume: f32,
+    muted: bool,
+    paused: bool,
+}
+
+impl BusControls {
+    const DEFAULT: Self = Self {
+        volume: 1.0,
+        muted: false,
+        paused: false,
+    };
+
+    /// The volume, or zero while muted or paused.
+    fn gain(self) -> f32 {
+        if self.muted || self.paused {
+            0.0
+        } else {
+            self.volume
+        }
+    }
+}
+
 /// Desired state of a tracked emitter passed to [`AudioEngine::sync_emitter`].
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Changing `clip` or `looping` restarts the emitter's clip; every other
+/// field reaches its playing voice without a restart.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EmitterState {
-    /// Clip identifier loaded via [`AudioEngine::load_clip`].
-    pub clip: String,
+    /// Clip loaded via [`AudioEngine::load_clip`].
+    pub clip: ClipId,
     /// Optional 3D world position; `None` plays as centered non-attenuated 2D audio.
     pub position: Option<Vec3>,
     /// Maximum audible distance in world units. `<= 0.0` or infinite plays
@@ -46,6 +116,22 @@ pub struct EmitterState {
     pub range: f32,
     /// Emitter linear volume multiplier (`>= 0.0`).
     pub volume: f32,
+    /// The bus whose volume, mute and pause apply to the emitter.
+    pub bus: Bus,
+    /// Playback rate: `2.0` plays an octave up in half the time. Clamped to
+    /// [`crate::MIN_PITCH`]`..=`[`crate::MAX_PITCH`]; zero, negative or not
+    /// finite holds the clip silent in place.
+    pub pitch: f32,
+    /// Where in the clip a starting voice begins, as a share of its length
+    /// in `0.0..1.0` (wrapped; `0.0` when not finite), so emitters sharing a
+    /// loop do not play it in step.
+    pub start_phase: f32,
+    /// How much an obstacle muffles the emitter, in `0.0..=1.0`: see
+    /// [`crate::lowpass_cutoff_hz`].
+    pub occlusion: f32,
+    /// How much air muffles the emitter towards the edge of its range, in
+    /// `0.0..=1.0`: see [`crate::lowpass_cutoff_hz`].
+    pub air_absorption: f32,
     /// Whether the emitter should be actively playing.
     pub playing: bool,
     /// Whether the emitter loops continuously while playing. A non-looping
@@ -57,10 +143,15 @@ pub struct EmitterState {
 impl Default for EmitterState {
     fn default() -> Self {
         Self {
-            clip: String::new(),
+            clip: ClipId::NONE,
             position: None,
             range: 0.0,
             volume: 1.0,
+            bus: Bus::Sfx,
+            pitch: 1.0,
+            start_phase: 0.0,
+            occlusion: 0.0,
+            air_absorption: 0.0,
             playing: false,
             looping: false,
         }
@@ -68,8 +159,103 @@ impl Default for EmitterState {
 }
 
 impl EmitterState {
-    fn spatial(&self) -> Option<(Vec3, f32)> {
-        self.position.map(|position| (position, self.range))
+    fn sound(&self) -> Sound {
+        Sound {
+            volume: self.volume,
+            spatial: self.position.map(|position| (position, self.range)),
+            bus: self.bus,
+            pitch: self.pitch,
+            occlusion: self.occlusion,
+            air_absorption: self.air_absorption,
+        }
+    }
+}
+
+/// How [`AudioEngine::play_oneshot_with`] plays a one-shot. The fields mean
+/// what [`EmitterState`]'s do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Oneshot {
+    /// Linear volume multiplier (`>= 0.0`).
+    pub volume: f32,
+    /// `(position, range)` in the world, or `None` for centered 2D audio.
+    pub spatial: Option<(Vec3, f32)>,
+    pub bus: Bus,
+    pub pitch: f32,
+    pub start_phase: f32,
+    pub occlusion: f32,
+    pub air_absorption: f32,
+}
+
+impl Default for Oneshot {
+    fn default() -> Self {
+        Self {
+            volume: 1.0,
+            spatial: None,
+            bus: Bus::Sfx,
+            pitch: 1.0,
+            start_phase: 0.0,
+            occlusion: 0.0,
+            air_absorption: 0.0,
+        }
+    }
+}
+
+#[cfg(feature = "playback")]
+impl Oneshot {
+    fn sound(&self) -> Sound {
+        Sound {
+            volume: self.volume,
+            spatial: self.spatial,
+            bus: self.bus,
+            pitch: self.pitch,
+            occlusion: self.occlusion,
+            air_absorption: self.air_absorption,
+        }
+    }
+}
+
+/// What an emitter or one-shot is heard by: everything but its clip.
+#[derive(Clone, Copy)]
+struct Sound {
+    volume: f32,
+    spatial: Option<(Vec3, f32)>,
+    bus: Bus,
+    pitch: f32,
+    occlusion: f32,
+    air_absorption: f32,
+}
+
+/// How a sound is heard: its mix and its low-pass cutoff.
+#[derive(Clone, Copy)]
+struct Heard {
+    mix: SpatialMix,
+    cutoff_hz: f32,
+}
+
+/// Loaded clips, by name and by [`ClipId`].
+struct Clips {
+    ids: HashMap<String, ClipId>,
+    /// The revision of each named clip's loaded bytes, at its id less one;
+    /// `None` once removed.
+    revisions: Vec<Option<u64>>,
+    next_revision: u64,
+}
+
+impl Clips {
+    /// Where `clip`'s revision is kept: `None` for [`ClipId::NONE`].
+    fn slot(clip: ClipId) -> Option<usize> {
+        usize::try_from(clip.0).ok()?.checked_sub(1)
+    }
+
+    fn revision(&self, clip: ClipId) -> Option<u64> {
+        self.revisions.get(Self::slot(clip)?).copied().flatten()
+    }
+
+    fn loaded(&self, id: &str) -> Option<ClipId> {
+        self.ids
+            .get(id)
+            .copied()
+            .filter(|&clip| self.revision(clip).is_some())
     }
 }
 
@@ -82,7 +268,7 @@ const MAX_ONESHOTS: usize = 64;
 /// What an emitter is playing, or played to its end.
 #[cfg(feature = "playback")]
 struct Playback {
-    clip: String,
+    clip: ClipId,
     revision: u64,
     looping: bool,
     /// `None` once a non-looping clip has played to its end.
@@ -91,7 +277,7 @@ struct Playback {
 
 struct TrackedEmitter {
     state: EmitterState,
-    mix: SpatialMix,
+    heard: Heard,
     #[cfg(feature = "playback")]
     playback: Option<Playback>,
 }
@@ -100,9 +286,9 @@ struct TrackedEmitter {
 impl TrackedEmitter {
     /// Starts, updates, releases or stops this emitter's voice to match its
     /// state and mix.
-    fn sync_voice(&mut self, clips: &HashMap<String, u64>, live: &LiveBackend) {
+    fn sync_voice(&mut self, clips: &Clips, live: &LiveBackend) {
         let revision = if self.state.playing {
-            clips.get(&self.state.clip).copied()
+            clips.revision(self.state.clip)
         } else {
             None
         };
@@ -110,7 +296,7 @@ impl TrackedEmitter {
             self.playback = None;
             return;
         };
-        let mix = VoiceMix::new(&self.mix, is_positional(self.state.spatial()));
+        let params = voice_params(&self.state.sound(), self.heard);
 
         if let Some(playback) = &mut self.playback
             && playback.clip == self.state.clip
@@ -120,7 +306,7 @@ impl TrackedEmitter {
             if playback.voice.as_ref().is_some_and(Voice::has_ended) {
                 playback.voice = None;
             } else if let Some(voice) = &playback.voice {
-                voice.set_mix(mix);
+                voice.set(params);
             }
             return;
         }
@@ -128,11 +314,16 @@ impl TrackedEmitter {
         // Stop the voice of the clip or looping mode being left before its
         // successor starts.
         self.playback = None;
-        if let VoiceStart::Started(voice) =
-            live.start(&self.state.clip, revision, self.state.looping, mix, false)
-        {
+        if let VoiceStart::Started(voice) = live.start(
+            self.state.clip,
+            revision,
+            self.state.looping,
+            sanitize_phase(self.state.start_phase),
+            params,
+            false,
+        ) {
             self.playback = Some(Playback {
-                clip: self.state.clip.clone(),
+                clip: self.state.clip,
                 revision,
                 looping: self.state.looping,
                 voice: Some(voice),
@@ -145,51 +336,47 @@ impl TrackedEmitter {
 enum OneshotState {
     /// Waiting for its clip to decode or for the output to resume.
     Pending {
-        clip: String,
+        clip: ClipId,
         revision: u64,
     },
     Playing(Voice),
 }
 
 #[cfg(feature = "playback")]
-struct Oneshot {
-    volume: f32,
-    spatial: Option<(Vec3, f32)>,
+struct ActiveOneshot {
+    options: Oneshot,
     /// The gain of its last computed mix, by which the quietest is found.
     gain: f32,
     state: OneshotState,
 }
 
 #[cfg(feature = "playback")]
-impl Oneshot {
+impl ActiveOneshot {
     fn has_ended(&self) -> bool {
         matches!(&self.state, OneshotState::Playing(voice) if voice.has_ended())
     }
 
     /// Brings the one-shot's voice in line with `mixer`, starting it if it
     /// was waiting. Returns `false` once it has nothing more to play.
-    fn advance(
-        &mut self,
-        mixer: &MixInputs,
-        clips: &HashMap<String, u64>,
-        live: &LiveBackend,
-    ) -> bool {
-        let mix = mixer.mix(self.spatial, self.volume);
-        self.gain = mix.gain;
-        let mix = VoiceMix::new(&mix, is_positional(self.spatial));
+    fn advance(&mut self, mixer: &MixInputs, clips: &Clips, live: &LiveBackend) -> bool {
+        let sound = self.options.sound();
+        let heard = mixer.hear(&sound);
+        self.gain = heard.mix.gain;
+        let params = voice_params(&sound, heard);
         let voice = match &self.state {
             OneshotState::Playing(voice) => {
                 if voice.has_ended() {
                     return false;
                 }
-                voice.set_mix(mix);
+                voice.set(params);
                 return true;
             }
             OneshotState::Pending { clip, revision } => {
-                if clips.get(clip) != Some(revision) {
+                if clips.revision(*clip) != Some(*revision) {
                     return false;
                 }
-                match live.start(clip, *revision, false, mix, true) {
+                let phase = sanitize_phase(self.options.start_phase);
+                match live.start(*clip, *revision, false, phase, params, true) {
                     VoiceStart::Started(voice) => voice,
                     VoiceStart::Pending => return true,
                     VoiceStart::Unavailable => return false,
@@ -213,7 +400,7 @@ enum Slot {
 /// place, or the quietest one's when the new one is louder. `None` when it is
 /// no louder than any that is sounding.
 #[cfg(feature = "playback")]
-fn oneshot_slot(oneshots: &mut Vec<Oneshot>, gain: f32) -> Option<Slot> {
+fn oneshot_slot(oneshots: &mut Vec<ActiveOneshot>, gain: f32) -> Option<Slot> {
     if oneshots.len() >= MAX_ONESHOTS {
         oneshots.retain(|oneshot| !oneshot.has_ended());
     }
@@ -234,6 +421,17 @@ pub(crate) fn is_positional(spatial: Option<(Vec3, f32)>) -> bool {
     spatial.is_some_and(|(_, range)| has_place(range))
 }
 
+/// What a live voice of `sound` is set to, heard as `heard`.
+#[cfg(feature = "playback")]
+fn voice_params(sound: &Sound, heard: Heard) -> VoiceParams {
+    VoiceParams {
+        mix: VoiceMix::new(&heard.mix, is_positional(sound.spatial)),
+        bus: sound.bus,
+        rate: sanitize_pitch(sound.pitch),
+        cutoff_hz: heard.cutoff_hz,
+    }
+}
+
 enum Backend {
     Headless,
     #[cfg(feature = "playback")]
@@ -244,23 +442,22 @@ enum Backend {
 /// headless mode.
 ///
 /// A live engine's voices follow every call at once: [`Self::set_paused`],
-/// [`Self::set_muted`], [`Self::set_master_volume`], [`Self::sync_emitter`]
-/// and [`Self::play_oneshot`] need no [`Self::update`] to be heard.
-/// [`Self::update`] applies the listener's pose and releases what has
-/// finished; call it once a frame.
+/// [`Self::set_muted`], [`Self::set_master_volume`], the bus controls,
+/// [`Self::sync_emitter`] and [`Self::play_oneshot_with`] need no
+/// [`Self::update`] to be heard. [`Self::update`] applies the listener's pose
+/// and releases what has finished; call it once a frame.
 pub struct AudioEngine {
-    /// Loaded clip identifiers, each with the revision of its bytes.
-    clips: HashMap<String, u64>,
-    next_clip_revision: u64,
+    clips: Clips,
     listener: Listener3d,
     master_volume: f32,
     muted: bool,
     paused: bool,
+    buses: [BusControls; 4],
     // Keep voices before `backend` so they stop and disconnect before the
     // output device or Web Audio `AudioContext` is dropped.
     emitters: HashMap<u64, TrackedEmitter>,
     #[cfg(feature = "playback")]
-    oneshots: Vec<Oneshot>,
+    oneshots: Vec<ActiveOneshot>,
     backend: Backend,
 }
 
@@ -283,9 +480,9 @@ impl AudioEngine {
 
     /// Creates a headless audio engine that never touches audio hardware.
     ///
-    /// Tracks clips, listener pose, master volume, mute/pause state, emitters,
-    /// and computed [`SpatialMix`] values deterministically. It decodes
-    /// nothing and keeps no clip bytes.
+    /// Tracks clips, listener pose, master and bus controls, emitters,
+    /// computed [`SpatialMix`] values and low-pass cutoffs deterministically.
+    /// It decodes nothing and keeps no clip bytes.
     #[must_use]
     pub fn headless() -> Self {
         Self::with_backend(Backend::Headless)
@@ -293,12 +490,16 @@ impl AudioEngine {
 
     fn with_backend(backend: Backend) -> Self {
         Self {
-            clips: HashMap::new(),
-            next_clip_revision: 1,
+            clips: Clips {
+                ids: HashMap::new(),
+                revisions: Vec::new(),
+                next_revision: 1,
+            },
             listener: Listener3d::default(),
             master_volume: 1.0,
             muted: false,
             paused: false,
+            buses: [BusControls::DEFAULT; 4],
             emitters: HashMap::new(),
             #[cfg(feature = "playback")]
             oneshots: Vec::new(),
@@ -334,7 +535,9 @@ impl AudioEngine {
         }
     }
 
-    /// Loads or replaces encoded audio bytes (e.g., WAV or MP3) for `id`.
+    /// Loads or replaces encoded audio bytes (e.g., WAV or MP3) named `id`,
+    /// and returns the clip's [`ClipId`]: the same one every time `id` is
+    /// loaded.
     ///
     /// A live engine decodes the clip once, here, and every play reads the
     /// decoded samples: natively before this returns, so load long clips
@@ -342,31 +545,58 @@ impl AudioEngine {
     /// `AudioContext::decodeAudioData`, with emitters and one-shots triggered
     /// before decoding finishes starting on [`Self::update`] once it has.
     #[cfg_attr(not(feature = "playback"), allow(clippy::needless_pass_by_value))]
-    pub fn load_clip(&mut self, id: impl Into<String>, bytes: Vec<u8>) {
-        let id = id.into();
-        let revision = self.next_clip_revision;
-        self.next_clip_revision = self.next_clip_revision.wrapping_add(1).max(1);
+    pub fn load_clip(&mut self, id: impl AsRef<str>, bytes: Vec<u8>) -> ClipId {
+        let id = id.as_ref();
+        let clip = if let Some(&clip) = self.clips.ids.get(id) {
+            clip
+        } else {
+            let next =
+                u32::try_from(self.clips.revisions.len() + 1).expect("fewer than 2^32 clip names");
+            let clip = ClipId(next);
+            self.clips.ids.insert(id.to_owned(), clip);
+            self.clips.revisions.push(None);
+            clip
+        };
+        let revision = self.clips.next_revision;
+        self.clips.next_revision = self.clips.next_revision.wrapping_add(1).max(1);
         #[cfg(feature = "playback")]
         if let Backend::Live(live) = &mut self.backend {
-            live.load_clip(&id, revision, bytes);
+            live.load_clip(clip, revision, bytes);
         }
         #[cfg(not(feature = "playback"))]
         let _ = bytes;
-        self.clips.insert(id, revision);
+        if let Some(slot) = Clips::slot(clip) {
+            self.clips.revisions[slot] = Some(revision);
+        }
+        clip
     }
 
-    /// Returns whether a clip with `id` is currently loaded.
+    /// Returns whether a clip named `id` is currently loaded.
     #[must_use]
     pub fn has_clip(&self, id: &str) -> bool {
-        self.clips.contains_key(id)
+        self.clips.loaded(id).is_some()
     }
 
-    /// Removes a loaded clip from the cache.
+    /// The [`ClipId`] of the clip named `id`, if it is currently loaded.
+    #[must_use]
+    pub fn clip_id(&self, id: &str) -> Option<ClipId> {
+        self.clips.loaded(id)
+    }
+
+    /// Removes the loaded clip named `id`: its emitters stop, and its
+    /// [`ClipId`] plays nothing until `id` is loaded again.
     pub fn remove_clip(&mut self, id: &str) {
-        self.clips.remove(id);
+        let Some(&clip) = self.clips.ids.get(id) else {
+            return;
+        };
+        if let Some(revision) =
+            Clips::slot(clip).and_then(|slot| self.clips.revisions.get_mut(slot))
+        {
+            *revision = None;
+        }
         #[cfg(feature = "playback")]
         if let Backend::Live(live) = &mut self.backend {
-            live.remove_clip(id);
+            live.remove_clip(clip);
         }
     }
 
@@ -405,19 +635,60 @@ impl AudioEngine {
         }
     }
 
+    /// Sets `bus`'s linear volume multiplier (`>= 0.0`, `1.0` by default;
+    /// `0.0` when not finite), applied on top of the master volume.
+    pub fn set_bus_volume(&mut self, bus: Bus, volume: f32) {
+        self.buses[bus.index()].volume = sanitize_volume(volume);
+        self.refresh();
+    }
+
+    /// Returns `bus`'s volume multiplier.
+    #[must_use]
+    pub fn bus_volume(&self, bus: Bus) -> f32 {
+        self.buses[bus.index()].volume
+    }
+
+    /// Mutes or unmutes `bus`: its clips keep running, silent.
+    pub fn set_bus_muted(&mut self, bus: Bus, muted: bool) {
+        self.buses[bus.index()].muted = muted;
+        self.refresh();
+    }
+
+    /// Returns whether `bus` is muted.
+    #[must_use]
+    pub fn is_bus_muted(&self, bus: Bus) -> bool {
+        self.buses[bus.index()].muted
+    }
+
+    /// Pauses or resumes `bus`, at once: its voices fade out and hold their
+    /// place in their clips until resumed, while other buses play on.
+    pub fn set_bus_paused(&mut self, bus: Bus, paused: bool) {
+        self.buses[bus.index()].paused = paused;
+        #[cfg(feature = "playback")]
+        if let Backend::Live(live) = &self.backend {
+            live.set_bus_paused(bus, paused);
+        }
+        self.refresh();
+    }
+
+    /// Returns whether `bus` is paused.
+    #[must_use]
+    pub fn is_bus_paused(&self, bus: Bus) -> bool {
+        self.buses[bus.index()].paused
+    }
+
     /// Creates, updates, restarts (if the clip or looping mode changed), or
-    /// stops the emitter identified by `id`.
+    /// stops the emitter identified by `id`. Allocates only when `id` is new.
     pub fn sync_emitter(&mut self, id: u64, state: EmitterState) {
-        let mixer = self.mix_inputs();
-        let mix = mixer.emitter(&state);
+        let heard = self.mix_inputs().emitter(&state);
         let emitter = self.emitters.entry(id).or_insert_with(|| TrackedEmitter {
-            state: EmitterState::default(),
-            mix,
+            state,
+            heard,
             #[cfg(feature = "playback")]
             playback: None,
         });
         emitter.state = state;
-        emitter.mix = mix;
+        emitter.heard = heard;
         #[cfg(feature = "playback")]
         if let Backend::Live(live) = &self.backend {
             emitter.sync_voice(&self.clips, live);
@@ -437,8 +708,33 @@ impl AudioEngine {
         self.emitters.retain(|id, _| keep.contains(id));
     }
 
-    /// Plays a one-shot clip from the loaded clip cache, optionally spatialized
-    /// at `(position, range)`.
+    /// Removes all tracked emitters whose IDs `keep` returns `false` for.
+    pub fn retain_emitters_by(&mut self, mut keep: impl FnMut(u64) -> bool) {
+        self.emitters.retain(|&id, _| keep(id));
+    }
+
+    /// Plays a one-shot of `clip` at `volume` on [`Bus::Sfx`], optionally
+    /// spatialized at `(position, range)`: [`Self::play_oneshot_with`] with
+    /// the other [`Oneshot`] fields at their defaults.
+    pub fn play_oneshot(
+        &mut self,
+        clip: ClipId,
+        volume: f32,
+        spatial: Option<(Vec3, f32)>,
+    ) -> bool {
+        self.play_oneshot_with(
+            clip,
+            Oneshot {
+                volume,
+                spatial,
+                ..Oneshot::default()
+            },
+        )
+    }
+
+    /// Plays a one-shot of `clip` from the loaded clip cache as `options`
+    /// asks. Its voice follows its bus's controls and the listener until it
+    /// ends.
     ///
     /// Returns `true` if the one-shot will be heard (it is playing, or queued
     /// until its clip finishes decoding or the engine is resumed), and always
@@ -448,8 +744,8 @@ impl AudioEngine {
     /// if a browser has not yet let the page play audio: a one-shot triggered
     /// then is dropped, not kept to play late.
     #[cfg_attr(not(feature = "playback"), allow(clippy::unused_self))]
-    pub fn play_oneshot(&mut self, clip: &str, volume: f32, spatial: Option<(Vec3, f32)>) -> bool {
-        let Some(&revision) = self.clips.get(clip) else {
+    pub fn play_oneshot_with(&mut self, clip: ClipId, options: Oneshot) -> bool {
+        let Some(revision) = self.clips.revision(clip) else {
             return false;
         };
 
@@ -461,40 +757,38 @@ impl AudioEngine {
                     return false;
                 }
             }
-            let mix = self.mix_inputs().mix(spatial, volume);
-            let Some(slot) = oneshot_slot(&mut self.oneshots, mix.gain) else {
+            let sound = options.sound();
+            let heard = self.mix_inputs().hear(&sound);
+            let Some(slot) = oneshot_slot(&mut self.oneshots, heard.mix.gain) else {
                 return false;
             };
-            let voice_mix = VoiceMix::new(&mix, is_positional(spatial));
-            let state = match live.start(clip, revision, false, voice_mix, true) {
+            let phase = sanitize_phase(options.start_phase);
+            let params = voice_params(&sound, heard);
+            let state = match live.start(clip, revision, false, phase, params, true) {
                 VoiceStart::Started(voice) => OneshotState::Playing(voice),
-                VoiceStart::Pending => OneshotState::Pending {
-                    clip: clip.to_owned(),
-                    revision,
-                },
+                VoiceStart::Pending => OneshotState::Pending { clip, revision },
                 VoiceStart::Unavailable => return false,
             };
             if let Slot::Replace(index) = slot {
                 self.oneshots.swap_remove(index);
             }
-            self.oneshots.push(Oneshot {
-                volume,
-                spatial,
-                gain: mix.gain,
+            self.oneshots.push(ActiveOneshot {
+                options,
+                gain: heard.mix.gain,
                 state,
             });
             return true;
         }
 
         // Headless mode: the clip is loaded, and there is nothing to play it.
-        let _ = (revision, volume, spatial);
+        let _ = (revision, options);
         true
     }
 
     /// Recomputes spatial gains for all active emitters and one-shots against
-    /// the current listener, master volume, mute, and pause state, starts any
-    /// queued voices whose browser decode finished, and releases one-shots
-    /// and non-looping emitter voices that have played to their end.
+    /// the current listener, master and bus controls, starts any queued
+    /// voices whose browser decode finished, and releases one-shots and
+    /// non-looping emitter voices that have played to their end.
     pub fn update(&mut self) {
         self.refresh();
         #[cfg(feature = "playback")]
@@ -510,17 +804,28 @@ impl AudioEngine {
     /// Returns the last computed [`SpatialMix`] for emitter `id`, if tracked.
     #[must_use]
     pub fn emitter_mix(&self, id: u64) -> Option<SpatialMix> {
-        self.emitters.get(&id).map(|emitter| emitter.mix)
+        self.emitters.get(&id).map(|emitter| emitter.heard.mix)
+    }
+
+    /// Returns the last computed low-pass cutoff in Hz for emitter `id`, if
+    /// tracked: [`crate::lowpass_cutoff_hz`] of its occlusion, air absorption
+    /// and distance from the listener.
+    #[must_use]
+    pub fn emitter_cutoff_hz(&self, id: u64) -> Option<f32> {
+        self.emitters
+            .get(&id)
+            .map(|emitter| emitter.heard.cutoff_hz)
     }
 
     fn mix_inputs(&self) -> MixInputs {
+        let master = if self.muted || self.paused {
+            0.0
+        } else {
+            self.master_volume
+        };
         MixInputs {
             listener: self.listener,
-            master: if self.muted || self.paused {
-                0.0
-            } else {
-                self.master_volume
-            },
+            buses: self.buses.map(|bus| master * bus.gain()),
         }
     }
 
@@ -528,7 +833,7 @@ impl AudioEngine {
     fn refresh(&mut self) {
         let mixer = self.mix_inputs();
         for emitter in self.emitters.values_mut() {
-            emitter.mix = mixer.emitter(&emitter.state);
+            emitter.heard = mixer.emitter(&emitter.state);
             #[cfg(feature = "playback")]
             if let Backend::Live(live) = &self.backend {
                 emitter.sync_voice(&self.clips, live);
@@ -579,26 +884,51 @@ fn sanitize_volume(volume: f32) -> f32 {
 #[derive(Clone, Copy)]
 struct MixInputs {
     listener: Listener3d,
-    /// The master volume, or zero while muted or paused.
-    master: f32,
+    /// Each bus's volume times the master volume, or zero while either is
+    /// muted or paused.
+    buses: [f32; 4],
 }
 
 impl MixInputs {
-    fn mix(&self, spatial: Option<(Vec3, f32)>, volume: f32) -> SpatialMix {
-        let scaled_volume = sanitize_volume(volume) * self.master;
-        if scaled_volume == 0.0 {
-            return SpatialMix::SILENT;
-        }
-        match spatial {
-            Some((position, range)) => spatialize(&self.listener, position, range, scaled_volume),
-            None => SpatialMix::centered(scaled_volume),
+    fn hear(&self, sound: &Sound) -> Heard {
+        let cutoff_hz = match sound.spatial {
+            Some((position, range)) => lowpass_cutoff_hz(
+                sound.occlusion,
+                sound.air_absorption,
+                position.distance(self.listener.position),
+                range,
+            ),
+            None => lowpass_cutoff_hz(sound.occlusion, sound.air_absorption, 0.0, 0.0),
+        };
+        Heard {
+            mix: self.mix(sound),
+            cutoff_hz,
         }
     }
 
-    fn emitter(&self, state: &EmitterState) -> SpatialMix {
-        if !state.playing {
+    fn emitter(&self, state: &EmitterState) -> Heard {
+        let heard = self.hear(&state.sound());
+        if state.playing {
+            heard
+        } else {
+            Heard {
+                mix: SpatialMix::SILENT,
+                ..heard
+            }
+        }
+    }
+
+    fn mix(&self, sound: &Sound) -> SpatialMix {
+        if sanitize_pitch(sound.pitch) == 0.0 {
             return SpatialMix::SILENT;
         }
-        self.mix(state.spatial(), state.volume)
+        let scaled_volume = sanitize_volume(sound.volume) * self.buses[sound.bus.index()];
+        if scaled_volume == 0.0 {
+            return SpatialMix::SILENT;
+        }
+        match sound.spatial {
+            Some((position, range)) => spatialize(&self.listener, position, range, scaled_volume),
+            None => SpatialMix::centered(scaled_volume),
+        }
     }
 }

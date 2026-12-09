@@ -8,10 +8,12 @@
 
 use super::{NativeBackend, VoiceControl, pack, unpack};
 use crate::engine::is_positional;
-use crate::voice::{VoiceMix, VoiceStart};
-use crate::{AudioEngine, EmitterState, Listener3d, SpatialMix, spatialize};
+use crate::voice::{VoiceMix, VoiceParams, VoiceStart};
+use crate::{
+    AudioEngine, Bus, ClipId, EmitterState, LOWPASS_MAX_HZ, Listener3d, SpatialMix, spatialize,
+};
 use core::f32::consts::FRAC_1_SQRT_2;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 use glam::Vec3;
 use std::sync::Arc;
 
@@ -23,7 +25,12 @@ const HALF: i16 = 16_384;
 /// A 16-bit PCM WAV of `frames` copies of `frame` (one sample per channel).
 fn wav(frame: &[i16], frames: usize) -> Vec<u8> {
     let channels = u16::try_from(frame.len()).expect("few channels");
-    let data_bytes = u32::try_from(frames * frame.len() * 2).expect("small test wav");
+    wav_at(RATE, channels, &frame.repeat(frames))
+}
+
+/// A 16-bit PCM WAV at `rate` of interleaved `samples`.
+fn wav_at(rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
+    let data_bytes = u32::try_from(samples.len() * 2).expect("small test wav");
     let mut wav = Vec::new();
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
@@ -31,18 +38,28 @@ fn wav(frame: &[i16], frames: usize) -> Vec<u8> {
     wav.extend_from_slice(&16_u32.to_le_bytes());
     wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
     wav.extend_from_slice(&channels.to_le_bytes());
-    wav.extend_from_slice(&RATE.to_le_bytes());
-    wav.extend_from_slice(&(RATE * u32::from(channels) * 2).to_le_bytes());
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * u32::from(channels) * 2).to_le_bytes());
     wav.extend_from_slice(&(channels * 2).to_le_bytes());
     wav.extend_from_slice(&16_u16.to_le_bytes());
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_bytes.to_le_bytes());
-    for _ in 0..frames {
-        for sample in frame {
-            wav.extend_from_slice(&sample.to_le_bytes());
-        }
+    for sample in samples {
+        wav.extend_from_slice(&sample.to_le_bytes());
     }
     wav
+}
+
+/// A one-channel clip at [`RATE`] whose frame `i` is `8 * i`, so the frame
+/// a voice reads can be told from the sample it plays: `i / 4096`.
+fn ramp(frames: i16) -> Vec<u8> {
+    let samples: Vec<i16> = (0..frames).map(|i| i * 8).collect();
+    wav_at(RATE, 1, &samples)
+}
+
+/// The sample of frame `i` of [`ramp`], at any fractional `i`.
+fn ramp_at(i: f32) -> f32 {
+    i / 4_096.0
 }
 
 fn assert_frame(actual: (f32, f32), expected: (f32, f32), what: &str) {
@@ -52,14 +69,26 @@ fn assert_frame(actual: (f32, f32), expected: (f32, f32), what: &str) {
     );
 }
 
-fn emitter(clip: &str, volume: f32, looping: bool) -> EmitterState {
+fn emitter(clip: ClipId, volume: f32, looping: bool) -> EmitterState {
     EmitterState {
-        clip: clip.to_owned(),
-        position: None,
-        range: 0.0,
+        clip,
         volume,
         playing: true,
         looping,
+        ..EmitterState::default()
+    }
+}
+
+/// A clip a backend-level test caches itself.
+const CLIP: ClipId = ClipId(1);
+
+/// A voice at `mix` on the default bus, at its own pitch and unfiltered.
+fn params(mix: VoiceMix) -> VoiceParams {
+    VoiceParams {
+        mix,
+        bus: Bus::Sfx,
+        rate: 1.0,
+        cutoff_hz: LOWPASS_MAX_HZ,
     }
 }
 
@@ -89,8 +118,8 @@ fn positional_stereo_clip_panned_hard_left_keeps_its_right_channel() {
     // attenuation is (1 - 4/8)^2 = 0.25; hard left puts all of it in the left
     // output, of the clip folded to mono: 0.25 * (0 + 0.5) / 2.
     let (mut engine, mut output) = AudioEngine::offline(RATE);
-    engine.load_clip("right-only", wav(&[0, HALF], 8));
-    assert!(engine.play_oneshot("right-only", 1.0, Some((Vec3::new(-4.0, 0.0, 0.0), 8.0))));
+    let right_only = engine.load_clip("right-only", wav(&[0, HALF], 8));
+    assert!(engine.play_oneshot(right_only, 1.0, Some((Vec3::new(-4.0, 0.0, 0.0), 8.0))));
 
     for frame in output.pull(8) {
         assert_frame(frame, (0.0625, 0.0), "right-only clip, hard left");
@@ -152,8 +181,8 @@ fn native_and_browser_agree_with_the_mixing_rules_across_pan_and_distance() {
     for (index, (clip, volume, place, expected)) in cases.into_iter().enumerate() {
         let what = format!("case {index}");
         let (mut engine, mut output) = AudioEngine::offline(RATE);
-        engine.load_clip("clip", wav(clip, 4));
-        assert!(engine.play_oneshot("clip", volume, place), "{what}");
+        let id = engine.load_clip("clip", wav(clip, 4));
+        assert!(engine.play_oneshot(id, volume, place), "{what}");
         for frame in output.pull(4) {
             assert_frame(frame, expected, &what);
         }
@@ -173,7 +202,7 @@ fn clip_with_more_than_two_channels_folds_to_its_mean() {
     // (0.25 + 0.5 - 0.25 + 1.0) / 4 = 0.375, whether or not it is positional.
     let frame = [0.25, 0.5, -0.25, 1.0];
     let (mut backend, mut output) = NativeBackend::offline(RATE);
-    backend.insert_pcm("quad", 1, &frame.repeat(4), 4, RATE);
+    backend.insert_pcm(CLIP, 1, &frame.repeat(4), 4, RATE);
 
     let centered = VoiceMix {
         left: 1.0,
@@ -186,7 +215,8 @@ fn clip_with_more_than_two_channels_folds_to_its_mean() {
         positional: true,
     };
     for (mix, expected) in [(centered, (0.375, 0.375)), (hard_left, (0.375, 0.0))] {
-        let VoiceStart::Started(voice) = backend.start("quad", 1, false, mix, true) else {
+        let VoiceStart::Started(voice) = backend.start(CLIP, 1, false, 0.0, params(mix), true)
+        else {
             panic!("a cached clip starts");
         };
         for played in output.pull(4) {
@@ -204,8 +234,8 @@ fn clip_with_more_than_two_channels_folds_to_its_mean() {
 #[test]
 fn pause_is_heard_without_update_and_holds_the_clip_in_place() {
     let (mut engine, mut output) = AudioEngine::offline(RATE);
-    engine.load_clip("tone", wav(&[HALF], 1_000));
-    assert!(engine.play_oneshot("tone", 1.0, None));
+    let tone = engine.load_clip("tone", wav(&[HALF], 1_000));
+    assert!(engine.play_oneshot(tone, 1.0, None));
     for frame in output.pull(100) {
         assert_frame(frame, (0.5, 0.5), "before the pause");
     }
@@ -239,8 +269,8 @@ fn pause_is_heard_without_update_and_holds_the_clip_in_place() {
 #[test]
 fn mute_is_heard_without_update_and_lets_the_clip_run_on() {
     let (mut engine, mut output) = AudioEngine::offline(RATE);
-    engine.load_clip("tone", wav(&[HALF], 300));
-    assert!(engine.play_oneshot("tone", 1.0, None));
+    let tone = engine.load_clip("tone", wav(&[HALF], 300));
+    assert!(engine.play_oneshot(tone, 1.0, None));
     output.pull(100);
 
     engine.set_muted(true);
@@ -257,8 +287,8 @@ fn mute_is_heard_without_update_and_lets_the_clip_run_on() {
 #[test]
 fn gain_change_is_heard_without_update_as_a_ramp_not_a_step() {
     let (mut engine, mut output) = AudioEngine::offline(RATE);
-    engine.load_clip("tone", wav(&[HALF], 16));
-    engine.sync_emitter(1, emitter("tone", 1.0, true));
+    let tone = engine.load_clip("tone", wav(&[HALF], 16));
+    engine.sync_emitter(1, emitter(tone, 1.0, true));
     assert_frame(output.pull(10)[9], (0.5, 0.5), "full level");
 
     // 0.5 to 0.1 over 40 frames: 0.01 a frame, 0.3 half way.
@@ -283,18 +313,18 @@ fn gain_change_is_heard_without_update_as_a_ramp_not_a_step() {
 #[test]
 fn removed_emitter_fades_out_and_its_voice_ends() {
     let (mut backend, mut output) = NativeBackend::offline(RATE);
-    backend.load_clip("tone", 1, wav(&[HALF], 16));
+    backend.load_clip(CLIP, 1, wav(&[HALF], 16));
     let mix = VoiceMix {
         left: 1.0,
         right: 1.0,
         positional: false,
     };
-    let VoiceStart::Started(voice) = backend.start("tone", 1, true, mix, false) else {
+    let VoiceStart::Started(voice) = backend.start(CLIP, 1, true, 0.0, params(mix), false) else {
         panic!("a decoded clip starts");
     };
     output.pull(10);
     assert_eq!(
-        backend.sample_owners("tone"),
+        backend.sample_owners(CLIP),
         Some(2),
         "the cache and the voice"
     );
@@ -307,7 +337,7 @@ fn removed_emitter_fades_out_and_its_voice_ends() {
     );
     assert_eq!(fade[RAMP - 1], (0.0, 0.0));
     assert_eq!(
-        backend.sample_owners("tone"),
+        backend.sample_owners(CLIP),
         Some(1),
         "the mixer let the voice go"
     );
@@ -316,12 +346,12 @@ fn removed_emitter_fades_out_and_its_voice_ends() {
 #[test]
 fn clip_is_decoded_once_and_shared_by_every_voice() {
     let (mut backend, mut output) = NativeBackend::offline(RATE);
-    backend.load_clip("clip", 7, wav(&[HALF, -8_192], 3));
+    backend.load_clip(CLIP, 7, wav(&[HALF, -8_192], 3));
     assert_eq!(
-        backend.decoded("clip"),
+        backend.decoded(CLIP),
         Some((vec![0.5, -0.25, 0.5, -0.25, 0.5, -0.25], 2, RATE))
     );
-    assert_eq!(backend.sample_owners("clip"), Some(1));
+    assert_eq!(backend.sample_owners(CLIP), Some(1));
 
     let mix = VoiceMix {
         left: 1.0,
@@ -329,7 +359,7 @@ fn clip_is_decoded_once_and_shared_by_every_voice() {
         positional: false,
     };
     let voices: Vec<_> = (0..3)
-        .map(|_| backend.start("clip", 7, true, mix, true))
+        .map(|_| backend.start(CLIP, 7, true, 0.0, params(mix), true))
         .collect();
     assert!(
         voices
@@ -337,12 +367,12 @@ fn clip_is_decoded_once_and_shared_by_every_voice() {
             .all(|start| matches!(start, VoiceStart::Started(_)))
     );
     // Each voice holds the cached samples themselves, not a decode of its own.
-    assert_eq!(backend.sample_owners("clip"), Some(4));
+    assert_eq!(backend.sample_owners(CLIP), Some(4));
     assert_frame(output.pull(1)[0], (1.5, -0.75), "three voices of one clip");
 
     // Another revision's voices cannot start from this one's samples.
     assert!(matches!(
-        backend.start("clip", 8, true, mix, true),
+        backend.start(CLIP, 8, true, 0.0, params(mix), true),
         VoiceStart::Unavailable
     ));
 }
@@ -350,12 +380,12 @@ fn clip_is_decoded_once_and_shared_by_every_voice() {
 #[test]
 fn undecodable_clip_is_loaded_but_never_plays() {
     let (mut engine, mut output) = AudioEngine::offline(RATE);
-    engine.load_clip("noise", vec![1, 2, 3, 4, 5, 6, 7, 8]);
-    engine.load_clip("empty", Vec::new());
+    let noise = engine.load_clip("noise", vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    let empty = engine.load_clip("empty", Vec::new());
     assert!(engine.has_clip("noise") && engine.has_clip("empty"));
-    assert!(!engine.play_oneshot("noise", 1.0, None));
-    assert!(!engine.play_oneshot("empty", 1.0, None));
-    engine.sync_emitter(1, emitter("noise", 1.0, true));
+    assert!(!engine.play_oneshot(noise, 1.0, None));
+    assert!(!engine.play_oneshot(empty, 1.0, None));
+    engine.sync_emitter(1, emitter(noise, 1.0, true));
     engine.update();
     assert_eq!(engine.held_voices(), 0);
     assert!(output.pull(8).iter().all(|&frame| frame == (0.0, 0.0)));
@@ -364,8 +394,8 @@ fn undecodable_clip_is_loaded_but_never_plays() {
 #[test]
 fn finished_emitter_releases_its_voice_and_waits_to_be_played_again() {
     let (mut engine, mut output) = AudioEngine::offline(RATE);
-    engine.load_clip("blip", wav(&[HALF], 50));
-    engine.sync_emitter(1, emitter("blip", 1.0, false));
+    let blip = engine.load_clip("blip", wav(&[HALF], 50));
+    engine.sync_emitter(1, emitter(blip, 1.0, false));
     assert_eq!(engine.held_voices(), 1);
 
     let played = output.pull(60);
@@ -376,7 +406,7 @@ fn finished_emitter_releases_its_voice_and_waits_to_be_played_again() {
     // while the emitter is merely kept in sync.
     engine.update();
     assert_eq!(engine.held_voices(), 0);
-    engine.sync_emitter(1, emitter("blip", 1.0, false));
+    engine.sync_emitter(1, emitter(blip, 1.0, false));
     engine.update();
     assert_eq!(engine.held_voices(), 0);
     assert!(output.pull(60).iter().all(|&frame| frame == (0.0, 0.0)));
@@ -386,10 +416,10 @@ fn finished_emitter_releases_its_voice_and_waits_to_be_played_again() {
         1,
         EmitterState {
             playing: false,
-            ..emitter("blip", 1.0, false)
+            ..emitter(blip, 1.0, false)
         },
     );
-    engine.sync_emitter(1, emitter("blip", 1.0, false));
+    engine.sync_emitter(1, emitter(blip, 1.0, false));
     assert_eq!(engine.held_voices(), 1);
     assert!(output.pull(50).iter().all(|&frame| frame == (0.5, 0.5)));
 }
@@ -397,23 +427,23 @@ fn finished_emitter_releases_its_voice_and_waits_to_be_played_again() {
 #[test]
 fn oneshots_stop_at_64_and_a_louder_one_takes_the_quietest_place() {
     let (mut engine, mut output) = AudioEngine::offline(RATE);
-    engine.load_clip("tone", wav(&[HALF], 4_000));
+    let tone = engine.load_clip("tone", wav(&[HALF], 4_000));
     // Volumes 1/64, 2/64 ... 64/64.
     for step in 1_u8..=64 {
-        assert!(engine.play_oneshot("tone", f32::from(step) / 64.0, None));
+        assert!(engine.play_oneshot(tone, f32::from(step) / 64.0, None));
     }
     assert_eq!(engine.held_voices(), 64);
 
     // Quieter than every one sounding: not played.
-    assert!(!engine.play_oneshot("tone", 1.0 / 128.0, None));
+    assert!(!engine.play_oneshot(tone, 1.0 / 128.0, None));
     // As loud as the quietest: not louder, so not played either.
-    assert!(!engine.play_oneshot("tone", 1.0 / 64.0, None));
+    assert!(!engine.play_oneshot(tone, 1.0 / 64.0, None));
     assert_eq!(engine.held_voices(), 64);
     // (1 + 2 + ... + 64) / 64 = 32.5 of volume, at 0.5 a sample.
     assert_frame(output.pull(1)[0], (16.25, 16.25), "64 one-shots");
 
     // Louder: it takes the place of the 1/64 one, which fades out.
-    assert!(engine.play_oneshot("tone", 1.0, None));
+    assert!(engine.play_oneshot(tone, 1.0, None));
     assert_eq!(engine.held_voices(), 64);
     // (2 + 3 + ... + 64) / 64 + 1 = 33.484375 of volume.
     let after = output.pull(RAMP + 1)[RAMP];
@@ -424,19 +454,19 @@ fn oneshots_stop_at_64_and_a_louder_one_takes_the_quietest_place() {
 
     // Ones that have finished make room without anyone giving way.
     output.pull(4_000);
-    assert!(engine.play_oneshot("tone", 1.0 / 128.0, None));
+    assert!(engine.play_oneshot(tone, 1.0 / 128.0, None));
     assert_eq!(engine.held_voices(), 1);
 }
 
 #[test]
 fn locked_output_drops_oneshots_instead_of_keeping_them_to_play_late() {
     let (mut engine, mut output) = AudioEngine::offline(RATE);
-    engine.load_clip("tone", wav(&[HALF], 100));
+    let tone = engine.load_clip("tone", wav(&[HALF], 100));
 
     // As in a browser before the user has interacted with the page.
     output.set_locked(true);
     for _ in 0..200 {
-        assert!(!engine.play_oneshot("tone", 1.0, None));
+        assert!(!engine.play_oneshot(tone, 1.0, None));
     }
     engine.update();
     assert_eq!(engine.held_voices(), 0);
@@ -445,7 +475,7 @@ fn locked_output_drops_oneshots_instead_of_keeping_them_to_play_late() {
     output.set_locked(false);
     engine.update();
     assert!(output.pull(100).iter().all(|&frame| frame == (0.0, 0.0)));
-    assert!(engine.play_oneshot("tone", 1.0, None));
+    assert!(engine.play_oneshot(tone, 1.0, None));
     assert_frame(output.pull(1)[0], (0.5, 0.5), "a one-shot after the unlock");
 }
 
@@ -488,18 +518,14 @@ fn audio_thread_never_reads_half_of_a_gain_update() {
         right: 1.0,
         positional: false,
     };
-    let control = Arc::new(VoiceControl {
-        mix: AtomicU64::new(pack(hard_left)),
-        stopped: AtomicBool::new(false),
-        finished: AtomicBool::new(false),
-    });
+    let control = Arc::new(VoiceControl::new(params(hard_left)));
     let voice = super::NativeVoice {
         control: Arc::clone(&control),
     };
     let writer = std::thread::spawn(move || {
         for _ in 0..100_000 {
-            voice.set_mix(hard_right);
-            voice.set_mix(hard_left);
+            voice.set(params(hard_right));
+            voice.set(params(hard_left));
         }
     });
     for _ in 0..100_000 {
@@ -510,4 +536,279 @@ fn audio_thread_never_reads_half_of_a_gain_update() {
         );
     }
     writer.join().expect("writer finishes");
+}
+
+#[test]
+fn paused_bus_holds_its_voices_while_other_buses_play() {
+    let (mut engine, mut output) = AudioEngine::offline(RATE);
+    let effect = engine.load_clip("effect", wav(&[HALF], 1_000));
+    let click = engine.load_clip("click", wav(&[HALF / 2], 16));
+    assert!(engine.play_oneshot(effect, 1.0, None));
+    engine.sync_emitter(
+        1,
+        EmitterState {
+            bus: Bus::Ui,
+            ..emitter(click, 1.0, true)
+        },
+    );
+    for frame in output.pull(100) {
+        assert_frame(frame, (0.75, 0.75), "both buses");
+    }
+
+    engine.set_bus_paused(Bus::Sfx, true);
+    assert!(engine.is_bus_paused(Bus::Sfx) && !engine.is_bus_paused(Bus::Ui));
+    let fade = output.pull(RAMP);
+    assert!(
+        fade.windows(2).all(|pair| pair[1].0 < pair[0].0),
+        "the effect fades out: {fade:?}"
+    );
+    for frame in output.pull(2_000) {
+        assert_frame(frame, (0.25, 0.25), "the interface plays on alone");
+    }
+
+    // 100 frames played and 40 faded out: 860 of the 1000 are left.
+    engine.set_bus_paused(Bus::Sfx, false);
+    let rest = output.pull(2_000);
+    let sounding = rest
+        .iter()
+        .take_while(|frame| frame.0 > 0.25 + 1e-6)
+        .count();
+    assert_eq!(sounding, 860);
+    assert_frame(rest[RAMP - 1], (0.75, 0.75), "both again after the ramp");
+    for &frame in &rest[sounding..] {
+        assert_frame(frame, (0.25, 0.25), "the effect has ended");
+    }
+}
+
+#[test]
+fn bus_volume_and_mute_reach_only_their_own_voices() {
+    let (mut engine, mut output) = AudioEngine::offline(RATE);
+    let tone = engine.load_clip("tone", wav(&[HALF], 16));
+    engine.sync_emitter(1, emitter(tone, 1.0, true));
+    engine.sync_emitter(
+        2,
+        EmitterState {
+            bus: Bus::Music,
+            ..emitter(tone, 1.0, true)
+        },
+    );
+    engine.set_bus_volume(Bus::Music, 0.5);
+    engine.set_master_volume(0.5);
+    // Effects 0.5 * 0.5, music 0.5 * 0.5 * 0.5.
+    assert_frame(output.pull(RAMP + 1)[RAMP], (0.375, 0.375), "bus volume");
+    engine.set_bus_muted(Bus::Sfx, true);
+    assert_frame(output.pull(RAMP + 1)[RAMP], (0.125, 0.125), "effects muted");
+    engine.set_bus_muted(Bus::Sfx, false);
+    engine.set_bus_muted(Bus::Music, true);
+    assert_frame(output.pull(RAMP + 1)[RAMP], (0.25, 0.25), "music muted");
+}
+
+#[test]
+fn pitch_two_reads_every_other_frame_in_half_the_time() {
+    let (mut engine, mut output) = AudioEngine::offline(RATE);
+    let clip = engine.load_clip("ramp", ramp(1_000));
+    let options = crate::Oneshot {
+        pitch: 2.0,
+        ..crate::Oneshot::default()
+    };
+    assert!(engine.play_oneshot_with(clip, options));
+    let played = output.pull(600);
+    for (n, &frame) in played[..500].iter().enumerate() {
+        let expected = ramp_at(2.0 * f32::from(u16::try_from(n).unwrap()));
+        assert_frame(frame, (expected, expected), "frame 2n");
+    }
+    assert!(played[500..].iter().all(|&frame| frame == (0.0, 0.0)));
+}
+
+#[test]
+fn pitch_half_interpolates_between_frames_for_twice_the_time() {
+    let (mut engine, mut output) = AudioEngine::offline(RATE);
+    let clip = engine.load_clip("ramp", ramp(1_000));
+    let options = crate::Oneshot {
+        pitch: 0.5,
+        ..crate::Oneshot::default()
+    };
+    assert!(engine.play_oneshot_with(clip, options));
+    let played = output.pull(2_100);
+    // Positions 0, 0.5, 1 ... 998.5 lie on the ramp; 999 and 999.5 hold its
+    // last frame, and the clip ends after 2000 frames.
+    for (n, &frame) in played[..1_998].iter().enumerate() {
+        let expected = ramp_at(0.5 * f32::from(u16::try_from(n).unwrap()));
+        assert_frame(frame, (expected, expected), "frame n / 2");
+    }
+    assert_frame(
+        played[1_999],
+        (ramp_at(999.0), ramp_at(999.0)),
+        "last frame",
+    );
+    assert!(played[2_000..].iter().all(|&frame| frame == (0.0, 0.0)));
+}
+
+#[test]
+fn emitter_pitch_changes_without_restarting_its_clip() {
+    let (mut engine, mut output) = AudioEngine::offline(RATE);
+    let clip = engine.load_clip("ramp", ramp(1_000));
+    engine.sync_emitter(1, emitter(clip, 1.0, true));
+    output.pull(100);
+    engine.sync_emitter(
+        1,
+        EmitterState {
+            pitch: 2.0,
+            ..emitter(clip, 1.0, true)
+        },
+    );
+    for (n, frame) in (0_u16..).zip(output.pull(10)) {
+        let expected = ramp_at(100.0 + 2.0 * f32::from(n));
+        assert_frame(frame, (expected, expected), "on from frame 100");
+    }
+}
+
+#[test]
+fn start_phase_starts_a_voice_part_way_through_its_clip() {
+    let (mut engine, mut output) = AudioEngine::offline(RATE);
+    let clip = engine.load_clip("ramp", ramp(1_000));
+    let options = crate::Oneshot {
+        start_phase: 0.5,
+        ..crate::Oneshot::default()
+    };
+    assert!(engine.play_oneshot_with(clip, options));
+    let played = output.pull(600);
+    assert_frame(played[0], (ramp_at(500.0), ramp_at(500.0)), "frame 500");
+    assert_eq!(played.iter().take_while(|frame| frame.0 > 0.0).count(), 500);
+
+    // A looping emitter wraps a phase past the end.
+    engine.sync_emitter(
+        1,
+        EmitterState {
+            start_phase: 1.25,
+            ..emitter(clip, 1.0, true)
+        },
+    );
+    assert_frame(
+        output.pull(1)[0],
+        (ramp_at(250.0), ramp_at(250.0)),
+        "frame 250",
+    );
+}
+
+#[test]
+fn invalid_pitch_holds_a_voice_silent_until_it_is_valid_again() {
+    let (mut engine, mut output) = AudioEngine::offline(RATE);
+    let clip = engine.load_clip("ramp", ramp(1_000));
+    engine.sync_emitter(1, emitter(clip, 1.0, true));
+    output.pull(100);
+    for pitch in [0.0, -1.0, f32::NAN] {
+        engine.sync_emitter(
+            1,
+            EmitterState {
+                pitch,
+                ..emitter(clip, 1.0, true)
+            },
+        );
+        assert_eq!(engine.emitter_mix(1), Some(SpatialMix::SILENT));
+        assert!(
+            output.pull(RAMP + 100)[RAMP..]
+                .iter()
+                .all(|&f| f == (0.0, 0.0))
+        );
+    }
+    engine.sync_emitter(1, emitter(clip, 1.0, true));
+    let back = output.pull(RAMP + 1)[RAMP];
+    let expected = ramp_at(100.0 + 40.0);
+    assert_frame(back, (expected, expected), "on from where it stopped");
+}
+
+/// Amplitude of the `hz` component of `signal` at `rate`, by one bin of a
+/// discrete Fourier transform over a whole number of its periods.
+fn amplitude(signal: &[f32], hz: f64, rate: f64) -> f64 {
+    let (mut re, mut im) = (0.0, 0.0);
+    for (n, &x) in (0_u32..).zip(signal) {
+        let angle = core::f64::consts::TAU * hz * f64::from(n) / rate;
+        re += f64::from(x) * angle.cos();
+        im += f64::from(x) * angle.sin();
+    }
+    2.0 * re.hypot(im) / f64::from(u32::try_from(signal.len()).unwrap())
+}
+
+#[test]
+fn occlusion_low_passes_a_voice_and_none_leaves_it_untouched() {
+    const HIGH_RATE: u32 = 48_000;
+    let rate = f64::from(HIGH_RATE);
+    // A quarter of 200 Hz and a quarter of 6 kHz, for one second.
+    let samples: Vec<i16> = (0..HIGH_RATE)
+        .map(|n| {
+            let t = f64::from(n) / rate;
+            let x = 0.25 * (core::f64::consts::TAU * 200.0 * t).sin()
+                + 0.25 * (core::f64::consts::TAU * 6_000.0 * t).sin();
+            #[allow(clippy::cast_possible_truncation)]
+            let sample = (x * 32_767.0).round() as i16;
+            sample
+        })
+        .collect();
+    let db = |out: f64, input: f64| 20.0 * (out / input).log10();
+
+    for (occlusion, low_db, high_db) in [
+        (0.0, (-0.05, 0.05), (-0.05, 0.05)),
+        (1.0, (-1.0, 0.0), (-200.0, -20.0)),
+    ] {
+        let (mut engine, mut output) = AudioEngine::offline(HIGH_RATE);
+        let clip = engine.load_clip("chord", wav_at(HIGH_RATE, 1, &samples));
+        engine.sync_emitter(
+            1,
+            EmitterState {
+                occlusion,
+                ..emitter(clip, 1.0, true)
+            },
+        );
+        // Past the filter's settling; 24000 frames hold whole periods of both.
+        let left: Vec<f32> = output.pull(28_800)[4_800..]
+            .iter()
+            .map(|frame| frame.0)
+            .collect();
+        let input: Vec<f32> = samples[4_800..28_800]
+            .iter()
+            .map(|&s| f32::from(s) / 32_768.0)
+            .collect();
+        let low = db(
+            amplitude(&left, 200.0, rate),
+            amplitude(&input, 200.0, rate),
+        );
+        let high = db(
+            amplitude(&left, 6_000.0, rate),
+            amplitude(&input, 6_000.0, rate),
+        );
+        assert!(
+            (low_db.0..=low_db.1).contains(&low),
+            "200 Hz at occlusion {occlusion}: {low} dB"
+        );
+        assert!(
+            (high_db.0..=high_db.1).contains(&high),
+            "6 kHz at occlusion {occlusion}: {high} dB"
+        );
+    }
+}
+
+#[test]
+fn filter_engages_and_releases_without_stepping_a_steady_signal() {
+    // A steady level passes a low-pass whole at every cutoff, so any step
+    // here is the filter starting from or leaving the wrong state.
+    let (mut engine, mut output) = AudioEngine::offline(RATE);
+    let tone = engine.load_clip("tone", wav(&[HALF], 16));
+    engine.sync_emitter(1, emitter(tone, 1.0, true));
+    output.pull(10);
+    for occlusion in [1.0, 0.0, 0.5] {
+        engine.sync_emitter(
+            1,
+            EmitterState {
+                occlusion,
+                ..emitter(tone, 1.0, true)
+            },
+        );
+        for frame in output.pull(200) {
+            assert!(
+                (frame.0 - 0.5).abs() < 1e-4 && (frame.1 - 0.5).abs() < 1e-4,
+                "occlusion {occlusion}: {frame:?}"
+            );
+        }
+    }
 }

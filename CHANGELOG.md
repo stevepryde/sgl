@@ -15,6 +15,7 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-audio` clips, buses, pitch and muffling (#1048, #1047, #1044): `AudioEngine::load_clip` now returns a stable `ClipId`, and `EmitterState::clip` and `play_oneshot`'s `clip` take it instead of a name (`EmitterState` is now `Copy`). Adds `Bus` with `set_bus_volume`/`set_bus_muted`/`set_bus_paused`, `play_oneshot_with(clip, Oneshot)`, `clip_id`, `retain_emitters_by`, `emitter_cutoff_hz`, `doppler_pitch`, `lowpass_cutoff_hz`, and `EmitterState` fields `bus`, `pitch`, `start_phase`, `occlusion` and `air_absorption`. Keep each `load_clip` result and pass it where the name went (`clip_id(name)` finds a loaded one); add `..EmitterState::default()` to struct literals.
 - Workspace `[profile.release]` and `[profile.bench]` now set `overflow-checks = false` to match `[profile.web]` and standard game release builds (`dev` and `test` retain `overflow-checks = true`; [D-185](specs/decisions.md)). No game-code changes are needed.
 
 - `sgl-3d` compute passes (#1062, [D-184](specs/decisions.md)): untimed frames consolidate volumetric fog, Velvet, dynamic GI updates, ray-traced shadows, and world-space reflection rays/denoise into one compute pass each; timed frames keep every `GpuTiming` group using fewer entries (`ambient occlusion` 1, `world reflection denoise` 1, `ray-traced shadow filter` 1 per 4-slot group). No game-code changes are needed.

@@ -180,3 +180,134 @@ pub fn spatialize(
 
     SpatialMix::from_gain_pan(gain, pan)
 }
+
+/// Fully open low-pass cutoff: an emitter neither occluded nor absorbed by
+/// air plays unfiltered.
+pub const LOWPASS_MAX_HZ: f32 = 20_000.0;
+
+/// Low-pass cutoff of a fully muffled emitter (`occlusion == 1.0`).
+pub const LOWPASS_MIN_HZ: f32 = 400.0;
+
+/// Share of the muffling that air absorption adds at the edge of an
+/// emitter's range (`air_absorption == 1.0`, `distance == range`).
+const AIR_ABSORPTION_MUFFLE: f32 = 0.35;
+
+/// Slowest playback rate an emitter or one-shot plays at: four octaves down.
+pub const MIN_PITCH: f32 = 1.0 / 16.0;
+
+/// Fastest playback rate an emitter or one-shot plays at: four octaves up.
+pub const MAX_PITCH: f32 = 16.0;
+
+/// Lowest and highest pitch [`doppler_pitch`] gives: two octaves either way.
+const DOPPLER_MIN: f32 = 0.25;
+const DOPPLER_MAX: f32 = 4.0;
+
+/// A value in `0.0..=1.0`; anything not finite is `0.0`.
+pub(crate) fn sanitize_unit(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// The playback rate a `pitch` plays at: within [`MIN_PITCH`]`..=`[`MAX_PITCH`]
+/// when finite and positive, and `0.0` (no playback) otherwise.
+pub(crate) fn sanitize_pitch(pitch: f32) -> f32 {
+    if pitch.is_finite() && pitch > 0.0 {
+        pitch.clamp(MIN_PITCH, MAX_PITCH)
+    } else {
+        0.0
+    }
+}
+
+/// A clip phase in `0.0..1.0`: `phase` wrapped when finite, and `0.0`
+/// otherwise.
+#[cfg(feature = "playback")]
+pub(crate) fn sanitize_phase(phase: f32) -> f32 {
+    if phase.is_finite() {
+        // `rem_euclid` can round up to exactly `1.0` for tiny negatives.
+        let wrapped = phase.rem_euclid(1.0);
+        if wrapped < 1.0 { wrapped } else { 0.0 }
+    } else {
+        0.0
+    }
+}
+
+/// The low-pass cutoff in Hz of a source muffled by `occlusion` and by
+/// `air_absorption` over `distance` of its `range`.
+///
+/// Both amounts are clamped to `0.0..=1.0` (`0.0` when not finite). Air
+/// absorption grows with the share of the range covered,
+/// `distance / range` clamped to `0.0..=1.0` (`0.0` for a source without a
+/// place in the world, see [`spatialize`]). Together they give
+/// `muffle = clamp(occlusion + 0.35 * air_absorption * distance / range, 0, 1)`,
+/// and the cutoff falls geometrically with it, from [`LOWPASS_MAX_HZ`] at
+/// `muffle == 0.0` to [`LOWPASS_MIN_HZ`] at `muffle == 1.0`:
+/// `LOWPASS_MAX_HZ * (LOWPASS_MIN_HZ / LOWPASS_MAX_HZ).powf(muffle)`.
+#[must_use]
+pub fn lowpass_cutoff_hz(occlusion: f32, air_absorption: f32, distance: f32, range: f32) -> f32 {
+    let occlusion = sanitize_unit(occlusion);
+    let air = sanitize_unit(air_absorption);
+    let distance_ratio = if has_place(range) && distance.is_finite() {
+        (distance.max(0.0) / range).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let muffle = (occlusion + AIR_ABSORPTION_MUFFLE * air * distance_ratio).clamp(0.0, 1.0);
+    if muffle == 0.0 {
+        return LOWPASS_MAX_HZ;
+    }
+    if muffle >= 1.0 {
+        return LOWPASS_MIN_HZ;
+    }
+    LOWPASS_MAX_HZ * (LOWPASS_MIN_HZ / LOWPASS_MAX_HZ).powf(muffle)
+}
+
+/// The classical Doppler pitch of a source heard by a moving listener, for
+/// an emitter's or one-shot's `pitch`.
+///
+/// Along the line from the listener to the source, with `v_l` the listener's
+/// speed towards the source and `v_s` the source's speed away from the
+/// listener, the pitch is `(speed_of_sound + v_l) / (speed_of_sound + v_s)`,
+/// clamped to `0.25..=4.0` (a source closing at the speed of sound or faster
+/// gives `4.0`). Velocities are in world units per second, as is
+/// `speed_of_sound` (343 m/s in air at 20 °C). Returns `1.0` when the source
+/// and listener coincide, an input is not finite, or `speed_of_sound` is not
+/// positive.
+#[must_use]
+pub fn doppler_pitch(
+    listener: &Listener3d,
+    listener_velocity: Vec3,
+    source_position: Vec3,
+    source_velocity: Vec3,
+    speed_of_sound: f32,
+) -> f32 {
+    let finite = listener.position.is_finite()
+        && listener_velocity.is_finite()
+        && source_position.is_finite()
+        && source_velocity.is_finite()
+        && speed_of_sound.is_finite();
+    if !finite || speed_of_sound <= 0.0 {
+        return 1.0;
+    }
+    let to_source = source_position - listener.position;
+    let distance = to_source.length();
+    if !distance.is_finite() || distance < COLOCATED_EPSILON {
+        return 1.0;
+    }
+    let direction = to_source / distance;
+    let toward_source = listener_velocity.dot(direction);
+    let away_from_listener = source_velocity.dot(direction);
+    let numerator = speed_of_sound + toward_source;
+    let denominator = speed_of_sound + away_from_listener;
+    if denominator <= 0.0 {
+        return DOPPLER_MAX;
+    }
+    let pitch = numerator / denominator;
+    if pitch.is_finite() {
+        pitch.clamp(DOPPLER_MIN, DOPPLER_MAX)
+    } else {
+        1.0
+    }
+}
