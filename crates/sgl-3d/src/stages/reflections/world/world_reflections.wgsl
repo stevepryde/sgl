@@ -12,19 +12,25 @@
 // hit; `All`, the closest hit of either kind, as Wicked's ray traces every
 // instance in its reflection mask (rtreflectionCS.hlsl 74–81).
 // Every sample reads the same full-resolution receiver pixel (Wicked samples
-// depth at a differently offset UV); hashes replace the blue-noise texture;
-// a miss stores no radiance and no coverage (a = 0) and a zero length, so
-// the composition keeps probe and sky specular there. Which tracing pixels
+// depth at a differently offset UV); hashes replace the blue-noise texture.
+// Under `Moving`, a miss or a static blocker stores no radiance, no coverage
+// (a = 0) and a zero length, so composition keeps probe and sky specular
+// there; under `All`, a ray that misses every scene triangle escaped to the
+// sky, storing the sharp reflection environment along `direction` with full
+// coverage (a = 1) and `world.range` as its length so rotational hit
+// reprojection places the sky at far distance. Which tracing pixels
 // trace is the classification's (world_reflections_classify.wgsl), which
-// lists them and writes every pixel's miss first; the trace runs over its
+// lists them and writes every pixel's unresolved zero first; the trace runs over its
 // list, a ray a thread, as FidelityFX SSSR intersects its ray list and the
 // AMD FidelityFX SDK 1.1.4 (revision
 // c6efa6bf7f2027b3ec94f28578bb5965eabb9e55, MIT, see
 // LICENSE-amd-fidelityfx.txt) Hybrid Reflections sample traces its hardware
 // rays from theirs (samples/hybridreflections/shaders/Intersect.hlsl
 // 273–300).
-// Raster identity of each receiver's triangle, excluded from its own ray.
+// Raster identity of each receiver's triangle, excluded from its own ray,
+// and its anisotropy/environment_scale texel (`gbuffer_environment_scale`).
 @group(3) @binding(6) var world_source_id:texture_2d<u32>;
+@group(3) @binding(8) var world_anisotropy:texture_2d<f32>;
 // The classification's ray list (world_ray_texel) and the trace's targets.
 @group(3) @binding(9) var world_rays:texture_2d<u32>;
 @group(3) @binding(10) var world_indirect:texture_storage_2d<rgba16float,write>;
@@ -44,7 +50,7 @@ struct WorldRay {
 fn world_trace_ray(tracing:vec2<u32>)->WorldRay {
  var output=WorldRay(vec4(0.),vec4(0.),0.);
  let pixel=world_traced_pixel(tracing);
- let receiver=world_receiver(pixel);
+ let receiver=world_traced_receiver(pixel);
  let uv=(vec2<f32>(pixel)+.5)*world.full.zw;
  let p=world_position(uv,receiver.depth);
  let v=normalize(world.eye.xyz-p);
@@ -61,6 +67,12 @@ fn world_trace_ray(tracing:vec2<u32>)->WorldRay {
   raw=scene_trace_moving_except_receiver(ray,receiver_id);
  }
  if raw.intersection.x==0u {
+  if world_reach_all {
+   let env_scale=gbuffer_environment_scale(textureLoad(world_anisotropy,world_clamped(pixel),0));
+   let sky=max(vec3(0.),collection_sky_radiance(environment_map,environment_sampler,direction,0.,frame.reflection_yaw,frame.reflection_intensity))*env_scale;
+   output.indirect=vec4(sky,1.);
+   output.length=world.range;
+  }
   return output;
  }
  // Under `Moving`, a static blocker before the closest moving hit leaves

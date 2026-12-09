@@ -88,6 +88,16 @@ fn world_receiver(p:vec2<i32>)->WorldReceiver {
  let roughness=gbuffer_traced_roughness(material,lit);
  return WorldReceiver(depth,gbuffer_reflection_normal(normals,material.coat),roughness,world_traces(depth,lit,roughness));
 }
+// A receiver pixel the classification already listed to trace (`lit == true`):
+// needs no `world_f0` load, leaving the trace's 16th sampled-texture slot free
+// for `world_anisotropy` (`gbuffer_environment_scale`, S3D-1).
+fn world_traced_receiver(p:vec2<i32>)->WorldSurface {
+ let q=world_clamped(p);
+ let depth=textureLoad(world_depth,q,0);
+ let normals=textureLoad(world_normal,q,0);
+ let material=gbuffer_material(textureLoad(world_material,q,0));
+ return WorldSurface(depth,gbuffer_reflection_normal(normals,material.coat),gbuffer_traced_roughness(material,true));
+}
 // What the denoiser compares of two traced lobes: device depth, normal and
 // perceptual roughness.
 struct WorldSurface {

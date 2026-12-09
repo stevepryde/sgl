@@ -4,9 +4,9 @@
 // (AO-11, D-106, simplified to packed R32Uint in D-156), and the history is
 // two targets a half, its visibility the stage's output (D-110). The bent
 // normal (XE_GTAO_COMPUTE_BENT_NORMALS) is reprojected and blended with the
-// visibility's weights, as XeGTAO's denoise filters it with them, where
-// BENT_NORMALS holds; the visibility and bent normal share one R32Uint word
-// (shading/ambient_visibility.wgsl, D-178).
+// visibility's weights, as XeGTAO's denoise filters it with them; the
+// visibility and bent normal share one R32Uint word
+// (shading/ambient_visibility.wgsl, D-178, D-186).
 struct Params {
     size: vec2<u32>,
     jitter_delta: vec2<f32>,
@@ -27,17 +27,12 @@ struct Params {
 @group(0) @binding(6) var kept_visibility: texture_storage_2d<r32uint, write>;
 @group(0) @binding(7) var kept_depth_chart: texture_storage_2d<rg32uint, write>;
 // `main_pass`'s bent normals beside `current_ao` (`pack_bent`), one a
-// checkerboard pair at the pair's coordinates; a stand-in nothing reads
-// without BENT_NORMALS.
+// checkerboard pair at the pair's coordinates.
 @group(0) @binding(8) var current_bent: texture_2d<u32>;
 
 // Specialized per quality tier: true for Medium/High/Ultra >= 16x16 (packed
 // checkerboard pairs in `current_ao`), false for Low and tiny targets.
 override CHECKERBOARD: bool = false;
-// Whether the bent normal is accumulated beside the visibility: where the
-// view defers its dynamic GI sample, the bent normal's only reader. Without
-// it every kept word has none.
-override BENT_NORMALS: bool = true;
 
 // DiligentFX's bilinear footprint and 3x3 variance neighborhood (AR-12).
 const REPROJECTION_TAPS: u32 = 4u;
@@ -101,9 +96,6 @@ fn working_at(q: vec2<i32>) -> u32 {
     return textureLoad(current_ao, clamp(q, vec2(0), vec2<i32>(p.size) - 1), 0).x;
 }
 fn bent_at(q: vec2<i32>) -> u32 {
-    if !BENT_NORMALS {
-        return 0u;
-    }
     return textureLoad(current_bent, clamp(q, vec2(0), vec2<i32>(p.size) - 1), 0).x;
 }
 fn previous_at(q: vec2<i32>) -> vec4<f32> {
@@ -133,9 +125,6 @@ struct Denoised {
     bent: vec3<f32>,
 }
 fn tile_bent(c: u32) -> vec3<f32> {
-    if !BENT_NORMALS {
-        return vec3(0.0);
-    }
     return unpack_bent(bent_tile[c]);
 }
 
@@ -385,10 +374,7 @@ fn resolve_from_working(
             let dst = py * 20u + px * 2u;
             if x0 >= 0 && x1 <= max_x {
                 let pair = textureLoad(current_ao, vec2(x0 >> 1, y), 0).x;
-                var bent = 0u;
-                if BENT_NORMALS {
-                    bent = textureLoad(current_bent, vec2(x0 >> 1, y), 0).x;
-                }
+                let bent = textureLoad(current_bent, vec2(x0 >> 1, y), 0).x;
                 work_tile[dst] = unpack_checker_side(pair, 0u);
                 work_tile[dst + 1u] = unpack_checker_side(pair, 1u);
                 bent_tile[dst] = bent_side(pair, bent, 0u);
@@ -398,12 +384,8 @@ fn resolve_from_working(
                 let cx1 = clamp(x1, 0, max_x);
                 let p0 = textureLoad(current_ao, vec2(cx0 >> 1, y), 0).x;
                 let p1 = textureLoad(current_ao, vec2(cx1 >> 1, y), 0).x;
-                var b0 = 0u;
-                var b1 = 0u;
-                if BENT_NORMALS {
-                    b0 = textureLoad(current_bent, vec2(cx0 >> 1, y), 0).x;
-                    b1 = textureLoad(current_bent, vec2(cx1 >> 1, y), 0).x;
-                }
+                let b0 = textureLoad(current_bent, vec2(cx0 >> 1, y), 0).x;
+                let b1 = textureLoad(current_bent, vec2(cx1 >> 1, y), 0).x;
                 work_tile[dst] = unpack_checker_side(p0, u32(cx0 & 1));
                 work_tile[dst + 1u] = unpack_checker_side(p1, u32(cx1 & 1));
                 bent_tile[dst] = bent_side(p0, b0, u32(cx0 & 1));

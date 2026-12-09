@@ -1026,3 +1026,14 @@ validate SGL changes against in-repo scenario suites and benchmark scenes (`bist
 into `specs/sgl3d-history/*.md` , archive `D-1..D-150` into `specs/decisions-archive.md` ,
 trim `crates/sgl-3d/README.md` to a concise reference, and cap new decision entries at ~10
 lines without inline benchmark tables (`RD-7`).
+- **D-186 — Escaped sky rays under `WorldSpaceReflections::All`, DDGI tangent-plane and
+directional sky-visibility sampling, and cone specular AO (2026-12-09).** Context: on thin
+elevated roads straddled by coarse DDGI lattices (#1049), high-variance below-deck probes took
+~41% weight, diffuse `a(n)` darkened grazing open-road sky, `All` left escaped rays at `a = 0`,
+and `SpecularAO_Lagarde` ignored XeGTAO's open cone. Decision: (1) Under `All`, resolve escaped
+rays (`raw.intersection.x == 0`) from the sharp reflection environment scaled by the receiver's
+`environment_scale` (`a = 1`, `world.range`), keeping `a = 0` strictly for `Moving` misses and
+untraced texels. (2) Fade DDGI probes behind the geometric tangent plane over `0.15 * min_spacing`
+to `2^-15` when open front-side probes weigh, and evaluate sky-specular visibility along the
+horizon-normalized reflection lobe. (3) Port Filament `ef1a133`'s `SpecularAO_Cones` for XeGTAO
+bent normals (`occlusion.wgsl`), computing bent normals in every AO view (superseding `D-178` (3)'s skip).

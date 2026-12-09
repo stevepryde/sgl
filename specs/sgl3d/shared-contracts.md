@@ -72,7 +72,7 @@ surface depth, and on Extended the transmission copy) three and two more: 35 of 
 Extended, and 16 on Basic, S3D-1's floor, so a binding Basic gains displaces another. A
 compute stage sees lit group 0's twelve on Extended and nine on Basic, the fog volume not
 among them: the world-space trace binds 18 and 15 to its compute stage (with the receivers'
-depth, normals, material and F0, their source identities and its ray list) and 3 storage
+depth, normals, material and anisotropy/environment scale, their source identities and its ray list) and 3 storage
 textures (its targets), and its classification, a pass of its own, 4 storage textures (the
 trace's targets and the ray list), wgpu's default `max_storage_textures_per_shader_stage` ,
 and 1 storage buffer (the rays' count); the dynamic GI trace, on Extended alone, binds 13

@@ -422,6 +422,7 @@ impl Reflections {
                     normal: &t.normal,
                     material: &t.material,
                     f0: &t.f0,
+                    anisotropy: &t.anisotropy,
                     motion: &t.motion,
                     source_id: &t.source_id,
                     screen_space: reflected,

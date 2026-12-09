@@ -778,3 +778,589 @@ fn world_rays_trace_poses_moved_while_they_were_off() {
         "the first world frame must trace the offscreen model where it now is: {moved} versus {aside}"
     );
 }
+
+fn box_meshes(min: Vec3, max: Vec3, material: usize) -> Vec<CpuMesh> {
+    let [x0, y0, z0] = min.to_array();
+    let [x1, y1, z1] = max.to_array();
+    vec![
+        // +Y top
+        quad(
+            [
+                Vec3::new(x0, y1, z1),
+                Vec3::new(x1, y1, z1),
+                Vec3::new(x1, y1, z0),
+                Vec3::new(x0, y1, z0),
+            ],
+            Vec3::Y,
+            material,
+        ),
+        // -Y bottom
+        quad(
+            [
+                Vec3::new(x0, y0, z0),
+                Vec3::new(x1, y0, z0),
+                Vec3::new(x1, y0, z1),
+                Vec3::new(x0, y0, z1),
+            ],
+            Vec3::NEG_Y,
+            material,
+        ),
+        // +X right
+        quad(
+            [
+                Vec3::new(x1, y0, z1),
+                Vec3::new(x1, y0, z0),
+                Vec3::new(x1, y1, z0),
+                Vec3::new(x1, y1, z1),
+            ],
+            Vec3::X,
+            material,
+        ),
+        // -X left
+        quad(
+            [
+                Vec3::new(x0, y0, z0),
+                Vec3::new(x0, y0, z1),
+                Vec3::new(x0, y1, z1),
+                Vec3::new(x0, y1, z0),
+            ],
+            Vec3::NEG_X,
+            material,
+        ),
+        // +Z front
+        quad(
+            [
+                Vec3::new(x0, y0, z1),
+                Vec3::new(x1, y0, z1),
+                Vec3::new(x1, y1, z1),
+                Vec3::new(x0, y1, z1),
+            ],
+            Vec3::Z,
+            material,
+        ),
+        // -Z back
+        quad(
+            [
+                Vec3::new(x1, y0, z0),
+                Vec3::new(x0, y0, z0),
+                Vec3::new(x0, y1, z0),
+                Vec3::new(x1, y1, z0),
+            ],
+            Vec3::NEG_Z,
+            material,
+        ),
+    ]
+}
+
+fn read_rgba16f(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    view: &wgpu::TextureView,
+    size: [u32; 2],
+) -> Vec<[f32; 4]> {
+    let texture = view.texture();
+    let [width, height] = size;
+    let row = (width * 8).div_ceil(256) * 256;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("rgba16f readback"),
+        size: u64::from(row * height),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: Some(height),
+            },
+        },
+        texture.size(),
+    );
+    queue.submit([encoder.finish()]);
+    buffer.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let mapped = buffer.get_mapped_range(..).unwrap();
+    mapped
+        .chunks(row as usize)
+        .flat_map(|line| line[..(width * 8) as usize].chunks_exact(8))
+        .map(|texel| std::array::from_fn(|c| half(&texel[c * 2..c * 2 + 2])))
+        .collect()
+}
+
+fn read_rgba32f(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    view: &wgpu::TextureView,
+    size: [u32; 2],
+) -> Vec<[f32; 4]> {
+    let texture = view.texture();
+    let [width, height] = size;
+    let row = (width * 16).div_ceil(256) * 256;
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("rgba32f readback"),
+        size: u64::from(row * height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: Some(height),
+            },
+        },
+        texture.size(),
+    );
+    queue.submit([encoder.finish()]);
+    staging.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let bytes = staging.get_mapped_range(..).unwrap();
+    let mut pixels = Vec::with_capacity((width * height) as usize);
+    for y in 0..height {
+        let start = (y * row) as usize;
+        for texel in bytes[start..start + (width * 16) as usize].chunks_exact(16) {
+            pixels.push(std::array::from_fn(|c| {
+                f32::from_le_bytes(texel[c * 4..c * 4 + 4].try_into().unwrap())
+            }));
+        }
+    }
+    pixels
+}
+
+// Regression for #1049: a thin elevated road deck suspended above a dark ground
+// plane and straddled by a 4x2x4 m DDGI lattice (probes below the deck at y=0
+// and above at y=2) under a bright sky environment. Below-deck probes see the
+// dark deck underside straight up and open distance sideways past the 5 m deck
+// edges (high depth variance), which previously gave them ~41% weight and
+// darkened the road's reflected sky in visible patches across Off, Moving and
+// All. Oracle: equivalence against the same deck with DynamicGiQuality::Off
+// (unoccluded sky reflection) and direct DynamicGiLight sky_visibility > 0.92
+// uniformly across the deck.
+#[test]
+fn an_elevated_road_above_below_deck_probes_reflects_a_uniform_open_sky() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut glossy_deck = material([0.85, 0.85, 0.85, 1.], 1., 0.08);
+    glossy_deck.double_sided = false;
+    let mut black_ground = material([0., 0., 0., 1.], 0., 1.);
+    black_ground.double_sided = false;
+
+    let mut meshes = box_meshes(Vec3::new(-60., -1.4, -60.), Vec3::new(60., -1.0, 60.), 1);
+    meshes.extend(box_meshes(
+        Vec3::new(-2.5, 0.8, -28.),
+        Vec3::new(2.5, 1.0, 8.),
+        0,
+    ));
+    let world = Asset {
+        meshes,
+        materials: vec![glossy_deck, black_ground],
+        images: vec![],
+        rig: Default::default(),
+        ignored: Vec::new(),
+        lights: Default::default(),
+        instanced: Vec::new(),
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let ids = scene.add_asset(&device, &queue, world).unwrap();
+    let deck_material = ids.materials[0];
+    let model = ids.model;
+    scene
+        .add_instance(&device, &queue, InstanceState::new(model), Mobility::Static)
+        .unwrap();
+    scene
+        .set_dynamic_gi_volumes(
+            &device,
+            &[sgl_3d::DynamicGiVolume {
+                origin: Vec3::new(-4., 0., -20.),
+                spacing: Vec3::new(4., 2., 4.),
+                probes: [3, 2, 7],
+            }],
+        )
+        .unwrap();
+
+    let eye = Vec3::new(0., 2.2, 3.0);
+    let mut input = FrameInput::new(Camera {
+        eye,
+        view: camera::rh::view::look_at_mat4(eye, Vec3::new(0., 0.8, -10.), Vec3::Y),
+        projection: perspective(0.8, 1., 0.1),
+    });
+    let sky = scene
+        .add_environment(&device, &queue, &environment(1.))
+        .unwrap();
+    input.environment = sgl_3d::FrameEnvironment::Map(sky);
+    input.backdrop = sgl_3d::Backdrop::Color([0.; 3]);
+    input.diffuse_environment.intensity = 0.;
+    input.hemisphere_light.intensity = 0.;
+    input.reflection_environment.intensity = 1.;
+
+    let base_settings = Settings {
+        screen_space_reflections: settings::ScreenSpaceReflections::Full,
+        scene_resolution: settings::SceneResolution::Full,
+        ambient_occlusion: settings::AmbientOcclusionQuality::High,
+        atmosphere: false,
+        bloom: settings::Bloom::Off,
+        antialiasing: settings::Antialiasing::Off,
+        ..Settings::default()
+    };
+    let mut renderer = Renderer::new(&device);
+    let output = target(&device, SIZE);
+    let mut view = View::new(
+        &renderer,
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SIZE,
+        1.,
+        &base_settings,
+    )
+    .unwrap();
+
+    let mut sample_deck = |scene: &mut Scene,
+                           view: &mut View,
+                           dynamic_gi: settings::DynamicGiQuality,
+                           reach: settings::WorldSpaceReflections|
+     -> (Vec<f32>, Vec<f32>) {
+        let mut settings = Settings {
+            dynamic_gi,
+            world_space_reflections: reach,
+            ..base_settings
+        };
+        settings.diagnostics.capture_dynamic_gi_light =
+            dynamic_gi != settings::DynamicGiQuality::Off;
+        for frame in 0..6 {
+            input.camera_cut = frame == 0;
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.render(
+                &device,
+                &queue,
+                &mut encoder,
+                scene,
+                &mut [ViewFrame {
+                    view,
+                    input: &input,
+                    settings: &settings,
+                    output: ViewOutput::Texture(&output),
+                    timing: None,
+                }],
+            );
+            queue.submit([encoder.finish()]);
+            renderer.finish_frame(scene);
+        }
+        let hdr = read_rgba16f(
+            &device,
+            &queue,
+            view.diagnostic_target(DiagnosticTarget::Composite).unwrap(),
+            SIZE,
+        );
+        let gi_sky = view
+            .diagnostic_target(DiagnosticTarget::DynamicGiLight)
+            .map(|t| read_rgba32f(&device, &queue, t, SIZE));
+        // Central lane of the elevated road from z ≈ -3 to z ≈ -15 (spanning
+        // directly over and midway between the y=0 below-deck probes).
+        let mut radiances = Vec::new();
+        let mut visibilities = Vec::new();
+        for y in 66..112 {
+            for x in 54..74 {
+                let idx = (y * SIZE[0] + x) as usize;
+                let p = hdr[idx];
+                radiances.push((p[0] + p[1] + p[2]) / 3.);
+                if let Some(gi) = &gi_sky {
+                    visibilities.push(gi[idx][3]);
+                }
+            }
+        }
+        (radiances, visibilities)
+    };
+
+    let (control, _) = sample_deck(
+        &mut scene,
+        &mut view,
+        settings::DynamicGiQuality::Off,
+        settings::WorldSpaceReflections::Off,
+    );
+    assert!(
+        control.iter().all(|&c| c > 0.7),
+        "control road must reflect the bright open sky: min={}",
+        control.iter().copied().fold(f32::INFINITY, f32::min)
+    );
+    // XeGTAO must compute and keep bent normals even when DynamicGiQuality::Off
+    // (`Effective::deferred_gi == false`) so `SpecularAO_Cones` runs on every AO view.
+    let ao_words = sgl_3d::diagnostics::read(
+        &device,
+        &queue,
+        view.diagnostic_target(DiagnosticTarget::AmbientOcclusion)
+            .unwrap()
+            .texture(),
+        4,
+    );
+    let center_idx = (88 * SIZE[0] + 64) as usize * 4;
+    let center_word = u32::from_le_bytes(ao_words[center_idx..center_idx + 4].try_into().unwrap());
+    assert_ne!(
+        center_word & 0x00ff_0000,
+        0x0080_0000,
+        "AO view without deferred_gi omitted XeGTAO bent normals: {center_word:#010x}"
+    );
+
+    for reach in [
+        settings::WorldSpaceReflections::Off,
+        settings::WorldSpaceReflections::Moving,
+        settings::WorldSpaceReflections::All,
+    ] {
+        let (lit, sky_vis) = sample_deck(
+            &mut scene,
+            &mut view,
+            settings::DynamicGiQuality::High,
+            reach,
+        );
+        let min_sky = sky_vis.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_sky = sky_vis.iter().copied().fold(0f32, f32::max);
+        let ratios: Vec<f32> = lit.iter().zip(&control).map(|(&l, &c)| l / c).collect();
+        let min_ratio = ratios.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_ratio = ratios.iter().copied().fold(0f32, f32::max);
+        eprintln!(
+            "Elevated road ({reach:?}): sky_visibility=[{min_sky:.4}, {max_sky:.4}], reflected/open=[{min_ratio:.4}, {max_ratio:.4}]"
+        );
+        assert!(
+            min_sky > 0.92 && (max_sky - min_sky) < 0.08,
+            "{reach:?}: below-deck probes darkened or patched upper-deck sky_visibility: [{min_sky}, {max_sky}]"
+        );
+        let floor = if reach == settings::WorldSpaceReflections::All {
+            0.97
+        } else {
+            0.90
+        };
+        assert!(
+            min_ratio > floor && (max_ratio - min_ratio) < 0.08,
+            "{reach:?}: reflected sky darkened or patched along the elevated road: ratio range [{min_ratio}, {max_ratio}]"
+        );
+    }
+
+    // Escaped sky rays under WorldSpaceReflections::All must scale by the
+    // receiver's `SurfaceMaterial::environment_scale`, matching Off/Moving.
+    let mut scaled = scene.material(deck_material).unwrap();
+    scaled.environment_scale = 0.25;
+    scene.set_material(&queue, deck_material, scaled).unwrap();
+    let (scaled_all, _) = sample_deck(
+        &mut scene,
+        &mut view,
+        settings::DynamicGiQuality::High,
+        settings::WorldSpaceReflections::All,
+    );
+    let mean_control = control.iter().sum::<f32>() / control.len() as f32;
+    let mean_scaled = scaled_all.iter().sum::<f32>() / scaled_all.len() as f32;
+    assert!(
+        (mean_scaled / mean_control - 0.25).abs() < 0.04,
+        "All escaped sky rays ignored SurfaceMaterial::environment_scale: {mean_scaled} vs 0.25 * {mean_control}"
+    );
+}
+
+// Regression for #1049: inside a covered tunnel with DDGI probes both inside
+// and outside the roof and walls, sky-specular darkening must be preserved
+// deep inside the tunnel (where reflected rays strike the dark ceiling) across
+// Off, Moving and All, while under All reflected rays from the tunnel floor
+// that aim out through the open portal escape the scene and resolve the bright
+// sky directly.
+#[test]
+fn a_covered_tunnel_darkens_sky_specular_while_all_resolves_its_open_portal() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    // Glossy dielectric road surface (F0 = 0.04, black diffuse so all HDR colour
+    // comes from reflected sky).
+    let mut glossy_floor = material([0., 0., 0., 1.], 0., 0.06);
+    glossy_floor.double_sided = false;
+    let mut black_shell = material([0., 0., 0., 1.], 0., 1.);
+    black_shell.double_sided = false;
+
+    // Glossy floor z in [-36, 12]; 40 m covered tunnel shell over z in [-28, 12]
+    // (roof y in [2.4, 2.8], walls x = ±2.4, back wall z = 12), open portal at z = -28.
+    let mut meshes = box_meshes(Vec3::new(-2.6, -0.4, -36.), Vec3::new(2.6, 0.0, 12.), 0);
+    meshes.extend(box_meshes(
+        Vec3::new(-2.6, 2.4, -28.),
+        Vec3::new(2.6, 2.8, 12.),
+        1,
+    ));
+    meshes.extend(box_meshes(
+        Vec3::new(-2.6, 0.0, -28.),
+        Vec3::new(-2.2, 2.8, 12.),
+        1,
+    ));
+    meshes.extend(box_meshes(
+        Vec3::new(2.2, 0.0, -28.),
+        Vec3::new(2.6, 2.8, 12.),
+        1,
+    ));
+    meshes.extend(box_meshes(
+        Vec3::new(-2.6, 0.0, 11.6),
+        Vec3::new(2.6, 2.8, 12.0),
+        1,
+    ));
+
+    let world = Asset {
+        meshes,
+        materials: vec![glossy_floor, black_shell],
+        images: vec![],
+        rig: Default::default(),
+        ignored: Vec::new(),
+        lights: Default::default(),
+        instanced: Vec::new(),
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let ids = scene.add_asset(&device, &queue, world).unwrap();
+    let model = ids.model;
+    scene
+        .add_instance(&device, &queue, InstanceState::new(model), Mobility::Static)
+        .unwrap();
+    // Probes below the floor (y=-1.0), inside the tunnel (x=0, y=1.2, z=-24..8),
+    // and outside the roof, walls and portal (x=±4, y=3.4, z=-32), keeping the
+    // y=0 floor strictly inside the volume (share = 1).
+    scene
+        .set_dynamic_gi_volumes(
+            &device,
+            &[sgl_3d::DynamicGiVolume {
+                origin: Vec3::new(-4., -1.0, -32.),
+                spacing: Vec3::new(4., 2.2, 8.),
+                probes: [3, 3, 6],
+            }],
+        )
+        .unwrap();
+
+    let deep_eye = Vec3::new(0., 1.2, 6.0);
+    let portal_eye = Vec3::new(0., 1.2, -18.0);
+    let make_camera = |eye: Vec3| Camera {
+        eye,
+        // Pitched down (-16.7 deg, fov_y 0.55) so the y=2.4 ceiling lies
+        // off-screen above the frustum (SSR misses on the floor); central rows
+        // hit floor 4 m ahead of `eye` (z = +2.0 deep inside, or z = -22.0
+        // where reflected rays exit the z = -28 portal at y = 1.8 m < 2.4 m).
+        view: camera::rh::view::look_at_mat4(eye, eye + Vec3::new(0., -1.2, -4.0), Vec3::Y),
+        projection: perspective(0.55, 1., 0.1),
+    };
+    let mut input = FrameInput::new(make_camera(deep_eye));
+    let sky = scene
+        .add_environment(&device, &queue, &environment(1.))
+        .unwrap();
+    input.environment = sgl_3d::FrameEnvironment::Map(sky);
+    input.backdrop = sgl_3d::Backdrop::Color([0.; 3]);
+    input.diffuse_environment.intensity = 0.;
+    input.hemisphere_light.intensity = 0.;
+    input.reflection_environment.intensity = 1.;
+
+    let base_settings = Settings {
+        screen_space_reflections: settings::ScreenSpaceReflections::Full,
+        scene_resolution: settings::SceneResolution::Full,
+        ambient_occlusion: settings::AmbientOcclusionQuality::Off,
+        atmosphere: false,
+        bloom: settings::Bloom::Off,
+        antialiasing: settings::Antialiasing::Off,
+        ..Settings::default()
+    };
+    let mut renderer = Renderer::new(&device);
+    let output = target(&device, SIZE);
+    let mut view = View::new(
+        &renderer,
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SIZE,
+        1.,
+        &base_settings,
+    )
+    .unwrap();
+
+    let mut measure = |eye: Vec3,
+                       dynamic_gi: settings::DynamicGiQuality,
+                       reach: settings::WorldSpaceReflections|
+     -> f32 {
+        input.camera = make_camera(eye);
+        let settings = Settings {
+            dynamic_gi,
+            world_space_reflections: reach,
+            ..base_settings
+        };
+        for frame in 0..5 {
+            input.camera_cut = frame == 0;
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.render(
+                &device,
+                &queue,
+                &mut encoder,
+                &mut scene,
+                &mut [ViewFrame {
+                    view: &mut view,
+                    input: &input,
+                    settings: &settings,
+                    output: ViewOutput::Texture(&output),
+                    timing: None,
+                }],
+            );
+            queue.submit([encoder.finish()]);
+            renderer.finish_frame(&mut scene);
+        }
+        let hdr = read_rgba16f(
+            &device,
+            &queue,
+            view.diagnostic_target(DiagnosticTarget::Composite).unwrap(),
+            SIZE,
+        );
+        let mut sum = 0.;
+        let mut count = 0u32;
+        for y in 56..72 {
+            for x in 56..72 {
+                let p = hdr[(y * SIZE[0] + x) as usize];
+                sum += (p[0] + p[1] + p[2]) / 3.;
+                count += 1;
+            }
+        }
+        sum / count as f32
+    };
+
+    let open_floor = measure(
+        deep_eye,
+        settings::DynamicGiQuality::Off,
+        settings::WorldSpaceReflections::Off,
+    );
+    assert!(
+        open_floor > 0.05,
+        "without GI or world rays, dielectric floor Fresnel must reflect the sky: {open_floor}"
+    );
+
+    for reach in [
+        settings::WorldSpaceReflections::Off,
+        settings::WorldSpaceReflections::Moving,
+        settings::WorldSpaceReflections::All,
+    ] {
+        let interior = measure(deep_eye, settings::DynamicGiQuality::High, reach);
+        eprintln!("Covered tunnel ({reach:?}): deep interior={interior:.5} (open {open_floor:.5})");
+        assert!(
+            interior < open_floor * 0.2,
+            "{reach:?}: deep interior floor must stay darkened by the covered tunnel: {interior} vs open {open_floor}"
+        );
+    }
+    let portal_all = measure(
+        portal_eye,
+        settings::DynamicGiQuality::High,
+        settings::WorldSpaceReflections::All,
+    );
+    let interior_all = measure(
+        deep_eye,
+        settings::DynamicGiQuality::High,
+        settings::WorldSpaceReflections::All,
+    );
+    eprintln!(
+        "Covered tunnel portal (All): portal-aimed={portal_all:.5} (open {open_floor:.5}, deep interior={interior_all:.5})"
+    );
+    assert!(
+        portal_all > open_floor * 0.85 && portal_all > interior_all * 5.,
+        "All: floor aiming out through the open tunnel portal must resolve bright sky: portal={portal_all} vs open={open_floor}, interior={interior_all}"
+    );
+}

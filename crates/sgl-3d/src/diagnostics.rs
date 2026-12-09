@@ -166,10 +166,8 @@ pub enum DiagnosticTarget {
     Composite,
     /// R32Uint: the frame's accumulated XeGTAO visibility and world-space
     /// bent normal, one word a pixel, which [`ambient_visibility`] decodes,
-    /// when ambient occlusion ran. The bent normal is none where XeGTAO
-    /// found none, and at every pixel of a view that leaves no dynamic GI
-    /// sample to source completion (`DisabledLayers::deferred_gi`, or no
-    /// dynamic GI volume), which alone reads it.
+    /// when ambient occlusion ran. The bent normal is none (`[0.0; 3]`) where
+    /// XeGTAO found none (the sky or a degenerate horizon sum).
     AmbientOcclusion,
     /// Rgba16Float at the output size: the tone-mapped scene before
     /// presentation, when the frame captured it

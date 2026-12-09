@@ -110,6 +110,9 @@ struct Surface {
  moving:bool,
  // Its material is lightmapped (`Scene::set_lightmap`).
  baked:bool,
+ // Its clearcoat samples a clearcoat normal map, replacing the G-buffer's
+ // geometry normal slot with the mapped coat normal.
+ coat_normal_mapped:bool,
  uv:vec2<f32>,
  lightmap_uv:vec2<f32>,
  lightmap_bounds:vec4<f32>,
@@ -745,8 +748,10 @@ fn surface_indirect_diffuse(s:Surface,normal:vec3<f32>,probe_hit:bool,deferred:b
  let field=irradiance_volume_light(s.position,s.geometry_normal,normal);
  let rest=1.-field.share;
  // A moving receiver weighs dormant probes and may take its ambient cube,
- // which the resolve does not see: it keeps its own sample.
- if deferred && field.share<=0. && source==BAKED_NONE && !s.moving {
+ // and a clearcoat normal map replaces the G-buffer's geometry normal slot
+ // with the coat's mapped normal, which the resolve does not see: each keeps
+ // its own sample.
+ if deferred && field.share<=0. && source==BAKED_NONE && !s.moving && !s.coat_normal_mapped {
   indirect.baked=vec3(0.);
   indirect.ambient=0.;
   indirect.deferred=true;
@@ -754,7 +759,12 @@ fn surface_indirect_diffuse(s:Surface,normal:vec3<f32>,probe_hit:bool,deferred:b
  }
  var dynamic_gi=VolumeLight(vec3(0.),1.,0.);
  if rest>0. {
-  dynamic_gi=dynamic_gi_irradiance(s.position,s.geometry_normal,normal,s.view,s.viewer,probe_hit,s.moving);
+  if !probe_hit && dot(normal,s.normal)>=0. {
+   let sky=specular_dominant_sky_direction(normal,s.coat_normal,s.geometry_normal,s.view,s.roughness,s.coat,s.coat_roughness,s.anisotropy);
+   dynamic_gi=dynamic_gi_irradiance_sky(s.position,s.geometry_normal,normal,sky.xyz,sky.w,s.view,s.viewer,false,s.moving);
+  } else {
+   dynamic_gi=dynamic_gi_irradiance(s.position,s.geometry_normal,normal,s.view,s.viewer,probe_hit,s.moving);
+  }
   dynamic_gi.share*=rest;
  }
  let fallback=rest-dynamic_gi.share;

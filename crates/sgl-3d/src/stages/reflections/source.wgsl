@@ -52,12 +52,12 @@ fn source_lobes(normals:vec4<f32>,material:GBufferMaterial,f0:vec4<f32>,anisotro
  return specular_lobes(normal,gbuffer_coat_normal(normals),view,f0.rgb,material.f90,material.roughness,base_dfg,material.coat,material.coat_roughness,gbuffer_anisotropy(anisotropy),source_lookup_tables,environment_sampler);
 }
 // A lobe's environment and probe specular at `world` along `lobe`, occluded
-// (occlusion_environment): the probes' by the receiver's `visibility`
-// (source_visibility), the sky's by that times the volumes'
-// `sky_visibility` a(n).
-fn source_occluded_environment(world:vec3<f32>,lobe:SpecularLobe,coat:bool,environment_scale:f32,tile:u32,visibility:f32,sky_visibility:f32,f0:vec3<f32>)->vec3<f32> {
+// (occlusion_environment_bent): the probes' by `material_occlusion` and the
+// frame's `ambient_occlusion` bent-normal cone, the sky's by those with the
+// volumes' directional `sky_visibility`.
+fn source_occluded_environment(world:vec3<f32>,lobe:SpecularLobe,coat:bool,environment_scale:f32,tile:u32,material_occlusion:f32,ambient_occlusion:vec4<f32>,sky_visibility:f32,f0:vec3<f32>)->vec3<f32> {
  let environment=source_environment(world,lobe.direction,lobe.roughness,environment_scale,tile);
- return occlusion_environment(lobe,coat,environment.probes,environment.sky,visibility,sky_visibility,f0);
+ return occlusion_environment_bent(lobe,coat,environment.probes,environment.sky,material_occlusion,ambient_occlusion,sky_visibility,f0);
 }
 fn source_world(z:f32,id:vec2<u32>,size:vec2<u32>,camera:SourceCamera)->vec3<f32> {
  let uv=(vec2<f32>(id)+vec2(0.5))/vec2<f32>(size);
@@ -109,7 +109,7 @@ struct CompletedSource {
 // receiver's alpha is 1, as glTF's OPAQUE and MASK modes ignore its
 // material's, where lit colour's alpha held its multiple scattering's share;
 // the sky keeps `alpha`.
-fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,normals:vec4<f32>,material:GBufferMaterial,f0:vec4<f32>,anisotropy:vec4<f32>,z:f32,id:vec2<u32>,size:vec2<u32>,camera:SourceCamera,traced:f32,visibility:f32)->CompletedSource {
+fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,normals:vec4<f32>,material:GBufferMaterial,f0:vec4<f32>,anisotropy:vec4<f32>,z:f32,id:vec2<u32>,size:vec2<u32>,camera:SourceCamera,traced:f32,occlusion:vec4<f32>)->CompletedSource {
  var incoming=scene;
  var incident=scene;
  let sky_visibility=ambient.sky_visibility;
@@ -119,6 +119,8 @@ fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,normals:vec4
   completed_alpha=1.;
   let world=source_world(z,id,size,camera);
   if gbuffer_lit(f0) {
+   let material_occlusion=gbuffer_occlusion(f0);
+   let visibility=occlusion_visibility(material_occlusion,occlusion.x);
    let lobes=source_lobes(normals,material,f0,anisotropy,world,camera);
    if visibility<1. {
     let base=lobes[SPECULAR_BASE];
@@ -131,7 +133,7 @@ fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,normals:vec4
     if lobe==SPECULAR_COAT && material.coat<=0. {
      continue;
     }
-    let environment=source_occluded_environment(world,lobes[lobe],lobe==SPECULAR_COAT,gbuffer_environment_scale(anisotropy),source_probes(id),visibility,sky_visibility,f0.rgb)*lobes[lobe].response;
+    let environment=source_occluded_environment(world,lobes[lobe],lobe==SPECULAR_COAT,gbuffer_environment_scale(anisotropy),source_probes(id),material_occlusion,occlusion,sky_visibility,f0.rgb)*lobes[lobe].response;
     incident+=environment;
     if lobe!=traced_lobe || !specular_traces(lobes[lobe].roughness,traced) {
      incoming+=environment;
@@ -236,7 +238,7 @@ override incident_radiance_enabled:bool=true;
  var normals=vec4(0.);
  var material=gbuffer_material(vec4(0.));
  var ambient=GBufferAmbient(vec3(0.),vec3(0.),1.,-1.);
- var visibility=1.;
+ var occlusion=vec4(1.,0.,0.,0.);
  var scene=max(vec3(0.),c.rgb);
  // The deferred dynamic GI light, 0 where the pixel has none.
  var deferred=vec4(0.);
@@ -244,21 +246,20 @@ override incident_radiance_enabled:bool=true;
   normals=textureLoad(source_normal,p,0);
   material=gbuffer_material(textureLoad(receiver_material,p,0));
   let stored=finite_scene_color(textureLoad(source_ambient,p,0));
-  let occlusion=source_ambient_texel(id.xy);
+  occlusion=source_ambient_texel(id.xy);
   if gbuffer_deferred(c.a) {
    // The cascades' light the camera's lighting left here, times the
    // response it recorded, joins the beauty whole, before completion
    // occludes it with the rest.
-   deferred=source_deferred_light(id.xy,size,z,normals,occlusion,anisotropy,source_camera);
+   deferred=source_deferred_light(id.xy,size,z,normals,material,occlusion,anisotropy,source_camera);
    ambient=gbuffer_deferred_ambient(stored,c.a,deferred);
    scene+=ambient.diffuse+ambient.multi;
   } else {
    ambient=gbuffer_ambient(stored,c.a);
   }
-  visibility=source_visibility(f0,occlusion);
  }
  source_deferred_keep(p,deferred);
- let completed=complete_source(scene,c.a,ambient,normals,material,f0,anisotropy,z,id.xy,size,source_camera,env.traced,visibility);
+ let completed=complete_source(scene,c.a,ambient,normals,material,f0,anisotropy,z,id.xy,size,source_camera,env.traced,occlusion);
  textureStore(source_output,p,completed.color);
  if incident_radiance_enabled {
   textureStore(incident_output,p,completed.incident);
@@ -319,9 +320,9 @@ override incident_radiance_enabled:bool=true;
  // The environment's share of the lobe: none where the method's result
  // and the world rays hold all of it.
  if specular_fallback_share(reflected.a,fade)*(1.-world_hit.a)!=0. {
-  let visibility=source_visibility(f0,source_ambient_texel(id));
+  let occlusion=source_ambient_texel(id);
   let sky_visibility=source_sky_visibility(p,textureLoad(source_ambient,p,0),textureLoad(source_scene,p,0).a);
-  let environment=source_occluded_environment(world,lobe,traced_lobe==SPECULAR_COAT,gbuffer_environment_scale(anisotropy),source_probes(id),visibility,sky_visibility,f0.rgb);
+  let environment=source_occluded_environment(world,lobe,traced_lobe==SPECULAR_COAT,gbuffer_environment_scale(anisotropy),source_probes(id),gbuffer_occlusion(f0),occlusion,sky_visibility,f0.rgb);
   fallback+=environment*(1.-world_hit.a);
  }
  let specular=specular_traced(lobe,reflected,fade,fallback);

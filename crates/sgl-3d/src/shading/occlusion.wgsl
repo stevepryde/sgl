@@ -92,31 +92,108 @@ fn occlusion_ambient(color:vec3<f32>,diffuse:vec3<f32>,multi:vec3<f32>,diffuse_v
 // Lagarde and de Rousiers 2014, "Moving Frostbite to PBR", with GTAO's
 // multi-bounce on the base lobe's F0 (occlusion_multi_bounce), for a lobe
 // of perceptual `roughness` seen at cosine `nv` to its normal.
-fn specular_occlusion(nv:f32,roughness:f32,coat:bool,visibility:f32,f0:vec3<f32>)->vec3<f32> {
+fn specular_ao_lagarde(nv:f32,visibility:f32,roughness:f32)->f32 {
+ if visibility>=1. {
+  return 1.;
+ }
  let alpha=roughness*roughness;
- let ao=clamp(pow(nv+visibility,exp2(-16.*alpha-1.))-1.+visibility,0.,1.);
+ return clamp(pow(nv+visibility,exp2(-16.*alpha-1.))-1.+visibility,0.,1.);
+}
+fn specular_occlusion(nv:f32,roughness:f32,coat:bool,visibility:f32,f0:vec3<f32>)->vec3<f32> {
+ let ao=specular_ao_lagarde(nv,visibility,roughness);
  if coat {
   return vec3(ao);
  }
  return occlusion_multi_bounce(ao,f0);
 }
-// A lobe's environment specular, its probes' share `probes` and the sky's
-// `sky`, occluded (specular_occlusion): the probes' by the receiver's
-// `visibility`, the sky's by that times the volumes' sky visibility a(n),
-// `sky_visibility` (surface_indirect_diffuse), as
-// Frostbite's sky visibility and Unreal's baked sky occlusion occlude their
-// sky light and not reflection captures. Full visibility occludes nothing:
-// the multi-bounce fit would raise a white metal's by 1e-4.
-fn occlusion_environment(lobe:SpecularLobe,coat:bool,probes:vec3<f32>,sky:vec3<f32>,visibility:f32,sky_visibility:f32,f0:vec3<f32>)->vec3<f32> {
- var occlusion=vec3(1.);
- if visibility<1. {
-  occlusion=specular_occlusion(lobe.nv,lobe.roughness,coat,visibility,f0);
+// Cone-based specular occlusion from a world-space bent-normal cone:
+// Filament ef1a133 shaders/src/surface_ambient_occlusion.fs
+// sphericalCapsIntersection and SpecularAO_Cones, with acosFastPositive and
+// acosFast from shaders/src/common_math.glsl (Lagarde 2014 degree-1 fit;
+// Oat and Sander 2007, "Ambient Aperture Lighting"; Jimenez et al. 2016,
+// "Practical Real-Time Strategies for Accurate Indirect Occlusion", Section
+// 4.2; Apache-2.0, see LICENSE-filament.txt. Modified: translated to WGSL,
+// takes perceptual `roughness` and squares to linear `alpha`, clamps cosine
+// arguments into [-1, 1] / [0, 1], and returns 1 without 0/0 division when
+// `visibility >= 1` or `alpha <= 0.01`).
+const OCCLUSION_PI:f32=3.14159265359;
+fn occlusion_acos_fast_positive(x:f32)->f32 {
+ let clamped=clamp(x,0.,1.);
+ return (-.1565827*clamped+1.570796)*sqrt(1.-clamped);
+}
+fn occlusion_acos_fast(x:f32)->f32 {
+ let clamped=clamp(x,-1.,1.);
+ let y=abs(clamped);
+ let p=(-.1565827*y+1.570796)*sqrt(1.-y);
+ return select(OCCLUSION_PI-p,p,clamped>=0.);
+}
+fn occlusion_spherical_caps(cos_cap1:f32,cos_cap2:f32,cos_distance:f32)->f32 {
+ let r1=occlusion_acos_fast_positive(cos_cap1);
+ let r2=occlusion_acos_fast_positive(cos_cap2);
+ let d=occlusion_acos_fast(cos_distance);
+ let cap=max(cos_cap1,cos_cap2);
+ if min(r1,r2)<=max(r1,r2)-d {
+  return 1.-cap;
  }
+ if r1+r2<=d {
+  return 0.;
+ }
+ let delta=abs(r1-r2);
+ let x=1.-saturate((d-delta)/max(r1+r2-delta,1e-4));
+ let area=x*x*(-2.*x+3.);
+ return area*(1.-cap);
+}
+fn specular_ao_cones(bent_normal:vec3<f32>,visibility:f32,roughness:f32,reflected:vec3<f32>)->f32 {
+ let alpha=roughness*roughness;
+ if visibility>=1. || alpha<=.01 {
+  return 1.;
+ }
+ let cos_av=sqrt(max(1.-visibility,0.));
+ let cos_as=exp2(-3.321928*alpha*alpha);
+ let cos_b=dot(bent_normal,reflected);
+ let ao=clamp(occlusion_spherical_caps(cos_av,cos_as,cos_b)/max(1.-cos_as,1e-6),0.,1.);
+ return mix(1.,ao,smoothstep(.01,.09,alpha));
+}
+fn specular_occlusion_bent(lobe:SpecularLobe,coat:bool,non_directional:f32,ambient_occlusion:vec4<f32>,f0:vec3<f32>)->vec3<f32> {
+ let bent_len_sq=dot(ambient_occlusion.yzw,ambient_occlusion.yzw);
+ if ambient_occlusion.x<1. && bent_len_sq>1e-12 {
+  let bent=ambient_occlusion.yzw*inverseSqrt(bent_len_sq);
+  var ao=specular_ao_cones(bent,ambient_occlusion.x,lobe.roughness,normalize(lobe.direction));
+  if non_directional<1. {
+   ao*=specular_ao_lagarde(lobe.nv,non_directional,lobe.roughness);
+  }
+  if ao>=1. {
+   return vec3(1.);
+  }
+  if coat {
+   return vec3(ao);
+  }
+  return min(vec3(1.),occlusion_multi_bounce(ao,f0));
+ }
+ let visibility=occlusion_visibility(non_directional,ambient_occlusion.x);
+ if visibility>=1. {
+  return vec3(1.);
+ }
+ return specular_occlusion(lobe.nv,lobe.roughness,coat,visibility,f0);
+}
+// A lobe's environment specular, its probes' share `probes` and the sky's
+// `sky`, occluded: when `ambient_occlusion` carries XeGTAO's bent-normal cone
+// (`ambient_occlusion.x < 1` and non-zero `.yzw`), screen-space occlusion
+// intersects that cone with `lobe` (specular_ao_cones) while non-directional
+// `material_visibility` and `sky_visibility` use Lagarde's specular occlusion;
+// without a bent normal (ambient occlusion off, probe captures, ray hits and
+// blended surfaces), both fall back to `specular_occlusion`. Full visibility
+// occludes nothing: the multi-bounce fit would raise a white metal's by 1e-4.
+fn occlusion_environment_bent(lobe:SpecularLobe,coat:bool,probes:vec3<f32>,sky:vec3<f32>,material_visibility:f32,ambient_occlusion:vec4<f32>,sky_visibility:f32,f0:vec3<f32>)->vec3<f32> {
+ let occlusion=specular_occlusion_bent(lobe,coat,material_visibility,ambient_occlusion,f0);
  var sky_occlusion=occlusion;
  if sky_visibility<1. {
-  sky_occlusion=specular_occlusion(lobe.nv,lobe.roughness,coat,visibility*sky_visibility,f0);
+  sky_occlusion=specular_occlusion_bent(lobe,coat,material_visibility*sky_visibility,ambient_occlusion,f0);
  }
  return probes*occlusion+sky*sky_occlusion;
+}
+fn occlusion_environment(lobe:SpecularLobe,coat:bool,probes:vec3<f32>,sky:vec3<f32>,visibility:f32,sky_visibility:f32,f0:vec3<f32>)->vec3<f32> {
+ return occlusion_environment_bent(lobe,coat,probes,sky,visibility,vec4(1.,0.,0.,0.),sky_visibility,f0);
 }
 // The share of the specular multiple scattering indirect light carries that
 // a receiver's `visibility` lets through: its base lobe's specular occlusion

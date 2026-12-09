@@ -70,6 +70,7 @@ fn raster_surface(i:Fragment,front:bool,m:MaterialSurface,clusters:ClusterRange)
   coat_toksvig=coat_sample.variance;
   if normal_maps_enabled && (material.maps&MATERIAL_MAP_COAT_NORMAL)!=0u {
    coat_kernel=pbr_kernel_roughness(s.coat_normal);
+   s.coat_normal_mapped=true;
   }
  }
  // A coatless surface's coat normal is its base normal (Surface). A coated

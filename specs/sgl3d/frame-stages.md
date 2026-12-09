@@ -256,11 +256,11 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    (`shading/ambient_visibility.wgsl`) holding the visibility in 0 to 1 in
    16 bits and the world-space bent normal, the mean unoccluded direction of
    XeGTAO's slices, octahedral in the other 16, or none where it has none
-   and in every word of a view that does not defer its dynamic GI sample,
-   the bent normal's only reader, which then computes none. Completion and
+   (sky or degenerate slice sum). Completion and
    composition read it from the half of the history the frame wrote
-   (`AmbientVisibility`, `view::targets`), so no target repeats it
-   ([D-110](../decisions.md), [D-178](../decisions.md)). Jitter is
+   (`AmbientVisibility`, `view::targets`), for cone-based specular occlusion
+   and deferred dynamic GI alike, so no target repeats it
+   ([D-110](../decisions.md), [D-178](../decisions.md), [D-186](../decisions.md)). Jitter is
    removed for motion reprojection and the previous jitter restored; depth
    rejection uses the receiver's previous-minus-current view-depth motion,
    including object and camera movement (NRD's 2.5D-motion convention). Camera history

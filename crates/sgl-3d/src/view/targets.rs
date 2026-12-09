@@ -79,8 +79,9 @@ pub(crate) fn composition_targets() -> [Option<wgpu::ColorTargetState>; 2] {
 /// occlusion accumulates and source completion and composition read: one
 /// R32Uint word a pixel (shading/ambient_visibility.wgsl), the visibility, 0
 /// to 1, in 16 bits and XeGTAO's world-space unit bent normal, octahedral,
-/// in the other 16, or none where it has none or the view computes none
-/// (D-178). `occlusion_bent_normal` (shading/occlusion.wgsl) reads it
+/// in the other 16, or none where it has none (sky, skipped pixel,
+/// degenerate sum; D-178, D-186). `occlusion_bent_normal` and
+/// `specular_occlusion_bent` (shading/occlusion.wgsl) read it
 /// decoded. A target the stage did not write holds `AMBIENT_VISIBILITY_OPEN`.
 /// It is the half its history pair wrote this frame, which no copy repeats,
 /// so `half` names it and a reader keeps a bind group a half.

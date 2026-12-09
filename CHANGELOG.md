@@ -15,6 +15,7 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` reflections, dynamic GI, and ambient occlusion (#1049, [D-186](specs/decisions.md)): `WorldSpaceReflections::All` resolves escaped full-scene rays directly from the sharp reflection environment (`alpha = 1`, far virtual depth), DDGI suppresses behind-plane probes when open front-side probes exist in the cell and evaluates sky-specular visibility along the horizon-clamped dominant reflection direction, and source completion/composition intersect XeGTAO's bent-normal cone with specular lobes (`SpecularAO_Cones`). No game-code changes are needed.
 - `sgl-input` adds controller rumble (#1070): `Gamepads::set_rumble(id, Rumble::new(strong, weak, duration)) -> bool` plays a dual-motor rumble on macOS, Windows, Linux and the browser, `Rumble::STOP` stops it, and durations cap at `Rumble::MAX_DURATION` (5 s). No game-code changes are needed.
 - `sgl-input` `Gamepads::poll` (#1069): returns `&[Event]`, valid until the next poll, instead of `Vec<Event>`, and reuses its buffers. Iterate with `for &event in pads.poll()`; copy the slice (`.to_vec()`) to keep events past the next poll.
 - `sgl-2d` `ui::Slider` / `UiFrame::slider` (#1071): adds a horizontal slider widget with pointer capture (`Ui::pointer_captured`), optional step snapping, clipped label/value display, keyboard `Left`/`Right`/`Home`/`End` navigation, and disabled focusability for `tooltip_for`. No game-code changes are needed.

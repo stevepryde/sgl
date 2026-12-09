@@ -80,11 +80,17 @@
 // plane (cosine 0), and a probe at the receiver's visibility point is seen
 // without the depth lookup, which has no direction to take: Wicked's and
 // RTXGI's normalize a zero vector there.
-// Changed, SGL3D's own (D-178): every probe's weight is found before any
-// irradiance is fetched, and a probe carrying no more than
-// DDGI_LEAST_PROBE_SHARE of its cell's weight, which Chebyshev visibility
-// crushed behind a wall, fetches none and leaves the mean to the rest,
-// where Wicked's and RTXGI's fetch every probe's.
+// Changed, SGL3D's own (D-178, D-186): every probe's weight is found before
+// any irradiance is fetched, probes strictly behind the receiver's geometric
+// tangent plane fade smoothly over DDGI_BACK_PLANE_TOLERANCE of the least
+// spacing to DDGI_BACK_PLANE_FLOOR whenever visible front-side probes exist
+// in the cell (preserving behind-receiver room probes when front-side probes
+// are wall-occluded or inactive), and a probe carrying no more than
+// DDGI_LEAST_PROBE_SHARE of its cell's weight fetches none and leaves the
+// mean to the rest, where Wicked's and RTXGI's fetch every probe's. Sky
+// visibility for sky-specular occlusion may be evaluated along the surface's
+// roughness-weighted specular dominant reflection direction, normalized by
+// the upper-half-space cosine horizon of the geometric plane (#1049).
 // Added, SGL3D's own: the cascades. A receiver takes each cascade's light at
 // that cascade's share of what the finer ones left it, the last cascade's
 // share the volume's above, after the blend weight NVIDIA RTXGI gives a
@@ -114,6 +120,13 @@ const DDGI_CELL_PROBES:u32=8u;
 // whose irradiance would move the cell's mean by less than this share of
 // the probes' contrast (D-178).
 const DDGI_LEAST_PROBE_SHARE:f32=1e-5;
+// Smooth geometric tangent-plane filtering (#1049): probes strictly behind the
+// receiver's tangent plane fade over DDGI_BACK_PLANE_TOLERANCE of the least
+// spacing down to DDGI_BACK_PLANE_FLOOR (exact 2^-15, below
+// DDGI_LEAST_PROBE_SHARE against an open front-side probe) when open
+// front-side probes carry a share of the cell.
+const DDGI_BACK_PLANE_TOLERANCE:f32=.15;
+const DDGI_BACK_PLANE_FLOOR:f32=1./32768.;
 // Probe `i`'s corner of a receiver's cell, 0 or 1 on each axis.
 fn ddgi_cell_offset(i:u32)->vec3<u32> {
  return vec3(i,i>>1u,i>>2u)&vec3(1u);
@@ -143,10 +156,11 @@ struct DdgiCascadeLight {
  weight:f32,
 }
 // Cascade `layer`'s light at `position` along `normal` on a surface with
-// unmapped `geometry_normal`, seen from `view` (toward the viewer), `cells`
-// spacings from its first probe. A `moving` receiver, on a moving instance,
-// weighs dormant probes too.
-fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_normal:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,viewer:f32,moving:bool)->DdgiCascadeLight {
+// unmapped `geometry_normal`, gathering sky visibility along `sky_direction`
+// at alpha roughness `sky_alpha`, seen from `view` (toward the viewer),
+// `cells` spacings from its first probe. A `moving` receiver, on a moving
+// instance, weighs dormant probes too.
+fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_normal:vec3<f32>,normal:vec3<f32>,sky_direction:vec3<f32>,sky_alpha:f32,view:vec3<f32>,viewer:f32,moving:bool)->DdgiCascadeLight {
  let cascade=frame.dynamic_gi_cascades[layer];
  let origin=cascade.origin;
  let spacing=cascade.spacing;
@@ -154,6 +168,11 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
  let last=vec3<f32>(probes-vec3(1u));
  // Every layer is the largest cascade's size.
  let size=vec2<f32>(textureDimensions(dynamic_gi_probes));
+ let normal_dir=normalize(normal);
+ var plane_normal=normal_dir;
+ if dot(geometry_normal,geometry_normal)>1e-12 {
+  plane_normal=normalize(geometry_normal);
+ }
  // The receiver's cell, whose corners it blends: ties on or within depth-
  // reconstruction rounding of an interior probe plane step into the cell on
  // the receiver's front side along `geometry_normal`, plus a small open-air
@@ -184,14 +203,19 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
  let reach=.75*min_spacing*DDGI_SELF_SHADOW_BIAS;
  let toward=select(.8*reach,min(.8*reach,viewer),viewer>0.);
  let bias=normal*(.2*reach)+view*toward;
- // What every probe shares: where the receiver's normal lies in each
- // probe's irradiance map, and the depth moments' unit.
- let normal_texels=ddgi_probe_oct_texels(DDGI_COLOR_RESOLUTION,normalize(normal));
+ // What every probe shares: where the receiver's normal and sky-visibility
+ // direction lie in each probe's irradiance map, and the depth moments' unit.
+ let sky_dir=normalize(sky_direction);
+ let normal_texels=ddgi_probe_oct_texels(DDGI_COLOR_RESOLUTION,normal_dir);
+ let sky_texels=ddgi_probe_oct_texels(DDGI_COLOR_RESOLUTION,sky_dir);
+ let separate_sky=any(abs(sky_texels-normal_texels)>vec2(1e-5));
  let inv_depth_unit=1./ddgi_depth_unit(spacing);
  // Each probe's weight first, 0 for one that lights nothing, then the
  // irradiance of those that carry a share of the cell's light.
  var weights:array<f32,DDGI_CELL_PROBES>;
- var total=0.;
+ var plane_shares:array<f32,DDGI_CELL_PROBES>;
+ var total_raw=0.;
+ var front_raw=0.;
  for (var i=0u;i<DDGI_CELL_PROBES;i++) {
   let offset=ddgi_cell_offset(i);
   let probe_grid_coord=min(base_grid_coord+offset,probes-vec3(1u));
@@ -243,13 +267,27 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
    weight*=weight*weight/(crush_threshold*crush_threshold);
   }
   weight*=trilinear.x*trilinear.y*trilinear.z;
+  let plane_t=smoothstep(-DDGI_BACK_PLANE_TOLERANCE*min_spacing,0.,dot(to_probe,plane_normal));
+  let plane_share=plane_t*plane_t;
   weights[i]=weight;
-  total+=weight;
+  plane_shares[i]=plane_share;
+  total_raw+=weight;
+  front_raw+=weight*plane_share;
+ }
+ var total=0.;
+ if total_raw>0. {
+  let front_open=smoothstep(.002,.02,front_raw/total_raw);
+  let back_floor=mix(1.,DDGI_BACK_PLANE_FLOOR,front_open);
+  for (var i=0u;i<DDGI_CELL_PROBES;i++) {
+   let weighted=weights[i]*mix(back_floor,1.,plane_shares[i]);
+   weights[i]=weighted;
+   total+=weighted;
+  }
  }
  // A probe carrying no more than DDGI_LEAST_PROBE_SHARE of the cell's
- // weight, one a wall hides from the receiver, fetches no irradiance and
- // leaves the mean to the rest. The heaviest probe carries at least an
- // eighth, so a cell that lights the receiver always keeps one.
+ // weight, one a wall or the receiver's tangent plane hides, fetches no
+ // irradiance and leaves the mean to the rest. The heaviest probe carries at
+ // least an eighth, so a cell that lights the receiver always keeps one.
  let least=total*DDGI_LEAST_PROBE_SHARE;
  var sum_irradiance=vec3(0.);
  var sum_sky_visibility=0.;
@@ -261,11 +299,19 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
   }
   let probe_grid_coord=min(base_grid_coord+ddgi_cell_offset(i),probes-vec3(1u));
   let stored=ddgi_probe_stored(probe_grid_coord,probes,cascade.scroll);
-  let color_at=vec2<f32>(ddgi_probe_color_pixel(stored,probes))+normal_texels;
-  let probe_irradiance=textureSampleLevel(dynamic_gi_probes,baked_sampler,color_at/size,layer,0.);
+  let base_pixel=vec2<f32>(ddgi_probe_color_pixel(stored,probes));
+  let probe_irradiance=textureSampleLevel(dynamic_gi_probes,baked_sampler,(base_pixel+normal_texels)/size,layer,0.);
+  var probe_sky=probe_irradiance.a;
+  if separate_sky {
+   probe_sky=textureSampleLevel(dynamic_gi_probes,baked_sampler,(base_pixel+sky_texels)/size,layer,0.).a;
+  }
   sum_irradiance+=weight*probe_irradiance.rgb;
-  sum_sky_visibility+=weight*probe_irradiance.a;
+  sum_sky_visibility+=weight*probe_sky;
   sum_weight+=weight;
+ }
+ if sum_weight>0. {
+  let horizon=mix(.5+.5*saturate(dot(sky_dir,plane_normal)),1.,saturate(sky_alpha));
+  sum_sky_visibility=min(sum_sky_visibility/horizon,sum_weight);
  }
  return DdgiCascadeLight(sum_irradiance,sum_sky_visibility,sum_weight);
 }
@@ -291,7 +337,7 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
 // own light and never from the sky's fallback. Any other receiver keeps its
 // fallback there. A `moving` receiver, on a moving instance, weighs dormant
 // probes too.
-fn dynamic_gi_irradiance(position:vec3<f32>,geometry_normal:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,viewer:f32,probe_hit:bool,moving:bool)->VolumeLight {
+fn dynamic_gi_irradiance_sky(position:vec3<f32>,geometry_normal:vec3<f32>,normal:vec3<f32>,sky_direction:vec3<f32>,sky_alpha:f32,view:vec3<f32>,viewer:f32,probe_hit:bool,moving:bool)->VolumeLight {
  var light=VolumeLight(vec3(0.),1.,0.);
  if (frame.flags&FRAME_DYNAMIC_GI)==0u {
   return light;
@@ -312,7 +358,7 @@ fn dynamic_gi_irradiance(position:vec3<f32>,geometry_normal:vec3<f32>,normal:vec
    continue;
   }
   reach+=(1.-reach)*share;
-  let lit=ddgi_cascade_light(layer,cells,position,geometry_normal,normal,view,viewer,moving);
+  let lit=ddgi_cascade_light(layer,cells,position,geometry_normal,normal,sky_direction,sky_alpha,view,viewer,moving);
   if lit.weight>0. {
    let take=left*share;
    irradiance+=lit.irradiance/lit.weight*take;
@@ -336,4 +382,7 @@ fn dynamic_gi_irradiance(position:vec3<f32>,geometry_normal:vec3<f32>,normal:vec
   return light;
  }
  return VolumeLight(irradiance/taken,sky_visibility/taken,taken);
+}
+fn dynamic_gi_irradiance(position:vec3<f32>,geometry_normal:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,viewer:f32,probe_hit:bool,moving:bool)->VolumeLight {
+ return dynamic_gi_irradiance_sky(position,geometry_normal,normal,normal,1.,view,viewer,probe_hit,moving);
 }

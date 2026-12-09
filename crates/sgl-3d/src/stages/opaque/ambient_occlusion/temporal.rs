@@ -50,10 +50,9 @@ pub(super) struct Temporal {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pipeline: wgpu::ComputePipeline,
     /// Fused denoise + temporal pipelines sharing `fused_groups`'s explicit
-    /// layout, without and with bent normals (`BENT_NORMALS`), each `[0]`
-    /// full-rate (Low / tiny), `[1]` packed checkerboard (Medium / High /
-    /// Ultra >= 16px).
-    fused_pipelines: [[wgpu::ComputePipeline; 2]; 2],
+    /// layout: `[0]` full-rate (Low / tiny), `[1]` packed checkerboard
+    /// (Medium / High / Ultra >= 16px).
+    fused_pipelines: [wgpu::ComputePipeline; 2],
     #[cfg(all(test, not(target_arch = "wasm32")))]
     groups: [CachedGroup; 2],
     fused_groups: [CachedGroup; 2],
@@ -181,11 +180,8 @@ impl Temporal {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        let make_fused = |label, checkerboard: bool, bent: bool| {
-            let constants = [
-                ("CHECKERBOARD", f64::from(u8::from(checkerboard))),
-                ("BENT_NORMALS", f64::from(u8::from(bent))),
-            ];
+        let make_fused = |label, checkerboard: bool| {
+            let constants = [("CHECKERBOARD", f64::from(u8::from(checkerboard)))];
             creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -199,18 +195,8 @@ impl Temporal {
             })
         };
         let fused = Creation::array([
-            Creation::array([
-                make_fused("AO fused denoise + temporal (full)", false, false),
-                make_fused("AO fused denoise + temporal (checkerboard)", true, false),
-            ]),
-            Creation::array([
-                make_fused("AO fused denoise + temporal (full, bent)", false, true),
-                make_fused(
-                    "AO fused denoise + temporal (checkerboard, bent)",
-                    true,
-                    true,
-                ),
-            ]),
+            make_fused("AO fused denoise + temporal (full)", false),
+            make_fused("AO fused denoise + temporal (checkerboard)", true),
         ]);
         let params = crate::counters::buffer(
             device,
@@ -306,7 +292,7 @@ impl Temporal {
             device,
             queue,
             &mut super::pass(encoder, timing),
-            (ao, Some(ao)),
+            (ao, ao),
             depth,
             motion,
             history,
@@ -317,8 +303,8 @@ impl Temporal {
     }
 
     /// Encodes fused spatial XeGTAO denoise + temporal accumulation directly
-    /// from `main_pass`'s packed `working` buffer and its bent normals where
-    /// it computed them (`bent`), eliminating the separate denoise pass and
+    /// from `main_pass`'s packed `working` buffer and its bent normals
+    /// (`bent`), eliminating the separate denoise pass and
     /// intermediate `output` texture roundtrip. A dispatch of the frame's
     /// `pass`, after `main_pass`'s.
     #[allow(clippy::too_many_arguments)]
@@ -328,7 +314,7 @@ impl Temporal {
         queue: &wgpu::Queue,
         pass: &mut wgpu::ComputePass<'_>,
         working: &wgpu::TextureView,
-        bent: Option<&wgpu::TextureView>,
+        bent: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         motion: &wgpu::TextureView,
         history: HistoryFrame,
@@ -355,7 +341,7 @@ impl Temporal {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pass: &mut wgpu::ComputePass<'_>,
-        (input, bent): (&wgpu::TextureView, Option<&wgpu::TextureView>),
+        (input, bent): (&wgpu::TextureView, &wgpu::TextureView),
         depth: &wgpu::TextureView,
         motion: &wgpu::TextureView,
         history: HistoryFrame,
@@ -412,11 +398,9 @@ impl Temporal {
         t.current = current;
         let (previous, kept) = (&t.history[1 - current], &t.history[current]);
         let checkerboard = super::use_checkerboard(size, quality);
-        // Without bent normals the pass reads none: `input` fills the binding.
-        let (bent_normals, bent) = bent.map_or((false, input), |bent| (true, bent));
         let (pipeline, cached, label) = if fused {
             (
-                &self.fused_pipelines[usize::from(bent_normals)][usize::from(checkerboard)],
+                &self.fused_pipelines[usize::from(checkerboard)],
                 &mut self.fused_groups[current],
                 "AO fused denoise + temporal accumulation",
             )

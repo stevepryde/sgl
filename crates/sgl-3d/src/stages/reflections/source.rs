@@ -39,6 +39,7 @@ pub(crate) static DEFERRED_GI: shading::Module = shading::Module {
         &shading::DYNAMIC_GI_SAMPLE,
         &shading::ENVIRONMENT,
         &shading::GBUFFER,
+        &shading::SPECULAR_LOBES,
         &shading::OCCLUSION,
         &shading::PBR,
     ],
@@ -47,7 +48,7 @@ pub(crate) static DEFERRED_GI: shading::Module = shading::Module {
 pub(crate) static DEFERRED_GI_NONE: shading::Module = shading::Module {
     name: "reflection_source_gi_none",
     source: sgl_post_fx::embed_wgsl!("source_gi_none.wgsl"),
-    deps: &[],
+    deps: &[&shading::GBUFFER],
 };
 /// Completion's and composition's program, with the deferred dynamic GI
 /// light where `deferred_gi`.

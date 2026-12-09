@@ -295,14 +295,24 @@ keeps its 16 sampled textures.
 Completion first takes the share of each surface's ambient light that
 its visibility, the lesser of its material's occlusion and the frame's
 ambient occlusion, hides out of the opaque colour (the diffuse share
-linearly, the multiple scattering by specular occlusion), and occludes the
-specular it adds by the same visibility; full visibility occludes
+by `occlusion_diffuse`, the multiple scattering by `occlusion_multiscatter`),
+and occludes the environment and probe specular it adds: whenever XeGTAO
+records a valid bent-normal cone (`ambient_occlusion.x < 1` and non-zero
+`.yzw`), screen-space occlusion intersects that visibility cone with each
+specular lobe's reflection cone through Filament ef1a133's
+`SpecularAO_Cones` and `sphericalCapsIntersection` (`shading/occlusion.wgsl`
+`specular_ao_cones`, Jimenez et al. 2016 Section 4.2), while non-directional
+material occlusion and volume sky visibility (and views without a bent
+normal: ambient occlusion off, probe captures, ray hits and blended
+surfaces) use `SpecularAO_Lagarde`, with GTAO's `f0` multi-bounce on the
+base lobe ([D-186](../decisions.md)); full visibility occludes
 nothing. Captures, ray hits and blended surfaces have no ambient
 occlusion: `shade_lit` occludes their ambient light and environment
 specular by their material's occlusion alone. Where the irradiance volume or the dynamic GI volume lights a surface, its sky
-visibility multiplies the visibility that specular occlusion takes, in
-completion and in lit shading's environment specular alike, so captures
-and ray hits take the sky's visibility alone
+visibility multiplies the non-directional visibility that specular occlusion
+takes on the sky's share alone, in completion, composition and lit shading's
+environment specular alike, so captures and ray hits take the sky's
+visibility alone
 ([Irradiance volume](../sgl3d-architecture.md#designs-that-span-stages)). A
 screen-space method traces the surface ([Surface](shared-contracts.md)),
 converted at its adapter, and returns premultiplied radiance and
@@ -359,7 +369,16 @@ the cost its BVH walk takes, every ray walking the static BVH where
 `Moving`'s rays walk it, any-hit, only up to a moving hit (#23's
 world-ray workload: the
 trace 2.2 times `Moving`'s on the portable path, 1.2 times on the
-hardware path). Both reaches write the same targets, shade a
+hardware path). Under `All`, a listed ray that misses every scene triangle
+up to `world.range` escaped the represented scene: `world_trace_ray` samples
+the reflection environment along the ray direction at sharp LOD (`0.0`),
+scaled by the receiver's `environment_scale`, and
+stores full coverage (`a = 1`) with ray length `world.range`, so virtual hit
+depth places the sky reflection at far distance for rotational reprojection
+and `compose_screen_space` does not attenuate escaped sky rays by coarse
+volume sky visibility ([D-186](../decisions.md)); `Moving` misses and
+static-blocked rays, untraced classification texels, retired tiles and
+out-of-footprint upsample reads keep `a = 0` and length `0`. Both reaches write the same targets, shade a
 hit through the one function and compose by the one formula.
 World-space rays are traced only where a tracing pixel needs one, as
 AMD FidelityFX SSSR traces its rays (SDK 1.1.4, c6efa6b,

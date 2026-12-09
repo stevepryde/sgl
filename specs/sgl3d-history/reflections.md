@@ -590,7 +590,8 @@ rejection repeats (R-16, R-29).
   which skip the stage), or `Settings::world_space_reflections` was Off, the stage's count is 0: its
   temporal pass stores this frame's resolve and its current variance, and its jitter and hashes
   restart. A `Moving` <-> `All` change, the hardware or portable path, and a Crystal <-> Velvet
-  switch restart nothing: earlier accumulation blends into the new configuration over about
+  switch restart nothing: earlier accumulation (including `Moving`'s `a = 0` misses vs `All`'s
+  `a = 1` resolved sky escapes at `world.range`, D-186) blends into the new configuration over about
   20 frames. A frame rendered again reads and writes the same halves.
 - **Raised by.** The view's reset, resizes, toggling SSR or world rays.
 - **Stays triggered while.** Nothing: it lasts one frame.
@@ -635,7 +636,9 @@ rejection repeats (R-16, R-29).
 #### R-30 Traced texels without a listed ray accumulate what their resolve borrows
 
 - **Rule.** The classification lists a ray only where the screen-space result leaves the
-  fallback a share above 0.001 and no receiver covers the pixel; every texel starts as a miss.
+  fallback a share above 0.001 and no receiver covers the pixel; every texel starts unresolved
+  (`a = 0`, length `0`), whereas listed rays that miss every scene triangle keep `a = 0` under
+  `Moving` and resolve sharp sky radiance (`a = 1`, length `world.range`) under `All` (D-186).
   The resolve gives neighbours without a ray no weight, so a texel without its own ray takes the
   rays of listed neighbours within its reconstruction reach, and writes 1e-5 where none has one;
   the temporal pass accumulates either as a valid sample wherever the lobe is traced, in the
@@ -660,7 +663,10 @@ rejection repeats (R-16, R-29).
   (`world_resolve`, `world_temporal`).
 - **Guard.** `confident_receivers_in_the_roughness_fade_still_trace_world_rays`
   (`sgl-3d/src/stages/reflections/world/tests.rs`: the gate lists rays wherever the screen-space
-  method leaves a share).
+  method leaves a share);
+  `an_elevated_road_above_below_deck_probes_reflects_a_uniform_open_sky`,
+  `a_covered_tunnel_darkens_sky_specular_while_all_resolves_its_open_portal`
+  (`tests/sgl-3d/tests/world_reflections.rs`).
 - **Status.** Rule.
 
 #### R-32 Tiles beyond a tile of any ray keep nothing

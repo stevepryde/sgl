@@ -35,6 +35,7 @@ pub(crate) struct Inputs<'a> {
     pub normal: &'a wgpu::TextureView,
     pub material: &'a wgpu::TextureView,
     pub f0: &'a wgpu::TextureView,
+    pub anisotropy: &'a wgpu::TextureView,
     pub motion: &'a wgpu::TextureView,
     pub source_id: &'a wgpu::TextureView,
     pub screen_space: &'a wgpu::TextureView,
@@ -426,7 +427,6 @@ impl WorldReflections {
             entry(0, sampled(wgpu::TextureSampleType::Depth)),
             entry(1, unfilterable),
             entry(2, unfilterable),
-            entry(3, unfilterable),
             entry(
                 4,
                 wgpu::BindingType::Buffer {
@@ -436,6 +436,7 @@ impl WorldReflections {
                 },
             ),
             entry(6, sampled(wgpu::TextureSampleType::Uint)),
+            entry(8, unfilterable),
             entry(9, sampled(wgpu::TextureSampleType::Uint)),
             entry(10, write(crate::shading::gbuffer::COLOR)),
             entry(11, write(crate::shading::gbuffer::COLOR)),
@@ -623,13 +624,18 @@ impl WorldReflections {
             PARAMS_RAYS,
             4,
         );
-        let traced: [_; 10] = joined(receivers.iter().cloned().chain([
+        let traced: [_; 10] = [
+            (0, view(input.depth)),
+            (1, view(input.normal)),
+            (2, view(input.material)),
+            (4, self.params.as_entire_binding()),
             (6, view(input.source_id)),
+            (8, view(input.anisotropy)),
             (9, view(&t.lists.rays)),
             (10, view(&t.indirect)),
             (11, view(&t.direction_pdf)),
             (12, view(&t.length)),
-        ]));
+        ];
         // The receivers with the surface depth, which the temporal pass
         // and the upsample bind.
         let surface: [_; 6] = joined(

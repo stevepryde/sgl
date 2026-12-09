@@ -7,8 +7,8 @@
 // (octahedral.wgsl), snorm8 each coordinate, x in bits 16..23, as
 // XeGTAO_EncodeVisibilityBentNormal keeps it in 8 bits an axis (D-178).
 // A coordinate is never snorm8's -128 (pack4x8snorm writes -127 to 127),
-// so 0x80 in x marks none: the sky, a degenerate sum, or a view that
-// computes none.
+// so 0x80 in x marks none: the sky, a degenerate sum, or `AMBIENT_VISIBILITY_OPEN`
+// when a view runs no ambient occlusion.
 const AMBIENT_VISIBILITY_NO_BENT:u32=0x800000u;
 // The word of full visibility with no bent normal, which a view that ran
 // no ambient occlusion binds.

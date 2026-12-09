@@ -572,7 +572,13 @@ the lattice's last on an axis for a receiver on or past its high face:
 the sample skips a probe that lights nothing, and a receiver on a lattice
 plane, or in the fade past a face, whose nearest probes are skipped takes
 its cell's others, as a receiver within the cell does
-([D-108](../decisions.md)). Each probe is classified,
+([D-108](../decisions.md)). Probes strictly behind the receiver's geometric
+tangent plane (`dot(probe_pos - position, plane_normal) < 0`) fade smoothly
+over `0.15` of the cascade's least spacing down to `2^-15` whenever open
+front-side probes carry a share of the cell, dropping below-deck probes on
+thin elevated structures under the `10^-5` fetch threshold while preserving
+behind-receiver room probes whole when front-side probes lie occluded beyond
+a nearby wall or inactive ([D-186](../decisions.md)). Each probe is classified,
 as RTXGI classifies its probes (practice only): one more than a quarter
 of whose fixed rays meet single-sided surfaces from behind, inside
 geometry or beyond a wall, is inactive, weighs nothing in the sample and
@@ -694,7 +700,10 @@ volume blend weight fades, so no seam shows there. Where a view defers
 the sample (`Effective::deferred_gi`: dynamic GI in effect, a volume in
 the scene and `DisabledLayers::deferred_gi` clear), the opaque lighting
 pass leaves it out at each fragment that no bake, chart or irradiance
-volume share lights and that is not moving: it writes the fragment's
+volume share lights, that is not moving, and whose clearcoat does not map
+its own normal (a clearcoat normal map occupies the G-buffer's second normal
+slot in place of the unmapped geometry normal, so those fragments sample
+inline): it writes the fragment's
 diffuse response under any coat to the ambient texel and marks the lit
 alpha negative. The reflection stage's completion then samples the
 volumes once for each such visible pixel, from the depth, the G-buffer's
@@ -746,13 +755,21 @@ depth moments do, at their fixed rate, from history the texel's estimator
 words hold in their spare half; a probe's first blend takes its turn's
 share whole, and a texel no ray contributes to keeps what it holds, 1 on
 a first blend. The sample blends it by the weights that blend the
-irradiance, and a receiver the volume lights takes it as its sky
-visibility a(n), by the volume's share, through the one path the
+irradiance: diffuse-only and probe-hit queries evaluate `a(n)` at the
+shading normal, while camera and inline lit surfaces evaluate sky-specular
+visibility along the primary specular lobe's roughness-weighted dominant
+reflection direction (`normalize(mix(lobe_dir, lobe_normal, alpha))`,
+clamped above the geometric tangent plane's horizon so grazing normal-mapped
+reflections never dip into below-plane ground texels) and normalize by the
+upper-half-space cosine horizon factor `mix(0.5 + 0.5 * saturate(dot(sky_dir, plane_normal)), 1.0, alpha)`
+([D-186](../decisions.md)). A receiver the volume lights takes that sky
+visibility by the volume's share, through the one path the
 irradiance volume's takes ([Irradiance
-volume](../sgl3d-architecture.md#designs-that-span-stages)): it multiplies the visibility from
+volume](../sgl3d-architecture.md#designs-that-span-stages)): it multiplies the non-directional visibility from
 which Lagarde's occlusion of the sky's share of environment specular is
-derived, in completion and in lit shading alike, and touches neither
-probe specular nor what a trace returned. The volume adds no specular
+derived, in completion, composition and lit shading alike, and touches neither
+probe specular nor what a trace returned (including `WorldSpaceReflections::All`
+sky escapes). The volume adds no specular
 term of its own. Recording it is SGL3D's own ([D-59](../decisions.md)):
 Wicked's DDGI adds a dominant-direction specular and leaves environment
 specular unoccluded (4323a33 `shadingHF.hlsli` 180–192), Bevy's volume

@@ -5,10 +5,12 @@
 // point its depth reconstructs, in their share, and the frame's ambient
 // (frame_ambient) in the share they leave, as surface_irradiance would have
 // lit it inline (rgb); and its sky visibility, the cascades' by their share
-// and 1 in the rest (a). Both are gathered along its mapped base normal
+// and 1 in the rest (a). Irradiance is gathered along its mapped base normal
 // turned toward XeGTAO's bent normal as far as ambient occlusion occludes
 // it (occlusion_bent_normal), so the light it takes is the light of the
 // directions left open to it; with no ambient occlusion, along the normal.
+// Sky visibility is gathered along the primary specular lobe's dominant
+// reflection direction (specular_dominant_sky_direction, #1049).
 // Completion multiplies the response the lit pass recorded by it
 // (gbuffer_deferred_ambient) in f32, with no target between them. A view
 // that defers none composes source_gi_none.wgsl.
@@ -30,17 +32,18 @@ override source_gi_light_enabled:bool=false;
 override source_gi_sky_enabled:bool=false;
 
 // The deferred light of the pixel `id` of `size` at device depth `z`, with
-// G-buffer `normals`, its ambient visibility texel `occlusion`
+// G-buffer `normals` and `material`, its ambient visibility texel `occlusion`
 // (ambient_visibility_decode) and anisotropy texel `anisotropy`, seen from
 // `camera`.
-fn source_deferred_light(id:vec2<u32>,size:vec2<u32>,z:f32,normals:vec4<f32>,occlusion:vec4<f32>,anisotropy:vec4<f32>,camera:SourceCamera)->vec4<f32> {
+fn source_deferred_light(id:vec2<u32>,size:vec2<u32>,z:f32,normals:vec4<f32>,material:GBufferMaterial,occlusion:vec4<f32>,anisotropy:vec4<f32>,camera:SourceCamera)->vec4<f32> {
  // The raster's own jittered inverse, so the point is the fragment's.
  let world=source_world(z,id,size,camera);
  let base=gbuffer_base_normal(normals);
  let geometry_normal=gbuffer_coat_normal(normals);
  let normal=occlusion_bent_normal(occlusion,base);
  let v=pbr_view(world,camera.eye.xyz,-camera.forward,(camera.flags&SOURCE_ORTHOGRAPHIC)==0u);
- let gi=dynamic_gi_irradiance(world,geometry_normal,normal,v,0.,false,false);
+ let sky=specular_dominant_sky_direction(base,geometry_normal,geometry_normal,v,material.roughness,material.coat,material.coat_roughness,gbuffer_anisotropy(anisotropy));
+ let gi=dynamic_gi_irradiance_sky(world,geometry_normal,normal,sky.xyz,sky.w,v,0.,false,false);
  let rest=1.-gi.share;
  var light=gi.light*gi.share;
  // Where the cascades take the whole of it, the frame's ambient takes none.

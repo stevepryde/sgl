@@ -128,9 +128,10 @@ The default small-radius fade, projected-normal 0.05 adjustment, pixel minimum
   denoiser sums bent normals under the visibility's own weights
   (`AddSample` over `AOTermType`) and normalizes them (`XeGTAO_Output`),
   0 staying 0. Skipped checkerboard pixels take their cardinal-only weights'
-  sum. A view that does not defer its dynamic GI sample, the bent normal's
-  only reader, compiles the main and temporal passes without it
-  (`BENT_NORMALS`), binds a 1×1 stand-in and keeps no bent normal (D-178).
+  sum. Source completion and composition read the bent normal for cone-based
+  specular occlusion (`SpecularAO_Cones`, D-186) and deferred dynamic GI
+  irradiance (`source_gi.wgsl`, D-178), so every view running ambient occlusion
+  computes and accumulates bent normals.
 - Generated normals and debug visualizations are not enabled configurations;
   no replacement AO algorithm is introduced.
 
@@ -257,8 +258,7 @@ frame or more (`a_still_receiver_follows_one_step_of_visibility_at_the_accumulat
 In production, fusing denoise into `resolve_from_working` drops the intermediate
 4 B/px denoised target, and AO's own targets take 28 B/px under the
 checkerboard (Medium, High, Ultra: 2 B/px each of working word and bent
-normal, 24 of history) and 32 at full rate (Low), 26 and 28 without bent
-normals; tests that also allocate the standalone `denoise` output add 4. Stationary pixels
+normal, 24 of history) and 32 at full rate (Low); tests that also allocate the standalone `denoise` output add 4. Stationary pixels
 (`f == (0, 0)`) take a single-tap reprojection fast path, and depth+chart and
 visibility reads issue back-to-back to overlap DRAM latency. Under checkerboard
 evaluation, a zero-curvature 4-neighbor contrast (`((s00+s22)-(s20+s02))^2 / 4`

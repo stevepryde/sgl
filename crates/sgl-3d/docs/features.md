@@ -474,9 +474,12 @@ them through unrefracted. A probe captured on an
   from the frame's and the scene's lights, emitters and the sky, shadowed
   by rays where the lights cast shadows, on static surfaces without a bake
   and on moving instances in place of their ambient cubes and the frame's
-  ambient, fading out over one spacing past the volume. The probes also
-  record how much sky they see, which darkens the sky's share of those
-  surfaces' environment specular in shade and enclosed spaces. A new volume
+  ambient, fading out over one spacing past the volume. Probes strictly behind
+  a surface's geometric tangent plane are suppressed when open front-side
+  probes exist in its cell, and the probes record directional sky visibility
+  evaluated along each surface's reflection lobe to darken the sky's share of
+  unresolved environment specular in shade and enclosed spaces without
+  bleeding below-deck probes onto thin elevated roads. A new volume
   starts its probes over a few frames, nearest the camera first; one given
   again at another origin scrolls by whole spacings to the nearest points of
   its lattice, keeping the probes that stay, and its fade to the next volume
@@ -528,8 +531,9 @@ Environment and probe specular always apply. On top of them:
   surface where screen-space reflections miss, through a software BVH or,
   with hardware ray tracing, the scene's acceleration structures. They
   reach moving objects (`Moving`), or everything (`All`), which shows
-  static surfaces as they stand rather than as their probes recorded them
-  and is meant for hardware ray tracing.
+  static surfaces as they stand rather than as their probes recorded them,
+  resolves escaped full-scene rays directly against the sharp reflection
+  environment, and is meant for hardware ray tracing.
 - **Hardware ray tracing** (opt-in): on a device with ray queries and with
   `Settings::hardware_ray_tracing` on, world-space reflections' rays, the
   dynamic GI volume's and ray-traced shadows' trace the scene's
@@ -584,8 +588,9 @@ every one as a job for the game's worker threads
 - **Ambient occlusion**: XeGTAO after opaque shading, which occludes ambient
   light (its diffuse share, less on a bright surface, whose neighbours
   bounce light into its creases; and the specular multiple scattering a rough
-  metal reflects most of) and environment and probe reflections, and the
-  volumes' sky visibility occludes the sky's reflection beyond its reach;
+  metal reflects most of) and directionally occludes environment and probe
+  reflections against XeGTAO's bent-normal cone, while the volumes' sky
+  visibility occludes unresolved sky reflections beyond its reach;
   turning it on draws no geometry again. Spatial and AO-owned temporal filtering run
   before lighting composition in every antialiasing mode; depth motion keeps
   moving receivers eligible for history, and a still surface follows an

@@ -224,9 +224,11 @@ crates/sgl-3d/src/LICENSE-filament.txt
 
 Filament, https://github.com/google/filament
 Revision ef1a133d6777299ad971a0f9612adf4aad281f46, LICENSE (Apache-2.0). SGL3D ports normalFiltering
-(shaders/src/surface_shading_lit.fs) and its material defaults into pbr.wgsl, and
-SpecularAO_Lagarde and gtaoMultiBounce (shaders/src/surface_ambient_occlusion.fs)
-with their desktop defaults into specular_lobes.wgsl, AgxToneMapper
+(shaders/src/surface_shading_lit.fs) and its material defaults into pbr.wgsl,
+SpecularAO_Lagarde, SpecularAO_Cones, sphericalCapsIntersection and
+gtaoMultiBounce (shaders/src/surface_ambient_occlusion.fs) with acosFast and
+acosFastPositive (shaders/src/common_math.glsl) and their desktop defaults into
+occlusion.wgsl, AgxToneMapper
 (filament/src/ToneMapper.cpp) with the sRGB and Rec. 2020 conversions
 (filament/src/ColorSpaceUtils.h) into tone_map.wgsl, F_SchlickIridescence,
 iorToF0, f0ToIor, evaluateIridescenceSensitivity, F_Iridescence and

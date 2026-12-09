@@ -572,11 +572,19 @@ fn a_probe_at_the_receiver_weighs_as_one_in_its_tangent_plane() {
             "facing {}: {on:?}, {beside:?}",
             receiver.normal
         );
-        assert!(
-            beside.light > 0.05 && beside.light < 0.95,
-            "facing {}: both probes weigh, yet the receiver took {beside:?}",
-            receiver.normal
-        );
+        if receiver.normal.y > 0. || receiver.normal.z > 0. {
+            assert!(
+                beside.light > 0.05 && beside.light < 0.95,
+                "facing {}: both probes lie on or before the tangent plane, yet the receiver took {beside:?}",
+                receiver.normal
+            );
+        } else {
+            assert!(
+                beside.light > 0.999,
+                "facing {}: the probe behind the tangent plane still weighed in {beside:?}",
+                receiver.normal
+            );
+        }
         assert!(
             (on.light - beside.light).abs() <= 1e-5 && (on.sky - SKY).abs() <= 1e-5,
             "facing {}: the receiver took {on:?} with the probe on it and {beside:?} with the \

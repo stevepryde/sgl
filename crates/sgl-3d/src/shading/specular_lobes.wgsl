@@ -27,6 +27,10 @@ const SPECULAR_COAT:u32=1u;
 fn specular_nv(normal:vec3<f32>,view:vec3<f32>)->f32 {
  return max(dot(normal,view),0.);
 }
+fn specular_coat_direction(coat_normal:vec3<f32>,view:vec3<f32>,coat_roughness:f32)->vec3<f32> {
+ let coat_mirror=reflect(-view,coat_normal);
+ return normalize(mix(coat_mirror,coat_normal,pow(coat_roughness,4.)));
+}
 // The base lobe and the coat's (no response without a coat) of a surface
 // seen along `view`, its base reflecting `f0` at normal and `f90` at
 // grazing incidence. `base_dfg` is the DFG table at the base's
@@ -44,9 +48,40 @@ fn specular_lobes(normal:vec3<f32>,coat_normal:vec3<f32>,view:vec3<f32>,f0:vec3<
   coat_dfg=lookup_dfg(tables,filtering,coat_nv,coat_roughness);
  }
  let coat_response=pbr_split_sum(vec3(.04),1.,coat_dfg)*coat;
- let coat_mirror=reflect(-view,coat_normal);
- let coat_direction=normalize(mix(coat_mirror,coat_normal,pow(coat_roughness,4.)));
+ let coat_direction=specular_coat_direction(coat_normal,view,coat_roughness);
  return array(SpecularLobe(base_response,base_direction,roughness,nv),SpecularLobe(coat_response,coat_direction,coat_roughness,coat_nv));
+}
+// The dominant reflection direction along which a surface's primary specular
+// lobe gathers sky visibility (xyz) and its alpha roughness (w): the lobe's
+// reflection direction bent toward its normal by alpha roughness, clamped to
+// the geometric tangent plane's horizon so grazing normal-mapped reflections
+// never dip into below-plane ground texels of a DDGI probe (#1049).
+fn specular_dominant_sky_direction(normal:vec3<f32>,coat_normal:vec3<f32>,geometry_normal:vec3<f32>,view:vec3<f32>,roughness:f32,coat:f32,coat_roughness:f32,anisotropy:vec4<f32>)->vec4<f32> {
+ let coated=coat>0. && dot(coat_normal,coat_normal)>1e-12;
+ let lobe_normal=select(normal,coat_normal,coated);
+ let lobe_roughness=select(roughness,coat_roughness,coated);
+ var lobe_direction:vec3<f32>;
+ if coated {
+  lobe_direction=specular_coat_direction(lobe_normal,view,lobe_roughness);
+ } else {
+  lobe_direction=pbr_anisotropy_reflection(lobe_normal,view,anisotropy,lobe_roughness);
+ }
+ let alpha=saturate(lobe_roughness*lobe_roughness);
+ let mixed=mix(lobe_direction,lobe_normal,alpha);
+ var direction=lobe_normal;
+ if dot(mixed,mixed)>1e-12 {
+  direction=normalize(mixed);
+ }
+ var plane=lobe_normal;
+ if dot(geometry_normal,geometry_normal)>1e-12 {
+  plane=normalize(geometry_normal);
+ }
+ let below=dot(direction,plane);
+ if below<0. {
+  let projected=direction-plane*below;
+  direction=select(plane,normalize(projected),dot(projected,projected)>1e-12);
+ }
+ return vec4(direction,alpha);
 }
 // The lobe a screen-space method traces: the coat of a coated surface, else
 // the base. The G-buffer's traced normal and roughness

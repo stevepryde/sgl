@@ -7,8 +7,7 @@ Part of the [SGL3D temporal history register](../sgl3d-history.md).
 Ambient occlusion keeps a temporal history at the render size: accumulated visibility and bent
 normal in one `R32Uint` word (16-bit visibility, octahedral bent normal in 8 bits an axis,
 `shading/ambient_visibility.wgsl`; the normal taking the visibility's taps and weights, a blend
-of at least 1/8 (AO-12), then normalized; none in a view that does not defer its dynamic GI
-sample, [D-178](../decisions.md)), a sample count of at most 32, the receiver's linear depth and two anti-lag statistics of the pixels about it
+of at least 1/8 (AO-12), then normalized; [D-178](../decisions.md), [D-186](../decisions.md)), a sample count of at most 32, the receiver's linear depth and two anti-lag statistics of the pixels about it
 (`fast` and `deviation`, packed with `count` into one `R32Uint`, AO-11, [D-156](../decisions.md)),
 after DiligentFX's SSAO temporal accumulation over XeGTAO's spatially denoised result.
 It reprojects with the G-buffer's motion and tests depth with the receiver's depth motion, so a

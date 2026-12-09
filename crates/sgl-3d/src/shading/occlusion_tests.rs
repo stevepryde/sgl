@@ -345,3 +345,77 @@ fn the_bent_normal_turns_the_normal_as_far_as_it_is_occluded() {
         }
     }
 }
+
+// Plausible defects (#1049): cone-based specular occlusion ignoring XeGTAO's
+// bent-normal direction (darkening reflections aimed into the open visibility
+// cone as much as those aimed into the occluder), dividing 0/0 to NaN at zero
+// roughness, raising full visibility above 1 through the multi-bounce fit,
+// failing to fall back to Lagarde's scalar occlusion when no bent normal is
+// recorded, or letting smooth-metal cone clamp (alpha <= 0.01) leak sky
+// reflections when non-directional material or volume sky visibility is 0.
+#[test]
+fn cone_specular_occlusion_follows_the_bent_normal_cone() {
+    let Some(rows) = observe(
+        &[[0.; 4]],
+        r#" let bent=normalize(vec3(.70710677,0.,.70710677));
+ let ao_texel=vec4(.5,bent);
+ let toward_open=SpecularLobe(vec3(1.),bent,.35,.7);
+ let toward_occluder=SpecularLobe(vec3(1.),normalize(vec3(-.70710677,0.,.70710677)),.35,.7);
+ let mirror_lobe=SpecularLobe(vec3(1.),vec3(-.70710677,0.,.70710677),0.,.7);
+ let f0_dielectric=vec3(.04);
+ let f0_metal=vec3(1.);
+ // 0: dielectric base lobe aimed into open cone vs into occluder.
+ result[0]=vec4(
+  occlusion_environment_bent(toward_open,false,vec3(0.),vec3(1.),1.,ao_texel,1.,f0_dielectric).x,
+  occlusion_environment_bent(toward_occluder,false,vec3(0.),vec3(1.),1.,ao_texel,1.,f0_dielectric).x,
+  occlusion_environment_bent(toward_open,true,vec3(0.),vec3(1.),1.,ao_texel,1.,f0_metal).x,
+  occlusion_environment_bent(toward_occluder,true,vec3(0.),vec3(1.),1.,ao_texel,1.,f0_metal).x,
+ );
+ // 1: metal multi-bounce aimed into open cone vs into occluder, and mirror NaN/clamp checks.
+ result[1]=vec4(
+  occlusion_environment_bent(toward_open,false,vec3(0.),vec3(1.),1.,ao_texel,1.,f0_metal).x,
+  occlusion_environment_bent(toward_occluder,false,vec3(0.),vec3(1.),1.,ao_texel,1.,f0_metal).x,
+  specular_ao_cones(bent,.5,0.,mirror_lobe.direction),
+  occlusion_environment_bent(mirror_lobe,false,vec3(0.),vec3(1.),1.,ao_texel,0.,f0_metal).x,
+ );
+ // 2: fallback to Lagarde when bent normal is absent or visibility is open, and material AO = 0.
+ let no_bent=vec4(.5,0.,0.,0.);
+ result[2]=vec4(
+  occlusion_environment_bent(toward_open,false,vec3(0.),vec3(1.),1.,no_bent,1.,f0_dielectric).x,
+  specular_occlusion(toward_open.nv,toward_open.roughness,false,.5,f0_dielectric).x,
+  occlusion_environment_bent(mirror_lobe,false,vec3(0.),vec3(1.),0.,ao_texel,1.,f0_metal).x,
+  occlusion_environment_bent(toward_open,false,vec3(0.),vec3(1.),1.,vec4(1.,0.,0.,0.),1.,f0_metal).x,
+ );"#,
+        3,
+    ) else {
+        return;
+    };
+    let [open_dielectric, occ_dielectric, open_coat, occ_coat] = rows[0];
+    assert!(
+        (open_dielectric - 1.).abs() <= 1e-5 && (open_coat - 1.).abs() <= 1e-5,
+        "a narrow lobe aimed down the open 45-degree bent-normal cone must stay unoccluded: {:?}",
+        rows[0]
+    );
+    assert!(
+        occ_dielectric < 0.05 && occ_coat < 0.05,
+        "a lobe aimed 90 degrees away into the occluded half-space must be occluded: {:?}",
+        rows[0]
+    );
+    let [open_metal, occ_metal, mirror_cone, mirror_closed_sky] = rows[1];
+    assert!(
+        (open_metal - 1.).abs() <= 1e-5 && occ_metal < 0.1,
+        "white metal cone occlusion must preserve open directions without exceeding 1 and darken occluded ones: {:?}",
+        rows[1]
+    );
+    assert!(
+        mirror_cone == 1. && mirror_closed_sky == 0.,
+        "zero-roughness cone AO must be finite 1 while closed sky_visibility=0 still darkens smooth metal to 0: {:?}",
+        rows[1]
+    );
+    let [fallback_bent, lagarde, material_zero, full_open] = rows[2];
+    assert!(
+        (fallback_bent - lagarde).abs() <= 1e-6 && material_zero == 0. && full_open == 1.,
+        "missing bent normal must match Lagarde and zero material AO must darken smooth metal: {:?}",
+        rows[2]
+    );
+}

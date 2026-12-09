@@ -13,8 +13,9 @@
 //! Where `Effective::deferred_gi` holds, a static surface the dynamic GI
 //! cascades light records its response to their light in its place, which
 //! source completion lights by sampling the cascades once a visible pixel
-//! (D-169, D-178), and ambient occlusion computes its bent normals, which
-//! that sample alone reads.
+//! (D-169, D-178). Ambient occlusion computes its bent normals in every view
+//! where it runs, feeding both cone specular occlusion (`SpecularAO_Cones`,
+//! D-186) in source completion/composition and deferred dynamic GI.
 //!
 //! The renderer encodes it in the stage order's named parts: the depth
 //! (`encode_gbuffer`), per phase of the camera's draw list, which leaves
@@ -172,7 +173,7 @@ impl Opaque {
             &mut pass,
             &targets.normal,
             &ctx.views.camera.view.uniform,
-            (settings.quality, ctx.effective.deferred_gi),
+            settings.quality,
             settings.radius,
             ctx.history.frames,
         );

@@ -95,10 +95,8 @@ struct Targets {
     checkerboard: bool,
     working: wgpu::TextureView,
     /// `main_pass`'s world-space bent normals beside `working`
-    /// (`pack_bent` in working.wgsl), where it computes them; a 1×1
-    /// stand-in it does not write where it computes none.
+    /// (`pack_bent` in working.wgsl).
     bent: wgpu::TextureView,
-    bent_normals: bool,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     output: wgpu::TextureView,
 }
@@ -110,11 +108,11 @@ pub(crate) struct AmbientOcclusion {
     prefilter: wgpu::ComputePipeline,
     prefilter_mip4: wgpu::ComputePipeline,
     /// Specialized `main_pass` pipelines sharing `groups[2]`'s explicit
-    /// layout, without and with bent normals (`BENT_NORMALS`), each
+    /// layout:
     /// `[0]` full-rate with hardware sampler (Low, >= 16px),
     /// `[1]` lockstep checkerboard with packed pairs (Medium/High/Ultra, >= 16px),
     /// `[2]` full-rate with bounded integer mip loads (tiny < 16px targets).
-    main: [[wgpu::ComputePipeline; 3]; 2],
+    main: [wgpu::ComputePipeline; 3],
     #[cfg(all(test, not(target_arch = "wasm32")))]
     denoise: wgpu::ComputePipeline,
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -160,7 +158,7 @@ impl AmbientOcclusion {
             queue,
             pass,
             &targets.working,
-            targets.bent_normals.then_some(&targets.bent),
+            &targets.bent,
             depth,
             motion,
             history,
@@ -296,11 +294,10 @@ impl AmbientOcclusion {
                 cache: None,
             })
         };
-        let main_pipeline = |label, use_sampler: bool, checkerboard: bool, bent: bool| {
+        let main_pipeline = |label, use_sampler: bool, checkerboard: bool| {
             let constants = [
                 ("USE_SAMPLER", f64::from(u8::from(use_sampler))),
                 ("CHECKERBOARD", f64::from(u8::from(checkerboard))),
-                ("BENT_NORMALS", f64::from(u8::from(bent))),
             ];
             creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
@@ -316,13 +313,11 @@ impl AmbientOcclusion {
         };
         let pipelines =
             Creation::array([pipeline(PREFILTER_ENTRY), pipeline(PREFILTER_MIP4_ENTRY)]);
-        let main_pipelines = Creation::array([false, true].map(|bent| {
-            Creation::array([
-                main_pipeline("main_pass (full)", true, false, bent),
-                main_pipeline("main_pass (checkerboard)", true, true, bent),
-                main_pipeline("main_pass (tiny)", false, false, bent),
-            ])
-        }));
+        let main_pipelines = Creation::array([
+            main_pipeline("main_pass (full)", true, false),
+            main_pipeline("main_pass (checkerboard)", true, true),
+            main_pipeline("main_pass (tiny)", false, false),
+        ]);
         let point_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("XeGTAO depth point sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -486,7 +481,7 @@ impl AmbientOcclusion {
             &mut pass,
             normals,
             view,
-            (quality, true),
+            quality,
             radius,
             noise_index,
         );
@@ -563,11 +558,10 @@ impl AmbientOcclusion {
         );
     }
 
-    /// XeGTAO's horizon integration and denoise over the depth pyramid this
-    /// frame built (`encode_depth_pyramid`, at the same `radius`) and
-    /// `normals`, seen by `view`, with its bent normals where `bent_normals`
-    /// holds: where the view defers its dynamic GI sample, which alone
-    /// reads them. Into the frame's `pass`, after the pyramid's dispatches.
+    /// XeGTAO's horizon integration over the depth pyramid this frame built
+    /// (`encode_depth_pyramid`, at the same `radius`) and `normals`, seen by
+    /// `view`, with its world-space bent normals (D-186). Into the frame's
+    /// `pass`, after the pyramid's dispatches.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_visibility(
         &mut self,
@@ -576,7 +570,7 @@ impl AmbientOcclusion {
         pass: &mut wgpu::ComputePass<'_>,
         normals: &wgpu::TextureView,
         view: &ViewUniform,
-        (quality, bent_normals): (AmbientOcclusionQuality, bool),
+        quality: AmbientOcclusionQuality,
         radius: f32,
         noise_index: u32,
     ) -> &wgpu::TextureView {
@@ -586,11 +580,12 @@ impl AmbientOcclusion {
             .expect("the frame built the depth pyramid");
         let size = pyramid.size;
         let checkerboard = use_checkerboard(size, quality);
-        if self.targets.as_ref().is_none_or(|targets| {
-            (targets.size, targets.checkerboard, targets.bent_normals)
-                != (size, checkerboard, bent_normals)
-        }) {
-            self.targets = Some(Targets::new(device, size, checkerboard, bent_normals));
+        if self
+            .targets
+            .as_ref()
+            .is_none_or(|targets| (targets.size, targets.checkerboard) != (size, checkerboard))
+        {
+            self.targets = Some(Targets::new(device, size, checkerboard));
         }
         let targets = self.targets.as_ref().unwrap();
         let params = params(size, view, quality, radius, noise_index);
@@ -621,12 +616,7 @@ impl AmbientOcclusion {
         } else {
             [size[0].div_ceil(8), size[1].div_ceil(8)]
         };
-        dispatch(
-            pass,
-            &self.main[usize::from(bent_normals)][main_index],
-            group,
-            workgroups,
-        );
+        dispatch(pass, &self.main[main_index], group, workgroups);
         &targets.working
     }
 }
@@ -845,9 +835,8 @@ impl Pyramid {
 }
 impl Targets {
     /// The targets of a frame of `size`: `working` and `bent` a pair a texel
-    /// under the `checkerboard`, which writes `0..width.div_ceil(2)`, and
-    /// `bent` a stand-in without `bent_normals`.
-    fn new(device: &wgpu::Device, size: [u32; 2], checkerboard: bool, bent_normals: bool) -> Self {
+    /// under the `checkerboard`, which writes `0..width.div_ceil(2)`.
+    fn new(device: &wgpu::Device, size: [u32; 2], checkerboard: bool) -> Self {
         let make = |label, extent| {
             make_texture(device, label, extent, wgpu::TextureFormat::R32Uint, 1)
                 .create_view(&Default::default())
@@ -861,11 +850,7 @@ impl Targets {
             size,
             checkerboard,
             working: make("XeGTAO packed working visibility", working),
-            bent: make(
-                "XeGTAO working bent normals",
-                if bent_normals { working } else { [1, 1] },
-            ),
-            bent_normals,
+            bent: make("XeGTAO working bent normals", working),
             #[cfg(all(test, not(target_arch = "wasm32")))]
             output: make("XeGTAO visibility", size),
         }
