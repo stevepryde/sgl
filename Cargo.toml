@@ -81,6 +81,7 @@ glam = "0.33.2"
 gltf = "1.4"
 ktx2 = "0.5"
 objc2 = "0.6.4"
+objc2-foundation = { version = "0.3.2", default-features = false }
 objc2-game-controller = { version = "0.3.2", default-features = false }
 rustc-hash = "1.1"
 ruzstd = { version = "0.8", default-features = false }

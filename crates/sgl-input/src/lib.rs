@@ -2,8 +2,12 @@
 //! bindings, active-player selection and menu behavior.
 //!
 //! Construct and poll on the window's main thread. macOS uses Apple's Game
-//! Controller framework; other targets use Gilrs. See the `controllers` example.
+//! Controller framework; other targets use Gilrs. Rumble goes through Core
+//! Haptics on macOS, Gilrs force feedback on Windows and Linux, and the
+//! Gamepad API's vibration actuator in the browser. See the `controllers`
+//! example.
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -14,6 +18,8 @@ use macos::Backend;
 mod portable;
 #[cfg(not(target_os = "macos"))]
 use portable::Backend;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GamepadId(pub(crate) usize);
@@ -100,6 +106,55 @@ impl Gamepad {
     }
 }
 
+/// A dual-motor rumble for [`Gamepads::set_rumble`].
+///
+/// `strong` drives the low-frequency motor (the left handle on most
+/// controllers) and `weak` the high-frequency one (the right handle), each
+/// `0.0..=1.0`: out-of-range magnitudes clamp and non-finite ones read `0.0`.
+/// A zero duration, or both magnitudes at `0.0`, stops the rumble. A duration
+/// above [`Rumble::MAX_DURATION`] plays for that long; send it again to go on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rumble {
+    pub strong: f32,
+    pub weak: f32,
+    pub duration: Duration,
+}
+impl Rumble {
+    /// Stops a controller's rumble.
+    pub const STOP: Self = Self::new(0.0, 0.0, Duration::ZERO);
+    /// The longest one rumble plays, so a game that stalls cannot leave a
+    /// controller shaking.
+    pub const MAX_DURATION: Duration = Duration::from_secs(5);
+
+    #[must_use]
+    pub const fn new(strong: f32, weak: f32, duration: Duration) -> Self {
+        Self {
+            strong,
+            weak,
+            duration,
+        }
+    }
+
+    /// What a backend plays, or `None` to stop.
+    fn drive(self) -> Option<Drive> {
+        let drive = Drive {
+            strong: sanitize_trigger(self.strong),
+            weak: sanitize_trigger(self.weak),
+            duration: self.duration.min(Self::MAX_DURATION),
+        };
+        (!drive.duration.is_zero() && (drive.strong > 0.0 || drive.weak > 0.0)).then_some(drive)
+    }
+}
+
+/// A rumble to play: magnitudes in `0.0..=1.0` with at least one above zero,
+/// for a duration above zero and at most [`Rumble::MAX_DURATION`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Drive {
+    pub(crate) strong: f32,
+    pub(crate) weak: f32,
+    pub(crate) duration: Duration,
+}
+
 fn button_bit(button: Button) -> u32 {
     1 << button as u32
 }
@@ -120,8 +175,8 @@ pub(crate) fn sanitize_stick(value: f32) -> f32 {
     }
 }
 
-/// Clamp analog trigger readings to `0.0..=1.0`, replacing non-finite values
-/// with `0.0` (released).
+/// Clamp analog trigger readings (and rumble magnitudes) to `0.0..=1.0`,
+/// replacing non-finite values with `0.0` (released).
 pub(crate) fn sanitize_trigger(value: f32) -> f32 {
     if value.is_finite() {
         let clamped = value.clamp(0.0, 1.0);
@@ -210,6 +265,14 @@ impl Gamepads {
         self.backend.poll(&mut self.updates);
         self.state.drain(&mut self.updates, &mut self.events);
         &self.events
+    }
+    /// Play `rumble` on a connected controller in place of any rumble it is
+    /// playing, or stop it with [`Rumble::STOP`]. Returns `false`, doing
+    /// nothing, when `id` is not connected or the controller or platform has
+    /// no rumble. A rumble ends by itself after its duration, when its
+    /// controller disconnects, and when this owner drops.
+    pub fn set_rumble(&mut self, id: GamepadId, rumble: Rumble) -> bool {
+        self.state.pads.contains_key(&id) && self.backend.set_rumble(id, rumble.drive())
     }
     #[must_use]
     pub fn gamepad(&self, id: GamepadId) -> Option<&Gamepad> {
@@ -426,6 +489,45 @@ mod tests {
             state.pads[&new_id].value(Axis::RightTrigger).to_bits(),
             0.0_f32.to_bits()
         );
+    }
+
+    /// #1070: what a backend is asked to play. Magnitudes clamp to
+    /// `0.0..=1.0` and non-finite ones read `0.0`; the duration is capped at
+    /// five seconds; a zero duration or no magnitude above zero is a stop.
+    #[test]
+    fn a_rumble_is_sanitized_and_bounded_before_it_plays() {
+        let second = Duration::from_secs(1);
+        let played = |strong, weak, duration| {
+            Rumble::new(strong, weak, duration)
+                .drive()
+                .map(|drive| (drive.strong, drive.weak, drive.duration))
+        };
+        assert_eq!(played(0.75, 0.25, second), Some((0.75, 0.25, second)));
+        assert_eq!(played(1.5, -0.5, second), Some((1.0, 0.0, second)));
+        assert_eq!(played(f32::NAN, 0.5, second), Some((0.0, 0.5, second)));
+        assert_eq!(played(0.5, f32::INFINITY, second), Some((0.5, 0.0, second)));
+        assert_eq!(
+            played(0.0, f32::MIN_POSITIVE, Duration::from_nanos(1)),
+            Some((0.0, f32::MIN_POSITIVE, Duration::from_nanos(1)))
+        );
+        for long in [Duration::from_secs(6), Duration::MAX] {
+            assert_eq!(
+                played(1.0, 1.0, long),
+                Some((1.0, 1.0, Duration::from_secs(5)))
+            );
+        }
+
+        assert_eq!(Rumble::STOP.drive(), None);
+        assert_eq!(Rumble::default().drive(), None);
+        assert_eq!(played(1.0, 1.0, Duration::ZERO), None);
+        for (strong, weak) in [
+            (0.0, 0.0),
+            (-0.0, -1.0),
+            (f32::NAN, f32::NAN),
+            (f32::NEG_INFINITY, f32::INFINITY),
+        ] {
+            assert_eq!(played(strong, weak, second), None, "{strong} {weak}");
+        }
     }
 
     const BUTTONS: [Button; 17] = [

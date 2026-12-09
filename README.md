@@ -76,7 +76,7 @@ and rendering settings.
 | [sgl-core](crates/sgl-core/README.md) | Fixed-step time, grids, hashing, seeded RNG, animation, and math |
 | [sgl-physics](crates/sgl-physics/README.md) | Kinematic physics in 2D and 3D: box bodies, worlds, queries, and a mover |
 | [sgl-net](crates/sgl-net/README.md) | Opaque-payload UDP, WebSocket, memory, and simulated transports |
-| [sgl-input](crates/sgl-input/README.md) | Controller discovery, events, and held state |
+| [sgl-input](crates/sgl-input/README.md) | Controller discovery, events, held state, and rumble |
 | [sgl-2d](crates/sgl-2d/README.md) | Sprite and logical-canvas rendering, assets, text, lighting, and immediate UI; also HUDs over 3D |
 | [sgl-audio](crates/sgl-audio/README.md) | Deterministic 3D spatialization and safe stereo-panned audio playback |
 | [sgl-3d](crates/sgl-3d/docs/README.md) | PBR scenes, glTF assets, lighting, shadows, reflections, post-processing, and GPU diagnostics |

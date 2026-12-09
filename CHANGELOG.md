@@ -15,6 +15,7 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-input` adds controller rumble (#1070): `Gamepads::set_rumble(id, Rumble::new(strong, weak, duration)) -> bool` plays a dual-motor rumble on macOS, Windows, Linux and the browser, `Rumble::STOP` stops it, and durations cap at `Rumble::MAX_DURATION` (5 s). No game-code changes are needed.
 - `sgl-input` `Gamepads::poll` (#1069): returns `&[Event]`, valid until the next poll, instead of `Vec<Event>`, and reuses its buffers. Iterate with `for &event in pads.poll()`; copy the slice (`.to_vec()`) to keep events past the next poll.
 - `sgl-2d` `ui::Slider` / `UiFrame::slider` (#1071): adds a horizontal slider widget with pointer capture (`Ui::pointer_captured`), optional step snapping, clipped label/value display, keyboard `Left`/`Right`/`Home`/`End` navigation, and disabled focusability for `tooltip_for`. No game-code changes are needed.
 - `sgl-audio` clips, buses, pitch and muffling (#1048, #1047, #1044): `AudioEngine::load_clip` now returns a stable `ClipId`, and `EmitterState::clip` and `play_oneshot`'s `clip` take it instead of a name (`EmitterState` is now `Copy`). Adds `Bus` with `set_bus_volume`/`set_bus_muted`/`set_bus_paused`, `play_oneshot_with(clip, Oneshot)`, `clip_id`, `retain_emitters_by`, `emitter_cutoff_hz`, `doppler_pitch`, `lowpass_cutoff_hz`, and `EmitterState` fields `bus`, `pitch`, `start_phase`, `occlusion` and `air_absorption`. Keep each `load_clip` result and pass it where the name went (`clip_id(name)` finds a loaded one); add `..EmitterState::default()` to struct literals.

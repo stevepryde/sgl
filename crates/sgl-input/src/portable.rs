@@ -1,8 +1,14 @@
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 use gilrs::ev::filter::{Filter, axis_dpad_to_button};
+#[cfg(not(target_arch = "wasm32"))]
+use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
 
-use crate::{Axis, Button, Event, EventType, GamepadId, Update, sanitize_stick, sanitize_trigger};
+use crate::{
+    Axis, Button, Drive, Event, EventType, GamepadId, Update, sanitize_stick, sanitize_trigger,
+};
 
 /// Gilrs buttons SGL reports, and their SGL names.
 const BUTTONS: [(gilrs::Button, Button); 17] = [
@@ -53,6 +59,12 @@ pub(crate) struct Backend {
     initial: Vec<Update>,
     /// Pads reported connected and not since disconnected.
     connected: HashSet<GamepadId>,
+    /// The effect each pad last played. Dropping one removes it from gilrs,
+    /// which stops it.
+    #[cfg(not(target_arch = "wasm32"))]
+    effects: HashMap<GamepadId, Effect>,
+    #[cfg(target_arch = "wasm32")]
+    web: crate::web::Rumble,
 }
 impl Backend {
     pub(crate) fn new() -> Result<Self, String> {
@@ -78,6 +90,10 @@ impl Backend {
             inner,
             initial,
             connected,
+            #[cfg(not(target_arch = "wasm32"))]
+            effects: HashMap::new(),
+            #[cfg(target_arch = "wasm32")]
+            web: crate::web::Rumble::new(),
         })
     }
     /// Append this poll's updates, in event order, to `updates`.
@@ -94,10 +110,16 @@ impl Backend {
                 gilrs::EventType::Connected => {
                     let name = self.inner.gamepad(event.id).name().into();
                     updates.extend(on_connected(&mut self.connected, id, name));
+                    #[cfg(target_arch = "wasm32")]
+                    self.web.connected(id);
                     continue;
                 }
                 gilrs::EventType::Disconnected => {
                     updates.push(on_disconnected(&mut self.connected, id));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.effects.remove(&id);
+                    #[cfg(target_arch = "wasm32")]
+                    self.web.disconnected(id);
                     continue;
                 }
                 gilrs::EventType::ButtonPressed(button, _) => {
@@ -130,7 +152,80 @@ impl Backend {
             updates.push(Update::Input(Event { id, event }));
         }
         self.inner.inc();
+        #[cfg(target_arch = "wasm32")]
+        self.web.learn();
     }
+
+    /// Replace the rumble `id` is playing with `drive`, or stop it. `false`
+    /// for a pad that is not connected or has no force feedback.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_rumble(&mut self, id: GamepadId, drive: Option<Drive>) -> bool {
+        let Some((pad, _)) = self
+            .inner
+            .gamepads()
+            .find(|&(pad, gamepad)| usize::from(pad) == id.0 && gamepad.is_ff_supported())
+        else {
+            return false;
+        };
+        // gilrs adds the magnitudes of every effect playing on a pad, so the
+        // old one goes before the new one starts.
+        self.effects.remove(&id);
+        let Some(drive) = drive else {
+            return true;
+        };
+        // gilrs plays in whole ticks and divides by an effect's length, so a
+        // rumble shorter than a millisecond still gets one tick. `Repeat::For`
+        // stops an effect one tick after its length, and until then gilrs
+        // replays it from the start: the silent delay, one tick longer than
+        // the rumble, covers that tick.
+        let millis = u32::try_from(drive.duration.as_millis()).unwrap_or(u32::MAX);
+        let length = Ticks::from_ms(millis.max(1));
+        let scheduling = Replay {
+            after: Ticks::default(),
+            play_for: length,
+            with_delay: length + Ticks::from_ms(1),
+        };
+        let motor = |kind| BaseEffect {
+            kind,
+            scheduling,
+            ..Default::default()
+        };
+        let Ok(effect) = EffectBuilder::new()
+            .add_effect(motor(BaseEffectType::Strong {
+                magnitude: motor_magnitude(drive.strong),
+            }))
+            .add_effect(motor(BaseEffectType::Weak {
+                magnitude: motor_magnitude(drive.weak),
+            }))
+            .gamepads(&[pad])
+            .repeat(Repeat::For(length))
+            .finish(&mut self.inner)
+        else {
+            return false;
+        };
+        let playing = effect.play().is_ok();
+        self.effects.insert(id, effect);
+        playing
+    }
+
+    /// Replace the rumble `id` is playing with `drive`, or stop it. `false`
+    /// for a pad that is not connected or has no dual-rumble actuator.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn set_rumble(&mut self, id: GamepadId, drive: Option<Drive>) -> bool {
+        self.connected.contains(&id) && self.web.set(id, drive)
+    }
+}
+
+/// A `0.0..=1.0` magnitude on gilrs's `u16` motor scale.
+#[cfg(not(target_arch = "wasm32"))]
+fn motor_magnitude(unit: f32) -> u16 {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a magnitude in 0.0..=1.0 scales to 0.0..=65535.0"
+    )]
+    let magnitude = (unit * f32::from(u16::MAX)).round() as u16;
+    magnitude
 }
 
 /// `Connected` for a pad, or nothing when it is already connected: Windows

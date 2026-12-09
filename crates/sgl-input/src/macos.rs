@@ -1,12 +1,16 @@
 //! The only FFI boundary. All framework access and callback installation/removal
 //! happens on the main thread. Blocks own only a channel sender and input IDs;
 //! they never borrow Rust state or dereference the framework's callback pointer.
+mod haptics;
+
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ptr::NonNull;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use crate::{Axis, Button, Event, EventType, GamepadId, Update, sanitize_stick, sanitize_trigger};
+use crate::{
+    Axis, Button, Drive, Event, EventType, GamepadId, Update, sanitize_stick, sanitize_trigger,
+};
 use block2::RcBlock;
 use objc2::{MainThreadMarker, rc::Retained, runtime::Bool};
 use objc2_game_controller::{
@@ -24,6 +28,8 @@ struct Pad {
     buttons: Vec<(Retained<GCControllerButtonInput>, ButtonHandler)>,
     axes: Vec<(Retained<GCControllerAxisInput>, AxisHandler)>,
     triggers: Vec<(Retained<GCControllerButtonInput>, ButtonHandler)>,
+    /// Made on the first rumble; dropping them with the pad stops it.
+    motors: Option<haptics::Motors>,
 }
 impl Pad {
     fn new(
@@ -85,7 +91,19 @@ impl Pad {
             buttons: install_button_handlers(buttons, id, sender),
             axes: install_axis_handlers(axes, id, sender),
             triggers: install_trigger_handlers(triggers, id, sender),
+            motors: None,
         }
+    }
+
+    fn set_rumble(&mut self, drive: Option<Drive>) -> bool {
+        if self.motors.is_none() {
+            // Stopping a controller that never rumbled needs no engine.
+            if drive.is_none() {
+                return haptics::Motors::supported(&self.controller);
+            }
+            self.motors = haptics::Motors::new(&self.controller);
+        }
+        self.motors.as_mut().is_some_and(|motors| motors.set(drive))
     }
 }
 
@@ -275,6 +293,14 @@ impl Backend {
                 Some((Pad::new(controller, &profile, id, sender), name))
             },
         );
+    }
+    /// Replace the rumble `id` is playing with `drive`, or stop it. `false`
+    /// for a controller that is not connected or has no haptics.
+    pub(crate) fn set_rumble(&mut self, id: GamepadId, drive: Option<Drive>) -> bool {
+        self.connections
+            .pads
+            .get_mut(&id)
+            .is_some_and(|pad| pad.set_rumble(drive))
     }
 }
 

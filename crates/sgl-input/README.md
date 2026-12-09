@@ -1,7 +1,7 @@
 # SGL input
 
-`sgl-input` provides caller-polled controller events and current button/stick
-state without a renderer or Steam dependency. macOS 11.3+ uses Apple's Game Controller
+`sgl-input` provides caller-polled controller events, current button/stick
+state and rumble without a renderer or Steam dependency. macOS 11.3+ uses Apple's Game Controller
 framework; Windows, Linux and the browser (`wasm32`, the Web Gamepad API) use
 Gilrs. Construct one `Gamepads` instance on the window's main thread and poll
 it while the event loop runs.
@@ -39,6 +39,30 @@ only once the user has pressed one of its buttons with the page in view. IDs are
 may reuse them for later connections. They are not saved player identities. macOS supports extended-gamepad profiles
 and omits optional buttons a device does not provide.
 
+`set_rumble(id, Rumble::new(strong, weak, duration))` shakes a controller's
+low-frequency (`strong`) and high-frequency (`weak`) motors, each `0.0..=1.0`,
+in place of any rumble it is playing; `Rumble::STOP` stops it. It returns
+`false`, doing nothing, for a disconnected controller or one without rumble.
+A rumble ends by itself after its duration, capped at `Rumble::MAX_DURATION`
+(5 s; send again to go on), on disconnect, and when the owner drops.
+
+```rust,no_run
+# use sgl_input::{Gamepads, Rumble};
+# use std::time::Duration;
+# let mut pads = Gamepads::new()?;
+# let id = pads.gamepads().next().map(|(id, _)| id).ok_or("no controller")?;
+// After the poll loop: its events borrow `pads`.
+let felt = pads.set_rumble(id, Rumble::new(1.0, 0.5, Duration::from_millis(300)));
+# Ok::<(), String>(())
+```
+
+Rumble uses Core Haptics on macOS (each handle's motor where the controller
+offers them, otherwise the stronger magnitude over the whole controller),
+Gilrs force feedback on Windows and Linux (in 50 ms steps), and the Gamepad
+API's `dual-rumble` vibration actuator in the browser, where the browser
+supports one. Trigger motors are not driven. Whether and how strongly to
+rumble, and a player's setting to turn it off, are the game's.
+
 On macOS, the owner enables process-local background event delivery so releases
 are not lost during focus changes, and the last live owner restores the
 previous value on drop. It does not change system preferences.
@@ -52,7 +76,8 @@ it, even after the newer owner drops, until the controller reconnects. An owner'
 owner keeps the new one's input even if the new one polled first.
 
 Try `cargo run -p sgl-input-examples --example controllers` with a focused window. The
-example prints actual connection/button/stick events and updates its window title.
+example prints actual connection/button/stick events, updates its window title, and
+rumbles a controller when its South button is pressed.
 Device enumeration alone is not evidence that inputs work. Steam Input's native
 action API is not implemented; emulated devices still depend on the OS backend.
 See [the input contract](../../specs/input.md).

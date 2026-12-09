@@ -70,7 +70,7 @@ library; their rules, content, and process layouts stay with the games.
      reverb (run live natively, rendered to a `ConvolverNode` impulse response
      in browsers), and a transparent master peak limiter
      ([package guide](../crates/sgl-audio/README.md))
-   - `sgl-input` — controller discovery and normalized events/state, independent
+   - `sgl-input` — controller discovery, normalized events/state and rumble, independent
      of rendering; games retain focus, assignment and binding policy
    - `sgl-net` — opaque UDP, WebSocket, in-memory, and simulated transports
    - `sgl-physics` — kinematic physics for 2D and 3D: box bodies, worlds the
