@@ -70,8 +70,11 @@ identical results from it.
    position has played at least once.
 7. *Moved.* Collision is `sgl-physics`'s ([physics](physics.md),
    [D-94](decisions.md)).
-8. Overflow checks are on in every profile; arithmetic on caller sizes must
-   fail as an error or be checked, not wrap.
+8. Overflow checks are enabled in `dev` and `test` profiles while `release`,
+   `web`, and `bench` profiles match standard game release builds without
+   overflow traps; arithmetic on caller or peer sizes must use explicit checked
+   or saturating operations and fail with a typed error, never wrap or rely on
+   overflow panics.
 9. **Prediction.** `prediction` keeps the bookkeeping of client prediction
    and snapshot interpolation; the game gives its step and interpolation
    functions as closures and keeps its loop, messages, authority and when to

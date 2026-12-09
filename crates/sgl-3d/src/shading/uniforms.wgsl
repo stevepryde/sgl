@@ -59,7 +59,7 @@ struct ShadowCascade {
  // ends this far from its centre along each axis.
  far_bound:f32,
 }
-// The most shadow cascades a frame holds (view::cascades::MAX_SHADOW_CASCADES).
+// The most shadow cascades a frame holds (shading::uniforms::MAX_SHADOW_CASCADES).
 const FRAME_SHADOW_CASCADES:u32=4u;
 // The directional lights a frame holds (FrameInput::directional_lights).
 const FRAME_DIRECTIONAL_LIGHTS:u32=2u;

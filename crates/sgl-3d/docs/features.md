@@ -63,8 +63,7 @@ them through unrefracted. A probe captured on an
   `KHR_lights_punctual` lights as data (`Asset::lights`), which the game
   places and installs, and `EXT_mesh_gpu_instancing` nodes as one model a
   mesh and its placements (`Asset::instanced`, `AssetIds::instanced`),
-  which the game installs as instances
-  ([Instanced glTF nodes](../README.md#instanced-gltf-nodes)). Each map
+  which the game installs as instances. Each map
   (`asset::MaterialTexture`) keeps its
   texture's sampler (nearest or linear filtering, mipmapped or not, and
   repeat, mirror or clamp on each axis), samples the UV set it names,
@@ -156,7 +155,6 @@ them through unrefracted. A probe captured on an
   Each `set_instance_deformation` call deforms it again and redraws its
   shadow faces, so skip it for unchanged poses. Rigid meshes stay baked at
   their nodes' rest transforms; clips move them only as named rigid parts.
-  [Skinned meshes and morph targets](../README.md#skinned-meshes-and-morph-targets).
 - **Spring bones**: hair, tails, straps and loose clothing swing, settle
   and stay out of the body (`spring_bones`): the game names chains of rig
   nodes (`Chain`: tip length, stiffness, drag, gravity, radius) and sphere
@@ -167,7 +165,6 @@ them through unrefracted. A probe captured on an
   colliders. Godot's VRM spring bone at a fixed 1/60 s, so the motion does
   not depend on the frame rate; CPU only, writing nothing but the chains'
   rotations.
-  [Spring bones](../README.md#spring-bones).
 - **Scene**: starts empty; the game adds, replaces and removes materials,
   models, instances, lights, decals and environments between frames (`add_…`,
   `set_…`, `remove_…`), each named by the identity its addition returned.
@@ -219,7 +216,7 @@ them through unrefracted. A probe captured on an
   blended materials, the picture is not antialiased. Fog and aerial
   perspective are taken once along the reflected path, from the eye to the
   mirror and on to what it shows.
-  [Planar reflections](../README.md#planar-reflections),
+  Planar reflections,
   `examples/planar_reflections.rs`.
 - **Instances**: model placements (`InstanceState`; `InstanceState::new(model)`
   is at the origin and shown in every view), static or moving. Static
@@ -239,8 +236,6 @@ them through unrefracted. A probe captured on an
   Alpha fades all of a blended surface's light, or with `keeps_specular`
   only its reflected and transmitted diffuse light and emission, its
   reflections staying full (glass).
-  [Alpha-masked and blended
-  materials](../README.md#alpha-masked-and-blended-materials).
 - **Transmissive glass and water** (`SurfaceMaterial::transmission`,
   `thickness`, `attenuation_distance`, `attenuation_color`, `dispersion`;
   the IOR refracts): the light behind the surface passes through it,
@@ -255,7 +250,7 @@ them through unrefracted. A probe captured on an
   below); decals tint it. Give glass its own material. On `Extended` the
   frame is copied each frame that shows one; on `Basic`, and in what
   screen-space reflections see of it, the light behind blends through
-  unrefracted. [Transmissive glass and water](../README.md#transmissive-glass-and-water).
+  unrefracted.
 - **Blended receivers** (`AlphaMode::Blend { receives_screen_space_reflections:
   true, .. }`): water or glass, with the normals the game animates, that
   receives the frame's screen-space reflections where it is the nearest
@@ -264,7 +259,6 @@ them through unrefracted. A probe captured on an
   water's waves with a shader's vertex function and add their detail with
   scrolling normal layers; a mesh replaced every frame with
   `Scene::set_model` is prepared again, ray BVH included, every frame.
-  [Blended receivers](../README.md#blended-receivers).
 - **Scrolling normal layers** (`asset::Material::normal_layers`,
   `SurfaceMaterial::normal_layers`, `NormalLayer`): a material's repeating
   normal map drawn as two layers, each with its velocity, scale and
@@ -272,7 +266,6 @@ them through unrefracted. A probe captured on an
   view and ray: water's waves with no per-frame upload, on static instances
   too. Precise however long a session runs. FSR is told where they move,
   opaque surfaces included, as AMD asks for animated textures.
-  [Scrolling normal layers](../README.md#scrolling-normal-layers).
 - **Programmable surfaces** (`Scene::add_shader`, `SurfaceMaterial::shader`
   through `Scene::set_material`): the game's WGSL vertex and surface
   functions for a material, run in every pass that rasterises it (G-buffer,
@@ -315,7 +308,6 @@ them through unrefracted. A probe captured on an
   decals only while the scene holds one. After adding the first decal, draws
   compile any missing variants on first use. The atlas is limited to 2 GiB in the browser (one 8192-square
   image is too large) and 8 GiB natively.
-  [Decals](../README.md#decals).
 - **Material edits** at runtime: `Scene::set_material` (`SurfaceMaterial`,
   whose default is glTF's default material).
 - **Instance material overrides**: `Scene::set_instance_material_override`
@@ -340,8 +332,7 @@ them through unrefracted. A probe captured on an
   way, and a static instance's larger meshes whose triangles do not pair
   indexed from their 16 m clusters, at any instance count. A mesh holds at
   most 65,536 sections.
-  `Scene::set_mesh_lods` registers up to 8 authored coarser chunks a mesh
-  ([spatial mesh LOD](../README.md#spatial-mesh-lod)). While world-space
+  `Scene::set_mesh_lods` registers up to 8 authored coarser chunks a mesh. While world-space
   reflections run or ray-traced shadows are in effect, primary draws retain
   full detail to match their ray geometry; with both off, primary LOD
   selection returns. Coplanar surfaces of
@@ -353,7 +344,6 @@ them through unrefracted. A probe captured on an
   local-light shadows, probe captures), instances that draw the same mesh
   with the same material, face culling and mobility share one draw, each
   keeping its own pose, motion and identity; deforming instances draw alone.
-  [Visible work](../README.md#visible-work-and-pass-selection).
 
 ## Lighting and shadows
 
@@ -371,13 +361,11 @@ them through unrefracted. A probe captured on an
   volumetric fog and `shadow_opacity` how dark its shadow is. A hemisphere
   fill
   (`FrameInput::hemisphere_light`, `HemisphereLight`).
-  [Frame lights and look](../README.md#frame-lights-and-look).
 - **Authored glTF lights** (`KHR_lights_punctual`): `Asset::lights` holds
   each light a file defines and each node that places it. `PunctualLight::place`
   makes a `Light` for `Scene::add_light`, or a `DirectionalLight` the game
   may put in one of its two frame slots. Loading installs nothing, and SGL3D
   never picks among authored suns. A light without a range reaches 4096 m.
-  [Authored glTF lights](../README.md#authored-gltf-lights).
 - **Point, spot and rectangle lights**: scene content (`Scene::add_light`,
   `Light`, `LightShape`), culled on the GPU into 32-pixel screen tiles
   over the opaque depth each frame so each pixel pays only for the lights
@@ -414,7 +402,6 @@ them through unrefracted. A probe captured on an
   and in the fog, whatever its shadow; a `baked` light's pattern belongs in
   the game's bake. The lit pipelines sample cookies only while the scene
   holds one.
-  [Point, spot and rectangle lights](../README.md#point-spot-and-rectangle-lights).
 - **Local-light shadows**: lights with `casts_shadow` share one shadow atlas,
   sized and chosen by screen coverage; lights beyond its room are lit without
   a shadow (`View::local_shadow_stats` counts them). Each view has its own
@@ -424,7 +411,7 @@ them through unrefracted. A probe captured on an
   cached per face, so a frame redraws a light's shadow only where something
   moved or changed in its range, including where a casting shader's
   parameters change or, for a shader that reads the time, every frame the
-  time advances. [Local-light shadows](../README.md#local-light-shadows).
+  time advances.
 - **Image-based lighting**: environment panoramas with prefiltered atlases
   (`environment::EnvironmentMap`, `Scene::add_environment`);
   `FrameInput::environment` picks the frame's (`FrameEnvironment::Map`), `diffuse_environment` and
@@ -447,7 +434,7 @@ them through unrefracted. A probe captured on an
   blended surfaces, glow and mist through the fog volume, whether or not
   `FrameInput::atmosphere` is on; not in probe captures or ray hits.
   `Sky` scales the air's densities, sets the ground's height and albedo and
-  the discs. [Procedural sky](../README.md#procedural-sky).
+  the discs.
 - **Baked diffuse**, authored and baked by the game: a lightmap for chosen
   materials of static instances (`Scene::set_lightmap`) and a static
   irradiance atlas, BC6H/BC7-compressed for shipping
@@ -477,7 +464,6 @@ them through unrefracted. A probe captured on an
   place of the dynamic GI volume, ambient cubes and the frame's ambient,
   which its sky visibility lets through; the visibility darkens the sky's
   share of their environment specular too.
-  [Irradiance volume](../README.md#irradiance-volume).
 - **Dynamic diffuse GI** (on the `Extended` binding tier): up to four
   volumes of probes the game places, finest first
   (`Scene::set_dynamic_gi_volumes`, `DynamicGiVolume`): a surface takes the
@@ -505,13 +491,11 @@ them through unrefracted. A probe captured on an
   false), so it lights surfaces once, through the light; it still blocks
   the probes' rays and shows in reflections.
   `Settings::dynamic_gi` sets its rays and budget.
-  [Dynamic GI](../README.md#dynamic-diffuse-gi).
 - **Baked specular probes**: parallax-corrected reflection cubes with blended
   influence boxes (`Scene::set_baked_specular_probes`), captured offline or
   while a level loads with `Renderer::capture_specular_probe_async`, which
   borrows a `View`'s shadow maps (natively also blocking,
   `capture_specular_probe`).
-  [Probes](../README.md#baked-specular-probes).
 - **Live specular probes**: probes of the same kind that the renderer
   captures and filters on the GPU during play, for what moves: a vehicle's
   surroundings, a room whose contents change (`Scene::add_live_specular_probe`,
@@ -523,7 +507,6 @@ them through unrefracted. A probe captured on an
   `hidden_groups` (the reflecting object's), which still cast shadows in
   it. Up to 16, sharing the baked probes' face size, which must then be
   uncompressed.
-  [Live probes](../README.md#live-specular-probes).
 
 ## Reflections
 
@@ -541,7 +524,6 @@ Environment and probe specular always apply. On top of them:
   viewport, subject to its depth checks. A moving receiver or reflected
   object reduces the history weight where the earlier pixel no longer covers
   the reflection.
-  [Reflections](../README.md#reflections) credits each source.
 - **World-space reflections**: rays up to 1000 m from the reflecting
   surface where screen-space reflections miss, through a software BVH or,
   with hardware ray tracing, the scene's acceleration structures. They
@@ -608,13 +590,11 @@ every one as a job for the game's worker threads
   before lighting composition in every antialiasing mode; depth motion keeps
   moving receivers eligible for history, and a still surface follows an
   occluder that comes or goes within a few frames.
-  [Ambient occlusion](../README.md#ambient-occlusion).
 - **Antialiasing**: SGL's DiligentFX-derived TAA in `sgl-post-fx`, SMAA at
   SMAA 2.8's Low, Medium, High or Ultra preset, or AMD FSR3.1 temporal upscaling (no frame generation).
-  [Temporal anti-aliasing](../README.md#temporal-anti-aliasing).
 - **Sharpening**: AMD's RCAS over the displayed image after tone mapping,
   once, under every antialiasing mode and spatial upscaling; the game turns
-  it on or off and sets its strength. [Sharpening](../README.md#sharpening).
+  it on or off and sets its strength.
 - **Anisotropic texture filtering** of materials, Off to 16×, on maps whose
   sampler filters linearly at every step.
 - **Scene resolution** scaling below the output size; the game's UI stays at
@@ -624,12 +604,10 @@ every one as a job for the game's worker threads
   separate brightening and darkening speeds and limits. Near-black pixels
   position the outlier filter but do not lower the average. FSR, bloom and
   the tone map take the same exposure.
-  [Exposure, bloom and colour grading](../README.md#exposure-bloom-and-colour-grading).
 - **Local exposure** (`FrameInput::local_exposure`): large bright and dark
   regions drawn toward middle grey before the tone map, local detail kept,
   so sunlit and shaded areas stay readable; separate highlight and shadow
   contrasts, off by default.
-  [Exposure, bloom and colour grading](../README.md#exposure-bloom-and-colour-grading).
 - **Bloom** (`FrameInput::bloom`): energy-conserving, through a mip chain;
   bright light scatters, with no threshold, and a lone pixel far brighter
   than those around it (a firefly) scatters little, judged as the frame's
@@ -645,12 +623,11 @@ every one as a job for the game's worker threads
   frame is. Blur radius at most 32 pixels of the scene size;
   blended surfaces take the focus of what lies behind them, receivers of
   screen-space reflections their own. Off by default.
-  [Depth of field](../README.md#depth-of-field).
 - **Motion blur** (`Settings::motion_blur`, `FrameInput::motion_blur`): the
   camera's and moving instances' motion, over a shutter angle, after
   antialiasing. Wicked Engine's tile-max reconstruction filter: moving edges
   blur over what is behind them, and slower surfaces in front, such as what
-  the camera follows, stay sharp. [Motion blur](../README.md#motion-blur).
+  the camera follows, stay sharp.
 - **Colour grading** (`FrameInput::color_grading`): white balance, hue, and
   saturation, contrast, gamma, gain and lift for shadows, midtones and
   highlights; adjacent sections crossfade at each end of the midtone range,
@@ -677,14 +654,13 @@ every one as a job for the game's worker threads
   is clear; fog volumes are unaffected), `Fog::length` its reach,
   `Settings::fog_quality` its resolution and `Settings::fog_filter` its
   blur; SGL3D spaces its slices and weights its history.
-  [Volumetric fog](../README.md#volumetric-fog).
 - **Sprites**: batches of textured world-space quads, one instanced draw
   each (`Scene::add_sprite_batch`, `set_sprites`, `sprite::Sprite`):
   facing the view's image plane or upright along an axis
   (`SpriteFacing`), blended and sorted, additive, or masked with depth and motion
   (`SpriteBlend`), sized in metres or kept on screen (`SpriteSizing`), an
   atlas cell each (`SpriteRegion::cell`, a flipbook the game advances),
-  unlit, tinted and fogged. [Sprites](../README.md#world-space-sprites).
+  unlit, tinted and fogged.
 - **Mist**: positioned billboards, each with its own noise pattern
   (`Scene::update_mist`, their look and drift `FrameInput::mist`, which
   `Mist::default()` hides), while
@@ -692,10 +668,8 @@ every one as a job for the game's worker threads
 - **Additive effects**: game-generated glow triangles with soft depth fades
   (`Scene::update_effects`, `effects::Glow`): uniform, tapered by a
   `GlowProfile`, or one-pixel lines (`GlowKind`).
-  [Soft additive effects](../README.md#soft-additive-effects).
 - **Heat shimmer**: screen distortion over game-supplied triangles
   (`Scene::update_heat_distortion`).
-  [Heat shimmer](../README.md#bounded-heat-shimmer).
 
 Fog volume, mist and glow updates return `Result<(), SceneError>`; handle or
 propagate the result (`?`). A submission above the device's buffer limits
@@ -738,14 +712,12 @@ Compressed material images are BC7, ETC2 RGBA8 or ASTC 4×4 chains the game
 prepares and SGL3D uploads whole; Basis Universal KTX2 is not transcoded at
 run time, by decision (D-76, #857): convert it offline with `ktx transcode`
 ([export recipe](../README.md#compressed-material-images)). Transmissive surfaces
-refract on `Extended` and blend through unrefracted on `Basic`
-([transmission](../README.md#transmissive-glass-and-water)). Specular probes
+refract on `Extended` and blend through unrefracted on `Basic`. Specular probes
 are captured between frames, offline or while a level loads:
 `Renderer::capture_specular_probe_async` returns the GGX-prefiltered cube
 (`SpecularProbeRadiance`), which the game stores or installs in a
-`BakedSpecularProbe` with `Scene::set_baked_specular_probes`
-([probes](../README.md#baked-specular-probes)), and a probe that must follow
-what moves is a [live probe](../README.md#live-specular-probes), which the
+`BakedSpecularProbe` with `Scene::set_baked_specular_probes`, and a probe that must follow
+what moves is a live probe, which the
 game refreshes when it chooses.
 
 Also not provided: order-independent transparency.

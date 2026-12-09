@@ -387,7 +387,7 @@ pub(crate) fn frame_uniform(
         animation_phase: crate::shading::material::animation_phase(input.elapsed_seconds),
         dynamic_gi_cascades: dynamic_gi.map(|placement| {
             placement.map_or(bytemuck::Zeroable::zeroed(), |placement| {
-                crate::shading::dynamic_gi::CascadeUniform::of(&placement)
+                placement.uniform()
             })
         }),
         dynamic_gi_cascade_count: dynamic_gi.iter().flatten().count() as u32,

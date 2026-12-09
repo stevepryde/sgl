@@ -30,8 +30,8 @@ Use only the crates your game needs, all at the same version:
 
 ```toml
 [dependencies]
-sgl-core = "0.14.0"
-sgl-2d = "0.14.0"
+sgl-core = "0.16.0"
+sgl-2d = "0.16.0"
 ```
 
 When changing SGL alongside a game, use a sibling checkout:
@@ -71,41 +71,17 @@ SGL's physics is kinematic: bodies move because the game says so, and
 where they end up, in 2D and 3D. It has no rigid bodies, forces or joints.
 Choose by what the game is.
 
-- Most games, including driving, platformers and shooters, and especially
-  multiplayer games, are better with arcade physics: movement rules written
-  for the game's feel, which stay tunable, cheap, deterministic, and easy to
-  predict and roll back over the network. A rigid-body solver's emergent
-  behaviour fights designed handling. Collide against the game's own world
-  model, such as a track spline, road, voxel grid or boxes, not its render
-  meshes. `sgl-physics` steps a character, a box, a ball or a capsule,
-  through boxes, tiles or voxels, ramps and slope blocks, balls, capsules
-  and convex shapes at any angle (`move_and_slide`: velocity in, position
-  and floor out, with step-up, ledge guard, drop-through and push-out;
-  `find_ledge` for climbing), moves other bodies by a delta
-  (`move_and_collide`, `slide`, `snap_to_ground`) and answers `overlaps`,
-  `cast`, `ray` and `distance`, over a `ColliderSet`, a slice of colliders
-  or a `CellWorld` the game answers cell by cell, with plain state that
-  serialises and hashes. What a pointer or a crosshair is over (a block, a
-  hit box, a target, from a ray lying in a face or starting inside one) is
-  `ray_spans`. A top-down game's round body slides around
-  corners, and a character in a level that is not a grid walks as a
-  capsule: neither needs Rapier's character controller. Lifts, doors,
-  crushers, boats and other characters are colliders the game moves by id
-  with a velocity: the mover carries a rider, pushes a body aside or
-  reports it `crushed`, and a soft collider nudges a crowd apart by a limit
-  instead of blocking it; `sensors_at` and `sensor_events` report the
-  triggers a body entered and left. A driving game's
-  contacts (cars, karts, traffic, props and boats bumping in the ground
-  plane) are `sgl_physics::planar`: `advance` steps the bodies through
-  their impacts in time order and returns them; handling stays the
-  game's, and so does height (a car on a bridge, one in the air), which it
-  keeps out of `advance` with its `collide` filter. Camera obstruction
-  (a chase camera's ball `cast`), sight lines (`ray`) and the ground under
-  a vehicle (`ground_under`) have an SGL answer in 3D: a `TriangleSet` the
-  game builds from a model's positions and indices, or a `HeightField`,
-  and a character walks on a `TriangleSet` with the same mover. SGL3D's
-  ray queries serve rendering only; keep gameplay queries in the simulation,
-  which a headless server runs without a GPU.
+- **Kinematic / arcade physics (recommended for most games):** platformers,
+  shooters, driving games, and especially multiplayer games benefit from
+  designed movement rules that stay tunable, cheap, deterministic, and easy to
+  predict and roll back over the network. Collide against the game's world
+  model (boxes, ramps, balls, capsules, convex shapes, tile/voxel grids, planar
+  vehicle bodies, 3D `TriangleSet`s, or `HeightField`s), not its render meshes.
+  See [`sgl-physics`](../crates/sgl-physics/README.md) for the full function
+  table (`move_and_slide`, `move_and_collide`, `slide`, `snap_to_ground`,
+  `find_ledge`, `planar::advance`, `ground_under`, `ray_spans`, sensors, and
+  queries). Keep gameplay queries in simulation so headless servers run without
+  a GPU; SGL3D's ray queries serve rendering only.
 - Use a rigid-body engine only when simulated physics is the game: stacking,
   destruction, physics puzzles or sandboxes. Add [Rapier](https://rapier.rs)
   (`rapier3d` or `rapier2d`) for its rigid bodies. Its vectors and
@@ -161,12 +137,12 @@ the game's `Cargo.lock`:
 
 ```toml
 [dependencies]
-sgl-core = "0.14.0"
-sgl-2d = "0.14.0"
+sgl-core = "0.16.0"
+sgl-2d = "0.16.0"
 ```
 
-SGL follows semver as Cargo applies it. During `0.x`, `"0.14.0"` accepts later
-`0.14.x` releases but never `0.15`. A patch release adds or fixes without
+SGL follows semver as Cargo applies it. During `0.x`, `"0.16.0"` accepts later
+`0.16.x` releases but never `0.17`. A patch release adds or fixes without
 requiring a change to game code, data or settings; a release that does
 require one advances the minor version. `Cargo.lock` keeps the resolved graph
 until you update. Earlier releases did not all hold to this: `0.4.1` changed
@@ -195,9 +171,10 @@ For Git dependencies, use the same full commit `rev` for all SGL crates.
 - SGL consumes caller-supplied data and retains the resources its API owns.
   Use the existing loaders, renderer, widgets, and transports before adding
   equivalents in the game.
-- Headless servers can use `sgl-core` and `sgl-net` without graphics or windowing.
-  Browser 3D requires WebGPU; WebGL2 is unsupported. Controller support and
-  native bake/readback operations have their own platform limits.
+- Headless servers can use `sgl-core`, `sgl-physics`, `sgl-net`, and
+  `sgl-audio` (`--no-default-features` or headless mode) without graphics or
+  windowing. Browser 3D requires WebGPU; WebGL2 is unsupported. Controller
+  support and native bake/readback operations have their own platform limits.
 
 ## Work from a concrete example
 

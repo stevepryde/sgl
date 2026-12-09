@@ -1,6 +1,8 @@
 # Stack
 
-- Rust 2024 with overflow checks. Existing core/net/2D workspace crates forbid
+- Rust 2024, with overflow checks enabled in `dev` and `test` profiles and
+  standard release arithmetic in `release`, `web`, and `bench` profiles.
+  Existing core/net/2D workspace crates forbid
   unsafe code. SGL3D denies unsafe by default, retaining narrowly reviewed
   experimental GPU/shader opt-ins; `sgl-post-fx` forbids it.
   `sgl-input` denies unsafe except in its macOS FFI module. `sgl-webgpu`

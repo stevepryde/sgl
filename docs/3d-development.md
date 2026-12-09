@@ -58,21 +58,14 @@ Do not maintain a second glTF decoder for embedded models or portraits. Portrait
 imported assets with a `Scene`, a `Renderer` and a `View` under a game-owned studio camera.
 Matching Blender images also requires matching lighting and color management.
 
-Each rendered frame, update retained instances, call `View::resize` for each
-view and `Renderer::render` once with every view's `ViewFrame` (its
-`FrameInput`, settings and output), the main view first, submit, then call
-`Renderer::finish_frame`. The game owns interpolation; SGL3D records previous
-rendered poses for motion and reflections, and `finish_frame` advances that
-history once the frame is submitted. A view's history restarts itself on
-`FrameInput::camera_cut`, a resize that changes its targets, a different
-scene and a finished frame of its scene that did not render it. Do not
-advance simulation from the renderer. To choose a game's
-physics, see [Physics](README.md#physics). A chase camera kept out of walls,
-a line of sight and the ground under a vehicle are `sgl-physics` queries
-(`cast` with a ball, `ray`, `ground_under`) against a `TriangleSet` the game
-fills from a loaded model's `CpuMesh` positions and indices, in world units,
-or a `HeightField`. A character walks on a `TriangleSet` with
-`move_and_slide`.
+Each rendered frame, follow [SGL3D's frame workflow](../crates/sgl-3d/docs/README.md#a-frame):
+update retained instances, call `View::resize` per view, call `Renderer::render`
+once with all `ViewFrame`s (primary view first), submit, and call
+`Renderer::finish_frame`. Set `FrameInput::camera_cut` on cuts; never advance
+simulation from the renderer. For gameplay queries (chase-camera ball `cast`,
+sight-line `ray`, vehicle `ground_under`, or character `move_and_slide`), build
+an `sgl-physics` `TriangleSet` from `CpuMesh` positions and indices or a
+`HeightField` ([Physics](README.md#physics)).
 
 Persist `settings::Settings` inside the game's own settings record. Keep an
 explicit value separate from `Preset` and resolve it without rewriting the saved
@@ -86,5 +79,5 @@ For rendering changes, follow the
 [SGL3D rendering development rules and roadmap](../specs/sgl3d.md#rendering-development):
 build foundations first, port proven permissively licensed code, delete what it
 supersedes, and measure per-pass GPU time. Changes to SGL3D itself keep to the
-[SGL3D architecture](../specs/sgl3d-architecture.md). Use captures from the real game to
-iterate; the owner judges the look.
+[SGL3D architecture](../specs/sgl3d-architecture.md). Use captures from representative
+scenes or the consuming game to iterate; the owner judges the look.

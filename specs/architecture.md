@@ -18,18 +18,11 @@ and runnable examples must be usable without access to the source games.
 introduces the project to people.
 
 The [render showcase](../showcase/README.md) is a static consumer-facing website
-with real SGL3D captures and matched feature comparisons. Scenes are selected
-from a sidebar; feature cards explain each effect. Slide compares captures with
-a directly draggable, keyboard-accessible divider. Toggle changes the feature
-on image click and displays its current On/Off state. Source, scene metadata,
-and attribution live in this repository; rendered media live on Cloudflare and
-in ignored local capture directories. The website switches captured images;
-it does not add a renderer or change the library's composition boundary.
-The root `deploy.yml` publishes this site through spdeploy and Wrangler with
-Workers Static Assets. The `refresh` operation builds the WebGPU example,
-captures the authored views through the browser measurement harness, and
-assembles the static artifact before publishing. The `deploy` operation reuses
-published captures. Library validation and asset preparation run separately.
+of real SGL3D WebGPU captures and matched feature comparisons, deployed via the
+root `deploy.yml` to Cloudflare Workers Static Assets. Site source, scene
+metadata, and attribution live in Git while rendered media stay on Cloudflare
+and in ignored local capture directories; the site switches captured images and
+does not alter the library's composition boundary.
 
 SGL began by consolidating recurring code from AI-authored games:
 elemental_chaos (multiplayer action), shadow-sp (2D platforming), tiny / Kindred
@@ -57,20 +50,11 @@ library; their rules, content, and process layouts stay with the games.
    - `sgl-3d` (SGL3D) — retained 3D assets, PBR, lighting, shadows,
      reflections, post-processing, and rendering measurements, on native and
      browser (WebGPU) devices
-   - `sgl-post-fx` — SGL's wgpu post-processing effects, including screen-space
-     reflections and temporal anti-aliasing derived from DiligentFX; SGL3D
-     owns scene and frame integration. Direct `sgl-post-fx` consumers may use
-     conventional or reversed depth. SSR retains 32-bit resolved device depth
-     for conventional projection and 16-bit for reversed projection, read
-     without filtering; changing convention recreates its resources and
-     resets history. Its post-effect context reports the latest frame
-     description, including output-only size changes, without reallocating
-     unchanged render-size depth resources. Its optional TAA
-     `MOTION_ADAPTIVE_HISTORY` retains partial history rectification at rest,
-     with camera/local-motion recovery holds and jitter-aware depth rejection
-     that follows the surface's depth motion (motion input Z and W);
-     SGL3D enables it with a 0.88 history stability factor. Other TAA flags
-     retain their legacy resolve.
+   - `sgl-post-fx` — SGL's wgpu post-processing effects (screen-space
+     reflections, temporal anti-aliasing, and shared post-effect context)
+     derived from DiligentFX and evolving under [RD-2](sgl3d.md#rendering-development);
+     knows nothing of SGL3D, which owns scene and frame integration
+     ([package guide](../crates/sgl-post-fx/README.md))
    - `sgl-webgpu` — SGL's WebGPU backend for wgpu in the browser, ported from
      wgpu's own and plugged in through wgpu's custom-backend interface. A
      browser game creates its `wgpu::Instance` from it; everything after is
@@ -79,6 +63,9 @@ library; their rules, content, and process layouts stay with the games.
      Empty on native.
    - `sgl-2d` — assets, immediate UI, and a caller-driven logical-canvas wgpu
      renderer
+   - `sgl-audio` — deterministic 3D spatialization (zero-dependency core) and
+     click-free stereo-panned audio playback on native (`rodio`), browser
+     (Web Audio), and headless targets ([package guide](../crates/sgl-audio/README.md))
    - `sgl-input` — controller discovery and normalized events/state, independent
      of rendering; games retain focus, assignment and binding policy
    - `sgl-net` — opaque UDP, WebSocket, in-memory, and simulated transports
@@ -88,8 +75,8 @@ library; their rules, content, and process layouts stay with the games.
    - `sgl-core` — deterministic grid, hash, time, animation, math, and RNG
      helpers
 4. Native client, browser client, and headless server are all valid consumers.
-   A server must be able to depend on `sgl-net`, `sgl-core` and `sgl-physics`
-   without wgpu or winit.
+   A server must be able to depend on `sgl-net`, `sgl-core`, `sgl-physics`, and
+   `sgl-audio` (`--no-default-features` / headless) without wgpu or winit.
    `sgl-3d` must not require `winit`, input handling, `sgl-net`, or a game crate.
    Its wgpu backend may depend on platform graphics libraries. SGL3D and the
    ports it runs build for `wasm32-unknown-unknown` and run in the browser on
@@ -113,8 +100,8 @@ native and in the browser.
 
 ## Shared patterns
 
-These already exist in the source games. They are the extraction list, not a
-frozen SGL API.
+These recurring game patterns are consolidated across the workspace crates
+above while keeping game policy separate:
 
 - wgpu sprite batch, nearest sampling, persistent GPU resources
 - Game-built draw list consumed by the renderer (world and screen channels)

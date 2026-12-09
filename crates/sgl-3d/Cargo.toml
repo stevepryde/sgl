@@ -19,7 +19,6 @@ include = [
     "/src/stages/opaque/ambient_occlusion/reference/LICENSE",
     "/docs",
     "/README.md",
-    "/SOFT_EFFECTS.md",
     "/LICENSE-APACHE",
     "/LICENSE-MIT",
     "/THIRD_PARTY_NOTICES.txt",

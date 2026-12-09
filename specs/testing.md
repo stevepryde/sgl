@@ -49,8 +49,10 @@ check, run once before a release or over a batch of landed changes
    runs the browser lane after its native and WASM steps, and
    `bun scripts/tasks.ts check-browser` runs it alone. It needs Playwright's
    browser build and a GPU.
-6. Dependency boundaries ([architecture](architecture.md)) are checked from
-   the resolved cargo graph, not from source text.
+6. Crate dependency boundaries ([architecture](architecture.md)) are checked
+   from the resolved cargo graph (`cargo metadata`), and SGL3D's internal
+   one-way layer order and stage isolation ([AR-1](sgl3d-architecture.md#rules))
+   from the resolved Rust module tree (`scripts/dependency-boundaries.test.ts`).
 7. Mutation testing (`bun scripts/tasks.ts mutants`, needs `cargo-mutants`)
    is the periodic audit for tests that cannot fail; it is not part of
    `check`.

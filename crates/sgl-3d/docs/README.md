@@ -152,7 +152,7 @@ if compilation.ready() { /* `render` with these arguments creates nothing */ }
   parallel.
 - FSR is the exception: its upscaler creates its own pipelines on the
   calling thread, its passes' in the `View::new` or `View::resize` that
-  selects FSR (or changes its version, its quality or the view's scene
+  selects FSR (or changes its quality or the view's scene
   size), and a few small helpers in the first frame after. Select FSR
   while the loading screen is up.
 - A `View` stays on the thread that created it; `compile` runs there and
@@ -230,7 +230,7 @@ frustum. Leave the feed out of the frame to freeze its screen. The picture
 is the feed's displayed image, decoded as an authored sRGB texture is: no
 gamma in between. Rays and dynamic GI see the screen's authored emission
 map, and the picture has no mips.
-[Render textures](../README.md#render-textures),
+[Features](features.md#content),
 [`examples/monitor.rs`](../../../examples/sgl-3d/examples/monitor.rs).
 
 ### A mirror or a water plane
@@ -246,7 +246,7 @@ scene once more for it, so use it for the few surfaces that need it, pick
 the level with `Settings::planar_reflections`, and read
 `View::planar_reflections` for what each costs. Screen-space reflections,
 probes and world-space rays keep serving every other surface.
-[Planar reflections](../README.md#planar-reflections),
+[Features](features.md#content),
 [`examples/planar_reflections.rs`](../../../examples/sgl-3d/examples/planar_reflections.rs).
 
 The examples live in the repository, not the published crate:
@@ -289,13 +289,10 @@ and an asynchronous readback.
 | --- | --- |
 | Units, axes, glam version, poses, history | [Conventions](../README.md#dependencies-and-data-conventions), [3D development](../../../docs/3d-development.md) |
 | Frame lifecycle in detail | [Retained scene and frame lifecycle](../README.md#retained-scene-and-frame-lifecycle) |
-| Lightmaps, irradiance atlases and ambient cubes | [Baked diffuse lighting](../README.md#baked-diffuse-lighting) |
-| Light the game computes, relit by region (a voxel world's sky and block light) | [Irradiance volume](../README.md#irradiance-volume) |
-| Bounce light without a bake | [Dynamic diffuse GI](../README.md#dynamic-diffuse-gi) |
-| A sky and sun colour for any time of day, without a panorama | [Procedural sky](../README.md#procedural-sky) |
-| A look over the whole lit scene before the tone map (underwater, a tint by distance), or one over the displayed picture | [HDR effects](../README.md#hdr-effects) |
+| Lightmaps, irradiance atlases, irradiance volumes, dynamic GI, and sky | [Lighting and shadows](features.md#lighting-and-shadows) |
+| A look over the whole lit scene before the tone map (underwater, a tint by distance) | [HDR effects](../README.md#hdr-effects) |
 | Highlight a targeted block, entity or interactable, through walls too | [Outlines](../README.md#outlines) |
-| A feature's API, data format and limits | Its section in the [package README](../README.md) |
+| Asset, KTX2 compression, and platform limits | [Features](features.md), [package README](../README.md#asset-and-environment-limits) |
 | Rendering rules and roadmap | [SGL3D spec](../../../specs/sgl3d.md) |
 | How SGL3D's code is structured, for changing SGL3D itself | [SGL3D architecture](../../../specs/sgl3d-architecture.md), [code structure](../README.md#code-structure) |
 | Why something is the way it is | [Decisions](../../../specs/decisions.md) |
@@ -339,7 +336,7 @@ and an asynchronous readback.
 - Refresh a live specular probe only where something it shows moves, and
   only as often as the game can afford: nothing refreshes one unless the
   game calls `Renderer::refresh_specular_probe`, and `ProbeRefreshPace`
-  bounds what a call costs ([live probes](../README.md#live-specular-probes)).
+  bounds what a call costs ([live probes](features.md#lighting-and-shadows)).
 - Persist `settings::Settings` in the game's own settings record and follow
   the [preset rules](settings.md#presets).
 - Build scene and frame values from their defaults and set only what

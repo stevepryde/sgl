@@ -37,8 +37,7 @@ use crate::content::lighting::DirectionalShadow;
 use glam::camera;
 use glam::{DVec3, Mat3, Mat4, Vec3, Vec4};
 
-/// The most cascades a shadow has (`FRAME_SHADOW_CASCADES` in uniforms.wgsl).
-pub(crate) const MAX_SHADOW_CASCADES: usize = 4;
+pub(crate) use crate::shading::uniforms::MAX_SHADOW_CASCADES;
 /// Bevy's default `overlap_proportion`: each cascade starts this share of
 /// the previous cascade's far bound before that bound ([`next_near_bound`]),
 /// and shading blends the two across the overlap.

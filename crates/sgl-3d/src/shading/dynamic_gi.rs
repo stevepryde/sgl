@@ -1,7 +1,8 @@
 //! The Rust side of dynamic_gi.wgsl: a cascade as the frame holds it, the
 //! probe texture's format and size, which the dynamic GI stage allocates and
 //! lit group 0 binds, and the constants both languages lay it out by.
-use crate::scene::dynamic_gi::ProbePlacement;
+use crate::content::dynamic_gi::DynamicGiVolume;
+use glam::Vec3;
 
 /// `DdgiCascade` in dynamic_gi.wgsl: one cascade of the frame's.
 #[repr(C)]
@@ -21,17 +22,17 @@ pub(crate) struct CascadeUniform {
 }
 
 impl CascadeUniform {
-    pub fn of(placement: &ProbePlacement) -> Self {
+    pub fn new(volume: &DynamicGiVolume, scroll: [u32; 3], fade: Vec3) -> Self {
         Self {
-            origin: placement.volume.origin.to_array(),
+            origin: volume.origin.to_array(),
             padding_origin: 0.,
-            spacing: placement.volume.spacing.to_array(),
+            spacing: volume.spacing.to_array(),
             padding_spacing: 0.,
-            probes: placement.volume.probes,
+            probes: volume.probes,
             padding_probes: 0,
-            scroll: placement.scroll,
+            scroll,
             padding_scroll: 0,
-            fade: placement.fade.to_array(),
+            fade: fade.to_array(),
             padding_fade: 0.,
         }
     }

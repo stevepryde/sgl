@@ -373,39 +373,10 @@ The code's structure follows the
      acceptable as sources of technique.
    - `sgl-post-fx` is SGL's wgpu effects library, initially derived from
      DiligentFX's SSR, TAA and shared context. It follows RD-2 and evolves for
-     SGL3D, without an upstream feature-set or 1:1 conformance obligation.
-     SSR caps its stored GGX sample PDF at binary16's largest finite value,
-     so glossy grazing rays cannot lose their reconstruction weight through
-     an infinite PDF on a backend that does not saturate conversion.
-     Its `PROVENANCE.md` retains source references and useful algorithm notes;
-     an exhaustive difference catalogue is not required. Scene and frame
-     integration belongs in SGL3D. TAA's placeholder for a new feature set
-     starts history confidence as a reset sample, independently of the input
-     colour's alpha; the following resolve ramps up the history weight.
-     The shared context reads a caller-supplied
-     camera buffer or uploads inline cameras into its own allocation; switching
-     sources between frames must never write into the caller’s buffer.
-     Its half-resolution SSR reconstructs from
-     the ray of the 2×2 block containing each displaced pixel centre; at
-     roughness zero each complete block reads only its own ray. An unpaired
-     final row or column clamps to the existing ray grid. Full-resolution
-     reconstruction keeps its per-pixel ray grid. SSR's virtual-point distance
-     is the maximum distance among confirmed hits with non-negligible BRDF
-     weight; missed ray endpoints cannot supply it. With no such hit the
-     distance is zero and the resolved depth is the reflecting surface's.
-     SSR temporal accumulation
-     compares only candidates inside the previous viewport: an off-screen or
-     behind-camera virtual point cannot discard a valid surface reprojection.
-     Existing depth disocclusion and surface-signal rejection still apply.
-     A half-resolution block is
-     eligible when any sampled pixel meets the full-resolution reflection
-     predicate. Its ray starts at an eligible pixel in that quad, preserving
-     the preferred stochastic offset when it qualifies; rough or background
-     neighbors cannot veto a reflective surface. SSR treats as background
-     only depths at or beyond the effect camera's far plane, whatever the
-     near plane. Every pass after the full-resolution mask takes a pixel's
-     reflection eligibility from that mask, which evaluated the predicate on
-     the full-precision roughness, rather than re-testing a stored copy.
+     SGL3D without an upstream feature-set or 1:1 conformance obligation.
+     Scene and frame integration belong in SGL3D; effect contracts and
+     adaptation notes live in [`crates/sgl-post-fx/README.md`](../crates/sgl-post-fx/README.md)
+     and [`PROVENANCE.md`](../crates/sgl-post-fx/PROVENANCE.md).
    - Exception: the external `sp-fidelity` (FSR3) is a 1:1 port. It diverges
      from upstream only
      where wgpu or WGSL force it, to fix a known upstream bug, or by owner
@@ -413,26 +384,30 @@ The code's structure follows the
      nothing else that is not upstream. Integration belongs in SGL3D.
 3. **RD-3 — Replace, then delete.** When a new implementation is better at
    comparable cost, remove the old path with its settings, tests, docs and
-   records in the same change, and update Hyperdrive in a paired change. A
-   changed bake data format regenerates the consumer's baked assets in that
-   paired change. Keep an alternative only as a setting with a real
-   quality/performance trade-off (S3D-6).
+   records in the same change. Record required code, setting, or baked-asset
+   migrations in `CHANGELOG.md` and advance semver under [D-52](decisions.md)
+   so consuming games adopt the change deliberately without requiring a
+   cross-repository paired commit. Keep an alternative only as a setting with a
+   real quality/performance trade-off (S3D-6).
 4. **RD-4 — Proportionate checks.** `bun scripts/tasks.ts check` stays the
    required check. Add a test only where it can fail at a real boundary: API
    behaviour, resource and history lifetime, coordinate conventions, or frame
    invariants such as finite output. Automated tests must not depend on
    interpreting images. Rendering behaviour over frames is tested in the
    [scenario harness](testing.md#sgl3d-scenario-harness).
-5. **RD-5 — Judge the look in the game.** Iterate with fixed-camera captures and
-   short moving sequences from the real consumer, compared with the previous
-   build and the concept art. Agents should look at captures to find and fix
-   problems and describe what they see plainly, but must not declare materials,
-   reflections or motion correct: the owner judges the look and files issues.
-   Check temporal features in motion.
+5. **RD-5 — Judge the look on representative scenes.** Iterate with fixed-camera
+   captures and deterministic moving sequences on SGL's benchmark scenes
+   ([Bistro](../examples/sgl-3d/BISTRO.md), [Sponza](../examples/sgl-3d/SPONZA.md),
+   `streaming`) or a consuming game when working alongside one. Agents should
+   inspect captures to find and fix problems and describe what they see
+   plainly, but must not declare materials, reflections or motion visually
+   correct: the owner judges the look and files issues. Check temporal features
+   in motion.
 6. **RD-6 — Measure per-pass GPU time.** Performance work uses per-pass GPU
-   timestamps from release builds on the consumer's moving route, reported as
-   median and p95 with resolution and settings. Wall-clock completion time is
-   not GPU time. Frame budgets belong to the game.
+   timestamps from release builds (`timing::GpuTiming`) on repeatable moving
+   routes (`streaming`, `measure-browser`, Bistro, Sponza), reported as median
+   and p95 with resolution and settings. Wall-clock completion time is not GPU
+   time. Frame budgets belong to the game.
 7. **RD-7 — Lean records.** Specs hold API contracts and decisions. Do not add
    design records, equations, evidence tables or measurement logs to specs or
    docs; usage belongs in the package README and provenance in source headers.
@@ -443,9 +418,8 @@ The code's structure follows the
 
 ## Roadmap
 
-The status below reflects the `0.4.1` release. Parenthesized numbers
-are stable roadmap labels, not GitHub issue numbers. Keep this status current
-when a roadmap feature lands. The
+Parenthesized numbers are stable roadmap labels, not GitHub issue numbers. Keep
+this status current when a roadmap feature lands. The
 [SGL project](https://github.com/users/stevepryde/projects/12) owns priority
 and status; link implementation work and follow-ups from
 [public issues](https://github.com/stevepryde/sgl/issues). The
@@ -461,8 +435,7 @@ current capabilities and limits.
   directional shadows (15), cached local-light shadow atlas (14),
   contact-hardening soft shadows from the maps by the lights' sizes (#824),
   rectangular area lights (16), and screen-space contact shadows for the
-  directional light (#825, `Settings::contact_shadows`). See [lights](../crates/sgl-3d/README.md#point-spot-and-rectangle-lights)
-  and [shadows](../crates/sgl-3d/README.md#local-light-shadows).
+  directional light (#825, `Settings::contact_shadows`). See [lighting and shadows](../crates/sgl-3d/docs/features.md#lighting-and-shadows).
 - **Image (6):** tone mapping, exposure, local exposure, colour grading, and bloom.
   Sectional grading blends shadows with midtones around `midtones_start`
   and midtones with highlights around `midtones_end`, over 0.1 either side
@@ -471,7 +444,7 @@ current capabilities and limits.
   transition.
   Colour grading's hue is a rotation in radians, periodic every 2π in either
   direction, including angles beyond one turn.
-  See [image controls](../crates/sgl-3d/README.md#exposure-bloom-and-colour-grading).
+  See [image controls](../crates/sgl-3d/docs/features.md#image-quality-and-post-processing).
 - **Content:** alpha-masked and blended materials (17), transmissive glass
   and water (refraction, volume attenuation and dispersion,
   [#243](https://github.com/stevepryde/sgl/issues/243)), skinned meshes and
@@ -497,11 +470,9 @@ current capabilities and limits.
   ([#871](https://github.com/stevepryde/sgl/issues/871)), and outlines of
   selected instances over the displayed picture
   ([#869](https://github.com/stevepryde/sgl/issues/869)).
-  See [motion blur](../crates/sgl-3d/README.md#motion-blur),
-  [depth of field](../crates/sgl-3d/README.md#depth-of-field),
-  [HDR effects](../crates/sgl-3d/README.md#hdr-effects),
-  [outlines](../crates/sgl-3d/README.md#outlines) and
-  [fog](../crates/sgl-3d/README.md#volumetric-fog).
+  See [post-processing features](../crates/sgl-3d/docs/features.md#image-quality-and-post-processing),
+  [HDR effects](../crates/sgl-3d/README.md#hdr-effects), and
+  [outlines](../crates/sgl-3d/README.md#outlines).
 - **Procedural sky ([#832](https://github.com/stevepryde/sgl/issues/832)):**
   a physically based sky a game names as its frame's environment in place of
   a map (`FrameEnvironment::Sky`): Hillaire 2020's tables from the frame's
@@ -513,8 +484,8 @@ current capabilities and limits.
   [#21](https://github.com/stevepryde/sgl/issues/21)):** a volume of probes
   the game places lights surfaces with bounce light alongside game-authored
   lightmaps, irradiance atlases and ambient cubes
-  ([dynamic GI](../crates/sgl-3d/README.md#dynamic-diffuse-gi)), scrolled
-  with the player by whole spacings; its adoption by the consumer remains.
+  ([dynamic GI](../crates/sgl-3d/docs/features.md#lighting-and-shadows)), scrolled
+  with the player by whole spacings.
 - **Hardware ray-traced reflections and shadows (13,
   [#23](https://github.com/stevepryde/sgl/issues/23)):** behind the opt-in
   `Settings::hardware_ray_tracing` (off by default, [D-28](decisions.md)),
@@ -560,7 +531,7 @@ current capabilities and limits.
   content like the examples' they cost the GPU what the CPU-built
   indexed draws did ([#192](https://github.com/stevepryde/sgl/issues/192)). The cascades' occlusion culling, a design of its own
   whose pyramids #192 found would cost more than they save on the
-  examples' routes, and the consumer's adoption remain.
+  examples' routes, remains unbuilt.
 
 ### Planned
 
@@ -573,5 +544,6 @@ Nothing remains in the roadmap order. DLSS and MetalFX upscaling (12,
 - A game and the examples render caller-created content through `sgl-3d`
   without game-specific code or a duplicated renderer, natively and on the
   browser's WebGPU (`browser_smoke`).
-- The required check passes, and the real consumer exercises creation, updates,
-  resize, submission and presentation after each integrated change.
+- Focused checks (and the batch/release full check) pass, with scenario suites
+  and in-repo examples exercising creation, updates, resize, submission and
+  presentation without requiring access to external game repositories.

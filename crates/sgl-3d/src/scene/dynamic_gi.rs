@@ -49,6 +49,12 @@ pub(crate) struct ProbePlacement {
     pub fade: Vec3,
 }
 
+impl ProbePlacement {
+    pub(crate) fn uniform(&self) -> crate::shading::dynamic_gi::CascadeUniform {
+        crate::shading::dynamic_gi::CascadeUniform::new(&self.volume, self.scroll, self.fade)
+    }
+}
+
 impl InstalledVolume {
     /// It as a frame packs it, with its origin in a render frame at
     /// `render_origin`.

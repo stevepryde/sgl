@@ -38,8 +38,8 @@ libraries and libudev.
   plausibly use is not built.
   Preserve the game/library boundary in [architecture](specs/architecture.md).
   Plan a feature, setting, public type, port or refactor with the
-  [architect skill](.claude/skills/sgl-architect/SKILL.md) before building it,
-  and put its architecture fit in the issue.
+  [architect skill](.agents/skills/sgl-architect/SKILL.md) on Gemini 4 Carbon
+  before building it, and put its architecture fit in the issue.
 - Breaking changes are an expected part of SGL's evolution. Prefer a clear
   API over compatibility shims, and give consumer agents actionable migration
   instructions in [CHANGELOG.md](CHANGELOG.md). Every consumer-visible change
@@ -137,19 +137,19 @@ Agents plan, implement, review and land every change ([D-50](specs/decisions.md)
 only where it adds something, such as work that needs a visible home while
 unfinished, or a change the owner has asked to see before it lands.
 
-1. **Plan.** The issue holds the plan and stays the record of why.
-2. **Implement.** Work on a branch from the tip of `origin/main`. Run the
+1. **Plan** (Carbon). The issue holds the plan and stays the record of why.
+2. **Implement** (Neon). Work on a branch from the tip of `origin/main`. Run the
    focused checks ([Validate](#validate)) on the final commit, push the
    branch, and report what changed, the evidence, what was run, anything not
    done, and the commit.
 3. **Review, in proportion.** A change that adds or alters a stage, a shared
    contract, a layer boundary or a public type (AR-9), and any other whose
-   consequence or uncertainty warrants it, gets an independent agent's review
+   consequence or uncertainty warrants it, gets an independent Carbon review
    of the pushed branch against the contracts (AR-10). A localized change
    that follows established patterns gets the landing agent's own reading of
    the diff. Findings are resolved on the branch.
-4. **Land.** Merge `main` into the branch, repeat the checks that could have
-   been invalidated, then put the change on `main` as one commit by
+4. **Land.** Rebase onto `origin/main`, repeat any checks that could have
+   been invalidated, then put the change on `main` as one linear commit by
    fast-forward push. Its message is the record: what was wrong or wanted,
    what changed and why, the evidence, how it was reviewed, known limits, and
    `Closes #n`. Delete the branch. Never force-push `main`.
@@ -188,12 +188,8 @@ A published version cannot be replaced. A defect found afterwards is fixed in
 a new version, with its correction under `Unreleased`; released changelog
 sections stay as written.
 
-First-party changes use the repository's [MIT OR Apache-2.0 terms](LICENSE).
-Third-party code keeps its original licence and attribution; follow
-[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) and the owning package's
-provenance instructions. The notices cover copied/ported code and bundled
-assets, not dependencies fetched separately by Cargo. When adding or removing
-bundled material, update `licenses/upstreams.json` and run
-`bun scripts/refresh-licenses.ts`. Preserve the original licence files and source
-headers. Dependency/port changes also refresh the distribution bundle; follow
-[the licensing workflow](docs/licensing.md).
+First-party changes use [MIT OR Apache-2.0](LICENSE). Copied or ported
+third-party material keeps its original licence, headers, and entry in
+[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) via `licenses/upstreams.json`
+and `bun scripts/refresh-licenses.ts`; dependency or port updates also refresh
+`DISTRIBUTION_NOTICES.txt` per [the licensing workflow](docs/licensing.md).

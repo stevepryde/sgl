@@ -246,7 +246,7 @@ struct Query {{ position:vec4<f32>, geometry_normal:vec4<f32>, normal:vec4<f32>,
     });
     let mut packed = [bytemuck::Zeroable::zeroed(); DYNAMIC_GI_MAX_CASCADES];
     for (packed, cascade) in packed.iter_mut().zip(cascades) {
-        *packed = layout::CascadeUniform::of(&cascade.placement);
+        *packed = cascade.placement.uniform();
     }
     let frame = uniforms::FrameUniform {
         flags: uniforms::FRAME_DYNAMIC_GI,
@@ -680,7 +680,7 @@ struct Query {{ position:vec4<f32>, geometry_normal:vec4<f32>, normal:vec4<f32>,
         cache: None,
     });
     let mut packed = [bytemuck::Zeroable::zeroed(); DYNAMIC_GI_MAX_CASCADES];
-    packed[0] = layout::CascadeUniform::of(&placement);
+    packed[0] = placement.uniform();
     let frame_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
         contents: bytemuck::bytes_of(&uniforms::FrameUniform {
