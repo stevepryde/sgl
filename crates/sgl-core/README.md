@@ -11,6 +11,7 @@ same API.
 | --- | --- |
 | Fixed-step simulation and interpolation | [`time::FixedClock`](src/time.rs) |
 | Client prediction, server input queues and snapshot interpolation | [`prediction`](src/prediction.rs) |
+| Deterministic per-step session recording and replay | [`replay`](src/replay.rs) |
 | Schema-driven canonical hashing and raw byte digests | [`StateHasher`, `CanonicalWrite`, `Digest`](src/hash.rs) |
 | Frozen seeded random stream | [`SplitMix64`, `derive_stream_seed`](src/rng.rs) |
 | General seeded randomness | [`random::Rng`](src/random.rs) |
@@ -69,7 +70,7 @@ refuses unless `insert_recent` is what fills it. For
 diagnostics: `Predictor::corrections` and `pending().len()`,
 `InputQueue::gaps` and `late`, `SnapshotBuffer::len` and `extrapolations`.
 
-`SplitMix64` and canonical hashes have frozen cross-target contracts.
+`SplitMix64`, `replay::Recording` binary streams, and canonical hashes have frozen cross-target contracts.
 `random::Rng` is deterministic for a seed, the same on every target, within
 its dependency version;
 its stream is not promised across dependency upgrades. Choose according to

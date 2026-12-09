@@ -73,7 +73,7 @@ and rendering settings.
 
 | Crate | Provides |
 | --- | --- |
-| [sgl-core](crates/sgl-core/README.md) | Fixed-step time, grids, hashing, seeded RNG, animation, and math |
+| [sgl-core](crates/sgl-core/README.md) | Fixed-step time, prediction, session replay, grids, hashing, seeded RNG, animation, and math |
 | [sgl-physics](crates/sgl-physics/README.md) | Kinematic physics in 2D and 3D: box bodies, worlds, queries, and a mover |
 | [sgl-net](crates/sgl-net/README.md) | Opaque-payload UDP, WebSocket, memory, and simulated transports |
 | [sgl-input](crates/sgl-input/README.md) | Controller discovery, events, held state, and rumble |

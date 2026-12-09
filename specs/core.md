@@ -120,10 +120,25 @@ identical results from it.
    snapshot alone, one snapshot being enough, with `ticks` the time past it
    and at most `max_extrapolation_ticks`: `Extrapolated` within the bound,
    `Held` with the state at the bound beyond it.
+10. **Replay.** `replay` records one caller-defined [`ReplayInput`] per fixed
+    simulation step with a validated header (`version_tag` up to
+    `MAX_VERSION_TAG_BYTES`, nonzero `hz`, `seed`) and optional state-digest
+    checkpoints (`Digest`) for recorded steps. `Recording::to_bytes` and
+    `from_bytes` encode and decode a canonical little-endian run-length-encoded
+    binary format (`SGLR`, version `1`) that coalesces consecutive identical
+    encoded inputs, sorts checkpoints strictly ascending by step, rejects
+    trailing bytes, and validates all untrusted lengths, step totals, and
+    expanded wire-and-in-memory byte bounds (`MAX_RECORDING_STEPS`,
+    `MAX_INPUT_BYTES`, `MAX_DECODED_INPUT_BYTES`) symmetrically with checked
+    arithmetic before allocating.
+    `Replayer::new` rejects version-tag mismatches (`ReplayError::VersionMismatch`),
+    yields each recorded `(step, &I)` in order via `next_step`, and reports the
+    exact diverging checkpoint step in `verify_digest` (`ReplayDrift`).
 
 ## Acceptance
 
 - The frozen fixtures in `tests/sgl-core/tests/parity.rs` produce identical
   values on native and `wasm32`.
 - A seeded `AnimationSequence`, `FixedClock`, and `SplitMix64` replay
-  identically from the same inputs.
+  identically from the same inputs, and a `replay::Recording` replays
+  identically under both render-paced and `CatchUp` clocks.

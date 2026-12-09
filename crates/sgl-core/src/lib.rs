@@ -8,6 +8,7 @@ mod hash;
 pub mod math;
 pub mod prediction;
 pub mod random;
+pub mod replay;
 mod rng;
 pub mod time;
 

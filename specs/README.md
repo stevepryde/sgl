@@ -8,7 +8,7 @@ These documents define the library's required behavior. For usage, start with
 | --- | --- |
 | Game/library ownership and crate dependencies | [Architecture](architecture.md) |
 | Languages, runtime, and platform choices | [Stack](stack.md) |
-| Deterministic helpers, time, animation | [Core](core.md) |
+| Deterministic helpers, time, animation, prediction, and replay | [Core](core.md) |
 | Kinematic physics: shapes, worlds, queries, the mover | [Physics](physics.md) |
 | 2D assets, text, UI, and tool composition | [Client building blocks](client.md) |
 | 2D sprite and canvas rendering | [Rendering](rendering.md) |
