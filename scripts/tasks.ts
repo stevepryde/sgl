@@ -3,17 +3,25 @@ import { mkdirSync, rmSync } from "node:fs";
 const [task, ...options] = Bun.argv.slice(2);
 
 const USAGE =
-  "usage: bun scripts/tasks.ts check | check-browser | mutants [--package <crate>] | " +
+  "usage: bun scripts/tasks.ts check | check-browser | bench [--suite 3d|2d|sim|browser] [--case <substring>] [--frames <count>] [--warmup <count>] [--size <WxH>] [--browser] [--skip-build] [--output <path.json>] [--compare <before.json> [<after.json>]] | mutants [--package <crate>] | " +
   "measure-browser [--baseline | --bistro | --loading [--ordinary] [--jobs-per-frame <count>]] [--frames <count>] [--radius <across>,<up>] [--occlusion] [--output <json>] [--skip-build] [--scaled] [--prepared] [--local-shadows] [--depth-of-field off|low|medium|high] [--hdr-effect] [--outline off|sparse|dense] [--capture <png>] [--asset-dir <directory>] [--fixture <json>] [--settings <json>] [--view <camera>] [--size <WxH>] [--warmup <count>] [--exposure <stops>] [--aa taa|smaa|fsr3|off] [--fsr-quality native|quality|balanced|performance|ultra] [--fsr-set selected|core] [--cascades <1..4>] [--motion] [--rect-light] [--no-cookies] [--sequence <directory>] [--observe-gi] [--no-normal-maps] [--split] [--compile] [--ray-data enabled|disabled] [--compressed-manifest <basename>] | " +
   "measure-browser --sprites [--count <sprites>] [--frames <count>] [--skip-build] | " +
   "measure-browser --startup [--scene minimal|opening] [--runs <count>] [--startup-path ordinary|prepared] [--captures <directory>] [--output <json>] [--skip-build]";
 
 if (task === "check-browser") {
   if (options.length !== 0) throw new Error(USAGE);
+} else if (task === "bench") {
+  // runBench checks its own options.
 } else if (task === "measure-browser") {
   // measureBrowser checks its own options.
 } else if (task !== "mutants" && (task !== "check" || options.length !== 0)) {
   throw new Error(USAGE);
+}
+
+if (task === "bench") {
+  const { runBench } = await import("./bench");
+  await runBench(options);
+  process.exit(0);
 }
 
 // Default CJS node runner can keep the event loop alive after tests; ESM node exits.

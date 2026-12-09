@@ -2616,8 +2616,11 @@ dependencies = [
 name = "sgl-2d-examples"
 version = "0.16.0"
 dependencies = [
+ "pollster",
+ "serde_json",
  "sgl-2d",
  "sgl-core",
+ "wgpu",
  "winit",
 ]
 
@@ -2820,6 +2823,7 @@ version = "0.16.0"
 dependencies = [
  "postcard",
  "serde",
+ "serde_json",
  "sgl-2d",
  "sgl-core",
  "sgl-net",

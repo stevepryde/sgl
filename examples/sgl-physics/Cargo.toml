@@ -13,6 +13,7 @@ workspace = true
 [dev-dependencies]
 postcard.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sgl-2d.workspace = true
 sgl-core.workspace = true
 sgl-net = { workspace = true, features = ["udp"] }

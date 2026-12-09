@@ -114,6 +114,19 @@ or failing check precisely; do not describe skipped work as passing.
 Mutation testing is a separate periodic audit, described in
 [testing](specs/testing.md), not an extra submission gate.
 
+For short, deterministic before/after performance measurements across 3D, 2D,
+simulation, and optional browser WebGPU (outside `check`, run sequentially per
+[D-54](specs/decisions.md)):
+
+```sh
+bun scripts/tasks.ts bench --output target/bench-before.json
+bun scripts/tasks.ts bench --output target/bench-after.json --compare target/bench-before.json
+```
+
+Use `--suite 3d|2d|sim|browser`, `--case <substring>`, `--browser`, or
+`--compare <before.json> <after.json>` to narrow runs or diff saved reports.
+Write JSON reports only to ignored paths such as `target/`, never `docs/`.
+
 For API documentation, run `cargo doc --workspace --no-deps`. Runnable entry
 points are linked from the [consumer guide](docs/README.md).
 
