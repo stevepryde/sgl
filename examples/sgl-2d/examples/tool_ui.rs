@@ -14,7 +14,9 @@ mod native {
     use sgl_2d::assets::{Assets, Texture};
     use sgl_2d::canvas::text::{HAlign, TextRenderer, TextStyle, VAlign};
     use sgl_2d::canvas::{Camera, Context, DrawList, Rect, Renderer};
-    use sgl_2d::ui::{IconButton, Splitter, SplitterAxis, Ui, UiCursor, UiInput, UiKey, UiTheme};
+    use sgl_2d::ui::{
+        IconButton, Slider, Splitter, SplitterAxis, Ui, UiCursor, UiInput, UiKey, UiTheme,
+    };
     use sgl_core::math::Vec2;
     use winit::application::ApplicationHandler;
     use winit::dpi::LogicalSize;
@@ -44,6 +46,7 @@ mod native {
         light_tools: bool,
         modifiers: ModifiersState,
         grid: bool,
+        grid_opacity: f32,
     }
 
     impl Demo {
@@ -93,6 +96,7 @@ mod native {
                 light_tools: false,
                 modifiers: ModifiersState::default(),
                 grid: true,
+                grid_opacity: 0.35,
             }
         }
 
@@ -134,7 +138,7 @@ mod native {
             for x in (0..view.x as u32).step_by(48).filter(|_| self.grid) {
                 frame.rect(
                     Rect::new(x as f32, 0.0, 1.0, view.y),
-                    [0.45, 0.5, 0.55, 0.35],
+                    [0.45, 0.5, 0.55, self.grid_opacity],
                 );
             }
             self.pane = self.pane.max(220.0).min((view.x - 240.0).min(440.0));
@@ -227,21 +231,42 @@ mod native {
                 50,
                 16.0,
             );
+            let opacity_rect = Rect::new(12.0, top + 78.0, self.pane - 24.0, 28.0);
+            frame.slider(
+                Slider::new("grid-opacity", opacity_rect, 0.0, 1.0)
+                    .label("Grid opacity")
+                    .step(0.05)
+                    .decimals(2)
+                    .px(14.0)
+                    .disabled(!self.grid),
+                &mut self.grid_opacity,
+            );
+            frame.tooltip_for(
+                "grid-opacity",
+                opacity_rect,
+                bounds,
+                if self.grid {
+                    "Drag or use Left/Right/Home/End to adjust grid opacity"
+                } else {
+                    "Grid opacity unavailable while the grid is hidden"
+                },
+                14.0,
+            );
             frame.label(
-                Rect::new(12.0, top + 80.0, self.pane - 24.0, 28.0),
+                Rect::new(12.0, top + 114.0, self.pane - 24.0, 28.0),
                 "Layers",
                 &style,
                 HAlign::Left,
                 VAlign::Center,
             );
             frame.label(
-                Rect::new(self.pane - 80.0, top + 80.0, 56.0, 28.0),
+                Rect::new(self.pane - 80.0, top + 114.0, 56.0, 28.0),
                 "Visible",
                 &style,
                 HAlign::Right,
                 VAlign::Center,
             );
-            let scroll_y = top + 116.0;
+            let scroll_y = top + 150.0;
             frame.scroll_area_begin(
                 "layers",
                 Rect::new(12.0, scroll_y, self.pane - 24.0, view.y - scroll_y - 12.0),

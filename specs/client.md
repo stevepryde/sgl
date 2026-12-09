@@ -131,10 +131,21 @@ Aseprite loader. The GPU pipeline itself is in [rendering](rendering.md).
    typing. Opening drafts use scientific notation when fixed-point text exceeds
    the 24-character editing limit. The typed text is re-parsed whenever it changes — a parse that succeeds
    stores the number and one that fails leaves the value. Every stored value
-   is clamped into the field's range. A scrollbar-thumb drag or a numeric
-   scrub blocks other pointer controls (no hover, no press) until its
-   release, or the first frame with the button up when the release was
-   missed. Widgets emit only to the screen channel.
+   is clamped into the field's range. A scrollbar-thumb drag, a numeric scrub,
+   or a horizontal `Slider` drag blocks other pointer controls (no hover, no
+   press) until its release, or the first frame with the button up when the
+   release was missed. Widgets emit only to the screen channel.
+   A horizontal `slider` edits a caller-owned `f32` within finite `[min, max]`
+   bounds: pressing inside its visible rect jumps the value to the pointer and
+   captures pointer travel outside the rect across frames (reporting
+   `pointer_captured`) until release, a missed-release button-up frame,
+   removal, disabling, or `cancel_interactions`. Optional positive finite `step`
+   quantizes pointer drags and keyboard `Left`/`Right` adjustments (continuous
+   sliders step by 1% of the range); `Home`/`End` jump to `min`/`max`. When
+   `max < min`, `max` wins; non-finite bounds never mutate the value; a
+   non-finite value draws at `0.0` and resets into range on interaction.
+   Disabled sliders remain focusable for `tooltip_for` explanation without
+   mutating their value.
    A splitter captures pointer travel along its configured axis, changes a
    caller-owned extent within supplied bounds, and returns resize cursor intent.
    When `max` falls below `min` (a viewport too small for both panes), `max`

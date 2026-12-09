@@ -77,7 +77,10 @@ Keep focus-loss handling, clipboard access, layout, and persistence in the
 game. Clearable line and password edits keep text and the caret left of their
 visible clear button. Numeric fields scrub from horizontal travel; a drag on
 either axis prevents the click from opening typing. Oversized numeric typing
-drafts use scientific notation to leave room for edits. [Tool composition](../../specs/client.md#tool-composition) documents
+drafts use scientific notation to leave room for edits. Horizontal sliders
+(`Slider` / `UiFrame::slider`) jump on press, capture off-rect drags through
+`Ui::pointer_captured`, support optional step snapping and `Left`/`Right`/`Home`/`End`
+keyboard adjustment, and stay focusable when disabled for `tooltip_for`. [Tool composition](../../specs/client.md#tool-composition) documents
 pane layout, themes, input ordering, clipping, and keyboard behavior.
 Custom `overlay_panel_begin` controls remain below and pointer-blocked by
 open dropdown popovers and confirmation modals, even when submitted later.

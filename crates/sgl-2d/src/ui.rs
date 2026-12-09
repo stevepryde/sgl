@@ -70,6 +70,7 @@ mod input;
 mod layout;
 mod number_field;
 mod popup;
+mod slider;
 #[cfg(test)]
 mod test_ui;
 mod text_edit;
@@ -80,6 +81,7 @@ pub use button::IconButton;
 pub use input::{UiInput, UiKey};
 pub use layout::{Splitter, SplitterAxis, SplitterResponse, UiCursor};
 pub use number_field::NumberField;
+pub use slider::Slider;
 pub use theme::UiTheme;
 
 use input::FocusTarget;
@@ -215,6 +217,8 @@ pub struct Ui {
     /// re-parses it whenever it changes; dropped with the focus).
     number_edit: String,
     splitter_drag: Option<SplitterDrag>,
+    /// Horizontal slider drag in progress (widget id).
+    slider_drag: Option<u64>,
     pointer_consumed: bool,
 }
 
@@ -256,6 +260,7 @@ impl Ui {
             number_drag: None,
             number_edit: String::new(),
             splitter_drag: None,
+            slider_drag: None,
             pointer_consumed: false,
         }
     }
@@ -280,13 +285,13 @@ impl Ui {
         self.white
     }
 
-    /// Whether a splitter owns the pointer, including outside its handle.
-    /// Suppress world drags while true, including the release/removal frame.
-    /// Release, removal and
+    /// Whether a splitter or slider owns the pointer, including outside its
+    /// rect. Suppress world drags while true, including the release/removal
+    /// frame. Release, removal and
     /// [`cancel_interactions`](Self::cancel_interactions) end capture.
     #[must_use]
     pub fn pointer_captured(&self) -> bool {
-        self.pointer_consumed || self.splitter_drag.is_some()
+        self.pointer_consumed || self.splitter_drag.is_some() || self.slider_drag.is_some()
     }
 
     /// Whether a line-edit currently has keyboard focus (the app can use
@@ -336,6 +341,7 @@ impl Ui {
         self.thumb_drag = None;
         self.number_drag = None;
         self.splitter_drag = None;
+        self.slider_drag = None;
         self.pointer_consumed = false;
         self.open_popup = None;
     }
@@ -375,12 +381,14 @@ impl Ui {
         if release_then_press {
             self.active = None;
             self.splitter_drag = None;
+            self.slider_drag = None;
         }
         if release_then_press || !(input.mouse_down || input.mouse_released) {
             self.thumb_drag = None;
             self.number_drag = None;
+            self.slider_drag = None;
         }
-        self.pointer_consumed = self.splitter_drag.is_some();
+        self.pointer_consumed = self.splitter_drag.is_some() || self.slider_drag.is_some();
         self.keyboard_captured =
             self.focus.is_some() || self.open_popup.is_some() || self.modal_blocking;
         if input.keys.contains(&UiKey::Tab) {
@@ -444,6 +452,7 @@ impl Ui {
             key_used: false,
             focus_requested: false,
             splitter_seen: false,
+            slider_seen: false,
             popup_seen: false,
             scroll_scopes,
             wheel_consumed: false,
@@ -486,6 +495,7 @@ pub struct UiFrame<'a> {
     key_used: bool,
     focus_requested: bool,
     splitter_seen: bool,
+    slider_seen: bool,
     /// The open popup's dropdown was submitted this frame.
     popup_seen: bool,
     /// Open scroll areas, innermost last.
@@ -513,13 +523,14 @@ impl UiFrame<'_> {
     /// regions, while only the open modal/popover's contents bypass its gate.
     /// A modal's contents take the pointer only once it was shown last
     /// frame, so the press that opens it cannot also resolve it. While a
-    /// splitter, scrollbar thumb or numeric scrub owns the pointer, nothing
-    /// else hovers or takes a press.
+    /// splitter, scrollbar thumb, numeric scrub or slider owns the pointer,
+    /// nothing else hovers or takes a press.
     fn hit(&self, rect: &Rect) -> bool {
         let p = self.input.mouse_pos;
         self.ui.splitter_drag.is_none()
             && self.ui.thumb_drag.is_none()
             && self.ui.number_drag.is_none()
+            && self.ui.slider_drag.is_none()
             && contains(rect, p)
             && self.clip.is_none_or(|c| contains(&c, p))
             && if self.modal_scope.is_some() {
@@ -676,6 +687,9 @@ impl UiFrame<'_> {
         let released = self.input.mouse_released && !self.input.mouse_down;
         if released || !self.splitter_seen {
             self.ui.splitter_drag = None;
+        }
+        if released || !self.slider_seen {
+            self.ui.slider_drag = None;
         }
         if !self.popup_seen {
             self.ui.open_popup = None;

@@ -20,7 +20,7 @@ use sgl_2d::canvas::text::{HAlign, TextChannel, TextRenderer, TextStyle, VAlign}
 use sgl_2d::canvas::{
     Camera, DrawList, Gpu, LightFrame, LightingSpace, PointLight, Rect, Renderer, SpriteInstance,
 };
-use sgl_2d::ui::{FpsCounter, IconButton, NumberField, Ui, UiInput, UiKey};
+use sgl_2d::ui::{FpsCounter, IconButton, NumberField, Slider, Ui, UiInput, UiKey};
 use sgl_core::math::Vec2;
 
 /// Forwards to the system allocator, recording a backtrace of each
@@ -126,7 +126,14 @@ enum Phase {
     Modal,
     /// Tab pressed every frame, cycling focus through the widgets.
     Tab,
+    /// Dragging a horizontal slider with changing formatted values each frame.
+    SliderDrag,
 }
+
+const SLIDER: Rect = Rect {
+    min: Vec2::new(10.0, 256.0),
+    max: Vec2::new(250.0, 284.0),
+};
 
 const DROPDOWN: Rect = Rect {
     min: Vec2::new(300.0, 20.0),
@@ -149,6 +156,7 @@ struct Game {
     draft: String,
     secret: String,
     value: f32,
+    slider_value: f32,
     selected: usize,
     checked: bool,
     scroll: f32,
@@ -175,6 +183,7 @@ impl Game {
             draft: String::from("Forest room"),
             secret,
             value: 12.5,
+            slider_value: 25.0,
             selected: 1,
             checked: false,
             scroll: 0.0,
@@ -193,6 +202,7 @@ impl Game {
         let input = &mut self.input;
         input.mouse_pressed = false;
         input.mouse_released = false;
+        input.mouse_down = false;
         input.chars.clear();
         input.keys.clear();
         input.backspace = false;
@@ -209,9 +219,24 @@ impl Game {
                 input.mouse_pressed = true;
                 input.mouse_down = true;
             }
-            Phase::Dropdown => input.mouse_down = false,
-            Phase::Modal => {}
+            Phase::Dropdown | Phase::Modal => {}
             Phase::Tab => input.keys.push(UiKey::Tab),
+            // First frame captures the slider; subsequent frames drag between
+            // two x coordinates so the displayed value changes every frame.
+            Phase::SliderDrag if !self.ui.pointer_captured() => {
+                input.mouse_pos = Vec2::new(SLIDER.min.x + 60.0, SLIDER.min.y + 14.0);
+                input.mouse_pressed = true;
+                input.mouse_down = true;
+            }
+            Phase::SliderDrag => {
+                let x = if frame.is_multiple_of(2) {
+                    SLIDER.min.x + 60.0
+                } else {
+                    SLIDER.max.x - 60.0
+                };
+                input.mouse_pos = Vec2::new(x, SLIDER.min.y + 14.0);
+                input.mouse_down = true;
+            }
         }
 
         // World sprites in descending z, screen sprites interleaved.
@@ -311,6 +336,14 @@ impl Game {
             NumberField::default().decimals(3),
             px,
         );
+        ui.slider(
+            Slider::new("gain", SLIDER, 0.0, 100.0)
+                .label("Gain")
+                .step(0.5)
+                .decimals(2)
+                .px(px),
+            &mut self.slider_value,
+        );
         let area = Rect::new(260.0, 60.0, 200.0, 120.0);
         ui.scroll_area_begin("list", area, 400.0, &mut self.scroll);
         for row in 0..12u16 {
@@ -357,7 +390,13 @@ impl Game {
     }
 }
 
-const PHASES: [Phase; 4] = [Phase::Typing, Phase::Dropdown, Phase::Modal, Phase::Tab];
+const PHASES: [Phase; 5] = [
+    Phase::Typing,
+    Phase::Dropdown,
+    Phase::Modal,
+    Phase::Tab,
+    Phase::SliderDrag,
+];
 /// Frames that warm every buffer to its high-water mark (glyphs rasterize,
 /// scratch grows, the dropdown opens), then frames measured. Tab focus
 /// cycles through fewer widgets than the measured frames' period allows.
@@ -390,6 +429,7 @@ fn a_warm_cpu_frame_allocates_nothing() {
             Phase::Typing => assert!(game.ui.has_focus(), "the line edit is focused"),
             Phase::Dropdown => assert!(game.ui.any_popup_open(), "the dropdown is open"),
             Phase::Modal | Phase::Tab => assert!(game.ui.keyboard_captured()),
+            Phase::SliderDrag => assert!(game.ui.pointer_captured(), "the slider is dragging"),
         }
         assert!(game.list.screen.len() > 20 && game.list.world.len() > 20);
         assert!(
