@@ -692,6 +692,14 @@ size, and record counts must fit `u32`.
   completed frame or `View::geometry_stats_for_model` for a single model.
 - **CPU rays** against scene triangles: `geometry::triangles` and
   `obstructed_distance`.
+- **Output readback**: `read_output_texture_async` (and natively
+  `read_output_texture` and `capture_output_texture`) for `View::new` offscreen
+  textures, plus transfer-aware `View::read_output_async` (`View::read_output`,
+  `View::capture_output`) for `View::new_surface` surface textures, available in
+  normal shipping builds without `diagnostics`, reading `Rgba8*`, `Bgra8*` and
+  `Rgba16Float` output textures back as opaque display-referred sRGB RGBA8 for
+  screenshots and [`sgl-capture`](../../sgl-capture/README.md) offline video
+  (`examples/video_capture.rs`).
 - **Diagnostics** feature: `Settings::diagnostics` turns layers off (culling
   among them), runs the frame probe and captures the tone-mapped target;
   `View::diagnostic_target` (among its targets `Antialiased`, the linear

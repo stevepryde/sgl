@@ -74,6 +74,7 @@ and rendering settings.
 | Crate | Provides |
 | --- | --- |
 | [sgl-core](crates/sgl-core/README.md) | Fixed-step time, prediction, session replay, grids, hashing, seeded RNG, animation, and math |
+| [sgl-capture](crates/sgl-capture/README.md) | Zero-dependency offline fixed-rate video writer (`ffmpeg` MP4 natively; shared config/error types on `wasm32`) |
 | [sgl-physics](crates/sgl-physics/README.md) | Kinematic physics in 2D and 3D: box bodies, worlds, queries, and a mover |
 | [sgl-net](crates/sgl-net/README.md) | Opaque-payload UDP, WebSocket, memory, and simulated transports |
 | [sgl-input](crates/sgl-input/README.md) | Controller discovery, events, held state, and rumble |

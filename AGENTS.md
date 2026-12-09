@@ -63,7 +63,7 @@ support (`D-51`); add no promises or process for outside users.
   `main` as one linear commit per issue after proportional review
   ([Contributing](CONTRIBUTING.md#deliver-a-change)); open a PR only when it
   adds value.
-- **Workspace manifests:** all nine library crates share
+- **Workspace manifests:** all ten library crates share
   `workspace.package.version` and inherit dependencies from root
   `[workspace.dependencies]` (`workspace = true`). Keep `wgpu`, `naga`,
   `wasm-bindgen*`, `js-sys`, and `web-sys` as caret ranges; keep diagnostics

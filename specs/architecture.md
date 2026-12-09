@@ -76,8 +76,11 @@ library; their rules, content, and process layouts stay with the games.
    - `sgl-physics` — kinematic physics for 2D and 3D: box bodies, worlds the
      game answers (tile and voxel grids among them), queries and a mover; no
      rigid bodies ([physics](physics.md))
-   - `sgl-core` — deterministic grid, hash, time, animation, math, and RNG
-     helpers
+   - `sgl-core` — deterministic grid, hash, time, animation, prediction,
+     session replay, math, and RNG helpers
+   - `sgl-capture` — zero-dependency offline fixed-rate video writer
+     (`VideoWriter` via `ffmpeg` natively; shared config/error types on
+     `wasm32`)
 4. Native client, browser client, and headless server are all valid consumers.
    A server must be able to depend on `sgl-net`, `sgl-core`, `sgl-physics`, and
    `sgl-audio` (`--no-default-features` / headless) without wgpu or winit.

@@ -2687,6 +2687,8 @@ dependencies = [
  "serde_json",
  "sgl-2d",
  "sgl-3d",
+ "sgl-capture",
+ "sgl-core",
  "sgl-webgpu",
  "sp-fidelity-wgpu",
  "wasm-bindgen",
@@ -2706,6 +2708,8 @@ dependencies = [
  "serde_json",
  "sgl-2d",
  "sgl-3d",
+ "sgl-capture",
+ "sgl-core",
  "sp-fidelity",
  "wasm-bindgen-test",
  "wgpu",
@@ -2722,6 +2726,10 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
 ]
+
+[[package]]
+name = "sgl-capture"
+version = "0.16.0"
 
 [[package]]
 name = "sgl-core"

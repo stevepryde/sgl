@@ -1037,3 +1037,13 @@ untraced texels. (2) Fade DDGI probes behind the geometric tangent plane over `0
 to `2^-15` when open front-side probes weigh, and evaluate sky-specular visibility along the
 horizon-normalized reflection lobe. (3) Port Filament `ef1a133`'s `SpecularAO_Cones` for XeGTAO
 bent normals (`occlusion.wgsl`), computing bent normals in every AO view (superseding `D-178` (3)'s skip).
+- **D-187 — Public fallible 3D output readback and standalone `sgl-capture` offline video writer (#899, 2026-12-09).**
+  Context: `sgl-3d`'s `diagnostics::read` panicked and required the non-shipping `diagnostics`
+  feature, and games had no reusable fixed-rate offline video writer decoupled from GPU/wgpu crates.
+  Decision: (1) Export `sgl_3d::readback` (`OutputFrame`, `ReadbackError`,
+  `read_output_texture_async`, native `read_output_texture` / `capture_output_texture`, plus
+  transfer-aware `View::read_output_async` / `read_output` / `capture_output`) in normal shipping
+  builds, converting `Rgba8*`, `Bgra8*`, and `Rgba16Float` (IEC 61966-2-1 when linear) into opaque
+  display-referred sRGB RGBA8. (2) Add standalone zero-dependency crate `sgl-capture` (`VideoConfig`,
+  `VideoQuality`, `VideoError`, and native `VideoWriter` piping raw RGBA8 into `ffmpeg` `libx264`
+  with `+faststart`) so capture loops stay decoupled from encoding and immune to render stalls.

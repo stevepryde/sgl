@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/sgl-core",
+    "crates/sgl-capture",
     "crates/sgl-physics",
     "crates/sgl-net",
     "crates/sgl-2d",
@@ -26,6 +27,7 @@ members = [
 ]
 default-members = [
     "crates/sgl-core",
+    "crates/sgl-capture",
     "crates/sgl-physics",
     "crates/sgl-net",
     "crates/sgl-2d",
@@ -64,6 +66,7 @@ sgl-input = { version = "0.16.0", path = "crates/sgl-input" }
 sgl-3d = { version = "0.16.0", path = "crates/sgl-3d" }
 sgl-post-fx = { version = "0.16.0", path = "crates/sgl-post-fx" }
 sgl-core = { version = "0.16.0", path = "crates/sgl-core" }
+sgl-capture = { version = "0.16.0", path = "crates/sgl-capture" }
 sgl-physics = { version = "0.16.0", path = "crates/sgl-physics" }
 sgl-net = { version = "0.16.0", path = "crates/sgl-net", default-features = false }
 sgl-webgpu = { version = "0.16.0", path = "crates/sgl-webgpu" }

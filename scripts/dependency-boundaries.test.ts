@@ -16,6 +16,7 @@ import {
 const GPU = ["wgpu", "winit", "sgl-webgpu"];
 const SGL = [
   "sgl-core",
+  "sgl-capture",
   "sgl-physics",
   "sgl-net",
   "sgl-2d",
@@ -31,6 +32,20 @@ const NET_IO = ["tungstenite", "getrandom", "mio", "socket2", "web-sys"];
 // acceptance, core.md 1, physics.md 1, and D-75 for sgl-webgpu.
 const forbidden: Record<string, string[]> = {
   "sgl-core": ["sgl-net", "sgl-2d", "sgl-audio", ...GPU, ...NET_IO, "image", "fontdue"],
+  "sgl-capture": [
+    "sgl-core",
+    "sgl-physics",
+    "sgl-net",
+    "sgl-2d",
+    "sgl-audio",
+    "sgl-input",
+    "sgl-3d",
+    "sgl-post-fx",
+    ...GPU,
+    ...NET_IO,
+    "image",
+    "fontdue",
+  ],
   "sgl-physics": [
     "sgl-net",
     "sgl-2d",

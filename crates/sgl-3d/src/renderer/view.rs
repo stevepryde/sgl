@@ -423,6 +423,56 @@ impl View {
         self.output_encodes_srgb
     }
 
+    /// Reads back a texture rendered by this view as tightly packed, opaque
+    /// display-referred sRGB RGBA8 rows, using the view's resolved output
+    /// format and colour-space transfer (including [`Self::new_surface`]
+    /// browser sRGB float canvases and linear `ExtendedSrgbLinear` surfaces).
+    pub async fn read_output_async(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+    ) -> Result<crate::OutputFrame, crate::ReadbackError> {
+        if texture.format() != self.output_format {
+            return Err(crate::ReadbackError::FormatMismatch {
+                expected: self.output_format,
+                actual: texture.format(),
+            });
+        }
+        crate::readback::read_output_with_transfer_async(
+            device,
+            queue,
+            texture,
+            self.output_encodes_srgb,
+        )
+        .await
+    }
+
+    /// Blocking native wrapper around [`Self::read_output_async`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_output(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+    ) -> Result<crate::OutputFrame, crate::ReadbackError> {
+        pollster::block_on(self.read_output_async(device, queue, texture))
+    }
+
+    /// Reads back a texture rendered by this view and writes it to `path` as an
+    /// opaque display-referred sRGB RGBA8 PNG.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn capture_output(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        path: &std::path::Path,
+    ) -> Result<(), crate::ReadbackError> {
+        let frame = self.read_output(device, queue, texture)?;
+        crate::readback::save_output_png(&frame, path)
+    }
+
     /// The antialiasing that runs for `settings`: their choice resolved for
     /// the preset, with TAA where FSR is chosen but not running (see
     /// `fsr_error`, or awaiting `resize`). The saved choice is unchanged.

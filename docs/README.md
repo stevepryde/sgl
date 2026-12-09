@@ -22,6 +22,7 @@ reference do not need to be in every prompt.
 | Predict the local player and interpolate everyone else over the network | [sgl-core](../crates/sgl-core/README.md) | [`prediction`](../crates/sgl-core/src/prediction.rs) |
 | Add controller support | [sgl-input](../crates/sgl-input/README.md) | [Controller example](../examples/sgl-input/examples/controllers.rs) |
 | Play 3D spatialized or 2D audio | [sgl-audio](../crates/sgl-audio/README.md) | [Public API](../crates/sgl-audio/src/lib.rs) |
+| Record deterministic fixed-rate offline video or read back 3D output frames | [sgl-capture](../crates/sgl-capture/README.md), [sgl-3d readback](../crates/sgl-3d/src/readback.rs) | [Offline video capture](../examples/sgl-3d/examples/video_capture.rs) |
 | Work directly with GPU post-effects | [sgl-post-fx](../crates/sgl-post-fx/README.md) | [SGL3D integration](../crates/sgl-3d/src/view/post_fx.rs) |
 
 ## Add SGL to a game

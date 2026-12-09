@@ -11,6 +11,7 @@ It owns no window, event loop, input, simulation, networking, editor, or ECS.
 | Audience / task | Document |
 | --- | --- |
 | Build or update a 3D game (frame loop, compile-ahead, multi-view, examples) | [SGL3D for game agents](docs/README.md), [3D development](../../docs/3d-development.md) |
+| Offline output readback & video capture | [`src/readback.rs`](src/readback.rs), [`sgl-capture`](../sgl-capture/README.md), [`video_capture.rs`](../../examples/sgl-3d/examples/video_capture.rs) |
 | Feature catalog, API entry points, and limits | [SGL3D features](docs/features.md) |
 | Every `Settings` and `FrameInput` field, defaults, and presets | [SGL3D settings](docs/settings.md) |
 | Public Rust types and exact signatures | [`src/lib.rs`](src/lib.rs), `cargo doc -p sgl-3d --no-deps` |
@@ -200,7 +201,8 @@ occlusion maps, and extension maps fall back cleanly; query
 Create the `wgpu::Instance` with `sgl_webgpu::instance`
 ([`sgl-webgpu`](../sgl-webgpu/README.md)), decode glTF images off the main
 thread via `asset::load_slice_in_browser`, pass `FrameInput::frame_time_ms`,
-and `await` async readbacks (`capture_specular_probe_async`,
+and `await` async readbacks (`read_output_texture_async`,
+`View::read_output_async`, `capture_specular_probe_async`,
 `diagnostics::read_async`). FSR 3.1 upscaling runs on WebGPU adapters with
 `float32-filterable` and `>= 6` storage textures per stage (using
 `texture-formats-tier2` when present, else core WebGPU storage formats with

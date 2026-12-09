@@ -13,6 +13,7 @@ These documents define the library's required behavior. For usage, start with
 | 2D assets, text, UI, and tool composition | [Client building blocks](client.md) |
 | 2D sprite and canvas rendering | [Rendering](rendering.md) |
 | 3D spatialization and safe audio playback | [Architecture](architecture.md#requirements), [sgl-audio](../crates/sgl-audio/README.md) |
+| Offline fixed-rate video capture and 3D output readback | [Architecture](architecture.md#requirements), [SGL3D](sgl3d.md), [sgl-capture](../crates/sgl-capture/README.md) |
 | 3D behavior, rendering development, and roadmap | [SGL3D](sgl3d.md) |
 | 3D layers, stages, contracts, and ownership | [SGL3D architecture](sgl3d-architecture.md) |
 | Every rule that drops, weakens or withholds temporal history or motion | [SGL3D temporal history](sgl3d-history.md) |

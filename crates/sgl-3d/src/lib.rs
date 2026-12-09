@@ -7,7 +7,7 @@ pub(crate) mod counters;
 pub mod diagnostics;
 mod frame_input;
 pub mod graphics_device;
-mod readback;
+pub mod readback;
 mod renderer;
 mod scene;
 pub mod settings;
@@ -54,6 +54,9 @@ pub use frame_input::{
     Exposure, Fog, FrameInput, LocalExposure, MeteringMask, MotionBlurParameters, perspective,
 };
 pub use glam;
+pub use readback::{OutputFrame, ReadbackError, read_output_texture_async};
+#[cfg(not(target_arch = "wasm32"))]
+pub use readback::{capture_output_texture, read_output_texture};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use renderer::test_frame::TestRenderer;
 pub use renderer::{

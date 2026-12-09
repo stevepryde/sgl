@@ -20,6 +20,8 @@ serde_json.workspace = true
 sgl-2d.workspace = true
 # The tests read the frame's targets through the diagnostics accessors.
 sgl-3d = { workspace = true, features = ["diagnostics"] }
+sgl-capture.workspace = true
+sgl-core.workspace = true
 # The temporal antialiasing suite takes FSR's jitter phase count from the
 # SDK port the renderer uses.
 sp-fidelity.workspace = true

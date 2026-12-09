@@ -1,0 +1,18 @@
+[package]
+name = "sgl-capture"
+repository.workspace = true
+rust-version.workspace = true
+documentation = "https://docs.rs/sgl-capture"
+categories = ["game-development", "multimedia::video"]
+keywords = ["gamedev", "capture", "video", "ffmpeg"]
+readme = "README.md"
+description = "Offline fixed-rate video writer for SGL games"
+# Ship only the library, its README and licences.
+include = ["/src", "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
