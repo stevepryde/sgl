@@ -680,10 +680,12 @@ fn static_probe_capture_leaves_out_unselected_visibility_groups() {
 // keeps reflecting the open environment right against a wall that hides most
 // of it. SSR is off, so the floor's specular is the environment's alone, and
 // the metal floor has no diffuse for ambient occlusion to darken instead. Its
-// F0 is a dielectric's, which multi-bounce barely brightens back.
+// F0 is a dielectric's, which multi-bounce barely brightens back, and its
+// roughness (0.32, linear alpha = 0.1024 > 0.09) exercises `SpecularAO_Cones`
+// above Filament's 0.1..0.3 mirror fade (`D-186`).
 #[test]
 fn ambient_occlusion_occludes_environment_specular_against_a_wall() {
-    let mut world = world(material([0.04, 0.04, 0.04, 1.], 1., 0.05), 0.);
+    let mut world = world(material([0.04, 0.04, 0.04, 1.], 1., 0.32), 0.);
     let [a, b, c, d] =
         [(-6., -1.), (6., -1.), (6., 3.), (-6., 3.)].map(|(x, y)| Vec3::new(x, y, -6.));
     world.meshes.push(quad([a, b, c, d], Vec3::Z, 0));

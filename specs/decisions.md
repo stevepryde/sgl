@@ -1035,8 +1035,8 @@ rays (`raw.intersection.x == 0`) from the sharp reflection environment scaled by
 `environment_scale` (`a = 1`, `world.range`), keeping `a = 0` strictly for `Moving` misses and
 untraced texels. (2) Fade DDGI probes behind the geometric tangent plane over `0.15 * min_spacing`
 to `2^-15` when open front-side probes weigh, and evaluate sky-specular visibility along the
-horizon-normalized reflection lobe. (3) Port Filament `ef1a133`'s `SpecularAO_Cones` for XeGTAO
-bent normals (`occlusion.wgsl`), computing bent normals in every AO view (superseding `D-178` (3)'s skip).
+horizon-normalized reflection lobe. (3) Port Filament `ef1a133`'s `SpecularAO_Cones` verbatim (including
+its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.wgsl`), computing bent normals in every AO view (superseding `D-178` (3)'s skip).
 - **D-187 — Public fallible 3D output readback and standalone `sgl-capture` offline video writer (#899, 2026-12-09).**
   Context: `sgl-3d`'s `diagnostics::read` panicked and required the non-shipping `diagnostics`
   feature, and games had no reusable fixed-rate offline video writer decoupled from GPU/wgpu crates.

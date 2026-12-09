@@ -301,11 +301,13 @@ records a valid bent-normal cone (`ambient_occlusion.x < 1` and non-zero
 `.yzw`), screen-space occlusion intersects that visibility cone with each
 specular lobe's reflection cone through Filament ef1a133's
 `SpecularAO_Cones` and `sphericalCapsIntersection` (`shading/occlusion.wgsl`
-`specular_ao_cones`, Jimenez et al. 2016 Section 4.2), while non-directional
-material occlusion and volume sky visibility (and views without a bent
-normal: ambient occlusion off, probe captures, ray hits and blended
-surfaces) use `SpecularAO_Lagarde`, with GTAO's `f0` multi-bounce on the
-base lobe ([D-186](../decisions.md)); full visibility occludes
+`specular_ao_cones`, Jimenez et al. 2016 Section 4.2, including Filament's
+`smoothstep(0.01, 0.09, alpha)` fade that leaves mirror lobes at or below
+perceptual roughness `0.1` unoccluded by coarse screen-space cones), while
+non-directional material occlusion and volume sky visibility (and views
+without a bent normal: ambient occlusion off, probe captures, ray hits and
+blended surfaces) use `SpecularAO_Lagarde`, with GTAO's `f0` multi-bounce on
+the base lobe ([D-186](../decisions.md)); full visibility occludes
 nothing. Captures, ray hits and blended surfaces have no ambient
 occlusion: `shade_lit` occludes their ambient light and environment
 specular by their material's occlusion alone. Where the irradiance volume or the dynamic GI volume lights a surface, its sky

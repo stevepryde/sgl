@@ -114,8 +114,9 @@ fn specular_occlusion(nv:f32,roughness:f32,coat:bool,visibility:f32,f0:vec3<f32>
 // "Practical Real-Time Strategies for Accurate Indirect Occlusion", Section
 // 4.2; Apache-2.0, see LICENSE-filament.txt. Modified: translated to WGSL,
 // takes perceptual `roughness` and squares to linear `alpha`, clamps cosine
-// arguments into [-1, 1] / [0, 1], and returns 1 without 0/0 division when
-// `visibility >= 1` or `alpha <= 0.01`).
+// arguments into [-1, 1] / [0, 1], and early-outs to 1 without 0/0 division
+// when `visibility >= 1` or `alpha <= 0.01` where Filament's smooth-metal
+// `smoothstep(0.01, 0.09, alpha)` fade already yields 1).
 const OCCLUSION_PI:f32=3.14159265359;
 fn occlusion_acos_fast_positive(x:f32)->f32 {
  let clamped=clamp(x,0.,1.);

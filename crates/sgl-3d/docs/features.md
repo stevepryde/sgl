@@ -589,7 +589,8 @@ every one as a job for the game's worker threads
   light (its diffuse share, less on a bright surface, whose neighbours
   bounce light into its creases; and the specular multiple scattering a rough
   metal reflects most of) and directionally occludes environment and probe
-  reflections against XeGTAO's bent-normal cone, while the volumes' sky
+  reflections against XeGTAO's bent-normal cone (fading out from roughness
+  0.3 to 0.1 so smooth metals do not blotch), while the volumes' sky
   visibility occludes unresolved sky reflections beyond its reach;
   turning it on draws no geometry again. Spatial and AO-owned temporal filtering run
   before lighting composition in every antialiasing mode; depth motion keeps

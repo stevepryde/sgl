@@ -385,8 +385,15 @@ fn cone_specular_occlusion_follows_the_bent_normal_cone() {
   specular_occlusion(toward_open.nv,toward_open.roughness,false,.5,f0_dielectric).x,
   occlusion_environment_bent(mirror_lobe,false,vec3(0.),vec3(1.),0.,ao_texel,1.,f0_metal).x,
   occlusion_environment_bent(toward_open,false,vec3(0.),vec3(1.),1.,vec4(1.,0.,0.,0.),1.,f0_metal).x,
+ );
+ // 3: Filament smooth-metal fade smoothstep(0.01, 0.09, alpha) against an occluded lobe (ao == 0).
+ result[3]=vec4(
+  specular_ao_cones(bent,.5,.05,toward_occluder.direction),
+  specular_ao_cones(bent,.5,.2,toward_occluder.direction),
+  0.,
+  0.,
  );"#,
-        3,
+        4,
     ) else {
         return;
     };
@@ -417,5 +424,11 @@ fn cone_specular_occlusion_follows_the_bent_normal_cone() {
         (fallback_bent - lagarde).abs() <= 1e-6 && material_zero == 0. && full_open == 1.,
         "missing bent normal must match Lagarde and zero material AO must darken smooth metal: {:?}",
         rows[2]
+    );
+    let [mirror_fade_005, mid_fade_02, _, _] = rows[3];
+    assert!(
+        mirror_fade_005 == 1. && (mid_fade_02 - 175.0 / 256.0).abs() <= 1e-6,
+        "smooth-metal fade must return 1 at roughness 0.05 and 175/256 at roughness 0.2: {:?}",
+        rows[3]
     );
 }
