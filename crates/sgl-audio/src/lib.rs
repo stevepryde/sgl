@@ -8,13 +8,17 @@
 //!   and browsers (`wasm32` Web Audio API), with the same gains on both and
 //!   zero `unsafe` code. Emitters and one-shots play on a [`Bus`] with its
 //!   own volume, mute and pause, at a pitch and start phase of their own,
-//!   muffled by a low-pass filter for occlusion and air absorption.
+//!   muffled by a low-pass filter for occlusion and air absorption, and
+//!   send what share of themselves they choose to one shared stereo room
+//!   [`Reverb`]. A transparent peak limiter keeps the master output within
+//!   full scale.
 //! - [`doppler_pitch`] and [`lowpass_cutoff_hz`] are the pure formulas
 //!   behind moving and muffled sources.
 
 mod engine;
 #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
 mod native;
+mod reverb;
 mod spatial;
 #[cfg(feature = "playback")]
 mod voice;
@@ -22,6 +26,7 @@ mod voice;
 mod web;
 
 pub use engine::{AudioEngine, AudioError, Bus, ClipId, EmitterState, Oneshot};
+pub use reverb::Reverb;
 pub use spatial::{
     LOWPASS_MAX_HZ, LOWPASS_MIN_HZ, Listener3d, MAX_PITCH, MIN_PITCH, SpatialMix, doppler_pitch,
     lowpass_cutoff_hz, spatialize,
@@ -441,6 +446,121 @@ mod tests {
         engine.update();
         assert_eq!(engine.emitter_cutoff_hz(7), Some(expected(5.0)));
         assert!(engine.emitter_cutoff_hz(8).is_none());
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)] // Exact: clamp bounds, fallbacks and halvings.
+    fn reverb_presets_and_sanitized_rooms_are_what_the_engine_reports() {
+        let mut engine = AudioEngine::headless();
+        assert_eq!(engine.reverb(), Reverb::OFF);
+        assert_eq!(Reverb::default(), Reverb::OFF);
+        for preset in [
+            Reverb::SMALL_ROOM,
+            Reverb::HALL,
+            Reverb::CAVERN,
+            Reverb::OFF,
+        ] {
+            engine.set_reverb(preset);
+            assert_eq!(engine.reverb(), preset);
+        }
+        let cases = [
+            (
+                Reverb {
+                    wet: 2.0,
+                    decay: 50.0,
+                    damping: -1.0,
+                    predelay: 1.0,
+                },
+                Reverb {
+                    wet: 1.0,
+                    decay: 10.0,
+                    damping: 0.0,
+                    predelay: 0.25,
+                },
+            ),
+            (
+                Reverb {
+                    wet: -1.0,
+                    decay: 0.0,
+                    damping: 2.0,
+                    predelay: -1.0,
+                },
+                Reverb {
+                    wet: 0.0,
+                    decay: 0.1,
+                    damping: 1.0,
+                    predelay: 0.0,
+                },
+            ),
+            (
+                Reverb {
+                    wet: f32::NAN,
+                    decay: f32::INFINITY,
+                    damping: f32::NAN,
+                    predelay: f32::INFINITY,
+                },
+                Reverb {
+                    wet: 0.0,
+                    decay: 0.1,
+                    damping: 0.5,
+                    predelay: 0.0,
+                },
+            ),
+        ];
+        for (asked, sanitized) in cases {
+            engine.set_reverb(asked);
+            assert_eq!(engine.reverb(), sanitized, "{asked:?}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)] // Exact: clamp bounds, fallbacks and halvings.
+    fn emitter_reverb_is_its_send_times_wet_and_silent_while_muted_or_paused() {
+        let mut engine = AudioEngine::headless();
+        let clip = engine.load_clip("drip", vec![1]);
+        let sends = [
+            (Bus::Sfx, 0.5),
+            (Bus::Ambience, 2.0),
+            (Bus::Ui, 0.0),
+            (Bus::Music, f32::NAN),
+        ];
+        for (id, (bus, reverb)) in (1_u64..).zip(sends) {
+            engine.sync_emitter(
+                id,
+                EmitterState {
+                    clip,
+                    bus,
+                    reverb,
+                    playing: true,
+                    ..EmitterState::default()
+                },
+            );
+        }
+        let sends = |engine: &AudioEngine| {
+            [1, 2, 3, 4].map(|id| engine.emitter_reverb(id).expect("tracked"))
+        };
+        assert_eq!(sends(&engine), [0.0; 4], "no room by default");
+        assert_eq!(EmitterState::default().reverb, 0.0);
+        assert_eq!(Oneshot::default().reverb, 0.0);
+        assert!(engine.emitter_reverb(9).is_none());
+
+        engine.set_reverb(Reverb::HALL);
+        assert_eq!(sends(&engine), [0.2, 0.4, 0.0, 0.0]);
+
+        engine.set_bus_muted(Bus::Sfx, true);
+        engine.set_bus_paused(Bus::Ambience, true);
+        assert_eq!(sends(&engine), [0.0; 4]);
+        engine.set_bus_muted(Bus::Sfx, false);
+        engine.set_bus_paused(Bus::Ambience, false);
+        assert_eq!(sends(&engine), [0.2, 0.4, 0.0, 0.0]);
+
+        engine.set_muted(true);
+        assert_eq!(sends(&engine), [0.0; 4]);
+        engine.set_muted(false);
+        engine.set_paused(true);
+        assert_eq!(sends(&engine), [0.0; 4]);
+        engine.set_paused(false);
+        assert_eq!(sends(&engine), [0.2, 0.4, 0.0, 0.0]);
     }
 
     #[test]

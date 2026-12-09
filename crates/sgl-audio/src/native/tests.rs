@@ -8,9 +8,11 @@
 
 use super::{NativeBackend, VoiceControl, pack, unpack};
 use crate::engine::is_positional;
+use crate::reverb::{COMB_LENGTHS, impulse_response, scaled_length};
 use crate::voice::{VoiceMix, VoiceParams, VoiceStart};
 use crate::{
-    AudioEngine, Bus, ClipId, EmitterState, LOWPASS_MAX_HZ, Listener3d, SpatialMix, spatialize,
+    AudioEngine, Bus, ClipId, EmitterState, LOWPASS_MAX_HZ, Listener3d, Oneshot, Reverb,
+    SpatialMix, spatialize,
 };
 use core::f32::consts::FRAC_1_SQRT_2;
 use core::sync::atomic::Ordering;
@@ -89,6 +91,7 @@ fn params(mix: VoiceMix) -> VoiceParams {
         bus: Bus::Sfx,
         rate: 1.0,
         cutoff_hz: LOWPASS_MAX_HZ,
+        reverb: 0.0,
     }
 }
 
@@ -346,10 +349,10 @@ fn removed_emitter_fades_out_and_its_voice_ends() {
 #[test]
 fn clip_is_decoded_once_and_shared_by_every_voice() {
     let (mut backend, mut output) = NativeBackend::offline(RATE);
-    backend.load_clip(CLIP, 7, wav(&[HALF, -8_192], 3));
+    backend.load_clip(CLIP, 7, wav(&[HALF / 2, -4_096], 3));
     assert_eq!(
         backend.decoded(CLIP),
-        Some((vec![0.5, -0.25, 0.5, -0.25, 0.5, -0.25], 2, RATE))
+        Some((vec![0.25, -0.125, 0.25, -0.125, 0.25, -0.125], 2, RATE))
     );
     assert_eq!(backend.sample_owners(CLIP), Some(1));
 
@@ -368,7 +371,11 @@ fn clip_is_decoded_once_and_shared_by_every_voice() {
     );
     // Each voice holds the cached samples themselves, not a decode of its own.
     assert_eq!(backend.sample_owners(CLIP), Some(4));
-    assert_frame(output.pull(1)[0], (1.5, -0.75), "three voices of one clip");
+    assert_frame(
+        output.pull(1)[0],
+        (0.75, -0.375),
+        "three voices of one clip",
+    );
 
     // Another revision's voices cannot start from this one's samples.
     assert!(matches!(
@@ -427,7 +434,8 @@ fn finished_emitter_releases_its_voice_and_waits_to_be_played_again() {
 #[test]
 fn oneshots_stop_at_64_and_a_louder_one_takes_the_quietest_place() {
     let (mut engine, mut output) = AudioEngine::offline(RATE);
-    let tone = engine.load_clip("tone", wav(&[HALF], 4_000));
+    // 1/64 a sample, so that 64 of them stay below the limiter's full scale.
+    let tone = engine.load_clip("tone", wav(&[512], 4_000));
     // Volumes 1/64, 2/64 ... 64/64.
     for step in 1_u8..=64 {
         assert!(engine.play_oneshot(tone, f32::from(step) / 64.0, None));
@@ -439,8 +447,12 @@ fn oneshots_stop_at_64_and_a_louder_one_takes_the_quietest_place() {
     // As loud as the quietest: not louder, so not played either.
     assert!(!engine.play_oneshot(tone, 1.0 / 64.0, None));
     assert_eq!(engine.held_voices(), 64);
-    // (1 + 2 + ... + 64) / 64 = 32.5 of volume, at 0.5 a sample.
-    assert_frame(output.pull(1)[0], (16.25, 16.25), "64 one-shots");
+    // (1 + 2 + ... + 64) / 64 = 32.5 of volume, at 1/64 a sample.
+    assert_frame(
+        output.pull(1)[0],
+        (0.507_812_5, 0.507_812_5),
+        "64 one-shots",
+    );
 
     // Louder: it takes the place of the 1/64 one, which fades out.
     assert!(engine.play_oneshot(tone, 1.0, None));
@@ -448,7 +460,7 @@ fn oneshots_stop_at_64_and_a_louder_one_takes_the_quietest_place() {
     // (2 + 3 + ... + 64) / 64 + 1 = 33.484375 of volume.
     let after = output.pull(RAMP + 1)[RAMP];
     assert!(
-        (after.0 - 16.742_188).abs() <= 1e-4 && (after.1 - 16.742_188).abs() <= 1e-4,
+        (after.0 - 0.523_193_36).abs() <= 1e-6 && (after.1 - 0.523_193_36).abs() <= 1e-6,
         "the quietest gave way: {after:?}"
     );
 
@@ -810,5 +822,342 @@ fn filter_engages_and_releases_without_stepping_a_steady_signal() {
                 "occlusion {occlusion}: {frame:?}"
             );
         }
+    }
+}
+
+/// A short dry burst: eight frames of 0.5, played centred with all of it
+/// sent to the reverb. The reverb's tail starts after its shortest comb, far
+/// past the burst, so every frame from [`BURST`] on is tail alone.
+fn burst_tail(room: Reverb, send: f32, frames: usize) -> Vec<(f32, f32)> {
+    let (mut engine, mut output) = AudioEngine::offline(RATE);
+    engine.set_reverb(room);
+    let burst = engine.load_clip("burst", wav(&[HALF], BURST));
+    assert!(engine.play_oneshot_with(
+        burst,
+        Oneshot {
+            reverb: send,
+            ..Oneshot::default()
+        }
+    ));
+    let played = output.pull(frames);
+    for &frame in &played[..BURST] {
+        assert_frame(frame, (0.5, 0.5), "the dry burst");
+    }
+    played[BURST..].to_vec()
+}
+
+/// Frames in [`burst_tail`]'s burst.
+const BURST: usize = 8;
+
+/// A room at full `wet` with neither pre-delay nor colour of its own.
+const PLAIN_ROOM: Reverb = Reverb {
+    wet: 1.0,
+    decay: 1.0,
+    damping: 0.5,
+    predelay: 0.0,
+};
+
+fn energy(frames: &[(f32, f32)]) -> f64 {
+    frames
+        .iter()
+        .map(|&(l, r)| f64::from(l).powi(2) + f64::from(r).powi(2))
+        .sum()
+}
+
+#[test]
+fn no_send_or_no_room_leaves_nothing_after_the_dry_burst() {
+    for (room, send) in [(Reverb::HALL, 0.0), (Reverb::OFF, 1.0)] {
+        let tail = burst_tail(room, send, 8_000);
+        assert!(
+            tail.iter().all(|&frame| frame == (0.0, 0.0)),
+            "{room:?} at send {send}"
+        );
+    }
+}
+
+#[test]
+fn predelay_holds_the_tail_back_by_exactly_its_length() {
+    // The tail first sounds once the burst has crossed the pre-delay and the
+    // left channel's shortest comb.
+    let comb = scaled_length(COMB_LENGTHS[0], RATE);
+    for (predelay, delay_frames) in [(0.0, 0), (0.05, 400)] {
+        let tail = burst_tail(
+            Reverb {
+                predelay,
+                ..PLAIN_ROOM
+            },
+            1.0,
+            8_000,
+        );
+        let onset = delay_frames + comb - BURST;
+        assert!(
+            tail[..onset].iter().all(|&frame| frame == (0.0, 0.0)),
+            "silent before the pre-delay of {predelay} s and the first comb"
+        );
+        assert!(tail[onset].0 != 0.0, "sounding at frame {onset}");
+        assert!(
+            energy(&tail[4_000..]) > 1e-6,
+            "still ringing half a second after the burst"
+        );
+        // A centred source rings differently on each side.
+        let (l, r): (Vec<f64>, Vec<f64>) = tail[onset..]
+            .iter()
+            .map(|&(l, r)| (f64::from(l), f64::from(r)))
+            .unzip();
+        let dot: f64 = l.iter().zip(&r).map(|(a, b)| a * b).sum();
+        let norm = l.iter().map(|a| a * a).sum::<f64>() * r.iter().map(|b| b * b).sum::<f64>();
+        let correlation = dot / norm.sqrt();
+        assert!(
+            correlation.abs() < 0.5,
+            "left and right correlate by {correlation}"
+        );
+    }
+}
+
+#[test]
+fn a_cavern_rings_on_long_after_a_small_room_and_damping_dulls_the_tail() {
+    // Half a second after the burst: a 3.4 s decay has fallen about 9 dB, a
+    // 0.45 s one about 67 dB.
+    let at_half_second = |room: Reverb| {
+        let tail = burst_tail(Reverb { wet: 1.0, ..room }, 1.0, 4_800);
+        energy(&tail[4_000 - BURST..])
+    };
+    let cavern = at_half_second(Reverb::CAVERN);
+    let small = at_half_second(Reverb::SMALL_ROOM);
+    assert!(
+        cavern > 1e4 * small,
+        "cavern {cavern} against small room {small}"
+    );
+
+    // The share of the tail's energy in its sample-to-sample change, which
+    // grows with its high frequencies.
+    let brightness = |damping: f32| {
+        let room = Reverb {
+            decay: 1.6,
+            damping,
+            ..PLAIN_ROOM
+        };
+        let tail = burst_tail(room, 1.0, 4_800);
+        let window = &tail[2_400..];
+        let change: f64 = window
+            .windows(2)
+            .map(|pair| f64::from(pair[1].0 - pair[0].0).powi(2))
+            .sum();
+        let level: f64 = window.iter().map(|frame| f64::from(frame.0).powi(2)).sum();
+        change / level
+    };
+    let bright = brightness(0.0);
+    let damped = brightness(1.0);
+    assert!(
+        damped < 0.5 * bright,
+        "damped {damped} against bright {bright}"
+    );
+}
+
+/// The largest step between consecutive output frames, on either channel.
+fn largest_step(frames: &[(f32, f32)]) -> f32 {
+    frames
+        .windows(2)
+        .map(|pair| {
+            (pair[1].0 - pair[0].0)
+                .abs()
+                .max((pair[1].1 - pair[0].1).abs())
+        })
+        .fold(0.0, f32::max)
+}
+
+/// A live change [`room_and_send_changes_never_step_a_steady_tone`] makes.
+enum Change {
+    Room(Reverb),
+    Send(f32),
+}
+
+#[test]
+fn room_and_send_changes_never_step_a_steady_tone() {
+    // One period of 100 Hz, looped: in a settled room it and its tail are
+    // 100 Hz sines, which move by at most 2 * pi * 100 / 8000 of their
+    // amplitude a frame. A change that stepped the wet level, the send or
+    // the pre-delay would jump by a share of the tail's whole amplitude
+    // within the change's ramp; a smooth one moves no faster there than
+    // either room does on its own.
+    const PERIOD: usize = 80;
+    let samples: Vec<i16> = (0..PERIOD)
+        .map(|n| {
+            let phase = core::f64::consts::TAU * f64::from(u8::try_from(n).unwrap())
+                / f64::from(u8::try_from(PERIOD).unwrap());
+            #[allow(clippy::cast_possible_truncation)]
+            let sample = (phase.sin() * 6_000.0).round() as i16;
+            sample
+        })
+        .collect();
+    let (mut engine, mut output) = AudioEngine::offline(RATE);
+    let tone = engine.load_clip("tone", wav_at(RATE, 1, &samples));
+    engine.set_reverb(Reverb::SMALL_ROOM);
+    let state = |reverb| EmitterState {
+        reverb,
+        ..emitter(tone, 1.0, true)
+    };
+    engine.sync_emitter(1, state(1.0));
+    // Two seconds: a 0.45 s decay has fallen far below a sample's precision.
+    output.pull(15_200);
+    let settled = output.pull(800);
+    let natural = largest_step(&settled);
+    let peak = settled.iter().map(|f| f.0.abs()).fold(0.0, f32::max);
+    assert!(peak > 0.1 && natural < 0.1 * peak, "{natural} of {peak}");
+
+    let changes = [
+        (
+            "wetter",
+            Change::Room(Reverb {
+                wet: 0.6,
+                ..Reverb::SMALL_ROOM
+            }),
+        ),
+        ("send down", Change::Send(0.0)),
+        ("send up", Change::Send(1.0)),
+        ("into a hall", Change::Room(Reverb::HALL)),
+        ("into a cavern", Change::Room(Reverb::CAVERN)),
+        ("off", Change::Room(Reverb::OFF)),
+    ];
+    let mut before = settled;
+    for (what, change) in changes {
+        let last = before[before.len() - 1];
+        match change {
+            Change::Room(room) => engine.set_reverb(room),
+            Change::Send(send) => engine.sync_emitter(1, state(send)),
+        }
+        let mut ramp = vec![last];
+        ramp.extend(output.pull(RAMP + 1));
+        let after = output.pull(800);
+        let own = largest_step(&before).max(largest_step(&after));
+        let step = largest_step(&ramp);
+        assert!(
+            step <= 1.5 * own,
+            "{what}: a step of {step} where the rooms move by {own}"
+        );
+        output.pull(7_200);
+        before = output.pull(800);
+    }
+}
+
+#[test]
+fn repeating_the_room_in_effect_changes_nothing() {
+    let (mut engine, _output) = AudioEngine::offline(RATE);
+    engine.set_reverb(Reverb::HALL);
+    engine.set_reverb(Reverb::HALL);
+    // Sanitized to the same room.
+    engine.set_reverb(Reverb {
+        wet: 0.4,
+        decay: 1.6,
+        damping: 0.4,
+        predelay: 0.025,
+    });
+    assert_eq!(engine.room_changes(), 1);
+    engine.set_reverb(Reverb::OFF);
+    assert_eq!(engine.room_changes(), 2);
+}
+
+#[test]
+fn limiter_holds_overlapping_voices_to_full_scale_and_recovers_to_unity() {
+    let (mut engine, mut output) = AudioEngine::offline(RATE);
+    let bed = engine.load_clip("bed", wav(&[HALF / 4], 16));
+    engine.sync_emitter(1, emitter(bed, 1.0, true));
+    // One normal voice passes untouched.
+    assert!(
+        output
+            .pull(100)
+            .iter()
+            .all(|&frame| frame == (0.125, 0.125))
+    );
+
+    // Six one-shots of (0.9, 0.45) over the bed: (5.525, 2.825) in all.
+    let hit = engine.load_clip("hit", wav(&[29_491, 14_746], 400));
+    for _ in 0..6 {
+        assert!(engine.play_oneshot(hit, 1.0, None));
+    }
+    let (l, r) = (
+        6.0 * 29_491.0 / 32_768.0 + 0.125,
+        6.0 * 14_746.0 / 32_768.0 + 0.125,
+    );
+    for frame in output.pull(400) {
+        assert!(
+            (frame.0 - 1.0).abs() <= 1e-6 && frame.0 <= 1.0 && frame.1 <= 1.0,
+            "the louder side held at full scale: {frame:?}"
+        );
+        assert!(
+            (frame.1 / frame.0 - r / l).abs() <= 1e-5,
+            "the stereo balance held: {frame:?}"
+        );
+    }
+
+    // The bed alone comes back smoothly: its gain recovers by at most
+    // 1 - exp(-1 / (0.05 * 8000)) of the way to unity a frame.
+    let recovery = output.pull(8_000);
+    let most = 0.125 * (1.0 - (-1.0_f32 / 400.0).exp()) + 1e-7;
+    for pair in recovery.windows(2) {
+        let rise = pair[1].0 - pair[0].0;
+        assert!((0.0..=most).contains(&rise), "rose by {rise}");
+        assert!((pair[1].0 - pair[1].1).abs() <= f32::EPSILON);
+    }
+    assert!(recovery[0].0 < 0.05, "still limited: {:?}", recovery[0]);
+    assert!(
+        recovery[7_000..]
+            .iter()
+            .all(|&frame| frame == (0.125, 0.125)),
+        "back at unity"
+    );
+}
+
+#[test]
+fn clip_at_another_rate_plays_at_its_own_pitch_and_length() {
+    // A 16 kHz clip on an 8 kHz output: every other frame, in half the frames.
+    let samples: Vec<i16> = (0..1_000).map(|i| i * 8).collect();
+    let (mut engine, mut output) = AudioEngine::offline(RATE);
+    let fast = engine.load_clip("fast", wav_at(16_000, 1, &samples));
+    assert!(engine.play_oneshot(fast, 1.0, None));
+    let played = output.pull(600);
+    for (n, &frame) in (0_u16..).zip(&played[..500]) {
+        let expected = ramp_at(2.0 * f32::from(n));
+        assert_frame(frame, (expected, expected), "frame 2n of the 16 kHz clip");
+    }
+    assert!(played[500..].iter().all(|&frame| frame == (0.0, 0.0)));
+
+    // An 8 kHz clip on a 16 kHz output: between every frame, in twice the
+    // frames.
+    let (mut engine, mut output) = AudioEngine::offline(16_000);
+    let slow = engine.load_clip("slow", ramp(1_000));
+    assert!(engine.play_oneshot(slow, 1.0, None));
+    let played = output.pull(2_100);
+    for (n, &frame) in (0_u16..).zip(&played[..1_998]) {
+        let expected = ramp_at(0.5 * f32::from(n));
+        assert_frame(frame, (expected, expected), "frame n / 2 of the 8 kHz clip");
+    }
+    assert!(played[2_000..].iter().all(|&frame| frame == (0.0, 0.0)));
+}
+
+#[test]
+fn browser_impulse_response_is_the_live_reverb_heard_through_a_convolver() {
+    // The browser convolves the send bus's mono down-mix with the impulse
+    // response; the native reverb runs live. Both must hear a burst alike.
+    let room = Reverb {
+        predelay: 0.01,
+        ..PLAIN_ROOM
+    };
+    let tail = burst_tail(room, 1.0, 4_000);
+    let [ir_left, ir_right] = impulse_response(RATE, room);
+    for (n, &(left, right)) in (BURST..).zip(&tail).take(3_000) {
+        // Down-mix (0.5 + 0.5) / 2 for each of the burst's frames.
+        let convolved = |ir: &[f32]| -> f32 {
+            (n + 1 - BURST..=n)
+                .map(|k| 0.5 * ir.get(k).copied().unwrap_or(0.0))
+                .sum()
+        };
+        assert!(
+            (left - convolved(&ir_left)).abs() <= 1e-5
+                && (right - convolved(&ir_right)).abs() <= 1e-5,
+            "frame {n}: live {:?}, convolved {:?}",
+            (left, right),
+            (convolved(&ir_left), convolved(&ir_right))
+        );
     }
 }

@@ -9,22 +9,28 @@ Deterministic 3D spatialization and safe audio playback for SGL games.
   tests, servers, and `wasm32` (`--no-default-features` compiles with zero
   audio or `web-sys` dependencies).
 - **Safe live playback** (`AudioEngine`), with the same gains on every target:
-  - **Native**: behind the default `playback` feature, voices that `rodio`'s
-    mixer pulls from clips decoded once, with no lock, allocation or decoding
-    on the audio thread and no `unsafe` code.
+  - **Native**: behind the default `playback` feature, voices pulled at the
+    output device's rate from clips decoded once (resampled when a clip's rate
+    differs) and summed by one master source on `rodio`'s mixer, with no lock,
+    allocation or decoding on the audio thread and no `unsafe` code.
   - **Browser (`wasm32`)**: backed by the Web Audio API behind the same
     default `playback` feature (`AudioContext`, an `AudioBufferSourceNode`
-    through a `BiquadFilterNode` and `GainNode`s into a `ChannelMergerNode`),
-    with asynchronous clip decoding.
+    through a `BiquadFilterNode` and `GainNode`s into a `ChannelMergerNode`,
+    a `ConvolverNode` reverb and a `DynamicsCompressorNode` limiter), with
+    asynchronous clip decoding.
 - **Mixer buses, pitch and muffling**: every emitter and one-shot plays on a
   `Bus` (`Sfx`, `Ambience`, `Music`, `Ui`) with its own volume, mute and
   pause, at its own `pitch` and `start_phase`, through a low-pass filter set
   by `occlusion` and `air_absorption`. `doppler_pitch` and
   `lowpass_cutoff_hz` are the pure formulas behind moving and muffled sources.
+- **Room reverb and master limiter**: each emitter and one-shot sends
+  `reverb` of itself to one shared stereo `Reverb` room set by `set_reverb`,
+  and a transparent peak limiter keeps the master output within full scale.
 - **Headless mode** (`AudioEngine::headless`): tracks loaded clips, listener
-  pose, master and bus controls, emitters, and computed `SpatialMix` and
-  low-pass cutoffs (`emitter_cutoff_hz`) without opening an audio output
-  device or decoding anything.
+  pose, master and bus controls, the room reverb, emitters, and computed
+  `SpatialMix`, low-pass cutoffs (`emitter_cutoff_hz`) and reverb sends
+  (`emitter_reverb`) without opening an audio output device or decoding
+  anything.
 
 ## Playback
 
@@ -88,7 +94,7 @@ Deterministic 3D spatialization and safe audio playback for SGL games.
 
 - Each voice runs through a second-order Butterworth low-pass filter: natively
   an allocation-free biquad (RBJ Audio EQ Cookbook, held below 0.49 of the
-  clip's sample rate, and bypassed while fully open), in a browser a
+  output's sample rate, and bypassed while fully open), in a browser a
   `BiquadFilterNode`. A new cutoff is reached over the same 5 ms as a gain.
 - `lowpass_cutoff_hz(occlusion, air_absorption, distance, range)` gives the
   cutoff: with both amounts clamped to `0.0..=1.0`,
@@ -96,6 +102,48 @@ Deterministic 3D spatialization and safe audio playback for SGL games.
   and `cutoff = 20000 * (400 / 20000)^muffle` Hz (`LOWPASS_MAX_HZ` to
   `LOWPASS_MIN_HZ`). A source without a place in the world has no distance
   for air to absorb over.
+
+## Room reverb
+
+- `set_reverb(Reverb)` sets one shared stereo room; `reverb()` returns it
+  sanitized. `Reverb::OFF` (the default), `SMALL_ROOM`, `HALL` and `CAVERN`
+  are presets. Fields are clamped, with a fallback when not finite: `wet`
+  (tail level) to `0.0..=1.0` (`0.0`), `decay` (RT60 seconds) to
+  `0.1..=10.0` (`0.1`), `damping` (high-frequency absorption, `0.0` bright
+  stone to `1.0` heavily damped) to `0.0..=1.0` (`0.5`), and `predelay`
+  (seconds before the tail) to `0.0..=0.25` (`0.0`).
+- `EmitterState::reverb` and `Oneshot::reverb` (in `0.0..=1.0`, `0.0` by
+  default and when not finite) are each voice's send: the share of its own
+  output, after volume, buses, panning and muffling, that enters the room.
+  Sends default to dry, so `Ui` and `Music` stay dry unless a game opts
+  them in. The tail is heard on top of the dry mix at `send * wet`.
+- `emitter_reverb(id)` gives that gain for a tracked emitter:
+  `clamp(emitter.reverb, 0, 1) * reverb().wet`, or `0.0` while the engine or
+  the emitter's bus is muted or paused.
+- The room is Jezar's public-domain Freeverb (Schroeder-Moorer): the send
+  bus summed to mono through a pre-delay, eight parallel damped feedback
+  combs and four series all-passes per channel, the right channel's delays
+  23 samples (at 44.1 kHz) longer for a wide tail. Delays scale from
+  Freeverb's 44.1 kHz tuning to the output rate, and each comb's feedback is
+  `10^(-3 * delay / decay)` (at most 0.995). Natively it runs live and
+  allocation-free on the audio thread, idling once the room is off or its
+  tail has died away; a browser renders the same network's impulse response
+  (`predelay + 1.1 * decay` seconds, at most 6) into a `ConvolverNode`.
+- Room changes never click. Natively `wet`, `decay` and `damping` move over
+  5 ms and a new `predelay` crossfades in over it; a browser loads a new
+  room into a second convolver and crossfades to it over 40 ms, so ringing
+  tails carry on into the new room. A changed send reaches its voice over
+  5 ms. Setting the room already in effect does nothing.
+
+## Master limiter
+
+- The master output always runs through a stereo-linked peak limiter.
+  Natively it has no look-ahead and is exactly transparent, passing every
+  sample untouched, until a frame's louder channel would exceed full scale;
+  it then drops at once to hold that frame at full scale, both channels
+  alike so the stereo image holds, and recovers exponentially with a 50 ms
+  time constant. A browser uses a `DynamicsCompressorNode` as a ceiling
+  (threshold -0.5 dB, hard knee, ratio 20, attack 1 ms, release 50 ms).
 
 ## Browser Web Audio Playback (`wasm32`)
 

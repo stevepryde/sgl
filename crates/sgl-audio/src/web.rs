@@ -1,8 +1,16 @@
 //! Safe browser Web Audio playback backend for `wasm32`.
+//!
+//! Every voice's dry path and the room reverb's tail meet in a
+//! `DynamicsCompressorNode` set as a ceiling limiter before the destination.
+//! Each voice also sends through a gain of its own into one mono down-mix
+//! feeding two `ConvolverNode`s, A and B, whose impulse responses the shared
+//! [`crate::reverb`] network renders: a new room loads into the idle one and
+//! crossfades over to it, so ringing tails carry on into the new room.
 
 #![cfg(all(feature = "playback", target_arch = "wasm32"))]
 
 use crate::engine::{Bus, ClipId};
+use crate::reverb::{Reverb, impulse_response};
 use crate::voice::{GAIN_RAMP_MICROS, VoiceParams, VoiceStart};
 use core::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -13,7 +21,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
     AudioBuffer, AudioBufferSourceNode, AudioContext, AudioContextState, AudioNode, AudioParam,
     AudioScheduledSourceNode, BiquadFilterNode, BiquadFilterType, ChannelCountMode,
-    ChannelMergerNode, Event, GainNode,
+    ChannelMergerNode, ConvolverNode, DynamicsCompressorNode, Event, GainNode,
 };
 
 /// A Butterworth low-pass's `Q` (`1/sqrt(2)`) in the decibels a Web Audio
@@ -25,6 +33,19 @@ const BUTTERWORTH_Q_DB: f32 = -3.010_3;
 fn ramp_time_constant() -> f64 {
     f64::from(GAIN_RAMP_MICROS) / 1e6 / 3.0
 }
+
+/// Seconds over which a room change crossfades from one convolver to the
+/// other: `setTargetAtTime` is within 5% of its target by then.
+const ROOM_CROSSFADE_SECS: f64 = 0.04;
+
+/// The master limiter's settings: a hard ceiling just below full scale that
+/// catches a peak in a millisecond and lets go over 50 ms, like the native
+/// limiter.
+const LIMITER_THRESHOLD_DB: f32 = -0.5;
+const LIMITER_KNEE_DB: f32 = 0.0;
+const LIMITER_RATIO: f32 = 20.0;
+const LIMITER_ATTACK_SECS: f32 = 0.001;
+const LIMITER_RELEASE_SECS: f32 = 0.05;
 
 fn pause_bit(bus: Bus) -> u8 {
     1 << bus.index()
@@ -59,11 +80,13 @@ enum Routes {
 /// Active Web Audio voice graph: an `AudioBufferSourceNode` through a
 /// low-pass `BiquadFilterNode`, split into its channels where it has more
 /// than one, through [`Routes`] into the two inputs of a `ChannelMergerNode`,
-/// to the destination.
+/// to the master limiter and, through its reverb send, to the room reverb.
 pub(crate) struct WebVoice {
     context: AudioContext,
     source: AudioBufferSourceNode,
     filter: BiquadFilterNode,
+    /// The share of the voice sent to the room reverb.
+    reverb_send: GainNode,
     /// The paused buses' [`pause_bit`]s, shared with the backend.
     paused_buses: Rc<Cell<u8>>,
     /// Every node after `source`, to disconnect when the voice is dropped.
@@ -93,6 +116,7 @@ fn route(
 impl WebVoice {
     fn start(
         context: &AudioContext,
+        outputs: &Outputs,
         buffer: &AudioBuffer,
         looping: bool,
         start_phase: f32,
@@ -174,13 +198,19 @@ impl WebVoice {
                 nodes.extend([ll, lr, rl, rr].map(|node| AudioNode::from(node.clone())));
             }
         }
-        merger.connect_with_audio_node(&context.destination())?;
+        merger.connect_with_audio_node(&outputs.dry)?;
+        let reverb_send = context.create_gain()?;
+        reverb_send.gain().set_value(params.reverb);
+        merger.connect_with_audio_node(&reverb_send)?;
+        reverb_send.connect_with_audio_node(&outputs.reverb)?;
         nodes.push(merger.into());
+        nodes.push(reverb_send.clone().into());
 
         let voice = Self {
             context: context.clone(),
             source,
             filter,
+            reverb_send,
             paused_buses,
             nodes,
             routes,
@@ -213,6 +243,7 @@ impl WebVoice {
             if held { 0.0 } else { params.rate },
         );
         approach(self.filter.frequency(), params.cutoff_hz);
+        approach(self.reverb_send.gain(), params.reverb);
         let gains = params.mix.gains();
         match &self.routes {
             Routes::Mono { left, right } => {
@@ -247,9 +278,138 @@ impl Drop for WebVoice {
     }
 }
 
+/// Where every voice's merger connects.
+struct Outputs {
+    /// The master limiter, before the destination.
+    dry: AudioNode,
+    /// The room reverb's mono down-mix input.
+    reverb: AudioNode,
+}
+
+/// One of the two convolvers a room change crossfades between, and the gain
+/// that sets its tail's level.
+struct ReverbSlot {
+    convolver: ConvolverNode,
+    level: GainNode,
+}
+
+/// The shared master graph: the limiter, and the room reverb feeding it.
+struct Master {
+    limiter: DynamicsCompressorNode,
+    /// Every voice's reverb send, down-mixed to mono: `(l + r) / 2`.
+    reverb_input: GainNode,
+    slots: [ReverbSlot; 2],
+    /// The slot holding the room in effect.
+    active: Cell<usize>,
+    /// The room whose impulse response the active slot holds, if any.
+    loaded: Cell<Option<Reverb>>,
+    /// The room last set.
+    room: Cell<Reverb>,
+}
+
+impl Master {
+    fn new(context: &AudioContext) -> Result<Self, JsValue> {
+        let limiter = context.create_dynamics_compressor()?;
+        limiter.threshold().set_value(LIMITER_THRESHOLD_DB);
+        limiter.knee().set_value(LIMITER_KNEE_DB);
+        limiter.ratio().set_value(LIMITER_RATIO);
+        limiter.attack().set_value(LIMITER_ATTACK_SECS);
+        limiter.release().set_value(LIMITER_RELEASE_SECS);
+        limiter.connect_with_audio_node(&context.destination())?;
+
+        let reverb_input = context.create_gain()?;
+        reverb_input.set_channel_count(1);
+        reverb_input.set_channel_count_mode(ChannelCountMode::Explicit);
+        let slot = || -> Result<ReverbSlot, JsValue> {
+            let convolver = context.create_convolver()?;
+            convolver.set_normalize(false);
+            let level = context.create_gain()?;
+            level.gain().set_value(0.0);
+            reverb_input.connect_with_audio_node(&convolver)?;
+            convolver.connect_with_audio_node(&level)?;
+            level.connect_with_audio_node(&limiter)?;
+            Ok(ReverbSlot { convolver, level })
+        };
+        let slots = [slot()?, slot()?];
+        Ok(Self {
+            limiter,
+            reverb_input,
+            slots,
+            active: Cell::new(0),
+            loaded: Cell::new(None),
+            room: Cell::new(Reverb::OFF),
+        })
+    }
+
+    fn outputs(&self) -> Outputs {
+        Outputs {
+            dry: self.limiter.clone().into(),
+            reverb: self.reverb_input.clone().into(),
+        }
+    }
+
+    /// Moves to `room` (sanitized): a new level on the loaded room, or the
+    /// new room's impulse response in the idle slot, crossfaded to.
+    fn set_reverb(&self, context: &AudioContext, room: Reverb) {
+        if room == self.room.get() {
+            return;
+        }
+        self.room.set(room);
+        let now = context.current_time();
+        let fade = |slot: &ReverbSlot, level: f32| {
+            let _ = slot
+                .level
+                .gain()
+                .set_target_at_time(level, now, ROOM_CROSSFADE_SECS / 3.0);
+        };
+        let active = self.active.get();
+        if room.wet == 0.0 {
+            for slot in &self.slots {
+                fade(slot, 0.0);
+            }
+            return;
+        }
+        let same_room = self.loaded.get().is_some_and(|loaded| {
+            Reverb {
+                wet: room.wet,
+                ..loaded
+            } == room
+        });
+        if same_room {
+            fade(&self.slots[active], room.wet);
+            return;
+        }
+        let Ok(response) = Self::impulse_response(context, room) else {
+            return;
+        };
+        let next = 1 - active;
+        self.slots[next].convolver.set_buffer(Some(&response));
+        fade(&self.slots[next], room.wet);
+        fade(&self.slots[active], 0.0);
+        self.active.set(next);
+        self.loaded.set(Some(room));
+    }
+
+    /// `room`'s stereo impulse response at the context's rate, rendered by
+    /// the same network the native backend runs live.
+    fn impulse_response(context: &AudioContext, room: Reverb) -> Result<AudioBuffer, JsValue> {
+        let sample_rate = context.sample_rate();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        // A positive audio rate.
+        let rate = sample_rate.round() as u32;
+        let [left, right] = impulse_response(rate, room);
+        let frames = u32::try_from(left.len()).unwrap_or(u32::MAX).max(1);
+        let buffer = context.create_buffer(2, frames, sample_rate)?;
+        buffer.copy_to_channel(&left, 0)?;
+        buffer.copy_to_channel(&right, 1)?;
+        Ok(buffer)
+    }
+}
+
 /// Live Web Audio backend owning an `AudioContext` and asynchronous decode cache.
 pub(crate) struct WebAudioBackend {
     context: AudioContext,
+    master: Master,
     decoded_clips: Rc<RefCell<HashMap<ClipId, DecodedClipEntry>>>,
     desired_paused: Rc<Cell<bool>>,
     /// The paused buses' [`pause_bit`]s, read by every voice.
@@ -260,8 +420,10 @@ pub(crate) struct WebAudioBackend {
 impl WebAudioBackend {
     pub(crate) fn open() -> Result<Self, String> {
         let context = AudioContext::new().map_err(|err| js_error_message(&err))?;
+        let master = Master::new(&context).map_err(|err| js_error_message(&err))?;
         Ok(Self {
             context,
+            master,
             decoded_clips: Rc::new(RefCell::new(HashMap::new())),
             desired_paused: Rc::new(Cell::new(false)),
             paused_buses: Rc::new(Cell::new(0)),
@@ -301,6 +463,7 @@ impl WebAudioBackend {
         }
         match WebVoice::start(
             &self.context,
+            &self.master.outputs(),
             buffer,
             looping,
             start_phase,
@@ -310,6 +473,11 @@ impl WebAudioBackend {
             Ok(voice) => VoiceStart::Started(voice),
             Err(_) => VoiceStart::Unavailable,
         }
+    }
+
+    /// Moves the room reverb to `room` (sanitized), smoothly.
+    pub(crate) fn set_reverb(&self, room: Reverb) {
+        self.master.set_reverb(&self.context, room);
     }
 
     /// Suspends or resumes the context with the engine.

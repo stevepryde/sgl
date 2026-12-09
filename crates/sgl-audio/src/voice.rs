@@ -97,7 +97,8 @@ impl VoiceGains {
 }
 
 /// Everything a live voice follows besides its clip: its mix, the bus whose
-/// pause holds it, its playback rate and its low-pass cutoff.
+/// pause holds it, its playback rate, its low-pass cutoff and its reverb
+/// send.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct VoiceParams {
     pub mix: VoiceMix,
@@ -108,6 +109,8 @@ pub(crate) struct VoiceParams {
     /// Low-pass cutoff in Hz, in
     /// [`crate::LOWPASS_MIN_HZ`]`..=`[`crate::LOWPASS_MAX_HZ`].
     pub cutoff_hz: f32,
+    /// Share of the voice's output sent to the room reverb, in `0.0..=1.0`.
+    pub reverb: f32,
 }
 
 /// What a backend answers when asked to start a voice.

@@ -1,7 +1,10 @@
 //! Retained audio engine supporting live native playback, browser Web Audio
 //! playback (`wasm32`), and deterministic headless mode.
 
-use crate::spatial::{Listener3d, SpatialMix, lowpass_cutoff_hz, sanitize_pitch, spatialize};
+use crate::reverb::Reverb;
+use crate::spatial::{
+    Listener3d, SpatialMix, lowpass_cutoff_hz, sanitize_pitch, sanitize_unit, spatialize,
+};
 #[cfg(feature = "playback")]
 use crate::spatial::{has_place, sanitize_phase};
 use core::fmt;
@@ -132,6 +135,10 @@ pub struct EmitterState {
     /// How much air muffles the emitter towards the edge of its range, in
     /// `0.0..=1.0`: see [`crate::lowpass_cutoff_hz`].
     pub air_absorption: f32,
+    /// Share of the emitter's output sent to the room reverb set by
+    /// [`AudioEngine::set_reverb`], in `0.0..=1.0` (`0.0`, dry, by default
+    /// and when not finite).
+    pub reverb: f32,
     /// Whether the emitter should be actively playing.
     pub playing: bool,
     /// Whether the emitter loops continuously while playing. A non-looping
@@ -152,6 +159,7 @@ impl Default for EmitterState {
             start_phase: 0.0,
             occlusion: 0.0,
             air_absorption: 0.0,
+            reverb: 0.0,
             playing: false,
             looping: false,
         }
@@ -167,6 +175,7 @@ impl EmitterState {
             pitch: self.pitch,
             occlusion: self.occlusion,
             air_absorption: self.air_absorption,
+            reverb: self.reverb,
         }
     }
 }
@@ -184,6 +193,7 @@ pub struct Oneshot {
     pub start_phase: f32,
     pub occlusion: f32,
     pub air_absorption: f32,
+    pub reverb: f32,
 }
 
 impl Default for Oneshot {
@@ -196,6 +206,7 @@ impl Default for Oneshot {
             start_phase: 0.0,
             occlusion: 0.0,
             air_absorption: 0.0,
+            reverb: 0.0,
         }
     }
 }
@@ -210,6 +221,7 @@ impl Oneshot {
             pitch: self.pitch,
             occlusion: self.occlusion,
             air_absorption: self.air_absorption,
+            reverb: self.reverb,
         }
     }
 }
@@ -223,6 +235,8 @@ struct Sound {
     pitch: f32,
     occlusion: f32,
     air_absorption: f32,
+    #[cfg_attr(not(feature = "playback"), allow(dead_code))]
+    reverb: f32,
 }
 
 /// How a sound is heard: its mix and its low-pass cutoff.
@@ -429,6 +443,7 @@ fn voice_params(sound: &Sound, heard: Heard) -> VoiceParams {
         bus: sound.bus,
         rate: sanitize_pitch(sound.pitch),
         cutoff_hz: heard.cutoff_hz,
+        reverb: sanitize_unit(sound.reverb),
     }
 }
 
@@ -453,6 +468,8 @@ pub struct AudioEngine {
     muted: bool,
     paused: bool,
     buses: [BusControls; 4],
+    /// The sanitized room reverb in effect.
+    reverb: Reverb,
     // Keep voices before `backend` so they stop and disconnect before the
     // output device or Web Audio `AudioContext` is dropped.
     emitters: HashMap<u64, TrackedEmitter>,
@@ -500,6 +517,7 @@ impl AudioEngine {
             muted: false,
             paused: false,
             buses: [BusControls::DEFAULT; 4],
+            reverb: Reverb::OFF,
             emitters: HashMap::new(),
             #[cfg(feature = "playback")]
             oneshots: Vec::new(),
@@ -677,6 +695,31 @@ impl AudioEngine {
         self.buses[bus.index()].paused
     }
 
+    /// Sets the room reverb every voice's [`EmitterState::reverb`] or
+    /// [`Oneshot::reverb`] send is heard through, each field clamped to its
+    /// range (see [`Reverb`]). Heard at once, without a click: the tail's
+    /// level, decay and damping move over 5 ms and a new pre-delay
+    /// crossfades in, and ringing tails carry on into the new room. Setting
+    /// the room already in effect does nothing.
+    pub fn set_reverb(&mut self, reverb: Reverb) {
+        let reverb = reverb.sanitized();
+        if reverb == self.reverb {
+            return;
+        }
+        self.reverb = reverb;
+        #[cfg(feature = "playback")]
+        if let Backend::Live(live) = &self.backend {
+            live.set_reverb(reverb);
+        }
+    }
+
+    /// Returns the sanitized room reverb in effect ([`Reverb::OFF`] by
+    /// default).
+    #[must_use]
+    pub fn reverb(&self) -> Reverb {
+        self.reverb
+    }
+
     /// Creates, updates, restarts (if the clip or looping mode changed), or
     /// stops the emitter identified by `id`. Allocates only when `id` is new.
     pub fn sync_emitter(&mut self, id: u64, state: EmitterState) {
@@ -817,6 +860,20 @@ impl AudioEngine {
             .map(|emitter| emitter.heard.cutoff_hz)
     }
 
+    /// Returns the reverb send gain of emitter `id`, if tracked:
+    /// `clamp(emitter.reverb, 0, 1) * reverb().wet`, or `0.0` while the
+    /// engine or the emitter's bus is muted or paused. The tail is heard at
+    /// this gain times the emitter's own output.
+    #[must_use]
+    pub fn emitter_reverb(&self, id: u64) -> Option<f32> {
+        let emitter = self.emitters.get(&id)?;
+        let bus = self.buses[emitter.state.bus.index()];
+        if self.muted || self.paused || bus.muted || bus.paused {
+            return Some(0.0);
+        }
+        Some(sanitize_unit(emitter.state.reverb) * self.reverb.wet)
+    }
+
     fn mix_inputs(&self) -> MixInputs {
         let master = if self.muted || self.paused {
             0.0
@@ -869,6 +926,14 @@ impl AudioEngine {
             })
             .count();
         emitters + self.oneshots.len()
+    }
+
+    /// How many times the engine has handed its backend a new room.
+    pub(crate) fn room_changes(&self) -> u32 {
+        match &self.backend {
+            Backend::Live(live) => live.room_changes(),
+            Backend::Headless => 0,
+        }
     }
 }
 

@@ -57,6 +57,8 @@ web-sys = { workspace = true, optional = true, features = [
     "ChannelCountMode",
     "ChannelMergerNode",
     "ChannelSplitterNode",
+    "ConvolverNode",
+    "DynamicsCompressorNode",
     "Event",
     "GainNode",
 ] }

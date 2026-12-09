@@ -1,16 +1,18 @@
-//! Native live playback: clips decoded once to PCM, and the voices `rodio`'s
-//! mixer pulls from them on the audio thread.
+//! Native live playback: clips decoded once to PCM, the voices that play
+//! them at the output's rate, and the one master source `rodio`'s mixer
+//! pulls on the audio thread, which sums the voices, runs their reverb sends
+//! through the room reverb and limits the result to full scale.
 
 #![cfg(all(feature = "playback", not(target_arch = "wasm32")))]
 
 use crate::engine::{Bus, ClipId};
+use crate::reverb::{Reverb, StereoReverb};
 use crate::spatial::LOWPASS_MAX_HZ;
 use crate::voice::{GAIN_RAMP_MICROS, VoiceMix, VoiceParams, VoiceStart};
 use core::f64::consts::{FRAC_1_SQRT_2, TAU};
 use core::num::NonZero;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
-use rodio::mixer::Mixer;
 use rodio::source::UniformSourceIterator;
 use rodio::{
     ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, Sample, SampleRate, Source,
@@ -18,6 +20,7 @@ use rodio::{
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
 
 /// A clip's decoded samples, shared by every voice that plays it.
 #[derive(Clone)]
@@ -120,6 +123,8 @@ struct VoiceControl {
     rate: AtomicU32,
     /// The low-pass cutoff in Hz the voice ramps towards, as `f32` bits.
     cutoff: AtomicU32,
+    /// The reverb send in `0.0..=1.0` the voice ramps towards, as `f32` bits.
+    reverb: AtomicU32,
     /// Set by the engine to fade the voice out and end it.
     stopped: AtomicBool,
     /// Set by the voice once it will produce no more samples.
@@ -133,6 +138,7 @@ impl VoiceControl {
             bus: AtomicU8::new(pause_bit(params.bus)),
             rate: AtomicU32::new(params.rate.to_bits()),
             cutoff: AtomicU32::new(params.cutoff_hz.to_bits()),
+            reverb: AtomicU32::new(params.reverb.to_bits()),
             stopped: AtomicBool::new(false),
             finished: AtomicBool::new(false),
         }
@@ -154,6 +160,9 @@ impl NativeVoice {
         control
             .cutoff
             .store(params.cutoff_hz.to_bits(), Ordering::Relaxed);
+        control
+            .reverb
+            .store(params.reverb.to_bits(), Ordering::Relaxed);
     }
 
     pub(crate) fn has_ended(&self) -> bool {
@@ -300,8 +309,18 @@ fn frame_at(position: f64) -> usize {
     position as usize
 }
 
+/// One frame of a voice: its output, and the share of it sent to the room
+/// reverb.
+#[derive(Clone, Copy)]
+struct VoiceFrame {
+    left: Sample,
+    right: Sample,
+    send: f32,
+}
+
 /// One playing voice: a fractional cursor over a clip's cached PCM that the
-/// mixer pulls as interleaved stereo, with no allocation and no lock.
+/// [`MasterSource`] pulls a stereo frame at a time at the output rate, with no
+/// allocation and no lock.
 struct VoiceSource {
     pcm: Pcm,
     frames: usize,
@@ -310,6 +329,9 @@ struct VoiceSource {
     /// Where in the clip the next frame is read, in frames: between two, it
     /// is interpolated linearly.
     position: f64,
+    /// Clip frames per output frame at a rate of `1.0`: the clip's sample
+    /// rate over the output's.
+    step: f64,
     looping: bool,
     control: Arc<VoiceControl>,
     /// The engine's and buses' pause bits.
@@ -319,12 +341,17 @@ struct VoiceSource {
     /// The gains in use: `[ll, lr, rl, rr]`.
     gains: [f32; 4],
     target: [f32; 4],
-    step: [f32; 4],
+    steps: [f32; 4],
     /// Frames left until `gains` reaches `target`.
     ramp_left: u16,
     ramp_frames: u16,
+    /// The reverb send bits `send_target` was last read from.
+    send_seen: u32,
+    send: f32,
+    send_target: f32,
+    send_step: f32,
+    send_ramp_left: u16,
     lowpass: Lowpass,
-    pending_right: Option<Sample>,
     done: bool,
 }
 
@@ -340,38 +367,46 @@ impl VoiceSource {
         start_phase: f32,
         control: Arc<VoiceControl>,
         paused: Arc<AtomicU8>,
+        output_rate: SampleRate,
     ) -> Self {
         let seen = control.mix.load(Ordering::Relaxed);
         let gains = gains_of(seen);
-        let ramp_frames =
-            u64::from(pcm.sample_rate.get()) * u64::from(GAIN_RAMP_MICROS) / 1_000_000;
+        let send_seen = control.reverb.load(Ordering::Relaxed);
+        let send = f32::from_bits(send_seen);
+        let ramp_frames = u64::from(output_rate.get()) * u64::from(GAIN_RAMP_MICROS) / 1_000_000;
         let frames = pcm.frames();
         let length = pcm.frames_f64();
         let position = (f64::from(start_phase) * length)
             .floor()
             .clamp(0.0, length - 1.0);
-        let lowpass = Lowpass::new(control.cutoff.load(Ordering::Relaxed), pcm.sample_rate);
+        let step = f64::from(pcm.sample_rate.get()) / f64::from(output_rate.get());
+        let lowpass = Lowpass::new(control.cutoff.load(Ordering::Relaxed), output_rate);
         Self {
             pcm,
             frames,
             length,
             position,
+            step,
             looping,
             control,
             paused,
             seen,
             gains,
             target: gains,
-            step: [0.0; 4],
+            steps: [0.0; 4],
             ramp_left: 0,
             ramp_frames: u16::try_from(ramp_frames).unwrap_or(u16::MAX).max(1),
+            send_seen,
+            send,
+            send_target: send,
+            send_step: 0.0,
+            send_ramp_left: 0,
             lowpass,
-            pending_right: None,
             done: false,
         }
     }
 
-    fn finish(&mut self) -> Option<(Sample, Sample)> {
+    fn finish(&mut self) -> Option<VoiceFrame> {
         self.done = true;
         self.control.finished.store(true, Ordering::Relaxed);
         None
@@ -397,7 +432,27 @@ impl VoiceSource {
         (a0 + (b0 - a0) * fraction, a1 + (b1 - a1) * fraction)
     }
 
-    fn next_frame(&mut self) -> Option<(Sample, Sample)> {
+    /// Moves the reverb send towards the engine's, linearly over the gain
+    /// ramp.
+    fn advance_send(&mut self) {
+        let bits = self.control.reverb.load(Ordering::Relaxed);
+        if bits != self.send_seen {
+            self.send_seen = bits;
+            self.send_target = f32::from_bits(bits);
+            self.send_step = (self.send_target - self.send) / f32::from(self.ramp_frames);
+            self.send_ramp_left = self.ramp_frames;
+        }
+        if self.send_ramp_left > 0 {
+            self.send_ramp_left -= 1;
+            self.send = if self.send_ramp_left == 0 {
+                self.send_target
+            } else {
+                self.send + self.send_step
+            };
+        }
+    }
+
+    fn next_frame(&mut self) -> Option<VoiceFrame> {
         if self.done {
             return None;
         }
@@ -415,7 +470,7 @@ impl VoiceSource {
             self.seen = word;
             self.target = gains_of(word);
             let frames = f32::from(self.ramp_frames);
-            for ((step, target), gain) in self.step.iter_mut().zip(self.target).zip(self.gains) {
+            for ((step, target), gain) in self.steps.iter_mut().zip(self.target).zip(self.gains) {
                 *step = (target - gain) / frames;
             }
             self.ramp_left = self.ramp_frames;
@@ -424,7 +479,11 @@ impl VoiceSource {
             if stopped {
                 return self.finish();
             }
-            return Some((0.0, 0.0));
+            return Some(VoiceFrame {
+                left: 0.0,
+                right: 0.0,
+                send: 0.0,
+            });
         }
 
         if self.position >= self.length {
@@ -435,7 +494,7 @@ impl VoiceSource {
         }
         let pair = self.read();
         let rate = f32::from_bits(self.control.rate.load(Ordering::Relaxed));
-        self.position += f64::from(rate);
+        self.position += f64::from(rate) * self.step;
         let cutoff = self.control.cutoff.load(Ordering::Relaxed);
         let (x0, x1) = self.lowpass.process(pair, cutoff, self.ramp_frames);
 
@@ -444,30 +503,218 @@ impl VoiceSource {
             if self.ramp_left == 0 {
                 self.gains = self.target;
             } else {
-                for (gain, step) in self.gains.iter_mut().zip(self.step) {
+                for (gain, step) in self.gains.iter_mut().zip(self.steps) {
                     *gain += step;
                 }
             }
         }
+        self.advance_send();
         let [ll, lr, rl, rr] = self.gains;
-        Some((ll * x0 + lr * x1, rl * x0 + rr * x1))
+        Some(VoiceFrame {
+            left: ll * x0 + lr * x1,
+            right: rl * x0 + rr * x1,
+            send: self.send,
+        })
     }
 }
 
-impl Iterator for VoiceSource {
+impl Drop for VoiceSource {
+    fn drop(&mut self) {
+        // The master may drop a voice it never finished pulling, with its
+        // output device.
+        self.control.finished.store(true, Ordering::Relaxed);
+    }
+}
+
+/// How long the master limiter takes to recover from a peak: the time
+/// constant of its exponential release, in seconds.
+const LIMITER_RELEASE_SECS: f64 = 0.05;
+
+/// A recovering limiter gain this close to unity snaps to it, so that it
+/// reaches `1.0` exactly (and the output is untouched again) rather than
+/// stalling a rounding step below it.
+const LIMITER_SNAP: f64 = 1e-6;
+
+/// The master output's peak limiter: a stereo-linked gain with no
+/// look-ahead that is exactly `1.0`, passing the mix through untouched,
+/// until a frame's louder channel would exceed full scale. It then drops at
+/// once to bring that frame to full scale, both channels alike so the stereo
+/// image holds, and recovers exponentially over [`LIMITER_RELEASE_SECS`].
+struct MasterLimiter {
+    /// In `f64`, whose rounding cannot stall the release short of
+    /// [`LIMITER_SNAP`] at any sample rate.
+    gain: f64,
+    /// What the gain's distance below unity is multiplied by each frame.
+    release: f64,
+}
+
+impl MasterLimiter {
+    fn new(sample_rate: SampleRate) -> Self {
+        Self {
+            gain: 1.0,
+            release: (-1.0 / (LIMITER_RELEASE_SECS * f64::from(sample_rate.get()))).exp(),
+        }
+    }
+
+    fn process(&mut self, left: Sample, right: Sample) -> (Sample, Sample) {
+        if !(left.is_finite() && right.is_finite()) {
+            return (0.0, 0.0);
+        }
+        let peak = f64::from(left.abs().max(right.abs()));
+        let mut gain = if self.gain < 1.0 {
+            let released = 1.0 - (1.0 - self.gain) * self.release;
+            if released >= 1.0 - LIMITER_SNAP {
+                1.0
+            } else {
+                released
+            }
+        } else {
+            1.0
+        };
+        if peak * gain > 1.0 {
+            gain = 1.0 / peak;
+        }
+        self.gain = gain;
+        #[allow(clippy::float_cmp)] // Exact: unity is the untouched state.
+        if gain == 1.0 {
+            return (left, right);
+        }
+        let gain = narrow(gain);
+        // The clamp only takes up the rounding of `1 / peak`.
+        (
+            (left * gain).clamp(-1.0, 1.0),
+            (right * gain).clamp(-1.0, 1.0),
+        )
+    }
+}
+
+/// The [`Reverb`] the engine has set, shared with the [`MasterSource`].
+struct RoomControl {
+    wet: AtomicU32,
+    decay: AtomicU32,
+    damping: AtomicU32,
+    predelay: AtomicU32,
+    /// Bumped after every store, so the master reloads the room only when
+    /// it has changed.
+    generation: AtomicU32,
+}
+
+impl RoomControl {
+    fn new(room: Reverb) -> Self {
+        Self {
+            wet: AtomicU32::new(room.wet.to_bits()),
+            decay: AtomicU32::new(room.decay.to_bits()),
+            damping: AtomicU32::new(room.damping.to_bits()),
+            predelay: AtomicU32::new(room.predelay.to_bits()),
+            generation: AtomicU32::new(0),
+        }
+    }
+
+    fn store(&self, room: Reverb) {
+        self.wet.store(room.wet.to_bits(), Ordering::Relaxed);
+        self.decay.store(room.decay.to_bits(), Ordering::Relaxed);
+        self.damping
+            .store(room.damping.to_bits(), Ordering::Relaxed);
+        self.predelay
+            .store(room.predelay.to_bits(), Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    fn load(&self) -> Reverb {
+        let field = |atomic: &AtomicU32| f32::from_bits(atomic.load(Ordering::Relaxed));
+        Reverb {
+            wet: field(&self.wet),
+            decay: field(&self.decay),
+            damping: field(&self.damping),
+            predelay: field(&self.predelay),
+        }
+    }
+}
+
+/// Voices the master holds room for before its list first grows: the
+/// one-shot limit and as many emitters.
+const VOICE_CAPACITY: usize = 128;
+
+/// The one stereo source the output pulls: every voice summed, their
+/// reverb sends through the room reverb, and the whole through the
+/// [`MasterLimiter`]. New voices arrive over a channel; a voice that ends is
+/// dropped here, on the audio thread, with no lock.
+struct MasterSource {
+    sample_rate: SampleRate,
+    incoming: Receiver<VoiceSource>,
+    voices: Vec<VoiceSource>,
+    room: Arc<RoomControl>,
+    /// The [`RoomControl::generation`] `reverb` was last set from.
+    room_generation: u32,
+    reverb: StereoReverb,
+    limiter: MasterLimiter,
+    pending_right: Option<Sample>,
+}
+
+impl MasterSource {
+    fn new(
+        sample_rate: SampleRate,
+        incoming: Receiver<VoiceSource>,
+        room: Arc<RoomControl>,
+    ) -> Self {
+        let room_generation = room.generation.load(Ordering::Acquire);
+        let reverb = StereoReverb::new(sample_rate.get(), room.load());
+        Self {
+            sample_rate,
+            incoming,
+            voices: Vec::with_capacity(VOICE_CAPACITY),
+            room,
+            room_generation,
+            reverb,
+            limiter: MasterLimiter::new(sample_rate),
+            pending_right: None,
+        }
+    }
+
+    fn next_frame(&mut self) -> (Sample, Sample) {
+        while let Ok(voice) = self.incoming.try_recv() {
+            self.voices.push(voice);
+        }
+        let generation = self.room.generation.load(Ordering::Acquire);
+        if generation != self.room_generation {
+            self.room_generation = generation;
+            self.reverb.set(self.room.load());
+        }
+        let (mut left, mut right) = (0.0, 0.0);
+        let (mut send_left, mut send_right) = (0.0, 0.0);
+        let mut index = 0;
+        while index < self.voices.len() {
+            if let Some(frame) = self.voices[index].next_frame() {
+                left += frame.left;
+                right += frame.right;
+                send_left += frame.left * frame.send;
+                send_right += frame.right * frame.send;
+                index += 1;
+            } else {
+                self.voices.swap_remove(index);
+            }
+        }
+        let (wet_left, wet_right) = self.reverb.process(send_left, send_right);
+        self.limiter.process(left + wet_left, right + wet_right)
+    }
+}
+
+impl Iterator for MasterSource {
     type Item = Sample;
 
+    /// Interleaved stereo, never ending: an idle master plays silence, so
+    /// the device's mixer keeps it.
     fn next(&mut self) -> Option<Sample> {
         if let Some(right) = self.pending_right.take() {
             return Some(right);
         }
-        let (left, right) = self.next_frame()?;
+        let (left, right) = self.next_frame();
         self.pending_right = Some(right);
         Some(left)
     }
 }
 
-impl Source for VoiceSource {
+impl Source for MasterSource {
     fn current_span_len(&self) -> Option<usize> {
         None
     }
@@ -478,19 +725,11 @@ impl Source for VoiceSource {
     }
 
     fn sample_rate(&self) -> SampleRate {
-        self.pcm.sample_rate
+        self.sample_rate
     }
 
     fn total_duration(&self) -> Option<Duration> {
         None
-    }
-}
-
-impl Drop for VoiceSource {
-    fn drop(&mut self) {
-        // The mixer may drop a voice it never finished pulling, with its
-        // output device.
-        self.control.finished.store(true, Ordering::Relaxed);
     }
 }
 
@@ -500,16 +739,20 @@ struct CachedClip {
     pcm: Option<Pcm>,
 }
 
-/// The native output: `rodio`'s mixer on the default device, and the decoded
-/// clips its voices read.
+/// The native output: one [`MasterSource`] on the default device's mixer,
+/// and the decoded clips its voices read.
 pub(crate) struct NativeBackend {
-    mixer: Mixer,
+    /// Where new voices go to the master.
+    voices: Sender<VoiceSource>,
+    /// The rate the master runs at, which every voice plays at.
+    sample_rate: SampleRate,
+    room: Arc<RoomControl>,
     clips: HashMap<ClipId, CachedClip>,
     /// [`ENGINE_PAUSED`] and each paused bus's [`pause_bit`]. Read by every
     /// voice, so a pause takes effect without the engine visiting them.
     paused: Arc<AtomicU8>,
-    /// The output stream the mixer feeds. `None` when a test pulls the mixer
-    /// itself.
+    /// The output stream the master feeds. `None` when a test pulls the
+    /// master itself.
     _device: Option<MixerDeviceSink>,
     /// Stands in for a browser's locked output in the engine's tests.
     #[cfg(test)]
@@ -520,18 +763,31 @@ impl NativeBackend {
     pub(crate) fn open() -> Result<Self, String> {
         let mut device = DeviceSinkBuilder::open_default_sink().map_err(|err| err.to_string())?;
         device.log_on_drop(false);
-        Ok(Self::on(device.mixer().clone(), Some(device)))
+        let (backend, master) = Self::at(device.config().sample_rate());
+        device.mixer().add(master);
+        Ok(Self {
+            _device: Some(device),
+            ..backend
+        })
     }
 
-    fn on(mixer: Mixer, device: Option<MixerDeviceSink>) -> Self {
-        Self {
-            mixer,
+    /// A backend whose voices play at `sample_rate`, and the master that
+    /// mixes them.
+    fn at(sample_rate: SampleRate) -> (Self, MasterSource) {
+        let (voices, incoming) = mpsc::channel();
+        let room = Arc::new(RoomControl::new(Reverb::OFF));
+        let master = MasterSource::new(sample_rate, incoming, Arc::clone(&room));
+        let backend = Self {
+            voices,
+            sample_rate,
+            room,
             clips: HashMap::new(),
             paused: Arc::new(AtomicU8::new(0)),
-            _device: device,
+            _device: None,
             #[cfg(test)]
             locked: Arc::new(AtomicBool::new(false)),
-        }
+        };
+        (backend, master)
     }
 
     /// Decodes `bytes` once; every later play of `(id, revision)` reads the
@@ -565,14 +821,22 @@ impl NativeBackend {
             return VoiceStart::Unavailable;
         };
         let control = Arc::new(VoiceControl::new(params));
-        self.mixer.add(VoiceSource::new(
+        // Without a master (its device is gone) the voice is dropped here,
+        // which marks it finished.
+        let _ = self.voices.send(VoiceSource::new(
             pcm.clone(),
             looping,
             start_phase,
             Arc::clone(&control),
             Arc::clone(&self.paused),
+            self.sample_rate,
         ));
         VoiceStart::Started(NativeVoice { control })
+    }
+
+    /// Sets the room the master's reverb moves to.
+    pub(crate) fn set_reverb(&self, room: Reverb) {
+        self.room.store(room);
     }
 
     pub(crate) fn set_paused(&self, paused: bool) {
@@ -615,14 +879,13 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) mod testing {
-    //! A native backend whose mixer a test pulls, in place of a device.
+    //! A native backend whose master a test pulls, in place of a device.
 
-    use super::{Arc, AtomicBool, ChannelCount, ClipId, NativeBackend, NonZero, Ordering};
-    use rodio::mixer::MixerSource;
+    use super::{Arc, AtomicBool, ClipId, MasterSource, NativeBackend, NonZero, Ordering};
 
     /// The stereo output of an offline [`NativeBackend`].
     pub(crate) struct OfflineOutput {
-        mixer: MixerSource,
+        master: MasterSource,
         locked: Arc<AtomicBool>,
     }
 
@@ -630,15 +893,18 @@ pub(crate) mod testing {
         /// A backend mixing at `sample_rate` into `OfflineOutput`, so a clip
         /// of that rate reaches it sample for sample.
         pub(crate) fn offline(sample_rate: u32) -> (Self, OfflineOutput) {
-            const STEREO: ChannelCount = NonZero::new(2).unwrap();
             let rate = NonZero::new(sample_rate).expect("a sample rate above zero");
-            let (mixer, source) = rodio::mixer::mixer(STEREO, rate);
-            let backend = Self::on(mixer, None);
+            let (backend, master) = Self::at(rate);
             let output = OfflineOutput {
-                mixer: source,
+                master,
                 locked: Arc::clone(&backend.locked),
             };
             (backend, output)
+        }
+
+        /// How many rooms [`Self::set_reverb`] has stored.
+        pub(crate) fn room_changes(&self) -> u32 {
+            self.room.generation.load(Ordering::Acquire)
         }
 
         /// How many owners the decoded samples of `id` have: the cache, and
@@ -687,13 +953,7 @@ pub(crate) mod testing {
     impl OfflineOutput {
         /// Pulls the next `frames` stereo frames the device would play.
         pub(crate) fn pull(&mut self, frames: usize) -> Vec<(f32, f32)> {
-            (0..frames)
-                .map(|_| {
-                    let left = self.mixer.next().unwrap_or(0.0);
-                    let right = self.mixer.next().unwrap_or(0.0);
-                    (left, right)
-                })
-                .collect()
+            (0..frames).map(|_| self.master.next_frame()).collect()
         }
 
         /// Makes the backend report its output as locked, as a browser's is
