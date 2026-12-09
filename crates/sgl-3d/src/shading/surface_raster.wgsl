@@ -116,9 +116,16 @@ fn raster_surface(i:Fragment,front:bool,m:MaterialSurface,clusters:ClusterRange)
  }
  return s;
 }
-// The view's pixel and the cluster that holds the fragment. A probe
-// capture is not the frame's camera: it adds its own environment specular
-// and occludes by its material's occlusion itself.
+// The camera's pixel and the cluster that holds the fragment: opaque
+// camera passes (`source_fs`, `fused_opaque_fs`) never draw a probe capture,
+// so keeping these literals lets the shader compiler fold away probe-capture
+// environment specular and non-camera shadow paths.
+fn camera_raster_context(i:Fragment)->ShadeContext {
+ return ShadeContext(i.clip.xy,SHADOW_RECEIVER_CAMERA,false,false,cluster_range(i.world,i.clip.xy),untraced_reflection(),raster_position_dx(i),raster_position_dy(i));
+}
+// The view's pixel and the cluster that holds a forward-drawn fragment (`fs`).
+// A probe capture is not the frame's camera: it adds its own environment
+// specular and occludes by its material's occlusion itself.
 fn raster_context(i:Fragment)->ShadeContext {
  let capture=(view.flags&VIEW_PROBE_CAPTURE)!=0u;
  return ShadeContext(i.clip.xy,select(SHADOW_RECEIVER_CAMERA,SHADOW_RECEIVER_CAPTURE,capture),capture,capture,cluster_range(i.world,i.clip.xy),untraced_reflection(),raster_position_dx(i),raster_position_dy(i));

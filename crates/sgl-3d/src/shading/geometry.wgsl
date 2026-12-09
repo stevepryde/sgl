@@ -84,7 +84,7 @@ fn camera_color(shaded:Shaded)->vec4<f32> {
 fn camera_ambient(shaded:Shaded)->vec4<f32> {
  return gbuffer_encode_ambient(shaded.ambient,shaded.multi,shaded.sky_visibility);
 }
-fn shade_surface(i:Fragment,raster_front:bool)->ShadedFragment {
+fn shade_surface(i:Fragment,raster_front:bool,context:ShadeContext)->ShadedFragment {
  let front=object_front_face(i,raster_front);
  // Keep split lighting's early unlit exit before normal maps and BRDF
  // sampling: an unlit material reads only its base colour and emission.
@@ -96,7 +96,6 @@ fn shade_surface(i:Fragment,raster_front:bool)->ShadedFragment {
   material_alpha_discard(alpha);
   shaded=shade_unlit(unlit_surface(m.base_color,raster_emission(i,m.emission)));
  } else {
-  let context=raster_context(i);
   let s=raster_surface(i,front,raster_material(i,front),context.clusters);
   alpha=s.base.a;
   material_alpha_discard(alpha);
@@ -107,7 +106,7 @@ fn shade_surface(i:Fragment,raster_front:bool)->ShadedFragment {
 // Probe captures, which keep their ambient light, occluded by their
 // material's occlusion, in color.
 @fragment fn fs(i:Fragment,@builtin(front_facing) front:bool)->SceneOutput {
- let s=shade_surface(i,front);
+ let s=shade_surface(i,front,raster_context(i));
  return SceneOutput(vec4(s.shaded.color,s.alpha),s.motion);
 }
 
@@ -208,7 +207,7 @@ struct SourceOutput {
  @location(3) source_id:vec2<u32>,
 }
 @fragment fn source_fs(i:Fragment,@builtin(front_facing) front:bool)->SourceOutput {
- let s=shade_surface(i,front);
+ let s=shade_surface(i,front,camera_raster_context(i));
  return SourceOutput(camera_color(s.shaded),camera_ambient(s.shaded),s.motion,i.source_id);
 }
 
@@ -228,7 +227,7 @@ struct FusedOpaqueOutput {
 }
 @fragment fn fused_opaque_fs(i:Fragment,@builtin(front_facing) raster_front:bool)->FusedOpaqueOutput {
  let front=object_front_face(i,raster_front);
- var context=raster_context(i);
+ var context=camera_raster_context(i);
  let s=raster_surface(i,front,raster_material(i,front),context.clusters);
  material_alpha_discard(s.base.a);
  let stable=stable_surface(i,s);

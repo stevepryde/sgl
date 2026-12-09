@@ -299,7 +299,7 @@ fn cull(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) loc
   atomicStore(&frustum_bits[word],0u);
  }
  if index==0u {
-  atomicStore(&nearest,0x7f800000u);
+  atomicStore(&nearest,bitcast<u32>(SCENE_DEPTH_FAR));
   atomicStore(&farthest,0u);
   atomicStore(&occupied,0u);
  }
@@ -307,7 +307,7 @@ fn cull(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) loc
  // This invocation's pixels' view depths, -1 at the sky and outside the
  // render, and the nearest and farthest of them.
  var distances:array<f32,CULL_PIXELS>;
- var low=bitcast<f32>(0x7f800000u);
+ var low=SCENE_DEPTH_FAR;
  var high=0.;
  for(var at=0u;at<CULL_PIXELS;at++) {
   let pixel=group.xy*CLUSTER_TILE_SIZE+local.xy*CULL_GRANULARITY+vec2(at%CULL_GRANULARITY,at/CULL_GRANULARITY);
@@ -323,7 +323,7 @@ fn cull(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) loc
    }
   }
  }
- if low<=high {
+ if low<SCENE_DEPTH_FAR {
   // Positive floats order as their bits.
   atomicMin(&nearest,bitcast<u32>(low));
   atomicMax(&farthest,bitcast<u32>(high));
@@ -332,7 +332,7 @@ fn cull(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) loc
  var tile:CullTile;
  let near=bitcast<f32>(atomicLoad(&nearest));
  let far=bitcast<f32>(atomicLoad(&farthest));
- tile.opaque=near<=far;
+ tile.opaque=near<SCENE_DEPTH_FAR;
  let spare=far*CULL_SLICE_SPARE+1e-6;
  tile.near=select(0.,max(near-spare,0.),tile.opaque);
  let extent=select(1.,far+spare-tile.near,tile.opaque);
