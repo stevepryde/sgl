@@ -80,8 +80,9 @@ impl Backend {
             connected,
         })
     }
-    pub(crate) fn poll(&mut self) -> Vec<Update> {
-        let mut updates = std::mem::take(&mut self.initial);
+    /// Append this poll's updates, in event order, to `updates`.
+    pub(crate) fn poll(&mut self, updates: &mut Vec<Update>) {
+        updates.append(&mut self.initial);
         while let Some(event) = self
             .inner
             .next_event()
@@ -129,7 +130,6 @@ impl Backend {
             updates.push(Update::Input(Event { id, event }));
         }
         self.inner.inc();
-        updates
     }
 }
 

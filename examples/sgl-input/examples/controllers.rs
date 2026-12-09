@@ -31,7 +31,7 @@ impl ApplicationHandler for Demo {
     }
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         if let (Some(input), Some(window)) = (&mut self.input, &self.window) {
-            for event in input.poll() {
+            for &event in input.poll() {
                 println!("{event:?}");
                 window.set_title(&format!("SGL controller input: {:?}", event.event));
             }

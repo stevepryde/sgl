@@ -177,28 +177,39 @@ impl State {
         }
         Some(event)
     }
+
+    /// One poll's events: `updates`, drained in order, become the events the
+    /// game sees. Both buffers keep their storage for the next poll.
+    fn drain(&mut self, updates: &mut Vec<Update>, events: &mut Vec<Event>) {
+        events.clear();
+        events.extend(updates.drain(..).filter_map(|update| self.apply(update)));
+    }
 }
 
 pub struct Gamepads {
     backend: Backend,
     state: State,
+    /// Reused by every poll, so a warmed-up poll allocates nothing.
+    updates: Vec<Update>,
+    events: Vec<Event>,
 }
 impl Gamepads {
     pub fn new() -> Result<Self, String> {
         Ok(Self {
             backend: Backend::new()?,
             state: State::default(),
+            updates: Vec::new(),
+            events: Vec::new(),
         })
     }
     /// Drain ordered events and update current state. Poll even while unfocused
     /// so disconnects/releases are consumed; gate game actions on window focus.
     /// Press/release pairs remain in the event list even within a single poll.
-    pub fn poll(&mut self) -> Vec<Event> {
-        self.backend
-            .poll()
-            .into_iter()
-            .filter_map(|event| self.state.apply(event))
-            .collect()
+    /// The slice is valid until the next poll, which reuses its storage.
+    pub fn poll(&mut self) -> &[Event] {
+        self.backend.poll(&mut self.updates);
+        self.state.drain(&mut self.updates, &mut self.events);
+        &self.events
     }
     #[must_use]
     pub fn gamepad(&self, id: GamepadId) -> Option<&Gamepad> {
@@ -251,6 +262,48 @@ mod tests {
         let new_id = GamepadId(1);
         state.apply(Update::Connected(new_id, "pad".into()));
         assert!(!state.pads[&new_id].is_pressed(Button::DPadLeft));
+    }
+
+    /// #1069: once a poll has sized them, the update and event buffers keep
+    /// their storage through later polls, busy or idle, and a tap between
+    /// polls is still two events, with nothing left over from the poll before.
+    #[test]
+    fn a_warmed_poll_reuses_its_buffers_and_keeps_taps() {
+        let mut state = State::default();
+        let id = GamepadId(0);
+        let (mut updates, mut events) = (Vec::new(), Vec::new());
+        let tap = [
+            EventType::ButtonPressed(Button::South),
+            EventType::ButtonReleased(Button::South),
+        ]
+        .map(|event| Event { id, event });
+        let queue_tap = |updates: &mut Vec<Update>| updates.extend(tap.map(Update::Input));
+
+        updates.push(Update::Connected(id, "pad".into()));
+        queue_tap(&mut updates);
+        state.drain(&mut updates, &mut events);
+        assert_eq!(events.len(), 3);
+        let storage = |updates: &Vec<Update>, events: &Vec<Event>| {
+            (
+                updates.as_ptr(),
+                updates.capacity(),
+                events.as_ptr(),
+                events.capacity(),
+            )
+        };
+        let warmed = storage(&updates, &events);
+
+        for _ in 0..8 {
+            queue_tap(&mut updates);
+            state.drain(&mut updates, &mut events);
+            assert_eq!(events, tap);
+            assert_eq!(storage(&updates, &events), warmed);
+
+            state.drain(&mut updates, &mut events);
+            assert!(events.is_empty());
+            assert_eq!(storage(&updates, &events), warmed);
+        }
+        assert!(!state.pads[&id].is_pressed(Button::South));
     }
 
     /// #317: a release with no reported press (a button held when the pad

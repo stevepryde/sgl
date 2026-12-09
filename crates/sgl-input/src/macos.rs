@@ -218,6 +218,9 @@ impl Drop for Pad {
 pub(crate) struct Backend {
     _main_thread: MainThreadMarker,
     connections: Connections<Pad>,
+    /// The controllers one poll found present; empty between polls, its
+    /// storage reused.
+    present: Vec<Retained<GCController>>,
     sender: Sender<Update>,
     receiver: Receiver<Update>,
 }
@@ -240,19 +243,23 @@ impl Backend {
                 pads: BTreeMap::new(),
                 next_id: 0,
             },
+            present: Vec::new(),
             sender,
             receiver,
         })
     }
-    pub(crate) fn poll(&mut self) -> Vec<Update> {
+    /// Append this poll's updates, in event order, to `updates`.
+    pub(crate) fn poll(&mut self, updates: &mut Vec<Update>) {
         // SAFETY: MainThreadMarker prevents moving this owner to another thread.
         // The returned array and each controller are retained while inspected.
         let array = unsafe { GCController::controllers() };
-        let controllers: Vec<_> = (0..array.count()).map(|i| array.objectAtIndex(i)).collect();
+        self.present
+            .extend((0..array.count()).map(|i| array.objectAtIndex(i)));
         let sender = &self.sender;
         self.connections.poll(
-            controllers,
+            &mut self.present,
             &self.receiver,
+            updates,
             |pad, controller| {
                 std::ptr::eq(
                     Retained::as_ptr(controller),
@@ -267,7 +274,7 @@ impl Backend {
                     .map_or_else(|| "Controller".into(), |s| s.to_string());
                 Some((Pad::new(controller, &profile, id, sender), name))
             },
-        )
+        );
     }
 }
 
@@ -279,19 +286,21 @@ struct Connections<P> {
     next_id: usize,
 }
 impl<P> Connections<P> {
-    /// One poll's updates in event order. Callbacks already queued happened
-    /// before this poll saw any controller missing, so they come first, then
-    /// the disconnects, then new connections followed by the state they seed.
-    /// Ids are never reused, so a callback that arrives after its disconnect
-    /// cannot reach a replacement controller.
+    /// Append one poll's updates in event order. Callbacks already queued
+    /// happened before this poll saw any controller missing, so they come
+    /// first, then the disconnects, then new connections followed by the state
+    /// they seed. Ids are never reused, so a callback that arrives after its
+    /// disconnect cannot reach a replacement controller. `present` is left
+    /// empty with its storage.
     fn poll<C>(
         &mut self,
-        present: Vec<C>,
+        present: &mut Vec<C>,
         receiver: &Receiver<Update>,
+        updates: &mut Vec<Update>,
         same: impl Fn(&P, &C) -> bool,
         mut connect: impl FnMut(C, GamepadId) -> Option<(P, String)>,
-    ) -> Vec<Update> {
-        let mut updates: Vec<_> = receiver.try_iter().collect();
+    ) {
+        updates.extend(receiver.try_iter());
         self.pads.retain(|id, pad| {
             let kept = present.iter().any(|controller| same(pad, controller));
             if !kept {
@@ -302,7 +311,7 @@ impl<P> Connections<P> {
             }
             kept
         });
-        for controller in present {
+        for controller in present.drain(..) {
             if self.pads.values().any(|pad| same(pad, &controller)) {
                 continue;
             }
@@ -315,7 +324,6 @@ impl<P> Connections<P> {
             self.pads.insert(id, pad);
         }
         updates.extend(receiver.try_iter());
-        updates
     }
 }
 
@@ -401,45 +409,76 @@ mod tests {
         assert!(flag.get());
     }
 
-    /// #302: a press and release queued before an unplug are reported before
-    /// its disconnect, and a callback from the old connection that arrives
-    /// after it does not touch the replacement controller. Controllers and
-    /// pads are plain tokens; `State` is the real event boundary.
-    #[test]
-    fn input_queued_before_an_unplug_precedes_its_disconnect() {
-        let (sender, receiver) = mpsc::channel();
-        let mut connections = Connections {
-            pads: BTreeMap::new(),
-            next_id: 0,
-        };
-        let mut state = State::default();
-        let mut reported = Vec::new();
-        let mut poll = |present: Vec<u32>| {
-            let updates = connections.poll(
-                present,
-                &receiver,
-                |pad: &u32, controller: &u32| pad == controller,
+    /// `Backend` and `Gamepads` polling over plain tokens for controllers and
+    /// pads: the real connection order, event boundary and poll buffers.
+    struct Polled {
+        connections: Connections<u32>,
+        state: State,
+        sender: Sender<Update>,
+        receiver: Receiver<Update>,
+        present: Vec<u32>,
+        updates: Vec<Update>,
+        events: Vec<Event>,
+    }
+    impl Polled {
+        fn new() -> Self {
+            let (sender, receiver) = mpsc::channel();
+            Self {
+                connections: Connections {
+                    pads: BTreeMap::new(),
+                    next_id: 0,
+                },
+                state: State::default(),
+                sender,
+                receiver,
+                present: Vec::new(),
+                updates: Vec::new(),
+                events: Vec::new(),
+            }
+        }
+        fn send(&self, id: GamepadId, event: EventType) {
+            self.sender
+                .send(Update::Input(Event { id, event }))
+                .unwrap();
+        }
+        fn poll(&mut self, present: &[u32]) -> &[Event] {
+            self.present.extend_from_slice(present);
+            self.connections.poll(
+                &mut self.present,
+                &self.receiver,
+                &mut self.updates,
+                |pad, controller| pad == controller,
                 |controller, _| Some((controller, "pad".into())),
             );
-            reported.extend(updates.into_iter().filter_map(|u| state.apply(u)));
-        };
-        let input = |id, event| Update::Input(Event { id, event });
+            self.state.drain(&mut self.updates, &mut self.events);
+            &self.events
+        }
+        fn storage(&self) -> [(usize, usize); 3] {
+            [
+                (self.present.as_ptr().addr(), self.present.capacity()),
+                (self.updates.as_ptr().addr(), self.updates.capacity()),
+                (self.events.as_ptr().addr(), self.events.capacity()),
+            ]
+        }
+    }
+
+    /// #302: a press and release queued before an unplug are reported before
+    /// its disconnect, and a callback from the old connection that arrives
+    /// after it does not touch the replacement controller.
+    #[test]
+    fn input_queued_before_an_unplug_precedes_its_disconnect() {
+        let mut polled = Polled::new();
+        let mut reported = Vec::new();
         let (old, new) = (GamepadId(0), GamepadId(1));
 
-        poll(vec![1]);
-        sender
-            .send(input(old, EventType::ButtonPressed(Button::South)))
-            .unwrap();
-        sender
-            .send(input(old, EventType::ButtonReleased(Button::South)))
-            .unwrap();
+        reported.extend_from_slice(polled.poll(&[1]));
+        polled.send(old, EventType::ButtonPressed(Button::South));
+        polled.send(old, EventType::ButtonReleased(Button::South));
         // Unplugged and replaced before the next poll.
-        poll(vec![2]);
+        reported.extend_from_slice(polled.poll(&[2]));
         // A late callback from the unplugged connection.
-        sender
-            .send(input(old, EventType::ButtonPressed(Button::South)))
-            .unwrap();
-        poll(vec![2]);
+        polled.send(old, EventType::ButtonPressed(Button::South));
+        reported.extend_from_slice(polled.poll(&[2]));
 
         let event = |id, event| Event { id, event };
         assert_eq!(
@@ -452,6 +491,35 @@ mod tests {
                 event(new, EventType::Connected),
             ]
         );
-        assert!(!state.pads[&new].is_pressed(Button::South));
+        assert!(!polled.state.pads[&new].is_pressed(Button::South));
+    }
+
+    /// #1069: with two controllers connected and a poll's worth of input
+    /// seen, later polls (idle, or carrying the same amount of input) keep
+    /// the controller, update and event buffers' storage, and each returns
+    /// only its own events.
+    #[test]
+    fn a_warmed_poll_reuses_its_buffers() {
+        let mut polled = Polled::new();
+        let pads = [GamepadId(0), GamepadId(1)];
+        let tap = |polled: &Polled| {
+            for id in pads {
+                polled.send(id, EventType::ButtonPressed(Button::South));
+                polled.send(id, EventType::ButtonReleased(Button::South));
+            }
+        };
+
+        assert_eq!(polled.poll(&[1, 2]).len(), 2);
+        tap(&polled);
+        assert_eq!(polled.poll(&[1, 2]).len(), 4);
+        let warmed = polled.storage();
+
+        for _ in 0..8 {
+            assert!(polled.poll(&[1, 2]).is_empty());
+            assert_eq!(polled.storage(), warmed);
+            tap(&polled);
+            assert_eq!(polled.poll(&[1, 2]).len(), 4);
+            assert_eq!(polled.storage(), warmed);
+        }
     }
 }

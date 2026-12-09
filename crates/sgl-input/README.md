@@ -2,14 +2,15 @@
 
 `sgl-input` provides caller-polled controller events and current button/stick
 state without a renderer or Steam dependency. macOS 11.3+ uses Apple's Game Controller
-framework; Windows/Linux use Gilrs. Construct one `Gamepads` instance on the
-window's main thread and poll it while the native event loop runs.
+framework; Windows, Linux and the browser (`wasm32`, the Web Gamepad API) use
+Gilrs. Construct one `Gamepads` instance on the window's main thread and poll
+it while the event loop runs.
 
 ```rust,no_run
 use sgl_input::{Gamepads, Button, EventType};
 let mut pads = Gamepads::new()?;
 // Once per frame, including while the window is unfocused:
-for event in pads.poll() {
+for &event in pads.poll() {
     match event.event {
         EventType::ButtonPressed(Button::South) => { /* game action if focused */ }
         EventType::Disconnected => { /* clear that player's held actions */ }
@@ -29,10 +30,12 @@ readings are clamped and non-finite ones read `0.0`. `Axis::LeftTrigger` and
 `Button::LeftTrigger`/`Button::RightTrigger` are shoulder buttons;
 `Button::LeftTrigger2`/`Button::RightTrigger2` are the lower triggers treated as
 digital buttons. Press and
-release events preserve taps between polls; `gamepad(id)` exposes the latest
+release events preserve taps between polls. `poll` returns a slice that lasts
+until the next poll and, once warmed up, allocates nothing; `gamepad(id)` exposes the latest
 state and returns `None` after disconnection. On Windows, Linux and the web
 (Gilrs), a button held when a pad connects is not reported, and a deflected
-stick or held trigger reads 0 until it changes. IDs are local to this owner and must be discarded on disconnection; backends
+stick or held trigger reads 0 until it changes. A browser shows a controller
+only once the user has pressed one of its buttons with the page in view. IDs are local to this owner and must be discarded on disconnection; backends
 may reuse them for later connections. They are not saved player identities. macOS supports extended-gamepad profiles
 and omits optional buttons a device does not provide.
 
