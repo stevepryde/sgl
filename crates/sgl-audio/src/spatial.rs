@@ -1,4 +1,5 @@
-//! Deterministic 3D distance attenuation and constant-power stereo panning.
+//! Deterministic 3D distance attenuation, constant-power stereo panning and
+//! the listener-space direction binaural playback places a source by.
 
 use core::f32::consts::FRAC_PI_4;
 use glam::Vec3;
@@ -38,6 +39,41 @@ impl Listener3d {
             .try_normalize()
             .unwrap_or(Vec3::X)
     }
+
+    /// The world-space unit vector `direction` in the listener's own axes:
+    /// `+X` to its right, `+Y` up and `-Z` ahead.
+    fn listener_space(&self, direction: Vec3) -> Vec3 {
+        let right = self.right();
+        let ahead = self
+            .forward
+            .try_normalize()
+            .filter(|ahead| ahead.dot(right).abs() < 1e-3)
+            .unwrap_or_else(|| self.up.cross(right).try_normalize().unwrap_or(Vec3::NEG_Z));
+        let up = right.cross(ahead);
+        Vec3::new(
+            direction.dot(right),
+            direction.dot(up),
+            -direction.dot(ahead),
+        )
+    }
+}
+
+/// How positional sources are placed around the listener.
+///
+/// Sources without a place in the world play the same in either mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Spatialization {
+    /// Constant-power stereo panning by left and right alone, for speakers
+    /// and headphones alike: ahead, behind, above and below all sound
+    /// centred.
+    #[default]
+    Stereo,
+    /// Binaural rendering for headphones: each ear hears the source through
+    /// a head-related transfer function (HRTF) of its direction, with the
+    /// delay between the ears, so ahead, behind, above and below sound
+    /// apart. Over speakers it colours the sound; offer it as a headphone
+    /// option.
+    Binaural,
 }
 
 /// Computed stereo mix for an audio source.
@@ -51,6 +87,10 @@ impl Listener3d {
 /// point: its clip's channels are averaged to mono, which `left_gain` and
 /// `right_gain` then scale. A non-positional source keeps its clip's stereo
 /// image, `left_gain` scaling the left channel and `right_gain` the right.
+///
+/// With [`Spatialization::Binaural`] a positional source is centred
+/// (`pan == 0.0`), and each ear then hears it through the head filter of
+/// its `direction`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SpatialMix {
     /// Overall linear gain after volume and distance attenuation.
@@ -61,15 +101,21 @@ pub struct SpatialMix {
     pub left_gain: f32,
     /// Right-channel linear gain.
     pub right_gain: f32,
+    /// Unit direction from the listener to the source in the listener's own
+    /// axes (`+X` right, `+Y` up, `-Z` ahead), or [`Vec3::ZERO`] for a source
+    /// without a place in the world, at the listener, or silent.
+    pub direction: Vec3,
 }
 
 impl SpatialMix {
-    /// Silence (`gain = 0`, `pan = 0`, `left_gain = 0`, `right_gain = 0`).
+    /// Silence (`gain = 0`, `pan = 0`, `left_gain = 0`, `right_gain = 0`,
+    /// `direction = ZERO`).
     pub const SILENT: Self = Self {
         gain: 0.0,
         pan: 0.0,
         left_gain: 0.0,
         right_gain: 0.0,
+        direction: Vec3::ZERO,
     };
 
     /// Unity per-channel centered mix for non-positional 2D audio (`left == right == gain`).
@@ -84,16 +130,18 @@ impl SpatialMix {
             pan: 0.0,
             left_gain: gain,
             right_gain: gain,
+            direction: Vec3::ZERO,
         }
     }
 
-    /// Computes a constant-power stereo mix from linear `gain` and `pan` (`-1..=1`).
+    /// Computes a constant-power stereo mix from linear `gain` and `pan`
+    /// (`-1..=1`) of a source in `direction`.
     ///
     /// Maps `theta = (pan + 1.0) * FRAC_PI_4`, yielding
     /// `left_gain = gain * theta.cos()` and `right_gain = gain * theta.sin()`,
     /// so `left_gain^2 + right_gain^2 == gain^2` across the full pan range.
     #[must_use]
-    pub(crate) fn from_gain_pan(gain: f32, pan: f32) -> Self {
+    fn from_gain_pan(gain: f32, pan: f32, direction: Vec3) -> Self {
         let gain = if gain.is_finite() { gain.max(0.0) } else { 0.0 };
         if gain == 0.0 {
             return Self::SILENT;
@@ -111,6 +159,7 @@ impl SpatialMix {
             pan,
             left_gain,
             right_gain,
+            direction,
         }
     }
 }
@@ -122,8 +171,8 @@ pub(crate) fn has_place(range: f32) -> bool {
     range.is_finite() && range > 0.0
 }
 
-/// Computes deterministic 3D distance attenuation and constant-power stereo
-/// panning for a source relative to `listener`.
+/// Computes deterministic 3D distance attenuation, constant-power stereo
+/// panning and listener-space direction for a source relative to `listener`.
 ///
 /// - **Attenuation**: smooth quadratic rolloff `t = clamp(1 - d / range, 0, 1)`,
 ///   `atten = t * t`, yielding `1.0` at `d == 0` and exact `0.0` for `d >= range`.
@@ -131,16 +180,20 @@ pub(crate) fn has_place(range: f32) -> bool {
 ///   attenuation is bypassed (`gain = volume.max(0.0)`) and the mix is
 ///   centered (`pan = 0.0`), as [`SpatialMix::centered`] gives it.
 /// - **No range**: a `range` that is not a number is silent.
+/// - **Direction**: the unit vector to the source in the listener's axes
+///   (`+X` right, `+Y` up, `-Z` ahead), `ZERO` when `d < 1e-4`.
 /// - **Constant-power stereo panning**: `pan = clamp(dir.dot(listener.right()), -1, 1)`
-///   (`0.0` when `d < 1e-4`), with `theta = (pan + 1) * FRAC_PI_4`,
-///   `left_gain = gain * cos(theta)`, `right_gain = gain * sin(theta)`,
-///   preserving unity stereo energy (`left_gain^2 + right_gain^2 == gain^2`).
+///   (`0.0` when `d < 1e-4`, and with [`Spatialization::Binaural`]), with
+///   `theta = (pan + 1) * FRAC_PI_4`, `left_gain = gain * cos(theta)`,
+///   `right_gain = gain * sin(theta)`, preserving unity stereo energy
+///   (`left_gain^2 + right_gain^2 == gain^2`).
 #[must_use]
 pub fn spatialize(
     listener: &Listener3d,
     source_position: Vec3,
     range: f32,
     volume: f32,
+    spatialization: Spatialization,
 ) -> SpatialMix {
     let volume = if volume.is_finite() {
         volume.max(0.0)
@@ -170,15 +223,16 @@ pub fn spatialize(
     let atten = t * t;
     let gain = volume * atten;
 
-    let pan = if distance < COLOCATED_EPSILON {
-        0.0
-    } else {
-        (to_source / distance)
-            .dot(listener.right())
-            .clamp(-1.0, 1.0)
+    if distance < COLOCATED_EPSILON {
+        return SpatialMix::from_gain_pan(gain, 0.0, Vec3::ZERO);
+    }
+    let unit = to_source / distance;
+    let direction = listener.listener_space(unit);
+    let pan = match spatialization {
+        Spatialization::Stereo => unit.dot(listener.right()).clamp(-1.0, 1.0),
+        Spatialization::Binaural => 0.0,
     };
-
-    SpatialMix::from_gain_pan(gain, pan)
+    SpatialMix::from_gain_pan(gain, pan, direction)
 }
 
 /// Fully open low-pass cutoff: an emitter neither occluded nor absorbed by

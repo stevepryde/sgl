@@ -11869,6 +11869,68 @@ PBR_Neutral/pbrNeutral.glsl, translated to WGSL in tone_map.wgsl.
    See the License for the specific language governing permissions and
    limitations under the License.
 
+--- Applies to: sgl-audio
+
+THIRD-PARTY NOTICES FOR STEVE'S GAME LIBRARY
+
+This file covers third-party code and assets copied, ported or bundled in this
+repository. Source headers and adjacent provenance records retain file-level
+attribution. Dependencies fetched separately by Cargo are not included here;
+their licences still apply when redistributing them, including in compiled games.
+Game distributors must include the notices required by the code and assets they
+ship. This file does not relicense game-owned code or assets.
+
+Regenerate with: bun scripts/license-notices.ts generate
+
+--- MIT Media Lab KEMAR HRTF measurements
+Sources:
+crates/sgl-audio/src/LICENSE-mit-kemar.txt
+
+MIT Media Lab KEMAR HRTF measurements, https://sound.media.mit.edu/resources/KEMAR.html
+Bill Gardner and Keith Martin, "HRTF Measurements of a KEMAR Dummy-Head
+Microphone", MIT Media Lab Perceptual Computing Technical Report #280, 1994.
+sgl-audio's src/hrtf_kemar.bin derives from the archive's diffuse-field
+equalized set (diffuse.tar.Z), made minimum phase, shortened and rescaled by
+scripts/kemar-hrtf.ts. The archive's README, whose notice applies, follows.
+
+README for ftp://sound.media.mit.edu/pub/Data/KEMAR
+
+This ftp archive is maintained by Bill Gardner <billg@media.mit.edu>
+and Keith Martin <kdm@media.mit.edu>.  It contains a set of
+head-related transfer function (HRTF) measurements of a KEMAR
+dummy-head microphone and related software.
+
+This archive contains ten files:
+
+README			- This file
+compact.tar.Z		- Compact HRTF measurements
+full.tar.Z		- Complete set of HRTF measurements, speaker
+			  and headphone responses
+hrtfdoc.ps		- Postscript documentation
+hrtfdoc.txt		- Text-only version of hrtfdoc.ps
+
+KEMAR-FAQ.txt		- Frequently Asked Questions
+diffuse.tar.Z		- diffuse-field equalized HRTFs
+diffuse32k.tar.Z	- above resampled to 32kHz sampling rate
+3Daudio.tar.Z		- Demonstration 3D audio spatializer for SGIs
+matlab_scripts.tar.Z	- useful MATLAB scripts
+
+hrtfdoc contains a detailed description of the data and the
+measurement technique. The last five files have been added
+since hrtfdoc was written.
+
+This data is Copyright 1994 by the MIT Media Laboratory.  It is
+provided free with no restrictions on use, provided the authors
+are cited when the data is used in any research or commercial
+application.
+
+Bill Gardner <billg@media.mit.edu>
+Keith Martin <kdm@media.mit.edu>
+MIT Media Lab Machine Listening Group
+May 18, 1994
+
+last revision: June 20, 1996
+
 --- Applies to: sgl-physics
 
 THIRD-PARTY NOTICES FOR STEVE'S GAME LIBRARY

@@ -7,8 +7,14 @@ categories = ["game-development", "multimedia::audio"]
 keywords = ["gamedev", "audio", "spatial", "3d"]
 readme = "README.md"
 description = "Deterministic 3D spatialization and safe audio playback for SGL games"
-# Ship only the library, its README and licences.
-include = ["/src", "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
+# Ship only the library, its README, licences and bundled-data notices.
+include = [
+    "/src",
+    "/README.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+    "/THIRD_PARTY_NOTICES.txt",
+]
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -61,4 +67,6 @@ web-sys = { workspace = true, optional = true, features = [
     "DynamicsCompressorNode",
     "Event",
     "GainNode",
+    "PannerNode",
+    "PanningModelType",
 ] }

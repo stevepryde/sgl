@@ -1,5 +1,9 @@
 //! Safe browser Web Audio playback backend for `wasm32`.
 //!
+//! A binaural voice reaches the outputs through a `PannerNode` whose
+//! `"HRTF"` model is the browser's own measured head filters, placed at the
+//! source's listener-space direction; its stereo routes then fall silent.
+//!
 //! Every voice's dry path and the room reverb's tail meet in a
 //! `DynamicsCompressorNode` set as a ceiling limiter before the destination.
 //! Each voice also sends through a gain of its own into one mono down-mix
@@ -11,8 +15,9 @@
 
 use crate::engine::{Bus, ClipId};
 use crate::reverb::{Reverb, impulse_response};
-use crate::voice::{GAIN_RAMP_MICROS, VoiceParams, VoiceStart};
+use crate::voice::{GAIN_RAMP_MICROS, VoiceGains, VoiceMix, VoiceParams, VoiceStart};
 use core::cell::{Cell, RefCell};
+use glam::Vec3;
 use std::collections::HashMap;
 use std::rc::Rc;
 use wasm_bindgen::closure::Closure;
@@ -21,7 +26,8 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
     AudioBuffer, AudioBufferSourceNode, AudioContext, AudioContextState, AudioNode, AudioParam,
     AudioScheduledSourceNode, BiquadFilterNode, BiquadFilterType, ChannelCountMode,
-    ChannelMergerNode, ConvolverNode, DynamicsCompressorNode, Event, GainNode,
+    ChannelMergerNode, ConvolverNode, DynamicsCompressorNode, Event, GainNode, PannerNode,
+    PanningModelType,
 };
 
 /// A Butterworth low-pass's `Q` (`1/sqrt(2)`) in the decibels a Web Audio
@@ -37,6 +43,13 @@ fn ramp_time_constant() -> f64 {
 /// Seconds over which a room change crossfades from one convolver to the
 /// other: `setTargetAtTime` is within 5% of its target by then.
 const ROOM_CROSSFADE_SECS: f64 = 0.04;
+
+/// What a binaural voice's signal is scaled by before the browser's
+/// `"HRTF"` panner, so each ear's energy averages what the native head
+/// filters give over all directions. Chromium's panner gives a unit impulse
+/// 0.235 of energy per ear on average over the sphere (rendered offline at
+/// 48 kHz, 400 evenly spread directions); the native filters give 1.
+const HRTF_LEVEL: f32 = 2.063;
 
 /// The master limiter's settings: a hard ceiling just below full scale that
 /// catches a peak in a millisecond and lets go over 50 ms, like the native
@@ -77,16 +90,37 @@ enum Routes {
     },
 }
 
+/// Where a voice's clip is one signal: the node and outputs that, summed and
+/// scaled by `scale`, give its channels' mean.
+struct MonoTap {
+    node: AudioNode,
+    outputs: u32,
+    scale: f32,
+}
+
+/// A voice's binaural path: its clip's mean through a gain into an
+/// `"HRTF"` `PannerNode`.
+struct Binaural {
+    input: GainNode,
+    panner: PannerNode,
+}
+
 /// Active Web Audio voice graph: an `AudioBufferSourceNode` through a
 /// low-pass `BiquadFilterNode`, split into its channels where it has more
 /// than one, through [`Routes`] into the two inputs of a `ChannelMergerNode`,
-/// to the master limiter and, through its reverb send, to the room reverb.
+/// or, once binaural, through its [`Binaural`] path, to the master limiter
+/// and, through its reverb send, to the room reverb.
 pub(crate) struct WebVoice {
     context: AudioContext,
     source: AudioBufferSourceNode,
     filter: BiquadFilterNode,
     /// The share of the voice sent to the room reverb.
     reverb_send: GainNode,
+    /// The master limiter, which a binaural path also feeds.
+    dry: AudioNode,
+    mono: MonoTap,
+    /// Built the first time the voice is binaural, and kept.
+    binaural: RefCell<Option<Binaural>>,
     /// The paused buses' [`pause_bit`]s, shared with the backend.
     paused_buses: Rc<Cell<u8>>,
     /// Every node after `source`, to disconnect when the voice is dropped.
@@ -111,6 +145,84 @@ fn route(
     from.connect_with_audio_node_and_output(&node, output)?;
     node.connect_with_audio_node_and_output_and_input(merger, 0, input)?;
     Ok(node)
+}
+
+/// Builds the [`Routes`] from a voice's `filter`, carrying a clip of
+/// `channels` into `merger` at `gains`, and finds its [`MonoTap`]. Every node
+/// it creates besides the routes' own goes into `nodes`.
+fn routes(
+    context: &AudioContext,
+    filter: &BiquadFilterNode,
+    channels: u32,
+    merger: &ChannelMergerNode,
+    gains: VoiceGains,
+    nodes: &mut Vec<AudioNode>,
+) -> Result<(Routes, MonoTap), JsValue> {
+    let built = if channels == 2 {
+        let splitter = context.create_channel_splitter_with_number_of_outputs(2)?;
+        filter.connect_with_audio_node(&splitter)?;
+        let routes = Routes::Stereo {
+            ll: route(context, &splitter, 0, merger, 0, gains.ll)?,
+            lr: route(context, &splitter, 1, merger, 0, gains.lr)?,
+            rl: route(context, &splitter, 0, merger, 1, gains.rl)?,
+            rr: route(context, &splitter, 1, merger, 1, gains.rr)?,
+        };
+        let mono = MonoTap {
+            node: splitter.clone().into(),
+            outputs: 2,
+            scale: 0.5,
+        };
+        nodes.push(splitter.into());
+        (routes, mono)
+    } else {
+        let (left, right) = gains.mono();
+        if channels == 1 {
+            let routes = Routes::Mono {
+                left: route(context, filter, 0, merger, 0, left)?,
+                right: route(context, filter, 0, merger, 1, right)?,
+            };
+            let mono = MonoTap {
+                node: filter.clone().into(),
+                outputs: 1,
+                scale: 1.0,
+            };
+            (routes, mono)
+        } else {
+            // The mean of the clip's channels: each one into a single
+            // one-channel gain of `1 / channels`, whose input sums them.
+            let splitter = context.create_channel_splitter_with_number_of_outputs(channels)?;
+            filter.connect_with_audio_node(&splitter)?;
+            let fold = context.create_gain()?;
+            fold.set_channel_count(1);
+            fold.set_channel_count_mode(ChannelCountMode::Explicit);
+            fold.gain()
+                .set_value(1.0 / f32::from(u16::try_from(channels).unwrap_or(u16::MAX)));
+            for channel in 0..channels {
+                splitter.connect_with_audio_node_and_output(&fold, channel)?;
+            }
+            let routes = Routes::Mono {
+                left: route(context, &fold, 0, merger, 0, left)?,
+                right: route(context, &fold, 0, merger, 1, right)?,
+            };
+            let mono = MonoTap {
+                node: fold.clone().into(),
+                outputs: 1,
+                scale: 1.0,
+            };
+            nodes.push(splitter.into());
+            nodes.push(fold.into());
+            (routes, mono)
+        }
+    };
+    match &built.0 {
+        Routes::Mono { left, right } => {
+            nodes.extend([left, right].map(|node| AudioNode::from(node.clone())));
+        }
+        Routes::Stereo { ll, lr, rl, rr } => {
+            nodes.extend([ll, lr, rl, rr].map(|node| AudioNode::from(node.clone())));
+        }
+    }
+    Ok(built)
 }
 
 impl WebVoice {
@@ -147,57 +259,15 @@ impl WebVoice {
         AudioScheduledSourceNode::set_onended(&source, Some(onended.as_ref().unchecked_ref()));
 
         let merger = context.create_channel_merger_with_number_of_inputs(2)?;
-        let gains = mix.gains();
-        let channels = buffer.number_of_channels();
         let mut nodes: Vec<AudioNode> = Vec::new();
-        let routes = if channels == 2 {
-            let splitter = context.create_channel_splitter_with_number_of_outputs(2)?;
-            filter.connect_with_audio_node(&splitter)?;
-            let routes = Routes::Stereo {
-                ll: route(context, &splitter, 0, &merger, 0, gains.ll)?,
-                lr: route(context, &splitter, 1, &merger, 0, gains.lr)?,
-                rl: route(context, &splitter, 0, &merger, 1, gains.rl)?,
-                rr: route(context, &splitter, 1, &merger, 1, gains.rr)?,
-            };
-            nodes.push(splitter.into());
-            routes
-        } else {
-            let (left, right) = gains.mono();
-            if channels == 1 {
-                Routes::Mono {
-                    left: route(context, &filter, 0, &merger, 0, left)?,
-                    right: route(context, &filter, 0, &merger, 1, right)?,
-                }
-            } else {
-                // The mean of the clip's channels: each one into a single
-                // one-channel gain of `1 / channels`, whose input sums them.
-                let splitter = context.create_channel_splitter_with_number_of_outputs(channels)?;
-                filter.connect_with_audio_node(&splitter)?;
-                let fold = context.create_gain()?;
-                fold.set_channel_count(1);
-                fold.set_channel_count_mode(ChannelCountMode::Explicit);
-                fold.gain()
-                    .set_value(1.0 / f32::from(u16::try_from(channels).unwrap_or(u16::MAX)));
-                for channel in 0..channels {
-                    splitter.connect_with_audio_node_and_output(&fold, channel)?;
-                }
-                let routes = Routes::Mono {
-                    left: route(context, &fold, 0, &merger, 0, left)?,
-                    right: route(context, &fold, 0, &merger, 1, right)?,
-                };
-                nodes.push(splitter.into());
-                nodes.push(fold.into());
-                routes
-            }
-        };
-        match &routes {
-            Routes::Mono { left, right } => {
-                nodes.extend([left, right].map(|node| AudioNode::from(node.clone())));
-            }
-            Routes::Stereo { ll, lr, rl, rr } => {
-                nodes.extend([ll, lr, rl, rr].map(|node| AudioNode::from(node.clone())));
-            }
-        }
+        let (routes, mono) = routes(
+            context,
+            &filter,
+            buffer.number_of_channels(),
+            &merger,
+            route_gains(mix),
+            &mut nodes,
+        )?;
         merger.connect_with_audio_node(&outputs.dry)?;
         let reverb_send = context.create_gain()?;
         reverb_send.gain().set_value(params.reverb);
@@ -211,12 +281,24 @@ impl WebVoice {
             source,
             filter,
             reverb_send,
+            dry: outputs.dry.clone(),
+            mono,
+            binaural: RefCell::new(None),
             paused_buses,
             nodes,
             routes,
             ended,
             _onended: onended,
         };
+        if mix.binaural {
+            let binaural = voice.build_binaural()?;
+            binaural
+                .input
+                .gain()
+                .set_value(binaural_gain(mix, voice.mono.scale));
+            place(&binaural.panner, params.direction, None);
+            voice.binaural.replace(Some(binaural));
+        }
         let duration = buffer.duration();
         if duration > 0.0 {
             voice
@@ -226,6 +308,29 @@ impl WebVoice {
             voice.source.start()?;
         }
         Ok(voice)
+    }
+
+    /// The voice's binaural path, silent and ahead, joined to its clip and
+    /// to the outputs.
+    fn build_binaural(&self) -> Result<Binaural, JsValue> {
+        let input = self.context.create_gain()?;
+        input.set_channel_count(1);
+        input.set_channel_count_mode(ChannelCountMode::Explicit);
+        input.gain().set_value(0.0);
+        for output in 0..self.mono.outputs {
+            self.mono
+                .node
+                .connect_with_audio_node_and_output(&input, output)?;
+        }
+        let panner = self.context.create_panner()?;
+        panner.set_panning_model(PanningModelType::Hrtf);
+        // The engine sets the distance gain itself.
+        panner.set_rolloff_factor(0.0);
+        place(&panner, Vec3::NEG_Z, None);
+        input.connect_with_audio_node(&panner)?;
+        panner.connect_with_audio_node(&self.dry)?;
+        panner.connect_with_audio_node(&self.reverb_send)?;
+        Ok(Binaural { input, panner })
     }
 
     /// Moves the voice towards `params`, smoothly. While its bus is paused,
@@ -244,7 +349,31 @@ impl WebVoice {
         );
         approach(self.filter.frequency(), params.cutoff_hz);
         approach(self.reverb_send.gain(), params.reverb);
-        let gains = params.mix.gains();
+        if params.mix.binaural && self.binaural.borrow().is_none() {
+            // A voice that cannot build its path stays on its stereo routes.
+            match self.build_binaural() {
+                Ok(binaural) => {
+                    self.binaural.replace(Some(binaural));
+                }
+                Err(_) => {
+                    return self.set(VoiceParams {
+                        mix: VoiceMix {
+                            binaural: false,
+                            ..params.mix
+                        },
+                        ..params
+                    });
+                }
+            }
+        }
+        if let Some(binaural) = self.binaural.borrow().as_ref() {
+            approach(
+                binaural.input.gain(),
+                binaural_gain(params.mix, self.mono.scale),
+            );
+            place(&binaural.panner, params.direction, Some(now));
+        }
+        let gains = route_gains(params.mix);
         match &self.routes {
             Routes::Mono { left, right } => {
                 let (left_gain, right_gain) = gains.mono();
@@ -274,6 +403,54 @@ impl Drop for WebVoice {
         let _ = self.filter.disconnect();
         for node in &self.nodes {
             let _ = node.disconnect();
+        }
+        if let Some(binaural) = self.binaural.borrow().as_ref() {
+            let _ = binaural.input.disconnect();
+            let _ = binaural.panner.disconnect();
+        }
+    }
+}
+
+/// The gains of a voice's stereo routes: silent once it is binaural.
+fn route_gains(mix: VoiceMix) -> VoiceGains {
+    if mix.binaural {
+        VoiceGains {
+            ll: 0.0,
+            lr: 0.0,
+            rl: 0.0,
+            rr: 0.0,
+        }
+    } else {
+        mix.gains()
+    }
+}
+
+/// The gain of a voice's binaural input, whose clip's channels sum to it at
+/// `scale`: the centred mix's ear gain, at [`HRTF_LEVEL`]; silent once the
+/// voice is no longer binaural.
+fn binaural_gain(mix: VoiceMix, scale: f32) -> f32 {
+    if mix.binaural {
+        mix.left * scale * HRTF_LEVEL
+    } else {
+        0.0
+    }
+}
+
+/// Puts `panner` at `direction` from the listener (the `AudioListener`'s
+/// default pose, at the origin facing `-Z` with `+Y` up, is the listener's
+/// own axes): at once, or from `now` over the gain ramp.
+fn place(panner: &PannerNode, direction: Vec3, now: Option<f64>) {
+    let axes = [
+        panner.position_x(),
+        panner.position_y(),
+        panner.position_z(),
+    ];
+    for (param, value) in axes.into_iter().zip(direction.to_array()) {
+        match now {
+            Some(now) => {
+                let _ = param.set_target_at_time(value, now, ramp_time_constant());
+            }
+            None => param.set_value(value),
         }
     }
 }

@@ -17,6 +17,7 @@
 
 use crate::engine::Bus;
 use crate::spatial::SpatialMix;
+use glam::Vec3;
 
 /// Time a voice takes to reach newly set gains, so a moving source, a volume
 /// change, a pause or a stop never steps the signal. The native voice ramps
@@ -24,8 +25,9 @@ use crate::spatial::SpatialMix;
 /// within 5% of it by then.
 pub(crate) const GAIN_RAMP_MICROS: u32 = 5_000;
 
-/// What a voice is asked to play at: a mix's two output gains, and whether
-/// its source has a place in the world.
+/// What a voice is asked to play at: a mix's two output gains, whether its
+/// source has a place in the world, and whether each ear hears it through
+/// the head filter of its direction.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct VoiceMix {
     /// Left output gain, finite and not negative.
@@ -35,10 +37,13 @@ pub(crate) struct VoiceMix {
     /// A positional source is one point in space: its clip is folded to mono
     /// and panned. A non-positional one keeps its clip's own stereo image.
     pub positional: bool,
+    /// A binaural voice is positional, and centred: its folded clip, at the
+    /// left (equal to the right) gain, is fed to each ear's head filter.
+    pub binaural: bool,
 }
 
 impl VoiceMix {
-    pub(crate) fn new(mix: &SpatialMix, positional: bool) -> Self {
+    pub(crate) fn new(mix: &SpatialMix, positional: bool, binaural: bool) -> Self {
         let gain = |value: f32| {
             if value.is_finite() && value > 0.0 {
                 value
@@ -50,6 +55,7 @@ impl VoiceMix {
             left: gain(mix.left_gain),
             right: gain(mix.right_gain),
             positional,
+            binaural: positional && binaural,
         }
     }
 
@@ -96,12 +102,16 @@ impl VoiceGains {
     }
 }
 
-/// Everything a live voice follows besides its clip: its mix, the bus whose
-/// pause holds it, its playback rate, its low-pass cutoff and its reverb
-/// send.
+/// Everything a live voice follows besides its clip: its mix, its source's
+/// direction, the bus whose pause holds it, its playback rate, its low-pass
+/// cutoff and its reverb send.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct VoiceParams {
     pub mix: VoiceMix,
+    /// The unit direction to the source in the listener's axes (see
+    /// [`SpatialMix::direction`]), which a binaural voice's head filters
+    /// follow.
+    pub direction: Vec3,
     pub bus: Bus,
     /// Playback rate in [`crate::MIN_PITCH`]`..=`[`crate::MAX_PITCH`], or
     /// `0.0` to hold the clip in place.

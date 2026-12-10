@@ -242,5 +242,11 @@
     "path": "crates/sgl-physics/LICENSE-box3d.txt",
     "url": "https://raw.githubusercontent.com/erincatto/box3d/8441b4a06d6d09dcfb0b0f704df4d847d1437b92/LICENSE",
     "prefix": "Box3D, https://github.com/erincatto/box3d\nRevision 8441b4a06d6d09dcfb0b0f704df4d847d1437b92 (v0.1.0), LICENSE. sgl-physics\nports the GJK distance query and the shape cast of src/distance.c, which\ncredits Dirk Gregorius with portions, with the types of include/box3d/types.h\nand include/box3d/collision.h and the vector functions of\ninclude/box3d/math_functions.h and src/math_internal.h, to src/convex.rs,\nsrc/convex/d3.rs and src/convex/d3/simplex.rs, and the mesh tree of\nsrc/mesh.c, the bounds tests of src/simd.h and the height-field grid of\nsrc/height_field.c to src/triangle_set.rs, src/surface.rs and\nsrc/height_field.rs, and the ray casts of src/sphere.c, src/capsule.c and\nsrc/simd.c to src/sweep/ray.rs (PROVENANCE.md).\n\n"
+  },
+  {
+    "component": "MIT Media Lab KEMAR HRTF measurements",
+    "path": "crates/sgl-audio/src/LICENSE-mit-kemar.txt",
+    "url": "https://sound.media.mit.edu/resources/KEMAR/README",
+    "prefix": "MIT Media Lab KEMAR HRTF measurements, https://sound.media.mit.edu/resources/KEMAR.html\nBill Gardner and Keith Martin, \"HRTF Measurements of a KEMAR Dummy-Head\nMicrophone\", MIT Media Lab Perceptual Computing Technical Report #280, 1994.\nsgl-audio's src/hrtf_kemar.bin derives from the archive's diffuse-field\nequalized set (diffuse.tar.Z), made minimum phase, shortened and rescaled by\nscripts/kemar-hrtf.ts. The archive's README, whose notice applies, follows.\n\n"
   }
 ]

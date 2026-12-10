@@ -1,11 +1,13 @@
 //! Native live playback: clips decoded once to PCM, the voices that play
-//! them at the output's rate, and the one master source `rodio`'s mixer
-//! pulls on the audio thread, which sums the voices, runs their reverb sends
-//! through the room reverb and limits the result to full scale.
+//! them at the output's rate (through head filters when binaural), and the
+//! one master source `rodio`'s mixer pulls on the audio thread, which sums
+//! the voices, runs their reverb sends through the room reverb and limits
+//! the result to full scale.
 
 #![cfg(all(feature = "playback", not(target_arch = "wasm32")))]
 
 use crate::engine::{Bus, ClipId};
+use crate::hrtf::{BinauralFilter, HrtfSet, pack_direction};
 use crate::reverb::{Reverb, StereoReverb};
 use crate::spatial::LOWPASS_MAX_HZ;
 use crate::voice::{GAIN_RAMP_MICROS, VoiceMix, VoiceParams, VoiceStart};
@@ -81,10 +83,12 @@ impl Pcm {
 
 /// A [`VoiceMix`] in one word, so the audio thread never reads the left gain
 /// of one update with the right gain of another. Gains are never negative,
-/// which leaves the left gain's sign bit to carry `positional`.
+/// which leaves the left gain's sign bit to carry `positional` and the
+/// right's `binaural`.
 fn pack(mix: VoiceMix) -> u64 {
-    let left = (mix.left.to_bits() & !SIGN) | if mix.positional { SIGN } else { 0 };
-    let right = mix.right.to_bits() & !SIGN;
+    let flag = |set: bool| if set { SIGN } else { 0 };
+    let left = (mix.left.to_bits() & !SIGN) | flag(mix.positional);
+    let right = (mix.right.to_bits() & !SIGN) | flag(mix.binaural);
     (u64::from(left) << 32) | u64::from(right)
 }
 
@@ -96,6 +100,7 @@ fn unpack(word: u64) -> VoiceMix {
         left: f32::from_bits(left & !SIGN),
         right: f32::from_bits(right & !SIGN),
         positional: left & SIGN != 0,
+        binaural: right & SIGN != 0,
     }
 }
 
@@ -117,6 +122,9 @@ fn pause_bit(bus: Bus) -> u8 {
 struct VoiceControl {
     /// The packed [`VoiceMix`] the voice ramps towards.
     mix: AtomicU64,
+    /// The source's direction, packed by [`pack_direction`], whose head
+    /// filters a binaural voice ramps towards.
+    direction: AtomicU64,
     /// The [`pause_bit`] of the voice's bus.
     bus: AtomicU8,
     /// The playback rate, as `f32` bits.
@@ -135,6 +143,7 @@ impl VoiceControl {
     fn new(params: VoiceParams) -> Self {
         Self {
             mix: AtomicU64::new(pack(params.mix)),
+            direction: AtomicU64::new(pack_direction(params.direction)),
             bus: AtomicU8::new(pause_bit(params.bus)),
             rate: AtomicU32::new(params.rate.to_bits()),
             cutoff: AtomicU32::new(params.cutoff_hz.to_bits()),
@@ -155,6 +164,9 @@ impl NativeVoice {
     pub(crate) fn set(&self, params: VoiceParams) {
         let control = &self.control;
         control.mix.store(pack(params.mix), Ordering::Relaxed);
+        control
+            .direction
+            .store(pack_direction(params.direction), Ordering::Relaxed);
         control.bus.store(pause_bit(params.bus), Ordering::Relaxed);
         control.rate.store(params.rate.to_bits(), Ordering::Relaxed);
         control
@@ -352,6 +364,14 @@ struct VoiceSource {
     send_step: f32,
     send_ramp_left: u16,
     lowpass: Lowpass,
+    binaural: BinauralFilter,
+    /// The share of the output taken from the head filters, which moves
+    /// linearly over the gain ramp to `1.0` while the mix is binaural and to
+    /// `0.0` while it is not.
+    blend: f32,
+    blend_target: f32,
+    blend_step: f32,
+    blend_ramp_left: u16,
     done: bool,
 }
 
@@ -368,9 +388,17 @@ impl VoiceSource {
         control: Arc<VoiceControl>,
         paused: Arc<AtomicU8>,
         output_rate: SampleRate,
+        hrtf: Arc<HrtfSet>,
     ) -> Self {
         let seen = control.mix.load(Ordering::Relaxed);
         let gains = gains_of(seen);
+        let mut binaural = BinauralFilter::new(hrtf);
+        let blend = if unpack(seen).binaural {
+            binaural.reset(control.direction.load(Ordering::Relaxed));
+            1.0
+        } else {
+            0.0
+        };
         let send_seen = control.reverb.load(Ordering::Relaxed);
         let send = f32::from_bits(send_seen);
         let ramp_frames = u64::from(output_rate.get()) * u64::from(GAIN_RAMP_MICROS) / 1_000_000;
@@ -402,6 +430,11 @@ impl VoiceSource {
             send_step: 0.0,
             send_ramp_left: 0,
             lowpass,
+            binaural,
+            blend,
+            blend_target: blend,
+            blend_step: 0.0,
+            blend_ramp_left: 0,
             done: false,
         }
     }
@@ -452,20 +485,42 @@ impl VoiceSource {
         }
     }
 
+    /// Moves the head filters' share of the output towards `binaural`'s,
+    /// linearly over the gain ramp. A voice entering binaural playback
+    /// starts its filters afresh at the source's direction.
+    fn advance_blend(&mut self, binaural: bool) {
+        let target = if binaural { 1.0 } else { 0.0 };
+        #[allow(clippy::float_cmp)] // Exact: the targets are 0.0 and 1.0.
+        if target != self.blend_target {
+            if self.blend == 0.0 {
+                self.binaural
+                    .reset(self.control.direction.load(Ordering::Relaxed));
+            }
+            self.blend_target = target;
+            self.blend_step = (target - self.blend) / f32::from(self.ramp_frames);
+            self.blend_ramp_left = self.ramp_frames;
+        }
+        if self.blend_ramp_left > 0 {
+            self.blend_ramp_left -= 1;
+            self.blend = if self.blend_ramp_left == 0 {
+                self.blend_target
+            } else {
+                self.blend + self.blend_step
+            };
+        }
+    }
+
     fn next_frame(&mut self) -> Option<VoiceFrame> {
         if self.done {
             return None;
         }
         // A stopped or paused voice fades to silence, then ends or holds its
-        // place in the clip.
+        // place in the clip. It keeps its binaural blend meanwhile.
         let stopped = self.control.stopped.load(Ordering::Relaxed);
         let pause_bits = ENGINE_PAUSED | self.control.bus.load(Ordering::Relaxed);
         let held = stopped || self.paused.load(Ordering::Relaxed) & pause_bits != 0;
-        let word = if held {
-            SILENT_WORD
-        } else {
-            self.control.mix.load(Ordering::Relaxed)
-        };
+        let live = self.control.mix.load(Ordering::Relaxed);
+        let word = if held { SILENT_WORD } else { live };
         if word != self.seen {
             self.seen = word;
             self.target = gains_of(word);
@@ -509,10 +564,23 @@ impl VoiceSource {
             }
         }
         self.advance_send();
+        self.advance_blend(unpack(live).binaural);
         let [ll, lr, rl, rr] = self.gains;
+        let (mut left, mut right) = (ll * x0 + lr * x1, rl * x0 + rr * x1);
+        if self.blend > 0.0 {
+            // A binaural mix is centred: each ear's filter takes the same
+            // signal, at the centred pan law's gain.
+            let (ear_left, ear_right) = self.binaural.process(
+                (left + right) * 0.5,
+                self.control.direction.load(Ordering::Relaxed),
+                self.ramp_frames,
+            );
+            left += (ear_left - left) * self.blend;
+            right += (ear_right - right) * self.blend;
+        }
         Some(VoiceFrame {
-            left: ll * x0 + lr * x1,
-            right: rl * x0 + rr * x1,
+            left,
+            right,
             send: self.send,
         })
     }
@@ -746,6 +814,8 @@ pub(crate) struct NativeBackend {
     voices: Sender<VoiceSource>,
     /// The rate the master runs at, which every voice plays at.
     sample_rate: SampleRate,
+    /// The head filters, at `sample_rate`, that binaural voices share.
+    hrtf: Arc<HrtfSet>,
     room: Arc<RoomControl>,
     clips: HashMap<ClipId, CachedClip>,
     /// [`ENGINE_PAUSED`] and each paused bus's [`pause_bit`]. Read by every
@@ -780,6 +850,7 @@ impl NativeBackend {
         let backend = Self {
             voices,
             sample_rate,
+            hrtf: Arc::new(HrtfSet::new(sample_rate.get())),
             room,
             clips: HashMap::new(),
             paused: Arc::new(AtomicU8::new(0)),
@@ -830,6 +901,7 @@ impl NativeBackend {
             Arc::clone(&control),
             Arc::clone(&self.paused),
             self.sample_rate,
+            Arc::clone(&self.hrtf),
         ));
         VoiceStart::Started(NativeVoice { control })
     }
@@ -875,7 +947,7 @@ impl NativeBackend {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 pub(crate) mod testing {

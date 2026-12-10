@@ -1,8 +1,12 @@
 //! Deterministic 3D spatialization and safe audio playback for SGL games.
 //!
 //! - [`Listener3d`], [`SpatialMix`], and [`spatialize`] provide deterministic
-//!   distance attenuation and constant-power stereo panning on every target
-//!   (including `wasm32` and headless builds with `--no-default-features`).
+//!   distance attenuation, constant-power stereo panning and each source's
+//!   listener-space direction on every target (including `wasm32` and
+//!   headless builds with `--no-default-features`).
+//! - [`Spatialization::Binaural`] plays positional sources through measured
+//!   head filters (HRTFs) of their direction for headphones, so ahead,
+//!   behind, above and below sound apart.
 //! - [`AudioEngine`] manages audio clips decoded once, tracked looping and
 //!   one-shot emitters, and live playback on native targets (`rodio`'s mixer)
 //!   and browsers (`wasm32` Web Audio API), with the same gains on both and
@@ -16,6 +20,7 @@
 //!   behind moving and muffled sources.
 
 mod engine;
+mod hrtf;
 #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
 mod native;
 mod reverb;
@@ -28,8 +33,8 @@ mod web;
 pub use engine::{AudioEngine, AudioError, Bus, ClipId, EmitterState, Oneshot};
 pub use reverb::Reverb;
 pub use spatial::{
-    LOWPASS_MAX_HZ, LOWPASS_MIN_HZ, Listener3d, MAX_PITCH, MIN_PITCH, SpatialMix, doppler_pitch,
-    lowpass_cutoff_hz, spatialize,
+    LOWPASS_MAX_HZ, LOWPASS_MIN_HZ, Listener3d, MAX_PITCH, MIN_PITCH, SpatialMix, Spatialization,
+    doppler_pitch, lowpass_cutoff_hz, spatialize,
 };
 
 #[cfg(test)]
@@ -52,7 +57,7 @@ mod tests {
         let listener = Listener3d::default();
         let range = 10.0;
 
-        let at_origin = spatialize(&listener, Vec3::ZERO, range, 1.0);
+        let at_origin = spatialize(&listener, Vec3::ZERO, range, 1.0, Spatialization::Stereo);
         assert_close(at_origin.gain, 1.0, 1e-6);
         assert_close(at_origin.pan, 0.0, 1e-6);
         assert_close(at_origin.left_gain, FRAC_1_SQRT_2, 1e-6);
@@ -61,7 +66,13 @@ mod tests {
         let mut prev_gain = at_origin.gain;
         for step in 1_u16..=10 {
             let d = f32::from(step);
-            let mix = spatialize(&listener, Vec3::new(0.0, 0.0, -d), range, 1.0);
+            let mix = spatialize(
+                &listener,
+                Vec3::new(0.0, 0.0, -d),
+                range,
+                1.0,
+                Spatialization::Stereo,
+            );
             assert!(
                 mix.gain < prev_gain || (step == 10 && mix.gain == 0.0),
                 "gain should strictly decrease until range: d={d}, prev={prev_gain}, cur={}",
@@ -70,23 +81,47 @@ mod tests {
             prev_gain = mix.gain;
         }
 
-        let at_range = spatialize(&listener, Vec3::new(0.0, 0.0, -range), range, 1.0);
+        let at_range = spatialize(
+            &listener,
+            Vec3::new(0.0, 0.0, -range),
+            range,
+            1.0,
+            Spatialization::Stereo,
+        );
         assert_eq!(at_range, SpatialMix::SILENT);
 
-        let beyond_range = spatialize(&listener, Vec3::new(0.0, 0.0, -range * 2.5), range, 1.0);
+        let beyond_range = spatialize(
+            &listener,
+            Vec3::new(0.0, 0.0, -range * 2.5),
+            range,
+            1.0,
+            Spatialization::Stereo,
+        );
         assert_eq!(beyond_range, SpatialMix::SILENT);
     }
 
     #[test]
     fn non_positive_range_acts_as_centered_2d() {
         let listener = Listener3d::default();
-        let mix = spatialize(&listener, Vec3::new(100.0, 50.0, -20.0), 0.0, 0.8);
+        let mix = spatialize(
+            &listener,
+            Vec3::new(100.0, 50.0, -20.0),
+            0.0,
+            0.8,
+            Spatialization::Stereo,
+        );
         assert_close(mix.gain, 0.8, 1e-6);
         assert_close(mix.pan, 0.0, 1e-6);
         assert_close(mix.left_gain, 0.8, 1e-6);
         assert_close(mix.right_gain, 0.8, 1e-6);
 
-        let neg_range = spatialize(&listener, Vec3::new(-50.0, 0.0, 0.0), -5.0, 0.5);
+        let neg_range = spatialize(
+            &listener,
+            Vec3::new(-50.0, 0.0, 0.0),
+            -5.0,
+            0.5,
+            Spatialization::Stereo,
+        );
         assert_close(neg_range.gain, 0.5, 1e-6);
         assert_close(neg_range.pan, 0.0, 1e-6);
         assert_close(neg_range.left_gain, 0.5, 1e-6);
@@ -98,10 +133,16 @@ mod tests {
         let listener = Listener3d::default();
         for position in [Vec3::ZERO, Vec3::new(3.0, 0.0, -4.0)] {
             assert_eq!(
-                spatialize(&listener, position, f32::NAN, 1.0),
+                spatialize(&listener, position, f32::NAN, 1.0, Spatialization::Stereo),
                 SpatialMix::SILENT
             );
-            let unbounded = spatialize(&listener, position, f32::INFINITY, 0.8);
+            let unbounded = spatialize(
+                &listener,
+                position,
+                f32::INFINITY,
+                0.8,
+                Spatialization::Stereo,
+            );
             assert_eq!(
                 (unbounded.pan, unbounded.left_gain, unbounded.right_gain),
                 (0.0, 0.8, 0.8)
@@ -157,27 +198,57 @@ mod tests {
         let range = 20.0;
 
         // Hard right (+X)
-        let right = spatialize(&listener, Vec3::new(4.0, 0.0, 0.0), range, 1.0);
+        let right = spatialize(
+            &listener,
+            Vec3::new(4.0, 0.0, 0.0),
+            range,
+            1.0,
+            Spatialization::Stereo,
+        );
         assert_close(right.pan, 1.0, 1e-6);
         assert_close(right.left_gain, 0.0, 1e-6);
         assert_close(right.right_gain, right.gain, 1e-6);
 
         // Hard left (-X)
-        let left = spatialize(&listener, Vec3::new(-4.0, 0.0, 0.0), range, 1.0);
+        let left = spatialize(
+            &listener,
+            Vec3::new(-4.0, 0.0, 0.0),
+            range,
+            1.0,
+            Spatialization::Stereo,
+        );
         assert_close(left.pan, -1.0, 1e-6);
         assert_close(left.left_gain, left.gain, 1e-6);
         assert_close(left.right_gain, 0.0, 1e-6);
 
         // Directly ahead (-Z) and directly behind (+Z) both center pan
-        let front = spatialize(&listener, Vec3::new(0.0, 0.0, -4.0), range, 1.0);
-        let behind = spatialize(&listener, Vec3::new(0.0, 0.0, 4.0), range, 1.0);
+        let front = spatialize(
+            &listener,
+            Vec3::new(0.0, 0.0, -4.0),
+            range,
+            1.0,
+            Spatialization::Stereo,
+        );
+        let behind = spatialize(
+            &listener,
+            Vec3::new(0.0, 0.0, 4.0),
+            range,
+            1.0,
+            Spatialization::Stereo,
+        );
         assert_close(front.pan, 0.0, 1e-6);
         assert_close(behind.pan, 0.0, 1e-6);
         assert_close(front.left_gain, front.right_gain, 1e-6);
         assert_close(behind.left_gain, behind.right_gain, 1e-6);
 
         // Constant-power energy preservation at arbitrary diagonal angle
-        let diag = spatialize(&listener, Vec3::new(3.0, 0.0, -4.0), range, 0.9);
+        let diag = spatialize(
+            &listener,
+            Vec3::new(3.0, 0.0, -4.0),
+            range,
+            0.9,
+            Spatialization::Stereo,
+        );
         assert!(diag.pan > 0.0 && diag.pan < 1.0);
         let energy = diag.left_gain * diag.left_gain + diag.right_gain * diag.right_gain;
         assert_close(energy, diag.gain * diag.gain, 1e-5);
@@ -193,15 +264,132 @@ mod tests {
         };
         assert_close(listener.right().distance(Vec3::Z), 0.0, 1e-6);
 
-        let to_right = spatialize(&listener, Vec3::new(1.0, 2.0, 8.0), 20.0, 1.0);
+        let to_right = spatialize(
+            &listener,
+            Vec3::new(1.0, 2.0, 8.0),
+            20.0,
+            1.0,
+            Spatialization::Stereo,
+        );
         assert_close(to_right.pan, 1.0, 1e-6);
         assert_close(to_right.left_gain, 0.0, 1e-6);
         assert!(to_right.right_gain > 0.0);
 
-        let to_left = spatialize(&listener, Vec3::new(1.0, 2.0, -2.0), 20.0, 1.0);
+        let to_left = spatialize(
+            &listener,
+            Vec3::new(1.0, 2.0, -2.0),
+            20.0,
+            1.0,
+            Spatialization::Stereo,
+        );
         assert_close(to_left.pan, -1.0, 1e-6);
         assert!(to_left.left_gain > 0.0);
         assert_close(to_left.right_gain, 0.0, 1e-6);
+    }
+
+    #[test]
+    fn direction_is_the_source_in_the_listeners_axes_and_binaural_centres_the_mix() {
+        let close = |actual: Vec3, expected: Vec3| {
+            assert!(
+                actual.distance(expected) <= 1e-6,
+                "expected {expected}, got {actual}"
+            );
+        };
+        let heard = |listener: &Listener3d, position, spatialization| {
+            spatialize(listener, position, 20.0, 1.0, spatialization)
+        };
+        let listener = Listener3d::default();
+        let stereo = heard(&listener, Vec3::new(3.0, 0.0, -4.0), Spatialization::Stereo);
+        close(stereo.direction, Vec3::new(0.6, 0.0, -0.8));
+
+        // Facing +X with +Y up: +Z is to the right, +Y above, -X behind.
+        let turned = Listener3d {
+            position: Vec3::new(1.0, 2.0, 3.0),
+            forward: Vec3::X,
+            up: Vec3::Y,
+        };
+        for (position, expected) in [
+            (Vec3::new(1.0, 2.0, 8.0), Vec3::X),
+            (Vec3::new(1.0, 7.0, 3.0), Vec3::Y),
+            (Vec3::new(-4.0, 2.0, 3.0), Vec3::Z),
+        ] {
+            close(
+                heard(&turned, position, Spatialization::Stereo).direction,
+                expected,
+            );
+        }
+        // Looking straight up with the top of the head towards -Z: a source
+        // further up is ahead, one at -Z above the head.
+        let looking_up = Listener3d {
+            position: Vec3::ZERO,
+            forward: Vec3::Y,
+            up: Vec3::NEG_Z,
+        };
+        close(
+            heard(
+                &looking_up,
+                Vec3::new(0.0, 5.0, 0.0),
+                Spatialization::Stereo,
+            )
+            .direction,
+            Vec3::NEG_Z,
+        );
+        close(
+            heard(
+                &looking_up,
+                Vec3::new(0.0, 0.0, -5.0),
+                Spatialization::Stereo,
+            )
+            .direction,
+            Vec3::Y,
+        );
+        // At the listener, or without a place: no direction.
+        assert_eq!(
+            heard(&listener, Vec3::ZERO, Spatialization::Binaural).direction,
+            Vec3::ZERO
+        );
+        assert_eq!(
+            spatialize(&listener, Vec3::X, 0.0, 1.0, Spatialization::Binaural).direction,
+            Vec3::ZERO
+        );
+
+        // Binaural: the same gain and direction, centred by the pan law.
+        let binaural = heard(
+            &listener,
+            Vec3::new(3.0, 0.0, -4.0),
+            Spatialization::Binaural,
+        );
+        assert_eq!(
+            (binaural.gain, binaural.direction),
+            (stereo.gain, stereo.direction)
+        );
+        assert_close(binaural.pan, 0.0, 0.0);
+        assert_close(binaural.left_gain, binaural.gain * FRAC_1_SQRT_2, 1e-6);
+        assert_close(binaural.right_gain, binaural.gain * FRAC_1_SQRT_2, 1e-6);
+
+        let mut engine = AudioEngine::headless();
+        assert_eq!(engine.spatialization(), Spatialization::Stereo);
+        let clip = engine.load_clip("hum", vec![1]);
+        let state = EmitterState {
+            clip,
+            position: Some(Vec3::new(3.0, 0.0, -4.0)),
+            range: 20.0,
+            playing: true,
+            ..EmitterState::default()
+        };
+        engine.sync_emitter(1, state);
+        engine.sync_emitter(
+            2,
+            EmitterState {
+                position: None,
+                ..state
+            },
+        );
+        assert_eq!(engine.emitter_mix(1), Some(stereo));
+        engine.set_spatialization(Spatialization::Binaural);
+        assert_eq!(engine.emitter_mix(1), Some(binaural));
+        // A source without a place plays as it did.
+        assert_eq!(engine.emitter_mix(2), Some(SpatialMix::centered(1.0)));
     }
 
     #[test]

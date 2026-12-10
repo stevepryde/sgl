@@ -12,7 +12,7 @@ use crate::reverb::{COMB_LENGTHS, impulse_response, scaled_length};
 use crate::voice::{VoiceMix, VoiceParams, VoiceStart};
 use crate::{
     AudioEngine, Bus, ClipId, EmitterState, LOWPASS_MAX_HZ, Listener3d, Oneshot, Reverb,
-    SpatialMix, spatialize,
+    SpatialMix, Spatialization, spatialize,
 };
 use core::f32::consts::FRAC_1_SQRT_2;
 use core::sync::atomic::Ordering;
@@ -31,7 +31,7 @@ fn wav(frame: &[i16], frames: usize) -> Vec<u8> {
 }
 
 /// A 16-bit PCM WAV at `rate` of interleaved `samples`.
-fn wav_at(rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
+pub(crate) fn wav_at(rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
     let data_bytes = u32::try_from(samples.len() * 2).expect("small test wav");
     let mut wav = Vec::new();
     wav.extend_from_slice(b"RIFF");
@@ -92,6 +92,7 @@ fn params(mix: VoiceMix) -> VoiceParams {
         rate: 1.0,
         cutoff_hz: LOWPASS_MAX_HZ,
         reverb: 0.0,
+        direction: Vec3::ZERO,
     }
 }
 
@@ -191,11 +192,17 @@ fn native_and_browser_agree_with_the_mixing_rules_across_pan_and_distance() {
         }
 
         let mix = match place {
-            Some((position, range)) => spatialize(&Listener3d::default(), position, range, volume),
+            Some((position, range)) => spatialize(
+                &Listener3d::default(),
+                position,
+                range,
+                volume,
+                Spatialization::Stereo,
+            ),
             None => SpatialMix::centered(volume),
         };
         let frame: Vec<f32> = clip.iter().map(|&s| f32::from(s) / 32_768.0).collect();
-        let browser = browser_graph(&frame, VoiceMix::new(&mix, is_positional(place)));
+        let browser = browser_graph(&frame, VoiceMix::new(&mix, is_positional(place), false));
         assert_frame(browser, expected, &format!("{what} in the browser"));
     }
 }
@@ -211,11 +218,13 @@ fn clip_with_more_than_two_channels_folds_to_its_mean() {
         left: 1.0,
         right: 1.0,
         positional: false,
+        binaural: false,
     };
     let hard_left = VoiceMix {
         left: 1.0,
         right: 0.0,
         positional: true,
+        binaural: false,
     };
     for (mix, expected) in [(centered, (0.375, 0.375)), (hard_left, (0.375, 0.0))] {
         let VoiceStart::Started(voice) = backend.start(CLIP, 1, false, 0.0, params(mix), true)
@@ -321,6 +330,7 @@ fn removed_emitter_fades_out_and_its_voice_ends() {
         left: 1.0,
         right: 1.0,
         positional: false,
+        binaural: false,
     };
     let VoiceStart::Started(voice) = backend.start(CLIP, 1, true, 0.0, params(mix), false) else {
         panic!("a decoded clip starts");
@@ -360,6 +370,7 @@ fn clip_is_decoded_once_and_shared_by_every_voice() {
         left: 1.0,
         right: 1.0,
         positional: false,
+        binaural: false,
     };
     let voices: Vec<_> = (0..3)
         .map(|_| backend.start(CLIP, 7, true, 0.0, params(mix), true))
@@ -504,11 +515,12 @@ fn packed_mix_keeps_both_gains_and_the_positional_flag() {
     ];
     for left in gains {
         for right in gains {
-            for positional in [false, true] {
+            for (positional, binaural) in [(false, false), (true, false), (true, true)] {
                 let mix = VoiceMix {
                     left,
                     right,
                     positional,
+                    binaural,
                 };
                 assert_eq!(unpack(pack(mix)), mix);
             }
@@ -524,11 +536,13 @@ fn audio_thread_never_reads_half_of_a_gain_update() {
         left: 1.0,
         right: 0.0,
         positional: true,
+        binaural: false,
     };
     let hard_right = VoiceMix {
         left: 0.0,
         right: 1.0,
         positional: false,
+        binaural: false,
     };
     let control = Arc::new(VoiceControl::new(params(hard_left)));
     let voice = super::NativeVoice {

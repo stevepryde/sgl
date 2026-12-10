@@ -2,11 +2,12 @@
 //! playback (`wasm32`), and deterministic headless mode.
 
 use crate::reverb::Reverb;
-use crate::spatial::{
-    Listener3d, SpatialMix, lowpass_cutoff_hz, sanitize_pitch, sanitize_unit, spatialize,
-};
 #[cfg(feature = "playback")]
-use crate::spatial::{has_place, sanitize_phase};
+use crate::spatial::sanitize_phase;
+use crate::spatial::{
+    Listener3d, SpatialMix, Spatialization, has_place, lowpass_cutoff_hz, sanitize_pitch,
+    sanitize_unit, spatialize,
+};
 use core::fmt;
 use glam::Vec3;
 use std::collections::{HashMap, HashSet};
@@ -239,11 +240,14 @@ struct Sound {
     reverb: f32,
 }
 
-/// How a sound is heard: its mix and its low-pass cutoff.
+/// How a sound is heard: its mix, its low-pass cutoff, and whether each ear
+/// hears it through the head filter of its direction.
 #[derive(Clone, Copy)]
 struct Heard {
     mix: SpatialMix,
     cutoff_hz: f32,
+    #[cfg_attr(not(feature = "playback"), allow(dead_code))]
+    binaural: bool,
 }
 
 /// Loaded clips, by name and by [`ClipId`].
@@ -430,7 +434,6 @@ fn oneshot_slot(oneshots: &mut Vec<ActiveOneshot>, gain: f32) -> Option<Slot> {
 
 /// Whether a source at `spatial` has a place in the world, so that its clip
 /// plays folded to mono and panned.
-#[cfg(feature = "playback")]
 pub(crate) fn is_positional(spatial: Option<(Vec3, f32)>) -> bool {
     spatial.is_some_and(|(_, range)| has_place(range))
 }
@@ -439,7 +442,8 @@ pub(crate) fn is_positional(spatial: Option<(Vec3, f32)>) -> bool {
 #[cfg(feature = "playback")]
 fn voice_params(sound: &Sound, heard: Heard) -> VoiceParams {
     VoiceParams {
-        mix: VoiceMix::new(&heard.mix, is_positional(sound.spatial)),
+        mix: VoiceMix::new(&heard.mix, is_positional(sound.spatial), heard.binaural),
+        direction: heard.mix.direction,
         bus: sound.bus,
         rate: sanitize_pitch(sound.pitch),
         cutoff_hz: heard.cutoff_hz,
@@ -470,6 +474,7 @@ pub struct AudioEngine {
     buses: [BusControls; 4],
     /// The sanitized room reverb in effect.
     reverb: Reverb,
+    spatialization: Spatialization,
     // Keep voices before `backend` so they stop and disconnect before the
     // output device or Web Audio `AudioContext` is dropped.
     emitters: HashMap<u64, TrackedEmitter>,
@@ -518,6 +523,7 @@ impl AudioEngine {
             paused: false,
             buses: [BusControls::DEFAULT; 4],
             reverb: Reverb::OFF,
+            spatialization: Spatialization::Stereo,
             emitters: HashMap::new(),
             #[cfg(feature = "playback")]
             oneshots: Vec::new(),
@@ -720,6 +726,20 @@ impl AudioEngine {
         self.reverb
     }
 
+    /// Sets how positional emitters and one-shots are placed around the
+    /// listener ([`Spatialization::Stereo`] by default). Heard at once: each
+    /// playing voice crossfades to the new mode over 5 ms.
+    pub fn set_spatialization(&mut self, spatialization: Spatialization) {
+        self.spatialization = spatialization;
+        self.refresh();
+    }
+
+    /// Returns how positional sources are placed around the listener.
+    #[must_use]
+    pub fn spatialization(&self) -> Spatialization {
+        self.spatialization
+    }
+
     /// Creates, updates, restarts (if the clip or looping mode changed), or
     /// stops the emitter identified by `id`. Allocates only when `id` is new.
     pub fn sync_emitter(&mut self, id: u64, state: EmitterState) {
@@ -883,6 +903,7 @@ impl AudioEngine {
         MixInputs {
             listener: self.listener,
             buses: self.buses.map(|bus| master * bus.gain()),
+            spatialization: self.spatialization,
         }
     }
 
@@ -952,6 +973,7 @@ struct MixInputs {
     /// Each bus's volume times the master volume, or zero while either is
     /// muted or paused.
     buses: [f32; 4],
+    spatialization: Spatialization,
 }
 
 impl MixInputs {
@@ -968,6 +990,8 @@ impl MixInputs {
         Heard {
             mix: self.mix(sound),
             cutoff_hz,
+            binaural: self.spatialization == Spatialization::Binaural
+                && is_positional(sound.spatial),
         }
     }
 
@@ -992,7 +1016,13 @@ impl MixInputs {
             return SpatialMix::SILENT;
         }
         match sound.spatial {
-            Some((position, range)) => spatialize(&self.listener, position, range, scaled_volume),
+            Some((position, range)) => spatialize(
+                &self.listener,
+                position,
+                range,
+                scaled_volume,
+                self.spatialization,
+            ),
             None => SpatialMix::centered(scaled_volume),
         }
     }

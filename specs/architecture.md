@@ -64,8 +64,9 @@ library; their rules, content, and process layouts stay with the games.
    - `sgl-2d` — assets, immediate UI, and a caller-driven logical-canvas wgpu
      renderer
    - `sgl-audio` — deterministic 3D spatialization (zero-dependency core) and
-     click-free stereo-panned audio playback on native (`rodio`), browser
-     (Web Audio), and headless targets, with mixer buses, per-voice pitch,
+     click-free audio playback, stereo-panned or binaural (measured HRTFs),
+     on native (`rodio`), browser (Web Audio), and headless targets, with
+     mixer buses, per-voice pitch,
      start phase, low-pass muffling and reverb send, one shared Freeverb room
      reverb (run live natively, rendered to a `ConvolverNode` impulse response
      in browsers), and a transparent master peak limiter

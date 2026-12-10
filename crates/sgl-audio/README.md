@@ -8,6 +8,10 @@ Deterministic 3D spatialization and safe audio playback for SGL games.
   always available with zero audio-device dependencies, suitable for headless
   tests, servers, and `wasm32` (`--no-default-features` compiles with zero
   audio or `web-sys` dependencies).
+- **Binaural mode for headphones** (`Spatialization::Binaural`): each ear
+  hears a positional source through measured head filters of its direction,
+  so ahead, behind, above and below sound apart; see
+  [Binaural spatialization](#binaural-spatialization).
 - **Safe live playback** (`AudioEngine`), with the same gains on every target:
   - **Native**: behind the default `playback` feature, voices pulled at the
     output device's rate from clips decoded once (resampled when a clip's rate
@@ -27,8 +31,9 @@ Deterministic 3D spatialization and safe audio playback for SGL games.
   `reverb` of itself to one shared stereo `Reverb` room set by `set_reverb`,
   and a transparent peak limiter keeps the master output within full scale.
 - **Headless mode** (`AudioEngine::headless`): tracks loaded clips, listener
-  pose, master and bus controls, the room reverb, emitters, and computed
-  `SpatialMix`, low-pass cutoffs (`emitter_cutoff_hz`) and reverb sends
+  pose, master and bus controls, the room reverb, the spatialization mode,
+  emitters, and computed `SpatialMix` (with each source's listener-space
+  `direction`), low-pass cutoffs (`emitter_cutoff_hz`) and reverb sends
   (`emitter_reverb`) without opening an audio output device or decoding
   anything.
 
@@ -178,7 +183,12 @@ Deterministic 3D spatialization and safe audio playback for SGL games.
   (and `0` when `d < 1e-4`), mapped via `theta = (pan + 1) * PI / 4` to
   `left_gain = gain * cos(theta)` and `right_gain = gain * sin(theta)`,
   preserving unity stereo energy (`left_gain^2 + right_gain^2 == gain^2`) across
-  all pan positions.
+  all pan positions. Panning hears only left and right: ahead, behind, above
+  and below are all `pan = 0`.
+- **Direction**: `SpatialMix::direction` is the unit vector to the source in
+  the listener's own axes (`+X` right, `+Y` up, `-Z` ahead, from `forward`
+  and `up`), and `ZERO` for a source at the listener, without a place in the
+  world, or silent.
 - **How a mix meets a clip**, identically natively and in a browser:
   - *Non-positional* (no position, or the 2D ranges above): unity gain per
     channel (`left_gain == right_gain == gain`). A mono clip plays equally on
@@ -187,3 +197,38 @@ Deterministic 3D spatialization and safe audio playback for SGL games.
     to mono, and `left_gain` and `right_gain` scale that. A stereo clip panned
     hard left is heard whole in the left output.
   - A clip with more than two channels is always averaged to mono.
+
+## Binaural spatialization
+
+- `set_spatialization(Spatialization)` chooses how positional emitters and
+  one-shots are placed: `Stereo` (the default) pans them, `Binaural` filters
+  each ear by the source's direction. Binaural is for headphones (over
+  speakers it colours the sound), so offer it as a game option. Sources
+  without a place in the world play the same either way. A change reaches
+  playing voices at once, crossfading over 5 ms.
+- A binaural source's `SpatialMix` is the centred mix (`pan = 0`,
+  `left_gain == right_gain == gain / sqrt(2)`) with its `direction`; each ear
+  then hears its clip, folded to mono, at that gain through the head filter
+  of `direction`. Averaged over all directions each ear's filter has unit
+  energy, so a source keeps the stereo mix's loudness on average: louder
+  ahead and on the near side, quieter behind and on the far side.
+- **Native**: Gardner and Martin's KEMAR head-related impulse responses (MIT
+  Media Lab, 1994), diffuse-field equalized, made minimum phase and cut to 64
+  samples at 44.1 kHz (`scripts/kemar-hrtf.ts` writes them to
+  `src/hrtf_kemar.bin`; 184 KB in the binary), resampled once to the output
+  rate. A direction's filter blends the four measurements around it, from
+  -40 degrees elevation (lower directions take -40) to overhead, and the far
+  ear is delayed by Woodworth's spherical-head interaural delay (up to
+  0.66 ms) through a fractional delay line. Filters and delays move to a new
+  direction over 5 ms, with no allocation on the audio thread. At an output
+  rate other than 44.1 kHz the resampled filters start one resampling
+  window early, a latency of 0.36 ms or more on both ears.
+- **Browser (`wasm32`)**: a `PannerNode` with the `"HRTF"` panning model (the
+  browser's own measured head filters) at the source's `direction`, its
+  distance rolloff off (the engine sets the gain). Its signal is scaled so
+  each ear's energy averages the native filters' over all directions; the
+  two targets' filters come from different heads, so they colour a source
+  somewhat differently.
+- The KEMAR data is free to use provided its authors are cited:
+  `src/LICENSE-mit-kemar.txt` carries the notice, which ships with any game
+  using the native `playback` feature.

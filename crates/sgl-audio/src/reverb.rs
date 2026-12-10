@@ -102,7 +102,7 @@ const MAX_PREDELAY: f32 = 0.25;
 pub(crate) use network::StereoReverb;
 #[cfg(all(feature = "playback", any(target_arch = "wasm32", test)))]
 pub(crate) use network::impulse_response;
-#[cfg(all(test, feature = "playback"))]
+#[cfg(all(test, feature = "playback", not(target_arch = "wasm32")))]
 pub(crate) use network::{COMB_LENGTHS, scaled_length};
 
 #[cfg(feature = "playback")]
