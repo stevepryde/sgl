@@ -281,6 +281,7 @@ fn heaviest_frame(limits: wgpu::Limits, trace: wgpu::Trace) -> (BindingTier, Dyn
                 origin: Vec3::splat(-4.),
                 cell_size: Vec3::ONE,
                 cells: [8, 8, 8],
+                ..IrradianceVolume::DEFAULT
             }),
         )
         .unwrap();

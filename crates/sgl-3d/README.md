@@ -72,7 +72,9 @@ See [SGL3D for game agents](docs/README.md#a-frame) for multi-view, in-world
 render textures, and planar mirrors/water, and [features.md](docs/features.md)
 for soft additive `Glow` intersections (GPU Gems 3 §23.4 metric fade over
 reversed-Z primary depth, supporting perspective, orthographic, and oblique
-planar-reflector projections), world-space sprites, and bounded heat shimmer.
+planar-reflector projections), world-space sprites, bounded heat shimmer,
+cascaded `DynamicGiVolume`, and `IrradianceVolume` (`IrradianceVolumeRole::{Override, Baseline}`
+with plateau cell `step` filtering).
 
 ## Programmable surfaces
 

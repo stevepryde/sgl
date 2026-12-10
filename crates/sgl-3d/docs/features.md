@@ -454,16 +454,27 @@ them through unrefracted. A probe captured on an
   lights: set `lightmap_uv` to `[0, 0]` on models the bake does not chart,
   such as one exported with a second UV map for AO.
 - **Irradiance volume**: diffuse light the game computes over a lattice of
-  cells (`Scene::set_irradiance_volume`, `IrradianceVolume`; a port of
+  cells (`Scene::set_irradiance_volume`, `IrradianceVolume`,
+  `IrradianceVolumeRole`; a port of
   Bevy's irradiance volume), such as a voxel world's propagated sky and
   block light at a metre, each cell an ambient cube of its own light and the
   sky's visibility from each face (`IrradianceCell`), written by region from a box prepared on any thread
   (`PreparedIrradianceRegion`, `Scene::write_irradiance_cells`) with no
   geometry or bake replaced, and scrolled with the camera by installing it
-  at a new origin. Static and moving surfaces without a chart take it in
-  place of the dynamic GI volume, ambient cubes and the frame's ambient,
-  which its sky visibility lets through; the visibility darkens the sky's
-  share of their environment specular too.
+  at a new origin (same-lattice installs also update `role` and `step` in place
+  without reallocating the 3D texture, and placement or cell edits wake a
+  converged dynamic GI stack). `IrradianceVolume::step` (`0.0..=1.0`, `0.0` by
+  default) continuously shapes intra-cell sampling from standard hardware
+  trilinear filtering (`0.0`) toward sharp cell-edge plateaus (`1.0`). Under
+  `IrradianceVolumeRole::Override` (default), static and moving surfaces
+  without a chart take the volume in place of the dynamic GI volume, ambient
+  cubes and the frame's ambient, which its sky visibility lets through; under
+  `IrradianceVolumeRole::Baseline`, dynamic GI cascades run above the volume
+  (flooring active GI at the volume's light and capping its sky visibility,
+  handing over to the volume outside cascades or in occluded probe cells in
+  both inline shading and deferred GI, and gating directional sunlight and
+  escaped DDGI probe rays by the volume's sky visibility); the visibility
+  darkens the sky's share of environment specular too.
 - **Dynamic diffuse GI** (on the `Extended` binding tier): up to four
   volumes of probes the game places, finest first
   (`Scene::set_dynamic_gi_volumes`, `DynamicGiVolume`): a surface takes the

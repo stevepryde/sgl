@@ -14,8 +14,9 @@ jitter, eye, viewport), and `Frame` , one per frame (time, the material animatio
 the directional lights with the shadowed light's cascades, the hemisphere fill, the
 environment's diffuse lighting, reflection sky and backdrop, the fog volume's layout
 (`FogLayout`) and whether the frame has a fog volume, mist, the visibility mask, the scene's
-baked-lighting constants: the atlas scale and the lightmap's chart transform, the irradiance
-volume's placement and whether it lights the frame, and the dynamic GI volume's placement,
+baked-lighting constants: the atlas scale and the lightmap's chart transform, the irradiance volume's placement, plateau step (`irradiance_volume_step`),
+whether it lights the frame (`FRAME_IRRADIANCE_VOLUME`), and whether its role is
+`Baseline` (`FRAME_IRRADIANCE_VOLUME_BASELINE`), and the dynamic GI volume's placement,
 its scroll and whether it lights the frame), declared with their flag bits in
 `shading::uniforms` . Named fields; flags are integers with named bits. The renderer packs
 `Frame` from `FrameInput` 's typed values; no GPU layout is public. The phase is where
@@ -372,14 +373,24 @@ indirect diffuse light, its baked light added to the frame's ambient (the enviro
 diffuse light and the hemisphere fill), which only the volumes replace
 ([D-56](../decisions.md)): a charted receiver (its lightmap, else its irradiance atlas chart)
 takes its chart and the frame's ambient whole, and no volume; any other takes the irradiance
-volume where it lights the frame and reaches the receiver, by its share, in which a(n) of
+volume where it lights the frame and reaches the receiver under
+`IrradianceVolumeRole::Override` (the default), by its share, in which a(n) of
 the frame's ambient comes through, then, in the share that leaves, the dynamic GI volume
 where it lights the frame, reaches the receiver and has a blended, active probe about it (a
 moving receiver also a dormant one, with no surface in its cell; a dynamic GI probe ray's
 hit wherever the volume reaches it, at the volume's own light), by its share, and, in the
 share both leave, the frame's ambient with a moving instance's ambient cube added to it;
-each volume also gives its sky visibility a(n) by its share, 1 in the share neither takes;
-so a bake holds neither the sky nor the fill. The light loop's baked lights and the ambient
+under `IrradianceVolumeRole::Baseline`, the dynamic GI volume leads (`s_gi = gi.share`),
+flooring active GI irradiance at `field.light * field.share` (after `DYNAMIC_GI_BOUNCE` at a
+probe hit) and capping its sky visibility at `mix(1, field.sky_visibility, field.share)`, while
+the irradiance volume takes `(1 - s_gi) * field.share` and `frame_ambient` (with a moving
+instance's cube) takes `(1 - s_gi) * (1 - field.share)`; deferred opaque pixels evaluate the
+identical formula in `stages/reflections/source_gi.wgsl` (which binds `irradiance_volume` at
+group 1 binding 5); each volume also gives its sky visibility a(n) by its share, 1 in the share neither takes;
+so a bake holds neither the sky nor the fill. Under `Baseline`, directional lights with positive
+shadow or ray visibility are further scaled by `mix(1, smoothstep(0, 0.15, v.sky_visibility), v.share)`
+from `irradiance_volume_light(origin, geometry_normal, toward_light)` across raster, blended,
+capture, reflection-ray and DDGI probe-hit shading ([D-188](../decisions.md)). The light loop's baked lights and the ambient
 occlusion's ambient diffuse follow it ([Irradiance volume](../sgl3d-architecture.md#designs-that-span-stages),
 [Dynamic diffuse GI](../sgl3d-architecture.md#designs-that-span-stages) ). Its lighting model is
 [D-32](../decisions.md) 's hybrid of references, each port naming its reference in its source

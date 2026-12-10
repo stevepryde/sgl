@@ -43,15 +43,15 @@ pub(crate) mod targets;
 pub(crate) mod trace_paths;
 
 use crate::FrameInput;
-use crate::content::irradiance_volume::IrradianceVolume;
+use crate::content::irradiance_volume::{IrradianceVolume, IrradianceVolumeRole};
 use crate::content::lighting::{Backdrop, DirectionalLight, DirectionalShadow, FrameEnvironment};
 use crate::scene::dynamic_gi::ProbePlacement;
 use crate::scene::static_lighting::StaticLighting;
 use crate::shading::uniforms::{
     DIRECTIONAL_LIGHT_SHADOW, DirectionalLightUniform, FRAME_BACKDROP_COLOR, FRAME_BACKDROP_SKY,
     FRAME_BAKED_LIGHTING, FRAME_DYNAMIC_GI, FRAME_FOG, FRAME_HARDWARE_SHADOW_FILTER,
-    FRAME_IRRADIANCE_ATLAS, FRAME_IRRADIANCE_VOLUME, FRAME_SOFT_SHADOW_FILTER, FrameUniform,
-    ShadowCascadeUniform, VIEW_PROBE_CAPTURE, ViewUniform,
+    FRAME_IRRADIANCE_ATLAS, FRAME_IRRADIANCE_VOLUME, FRAME_IRRADIANCE_VOLUME_BASELINE,
+    FRAME_SOFT_SHADOW_FILTER, FrameUniform, ShadowCascadeUniform, VIEW_PROBE_CAPTURE, ViewUniform,
 };
 use bytemuck::Zeroable;
 use cascades::{Cascades, MAX_SHADOW_CASCADES};
@@ -381,7 +381,12 @@ pub(crate) fn frame_uniform(
                 FRAME_HARDWARE_SHADOW_FILTER,
             )
             | flag(dynamic_gi[0].is_some(), FRAME_DYNAMIC_GI)
-            | flag(irradiance_volume.is_some(), FRAME_IRRADIANCE_VOLUME),
+            | flag(irradiance_volume.is_some(), FRAME_IRRADIANCE_VOLUME)
+            | flag(
+                irradiance_volume
+                    .is_some_and(|volume| volume.role == IrradianceVolumeRole::Baseline),
+                FRAME_IRRADIANCE_VOLUME_BASELINE,
+            ),
         shadow_cascade_count: cascades.len() as u32,
         frame_count: shadow.frame_count,
         animation_phase: crate::shading::material::animation_phase(input.elapsed_seconds),
@@ -394,7 +399,7 @@ pub(crate) fn frame_uniform(
         padding_cascades: [0; 3],
         irradiance_volume_origin: irradiance_volume
             .map_or([0.; 3], |volume| volume.origin.to_array()),
-        padding_volume_origin: 0.,
+        irradiance_volume_step: irradiance_volume.map_or(0., |volume| volume.step),
         irradiance_volume_cell_size: irradiance_volume
             .map_or([0.; 3], |volume| volume.cell_size.to_array()),
         padding_cell_size: 0.,

@@ -789,6 +789,7 @@ impl Game {
             origin: self.render(min),
             cell_size: Vec3::ONE,
             cells: (VOLUME_CHUNKS * CHUNK).as_uvec3().to_array(),
+            ..IrradianceVolume::DEFAULT
         }
     }
 

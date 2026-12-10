@@ -308,11 +308,19 @@ pub(crate) static ENVIRONMENT: Module = Module {
     source: sgl_post_fx::embed_wgsl!("environment.wgsl"),
     deps: &[&PROBE_SAMPLING, &PBR],
 };
+/// Valve's ambient cube blending and the `baked_lighting_enabled` override,
+/// with no lightmap or atlas bindings so deferred GI can compose
+/// `IRRADIANCE_VOLUME` without pulling lit group 0's baked maps.
+pub(crate) static AMBIENT_CUBE: Module = Module {
+    name: "ambient_cube",
+    source: sgl_post_fx::embed_wgsl!("ambient_cube.wgsl"),
+    deps: &[],
+};
 /// Reads `frame`, the lightmap, the irradiance atlas and `baked_sampler`.
 pub(crate) static BAKED_LIGHTING: Module = Module {
     name: "baked_lighting",
     source: sgl_post_fx::embed_wgsl!("baked_lighting.wgsl"),
-    deps: &[],
+    deps: &[&AMBIENT_CUBE],
 };
 /// The dynamic GI cascades' probes: each cascade as the frame holds it,
 /// where each probe lies and where its maps and data are in the probe
@@ -342,7 +350,7 @@ pub(crate) static DYNAMIC_GI_SAMPLE: Module = Module {
 pub(crate) static IRRADIANCE_VOLUME: Module = Module {
     name: "irradiance_volume",
     source: sgl_post_fx::embed_wgsl!("irradiance_volume.wgsl"),
-    deps: &[&BAKED_LIGHTING, &VOLUME_SHARE],
+    deps: &[&AMBIENT_CUBE, &VOLUME_SHARE],
 };
 /// The volumetric fog's froxel volume: its slices, where a point samples it
 /// and how it fogs a colour.

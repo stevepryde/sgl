@@ -15,6 +15,7 @@ const ENVIRONMENT: Variant = Variant {
     composition: false,
     deferred_gi: false,
     capture_light: false,
+    baked_lighting: false,
 };
 
 /// Full ambient visibility, which `Scene` binds while ambient occlusion is off.

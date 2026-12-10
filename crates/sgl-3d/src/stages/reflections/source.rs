@@ -37,6 +37,7 @@ pub(crate) static DEFERRED_GI: shading::Module = shading::Module {
     deps: &[
         &shading::UNIFORMS,
         &shading::DYNAMIC_GI_SAMPLE,
+        &shading::IRRADIANCE_VOLUME,
         &shading::ENVIRONMENT,
         &shading::GBUFFER,
         &shading::SPECULAR_LOBES,
@@ -147,12 +148,14 @@ pub(crate) struct Inputs<'a> {
 }
 
 /// What completion's deferred dynamic GI light reads beside its own group:
-/// lit group 0's frame uniform, dynamic GI probes and baked sampler.
+/// lit group 0's frame uniform, dynamic GI probes, irradiance volume and baked
+/// sampler.
 #[derive(Clone, Copy)]
 pub(crate) struct DeferredGi<'a> {
     pub frame: &'a wgpu::Buffer,
     pub probes: &'a wgpu::TextureView,
     pub sampler: &'a wgpu::Sampler,
+    pub irradiance_volume: &'a wgpu::TextureView,
 }
 
 /// Source completion's camera; matches `SourceCamera` in source.wgsl.
@@ -229,6 +232,9 @@ pub(crate) struct Variant {
     /// Completion keeps the deferred light for diagnostics
     /// (`Effective::capture_dynamic_gi_light`), where it defers it.
     pub capture_light: bool,
+    /// Whether baked lighting (including the baseline irradiance volume) is
+    /// enabled in deferred GI (`DisabledLayers::baked_lighting` clear).
+    pub baked_lighting: bool,
 }
 
 /// Source completion and screen-space composition compiled for one variant,
@@ -314,6 +320,7 @@ fn completion(
         constants.extend([
             ("source_gi_light_enabled", flag(variant.capture_light)),
             ("source_gi_sky_enabled", flag(variant.composition)),
+            ("baked_lighting_enabled", flag(variant.baked_lighting)),
         ]);
     }
     let compilation_options = || wgpu::PipelineCompilationOptions {
@@ -641,6 +648,7 @@ impl ReflectionSource {
                     (2, wgpu::BindingResource::Sampler(gi.sampler)),
                     (3, texture(&self.deferred_light)),
                     (4, texture(&self.deferred_sky)),
+                    (5, texture(gi.irradiance_volume)),
                 ],
             )
         });

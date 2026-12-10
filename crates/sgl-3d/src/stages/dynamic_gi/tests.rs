@@ -24,7 +24,8 @@ use crate::settings::{self, DynamicGiQuality, Settings};
 use crate::shading::gbuffer;
 use crate::{
     Backdrop, Camera, DynamicGiVolume, EnvironmentId, FrameInput, HemisphereLight, InstanceState,
-    Mobility, Scene, test_support,
+    IrradianceCell, IrradianceVolume, IrradianceVolumeRole, Mobility, PreparedIrradianceRegion,
+    Scene, test_support,
 };
 use glam::{Mat4, Vec3};
 
@@ -3938,4 +3939,90 @@ fn two_renderers_given_the_same_frames_hold_the_same_probes_tracing_in_hardware(
         ..settings(DynamicGiQuality::Low)
     };
     two_renderers_hold_the_same_probes((&device, &queue), &settings);
+}
+
+#[test]
+fn irradiance_volume_edits_wake_a_converged_dynamic_gi_volume() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let (mut scene, input, _) = floor_scene(&device, &queue);
+    let volume = IrradianceVolume {
+        origin: Vec3::new(-4., -4., -4.),
+        cell_size: Vec3::splat(2.),
+        cells: [4, 4, 4],
+        role: IrradianceVolumeRole::Baseline,
+        step: 0.,
+    };
+    scene
+        .set_irradiance_volume(&device, &queue, Some(volume))
+        .unwrap();
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    let settled = render_until_paused(gpu, &mut renderer, &mut scene, &input, &settings, 400);
+    assert!(settled.is_some(), "volume never converged initially");
+
+    // Re-installing the exact same volume must keep it paused.
+    scene
+        .set_irradiance_volume(&device, &queue, Some(volume))
+        .unwrap();
+    render(
+        &device,
+        &queue,
+        &mut renderer,
+        &mut scene,
+        &input,
+        &settings,
+        1,
+    );
+    assert!(
+        renderer.test_dynamic_gi().test_paused(&device, &queue, 0),
+        "no-op set_irradiance_volume should not wake converged DDGI"
+    );
+
+    // Changing step in place wakes DDGI.
+    let stepped = IrradianceVolume {
+        step: 0.5,
+        ..volume
+    };
+    scene
+        .set_irradiance_volume(&device, &queue, Some(stepped))
+        .unwrap();
+    render(
+        &device,
+        &queue,
+        &mut renderer,
+        &mut scene,
+        &input,
+        &settings,
+        1,
+    );
+    assert!(
+        !renderer.test_dynamic_gi().test_paused(&device, &queue, 0),
+        "step change must wake converged DDGI"
+    );
+    assert!(
+        render_until_paused(gpu, &mut renderer, &mut scene, &input, &settings, 400).is_some(),
+        "did not re-converge after step change"
+    );
+
+    // Writing irradiance cells wakes DDGI.
+    let region =
+        PreparedIrradianceRegion::new(stepped.origin, [1, 1, 1], &[IrradianceCell::default()])
+            .unwrap();
+    scene.write_irradiance_cells(&queue, &region).unwrap();
+    render(
+        &device,
+        &queue,
+        &mut renderer,
+        &mut scene,
+        &input,
+        &settings,
+        1,
+    );
+    assert!(
+        !renderer.test_dynamic_gi().test_paused(&device, &queue, 0),
+        "write_irradiance_cells must wake converged DDGI"
+    );
 }

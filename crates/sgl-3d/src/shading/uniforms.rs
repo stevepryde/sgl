@@ -26,6 +26,10 @@ pub(crate) const FRAME_BACKDROP_SKY: u32 = 256;
 /// `Frame::flags`: the camera's shadows take the frame-independent soft
 /// (PCSS) filter (`Settings::soft_shadows`).
 pub(crate) const FRAME_SOFT_SHADOW_FILTER: u32 = 512;
+/// `Frame::flags`: the irradiance volume sits beneath dynamic GI cascades
+/// (`IrradianceVolumeRole::Baseline`), gating directional sunlight and
+/// escaped DDGI probe rays by sky visibility.
+pub(crate) const FRAME_IRRADIANCE_VOLUME_BASELINE: u32 = 1024;
 /// `Object::flags`: a static instance; a moving one has the bit clear.
 pub(crate) const OBJECT_STATIC: u32 = 1;
 /// `Object::flags`: the main camera draws it (`InstanceState::visible`).
@@ -161,10 +165,10 @@ pub(crate) struct FrameUniform {
     /// WGSL aligns each `vec3` to 16 bytes.
     pub padding_cascades: [u32; 3],
     /// With `FRAME_IRRADIANCE_VOLUME`, the scene's irradiance volume: its
-    /// first cell's least corner, its cells' size and their count on each
-    /// axis.
+    /// first cell's least corner, plateau stepping factor (`0.0..=1.0`), its
+    /// cells' size and their count on each axis.
     pub irradiance_volume_origin: [f32; 3],
-    pub padding_volume_origin: f32,
+    pub irradiance_volume_step: f32,
     pub irradiance_volume_cell_size: [f32; 3],
     pub padding_cell_size: f32,
     pub irradiance_volume_cells: [u32; 3],

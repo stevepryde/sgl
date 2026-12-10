@@ -150,6 +150,7 @@ fn infinite_lit_colour_completes_as_the_scene_colour_bound() {
             composition: true,
             deferred_gi: false,
             capture_light: false,
+            baked_lighting: false,
         },
     );
     let output = ReflectionSource::target(&device, size, "complete opaque beauty");

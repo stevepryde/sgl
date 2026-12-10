@@ -115,9 +115,10 @@ struct Frame {
  dynamic_gi_cascades:array<DdgiCascade,DDGI_MAX_CASCADES>,
  dynamic_gi_cascade_count:u32,
  // With FRAME_IRRADIANCE_VOLUME, the scene's irradiance volume
- // (irradiance_volume.wgsl): its first cell's least corner, the size of its
- // cells and their count along each axis.
+ // (irradiance_volume.wgsl): its first cell's least corner, plateau stepping
+ // factor (0..=1), the size of its cells and their count along each axis.
  irradiance_volume_origin:vec3<f32>,
+ irradiance_volume_step:f32,
  irradiance_volume_cell_size:vec3<f32>,
  irradiance_volume_cells:vec3<u32>,
  // The last submitted frame's elapsed_seconds and animation_phase, which a
@@ -159,6 +160,10 @@ const FRAME_BACKDROP_SKY:u32=256u;
 // The camera's shadows take the frame-independent soft (PCSS) filter
 // (Settings::soft_shadows).
 const FRAME_SOFT_SHADOW_FILTER:u32=512u;
+// The irradiance volume sits beneath dynamic GI cascades
+// (IrradianceVolumeRole::Baseline), gating directional sunlight and escaped
+// DDGI probe rays by sky visibility.
+const FRAME_IRRADIANCE_VOLUME_BASELINE:u32=1024u;
 // One instance's record, at its index in the scene's object buffer. That
 // index plus one is the source identity the G-buffer stores.
 struct Object {

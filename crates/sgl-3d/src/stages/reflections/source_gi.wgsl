@@ -28,6 +28,9 @@
 // sky specular reads at a deferred pixel (source_sky_visibility), while
 // source_gi_sky_enabled; a stand-in otherwise.
 @group(1) @binding(4) var source_gi_sky:texture_storage_2d<r32float,write>;
+// Lit group 0's irradiance volume (or stand-in), sampled under
+// IrradianceVolumeRole::Baseline.
+@group(1) @binding(5) var irradiance_volume:texture_3d<f32>;
 override source_gi_light_enabled:bool=false;
 override source_gi_sky_enabled:bool=false;
 
@@ -44,6 +47,21 @@ fn source_deferred_light(id:vec2<u32>,size:vec2<u32>,z:f32,normals:vec4<f32>,mat
  let v=pbr_view(world,camera.eye.xyz,-camera.forward,(camera.flags&SOURCE_ORTHOGRAPHIC)==0u);
  let sky=specular_dominant_sky_direction(base,geometry_normal,geometry_normal,v,material.roughness,material.coat,material.coat_roughness,gbuffer_anisotropy(anisotropy));
  let gi=dynamic_gi_irradiance_sky(world,geometry_normal,normal,sky.xyz,sky.w,v,0.,false,false);
+ if (frame.flags&FRAME_IRRADIANCE_VOLUME_BASELINE)!=0u {
+  let field=irradiance_volume_light(world,geometry_normal,normal);
+  let s_gi=gi.share;
+  let after_gi=1.-s_gi;
+  let s_field=after_gi*field.share;
+  let fallback=after_gi*(1.-field.share);
+  let gi_clamped=max(gi.light,field.light*field.share);
+  let gi_sky=min(gi.sky_visibility,mix(1.,field.sky_visibility,field.share));
+  let ambient_share=field.sky_visibility*s_field+fallback;
+  var light=gi_clamped*s_gi+field.light*s_field;
+  if ambient_share>0. {
+   light+=frame_ambient(normal,gbuffer_environment_scale(anisotropy))*ambient_share;
+  }
+  return vec4(light,min(gi_sky*s_gi+field.sky_visibility*s_field+fallback,1.));
+ }
  let rest=1.-gi.share;
  var light=gi.light*gi.share;
  // Where the cascades take the whole of it, the frame's ambient takes none.

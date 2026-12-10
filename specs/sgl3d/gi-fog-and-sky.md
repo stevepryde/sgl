@@ -270,13 +270,19 @@ past each face, as the dynamic GI volume's share fades past its edge,
 through the one fade function (AR-2), so a receiver hands over to its
 fallback without a seam; Bevy's falloff is not taken: its default is 0 and
 its ramp lies inside the cube. Before the clamp the position is offset
-along the receiver's geometry normal, not its shading normal, by half a
+along the receiver's geometry normal (when nonzero), not its shading normal, by half a
 cell, the offset that lands a receiver on a cell face at the adjacent
 cell's centre, so a voxel face reads the air cell before it, never the
 solid one behind it, and the hardware filter smooths it across the face's
 corners; the precedent is Godot's SDFGI `normal_bias` (gi.glsl 195; 1.1
 cells by default, environment.h 161), while its VoxelGI's (gi.glsl 538)
-defaults to 0 (voxel_gi.h 53). The faces are blended by the shading
+defaults to 0 (voxel_gi.h 53). After clamping `stp` to `[0.5, resolution - 0.5]`,
+`IrradianceVolume::step` (`0.0..=1.0`, packed in `Frame::irradiance_volume_step`)
+continuously shapes the intra-cell coordinate through a smoothstep plateau remap
+(following Quilez's smooth bilinear texel remap): `0.0` leaves `stp` bit-identical
+to hardware trilinear filtering, intermediate values widen flat plateaus around
+each cell centre while smoothing across cell boundaries, and `1.0` sharpens to
+cell-edge plateaus without bleeding outside the clamped slab. The faces are blended by the shading
 normal, as Bevy's `N` and an instance's cube are. Not taken: Bevy's
 `intensity` and `affects_lightmapped_meshes` (a charted receiver keeps its
 bake, as with the dynamic GI volume) and its per-view clustering of
@@ -293,11 +299,32 @@ damping the dynamic GI volume's own share alone. The field holds the
 metres-scale visibility of caves and overhangs, the screen-space occlusion
 the sub-metre, as Godot occludes its VoxelGI's and SDFGI's ambient by its
 AO (scene_forward_clustered.glsl 2141); the rest of its share, at its
-border, comes from what follows it in the determination. Across its
-extent it covers the dynamic GI volume and the ambient cubes: authored
-light wins, an unwritten cell reading as the frame's ambient whole, and a
-game that wants the dynamic GI volume or its cubes in a region leaves that
-region uncovered. The sky's visibility occludes the sky's specular too, as
+border, comes from what follows it in the determination. Under
+`IrradianceVolumeRole::Override` (the default), across its extent it covers
+the dynamic GI volume and the ambient cubes: authored light wins, an unwritten
+cell reading as the frame's ambient whole, and a game that wants the dynamic GI
+volume or its cubes in a region leaves that region uncovered. Under
+`IrradianceVolumeRole::Baseline` (`FRAME_IRRADIANCE_VOLUME_BASELINE`,
+[D-188](../decisions.md)), the irradiance volume sits beneath dynamic GI:
+active dynamic GI cascades take share `s_gi = gi.share`, the irradiance volume
+takes `s_field = (1 - s_gi) * field.share` (so receivers outside cascades or in
+rock-occluded cells with `taken == 0` hand over to the volume rather than open
+sky), and the remaining `fallback = (1 - s_gi) * (1 - field.share)` falls back
+to `frame_ambient` (and a moving instance's ambient cube). Within active GI,
+diffuse irradiance is floored at `floor_light = field.light * field.share`
+(`max(gi.light, floor_light)`, or `max(gi.light * DYNAMIC_GI_BOUNCE, floor_light)`
+at a probe hit so `DYNAMIC_GI_BOUNCE` is not applied twice) and sky visibility is
+capped by `sky_cap = mix(1, field.sky_visibility, field.share)`
+(`min(gi.sky_visibility, sky_cap)`). Under `Baseline`, directional lights are
+also gated by the volume's sky visibility whenever their shadow or ray
+visibility is positive across raster, blended, capture, reflection-ray and DDGI
+probe-hit shading: `mix(1, smoothstep(0, 0.15, v.sky_visibility), v.share)` for
+`v = irradiance_volume_light(origin, geometry_normal, toward_light)`, blocking
+sunlight underground when distant shadow casters unload while preserving open
+sky. Under `Baseline`, escaped DDGI probe rays (`trace.wgsl`) likewise gate
+their open-sky and hemisphere miss radiance at the probe via
+`probe_field = irradiance_volume_light(probe_pos, vec3(0), direction)`:
+`miss * mix(1, probe_field.sky_visibility, probe_field.share) + probe_field.light * probe_field.share`. The sky's visibility occludes the sky's specular too, as
 Frostbite's sky visibility and Unreal's baked sky occlusion occlude their
 sky light (O'Donnell p. 4; Unreal's Sky Lights), where Bevy's volume
 touches no specular: where the volume lights a receiver, a(n), the
@@ -535,7 +562,12 @@ fixture glowing. A miss takes the environment's radiance along the ray as the
 diffuse environment turns and scales it, plus the hemisphere fill as the
 radiance field whose irradiance it is (its sky colour above the horizon
 and its ground colour below, times its intensity over π), so a receiver
-nothing occludes takes from the volume what the ambient gave it. The
+nothing occludes takes from the volume what the ambient gave it; under
+`IrradianceVolumeRole::Baseline`, that miss radiance is scaled by
+`mix(1, probe_field.sky_visibility, probe_field.share)` and summed with
+`probe_field.light * probe_field.share` from
+`irradiance_volume_light(probe_pos, vec3(0), direction)`, so escaped underground
+rays do not inject open sky. The
 blends then write the probes. The trace binds the volume's lit group 0
 and group 1 and takes its ray list and writes its ray results as textures
 ([Bind groups](shared-contracts.md)); the allocation and the blends bind the
@@ -626,7 +658,8 @@ holds still. That is the scene's edits that change what the rays see or
 light (the scene counts them; the transient effects and a value set to
 what it was are none, and a deforming instance's pose and deformation
 are none on the portable path, which never sees it, and edits while
-hardware ray tracing is in effect, whose rays do), the frame's data but for the camera's cascades and
+hardware ray tracing is in effect, whose rays do), the irradiance volume's
+revision (placement, `role`, `step`, and cell writes), the frame's data but for the camera's cascades and
 the clock (whose animation phase counts while an opaque or masked
 material's record moves, `Material::record_moves`, which the scene's
 materials count; the rays pass through blended ones), the
@@ -699,8 +732,10 @@ fading to nothing over the one probe spacing past its edge, as RTXGI's
 volume blend weight fades, so no seam shows there. Where a view defers
 the sample (`Effective::deferred_gi`: dynamic GI in effect, a volume in
 the scene and `DisabledLayers::deferred_gi` clear), the opaque lighting
-pass leaves it out at each fragment that no bake, chart or irradiance
-volume share lights, that is not moving, and whose clearcoat does not map
+pass leaves it out at each fragment that no bake or chart lights (and under
+`Override`, no irradiance volume share lights; under `Baseline`, every unbaked
+static fragment defers without sampling the irradiance volume in the opaque
+pass), that is not moving, and whose clearcoat does not map
 its own normal (a clearcoat normal map occupies the G-buffer's second normal
 slot in place of the unmapped geometry normal, so those fragments sample
 inline): it writes the fragment's
@@ -708,13 +743,15 @@ diffuse response under any coat to the ambient texel and marks the lit
 alpha negative. The reflection stage's completion then samples the
 volumes once for each such visible pixel, from the depth, the G-buffer's
 normal and environment scale, with the hemisphere fill for the share the
-volumes leave, at ambient occlusion's bent normal, in registers that it
+volumes leave (and under `Baseline`, sampling the irradiance volume with the
+same floor, sky-visibility cap, and handover formula), at ambient occlusion's bent normal, in registers that it
 multiplies by the response, adds and occludes as it does the ambient, so
 a fragment the depth test later hides costs no sample
 ([D-169](../decisions.md)), and no pass or target lies between the sample
 and its use ([D-178](../decisions.md)). Its program composes one of two providers
 (`stages/reflections/source_gi.wgsl`, whose group 1 binds the frame
-uniform, the probes and the baked sampler, and `source_gi_none.wgsl`), so
+uniform, the probes, the baked sampler, the deferred diagnostic/sky outputs,
+and the `irradiance_volume` 3D texture at binding 5, and `source_gi_none.wgsl`), so
 a view that defers nothing binds none of them. Composition, which occludes
 the traced lobe's sky specular by the sky visibility, reads the deferred
 pixels' from an `R32Float` target completion writes only while a method's

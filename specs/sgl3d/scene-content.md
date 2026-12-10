@@ -219,9 +219,14 @@ lattice, whose probes all start afresh while the other volumes keep theirs
 The irradiance volume is game-authored diffuse light the game keeps up by
 regions ([Irradiance volume](../sgl3d-architecture.md#designs-that-span-stages)). Its placement
 (`IrradianceVolume`: its origin, the least corner of its first cell; its
-cell size on each axis, in metres; and its cell counts, at least one on each
-axis) is installed whole (`Scene::set_irradiance_volume`; `None` removes
-it), and refused with the typed error when its texture, Bevy's layout of the
+cell size on each axis, in metres; its cell counts, at least one on each
+axis; its `role`, `IrradianceVolumeRole::Override` by default or
+`IrradianceVolumeRole::Baseline`; and `step`, a finite plateau-filtering
+factor in `0.0..=1.0`, `0.0` by default, provided by `IrradianceVolume::DEFAULT`
+and `Default`) is installed whole (`Scene::set_irradiance_volume`; `None` removes
+it), and refused with `SceneError::InvalidIrradianceVolume` when its lattice is
+invalid or `step` is non-finite or outside `0.0..=1.0`, or with
+`SceneError::DeviceLimit` when its texture, Bevy's layout of the
 six faces (twice the cells on y, three times on z), would exceed the device's
 3D texture limit (under WebGPU's default `maxTextureDimension3D` of 2048:
 2048 cells on x, 1024 on y, 682 on z); a scene holds one, and a game that installs none pays nothing
@@ -240,14 +245,18 @@ geometry, [Prepared geometry](scene-content.md))
 validates and packs the cells' faces without a device on whichever thread
 the game chooses, and the write only copies them to the queue, so a
 relight's packing stays off the render-critical thread. A cell the game has not written reads as the frame's
-ambient whole with no light of its own: where a receiver's fallback is the
-frame's ambient nothing changes, and where the dynamic GI volume or an
-ambient cube would light it the volume covers them with that ambient, since
-authored light wins across its extent and a game that wants the dynamic GI
-volume or its cubes in a region leaves that region uncovered.
+ambient whole with no light of its own: under `IrradianceVolumeRole::Override`,
+where a receiver's fallback is the frame's ambient nothing changes, and where
+the dynamic GI volume or an ambient cube would light it the volume covers them
+with that ambient, since authored light wins across its extent and a game that
+wants the dynamic GI volume or its cubes in a region leaves that region
+uncovered; under `IrradianceVolumeRole::Baseline`, dynamic GI runs above the
+volume where probes are active and hands over to the volume elsewhere.
 The scene keeps the lattice the volume was installed on: installing it again
 with the same cell size and counts moves its origin by the whole number of
-cells nearest the move and scrolls it, the cells that stay keeping their
+cells nearest the move, updates `role` and `step` in place (including on a
+zero-cell shift without reallocating the 3D texture), and scrolls it when the
+shift is nonzero, the cells that stay keeping their
 content at their new texels and the ones that enter reading as the fallback
 until written, as RTXGI's infinite scrolling volume keeps its probes and
 Godot's SDFGI scrolls its cascades; a residual beyond a small
@@ -255,7 +264,7 @@ tolerance of the cell size, or another cell size or count, is another
 placement, whose cells all read as the fallback. A region write is an edit
 under the rule below and not a static edit: it records no bounds, makes no
 cache stale and cuts no history; a specular probe capture that showed the
-old light is the game's to capture again, as any bake.
+old light is the game's to capture again, as any bake. Placement, `role`, `step`, and cell changes record a scene edit (`Scene::edited`), while no-op and rejected calls do not, so a converged dynamic GI stack wakes only when the field actually changes.
 
 **Identities.** Adding content returns its identity: a typed value
 (`ShaderId`, `MaterialId`, `ModelId`, `InstanceId`, `LightId`, `DecalImageId`,

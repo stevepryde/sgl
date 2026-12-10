@@ -17,7 +17,7 @@
 //! the fallback; the game writes cells by region, and a scroll moves the
 //! cells that stay in place, through a stripe.
 use super::{Scene, SceneError};
-use crate::content::irradiance_volume::{IrradianceCell, IrradianceVolume};
+use crate::content::irradiance_volume::{IrradianceCell, IrradianceVolume, IrradianceVolumeRole};
 use crate::static_lighting::irradiance_half;
 use glam::{DVec3, I64Vec3, Vec3};
 
@@ -187,6 +187,8 @@ struct Placement {
     origin: DVec3,
     cell_size: Vec3,
     cells: [u32; 3],
+    role: IrradianceVolumeRole,
+    step: f32,
     texture: wgpu::Texture,
     stripes: [Option<Stripe>; 3],
 }
@@ -260,11 +262,11 @@ impl Scene {
         queue: &wgpu::Queue,
         volume: Option<IrradianceVolume>,
     ) -> Result<(), SceneError> {
-        self.edited();
         let Some(volume) = volume else {
             if self.irradiance_cells.placement.is_some() {
                 self.irradiance_cells.set(None);
                 self.resources = super::next_generation();
+                self.edited();
             }
             return Ok(());
         };
@@ -288,8 +290,16 @@ impl Scene {
                     .flatten()
             });
         if let (Some(current), Some(shift)) = (&mut self.irradiance_cells.placement, shift) {
+            let changed = shift != I64Vec3::ZERO
+                || current.role != volume.role
+                || current.step.to_bits() != volume.step.to_bits();
+            current.role = volume.role;
+            current.step = volume.step;
             if shift != I64Vec3::ZERO {
                 scroll(device, queue, current, shift);
+            }
+            if changed {
+                self.edited();
             }
             return Ok(());
         }
@@ -297,12 +307,15 @@ impl Scene {
             origin,
             cell_size: volume.cell_size,
             cells: volume.cells,
+            role: volume.role,
+            step: volume.step,
             texture: texture(device, volume.cells),
             stripes: [None, None, None],
         };
         // Group 0 binds the new texture.
         self.irradiance_cells.set(Some(placement));
         self.resources = super::next_generation();
+        self.edited();
         Ok(())
     }
 
@@ -315,6 +328,8 @@ impl Scene {
                 origin: (placement.origin - self.origin()).as_vec3(),
                 cell_size: placement.cell_size,
                 cells: placement.cells,
+                role: placement.role,
+                step: placement.step,
             })
     }
 
@@ -333,7 +348,6 @@ impl Scene {
         queue: &wgpu::Queue,
         region: &PreparedIrradianceRegion,
     ) -> Result<(), SceneError> {
-        self.edited();
         let placement = self
             .irradiance_cells
             .placement
@@ -375,6 +389,7 @@ impl Scene {
                 },
             );
         }
+        self.edited();
         Ok(())
     }
 }

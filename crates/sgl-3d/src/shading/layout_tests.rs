@@ -918,6 +918,7 @@ fn rust_mirrors_match_wgsl_layouts() {
                 dynamic_gi_cascades,
                 dynamic_gi_cascade_count,
                 irradiance_volume_origin,
+                irradiance_volume_step,
                 irradiance_volume_cell_size,
                 irradiance_volume_cells,
                 previous_elapsed_seconds,
@@ -1119,6 +1120,10 @@ fn rust_mirrors_match_wgsl_layouts() {
         ("FRAME_IRRADIANCE_VOLUME", FRAME_IRRADIANCE_VOLUME),
         ("FRAME_BACKDROP_SKY", FRAME_BACKDROP_SKY),
         ("FRAME_SOFT_SHADOW_FILTER", FRAME_SOFT_SHADOW_FILTER),
+        (
+            "FRAME_IRRADIANCE_VOLUME_BASELINE",
+            FRAME_IRRADIANCE_VOLUME_BASELINE,
+        ),
         ("MATERIAL_UNLIT", super::material::MATERIAL_UNLIT),
         (
             "MATERIAL_DOUBLE_SIDED",

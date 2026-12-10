@@ -466,6 +466,10 @@ fn probe_hit_light_reflecting(s:Surface,reflectance:SurfaceReflectance,list:Clus
   let visible=scene_segment_visible(origin,ray,PROBE_HIT_T_MIN,distance,sides);
   visibility=shadow_opacity_visibility(select(0.,1.,visible),opacity);
  }
+ if pick.directional && visibility>0. {
+  let hit_geom_normal=select(s.geometry_normal,-s.geometry_normal,dot(s.normal,pick.direction)<=0.);
+  visibility*=irradiance_volume_sun_visibility(origin,hit_geom_normal,pick.direction);
+ }
  // One visibility scales the light's front and transmitted lobes alike,
  // as its one ray saw both.
  return pick.light*(visibility*(total/pick.weight));

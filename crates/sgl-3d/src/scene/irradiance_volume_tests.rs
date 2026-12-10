@@ -18,8 +18,9 @@ use crate::settings::{self, DynamicGiQuality, Settings};
 use crate::shading::gbuffer;
 use crate::static_lighting::AmbientCube;
 use crate::{
-    Backdrop, Camera, DynamicGiVolume, EnvironmentId, FrameInput, HemisphereLight, InstanceState,
-    IrradianceCell, IrradianceVolume, Mobility, Scene, SceneError, test_support,
+    Backdrop, Camera, DirectionalLight, DynamicGiVolume, EnvironmentId, FrameInput,
+    HemisphereLight, InstanceState, IrradianceCell, IrradianceVolume, IrradianceVolumeRole,
+    Mobility, Scene, SceneError, test_support,
 };
 use glam::{Mat4, Vec3};
 
@@ -303,6 +304,7 @@ fn a_uniform_field_blends_the_faces_a_normal_points_to_by_its_squared_components
         origin: Vec3::new(-2., -1., -3.),
         cell_size: Vec3::ONE,
         cells: [4, 3, 6],
+        ..IrradianceVolume::DEFAULT
     };
     scene
         .set_irradiance_volume(&device, &queue, Some(volume))
@@ -369,6 +371,7 @@ fn a_region_write_changes_its_cells_and_no_others() {
         origin: Vec3::new(10., -2., 10.),
         cell_size: Vec3::ONE,
         cells: [6, 4, 6],
+        ..IrradianceVolume::DEFAULT
     };
     scene
         .set_irradiance_volume(&device, &queue, Some(volume))
@@ -420,6 +423,7 @@ fn a_face_reads_the_cell_before_it_along_its_geometry_normal() {
         origin: Vec3::ZERO,
         cell_size: Vec3::ONE,
         cells: [1, 2, 1],
+        ..IrradianceVolume::DEFAULT
     };
     scene
         .set_irradiance_volume(&device, &queue, Some(volume))
@@ -454,6 +458,7 @@ const WORLD: IrradianceVolume = IrradianceVolume {
     origin: Vec3::new(-4., 0., -4.),
     cell_size: Vec3::splat(2.),
     cells: [4, 3, 4],
+    ..IrradianceVolume::DEFAULT
 };
 
 fn world_light([x, y, z]: [i64; 3]) -> f32 {
@@ -583,6 +588,7 @@ fn a_scroll_across_several_stripes_keeps_every_cell_that_stays() {
             origin: along * -20.,
             cell_size: Vec3::ONE,
             cells,
+            ..IrradianceVolume::DEFAULT
         };
         scene.set_irradiance_volume(&device, &queue, None).unwrap();
         scene
@@ -685,6 +691,7 @@ fn the_share_fades_over_the_cell_past_each_face() {
         origin: Vec3::ZERO,
         cell_size: Vec3::splat(2.),
         cells: [4, 4, 4],
+        ..IrradianceVolume::DEFAULT
     };
     scene
         .set_irradiance_volume(&device, &queue, Some(volume))
@@ -790,6 +797,7 @@ fn the_volume_lights_receivers_below_charts_and_above_dynamic_gi_and_ambient_cub
         origin: Vec3::splat(-3.),
         cell_size: Vec3::ONE,
         cells: [3, 6, 6],
+        ..IrradianceVolume::DEFAULT
     };
     scene
         .set_irradiance_volume(&device, &queue, Some(volume))
@@ -905,6 +913,7 @@ const ROW: IrradianceVolume = IrradianceVolume {
     origin: Vec3::ZERO,
     cell_size: Vec3::ONE,
     cells: [3, 1, 1],
+    ..IrradianceVolume::DEFAULT
 };
 
 fn add_row(gpu: Gpu, scene: &mut Scene) -> [Vec3; 4] {
@@ -1172,6 +1181,7 @@ fn completion_occludes_the_skys_specular_by_the_visibility_the_opaque_pass_recor
                 origin: Vec3::splat(-8.),
                 cell_size: Vec3::ONE,
                 cells: [16, 16, 4],
+                ..IrradianceVolume::DEFAULT
             };
             scene
                 .set_irradiance_volume(&device, &queue, Some(placement))
@@ -1364,6 +1374,7 @@ fn the_scene_refuses_what_it_cannot_hold_and_changes_nothing() {
         origin: Vec3::ZERO,
         cell_size: Vec3::ONE,
         cells: [2, 2, 2],
+        ..IrradianceVolume::DEFAULT
     };
     let limit = device.limits().max_texture_dimension_3d;
     for cells in [[limit, 1, 1], [1, limit / 2, 1], [1, 1, limit / 3]] {
@@ -1390,6 +1401,22 @@ fn the_scene_refuses_what_it_cannot_hold_and_changes_nothing() {
         },
         IrradianceVolume {
             cells: [2, 0, 2],
+            ..volume
+        },
+        IrradianceVolume {
+            step: f32::NAN,
+            ..volume
+        },
+        IrradianceVolume {
+            step: f32::INFINITY,
+            ..volume
+        },
+        IrradianceVolume {
+            step: -0.01,
+            ..volume
+        },
+        IrradianceVolume {
+            step: 1.01,
             ..volume
         },
     ] {
@@ -1467,5 +1494,304 @@ fn the_scene_refuses_what_it_cannot_hold_and_changes_nothing() {
     assert!(
         answers.iter().all(|answer| *answer == [1., 1., 1.]),
         "a refused write changed a cell: {answers:?}"
+    );
+}
+
+#[test]
+fn same_lattice_install_updates_role_and_step_in_place_keeping_cells() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let (mut renderer, mut scene) = fixture((&device, &queue));
+    let base = IrradianceVolume {
+        origin: Vec3::ZERO,
+        cell_size: Vec3::ONE,
+        cells: [3, 1, 1],
+        ..IrradianceVolume::DEFAULT
+    };
+    scene
+        .set_irradiance_volume(&device, &queue, Some(base))
+        .unwrap();
+    fill(&queue, &mut scene, base, |[x, _, _]| {
+        cell((x + 1) as f32 * 0.25, 0.5)
+    });
+    let resources_before = scene.resources;
+    let edits_before = scene.edits;
+
+    // Identical re-install changes neither resources nor scene edits.
+    scene
+        .set_irradiance_volume(&device, &queue, Some(base))
+        .unwrap();
+    assert_eq!(scene.resources, resources_before);
+    assert_eq!(scene.edits, edits_before);
+
+    // Zero-shift role + step update keeps the 3D texture and existing cells.
+    let updated = IrradianceVolume {
+        role: IrradianceVolumeRole::Baseline,
+        step: 0.5,
+        ..base
+    };
+    scene
+        .set_irradiance_volume(&device, &queue, Some(updated))
+        .unwrap();
+    assert_eq!(scene.irradiance_volume(), Some(updated));
+    assert_eq!(scene.resources, resources_before, "no texture reallocation");
+    assert_ne!(scene.edits, edits_before);
+    let edits_after_update = scene.edits;
+    let answers = floors(
+        (&device, &queue),
+        (&mut renderer, &mut scene),
+        updated,
+        &[[0, 0, 0], [1, 0, 0], [2, 0, 0]],
+    );
+    for (i, expected) in [0.25, 0.5, 0.75].into_iter().enumerate() {
+        assert!(
+            (answers[i][0] - expected).abs() < 1e-3,
+            "cell {i} lost on in-place role/step update: {:?}",
+            answers[i]
+        );
+    }
+
+    // Nonzero-shift scroll also updates role and step in place without reallocating.
+    let scrolled = IrradianceVolume {
+        origin: Vec3::new(1., 0., 0.),
+        role: IrradianceVolumeRole::Override,
+        step: 0.25,
+        ..updated
+    };
+    scene
+        .set_irradiance_volume(&device, &queue, Some(scrolled))
+        .unwrap();
+    assert_eq!(scene.irradiance_volume(), Some(scrolled));
+    assert_eq!(scene.resources, resources_before, "scroll keeps texture");
+    assert_ne!(scene.edits, edits_after_update);
+    let scrolled_answers = floors(
+        (&device, &queue),
+        (&mut renderer, &mut scene),
+        scrolled,
+        &[[0, 0, 0], [1, 0, 0], [2, 0, 0]],
+    );
+    assert!((scrolled_answers[0][0] - 0.5).abs() < 1e-3);
+    assert!((scrolled_answers[1][0] - 0.75).abs() < 1e-3);
+    assert!(scrolled_answers[2][0].abs() < 1e-3);
+}
+
+#[test]
+fn plateau_stepping_is_bit_identical_at_zero_and_flattens_monotonically() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let (mut renderer, mut scene) = fixture((&device, &queue));
+    let base = IrradianceVolume {
+        origin: Vec3::ZERO,
+        cell_size: Vec3::ONE,
+        cells: [2, 1, 1],
+        ..IrradianceVolume::DEFAULT
+    };
+    scene
+        .set_irradiance_volume(&device, &queue, Some(base))
+        .unwrap();
+    fill(&queue, &mut scene, base, |[x, _, _]| {
+        cell(x as f32, x as f32)
+    });
+    let frame = input();
+    // Sample along X across cell 0 (0.5..1.0) and cell 1 (1.0..1.5), geometry_normal = +Y
+    // at y = 0 so +0.5*Y lands at y = 0.5 (cell centre along Y).
+    let xs = [0.5_f32, 0.65, 0.8, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5];
+    let queries: Vec<_> = xs
+        .iter()
+        .map(|&x| (Vec3::new(x, 0., 0.5), Vec3::Y, Vec3::Y))
+        .collect();
+
+    let steps = [0.0_f32, 0.1, 0.25, 0.5, 0.75, 1.0];
+    let mut rows: Vec<Vec<[f32; 3]>> = Vec::with_capacity(steps.len());
+    for &step in &steps {
+        scene
+            .set_irradiance_volume(&device, &queue, Some(IrradianceVolume { step, ..base }))
+            .unwrap();
+        rows.push(field(
+            (&device, &queue),
+            (&mut renderer, &mut scene),
+            &frame,
+            &queries,
+        ));
+    }
+
+    // At step == 0.0, hardware trilinear linearly interpolates between 0.0 at x=0.5 and 1.0 at x=1.5.
+    for (i, &x) in xs.iter().enumerate() {
+        let trilinear = x - 0.5;
+        assert!(
+            (rows[0][i][0] - trilinear).abs() < 1e-2,
+            "step=0 at x={x}: got {}, expected trilinear {trilinear}",
+            rows[0][i][0]
+        );
+    }
+
+    // Exact cell centres stay 0.0 and 1.0 for every step.
+    for (s_idx, &step) in steps.iter().enumerate() {
+        assert_eq!(
+            rows[s_idx][0][0].to_bits(),
+            rows[0][0][0].to_bits(),
+            "x=0.5 step={step}"
+        );
+        assert_eq!(
+            rows[s_idx][8][0].to_bits(),
+            rows[0][8][0].to_bits(),
+            "x=1.5 step={step}"
+        );
+    }
+
+    // Monotonic plateau flattening: inside cell 0 (x < 1.0) values decrease monotonically toward 0.0,
+    // inside cell 1 (x > 1.0) values increase monotonically toward 1.0.
+    for s_idx in 1..steps.len() {
+        for i in 1..4 {
+            assert!(
+                rows[s_idx][i][0] <= rows[s_idx - 1][i][0] + 1e-6,
+                "cell 0 x={} not monotonic between step={} ({}) and step={} ({})",
+                xs[i],
+                steps[s_idx - 1],
+                rows[s_idx - 1][i][0],
+                steps[s_idx],
+                rows[s_idx][i][0]
+            );
+        }
+        for i in 5..8 {
+            assert!(
+                rows[s_idx][i][0] >= rows[s_idx - 1][i][0] - 1e-6,
+                "cell 1 x={} not monotonic between step={} ({}) and step={} ({})",
+                xs[i],
+                steps[s_idx - 1],
+                rows[s_idx - 1][i][0],
+                steps[s_idx],
+                rows[s_idx][i][0]
+            );
+        }
+    }
+
+    // At step == 1.0, sharp cell-edge plateaus hold exact 0.0 on cell 0 and exact 1.0 on cell 1.
+    let sharp = rows.last().unwrap();
+    for i in 0..4 {
+        assert!(
+            sharp[i][0] < 1e-4,
+            "step=1 cell 0 x={}: {}",
+            xs[i],
+            sharp[i][0]
+        );
+    }
+    for i in 5..9 {
+        assert!(
+            (sharp[i][0] - 1.).abs() < 1e-4,
+            "step=1 cell 1 x={}: {}",
+            xs[i],
+            sharp[i][0]
+        );
+    }
+}
+
+#[test]
+fn baseline_gates_directional_sunlight_by_sky_visibility() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let (mut renderer, mut scene) = fixture((&device, &queue));
+    let base = IrradianceVolume {
+        origin: Vec3::ZERO,
+        cell_size: Vec3::ONE,
+        cells: [3, 1, 1],
+        role: IrradianceVolumeRole::Override,
+        step: 1.,
+    };
+    scene
+        .set_irradiance_volume(&device, &queue, Some(base))
+        .unwrap();
+    let vis = [0.0_f32, 0.075, 1.0];
+    fill(&queue, &mut scene, base, |[x, _, _]| {
+        cell(0., vis[x as usize])
+    });
+
+    let mut frame = input();
+    frame.directional_lights[0] = Some(DirectionalLight {
+        direction: Vec3::NEG_Y,
+        color: [1.; 3],
+        illuminance: 4.,
+        ..DirectionalLight::default()
+    });
+    let settings = settings();
+    let points = [
+        floor_of(base, [0, 0, 0]),
+        floor_of(base, [1, 0, 0]),
+        floor_of(base, [2, 0, 0]),
+        Vec3::new(10., 0., 0.5), // outside volume
+    ];
+    let statements = format!(
+        r#" let points=array<vec3<f32>,4>({});
+ for (var i=0u;i<4u;i++) {{
+  let s=fixture_surface(points[i],vec3(0.,1.,0.),false,1.);
+  let shaded=fixture_shaded(s,SHADOW_RECEIVER_CAMERA,false);
+  output[i]=vec4(shaded.color,0.);
+ }}"#,
+        vec3s(points),
+    );
+
+    // Override does not gate directional sunlight.
+    let override_out = observe(
+        (&device, &queue),
+        (&mut renderer, &mut scene),
+        &frame,
+        &settings,
+        &statements,
+        4,
+    );
+    let full_sun = override_out[3][0];
+    assert!(
+        full_sun > 0.4,
+        "unoccluded sun should be bright: {full_sun}"
+    );
+    for (i, row) in override_out.iter().enumerate() {
+        assert!(
+            (row[0] - full_sun).abs() < 1e-4,
+            "Override cell {i} gated sun unexpectedly: {} vs {full_sun}",
+            row[0]
+        );
+    }
+
+    // Baseline gates directional sunlight by smoothstep(0, 0.15, sky_visibility) inside the volume.
+    scene
+        .set_irradiance_volume(
+            &device,
+            &queue,
+            Some(IrradianceVolume {
+                role: IrradianceVolumeRole::Baseline,
+                ..base
+            }),
+        )
+        .unwrap();
+    let baseline_out = observe(
+        (&device, &queue),
+        (&mut renderer, &mut scene),
+        &frame,
+        &settings,
+        &statements,
+        4,
+    );
+    assert!(
+        baseline_out[0][0] < 1e-5,
+        "sky_visibility=0 must block directional sun: {}",
+        baseline_out[0][0]
+    );
+    assert!(
+        (baseline_out[1][0] / full_sun - 0.5).abs() < 0.02,
+        "sky_visibility=0.075 must halve directional sun: {} / {full_sun}",
+        baseline_out[1][0]
+    );
+    assert!(
+        (baseline_out[2][0] - full_sun).abs() < 1e-4,
+        "sky_visibility=1 must preserve directional sun: {} vs {full_sun}",
+        baseline_out[2][0]
+    );
+    assert!(
+        (baseline_out[3][0] - full_sun).abs() < 1e-4,
+        "outside volume must preserve directional sun: {} vs {full_sun}",
+        baseline_out[3][0]
     );
 }

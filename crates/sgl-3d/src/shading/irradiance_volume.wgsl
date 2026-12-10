@@ -30,8 +30,11 @@ fn irradiance_volume_light(position:vec3<f32>,geometry_normal:vec3<f32>,N:vec3<f
  }
  let resolution=vec3<f32>(frame.irradiance_volume_cells);
  // The position in cells from the volume's least corner, half a cell along
- // the geometry normal.
- let cells=(position-frame.irradiance_volume_origin)/frame.irradiance_volume_cell_size+normalize(geometry_normal)*.5;
+ // the geometry normal when nonzero (DDGI probe ray misses pass vec3(0.)).
+ var cells=(position-frame.irradiance_volume_origin)/frame.irradiance_volume_cell_size;
+ if dot(geometry_normal,geometry_normal)>0. {
+  cells+=normalize(geometry_normal)*.5;
+ }
  light.share=volume_share(cells,resolution);
  if light.share<=0. {
   return light;
@@ -39,7 +42,19 @@ fn irradiance_volume_light(position:vec3<f32>,geometry_normal:vec3<f32>,N:vec3<f
  let atlas_resolution=resolution*vec3(1.,2.,3.);
  // Make sure to clamp to the edges to avoid texture bleed.
  let stp=clamp(cells,vec3(.5),resolution-vec3(.5));
- let uvw=stp/atlas_resolution;
+ var filtered_stp=stp;
+ if frame.irradiance_volume_step>0. {
+  let s=min(frame.irradiance_volume_step,1.);
+  let u=stp-vec3(.5);
+  let f=fract(u);
+  let w=.5*(1.-s);
+  var edged=step(vec3(.5),f);
+  if w>1e-4 {
+   edged=smoothstep(vec3(.5-w),vec3(.5+w),f);
+  }
+  filtered_stp=floor(u)+mix(f,edged,min(s*4.,1.))+vec3(.5);
+ }
+ let uvw=filtered_stp/atlas_resolution;
  // The bottom half of each cube slice is the negative part, so choose it if
  // applicable on each slice.
  let neg_offset=select(vec3(0.),vec3(.5),N<vec3(0.));
@@ -54,4 +69,17 @@ fn irradiance_volume_light(position:vec3<f32>,geometry_normal:vec3<f32>,N:vec3<f
  light.light=blended.rgb;
  light.sky_visibility=1.-blended.a;
  return light;
+}
+// Sky-visibility horizon below which a Baseline irradiance volume smoothly
+// blocks directional sunlight (D-188).
+const IRRADIANCE_VOLUME_SUN_SKY_HORIZON:f32=.15;
+fn irradiance_volume_sun_visibility(position:vec3<f32>,geometry_normal:vec3<f32>,toward_light:vec3<f32>)->f32 {
+ if (frame.flags&FRAME_IRRADIANCE_VOLUME_BASELINE)==0u {
+  return 1.;
+ }
+ let field=irradiance_volume_light(position,geometry_normal,toward_light);
+ if field.share<=0. {
+  return 1.;
+ }
+ return mix(1.,smoothstep(0.,IRRADIANCE_VOLUME_SUN_SKY_HORIZON,field.sky_visibility),field.share);
 }

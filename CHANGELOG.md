@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `IrradianceVolume` and `IrradianceVolumeRole` (#1072, [D-188](specs/decisions.md)): adds `IrradianceVolumeRole::{Override, Baseline}` (default `Override`) and `IrradianceVolume::{role, step, DEFAULT}` (`step` finite in `0.0..=1.0` for plateau cell stepping, `0.0` bit-identical to trilinear); `Baseline` places the volume beneath dynamic GI cascades (flooring diffuse GI at the volume's light, capping sky visibility, handing over outside cascades and in occluded probe cells across inline and deferred GI, and sky-gating directional lights and escaped DDGI probe rays). Add `..IrradianceVolume::DEFAULT` to `IrradianceVolume` struct literals.
+
 ## 0.17.0 — 2026-12-10
 
 Move every SGL crate to `0.17.0` together and commit the updated `Cargo.lock`.

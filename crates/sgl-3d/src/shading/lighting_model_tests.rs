@@ -611,6 +611,7 @@ fn one_rule_for_every_indirect_source() {
         origin: Vec3::new(-2., -2., 8.),
         cell_size: Vec3::splat(1.),
         cells: [4, 4, 4],
+        ..IrradianceVolume::DEFAULT
     };
     scene
         .set_irradiance_volume(&device, &queue, Some(volume))

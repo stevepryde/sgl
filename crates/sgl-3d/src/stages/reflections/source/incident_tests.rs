@@ -106,6 +106,7 @@ fn incident_environment_is_complete_without_doubling_primary() {
                 composition: true,
                 deferred_gi: false,
                 capture_light: false,
+                baked_lighting: false,
             },
         );
         let output = ReflectionSource::target(&device, size, "complete opaque beauty");

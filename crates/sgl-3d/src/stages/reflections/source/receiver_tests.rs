@@ -114,6 +114,7 @@ fn opaque_surfaces_under_a_receiver_keep_their_environment_specular_once() {
             composition: true,
             deferred_gi: false,
             capture_light: false,
+            baked_lighting: false,
         },
     );
     let output = ReflectionSource::target(&device, size, "complete opaque beauty");

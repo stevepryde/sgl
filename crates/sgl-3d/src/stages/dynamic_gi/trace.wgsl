@@ -137,7 +137,12 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
  let nearest=scene_ray_walks;
  if raw.intersection.x==0u {
   if !fixed {
-   ray.radiance=sample_environment(direction,0.)+pbr_hemisphere_radiance(direction,frame.hemisphere_sky_color,frame.hemisphere_ground_color,frame.hemisphere_intensity);
+   var miss=sample_environment(direction,0.)+pbr_hemisphere_radiance(direction,frame.hemisphere_sky_color,frame.hemisphere_ground_color,frame.hemisphere_intensity);
+   if (frame.flags&FRAME_IRRADIANCE_VOLUME_BASELINE)!=0u {
+    let probe_field=irradiance_volume_light(probe_pos,vec3(0.),direction);
+    miss=miss*mix(1.,probe_field.sky_visibility,probe_field.share)+probe_field.light*probe_field.share;
+   }
+   ray.radiance=miss;
   }
  } else {
   let hit=scene_decode_hit(raw,probe_pos,direction);

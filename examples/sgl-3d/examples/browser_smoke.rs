@@ -794,6 +794,7 @@ fn add_content(
         origin: Vec3::new(-4., 0., -4.),
         cell_size: Vec3::ONE,
         cells: [4, 2, 8],
+        ..IrradianceVolume::DEFAULT
     };
     scene
         .set_irradiance_volume(device, queue, Some(field))

@@ -688,10 +688,16 @@ fn directional_light_sample(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_n
  var shadow=0.;
  if light_faces(normal,coat_normal,l,disc) {
   shadow=directional_light_shadow(index,position,geometry_normal,context.pixel,context.receiver,true);
+  if shadow>0. {
+   shadow*=irradiance_volume_sun_visibility(position,geometry_normal,l);
+  }
  }
  var transmitted=0.;
  if transmits && dot(normal,l)<0. {
   transmitted=directional_light_shadow(index,back,-geometry_normal,context.pixel,context.receiver,false);
+  if transmitted>0. {
+   transmitted*=irradiance_volume_sun_visibility(back,-geometry_normal,l);
+  }
  }
  return LightSample(l,radiance,shadow,transmitted,1.,NO_RECT_LIGHT,disc);
 }
@@ -744,37 +750,67 @@ fn surface_indirect_diffuse(s:Surface,normal:vec3<f32>,probe_hit:bool,deferred:b
  if source==BAKED_LIGHTMAP || source==BAKED_ATLAS {
   return indirect;
  }
+ let baseline=(frame.flags&FRAME_IRRADIANCE_VOLUME_BASELINE)!=0u;
+ // Under Baseline, deferred camera pixels leave both dynamic GI and the
+ // irradiance volume to source completion without sampling the 3D texture here.
+ if deferred && baseline && source==BAKED_NONE && !s.moving && !s.coat_normal_mapped {
+  return IndirectDiffuse(vec3(0.),vec3(0.),vec4(0.),0.,1.,true);
+ }
  // The irradiance volume steps half a cell along the geometry normal.
  let field=irradiance_volume_light(s.position,s.geometry_normal,normal);
- let rest=1.-field.share;
- // A moving receiver weighs dormant probes and may take its ambient cube,
- // and a clearcoat normal map replaces the G-buffer's geometry normal slot
- // with the coat's mapped normal, which the resolve does not see: each keeps
- // its own sample.
- if deferred && field.share<=0. && source==BAKED_NONE && !s.moving && !s.coat_normal_mapped {
-  indirect.baked=vec3(0.);
-  indirect.ambient=0.;
-  indirect.deferred=true;
+ if !baseline {
+  let rest=1.-field.share;
+  // A moving receiver weighs dormant probes and may take its ambient cube,
+  // and a clearcoat normal map replaces the G-buffer's geometry normal slot
+  // with the coat's mapped normal, which the resolve does not see: each keeps
+  // its own sample.
+  if deferred && field.share<=0. && source==BAKED_NONE && !s.moving && !s.coat_normal_mapped {
+   indirect.baked=vec3(0.);
+   indirect.ambient=0.;
+   indirect.deferred=true;
+   return indirect;
+  }
+  var dynamic_gi=VolumeLight(vec3(0.),1.,0.);
+  if rest>0. {
+   if !probe_hit && dot(normal,s.normal)>=0. {
+    let sky=specular_dominant_sky_direction(normal,s.coat_normal,s.geometry_normal,s.view,s.roughness,s.coat,s.coat_roughness,s.anisotropy);
+    dynamic_gi=dynamic_gi_irradiance_sky(s.position,s.geometry_normal,normal,sky.xyz,sky.w,s.view,s.viewer,false,s.moving);
+   } else {
+    dynamic_gi=dynamic_gi_irradiance(s.position,s.geometry_normal,normal,s.view,s.viewer,probe_hit,s.moving);
+   }
+   dynamic_gi.share*=rest;
+  }
+  let fallback=rest-dynamic_gi.share;
+  indirect.baked=baked*fallback;
+  indirect.field=field.light*field.share;
+  indirect.dynamic_gi=vec4(dynamic_gi.light,dynamic_gi.share);
+  indirect.ambient=field.sky_visibility*field.share+fallback;
+  // Clamped: the sum of the three shares can round one ulp below 1 under open
+  // sky, which occlusion_environment's full-visibility early-out must still take.
+  indirect.sky_visibility=min(field.sky_visibility*field.share+dynamic_gi.sky_visibility*dynamic_gi.share+fallback,1.);
   return indirect;
  }
  var dynamic_gi=VolumeLight(vec3(0.),1.,0.);
- if rest>0. {
-  if !probe_hit && dot(normal,s.normal)>=0. {
-   let sky=specular_dominant_sky_direction(normal,s.coat_normal,s.geometry_normal,s.view,s.roughness,s.coat,s.coat_roughness,s.anisotropy);
-   dynamic_gi=dynamic_gi_irradiance_sky(s.position,s.geometry_normal,normal,sky.xyz,sky.w,s.view,s.viewer,false,s.moving);
-  } else {
-   dynamic_gi=dynamic_gi_irradiance(s.position,s.geometry_normal,normal,s.view,s.viewer,probe_hit,s.moving);
-  }
-  dynamic_gi.share*=rest;
+ if !probe_hit && dot(normal,s.normal)>=0. {
+  let sky=specular_dominant_sky_direction(normal,s.coat_normal,s.geometry_normal,s.view,s.roughness,s.coat,s.coat_roughness,s.anisotropy);
+  dynamic_gi=dynamic_gi_irradiance_sky(s.position,s.geometry_normal,normal,sky.xyz,sky.w,s.view,s.viewer,false,s.moving);
+ } else {
+  dynamic_gi=dynamic_gi_irradiance(s.position,s.geometry_normal,normal,s.view,s.viewer,probe_hit,s.moving);
  }
- let fallback=rest-dynamic_gi.share;
+ let s_gi=dynamic_gi.share;
+ let after_gi=1.-s_gi;
+ let s_field=after_gi*field.share;
+ let fallback=after_gi*(1.-field.share);
+ let floor_light=field.light*field.share;
+ let sky_cap=mix(1.,field.sky_visibility,field.share);
+ let bounced_gi=select(dynamic_gi.light,dynamic_gi.light*DYNAMIC_GI_BOUNCE,probe_hit);
+ let gi_clamped=max(bounced_gi,floor_light);
+ let gi_sky=min(dynamic_gi.sky_visibility,sky_cap);
  indirect.baked=baked*fallback;
- indirect.field=field.light*field.share;
- indirect.dynamic_gi=vec4(dynamic_gi.light,dynamic_gi.share);
- indirect.ambient=field.sky_visibility*field.share+fallback;
- // Clamped: the sum of the three shares can round one ulp below 1 under open
- // sky, which occlusion_environment's full-visibility early-out must still take.
- indirect.sky_visibility=min(field.sky_visibility*field.share+dynamic_gi.sky_visibility*dynamic_gi.share+fallback,1.);
+ indirect.field=field.light*s_field;
+ indirect.dynamic_gi=vec4(gi_clamped,s_gi);
+ indirect.ambient=field.sky_visibility*s_field+fallback;
+ indirect.sky_visibility=min(gi_sky*s_gi+field.sky_visibility*s_field+fallback,1.);
  return indirect;
 }
 // The share of the dynamic GI volume's last frame a probe hit reflects
@@ -808,7 +844,8 @@ fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,probe_hit:bool
  let under_coat=select(1.-coat_fresnel,1.,probe_hit);
  let fallback=frame_ambient(normal,s.environment_scale)*(indirect.ambient*under_coat);
  let dynamic_gi=indirect.dynamic_gi;
- let bounce=select(1.,DYNAMIC_GI_BOUNCE,probe_hit);
+ let baseline=(frame.flags&FRAME_IRRADIANCE_VOLUME_BASELINE)!=0u;
+ let bounce=select(1.,DYNAMIC_GI_BOUNCE,probe_hit && !baseline);
  let volumes=(indirect.field+dynamic_gi.rgb*dynamic_gi.a*bounce)*under_coat;
  return SurfaceIrradiance(fallback+volumes,indirect.baked*under_coat,indirect.sky_visibility,indirect.deferred);
 }
