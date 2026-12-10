@@ -587,20 +587,56 @@ impl Scene {
         let options = PreparedModelOptions {
             ray_data: self.ray_data(),
         };
-        let mut added = Vec::with_capacity(models.len());
-        for meshes in models {
-            let meshes = meshes
+        let model_meshes: Vec<Vec<ModelMesh>> = models
+            .into_iter()
+            .map(|meshes| {
+                meshes
+                    .into_iter()
+                    .map(|mesh| ModelMesh {
+                        vertices: mesh.vertices,
+                        indices: mesh.indices,
+                        material: materials[mesh.material],
+                        deformation: mesh.deformation,
+                    })
+                    .collect()
+            })
+            .collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        let prepared: Result<Vec<PreparedModel>, SceneError> = if model_meshes.len() >= 2 {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = model_meshes
+                    .into_iter()
+                    .map(|meshes| scope.spawn(move || PreparedModel::with_options(meshes, options)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                    .collect()
+            })
+        } else {
+            model_meshes
                 .into_iter()
-                .map(|mesh| ModelMesh {
-                    vertices: mesh.vertices,
-                    indices: mesh.indices,
-                    material: materials[mesh.material],
-                    deformation: mesh.deformation,
-                })
-                .collect();
-            match PreparedModel::with_options(meshes, options)
-                .and_then(|model| self.add_model(device, queue, model))
-            {
+                .map(|meshes| PreparedModel::with_options(meshes, options))
+                .collect()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let prepared: Result<Vec<PreparedModel>, SceneError> = model_meshes
+            .into_iter()
+            .map(|meshes| PreparedModel::with_options(meshes, options))
+            .collect();
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                for &material in &materials {
+                    self.remove_material(material)
+                        .expect("a material just added has no users");
+                }
+                return Err(error);
+            }
+        };
+        let mut added = Vec::with_capacity(prepared.len());
+        for model in prepared {
+            match self.add_model(device, queue, model) {
                 Ok(model) => added.push(model),
                 Err(error) => {
                     for &model in &added {

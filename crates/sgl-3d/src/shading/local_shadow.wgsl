@@ -125,7 +125,7 @@ fn local_shadow_pixel(pixel:vec2<f32>,receiver:u32)->LocalShadowPixel {
  let map_size=vec2<f32>(size);
  let inv_map_size=1./map_size;
  var rotation=mat2x2(1.,0.,0.,1.);
- if shadow_filter(receiver)==SHADOW_FILTER_SOFT {
+ if soft_shadows_enabled && shadow_filter(receiver)==SHADOW_FILTER_SOFT {
   rotation=random_rotation_matrix(pixel);
  }
  return LocalShadowPixel(map_size,inv_map_size,size-1,LOCAL_SHADOW_BORDER*inv_map_size.x,rotation);
@@ -446,7 +446,7 @@ fn local_shadow_visibility(index:u32,light_position:vec3<f32>,light_radius:f32,r
  let shadow_filtering=shadow_filter(receiver);
  let soft_radius=light_radius*frame.shadow_softness;
  // Half a texel over the least, as a face's size is a whole number of them.
- let soft=shadow_filtering==SHADOW_FILTER_SOFT && soft_radius>0. && shadow.size*shadow_pixel.map_size.x>SOFT_SHADOW_LEAST_FACE_TEXELS+.5;
+ let soft=soft_shadows_enabled && shadow_filtering==SHADOW_FILTER_SOFT && soft_radius>0. && shadow.size*shadow_pixel.map_size.x>SOFT_SHADOW_LEAST_FACE_TEXELS+.5;
  var lookup:LocalShadowLookup;
  if shadow.kind==LOCAL_SHADOW_CUBE {
   // The texel size grows with the distance along the face's axis.

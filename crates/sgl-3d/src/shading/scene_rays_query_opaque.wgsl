@@ -18,6 +18,9 @@
 // proceed as one `intersection_query::next()` (`back/msl/ray.rs` 365–368,
 // 386–417), which finishes traversal for opaque geometry, so a proceed is
 // never looped on.
+// Under the baseline form a masked deforming instance is forced opaque in the
+// TLAS, so committed hits still run the alpha-mask texel test.
+const SCENE_HARDWARE_COMMITTED_MASKED:bool=true;
 fn scene_hardware_query(ray:SceneRay,t_min:f32,mask:u32,first_hit:bool,receiver:vec2<u32>,sides:u32,open_end:bool,steps:ptr<function,u32>)->RawSceneHit {
  var query:ray_query;
  let flags=RAY_FLAG_FORCE_OPAQUE|select(RAY_FLAG_NONE,RAY_FLAG_TERMINATE_ON_FIRST_HIT,first_hit);

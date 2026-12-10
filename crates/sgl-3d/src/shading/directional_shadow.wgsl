@@ -224,24 +224,43 @@ fn fetch_directional_shadow(light_id:u32,frag_position:vec3<f32>,surface_normal:
   }
  }
 
- if shadow_filtering==SHADOW_FILTER_SOFT && disc_radius>0. {
+ let steps=select(1u,2u,blend>0.0);
+ if soft_shadows_enabled && shadow_filtering==SHADOW_FILTER_SOFT && disc_radius>0. {
   let plane_normal=receiver_plane_normal(surface_normal,toward_light);
   let rotation=random_rotation_matrix(frag_coord_xy);
   let map_size_i=vec2<i32>(textureDimensions(directional_shadow_map));
   let map_size_f=vec2<f32>(map_size_i);
   let inv_map_size=1./map_size_f;
   let max_texel=map_size_i-1;
-  var shadow=sample_directional_cascade_soft(toward_light,cascade_index,frag_position,surface_normal,plane_normal,rotation,disc_radius,map_size_f,inv_map_size,max_texel);
+  var shadow=1.0;
+  var next_shadow=1.0;
+  for (var step=0u;step<steps;step++) {
+   let idx=select(cascade_index,next_cascade_index,step!=0u);
+   let s=sample_directional_cascade_soft(toward_light,idx,frag_position,surface_normal,plane_normal,rotation,disc_radius,map_size_f,inv_map_size,max_texel);
+   if step==0u {
+    shadow=s;
+   } else {
+    next_shadow=s;
+   }
+  }
   if blend>0.0 {
-   let next_shadow=sample_directional_cascade_soft(toward_light,next_cascade_index,frag_position,surface_normal,plane_normal,rotation,disc_radius,map_size_f,inv_map_size,max_texel);
    shadow=mix(shadow,next_shadow,blend);
   }
   return shadow;
  }
 
- var shadow=sample_directional_cascade_fixed(toward_light,cascade_index,frag_position,surface_normal,shadow_filtering);
+ var shadow=1.0;
+ var next_shadow=1.0;
+ for (var step=0u;step<steps;step++) {
+  let idx=select(cascade_index,next_cascade_index,step!=0u);
+  let s=sample_directional_cascade_fixed(toward_light,idx,frag_position,surface_normal,shadow_filtering);
+  if step==0u {
+   shadow=s;
+  } else {
+   next_shadow=s;
+  }
+ }
  if blend>0.0 {
-  let next_shadow=sample_directional_cascade_fixed(toward_light,next_cascade_index,frag_position,surface_normal,shadow_filtering);
   shadow=mix(shadow,next_shadow,blend);
  }
  return shadow;

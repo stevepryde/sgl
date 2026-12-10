@@ -772,12 +772,14 @@ fn surface_indirect_diffuse(s:Surface,normal:vec3<f32>,probe_hit:bool,deferred:b
   }
   var dynamic_gi=VolumeLight(vec3(0.),1.,0.);
   if rest>0. {
+   var sky_dir=normal;
+   var sky_alpha=1.;
    if !probe_hit && dot(normal,s.normal)>=0. {
     let sky=specular_dominant_sky_direction(normal,s.coat_normal,s.geometry_normal,s.view,s.roughness,s.coat,s.coat_roughness,s.anisotropy);
-    dynamic_gi=dynamic_gi_irradiance_sky(s.position,s.geometry_normal,normal,sky.xyz,sky.w,s.view,s.viewer,false,s.moving);
-   } else {
-    dynamic_gi=dynamic_gi_irradiance(s.position,s.geometry_normal,normal,s.view,s.viewer,probe_hit,s.moving);
+    sky_dir=sky.xyz;
+    sky_alpha=sky.w;
    }
+   dynamic_gi=dynamic_gi_irradiance_sky(s.position,s.geometry_normal,normal,sky_dir,sky_alpha,s.view,s.viewer,probe_hit,s.moving);
    dynamic_gi.share*=rest;
   }
   let fallback=rest-dynamic_gi.share;
@@ -974,11 +976,11 @@ fn shade_lit_reflecting(s:Surface,context:ShadeContext,reflectance:SurfaceReflec
   // The transmitted lobe takes each light's shadow at its own point; the
   // light's direction and fall-off are the surface's.
   let back=surface_transmitted_point(s);
-  if frame.directional_lights[0].illuminance>0. {
-   color+=surface_direct_light(s,reflectance,directional_light_sample(0u,s.position,n,coat_n,s.geometry_normal,context,transmits,back));
-  }
-  if frame.directional_lights[1].illuminance>0. {
-   color+=surface_direct_light(s,reflectance,directional_light_sample(1u,s.position,n,coat_n,s.geometry_normal,context,transmits,back));
+  let dir_count=select(select(0u,1u,frame.directional_lights[0].illuminance>0.),FRAME_DIRECTIONAL_LIGHTS,frame.directional_lights[1].illuminance>0.);
+  for (var dir_i=0u;dir_i<dir_count;dir_i++) {
+   if frame.directional_lights[dir_i].illuminance>0. {
+    color+=surface_direct_light(s,reflectance,directional_light_sample(dir_i,s.position,n,coat_n,s.geometry_normal,context,transmits,back));
+   }
   }
   // The scene lights that reach the surface: live ones, then baked ones
   // where no baked map already holds their light.

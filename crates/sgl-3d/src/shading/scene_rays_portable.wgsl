@@ -14,6 +14,10 @@ fn scene_trace_portable(ray:SceneRay,kinds:u32,any_hit:bool,receiver:vec2<u32>,s
  return scene_walk(ray,kinds,any_hit,receiver,sides,open_end,miss);
 }
 
+fn scene_trace(ray:SceneRay,kinds:u32,any_hit:bool,receiver:vec2<u32>,sides:u32,open_end:bool)->RawSceneHit {
+ return scene_trace_portable(ray,kinds,any_hit,receiver,sides,open_end);
+}
+
 // The nearest hit accepting `sides` (SCENE_SIDES_*).
 fn scene_trace_nearest(ray:SceneRay,sides:u32)->RawSceneHit {
  return scene_trace_portable(ray,SCENE_KINDS_ALL,false,vec2(0u),sides,false);

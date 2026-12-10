@@ -59,27 +59,39 @@ fn world_trace_ray(tracing:vec2<u32>)->WorldRay {
  output.direction_pdf=vec4(direction,ggx.w);
  let ray=SceneRay(vec4(p,.01),vec4(direction,world.range));
  let receiver_id=textureLoad(world_source_id,pixel,0).xy;
- var raw:RawSceneHit;
- if world_reach_all {
-  raw=scene_trace_nearest_except_receiver(ray,receiver_id);
- } else {
-  // Moving misses need no static traversal: probes/sky already supply fallback.
-  raw=scene_trace_moving_except_receiver(ray,receiver_id);
- }
- if raw.intersection.x==0u {
-  if world_reach_all {
-   let env_scale=gbuffer_environment_scale(textureLoad(world_anisotropy,world_clamped(pixel),0));
-   let sky=max(vec3(0.),collection_sky_radiance(environment_map,environment_sampler,direction,0.,frame.reflection_yaw,frame.reflection_intensity))*env_scale;
-   output.indirect=vec4(sky,1.);
-   output.length=world.range;
+ // One trace call site for both `All` (one nearest query) and `Moving`
+ // (nearest moving hit followed by static any-hit visibility to that hit), so
+ // the ray traversal and predicate are inlined once.
+ var raw=RawSceneHit(vec4(0u),vec4(0.));
+ let steps=select(2u,1u,world_reach_all);
+ for (var step=0u;step<steps;step++) {
+  var trace_ray=ray;
+  var kinds=select(SCENE_KIND_MOVING,SCENE_KINDS_ALL,world_reach_all);
+  var any_hit=false;
+  var open_end=false;
+  if step==1u {
+   // Under `Moving`, a static blocker before the closest moving hit leaves
+   // probes/sky in charge.
+   trace_ray=SceneRay(ray.origin,vec4(direction,raw.coords.x));
+   kinds=SCENE_KIND_STATIC;
+   any_hit=true;
+   open_end=true;
   }
-  return output;
- }
- // Under `Moving`, a static blocker before the closest moving hit leaves
- // probes/sky in charge.
- let segment=SceneRay(ray.origin,vec4(direction,raw.coords.x));
- if !world_reach_all && !scene_static_segment_visible_except_receiver(segment,receiver_id) {
-  return output;
+  let traced=scene_trace(trace_ray,kinds,any_hit,receiver_id,SCENE_SIDES_AS_RASTER,open_end);
+  if step==0u {
+   raw=traced;
+   if raw.intersection.x==0u {
+    if world_reach_all {
+     let env_scale=gbuffer_environment_scale(textureLoad(world_anisotropy,world_clamped(pixel),0));
+     let sky=max(vec3(0.),collection_sky_radiance(environment_map,environment_sampler,direction,0.,frame.reflection_yaw,frame.reflection_intensity))*env_scale;
+     output.indirect=vec4(sky,1.);
+     output.length=world.range;
+    }
+    return output;
+   }
+  } else if traced.intersection.x!=0u {
+   return output;
+  }
  }
  let hit=scene_decode_hit(raw,p,direction);
  output.indirect=vec4(shade_ray_hit(hit,-direction,SHADOW_RECEIVER_CAPTURE,vec3(0.),0.),1.);

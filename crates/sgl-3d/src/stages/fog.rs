@@ -40,7 +40,7 @@
 //! for the three otherwise.
 use crate::settings::FogQuality;
 use crate::view::bindings::FogVolume;
-use crate::view::compile::{Compiled, Creation, Creator};
+use crate::view::compile::{Compiled, Creation, Creator, SharedModule};
 use crate::view::compute_groups::ComputeGroups;
 use crate::view::frame::FrameContext;
 use layouts::Layouts;
@@ -217,17 +217,14 @@ pub(crate) fn froxels(quality: FogQuality, render: [u32; 2], largest: u32) -> [u
     [across(width / height), across(height / width), depth]
 }
 
-struct Pipelines {
-    /// The columns' reaches, then their bounds.
-    bounds: [wgpu::ComputePipeline; 2],
-    inject: wgpu::ComputePipeline,
-    /// Along x, then y.
-    filter: [wgpu::ComputePipeline; 2],
-    integrate: wgpu::ComputePipeline,
-}
-
 pub(crate) struct VolumetricFog {
-    pipelines: Compiled<Pipelines>,
+    shader: SharedModule,
+    /// The columns' reaches, then their bounds.
+    bounds: Compiled<[wgpu::ComputePipeline; 2]>,
+    inject: Compiled<wgpu::ComputePipeline>,
+    /// Along x, then y.
+    filter: Compiled<[wgpu::ComputePipeline; 2]>,
+    integrate: Compiled<wgpu::ComputePipeline>,
     /// The aerial volume the integration binds while aerial perspective is
     /// not in effect, which it then does not sample.
     no_aerial: wgpu::TextureView,
@@ -239,87 +236,32 @@ pub(crate) struct VolumetricFog {
     volumes: Volumes,
 }
 
-impl Pipelines {
-    fn new(
-        creator: &Creator<'_>,
-        lit: &wgpu::BindGroupLayout,
-        [
-            reach_layout,
-            spread_layout,
-            inject_layout,
-            filter_layout,
-            integrate_layout,
-        ]: [&wgpu::BindGroupLayout; 5],
-    ) -> Creation<Self> {
-        let device = creator.device();
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("volumetric fog"),
-            source: wgpu::ShaderSource::Wgsl(crate::shading::compose(&[&VOLUMETRIC_FOG]).into()),
+fn fog_pipeline(
+    creator: &Creator<'_>,
+    shader: &wgpu::ShaderModule,
+    label: &str,
+    layouts: &[Option<&wgpu::BindGroupLayout>],
+    entry: &str,
+    constants: &[(&str, f64)],
+) -> Creation<wgpu::ComputePipeline> {
+    let layout = creator
+        .device()
+        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: layouts,
+            immediate_size: 0,
         });
-        let pipeline = |label,
-                        layouts: &[Option<&wgpu::BindGroupLayout>],
-                        entry,
-                        constants: &[(&str, f64)]| {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(label),
-                bind_group_layouts: layouts,
-                immediate_size: 0,
-            });
-            creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants,
-                    ..Default::default()
-                },
-                cache: None,
-            })
-        };
-        let bounds = Creation::array([
-            pipeline(
-                "volumetric fog column reach",
-                &[None, Some(reach_layout)],
-                BOUND_COLUMNS_ENTRY,
-                &[],
-            ),
-            pipeline(
-                "volumetric fog column bounds",
-                &[None, Some(spread_layout)],
-                SPREAD_BOUNDS_ENTRY,
-                &[],
-            ),
-        ]);
-        let inject = pipeline(
-            "volumetric fog injection",
-            &[Some(lit), Some(inject_layout)],
-            INJECT_ENTRY,
-            &[],
-        );
-        let filter = Creation::array([0., 1.].map(|axis| {
-            pipeline(
-                "volumetric fog filter",
-                &[None, Some(filter_layout)],
-                FILTER_FROXELS_ENTRY,
-                &[("filter_axis", axis)],
-            )
-        }));
-        let integrate = pipeline(
-            "volumetric fog integration",
-            &[None, Some(integrate_layout)],
-            INTEGRATE_ENTRY,
-            &[],
-        );
-        bounds.zip(inject).zip(filter).zip(integrate).map(
-            move |(((bounds, inject), filter), integrate)| Self {
-                bounds,
-                inject,
-                filter,
-                integrate,
-            },
-        )
-    }
+    creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        module: shader,
+        entry_point: Some(entry),
+        compilation_options: wgpu::PipelineCompilationOptions {
+            constants,
+            ..Default::default()
+        },
+        cache: None,
+    })
 }
 
 impl VolumetricFog {
@@ -359,7 +301,13 @@ impl VolumetricFog {
             })
             .create_view(&Default::default());
         Self {
-            pipelines: Compiled::default(),
+            shader: SharedModule::new("volumetric fog", || {
+                crate::shading::compose(&[&VOLUMETRIC_FOG])
+            }),
+            bounds: Compiled::default(),
+            inject: Compiled::default(),
+            filter: Compiled::default(),
+            integrate: Compiled::default(),
             no_aerial,
             layouts,
             uniform,
@@ -477,30 +425,105 @@ impl VolumetricFog {
             return;
         };
         let aerial = aerial.filter(|_| layout.aerial_slices > 0);
-        let Some(pipelines) = self.pipelines.get(ctx.compiler, "volumetric fog", || {
-            let Layouts {
-                reach,
-                spread,
-                inject,
-                filter,
-                integrate,
-            } = &self.layouts;
-            let layouts = [
-                &ctx.bindings.lit.layout,
-                reach,
-                spread,
-                inject,
-                filter,
-                integrate,
-            ]
-            .map(Clone::clone);
-            move |creator: &Creator<'_>| {
-                let [lit, layouts @ ..] = &layouts;
-                Pipelines::new(creator, lit, layouts.each_ref())
-            }
-        }) else {
-            return;
+        // Request every pipeline needed by this frame without short-circuiting,
+        // so a planning pass queues all of them in one pass and lets them
+        // compile concurrently across threads.
+        let integrate_ready = self
+            .integrate
+            .get(ctx.compiler, "volumetric fog integration", || {
+                let shader = self.shader.clone();
+                let integrate_layout = self.layouts.integrate.clone();
+                move |creator: &Creator<'_>| {
+                    fog_pipeline(
+                        creator,
+                        shader.get(creator.device()),
+                        "volumetric fog integration",
+                        &[None, Some(&integrate_layout)],
+                        INTEGRATE_ENTRY,
+                        &[],
+                    )
+                }
+            })
+            .is_some();
+        let (bounds_ready, inject_ready, filter_ready) = if held.is_some() {
+            let bounds_ready = self
+                .bounds
+                .get(ctx.compiler, "volumetric fog bounds", || {
+                    let shader = self.shader.clone();
+                    let reach_layout = self.layouts.reach.clone();
+                    let spread_layout = self.layouts.spread.clone();
+                    move |creator: &Creator<'_>| {
+                        let shader = shader.get(creator.device());
+                        Creation::array([
+                            fog_pipeline(
+                                creator,
+                                shader,
+                                "volumetric fog column reach",
+                                &[None, Some(&reach_layout)],
+                                BOUND_COLUMNS_ENTRY,
+                                &[],
+                            ),
+                            fog_pipeline(
+                                creator,
+                                shader,
+                                "volumetric fog column bounds",
+                                &[None, Some(&spread_layout)],
+                                SPREAD_BOUNDS_ENTRY,
+                                &[],
+                            ),
+                        ])
+                    }
+                })
+                .is_some();
+            let inject_ready = self
+                .inject
+                .get(ctx.compiler, "volumetric fog", || {
+                    let shader = self.shader.clone();
+                    let lit = ctx.bindings.lit.layout.clone();
+                    let inject_layout = self.layouts.inject.clone();
+                    move |creator: &Creator<'_>| {
+                        fog_pipeline(
+                            creator,
+                            shader.get(creator.device()),
+                            "volumetric fog injection",
+                            &[Some(&lit), Some(&inject_layout)],
+                            INJECT_ENTRY,
+                            &[],
+                        )
+                    }
+                })
+                .is_some();
+            let filter_ready = if ctx.effective.fog_filter {
+                self.filter
+                    .get(ctx.compiler, "volumetric fog filter", || {
+                        let shader = self.shader.clone();
+                        let filter_layout = self.layouts.filter.clone();
+                        move |creator: &Creator<'_>| {
+                            let shader = shader.get(creator.device());
+                            Creation::array([0., 1.].map(|axis| {
+                                fog_pipeline(
+                                    creator,
+                                    shader,
+                                    "volumetric fog filter",
+                                    &[None, Some(&filter_layout)],
+                                    FILTER_FROXELS_ENTRY,
+                                    &[("filter_axis", axis)],
+                                )
+                            }))
+                        }
+                    })
+                    .is_some()
+            } else {
+                true
+            };
+            (bounds_ready, inject_ready, filter_ready)
+        } else {
+            (true, true, true)
         };
+        if !(integrate_ready && bounds_ready && inject_ready && filter_ready) {
+            return;
+        }
+        let integrate_pipeline = self.integrate.ready().expect("checked ready");
         let fog = ctx.input.fog;
         let camera = ctx.input.camera;
         let [width, height, _] = volumes.integrated_size;
@@ -559,7 +582,7 @@ impl VolumetricFog {
             );
             let mut passes = ComputeGroups::new(ctx.encoder, ctx.timing, "volumetric fog");
             let pass = passes.group("fog integration");
-            pass.set_pipeline(&pipelines.integrate);
+            pass.set_pipeline(integrate_pipeline);
             pass.set_bind_group(1, volumes.integrate_group(0, 0), &[]);
             pass.dispatch_workgroups(
                 width.div_ceil(INTEGRATE_GROUP),
@@ -639,13 +662,15 @@ impl VolumetricFog {
         let (reach, spread) =
             volumes.bound_groups(ctx.device, &self.layouts, &self.uniform, &ctx.targets.depth);
         let columns = [x.div_ceil(INTEGRATE_GROUP), y.div_ceil(INTEGRATE_GROUP)];
-        for (pipeline, group) in pipelines.bounds.iter().zip([reach, &spread[index]]) {
+        let bounds_pipelines = self.bounds.ready().expect("checked ready");
+        let inject_pipeline = self.inject.ready().expect("checked ready");
+        for (pipeline, group) in bounds_pipelines.iter().zip([reach, &spread[index]]) {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(1, group, &[]);
             pass.dispatch_workgroups(columns[0], columns[1], 1);
         }
         let inject = &volumes.inject.as_ref().unwrap().2[index];
-        pass.set_pipeline(&pipelines.inject);
+        pass.set_pipeline(inject_pipeline);
         pass.set_bind_group(0, ctx.bindings.camera_lit(), &[]);
         pass.set_bind_group(1, inject, &[]);
         pass.dispatch_workgroups(
@@ -657,13 +682,13 @@ impl VolumetricFog {
         // (fog.cpp volumetric_fog_update).
         volumes.integrated_from = index;
         if ctx.effective.fog_filter {
+            let filter_pipelines = self.filter.ready().expect("checked ready");
             let pass = passes.group("fog filter");
             // A pass's invocations each filter a run along its axis.
             let groups = |side: u32, along: bool| {
                 side.div_ceil(FILTER_GROUP * if along { FILTER_RUN } else { 1 })
             };
-            for (axis, (pipeline, group)) in pipelines
-                .filter
+            for (axis, (pipeline, group)) in filter_pipelines
                 .iter()
                 .zip(&volumes.filter[index])
                 .enumerate()
@@ -678,7 +703,7 @@ impl VolumetricFog {
             volumes.integrated_from = 1 - index;
         }
         let pass = passes.group("fog integration");
-        pass.set_pipeline(&pipelines.integrate);
+        pass.set_pipeline(integrate_pipeline);
         pass.set_bind_group(
             1,
             volumes.integrate_group(index, volumes.integrated_from),

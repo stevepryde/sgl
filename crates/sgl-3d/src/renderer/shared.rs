@@ -109,7 +109,11 @@ impl Shared {
         input: &FrameInput,
         (traced, timing): (bool, Option<&crate::timing::GpuTiming>),
     ) {
-        self.pipelines.specialise(effective.layers, scene);
+        self.pipelines.specialise_for(
+            effective.layers,
+            scene,
+            effective.shadow_filter == crate::view::effective::ShadowFilter::Soft,
+        );
         scene
             .materials
             .set_anisotropy(device, &scene.render_textures, effective.anisotropy);

@@ -206,6 +206,9 @@ fn traced_low_discrepancy(q:vec2<u32>)->vec2<f32> {
 // ray toward the point of the light `random` draws (light_surface.wgsl);
 // false where the light does not reach the surface.
 fn traced_visible(key:u32,untraced:bool,position:vec3<f32>,normal:vec3<f32>,coat_normal:vec3<f32>,random:vec2<f32>)->bool {
+ var direction:vec3<f32>;
+ var t_max:f32;
+ var sides:u32;
  if key==SHADOW_MASK_DIRECTIONAL {
   let index=traced.directional_light;
   if index>=FRAME_DIRECTIONAL_LIGHTS {
@@ -216,26 +219,30 @@ fn traced_visible(key:u32,untraced:bool,position:vec3<f32>,normal:vec3<f32>,coat
   if !light_faces(normal,coat_normal,to_light,light.disc_radius) {
    return false;
   }
-  let direction=directional_ray_direction(to_light,light.disc_radius*frame.shadow_softness,random);
-  let origin=traced_ray_origin(position,normal,coat_normal,direction);
-  return scene_segment_visible(origin,direction,TRACED_T_MIN,TRACED_FAR,SCENE_SIDES_DIRECTIONAL_SHADOW);
+  direction=directional_ray_direction(to_light,light.disc_radius*frame.shadow_softness,random);
+  t_max=TRACED_FAR;
+  sides=SCENE_SIDES_DIRECTIONAL_SHADOW;
+ } else {
+  if key>=arrayLength(&lights) {
+   return false;
+  }
+  var light=lights[key];
+  if light_reach(light,position,normal,coat_normal,false,0.).attenuation<=0. {
+   return false;
+  }
+  if untraced {
+   return true;
+  }
+  // The sphere's radius scaled as the directional light's disc is and as
+  // the maps' penumbrae are (local_shadow.wgsl).
+  light.radius*=frame.shadow_softness;
+  let ray=light_visibility_ray(light,position,random,TRACED_T_MIN);
+  direction=ray.xyz;
+  t_max=ray.w;
+  sides=SCENE_SIDES_SHADOW;
  }
- if key>=arrayLength(&lights) {
-  return false;
- }
- var light=lights[key];
- if light_reach(light,position,normal,coat_normal,false,0.).attenuation<=0. {
-  return false;
- }
- if untraced {
-  return true;
- }
- // The sphere's radius scaled as the directional light's disc is and as
- // the maps' penumbrae are (local_shadow.wgsl).
- light.radius*=frame.shadow_softness;
- let ray=light_visibility_ray(light,position,random,TRACED_T_MIN);
- let origin=traced_ray_origin(position,normal,coat_normal,ray.xyz);
- return scene_segment_visible(origin,ray.xyz,TRACED_T_MIN,ray.w,SCENE_SIDES_SHADOW);
+ let origin=traced_ray_origin(position,normal,coat_normal,direction);
+ return scene_segment_visible(origin,direction,TRACED_T_MIN,t_max,sides);
 }
 
 // Full-resolution `pixel`'s linear depth, the sky's where the G-buffer

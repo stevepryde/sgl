@@ -144,6 +144,7 @@ fn passes_that_sample_none_of_these_maps_key_none_of_them() {
             None,
             (LayerConstants::ALL, LitConstants::default()),
             false,
+            true,
         )
     };
     for pass in [

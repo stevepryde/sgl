@@ -98,6 +98,9 @@ fn scene_accepts_triangle(index:u32,mesh:u32,primitive_id:u32,receiver:vec2<u32>
 // material's cut-out texel. A rejected candidate never narrows the
 // interval.
 fn scene_accepts_solved(ray:SceneRay,candidate:SceneCandidate,mesh:u32,maximum:f32,sides:u32,open_end:bool)->bool {
+ return scene_accepts_solved_masked(ray,candidate,mesh,maximum,sides,open_end,true);
+}
+fn scene_accepts_solved_masked(ray:SceneRay,candidate:SceneCandidate,mesh:u32,maximum:f32,sides:u32,open_end:bool,check_mask:bool)->bool {
  if candidate.t<ray.origin.w || candidate.t>maximum {
   return false;
  }
@@ -127,7 +130,7 @@ fn scene_accepts_solved(ray:SceneRay,candidate:SceneCandidate,mesh:u32,maximum:f
  // samples the base alpha as a hit's shading does (scene_base_color, times
  // its instance's material override's alpha, as ray_base_color), at the
  // packed UVs and colour, which deformation leaves.
- if (flags&MATERIAL_ALPHA_MASK)!=0u {
+ if check_mask && (flags&MATERIAL_ALPHA_MASK)!=0u {
   let material=scene_material(material_word);
   let b=vec3(1.-candidate.barycentrics.x-candidate.barycentrics.y,candidate.barycentrics);
   let vertices=scene_vertex_words(mesh,candidate.primitive_id);

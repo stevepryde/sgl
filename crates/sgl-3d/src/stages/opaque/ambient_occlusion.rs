@@ -1,6 +1,6 @@
 //! Current-frame FP32 XeGTAO scalar visibility. See ambient_occlusion/README.md.
 mod temporal;
-use crate::view::compile::{Creation, Creator};
+use crate::view::compile::{Compiled, Compiler, Creation, Creator};
 use crate::{
     settings::AmbientOcclusionQuality, shading::uniforms::ViewUniform,
     view::cached_group::CachedGroup,
@@ -107,12 +107,15 @@ const PASS_GROUPS: usize = 3;
 pub(crate) struct AmbientOcclusion {
     prefilter: wgpu::ComputePipeline,
     prefilter_mip4: wgpu::ComputePipeline,
+    module: wgpu::ShaderModule,
+    main_pipeline_layout: wgpu::PipelineLayout,
     /// Specialized `main_pass` pipelines sharing `groups[2]`'s explicit
     /// layout:
     /// `[0]` full-rate with hardware sampler (Low, >= 16px),
     /// `[1]` lockstep checkerboard with packed pairs (Medium/High/Ultra, >= 16px),
     /// `[2]` full-rate with bounded integer mip loads (tiny < 16px targets).
-    main: [wgpu::ComputePipeline; 3],
+    /// Unused variants compile lazily on first use.
+    main: [Compiled<wgpu::ComputePipeline>; 3],
     #[cfg(all(test, not(target_arch = "wasm32")))]
     denoise: wgpu::ComputePipeline,
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -145,6 +148,7 @@ impl AmbientOcclusion {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        compiler: &Compiler,
         pass: &mut wgpu::ComputePass<'_>,
         depth: &wgpu::TextureView,
         motion: &wgpu::TextureView,
@@ -156,6 +160,7 @@ impl AmbientOcclusion {
         self.temporal.encode_from_working(
             device,
             queue,
+            compiler,
             pass,
             &targets.working,
             &targets.bent,
@@ -199,7 +204,57 @@ impl AmbientOcclusion {
         self.pyramid.as_ref().map(|p| p.depth.texture())
     }
 
+    fn main_index(size: [u32; 2], quality: AmbientOcclusionQuality) -> usize {
+        if size[0] < 16 || size[1] < 16 {
+            2
+        } else if use_checkerboard(size, quality) {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn make_main(
+        creator: &Creator<'_>,
+        module: &wgpu::ShaderModule,
+        layout: &wgpu::PipelineLayout,
+        index: usize,
+    ) -> Creation<wgpu::ComputePipeline> {
+        let (label, use_sampler, checkerboard) = match index {
+            0 => ("main_pass (full)", true, false),
+            1 => ("main_pass (checkerboard)", true, true),
+            _ => ("main_pass (tiny)", false, false),
+        };
+        let constants = [
+            ("USE_SAMPLER", f64::from(u8::from(use_sampler))),
+            ("CHECKERBOARD", f64::from(u8::from(checkerboard))),
+        ];
+        creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            module,
+            entry_point: Some(MAIN_PASS_ENTRY),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &constants,
+                zero_initialize_workgroup_memory: true,
+            },
+            cache: None,
+        })
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn new(creator: &Creator<'_>, queue: &wgpu::Queue) -> Creation<Self> {
+        Self::new_for(creator, queue, None)
+    }
+
+    /// Creates AO pipelines; when `initial` is provided, only the active
+    /// `main_pass` and temporal variant are compiled upfront and inactive
+    /// variants compile lazily if quality or tiny-target status changes.
+    pub(crate) fn new_for(
+        creator: &Creator<'_>,
+        queue: &wgpu::Queue,
+        initial: Option<([u32; 2], AmbientOcclusionQuality)>,
+    ) -> Creation<Self> {
         let device = creator.device();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("XeGTAO FP32"),
@@ -294,30 +349,29 @@ impl AmbientOcclusion {
                 cache: None,
             })
         };
-        let main_pipeline = |label, use_sampler: bool, checkerboard: bool| {
-            let constants = [
-                ("USE_SAMPLER", f64::from(u8::from(use_sampler))),
-                ("CHECKERBOARD", f64::from(u8::from(checkerboard))),
-            ];
-            creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: Some(&main_pipeline_layout),
-                module: &module,
-                entry_point: Some(MAIN_PASS_ENTRY),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &constants,
-                    zero_initialize_workgroup_memory: true,
-                },
-                cache: None,
-            })
-        };
         let pipelines =
             Creation::array([pipeline(PREFILTER_ENTRY), pipeline(PREFILTER_MIP4_ENTRY)]);
-        let main_pipelines = Creation::array([
-            main_pipeline("main_pass (full)", true, false),
-            main_pipeline("main_pass (checkerboard)", true, true),
-            main_pipeline("main_pass (tiny)", false, false),
-        ]);
+        let main_pipelines: Creation<[Compiled<wgpu::ComputePipeline>; 3]> = match initial {
+            Some((size, quality)) => {
+                let idx = Self::main_index(size, quality);
+                Self::make_main(creator, &module, &main_pipeline_layout, idx).map(move |pipe| {
+                    let mut slots = [
+                        Compiled::default(),
+                        Compiled::default(),
+                        Compiled::default(),
+                    ];
+                    slots[idx] = Compiled::from(pipe);
+                    slots
+                })
+            }
+            None => Creation::array([
+                Self::make_main(creator, &module, &main_pipeline_layout, 0),
+                Self::make_main(creator, &module, &main_pipeline_layout, 1),
+                Self::make_main(creator, &module, &main_pipeline_layout, 2),
+            ])
+            .map(|[a, b, c]| [Compiled::from(a), Compiled::from(b), Compiled::from(c)]),
+        };
+        let initial_checkerboard = initial.map(|(size, quality)| use_checkerboard(size, quality));
         let point_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("XeGTAO depth point sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -398,9 +452,9 @@ impl AmbientOcclusion {
             pipelines
                 .zip(main_pipelines)
                 .zip(denoise_pipelines)
-                .zip(temporal::Temporal::new(creator))
+                .zip(temporal::Temporal::new_for(creator, initial_checkerboard))
                 .map(
-                    |(
+                    move |(
                         (([prefilter, prefilter_mip4], main), [denoise, denoise_checker]),
                         temporal,
                     )| {
@@ -413,6 +467,8 @@ impl AmbientOcclusion {
                         Self {
                             prefilter,
                             prefilter_mip4,
+                            module,
+                            main_pipeline_layout,
                             main,
                             denoise,
                             denoise_checker,
@@ -432,8 +488,8 @@ impl AmbientOcclusion {
         {
             pipelines
                 .zip(main_pipelines)
-                .zip(temporal::Temporal::new(creator))
-                .map(|(([prefilter, prefilter_mip4], main), temporal)| {
+                .zip(temporal::Temporal::new_for(creator, initial_checkerboard))
+                .map(move |(([prefilter, prefilter_mip4], main), temporal)| {
                     let groups = [
                         CachedGroup::new(prefilter.get_bind_group_layout(0)),
                         CachedGroup::new(prefilter_mip4.get_bind_group_layout(0)),
@@ -442,6 +498,8 @@ impl AmbientOcclusion {
                     Self {
                         prefilter,
                         prefilter_mip4,
+                        module,
+                        main_pipeline_layout,
                         main,
                         groups,
                         point_sampler,
@@ -478,6 +536,7 @@ impl AmbientOcclusion {
         self.encode_visibility(
             device,
             queue,
+            None,
             &mut pass,
             normals,
             view,
@@ -567,6 +626,7 @@ impl AmbientOcclusion {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        compiler: Option<&Compiler>,
         pass: &mut wgpu::ComputePass<'_>,
         normals: &wgpu::TextureView,
         view: &ViewUniform,
@@ -603,20 +663,27 @@ impl AmbientOcclusion {
                 texture_entry(13, &targets.bent),
             ],
         );
-        let tiny = size[0] < 16 || size[1] < 16;
-        let main_index = if tiny {
-            2
-        } else if checkerboard {
-            1
+        let main_index = Self::main_index(size, quality);
+        let pipeline = if let Some(compiler) = compiler {
+            let module = self.module.clone();
+            let layout = self.main_pipeline_layout.clone();
+            let Some(pipeline) = self.main[main_index].get(compiler, "ambient occlusion", || {
+                move |creator: &Creator<'_>| Self::make_main(creator, &module, &layout, main_index)
+            }) else {
+                return &targets.working;
+            };
+            &*pipeline
         } else {
-            0
+            self.main[main_index]
+                .ready()
+                .expect("test main_pass pipeline compiled")
         };
         let workgroups = if checkerboard {
             [size[0].div_ceil(16), size[1].div_ceil(8)]
         } else {
             [size[0].div_ceil(8), size[1].div_ceil(8)]
         };
-        dispatch(pass, &self.main[main_index], group, workgroups);
+        dispatch(pass, pipeline, group, workgroups);
         &targets.working
     }
 }

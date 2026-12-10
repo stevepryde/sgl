@@ -257,13 +257,15 @@ impl Trace {
             (&mut self.pipelines, lit),
             "dynamic GI rays",
             move |creator: &Creator<'_>, shader, layout| {
+                let constants =
+                    [lit.constants().as_slice(), &[("soft_shadows_enabled", 0.0)]].concat();
                 creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("dynamic GI rays"),
                     layout: Some(layout),
                     module: shader,
                     entry_point: Some(TRACE_ENTRY),
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &lit.constants(),
+                        constants: &constants,
                         ..Default::default()
                     },
                     cache: None,

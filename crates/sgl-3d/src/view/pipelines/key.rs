@@ -150,9 +150,9 @@ impl LitConstants {
 }
 
 /// What a geometry pipeline's constants specialise on: the diagnostics
-/// layers, the lit constants and whether the blended passes compile
-/// transmission in.
-pub(super) type Specialisation = (LayerConstants, LitConstants, bool);
+/// layers, the lit constants, whether the blended passes compile
+/// transmission in, and whether soft shadow filtering is compiled in.
+pub(super) type Specialisation = (LayerConstants, LitConstants, bool, bool);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PipelineKey {
@@ -168,6 +168,10 @@ pub(crate) struct PipelineKey {
     /// transmissive material, so blended surfaces pay nothing for it
     /// otherwise, as `films` does for films.
     transmission: bool,
+    /// Contact-hardening soft shadow filtering (`soft_shadows_enabled` in
+    /// shadow_sampling.wgsl), compiled into camera lighting passes only while
+    /// `ShadowFilter::Soft` is in effect.
+    soft_shadows: bool,
 }
 
 impl PipelineKey {
@@ -184,6 +188,7 @@ impl PipelineKey {
         shader: Option<ShaderId>,
         (layers, lit): (LayerConstants, LitConstants),
         transmission: bool,
+        soft_shadows: bool,
     ) -> Self {
         let depth_only = pass.caster() || pass == GeometryPass::Depth;
         let constant = depth_only || pass.volume();
@@ -271,6 +276,13 @@ impl PipelineKey {
                 }
             },
             transmission: transmission && matches!(pass, GeometryPass::Blended { .. }),
+            soft_shadows: soft_shadows
+                && matches!(
+                    pass,
+                    GeometryPass::Lighting { .. }
+                        | GeometryPass::Fused { .. }
+                        | GeometryPass::Blended { .. }
+                ),
         }
     }
 
@@ -293,13 +305,17 @@ impl PipelineKey {
     /// Whether the key belongs to this specialisation. Plain casters and
     /// volume layers belong to every specialisation; shader-driven masked
     /// casters follow the material-map diagnostics.
-    pub(super) fn specialised(self, (layers, lit, transmission): Specialisation) -> bool {
+    pub(super) fn specialised(
+        self,
+        (layers, lit, transmission, soft_shadows): Specialisation,
+    ) -> bool {
         self == Self::new(
             self.pass,
             self.variant,
             self.shader,
             (layers, lit),
             transmission,
+            soft_shadows,
         )
     }
 
@@ -326,6 +342,10 @@ impl PipelineKey {
         if !self.pass.caster() {
             constants.extend(self.layers.constants());
             constants.extend(self.lit.constants());
+            constants.push((
+                "soft_shadows_enabled",
+                f64::from(u8::from(self.soft_shadows)),
+            ));
             let motion = !matches!(
                 self.pass,
                 GeometryPass::Blended { .. }

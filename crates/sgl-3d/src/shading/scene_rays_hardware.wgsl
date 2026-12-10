@@ -101,7 +101,7 @@ fn scene_hardware_after(t:f32)->f32 {
 // model's space, from the positions the instance shows (deformed where it
 // deforms): the hardware's own front-face flag follows each backend's
 // convention and is never read.
-fn scene_hardware_accepts(ray:SceneRay,hit:RawSceneHit,receiver:vec2<u32>,sides:u32,open_end:bool)->bool {
+fn scene_hardware_accepts(ray:SceneRay,hit:RawSceneHit,receiver:vec2<u32>,sides:u32,open_end:bool,check_mask:bool)->bool {
  let index=hit.intersection.y;
  let mesh_id=hit.intersection.z;
  let primitive_id=hit.intersection.w;
@@ -116,7 +116,7 @@ fn scene_hardware_accepts(ray:SceneRay,hit:RawSceneHit,receiver:vec2<u32>,sides:
  let e2=scene_shown_position(index,mesh,triangle.z)-a;
  let direction=(instance.inverse_world*vec4(ray.direction.xyz,0.)).xyz;
  let candidate=SceneCandidate(index,mesh_id,primitive_id,hit.coords.x,hit.coords.yz,scene_winding(e1,e2,direction));
- return scene_accepts_solved(ray,candidate,mesh,ray.direction.w,sides,open_end);
+ return scene_accepts_solved_masked(ray,candidate,mesh,ray.direction.w,sides,open_end,check_mask);
 }
 
 // The nearest hit of valid `ray` in the TLAS's instances of kinds `mask`
@@ -147,7 +147,7 @@ fn scene_hardware_trace(ray:SceneRay,mask:u32,any_hit:bool,receiver:vec2<u32>,si
   if hit.intersection.x==0u {
    break;
   }
-  if hit.intersection.x==SCENE_HARDWARE_ACCEPTED || scene_hardware_accepts(ray,hit,receiver,sides,open_end) {
+  if hit.intersection.x==SCENE_HARDWARE_ACCEPTED || scene_hardware_accepts(ray,hit,receiver,sides,open_end,SCENE_HARDWARE_COMMITTED_MASKED) {
    accepted=RawSceneHit(vec4(1u,hit.intersection.yzw),hit.coords);
    break;
   }
@@ -186,6 +186,9 @@ fn scene_trace_hardware(ray:SceneRay,kinds:u32,any_hit:bool,receiver:vec2<u32>,s
 
 // The scene ray function set (the architecture's Ray source), as
 // scene_rays_portable.wgsl defines it for the portable path.
+fn scene_trace(ray:SceneRay,kinds:u32,any_hit:bool,receiver:vec2<u32>,sides:u32,open_end:bool)->RawSceneHit {
+ return scene_trace_hardware(ray,kinds,any_hit,receiver,sides,open_end);
+}
 // The nearest hit accepting `sides` (SCENE_SIDES_*).
 fn scene_trace_nearest(ray:SceneRay,sides:u32)->RawSceneHit {
  return scene_trace_hardware(ray,SCENE_KINDS_ALL,false,vec2(0u),sides,false);

@@ -130,6 +130,7 @@ trait Run {
     /// Its handle was dropped without running it.
     fn release(&self);
     fn label(&self) -> &'static str;
+    fn shader_group(&self) -> u64;
 }
 
 /// What a slot's closure creates its pipelines through, the only way it
@@ -140,6 +141,10 @@ trait Run {
 /// once with [`Self::device`].
 pub(crate) struct Creator<'a> {
     device: &'a wgpu::Device,
+    /// A job on native: multi-pipeline creations defer compute pipeline builds
+    /// so `zip`/`array`/`all` can compile them concurrently across threads.
+    #[cfg(not(target_arch = "wasm32"))]
+    parallel: bool,
     /// A job in the browser: pipeline creation is asynchronous.
     #[cfg(target_arch = "wasm32")]
     asynchronous: bool,
@@ -150,8 +155,20 @@ impl<'a> Creator<'a> {
     pub(crate) fn now(device: &'a wgpu::Device) -> Self {
         Self {
             device,
+            #[cfg(not(target_arch = "wasm32"))]
+            parallel: false,
             #[cfg(target_arch = "wasm32")]
             asynchronous: false,
+        }
+    }
+
+    /// One for a native compile job whose multi-pipeline closures may run in
+    /// parallel across threads.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn parallel(device: &'a wgpu::Device) -> Self {
+        Self {
+            device,
+            parallel: true,
         }
     }
 
@@ -180,6 +197,45 @@ impl<'a> Creator<'a> {
         &self,
         desc: &wgpu::ComputePipelineDescriptor<'_>,
     ) -> Creation<wgpu::ComputePipeline> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.parallel {
+            let device = self.device.clone();
+            let label = desc.label.map(str::to_owned);
+            let layout = desc.layout.cloned();
+            let module = desc.module.clone();
+            let entry_point = desc.entry_point.map(str::to_owned);
+            let constants: Vec<(String, f64)> = desc
+                .compilation_options
+                .constants
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v))
+                .collect();
+            let zero_initialize_workgroup_memory =
+                desc.compilation_options.zero_initialize_workgroup_memory;
+            return Creation::Deferred(Box::new(move || {
+                let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+                let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let borrowed: Vec<(&str, f64)> =
+                    constants.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: label.as_deref(),
+                    layout: layout.as_ref(),
+                    module: &module,
+                    entry_point: entry_point.as_deref(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &borrowed,
+                        zero_initialize_workgroup_memory,
+                    },
+                    cache: None,
+                });
+                let validation = pollster::block_on(validation.pop());
+                let internal = pollster::block_on(internal.pop());
+                match validation.or(internal) {
+                    None => Ok(pipeline),
+                    Some(error) => Err(error.to_string()),
+                }
+            }));
+        }
         #[cfg(target_arch = "wasm32")]
         if self.asynchronous {
             return Creation::compiling(sgl_webgpu::create_compute_pipeline_async(
@@ -191,18 +247,50 @@ impl<'a> Creator<'a> {
     }
 }
 
-/// Programs as a slot's closure created them: ready, or, for a job in the
-/// browser, what the browser is compiling. A closure that creates several
-/// pipelines combines their creations into its programs ([`Self::map`],
-/// [`Self::zip`], [`Self::array`], [`Self::all`]), which on native are
-/// the values themselves.
+/// Programs as a slot's closure created them: ready, deferred for parallel
+/// native compilation, or, for a job in the browser, what the browser is
+/// compiling. A closure that creates several pipelines combines their creations
+/// into its programs ([`Self::map`], [`Self::zip`], [`Self::array`],
+/// [`Self::all`]).
 pub(crate) enum Creation<T> {
     Ready(T),
+    #[cfg(not(target_arch = "wasm32"))]
+    Deferred(Box<dyn FnOnce() -> Result<T, String> + Send>),
     #[cfg(target_arch = "wasm32")]
     Compiling(std::pin::Pin<Box<dyn Future<Output = Result<T, wgpu::Error>>>>),
 }
 
-impl<T: 'static> Creation<T> {
+#[cfg(not(target_arch = "wasm32"))]
+static ACTIVE_COMPILES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct CompileSlot;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for CompileSlot {
+    fn drop(&mut self) {
+        ACTIVE_COMPILES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn acquire_compile_slot() -> CompileSlot {
+    ACTIVE_COMPILES.fetch_add(1, Ordering::AcqRel);
+    CompileSlot
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn try_acquire_compile_slot() -> Option<CompileSlot> {
+    let limit = std::thread::available_parallelism().map_or(4, usize::from);
+    ACTIVE_COMPILES
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < limit).then_some(n + 1)
+        })
+        .ok()
+        .map(|_| CompileSlot)
+}
+
+impl<T: WasmNotSend + 'static> Creation<T> {
     #[cfg(target_arch = "wasm32")]
     fn compiling(future: impl Future<Output = Result<T, wgpu::Error>> + 'static) -> Self {
         Self::Compiling(Box::pin(future))
@@ -217,10 +305,24 @@ impl<T: 'static> Creation<T> {
         }
     }
 
+    /// Runs any deferred native creations (potentially in parallel) and returns
+    /// the programs or the first wgpu error encountered on any thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_parallel(self) -> Result<T, String> {
+        match self {
+            Self::Ready(value) => Ok(value),
+            Self::Deferred(make) => make(),
+        }
+    }
+
     /// The programs of a creator that creates at once ([`Creator::now`]).
     pub(crate) fn now(self) -> T {
         match self {
             Self::Ready(value) => value,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Deferred(_) => {
+                unreachable!("a creator that creates at once returns the programs")
+            }
             #[cfg(target_arch = "wasm32")]
             Self::Compiling(_) => {
                 unreachable!("a creator that creates at once returns the programs")
@@ -229,18 +331,49 @@ impl<T: 'static> Creation<T> {
     }
 
     /// `f` of the programs, once they are created.
-    pub fn map<U: 'static>(self, f: impl FnOnce(T) -> U + 'static) -> Creation<U> {
+    pub fn map<U: WasmNotSend + 'static>(
+        self,
+        f: impl FnOnce(T) -> U + WasmNotSend + 'static,
+    ) -> Creation<U> {
         match self {
             Self::Ready(value) => Creation::Ready(f(value)),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Deferred(make) => Creation::Deferred(Box::new(move || make().map(f))),
             #[cfg(target_arch = "wasm32")]
             Self::Compiling(future) => Creation::compiling(async move { future.await.map(f) }),
         }
     }
 
     /// Both, once both are created.
-    pub fn zip<U: 'static>(self, other: Creation<U>) -> Creation<(T, U)> {
+    pub fn zip<U: WasmNotSend + 'static>(self, other: Creation<U>) -> Creation<(T, U)> {
         match (self, other) {
             (Self::Ready(a), Creation::Ready(b)) => Creation::Ready((a, b)),
+            #[cfg(not(target_arch = "wasm32"))]
+            (Self::Deferred(a), Creation::Deferred(b)) => Creation::Deferred(Box::new(move || {
+                if let Some(_slot) = try_acquire_compile_slot() {
+                    std::thread::scope(|scope| {
+                        let right = scope.spawn(move || {
+                            let _slot = _slot;
+                            b()
+                        });
+                        let left = a();
+                        let right = right
+                            .join()
+                            .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+                        Ok((left?, right?))
+                    })
+                } else {
+                    Ok((a()?, b()?))
+                }
+            })),
+            #[cfg(not(target_arch = "wasm32"))]
+            (Self::Deferred(a), Creation::Ready(b)) => {
+                Creation::Deferred(Box::new(move || Ok((a()?, b))))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (Self::Ready(a), Creation::Deferred(b)) => {
+                Creation::Deferred(Box::new(move || Ok((a, b()?))))
+            }
             #[cfg(target_arch = "wasm32")]
             (a, b) => {
                 Creation::compiling(async move { Ok((a.settled().await?, b.settled().await?)) })
@@ -259,6 +392,71 @@ impl<T: 'static> Creation<T> {
     /// Each of `creations`, in order, once all are created.
     pub fn all(creations: impl IntoIterator<Item = Self>) -> Creation<Vec<T>> {
         let creations: Vec<_> = creations.into_iter().collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        if creations
+            .iter()
+            .any(|creation| matches!(creation, Self::Deferred(_)))
+        {
+            return Creation::Deferred(Box::new(move || {
+                let mut iter = creations.into_iter();
+                let Some(first) = iter.next() else {
+                    return Ok(Vec::new());
+                };
+                enum Slot<'scope, T> {
+                    Spawned(std::thread::ScopedJoinHandle<'scope, Result<T, String>>),
+                    Inline(Creation<T>),
+                }
+                std::thread::scope(|scope| {
+                    let rest: Vec<Slot<'_, T>> = iter
+                        .map(|item| {
+                            if let Some(slot) = try_acquire_compile_slot() {
+                                Slot::Spawned(scope.spawn(move || {
+                                    let _slot = slot;
+                                    item.finish_parallel()
+                                }))
+                            } else {
+                                Slot::Inline(item)
+                            }
+                        })
+                        .collect();
+                    let mut values = Vec::with_capacity(rest.len() + 1);
+                    let mut error = None;
+                    match first.finish_parallel() {
+                        Ok(value) => values.push(value),
+                        Err(err) => error = Some(err),
+                    }
+                    // Run inline items first so spawned threads overlap with them,
+                    // then collect in original order.
+                    let mut slots: Vec<Option<Result<T, String>>> =
+                        (0..rest.len()).map(|_| None).collect();
+                    let mut handles = Vec::new();
+                    for (idx, item) in rest.into_iter().enumerate() {
+                        match item {
+                            Slot::Inline(creation) => slots[idx] = Some(creation.finish_parallel()),
+                            Slot::Spawned(handle) => handles.push((idx, handle)),
+                        }
+                    }
+                    for (idx, handle) in handles {
+                        slots[idx] = Some(
+                            handle
+                                .join()
+                                .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+                        );
+                    }
+                    for result in slots.into_iter().flatten() {
+                        match result {
+                            Ok(value) => values.push(value),
+                            Err(err) if error.is_none() => error = Some(err),
+                            Err(_) => {}
+                        }
+                    }
+                    match error {
+                        Some(err) => Err(err),
+                        None => Ok(values),
+                    }
+                })
+            }));
+        }
         #[cfg(target_arch = "wasm32")]
         if creations
             .iter()
@@ -310,6 +508,27 @@ struct Pass {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Rough compile-cost tier for longest-processing-time-first ordering of
+/// planning jobs, so the heaviest pipelines start first when a caller drains
+/// `Compilation::jobs` across worker threads instead of creating a long tail.
+fn compile_priority(label: &str) -> u8 {
+    match label {
+        "dynamic GI rays" | "world-space reflection rays" | "ray-traced shadow rays" => 3,
+        "scene lighting"
+        | "fused scene geometry and lighting"
+        | "blended scene geometry"
+        | "ambient occlusion"
+        | "volumetric fog"
+        | "ray-traced shadow denoiser"
+        | "reflection source completion" => 2,
+        "world-space reflections"
+        | "dynamic GI"
+        | "lit scene geometry"
+        | "screen-space reflection composition" => 1,
+        _ => 0,
+    }
 }
 
 impl Compiler {
@@ -364,7 +583,28 @@ impl Compiler {
         pass();
         drop(planning);
         let mut pass = lock(&self.shared.pass);
-        (std::mem::take(&mut pass.jobs), pass.missing)
+        let jobs = std::mem::take(&mut pass.jobs);
+        // Schedule unique heavy shaders first (longest-processing-time-first)
+        // and defer subsequent jobs that share a nonzero `shader_group` (e.g.
+        // geometry pipelines differing only in face culling) to the tail. On
+        // backends that cache shader compilation by MSL/SPIR-V source hash,
+        // running identical shaders concurrently blocks multiple workers on the
+        // same in-flight compilation; deferring duplicates lets those workers
+        // compile distinct shaders and lets duplicates hit the warm driver
+        // cache in milliseconds.
+        let mut seen_groups = std::collections::HashSet::new();
+        let mut keyed: Vec<(bool, u8, CompileJob)> = jobs
+            .into_iter()
+            .map(|job| {
+                let group = job.cell.shader_group();
+                let duplicate = group != 0 && !seen_groups.insert(group);
+                let priority = compile_priority(job.label());
+                (duplicate, priority, job)
+            })
+            .collect();
+        keyed.sort_by_key(|(duplicate, priority, _)| (*duplicate, std::cmp::Reverse(*priority)));
+        let jobs = keyed.into_iter().map(|(_, _, job)| job).collect();
+        (jobs, pass.missing)
     }
 
     /// The failures of jobs since the last call.
@@ -392,6 +632,7 @@ enum State<T> {
 
 struct Cell<T> {
     label: &'static str,
+    shader_group: u64,
     shared: Arc<Shared>,
     progress: Mutex<Progress<T>>,
     finished: Condvar,
@@ -478,6 +719,29 @@ impl<T: WasmNotSend + 'static> Compiled<T> {
     where
         F: Fn(&Creator<'_>) -> Creation<T> + WasmNotSend + 'static,
     {
+        self.get_grouped(compiler, label, 0, make)
+    }
+
+    /// Like [`Self::get`], tagging the job with a nonzero `shader_group` so
+    /// [`Compiler::plan`] defers duplicate-shader variants (e.g. differing only
+    /// in face culling) behind unique shaders.
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(
+            clippy::arc_with_non_send_sync,
+            reason = "one type for both targets: jobs cross threads on native"
+        )
+    )]
+    pub fn get_grouped<F>(
+        &mut self,
+        compiler: &Compiler,
+        label: &'static str,
+        shader_group: u64,
+        make: impl FnOnce() -> F,
+    ) -> Option<&mut T>
+    where
+        F: Fn(&Creator<'_>) -> Creation<T> + WasmNotSend + 'static,
+    {
         let planning = compiler.planning();
         if let State::Job(cell) = &self.state {
             let cell = cell.clone();
@@ -494,6 +758,7 @@ impl<T: WasmNotSend + 'static> Compiled<T> {
             State::Empty if planning => {
                 let cell = Arc::new(Cell {
                     label,
+                    shader_group,
                     shared: compiler.shared.clone(),
                     progress: Mutex::new(Progress::Queued(Box::new(make()))),
                     finished: Condvar::new(),
@@ -640,6 +905,7 @@ impl<T: WasmNotSend + 'static> Cell<T> {
     }
 
     /// Calls `make` with `creator`, the job failed if it unwinds.
+    #[cfg(target_arch = "wasm32")]
     fn created(&self, make: &Make<T>, creator: &Creator<'_>) -> Creation<T> {
         let mut unwound = Unwound(Some(self));
         let creation = make(creator);
@@ -681,12 +947,19 @@ impl<T: WasmNotSend + 'static> Run for Cell<T> {
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let value = self.created(&make, &Creator::now(device)).now();
+            let _slot = acquire_compile_slot();
+            let value = {
+                let mut unwound = Unwound(Some(self.as_ref()));
+                let result = make(&Creator::parallel(device)).finish_parallel();
+                unwound.0 = None;
+                result
+            };
             let validation = pollster::block_on(validation.pop());
             let internal = pollster::block_on(internal.pop());
-            self.complete(match validation.or(internal) {
-                None => Ok(value),
-                Some(error) => Err(error.to_string()),
+            self.complete(match (validation.or(internal), value) {
+                (Some(error), _) => Err(error.to_string()),
+                (None, Err(error)) => Err(error),
+                (None, Ok(value)) => Ok(value),
             });
         }
         #[cfg(target_arch = "wasm32")]
@@ -717,6 +990,10 @@ impl<T: WasmNotSend + 'static> Run for Cell<T> {
 
     fn label(&self) -> &'static str {
         self.label
+    }
+
+    fn shader_group(&self) -> u64 {
+        self.shader_group
     }
 }
 

@@ -173,6 +173,19 @@ impl PreparedModel {
             Ok::<_, SceneError>(tangents)
         })?;
         let ranges: Vec<_> = step(BuildStep::Ranges, || {
+            #[cfg(not(target_arch = "wasm32"))]
+            if meshes.len() >= 2 {
+                return std::thread::scope(|scope| {
+                    let handles: Vec<_> = meshes
+                        .iter()
+                        .map(|mesh| scope.spawn(|| MeshRanges::new(&mesh.vertices, &mesh.indices)))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                        .collect()
+                });
+            }
             meshes
                 .iter()
                 .map(|mesh| MeshRanges::new(&mesh.vertices, &mesh.indices))
@@ -189,7 +202,6 @@ impl PreparedModel {
                 shader_data,
             })
             .collect();
-        let rays = rays::prepare_model(&ray_meshes, options.ray_data)?;
         let deformation = step(BuildStep::Pack, || PreparedDeformation::new(&meshes));
         let deforms = deformation.is_some();
         let bounds = meshes.iter().flat_map(|mesh| &mesh.vertices).fold(
@@ -199,11 +211,55 @@ impl PreparedModel {
                 [bounds[0].min(p), bounds[1].max(p)]
             },
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        let (rays, clusters_list) = std::thread::scope(|scope| {
+            let clusters_handle = scope.spawn(|| {
+                if meshes.len() >= 2 {
+                    std::thread::scope(|inner| {
+                        let hs: Vec<_> = meshes
+                            .iter()
+                            .map(|mesh| {
+                                inner.spawn(|| ClusteredIndices::new(&mesh.vertices, &mesh.indices))
+                            })
+                            .collect();
+                        hs.into_iter()
+                            .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                            .collect::<Vec<_>>()
+                    })
+                } else {
+                    meshes
+                        .iter()
+                        .map(|mesh| ClusteredIndices::new(&mesh.vertices, &mesh.indices))
+                        .collect()
+                }
+            });
+            let rays = rays::prepare_model(&ray_meshes, options.ray_data);
+            let clusters = step(BuildStep::Clusters, || {
+                clusters_handle
+                    .join()
+                    .unwrap_or_else(|p| std::panic::resume_unwind(p))
+            });
+            (rays, clusters)
+        });
+        #[cfg(target_arch = "wasm32")]
+        let (rays, clusters_list) = (
+            rays::prepare_model(&ray_meshes, options.ray_data),
+            meshes
+                .iter()
+                .map(|mesh| {
+                    step(BuildStep::Clusters, || {
+                        ClusteredIndices::new(&mesh.vertices, &mesh.indices)
+                    })
+                })
+                .collect::<Vec<_>>(),
+        );
+        let rays = rays?;
         let meshes = meshes
             .into_iter()
             .zip(tangents)
             .zip(ranges)
-            .map(|((mesh, tangents), ranges)| {
+            .zip(clusters_list)
+            .map(|(((mesh, tangents), ranges), clusters)| {
                 let positions = step(BuildStep::Pack, || {
                     if deforms {
                         Vec::new()
@@ -225,9 +281,7 @@ impl PreparedModel {
                     positions,
                     ranges,
                     pairs,
-                    clusters: step(BuildStep::Clusters, || {
-                        ClusteredIndices::new(&mesh.vertices, &mesh.indices)
-                    }),
+                    clusters,
                     indices: mesh.indices,
                 }
             })

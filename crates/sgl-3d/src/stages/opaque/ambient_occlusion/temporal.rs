@@ -1,5 +1,5 @@
 //! DiligentFX SSAO temporal accumulation; private to the opaque stage.
-use crate::view::compile::{Creation, Creator};
+use crate::view::compile::{Compiled, Compiler, Creation, Creator};
 use crate::{
     settings::AmbientOcclusionQuality,
     view::{
@@ -49,10 +49,13 @@ static TEMPORAL_MODULE: crate::shading::Module = crate::shading::Module {
 pub(super) struct Temporal {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pipeline: wgpu::ComputePipeline,
+    module: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
     /// Fused denoise + temporal pipelines sharing `fused_groups`'s explicit
     /// layout: `[0]` full-rate (Low / tiny), `[1]` packed checkerboard
-    /// (Medium / High / Ultra >= 16px).
-    fused_pipelines: [wgpu::ComputePipeline; 2],
+    /// (Medium / High / Ultra >= 16px). Each variant compiles lazily on first
+    /// use; the initial variant is compiled in `new_for`.
+    fused_pipelines: [Compiled<wgpu::ComputePipeline>; 2],
     #[cfg(all(test, not(target_arch = "wasm32")))]
     groups: [CachedGroup; 2],
     fused_groups: [CachedGroup; 2],
@@ -72,7 +75,39 @@ impl Temporal {
         self.fused_groups.iter_mut().for_each(CachedGroup::forget);
     }
 
+    fn make_fused(
+        creator: &Creator<'_>,
+        module: &wgpu::ShaderModule,
+        pipeline_layout: &wgpu::PipelineLayout,
+        checkerboard: bool,
+    ) -> Creation<wgpu::ComputePipeline> {
+        let label = if checkerboard {
+            "AO fused denoise + temporal (checkerboard)"
+        } else {
+            "AO fused denoise + temporal (full)"
+        };
+        let constants = [("CHECKERBOARD", f64::from(u8::from(checkerboard)))];
+        creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: Some(pipeline_layout),
+            module,
+            entry_point: Some("resolve_from_working"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &constants,
+                zero_initialize_workgroup_memory: true,
+            },
+            cache: None,
+        })
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub fn new(creator: &Creator<'_>) -> Creation<Self> {
+        Self::new_for(creator, None)
+    }
+
+    /// Creates temporal accumulation, compiling only `initial_checkerboard` when
+    /// specified (or both variants when `None`, e.g. in unit tests).
+    pub fn new_for(creator: &Creator<'_>, initial_checkerboard: Option<bool>) -> Creation<Self> {
         let device = creator.device();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("AO temporal accumulation"),
@@ -180,24 +215,22 @@ impl Temporal {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        let make_fused = |label, checkerboard: bool| {
-            let constants = [("CHECKERBOARD", f64::from(u8::from(checkerboard)))];
-            creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some("resolve_from_working"),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &constants,
-                    zero_initialize_workgroup_memory: true,
-                },
-                cache: None,
-            })
+        let fused: Creation<[Compiled<wgpu::ComputePipeline>; 2]> = match initial_checkerboard {
+            Some(checkerboard) => {
+                Self::make_fused(creator, &module, &pipeline_layout, checkerboard).map(
+                    move |pipeline| {
+                        let mut slots = [Compiled::default(), Compiled::default()];
+                        slots[usize::from(checkerboard)] = Compiled::from(pipeline);
+                        slots
+                    },
+                )
+            }
+            None => Creation::array([
+                Self::make_fused(creator, &module, &pipeline_layout, false),
+                Self::make_fused(creator, &module, &pipeline_layout, true),
+            ])
+            .map(|[full, checker]| [Compiled::from(full), Compiled::from(checker)]),
         };
-        let fused = Creation::array([
-            make_fused("AO fused denoise + temporal (full)", false),
-            make_fused("AO fused denoise + temporal (checkerboard)", true),
-        ]);
         let params = crate::counters::buffer(
             device,
             &wgpu::BufferDescriptor {
@@ -225,6 +258,8 @@ impl Temporal {
                         CachedGroup::new(bind_group_layout.clone())
                     }),
                     pipeline,
+                    module,
+                    pipeline_layout,
                     fused_pipelines,
                     params,
                     targets: None,
@@ -235,6 +270,8 @@ impl Temporal {
         {
             fused.map(move |fused_pipelines| Self {
                 fused_groups: std::array::from_fn(|_| CachedGroup::new(bind_group_layout.clone())),
+                module,
+                pipeline_layout,
                 fused_pipelines,
                 params,
                 targets: None,
@@ -291,6 +328,7 @@ impl Temporal {
         self.encode_inner(
             device,
             queue,
+            None,
             &mut super::pass(encoder, timing),
             (ao, ao),
             depth,
@@ -312,6 +350,7 @@ impl Temporal {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        compiler: &Compiler,
         pass: &mut wgpu::ComputePass<'_>,
         working: &wgpu::TextureView,
         bent: &wgpu::TextureView,
@@ -324,6 +363,7 @@ impl Temporal {
         self.encode_inner(
             device,
             queue,
+            Some(compiler),
             pass,
             (working, bent),
             depth,
@@ -340,6 +380,7 @@ impl Temporal {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        compiler: Option<&Compiler>,
         pass: &mut wgpu::ComputePass<'_>,
         (input, bent): (&wgpu::TextureView, &wgpu::TextureView),
         depth: &wgpu::TextureView,
@@ -399,8 +440,23 @@ impl Temporal {
         let (previous, kept) = (&t.history[1 - current], &t.history[current]);
         let checkerboard = super::use_checkerboard(size, quality);
         let (pipeline, cached, label) = if fused {
+            let slot = &mut self.fused_pipelines[usize::from(checkerboard)];
+            let pipeline = if let Some(compiler) = compiler {
+                let module = self.module.clone();
+                let layout = self.pipeline_layout.clone();
+                let Some(pipeline) = slot.get(compiler, "ambient occlusion", || {
+                    move |creator: &Creator<'_>| {
+                        Self::make_fused(creator, &module, &layout, checkerboard)
+                    }
+                }) else {
+                    return;
+                };
+                &*pipeline
+            } else {
+                slot.ready().expect("test temporal pipeline compiled")
+            };
             (
-                &self.fused_pipelines[usize::from(checkerboard)],
+                pipeline,
                 &mut self.fused_groups[current],
                 "AO fused denoise + temporal accumulation",
             )

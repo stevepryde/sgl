@@ -135,7 +135,7 @@ impl GeometryPipelines {
             shader_programs: HashMap::new(),
             cache: HashMap::new(),
             compiler: compiler.clone(),
-            current: (LayerConstants::ALL, LitConstants::default(), false),
+            current: (LayerConstants::ALL, LitConstants::default(), false, true),
             previous: None,
             anisotropy_inline: attachments_fit(&limits, &targets(GeometryPass::GBuffer, true)),
             fused_supported: attachments_fit(
@@ -158,7 +158,12 @@ impl GeometryPipelines {
     /// Select the constants for this frame or capture. Keep the current and
     /// previous specialisations, and only shaders still named by a material
     /// of this scene. Shader generations are unique across scenes.
+    #[cfg(test)]
     pub fn specialise(&mut self, layers: LayerConstants, scene: &Scene) {
+        self.specialise_for(layers, scene, true);
+    }
+
+    pub fn specialise_for(&mut self, layers: LayerConstants, scene: &Scene, soft_shadows: bool) {
         // The geometry pipelines' keys leave out what only the ray traces
         // read (`LitConstants::occlusion_specular`), so it is no change of
         // their specialisation.
@@ -169,6 +174,7 @@ impl GeometryPipelines {
                 ..LitConstants::of(scene)
             },
             scene.materials.counts.holds_transmissive(),
+            soft_shadows,
         );
         let changed = next != self.current;
         if changed {
@@ -200,8 +206,15 @@ impl GeometryPipelines {
         shader: Option<ShaderId>,
         use_pipeline: impl FnOnce(&wgpu::RenderPipeline) -> T,
     ) -> Option<T> {
-        let (layers, lit, transmission) = self.current;
-        let key = PipelineKey::new(pass, variant, shader, (layers, lit), transmission);
+        let (layers, lit, transmission, soft_shadows) = self.current;
+        let key = PipelineKey::new(
+            pass,
+            variant,
+            shader,
+            (layers, lit),
+            transmission,
+            soft_shadows,
+        );
         if let Some(pipeline) = self.cache.get(&key).and_then(Compiled::ready) {
             return Some(use_pipeline(pipeline));
         }
@@ -220,11 +233,19 @@ impl GeometryPipelines {
             return self.cache.get_mut(&key).and_then(Compiled::ready_mut);
         }
         let (label, job) = self.job(scene, key);
+        let shader_group = {
+            use std::hash::{Hash, Hasher};
+            let mut canonical = key;
+            canonical.variant.cull = Cull::None;
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            canonical.hash(&mut hasher);
+            hasher.finish().max(1)
+        };
         let compiler = self.compiler.clone();
         self.cache
             .entry(key)
             .or_default()
-            .get(&compiler, label, || job)
+            .get_grouped(&compiler, label, shader_group, || job)
     }
 
     /// The shader modules and pipelines it holds for game shaders.

@@ -247,7 +247,11 @@ impl TestRenderer {
             super::effective::SceneContent::of(scene, &input),
             shared.device(false, view.cull.occlusion_supported()),
         );
-        shared.pipelines.specialise(effective.layers, scene);
+        shared.pipelines.specialise_for(
+            effective.layers,
+            scene,
+            effective.shadow_filter == crate::view::effective::ShadowFilter::Soft,
+        );
         let history = view.begin_history(scene, &input);
         let traced = crate::stages::prepare::Prepare::traces(scene, &effective);
         scene.begin_frame(device, queue);

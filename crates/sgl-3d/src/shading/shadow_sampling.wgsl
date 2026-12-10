@@ -143,6 +143,10 @@ const SHADOW_OPACITY_CUTOFF:f32=.001;
 fn shadow_opacity_visibility(visibility:f32,opacity:f32)->f32 {
  return mix(1.,visibility,opacity);
 }
+// Whether the contact-hardening soft filter (SHADOW_FILTER_SOFT) is compiled
+// into this pipeline; off when Settings::soft_shadows is Off or in ray-hit
+// pipelines that never use soft shadow maps.
+override soft_shadows_enabled:bool=true;
 // The filter a receiver's shadows take.
 fn shadow_filter(receiver:u32)->u32 {
  if receiver==SHADOW_RECEIVER_MEDIUM {
@@ -151,7 +155,7 @@ fn shadow_filter(receiver:u32)->u32 {
  if receiver==SHADOW_RECEIVER_CAMERA && (frame.flags&FRAME_HARDWARE_SHADOW_FILTER)!=0u {
   return SHADOW_FILTER_HARDWARE_2X2;
  }
- if receiver==SHADOW_RECEIVER_CAMERA && (frame.flags&FRAME_SOFT_SHADOW_FILTER)!=0u {
+ if soft_shadows_enabled && receiver==SHADOW_RECEIVER_CAMERA && (frame.flags&FRAME_SOFT_SHADOW_FILTER)!=0u {
   return SHADOW_FILTER_SOFT;
  }
  return SHADOW_FILTER_GAUSSIAN;

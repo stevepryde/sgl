@@ -29,6 +29,10 @@
 // the query stops by returning and the ray reports a miss, so its
 // proceeds (on Metal, `next()` calls) pass the ray's remaining steps by
 // one at most. A triangle reported twice is judged the same twice.
+// Under the candidate form every masked mesh's BLAS geometry is non-opaque,
+// so committed hits that did not come from the candidate loop are opaque and
+// need no alpha-mask texel test.
+const SCENE_HARDWARE_COMMITTED_MASKED:bool=false;
 fn scene_hardware_query(ray:SceneRay,t_min:f32,mask:u32,first_hit:bool,receiver:vec2<u32>,sides:u32,open_end:bool,steps:ptr<function,u32>)->RawSceneHit {
  let miss=RawSceneHit(vec4(0u),vec4(0.));
  var query:ray_query;
@@ -52,7 +56,7 @@ fn scene_hardware_query(ray:SceneRay,t_min:f32,mask:u32,first_hit:bool,receiver:
   }
   let triangle=vec3(candidate.instance_custom_data,candidate.geometry_index,candidate.primitive_index);
   let hit=RawSceneHit(vec4(SCENE_HARDWARE_COMMITTED,triangle),vec4(candidate.t,candidate.barycentrics,0.));
-  if scene_hardware_accepts(ray,hit,receiver,sides,open_end) {
+  if scene_hardware_accepts(ray,hit,receiver,sides,open_end,true) {
    rayQueryConfirmIntersection(&query);
    confirmed=triangle;
   }

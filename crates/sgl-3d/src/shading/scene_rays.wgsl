@@ -146,23 +146,38 @@ fn scene_sample_level(texels:u32,size:vec2<u32>,is_bc7:bool,uv:vec2<f32>,state:u
  let isize=vec2<i32>(size);
  let wrap_x=sampler_wrap_mode(state,0u);
  let wrap_y=sampler_wrap_mode(state,1u);
+ var x0:u32;
+ var x1:u32;
+ var y0:u32;
+ var y1:u32;
+ var f=vec2(0.);
+ var taps=1u;
  if !linear {
   let p=vec2<i32>(floor(uv*vec2<f32>(size)));
-  let x=u32(sampler_wrap(p.x,isize.x,wrap_x));
-  let y=u32(sampler_wrap(p.y,isize.y,wrap_y));
-  return scene_texel_wrapped(texels,size.x,is_bc7,x,y,srgb);
+  x0=u32(sampler_wrap(p.x,isize.x,wrap_x));
+  y0=u32(sampler_wrap(p.y,isize.y,wrap_y));
+  x1=x0;
+  y1=y0;
+ } else {
+  let footprint=sampler_linear(uv*vec2<f32>(size));
+  let i=footprint.texel;
+  f=footprint.weight;
+  x0=u32(sampler_wrap(i.x,isize.x,wrap_x));
+  x1=u32(sampler_wrap(i.x+1,isize.x,wrap_x));
+  y0=u32(sampler_wrap(i.y,isize.y,wrap_y));
+  y1=u32(sampler_wrap(i.y+1,isize.y,wrap_y));
+  taps=4u;
  }
- let footprint=sampler_linear(uv*vec2<f32>(size));
- let i=footprint.texel;
- let f=footprint.weight;
- let x0=u32(sampler_wrap(i.x,isize.x,wrap_x));
- let x1=u32(sampler_wrap(i.x+1,isize.x,wrap_x));
- let y0=u32(sampler_wrap(i.y,isize.y,wrap_y));
- let y1=u32(sampler_wrap(i.y+1,isize.y,wrap_y));
- return mix(
-  mix(scene_texel_wrapped(texels,size.x,is_bc7,x0,y0,srgb),scene_texel_wrapped(texels,size.x,is_bc7,x1,y0,srgb),f.x),
-  mix(scene_texel_wrapped(texels,size.x,is_bc7,x0,y1,srgb),scene_texel_wrapped(texels,size.x,is_bc7,x1,y1,srgb),f.x),
-  f.y);
+ var samples=array<vec4<f32>,4>(vec4(0.),vec4(0.),vec4(0.),vec4(0.));
+ for (var tap=0u;tap<taps;tap++) {
+  let x=select(x0,x1,(tap&1u)!=0u);
+  let y=select(y0,y1,(tap&2u)!=0u);
+  samples[tap]=scene_texel_wrapped(texels,size.x,is_bc7,x,y,srgb);
+ }
+ if !linear {
+  return samples[0];
+ }
+ return mix(mix(samples[0],samples[1],f.x),mix(samples[2],samples[3],f.x),f.y);
 }
 // An image at `uv` under its map binding's sampler state `state`, where a
 // ray's cone covers `footprint` of its UV square (surface_ray.wgsl,
@@ -192,42 +207,64 @@ fn scene_sample_texture(image_word:u32,uv:vec2<f32>,state:u32,srgb:bool,footprin
  if footprint>0. {
   lod=.5*log2(footprint*f32(size.x)*f32(size.y));
  }
- if !(lod>0.) {
-  return scene_sample_level(first,size,is_bc7,uv,state,(state&SAMPLER_MAG_LINEAR)!=0u,srgb);
+ var linear=(state&SAMPLER_MAG_LINEAR)!=0u;
+ var upper_texels=first;
+ var upper_size=size;
+ var lower_texels=first;
+ var lower_size=size;
+ var blend=0.;
+ var steps=1u;
+ if lod>0. {
+  linear=(state&SAMPLER_MIN_LINEAR)!=0u;
+  var chain=scene_source[image_word+SCENE_IMAGE_DATA_CHAIN];
+  if srgb {
+   chain=scene_source[image_word+SCENE_IMAGE_COLOR_CHAIN];
+  }
+  let mip=sampler_mip_filter(state);
+  var last=0u;
+  if chain!=0u && mip!=SAMPLER_MIP_NONE {
+   last=min(scene_source[image_word+SCENE_IMAGE_LEVELS],SCENE_IMAGE_MOST_LEVELS)-1u;
+  }
+  if last>0u {
+   let clamped=min(lod,f32(last));
+   if mip==SAMPLER_MIP_NEAREST {
+    let level=min(u32(max(ceil(clamped+.5)-1.,0.)),last);
+    upper_texels=scene_level_texels(image_word,size,is_bc7,chain,level);
+    upper_size=scene_level_size(size,level);
+   } else {
+    let upper=min(u32(floor(clamped)),last);
+    let lower=min(upper+1u,last);
+    upper_texels=scene_level_texels(image_word,size,is_bc7,chain,upper);
+    upper_size=scene_level_size(size,upper);
+    if lower!=upper {
+     // The level below follows it in the chain; level 1 starts the chain.
+     lower_texels=upper_texels+scene_level_words(size,is_bc7,upper);
+     if upper==0u {
+      lower_texels=image_word+chain;
+     }
+     lower_size=scene_level_size(size,lower);
+     blend=clamped-f32(upper);
+     steps=2u;
+    }
+   }
+  }
  }
- let linear=(state&SAMPLER_MIN_LINEAR)!=0u;
- var chain=scene_source[image_word+SCENE_IMAGE_DATA_CHAIN];
- if srgb {
-  chain=scene_source[image_word+SCENE_IMAGE_COLOR_CHAIN];
+ var above=vec4(0.);
+ var below=vec4(0.);
+ for (var step=0u;step<steps;step++) {
+  let texels=select(upper_texels,lower_texels,step!=0u);
+  let at=select(upper_size,lower_size,step!=0u);
+  let sample=scene_sample_level(texels,at,is_bc7,uv,state,linear,srgb);
+  if step==0u {
+   above=sample;
+  } else {
+   below=sample;
+  }
  }
- let mip=sampler_mip_filter(state);
- var last=0u;
- if chain!=0u && mip!=SAMPLER_MIP_NONE {
-  last=min(scene_source[image_word+SCENE_IMAGE_LEVELS],SCENE_IMAGE_MOST_LEVELS)-1u;
- }
- if last==0u {
-  return scene_sample_level(first,size,is_bc7,uv,state,linear,srgb);
- }
- let clamped=min(lod,f32(last));
- if mip==SAMPLER_MIP_NEAREST {
-  let level=min(u32(max(ceil(clamped+.5)-1.,0.)),last);
-  let at=scene_level_size(size,level);
-  return scene_sample_level(scene_level_texels(image_word,size,is_bc7,chain,level),at,is_bc7,uv,state,linear,srgb);
- }
- let upper=min(u32(floor(clamped)),last);
- let lower=min(upper+1u,last);
- let upper_texels=scene_level_texels(image_word,size,is_bc7,chain,upper);
- let above=scene_sample_level(upper_texels,scene_level_size(size,upper),is_bc7,uv,state,linear,srgb);
- if lower==upper {
+ if steps==1u {
   return above;
  }
- // The level below follows it in the chain; level 1 starts the chain.
- var lower_texels=upper_texels+scene_level_words(size,is_bc7,upper);
- if upper==0u {
-  lower_texels=image_word+chain;
- }
- let below=scene_sample_level(lower_texels,scene_level_size(size,lower),is_bc7,uv,state,linear,srgb);
- return mix(above,below,clamped-f32(upper));
+ return mix(above,below,blend);
 }
 // Image `image_word` at `uv` at a ray hit whose cone covers `footprint` of
 // its UV square (scene_sample_texture), as map binding `slot`

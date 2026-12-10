@@ -139,15 +139,28 @@ fn ray_normal(hit:SceneHit,material:SceneMaterial,cone:RayCone)->vec3<f32> {
  let footprint=ray_map_footprint(hit,material,MATERIAL_SLOT_RELIEF,cone);
  if normal_maps_enabled && (material.values.maps&MATERIAL_MAP_NORMAL)!=0u {
   let normal_map=material.textures[SCENE_TEXTURE_NORMAL];
-  var mapped:vec3<f32>;
-  if (material.values.flags&MATERIAL_NORMAL_LAYERS)!=0u {
-   let phase=frame.animation_phase;
-   let first=scene_sample_map(material.values.map_samplers,normal_map,MATERIAL_SLOT_RELIEF,material_normal_layer_uv(material.values.normal_layers[0],uv,phase),false,footprint);
-   let second=scene_sample_map(material.values.map_samplers,normal_map,MATERIAL_SLOT_RELIEF,material_normal_layer_uv(material.values.normal_layers[1],uv,phase),false,footprint);
-   mapped=material_layered_normal(material.values,first,second);
-  } else {
-   mapped=material_mapped_normal(material.values,scene_sample_map(material.values.map_samplers,normal_map,MATERIAL_SLOT_RELIEF,uv,false,footprint));
+  let layered=(material.values.flags&MATERIAL_NORMAL_LAYERS)!=0u;
+  let phase=frame.animation_phase;
+  let layers=select(1u,2u,layered);
+  var first=vec4(0.);
+  var second=vec4(0.);
+  for (var layer=0u;layer<layers;layer++) {
+   var sample_uv=uv;
+   if layered {
+    var params=material.values.normal_layers[0];
+    if layer!=0u {
+     params=material.values.normal_layers[1];
+    }
+    sample_uv=material_normal_layer_uv(params,uv,phase);
+   }
+   let sample=scene_sample_map(material.values.map_samplers,normal_map,MATERIAL_SLOT_RELIEF,sample_uv,false,footprint);
+   if layer==0u {
+    first=sample;
+   } else {
+    second=sample;
+   }
   }
+  let mapped=select(material_mapped_normal(material.values,first),material_layered_normal(material.values,first,second),layered);
   n=normalize(ray_map_frame(hit,material,MATERIAL_SLOT_RELIEF)*mapped);
  }
  // MaterialNode.NORMAL selects normalMap OR ELSE bumpMap: a bump map is in
@@ -156,15 +169,20 @@ fn ray_normal(hit:SceneHit,material:SceneMaterial,cone:RayCone)->vec3<f32> {
  if bump_maps_enabled && (material.values.maps&MATERIAL_MAP_BUMP)!=0u {
   // One authored texel on each UV axis gives the bump surface gradient, per
   // metre where raster's is per pixel: a hit has no pixel footprint (D-45).
-  let step=1./vec2<f32>(scene_texture_size(material.textures[SCENE_TEXTURE_BUMP]));
-  let u=vec2(step.x,0.);
-  let v=vec2(0.,step.y);
+  let bump_map=material.textures[SCENE_TEXTURE_BUMP];
+  let step=1./vec2<f32>(scene_texture_size(bump_map));
   // Along the bump map's own coordinates.
   let frame=ray_slot_frame(hit,material,MATERIAL_SLOT_RELIEF);
   let du=frame.du;
   let dv=frame.dv;
-  let dhdu=(scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_BUMP],MATERIAL_SLOT_RELIEF,uv+u,false,footprint).r-scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_BUMP],MATERIAL_SLOT_RELIEF,uv-u,false,footprint).r)/(2.*step.x)*material.values.bump_scale;
-  let dhdv=(scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_BUMP],MATERIAL_SLOT_RELIEF,uv+v,false,footprint).r-scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_BUMP],MATERIAL_SLOT_RELIEF,uv-v,false,footprint).r)/(2.*step.y)*material.values.bump_scale;
+  let offsets=array<vec2<f32>,4>(vec2(step.x,0.),vec2(-step.x,0.),vec2(0.,step.y),vec2(0.,-step.y));
+  let taps=select(0u,4u,bump_map!=0u);
+  var heights=array<f32,4>(1.,1.,1.,1.);
+  for (var tap=0u;tap<taps;tap++) {
+   heights[tap]=scene_sample_map(material.values.map_samplers,bump_map,MATERIAL_SLOT_RELIEF,uv+offsets[tap],false,footprint).r;
+  }
+  let dhdu=(heights[0]-heights[1])/(2.*step.x)*material.values.bump_scale;
+  let dhdv=(heights[2]-heights[3])/(2.*step.y)*material.values.bump_scale;
   // Match Three's faceDirection correction while retaining the physical UV
   // height-gradient contract and current central-difference samples.
   let a=cross(dv,n);
@@ -197,19 +215,401 @@ fn ray_emission(hit:SceneHit,material:SceneMaterial,cone:RayCone)->vec3<f32> {
  }
  return emission;
 }
+// Material map samples for a ray hit, gathered in one loop over a bitmask of
+// active non-zero textures so backend compilers inline `scene_sample_texture`
+// (and its BC7 decoder) once instead of per map slot.
+const RAY_FETCH_BASE:u32=0u;
+const RAY_FETCH_EMISSION:u32=1u;
+const RAY_FETCH_MR:u32=2u;
+const RAY_FETCH_NORMAL_0:u32=3u;
+const RAY_FETCH_NORMAL_1:u32=4u;
+const RAY_FETCH_BUMP_0:u32=5u;
+const RAY_FETCH_BUMP_1:u32=6u;
+const RAY_FETCH_BUMP_2:u32=7u;
+const RAY_FETCH_BUMP_3:u32=8u;
+const RAY_FETCH_ANISOTROPY:u32=9u;
+const RAY_FETCH_CLEARCOAT:u32=10u;
+const RAY_FETCH_COAT_ROUGHNESS:u32=11u;
+const RAY_FETCH_COAT_NORMAL:u32=12u;
+const RAY_FETCH_SPECULAR:u32=13u;
+const RAY_FETCH_SPECULAR_COLOR:u32=14u;
+const RAY_FETCH_OCCLUSION:u32=15u;
+const RAY_FETCH_SHEEN_COLOR:u32=16u;
+const RAY_FETCH_SHEEN_ROUGHNESS:u32=17u;
+const RAY_FETCH_DIFFUSE_TRANSMISSION:u32=18u;
+const RAY_FETCH_DIFFUSE_TRANSMISSION_COLOR:u32=19u;
+const RAY_FETCH_THICKNESS:u32=20u;
+const RAY_FETCH_IRIDESCENCE:u32=21u;
+const RAY_FETCH_IRIDESCENCE_THICKNESS:u32=22u;
+
+struct RaySurfaceMaps {
+ base:vec4<f32>,
+ emission:vec3<f32>,
+ mr:vec4<f32>,
+ normal0:vec4<f32>,
+ normal1:vec4<f32>,
+ bump:vec4<f32>,
+ anisotropy:vec3<f32>,
+ clearcoat:vec4<f32>,
+ coat_roughness:vec4<f32>,
+ coat_normal:vec4<f32>,
+ specular:vec4<f32>,
+ specular_color:vec4<f32>,
+ occlusion:vec4<f32>,
+ sheen_color:vec4<f32>,
+ sheen_roughness:vec4<f32>,
+ diffuse_transmission:vec4<f32>,
+ diffuse_transmission_color:vec4<f32>,
+ thickness:vec4<f32>,
+ iridescence:vec4<f32>,
+ iridescence_thickness:vec4<f32>,
+ has_relief_frame:bool,
+ has_coat_normal_frame:bool,
+}
+
+fn ray_fetch_surface_maps(hit:SceneHit,material:SceneMaterial,cone:RayCone,need_base_emission:bool,own_light:bool,unlit:bool,probe_hit:bool)->RaySurfaceMaps {
+ var out=RaySurfaceMaps(
+  vec4(1.),vec3(1.),vec4(1.),vec4(1.),vec4(1.),vec4(1.),vec3(1.),
+  vec4(1.),vec4(1.),vec4(1.),vec4(1.),vec4(1.),vec4(1.),vec4(1.),
+  vec4(1.),vec4(1.),vec4(1.),vec4(1.),vec4(1.),vec4(1.),false,false,
+ );
+ let maps=material.values.maps;
+ var pending=0u;
+ if need_base_emission {
+  if material.textures[SCENE_TEXTURE_BASE]!=0u {
+   pending|=1u<<RAY_FETCH_BASE;
+  }
+  if own_light && material.textures[SCENE_TEXTURE_EMISSION]!=0u {
+   pending|=1u<<RAY_FETCH_EMISSION;
+  }
+ }
+ var relief_uv=vec2(0.);
+ var relief_footprint=0.;
+ var bump_step=vec2(0.);
+ var more=SceneMoreMaps(0u,vec2(0.));
+ var specular_image=0u;
+ var specular_color_image=0u;
+ var occlusion_image=0u;
+ if !unlit {
+  if material.textures[SCENE_TEXTURE_METALLIC_ROUGHNESS]!=0u {
+   pending|=1u<<RAY_FETCH_MR;
+  }
+  let want_normal=normal_maps_enabled && (maps&MATERIAL_MAP_NORMAL)!=0u;
+  let want_bump=bump_maps_enabled && (maps&MATERIAL_MAP_BUMP)!=0u;
+  if want_normal || want_bump {
+   out.has_relief_frame=ray_has_map_frame(hit,material,MATERIAL_SLOT_RELIEF);
+   if out.has_relief_frame {
+    relief_uv=ray_map_uv(hit,material,MATERIAL_SLOT_RELIEF);
+    relief_footprint=ray_map_footprint(hit,material,MATERIAL_SLOT_RELIEF,cone);
+    if want_normal && material.textures[SCENE_TEXTURE_NORMAL]!=0u {
+     pending|=1u<<RAY_FETCH_NORMAL_0;
+     if (material.values.flags&MATERIAL_NORMAL_LAYERS)!=0u {
+      pending|=1u<<RAY_FETCH_NORMAL_1;
+     }
+    }
+    if want_bump && material.textures[SCENE_TEXTURE_BUMP]!=0u {
+     bump_step=1./vec2<f32>(scene_texture_size(material.textures[SCENE_TEXTURE_BUMP]));
+     pending|=(1u<<RAY_FETCH_BUMP_0)|(1u<<RAY_FETCH_BUMP_1)|(1u<<RAY_FETCH_BUMP_2)|(1u<<RAY_FETCH_BUMP_3);
+    }
+   }
+  }
+  if !probe_hit && material.values.anisotropy_strength>0. && material.textures[SCENE_TEXTURE_ANISOTROPY]!=0u {
+   pending|=1u<<RAY_FETCH_ANISOTROPY;
+  }
+  if material.values.coat>0. {
+   if material.textures[SCENE_TEXTURE_CLEARCOAT]!=0u {
+    pending|=1u<<RAY_FETCH_CLEARCOAT;
+   }
+   if !probe_hit && material.textures[SCENE_TEXTURE_COAT_ROUGHNESS]!=0u {
+    pending|=1u<<RAY_FETCH_COAT_ROUGHNESS;
+   }
+   if normal_maps_enabled && (maps&MATERIAL_MAP_COAT_NORMAL)!=0u {
+    out.has_coat_normal_frame=ray_has_map_frame(hit,material,MATERIAL_SLOT_COAT_NORMAL);
+    if out.has_coat_normal_frame && material.textures[SCENE_TEXTURE_COAT_NORMAL]!=0u {
+     pending|=1u<<RAY_FETCH_COAT_NORMAL;
+    }
+   }
+  }
+  if occlusion_specular_maps_enabled && (maps&(MATERIAL_MAP_SPECULAR|MATERIAL_MAP_SPECULAR_COLOR|MATERIAL_MAP_OCCLUSION))!=0u {
+   more=scene_hit_more_maps(hit,material);
+   if (maps&MATERIAL_MAP_SPECULAR)!=0u {
+    specular_image=scene_material_texture(material,SCENE_TEXTURE_SPECULAR);
+    if specular_image!=0u {
+     pending|=1u<<RAY_FETCH_SPECULAR;
+    }
+   }
+   if (maps&MATERIAL_MAP_SPECULAR_COLOR)!=0u {
+    specular_color_image=scene_material_texture(material,SCENE_TEXTURE_SPECULAR_COLOR);
+    if specular_color_image!=0u {
+     pending|=1u<<RAY_FETCH_SPECULAR_COLOR;
+    }
+   }
+   if (maps&MATERIAL_MAP_OCCLUSION)!=0u {
+    occlusion_image=scene_material_texture(material,SCENE_TEXTURE_OCCLUSION);
+    if occlusion_image!=0u {
+     pending|=1u<<RAY_FETCH_OCCLUSION;
+    }
+   }
+  }
+  if sheens_enabled && !probe_hit && any(material.values.sheen>vec3(0.)) {
+   if material.textures[SCENE_TEXTURE_SHEEN_COLOR]!=0u {
+    pending|=1u<<RAY_FETCH_SHEEN_COLOR;
+   }
+   if material.textures[SCENE_TEXTURE_SHEEN_ROUGHNESS]!=0u {
+    pending|=1u<<RAY_FETCH_SHEEN_ROUGHNESS;
+   }
+  }
+  if diffuse_transmission_enabled && material.values.diffuse_transmission>0. {
+   if material.textures[SCENE_TEXTURE_DIFFUSE_TRANSMISSION]!=0u {
+    pending|=1u<<RAY_FETCH_DIFFUSE_TRANSMISSION;
+   }
+   if material.textures[SCENE_TEXTURE_DIFFUSE_TRANSMISSION_COLOR]!=0u {
+    pending|=1u<<RAY_FETCH_DIFFUSE_TRANSMISSION_COLOR;
+   }
+   if material.textures[SCENE_TEXTURE_THICKNESS]!=0u {
+    pending|=1u<<RAY_FETCH_THICKNESS;
+   }
+  }
+  if films_enabled && material.values.iridescence>0. {
+   if material.textures[SCENE_TEXTURE_IRIDESCENCE]!=0u {
+    pending|=1u<<RAY_FETCH_IRIDESCENCE;
+   }
+   if material.textures[SCENE_TEXTURE_IRIDESCENCE_THICKNESS]!=0u {
+    pending|=1u<<RAY_FETCH_IRIDESCENCE_THICKNESS;
+   }
+  }
+ }
+ while pending!=0u {
+  let kind=countTrailingZeros(pending);
+  pending&=pending-1u;
+  var image=0u;
+  var slot=MATERIAL_SLOT_BASE;
+  var srgb=false;
+  var custom_uv=false;
+  var is_more=false;
+  var sample_uv=vec2(0.);
+  var footprint=0.;
+  switch kind {
+   case RAY_FETCH_BASE: {
+    image=material.textures[SCENE_TEXTURE_BASE];
+    slot=MATERIAL_SLOT_BASE;
+    srgb=true;
+   }
+   case RAY_FETCH_EMISSION: {
+    image=material.textures[SCENE_TEXTURE_EMISSION];
+    slot=MATERIAL_SLOT_EMISSION;
+    srgb=true;
+   }
+   case RAY_FETCH_MR: {
+    image=material.textures[SCENE_TEXTURE_METALLIC_ROUGHNESS];
+    slot=MATERIAL_SLOT_METALLIC_ROUGHNESS;
+   }
+   case RAY_FETCH_NORMAL_0,RAY_FETCH_NORMAL_1: {
+    if normal_maps_enabled {
+     image=material.textures[SCENE_TEXTURE_NORMAL];
+     slot=MATERIAL_SLOT_RELIEF;
+     custom_uv=true;
+     footprint=relief_footprint;
+     sample_uv=relief_uv;
+     if (material.values.flags&MATERIAL_NORMAL_LAYERS)!=0u {
+      var params=material.values.normal_layers[0];
+      if kind==RAY_FETCH_NORMAL_1 {
+       params=material.values.normal_layers[1];
+      }
+      sample_uv=material_normal_layer_uv(params,relief_uv,frame.animation_phase);
+     }
+    }
+   }
+   case RAY_FETCH_BUMP_0,RAY_FETCH_BUMP_1,RAY_FETCH_BUMP_2,RAY_FETCH_BUMP_3: {
+    if bump_maps_enabled {
+     image=material.textures[SCENE_TEXTURE_BUMP];
+     slot=MATERIAL_SLOT_RELIEF;
+     custom_uv=true;
+     footprint=relief_footprint;
+     var delta=vec2(0.,-bump_step.y);
+     if kind==RAY_FETCH_BUMP_0 {
+      delta=vec2(bump_step.x,0.);
+     } else if kind==RAY_FETCH_BUMP_1 {
+      delta=vec2(-bump_step.x,0.);
+     } else if kind==RAY_FETCH_BUMP_2 {
+      delta=vec2(0.,bump_step.y);
+     }
+     sample_uv=relief_uv+delta;
+    }
+   }
+   case RAY_FETCH_ANISOTROPY: {
+    if !probe_hit {
+     image=material.textures[SCENE_TEXTURE_ANISOTROPY];
+     slot=MATERIAL_SLOT_ANISOTROPY;
+    }
+   }
+   case RAY_FETCH_CLEARCOAT: {
+    image=material.textures[SCENE_TEXTURE_CLEARCOAT];
+    slot=MATERIAL_SLOT_CLEARCOAT;
+   }
+   case RAY_FETCH_COAT_ROUGHNESS: {
+    if !probe_hit {
+     image=material.textures[SCENE_TEXTURE_COAT_ROUGHNESS];
+     slot=MATERIAL_SLOT_COAT_ROUGHNESS;
+    }
+   }
+   case RAY_FETCH_COAT_NORMAL: {
+    if normal_maps_enabled {
+     image=material.textures[SCENE_TEXTURE_COAT_NORMAL];
+     slot=MATERIAL_SLOT_COAT_NORMAL;
+    }
+   }
+   case RAY_FETCH_SPECULAR: {
+    if occlusion_specular_maps_enabled {
+     image=specular_image;
+     slot=MATERIAL_SLOT_SPECULAR;
+     is_more=true;
+    }
+   }
+   case RAY_FETCH_SPECULAR_COLOR: {
+    if occlusion_specular_maps_enabled {
+     image=specular_color_image;
+     slot=MATERIAL_SLOT_SPECULAR_COLOR;
+     srgb=true;
+     is_more=true;
+    }
+   }
+   case RAY_FETCH_OCCLUSION: {
+    if occlusion_specular_maps_enabled {
+     image=occlusion_image;
+     slot=MATERIAL_SLOT_OCCLUSION;
+     is_more=true;
+    }
+   }
+   case RAY_FETCH_SHEEN_COLOR: {
+    if sheens_enabled && !probe_hit {
+     image=material.textures[SCENE_TEXTURE_SHEEN_COLOR];
+     slot=MATERIAL_SLOT_SHEEN_COLOR;
+     srgb=true;
+    }
+   }
+   case RAY_FETCH_SHEEN_ROUGHNESS: {
+    if sheens_enabled && !probe_hit {
+     image=material.textures[SCENE_TEXTURE_SHEEN_ROUGHNESS];
+     slot=MATERIAL_SLOT_SHEEN_ROUGHNESS;
+    }
+   }
+   case RAY_FETCH_DIFFUSE_TRANSMISSION: {
+    if diffuse_transmission_enabled {
+     image=material.textures[SCENE_TEXTURE_DIFFUSE_TRANSMISSION];
+     slot=MATERIAL_SLOT_DIFFUSE_TRANSMISSION;
+    }
+   }
+   case RAY_FETCH_DIFFUSE_TRANSMISSION_COLOR: {
+    if diffuse_transmission_enabled {
+     image=material.textures[SCENE_TEXTURE_DIFFUSE_TRANSMISSION_COLOR];
+     slot=MATERIAL_SLOT_DIFFUSE_TRANSMISSION_COLOR;
+     srgb=true;
+    }
+   }
+   case RAY_FETCH_THICKNESS: {
+    if diffuse_transmission_enabled {
+     image=material.textures[SCENE_TEXTURE_THICKNESS];
+     slot=MATERIAL_SLOT_THICKNESS;
+    }
+   }
+   case RAY_FETCH_IRIDESCENCE: {
+    if films_enabled {
+     image=material.textures[SCENE_TEXTURE_IRIDESCENCE];
+     slot=MATERIAL_SLOT_IRIDESCENCE;
+    }
+   }
+   case RAY_FETCH_IRIDESCENCE_THICKNESS: {
+    if films_enabled {
+     image=material.textures[SCENE_TEXTURE_IRIDESCENCE_THICKNESS];
+     slot=MATERIAL_SLOT_IRIDESCENCE_THICKNESS;
+    }
+   }
+   default: {}
+  }
+  if image==0u {
+   continue;
+  }
+  var state=0u;
+  if occlusion_specular_maps_enabled && is_more {
+   sample_uv=scene_more_map_uv(material,more.word,slot,hit.uv,more.uv1);
+   state=material_more_map_sampler(more.word,slot);
+   footprint=ray_more_map_footprint(hit,material,more,slot,cone);
+  } else {
+   if !custom_uv {
+    sample_uv=ray_map_uv(hit,material,slot);
+    footprint=ray_map_footprint(hit,material,slot,cone);
+   }
+   state=material_map_sampler(material.values.map_samplers,slot);
+  }
+  let texel=scene_sample_texture(image,sample_uv,state,srgb,footprint);
+  switch kind {
+   case RAY_FETCH_BASE: { out.base=texel; }
+   case RAY_FETCH_EMISSION: { out.emission=texel.rgb; }
+   case RAY_FETCH_MR: { out.mr=texel; }
+   case RAY_FETCH_NORMAL_0: { if normal_maps_enabled { out.normal0=texel; } }
+   case RAY_FETCH_NORMAL_1: { if normal_maps_enabled { out.normal1=texel; } }
+   case RAY_FETCH_BUMP_0: { if bump_maps_enabled { out.bump.x=texel.r; } }
+   case RAY_FETCH_BUMP_1: { if bump_maps_enabled { out.bump.y=texel.r; } }
+   case RAY_FETCH_BUMP_2: { if bump_maps_enabled { out.bump.z=texel.r; } }
+   case RAY_FETCH_BUMP_3: { if bump_maps_enabled { out.bump.w=texel.r; } }
+   case RAY_FETCH_ANISOTROPY: { if !probe_hit { out.anisotropy=texel.rgb; } }
+   case RAY_FETCH_CLEARCOAT: { out.clearcoat=texel; }
+   case RAY_FETCH_COAT_ROUGHNESS: { if !probe_hit { out.coat_roughness=texel; } }
+   case RAY_FETCH_COAT_NORMAL: { if normal_maps_enabled { out.coat_normal=texel; } }
+   case RAY_FETCH_SPECULAR: { if occlusion_specular_maps_enabled { out.specular=texel; } }
+   case RAY_FETCH_SPECULAR_COLOR: { if occlusion_specular_maps_enabled { out.specular_color=texel; } }
+   case RAY_FETCH_OCCLUSION: { if occlusion_specular_maps_enabled { out.occlusion=texel; } }
+   case RAY_FETCH_SHEEN_COLOR: { if sheens_enabled && !probe_hit { out.sheen_color=texel; } }
+   case RAY_FETCH_SHEEN_ROUGHNESS: { if sheens_enabled && !probe_hit { out.sheen_roughness=texel; } }
+   case RAY_FETCH_DIFFUSE_TRANSMISSION: { if diffuse_transmission_enabled { out.diffuse_transmission=texel; } }
+   case RAY_FETCH_DIFFUSE_TRANSMISSION_COLOR: { if diffuse_transmission_enabled { out.diffuse_transmission_color=texel; } }
+   case RAY_FETCH_THICKNESS: { if diffuse_transmission_enabled { out.thickness=texel; } }
+   case RAY_FETCH_IRIDESCENCE: { if films_enabled { out.iridescence=texel; } }
+   case RAY_FETCH_IRIDESCENCE_THICKNESS: { if films_enabled { out.iridescence_thickness=texel; } }
+   default: {}
+  }
+ }
+ return out;
+}
+
 // Its decals are those of `clusters`, the ray hits' lists; its maps are
 // sampled where `cone` covers them (ray_map_footprint).
 fn ray_surface(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emission:vec3<f32>,outgoing:vec3<f32>,clusters:ClusterRange,cone:RayCone)->Surface {
- let mr=scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_METALLIC_ROUGHNESS],MATERIAL_SLOT_METALLIC_ROUGHNESS,ray_map_uv(hit,material,MATERIAL_SLOT_METALLIC_ROUGHNESS),false,ray_map_footprint(hit,material,MATERIAL_SLOT_METALLIC_ROUGHNESS,cone));
+ let fetched=ray_fetch_surface_maps(hit,material,cone,false,false,false,false);
+ return ray_surface_from_maps(hit,material,base,emission,outgoing,clusters,fetched,false);
+}
+fn ray_surface_from_maps(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emission:vec3<f32>,outgoing:vec3<f32>,clusters:ClusterRange,fetched:RaySurfaceMaps,probe_hit:bool)->Surface {
  let unlit=(material.values.flags&MATERIAL_UNLIT)!=0u;
- var decaled=DecalSurface(base.rgb,ray_normal(hit,material,cone),material.values.roughness*mr.g,material.values.metallic*mr.b);
+ let maps=material.values.maps;
+ var relief_n=hit.normal;
+ if fetched.has_relief_frame {
+  if normal_maps_enabled && (maps&MATERIAL_MAP_NORMAL)!=0u {
+   let layered=(material.values.flags&MATERIAL_NORMAL_LAYERS)!=0u;
+   let mapped=select(material_mapped_normal(material.values,fetched.normal0),material_layered_normal(material.values,fetched.normal0,fetched.normal1),layered);
+   relief_n=normalize(ray_map_frame(hit,material,MATERIAL_SLOT_RELIEF)*mapped);
+  }
+  if bump_maps_enabled && (maps&MATERIAL_MAP_BUMP)!=0u {
+   let step=1./vec2<f32>(scene_texture_size(material.textures[SCENE_TEXTURE_BUMP]));
+   let frame=ray_slot_frame(hit,material,MATERIAL_SLOT_RELIEF);
+   let du=frame.du;
+   let dv=frame.dv;
+   let dhdu=(fetched.bump.x-fetched.bump.y)/(2.*step.x)*material.values.bump_scale;
+   let dhdv=(fetched.bump.z-fetched.bump.w)/(2.*step.y)*material.values.bump_scale;
+   let a=cross(dv,relief_n);
+   let b=cross(relief_n,du);
+   let determinant=dot(du,a)*select(-1.,1.,hit.front_face);
+   relief_n=normalize(abs(determinant)*relief_n-sign(determinant)*(dhdu*a+dhdv*b));
+  }
+ }
+ var decaled=DecalSurface(base.rgb,relief_n,material.values.roughness*fetched.mr.g,material.values.metallic*fetched.mr.b);
  if !unlit {
   decaled=decal_surface(decaled,clusters,hit.position,hit.normal,vec3(0.),vec3(0.));
  }
  let n=decaled.normal;
  var anisotropy=vec4(0.);
- if material.values.anisotropy_strength>0. {
-  anisotropy=pbr_resolve_anisotropy(n,ray_tangent_frame(hit),material.values.anisotropy_strength,material.values.anisotropy_rotation,(material.values.maps&MATERIAL_MAP_ANISOTROPY)!=0u,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_ANISOTROPY],MATERIAL_SLOT_ANISOTROPY,ray_map_uv(hit,material,MATERIAL_SLOT_ANISOTROPY),false,ray_map_footprint(hit,material,MATERIAL_SLOT_ANISOTROPY,cone)).rgb);
+ if !probe_hit && material.values.anisotropy_strength>0. {
+  anisotropy=pbr_resolve_anisotropy(n,ray_tangent_frame(hit),material.values.anisotropy_strength,material.values.anisotropy_rotation,(maps&MATERIAL_MAP_ANISOTROPY)!=0u,fetched.anisotropy);
  }
  var s:Surface;
  s.position=hit.position;
@@ -226,20 +626,16 @@ fn ray_surface(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emission:vec3<
  // factors and the metallic-roughness texel, as before those maps existed.
  var specular=vec4(1.);
  var specular_color=vec4(1.);
- var occlusion=mr;
+ var occlusion=fetched.mr;
  if occlusion_specular_maps_enabled {
-  let maps=material.values.maps;
-  if (maps&(MATERIAL_MAP_SPECULAR|MATERIAL_MAP_SPECULAR_COLOR|MATERIAL_MAP_OCCLUSION))!=0u {
-   let more=scene_hit_more_maps(hit,material);
-   if (maps&MATERIAL_MAP_SPECULAR)!=0u {
-    specular=scene_sample_more_map(more,hit.uv,material,scene_material_texture(material,SCENE_TEXTURE_SPECULAR),MATERIAL_SLOT_SPECULAR,false,ray_more_map_footprint(hit,material,more,MATERIAL_SLOT_SPECULAR,cone));
-   }
-   if (maps&MATERIAL_MAP_SPECULAR_COLOR)!=0u {
-    specular_color=scene_sample_more_map(more,hit.uv,material,scene_material_texture(material,SCENE_TEXTURE_SPECULAR_COLOR),MATERIAL_SLOT_SPECULAR_COLOR,true,ray_more_map_footprint(hit,material,more,MATERIAL_SLOT_SPECULAR_COLOR,cone));
-   }
-   if (maps&MATERIAL_MAP_OCCLUSION)!=0u {
-    occlusion=scene_sample_more_map(more,hit.uv,material,scene_material_texture(material,SCENE_TEXTURE_OCCLUSION),MATERIAL_SLOT_OCCLUSION,false,ray_more_map_footprint(hit,material,more,MATERIAL_SLOT_OCCLUSION,cone));
-   }
+  if (maps&MATERIAL_MAP_SPECULAR)!=0u {
+   specular=fetched.specular;
+  }
+  if (maps&MATERIAL_MAP_SPECULAR_COLOR)!=0u {
+   specular_color=fetched.specular_color;
+  }
+  if (maps&MATERIAL_MAP_OCCLUSION)!=0u {
+   occlusion=fetched.occlusion;
   }
  }
  s.specular=material_specular(material.values,specular);
@@ -250,9 +646,13 @@ fn ray_surface(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emission:vec3<
  var coat_roughness=material.values.coat_roughness;
  s.coat_normal=hit.normal;
  if material.values.coat>0. {
-  s.coat=material_coat(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_CLEARCOAT],MATERIAL_SLOT_CLEARCOAT,ray_map_uv(hit,material,MATERIAL_SLOT_CLEARCOAT),false,ray_map_footprint(hit,material,MATERIAL_SLOT_CLEARCOAT,cone)));
-  coat_roughness=material_coat_roughness(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_COAT_ROUGHNESS],MATERIAL_SLOT_COAT_ROUGHNESS,ray_map_uv(hit,material,MATERIAL_SLOT_COAT_ROUGHNESS),false,ray_map_footprint(hit,material,MATERIAL_SLOT_COAT_ROUGHNESS,cone)));
-  s.coat_normal=ray_coat_normal(hit,material,cone);
+  s.coat=material_coat(material.values,fetched.clearcoat);
+  if !probe_hit {
+   coat_roughness=material_coat_roughness(material.values,fetched.coat_roughness);
+  }
+  if normal_maps_enabled && (maps&MATERIAL_MAP_COAT_NORMAL)!=0u && fetched.has_coat_normal_frame {
+   s.coat_normal=normalize(ray_map_frame(hit,material,MATERIAL_SLOT_COAT_NORMAL)*material_coat_normal(material.values,fetched.coat_normal));
+  }
  }
  // A coatless surface's coat normal is its base normal (Surface).
  if s.coat<=0. {
@@ -262,17 +662,17 @@ fn ray_surface(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emission:vec3<
  // The sheen's and the diffuse transmission's maps likewise, their colours
  // sRGB.
  var sheen_roughness=material.values.sheen_roughness;
- if any(material.values.sheen>vec3(0.)) {
-  s.sheen=material_sheen(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_SHEEN_COLOR],MATERIAL_SLOT_SHEEN_COLOR,ray_map_uv(hit,material,MATERIAL_SLOT_SHEEN_COLOR),true,ray_map_footprint(hit,material,MATERIAL_SLOT_SHEEN_COLOR,cone)));
-  sheen_roughness=material_sheen_roughness(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_SHEEN_ROUGHNESS],MATERIAL_SLOT_SHEEN_ROUGHNESS,ray_map_uv(hit,material,MATERIAL_SLOT_SHEEN_ROUGHNESS),false,ray_map_footprint(hit,material,MATERIAL_SLOT_SHEEN_ROUGHNESS,cone)));
+ if sheens_enabled && !probe_hit && any(material.values.sheen>vec3(0.)) {
+  s.sheen=material_sheen(material.values,fetched.sheen_color);
+  sheen_roughness=material_sheen_roughness(material.values,fetched.sheen_roughness);
  }
  s.sheen_roughness=clamp(sheen_roughness,PBR_MIN_PERCEPTUAL_ROUGHNESS,1.);
  s.diffuse_transmission_color=material.values.diffuse_transmission_color;
- if material.values.diffuse_transmission>0. {
-  s.diffuse_transmission=material_diffuse_transmission(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_DIFFUSE_TRANSMISSION],MATERIAL_SLOT_DIFFUSE_TRANSMISSION,ray_map_uv(hit,material,MATERIAL_SLOT_DIFFUSE_TRANSMISSION),false,ray_map_footprint(hit,material,MATERIAL_SLOT_DIFFUSE_TRANSMISSION,cone)));
-  s.diffuse_transmission_color=material_diffuse_transmission_color(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_DIFFUSE_TRANSMISSION_COLOR],MATERIAL_SLOT_DIFFUSE_TRANSMISSION_COLOR,ray_map_uv(hit,material,MATERIAL_SLOT_DIFFUSE_TRANSMISSION_COLOR),true,ray_map_footprint(hit,material,MATERIAL_SLOT_DIFFUSE_TRANSMISSION_COLOR,cone)));
+ if diffuse_transmission_enabled && material.values.diffuse_transmission>0. {
+  s.diffuse_transmission=material_diffuse_transmission(material.values,fetched.diffuse_transmission);
+  s.diffuse_transmission_color=material_diffuse_transmission_color(material.values,fetched.diffuse_transmission_color);
   // Its volume, as raster_surface takes it.
-  let thickness=material_thickness(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_THICKNESS],MATERIAL_SLOT_THICKNESS,ray_map_uv(hit,material,MATERIAL_SLOT_THICKNESS),false,ray_map_footprint(hit,material,MATERIAL_SLOT_THICKNESS,cone)));
+  let thickness=material_thickness(material.values,fetched.thickness);
   s.volume_thickness=transmission_world_thickness(thickness,objects[hit.instance_id].model);
   s.volume_attenuation=material.values.attenuation;
  }
@@ -289,8 +689,8 @@ fn ray_surface(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emission:vec3<
  s.lightmap_bounds=hit.lightmap_bounds;
  s.baked_irradiance=objects[hit.instance_id].baked_irradiance;
  if films_enabled && material.values.iridescence>0. {
-  let strength=material_iridescence(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_IRIDESCENCE],MATERIAL_SLOT_IRIDESCENCE,ray_map_uv(hit,material,MATERIAL_SLOT_IRIDESCENCE),false,ray_map_footprint(hit,material,MATERIAL_SLOT_IRIDESCENCE,cone)));
-  let thickness=material_iridescence_thickness(material.values,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_IRIDESCENCE_THICKNESS],MATERIAL_SLOT_IRIDESCENCE_THICKNESS,ray_map_uv(hit,material,MATERIAL_SLOT_IRIDESCENCE_THICKNESS),false,ray_map_footprint(hit,material,MATERIAL_SLOT_IRIDESCENCE_THICKNESS,cone)));
+  let strength=material_iridescence(material.values,fetched.iridescence);
+  let thickness=material_iridescence_thickness(material.values,fetched.iridescence_thickness);
   s.film=surface_film(s,strength,material.values.iridescence_ior,thickness);
  }
  return s;
@@ -374,7 +774,22 @@ fn probe_hit_light(s:Surface,list:ClusterRange,random:vec3<f32>)->vec3<f32> {
 // which shade_ray_hit finds once for both. Each light's diffuse light alone
 // is evaluated (surface_direct_diffuse), as surface_direct_light gives it
 // at LightSample.specular 0.
-fn probe_hit_light_reflecting(s:Surface,reflectance:SurfaceReflectance,list:ClusterRange,random:vec3<f32>)->vec3<f32> {
+struct ProbeHitShaded {
+ base_color:vec3<f32>,
+ direct_light:vec3<f32>,
+ ray:SceneRay,
+ sides:u32,
+ opacity:f32,
+ directional:bool,
+ hit_geom_normal:vec3<f32>,
+ light_direction:vec3<f32>,
+ needs_ray:bool,
+}
+
+fn probe_hit_light_plan(base_color:vec3<f32>,s:Surface,reflectance:SurfaceReflectance,list:ClusterRange,random:vec3<f32>)->ProbeHitShaded {
+ var plan=ProbeHitShaded(
+  base_color,vec3(0.),SceneRay(vec4(0.),vec4(0.)),SCENE_SIDES_BOTH,0.,false,s.geometry_normal,vec3(0.),false,
+ );
  let transmits=surface_transmits(s);
  let back=surface_transmitted_point(s);
  // The lights taken so far: their luminances' sum, the one drawn among
@@ -431,7 +846,7 @@ fn probe_hit_light_reflecting(s:Surface,reflectance:SurfaceReflectance,list:Clus
   }
  }
  if pick.weight<=0. {
-  return vec3(0.);
+  return plan;
  }
  // The visibility ray's direction: toward where it ends on the light.
  var ray=vec3(0.);
@@ -461,18 +876,71 @@ fn probe_hit_light_reflecting(s:Surface,reflectance:SurfaceReflectance,list:Clus
   distance=visibility_ray.w;
   opacity=select(0.,light.shadow_opacity,(light.flags&LIGHT_CASTS_SHADOW)!=0u);
  }
+ plan.direct_light=pick.light*(total/pick.weight);
+ plan.ray=SceneRay(vec4(origin,PROBE_HIT_T_MIN),vec4(ray,distance));
+ plan.sides=sides;
+ plan.opacity=opacity;
+ plan.directional=pick.directional;
+ plan.hit_geom_normal=select(s.geometry_normal,-s.geometry_normal,dot(s.normal,pick.direction)<=0.);
+ plan.light_direction=pick.direction;
+ plan.needs_ray=opacity>SHADOW_OPACITY_CUTOFF;
+ return plan;
+}
+
+fn probe_hit_light_finish(plan:ProbeHitShaded,visible:bool)->vec3<f32> {
  var visibility=1.;
- if opacity>SHADOW_OPACITY_CUTOFF {
-  let visible=scene_segment_visible(origin,ray,PROBE_HIT_T_MIN,distance,sides);
-  visibility=shadow_opacity_visibility(select(0.,1.,visible),opacity);
+ if plan.needs_ray {
+  visibility=shadow_opacity_visibility(select(0.,1.,visible),plan.opacity);
  }
- if pick.directional && visibility>0. {
-  let hit_geom_normal=select(s.geometry_normal,-s.geometry_normal,dot(s.normal,pick.direction)<=0.);
-  visibility*=irradiance_volume_sun_visibility(origin,hit_geom_normal,pick.direction);
+ if plan.directional && visibility>0. {
+  visibility*=irradiance_volume_sun_visibility(plan.ray.origin.xyz,plan.hit_geom_normal,plan.light_direction);
  }
  // One visibility scales the light's front and transmitted lobes alike,
  // as its one ray saw both.
- return pick.light*(visibility*(total/pick.weight));
+ return plan.direct_light*visibility;
+}
+
+fn probe_hit_light_reflecting(s:Surface,reflectance:SurfaceReflectance,list:ClusterRange,random:vec3<f32>)->vec3<f32> {
+ let plan=probe_hit_light_plan(vec3(0.),s,reflectance,list,random);
+ var visible=true;
+ if plan.needs_ray {
+  visible=scene_segment_visible(plan.ray.origin.xyz,plan.ray.direction.xyz,plan.ray.origin.w,plan.ray.direction.w,plan.sides);
+ }
+ return probe_hit_light_finish(plan,visible);
+}
+
+// Shades a dynamic GI probe hit without casting its visibility ray, returning
+// the ray to trace so the caller can share one `scene_trace` call site for
+// both the probe ray and its direct-light visibility ray.
+fn shade_probe_hit_plan(hit:SceneHit,outgoing:vec3<f32>,random:vec3<f32>,cone_spread:f32)->ProbeHitShaded {
+ var empty=ProbeHitShaded(
+  vec3(0.),vec3(0.),SceneRay(vec4(0.),vec4(0.)),SCENE_SIDES_BOTH,0.,false,hit.normal,vec3(0.),false,
+ );
+ let material=scene_material(hit.material_word);
+ let cone=ray_cone(hit,outgoing,cone_spread);
+ let own_light=(material.values.flags&MATERIAL_EMITS_INTO_GI)!=0u;
+ let unlit=(material.values.flags&MATERIAL_UNLIT)!=0u;
+ if unlit && !own_light {
+  return empty;
+ }
+ let fetched=ray_fetch_surface_maps(hit,material,cone,true,own_light,unlit,true);
+ let base=material.values.base*hit.color*fetched.base*object_override_tint(hit.instance_id);
+ var emission=vec3(0.);
+ if own_light {
+  emission=material.values.emission*fetched.emission+object_override_emission(hit.instance_id);
+  if !instance_emission_enabled && (hit.instance_flags&OBJECT_STATIC)==0u {
+   emission=vec3(0.);
+  }
+ }
+ if unlit {
+  empty.base_color=max(vec3(0.),shade_unlit(unlit_surface(base,emission)).color);
+  return empty;
+ }
+ let context=ShadeContext(vec2(0.),SHADOW_RECEIVER_PROBE_HIT,false,true,cluster_range(hit.position,vec2(0.)),untraced_reflection(),vec3(0.),vec3(0.));
+ let s=ray_surface_from_maps(hit,material,base,emission,outgoing,context.clusters,fetched,true);
+ let reflectance=surface_reflectance(s,surface_dfg(specular_nv(s.normal,s.view),s.roughness));
+ let color=shade_lit_reflecting(s,context,reflectance).color;
+ return probe_hit_light_plan(color,s,reflectance,context.clusters,random);
 }
 // Radiance leaving a ray hit toward `outgoing` as `receiver`, a world-space
 // reflection ray's hit (SHADOW_RECEIVER_CAPTURE) or a dynamic GI probe
@@ -510,16 +978,20 @@ fn shade_ray_hit(hit:SceneHit,outgoing:vec3<f32>,receiver:u32,random:vec3<f32>,c
  if unlit && !own_light {
   return vec3(0.);
  }
- let base=ray_base_color(hit,material,cone);
+ let fetched=ray_fetch_surface_maps(hit,material,cone,true,own_light,unlit,probe_hit);
+ let base=material.values.base*hit.color*fetched.base*object_override_tint(hit.instance_id);
  var emission=vec3(0.);
  if own_light {
-  emission=ray_emission(hit,material,cone);
+  emission=material.values.emission*fetched.emission+object_override_emission(hit.instance_id);
+  if !instance_emission_enabled && (hit.instance_flags&OBJECT_STATIC)==0u {
+   emission=vec3(0.);
+  }
  }
  if unlit {
   return shade_unlit(unlit_surface(base,emission)).color;
  }
  let context=ShadeContext(vec2(0.),receiver,!probe_hit,true,cluster_range(hit.position,vec2(0.)),untraced_reflection(),vec3(0.),vec3(0.));
- let s=ray_surface(hit,material,base,emission,outgoing,context.clusters,cone);
+ let s=ray_surface_from_maps(hit,material,base,emission,outgoing,context.clusters,fetched,probe_hit);
  let reflectance=surface_reflectance(s,surface_dfg(specular_nv(s.normal,s.view),s.roughness));
  var color=shade_lit_reflecting(s,context,reflectance).color;
  if probe_hit {

@@ -147,12 +147,21 @@ impl Opaque {
         };
         self.ambient_occlusion_ran = true;
         let targets = ctx.targets;
+        let size = [
+            targets.depth.texture().width(),
+            targets.depth.texture().height(),
+        ];
         let Some(ao) = self
             .ambient_occlusion
             .get(ctx.compiler, "ambient occlusion", || {
                 let queue = ctx.queue.clone();
+                let quality = settings.quality;
                 move |creator: &Creator<'_>| {
-                    ambient_occlusion::AmbientOcclusion::new(creator, &queue)
+                    ambient_occlusion::AmbientOcclusion::new_for(
+                        creator,
+                        &queue,
+                        Some((size, quality)),
+                    )
                 }
             })
         else {
@@ -170,6 +179,7 @@ impl Opaque {
         ao.encode_visibility(
             ctx.device,
             ctx.queue,
+            Some(ctx.compiler),
             &mut pass,
             &targets.normal,
             &ctx.views.camera.view.uniform,
@@ -180,6 +190,7 @@ impl Opaque {
         ao.resolve(
             ctx.device,
             ctx.queue,
+            ctx.compiler,
             &mut pass,
             &targets.depth,
             &targets.motion,

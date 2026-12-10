@@ -686,8 +686,12 @@ impl ScreenSpaceReflection {
         &mut self,
         render_attribs: &mut RenderAttributes<'_, '_>,
     ) -> PostFxExecutionStatus {
-        let all_psos_ready = self.prepare_shaders_and_pso(render_attribs.device)
-            && render_attribs.post_fx_context.is_psos_ready();
+        let ssr_ready = self.prepare_shaders_and_pso(render_attribs.device);
+        let copy_ready = render_attribs
+            .post_fx_context
+            .prepare_copy_texture_depth(render_attribs.device, DEPTH_HIERARCHY_FORMAT);
+        let all_psos_ready =
+            ssr_ready && copy_ready && render_attribs.post_fx_context.is_psos_ready();
         self.update_constant_buffer(render_attribs, !all_psos_ready);
         self.reset_history(render_attribs);
         if all_psos_ready {

@@ -504,7 +504,10 @@ impl WorldReflections {
             move |creator: &Creator<'_>, shader, layout| {
                 let constants = [
                     lit.constants().as_slice(),
-                    &[("world_reach_all", f64::from(u8::from(all)))],
+                    &[
+                        ("world_reach_all", f64::from(u8::from(all))),
+                        ("soft_shadows_enabled", 0.0),
+                    ],
                 ]
                 .concat();
                 creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {

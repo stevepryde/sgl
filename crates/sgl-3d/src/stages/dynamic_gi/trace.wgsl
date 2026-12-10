@@ -132,34 +132,56 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
   direction=ddgi_spherical_fibonacci(f32(ray),f32(DDGI_FIXED_RAYS));
  }
  var ray=DdgiRay(direction,-1.,vec3(0.),false);
- // No interval start: the ray leaves a probe, not a surface.
- let raw=scene_trace_nearest(SceneRay(vec4(probe_pos,0.),vec4(direction,3.402823466e+38)),SCENE_SIDES_BOTH);
- let nearest=scene_ray_walks;
- if raw.intersection.x==0u {
-  if !fixed {
-   var miss=sample_environment(direction,0.)+pbr_hemisphere_radiance(direction,frame.hemisphere_sky_color,frame.hemisphere_ground_color,frame.hemisphere_intensity);
-   if (frame.flags&FRAME_IRRADIANCE_VOLUME_BASELINE)!=0u {
-    let probe_field=irradiance_volume_light(probe_pos,vec3(0.),direction);
-    miss=miss*mix(1.,probe_field.sky_visibility,probe_field.share)+probe_field.light*probe_field.share;
+ var nearest=scene_ray_walks;
+ // One `scene_trace` call site for both the probe ray (step 0) and its hit's
+ // direct-light visibility ray (step 1), so the traversal and predicate are
+ // inlined once.
+ var trace_ray=SceneRay(vec4(probe_pos,0.),vec4(direction,3.402823466e+38));
+ var any_hit=false;
+ var sides=SCENE_SIDES_BOTH;
+ var steps=1u;
+ var plan:ProbeHitShaded;
+ for (var step=0u;step<steps;step++) {
+  let raw=scene_trace(trace_ray,SCENE_KINDS_ALL,any_hit,vec2(0u),sides,false);
+  if step==0u {
+   nearest=scene_ray_walks;
+   if raw.intersection.x==0u {
+    if !fixed {
+     var miss=sample_environment(direction,0.)+pbr_hemisphere_radiance(direction,frame.hemisphere_sky_color,frame.hemisphere_ground_color,frame.hemisphere_intensity);
+     if (frame.flags&FRAME_IRRADIANCE_VOLUME_BASELINE)!=0u {
+      let probe_field=irradiance_volume_light(probe_pos,vec3(0.),direction);
+      miss=miss*mix(1.,probe_field.sky_visibility,probe_field.share)+probe_field.light*probe_field.share;
+     }
+     ray.radiance=miss;
+    }
+   } else {
+    let hit=scene_decode_hit(raw,probe_pos,direction);
+    ray.depth=hit.distance;
+    let double_sided=(scene_material(hit.material_word).values.flags&MATERIAL_DOUBLE_SIDED)!=0u;
+    if !hit.front_face && !double_sided {
+     ray.depth*=DDGI_BACKFACE_DEPTH;
+     ray.backface=true;
+    } else {
+     if !hit.front_face {
+      // Pushed inwards, which helps keep light inside from leaking out.
+      ray.depth*=DDGI_WICKED_BACKFACE_DEPTH;
+     }
+     if !fixed {
+      let random=vec3(ddgi_rng_next_float(&rng),ddgi_rng_next_float(&rng),ddgi_rng_next_float(&rng));
+      plan=shade_probe_hit_plan(hit,-direction,random,ddgi_ray_cone_spread(ray_count));
+      if plan.needs_ray {
+       trace_ray=plan.ray;
+       any_hit=true;
+       sides=plan.sides;
+       steps=2u;
+      } else {
+       ray.radiance=max(vec3(0.),plan.base_color+probe_hit_light_finish(plan,true));
+      }
+     }
+    }
    }
-   ray.radiance=miss;
-  }
- } else {
-  let hit=scene_decode_hit(raw,probe_pos,direction);
-  ray.depth=hit.distance;
-  let double_sided=(scene_material(hit.material_word).values.flags&MATERIAL_DOUBLE_SIDED)!=0u;
-  if !hit.front_face && !double_sided {
-   ray.depth*=DDGI_BACKFACE_DEPTH;
-   ray.backface=true;
   } else {
-   if !hit.front_face {
-    // Pushed inwards, which helps keep light inside from leaking out.
-    ray.depth*=DDGI_WICKED_BACKFACE_DEPTH;
-   }
-   if !fixed {
-    let random=vec3(ddgi_rng_next_float(&rng),ddgi_rng_next_float(&rng),ddgi_rng_next_float(&rng));
-    ray.radiance=shade_ray_hit(hit,-direction,SHADOW_RECEIVER_PROBE_HIT,random,ddgi_ray_cone_spread(ray_count));
-   }
+   ray.radiance=max(vec3(0.),plan.base_color+probe_hit_light_finish(plan,raw.intersection.x==0u));
   }
  }
  let visibility=SceneRayWalks(scene_ray_walks.queries-nearest.queries,scene_ray_walks.visits-nearest.visits,scene_ray_walks.exhausted-nearest.exhausted);

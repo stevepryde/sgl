@@ -237,16 +237,12 @@ pub(crate) struct Variant {
     pub baked_lighting: bool,
 }
 
-/// Source completion and screen-space composition compiled for one variant,
-/// with their groups.
+/// Source completion compiled for one variant, with its groups.
 struct Completion {
     pipeline: wgpu::ComputePipeline,
     groups: HalfGroups,
     /// Its group 1 where the variant defers the dynamic GI sample.
     deferred_gi: Option<CachedGroup>,
-    /// Only the variants that compose a method's result have a composition
-    /// pass.
-    composition: Option<Composition>,
 }
 
 struct Composition {
@@ -255,15 +251,18 @@ struct Composition {
 }
 
 impl Completion {
-    /// Lets go of both passes' groups and the targets they bind.
+    /// Lets go of the pass's groups and the targets they bind.
     fn forget(&mut self) {
         self.groups.forget();
         if let Some(group) = &mut self.deferred_gi {
             group.forget();
         }
-        if let Some(composition) = &mut self.composition {
-            composition.groups.forget();
-        }
+    }
+}
+
+impl Composition {
+    fn forget(&mut self) {
+        self.groups.forget();
     }
 }
 
@@ -304,12 +303,7 @@ impl HalfGroups {
     }
 }
 
-/// Source completion and screen-space composition for `variant`.
-fn completion(
-    creator: &Creator<'_>,
-    shader: &wgpu::ShaderModule,
-    variant: Variant,
-) -> Creation<Completion> {
+fn variant_constants(variant: Variant) -> Vec<(&'static str, f64)> {
     let flag = |on: bool| f64::from(u8::from(on));
     let mut constants = vec![
         ("application_environment_enabled", flag(variant.environment)),
@@ -323,41 +317,47 @@ fn completion(
             ("baked_lighting_enabled", flag(variant.baked_lighting)),
         ]);
     }
-    let compilation_options = || wgpu::PipelineCompilationOptions {
-        constants: &constants,
-        ..Default::default()
-    };
+    constants
+}
+
+/// Source completion for `variant`.
+fn completion(
+    creator: &Creator<'_>,
+    shader: &wgpu::ShaderModule,
+    variant: Variant,
+) -> Creation<Completion> {
+    let constants = variant_constants(variant);
     let pipeline = creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("reflection source completion"),
         layout: None,
         module: shader,
         entry_point: Some(MAIN_ENTRY),
-        compilation_options: compilation_options(),
+        compilation_options: wgpu::PipelineCompilationOptions {
+            constants: &constants,
+            ..Default::default()
+        },
         cache: None,
     });
-    let composition = if variant.composition {
-        composition(creator, shader, compilation_options()).map(Some)
-    } else {
-        Creation::from(None)
-    };
     // Its group's layout is the pipeline's, so it is made once that is.
-    pipeline
-        .zip(composition)
-        .map(move |(pipeline, composition)| Completion {
-            groups: HalfGroups::new(&pipeline.get_bind_group_layout(0)),
-            deferred_gi: variant
-                .deferred_gi
-                .then(|| CachedGroup::new(pipeline.get_bind_group_layout(1))),
-            pipeline,
-            composition,
-        })
+    pipeline.map(move |pipeline| Completion {
+        groups: HalfGroups::new(&pipeline.get_bind_group_layout(0)),
+        deferred_gi: variant
+            .deferred_gi
+            .then(|| CachedGroup::new(pipeline.get_bind_group_layout(1))),
+        pipeline,
+    })
 }
 
 fn composition(
     creator: &Creator<'_>,
     shader: &wgpu::ShaderModule,
-    options: wgpu::PipelineCompilationOptions<'_>,
+    variant: Variant,
 ) -> Creation<Composition> {
+    let constants = variant_constants(variant);
+    let options = wgpu::PipelineCompilationOptions {
+        constants: &constants,
+        ..Default::default()
+    };
     let pipeline = creator.render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("screen-space reflection composition"),
         layout: None,
@@ -402,8 +402,11 @@ pub(crate) struct ReflectionSource {
     culling: ProbeCulling,
     /// The program without and with the deferred dynamic GI light.
     shaders: [SharedModule; 2],
-    /// Each variant's passes, a compile job a variant.
+    /// Each variant's compute completion pass, a compile job per variant.
     completions: std::collections::HashMap<Variant, Compiled<Completion>>,
+    /// Each composing variant's render composition pass, compiled independently
+    /// of the compute pass so both compile concurrently.
+    compositions: std::collections::HashMap<Variant, Compiled<Composition>>,
     /// The variant used for this frame.
     variant: Variant,
     camera: wgpu::Buffer,
@@ -432,6 +435,7 @@ impl ReflectionSource {
         let mut source = Self {
             culling: ProbeCulling::new(device, size),
             completions: Default::default(),
+            compositions: Default::default(),
             shaders: [false, true].map(|deferred_gi| {
                 SharedModule::new("reflection source completion", move || program(deferred_gi))
             }),
@@ -480,8 +484,18 @@ impl ReflectionSource {
     /// sizes the incident radiance and the deferred light's targets for it.
     pub fn use_variant(&mut self, device: &wgpu::Device, variant: Variant) {
         if self.variant != variant {
-            let old = self.completions.get_mut(&self.variant);
-            if let Some(old) = old.and_then(Compiled::ready_mut) {
+            if let Some(old) = self
+                .completions
+                .get_mut(&self.variant)
+                .and_then(Compiled::ready_mut)
+            {
+                old.forget();
+            }
+            if let Some(old) = self
+                .compositions
+                .get_mut(&self.variant)
+                .and_then(Compiled::ready_mut)
+            {
                 old.forget();
             }
             self.variant = variant;
@@ -489,9 +503,37 @@ impl ReflectionSource {
         self.fit_incident(device);
     }
 
-    /// The selected variant's passes: made where a frame first needs them
-    /// or by their compile job; none in a planning pass while missing.
-    fn completion(&mut self, compiler: &Compiler) -> Option<&mut Completion> {
+    fn passes(&mut self, compiler: &Compiler, variant: Variant) -> bool {
+        let shader = &self.shaders[usize::from(variant.deferred_gi)];
+        let completion_ready = self
+            .completions
+            .entry(variant)
+            .or_default()
+            .get(compiler, "reflection source completion", || {
+                let shader = shader.clone();
+                move |creator: &Creator<'_>| {
+                    completion(creator, shader.get(creator.device()), variant)
+                }
+            })
+            .is_some();
+        let composition_ready = if variant.composition {
+            self.compositions
+                .entry(variant)
+                .or_default()
+                .get(compiler, "screen-space reflection composition", || {
+                    let shader = shader.clone();
+                    move |creator: &Creator<'_>| {
+                        composition(creator, shader.get(creator.device()), variant)
+                    }
+                })
+                .is_some()
+        } else {
+            true
+        };
+        completion_ready && composition_ready
+    }
+
+    fn completion(&mut self, compiler: &Compiler) -> bool {
         self.passes(compiler, self.variant)
     }
 
@@ -500,20 +542,6 @@ impl ReflectionSource {
     /// planning pass.
     pub fn ask_variant(&mut self, compiler: &Compiler, variant: Variant) {
         self.passes(compiler, variant);
-    }
-
-    fn passes(&mut self, compiler: &Compiler, variant: Variant) -> Option<&mut Completion> {
-        let shader = &self.shaders[usize::from(variant.deferred_gi)];
-        self.completions.entry(variant).or_default().get(
-            compiler,
-            "reflection source completion",
-            || {
-                let shader = shader.clone();
-                move |creator: &Creator<'_>| {
-                    completion(creator, shader.get(creator.device()), variant)
-                }
-            },
-        )
     }
     /// Sizes culling and the incident radiance for `size`, and lets go of
     /// every variant's groups, which bind the targets the view's resize
@@ -526,6 +554,10 @@ impl ReflectionSource {
             .values_mut()
             .filter_map(Compiled::ready_mut)
             .for_each(Completion::forget);
+        self.compositions
+            .values_mut()
+            .filter_map(Compiled::ready_mut)
+            .for_each(Composition::forget);
         self.fit_incident(device);
     }
     /// The incident radiance completion wrote; `None` when its variant
@@ -591,7 +623,7 @@ impl ReflectionSource {
         } else {
             self.culling.forget_inputs();
         }
-        if self.completion(compiler).is_none() {
+        if !self.completion(compiler) {
             return;
         }
         let texture = wgpu::BindingResource::TextureView;
@@ -715,18 +747,14 @@ impl ReflectionSource {
             (27, texture(surface_depth)),
             (28, texture(&self.deferred_sky)),
         ];
-        // Not in a planning pass whose completion is still compiling.
-        let Some(passes) = self
-            .completions
+        // Not in a planning pass whose composition is still compiling.
+        let Some(composition) = self
+            .compositions
             .get_mut(&self.variant)
             .and_then(Compiled::ready_mut)
         else {
             return;
         };
-        let composition = passes
-            .composition
-            .as_mut()
-            .expect("the variant composes a method's result");
         let group = composition.groups.get(
             input.ambient_occlusion_half,
             device,

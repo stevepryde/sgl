@@ -1568,6 +1568,7 @@ fn the_accumulation_keeps_its_visibility_once() {
         ao.resolve(
             &device,
             &queue,
+            &crate::view::compile::Compiler::new(&device),
             &mut super::pass(&mut encoder, None),
             &depth,
             &motion,
@@ -1864,6 +1865,7 @@ fn a_still_scenes_own_noise_keeps_its_history() {
         ao.resolve(
             &device,
             &queue,
+            &crate::view::compile::Compiler::new(&device),
             &mut super::pass(&mut encoder, None),
             &depth,
             &motion,
@@ -1956,6 +1958,7 @@ fn stationary_ao_has_low_temporal_variance_and_fast_departure() {
         ao.resolve(
             &device,
             &queue,
+            &crate::view::compile::Compiler::new(&device),
             &mut super::pass(&mut encoder, None),
             &depth,
             &motion,
@@ -2200,6 +2203,7 @@ fn checkerboard_tiers_keep_history_and_low_temporal_variance() {
             ao.resolve(
                 &device,
                 &queue,
+                &crate::view::compile::Compiler::new(&device),
                 &mut super::pass(&mut encoder, None),
                 &depth,
                 &motion,
@@ -2552,6 +2556,7 @@ fn bent_normals_lean_to_the_open_directions() {
             ao.resolve(
                 &device,
                 &queue,
+                &crate::view::compile::Compiler::new(&device),
                 &mut super::pass(&mut encoder, None),
                 depth,
                 &motion,

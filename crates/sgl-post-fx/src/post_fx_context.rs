@@ -414,6 +414,14 @@ impl PostFXContext {
             });
     }
 
+    pub fn prepare_copy_texture_depth(
+        &mut self,
+        device: &wgpu::Device,
+        rtv_format: wgpu::TextureFormat,
+    ) -> bool {
+        self.prepare_copy_texture(device, RenderTech::CopyDepth, rtv_format)
+    }
+
     pub fn copy_texture_depth(
         &mut self,
         attribs: &mut TextureOperationAttribs<'_, '_>,
@@ -434,14 +442,12 @@ impl PostFXContext {
         self.copy_texture(attribs, RenderTech::CopyColor, srv, rtv, rtv_format);
     }
 
-    fn copy_texture(
+    fn prepare_copy_texture(
         &mut self,
-        attribs: &mut TextureOperationAttribs<'_, '_>,
+        device: &wgpu::Device,
         tech: RenderTech,
-        srv: &wgpu::TextureView,
-        rtv: &wgpu::TextureView,
         rtv_format: wgpu::TextureFormat,
-    ) {
+    ) -> bool {
         let depth = tech == RenderTech::CopyDepth;
         let key = RenderTechniqueKey {
             render_tech: tech,
@@ -459,7 +465,7 @@ impl PostFXContext {
             );
             render_tech.initialize_pso(
                 &*pipelines,
-                attribs.device,
+                device,
                 if depth {
                     "PostFXContext::CopyTextureDepth"
                 } else {
@@ -483,10 +489,28 @@ impl PostFXContext {
                 DepthStencilStateDesc::DisableDepth,
             );
         }
+        render_tech.is_initialized_pso()
+    }
+
+    fn copy_texture(
+        &mut self,
+        attribs: &mut TextureOperationAttribs<'_, '_>,
+        tech: RenderTech,
+        srv: &wgpu::TextureView,
+        rtv: &wgpu::TextureView,
+        rtv_format: wgpu::TextureFormat,
+    ) {
+        let depth = tech == RenderTech::CopyDepth;
+        let key = RenderTechniqueKey {
+            render_tech: tech,
+            feature_flags: FeatureFlags::NONE,
+            texture_format: Some(rtv_format),
+        };
         // Its pipeline is still compiling: the copy is left out.
-        if !render_tech.is_initialized_pso() {
+        if !self.prepare_copy_texture(attribs.device, tech, rtv_format) {
             return;
         }
+        let render_tech = &self.render_tech[&key];
         let group = self.copy_groups.entry(key).or_default().get(
             attribs.device,
             render_tech,

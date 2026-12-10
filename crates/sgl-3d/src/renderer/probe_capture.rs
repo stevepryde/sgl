@@ -199,9 +199,10 @@ impl Renderer {
             &scene.render_textures,
             settings.anisotropic_filtering.clamp(),
         );
-        self.shared.pipelines.specialise(
+        self.shared.pipelines.specialise_for(
             LayerConstants::new(&settings.diagnostics_in_effect().disable),
             scene,
+            false,
         );
         // The capture draws into the frame's shadow maps, at the settings'
         // quality, and its groups bind them once its shadows are placed.

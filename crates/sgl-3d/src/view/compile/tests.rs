@@ -249,3 +249,86 @@ fn a_job_outlives_its_slot_without_staying_pending() {
     jobs.into_iter().for_each(|job| job.run());
     assert_eq!(compiler.outstanding(), 0);
 }
+
+// Plausible defect: heavy ray-tracing or lighting compile jobs queued late in
+// the planning pass sit behind dozens of cheap jobs and stall the parallel
+// compile tail. The oracle is longest-processing-time-first ordering with
+// relative order preserved inside each tier.
+#[test]
+fn a_planning_pass_orders_heavy_jobs_ahead_of_light_ones() {
+    let Some((device, _)) = test_support::device() else {
+        return;
+    };
+    let compiler = Compiler::new(&device);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut shadow = Compiled::<usize>::default();
+    let mut bloom = Compiled::<usize>::default();
+    let mut lighting = Compiled::<usize>::default();
+    let mut reflections = Compiled::<usize>::default();
+    let mut gi = Compiled::<usize>::default();
+    let (jobs, _) = compiler.plan(|| {
+        shadow.get(&compiler, "shadow caster", || counting(&runs));
+        lighting.get(&compiler, "scene lighting", || counting(&runs));
+        bloom.get(&compiler, "bloom", || counting(&runs));
+        reflections.get(&compiler, "world-space reflection rays", || counting(&runs));
+        gi.get(&compiler, "dynamic GI rays", || counting(&runs));
+    });
+    let labels: Vec<&str> = jobs.iter().map(super::CompileJob::label).collect();
+    assert_eq!(
+        labels,
+        vec![
+            "world-space reflection rays",
+            "dynamic GI rays",
+            "scene lighting",
+            "shadow caster",
+            "bloom",
+        ]
+    );
+    jobs.into_iter().for_each(|job| job.run());
+}
+
+// Plausible defect: geometry variants differing only in face culling share the
+// exact same shader source and block multiple workers on the driver's in-flight
+// shader compile when scheduled simultaneously. The oracle is that the first
+// job of each nonzero shader group keeps its LPT tier while duplicate-group
+// jobs run at the tail after all unique jobs.
+#[test]
+fn a_planning_pass_defers_duplicate_shader_groups() {
+    let Some((device, _)) = test_support::device() else {
+        return;
+    };
+    let compiler = Compiler::new(&device);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut fused_back = Compiled::<usize>::default();
+    let mut fused_none = Compiled::<usize>::default();
+    let mut fused_mask_back = Compiled::<usize>::default();
+    let mut fused_mask_none = Compiled::<usize>::default();
+    let mut bloom = Compiled::<usize>::default();
+    let (jobs, _) = compiler.plan(|| {
+        fused_back.get_grouped(&compiler, "fused scene geometry and lighting", 101, || {
+            counting(&runs)
+        });
+        fused_none.get_grouped(&compiler, "fused scene geometry and lighting", 101, || {
+            counting(&runs)
+        });
+        fused_mask_back.get_grouped(&compiler, "fused scene geometry and lighting", 202, || {
+            counting(&runs)
+        });
+        fused_mask_none.get_grouped(&compiler, "fused scene geometry and lighting", 202, || {
+            counting(&runs)
+        });
+        bloom.get(&compiler, "bloom", || counting(&runs));
+    });
+    let labels: Vec<&str> = jobs.iter().map(super::CompileJob::label).collect();
+    assert_eq!(
+        labels,
+        vec![
+            "fused scene geometry and lighting",
+            "fused scene geometry and lighting",
+            "bloom",
+            "fused scene geometry and lighting",
+            "fused scene geometry and lighting",
+        ]
+    );
+    jobs.into_iter().for_each(|job| job.run());
+}
