@@ -200,16 +200,14 @@ fn local_shadow_spot_plane_slope(shadow:LocalShadow,clip:vec4<f32>,normal:vec3<f
 //   are, and one in a face not drawn is lit.
 // - The fixed filter. A reach within the fixed filter's radius is the
 //   fixed filter outright, where the soft filter could only return it or
-//   clip it to the pre-check's 0 or 1; and so is a light whose faces are at
-//   most SOFT_SHADOW_LEAST_FACE_TEXELS texels across (the atlas's two
-//   smallest slot sizes at ShadowQuality::High, which the least screen
-//   coverage and the fullest atlases give), whose fixed filter's radius is
-//   already 2.9 cm a metre from the light.
+//   clip it to the pre-check's 0 or 1. Every atlas slot size keeps the
+//   soft filter whenever its reach exceeds the fixed filter (D-191), so a
+//   light never pops between soft PCSS and hard Castaño '13 shadows when
+//   the atlas reallocates its faces across slot sizes.
 // Godot b130438 (scene_forward_lights_inc.glsl) and Wicked Engine 4323a33
 // (shadowHF.hlsli) run their soft filters whole wherever a light's soft
 // shadow is on; both rules are SGL's.
 const SOFT_SHADOW_MAX_PENUMBRA_RATIO:f32=2.25;
-const SOFT_SHADOW_LEAST_FACE_TEXELS:f32=128.;
 
 fn local_soft_penumbra(light_radius:f32,f_eff:f32,blocker_count:f32)->f32 {
  let raw=light_radius*(1.0-f_eff)/max(f_eff,1e-3);
@@ -431,8 +429,8 @@ fn local_shadow_cube_soft(shadow:LocalShadow,range:f32,frag_ls:vec3<f32>,normal:
 // and fog sample the frame's atlas with their pixel's `shadow_pixel` values
 // (local_shadow_pixel); probe captures and ray hits sample its static
 // layers, where it has them. The camera's soft filter widens to the
-// penumbra of a light of nonzero radius whose faces are more than
-// SOFT_SHADOW_LEAST_FACE_TEXELS texels across.
+// penumbra of any light of nonzero radius whose reach exceeds the fixed
+// filter's radius, across all atlas slot sizes (D-191).
 fn local_shadow_visibility(index:u32,light_position:vec3<f32>,light_radius:f32,range:f32,world:vec3<f32>,normal:vec3<f32>,shadow_pixel:LocalShadowPixel,receiver:u32)->f32 {
  if index>=arrayLength(&local_shadows) {
   return 1.;
@@ -445,8 +443,7 @@ fn local_shadow_visibility(index:u32,light_position:vec3<f32>,light_radius:f32,r
  let toward_light=normalize(surface_to_light);
  let shadow_filtering=shadow_filter(receiver);
  let soft_radius=light_radius*frame.shadow_softness;
- // Half a texel over the least, as a face's size is a whole number of them.
- let soft=soft_shadows_enabled && shadow_filtering==SHADOW_FILTER_SOFT && soft_radius>0. && shadow.size*shadow_pixel.map_size.x>SOFT_SHADOW_LEAST_FACE_TEXELS+.5;
+ let soft=soft_shadows_enabled && shadow_filtering==SHADOW_FILTER_SOFT && soft_radius>0.;
  var lookup:LocalShadowLookup;
  if shadow.kind==LOCAL_SHADOW_CUBE {
   // The texel size grows with the distance along the face's axis.

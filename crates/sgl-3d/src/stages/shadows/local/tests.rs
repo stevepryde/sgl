@@ -3754,21 +3754,20 @@ fn a_penumbra_within_the_fixed_filter_is_the_fixed_filter() {
     }
 }
 
-// A light in one of the atlas's small slots keeps the fixed filter (#1050).
-// Plausible defects: the rule reading the atlas's size for the face's, so
-// every light or none loses the soft filter; or taking the soft filter in a
-// slot the rule names. The oracle is the contract's equivalence and its
-// converse on one fixture: a point light of radius 0.2 m reaching 9 m, 4 m
-// above the floor, and an edge 1 m below it. Seen from the origin its
-// coverage takes the largest slot, 512 texels, and 0.3 m into the shadow
-// its penumbra holds partial light the fixed filter does not
-// (`local_soft_pcss_perspective_close_blocker_wide_penumbra_not_clipped`).
-// Seen from 300 m its 18 m reach covers 18 / (1.09 x 300) = 0.055 of the
-// view's half extents, which asks for 0.055 x 2048 = 113 texels: a
-// 128-texel slot (`Atlas::update`), where its visibility with soft shadows
-// on equals the setting off at every receiver.
+// A light in one of the atlas's small slots keeps its soft penumbra (D-191).
+// Plausible defects: re-introducing a slot-size cutoff (such as disabling
+// PCSS at <= 128 texels) so a light reallocating between 256- and 128-texel
+// slots pops discontinuously between wide soft PCSS shadows and the fixed
+// Castaño '13 filter. The oracle compares a point light of radius 0.2 m
+// reaching 9 m, 4 m above the floor, with an edge 1 m below it: seen from
+// the origin its coverage takes a 512-texel slot; seen from 300 m its 18 m
+// reach covers 18 / (1.09 x 300) = 0.055 of the view's half extents, which
+// takes a 128-texel slot (`Atlas::update`). In both slots, 0.3 m into the
+// shadow holds partial soft penumbra (`> 0.05`) while the fixed filter
+// (`soft_shadows: Off`) stays dark (`< 0.01`), and the soft profile stays
+// consistent across the slot-size transition.
 #[test]
-fn a_light_in_a_small_slot_keeps_the_fixed_filter() {
+fn a_light_in_a_small_slot_keeps_soft_shadows() {
     let offsets = [-0.6, -0.3, -0.15, 0., 0.15, 0.3, 0.6];
     let profile = |soft, back| light_profile(soft, point_above(0.2), 3., back, &offsets);
     let (Some(near_on), Some(near_off), Some(far_on), Some(far_off)) = (
@@ -3787,10 +3786,14 @@ fn a_light_in_a_small_slot_keeps_the_fixed_filter() {
         far_off[0] < 0.01 && far_off[6] > 0.99,
         "the receivers cross the edge's shadow in the small slot: {far_off:?}"
     );
-    for (offset, (on, off)) in offsets.iter().zip(far_on.iter().zip(&far_off)) {
-        assert!(
-            (on - off).abs() < 1e-5,
-            "{offset} m across the edge in a 128-texel slot: {on} with soft shadows, {off} without"
-        );
-    }
+    assert!(
+        far_on[1] > 0.05 && far_off[1] < 0.01,
+        "in a 128-texel slot a 0.2 m light must keep its soft penumbra instead of popping to fixed: {far_on:?} against {far_off:?}"
+    );
+    assert!(
+        (far_on[1] - near_on[1]).abs() < 0.12,
+        "soft penumbra at -0.3 m must stay consistent between 512-texel ({}) and 128-texel ({}) slots",
+        near_on[1],
+        far_on[1]
+    );
 }
