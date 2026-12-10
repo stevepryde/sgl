@@ -33,8 +33,8 @@ pub use content::instance::{InstanceState, Mobility};
 pub use content::irradiance_volume::{IrradianceCell, IrradianceVolume, IrradianceVolumeRole};
 pub use content::light::{Light, LightCookie, LightShape};
 pub use content::lighting::{
-    Backdrop, DirectionalLight, DirectionalShadow, EnvironmentLight, FrameEnvironment,
-    HemisphereLight, Mist, Sky,
+    AmbientFloor, Backdrop, DirectionalLight, DirectionalShadow, EnvironmentLight,
+    FrameEnvironment, HemisphereLight, Mist, Sky,
 };
 pub use content::live_specular_probe::{LiveSpecularProbe, ProbeRefresh, ProbeRefreshPace};
 pub use content::material::{AlphaMode, MaterialOverride, NormalLayer, SurfaceMaterial};

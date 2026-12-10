@@ -60,7 +60,9 @@ fn source_deferred_light(id:vec2<u32>,size:vec2<u32>,z:f32,normals:vec4<f32>,mat
   if ambient_share>0. {
    light+=frame_ambient(normal,gbuffer_environment_scale(anisotropy))*ambient_share;
   }
-  return vec4(light,min(gi_sky*s_gi+field.sky_visibility*s_field+fallback,1.));
+  let sky_vis=min(gi_sky*s_gi+field.sky_visibility*s_field+fallback,1.);
+  light+=frame_ambient_floor(world,camera.eye.xyz,normal,sky_vis);
+  return vec4(light,sky_vis);
  }
  let rest=1.-gi.share;
  var light=gi.light*gi.share;
@@ -68,7 +70,9 @@ fn source_deferred_light(id:vec2<u32>,size:vec2<u32>,z:f32,normals:vec4<f32>,mat
  if rest>0. {
   light+=frame_ambient(normal,gbuffer_environment_scale(anisotropy))*rest;
  }
- return vec4(light,min(gi.sky_visibility*gi.share+rest,1.));
+ let sky_vis=min(gi.sky_visibility*gi.share+rest,1.);
+ light+=frame_ambient_floor(world,camera.eye.xyz,normal,sky_vis);
+ return vec4(light,sky_vis);
 }
 // Keeps pixel `p`'s deferred light `light` (0 where it has none) for those
 // that read it after completion.

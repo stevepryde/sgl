@@ -30,6 +30,9 @@ pub(crate) const FRAME_SOFT_SHADOW_FILTER: u32 = 512;
 /// (`IrradianceVolumeRole::Baseline`), gating directional sunlight and
 /// escaped DDGI probe rays by sky visibility.
 pub(crate) const FRAME_IRRADIANCE_VOLUME_BASELINE: u32 = 1024;
+/// `Frame::flags`: the viewer-distance-attenuated ambient floor for
+/// sky-occluded interiors is active (`FrameInput::ambient_floor`).
+pub(crate) const FRAME_AMBIENT_FLOOR: u32 = 2048;
 /// `Object::flags`: a static instance; a moving one has the bit clear.
 pub(crate) const OBJECT_STATIC: u32 = 1;
 /// `Object::flags`: the main camera draws it (`InstanceState::visible`).
@@ -170,7 +173,9 @@ pub(crate) struct FrameUniform {
     pub irradiance_volume_origin: [f32; 3],
     pub irradiance_volume_step: f32,
     pub irradiance_volume_cell_size: [f32; 3],
-    pub padding_cell_size: f32,
+    /// With `FRAME_AMBIENT_FLOOR`, residual share (`0.0..=1.0`) retained at
+    /// and beyond `ambient_floor_far`.
+    pub ambient_floor_far_scale: f32,
     pub irradiance_volume_cells: [u32; 3],
     /// The last submitted frame's `elapsed_seconds` and `animation_phase`,
     /// which a material's vertex function evaluates motion at; this
@@ -185,6 +190,14 @@ pub(crate) struct FrameUniform {
     /// centre, metres.
     pub sky_camera_radius: f32,
     pub padding_sky: f32,
+    /// With `FRAME_AMBIENT_FLOOR`, viewer-distance-attenuated ambient fill for
+    /// sky-occluded interiors (`FrameInput::ambient_floor`): sky and ground
+    /// irradiance / PI (pre-multiplied by `intensity / PI`) and near/far
+    /// attenuation distances in metres.
+    pub ambient_floor_sky: [f32; 3],
+    pub ambient_floor_near: f32,
+    pub ambient_floor_ground: [f32; 3],
+    pub ambient_floor_far: f32,
     /// With `FRAME_BACKDROP_SKY`, each directional light's disc: its
     /// radiance through the air (rgb) and its angular radius (a); black for
     /// a light that is off.

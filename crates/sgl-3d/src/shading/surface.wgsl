@@ -847,7 +847,11 @@ fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,probe_hit:bool
  let baseline=(frame.flags&FRAME_IRRADIANCE_VOLUME_BASELINE)!=0u;
  let bounce=select(1.,DYNAMIC_GI_BOUNCE,probe_hit && !baseline);
  let volumes=(indirect.field+dynamic_gi.rgb*dynamic_gi.a*bounce)*under_coat;
- return SurfaceIrradiance(fallback+volumes,indirect.baked*under_coat,indirect.sky_visibility,indirect.deferred);
+ var floor_light=vec3(0.);
+ if !indirect.deferred && !probe_hit && (view.flags&VIEW_PROBE_CAPTURE)==0u {
+  floor_light=frame_ambient_floor(s.position,view.eye,normal,indirect.sky_visibility)*under_coat;
+ }
+ return SurfaceIrradiance(fallback+volumes+floor_light,indirect.baked*under_coat,indirect.sky_visibility,indirect.deferred);
 }
 // The indirect light a surface's transmitted lobe takes
 // (surface_transmitted_brdf): the irradiance on its other side by the same

@@ -120,6 +120,9 @@ struct Frame {
  irradiance_volume_origin:vec3<f32>,
  irradiance_volume_step:f32,
  irradiance_volume_cell_size:vec3<f32>,
+ // With FRAME_AMBIENT_FLOOR, residual share (0..=1) retained at and beyond
+ // ambient_floor_far.
+ ambient_floor_far_scale:f32,
  irradiance_volume_cells:vec3<u32>,
  // The last submitted frame's elapsed_seconds and animation_phase, which a
  // material's vertex function evaluates the motion it writes at
@@ -135,6 +138,13 @@ struct Frame {
  // light's disc, its radiance through the air (rgb, black for a light that
  // is off) and its angular radius (a).
  sky_camera_radius:f32,
+ // With FRAME_AMBIENT_FLOOR, viewer-distance-attenuated ambient fill for
+ // sky-occluded interiors (FrameInput::ambient_floor): sky and ground
+ // irradiance / PI (pre-multiplied by intensity / PI) and near/far metres.
+ ambient_floor_sky:vec3<f32>,
+ ambient_floor_near:f32,
+ ambient_floor_ground:vec3<f32>,
+ ambient_floor_far:f32,
  sky_discs:array<vec4<f32>,FRAME_DIRECTIONAL_LIGHTS>,
  // With FRAME_FOG, the frame's one fog volume's slices (fog.wgsl), last.
  @align(16) fog:FogLayout,
@@ -164,6 +174,9 @@ const FRAME_SOFT_SHADOW_FILTER:u32=512u;
 // (IrradianceVolumeRole::Baseline), gating directional sunlight and escaped
 // DDGI probe rays by sky visibility.
 const FRAME_IRRADIANCE_VOLUME_BASELINE:u32=1024u;
+// The viewer-distance-attenuated ambient floor for sky-occluded interiors is
+// active (FrameInput::ambient_floor).
+const FRAME_AMBIENT_FLOOR:u32=2048u;
 // One instance's record, at its index in the scene's object buffer. That
 // index plus one is the source identity the G-buffer stores.
 struct Object {

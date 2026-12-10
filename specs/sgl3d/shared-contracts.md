@@ -12,6 +12,9 @@ Units, axes, depth and colour are S3D-3.
 `ViewData` , one per view (its `ViewUniform` , WGSL's `View` : matrices, previous matrices,
 jitter, eye, viewport), and `Frame` , one per frame (time, the material animation's phase,
 the directional lights with the shadowed light's cascades, the hemisphere fill, the
+viewer-distance-attenuated ambient floor for sky-occluded interiors (`FRAME_AMBIENT_FLOOR = 2048`,
+`ambient_floor_sky`, `ambient_floor_ground`, `ambient_floor_near`, `ambient_floor_far`,
+`ambient_floor_far_scale`), the
 environment's diffuse lighting, reflection sky and backdrop, the fog volume's layout
 (`FogLayout`) and whether the frame has a fog volume, mist, the visibility mask, the scene's
 baked-lighting constants: the atlas scale and the lightmap's chart transform, the irradiance volume's placement, plateau step (`irradiance_volume_step`),
@@ -387,7 +390,13 @@ the irradiance volume takes `(1 - s_gi) * field.share` and `frame_ambient` (with
 instance's cube) takes `(1 - s_gi) * (1 - field.share)`; deferred opaque pixels evaluate the
 identical formula in `stages/reflections/source_gi.wgsl` (which binds `irradiance_volume` at
 group 1 binding 5); each volume also gives its sky visibility a(n) by its share, 1 in the share neither takes;
-so a bake holds neither the sky nor the fill. Under `Baseline`, directional lights with positive
+so a bake holds neither the sky nor the fill. In camera views (`!probe_hit && (view.flags & VIEW_PROBE_CAPTURE) == 0u`),
+when `FRAME_AMBIENT_FLOOR` is set, `frame_ambient_floor` (`shading/environment.wgsl`) adds a
+viewer-distance-attenuated hemisphere fill weighted by `saturate(1 - sky_visibility)` (full at
+`d <= near_distance`, smoothly attenuating to `far_scale` at `d >= far_distance`) into the open
+indirect irradiance before material occlusion and XeGTAO, identically in inline `surface_irradiance`
+(under coat) and deferred `source_deferred_light` (excluded from DDGI probe hits and static probe
+captures, [D-190](../decisions.md)). Under `Baseline`, directional lights with positive
 shadow or ray visibility are further scaled by `mix(1, smoothstep(0, 0.15, v.sky_visibility), v.share)`
 from `irradiance_volume_light(origin, geometry_normal, toward_light)` across raster, blended,
 capture, reflection-ray and DDGI probe-hit shading ([D-188](../decisions.md)). The light loop's baked lights and the ambient

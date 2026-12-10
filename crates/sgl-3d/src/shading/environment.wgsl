@@ -21,3 +21,26 @@ fn diffuse_environment(normal:vec3<f32>)->vec3<f32> {
 fn frame_ambient(normal:vec3<f32>,environment_scale:f32)->vec3<f32> {
  return diffuse_environment(normal)*environment_scale+pbr_hemisphere(normal,frame.hemisphere_sky_color,frame.hemisphere_ground_color,frame.hemisphere_intensity)/3.14159265359;
 }
+// Viewer-distance-attenuated ambient fill for sky-occluded interiors
+// (FrameInput::ambient_floor, D-190), in irradiance / PI: sky/ground
+// hemisphere fill weighted by saturate(1 - sky_visibility) and attenuated
+// smoothly from 1 at and within near_distance down to far_scale at and beyond
+// far_distance. Camera views only; callers exclude probe hits and static
+// reflection probe captures.
+fn frame_ambient_floor(position:vec3<f32>,eye:vec3<f32>,normal:vec3<f32>,sky_visibility:f32)->vec3<f32> {
+ if (frame.flags&FRAME_AMBIENT_FLOOR)==0u {
+  return vec3(0.);
+ }
+ let occluded=saturate(1.-sky_visibility);
+ if occluded<=0. {
+  return vec3(0.);
+ }
+ let d=distance(position,eye);
+ var reach=frame.ambient_floor_far_scale;
+ if d<=frame.ambient_floor_near {
+  reach=1.;
+ } else if d<frame.ambient_floor_far {
+  reach=mix(1.,frame.ambient_floor_far_scale,smoothstep(frame.ambient_floor_near,frame.ambient_floor_far,d));
+ }
+ return pbr_hemisphere(normal,frame.ambient_floor_sky,frame.ambient_floor_ground,occluded*reach);
+}

@@ -368,6 +368,29 @@ out of it), a clear of the ones that enter, and the stripe and a stripe
 of zeros, kept once for each axis scrolled along; a frame uploads
 nothing. A filtered RGBA16F 3D texture written and copied by region is core WebGPU,
 so the browser runs the same volume within its `maxTextureDimension3D`.
+
+## Ambient floor
+
+A viewer-distance-attenuated perceptual ambient fill for sky-occluded interiors
+(`FrameInput::ambient_floor`, `AmbientFloor`, [D-190](../decisions.md)), off by
+default (`intensity: 0`). The CPU sanitizes finite nonnegative inputs into
+`Frame` (pre-multiplying `sky_color` and `ground_color` by `intensity / π` on
+`HemisphereLight`'s irradiance scale, clamping `far_distance >= near_distance`
+and `far_scale` to `0..=1`, and setting `FRAME_AMBIENT_FLOOR = 2048` iff any
+scaled colour channel is positive). One WGSL function
+(`shading/environment.wgsl`'s `frame_ambient_floor`, AR-2) evaluates a
+sky/ground hemisphere fill (`pbr_hemisphere`) weighted by
+`saturate(1 - sky_visibility)` so open-sky receivers (`sky_visibility == 1`)
+take zero contribution and partial-sky transitions interpolate monotonically,
+times a smooth camera-distance attenuation from `1` at and within
+`near_distance` (`smoothstep(near_distance, far_distance, d)`) down to
+`far_scale` at and beyond `far_distance`. It applies solely to camera views
+(`!probe_hit && (view.flags & VIEW_PROBE_CAPTURE) == 0u`), excluding DDGI probe
+ray hits and static reflection probe captures so no non-physical bounce energy
+enters probes, and runs identically across inline shading (`surface.wgsl`'s
+`surface_irradiance`, under coat) and deferred GI resolve
+(`stages/reflections/source_gi.wgsl`'s `source_deferred_light`, in both the
+`Baseline` and non-`Baseline` branches) before material occlusion and XeGTAO.
 ## Dynamic diffuse GI
 
 Coloured bounce light from the frame's lights, the

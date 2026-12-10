@@ -360,7 +360,13 @@ them through unrefracted. A probe captured on an
   double-sided one from both. `fog_energy` scales its light in the
   volumetric fog and `shadow_opacity` how dark its shadow is. A hemisphere
   fill
-  (`FrameInput::hemisphere_light`, `HemisphereLight`).
+  (`FrameInput::hemisphere_light`, `HemisphereLight`), plus an optional
+  viewer-distance-attenuated ambient floor for sky-occluded interiors
+  (`FrameInput::ambient_floor`, `AmbientFloor`, off by default): weighted by
+  `saturate(1 - sky_visibility)` and attenuating smoothly from `near_distance`
+  down to `far_scale` at `far_distance`, applied solely in camera views
+  (excluded from DDGI probe hits and static probe captures) before material
+  occlusion and XeGTAO across inline and deferred GI.
 - **Authored glTF lights** (`KHR_lights_punctual`): `Asset::lights` holds
   each light a file defines and each node that places it. `PunctualLight::place`
   makes a `Light` for `Scene::add_light`, or a `DirectionalLight` the game

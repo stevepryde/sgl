@@ -11,7 +11,8 @@ pub use look::{
 };
 
 use crate::content::lighting::{
-    Backdrop, DirectionalLight, EnvironmentLight, FrameEnvironment, HemisphereLight, Mist,
+    AmbientFloor, Backdrop, DirectionalLight, EnvironmentLight, FrameEnvironment, HemisphereLight,
+    Mist,
 };
 use glam::camera;
 use glam::{Mat4, Vec3};
@@ -139,6 +140,9 @@ pub struct FrameInput {
     /// air, which reaches the scene through it.
     pub directional_lights: [Option<DirectionalLight>; 2],
     pub hemisphere_light: HemisphereLight,
+    /// Viewer-distance-attenuated ambient fill for sky-occluded interiors
+    /// (`AmbientFloor::DEFAULT` turns it off).
+    pub ambient_floor: AmbientFloor,
     /// How `environment` lights surfaces' diffuse lobe. Their specular
     /// lobe takes `reflection_environment`.
     pub diffuse_environment: EnvironmentLight,
@@ -205,6 +209,7 @@ impl FrameInput {
             environment: FrameEnvironment::None,
             directional_lights: [None; 2],
             hemisphere_light: HemisphereLight::default(),
+            ambient_floor: AmbientFloor::DEFAULT,
             diffuse_environment: EnvironmentLight::default(),
             backdrop: Backdrop::Environment {
                 yaw: 0.,

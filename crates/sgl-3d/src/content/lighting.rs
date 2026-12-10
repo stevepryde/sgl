@@ -232,6 +232,46 @@ pub struct HemisphereLight {
     pub intensity: f32,
 }
 
+/// Viewer-distance-attenuated perceptual ambient fill for sky-occluded
+/// interiors (`FrameInput::ambient_floor`): a sky/ground hemisphere fill on
+/// `HemisphereLight`'s irradiance scale, weighted by `saturate(1 - sky_visibility)`
+/// and attenuated smoothly from `1` at and within `near_distance` down to
+/// `far_scale` at and beyond `far_distance`. Applied solely in camera views
+/// (excluded from DDGI probe ray hits and static reflection probe captures).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AmbientFloor {
+    /// Linear RGB for upward-facing surfaces (`N.y = +1`), nonnegative.
+    pub sky_color: [f32; 3],
+    /// Linear RGB for downward-facing surfaces (`N.y = -1`), nonnegative.
+    pub ground_color: [f32; 3],
+    /// Nonnegative irradiance scale on the directional lights' scale (`0.` by default, turning the fill off).
+    pub intensity: f32,
+    /// Camera distance in metres within which the fill applies at full `intensity`.
+    pub near_distance: f32,
+    /// Camera distance in metres at and beyond which the fill reaches `far_scale * intensity`.
+    pub far_distance: f32,
+    /// Residual share (`0.0..=1.0`) retained at and beyond `far_distance`.
+    pub far_scale: f32,
+}
+
+impl AmbientFloor {
+    /// Off by default (`intensity: 0.`), attenuating from `0` to `32` m down to `0.`.
+    pub const DEFAULT: Self = Self {
+        sky_color: [0.; 3],
+        ground_color: [0.; 3],
+        intensity: 0.,
+        near_distance: 0.,
+        far_distance: 32.,
+        far_scale: 0.,
+    };
+}
+
+impl Default for AmbientFloor {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// The frame environment's map turned about +Y and scaled where it lights
 /// one lobe: `FrameInput::diffuse_environment` or `reflection_environment`.
 /// No yaw turns a procedural sky, which its lights place.

@@ -137,8 +137,12 @@ is done (its algorithm and internal parameters) is SGL3D's.
   by the directional light's disc and a point or spot light's `radius`,
   leaving their specular light as it is: 1 by default, 0 hard edges, above
   1 wider. Negative values clamp to 0, non-finite ones fall back to 1.
-- `directional_lights`, `hemisphere_light`: the lights that are not scene
-  content. A directional light's `shadow` is its cascades' reach: distance
+- `directional_lights`, `hemisphere_light`, `ambient_floor`: the lights that are
+  not scene content. `ambient_floor` (`AmbientFloor::DEFAULT`, off with
+  `intensity: 0.`) adds a viewer-distance-attenuated sky/ground fill weighted by
+  `saturate(1 - sky_visibility)` for sky-occluded interiors (`near_distance` to
+  `far_distance` down to `far_scale` in `0..=1`), evaluated in camera views only
+  (excluded from DDGI probe hits and static probe captures). A directional light's `shadow` is its cascades' reach: distance
   (kept 1 mm beyond the near plane to 8192 m) and cascade count
   (`DirectionalShadow::default()` is Bevy's 150 m and 4); SGL3D places the
   splits (Godot's) and the pancake. `None` casts none. Its

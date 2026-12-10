@@ -48,10 +48,11 @@ use crate::content::lighting::{Backdrop, DirectionalLight, DirectionalShadow, Fr
 use crate::scene::dynamic_gi::ProbePlacement;
 use crate::scene::static_lighting::StaticLighting;
 use crate::shading::uniforms::{
-    DIRECTIONAL_LIGHT_SHADOW, DirectionalLightUniform, FRAME_BACKDROP_COLOR, FRAME_BACKDROP_SKY,
-    FRAME_BAKED_LIGHTING, FRAME_DYNAMIC_GI, FRAME_FOG, FRAME_HARDWARE_SHADOW_FILTER,
-    FRAME_IRRADIANCE_ATLAS, FRAME_IRRADIANCE_VOLUME, FRAME_IRRADIANCE_VOLUME_BASELINE,
-    FRAME_SOFT_SHADOW_FILTER, FrameUniform, ShadowCascadeUniform, VIEW_PROBE_CAPTURE, ViewUniform,
+    DIRECTIONAL_LIGHT_SHADOW, DirectionalLightUniform, FRAME_AMBIENT_FLOOR, FRAME_BACKDROP_COLOR,
+    FRAME_BACKDROP_SKY, FRAME_BAKED_LIGHTING, FRAME_DYNAMIC_GI, FRAME_FOG,
+    FRAME_HARDWARE_SHADOW_FILTER, FRAME_IRRADIANCE_ATLAS, FRAME_IRRADIANCE_VOLUME,
+    FRAME_IRRADIANCE_VOLUME_BASELINE, FRAME_SOFT_SHADOW_FILTER, FrameUniform, ShadowCascadeUniform,
+    VIEW_PROBE_CAPTURE, ViewUniform,
 };
 use bytemuck::Zeroable;
 use cascades::{Cascades, MAX_SHADOW_CASCADES};
@@ -266,6 +267,48 @@ impl FrameShadow {
     }
 }
 
+/// Sanitized `FrameInput::ambient_floor` values ready for `FrameUniform`.
+pub(super) struct PackedAmbientFloor {
+    pub sky: [f32; 3],
+    pub ground: [f32; 3],
+    pub near: f32,
+    pub far: f32,
+    pub far_scale: f32,
+    pub active: bool,
+}
+
+/// Sanitizes `floor` into `FrameUniform`'s pre-multiplied `irradiance / PI`
+/// sky/ground colours, clamped distance range, far residual share, and
+/// `FRAME_AMBIENT_FLOOR` activation flag.
+pub(super) fn pack_ambient_floor(
+    floor: crate::content::lighting::AmbientFloor,
+) -> PackedAmbientFloor {
+    let pos = |v: f32| if v.is_finite() && v > 0. { v } else { 0. };
+    let scale = pos(floor.intensity) * std::f32::consts::FRAC_1_PI;
+    let sky = floor.sky_color.map(|c| pos(pos(c) * scale));
+    let ground = floor.ground_color.map(|c| pos(pos(c) * scale));
+    let near = pos(floor.near_distance);
+    let far = if floor.far_distance.is_finite() {
+        floor.far_distance.max(near)
+    } else {
+        near
+    };
+    let far_scale = if floor.far_scale.is_finite() {
+        floor.far_scale.clamp(0., 1.)
+    } else {
+        0.
+    };
+    let active = sky.into_iter().chain(ground).any(|c| c > 0.);
+    PackedAmbientFloor {
+        sky,
+        ground,
+        near,
+        far,
+        far_scale,
+        active,
+    }
+}
+
 /// The frame data of `input` seen from `eye` for a scene with `baked`
 /// diffuse lighting and `irradiance_volume`, which lights the frame with
 /// baked lighting, with the directional `shadow`; `fog` is the layout of
@@ -332,6 +375,7 @@ pub(crate) fn frame_uniform(
     let environment_yaw = |yaw: f32| if sky { 0. } else { yaw };
     let (sky_camera_radius, sky_discs) = sky_backdrop(input, eye);
     let hemisphere = input.hemisphere_light;
+    let floor = pack_ambient_floor(input.ambient_floor);
     let mist = input.mist;
     FrameUniform {
         directional_lights,
@@ -386,7 +430,8 @@ pub(crate) fn frame_uniform(
                 irradiance_volume
                     .is_some_and(|volume| volume.role == IrradianceVolumeRole::Baseline),
                 FRAME_IRRADIANCE_VOLUME_BASELINE,
-            ),
+            )
+            | flag(floor.active, FRAME_AMBIENT_FLOOR),
         shadow_cascade_count: cascades.len() as u32,
         frame_count: shadow.frame_count,
         animation_phase: crate::shading::material::animation_phase(input.elapsed_seconds),
@@ -402,7 +447,7 @@ pub(crate) fn frame_uniform(
         irradiance_volume_step: irradiance_volume.map_or(0., |volume| volume.step),
         irradiance_volume_cell_size: irradiance_volume
             .map_or([0.; 3], |volume| volume.cell_size.to_array()),
-        padding_cell_size: 0.,
+        ambient_floor_far_scale: floor.far_scale,
         irradiance_volume_cells: irradiance_volume.map_or([0; 3], |volume| volume.cells),
         // A frame without history evaluates its motion at its own time.
         previous_elapsed_seconds: input.elapsed_seconds as f32,
@@ -411,6 +456,10 @@ pub(crate) fn frame_uniform(
         previous_backdrop_yaw: backdrop_yaw,
         sky_camera_radius,
         padding_sky: 0.,
+        ambient_floor_sky: floor.sky,
+        ambient_floor_near: floor.near,
+        ambient_floor_ground: floor.ground,
+        ambient_floor_far: floor.far,
         sky_discs,
         fog: fog.unwrap_or_else(|| crate::shading::fog::FogLayout::new(None, false)),
     }
@@ -674,5 +723,7 @@ impl FrameViews {
     }
 }
 
+#[cfg(test)]
+mod ambient_floor_tests;
 #[cfg(test)]
 mod sky_tests;
