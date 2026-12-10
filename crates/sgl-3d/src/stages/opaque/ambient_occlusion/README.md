@@ -234,7 +234,11 @@ stationary wing noise. DiligentFX also bases its AO on XeGTAO. This keeps AO
 noise out of the lighting input whose temporal upscaler can reject it as a
 shading change.
 
-Preserved: bilinear history with 1% relative depth rejection and minimum total
+Preserved: bilinear history with 1% relative depth rejection (upgraded with
+plane-consistent perspective harmonic bilinear depth validation over continuous
+`max_d ≤ 2 · min_d` footprints so subpixel jitter on grazing ground retains
+history while silhouette cliffs still reject per tap,
+[D-189](../../../../../../specs/decisions.md)) and minimum total
 weight 0.01; 3x3 visibility variance, gamma 0.5–2.5 and motion factor 128
 (history cap raised from 16 to 32 alongside AO-11 departure detection,
 [D-152](../../../../../../specs/decisions.md)). Each half of the history pair keeps two targets: one

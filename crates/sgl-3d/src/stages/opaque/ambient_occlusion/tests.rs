@@ -1219,6 +1219,136 @@ fn temporal_visibility_keeps_history_when_the_receiver_follows_the_camera() {
     );
 }
 
+// Plausible defects (AO-5, D-189): testing each integer bilinear tap against
+// `expected_depth` within 1% rejects every tap on a grazing perspective plane
+// (> 1%/px slope) under subpixel TAA/FSR3 jitter, resetting AO history to
+// `count = 1` every jittered frame; or accepting discontinuous 2x2 footprints
+// bleeds foreground occlusion across a > 2x silhouette cliff.
+#[test]
+fn grazing_perspective_plane_keeps_bilinear_history_under_subpixel_jitter() {
+    use crate::{
+        settings::AmbientOcclusionQuality as Quality,
+        view::history::{CameraFrame, CameraHistory},
+    };
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let size = [17, 19];
+    let make = |label, format| crate::view::targets::target(&device, label, size, format);
+    let ao = make("jittered grazing visibility", wgpu::TextureFormat::R32Uint);
+    let motion = make("stationary velocity", wgpu::TextureFormat::Rgba16Float);
+    let write = |view: &wgpu::TextureView, bytes: &[u8], bpp| {
+        queue.write_texture(
+            view.texture().as_image_copy(),
+            bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size[0] * bpp),
+                rows_per_image: None,
+            },
+            view.texture().size(),
+        )
+    };
+    write(
+        &motion,
+        bytemuck::cast_slice(&vec![[0u16, 0, 0, 0x3c00]; (size[0] * size[1]) as usize]),
+        8,
+    );
+    // Rows u.y < 5 are a near silhouette cliff (z = 2 m, device depth 0.05);
+    // rows u.y >= 5 are a grazing perspective plane whose 1/Z is affine in
+    // screen coordinates and whose depth varies ~6-15% per row (> 1% per tap).
+    let scene_depth = |shift: [f32; 2]| {
+        rasterize(
+            &device,
+            &queue,
+            size,
+            &format!(
+                "let uy=pixel.y+{sy:.6}; var o:Output; o.normal=vec4(0.); \
+                 o.depth=select(0.002+0.0003*(uy-5.0),0.05,uy<5.0); return o;",
+                sy = shift[1],
+            ),
+        )
+        .0
+    };
+    let depth_even = scene_depth([0.0, 0.0]);
+    let depth_odd = scene_depth([0.5, 0.5]);
+    let projection = crate::perspective(60f32.to_radians(), size[0] as f32 / size[1] as f32, 0.1);
+    let mut temporal =
+        super::temporal::Temporal::new(&crate::view::compile::Creator::now(&device)).now();
+    let mut camera_history = CameraHistory::default();
+    let mut cliff_frame1 = 0u32;
+    for frame in 0..16 {
+        let odd = frame % 2 == 1;
+        // On frame 0, paint the near cliff dark (20) and the grazing plane
+        // bright (204); on frame 1 (shifted +0.5 px down so row 4 lands on the
+        // disoccluded grazing plane while its bilinear footprint straddles row
+        // 4's old cliff depth 2 m and row 5's plane depth 33 m), row 4 must
+        // reject the > 2x cliff tap rather than blending the cliff's 20.
+        let mut texels = vec![if odd { 204u32 } else { 51 }; (size[0] * size[1]) as usize];
+        if frame == 0 {
+            for x in 0..size[0] as usize {
+                for y in 0..5 {
+                    texels[y * size[0] as usize + x] = 20;
+                }
+                for y in 5..size[1] as usize {
+                    texels[y * size[0] as usize + x] = 51;
+                }
+            }
+        }
+        write(&ao, bytemuck::cast_slice(&texels), 4);
+        let jitter = if odd {
+            [-1.0 / size[0] as f32, 1.0 / size[1] as f32]
+        } else {
+            [0.0, 0.0]
+        };
+        let camera = CameraFrame {
+            view: glam::Mat4::IDENTITY,
+            projection,
+            jitter,
+        };
+        let history = camera_history.begin(camera, frame == 0, glam::DVec3::ZERO, 0.0, 0);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        temporal.encode(
+            &device,
+            &queue,
+            &mut encoder,
+            &ao,
+            if odd { &depth_odd } else { &depth_even },
+            &motion,
+            history,
+            Quality::Medium,
+            1.0,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        camera_history.finish(history);
+        temporal.settle(true);
+        if frame == 1 {
+            let step1 = visibility_steps(&device, &queue, temporal.output().unwrap());
+            cliff_frame1 = step1[4 * size[0] as usize + 8];
+        }
+    }
+    // At frame 1, row 4 (`uy = 5.0`, expected depth 50 m) straddled old row 4
+    // (cliff 2 m, visibility 20) and old row 5 (plane 44.4 m, > 1% away): both
+    // plane_valid (`max_d > 2 * min_d`) and per-tap 1% reject the 2 m cliff tap,
+    // leaving row 4 at frame 1's pure 204 rather than blending 20.
+    assert!(
+        cliff_frame1 >= 200,
+        "2x2 plane check leaked foreground cliff occlusion across >2x depth step: {cliff_frame1}"
+    );
+    let measured = visibility_steps(&device, &queue, temporal.output().unwrap());
+    // Interior grazing-plane rows (`y = 7..16`, ~6-15%/px depth slope) must
+    // accumulate across all 16 subpixel-jittered frames (~127.5 mean) instead of
+    // resetting to frame 15's raw 204.
+    for y in 7..16 {
+        let v = measured[y * size[0] as usize + 8];
+        assert!(
+            (v as f32 - 127.5).abs() < 4.0,
+            "grazing row {y} dropped bilinear AO history under subpixel jitter: {v}"
+        );
+    }
+}
+
 /// A still camera before a still plane 3 m away: the temporal pass alone,
 /// fed each frame's visibility as numbers, its accumulated visibility read
 /// back as numbers.

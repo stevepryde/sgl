@@ -263,20 +263,70 @@ fn resolve_samples(
         } else {
             let weights = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
             let offsets = array<vec2<i32>, 4>(vec2(0, 0), vec2(1, 0), vec2(0, 1), vec2(1, 1));
-            for (var i = 0u; i < REPROJECTION_TAPS; i++) {
-                let w = weights[i];
-                if w <= 0.0 { continue; }
-                let at = base + offsets[i];
-                if all(at >= vec2(0)) && all(at < size_i) {
-                    let dc = textureLoad(previous_depth_chart, at, 0);
-                    let old = previous_at(at);
-                    let old_depth = bitcast<f32>(dc.x);
-                    if old_depth > 0.0 && abs(old_depth - expected_depth) < DEPTH_THRESHOLD * old_depth {
-                        let s = unpack_state(dc.y);
+            let max_coord = vec2(select(base.x + 1, base.x, f.x == 0.0), select(base.y + 1, base.y, f.y == 0.0));
+            if all(base >= vec2(0)) && all(max_coord < size_i) {
+                let at0 = base;
+                let at1 = min(base + vec2(1, 0), max_coord);
+                let at2 = min(base + vec2(0, 1), max_coord);
+                let at3 = min(base + vec2(1, 1), max_coord);
+                let dc0 = textureLoad(previous_depth_chart, at0, 0);
+                let old0 = previous_at(at0);
+                let dc1 = textureLoad(previous_depth_chart, at1, 0);
+                let old1 = previous_at(at1);
+                let dc2 = textureLoad(previous_depth_chart, at2, 0);
+                let old2 = previous_at(at2);
+                let dc3 = textureLoad(previous_depth_chart, at3, 0);
+                let old3 = previous_at(at3);
+                let depths = vec4(
+                    bitcast<f32>(dc0.x),
+                    bitcast<f32>(dc1.x),
+                    bitcast<f32>(dc2.x),
+                    bitcast<f32>(dc3.x),
+                );
+                // Perspective 1/Z is affine in screen coordinates on any 3D plane
+                // (D-152, D-189, AO-5): when all active taps are continuous
+                // receivers (no sky tap and no silhouette cliff > 2x) and their
+                // harmonic bilinear depth matches `expected_depth` within
+                // DEPTH_THRESHOLD, keep the planar footprint instead of rejecting
+                // grazing taps whose per-pixel perspective slope exceeds 1%.
+                let min_d = min(min(depths.x, depths.y), min(depths.z, depths.w));
+                let max_d = max(max(depths.x, depths.y), max(depths.z, depths.w));
+                var plane_valid = false;
+                if min_d > 0.0 && max_d <= min_d * 2.0 {
+                    let plane_depth = 1.0 / dot(weights, vec4(1.0) / depths);
+                    plane_valid = abs(plane_depth - expected_depth) < DEPTH_THRESHOLD * plane_depth;
+                }
+                let dcs = array<vec4<u32>, 4>(dc0, dc1, dc2, dc3);
+                let olds = array<vec4<f32>, 4>(old0, old1, old2, old3);
+                for (var i = 0u; i < REPROJECTION_TAPS; i++) {
+                    let w = weights[i];
+                    if w <= 0.0 { continue; }
+                    let old_depth = depths[i];
+                    if plane_valid || (old_depth > 0.0 && abs(old_depth - expected_depth) < DEPTH_THRESHOLD * old_depth) {
+                        let s = unpack_state(dcs[i].y);
+                        let old = olds[i];
                         accumulated += vec2(old.x, min(s.z + 1.0, MAX_HISTORY)) * w;
                         accumulated_bent += old.yzw * w;
                         state += vec2(s.x, s.y * s.y) * w;
                         total += w;
+                    }
+                }
+            } else {
+                for (var i = 0u; i < REPROJECTION_TAPS; i++) {
+                    let w = weights[i];
+                    if w <= 0.0 { continue; }
+                    let at = base + offsets[i];
+                    if all(at >= vec2(0)) && all(at < size_i) {
+                        let dc = textureLoad(previous_depth_chart, at, 0);
+                        let old = previous_at(at);
+                        let old_depth = bitcast<f32>(dc.x);
+                        if old_depth > 0.0 && abs(old_depth - expected_depth) < DEPTH_THRESHOLD * old_depth {
+                            let s = unpack_state(dc.y);
+                            accumulated += vec2(old.x, min(s.z + 1.0, MAX_HISTORY)) * w;
+                            accumulated_bent += old.yzw * w;
+                            state += vec2(s.x, s.y * s.y) * w;
+                            total += w;
+                        }
                     }
                 }
             }

@@ -432,3 +432,61 @@ fn cone_specular_occlusion_follows_the_bent_normal_cone() {
         rows[3]
     );
 }
+
+// Plausible defects (D-189): dividing a grazing specular cap by its full-sphere
+// solid angle `1 - cos_as` while the upper-hemisphere visibility cap stops at
+// 90 degrees leaves a ~34% step jump between `visibility = 65534 / 65535` and
+// `1.0` and crushes unbent grazing roads (`v = 0.98`, `nv = 0.04`) below 0.2,
+// causing binary per-pixel speckle on distant roads; or an over-correction
+// suppresses directional grazing occlusion when a wall actually blocks the
+// reflection direction.
+#[test]
+fn grazing_cone_specular_occlusion_has_no_full_visibility_step_and_matches_unbent_lagarde() {
+    let Some(rows) = observe(
+        &[[0.; 4]],
+        r#" let n=vec3(0.,0.,1.);
+ let nv=.04;
+ let rough=.3;
+ let view=normalize(vec3(-sqrt(1.-nv*nv),0.,nv));
+ let dir=normalize(mix(reflect(-view,n),n,pow(rough,4.)));
+ let f0=vec3(.04);
+ let sub_one=65534./65535.;
+ let jittered_bent=normalize(vec3(.015,0.,1.));
+ // 0: unbent grazing continuity at 65534/65535 -> 1.0 and equivalence to Lagarde at v = 0.98.
+ result[0]=vec4(
+  occlusion_environment_bent(SpecularLobe(vec3(1.),dir,rough,nv),true,vec3(0.),vec3(1.),1.,vec4(sub_one,n),1.,f0).x,
+  occlusion_environment_bent(SpecularLobe(vec3(1.),dir,rough,nv),true,vec3(0.),vec3(1.),1.,vec4(sub_one,jittered_bent),1.,f0).x,
+  occlusion_environment_bent(SpecularLobe(vec3(1.),dir,rough,nv),true,vec3(0.),vec3(1.),1.,vec4(.98,n),1.,f0).x,
+  specular_ao_lagarde(nv,.98,rough),
+ );
+ // 1: directional grazing wall (v = 0.5): bent away from reflection vs bent toward reflection.
+ let bent_into_open=normalize(vec3(.70710677,0.,.70710677));
+ let bent_away=normalize(vec3(-.70710677,0.,.70710677));
+ result[1]=vec4(
+  occlusion_environment_bent(SpecularLobe(vec3(1.),dir,rough,nv),false,vec3(0.),vec3(1.),1.,vec4(.5,bent_into_open),1.,f0).x,
+  occlusion_environment_bent(SpecularLobe(vec3(1.),dir,rough,nv),false,vec3(0.),vec3(1.),1.,vec4(.5,bent_away),1.,f0).x,
+  0.,
+  0.,
+ );"#,
+        2,
+    ) else {
+        return;
+    };
+    let [unbent_sub_one, jittered_sub_one, unbent_98, lagarde_98] = rows[0];
+    assert!(
+        (1. - unbent_sub_one).abs() <= 1e-4 && jittered_sub_one > 0.99,
+        "grazing cone occlusion jumped at full visibility: {:?}",
+        rows[0]
+    );
+    assert!(
+        (unbent_98 - lagarde_98).abs() <= 1e-4 && unbent_98 > 0.97,
+        "unbent grazing cone occlusion diverged from Lagarde: {:?}",
+        rows[0]
+    );
+    let [grazing_open, grazing_occluded, _, _] = rows[1];
+    assert!(
+        (grazing_open - 1.).abs() <= 1e-5 && grazing_occluded < 0.05,
+        "grazing cone occlusion lost directional wall separation: {:?}",
+        rows[1]
+    );
+}

@@ -12,8 +12,8 @@ of at least 1/8 (AO-12), then normalized; [D-178](../decisions.md), [D-186](../d
 after DiligentFX's SSAO temporal accumulation over XeGTAO's spatially denoised result.
 It reprojects with the G-buffer's motion and tests depth with the receiver's depth motion, so a
 surface the camera follows keeps its history. In a continuously running game the motion-scaled
-variance gate (AO-8) keeps the count low on streaming scenery, grazing distant ground loses taps
-to the 1% depth test (AO-5), and a still receiver's history restarts when an occluder comes or
+variance gate (AO-8) keeps the count low on streaming scenery, silhouette cliffs reject disoccluded taps
+by the 1% depth test while continuous perspective planes validate their harmonic bilinear depth (AO-5), and a still receiver's history restarts when an occluder comes or
 goes beside it (AO-11).
 
 ### Temporal accumulation
@@ -67,19 +67,27 @@ goes beside it (AO-11).
 - **Guard.** None.
 - **Status.** Rule.
 
-#### AO-5 1% depth test with depth motion
+#### AO-5 1% depth test with depth motion and perspective plane continuity
 
-- **Rule.** A bilinear tap is kept only where its stored depth is positive and
-  `|1 − (linear depth + motion.z) / stored depth| < 0.01`, per tap. Depth motion carries both the
-  camera's and the surface's movement.
-- **Raised by.** Disocclusion; depth gradients across the one-pixel footprint, which on grazing
-  ground far away exceed 1% a pixel (a road 50 m away seen at 3° changes about 1 m a pixel).
-- **Stays triggered while.** The camera moves over distant grazing ground: off-centre taps keep
-  failing and accumulation is slower there; usually one tap passes (AO-6).
+- **Rule.** With expected previous depth `expected = linear depth + motion.z`, when all active
+  bilinear taps lie in bounds on positive stored depths without a silhouette cliff (`max_d ≤ 2 · min_d`)
+  and their perspective harmonic bilinear depth `plane = 1 / Σ(w_i / d_i)` satisfies
+  `|1 − expected / plane| < 0.01`, the whole planar footprint is kept ([D-152](../decisions.md),
+  [D-189](../decisions.md)); otherwise a tap is kept only where its stored depth is positive and
+  `|1 − expected / stored depth| < 0.01`, per tap. Depth motion carries both the camera's and the
+  surface's movement.
+- **Raised by.** Disocclusion and silhouette depth cliffs exceeding `2×` across the one-pixel
+  footprint (continuous grazing perspective planes keep their taps because `1 / Z` is affine in
+  screen coordinates).
+- **Stays triggered while.** A reprojected footprint straddles a silhouette or steep depth step
+  exceeding `2×`: background taps fail and only foreground taps pass (AO-6).
 - **Source.** DiligentFX `SSAO_ComputeTemporalAccumulation.fx` (`IsCameraZSimilar`, 0.01), modified to
-  compare the receiver's previous depth through depth motion instead of the current camera's Z.
-  Code: `src/stages/opaque/ambient_occlusion/temporal.wgsl` (`resolve`).
-- **Guard.** `temporal_visibility_keeps_history_when_the_receiver_follows_the_camera`,
+  compare the receiver's previous depth through depth motion instead of the current camera's Z and
+  validate continuous perspective footprints by their plane-exact harmonic bilinear depth
+  ([D-152](../decisions.md), [D-189](../decisions.md)).
+  Code: `src/stages/opaque/ambient_occlusion/temporal.wgsl` (`resolve_samples`).
+- **Guard.** `grazing_perspective_plane_keeps_bilinear_history_under_subpixel_jitter`,
+  `temporal_visibility_keeps_history_when_the_receiver_follows_the_camera`,
   `temporal_visibility_accumulates_and_rejects_invalid_history` and, for the stored depth's 32
   bits, `the_history_s_depth_test_reads_whole_floats`
   (`src/stages/opaque/ambient_occlusion/tests.rs`).

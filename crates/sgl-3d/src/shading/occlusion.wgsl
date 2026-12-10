@@ -155,11 +155,47 @@ fn specular_ao_cones(bent_normal:vec3<f32>,visibility:f32,roughness:f32,reflecte
  let ao=clamp(occlusion_spherical_caps(cos_av,cos_as,cos_b)/max(1.-cos_as,1e-6),0.,1.);
  return mix(1.,ao,smoothstep(.01,.09,alpha));
 }
+// Horizon-calibrated directional cone specular occlusion (SGL3D's own over
+// Filament ef1a133's `SpecularAO_Cones` and `SpecularAO_Lagarde`, D-189):
+// Filament's full-sphere denominator `1 - cos_as` includes the below-horizon
+// half of a grazing reflection cap while the upper-hemisphere visibility cap
+// `cos_av` stops at 90 degrees, causing a ~34-45% step jump at `visibility == 1`
+// and darkening unbent grazing roads (`v = 0.98`) below 0.2. Calibrating the
+// unbent visibility cap radius via the analytic cubic-smoothstep inverse of
+// `specular_ao_lagarde` makes unbent cones reproduce `specular_ao_lagarde`
+// smoothly up to `visibility == 1` while preserving full directional opening
+// and wall occlusion from XeGTAO's bent normal.
+fn specular_ao_cones_horizon(nv:f32,bent_normal:vec3<f32>,visibility:f32,roughness:f32,reflected:vec3<f32>)->f32 {
+ let alpha=roughness*roughness;
+ if visibility>=1. || alpha<=.01 {
+  return 1.;
+ }
+ let v=clamp(visibility,0.,1.);
+ let lag=specular_ao_lagarde(nv,v,roughness);
+ let alpha_sq=alpha*alpha;
+ let cos_av=sqrt(max(1.-v,0.));
+ let cos_as=exp2(-3.321928*alpha_sq);
+ let one_minus_t=1.-alpha_sq;
+ let unbent_num=one_minus_t*nv+alpha_sq;
+ let unbent_den_sq=one_minus_t*one_minus_t+alpha_sq*alpha_sq+2.*alpha_sq*one_minus_t*nv;
+ let cos_unbent=clamp(unbent_num*inverseSqrt(max(unbent_den_sq,1e-12)),0.,1.);
+ let r1=occlusion_acos_fast_positive(cos_av);
+ let r2=occlusion_acos_fast_positive(cos_as);
+ let r2_safe=max(r2,1e-4);
+ let d_unbent=occlusion_acos_fast(cos_unbent);
+ let d_bent=occlusion_acos_fast(dot(bent_normal,reflected));
+ let ceil_ao=max(lag,min(1.,(1.-cos_av)/max(1.-cos_as,1e-6)));
+ let x_lag=.5-sin(asin(clamp(1.-2.*lag,-1.,1.))*(1./3.));
+ let r1_eff=max(r1,d_unbent+(2.*x_lag-1.)*r2_safe);
+ let x=saturate((r1_eff+r2_safe-d_bent)/(2.*r2_safe));
+ let ao=min(x*x*(3.-2.*x),ceil_ao);
+ return mix(1.,ao,smoothstep(.01,.09,alpha));
+}
 fn specular_occlusion_bent(lobe:SpecularLobe,coat:bool,non_directional:f32,ambient_occlusion:vec4<f32>,f0:vec3<f32>)->vec3<f32> {
  let bent_len_sq=dot(ambient_occlusion.yzw,ambient_occlusion.yzw);
  if ambient_occlusion.x<1. && bent_len_sq>1e-12 {
   let bent=ambient_occlusion.yzw*inverseSqrt(bent_len_sq);
-  var ao=specular_ao_cones(bent,ambient_occlusion.x,lobe.roughness,normalize(lobe.direction));
+  var ao=specular_ao_cones_horizon(lobe.nv,bent,ambient_occlusion.x,lobe.roughness,normalize(lobe.direction));
   if non_directional<1. {
    ao*=specular_ao_lagarde(lobe.nv,non_directional,lobe.roughness);
   }

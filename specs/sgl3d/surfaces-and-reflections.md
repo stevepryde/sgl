@@ -298,16 +298,21 @@ ambient occlusion, hides out of the opaque colour (the diffuse share
 by `occlusion_diffuse`, the multiple scattering by `occlusion_multiscatter`),
 and occludes the environment and probe specular it adds: whenever XeGTAO
 records a valid bent-normal cone (`ambient_occlusion.x < 1` and non-zero
-`.yzw`), screen-space occlusion intersects that visibility cone with each
-specular lobe's reflection cone through Filament ef1a133's
-`SpecularAO_Cones` and `sphericalCapsIntersection` (`shading/occlusion.wgsl`
-`specular_ao_cones`, Jimenez et al. 2016 Section 4.2, including Filament's
+`.yzw`), screen-space occlusion intersects a horizon-calibrated visibility
+cone with each specular lobe's reflection cone (`shading/occlusion.wgsl`
+`specular_ao_cones_horizon`, built on Filament ef1a133's `SpecularAO_Cones`
+and `SpecularAO_Lagarde`, Jimenez et al. 2016 Section 4.2: calibrating the
+unbent visibility cap radius via the cubic-smoothstep inverse of
+`SpecularAO_Lagarde` so unbent grazing surfaces reproduce `SpecularAO_Lagarde`
+continuously up to `visibility = 1` without Filament's full-sphere
+`1 - cos_as` horizon-truncation step, while keeping full directional opening
+and occlusion from XeGTAO's bent normal and Filament's
 `smoothstep(0.01, 0.09, alpha)` fade that leaves mirror lobes at or below
 perceptual roughness `0.1` unoccluded by coarse screen-space cones), while
 non-directional material occlusion and volume sky visibility (and views
 without a bent normal: ambient occlusion off, probe captures, ray hits and
 blended surfaces) use `SpecularAO_Lagarde`, with GTAO's `f0` multi-bounce on
-the base lobe ([D-186](../decisions.md)); full visibility occludes
+the base lobe ([D-186](../decisions.md), [D-189](../decisions.md)); full visibility occludes
 nothing. Captures, ray hits and blended surfaces have no ambient
 occlusion: `shade_lit` occludes their ambient light and environment
 specular by their material's occlusion alone. Where the irradiance volume or the dynamic GI volume lights a surface, its sky

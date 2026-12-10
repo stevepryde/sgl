@@ -15,6 +15,7 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` ambient occlusion (`Settings::ambient_occlusion`, [D-189](specs/decisions.md)): temporal accumulation now validates continuous perspective 2×2 reprojection footprints by their plane-exact harmonic bilinear depth so grazing roads retain history under TAA/FSR3 jitter, and bent-normal cone specular occlusion calibrates its unbent horizon aperture to `SpecularAO_Lagarde` to eliminate grazing `visibility = 1` step speckle on distant surfaces while preserving directional wall occlusion. No game-code changes are needed.
 - `sgl-3d` `IrradianceVolume` and `IrradianceVolumeRole` (#1072, [D-188](specs/decisions.md)): adds `IrradianceVolumeRole::{Override, Baseline}` (default `Override`) and `IrradianceVolume::{role, step, DEFAULT}` (`step` finite in `0.0..=1.0` for plateau cell stepping, `0.0` bit-identical to trilinear); `Baseline` places the volume beneath dynamic GI cascades (flooring diffuse GI at the volume's light, capping sky visibility, handing over outside cascades and in occluded probe cells across inline and deferred GI, and sky-gating directional lights and escaped DDGI probe rays). Add `..IrradianceVolume::DEFAULT` to `IrradianceVolume` struct literals.
 
 ## 0.17.0 — 2026-12-10
