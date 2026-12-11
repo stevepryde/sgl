@@ -22,8 +22,9 @@
 use super::ViewData;
 use super::culling::clip_intersects;
 use super::population::{Casters, LightReach, Population, moving_caster_reaches, within};
-use crate::content::identity::{Identity, ModelId};
+use crate::content::identity::{Identity, InstanceId, ModelId};
 use crate::scene::instances::Instance;
+use crate::scene::materials::Material;
 use crate::scene::models::{Mesh, Model};
 use crate::scene::static_edits::{grown, posed_grown};
 use crate::shading::vertex::DrawInstance;
@@ -109,11 +110,7 @@ impl DrawList {
         visibility_mask: Option<u32>,
         population: Population<'_>,
     ) {
-        self.batches.clear();
-        self.ranges.clear();
-        self.instances.clear();
-        self.batcher.clear();
-        self.stats = GeometryStats::default();
+        self.clear();
         // One instance the population walks, at its index.
         let mut walk = |index: usize, instance: &Instance| {
             if !population.shows(instance) {
@@ -138,14 +135,16 @@ impl DrawList {
                         (position, range),
                         reach,
                     ),
-                    Mobility::Moving => self.whole(
-                        scene,
-                        view,
-                        visibility_mask,
-                        &population,
-                        shown,
-                        (position, range),
-                    ),
+                    Mobility::Moving => {
+                        if moving_caster_reaches(
+                            scene.caster_bounds(instance, model),
+                            instance.state.pose,
+                            view.view_projection(),
+                            (position, range),
+                        ) {
+                            self.whole(scene, visibility_mask, &population, shown);
+                        }
+                    }
                 },
                 _ => self.object(scene, view, visibility_mask, &population, shown),
             }
@@ -171,12 +170,9 @@ impl DrawList {
             // its range reaches and the moving ones, merged in index order
             // as walking every instance meets them: a static one outside
             // the reach draws nothing, so a static scene is not walked a
-            // face (#1061).
+            // face (#1061). A face's moving ones alone are `build_moving`'s.
             Population::LocalShadow { casters, reach, .. } => {
-                let mut statics = reach
-                    .instances()
-                    .filter(|_| casters != Casters::Moving)
-                    .peekable();
+                let mut statics = reach.instances().peekable();
                 let mut moving = scene
                     .instances
                     .moving
@@ -220,6 +216,41 @@ impl DrawList {
             }
         }
         self.first = drawn.append(&self.instances);
+    }
+
+    /// Replaces this list with the draws of `casters`, the moving instances
+    /// of `scene` found to reach a local-light shadow face
+    /// (`moving_caster_reaches`), in index order, and appends its instances
+    /// to `drawn`, as `build` does: the face's moving `population`, without
+    /// walking the scene's other moving instances.
+    pub fn build_moving(
+        &mut self,
+        drawn: &mut DrawInstances,
+        scene: &Scene,
+        visibility_mask: Option<u32>,
+        population: &Population,
+        casters: impl Iterator<Item = InstanceId>,
+    ) {
+        self.clear();
+        for id in casters {
+            let instance = scene.instances.slots.get(id).expect("a live caster");
+            let rank = self.batcher.rank(instance.state.model);
+            let model = scene.drawn_model(instance.state.model);
+            let shown = (id.index(), instance, model, rank);
+            self.whole(scene, visibility_mask, population, shown);
+        }
+        self.batcher
+            .bin((&self.ranges[..], &mut self.batches, &mut self.instances));
+        self.first = drawn.append(&self.instances);
+    }
+
+    /// Empties it, keeping its room.
+    fn clear(&mut self) {
+        self.batches.clear();
+        self.ranges.clear();
+        self.instances.clear();
+        self.batcher.clear();
+        self.stats = GeometryStats::default();
     }
 
     /// The camera's blended draws of one instance, an outline mask's, and a
@@ -384,33 +415,18 @@ impl DrawList {
     fn whole(
         &mut self,
         scene: &Scene,
-        view: &ViewData,
         mask: Option<u32>,
         population: &Population,
         (index, instance, model, rank): (usize, &Instance, &Model, u32),
-        light: (Vec3, f32),
     ) {
-        let pose = instance.state.pose;
-        let bounds = scene.caster_bounds(instance, model);
-        if !moving_caster_reaches(bounds, pose, view.view_projection(), light) {
-            return;
-        }
-        let mirrored = crate::shading::uniforms::object_mirrored(pose) != 0;
-        for (mesh_index, mesh) in model.meshes.iter().enumerate() {
-            let material_id = mesh.material;
-            let material = scene.drawn_material(material_id);
-            if !population.draws(material, instance, mask) {
-                continue;
-            }
-            if mesh.count == 0 {
-                continue;
-            }
+        let mirrored = crate::shading::uniforms::object_mirrored(instance.state.pose) != 0;
+        for (mesh_index, mesh, material) in whole_meshes(scene, mask, population, instance, model) {
             let start = self.ranges.len();
             self.ranges.push(0..mesh.count);
             self.batcher.push(InstanceDraw {
                 key: BatchKey {
                     variant: population.variant(material, instance, mirrored),
-                    material: material_id,
+                    material: mesh.material,
                     geometry: Geometry::of(index, instance, instance.state.model, mesh_index),
                     mobility: instance.mobility,
                 },
@@ -512,6 +528,43 @@ impl DrawList {
         }
         by_model
     }
+}
+
+/// The meshes of a moving instance with `model` that a local-light shadow
+/// face it reaches draws, whole, with their indices and materials.
+fn whole_meshes<'a>(
+    scene: &'a Scene,
+    mask: Option<u32>,
+    population: &'a Population,
+    instance: &'a Instance,
+    model: &'a Model,
+) -> impl Iterator<Item = (usize, &'a Mesh, &'a Material)> {
+    let meshes = model.meshes.iter().enumerate();
+    meshes.filter_map(move |(index, mesh)| {
+        let material = scene.drawn_material(mesh.material);
+        (mesh.count > 0 && population.draws(material, instance, mask))
+            .then_some((index, mesh, material))
+    })
+}
+
+/// Whether a moving instance with `model` casts into the local-light shadow
+/// faces it reaches under `mask`: whether they draw any of its meshes.
+pub(crate) fn moving_caster_draws(
+    scene: &Scene,
+    mask: Option<u32>,
+    instance: &Instance,
+    model: &Model,
+) -> bool {
+    // Which light's does not matter: each draws the same meshes.
+    let population = Population::LocalShadow {
+        position: Vec3::ZERO,
+        range: 0.,
+        casters: Casters::Moving,
+        reach: &LightReach::default(),
+    };
+    whole_meshes(scene, mask, &population, instance, model)
+        .next()
+        .is_some()
 }
 
 /// The draw instance of mesh `mesh`, whose record is at word `word`, as

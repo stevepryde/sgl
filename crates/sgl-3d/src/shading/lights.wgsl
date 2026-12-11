@@ -60,8 +60,9 @@ fn scene_light_sample_at(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_norm
  if reach.attenuation<=0. {
   return unreached;
  }
- let front=!transmits || reach.rect || light_faces(normal,coat_normal,reach.direction,reach.size);
- let behind=transmits && (reach.rect || dot(normal,reach.direction)<0.);
+ let to_light=light.position-position;
+ let front=!transmits || select(light_faces(normal,coat_normal,reach.direction,reach.size),rect_light_faces(light,to_light,normal,coat_normal),reach.rect);
+ let behind=transmits && select(dot(normal,reach.direction)<0.,rect_light_rises(to_light,light.half_width,light_rect_half_height(light),-normal),reach.rect);
  if !front && !behind {
   return unreached;
  }

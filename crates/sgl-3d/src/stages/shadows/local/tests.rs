@@ -1737,8 +1737,9 @@ fn a_surface_passing_light_through_takes_its_other_side_s_shadow() {
 // middle, so the side facing the light sees none of it behind the blocker
 // and all of it beside, and the side facing away sees none; a rectangle
 // beside the blocker, facing the leaf, reaches a receiver in its
-// half-space whichever way it faces, and nothing stands between them.
-// Both views of the shadow see it.
+// half-space whose normal faces part of the rectangle and does not reach
+// one whose horizon hides the whole rectangle, and nothing stands between
+// them. Both views of the shadow see it.
 #[test]
 fn a_surface_passing_light_through_takes_its_own_side_s_light_as_one_that_does_not() {
     let Some(mut harness) = Harness::new() else {
@@ -1783,10 +1784,11 @@ fn a_surface_passing_light_through_takes_its_own_side_s_light_as_one_that_does_n
     let cases = [
         (light, &point_receivers[0], vec![0., 1.]),
         (light, &point_receivers[1], vec![0., 0.]),
+        (rect, &vec![(Vec3::new(0.8, 0., -0.5), Vec3::Z)], vec![1.]),
         (
             rect,
             &vec![(Vec3::new(0.8, 0., -0.5), Vec3::NEG_Z)],
-            vec![1.],
+            vec![0.],
         ),
     ];
     for seen in [Seen::Camera, Seen::RayHit] {

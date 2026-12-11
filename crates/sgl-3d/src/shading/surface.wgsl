@@ -580,9 +580,15 @@ fn surface_shadowed_cosine(surface:Surface,light_direction:vec3<f32>)->f32 {
 fn surface_diffuse_brdf(surface:Surface,reflectance:SurfaceReflectance,light_direction:vec3<f32>,shadowed_cosine:f32)->vec3<f32> {
  return reflectance.diffuse/3.14159265359*surface_diffuse_coupling(surface,reflectance,light_direction)*shadowed_cosine;
 }
-// The most specular lobes a rectangle light evaluates: the base's and a
-// coat's.
-const RECT_LIGHT_SPECULAR_LOBES:i32=2;
+// One GGX lobe of surface_rect_light about unit normal `n` at perceptual
+// roughness `roughness`, `center` and the half extents being the face's
+// relative to the surface: the fit's integral over the face, weighted by its
+// magnitude and Fresnel for reflectances `f0` and `f90`.
+fn surface_rect_specular(n:vec3<f32>,view_direction:vec3<f32>,roughness:f32,f0:vec3<f32>,f90:f32,center:vec3<f32>,half_width:vec3<f32>,half_height:vec3<f32>)->vec3<f32> {
+ // Three.js LTC_Uv saturates N.V before sqrt(1-N.V); unit vectors can round above 1.
+ let fit=rect_light_fit(roughness,saturate(dot(n,view_direction)));
+ return rect_light_specular_weight(fit,f0,f90)*ltc_integrate_quad(rect_light_frame(n,view_direction,center,half_width,half_height),fit.inverse);
+}
 // What rectangle `rect`'s face brings to a surface per unit of its luminance:
 // Bevy 9d12036's rect_light (crates/bevy_pbr/src/render/pbr_lighting.wesl,
 // MIT OR Apache-2.0, src/LICENSE-bevy.txt), its lobes layered as
@@ -602,7 +608,12 @@ const RECT_LIGHT_SPECULAR_LOBES:i32=2;
 // lobes take the micro-shadowing the surface's occlusion casts at the
 // cosine the face lights the base normal from on average
 // (rect_light_cosine), the coat's at the coat normal's, so a face partly
-// above a normal's horizon is shadowed by the part it shows (D-125).
+// above a normal's horizon is shadowed by the part it shows (D-125). A
+// specular lobe whose normal's horizon the whole face lies below takes
+// nothing of it (rect_light_rises), so its fit is not looked up; the
+// diffuse lobe's clipped form factor does not tell: it is 0 for a large
+// face whose centre lies well below the horizon though an edge the lobe
+// mirrors stands above it.
 fn surface_rect_light(surface:Surface,reflectance:SurfaceReflectance,rect:Light,center_direction:vec3<f32>,specular:f32)->vec3<f32> {
  let center=rect.position-surface.position;
  let half_height=light_rect_half_height(rect);
@@ -610,31 +621,21 @@ fn surface_rect_light(surface:Surface,reflectance:SurfaceReflectance,rect:Light,
  // Its diffuse lobe unshadowed: the micro-shadowing below takes the base's
  // lobes together.
  var base=reflectance.diffuse*surface_diffuse_coupling(surface,reflectance,center_direction)*ltc_horizon_clip(form,dot(surface.normal,form));
- var coat=vec3(0.);
- // Specular lobes in turn: the base GGX lobe, then a coat's.
- var lobes=0;
- if specular>0. {
-  lobes=select(1,2,surface.coat>0.);
- }
- for (var lobe=0;lobe<min(lobes,RECT_LIGHT_SPECULAR_LOBES);lobe++) {
-  let coat_lobe=lobe==1;
-  let n=select(surface.normal,surface.coat_normal,coat_lobe);
-  // Three.js LTC_Uv saturates N.V before sqrt(1-N.V); unit vectors can round above 1.
-  let fit=rect_light_fit(select(surface.roughness,surface.coat_roughness,coat_lobe),saturate(dot(n,surface.view)));
-  let scattering=select(reflectance.multiscatter,vec3(1.),coat_lobe);
-  let weight=rect_light_specular_weight(fit,select(reflectance.f0,vec3(.04),coat_lobe),select(reflectance.f90,1.,coat_lobe))*scattering*specular;
-  let value=weight*ltc_integrate_quad(rect_light_frame(n,surface.view,center,rect.half_width,half_height),fit.inverse);
-  if coat_lobe {
-   coat=surface.coat*value;
-  } else {
-   base+=value;
-  }
+ if specular>0. && rect_light_rises(center,rect.half_width,half_height,surface.normal) {
+  base+=surface_rect_specular(surface.normal,surface.view,surface.roughness,reflectance.f0,reflectance.f90,center,rect.half_width,half_height)*reflectance.multiscatter*specular;
  }
  base*=surface_rect_micro_shadow(surface,form,surface.normal);
- if surface.coat<=0. {
+ // A diffuse-only light takes nothing for the coat either
+ // (surface_coat_dimming).
+ if surface.coat<=0. || specular<=0. {
   return base;
  }
- return base*surface_coat_dimming(reflectance,specular)+coat*surface_rect_micro_shadow(surface,form,surface.coat_normal);
+ base*=surface_coat_dimming(reflectance,specular);
+ if !rect_light_rises(center,rect.half_width,half_height,surface.coat_normal) {
+  return base;
+ }
+ let coat=surface.coat*specular*surface_rect_specular(surface.coat_normal,surface.view,surface.coat_roughness,vec3(.04),1.,center,rect.half_width,half_height);
+ return base+coat*surface_rect_micro_shadow(surface,form,surface.coat_normal);
 }
 // The diffuse lobe of surface_rect_light alone, for a face of vector form
 // factor `form` (rect_light_form) whose centre lies toward

@@ -432,24 +432,33 @@ fn sample_shadow_map_plane_blocker(shadow_map:texture_depth_2d_array,comparison:
 
 // Regular-octagon hardware 2x2 PCF pre-check across the search disc (up to 9
 // taps = 36 texels, rotated by Hilbert-golden blue noise): checks center plus
-// four cardinal outer taps at SOFT_SHADOW_OUTER_PROBE; if those five agree,
+// four cardinal outer taps at SOFT_SHADOW_OUTER_PROBE, stopping at the first
+// tap that shows a boundary; if those five agree, and where `diagonals`,
 // checks four diagonal outer taps at the same circumradius (inradius
 // 0.985 * cos(22.5 deg) = 0.910 * search, matching the Vogel disc's 0.984
-// outer tap without diamond convex-hull anisotropy). Returns +1.0 when all 36
-// texels are lit, -1.0 when all 36 are occluded, and 0.0 on any boundary that
-// needs the full 16-tap blocker search and Vogel PCF filter.
+// outer tap without diamond convex-hull anisotropy). Returns +1.0 when all
+// checked texels are lit, -1.0 when all are occluded, and 0.0 on any boundary
+// that needs the full blocker search and Vogel PCF filter.
 const SOFT_SHADOW_OUTER_PROBE:f32=0.985;
 const SOFT_SHADOW_OUTER_DIAG:f32=0.69650018; // 0.985 * sqrt(0.5)
-fn shadow_soft_precheck(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,slope:vec2<f32>,array_index:i32,bounds:vec4<f32>,rotation:mat2x2<f32>,search:vec2<f32>)->f32 {
- let r0=rotation[0]*(SOFT_SHADOW_OUTER_PROBE*search);
- let r1=rotation[1]*(SOFT_SHADOW_OUTER_PROBE*search);
+const SOFT_SHADOW_CARDINAL_PROBES:u32=4u;
+fn shadow_soft_precheck_probes(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,slope:vec2<f32>,array_index:i32,bounds:vec4<f32>,rotation:mat2x2<f32>,search:vec2<f32>,diagonals:bool)->f32 {
  var sum=sample_shadow_map_hardware(shadow_map,comparison,light_local,depth,array_index,bounds);
- sum+=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,r0,depth,slope,array_index,bounds);
- sum+=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,-r0,depth,slope,array_index,bounds);
- sum+=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,r1,depth,slope,array_index,bounds);
- sum+=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,-r1,depth,slope,array_index,bounds);
+ // Each a quarter turn from the last: the rotation's axes and their opposites.
+ var offset=rotation[0]*SOFT_SHADOW_OUTER_PROBE;
+ for(var checked=1u;checked<=SOFT_SHADOW_CARDINAL_PROBES;checked++) {
+  if sum>0.0 && sum<f32(checked) {
+   return 0.0;
+  }
+  sum+=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,offset*search,depth,slope,array_index,bounds);
+  offset=vec2(-offset.y,offset.x);
+ }
  if sum>0.0 && sum<5.0 {
   return 0.0;
+ }
+ let uniform_result=select(-1.0,1.0,sum>0.0);
+ if !diagonals {
+  return uniform_result;
  }
  let d0=(rotation[0]+rotation[1])*(SOFT_SHADOW_OUTER_DIAG*search);
  let d1=(rotation[0]-rotation[1])*(SOFT_SHADOW_OUTER_DIAG*search);
@@ -457,13 +466,10 @@ fn shadow_soft_precheck(shadow_map:texture_depth_2d_array,comparison:sampler_com
  diag+=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,-d0,depth,slope,array_index,bounds);
  diag+=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,d1,depth,slope,array_index,bounds);
  diag+=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,-d1,depth,slope,array_index,bounds);
- if sum>=5.0 && diag>=4.0 {
-  return 1.0;
- }
- if sum<=0.0 && diag<=0.0 {
-  return -1.0;
- }
- return 0.0;
+ return select(0.0,uniform_result,select(diag<=0.0,diag>=4.0,sum>0.0));
+}
+fn shadow_soft_precheck(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,slope:vec2<f32>,array_index:i32,bounds:vec4<f32>,rotation:mat2x2<f32>,search:vec2<f32>)->f32 {
+ return shadow_soft_precheck_probes(shadow_map,comparison,light_local,depth,slope,array_index,bounds,rotation,search,true);
 }
 
 // Whether the four hardware 2x2 PCF taps `reach` from `light_local` along

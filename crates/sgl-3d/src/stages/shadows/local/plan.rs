@@ -12,8 +12,11 @@
 //! (the frame's time, for a shader that reads it, and its parameters); its
 //! moving casters over a copy of that layer when they entered, left, moved
 //! or, shaded so, changed what their shaders read or their shader data. A
-//! light that moved since the last finished frame has no reusable layer and
-//! draws every caster at once.
+//! moving instance that draws nothing into a shadow (its meshes blended,
+//! faded or out of the frame's visibility mask) is no moving caster: it
+//! redraws no face, and one that stops drawing leaves its faces, whose copy
+//! of the static layer erases its shadow. A light that moved since the last
+//! finished frame has no reusable layer and draws every caster at once.
 use super::LocalShadowStats;
 use super::atlas::{self, Atlas, Placement};
 use super::cache::{Cache, FaceKey, MovingCaster, Shading, Slot};
@@ -24,7 +27,7 @@ use crate::scene::static_edits::posed_bounds;
 use crate::shading::lights::{LOCAL_SHADOW_CUBE, LOCAL_SHADOW_SPOT, LocalShadowRecord};
 use crate::view::clusters::ViewVolume;
 use crate::view::culling::clip_intersects;
-use crate::view::draw_list::{DrawInstances, DrawList};
+use crate::view::draw_list::{DrawInstances, DrawList, moving_caster_draws};
 use crate::view::pipelines::LayerConstants;
 use crate::view::population::{Casters, LightReach, Population, moving_caster_reaches, within};
 use crate::view::{LOCAL_SHADOW_NEAR, ViewData};
@@ -217,7 +220,9 @@ impl Plan {
         let mut shaded = std::mem::take(&mut self.scratch.shaded);
         shaded_statics(scene, frame.time, &mut shaded);
         let shades = scene.materials.shader_casts();
-        // The moving casters and their world bounds.
+        // The moving casters and their world bounds. With only instances
+        // that draw among them, a face whose list is as it was holds what it
+        // shows, and one whose list emptied is copied once more.
         let mut moving = std::mem::take(&mut self.scratch.moving);
         moving.clear();
         moving.extend(
@@ -236,8 +241,11 @@ impl Plan {
                     )
                 })
                 .filter(|(_, instance)| instance.state.capture_visible)
-                .map(|(id, instance)| {
-                    let model = scene.drawn_model(instance.state.model);
+                .map(|(id, instance)| (id, instance, scene.drawn_model(instance.state.model)))
+                .filter(|(_, instance, model)| {
+                    moving_caster_draws(scene, Some(frame.mask), instance, model)
+                })
+                .map(|(id, instance, model)| {
                     let caster = MovingCaster {
                         instance: id,
                         pose: instance.state.pose,
@@ -526,8 +534,13 @@ impl Plan {
                 Work::Moving => {}
             }
             if work != Work::Full && !capture {
-                face.moving
-                    .build(drawn, scene, &view, mask, population(Casters::Moving));
+                face.moving.build_moving(
+                    drawn,
+                    scene,
+                    mask,
+                    &population(Casters::Moving),
+                    face_moving.iter().map(|caster| caster.instance),
+                );
             }
             self.stats.layers_drawn += usize::from(work == Work::Layer);
             self.stats.faces_drawn += 1;
@@ -705,5 +718,116 @@ mod dimension_tests {
         let mut candidates = Vec::new();
         gather_candidates(scene, true, |_, _| Some(1.), &mut candidates);
         candidates
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod moving_tests {
+    use super::*;
+    use crate::{InstanceState, MaterialOverride};
+
+    /// A device that validates and draws nothing (wgpu's noop backend):
+    /// planning reads nothing back.
+    fn device() -> (wgpu::Device, wgpu::Queue) {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            backend_options: wgpu::BackendOptions {
+                noop: wgpu::NoopBackendOptions {
+                    enable: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        pollster::block_on(adapter.request_device(&Default::default())).unwrap()
+    }
+
+    /// Each face a finished frame of `scene` draws, as its work and the
+    /// draws of its moving casters.
+    fn frame(plan: &mut Plan, scene: &Scene) -> Vec<(Work, usize)> {
+        let frame = ShadowFrame {
+            mask: 1,
+            time: 0.,
+            layers: LayerConstants::ALL,
+        };
+        plan.place_lights(scene, (Mat4::IDENTITY, Mat4::IDENTITY), true);
+        plan.prepare(&mut DrawInstances::default(), scene, frame, true);
+        let faces = plan.faces().iter();
+        let drawn = faces
+            .map(|face| (face.work, face.moving.batch_count()))
+            .collect();
+        plan.finish();
+        drawn
+    }
+
+    // Plausible defects: a moving instance that draws nothing (its meshes
+    // blended) redrawing the faces its bounds reach, as it moves or stays; a
+    // face whose last drawn caster left, or stopped drawing in place, skipped
+    // as having nothing to draw, so its shadow stays; or that face copied
+    // again every frame after. The oracle is what the atlas must show: a cube
+    // at +Z of a point light reaches that one of its faces, so each step
+    // needs that face drawn exactly where the shadow in it changes, with the
+    // cube's one mesh or, to erase it, with none.
+    #[test]
+    fn a_face_is_drawn_once_to_erase_a_shadow_and_never_for_a_mover_that_casts_none() {
+        let (device, queue) = device();
+        let mut scene = Scene::new(&device, &queue);
+        scene
+            .add_light(
+                &device,
+                &queue,
+                Light {
+                    range: 9.,
+                    casts_shadow: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let cube = crate::test_support::cube();
+        let model = scene.add_asset(&device, &queue, cube).unwrap().model;
+        let at = |z| InstanceState {
+            pose: Mat4::from_scale_rotation_translation(
+                Vec3::splat(0.1),
+                glam::Quat::IDENTITY,
+                Vec3::Z * z,
+            ),
+            ..InstanceState::new(model)
+        };
+        let cube = scene
+            .add_instance(&device, &queue, at(50.), Mobility::Moving)
+            .unwrap();
+        let mut plan = Plan::new(2048);
+        let first = frame(&mut plan, &scene);
+        assert_eq!(first, [(Work::Layer, 0); 6], "every face's first layer");
+
+        let faded = |alpha| {
+            Some(MaterialOverride {
+                tint: [1.; 3],
+                alpha,
+                emissive: [0.; 3],
+            })
+        };
+        let (cast, erased) = (&[(Work::Moving, 1)][..], &[(Work::Moving, 0)][..]);
+        for (step, z, alpha, expected) in [
+            ("enters the face", 2., 1., cast),
+            ("stays", 2., 1., &[]),
+            ("moves within it", 2.5, 1., cast),
+            ("leaves", 50., 1., erased),
+            ("is gone", 50., 1., &[]),
+            ("enters again", 2., 1., cast),
+            ("fades in place", 2., 0.5, erased),
+            ("moves faded", 2.5, 0.5, &[]),
+            ("leaves faded", 50., 0.5, &[]),
+            ("enters faded", 2., 0.5, &[]),
+            ("casts again in place", 2., 1., cast),
+        ] {
+            scene.set_instance(&queue, cube, at(z)).unwrap();
+            scene
+                .set_instance_material_override(&queue, cube, faded(alpha))
+                .unwrap();
+            assert_eq!(frame(&mut plan, &scene), expected, "the cube {step}");
+        }
     }
 }

@@ -47,6 +47,26 @@ fn light_angle_attenuation(light:Light,to_light:vec3<f32>)->f32 {
 fn light_faces(normal:vec3<f32>,coat_normal:vec3<f32>,direction:vec3<f32>,size:f32)->bool {
  return dot(normal,direction)>-size || dot(coat_normal,direction)>-size;
 }
+// Whether any of a rectangle of centre `center`, relative to the receiver,
+// and half extents `half_width` and `half_height` lies above the horizon of
+// unit normal `normal`: the most that a point of it, center plus or minus
+// each half extent, rises along the normal, which one of its corners
+// reaches. Below the horizon a lobe about that normal takes none of the
+// face. The fits' own horizons are softer (rect_light.wgsl: a sphere stands
+// in for the clipped face, and a specular fit's transform tilts the
+// horizon), so just below it they still give a trace of light the face does
+// not.
+fn rect_light_rises(center:vec3<f32>,half_width:vec3<f32>,half_height:vec3<f32>,normal:vec3<f32>)->bool {
+ return dot(normal,center)+abs(dot(normal,half_width))+abs(dot(normal,half_height))>0.;
+}
+// Whether a front lobe of a surface with base normal `normal` and coat
+// normal `coat_normal` can take rectangle `light`, whose centre lies
+// `to_light` from it: where its face lies whole below both horizons, none
+// does (light_faces for a rectangle).
+fn rect_light_faces(light:Light,to_light:vec3<f32>,normal:vec3<f32>,coat_normal:vec3<f32>)->bool {
+ let half_height=light_rect_half_height(light);
+ return rect_light_rises(to_light,light.half_width,half_height,normal) || rect_light_rises(to_light,light.half_width,half_height,coat_normal);
+}
 // How a scene light reaches a receiver: the unit direction toward its
 // position, its attenuation there, 0 where it does not reach, whether it
 // is a rectangle the pipeline shades, and its size (LightSample.size): a
@@ -61,7 +81,8 @@ struct LightReach {
 // normals `normal` and `coat_normal` (Surface). It does not reach a
 // receiver it is out of range of, outside the cone of, or behind (a point
 // or spot light: where neither normal faces any of its sphere,
-// light_faces; a rectangle: not in front of its face); a point in the fog
+// light_faces; a rectangle: not in front of its face, or where its face
+// lies below both normals' horizons, rect_light_faces); a point in the fog
 // has no side, and a surface that passes diffuse light to its other side
 // takes light on both (`both_sides`), so a light reaches either from any
 // direction. A point or spot light's inverse square takes
@@ -77,10 +98,9 @@ fn light_reach(light:Light,position:vec3<f32>,normal:vec3<f32>,coat_normal:vec3<
  let direction=to_light*inverseSqrt(distance_square);
  let rect=rect_lights_enabled&&light.shape==LIGHT_RECT;
  if rect {
-  // A rectangle lights the half-space in front of its face, wherever the
-  // receiver's normal points: clipping its face to the receiver's
-  // hemisphere takes the rest.
-  if dot(light.direction,direction)>=0. {
+  // A rectangle lights the half-space in front of its face; clipping its
+  // face to the receiver's hemisphere takes the part below its horizon.
+  if dot(light.direction,direction)>=0. || (!both_sides && !rect_light_faces(light,to_light,normal,coat_normal)) {
    return unreached;
   }
   return LightReach(direction,light_range_window(distance_square,light.inverse_square_range),true,0.);
