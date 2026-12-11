@@ -143,7 +143,6 @@ fn opaque_surfaces_under_a_receiver_keep_their_environment_specular_once() {
             depth: &opaque_depth,
             lookup_tables: &lookup_tables,
             ambient_occlusion: &visibility,
-            ambient_occlusion_half: 0,
             deferred_gi: None,
             environment: Environment {
                 sky: &sky,

@@ -12,8 +12,7 @@
 //! the caller's buffer (PROVENANCE.md DFX-65). TAA finds the closest motion
 //! vectors itself (PROVENANCE.md DFX-13).
 use crate::render_technique::{
-    DepthStencilStateDesc, InPlace, KeptBindGroups, Pipelines, PostFXRenderTechnique, Resource,
-    Shader, create_shader,
+    InPlace, KeptBindGroups, Pipelines, PostFXRenderTechnique, Resource, Shader, create_shader,
 };
 use crate::structures::{CameraAttribs, FrameCameraAttribs};
 use std::collections::HashMap;
@@ -115,7 +114,6 @@ impl Default for CreateInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum RenderTech {
     ComputeBlueNoiseTexture,
-    CopyDepth,
     CopyColor,
 }
 
@@ -158,7 +156,6 @@ pub struct PostFXContext {
     constant_buffer: Option<wgpu::Buffer>,
     /// The caller's previous depth buffer of the latest `execute`.
     previous_depth: Option<wgpu::TextureView>,
-    point_clamp: wgpu::Sampler,
     linear_clamp: wgpu::Sampler,
     /// The passes' kept bind groups (PROVENANCE.md DFX-67): the blue
     /// noise's and the copies', by technique.
@@ -264,11 +261,6 @@ impl PostFXContext {
             cameras: bytemuck::Zeroable::zeroed(),
             constant_buffer: None,
             previous_depth: None,
-            point_clamp: sampler(
-                "Sam_PointClamp",
-                wgpu::FilterMode::Nearest,
-                wgpu::MipmapFilterMode::Nearest,
-            ),
             linear_clamp: sampler(
                 "Sam_LinearClamp",
                 wgpu::FilterMode::Linear,
@@ -375,6 +367,11 @@ impl PostFXContext {
         &self.cameras.curr
     }
 
+    /// The latest `execute`'s previous camera.
+    pub fn get_prev_camera(&self) -> &CameraAttribs {
+        &self.cameras.prev
+    }
+
     pub fn get_supported_features(&self) -> &SupportedDeviceFeatures {
         &self.supported_features
     }
@@ -414,24 +411,6 @@ impl PostFXContext {
             });
     }
 
-    pub fn prepare_copy_texture_depth(
-        &mut self,
-        device: &wgpu::Device,
-        rtv_format: wgpu::TextureFormat,
-    ) -> bool {
-        self.prepare_copy_texture(device, RenderTech::CopyDepth, rtv_format)
-    }
-
-    pub fn copy_texture_depth(
-        &mut self,
-        attribs: &mut TextureOperationAttribs<'_, '_>,
-        srv: &wgpu::TextureView,
-        rtv: &wgpu::TextureView,
-        rtv_format: wgpu::TextureFormat,
-    ) {
-        self.copy_texture(attribs, RenderTech::CopyDepth, srv, rtv, rtv_format);
-    }
-
     pub fn copy_texture_color(
         &mut self,
         attribs: &mut TextureOperationAttribs<'_, '_>,
@@ -439,78 +418,31 @@ impl PostFXContext {
         rtv: &wgpu::TextureView,
         rtv_format: wgpu::TextureFormat,
     ) {
-        self.copy_texture(attribs, RenderTech::CopyColor, srv, rtv, rtv_format);
-    }
-
-    fn prepare_copy_texture(
-        &mut self,
-        device: &wgpu::Device,
-        tech: RenderTech,
-        rtv_format: wgpu::TextureFormat,
-    ) -> bool {
-        let depth = tech == RenderTech::CopyDepth;
         let key = RenderTechniqueKey {
-            render_tech: tech,
+            render_tech: RenderTech::CopyColor,
             feature_flags: FeatureFlags::NONE,
             texture_format: Some(rtv_format),
         };
-        let vs_copy_texture = &self.vs_copy_texture;
-        let pipelines = self.pipelines.clone();
         let render_tech = self.render_tech.entry(key).or_default();
         if !render_tech.is_initialized_pso() {
-            let ps = create_shader(
-                "PostFXContext_CopyTexturePS",
-                "main",
-                &[("COPY_TEXTURE_DEPTH", if depth { "1" } else { "0" })],
-            );
+            let ps = create_shader("PostFXContext_CopyTexturePS", "main", &[]);
             render_tech.initialize_pso(
-                &*pipelines,
-                device,
-                if depth {
-                    "PostFXContext::CopyTextureDepth"
-                } else {
-                    "PostFXContext::CopyTextureColor"
-                },
-                vs_copy_texture,
+                &*self.pipelines,
+                attribs.device,
+                "PostFXContext::CopyTextureColor",
+                &self.vs_copy_texture,
                 &ps,
                 &[
-                    (
-                        0,
-                        if depth {
-                            Resource::DepthTexture
-                        } else {
-                            Resource::FilterableTexture
-                        },
-                    ),
-                    (1, Resource::Sampler { filtering: !depth }),
+                    (0, Resource::FilterableTexture),
+                    (1, Resource::Sampler { filtering: true }),
                 ],
                 &[rtv_format],
-                None,
-                DepthStencilStateDesc::DisableDepth,
             );
         }
-        render_tech.is_initialized_pso()
-    }
-
-    fn copy_texture(
-        &mut self,
-        attribs: &mut TextureOperationAttribs<'_, '_>,
-        tech: RenderTech,
-        srv: &wgpu::TextureView,
-        rtv: &wgpu::TextureView,
-        rtv_format: wgpu::TextureFormat,
-    ) {
-        let depth = tech == RenderTech::CopyDepth;
-        let key = RenderTechniqueKey {
-            render_tech: tech,
-            feature_flags: FeatureFlags::NONE,
-            texture_format: Some(rtv_format),
-        };
         // Its pipeline is still compiling: the copy is left out.
-        if !self.prepare_copy_texture(attribs.device, tech, rtv_format) {
+        if !render_tech.is_initialized_pso() {
             return;
         }
-        let render_tech = &self.render_tech[&key];
         let group = self.copy_groups.entry(key).or_default().get(
             attribs.device,
             render_tech,
@@ -522,11 +454,7 @@ impl PostFXContext {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(if depth {
-                        &self.point_clamp
-                    } else {
-                        &self.linear_clamp
-                    }),
+                    resource: wgpu::BindingResource::Sampler(&self.linear_clamp),
                 },
             ],
         );
@@ -578,8 +506,6 @@ impl PostFXContext {
                     &ps,
                     &[(0, Resource::UintTexture), (1, Resource::UintTexture)],
                     &[wgpu::TextureFormat::Rg8Unorm, wgpu::TextureFormat::Rg8Unorm],
-                    None,
-                    DepthStencilStateDesc::DisableDepth,
                 );
             }
         }
@@ -673,6 +599,64 @@ pub(crate) fn draw(
     pass.set_pipeline(tech.pso.as_ref().expect("initialized technique"));
     pass.set_bind_group(0, group, &[]);
     pass.draw(vertices, 0..1);
+}
+
+/// What a compute technique is dispatched over.
+pub(crate) enum Workgroups<'a> {
+    Direct(u32, u32),
+    /// `DispatchComputeIndirect`: the arguments at the buffer's start.
+    Indirect(&'a wgpu::Buffer),
+}
+
+/// A run of an effect's compute dispatches (PROVENANCE.md DFX-72): they
+/// share one compute pass, whose dispatches WebGPU orders, unless the passes
+/// are timed, where each debug group has its own so that its timestamps hold
+/// it alone. Nothing else is recorded into the encoder until the run is
+/// dropped.
+#[derive(Default)]
+pub(crate) struct ComputeRun {
+    /// The open pass, and the debug group it times.
+    open: Option<(Option<&'static str>, wgpu::ComputePass<'static>)>,
+}
+
+impl ComputeRun {
+    /// `SetPipelineState`, `CommitShaderResources` and `DispatchCompute` in
+    /// the debug group `name`.
+    pub(crate) fn dispatch(
+        &mut self,
+        device_context: &mut wgpu::CommandEncoder,
+        pass_timestamps: Option<&PassTimestamps<'_>>,
+        name: &'static str,
+        tech: &PostFXRenderTechnique,
+        group: &wgpu::BindGroup,
+        workgroups: Workgroups<'_>,
+    ) {
+        let timed = pass_timestamps.map(|_| name);
+        if self.open.as_ref().is_none_or(|(open, _)| *open != timed) {
+            // The open pass ends before the next begins.
+            self.open = None;
+            let pass = device_context
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(timed.unwrap_or("ScreenSpaceReflection")),
+                    timestamp_writes: pass_timestamps.and_then(|timestamps| timestamps(name)).map(
+                        |writes| wgpu::ComputePassTimestampWrites {
+                            query_set: writes.query_set,
+                            beginning_of_pass_write_index: writes.beginning_of_pass_write_index,
+                            end_of_pass_write_index: writes.end_of_pass_write_index,
+                        },
+                    ),
+                })
+                .forget_lifetime();
+            self.open = Some((timed, pass));
+        }
+        let (_, pass) = self.open.as_mut().expect("opened above");
+        pass.set_pipeline(tech.compute_pso.as_ref().expect("initialized technique"));
+        pass.set_bind_group(0, group, &[]);
+        match workgroups {
+            Workgroups::Direct(x, y) => pass.dispatch_workgroups(x, y, 1),
+            Workgroups::Indirect(arguments) => pass.dispatch_workgroups_indirect(arguments, 0),
+        }
+    }
 }
 
 /// The frame indices the blue noise draws cycle through (PROVENANCE.md

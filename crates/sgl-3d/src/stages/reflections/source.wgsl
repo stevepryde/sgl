@@ -96,14 +96,21 @@ fn source_view_depth(world:vec3<f32>,camera:SourceCamera)->f32 {
 struct CompletedSource {
  color:vec4<f32>,
  incident:vec4<f32>,
+ // What composition adds for the traced lobe where no method's result
+ // replaces it: its environment and probe specular, fogged (rgb), and the
+ // fog's transmittance (a), which fogs that result; 0 where the method
+ // traces no lobe here.
+ traced_fallback:vec4<f32>,
 }
 // A lit receiver's ambient light (gbuffer_ambient) loses what its
 // `visibility` (source_visibility) hides: of its diffuse share, what the
 // visibility's multi-bounce on its albedo hides (occlusion_diffuse), or the
 // visibility alone for a negative sentinel albedo; of its multiple scattering, what its base lobe's specular
 // occlusion hides (occlusion_ambient). A screen-space method's traced lobe takes no
-// environment specular here; the method's composition adds it by
-// confidence. Incident radiance includes both lobes so another receiver
+// environment specular here: the method's composition adds it by
+// confidence from `traced_fallback`, where it is kept on its own, since the
+// transparent stage draws into the incident radiance before composition
+// runs. Incident radiance includes both lobes so another receiver
 // sees the fully lit source, independently of tracing. The ambient light's
 // `sky_visibility` is the volumes' a(n) at it. An opaque
 // receiver's alpha is 1, as glTF's OPAQUE and MASK modes ignore its
@@ -114,10 +121,12 @@ fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,normals:vec4
  var incident=scene;
  let sky_visibility=ambient.sky_visibility;
  var completed_alpha=alpha;
- var fog=source_sky_fog(id,size,camera);
+ var traced_fallback=vec4(0.);
+ var fog:vec4<f32>;
  if z>0. {
   completed_alpha=1.;
   let world=source_world(z,id,size,camera);
+  fog=source_fog(source_view_depth(world,camera),id,size,camera);
   if gbuffer_lit(f0) {
    let material_occlusion=gbuffer_occlusion(f0);
    let visibility=occlusion_visibility(material_occlusion,occlusion.x);
@@ -137,12 +146,17 @@ fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,normals:vec4
     incident+=environment;
     if lobe!=traced_lobe || !specular_traces(lobes[lobe].roughness,traced) {
      incoming+=environment;
+    } else {
+     // Within binary16's range, so composition never weighs an infinity
+     // by a share of 0.
+     traced_fallback=vec4(min(environment*fog.a,vec3(65504.)),fog.a);
     }
    }
   }
-  fog=source_fog(source_view_depth(world,camera),id,size,camera);
+ } else {
+  fog=source_sky_fog(id,size,camera);
  }
- return CompletedSource(vec4(fog_composite(incoming,fog),completed_alpha),vec4(fog_composite(incident,fog),completed_alpha));
+ return CompletedSource(vec4(fog_composite(incoming,fog),completed_alpha),vec4(fog_composite(incident,fog),completed_alpha),traced_fallback);
 }
 
 // Lit colour, read through finite_scene_color, as is the ambient light
@@ -201,19 +215,12 @@ fn source_visibility(f0:vec4<f32>,occlusion:vec4<f32>)->f32 {
 // (shading/gbuffer.wgsl). Completion takes what each lit receiver's visibility
 // hides out of the beauty (complete_source), before adding specular.
 @group(0) @binding(24) var source_ambient:texture_2d<f32>;
-// The sky visibility completion found at each deferred pixel
-// (source_gi.wgsl's source_gi_sky), which composition reads; one texel
-// while no pixel is deferred or no method's result is composed.
-@group(0) @binding(28) var source_deferred_sky:texture_2d<f32>;
-// A lit pixel's sky visibility from lit colour's alpha `split`: the split's,
-// or a deferred pixel's as completion found it.
-fn source_sky_visibility(p:vec2<i32>,split:f32)->f32 {
- if gbuffer_deferred(split) {
-  let at=min(vec2<u32>(p),textureDimensions(source_deferred_sky)-vec2(1u));
-  return textureLoad(source_deferred_sky,at,0).r;
- }
- return gbuffer_sky_visibility(split);
-}
+// CompletedSource::traced_fallback, which composition reads
+// (composed_fallback).
+@group(0) @binding(1) var traced_fallback_output:texture_storage_2d<rgba16float,write>;
+// False where no method's result is composed, and traced_fallback_output is
+// a stand-in (reflections/source.rs).
+override traced_fallback_enabled:bool=true;
 // False writes only the composite: no screen-space method runs to read the
 // incident radiance, and incident_output is a stand-in (reflections/source.rs).
 override incident_radiance_enabled:bool=true;
@@ -231,8 +238,9 @@ override incident_radiance_enabled:bool=true;
  let size=textureDimensions(source_output);
  let c=finite_scene_color(textureLoad(source_scene,p,0));
  let z=textureLoad(source_depth,p,0);
- let f0=textureLoad(source_f0,p,0);
- let anisotropy=gbuffer_load_anisotropy(source_anisotropy,p);
+ var lit=false;
+ var f0=vec4(0.);
+ var anisotropy=vec4(0.);
  var normals=vec4(0.);
  var material=gbuffer_material(vec4(0.));
  var ambient=GBufferAmbient(vec3(0.),vec3(0.),1.,-1.);
@@ -240,7 +248,12 @@ override incident_radiance_enabled:bool=true;
  var scene=max(vec3(0.),c.rgb);
  // The deferred dynamic GI light, 0 where the pixel has none.
  var deferred=vec4(0.);
- if z>0. && gbuffer_lit(f0) {
+ if z>0. {
+  f0=textureLoad(source_f0,p,0);
+  lit=gbuffer_lit(f0);
+ }
+ if lit {
+  anisotropy=gbuffer_load_anisotropy(source_anisotropy,p);
   normals=textureLoad(source_normal,p,0);
   material=gbuffer_material(textureLoad(receiver_material,p,0));
   let stored=finite_scene_color(textureLoad(source_ambient,p,0));
@@ -262,14 +275,18 @@ override incident_radiance_enabled:bool=true;
  if incident_radiance_enabled {
   textureStore(incident_output,p,completed.incident);
  }
+ if traced_fallback_enabled {
+  textureStore(traced_fallback_output,p,completed.traced_fallback);
+ }
 }
 
 // Screen-space composition, after a screen-space method ran (vertex entry
 // fullscreen_vs): the traced lobe's specular is its split-sum response times
 // the method's radiance (rgb, premultiplied by its confidence a) plus this
 // receiver's specular-occluded environment and probe specular for the rest,
-// then fogged as source completion fogs: by the fog's transmittance alone,
-// since completion added the light it scatters. The method fades out over the last
+// which completion evaluated and kept (composed_fallback), both fogged as
+// source completion fogs: by the fog's transmittance alone, since
+// completion added the light it scatters. The method fades out over the last
 // env.fade of perceptual roughness below its cutoff (Bevy's SSR over 0.05,
 // Godot's over 0.1), so no seam shows where a roughness crosses it. Under a
 // blended receiver (the surface depth nearer than the opaque depth) the
@@ -277,8 +294,9 @@ override incident_radiance_enabled:bool=true;
 // rays skipped the pixel: the opaque lobe takes its environment and probe
 // specular alone. A pixel whose traced lobe the method does not trace (the
 // sky, an unlit surface, a lobe at or above the cutoff) adds nothing and is
-// discarded before anything else is read, as is the environment where the
-// method's result and world rays leave the fallback no share.
+// discarded before anything else is read; one neither the method nor a
+// world ray hit anything at adds its fallback and reads no surface.
+@group(0) @binding(28) var composed_fallback:texture_2d<f32>;
 @group(0) @binding(20) var screen_space:texture_2d<f32>;
 // World-space reflection rays (world_reflections.wgsl): radiance premultiplied
 // by the share of rays that hit what they reach (a); probes and sky fill the rest.
@@ -287,42 +305,29 @@ override incident_radiance_enabled:bool=true;
 @group(0) @binding(27) var source_surface_depth:texture_depth_2d;
 @fragment fn compose_screen_space(@builtin(position) position:vec4<f32>)->@location(0) vec4<f32> {
  let p=vec2<i32>(position.xy);
- let z=textureLoad(source_depth,p,0);
- let f0=textureLoad(source_f0,p,0);
- if z<=0. || !gbuffer_lit(f0) {
+ let fallback=textureLoad(composed_fallback,p,0);
+ if fallback.a<=0. {
   discard;
+ }
+ let z=textureLoad(source_depth,p,0);
+ if gbuffer_under_receiver(textureLoad(source_surface_depth,p,0),z) {
+  return vec4(fallback.rgb,0.);
+ }
+ let reflected=textureLoad(screen_space,p,0);
+ var world_hit=vec4(0.);
+ if all(vec2<u32>(p)<textureDimensions(world_space)) {
+  world_hit=textureLoad(world_space,p,0);
+ }
+ if reflected.a<=0. && world_hit.a<=0. {
+  return vec4(fallback.rgb,0.);
  }
  let material=gbuffer_material(textureLoad(receiver_material,p,0));
- // The traced lobe's roughness as source_lobes gives it.
- if !specular_traces(gbuffer_traced_roughness(material,true),env.traced) {
-  discard;
- }
- let under_receiver=gbuffer_under_receiver(textureLoad(source_surface_depth,p,0),z);
- let id=vec2<u32>(p);
- let size=textureDimensions(source_depth);
- let world=source_world(z,id,size,source_camera);
- let anisotropy=gbuffer_load_anisotropy(source_anisotropy,p);
- let lobes=source_lobes(textureLoad(source_normal,p,0),material,f0,anisotropy,world,source_camera);
- var reflected=vec4(0.);
- var world_hit=vec4(0.);
- if !under_receiver {
-  reflected=textureLoad(screen_space,p,0);
-  if all(id<textureDimensions(world_space)) {
-   world_hit=textureLoad(world_space,p,0);
-  }
- }
- let traced_lobe=specular_traced_lobe(material.coat);
- let lobe=lobes[traced_lobe];
+ let world=source_world(z,vec2<u32>(p),textureDimensions(source_depth),source_camera);
+ let lobes=source_lobes(textureLoad(source_normal,p,0),material,textureLoad(source_f0,p,0),gbuffer_load_anisotropy(source_anisotropy,p),world,source_camera);
+ let lobe=lobes[specular_traced_lobe(material.coat)];
  let fade=specular_trace_fade(lobe.roughness,sqrt(env.traced),env.fade);
- var fallback=world_hit.rgb;
- // The environment's share of the lobe: none where the method's result
- // and the world rays hold all of it.
- if specular_fallback_share(reflected.a,fade)*(1.-world_hit.a)!=0. {
-  let occlusion=source_ambient_texel(id);
-  let sky_visibility=source_sky_visibility(p,textureLoad(source_scene,p,0).a);
-  let environment=source_occluded_environment(world,lobe,traced_lobe==SPECULAR_COAT,gbuffer_environment_scale(anisotropy),source_probes(id),gbuffer_occlusion(f0),occlusion,sky_visibility,f0.rgb);
-  fallback+=environment*(1.-world_hit.a);
- }
- let specular=specular_traced(lobe,reflected,fade,fallback);
- return vec4(specular*source_fog(source_view_depth(world,source_camera),id,size,source_camera).a,0.);
+ // specular_traced with the fallback's response and fog already applied.
+ let share=specular_fallback_share(reflected.a,fade);
+ let traced=lobe.response*fallback.a*(reflected.rgb*fade+world_hit.rgb*share);
+ return vec4(traced+fallback.rgb*(share*(1.-world_hit.a)),0.);
 }

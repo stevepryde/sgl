@@ -17,22 +17,17 @@
 //
 // Group 1 of completion's pass alone: lit group 0's frame, dynamic GI
 // probes and baked sampler, which the cascades' sample reads, and the
-// targets the light is kept in for those that read it after completion.
+// target the light is kept in for diagnostics.
 @group(1) @binding(0) var<uniform> frame:Frame;
 @group(1) @binding(1) var dynamic_gi_probes:texture_2d_array<f32>;
 @group(1) @binding(2) var baked_sampler:sampler;
 // The light, 0 at every other pixel, for DiagnosticTarget::DynamicGiLight
 // while source_gi_light_enabled; a stand-in otherwise.
 @group(1) @binding(3) var source_gi_light:texture_storage_2d<rgba32float,write>;
-// The sky visibility, which composition's occlusion of the traced lobe's
-// sky specular reads at a deferred pixel (source_sky_visibility), while
-// source_gi_sky_enabled; a stand-in otherwise.
-@group(1) @binding(4) var source_gi_sky:texture_storage_2d<r32float,write>;
 // Lit group 0's irradiance volume (or stand-in), sampled under
 // IrradianceVolumeRole::Baseline.
-@group(1) @binding(5) var irradiance_volume:texture_3d<f32>;
+@group(1) @binding(4) var irradiance_volume:texture_3d<f32>;
 override source_gi_light_enabled:bool=false;
-override source_gi_sky_enabled:bool=false;
 
 // The deferred light of the pixel `id` of `size` at device depth `z`, with
 // G-buffer `normals` and `material`, its ambient visibility texel `occlusion`
@@ -74,13 +69,10 @@ fn source_deferred_light(id:vec2<u32>,size:vec2<u32>,z:f32,normals:vec4<f32>,mat
  light+=frame_ambient_floor(world,camera.eye.xyz,normal,sky_vis);
  return vec4(light,sky_vis);
 }
-// Keeps pixel `p`'s deferred light `light` (0 where it has none) for those
-// that read it after completion.
+// Keeps pixel `p`'s deferred light `light` (0 where it has none) for
+// diagnostics.
 fn source_deferred_keep(p:vec2<i32>,light:vec4<f32>) {
  if source_gi_light_enabled {
   textureStore(source_gi_light,p,light);
- }
- if source_gi_sky_enabled {
-  textureStore(source_gi_sky,p,vec4(light.a,0.,0.,0.));
  }
 }

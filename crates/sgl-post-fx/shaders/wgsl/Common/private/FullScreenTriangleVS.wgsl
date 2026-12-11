@@ -24,14 +24,10 @@ fn FullScreenTriangleVS(@builtin(vertex_index)   VertexId: u32,
     // We use VertexId trick on old hardware that does not support BaseInstance.
     VSOut.uInstID = select(VertexId / 3u, InstID, InstID != 0u);
 
-#ifdef TRIANGLE_DEPTH
-    let z = DepthToNormalizedDeviceZ(TRIANGLE_DEPTH);
-#else
     // Write 0 to the depth buffer
     // NDC_MIN_Z ==  0 in DX
     // NDC_MIN_Z == -1 in GL
     let z = NDC_MIN_Z;
-#endif
 
     VSOut.f4PixelPos = vec4<f32>(f2XY, z, 1.0);
     return VSOut;

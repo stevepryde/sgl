@@ -65,8 +65,6 @@ pub(crate) fn program(deferred_gi: bool) -> String {
 /// (`DiagnosticTarget::DynamicGiLight`): irradiance / PI in rgb and the sky
 /// visibility in alpha, as completion computed them.
 pub(crate) const DEFERRED_LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
-/// The deferred pixels' sky visibility's format, which composition reads.
-const DEFERRED_SKY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 /// The entry points the program's pipelines are created with:
 /// completion's `main`, and composition's beside
 /// `shading::FULLSCREEN_VS_ENTRY`.
@@ -139,9 +137,6 @@ pub(crate) struct Inputs<'a> {
     /// Ambient visibility that, with each receiver's material occlusion,
     /// occludes its ambient light and environment and probe specular.
     pub ambient_occlusion: &'a wgpu::TextureView,
-    /// The half of its history pair that holds it
-    /// (`AmbientVisibility::half`), 0 for one that has none.
-    pub ambient_occlusion_half: usize,
     /// What the cascades' sample reads, where the variant defers it.
     pub deferred_gi: Option<DeferredGi<'a>>,
     pub environment: Environment<'a>,
@@ -214,17 +209,18 @@ impl SourceCamera {
     }
 }
 
-/// What completion and composition are compiled for.
+/// What completion is compiled for.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Variant {
-    /// They add environment and probe specular (off only as a diagnostics
+    /// It adds environment and probe specular (off only as a diagnostics
     /// layer).
     pub environment: bool,
     /// Completion writes the incident radiance, which only a screen-space
     /// method reads.
     pub incident: bool,
-    /// A method's result is composed: a screen-space method's, a planar
-    /// reflector's picture, or both.
+    /// A method's result is composed, a screen-space method's, a planar
+    /// reflector's picture, or both, over the traced lobe's environment and
+    /// probe specular, which completion then keeps.
     pub composition: bool,
     /// The view defers its dynamic GI sample to completion
     /// (`Effective::deferred_gi`).
@@ -240,66 +236,23 @@ pub(crate) struct Variant {
 /// Source completion compiled for one variant, with its groups.
 struct Completion {
     pipeline: wgpu::ComputePipeline,
-    groups: HalfGroups,
+    group: CachedGroup,
     /// Its group 1 where the variant defers the dynamic GI sample.
     deferred_gi: Option<CachedGroup>,
 }
 
 struct Composition {
     pipeline: wgpu::RenderPipeline,
-    groups: HalfGroups,
+    group: CachedGroup,
 }
 
 impl Completion {
     /// Lets go of the pass's groups and the targets they bind.
     fn forget(&mut self) {
-        self.groups.forget();
+        self.group.forget();
         if let Some(group) = &mut self.deferred_gi {
             group.forget();
         }
-    }
-}
-
-impl Composition {
-    fn forget(&mut self) {
-        self.groups.forget();
-    }
-}
-
-/// A pass's group for each half of the ambient visibility's history pair
-/// (`Inputs::ambient_occlusion_half`), so the frames that alternate the
-/// halves make no group. A half read twice running is not alternating
-/// (ambient occlusion is off, or a frame was rendered again), and the other
-/// half's group then lets go of what it binds.
-struct HalfGroups {
-    groups: [CachedGroup; 2],
-    last: Option<usize>,
-}
-
-impl HalfGroups {
-    fn new(layout: &wgpu::BindGroupLayout) -> Self {
-        Self {
-            groups: [0, 1].map(|_| CachedGroup::new(layout.clone())),
-            last: None,
-        }
-    }
-
-    fn forget(&mut self) {
-        self.groups.iter_mut().for_each(CachedGroup::forget);
-        self.last = None;
-    }
-
-    fn get(
-        &mut self,
-        half: usize,
-        device: &wgpu::Device,
-        label: &str,
-        entries: &[(u32, wgpu::BindingResource<'_>)],
-    ) -> &wgpu::BindGroup {
-        if self.last.replace(half) == Some(half) {
-            self.groups[1 - half].forget();
-        }
-        self.groups[half].get(device, label, entries)
     }
 }
 
@@ -308,12 +261,12 @@ fn variant_constants(variant: Variant) -> Vec<(&'static str, f64)> {
     let mut constants = vec![
         ("application_environment_enabled", flag(variant.environment)),
         ("incident_radiance_enabled", flag(variant.incident)),
+        ("traced_fallback_enabled", flag(variant.composition)),
     ];
     // The deferred light's provider alone declares these.
     if variant.deferred_gi {
         constants.extend([
             ("source_gi_light_enabled", flag(variant.capture_light)),
-            ("source_gi_sky_enabled", flag(variant.composition)),
             ("baked_lighting_enabled", flag(variant.baked_lighting)),
         ]);
     }
@@ -340,7 +293,7 @@ fn completion(
     });
     // Its group's layout is the pipeline's, so it is made once that is.
     pipeline.map(move |pipeline| Completion {
-        groups: HalfGroups::new(&pipeline.get_bind_group_layout(0)),
+        group: CachedGroup::new(pipeline.get_bind_group_layout(0)),
         deferred_gi: variant
             .deferred_gi
             .then(|| CachedGroup::new(pipeline.get_bind_group_layout(1))),
@@ -348,29 +301,20 @@ fn completion(
     })
 }
 
-fn composition(
-    creator: &Creator<'_>,
-    shader: &wgpu::ShaderModule,
-    variant: Variant,
-) -> Creation<Composition> {
-    let constants = variant_constants(variant);
-    let options = wgpu::PipelineCompilationOptions {
-        constants: &constants,
-        ..Default::default()
-    };
+fn composition(creator: &Creator<'_>, shader: &wgpu::ShaderModule) -> Creation<Composition> {
     let pipeline = creator.render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("screen-space reflection composition"),
         layout: None,
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some(shading::FULLSCREEN_VS_ENTRY),
-            compilation_options: options.clone(),
+            compilation_options: Default::default(),
             buffers: &[],
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some(COMPOSE_SCREEN_SPACE_ENTRY),
-            compilation_options: options,
+            compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: crate::shading::gbuffer::COLOR,
                 blend: Some(wgpu::BlendState {
@@ -391,7 +335,7 @@ fn composition(
         cache: None,
     });
     pipeline.map(|pipeline| Composition {
-        groups: HalfGroups::new(&pipeline.get_bind_group_layout(0)),
+        group: CachedGroup::new(pipeline.get_bind_group_layout(0)),
         pipeline,
     })
 }
@@ -404,9 +348,9 @@ pub(crate) struct ReflectionSource {
     shaders: [SharedModule; 2],
     /// Each variant's compute completion pass, a compile job per variant.
     completions: std::collections::HashMap<Variant, Compiled<Completion>>,
-    /// Each composing variant's render composition pass, compiled independently
-    /// of the compute pass so both compile concurrently.
-    compositions: std::collections::HashMap<Variant, Compiled<Composition>>,
+    /// The composition pass, one for every variant and compiled apart from
+    /// completion, so both compile concurrently.
+    composition: Compiled<Composition>,
     /// The variant used for this frame.
     variant: Variant,
     camera: wgpu::Buffer,
@@ -424,10 +368,11 @@ pub(crate) struct ReflectionSource {
     deferred_light: wgpu::TextureView,
     /// Whether the last `encode` wrote `deferred_light`.
     light_kept: bool,
-    /// The deferred pixels' sky visibility, which composition reads: at the
-    /// render size while the variant defers the sample and composes a
-    /// method's result, else a 1×1 stand-in.
-    deferred_sky: wgpu::TextureView,
+    /// The traced lobes' environment and probe specular, fogged, and the
+    /// fog's transmittance, which completion evaluates and composition
+    /// blends a method's result over: at the render size while the variant
+    /// composes one, else a 1×1 stand-in.
+    traced_fallback: wgpu::TextureView,
 }
 impl ReflectionSource {
     /// Culling, and completion and composition for `variant`, at `size`.
@@ -435,7 +380,7 @@ impl ReflectionSource {
         let mut source = Self {
             culling: ProbeCulling::new(device, size),
             completions: Default::default(),
-            compositions: Default::default(),
+            composition: Default::default(),
             shaders: [false, true].map(|deferred_gi| {
                 SharedModule::new("reflection source completion", move || program(deferred_gi))
             }),
@@ -454,7 +399,7 @@ impl ReflectionSource {
             no_world: Self::target(device, [1, 1], "no world-space reflections"),
             deferred_light: deferred_target(device, [1, 1], DEFERRED_LIGHT_FORMAT),
             light_kept: false,
-            deferred_sky: deferred_target(device, [1, 1], DEFERRED_SKY_FORMAT),
+            traced_fallback: Self::target(device, [1, 1], "traced lobe fallback"),
         };
         source.fit_incident(device);
         source
@@ -481,7 +426,7 @@ impl ReflectionSource {
             .create_view(&Default::default())
     }
     /// Selects a variant, releases its predecessor's input groups, and
-    /// sizes the incident radiance and the deferred light's targets for it.
+    /// sizes the targets completion writes for it (`fit_incident`).
     pub fn use_variant(&mut self, device: &wgpu::Device, variant: Variant) {
         if self.variant != variant {
             if let Some(old) = self
@@ -491,12 +436,8 @@ impl ReflectionSource {
             {
                 old.forget();
             }
-            if let Some(old) = self
-                .compositions
-                .get_mut(&self.variant)
-                .and_then(Compiled::ready_mut)
-            {
-                old.forget();
+            if !variant.composition {
+                self.forget_composition();
             }
             self.variant = variant;
         }
@@ -517,14 +458,12 @@ impl ReflectionSource {
             })
             .is_some();
         let composition_ready = if variant.composition {
-            self.compositions
-                .entry(variant)
-                .or_default()
+            // It reads no deferred light, so the program without it serves.
+            let shader = &self.shaders[0];
+            self.composition
                 .get(compiler, "screen-space reflection composition", || {
                     let shader = shader.clone();
-                    move |creator: &Creator<'_>| {
-                        composition(creator, shader.get(creator.device()), variant)
-                    }
+                    move |creator: &Creator<'_>| composition(creator, shader.get(creator.device()))
                 })
                 .is_some()
         } else {
@@ -561,10 +500,13 @@ impl ReflectionSource {
             .values_mut()
             .filter_map(Compiled::ready_mut)
             .for_each(Completion::forget);
-        self.compositions
-            .values_mut()
-            .filter_map(Compiled::ready_mut)
-            .for_each(Composition::forget);
+        self.forget_composition();
+    }
+
+    fn forget_composition(&mut self) {
+        if let Some(composition) = self.composition.ready_mut() {
+            composition.group.forget();
+        }
     }
     /// The incident radiance completion wrote; `None` when its variant
     /// writes none.
@@ -577,9 +519,9 @@ impl ReflectionSource {
     pub fn deferred_light(&self) -> Option<&wgpu::TextureView> {
         self.light_kept.then_some(&self.deferred_light)
     }
-    /// Reallocates the incident radiance and the deferred light's targets
-    /// when their sizes differ from the variant's: the render size while
-    /// completion writes them, else 1x1.
+    /// Reallocates the incident radiance, the deferred light's and the traced
+    /// lobes' fallback's targets when their sizes differ from the variant's:
+    /// the render size while completion writes them, else 1x1.
     fn fit_incident(&mut self, device: &wgpu::Device) {
         let variant = self.variant;
         let size = |written: bool| if written { self.size } else { [1, 1] };
@@ -595,9 +537,9 @@ impl ReflectionSource {
         if !sized(&self.deferred_light, light) {
             self.deferred_light = deferred_target(device, light, DEFERRED_LIGHT_FORMAT);
         }
-        let sky = size(variant.deferred_gi && variant.composition);
-        if !sized(&self.deferred_sky, sky) {
-            self.deferred_sky = deferred_target(device, sky, DEFERRED_SKY_FORMAT);
+        let fallback = size(variant.composition);
+        if !sized(&self.traced_fallback, fallback) {
+            self.traced_fallback = Self::target(device, fallback, "traced lobe fallback");
         }
     }
     pub fn encode(
@@ -614,8 +556,8 @@ impl ReflectionSource {
             0,
             bytemuck::bytes_of(&SourceCamera::new(input.camera, input.frame_fog)),
         );
-        // With no probes, collection_buckets() is zero in both completion
-        // and composition, even if a previous frame populated the tiles.
+        // With no probes, collection_buckets() is zero in completion, even if
+        // a previous frame populated the tiles.
         if self.variant.environment && !input.environment.probes.is_empty() {
             self.culling.encode(
                 encoder,
@@ -636,6 +578,7 @@ impl ReflectionSource {
         let fog = input.fog;
         let resources = [
             (0, texture(input.scene)),
+            (1, texture(&self.traced_fallback)),
             (2, texture(input.output)),
             (3, texture(input.normal)),
             (4, texture(input.f0)),
@@ -667,12 +610,9 @@ impl ReflectionSource {
         else {
             return;
         };
-        let group = completion.groups.get(
-            input.ambient_occlusion_half,
-            device,
-            "reflection source inputs",
-            &resources,
-        );
+        let group = completion
+            .group
+            .get(device, "reflection source inputs", &resources);
         let deferred_gi = completion.deferred_gi.as_mut().map(|cached| {
             let gi = input
                 .deferred_gi
@@ -685,8 +625,7 @@ impl ReflectionSource {
                     (1, texture(gi.probes)),
                     (2, wgpu::BindingResource::Sampler(gi.sampler)),
                     (3, texture(&self.deferred_light)),
-                    (4, texture(&self.deferred_sky)),
-                    (5, texture(gi.irradiance_volume)),
+                    (4, texture(gi.irradiance_volume)),
                 ],
             )
         });
@@ -706,10 +645,10 @@ impl ReflectionSource {
 
     /// Adds each traced lobe's specular into `input.output`: its split-sum
     /// response times `screen_space` (rgb radiance, a confidence) blended over
-    /// the receiver's environment and probe specular, fogged as completion
-    /// fogs, with `world_space` filling its misses when world-space rays ran;
-    /// where `surface_depth` is nearer than the opaque depth (under a blended
-    /// receiver, whose `screen_space` is), the environment and probe
+    /// the receiver's environment and probe specular, which `encode` kept
+    /// fogged, with `world_space` filling its misses when world-space rays
+    /// ran; where `surface_depth` is nearer than the opaque depth (under a
+    /// blended receiver, whose `screen_space` is), the environment and probe
     /// specular alone. `encode` must have run this frame with the same
     /// inputs.
     #[allow(clippy::too_many_arguments)]
@@ -725,15 +664,12 @@ impl ReflectionSource {
     ) {
         let world_space = world_space.unwrap_or(&self.no_world);
         let texture = wgpu::BindingResource::TextureView;
-        let fog = input.fog;
         let resources = [
-            (0, texture(input.scene)),
             (3, texture(input.normal)),
             (4, texture(input.f0)),
             (5, texture(input.depth)),
             (6, self.camera.as_entire_binding()),
             (7, texture(input.lookup_tables)),
-            (8, texture(input.environment.sky)),
             (
                 10,
                 wgpu::BindingResource::Sampler(input.environment.sampler),
@@ -741,31 +677,19 @@ impl ReflectionSource {
             (12, input.environment.parameters.as_entire_binding()),
             (13, texture(input.environment.material)),
             (17, texture(input.anisotropy)),
-            (18, texture(&input.environment.probes.view)),
-            (19, input.environment.probes.metadata.as_entire_binding()),
             (20, texture(screen_space)),
-            (21, self.culling.tiles.as_entire_binding()),
-            (22, texture(input.ambient_occlusion)),
             (23, texture(world_space)),
-            (25, texture(fog.view)),
-            (26, wgpu::BindingResource::Sampler(fog.sampler)),
             (27, texture(surface_depth)),
-            (28, texture(&self.deferred_sky)),
+            (28, texture(&self.traced_fallback)),
         ];
         // Not in a planning pass whose composition is still compiling.
-        let Some(composition) = self
-            .compositions
-            .get_mut(&self.variant)
-            .and_then(Compiled::ready_mut)
-        else {
+        let Some(composition) = self.composition.ready_mut() else {
             return;
         };
-        let group = composition.groups.get(
-            input.ambient_occlusion_half,
-            device,
-            "screen-space reflection composition",
-            &resources,
-        );
+        let group =
+            composition
+                .group
+                .get(device, "screen-space reflection composition", &resources);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("screen-space reflection composition"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {

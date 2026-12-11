@@ -234,7 +234,6 @@ fn infinite_lit_colour_completes_as_the_scene_colour_bound() {
             depth: &depth,
             lookup_tables: &lookup_tables,
             ambient_occlusion: &visibility,
-            ambient_occlusion_half: 0,
             deferred_gi: None,
             environment: Environment {
                 sky: &sky,

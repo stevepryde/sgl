@@ -140,7 +140,7 @@ impl Antialiasing {
                 ctx.queue,
                 ctx.encoder,
                 color,
-                &ctx.targets.motion,
+                (ctx.surface.depth, &ctx.targets.motion),
                 // What changed since the last submitted frame without a
                 // motion vector that no footprint marks (M-9), and material
                 // groups the frame's mask switched (F-10). Camera motion is

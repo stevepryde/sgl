@@ -38,6 +38,7 @@ use crate::content::outline::Outline;
 use crate::scene::static_edits::posed_bounds;
 use crate::shading::uniforms::{FrameValues, ViewUniform};
 use crate::view::ViewData;
+use crate::view::cached_group::Alternating;
 use crate::view::compile::{Compiled, Creation, Creator};
 use crate::view::culling::clip_intersects;
 use crate::view::draw_list::{DrawInstances, DrawList};
@@ -179,7 +180,7 @@ struct Held {
     /// The mask pass's group 0 and the frame buffer it binds.
     shadow: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     /// The rows' and composite's groups and the opaque depth they bind.
-    groups: Option<(wgpu::TextureView, [wgpu::BindGroup; 2])>,
+    groups: Alternating<wgpu::TextureView, [wgpu::BindGroup; 2]>,
 }
 
 impl Held {
@@ -202,7 +203,7 @@ impl Held {
             mask: target(device, "outline mask", size, MASK),
             rows: target(device, "outline rows", size, ROWS),
             shadow: None,
-            groups: None,
+            groups: Alternating::default(),
         }
     }
 }
@@ -331,7 +332,7 @@ impl OutlineStage {
             .as_mut()
             .and_then(|outlining| outlining.held.as_mut())
         {
-            held.groups = None;
+            held.groups.forget();
         }
     }
 
@@ -499,7 +500,8 @@ impl Outlining {
             return;
         };
         let depth = &ctx.targets.depth;
-        if held.groups.as_ref().is_none_or(|(bound, _)| bound != depth) {
+        let (params, mask, rows) = (&held.params, &held.mask, &held.rows);
+        let make = || {
             let group = |layout, entries: &[wgpu::BindGroupEntry<'_>]| {
                 ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("outline"),
@@ -508,21 +510,21 @@ impl Outlining {
                 })
             };
             let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
-            let params = || entry(0, held.params.as_entire_binding());
+            let params = || entry(0, params.as_entire_binding());
             let view = wgpu::BindingResource::TextureView;
             let groups = [
                 group(
                     &programs.rows_layout,
-                    &[params(), entry(1, view(&held.mask)), entry(2, view(depth))],
+                    &[params(), entry(1, view(mask)), entry(2, view(depth))],
                 ),
                 group(
                     &programs.composite_layout,
-                    &[params(), entry(3, view(&held.rows))],
+                    &[params(), entry(3, view(rows))],
                 ),
             ];
-            held.groups = Some((depth.clone(), groups));
-        }
-        let [rows_group, composite_group] = &held.groups.as_ref().unwrap().1;
+            (depth.clone(), groups)
+        };
+        let [rows_group, composite_group] = held.groups.get(|bound| bound == depth, make);
         let [x, y, width, height] = scissor;
         let pass = |encoder: &mut wgpu::CommandEncoder, label, target, load, pipeline, group| {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

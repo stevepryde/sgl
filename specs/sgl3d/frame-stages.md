@@ -256,9 +256,8 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    (`shading/ambient_visibility.wgsl`) holding the visibility in 0 to 1 in
    16 bits and the world-space bent normal, the mean unoccluded direction of
    XeGTAO's slices, octahedral in the other 16, or none where it has none
-   (sky or degenerate slice sum). Completion and
-   composition read it from the half of the history the frame wrote
-   (`AmbientVisibility`, `view::targets`), for cone-based specular occlusion
+   (sky or degenerate slice sum). Completion
+   reads it from the half of the history the frame wrote, for cone-based specular occlusion
    and deferred dynamic GI alike, so no target repeats it
    ([D-110](../decisions.md), [D-178](../decisions.md), [D-186](../decisions.md)). Jitter is
    removed for motion reprojection and the previous jitter restored; depth
@@ -341,7 +340,7 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    masked sprite batch, the transparent stage first draws those batches'
    depth over the opaque depth, tested nearer or equal and written, and
    their unjittered motion into the G-buffer's, so the receiver pass's
-   copy, reflections, the DiligentFX inputs, the temporal consumers and
+   copy, reflections, the temporal consumers and
    every later depth test see a masked sprite as the opaque surface it
    covers; its colour is drawn in item 9. A sprite's motion is the camera's
    reprojection of the point it covers, its corner placed with this frame's
@@ -371,7 +370,8 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    which traces nothing the mask covers, the reflectors' pictures over its
    result, world-space rays from the opaque surfaces (to moving instances, or to
    everything the setting reaches), and their one composition of
-   the opaque lobes. Completion fogs the opaque surfaces and the sky.
+   the opaque lobes over the traced lobe's environment and probe specular,
+   which completion evaluated. Completion fogs the opaque surfaces and the sky.
 9. **Transparent**: blended surfaces, transmissive ones among them,
    additive effects and mist, each fogged where it lies, then distortion. It
    is drawn onto the composed frame and, while a screen-space method traces,

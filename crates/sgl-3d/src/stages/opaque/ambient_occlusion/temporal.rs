@@ -5,7 +5,7 @@ use crate::{
     view::{
         cached_group::CachedGroup,
         history::{HistoryFrame, Kept, StageRun},
-        targets::{AMBIENT_VISIBILITY_FORMAT, AmbientVisibility},
+        targets::AMBIENT_VISIBILITY_FORMAT,
     },
 };
 
@@ -298,12 +298,9 @@ impl Temporal {
         self.history.settle(finished);
     }
     /// The visibility the last encoded frame accumulated.
-    pub fn output(&self) -> Option<AmbientVisibility<'_>> {
+    pub fn output(&self) -> Option<&wgpu::TextureView> {
         let targets = self.targets.as_ref()?;
-        Some(AmbientVisibility {
-            view: &targets.history[targets.current].visibility,
-            half: targets.current,
-        })
+        Some(&targets.history[targets.current].visibility)
     }
     /// The bytes the targets it holds take, both halves.
     #[cfg(all(test, not(target_arch = "wasm32")))]

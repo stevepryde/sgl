@@ -60,7 +60,7 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::transparent::heat::HEAT,
         &crate::stages::transparent::transmission::COPY,
         &crate::stages::opaque::ambient_occlusion::XE_GTAO,
-        &crate::view::post_fx::INPUTS,
+        &crate::view::post_fx::TRACED_INPUTS,
         &crate::stages::reflections::probe_culling::PROBE_CULLING,
         &crate::stages::reflections::world::DENOISE,
         &crate::stages::reflections::world::classify::CLASSIFY,
@@ -406,14 +406,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 ao::DENOISE_ENTRY,
             ],
         ),
-        (
-            post_fx::INPUTS.name,
-            vec![
-                FULLSCREEN_VS_ENTRY,
-                post_fx::FS_MAIN_ENTRY,
-                post_fx::FS_TEMPORAL_ENTRY,
-            ],
-        ),
+        (post_fx::TRACED_INPUTS.name, vec![post_fx::PACK_ENTRY]),
         (
             crate::stages::reflections::planar::PLANAR.name,
             vec![

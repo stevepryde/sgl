@@ -21,8 +21,8 @@ rejection repeats (R-16, R-29).
 
 - **Rule.** When `HistoryFrame::valid` is false (a camera cut, a `View::resize` that
   changed the targets, FSR starting or stopping, or a different `Scene`), `PostFx::prepare`
-  raises `reset_accumulation`; `ScreenSpaceReflection::reset_history` clears the radiance and
-  variance histories to 0 and the temporal pass (`g_HistoryReset` = 1) outputs this frame's
+  raises `reset_accumulation`; `ScreenSpaceReflection::reset_history` clears the radiance
+  histories to 0 and the variance ones to 1 and the temporal pass (`g_HistoryReset` = 1) outputs this frame's
   resolved radiance and variance 1 at every pixel. `PostFx::begin` clears the previous depth to
   the far plane and uses this frame's camera as the previous one; with TAA the frame is
   unjittered. Over the whole view. Accumulation resumes the next frame at weight 0.95.
@@ -59,9 +59,9 @@ rejection repeats (R-16, R-29).
 #### R-3 Crystal recreates its histories on a size, half-resolution or depth-convention change
 
 - **Rule.** When the render size changes, `FeatureFlags::HALF_RESOLUTION` toggles or reversed
-  depth toggles, `ScreenSpaceReflection::prepare_resources` recreates every history zeroed and
-  sets `last_frame_idx` to `None`, so the next execution resets as R-1; SGL3D's inputs
-  recreate their two depths, the frame's and the previous one, on a size change. Whole stage; one frame.
+  depth toggles, `ScreenSpaceReflection::prepare_resources` recreates every history and
+  sets `last_frame_idx` to `None`, so the next execution resets as R-1; SGL3D's view
+  recreates its depths, the frame's and the previous one, on a size change (M-18). Whole stage; one frame.
 - **Raised by.** Resizes; `Settings::screen_space_reflections` Half <-> Full.
 - **Stays triggered while.** Nothing: it needs a setting change or resize.
 - **Source.** DiligentFX recreates on size; the reset on recreation is SGL3D's (DFX-49, DFX-59).
@@ -104,13 +104,13 @@ rejection repeats (R-16, R-29).
 
 - **Rule.** A pixel is in the mask when its traced lobe's perceptual roughness is at most
   `RoughnessThreshold` (0.2) and its depth is not background (`IsReflectionSample`). The
-  temporal pass clears its targets to radiance 0 and variance 1 before drawing through the mask,
-  so a pixel outside it holds no history. A pixel that re-enters reprojects bilinearly into those
+  temporal pass stores radiance 0 and variance 1 at a pixel outside the mask in the tiles it
+  works on, and every other tile holds them already (R-7), so such a pixel holds no history. A pixel that re-enters reprojects bilinearly into those
   zero texels; if its depth test passes, the zero history is accepted, clamped up to
   mean − 2σ (R-15), and variance 1 starts the cleanup blur (R-16). Per pixel (2×2 footprint).
   Radiance recovers with time constant 20 frames, variance in about 65. A pixel where a planar
   reflector the view shows is the surface is outside the mask whatever its roughness: SGL3D's
-  input conversion gives it roughness 1 (the planar coverage mask, D-128), its reflection being
+  inputs give it a negative roughness (the planar coverage mask, D-128), its reflection being
   the reflector's picture, which keeps no history (F-17).
 - **Raised by.** Roughness textures or animation near 0.2, receivers appearing or leaving,
   sky silhouettes of moving objects; a planar reflector's surface under the threshold in the
@@ -137,7 +137,7 @@ rejection repeats (R-16, R-29).
   `sgl-post-fx/shaders/wgsl/PostProcess/ScreenSpaceReflection/private/SSR_ComputeStencilMaskAndExtractRoughness.wgsl`,
   `sgl-post-fx/src/screen_space_reflection.rs` (`compute_temporal_accumulation`),
   `sgl-3d/src/shading/specular_lobes.wgsl` (`specular_trace_fade`),
-  `sgl-3d/src/view/post_fx_inputs.wgsl` and `sgl-3d/src/shading/planar_coverage.wgsl` (a reflector's surface).
+  `sgl-3d/src/view/post_fx/traced_inputs.wgsl` and `sgl-3d/src/shading/planar_coverage.wgsl` (a reflector's surface).
 - **Guard.** `pixels_returning_to_the_mask_keep_no_old_radiance`
   (`sgl-post-fx/src/ssr_temporal_neighborhood_tests.rs`); `texels_outside_the_mask_do_not_change_their_neighbours`;
   `reflections_are_continuous_across_the_roughness_cutoff` (`tests/sgl-3d/tests/screen_space_reflections.rs`, the fade);
@@ -149,8 +149,9 @@ rejection repeats (R-16, R-29).
 - **Rule.** When no ray with confidence above 0 lies within `DenoiserReach` of an 8×8 tile
   (clamp(ceil(`SpatialReconstructionRadius`), 0, 8) plus 1 pixel at full resolution or 2 at
   half, plus 1 for the temporal neighbourhood, plus clamp(i32(2 × `BilateralCleanupSpatialSigmaFactor`), 0, 2);
-  with SGL3D's attributes one tile of dilation), the temporal pass writes radiance history 0 and
-  variance history 1 there. The radiance equals what the box clamp gives; the variance starts
+  with SGL3D's attributes one tile of dilation), the tile holds radiance history 0 and
+  variance history 1: in the first frame it stops being active, and in the next for the other
+  half of the histories, the passes write them there once, and then no pass visits it (DFX-73). The radiance equals what the box clamp gives; the variance starts
   the cleanup blur (R-16) when hits return, about 65 frames.
 - **Raised by.** Reflections leaving the screen, the edge vignette, thin reflected objects whose
   hits come and go.
@@ -158,7 +159,7 @@ rejection repeats (R-16, R-29).
   distant emitters) reset its variance each time, keeping the blur on there.
 - **Source.** SGL3D's own module after AMD SSSR `ClassifyTiles` (DFX-29); unlike AMD, skipped
   tiles' histories are written. Code: `SSR_ComputeDenoiserTiles.wgsl`
-  (`ClassifyDenoiserTilesPS`, `DilateDenoiserTilesPS`), `SSR_ComputeTemporalAccumulation.wgsl`.
+  (`ClassifyDenoiserTilesCS`, `DilateDenoiserTilesCS`), `SSR_ComputeTemporalAccumulation.wgsl`.
 - **Guard.** `skipping_tiles_without_hits_changes_no_radiance`, `tiles_that_stop_hitting_keep_no_history`
   (`sgl-post-fx/src/ssr_temporal_neighborhood_tests.rs`).
 - **Status.** Rule.
@@ -356,7 +357,7 @@ rejection repeats (R-16, R-29).
   read as softness or shimmer rather than rejection.
 - **Source.** DiligentFX faithful (`Output.Variance = 1.0f`). Code:
   `SSR_ComputeTemporalAccumulation.wgsl`, `SSR_ComputeBilateralCleanup.wgsl`
-  (`ComputeBilateralCleanupPS`).
+  (`ComputeBilateralCleanupCS`).
 - **Guard.** `offscreen_candidates_cannot_discard_valid_reflection_history` (variance shows retained history).
 - **Status.** Rule.
 
@@ -375,7 +376,7 @@ rejection repeats (R-16, R-29).
 - **Stays triggered while.** Hits that sit in the vignette or thickness band fluctuate under
   jitter, and the box clamp follows them.
 - **Source.** AMD SSSR `ValidateHit` through DiligentFX, faithful, plus DFX-18, 22, 26, 38, 41,
-  52, 58, 61, 69. Code: `SSR_ComputeIntersection.wgsl` (`ValidateHit`, `HierarchicalRaymarch`, `ComputeIntersectionPS`).
+  52, 58, 61, 69. Code: `SSR_ComputeIntersection.wgsl` (`ValidateHit`, `HierarchicalRaymarch`, `ComputeIntersectionCS`).
 - **Guard.** `rays_that_run_out_of_lookups_miss`, `zero_normals_report_a_miss`,
   `half_resolution_keeps_one_pixel_mirror_strips_beside_rough_surfaces`,
   `crystal_reflects_shoreline_contact_and_stepped_terraces_without_gaps`.

@@ -1009,7 +1009,7 @@ M-17a–c).
 #### M-21 Masked sprites write depth and the camera's motion, and mark what changed
 
 -  **Rule.** A masked sprite batch's sprites (`SpriteBlend::Masked`) write the opaque depth
-  and the G-buffer's motion at Frame item 7, before the receiver pass, the DiligentFX inputs
+  and the G-buffer's motion at Frame item 7, before the receiver pass, Crystal SSR
   and TAA read them. Their motion is the camera's reprojection of the point a sprite covers
   this frame (the corner placed with this frame's facing and sizing, by the last submitted
   frame's unjittered view-projection): exact for a still sprite sized in metres while the
@@ -1201,25 +1201,34 @@ M-17a–c).
   `soft_depth_comparison_is_relative_to_depth` (`stages/motion_blur/tests.rs`).
 - **Status.** Rule.
 
-#### M-18 The DiligentFX inputs pass
+#### M-18 The effects' depth, motion and far plane
 
--  **Rule.** Every frame the DiligentFX context runs, its inputs pass converts depth to a
-  projection with its far plane at 10 000 m (`FAR_PLANE`): surfaces beyond it are at the far
-  plane, which TAA and Crystal SSR treat as background. The pass writes that depth into the
-  one of its two depth targets the frame's index selects, and the effects read the other as
-  the previous depth, itself (`sgl-post-fx` PROVENANCE DFX-65). TAA reads the G-buffer's
-  motion itself, its RG made NDC by `TemporalAntiAliasingAttribs::motion_scale` (2, −2),
-  depth motion and validity as they are (DFX-70). Only a frame Crystal SSR runs in also
-  holds and writes what it reads: the normal with the traced lobe's perceptual roughness in
-  alpha, stored exactly (the G-buffer and receiver layer hold it at binary16), and the
-  motion converted the same way.
+- **Rule.** TAA and Crystal SSR read the frame's own targets, converted by no pass: the
+  surface's infinite reversed-Z depth, whose sky is exactly 0, under the camera as it
+  rasterized, and the G-buffer's motion, its RG made NDC by each effect's `motion_scale`
+  (2, −2), depth motion and validity as they are (`sgl-post-fx` PROVENANCE DFX-70, DFX-71).
+  The previous depth is the depth the last finished frame drew, its surface's where its
+  receivers drew one: where the DiligentFX context runs, the view holds two of each depth and
+  a finished frame's change places with the next frame's (`SharedTargets::begin_depth`), so
+  none is copied. A frame rendered again, or planned, draws over its own last try. A reset
+  clears the previous depth to the far plane. Surfaces at and beyond 10 000 m (`FAR_PLANE`)
+  are background to Crystal SSR alone, at any near plane, in this frame's depth and the
+  last's. Only a frame Crystal SSR runs in holds and packs one more input, the traced lobe's
+  normal with its perceptual roughness in alpha, at binary16 and negative where the method
+  traces nothing: the sky, an unlit surface, a planar reflector's (R-6).
 - **Raised by.** Every TAA or Crystal frame; scenery beyond 10 km.
-- **Stays triggered while.** Scenery beyond 10 km is on screen: TAA treats it as sky.
--  **Source.** SGL3D's adapter; the far plane per `sgl-post-fx` PROVENANCE DFX-33. Code:
-  `view/post_fx_inputs.wgsl` (`fs_main` in a frame Crystal SSR runs in, else `fs_temporal`
-  ), `view/post_fx.rs` (`PostFx::begin`).
--  **Guard.** `the_inputs_are_the_surfaces_depth_and_motion_under_the_effects_camera` ,
-  `only_a_frame_crystal_ssr_runs_in_holds_its_inputs` (`view/post_fx/tests.rs`);
+- **Stays triggered while.** Scenery beyond 10 km is on screen: Crystal SSR neither traces nor
+  reflects it. TAA treats it as any surface.
+- **Source.** SGL3D's adapter; the previous depth as Hydrogent swaps its two depth buffers; the
+  far plane per `sgl-post-fx` PROVENANCE DFX-33. Code: `view/targets.rs`
+  (`SharedTargets::begin_depth`, `finish_depth`), `view/post_fx.rs` (`PostFx::begin`),
+  `view/post_fx/traced_inputs.wgsl`.
+- **Guard.** `the_previous_depth_is_the_one_the_last_finished_frame_drew`,
+  `only_a_frame_crystal_ssr_runs_in_holds_its_inputs`,
+  `the_packed_lobe_is_untraced_where_crystal_must_not_trace` (`view/post_fx/tests.rs`);
+  `reflects_a_distant_emitter_up_to_the_far_plane_whatever_the_near_plane`
+  (`tests/sgl-3d/tests/screen_space_reflections.rs`);
   `taa_motion_in_uv_with_its_scale_resolves_as_in_ndc`
-  (`tests/sgl-post-fx/tests/support/frame_work.rs`).
+  (`tests/sgl-post-fx/tests/support/frame_work.rs`),
+  `motion_in_uv_with_its_scale_reflects_as_in_ndc` (`sgl-post-fx/src/ssr_intersection_tests.rs`).
 - **Status.** Rule.

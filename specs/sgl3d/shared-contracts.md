@@ -97,8 +97,8 @@ linear depth, the denoiser's tile masks and its normals), wgpu's default
 `max_storage_textures_per_shader_stage` ; the hardware path it needs is native-only. Ambient
 occlusion's depth prefilter writes four too (mips 0–3 of its depth pyramid; mip 4 takes a
 dispatch of its own). Source completion's `main` writes four where its view defers the
-dynamic GI sample (the completed scene, incident radiance, the kept light and the sky
-visibility), wgpu's default. The hardware path's TLAS is bound only by the passes that trace
+dynamic GI sample (the completed scene, incident radiance, the traced
+lobe's fallback and the kept light), wgpu's default. The hardware path's TLAS is bound only by the passes that trace
 through it, in each tracing stage's group 3 at the one entry `scene_rays_hardware.wgsl`
 declares and `shading::bind::tlas_entry` builds (COMPUTE visible: every pass that traces is
 a compute pass), lent by the renderer from the scene as the ray-hit group is; group 1 is
@@ -285,8 +285,7 @@ completion parts the two, each of the light's colour; the albedo its occluded di
 bounces on (`occlusion_albedo`, [D-110](../decisions.md) ), 0 where it takes no multi-bounce
 else 1 plus the albedo in 18ths (20 states); and the sky visibility a(n) at the pixel in
 63rds (64 steps), the irradiance volume's and the dynamic GI volume's each by its share and 1
-in the share neither takes, which completion's and screen-space composition's occlusion of
-the sky's specular reads ([Irradiance volume](../sgl3d-architecture.md#designs-that-span-stages)); no backend rounds a
+in the share neither takes, which completion's occlusion of the sky's specular reads ([Irradiance volume](../sgl3d-architecture.md#designs-that-span-stages)); no backend rounds a
 normal half float, a cleared texel's 0 decodes to share 0, no albedo and sky visibility 1
 (`gbuffer_encode_ambient`, `gbuffer_multiscatter_share` , `gbuffer_decode_ambient_split` ,
 `gbuffer_ambient` , `gbuffer_sky_visibility` ), and completion writes alpha 1 into the
@@ -319,8 +318,10 @@ both targets, allocates them at the render size when the scene first holds a rec
 lends the opaque depth as the surface depth in a frame that draws no receiver, so a game
 without receivers pays nothing. Each screen-space method's adapter converts the surface: the
 receiver layer where a receiver is nearer, else the G-buffer, through one accessor the
-G-buffer module owns, at roughness 1 where a shown planar reflector's surface is the surface
-(the planar coverage mask, Reflections), and the surface depth; TAA's context, FSR and
+G-buffer module owns, at a roughness the method does not trace where a shown planar
+reflector's surface is the surface (the planar coverage mask, Reflections), and the surface
+depth; where TAA or Crystal SSR runs the view keeps the last finished frame's two depths
+beside this frame's, which change places each frame (the register's M-18); TAA's context, FSR and
 motion blur read the surface depth and motion; depth of field reads the surface depth.
 World-space rays and composition read both depths; completion, probe culling, the
 transparent stage's depth tests and the diagnostics read the opaque depth.
@@ -399,7 +400,7 @@ probe hit) and capping its sky visibility at `mix(1, field.sky_visibility, field
 the irradiance volume takes `(1 - s_gi) * field.share` and `frame_ambient` (with a moving
 instance's cube) takes `(1 - s_gi) * (1 - field.share)`; deferred opaque pixels evaluate the
 identical formula in `stages/reflections/source_gi.wgsl` (which binds `irradiance_volume` at
-group 1 binding 5); each volume also gives its sky visibility a(n) by its share, 1 in the share neither takes;
+group 1 binding 4); each volume also gives its sky visibility a(n) by its share, 1 in the share neither takes;
 so a bake holds neither the sky nor the fill. In camera views (`!probe_hit && (view.flags & VIEW_PROBE_CAPTURE) == 0u`),
 when `FRAME_AMBIENT_FLOOR` is set, `frame_ambient_floor` (`shading/environment.wgsl`) adds a
 viewer-distance-attenuated hemisphere fill weighted by `saturate(1 - sky_visibility)` (full at

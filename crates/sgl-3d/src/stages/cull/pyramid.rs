@@ -6,6 +6,7 @@
 //! src/mip_generation/experimental/depth.rs 557-612 and 683-698). Two
 //! layouts of six storage textures each and a uniform, so a device needs six
 //! storage textures a stage for it (`SUPPORTED_STORAGE_TEXTURES`).
+use crate::view::cached_group::Alternating;
 use crate::view::compile::{Creation, Creator};
 
 pub(crate) static PYRAMID: crate::shading::Module = crate::shading::Module {
@@ -67,7 +68,7 @@ pub(crate) struct Pyramid {
     /// `PyramidConstants`: the levels the passes write.
     constants: wgpu::Buffer,
     /// The passes' groups over the depth they were made for.
-    groups: Option<(wgpu::TextureView, [wgpu::BindGroup; 2])>,
+    groups: Alternating<wgpu::TextureView, [wgpu::BindGroup; 2]>,
 }
 
 impl Pyramid {
@@ -75,7 +76,7 @@ impl Pyramid {
     /// resize replaced (#1007); the next frame that runs it makes them
     /// again.
     pub fn forget_inputs(&mut self) {
-        self.groups = None;
+        self.groups.forget();
     }
 
     /// Every level, as the cull binds it.
@@ -266,7 +267,7 @@ impl Builder {
             mips,
             complete: complete_levels(first),
             constants,
-            groups: None,
+            groups: Alternating::default(),
         }
     }
 
@@ -301,15 +302,11 @@ impl Builder {
         pyramid: &mut Pyramid,
         depth: &wgpu::TextureView,
     ) {
-        if pyramid
-            .groups
-            .as_ref()
-            .is_none_or(|(bound, _)| bound != depth)
-        {
-            let groups = self.groups(device, pyramid, depth);
-            pyramid.groups = Some((depth.clone(), groups));
-        }
-        let groups = &pyramid.groups.as_ref().unwrap().1;
+        let mut kept = std::mem::take(&mut pyramid.groups);
+        let groups = kept.get(
+            |bound| bound == depth,
+            || (depth.clone(), self.groups(device, pyramid, depth)),
+        );
         let levels = pyramid.mips.len() as u32;
         // Bevy's virtual source: each side the next power of two above it.
         let virtual_size = pyramid.size.map(|side| (side + 1).next_power_of_two());
@@ -325,6 +322,7 @@ impl Builder {
             pass.set_bind_group(0, &groups[1], &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
+        pyramid.groups = kept;
     }
 
     /// The views each pass writes, by binding: `pyramid`'s level where it

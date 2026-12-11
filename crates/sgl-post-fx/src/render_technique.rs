@@ -4,8 +4,8 @@
 //! Graphics LLC, licensed under the Apache License, Version 2.0
 //! (vendor/DiligentFX/License.txt). Modified: rewritten in Rust over wgpu.
 //!
-//! A technique is one graphics pipeline and the layout of its shader
-//! resources. Diligent binds resources through a shader resource binding
+//! A technique is one graphics or compute pipeline (PROVENANCE.md DFX-72)
+//! and the layout of its shader resources. Diligent binds resources through a shader resource binding
 //! (SRB) that outlives frames; `bind_group` makes a group for the technique's
 //! layout, and every pass keeps the groups it makes across frames
 //! (`KeptBindGroups`, PROVENANCE.md DFX-66, DFX-67).
@@ -31,18 +31,47 @@ pub enum Resource {
     UintTexture,
     /// `SamplerState`: linear (filtering) or point.
     Sampler { filtering: bool },
+    /// `RWTexture2D<float*>` a compute shader only writes, in one of
+    /// WebGPU's storage formats.
+    StorageTexture { format: wgpu::TextureFormat },
+    /// `StructuredBuffer` or `RWStructuredBuffer`.
+    StorageBuffer { read_only: bool },
 }
 
-/// `CommonlyUsedStates.h` depth-stencil states the post effects use. Diligent's
-/// default depth function is `COMPARISON_FUNC_LESS`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DepthStencilStateDesc {
-    /// `DSS_DisableDepth`.
-    DisableDepth,
-    /// `ScreenSpaceReflection.cpp` `DSS_WriteAlways`: enabled, writes, `ALWAYS`.
-    WriteAlways,
-    /// `DSS_EnableDepthNoWrites`: enabled, no writes, `LESS`.
-    EnableDepthNoWrites,
+impl Resource {
+    fn binding_type(self) -> wgpu::BindingType {
+        let sampled = |sample_type| wgpu::BindingType::Texture {
+            sample_type,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let buffer = |ty| wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        match self {
+            Self::ConstantBuffer => buffer(wgpu::BufferBindingType::Uniform),
+            Self::StorageBuffer { read_only } => {
+                buffer(wgpu::BufferBindingType::Storage { read_only })
+            }
+            Self::Texture | Self::FilterableTexture => sampled(wgpu::TextureSampleType::Float {
+                filterable: matches!(self, Self::FilterableTexture),
+            }),
+            Self::DepthTexture => sampled(wgpu::TextureSampleType::Depth),
+            Self::UintTexture => sampled(wgpu::TextureSampleType::Uint),
+            Self::Sampler { filtering } => wgpu::BindingType::Sampler(if filtering {
+                wgpu::SamplerBindingType::Filtering
+            } else {
+                wgpu::SamplerBindingType::NonFiltering
+            }),
+            Self::StorageTexture { format } => wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            },
+        }
+    }
 }
 
 /// A shader stage: its file's WGSL with its macros, and its entry point.
@@ -118,6 +147,14 @@ pub type DescribePipeline =
 pub type DescribePipeline =
     Box<dyn Fn(&wgpu::Device, &mut dyn FnMut(&wgpu::RenderPipelineDescriptor<'_>))>;
 
+/// `DescribePipeline` of a compute pipeline.
+#[cfg(not(target_arch = "wasm32"))]
+pub type DescribeComputePipeline =
+    Box<dyn Fn(&wgpu::Device, &mut dyn FnMut(&wgpu::ComputePipelineDescriptor<'_>)) + Send>;
+#[cfg(target_arch = "wasm32")]
+pub type DescribeComputePipeline =
+    Box<dyn Fn(&wgpu::Device, &mut dyn FnMut(&wgpu::ComputePipelineDescriptor<'_>))>;
+
 /// Who creates the techniques' pipelines, and when (PROVENANCE DFX-2):
 /// DiligentFX may create a PSO asynchronously, and an effect whose PSOs are
 /// not all ready reports `Pending` and leaves its passes out. `InPlace`
@@ -138,6 +175,15 @@ pub trait PipelineCompiler {
         label: &'static str,
         describe: DescribePipeline,
     ) -> Option<wgpu::RenderPipeline>;
+
+    /// `compile` of a compute pipeline.
+    fn compile_compute(
+        &self,
+        device: &wgpu::Device,
+        slot: &mut PipelineSlot,
+        label: &'static str,
+        describe: DescribeComputePipeline,
+    ) -> Option<wgpu::ComputePipeline>;
 }
 
 /// The default compiler: each pipeline is created where its technique is
@@ -155,6 +201,20 @@ impl PipelineCompiler for InPlace {
         let mut pipeline = None;
         describe(device, &mut |desc| {
             pipeline = Some(device.create_render_pipeline(desc));
+        });
+        pipeline
+    }
+
+    fn compile_compute(
+        &self,
+        device: &wgpu::Device,
+        _: &mut PipelineSlot,
+        _: &'static str,
+        describe: DescribeComputePipeline,
+    ) -> Option<wgpu::ComputePipeline> {
+        let mut pipeline = None;
+        describe(device, &mut |desc| {
+            pipeline = Some(device.create_compute_pipeline(desc));
         });
         pipeline
     }
@@ -208,11 +268,76 @@ impl PipelineSlot {
 pub struct PostFXRenderTechnique {
     /// The pipeline, once its compiler has it (`is_initialized_pso`).
     pub pso: Option<wgpu::RenderPipeline>,
+    /// The pipeline of a technique `initialize_compute_pso` initializes.
+    pub compute_pso: Option<wgpu::ComputePipeline>,
     pub layout: Option<wgpu::BindGroupLayout>,
     slot: PipelineSlot,
 }
 
 impl PostFXRenderTechnique {
+    /// The technique's layout, of `resource_layout` the first time.
+    fn lay_out(
+        &mut self,
+        device: &wgpu::Device,
+        pso_name: &'static str,
+        visibility: wgpu::ShaderStages,
+        resource_layout: &[(u32, Resource)],
+    ) -> wgpu::BindGroupLayout {
+        self.layout
+            .get_or_insert_with(|| {
+                let entries: Vec<_> = resource_layout
+                    .iter()
+                    .map(|&(binding, resource)| wgpu::BindGroupLayoutEntry {
+                        binding,
+                        visibility,
+                        ty: resource.binding_type(),
+                        count: None,
+                    })
+                    .collect();
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some(pso_name),
+                    entries: &entries,
+                })
+            })
+            .clone()
+    }
+
+    /// `initialize_pso` of a compute technique: `compute_shader` over
+    /// `resource_layout`.
+    pub fn initialize_compute_pso(
+        &mut self,
+        pipelines: &dyn PipelineCompiler,
+        device: &wgpu::Device,
+        pso_name: &'static str,
+        compute_shader: &Shader,
+        resource_layout: &[(u32, Resource)],
+    ) {
+        let layout = self.lay_out(
+            device,
+            pso_name,
+            wgpu::ShaderStages::COMPUTE,
+            resource_layout,
+        );
+        let compute_shader = compute_shader.clone();
+        let describe: DescribeComputePipeline = Box::new(move |device, create| {
+            create(&wgpu::ComputePipelineDescriptor {
+                label: Some(pso_name),
+                layout: Some(
+                    &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some(pso_name),
+                        bind_group_layouts: &[Some(&layout)],
+                        immediate_size: 0,
+                    }),
+                ),
+                module: compute_shader.module(device),
+                entry_point: Some(compute_shader.entry_point),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        });
+        self.compute_pso = pipelines.compile_compute(device, &mut self.slot, pso_name, describe);
+    }
+
     #[allow(clippy::too_many_arguments)]
     /// Lays the technique's resources out and asks `pipelines` for its
     /// pipeline: ready at once with `InPlace`, else `is_initialized_pso`
@@ -228,59 +353,13 @@ impl PostFXRenderTechnique {
         pixel_shader: &Shader,
         resource_layout: &[(u32, Resource)],
         rtv_fmts: &[wgpu::TextureFormat],
-        dsv_fmt: Option<wgpu::TextureFormat>,
-        dss_desc: DepthStencilStateDesc,
     ) {
-        if self.layout.is_none() {
-            let entries: Vec<_> = resource_layout
-                .iter()
-                .map(|&(binding, resource)| wgpu::BindGroupLayoutEntry {
-                    binding,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: match resource {
-                        Resource::ConstantBuffer => wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        Resource::Texture | Resource::FilterableTexture => {
-                            wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float {
-                                    filterable: matches!(resource, Resource::FilterableTexture),
-                                },
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                                multisampled: false,
-                            }
-                        }
-                        Resource::DepthTexture => wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Depth,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        Resource::UintTexture => wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Uint,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        Resource::Sampler { filtering } => {
-                            wgpu::BindingType::Sampler(if filtering {
-                                wgpu::SamplerBindingType::Filtering
-                            } else {
-                                wgpu::SamplerBindingType::NonFiltering
-                            })
-                        }
-                    },
-                    count: None,
-                })
-                .collect();
-            self.layout = Some(
-                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some(pso_name),
-                    entries: &entries,
-                }),
-            );
-        }
-        let layout = self.layout.clone().expect("laid out above");
+        let layout = self.lay_out(
+            device,
+            pso_name,
+            wgpu::ShaderStages::FRAGMENT,
+            resource_layout,
+        );
         let targets: Vec<_> = rtv_fmts
             .iter()
             .map(|&format| {
@@ -317,24 +396,8 @@ impl PostFXRenderTechnique {
                     cull_mode: Some(wgpu::Face::Back),
                     ..Default::default()
                 },
-                depth_stencil: dsv_fmt.map(|format| {
-                    let (write, compare) = match dss_desc {
-                        DepthStencilStateDesc::DisableDepth => {
-                            (false, wgpu::CompareFunction::Always)
-                        }
-                        DepthStencilStateDesc::WriteAlways => (true, wgpu::CompareFunction::Always),
-                        DepthStencilStateDesc::EnableDepthNoWrites => {
-                            (false, wgpu::CompareFunction::Less)
-                        }
-                    };
-                    wgpu::DepthStencilState {
-                        format,
-                        depth_write_enabled: Some(write),
-                        depth_compare: Some(compare),
-                        stencil: Default::default(),
-                        bias: Default::default(),
-                    }
-                }),
+                // DSS_DisableDepth.
+                depth_stencil: None,
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: pixel_shader.module(device),
@@ -352,7 +415,7 @@ impl PostFXRenderTechnique {
     /// Whether the technique has its pipeline: DiligentFX's
     /// `IsInitializedPSO() && IsReady()`.
     pub fn is_initialized_pso(&self) -> bool {
-        self.pso.is_some()
+        self.pso.is_some() || self.compute_pso.is_some()
     }
 
     /// A bind group for this technique's layout.

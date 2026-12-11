@@ -924,7 +924,7 @@ fn observe(@builtin(global_invocation_id) id:vec3<u32>) {
 fn visibility_steps(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    visibility: crate::view::targets::AmbientVisibility<'_>,
+    visibility: &wgpu::TextureView,
 ) -> Vec<u32> {
     visibility_values(device, queue, visibility)
         .into_iter()
@@ -936,9 +936,9 @@ fn visibility_steps(
 fn visibility_values(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    visibility: crate::view::targets::AmbientVisibility<'_>,
+    visibility: &wgpu::TextureView,
 ) -> Vec<f32> {
-    visibility_texels(device, queue, visibility.view.texture())
+    visibility_texels(device, queue, visibility.texture())
         .into_iter()
         .map(|texel| texel[0])
         .collect()
@@ -1719,21 +1719,12 @@ fn the_accumulation_keeps_its_visibility_once() {
         cameras.finish(history);
         ao.settle(true);
         let output = ao.output().expect("it resolved a frame");
-        frames.push((
-            output.half,
-            output.view.clone(),
-            visibility_values(&device, &queue, output),
-        ));
+        frames.push((output.clone(), visibility_values(&device, &queue, output)));
     }
     assert_eq!(ao.bytes_per_pixel(), Some(24.));
-    let [
-        (first_half, first_view, first),
-        (second_half, second_view, second),
-    ] = &frames[..]
-    else {
+    let [(first_view, first), (second_view, second)] = &frames[..] else {
         unreachable!()
     };
-    assert_eq!((*first_half, *second_half), (0, 1));
     assert!(first_view != second_view, "one target both frames wrote");
     // XeGTAO's noise differs between the frames, so the second's holds
     // another value somewhere; the first's still holds its own.
@@ -2712,7 +2703,7 @@ fn bent_normals_lean_to_the_open_directions() {
             ao.settle(true);
         }
         let output = ao.output().expect("it resolved a frame");
-        visibility_texels(&device, &queue, output.view.texture())
+        visibility_texels(&device, &queue, output.texture())
     };
     let dot = |a: [f32; 4], n: glam::Vec3| glam::Vec3::new(a[1], a[2], a[3]).dot(n);
     for quality in [Quality::Low, Quality::Medium, Quality::High, Quality::Ultra] {

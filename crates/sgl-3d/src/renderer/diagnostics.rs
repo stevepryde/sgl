@@ -23,7 +23,7 @@ impl View {
             DiagnosticTarget::SourceId => return targets.captured_source_id(),
             DiagnosticTarget::Composite => &targets.composite,
             DiagnosticTarget::AmbientOcclusion => {
-                return self.opaque.visibility().map(|visibility| visibility.view);
+                return self.opaque.visibility();
             }
             DiagnosticTarget::ToneMapped => return self.post.captured_tone_mapped(),
             DiagnosticTarget::Exposure => self.exposure.view(),

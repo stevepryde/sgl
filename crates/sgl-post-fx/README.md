@@ -85,8 +85,9 @@ licences, source revisions and the blue-noise table source from which
   caller's `wgpu::CommandEncoder` where
   Diligent records into a device context (module table in `src/lib.rs`).
 - GPU: `shaders/wgsl/` mirrors the upstream shader files one WGSL module per
-  HLSL file, beside SGL's own `SSR_DenoiserTiles` and
-  `SSR_ComputeDenoiserTiles` (DFX-29); `src/shaders.rs` assembles a shader
+  HLSL file, beside SGL's own `SSR_TileLists` and
+  `SSR_ComputeDenoiserTiles` (DFX-29, DFX-73). SSR's passes are compute
+  dispatches within core WebGPU's limits (DFX-72), TAA's a draw; `src/shaders.rs` assembles a shader
   as Diligent's shader factory compiles one (`HLSLDefinitions.fxh`, the
   macros, the file, its includes).
 - Structures: `src/structures.rs` holds the host halves of `CameraAttribs`,
@@ -146,12 +147,18 @@ one's (`FrameCameraAttribs`), through which SSR's and TAA's temporal passes
 reproject a surface's depth where they read it (DFX-70).
 
 The caller supplies Diligent's conventions: a left-handed camera (view space
-+z forward) with a finite far plane, the depth buffer as a depth texture,
++z forward), the depth buffer as a depth texture,
 unit world normals (SSR traces a normal that is not unit length as a miss,
 DFX-52), NDC motion vectors (current − previous) and the
 previous frame's depth. TAA takes motion in another unit, such as SGL3D's
 current − previous UV, through `TemporalAntiAliasingAttribs::motion_scale`,
-which makes its XY NDC (`[2, -2]` for UV with +y down; DFX-70). SSR's
+which makes its XY NDC (`[2, -2]` for UV with +y down; DFX-70), and SSR
+through `ScreenSpaceReflectionAttribs::motion_scale`. SSR stores distances in
+binary16, so a camera with an infinite far plane, or one near or beyond
+65 504 m, gives it a nearer one in `far_plane_depth`, beyond which surfaces
+are background (DFX-71). A negative roughness marks a surface SSR does not
+trace. A caller that draws over SSR's result calls `clear_ssr_radiance`
+before the next `execute` (DFX-73). SSR's
 temporal pass needs four-channel motion
 vectors (such as `Rgba16Float`; it panics on fewer), as motion-adaptive
 TAA does: XY the NDC motion, Z the surface's previous minus current

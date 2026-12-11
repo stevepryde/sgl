@@ -209,7 +209,7 @@ pixel's motion hold is set to 12.
 - **Rule.** See M-1, M-2, M-12, M-18 and M-20: TAA reprojects
   with the G-buffer's unjittered motion (a receiver's where one is the surface), takes
   depth motion as usable only where its validity W is above 0 (never for the sky), and
-  treats effect depth beyond 10 km as sky.
+  treats only depth 0, the sky's, as sky.
 - **Status.** Rule.
 
 ### Rejection terms
@@ -416,13 +416,11 @@ pixel's motion hold is set to 12.
   jitter-aligned history position) was, or its current 3x3 neighbourhood holds no sky and
   every previous texel was sky, disocclusion is 1 for that pixel, however small the
   depth difference.
-- **Raised by.** An object leaving or covering the sky. SGL3D writes the effect depth of
-  the sky, and of every surface beyond the effect far plane of 10 km, as exactly 0.
-- **Stays triggered while.** Nothing for the sky. A structure standing near 10 km is
-  "sky" on one side of that distance and a surface on the other.
+- **Raised by.** An object leaving or covering the sky, whose depth under SGL3D's infinite
+  reversed-Z projection is exactly 0 and no surface's is.
+- **Stays triggered while.** Nothing.
 - **Source.** SGL3D's own (#791), replacing Filament's `farness` override.
-  Code: `TAA_ComputeTemporalAccumulation.wgsl` (`AdaptiveDisocclusion`);
-  `crates/sgl-3d/src/view/post_fx_inputs.wgsl` (`inputs_depth`).
+  Code: `TAA_ComputeTemporalAccumulation.wgsl` (`AdaptiveDisocclusion`).
 - **Guard.** `taa_adaptive_sky_and_a_far_surface_replacing_each_other_reject_history`
   (`tests/sgl-post-fx/tests/support/adaptive_taa.rs`);
   `the_sky_a_far_surface_leaves_is_a_disocclusion`

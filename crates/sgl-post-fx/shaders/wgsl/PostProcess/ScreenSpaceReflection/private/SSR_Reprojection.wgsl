@@ -17,22 +17,41 @@ struct CameraAttribsPair
     mCurrClipToPrevClip: mat4x4<f32>,
 }
 @group(0) @binding(0) var<uniform> cbCameraAttribs: CameraAttribsPair;
+// cbuffer cbScreenSpaceReflectionAttribs, with what the host computed from it (DFX-70, DFX-71).
+@group(0) @binding(1) var<uniform> g_SSR: SSRConstants;
+
+fn IsCurrentBackground(Depth: f32) -> bool
+{
+    return IsBackground(Depth, g_SSR.Attribs.FarPlaneDepth);
+}
+
+fn IsPreviousBackground(Depth: f32) -> bool
+{
+    return IsBackground(Depth, g_SSR.PrevFarPlaneDepth);
+}
+
+// PROVENANCE.md DFX-71: the motion vectors' texel with XY in NDC.
+fn NdcMotion(Motion: vec4<f32>) -> vec4<f32>
+{
+    return vec4<f32>(Motion.xy * g_SSR.Attribs.MotionScale, Motion.zw);
+}
 
 // Matrices include their frame's jitter. A current depth texel already lies
-// on the jittered grid: unproject and project its centre without another shift.
+// on the jittered grid: reproject directly in homogeneous clip space so
+// infinite reversed-Z depth 0.0 (directions at infinity) never divides by w=0.
 fn PreviousCameraPixel(PixelCenter: vec2<f32>, Depth: f32) -> vec2<f32>
 {
     let Texcoord = PixelCenter * cbCameraAttribs.g_CurrCamera.f4ViewportSize.zw;
-    let PositionWS = InvProjectPosition(vec3<f32>(Texcoord, Depth), cbCameraAttribs.g_CurrCamera.mViewProjInv);
+    let PrevClip = cbCameraAttribs.mCurrClipToPrevClip
+        * vec4<f32>(TexUVToNormalizedDeviceXY(Texcoord), DepthToNormalizedDeviceZ(Depth), 1.0);
     // PROVENANCE.md DFX-31: a point on or behind the previous camera's plane
     // was not on its screen. It lies a screen off, where ComputeReprojection
-    // rejects it, rather than mirrored onto the screen by ProjectPosition's
-    // division by its negative w.
-    if (IsOnOrBehindCameraPlane(PositionWS, cbCameraAttribs.g_PrevCamera.mViewProj)) {
+    // rejects it, rather than mirrored onto the screen by dividing by negative w.
+    if (!(PrevClip.w > 0.0)) {
         return -cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy;
     }
-    let PrevCoordUV = ProjectPosition(PositionWS, cbCameraAttribs.g_PrevCamera.mViewProj);
-    return PrevCoordUV.xy * cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy;
+    return NormalizedDeviceXYToTexUV(PrevClip.xy / PrevClip.w)
+        * cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy;
 }
 
 // G-buffer motion is unjittered current minus previous NDC. The difference
@@ -101,8 +120,8 @@ fn PreviousTapsDisocclusion(D00: f32, D10: f32, D01: f32, D11: f32, Frac: vec2<f
     let NearX0 = select(D00, D10, Frac.x >= 0.5);
     let NearX1 = select(D01, D11, Frac.x >= 0.5);
     let Nearest = select(NearX0, NearX1, Frac.y >= 0.5);
-    var Weight = select(0.0, ComputeDisocclusion(ExpectedCamZ, DepthToCameraZ(Nearest, Prev.mProj)), !IsBackground(Nearest));
-    if (!IsBackground(D00) && !IsBackground(D10) && !IsBackground(D01) && !IsBackground(D11))
+    var Weight = select(0.0, ComputeDisocclusion(ExpectedCamZ, DepthToCameraZ(Nearest, Prev.mProj)), !IsPreviousBackground(Nearest));
+    if (!IsPreviousBackground(D00) && !IsPreviousBackground(D10) && !IsPreviousBackground(D01) && !IsPreviousBackground(D11))
     {
         let Z00 = abs(DepthToCameraZ(D00, Prev.mProj));
         let Z10 = abs(DepthToCameraZ(D10, Prev.mProj));
@@ -141,11 +160,11 @@ fn PreviousSourceDepthDisocclusion(PrevDepthTex: texture_depth_2d, PrevDepthPos:
     let D01 = LoadPreviousDepth(PrevDepthTex, clamp(Base + vec2<i32>(0, 1), vec2<i32>(0), Last));
     let D11 = LoadPreviousDepth(PrevDepthTex, clamp(Base + vec2<i32>(1, 1), vec2<i32>(0), Last));
     var Weight = 0.0;
-    if (!IsBackground(D00)) { Weight = max(Weight, ComputeDisocclusion(ExpectedCamZ, DepthToCameraZ(D00, Prev.mProj))); }
-    if (!IsBackground(D10)) { Weight = max(Weight, ComputeDisocclusion(ExpectedCamZ, DepthToCameraZ(D10, Prev.mProj))); }
-    if (!IsBackground(D01)) { Weight = max(Weight, ComputeDisocclusion(ExpectedCamZ, DepthToCameraZ(D01, Prev.mProj))); }
-    if (!IsBackground(D11)) { Weight = max(Weight, ComputeDisocclusion(ExpectedCamZ, DepthToCameraZ(D11, Prev.mProj))); }
-    if (!IsBackground(D00) && !IsBackground(D10) && !IsBackground(D01) && !IsBackground(D11))
+    if (!IsPreviousBackground(D00)) { Weight = max(Weight, ComputeDisocclusion(ExpectedCamZ, DepthToCameraZ(D00, Prev.mProj))); }
+    if (!IsPreviousBackground(D10)) { Weight = max(Weight, ComputeDisocclusion(ExpectedCamZ, DepthToCameraZ(D10, Prev.mProj))); }
+    if (!IsPreviousBackground(D01)) { Weight = max(Weight, ComputeDisocclusion(ExpectedCamZ, DepthToCameraZ(D01, Prev.mProj))); }
+    if (!IsPreviousBackground(D11)) { Weight = max(Weight, ComputeDisocclusion(ExpectedCamZ, DepthToCameraZ(D11, Prev.mProj))); }
+    if (!IsPreviousBackground(D00) && !IsPreviousBackground(D10) && !IsPreviousBackground(D01) && !IsPreviousBackground(D11))
     {
         let Z00 = abs(DepthToCameraZ(D00, Prev.mProj));
         let Z10 = abs(DepthToCameraZ(D10, Prev.mProj));

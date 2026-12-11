@@ -1,5 +1,7 @@
 //! Regression for #313: real mask passes must use this frame's materials.
-//! Read masks rather than duplicating extraction or classification shader math.
+//! Read the mask and the lists of the rays' tiles rather than duplicating
+//! extraction or classification shader math.
+use super::temporal_neighborhood_tests::{half as half_floats, read_floats, sized_texels};
 use super::*;
 use crate::post_fx_context::FrameDesc;
 const SIZE: [u32; 2] = [64, 48];
@@ -85,43 +87,89 @@ fn depth(
     view
 }
 
-fn read_mask(device: &wgpu::Device, queue: &wgpu::Queue, view: &wgpu::TextureView) -> Vec<bool> {
-    let texture = view.texture();
-    let stride = 256;
+/// The bytes of `size` bytes `copy` copies into a buffer.
+fn read(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    size: u64,
+    copy: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer),
+) -> Vec<u8> {
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: u64::from(stride * texture.height()),
+        size,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            aspect: wgpu::TextureAspect::DepthOnly,
-            ..texture.as_image_copy()
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(stride),
-                rows_per_image: None,
-            },
-        },
-        texture.size(),
-    );
+    copy(&mut encoder, &buffer);
     queue.submit([encoder.finish()]);
     buffer.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let bytes = buffer.get_mapped_range(..).unwrap();
-    (0..texture.height())
-        .flat_map(|y| (0..texture.width()).map(move |x| (y * stride + x * 2) as usize))
-        .map(|at| u16::from_le_bytes([bytes[at], bytes[at + 1]]) != 0)
+    buffer.get_mapped_range(..).unwrap().to_vec()
+}
+
+/// The eligible pixels of the mask.
+fn read_mask(device: &wgpu::Device, queue: &wgpu::Queue, view: &wgpu::TextureView) -> Vec<bool> {
+    // Four bytes a texel at this width needs no row padding.
+    let stride = SIZE[0] * 4;
+    read(
+        device,
+        queue,
+        u64::from(stride * SIZE[1]),
+        |encoder, buffer| {
+            encoder.copy_texture_to_buffer(
+                view.texture().as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(stride),
+                        rows_per_image: None,
+                    },
+                },
+                view.texture().size(),
+            );
+        },
+    )
+    .chunks_exact(4)
+    .map(|texel| texel[1] != 0)
+    .collect()
+}
+
+/// The tiles of a list, in order, and its dispatch.
+fn read_tiles(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    list: &TileList,
+) -> (Vec<[u32; 2]>, Vec<u32>) {
+    let words = |buffer: &wgpu::Buffer| -> Vec<u32> {
+        bytemuck::pod_collect_to_vec(&read(
+            device,
+            queue,
+            buffer.size(),
+            |encoder, destination| {
+                encoder.copy_buffer_to_buffer(buffer, 0, destination, 0, buffer.size());
+            },
+        ))
+    };
+    let tiles = words(&list.tiles);
+    let mut listed: Vec<_> = tiles[1..][..tiles[0] as usize]
+        .iter()
+        .map(|tile| [tile & 0xffff, tile >> 16])
+        .collect();
+    listed.sort_unstable();
+    (listed, words(&list.dispatch))
+}
+
+/// The tiles of columns `0..columns` and rows `0..rows`, in order.
+fn all_tiles(columns: u32, rows: u32) -> Vec<[u32; 2]> {
+    (0..columns)
+        .flat_map(|x| (0..rows).map(move |y| [x, y]))
         .collect()
 }
 
 #[test]
-fn current_materials_control_full_and_half_resolution_masks() {
+fn current_materials_control_the_mask_and_the_rays_tiles() {
     let Some((device, queue)) = device() else {
         return;
     };
@@ -205,40 +253,59 @@ fn current_materials_control_full_and_half_resolution_masks() {
         ssr.prepare_resources(&device, &mut encoder, &mut context, flags);
         ssr.prepare_shaders_and_pso(&device);
         queue.submit([encoder.finish()]);
-        // Independent scene expectations: rough-only blocks reject; mixed blocks
-        // remain eligible at half resolution; background never becomes a full-res ray.
-        for (name, pattern, full_expected, half_expected, full_row, half_row) in [
-            ("initially rough", [230; 8], 0, 0, [0; 8], [0; 4]),
+        let half = flags == FeatureFlags::HALF_RESOLUTION;
+        let rays = if half { [32, 24] } else { SIZE };
+        // Where the surface is, its tiles: pixels above row 32, rays above
+        // row 16 at half resolution.
+        let surface = if half {
+            all_tiles(4, 2)
+        } else {
+            all_tiles(8, 4)
+        };
+        let mut held = Vec::new();
+        // Independent scene expectations: rough materials reject; background
+        // never becomes a ray, and a tile with one glossy pixel is traced.
+        for (name, roughness, full_expected, tiles) in [
             (
-                "glossy warmup",
-                [25; 8],
-                1792,
-                512,
-                [1, 1, 1, 1, 1, 1, 1, 0],
-                [1; 4],
+                "initially rough",
+                (|_, _| 230) as fn(usize, usize) -> u8,
+                0,
+                vec![],
             ),
+            ("glossy warmup", |_, _| 25, 1792, surface.clone()),
             (
                 "mixed after glossy",
-                [25, 25, 230, 230, 25, 230, 25, 230],
+                |x, _| [25, 25, 230, 230, 25, 230, 25, 230][x % 8],
                 1024,
-                384,
-                [1, 1, 0, 0, 1, 0, 1, 0],
-                [1, 0, 1, 1],
+                surface.clone(),
             ),
             (
                 "boundary moved",
-                [230, 230, 25, 25, 230, 25, 25, 230],
+                |x, _| [230, 230, 25, 25, 230, 25, 25, 230][x % 8],
                 1024,
-                384,
-                [0, 0, 1, 1, 0, 1, 1, 0],
-                [0, 1, 1, 1],
+                surface.clone(),
             ),
-            ("rough after motion", [230; 8], 0, 0, [0; 8], [0; 4]),
+            (
+                "one pixel",
+                |x, y| if (x, y) == (21, 13) { 25 } else { 230 },
+                1,
+                vec![if half { [1, 0] } else { [2, 1] }],
+            ),
+            ("rough after motion", |_, _| 230, 0, vec![]),
         ] {
             let data: Vec<u8> = (0..48)
-                .flat_map(|_| (0..64).map(|x| pattern[x % 8]))
+                .flat_map(|y| (0..64).map(move |x| roughness(x, y)))
                 .collect();
             let material = texels(&device, &queue, wgpu::TextureFormat::R8Unorm, &data);
+            // Rays a frame traced everywhere, of which the pass clears those
+            // of the tiles it stops tracing.
+            ssr.resources.as_mut().unwrap().radiance = sized_texels(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba16Float,
+                rays,
+                &half_floats(&[1.; 4]).repeat((rays[0] * rays[1]) as usize),
+            );
             let mut encoder = device.create_command_encoder(&Default::default());
             let attribs = ScreenSpaceReflectionAttribs::default();
             let mut render = RenderAttributes {
@@ -257,37 +324,52 @@ fn current_materials_control_full_and_half_resolution_masks() {
                 frame_time: 1.0 / 60.0,
             };
             ssr.update_constant_buffer(&render, false);
-            ssr.compute_stencil_mask_and_extract_roughness(&mut render);
-            ssr.compute_downsampled_stencil_mask(&mut render);
+            ssr.clear_tile_lists(&mut render);
+            ssr.compute_stencil_mask_and_extract_roughness(&mut render, &mut ComputeRun::default());
+            ssr.list_half_resolution_ray_tiles(&mut render, &mut ComputeRun::default());
             queue.submit([encoder.finish()]);
-            let full = read_mask(&device, &queue, &ssr.resources().depth_stencil_mask);
+            let full = read_mask(&device, &queue, &ssr.resources().mask);
             let full_count = full.iter().filter(|&&v| v).count();
-            println!("{flags:?} {name}: full active {full_count}, expected {full_expected}");
-            if full
-                .iter()
-                .enumerate()
-                .any(|(i, &active)| active != (i / 64 < 32 && full_row[i % 8] != 0))
+            if full.iter().enumerate().any(|(i, &active)| {
+                let (x, y) = (i % 64, i / 64);
+                active != (y < 32 && x % 8 != 7 && roughness(x, y) == 25)
+            }) || full_count != full_expected
             {
-                failures.push(format!("{name}: full mask differs from scene eligibility"));
+                failures.push(format!(
+                    "{flags:?} {name}: {full_count} eligible pixels, expected {full_expected}"
+                ));
             }
-            if full_count != full_expected {
-                failures.push(format!("{name}: full {full_count} != {full_expected}"));
+            let (listed, dispatch) = read_tiles(&device, &queue, &ssr.resources().ray_tiles);
+            let count = tiles.len() as u32;
+            let groups = if count == 0 {
+                [0, 0, 0]
+            } else {
+                // At most 64 tiles: one row of the dispatch.
+                [count, 1, 1]
+            };
+            if listed != tiles || dispatch != groups {
+                failures.push(format!(
+                    "{flags:?} {name}: tiles {listed:?} dispatched as {dispatch:?}, expected {tiles:?}"
+                ));
             }
-            if let Some(mask) = &ssr.resources().depth_stencil_mask_half_res {
-                let half = read_mask(&device, &queue, mask);
-                let half_count = half.iter().filter(|&&v| v).count();
-                println!("{flags:?} {name}: half active {half_count}, expected {half_expected}");
-                if half
-                    .iter()
-                    .enumerate()
-                    .any(|(i, &active)| active != (i / 32 < 16 && half_row[i % 4] != 0))
-                {
-                    failures.push(format!("{name}: half mask differs from scene eligibility"));
+            // A tile that was traced and no longer is holds no ray.
+            let radiance = read_floats(&device, &queue, &ssr.resources().radiance);
+            for (i, ray) in radiance.iter().enumerate() {
+                let at = [i as u32 % rays[0], i as u32 / rays[0]];
+                let tile = at.map(|side| side / TILE_SIZE);
+                let expected = if held.contains(&tile) && !tiles.contains(&tile) {
+                    [0.; 4]
+                } else {
+                    [1.; 4]
+                };
+                if *ray != expected {
+                    failures.push(format!(
+                        "{flags:?} {name}: ray {at:?} holds {ray:?}, expected {expected:?}"
+                    ));
+                    break;
                 }
-                if half_count != half_expected {
-                    failures.push(format!("{name}: half {half_count} != {half_expected}"));
-                }
             }
+            held = tiles;
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

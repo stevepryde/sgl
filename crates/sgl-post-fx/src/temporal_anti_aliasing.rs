@@ -8,8 +8,7 @@
 //! Implements [temporal anti-aliasing post-process effect](https://github.com/DiligentGraphics/DiligentFX/tree/master/PostProcess/TemporalAntiAliasing).
 use crate::post_fx_context::{self, PostFXContext, TextureOperationAttribs, draw};
 use crate::render_technique::{
-    DepthStencilStateDesc, InPlace, KeptBindGroups, Pipelines, PostFXRenderTechnique, Resource,
-    create_shader,
+    InPlace, KeptBindGroups, Pipelines, PostFXRenderTechnique, Resource, create_shader,
 };
 use crate::screen_space_reflection::PostFxExecutionStatus;
 use crate::structures::{CameraAttribs, TemporalAntiAliasingAttribs};
@@ -855,8 +854,6 @@ impl TemporalAntiAliasing {
                     ACCUMULATED_BUFFER_FORMAT,
                     closest_motion_format(feature_flags),
                 ],
-                None,
-                DepthStencilStateDesc::DisableDepth,
             );
 
             // PROVENANCE.md DFX-47: the placeholder reads the colour through
@@ -880,8 +877,6 @@ impl TemporalAntiAliasing {
                         ACCUMULATED_BUFFER_FORMAT,
                         closest_motion_format(feature_flags),
                     ],
-                    None,
-                    DepthStencilStateDesc::DisableDepth,
                 );
         }
         ready(&self.render_tech, RenderTech::ComputeTemporalAccumulation)

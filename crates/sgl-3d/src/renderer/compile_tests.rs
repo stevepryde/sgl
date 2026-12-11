@@ -902,8 +902,8 @@ fn taa() -> Stages {
         feed: false,
         extras: true,
         reaches: &[
-            "DiligentFX inputs",
             "HDR effect",
+            "SSR inputs",
             "ScreenSpaceReflection::ComputeIntersection",
             "TemporalAntiAliasing::ComputeTemporalAccumulation",
             "additive glow",

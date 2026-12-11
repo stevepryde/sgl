@@ -13,8 +13,7 @@
 #include "BasicStructures.fxh"
 #include "PBR_Common.fxh"
 #include "SSR_Common.fxh"
-#include "SSR_DenoiserTiles.fxh"
-#include "FullScreenTriangleVSOutput.fxh"
+#include "SSR_TileLists.fxh"
 #include "PostFX_Common.fxh"
 
 // cbuffer cbCameraAttribs
@@ -23,22 +22,34 @@
 // cbuffer cbScreenSpaceReflectionAttribs
 @group(0) @binding(1) var<uniform> g_SSRAttribs: ScreenSpaceReflectionAttribs;
 
-struct PSOutput
+struct Reconstruction
 {
-    @location(0) ResolvedRadiance: vec4<f32>,
-    @location(1) VarianceAndSourceDisagreement: vec2<f32>,
-    @location(2) ResolvedDepth:    f32,
+    ResolvedRadiance: vec4<f32>,
+    VarianceAndSourceDisagreement: vec2<f32>,
+    ResolvedDepth:    f32,
 }
 
-@group(0) @binding(2) var g_TextureRoughness: texture_2d<f32>;
+// PROVENANCE.md DFX-62, DFX-72: the roughness and eligibility mask.
+@group(0) @binding(2) var g_TextureMask: texture_2d<f32>;
 @group(0) @binding(3) var g_TextureNormal: texture_2d<f32>;
 // WGSL: the depth buffer binds as a depth texture.
 @group(0) @binding(4) var g_TextureDepth: texture_depth_2d;
 @group(0) @binding(5) var g_TextureRayDirectionPDF: texture_2d<f32>;
 @group(0) @binding(6) var g_TextureIntersectSpecular: texture_2d<f32>;
-// PROVENANCE.md DFX-29: the tiles the denoiser passes work on.
-@group(0) @binding(7) var g_TextureDenoiserTiles: texture_2d<f32>;
+// PROVENANCE.md DFX-29, DFX-73: the tiles the denoiser passes work on.
+@group(0) @binding(7) var<storage, read> g_TileList: TileList;
 @group(0) @binding(8) var g_SourceMotionDisagreement: texture_2d<f32>;
+
+@group(0) @binding(9) var g_OutputResolvedRadiance: texture_storage_2d<rgba16float, write>;
+// PROVENANCE.md DFX-72: the variance, the source's motion disagreement and
+// the resolved depth in R, G and B, where upstream has a target for each.
+// DFX-59: conventional device depths cluster near 1, where binary16 loses
+// metres of precision.
+#if SSR_OPTION_INVERTED_DEPTH
+@group(0) @binding(10) var g_OutputResolvedVarianceDepth: texture_storage_2d<rgba16float, write>;
+#else
+@group(0) @binding(10) var g_OutputResolvedVarianceDepth: texture_storage_2d<rgba32float, write>;
+#endif
 
 struct PixelAreaStatistic
 {
@@ -46,11 +57,6 @@ struct PixelAreaStatistic
     Variance:  f32,
     WeightSum: f32,
     ColorSum:  vec4<f32>,
-}
-
-fn LoadRoughness(PixelCoord: vec2<i32>) -> f32
-{
-    return HlslLoad(g_TextureRoughness, PixelCoord, 0).x;
 }
 
 fn LoadNormalWS(PixelCoord: vec2<i32>) -> vec3<f32>
@@ -160,8 +166,7 @@ const SSR_SPATIAL_RECONSTRUCTION_WEIGHTS = array<f32, SSR_SPATIAL_RECONSTRUCTION
     0.758268833, 0.940613329, 0.613583684, 0.650469303,
 );
 
-@fragment
-fn ComputeSpatialReconstructionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
+fn Reconstruct(PixelCoord: vec2<i32>, Roughness: f32) -> Reconstruction
 {
     // samples = 8, min distance = 0.5, average samples on radius = 2
     // WGSL: no unary plus on literals.
@@ -175,14 +180,8 @@ fn ComputeSpatialReconstructionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     Poisson[6] = vec3<f32>(0.7836658, -0.4208784, 0.8895339);
     Poisson[7] = vec3<f32>(0.1564120, -0.8198990, 0.8346850);
 
-    let Position = VSOut.f4PixelPos;
-    let PixelCoord = vec2<i32>(Position.xy);
-    // DFX-29: every sample here missed, so the reconstruction is zero.
-    if (!IsActiveDenoiserTile(g_TextureDenoiserTiles, PixelCoord)) {
-        return PSOutput(vec4<f32>(0.0), vec2<f32>(0.0), 0.0);
-    }
-
-    let ScreenCoordUV = Position.xy * g_Camera.f4ViewportSize.zw;
+    let Position = vec2<f32>(PixelCoord) + 0.5;
+    let ScreenCoordUV = Position * g_Camera.f4ViewportSize.zw;
     let Depth = LoadDepth(PixelCoord);
     let PositionWS = ScreenSpaceToWorldSpace(vec3<f32>(ScreenCoordUV, Depth));
     let NormalWS = LoadNormalWS(PixelCoord);
@@ -191,7 +190,6 @@ fn ComputeSpatialReconstructionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     // visibility term is 0.5 / 0 and the weight NaN.
     let NdotV = clamp(dot(NormalWS, ViewWS), 1e-4, 1.0);
 
-    let Roughness = LoadRoughness(PixelCoord);
     // PROVENANCE.md DFX-66: a mirror's kernel radius is under 0.4 px (at
     // most SSR_SPATIAL_RECONSTRUCTION_MAX_RADIUS times saturate(5 * 0.01))
     // and its Poisson taps lie within 0.955 of its centre, so every tap
@@ -199,7 +197,7 @@ fn ComputeSpatialReconstructionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     // texel. Read it once.
     if (IsMirrorReflection(Roughness))
     {
-        let CenterCoord = ReconstructionTapCoord(Position.xy, vec2<f32>(0.0));
+        let CenterCoord = ReconstructionTapCoord(Position, vec2<f32>(0.0));
         let Center = HlslLoad(g_TextureIntersectSpecular, CenterCoord, 0);
         var CenterDisagreement = 0.0;
         var CenterHitDistance = 0.0;
@@ -213,7 +211,7 @@ fn ComputeSpatialReconstructionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
                 CenterHitDistance = WeightLength.y;
             }
         }
-        return PSOutput(min(Center, vec4<f32>(HALF_MAX)), vec2<f32>(0.0, CenterDisagreement), ComputeResolvedDepth(PositionWS, Depth, CenterHitDistance));
+        return Reconstruction(min(Center, vec4<f32>(HALF_MAX)), vec2<f32>(0.0, CenterDisagreement), ComputeResolvedDepth(PositionWS, Depth, CenterHitDistance));
     }
     let RoughnessFactor = saturate(f32(SSR_SPATIAL_RECONSTRUCTION_ROUGHNESS_FACTOR) * Roughness);
     let Radius = mix(0.0, min(g_SSRAttribs.SpatialReconstructionRadius, f32(SSR_SPATIAL_RECONSTRUCTION_MAX_RADIUS)), RoughnessFactor);
@@ -236,7 +234,7 @@ fn ComputeSpatialReconstructionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     for (var SampleIdx = 0; SampleIdx < SSR_SPATIAL_RECONSTRUCTION_SAMPLES; SampleIdx++)
     {
         let Xi = RotateVector(Rotator, Poisson[SampleIdx].xy);
-        let SampleCoord = ReconstructionTapCoord(Position.xy, Radius * Xi);
+        let SampleCoord = ReconstructionTapCoord(Position, Radius * Xi);
         let WeightS = SSR_SPATIAL_RECONSTRUCTION_WEIGHTS[SampleIdx];
         let WeightLength = ComputeWeightRayLength(SampleCoord, ViewWS, NormalWS, Roughness, NdotV, WeightS);
         var SampleColor = HlslLoad(g_TextureIntersectSpecular, SampleCoord, 0);
@@ -257,7 +255,7 @@ fn ComputeSpatialReconstructionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
         }
     }
 
-    var Output: PSOutput;
+    var Output: Reconstruction;
     Output.ResolvedRadiance = PixelAreaStat.ColorSum / max(PixelAreaStat.WeightSum, 1e-6f);
     // DFX-16: undo the tone mapping. DFX-46: at most HALF_MAX, which rounding
     // past it near luminance 1 would carry to +infinity in the RGBA16F target.
@@ -271,4 +269,34 @@ fn ComputeSpatialReconstructionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     Output.VarianceAndSourceDisagreement = vec2<f32>(PixelAreaStat.Variance / max(PixelAreaStat.WeightSum, 1e-6f), RelativeDisagreement);
     Output.ResolvedDepth = ComputeResolvedDepth(PositionWS, Depth, NearestSurfaceHitDistance);
     return Output;
+}
+
+// Dispatched over the tiles of the denoiser's list.
+@compute @workgroup_size(SSR_TILE_SIZE, SSR_TILE_SIZE)
+fn ComputeSpatialReconstructionCS(@builtin(workgroup_id) WorkGroup: vec3<u32>,
+                                  @builtin(local_invocation_id) Local: vec3<u32>)
+{
+    let Tile = LoadListedTile(WorkGroup);
+    let PixelCoord = Tile.Origin + vec2<i32>(Local.xy);
+    if (!(Tile.Active || Tile.Retired) || any(PixelCoord >= vec2<i32>(textureDimensions(g_OutputResolvedRadiance)))) {
+        return;
+    }
+    // DFX-23: temporal neighbourhood statistics read pixels the mask leaves
+    // out and the tiles beyond the active ones, so both hold zero, a retired
+    // tile's written here once.
+    var Output = Reconstruction(vec4<f32>(0.0), vec2<f32>(0.0), 0.0);
+    if (Tile.Active) {
+        let Mask = HlslLoad(g_TextureMask, PixelCoord, 0);
+        if (IsMaskedReflectionSample(Mask)) {
+            Output = Reconstruct(PixelCoord, Mask.r);
+        }
+    }
+#if SSR_OPTION_INVERTED_DEPTH
+    // Rounded here rather than by the store, so the temporal pass can round
+    // a surface's depth alike and compare the two (preserving binary16
+    // subnormals across Vulkan/Metal/DX12).
+    Output.ResolvedDepth = RoundToBinary16(Output.ResolvedDepth);
+#endif
+    textureStore(g_OutputResolvedRadiance, PixelCoord, Output.ResolvedRadiance);
+    textureStore(g_OutputResolvedVarianceDepth, PixelCoord, vec4<f32>(Output.VarianceAndSourceDisagreement, Output.ResolvedDepth, 0.0));
 }

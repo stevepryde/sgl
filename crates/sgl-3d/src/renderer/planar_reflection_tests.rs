@@ -1068,16 +1068,19 @@ fn the_planar_method_holds_a_result_only_without_a_screen_space_method() {
 // 2 m ahead over the mirror's right half and the sky beside it (texels 34
 // to 49). The oracle is each method's own contract: it traces a surface
 // whose traced lobe's perceptual roughness is below its cutoff, and never
-// one of roughness 1 (R-6, R-25). So, read from what each method traces
-// from: while the view shows the reflector, its bare surface is roughness
-// 1 and with planar reflections off its own, under the cutoff; the
-// receiver's lobe, over the mirror and beside it, and the sky are the same
-// in both. And, read from the method's own result: the bare mirror holds
+// one of roughness 1 (R-6, R-25) or, for Crystal, a negative one (DFX-71).
+// So, read from what each method traces from: while the view shows the
+// reflector, its bare surface has that roughness and with planar
+// reflections off its own, under the cutoff; the receiver's lobe, over the
+// mirror and beside it, and the sky are the same in both. And, read from the method's own result: the bare mirror holds
 // the picture at confidence 1 while it shows and the method's miss
 // without; under the receiver it never holds a picture.
 #[test]
 fn a_screen_space_method_leaves_a_reflectors_surface_untraced() {
-    for method in [ReflectionMethod::Crystal, ReflectionMethod::Velvet] {
+    for (method, untraced) in [
+        (ReflectionMethod::Crystal, -1.),
+        (ReflectionMethod::Velvet, 1.),
+    ] {
         let Some((device, queue)) = test_support::device() else {
             return;
         };
@@ -1114,7 +1117,10 @@ fn a_screen_space_method_leaves_a_reflectors_surface_untraced() {
         let (shown, shown_result) = stage.method();
         stage.frame(false, PlanarReflections::Off);
         let (plain, plain_result) = stage.method();
-        assert_eq!(shown[bare], 1., "{method:?}: the mirror while it shows");
+        assert_eq!(
+            shown[bare], untraced,
+            "{method:?}: the mirror while it shows"
+        );
         assert!(
             plain[bare] < 0.2,
             "{method:?}: the mirror without its picture: {}",

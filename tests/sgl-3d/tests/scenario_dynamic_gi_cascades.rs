@@ -278,11 +278,11 @@ fn an_opaque_divider_between_cascades_leaks_nothing() {
 }
 
 /// The deferred light's largest relative departure from inline sampling
-/// the parity test allows: three roundings to half precision, each of at
-/// most one part in 1024, lie between them (the response the deferring
-/// view's G-buffer stores in place of its ambient light, and each view's
-/// completed scene), and nothing else.
-const PARITY: f32 = 3. / 1024.;
+/// the parity test allows: the deferring view stores its response in
+/// `AMBIENT` (`Rg11b10Ufloat`, up to 1 ULP = 1/32 on B, 1/64 on R/G; D-195),
+/// plus two half-precision roundings (each <= 1/1024) on each view's
+/// completed scene, and nothing else.
+const PARITY: f32 = 1. / 32. + 2. / 1024.;
 
 /// Plausible defect: the deferred dynamic GI light lights a surface
 /// otherwise than its own fragment would: the cascades sampled at another

@@ -203,7 +203,7 @@ impl AmbientOcclusion {
         self.temporal.settle(finished);
     }
     /// The visibility the last resolved frame accumulated.
-    pub(crate) fn output(&self) -> Option<crate::view::targets::AmbientVisibility<'_>> {
+    pub(crate) fn output(&self) -> Option<&wgpu::TextureView> {
         self.temporal.output()
     }
     /// The bytes the stage's own targets take a render pixel, apart from the

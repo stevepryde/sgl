@@ -147,6 +147,8 @@ pub(super) fn begin_view(
         depth_of_field.forget_inputs();
         motion_blur.forget_inputs();
     }
+    // The effects read the last finished frame's depth.
+    targets.begin_depth(device, post_fx.is_some());
     if let Some(post_fx) = post_fx.as_mut()
         && !crystal
     {
@@ -520,7 +522,7 @@ pub(super) fn finish_view(
             queue,
             ctx.encoder,
             targets,
-            (ctx.surface, &covered),
+            (receivers, &covered),
             sizes.render,
             glam::Mat4::from_cols_array_2d(&camera.view),
             glam::Mat4::from_cols_array_2d(&camera.proj),

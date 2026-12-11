@@ -187,7 +187,6 @@ fn incident_environment_is_complete_without_doubling_primary() {
                         depth: &depth_view,
                         lookup_tables: &lookup_tables,
                         ambient_occlusion: &visibility,
-                        ambient_occlusion_half: 0,
                         deferred_gi: None,
                         environment: Environment {
                             sky: &sky,

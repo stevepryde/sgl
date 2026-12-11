@@ -1,7 +1,7 @@
 //! A bind group kept across frames while it binds the same resources, which
 //! stages lay out for their own passes. Their resources change only at a
-//! resize, a history swap or a new input, so making their groups every frame
-//! only costs encode time.
+//! resize or a new input, or alternate between two frames' targets, so
+//! making their groups every frame only costs encode time.
 
 /// The `N` entries `parts` yields, on the stack: a group's entries joined
 /// from lists a stage shares between its groups, gathered without
@@ -57,24 +57,84 @@ impl Bound {
     }
 }
 
-/// One bind group of `layout`, remade only when an entry binds a resource
-/// it does not: a reallocated target, the other half of a history pair or
+/// How many uses in a row one of an `Alternating`'s values may have before
+/// it lets go of the other: more than a frame whose inputs alternate uses its
+/// value (twice, in the incident radiance and in the composite), and no more,
+/// so that inputs that stopped alternating are soon released.
+const IDLE_USES: u8 = 3;
+
+/// Up to two values, each kept with the inputs `K` it was made from: what a
+/// frame binds alternates where a target does (the view's depth, which the
+/// next frame reads as its previous one, or a history pair), so the frames
+/// that alternate them make nothing (AR-14). Once one has been used
+/// `IDLE_USES` times running, its inputs no longer alternate and the other
+/// goes, with what it binds.
+pub(crate) struct Alternating<K, V> {
+    /// The value used last comes first.
+    kept: [Option<(K, V)>; 2],
+    /// How many times running the first has been used.
+    uses: u8,
+}
+
+impl<K, V> Default for Alternating<K, V> {
+    fn default() -> Self {
+        Self {
+            kept: [None, None],
+            uses: 0,
+        }
+    }
+}
+
+impl<K, V> Alternating<K, V> {
+    /// The value made from inputs that `made_from` accepts, else the one
+    /// `make` makes from the inputs beside it, in place of the one unused
+    /// for longer.
+    pub fn get(&mut self, made_from: impl Fn(&K) -> bool, make: impl FnOnce() -> (K, V)) -> &V {
+        let holds = |kept: &Option<(K, V)>| kept.as_ref().is_some_and(|(key, _)| made_from(key));
+        if holds(&self.kept[0]) {
+            self.uses = self.uses.saturating_add(1);
+            if self.uses >= IDLE_USES {
+                self.kept[1] = None;
+            }
+        } else {
+            self.kept.swap(0, 1);
+            if !holds(&self.kept[0]) {
+                self.kept[0] = Some(make());
+            }
+            self.uses = 1;
+        }
+        &self.kept[0].as_ref().expect("found or made above").1
+    }
+
+    /// The values it keeps, the one used last first.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub fn kept(&self) -> impl Iterator<Item = &V> {
+        self.kept.iter().flatten().map(|(_, value)| value)
+    }
+
+    /// Lets go of both values and what they were made from.
+    pub fn forget(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// What a group binds: each binding and, for the acceleration structures
+/// among them, their generation.
+type BoundEntries = (Vec<(u32, Bound)>, Option<u64>);
+
+/// A bind group of `layout`, made only when an entry binds a resource that
+/// neither it nor the one it alternates with does: a reallocated target or
 /// another input.
 pub(crate) struct CachedGroup {
     layout: wgpu::BindGroupLayout,
-    bound: Vec<(u32, Bound)>,
-    /// The generation of the acceleration structures `group` binds.
-    structures: Option<u64>,
-    group: Option<wgpu::BindGroup>,
+    groups: Alternating<BoundEntries, wgpu::BindGroup>,
 }
 
 impl CachedGroup {
     pub fn new(layout: wgpu::BindGroupLayout) -> Self {
         Self {
             layout,
-            bound: Vec::new(),
-            structures: None,
-            group: None,
+            groups: Alternating::default(),
         }
     }
 
@@ -83,18 +143,17 @@ impl CachedGroup {
         Self::new(self.layout.clone())
     }
 
-    /// The retained handle, for tests observing actual allocation and invalidation.
+    /// The group used last, for tests observing actual allocation and
+    /// invalidation.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn cached(&self) -> Option<&wgpu::BindGroup> {
-        self.group.as_ref()
+        self.groups.kept().next()
     }
 
     /// Lets go of the group and what it binds, so that they live no longer
     /// than their owners keep them; the next `get` makes the group again.
     pub fn forget(&mut self) {
-        self.bound.clear();
-        self.structures = None;
-        self.group = None;
+        self.groups.forget();
     }
 
     /// The group binding `entries` (binding, resource).
@@ -122,31 +181,77 @@ impl CachedGroup {
         entries: impl Iterator<Item = (u32, wgpu::BindingResource<'a>)> + Clone,
         structures: Option<u64>,
     ) -> &wgpu::BindGroup {
-        let current = self.group.is_some() && self.structures == structures && {
-            let mut bound = self.bound.iter();
-            entries.clone().all(|(binding, resource)| {
-                bound.next().is_some_and(|(bound_binding, bound)| {
-                    *bound_binding == binding && bound.binds(&resource)
-                })
-            }) && bound.next().is_none()
-        };
-        if !current {
-            self.bound.clear();
-            self.bound.extend(
-                entries.clone().map(|(binding, resource)| {
-                    (binding, Bound::new(&resource, structures.is_some()))
-                }),
+        let layout = &self.layout;
+        self.groups.get(
+            |(bound, generation)| {
+                let mut bound = bound.iter();
+                *generation == structures
+                    && entries.clone().all(|(binding, resource)| {
+                        bound.next().is_some_and(|(bound_binding, bound)| {
+                            *bound_binding == binding && bound.binds(&resource)
+                        })
+                    })
+                    && bound.next().is_none()
+            },
+            || {
+                let bound = entries
+                    .clone()
+                    .map(|(binding, resource)| {
+                        (binding, Bound::new(&resource, structures.is_some()))
+                    })
+                    .collect();
+                let entries: Vec<_> = entries
+                    .clone()
+                    .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
+                    .collect();
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout,
+                    entries: &entries,
+                });
+                ((bound, structures), group)
+            },
+        )
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::{Alternating, IDLE_USES};
+
+    /// Two inputs that alternate make two values and no more; once one is
+    /// used alone the other is released, and a third replaces the one
+    /// unused for longer.
+    #[test]
+    fn alternating_inputs_make_two_values_and_release_the_idle_one() {
+        let mut values = Alternating::<u32, u32>::default();
+        let mut made = 0;
+        let mut get = |values: &mut Alternating<u32, u32>, input: u32| {
+            values.get(
+                |bound| *bound == input,
+                || {
+                    made += 1;
+                    (input, made)
+                },
             );
-            self.structures = structures;
-            let entries: Vec<_> = entries
-                .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
-                .collect();
-            self.group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &self.layout,
-                entries: &entries,
-            }));
+            made
+        };
+        assert_eq!(
+            [0, 1, 0, 1, 0, 1].map(|input| get(&mut values, input))[5],
+            2
+        );
+        assert_eq!(get(&mut values, 2), 3);
+        assert_eq!(get(&mut values, 1), 3, "the value used last but one went");
+        assert_eq!(
+            get(&mut values, 0),
+            4,
+            "the value unused for longest stayed"
+        );
+        for _ in 0..IDLE_USES {
+            get(&mut values, 0);
         }
-        self.group.as_ref().unwrap()
+        assert_eq!(values.kept().count(), 1, "an idle value is still held");
+        values.forget();
+        assert_eq!(values.kept().count(), 0);
     }
 }

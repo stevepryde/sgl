@@ -83,16 +83,10 @@ pub(crate) fn composition_targets() -> [Option<wgpu::ColorTargetState>; 2] {
 /// degenerate sum; D-178, D-186). `occlusion_bent_normal` and
 /// `specular_occlusion_bent` (shading/occlusion.wgsl) read it
 /// decoded. A target the stage did not write holds `AMBIENT_VISIBILITY_OPEN`.
-/// It is the half its history pair wrote this frame, which no copy repeats,
-/// so `half` names it and a reader keeps a bind group a half.
+/// It is the half its history pair wrote this frame, which no copy repeats.
 pub(crate) const AMBIENT_VISIBILITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 /// The ambient visibility word of full visibility and no bent normal.
 pub(crate) const AMBIENT_VISIBILITY_OPEN: u32 = 0x0080_ffff;
-#[derive(Clone, Copy)]
-pub(crate) struct AmbientVisibility<'a> {
-    pub view: &'a wgpu::TextureView,
-    pub half: usize,
-}
 
 /// The targets opaque writes and later stages read, at the render size.
 pub(crate) struct SharedTargets {
@@ -105,7 +99,14 @@ pub(crate) struct SharedTargets {
     pub ambient: wgpu::TextureView,
     /// RG32U at the render size while `layout.source_id`, else 1×1.
     pub source_id: wgpu::TextureView,
+    /// This frame's opaque depth. Where the view keeps its depth history it
+    /// changes places with `previous_depth` after each finished frame
+    /// (`begin_depth`).
     pub depth: wgpu::TextureView,
+    previous_depth: Option<wgpu::TextureView>,
+    /// Whether the frame that wrote `depth` is finished and no frame has
+    /// begun since (`finish_depth`).
+    depth_finished: bool,
     /// RGBA16F: signed octahedral world-space base normal in RG and coat normal in BA.
     pub normal: wgpu::TextureView,
     /// RG8 (`MATERIAL_BASE`) while `!layout.coated`, else RGBA8
@@ -141,8 +142,10 @@ pub(crate) struct SharedTargets {
 /// the receiver pass draws, at the render size.
 pub(crate) struct SurfaceTargets {
     /// The surface depth: a copy of the opaque depth with the receivers
-    /// drawn over it, the nearest winning.
+    /// drawn over it, the nearest winning. It changes places with
+    /// `previous_depth` as the opaque depth does with its own.
     pub depth: wgpu::TextureView,
+    previous_depth: Option<wgpu::TextureView>,
     /// RGBA16F: the receiver layer, the traced lobe's normal and perceptual
     /// roughness at the pixels a receiver covers (shading/gbuffer.wgsl).
     pub receivers: wgpu::TextureView,
@@ -152,6 +155,7 @@ impl SurfaceTargets {
     fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
         Self {
             depth: target(device, "surface depth", size, gbuffer::DEPTH),
+            previous_depth: None,
             receivers: target(device, "receiver layer", size, gbuffer::RECEIVER),
         }
     }
@@ -221,6 +225,8 @@ impl SharedTargets {
                 gbuffer::SOURCE_ID,
             ),
             depth,
+            previous_depth: None,
+            depth_finished: false,
             normal: gbuffer_target("stable world normals", gbuffer::NORMAL),
             material: gbuffer_target(
                 "stable coat and base roughness, coat strength and F90",
@@ -346,6 +352,67 @@ impl SharedTargets {
             let size = self.depth.texture().size();
             self.surface = Some(SurfaceTargets::new(device, [size.width, size.height]));
         }
+    }
+
+    /// The frame that wrote the depths is finished: the next one's
+    /// `begin_depth` makes them its previous ones.
+    pub fn finish_depth(&mut self) {
+        self.depth_finished = true;
+    }
+
+    /// Before a frame writes its depths: where the view's effects compare
+    /// the last finished frame's with them (`keep`), the finished depths
+    /// become the previous ones and this frame writes over those of the
+    /// frame before, so no depth is copied. A frame rendered again, or
+    /// planned, writes over its own last try and keeps its previous depths.
+    /// Otherwise the view holds one depth and no previous one.
+    pub fn begin_depth(&mut self, device: &wgpu::Device, keep: bool) {
+        let finished = std::mem::take(&mut self.depth_finished);
+        let begin = |depth: &mut wgpu::TextureView,
+                     previous: &mut Option<wgpu::TextureView>,
+                     label: &str| {
+            if !keep {
+                *previous = None;
+                return;
+            }
+            let size = depth.texture().size();
+            let previous = previous.get_or_insert_with(|| {
+                target(device, label, [size.width, size.height], gbuffer::DEPTH)
+            });
+            if finished {
+                std::mem::swap(depth, previous);
+            }
+        };
+        begin(&mut self.depth, &mut self.previous_depth, "stable depth");
+        if let Some(surface) = &mut self.surface {
+            begin(
+                &mut surface.depth,
+                &mut surface.previous_depth,
+                "surface depth",
+            );
+        }
+    }
+
+    /// The last finished frame's depth: its surface's where its receivers
+    /// `drew` one (`surface`), else the opaque one's.
+    ///
+    /// # Panics
+    ///
+    /// Where the frame's `begin_depth` keeps no history.
+    pub fn previous_depth(&self, drew: bool) -> &wgpu::TextureView {
+        self.surface
+            .as_ref()
+            .filter(|_| drew)
+            .and_then(|surface| surface.previous_depth.as_ref())
+            .or(self.previous_depth.as_ref())
+            .expect("`begin_depth` keeps the previous depth")
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub fn holds_no_previous_depth(&self) -> bool {
+        let surface = self.surface.as_ref();
+        self.previous_depth.is_none()
+            && surface.is_none_or(|surface| surface.previous_depth.is_none())
     }
 
     /// The surface of a frame: its own targets' when the receiver pass

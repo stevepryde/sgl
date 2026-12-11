@@ -773,12 +773,13 @@ a fragment the depth test later hides costs no sample
 ([D-169](../decisions.md)), and no pass or target lies between the sample
 and its use ([D-178](../decisions.md)). Its program composes one of two providers
 (`stages/reflections/source_gi.wgsl`, whose group 1 binds the frame
-uniform, the probes, the baked sampler, the deferred diagnostic/sky outputs,
-and the `irradiance_volume` 3D texture at binding 5, and `source_gi_none.wgsl`), so
-a view that defers nothing binds none of them. Composition, which occludes
-the traced lobe's sky specular by the sky visibility, reads the deferred
-pixels' from an `R32Float` target completion writes only while a method's
-result is composed; `DiagnosticTarget::DynamicGiLight` is a target
+uniform, the probes, the baked sampler, the deferred diagnostic output,
+and the `irradiance_volume` 3D texture at binding 4, and `source_gi_none.wgsl`), so
+a view that defers nothing binds none of them. Completion writes the
+traced lobe's fogged environment fallback (including sky-visibility
+occlusion) into an `Rgba16Float` `traced_fallback` target only while a
+method's result is composed, so composition reads that fallback directly
+without re-evaluating probes, sky, AO, or fog; `DiagnosticTarget::DynamicGiLight` is a target
 completion writes only under `Diagnostics::capture_dynamic_gi_light`. The
 sample finds every probe's weight before it fetches any irradiance and
 fetches none for a probe whose weight is under 10⁻⁵ of the cell's. Every other receiver samples inline in

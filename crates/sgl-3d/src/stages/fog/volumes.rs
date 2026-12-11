@@ -6,6 +6,7 @@
 //! groups over them.
 use super::FORMAT;
 use super::layouts::{BOUNDS_FORMAT, Layouts};
+use crate::view::cached_group::Alternating;
 use crate::view::history::HistoryFrame;
 
 /// The volumes of one froxel size.
@@ -37,7 +38,7 @@ pub(super) struct Volumes {
     pub bounds: [wgpu::TextureView; 2],
     /// The bounds' groups over the opaque depth they bind, until that is
     /// replaced: the reach's, then the spread into `bounds[i]`.
-    bound: Option<(wgpu::TextureView, wgpu::BindGroup, [wgpu::BindGroup; 2])>,
+    bound: Alternating<wgpu::TextureView, (wgpu::BindGroup, [wgpu::BindGroup; 2])>,
     /// Injection into `scattering[i]` from the other, with the scene's fog
     /// volume buffer and the reached froxels' buffer they bind, until either
     /// is replaced.
@@ -85,7 +86,7 @@ impl Volumes {
             integrated,
             reach: columns(device, "fog column reach", size),
             bounds,
-            bound: None,
+            bound: Alternating::default(),
             inject: None,
             integrate: None,
             filter,
@@ -187,7 +188,8 @@ impl Volumes {
         uniform: &wgpu::Buffer,
         depth: &wgpu::TextureView,
     ) -> (&wgpu::BindGroup, &[wgpu::BindGroup; 2]) {
-        if self.bound.as_ref().is_none_or(|(bound, ..)| bound != depth) {
+        let (volume_reach, bounds) = (&self.reach, &self.bounds);
+        let make = || {
             let group = |label, layout, entries: [(u32, &wgpu::TextureView); 2]| {
                 let [from, into] = entries.map(|(binding, texture)| wgpu::BindGroupEntry {
                     binding,
@@ -209,25 +211,25 @@ impl Volumes {
             let reach = group(
                 "volumetric fog column reach",
                 &layouts.reach,
-                [(14, depth), (15, &self.reach)],
+                [(14, depth), (15, volume_reach)],
             );
             let spread = [0, 1].map(|index| {
                 group(
                     "volumetric fog column bounds",
                     &layouts.spread,
-                    [(16, &self.reach), (17, &self.bounds[index])],
+                    [(16, volume_reach), (17, &bounds[index])],
                 )
             });
-            self.bound = Some((depth.clone(), reach, spread));
-        }
-        let (_, reach, spread) = self.bound.as_ref().unwrap();
+            (depth.clone(), (reach, spread))
+        };
+        let (reach, spread) = self.bound.get(|bound| bound == depth, make);
         (reach, spread)
     }
 
     /// Lets go of the groups that bind the view's depth, which its resize
     /// replaced; the next frame the fog runs in makes them again.
     pub fn forget_inputs(&mut self) {
-        self.bound = None;
+        self.bound.forget();
     }
 }
 

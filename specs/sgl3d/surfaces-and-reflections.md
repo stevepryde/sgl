@@ -317,15 +317,19 @@ nothing. Captures, ray hits and blended surfaces have no ambient
 occlusion: `shade_lit` occludes their ambient light and environment
 specular by their material's occlusion alone. Where the irradiance volume or the dynamic GI volume lights a surface, its sky
 visibility multiplies the non-directional visibility that specular occlusion
-takes on the sky's share alone, in completion, composition and lit shading's
+takes on the sky's share alone, in completion's and lit shading's
 environment specular alike, so captures and ray hits take the sky's
 visibility alone
 ([Irradiance volume](../sgl3d-architecture.md#designs-that-span-stages)). A
 screen-space method traces the surface ([Surface](shared-contracts.md)),
 converted at its adapter, and returns premultiplied radiance and
 confidence ([D-17](../decisions.md)); world-space rays, from the opaque
-surfaces, fill its misses and skip pixels under a receiver; one
-composition adds the opaque lobes, and under a receiver gives the opaque
+surfaces, fill its misses and skip pixels under a receiver. Completion,
+which evaluates every lobe's environment and probe specular for the
+incident radiance, keeps the traced lobe's on its own at each pixel a
+method may trace, fogged, with the fog's transmittance beside it; one
+composition adds the opaque lobes over it, evaluating no probe, sky,
+occlusion or fog again, and under a receiver gives the opaque
 lobe its fallback alone, since the result there is the receiver's.
 World-ray accumulation keeps no history at a pixel under a receiver,
 whose motion is the receiver's, so the opaque surface a receiver
@@ -348,8 +352,8 @@ traced, the method's cutoff test and fade, and the formula response ×
 (reflected × fade + fallback × (1 − confidence × fade)) have one owner,
 `shading/specular_lobes.wgsl`, and their occlusion another,
 `shading/occlusion.wgsl`,
-which completion and composition, lit shading (probe captures, ray hits
-and blended surfaces) and the G-buffer's traced normal and roughness call.
+which completion, composition (the first alone), lit shading (probe
+captures, ray hits and blended surfaces) and the G-buffer's traced normal and roughness call.
 A screen-space method's cutoff has one owner, which its trace, its
 temporal pass and composition read.
 Every lobe's response takes the reflectance at grazing incidence (F90)
@@ -438,7 +442,7 @@ A planar reflector's picture is a third method
 (`stages/reflections/planar`), in the frames the view shows a reflector
 ([Frame](frame-stages.md), "Planar reflections"), in two steps about the
 screen-space method and before world-space rays ([D-128](../decisions.md)).
-Before the screen-space method's inputs are converted, one pass draws the
+Before the screen-space method's inputs are made, one pass draws the
 camera's opaque sets of the materials that name each reflector the view
 shows again, at the surface depth, tested equal, into the view's planar
 coverage mask (`GeometryPass::PlanarCoverage`, one more fragment entry of
@@ -449,8 +453,9 @@ blended receiver over a reflector included; a draw's fragments write 1
 and its blend constant scales that to the place, so every reflector
 shares one pipeline. `shading::planar_coverage` owns the mask's format,
 its encoding and its one WGSL reader. Each screen-space method's adapter
-reads the mask and hands its method a covered pixel at roughness 1, which
-neither traces (`post_fx_inputs.wgsl`, `godot_reflections_inputs.wgsl`):
+reads the mask and hands its method a covered pixel at a roughness it does
+not trace, negative for Crystal and 1 for Velvet
+(`post_fx/traced_inputs.wgsl`, `godot_reflections_inputs.wgsl`):
 the picture is that pixel's reflection. A view that shows no reflector
 lends the adapters a 1×1 mask of zero. After the screen-space method, one
 pass draws each reflector's bounds on screen over that method's own

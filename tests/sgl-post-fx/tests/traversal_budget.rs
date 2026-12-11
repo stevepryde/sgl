@@ -28,10 +28,11 @@ fn rays_that_run_out_of_lookups_miss() {
             ("SSR_OPTION_INVERTED_DEPTH", "0"),
             ("SSR_OPTION_PREVIOUS_FRAME", "0"),
             ("SSR_OPTION_HALF_RESOLUTION", "0"),
+            ("SSR_TILE_SIZE", "8"),
         ],
     );
     source.push_str(r#"
-@group(0) @binding(8) var<storage, read_write> results: array<vec4<f32>>;
+@group(0) @binding(20) var<storage, read_write> results: array<vec4<f32>>;
 @compute @workgroup_size(1)
 fn regression(@builtin(global_invocation_id) id: vec3<u32>) {
     let origin = vec3<f32>(select(0.25, 0.999, id.x == 5u), 0.5, 0.5);
@@ -157,7 +158,7 @@ fn regression(@builtin(global_invocation_id) id: vec3<u32>) {
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
-    let entries = [0, 1, 2, 3, 7, 8].map(|binding| wgpu::BindGroupLayoutEntry {
+    let entries = [0, 1, 2, 3, 7, 20].map(|binding| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
         count: None,
@@ -167,7 +168,7 @@ fn regression(@builtin(global_invocation_id) id: vec3<u32>) {
                 has_dynamic_offset: false,
                 min_binding_size: None,
             },
-            8 => wgpu::BindingType::Buffer {
+            20 => wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { read_only: false },
                 has_dynamic_offset: false,
                 min_binding_size: None,
@@ -222,7 +223,7 @@ fn regression(@builtin(global_invocation_id) id: vec3<u32>) {
                 resource: wgpu::BindingResource::TextureView(&depth),
             },
             wgpu::BindGroupEntry {
-                binding: 8,
+                binding: 20,
                 resource: output.as_entire_binding(),
             },
         ],

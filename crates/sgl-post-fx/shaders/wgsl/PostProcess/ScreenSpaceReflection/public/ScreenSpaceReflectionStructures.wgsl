@@ -96,6 +96,15 @@ struct ScreenSpaceReflectionAttribs
 
     // The parameter is responsible for adjusting the intensity of SSR with time
     AlphaInterpolation: f32,
+
+    // PROVENANCE.md DFX-71: how far the effect's far plane lies from the depth buffer's own far
+    // plane (0 reversed, 1 conventional), in device depth of the current camera
+    FarPlaneDepth: f32,
+
+    Padding0: f32,
+
+    // PROVENANCE.md DFX-71: the factor of the motion vectors' XY that makes them NDC motion
+    MotionScale: vec2<f32>,
 }
 
 // PROVENANCE.md DFX-70: the mips of the depth hierarchy, its top mip SSR_DEPTH_HIERARCHY_MAX_MIP
@@ -118,7 +127,8 @@ struct SSRConstants
     BilateralSpatialWeights: array<vec4<f32>, 2>,
     // DFX-52: the hierarchy's top mip.
     DepthHierarchyTopMip: u32,
-    Padding0: u32,
+    // DFX-71: Attribs.FarPlaneDepth's plane in the previous camera's device depth.
+    PrevFarPlaneDepth: f32,
     Padding1: u32,
     Padding2: u32,
 }

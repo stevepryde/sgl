@@ -176,6 +176,23 @@ pub struct ScreenSpaceReflectionAttribs {
 
     /// The parameter is responsible for adjusting the intensity of SSR with time
     pub alpha_interpolation: f32,
+
+    /// How far the effect's far plane lies from the depth buffer's own far
+    /// plane (0 with reversed depth, 1 without), in device depth of the
+    /// current camera (PROVENANCE.md DFX-71). What lies on or beyond it is
+    /// background, which neither reflects nor is reflected. 0, the default,
+    /// is the depth buffer's own far plane; a projection without one, such
+    /// as SGL3D's infinite reversed-Z, gives near / far for a plane at `far`.
+    pub far_plane_depth: f32,
+
+    pub padding0: f32,
+
+    /// The factor of the motion vectors' XY that makes them NDC motion
+    /// (current − previous), as
+    /// [`TemporalAntiAliasingAttribs::motion_scale`] (PROVENANCE.md DFX-71):
+    /// `[1, 1]` (the default) for NDC motion, `[2, -2]` for UV motion
+    /// (+y down), such as SGL3D's G-buffer.
+    pub motion_scale: [f32; 2],
 }
 
 impl Default for ScreenSpaceReflectionAttribs {
@@ -193,6 +210,9 @@ impl Default for ScreenSpaceReflectionAttribs {
             temporal_variance_stability_factor: 0.9,
             bilateral_cleanup_spatial_sigma_factor: 0.9,
             alpha_interpolation: 1.0,
+            far_plane_depth: 0.0,
+            padding0: 0.0,
+            motion_scale: [1.0, 1.0],
         }
     }
 }

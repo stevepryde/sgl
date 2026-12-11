@@ -16,34 +16,34 @@
 #include "BasicStructures.fxh"
 #include "PBR_Common.fxh"
 #include "SSR_Common.fxh"
-#include "FullScreenTriangleVSOutput.fxh"
+#include "SSR_TileLists.fxh"
 
 #include "SSR_Reprojection.fxh"
 
-// cbuffer cbScreenSpaceReflectionAttribs, with the hierarchy's mip sizes (DFX-70).
-@group(0) @binding(1) var<uniform> g_SSR: SSRConstants;
-
-struct PSOutput
+struct TracedRay
 {
-    @location(0) Specular:     vec4<f32>,
-    @location(1) DirectionPDF: vec4<f32>,
-    @location(2) SourceMotionDisagreement: f32,
+    Specular:     vec4<f32>,
+    DirectionPDF: vec4<f32>,
+    SourceMotionDisagreement: f32,
 }
 
 @group(0) @binding(2) var g_TextureRadiance: texture_2d<f32>;
 @group(0) @binding(3) var g_TextureNormal: texture_2d<f32>;
-@group(0) @binding(4) var g_TextureRoughness: texture_2d<f32>;
+// PROVENANCE.md DFX-62, DFX-72: the full-resolution roughness and eligibility mask, which chooses
+// the pixels traced and, at half resolution, each block's.
+@group(0) @binding(4) var g_TextureMask: texture_2d<f32>;
 @group(0) @binding(5) var g_TextureMotion: texture_2d<f32>;
 
 @group(0) @binding(6) var g_TextureBlueNoise: texture_2d<f32>;
 @group(0) @binding(7) var g_TextureDepthHierarchy: texture_2d<f32>;
 // PROVENANCE.md DFX-65: the caller's previous depth buffer, a depth texture.
 @group(0) @binding(9) var g_TexturePreviousDepth: texture_depth_2d;
-#if SSR_OPTION_HALF_RESOLUTION
-// PROVENANCE.md DFX-62: the full-resolution eligibility mask, which chooses
-// each block's traced pixel.
-@group(0) @binding(8) var g_TextureMask: texture_depth_2d;
-#endif
+// PROVENANCE.md DFX-73: the tiles of rays that hold a pixel to trace.
+@group(0) @binding(8) var<storage, read> g_TileList: TileList;
+
+@group(0) @binding(10) var g_OutputRadiance: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(11) var g_OutputRayDirectionPDF: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(12) var g_OutputSourceMotionDisagreement: texture_storage_2d<r32float, write>;
 
 // PROVENANCE.md DFX-54: a mip's cells are its texels, max(1, size >> mip) a side, as Godot's
 // compute_cell_count counts them, not size / 2^mip, which addresses past the last texel.
@@ -58,9 +58,10 @@ fn LoadRandomVector2D(PixelCoord: vec2<i32>) -> vec2<f32>
     return HlslLoad(g_TextureBlueNoise, PixelCoord & vec2<i32>(127), 0).xy;
 }
 
-fn LoadRoughness(PixelCoord: vec2<i32>) -> f32
+// The roughness (R) and eligibility (G) of a pixel.
+fn LoadMask(PixelCoord: vec2<i32>) -> vec4<f32>
 {
-    return HlslLoad(g_TextureRoughness, PixelCoord, 0).x;
+    return HlslLoad(g_TextureMask, PixelCoord, 0);
 }
 
 fn LoadNormalWS(PixelCoord: vec2<i32>) -> vec3<f32>
@@ -76,7 +77,7 @@ fn LoadDepthHierarchy(PixelCoord: vec2<i32>, MipLevel: i32) -> f32
 #if SSR_OPTION_PREVIOUS_FRAME
 fn LoadMotion(PixelCoord: vec2<i32>) -> vec2<f32>
 {
-    return HlslLoad(g_TextureMotion, PixelCoord, 0).xy * F3NDC_XYZ_TO_UVD_SCALE.xy;
+    return NdcMotion(HlslLoad(g_TextureMotion, PixelCoord, 0)).xy * F3NDC_XYZ_TO_UVD_SCALE.xy;
 }
 #endif
 
@@ -162,6 +163,8 @@ fn AdvanceRay(Origin: vec3<f32>,
 
 // DFX-18: whether a ray at the most detailed mip is behind the depth surface by at least the depth
 // buffer thickness, the distance at which ValidateHit's confidence reaches zero.
+// DFX-72: both points lie on the view ray through the screen position, so their distance is that of
+// their camera Z times the ray's length at camera Z 1 (ScreenXYDepthToViewSpace's X and Y there).
 fn IsBehindSurfaceThickness(Position: vec3<f32>, SurfaceDepth: f32) -> bool
 {
 #if SSR_OPTION_INVERTED_DEPTH
@@ -169,12 +172,15 @@ fn IsBehindSurfaceThickness(Position: vec3<f32>, SurfaceDepth: f32) -> bool
 #else
     let BelowSurface = Position.z > SurfaceDepth;
 #endif
-    if (!BelowSurface || IsBackground(SurfaceDepth)) {
+    if (!BelowSurface || IsCurrentBackground(SurfaceDepth)) {
         return false;
     }
-    let SurfaceVS = ScreenXYDepthToViewSpace(vec3<f32>(Position.xy, SurfaceDepth), cbCameraAttribs.g_CurrCamera.mProj);
-    let RayVS = ScreenXYDepthToViewSpace(Position, cbCameraAttribs.g_CurrCamera.mProj);
-    return distance(SurfaceVS, RayVS) * (1.0 / (SurfaceVS.z + FLT_EPS)) >= g_SSR.Attribs.DepthBufferThickness;
+    let Proj = cbCameraAttribs.g_CurrCamera.mProj;
+    let SurfaceZ = DepthToCameraZ(SurfaceDepth, Proj);
+    let RayZ = DepthToCameraZ(Position.z, Proj);
+    let NDC = TexUVToNormalizedDeviceXY(Position.xy);
+    let ViewRay = vec3<f32>((NDC.x - Proj[2][0]) / Proj[0][0], (NDC.y - Proj[2][1]) / Proj[1][1], 1.0);
+    return abs(RayZ - SurfaceZ) * length(ViewRay) * (1.0 / (SurfaceZ + FLT_EPS)) >= g_SSR.Attribs.DepthBufferThickness;
 }
 
 // PROVENANCE.md DFX-69: whether a non-background depth cell faces away from the ray
@@ -183,7 +189,7 @@ fn IsBehindSurfaceThickness(Position: vec3<f32>, SurfaceDepth: f32) -> bool
 // continue to the front-facing vertical step behind them instead of falling back to the sky.
 fn IsBackFacingSurface(SurfaceDepth: f32, TexelCoords: vec2<i32>, RayDirectionWS: vec3<f32>) -> bool
 {
-    if (IsBackground(SurfaceDepth)) {
+    if (IsCurrentBackground(SurfaceDepth)) {
         return false;
     }
     return dot(LoadNormalWS(TexelCoords), RayDirectionWS) > 0.0;
@@ -234,7 +240,7 @@ fn HierarchicalRaymarch(Origin: vec3<f32>, Direction: vec3<f32>, RayDirectionWS:
         // DFX-26: stop at the far plane, where a ray can only miss, as AMD's
         // hybrid traversal does, instead of descending every mip there.
         // DFX-61: here a ray that a cell-boundary step carried to or past it.
-        if (IsBackground(Position.z)) {
+        if (IsCurrentBackground(Position.z)) {
             break;
         }
         // DFX-54: as Godot does, per lookup; nearly every lookup changes the mip. DFX-70: read,
@@ -263,7 +269,7 @@ fn HierarchicalRaymarch(Origin: vec3<f32>, Direction: vec3<f32>, RayDirectionWS:
         // DFX-61: a cell that holds only background is the far plane; a ray stopped at it rather
         // than at the cell's edge reached the plane (DFX-26). Its depth there is the far plane's
         // up to rounding, which DFX-48 must read as background.
-        if (!SkippedTile && IsBackground(SurfaceDepth)) {
+        if (!SkippedTile && IsCurrentBackground(SurfaceDepth)) {
             Position.z = DepthFarPlane;
             break;
         }
@@ -330,7 +336,7 @@ fn ValidateHit(Hit: vec3<f32>, ScreenCoordUV: vec2<f32>, ReceiverNormalWS: vec3<
     let SurfaceDepth = LoadDepthHierarchy(TexelCoords, 0);
     *SurfaceDepthOut = SurfaceDepth;
 
-    if (IsBackground(SurfaceDepth)) {
+    if (IsCurrentBackground(SurfaceDepth)) {
         return 0.0;
     }
 
@@ -409,12 +415,9 @@ fn SampleReflectionVector(View: vec3<f32>, Normal: vec3<f32>, Roughness: f32, Pi
 }
 
 // The zero radiance and ray the pass writes where it does not trace.
-fn Miss() -> PSOutput
+fn Miss() -> TracedRay
 {
-    var Output: PSOutput;
-    Output.Specular = vec4<f32>(0.0);
-    Output.DirectionPDF = vec4<f32>(0.0);
-    return Output;
+    return TracedRay(vec4<f32>(0.0), vec4<f32>(0.0), 0.0);
 }
 
 #if SSR_OPTION_HALF_RESOLUTION
@@ -432,12 +435,12 @@ fn SelectReflectiveHalfResolutionPixel(Block: vec2<f32>) -> vec2<f32>
     for (var Offset = 0u; Offset < SSR_HALF_RESOLUTION_QUAD_PIXELS; Offset++) {
         let Position = HalfResolutionPosition(Block, (Preferred + Offset) & 3u);
         let Pixel = vec2<i32>(Position);
-        if (IsMaskedReflectionSample(HlslLoadDepth(g_TextureMask, Pixel, 0))) {
+        if (IsMaskedReflectionSample(LoadMask(Pixel))) {
             return Position;
         }
     }
-    // The odd-size conservative mask can include a neighboring partial block.
-    // If this quad has no eligible pixel, the intersection reports a miss.
+    // A listed tile holds quads without an eligible pixel, for which the
+    // intersection reports a miss.
     return HalfResolutionPosition(Block, Preferred);
 }
 #endif
@@ -451,7 +454,7 @@ fn SourceHistoryWeight(Pixel: vec2<i32>, SourceDepth: f32, ReceiverWS: vec3<f32>
     let Prev = cbCameraAttribs.g_PrevCamera;
     let Center = vec2<f32>(Pixel) + 0.5;
     let SourceWS = InvProjectPosition(vec3<f32>(Center * Curr.f4ViewportSize.zw, SourceDepth), Curr.mViewProjInv);
-    let Motion = HlslLoad(g_TextureMotion, Pixel, 0);
+    let Motion = NdcMotion(HlslLoad(g_TextureMotion, Pixel, 0));
     let OldPixel = PreviousMotionPixel(Center, Motion.xy);
     if (!IsInsideScreen_f2(OldPixel, Prev.f4ViewportSize.xy)) { return 0.0; }
     // W certifies depth motion only. Retain measured XY and fall back to the
@@ -466,18 +469,18 @@ fn SourceHistoryWeight(Pixel: vec2<i32>, SourceDepth: f32, ReceiverWS: vec3<f32>
     return VirtualImageOverlap(ImageWS, reflect(OldSourceWS - SourceWS, Normal), vec2<f32>(0.0));
 }
 
-@fragment
-fn ComputeIntersectionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
+// Traces the ray of texel `Ray` of the ray textures.
+fn TraceRay(Ray: vec2<i32>) -> TracedRay
 {
 #if SSR_OPTION_HALF_RESOLUTION
-    let Position = SelectReflectiveHalfResolutionPixel(VSOut.f4PixelPos.xy);
-    let Pixel = vec2<i32>(Position);
-    if (!IsMaskedReflectionSample(HlslLoadDepth(g_TextureMask, Pixel, 0))) {
+    let Position = SelectReflectiveHalfResolutionPixel(vec2<f32>(Ray) + 0.5);
+#else
+    let Position = vec2<f32>(Ray) + 0.5;
+#endif
+    let Mask = LoadMask(vec2<i32>(Position));
+    if (!IsMaskedReflectionSample(Mask)) {
         return Miss();
     }
-#else
-    let Position = VSOut.f4PixelPos.xy;
-#endif
 
     let ScreenCoordUV = Position * cbCameraAttribs.g_CurrCamera.f4ViewportSize.zw;
     let NormalWS = LoadNormalWS(vec2<i32>(Position));
@@ -487,7 +490,7 @@ fn ComputeIntersectionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
         return Miss();
     }
     let NormalVS = (cbCameraAttribs.g_CurrCamera.mView * vec4<f32>(NormalWS, 0.0)).xyz;
-    let Roughness = LoadRoughness(vec2<i32>(Position));
+    let Roughness = Mask.r;
 
     let IsMirror = IsMirrorReflection(Roughness);
     let MostDetailedMip = select(i32(g_SSR.Attribs.MostDetailedMip), 0, IsMirror);
@@ -496,7 +499,7 @@ fn ComputeIntersectionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let RayOriginSS = vec3<f32>(ScreenCoordUV, LoadDepthHierarchy(vec2<i32>(ScreenCoordUV * MipResolution), MostDetailedMip));
     let RayOriginVS = ScreenXYDepthToViewSpace(RayOriginSS, cbCameraAttribs.g_CurrCamera.mProj);
 
-    let RayDirectionVS = SampleReflectionVector(-normalize(RayOriginVS), NormalVS, Roughness, vec2<i32>(VSOut.f4PixelPos.xy));
+    let RayDirectionVS = SampleReflectionVector(-normalize(RayOriginVS), NormalVS, Roughness, Ray);
     let RayDirectionSS = ProjectDirection(RayOriginVS, RayDirectionVS.xyz, RayOriginSS, cbCameraAttribs.g_CurrCamera.mProj, cbCameraAttribs.g_CurrCamera.fNearPlaneZ);
     let RayDirectionWS = (cbCameraAttribs.g_CurrCamera.mViewInv * vec4<f32>(RayDirectionVS.xyz, 0.0)).xyz;
 
@@ -504,20 +507,27 @@ fn ComputeIntersectionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let SurfaceHitSS = HierarchicalRaymarch(RayOriginSS, RayDirectionSS, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, MostDetailedMip, g_SSR.Attribs.MaxTraversalIntersections, &ValidHit);
     let SurfaceHitVS = ScreenXYDepthToViewSpace(SurfaceHitSS, cbCameraAttribs.g_CurrCamera.mProj);
 
+    var SourceDepth = 0.0;
+    var Confidence = 0.0;
+    var ReflectionRadiance = vec3<f32>(0.0, 0.0, 0.0);
+    if (ValidHit) {
 #if SSR_OPTION_PREVIOUS_FRAME
-    let Motion = LoadMotion(vec2<i32>(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy * SurfaceHitSS.xy));
-    let SurfaceHitSSPrev = SurfaceHitSS.xy - Motion;
-    var SourceDepth = 0.0;
-    let Confidence = select(0.0, ValidateHit(SurfaceHitSS, SurfaceHitSSPrev, ScreenCoordUV, NormalWS, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, g_SSR.Attribs.DepthBufferThickness, &SourceDepth), ValidHit);
-    let ReflectionRadiance = select(vec3<f32>(0.0, 0.0, 0.0), LoadRadiance(vec2<i32>(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy * SurfaceHitSSPrev)), Confidence > 0.0f);
+        let Motion = LoadMotion(vec2<i32>(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy * SurfaceHitSS.xy));
+        let SurfaceHitSSPrev = SurfaceHitSS.xy - Motion;
+        Confidence = ValidateHit(SurfaceHitSS, SurfaceHitSSPrev, ScreenCoordUV, NormalWS, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, g_SSR.Attribs.DepthBufferThickness, &SourceDepth);
+        if (Confidence > 0.0) {
+            ReflectionRadiance = LoadRadiance(vec2<i32>(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy * SurfaceHitSSPrev));
+        }
 #else
-    var SourceDepth = 0.0;
-    let Confidence = select(0.0, ValidateHit(SurfaceHitSS, ScreenCoordUV, NormalWS, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, g_SSR.Attribs.DepthBufferThickness, &SourceDepth), ValidHit);
-    let ReflectionRadiance = select(vec3<f32>(0.0, 0.0, 0.0), LoadRadiance(vec2<i32>(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy * SurfaceHitSS.xy)), Confidence > 0.0f);
+        Confidence = ValidateHit(SurfaceHitSS, ScreenCoordUV, NormalWS, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, g_SSR.Attribs.DepthBufferThickness, &SourceDepth);
+        if (Confidence > 0.0) {
+            ReflectionRadiance = LoadRadiance(vec2<i32>(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy * SurfaceHitSS.xy));
+        }
 #endif
+    }
 
     //TODO: Try to store inverse RayDirectionWS for more accuracy.
-    var Output: PSOutput;
+    var Output: TracedRay;
     Output.SourceMotionDisagreement = 0.0;
     if (Confidence > 0.0) {
         let SourcePixel = vec2<i32>(SurfaceHitSS.xy * cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy);
@@ -532,9 +542,26 @@ fn ComputeIntersectionPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     // distance is infinite, NaN or finite but meaningless. It is stored HALF_MAX long, as far
     // as RGBA16F holds, along its direction; a longer ray before the plane is clamped to that.
     let RayLength = distance(SurfaceHitVS, RayOriginVS);
-    let StoredLength = select(min(RayLength, HALF_MAX), HALF_MAX, IsBackground(SurfaceHitSS.z));
+    let StoredLength = select(min(RayLength, HALF_MAX), HALF_MAX, IsCurrentBackground(SurfaceHitSS.z));
     // DFX-60: a sharp GGX lobe at grazing incidence exceeds RGBA16F's finite range.
     // Clamp before conversion so reconstruction never divides by an infinite PDF.
     Output.DirectionPDF = vec4<f32>(RayDirectionWS * StoredLength, min(RayDirectionVS.w, HALF_MAX));
     return Output;
+}
+
+// Dispatched over the listed tiles of rays; the mask pass keeps the rays of
+// every other tile zero.
+@compute @workgroup_size(SSR_TILE_SIZE, SSR_TILE_SIZE)
+fn ComputeIntersectionCS(@builtin(workgroup_id) WorkGroup: vec3<u32>,
+                         @builtin(local_invocation_id) Local: vec3<u32>)
+{
+    let Tile = LoadListedTile(WorkGroup);
+    let Ray = Tile.Origin + vec2<i32>(Local.xy);
+    if (!Tile.Active || any(Ray >= vec2<i32>(textureDimensions(g_OutputRadiance)))) {
+        return;
+    }
+    let Output = TraceRay(Ray);
+    textureStore(g_OutputRadiance, Ray, Output.Specular);
+    textureStore(g_OutputRayDirectionPDF, Ray, Output.DirectionPDF);
+    textureStore(g_OutputSourceMotionDisagreement, Ray, vec4<f32>(Output.SourceMotionDisagreement));
 }

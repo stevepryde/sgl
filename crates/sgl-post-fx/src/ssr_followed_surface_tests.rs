@@ -6,8 +6,8 @@
 //! point through the previous camera alone places it the camera's travel
 //! further away.
 use super::temporal_neighborhood_tests::{
-    SIZE, camera, depth, depth_values, device, half, jittered, read_rgba16f, read_scalar,
-    standing_at, texels, texture,
+    SIZE, camera, depth, depth_values, device, half, jittered, list_every_tile, read_floats,
+    read_scalar, resolved_variance_depth, standing_at, texels, texture,
 };
 use super::*;
 use crate::{CameraAttribs, post_fx_context::FrameDesc};
@@ -112,15 +112,8 @@ pub(super) fn followed(
         let resources = ssr.resources.as_mut().unwrap();
         resources.resolved_radiance =
             texels(device, queue, wgpu::TextureFormat::Rgba16Float, &input);
-        resources.resolved_variance =
-            texture(device, queue, wgpu::TextureFormat::R16Float, &half(&[0.25]));
-        resources.resolved_depth = texture(
-            device,
-            queue,
-            wgpu::TextureFormat::R32Float,
-            &device_depth(&current, f.virtual_z).to_le_bytes(),
-        );
-        resources.denoiser_tiles = texture(device, queue, wgpu::TextureFormat::R8Unorm, &[255]);
+        resources.resolved_variance_depth =
+            resolved_variance_depth(device, queue, 0.25, |_| device_depth(&current, f.virtual_z));
         let attribs = ScreenSpaceReflectionAttribs::default();
         let mut render = RenderAttributes {
             device,
@@ -139,13 +132,15 @@ pub(super) fn followed(
         };
         ssr.update_constant_buffer(&render, false);
         ssr.reset_history(&mut render);
-        ssr.compute_stencil_mask_and_extract_roughness(&mut render);
-        ssr.compute_temporal_accumulation(&mut render);
+        ssr.clear_tile_lists(&mut render);
+        ssr.compute_stencil_mask_and_extract_roughness(&mut render, &mut ComputeRun::default());
+        list_every_tile(&ssr, &mut render);
+        ssr.compute_temporal_accumulation(&mut render, &mut ComputeRun::default());
         queue.submit([encoder.finish()]);
         let r = ssr.resources();
         let slot = (index & 1) as usize;
         histories = Some((
-            read_rgba16f(device, queue, &r.radiance_history[slot]),
+            read_floats(device, queue, &r.radiance_history[slot]),
             read_scalar(device, queue, &r.variance_history[slot]),
         ));
     }
@@ -403,17 +398,8 @@ fn a_sloped_glossy_receiver_keeps_its_history_under_raster_jitter() {
                     wgpu::TextureFormat::Rgba16Float,
                     if index == 0 { &pattern0 } else { &pattern1 },
                 );
-                resources.resolved_variance = texture(
-                    &device,
-                    &queue,
-                    wgpu::TextureFormat::R16Float,
-                    &half(&[0.25]),
-                );
-                let depth_bytes: Vec<u8> = curr_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                resources.resolved_depth =
-                    texels(&device, &queue, wgpu::TextureFormat::R32Float, &depth_bytes);
-                resources.denoiser_tiles =
-                    texture(&device, &queue, wgpu::TextureFormat::R8Unorm, &[255]);
+                resources.resolved_variance_depth =
+                    resolved_variance_depth(&device, &queue, 0.25, |pixel| curr_vals[pixel]);
                 let mut render = RenderAttributes {
                     device: &device,
                     queue: &queue,
@@ -431,13 +417,18 @@ fn a_sloped_glossy_receiver_keeps_its_history_under_raster_jitter() {
                 };
                 ssr.update_constant_buffer(&render, false);
                 ssr.reset_history(&mut render);
-                ssr.compute_stencil_mask_and_extract_roughness(&mut render);
-                ssr.compute_temporal_accumulation(&mut render);
+                ssr.clear_tile_lists(&mut render);
+                ssr.compute_stencil_mask_and_extract_roughness(
+                    &mut render,
+                    &mut ComputeRun::default(),
+                );
+                list_every_tile(&ssr, &mut render);
+                ssr.compute_temporal_accumulation(&mut render, &mut ComputeRun::default());
                 queue.submit([encoder.finish()]);
                 if index == 1 {
                     let r = ssr.resources();
                     result = Some((
-                        read_rgba16f(&device, &queue, &r.radiance_history[1]),
+                        read_floats(&device, &queue, &r.radiance_history[1]),
                         read_scalar(&device, &queue, &r.variance_history[1]),
                     ));
                 }

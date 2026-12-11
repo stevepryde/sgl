@@ -10,20 +10,19 @@
 
 #include "ScreenSpaceReflectionStructures.fxh"
 #include "SSR_Common.fxh"
-#include "SSR_DenoiserTiles.fxh"
+#include "SSR_TileLists.fxh"
 #include "BasicStructures.fxh"
-#include "FullScreenTriangleVSOutput.fxh"
 
 #include "SSR_Reprojection.fxh"
 
-// cbuffer cbScreenSpaceReflectionAttribs
-@group(0) @binding(1) var<uniform> g_SSRAttribs: ScreenSpaceReflectionAttribs;
-
 @group(0) @binding(2) var g_TextureMotion: texture_2d<f32>;
-@group(0) @binding(3) var g_TextureHitDepth: texture_2d<f32>;
+// PROVENANCE.md DFX-72: the current variance, the source's motion
+// disagreement and the resolved (hit) depth in R, G and B.
+@group(0) @binding(3) var g_TextureCurrVarianceDepth: texture_2d<f32>;
+// PROVENANCE.md DFX-62, DFX-72: the roughness and eligibility mask.
+@group(0) @binding(4) var g_TextureMask: texture_2d<f32>;
 
 @group(0) @binding(5) var g_TextureCurrRadiance: texture_2d<f32>;
-@group(0) @binding(6) var g_TextureCurrVariance: texture_2d<f32>;
 
 // PROVENANCE.md DFX-65: the caller's previous depth buffer, a depth texture.
 @group(0) @binding(7) var g_TexturePrevDepth: texture_depth_2d;
@@ -32,14 +31,23 @@
 
 // WGSL: g_TexturePrevDepth_sampler is only declared upstream (depth is loaded).
 @group(0) @binding(10) var g_TexturePrevRadiance_sampler: sampler;
-@group(0) @binding(11) var g_TexturePrevVariance_sampler: sampler;
-// PROVENANCE.md DFX-29.
-@group(0) @binding(12) var g_TextureDenoiserTiles: texture_2d<f32>;
+// PROVENANCE.md DFX-29, DFX-73: the tiles the denoiser passes work on.
+@group(0) @binding(12) var<storage, read> g_TileList: TileList;
 // PROVENANCE.md DFX-49: 1 on a frame whose histories were reset (DFX-12).
 @group(0) @binding(13) var<uniform> g_HistoryReset: u32;
 // PROVENANCE.md DFX-63: this frame's depth, which the depth motion starts from.
 @group(0) @binding(14) var g_TextureDepth: texture_depth_2d;
 @group(0) @binding(15) var g_TextureNormal: texture_2d<f32>;
+
+@group(0) @binding(16) var g_OutputRadiance: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(17) var g_OutputVariance: texture_storage_2d<r32float, write>;
+
+// The radiance of a workgroup's tile and of SSR_STATISTIC_RADIUS pixels
+// around it, which ComputePixelStatistic's neighbourhoods reach.
+#define SSR_STATISTIC_RADIUS 1
+const SSR_STATISTIC_SIDE = SSR_TILE_SIZE + 2 * SSR_STATISTIC_RADIUS;
+const SSR_STATISTIC_PIXELS = SSR_STATISTIC_SIDE * SSR_STATISTIC_SIDE;
+var<workgroup> g_CurrRadiance: array<vec4<f32>, SSR_STATISTIC_PIXELS>;
 
 struct ProjectionDesc
 {
@@ -55,10 +63,10 @@ struct PixelStatistic
     StdDev:   vec4<f32>,
 }
 
-struct PSOutput
+struct Accumulation
 {
-    @location(0) Radiance: vec4<f32>,
-    @location(1) Variance: f32,
+    Radiance: vec4<f32>,
+    Variance: f32,
 }
 
 // PROVENANCE.md DFX-63: the surface's own depth in the previous camera's
@@ -90,14 +98,11 @@ fn LoadPrevDepth(PixelCoord: vec2<i32>) -> f32
     return LoadPreviousDepth(g_TexturePrevDepth, PixelCoord);
 }
 
-fn LoadHitDepth(PixelCoord: vec2<i32>) -> f32
+// The current radiance `Offset` pixels from the pixel `Local` of the tile.
+fn LoadCurrRadiance(Local: vec2<i32>, Offset: vec2<i32>) -> vec4<f32>
 {
-    return HlslLoad(g_TextureHitDepth, PixelCoord, 0).x;
-}
-
-fn LoadCurrRadiance(PixelCoord: vec2<i32>) -> vec4<f32>
-{
-    return HlslLoad(g_TextureCurrRadiance, PixelCoord, 0);
+    let Cell = Local + Offset + SSR_STATISTIC_RADIUS;
+    return g_CurrRadiance[Cell.y * SSR_STATISTIC_SIDE + Cell.x];
 }
 
 fn LoadPrevRadiance(PixelCoord: vec2<i32>) -> vec4<f32>
@@ -116,28 +121,31 @@ fn SamplePrevRadianceLinear(PixelCoord: vec2<f32>) -> vec4<f32>
     return textureSampleLevel(g_TexturePrevRadiance, g_TexturePrevRadiance_sampler, Texcoord, 0.0);
 }
 
+// PROVENANCE.md DFX-72: the variance is R32Float, the one-channel float format WebGPU stores to,
+// which it does not filter: the sampler's four clamped texels and weights.
 fn SamplePrevVarianceLinear(PixelCoord: vec2<f32>) -> f32
 {
-    let Texcoord = PixelCoord * cbCameraAttribs.g_CurrCamera.f4ViewportSize.zw;
-    return textureSampleLevel(g_TexturePrevVariance, g_TexturePrevVariance_sampler, Texcoord, 0.0).x;
+    var FetchCoords: vec4<i32>;
+    var Weights: vec4<f32>;
+    GetBilinearSamplingInfoUC(PixelCoord, vec2<i32>(textureDimensions(g_TexturePrevVariance)), &FetchCoords, &Weights);
+    return dot(Weights, vec4<f32>(LoadPrevVariance(FetchCoords.xy), LoadPrevVariance(FetchCoords.zy),
+                                  LoadPrevVariance(FetchCoords.xw), LoadPrevVariance(FetchCoords.zw)));
 }
 
 // TODO: Use normals to compute disocclusion
 // Welford's online algorithm:
 // https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance
-fn ComputePixelStatistic(PixelCoord: vec2<i32>) -> PixelStatistic
+fn ComputePixelStatistic(Local: vec2<i32>) -> PixelStatistic
 {
     var Desc: PixelStatistic;
     var M1 = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     var M2 = vec4<f32>(0.0, 0.0, 0.0, 0.0);
 
-    const StatisticRadius = 1;
-    for (var x = -StatisticRadius; x <= StatisticRadius; x++)
+    for (var x = -SSR_STATISTIC_RADIUS; x <= SSR_STATISTIC_RADIUS; x++)
     {
-        for (var y = -StatisticRadius; y <= StatisticRadius; y++)
+        for (var y = -SSR_STATISTIC_RADIUS; y <= SSR_STATISTIC_RADIUS; y++)
         {
-            let Location = ClampScreenCoord(PixelCoord + vec2<i32>(x, y), vec2<i32>(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy));
-            let SampleColor = HlslLoad(g_TextureCurrRadiance, Location, 0);
+            let SampleColor = LoadCurrRadiance(Local, vec2<i32>(x, y));
 
             M1 += SampleColor;
             M2 += SampleColor * SampleColor;
@@ -282,52 +290,49 @@ fn VirtualPlaneSupport(Position: vec2<f32>, Depth: f32, HitDepth: f32, RasterHit
     let SamplePixel = vec2<i32>(RasterHit);
     let OldDepth = LoadPrevDepth(SamplePixel);
     let N = HlslLoad(g_TextureNormal, vec2<i32>(Position), 0).xyz;
-    if (IsBackground(OldDepth) || !(abs(dot(N, N) - 1.0) <= SSR_NORMAL_LENGTH_SQ_TOLERANCE)) { return 0.0; }
+    if (IsPreviousBackground(OldDepth) || !(abs(dot(N, N) - 1.0) <= SSR_NORMAL_LENGTH_SQ_TOLERANCE)) { return 0.0; }
     let UV = Position * Curr.f4ViewportSize.zw;
     let CurrentWS = InvProjectPosition(vec3<f32>(UV, Depth), Curr.mViewProjInv);
     let OldUV = (vec2<f32>(SamplePixel) + 0.5) * Prev.f4ViewportSize.zw;
     let OldWS = InvProjectPosition(vec3<f32>(OldUV, OldDepth), Prev.mViewProjInv);
     let Normal = normalize(N);
     let Translation = 2.0 * dot(OldWS - CurrentWS, Normal) * Normal;
-    let VirtualWS = InvProjectPosition(vec3<f32>(UV, HitDepth), Curr.mViewProjInv);
-    return VirtualImageOverlap(VirtualWS, Translation, SampleOffset);
+    let HitClip = vec4<f32>(TexUVToNormalizedDeviceXY(UV), DepthToNormalizedDeviceZ(HitDepth), 1.0);
+    let InvW = max((Curr.mViewProjInv * HitClip).w, 0.0);
+    let Before = cbCameraAttribs.mCurrClipToPrevClip * HitClip;
+    let After = Before + InvW * (Prev.mViewProj * vec4<f32>(Translation, 0.0));
+    if (!(Before.w > 0.0 && After.w > 0.0)) { return 0.0; }
+    let Offset = (After.xy / After.w - Before.xy / Before.w) * F3NDC_XYZ_TO_UVD_SCALE.xy * Prev.f4ViewportSize.xy;
+    return PixelFootprintOverlap(SampleOffset, Offset);
 }
 
-@fragment
-fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
+// The histories of the pixel `Pixel`, the pixel `Local` of the workgroup's tile.
+fn Accumulate(Pixel: vec2<i32>, Local: vec2<i32>) -> Accumulation
 {
-    let Position = VSOut.f4PixelPos;
-
-    // DFX-29: the current neighbourhood is zero, which clamps any history to
-    // zero. The radiance history holds that zero, so no older reflection
-    // returns with the hits, and the variance holds 1, as where reprojection
-    // finds no history.
-    if (!IsActiveDenoiserTile(g_TextureDenoiserTiles, vec2<i32>(Position.xy))) {
-        return PSOutput(vec4<f32>(0.0), 1.0);
-    }
-
-    let Pixel = vec2<i32>(Position.xy);
-    let Current = LoadCurrRadiance(Pixel);
+    let Position = vec2<f32>(Pixel) + 0.5;
+    let Current = LoadCurrRadiance(Local, vec2<i32>(0));
     // PROVENANCE.md DFX-49: a reset history is no history, as where reprojection fails: the
     // frame takes the current radiance, as TAA's resolve does on a reset. DFX-70: nothing of
     // the history is read then.
     if (g_HistoryReset != 0u) {
-        return PSOutput(Current, 1.0);
+        return Accumulation(Current, 1.0);
     }
 
     // Secondary reprojection based on ray lengths:
     // https://www.ea.com/seed/news/seed-dd18-presentation-slides-raytracing (Slide 45)
-    let HitDepth = LoadHitDepth(Pixel);
+    // The variance (R), the source's motion disagreement (G) and the hit's depth (B).
+    let CurrVarianceDepth = HlslLoad(g_TextureCurrVarianceDepth, Pixel, 0);
+    let HitDepth = CurrVarianceDepth.b;
     let CurrentLuminance = Luminance(Current.rgb);
-    let Motion = HlslLoad(g_TextureMotion, Pixel, 0);
+    let Motion = NdcMotion(HlslLoad(g_TextureMotion, Pixel, 0));
     let Curr = cbCameraAttribs.g_CurrCamera;
     let Prev = cbCameraAttribs.g_PrevCamera;
     let NdcToPixels = F3NDC_XYZ_TO_UVD_SCALE.xy * Curr.f4ViewportSize.xy;
     // Both bilinear history reads use the stable Diligent history grid. For
     // projection, add the current jitter before unprojecting and remove the
     // previous jitter when returning to that grid.
-    let PrevIncidentPoint = Position.xy - Motion.xy * NdcToPixels;
-    let PrevReflectionHit = PreviousCameraPixel(Position.xy + Curr.f2Jitter * NdcToPixels, HitDepth)
+    let PrevIncidentPoint = Position - Motion.xy * NdcToPixels;
+    let PrevReflectionHit = PreviousCameraPixel(Position + Curr.f2Jitter * NdcToPixels, HitDepth)
                             - Prev.f2Jitter * NdcToPixels;
 
     let PrevColorIncidentPoint = SamplePrevRadianceLinear(PrevIncidentPoint);
@@ -346,7 +351,7 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     // the receiver's stored depth. Prefer its measured motion when on-screen.
     // Compare in the format used for the virtual depth (DFX-59).
 #if SSR_OPTION_INVERTED_DEPTH
-    let HasSeparateHit = quantizeToF16(HitDepth) != quantizeToF16(SurfaceDepth);
+    let HasSeparateHit = RoundToBinary16(HitDepth) != RoundToBinary16(SurfaceDepth);
 #else
     let HasSeparateHit = HitDepth != SurfaceDepth;
 #endif
@@ -356,11 +361,11 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let ExpectedPrevDepth = LoadExpectedPrevDepth(Pixel, SurfaceDepth, Motion.zw);
     let Reprojection = ComputeReprojection(PrevCoord, PrevColor, ExpectedPrevDepth);
 
-    var Output: PSOutput;
+    var Output: Accumulation;
     if (Reprojection.IsSuccess)
     {
         // DFX-70: the neighbourhood's statistics, which only a history clamps to.
-        let PixelStat = ComputePixelStatistic(Pixel);
+        let PixelStat = ComputePixelStatistic(Local);
         let ColorMin = PixelStat.Mean - SSR_TEMPORAL_VARIANCE_GAMMA * PixelStat.StdDev;
         let ColorMax = PixelStat.Mean + SSR_TEMPORAL_VARIANCE_GAMMA * PixelStat.StdDev;
         let PrevRadiance = clamp(Reprojection.Color, ColorMin, ColorMax);
@@ -373,25 +378,23 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
         if (HasSeparateHit && IncidentInside && HitInside) {
             // The measured depth belongs to the raster pixel. Both sides of
             // this comparison must include the same jitter displacement.
-            let StaticSurface = PreviousCameraPixel(Position.xy, SurfaceDepth);
-            let MeasuredSurface = PreviousMotionPixel(Position.xy, Motion.xy);
+            let StaticSurface = PreviousCameraPixel(Position, SurfaceDepth);
+            let MeasuredSurface = PreviousMotionPixel(Position, Motion.xy);
             ReceiverWeight = max(PixelFootprintOverlap(MeasuredSurface, StaticSurface),
                                  PixelFootprintOverlap(PrevIncidentPoint, PrevReflectionHit));
             if (!UseIncidentPoint && Motion.w > 0.0 && ReceiverWeight < 1.0) {
                 let RasterHit = Reprojection.PrevCoord + Prev.f2Jitter * NdcToPixels;
                 if (IsInsideScreen_f2(RasterHit, Prev.f4ViewportSize.xy)) {
-                    let PlaneSupport = VirtualPlaneSupport(Position.xy, SurfaceDepth, HitDepth, RasterHit,
+                    let PlaneSupport = VirtualPlaneSupport(Position, SurfaceDepth, HitDepth, RasterHit,
                                                           Reprojection.PrevCoord - PrevReflectionHit);
                     ReceiverWeight = max(ReceiverWeight, PlaneSupport);
                 }
             }
         }
-        // The variance (R) and the source's motion disagreement (G), in one load.
-        let CurrVariance = HlslLoad(g_TextureCurrVariance, Pixel, 0);
-        let SourceWeight = 1.0 - CurrVariance.g;
+        let SourceWeight = 1.0 - CurrVarianceDepth.g;
         Output.Radiance = mix(Current, PrevRadiance,
-                              g_SSRAttribs.TemporalRadianceStabilityFactor * ReceiverWeight * SourceWeight);
-        Output.Variance = mix(CurrVariance.r, PrevVariance, g_SSRAttribs.TemporalVarianceStabilityFactor);
+                              g_SSR.Attribs.TemporalRadianceStabilityFactor * ReceiverWeight * SourceWeight);
+        Output.Variance = mix(CurrVarianceDepth.r, PrevVariance, g_SSR.Attribs.TemporalVarianceStabilityFactor);
     }
     else
     {
@@ -399,4 +402,39 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
         Output.Variance = 1.0f;
     }
     return Output;
+}
+
+// Dispatched over the tiles of the denoiser's list.
+@compute @workgroup_size(SSR_TILE_SIZE, SSR_TILE_SIZE)
+fn ComputeTemporalAccumulationCS(@builtin(workgroup_id) WorkGroup: vec3<u32>,
+                                 @builtin(local_invocation_id) LocalId: vec3<u32>,
+                                 @builtin(local_invocation_index) LocalIndex: u32)
+{
+    let Tile = LoadListedTile(WorkGroup);
+    let Size = vec2<i32>(textureDimensions(g_OutputRadiance));
+    if (Tile.Active) {
+        // SSR_STATISTIC_PIXELS texels among the workgroup's 64 invocations.
+        for (var Index = i32(LocalIndex); Index < SSR_STATISTIC_PIXELS; Index += SSR_TILE_SIZE * SSR_TILE_SIZE)
+        {
+            let Cell = vec2<i32>(Index % SSR_STATISTIC_SIDE, Index / SSR_STATISTIC_SIDE);
+            g_CurrRadiance[Index] = textureLoad(g_TextureCurrRadiance, ClampScreenCoord(Tile.Origin + Cell - SSR_STATISTIC_RADIUS, Size), 0);
+        }
+    }
+    workgroupBarrier();
+
+    let Local = vec2<i32>(LocalId.xy);
+    let Pixel = Tile.Origin + Local;
+    if ((Tile.Active || Tile.Retired) && all(Pixel < Size)) {
+        // DFX-29, DFX-51: pixels outside the mask and the tiles beyond the
+        // active ones, a retired tile's written here once, hold no history:
+        // zero radiance, so no older reflection returns with the hits or is
+        // read by the next frame's bilinear reprojection, and variance 1, as
+        // where reprojection finds no history.
+        var Output = Accumulation(vec4<f32>(0.0), 1.0);
+        if (Tile.Active && IsMaskedReflectionSample(HlslLoad(g_TextureMask, Pixel, 0))) {
+            Output = Accumulate(Pixel, Local);
+        }
+        textureStore(g_OutputRadiance, Pixel, Output.Radiance);
+        textureStore(g_OutputVariance, Pixel, vec4<f32>(Output.Variance));
+    }
 }

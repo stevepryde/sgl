@@ -208,7 +208,7 @@ impl Opaque {
     }
 
     /// This frame's ambient visibility, when ambient occlusion ran.
-    pub fn visibility(&self) -> Option<crate::view::targets::AmbientVisibility<'_>> {
+    pub fn visibility(&self) -> Option<&wgpu::TextureView> {
         self.ambient_occlusion
             .ready()
             .filter(|_| self.ambient_occlusion_ran)

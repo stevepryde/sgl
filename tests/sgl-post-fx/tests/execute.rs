@@ -1948,11 +1948,12 @@ fn ssr_roughness_zero_reflection_rays_are_finite() {
             ("SSR_OPTION_INVERTED_DEPTH", "0"),
             ("SSR_OPTION_PREVIOUS_FRAME", "0"),
             ("SSR_OPTION_HALF_RESOLUTION", "0"),
+            ("SSR_TILE_SIZE", "8"),
         ],
     );
     let wgsl = |v: [f32; 3]| format!("vec3<f32>({:?}, {:?}, {:?})", v[0], v[1], v[2]);
     source.push_str(&format!(
-        "@group(0) @binding(8) var<storage, read_write> results: array<vec4<f32>>;
+        "@group(0) @binding(20) var<storage, read_write> results: array<vec4<f32>>;
 @compute @workgroup_size(1) fn main() {{
     results[0] = SampleReflectionVector({view}, {facing}, 0.0, vec2<i32>(0));
     results[1] = SampleReflectionVector({view}, {away}, 0.0, vec2<i32>(0));
@@ -2016,7 +2017,7 @@ fn ssr_roughness_zero_reflection_rays_are_finite() {
                 resource: wgpu::BindingResource::TextureView(&noise),
             },
             wgpu::BindGroupEntry {
-                binding: 8,
+                binding: 20,
                 resource: output.as_entire_binding(),
             },
         ],

@@ -15,9 +15,7 @@ use crate::view::effective::{Effective, ScreenSpace};
 use crate::view::frame::FrameContext;
 use crate::view::pipelines::LitConstants;
 use crate::view::post_fx::PostFx;
-use crate::view::targets::{
-    AMBIENT_VISIBILITY_FORMAT, AMBIENT_VISIBILITY_OPEN, AmbientVisibility, SharedTargets,
-};
+use crate::view::targets::{AMBIENT_VISIBILITY_FORMAT, AMBIENT_VISIBILITY_OPEN, SharedTargets};
 
 /// The virtual-point depth shared by the reflection methods.
 static REPROJECTION: crate::shading::Module = crate::shading::Module {
@@ -212,7 +210,7 @@ impl Reflections {
     pub fn complete(
         &mut self,
         ctx: &mut FrameContext<'_>,
-        ambient_occlusion: Option<AmbientVisibility<'_>>,
+        ambient_occlusion: Option<&wgpu::TextureView>,
     ) {
         // `traced`: alpha roughness below which SSR traces a receiver's
         // reflected lobe (the coat of a coated receiver, else the base); 0
@@ -256,7 +254,7 @@ impl Reflections {
             probes,
             (fog, &sky),
             &self.environment_parameters,
-            (&visibility.0, visibility.1),
+            &visibility,
             deferred_gi,
         );
         self.source.encode(
@@ -320,7 +318,7 @@ impl Reflections {
         &mut self,
         ctx: &mut FrameContext<'_>,
         post_fx: Option<&mut PostFx>,
-        ambient_occlusion: Option<AmbientVisibility<'_>>,
+        ambient_occlusion: Option<&wgpu::TextureView>,
         (pictures, covered): (&[planar::Picture], &wgpu::TextureView),
     ) -> Option<wgpu::TextureView> {
         let screen_space = ctx.effective.screen_space;
@@ -371,6 +369,9 @@ impl Reflections {
                         ctx.input.frame_time_ms / 1000.,
                         half_resolution,
                         &self.source.incident,
+                        (surface.depth, &t.motion),
+                        // The planar method draws its pictures over it.
+                        !pictures.is_empty(),
                         ctx.timing,
                     )
                     .clone(),
@@ -463,7 +464,7 @@ impl Reflections {
             probes,
             (fog, &sky),
             &self.environment_parameters,
-            (&visibility.0, visibility.1),
+            &visibility,
             deferred_gi,
         );
         self.source.compose(
@@ -503,17 +504,13 @@ fn traced(ctx: &FrameContext<'_>) -> (f32, f32) {
         .map_or((0., 0.), |trace| (trace.cutoff * trace.cutoff, trace.fade))
 }
 
-/// The visibility completion and composition read, and the half of its
-/// history pair that holds it: the opaque stage's, or `full` visibility,
-/// one texture that counts as the first half.
+/// The visibility completion reads: the opaque stage's, or `full`
+/// visibility.
 fn visibility(
     full: &wgpu::TextureView,
-    ambient_occlusion: Option<AmbientVisibility<'_>>,
-) -> (wgpu::TextureView, usize) {
-    ambient_occlusion.map_or_else(
-        || (full.clone(), 0),
-        |visibility| (visibility.view.clone(), visibility.half),
-    )
+    ambient_occlusion: Option<&wgpu::TextureView>,
+) -> wgpu::TextureView {
+    ambient_occlusion.unwrap_or(full).clone()
 }
 
 /// What completion's deferred dynamic GI light reads where `effective`
@@ -543,7 +540,7 @@ fn source_inputs<'a: 'p, 'p>(
     probes: &'p UploadedProbes,
     (fog, sky): (FogVolume<'p>, &'p wgpu::TextureView),
     parameters: &'p wgpu::Buffer,
-    (visibility, visibility_half): (&'p wgpu::TextureView, usize),
+    visibility: &'p wgpu::TextureView,
     deferred_gi: Option<source::DeferredGi<'p>>,
 ) -> source::Inputs<'p> {
     let t: &'a SharedTargets = ctx.targets;
@@ -568,7 +565,6 @@ fn source_inputs<'a: 'p, 'p>(
         depth: &t.depth,
         lookup_tables: &scene.lookup_tables,
         ambient_occlusion: visibility,
-        ambient_occlusion_half: visibility_half,
         deferred_gi,
         environment: source::Environment {
             sky,

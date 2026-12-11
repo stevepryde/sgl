@@ -42,6 +42,18 @@ pub(super) fn texels(
     format: wgpu::TextureFormat,
     data: &[u8],
 ) -> wgpu::TextureView {
+    sized_texels(device, queue, format, SIZE, data)
+}
+
+/// A `size` texture of `data`, row-major texels, that can stand in for one
+/// of the effect's own textures.
+pub(super) fn sized_texels(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    format: wgpu::TextureFormat,
+    size: [u32; 2],
+    data: &[u8],
+) -> wgpu::TextureView {
     use wgpu::util::DeviceExt;
     device
         .create_texture_with_data(
@@ -49,15 +61,21 @@ pub(super) fn texels(
             &wgpu::TextureDescriptor {
                 label: None,
                 size: wgpu::Extent3d {
-                    width: SIZE[0],
-                    height: SIZE[1],
+                    width: size[0],
+                    height: size[1],
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: if format == wgpu::TextureFormat::Rgba16Float {
+                    wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC
+                } else {
+                    wgpu::TextureUsages::TEXTURE_BINDING
+                },
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
@@ -278,15 +296,17 @@ pub(super) fn standing_at(camera: CameraAttribs, eye: [f32; 3]) -> CameraAttribs
     )
 }
 
-pub(super) fn read_rgba16f(
+/// The texels of a float view.
+pub(super) fn read_floats(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     view: &wgpu::TextureView,
 ) -> Vec<[f32; 4]> {
     let texture = view.texture();
-    // Rgba16Float, or Rg16Float with its other channels read as zero.
+    // Binary16 or binary32 channels, the absent ones read as zero.
     let channels = usize::from(texture.format().components());
-    let texel_bytes = 2 * channels as u32;
+    let texel_bytes = texture.format().block_copy_size(None).unwrap();
+    let wide = texel_bytes as usize == 4 * channels;
     let stride =
         (texture.width() * texel_bytes).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -332,13 +352,15 @@ pub(super) fn read_rgba16f(
         .flat_map(|y| (0..texture.width()).map(move |x| (y * stride + x * texel_bytes) as usize))
         .map(|at| {
             std::array::from_fn(|c| {
-                if c < channels {
+                if c >= channels {
+                    0.0
+                } else if wide {
+                    f32::from_le_bytes(bytes[at + 4 * c..][..4].try_into().unwrap())
+                } else {
                     half(u16::from_le_bytes([
                         bytes[at + 2 * c],
                         bytes[at + 2 * c + 1],
                     ]))
-                } else {
-                    0.0
                 }
             })
         })
@@ -550,28 +572,13 @@ fn departed_reflections_cannot_support_current_dark_history() {
                         })
                     })
                     .collect::<Vec<_>>();
-                use wgpu::util::DeviceExt;
-                ssr.resources.as_mut().unwrap().radiance = device
-                    .create_texture_with_data(
-                        &queue,
-                        &wgpu::TextureDescriptor {
-                            label: None,
-                            size: wgpu::Extent3d {
-                                width: ray_width,
-                                height: ray_height,
-                                depth_or_array_layers: 1,
-                            },
-                            mip_level_count: 1,
-                            sample_count: 1,
-                            dimension: wgpu::TextureDimension::D2,
-                            format: wgpu::TextureFormat::Rgba16Float,
-                            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                            view_formats: &[],
-                        },
-                        wgpu::util::TextureDataOrder::LayerMajor,
-                        &input,
-                    )
-                    .create_view(&Default::default());
+                ssr.resources.as_mut().unwrap().radiance = sized_texels(
+                    &device,
+                    &queue,
+                    wgpu::TextureFormat::Rgba16Float,
+                    [ray_width, ray_height],
+                    &input,
+                );
                 let attribs = ScreenSpaceReflectionAttribs {
                     temporal_radiance_stability_factor: 0.95,
                     ..Default::default()
@@ -592,14 +599,18 @@ fn departed_reflections_cannot_support_current_dark_history() {
                     frame_time: 1.0 / 60.0,
                 };
                 ssr.update_constant_buffer(&render, false);
-                ssr.compute_stencil_mask_and_extract_roughness(&mut render);
-                ssr.compute_downsampled_stencil_mask(&mut render);
-                ssr.classify_denoiser_tiles(&mut render);
-                ssr.compute_spatial_reconstruction(&mut render);
-                ssr.compute_temporal_accumulation(&mut render);
+                ssr.clear_tile_lists(&mut render);
+                ssr.compute_stencil_mask_and_extract_roughness(
+                    &mut render,
+                    &mut ComputeRun::default(),
+                );
+                ssr.list_half_resolution_ray_tiles(&mut render, &mut ComputeRun::default());
+                ssr.classify_denoiser_tiles(&mut render, &mut ComputeRun::default());
+                ssr.compute_spatial_reconstruction(&mut render, &mut ComputeRun::default());
+                ssr.compute_temporal_accumulation(&mut render, &mut ComputeRun::default());
                 queue.submit([encoder.finish()]);
-                let resolved = read_rgba16f(&device, &queue, &ssr.resources().resolved_radiance);
-                let temporal = read_rgba16f(
+                let resolved = read_floats(&device, &queue, &ssr.resources().resolved_radiance);
+                let temporal = read_floats(
                     &device,
                     &queue,
                     &ssr.resources().radiance_history[(index & 1) as usize],
@@ -640,58 +651,68 @@ fn departed_reflections_cannot_support_current_dark_history() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Texels of an R16Float or R32Float view (normal and zero halves only).
+/// The first channel of a float view's texels.
 pub(super) fn read_scalar(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     view: &wgpu::TextureView,
 ) -> Vec<f32> {
-    let texture = view.texture();
-    let texel_bytes = if texture.format() == wgpu::TextureFormat::R32Float {
-        4
-    } else {
-        2
-    };
-    let stride = (SIZE[0] * texel_bytes).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: u64::from(stride * SIZE[1]),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(stride),
-                rows_per_image: None,
-            },
-        },
-        texture.size(),
-    );
-    queue.submit([encoder.finish()]);
-    buffer.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let bytes = buffer.get_mapped_range(..).unwrap();
-    (0..SIZE[1])
-        .flat_map(|y| (0..SIZE[0]).map(move |x| (y * stride + x * texel_bytes) as usize))
-        .map(|at| {
-            if texel_bytes == 4 {
-                return f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-            }
-            let h = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
-            let exponent = i32::from((h >> 10) & 0x1f);
-            let mantissa = f32::from(h & 0x3ff);
-            if exponent == 0 {
-                mantissa * 2f32.powi(-24)
-            } else {
-                (1.0 + mantissa / 1024.0) * 2f32.powi(exponent - 15)
-            }
-        })
+    read_floats(device, queue, view)
+        .into_iter()
+        .map(|texel| texel[0])
         .collect()
+}
+
+/// The frame's resolved variance, source motion disagreement and depth.
+fn read_resolved(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    ssr: &ScreenSpaceReflection,
+) -> Vec<[f32; 4]> {
+    read_floats(device, queue, &ssr.resources().resolved_variance_depth)
+}
+
+/// A spatial reconstruction's variance everywhere and depths, with every
+/// source's motion in agreement, for the temporal pass to read.
+pub(super) fn resolved_variance_depth(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    variance: f32,
+    depth: impl Fn(usize) -> f32,
+) -> wgpu::TextureView {
+    let data: Vec<u8> = (0..(SIZE[0] * SIZE[1]) as usize)
+        .flat_map(|pixel| [variance, 0., depth(pixel), 0.])
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    texels(device, queue, wgpu::TextureFormat::Rgba32Float, &data)
+}
+
+/// Lists every denoiser tile for the passes recorded after it, in place of
+/// `classify_denoiser_tiles`.
+pub(super) fn list_every_tile(ssr: &ScreenSpaceReflection, render: &mut RenderAttributes<'_, '_>) {
+    use wgpu::util::DeviceExt;
+    let [columns, rows] = SIZE.map(|side| side.div_ceil(TILE_SIZE));
+    let tiles: Vec<u32> = std::iter::once(columns * rows)
+        .chain((0..rows).flat_map(|y| (0..columns).map(move |x| x | y << 16)))
+        .collect();
+    // A workgroup a tile, all in the first row of 64.
+    assert!(columns * rows <= 64);
+    let list = &ssr.resources().denoiser_tiles;
+    for (words, buffer) in [
+        (&tiles[..], &list.tiles),
+        (&[columns * rows, 1, 1], &list.dispatch),
+    ] {
+        let source = render
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(words),
+                usage: wgpu::BufferUsages::COPY_SRC,
+            });
+        render
+            .device_context
+            .copy_buffer_to_buffer(&source, 0, buffer, 0, source.size());
+    }
 }
 
 // PROVENANCE.md DFX-25: the resolved depth the temporal pass reprojects by is
@@ -817,14 +838,15 @@ fn resolved_depth_is_the_virtual_point_along_the_view_ray() {
                 frame_time: 1.0 / 60.0,
             };
             ssr.update_constant_buffer(&render, false);
-            ssr.compute_stencil_mask_and_extract_roughness(&mut render);
-            ssr.compute_downsampled_stencil_mask(&mut render);
-            ssr.classify_denoiser_tiles(&mut render);
-            ssr.compute_spatial_reconstruction(&mut render);
-            ssr.compute_temporal_accumulation(&mut render);
+            ssr.clear_tile_lists(&mut render);
+            ssr.compute_stencil_mask_and_extract_roughness(&mut render, &mut ComputeRun::default());
+            ssr.list_half_resolution_ray_tiles(&mut render, &mut ComputeRun::default());
+            ssr.classify_denoiser_tiles(&mut render, &mut ComputeRun::default());
+            ssr.compute_spatial_reconstruction(&mut render, &mut ComputeRun::default());
+            ssr.compute_temporal_accumulation(&mut render, &mut ComputeRun::default());
             queue.submit([encoder.finish()]);
-            let resolved = read_scalar(&device, &queue, &ssr.resources().resolved_depth)
-                [(pixel[1] * SIZE[0] + pixel[0]) as usize];
+            let resolved =
+                read_resolved(&device, &queue, &ssr)[(pixel[1] * SIZE[0] + pixel[0]) as usize][2];
             // Unproject the readback using double precision so the oracle does not
             // repeat the shader's f32 cancellation. Both finite depth conventions use
             // the same perspective relationship z = m32 / (device_depth - m22).
@@ -845,7 +867,6 @@ fn resolved_depth_is_the_virtual_point_along_the_view_ray() {
 // formula or Poisson sampling/BRDF weights.
 #[test]
 fn missed_rays_do_not_move_the_reflections_virtual_point() {
-    use wgpu::util::DeviceExt;
     let Some((device, queue)) = device() else {
         return;
     };
@@ -919,27 +940,13 @@ fn missed_rays_do_not_move_the_reflections_virtual_point() {
                     })
                 })
                 .collect();
-            device
-                .create_texture_with_data(
-                    &queue,
-                    &wgpu::TextureDescriptor {
-                        label: None,
-                        size: wgpu::Extent3d {
-                            width,
-                            height,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba16Float,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    },
-                    wgpu::util::TextureDataOrder::LayerMajor,
-                    &data,
-                )
-                .create_view(&Default::default())
+            sized_texels(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba16Float,
+                [width, height],
+                &data,
+            )
         };
         ssr.resources.as_mut().unwrap().ray_direction_pdf = rays(false);
         ssr.resources.as_mut().unwrap().radiance = rays(true);
@@ -960,17 +967,20 @@ fn missed_rays_do_not_move_the_reflections_virtual_point() {
             frame_time: 1. / 60.,
         };
         ssr.update_constant_buffer(&render, false);
-        ssr.compute_stencil_mask_and_extract_roughness(&mut render);
-        ssr.compute_downsampled_stencil_mask(&mut render);
+        ssr.clear_tile_lists(&mut render);
+        ssr.compute_stencil_mask_and_extract_roughness(&mut render, &mut ComputeRun::default());
+        ssr.list_half_resolution_ray_tiles(&mut render, &mut ComputeRun::default());
         // An active tile can contain a pixel whose complete sample kernel
         // missed. Exercise its fallback independently of tile skipping.
-        ssr.resources.as_mut().unwrap().denoiser_tiles =
-            texture(&device, &queue, wgpu::TextureFormat::R8Unorm, &[255]);
-        ssr.compute_spatial_reconstruction(&mut render);
+        list_every_tile(&ssr, &mut render);
+        ssr.compute_spatial_reconstruction(&mut render, &mut ComputeRun::default());
         queue.submit([encoder.finish()]);
         (
-            read_scalar(&device, &queue, &ssr.resources().resolved_depth),
-            read_rgba16f(&device, &queue, &ssr.resources().resolved_radiance),
+            read_resolved(&device, &queue, &ssr)
+                .into_iter()
+                .map(|texel| texel[2])
+                .collect::<Vec<_>>(),
+            read_floats(&device, &queue, &ssr.resources().resolved_radiance),
         )
     };
     for flags in [FeatureFlags::NONE, FeatureFlags::HALF_RESOLUTION] {
@@ -1045,7 +1055,6 @@ fn missed_rays_do_not_move_the_reflections_virtual_point() {
 // ray length places along its view ray.
 #[test]
 fn a_mirror_reconstructs_its_own_ray_texel() {
-    use wgpu::util::DeviceExt;
     let Some((device, queue)) = device() else {
         return;
     };
@@ -1104,27 +1113,7 @@ fn a_mirror_reconstructs_its_own_ray_texel() {
                 .collect()
         };
         let ray_texture = |format: wgpu::TextureFormat, data: &[u8]| {
-            device
-                .create_texture_with_data(
-                    &queue,
-                    &wgpu::TextureDescriptor {
-                        label: None,
-                        size: wgpu::Extent3d {
-                            width,
-                            height,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    },
-                    wgpu::util::TextureDataOrder::LayerMajor,
-                    data,
-                )
-                .create_view(&Default::default())
+            sized_texels(&device, &queue, format, [width, height], data)
         };
         // Each ray leaves its texel's first pixel in the mirror direction
         // off the plane (normal -z), PDF 1.
@@ -1177,8 +1166,6 @@ fn a_mirror_reconstructs_its_own_ray_texel() {
                     wgpu::TextureFormat::R8Unorm,
                     &grid(&|x, y| vec![disagreement(x, y)]),
                 );
-                resources.denoiser_tiles =
-                    texture(&device, &queue, wgpu::TextureFormat::R8Unorm, &[255]);
                 let attribs = ScreenSpaceReflectionAttribs {
                     spatial_reconstruction_radius: radius,
                     ..Default::default()
@@ -1199,13 +1186,17 @@ fn a_mirror_reconstructs_its_own_ray_texel() {
                     frame_time: 1. / 60.,
                 };
                 ssr.update_constant_buffer(&render, false);
-                ssr.compute_stencil_mask_and_extract_roughness(&mut render);
-                ssr.compute_spatial_reconstruction(&mut render);
+                ssr.clear_tile_lists(&mut render);
+                ssr.compute_stencil_mask_and_extract_roughness(
+                    &mut render,
+                    &mut ComputeRun::default(),
+                );
+                list_every_tile(&ssr, &mut render);
+                ssr.compute_spatial_reconstruction(&mut render, &mut ComputeRun::default());
                 queue.submit([encoder.finish()]);
                 let r = ssr.resources();
-                let resolved = read_rgba16f(&device, &queue, &r.resolved_radiance);
-                let variance = read_rgba16f(&device, &queue, &r.resolved_variance);
-                let depths = read_scalar(&device, &queue, &r.resolved_depth);
+                let resolved = read_floats(&device, &queue, &r.resolved_radiance);
+                let variance_depth = read_resolved(&device, &queue, &ssr);
                 let case = format!("{flags:?}, roughness {roughness}/255, radius {radius}");
                 for (x, y) in (0..SIZE[1]).flat_map(|y| (0..SIZE[0]).map(move |x| (x, y))) {
                     let at = (y * SIZE[0] + x) as usize;
@@ -1222,10 +1213,10 @@ fn a_mirror_reconstructs_its_own_ray_texel() {
                         0.
                     };
                     assert!(
-                        variance[at][0] == 0.
-                            && (variance[at][1] - expected_disagreement).abs() < 1e-3,
+                        variance_depth[at][0] == 0.
+                            && (variance_depth[at][1] - expected_disagreement).abs() < 1e-3,
                         "{case}: ({x}, {y}) variance and disagreement {:?}, expected 0 and {expected_disagreement}",
-                        &variance[at][..2]
+                        &variance_depth[at][..2]
                     );
                     let expected_depth = if hit {
                         let point = surface(x, y);
@@ -1235,9 +1226,9 @@ fn a_mirror_reconstructs_its_own_ray_texel() {
                         plane_depth
                     };
                     assert!(
-                        (depths[at] - expected_depth).abs() < 0.01 * expected_depth,
+                        (variance_depth[at][2] - expected_depth).abs() < 0.01 * expected_depth,
                         "{case}: ({x}, {y}) depth {}, its ray's virtual point {expected_depth}",
-                        depths[at]
+                        variance_depth[at][2]
                     );
                 }
             }
@@ -1306,7 +1297,6 @@ fn denoise_frame_over(
     hit: impl Fn(u32, u32) -> bool,
     glossy: impl Fn(u32, u32) -> bool,
 ) -> Denoised {
-    use wgpu::util::DeviceExt;
     let mut encoder = device.create_command_encoder(&Default::default());
     // A glossy plane facing the camera (perceptual roughness 0.196, which
     // gives spatial reconstruction nearly its full radius), standing still.
@@ -1370,27 +1360,13 @@ fn denoise_frame_over(
         let data: Vec<u8> = (0..height)
             .flat_map(|y| (0..width).flat_map(move |x| half(&texel(x, y))))
             .collect();
-        device
-            .create_texture_with_data(
-                queue,
-                &wgpu::TextureDescriptor {
-                    label: None,
-                    size: wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-                wgpu::util::TextureDataOrder::LayerMajor,
-                &data,
-            )
-            .create_view(&Default::default())
+        sized_texels(
+            device,
+            queue,
+            wgpu::TextureFormat::Rgba16Float,
+            [width, height],
+            &data,
+        )
     };
     let resources = ssr.resources.as_mut().unwrap();
     // Rays 1 m long back towards the camera, PDF 1, so every sample weighs.
@@ -1423,24 +1399,24 @@ fn denoise_frame_over(
     // DFX-12: the first frame and a frame after skipped ones reset the
     // histories, as `execute` does.
     ssr.reset_history(&mut render);
-    ssr.compute_stencil_mask_and_extract_roughness(&mut render);
-    ssr.compute_downsampled_stencil_mask(&mut render);
+    ssr.clear_tile_lists(&mut render);
+    ssr.compute_stencil_mask_and_extract_roughness(&mut render, &mut ComputeRun::default());
+    ssr.list_half_resolution_ray_tiles(&mut render, &mut ComputeRun::default());
     if all_tiles {
-        ssr.resources.as_mut().unwrap().denoiser_tiles =
-            texture(device, queue, wgpu::TextureFormat::R8Unorm, &[255]);
+        list_every_tile(ssr, &mut render);
     } else {
-        ssr.classify_denoiser_tiles(&mut render);
+        ssr.classify_denoiser_tiles(&mut render, &mut ComputeRun::default());
     }
-    ssr.compute_spatial_reconstruction(&mut render);
-    ssr.compute_temporal_accumulation(&mut render);
-    ssr.compute_bilateral_cleanup(&mut render);
+    ssr.compute_spatial_reconstruction(&mut render, &mut ComputeRun::default());
+    ssr.compute_temporal_accumulation(&mut render, &mut ComputeRun::default());
+    ssr.compute_bilateral_cleanup(&mut render, &mut ComputeRun::default());
     queue.submit([encoder.finish()]);
     let r = ssr.resources();
     let current = (index & 1) as usize;
     Denoised {
-        output: read_rgba16f(device, queue, &r.output),
-        resolved_radiance: read_rgba16f(device, queue, &r.resolved_radiance),
-        radiance_history: read_rgba16f(device, queue, &r.radiance_history[current]),
+        output: read_floats(device, queue, &r.output),
+        resolved_radiance: read_floats(device, queue, &r.resolved_radiance),
+        radiance_history: read_floats(device, queue, &r.radiance_history[current]),
         variance_history: read_scalar(device, queue, &r.variance_history[current]),
     }
 }
@@ -2136,20 +2112,8 @@ fn offscreen_candidates_cannot_discard_valid_reflection_history() {
                 let resources = ssr.resources.as_mut().unwrap();
                 resources.resolved_radiance =
                     texels(&device, &queue, wgpu::TextureFormat::Rgba16Float, &input);
-                resources.resolved_variance = texture(
-                    &device,
-                    &queue,
-                    wgpu::TextureFormat::R16Float,
-                    &half(&[0.25]),
-                );
-                resources.resolved_depth = texture(
-                    &device,
-                    &queue,
-                    wgpu::TextureFormat::R16Float,
-                    &half(&[virtual_depth]),
-                );
-                resources.denoiser_tiles =
-                    texture(&device, &queue, wgpu::TextureFormat::R8Unorm, &[255]);
+                resources.resolved_variance_depth =
+                    resolved_variance_depth(&device, &queue, 0.25, |_| virtual_depth);
                 let attribs = ScreenSpaceReflectionAttribs::default();
                 let mut render = RenderAttributes {
                     device: &device,
@@ -2168,12 +2132,17 @@ fn offscreen_candidates_cannot_discard_valid_reflection_history() {
                 };
                 ssr.update_constant_buffer(&render, false);
                 ssr.reset_history(&mut render);
-                ssr.compute_stencil_mask_and_extract_roughness(&mut render);
-                ssr.compute_temporal_accumulation(&mut render);
+                ssr.clear_tile_lists(&mut render);
+                ssr.compute_stencil_mask_and_extract_roughness(
+                    &mut render,
+                    &mut ComputeRun::default(),
+                );
+                list_every_tile(&ssr, &mut render);
+                ssr.compute_temporal_accumulation(&mut render, &mut ComputeRun::default());
                 queue.submit([encoder.finish()]);
                 if index == 1 {
                     let radiance =
-                        read_rgba16f(&device, &queue, &ssr.resources().radiance_history[1]);
+                        read_floats(&device, &queue, &ssr.resources().radiance_history[1]);
                     let variance =
                         read_scalar(&device, &queue, &ssr.resources().variance_history[1]);
                     for y in 23..25 {

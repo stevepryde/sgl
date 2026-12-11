@@ -346,8 +346,13 @@ fn ComputeDepthDisocclusionWeight(CurrDepth: f32, PrevDepth: f32) -> f32
     let pm32 = cbCameraAttribs.g_PrevCamera.mProj[3][2];
     let pm23 = cbCameraAttribs.g_PrevCamera.mProj[2][3];
     let pm33 = cbCameraAttribs.g_PrevCamera.mProj[3][3];
-    let LinearDepthCurr  = abs((pm32 - CurrDepth * pm33) / (CurrDepth * pm23 - pm22));
-    let LinearDepthPrev  = abs((pm32 - PrevDepth * pm33) / (PrevDepth * pm23 - pm22));
+    let CurrDenom = CurrDepth * pm23 - pm22;
+    let PrevDenom = PrevDepth * pm23 - pm22;
+    if (CurrDenom == 0.0 || PrevDenom == 0.0) {
+        return select(exp(-1.0), 1.0, CurrDenom == PrevDenom);
+    }
+    let LinearDepthCurr  = abs((pm32 - CurrDepth * pm33) / CurrDenom);
+    let LinearDepthPrev  = abs((pm32 - PrevDepth * pm33) / PrevDenom);
     let MaxLinearDepth   = max(LinearDepthCurr, LinearDepthPrev);
     let LinearDepthDelta = abs(LinearDepthCurr - LinearDepthPrev);
     return exp(-LinearDepthDelta / max(MaxLinearDepth, 1e-6));
@@ -577,14 +582,15 @@ fn AdaptiveDepth(depth: f32, far_depth: f32, inv_range: f32) -> f32 {
 // plane (1 or more) where the motion is invalid or the surface was on or
 // behind the previous camera's plane (DFX-32), so it is never usable.
 fn AdaptiveMotionExpectedDepth(depth_motion: vec2<f32>, depth: f32, prev_far: f32, prev_inv_range: f32) -> f32 {
-    if !(depth_motion.y > 0.0) {
-        return 1.0;
-    }
     let cm22 = cbCameraAttribs.g_CurrCamera.mProj[2][2];
     let cm32 = cbCameraAttribs.g_CurrCamera.mProj[3][2];
     let cm23 = cbCameraAttribs.g_CurrCamera.mProj[2][3];
     let cm33 = cbCameraAttribs.g_CurrCamera.mProj[3][3];
-    let curr_z = (cm32 - depth * cm33) / (depth * cm23 - cm22);
+    let curr_denom = depth * cm23 - cm22;
+    if !(depth_motion.y > 0.0) || curr_denom == 0.0 {
+        return 1.0;
+    }
+    let curr_z = (cm32 - depth * cm33) / curr_denom;
     let previous_z = curr_z + depth_motion.x;
     let pm22 = cbCameraAttribs.g_PrevCamera.mProj[2][2];
     let pm32 = cbCameraAttribs.g_PrevCamera.mProj[3][2];

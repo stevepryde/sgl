@@ -14,7 +14,7 @@ use crate::scene::shaders::{ShadingChange, ShadingChanges};
 use crate::shading::bind::{self, BindingTier, BlendedTrace};
 use crate::view::FrameViews;
 use crate::view::bindings::FrameBindings;
-use crate::view::cached_group::CachedGroup;
+use crate::view::cached_group::{Alternating, CachedGroup};
 use crate::view::compile::{Compiled, Creator};
 use crate::view::effective::CompositeDraws;
 use crate::view::frame::FrameContext;
@@ -108,7 +108,7 @@ pub(crate) struct Transparent {
     glow: Compiled<effects::Effects>,
     /// The glow's group over the frame's depth and `exposure`, made with
     /// its programs and again when the targets are.
-    glow_group: Option<wgpu::BindGroup>,
+    glow_group: Alternating<wgpu::TextureView, wgpu::BindGroup>,
     mist: Compiled<mist::Mist>,
     /// Sprite batches' pipelines and this view's orders of them.
     sprites: sprites::Sprites,
@@ -168,7 +168,7 @@ impl Transparent {
         Self {
             exposure: exposure.clone(),
             glow: Compiled::default(),
-            glow_group: None,
+            glow_group: Alternating::default(),
             mist: Compiled::default(),
             sprites: Default::default(),
             footprints: Default::default(),
@@ -294,13 +294,10 @@ impl Transparent {
         }
     }
 
-    /// Rebinds the depth the glow reads, beside the frame's `exposure`, and
-    /// lets go of the heat's snapshot, the transmission copy and the targets
-    /// their groups bind.
-    pub fn resize(&mut self, device: &wgpu::Device, targets: &SharedTargets) {
-        if let (Some(effects), Some(group)) = (self.glow.ready(), &mut self.glow_group) {
-            *group = effects.depth_group(device, &targets.depth, &self.exposure);
-        }
+    /// Lets go of the glow's groups, the heat's snapshot, the transmission
+    /// copy and the targets their groups bind.
+    pub fn resize(&mut self) {
+        self.glow_group.forget();
         if let Some(heat) = self.heat.ready_mut() {
             heat.release();
         }
@@ -408,10 +405,14 @@ impl Transparent {
                     let unlit = ctx.bindings.unlit.clone();
                     move |creator: &Creator<'_>| effects::Effects::new(creator, &unlit)
                 })?;
-                let group = self.glow_group.get_or_insert_with(|| {
-                    effects.depth_group(ctx.device, &targets.depth, &self.exposure)
-                });
-                Some((&*effects, &*group))
+                let group = self.glow_group.get(
+                    |bound| *bound == targets.depth,
+                    || {
+                        let group = effects.depth_group(ctx.device, &targets.depth, &self.exposure);
+                        (targets.depth.clone(), group)
+                    },
+                );
+                Some((&*effects, group))
             })
             .flatten();
         // Ordered before drawing, but in a planning pass whose mist is

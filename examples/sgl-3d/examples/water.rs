@@ -917,7 +917,6 @@ impl Times {
             "geometry",
             "opaque lighting",
             "receivers",
-            "DiligentFX inputs",
             "DiligentFX",
             "SSR",
             "Godot SSR",

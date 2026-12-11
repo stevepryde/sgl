@@ -1,7 +1,7 @@
 //! #344, #537: intersection reads and writes its own outputs, which the
 //! denoiser's clamps can hide.
 use super::temporal_neighborhood_tests::{
-    SIZE, depth, depth_values, device, half, read_rgba16f, texels, texture,
+    SIZE, depth, depth_values, device, half, read_floats, texels, texture,
 };
 use super::*;
 use crate::{CameraAttribs, post_fx_context::FrameDesc};
@@ -214,7 +214,7 @@ fn half_resolution_rays_at_an_infinite_horizon_are_finite() {
         ("radiance", &ssr.resources().radiance),
         ("direction and PDF", &ssr.resources().ray_direction_pdf),
     ] {
-        let rays = read_rgba16f(&device, &queue, view);
+        let rays = read_floats(&device, &queue, view);
         let nonfinite = nonfinite(&rays);
         assert_eq!(nonfinite, 0, "{nonfinite} of {} rays' {name}", rays.len());
     }
@@ -251,7 +251,7 @@ fn rays_past_the_far_plane_keep_their_direction() {
         0,
         |_, _| false,
     );
-    let rays = read_rgba16f(&device, &queue, &ssr.resources().ray_direction_pdf);
+    let rays = read_floats(&device, &queue, &ssr.resources().ray_direction_pdf);
     let mut wrong = Vec::new();
     let mut row_24_past_far_plane = 0;
     for y in 0..SIZE[1] {
@@ -304,7 +304,7 @@ fn rays_past_the_far_plane_keep_their_direction() {
         wrong.len(),
         wrong.join("\n")
     );
-    let output = read_rgba16f(&device, &queue, ssr.get_ssr_radiance_srv());
+    let output = read_floats(&device, &queue, ssr.get_ssr_radiance_srv());
     let nonfinite = nonfinite(&output);
     assert_eq!(nonfinite, 0, "{nonfinite} non-finite output pixels");
 }
@@ -327,8 +327,8 @@ fn zero_normals_report_a_miss() {
     let depths = floor_depths(floor_normal);
     for feature_flags in [FeatureFlags::NONE, FeatureFlags::HALF_RESOLUTION] {
         let ssr = trace_mirror_floor(&device, &queue, floor_normal, feature_flags, 0, zero_normal);
-        let radiance = read_rgba16f(&device, &queue, &ssr.resources().radiance);
-        let rays = read_rgba16f(&device, &queue, &ssr.resources().ray_direction_pdf);
+        let radiance = read_floats(&device, &queue, &ssr.resources().radiance);
+        let rays = read_floats(&device, &queue, &ssr.resources().ray_direction_pdf);
         for (name, texels) in [("radiance", &radiance), ("direction and PDF", &rays)] {
             let nonfinite = nonfinite(texels);
             assert_eq!(
@@ -380,7 +380,7 @@ fn glossy_grazing_rays_keep_finite_pdf_and_reconstruction_weight() {
     let ssr = trace_mirror_floor(&device, &queue, normal, FeatureFlags::NONE, 17, |_, _| {
         false
     });
-    let rays = read_rgba16f(&device, &queue, &ssr.resources().ray_direction_pdf);
+    let rays = read_floats(&device, &queue, &ssr.resources().ray_direction_pdf);
     assert!(
         rays.iter()
             .all(|ray| ray[3].is_finite() && ray[3] <= 65504.0)
@@ -395,13 +395,13 @@ fn glossy_grazing_rays_keep_finite_pdf_and_reconstruction_weight() {
             ("SSR_OPTION_INVERTED_DEPTH", "1"),
             ("SSR_OPTION_PREVIOUS_FRAME", "0"),
             ("SSR_OPTION_HALF_RESOLUTION", "0"),
-            ("SSR_DENOISER_TILE_SIZE", "8"),
+            ("SSR_TILE_SIZE", "8"),
         ],
     );
     let (a, b) = projection_scales();
     source.push_str(&format!(
         r#"
-@group(0) @binding(9) var<storage, read_write> measured_weights: array<f32>;
+@group(0) @binding(20) var<storage, read_write> measured_weights: array<f32>;
 @compute @workgroup_size(8, 8)
 fn measure_weight(@builtin(global_invocation_id) id: vec3<u32>) {{
     if (id.x >= {width}u || id.y >= {height}u) {{ return; }}
@@ -447,7 +447,7 @@ fn measure_weight(@builtin(global_invocation_id) id: vec3<u32>) {{
                 resource: wgpu::BindingResource::TextureView(&ssr.resources().ray_direction_pdf),
             },
             wgpu::BindGroupEntry {
-                binding: 9,
+                binding: 20,
                 resource: weights.as_entire_binding(),
             },
         ],
@@ -498,6 +498,26 @@ fn trace_moving_wall(
     queue: &wgpu::Queue,
     flags: FeatureFlags,
     scene: MovingWall,
+) -> ScreenSpaceReflection {
+    trace_moving_wall_with(
+        device,
+        queue,
+        flags,
+        scene,
+        [1.; 2],
+        &ScreenSpaceReflectionAttribs::default(),
+    )
+}
+
+/// `trace_moving_wall` under `attribs`, its motion in the units that
+/// `units` scales to NDC.
+fn trace_moving_wall_with(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    flags: FeatureFlags,
+    scene: MovingWall,
+    units: [f32; 2],
+    attribs: &ScreenSpaceReflectionAttribs,
 ) -> ScreenSpaceReflection {
     let mut camera = infinite_reversed_camera();
     if scene == MovingWall::Approaching {
@@ -585,7 +605,12 @@ fn trace_moving_wall(
                         },
                     ]
                 };
-                velocities.extend(half(&motion));
+                velocities.extend(half(&[
+                    motion[0] / units[0],
+                    motion[1] / units[1],
+                    motion[2],
+                    motion[3],
+                ]));
                 let illuminated = match scene {
                     MovingWall::Approaching => (slope * wall_z).abs() < 0.09,
                     MovingWall::RevealsBackground => panel,
@@ -637,7 +662,7 @@ fn trace_moving_wall(
             motion_vectors_srv: &motion,
             ssr_attribs: &ScreenSpaceReflectionAttribs {
                 ggx_importance_sample_bias: 1.,
-                ..Default::default()
+                ..*attribs
             },
             pass_timestamps: None,
             reset_accumulation: false,
@@ -656,7 +681,7 @@ fn a_moving_wall_marking_leaves_no_trail_on_a_stationary_mirror() {
     };
     for flags in [FeatureFlags::NONE, FeatureFlags::HALF_RESOLUTION] {
         let ssr = trace_moving_wall(&device, &queue, flags, MovingWall::Painted);
-        let image = read_rgba16f(&device, &queue, ssr.get_ssr_radiance_srv());
+        let image = read_floats(&device, &queue, ssr.get_ssr_radiance_srv());
         for y in [35, 37, 39] {
             for x in (21..44).step_by(2) {
                 // On the right half only one receiver per 2×2 block is
@@ -679,7 +704,7 @@ fn a_moving_panel_reveals_the_reflected_background() {
     };
     for flags in [FeatureFlags::NONE, FeatureFlags::HALF_RESOLUTION] {
         let ssr = trace_moving_wall(&device, &queue, flags, MovingWall::RevealsBackground);
-        let image = read_rgba16f(&device, &queue, ssr.get_ssr_radiance_srv());
+        let image = read_floats(&device, &queue, ssr.get_ssr_radiance_srv());
         for y in [35, 37, 39] {
             for x in [24, 25, 26, 27] {
                 let pixel = image[(y * SIZE[0] + x) as usize];
@@ -702,9 +727,9 @@ fn reflections_across_a_gap_follow_the_moving_wall() {
     };
     for flags in [FeatureFlags::NONE, FeatureFlags::HALF_RESOLUTION] {
         let ssr = trace_moving_wall(&device, &queue, flags, MovingWall::Slatted);
-        let raw = read_rgba16f(&device, &queue, &ssr.resources().radiance);
-        let current = read_rgba16f(&device, &queue, &ssr.resources().resolved_radiance);
-        let history = read_rgba16f(&device, &queue, &ssr.resources().radiance_history[1]);
+        let raw = read_floats(&device, &queue, &ssr.resources().radiance);
+        let current = read_floats(&device, &queue, &ssr.resources().resolved_radiance);
+        let history = read_floats(&device, &queue, &ssr.resources().radiance_history[1]);
         let scale = if flags == FeatureFlags::HALF_RESOLUTION {
             2
         } else {
@@ -736,6 +761,127 @@ fn reflections_across_a_gap_follow_the_moving_wall() {
     }
 }
 
+// PROVENANCE.md DFX-71. Plausible defects: a pass reads the motion without
+// its scale, or flips one axis. The oracle is equivalence: the same motion in
+// UV (+y down) with the scale that makes it NDC motion gives the frames of
+// NDC motion exactly, the scale being powers of two, over a wall that moves
+// sideways and one that approaches, whose motion has both axes, with the hits
+// taken from this frame and reprojected into the last.
+#[test]
+fn motion_in_uv_with_its_scale_reflects_as_in_ndc() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut shown = false;
+    for flags in [FeatureFlags::NONE, FeatureFlags::PREVIOUS_FRAME] {
+        for scene in [MovingWall::Painted, MovingWall::Approaching] {
+            let image = |units: [f32; 2], motion_scale: [f32; 2]| {
+                let ssr = trace_moving_wall_with(
+                    &device,
+                    &queue,
+                    flags,
+                    scene,
+                    units,
+                    &ScreenSpaceReflectionAttribs {
+                        motion_scale,
+                        ..Default::default()
+                    },
+                );
+                read_floats(&device, &queue, ssr.get_ssr_radiance_srv())
+            };
+            let ndc = image([1.; 2], [1.; 2]);
+            let lit = ndc.iter().filter(|texel| texel[0] > 0.).count();
+            assert!(lit > 50, "{flags:?}: only {lit} pixels reflect the wall");
+            assert!(
+                ndc == image([2., -2.], [2., -2.]),
+                "{flags:?}: UV motion differs"
+            );
+            shown |= ndc != image([1.; 2], [2., -2.]);
+        }
+    }
+    assert!(shown, "no scene shows a wrong scale");
+}
+
+// PROVENANCE.md DFX-71. Plausible defect: an infinite projection's surfaces
+// count as background only at depth 0, so the far plane is lost. The wall
+// stands 8 m away: with the effect's far plane at 7 m it is background and no
+// ray hits it, and at 9 m every ray hits it as with no plane at all.
+#[test]
+fn a_wall_beyond_the_far_plane_is_not_reflected() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    for flags in [FeatureFlags::NONE, FeatureFlags::HALF_RESOLUTION] {
+        let image = |far_plane_depth: f32| {
+            let ssr = trace_moving_wall_with(
+                &device,
+                &queue,
+                flags,
+                MovingWall::Painted,
+                [1.; 2],
+                &ScreenSpaceReflectionAttribs {
+                    far_plane_depth,
+                    ..Default::default()
+                },
+            );
+            read_floats(&device, &queue, ssr.get_ssr_radiance_srv())
+        };
+        let unbounded = image(0.);
+        let hits = unbounded.iter().filter(|texel| texel[3] > 0.5).count();
+        assert!(hits > 50, "{flags:?}: only {hits} pixels reflect the wall");
+        assert!(
+            image(NEAR / 7.).iter().all(|texel| *texel == [0.; 4]),
+            "{flags:?}: a wall past the far plane was reflected"
+        );
+        assert!(
+            image(NEAR / 9.) == unbounded,
+            "{flags:?}: a far plane behind the wall changed its reflection"
+        );
+    }
+}
+
+// PROVENANCE.md DFX-71. Plausible defect: last frame's depths are tested
+// against this frame's far plane depth though the near plane moved. A plane
+// `z` away has depth near / z under an infinite reversed projection, and
+// far (z - near) / (z (far - near)) under a finite conventional one.
+#[test]
+fn the_far_plane_keeps_its_distance_under_the_previous_camera() {
+    let infinite = |near: f32| CameraAttribs {
+        m_proj: [
+            1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., near, 0.,
+        ],
+        ..Default::default()
+    };
+    let previous = previous_far_plane_depth(0.1 / 1000., &infinite(0.1), &infinite(0.25), true);
+    assert!((previous - 0.25 / 1000.).abs() < 1e-9, "{previous}");
+
+    let far = 100f32;
+    let finite = |near: f32| CameraAttribs {
+        m_proj: [
+            1.,
+            0.,
+            0.,
+            0.,
+            0.,
+            1.,
+            0.,
+            0.,
+            0.,
+            0.,
+            far / (far - near),
+            1.,
+            0.,
+            0.,
+            -far * near / (far - near),
+            0.,
+        ],
+        ..Default::default()
+    };
+    let short_of_far = |near: f32| 1. - far * (50. - near) / (50. * (far - near));
+    let previous = previous_far_plane_depth(short_of_far(0.1), &finite(0.1), &finite(0.5), false);
+    assert!((previous - short_of_far(0.5)).abs() < 1e-6, "{previous}");
+}
+
 // At the luminosity stripe's centre the sign moves towards the camera along
 // its sightline. Its screen position stays fixed while its virtual image,
 // two metres below the optical axis, moves down the mirror.
@@ -746,7 +892,7 @@ fn a_sign_moving_along_the_sightline_moves_in_the_floor_mirror() {
     };
     for flags in [FeatureFlags::NONE, FeatureFlags::HALF_RESOLUTION] {
         let ssr = trace_moving_wall(&device, &queue, flags, MovingWall::Approaching);
-        let image = read_rgba16f(&device, &queue, ssr.get_ssr_radiance_srv());
+        let image = read_floats(&device, &queue, ssr.get_ssr_radiance_srv());
         // The stripe lies on Y=0. Its virtual image is at Y=-2, so its
         // displacement from the optical axis is 2 × focal length / Z.
         let focal = projection_scales().1 * SIZE[1] as f32 * 0.5;
@@ -777,7 +923,7 @@ fn a_wall_appearing_over_infinite_sky_lights_its_reflection() {
     };
     for flags in [FeatureFlags::NONE, FeatureFlags::HALF_RESOLUTION] {
         let ssr = trace_moving_wall(&device, &queue, flags, MovingWall::AppearsOverSky);
-        let image = read_rgba16f(&device, &queue, ssr.get_ssr_radiance_srv());
+        let image = read_floats(&device, &queue, ssr.get_ssr_radiance_srv());
         for y in [37, 39] {
             for x in [22, 23, 24, 25] {
                 // Below the optical axis the mirror sees the wall above the
@@ -842,7 +988,7 @@ fn a_ray_along_the_view_direction_takes_the_weight_floor() {
             ("SSR_OPTION_INVERTED_DEPTH", "1"),
             ("SSR_OPTION_PREVIOUS_FRAME", "0"),
             ("SSR_OPTION_HALF_RESOLUTION", "0"),
-            ("SSR_DENOISER_TILE_SIZE", "8"),
+            ("SSR_TILE_SIZE", "8"),
         ],
     );
     // Per ray: the normal facing the viewer (N = V), facing away (N = -V,
@@ -850,7 +996,7 @@ fn a_ray_along_the_view_direction_takes_the_weight_floor() {
     // roughness. NdotV is clamped as the pass clamps it.
     source.push_str(
         r#"
-@group(0) @binding(9) var<storage, read_write> measured: array<vec2<f32>>;
+@group(0) @binding(20) var<storage, read_write> measured: array<vec2<f32>>;
 @compute @workgroup_size(1)
 fn measure_weight(@builtin(global_invocation_id) id: vec3<u32>) {
     let Ray = textureLoad(g_TextureRayDirectionPDF, vec2<i32>(i32(id.x), 0), 0).xyz;
@@ -903,7 +1049,7 @@ fn measure_weight(@builtin(global_invocation_id) id: vec3<u32>) {
                 resource: wgpu::BindingResource::TextureView(&ray_texture),
             },
             wgpu::BindGroupEntry {
-                binding: 9,
+                binding: 20,
                 resource: output.as_entire_binding(),
             },
         ],
@@ -1061,7 +1207,7 @@ fn kept_bind_groups_follow_the_views_they_bind() {
     // The wall's light, divided out of the premultiplied hits of the
     // intersection's own output.
     let reflected = |ssr: &ScreenSpaceReflection| {
-        let hits: Vec<f32> = read_rgba16f(&device, &queue, &ssr.resources().radiance)
+        let hits: Vec<f32> = read_floats(&device, &queue, &ssr.resources().radiance)
             .into_iter()
             .filter(|texel| texel[3] > 0.5)
             .map(|texel| texel[0] / texel[3])

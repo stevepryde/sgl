@@ -385,7 +385,7 @@ impl View {
         self.depth_of_field.forget_inputs();
         self.motion_blur.forget_inputs();
         self.post.resize(device, sizes, sizing.bloom_targets);
-        self.transparent.resize(device, &self.targets);
+        self.transparent.resize();
         self.reflections.resize(device, render);
         // Every other stage's groups that bind the replaced targets, which
         // a view resized and not rendered (a planar reflector's kept
@@ -630,6 +630,7 @@ impl View {
                 self.pending_reset = false;
             }
             self.finished = Some(attempt);
+            self.targets.finish_depth();
             self.shadows.local.finish_frame();
             self.cull.finish_frame();
             self.exposure.finish_frame();
