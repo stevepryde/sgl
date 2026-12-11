@@ -257,6 +257,7 @@ fn rig(gpu: &Gpu, quality: DynamicGiQuality, emitter: Emitter) -> (Rig, Instance
     rig.look_view(REFERENCE, Pose::at(REFERENCE_EYE));
     for view in &mut rig.views {
         view.settings.dynamic_gi = quality;
+        view.settings.diagnostics.capture_source_id = true;
         view.input.hemisphere_light = HemisphereLight {
             sky_color: [0.; 3],
             ground_color: [0.; 3],

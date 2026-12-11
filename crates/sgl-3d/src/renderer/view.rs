@@ -282,7 +282,7 @@ impl View {
                     .map(crate::stages::dynamic_gi::DynamicGi::probes),
             )
         });
-        let targets = boxed(|| SharedTargets::new(device, render, false));
+        let targets = boxed(|| SharedTargets::new(device, queue, render, false));
         let cull = boxed(|| Cull::new(device));
         let exposure = boxed(|| Exposure::new(device));
         let first_frame = effective::first_frame(
@@ -379,7 +379,7 @@ impl View {
         if self.sizes == sizes && self.preset == settings.preset {
             return;
         }
-        *self.targets = SharedTargets::new(device, render, self.targets.surface.is_some());
+        self.targets.resize(device, render);
         self.exposure.forget_inputs();
         self.hdr_effect.forget_inputs();
         self.depth_of_field.forget_inputs();

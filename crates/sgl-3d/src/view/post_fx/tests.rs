@@ -58,7 +58,7 @@ const FULLSCREEN: &str =
 /// A G-buffer holding `column`'s surfaces, at SGL3D's infinite reversed-Z
 /// depth near / z (0 the sky), and `motion`.
 fn gbuffer(device: &wgpu::Device, queue: &wgpu::Queue, mirrored: bool) -> SharedTargets {
-    let targets = SharedTargets::new(device, SIZE, false);
+    let targets = SharedTargets::new(device, queue, SIZE, false);
     let halves: Vec<u16> = (0..SIZE[1])
         .flat_map(|y| (0..SIZE[0]).map(move |x| motion(x, y, mirrored)))
         .flatten()

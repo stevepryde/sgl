@@ -285,6 +285,10 @@ pub(crate) struct Effective {
     /// Source completion keeps the deferred dynamic GI light, for
     /// diagnostics, while `deferred_gi`.
     pub capture_dynamic_gi_light: bool,
+    /// The camera's opaque lighting writes `targets.source_id`: while
+    /// world-space reflections run, the frame probe observes the frame or
+    /// `Diagnostics::capture_source_id` asks for it.
+    pub source_id: bool,
 }
 
 impl Effective {

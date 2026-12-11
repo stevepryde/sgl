@@ -253,7 +253,13 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
     renderer.encode_test_opaque(device, queue, &mut encoder, &scene, &mut frame, fused);
     queue.submit([encoder.finish()]);
     let targets = renderer.targets();
-    let material = test_support::read(device, queue, targets.material.texture(), 8);
+    let material_bpp = targets
+        .material
+        .texture()
+        .format()
+        .block_copy_size(None)
+        .unwrap();
+    let material = test_support::read(device, queue, targets.material.texture(), material_bpp);
     let f0 = test_support::read(device, queue, targets.f0.texture(), 4);
     let color = test_support::read(device, queue, targets.color.texture(), 8);
     let probes = QUADRANTS
@@ -262,7 +268,7 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
             let code = f32::from(f0[p * 4 + 3]);
             Probe {
                 f0: [0, 1, 2].map(|c| f32::from(f0[p * 4 + c]) / 255.),
-                f90: test_support::half(&material[p * 8 + 6..]),
+                f90: f32::from(material[p * material_bpp as usize + 1]) / 255.,
                 // gbuffer.wgsl's code: 1 + occlusion in 126ths, and 127
                 // more where the surface takes baked scene lights.
                 occlusion: (code - if code >= 128. { 128. } else { 1. }) / 126.,
@@ -335,7 +341,7 @@ fn occlusion_and_specular_maps_shade_as_their_products() {
             );
         }
         assert!(
-            (probe.f90 - specular).abs() <= 1e-3,
+            (probe.f90 - specular).abs() <= F0_STEP,
             "quadrant {at:?}: F90 {}, the strength {specular}",
             probe.f90
         );
@@ -429,7 +435,7 @@ fn a_shader_material_samples_these_maps_too() {
             );
         }
         assert!(
-            (probe.f90 - specular).abs() <= 1e-3
+            (probe.f90 - specular).abs() <= F0_STEP
                 && (probe.occlusion - occlusion).abs() <= OCCLUSION_STEP,
             "quadrant {at:?}: F90 {} and occlusion {}, the products {specular} and {occlusion}",
             probe.f90,
@@ -491,7 +497,7 @@ fn a_basic_device_shades_these_maps_factors_and_keeps_packed_occlusion() {
     for (at, probe) in QUADRANTS.into_iter().zip(&separate) {
         assert!(
             (probe.occlusion - 1.).abs() <= OCCLUSION_STEP
-                && (probe.f90 - SPECULAR_FACTOR).abs() <= 1e-3,
+                && (probe.f90 - SPECULAR_FACTOR).abs() <= F0_STEP,
             "quadrant {at:?}: occlusion {} and F90 {} on Basic",
             probe.occlusion,
             probe.f90

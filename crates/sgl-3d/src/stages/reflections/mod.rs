@@ -163,6 +163,18 @@ impl Reflections {
     /// groups, which bind the view's targets its resize replaced (#1007).
     pub fn resize(&mut self, device: &wgpu::Device, size: [u32; 2]) {
         self.source.resize(device, size);
+        self.forget_methods();
+    }
+
+    /// Lets go of every reflection pass's groups when an optional G-buffer
+    /// target (`material`, `anisotropy`, `source_id`) is replaced without a
+    /// resize.
+    pub fn forget_inputs(&mut self) {
+        self.source.forget_inputs();
+        self.forget_methods();
+    }
+
+    fn forget_methods(&mut self) {
         if let Some(velvet) = self.velvet.ready_mut() {
             velvet.forget_inputs();
         }

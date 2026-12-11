@@ -697,6 +697,11 @@ mod diagnostics {
         /// it computes (`DiagnosticTarget::DynamicGiLight`) in a target of
         /// its own, which it otherwise never writes. The image is identical.
         pub capture_dynamic_gi_light: bool,
+        /// The camera's opaque lighting writes the raster source identity
+        /// target (`DiagnosticTarget::SourceId`) even when neither
+        /// world-space reflections nor `frame_probe` needs it. The image is
+        /// identical.
+        pub capture_source_id: bool,
         /// Each frame that runs the dynamic GI volume counts its probes,
         /// its rays and the BVH walks they and their visibility rays make,
         /// read back without blocking: `Renderer::take_dynamic_gi_reports`.

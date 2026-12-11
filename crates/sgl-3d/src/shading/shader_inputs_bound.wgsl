@@ -2,6 +2,7 @@
 // 2's parameter blocks of a material with a game's shader: this frame's and
 // the last submitted frame's (Scene::set_shader_parameters), visible to the
 // vertex and fragment stages. Rust layout: shading::bind::group2.
+const MATERIAL_HAS_SHADER:bool=true;
 @group(2) @binding(20) var<uniform> shader_params:ShaderParams;
 @group(2) @binding(21) var<uniform> previous_shader_params:ShaderParams;
 // Group 1's instance shader data (Scene::set_instance_shader_data), beside

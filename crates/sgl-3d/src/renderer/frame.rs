@@ -245,11 +245,13 @@ fn frame(
             );
             #[allow(unused_mut)]
             let mut effective = secondary(effective, &primary);
-            // The frame probe observes the views a game lists.
+            // The frame probe and diagnostic source-identity capture observe
+            // the views a game lists, never a planar reflector's picture.
             #[cfg(feature = "diagnostics")]
             {
                 effective.frame_probe = false;
             }
+            effective.source_id = false;
             Some((shown, (history, effective)))
         }));
     }

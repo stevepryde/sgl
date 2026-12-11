@@ -409,9 +409,12 @@ fn completion_occludes_ambient_diffuse_by_the_frames_visibility() {
             let through = multi_bounce(visibility, albedo);
             for c in 0..3 {
                 let expected = color[c] * through;
-                // The albedo's step in lit colour's alpha moves the fit by
-                // at most 0.39 of it (its greatest slope in the albedo).
-                let tolerance = expected / 512. + color[c] * 0.39 * 0.5 / 118. + 1e-5;
+                // `AMBIENT` stores R/G with 6-bit mantissa (1/128 half-step) and
+                // B with 5-bit mantissa (1/64 half-step) in `Rg11b10Ufloat`, and
+                // `COLOR.a` encodes albedo in 19 steps (18 intervals; multi-bounce
+                // slope <= 0.39 in albedo).
+                let ambient_step = if c == 2 { 1. / 64. } else { 1. / 128. };
+                let tolerance = color[c] * (ambient_step + 0.39 * 0.5 / 18.) + 1e-5;
                 assert!(
                     (composite[c] - expected).abs() <= tolerance,
                     "albedo {albedo}, pixel {pixel} channel {c}: composite {} for colour {} at visibility {visibility}",
@@ -597,8 +600,11 @@ fn a_packed_occlusion_map_occludes_ambient_diffuse() {
                     }
                     for c in 0..3 {
                         let expected = color[c] * multi_bounce(visibility, 0.5);
-                        let tolerance = color[c] * multi_bounce_slope(0.5) * 0.5 / 126.
-                            + expected / 512.
+                        let ambient_step = if c == 2 { 1. / 64. } else { 1. / 128. };
+                        let tolerance = color[c]
+                            * (multi_bounce_slope(0.5) * 0.5 / 126.
+                                + 0.39 * 0.5 / 18.
+                                + ambient_step)
                             + 1e-5;
                         assert!(
                             (composite[c] - expected).abs() <= tolerance,
@@ -879,8 +885,12 @@ fn assert_specular_occlusion(name: &str, [full, half_visible, none]: &[Vec<f32>;
                 "{name}, value {index}: keeps {kept} of {full} at visibility 0.5"
             );
         }
+        // `AMBIENT` (`Rg11b10Ufloat`) truncates R/G by up to 1 ULP (<= 1/64)
+        // and B by up to 1 ULP (<= 1/32) relative to `COLOR` (`Rgba16Float`),
+        // leaving at most that fraction unsubtracted when `visibility == 0`.
+        let ambient_step = if index % 3 == 2 { 1. / 32. } else { 1. / 64. };
         assert!(
-            none <= full / 512. + 1e-5,
+            none <= full * ambient_step + 1e-5,
             "{name}, value {index}: {none} of {full} at visibility 0"
         );
     }
@@ -917,8 +927,9 @@ fn a_packed_occlusion_map_occludes_multiple_scattered_specular() {
     // material hides all of its ambient light.
     let medium = occluded_metal(fill, Quality::Medium).unwrap();
     for (index, (&full, &none)) in medium[0].iter().zip(&medium[2]).enumerate() {
+        let ambient_step = if index % 3 == 2 { 1. / 32. } else { 1. / 64. };
         assert!(
-            none <= full / 512. + 1e-5,
+            none <= full * ambient_step + 1e-5,
             "ambient occlusion Medium, value {index}: {none} of {full} at visibility 0"
         );
     }

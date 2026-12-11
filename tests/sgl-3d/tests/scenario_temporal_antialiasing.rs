@@ -218,6 +218,7 @@ fn motion_vectors_match_the_script() {
             }
             None => rig.insert(scenario.rig(&gpu, VIEW, Antialiasing::Taa)),
         };
+        rig.views[0].settings.diagnostics.capture_source_id = true;
         for f in 0..=frame {
             scenario.render(rig, f);
         }
@@ -328,6 +329,7 @@ fn a_still_scene_far_from_the_origin_writes_no_motion() {
             }
             None => rig.insert(scenario.rig(&gpu, VIEW, Antialiasing::Taa)),
         };
+        rig.views[0].settings.diagnostics.capture_source_id = true;
         let mut largest = [0f32; 2];
         for frame in 0..4 {
             scenario.render(rig, frame);

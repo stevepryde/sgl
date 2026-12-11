@@ -96,6 +96,13 @@ fn diagnostics_switch_layers_between_frames_and_return_probe_reports() {
             .is_none(),
         "the tone-mapped target was not captured"
     );
+    assert!(
+        renderer
+            .view
+            .diagnostic_target(DiagnosticTarget::SourceId)
+            .is_none(),
+        "the source-identity target was not captured"
+    );
     settings.diagnostics.disable.instance_emission = true;
     let dark = frame(&mut renderer, &mut scene, &settings);
     assert!(center(&dark) < 0.01, "{}", center(&dark));
@@ -107,6 +114,12 @@ fn diagnostics_switch_layers_between_frames_and_return_probe_reports() {
         renderer
             .view
             .diagnostic_target(DiagnosticTarget::ToneMapped)
+            .is_some()
+    );
+    assert!(
+        renderer
+            .view
+            .diagnostic_target(DiagnosticTarget::SourceId)
             .is_some()
     );
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();

@@ -459,8 +459,12 @@ fn resolved_rays(
     let texels = (size[0] * size[1]) as usize;
     let traced = (reduced[0] * reduced[1]) as usize;
     let normal = test_support::hdr_texture(device, queue, size, &vec![[0.; 4]; texels]);
-    let material =
-        test_support::hdr_texture(device, queue, size, &vec![[0., roughness, 0., 1.]; texels]);
+    let material = test_support::hdr_texture(
+        device,
+        queue,
+        size,
+        &vec![crate::shading::gbuffer::encode_material(0., roughness, 0., 1.); texels],
+    );
     let f0 = test_support::hdr_texture(device, queue, size, &vec![[1.; 4]; texels]);
     let indirect = test_support::hdr_texture(
         device,

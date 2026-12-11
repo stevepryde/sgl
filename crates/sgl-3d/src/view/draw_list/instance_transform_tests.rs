@@ -87,13 +87,14 @@ fn scaled_and_mirrored_instances_preserve_normals_and_material_sides() {
                     ..Settings::default()
                 },
             );
+            let anisotropy_inline = renderer.test_anisotropy_inline();
             let mut stable_formats = vec![
                 shading::gbuffer::NORMAL,
-                shading::gbuffer::MATERIAL,
+                shading::gbuffer::MATERIAL_BASE,
                 shading::gbuffer::MOTION,
                 shading::gbuffer::F0,
             ];
-            if renderer.test_anisotropy_inline() {
+            if anisotropy_inline {
                 stable_formats.push(shading::gbuffer::ANISOTROPY);
             }
             let stable: Vec<_> = stable_formats
@@ -102,14 +103,19 @@ fn scaled_and_mirrored_instances_preserve_normals_and_material_sides() {
                 .collect();
             let color = [shading::gbuffer::COLOR, shading::gbuffer::MOTION]
                 .map(|format| target(&device, format));
-            let full = renderer.test_fused_supported().then(|| {
+            let full_targets = shading::gbuffer::GBufferTargets {
+                coated: false,
+                anisotropy: true,
+                source_id: true,
+            };
+            let full = renderer.test_fused_fits(full_targets).then(|| {
                 [
                     shading::gbuffer::NORMAL,
-                    shading::gbuffer::MATERIAL,
+                    shading::gbuffer::MATERIAL_BASE,
                     shading::gbuffer::MOTION,
                     shading::gbuffer::F0,
                     shading::gbuffer::COLOR,
-                    shading::gbuffer::AMBIENT,
+                    shading::gbuffer::ambient_format(&device),
                     shading::gbuffer::SOURCE_ID,
                     shading::gbuffer::ANISOTROPY,
                 ]
@@ -230,7 +236,10 @@ fn scaled_and_mirrored_instances_preserve_normals_and_material_sides() {
                                 0 => renderer.draw_test_camera(
                                     &scene,
                                     &mut pass,
-                                    GeometryPass::GBuffer,
+                                    GeometryPass::GBuffer {
+                                        coated: false,
+                                        anisotropy: anisotropy_inline,
+                                    },
                                 ),
                                 1 => renderer.draw_test_camera(
                                     &scene,
@@ -243,6 +252,7 @@ fn scaled_and_mirrored_instances_preserve_normals_and_material_sides() {
                                     GeometryPass::Fused {
                                         shadows: crate::shading::programs::CameraShadows::Maps,
                                         deferred_gi: false,
+                                        targets: full_targets,
                                     },
                                 ),
                             }

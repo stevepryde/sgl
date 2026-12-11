@@ -155,8 +155,9 @@ fn passes_that_sample_none_of_these_maps_key_none_of_them() {
     ] {
         assert_eq!(key(pass, mapped), key(pass, plain), "{pass:?}");
     }
-    assert_ne!(
-        key(GeometryPass::GBuffer, mapped),
-        key(GeometryPass::GBuffer, plain)
-    );
+    let gbuffer = GeometryPass::GBuffer {
+        coated: false,
+        anisotropy: false,
+    };
+    assert_ne!(key(gbuffer, mapped), key(gbuffer, plain));
 }

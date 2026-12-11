@@ -27,7 +27,7 @@ struct StableMaterial {
  f0:vec4<f32>,
  anisotropy:vec4<f32>,
 }
-fn stable_material(s:Surface)->StableMaterial {
+fn stable_material_lobe(s:Surface,lobe:SurfaceBaseLobe)->StableMaterial {
  // Preserve both lobes: the base follows normal/bump maps, the coat its
  // clearcoat normal map where the record has a coat, else the geometry
  // normal, also where the Surface takes the base normal for want of a coat:
@@ -38,11 +38,16 @@ fn stable_material(s:Surface)->StableMaterial {
  // (surface_environment_lobe).
  var o:StableMaterial;
  o.normal=gbuffer_encode_normals(s.normal,select(s.geometry_normal,s.coat_normal,material.coat>0.));
- let lobe=surface_environment_lobe(surface_f0(s),surface_f90(s),surface_sheen_scaling(s));
  o.f0=gbuffer_encode_f0(lobe.f0,!s.unlit,takes_baked_lights(s.baked,s.lightmap_uv,s.moving),s.occlusion);
  o.material=gbuffer_encode_material(s.coat_roughness,s.roughness,s.coat,lobe.f90);
  o.anisotropy=gbuffer_encode_anisotropy(s.anisotropy,s.environment_scale);
  return o;
+}
+fn stable_material_reflecting(s:Surface,reflectance:SurfaceReflectance)->StableMaterial {
+ return stable_material_lobe(s,surface_environment_lobe(reflectance.f0,reflectance.f90,reflectance.sheen_scaling));
+}
+fn stable_material(s:Surface)->StableMaterial {
+ return stable_material_lobe(s,surface_environment_lobe(surface_f0(s),surface_f90(s),surface_sheen_scaling(s)));
 }
 struct StableOutput {
  @location(0) normal:vec4<f32>,
@@ -55,12 +60,60 @@ fn stable_surface(i:Fragment,s:Surface)->StableOutput {
  let m=stable_material(s);
  return StableOutput(m.normal,m.material,fragment_velocity(i),m.f0,m.anisotropy);
 }
+// Unlit G-buffer early-out, shared by two-pass and fused entry points (AR-3):
+// writes the shaded side's world geometry normal (for SSR hit validation on
+// unlit emitters), neutral material and anisotropy, unlit f0 (0) and motion,
+// skipping normal/bump maps, roughness filtering, decals and raster_surface.
+fn unlit_alpha_discard(i:Fragment,front:bool) {
+ if alpha_mask {
+  var alpha:f32;
+  if MATERIAL_HAS_SHADER {
+   alpha=raster_material(i,front).base_color.a;
+  } else {
+   alpha=material_base_color(i.uv,i.uv1,i.color).a*object_override_tint(fragment_object(i)).a;
+  }
+  material_alpha_discard(alpha);
+ }
+}
+fn stable_unlit(i:Fragment,front:bool)->StableOutput {
+ let n=surface_geometry_normal(i,front);
+ return StableOutput(
+  gbuffer_encode_normals(n,n),
+  gbuffer_encode_material(0.,1.,0.,0.),
+  fragment_velocity(i),
+  vec4(0.),
+  gbuffer_encode_anisotropy(vec4(0.),1.),
+ );
+}
+struct UnlitShaded {
+ shaded:Shaded,
+ alpha:f32,
+}
+fn raster_unlit_shaded(i:Fragment,front:bool)->UnlitShaded {
+ var base:vec4<f32>;
+ var emission:vec3<f32>;
+ if MATERIAL_HAS_SHADER {
+  let m=raster_material(i,front);
+  base=m.base_color;
+  emission=m.emission;
+ } else {
+  let object=fragment_object(i);
+  base=material_base_color(i.uv,i.uv1,i.color)*object_override_tint(object);
+  emission=material.emission*material_map_sample(emission_map,MATERIAL_SLOT_EMISSION,surface_map_uv(i,MATERIAL_SLOT_EMISSION),view.mip_bias).rgb+object_override_emission(object);
+ }
+ material_alpha_discard(base.a);
+ return UnlitShaded(shade_unlit(unlit_surface(base,raster_emission(i,emission))),base.a);
+}
 // The G-buffer records no emission.
 fn stable_raster_surface(i:Fragment,front:bool)->Surface {
  return raster_surface(i,front,raster_material(i,front),cluster_range(i.world,i.clip.xy));
 }
 @fragment fn stable_fs(i:Fragment,@builtin(front_facing) raster_front:bool)->StableOutput {
  let front=object_front_face(i,raster_front);
+ if (material.flags&MATERIAL_UNLIT)!=0u {
+  unlit_alpha_discard(i,front);
+  return stable_unlit(i,front);
+ }
  let s=stable_raster_surface(i,front);
  material_alpha_discard(s.base.a);
  return stable_surface(i,s);
@@ -72,41 +125,40 @@ struct ShadedFragment {
  motion:vec4<f32>,
 }
 // A camera view's lit colour and ambient target texel for `shaded`: its
-// ambient light, and that light's split in lit colour's alpha, which source
-// completion reads (shading/gbuffer.wgsl).
+// ambient light, and that light's split and sky visibility in lit colour's
+// alpha, which source completion and composition read (shading/gbuffer.wgsl).
 fn camera_color(shaded:Shaded)->vec4<f32> {
- let split=gbuffer_encode_ambient_split(shaded.ambient,shaded.multi,shaded.albedo);
+ let split=gbuffer_encode_ambient_split(shaded.ambient,shaded.multi,shaded.albedo,shaded.sky_visibility);
  if shaded.deferred {
   return vec4(shaded.color,gbuffer_encode_deferred_split(split));
  }
  return vec4(shaded.color,split);
 }
 fn camera_ambient(shaded:Shaded)->vec4<f32> {
- return gbuffer_encode_ambient(shaded.ambient,shaded.multi,shaded.sky_visibility);
+ return gbuffer_encode_ambient(shaded.ambient,shaded.multi);
 }
-fn shade_surface(i:Fragment,raster_front:bool,context:ShadeContext)->ShadedFragment {
+fn shade_surface(i:Fragment,raster_front:bool,camera_only:bool)->ShadedFragment {
  let front=object_front_face(i,raster_front);
- // Keep split lighting's early unlit exit before normal maps and BRDF
+ // Early unlit exit before cluster lookup, decals, normal maps and BRDF
  // sampling: an unlit material reads only its base colour and emission.
- var shaded:Shaded;
- var alpha:f32;
  if (material.flags&MATERIAL_UNLIT)!=0u {
-  let m=raster_material(i,front);
-  alpha=m.base_color.a;
-  material_alpha_discard(alpha);
-  shaded=shade_unlit(unlit_surface(m.base_color,raster_emission(i,m.emission)));
- } else {
-  let s=raster_surface(i,front,raster_material(i,front),context.clusters);
-  alpha=s.base.a;
-  material_alpha_discard(alpha);
-  shaded=shade_lit(s,context);
+  let unlit=raster_unlit_shaded(i,front);
+  return ShadedFragment(unlit.shaded,unlit.alpha,fragment_velocity(i));
  }
- return ShadedFragment(shaded,alpha,fragment_velocity(i));
+ var context:ShadeContext;
+ if camera_only {
+  context=camera_raster_context(i);
+ } else {
+  context=raster_context(i);
+ }
+ let s=raster_surface(i,front,raster_material(i,front),context.clusters);
+ material_alpha_discard(s.base.a);
+ return ShadedFragment(shade_lit(s,context),s.base.a,fragment_velocity(i));
 }
 // Probe captures, which keep their ambient light, occluded by their
 // material's occlusion, in color.
 @fragment fn fs(i:Fragment,@builtin(front_facing) front:bool)->SceneOutput {
- let s=shade_surface(i,front,raster_context(i));
+ let s=shade_surface(i,front,false);
  return SceneOutput(vec4(s.shaded.color,s.alpha),s.motion);
 }
 
@@ -121,6 +173,11 @@ struct LegacyStableOutput {
 }
 @fragment fn stable_legacy_fs(i:Fragment,@builtin(front_facing) raster_front:bool)->LegacyStableOutput {
  let front=object_front_face(i,raster_front);
+ if (material.flags&MATERIAL_UNLIT)!=0u {
+  unlit_alpha_discard(i,front);
+  let u=stable_unlit(i,front);
+  return LegacyStableOutput(u.normal,u.material,u.motion,u.f0);
+ }
  let surface=stable_raster_surface(i,front);
  material_alpha_discard(surface.base.a);
  let s=stable_surface(i,surface);
@@ -128,6 +185,10 @@ struct LegacyStableOutput {
 }
 @fragment fn anisotropy_fs(i:Fragment,@builtin(front_facing) raster_front:bool)->@location(0) vec4<f32> {
  let front=object_front_face(i,raster_front);
+ if (material.flags&MATERIAL_UNLIT)!=0u {
+  unlit_alpha_discard(i,front);
+  return gbuffer_encode_anisotropy(vec4(0.),1.);
+ }
  let s=stable_raster_surface(i,front);
  material_alpha_discard(s.base.a);
  return gbuffer_encode_anisotropy(s.anisotropy,s.environment_scale);
@@ -207,7 +268,7 @@ struct SourceOutput {
  @location(3) source_id:vec2<u32>,
 }
 @fragment fn source_fs(i:Fragment,@builtin(front_facing) front:bool)->SourceOutput {
- let s=shade_surface(i,front,camera_raster_context(i));
+ let s=shade_surface(i,front,true);
  return SourceOutput(camera_color(s.shaded),camera_ambient(s.shaded),s.motion,i.source_id);
 }
 
@@ -227,17 +288,18 @@ struct FusedOpaqueOutput {
 }
 @fragment fn fused_opaque_fs(i:Fragment,@builtin(front_facing) raster_front:bool)->FusedOpaqueOutput {
  let front=object_front_face(i,raster_front);
- var context=camera_raster_context(i);
+ if (material.flags&MATERIAL_UNLIT)!=0u {
+  let unlit=raster_unlit_shaded(i,front);
+  let stable=stable_unlit(i,front);
+  return FusedOpaqueOutput(stable.normal,stable.material,stable.motion,stable.f0,camera_color(unlit.shaded),vec4(0.),i.source_id,stable.anisotropy);
+ }
+ let context=camera_raster_context(i);
  let s=raster_surface(i,front,raster_material(i,front),context.clusters);
  material_alpha_discard(s.base.a);
- let stable=stable_surface(i,s);
- var shaded:Shaded;
- if s.unlit {
-  shaded=shade_unlit(s);
- } else {
-  shaded=shade_lit(s,context);
- }
- return FusedOpaqueOutput(stable.normal,stable.material,stable.motion,stable.f0,camera_color(shaded),camera_ambient(shaded),i.source_id,stable.anisotropy);
+ let reflectance=surface_reflectance(s,surface_dfg(specular_nv(s.normal,s.view),s.roughness));
+ let m=stable_material_reflecting(s,reflectance);
+ let shaded=shade_lit_reflecting(s,context,reflectance);
+ return FusedOpaqueOutput(m.normal,m.material,fragment_velocity(i),m.f0,camera_color(shaded),camera_ambient(shaded),i.source_id,m.anisotropy);
 }
 
 // The receiver pass (stages/transparent): a blended receiver of screen-space

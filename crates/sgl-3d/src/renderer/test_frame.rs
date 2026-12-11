@@ -241,12 +241,20 @@ impl TestRenderer {
         let input = *input;
         let Self { renderer, view } = self;
         let shared = &mut renderer.shared;
-        let effective = super::effective::resolve(
+        let mut effective = super::effective::resolve(
             settings,
             &input,
             super::effective::SceneContent::of(scene, &input),
             shared.device(false, view.cull.occlusion_supported()),
         );
+        let gbuffer = crate::shading::gbuffer::GBufferTargets::of(scene, effective.source_id);
+        effective.fused = effective.fused && shared.pipelines.fused_fits(gbuffer);
+        if view.targets.fit(device, gbuffer) {
+            view.reflections.forget_inputs();
+            if let Some(post_fx) = view.post_fx.as_mut() {
+                post_fx.forget_inputs();
+            }
+        }
         shared.pipelines.specialise_for(
             effective.layers,
             scene,
@@ -586,7 +594,12 @@ impl TestRenderer {
 
     /// Whether this device writes the G-buffer and lighting in one pass.
     pub(crate) fn test_fused_supported(&self) -> bool {
-        self.renderer.shared.pipelines.fused_supported
+        self.renderer.shared.pipelines.fused_supported()
+    }
+
+    /// Whether this device fits `Fused` with `targets`.
+    pub(crate) fn test_fused_fits(&self, targets: crate::shading::gbuffer::GBufferTargets) -> bool {
+        self.renderer.shared.pipelines.fused_fits(targets)
     }
 
     /// Whether the G-buffer pass writes anisotropy itself.

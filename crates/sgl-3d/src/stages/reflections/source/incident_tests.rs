@@ -155,7 +155,11 @@ fn incident_environment_is_complete_without_doubling_primary() {
             ("probe", &probes, [1., 0.5, 2.]),
         ] {
             for roughness in [0.05, 0.19, 0.21, 0.69, 0.71] {
-                let material = color("metal source roughness", [1., roughness, 0., 1.], false);
+                let material = color(
+                    "metal source roughness",
+                    crate::shading::gbuffer::encode_material(1., roughness, 0., 1.),
+                    false,
+                );
                 let mut reference = Vec::new();
                 for (name, cutoff, fade) in [
                     ("disabled", 0.0f32, 0.05),

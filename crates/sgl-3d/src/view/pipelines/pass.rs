@@ -8,8 +8,13 @@ pub(crate) enum GeometryPass {
     /// Lit colour and motion with depth: probe captures and standalone
     /// camera draws.
     Forward,
-    /// The G-buffer and depth.
-    GBuffer,
+    /// The G-buffer and depth: `coated` widens `MATERIAL` from `Rg8Unorm` to
+    /// `Rgba8Unorm`, and `anisotropy` includes `ANISOTROPY` inline when the
+    /// scene holds it and the device's attachment budget fits it.
+    GBuffer {
+        coated: bool,
+        anisotropy: bool,
+    },
     /// Depth alone, with no colour target: the fused form's prepass
     /// (`stages::opaque`), whose depth the fused pass shades at `Equal`.
     /// An opaque material's vertices are placed by position alone
@@ -30,6 +35,7 @@ pub(crate) enum GeometryPass {
     Lighting {
         shadows: crate::shading::programs::CameraShadows,
         deferred_gi: bool,
+        source_id: bool,
     },
     /// `GBuffer` and `Lighting` in one pass at the depth prepass's depth
     /// (`Depth`), tested `Equal` without writing it, so each pixel is
@@ -40,6 +46,7 @@ pub(crate) enum GeometryPass {
     Fused {
         shadows: crate::shading::programs::CameraShadows,
         deferred_gi: bool,
+        targets: gbuffer::GBufferTargets,
     },
     /// A GPU-built directional cascade's casters, pulled as the camera's
     /// are, their positions from the positions slab their set binds.
@@ -168,7 +175,7 @@ pub(crate) fn depth(pass: GeometryPass) -> (bool, wgpu::CompareFunction) {
         | GeometryPass::VolumeEntry
         | GeometryPass::VolumeExit
         | GeometryPass::VolumeSecondExit => (true, Greater),
-        GeometryPass::GBuffer | GeometryPass::Depth => (true, GreaterEqual),
+        GeometryPass::GBuffer { .. } | GeometryPass::Depth => (true, GreaterEqual),
         GeometryPass::GBufferAnisotropy
         | GeometryPass::Lighting { .. }
         | GeometryPass::Fused { .. }
@@ -180,45 +187,49 @@ pub(crate) fn depth(pass: GeometryPass) -> (bool, wgpu::CompareFunction) {
     }
 }
 
-/// The colour targets `pass` writes, `GBuffer` with anisotropy when
-/// `anisotropy_inline`: the layout of its render pass, which the backdrop
-/// draws drawn in that pass take too (`stages::opaque::backdrop`).
-pub(crate) fn targets(pass: GeometryPass, anisotropy_inline: bool) -> Vec<wgpu::TextureFormat> {
+/// The colour targets `pass` writes, using `ambient` (`gbuffer::ambient_format`)
+/// for the ambient attachment and `None` for omitted optional MRTs
+/// (`source_id`, `anisotropy`): the layout of its render pass, which the
+/// backdrop draws drawn in that pass take too (`stages::opaque::backdrop`).
+pub(crate) fn targets(
+    pass: GeometryPass,
+    ambient: wgpu::TextureFormat,
+) -> Vec<Option<wgpu::TextureFormat>> {
     use GeometryPass::*;
     match pass {
-        Forward => vec![gbuffer::COLOR, gbuffer::MOTION],
-        GBuffer => {
+        Forward => vec![Some(gbuffer::COLOR), Some(gbuffer::MOTION)],
+        GBuffer { coated, anisotropy } => {
             let mut targets = vec![
-                gbuffer::NORMAL,
-                gbuffer::MATERIAL,
-                gbuffer::MOTION,
-                gbuffer::F0,
+                Some(gbuffer::NORMAL),
+                Some(gbuffer::material_format(coated)),
+                Some(gbuffer::MOTION),
+                Some(gbuffer::F0),
             ];
-            if anisotropy_inline {
-                targets.push(gbuffer::ANISOTROPY);
+            if anisotropy {
+                targets.push(Some(gbuffer::ANISOTROPY));
             }
             targets
         }
-        GBufferAnisotropy => vec![gbuffer::ANISOTROPY],
-        Lighting { .. } => vec![
-            gbuffer::COLOR,
-            gbuffer::AMBIENT,
-            gbuffer::MOTION,
-            gbuffer::SOURCE_ID,
+        GBufferAnisotropy => vec![Some(gbuffer::ANISOTROPY)],
+        Lighting { source_id, .. } => vec![
+            Some(gbuffer::COLOR),
+            Some(ambient),
+            Some(gbuffer::MOTION),
+            source_id.then_some(gbuffer::SOURCE_ID),
         ],
-        Fused { .. } => vec![
-            gbuffer::NORMAL,
-            gbuffer::MATERIAL,
-            gbuffer::MOTION,
-            gbuffer::F0,
-            gbuffer::COLOR,
-            gbuffer::AMBIENT,
-            gbuffer::SOURCE_ID,
-            gbuffer::ANISOTROPY,
+        Fused { targets, .. } => vec![
+            Some(gbuffer::NORMAL),
+            Some(gbuffer::material_format(targets.coated)),
+            Some(gbuffer::MOTION),
+            Some(gbuffer::F0),
+            Some(gbuffer::COLOR),
+            Some(ambient),
+            targets.source_id.then_some(gbuffer::SOURCE_ID),
+            targets.anisotropy.then_some(gbuffer::ANISOTROPY),
         ],
         Depth | DirectionalShadow | PairedShadow | CaptureShadow | LocalShadow => Vec::new(),
-        Blended { .. } => vec![gbuffer::COLOR],
-        Receivers => vec![gbuffer::RECEIVER, gbuffer::MOTION],
+        Blended { .. } => vec![Some(gbuffer::COLOR)],
+        Receivers => vec![Some(gbuffer::RECEIVER), Some(gbuffer::MOTION)],
         TemporalComposition { .. }
         | PlanarCoverage
         | VolumeEntry
@@ -227,14 +238,19 @@ pub(crate) fn targets(pass: GeometryPass, anisotropy_inline: bool) -> Vec<wgpu::
     }
 }
 
-/// Whether a device with `limits` takes a pass writing `formats`: their count,
-/// and their bytes per sample as WebGPU counts them, each format's byte cost
-/// after aligning the running total to its component alignment
+/// Whether a device with `limits` takes a pass writing `formats`: their slot
+/// count, and the active (`Some`) targets' bytes per sample as WebGPU counts
+/// them, each format's byte cost after aligning the running total to its
+/// component alignment
 /// (https://gpuweb.github.io/gpuweb/#abstract-opdef-calculating-color-attachment-bytes-per-sample,
 /// wgpu-core's `validate_color_attachment_bytes_per_sample`). That charges
-/// Rgba8Unorm eight bytes although it stores four.
-pub(super) fn attachments_fit(limits: &wgpu::Limits, formats: &[wgpu::TextureFormat]) -> bool {
-    let bytes = formats.iter().fold(0, |total: u32, format| {
+/// Rgba8Unorm and Rg11b10Ufloat eight bytes although each stores four, and
+/// `None` slots zero bytes.
+pub(super) fn attachments_fit(
+    limits: &wgpu::Limits,
+    formats: &[Option<wgpu::TextureFormat>],
+) -> bool {
+    let bytes = formats.iter().flatten().fold(0, |total: u32, format| {
         total.next_multiple_of(format.target_component_alignment().unwrap())
             + format.target_pixel_byte_cost().unwrap()
     });

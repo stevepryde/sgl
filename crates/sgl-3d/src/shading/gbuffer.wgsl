@@ -4,10 +4,13 @@
 // normal: RG the mapped base normal, BA the coat normal (its clearcoat normal
 //  map's, else the geometry normal), both signed [-1, 1] world-space
 //  octahedral coordinates.
-// material: coat perceptual roughness, base perceptual roughness, coat
-//  strength, and the base lobe's reflectance at grazing incidence (F90,
-//  surface_f90) as its environment lights it at the camera's view, beneath
-//  its sheen (surface_environment_lobe).
+// material: RG base perceptual roughness and the base lobe's reflectance at
+//  grazing incidence (F90, surface_f90) as its environment lights it at the
+//  camera's view, beneath its sheen (surface_environment_lobe), in Rg8Unorm
+//  (MATERIAL_BASE) while no material in the scene has a clearcoat, and in
+//  Rgba8Unorm (MATERIAL_COATED) with coat strength and coat perceptual
+//  roughness in BA while one does; when Rg8Unorm is read, B loads 0 and
+//  gbuffer_material forces coat_roughness to 0.
 // f0: the base lobe's specular reflectance at normal incidence, as F90
 //  holds it; in alpha, one 8-bit code:
 //  0 where nothing lit was drawn (unlit materials and the clear); on a lit
@@ -21,27 +24,30 @@
 //  holds one (0 without anisotropy), B its strength, A the environment
 //  scale, a material value the anisotropy pass of a device that cannot
 //  write this target with the others also writes (gbuffer_encode_anisotropy).
+//  While no material in the scene has anisotropy or a non-unit environment
+//  scale, a 1x1 stand-in holding (0, 0, 0, 1) is bound instead and read
+//  clamped through gbuffer_load_anisotropy.
 // motion: current minus previous unjittered UV, +y down, at most two screens
 //  along its longer axis in RG (gbuffer_encode_motion). B holds previous minus
 //  current view depth for perspective projections; A is 1 when that depth
 //  motion is valid, otherwise 0. Geometry supplies it from both clip positions.
-// ambient: in rgb, the ambient light within lit colour (Shaded in
-//  surface.wgsl) before occlusion, its diffuse share and the specular
-//  multiple scattering it carries together; lit colour's alpha holds the
-//  multiple scattering's share of it and the albedo its occluded diffuse
-//  share bounces on, two codes in one half float (gbuffer_encode_ambient,
-//  gbuffer_encode_ambient_split, gbuffer_ambient), which source completion
-//  reads before writing alpha 1, and completion takes from lit colour what
-//  its occlusion hides (occlusion_ambient). Zero where nothing lit was
-//  drawn. In alpha, the volumes' sky visibility a(n) at a lit pixel, each
-//  volume's by its share and 1 in the share neither takes, which
-//  completion's occlusion of the sky's specular reads. Where a lit pixel
-//  left its open indirect diffuse light to source completion
+// ambient: in rgb (Rg11b10Ufloat where renderable, else Rgba16Float), the
+//  ambient light within lit colour (Shaded in surface.wgsl) before occlusion,
+//  its diffuse share and the specular multiple scattering it carries together;
+//  lit colour's alpha holds the multiple scattering's share of it, the albedo
+//  its occluded diffuse share bounces on and the volumes' sky visibility a(n)
+//  at the pixel, three codes in the 30,720 finite normal positive half floats
+//  0x0400..=0x7bff (gbuffer_encode_ambient, gbuffer_encode_ambient_split,
+//  gbuffer_decode_ambient_split, gbuffer_ambient), which source completion
+//  reads before writing alpha 1 and screen-space composition reads for sky
+//  specular occlusion, and completion takes from lit colour what its occlusion
+//  hides (occlusion_ambient). Zero where nothing lit was drawn. Where a lit
+//  pixel left its open indirect diffuse light to source completion
 //  (Shaded.deferred), lit colour's alpha is its split negated
-//  (gbuffer_encode_deferred_split), rgb holds its response to that light's
-//  irradiance / PI in place of the light, unoccluded, and alpha is unused:
-//  completion multiplies the response by the light it samples there, which
-//  also holds the sky visibility (gbuffer_deferred_ambient).
+//  (gbuffer_encode_deferred_split) and ambient's rgb holds its response to
+//  that light's irradiance / PI in place of the light, unoccluded: completion
+//  multiplies the response by the light it samples there, which also holds the
+//  sky visibility (gbuffer_deferred_ambient).
 // receiver (the Surface contract, specs/sgl3d-architecture.md): where a
 //  blended receiver is the surface, RG its traced lobe's normal as `normal`
 //  holds one and B that lobe's perceptual roughness. Read only under a
@@ -71,10 +77,18 @@ struct GBufferMaterial {
  f90:f32,
 }
 fn gbuffer_encode_material(coat_roughness:f32,roughness:f32,coat:f32,f90:f32)->vec4<f32> {
- return vec4(coat_roughness,roughness,coat,f90);
+ return vec4(roughness,f90,coat,coat_roughness);
 }
 fn gbuffer_material(packed:vec4<f32>)->GBufferMaterial {
- return GBufferMaterial(packed.x,packed.y,packed.z,packed.w);
+ let coat=packed.z;
+ return GBufferMaterial(select(0.,packed.w,coat>0.),packed.x,coat,packed.y);
+}
+// Loads pixel `p` of the anisotropy target, clamped to its extent so the 1x1
+// (0, 0, 0, 1) stand-in bound when no material in the scene has anisotropy or
+// a non-unit environment scale reads environment_scale 1 at every pixel.
+fn gbuffer_load_anisotropy(tex:texture_2d<f32>,p:vec2<i32>)->vec4<f32> {
+ let at=clamp(p,vec2(0),vec2<i32>(textureDimensions(tex))-vec2(1));
+ return textureLoad(tex,at,0);
 }
 // A surface's anisotropy, its world tangent and strength as Surface.anisotropy
 // holds them, and its environment scale. The tangent, a unit vector where
@@ -213,10 +227,9 @@ fn gbuffer_encode_velocity(current_clip:vec4<f32>,previous_clip:vec4<f32>)->vec4
 }
 
 // The ambient target's texel for a lit pixel whose ambient light holds the
-// diffuse share `diffuse` and the specular multiple scattering `multi`, and
-// whose volumes' sky visibility is `sky_visibility`.
-fn gbuffer_encode_ambient(diffuse:vec3<f32>,multi:vec3<f32>,sky_visibility:f32)->vec4<f32> {
- return vec4(max(diffuse,vec3(0.))+max(multi,vec3(0.)),sky_visibility);
+// diffuse share `diffuse` and the specular multiple scattering `multi`.
+fn gbuffer_encode_ambient(diffuse:vec3<f32>,multi:vec3<f32>)->vec4<f32> {
+ return vec4(max(diffuse,vec3(0.))+max(multi,vec3(0.)),0.);
 }
 // The multiple scattering's share of that ambient light, by luminance: 0
 // where it holds none.
@@ -227,26 +240,51 @@ fn gbuffer_multiscatter_share(diffuse:vec3<f32>,multi:vec3<f32>)->f32 {
  }
  return saturate(luminance(max(multi,vec3(0.)))/total);
 }
-// Lit colour's alpha at a lit pixel, the split of its ambient light: the
-// multiple scattering's share of it, in 255ths, and the albedo its occluded
-// diffuse share bounces on (occlusion_albedo), in 118ths, or none for a
-// negative albedo (OCCLUSION_NO_BOUNCE, e.g. unlit surfaces). The G-buffer has no other channel
-// free, so the two share the alpha's half float as the bits of its code:
-// the share in the low 8 and, above it, 4 for no albedo or 5 more than the
-// albedo's step. Those are exactly the finite, normal half floats, 0x0400 to
-// 0x7bff, each of which a float target stores and loads unchanged; a
-// subnormal one a device may flush to zero, and the rest are infinities and
-// NaNs.
-const GBUFFER_SHARE_STEPS:f32=255.;
-const GBUFFER_ALBEDO_STEPS:f32=118.;
-const GBUFFER_SPLIT_NO_ALBEDO:u32=4u;
-fn gbuffer_encode_ambient_split(diffuse:vec3<f32>,multi:vec3<f32>,albedo:f32)->f32 {
+// Lit colour's alpha at a lit pixel, the split of its ambient light and its
+// sky visibility: the multiple scattering's share of it in 23rds (24 steps,
+// 0..=23), the albedo its occluded diffuse share bounces on (occlusion_albedo)
+// in 18ths (20 states: 0 for a negative albedo such as OCCLUSION_NO_BOUNCE, or
+// 1..=19 for 0..=18), and the volumes' sky visibility in 63rds (64 steps,
+// 0..=63). 24 * 20 * 64 = 30,720 codes fill the finite, normal positive half
+// floats 0x0400..=0x7bff exactly, each stored and loaded unchanged without
+// subnormals, infinities or NaNs, and untouched by transparent receivers.
+const GBUFFER_SPLIT_BASE:u32=0x0400u;
+const GBUFFER_SPLIT_MAX:u32=0x7bffu;
+const GBUFFER_SHARE_STATES:u32=24u;
+const GBUFFER_SHARE_STEPS:f32=23.;
+const GBUFFER_ALBEDO_STATES:u32=20u;
+const GBUFFER_ALBEDO_STEPS:f32=18.;
+const GBUFFER_SKY_STEPS:f32=63.;
+fn gbuffer_encode_ambient_split(diffuse:vec3<f32>,multi:vec3<f32>,albedo:f32,sky_visibility:f32)->f32 {
  let share=u32(round(gbuffer_multiscatter_share(diffuse,multi)*GBUFFER_SHARE_STEPS));
- var level=GBUFFER_SPLIT_NO_ALBEDO;
+ var albedo_code=0u;
  if albedo>=0. {
-  level+=1u+u32(round(saturate(albedo)*GBUFFER_ALBEDO_STEPS));
+  albedo_code=1u+u32(round(saturate(albedo)*GBUFFER_ALBEDO_STEPS));
  }
- return unpack2x16float((level<<8u)|share).x;
+ let sky=u32(round(saturate(sky_visibility)*GBUFFER_SKY_STEPS));
+ let code=GBUFFER_SPLIT_BASE+((sky*GBUFFER_ALBEDO_STATES+albedo_code)*GBUFFER_SHARE_STATES+share);
+ return unpack2x16float(code).x;
+}
+struct GBufferAmbientSplit {
+ share:f32,
+ albedo:f32,
+ sky_visibility:f32,
+}
+fn gbuffer_decode_ambient_split(split:f32)->GBufferAmbientSplit {
+ let code=pack2x16float(vec2(split,0.))&0x7fffu;
+ if code<GBUFFER_SPLIT_BASE || code>GBUFFER_SPLIT_MAX {
+  return GBufferAmbientSplit(0.,-1.,1.);
+ }
+ let packed=code-GBUFFER_SPLIT_BASE;
+ let share=f32(packed%GBUFFER_SHARE_STATES)/GBUFFER_SHARE_STEPS;
+ let rest=packed/GBUFFER_SHARE_STATES;
+ let albedo_code=rest%GBUFFER_ALBEDO_STATES;
+ var albedo=-1.;
+ if albedo_code>0u {
+  albedo=f32(albedo_code-1u)/GBUFFER_ALBEDO_STEPS;
+ }
+ let sky=f32(rest/GBUFFER_ALBEDO_STATES)/GBUFFER_SKY_STEPS;
+ return GBufferAmbientSplit(share,albedo,sky);
 }
 // A lit pixel's ambient light from its ambient texel `ambient` and its
 // `split` (lit colour's alpha, gbuffer_encode_ambient_split): the diffuse
@@ -260,19 +298,15 @@ struct GBufferAmbient {
  albedo:f32,
 }
 fn gbuffer_ambient(ambient:vec4<f32>,split:f32)->GBufferAmbient {
- let code=pack2x16float(vec2(split,0.))&0xffffu;
- let level=code>>8u;
- var albedo=-1.;
- if level>GBUFFER_SPLIT_NO_ALBEDO {
-  albedo=saturate(f32(level-GBUFFER_SPLIT_NO_ALBEDO-1u)/GBUFFER_ALBEDO_STEPS);
- }
+ let decoded=gbuffer_decode_ambient_split(split);
  let light=max(ambient.rgb,vec3(0.));
- let multi=light*(f32(code&0xffu)/GBUFFER_SHARE_STEPS);
- return GBufferAmbient(light-multi,multi,gbuffer_sky_visibility(ambient),albedo);
+ let multi=light*decoded.share;
+ return GBufferAmbient(light-multi,multi,decoded.sky_visibility,decoded.albedo);
 }
-// The volumes' sky visibility a(n) an ambient texel holds.
-fn gbuffer_sky_visibility(ambient:vec4<f32>)->f32 {
- return ambient.a;
+// The volumes' sky visibility a(n) a lit pixel's `split` (lit colour's alpha)
+// holds.
+fn gbuffer_sky_visibility(split:f32)->f32 {
+ return gbuffer_decode_ambient_split(split).sky_visibility;
 }
 // Lit colour's alpha at a lit pixel that left its open indirect diffuse
 // light to source completion (Shaded.deferred): the split of its
@@ -289,5 +323,7 @@ fn gbuffer_deferred(split:f32)->bool {
 // texel `response`, its `split` and the resolve's `light`: irradiance / PI
 // in rgb and the sky's visibility in alpha.
 fn gbuffer_deferred_ambient(response:vec4<f32>,split:f32,light:vec4<f32>)->GBufferAmbient {
- return gbuffer_ambient(vec4(max(response.rgb,vec3(0.))*max(light.rgb,vec3(0.)),light.a),-split);
+ var ambient=gbuffer_ambient(vec4(max(response.rgb,vec3(0.))*max(light.rgb,vec3(0.)),0.),-split);
+ ambient.sky_visibility=light.a;
+ return ambient;
 }

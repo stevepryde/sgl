@@ -1375,6 +1375,10 @@ fn content_survives_buffer_growth() {
         .unwrap();
     let settings = Settings {
         antialiasing: settings::Antialiasing::Off,
+        diagnostics: settings::Diagnostics {
+            capture_source_id: true,
+            ..Default::default()
+        },
         ..Settings::default()
     };
     let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
@@ -1531,11 +1535,11 @@ fn lod_fused_source_preserves_pixels_and_uses_alternative_identity() {
         // The fused pass's attachments, then depth.
         let formats = [
             shading::gbuffer::NORMAL,
-            shading::gbuffer::MATERIAL,
+            shading::gbuffer::MATERIAL_COATED,
             shading::gbuffer::MOTION,
             shading::gbuffer::F0,
             shading::gbuffer::COLOR,
-            shading::gbuffer::AMBIENT,
+            shading::gbuffer::ambient_format(&device),
             shading::gbuffer::SOURCE_ID,
             shading::gbuffer::ANISOTROPY,
             shading::gbuffer::DEPTH,
@@ -1620,6 +1624,7 @@ fn lod_fused_source_preserves_pixels_and_uses_alternative_identity() {
                     GeometryPass::Fused {
                         shadows: crate::shading::programs::CameraShadows::Maps,
                         deferred_gi: false,
+                        targets: shading::gbuffer::GBufferTargets::ALL,
                     },
                 );
             }

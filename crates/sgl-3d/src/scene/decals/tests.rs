@@ -197,7 +197,7 @@ fn decals_change_base_colour_normal_and_roughness_inside_their_box_alone() {
         queue.submit([encoder.finish()]);
         let targets = renderer.targets();
         let normals = test_support::read(&device, &queue, targets.normal.texture(), 8);
-        let materials = test_support::read(&device, &queue, targets.material.texture(), 8);
+        let materials = test_support::read(&device, &queue, targets.material.texture(), 2);
         let f0 = test_support::read(&device, &queue, targets.f0.texture(), 4);
         for (point, expected) in &points {
             let ndc = projection.project_point3(*point);
@@ -205,7 +205,7 @@ fn decals_change_base_colour_normal_and_roughness_inside_their_box_alone() {
                 [ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5].map(|t| (t * SIZE[0] as f32) as u32);
             let at = (y * SIZE[0] + x) as usize;
             let normal = [0, 1].map(|c| test_support::half(&normals[at * 8 + c * 2..]));
-            let roughness = test_support::half(&materials[at * 8 + 2..]);
+            let roughness = f32::from(materials[at * 2]) / 255.;
             let f0: Vec<f32> = f0[at * 4..at * 4 + 3]
                 .iter()
                 .map(|&v| f32::from(v) / 255.)
@@ -220,7 +220,7 @@ fn decals_change_base_colour_normal_and_roughness_inside_their_box_alone() {
                 );
             }
             assert!(
-                (roughness - expected.roughness).abs() < 2e-3,
+                (roughness - expected.roughness).abs() < 2.5e-3,
                 "{label}: roughness {roughness}, expected {expected:?}"
             );
             for c in 0..3 {

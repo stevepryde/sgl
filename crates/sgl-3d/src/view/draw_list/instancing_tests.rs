@@ -139,6 +139,10 @@ fn one_instanced_draw_renders_each_instance_at_its_own_pose() {
         .collect();
     let settings = Settings {
         antialiasing: Antialiasing::Off,
+        diagnostics: crate::settings::Diagnostics {
+            capture_source_id: true,
+            ..Default::default()
+        },
         ..Settings::default()
     };
     let mut renderer = TestRenderer::for_test(&device, &queue, [SIZE; 2], &settings);

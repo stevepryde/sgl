@@ -11,7 +11,7 @@
 //! passes. It is timed with that pass.
 use crate::shading::programs::CameraShadows;
 use crate::shading::{self, gbuffer};
-use crate::view::compile::{Compiled, Compiler, Creation, Creator};
+use crate::view::compile::{Compiled, Compiler, Creation, Creator, SharedModule};
 use crate::view::pipelines::{GeometryPass, targets};
 
 pub(crate) static BACKDROP: shading::Module = shading::Module {
@@ -39,12 +39,25 @@ pub(crate) const BACKDROP_FUSED_FS_ENTRY: &str = "backdrop_fused_fs";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BackdropPass {
     Capture,
-    Lighting,
-    Fused,
+    Lighting { source_id: bool },
+    Fused(gbuffer::GBufferTargets),
 }
 
 impl BackdropPass {
-    const COUNT: usize = 3;
+    /// 1 capture + 2 lighting (`source_id`) + 8 fused (`GBufferTargets`).
+    const COUNT: usize = 11;
+
+    fn slot(self) -> usize {
+        match self {
+            Self::Capture => 0,
+            Self::Lighting { source_id } => 1 + usize::from(source_id),
+            Self::Fused(t) => {
+                3 + ((usize::from(t.coated) << 2)
+                    | (usize::from(t.anisotropy) << 1)
+                    | usize::from(t.source_id))
+            }
+        }
+    }
 
     /// The geometry pass whose targets it draws into, and the locations of
     /// lit colour and motion among them.
@@ -52,18 +65,20 @@ impl BackdropPass {
         let (shadows, deferred_gi) = (CameraShadows::Maps, false);
         match self {
             Self::Capture => (GeometryPass::Forward, [0, 1], BACKDROP_FS_ENTRY),
-            Self::Lighting => (
+            Self::Lighting { source_id } => (
                 GeometryPass::Lighting {
                     shadows,
                     deferred_gi,
+                    source_id,
                 },
                 [0, 2],
                 BACKDROP_LIGHTING_FS_ENTRY,
             ),
-            Self::Fused => (
+            Self::Fused(targets) => (
                 GeometryPass::Fused {
                     shadows,
                     deferred_gi,
+                    targets,
                 },
                 [4, 2],
                 BACKDROP_FUSED_FS_ENTRY,
@@ -73,7 +88,9 @@ impl BackdropPass {
 }
 
 pub(crate) struct BackdropDraw {
-    /// By `BackdropPass`.
+    /// Shared backdrop shader module across all target-layout variants.
+    module: SharedModule,
+    /// By `BackdropPass::slot`.
     pipelines: [Compiled<wgpu::RenderPipeline>; BackdropPass::COUNT],
     /// The unlit group 0's layout, which the pipelines are created over.
     unlit: wgpu::BindGroupLayout,
@@ -82,6 +99,7 @@ pub(crate) struct BackdropDraw {
 impl BackdropDraw {
     pub fn new(unlit: &wgpu::BindGroupLayout) -> Self {
         Self {
+            module: SharedModule::new("backdrop", || shading::compose(&[&BACKDROP])),
             pipelines: Default::default(),
             unlit: unlit.clone(),
         }
@@ -96,24 +114,24 @@ impl BackdropDraw {
         pass: BackdropPass,
     ) -> Option<wgpu::RenderPipeline> {
         let unlit = &self.unlit;
-        self.pipelines[pass as usize]
+        let module = &self.module;
+        self.pipelines[pass.slot()]
             .get(compiler, "backdrop", || {
                 let unlit = unlit.clone();
-                move |creator: &Creator<'_>| Self::create(creator, &unlit, pass)
+                let module = module.clone();
+                move |creator: &Creator<'_>| Self::create(creator, &module, &unlit, pass)
             })
             .map(|pipeline| pipeline.clone())
     }
 
     fn create(
         creator: &Creator<'_>,
+        module: &SharedModule,
         unlit: &wgpu::BindGroupLayout,
         pass: BackdropPass,
     ) -> Creation<wgpu::RenderPipeline> {
         let device = creator.device();
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("backdrop"),
-            source: wgpu::ShaderSource::Wgsl(shading::compose(&[&BACKDROP]).into()),
-        });
+        let shader = module.get(device);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[Some(unlit)],
@@ -121,11 +139,11 @@ impl BackdropDraw {
         });
         // The pass's every target, written at lit colour and motion alone.
         let (geometry, written, entry) = pass.targets();
-        let targets: Vec<_> = targets(geometry, true)
+        let targets: Vec<_> = targets(geometry, gbuffer::ambient_format(device))
             .into_iter()
             .enumerate()
             .map(|(location, format)| {
-                Some(wgpu::ColorTargetState {
+                format.map(|format| wgpu::ColorTargetState {
                     format,
                     blend: None,
                     write_mask: if written.contains(&location) {
@@ -140,13 +158,13 @@ impl BackdropDraw {
             label: Some("backdrop"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: shader,
                 entry_point: Some(BACKDROP_VS_ENTRY),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: shader,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
                 targets: &targets,

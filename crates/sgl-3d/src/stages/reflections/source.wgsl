@@ -196,25 +196,23 @@ fn source_visibility(f0:vec4<f32>,occlusion:vec4<f32>)->f32 {
  return occlusion_visibility(gbuffer_occlusion(f0),occlusion.x);
 }
 @group(0) @binding(14) var incident_output:texture_storage_2d<rgba16float,write>;
-// The ambient light within source_scene before occlusion, and in alpha the
-// volumes' sky visibility; source_scene's alpha holds its
-// multiple scattering's share (shading/gbuffer.wgsl). Completion takes what
-// each lit receiver's visibility hides out of the beauty
-// (complete_source), before adding specular.
+// The ambient light within source_scene before occlusion; source_scene's alpha
+// holds its multiple scattering's share, diffuse albedo and sky visibility
+// (shading/gbuffer.wgsl). Completion takes what each lit receiver's visibility
+// hides out of the beauty (complete_source), before adding specular.
 @group(0) @binding(24) var source_ambient:texture_2d<f32>;
 // The sky visibility completion found at each deferred pixel
 // (source_gi.wgsl's source_gi_sky), which composition reads; one texel
 // while no pixel is deferred or no method's result is composed.
 @group(0) @binding(28) var source_deferred_sky:texture_2d<f32>;
-// A lit pixel's sky visibility from its ambient texel `ambient` and lit
-// colour's alpha `split`: the texel's, or a deferred pixel's as completion
-// found it.
-fn source_sky_visibility(p:vec2<i32>,ambient:vec4<f32>,split:f32)->f32 {
+// A lit pixel's sky visibility from lit colour's alpha `split`: the split's,
+// or a deferred pixel's as completion found it.
+fn source_sky_visibility(p:vec2<i32>,split:f32)->f32 {
  if gbuffer_deferred(split) {
   let at=min(vec2<u32>(p),textureDimensions(source_deferred_sky)-vec2(1u));
   return textureLoad(source_deferred_sky,at,0).r;
  }
- return gbuffer_sky_visibility(ambient);
+ return gbuffer_sky_visibility(split);
 }
 // False writes only the composite: no screen-space method runs to read the
 // incident radiance, and incident_output is a stand-in (reflections/source.rs).
@@ -234,7 +232,7 @@ override incident_radiance_enabled:bool=true;
  let c=finite_scene_color(textureLoad(source_scene,p,0));
  let z=textureLoad(source_depth,p,0);
  let f0=textureLoad(source_f0,p,0);
- let anisotropy=textureLoad(source_anisotropy,p,0);
+ let anisotropy=gbuffer_load_anisotropy(source_anisotropy,p);
  var normals=vec4(0.);
  var material=gbuffer_material(vec4(0.));
  var ambient=GBufferAmbient(vec3(0.),vec3(0.),1.,-1.);
@@ -303,7 +301,7 @@ override incident_radiance_enabled:bool=true;
  let id=vec2<u32>(p);
  let size=textureDimensions(source_depth);
  let world=source_world(z,id,size,source_camera);
- let anisotropy=textureLoad(source_anisotropy,p,0);
+ let anisotropy=gbuffer_load_anisotropy(source_anisotropy,p);
  let lobes=source_lobes(textureLoad(source_normal,p,0),material,f0,anisotropy,world,source_camera);
  var reflected=vec4(0.);
  var world_hit=vec4(0.);
@@ -321,7 +319,7 @@ override incident_radiance_enabled:bool=true;
  // and the world rays hold all of it.
  if specular_fallback_share(reflected.a,fade)*(1.-world_hit.a)!=0. {
   let occlusion=source_ambient_texel(id);
-  let sky_visibility=source_sky_visibility(p,textureLoad(source_ambient,p,0),textureLoad(source_scene,p,0).a);
+  let sky_visibility=source_sky_visibility(p,textureLoad(source_scene,p,0).a);
   let environment=source_occluded_environment(world,lobe,traced_lobe==SPECULAR_COAT,gbuffer_environment_scale(anisotropy),source_probes(id),gbuffer_occlusion(f0),occlusion,sky_visibility,f0.rgb);
   fallback+=environment*(1.-world_hit.a);
  }

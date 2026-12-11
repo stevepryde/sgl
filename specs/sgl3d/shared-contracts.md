@@ -253,34 +253,44 @@ Godot b130438 packs a flag beside 7-bit roughness in one 8-bit channel
 trace reads the flags ([Ray-traced shadows](../sgl3d-architecture.md#designs-that-span-stages)) and source
 completion the occlusion. The normal target (`NORMAL`, Rgba16Float) records the mapped base
 normal in RG and the coat normal in BA (its clearcoat normal map's, else the geometry
-normal), both signed octahedral. The material target (`MATERIAL`, Rgba16Float) records the
-coat's and the base's perceptual roughness, the coat's strength, each with its map, and the
-base's reflectance at grazing incidence, F90 (`surface_f90`). The anisotropy target
-(`ANISOTROPY`, Rgba16Float) records the world anisotropy tangent in two signed octahedral
+normal), both signed octahedral. The material target (`MATERIAL_BASE`, Rg8Unorm while no
+material in the scene has a clearcoat, else `MATERIAL_COATED`, Rgba8Unorm) records the
+base's perceptual roughness and reflectance at grazing incidence, F90 (`surface_f90`), in RG,
+and when coated the coat's strength and perceptual roughness, each with its map, in BA; when
+uncoated, B loads 0 and `gbuffer_material` forces coat roughness to 0. The anisotropy target
+(`ANISOTROPY`, Rgba16Float, allocated at the render size and written only while a material in
+the scene has anisotropy or a non-unit environment scale, else a 1×1 `(0, 0, 0, 1)` stand-in
+loaded clamped through `gbuffer_load_anisotropy`) records the world anisotropy tangent in two
+signed octahedral
 channels, as the normals are (0 without anisotropy), its strength, and the material's
 environment scale, a material value that a device which cannot write the anisotropy target
 with the others writes in its anisotropy pass (`gbuffer_encode_anisotropy`,
 `gbuffer_anisotropy` , `gbuffer_environment_scale` ), so the per-pixel F90 needs no surface
-evaluated in that pass. Its normals, roughness, F0, anisotropy and source identity are the
+evaluated in that pass. The source-identity target (`SOURCE_ID`, Rg32Uint) is allocated at the
+render size and written only when world-space reflections, `Diagnostics::frame_probe` or
+`Diagnostics::capture_source_id` reads it (else 1×1 and omitted from the pass). Its normals, roughness, F0, anisotropy and source identity are the
 opaque surface's for the whole frame, and its depth the opaque surface's until item 7's
 masked sprites draw over it, after which a masked sprite stands for the surface it covers;
 its motion is the surface's ([Surface](shared-contracts.md)), since nothing reads the opaque
 surface's motion once the receivers have drawn theirs. One WGSL module defines its targets
 and encodings with `encode` and `decode` , the receiver layer's included; a port converts at
-its adapter. The ambient target (`AMBIENT`, Rgba16Float) carries in rgb that ambient light,
-its diffuse share and the specular multiple scattering it carries together, and in its alpha
-the sky visibility a(n) at the pixel, the irradiance volume's and the dynamic GI volume's
-each by its share and 1 in the share neither takes, which completion's occlusion of the
-sky's specular reads ([Irradiance volume](../sgl3d-architecture.md#designs-that-span-stages)); lit colour's alpha
-(`COLOR`) holds, at a lit pixel, one half-float code `gbuffer_encode_ambient_split` alone
-writes, bit for bit: in its low 8 bits the multiple scattering's share of that light by
-luminance, in 255ths, from which completion parts the two, each of the light's colour, and
-above them 4 where the surface's occluded diffuse light takes no multi-bounce, else 5 plus
-the albedo it bounces on in 118ths (`occlusion_albedo`, [D-110](../decisions.md) ), so every
-code is a positive, finite, normal half float (0x0400 to 0x7bff) that no backend rounds, and
-a cleared texel's 0 decodes to share 0 and no albedo (`gbuffer_encode_ambient`,
-`gbuffer_multiscatter_share` , `gbuffer_ambient` ), and completion writes alpha 1 for every
-opaque pixel, as glTF's OPAQUE and MASK modes ignore a material's alpha. Where source
+its adapter. The ambient target (`ambient_format`, Rg11b10Ufloat where
+`RG11B10UFLOAT_RENDERABLE` is supported, else Rgba16Float) carries in rgb that ambient light,
+its diffuse share and the specular multiple scattering it carries together; lit colour's alpha
+(`COLOR`, Rgba16Float) holds, at a lit pixel, one half-float code
+`gbuffer_encode_ambient_split` alone writes across the 30 720 positive, finite, normal half
+floats `0x0400..=0x7bff`, bit for bit (`0x0400 + ((sky * 20 + albedo_code) * 24 + share)`):
+the multiple scattering's share of that light by luminance in 23rds (24 steps), from which
+completion parts the two, each of the light's colour; the albedo its occluded diffuse light
+bounces on (`occlusion_albedo`, [D-110](../decisions.md) ), 0 where it takes no multi-bounce
+else 1 plus the albedo in 18ths (20 states); and the sky visibility a(n) at the pixel in
+63rds (64 steps), the irradiance volume's and the dynamic GI volume's each by its share and 1
+in the share neither takes, which completion's and screen-space composition's occlusion of
+the sky's specular reads ([Irradiance volume](../sgl3d-architecture.md#designs-that-span-stages)); no backend rounds a
+normal half float, a cleared texel's 0 decodes to share 0, no albedo and sky visibility 1
+(`gbuffer_encode_ambient`, `gbuffer_multiscatter_share` , `gbuffer_decode_ambient_split` ,
+`gbuffer_ambient` , `gbuffer_sky_visibility` ), and completion writes alpha 1 into the
+composite for every opaque pixel, as glTF's OPAQUE and MASK modes ignore a material's alpha. Where source
 completion lights a lit pixel with the dynamic GI light it samples there
 (`Effective::deferred_gi`, [Dynamic diffuse GI](../sgl3d-architecture.md#designs-that-span-stages) ), lit colour's
 alpha is instead its split code negated (`gbuffer_encode_deferred_split`, `gbuffer_deferred`

@@ -196,6 +196,10 @@ fn convex_receiver(gpu: (&wgpu::Device, &wgpu::Queue), form: Option<RayQueryForm
         hardware_ray_tracing: form.is_some(),
         screen_space_reflections: settings::ScreenSpaceReflections::Half,
         world_space_reflections: settings::WorldSpaceReflections::Off,
+        diagnostics: settings::Diagnostics {
+            capture_source_id: true,
+            ..Default::default()
+        },
         ..Settings::default()
     };
     let mut renderer = TestRenderer::for_test(device, queue, SIZE, &settings);

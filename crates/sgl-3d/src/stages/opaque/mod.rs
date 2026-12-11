@@ -261,18 +261,28 @@ impl Opaque {
     /// where no surface is.
     fn encode_fused(&mut self, ctx: &mut FrameContext<'_>, mask: Option<CameraMask<'_>>) {
         let targets = ctx.targets;
+        let layout = targets.gbuffer();
         let attachments = [
-            &targets.normal,
-            &targets.material,
-            &targets.motion,
-            &targets.f0,
-            &targets.color,
-            &targets.ambient,
-            &targets.source_id,
-            &targets.anisotropy,
-        ]
-        .map(attachment);
-        let backdrop = self.backdrop.pipeline(ctx.compiler, BackdropPass::Fused);
+            attachment(&targets.normal),
+            attachment(&targets.material),
+            attachment(&targets.motion),
+            attachment(&targets.f0),
+            attachment(&targets.color),
+            attachment(&targets.ambient),
+            if layout.source_id {
+                attachment(&targets.source_id)
+            } else {
+                None
+            },
+            if layout.anisotropy {
+                attachment(&targets.anisotropy)
+            } else {
+                None
+            },
+        ];
+        let backdrop = self
+            .backdrop
+            .pipeline(ctx.compiler, BackdropPass::Fused(layout));
         let started = Moment::now();
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fused opaque material and lighting"),
@@ -299,6 +309,7 @@ impl Opaque {
             GeometryPass::Fused {
                 shadows,
                 deferred_gi: ctx.effective.deferred_gi,
+                targets: layout,
             },
         );
         if let Some(backdrop) = &backdrop {
@@ -358,27 +369,32 @@ impl Opaque {
     /// anisotropy fallback at `Equal` over every phase's sets.
     fn encode_gbuffer_pass(ctx: &mut FrameContext<'_>, phase: Phase) {
         let targets = ctx.targets;
-        let anisotropy_inline = ctx.pipelines.anisotropy_inline;
+        let layout = targets.gbuffer();
+        let anisotropy_inline = layout.anisotropy && ctx.pipelines.anisotropy_inline;
+        let anisotropy_fallback = layout.anisotropy && !ctx.pipelines.anisotropy_inline;
         let late = phase == Phase::Late;
         let last = late || !ctx.views.camera.list.late();
         // The G-buffer and depth.
         let started = Moment::now();
         {
-            let colors = [
-                &targets.normal,
-                &targets.material,
-                &targets.motion,
-                &targets.f0,
-                &targets.anisotropy,
+            let mut attachments = [
+                attachment(&targets.normal),
+                attachment(&targets.material),
+                attachment(&targets.motion),
+                attachment(&targets.f0),
+                if anisotropy_inline {
+                    attachment(&targets.anisotropy)
+                } else {
+                    None
+                },
             ];
+            let count = if anisotropy_inline { 5 } else { 4 };
             // The late pass keeps what the early one wrote.
-            let attachments = colors.map(|view| {
-                let mut target = attachment(view);
-                if late {
+            if late {
+                for target in &mut attachments[..count] {
                     target.as_mut().unwrap().ops.load = wgpu::LoadOp::Load;
                 }
-                target
-            });
+            }
             let (label, group) = if late {
                 ("stable scene geometry, late set", "geometry late")
             } else {
@@ -387,7 +403,7 @@ impl Opaque {
             let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
                 timestamp_writes: ctx.timing.and_then(|t| t.render_pass(group)),
-                color_attachments: &attachments[..if anisotropy_inline { 5 } else { 4 }],
+                color_attachments: &attachments[..count],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &targets.depth,
                     depth_ops: Some(wgpu::Operations {
@@ -407,12 +423,15 @@ impl Opaque {
                 ctx.scene,
                 ctx.pipelines,
                 &mut pass,
-                GeometryPass::GBuffer,
+                GeometryPass::GBuffer {
+                    coated: layout.coated,
+                    anisotropy: anisotropy_inline,
+                },
                 phase,
             );
         }
         ctx.views.camera.recorded_since(started);
-        if !anisotropy_inline && last {
+        if anisotropy_fallback && last {
             let started = Moment::now();
             let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("stable anisotropy attachment fallback"),
@@ -445,15 +464,24 @@ impl Opaque {
     /// surface is. It keeps the motion the G-buffer pass wrote.
     fn encode_lighting_pass(&mut self, ctx: &mut FrameContext<'_>, mask: Option<CameraMask<'_>>) {
         let targets = ctx.targets;
+        let layout = targets.gbuffer();
         let mut attachments = [
-            &targets.color,
-            &targets.ambient,
-            &targets.motion,
-            &targets.source_id,
-        ]
-        .map(attachment);
+            attachment(&targets.color),
+            attachment(&targets.ambient),
+            attachment(&targets.motion),
+            if layout.source_id {
+                attachment(&targets.source_id)
+            } else {
+                None
+            },
+        ];
         attachments[2].as_mut().unwrap().ops.load = wgpu::LoadOp::Load;
-        let backdrop = self.backdrop.pipeline(ctx.compiler, BackdropPass::Lighting);
+        let backdrop = self.backdrop.pipeline(
+            ctx.compiler,
+            BackdropPass::Lighting {
+                source_id: layout.source_id,
+            },
+        );
         let started = Moment::now();
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("opaque HDR with stable depth ownership"),
@@ -478,6 +506,7 @@ impl Opaque {
             GeometryPass::Lighting {
                 shadows,
                 deferred_gi: ctx.effective.deferred_gi,
+                source_id: layout.source_id,
             },
         );
         if let Some(backdrop) = &backdrop {

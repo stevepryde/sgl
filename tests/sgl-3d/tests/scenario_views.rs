@@ -182,6 +182,9 @@ fn views_match_their_solo_runs(method: Antialiasing) {
     for order in [Order::Ab, Order::Ba, Order::Alternating] {
         let (mut rig, morphing) = rig(&gpu, &a, VIEW, method);
         rig.add_view(VIEW, method);
+        for view in &mut rig.views {
+            view.settings.diagnostics.capture_source_id = true;
+        }
         for frame in 0..FRAMES {
             a.pose(&mut rig, frame);
             rig.look_view(1, turning(frame));
@@ -293,6 +296,9 @@ fn a_view_that_skips_a_frame_restarts(method: Antialiasing) {
     for past in [&turning as &dyn Fn(u32) -> Pose, &held] {
         let (mut rig, morphing) = rig(&gpu, &a, VIEW, method);
         rig.add_view(VIEW, method);
+        for view in &mut rig.views {
+            view.settings.diagnostics.capture_source_id = true;
+        }
         for frame in 0..frames {
             a.pose(&mut rig, frame);
             rig.look_view(1, past(frame));
@@ -353,6 +359,7 @@ fn edits_after_submission_belong_to_the_next_frame() {
         script: &script,
     };
     let mut rig = scenario.rig(&gpu, VIEW, Antialiasing::Taa);
+    rig.views[0].settings.diagnostics.capture_source_id = true;
     let frame = 3;
     scenario.pose(&mut rig, 0);
     for f in 0..frame {
@@ -400,6 +407,7 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,params:ShaderParams)->M
 fn a_material_that_gains_a_shader_writes_no_parameter_motion_in_its_first_frame() {
     let Some(gpu) = gpu() else { return };
     let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Taa, scenario::temporal::SKY);
+    rig.views[0].settings.diagnostics.capture_source_id = true;
     let (id, materials) = rig.add_editable(&card(), Pose::at(Vec3::new(0., 0., -DEPTH)), 0);
     rig.look(still(0));
     let gained = 3;

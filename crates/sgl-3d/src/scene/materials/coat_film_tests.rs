@@ -130,7 +130,7 @@ fn clearcoat_and_iridescence_maps_scale_their_factors() {
         renderer.encode_test_opaque(&device, &queue, &mut encoder, &scene, &mut frame, fused);
         queue.submit([encoder.finish()]);
         let targets = renderer.targets();
-        let materials = test_support::read(&device, &queue, targets.material.texture(), 8);
+        let materials = test_support::read(&device, &queue, targets.material.texture(), 4);
         let normals = test_support::read(&device, &queue, targets.normal.texture(), 8);
         let [base_x, base_y, coat_x, coat_y] =
             [0, 2, 4, 6].map(|byte| test_support::half(&normals[at * 8 + byte..]));
@@ -144,11 +144,11 @@ fn clearcoat_and_iridescence_maps_scale_their_factors() {
             [base_x, base_y, coat_x, coat_y]
         );
         let f0 = test_support::read(&device, &queue, targets.f0.texture(), 4);
-        let recorded_coat_roughness = test_support::half(&materials[at * 8..]);
-        let recorded_coat = test_support::half(&materials[at * 8 + 4..]);
+        let recorded_coat = f32::from(materials[at * 4 + 2]) / 255.;
+        let recorded_coat_roughness = f32::from(materials[at * 4 + 3]) / 255.;
         assert!(
-            (recorded_coat - coat).abs() < 2e-3
-                && (recorded_coat_roughness - coat_roughness).abs() < 2e-3,
+            (recorded_coat - coat).abs() < 2.5e-3
+                && (recorded_coat_roughness - coat_roughness).abs() < 2.5e-3,
             "fused {fused}: coat {recorded_coat} at roughness {recorded_coat_roughness}, expected {coat} at {coat_roughness}"
         );
         let recorded_f0: Vec<f64> = f0[at * 4..at * 4 + 3]

@@ -99,6 +99,7 @@ pub(super) fn begin_view(
         statistics,
         shadows,
         fog,
+        reflections,
         antialiasing,
         hdr_effect,
         depth_of_field,
@@ -189,7 +190,7 @@ pub(super) fn begin_view(
     // prepare built, and so whether the frame binds them, where its
     // antialiasing reads them; the targets stay made, unbound, while TAA or
     // FSR runs (the register's F-15).
-    let effective = if effective.taa || effective.fsr {
+    let mut effective = if effective.taa || effective.fsr {
         super::effective::temporal_masks(
             effective,
             crate::stages::transparent::writers(effective.composite, scene, views),
@@ -197,6 +198,14 @@ pub(super) fn begin_view(
     } else {
         effective
     };
+    let gbuffer = crate::shading::gbuffer::GBufferTargets::of(scene, effective.source_id);
+    effective.fused = effective.fused && pipelines.fused_fits(gbuffer);
+    if targets.fit(device, gbuffer) {
+        reflections.forget_inputs();
+        if let Some(post_fx) = post_fx.as_mut() {
+            post_fx.forget_inputs();
+        }
+    }
     targets.set_temporal_masks(
         device,
         effective.temporal_masks,

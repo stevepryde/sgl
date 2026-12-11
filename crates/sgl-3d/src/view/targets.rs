@@ -97,20 +97,31 @@ pub(crate) struct AmbientVisibility<'a> {
 /// The targets opaque writes and later stages read, at the render size.
 pub(crate) struct SharedTargets {
     pub color: wgpu::TextureView,
-    /// RGBA16F: the ambient light within `color` before occlusion, its
-    /// diffuse share and multiple scattering together, `color`'s alpha
-    /// holding the multiple scattering's share, which source completion
-    /// occludes (shading/gbuffer.wgsl).
+    /// RG11B10F (or RGBA16F where RG11B10Ufloat is not renderable): the
+    /// ambient light within `color` before occlusion, its diffuse share and
+    /// multiple scattering together, `color`'s alpha holding the multiple
+    /// scattering's share, diffuse albedo and sky visibility, which source
+    /// completion occludes (shading/gbuffer.wgsl).
     pub ambient: wgpu::TextureView,
+    /// RG32U at the render size while `layout.source_id`, else 1×1.
     pub source_id: wgpu::TextureView,
     pub depth: wgpu::TextureView,
     /// RGBA16F: signed octahedral world-space base normal in RG and coat normal in BA.
     pub normal: wgpu::TextureView,
-    /// RGBA16F: coat roughness, base roughness, coat strength, base F90.
+    /// RG8 (`MATERIAL_BASE`) while `!layout.coated`, else RGBA8
+    /// (`MATERIAL_COATED`): base roughness and F90 in RG, coat strength and
+    /// coat roughness in BA.
     pub material: wgpu::TextureView,
-    /// Resolved world anisotropy tangent, signed octahedral in RG, its
-    /// strength in B and the environment scale in A.
+    /// RGBA16F at the render size while `layout.anisotropy`, else the 1×1
+    /// `(0, 0, 0, 1)` stand-in (`anisotropy_stand_in`).
     pub anisotropy: wgpu::TextureView,
+    /// Persistent 1×1 `(0, 0, 0, 1)` stand-in (`anisotropy_strength = 0`,
+    /// `environment_scale = 1`) lent as `anisotropy` when no material in the
+    /// scene holds anisotropy or a non-unit environment scale.
+    anisotropy_stand_in: wgpu::TextureView,
+    /// Which optional G-buffer channels and targets are allocated at the
+    /// render size.
+    layout: gbuffer::GBufferTargets,
     pub f0: wgpu::TextureView,
     pub motion: wgpu::TextureView,
     /// The beauty reflections complete.
@@ -160,24 +171,64 @@ pub(crate) struct Surface<'a> {
 }
 
 impl SharedTargets {
-    /// The targets at `size`, with the surface's own while `surface`.
-    pub fn new(device: &wgpu::Device, size: [u32; 2], surface: bool) -> Self {
+    /// The targets at `size`, with the surface's own while `surface` and
+    /// optional G-buffer targets (`anisotropy`, `source_id`, coated `material`)
+    /// starting in their compact stand-in states until a frame fits them.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, size: [u32; 2], surface: bool) -> Self {
+        // 1x1 Rgba16Float holding (0.0, 0.0, 0.0, 1.0): zero anisotropy,
+        // environment_scale 1.0.
+        let stand_in_texel: [u16; 4] = [0, 0, 0, 0x3c00];
+        let anisotropy_stand_in = crate::counters::texture_init(
+            device,
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("neutral anisotropy and environment scale"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: gbuffer::ANISOTROPY,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            bytemuck::bytes_of(&stand_in_texel),
+        )
+        .create_view(&Default::default());
+        Self::with_stand_in(device, size, surface, anisotropy_stand_in)
+    }
+
+    fn with_stand_in(
+        device: &wgpu::Device,
+        size: [u32; 2],
+        surface: bool,
+        anisotropy_stand_in: wgpu::TextureView,
+    ) -> Self {
         let gbuffer_target = |label, format| target(device, label, size, format);
         let depth = gbuffer_target("stable depth", gbuffer::DEPTH);
+        let anisotropy = anisotropy_stand_in.clone();
         Self {
             color: gbuffer_target("jittered HDR scene", gbuffer::COLOR),
-            ambient: gbuffer_target("jittered ambient light", gbuffer::AMBIENT),
-            source_id: gbuffer_target("stable lit primitive identity", gbuffer::SOURCE_ID),
+            ambient: gbuffer_target("jittered ambient light", gbuffer::ambient_format(device)),
+            source_id: target(
+                device,
+                "stable lit primitive identity",
+                [1, 1],
+                gbuffer::SOURCE_ID,
+            ),
             depth,
             normal: gbuffer_target("stable world normals", gbuffer::NORMAL),
             material: gbuffer_target(
                 "stable coat and base roughness, coat strength and F90",
-                gbuffer::MATERIAL,
+                gbuffer::MATERIAL_BASE,
             ),
-            anisotropy: gbuffer_target(
-                "stable world anisotropy tangent and strength and environment scale",
-                gbuffer::ANISOTROPY,
-            ),
+            anisotropy,
+            anisotropy_stand_in,
+            layout: gbuffer::GBufferTargets::default(),
             f0: gbuffer_target(
                 "stable material F0, lit and baked-light flags and material occlusion",
                 gbuffer::F0,
@@ -194,6 +245,69 @@ impl SharedTargets {
             masks_bound: false,
             surface: surface.then(|| SurfaceTargets::new(device, size)),
         }
+    }
+
+    /// Replaces the render-size targets for `size`, keeping the initialized
+    /// 1×1 anisotropy stand-in without needing a queue.
+    pub fn resize(&mut self, device: &wgpu::Device, size: [u32; 2]) {
+        *self = Self::with_stand_in(
+            device,
+            size,
+            self.surface.is_some(),
+            self.anisotropy_stand_in.clone(),
+        );
+    }
+
+    /// Fits the optional G-buffer targets (`material` format, `anisotropy`
+    /// and `source_id`) to `want`, reallocating only those whose state
+    /// changed. Returns whether any target view was replaced.
+    pub fn fit(&mut self, device: &wgpu::Device, want: gbuffer::GBufferTargets) -> bool {
+        if self.layout == want {
+            return false;
+        }
+        let extent = self.depth.texture().size();
+        let size = [extent.width, extent.height];
+        if self.layout.coated != want.coated {
+            self.material = target(
+                device,
+                "stable coat and base roughness, coat strength and F90",
+                size,
+                gbuffer::material_format(want.coated),
+            );
+        }
+        if self.layout.anisotropy != want.anisotropy {
+            self.anisotropy = if want.anisotropy {
+                target(
+                    device,
+                    "stable world anisotropy tangent and strength and environment scale",
+                    size,
+                    gbuffer::ANISOTROPY,
+                )
+            } else {
+                self.anisotropy_stand_in.clone()
+            };
+        }
+        if self.layout.source_id != want.source_id {
+            self.source_id = target(
+                device,
+                "stable lit primitive identity",
+                if want.source_id { size } else { [1, 1] },
+                gbuffer::SOURCE_ID,
+            );
+        }
+        self.layout = want;
+        true
+    }
+
+    /// The active optional G-buffer target layout.
+    pub fn gbuffer(&self) -> gbuffer::GBufferTargets {
+        self.layout
+    }
+
+    /// `source_id` when the last frame wrote it at the render size.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub fn captured_source_id(&self) -> Option<&wgpu::TextureView> {
+        self.layout.source_id.then_some(&self.source_id)
     }
 
     /// Binds the temporal masks in this frame where `bind`
@@ -343,11 +457,11 @@ mod tests {
     // size, kept unbound while kept, released otherwise.
     #[test]
     fn temporal_masks_are_kept_once_made_and_bound_per_frame() {
-        let Some((device, _queue)) = crate::test_support::device() else {
+        let Some((device, queue)) = crate::test_support::device() else {
             return;
         };
         for size in [[8, 6], [13, 9]] {
-            let mut targets = SharedTargets::new(&device, size, false);
+            let mut targets = SharedTargets::new(&device, &queue, size, false);
             targets.set_temporal_masks(&device, false, true);
             assert!(
                 targets.held_temporal_masks().is_none(),

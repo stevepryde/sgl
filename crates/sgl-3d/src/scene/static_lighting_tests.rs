@@ -142,11 +142,11 @@ fn fused_lit_color(
     // Fused opaque attachments; lit color is location 4.
     let targets: Vec<_> = [
         shading::gbuffer::NORMAL,
-        shading::gbuffer::MATERIAL,
+        shading::gbuffer::MATERIAL_COATED,
         shading::gbuffer::MOTION,
         shading::gbuffer::F0,
         shading::gbuffer::COLOR,
-        shading::gbuffer::AMBIENT,
+        shading::gbuffer::ambient_format(device),
         shading::gbuffer::SOURCE_ID,
         shading::gbuffer::ANISOTROPY,
     ]
@@ -178,6 +178,7 @@ fn fused_lit_color(
             GeometryPass::Fused {
                 shadows: crate::shading::programs::CameraShadows::Maps,
                 deferred_gi: false,
+                targets: shading::gbuffer::GBufferTargets::ALL,
             },
         );
     }

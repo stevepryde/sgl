@@ -82,7 +82,7 @@ fn world_trace_ray(tracing:vec2<u32>)->WorldRay {
    raw=traced;
    if raw.intersection.x==0u {
     if world_reach_all {
-     let env_scale=gbuffer_environment_scale(textureLoad(world_anisotropy,world_clamped(pixel),0));
+     let env_scale=gbuffer_environment_scale(gbuffer_load_anisotropy(world_anisotropy,pixel));
      let sky=max(vec3(0.),collection_sky_radiance(environment_map,environment_sampler,direction,0.,frame.reflection_yaw,frame.reflection_intensity))*env_scale;
      output.indirect=vec4(sky,1.);
      output.length=world.range;

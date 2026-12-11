@@ -20,9 +20,10 @@ struct Inputs {
  @builtin(frag_depth) depth:f32,
  // World normal in [-1, 1] (pNormalBufferSRV, read as .xyz), and the
  // perceptual roughness in alpha (pMaterialBufferSRV, RoughnessChannel 3,
- // IsRoughnessPerceptual). The roughness is the G-buffer's or the receiver
- // layer's, both binary16, or 1: stored exactly, so DiligentFX's traced test
- // (roughness <= threshold, DFX-62) decides as SGL3D's composition does.
+ // IsRoughnessPerceptual). The roughness is the G-buffer's (8-bit unorm) or
+ // the receiver layer's (binary16), or 1, kept in binary16 so DiligentFX's
+ // traced test (roughness <= threshold, DFX-62) takes no second 8-bit
+ // quantization.
  @location(0) normal_roughness:vec4<f32>,
  // NDC current - previous position in xy, and the G-buffer's depth motion
  // (previous - current positive view depth in metres, the effect camera's

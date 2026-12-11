@@ -1117,15 +1117,13 @@ fn centre(gpu: Gpu, renderer: &TestRenderer) -> [f32; 4] {
     // A pixel that left its light to source completion (a negative lit
     // colour alpha) holds its sky visibility in the kept light's alpha.
     let color = test_support::read(device, queue, targets.color.texture(), 8);
+    let split_bits = u16::from_le_bytes([color[at + 6], color[at + 7]]);
     let visibility = match renderer.dynamic_gi_light() {
         Some(light) if test_support::half(&color[at + 6..]) < 0. => {
             let light = test_support::read(device, queue, light.texture(), 16);
             f32::from_le_bytes(light[pixel * 16 + 12..pixel * 16 + 16].try_into().unwrap())
         }
-        _ => {
-            let ambient = test_support::read(device, queue, targets.ambient.texture(), 8);
-            test_support::half(&ambient[at + 6..])
-        }
+        _ => crate::shading::gbuffer::decode_sky_visibility(split_bits),
     };
     [rgb[0], rgb[1], rgb[2], visibility]
 }

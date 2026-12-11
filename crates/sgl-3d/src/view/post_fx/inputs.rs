@@ -102,10 +102,10 @@ impl Traced {
     }
 }
 
-/// The normal, and the roughness, which the G-buffer and the receiver layer
-/// hold at binary16 too: DiligentFX's traced test (roughness <= threshold,
-/// made once by its mask for every pass, DFX-62) sees the roughness SGL3D's
-/// composition tests.
+/// The normal, and the roughness, kept at binary16 so DiligentFX's traced
+/// test (roughness <= threshold, made once by its mask for every pass,
+/// DFX-62) sees the G-buffer's 8-bit unorm or the receiver layer's binary16
+/// roughness without a second 8-bit quantization.
 pub(super) const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Screen motion in RG and the G-buffer's depth motion in BA, which SSR's
 /// temporal pass reads.

@@ -24,7 +24,7 @@ const LIT: [[f32; 3]; 5] = [
 /// multiple scattering, and a mid-grey albedo for its occluded diffuse
 /// share to bounce on.
 fn split() -> f32 {
-    crate::shading::gbuffer::ambient_split(64, Some(59))
+    crate::shading::gbuffer::ambient_split(6, Some(9), 63)
 }
 
 /// What completion combines with lit colour in one case.
@@ -93,7 +93,8 @@ fn infinite_lit_colour_completes_as_the_scene_colour_bound() {
     let open = f0(127);
     let occluded = f0(64);
     let normal = texture(&[[0.; 4]; LIT.len()]);
-    let material = texture(&[[0.5, 0.5, 0., 1.]; LIT.len()]);
+    let material =
+        texture(&[crate::shading::gbuffer::encode_material(0.5, 0.5, 0., 1.); LIT.len()]);
     // Isotropic, at environment scale 1.
     let anisotropy = texture(&[[0., 0., 0., 1.]; LIT.len()]);
     let sky = hdr_texture(&device, &queue, [1, 1], &[[0.5, 1., 2., 1.]])

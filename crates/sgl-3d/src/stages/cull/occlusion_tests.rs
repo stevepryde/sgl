@@ -21,6 +21,10 @@ fn settings() -> Settings {
     Settings {
         occlusion_culling: true,
         ambient_occlusion: AmbientOcclusionQuality::Off,
+        diagnostics: crate::settings::Diagnostics {
+            capture_source_id: true,
+            ..Default::default()
+        },
         ..Settings::default()
     }
 }

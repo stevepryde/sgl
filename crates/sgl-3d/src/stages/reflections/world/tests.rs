@@ -50,8 +50,12 @@ fn resolved_virtual_points_preserve_reflected_ray_length() {
     let texels = (size[0] * size[1]) as usize;
     let rays = (reduced[0] * reduced[1]) as usize;
     let normal = test_support::hdr_texture(&device, &queue, size, &vec![[0.; 4]; texels]);
-    let material =
-        test_support::hdr_texture(&device, &queue, size, &vec![[0., 0.2, 0., 1.]; texels]);
+    let material = test_support::hdr_texture(
+        &device,
+        &queue,
+        size,
+        &vec![crate::shading::gbuffer::encode_material(0., 0.2, 0., 1.); texels],
+    );
     let f0 = test_support::hdr_texture(&device, &queue, size, &vec![[1.; 4]; texels]);
     let indirect = test_support::hdr_texture(
         &device,
@@ -792,7 +796,8 @@ fn every_tracing_pixel_over_the_mirror_hits_and_every_mirror_pixel_reflects() {
     let mut hits = Vec::new();
     let mut reduced = [0; 2];
     for reach in [settings::WorldSpaceReflections::Off, Moving] {
-        let settings = mirror_settings(reach);
+        let mut settings = mirror_settings(reach);
+        settings.diagnostics.capture_source_id = true;
         let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
         let mut frame = mirror_scene(gpu, size);
         frame.input.camera_cut = true;
@@ -937,8 +942,12 @@ fn listed_rays(
     confidence: f32,
 ) -> u32 {
     let texels = (size[0] * size[1]) as usize;
-    let material =
-        test_support::hdr_texture(device, queue, size, &vec![[0., roughness, 0., 1.]; texels]);
+    let material = test_support::hdr_texture(
+        device,
+        queue,
+        size,
+        &vec![crate::shading::gbuffer::encode_material(0., roughness, 0., 1.); texels],
+    );
     let screen_space =
         test_support::hdr_texture(device, queue, size, &vec![[0., 0., 0., confidence]; texels]);
     let target = |label, format| crate::view::targets::target(device, label, size, format);
@@ -1393,8 +1402,12 @@ fn temporal_output(
     let reduced = size.map(|side| side / super::DOWNSCALE);
     let full_texels = (size[0] * size[1]) as usize;
     let normal = test_support::hdr_texture(device, queue, size, &vec![[0.; 4]; full_texels]);
-    let material =
-        test_support::hdr_texture(device, queue, size, &vec![[0., 0.2, 0., 1.]; full_texels]);
+    let material = test_support::hdr_texture(
+        device,
+        queue,
+        size,
+        &vec![crate::shading::gbuffer::encode_material(0., 0.2, 0., 1.); full_texels],
+    );
     let f0 = test_support::hdr_texture(device, queue, size, &vec![[1.; 4]; full_texels]);
     let traced = |label, format, usage| super::texture(device, label, reduced, format, usage);
     let hdr = crate::shading::gbuffer::COLOR;
@@ -1966,12 +1979,12 @@ fn upsampled_plane(
         size,
         &pixels()
             .map(|pixel| {
-                [
+                crate::shading::gbuffer::encode_material(
                     0.,
                     if untraced(pixel) { 1. } else { floor.roughness },
                     0.,
                     1.,
-                ]
+                )
             })
             .collect::<Vec<_>>(),
     );

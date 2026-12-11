@@ -481,6 +481,10 @@ pub(super) fn resolve(
     let contact_shadows =
         Some(settings.contact_shadows).filter(|&level| level != ContactShadows::Off && perspective);
     let dynamic_gi = dynamic_gi(settings, tier, content.ray_data);
+    let world_space = world_space(settings, content.ray_data, screen_space.is_some());
+    let source_id = world_space != WorldSpaceReflections::Off
+        || diagnostics.frame_probe
+        || diagnostics.capture_source_id;
     Effective {
         antialiasing,
         taa,
@@ -493,7 +497,7 @@ pub(super) fn resolve(
         ambient_occlusion,
         screen_space,
         trace,
-        world_space: world_space(settings, content.ray_data, screen_space.is_some()),
+        world_space,
         hardware_ray_tracing,
         ray_traced_shadows,
         ray_traced_shadow_quality: settings.ray_traced_shadow_quality.resolve(low),
@@ -538,6 +542,7 @@ pub(super) fn resolve(
         dynamic_gi_observation: diagnostics.dynamic_gi,
         capture_tone_target: diagnostics.frame_probe || diagnostics.capture_tone_target,
         capture_dynamic_gi_light: diagnostics.capture_dynamic_gi_light,
+        source_id,
     }
 }
 

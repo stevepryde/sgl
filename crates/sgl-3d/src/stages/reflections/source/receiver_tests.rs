@@ -60,7 +60,7 @@ fn opaque_surfaces_under_a_receiver_keep_their_environment_specular_once() {
     let ambient = texture([0., 0., 0., 1.]);
     // An almost smooth (0.05) white metal facing the camera, lit.
     let normal = texture([0.; 4]);
-    let material = texture([1., 0.05, 0., 1.]);
+    let material = texture(crate::shading::gbuffer::encode_material(1., 0.05, 0., 1.));
     // Isotropic, at environment scale 1.
     let anisotropy = texture([0., 0., 0., 1.]);
     let f0 = crate::view::targets::target(

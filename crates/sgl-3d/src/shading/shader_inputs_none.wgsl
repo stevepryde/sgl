@@ -3,6 +3,7 @@
 // no binding holds, so its pipelines read neither parameter buffer nor the
 // instances' shader data. A program composes it or shader_inputs_bound.wgsl,
 // exactly one.
+const MATERIAL_HAS_SHADER:bool=false;
 // The parameters an evaluation at the last submitted frame (`previous`) or
 // this frame takes.
 fn material_shader_params(previous:bool)->ShaderParams {

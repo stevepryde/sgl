@@ -550,6 +550,13 @@ impl ReflectionSource {
     pub fn resize(&mut self, device: &wgpu::Device, size: [u32; 2]) {
         self.size = size;
         self.culling.resize(device, size);
+        self.forget_inputs();
+        self.fit_incident(device);
+    }
+
+    /// Lets go of every variant's groups when a bound G-buffer target view is
+    /// replaced.
+    pub fn forget_inputs(&mut self) {
         self.completions
             .values_mut()
             .filter_map(Compiled::ready_mut)
@@ -558,7 +565,6 @@ impl ReflectionSource {
             .values_mut()
             .filter_map(Compiled::ready_mut)
             .for_each(Composition::forget);
-        self.fit_incident(device);
     }
     /// The incident radiance completion wrote; `None` when its variant
     /// writes none.
@@ -741,7 +747,6 @@ impl ReflectionSource {
             (21, self.culling.tiles.as_entire_binding()),
             (22, texture(input.ambient_occlusion)),
             (23, texture(world_space)),
-            (24, texture(input.ambient)),
             (25, texture(fog.view)),
             (26, wgpu::BindingResource::Sampler(fog.sampler)),
             (27, texture(surface_depth)),

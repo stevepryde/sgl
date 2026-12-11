@@ -67,10 +67,12 @@ pub(crate) struct GeometryPipelines {
     /// A light or material toggled back can reuse its previous pipelines.
     previous: Option<Specialisation>,
     /// Whether `GBuffer` writes anisotropy itself; otherwise
-    /// `GBufferAnisotropy` does.
+    /// `GBufferAnisotropy` does when the scene holds anisotropy.
     pub anisotropy_inline: bool,
-    /// Whether the device has the attachments `Fused` writes.
-    pub fused_supported: bool,
+    /// Precomputed `Fused` attachment-budget fit for each of the 8
+    /// `GBufferTargets` combinations (AR-14: zero per-frame allocations).
+    fused_fits: [bool; 8],
+    ambient_format: wgpu::TextureFormat,
     /// Whether the device draws `DirectionalShadow` with unclipped depth
     /// (`DEPTH_CLIP_CONTROL`); otherwise its casters emulate it.
     unclipped_depth: bool,
@@ -114,7 +116,31 @@ impl GeometryPipelines {
             })
         };
         let limits = device.limits();
+        let ambient_format = gbuffer::ambient_format(device);
         let material = &shading::bind::material(device, tier);
+        let anisotropy_inline = attachments_fit(
+            &limits,
+            &targets(
+                GeometryPass::GBuffer {
+                    coated: true,
+                    anisotropy: true,
+                },
+                ambient_format,
+            ),
+        );
+        let fused_fits = std::array::from_fn(|slot| {
+            attachments_fit(
+                &limits,
+                &targets(
+                    GeometryPass::Fused {
+                        shadows: CameraShadows::Maps,
+                        deferred_gi: false,
+                        targets: gbuffer::GBufferTargets::from_slot(slot),
+                    },
+                    ambient_format,
+                ),
+            )
+        });
         Self {
             lit: layout("lit scene geometry", &[lit, scene, material]),
             blended: layout("blended scene geometry", &[lit, scene, material, blended]),
@@ -137,22 +163,25 @@ impl GeometryPipelines {
             compiler: compiler.clone(),
             current: (LayerConstants::ALL, LitConstants::default(), false, true),
             previous: None,
-            anisotropy_inline: attachments_fit(&limits, &targets(GeometryPass::GBuffer, true)),
-            fused_supported: attachments_fit(
-                &limits,
-                &targets(
-                    GeometryPass::Fused {
-                        shadows: CameraShadows::Maps,
-                        deferred_gi: false,
-                    },
-                    true,
-                ),
-            ),
+            anisotropy_inline,
+            fused_fits,
+            ambient_format,
             unclipped_depth: device
                 .features()
                 .contains(wgpu::Features::DEPTH_CLIP_CONTROL),
             tier,
         }
+    }
+
+    /// Whether the device's attachment budget fits `Fused` with `gbuffer`.
+    pub fn fused_fits(&self, gbuffer: gbuffer::GBufferTargets) -> bool {
+        self.fused_fits[gbuffer.slot()]
+    }
+
+    /// Whether the device's attachment budget fits all 8 `Fused` MRTs at once.
+    #[cfg(test)]
+    pub fn fused_supported(&self) -> bool {
+        self.fused_fits(gbuffer::GBufferTargets::ALL)
     }
 
     /// Select the constants for this frame or capture. Keep the current and
@@ -399,8 +428,12 @@ impl GeometryPipelines {
             // takes the whole fragment.
             Depth if masked => (SOURCE_VS_ENTRY, Some(DEPTH_MASKED_FS_ENTRY)),
             Depth => (DEPTH_VS_ENTRY, None),
-            GBuffer if self.anisotropy_inline => (SOURCE_VS_ENTRY, Some(STABLE_FS_ENTRY)),
-            GBuffer => (SOURCE_VS_ENTRY, Some(STABLE_LEGACY_FS_ENTRY)),
+            GBuffer {
+                anisotropy: true, ..
+            } => (SOURCE_VS_ENTRY, Some(STABLE_FS_ENTRY)),
+            GBuffer {
+                anisotropy: false, ..
+            } => (SOURCE_VS_ENTRY, Some(STABLE_LEGACY_FS_ENTRY)),
             GBufferAnisotropy => (SOURCE_VS_ENTRY, Some(ANISOTROPY_FS_ENTRY)),
             Lighting { .. } => (SOURCE_VS_ENTRY, Some(SOURCE_FS_ENTRY)),
             Fused { .. } => (SOURCE_VS_ENTRY, Some(FUSED_OPAQUE_FS_ENTRY)),
@@ -433,11 +466,11 @@ impl GeometryPipelines {
             .then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         // The lighting pass keeps the motion its G-buffer pass wrote at the
         // same depth (location 2), which the sky in its pass completes.
-        let mut targets: Vec<_> = targets(key.pass, self.anisotropy_inline)
+        let mut targets: Vec<_> = targets(key.pass, self.ambient_format)
             .into_iter()
             .enumerate()
             .map(|(location, format)| {
-                Some(wgpu::ColorTargetState {
+                format.map(|format| wgpu::ColorTargetState {
                     format,
                     blend,
                     write_mask: if matches!(key.pass, Lighting { .. }) && location == 2 {

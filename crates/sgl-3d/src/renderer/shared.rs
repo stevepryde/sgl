@@ -91,7 +91,9 @@ impl Shared {
     pub fn device(&self, fsr_running: bool, occlusion_supported: bool) -> effective::Device {
         effective::Device {
             fsr_running,
-            fused_supported: self.pipelines.fused_supported,
+            fused_supported: self
+                .pipelines
+                .fused_fits(crate::shading::gbuffer::GBufferTargets::default()),
             occlusion_supported,
             ray_queries: self.ray_form.as_ref().map(DeviceRayForm::form),
             tier: self.pipelines.tier,

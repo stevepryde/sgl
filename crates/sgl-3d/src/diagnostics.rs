@@ -160,7 +160,9 @@ pub enum DiagnosticTarget {
     /// 1 when depth motion is valid (0 for sky or a previous point behind the camera).
     Motion,
     /// Rg32Uint: each pixel's raster source in R (0 none, else the
-    /// instance's [`source_id`]) and primitive in G.
+    /// instance's [`source_id`]) and primitive in G, when the frame wrote it
+    /// (world-space reflections, `Diagnostics::frame_probe` or
+    /// `Diagnostics::capture_source_id`).
     SourceId,
     /// The linear HDR scene after reflections and transparent effects.
     Composite,

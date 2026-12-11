@@ -157,19 +157,21 @@ fn one_albedo_stands_for_a_colour_in_its_light() {
 
 /// The shares and albedo rows of the split's fixture: every share step
 /// across, and down it no albedo then every albedo step.
-const SPLIT_SIZE: [u32; 2] = [256, 120];
+const SPLIT_SIZE: [u32; 2] = [480, 64];
 
-// Plausible defects: lit colour's alpha, a half float, losing the split it
-// holds on the way to source completion: a code that is a subnormal half
-// float, which a device may flush to zero, or an infinity or NaN, which
-// reads back as anything; two codes that are one half float; the share and
-// the albedo exchanged or read at another scale; or no albedo read as
-// albedo 0. The oracle is the round trip through a real RGBA16F target:
-// every share in 255ths with every albedo in 118ths and with none, written
-// by the lit shading's encoder into a target of the lit colour's format and
-// read by completion's decoder, is the share and albedo given, to f32
-// rounding; and every texel stored is a finite, normal half float unlike
-// every other.
+// Plausible defects: lit colour's alpha, a half float, losing the split or sky
+// visibility it holds on the way to source completion and composition: a code
+// that is a subnormal half float, which a device may flush to zero, or an
+// infinity or NaN, which reads back as anything; two codes that are one half
+// float; the share, the albedo and the sky visibility exchanged or read at
+// another scale; or no albedo read as albedo 0. The oracle is the round trip
+// through a real RGBA16F target: every share in 23rds (24 steps) with every
+// albedo in 18ths and with none (20 states) and every sky visibility in 63rds
+// (64 steps), all 30,720 finite normal positive half floats, written by lit
+// shading's encoder into a target of lit colour's format and read by
+// completion's decoder (with zero in the ambient texel's unused alpha), is the
+// share, albedo and sky visibility given, to f32 rounding; and every texel
+// stored is a finite, normal half float unlike every other.
 #[test]
 fn the_ambient_split_survives_the_lit_colour_target() {
     let Some((device, queue)) = test_support::device() else {
@@ -184,19 +186,21 @@ fn the_ambient_split_survives_the_lit_colour_target() {
  if any(id.xy>=textureDimensions(written)) {{
   return;
  }}
- let share=f32(id.x)/255.;
+ let share=f32(id.x%24u)/23.;
+ let albedo_state=id.x/24u;
  var albedo=-1.;
- if id.y>0u {{
-  albedo=f32(id.y-1u)/118.;
+ if albedo_state>0u {{
+  albedo=f32(albedo_state-1u)/18.;
  }}
- let split=gbuffer_encode_ambient_split(vec3(1.-share),vec3(share),albedo);
+ let sky=f32(id.y)/63.;
+ let split=gbuffer_encode_ambient_split(vec3(1.-share),vec3(share),albedo,sky);
  textureStore(written,id.xy,vec4(0.,0.,0.,split));
 }}
 @compute @workgroup_size(8,8) fn decode(@builtin(global_invocation_id) id:vec3<u32>) {{
  if any(id.xy>=textureDimensions(stored)) {{
   return;
  }}
- let ambient=gbuffer_ambient(vec4(1.,1.,1.,.5),textureLoad(stored,id.xy,0).a);
+ let ambient=gbuffer_ambient(vec4(1.,1.,1.,0.),textureLoad(stored,id.xy,0).a);
  textureStore(decoded,id.xy,vec4(ambient.multi.x,ambient.diffuse.x,ambient.albedo,ambient.sky_visibility));
 }}
 "#,
@@ -274,21 +278,30 @@ fn the_ambient_split_survives_the_lit_colour_target() {
         bytemuck::pod_collect_to_vec(&test_support::read(&device, &queue, decoded.texture(), 16));
     for (texel, [multi, diffuse, albedo, sky_visibility]) in values.into_iter().enumerate() {
         let (x, y) = (texel as u32 % SPLIT_SIZE[0], texel as u32 / SPLIT_SIZE[0]);
-        let share = x as f32 / 255.;
+        let share_step = x % 24;
+        let albedo_state = x / 24;
+        let share = share_step as f32 / 23.;
         assert!(
             (multi - share).abs() <= 1e-6 && (diffuse - (1. - share)).abs() <= 1e-6,
-            "share {x}/255, row {y}: multiple scattering {multi}, diffuse {diffuse}"
+            "share {share_step}/23, albedo state {albedo_state}, sky {y}: multiple scattering {multi}, diffuse {diffuse}"
         );
-        if y == 0 {
-            assert!(albedo < 0., "share {x}/255 without an albedo: {albedo}");
+        if albedo_state == 0 {
+            assert!(
+                albedo < 0.,
+                "share {share_step}/23 without an albedo: {albedo}"
+            );
         } else {
-            let given = (y - 1) as f32 / 118.;
+            let given = (albedo_state - 1) as f32 / 18.;
             assert!(
                 (albedo - given).abs() <= 1e-6,
-                "share {x}/255: albedo {albedo} for {given}"
+                "share {share_step}/23: albedo {albedo} for {given}"
             );
         }
-        assert_eq!(sky_visibility, 0.5);
+        let expected_sky = y as f32 / 63.;
+        assert!(
+            (sky_visibility - expected_sky).abs() <= 1e-6,
+            "sky {y}/63: sky_visibility {sky_visibility} for {expected_sky}"
+        );
     }
 }
 

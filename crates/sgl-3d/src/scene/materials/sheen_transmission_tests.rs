@@ -182,9 +182,9 @@ fn sheen_and_diffuse_transmission_maps_scale_their_factors() {
         renderer.encode_test_opaque(&device, &queue, &mut encoder, &scene, &mut frame, fused);
         queue.submit([encoder.finish()]);
         let targets = renderer.targets();
-        let material = test_support::read(&device, &queue, targets.material.texture(), 8);
+        let material = test_support::read(&device, &queue, targets.material.texture(), 2);
         let color = test_support::read(&device, &queue, targets.color.texture(), 8);
-        let f90 = test_support::half(&material[at * 8 + 6..]);
+        let f90 = f32::from(material[at * 2 + 1]) / 255.;
         let lit: Vec<f32> = (0..3)
             .map(|channel| test_support::half(&color[at * 8 + channel * 2..]))
             .collect();
@@ -192,7 +192,7 @@ fn sheen_and_diffuse_transmission_maps_scale_their_factors() {
     }
     let (mapped, factored) = (&observed[0], &observed[1]);
     assert!(
-        mapped.0 < 0.98 && (mapped.0 - factored.0).abs() <= 2e-3,
+        mapped.0 < 0.98 && (mapped.0 - factored.0).abs() <= 1. / 255.,
         "the base beneath the sheen: F90 {} with the maps, {} with the products in the factors",
         mapped.0,
         factored.0

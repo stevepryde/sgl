@@ -103,6 +103,10 @@ fn fused_and_split_opaque_write_the_same_targets() {
     ] {
         let settings = Settings {
             ambient_occlusion,
+            diagnostics: crate::settings::Diagnostics {
+                capture_source_id: true,
+                ..Default::default()
+            },
             ..Settings::default()
         };
         let mut frame = renderer.prepare_test_frame(&device, &queue, &mut scene, &input, &settings);
@@ -209,6 +213,10 @@ fn masked_surfaces_are_cut_out_in_both_opaque_forms() {
     });
     let settings = Settings {
         ambient_occlusion: AmbientOcclusionQuality::Off,
+        diagnostics: crate::settings::Diagnostics {
+            capture_source_id: true,
+            ..Default::default()
+        },
         ..Settings::default()
     };
     let mut frame = renderer.prepare_test_frame(&device, &queue, &mut scene, &input, &settings);
@@ -270,9 +278,9 @@ fn masked_surfaces_are_cut_out_in_both_opaque_forms() {
 // screen derivative a 2×2 quad takes is the normalized normal's difference
 // between its two columns' pixel centres. The scene and camera are turned
 // together off every axis, which leaves that oracle as it is. The bound,
-// 1e-3, takes the G-buffer's binary16 and the vertex normals' packing
-// (2.5e-4 seen); either lobe unfiltered, the kernel doubled or the normal
-// left unnormalized misses it.
+// 2.5e-3, takes the G-buffer's 8-bit unorm quantization (0.5 / 255) and the
+// vertex normals' packing (2.5e-4 seen); either lobe unfiltered, the kernel
+// doubled or the normal left unnormalized misses it.
 #[test]
 fn specular_antialiasing_filters_base_and_coat_by_the_geometry_normals_variance() {
     let Some((device, queue)) = test_support::device() else {
@@ -326,7 +334,7 @@ fn specular_antialiasing_filters_base_and_coat_by_the_geometry_normals_variance(
     let fused = renderer.test_fused_supported();
     renderer.encode_test_opaque(&device, &queue, &mut encoder, &scene, &mut frame, fused);
     queue.submit([encoder.finish()]);
-    let material = test_support::read(&device, &queue, renderer.targets().material.texture(), 8);
+    let material = test_support::read(&device, &queue, renderer.targets().material.texture(), 4);
     // The camera-space x a pixel column's centre sees on the square, and
     // the normalized geometry normal there.
     let half_extent = DEPTH * (f64::from(fov_y) / 2.).tan();
@@ -350,14 +358,14 @@ fn specular_antialiasing_filters_base_and_coat_by_the_geometry_normals_variance(
             }
             let du = normal_at(first + 1) - normal_at(first);
             let kernel = (2. * 0.15 * du.length_squared()).min(0.2);
-            let at = ((row * SIZE[0] + column) * 8) as usize;
-            for (channel, rough) in [(0, COAT_ROUGH), (1, ROUGH)] {
-                let observed = f64::from(test_support::half(&material[at + channel * 2..]));
+            let at = ((row * SIZE[0] + column) * 4) as usize;
+            for (channel, rough) in [(3, COAT_ROUGH), (0, ROUGH)] {
+                let observed = f64::from(material[at + channel]) / 255.;
                 let expected = filtered(rough, kernel);
                 let error = (observed - expected).abs();
                 worst = worst.max(error);
                 assert!(
-                    error < 1e-3,
+                    error < 2.5e-3,
                     "pixel ({column}, {row}) channel {channel}: roughness {observed}, \
                      expected {expected} (kernel {kernel})"
                 );
@@ -764,11 +772,11 @@ fn gbuffer_f90_is_the_specular_strength_mixed_toward_one_by_metallic() {
         renderer.encode_test_opaque(&device, &queue, &mut encoder, &scene, &mut frame, false);
         queue.submit([encoder.finish()]);
         let recorded =
-            test_support::read(&device, &queue, renderer.targets().material.texture(), 8);
-        let at = ((SIZE[1] / 2 * SIZE[0] + SIZE[0] / 2) * 8) as usize;
-        let f90 = test_support::half(&recorded[at + 6..]);
+            test_support::read(&device, &queue, renderer.targets().material.texture(), 2);
+        let at = ((SIZE[1] / 2 * SIZE[0] + SIZE[0] / 2) * 2) as usize;
+        let f90 = f32::from(recorded[at + 1]) / 255.;
         assert!(
-            (f90 - expected).abs() < 1e-3,
+            (f90 - expected).abs() < 2.5e-3,
             "IOR {ior}, specular {specular}, metallic {metallic}: F90 {f90}, expected {expected}"
         );
     }

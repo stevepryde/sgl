@@ -20,7 +20,7 @@ impl View {
             DiagnosticTarget::Depth => &targets.depth,
             DiagnosticTarget::Normal => &targets.normal,
             DiagnosticTarget::Motion => &targets.motion,
-            DiagnosticTarget::SourceId => &targets.source_id,
+            DiagnosticTarget::SourceId => return targets.captured_source_id(),
             DiagnosticTarget::Composite => &targets.composite,
             DiagnosticTarget::AmbientOcclusion => {
                 return self.opaque.visibility().map(|visibility| visibility.view);

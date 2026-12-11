@@ -88,11 +88,18 @@ struct V { @invariant @builtin(position) position:vec4<f32>, @location(0) @inter
         };
         let pipelines = [
             pipeline(wgpu::CompareFunction::Greater),
-            pipeline(depth(GeometryPass::GBuffer).1),
+            pipeline(
+                depth(GeometryPass::GBuffer {
+                    coated: false,
+                    anisotropy: false,
+                })
+                .1,
+            ),
             pipeline(
                 depth(GeometryPass::Lighting {
                     shadows: super::CameraShadows::Maps,
                     deferred_gi: false,
+                    source_id: false,
                 })
                 .1,
             ),

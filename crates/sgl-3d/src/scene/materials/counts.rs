@@ -18,6 +18,8 @@ pub(crate) struct Counts {
     moving_records: usize,
     films: usize,
     sheens: usize,
+    clearcoats: usize,
+    anisotropy_or_env_scale: usize,
     diffuse_transmission: usize,
     transmissive: usize,
     /// How many have an occlusion map of its own or a specular or specular
@@ -57,6 +59,18 @@ impl Counts {
         self.sheens > 0
     }
 
+    /// Whether a material has a clearcoat: the G-buffer's material target
+    /// widens to four channels only while one does (`gbuffer::MATERIAL_COATED`).
+    pub fn holds_clearcoat(&self) -> bool {
+        self.clearcoats > 0
+    }
+
+    /// Whether a material has anisotropy or a non-unit environment scale:
+    /// the opaque stage writes the anisotropy target only while one does.
+    pub fn holds_anisotropy(&self) -> bool {
+        self.anisotropy_or_env_scale > 0
+    }
+
     /// Whether a material passes diffuse light through: the lit pipelines
     /// evaluate the transmitted lobe only while one does
     /// (`LitConstants::diffuse_transmission`).
@@ -92,6 +106,14 @@ impl Counts {
         if values.sheen_color.iter().any(|&channel| channel > 0.) {
             add(&mut self.sheens);
         }
+        // A custom `material_surface` shader can raise `clearcoat > 0` dynamically
+        // even when `values.clearcoat == 0`, so keep the 4-channel `MATERIAL` target.
+        if values.clearcoat > 0. || values.shader.is_some() {
+            add(&mut self.clearcoats);
+        }
+        if values.anisotropy_strength > 0. || values.environment_scale != 1. {
+            add(&mut self.anisotropy_or_env_scale);
+        }
         if values.diffuse_transmission > 0. {
             add(&mut self.diffuse_transmission);
         }
@@ -120,5 +142,96 @@ impl Counts {
         if occlusion_specular {
             self.occlusion_specular = self.occlusion_specular.checked_add_signed(by).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Counts;
+    use crate::content::material::{AlphaMode, SurfaceMaterial};
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test(unsupported = test)]
+    fn clearcoat_and_anisotropy_counts_follow_add_replace_and_remove() {
+        let mut counts = Counts::default();
+        assert!(!counts.holds_clearcoat());
+        assert!(!counts.holds_anisotropy());
+
+        let plain = SurfaceMaterial::default();
+        counts.count(&plain, false, 1);
+        assert!(!counts.holds_clearcoat());
+        assert!(!counts.holds_anisotropy());
+
+        let coated = SurfaceMaterial {
+            clearcoat: 0.4,
+            ..plain
+        };
+        let aniso = SurfaceMaterial {
+            anisotropy_strength: 0.5,
+            ..plain
+        };
+        let scaled_blended = SurfaceMaterial {
+            environment_scale: 0.5,
+            alpha: AlphaMode::Blend {
+                receives_screen_space_reflections: true,
+                keeps_specular: true,
+            },
+            ..plain
+        };
+
+        // Add coated and anisotropic materials.
+        counts.count(&coated, false, 1);
+        assert!(counts.holds_clearcoat());
+        assert!(!counts.holds_anisotropy());
+
+        counts.count(&aniso, false, 1);
+        assert!(counts.holds_anisotropy());
+
+        // Add a second anisotropy/env-scale holder (blended) and replace `aniso` with `plain`.
+        counts.count(&scaled_blended, false, 1);
+        counts.count(&aniso, false, -1);
+        counts.count(&plain, false, 1);
+        assert!(
+            counts.holds_anisotropy(),
+            "non-unit environment_scale keeps anisotropy target live"
+        );
+
+        // Replace `coated` with a coated+anisotropic material, then with `plain`.
+        let both = SurfaceMaterial {
+            clearcoat: 1.0,
+            anisotropy_strength: 0.25,
+            ..plain
+        };
+        counts.count(&coated, false, -1);
+        counts.count(&both, false, 1);
+        assert!(counts.holds_clearcoat());
+        assert!(counts.holds_anisotropy());
+
+        counts.count(&both, false, -1);
+        counts.count(&plain, false, 1);
+        assert!(!counts.holds_clearcoat());
+        assert!(counts.holds_anisotropy());
+
+        // Remove the remaining env-scale holder and plain materials.
+        counts.count(&scaled_blended, false, -1);
+        assert!(!counts.holds_anisotropy());
+        counts.count(&plain, false, -1);
+        counts.count(&plain, false, -1);
+        counts.count(&plain, false, -1);
+        assert!(!counts.holds_clearcoat());
+        assert!(!counts.holds_anisotropy());
+
+        // A material shader with record clearcoat == 0 can still raise clearcoat dynamically.
+        let shaded = SurfaceMaterial {
+            shader: Some(crate::MaterialShader {
+                shader: <crate::ShaderId as crate::content::identity::Identity>::issue(0, 1),
+                displacement_bound: 0.,
+            }),
+            ..plain
+        };
+        counts.count(&shaded, false, 1);
+        assert!(counts.holds_clearcoat());
+        counts.count(&shaded, false, -1);
+        assert!(!counts.holds_clearcoat());
     }
 }

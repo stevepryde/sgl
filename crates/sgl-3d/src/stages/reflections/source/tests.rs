@@ -196,7 +196,11 @@ fn source_environment_blends_overlapping_probes_and_the_sky_by_influence() {
         let ambient = color("no ambient, open sky", [0., 0., 0., 1.], false);
         let normal = color("toward camera", [0.; 4], false);
         let f0 = color("mirror metal", [1., 1., 1., 1.], false);
-        let material = color("smooth metal", [1., 0., 0., 1.], false);
+        let material = color(
+            "smooth metal",
+            crate::shading::gbuffer::encode_material(1., 0., 0., 1.),
+            false,
+        );
         // Isotropic, at environment scale 1.
         let anisotropy = color("isotropic", [0., 0., 0., 1.], false);
         let sky = color("green sky", [0., 2., 0., 1.], true);
