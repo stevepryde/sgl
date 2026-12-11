@@ -626,7 +626,10 @@ every one as a job for the game's worker threads
   turning it on draws no geometry again. Spatial and AO-owned temporal filtering run
   before lighting composition in every antialiasing mode; depth motion keeps
   moving receivers eligible for history, and a still surface follows an
-  occluder that comes or goes within a few frames.
+  occluder that comes or goes within a few frames. XeGTAO uses the frontmost
+  visible surfaces, so hidden or off-screen geometry can disappear from its
+  search. Thin silhouettes get priority over sky. Changes to the effective
+  search radius after clamping restart AO history.
 - **Antialiasing**: SGL's DiligentFX-derived TAA in `sgl-post-fx`, SMAA at
   SMAA 2.8's Low, Medium, High or Ultra preset, or AMD FSR3.1 temporal upscaling (no frame generation).
 - **Sharpening**: AMD's RCAS over the displayed image after tone mapping,

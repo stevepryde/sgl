@@ -67,102 +67,42 @@ fn unit_or_zero(v: vec3<f32>) -> vec3<f32> {
     let length_sq = dot(v, v);
     return select(vec3(0.0), v * inverseSqrt(max(length_sq, 1e-12)), length_sq > 1e-12);
 }
-fn sky_of(words: vec4<u32>) -> vec4<f32> {
-    return vec4<f32>((words & vec4(WORKING_SKY)) != vec4(0u));
-}
-fn unset_of(words: vec4<u32>) -> vec4<f32> {
-    return vec4<f32>((words & vec4(WORKING_UNSET)) != vec4(0u));
-}
 fn unpack_edges(word: u32) -> vec4<f32> {
     return xegtao_unpack_edges((word >> WORKING_EDGES_SHIFT) & 255u);
 }
 fn unpack_visibility(words: vec4<u32>) -> vec4<f32> {
-    return vec4<f32>(words & vec4((1u << WORKING_EDGES_SHIFT) - 1u)) / 255.0;
+    return vec4<f32>(words & vec4(255u)) / 255.0;
+}
+fn valid_weights(words: vec4<u32>) -> vec4<f32> {
+    return vec4<f32>((words & vec4(WORKING_INVALID)) == vec4(0u));
 }
 
-// One pixel of XeGTAO_Denoise's final pass from its edges (centre, left,
-// right, top, bottom), visibility (centre, cardinal, corners), sky flags,
-// and checkerboard-unset flags in the same order.
-// When `unset` and all neighbor `unset` flags are 0 (full-rate Low or tiny
-// targets), this is bit-exact upstream XeGTAO_Denoise with SGL3D's sky mask.
-fn denoise_pixel(
-    center: vec4<f32>,
-    left: vec4<f32>,
-    right: vec4<f32>,
-    top: vec4<f32>,
-    bottom: vec4<f32>,
-    ao: f32,
-    cardinal: vec4<f32>,
-    corners: vec4<f32>,
-    sky: f32,
-    cardinal_sky: vec4<f32>,
-    corners_sky: vec4<f32>,
-    unset: f32,
-    cardinal_unset: vec4<f32>,
-    corners_unset: vec4<f32>,
-) -> u32 {
-    if sky > 0.5 {
-        return 255u;
-    }
-    let card_valid = (vec4(1.0) - cardinal_sky) * (vec4(1.0) - cardinal_unset);
-    let corn_valid = (vec4(1.0) - corners_sky) * (vec4(1.0) - corners_unset);
-    let sym = center * vec4(left.y, right.x, top.w, bottom.z);
-    let edginess = clamp(1.5 - dot(sym, vec4(1.0)), 0.0, 1.0) * (0.5 / 1.5);
-    let eval_card = clamp(sym + edginess, vec4(0.0), vec4(1.0));
-    let eval_corn = 0.425 * vec4(
-        eval_card.x * left.z + eval_card.z * top.x,
-        eval_card.z * top.y + eval_card.y * right.z,
-        eval_card.w * bottom.x + eval_card.x * left.w,
-        eval_card.y * right.w + eval_card.w * bottom.y,
-    ) * corn_valid;
-    let sym_v = sym * card_valid;
-    let own_v = center * card_valid;
-    let skip_card = select(
-        select(card_valid, own_v, dot(own_v, vec4(1.0)) > 1e-4),
-        sym_v,
-        dot(sym_v, vec4(1.0)) > 1e-4,
-    );
-    let is_eval = unset < 0.5;
-    let w_center = select(0.0, 1.2, is_eval);
-    let w_card = select(skip_card, eval_card * card_valid, is_eval);
-    let w_corn = select(vec4(0.0), eval_corn, is_eval);
-    let sum = ao * w_center + dot(w_card, cardinal) + dot(w_corn, corners);
-    let weight = w_center + dot(w_card, vec4(1.0)) + dot(w_corn, vec4(1.0));
-    let vis = select(1.0 / 1.5, sum / weight, weight > 1e-4);
-    // R8_UINT typed UAV conversion saturates. R32_UINT needs that conversion explicitly.
-    return min(255u, u32(vis * 1.5 * 255.0 + 0.5));
+fn evaluated_weights(center: u32, cardinal: vec4<u32>, corners: vec4<u32>) -> XeGtaoDenoiseWeights {
+    let weights = xegtao_denoise_weights(unpack_edges(center),
+        unpack_edges(cardinal.x), unpack_edges(cardinal.y),
+        unpack_edges(cardinal.z), unpack_edges(cardinal.w));
+    return XeGtaoDenoiseWeights(weights.cardinal * valid_weights(cardinal), weights.corners * valid_weights(corners));
 }
 
-// Low-register single-pixel bilateral denoise directly from packed working
-// words: skips corners and full neighbor edge unpacks on checkerboard-unset
-// pixels and skips all work on sky pixels. Produces identical results to
-// `denoise_pixel`.
-fn denoise_cardinal_only(wc: u32, wl: u32, wr: u32, wt: u32, wb: u32) -> u32 {
-    let w_card = denoise_cardinal_weights(wc, wl, wr, wt, wb);
-    let weight = dot(w_card, vec4(1.0));
-    let vis = select(1.0 / 1.5, dot(w_card, unpack_visibility(vec4(wl, wr, wt, wb))) / weight, weight > 1e-4);
-    return min(255u, u32(vis * 1.5 * 255.0 + 0.5));
+fn evaluated_visibility(center: u32, cardinal: vec4<u32>, corners: vec4<u32>, weights: XeGtaoDenoiseWeights) -> u32 {
+    let sum = f32(center & 255u) / 255.0 * 1.2 + dot(weights.cardinal, unpack_visibility(cardinal))
+        + dot(weights.corners, unpack_visibility(corners));
+    let weight = 1.2 + dot(weights.cardinal, vec4(1.0)) + dot(weights.corners, vec4(1.0));
+    return min(255u, u32((sum / weight) * 1.5 * 255.0 + 0.5));
 }
-// `denoise_cardinal_only`'s weights for the left, right, top and bottom
-// neighbours, which the bent normal shares.
-fn denoise_cardinal_weights(wc: u32, wl: u32, wr: u32, wt: u32, wb: u32) -> vec4<f32> {
-    let center = unpack_edges(wc);
-    let card_words = vec4(wl, wr, wt, wb);
-    let card_valid = vec4<f32>((card_words & vec4(WORKING_INVALID)) == vec4(0u));
-    let sym = center
-        * vec4<f32>(
-            f32((wl >> 12u) & 3u),
-            f32((wr >> 14u) & 3u),
-            f32((wt >> 8u) & 3u),
-            f32((wb >> 10u) & 3u),
-        )
-        / 3.0;
-    let sym_v = sym * card_valid;
-    let own_v = center * card_valid;
-    return select(
-        select(card_valid, own_v, dot(own_v, vec4(1.0)) > 1e-4),
-        sym_v,
-        dot(sym_v, vec4(1.0)) > 1e-4,
-    );
+
+// Prefer mutual edges. A one-sided connection still needs the receiver's
+// approval. A missing sample with no connected surface contributes no AO.
+fn skipped_weights(center: u32, cardinal: vec4<u32>) -> vec4<f32> {
+    let connected = unpack_edges(center) * valid_weights(cardinal);
+    let reverse = vec4<f32>((cardinal >> vec4(12u, 14u, 8u, 10u)) & vec4(3u)) / 3.0;
+    let mutual = connected * reverse;
+    return select(connected, mutual, any(mutual > vec4(0.0)));
+}
+fn skipped_visibility(cardinal: vec4<u32>, weights: vec4<f32>) -> u32 {
+    let weight = dot(weights, vec4(1.0));
+    if weight == 0.0 { return 255u; }
+    let visibility = dot(weights, unpack_visibility(cardinal)) / weight;
+    return min(255u, u32(visibility * 1.5 * 255.0 + 0.5));
 }
 

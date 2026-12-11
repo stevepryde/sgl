@@ -425,6 +425,7 @@ impl Temporal {
         }
         // History continues from the last finished frame where the pass ran
         // at this quality and radius (F-4, AO-10).
+        let radius = super::effective_radius(radius);
         let last = self.history.last();
         let continues = history.valid && last.is_some_and(|&(_, q, r)| q == quality && r == radius);
         let run = StageRun::after(last.map(|(run, ..)| run), continues);

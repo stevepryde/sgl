@@ -1133,6 +1133,14 @@ fn temporal_visibility_accumulates_and_rejects_invalid_history() {
             quality.iter().all(|&v| v == 204),
             "new quality retained old visibility"
         );
+        for (first, second) in [(0.01, -1.0), (f32::NAN, f32::NAN), (10000., f32::INFINITY)] {
+            render(51, &depth, camera, true, false, Quality::High, first);
+            let mean = render(204, &depth, camera, false, false, Quality::High, second);
+            assert!(
+                mean.iter().all(|&v| (v as f32 - 127.5).abs() < 2.0),
+                "equivalent radii {first} and {second} discarded the first sample"
+            );
+        }
     }
 }
 
@@ -1263,7 +1271,11 @@ fn grazing_perspective_plane_keeps_bilinear_history_under_subpixel_jitter() {
             size,
             &format!(
                 "let uy=pixel.y+{sy:.6}; var o:Output; o.normal=vec4(0.); \
-                 o.depth=select(0.002+0.0003*(uy-5.0),0.05,uy<5.0); return o;",
+                 o.depth=select(0.002+0.0003*(uy-5.0),0.05,uy<5.0); \
+                 if pixel.x<3. && pixel.y<3. {{
+                     let corner = pixel.x>2. && pixel.y>2.;
+                     o.depth=select(0.1/select(4.,6.,corner),0.1/(48./11.),{sy:.6}>0.);
+                 }} return o;",
                 sy = shift[1],
             ),
         )
@@ -1325,6 +1337,13 @@ fn grazing_perspective_plane_keeps_bilinear_history_under_subpixel_jitter() {
         if frame == 1 {
             let step1 = visibility_steps(&device, &queue, temporal.output().unwrap());
             cliff_frame1 = step1[4 * size[0] as usize + 8];
+            // The newly visible 48/11 m surface has no tap at its depth.
+            // Three 4 m samples and one 6 m sample only average to it.
+            assert_eq!(
+                step1[size[0] as usize + 1],
+                204,
+                "a disocclusion inherited darkness from a nonplanar corner"
+            );
         }
     }
     // At frame 1, row 4 (`uy = 5.0`, expected depth 50 m) straddled old row 4
@@ -2464,11 +2483,11 @@ fn stationary_tap_skip_matches_bilinear_reprojection_across_tile_borders() {
         .map(|i| 60 + ((i % size[0]) * 3 + (i / size[0]) * 2) % 140)
         .collect();
     let frame1: Vec<u32> = frame0.iter().map(|&v| (v + 12).min(255)).collect();
-    let run_with_jitter = |tiny_jitter: [f32; 2]| -> Vec<f32> {
+    let run_with_jitter = |offset: [f32; 2]| -> Vec<f32> {
         let mut temporal =
             super::temporal::Temporal::new(&crate::view::compile::Creator::now(&device)).now();
         let mut cameras = crate::view::history::CameraHistory::default();
-        for (idx, (data, jitter)) in [(&frame0, [0.0f32; 2]), (&frame1, tiny_jitter)]
+        for (idx, (data, jitter)) in [(&frame0, [0.0f32; 2]), (&frame1, offset)]
             .into_iter()
             .enumerate()
         {
@@ -2508,7 +2527,7 @@ fn stationary_tap_skip_matches_bilinear_reprojection_across_tile_borders() {
         visibility_values(&device, &queue, temporal.output().unwrap())
     };
     let fast_path = run_with_jitter([0.0, 0.0]);
-    // 1e-6 NDC jitter forces f != 0 (entering the 4-tap bilinear loop) while
+    // 1e-6 NDC jitter forces f != 0 (entering the 4-tap gather) while
     // keeping sample weights within 1e-4 of the integer tap. Each direction
     // makes the pixel's own texel another tap of the four, so a gathered tap
     // out of place reads a neighbour's visibility, at least 2/255 away.
@@ -2523,6 +2542,19 @@ fn stationary_tap_skip_matches_bilinear_reprojection_across_tile_borders() {
             max_diff < 1e-4,
             "stationary single-tap fast path diverged from 4-tap bilinear reprojection at {jitter:?}: max_diff={max_diff:.6}"
         );
+    }
+    // At 0.95 px beyond both edges only 0.25% of the footprint remains.
+    // The corner must restart, but its adjacent edges still have 5% coverage.
+    for (x, dx) in [(0, 1.), (size[0] - 1, -1.)] {
+        for (y, dy) in [(0, -1.), (size[1] - 1, 1.)] {
+            let shifted = run_with_jitter([dx * 1.9 / size[0] as f32, dy * 1.9 / size[1] as f32]);
+            let delta = |x: u32, y: u32| {
+                let index = (y * size[0] + x) as usize;
+                frame1[index] as f32 - shifted[index] * 255.
+            };
+            assert!(delta(x, y).abs() < 0.5, "clamped history at ({x}, {y})");
+            assert!(delta(x, 8) > 4. && delta(8, y) > 4., "lost edge history");
+        }
     }
 }
 
@@ -2796,6 +2828,24 @@ fn bent_normals_lean_to_the_open_directions() {
                 "a contact pixel's bent normal stops short: {contact_least}"
             );
         }
+    }
+
+    // A one-pixel face has an open hemisphere against sky or a distant
+    // wall outside the search radius. Its direction must survive a cut.
+    for background in ["0.", "0.01"] {
+        let fragment = format!(
+            "let face=all(vec2u(pixel.xy)==vec2u(65,56));
+             let n=select(vec3(1.,0.,0.),vec3(0.,0.,1.),face);
+             var o:Output; o.normal=gbuffer_encode_normals(n,n);
+             o.depth=select({background},0.1,face); return o;"
+        );
+        let (depth, normals) = rasterize(&device, &queue, size, &fragment);
+        let texels = run(Quality::High, false, &depth, &normals, 1);
+        let face = texels[56 * size[0] as usize + 65];
+        assert!(
+            face[0] >= 240. / 255. && dot(face, glam::Vec3::Z) > 0.99,
+            "lone face against depth {background} lost its hemisphere: {face:?}"
+        );
     }
 
     // The sky above a plane's lower half: (1, 0, 0, 0) there, no NaN.

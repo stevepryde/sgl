@@ -37,8 +37,6 @@ struct Params {
 // checkerboard pairs in `current_ao`), false for Low and tiny targets.
 override CHECKERBOARD: bool = false;
 
-// DiligentFX's bilinear footprint and 3x3 variance neighborhood (AR-12).
-const REPROJECTION_TAPS: u32 = 4u;
 const MAX_HISTORY: f32 = 32.0;
 const DEPTH_THRESHOLD: f32 = 0.01;
 // ReBLUR-style fast-history anti-lag (Zhdan 2020; Ray Tracing Gems II Ch. 49):
@@ -93,11 +91,7 @@ fn pack_depth_chart(depth: f32, fast: f32, deviation: f32, count: f32) -> u32 {
     return z | (f << 13u) | (d << 20u) | (c << 27u);
 }
 fn chart_depth(word: u32) -> f32 {
-    let z = word & DEPTH_CODE_MASK;
-    if z == 0u {
-        return 0.0;
-    }
-    return unpack2x16float(z << 2u).x;
+    return unpack2x16float((word & DEPTH_CODE_MASK) << 2u).x;
 }
 // (fast, deviation, count).
 fn chart_state(word: u32) -> vec3<f32> {
@@ -105,6 +99,10 @@ fn chart_state(word: u32) -> vec3<f32> {
     let d = f32((word >> 20u) & 127u) * (0.25 / 127.0);
     let c = 1.0 + f32(word >> 27u);
     return vec3(f, d, c);
+}
+fn next_state(word: u32) -> vec3<f32> {
+    let previous = chart_state(word);
+    return vec3(previous.x, previous.y * previous.y, min(previous.z + 1.0, MAX_HISTORY));
 }
 fn keep(q: vec2<i32>, k: Kept) {
     textureStore(kept_visibility, q, vec4(ambient_visibility_encode(k.visibility, k.bent), 0u, 0u, 0u));
@@ -157,33 +155,12 @@ fn denoise_eval_at(c: u32) -> Denoised {
     if (wc & WORKING_SKY) != 0u {
         return Denoised(1.0, vec3(0.0));
     }
-    let wl = work_tile[c - 1u];
-    let wr = work_tile[c + 1u];
-    let wt = work_tile[c - 20u];
-    let wb = work_tile[c + 20u];
-    let center = unpack_edges(wc);
-    let left = unpack_edges(wl);
-    let right = unpack_edges(wr);
-    let top = unpack_edges(wt);
-    let bottom = unpack_edges(wb);
-    let card_words = vec4(wl, wr, wt, wb);
+    let card_words = vec4(work_tile[c - 1u], work_tile[c + 1u], work_tile[c - 20u], work_tile[c + 20u]);
     let corn_words = vec4(work_tile[c - 21u], work_tile[c - 19u], work_tile[c + 19u], work_tile[c + 21u]);
-    let card_valid = vec4<f32>((card_words & vec4(WORKING_INVALID)) == vec4(0u));
-    let corn_valid = vec4<f32>((corn_words & vec4(WORKING_INVALID)) == vec4(0u));
-    let sym = center * vec4(left.y, right.x, top.w, bottom.z);
-    let edginess = clamp(1.5 - dot(sym, vec4(1.0)), 0.0, 1.0) * (0.5 / 1.5);
-    let eval_card = clamp(sym + edginess, vec4(0.0), vec4(1.0));
-    let w_corn = 0.425 * vec4(
-        eval_card.x * left.z + eval_card.z * top.x,
-        eval_card.z * top.y + eval_card.y * right.z,
-        eval_card.w * bottom.x + eval_card.x * left.w,
-        eval_card.y * right.w + eval_card.w * bottom.y,
-    ) * corn_valid;
-    let w_card = eval_card * card_valid;
-    let ao_c = f32(wc & 255u) / 255.0;
-    let sum = ao_c * 1.2 + dot(w_card, unpack_visibility(card_words)) + dot(w_corn, unpack_visibility(corn_words));
-    let weight = 1.2 + dot(w_card, vec4(1.0)) + dot(w_corn, vec4(1.0));
-    let q8 = min(255u, u32((sum / weight) * 1.5 * 255.0 + 0.5));
+    let weights = evaluated_weights(wc, card_words, corn_words);
+    let w_card = weights.cardinal;
+    let w_corn = weights.corners;
+    let q8 = evaluated_visibility(wc, card_words, corn_words, weights);
     let bent = tile_bent(c) * 1.2
         + w_card.x * tile_bent(c - 1u) + w_card.y * tile_bent(c + 1u)
         + w_card.z * tile_bent(c - 20u) + w_card.w * tile_bent(c + 20u)
@@ -199,12 +176,11 @@ fn denoise_skip_at(c: u32) -> Denoised {
         return Denoised(1.0, vec3(0.0));
     }
     let card_words = vec4(work_tile[c - 1u], work_tile[c + 1u], work_tile[c - 20u], work_tile[c + 20u]);
-    let w_card = denoise_cardinal_weights(wc, card_words.x, card_words.y, card_words.z, card_words.w);
-    let weight = dot(w_card, vec4(1.0));
-    let vis = select(1.0 / 1.5, dot(w_card, unpack_visibility(card_words)) / weight, weight > 1e-4);
+    let w_card = skipped_weights(wc, card_words);
+    let q8 = skipped_visibility(card_words, w_card);
     let bent = w_card.x * tile_bent(c - 1u) + w_card.y * tile_bent(c + 1u)
         + w_card.z * tile_bent(c - 20u) + w_card.w * tile_bent(c + 20u);
-    return Denoised(f32(min(255u, u32(vis * 1.5 * 255.0 + 0.5))) * VISIBILITY_STEP, bent);
+    return Denoised(f32(q8) * VISIBILITY_STEP, bent);
 }
 
 fn resolve_samples(
@@ -235,7 +211,7 @@ fn resolve_samples(
     let about_x = about_sum * 0.125;
     let about_base = about_sq * 0.125 - dot(slope, slope) / 48.0;
     let moments = vec2(about_sum + curr, about_sq + curr * curr) * (1.0 / 9.0);
-    // Under checkerboard evaluation, 4 of the 8 neighbors are interpolated from
+    // On continuous checkerboard surfaces, 4 of the 8 neighbors are interpolated from
     // the other 4, shrinking 8-neighbor spatial variance. Estimate noise
     // variance from the 4 directly-evaluated neighbors via a zero-curvature
     // contrast (`E[cross^2 / 4] = sigma^2`):
@@ -275,38 +251,39 @@ fn resolve_samples(
                 let old = previous_at(base);
                 let old_depth = chart_depth(dc);
                 if old_depth > 0.0 && abs(old_depth - expected_depth) < DEPTH_THRESHOLD * old_depth {
-                    let s = chart_state(dc);
-                    accumulated = vec2(old.x, min(s.z + 1.0, MAX_HISTORY));
+                    let s = next_state(dc);
+                    accumulated = vec2(old.x, s.z);
                     accumulated_bent = old.yzw;
-                    state = vec2(s.x, s.y * s.y);
+                    state = s.xy;
                     total = 1.0;
                 }
             }
         } else {
             let weights = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
-            let offsets = array<vec2<i32>, 4>(vec2(0, 0), vec2(1, 0), vec2(0, 1), vec2(1, 1));
-            let max_coord = vec2(select(base.x + 1, base.x, f.x == 0.0), select(base.y + 1, base.y, f.y == 0.0));
-            if all(base >= vec2(0)) && all(max_coord < size_i) {
+            if all(base >= vec2(-1)) && all(base < size_i) {
                 // Two gathers read the footprint's eight words. They sample
                 // the corner its four texels share, half a texel from where
                 // the choice of texels would change on either axis, so no
                 // rounding of the coordinate moves them and it needs no bias.
                 // Gather returns (0, 1), (1, 1), (1, 0), (0, 0): `.wzxy` is
-                // the order of `offsets`.
+                // row-major order. Mask clamped off-screen taps before the
+                // plane test so they can never stand in for visible history.
                 let corner = (vec2<f32>(base) + 1.0) / size_f;
                 var dcs = textureGather(0, previous_depth_chart, point_sampler, corner).wzxy;
-                var olds = textureGather(0, previous_visibility, point_sampler, corner).wzxy;
+                let olds = textureGather(0, previous_visibility, point_sampler, corner).wzxy;
+                if any(base < vec2(0)) || any(base + 1 >= size_i) {
+                    let inside = vec4(base >= vec2(0), base + 1 < size_i);
+                    dcs = select(vec4(0u), dcs, inside.xzxz & inside.yyww);
+                }
                 // An axis that lands on a texel centre has no second tap: the
                 // first stands in for it, so a texel of no weight (one past
                 // the last, which the sampler clamps, too) has no say in the
                 // plane test.
                 if f.x == 0.0 {
                     dcs = dcs.xxzz;
-                    olds = olds.xxzz;
                 }
                 if f.y == 0.0 {
                     dcs = dcs.xyxy;
-                    olds = olds.xyxy;
                 }
                 let depths = vec4(
                     chart_depth(dcs.x),
@@ -316,48 +293,34 @@ fn resolve_samples(
                 );
                 // Perspective 1/Z is affine in screen coordinates on any 3D plane
                 // (D-152, D-189, AO-5): when all active taps are continuous
-                // receivers (no sky tap and no silhouette cliff > 2x) and their
+                // receivers (opposite diagonals agree within the depth packing
+                // error, no sky tap and no silhouette cliff > 2x) and their
                 // harmonic bilinear depth matches `expected_depth` within
                 // DEPTH_THRESHOLD, keep the planar footprint instead of rejecting
                 // grazing taps whose per-pixel perspective slope exceeds 1%.
                 let min_d = min(min(depths.x, depths.y), min(depths.z, depths.w));
                 let max_d = max(max(depths.x, depths.y), max(depths.z, depths.w));
-                var plane_valid = false;
-                if min_d > 0.0 && max_d <= min_d * 2.0 {
-                    let plane_depth = 1.0 / dot(weights, vec4(1.0) / depths);
-                    plane_valid = abs(plane_depth - expected_depth) < DEPTH_THRESHOLD * plane_depth;
-                }
-                for (var i = 0u; i < REPROJECTION_TAPS; i++) {
-                    let w = weights[i];
-                    if w <= 0.0 { continue; }
-                    let old_depth = depths[i];
-                    if plane_valid || (old_depth > 0.0 && abs(old_depth - expected_depth) < DEPTH_THRESHOLD * old_depth) {
-                        let s = chart_state(dcs[i]);
-                        let old = ambient_visibility_decode(olds[i]);
-                        accumulated += vec2(old.x, min(s.z + 1.0, MAX_HISTORY)) * w;
-                        accumulated_bent += old.yzw * w;
-                        state += vec2(s.x, s.y * s.y) * w;
-                        total += w;
+                let matches = abs(depths - vec4(expected_depth)) < DEPTH_THRESHOLD * depths;
+                var accepted = matches;
+                if !all(matches) && min_d > 0.0 && max_d <= min_d * 2.0 {
+                    let inverse = vec4(1.0) / depths;
+                    let diagonals = inverse.xy + inverse.wz;
+                    let planar = abs(diagonals.x - diagonals.y) <= 0.0025 * (diagonals.x + diagonals.y);
+                    if planar && abs(1.0 - expected_depth * dot(weights, inverse)) < DEPTH_THRESHOLD {
+                        accepted = vec4(true);
                     }
                 }
-            } else {
-                for (var i = 0u; i < REPROJECTION_TAPS; i++) {
-                    let w = weights[i];
-                    if w <= 0.0 { continue; }
-                    let at = base + offsets[i];
-                    if all(at >= vec2(0)) && all(at < size_i) {
-                        let dc = textureLoad(previous_depth_chart, at, 0).x;
-                        let old = previous_at(at);
-                        let old_depth = chart_depth(dc);
-                        if old_depth > 0.0 && abs(old_depth - expected_depth) < DEPTH_THRESHOLD * old_depth {
-                            let s = chart_state(dc);
-                            accumulated += vec2(old.x, min(s.z + 1.0, MAX_HISTORY)) * w;
-                            accumulated_bent += old.yzw * w;
-                            state += vec2(s.x, s.y * s.y) * w;
-                            total += w;
-                        }
-                    }
-                }
+                let kept = select(vec4(0.0), weights, accepted);
+                total = dot(kept, vec4(1.0));
+                let blended = next_state(dcs.x) * kept.x + next_state(dcs.y) * kept.y
+                    + next_state(dcs.z) * kept.z + next_state(dcs.w) * kept.w;
+                state = blended.xy;
+                let sample = ambient_visibility_decode(olds.x) * kept.x
+                    + ambient_visibility_decode(olds.y) * kept.y
+                    + ambient_visibility_decode(olds.z) * kept.z
+                    + ambient_visibility_decode(olds.w) * kept.w;
+                accumulated = vec2(sample.x, blended.z);
+                accumulated_bent = sample.yzw;
             }
         }
     }
@@ -472,9 +435,9 @@ fn resolve_from_working(
             }
         }
         workgroupBarrier();
-        // 9x10 = 90 horizontal pixel pairs in the 18x10 inner tile. On every
-        // interior pair one pixel is evaluated and the other is unset, so all
-        // lanes execute `denoise_eval_at` then `denoise_skip_at` in lockstep.
+        // The 9x10 denoise pairs straddle packed pairs. On continuous surfaces
+        // the lanes evaluate then reconstruct in lockstep. Near silhouettes
+        // either pixel can have been evaluated, so inspect both flags.
         if tid < 90u {
             let px = tid % 9u;
             let py = tid / 9u;

@@ -256,14 +256,17 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    (`shading/ambient_visibility.wgsl`) holding the visibility in 0 to 1 in
    16 bits and the world-space bent normal, the mean unoccluded direction of
    XeGTAO's slices, octahedral in the other 16, or none where it has none
-   (sky or degenerate slice sum). Completion
+   (sky, unsupported reconstruction or degenerate slice sum). When evaluating one pixel
+   per horizontal pair, prefer a surface over sky and an isolated receiver over one
+   with neighbours. Alternate equal candidates. Reconstruct skipped pixels only along
+   connected edges, leaving unsupported pixels open. Completion
    reads it from the half of the history the frame wrote, for cone-based specular occlusion
    and deferred dynamic GI alike, so no target repeats it
    ([D-110](../decisions.md), [D-178](../decisions.md), [D-186](../decisions.md)). Jitter is
    removed for motion reprojection and the previous jitter restored; depth
    rejection uses the receiver's previous-minus-current view-depth motion,
    including object and camera movement (NRD's 2.5D-motion convention). Camera history
-   loss, skipped AO frames, render-size, quality or radius changes restart
+   loss, skipped AO frames, render-size, quality or clamped radius changes restart
    accumulation. This remains within Opaque; no stage order or public
    setting changes. Ambient occlusion runs only under a centred reversed-Z
    perspective projection, finite or infinite: XeGTAO's depth unpack and

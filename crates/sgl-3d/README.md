@@ -33,6 +33,7 @@ share the workspace `glam`, so vectors and matrices cross boundaries directly.
 | Shadow maps | Reversed-Z (clear `0`, nearer = greater); SGL3D splits and fits directional cascades from `DirectionalShadow { distance, cascades }` |
 | Matrix arrays | Column-major (`projection * view`); instance poses allow finite nonuniform or mirrored scale |
 | Camera cuts & poses | Set `FrameInput::camera_cut` on cuts; pass final interpolated presentation poses |
+| [Ambient occlusion](docs/features.md) | XeGTAO uses visible depth and normals under centred reversed-Z perspective. Changing the clamped search radius restarts its history. |
 | Colour & textures | Linear HDR lighting until presentation; base, emissive, sheen, diffuse-transmission, and specular-colour maps sample as sRGB; normal maps are OpenGL green-up (`+Y` toward decreasing `V`) |
 | Light directions & units | Direction points where the light shines; point/spot/rect intensity in candela (`cd`), directional illuminance in lux (`lx`) |
 | SDR display output | Configure 8-bit window/canvas surfaces as `Bgra8Unorm` or `Rgba8Unorm` via `View::new_surface` so SGL3D writes exact sRGB transfer + dither (`View::output_encodes_srgb()` reports transfer for HUDs) |

@@ -76,16 +76,18 @@ The default small-radius fade, projected-normal 0.05 adjustment, pixel minimum
   (`USE_SAMPLER`). `main_pass` caches the mip-0 depth tile in workgroup memory
   for `xegtao_edges`.
 - On `Medium`, `High`, and `Ultra` at ≥16×16 (`CHECKERBOARD`), `main_pass` runs
-  lockstep half-width alternating-parity checkerboard evaluation (one evaluated
+  half-width alternating-parity checkerboard evaluation (one evaluated
   pixel per horizontal pair, full-resolution depth edges for both pixels,
   half-width pair Hilbert indexing to avoid bipartite even/odd R2 bias),
   packing both pixels of each horizontal pair into a single `R32Uint` word at
-  `(x >> 1, y)`. `Low` (1 slice) and tiny (<16 px) targets stay full-rate.
+  `(x >> 1, y)`. A surface takes priority over sky, and a receiver with no
+  connected edge takes priority over one that can be reconstructed. Ties
+  alternate. `Low` (1 slice) and tiny (<16 px) targets stay full-rate.
 - In production, spatial denoising and temporal accumulation fuse into a single
   16×8 compute pass (`resolve_from_working`) sharing the single-owner working
   word layout and bilateral denoise kernel in `working.wgsl`: it unpacks the
   tile into workgroup memory (120 packed-pair loads vs 240 under checkerboard),
-  runs lockstep `eval`/`skip` bilateral denoising into a 18×10 LDS tile, and
+  runs paired `eval`/`skip` bilateral denoising into an 18×10 LDS tile, and
   immediately runs temporal accumulation with no intermediate denoised texture
   roundtrip. The standalone `denoise` entry point (also LDS-tiled over 18×10)
   is retained for single-pass unit tests.
@@ -106,7 +108,9 @@ The default small-radius fade, projected-normal 0.05 adjustment, pixel minimum
   own kind, surface or sky (SGL3D's own): upstream's leak (threshold 2.5,
   strength 0.5) otherwise gives a pixel with three or four edges up to a
   third of each neighbour across them, which at a silhouette's tip or
-  corner is the sky's. Between surfaces the denoiser is unchanged.
+  corner is the sky's. A receiver with all four edges closed keeps its own
+  sample. Skipped receivers require a connected neighbour, preferring mutual
+  connections. Without support they stay open with no bent normal.
 - A normal along a slice's axis projects to nothing, and upstream divides by
   that length; the port divides by at least 1e-6, so the slice's cosine is 0
   rather than NaN, which WGSL lets a compiler assume never occurs.
@@ -118,7 +122,8 @@ The default small-radius fade, projected-normal 0.05 adjustment, pixel minimum
 - Bent normals (`XE_GTAO_COMPUTE_BENT_NORMALS`, `XeGTAO.hlsli` 319–322,
   547–561, 714–717; Jimenez et al. 2016 Algorithm 2) are enabled. `t0` and `t1`
   are upstream's, evaluated from the horizon cosines by angle-sum and
-  triple-angle identities (the horizons' sines from `sqrt(1 - c²)`, `n`'s from
+  triple-angle identities collected into sums of signed sine and cosine cubes
+  (the horizons' sines from `sqrt(1 - c²)`, `n`'s from
   the slice basis) rather than `sin`/`cos` of `FastACos` angles, as the
   visibility integral above is. Upstream rotates each slice's local vector by
   `XeGTAO_RotFromToMatrix((0, 0, -1), viewVec)` and sums; the rotation is
@@ -246,7 +251,8 @@ shading change.
 
 Preserved: bilinear history with 1% relative depth rejection (upgraded with
 plane-consistent perspective harmonic bilinear depth validation over continuous
-`max_d ≤ 2 · min_d` footprints so subpixel jitter on grazing ground retains
+`max_d ≤ 2 · min_d` footprints whose reciprocal-depth diagonal sums agree
+within the packing error, so subpixel jitter on grazing ground retains
 history while silhouette cliffs still reject per tap,
 [D-189](../../../../../../specs/decisions.md)) and minimum total
 weight 0.01; 3x3 visibility variance, gamma 0.5–2.5 and motion factor 128
@@ -280,8 +286,8 @@ normal, 16 of history) and 24 at full rate (Low); tests that also allocate the s
 (`f == (0, 0)`) take a single-tap reprojection fast path. Any other pixel
 reads its bilinear footprint's two history words with one `textureGather`
 each, at the corner the four texels share, through the stage's point/clamp
-sampler; only a footprint with a weighted tap off the frame loads its taps
-one at a time. Under checkerboard
+sampler. Off-screen taps lose their depth before validation. The four
+history samples are blended together with the accepted weights. Under checkerboard
 evaluation, a zero-curvature 4-neighbor contrast (`((s00+s22)-(s20+s02))^2 / 4`
 for evaluated pixels, `((s21+s01)-(s12+s10))^2 / 4` for skipped pixels) prevents
 spatial correlation from underestimating noise variance without inflating
@@ -311,7 +317,7 @@ Current depth reconstruction supports finite and infinite reversed perspective.
 None of DiligentFX's denoising constants or rejection thresholds changed. Out-of-frame
 bilinear taps are rejected, and sky writes unoccluded visibility with depth
 zero rather than retaining a previous surface. The stage resets on camera
-history loss, nonconsecutive frames, render-size, AO-quality or radius changes.
+history loss, nonconsecutive frames, render-size, AO-quality or clamped radius changes.
 The stage keeps the same ownership and order; there is no new public control.
 
 On Hyperdrive's stationary 1920×1080 FSR3 Quality route (1280×720 render,

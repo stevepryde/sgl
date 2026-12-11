@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `Settings::ambient_occlusion` now prioritizes isolated surfaces, rejects stale shading at depth corners, and keeps history across equivalent clamped radii. No game-code changes are needed.
+
 - `sgl-3d` dynamic GI (`Scene::set_dynamic_gi_volumes`): repeated half-step placements no longer scroll, distant receivers keep their local cells, dormant probes can rediscover surfaces before pausing, and oversized grids return `DeviceLimit` instead of overflowing. No game-code changes are needed.
 
 - `sgl-3d` directional shadows (`DirectionalShadow`, `Settings::ray_traced_shadows`): directional cascades and directional ray-traced shadow rays now occlude on both sides of single-sided casters (matching DDGI; local lights retain single-sided culling, and `Material::casts_directional_shadow` still opts out) and scale the receiver normal offset along the geometry normal by sin θ to prevent thin-junction sunlight leaks while preserving coarse-cascade slope clearance. No game-code changes are needed.

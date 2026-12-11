@@ -55,6 +55,15 @@ const MIN_RADIUS: f32 = 0.01;
 /// The greatest search radius in metres, to which XeGTAO's
 /// `GTAOImGuiSettings` clamps it.
 const MAX_RADIUS: f32 = 10000.;
+
+fn effective_radius(radius: f32) -> f32 {
+    if radius.is_nan() {
+        MIN_RADIUS
+    } else {
+        radius.clamp(MIN_RADIUS, MAX_RADIUS)
+    }
+}
+
 /// The most slices and steps a pixel takes: XeGTAO's Ultra preset
 /// (`MOST_SLICES` and `MOST_STEPS` in ambient_occlusion.wgsl).
 const MOST_SLICES: u32 = 9;
@@ -771,11 +780,6 @@ fn params(
         add = -add;
     }
     let tan_half = [1.0 / projection[0][0], 1.0 / projection[1][1]];
-    let radius = if radius.is_nan() {
-        MIN_RADIUS
-    } else {
-        radius.clamp(MIN_RADIUS, MAX_RADIUS)
-    };
     Params {
         view: view.view,
         size,
@@ -790,7 +794,7 @@ fn params(
             -tan_half[0] * (1.0 + 2.0 * view.jitter[0]),
             tan_half[1] * (1.0 - 2.0 * view.jitter[1]),
         ],
-        radius,
+        radius: effective_radius(radius),
         slices,
         steps,
         noise_index,

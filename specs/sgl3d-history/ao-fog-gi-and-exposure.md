@@ -21,8 +21,8 @@ goes beside it (AO-11).
 #### AO-1 Stage restart
 
 - **Rule.** When the render size changed, the frame's history is not valid, the history count is not
-  one more than the last frame ambient occlusion ran, or its quality or radius differs from the last
-  frame's (exact comparison), the temporal pass takes no history: visibility is the current value and
+  one more than the last frame ambient occlusion ran, or its quality or effective search radius differs
+  from the last frame's (exact comparison after clamping), the temporal pass takes no history: visibility is the current value and
   the count 1 over the whole view. The count grows by 1 a frame to 32.
 - **Raised by.** Camera cuts, resizes, scene switches, a frame with ambient occlusion off, quality or
   radius setting changes.
@@ -63,25 +63,25 @@ goes beside it (AO-11).
 - **Rule.** A bilinear history tap outside the render size is dropped from the weighted sum.
 - **Raised by.** Camera motion at the frame's edges.
 - **Stays triggered while.** Nothing: edge pixels only.
-- **Source.** Modified: DiligentFX clamps its taps. Code: `src/stages/opaque/ambient_occlusion/temporal.wgsl` (`resolve`).
-- **Guard.** None.
+- **Source.** Modified: DiligentFX clamps its taps. Code: `src/stages/opaque/ambient_occlusion/temporal.wgsl` (`resolve_samples`).
+- **Guard.** `stationary_tap_skip_matches_bilinear_reprojection_across_tile_borders` checks partial footprints at all four corners and edges.
 - **Status.** Rule.
 
 #### AO-5 1% depth test with depth motion and perspective plane continuity
 
 - **Rule.** With expected previous depth `expected = linear depth + motion.z`, when all active
-  bilinear taps lie in bounds on positive stored depths without a silhouette cliff (`max_d ≤ 2 · min_d`)
-  and their perspective harmonic bilinear depth `plane = 1 / Σ(w_i / d_i)` satisfies
+  bilinear taps lie in bounds on positive stored depths without a silhouette cliff (`max_d ≤ 2 · min_d`),
+  their reciprocal depths are consistent with one plane, and their perspective harmonic bilinear depth `plane = 1 / Σ(w_i / d_i)` satisfies
   `|1 − expected / plane| < 0.01`, the whole planar footprint is kept ([D-152](../decisions.md),
   [D-189](../decisions.md)); otherwise a tap is kept only where its stored depth is positive and
   `|1 − expected / stored depth| < 0.01`, per tap. Depth motion carries both the camera's and the
-  surface's movement. The stored depth is within 0.25% of the receiver's (13 bits, AO-11), so a
-  surface within 0.75% of the one kept always passes and one past 1.25% never does.
-- **Raised by.** Disocclusion and silhouette depth cliffs exceeding `2×` across the one-pixel
-  footprint (continuous grazing perspective planes keep their taps because `1 / Z` is affine in
-  screen coordinates).
-- **Stays triggered while.** A reprojected footprint straddles a silhouette or steep depth step
-  exceeding `2×`: background taps fail and only foreground taps pass (AO-6).
+  surface's movement. On a plane, reciprocal depth is affine in screen coordinates, so the
+  sums on opposite diagonals of a 2×2 footprint agree. Allow a difference of up to 0.25% of
+  the sum of all four reciprocals for depth packing (AO-11). With only two taps there is
+  no independent diagonal test.
+- **Raised by.** Disocclusion, including corners whose interpolated depth matches the receiver
+  even though none of their surfaces do.
+- **Stays triggered while.** The footprint fails the plane test and individual depths differ (AO-6).
 - **Source.** DiligentFX `SSAO_ComputeTemporalAccumulation.fx` (`IsCameraZSimilar`, 0.01), modified to
   compare the receiver's previous depth through depth motion instead of the current camera's Z and
   validate continuous perspective footprints by their plane-exact harmonic bilinear depth

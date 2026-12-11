@@ -345,20 +345,15 @@ fn evaluate_ao(id: vec2<u32>, z_raw: f32, packed: u32) -> Evaluated {
         let ch = horizon;
         let root = sqrt(max(vec2(0.0), vec2(1.0) - ch * ch));
         let sh = vec2(root.x, -root.y);
-        let sin_h_minus_n = sh * cos_norm - ch * sin_norm;
-        let sin_h_plus_n = sh * cos_norm + ch * sin_norm;
-        let cos_h_plus_n = ch * cos_norm - sh * sin_norm;
-        let sin_3h = sh * (3.0 - 4.0 * sh * sh);
-        let cos_3h = ch * (4.0 * ch * ch - 3.0);
-        let sin_3h_minus_n = sin_3h * cos_norm - cos_3h * sin_norm;
-        let cos_3h_minus_n = cos_3h * cos_norm + sin_3h * sin_norm;
-        let t0 = (dot(6.0 * sin_h_minus_n - sin_3h_minus_n - 3.0 * sin_h_plus_n, vec2(1.0)) + 16.0 * sin_norm) / 12.0;
-        let t1 = (8.0 * cos_norm - dot(cos_3h_minus_n + 3.0 * cos_h_plus_n, vec2(1.0))) / 12.0;
+        let cosine_cubes = dot(ch * ch, ch);
+        let sine_cubes = dot(sh * sh, sh);
+        let t0 = (cos_norm * sine_cubes + sin_norm * (4.0 + cosine_cubes - 3.0 * (ch.x + ch.y))) / 3.0;
+        let t1 = (cos_norm * (2.0 - cosine_cubes) + sin_norm * sine_cubes) / 3.0;
         bent += weight * vec3(dir * t0, -t1);
         dir = vec2(dir.x * rot.x - dir.y * rot.y, dir.x * rot.y + dir.y * rot.x);
         slice_noise += 0.6180339887498948482;
     }
-    visibility = max(0.03, pow(visibility * inv_slices, 2.2));
+    visibility = max(0.03, pow(max(0.0, visibility * inv_slices), 2.2));
     // To world space through the view's rotation transposed, from this pass's
     // positive-depth view space.
     let view_bent = rotate_from_view_axis(view_vec, bent);
@@ -369,6 +364,13 @@ fn evaluate_ao(id: vec2<u32>, z_raw: f32, packed: u32) -> Evaluated {
 // 18x10 mip-0 depth tile (720 B): used as 10x10 for full-rate 8x8 tiles and
 // 18x10 for checkerboard 16x8 pixel-pair tiles.
 var<workgroup> main_depth_tile: array<f32, 180>;
+
+fn pair_edges(index: u32, z: f32) -> u32 {
+    return xegtao_pack_edges(xegtao_edges(z, vec4(
+        main_depth_tile[index - 1u], main_depth_tile[index + 1u],
+        main_depth_tile[index - 18u], main_depth_tile[index + 18u],
+    )));
+}
 @compute @workgroup_size(8, 8)
 fn main_pass(
     @builtin(global_invocation_id) id: vec3<u32>,
@@ -403,40 +405,23 @@ fn main_pass(
         let base_x = id.x * 2u;
         let y = id.y;
         if base_x >= p.size.x || y >= p.size.y { return; }
-        let has_right = (base_x + 1u) < p.size.x;
-        let parity = select(0u, (y + p.noise_index) & 1u, has_right);
-        let active_x = base_x + parity;
-        let active_idx = (lid.y + 1u) * 18u + (lid.x * 2u + 1u + parity);
-        var skip_word = 0u;
-        if has_right {
-            let skip_idx = (lid.y + 1u) * 18u + (lid.x * 2u + 1u + (1u - parity));
-            let z_skip = main_depth_tile[skip_idx];
-            if z_skip >= SKY_VIEW_DEPTH {
-                skip_word = pack_working(working_visibility(1.0), 0u) | WORKING_SKY;
-            } else {
-                let zn = vec4(
-                    main_depth_tile[skip_idx - 1u],
-                    main_depth_tile[skip_idx + 1u],
-                    main_depth_tile[skip_idx - 18u],
-                    main_depth_tile[skip_idx + 18u],
-                );
-                skip_word = pack_working(0u, xegtao_pack_edges(xegtao_edges(z_skip, zn))) | WORKING_UNSET;
-            }
-        }
-        let z_active = main_depth_tile[active_idx];
-        var active_word = pack_working(working_visibility(1.0), 0u) | WORKING_SKY;
+        let left = (lid.y + 1u) * 18u + lid.x * 2u + 1u;
+        let depths = vec2(main_depth_tile[left], main_depth_tile[left + 1u]);
+        let edges = vec2(pair_edges(left, depths.x), pair_edges(left + 1u, depths.y));
+        let sky = depths >= vec2(SKY_VIEW_DEPTH);
+        // A disconnected receiver cannot borrow from its neighbours. Use the
+        // pair's one search there first, and never spend it on sky.
+        let priority = select(select(vec2(1u), vec2(2u), edges == vec2(0u)), vec2(0u), sky);
+        let alternate = (y + p.noise_index) & 1u;
+        let side = select(u32(priority.y > priority.x), alternate, priority.x == priority.y);
+        let parity = select(0u, side, base_x + 1u < p.size.x);
+        let skipped = 1u - parity;
+        let open_sky = pack_working(working_visibility(1.0), 0u) | WORKING_SKY;
+        let skip_word = select(pack_working(0u, edges[skipped]), open_sky, sky[skipped]);
+        var active_word = open_sky;
         var active_bent = 0u;
-        if z_active < SKY_VIEW_DEPTH {
-            let edges_active = xegtao_edges(
-                z_active,
-                vec4(
-                    main_depth_tile[active_idx - 1u],
-                    main_depth_tile[active_idx + 1u],
-                    main_depth_tile[active_idx - 18u],
-                    main_depth_tile[active_idx + 18u],
-                ),
-            );
-            let evaluated = evaluate_ao(vec2(active_x, y), z_active, xegtao_pack_edges(edges_active));
+        if !sky[parity] {
+            let evaluated = evaluate_ao(vec2(base_x + parity, y), depths[parity], edges[parity]);
             active_word = evaluated.word;
             active_bent = evaluated.bent;
         }
@@ -513,49 +498,20 @@ fn denoise(
     let above = vec4(denoise_tile[r0], denoise_tile[r0 + 1u], denoise_tile[r0 + 2u], denoise_tile[r0 + 3u]);
     let middle = vec4(denoise_tile[r1], denoise_tile[r1 + 1u], denoise_tile[r1 + 2u], denoise_tile[r1 + 3u]);
     let below = vec4(denoise_tile[r2], denoise_tile[r2 + 1u], denoise_tile[r2 + 2u], denoise_tile[r2 + 3u]);
-    let edges_l = unpack_edges(middle.x);
-    let edges_c0 = unpack_edges(middle.y);
-    let edges_c1 = unpack_edges(middle.z);
-    let edges_r = unpack_edges(middle.w);
-    let edges_t0 = unpack_edges(above.y);
-    let edges_t1 = unpack_edges(above.z);
-    let edges_b0 = unpack_edges(below.y);
-    let edges_b1 = unpack_edges(below.z);
-    let ao_above = unpack_visibility(above);
-    let ao_middle = unpack_visibility(middle);
-    let ao_below = unpack_visibility(below);
-    let sky_above = sky_of(above);
-    let sky_middle = sky_of(middle);
-    let sky_below = sky_of(below);
-    let unset_above = unset_of(above);
-    let unset_middle = unset_of(middle);
-    let unset_below = unset_of(below);
-    let first = denoise_pixel(
-        edges_c0, edges_l, edges_c1, edges_t0, edges_b0,
-        ao_middle.y,
-        vec4(ao_middle.x, ao_middle.z, ao_above.y, ao_below.y),
-        vec4(ao_above.x, ao_above.z, ao_below.x, ao_below.z),
-        sky_middle.y,
-        vec4(sky_middle.x, sky_middle.z, sky_above.y, sky_below.y),
-        vec4(sky_above.x, sky_above.z, sky_below.x, sky_below.z),
-        unset_middle.y,
-        vec4(unset_middle.x, unset_middle.z, unset_above.y, unset_below.y),
-        vec4(unset_above.x, unset_above.z, unset_below.x, unset_below.z),
-    );
+    let first = denoise_pixel(middle.y, vec4(middle.x, middle.z, above.y, below.y),
+        vec4(above.x, above.z, below.x, below.z));
     textureStore(output_ao, q, vec4(first, 0u, 0u, 0u));
     if u32(q.x + 1) < p.size.x {
-        let second = denoise_pixel(
-            edges_c1, edges_c0, edges_r, edges_t1, edges_b1,
-            ao_middle.z,
-            vec4(ao_middle.y, ao_middle.w, ao_above.z, ao_below.z),
-            vec4(ao_above.y, ao_above.w, ao_below.y, ao_below.w),
-            sky_middle.z,
-            vec4(sky_middle.y, sky_middle.w, sky_above.z, sky_below.z),
-            vec4(sky_above.y, sky_above.w, sky_below.y, sky_below.w),
-            unset_middle.z,
-            vec4(unset_middle.y, unset_middle.w, unset_above.z, unset_below.z),
-            vec4(unset_above.y, unset_above.w, unset_below.y, unset_below.w),
-        );
+        let second = denoise_pixel(middle.z, vec4(middle.y, middle.w, above.z, below.z),
+            vec4(above.y, above.w, below.y, below.w));
         textureStore(output_ao, q + vec2(1, 0), vec4(second, 0u, 0u, 0u));
     }
+}
+
+fn denoise_pixel(center: u32, cardinal: vec4<u32>, corners: vec4<u32>) -> u32 {
+    if (center & WORKING_SKY) != 0u { return 255u; }
+    if (center & WORKING_UNSET) != 0u {
+        return skipped_visibility(cardinal, skipped_weights(center, cardinal));
+    }
+    return evaluated_visibility(center, cardinal, corners, evaluated_weights(center, cardinal, corners));
 }

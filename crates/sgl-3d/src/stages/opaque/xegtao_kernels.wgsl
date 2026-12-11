@@ -67,7 +67,7 @@ struct XeGtaoDenoiseWeights {
 fn xegtao_denoise_weights(center:vec4<f32>,left:vec4<f32>,right:vec4<f32>,top:vec4<f32>,bottom:vec4<f32>)->XeGtaoDenoiseWeights {
     var edges=center*vec4(left.y,right.x,top.w,bottom.z);
     let edginess=clamp(1.5-dot(edges,vec4(1.0)),0.0,1.0)/1.5*0.5;
-    edges=clamp(edges+edginess,vec4(0.0),vec4(1.0));
+    edges=clamp(edges+select(0.0,edginess,any(center>vec4(0.0))),vec4(0.0),vec4(1.0));
     let corners=0.425*vec4(edges.x*left.z+edges.z*top.x,edges.z*top.y+edges.y*right.z,edges.w*bottom.x+edges.x*left.w,edges.y*right.w+edges.w*bottom.y);
     return XeGtaoDenoiseWeights(edges,corners);
 }
