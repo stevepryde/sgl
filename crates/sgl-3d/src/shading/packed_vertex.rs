@@ -197,13 +197,24 @@ pub(crate) fn pack_uv(uv: [f32; 2], rect: &UvRect) -> u32 {
     ))
 }
 
+/// `uv` packed as the shader's 16-bit unorm irradiance-atlas coordinate
+/// (`baked_lighting.wgsl` `BAKED_ATLAS`): `0` where either component is
+/// negative or both round to zero (unassigned).
+pub(crate) fn pack_lightmap_uv(uv: [f32; 2]) -> u32 {
+    let lightmap = Vec2::from_array(uv);
+    if lightmap.cmplt(Vec2::ZERO).any() {
+        0
+    } else {
+        unorm16_pair(lightmap.as_dvec2())
+    }
+}
+
 /// `vertex`, whose normal is finite and not zero, packed with its UV across
 /// `uv` and its lightmap chart `chart` in its mesh's table.
 pub(crate) fn pack(vertex: &Vertex, uv: &UvRect, chart: u16) -> PackedVertex {
     let (frame, handed) = frame(vertex);
     let [r, g, b, a] = vertex.color.map(|channel| channel.clamp(0., 1.));
     let srgb = |value: f32| f64::from(super::srgb::from_linear(value));
-    let lightmap = Vec2::from_array(vertex.lightmap_uv);
     PackedVertex {
         position: vertex.position,
         frame,
@@ -213,11 +224,7 @@ pub(crate) fn pack(vertex: &Vertex, uv: &UvRect, chart: u16) -> PackedVertex {
             | unorm(srgb(g), 255.) << 8
             | unorm(srgb(b), 255.) << 16
             | unorm(f64::from(a), 255.) << 24,
-        lightmap_uv: if lightmap.cmplt(Vec2::ZERO).any() {
-            0
-        } else {
-            unorm16_pair(lightmap.as_dvec2())
-        },
+        lightmap_uv: pack_lightmap_uv(vertex.lightmap_uv),
     }
 }
 

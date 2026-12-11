@@ -82,7 +82,10 @@ pub(super) struct MapReaders {
 /// light's; the atlas's faces are the local lights it places, which the
 /// slots hold while they number no more than the local slots. A light the
 /// atlas places at or below the shadow-opacity cutoff has no slot, and no
-/// receiver reads its map.
+/// receiver reads its map; nor does a baked light `lights` leaves out for
+/// reaching no receiver the camera may draw an opaque surface of
+/// (`SlotLights::fill`), whose map the camera's opaque surfaces, the mask's
+/// only readers, then never look up.
 pub(super) fn shadow_maps(
     effective: Effective,
     traced: bool,
@@ -911,7 +914,7 @@ mod contact_shadow_tests {
         };
         let sun = SlotLights {
             directional: Some(0),
-            local: Vec::new(),
+            ..Default::default()
         };
         let lamp = SlotLights {
             directional: None,
@@ -919,6 +922,7 @@ mod contact_shadow_tests {
                 id: <crate::LightId as crate::content::identity::Identity>::issue(0, 1),
                 baked: false,
             }],
+            ..Default::default()
         };
         // The setting, the projection, the frame's shadowed lights,
         // whether ray-traced shadows are asked for and the rays trace in

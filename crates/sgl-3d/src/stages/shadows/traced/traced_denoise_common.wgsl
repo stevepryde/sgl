@@ -42,3 +42,22 @@ fn traced_denoise_pack(mean_lanes:FfxDnsrFloat,variance_lanes:FfxDnsrFloat)->Ffx
 fn traced_denoise_unpack(words:FfxDnsrUint)->TracedDenoiseScratch {
  return TracedDenoiseScratch(ffx_dnsr_unpack_mean(words),ffx_dnsr_unpack_variance(words));
 }
+// The filter passes' tile list (denoise.rs `Targets::filter_tiles`), which
+// the tile classification fills and the filter passes read: the tiles
+// listed for each word of the slot table, a count a word, then each word's
+// entries, an 8×8 group each, its column in the low half and its row in
+// the high; and the passes' indirect dispatch over a word's entries
+// (`Targets::filter_groups`, four words a slot-table word: the workgroups
+// across, down and deep, and padding), in rows of TRACED_FILTER_ROW
+// workgroups, so that a list longer than a dispatch's dimension holds is
+// dispatched whole.
+const TRACED_FILTER_ROW:u32=64u;
+// The 8×8 groups of the tracing resolution, across and down.
+fn traced_filter_grid()->vec2<u32> {
+ return (vec2<u32>(traced.reduced.xy)+7u)/8u;
+}
+// Where word `word`'s entries begin in the list.
+fn traced_filter_entries(word:u32)->u32 {
+ let grid=traced_filter_grid();
+ return SHADOW_MASK_LAYERS+word*grid.x*grid.y;
+}

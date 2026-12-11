@@ -41,6 +41,9 @@ pub(super) struct PreparedMesh {
     pub material: MaterialId,
     /// Every vertex has an authored tangent frame.
     pub tangents: bool,
+    /// Every vertex carries a non-zero, non-negative irradiance-atlas UV
+    /// (`baked_lighting.wgsl` `BAKED_ATLAS`).
+    pub atlas_charted: bool,
     /// Its shadow casters' positions; none when its model deforms, whose
     /// instances' casters read their deformed positions from the ray source.
     pub positions: Vec<CasterVertex>,
@@ -275,9 +278,14 @@ impl PreparedModel {
                 let pairs = ranges.sections().all(|(_, section)| {
                     rays::paired(&mesh.indices[section.start as usize..section.end as usize])
                 });
+                let atlas_charted = !mesh.vertices.is_empty()
+                    && mesh.vertices.iter().all(|v| {
+                        crate::shading::packed_vertex::pack_lightmap_uv(v.lightmap_uv) != 0
+                    });
                 PreparedMesh {
                     material: mesh.material,
                     tangents,
+                    atlas_charted,
                     positions,
                     ranges,
                     pairs,

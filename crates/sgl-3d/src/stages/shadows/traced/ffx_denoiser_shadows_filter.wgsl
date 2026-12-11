@@ -40,18 +40,20 @@ THE SOFTWARE.
 // by zero; a neighbour is the sky where the caller says so of its depth
 // (FFX_DNSR_Shadows_IsShadowReciever), where upstream tests its projected
 // depth against 0 and 1, which a linear depth's sign does not say: behind
-// an orthographic camera's plane a receiver's is negative (D-134). Whether
-// a pass writes a cleared tile is the caller's (FilterSoftShadowsPass's
-// `write_cleared`), where upstream's second pass of three skips it, so
-// that a chain of other lengths ends in a pass that writes it. The loops'
-// literal bounds are named (AR-12).
+// an orthographic camera's plane a receiver's is negative (D-134). A pass
+// writes no cleared tile, where upstream's every pass but its second of
+// three does: the caller dispatches the pass over the tiles with a lane
+// that is not cleared alone, and its tile classification writes a cleared
+// tile's values for the passes (#1079), so FilterSoftShadowsPass always
+// filters and always has results to write. The loops' literal bounds are
+// named (AR-12).
 // The caller's lanes (traced_denoise_lanes_*.wgsl: the FfxDnsr* types) are
 // the slots filtered together, a lane each, where upstream filters one
 // light a dispatch: the input, the shadow similarity, the sums and the
 // results are per lane, and the depth, normals and their weights, which
 // upstream loads and computes again for every light, once; a lane whose
 // tile is cleared is computed with the rest and takes the cleared tile's
-// values, and the group skips only when every lane's tile is cleared.
+// values.
 // With one lane this is upstream's filter of one light. The caller
 // supplies the FFX_DNSR_Shadows_* callbacks upstream's host shader does,
 // and FFX_DNSR_Shadows_UnpackInput.
@@ -337,25 +339,16 @@ fn FFX_DNSR_Shadows_ReadTileMetaDataOf(gid:vec2<u32>,gtid:vec2<u32>)->FFX_DNSR_S
  return FFX_DNSR_Shadows_TileMetaData((meta_data&FfxDnsrUint(TILE_META_DATA_CLEAR_MASK))!=FfxDnsrUint(0u),(meta_data&FfxDnsrUint(TILE_META_DATA_LIGHT_MASK))!=FfxDnsrUint(0u));
 }
 
-struct FFX_DNSR_Shadows_FilterResult {
- results:FFX_DNSR_Shadows_Input,
- write_results:bool,
-}
-
-// `write_cleared`: whether the pass writes a cleared tile, its value, as
-// upstream's every pass but its second of three does; that pass's target
-// holds the value already, as the tile classification wrote it.
-fn FFX_DNSR_Shadows_FilterSoftShadowsPass(gid:vec2<u32>,gtid:vec2<u32>,did:vec2<u32>,write_cleared:bool,stepsize:u32)->FFX_DNSR_Shadows_FilterResult {
+// The lanes' filtered mean and variance of pixel `did` of tile `gid`, one
+// with a lane that is not cleared; a cleared lane's are its tile's value
+// and no variance.
+fn FFX_DNSR_Shadows_FilterSoftShadowsPass(gid:vec2<u32>,gtid:vec2<u32>,did:vec2<u32>,stepsize:u32)->FFX_DNSR_Shadows_Input {
  let meta_data=FFX_DNSR_Shadows_ReadTileMetaDataOf(gid,gtid);
 
  let cleared=FFX_DNSR_Shadows_Input(select(FfxDnsrFloat(0.),FfxDnsrFloat(1.),meta_data.all_in_light),FfxDnsrFloat(0.));
- if ffx_dnsr_all(meta_data.is_cleared) {
-  return FFX_DNSR_Shadows_FilterResult(cleared,write_cleared);
- }
  let filtered=FFX_DNSR_Shadows_ApplyFilterWithPrecache(gid,did,gtid,stepsize);
- let results=FFX_DNSR_Shadows_Input(
+ return FFX_DNSR_Shadows_Input(
   select(filtered.mean,cleared.mean,meta_data.is_cleared),
   select(filtered.variance,cleared.variance,meta_data.is_cleared),
  );
- return FFX_DNSR_Shadows_FilterResult(results,true);
 }

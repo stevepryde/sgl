@@ -104,6 +104,16 @@
 // pixel holds; here a pixel of another surface is left to its own, as the
 // choice leaves it, so what the denoiser compares and reprojects for a
 // texel is the same in every frame.
+//
+// A workgroup, one 8×4 tile, casts toward a slot's light only where the
+// light's range, and a rectangle's half-space, reach the box about its
+// receivers' positions (traced_group_reached, #1079), where Wicked's every
+// pixel walks its first sixteen lights: the tile's threads gather the box
+// through workgroup atomics and its first sixteen test a slot each, so a
+// pixel's loop holds the slots that reach its tile alone. A slot left out
+// reaches no receiver of the tile (light_reach's attenuation is 0 past the
+// range and behind a rectangle's face), so its bits are those the loop
+// over every slot gave.
 override trace_directional_only:bool=false;
 @group(3) @binding(0) var traced_depth:texture_depth_2d;
 @group(3) @binding(1) var traced_normal:texture_2d<f32>;
@@ -296,17 +306,33 @@ fn traced_missed(q:vec2<u32>,offset:vec2<u32>,depth:f32,even:f32)->bool {
 // beside it in x, then in y.
 const TRACED_BLOCK_TURN=array<u32,TRACED_BLOCK_PIXELS>(0u,3u,1u,2u);
 
-// The visibility bitmask of tracing pixel `q` (bit s set where slot s's
-// ray is clear), and its record, which it stores: the linear depth and the
-// packed shading normal of the pixel of its block it stands for
-// (traced_block_choice), which every pass after takes for its surface's,
-// and that pixel's index in its block (traced_texel_pixel). Each of the
-// block's four depths is read once and kept in registers; F0 is loaded
-// lazily only for pixels that can change the choice or become the turn's
-// ray origin.
-fn traced_pixel(q:vec2<u32>)->u32 {
+// What tracing pixel `q`'s rays leave from, where it holds a receiver
+// (`lit`): the world position and the base and coat normals of the pixel
+// of its block whose turn it is, and the slots whose light, baked, casts
+// no ray at it (`untraced`). Under trace_directional_only no slot's loop
+// follows, and `bits` is the pixel's visibility bitmask already.
+struct TracedReceiver {
+ lit:bool,
+ bits:u32,
+ position:vec3<f32>,
+ normal:vec3<f32>,
+ coat_normal:vec3<f32>,
+ untraced:u32,
+}
+// A pixel that casts nothing, with visibility bitmask `bits`.
+fn traced_unlit(bits:u32)->TracedReceiver {
+ return TracedReceiver(false,bits,vec3(0.),vec3(0.),vec3(0.),0u);
+}
+// Tracing pixel `q`'s receiver (TracedReceiver), and its record, which it
+// stores: the linear depth and the packed shading normal of the pixel of
+// its block it stands for (traced_block_choice), which every pass after
+// takes for its surface's, and that pixel's index in its block
+// (traced_texel_pixel). Each of the block's four depths is read once and
+// kept in registers; F0 is loaded lazily only for pixels that can change
+// the choice or become the turn's ray origin.
+fn traced_pixel(q:vec2<u32>)->TracedReceiver {
  if any(q>=vec2<u32>(traced.reduced.xy)) {
-  return 0u;
+  return traced_unlit(0u);
  }
  let full=vec2<u32>(traced.full.xy);
  let last_full=full-1u;
@@ -325,7 +351,7 @@ fn traced_pixel(q:vec2<u32>)->u32 {
  if z0<=0. && z1<=0. && z2<=0. && z3<=0. {
   textureStore(traced_half_depth,q,traced.current,vec4(TRACED_SKY_DEPTH));
   textureStore(traced_half_normal,q,vec4(0.));
-  return 0u;
+  return traced_unlit(0u);
  }
  let zs=vec4(z0,z1,z2,z3);
  var ds=vec4(TRACED_SKY_DEPTH);
@@ -386,7 +412,7 @@ fn traced_pixel(q:vec2<u32>)->u32 {
  if chosen==0u && !lit0 {
   textureStore(traced_half_depth,q,traced.current,vec4(TRACED_SKY_DEPTH));
   textureStore(traced_half_normal,q,vec4(0.));
-  return 0u;
+  return traced_unlit(0u);
  }
  let depth=ds[chosen];
  let pixel=even_pixel+vec2(chosen&1u,chosen>>1u);
@@ -437,12 +463,12 @@ fn traced_pixel(q:vec2<u32>)->u32 {
  if trace_directional_only {
   let index=traced.directional_light;
   if index>=FRAME_DIRECTIONAL_LIGHTS {
-   return 0u;
+   return traced_unlit(0u);
   }
   let light=frame.directional_lights[index];
   let to_light=normalize(light.direction_to_light);
   if !light_faces(normal,coat_normal,to_light,light.disc_radius) {
-   return 0u;
+   return traced_unlit(0u);
   }
   let position=traced_position((vec2<f32>(turn_pixel)+.5)*traced.full.zw,zs[turn_index]);
   let soft_radius=light.disc_radius*frame.shadow_softness;
@@ -451,13 +477,19 @@ fn traced_pixel(q:vec2<u32>)->u32 {
    direction=directional_ray_direction(to_light,soft_radius,traced_low_discrepancy(q));
   }
   let origin=traced_ray_origin(position,normal,coat_normal,direction);
-  return u32(scene_segment_visible(origin,direction,TRACED_T_MIN,TRACED_FAR,SCENE_SIDES_DIRECTIONAL_SHADOW));
+  return traced_unlit(u32(scene_segment_visible(origin,direction,TRACED_T_MIN,TRACED_FAR,SCENE_SIDES_DIRECTIONAL_SHADOW)));
  }
  let position=traced_position((vec2<f32>(turn_pixel)+.5)*traced.full.zw,zs[turn_index]);
- let random=traced_low_discrepancy(q);
  let untraced=select(shadow_mask_slots.baked,0u,(baked_mask&(1u<<turn_index))!=0u);
+ return TracedReceiver(true,0u,position,normal,coat_normal,untraced);
+}
+// The visibility bitmask of tracing pixel `q`'s receiver over the slots of
+// `slots` (bit s set where slot s's ray is clear): its tile's
+// (traced_group_reached), which no other slot's light reaches it from.
+fn traced_slot_bits(q:vec2<u32>,receiver:TracedReceiver,slots:u32)->u32 {
+ let random=traced_low_discrepancy(q);
  var bits=0u;
- var slot_mask=traced.active_slots;
+ var slot_mask=slots;
  for (var i=0u;i<RT_SHADOW_LIGHTS;i++) {
   if slot_mask==0u {
    break;
@@ -465,11 +497,75 @@ fn traced_pixel(q:vec2<u32>)->u32 {
   let slot=countTrailingZeros(slot_mask);
   slot_mask&=slot_mask-1u;
   let key=shadow_mask_slot_key(slot);
-  if traced_visible(key,((untraced>>slot)&1u)!=0u,position,normal,coat_normal,random) {
+  if traced_visible(key,((receiver.untraced>>slot)&1u)!=0u,receiver.position,receiver.normal,receiver.coat_normal,random) {
    bits|=1u<<slot;
   }
  }
  return bits;
+}
+
+// The box about a tile's receivers' positions, which its threads gather:
+// each axis's least and greatest as integers that order as the floats do
+// (traced_ordered), and whether it holds a receiver
+// (TRACED_GROUP_RECEIVER), and one whose position is not finite
+// (TRACED_GROUP_UNBOUNDED), which no box holds; then the slots whose light
+// reaches the box (traced_group_reached), a bit each.
+var<workgroup> traced_group_low:array<atomic<u32>,3>;
+var<workgroup> traced_group_high:array<atomic<u32>,3>;
+var<workgroup> traced_group_flags:atomic<u32>;
+var<workgroup> traced_group_slots:atomic<u32>;
+const TRACED_GROUP_RECEIVER:u32=1u;
+const TRACED_GROUP_UNBOUNDED:u32=2u;
+// A float's bits as an integer that orders as the float does, -0 below +0,
+// and back: a positive float's with its sign bit set, a negative's
+// inverted. Integers alone, so the order holds whatever the float
+// comparisons of the backend's compiler assume.
+fn traced_ordered(bits:vec3<u32>)->vec3<u32> {
+ return select(~bits,bits^vec3(0x80000000u),(bits&vec3(0x80000000u))==vec3(0u));
+}
+fn traced_unordered(ordered:vec3<u32>)->vec3<f32> {
+ return bitcast<vec3<f32>>(select(~ordered,ordered^vec3(0x80000000u),(ordered&vec3(0x80000000u))!=vec3(0u)));
+}
+// How far past a light's range (the squared distance over the squared
+// range, 1 at the range) the nearest point of a tile's box lies before the
+// tile leaves the light out, and how far behind a rectangle's face its
+// every corner, as a share of the box's reach from the light: each past
+// what the rounding of a receiver's own distance and side (light_reach)
+// may differ from the box's by, so a tile never leaves out a light that
+// light_reach gives one of its receivers.
+const TRACED_GROUP_RANGE_MARGIN:f32=1.001;
+const TRACED_GROUP_FACE_MARGIN:f32=1e-4;
+// Whether slot `slot`'s light may reach a receiver within the box from
+// `low` to `high`, both finite: the directional light always; a scene
+// light where the box's nearest point is within its range, and for a
+// rectangle where a corner of the box is in front of its face, the two
+// tests of light_reach that need no normal. A cone and the receiver's
+// facing are left to the receiver's own test.
+fn traced_group_reached(slot:u32,low:vec3<f32>,high:vec3<f32>)->bool {
+ let key=shadow_mask_slot_key(slot);
+ if key==SHADOW_MASK_DIRECTIONAL {
+  return true;
+ }
+ if key>=arrayLength(&lights) {
+  return false;
+ }
+ let position=lights[key].position;
+ let nearest=position-clamp(position,low,high);
+ if dot(nearest,nearest)*lights[key].inverse_square_range>TRACED_GROUP_RANGE_MARGIN {
+  return false;
+ }
+ if rect_lights_enabled && lights[key].shape==LIGHT_RECT {
+  // The corner farthest along the face's normal, from the light.
+  let normal=lights[key].direction;
+  let from_low=low-position;
+  let from_high=high-position;
+  let front=max(from_low*normal,from_high*normal);
+  let reach=max(abs(from_low),abs(from_high));
+  if front.x+front.y+front.z<-TRACED_GROUP_FACE_MARGIN*(reach.x+reach.y+reach.z) {
+   return false;
+  }
+ }
+ return true;
 }
 
 // The tile's bits of the pixels that see each slot's light.
@@ -486,11 +582,19 @@ var<workgroup> traced_tile:array<atomic<u32>,RT_SHADOW_LIGHTS>;
   if lane<RT_SHADOW_LIGHTS {
    atomicStore(&traced_tile[lane],0u);
   }
+  if lane<3u {
+   atomicStore(&traced_group_low[lane],0xffffffffu);
+   atomicStore(&traced_group_high[lane],0u);
+  }
+  if lane==0u {
+   atomicStore(&traced_group_flags,0u);
+   atomicStore(&traced_group_slots,0u);
+  }
  }
  workgroupBarrier();
- let bits=traced_pixel(id.xy);
+ let receiver=traced_pixel(id.xy);
  if trace_directional_only {
-  if bits!=0u {
+  if receiver.bits!=0u {
    atomicOr(&traced_tile[0],1u<<lane);
   }
   workgroupBarrier();
@@ -498,7 +602,38 @@ var<workgroup> traced_tile:array<atomic<u32>,RT_SHADOW_LIGHTS>;
    textureStore(traced_tiles,tile.xy,0u,vec4(atomicLoad(&traced_tile[0]),0u,0u,0u));
   }
  } else {
-  var remaining=bits;
+  // The box about the tile's receivers.
+  if receiver.lit {
+   let position=bitcast<vec3<u32>>(receiver.position);
+   let finite=all((position&vec3(0x7f800000u))!=vec3(0x7f800000u));
+   let ordered=traced_ordered(position);
+   atomicMin(&traced_group_low[0],ordered.x);
+   atomicMin(&traced_group_low[1],ordered.y);
+   atomicMin(&traced_group_low[2],ordered.z);
+   atomicMax(&traced_group_high[0],ordered.x);
+   atomicMax(&traced_group_high[1],ordered.y);
+   atomicMax(&traced_group_high[2],ordered.z);
+   atomicOr(&traced_group_flags,select(TRACED_GROUP_RECEIVER|TRACED_GROUP_UNBOUNDED,TRACED_GROUP_RECEIVER,finite));
+  }
+  workgroupBarrier();
+  // The slots whose light reaches it, a slot a thread.
+  if lane<RT_SHADOW_LIGHTS && (traced.active_slots&(1u<<lane))!=0u {
+   let flags=atomicLoad(&traced_group_flags);
+   var reached=(flags&TRACED_GROUP_UNBOUNDED)!=0u;
+   if flags==TRACED_GROUP_RECEIVER {
+    let low=traced_unordered(vec3(atomicLoad(&traced_group_low[0]),atomicLoad(&traced_group_low[1]),atomicLoad(&traced_group_low[2])));
+    let high=traced_unordered(vec3(atomicLoad(&traced_group_high[0]),atomicLoad(&traced_group_high[1]),atomicLoad(&traced_group_high[2])));
+    reached=traced_group_reached(lane,low,high);
+   }
+   if reached {
+    atomicOr(&traced_group_slots,1u<<lane);
+   }
+  }
+  workgroupBarrier();
+  var remaining=0u;
+  if receiver.lit {
+   remaining=traced_slot_bits(id.xy,receiver,atomicLoad(&traced_group_slots));
+  }
   for (var i=0u;i<RT_SHADOW_LIGHTS;i++) {
    if remaining==0u {
     break;

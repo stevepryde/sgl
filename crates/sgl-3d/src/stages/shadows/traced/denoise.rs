@@ -3,7 +3,11 @@
 //! first four lights (2ff1d9e `Postprocess_RTShadow`, wiRenderer.cpp
 //! 15629–15831): tile classification against the previous frame's moments
 //! and the reprojected history, then edge-stopping filter passes at step
-//! sizes 1, 2 and 4, the last recovering contrast. A chain of passes runs
+//! sizes 1, 2 and 4, the last recovering contrast, over the 8×8 groups the
+//! classification lists, those with a lane that is not cleared (lit or
+//! shadowed throughout), where Wicked's cover the tracing resolution and
+//! skip the cleared tiles in each pass; the classification writes a
+//! cleared group what the passes wrote it (#1079). A chain of passes runs
 //! for each word of the slot table (four slots, a layer of the mask) that
 //! holds a light, with targets of its own; one invocation a pixel covers
 //! the word's slots, a slot a lane, sharing the depth, normals and their
@@ -173,14 +177,22 @@ pub(super) const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba1
 /// a layer a word, and each tracing pixel's shading normal, which the
 /// trace writes; the denoised visibility, four words a tracing pixel, word
 /// w its slots 4w to 4w + 3 as the trace packs them, which the upsample
-/// reads; and each word's own targets, made when the word comes to hold a
-/// light and let go `IDLE_FRAMES` frames after it last held one, so that
-/// a frame whose lights fill one word holds one word's.
+/// reads; the filter passes' tile list and indirect dispatches, which the
+/// tile classification fills (traced_denoise_common.wgsl); and each word's
+/// own targets, made when the word comes to hold a light and let go
+/// `IDLE_FRAMES` frames after it last held one, so that a frame whose
+/// lights fill one word holds one word's.
 pub(super) struct Targets {
     reduced: [u32; 2],
     pub tiles: wgpu::TextureView,
     pub normal: wgpu::TextureView,
     pub denoised: wgpu::Buffer,
+    /// The 8×8 groups each word's filter passes run over: a count a word,
+    /// then room for every group of the tracing resolution a word.
+    filter_tiles: wgpu::Buffer,
+    /// Each word's filter passes' indirect dispatch over its listed groups
+    /// (`FILTER_DISPATCH`).
+    filter_groups: wgpu::Buffer,
     /// Wicked's scratch half A, which a word's passes write and read
     /// within its own chain alone, so the words, filtered one after
     /// another, share it.
@@ -189,6 +201,15 @@ pub(super) struct Targets {
     /// The frames since each word last held a light.
     idle: [u32; WORDS],
 }
+
+/// A word's filter passes' indirect dispatch as a frame begins, before its
+/// tile classification lists a group: no workgroups, which the
+/// classification raises to rows of the listed groups
+/// (traced_denoise_tileclassification.wgsl
+/// `FFX_DNSR_Shadows_WriteMetadata`), in a word of padding's company, so a
+/// word's arguments lie `FILTER_DISPATCH_SIZE` bytes after the last's.
+const FILTER_DISPATCH: [u32; 4] = [0, 0, 1, 0];
+const FILTER_DISPATCH_SIZE: u64 = std::mem::size_of::<[u32; 4]>() as u64;
 
 /// A word's targets: each 8×8 group's metadata; the reprojected and
 /// filtered visibility and variance, packed as Wicked's two scratch halves
@@ -271,6 +292,28 @@ impl Targets {
                     mapped_at_creation: false,
                 },
             ),
+            filter_tiles: crate::counters::buffer(
+                device,
+                &wgpu::BufferDescriptor {
+                    label: Some("ray-traced shadow filter tiles"),
+                    size: (1 + u64::from(width.div_ceil(8)) * u64::from(height.div_ceil(8)))
+                        * 4
+                        * WORDS as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            ),
+            filter_groups: crate::counters::buffer(
+                device,
+                &wgpu::BufferDescriptor {
+                    label: Some("ray-traced shadow filter dispatches"),
+                    size: FILTER_DISPATCH_SIZE * WORDS as u64,
+                    usage: wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::INDIRECT
+                        | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            ),
             scratch: texture(
                 device,
                 "ray-traced shadow denoise scratch",
@@ -289,6 +332,24 @@ impl Targets {
         let reduced = self.reduced;
         self.idle[word] = 0;
         self.words[word].get_or_insert_with(|| WordTargets::new(device, reduced, word));
+    }
+
+    /// Empties every word's list of the groups its filter passes run over,
+    /// before a frame's tile classifications fill them: the queue's writes
+    /// land before the frame's commands run.
+    pub fn empty_filter_lists(&self, queue: &wgpu::Queue) {
+        crate::counters::write_buffer(
+            queue,
+            &self.filter_tiles,
+            0,
+            bytemuck::bytes_of(&[0u32; WORDS]),
+        );
+        crate::counters::write_buffer(
+            queue,
+            &self.filter_groups,
+            0,
+            bytemuck::bytes_of(&[FILTER_DISPATCH; WORDS]),
+        );
     }
 
     /// Counts a frame in which word `word` holds no light, and lets go of
@@ -350,10 +411,6 @@ impl Chain {
             groups,
         );
         let filters = Creation::all((0..shape.passes).map(|pass| {
-            // Upstream's second pass of three finds a cleared tile
-            // in its target as the classification wrote it; every
-            // other pass, the last among them, writes it.
-            let write_cleared = pass != 1 || pass == last;
             Pass::new(
                 creator,
                 filter,
@@ -361,7 +418,6 @@ impl Chain {
                 &[
                     ("filter_step", f64::from(1u32 << pass)),
                     ("filter_final", flag(pass == last)),
-                    ("filter_write_cleared", flag(write_cleared)),
                 ],
                 groups,
             )
@@ -446,7 +502,9 @@ impl Denoiser {
     /// whose tiles `targets` holds, into its word of the denoised
     /// visibility; its passes are `prepare`'s and its targets `hold`'s.
     /// The classification and the filters are dispatches of the stage's
-    /// run (`passes`), each in its timing group.
+    /// run (`passes`), each in its timing group; the filters' over the
+    /// groups the classification lists, whose lists the frame emptied
+    /// (`Targets::empty_filter_lists`).
     pub fn encode(
         &mut self,
         device: &wgpu::Device,
@@ -464,16 +522,6 @@ impl Denoiser {
         let resource = wgpu::BindingResource::TextureView;
         let (current, previous) = (inputs.current, 1 - inputs.current);
         let [width, height] = targets.reduced;
-        let groups = [width.div_ceil(8), height.div_ceil(8), 1];
-        let dispatch = |passes: &mut ComputeGroups<'_>,
-                        pipeline: &wgpu::ComputePipeline,
-                        group: &wgpu::BindGroup,
-                        label: &'static str| {
-            let compute = passes.group(label);
-            compute.set_pipeline(pipeline);
-            compute.set_bind_group(0, group, &[]);
-            compute.dispatch_workgroups(groups[0], groups[1], groups[2]);
-        };
         let own = targets.words[word]
             .as_ref()
             .expect("the word's targets are held");
@@ -510,19 +558,24 @@ impl Denoiser {
                 (12, resource(inputs.half_depth)),
                 (13, own.word.as_entire_binding()),
                 (14, wgpu::BindingResource::Sampler(linear)),
+                (15, resource(scratch_b)),
+                (16, targets.denoised.as_entire_binding()),
+                (17, targets.filter_tiles.as_entire_binding()),
+                (18, targets.filter_groups.as_entire_binding()),
             ],
         );
-        dispatch(
-            passes,
-            &chain.classification.pipeline,
-            classification,
-            "ray-traced shadow tile classification",
-        );
+        {
+            let compute = passes.group("ray-traced shadow tile classification");
+            compute.set_pipeline(&chain.classification.pipeline);
+            compute.set_bind_group(0, classification, &[]);
+            compute.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        }
         // Pass 0 filters A into this frame's B, which the next frame's
         // classification reads as its history, and each pass after it the
         // half the one before wrote into the other, the last into the
         // denoised words, binding as its history the half it does not
-        // write.
+        // write; each over the groups the classification listed, which
+        // wrote the others what the passes would have.
         for (index, pass) in chain.filters.iter_mut().enumerate() {
             let (input, history) = if index % 2 == 0 {
                 (scratch_a, scratch_b)
@@ -541,9 +594,16 @@ impl Denoiser {
                     (6, targets.denoised.as_entire_binding()),
                     (7, resource(inputs.half_depth)),
                     (8, own.word.as_entire_binding()),
+                    (9, targets.filter_tiles.as_entire_binding()),
                 ],
             );
-            dispatch(passes, &pass.pipeline, group, "ray-traced shadow filter");
+            let compute = passes.group("ray-traced shadow filter");
+            compute.set_pipeline(&pass.pipeline);
+            compute.set_bind_group(0, group, &[]);
+            compute.dispatch_workgroups_indirect(
+                &targets.filter_groups,
+                word as u64 * FILTER_DISPATCH_SIZE,
+            );
         }
     }
 }

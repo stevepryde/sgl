@@ -16,9 +16,12 @@
 // values (ffx_denoiser_shadows_filter.wgsl), where Wicked dispatches each
 // light, so the metadata, input and history hold the four slots in one
 // texel's channels, a lane's its own; the step a pipeline constant, where
-// Wicked pushes it, and whether the pass writes a cleared tile
-// (`filter_write_cleared`) one too, where upstream's second pass of three
-// alone does not, so that two passes end in one that writes it;
+// Wicked pushes it; a workgroup a group the tile classification listed,
+// one with a lane that is not cleared, dispatched indirectly over its list
+// (traced_denoise_common.wgsl, #1079), where Wicked's passes cover the
+// tracing resolution and skip the cleared tiles, whose values the tile
+// classification writes for every pass here, so a listed group's
+// neighbours read as they did;
 // depth and normals the trace's copies at the tracing resolution
 // (traced_denoise_common.wgsl): the depth linear already, so AMD's
 // linearisation through the inverse projection is not applied, and a
@@ -32,7 +35,6 @@
 // the upsample reads them, where Wicked writes a channel a light.
 override filter_step:u32;
 override filter_final:bool;
-override filter_write_cleared:bool;
 // The tracing pixels' packed shading normals the trace writes.
 @group(0) @binding(1) var denoise_normal:texture_2d<f32>;
 @group(0) @binding(2) var denoise_metadata:texture_2d<u32>;
@@ -45,6 +47,9 @@ override filter_write_cleared:bool;
 @group(0) @binding(7) var denoise_half_depth:texture_2d<f32>;
 // The word of the slot table whose slots this chain filters.
 @group(0) @binding(8) var<uniform> denoise_word:u32;
+// The groups the tile classification listed for the passes
+// (traced_denoise_common.wgsl).
+@group(0) @binding(9) var<storage,read> denoise_filter_tiles:array<u32>;
 
 // The group's tile metadata, which its first thread reads for all of it
 // (FFX_DNSR_Shadows_ReadTileMetaData).
@@ -104,31 +109,38 @@ fn FFX_DNSR_Shadows_ReadTileMetaData(gid:vec2<u32>,gtid:vec2<u32>)->FfxDnsrUint 
  return ffx_dnsr_uint(workgroupUniformLoad(&denoise_tile_meta_data));
 }
 
-@compute @workgroup_size(8,8) fn traced_denoise_filter(@builtin(workgroup_id) gid:vec3<u32>,@builtin(local_invocation_id) gtid:vec3<u32>,@builtin(global_invocation_id) did:vec3<u32>) {
- let filtered=FFX_DNSR_Shadows_FilterSoftShadowsPass(gid.xy,gtid.xy,did.xy,filter_write_cleared,filter_step);
- if !filtered.write_results {
+// A workgroup is an entry of the word's list, in rows of TRACED_FILTER_ROW:
+// the group it names, or nothing past the list's end, where the dispatch's
+// last row runs on.
+@compute @workgroup_size(8,8) fn traced_denoise_filter(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) gtid:vec3<u32>) {
+ let entry=group.y*TRACED_FILTER_ROW+group.x;
+ if entry>=denoise_filter_tiles[denoise_word] {
   return;
  }
+ let listed=denoise_filter_tiles[traced_filter_entries(denoise_word)+entry];
+ let gid=vec2(listed&0xffffu,listed>>16u);
+ let did=gid*8u+gtid.xy;
+ let filtered=FFX_DNSR_Shadows_FilterSoftShadowsPass(gid,gtid.xy,did,filter_step);
  if !filter_final {
-  let packed=ffx_dnsr_uint_texel(traced_denoise_pack(filtered.results.mean,filtered.results.variance));
-  textureStore(denoise_history,did.xy,0u,vec4(packed.x,0u,0u,0u));
+  let packed=ffx_dnsr_uint_texel(traced_denoise_pack(filtered.mean,filtered.variance));
+  textureStore(denoise_history,did,0u,vec4(packed.x,0u,0u,0u));
   if FFX_DNSR_LANE_COUNT>1u {
-   textureStore(denoise_history,did.xy,1u,vec4(packed.y,0u,0u,0u));
-   textureStore(denoise_history,did.xy,2u,vec4(packed.z,0u,0u,0u));
-   textureStore(denoise_history,did.xy,3u,vec4(packed.w,0u,0u,0u));
+   textureStore(denoise_history,did,1u,vec4(packed.y,0u,0u,0u));
+   textureStore(denoise_history,did,2u,vec4(packed.z,0u,0u,0u));
+   textureStore(denoise_history,did,3u,vec4(packed.w,0u,0u,0u));
   }
  } else {
   // final pass:
   // Recover some of the contrast lost during denoising; skip pow when every
   // lane is already 0 or 1 (cleared, fully lit, or fully shadowed texels).
-  let raw_mean=abs(filtered.results.mean);
+  let raw_mean=abs(filtered.mean);
   var mean=saturate(raw_mean);
   if !ffx_dnsr_all((raw_mean<=FfxDnsrFloat(0.)) | (raw_mean>=FfxDnsrFloat(1.))) {
-   let shadow_remap=max(1.2-filtered.results.variance,FfxDnsrFloat(1.));
+   let shadow_remap=max(1.2-filtered.variance,FfxDnsrFloat(1.));
    mean=saturate(pow(raw_mean,shadow_remap));
   }
   let size=vec2<u32>(traced.reduced.xy);
-  if all(did.xy<size) {
+  if all(did<size) {
    denoise_output[denoise_word*(size.x*size.y)+did.y*size.x+did.x]=traced_pack(ffx_dnsr_float_texel(mean));
   }
  }

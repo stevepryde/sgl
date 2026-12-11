@@ -9,8 +9,9 @@ a light, the AMD denoiser's moments and filter history ([D-101](../decisions.md)
 local-light atlas keeps a cache of shadow faces, which it redraws exactly when what a face shows
 changes, so its rules cost time rather than history. Shadow-map filtering keeps no history but
 relies on the antialiasing to resolve its per-frame rotation. In a continuously running game,
-the rules tripped most are the slot restarts of local lights at the frustum's edge (S-6), which
-discard nothing a returning light could use, and the uniform-tile resets of moving penumbrae (S-23).
+the rules tripped most are the slot restarts of local lights at the frustum's edge (S-6) and of
+baked lights a receiver comes within reach of (S-39), which discard nothing a returning light could
+use, and the uniform-tile resets of moving penumbrae (S-23).
 
 ### Ray-traced shadows: stage and slot restarts
 
@@ -120,6 +121,39 @@ discard nothing a returning light could use, and the uniform-tile resets of movi
 - **Stays triggered while.** Nothing: it lasts one frame.
 - **Source.** SGL3D's own. Code: `src/stages/shadows/traced/slots.rs` (`Slots::assign`).
 - **Guard.** `each_held_slot_says_whether_its_light_is_baked_this_frame` (`src/stages/shadows/traced/slots.rs`).
+- **Status.** Rule.
+
+#### S-39 A baked light out of reach of every receiver in view frees its slot
+
+- **Rule.** A baked light (`Light::baked`) the atlas ranks is offered a slot only while its range
+  reaches the posed bounds of a visible instance that the camera may draw a lit opaque or masked
+  surface of that takes baked lights (`baked_lighting.wgsl` `takes_baked_lights`), where those
+  bounds reach the view's clip volume. While baked lighting is enabled in both the frame and
+  diagnostic layers (`FRAME_BAKED_LIGHTING` and `effective.layers.baked_lighting`), static meshes
+  whose material is lightmapped (`Material::is_lightmapped`) or whose vertices (and all LODs) carry
+  non-zero packed irradiance-atlas UVs when an atlas is installed (`Mesh::atlas_charted`,
+  `FRAME_IRRADIANCE_ATLAS`) are excluded, so baked lights reaching only baked static geometry free
+  their slots; moving instances and unbaked static meshes keep them. While a baked light reaches no
+  such receiver it is absent from the slots' lights exactly as a light absent from the ranking is
+  (S-6): it frees its slot at once and returns to the lowest free slot with its restart bit. Only a
+  camera opaque surface that takes baked lights reads a baked light's slot, so nothing reads it
+  while the light is away, and the frame draws no map for it on that account
+  ([D-132](../decisions.md)). The restart on return is not seen: the receiver that brings the light
+  back is at its range, where its light is nothing. Where leaving baked lights out would leave no
+  slot a light, the best-ranked light keeps its own, so the stage runs in the frames it would with
+  every baked light and S-2 is not raised.
+- **Raised by.** A moving instance entering or leaving a baked light's range; the camera turning so
+  the receivers within a baked light's range leave or enter the view; toggling baked lighting.
+- **Stays triggered while.** A receiver crossing a baked light's range back and forth: each
+  re-entry restarts the light's slot, at the edge of its range, where it lights nothing.
+- **Source.** SGL3D's own (#1079). Code: `src/stages/shadows/traced/slots.rs` (`SlotLights::fill`,
+  `SlotLights::reach`), `src/scene/materials/material.rs`, `src/scene/prepared.rs`,
+  `src/scene/models.rs`.
+- **Guard.** `a_baked_light_takes_a_slot_only_within_reach_of_a_receiver_in_view`,
+  `a_receiver_coming_within_a_baked_lights_reach_gives_it_a_slot_that_restarts`,
+  `the_sphere_about_a_receiver_holds_its_posed_bounds`,
+  `slot_lights_fill_prunes_baked_lights_reaching_only_baked_static_receivers`
+  (`src/stages/shadows/traced/slots.rs`).
 - **Status.** Rule.
 
 #### S-8 A word's shape change keeps its first slot
@@ -313,14 +347,21 @@ discard nothing a returning light could use, and the uniform-tile resets of movi
   24×24 tracing pixels) is all lit or all shadowed for a lane, or the group holds no receiver, the
   tile classification writes the tile as cleared: value 0 or 1, variance 0, moments with count 1 for
   a receiver and 0 otherwise. The tile's history is discarded each frame it is uniform; a penumbra
-  entering it starts from count 1 (S-22).
+  entering it starts from count 1 (S-22). The filter passes run over the groups with a lane that
+  is not cleared alone, which the tile classification lists for their indirect dispatches; a group
+  cleared for every lane takes from the classification what those passes wrote it, its value in
+  the filtered history the next frame reads and in the denoised visibility, so a listed group's
+  neighbours read as they did (#1079).
 - **Raised by.** Fully lit or fully shadowed areas; moving shadows entering them.
 - **Stays triggered while.** Always in uniform areas, invisibly; a moving penumbra edge entering a
   lit area is noisy for its first frames.
 - **Source.** AMD FidelityFX Denoiser (`FFX_DNSR_Shadows_ClearTargets`), faithful; the per-lane vote
   is SGL3D's. Code: `src/stages/shadows/traced/ffx_denoiser_shadows_tileclassification.wgsl`
   (`FFX_DNSR_Shadows_TileClassification`, `FFX_DNSR_Shadows_ClearTargets`),
-  `src/stages/shadows/traced/ffx_denoiser_shadows_filter.wgsl` (`FFX_DNSR_Shadows_FilterSoftShadowsPass`).
+  `src/stages/shadows/traced/traced_denoise_tileclassification.wgsl`
+  (`FFX_DNSR_Shadows_WriteMetadata`, `FFX_DNSR_Shadows_WriteClearedResults`),
+  `src/stages/shadows/traced/ffx_denoiser_shadows_filter.wgsl` (`FFX_DNSR_Shadows_FilterSoftShadowsPass`),
+  `src/stages/shadows/traced/denoise.rs` (`Denoiser::encode`).
 - **Guard.** `every_denoised_slot_matches_a_cpu_oracle_away_from_its_edges`
   (`src/stages/shadows/traced/tests.rs`), indirectly.
 - **Status.** Rule.
@@ -507,7 +548,8 @@ These rules redraw a cached face exactly; they cost time, not history.
 - **Source.** SGL3D's own. Code: `src/stages/shadows/local/plan.rs` (`Plan::place`).
 - **Guard.** `point_light_shadows_follow_current_opaque_blockers`,
   `a_frame_in_which_nothing_moved_in_range_draws_no_shadows`,
-  `an_instance_its_override_fades_casts_no_shadow_from_its_next_frame` (`src/stages/shadows/local/tests.rs`).
+  `an_instance_its_override_fades_casts_no_shadow_from_its_next_frame` (`src/stages/shadows/local/tests.rs`),
+  `a_face_is_drawn_once_to_erase_a_shadow_and_never_for_a_mover_that_casts_none` (`src/stages/shadows/local/plan.rs`).
 - **Status.** Rule.
 
 #### S-31 A moved light draws everything and keeps no static layer

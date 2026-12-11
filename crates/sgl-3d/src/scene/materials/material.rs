@@ -70,6 +70,12 @@ impl Material {
         group_enabled(self.values.visibility_group, mask)
     }
 
+    /// Whether the material currently uses the scene's lightmap
+    /// (`MATERIAL_BINDING_BAKED`).
+    pub fn is_lightmapped(&self) -> bool {
+        self.flags & crate::shading::map_uvs::MATERIAL_BINDING_BAKED != 0
+    }
+
     /// Its values as the shaders read them, with its maps in effect.
     pub(super) fn uniform(&self) -> MaterialUniform {
         MaterialUniform::new(

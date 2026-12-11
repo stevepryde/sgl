@@ -88,8 +88,11 @@ THE SOFTWARE.
 // writes, and the group skips only when every lane would, the lanes'
 // all-true votes being bits of one atomic word, so that no lane's vote
 // overwrites another's. With one lane this is upstream's classification of
-// one light. The caller supplies the FFX_DNSR_Shadows_* callbacks
-// upstream's host shader does.
+// one light. A group every lane skips also takes what upstream's filter
+// passes write a cleared tile (FFX_DNSR_Shadows_WriteClearedResults, the
+// caller's, from ClearTargets), so that the caller may run those passes
+// over the other groups alone. The caller supplies the FFX_DNSR_Shadows_*
+// callbacks upstream's host shader does.
 
 const FFX_DNSR_SHADOWS_LOG2_E:f32=1.4426950408889634;
 const FFX_DNSR_SHADOWS_REGION_COLS:u32=3u;
@@ -365,6 +368,7 @@ fn FFX_DNSR_Shadows_WriteTileMetaData(gid:vec2<u32>,gtid:vec2<u32>,is_cleared:Ff
 fn FFX_DNSR_Shadows_ClearTargets(did:vec2<u32>,gtid:vec2<u32>,gid:vec2<u32>,shadow_value:FfxDnsrFloat,is_shadow_receiver:bool,all_in_light:FfxDnsrBool) {
  FFX_DNSR_Shadows_WriteTileMetaData(gid,gtid,FfxDnsrBool(true),all_in_light);
  FFX_DNSR_Shadows_WriteReprojectionResults(did,shadow_value,FfxDnsrFloat(0.)); // mean, variance
+ FFX_DNSR_Shadows_WriteClearedResults(did,shadow_value);
 
  let temporal_sample_count=select(0.,1.,is_shadow_receiver);
  FFX_DNSR_Shadows_WriteMoments(did,shadow_value,FfxDnsrFloat(0.),FfxDnsrFloat(temporal_sample_count)); // mean, variance, temporal sample count

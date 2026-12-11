@@ -182,7 +182,10 @@ register's S-36). A planning pass draws both, so their programs are ready
 for a frame that reads them; a probe capture draws its own. Slot 0 is
 the directional light with the frame's cascades; slots 1 to 15 go to the
 casting local lights that reach the camera's view in the local atlas's
-own ranking, a value the renderer passes from the atlas's plan, so a
+own ranking (excluding baked lights whose range reaches no visible
+opaque or masked receiver that takes baked lights, `SlotLights::fill`,
+S-39, keeping the best-ranked light when pruning would empty every slot),
+a value the renderer passes from the atlas's plan, so a
 light with a slot is one the atlas places too, and a light keeps its slot
 while it is seen, as it keeps its atlas slots, so the slot's history is
 one light's (the slots therefore hold the longest-seen lights, not
@@ -190,8 +193,12 @@ always the highest-ranked: a stable history is worth more than rank); a
 freed slot goes to the highest-ranked light without one
 and restarts. Wicked's slot is the light's index among the first sixteen
 of its sorted entity array (76–84); SGL3D's lights have no such order.
-The trace runs at half resolution (Wicked's `DOWNSAMPLE` 2) and casts,
-per pixel and per slot whose light reaches the surface (a point or spot
+The trace runs at half resolution (Wicked's `DOWNSAMPLE` 2) in 8×4
+workgroups; each workgroup first gathers a 3D world-space AABB of its
+receivers via workgroup atomics and tests up to 16 active slots in
+parallel against light range and rectangle half-space
+(`traced_group_reached`, #1079), then casts,
+per pixel and per surviving slot whose light reaches the surface (a point or spot
 within its range, a spot within its cone, every light on the lit side;
 97–210) and, for a baked light (`Light::baked`), whose surface takes
 baked lights, one visibility ray from the surface position with Wicked's
@@ -307,10 +314,14 @@ first slot holds a light (slot 0 under the directional light alone);
 a word that holds no light runs none. That is a word's shape
 (`traced::denoise::Shape`). One port serves every shape: its
 lanes, four or one, are the program's (a prelude module that names the
-port's lane types), and its steps, its last pass and whether a pass
-writes a cleared tile are pipeline constants (upstream's second pass of
-three alone does not, its target holding the classification's value, so
-that two passes end in one that writes it); the word is a uniform of
+port's lane types), and its steps and last pass are pipeline constants.
+During tile classification, 8×8 groups whose lanes are all cleared write
+their uniform cleared values directly to the word's history and denoised
+output and are omitted from the word's filter list; non-cleared groups
+append their coordinates to a stage-level `filter_tiles` buffer and
+raise `filter_groups` indirect dispatch arguments so all filter passes
+run via `dispatch_workgroups_indirect` solely over penumbra groups
+(#1079). The word is a uniform of
 the chain's bind groups, not a constant, so one set of programs serves
 every word. Every shape of a word shares the word's targets, a lane its
 own channel or layer, so a word's first slot's history continues from

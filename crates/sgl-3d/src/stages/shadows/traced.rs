@@ -25,7 +25,8 @@
 //! Timing groups: `ray-traced shadow rays`, `ray-traced shadow tile
 //! classification` and `ray-traced shadow filter` (for each word of the
 //! slot table that holds a light: three filter dispatches, or two at Low,
-//! in one pass), `ray-traced shadow upsample`.
+//! in one pass, each over the groups its tile classification listed),
+//! `ray-traced shadow upsample`.
 pub(crate) mod denoise;
 pub(crate) mod slots;
 
@@ -737,7 +738,9 @@ impl TracedShadows {
             ],
         );
         // The rays, each word's denoise and the upsample, with no encoder
-        // command between them.
+        // command between them; the denoiser's filter passes over the
+        // groups its tile classifications list, from none.
+        targets.denoise.empty_filter_lists(ctx.queue);
         let mut passes = ComputeGroups::new(ctx.encoder, ctx.timing, "ray-traced shadows");
         {
             let pass = passes.group("ray-traced shadow rays");
