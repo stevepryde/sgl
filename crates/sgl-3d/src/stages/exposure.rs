@@ -42,6 +42,11 @@ pub(crate) static EXPOSURE: crate::shading::Module = crate::shading::Module {
 pub(crate) const COMPUTE_HISTOGRAM_ENTRY: &str = "compute_histogram";
 pub(crate) const COMPUTE_AVERAGE_ENTRY: &str = "compute_average";
 
+/// Pixels per axis each histogram workgroup covers: a 16×16 workgroup where
+/// each invocation steps a 4×4 strided tile (`HISTOGRAM_TILE_STEPS` in
+/// `exposure.wgsl`).
+const HISTOGRAM_TILE_SIZE: u32 = 64;
+
 /// The exposure multiplier's format, which FSR reads as its exposure.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 
@@ -454,7 +459,11 @@ impl Exposure {
         });
         pass.set_bind_group(0, &group, &[]);
         pass.set_pipeline(&meter.histogram_pipeline);
-        pass.dispatch_workgroups(size.width.div_ceil(16), size.height.div_ceil(16), 1);
+        pass.dispatch_workgroups(
+            size.width.div_ceil(HISTOGRAM_TILE_SIZE),
+            size.height.div_ceil(HISTOGRAM_TILE_SIZE),
+            1,
+        );
         pass.set_pipeline(&meter.average_pipeline);
         pass.dispatch_workgroups(1, 1, 1);
     }

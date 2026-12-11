@@ -40,7 +40,11 @@ fn histogram_of(
         let mut pass = encoder.begin_compute_pass(&Default::default());
         pass.set_bind_group(0, &group, &[]);
         pass.set_pipeline(&meter.histogram_pipeline);
-        pass.dispatch_workgroups(size.width.div_ceil(16), size.height.div_ceil(16), 1);
+        pass.dispatch_workgroups(
+            size.width.div_ceil(HISTOGRAM_TILE_SIZE),
+            size.height.div_ceil(HISTOGRAM_TILE_SIZE),
+            1,
+        );
     }
     encoder.copy_buffer_to_buffer(&meter.histogram, 0, &readback, 0, 64 * 4);
     queue.submit([encoder.finish()]);
@@ -229,7 +233,6 @@ fn histogram_counts_each_pixel_in_its_bin_by_its_mask_weight() {
     let Some((device, queue)) = crate::test_support::device() else {
         return;
     };
-    let size = [37usize, 29];
     let automatic = AutoExposure {
         metering_mask: MeteringMask {
             weights: std::array::from_fn(|row| {
@@ -239,26 +242,41 @@ fn histogram_counts_each_pixel_in_its_bin_by_its_mask_weight() {
         ..Default::default()
     };
     let (min, max) = (MIN_LOG_LUMINANCE, MAX_LOG_LUMINANCE);
-    let mut expected = vec![0u32; 64];
-    let mut texels = Vec::new();
-    for y in 0..size[1] {
-        for x in 0..size[0] {
-            let bin = (x * 7 + y * 13) % 64;
-            let log_luminance = match bin {
-                0 => min - 2.,
-                63 => max + 1.,
-                _ => min + (max - min) * (bin as f32 - 0.5) / 62.,
-            };
-            let luminance = log_luminance.exp2();
-            texels.push([luminance, luminance, luminance, 1.]);
-            let weight = automatic.metering_mask.weights[y * 16 / size[1]][x * 16 / size[0]];
-            expected[bin] += (f32::from(weight) / 255. * 16.) as u32;
+    // Cover partial single-workgroup sizes, sizes crossing the 64×64 tile
+    // boundary, and both per-pixel varying bins and long same-bin runs
+    // (exercising register run-length coalescing, bank reduction, and
+    // zero-weight mask skipping).
+    for (size, run_pattern) in [
+        ([19usize, 13], false),
+        ([37, 29], false),
+        ([65, 65], false),
+        ([131, 77], true),
+    ] {
+        let mut expected = vec![0u32; 64];
+        let mut texels = Vec::with_capacity(size[0] * size[1]);
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                let bin = if run_pattern {
+                    ((x / 32) * 5 + (y / 32) * 11) % 64
+                } else {
+                    (x * 7 + y * 13) % 64
+                };
+                let log_luminance = match bin {
+                    0 => min - 2.,
+                    63 => max + 1.,
+                    _ => min + (max - min) * (bin as f32 - 0.5) / 62.,
+                };
+                let luminance = log_luminance.exp2();
+                texels.push([luminance, luminance, luminance, 1.]);
+                let weight = automatic.metering_mask.weights[y * 16 / size[1]][x * 16 / size[0]];
+                expected[bin] += (f32::from(weight) / 255. * 16.) as u32;
+            }
         }
+        let frame = hdr_texture(&device, &queue, size.map(|v| v as u32), &texels);
+        let mut exposure = Exposure::new(&device);
+        let actual = histogram_of(&device, &queue, &mut exposure, &frame, &automatic);
+        assert_eq!(actual, expected, "size {size:?}, run_pattern={run_pattern}");
     }
-    let frame = hdr_texture(&device, &queue, size.map(|v| v as u32), &texels);
-    let mut exposure = Exposure::new(&device);
-    let actual = histogram_of(&device, &queue, &mut exposure, &frame, &automatic);
-    assert_eq!(actual, expected);
 }
 
 // Defects: adaptation at the wrong speed or in the wrong direction's speed,

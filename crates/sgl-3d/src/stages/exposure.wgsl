@@ -21,6 +21,11 @@
 const EXPOSURE_COMPENSATION_POINTS:u32=8u;
 // Exactly the histogram's 64 bins; no data can extend either histogram walk.
 const EXPOSURE_HISTOGRAM_BINS:u32=64u;
+// Compile-time tile steps and workgroup histogram bank count (AR-12): each
+// 16x16 workgroup covers a 64x64 pixel tile with 8 banked shared histograms
+// (512 u32 atomics = 2,048 B) to eliminate LDS atomic contention.
+const HISTOGRAM_TILE_STEPS:u32=4u;
+const HISTOGRAM_BANKS:u32=8u;
 struct AutoExposure {
  min_log_lum:f32,
  inv_log_lum_range:f32,
@@ -54,7 +59,7 @@ struct AutoExposure {
 @group(0) @binding(4) var<storage,read_write> correction:f32;
 // The frame's exposure multiplier.
 @group(0) @binding(5) var exposure:texture_storage_2d<r32float,write>;
-var<workgroup> histogram_shared:array<atomic<u32>,64>;
+var<workgroup> histogram_shared:array<atomic<u32>,512>;
 // The histogram bin of a colour.
 fn color_to_bin(hdr:vec3<f32>)->u32 {
  let lum=luminance(hdr)*settings.stops_scale;
@@ -75,25 +80,58 @@ fn metering_weight(coords:vec2<f32>)->u32 {
  return u32(mask*16.);
 }
 @compute @workgroup_size(16,16,1)
-fn compute_histogram(@builtin(global_invocation_id) global_invocation_id:vec3<u32>,@builtin(local_invocation_index) local_invocation_index:u32) {
- if local_invocation_index<64u {
-  atomicStore(&histogram_shared[local_invocation_index],0u);
- }
+fn compute_histogram(
+ @builtin(workgroup_id) workgroup_id:vec3<u32>,
+ @builtin(local_invocation_id) local_invocation_id:vec3<u32>,
+ @builtin(local_invocation_index) local_invocation_index:u32,
+) {
+ atomicStore(&histogram_shared[local_invocation_index],0u);
+ atomicStore(&histogram_shared[local_invocation_index+256u],0u);
  workgroupBarrier();
+ let base=workgroup_id.xy*64u+local_invocation_id.xy;
  let dim=textureDimensions(tex_color);
- let uv=vec2<f32>(global_invocation_id.xy)/vec2<f32>(dim);
- if global_invocation_id.x<dim.x&&global_invocation_id.y<dim.y {
-  let col=textureLoad(tex_color,vec2<i32>(global_invocation_id.xy),0).rgb;
-  let index=color_to_bin(col);
-  let weight=metering_weight(uv);
-  atomicAdd(&histogram_shared[index],weight);
+ let dim_f=vec2<f32>(dim);
+ let bank_offset=(local_invocation_index&7u)*EXPOSURE_HISTOGRAM_BINS;
+ var run_bin=0u;
+ var run_weight=0u;
+ for(var dy=0u;dy<HISTOGRAM_TILE_STEPS;dy++) {
+  let coord_y=base.y+dy*16u;
+  if coord_y<dim.y {
+   let v=f32(coord_y)/dim_f.y;
+   for(var dx=0u;dx<HISTOGRAM_TILE_STEPS;dx++) {
+    let coord_x=base.x+dx*16u;
+    if coord_x<dim.x {
+     let col=textureLoad(tex_color,vec2<i32>(i32(coord_x),i32(coord_y)),0).rgb;
+     let bin=color_to_bin(col);
+     let weight=metering_weight(vec2<f32>(f32(coord_x)/dim_f.x,v));
+     if weight>0u {
+      if run_weight==0u {
+       run_bin=bin;
+       run_weight=weight;
+      } else if bin==run_bin {
+       run_weight+=weight;
+      } else {
+       atomicAdd(&histogram_shared[bank_offset+run_bin],run_weight);
+       run_bin=bin;
+       run_weight=weight;
+      }
+     }
+    }
+   }
+  }
+ }
+ if run_weight>0u {
+  atomicAdd(&histogram_shared[bank_offset+run_bin],run_weight);
  }
  workgroupBarrier();
  // The global histogram is cleared by compute_average.
- if local_invocation_index<64u {
-  let histogram_value=atomicLoad(&histogram_shared[local_invocation_index]);
-  if histogram_value>0u {
-   atomicAdd(&histogram[local_invocation_index],histogram_value);
+ if local_invocation_index<EXPOSURE_HISTOGRAM_BINS {
+  var total=0u;
+  for(var bank=0u;bank<HISTOGRAM_BANKS;bank++) {
+   total+=atomicLoad(&histogram_shared[bank*EXPOSURE_HISTOGRAM_BINS+local_invocation_index]);
+  }
+  if total>0u {
+   atomicAdd(&histogram[local_invocation_index],total);
   }
  }
 }
