@@ -247,7 +247,7 @@ impl TestRenderer {
             super::effective::SceneContent::of(scene, &input),
             shared.device(false, view.cull.occlusion_supported()),
         );
-        let gbuffer = crate::shading::gbuffer::GBufferTargets::of(scene, effective.source_id);
+        let gbuffer = super::effective::gbuffer_targets(scene, effective.source_id);
         effective.fused = effective.fused && shared.pipelines.fused_fits(gbuffer);
         if view.targets.fit(device, gbuffer) {
             view.reflections.forget_inputs();

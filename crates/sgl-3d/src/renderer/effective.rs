@@ -1,7 +1,6 @@
 //! The settings, the frame and the device resolved into the effective
 //! configuration (`view::effective`): once per frame, and the size-affecting
 //! choices at `View::resize`.
-use crate::FrameInput;
 use crate::scene::RayData;
 use crate::settings::{
     AmbientOcclusionQuality, Antialiasing, ContactShadows, DynamicGiQuality, FogQuality,
@@ -10,6 +9,7 @@ use crate::settings::{
 };
 use crate::shading::RayQueryForm;
 use crate::shading::bind::BindingTier;
+use crate::shading::gbuffer::GBufferTargets;
 use crate::stages::reflections::velvet;
 use crate::view::effective::CompositeDraws;
 use crate::view::effective::{
@@ -17,6 +17,16 @@ use crate::view::effective::{
     Sizing, Trace,
 };
 use crate::view::pipelines::LayerConstants;
+use crate::{FrameInput, Scene};
+
+pub(super) fn gbuffer_targets(scene: &Scene, source_id: bool) -> GBufferTargets {
+    let counts = &scene.materials.counts;
+    GBufferTargets {
+        coated: counts.holds_clearcoat(),
+        anisotropy: counts.holds_anisotropy(),
+        source_id,
+    }
+}
 
 /// `effective` for a frame whose rays trace in hardware where `hardware`
 /// and whose shadowed lights are `lights`: the ray-traced shadow stage runs

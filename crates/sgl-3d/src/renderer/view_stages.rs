@@ -200,7 +200,7 @@ pub(super) fn begin_view(
     } else {
         effective
     };
-    let gbuffer = crate::shading::gbuffer::GBufferTargets::of(scene, effective.source_id);
+    let gbuffer = super::effective::gbuffer_targets(scene, effective.source_id);
     effective.fused = effective.fused && pipelines.fused_fits(gbuffer);
     if targets.fit(device, gbuffer) {
         reflections.forget_inputs();

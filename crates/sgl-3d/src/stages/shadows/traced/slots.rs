@@ -647,6 +647,7 @@ mod tests {
     // `Mesh::atlas_charted`, `baked_lighting_enabled`, or sub-ULP lightmap UVs
     // that quantize to 0 (`pack_lightmap_uv`). The oracle is `takes_baked_lights`
     // in `baked_lighting.wgsl`.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn slot_lights_fill_prunes_baked_lights_reaching_only_baked_static_receivers() {
         let Some((device, queue)) = crate::test_support::device() else {

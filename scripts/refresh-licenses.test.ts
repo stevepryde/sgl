@@ -20,7 +20,7 @@ async function fixture(run: (root: string, base: string) => Promise<void>) {
   try {
     for (const path of [
       "scripts", "licenses", "vendor",
-      "crates/sgl-3d", "crates/sgl-physics", "crates/sgl-post-fx", "crates/sgl-webgpu",
+      "crates/sgl-3d", "crates/sgl-audio", "crates/sgl-physics", "crates/sgl-post-fx", "crates/sgl-webgpu",
     ]) {
       await mkdir(resolve(root, path), { recursive: true });
     }

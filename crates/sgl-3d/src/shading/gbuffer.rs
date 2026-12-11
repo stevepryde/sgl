@@ -117,15 +117,6 @@ impl GBufferTargets {
         source_id: true,
     };
 
-    pub fn of(scene: &crate::Scene, source_id: bool) -> Self {
-        let counts = &scene.materials.counts;
-        Self {
-            coated: counts.holds_clearcoat(),
-            anisotropy: counts.holds_anisotropy(),
-            source_id,
-        }
-    }
-
     /// Dense index `0..8` for precomputed tables (e.g. `GeometryPipelines::fused_fits`).
     pub const fn slot(self) -> usize {
         (self.coated as usize)
