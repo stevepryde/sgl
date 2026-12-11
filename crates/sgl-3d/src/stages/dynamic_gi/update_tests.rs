@@ -198,6 +198,37 @@ impl Blends {
 
     /// One turn's blends of `probe`.
     fn turn(&self, device: &wgpu::Device, queue: &wgpu::Queue, probe: &Probe) -> Turn {
+        let old_depths = [probe.old_depth; 16 * 16];
+        let old_variance: Vec<u32> = probe
+            .old_variance
+            .into_iter()
+            .cycle()
+            .take(6 * 6 * 6)
+            .collect();
+        self.turn_with_history(
+            device,
+            queue,
+            &probe.rays,
+            probe.ray_count,
+            &old_depths,
+            &old_variance,
+            probe.state,
+        )
+    }
+
+    /// One turn's blends starting from full per-texel depth and irradiance
+    /// history buffers (e.g. a previous turn's output).
+    #[allow(clippy::too_many_arguments)]
+    fn turn_with_history(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rays: &[[u32; 4]],
+        ray_count: u32,
+        old_depths: &[u32],
+        old_variance: &[u32],
+        state: State,
+    ) -> Turn {
         let storage = |bytes: &[u8]| {
             crate::scene::buffer(
                 device,
@@ -212,7 +243,7 @@ impl Blends {
                 &wgpu::TextureDescriptor {
                     label: None,
                     size: wgpu::Extent3d {
-                        width: probe.rays.len() as u32,
+                        width: rays.len() as u32,
                         height: 1,
                         depth_or_array_layers: 1,
                     },
@@ -224,13 +255,13 @@ impl Blends {
                     view_formats: &[],
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
-                bytemuck::cast_slice(&probe.rays),
+                bytemuck::cast_slice(rays),
             )
             .create_view(&Default::default());
         let uniform = VolumeUniform {
             max_distance: 1.5,
             spacing: [1.; 3],
-            max_rays: probe.ray_count.max(MOST_RAYS),
+            max_rays: ray_count.max(MOST_RAYS),
             probes: [1; 3],
             probe_count: 1,
             ..bytemuck::Zeroable::zeroed()
@@ -240,7 +271,7 @@ impl Blends {
             contents: bytemuck::bytes_of(&uniform),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let ray_counts = storage(bytemuck::cast_slice(&[probe.ray_count]));
+        let ray_counts = storage(bytemuck::cast_slice(&[ray_count]));
         // Probe 0, its rays from the first texel.
         let traced = storage(bytemuck::cast_slice(&[0u32, 0]));
         // The allocation's words: one probe traces.
@@ -248,15 +279,9 @@ impl Blends {
         allocation[(super::buffers::ALLOCATION_TRACED / 4) as usize] = 1;
         let allocation = storage(bytemuck::cast_slice(&allocation));
         let convergence = storage(&[0; std::mem::size_of::<Convergence>()]);
-        let depths = storage(bytemuck::cast_slice(&[probe.old_depth; 16 * 16]));
-        let variance_words: Vec<u32> = probe
-            .old_variance
-            .into_iter()
-            .cycle()
-            .take(6 * 6 * 6)
-            .collect();
-        let variance = storage(bytemuck::cast_slice(&variance_words));
-        let states = storage(bytemuck::cast_slice(&probe.state.pack()));
+        let depths = storage(bytemuck::cast_slice(old_depths));
+        let variance = storage(bytemuck::cast_slice(old_variance));
+        let states = storage(bytemuck::cast_slice(&state.pack()));
         let output = texture(
             device,
             "probe output",
@@ -455,10 +480,11 @@ fn a_ray_that_meets_a_surface_at_no_distance_is_a_hit_to_every_rule() {
         "a front face in the probe's cell makes it light static receivers"
     );
     // Each of the four rays pushes the probe back by the 0.15 it keeps
-    // from surfaces (a tenth of the longest ray), the offset takes 0.01 of
-    // the sum, and half a spacing is 0.5: -4 * 0.15 * 0.01 / 0.5.
+    // from surfaces (a tenth of the longest ray), the first turn takes
+    // 4 / max(ray_count, 16) = 0.25 of the sum (G-8), and half a spacing
+    // is 0.5: -4 * 0.15 * 0.25 / 0.5 = -0.3.
     assert!(
-        (offset - -0.012).abs() <= 1e-4,
+        (offset - -0.3).abs() <= 1e-3,
         "the surface at the probe moved it {offset} half spacings along +Z"
     );
 }
@@ -615,7 +641,8 @@ fn the_maps_borders_repeat_the_texels_their_seams_join() {
 /// surfaces, a tenth of the longest ray, and takes a back face at 0.9 of
 /// its distance, each less 0.01: a back face pushes the probe
 /// 0.15 - (0.09 - 0.01) along +Y and a front face at no distance 0.15
-/// along -Z. The offset takes 0.01 of the sum, in half spacings of 0.5. A
+/// along -Z. The first turn's offset takes 4 / max(ray_count, 16) of the
+/// sum (G-8), in half spacings of 0.5. A
 /// quarter of back faces leaves the probe active (RTXGI's threshold), one
 /// more makes it inactive, and front faces beyond its cell, a spacing
 /// along an axis, leave it dormant.
@@ -670,10 +697,11 @@ fn a_first_turn_classifies_and_moves_a_probe_by_every_ray_it_blends() {
         let [x, y, z, light] = turn.data();
         assert_eq!(light, lights, "{case}: the receivers it lights");
         let front_push = if front_depth == 0. { 0.15 } else { 0. };
+        let step = 4. / most.max(16) as f32;
         let expected = [
             0.,
-            backfaces as f32 * back_push * 0.01 / 0.5,
-            -(fronts as f32) * front_push * 0.01 / 0.5,
+            backfaces as f32 * back_push * step / 0.5,
+            -(fronts as f32) * front_push * step / 0.5,
         ];
         for (axis, (actual, expected)) in [x, y, z].into_iter().zip(expected).enumerate() {
             assert!(
@@ -807,6 +835,238 @@ fn a_blended_probe_is_classified_by_its_fixed_rays_alone() {
             turn.data()[3],
             case.lights,
             "case {index}: the receivers it lights"
+        );
+    }
+}
+
+/// An inactive probe waking to active (G-5, D-197) re-seeds its irradiance
+/// estimator (`vbbr = 1`, without self-filtering) and depth moments directly
+/// from the waking turn's rays instead of blending against dark/zero-depth
+/// inactive history; a previously unobserved (`vbbr == 0`) texel on an active
+/// probe likewise seeds directly on its first non-backface ray; and
+/// single-sided backface rays are skipped in the irradiance radiance blend
+/// while still occluding `sky_visibility` (D-59).
+#[test]
+fn inactive_probes_reseed_light_and_depth_on_waking_and_skip_backface_radiance() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let blends = Blends::new(&device);
+    let back_dark = |dir: [f32; 3]| ray(dir, 0., 0., true);
+    let front_dark = |dir: [f32; 3]| ray(dir, 0., 0., false);
+    let front_bright = |dir: [f32; 3]| ray(dir, 1.2, 2., false);
+    let back_near = |dir: [f32; 3]| ray(dir, 0.02, 0., true);
+    let sky_bright = |dir: [f32; 3]| ray(dir, MISS, 2., false);
+
+    // Turn A: fresh probe traces > 25% single-sided backfaces (12/16 = 0.75)
+    // plus dark front hits at depth 0, classifying INACTIVE (`lights == 0.0`)
+    // and committing dark irradiance and zero depth history.
+    let mut turn_a_rays = Vec::with_capacity(16);
+    turn_a_rays.extend(std::iter::repeat_n(back_dark([0., 0., 1.]), 6));
+    turn_a_rays.extend(std::iter::repeat_n(front_dark([0., 0., 1.]), 4));
+    turn_a_rays.extend(std::iter::repeat_n(back_dark([0., 0., -1.]), 6));
+    let turn_a = blends.turn(
+        &device,
+        &queue,
+        &Probe {
+            rays: turn_a_rays,
+            ray_count: 16,
+            old_depth: half2(1., 1.),
+            old_variance: old_variance(),
+            state: State::fresh(),
+        },
+    );
+    assert!(turn_a.state.blended, "Turn A marks probe blended");
+    assert_eq!(turn_a.state.backfaces, 12. / 16.);
+    assert_eq!(turn_a.data()[3], 0., "Turn A classifies INACTIVE");
+    assert_eq!(turn_a.depths[7 * 16 + 7], half2(0., 0.));
+
+    // Turn B: waking probe traces 16 blended rays (<= 25% backfaces) plus its
+    // 32 second-turn fixed rays (0 backfaces, 1 near front face -> ACTIVE).
+    // +Z receives 6 bright front hits + 2 backfaces (no misses) and -Z receives
+    // 4 sky misses + 4 backfaces; wait: keep +Z depth uncontaminated by near
+    // backfaces so +Z verifies direct depth seeding (~1.19) while -Z verifies
+    // backface exclusion from radiance + sky occlusion, and a second case tests
+    // bright front hits + backfaces with 0 sky visibility.
+    let mut turn_b_rays = Vec::with_capacity(16 + 32);
+    // 8 bright front hits along +Z (depth 1.2 -> clamped 1.19, radiance 2.0).
+    turn_b_rays.extend(std::iter::repeat_n(front_bright([0., 0., 1.]), 8));
+    // 4 sky misses + 4 single-sided backfaces along -Z (4/16 = 25% backfaces).
+    turn_b_rays.extend(std::iter::repeat_n(sky_bright([0., 0., -1.]), 4));
+    turn_b_rays.extend(std::iter::repeat_n(back_near([0., 0., -1.]), 4));
+    // 32 fixed rays: 1 near front face (surfaced) + 31 sky misses (0 backfaces).
+    turn_b_rays.push(ray([1., 0., 0.], 0.5, 0., false));
+    turn_b_rays.extend(std::iter::repeat_n(ray([0., 1., 0.], MISS, 0., false), 31));
+    let turn_b = blends.turn_with_history(
+        &device,
+        &queue,
+        &turn_b_rays,
+        16,
+        &turn_a.depths,
+        &turn_a.variance,
+        turn_a.state,
+    );
+    assert_eq!(turn_b.data()[3], 1., "Turn B wakes to ACTIVE");
+
+    // +Z central texel (2, 2): wakes directly to radiance 2.0 (not vbbr-frozen
+    // black), vbbr = 1.0, sky = 0.0, and depth (7, 7) wakes directly to 1.19
+    // (not 0.02 * 1.19 blended from Turn A's zero depth).
+    let plus_z_texel = 2 * 6 + 2;
+    let plus_z_mean = turn_b.value(1 + 2, 19 + 2, 0);
+    let plus_z_sky = turn_b.value(1 + 2, 19 + 2, 3);
+    let plus_z_vbbr = turn_b.estimator(plus_z_texel, 4, true);
+    let plus_z_depth = turn_b.value(1 + 7, 1 + 7, 0);
+    assert!(
+        (plus_z_mean - 2.).abs() <= 1e-2,
+        "waking +Z radiance should seed to 2.0, got {plus_z_mean}"
+    );
+    assert!(
+        (plus_z_vbbr - 1.).abs() <= 1e-3,
+        "waking +Z vbbr should seed to 1.0, got {plus_z_vbbr}"
+    );
+    assert!(
+        plus_z_sky <= 1e-3,
+        "waking +Z sky visibility should be 0.0, got {plus_z_sky}"
+    );
+    assert!(
+        (plus_z_depth - 1.19).abs() <= 2e-2,
+        "waking +Z depth should seed directly to ~1.19, got {plus_z_depth}"
+    );
+
+    // -Z corner texel (0, 0): 4 sky misses (radiance 2.0) + 4 backfaces
+    // (radiance 0.0). Backfaces must NOT dilute radiance (mean ≈ 2.0, not 1.0)
+    // yet MUST occlude sky visibility (sky ≈ 0.5, not 1.0).
+    let minus_z_mean = turn_b.value(1, 19, 0);
+    let minus_z_sky = turn_b.value(1, 19, 3);
+    assert!(
+        (minus_z_mean - 2.).abs() <= 1e-2,
+        "backface hits must not dilute -Z radiance: expected ~2.0, got {minus_z_mean}"
+    );
+    assert!(
+        (minus_z_sky - 0.5).abs() <= 1e-2,
+        "backface hits must still occlude -Z sky visibility: expected ~0.5, got {minus_z_sky}"
+    );
+
+    // Active probe whose -Z texel only saw backfaces on Turn 1 (`vbbr == 0`)
+    // must seed directly on Turn 2's first non-backface hits, with backfaces
+    // still keeping sky_visibility == 0.0 and not diluting radiance.
+    let front_in_cell = |dir: [f32; 3]| ray(dir, 0.5, 2., false);
+    let mut active_t1_rays = Vec::with_capacity(16);
+    active_t1_rays.extend(std::iter::repeat_n(front_in_cell([0., 0., 1.]), 12));
+    active_t1_rays.extend(std::iter::repeat_n(back_near([0., 0., -1.]), 4));
+    let active_t1 = blends.turn(
+        &device,
+        &queue,
+        &Probe {
+            rays: active_t1_rays,
+            ray_count: 16,
+            old_depth: half2(1., 1.),
+            old_variance: old_variance(),
+            state: State::fresh(),
+        },
+    );
+    assert_eq!(active_t1.data()[3], 1., "Turn 1 active with 25% backfaces");
+    assert_eq!(
+        active_t1.estimator(0, 4, true),
+        0.,
+        "backface-only -Z texel starts with vbbr == 0"
+    );
+    assert_eq!(
+        active_t1.value(1, 19, 3),
+        0.,
+        "backface-only -Z texel occludes sky to 0"
+    );
+
+    let mut active_t2_rays = Vec::with_capacity(16 + 32);
+    active_t2_rays.extend(std::iter::repeat_n(front_bright([0., 0., -1.]), 12));
+    active_t2_rays.extend(std::iter::repeat_n(back_near([0., 0., -1.]), 4));
+    active_t2_rays.push(ray([1., 0., 0.], 0.5, 0., false));
+    active_t2_rays.extend(std::iter::repeat_n(ray([0., 1., 0.], MISS, 0., false), 31));
+    let active_t2 = blends.turn_with_history(
+        &device,
+        &queue,
+        &active_t2_rays,
+        16,
+        &active_t1.depths,
+        &active_t1.variance,
+        active_t1.state,
+    );
+    let seeded_mean = active_t2.value(1, 19, 0);
+    let seeded_sky = active_t2.value(1, 19, 3);
+    let seeded_vbbr = active_t2.estimator(0, 4, true);
+    assert!(
+        (seeded_mean - 2.).abs() <= 1e-2,
+        "vbbr == 0 texel must seed directly to ~2.0 without backface dilution, got {seeded_mean}"
+    );
+    assert!(
+        (seeded_vbbr - 1.).abs() <= 1e-3,
+        "vbbr == 0 texel must seed vbbr to 1.0, got {seeded_vbbr}"
+    );
+    assert!(
+        seeded_sky <= 1e-3,
+        "front + backface hits with no misses must keep sky_visibility == 0.0, got {seeded_sky}"
+    );
+
+    // 4-ray waking turn (`allocate.wgsl` gives `DDGI_RAY_BUCKET_COUNT = 4`
+    // blended rays to an inactive probe on the turn its fixed rays wake it):
+    // observed +Z texels must seed directly while unobserved -Z depth and
+    // irradiance/sky texels stay warm (never wiped to open 1.5 depth or 1.0 sky).
+    let mut sparse_t1_rays = Vec::with_capacity(16);
+    sparse_t1_rays.extend(std::iter::repeat_n(back_dark([0., 0., 1.]), 12));
+    // -Z holds a real indoor wall at depth 0.26 -> clamped 0.25, radiance 0.4, sky 0.0.
+    sparse_t1_rays.extend(std::iter::repeat_n(ray([0., 0., -1.], 0.26, 0.4, false), 4));
+    let sparse_t1 = blends.turn(
+        &device,
+        &queue,
+        &Probe {
+            rays: sparse_t1_rays,
+            ray_count: 16,
+            old_depth: half2(1., 1.),
+            old_variance: old_variance(),
+            state: State::fresh(),
+        },
+    );
+    assert_eq!(sparse_t1.data()[3], 0., "sparse Turn 1 inactive");
+    let wall_depth = sparse_t1.depths[0];
+    assert!(
+        (sparse_t1.value(1, 1, 0) - 0.25).abs() <= 2e-3,
+        "warm -Z wall depth {}",
+        sparse_t1.value(1, 1, 0)
+    );
+
+    let mut sparse_wake_rays = Vec::with_capacity(4 + 32);
+    // Only 4 blended rays along +Z (leaving -Z completely unobserved on this waking turn).
+    sparse_wake_rays.extend(std::iter::repeat_n(front_bright([0., 0., 1.]), 4));
+    sparse_wake_rays.push(ray([1., 0., 0.], 0.5, 0., false));
+    sparse_wake_rays.extend(std::iter::repeat_n(ray([0., 1., 0.], MISS, 0., false), 31));
+    let sparse_woken = blends.turn_with_history(
+        &device,
+        &queue,
+        &sparse_wake_rays,
+        4,
+        &sparse_t1.depths,
+        &sparse_t1.variance,
+        sparse_t1.state,
+    );
+    assert_eq!(sparse_woken.data()[3], 1., "sparse Turn 2 wakes to ACTIVE");
+    assert!(
+        (sparse_woken.value(1 + 2, 19 + 2, 0) - 2.).abs() <= 1e-2
+            && (sparse_woken.value(1 + 7, 1 + 7, 0) - 1.19).abs() <= 2e-2,
+        "observed +Z seeds directly on 4-ray waking turn"
+    );
+    for corner in [0, 15, 240, 255] {
+        assert_eq!(
+            sparse_woken.depths[corner], wall_depth,
+            "unobserved -Z depth corner {corner} wiped wall occlusion on 4-ray waking turn"
+        );
+    }
+    for [x, y] in [[1, 19], [6, 24]] {
+        assert!(
+            (sparse_woken.value(x, y, 0) - 0.4).abs() <= 1e-2
+                && sparse_woken.value(x, y, 3) <= 1e-3,
+            "unobserved -Z irradiance/sky ({x},{y}) wiped warm state on 4-ray waking turn: mean={}, sky={}",
+            sparse_woken.value(x, y, 0),
+            sparse_woken.value(x, y, 3)
         );
     }
 }

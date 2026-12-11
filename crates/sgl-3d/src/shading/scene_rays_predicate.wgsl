@@ -144,3 +144,16 @@ fn scene_accepts_solved_masked(ray:SceneRay,candidate:SceneCandidate,mesh:u32,ma
  }
  return true;
 }
+
+// The bits of the least normal f32, 2^-126.
+const SCENE_LEAST_NORMAL_BITS:u32=0x00800000u;
+// The interval start that steps past a hit at nonnegative distance `t`:
+// the next f32 above it, since an absolute step rounds back to the same
+// distance far from the origin and repeats the hit; at least the least
+// normal f32, since a GPU may flush a subnormal start to zero. Above
+// f32::MAX it is infinite, past every interval's end (AR-2: shared by
+// scene_rays_hardware.wgsl and stages/dynamic_gi/trace.wgsl).
+fn scene_ray_after(t:f32)->f32 {
+ let bits=select(bitcast<u32>(t),0u,t<=0.);
+ return bitcast<f32>(max(bits+1u,SCENE_LEAST_NORMAL_BITS));
+}

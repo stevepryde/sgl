@@ -463,17 +463,25 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   (`src/stages/dynamic_gi/cascade_sample_tests.rs`).
 - **Status.** Rule.
 
-#### G-5 A probe's first blend starts afresh
+#### G-5 A probe's first active blend starts afresh
 
-- **Rule.** When a probe that has not been blended traces, its irradiance estimators start at the
-  turn's result, its sky visibility at the turn's share (1 where no ray contributes), its depth
-  moments at the result (maximum distance where no ray contributes), its offset at 0 and its class
-  from the turn's rays.
-- **Raised by.** G-1 to G-4.
-- **Stays triggered while.** Nothing: one turn per probe.
-- **Source.** Modified: Wicked Engine starts every probe on its first frame. Code:
-  `src/stages/dynamic_gi/update.wgsl` (`update_irradiance`, `update_depth`).
-- **Guard.** `four_ray_updates_keep_unobserved_depth_and_irradiance_history` (`src/stages/dynamic_gi/update_tests.rs`).
+- **Rule.** When a probe that has not been blended, or whose previous class was inactive (`backfaces > 0.25`,
+  G-9), traces, its observed irradiance estimators start directly at the turn's non-backface result with
+  `vbbr = 1` (a previously unobserved texel with `vbbr == 0` likewise seeds directly on its first
+  non-backface observation), its observed sky visibility takes the turn's share across all contributing
+  rays including sky-blocking backfaces, and its observed depth moments start directly at the turn's result.
+  Unobserved texels initialize to 0 (`vbbr = 0`), sky visibility 1 and maximum-distance moments only when
+  the probe has not been blended at all (`!probe.blended`); an already-blended inactive probe preserves
+  unobserved irradiance, sky visibility and depth moments warm across 4-ray turns (G-7, G-9), keeps its
+  relocation offset and fixed-ray classification cycle, and only an unblended probe starts its offset from
+  0 and its class from the turn's blended rays ([D-197](../decisions.md)).
+- **Raised by.** G-1 to G-4, and an inactive probe becoming active after relocation or a geometry edit (G-9).
+- **Stays triggered while.** While a probe remains inactive; one turn on waking to active.
+- **Source.** Modified from Wicked Engine (which starts every probe on frame 1) and RTXGI active-probe
+  history practice. Code: `src/stages/dynamic_gi/update.wgsl` (`update_irradiance`, `update_depth`).
+- **Guard.** `four_ray_updates_keep_unobserved_depth_and_irradiance_history`,
+  `inactive_probes_reseed_light_and_depth_on_waking_and_skip_backface_radiance`
+  (`src/stages/dynamic_gi/update_tests.rs`).
 - **Status.** Rule.
 
 #### G-6 Multiscale mean estimator
@@ -503,27 +511,33 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
 
 #### G-8 Fixed depth, sky visibility and relocation blends
 
-- **Rule.** Depth moments and the sky visibility blend at 0.02 and the probe offset at 0.01 a turn,
-  the offset clamped to half a spacing; none has a rejection. The offset moves toward the sum of
-  its turn's pushes: each ray whose depth, less 0.01, is under 0.1 of the volume's longest ray
-  distance (0.15 spacings) pushes the probe back along it by the difference. A back face's depth
-  there is 0.9 of its distance, for a single-sided material as for a double-sided one, not the
-  fifth a single-sided one's ray holds for the depth map, so a back face pushes from within 0.17
-  spacings. A ray's hit is any distance from 0 (a miss holds -1) to the depth map, the sky
-  visibility, the relocation and the class (G-9) alike.
+- **Rule.** Depth moments and the sky visibility blend at 0.02 a turn after the first active seed (G-5),
+  and the probe offset moves by `4 / max(ray_count, 16)` of the turn's pushes on its first turn
+  (`!probe.blended`, stepping full `DDGI_KEEP_DISTANCE` off a coplanar plane without overshooting reach)
+  and blends toward the turn's pushes at 0.01 a turn thereafter, clamped to half a spacing; none has a
+  rejection. Each ray whose depth, less 0.01, is under 0.1 of the volume's longest ray distance (0.15
+  spacings) pushes the probe back along it by the difference. A back face's depth there is 0.9 of its
+  distance, for a single-sided material as for a double-sided one, not the fifth a single-sided one's
+  ray holds for the depth map, so a back face pushes from within 0.17 spacings. A primary ray leaving the
+  front side of a coplanar single-sided surface (an exact `t = 0` back-face tie) steps to `2^-126`
+  (`scene_ray_after`, `DDGI_MOST_COPLANAR_SKIPS = 2`), keeping strictly positive back-face distances and
+  front-face hits at 0 as hits to the depth map, sky visibility, relocation and class (G-9) alike
+  ([D-197](../decisions.md)).
 - **Raised by.** Every turn.
 - **Stays triggered while.** Not a rejection: geometry changes reach the depth maps and the sky
   visibility over about 50 turns.
 - **Source.** Wicked Engine `ddgi_updateCS.hlsl` and, for a back face's 0.9, `ddgi_raytraceCS.hlsl`,
-  faithful; the sky visibility is SGL3D's own, at the depth blend's rate ([D-59](../decisions.md)).
-  Code: `src/stages/dynamic_gi/update.wgsl` (`update_irradiance`, `update_depth`),
-  `src/stages/dynamic_gi/common.wgsl` (`ddgi_ray_keep_depth`, `ddgi_ray_hit`).
+  modified on the first turn's ray-count-normalized relocation step and coplanar outgoing backface skip
+  ([D-197](../decisions.md)); the sky visibility is SGL3D's own, at the depth blend's rate ([D-59](../decisions.md)).
+  Code: `src/stages/dynamic_gi/trace.wgsl` (`ddgi_trace_ray`), `src/stages/dynamic_gi/update.wgsl`
+  (`update_irradiance`, `update_depth`), `src/stages/dynamic_gi/common.wgsl` (`ddgi_ray_keep_depth`, `ddgi_ray_hit`).
 - **Guard.** `four_ray_updates_keep_unobserved_depth_and_irradiance_history`
   (`src/stages/dynamic_gi/update_tests.rs`), which holds the sky visibility's blend to 0.02 a turn;
   `a_ray_that_meets_a_surface_at_no_distance_is_a_hit_to_every_rule` (the same file);
   `a_probe_records_the_share_of_its_rays_that_reach_the_sky`,
   `a_back_face_beyond_wickeds_reach_moves_no_probe`,
-  `a_back_face_within_wickeds_reach_pushes_its_probe_as_wickeds_does`
+  `a_back_face_within_wickeds_reach_pushes_its_probe_as_wickeds_does`,
+  `coplanar_probes_on_a_backed_surface_relocate_and_light_without_dark_discs`
   (`src/stages/dynamic_gi/tests.rs`).
 - **Status.** Rule.
 

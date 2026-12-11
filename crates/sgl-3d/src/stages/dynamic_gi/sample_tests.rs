@@ -883,3 +883,86 @@ struct Query {{ position:vec4<f32>, geometry_normal:vec4<f32>, normal:vec4<f32>,
         ],
     );
 }
+
+/// On an exact lattice plane (`cells.y = 1.0`, facing `-Y`), interior room
+/// probes at `y = 0` carry `DDGI_TRILINEAR_FLOOR = 0.001`. Evaluating
+/// `front_raw / total_raw` before trilinear weighting (`D-197`) keeps
+/// `front_open == 1` so probes on `y = 1` that relocated behind the ceiling
+/// (`+0.4` half-spacings = `+0.2` spacings) are suppressed even with open
+/// depth moments, while still preserving behind-plane probes whole when the
+/// front-side `y = 0` probes are Chebyshev-occluded behind a wall (`D-186`).
+#[test]
+fn lattice_plane_suppresses_behind_plane_probes_when_front_side_is_open_and_keeps_them_when_occluded()
+ {
+    let view = Vec3::new(0.6, -0.5, 0.6).normalize();
+    let receivers: Vec<Receiver> = [[1.5, 1.0, 1.5], [1.0, 1.0, 1.0]]
+        .into_iter()
+        .map(|cells| Receiver {
+            position: ORIGIN + Vec3::from(cells) * SPACING,
+            normal: Vec3::NEG_Y,
+            view,
+            moving: false,
+            probe_hit: false,
+        })
+        .collect();
+
+    // Case 1: open interior y = 0 probes hold (LIGHT, SKY); y = 1 probes
+    // relocated behind the ceiling (+0.4 half-spacings = +0.2 spacings) hold
+    // (0, 0) with open depth. Pre-trilinear front_open must suppress y = 1.
+    let Some(open_samples) = sample(
+        |[_, y, _]| {
+            if y == 1 {
+                Probe {
+                    offset: [0., 0.4, 0.],
+                    ..lit(0., 0.)
+                }
+            } else {
+                lit(LIGHT, SKY)
+            }
+        },
+        &receivers,
+    ) else {
+        return;
+    };
+    for (sample, receiver) in open_samples.iter().zip(&receivers) {
+        assert!(
+            (sample.light - LIGHT).abs() <= 0.05 * LIGHT
+                && (sample.sky - SKY).abs() <= 0.05 * SKY
+                && (sample.share - 1.).abs() <= 1e-5,
+            "open interior y = 0 at {}: expected ({LIGHT}, {SKY}, 1.0) within 5%, got {sample:?}",
+            receiver.position
+        );
+    }
+
+    // Case 2 (D-186): y = 0 probes are Chebyshev-occluded behind a wall
+    // (depth = 0.05), so behind-plane y = 1 probes must stay preserved whole.
+    const BEHIND_LIGHT: f32 = 0.8;
+    const BEHIND_SKY: f32 = 0.6;
+    let Some(occluded_samples) = sample(
+        |[_, y, _]| {
+            if y == 1 {
+                Probe {
+                    offset: [0., 0.4, 0.],
+                    ..lit(BEHIND_LIGHT, BEHIND_SKY)
+                }
+            } else {
+                Probe {
+                    depth: 0.05,
+                    ..lit(LIGHT, SKY)
+                }
+            }
+        },
+        &receivers,
+    ) else {
+        return;
+    };
+    for (sample, receiver) in occluded_samples.iter().zip(&receivers) {
+        assert!(
+            (sample.light - BEHIND_LIGHT).abs() <= 0.01 * BEHIND_LIGHT
+                && (sample.sky - BEHIND_SKY).abs() <= 0.01 * BEHIND_SKY
+                && (sample.share - 1.).abs() <= 1e-5,
+            "occluded y = 0 at {}: expected behind-plane ({BEHIND_LIGHT}, {BEHIND_SKY}, 1.0), got {sample:?}",
+            receiver.position
+        );
+    }
+}

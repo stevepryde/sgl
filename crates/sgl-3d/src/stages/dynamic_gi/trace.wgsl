@@ -22,13 +22,17 @@
 // shades as a back face, brings no light and shortens its depth to a fifth,
 // as Majercik et al. 2021 (section 4.1) and NVIDIA RTXGI's probe trace (ProbeTraceRGS,
 // practice only) treat back-face hits: the probe takes nothing from behind
-// the surface, and the receivers beyond it weigh the probe as occluded. One
-// difference from RTXGI: its ProbeBlendingCS skips back-face rays in the
-// radiance blend and takes |0.2 t| only as their distance, where here they
-// count black at their full cosine weight in the irradiance blend, which
-// darkens a probe that sees back faces rather than brightening it. The
-// fifth is the depth map's alone: the relocation takes such a hit at
-// Wicked's 0.9 (common.wgsl's ddgi_ray_keep_depth, #954).
+// the surface, and the receivers beyond it weigh the probe as occluded. As in
+// RTXGI's ProbeBlendingCS (practice only), `update_irradiance` skips back-face
+// rays in the radiance blend while still counting them as sky-occluding in
+// `sky_visibility` (D-59, D-197). A primary probe ray leaving the front side
+// of a single-sided surface the probe coincides with (a `t = 0` back-face tie,
+// where `-0.0 >= 0.0` while front-going rays hit `+0.0`) steps to the least
+// normal distance (`scene_ray_after(0.)`, 2^-126) and re-traces up to
+// `DDGI_MOST_COPLANAR_SKIPS` times (AR-12, D-197), keeping front-face hits at
+// `t = 0`, positive-distance backfaces (`t > 0`, genuinely behind a surface),
+// and adjacent walls intact. The fifth is the depth map's alone: the relocation takes
+// such a hit at Wicked's 0.9 (common.wgsl's ddgi_ray_keep_depth, #954).
 // Changed: each ray's random numbers are seeded by its probe and its index
 // among the probe's rays (ddgi_ray_seed), where Wicked seeds them by the
 // ray's place in the frame's list (`rng.init(DTid.xx, ...)`, 4323a33 47),
@@ -110,6 +114,12 @@ struct DdgiTraced {
  nearest:SceneRayWalks,
  visibility:SceneRayWalks,
 }
+// At most two `t = 0` coplanar single-sided backface escapes per primary probe
+// ray (enough for a quad diagonal seam or two-plane room edge; AR-12, D-197).
+// Any strictly positive backface distance (`t > 0`) means the probe's model-space
+// origin lies strictly behind the plane (so front-going rays have `t < 0` and
+// miss it) and is never skipped, preventing exterior sky leaks on unbacked shells.
+const DDGI_MOST_COPLANAR_SKIPS:u32=2u;
 // Ray `id` of the frame's rays, traced.
 fn ddgi_trace_ray(id:u32)->DdgiTraced {
  let entry=ddgi_unpack_ray_entry(textureLoad(ray_list,ddgi_ray_texel(id),0).xy);
@@ -133,17 +143,19 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
  }
  var ray=DdgiRay(direction,-1.,vec3(0.),false);
  var nearest=scene_ray_walks;
- // One `scene_trace` call site for both the probe ray (step 0) and its hit's
- // direct-light visibility ray (step 1), so the traversal and predicate are
- // inlined once.
+ // One `scene_trace` call site for both the primary probe ray (including up to
+ // DDGI_MOST_COPLANAR_SKIPS coplanar outgoing backface escapes) and its hit's
+ // direct-light visibility ray, so the traversal and predicate are inlined
+ // once (AR-12).
  var trace_ray=SceneRay(vec4(probe_pos,0.),vec4(direction,3.402823466e+38));
  var any_hit=false;
  var sides=SCENE_SIDES_BOTH;
- var steps=1u;
+ var primary=true;
+ var skips=0u;
  var plan:ProbeHitShaded;
- for (var step=0u;step<steps;step++) {
+ for (var step=0u;step<DDGI_MOST_COPLANAR_SKIPS+2u;step++) {
   let raw=scene_trace(trace_ray,SCENE_KINDS_ALL,any_hit,vec2(0u),sides,false);
-  if step==0u {
+  if primary {
    nearest=scene_ray_walks;
    if raw.intersection.x==0u {
     if !fixed {
@@ -154,34 +166,42 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
      }
      ray.radiance=miss;
     }
-   } else {
-    let hit=scene_decode_hit(raw,probe_pos,direction);
-    ray.depth=hit.distance;
-    let double_sided=(scene_material(hit.material_word).values.flags&MATERIAL_DOUBLE_SIDED)!=0u;
-    if !hit.front_face && !double_sided {
-     ray.depth*=DDGI_BACKFACE_DEPTH;
-     ray.backface=true;
-    } else {
-     if !hit.front_face {
-      // Pushed inwards, which helps keep light inside from leaking out.
-      ray.depth*=DDGI_WICKED_BACKFACE_DEPTH;
-     }
-     if !fixed {
-      let random=vec3(ddgi_rng_next_float(&rng),ddgi_rng_next_float(&rng),ddgi_rng_next_float(&rng));
-      plan=shade_probe_hit_plan(hit,-direction,random,ddgi_ray_cone_spread(ray_count));
-      if plan.needs_ray {
-       trace_ray=plan.ray;
-       any_hit=true;
-       sides=plan.sides;
-       steps=2u;
-      } else {
-       ray.radiance=max(vec3(0.),plan.base_color+probe_hit_light_finish(plan,true));
-      }
-     }
+    break;
+   }
+   let hit=scene_decode_hit(raw,probe_pos,direction);
+   let double_sided=(scene_material(hit.material_word).values.flags&MATERIAL_DOUBLE_SIDED)!=0u;
+   if !hit.front_face && !double_sided {
+    if skips<DDGI_MOST_COPLANAR_SKIPS && hit.distance<=0. {
+     skips+=1u;
+     trace_ray.origin.w=scene_ray_after(hit.distance);
+     continue;
     }
+    ray.depth=hit.distance*DDGI_BACKFACE_DEPTH;
+    ray.backface=true;
+    break;
+   }
+   ray.depth=hit.distance;
+   if !hit.front_face {
+    // Pushed inwards, which helps keep light inside from leaking out.
+    ray.depth*=DDGI_WICKED_BACKFACE_DEPTH;
+   }
+   if fixed {
+    break;
+   }
+   let random=vec3(ddgi_rng_next_float(&rng),ddgi_rng_next_float(&rng),ddgi_rng_next_float(&rng));
+   plan=shade_probe_hit_plan(hit,-direction,random,ddgi_ray_cone_spread(ray_count));
+   if plan.needs_ray {
+    trace_ray=plan.ray;
+    any_hit=true;
+    sides=plan.sides;
+    primary=false;
+   } else {
+    ray.radiance=max(vec3(0.),plan.base_color+probe_hit_light_finish(plan,true));
+    break;
    }
   } else {
    ray.radiance=max(vec3(0.),plan.base_color+probe_hit_light_finish(plan,raw.intersection.x==0u));
+   break;
   }
  }
  let visibility=SceneRayWalks(scene_ray_walks.queries-nearest.queries,scene_ray_walks.visits-nearest.visits,scene_ray_walks.exhausted-nearest.exhausted);

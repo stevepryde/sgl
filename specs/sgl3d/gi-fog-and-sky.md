@@ -308,7 +308,7 @@ volume or its cubes in a region leaves that region uncovered. Under
 [D-188](../decisions.md)), the irradiance volume sits beneath dynamic GI:
 active dynamic GI cascades take share `s_gi = gi.share`, the irradiance volume
 takes `s_field = (1 - s_gi) * field.share` (so receivers outside cascades or in
-rock-occluded cells with `taken == 0` hand over to the volume rather than open
+rock-occluded cells with `gi.share == 0` hand over to the volume rather than open
 sky), and the remaining `fallback = (1 - s_gi) * (1 - field.share)` falls back
 to `frame_ambient` (and a moving instance's ambient cube). Within active GI,
 diffuse irradiance is floored at `floor_light = field.light * field.share`
@@ -504,16 +504,29 @@ sides of every triangle, which the hardware path replaces
 underneath as Wicked's `ddgi_raytraceCS_rtapi` replaces its software
 trace ([Hardware ray tracing](../sgl3d-architecture.md#designs-that-span-stages)). A single-sided
 material met from behind (the inside of closed geometry, or the outside
-of a shell built to be seen from within) brings no light and shortens
-the ray's depth to a fifth, as Majercik et al. 2021 and RTXGI's probe
+of a shell built to be seen from within) brings no light, is skipped in the
+irradiance radiance blend while still occluding sky visibility (as RTXGI's
+`ProbeBlendingCS` skips back-face rays in radiance; practice only), and
+shortens the ray's depth to a fifth, as Majercik et al. 2021 and RTXGI's probe
 trace (practice only) treat back faces, so the probe takes nothing from
-behind the surface and receivers beyond it weigh the probe as occluded;
+behind the surface and receivers beyond it weigh the probe as occluded; a
+primary probe ray leaving the front side of a surface the probe sits on (an
+exact `t = 0` single-sided back-face tie, where `-0.0 >= 0.0` while front-going
+rays also hit `+0.0`) steps to `2^-126` (`scene_ray_after`)
+and re-traces up to twice (`DDGI_MOST_COPLANAR_SKIPS`, AR-12) while keeping
+front-face hits at `t = 0`, strictly positive back-face distances (`t > 0`,
+where the probe lies behind an unbacked shell), and adjacent walls intact
+([D-197](../decisions.md));
 a double-sided material's back face is a surface, shaded, its depth
 pushed in to 0.9 as Wicked pushes it. The fifth is the depth map's
 alone: the relocation takes a back face of either kind at Wicked's 0.9
 of its distance (`ddgi_ray_keep_depth`), as RTXGI's relocation restores
 the distance its trace shortens, so a back face pushes a probe only from
-within Wicked's keep distance (G-8, #954). A hit is shaded through
+within Wicked's keep distance, scaling the first turn's relocation push by
+`4 / max(ray_count, 16)` so coplanar probes clear `DDGI_KEEP_DISTANCE` in one
+turn without overshooting before settling at `0.01` a turn, and re-seeding
+irradiance and depth estimators whenever an unblended or inactive probe wakes
+(G-5, G-8, #954, #1084). A hit is shaded through
 `shade_ray_hit` for its diffuse
 radiance alone, as the fourth shadow receiver kind, the probe hit: its
 direct light is one light drawn from the frame's directional lights and
@@ -630,10 +643,12 @@ its cell's others, as a receiver within the cell does
 ([D-108](../decisions.md)). Probes strictly behind the receiver's geometric
 tangent plane (`dot(probe_pos - position, plane_normal) < 0`) fade smoothly
 over `0.15` of the cascade's least spacing down to `2^-15` whenever open
-front-side probes carry a share of the cell, dropping below-deck probes on
+front-side probes carry a pre-trilinear share of the cell (so receivers on a
+lattice plane still suppress behind-plane relocated probes despite the `0.001`
+trilinear floor), dropping below-deck probes on
 thin elevated structures under the `10^-5` fetch threshold while preserving
 behind-receiver room probes whole when front-side probes lie occluded beyond
-a nearby wall or inactive ([D-186](../decisions.md)). Each probe is classified,
+a nearby wall or inactive ([D-186](../decisions.md), [D-197](../decisions.md)). Each probe is classified,
 as RTXGI classifies its probes (practice only): one more than a quarter
 of whose fixed rays meet single-sided surfaces from behind, inside
 geometry or beyond a wall, is inactive, weighs nothing in the sample and

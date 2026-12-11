@@ -1544,7 +1544,7 @@ fn a_back_face_beyond_wickeds_reach_moves_no_probe() {
 // spread evenly over the sphere are n / 4π a steradian, so the cap's rays
 // push by n/2 ∫ from c to 1 of ((KEEP + 0.01) x - 0.9 d) dx
 // = n/2 ((KEEP + 0.01)(1 - c²)/2 - 0.9 d (1 - c)), of which the first turn's
-// offset takes 0.01 (G-8). The plate's back 0.3 m (0.15 spacings) from
+// offset takes 4 / max(n, 16) (G-8, D-197). The plate's back 0.3 m (0.15 spacings) from
 // probe 0 and 0.25 m to each side holds that cap (0.17 m to each side at
 // c = 0.871) and fills 0.13 of the probe's sphere, so the probe stays
 // active (G-9). The tolerance of a tenth is for the quadrature of the 16
@@ -1587,7 +1587,7 @@ fn a_back_face_within_wickeds_reach_pushes_its_probe_as_wickeds_does() {
             let cap = 0.9 * distance / (KEEP + 0.01);
             let push = rays as f32 / 2.
                 * ((KEEP + 0.01) * (1. - cap * cap) / 2. - 0.9 * distance * (1. - cap));
-            let expected = 0.01 * push;
+            let expected = (4. / rays.max(16) as f32) * push;
             assert!(
                 close(-offset.x, expected, 0.1 * expected),
                 "pushed {offset:?}, expected {expected} along -X"
@@ -4025,4 +4025,265 @@ fn irradiance_volume_edits_wake_a_converged_dynamic_gi_volume() {
         !renderer.test_dynamic_gi().test_paused(&device, &queue, 0),
         "write_irradiance_cells must wake converged DDGI"
     );
+}
+
+// A lit room whose floor (y = 0.0) and ceiling (y = 2.25) lie bit-exact on
+// DDGI probe planes, backed by 0.24 m outer slabs. Coplanar outgoing primary
+// rays escape the single-sided backfaces (D-197) while inward front-face hits
+// at t = 0 push Turn-1 relocation inward (G-8), keeping ceiling and floor
+// probes active with zero backfaces and preventing transient black discs under
+// lattice points and bias-centered sample positions across frames 1..=10.
+#[test]
+fn coplanar_probes_on_a_backed_surface_relocate_and_light_without_dark_discs() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let bake_box = |mut asset: crate::asset::Asset, min: Vec3, max: Vec3| {
+        for vertex in &mut asset.meshes[0].vertices {
+            let t = Vec3::from(vertex.position) + Vec3::splat(0.5);
+            vertex.position = (min + (max - min) * t).to_array();
+        }
+        asset
+    };
+    let mut scene = Scene::new(&device, &queue);
+    // Inward-facing single-sided room [-3..3, 0..2.25, -3..3] with authored
+    // world-space vertices under Mat4::IDENTITY so y = 0 and y = 2.25 are
+    // exact t == 0 model-space planes, matching compiled level geometry.
+    let mut room = bake_box(
+        inward(test_support::cube()),
+        Vec3::new(-3., 0., -3.),
+        Vec3::new(3., 2.25, 3.),
+    );
+    room.materials[0].base = [0.7, 0.7, 0.7, 1.];
+    room.materials[0].metallic = 0.;
+    room.materials[0].roughness = 1.;
+    add_static(&device, &queue, &mut scene, room, Mat4::IDENTITY);
+    // 0.24 m dark outer backing shell wrapping the room (roof at y = 2.49,
+    // underside at y = -0.24, outer walls at +-3.24) so any probe pushed
+    // behind the ceiling or floor is trapped inside the dark backing cavity.
+    let mut shell = bake_box(
+        test_support::cube(),
+        Vec3::new(-3.24, -0.24, -3.24),
+        Vec3::new(3.24, 2.49, 3.24),
+    );
+    shell.materials[0].base = [0., 0., 0., 1.];
+    shell.materials[0].metallic = 0.;
+    shell.materials[0].roughness = 1.;
+    shell.materials[0].double_sided = false;
+    add_static(&device, &queue, &mut scene, shell, Mat4::IDENTITY);
+    scene
+        .add_light(
+            &device,
+            &queue,
+            crate::Light {
+                position: Vec3::new(0., 1.125, 0.),
+                intensity: 40.,
+                range: 20.,
+                casts_shadow: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let volume = DynamicGiVolume {
+        origin: Vec3::new(-1.5, -0.75, -1.5),
+        spacing: Vec3::splat(0.75),
+        probes: [5, 6, 5],
+    };
+    scene.set_dynamic_gi_volumes(&device, &[volume]).unwrap();
+
+    let input = input(Vec3::new(0., 1.125, 0.5));
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+
+    let view = Vec3::new(0.6, -0.5, 0.6).normalize();
+    let view_xz = Vec3::new(view.x, 0., view.z);
+    let midpoints = [
+        Vec3::new(-0.375, 2.25, -0.375),
+        Vec3::new(0.375, 2.25, -0.375),
+        Vec3::new(-0.375, 2.25, 0.375),
+        Vec3::new(0.375, 2.25, 0.375),
+    ];
+    let lattice_points = [
+        Vec3::new(0., 2.25, 0.),
+        Vec3::new(0.75, 2.25, 0.),
+        Vec3::new(-0.75, 2.25, 0.),
+        Vec3::new(0., 2.25, 0.75),
+        Vec3::new(0., 2.25, -0.75),
+    ];
+    let mut queries = Vec::new();
+    for p in midpoints {
+        queries.push((p, Vec3::NEG_Y, view));
+    }
+    for p in lattice_points {
+        queries.push((p, Vec3::NEG_Y, view));
+        // Bias-centered position whose visibility point lands under the lattice point.
+        queries.push((p - 0.135 * view_xz, Vec3::NEG_Y, view));
+    }
+
+    let [nx, ny, _] = volume.probes;
+    let probe_index = |i: u32, j: u32, k: u32| (k * nx * ny + j * nx + i) as usize;
+
+    for frame in 1..=10 {
+        render(
+            &device,
+            &queue,
+            &mut renderer,
+            &mut scene,
+            &input,
+            &settings,
+            1,
+        );
+        let offsets = renderer.test_dynamic_gi().test_offsets(&device, &queue, 0);
+        let state = renderer.test_dynamic_gi().test_state(&device, &queue, 0);
+        let probe_states = state
+            .iter()
+            .find(|(name, _)| *name == "probe states")
+            .expect("probe states")
+            .1
+            .as_slice();
+        for k in 1..=3 {
+            for i in 1..=3 {
+                for (label, j, expected_sign) in [("floor", 1u32, 1f32), ("ceiling", 4u32, -1f32)] {
+                    let idx = probe_index(i, j, k);
+                    let words = &probe_states[idx * 4..(idx + 1) * 4];
+                    let blended = words[1] >> 16 != 0;
+                    let backfaces = f32::from_bits(words[2]);
+                    let surfaced = (words[3] >> 24) & 1 != 0;
+                    let lights = if blended && backfaces <= 0.25 {
+                        if surfaced { 1.0 } else { 0.5 }
+                    } else {
+                        0.0
+                    };
+                    let offset_y = offsets[idx][1];
+                    assert_eq!(
+                        lights, 1.0,
+                        "frame {frame} {label} probe ({i},{j},{k}): lights={lights}, backfaces={backfaces}, surfaced={surfaced}, blended={blended}"
+                    );
+                    assert_eq!(
+                        backfaces, 0.0,
+                        "frame {frame} {label} probe ({i},{j},{k}): expected 0 backfaces, got {backfaces}"
+                    );
+                    if expected_sign < 0. {
+                        assert!(
+                            offset_y < -0.08,
+                            "frame {frame} ceiling probe ({i},{j},{k}): expected offset.y < -0.08, got {offset_y}"
+                        );
+                    } else {
+                        assert!(
+                            offset_y > 0.08,
+                            "frame {frame} floor probe ({i},{j},{k}): expected offset.y > 0.08, got {offset_y}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let answers = irradiance_seen(&device, &queue, &renderer, &queries, Receiver::Static);
+        let midpoint_min = answers[..midpoints.len()]
+            .iter()
+            .map(|a| {
+                assert!(
+                    (a[3] - 1.).abs() <= 1e-4,
+                    "frame {frame} midpoint share {}",
+                    a[3]
+                );
+                a[0].min(a[1]).min(a[2])
+            })
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            midpoint_min > 0.1,
+            "frame {frame}: ceiling midpoint irradiance too dark ({midpoint_min})"
+        );
+        for (idx, answer) in answers[midpoints.len()..].iter().enumerate() {
+            let pos = queries[midpoints.len() + idx].0;
+            let light = answer[0].min(answer[1]).min(answer[2]);
+            assert!(
+                (answer[3] - 1.).abs() <= 1e-4 && light >= 0.70 * midpoint_min,
+                "frame {frame} ceiling sample at {pos}: light={light}, share={}, midpoint_min={midpoint_min} (ratio {:.3})",
+                answer[3],
+                light / midpoint_min
+            );
+        }
+    }
+
+    // Wall-adjacent ceiling-coplanar and unbacked-shell FMA guard: in an unlit
+    // sealed single-sided room whose vertical walls sit only 1 mm (`x = +-1.501`)
+    // beyond the ceiling-plane probes at `x = +-1.500` under a bright exterior
+    // sky, verify zero exterior sky leak both for exact `t == 0` authored
+    // vertices (`Mat4::IDENTITY`) and for non-power-of-two `scale.y = 2.25`
+    // (`1 / 2.25` FMA rounding +1 ULP behind the unbacked ceiling).
+    for identity_vertices in [true, false] {
+        let mut dark_scene = Scene::new(&device, &queue);
+        let bright_sky = uniform_environment(&device, &queue, &mut dark_scene, [10., 10., 10.]);
+        let mut sealed = inward(test_support::cube());
+        sealed.materials[0].base = [0., 0., 0., 1.];
+        sealed.materials[0].metallic = 0.;
+        sealed.materials[0].roughness = 1.;
+        if identity_vertices {
+            sealed = bake_box(
+                sealed,
+                Vec3::new(-1.501, 0., -1.501),
+                Vec3::new(1.501, 2.25, 1.501),
+            );
+            add_static(&device, &queue, &mut dark_scene, sealed, Mat4::IDENTITY);
+        } else {
+            add_static(
+                &device,
+                &queue,
+                &mut dark_scene,
+                sealed,
+                Mat4::from_translation(Vec3::new(0., 1.125, 0.))
+                    * Mat4::from_scale(Vec3::new(3.002, 2.25, 3.002)),
+            );
+        }
+        dark_scene
+            .set_dynamic_gi_volumes(
+                &device,
+                &[DynamicGiVolume {
+                    // Keep y = 2.25 bit-exact on the ceiling and x = +-1.500 only
+                    // 1 mm inside the x = +-1.501 walls, while offsetting z off the
+                    // cube's x = z triangle-diagonal edge so the oracle measures
+                    // coplanar t = 0 handling rather than Möller-Trumbore diagonal
+                    // edge tie-breaking on an unbacked zero-thickness quad.
+                    origin: Vec3::new(-2.25, 0., -2.10),
+                    spacing: Vec3::splat(0.75),
+                    probes: [7, 4, 7],
+                }],
+            )
+            .unwrap();
+        let eye = Vec3::new(0., 1.125, 0.5);
+        let mut dark_input = self::input(eye);
+        dark_input.environment = crate::FrameEnvironment::Map(bright_sky);
+        let mut dark_renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+        render(
+            &device,
+            &queue,
+            &mut dark_renderer,
+            &mut dark_scene,
+            &dark_input,
+            &settings,
+            2,
+        );
+        let corner_points = [
+            Vec3::new(0., 2.25, 0.15),
+            Vec3::new(1.45, 2.25, 0.15),
+            Vec3::new(1.45, 2.25, 0.90),
+        ];
+        let corner_queries = corner_points.map(|pos| (pos, Vec3::NEG_Y, (eye - pos).normalize()));
+        let sealed_light = irradiance_seen(
+            &device,
+            &queue,
+            &dark_renderer,
+            &corner_queries,
+            Receiver::Static,
+        );
+        for (idx, sample) in sealed_light.iter().enumerate() {
+            let peak = sample[0].max(sample[1]).max(sample[2]);
+            assert!(
+                peak <= 1e-4 && (sample[3] - 1.).abs() <= 1e-4,
+                "identity={identity_vertices} ceiling-wall corner query {idx} leaked exterior sky: {sample:?}"
+            );
+        }
+    }
 }

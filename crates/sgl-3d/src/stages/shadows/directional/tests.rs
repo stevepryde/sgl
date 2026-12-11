@@ -2788,12 +2788,11 @@ fn plane_mesh(through: Vec3, normal: Vec3, half: f32) -> (CpuMesh, Vec3, Vec3) {
 // to self-shadow whenever sin θ < k / β_n (vis ≈ 0.93 on flat ground, 0.75-0.80
 // on 45°-heading slopes in High, and < 0.50 in Low).
 // Under Filament's sin(θ)-scaled normal offset along N with Bevy's unchanged
-// DIRECTIONAL_SHADOW_NORMAL_BIAS = 1.8 * sqrt(2) ≈ 2.5456, 2×2 PCF (k ≤ 1.414),
-// PCSS with receiver-plane depth bias, and axis-aligned Castaño '13 (k ≤ 2.5)
-// stay > 0.999 everywhere; only Castaño '13's 1-3 extreme 45° diagonal corner
-// texels (k ∈ [2.83, 3.54] > 2.5456, combined weight ≤ 2.25 / 144) can dip in
-// coarse cascades on 45°-heading slopes, keeping visibility > 1 - 2.25/144
-// (0.984375).
+// DIRECTIONAL_SHADOW_NORMAL_BIAS = 1.8 * sqrt(2) ≈ 2.5456, 2×2 PCF (k ≤ 1.414)
+// and PCSS with receiver-plane depth bias stay > 0.999 everywhere; Castaño '13's
+// 6-texel footprint reaches 2 + s ≤ 3.0 texels per axis (asymptotic tail ≤ 3.85/144
+// on 45° diagonals and ≤ 0.4544/12 axis-aligned), and at these 67°/74° camera
+// cascades β_d / (T tan θ) ≥ 0.21 keeps visibility > 1 - 2.25/144 (0.984375).
 #[test]
 fn coarse_cascades_do_not_self_shadow_sunlit_planes() {
     let depths = [8f32, 24., 55., 115.];
@@ -2973,14 +2972,15 @@ fn coarse_cascades_do_not_self_shadow_sunlit_planes() {
                         &statement,
                     );
                     for (cascade, (&depth, &min_vis)) in depths.iter().zip(&observed).enumerate() {
-                        // Castaño '13 (5×5 Gaussian) reaches up to (2 + s) texels
+                        // Castaño '13 (5×5 Gaussian) reaches up to (2 + s) ≤ 3.0 texels
                         // axis-aligned (weight (1 - s)/12) and (2 + s) * sqrt(2)
-                        // diagonally (weight ≤ 2.25/144 beyond β_n = 1.8 * sqrt(2)).
+                        // diagonally (asymptotic tail ≤ 3.85/144; at these 67°/74°
+                        // camera cascades β_d / (T tan θ) ≥ 0.21 holds ≤ 2.25/144).
                         // Low/Camera (2×2 PCF), High/SoftOn (PCSS), and High flat-floor
                         // Castaño '13 stay > 0.999 everywhere; coarse Castaño '13
                         // fringe taps (High 45° cascades 2-3, Low/Capture) stay above
-                        // the analytical fringe bound 1 - 2.25/144 (0.984375), vs
-                        // < 0.50-0.93 under orthogonal normal projection.
+                        // 1 - 2.25/144 (0.984375), vs < 0.50-0.93 under orthogonal
+                        // normal projection.
                         let is_low_capture = mode_name == "Low" && is_castano_5x5;
                         let floor_vis =
                             if is_low_capture || (is_tilted && is_castano_5x5 && cascade >= 2) {

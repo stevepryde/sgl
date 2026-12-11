@@ -80,11 +80,13 @@
 // plane (cosine 0), and a probe at the receiver's visibility point is seen
 // without the depth lookup, which has no direction to take: Wicked's and
 // RTXGI's normalize a zero vector there.
-// Changed, SGL3D's own (D-178, D-186): every probe's weight is found before
-// any irradiance is fetched, probes strictly behind the receiver's geometric
-// tangent plane fade smoothly over DDGI_BACK_PLANE_TOLERANCE of the least
-// spacing to DDGI_BACK_PLANE_FLOOR whenever visible front-side probes exist
-// in the cell (preserving behind-receiver room probes when front-side probes
+// Changed, SGL3D's own (D-178, D-186, D-197): every probe's weight is found
+// before any irradiance is fetched, probes strictly behind the receiver's
+// geometric tangent plane fade smoothly over DDGI_BACK_PLANE_TOLERANCE of the
+// least spacing to DDGI_BACK_PLANE_FLOOR whenever visible front-side probes
+// carry a pre-trilinear share of the cell (so receivers on a lattice plane
+// still suppress behind-plane relocated probes despite the 0.001 trilinear
+// floor, while preserving behind-receiver room probes when front-side probes
 // are wall-occluded or inactive), and a probe carrying no more than
 // DDGI_LEAST_PROBE_SHARE of its cell's weight fetches none and leaves the
 // mean to the rest, where Wicked's and RTXGI's fetch every probe's. Sky
@@ -290,14 +292,14 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
   if weight<DDGI_WEIGHT_CRUSH_THRESHOLD {
    weight*=weight*weight/(DDGI_WEIGHT_CRUSH_THRESHOLD*DDGI_WEIGHT_CRUSH_THRESHOLD);
   }
-  weight*=trilinear.x*trilinear.y*trilinear.z;
   let plane_t=smoothstep(-DDGI_BACK_PLANE_TOLERANCE*min_spacing,0.,dot(to_probe,plane_normal));
   let plane_share=plane_t*plane_t;
+  total_raw+=weight;
+  front_raw+=weight*plane_share;
+  weight*=trilinear.x*trilinear.y*trilinear.z;
   weights[i]=weight;
   plane_shares[i]=plane_share;
   visibilities[i]=raw_visibility;
-  total_raw+=weight;
-  front_raw+=weight*plane_share;
  }
  var total=0.;
  if total_raw>0. {

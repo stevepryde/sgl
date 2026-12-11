@@ -13,12 +13,19 @@
 // DDGI_COLOR_BORDER_OFFSETS), MIT (src/LICENSE-wicked.txt). Not taken: the
 // voxel grid's nudge in relocation (195–204), as SGL3D has no voxel grid,
 // and the colour map's BC6H compression (248), as the sample reads what the
-// blend writes. Changed: a probe not yet blended starts its estimator,
-// depth and offset afresh, where Wicked starts every probe on its first
-// frame; each map's history is the stage's buffers, which the blend writes
-// on into the probe texture. Changed (#954): the relocation takes a
-// single-sided back face at Wicked's 0.9 of its distance, not the fifth
-// its ray holds for the depth map (ddgi_ray_keep_depth). Changed (#713,
+// blend writes. Changed (G-5, D-197): a probe not yet blended or waking from
+// inactive starts its irradiance estimator (with vbbr = 1 on observed texels,
+// and re-seeding vbbr == 0 texels on their first non-backface observation) and
+// depth moments afresh, where Wicked starts every probe on its first frame;
+// each map's history is the stage's buffers, which the blend writes on into
+// the probe texture. Changed (D-197): `update_irradiance` skips single-sided
+// back-face rays in radiance accumulation (matching NVIDIA RTXGI
+// `ProbeBlendingCS.hlsl`, practice only) while still counting them as
+// sky-occluding in `sky_visibility` (D-59). Changed (#954, D-197): the
+// relocation takes a single-sided back face at Wicked's 0.9 of its distance,
+// not the fifth its ray holds for the depth map (ddgi_ray_keep_depth), and
+// scales the first turn's relocation push (`!probe.blended`) by
+// `4 / max(ray_count, 16)` before settling at 0.01 a turn (G-8). Changed (#713,
 // RD-2): with only four rays a
 // dormant probe can leave most depth texels unobserved. Such a texel keeps
 // its depth and irradiance history without advancing its estimator; a fresh
@@ -266,11 +273,13 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
  }
  let probe_coord=ddgi_probe_coord(probe_index,volume.probes);
  let probe=ddgi_unpack_probe(probe_states[probe_index]);
+ let had_light=probe.blended && ddgi_probe_active(probe);
  // The 6×6 lanes that blend a texel; the 28 about them load rays into the
  // cache and copy the border, but walk none.
  let interior=all(thread.xy<vec2(DDGI_COLOR_RESOLUTION));
  let texel_direction=ddgi_decode_oct(((vec2<f32>(thread.xy)+.5)/f32(DDGI_COLOR_RESOLUTION))*2.-1.);
  var result=vec3(0.);
+ var irradiance_weight=0.;
  var total_weight=0.;
  // The weight of the rays that met nothing.
  var sky_weight=0.;
@@ -288,7 +297,10 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
     let ray=irradiance_cache[r];
     let weight=saturate(dot(texel_direction,ray.direction));
     if weight>DDGI_WEIGHT_EPSILON {
-     result+=ray.radiance*weight;
+     if !ray.backface {
+      result+=ray.radiance*weight;
+      irradiance_weight+=weight;
+     }
      total_weight+=weight;
      sky_weight+=select(weight,0.,ddgi_ray_hit(ray));
     }
@@ -298,20 +310,27 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
   remaining_rays-=num_rays;
   offset+=num_rays;
  }
- if total_weight>DDGI_WEIGHT_EPSILON {
-  result/=total_weight;
+ if irradiance_weight>DDGI_WEIGHT_EPSILON {
+  result/=irradiance_weight;
  }
  if interior {
   let index=probe_index*DDGI_COLOR_RESOLUTION*DDGI_COLOR_RESOLUTION+thread.x+thread.y*DDGI_COLOR_RESOLUTION;
   var data=ddgi_load_variance(index);
   if !probe.blended {
-   data=DdgiVariance(result,result,0.,vec3(0.),1.,1.);
+   data=DdgiVariance(vec3(0.),vec3(0.),0.,vec3(0.),1.,1.);
   }
-  let previous_mean=data.mean;
+  var previous_mean=data.mean;
   if total_weight>DDGI_WEIGHT_EPSILON {
-   let sky=sky_weight/total_weight;
-   data.sky_visibility=select(sky,mix(data.sky_visibility,sky,DDGI_DEPTH_BLEND),probe.blended);
-   multiscale_mean_estimator(result,&data,DDGI_BLEND_SPEED);
+   let sky=sky_weight/max(total_weight,DDGI_WEIGHT_EPSILON);
+   data.sky_visibility=select(sky,mix(data.sky_visibility,sky,DDGI_DEPTH_BLEND),had_light);
+  }
+  if irradiance_weight>DDGI_WEIGHT_EPSILON {
+   if !had_light || data.vbbr<=0. {
+    data=DdgiVariance(result,result,1.,vec3(0.),1.,data.sky_visibility);
+    previous_mean=result;
+   } else {
+    multiscale_mean_estimator(result,&data,DDGI_BLEND_SPEED);
+   }
   }
   ddgi_store_variance(index,data);
   // RTXGI's coefficient of variation of the texel (ProbeBlendingCS.hlsl
@@ -320,7 +339,7 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
   let spread=dot(ddgi_luminance_weights(),(result-previous_mean)*(result-data.mean));
   let luminance=dot(ddgi_luminance_weights(),data.mean);
   var variation=0.;
-  if total_weight>DDGI_WEIGHT_EPSILON && luminance>1./1024. {
+  if irradiance_weight>DDGI_WEIGHT_EPSILON && luminance>1./1024. {
    variation=sqrt(max(spread,0.))/luminance;
   }
   atomicAdd(&probe_variability,u32(min(variation,DDGI_MOST_VARIABILITY)*DDGI_VARIABILITY_UNIT));
@@ -446,6 +465,7 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
  }
  let probe_coord=ddgi_probe_coord(probe_index,volume.probes);
  let probe=ddgi_unpack_probe(probe_states[probe_index]);
+ let had_light=probe.blended && ddgi_probe_active(probe);
  let max_distance=volume.max_distance;
  let probe_limit=volume.spacing*.5;
  var probe_offset_new=vec3(0.);
@@ -500,7 +520,7 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
  }
  let history=probe_index*DDGI_DEPTH_RESOLUTION*DDGI_DEPTH_RESOLUTION+thread.x+thread.y*DDGI_DEPTH_RESOLUTION;
  if total_weight>DDGI_WEIGHT_EPSILON {
-  if probe.blended {
+  if had_light {
    result=mix(unpack2x16float(depth_history[history]),result,DDGI_DEPTH_BLEND);
   }
  } else if probe.blended {
@@ -527,13 +547,13 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
   textureStore(probes_out,copy_coord+border.zw,vec4(shared_depths[source],0.,1.));
  }
  if group_index==0u {
-  var probe_offset=probe.offset*probe_limit;
+  var probe_offset:vec3<f32>;
   if !probe.blended {
-   probe_offset=vec3(0.);
+   probe_offset=probe_offset_new*(4./f32(max(ray_count,16u)));
+  } else {
+   probe_offset=mix(probe.offset*probe_limit,probe_offset_new,.01);
   }
-  probe_offset=mix(probe_offset,probe_offset_new,.01);
-  probe_offset=clamp(probe_offset,-probe_limit,probe_limit);
-  probe_offset/=probe_limit;
+  probe_offset=clamp(probe_offset,-probe_limit,probe_limit)/probe_limit;
   var blended=probe;
   blended.offset=probe_offset;
   // Its class: on its first turn from the share of its rays that met back

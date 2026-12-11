@@ -83,18 +83,6 @@ fn scene_hardware_exhausted(steps:u32)->bool {
 const SCENE_HARDWARE_COMMITTED:u32=1u;
 const SCENE_HARDWARE_ACCEPTED:u32=2u;
 
-// The bits of the least normal f32, 2^-126.
-const SCENE_LEAST_NORMAL_BITS:u32=0x00800000u;
-// The interval start that steps past a hit at nonnegative distance `t`:
-// the next f32 above it, since an absolute step rounds back to the same
-// distance far from the origin and repeats the hit; at least the least
-// normal f32, since a GPU may flush a subnormal start to zero. Above
-// f32::MAX it is infinite, past every interval's end.
-fn scene_hardware_after(t:f32)->f32 {
- let bits=select(bitcast<u32>(t),0u,t<=0.);
- return bitcast<f32>(max(bits+1u,SCENE_LEAST_NORMAL_BITS));
-}
-
 // Whether the shared predicate accepts the committed hit `hit` of a ray
 // leaving `receiver`, accepting `sides`, over its whole interval, whose end
 // `open_end` excludes. The side comes from the triangle's winding in its
@@ -127,7 +115,7 @@ fn scene_hardware_accepts(ray:SceneRay,hit:RawSceneHit,receiver:vec2<u32>,sides:
 // under the candidate form; opaque geometry yields none), and a rejected
 // hit re-traces:
 // the ray keeps its origin and direction and its interval starts past the
-// rejected distance (scene_hardware_after), so the start rises strictly
+// rejected distance (scene_ray_after), so the start rises strictly
 // and the ray ends once it passes the interval's end. A triangle at
 // exactly a rejected one's distance is skipped, since one opaque query
 // cannot list ties. A visibility ray (`any_hit`) asks for any hit first:
@@ -154,7 +142,7 @@ fn scene_hardware_trace(ray:SceneRay,mask:u32,any_hit:bool,receiver:vec2<u32>,si
   if first_hit {
    first_hit=false;
   } else {
-   t_min=scene_hardware_after(hit.coords.x);
+   t_min=scene_ray_after(hit.coords.x);
   }
  }
  return accepted;
