@@ -21,10 +21,10 @@ struct Params {
 /// What a frame keeps of each pixel, in the formats its two targets take
 /// (`Kept` in temporal.wgsl): the accumulated visibility and bent normal in
 /// one ambient visibility word (`R32Uint`), which is also the stage's
-/// output, and the packed `(view_depth_bits, anti_lag_chart)` pair
-/// (`Rg32Uint`). Twelve bytes a pixel (24 B/px for the pair).
+/// output, and the view depth with the anti-lag statistics in another
+/// (`pack_depth_chart`). Eight bytes a pixel (16 B/px for the pair).
 const VISIBILITY_FORMAT: wgpu::TextureFormat = AMBIENT_VISIBILITY_FORMAT;
-const DEPTH_CHART_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
+const DEPTH_CHART_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 /// One half of the history pair.
 struct History {
     visibility: wgpu::TextureView,
@@ -36,7 +36,7 @@ struct Targets {
     /// The half the last encoded frame wrote.
     current: usize,
 }
-static TEMPORAL_MODULE: crate::shading::Module = crate::shading::Module {
+pub(super) static TEMPORAL_MODULE: crate::shading::Module = crate::shading::Module {
     name: "ao_temporal",
     source: sgl_post_fx::embed_wgsl!("temporal.wgsl"),
     deps: &[
@@ -60,6 +60,8 @@ pub(super) struct Temporal {
     groups: [CachedGroup; 2],
     fused_groups: [CachedGroup; 2],
     params: wgpu::Buffer,
+    /// The stage's `point_sampler`, which gathers the history's footprint.
+    point_sampler: wgpu::Sampler,
     targets: Option<Targets>,
     /// The run, quality and radius of the last finished frame's
     /// accumulation; another quality or radius restarts it.
@@ -102,12 +104,16 @@ impl Temporal {
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub fn new(creator: &Creator<'_>) -> Creation<Self> {
-        Self::new_for(creator, None)
+        Self::new_for(creator, super::point_sampler(creator.device()), None)
     }
 
     /// Creates temporal accumulation, compiling only `initial_checkerboard` when
     /// specified (or both variants when `None`, e.g. in unit tests).
-    pub fn new_for(creator: &Creator<'_>, initial_checkerboard: Option<bool>) -> Creation<Self> {
+    pub fn new_for(
+        creator: &Creator<'_>,
+        point_sampler: wgpu::Sampler,
+        initial_checkerboard: Option<bool>,
+    ) -> Creation<Self> {
         let device = creator.device();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("AO temporal accumulation"),
@@ -208,6 +214,12 @@ impl Temporal {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -262,6 +274,7 @@ impl Temporal {
                     pipeline_layout,
                     fused_pipelines,
                     params,
+                    point_sampler,
                     targets: None,
                     history: Kept::default(),
                 })
@@ -274,6 +287,7 @@ impl Temporal {
                 pipeline_layout,
                 fused_pipelines,
                 params,
+                point_sampler,
                 targets: None,
                 history: Kept::default(),
             })
@@ -487,6 +501,7 @@ impl Temporal {
                 super::texture_entry(6, &kept.visibility),
                 super::texture_entry(7, &kept.depth_chart),
                 super::texture_entry(8, bent),
+                (9, wgpu::BindingResource::Sampler(&self.point_sampler)),
             ],
         );
         let workgroups = if fused {

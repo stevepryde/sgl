@@ -1,4 +1,4 @@
-//! Current-frame FP32 XeGTAO scalar visibility. See ambient_occlusion/README.md.
+//! Current-frame XeGTAO visibility and bent normals. See ambient_occlusion/README.md.
 mod temporal;
 use crate::view::compile::{Compiled, Compiler, Creation, Creator};
 use crate::{
@@ -61,6 +61,31 @@ const MOST_SLICES: u32 = 9;
 const MOST_STEPS: u32 = 3;
 /// The working depth's mips: XeGTAO_PrefilterDepths16x16's five.
 const DEPTH_MIPS: usize = 5;
+/// The working depth pyramid's format: upstream's `R16Float`, where the
+/// device stores to it (`graphics_device::features`), else core WebGPU's
+/// `R32Float` (`XE_GTAO_FP32_DEPTHS`). The depths are clamped to the
+/// largest half float either way.
+fn depth_format(device: &wgpu::Device) -> wgpu::TextureFormat {
+    if device
+        .features()
+        .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+    {
+        wgpu::TextureFormat::R16Float
+    } else {
+        wgpu::TextureFormat::R32Float
+    }
+}
+/// The scale that lifts a pixel off its own stored depth (`DEPTH_BIAS` in
+/// ambient_occlusion.wgsl): XeGTAO.hlsli 279-284's for each depth format.
+/// The FP32 scale is under half a step of a half float, whose rounding it
+/// would leave as self-occlusion.
+fn depth_bias(depth_format: wgpu::TextureFormat) -> f64 {
+    if depth_format == wgpu::TextureFormat::R16Float {
+        0.9992
+    } else {
+        0.99999
+    }
+}
 /// The Hilbert curve's tile, texels across (`XE_HILBERT_WIDTH`), over which
 /// the main pass's noise repeats.
 pub(crate) const HILBERT_WIDTH: u32 = 64;
@@ -108,6 +133,8 @@ pub(crate) struct AmbientOcclusion {
     prefilter: wgpu::ComputePipeline,
     prefilter_mip4: wgpu::ComputePipeline,
     module: wgpu::ShaderModule,
+    /// The pyramid's format, which `module` stores to (`depth_format`).
+    depth_format: wgpu::TextureFormat,
     main_pipeline_layout: wgpu::PipelineLayout,
     /// Specialized `main_pass` pipelines sharing `groups[2]`'s explicit
     /// layout:
@@ -122,7 +149,7 @@ pub(crate) struct AmbientOcclusion {
     denoise_checker: wgpu::ComputePipeline,
     /// One group per pass, retaining its layout and bound identities.
     groups: [CachedGroup; PASS_GROUPS],
-    /// Non-filtering point/clamp sampler for hardware-accelerated depth pyramid reads.
+    /// `point_sampler`, for the depth pyramid's reads.
     point_sampler: wgpu::Sampler,
     /// The prefilter's parameters, apart from the main pass's.
     pyramid_params: wgpu::Buffer,
@@ -218,6 +245,7 @@ impl AmbientOcclusion {
         creator: &Creator<'_>,
         module: &wgpu::ShaderModule,
         layout: &wgpu::PipelineLayout,
+        depth_format: wgpu::TextureFormat,
         index: usize,
     ) -> Creation<wgpu::ComputePipeline> {
         let (label, use_sampler, checkerboard) = match index {
@@ -228,6 +256,7 @@ impl AmbientOcclusion {
         let constants = [
             ("USE_SAMPLER", f64::from(u8::from(use_sampler))),
             ("CHECKERBOARD", f64::from(u8::from(checkerboard))),
+            ("DEPTH_BIAS", depth_bias(depth_format)),
         ];
         creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(label),
@@ -256,9 +285,16 @@ impl AmbientOcclusion {
         initial: Option<([u32; 2], AmbientOcclusionQuality)>,
     ) -> Creation<Self> {
         let device = creator.device();
+        let depth_format = depth_format(device);
+        // WGSL names a storage texture's format in its type, so the module
+        // is composed for the pyramid's; only the pyramid is `r32float`.
+        let mut source = crate::shading::compose(&[&XE_GTAO]);
+        if depth_format == wgpu::TextureFormat::R16Float {
+            source = source.replace("<r32float, write>", "<r16float, write>");
+        }
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("XeGTAO FP32"),
-            source: wgpu::ShaderSource::Wgsl(crate::shading::compose(&[&XE_GTAO]).into()),
+            label: Some("XeGTAO"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let main_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -354,34 +390,29 @@ impl AmbientOcclusion {
         let main_pipelines: Creation<[Compiled<wgpu::ComputePipeline>; 3]> = match initial {
             Some((size, quality)) => {
                 let idx = Self::main_index(size, quality);
-                Self::make_main(creator, &module, &main_pipeline_layout, idx).map(move |pipe| {
-                    let mut slots = [
-                        Compiled::default(),
-                        Compiled::default(),
-                        Compiled::default(),
-                    ];
-                    slots[idx] = Compiled::from(pipe);
-                    slots
-                })
+                Self::make_main(creator, &module, &main_pipeline_layout, depth_format, idx).map(
+                    move |pipe| {
+                        let mut slots = [
+                            Compiled::default(),
+                            Compiled::default(),
+                            Compiled::default(),
+                        ];
+                        slots[idx] = Compiled::from(pipe);
+                        slots
+                    },
+                )
             }
             None => Creation::array([
-                Self::make_main(creator, &module, &main_pipeline_layout, 0),
-                Self::make_main(creator, &module, &main_pipeline_layout, 1),
-                Self::make_main(creator, &module, &main_pipeline_layout, 2),
+                Self::make_main(creator, &module, &main_pipeline_layout, depth_format, 0),
+                Self::make_main(creator, &module, &main_pipeline_layout, depth_format, 1),
+                Self::make_main(creator, &module, &main_pipeline_layout, depth_format, 2),
             ])
             .map(|[a, b, c]| [Compiled::from(a), Compiled::from(b), Compiled::from(c)]),
         };
         let initial_checkerboard = initial.map(|(size, quality)| use_checkerboard(size, quality));
-        let point_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("XeGTAO depth point sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
+        let point_sampler = point_sampler(device);
+        let temporal =
+            temporal::Temporal::new_for(creator, point_sampler.clone(), initial_checkerboard);
         let pyramid_params = params_buffer(device, "XeGTAO depth prefilter constants");
         let params = params_buffer(device, "XeGTAO constants");
         let hilbert_lut = hilbert_lut(device, queue);
@@ -452,7 +483,7 @@ impl AmbientOcclusion {
             pipelines
                 .zip(main_pipelines)
                 .zip(denoise_pipelines)
-                .zip(temporal::Temporal::new_for(creator, initial_checkerboard))
+                .zip(temporal)
                 .map(
                     move |(
                         (([prefilter, prefilter_mip4], main), [denoise, denoise_checker]),
@@ -468,6 +499,7 @@ impl AmbientOcclusion {
                             prefilter,
                             prefilter_mip4,
                             module,
+                            depth_format,
                             main_pipeline_layout,
                             main,
                             denoise,
@@ -486,10 +518,8 @@ impl AmbientOcclusion {
         }
         #[cfg(not(all(test, not(target_arch = "wasm32"))))]
         {
-            pipelines
-                .zip(main_pipelines)
-                .zip(temporal::Temporal::new_for(creator, initial_checkerboard))
-                .map(move |(([prefilter, prefilter_mip4], main), temporal)| {
+            pipelines.zip(main_pipelines).zip(temporal).map(
+                move |(([prefilter, prefilter_mip4], main), temporal)| {
                     let groups = [
                         CachedGroup::new(prefilter.get_bind_group_layout(0)),
                         CachedGroup::new(prefilter_mip4.get_bind_group_layout(0)),
@@ -499,6 +529,7 @@ impl AmbientOcclusion {
                         prefilter,
                         prefilter_mip4,
                         module,
+                        depth_format,
                         main_pipeline_layout,
                         main,
                         groups,
@@ -510,7 +541,8 @@ impl AmbientOcclusion {
                         targets: None,
                         temporal,
                     }
-                })
+                },
+            )
         }
     }
     /// The depth pyramid and visibility of a frame, as the opaque stage
@@ -576,7 +608,7 @@ impl AmbientOcclusion {
     ) {
         let size = [depth.texture().width(), depth.texture().height()];
         if self.pyramid.as_ref().is_none_or(|p| p.size != size) {
-            self.pyramid = Some(Pyramid::new(device, size));
+            self.pyramid = Some(Pyramid::new(device, size, self.depth_format));
         }
         let params = params(size, view, AmbientOcclusionQuality::Off, radius, 0);
         crate::counters::write_buffer(queue, &self.pyramid_params, 0, bytemuck::bytes_of(&params));
@@ -667,8 +699,11 @@ impl AmbientOcclusion {
         let pipeline = if let Some(compiler) = compiler {
             let module = self.module.clone();
             let layout = self.main_pipeline_layout.clone();
+            let depth_format = self.depth_format;
             let Some(pipeline) = self.main[main_index].get(compiler, "ambient occlusion", || {
-                move |creator: &Creator<'_>| Self::make_main(creator, &module, &layout, main_index)
+                move |creator: &Creator<'_>| {
+                    Self::make_main(creator, &module, &layout, depth_format, main_index)
+                }
             }) else {
                 return &targets.working;
             };
@@ -686,6 +721,20 @@ impl AmbientOcclusion {
         dispatch(pass, pipeline, group, workgroups);
         &targets.working
     }
+}
+/// The stage's non-filtering point/clamp sampler, which the main pass reads
+/// the depth pyramid through and the temporal pass gathers its history with.
+fn point_sampler(device: &wgpu::Device) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("XeGTAO point sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..Default::default()
+    })
 }
 /// A uniform buffer holding one `Params`.
 fn params_buffer(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
@@ -878,12 +927,12 @@ fn make_texture(
     })
 }
 impl Pyramid {
-    fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
+    fn new(device: &wgpu::Device, size: [u32; 2], format: wgpu::TextureFormat) -> Self {
         let depth = make_texture(
             device,
             "XeGTAO depth pyramid",
             [size[0].max(16), size[1].max(16)],
-            wgpu::TextureFormat::R32Float,
+            format,
             DEPTH_MIPS as u32,
         );
         let mips = std::array::from_fn(|mip| {

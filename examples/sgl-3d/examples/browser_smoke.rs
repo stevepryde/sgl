@@ -3343,12 +3343,12 @@ async fn core_set(report: &mut String) -> Result<(), String> {
         .request_adapter(&Default::default())
         .await
         .map_err(|e| format!("no second WebGPU adapter: {e}"))?;
-    let fsr = sgl_3d::graphics_device::fsr_features(&adapter)
-        - wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+    let fsr = sgl_3d::graphics_device::fsr_features(&adapter);
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("SGL3D browser smoke, FSR's core set"),
-            required_features: sgl_3d::graphics_device::features(&adapter) | fsr,
+            required_features: (sgl_3d::graphics_device::features(&adapter) | fsr)
+                - wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
             required_limits: sgl_3d::graphics_device::limits(&adapter),
             ..Default::default()
         })

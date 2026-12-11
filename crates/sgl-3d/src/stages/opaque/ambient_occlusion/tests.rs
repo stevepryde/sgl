@@ -529,14 +529,33 @@ const LINEAR_GRADIENT: [f64; 2] = [0.011, 0.017];
 // a view depth linear in the pixel position, that mean is the depth at the
 // mean of their pixel centres. A mip is the one before's extent halved,
 // rounded down, and at least one texel, as texture mip extents are, and a
-// child beyond it clamps to its last texel, as loads do.
+// child beyond it clamps to its last texel, as loads do. A half float adds
+// its own rounding each time a depth is stored, which WGSL leaves to the
+// device: up to its whole step, 2^-10 of the depth. Mip 4 is filtered from
+// stored depths, so it takes two. The full floats of a device that cannot
+// store half floats hold the mean itself.
 #[test]
 fn depth_mips_hold_the_linear_depth_at_their_childrens_centre() {
-    let Some((device, queue)) = crate::test_support::device() else {
+    let Some(half) = crate::test_support::device() else {
         return;
     };
+    let full = crate::test_support::device_without(
+        wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+    )
+    .expect("device available");
+    assert_eq!(
+        super::depth_format(&full.0),
+        wgpu::TextureFormat::R32Float,
+        "core WebGPU stores no half floats"
+    );
+    for (device, queue) in [half, full] {
+        depth_mips_hold_the_linear_depth(&device, &queue);
+    }
+}
+
+fn depth_mips_hold_the_linear_depth(device: &wgpu::Device, queue: &wgpu::Queue) {
     let mut ao =
-        super::AmbientOcclusion::new(&crate::view::compile::Creator::now(&device), &queue).now();
+        super::AmbientOcclusion::new(&crate::view::compile::Creator::now(device), queue).now();
     for size in [[129, 113], [37, 5], [3, 1]] {
         let projection =
             crate::perspective(60f32.to_radians(), size[0] as f32 / size[1] as f32, 0.1);
@@ -550,11 +569,11 @@ fn depth_mips_hold_the_linear_depth_at_their_childrens_centre() {
             gy = LINEAR_GRADIENT[1],
             near = projection.w_axis.z,
         );
-        let (depth, normals) = rasterize(&device, &queue, size, &fragment);
+        let (depth, normals) = rasterize(device, queue, size, &fragment);
         let mut encoder = device.create_command_encoder(&Default::default());
         ao.encode(
-            &device,
-            &queue,
+            device,
+            queue,
             &mut encoder,
             &depth,
             &normals,
@@ -568,7 +587,12 @@ fn depth_mips_hold_the_linear_depth_at_their_childrens_centre() {
         let pyramid = ao.depth_pyramid().unwrap();
         for mip in 0..pyramid.mip_level_count() {
             let stride = (pyramid.width() >> mip).max(1);
-            let texels = read_mip(&device, &queue, pyramid, mip);
+            let texels = read_mip(device, queue, pyramid, mip);
+            let rounding = match (pyramid.format(), mip) {
+                (wgpu::TextureFormat::R32Float, _) => 0.,
+                (_, 4) => 2. / 1024.,
+                _ => 1. / 1024.,
+            };
             let extent = size.map(|extent| (extent >> mip).max(1));
             for y in 0..extent[1] {
                 for x in 0..extent[0] {
@@ -577,8 +601,9 @@ fn depth_mips_hold_the_linear_depth_at_their_childrens_centre() {
                         + LINEAR_GRADIENT[1] * centre(y, mip, size[1]);
                     let measured = f64::from(texels[(y * stride + x) as usize]);
                     assert!(
-                        (measured - expected).abs() <= 1e-4,
-                        "{size:?} mip {mip} texel ({x}, {y}): {measured} m, expected {expected} m"
+                        (measured - expected).abs() <= 1e-4 + rounding * expected,
+                        "{:?} {size:?} mip {mip} texel ({x}, {y}): {measured} m, expected {expected} m",
+                        pyramid.format()
                     );
                 }
             }
@@ -597,49 +622,23 @@ fn centre(texel: u32, mip: u32, extent: u32) -> f64 {
     (centre(2 * texel, mip - 1, extent) + centre(second, mip - 1, extent)) / 2.0
 }
 
-/// One mip level of an R32Float texture, row-major at the level's extent.
+/// One mip level of the depth pyramid, row-major at the level's extent, in
+/// either of its formats.
 fn read_mip(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
     mip: u32,
 ) -> Vec<f32> {
-    let extent = texture.size().mip_level_size(mip, texture.dimension());
-    let row = (extent.width * 4).div_ceil(256) * 256;
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("AO depth mip"),
-        size: u64::from(row * extent.height),
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: mip,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row),
-                rows_per_image: Some(extent.height),
-            },
-        },
-        extent,
-    );
-    queue.submit([encoder.finish()]);
-    buffer.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let mapped = buffer.get_mapped_range(..).unwrap();
-    mapped
-        .chunks(row as usize)
-        .flat_map(|line| {
-            bytemuck::cast_slice::<u8, f32>(&line[..(extent.width * 4) as usize]).to_vec()
-        })
-        .collect()
+    let bytes = crate::test_support::read_mip(device, queue, texture, mip);
+    match texture.format() {
+        wgpu::TextureFormat::R16Float => bytes
+            .chunks_exact(2)
+            .map(crate::test_support::half)
+            .collect(),
+        wgpu::TextureFormat::R32Float => bytemuck::pod_collect_to_vec(&bytes),
+        format => unreachable!("a {format:?} depth pyramid"),
+    }
 }
 
 /// The shared plane-and-wall fixture's depth and normals
@@ -1462,40 +1461,180 @@ impl StillReceiver {
     }
 }
 
-// Defect: the history's depth kept in fewer bits than the depth it is
-// tested against (a half float beside the chart's statistics, the cheapest
-// way to shrink the history, sgl#960), so the 1% test that decides whether
-// a history belongs to the surface (DiligentFX's, AO-6) reads a depth up to
-// 0.05% off, and moves. Oracle: the threshold itself. A surface whose depth
-// lies 0.99% from the one its pixel kept keeps that history, and after two
-// frames holds the mean of the two visibilities it was given, 0.2 and 0.8;
-// one 1.01% away restarts and holds the second alone. The kept depths are
-// chosen 0.4 and 0.6 of the way between two neighbouring half floats, 3 m
-// and 3.00195 m, so rounding either to a half float, to the nearest or
-// either way, carries a 0.99% difference past 1%, nearer on one side and
-// farther on the other.
+// Defect: the history's depth kept so coarsely that its rounding, not the
+// surface, decides the 1% test that says whether a history belongs to it
+// (DiligentFX's, AO-5). Oracle: the threshold less what the kept depth may
+// be off by (0.25%, `pack_depth_chart`). A surface whose depth lies 0.74%
+// from the one its pixel kept keeps that history, and after two frames holds
+// the mean of the two visibilities it was given, 0.2 and 0.8, to one 8-bit
+// step; one 1.26% away restarts and holds the second alone. The kept depths
+// lie just above 2 m, where a half float's step is the greatest part of the
+// depth, 0.4, 0.6 and 0.98 of the way between two codes 1/128 m apart:
+// rounded down, rounded up, and where one bit fewer would be 0.38% off.
 #[test]
-fn the_history_s_depth_test_reads_whole_floats() {
-    const STEP: f32 = 1. / 512.;
-    for (kept, toward) in [(3. + 0.4 * STEP, 1.), (3. + 0.6 * STEP, -1.)] {
-        for (apart, stands) in [(0.0099, true), (0.0101, false)] {
-            let Some(mut receiver) = StillReceiver::new([9, 7]) else {
-                return;
-            };
-            let pixels = receiver.pixels();
-            receiver.stand_at(kept);
-            receiver.frame(&vec![51; pixels]);
-            receiver.stand_at(kept * (1. + toward * apart));
-            let seen = receiver.frame(&vec![204; pixels]);
-            let expected = if stands { 127.5 } else { 204. };
-            assert!(
-                seen.iter()
-                    .all(|&value| (value as f32 - expected).abs() <= 0.5),
-                "kept at {kept} m and {apart} of it {toward:+}: {:?}, history standing {stands}",
-                &seen[..3]
-            );
+fn the_history_s_depth_test_holds_within_its_depth_s_rounding() {
+    let Some(mut receiver) = StillReceiver::new([9, 7]) else {
+        return;
+    };
+    let pixels = receiver.pixels();
+    for part in [0.4, 0.6, 0.98] {
+        let kept = 2. + part / 128.;
+        for toward in [1., -1.] {
+            for (apart, stands) in [(0.0074, true), (0.0126, false)] {
+                // The first frame of a run takes no history.
+                receiver.frames = 0;
+                receiver.stand_at(kept);
+                receiver.frame(&vec![51; pixels]);
+                receiver.stand_at(kept * (1. + toward * apart));
+                let seen = receiver.frame(&vec![204; pixels]);
+                let expected = if stands { 127.5 } else { 204. };
+                assert!(
+                    seen.iter()
+                        .all(|&value| (value as f32 - expected).abs() <= 1.),
+                    "kept at {kept} m and {apart} of it {toward:+}: {:?}, history standing {stands}",
+                    &seen[..3]
+                );
+            }
         }
     }
+}
+
+// Defects: a field of the history's depth and statistics word
+// (`pack_depth_chart`, #1077) spilling into its neighbour; a depth whose
+// code is infinity, or zero, which is the sky's; a depth further off than a
+// quarter of the 1% test it feeds; or a frame count whose steps are so
+// coarse that one frame more rounds back to the same code, so the history
+// never reaches 32 frames. The shader's own functions run on the GPU, every
+// field changing at once. Oracles: the values given, to the precision the
+// word states for each field, and AO-7's count, one more a frame up to 32.
+#[test]
+fn the_history_s_depth_and_statistics_survive_their_packing() {
+    use wgpu::util::DeviceExt;
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    // The depths the renderer meets, then a sweep of them, 1.5% apart.
+    let depths = [0.0, 0.05, 1.0, 10.0, 500.0, 65504.0]
+        .into_iter()
+        .chain((0..900).map(|step| 0.05 * 1.015_f32.powi(step)));
+    let given: Vec<[f32; 4]> = depths
+        .enumerate()
+        .map(|(i, depth)| {
+            [
+                depth,
+                ((i * 37) % 128) as f32 / 127.,
+                ((i * 11) % 101) as f32 / 400.,
+                (1 + (i * 7) % 32) as f32,
+            ]
+        })
+        .collect();
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("AO history word round trip"),
+        source: wgpu::ShaderSource::Wgsl(
+            format!(
+                "{}\n{}",
+                crate::shading::compose(&[&super::temporal::TEMPORAL_MODULE]),
+                r#"
+@group(0) @binding(20) var<storage, read> given: array<vec4<f32>>;
+@group(0) @binding(21) var<storage, read_write> kept: array<vec4<f32>>;
+@group(0) @binding(22) var<storage, read_write> counts: array<f32, 32>;
+@compute @workgroup_size(1)
+fn observe(@builtin(global_invocation_id) id: vec3<u32>) {
+    let v = given[id.x];
+    let word = pack_depth_chart(v.x, v.y, v.z, v.w);
+    kept[id.x] = vec4(chart_depth(word), chart_state(word));
+    if id.x == 0u {
+        // The count as `resolve_samples` carries it from frame to frame.
+        var count = 1.0;
+        for (var frame = 0u; frame < 32u; frame++) {
+            let stored = chart_state(pack_depth_chart(1.0, 0.5, 0.1, count)).z;
+            counts[frame] = stored;
+            count = min(stored + 1.0, MAX_HISTORY);
+        }
+    }
+}
+"#,
+            )
+            .into(),
+        ),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("AO history word round trip"),
+        layout: None,
+        module: &module,
+        entry_point: Some("observe"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("AO history values"),
+        contents: bytemuck::cast_slice(&given),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let output = |size| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("AO history values read back"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    };
+    let (kept, counts) = (output(input.size()), output(32 * 4));
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("AO history word round trip"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[(20, &input), (21, &kept), (22, &counts)].map(|(binding, buffer)| {
+            wgpu::BindGroupEntry {
+                binding,
+                resource: buffer.as_entire_binding(),
+            }
+        }),
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        super::dispatch(&mut pass, &pipeline, &group, [given.len() as u32, 1]);
+    }
+    queue.submit([encoder.finish()]);
+    let read = |buffer| -> Vec<f32> {
+        crate::test_support::read_words(&device, &queue, buffer)
+            .into_iter()
+            .map(f32::from_bits)
+            .collect()
+    };
+    for (&[depth, fast, deviation, count], kept) in given.iter().zip(read(&kept).chunks_exact(4)) {
+        // The farthest depths, past the greatest finite code, take it.
+        let off = if depth > 65280. { 0.0035 } else { 0.0025 };
+        assert!(
+            (kept[0] - depth).abs() <= off * depth,
+            "depth {depth} m kept as {} m",
+            kept[0]
+        );
+        assert!(
+            (kept[1] - fast).abs() <= 1e-6,
+            "fast {fast} kept as {}",
+            kept[1]
+        );
+        assert!(
+            (kept[2] - deviation).abs() <= 0.125 / 127. + 1e-6,
+            "deviation {deviation} kept as {}",
+            kept[2]
+        );
+        assert!(
+            (kept[3] - count).abs() <= 1e-6,
+            "count {count} kept as {}",
+            kept[3]
+        );
+    }
+    let counts = read(&counts);
+    for (frame, &count) in counts.iter().enumerate() {
+        let frames = (frame + 1) as f32;
+        assert!(
+            (count - frames).abs() <= 1e-6 && (frame == 0 || count > counts[frame - 1]),
+            "after {frames} frames the history counts {count}: {counts:?}"
+        );
+    }
+    assert_eq!(counts[31], 32., "the count stalled short of its cap");
 }
 
 // Defects: the accumulation keeping its visibility twice, in its history
@@ -1507,8 +1646,8 @@ fn the_history_s_depth_test_reads_whole_floats() {
 // Oracles: the budget the stage states (README, Temporal filtering): of its
 // own targets XeGTAO's working word and bent normal take 4 bytes each a
 // pixel at full rate (Low) and 2 under the checkerboard (Medium), and each
-// half of the history 12, a word of visibility and bent normal, a float of
-// depth and one packed R32Uint state word: 32 and 28 bytes a pixel; and the
+// half of the history 8, a word of visibility and bent normal and a word of
+// depth and anti-lag statistics: 24 and 20 bytes a pixel; and the
 // History contract's pair: the visibility a frame gives its readers is the
 // half it wrote, the next frame's is the other, and what the first frame
 // kept is still there, untouched, after the second.
@@ -1586,7 +1725,7 @@ fn the_accumulation_keeps_its_visibility_once() {
             visibility_values(&device, &queue, output),
         ));
     }
-    assert_eq!(ao.bytes_per_pixel(), Some(32.));
+    assert_eq!(ao.bytes_per_pixel(), Some(24.));
     let [
         (first_half, first_view, first),
         (second_half, second_view, second),
@@ -1619,7 +1758,7 @@ fn the_accumulation_keeps_its_visibility_once() {
         None,
     );
     queue.submit([encoder.finish()]);
-    assert_eq!(ao.bytes_per_pixel(), Some(28.));
+    assert_eq!(ao.bytes_per_pixel(), Some(20.));
 }
 
 /// The pixels whose accumulated visibility is not the mean of the `frames`
@@ -2018,7 +2157,7 @@ fn stationary_ao_has_low_temporal_variance_and_fast_departure() {
 
 // Defect (#1027, D-156): comparing the 8-neighbor fast history directly
 // against the pixel's own accumulated visibility (without a separate `slow`
-// channel) or quantizing the packed R32Uint state (11/10/11 bits) could
+// channel) or quantizing the packed statistics (7/7/5 bits) could
 // introduce bias or drift across a sloped contact-shadow gradient, causing
 // either spurious resets at rest or sluggish departure when an occluder
 // lifts.
@@ -2379,17 +2518,21 @@ fn stationary_tap_skip_matches_bilinear_reprojection_across_tile_borders() {
     };
     let fast_path = run_with_jitter([0.0, 0.0]);
     // 1e-6 NDC jitter forces f != 0 (entering the 4-tap bilinear loop) while
-    // keeping sample weights within 1e-4 of the integer tap.
-    let four_tap = run_with_jitter([1e-6, -1e-6]);
-    let max_diff = fast_path
-        .iter()
-        .zip(&four_tap)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-    assert!(
-        max_diff < 1e-4,
-        "stationary single-tap fast path diverged from 4-tap bilinear reprojection: max_diff={max_diff:.6}"
-    );
+    // keeping sample weights within 1e-4 of the integer tap. Each direction
+    // makes the pixel's own texel another tap of the four, so a gathered tap
+    // out of place reads a neighbour's visibility, at least 2/255 away.
+    for jitter in [[1e-6, -1e-6], [1e-6, 1e-6], [-1e-6, -1e-6], [-1e-6, 1e-6]] {
+        let four_tap = run_with_jitter(jitter);
+        let max_diff = fast_path
+            .iter()
+            .zip(&four_tap)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "stationary single-tap fast path diverged from 4-tap bilinear reprojection at {jitter:?}: max_diff={max_diff:.6}"
+        );
+    }
 }
 
 // Verifies that the branch-free IEEE-754 exponent `depth_mip(r_px)` matches

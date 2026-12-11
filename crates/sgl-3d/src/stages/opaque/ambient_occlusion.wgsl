@@ -1,5 +1,5 @@
 // XeGTAO, Copyright (C) 2016-2021 Intel Corporation, SPDX-License-Identifier: MIT.
-// FP32 port with XE_GTAO_COMPUTE_BENT_NORMALS; exact authority and platform
+// FP32 math with XE_GTAO_COMPUTE_BENT_NORMALS; exact authority and platform
 // differences: ambient_occlusion/README.md.
 // Pure kernels: xegtao_kernels.wgsl.
 struct Params {
@@ -27,6 +27,10 @@ override USE_SAMPLER: bool = true;
 // and bilateral reconstruction in denoise/temporal. False for Low (1 slice)
 // and tiny (< 16px) targets so Low keeps 1 full slice per pixel.
 override CHECKERBOARD: bool = false;
+// XeGTAO's "move center pixel slightly towards camera" (XeGTAO.hlsli
+// 279-284), for the working depth's format: 0.99999 over R32Float, 0.9992
+// over R16Float, whose step is up to 2^-10 of the depth.
+override DEPTH_BIAS: f32 = 0.99999;
 // XeGTAO's default sample distribution (XeGTAO.h 109,
 // XE_GTAO_DEFAULT_SAMPLE_DISTRIBUTION_POWER): "small crevices more
 // important than big surfaces".
@@ -46,6 +50,8 @@ const LEAST_PROJECTED_LENGTH: f32 = 1e-6;
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var raw_depth: texture_depth_2d;
 @group(0) @binding(2) var input_depth: texture_2d<f32>;
+// The working depth's mips: r32float as written here, r16float where the
+// device stores to it (`depth_format` in ambient_occlusion.rs).
 @group(0) @binding(3) var output_depth0: texture_storage_2d<r32float, write>;
 @group(0) @binding(4) var normals: texture_2d<f32>;
 @group(0) @binding(5) var output_ao: texture_storage_2d<r32uint, write>;
@@ -222,7 +228,7 @@ struct Evaluated {
 // its bent normal.
 fn evaluate_ao(id: vec2<u32>, z_raw: f32, packed: u32) -> Evaluated {
     let q = vec2<i32>(id);
-    let z = z_raw * 0.99999;
+    let z = z_raw * DEPTH_BIAS;
     let uv = (vec2<f32>(id) + 0.5) * p.pixel_size;
     let center_ray = p.ndc_mul * uv + p.ndc_add;
     let center = vec3(center_ray * z, z);

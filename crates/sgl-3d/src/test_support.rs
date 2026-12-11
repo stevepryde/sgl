@@ -971,7 +971,8 @@ pub(crate) fn fsr_device() -> Option<(wgpu::Device, wgpu::Queue)> {
 /// texture atomics or subgroups.
 pub(crate) fn fsr_core_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     device_choosing(|adapter| {
-        crate::graphics_device::features(adapter)
+        (crate::graphics_device::features(adapter)
+            - wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
             | (adapter.features() & sp_fidelity_wgpu::core_required_features())
     })
 }

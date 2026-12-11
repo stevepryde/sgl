@@ -1,4 +1,4 @@
-# XeGTAO FP32 visibility and bent normals with temporal filtering
+# XeGTAO visibility and bent normals with temporal filtering
 
 Authority: Intel GameTechDev/XeGTAO commit
 [`a5b1686c7ea37788eeb3576b5be47f7c03db532c`](https://github.com/GameTechDev/XeGTAO/tree/a5b1686c7ea37788eeb3576b5be47f7c03db532c).
@@ -6,8 +6,9 @@ The original `XeGTAO.h`, `XeGTAO.hlsli`, `vaGTAO.hlsl` and `vaGTAO.cpp`
 are preserved in the repository under `reference/`. They are MIT licensed, copyright 2016–2021
 Intel Corporation. The WGSL adaptation retains that license.
 
-Configuration is full-resolution FP32 (`XE_GTAO_FP32_DEPTHS`,
-`XE_GTAO_USE_HALF_FLOAT_PRECISION=0`), visibility with bent normals
+Configuration is full-resolution FP32 math (`XE_GTAO_USE_HALF_FLOAT_PRECISION=0`)
+over upstream's default R16 working depths where the device stores them and
+`XE_GTAO_FP32_DEPTHS` elsewhere (see below), visibility with bent normals
 (`XE_GTAO_COMPUTE_BENT_NORMALS`, see below), supplied normals,
 the Hilbert lookup texture (`XE_GTAO_HILBERT_LUT_AVAILABLE`,
 vaGTAO's 64×64 R16Uint table of `HilbertIndex`), and the upstream default
@@ -25,7 +26,7 @@ The default small-radius fade, projected-normal 0.05 adjustment, pixel minimum
 
 ## Platform difference catalogue
 
-- HLSL becomes WGSL; FP32 precision is retained. Horizon integration replaces
+- HLSL becomes WGSL; FP32 math is retained. Horizon integration replaces
   upstream's `FastACos` and `cos(2*h - n)` / `cos(n ± pi/2)` calls with an
   algebraic formulation (`horizon_f(c) = acos(c) - c * sqrt(1 - c^2)` via a
   degree-3 minimax polynomial with max error `< 5.5e-6`, orthonormal slice basis
@@ -55,9 +56,18 @@ The default small-radius fade, projected-normal 0.05 adjustment, pixel minimum
   and weighted filter, except where a child mip is one texel wide (a target
   under 16 pixels on that axis): upstream's tile then reads scratch holding the
   filter of edge-clamped pixels past that mip, where the port clamps onto the
-  child mip's last texel, as its loads clamp. There is no intermediate FP16
-  conversion. Point-clamp loads replace GatherRed. Full mip dimensions use
+  child mip's last texel, as its loads clamp. Mips 1–3 are filtered from
+  workgroup memory's full floats; mip 4 from mip 3 as stored. Point-clamp loads replace GatherRed. Full mip dimensions use
   floor division, exactly as texture mip extents do.
+- The working depth pyramid is `R16Float` on a device with
+  `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`, which
+  `graphics_device::features` requests where the adapter stores to
+  `R16Float` (native adapters, and a browser with `texture-formats-tier2`),
+  and `R32Float`, a core WebGPU storage format, on any other (sgl#1077).
+  `DEPTH_BIAS` is upstream's self-occlusion scale for each
+  (`XeGTAO.hlsli` 279–284): 0.9992 over half floats and 0.99999 over full
+  ones, which is less than a half float's rounding and would leave a surface
+  occluding itself.
 - Tiny targets allocate at least 16×16 backing depth storage so all five mips
   exist; the valid viewport and sample clamp remain the actual mip dimensions.
 - Targets ≥16×16 sample the 5-mip working depth pyramid through a hardware
@@ -153,7 +163,7 @@ visibility value unchanged. Not taken:
 - Shared-memory tiling of `main_pass` edges, fused `resolve_from_working`
   (20×12 + 18×10 LDS, 1,680 B before bent normals' 3,360 B), packed-pair checkerboard on Medium/High/Ultra,
   algebraic horizon integration, hardware point-clamp sampling, batched
-  per-slice depth fetches, `Rg32Uint` packed history depth+chart, parallel
+  per-slice depth fetches, packed history depth+chart, parallel
   history DRAM fetches, and stationary single-tap reprojection were measured on
   Bistro `street` at 1920×1080 on Apple M5 (sgl#1033) and kept for >2× speedup
   across Medium, High, and Ultra while maintaining full physical and temporal
@@ -246,10 +256,14 @@ weight 0.01; 3x3 visibility variance, gamma 0.5–2.5 and motion factor 128
 unit bent normal, octahedral in 8 bits an axis, in the other 16
 (`shading/ambient_visibility.wgsl`, the stage's output,
 [D-110](../../../../../../specs/decisions.md), D-178; none where there is
-none), and a packed `Rg32Uint` target holding the whole-float view depth
-(`bitcast<u32>`) and the packed ReBLUR fast-history anti-lag state (`fast`,
-`deviation`, `count` in 11/10/11 bits,
-[D-156](../../../../../../specs/decisions.md)): 12 B/px per half. The bent
+none), and another of the view depth and the ReBLUR fast-history anti-lag
+state (`pack_depth_chart`, sgl#1077): 8 B/px per half. The depth takes 13
+bits, an unsigned half float less its two lowest mantissa bits, so it is
+kept to within 0.25%, a quarter of the 1% depth test, up to its greatest
+code, 65280 m; 0 is the sky. `fast` takes 7 bits over 0 to 1 (half-step
+within one 8-bit visibility step); `deviation` 7 bits linear over 0 to
+0.25 (~0.5 visibility step, avoiding low-bit EMA decay latching); and
+`count` 5 bits storing `count - 1` in exact one-frame steps from 1 to 32. The bent
 normal takes the visibility's bilinear weights and depth rejection, is
 blended as a vector by `max(1 / count, 1 / 8)` and normalized (SGL3D's own:
 upstream has no temporal pass; AO-12 in the
@@ -260,11 +274,14 @@ The visibility keeps 16 bits: at 14, a `1 / 32` blend of the last half of
 an 8-bit step rounds to no change, and the history lags its input by a
 frame or more (`a_still_receiver_follows_one_step_of_visibility_at_the_accumulations_rate`).
 In production, fusing denoise into `resolve_from_working` drops the intermediate
-4 B/px denoised target, and AO's own targets take 28 B/px under the
+4 B/px denoised target, and AO's own targets take 20 B/px under the
 checkerboard (Medium, High, Ultra: 2 B/px each of working word and bent
-normal, 24 of history) and 32 at full rate (Low); tests that also allocate the standalone `denoise` output add 4. Stationary pixels
-(`f == (0, 0)`) take a single-tap reprojection fast path, and depth+chart and
-visibility reads issue back-to-back to overlap DRAM latency. Under checkerboard
+normal, 16 of history) and 24 at full rate (Low); tests that also allocate the standalone `denoise` output add 4. Stationary pixels
+(`f == (0, 0)`) take a single-tap reprojection fast path. Any other pixel
+reads its bilinear footprint's two history words with one `textureGather`
+each, at the corner the four texels share, through the stage's point/clamp
+sampler; only a footprint with a weighted tap off the frame loads its taps
+one at a time. Under checkerboard
 evaluation, a zero-curvature 4-neighbor contrast (`((s00+s22)-(s20+s02))^2 / 4`
 for evaluated pixels, `((s21+s01)-(s12+s10))^2 / 4` for skipped pixels) prevents
 spatial correlation from underestimating noise variance without inflating

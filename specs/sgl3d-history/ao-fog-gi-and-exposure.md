@@ -8,7 +8,7 @@ Ambient occlusion keeps a temporal history at the render size: accumulated visib
 normal in one `R32Uint` word (16-bit visibility, octahedral bent normal in 8 bits an axis,
 `shading/ambient_visibility.wgsl`; the normal taking the visibility's taps and weights, a blend
 of at least 1/8 (AO-12), then normalized; [D-178](../decisions.md), [D-186](../decisions.md)), a sample count of at most 32, the receiver's linear depth and two anti-lag statistics of the pixels about it
-(`fast` and `deviation`, packed with `count` into one `R32Uint`, AO-11, [D-156](../decisions.md)),
+(`fast` and `deviation`, packed with the depth and `count` into one `R32Uint`, AO-11, #1077),
 after DiligentFX's SSAO temporal accumulation over XeGTAO's spatially denoised result.
 It reprojects with the G-buffer's motion and tests depth with the receiver's depth motion, so a
 surface the camera follows keeps its history. In a continuously running game the motion-scaled
@@ -75,7 +75,8 @@ goes beside it (AO-11).
   `|1 − expected / plane| < 0.01`, the whole planar footprint is kept ([D-152](../decisions.md),
   [D-189](../decisions.md)); otherwise a tap is kept only where its stored depth is positive and
   `|1 − expected / stored depth| < 0.01`, per tap. Depth motion carries both the camera's and the
-  surface's movement.
+  surface's movement. The stored depth is within 0.25% of the receiver's (13 bits, AO-11), so a
+  surface within 0.75% of the one kept always passes and one past 1.25% never does.
 - **Raised by.** Disocclusion and silhouette depth cliffs exceeding `2×` across the one-pixel
   footprint (continuous grazing perspective planes keep their taps because `1 / Z` is affine in
   screen coordinates).
@@ -88,8 +89,8 @@ goes beside it (AO-11).
   Code: `src/stages/opaque/ambient_occlusion/temporal.wgsl` (`resolve_samples`).
 - **Guard.** `grazing_perspective_plane_keeps_bilinear_history_under_subpixel_jitter`,
   `temporal_visibility_keeps_history_when_the_receiver_follows_the_camera`,
-  `temporal_visibility_accumulates_and_rejects_invalid_history` and, for the stored depth's 32
-  bits, `the_history_s_depth_test_reads_whole_floats`
+  `temporal_visibility_accumulates_and_rejects_invalid_history` and, for the stored depth's
+  rounding, `the_history_s_depth_test_holds_within_its_depth_s_rounding`
   (`src/stages/opaque/ambient_occlusion/tests.rs`).
 - **Status.** Rule.
 
@@ -165,7 +166,9 @@ goes beside it (AO-11).
 #### AO-11 A history the scene has left behind restarts
 
 - **Rule.** Beside the visibility the pass keeps, packed with the history depth and `count`
-  into one `Rg32Uint` (`x`: depth bits, `y`: 11-bit `fast`, 10-bit `deviation`, 11-bit `count`,
+  into one `R32Uint` (from bit 0: 13-bit depth, a half float less its two lowest mantissa bits, 0
+  at the sky; 7-bit `fast`; 7-bit linear `deviation` over 0 to 0.25, avoiding low-bit EMA decay
+  latching; 5-bit `count` storing `count - 1` in exact one-frame steps from 1 to 32; #1077,
   [D-156](../decisions.md), [D-161](../decisions.md)), a fast mean of the
   eight pixels about each pixel (the pixel's own left out, exponentially weighted at rate 1/2)
   and their slope-removed variance about the accumulated visibility (the plane through the eight
@@ -196,8 +199,8 @@ goes beside it (AO-11).
   `a_still_scenes_own_noise_keeps_its_history`,
   `stationary_ao_has_low_temporal_variance_and_fast_departure`,
   `sloped_occlusion_gradient_keeps_history_and_resets_without_slow_channel`,
-  `the_accumulation_keeps_its_visibility_once` (32 B/px at full rate, 28 under the
-  checkerboard) and, for a history under three frames,
+  `the_accumulation_keeps_its_visibility_once` (24 B/px at full rate, 20 under the
+  checkerboard), `the_history_s_depth_and_statistics_survive_their_packing` and, for a history under three frames,
   `temporal_visibility_accumulates_and_rejects_invalid_history`
   (`src/stages/opaque/ambient_occlusion/tests.rs`);
   `a_still_floor_follows_a_box_that_came_or_went`

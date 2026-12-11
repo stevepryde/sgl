@@ -29,11 +29,21 @@ pub fn limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
 /// `DEPTH_CLIP_CONTROL`, with which directional shadow casters draw with
 /// unclipped depth instead of emulating it in their shader, and
 /// `RG11B10UFLOAT_RENDERABLE`, with which bloom's mip chain is
-/// `Rg11b10Ufloat` instead of RGBA16F. Hardware ray tracing's feature is
-/// apart (`ray_tracing_features`).
+/// `Rg11b10Ufloat` instead of RGBA16F, and
+/// `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`, with which ambient
+/// occlusion's depth pyramid is `R16Float` instead of `R32Float`, asked for
+/// only where the adapter stores to `R16Float` (Vulkan and GL adapters may
+/// not). Hardware ray tracing's feature is apart (`ray_tracing_features`).
 pub fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    adapter.features()
-        & (wgpu::Features::DEPTH_CLIP_CONTROL | wgpu::Features::RG11B10UFLOAT_RENDERABLE)
+    let mut wanted = wgpu::Features::DEPTH_CLIP_CONTROL | wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+    if adapter
+        .get_texture_format_features(wgpu::TextureFormat::R16Float)
+        .flags
+        .contains(wgpu::TextureFormatFeatureFlags::STORAGE_WRITE_ONLY)
+    {
+        wanted |= wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+    }
+    adapter.features() & wanted
 }
 
 /// The features to request for FSR on `adapter`: its wgpu backend's, and the

@@ -21,14 +21,17 @@ struct Params {
 // What the last frame kept of a pixel and what this one keeps (`Kept`): the
 // accumulated visibility and world-space unit bent normal in one ambient
 // visibility word (`r32uint`, ambient_visibility.wgsl; also the stage's
-// output) and the packed `(view_depth_bits, chart)` pair (`rg32uint`).
+// output) and the view depth and anti-lag statistics in another
+// (`pack_depth_chart`).
 @group(0) @binding(4) var previous_visibility: texture_2d<u32>;
 @group(0) @binding(5) var previous_depth_chart: texture_2d<u32>;
 @group(0) @binding(6) var kept_visibility: texture_storage_2d<r32uint, write>;
-@group(0) @binding(7) var kept_depth_chart: texture_storage_2d<rg32uint, write>;
+@group(0) @binding(7) var kept_depth_chart: texture_storage_2d<r32uint, write>;
 // `main_pass`'s bent normals beside `current_ao` (`pack_bent`), one a
 // checkerboard pair at the pair's coordinates.
 @group(0) @binding(8) var current_bent: texture_2d<u32>;
+// Point/clamp, for `textureGather` over the history's bilinear footprint.
+@group(0) @binding(9) var point_sampler: sampler;
 
 // Specialized per quality tier: true for Medium/High/Ultra >= 16x16 (packed
 // checkerboard pairs in `current_ao`), false for Low and tiny targets.
@@ -57,9 +60,6 @@ const VISIBILITY_STEP: f32 = 1.0 / 255.0;
 // normal), where the 8-bit working bent normal's own step lies.
 const BENT_LEAST_WEIGHT: f32 = 1.0 / 8.0;
 
-// Packed 32-bit state (`rg32uint.y`): fast (11 bits, [0, 1]), temporal
-// deviation (10 bits, [0, 1]), and accumulated frame count (11 bits,
-// [0, MAX_HISTORY]).
 struct Kept {
     visibility: f32,
     bent: vec3<f32>,
@@ -68,25 +68,47 @@ struct Kept {
     fast: f32,
     deviation: f32,
 }
-fn pack_state(fast: f32, deviation: f32, count: f32) -> u32 {
-    let f = u32(clamp(fast, 0.0, 1.0) * 2047.0 + 0.5);
-    let d = u32(clamp(deviation, 0.0, 1.0) * 1023.0 + 0.5);
-    let c = u32(clamp(count / MAX_HISTORY, 0.0, 1.0) * 2047.0 + 0.5);
-    return f | (d << 11u) | (c << 21u);
+// One `r32uint` word (#1077) of the view depth and the anti-lag statistics:
+// - bits 0..12:  view depth, an unsigned half float less its two lowest
+//                mantissa bits: 0 where the sky keeps nothing, within 0.25%
+//                of any other depth from 2^-14 m to 65280 m, a quarter of
+//                DEPTH_THRESHOLD
+// - bits 13..19: fast, [0, 1] in 127 steps (half-step <= 1 visibility step)
+// - bits 20..26: temporal deviation, [0, 0.25] in 127 linear steps
+//                (~0.5 visibility step, avoiding low-bit EMA decay latching)
+// - bits 27..31: accumulated frame count, [1, MAX_HISTORY] in 31 exact
+//                one-frame steps (`count - 1`)
+// The greatest depth code is the greatest finite one: the next is infinity.
+const DEPTH_CODE_MASK: u32 = 0x1fffu;
+const GREATEST_DEPTH_CODE: u32 = 0x1effu;
+fn pack_depth_chart(depth: f32, fast: f32, deviation: f32, count: f32) -> u32 {
+    var z = 0u;
+    if depth > 0.0 {
+        let h = pack2x16float(vec2(clamp(depth, 0.0, 65504.0), 0.0)) & 0x7fffu;
+        z = clamp((h + 2u) >> 2u, 1u, GREATEST_DEPTH_CODE);
+    }
+    let f = u32(clamp(fast, 0.0, 1.0) * 127.0 + 0.5);
+    let d = u32(clamp(deviation * 4.0, 0.0, 1.0) * 127.0 + 0.5);
+    let c = u32(clamp(count - 1.0, 0.0, MAX_HISTORY - 1.0) + 0.5);
+    return z | (f << 13u) | (d << 20u) | (c << 27u);
 }
-fn unpack_state(packed: u32) -> vec3<f32> {
-    let f = f32(packed & 2047u) / 2047.0;
-    let d = f32((packed >> 11u) & 1023u) / 1023.0;
-    let c = f32(packed >> 21u) * (MAX_HISTORY / 2047.0);
+fn chart_depth(word: u32) -> f32 {
+    let z = word & DEPTH_CODE_MASK;
+    if z == 0u {
+        return 0.0;
+    }
+    return unpack2x16float(z << 2u).x;
+}
+// (fast, deviation, count).
+fn chart_state(word: u32) -> vec3<f32> {
+    let f = f32((word >> 13u) & 127u) / 127.0;
+    let d = f32((word >> 20u) & 127u) * (0.25 / 127.0);
+    let c = 1.0 + f32(word >> 27u);
     return vec3(f, d, c);
 }
 fn keep(q: vec2<i32>, k: Kept) {
     textureStore(kept_visibility, q, vec4(ambient_visibility_encode(k.visibility, k.bent), 0u, 0u, 0u));
-    textureStore(
-        kept_depth_chart,
-        q,
-        vec4(bitcast<u32>(k.depth), pack_state(k.fast, k.deviation, k.count), 0u, 0u),
-    );
+    textureStore(kept_depth_chart, q, vec4(pack_depth_chart(k.depth, k.fast, k.deviation, k.count), 0u, 0u, 0u));
 }
 
 fn current_at(q: vec2<i32>) -> f32 {
@@ -249,11 +271,11 @@ fn resolve_samples(
             if all(base >= vec2(0)) && all(base < size_i) {
                 // Issue depth+chart and visibility reads back-to-back so both
                 // DRAM fetches overlap instead of serializing on the depth test.
-                let dc = textureLoad(previous_depth_chart, base, 0);
+                let dc = textureLoad(previous_depth_chart, base, 0).x;
                 let old = previous_at(base);
-                let old_depth = bitcast<f32>(dc.x);
+                let old_depth = chart_depth(dc);
                 if old_depth > 0.0 && abs(old_depth - expected_depth) < DEPTH_THRESHOLD * old_depth {
-                    let s = unpack_state(dc.y);
+                    let s = chart_state(dc);
                     accumulated = vec2(old.x, min(s.z + 1.0, MAX_HISTORY));
                     accumulated_bent = old.yzw;
                     state = vec2(s.x, s.y * s.y);
@@ -265,23 +287,32 @@ fn resolve_samples(
             let offsets = array<vec2<i32>, 4>(vec2(0, 0), vec2(1, 0), vec2(0, 1), vec2(1, 1));
             let max_coord = vec2(select(base.x + 1, base.x, f.x == 0.0), select(base.y + 1, base.y, f.y == 0.0));
             if all(base >= vec2(0)) && all(max_coord < size_i) {
-                let at0 = base;
-                let at1 = min(base + vec2(1, 0), max_coord);
-                let at2 = min(base + vec2(0, 1), max_coord);
-                let at3 = min(base + vec2(1, 1), max_coord);
-                let dc0 = textureLoad(previous_depth_chart, at0, 0);
-                let old0 = previous_at(at0);
-                let dc1 = textureLoad(previous_depth_chart, at1, 0);
-                let old1 = previous_at(at1);
-                let dc2 = textureLoad(previous_depth_chart, at2, 0);
-                let old2 = previous_at(at2);
-                let dc3 = textureLoad(previous_depth_chart, at3, 0);
-                let old3 = previous_at(at3);
+                // Two gathers read the footprint's eight words. They sample
+                // the corner its four texels share, half a texel from where
+                // the choice of texels would change on either axis, so no
+                // rounding of the coordinate moves them and it needs no bias.
+                // Gather returns (0, 1), (1, 1), (1, 0), (0, 0): `.wzxy` is
+                // the order of `offsets`.
+                let corner = (vec2<f32>(base) + 1.0) / size_f;
+                var dcs = textureGather(0, previous_depth_chart, point_sampler, corner).wzxy;
+                var olds = textureGather(0, previous_visibility, point_sampler, corner).wzxy;
+                // An axis that lands on a texel centre has no second tap: the
+                // first stands in for it, so a texel of no weight (one past
+                // the last, which the sampler clamps, too) has no say in the
+                // plane test.
+                if f.x == 0.0 {
+                    dcs = dcs.xxzz;
+                    olds = olds.xxzz;
+                }
+                if f.y == 0.0 {
+                    dcs = dcs.xyxy;
+                    olds = olds.xyxy;
+                }
                 let depths = vec4(
-                    bitcast<f32>(dc0.x),
-                    bitcast<f32>(dc1.x),
-                    bitcast<f32>(dc2.x),
-                    bitcast<f32>(dc3.x),
+                    chart_depth(dcs.x),
+                    chart_depth(dcs.y),
+                    chart_depth(dcs.z),
+                    chart_depth(dcs.w),
                 );
                 // Perspective 1/Z is affine in screen coordinates on any 3D plane
                 // (D-152, D-189, AO-5): when all active taps are continuous
@@ -296,15 +327,13 @@ fn resolve_samples(
                     let plane_depth = 1.0 / dot(weights, vec4(1.0) / depths);
                     plane_valid = abs(plane_depth - expected_depth) < DEPTH_THRESHOLD * plane_depth;
                 }
-                let dcs = array<vec4<u32>, 4>(dc0, dc1, dc2, dc3);
-                let olds = array<vec4<f32>, 4>(old0, old1, old2, old3);
                 for (var i = 0u; i < REPROJECTION_TAPS; i++) {
                     let w = weights[i];
                     if w <= 0.0 { continue; }
                     let old_depth = depths[i];
                     if plane_valid || (old_depth > 0.0 && abs(old_depth - expected_depth) < DEPTH_THRESHOLD * old_depth) {
-                        let s = unpack_state(dcs[i].y);
-                        let old = olds[i];
+                        let s = chart_state(dcs[i]);
+                        let old = ambient_visibility_decode(olds[i]);
                         accumulated += vec2(old.x, min(s.z + 1.0, MAX_HISTORY)) * w;
                         accumulated_bent += old.yzw * w;
                         state += vec2(s.x, s.y * s.y) * w;
@@ -317,11 +346,11 @@ fn resolve_samples(
                     if w <= 0.0 { continue; }
                     let at = base + offsets[i];
                     if all(at >= vec2(0)) && all(at < size_i) {
-                        let dc = textureLoad(previous_depth_chart, at, 0);
+                        let dc = textureLoad(previous_depth_chart, at, 0).x;
                         let old = previous_at(at);
-                        let old_depth = bitcast<f32>(dc.x);
+                        let old_depth = chart_depth(dc);
                         if old_depth > 0.0 && abs(old_depth - expected_depth) < DEPTH_THRESHOLD * old_depth {
-                            let s = unpack_state(dc.y);
+                            let s = chart_state(dc);
                             accumulated += vec2(old.x, min(s.z + 1.0, MAX_HISTORY)) * w;
                             accumulated_bent += old.yzw * w;
                             state += vec2(s.x, s.y * s.y) * w;
@@ -348,7 +377,7 @@ fn resolve_samples(
         count = select(max(1.0, motion_factor * accumulated.y), accumulated.y, inside);
         // ReBLUR-style fast-history anti-lag (AO-11): compares the short fast
         // history directly against the main accumulated visibility (`accumulated.x`)
-        // with no separate `slow` channel, saving 8 B/px (40 -> 32 B/px).
+        // with no separate `slow` channel.
         let kept_frames = accumulated.y - 1.0;
         fast = mix(state.x, about_x, FAST_RATE);
         if kept_frames >= ANTILAG_MIN_FRAMES {
