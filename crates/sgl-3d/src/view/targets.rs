@@ -245,7 +245,7 @@ impl SharedTargets {
                 "HDR composition",
                 size,
                 gbuffer::COLOR,
-                wgpu::TextureUsages::STORAGE_BINDING,
+                wgpu::TextureUsages::empty(),
             ),
             temporal_masks: None,
             masks_bound: false,

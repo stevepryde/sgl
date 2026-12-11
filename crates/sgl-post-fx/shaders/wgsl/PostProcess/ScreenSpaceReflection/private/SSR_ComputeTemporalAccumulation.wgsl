@@ -40,7 +40,11 @@
 @group(0) @binding(15) var g_TextureNormal: texture_2d<f32>;
 
 @group(0) @binding(16) var g_OutputRadiance: texture_storage_2d<rgba16float, write>;
+#if SSR_OPTION_COMPACT_FORMATS
+@group(0) @binding(17) var g_OutputVariance: texture_storage_2d<r16float, write>;
+#else
 @group(0) @binding(17) var g_OutputVariance: texture_storage_2d<r32float, write>;
+#endif
 
 // The radiance of a workgroup's tile and of SSR_STATISTIC_RADIUS pixels
 // around it, which ComputePixelStatistic's neighbourhoods reach.
@@ -121,8 +125,16 @@ fn SamplePrevRadianceLinear(PixelCoord: vec2<f32>) -> vec4<f32>
     return textureSampleLevel(g_TexturePrevRadiance, g_TexturePrevRadiance_sampler, Texcoord, 0.0);
 }
 
-// PROVENANCE.md DFX-72: the variance is R32Float, the one-channel float format WebGPU stores to,
-// which it does not filter: the sampler's four clamped texels and weights.
+// PROVENANCE.md DFX-72: when adapter-specific storage formats are available,
+// variance is R16Float (filterable in hardware, 2 B/px); otherwise R32Float
+// (4 B/px, filtered manually because core WebGPU does not filter R32Float).
+#if SSR_OPTION_COMPACT_FORMATS
+fn SamplePrevVarianceLinear(PixelCoord: vec2<f32>) -> f32
+{
+    let Texcoord = PixelCoord * cbCameraAttribs.g_CurrCamera.f4ViewportSize.zw;
+    return textureSampleLevel(g_TexturePrevVariance, g_TexturePrevRadiance_sampler, Texcoord, 0.0).x;
+}
+#else
 fn SamplePrevVarianceLinear(PixelCoord: vec2<f32>) -> f32
 {
     var FetchCoords: vec4<i32>;
@@ -131,6 +143,7 @@ fn SamplePrevVarianceLinear(PixelCoord: vec2<f32>) -> f32
     return dot(Weights, vec4<f32>(LoadPrevVariance(FetchCoords.xy), LoadPrevVariance(FetchCoords.zy),
                                   LoadPrevVariance(FetchCoords.xw), LoadPrevVariance(FetchCoords.zw)));
 }
+#endif
 
 // TODO: Use normals to compute disocclusion
 // Welford's online algorithm:
@@ -162,7 +175,7 @@ fn ComputePixelStatistic(Local: vec2<i32>) -> PixelStatistic
 // surface: its previous depth agrees with `CurrCamZ` to half the threshold.
 fn SearchCornerPasses(FetchCoord: vec2<i32>, JitterDeltaPixels: vec2<f32>, CurrCamZ: f32) -> bool
 {
-    return PreviousDepthDisocclusion(g_TexturePrevDepth, vec2<f32>(FetchCoord) + 0.5 + JitterDeltaPixels, CurrCamZ) > (SSR_DISOCCLUSION_THRESHOLD / 2.0);
+    return PreviousDepthAgrees(g_TexturePrevDepth, vec2<f32>(FetchCoord) + 0.5 + JitterDeltaPixels, CurrCamZ, SSR_DISOCCLUSION_HALF_REL_LIMIT);
 }
 
 // PROVENANCE.md DFX-70: SearchCornerPasses of a corner, once. The nine
@@ -207,7 +220,7 @@ fn ComputeReprojection(PrevPos: vec2<f32>, PrevColor: vec4<f32>, CurrDepth: f32)
     {
         Desc.PrevCoord = PrevPos;
         Desc.Color     = PrevColor;
-        Desc.IsSuccess = PreviousDepthDisocclusion(g_TexturePrevDepth, PrevPos + JitterDeltaPixels, CurrCamZ) > SSR_DISOCCLUSION_THRESHOLD;
+        Desc.IsSuccess = PreviousDepthAgrees(g_TexturePrevDepth, PrevPos + JitterDeltaPixels, CurrCamZ, SSR_DISOCCLUSION_REL_LIMIT);
     }
 
     let DepthDim = vec2<i32>(textureDimensions(g_TextureDepth));
@@ -335,12 +348,6 @@ fn Accumulate(Pixel: vec2<i32>, Local: vec2<i32>) -> Accumulation
     let PrevReflectionHit = PreviousCameraPixel(Position + Curr.f2Jitter * NdcToPixels, HitDepth)
                             - Prev.f2Jitter * NdcToPixels;
 
-    let PrevColorIncidentPoint = SamplePrevRadianceLinear(PrevIncidentPoint);
-    let PrevColorReflectionHit = SamplePrevRadianceLinear(PrevReflectionHit);
-
-    let PrevDistanceIncidentPoint = abs(Luminance(PrevColorIncidentPoint.rgb) - CurrentLuminance);
-    let PrevDistanceReflectionHit = abs(Luminance(PrevColorReflectionHit.rgb) - CurrentLuminance);
-
     // PROVENANCE.md DFX-57: a clamp-to-edge sample outside the previous
     // viewport is not a candidate, even when its luminance fits better.
     // This also excludes DFX-31's behind-camera sentinel.
@@ -355,9 +362,23 @@ fn Accumulate(Pixel: vec2<i32>, Local: vec2<i32>) -> Accumulation
 #else
     let HasSeparateHit = HitDepth != SurfaceDepth;
 #endif
-    let UseIncidentPoint = !HitInside || (IncidentInside && (!HasSeparateHit || PrevDistanceIncidentPoint < PrevDistanceReflectionHit));
+    var UseIncidentPoint = !HitInside || (IncidentInside && !HasSeparateHit);
+    var PrevColor = vec4<f32>(0.0);
+    if (UseIncidentPoint) {
+        if (IncidentInside) {
+            PrevColor = SamplePrevRadianceLinear(PrevIncidentPoint);
+        }
+    } else if (!IncidentInside) {
+        PrevColor = SamplePrevRadianceLinear(PrevReflectionHit);
+    } else {
+        let PrevColorIncidentPoint = SamplePrevRadianceLinear(PrevIncidentPoint);
+        let PrevColorReflectionHit = SamplePrevRadianceLinear(PrevReflectionHit);
+        let PrevDistanceIncidentPoint = abs(Luminance(PrevColorIncidentPoint.rgb) - CurrentLuminance);
+        let PrevDistanceReflectionHit = abs(Luminance(PrevColorReflectionHit.rgb) - CurrentLuminance);
+        UseIncidentPoint = PrevDistanceIncidentPoint < PrevDistanceReflectionHit;
+        PrevColor = select(PrevColorReflectionHit, PrevColorIncidentPoint, UseIncidentPoint);
+    }
     let PrevCoord = select(PrevReflectionHit, PrevIncidentPoint, UseIncidentPoint);
-    let PrevColor = select(PrevColorReflectionHit, PrevColorIncidentPoint, UseIncidentPoint);
     let ExpectedPrevDepth = LoadExpectedPrevDepth(Pixel, SurfaceDepth, Motion.zw);
     let Reprojection = ComputeReprojection(PrevCoord, PrevColor, ExpectedPrevDepth);
 

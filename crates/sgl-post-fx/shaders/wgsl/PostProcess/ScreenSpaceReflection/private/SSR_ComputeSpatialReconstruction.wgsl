@@ -75,54 +75,80 @@ fn ComputeBlurKernelRotation(PixelCoord: vec2<u32>, FrameIndex: u32) -> vec4<f32
     return GetRotator(2.0 * M_PI * Angle);
 }
 
-fn ComputeWeightRayLength(PixelCoord: vec2<i32>, V: vec3<f32>, N: vec3<f32>, Roughness: f32, NdotV: f32, Weight: f32) -> vec2<f32>
+// Loop-invariant GGX terms shared across all spatial reconstruction taps,
+// matching PBR_Common's SmithGGXVisibilityCorrelated and NormalDistribution_GGX.
+struct SpatialGgxTerms
+{
+    AlphaSq: f32,
+    OneMinusAlphaSq: f32,
+    GgxVFactor: f32,
+    NdfAlphaSq: f32,
+}
+
+fn PrepareSpatialGgx(Roughness: f32, NdotV: f32) -> SpatialGgxTerms
+{
+    let Alpha = Roughness * Roughness;
+    let AlphaSq = Alpha * Alpha;
+    let OneMinusAlphaSq = 1.0 - AlphaSq;
+    let GgxVFactor = sqrt(max(NdotV * NdotV * OneMinusAlphaSq + AlphaSq, 1e-7));
+    let NdfAlpha = max(Alpha, 1e-3);
+    let NdfAlphaSq = NdfAlpha * NdfAlpha;
+    return SpatialGgxTerms(AlphaSq, OneMinusAlphaSq, GgxVFactor, NdfAlphaSq);
+}
+
+fn ComputeWeightRayLengthPrepared(PixelCoord: vec2<i32>, V: vec3<f32>, N: vec3<f32>, Ggx: SpatialGgxTerms, NdotV: f32, Weight: f32) -> vec2<f32>
 {
     let RayDirectionPDF = HlslLoad(g_TextureRayDirectionPDF, PixelCoord, 0);
-    let RayLength = length(RayDirectionPDF.xyz);
-    if (RayLength < 1e-6)
+    let RayLenSq = dot(RayDirectionPDF.xyz, RayDirectionPDF.xyz);
+    if (RayLenSq < 1e-12)
     {
         return vec2<f32>(1e-6, 1e-6);
     }
-    else
+    let InvRayLen = inverseSqrt(RayLenSq);
+    let RayLength = RayLenSq * InvRayLen;
+    let L = RayDirectionPDF.xyz * InvRayLen;
+    let PDF = RayDirectionPDF.w;
+
+    // PROVENANCE.md DFX-66: a ray straight along the view direction
+    // (L == -V) has no half vector, and normalize(0) is NaN. pbrt-v4's
+    // microfacet BxDFs reflect nothing there, so neither does this.
+    let HalfSum = L + V;
+    let HalfLenSq = dot(HalfSum, HalfSum);
+    if (!(HalfLenSq > 0.0))
     {
-        let RayDirection = RayDirectionPDF.xyz / RayLength;
-        let PDF = RayDirectionPDF.w;
-        let AlphaRoughness = Roughness * Roughness;
-
-        let L = RayDirection;
-        // PROVENANCE.md DFX-66: a ray straight along the view direction
-        // (L == -V) has no half vector, and normalize(0) is NaN. pbrt-v4's
-        // microfacet BxDFs reflect nothing there, so neither does this.
-        let HalfSum = L + V;
-        if (!(dot(HalfSum, HalfSum) > 0.0))
-        {
-            return vec2<f32>(1e-6, RayLength);
-        }
-        let H = normalize(HalfSum);
-
-        let NdotH = saturate(dot(N, H));
-        let NdotL = saturate(dot(N, L));
-
-        let Vis = SmithGGXVisibilityCorrelated(NdotL, NdotV, AlphaRoughness);
-        let D = NormalDistribution_GGX(NdotH, AlphaRoughness);
-        var LocalBRDF = Vis * D * NdotL;
-        LocalBRDF *= Weight;
-        return vec2<f32>(max(LocalBRDF / max(PDF, 1e-5), 1e-6), RayLength);
+        return vec2<f32>(1e-6, RayLength);
     }
+    let H = HalfSum * inverseSqrt(HalfLenSq);
+
+    let NdotH = saturate(dot(N, H));
+    let NdotL = saturate(dot(N, L));
+
+    let GgxV = NdotL * Ggx.GgxVFactor;
+    let GgxL = NdotV * sqrt(max(NdotL * NdotL * Ggx.OneMinusAlphaSq + Ggx.AlphaSq, 1e-7));
+    let Vis = 0.5 / (GgxV + GgxL);
+    let nh2 = NdotH * NdotH;
+    let f = nh2 * Ggx.NdfAlphaSq + (1.0 - nh2);
+    let D = Ggx.NdfAlphaSq / max(PI * f * f, 1e-9);
+    let LocalBRDF = Vis * D * NdotL * Weight;
+    return vec2<f32>(max(LocalBRDF / max(PDF, 1e-5), 1e-6), RayLength);
 }
 
-// Weighted incremental variance
-// https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance
+fn ComputeWeightRayLength(PixelCoord: vec2<i32>, V: vec3<f32>, N: vec3<f32>, Roughness: f32, NdotV: f32, Weight: f32) -> vec2<f32>
+{
+    return ComputeWeightRayLengthPrepared(PixelCoord, V, N, PrepareSpatialGgx(Roughness, NdotV), NdotV, Weight);
+}
+
+// Weighted moments over tone-mapped luminance Value in [0, 1): avoids the
+// per-sample division of online Welford while remaining numerically exact.
 fn ComputeWeightedVariance(Stat: ptr<function, PixelAreaStatistic>, SampleColor: vec4<f32>, Weight: f32)
 {
     (*Stat).ColorSum += Weight * SampleColor;
     (*Stat).WeightSum += Weight;
 
     let Value = Luminance(SampleColor.rgb);
-    let PrevMean = (*Stat).Mean;
-
-    (*Stat).Mean += Weight * (1.0 / (*Stat).WeightSum) * (Value - PrevMean);
-    (*Stat).Variance += Weight * (Value - PrevMean) * (Value - (*Stat).Mean);
+    let WeightedValue = Weight * Value;
+    (*Stat).Mean += WeightedValue;
+    (*Stat).Variance += WeightedValue * Value;
 }
 
 // PROVENANCE.md DFX-25: the depth of the reflection's virtual point, the hit
@@ -166,20 +192,19 @@ const SSR_SPATIAL_RECONSTRUCTION_WEIGHTS = array<f32, SSR_SPATIAL_RECONSTRUCTION
     0.758268833, 0.940613329, 0.613583684, 0.650469303,
 );
 
+const SSR_SPATIAL_RECONSTRUCTION_POISSON = array<vec2<f32>, SSR_SPATIAL_RECONSTRUCTION_SAMPLES>(
+    vec2<f32>(-0.4706069, -0.4427112),
+    vec2<f32>(-0.9057375,  0.3003471),
+    vec2<f32>(-0.3487388,  0.4037880),
+    vec2<f32>( 0.1023042,  0.6439373),
+    vec2<f32>( 0.5699277,  0.3513750),
+    vec2<f32>( 0.2939128, -0.1131226),
+    vec2<f32>( 0.7836658, -0.4208784),
+    vec2<f32>( 0.1564120, -0.8198990),
+);
+
 fn Reconstruct(PixelCoord: vec2<i32>, Roughness: f32) -> Reconstruction
 {
-    // samples = 8, min distance = 0.5, average samples on radius = 2
-    // WGSL: no unary plus on literals.
-    var Poisson: array<vec3<f32>, SSR_SPATIAL_RECONSTRUCTION_SAMPLES>;
-    Poisson[0] = vec3<f32>(-0.4706069, -0.4427112, 0.6461146);
-    Poisson[1] = vec3<f32>(-0.9057375, 0.3003471, 0.9542373);
-    Poisson[2] = vec3<f32>(-0.3487388, 0.4037880, 0.5335386);
-    Poisson[3] = vec3<f32>(0.1023042, 0.6439373, 0.6520134);
-    Poisson[4] = vec3<f32>(0.5699277, 0.3513750, 0.6695386);
-    Poisson[5] = vec3<f32>(0.2939128, -0.1131226, 0.3149309);
-    Poisson[6] = vec3<f32>(0.7836658, -0.4208784, 0.8895339);
-    Poisson[7] = vec3<f32>(0.1564120, -0.8198990, 0.8346850);
-
     let Position = vec2<f32>(PixelCoord) + 0.5;
     let ScreenCoordUV = Position * g_Camera.f4ViewportSize.zw;
     let Depth = LoadDepth(PixelCoord);
@@ -189,6 +214,7 @@ fn Reconstruct(PixelCoord: vec2<i32>, Roughness: f32) -> Reconstruction
     // DFX-40: clamped above 0 as Filament (MIN_N_DOT_V) and Bevy clamp it: at 0 a mirror's
     // visibility term is 0.5 / 0 and the weight NaN.
     let NdotV = clamp(dot(NormalWS, ViewWS), 1e-4, 1.0);
+    let Ggx = PrepareSpatialGgx(Roughness, NdotV);
 
     // PROVENANCE.md DFX-66: a mirror's kernel radius is under 0.4 px (at
     // most SSR_SPATIAL_RECONSTRUCTION_MAX_RADIUS times saturate(5 * 0.01))
@@ -205,7 +231,7 @@ fn Reconstruct(PixelCoord: vec2<i32>, Roughness: f32) -> Reconstruction
         {
             CenterDisagreement = saturate(textureLoad(g_SourceMotionDisagreement, CenterCoord, 0).r);
             // The centre's spatial weight, at distance 0, is 1.
-            let WeightLength = ComputeWeightRayLength(CenterCoord, ViewWS, NormalWS, Roughness, NdotV, 1.0);
+            let WeightLength = ComputeWeightRayLengthPrepared(CenterCoord, ViewWS, NormalWS, Ggx, NdotV, 1.0);
             if (WeightLength.x > 1.0e-6)
             {
                 CenterHitDistance = WeightLength.y;
@@ -233,10 +259,10 @@ fn Reconstruct(PixelCoord: vec2<i32>, Roughness: f32) -> Reconstruction
     // TODO: Try to implement sampling from https://youtu.be/MyTOGHqyquU?t=1043
     for (var SampleIdx = 0; SampleIdx < SSR_SPATIAL_RECONSTRUCTION_SAMPLES; SampleIdx++)
     {
-        let Xi = RotateVector(Rotator, Poisson[SampleIdx].xy);
+        let Xi = RotateVector(Rotator, SSR_SPATIAL_RECONSTRUCTION_POISSON[SampleIdx]);
         let SampleCoord = ReconstructionTapCoord(Position, Radius * Xi);
         let WeightS = SSR_SPATIAL_RECONSTRUCTION_WEIGHTS[SampleIdx];
-        let WeightLength = ComputeWeightRayLength(SampleCoord, ViewWS, NormalWS, Roughness, NdotV, WeightS);
+        let WeightLength = ComputeWeightRayLengthPrepared(SampleCoord, ViewWS, NormalWS, Ggx, NdotV, WeightS);
         var SampleColor = HlslLoad(g_TextureIntersectSpecular, SampleCoord, 0);
         // DFX-16: tone-map before averaging so a single bright hit cannot dominate;
         // confidence shares the weight (DFX-17).
@@ -256,7 +282,8 @@ fn Reconstruct(PixelCoord: vec2<i32>, Roughness: f32) -> Reconstruction
     }
 
     var Output: Reconstruction;
-    Output.ResolvedRadiance = PixelAreaStat.ColorSum / max(PixelAreaStat.WeightSum, 1e-6f);
+    let InvWeightSum = 1.0 / max(PixelAreaStat.WeightSum, 1e-6f);
+    Output.ResolvedRadiance = PixelAreaStat.ColorSum * InvWeightSum;
     // DFX-16: undo the tone mapping. DFX-46: at most HALF_MAX, which rounding
     // past it near luminance 1 would carry to +infinity in the RGBA16F target.
     Output.ResolvedRadiance = min(Output.ResolvedRadiance / (1.0 - Luminance(Output.ResolvedRadiance.rgb)), vec4<f32>(HALF_MAX));
@@ -266,7 +293,9 @@ fn Reconstruct(PixelCoord: vec2<i32>, Roughness: f32) -> Reconstruction
     if (PixelAreaStat.ColorSum.a > 0.0) {
         RelativeDisagreement = saturate(SourceDisagreement / PixelAreaStat.ColorSum.a);
     }
-    Output.VarianceAndSourceDisagreement = vec2<f32>(PixelAreaStat.Variance / max(PixelAreaStat.WeightSum, 1e-6f), RelativeDisagreement);
+    let MeanLum = PixelAreaStat.Mean * InvWeightSum;
+    let Variance = max(PixelAreaStat.Variance * InvWeightSum - MeanLum * MeanLum, 0.0);
+    Output.VarianceAndSourceDisagreement = vec2<f32>(Variance, RelativeDisagreement);
     Output.ResolvedDepth = ComputeResolvedDepth(PositionWS, Depth, NearestSurfaceHitDistance);
     return Output;
 }

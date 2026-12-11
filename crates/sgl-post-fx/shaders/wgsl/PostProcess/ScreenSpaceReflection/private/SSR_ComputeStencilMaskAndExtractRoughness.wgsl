@@ -83,7 +83,11 @@ fn ListHalfResolutionRayTilesCS(@builtin(workgroup_id) WorkGroup: vec3<u32>,
 @group(0) @binding(1) var g_TextureMaterialParameters: texture_2d<f32>;
 // WGSL: the depth buffer binds as a depth texture.
 @group(0) @binding(2) var g_TextureDepth: texture_depth_2d;
+#if SSR_OPTION_COMPACT_FORMATS
+@group(0) @binding(3) var g_OutputMask: texture_storage_2d<rg8unorm, write>;
+#else
 @group(0) @binding(3) var g_OutputMask: texture_storage_2d<rgba8unorm, write>;
+#endif
 
 // The material's roughness as it is stored; negative where the caller has
 // the pixel untraced (PROVENANCE.md DFX-71).

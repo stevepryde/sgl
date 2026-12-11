@@ -81,12 +81,22 @@ fn VirtualImageOverlap(ImageWS: vec3<f32>, Translation: vec3<f32>, SampleOffset:
     return PixelFootprintOverlap(SampleOffset, Offset);
 }
 
-fn ComputeDisocclusion(CurrCameraZ_: f32, PrevCameraZ_: f32) -> f32
+// Exact algebraic equivalents of exp(-diff) > SSR_DISOCCLUSION_THRESHOLD (0.9)
+// and exp(-diff) > SSR_DISOCCLUSION_THRESHOLD / 2.0 (0.45):
+// -ln(0.9) = 0.10536051565782628, -ln(0.45) = 0.7985076962177716.
+const SSR_DISOCCLUSION_REL_LIMIT = 0.10536051565782628;
+const SSR_DISOCCLUSION_HALF_REL_LIMIT = 0.7985076962177716;
+
+fn DepthRelDiff(CurrCameraZ_: f32, PrevCameraZ_: f32) -> f32
 {
-    // WGSL: parameters are immutable; the upstream in-parameters are copied.
     let CurrCameraZ = abs(CurrCameraZ_);
     let PrevCameraZ = abs(PrevCameraZ_);
-    return exp(-abs(CurrCameraZ - PrevCameraZ) / max(max(CurrCameraZ, PrevCameraZ), 1e-6));
+    return abs(CurrCameraZ - PrevCameraZ) / max(max(CurrCameraZ, PrevCameraZ), 1e-6);
+}
+
+fn ComputeDisocclusion(CurrCameraZ_: f32, PrevCameraZ_: f32) -> f32
+{
+    return exp(-DepthRelDiff(CurrCameraZ_, PrevCameraZ_));
 }
 
 // Evaluates depth disocclusion against `PrevDepthTex` at `PrevDepthPos`
@@ -120,7 +130,10 @@ fn PreviousTapsDisocclusion(D00: f32, D10: f32, D01: f32, D11: f32, Frac: vec2<f
     let NearX0 = select(D00, D10, Frac.x >= 0.5);
     let NearX1 = select(D01, D11, Frac.x >= 0.5);
     let Nearest = select(NearX0, NearX1, Frac.y >= 0.5);
-    var Weight = select(0.0, ComputeDisocclusion(ExpectedCamZ, DepthToCameraZ(Nearest, Prev.mProj)), !IsPreviousBackground(Nearest));
+    var BestDiff = 1e30;
+    if (!IsPreviousBackground(Nearest)) {
+        BestDiff = DepthRelDiff(ExpectedCamZ, DepthToCameraZ(Nearest, Prev.mProj));
+    }
     if (!IsPreviousBackground(D00) && !IsPreviousBackground(D10) && !IsPreviousBackground(D01) && !IsPreviousBackground(D11))
     {
         let Z00 = abs(DepthToCameraZ(D00, Prev.mProj));
@@ -133,10 +146,120 @@ fn PreviousTapsDisocclusion(D00: f32, D10: f32, D01: f32, D11: f32, Frac: vec2<f
         {
             let InterpD = mix(mix(D00, D10, Frac.x), mix(D01, D11, Frac.x), Frac.y);
             let InterpZ = DepthToCameraZ(InterpD, Prev.mProj);
-            Weight = max(Weight, ComputeDisocclusion(ExpectedCamZ, InterpZ));
+            BestDiff = min(BestDiff, DepthRelDiff(ExpectedCamZ, InterpZ));
         }
     }
-    return Weight;
+    return select(0.0, exp(-BestDiff), BestDiff < 1e29);
+}
+
+// Fast exact predicate for PreviousDepthDisocclusion(...) > exp(-MaxRelDiff):
+// checks the nearest previous-depth texel first (1 load, 1 DepthToCameraZ,
+// 0 exp), loading the other three bilinear corners only when the nearest tap
+// fails and plane-exact bilinear depth is needed.
+fn PreviousDepthAgrees(PrevDepthTex: texture_depth_2d, PrevDepthPos: vec2<f32>, ExpectedCamZ: f32, MaxRelDiff: f32) -> bool
+{
+    let Prev = cbCameraAttribs.g_PrevCamera;
+    let Dim = vec2<i32>(textureDimensions(PrevDepthTex));
+    let Last = Dim - vec2<i32>(1);
+    let Pos = PrevDepthPos - vec2<f32>(0.5);
+    let Base = vec2<i32>(floor(Pos));
+    let Frac = Pos - floor(Pos);
+    let NearOffset = vec2<i32>(select(0, 1, Frac.x >= 0.5), select(0, 1, Frac.y >= 0.5));
+    let NearDepth = LoadPreviousDepth(PrevDepthTex, clamp(Base + NearOffset, vec2<i32>(0), Last));
+    if (!IsPreviousBackground(NearDepth)
+        && DepthRelDiff(ExpectedCamZ, DepthToCameraZ(NearDepth, Prev.mProj)) < MaxRelDiff)
+    {
+        return true;
+    }
+    if (IsPreviousBackground(NearDepth)) {
+        return false;
+    }
+    let D00 = select(LoadPreviousDepth(PrevDepthTex, clamp(Base, vec2<i32>(0), Last)), NearDepth, all(NearOffset == vec2<i32>(0, 0)));
+    let D10 = select(LoadPreviousDepth(PrevDepthTex, clamp(Base + vec2<i32>(1, 0), vec2<i32>(0), Last)), NearDepth, all(NearOffset == vec2<i32>(1, 0)));
+    let D01 = select(LoadPreviousDepth(PrevDepthTex, clamp(Base + vec2<i32>(0, 1), vec2<i32>(0), Last)), NearDepth, all(NearOffset == vec2<i32>(0, 1)));
+    let D11 = select(LoadPreviousDepth(PrevDepthTex, clamp(Base + vec2<i32>(1, 1), vec2<i32>(0), Last)), NearDepth, all(NearOffset == vec2<i32>(1, 1)));
+    if (!IsPreviousBackground(D00) && !IsPreviousBackground(D10) && !IsPreviousBackground(D01) && !IsPreviousBackground(D11))
+    {
+        let Z00 = abs(DepthToCameraZ(D00, Prev.mProj));
+        let Z10 = abs(DepthToCameraZ(D10, Prev.mProj));
+        let Z01 = abs(DepthToCameraZ(D01, Prev.mProj));
+        let Z11 = abs(DepthToCameraZ(D11, Prev.mProj));
+        let MinZ = min(min(Z00, Z10), min(Z01, Z11));
+        let MaxZ = max(max(Z00, Z10), max(Z01, Z11));
+        if (MinZ > 0.0 && MaxZ <= MinZ * 2.0)
+        {
+            let InterpD = mix(mix(D00, D10, Frac.x), mix(D01, D11, Frac.x), Frac.y);
+            let InterpZ = DepthToCameraZ(InterpD, Prev.mProj);
+            return DepthRelDiff(ExpectedCamZ, InterpZ) < MaxRelDiff;
+        }
+    }
+    return false;
+}
+
+// Fast exact predicate for PreviousSourceDepthDisocclusion(...) > SSR_DISOCCLUSION_THRESHOLD:
+// checks the nearest previous-depth texel first (1 load, 1 DepthToCameraZ, 0 exp),
+// loading the remaining 3 corners of the 2x2 footprint only at silhouette edges.
+fn PreviousSourceDepthAgrees(PrevDepthTex: texture_depth_2d, PrevDepthPos: vec2<f32>, ExpectedCamZ: f32) -> bool
+{
+    let Prev = cbCameraAttribs.g_PrevCamera;
+    let Dim = vec2<i32>(textureDimensions(PrevDepthTex));
+    let Last = Dim - vec2<i32>(1);
+    let Pos = PrevDepthPos - vec2<f32>(0.5);
+    let Base = vec2<i32>(floor(Pos));
+    let Frac = Pos - floor(Pos);
+    let NearOffset = vec2<i32>(select(0, 1, Frac.x >= 0.5), select(0, 1, Frac.y >= 0.5));
+    let NearDepth = LoadPreviousDepth(PrevDepthTex, clamp(Base + NearOffset, vec2<i32>(0), Last));
+    if (!IsPreviousBackground(NearDepth)
+        && DepthRelDiff(ExpectedCamZ, DepthToCameraZ(NearDepth, Prev.mProj)) < SSR_DISOCCLUSION_REL_LIMIT)
+    {
+        return true;
+    }
+    let D00 = select(LoadPreviousDepth(PrevDepthTex, clamp(Base, vec2<i32>(0), Last)), NearDepth, all(NearOffset == vec2<i32>(0, 0)));
+    let D10 = select(LoadPreviousDepth(PrevDepthTex, clamp(Base + vec2<i32>(1, 0), vec2<i32>(0), Last)), NearDepth, all(NearOffset == vec2<i32>(1, 0)));
+    let D01 = select(LoadPreviousDepth(PrevDepthTex, clamp(Base + vec2<i32>(0, 1), vec2<i32>(0), Last)), NearDepth, all(NearOffset == vec2<i32>(0, 1)));
+    let D11 = select(LoadPreviousDepth(PrevDepthTex, clamp(Base + vec2<i32>(1, 1), vec2<i32>(0), Last)), NearDepth, all(NearOffset == vec2<i32>(1, 1)));
+    let B00 = IsPreviousBackground(D00);
+    let B10 = IsPreviousBackground(D10);
+    let B01 = IsPreviousBackground(D01);
+    let B11 = IsPreviousBackground(D11);
+    var Z00 = 0.0;
+    var Z10 = 0.0;
+    var Z01 = 0.0;
+    var Z11 = 0.0;
+    if (!B00) {
+        Z00 = DepthToCameraZ(D00, Prev.mProj);
+        if (DepthRelDiff(ExpectedCamZ, Z00) < SSR_DISOCCLUSION_REL_LIMIT) { return true; }
+    }
+    if (!B10) {
+        Z10 = DepthToCameraZ(D10, Prev.mProj);
+        if (DepthRelDiff(ExpectedCamZ, Z10) < SSR_DISOCCLUSION_REL_LIMIT) { return true; }
+    }
+    if (!B01) {
+        Z01 = DepthToCameraZ(D01, Prev.mProj);
+        if (DepthRelDiff(ExpectedCamZ, Z01) < SSR_DISOCCLUSION_REL_LIMIT) { return true; }
+    }
+    if (!B11) {
+        Z11 = DepthToCameraZ(D11, Prev.mProj);
+        if (DepthRelDiff(ExpectedCamZ, Z11) < SSR_DISOCCLUSION_REL_LIMIT) { return true; }
+    }
+    if (!B00 && !B10 && !B01 && !B11)
+    {
+        let A00 = abs(Z00);
+        let A10 = abs(Z10);
+        let A01 = abs(Z01);
+        let A11 = abs(Z11);
+        let MinZ = min(min(A00, A10), min(A01, A11));
+        let MaxZ = max(max(A00, A10), max(A01, A11));
+        if (MinZ > 0.0 && MaxZ <= MinZ * 2.0)
+        {
+            let InterpD = mix(mix(D00, D10, Frac.x), mix(D01, D11, Frac.x), Frac.y);
+            let InterpZ = DepthToCameraZ(InterpD, Prev.mProj);
+            if (DepthRelDiff(ExpectedCamZ, InterpZ) < SSR_DISOCCLUSION_REL_LIMIT) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // Like PreviousDepthDisocclusion, for reflected-source visibility validation

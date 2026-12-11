@@ -42,14 +42,18 @@ struct ReflectionEnvironment {
 @group(0) @binding(12) var<uniform> env:ReflectionEnvironment;
 @group(0) @binding(13) var receiver_material:texture_2d<f32>;
 
+// A receiver's specular lobes (specular_lobes.wgsl) from its decoded G-buffer
+// normals, view vector and decoded anisotropy vector.
+fn source_lobes_decoded(base:vec3<f32>,coat_normal:vec3<f32>,view:vec3<f32>,material:GBufferMaterial,f0:vec4<f32>,aniso:vec4<f32>)->array<SpecularLobe,2> {
+ let base_dfg=lookup_dfg(source_lookup_tables,environment_sampler,specular_nv(base,view),material.roughness);
+ return specular_lobes(base,coat_normal,view,f0.rgb,material.f90,material.roughness,base_dfg,material.coat,material.coat_roughness,aniso,source_lookup_tables,environment_sampler);
+}
 // A receiver's specular lobes (specular_lobes.wgsl) from its G-buffer at
 // `world`, seen from the camera; `anisotropy` is its anisotropy target's
 // texel (gbuffer_anisotropy).
 fn source_lobes(normals:vec4<f32>,material:GBufferMaterial,f0:vec4<f32>,anisotropy:vec4<f32>,world:vec3<f32>,camera:SourceCamera)->array<SpecularLobe,2> {
  let view=pbr_view(world,camera.eye.xyz,-camera.forward,(camera.flags&SOURCE_ORTHOGRAPHIC)==0u);
- let normal=gbuffer_base_normal(normals);
- let base_dfg=lookup_dfg(source_lookup_tables,environment_sampler,specular_nv(normal,view),material.roughness);
- return specular_lobes(normal,gbuffer_coat_normal(normals),view,f0.rgb,material.f90,material.roughness,base_dfg,material.coat,material.coat_roughness,gbuffer_anisotropy(anisotropy),source_lookup_tables,environment_sampler);
+ return source_lobes_decoded(gbuffer_base_normal(normals),gbuffer_coat_normal(normals),view,material,f0,gbuffer_anisotropy(anisotropy));
 }
 // A lobe's environment and probe specular at `world` along `lobe`, occluded
 // (occlusion_environment_bent): the probes' by `material_occlusion` and the
@@ -116,7 +120,7 @@ struct CompletedSource {
 // receiver's alpha is 1, as glTF's OPAQUE and MASK modes ignore its
 // material's, where lit colour's alpha held its multiple scattering's share;
 // the sky keeps `alpha`.
-fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,normals:vec4<f32>,material:GBufferMaterial,f0:vec4<f32>,anisotropy:vec4<f32>,z:f32,id:vec2<u32>,size:vec2<u32>,camera:SourceCamera,traced:f32,occlusion:vec4<f32>)->CompletedSource {
+fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,world:vec3<f32>,base_normal:vec3<f32>,coat_normal:vec3<f32>,view:vec3<f32>,material:GBufferMaterial,f0:vec4<f32>,aniso:vec4<f32>,environment_scale:f32,z:f32,id:vec2<u32>,size:vec2<u32>,camera:SourceCamera,traced:f32,occlusion:vec4<f32>)->CompletedSource {
  var incoming=scene;
  var incident=scene;
  let sky_visibility=ambient.sky_visibility;
@@ -125,24 +129,24 @@ fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,normals:vec4
  var fog:vec4<f32>;
  if z>0. {
   completed_alpha=1.;
-  let world=source_world(z,id,size,camera);
   fog=source_fog(source_view_depth(world,camera),id,size,camera);
   if gbuffer_lit(f0) {
    let material_occlusion=gbuffer_occlusion(f0);
    let visibility=occlusion_visibility(material_occlusion,occlusion.x);
-   let lobes=source_lobes(normals,material,f0,anisotropy,world,camera);
+   let lobes=source_lobes_decoded(base_normal,coat_normal,view,material,f0,aniso);
    if visibility<1. {
     let base=lobes[SPECULAR_BASE];
     let multi_occlusion=occlusion_multiscatter(base.nv,base.roughness,visibility,f0.rgb);
     incoming=occlusion_ambient(incoming,ambient.diffuse,ambient.multi,occlusion_diffuse(visibility,vec3(ambient.albedo)),multi_occlusion);
     incident=incoming;
    }
+   let tile=source_probes(id);
    let traced_lobe=specular_traced_lobe(material.coat);
    for(var lobe=SPECULAR_BASE;lobe<=SPECULAR_COAT;lobe++) {
     if lobe==SPECULAR_COAT && material.coat<=0. {
      continue;
     }
-    let environment=source_occluded_environment(world,lobes[lobe],lobe==SPECULAR_COAT,gbuffer_environment_scale(anisotropy),source_probes(id),material_occlusion,occlusion,sky_visibility,f0.rgb)*lobes[lobe].response;
+    let environment=source_occluded_environment(world,lobes[lobe],lobe==SPECULAR_COAT,environment_scale,tile,material_occlusion,occlusion,sky_visibility,f0.rgb)*lobes[lobe].response;
     incident+=environment;
     if lobe!=traced_lobe || !specular_traces(lobes[lobe].roughness,traced) {
      incoming+=environment;
@@ -165,7 +169,6 @@ fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,normals:vec4
 // overflow to infinity, which an occlusion share, a fog transmittance of 0
 // or infinity less infinity would make NaN (#801).
 @group(0) @binding(0) var source_scene:texture_2d<f32>;
-@group(0) @binding(2) var source_output:texture_storage_2d<rgba16float,write>;
 @group(0) @binding(3) var source_normal:texture_2d<f32>;
 @group(0) @binding(4) var source_f0:texture_2d<f32>;
 @group(0) @binding(5) var source_depth:texture_depth_2d;
@@ -209,39 +212,39 @@ fn source_ambient_texel(id:vec2<u32>)->vec4<f32> {
 fn source_visibility(f0:vec4<f32>,occlusion:vec4<f32>)->f32 {
  return occlusion_visibility(gbuffer_occlusion(f0),occlusion.x);
 }
-@group(0) @binding(14) var incident_output:texture_storage_2d<rgba16float,write>;
 // The ambient light within source_scene before occlusion; source_scene's alpha
 // holds its multiple scattering's share, diffuse albedo and sky visibility
 // (shading/gbuffer.wgsl). Completion takes what each lit receiver's visibility
 // hides out of the beauty (complete_source), before adding specular.
 @group(0) @binding(24) var source_ambient:texture_2d<f32>;
-// CompletedSource::traced_fallback, which composition reads
-// (composed_fallback).
-@group(0) @binding(1) var traced_fallback_output:texture_storage_2d<rgba16float,write>;
-// False where no method's result is composed, and traced_fallback_output is
-// a stand-in (reflections/source.rs).
-override traced_fallback_enabled:bool=true;
-// False writes only the composite: no screen-space method runs to read the
-// incident radiance, and incident_output is a stand-in (reflections/source.rs).
-override incident_radiance_enabled:bool=true;
+struct CompletionOutput {
+ @location(0) color:vec4<f32>,
+ @location(1) incident:vec4<f32>,
+ @location(2) traced_fallback:vec4<f32>,
+}
 // Keep fully lit incident radiance separate from the composition base, which
 // excludes the traced lobe until compose_screen_space replaces it by confidence.
 // Filament 0e1ad7d4 filament/src/details/Renderer.cpp exports
 // colorPassOutput.linearColor for SSR history; Godot's screen_space_reflection.glsl samples
 // source_last_frame. We complete current-frame environment lighting here instead
 // of feeding back previous-frame SSR. No upstream code is copied in this split.
-@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id:vec3<u32>) {
- if any(id.xy>=textureDimensions(source_output)) {
-  return;
- }
- let p=vec2<i32>(id.xy);
- let size=textureDimensions(source_output);
+// Fullscreen fragment pass (vertex entry fullscreen_vs) writing MRT color
+// attachments so composite, incident and traced_fallback need no STORAGE_BINDING
+// and retain hardware lossless framebuffer compression.
+@fragment fn main(@builtin(position) position:vec4<f32>)->CompletionOutput {
+ let p=vec2<i32>(position.xy);
+ let id=vec2<u32>(p);
+ let size=textureDimensions(source_scene);
  let c=finite_scene_color(textureLoad(source_scene,p,0));
  let z=textureLoad(source_depth,p,0);
  var lit=false;
  var f0=vec4(0.);
- var anisotropy=vec4(0.);
- var normals=vec4(0.);
+ var world=vec3(0.);
+ var base_normal=vec3(0.,0.,1.);
+ var coat_normal=vec3(0.,0.,1.);
+ var view=vec3(0.,0.,1.);
+ var aniso=vec4(0.);
+ var environment_scale=1.;
  var material=gbuffer_material(vec4(0.));
  var ambient=GBufferAmbient(vec3(0.),vec3(0.),1.,-1.);
  var occlusion=vec4(1.,0.,0.,0.);
@@ -249,20 +252,26 @@ override incident_radiance_enabled:bool=true;
  // The deferred dynamic GI light, 0 where the pixel has none.
  var deferred=vec4(0.);
  if z>0. {
+  world=source_world(z,id,size,source_camera);
   f0=textureLoad(source_f0,p,0);
   lit=gbuffer_lit(f0);
  }
  if lit {
-  anisotropy=gbuffer_load_anisotropy(source_anisotropy,p);
-  normals=textureLoad(source_normal,p,0);
+  let anisotropy=gbuffer_load_anisotropy(source_anisotropy,p);
+  aniso=gbuffer_anisotropy(anisotropy);
+  environment_scale=gbuffer_environment_scale(anisotropy);
+  let normals=textureLoad(source_normal,p,0);
+  base_normal=gbuffer_base_normal(normals);
+  coat_normal=gbuffer_coat_normal(normals);
+  view=pbr_view(world,source_camera.eye.xyz,-source_camera.forward,(source_camera.flags&SOURCE_ORTHOGRAPHIC)==0u);
   material=gbuffer_material(textureLoad(receiver_material,p,0));
   let stored=finite_scene_color(textureLoad(source_ambient,p,0));
-  occlusion=source_ambient_texel(id.xy);
+  occlusion=source_ambient_texel(id);
   if gbuffer_deferred(c.a) {
    // The cascades' light the camera's lighting left here, times the
    // response it recorded, joins the beauty whole, before completion
    // occludes it with the rest.
-   deferred=source_deferred_light(id.xy,size,z,normals,material,occlusion,anisotropy,source_camera);
+   deferred=source_deferred_light(world,base_normal,coat_normal,view,material,occlusion,aniso,environment_scale,source_camera);
    ambient=gbuffer_deferred_ambient(stored,c.a,deferred);
    scene+=ambient.diffuse+ambient.multi;
   } else {
@@ -270,14 +279,8 @@ override incident_radiance_enabled:bool=true;
   }
  }
  source_deferred_keep(p,deferred);
- let completed=complete_source(scene,c.a,ambient,normals,material,f0,anisotropy,z,id.xy,size,source_camera,env.traced,occlusion);
- textureStore(source_output,p,completed.color);
- if incident_radiance_enabled {
-  textureStore(incident_output,p,completed.incident);
- }
- if traced_fallback_enabled {
-  textureStore(traced_fallback_output,p,completed.traced_fallback);
- }
+ let completed=complete_source(scene,c.a,ambient,world,base_normal,coat_normal,view,material,f0,aniso,environment_scale,z,id,size,source_camera,env.traced,occlusion);
+ return CompletionOutput(completed.color,completed.incident,completed.traced_fallback);
 }
 
 // Screen-space composition, after a screen-space method ran (vertex entry

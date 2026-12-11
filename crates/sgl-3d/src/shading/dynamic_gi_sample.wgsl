@@ -167,7 +167,7 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
  let probes=cascade.probes;
  let last=vec3<f32>(probes-vec3(1u));
  // Every layer is the largest cascade's size.
- let size=vec2<f32>(textureDimensions(dynamic_gi_probes));
+ let inv_size=1./vec2<f32>(textureDimensions(dynamic_gi_probes));
  let normal_dir=normalize(normal);
  var plane_normal=normal_dir;
  if dot(geometry_normal,geometry_normal)>1e-12 {
@@ -190,6 +190,9 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
  let cell_pos=position+geometry_normal*(.75*cell_bias)+view*view_bias+normal*(.10*cell_bias);
  let cell_cells=(cell_pos-origin)/spacing;
  let base_grid_coord=vec3<u32>(clamp(floor(cell_cells),vec3(0.),max(last-1.,vec3(0.))));
+ let next_grid_coord=min(base_grid_coord+vec3(1u),probes-vec3(1u));
+ let stored0=ddgi_probe_stored(base_grid_coord,probes,cascade.scroll);
+ let stored1=ddgi_probe_stored(next_grid_coord,probes,cascade.scroll);
  // Taking the rest pose, as Wicked does.
  let reference_probe_pos=ddgi_probe_position_rest(base_grid_coord,origin,spacing);
  let alpha=saturate((position-reference_probe_pos)/spacing);
@@ -218,9 +221,10 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
  var front_raw=0.;
  for (var i=0u;i<DDGI_CELL_PROBES;i++) {
   let offset=ddgi_cell_offset(i);
-  let probe_grid_coord=min(base_grid_coord+offset,probes-vec3(1u));
+  let high=offset!=vec3(0u);
+  let probe_grid_coord=select(base_grid_coord,next_grid_coord,high);
   // Its texels, where the cascade's scroll stores them.
-  let stored=ddgi_probe_stored(probe_grid_coord,probes,cascade.scroll);
+  let stored=select(stored0,stored1,high);
   let data=textureLoad(dynamic_gi_probes,ddgi_probe_data_pixel(stored,probes),layer,0);
   // A probe with nothing in its cell lights moving receivers alone.
   if data.a<=0. || (data.a<.75 && !moving) {
@@ -235,9 +239,10 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
   // Smooth backface test. A probe at the receiver has no direction from
   // it: the cosine of one in its tangent plane.
   let to_probe=probe_pos-position;
+  let to_probe_sq=dot(to_probe,to_probe);
   var toward_probe=0.;
-  if dot(to_probe,to_probe)>0. {
-   toward_probe=dot(normalize(to_probe),normal);
+  if to_probe_sq>0. {
+   toward_probe=dot(to_probe,normal)*inverseSqrt(to_probe_sq);
   }
   let wrap=max(.0001,(toward_probe+1.)*.5);
   weight*=wrap*wrap+.2;
@@ -250,7 +255,7 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
    let depth_at=vec2<f32>(ddgi_probe_depth_pixel(stored,probes))+ddgi_probe_oct_texels(DDGI_DEPTH_RESOLUTION,probe_to_point*inverse_distance);
    // In the depth moments' unit.
    let dist_to_probe=probe_distance_sq*inverse_distance*inv_depth_unit;
-   let moments=textureSampleLevel(dynamic_gi_probes,baked_sampler,depth_at/size,layer,0.).xy;
+   let moments=textureSampleLevel(dynamic_gi_probes,baked_sampler,depth_at*inv_size,layer,0.).xy;
    let mean=moments.x;
    let variance=abs(mean*mean-moments.y);
    let behind=max(dist_to_probe-mean,0.);
@@ -297,13 +302,12 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
   if weight<=least {
    continue;
   }
-  let probe_grid_coord=min(base_grid_coord+ddgi_cell_offset(i),probes-vec3(1u));
-  let stored=ddgi_probe_stored(probe_grid_coord,probes,cascade.scroll);
+  let stored=select(stored0,stored1,ddgi_cell_offset(i)!=vec3(0u));
   let base_pixel=vec2<f32>(ddgi_probe_color_pixel(stored,probes));
-  let probe_irradiance=textureSampleLevel(dynamic_gi_probes,baked_sampler,(base_pixel+normal_texels)/size,layer,0.);
+  let probe_irradiance=textureSampleLevel(dynamic_gi_probes,baked_sampler,(base_pixel+normal_texels)*inv_size,layer,0.);
   var probe_sky=probe_irradiance.a;
   if separate_sky {
-   probe_sky=textureSampleLevel(dynamic_gi_probes,baked_sampler,(base_pixel+sky_texels)/size,layer,0.).a;
+   probe_sky=textureSampleLevel(dynamic_gi_probes,baked_sampler,(base_pixel+sky_texels)*inv_size,layer,0.).a;
   }
   sum_irradiance+=weight*probe_irradiance.rgb;
   sum_sky_visibility+=weight*probe_sky;

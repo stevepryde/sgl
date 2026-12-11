@@ -2,6 +2,10 @@
 // each light's identity index) and each light's shadow in the local-light
 // shadow atlas (group 0's `local_shadows`). Rust mirrors: shading/lights.rs;
 // the layout test compares the two.
+// Whether the pipeline evaluates spot light cones and spot shadow maps: off
+// while the scene holds no spot lights (`LitConstants::spot_lights`), letting
+// the backend strip `local_shadow_spot_soft` from fragment shaders.
+override spot_lights_enabled:bool=true;
 // One point, spot or rectangle light. A point or spot light's shading reads
 // its first four rows and, for its shadow, its sixth; a rectangle's the
 // first six. A spot's cookie (light_cookie.wgsl) reads its last two, which

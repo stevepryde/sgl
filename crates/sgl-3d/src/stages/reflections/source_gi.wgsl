@@ -29,18 +29,13 @@
 @group(1) @binding(4) var irradiance_volume:texture_3d<f32>;
 override source_gi_light_enabled:bool=false;
 
-// The deferred light of the pixel `id` of `size` at device depth `z`, with
-// G-buffer `normals` and `material`, its ambient visibility texel `occlusion`
-// (ambient_visibility_decode) and anisotropy texel `anisotropy`, seen from
+// The deferred light of a lit pixel at reconstructed `world` with decoded
+// `base` and `geometry_normal`, view vector `v`, `material`, ambient
+// visibility `occlusion`, decoded `aniso`, `environment_scale`, seen from
 // `camera`.
-fn source_deferred_light(id:vec2<u32>,size:vec2<u32>,z:f32,normals:vec4<f32>,material:GBufferMaterial,occlusion:vec4<f32>,anisotropy:vec4<f32>,camera:SourceCamera)->vec4<f32> {
- // The raster's own jittered inverse, so the point is the fragment's.
- let world=source_world(z,id,size,camera);
- let base=gbuffer_base_normal(normals);
- let geometry_normal=gbuffer_coat_normal(normals);
+fn source_deferred_light(world:vec3<f32>,base:vec3<f32>,geometry_normal:vec3<f32>,v:vec3<f32>,material:GBufferMaterial,occlusion:vec4<f32>,aniso:vec4<f32>,environment_scale:f32,camera:SourceCamera)->vec4<f32> {
  let normal=occlusion_bent_normal(occlusion,base);
- let v=pbr_view(world,camera.eye.xyz,-camera.forward,(camera.flags&SOURCE_ORTHOGRAPHIC)==0u);
- let sky=specular_dominant_sky_direction(base,geometry_normal,geometry_normal,v,material.roughness,material.coat,material.coat_roughness,gbuffer_anisotropy(anisotropy));
+ let sky=specular_dominant_sky_direction(base,geometry_normal,geometry_normal,v,material.roughness,material.coat,material.coat_roughness,aniso);
  let gi=dynamic_gi_irradiance_sky(world,geometry_normal,normal,sky.xyz,sky.w,v,0.,false,false);
  if (frame.flags&FRAME_IRRADIANCE_VOLUME_BASELINE)!=0u {
   let field=irradiance_volume_light(world,geometry_normal,normal);
@@ -53,7 +48,7 @@ fn source_deferred_light(id:vec2<u32>,size:vec2<u32>,z:f32,normals:vec4<f32>,mat
   let ambient_share=field.sky_visibility*s_field+fallback;
   var light=gi_clamped*s_gi+field.light*s_field;
   if ambient_share>0. {
-   light+=frame_ambient(normal,gbuffer_environment_scale(anisotropy))*ambient_share;
+   light+=frame_ambient(normal,environment_scale)*ambient_share;
   }
   let sky_vis=min(gi_sky*s_gi+field.sky_visibility*s_field+fallback,1.);
   light+=frame_ambient_floor(world,camera.eye.xyz,normal,sky_vis);
@@ -63,7 +58,7 @@ fn source_deferred_light(id:vec2<u32>,size:vec2<u32>,z:f32,normals:vec4<f32>,mat
  var light=gi.light*gi.share;
  // Where the cascades take the whole of it, the frame's ambient takes none.
  if rest>0. {
-  light+=frame_ambient(normal,gbuffer_environment_scale(anisotropy))*rest;
+  light+=frame_ambient(normal,environment_scale)*rest;
  }
  let sky_vis=min(gi.sky_visibility*gi.share+rest,1.);
  light+=frame_ambient_floor(world,camera.eye.xyz,normal,sky_vis);

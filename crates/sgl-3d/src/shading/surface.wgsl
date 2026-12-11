@@ -688,16 +688,16 @@ fn directional_light_sample(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_n
  let disc=frame.directional_lights[index].disc_radius;
  var shadow=0.;
  if light_faces(normal,coat_normal,l,disc) {
-  shadow=directional_light_shadow(index,position,geometry_normal,context.pixel,context.receiver,true);
-  if shadow>0. {
-   shadow*=irradiance_volume_sun_visibility(position,geometry_normal,l);
+  let sun_vis=irradiance_volume_sun_visibility(position,geometry_normal,l);
+  if sun_vis>0. {
+   shadow=directional_light_shadow(index,position,geometry_normal,context.pixel,context.receiver,true)*sun_vis;
   }
  }
  var transmitted=0.;
  if transmits && dot(normal,l)<0. {
-  transmitted=directional_light_shadow(index,back,-geometry_normal,context.pixel,context.receiver,false);
-  if transmitted>0. {
-   transmitted*=irradiance_volume_sun_visibility(back,-geometry_normal,l);
+  let sun_vis=irradiance_volume_sun_visibility(back,-geometry_normal,l);
+  if sun_vis>0. {
+   transmitted=directional_light_shadow(index,back,-geometry_normal,context.pixel,context.receiver,false)*sun_vis;
   }
  }
  return LightSample(l,radiance,shadow,transmitted,1.,NO_RECT_LIGHT,disc);

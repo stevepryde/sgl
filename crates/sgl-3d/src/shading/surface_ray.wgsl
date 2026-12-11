@@ -316,11 +316,11 @@ fn ray_fetch_surface_maps(hit:SceneHit,material:SceneMaterial,cone:RayCone,need_
   if !probe_hit && material.values.anisotropy_strength>0. && material.textures[SCENE_TEXTURE_ANISOTROPY]!=0u {
    pending|=1u<<RAY_FETCH_ANISOTROPY;
   }
-  if material.values.coat>0. {
+  if !probe_hit && material.values.coat>0. {
    if material.textures[SCENE_TEXTURE_CLEARCOAT]!=0u {
     pending|=1u<<RAY_FETCH_CLEARCOAT;
    }
-   if !probe_hit && material.textures[SCENE_TEXTURE_COAT_ROUGHNESS]!=0u {
+   if material.textures[SCENE_TEXTURE_COAT_ROUGHNESS]!=0u {
     pending|=1u<<RAY_FETCH_COAT_ROUGHNESS;
    }
    if normal_maps_enabled && (maps&MATERIAL_MAP_COAT_NORMAL)!=0u {
@@ -645,11 +645,9 @@ fn ray_surface_from_maps(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emis
  // not in effect reads white (texture word 0).
  var coat_roughness=material.values.coat_roughness;
  s.coat_normal=hit.normal;
- if material.values.coat>0. {
+ if !probe_hit && material.values.coat>0. {
   s.coat=material_coat(material.values,fetched.clearcoat);
-  if !probe_hit {
-   coat_roughness=material_coat_roughness(material.values,fetched.coat_roughness);
-  }
+  coat_roughness=material_coat_roughness(material.values,fetched.coat_roughness);
   if normal_maps_enabled && (maps&MATERIAL_MAP_COAT_NORMAL)!=0u && fetched.has_coat_normal_frame {
    s.coat_normal=normalize(ray_map_frame(hit,material,MATERIAL_SLOT_COAT_NORMAL)*material_coat_normal(material.values,fetched.coat_normal));
   }
@@ -780,15 +778,12 @@ struct ProbeHitShaded {
  ray:SceneRay,
  sides:u32,
  opacity:f32,
- directional:bool,
- hit_geom_normal:vec3<f32>,
- light_direction:vec3<f32>,
  needs_ray:bool,
 }
 
 fn probe_hit_light_plan(base_color:vec3<f32>,s:Surface,reflectance:SurfaceReflectance,list:ClusterRange,random:vec3<f32>)->ProbeHitShaded {
  var plan=ProbeHitShaded(
-  base_color,vec3(0.),SceneRay(vec4(0.),vec4(0.)),SCENE_SIDES_BOTH,0.,false,s.geometry_normal,vec3(0.),false,
+  base_color,vec3(0.),SceneRay(vec4(0.),vec4(0.)),SCENE_SIDES_BOTH,0.,false,
  );
  let transmits=surface_transmits(s);
  let back=surface_transmitted_point(s);
@@ -818,7 +813,16 @@ fn probe_hit_light_plan(base_color:vec3<f32>,s:Surface,reflectance:SurfaceReflec
    if behind && !transmits {
     continue;
    }
-   sample=LightSample(direction,light.color*light.illuminance,select(1.,0.,behind),select(0.,1.,behind),0.,NO_RECT_LIGHT,0.);
+   // Apply the irradiance volume's sun visibility before reservoir weighting
+   // and shadow-ray scheduling so occluded indoor hits skip both the sun draw
+   // and its hardware visibility ray with identical expectation and lower variance.
+   let sun_origin=select(s.position,back,behind);
+   let sun_geom_n=select(s.geometry_normal,-s.geometry_normal,behind);
+   let sun_vis=irradiance_volume_sun_visibility(sun_origin,sun_geom_n,direction);
+   if !(sun_vis>0.) {
+    continue;
+   }
+   sample=LightSample(direction,light.color*light.illuminance,select(sun_vis,0.,behind),select(0.,sun_vis,behind),0.,NO_RECT_LIGHT,0.);
   } else {
    index=cluster_item(list.first+at-FRAME_DIRECTIONAL_LIGHTS);
    // A probe hit takes diffuse light alone, which its base normal bounds.
@@ -880,9 +884,6 @@ fn probe_hit_light_plan(base_color:vec3<f32>,s:Surface,reflectance:SurfaceReflec
  plan.ray=SceneRay(vec4(origin,PROBE_HIT_T_MIN),vec4(ray,distance));
  plan.sides=sides;
  plan.opacity=opacity;
- plan.directional=pick.directional;
- plan.hit_geom_normal=select(s.geometry_normal,-s.geometry_normal,dot(s.normal,pick.direction)<=0.);
- plan.light_direction=pick.direction;
  plan.needs_ray=opacity>SHADOW_OPACITY_CUTOFF;
  return plan;
 }
@@ -891,9 +892,6 @@ fn probe_hit_light_finish(plan:ProbeHitShaded,visible:bool)->vec3<f32> {
  var visibility=1.;
  if plan.needs_ray {
   visibility=shadow_opacity_visibility(select(0.,1.,visible),plan.opacity);
- }
- if plan.directional && visibility>0. {
-  visibility*=irradiance_volume_sun_visibility(plan.ray.origin.xyz,plan.hit_geom_normal,plan.light_direction);
  }
  // One visibility scales the light's front and transmitted lobes alike,
  // as its one ray saw both.
@@ -914,7 +912,7 @@ fn probe_hit_light_reflecting(s:Surface,reflectance:SurfaceReflectance,list:Clus
 // both the probe ray and its direct-light visibility ray.
 fn shade_probe_hit_plan(hit:SceneHit,outgoing:vec3<f32>,random:vec3<f32>,cone_spread:f32)->ProbeHitShaded {
  var empty=ProbeHitShaded(
-  vec3(0.),vec3(0.),SceneRay(vec4(0.),vec4(0.)),SCENE_SIDES_BOTH,0.,false,hit.normal,vec3(0.),false,
+  vec3(0.),vec3(0.),SceneRay(vec4(0.),vec4(0.)),SCENE_SIDES_BOTH,0.,false,
  );
  let material=scene_material(hit.material_word);
  let cone=ray_cone(hit,outgoing,cone_spread);

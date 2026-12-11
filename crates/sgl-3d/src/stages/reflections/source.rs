@@ -235,7 +235,7 @@ pub(crate) struct Variant {
 
 /// Source completion compiled for one variant, with its groups.
 struct Completion {
-    pipeline: wgpu::ComputePipeline,
+    pipeline: wgpu::RenderPipeline,
     group: CachedGroup,
     /// Its group 1 where the variant defers the dynamic GI sample.
     deferred_gi: Option<CachedGroup>,
@@ -258,11 +258,7 @@ impl Completion {
 
 fn variant_constants(variant: Variant) -> Vec<(&'static str, f64)> {
     let flag = |on: bool| f64::from(u8::from(on));
-    let mut constants = vec![
-        ("application_environment_enabled", flag(variant.environment)),
-        ("incident_radiance_enabled", flag(variant.incident)),
-        ("traced_fallback_enabled", flag(variant.composition)),
-    ];
+    let mut constants = vec![("application_environment_enabled", flag(variant.environment))];
     // The deferred light's provider alone declares these.
     if variant.deferred_gi {
         constants.extend([
@@ -273,22 +269,46 @@ fn variant_constants(variant: Variant) -> Vec<(&'static str, f64)> {
     constants
 }
 
-/// Source completion for `variant`.
+/// Source completion for `variant`: fullscreen fragment pass with up to three
+/// MRT attachments (`composite`, optional `incident`, optional `traced_fallback`).
 fn completion(
     creator: &Creator<'_>,
     shader: &wgpu::ShaderModule,
     variant: Variant,
 ) -> Creation<Completion> {
     let constants = variant_constants(variant);
-    let pipeline = creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
+    let target = wgpu::ColorTargetState {
+        format: crate::shading::gbuffer::COLOR,
+        blend: None,
+        write_mask: wgpu::ColorWrites::ALL,
+    };
+    let targets = [
+        Some(target.clone()),
+        variant.incident.then(|| target.clone()),
+        variant.composition.then_some(target),
+    ];
+    let pipeline = creator.render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("reflection source completion"),
         layout: None,
-        module: shader,
-        entry_point: Some(MAIN_ENTRY),
-        compilation_options: wgpu::PipelineCompilationOptions {
-            constants: &constants,
-            ..Default::default()
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some(shading::FULLSCREEN_VS_ENTRY),
+            compilation_options: Default::default(),
+            buffers: &[],
         },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(MAIN_ENTRY),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &constants,
+                ..Default::default()
+            },
+            targets: &targets,
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
         cache: None,
     });
     // Its group's layout is the pipeline's, so it is made once that is.
@@ -418,7 +438,6 @@ impl ReflectionSource {
                 dimension: wgpu::TextureDimension::D2,
                 format: crate::shading::gbuffer::COLOR,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::STORAGE_BINDING
                     | wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
@@ -578,8 +597,6 @@ impl ReflectionSource {
         let fog = input.fog;
         let resources = [
             (0, texture(input.scene)),
-            (1, texture(&self.traced_fallback)),
-            (2, texture(input.output)),
             (3, texture(input.normal)),
             (4, texture(input.f0)),
             (5, texture(input.depth)),
@@ -592,7 +609,6 @@ impl ReflectionSource {
             ),
             (12, input.environment.parameters.as_entire_binding()),
             (13, texture(input.environment.material)),
-            (14, texture(&self.incident)),
             (17, texture(input.anisotropy)),
             (18, texture(&input.environment.probes.view)),
             (19, input.environment.probes.metadata.as_entire_binding()),
@@ -629,17 +645,36 @@ impl ReflectionSource {
                 ],
             )
         });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        let attachment = |view| wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        };
+        let color_attachments = [
+            Some(attachment(input.output)),
+            self.variant.incident.then(|| attachment(&self.incident)),
+            self.variant
+                .composition
+                .then(|| attachment(&self.traced_fallback)),
+        ];
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("reflection source completion"),
-            timestamp_writes: timing.and_then(|t| t.compute_pass("reflection source completion")),
+            color_attachments: &color_attachments,
+            depth_stencil_attachment: None,
+            timestamp_writes: timing.and_then(|t| t.render_pass("reflection source completion")),
+            occlusion_query_set: None,
+            multiview_mask: None,
         });
         pass.set_pipeline(&completion.pipeline);
         pass.set_bind_group(0, group, &[]);
         if let Some(group) = deferred_gi {
             pass.set_bind_group(1, group, &[]);
         }
-        let [width, height] = self.size;
-        pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        pass.draw(0..3, 0..1);
         self.light_kept = self.variant.deferred_gi && self.variant.capture_light;
     }
 

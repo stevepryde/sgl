@@ -76,6 +76,11 @@ pub(crate) struct LitConstants {
     /// Rectangle lights' shading (`rect_lights_enabled` in lights.wgsl), as
     /// Godot specialises its clustered pass on `cluster_has_area_light`.
     pub rect_lights: bool,
+    /// Spot lights' cone attenuation and shadow filtering (`spot_lights_enabled`
+    /// in light_records.wgsl), compiled in only while the scene holds a spot light
+    /// so scenes without spot lights drop `local_shadow_spot_soft` from their
+    /// fragment shaders.
+    pub spot_lights: bool,
     /// Decals (`decals_enabled` in decals.wgsl). Neither Godot, whose
     /// clustered pass walks each cluster's decals whatever the scene holds,
     /// nor Bevy, whose `CLUSTERED_DECALS_ARE_USABLE` follows the device,
@@ -118,6 +123,7 @@ impl LitConstants {
     pub fn of(scene: &Scene) -> Self {
         Self {
             rect_lights: scene.lights.holds_rect(),
+            spot_lights: scene.lights.holds_spot(),
             decals: !scene.decals.is_empty(),
             films: scene.materials.counts.holds_films(),
             sheens: scene.materials.counts.holds_sheens(),
@@ -127,9 +133,10 @@ impl LitConstants {
         }
     }
 
-    pub fn constants(self) -> [(&'static str, f64); 7] {
+    pub fn constants(self) -> [(&'static str, f64); 8] {
         [
             ("rect_lights_enabled", f64::from(u8::from(self.rect_lights))),
+            ("spot_lights_enabled", f64::from(u8::from(self.spot_lights))),
             ("decals_enabled", f64::from(u8::from(self.decals))),
             ("films_enabled", f64::from(u8::from(self.films))),
             ("sheens_enabled", f64::from(u8::from(self.sheens))),

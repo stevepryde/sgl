@@ -23,6 +23,8 @@ pub(crate) struct Lights {
     buffer: wgpu::Buffer,
     /// How many of `slots` are rectangles.
     rects: usize,
+    /// How many of `slots` are spot lights.
+    spots: usize,
     /// How many of `slots` project a cookie.
     cookies: usize,
 }
@@ -34,6 +36,7 @@ impl Lights {
             slots: Slots::default(),
             buffer: light_buffer(device, 1),
             rects: 0,
+            spots: 0,
             cookies: 0,
         }
     }
@@ -52,6 +55,12 @@ impl Lights {
     /// rectangles only while it does.
     pub fn holds_rect(&self) -> bool {
         self.rects > 0
+    }
+
+    /// Whether the scene holds a spot light: the lit pipelines evaluate spot
+    /// cones and spot shadows only while it does.
+    pub fn holds_spot(&self) -> bool {
+        self.spots > 0
     }
 
     /// Whether the scene holds a cookied light: the lit pipelines sample
@@ -189,6 +198,10 @@ fn is_rect(light: &Light) -> bool {
     matches!(light.shape, LightShape::Rect { .. })
 }
 
+fn is_spot(light: &Light) -> bool {
+    matches!(light.shape, LightShape::Spot { .. })
+}
+
 /// The decal atlas's image `light` projects, sampled as colour.
 pub(crate) fn cookie_key(light: &Light) -> Option<super::decal_atlas::AtlasKey> {
     light.cookie.map(|cookie| (cookie.image, Sampling::Color))
@@ -296,6 +309,7 @@ impl Scene {
             }
         };
         count(&mut self.lights.rects, is_rect(light));
+        count(&mut self.lights.spots, is_spot(light));
         count(&mut self.lights.cookies, light.cookie.is_some());
         if let Some(cookie) = light.cookie {
             self.decals.count_image(cookie.image, more);

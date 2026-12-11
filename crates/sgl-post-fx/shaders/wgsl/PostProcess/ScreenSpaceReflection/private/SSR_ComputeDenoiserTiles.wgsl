@@ -1,16 +1,14 @@
-// SGL's (PROVENANCE.md DFX-29, DFX-73): the passes that find the tiles SSR's
-// denoiser works on, run between the intersection and spatial
-// reconstruction, as AMD FidelityFX SSSR keeps ClassifyTiles in a pass of its
-// own (sdk/include/FidelityFX/gpu/sssr/ffx_sssr_classify_tiles.h,
+// SGL's (PROVENANCE.md DFX-29, DFX-73): dilates the per-tile hit flags written
+// by ComputeIntersectionCS and compacts active and retiring tiles into the
+// denoiser's indirect tile list, as AMD FidelityFX SSSR lists tiles for its
+// denoiser passes (sdk/include/FidelityFX/gpu/sssr/ffx_sssr_classify_tiles.h,
 // https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK, revision
 // c6efa6bf7f2027b3ec94f28578bb5965eabb9e55). No AMD code is copied.
 
 #include "ScreenSpaceReflectionStructures.fxh"
 #include "SSR_Common.fxh"
-#if SSR_DILATES_TILES
 #define SSR_WRITES_TILE_LIST 1
 #include "SSR_TileLists.fxh"
-#endif
 
 // The size of the reflections in tiles, and the half of the histories this
 // frame writes.
@@ -21,8 +19,6 @@ struct DenoiserTilesConstants
     Padding0: u32,
 }
 @group(0) @binding(0) var<uniform> g_Constants: DenoiserTilesConstants;
-
-#if SSR_DILATES_TILES
 @group(0) @binding(1) var<uniform> g_SSRAttribs: ScreenSpaceReflectionAttribs;
 @group(0) @binding(2) var<storage, read> g_TileHits: array<u32>;
 @group(0) @binding(3) var<storage, read_write> g_TileList: TileListWriter;
@@ -31,6 +27,12 @@ struct DenoiserTilesConstants
 // has cleared since: the histories' halves in bits 0 and 1, the resolved
 // targets and the output in bit 2.
 @group(0) @binding(5) var<storage, read_write> g_TileHeld: array<u32>;
+
+// Workgroup-local compaction eliminates 64x global atomic contention on
+// g_TileList.Count and g_TileDispatch.
+var<workgroup> g_LocalTiles: array<u32, 64>;
+var<workgroup> g_LocalCount: atomic<u32>;
+var<workgroup> g_GlobalBase: u32;
 
 // How far a confident hit reaches through the denoiser passes, in pixels
 // along each axis, conservatively:
@@ -64,65 +66,55 @@ fn DenoiserReach() -> i32
 // invocation per tile. Tiles more than TileReach apart are at least
 // 8 TileReach + 1 pixels apart, beyond the reach.
 @compute @workgroup_size(8, 8)
-fn DilateDenoiserTilesCS(@builtin(global_invocation_id) Invocation: vec3<u32>)
+fn DilateDenoiserTilesCS(@builtin(global_invocation_id) Invocation: vec3<u32>,
+                         @builtin(local_invocation_index) LocalIndex: u32)
 {
-    let Tile = vec2<i32>(Invocation.xy);
-    if (any(Tile >= g_Constants.Tiles)) {
-        return;
+    if (LocalIndex == 0u) {
+        atomicStore(&g_LocalCount, 0u);
     }
-    let TileReach = (DenoiserReach() + SSR_TILE_SIZE - 1) / SSR_TILE_SIZE;
-    var Hits = 0u;
-    for (var y = -TileReach; y <= TileReach; y++)
-    {
-        for (var x = -TileReach; x <= TileReach; x++)
+    workgroupBarrier();
+
+    let Tile = vec2<i32>(Invocation.xy);
+    if (all(Tile < g_Constants.Tiles)) {
+        let TileReach = (DenoiserReach() + SSR_TILE_SIZE - 1) / SSR_TILE_SIZE;
+        var Hits = 0u;
+        for (var y = -TileReach; y <= TileReach; y++)
         {
-            let Neighbor = Tile + vec2<i32>(x, y);
-            if (all(Neighbor >= vec2<i32>(0)) && all(Neighbor < g_Constants.Tiles)) {
-                Hits |= g_TileHits[Neighbor.y * g_Constants.Tiles.x + Neighbor.x];
+            for (var x = -TileReach; x <= TileReach; x++)
+            {
+                let Neighbor = Tile + vec2<i32>(x, y);
+                if (all(Neighbor >= vec2<i32>(0)) && all(Neighbor < g_Constants.Tiles)) {
+                    Hits |= g_TileHits[Neighbor.y * g_Constants.Tiles.x + Neighbor.x];
+                }
             }
         }
-    }
-    let Index = Tile.y * g_Constants.Tiles.x + Tile.x;
-    let Held = g_TileHeld[Index];
-    let Written = (1u << g_Constants.History) | 4u;
-    if (Hits != 0u) {
-        ListTile(Invocation.xy, 0u);
-        g_TileHeld[Index] = Held | Written;
-    } else if ((Held & Written) != 0u) {
-        ListTile(Invocation.xy, SSR_TILE_RETIRED);
-        g_TileHeld[Index] = Held & ~Written;
-    }
-}
-#else
-@group(0) @binding(1) var g_TextureIntersectSpecular: texture_2d<f32>;
-@group(0) @binding(2) var g_LinearClamp: sampler;
-@group(0) @binding(3) var<storage, read_write> g_TileHits: array<u32>;
-
-// Whether any ray of a tile found a confident hit. One invocation per tile;
-// each gather reads 2×2 rays.
-@compute @workgroup_size(8, 8)
-fn ClassifyDenoiserTilesCS(@builtin(global_invocation_id) Invocation: vec3<u32>)
-{
-#if SSR_OPTION_HALF_RESOLUTION
-    const Rays = SSR_TILE_SIZE / 2;
-#else
-    const Rays = SSR_TILE_SIZE;
-#endif
-    let Tile = vec2<i32>(Invocation.xy);
-    if (any(Tile >= g_Constants.Tiles)) {
-        return;
-    }
-    let Size = vec2<f32>(textureDimensions(g_TextureIntersectSpecular));
-    let Origin = vec2<f32>(Tile) * f32(Rays);
-    var Confidence = vec4<f32>(0.0);
-    for (var y = 1; y < Rays; y += 2)
-    {
-        for (var x = 1; x < Rays; x += 2)
-        {
-            let Corner = Origin + vec2<f32>(f32(x), f32(y));
-            Confidence = max(Confidence, textureGather(3, g_TextureIntersectSpecular, g_LinearClamp, Corner / Size));
+        let Index = Tile.y * g_Constants.Tiles.x + Tile.x;
+        let Held = g_TileHeld[Index];
+        let Written = (1u << g_Constants.History) | 4u;
+        if (Hits != 0u) {
+            let Slot = atomicAdd(&g_LocalCount, 1u);
+            g_LocalTiles[Slot] = Invocation.x | (Invocation.y << 16u);
+            g_TileHeld[Index] = Held | Written;
+        } else if ((Held & Written) != 0u) {
+            let Slot = atomicAdd(&g_LocalCount, 1u);
+            g_LocalTiles[Slot] = Invocation.x | SSR_TILE_RETIRED | (Invocation.y << 16u);
+            g_TileHeld[Index] = Held & ~Written;
         }
     }
-    g_TileHits[Tile.y * g_Constants.Tiles.x + Tile.x] = select(0u, 1u, any(Confidence > vec4<f32>(0.0)));
+    workgroupBarrier();
+
+    let Count = atomicLoad(&g_LocalCount);
+    if (LocalIndex == 0u && Count > 0u) {
+        let Base = atomicAdd(&g_TileList.Count, Count);
+        g_GlobalBase = Base;
+        let Last = Base + Count - 1u;
+        atomicMax(&g_TileDispatch.X, min(Last + 1u, SSR_TILES_PER_ROW));
+        atomicMax(&g_TileDispatch.Y, Last / SSR_TILES_PER_ROW + 1u);
+        atomicMax(&g_TileDispatch.Z, 1u);
+    }
+    workgroupBarrier();
+
+    if (LocalIndex < Count) {
+        g_TileList.Tiles[g_GlobalBase + LocalIndex] = g_LocalTiles[LocalIndex];
+    }
 }
-#endif

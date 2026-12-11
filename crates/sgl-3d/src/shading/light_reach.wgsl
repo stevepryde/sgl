@@ -95,7 +95,8 @@ fn light_reach(light:Light,position:vec3<f32>,normal:vec3<f32>,coat_normal:vec3<
  if distance_square<=1e-10 {
   return unreached;
  }
- let direction=to_light*inverseSqrt(distance_square);
+ let inv_distance=inverseSqrt(distance_square);
+ let direction=to_light*inv_distance;
  let rect=rect_lights_enabled&&light.shape==LIGHT_RECT;
  if rect {
   // A rectangle lights the half-space in front of its face; clipping its
@@ -105,10 +106,13 @@ fn light_reach(light:Light,position:vec3<f32>,normal:vec3<f32>,coat_normal:vec3<
   }
   return LightReach(direction,light_range_window(distance_square,light.inverse_square_range),true,0.);
  }
- let size=light.radius*inverseSqrt(distance_square);
+ let size=light.radius*inv_distance;
  if !both_sides && !light_faces(normal,coat_normal,direction,size) {
   return unreached;
  }
- let attenuation=light_distance_attenuation(distance_square,light.inverse_square_range,distance_bias_square)*light_angle_attenuation(light,direction);
+ var attenuation=light_distance_attenuation(distance_square,light.inverse_square_range,distance_bias_square);
+ if spot_lights_enabled {
+  attenuation*=light_angle_attenuation(light,direction);
+ }
  return LightReach(direction,attenuation,false,size);
 }

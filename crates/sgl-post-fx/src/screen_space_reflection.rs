@@ -99,14 +99,13 @@ pub struct RenderAttributes<'a, 'p> {
 #[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum RenderTech {
-    /// The depth hierarchy's mips 0 to 3.
+    /// The depth hierarchy's mips 1 to 3 (mip 0 is the scene depth buffer).
     ComputeHierarchicalDepthBuffer,
     /// Its mips 4 to 6.
     ComputeHierarchicalDepthBufferTail,
     ComputeStencilMaskAndExtractRoughness,
     ListHalfResolutionRayTiles,
     ComputeIntersection,
-    ClassifyDenoiserTiles,
     DilateDenoiserTiles,
     ComputeSpatialReconstruction,
     ComputeTemporalAccumulation,
@@ -208,8 +207,6 @@ fn previous_far_plane_depth(
 }
 
 const DEPTH_HIERARCHY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
-/// DFX-72: the roughness in R and the eligibility in G.
-const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// DFX-29, DFX-73: the side of a tile in pixels, the shaders'
 /// `SSR_TILE_SIZE`, as the macro gives it (DFX-67: no string is made per
 /// frame).
@@ -219,8 +216,41 @@ const TILE_SIZE: u32 = match u32::from_str_radix(TILE_SIZE_MACRO, 10) {
     Err(_) => panic!("SSR_TILE_SIZE is a number"),
 };
 const RADIANCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const SOURCE_MOTION_DISAGREEMENT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
-const VARIANCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+
+/// Compact storage formats (`Rg8Unorm` mask, `R8Unorm` source motion
+/// disagreement, `R16Float` hardware-filterable variance history) when the
+/// device grants `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`, else core
+/// WebGPU storage formats (`Rgba8Unorm`, `R32Float`, `R32Float`).
+#[derive(Clone, Copy)]
+struct CompactFormats {
+    enabled: bool,
+    mask: wgpu::TextureFormat,
+    source_motion_disagreement: wgpu::TextureFormat,
+    variance: wgpu::TextureFormat,
+}
+
+impl CompactFormats {
+    fn for_device(device: &wgpu::Device) -> Self {
+        if device
+            .features()
+            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+        {
+            Self {
+                enabled: true,
+                mask: wgpu::TextureFormat::Rg8Unorm,
+                source_motion_disagreement: wgpu::TextureFormat::R8Unorm,
+                variance: wgpu::TextureFormat::R16Float,
+            }
+        } else {
+            Self {
+                enabled: false,
+                mask: wgpu::TextureFormat::Rgba8Unorm,
+                source_motion_disagreement: wgpu::TextureFormat::R32Float,
+                variance: wgpu::TextureFormat::R32Float,
+            }
+        }
+    }
+}
 
 /// A list of 8x8 tiles and the arguments of a dispatch of a workgroup a
 /// tile (PROVENANCE.md DFX-73), which a pass writes (`ListTile`,
@@ -282,10 +312,10 @@ struct DenoiserTilesConstants {
 /// `RESOURCE_IDENTIFIER_*` internal resources, created by `prepare_resources`.
 struct Resources {
     depth_hierarchy: wgpu::TextureView,
-    /// A view per mip of the hierarchy, then a texture of its own for each
-    /// of `DEPTH_HIERARCHY_MIPS` it lacks: WebGPU binds no texture at two
-    /// writable bindings.
-    depth_hierarchy_mips: [wgpu::TextureView; DEPTH_HIERARCHY_MIPS],
+    /// A view per stored mip (logical mips 1..DEPTH_HIERARCHY_MIPS), then a
+    /// dummy texture for each mip the frame size lacks: WebGPU binds no texture
+    /// at two writable bindings.
+    depth_hierarchy_mips: [wgpu::TextureView; DEPTH_HIERARCHY_MIPS - 1],
     /// The roughness and the eligibility mask (DFX-72).
     mask: wgpu::TextureView,
     radiance: wgpu::TextureView,
@@ -339,7 +369,6 @@ struct BindGroups {
     stencil_mask: KeptBindGroups,
     half_resolution_ray_tiles: KeptBindGroups,
     intersection: KeptBindGroups,
-    classify_tiles: KeptBindGroups,
     dilate_tiles: KeptBindGroups,
     spatial_reconstruction: KeptBindGroups,
     temporal_accumulation: KeptBindGroups,
@@ -356,7 +385,6 @@ impl BindGroups {
             &self.stencil_mask,
             &self.half_resolution_ray_tiles,
             &self.intersection,
-            &self.classify_tiles,
             &self.dilate_tiles,
             &self.spatial_reconstruction,
             &self.temporal_accumulation,
@@ -382,6 +410,7 @@ pub struct ScreenSpaceReflection {
 
     feature_flags: FeatureFlags,
     use_reverse_depth: bool,
+    formats: CompactFormats,
 
     /// Seconds since the transition restarted, summed from
     /// `RenderAttributes::frame_time` (`m_FrameTimer`; PROVENANCE.md
@@ -478,6 +507,7 @@ impl ScreenSpaceReflection {
             back_buffer_height: 0,
             feature_flags: FeatureFlags::NONE,
             use_reverse_depth: false,
+            formats: CompactFormats::for_device(device),
             frame_timer: None,
             last_frame_idx: None,
             history_reset: false,
@@ -557,21 +587,24 @@ impl ScreenSpaceReflection {
 
         let mip_count = compute_mip_levels_count(width, height).min(DEPTH_HIERARCHY_MIPS as u32);
         self.depth_hierarchy_mip_count = mip_count;
+        // Mip 0 is read directly from the scene depth buffer; the hierarchy
+        // texture stores only mips 1..mip_count.
+        let stored_mips = mip_count.saturating_sub(1);
         let depth_hierarchy = texture_2d(
             device,
             "ScreenSpaceReflection::DepthHierarchy",
-            width,
-            height,
+            (width >> 1).max(1),
+            (height >> 1).max(1),
             DEPTH_HIERARCHY_FORMAT,
-            mip_count,
+            stored_mips.max(1),
             wgpu::TextureUsages::empty(),
         );
-        // TextureSubresourceViews: a view per mip.
-        let depth_hierarchy_mips = std::array::from_fn(|mip| {
-            let mip = mip as u32;
-            if mip < mip_count {
+        // TextureSubresourceViews: index k is logical mip k + 1.
+        let depth_hierarchy_mips = std::array::from_fn(|k| {
+            let level = k as u32;
+            if level < stored_mips {
                 depth_hierarchy.create_view(&wgpu::TextureViewDescriptor {
-                    base_mip_level: mip,
+                    base_mip_level: level,
                     mip_level_count: Some(1),
                     ..Default::default()
                 })
@@ -620,7 +653,7 @@ impl ScreenSpaceReflection {
         let resources = Resources {
             depth_hierarchy: view(&depth_hierarchy),
             depth_hierarchy_mips,
-            mask: storage("ScreenSpaceReflection::Mask", full, MASK_FORMAT),
+            mask: storage("ScreenSpaceReflection::Mask", full, self.formats.mask),
             radiance: storage("ScreenSpaceReflection::Radiance", trace, RADIANCE_FORMAT),
             ray_direction_pdf: storage(
                 "ScreenSpaceReflection::RayDirectionPDF",
@@ -630,7 +663,7 @@ impl ScreenSpaceReflection {
             source_motion_disagreement: storage(
                 "ScreenSpaceReflection::SourceMotionDisagreement",
                 trace,
-                SOURCE_MOTION_DISAGREEMENT_FORMAT,
+                self.formats.source_motion_disagreement,
             ),
             ray_tiles: TileList::new(device, "ScreenSpaceReflection::RayTiles", ray_tile_count),
             ray_tiles_held: tile_buffer(
@@ -679,7 +712,10 @@ impl ScreenSpaceReflection {
                 cleared("ScreenSpaceReflection::RadianceHistory", RADIANCE_FORMAT)
             }),
             variance_history: std::array::from_fn(|_| {
-                cleared("ScreenSpaceReflection::VarianceHistory", VARIANCE_FORMAT)
+                cleared(
+                    "ScreenSpaceReflection::VarianceHistory",
+                    self.formats.variance,
+                )
             }),
             output: cleared("ScreenSpaceReflection::Output", RADIANCE_FORMAT),
         };
@@ -800,6 +836,7 @@ impl ScreenSpaceReflection {
         // Ready once every technique has its pipeline (PROVENANCE DFX-2).
         let mut ready = true;
         let flag = |set: bool| if set { "1" } else { "0" };
+        let formats = self.formats;
         let macros = [
             // TextureSubresourceViews
             ("SUPPORTED_SHADER_SRV", "1"),
@@ -812,6 +849,7 @@ impl ScreenSpaceReflection {
                 "SSR_OPTION_HALF_RESOLUTION",
                 flag(self.feature_flags.contains(FeatureFlags::HALF_RESOLUTION)),
             ),
+            ("SSR_OPTION_COMPACT_FORMATS", flag(formats.enabled)),
             ("SSR_TILE_SIZE", TILE_SIZE_MACRO),
         ];
 
@@ -854,11 +892,7 @@ impl ScreenSpaceReflection {
             "ComputeHierarchicalDepthBufferCS",
             &[("SSR_HIERARCHY_FIRST", "1")],
             &[
-                &[
-                    (0, Resource::ConstantBuffer),
-                    (1, Resource::DepthTexture),
-                    (2, written(DEPTH_HIERARCHY_FORMAT)),
-                ],
+                &[(0, Resource::ConstantBuffer), (1, Resource::DepthTexture)],
                 &mips,
             ],
         );
@@ -877,7 +911,7 @@ impl ScreenSpaceReflection {
             (0, Resource::ConstantBuffer),
             (1, Resource::Texture),
             (2, Resource::DepthTexture),
-            (3, written(MASK_FORMAT)),
+            (3, written(formats.mask)),
         ];
         // DFX-73: at half resolution a pass of its own lists the rays' tiles.
         initialize(
@@ -921,20 +955,9 @@ impl ScreenSpaceReflection {
                 (9, Resource::DepthTexture),
                 (10, written(RADIANCE_FORMAT)),
                 (11, written(RADIANCE_FORMAT)),
-                (12, written(SOURCE_MOTION_DISAGREEMENT_FORMAT)),
-            ]],
-        );
-        initialize(
-            RenderTech::ClassifyDenoiserTiles,
-            "ScreenSpaceReflection::ClassifyDenoiserTiles",
-            "SSR_ComputeDenoiserTiles.fx",
-            "ClassifyDenoiserTilesCS",
-            &[],
-            &[&[
-                (0, Resource::ConstantBuffer),
-                (1, Resource::FilterableTexture),
-                (2, filtered),
-                (3, listing),
+                (12, written(formats.source_motion_disagreement)),
+                (13, Resource::DepthTexture),
+                (14, listing),
             ]],
         );
         initialize(
@@ -942,7 +965,7 @@ impl ScreenSpaceReflection {
             "ScreenSpaceReflection::DilateDenoiserTiles",
             "SSR_ComputeDenoiserTiles.fx",
             "DilateDenoiserTilesCS",
-            &[("SSR_DILATES_TILES", "1")],
+            &[],
             &[&[
                 (0, Resource::ConstantBuffer),
                 (1, Resource::ConstantBuffer),
@@ -988,14 +1011,21 @@ impl ScreenSpaceReflection {
                 // DFX-65: the caller's previous depth buffer.
                 (7, Resource::DepthTexture),
                 (8, Resource::FilterableTexture),
-                (9, Resource::Texture),
+                (
+                    9,
+                    if formats.enabled {
+                        Resource::FilterableTexture
+                    } else {
+                        Resource::Texture
+                    },
+                ),
                 (10, filtered),
                 (12, listed),
                 (13, Resource::ConstantBuffer),
                 (14, Resource::DepthTexture),
                 (15, Resource::Texture),
                 (16, written(RADIANCE_FORMAT)),
-                (17, written(VARIANCE_FORMAT)),
+                (17, written(formats.variance)),
             ]],
         );
         initialize(
@@ -1099,25 +1129,32 @@ impl ScreenSpaceReflection {
         }
     }
 
-    /// Empties the lists the passes fill, before their compute run: a pass
-    /// clears no buffer.
+    /// Empties the lists and hit flags the passes fill, before their compute
+    /// run: a pass clears no buffer.
     fn clear_tile_lists(&mut self, render_attribs: &mut RenderAttributes<'_, '_>) {
         let r = prepared(&self.resources);
         r.ray_tiles.clear(render_attribs.device_context);
         r.denoiser_tiles.clear(render_attribs.device_context);
+        render_attribs
+            .device_context
+            .clear_buffer(&r.denoiser_tile_hits, 0, None);
     }
 
-    /// DFX-72: the whole depth hierarchy in two dispatches, mips 0 to 3 from
-    /// the depth buffer and mips 4 to 6 from mip 3.
+    /// DFX-72: the depth hierarchy's mips 1..top_mip in two dispatches (mip 0
+    /// is read directly from the scene depth buffer): mips 1 to 3 from depth,
+    /// then mips 4 to 6 from mip 3.
     fn compute_hierarchical_depth_buffer(
         &mut self,
         render_attribs: &mut RenderAttributes<'_, '_>,
         run: &mut ComputeRun,
     ) {
+        if self.depth_hierarchy_mip_count <= 1 {
+            return;
+        }
         const NAME: &str = "ComputeHierarchicalDepthBuffer";
         let r = prepared(&self.resources);
         let mips = &r.depth_hierarchy_mips;
-        // A workgroup covers 8x8 texels of the level it reduces.
+        // A workgroup outputs 8x8 texels of its first output level (mip 1 or 4).
         let workgroups = |mip: u32| {
             Workgroups::Direct(
                 (self.back_buffer_width >> mip).max(1).div_ceil(8),
@@ -1133,10 +1170,9 @@ impl ScreenSpaceReflection {
             &[
                 entry(0, self.constant_buffer.as_entire_binding()),
                 entry(1, texture(render_attribs.depth_buffer_srv)),
-                entry(2, texture(&mips[0])),
-                entry(3, texture(&mips[1])),
-                entry(4, texture(&mips[2])),
-                entry(5, texture(&mips[3])),
+                entry(3, texture(&mips[0])),
+                entry(4, texture(&mips[1])),
+                entry(5, texture(&mips[2])),
             ],
         );
         run.dispatch(
@@ -1145,7 +1181,7 @@ impl ScreenSpaceReflection {
             NAME,
             tech,
             group,
-            workgroups(0),
+            workgroups(1),
         );
         if self.depth_hierarchy_mip_count <= 4 {
             return;
@@ -1158,10 +1194,10 @@ impl ScreenSpaceReflection {
             NAME,
             &[
                 entry(0, self.constant_buffer.as_entire_binding()),
-                entry(1, texture(&mips[3])),
-                entry(3, texture(&mips[4])),
-                entry(4, texture(&mips[5])),
-                entry(5, texture(&mips[6])),
+                entry(1, texture(&mips[2])),
+                entry(3, texture(&mips[3])),
+                entry(4, texture(&mips[4])),
+                entry(5, texture(&mips[5])),
             ],
         );
         run.dispatch(
@@ -1170,7 +1206,7 @@ impl ScreenSpaceReflection {
             NAME,
             tech,
             group,
-            workgroups(3),
+            workgroups(4),
         );
     }
 
@@ -1291,6 +1327,8 @@ impl ScreenSpaceReflection {
                 entry(10, texture(&r.radiance)),
                 entry(11, texture(&r.ray_direction_pdf)),
                 entry(12, texture(&r.source_motion_disagreement)),
+                entry(13, texture(render_attribs.depth_buffer_srv)),
+                entry(14, r.denoiser_tile_hits.as_entire_binding()),
             ],
         );
         run.dispatch(
@@ -1303,9 +1341,9 @@ impl ScreenSpaceReflection {
         );
     }
 
-    /// DFX-29: the tiles the denoiser passes work on, as AMD's ClassifyTiles
-    /// lists them. Timed with spatial reconstruction, the first pass to use
-    /// them.
+    /// DFX-29: dilates the per-tile hit flags written by `ComputeIntersection`
+    /// into the denoiser's indirect tile list. Timed with spatial
+    /// reconstruction, the first pass to use them.
     fn classify_denoiser_tiles(
         &mut self,
         render_attribs: &mut RenderAttributes<'_, '_>,
@@ -1316,31 +1354,9 @@ impl ScreenSpaceReflection {
         let history = (render_attribs.post_fx_context.get_frame_desc().index & 0x01) as usize;
         let constants = &r.denoiser_tiles_constants[history];
         // An invocation a tile, 8x8 a workgroup.
-        let workgroups = || {
-            Workgroups::Direct(
-                self.back_buffer_width.div_ceil(TILE_SIZE).div_ceil(8),
-                self.back_buffer_height.div_ceil(TILE_SIZE).div_ceil(8),
-            )
-        };
-        let classify = &self.render_tech[&self.technique_key(RenderTech::ClassifyDenoiserTiles)];
-        let group = self.bind_groups.classify_tiles.get(
-            render_attribs.device,
-            classify,
-            NAME,
-            &[
-                entry(0, constants.as_entire_binding()),
-                entry(1, texture(&r.radiance)),
-                entry(2, wgpu::BindingResource::Sampler(&self.linear_clamp)),
-                entry(3, r.denoiser_tile_hits.as_entire_binding()),
-            ],
-        );
-        run.dispatch(
-            render_attribs.device_context,
-            render_attribs.pass_timestamps,
-            "SpatialReconstruction",
-            classify,
-            group,
-            workgroups(),
+        let workgroups = Workgroups::Direct(
+            self.back_buffer_width.div_ceil(TILE_SIZE).div_ceil(8),
+            self.back_buffer_height.div_ceil(TILE_SIZE).div_ceil(8),
         );
         let dilate = &self.render_tech[&self.technique_key(RenderTech::DilateDenoiserTiles)];
         let group = self.bind_groups.dilate_tiles.get(
@@ -1362,7 +1378,7 @@ impl ScreenSpaceReflection {
             "SpatialReconstruction",
             dilate,
             group,
-            workgroups(),
+            workgroups,
         );
     }
 

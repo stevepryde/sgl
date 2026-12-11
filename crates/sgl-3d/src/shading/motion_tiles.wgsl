@@ -139,20 +139,18 @@ var<workgroup> motion_tile_spread:atomic<u32>;
 const MOTION_TILE_NO_THREAD:u32=0xffffffffu;
 
 // The tile pass: each tile's longest velocity and spread. Each thread
-// merges the tile's pixels along MOTIONBLUR_TILESIZE / MOTION_TILE_THREADS
-// of its rows (rounded up, within the tile), as Wicked's horizontal pass
-// merges a row and motion_tile_merge velocities; the workgroup takes the
-// longest of
+// merges a column (coalesced across X within each 32-thread SIMD group) down
+// the tile's MOTIONBLUR_TILESIZE rows; the workgroup takes the longest of
 // its threads' longest, the first thread's where several are as long, and
 // merges every thread's into it, each carried to that longest once.
-@compute @workgroup_size(1,MOTION_TILE_THREADS,1)
+@compute @workgroup_size(MOTION_TILE_THREADS,1,1)
 fn motionblur_tileMaxVelocity(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_index) index:u32) {
  let frame=motion_frame();
- let rows=(MOTIONBLUR_TILESIZE+MOTION_TILE_THREADS-1u)/MOTION_TILE_THREADS;
+ let cols=(MOTIONBLUR_TILESIZE+MOTION_TILE_THREADS-1u)/MOTION_TILE_THREADS;
  var tile=motion_tile_empty();
- for (var y=0u;y<rows;y+=1u) {
-  for (var x=0u;x<MOTIONBLUR_TILESIZE;x+=1u) {
-   let within=vec2(x,index*rows+y);
+ for (var y=0u;y<MOTIONBLUR_TILESIZE;y+=1u) {
+  for (var cx=0u;cx<cols;cx+=1u) {
+   let within=vec2(cx*MOTION_TILE_THREADS+index,y);
    if all(within<vec2(MOTIONBLUR_TILESIZE)) {
     let pixel=id.xy*MOTIONBLUR_TILESIZE+within;
     tile=motion_tile_merge(tile,motionblur_velocity(vec2<i32>(pixel),frame),0.0);

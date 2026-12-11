@@ -118,7 +118,65 @@ fn regression(@builtin(global_invocation_id) id: vec3<u32>) {
     // At x=18.5 pixels the ray meets this plane. One step crosses the next
     // pixel boundary; two steps reach the plane at mip 1; three confirm mip 0.
     let surface_depth = 0.50390625f32;
-    let depth = texture(wgpu::TextureFormat::R32Float, 1, &[surface_depth], 7);
+    let depth_hierarchy = {
+        let data: Vec<f32> = (0..6)
+            .flat_map(|mip| std::iter::repeat_n(surface_depth, (32usize >> mip).pow(2)))
+            .collect();
+        device
+            .create_texture_with_data(
+                &queue,
+                &wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: 32,
+                        height: 32,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 6,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R32Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                bytemuck::cast_slice(&data),
+            )
+            .create_view(&Default::default())
+    };
+    let scene_depth = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+    {
+        let mut init = device.create_command_encoder(&Default::default());
+        init.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &scene_depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(surface_depth),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        queue.submit([init.finish()]);
+    }
     let normal = texture(wgpu::TextureFormat::Rgba32Float, 4, &[0., 0., -1., 0.], 1);
     // Only the independently calculated intersection pixel emits red. Adjacent
     // pixels are green, so a wrong endpoint cannot satisfy the radiance check.
@@ -158,7 +216,7 @@ fn regression(@builtin(global_invocation_id) id: vec3<u32>) {
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
-    let entries = [0, 1, 2, 3, 7, 20].map(|binding| wgpu::BindGroupLayoutEntry {
+    let entries = [0, 1, 2, 3, 7, 13, 20].map(|binding| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
         count: None,
@@ -167,6 +225,11 @@ fn regression(@builtin(global_invocation_id) id: vec3<u32>) {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
                 min_binding_size: None,
+            },
+            13 => wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
             },
             20 => wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { read_only: false },
@@ -220,7 +283,11 @@ fn regression(@builtin(global_invocation_id) id: vec3<u32>) {
             },
             wgpu::BindGroupEntry {
                 binding: 7,
-                resource: wgpu::BindingResource::TextureView(&depth),
+                resource: wgpu::BindingResource::TextureView(&depth_hierarchy),
+            },
+            wgpu::BindGroupEntry {
+                binding: 13,
+                resource: wgpu::BindingResource::TextureView(&scene_depth),
             },
             wgpu::BindGroupEntry {
                 binding: 20,

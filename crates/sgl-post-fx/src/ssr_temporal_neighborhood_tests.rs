@@ -600,6 +600,7 @@ fn departed_reflections_cannot_support_current_dark_history() {
                 };
                 ssr.update_constant_buffer(&render, false);
                 ssr.clear_tile_lists(&mut render);
+                seed_tile_hits(&ssr, &mut render, &|_, _| true);
                 ssr.compute_stencil_mask_and_extract_roughness(
                     &mut render,
                     &mut ComputeRun::default(),
@@ -839,6 +840,7 @@ fn resolved_depth_is_the_virtual_point_along_the_view_ray() {
             };
             ssr.update_constant_buffer(&render, false);
             ssr.clear_tile_lists(&mut render);
+            seed_tile_hits(&ssr, &mut render, &|_, _| true);
             ssr.compute_stencil_mask_and_extract_roughness(&mut render, &mut ComputeRun::default());
             ssr.list_half_resolution_ray_tiles(&mut render, &mut ComputeRun::default());
             ssr.classify_denoiser_tiles(&mut render, &mut ComputeRun::default());
@@ -1187,6 +1189,7 @@ fn a_mirror_reconstructs_its_own_ray_texel() {
                 };
                 ssr.update_constant_buffer(&render, false);
                 ssr.clear_tile_lists(&mut render);
+                seed_tile_hits(&ssr, &mut render, &|_, _| true);
                 ssr.compute_stencil_mask_and_extract_roughness(
                     &mut render,
                     &mut ComputeRun::default(),
@@ -1405,6 +1408,7 @@ fn denoise_frame_over(
     if all_tiles {
         list_every_tile(ssr, &mut render);
     } else {
+        seed_tile_hits(ssr, &mut render, &hit);
         ssr.classify_denoiser_tiles(&mut render, &mut ComputeRun::default());
     }
     ssr.compute_spatial_reconstruction(&mut render, &mut ComputeRun::default());
@@ -1419,6 +1423,62 @@ fn denoise_frame_over(
         radiance_history: read_floats(device, queue, &r.radiance_history[current]),
         variance_history: read_scalar(device, queue, &r.variance_history[current]),
     }
+}
+
+/// Seeds `denoiser_tile_hits` from a synthetic hit predicate for tests that
+/// inject `radiance` directly without running `compute_intersection`.
+fn seed_tile_hits(
+    ssr: &ScreenSpaceReflection,
+    render: &mut RenderAttributes<'_, '_>,
+    hit: &dyn Fn(u32, u32) -> bool,
+) {
+    use wgpu::util::DeviceExt;
+    let half_res = ssr.feature_flags.contains(FeatureFlags::HALF_RESOLUTION);
+    let tiles_x = ssr.back_buffer_width.div_ceil(TILE_SIZE);
+    let tiles_y = ssr.back_buffer_height.div_ceil(TILE_SIZE);
+    let rays_per_tile = if half_res { TILE_SIZE / 2 } else { TILE_SIZE };
+    let ray_w = if half_res {
+        (ssr.back_buffer_width / 2).max(1)
+    } else {
+        ssr.back_buffer_width
+    };
+    let ray_h = if half_res {
+        (ssr.back_buffer_height / 2).max(1)
+    } else {
+        ssr.back_buffer_height
+    };
+    let mut words = vec![0u32; (tiles_x * tiles_y) as usize];
+    for ty in 0..tiles_y {
+        for tx in 0..tiles_x {
+            let mut any_hit = false;
+            for ry in 0..rays_per_tile {
+                for rx in 0..rays_per_tile {
+                    let x = (tx * rays_per_tile + rx).min(ray_w - 1);
+                    let y = (ty * rays_per_tile + ry).min(ray_h - 1);
+                    if hit(x, y) {
+                        any_hit = true;
+                    }
+                }
+            }
+            if any_hit {
+                words[(ty * tiles_x + tx) as usize] = 1;
+            }
+        }
+    }
+    let staging = render
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("seed_tile_hits"),
+            contents: bytemuck::cast_slice(&words),
+            usage: wgpu::BufferUsages::COPY_SRC,
+        });
+    render.device_context.copy_buffer_to_buffer(
+        &staging,
+        0,
+        &ssr.resources().denoiser_tile_hits,
+        0,
+        (words.len() * size_of::<u32>()) as u64,
+    );
 }
 
 /// The default reconstruction radius and bilateral sigma.

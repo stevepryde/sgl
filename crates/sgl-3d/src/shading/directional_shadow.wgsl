@@ -164,9 +164,11 @@ fn sample_directional_soft(cascade_index:u32,light_local:vec3<f32>,surface_norma
  // |row0|^2 = |row1|^2 = 4 / map_metres^2, |row2|^2 = inv_z_range_sq.
  let half_map_sq=0.5*map_metres*map_metres*inv_z_range_sq;
  let slope=receiver_plane_depth_slope(vec3(dot(row0,surface_normal)*half_map_sq.x,-dot(row1,surface_normal)*half_map_sq.y,dot(row2,surface_normal)));
- // Dual-ring hardware 2x2 PCF pre-check skips the 16-tap blocker search and
- // 16-tap Vogel PCF on uniform sunlit and deeply shadowed interiors.
- let precheck=shadow_soft_precheck(directional_shadow_map,shadow_sampler,light_local.xy,light_local.z,slope,i32(cascade_index),DIRECTIONAL_SHADOW_BOUNDS,rotation,search);
+ // Hardware 2x2 PCF pre-check skips the 16-tap blocker search and 16-tap Vogel
+ // PCF on uniform sunlit and deeply shadowed interiors; skips the 4 diagonal
+ // probes when the search radius is within 6 texels (matching local_shadow.wgsl).
+ let search_texels=max(search.x*map_size_f.x,search.y*map_size_f.y);
+ let precheck=shadow_soft_precheck_probes(directional_shadow_map,shadow_sampler,light_local.xy,light_local.z,slope,i32(cascade_index),DIRECTIONAL_SHADOW_BOUNDS,rotation,search,search_texels>6.0);
  if precheck>0.0 {
   return 1.0;
  }
