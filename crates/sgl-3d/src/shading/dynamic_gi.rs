@@ -82,7 +82,7 @@ pub(crate) const fn ray_stride(max_rays: u32) -> u32 {
 pub(crate) fn texture_size(probes: [u32; 3]) -> [u64; 2] {
     let [x, y, z] = probes.map(u64::from);
     [
-        x * y * u64::from(DEPTH_TEXELS),
+        (x * y).saturating_mul(u64::from(DEPTH_TEXELS)),
         z * u64::from(DEPTH_TEXELS)
             + z.div_ceil(2) * u64::from(COLOR_TEXELS)
             + z.div_ceil(u64::from(DATA_SLABS)),
@@ -100,14 +100,15 @@ pub(crate) fn ray_texture_size(rays: u64) -> [u64; 2] {
 /// ray list and results hold the frame's budget at most, whatever the
 /// lattice, so every lattice that fits takes `MOST_RAYS` at `Ultra`.
 pub(crate) fn fits(probes: [u32; 3], limits: &wgpu::Limits) -> bool {
-    let count = probes.iter().map(|&n| u64::from(n)).product::<u64>();
     let largest = u64::from(limits.max_texture_dimension_2d);
+    if texture_size(probes).iter().any(|&side| side > largest) {
+        return false;
+    }
+    let count = probes.iter().map(|&n| u64::from(n)).product::<u64>();
     let binding = limits
         .max_storage_buffer_binding_size
         .min(limits.max_buffer_size);
-    texture_size(probes).iter().all(|&side| side <= largest)
-        && count * HISTORY_BYTES <= binding
-        && count * u64::from(ray_stride(MOST_RAYS)) <= u64::from(u32::MAX)
+    count <= binding / HISTORY_BYTES && count <= u64::from(u32::MAX / ray_stride(MOST_RAYS))
 }
 
 /// The layout this module mirrors.

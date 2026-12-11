@@ -126,8 +126,7 @@ const DDGI_WEIGHT_CRUSH_THRESHOLD:f32=.2;
 const DDGI_TRILINEAR_FLOOR:f32=.001;
 // Ties on or within float reconstruction noise of a probe plane step into the
 // cell on the receiver's front side (1e-3 of the cascade's least spacing, and
-// at least 64 f32 ULPs of the coordinates so the tie-break holds at any
-// distance from the render origin, far below the 0.1 m thin-wall bound).
+// at least 64 f32 ULPs of each lattice coordinate).
 const DDGI_CELL_NORMAL_BIAS:f32=1e-3;
 const DDGI_CELL_ROUNDING_STEPS:f32=7.6293945e-6; // 64 * f32::EPSILON
 // The probes at the corners of a receiver's cell, which it blends.
@@ -200,21 +199,16 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
  // every axis. Trilinear weights, backface and Chebyshev visibility stay at
  // `position` so lighting never swims as the camera moves.
  let min_spacing=min(spacing.x,min(spacing.y,spacing.z));
- let max_coord=max(
-  max(abs(position.x),max(abs(position.y),abs(position.z))),
-  max(abs(origin.x),max(abs(origin.y),abs(origin.z))),
- );
- let cell_bias=max(DDGI_CELL_NORMAL_BIAS*min_spacing,DDGI_CELL_ROUNDING_STEPS*max(1.,max_coord));
- let view_bias=select(.15*cell_bias,min(.15*cell_bias,.5*viewer),viewer>0.);
- let cell_pos=position+geometry_normal*(.75*cell_bias)+view*view_bias+normal*(.10*cell_bias);
- let cell_cells=(cell_pos-origin)/spacing;
+ let cell_bias=max(vec3(DDGI_CELL_NORMAL_BIAS*min_spacing),DDGI_CELL_ROUNDING_STEPS*abs(position-origin));
+ let view_bias=select(.15*cell_bias,min(.15*cell_bias,vec3(.5*viewer)),viewer>0.);
+ let nudge=geometry_normal*(.75*cell_bias)+view*view_bias+normal*(.10*cell_bias);
+ let cell_cells=cells+nudge/spacing;
  let base_grid_coord=vec3<u32>(clamp(floor(cell_cells),vec3(0.),max(last-1.,vec3(0.))));
  let next_grid_coord=min(base_grid_coord+vec3(1u),probes-vec3(1u));
  let stored0=ddgi_probe_stored(base_grid_coord,probes,cascade.scroll);
  let stored1=ddgi_probe_stored(next_grid_coord,probes,cascade.scroll);
  // Taking the rest pose, as Wicked does.
- let reference_probe_pos=ddgi_probe_position_rest(base_grid_coord,origin,spacing);
- let alpha=saturate((position-reference_probe_pos)/spacing);
+ let alpha=saturate(cells-vec3<f32>(base_grid_coord));
  // The self-shadow bias, from the receiver toward its viewer and normal,
  // which moves the visibility test alone: the cell and the trilinear
  // weights above are the receiver's own.
@@ -278,12 +272,13 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
    let dist_to_probe=probe_distance_sq*inverse_distance*inv_depth_unit;
    let moments=textureSampleLevel(dynamic_gi_probes,baked_sampler,depth_at*inv_size,layer,0.).xy;
    let mean=moments.x;
-   let variance=abs(mean*mean-moments.y);
-   let behind=max(dist_to_probe-mean,0.);
-   var chebyshev_weight=variance/(variance+behind*behind);
-   chebyshev_weight=max(chebyshev_weight*chebyshev_weight*chebyshev_weight,0.);
-   raw_visibility=select(chebyshev_weight,1.,dist_to_probe<=mean);
-   weight*=raw_visibility;
+   if dist_to_probe>mean {
+    let variance=abs(mean*mean-moments.y);
+    let behind=dist_to_probe-mean;
+    let chebyshev_weight=variance/(variance+behind*behind);
+    raw_visibility=chebyshev_weight*chebyshev_weight*chebyshev_weight;
+    weight*=raw_visibility;
+   }
   }
   // Avoid zero weight.
   weight=max(.000001,weight);

@@ -95,8 +95,7 @@ struct DdgiConvergence {
  // DDGI_VARIABILITY_UNITs, and how many; cleared each frame.
  variability:atomic<u32>,
  probes:atomic<u32>,
- // The longest period at which an active probe takes its turns this frame,
- // the stride included; cleared each frame.
+ // The longest probe period including stride, zero during ramp-up and pause.
  longest:atomic<u32>,
  // The last average, of the frames whose blends ran.
  average:f32,
@@ -104,20 +103,19 @@ struct DdgiConvergence {
  // probes that blended, and the sum of those shares.
  window_sum:f32,
  window_updates:f32,
- // The turns the window holds of the active probe that takes them least
- // often: each frame whose blends ran adds one over its period.
+ // The turns of the slowest probe, including time between scheduled turns.
  window_turns:f32,
  // The last whole window's mean, or -1 before one since the last change.
  previous:f32,
  // 1 once a window's mean has stopped falling, until a change.
  converged:u32,
 }
-// The turns of every active probe a convergence window holds: RTXGI's
+// The turns of every probe a convergence window holds: RTXGI's
 // sample's least frames of variability before it pauses a volume, each of
 // which updates every probe (RTXGI-DDGI f33e496,
 // samples/test-harness/src/graphics/DDGI_VK.cpp 1629-1637 and
 // DDGI_D3D12.cpp 1239-1246). Here a probe takes a turn once in its period,
-// so a window closes after this many turns of the active probe whose period
+// so a window closes after this many turns of the probe whose period
 // is longest.
 const DDGI_CONVERGENCE_WINDOW:f32=16.;
 // The fall from one window's mean variability to the next below which the

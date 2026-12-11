@@ -643,6 +643,42 @@ fn a_probe_at_the_receivers_visibility_point_is_seen() {
     );
 }
 
+#[test]
+fn translating_a_room_does_not_move_receivers_into_the_next_cell() {
+    let probe = |coord: [u32; 3]| {
+        if coord[1] == 0 {
+            lit(LIGHT, SKY)
+        } else {
+            UNLIT
+        }
+    };
+    for shift in [Vec3::ZERO, Vec3::X * 65536., Vec3::Y * 65536.] {
+        let cascade = Cascade {
+            placement: ProbePlacement {
+                volume: DynamicGiVolume {
+                    origin: ORIGIN + shift,
+                    spacing: SPACING,
+                    probes: PROBES,
+                },
+                scroll: [0; 3],
+                fade: Vec3::ZERO,
+            },
+            probe: &probe,
+        };
+        let mut receiver = at([0.5, 0.75, 0.5], Vec3::Y);
+        receiver.position += shift;
+        let Some(samples) = sample_stack(&[cascade], &[receiver]) else {
+            return;
+        };
+        assert_lit(
+            &samples,
+            &[receiver],
+            &[1.],
+            "only the lower plane lights the room",
+        );
+    }
+}
+
 /// A static wall, ceiling, or 2-axis/3-axis room corner sitting on an interior
 /// probe lattice plane (`k = 1` facing `+Z`, or `k = 2` facing `-Z`) with only
 /// dormant/unlit void probes behind it and unlit probes on the wall plane itself

@@ -506,17 +506,20 @@ them through unrefracted. A probe captured on an
   starts its probes over a few frames, nearest the camera first; one given
   again at another origin scrolls by whole spacings to the nearest points of
   its lattice, keeping the probes that stay, and its fade to the next volume
-  follows the origin given, so it follows a camera without a step. Probes on a
-  surface plane step outgoing rays into the open room and relocate to their keep
-  distance on their first turn; probes inside geometry or behind walls light
+  follows the origin given, so it follows a camera without a step. Give the
+  unsnapped origin: exact half-spacing ties always select the higher lattice
+  coordinate. Cell selection uses local coordinates even far from the render
+  origin. Probes on a surface plane step outgoing rays into the open room
+  and relocate to their keep distance on their first turn; probes inside geometry or behind walls light
   nothing, cost little, and re-seed light and depth afresh if relocation or a
   moving door uncovers them; those with no
   surface near them light moving instances alone. A sparse turn keeps
   unobserved texels' light and depth history; fresh depth texels start open, and
   single-sided back faces block sky visibility without darkening active probes'
   radiance.
-  A converged volume pauses
-  until something it sees changes. A glowing fixture that a scene light
+  A converged volume pauses until something it sees changes. After an edit,
+  even distant dormant probes get time to detect newly arrived surfaces
+  before the volume pauses again. A glowing fixture that a scene light
   stands for keeps its own light out of the probes
   (`asset::Material::emits_into_gi`, `SurfaceMaterial::emits_into_gi`
   false), so it lights surfaces once, through the light; it still blocks

@@ -258,3 +258,12 @@ on the code before the fix.
 - `Renderer::ray_traced_shadows_in_effect` said it answers under the primary view's hardware ray tracing but read the view's own setting; it now takes the primary's settings.
 - Two renderers drawing one scene in a frame were not stated as unsupported (the second supersedes the first's attempt); the Shape text, F-12 and the guide now say so.
 - The delta review of these fixes found nothing that must be fixed; its wording points were corrected: the context rebuilt for a different TAA flag (F-5) in F-3, F-4, D-58 and the History row, which stages continue after an unfinished render, F-12's two-renderer orders, and what M-9's `shows` tests.
+
+## 2026-12-12 — DDGI correctness and cost
+
+Base `dab84981`. Audited placement, allocation, ray tracing, blending,
+classification, convergence and cascade sampling. Fixed oscillating midpoint
+scrolls (G-2), overflow on oversized grids, world-coordinate bias selecting
+the wrong cell, and pausing before dormant probes found new geometry (G-10).
+Regression cases exercise repeated placement, device refusal, a translated
+room and a newly added floor. Depth blending reuses per-ray work (D-198).

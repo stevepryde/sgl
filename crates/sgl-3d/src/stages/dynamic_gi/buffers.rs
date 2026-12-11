@@ -98,7 +98,7 @@ pub(super) fn allocation_bytes(probes: u64) -> u64 {
 }
 
 /// `DdgiConvergence` in common.wgsl: the frame's sums of the active probes'
-/// variability and their longest period, which the allocation and the
+/// variability and all probes' longest period, which the allocation and the
 /// blends find and each frame clears, and the windows the settle pass
 /// averages them over.
 #[repr(C)]

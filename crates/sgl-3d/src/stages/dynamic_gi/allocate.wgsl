@@ -127,13 +127,13 @@
 // Whether the volume has settled: it has converged and every probe has
 // started.
 fn ddgi_settled()->bool {
- return convergence.converged!=0u && atomicLoad(&allocation.unblended)==0u;
+ return volume.changed==0u && convergence.converged!=0u;
 }
 // Whether the volume pauses this frame: it has settled, nothing its light
 // follows has changed, and the frame's other cascades, whose light its hits
 // take, had settled too.
 fn ddgi_paused()->bool {
- return volume.changed==0u && ddgi_settled() && all(volume.settled!=vec4(0u));
+ return ddgi_settled() && all(volume.settled!=vec4(0u));
 }
 // The most rays the volume traces this frame, fixed rays included: its own
 // part of the frame's and what the coarser cascades left of theirs.
@@ -284,7 +284,7 @@ fn ddgi_inconsistency(probe_index:u32)->f32 {
 // its most inconsistent texel, a tenth outside the camera's frustum, in
 // buckets, at least one; the fewest where it is inactive, or dormant with
 // no moving instance about it.
-fn ddgi_request(inconsistency:f32,probe:DdgiProbe,position:vec3<f32>,spacings:f32)->u32 {
+fn ddgi_request(inconsistency:f32,position:vec3<f32>,spacings:f32)->u32 {
  let most_rays=ddgi_most_rays(spacings);
  var ray_count=u32(saturate(inconsistency)*f32(most_rays));
  let spacing=volume.spacing;
@@ -292,18 +292,7 @@ fn ddgi_request(inconsistency:f32,probe:DdgiProbe,position:vec3<f32>,spacings:f3
   ray_count=u32(f32(ray_count)*.1);
  }
  ray_count=(ray_count+DDGI_RAY_BUCKET_COUNT-1u)/DDGI_RAY_BUCKET_COUNT*DDGI_RAY_BUCKET_COUNT;
- ray_count=clamp(ray_count,DDGI_RAY_BUCKET_COUNT,most_rays);
- // An inactive probe traces the fewest, which follow what it sees, as
- // RTXGI's inactive probes trace their fixed rays alone.
- if !ddgi_probe_active(probe) {
-  ray_count=DDGI_RAY_BUCKET_COUNT;
- }
- // One with nothing in its cell stays warm at the fewest, unless a moving
- // instance reaches into its cell.
- if !probe.surfaced && !ddgi_near_moving(position) {
-  ray_count=DDGI_RAY_BUCKET_COUNT;
- }
- return ray_count;
+ return clamp(ray_count,DDGI_RAY_BUCKET_COUNT,most_rays);
 }
 // The period of a blended probe's shortened turns: its distance's `period`
 // shortened toward 1 as its inconsistency rises from the estimator's noise
@@ -317,11 +306,11 @@ fn ddgi_shortened_period(period:u32,inconsistency:f32,request:u32)->u32 {
 }
 // Counts the rays the probes not yet blended start with in each bin, and
 // finds each blended probe's request and periods, what its turns ask under
-// each stride, and the longest period among the active probes.
+// each stride, and the longest period among all blended probes.
 @compute @workgroup_size(64)
 fn rank(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroups) groups:vec3<u32>) {
  let probe_index=id.x+id.y*groups.x*64u;
- if probe_index>=volume.probe_count {
+ if probe_index>=volume.probe_count || ddgi_paused() {
   return;
  }
  let probe=ddgi_unpack_probe(probe_states[probe_index]);
@@ -336,8 +325,13 @@ fn rank(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroups) gro
   atomicAdd(&allocation.unblended_rays,starting);
   return;
  }
- let inconsistency=ddgi_inconsistency(probe_index);
- let request=ddgi_request(inconsistency,probe,ddgi_probe_position(lattice,volume.origin,volume.spacing,probe.offset),spacings);
+ let position=ddgi_probe_position(lattice,volume.origin,volume.spacing,probe.offset);
+ var inconsistency=0.;
+ var request=DDGI_RAY_BUCKET_COUNT;
+ if ddgi_probe_active(probe) && (probe.surfaced || ddgi_near_moving(position)) {
+  inconsistency=ddgi_inconsistency(probe_index);
+  request=ddgi_request(inconsistency,position,spacings);
+ }
  let period=ddgi_period(spacings);
  let shortened=ddgi_shortened_period(period,inconsistency,request);
  ray_counts[probe_index]=request|(period<<16u)|(shortened<<24u);
@@ -348,10 +342,7 @@ fn rank(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroups) gro
    atomicAdd(&allocation.demand[stride],traced);
   }
  }
- // The probes whose variability the convergence follows (update.wgsl).
- if ddgi_probe_active(probe) && probe.surfaced {
-  atomicMax(&convergence.longest,period);
- }
+ atomicMax(&convergence.longest,period);
 }
 // The stride the frame's periods take: the least under which the blended
 // probes' requests fit the budget beside at least half of it, or all of it
@@ -373,7 +364,8 @@ fn threshold() {
   stride++;
  }
  allocation.stride=stride;
- atomicStore(&convergence.longest,atomicLoad(&convergence.longest)<<stride);
+ let longest=atomicLoad(&convergence.longest)<<stride;
+ atomicStore(&convergence.longest,select(longest,0u,unblended_rays!=0u || allocation.paused!=0u));
  // The turns take their requests, or the room where those exceed it at
  // the longest stride; the starting probes and the shortened turns what
  // that leaves, so the frame's rays never pass the budget.

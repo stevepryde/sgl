@@ -29,5 +29,6 @@ pub(crate) fn steps(origin: DVec3, step: Vec3, at: DVec3, given: Vec3) -> Option
 /// The whole steps of `step` from a lattice's `origin` to the lattice point
 /// nearest `at`: within half a step of it on each axis.
 pub(crate) fn nearest(origin: DVec3, step: Vec3, at: DVec3) -> I64Vec3 {
-    ((at - origin) / step.as_dvec3()).round().as_i64vec3()
+    let steps = (at - origin) / step.as_dvec3();
+    (steps + 0.5).floor().as_i64vec3()
 }

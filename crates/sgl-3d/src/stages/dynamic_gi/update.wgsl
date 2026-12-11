@@ -75,7 +75,7 @@
 // RTXGI's sample waits 16 frames of it, each updating every probe, before
 // pausing a volume (samples/test-harness/src/graphics/DDGI_VK.cpp
 // 1629-1637 and DDGI_D3D12.cpp 1239-1246): a window closes after 16 times
-// the longest period among the active probes, so the slowest has taken 16
+// the longest period among all probes, so the slowest has taken 16
 // turns, where a window of 16 frames closed before the slower probes'
 // bounces had settled (a closed room's wall stopped at 0.298 of a bound
 // between 0.300 and 0.381), and one of 16 turns of the average probe while
@@ -364,7 +364,7 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
 // none counting as none, and finds whether the volume has converged: once
 // a window's mean falls by less than DDGI_CONVERGENCE_FALL from the last's,
 // until what the probes' light follows changes. A window holds
-// DDGI_CONVERGENCE_WINDOW turns of the active probe whose period, the
+// DDGI_CONVERGENCE_WINDOW turns of the probe whose period, the
 // stride included, is longest (`rank` and `threshold`).
 @compute @workgroup_size(1)
 fn settle() {
@@ -375,22 +375,24 @@ fn settle() {
   convergence.previous=-1.;
   convergence.converged=0u;
  }
- // A frame whose blends did not run adds nothing.
- let traced=ddgi_traced();
- if traced==0u {
+ let longest=atomicLoad(&convergence.longest);
+ if longest==0u {
   return;
  }
+ let traced=ddgi_traced();
  let probes=atomicLoad(&convergence.probes);
  var average=0.;
  if probes>0u {
   average=f32(atomicLoad(&convergence.variability))/(f32(probes)*DDGI_VARIABILITY_UNIT);
  }
- convergence.average=average;
+ if traced>0u {
+  convergence.average=average;
+ }
  let share=f32(traced)/f32(max(volume.probe_count,1u));
  convergence.window_sum+=average*share;
  convergence.window_updates+=share;
- convergence.window_turns+=1./f32(max(atomicLoad(&convergence.longest),1u));
- if convergence.window_turns>=DDGI_CONVERGENCE_WINDOW {
+ convergence.window_turns+=1./f32(longest);
+ if convergence.window_turns>=DDGI_CONVERGENCE_WINDOW && convergence.window_updates>0. {
   let mean=convergence.window_sum/convergence.window_updates;
   let previous=convergence.previous;
   convergence.converged=select(0u,1u,previous>=0. && mean>=previous*(1.-DDGI_CONVERGENCE_FALL));
@@ -429,7 +431,8 @@ fn ddgi_depth_weight(cosine:f32)->f32 {
 const DEPTH_THREADS:u32=16u;
 const DEPTH_CACHE:u32=DEPTH_THREADS*DEPTH_THREADS;
 var<workgroup> depth_ray_count:u32;
-var<workgroup> depth_cache:array<DdgiRay,DEPTH_CACHE>;
+var<workgroup> depth_cache:array<vec4<f32>,DEPTH_CACHE>;
+var<workgroup> relocation_push:array<f32,DEPTH_CACHE>;
 var<workgroup> shared_depths:array<vec2<f32>,DEPTH_CACHE>;
 // The rays that classify the probe this turn, which met single-sided
 // surfaces from behind and front faces within its cell: on its first turn
@@ -480,33 +483,30 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
   let num_rays=min(DEPTH_CACHE,remaining_rays);
   if group_index<num_rays {
    let ray=ddgi_load_ray(traced.first,group_index+offset);
-   depth_cache[group_index]=ray;
+   var depth=max_distance;
+   var push=0.;
+   if ddgi_ray_hit(ray) {
+    depth=clamp(ray.depth-.01,0.,max_distance);
+    let keep_depth=max(ddgi_ray_keep_depth(ray)-.01,0.);
+    push=max(probe_offset_distance-keep_depth,0.);
+   }
+   depth_cache[group_index]=vec4(ray.direction,depth/depth_unit);
+   relocation_push[group_index]=push;
    if !probe.blended {
     ddgi_count_class(ray);
    }
   }
   workgroupBarrier();
-  for (var r=0u;r<num_rays;r++) {
-   let ray=depth_cache[r];
-   var depth=max_distance;
-   if ddgi_ray_hit(ray) {
-    depth=clamp(ray.depth-.01,0.,max_distance);
+  if group_index==0u {
+   for (var index=0u;index<num_rays;index++) {
+    probe_offset_new-=depth_cache[index].xyz*relocation_push[index];
    }
-   // The relocation, which the first lane alone sums, in ray order. The
-   // depth it keeps the probe from is Wicked's, which the depth map's
-   // differs from on a single-sided back face.
-   if group_index==0u {
-    var keep_depth=max_distance;
-    if ddgi_ray_hit(ray) {
-     keep_depth=clamp(ddgi_ray_keep_depth(ray)-.01,0.,max_distance);
-    }
-    if keep_depth<probe_offset_distance {
-     probe_offset_new-=ray.direction*(probe_offset_distance-keep_depth);
-    }
-   }
-   let weight=ddgi_depth_weight(dot(texel_direction,ray.direction));
+  }
+  for (var index=0u;index<num_rays;index++) {
+   let ray=depth_cache[index];
+   let weight=ddgi_depth_weight(dot(texel_direction,ray.xyz));
    if weight>DDGI_WEIGHT_EPSILON {
-    let moment=depth/depth_unit;
+    let moment=ray.w;
     result+=vec2(moment,moment*moment)*weight;
     total_weight+=weight;
    }

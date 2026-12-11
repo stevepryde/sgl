@@ -199,7 +199,8 @@ position; its probe spacing on each axis, in metres; and its probe counts,
 at least two on each axis) are installed whole too
 (`Scene::set_dynamic_gi_volumes`; an empty slice removes them), and refused
 with the typed error when a volume's probes would exceed the device's
-texture limits. A scene holds up to `DYNAMIC_GI_MAX_CASCADES` (4), its
+texture or buffer limits, even when the probe count overflows. A scene
+holds up to `DYNAMIC_GI_MAX_CASCADES` (4), its
 cascades, the finest first: their longest spacings never fall along the
 slice, and one a coarser volume follows has at least five probes on each
 axis, or the typed error refuses them. A game that installs none pays
@@ -207,8 +208,9 @@ nothing for it. The scene keeps the lattice each volume was installed on,
 its spacing and counts: installing a volume of the same spacing and counts
 again, at any origin and whichever place it has in the slice, is that
 volume moved. Its probes lie at the lattice's point nearest the origin
-given, within half a spacing on each axis (RTXGI's scroll anchor), so the
-move scrolls it by whole spacings, the probes that stay keeping their
+given, within half a spacing on each axis (RTXGI's scroll anchor). Exact
+half-spacing ties choose the higher coordinate regardless of travel direction.
+The move scrolls it by whole spacings, the probes that stay keeping their
 state and the ones that enter starting afresh, as RTXGI's infinite
 scrolling volume keeps its probes; and the scene keeps the origin given,
 about which the volume's share fades to the next cascade, and gives it

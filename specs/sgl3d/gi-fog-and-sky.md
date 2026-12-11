@@ -634,7 +634,9 @@ itself against the probes the wrap weight lets weigh. The receiver's cell
 and trilinear weights stay its own position's, where G3D and RTXGI take
 them from the offset point, so a surface's light does not shift as its
 viewer moves. A receiver nearer a wall than that bias, facing it and seen
-head-on, tests visibility from beyond the wall. A probe's trilinear weight
+head-on, tests visibility from beyond the wall. A near-plane tie steps toward
+the receiver's front side in lattice coordinates. Its rounding allowance
+follows each local axis, not the distance from the world origin. A probe's trilinear weight
 is floored at RTXGI's 0.001 on each axis (practice only), and the cell is
 the lattice's last on an axis for a receiver on or past its high face:
 the sample skips a probe that lights nothing, and a receiver on a lattice
@@ -705,9 +707,10 @@ environment bound, the quality, whether the probe hits' light list takes
 the scene's lights (a diagnostic setting) and the placement. Improved on
 RTXGI (RD-2), whose sample pauses below a threshold each scene sets,
 which SGL3D has no scene to ask for: the volume has converged once the
-mean of its variability over a window of 16 turns of every active probe
-(16 times the longest period among them, the stride included, so the
-slowest has taken 16 turns as RTXGI's every probe has in 16 frames;
+mean of its variability over a window of 16 turns of the slowest probe
+(16 times the longest period including the stride, counting frames between
+turns but not startup; dormant and inactive probes also set the pace so
+their fixed rays can discover changed geometry before the stack pauses;
 each frame's variability weighed by the share of the probes that
 blended) falls by less than a tenth from the last window's, the plateau
 RTXGI describes, and never while a probe has yet to start. The allocation decides it on the GPU from

@@ -53,6 +53,10 @@ per camera image (targets, stages, and screen-space histories), and
    `Scene::with_options(SceneOptions { ray_data: RayData::Disabled })` when no
    world-space ray features are used) between frames via `asset::load*`,
    `PreparedModel::new`, and `add_*` / `set_*` / `remove_*`.
+   For dynamic GI, install one to four `DynamicGiVolume`s with
+   `Scene::set_dynamic_gi_volumes` (finest first). On the Extended tier,
+   the default is High. Pass unsnapped origins for camera-following volumes;
+   repeated positions keep the same probes even at half-spacing ties.
 3. **Compile ahead:** call `Renderer::compile(&device, &queue, &mut scene, &mut views)`
    during loading screens and run returned `CompileJob`s on worker threads
    (native) or immediately per frame (WebGPU async pipeline creation) until

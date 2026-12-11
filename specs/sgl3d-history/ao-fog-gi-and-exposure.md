@@ -421,13 +421,15 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   of it, when its spacing or probe counts differ at all from every installed volume's. An origin
   anywhere keeps the lattice: the probes lie at its point nearest the origin given, within half a
   spacing on each axis, which scrolls them by whole spacings (G-4), and the rest is the cascade's
-  fade ([D-166](../decisions.md)).
+  fade ([D-166](../decisions.md)). Exact ties choose the higher lattice coordinate so
+  repeatedly supplying the same midpoint never scrolls back and forth.
 - **Raised by.** A game computing its spacing with rounding noise, or resizing a volume.
 - **Stays triggered while.** The game re-installs a volume of another spacing every frame: its
   probes restart every frame and never light anything.
 - **Source.** SGL3D's own (RTXGI's scroll anchor practice). Code: `src/scene/dynamic_gi.rs`
   (`Scene::set_dynamic_gi_volumes`), `src/scene/lattice.rs` (`nearest`).
 - **Guard.** `the_probes_restart_only_for_another_placement_or_scene_or_a_frame_without_them`,
+  `repeated_half_spacing_placements_keep_the_same_probe_planes`,
   `the_scene_refuses_a_stack_that_is_not_ordered_or_does_not_fit` (`src/stages/dynamic_gi/tests.rs`),
   `adding_or_removing_a_cascade_keeps_the_others_probes` (`src/stages/dynamic_gi/cascade_tests.rs`).
 - **Status.** Rule.
@@ -559,9 +561,11 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
 #### G-10 Convergence pause and its change detection
 
 - **Rule.** A volume pauses (traces nothing, its probes holding their light) once the mean
-  variability over a window of 16 turns of its slowest active probe falls by less than a tenth from
+  active-probe variability over a window of 16 turns of its slowest probe falls by less than a tenth from
   the last window's, every probe has started and nothing changed, and every other volume of the
-  scene had settled so too, since its hits take their light. Any change in the scene's edit count,
+  scene had settled so too, since its hits take their light. Windows start after ramp-up,
+  count time between scheduled turns, and include dormant and inactive probes in the
+  longest period so classification can catch up after edits. Any change in the scene's edit count,
   deformation edits on the hardware path, the frame data other than the shadow cascades, the clock
   and the volumes' fades, the bound environment, a procedural sky's environment atlas revision
   (X-5), the ray budget or the local-lights switch, or a restart, resets the window. A scroll
@@ -576,6 +580,7 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   (`Inputs::changes`), `src/stages/dynamic_gi/allocate.wgsl` (`ddgi_paused`),
   `src/stages/dynamic_gi/update.wgsl` (`settle`).
 - **Guard.** `a_converged_volume_traces_nothing_until_what_its_light_follows_changes`,
+  `distant_dormant_probes_find_a_new_floor_before_pausing`,
   `the_clock_changes_the_probes_inputs_only_where_a_surface_moves`,
   `a_sky_atlas_refreshing_under_held_lights_changes_the_probes_environment`
   (`src/stages/dynamic_gi/tests.rs`).

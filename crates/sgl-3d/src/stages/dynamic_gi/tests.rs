@@ -2131,6 +2131,60 @@ fn a_volume_does_not_pause_while_probes_have_yet_to_start() {
     assert_eq!(irradiance(&device, &queue, &renderer, &far)[0][3], 1.);
 }
 
+#[test]
+fn distant_dormant_probes_find_a_new_floor_before_pausing() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let centre = Vec3::new(0., 0., -128.);
+    let volume = DynamicGiVolume {
+        origin: centre + Vec3::new(-3.5, 0.5, -3.5),
+        probes: [8, 2, 8],
+        spacing: Vec3::ONE,
+    };
+    scene.set_dynamic_gi_volumes(&device, &[volume]).unwrap();
+    let mut input = input(Vec3::ZERO);
+    input.environment =
+        crate::FrameEnvironment::Map(uniform_environment(&device, &queue, &mut scene, [0.5; 3]));
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    render(
+        &device,
+        &queue,
+        &mut renderer,
+        &mut scene,
+        &input,
+        &settings,
+        18,
+    );
+    add_cube(
+        &device,
+        &queue,
+        &mut scene,
+        Mat4::from_translation(centre - Vec3::Y * 0.5) * Mat4::from_scale(Vec3::new(12., 1., 12.)),
+        Mobility::Static,
+        |material| material.base = [0., 0., 0., 1.],
+    );
+    render(
+        &device,
+        &queue,
+        &mut renderer,
+        &mut scene,
+        &input,
+        &settings,
+        144,
+    );
+    let floor = irradiance_seen(
+        &device,
+        &queue,
+        &renderer,
+        &[(centre, Vec3::Y, Vec3::Y)],
+        Receiver::Static,
+    )[0];
+    assert!(floor[3] > 0. && floor[0] > 0., "{floor:?}");
+}
+
 // A row of probes runs 30 m from the camera over a floor under an even
 // sky: the nearest take a turn every frame, the farthest every fifth. Those
 // a spacing above the floor are active and surfaced, so their variability
@@ -2831,6 +2885,13 @@ fn the_scene_refuses_a_stack_that_is_not_ordered_or_does_not_fit() {
         // Each slab of probes is a row of 18-texel depth maps.
         (
             DynamicGiVolume {
+                probes: [u32::MAX; 3],
+                ..VOLUME
+            },
+            false,
+        ),
+        (
+            DynamicGiVolume {
                 probes: [largest / 18 + 1, 2, 2],
                 ..VOLUME
             },
@@ -3040,6 +3101,23 @@ pub(super) const STARTING_LEAST: u32 = MOST_RAYS / 8;
 // (DDGI_PERIOD_MAX).
 pub(super) const PERIOD: usize = 8;
 
+#[test]
+fn repeated_half_spacing_placements_keep_the_same_probe_planes() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    scene.set_dynamic_gi_volumes(&device, &[SCROLLED]).unwrap();
+    let tied = DynamicGiVolume {
+        origin: SCROLLED.origin + Vec3::new(1., -1., 3.),
+        ..SCROLLED
+    };
+    scene.set_dynamic_gi_volumes(&device, &[tied]).unwrap();
+    let first = scene.dynamic_gi_placements();
+    scene.set_dynamic_gi_volumes(&device, &[tied]).unwrap();
+    assert_eq!(scene.dynamic_gi_placements(), first);
+}
+
 // Under an unchanging sky every probe's light settles, so each traces the
 // fewest rays on its turns and the volume then pauses; a probe that starts
 // afresh traces many, as a restart's do. A scroll by whole spacings
@@ -3073,7 +3151,19 @@ fn a_scroll_starts_only_the_probes_that_enter() {
             .test_dynamic_gi()
             .test_probe_rays(&device, &queue, 0);
         let paused = renderer.test_dynamic_gi().test_paused(&device, &queue, 0);
-        render(&device, &queue, &mut renderer, scene, input, &settings, 100);
+        if !paused {
+            assert!(
+                render_until_paused(
+                    (&device, &queue),
+                    &mut renderer,
+                    scene,
+                    input,
+                    &settings,
+                    200
+                )
+                .is_some()
+            );
+        }
         let started = rays.iter().filter(|&&rays| rays >= STARTING_LEAST).count();
         let rest = rays
             .iter()
