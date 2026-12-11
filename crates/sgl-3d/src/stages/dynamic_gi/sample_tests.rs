@@ -33,6 +33,8 @@ pub(super) struct Probe {
     pub class: Class,
     /// Its relocated offset, in half spacings.
     pub offset: [f32; 3],
+    /// The depth in every direction, in the cascade's depth unit.
+    pub depth: f32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -57,6 +59,7 @@ pub(super) const UNLIT: Probe = Probe {
     sky: 0.,
     class: Class::Unlit,
     offset: [0.; 3],
+    depth: 8.,
 };
 
 pub(super) fn lit(light: f32, sky: f32) -> Probe {
@@ -65,6 +68,7 @@ pub(super) fn lit(light: f32, sky: f32) -> Probe {
         sky,
         class: Class::Active,
         offset: [0.; 3],
+        depth: 8.,
     }
 }
 
@@ -91,12 +95,6 @@ fn probe_texture(
         let mut put = |x: u32, y: u32, texel: [f32; 4]| {
             layer[(y * width + x) as usize] = texel.map(test_support::to_half);
         };
-        // The depth region: a mean of eight spacings, and its square.
-        for y in 0..nz * 18 {
-            for x in 0..nx * ny * 18 {
-                put(x, y, [8., 64., 0., 1.]);
-            }
-        }
         for lattice_z in 0..nz {
             for lattice_y in 0..ny {
                 for lattice_x in 0..nx {
@@ -105,10 +103,20 @@ fn probe_texture(
                         sky,
                         class,
                         offset,
+                        depth,
                     } = (cascade.probe)([lattice_x, lattice_y, lattice_z]);
                     let x = (lattice_x + scroll[0]) % nx;
                     let y = (lattice_y + scroll[1]) % ny;
                     let z = (lattice_z + scroll[2]) % nz;
+                    for v in 0..18 {
+                        for u in 0..18 {
+                            put(
+                                (x + y * nx) * 18 + u,
+                                z * 18 + v,
+                                [depth, depth * depth, 0., 1.],
+                            );
+                        }
+                    }
                     let column = ((z % 2) * nx * ny + x + y * nx) * 8;
                     let row = 18 * nz + (z / 2) * 8;
                     for v in 0..8 {

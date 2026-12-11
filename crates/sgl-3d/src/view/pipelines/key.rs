@@ -242,6 +242,11 @@ impl PipelineKey {
             pass,
             shader,
             variant: Variant {
+                cull: if pass.directional_caster() {
+                    Cull::None
+                } else {
+                    variant.cull
+                },
                 deformed: variant.deformed && pass.pulled(),
                 shader_sampled: variant.shader_sampled & sampled,
                 // Whether a sampled map takes the second set or a
@@ -293,18 +298,23 @@ impl PipelineKey {
         }
     }
 
-    /// The faces its pipeline culls: its variant's, which are the back of a
-    /// single-sided material at the batch's pose (`Cull::of`), in every pass
-    /// but the exit volume layers', which keep that side and so cull the
-    /// other, the material's front, as the entry layer's pass culls its
-    /// back. A double-sided material's batches cull nothing in any pass:
-    /// they hold poses of either winding, so the volume layers' fragment
-    /// entries choose its side (`volume_entry_fs` and its siblings).
+    /// The faces its pipeline culls: none in directional shadow passes
+    /// (`DirectionalShadow`, `PairedShadow`, `CaptureShadow`), so single-sided
+    /// shells block sunlight as DDGI and ray-traced directional shadows do
+    /// (Godot b13043816a's `CULL_VARIANT_DOUBLE_SIDED` / Wicked Engine
+    /// 4323a33c's `RSTYPE_SHADOW_DOUBLESIDED`); its variant's, which are the
+    /// back of a single-sided material at the batch's pose (`Cull::of`), in
+    /// local shadows and camera passes; and the other side, the material's
+    /// front, in the exit volume layers. A double-sided material's batches
+    /// cull nothing in any pass: they hold poses of either winding, so the
+    /// volume layers' fragment entries choose its side (`volume_entry_fs` and
+    /// its siblings).
     pub(super) fn cull(self) -> Cull {
         match self.pass {
             GeometryPass::VolumeExit | GeometryPass::VolumeSecondExit => {
                 self.variant.cull.mirrored()
             }
+            pass if pass.directional_caster() => Cull::None,
             _ => self.variant.cull,
         }
     }

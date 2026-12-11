@@ -355,9 +355,12 @@ them through unrefracted. A probe captured on an
   (1024 at the Low `Settings::shadow_quality`, which also halves the
   local-light atlas and takes one hard filter tap), stable
   while the camera moves, blended across their
-  overlaps, filtered and biased as Bevy does, and cast by everything between
-  the light and the view. A single-sided material casts from its front faces, a
-  double-sided one from both. `fog_energy` scales its light in the
+  overlaps, filtered as Bevy does with Filament sin(θ)-scaled receiver normal bias
+  and cast by everything between the light and the view. Directional cascades
+  (and directional ray-traced shadows and DDGI visibility rays) draw both sides
+  of single- and double-sided casters alike (opt out with
+  `Material::casts_directional_shadow`), while local lights keep single-sided
+  front-face casting. `fog_energy` scales its light in the
   volumetric fog and `shadow_opacity` how dark its shadow is. A hemisphere
   fill
   (`FrameInput::hemisphere_light`, `HemisphereLight`), plus an optional
@@ -493,7 +496,10 @@ them through unrefracted. A probe captured on an
   and on moving instances in place of their ambient cubes and the frame's
   ambient, fading out over one spacing past the volume. Probes strictly behind
   a surface's geometric tangent plane are suppressed when open front-side
-  probes exist in its cell, and the probes record directional sky visibility
+  probes exist in its cell, cells whose surviving probes are all wall-occluded
+  leave visible-light capacity for coarser cascades while keeping accumulated
+  active coverage (blocking open-sky fallback even when coarser cascades are
+  unlit, dormant, or inactive), and the probes record directional sky visibility
   evaluated along each surface's reflection lobe to darken the sky's share of
   unresolved environment specular in shade and enclosed spaces without
   bleeding below-deck probes onto thin elevated roads. A new volume

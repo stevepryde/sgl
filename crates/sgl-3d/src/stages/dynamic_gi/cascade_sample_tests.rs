@@ -374,6 +374,100 @@ fn a_cascade_that_lights_nothing_hands_over_whole() {
     assert_eq!(core, [0., 1.]);
 }
 
+/// The receiver is inside both cascades and farther from every probe than
+/// the nearer wall recorded by `blocked`. The blocked probes therefore
+/// cannot light it. A visible coarse probe can light it through a blocked
+/// fine cascade, and an occluded active cascade keeps open-sky fallback out
+/// of its covered share even when the coarser cascade is occluded, unlit, or
+/// (for static receivers) dormant, while `[UNLIT, visible]` and `[fine, UNLIT]`
+/// keep their baseline hand-over across core, fade, moving, and probe hits.
+#[test]
+fn walls_keep_hidden_probe_light_and_sky_out() {
+    let placements = &placements()[..2];
+    let visible = lit(0.25, 0.5);
+    let fine = lit(0.75, 0.125);
+    let blocked = Probe {
+        depth: 0.03125,
+        ..lit(2., 1.)
+    };
+    let dormant = Probe {
+        class: Class::Dormant,
+        ..lit(0.5, 0.75)
+    };
+    // In the finest cascade's core (s0 = 1) and halfway through its fade (s0 = 0.5),
+    // both within the coarse cascade's core (s1 = 1, reach = 1).
+    let places = [Vec3::new(2.5, 1., 6.), Vec3::new(4.25, 1., 6.)];
+    assert_eq!(share(&placements[0], true, places[0]), 1.);
+    assert_eq!(share(&placements[0], true, places[1]), 0.5);
+    let receivers: Vec<Receiver> = places
+        .into_iter()
+        .flat_map(|position| {
+            [false, true].into_iter().flat_map(move |moving| {
+                [false, true].map(move |probe_hit| Receiver {
+                    moving,
+                    probe_hit,
+                    ..receiver(position, Vec3::Y)
+                })
+            })
+        })
+        .collect();
+
+    for (what, probes) in [
+        ("[blocked, visible]", [blocked, visible]),
+        ("[blocked, blocked]", [blocked, blocked]),
+        ("[blocked, UNLIT]", [blocked, UNLIT]),
+        ("[blocked, dormant]", [blocked, dormant]),
+        ("[UNLIT, visible]", [UNLIT, visible]),
+        ("[fine, UNLIT]", [fine, UNLIT]),
+    ] {
+        let Some(samples) = sample_stack(&uniform(placements, &probes), &receivers) else {
+            return;
+        };
+        for (sample, receiver) in samples.iter().zip(&receivers) {
+            let s0 = share(&placements[0], true, receiver.position);
+            let s1 = share(&placements[1], false, receiver.position);
+            let reach = s0 + (1. - s0) * s1;
+            let active = |probe: Probe| {
+                probe.class == Class::Active || (probe.class == Class::Dormant && receiver.moving)
+            };
+            let vis = |probe: Probe| if probe.depth < 0.1 { 0. } else { 1. };
+            let mut covered = 0.;
+            let mut left = 1.;
+            let mut irradiance = 0.;
+            let mut sky = 0.;
+            for (&probe, s) in probes.iter().zip([s0, s1]) {
+                if active(probe) {
+                    covered += (1. - covered) * s;
+                    let take = left * s * vis(probe);
+                    irradiance += f64::from(probe.light) * take;
+                    sky += f64::from(probe.sky) * take;
+                    left -= take;
+                }
+            }
+            let (expected_light, expected_sky, expected_share) = if receiver.probe_hit {
+                (
+                    irradiance / reach,
+                    (sky + (reach - covered).max(0.)) / reach,
+                    reach,
+                )
+            } else if covered > 0. {
+                (irradiance / covered, sky / covered, covered)
+            } else {
+                (0., 1., 0.)
+            };
+            assert!(
+                close(sample.light, expected_light, 1e-5)
+                    && close(sample.sky, expected_sky, 1e-5)
+                    && close(sample.share, expected_share, 1e-5),
+                "{what} at {} (moving={}, probe_hit={}): got {sample:?}, expected ({expected_light}, {expected_sky}, {expected_share})",
+                receiver.position,
+                receiver.moving,
+                receiver.probe_hit
+            );
+        }
+    }
+}
+
 /// A probe ray's hit takes the share the cascades' placement gives it
 /// whatever their probes hold, and black at a sky visibility of 1 for what
 /// no cascade's probes light: the whole where none does, and the last

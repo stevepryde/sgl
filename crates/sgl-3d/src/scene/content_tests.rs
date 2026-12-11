@@ -559,14 +559,15 @@ fn directional_casters_respect_enabled_groups_and_explicit_policy() {
     });
 }
 
-// The directional caster pipeline must cull as the camera does, so only a
-// single-sided plane's front faces cast (Bevy's shadow pipelines keep the
-// material's cull mode), and store the authored plane depth without raster
-// bias: a sloped plane exposes slope bias; reversed winding and single or
-// double sides expose culling errors, for a static and a moving instance,
-// with the device's unclipped depth and with its emulation in the shader.
+// The directional caster pipeline draws both sides of single- and double-sided
+// casters alike (so single-sided shells and inward-facing ceilings block
+// sunlight as DDGI and ray-traced directional shadows do), and stores the
+// authored plane depth without raster bias: a sloped plane exposes slope bias;
+// reversed winding and single or double sides expose culling errors, for a
+// static and a moving instance, with the device's unclipped depth and with its
+// emulation in the shader.
 #[test]
-fn directional_casters_cast_front_faces_at_unbiased_depth() {
+fn directional_casters_cast_both_sides_at_unbiased_depth() {
     for (path, without) in [
         ("unclipped depth", wgpu::Features::empty()),
         (
@@ -610,7 +611,7 @@ fn directional_casters_cast_front_faces_at_unbiased_depth() {
         for mobility in [Mobility::Static, Mobility::Moving] {
             for (label, double_sided, reversed, should_cast) in [
                 ("single facing light", false, false, true),
-                ("single facing away", false, true, false),
+                ("single facing away", false, true, true),
                 ("double facing light", true, false, true),
                 ("double facing away", true, true, true),
             ] {

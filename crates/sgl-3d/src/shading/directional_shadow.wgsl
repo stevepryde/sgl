@@ -98,12 +98,12 @@ fn world_to_directional_light_local(cascade_index:u32,offset_position:vec4<f32>)
 }
 
 // The receiver at `frag_position` with `surface_normal`, offset by the
-// cascade's bias toward `toward_light`, in cascade `cascade_index`'s map:
-// w is 0 outside it.
+// cascade's sin(theta)-scaled normal bias along `surface_normal` and depth bias
+// toward `toward_light`, in cascade `cascade_index`'s map: w is 0 outside it.
 fn directional_cascade_local_dir(toward_light:vec3<f32>,cascade_index:u32,frag_position:vec3<f32>,surface_normal:vec3<f32>)->vec4<f32> {
  let texel_size=frame.shadow_cascades[cascade_index].texel_size;
- // The normal bias is scaled to the texel size.
- let offset_position=shadow_receiver_offset(frag_position,surface_normal,toward_light,texel_size,DIRECTIONAL_SHADOW_NORMAL_BIAS,DIRECTIONAL_SHADOW_DEPTH_BIAS);
+ // The normal bias scales along the surface normal by sin(theta) and texel size.
+ let offset_position=shadow_receiver_offset_directional(frag_position,surface_normal,toward_light,texel_size,DIRECTIONAL_SHADOW_NORMAL_BIAS,DIRECTIONAL_SHADOW_DEPTH_BIAS);
  return world_to_directional_light_local(cascade_index,vec4(offset_position,1.));
 }
 

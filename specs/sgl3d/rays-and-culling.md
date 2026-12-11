@@ -164,18 +164,15 @@ accepted hit occludes whatever its order and a miss is unoccluded, each
 one query; a rejected hit carries no order, so the ray then asks nearest
 queries from its original t_min, stepping past each rejected nearest
 hit, so no nearer occluder is skipped. The cost: under
-`SCENE_SIDES_SHADOW` every closed single-sided occluder's entry face is
+`SCENE_SIDES_SHADOW` (local-light shadow rays) every closed single-sided occluder's entry face is
 rejected, so an occluded shadow ray costs one query when the hardware's
 first hit is the exit face and three when it is the entry face, two on
-average, what nearest queries from the start would cost it (a
-directional light's ray, under `SCENE_SIDES_DIRECTIONAL_SHADOW`, is
-asked again past each triangle it crosses of a material that casts no
-directional shadow, as past a blended mesh of a mixed model); under
-`SCENE_SIDES_BOTH` a rejection is rare (a hidden group, a blended mesh
-of a mixed model), so a dynamic GI visibility ray is one any-hit query
-almost always (toward the directional light, under
-`SCENE_SIDES_DIRECTIONAL_BOTH`, asked again past each triangle it
-crosses of a material that casts no directional shadow), where an all-nearest form would make it a slower nearest
+average, what nearest queries from the start would cost it; under
+`SCENE_SIDES_BOTH` and `SCENE_SIDES_DIRECTIONAL_BOTH` (dynamic GI visibility rays
+and directional ray-traced shadow rays) a rejection is rare (a hidden group, a
+blended mesh of a mixed model, or a material that casts no directional shadow),
+so those visibility rays are one any-hit query almost always, where an
+all-nearest form would make them a slower nearest
 query; hence the two steps. The two steps lose where an unoccluded ray
 crosses an open single-sided surface that faces the receiver, such as a
 sky dome seen from inside: three queries against two; a game keeps such

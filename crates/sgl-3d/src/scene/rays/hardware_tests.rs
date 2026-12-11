@@ -22,8 +22,7 @@ use wgpu::util::DeviceExt;
 const AS_RASTER: u32 = 0;
 const BOTH: u32 = 1;
 const SHADOW: u32 = 2;
-const DIRECTIONAL_SHADOW: u32 = 3;
-const DIRECTIONAL_BOTH: u32 = 4;
+const DIRECTIONAL_BOTH: u32 = 3;
 
 /// A vertex at `position` facing `normal`, with alpha `alpha`.
 fn vertex(position: Vec3, normal: Vec3, alpha: f32) -> Vertex {
@@ -282,8 +281,8 @@ const MARGIN: f64 = 1e-4;
 /// Every triangle of `triangles` but `receiver` that `ray` meets within its
 /// interval, its end excluded where `open_end`, nearest first, each judged
 /// by the ray's `sides` (AS_RASTER rejects a single-sided back face, SHADOW
-/// a single-sided front face, BOTH neither, DIRECTIONAL_SHADOW and
-/// DIRECTIONAL_BOTH what SHADOW and BOTH do and every face of a material
+/// a single-sided front face, BOTH neither, DIRECTIONAL_BOTH what BOTH does
+/// while passing every face of a material that casts no directional shadow),
 /// that casts no directional shadow);
 /// none for a ray whose meetings f32 arithmetic could decide otherwise
 /// (near an edge, a cut-out boundary or grazing).
@@ -347,11 +346,10 @@ fn meet(
         let mut accepted = double_sided
             || match sides {
                 AS_RASTER => front,
-                SHADOW | DIRECTIONAL_SHADOW => !front,
+                SHADOW => !front,
                 _ => true,
             };
-        accepted &= !matches!(sides, DIRECTIONAL_SHADOW | DIRECTIONAL_BOTH)
-            || triangle.casts_directional_shadow;
+        accepted &= sides != DIRECTIONAL_BOTH || triangle.casts_directional_shadow;
         if let Some(cutoff) = cutoff {
             let alpha: f64 = (0..3).map(|i| bary[i] * triangle.alphas[i]).sum();
             if (alpha - cutoff).abs() < MARGIN * 10. {
@@ -1005,12 +1003,10 @@ fn hardware_rays_match_the_oracle() {
             (Function::Nearest, AS_RASTER, none, &nearest),
             (Function::Nearest, BOTH, none, &nearest),
             (Function::Nearest, SHADOW, none, &nearest),
-            (Function::Nearest, DIRECTIONAL_SHADOW, none, &nearest),
             (Function::Nearest, DIRECTIONAL_BOTH, none, &nearest),
             (Function::Visible, AS_RASTER, none, &segments),
             (Function::Visible, BOTH, none, &segments),
             (Function::Visible, SHADOW, none, &segments),
-            (Function::Visible, DIRECTIONAL_SHADOW, none, &segments),
             (Function::Visible, DIRECTIONAL_BOTH, none, &segments),
             (Function::MovingNearest, AS_RASTER, none, &nearest),
             (

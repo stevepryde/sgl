@@ -290,12 +290,11 @@ fn scaled_and_mirrored_instances_preserve_normals_and_material_sides() {
                         let shadow_depth = f32::from_le_bytes(
                             center(&device, &queue, &shadow).try_into().unwrap(),
                         );
-                        // The light looks along the camera here, so it records the
-                        // faces the camera does: a single-sided material casts from
-                        // its front faces, as in Bevy.
-                        assert_eq!(
+                        // Directional cascades draw both sides of every caster
+                        // (single- and double-sided alike), so the shadow map
+                        // records the quad regardless of facing or mirroring.
+                        assert!(
                             shadow_depth > 0.1,
-                            visible,
                             "directional scale={scale_x} double={double_sided} back={back}, depth={shadow_depth}"
                         );
                         let encoded = center(&device, &queue, &stable[0]);

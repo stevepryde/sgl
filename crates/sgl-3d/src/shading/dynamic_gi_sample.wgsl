@@ -102,9 +102,24 @@
 // share, and the plane of probes a scroll brings in enters at no weight; and
 // a cascade none of whose probes about the receiver light takes nothing of
 // it, leaving its whole share to the next.
+// Changed, SGL3D's own: a cell whose surviving probes are all Chebyshev-
+// occluded behind walls would otherwise renormalize their 1e-6 weight floor
+// back to 1.0, leaking exterior irradiance and sky visibility into sealed
+// interiors. Tracking the highest raw Chebyshev visibility (before the floor)
+// among probes that survive DDGI_LEAST_PROBE_SHARE selection, mapped through
+// smoothstep(0, DDGI_WEIGHT_CRUSH_THRESHOLD, max_visibility), scales each
+// active cascade's visible light share (`left * share * lit.visibility`, so
+// occluded fine cells still allow coarser visible cascades to contribute)
+// separately from accumulated active coverage (`covered`, which advances by
+// `(1 - covered) * share` whenever `lit.weight > 0`). Separating `covered`
+// from `left` keeps wall-occluded interiors from falling back to open sky
+// even when coarser cascades are unlit, dormant, or inactive.
 // Majercik et al. 2021's TunableShadowBias (G3D's selfShadowBias), at its
 // default.
 const DDGI_SELF_SHADOW_BIAS:f32=.3;
+// Wicked / Majercik weight crush threshold; also the visibility ceiling at
+// which a cell with at least one surviving probe keeps full brightness.
+const DDGI_WEIGHT_CRUSH_THRESHOLD:f32=.2;
 // RTXGI's floor on a probe's trilinear weight along each axis.
 const DDGI_TRILINEAR_FLOOR:f32=.001;
 // Ties on or within float reconstruction noise of a probe plane step into the
@@ -148,12 +163,14 @@ fn ddgi_cascade_share(at:vec3<f32>,last:vec3<f32>,fade:vec3<f32>,followed:bool)-
  return within.x*within.y*within.z;
 }
 // One cascade's light at a receiver: the weighted sums of its cell's probes'
-// irradiance / PI and sky visibility, and the sum of their weights, 0 where
-// none lights the receiver.
+// irradiance / PI and sky visibility, the sum of their weights (0 where none
+// lights the receiver), and the cell's Chebyshev visibility factor in [0, 1]
+// derived from the highest raw Chebyshev visibility among surviving probes.
 struct DdgiCascadeLight {
  irradiance:vec3<f32>,
  sky_visibility:f32,
  weight:f32,
+ visibility:f32,
 }
 // Cascade `layer`'s light at `position` along `normal` on a surface with
 // unmapped `geometry_normal`, gathering sky visibility along `sky_direction`
@@ -217,6 +234,7 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
  // irradiance of those that carry a share of the cell's light.
  var weights:array<f32,DDGI_CELL_PROBES>;
  var plane_shares:array<f32,DDGI_CELL_PROBES>;
+ var visibilities:array<f32,DDGI_CELL_PROBES>;
  var total_raw=0.;
  var front_raw=0.;
  for (var i=0u;i<DDGI_CELL_PROBES;i++) {
@@ -248,6 +266,7 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
   weight*=wrap*wrap+.2;
   // Moment visibility test, which a probe at the visibility point
   // passes: no depth is nearer than it.
+  var raw_visibility=1.;
   let probe_distance_sq=dot(probe_to_point,probe_to_point);
   if probe_distance_sq>0. {
    // One reciprocal root gives both the direction and the distance.
@@ -261,21 +280,22 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
    let behind=max(dist_to_probe-mean,0.);
    var chebyshev_weight=variance/(variance+behind*behind);
    chebyshev_weight=max(chebyshev_weight*chebyshev_weight*chebyshev_weight,0.);
-   weight*=select(chebyshev_weight,1.,dist_to_probe<=mean);
+   raw_visibility=select(chebyshev_weight,1.,dist_to_probe<=mean);
+   weight*=raw_visibility;
   }
   // Avoid zero weight.
   weight=max(.000001,weight);
   // Crush tiny weights but keep the curve continuous, before the
   // trilinear weights.
-  let crush_threshold=.2;
-  if weight<crush_threshold {
-   weight*=weight*weight/(crush_threshold*crush_threshold);
+  if weight<DDGI_WEIGHT_CRUSH_THRESHOLD {
+   weight*=weight*weight/(DDGI_WEIGHT_CRUSH_THRESHOLD*DDGI_WEIGHT_CRUSH_THRESHOLD);
   }
   weight*=trilinear.x*trilinear.y*trilinear.z;
   let plane_t=smoothstep(-DDGI_BACK_PLANE_TOLERANCE*min_spacing,0.,dot(to_probe,plane_normal));
   let plane_share=plane_t*plane_t;
   weights[i]=weight;
   plane_shares[i]=plane_share;
+  visibilities[i]=raw_visibility;
   total_raw+=weight;
   front_raw+=weight*plane_share;
  }
@@ -297,11 +317,13 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
  var sum_irradiance=vec3(0.);
  var sum_sky_visibility=0.;
  var sum_weight=0.;
+ var max_visibility=0.;
  for (var i=0u;i<DDGI_CELL_PROBES;i++) {
   let weight=weights[i];
   if weight<=least {
    continue;
   }
+  max_visibility=max(max_visibility,visibilities[i]);
   let stored=select(stored0,stored1,ddgi_cell_offset(i)!=vec3(0u));
   let base_pixel=vec2<f32>(ddgi_probe_color_pixel(stored,probes));
   let probe_irradiance=textureSampleLevel(dynamic_gi_probes,baked_sampler,(base_pixel+normal_texels)*inv_size,layer,0.);
@@ -317,7 +339,8 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
   let horizon=mix(.5+.5*saturate(dot(sky_dir,plane_normal)),1.,saturate(sky_alpha));
   sum_sky_visibility=min(sum_sky_visibility/horizon,sum_weight);
  }
- return DdgiCascadeLight(sum_irradiance,sum_sky_visibility,sum_weight);
+ let cell_visibility=smoothstep(0.,DDGI_WEIGHT_CRUSH_THRESHOLD,max_visibility);
+ return DdgiCascadeLight(sum_irradiance,sum_sky_visibility,sum_weight,cell_visibility);
 }
 // The cascades' light at `position` along `normal`, seen from `view` (toward
 // the viewer): their irradiance / PI; their sky visibility a(n), the alpha
@@ -325,22 +348,25 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
 // (D-59), 1 where they have no share; and their share of the receiver's
 // indirect diffuse: 0 where no cascade lights the frame.
 //
-// The cascades are taken finest first. Each takes its share
-// (ddgi_cascade_share) of what the finer ones left, and what the last one
-// leaves is the receiver's fallback: with shares s, cascade c weighs
-// s_c (1 - s_0) ... (1 - s_(c-1)) and the fallback (1 - s_0) ... (1 - s_last),
-// which sum to 1. A cascade none of whose probes about the receiver weighs
-// (none blended and active) takes nothing, so the next takes the whole of
-// what it would have. The light and sky visibility are the mean over what
-// the cascades took, and the share is what they took.
+// The cascades are taken finest first. Each active cascade advances the
+// receiver's accumulated anti-fallback coverage `covered` by its placement
+// share of `1 - covered`, and takes its visible light share `left * share *
+// lit.visibility` from the remaining light capacity `left`, so a wall-occluded
+// fine cell leaves capacity for a visible coarser cascade while still keeping
+// open-sky fallback out when coarser cascades are unlit, dormant, or inactive.
+// A cascade none of whose probes about the receiver weighs (none blended and
+// active) advances neither `covered` nor `left`. The light and sky visibility
+// are the mean over `covered`, and the share is `covered`.
 //
 // A `probe_hit`, a dynamic GI probe ray's hit, takes the share the cascades'
-// placement gives it whatever their probes hold, and the stack's own zero
-// where no cascade took it, at a sky visibility of 1, as Wicked's and
-// RTXGI's hits sample their volumes: the probes' bounce starts from their
-// own light and never from the sky's fallback. Any other receiver keeps its
-// fallback there. A `moving` receiver, on a moving instance, weighs dormant
-// probes too.
+// placement gives it (`reach`) whatever their probes hold, and the stack's own
+// zero where no active cascade covered it (`reach - covered`), at a sky
+// visibility of 1, as Wicked's and RTXGI's hits sample their volumes: the
+// probes' bounce starts from their own light and never from the sky's
+// fallback, while wall-occluded active cascades keep sky visibility out of
+// their covered share. Any other receiver keeps its fallback outside
+// `covered`. A `moving` receiver, on a moving instance, weighs dormant probes
+// too.
 fn dynamic_gi_irradiance_sky(position:vec3<f32>,geometry_normal:vec3<f32>,normal:vec3<f32>,sky_direction:vec3<f32>,sky_alpha:f32,view:vec3<f32>,viewer:f32,probe_hit:bool,moving:bool)->VolumeLight {
  var light=VolumeLight(vec3(0.),1.,0.);
  if (frame.flags&FRAME_DYNAMIC_GI)==0u {
@@ -349,25 +375,27 @@ fn dynamic_gi_irradiance_sky(position:vec3<f32>,geometry_normal:vec3<f32>,normal
  let count=min(frame.dynamic_gi_cascade_count,DDGI_MAX_CASCADES);
  var irradiance=vec3(0.);
  var sky_visibility=0.;
- // What the cascades have taken, and what they have left the rest.
- var taken=0.;
+ // What active cascades cover (blocking open-sky fallback), and what visible
+ // light capacity they have left coarser cascades.
+ var covered=0.;
  var left=1.;
  // What their placement alone gives them, whatever their probes hold.
  var reach=0.;
  for (var layer=0u;layer<count;layer++) {
   let cascade=frame.dynamic_gi_cascades[layer];
   let cells=(position-cascade.origin)/cascade.spacing;
-  let share=ddgi_cascade_share(cells,vec3<f32>(cascade.probes-vec3(1u)),cascade.fade,layer+1u<count);
+  let followed=layer+1u<count;
+  let share=ddgi_cascade_share(cells,vec3<f32>(cascade.probes-vec3(1u)),cascade.fade,followed);
   if share<=0. {
    continue;
   }
   reach+=(1.-reach)*share;
   let lit=ddgi_cascade_light(layer,cells,position,geometry_normal,normal,sky_direction,sky_alpha,view,viewer,moving);
   if lit.weight>0. {
-   let take=left*share;
+   covered+=(1.-covered)*share;
+   let take=left*share*lit.visibility;
    irradiance+=lit.irradiance/lit.weight*take;
    sky_visibility+=lit.sky_visibility/lit.weight*take;
-   taken+=take;
    left-=take;
   }
   // Nothing is left the coarser cascades.
@@ -379,13 +407,14 @@ fn dynamic_gi_irradiance_sky(position:vec3<f32>,geometry_normal:vec3<f32>,normal
   if reach<=0. {
    return light;
   }
-  // What no cascade took is black, and sees the whole sky.
-  return VolumeLight(irradiance/reach,(sky_visibility+max(reach-taken,0.))/reach,reach);
+  // What no active cascade covered is black, and sees the whole sky; occluded
+  // active cascades keep sky visibility out of their covered share.
+  return VolumeLight(irradiance/reach,(sky_visibility+max(reach-covered,0.))/reach,reach);
  }
- if taken<=0. {
+ if covered<=0. {
   return light;
  }
- return VolumeLight(irradiance/taken,sky_visibility/taken,taken);
+ return VolumeLight(irradiance/covered,sky_visibility/covered,covered);
 }
 fn dynamic_gi_irradiance(position:vec3<f32>,geometry_normal:vec3<f32>,normal:vec3<f32>,view:vec3<f32>,viewer:f32,probe_hit:bool,moving:bool)->VolumeLight {
  return dynamic_gi_irradiance_sky(position,geometry_normal,normal,normal,1.,view,viewer,probe_hit,moving);

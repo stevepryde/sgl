@@ -163,14 +163,15 @@ pub(crate) fn moving_caster_reaches(
         && clip_intersects(bounds, view_projection * pose)
 }
 
-/// The pipeline variant the camera and every shadow kind, CPU-built or
+/// The pipeline variant the camera and shadow lists, CPU-built or
 /// GPU-built (`draw_list::gpu`), draw a mesh with `material` with at a pose
 /// that is `mirrored`, of an instance that is `deformed`: Back culling of a
 /// single-sided material, swapped under a mirroring pose (`Cull::of`). Lit
 /// shaders do not discard back faces, so camera raster keeps hidden-surface
-/// removal. Every shadow kind culls as the camera does, so a single-sided
-/// material casts from its front faces: Bevy's shadow pipelines specialize
-/// the material's own cull mode, and its shadow bias assumes those casters.
+/// removal. Local shadows keep this culling (so a single-sided material casts
+/// from its front faces as in Bevy), while directional shadow passes
+/// (`PipelineKey`) canonicalize `Cull::None` so single-sided shells block
+/// sunlight from both sides.
 /// A transmissive volume draws its front faces alone, whatever its side, as
 /// KHR_materials_volume says `doubleSided` does not apply to a volume
 /// boundary (Khronos glTF acfcbe65, README 112).

@@ -515,7 +515,11 @@ metres the point lies behind it), chosen by what receives the shadow (a capture'
 hit's surface, the camera's surface or the fog; a dynamic GI probe ray's hit is a fourth
 kind that takes no map: its one light's visibility is a ray,
 [Dynamic diffuse GI](../sgl3d-architecture.md#designs-that-span-stages) ), and, but for Godot's fog tap, which takes
-none, its normal offset scaled by the map's texel size plus a depth offset toward the light.
+none, its normal offset scaled by the map's texel size plus a depth offset toward the light
+(local lights along the geometry normal via `shadow_receiver_offset`, directional cascades
+scaled by sin θ = |N − L(N·L)| along the geometry normal via `shadow_receiver_offset_directional`
+after Filament ef1a133, giving zero normal shift head-on while preserving exact tan θ slope
+clearance across all cascades and PCF filters).
 Where `Settings::soft_shadows` is in effect (it resolves on and the temporal filter runs),
 the camera's surfaces take that spiral at the penumbra's size and never below the fixed
 filter's: eight taps of the same turned spiral, loaded unfiltered, average the depth of the
@@ -578,9 +582,14 @@ shadow opacity (Godot's `shadow_opacity` , on scene and directional lights) has 
 `shading::shadow_sampling` 's `shadow_opacity_visibility` and `SHADOW_OPACITY_CUTOFF` :
 every receiver's visibility of a light is blended toward unshadowed by it, mix(1,
 visibility, opacity), and at or below the cutoff no visibility is looked up. The directional
-cascades and the local-light atlas use them. Every shadow kind culls casters as the camera
-does, as Bevy's shadow pipelines do and its bias assumes: a single-sided material casts from
-its front faces, a double-sided one from both. The camera's opaque surfaces have a fifth
+cascades and the local-light atlas use them. Local-light shadow faces cull casters as the camera
+does, as Bevy's shadow pipelines do and its bias assumes (a single-sided material casts from
+its front faces, a double-sided one from both); directional cascades (`DirectionalShadow`,
+`PairedShadow`, `CaptureShadow`) canonicalize `Cull::None` and draw both sides of every caster
+(after Godot b13043816a's `CULL_VARIANT_DOUBLE_SIDED` and Wicked Engine 4323a33c's
+`RSTYPE_SHADOW_DOUBLESIDED`), so single-sided room shells and inward-facing roofs block sunlight
+coherently across cascades, ray-traced directional shadows and DDGI (`Material::casts_directional_shadow`
+opts out). The camera's opaque surfaces have a fifth
 source while ray-traced shadows run: the ray-traced shadow stage's mask, a light's
 visibility at the pixel for each light the mask holds, taken through the one shadow-opacity
 blend in place of that light's map ([Ray-traced shadows](../sgl3d-architecture.md#designs-that-span-stages)); every
@@ -848,8 +857,8 @@ inside a traversal. Camera-origin rays reject single-sided back faces as raster 
 (`SCENE_SIDES_AS_RASTER`); a dynamic GI probe ray and its visibility ray accept both sides,
 as Wicked's DDGI trace culls none (`SCENE_SIDES_BOTH`), the visibility ray toward a
 directional light also passing a material that casts no directional shadow
-(`SCENE_SIDES_DIRECTIONAL_BOTH`); ray-traced shadow rays take `SCENE_SIDES_SHADOW` and,
-toward a directional light, `SCENE_SIDES_DIRECTIONAL_SHADOW` ([Ray-traced
+(`SCENE_SIDES_DIRECTIONAL_BOTH`); ray-traced shadow rays take `SCENE_SIDES_SHADOW` for local
+lights and `SCENE_SIDES_DIRECTIONAL_BOTH` toward a directional light ([Ray-traced
 shadows](../sgl3d-architecture.md#designs-that-span-stages)); the side policy is given beside the receiver. The
 scene builds both BVHs on the CPU with the model BVHs' builder and node record, into ranges
 of the source whose roots the header names, each kept by its BVH and reallocated only when

@@ -15,6 +15,9 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` directional shadows (`DirectionalShadow`, `Settings::ray_traced_shadows`): directional cascades and directional ray-traced shadow rays now occlude on both sides of single-sided casters (matching DDGI; local lights retain single-sided culling, and `Material::casts_directional_shadow` still opts out) and scale the receiver normal offset along the geometry normal by sin θ to prevent thin-junction sunlight leaks while preserving coarse-cascade slope clearance. No game-code changes are needed.
+- `sgl-3d` dynamic GI (`Scene::set_dynamic_gi_volumes`): cells whose surviving probes are all Chebyshev-occluded behind walls now separate accumulated active coverage from visible-light capacity across cascades, allowing visible coarser cascades to light the receiver while blocking open-sky and bounce leaks even when coarser cascades are occluded, unlit, dormant, or inactive. No game-code changes are needed.
+
 ## 0.18.0 — 2026-12-11
 
 Move every SGL crate to `0.18.0` together and commit the updated `Cargo.lock`.

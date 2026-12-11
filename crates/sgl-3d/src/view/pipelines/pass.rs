@@ -114,6 +114,17 @@ impl GeometryPass {
         )
     }
 
+    /// Whether the pass draws a directional light's shadow cascades (camera
+    /// or probe capture), which keep unclipped depth and draw both sides of
+    /// every caster so single-sided shells block sunlight as DDGI and
+    /// ray-traced directional shadows do.
+    pub(super) fn directional_caster(self) -> bool {
+        matches!(
+            self,
+            Self::DirectionalShadow | Self::PairedShadow | Self::CaptureShadow
+        )
+    }
+
     /// Whether the pass draws a volume layer.
     pub fn volume(self) -> bool {
         matches!(

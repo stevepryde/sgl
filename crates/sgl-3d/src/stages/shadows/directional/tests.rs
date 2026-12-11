@@ -2643,3 +2643,366 @@ fn directional_soft_precheck_boundary_has_no_rotational_stipple() {
         );
     }
 }
+
+/// A single-sided quad defined by its four corners in counter-clockwise winding
+/// order seen from its front face, carrying uniform geometric `normal`.
+fn oriented_quad(corners: [Vec3; 4], normal: Vec3) -> CpuMesh {
+    CpuMesh {
+        vertices: corners
+            .map(|position| Vertex {
+                uv1: [0.; 2],
+                tangent: [0.; 4],
+                lightmap_bounds: [0., 0., 1., 1.],
+                lightmap_uv: [0.; 2],
+                position: position.to_array(),
+                normal: normal.to_array(),
+                uv: [0.; 2],
+                color: [1.; 4],
+            })
+            .to_vec(),
+        indices: vec![0, 1, 2, 0, 2, 3],
+        material: 0,
+        deformation: Default::default(),
+    }
+}
+
+// A hidden inward-facing single-sided shell (ceiling facing -Y and west wall
+// facing +X, both turned away from an oblique sun) must block direct sunlight
+// completely across the interior floor and back wall, including points whose
+// sun rays pass right across the ceiling/wall junction, under both fixed and
+// soft cascade filters, while `casts_directional_shadow = false` still opts
+// out. Plausible defects: directional shadow passes keeping single-sided back
+// culling (`Cull::Back`), dropping both inward-facing faces from the cascade
+// map and leaking sunlight across the interior; or unorthogonalized receiver
+// normal bias shifting floor lookups vertically across a thin roof junction.
+#[test]
+fn an_inward_facing_single_sided_caster_blocks_the_sun() {
+    // Inward-facing ceiling at Y = 5.50 (N = -Y) and west wall at X = 0.0 (N = +X),
+    // meeting seamlessly along X = 0, Y = 5.50, Z in [-4, 10].
+    let ceiling = oriented_quad(
+        [
+            Vec3::new(0., 5.5, -4.),
+            Vec3::new(3.33, 5.5, -4.),
+            Vec3::new(3.33, 5.5, 10.),
+            Vec3::new(0., 5.5, 10.),
+        ],
+        Vec3::NEG_Y,
+    );
+    let west_wall = oriented_quad(
+        [
+            Vec3::new(0., -0.75, 10.),
+            Vec3::new(0., -0.75, -4.),
+            Vec3::new(0., 5.5, -4.),
+            Vec3::new(0., 5.5, 10.),
+        ],
+        Vec3::X,
+    );
+    let sun_dir = Vec3::new(0.38, -0.78, 0.50).normalize();
+    let eye = Vec3::new(1.3, 0.85, -2.18);
+    let camera = Camera {
+        view: glam::camera::rh::view::look_at_mat4(eye, Vec3::new(1.67, 1.0, 10.0), Vec3::Y),
+        projection: crate::perspective(75f32.to_radians(), 4. / 3., 0.03),
+        eye,
+    };
+    let mut input = FrameInput::new(camera);
+    input.backdrop = Backdrop::Color([0.; 3]);
+    input.baked_lighting = false;
+    input.directional_lights[0] = Some(DirectionalLight {
+        direction: sun_dir,
+        color: [1.; 3],
+        illuminance: 1.,
+        shadow: Some(DirectionalShadow {
+            distance: 140.,
+            cascades: 4,
+        }),
+        ..Default::default()
+    });
+    // Interior points whose rays toward the sun (-sun_dir) hit the ceiling,
+    // the west wall, or pass centimetres from their (X = 0, Y = 5.5) junction.
+    let floor_points = [
+        Vec3::new(1.67, -0.75, 5.0),
+        Vec3::new(2.98, -0.75, 5.78),
+        Vec3::new(3.10, -0.75, 5.78),
+        Vec3::new(1.0, -0.75, 8.0),
+    ];
+    let back_wall_points = [
+        Vec3::new(1.37, 2.70, 10.0),
+        Vec3::new(1.67, 1.0, 10.0),
+        Vec3::new(2.5, 3.5, 10.0),
+    ];
+
+    for (soft, casts, expected) in [(false, true, 0.), (true, true, 0.), (false, false, 1.)] {
+        let Some(device) = test_support::device() else {
+            return;
+        };
+        let mut fixture = Fixture::with_settings(device, SIZE, soft_settings(soft));
+        for mesh in [ceiling.clone(), west_wall.clone()] {
+            let mut asset = Fixture::white(mesh);
+            asset.materials[0].double_sided = false;
+            asset.materials[0].casts_directional_shadow = casts;
+            fixture.place_asset(asset, false);
+        }
+        let floor_obs = camera_sun_on(&mut fixture, &input, &floor_points, Vec3::Y);
+        let wall_obs = camera_sun_on(&mut fixture, &input, &back_wall_points, Vec3::NEG_Z);
+        for (surface, points, observed) in [
+            ("floor", &floor_points[..], &floor_obs),
+            ("back wall", &back_wall_points[..], &wall_obs),
+        ] {
+            for (point, [visibility, ..]) in points.iter().zip(observed) {
+                assert!(
+                    (*visibility - expected).abs() < 1e-4,
+                    "soft={soft} casts={casts} {surface} at {point:?}: visibility {visibility}, expected {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// A large single-sided plane through `through` with unit `normal`, spanning
+/// `half` metres along two orthonormal tangent axes `(tangent_u, tangent_v)`.
+fn plane_mesh(through: Vec3, normal: Vec3, half: f32) -> (CpuMesh, Vec3, Vec3) {
+    let reference = if normal.y.abs() < 0.9 {
+        Vec3::Y
+    } else {
+        Vec3::X
+    };
+    let tangent_u = reference.cross(normal).normalize();
+    let tangent_v = normal.cross(tangent_u).normalize();
+    let corners = [
+        through - tangent_u * half - tangent_v * half,
+        through + tangent_u * half - tangent_v * half,
+        through + tangent_u * half + tangent_v * half,
+        through - tangent_u * half + tangent_v * half,
+    ];
+    (oriented_quad(corners, normal), tangent_u, tangent_v)
+}
+
+// Unoccluded sunlit flat ground (N = +Y) and a 45°-heading tilted plane must
+// stay free of self-shadowing across all four cascades (Cascades 0-3 at
+// 8, 24, 55, 115 m under DirectionalShadow::DEFAULT) at 67° and 74° sun
+// elevations (θ = 23°, 16°, default 0.53° disc) for ShadowQuality::Low,
+// SoftShadows::Off, SoftShadows::On, and SHADOW_RECEIVER_CAPTURE.
+// Plausible defect: projecting the receiver normal offset orthogonal to the
+// light (Godot's projection without per-cascade depth bias scaling) lowers the
+// offset height from β_n T tan θ to β_n T sin θ tan θ, causing coarse cascades
+// to self-shadow whenever sin θ < k / β_n (vis ≈ 0.93 on flat ground, 0.75-0.80
+// on 45°-heading slopes in High, and < 0.50 in Low).
+// Under Filament's sin(θ)-scaled normal offset along N with Bevy's unchanged
+// DIRECTIONAL_SHADOW_NORMAL_BIAS = 1.8 * sqrt(2) ≈ 2.5456, 2×2 PCF (k ≤ 1.414),
+// PCSS with receiver-plane depth bias, and axis-aligned Castaño '13 (k ≤ 2.5)
+// stay > 0.999 everywhere; only Castaño '13's 1-3 extreme 45° diagonal corner
+// texels (k ∈ [2.83, 3.54] > 2.5456, combined weight ≤ 2.25 / 144) can dip in
+// coarse cascades on 45°-heading slopes, keeping visibility > 1 - 2.25/144
+// (0.984375).
+#[test]
+fn coarse_cascades_do_not_self_shadow_sunlit_planes() {
+    let depths = [8f32, 24., 55., 115.];
+    let anchor = Vec3::new(0., -2., -65.);
+    let camera = Camera {
+        view: Mat4::IDENTITY,
+        projection: crate::perspective(1., 1., 0.1),
+        eye: Vec3::ZERO,
+    };
+    let modes = [
+        (
+            "Low",
+            Settings {
+                antialiasing: settings::Antialiasing::Off,
+                bloom: settings::Bloom::Off,
+                atmosphere: false,
+                shadow_quality: settings::ShadowQuality::Low,
+                soft_shadows: settings::SoftShadows::Off,
+                ..Settings::default()
+            },
+            &[
+                ("Camera", "SHADOW_RECEIVER_CAMERA", 1u32, false),
+                ("Capture", "SHADOW_RECEIVER_CAPTURE", 1u32, true),
+            ][..],
+        ),
+        (
+            "High/SoftOff",
+            Settings {
+                antialiasing: settings::Antialiasing::Off,
+                bloom: settings::Bloom::Off,
+                atmosphere: false,
+                shadow_quality: settings::ShadowQuality::High,
+                soft_shadows: settings::SoftShadows::Off,
+                ..Settings::default()
+            },
+            &[
+                ("Camera", "SHADOW_RECEIVER_CAMERA", 1u32, true),
+                ("Capture", "SHADOW_RECEIVER_CAPTURE", 1u32, true),
+            ][..],
+        ),
+        (
+            "High/SoftOn",
+            Settings {
+                antialiasing: settings::Antialiasing::Taa,
+                bloom: settings::Bloom::Off,
+                atmosphere: false,
+                shadow_quality: settings::ShadowQuality::High,
+                soft_shadows: settings::SoftShadows::On,
+                ..Settings::default()
+            },
+            &[("Camera", "SHADOW_RECEIVER_CAMERA", 4u32, false)][..],
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for (mode_name, settings, receivers) in modes {
+        let Some(device) = test_support::device() else {
+            return;
+        };
+        let mut fixture = Fixture::with_settings(device, SIZE, settings);
+        let (floor_mesh, floor_u, floor_v) = plane_mesh(anchor, Vec3::Y, 180.);
+        let floor_id = fixture.place(floor_mesh, false);
+        fixture.cast(floor_id, false);
+
+        for elevation_deg in [67f32, 74.] {
+            let elev = elevation_deg.to_radians();
+            let theta = (90. - elevation_deg).to_radians();
+            // Sun shining from +Z/+Y downward toward -Y/-Z at `elevation_deg`.
+            let toward_light = Vec3::new(0., elev.sin(), elev.cos()).normalize();
+            let sun_direction = -toward_light;
+            // Light-space right/up basis (matching cascades.rs's look_to with +Y up).
+            let light_right = sun_direction.cross(Vec3::Y).normalize();
+            let light_up = toward_light.cross(light_right).normalize();
+            let diag = (light_right + light_up).normalize();
+            // 45°-heading plane in light space tilted by exact angle `theta` from the sun.
+            let tilted_normal = (toward_light * theta.cos() + diag * theta.sin()).normalize();
+            let (tilted_mesh, tilted_u, tilted_v) = plane_mesh(anchor, tilted_normal, 180.);
+            let tilted_id = fixture.place(tilted_mesh, false);
+            fixture.cast(tilted_id, false);
+
+            let mut input = FrameInput::new(camera);
+            input.backdrop = Backdrop::Color([0.; 3]);
+            input.baked_lighting = false;
+            input.directional_lights[0] = Some(DirectionalLight {
+                direction: sun_direction,
+                color: [1.; 3],
+                illuminance: 1.,
+                shadow: Some(DirectionalShadow::DEFAULT),
+                ..Default::default()
+            });
+
+            for (geom_name, is_tilted, id, normal, tangent_u, tangent_v) in [
+                ("flat floor", false, floor_id, Vec3::Y, floor_u, floor_v),
+                (
+                    "45deg tilted",
+                    true,
+                    tilted_id,
+                    tilted_normal,
+                    tilted_u,
+                    tilted_v,
+                ),
+            ] {
+                fixture.cast(id, true);
+                let (device, queue) = (&fixture.device, &fixture.queue);
+                let prepared = fixture.renderer.prepare_test_frame(
+                    device,
+                    queue,
+                    &mut fixture.scene,
+                    &input,
+                    &fixture.settings,
+                );
+                let mut encoder = device.create_command_encoder(&Default::default());
+                fixture.renderer.encode_test_shadows(
+                    device,
+                    queue,
+                    &mut encoder,
+                    &fixture.scene,
+                    &prepared,
+                    None,
+                );
+                queue.submit([encoder.finish()]);
+
+                // Intersect vertical line (x = 0, z = -depth) with the plane through `anchor`.
+                let base_points = depths.map(|depth| {
+                    let y = anchor.y - (normal.z * (-depth - anchor.z)) / normal.y;
+                    Vec3::new(0., y, -depth)
+                });
+                let pts = base_points
+                    .map(|p| format!("vec3({:?},{:?},{:?})", p.x, p.y, p.z))
+                    .join(",");
+                let n_wgsl = format!("vec3({:?},{:?},{:?})", normal.x, normal.y, normal.z);
+                let u_wgsl = format!(
+                    "vec3({:?},{:?},{:?})",
+                    tangent_u.x, tangent_u.y, tangent_u.z
+                );
+                let v_wgsl = format!(
+                    "vec3({:?},{:?},{:?})",
+                    tangent_v.x, tangent_v.y, tangent_v.z
+                );
+
+                for &(recv_name, receiver_kind, pixel_grid, is_castano_5x5) in receivers {
+                    let statement = format!(
+                        "let base_pts=array<vec3<f32>,4>({pts});\n\
+                         let normal={n_wgsl};\n\
+                         let tu={u_wgsl};\n\
+                         let tv={v_wgsl};\n\
+                         var mins=vec4<f32>(1.,1.,1.,1.);\n\
+                         for(var c=0u;c<4u;c++) {{\n\
+                          let origin=base_pts[c];\n\
+                          let actual=get_cascade_index((view.view*vec4(origin,1.)).z);\n\
+                          if actual!=c {{\n\
+                           mins[c]=-1.-f32(actual);\n\
+                           continue;\n\
+                          }}\n\
+                          let texel=frame.shadow_cascades[c].texel_size;\n\
+                          var m=1.;\n\
+                          for(var iu=0u;iu<5u;iu++) {{\n\
+                           for(var iv=0u;iv<5u;iv++) {{\n\
+                            let p=origin+tu*((f32(iu)*0.25)*texel)+tv*((f32(iv)*0.25)*texel);\n\
+                            for(var py=0u;py<{pixel_grid}u;py++) {{\n\
+                             for(var px=0u;px<{pixel_grid}u;px++) {{\n\
+                              let v=directional_shadow_visibility(0u,p,normal,vec2(f32(px),f32(py))+.5,{receiver_kind});\n\
+                              m=min(m,v);\n\
+                             }}\n\
+                            }}\n\
+                           }}\n\
+                          }}\n\
+                          mins[c]=m;\n\
+                         }}\n\
+                         output[0]=mins;"
+                    );
+                    let observed = observe_shadow(
+                        device,
+                        queue,
+                        &fixture.renderer,
+                        &fixture.scene,
+                        &statement,
+                    );
+                    for (cascade, (&depth, &min_vis)) in depths.iter().zip(&observed).enumerate() {
+                        // Castaño '13 (5×5 Gaussian) reaches up to (2 + s) texels
+                        // axis-aligned (weight (1 - s)/12) and (2 + s) * sqrt(2)
+                        // diagonally (weight ≤ 2.25/144 beyond β_n = 1.8 * sqrt(2)).
+                        // Low/Camera (2×2 PCF), High/SoftOn (PCSS), and High flat-floor
+                        // Castaño '13 stay > 0.999 everywhere; coarse Castaño '13
+                        // fringe taps (High 45° cascades 2-3, Low/Capture) stay above
+                        // the analytical fringe bound 1 - 2.25/144 (0.984375), vs
+                        // < 0.50-0.93 under orthogonal normal projection.
+                        let is_low_capture = mode_name == "Low" && is_castano_5x5;
+                        let floor_vis =
+                            if is_low_capture || (is_tilted && is_castano_5x5 && cascade >= 2) {
+                                1. - 2.25 / 144.
+                            } else {
+                                0.999
+                            };
+                        if min_vis <= floor_vis {
+                            failures.push(format!(
+                                "{mode_name}/{recv_name} {geom_name} elev={elevation_deg}° cascade {cascade} (depth={depth} m): min visibility {min_vis} (expected > {floor_vis})"
+                            ));
+                        }
+                    }
+                }
+                fixture.scene.finish_open_frame();
+                fixture.cast(id, false);
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "coarse-cascade self-shadowing:\n{}",
+        failures.join("\n")
+    );
+}

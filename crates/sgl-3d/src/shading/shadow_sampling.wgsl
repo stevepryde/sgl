@@ -553,12 +553,28 @@ fn sample_shadow_map_fog(shadow_map:texture_depth_2d_array,light_local:vec2<f32>
  return exp(min(0.,depth-occluder)*z_range*INV_FOG_FADE);
 }
 
-// Bevy's receiver offset (shadows.wesl sample_directional_cascade): along
-// the surface normal by `normal_bias` shadow-map texels of `texel_size`
-// metres, and toward the light by `depth_bias` metres, so a surface does not
-// shadow itself and a caster's shadow stays attached to it.
+// Bevy's receiver offset (shadows.wesl sample_directional_cascade /
+// fetch_spot_shadow), used by local lights: along the surface normal by
+// `normal_bias` shadow-map texels of `texel_size` metres, and toward the light
+// by `depth_bias` metres, so a surface does not shadow itself and a caster's
+// shadow stays attached to it.
 fn shadow_receiver_offset(position:vec3<f32>,surface_normal:vec3<f32>,toward_light:vec3<f32>,texel_size:f32,normal_bias:f32,depth_bias:f32)->vec3<f32> {
  let normal_offset=normal_bias*texel_size*surface_normal;
+ let depth_offset=depth_bias*toward_light;
+ return position+normal_offset+depth_offset;
+}
+
+// Directional-shadow receiver offset (Filament ef1a133's normal-offset scaling
+// in shaders/src/surface_shadowing.glsl 52-55, Apache-2.0,
+// src/LICENSE-filament.txt): scales the normal offset along `surface_normal`
+// by sin(theta) = length(N - L * dot(N, L)), plus `depth_bias` toward
+// `toward_light`. Shifting along `surface_normal` gives zero normal offset
+// head-on (sin 0 = 0, preventing thin-junction leaks under two-sided casters)
+// while keeping exact slope clearance h = normal_bias * texel_size * tan(theta)
+// + depth_bias across all cascades and PCF filters.
+fn shadow_receiver_offset_directional(position:vec3<f32>,surface_normal:vec3<f32>,toward_light:vec3<f32>,texel_size:f32,normal_bias:f32,depth_bias:f32)->vec3<f32> {
+ let sin_theta=length(surface_normal-toward_light*dot(surface_normal,toward_light));
+ let normal_offset=(normal_bias*texel_size*sin_theta)*surface_normal;
  let depth_offset=depth_bias*toward_light;
  return position+normal_offset+depth_offset;
 }

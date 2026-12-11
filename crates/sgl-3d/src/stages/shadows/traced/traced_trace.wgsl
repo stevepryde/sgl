@@ -1,9 +1,9 @@
 // The ray-traced shadow trace (the architecture's Ray-traced shadows): per
 // pixel of half the render size, one visibility ray toward each slot's
 // light that reaches the surface, through the scene ray function set of
-// the hardware path (scene_segment_visible under SCENE_SIDES_SHADOW, and
-// under SCENE_SIDES_DIRECTIONAL_SHADOW toward the directional light), into
-// the slot's bit of its 8×4 tile's mask, which AMD's denoiser reads.
+// the hardware path (scene_segment_visible under SCENE_SIDES_SHADOW for local
+// lights, and under SCENE_SIDES_DIRECTIONAL_BOTH toward the directional light),
+// into the slot's bit of its 8×4 tile's mask, which AMD's denoiser reads.
 // Group 0 is the camera's lit group (its frame's directional lights and
 // the scene's lights), group 1 the scene's, group 3 the stage's own with
 // the TLAS.
@@ -44,7 +44,8 @@
 // front faces and alpha-tests candidates; a material that casts no
 // directional shadow (asset::Material::casts_directional_shadow) is passed
 // by the directional light's rays under that predicate
-// (SCENE_SIDES_DIRECTIONAL_SHADOW), as the cascades draw none of it, where
+// (SCENE_SIDES_DIRECTIONAL_BOTH, both sides as the cascades and DDGI rays
+// occlude), as the cascades draw none of it, where
 // Wicked's caster flag is an object's, for every light, in its instance
 // mask (4323a33c wiScene.cpp 4766–4773, IsCastingShadow); a pixel the
 // G-buffer drew
@@ -231,7 +232,7 @@ fn traced_visible(key:u32,untraced:bool,position:vec3<f32>,normal:vec3<f32>,coat
   }
   direction=directional_ray_direction(to_light,light.disc_radius*frame.shadow_softness,random);
   t_max=TRACED_FAR;
-  sides=SCENE_SIDES_DIRECTIONAL_SHADOW;
+  sides=SCENE_SIDES_DIRECTIONAL_BOTH;
  } else {
   if key>=arrayLength(&lights) {
    return false;
@@ -477,7 +478,7 @@ fn traced_pixel(q:vec2<u32>)->TracedReceiver {
    direction=directional_ray_direction(to_light,soft_radius,traced_low_discrepancy(q));
   }
   let origin=traced_ray_origin(position,normal,coat_normal,direction);
-  return traced_unlit(u32(scene_segment_visible(origin,direction,TRACED_T_MIN,TRACED_FAR,SCENE_SIDES_DIRECTIONAL_SHADOW)));
+  return traced_unlit(u32(scene_segment_visible(origin,direction,TRACED_T_MIN,TRACED_FAR,SCENE_SIDES_DIRECTIONAL_BOTH)));
  }
  let position=traced_position((vec2<f32>(turn_pixel)+.5)*traced.full.zw,zs[turn_index]);
  let untraced=select(shadow_mask_slots.baked,0u,(baked_mask&(1u<<turn_index))!=0u);

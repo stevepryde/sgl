@@ -402,3 +402,127 @@ fn a_box_behind_a_sized_light_does_not_shadow_it() {
         );
     }
 }
+
+// A single-sided horizontal quad facing -Y (inward, away from both the sun and
+// a point light above it) over a floor. Directional ray-traced shadows use
+// `SCENE_SIDES_DIRECTIONAL_BOTH` to match the two-sided cascades and DDGI, so
+// the sun is blocked; local-light ray-traced shadows retain `SCENE_SIDES_SHADOW`
+// to match the single-sided local shadow atlas, so the point light is not
+// blocked by a single-sided face turned away from it.
+#[test]
+fn a_single_sided_inward_caster_blocks_the_sun_but_not_local_lights() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let point = Light {
+        position: Vec3::new(0., 6., 1.5),
+        shape: LightShape::Point { radius: 0. },
+        intensity: 50.,
+        range: 14.,
+        casts_shadow: true,
+        ..Light::default()
+    };
+    let (mut scene, ids) = scene(gpu, 8., &[], &[point]);
+    // Single-sided quad at y = 2 facing -Y (CW seen from +Y, CCW seen from -Y).
+    let half = 1.2_f32;
+    let y = 2.0_f32;
+    let mut ceiling = test_support::cube();
+    ceiling.meshes = vec![CpuMesh {
+        vertices: [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)]
+            .map(|(x, z)| Vertex {
+                uv1: [0.; 2],
+                tangent: [0.; 4],
+                lightmap_bounds: [0., 0., 1., 1.],
+                lightmap_uv: [0.; 2],
+                position: [x * half, y, z * half],
+                normal: [0., -1., 0.],
+                uv: [0.; 2],
+                color: [1.; 4],
+            })
+            .to_vec(),
+        indices: vec![0, 1, 2, 0, 2, 3],
+        material: 0,
+        deformation: Default::default(),
+    }];
+    ceiling.materials[0].double_sided = false;
+    let model = scene.add_asset(&device, &queue, ceiling).unwrap().model;
+    scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                visible: false,
+                capture_visible: true,
+                ..InstanceState::new(model)
+            },
+            Mobility::Static,
+        )
+        .unwrap();
+    let sun = DirectionalLight {
+        direction: Vec3::new(0.2, -1., 0.15),
+        illuminance: 3.,
+        shadow: Some(DirectionalShadow::DEFAULT),
+        angular_diameter: 0.,
+        ..DirectionalLight::default()
+    };
+    let size = [256, 192];
+    let camera = camera(Vec3::new(0., 10., 8.), Vec3::ZERO, size);
+    let settings = settings(true);
+    let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+    let mut input = input(camera, Some(sun));
+    input.camera_cut = true;
+    let observed = render(gpu, &mut renderer, &mut scene, &input, &settings);
+    let texels = floor_texels(&observed, &camera);
+    let to_sun = -sun.direction.as_dvec3().normalize();
+    let hits_quad = |origin: DVec3, dir: DVec3, max_t: f64| -> Option<bool> {
+        if dir.y.abs() < 1e-6 {
+            return Some(false);
+        }
+        let t = (f64::from(y) - origin.y) / dir.y;
+        if t <= 0.01 || t >= max_t {
+            return Some(false);
+        }
+        let p = origin + dir * t;
+        let extent = p.x.abs().max(p.z.abs());
+        if (extent - f64::from(half)).abs() < 0.05 {
+            return None;
+        }
+        Some(extent < f64::from(half))
+    };
+    let sun_hits = assert_hits(
+        &observed,
+        observed.slot(SHADOW_MASK_DIRECTIONAL),
+        &texels,
+        |position| hits_quad(position, to_sun, f64::from(f32::MAX)).map(|blocked| !blocked),
+        "sun blocked by inward-facing single-sided caster",
+    );
+    let sun_blocked = sun_hits.iter().filter(|&&(_, visible)| !visible).count();
+    assert!(
+        sun_blocked > 50,
+        "only {sun_blocked} floor texels shadowed by inward-facing single-sided caster"
+    );
+    let point_hits = assert_hits(
+        &observed,
+        observed.slot(ids[0].index() as u32),
+        &texels,
+        |position| {
+            let to = point.position.as_dvec3() - position;
+            let len = to.length();
+            hits_quad(position, to / len, len - 0.01).map(|_| true)
+        },
+        "point light unblocked by inward-facing single-sided caster",
+    );
+    let under_point = point_hits
+        .iter()
+        .filter(|&&(position, _)| {
+            let to = point.position.as_dvec3() - position;
+            let len = to.length();
+            hits_quad(position, to / len, len - 0.01) == Some(true)
+        })
+        .count();
+    assert!(
+        under_point > 50,
+        "only {under_point} floor texels under inward-facing quad for point light"
+    );
+}

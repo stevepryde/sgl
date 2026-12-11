@@ -20,22 +20,21 @@
 // accepts: the ray's start past the surface (Wicked's TMin, from an origin
 // lifted off it, traced_ray_origin) keeps it from its own receiver.
 // A double-sided material occludes from either side under every policy.
-// A directional light's ray-traced shadow ray takes the shadow policy as
-// its cascades draw their casters, SCENE_SIDES_DIRECTIONAL_SHADOW: beside
-// the sides, it passes every triangle of a material that casts no
-// directional shadow (asset::Material::casts_directional_shadow off, the
-// record's MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW), whichever side it
-// meets, since the cascades' lists leave that material's meshes out
-// (Material::casts_directional_shadow), and a local light's ray stops at
-// them, as the local atlas draws them. A dynamic GI probe hit's visibility
-// ray toward the directional light takes SCENE_SIDES_DIRECTIONAL_BOTH: both
-// sides, as the probe rays, passing the same materials, so a probe hit is
-// lit where the cascades and the ray-traced shadow light the camera's view.
+// A directional light's ray-traced shadow ray and a dynamic GI probe hit's
+// visibility ray toward the directional light both take
+// SCENE_SIDES_DIRECTIONAL_BOTH: both sides of every triangle, matching the
+// directional cascades' two-sided rasterization, while passing every triangle
+// of a material that casts no directional shadow
+// (asset::Material::casts_directional_shadow off, the record's
+// MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW), whichever side it meets, since
+// the cascades' lists leave that material's meshes out
+// (Material::casts_directional_shadow); a local light's ray keeps
+// SCENE_SIDES_SHADOW (and stops at those materials), as the local atlas draws
+// them.
 const SCENE_SIDES_AS_RASTER:u32=0u;
 const SCENE_SIDES_BOTH:u32=1u;
 const SCENE_SIDES_SHADOW:u32=2u;
-const SCENE_SIDES_DIRECTIONAL_SHADOW:u32=3u;
-const SCENE_SIDES_DIRECTIONAL_BOTH:u32=4u;
+const SCENE_SIDES_DIRECTIONAL_BOTH:u32=3u;
 // A finite ray with a nonempty direction over a nonnegative interval. Its
 // finiteness is the exponent-bit test (finite.wgsl), which fast math cannot
 // fold away, so no NaN or infinity reaches a ray query, whose behaviour for
@@ -109,10 +108,9 @@ fn scene_accepts_solved_masked(ray:SceneRay,candidate:SceneCandidate,mesh:u32,ma
  }
  let material_word=scene_source[mesh+SCENE_MESH_MATERIAL_WORD];
  let flags=scene_source[material_word+SCENE_MATERIAL_FLAGS];
- let directional=sides==SCENE_SIDES_DIRECTIONAL_SHADOW;
  // A directional light's rays pass a material that casts no directional
  // shadow, whose record only those rays read the bit of.
- if (directional || sides==SCENE_SIDES_DIRECTIONAL_BOTH) && (scene_source[material_word+SCENE_MATERIAL_BINDING_FLAGS]&MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW)!=0u {
+ if sides==SCENE_SIDES_DIRECTIONAL_BOTH && (scene_source[material_word+SCENE_MATERIAL_BINDING_FLAGS]&MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW)!=0u {
   return false;
  }
  // Object-space winding preserves authored sides even under mirrored poses.
@@ -121,7 +119,7 @@ fn scene_accepts_solved_masked(ray:SceneRay,candidate:SceneCandidate,mesh:u32,ma
   if candidate.winding<=0. && sides==SCENE_SIDES_AS_RASTER {
    return false;
   }
-  if candidate.winding>=0. && (sides==SCENE_SIDES_SHADOW || directional) {
+  if candidate.winding>=0. && sides==SCENE_SIDES_SHADOW {
    return false;
   }
  }

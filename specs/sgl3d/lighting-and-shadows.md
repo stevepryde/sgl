@@ -105,8 +105,10 @@ from the camera's near plane to the shadow's distance, and Bevy's
 constant-diameter, texel-snapped fit with its near plane Godot's 20 m
 pancake toward the light beyond the slice; both are SGL3D's, not the
 game's. Every cascade map size is a power of two, so the texel size, a
-whole-metre diameter over it, is exact. Each
-cascade is a view with its own draw list in one layer of a depth array. A cascade's
+whole-metre diameter over it, is exact. Each cascade is a view with its own draw list in one layer of a depth array,
+drawing both sides of every caster (`Cull::None` on `DirectionalShadow`,
+`PairedShadow`, and `CaptureShadow`, matching DDGI and ray-traced directional
+shadows, while `LocalShadow` retains camera culling). A cascade's
 casters are culled without its near plane and drawn with unclipped depth
 (emulated where the device lacks `DEPTH_CLIP_CONTROL`), so a caster
 between the light and the cascade still casts: one within the pancake at
@@ -206,13 +208,15 @@ baked lights, one visibility ray from the surface position with Wicked's
 no receiver exclusion, since the two-pass form writes the source identity
 in the lighting pass, after the trace, and Wicked uses none (its `TMin`
 alone keeps a ray from its receiver), under a third side policy,
-`SCENE_SIDES_SHADOW`: a single-sided material occludes only when met
-from behind, a double-sided one from either side, which is the maps' rule
-in a ray's terms (a shadow map draws a single-sided caster's front faces
-from the light, so a ray from the receiver meets that caster's back) and
+`SCENE_SIDES_SHADOW` for local lights: a single-sided material occludes only when met
+from behind, a double-sided one from either side, which is the local atlas's rule
+in a ray's terms (a local shadow map draws a single-sided
+caster's front faces from the light, so a ray from the receiver meets
+that caster's back) and
 Wicked's `RAY_FLAG_CULL_FRONT_FACING_TRIANGLES` (227), applied by the
 shared predicate as every side policy is. The directional light's rays
-take it as `SCENE_SIDES_DIRECTIONAL_SHADOW`, which also passes every
+take `SCENE_SIDES_DIRECTIONAL_BOTH`, matching the two-sided cascades and DDGI's
+directional visibility rays: both sides of every triangle occlude, while passing every
 triangle of a material that casts no directional shadow
 (`asset::Material::casts_directional_shadow` off), since the cascades'
 lists draw none of its meshes and the rays replace the cascades on the

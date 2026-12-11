@@ -454,8 +454,7 @@ impl GeometryPipelines {
             VolumeExit => (SOURCE_VS_ENTRY, Some(VOLUME_EXIT_FS_ENTRY)),
             VolumeSecondExit => (SOURCE_VS_ENTRY, Some(VOLUME_SECOND_EXIT_FS_ENTRY)),
         };
-        let unclipped_depth = matches!(key.pass, DirectionalShadow | PairedShadow | CaptureShadow)
-            && self.unclipped_depth;
+        let unclipped_depth = key.pass.directional_caster() && self.unclipped_depth;
         // Blended surfaces blend over the beauty premultiplied, their colour
         // carrying its alpha (blended_color in geometry.wgsl), as Filament
         // ef1a133 blends both its transparent and fade modes (One,
@@ -541,9 +540,9 @@ impl GeometryPipelines {
                     depth_write_enabled: Some(depth_write),
                     depth_compare: Some(depth_compare),
                     stencil: Default::default(),
-                    // Casters store their depth unbiased: Bevy offsets the
-                    // receiver instead, by its normal and depth bias
-                    // (shadow_receiver_offset).
+                    // Casters store their depth unbiased: receivers offset
+                    // instead, by their normal and depth bias
+                    // (shadow_receiver_offset / shadow_receiver_offset_directional).
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),

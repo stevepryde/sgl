@@ -719,10 +719,23 @@ and nothing from half a spacing within it, so the planes a scroll brings
 in, which light nothing until traced, lie where it has no share, and it
 needs five probes on an axis to have a cell that is whole. A cascade
 none of whose probes about a receiver weighs takes nothing, and the next
-takes what it would have. The light and sky visibility are the mean over
-what the cascades took, and the share what they took; a probe ray's hit
-takes the share their placement gives whatever their probes hold, and
-the stack's own zero, under a whole sky, where none took it. The
+takes what it would have. To keep a cell whose surviving probes are all
+Chebyshev-occluded behind walls from renormalizing their `1e-6` weight floor
+back to `1.0` and leaking exterior irradiance and sky visibility into sealed
+interiors, each cascade tracks the highest raw Chebyshev visibility (before the
+floor) among probes surviving `DDGI_LEAST_PROBE_SHARE` selection and maps it
+through `smoothstep(0, DDGI_WEIGHT_CRUSH_THRESHOLD, max_visibility)` (`0.2`),
+preserving full brightness whenever at least one well-visible probe survives
+(including behind-plane room probes preserved by D-186): each active cascade
+advances accumulated anti-fallback coverage `covered += (1 - covered) * share`
+separately from remaining visible-light capacity `left -= left * share * visibility`,
+so a wall-occluded fine cell still allows a visible coarser cascade to light the
+receiver while keeping open-sky fallback out even when coarser cascades are
+unlit, dormant, or inactive. The light and sky visibility are the mean over
+`covered`, and the returned share is `covered`; a probe ray's hit takes the
+share their placement gives (`reach`) whatever their probes hold, and the
+stack's own zero, under a whole sky, only over the uncovered part `reach - covered`
+(keeping sky out of wall-occluded active cascades). The
 hand-over is about the origin the game gave, not the probes: the scene
 places the probes at the lattice point nearest that origin and the
 frame's data carries the rest as the cascade's fade, within half a

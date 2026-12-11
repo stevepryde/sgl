@@ -161,3 +161,61 @@ fn passes_that_sample_none_of_these_maps_key_none_of_them() {
     };
     assert_ne!(key(gbuffer, mapped), key(gbuffer, plain));
 }
+
+// Directional shadow passes canonicalize face culling to `Cull::None` so
+// single-sided shells block sunlight from either side and share one pipeline
+// across cull variants, while local shadows and camera passes keep their
+// variant's culling.
+#[test]
+fn directional_shadow_passes_canonicalize_cull_none_while_local_and_camera_keep_cull() {
+    use super::{LitConstants, PipelineKey};
+    let make = |pass, cull| {
+        PipelineKey::new(
+            pass,
+            Variant {
+                cull,
+                alpha: Alpha::Opaque,
+                deformed: false,
+                shader_sampled: 0,
+                uv1: 0,
+                transformed: 0,
+                occlusion_specular: false,
+            },
+            None,
+            (LayerConstants::ALL, LitConstants::default()),
+            false,
+            true,
+        )
+    };
+    for pass in [
+        GeometryPass::DirectionalShadow,
+        GeometryPass::PairedShadow,
+        GeometryPass::CaptureShadow,
+    ] {
+        let none = make(pass, Cull::None);
+        for cull in [Cull::None, Cull::Back, Cull::Front] {
+            let key = make(pass, cull);
+            assert_eq!(
+                key, none,
+                "{pass:?} {cull:?} must canonicalize to Cull::None"
+            );
+            assert_eq!(key.cull(), Cull::None, "{pass:?} {cull:?}");
+        }
+    }
+    for pass in [
+        GeometryPass::LocalShadow,
+        GeometryPass::Forward,
+        GeometryPass::GBuffer {
+            coated: false,
+            anisotropy: false,
+        },
+    ] {
+        assert_eq!(make(pass, Cull::Back).cull(), Cull::Back, "{pass:?}");
+        assert_eq!(make(pass, Cull::Front).cull(), Cull::Front, "{pass:?}");
+        assert_ne!(
+            make(pass, Cull::Back),
+            make(pass, Cull::Front),
+            "{pass:?} must distinguish cull modes"
+        );
+    }
+}
