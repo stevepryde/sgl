@@ -10,7 +10,7 @@ other SGL crates (it first ships in 0.10.0):
 
 ```toml
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-sgl-webgpu = "0.17.0"
+sgl-webgpu = "0.18.0"
 ```
 
 and create the wgpu instance with it where a native build calls
