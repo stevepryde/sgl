@@ -811,7 +811,7 @@ fn virtual_points_extend_the_normalised_view_ray() {
     });
     static OBSERVATION: Module = Module {
         name: "velvet_virtual_points_test",
-        source: "@group(0) @binding(9) var<storage,read> points:array<vec4<f32>>;\n@group(0) @binding(10) var<storage,read_write> depths:array<vec2<f32>>;\n@compute @workgroup_size(1) fn observe(@builtin(global_invocation_id) id:vec3<u32>) {\n let p=points[id.x];\n depths[id.x]=vec2(reflected_depth(p.xyz,p.w),reflected_depth(p.xyz,0.));\n}\n",
+        source: "@group(0) @binding(11) var<storage,read> points:array<vec4<f32>>;\n@group(0) @binding(10) var<storage,read_write> depths:array<vec2<f32>>;\n@compute @workgroup_size(1) fn observe(@builtin(global_invocation_id) id:vec3<u32>) {\n let p=points[id.x];\n depths[id.x]=vec2(reflected_depth(p.xyz,p.w),reflected_depth(p.xyz,0.));\n}\n",
         deps: &[&TRACE],
     };
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -835,7 +835,7 @@ fn virtual_points_extend_the_normalised_view_ray() {
                 resource: reflection.scene_data.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
-                binding: 9,
+                binding: 11,
                 resource: inputs.as_entire_binding(),
             },
             wgpu::BindGroupEntry {

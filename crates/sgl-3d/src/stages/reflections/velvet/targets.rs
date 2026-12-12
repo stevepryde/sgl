@@ -32,6 +32,8 @@ pub(super) struct Targets {
     pub(super) normal_roughness: wgpu::TextureView,
     /// `RB_NORMAL_ROUGHNESS` at half size.
     pub(super) normal_roughness_half: Option<wgpu::TextureView>,
+    /// The selected receiver can differ from the nearest blocker in Hi-Z.
+    pub(super) receiver_depth_half: Option<wgpu::TextureView>,
     /// SGL3D's motion at half size, of the pixel each texel's depth and
     /// normal-roughness come from.
     pub(super) motion_half: Option<wgpu::TextureView>,
@@ -143,6 +145,14 @@ impl Targets {
                     1,
                 ))
             }),
+            receiver_depth_half: half.then(|| {
+                view(texture(
+                    "Godot SSR half receiver depth",
+                    size,
+                    wgpu::TextureFormat::R32Float,
+                    1,
+                ))
+            }),
             motion_half: half.then(|| {
                 view(texture(
                     "Godot SSR half motion",
@@ -213,7 +223,7 @@ impl Targets {
 /// 1.25. The resolve's trilinear read takes the level above the mip, so the
 /// chain holds every level to the ceiling of the greatest mip. Godot
 /// filters the chain to the hierarchy's last level, which no mip reaches:
-/// at 1920 pixels a side the greatest is about 4.75, so 6 of 11 levels.
+/// at 1920 pixels a side the greatest is about 4.44, so 6 of 11 levels.
 pub(super) fn reachable_mips(size: [u32; 2]) -> u32 {
     use std::f32::consts::FRAC_PI_2;
     // The cone's opposite side per unit length, at the cutoff.

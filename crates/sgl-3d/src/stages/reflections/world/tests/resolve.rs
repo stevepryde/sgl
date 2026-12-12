@@ -200,7 +200,7 @@ struct StoredRay {
 /// metal floor of perceptual `roughness`, looking along `look` at nothing
 /// else (a black sky, which the screen-space method misses, so every floor
 /// tracing pixel lists a world ray; the method is Velvet, which traces
-/// lobes to roughness 0.7; the moving cube `Moving` reaches lies behind the
+/// lobes to roughness 0.4; the moving cube `Moving` reaches lies behind the
 /// camera), and the tracing grid's pixel count. Each ray's view is its
 /// traced pixel's (`traced_pixels`), from the camera's matrices.
 fn stored_rays(

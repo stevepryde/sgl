@@ -365,8 +365,8 @@ impl SceneContent {
 
 /// The perceptual roughness at which `method` stops tracing and the width
 /// of the fade below it: Crystal's DiligentFX `RoughnessThreshold`, fading
-/// over the last 0.05 as Bevy's SSR fades out; Velvet's Godot cutoff and
-/// forward-pass fade.
+/// over the last 0.05 as Bevy's SSR fades out; Velvet's Hydrogent limit
+/// and Godot forward-pass fade width.
 fn trace_cutoff(method: ReflectionMethod) -> (f32, f32) {
     match method {
         ReflectionMethod::Crystal => (

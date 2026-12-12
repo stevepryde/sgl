@@ -33,8 +33,15 @@ fn get_sample(depth: f32, normal: vec3<f32>, roughness: f32, requested_pixel_pos
 	let pixel_pos = clamp(requested_pixel_pos, vec2<i32>(0), half_size - 1);
 	let sample_depth = textureLoad(source_depth_half, pixel_pos, 0).x;
 	let sample_normal_roughness = textureLoad(source_normal_roughness_half, pixel_pos, 0);
-	let sample_normal = normalize(sample_normal_roughness.xyz * 2.0 - 1.0);
 	let sample_roughness = sample_normal_roughness.w;
+	// Untraced blocks are absent support. A traced miss, in contrast,
+	// must contribute its zero confidence to the weighted average.
+	if (sample_depth == 0.0 || sample_roughness >= ROUGHNESS_CUTOFF) {
+		*color = vec4<f32>(0.0);
+		*weight = 0.0;
+		return;
+	}
+	let sample_normal = normalize(sample_normal_roughness.xyz * 2.0 - 1.0);
 
 	let uv = (vec2<f32>(pixel_pos) + 0.5) / vec2<f32>(half_size);
 

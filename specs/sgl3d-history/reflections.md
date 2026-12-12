@@ -481,23 +481,26 @@ rejection repeats (R-16, R-29).
 #### R-23 Half resolution takes depth and motion from one pixel
 
 - **Rule.** At half resolution Velvet's downsample keeps, for each 2×2 block (3×3 at an odd
-  edge), the full-resolution pixel with the nearest depth, and copies that pixel's depth,
-  normal-roughness and motion (screen motion, depth motion and its validity) to the traced size;
-  the temporal pass reads all three there. Where a block straddles surfaces with different
-  motion, R-21 tests the nearer surface by its own depth motion and reads history by its own
-  motion vector. Per block.
+  edge), the nearest traceable full-resolution receiver. Its depth, normal-roughness
+  and motion (including depth motion and validity) stay together for R-21. A block
+  with no receiver keeps the nearest pixel and takes R-25. Independently, the depth
+  hierarchy always keeps the nearest surface in the block, including rough occluders.
+  Half resolution uses one extra R32Float target for receiver depth, written by the
+  same dispatch, within the four storage texture limit. Full resolution uses level
+  zero of the hierarchy for both purposes.
 - **Raised by.** Nothing beyond R-21: a silhouette is judged as the nearer surface's interior is.
 - **Stays triggered while.** Nothing.
 - **Source.** Godot's downsample (`screen_space_reflection_downsample.glsl`), which picks the
-  pixel, modified to carry SGL3D's motion with it; world rays likewise read one pixel's depth and
-  motion (R-28). Code: `sgl-3d/src/stages/reflections/velvet/godot_reflections_downsample.wgsl`,
+  pixel, modified to carry SGL3D's motion with it and prefer eligible pixels as in
+  Crystal (DFX-58). World rays likewise read one pixel's depth and motion (R-28). Code: `sgl-3d/src/stages/reflections/velvet/godot_reflections_downsample.wgsl`,
   `godot_reflections_temporal.wgsl`, `velvet.rs` (`Velvet::encode`), `velvet/targets.rs`
   (`motion_half`).
 - **Guard.** `a_straddling_block_takes_depth_and_motion_from_one_pixel`
   (`sgl-3d/src/stages/reflections/velvet/history_tests.rs`: a craft the camera follows
   over static background the camera approaches, with the silhouette inside a block, keeps history
   at every texel; with motion from the block's last pixel the straddling column, 32 texels, kept
-  none).
+  none). `half_resolution_retains_a_glossy_strip_beside_a_rough_occluder` checks
+  receiver selection, occlusion and resolve across a material boundary.
 - **Status.** Rule.
 
 #### R-24 Velvet restarts
@@ -527,24 +530,25 @@ rejection repeats (R-16, R-29).
 #### R-25 Untraced pixels pass through
 
 - **Rule.** Where the traced-size depth is 0 (sky) or perceptual roughness is at least
-  `ROUGHNESS_CUTOFF` (0.7), Velvet's temporal pass writes this frame's value (0) to its
+  `ROUGHNESS_CUTOFF` (0.4), Velvet's temporal pass writes this frame's value (0) to its
   history. A pixel that becomes traceable reprojects into that zero; depth is stored for every
   pixel, so the depth test can pass and the zero is accepted, clamped up to mean − 2σ. Per pixel;
   time constant 20 frames. A pixel where a planar reflector the view shows is the surface is
   untraced whatever its roughness: Velvet's input conversion gives it roughness 1 (the planar
   coverage mask, D-128), and the planar method writes its picture over Velvet's resolved
   result, which is not the history.
-- **Raised by.** Roughness textures or animation near 0.7; sky silhouettes; a planar
+- **Raised by.** Roughness textures or animation near 0.4; sky silhouettes; a planar
   reflector's surface under the cutoff in the frame its view stops showing the picture, which
   becomes traceable, and in the frame it shows it again (R-6 lists the causes).
-- **Stays triggered while.** Textured roughness straddling 0.7 under jitter alternates pixels
-  between pass-through and accumulation. Composition fades Velvet out over 0.6–0.7 (Godot's
-  forward-pass fade), so they show little of it; measured through SGL3D's composite under TAA
-  on roughness textures alternating or varying across 0.7, keeping their history across the
+- **Stays triggered while.** Textured roughness straddling 0.4 under jitter alternates pixels
+  between pass-through and accumulation. Composition fades Velvet out over 0.3–0.4.
+  Earlier measurements through SGL3D's composite under TAA at the old 0.7 cutoff
+  showed that keeping history across the
   exit instead flickered as much or more (mean second difference 0.0179 and 0.0271, 0.0152 and
   0.0156, 0.0154 and 0.0159, passed through and kept). R-6 has Crystal's measurement.
 - **Source.** Wicked's pass-through where no reflection is needed; the fade is Godot's
-  (`scene_forward_clustered.glsl`). Code: `godot_reflections_temporal.wgsl`,
+  (`scene_forward_clustered.glsl`) with DiligentFX Hydrogent's perceptual limit
+  (`HnPostProcessTask.hpp`, f26cfe5). Code: `godot_reflections_temporal.wgsl`,
   `godot_reflections_cutoff.wgsl`, `godot_reflections_trace.wgsl`,
   `sgl-3d/src/shading/specular_lobes.wgsl` (`specular_trace_fade`),
   `godot_reflections_inputs.wgsl` and `sgl-3d/src/shading/planar_coverage.wgsl` (a reflector's
@@ -553,7 +557,7 @@ rejection repeats (R-16, R-29).
   (`sgl-3d/src/stages/reflections/velvet/history_tests.rs`: two runs that differ only in the
   history before half the plane leaves the traced set for a frame give equal output where it
   returns; with the old history kept, all 480 checked pixels differed);
-  `reflections_are_continuous_across_the_roughness_cutoff` (the fade);
+  `rough_wall_keeps_its_light_as_a_bright_opening_leaves_the_screen` (jitter and pan);
   `a_screen_space_method_leaves_a_reflectors_surface_untraced`
   (`sgl-3d/src/renderer/planar_reflection_tests.rs`).
 - **Status.** Rule.

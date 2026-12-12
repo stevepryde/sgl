@@ -7,8 +7,8 @@
 // surface depth itself (infinite reversed-Z, the sky 0, as Godot's), with no
 // copy of it between; the normal-roughness buffer is RGBA16F; SGL3D's motion (screen motion, depth motion and its validity) is
 // copied from the same pixel as the depth and normal-roughness, for the
-// temporal pass, so a block that straddles two surfaces takes all of them
-// from the nearer one.
+// temporal pass. Select a traceable pixel where possible (Crystal, DFX-58),
+// independently of the conservative nearest depth the hierarchy needs.
 
 @group(0) @binding(0) var source_depth: texture_depth_2d;
 @group(0) @binding(1) var source_normal_roughness: texture_2d<f32>;
@@ -17,50 +17,46 @@
 @group(0) @binding(4) var source_motion: texture_2d<f32>;
 @group(0) @binding(5) var dest_motion: texture_storage_2d<rgba16float, write>;
 
-fn get_sample(sample_pos: vec2<i32>, depth: ptr<function, f32>, winner_sample_pos: ptr<function, vec2<i32>>) {
-	let sample_depth = textureLoad(source_depth, sample_pos, 0);
+@group(0) @binding(6) var dest_receiver_depth: texture_storage_2d<r32float, write>;
 
-	if (*depth < sample_depth) {
-		*depth = sample_depth;
-		*winner_sample_pos = sample_pos;
-	}
-}
+// Even dimensions use 2 samples, odd dimensions cover the overlapping
+// third texel of Godot's downsample. A one-pixel axis has only one sample.
+const MAX_EXTENT: i32 = 3;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 	let pixel_pos = vec2<i32>(global_id.xy);
-	let screen_size = vec2<i32>(textureDimensions(dest_depth));
-
-	if (any(pixel_pos >= screen_size)) {
+	if (any(pixel_pos >= vec2<i32>(textureDimensions(dest_depth)))) {
 		return;
 	}
 
-	let parent_size = textureDimensions(source_depth);
-	let odd_width = (parent_size.x % 2u) != 0u;
-	let odd_height = (parent_size.y % 2u) != 0u;
-
-	var sample_pos = pixel_pos * 2 + vec2<i32>(0, 0);
-	var depth = textureLoad(source_depth, sample_pos, 0);
-
-	get_sample(pixel_pos * 2 + vec2<i32>(1, 0), &depth, &sample_pos);
-	get_sample(pixel_pos * 2 + vec2<i32>(0, 1), &depth, &sample_pos);
-	get_sample(pixel_pos * 2 + vec2<i32>(1, 1), &depth, &sample_pos);
-
-	if (odd_width) {
-		get_sample(pixel_pos * 2 + vec2<i32>(2, 0), &depth, &sample_pos);
-		get_sample(pixel_pos * 2 + vec2<i32>(2, 1), &depth, &sample_pos);
+	let size = vec2<i32>(textureDimensions(source_depth));
+	let extent = min(size, vec2<i32>(2) + size % vec2<i32>(2));
+	var winner = pixel_pos * 2;
+	var receiver_depth = 0.0;
+	var normal_roughness = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+	var blocker_depth = 0.0;
+	var eligible = false;
+	for (var y = 0; y < MAX_EXTENT; y++) {
+		if (y >= extent.y) { break; }
+		for (var x = 0; x < MAX_EXTENT; x++) {
+			if (x >= extent.x) { break; }
+			let p = pixel_pos * 2 + vec2<i32>(x, y);
+			let depth = textureLoad(source_depth, p, 0);
+			blocker_depth = max(blocker_depth, depth);
+			if (depth == 0.0 || (eligible && depth <= receiver_depth)) { continue; }
+			let surface = textureLoad(source_normal_roughness, p, 0);
+			let traceable = surface.w < ROUGHNESS_CUTOFF;
+			if (traceable || (!eligible && depth > receiver_depth)) {
+				winner = p;
+				receiver_depth = depth;
+				normal_roughness = surface;
+				eligible = traceable;
+			}
+		}
 	}
-
-	if (odd_height) {
-		get_sample(pixel_pos * 2 + vec2<i32>(0, 2), &depth, &sample_pos);
-		get_sample(pixel_pos * 2 + vec2<i32>(1, 2), &depth, &sample_pos);
-	}
-
-	if (odd_width && odd_height) {
-		get_sample(pixel_pos * 2 + vec2<i32>(2, 2), &depth, &sample_pos);
-	}
-
-	textureStore(dest_depth, pixel_pos, vec4<f32>(depth, 0.0, 0.0, 0.0));
-	textureStore(dest_normal_roughness, pixel_pos, textureLoad(source_normal_roughness, sample_pos, 0));
-	textureStore(dest_motion, pixel_pos, textureLoad(source_motion, sample_pos, 0));
+	textureStore(dest_depth, pixel_pos, vec4<f32>(blocker_depth));
+	textureStore(dest_receiver_depth, pixel_pos, vec4<f32>(receiver_depth));
+	textureStore(dest_normal_roughness, pixel_pos, normal_roughness);
+	textureStore(dest_motion, pixel_pos, textureLoad(source_motion, winner, 0));
 }

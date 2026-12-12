@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` limits Velvet mirror reflections to roughness below 0.4, fading from 0.3. No game-code changes are needed.
+
 - **Breaking** — `sgl-3d` removes baked diffuse lighting. Drop `FrameInput::baked_lighting`, `DisabledLayers::baked_lighting`, `Light::baked`, vertex lightmap fields, lightmaps, irradiance atlases, ambient cubes and irradiance volumes. All lights now shade eligible surfaces live. Keep material UV1 and both baked and live specular reflection probes. Rebuild consumers and prepared meshes.
 
 - `sgl-3d` keeps indirect light steady on movable objects held still away from walls. No game changes needed.

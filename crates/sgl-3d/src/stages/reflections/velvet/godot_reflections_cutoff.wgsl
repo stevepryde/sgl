@@ -1,5 +1,4 @@
-// The perceptual roughness at which Velvet's trace stops (Godot's
-// `roughness >= 0.7` in screen_space_reflection.glsl). The trace, the
-// temporal pass and the resolve read it here; composition reads its Rust twin,
-// velvet::ROUGHNESS_CUTOFF, tied by the layout test.
-const ROUGHNESS_CUTOFF: f32 = 0.7;
+// Velvet uses DiligentFX Hydrogent's perceptual limit (see velvet.rs).
+// Selection, trace, temporal pass and resolve read it here. Composition and
+// mip allocation use the Rust twin, velvet::ROUGHNESS_CUTOFF.
+const ROUGHNESS_CUTOFF: f32 = 0.4;

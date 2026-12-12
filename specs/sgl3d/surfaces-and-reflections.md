@@ -232,6 +232,17 @@ function's two evaluations
 ([Programmable surfaces](../sgl3d-architecture.md#designs-that-span-stages)).
 ## Reflections
 
+Velvet uses one mirror direction per sample. Its spatial filter broadens hits but
+cannot recover directions outside the image. Fade its contribution smoothly over
+perceptual roughness 0.3–0.4 and stop the trace at 0.4, using DiligentFX Hydrogent's
+perceptual limit and Godot's fade width. Trace, history, filter allocation, resolve
+and composition share this limit. At half resolution, select the nearest
+traceable receiver independently of the nearest blocker (R-23). Resolve only
+from traceable taps, retaining misses among those taps to preserve confidence.
+Rougher pixels keep the filtered probe and environment lobe. Crystal keeps its own stochastic reconstruction and cutoff. As before,
+world rays fill misses within the selected method's range, and planar
+pictures use the selected method's cutoff and fade.
+
 Velvet and world rays share
 `stages/reflections/temporal_reprojection.wgsl`: both history candidates
 address one pixel grid without either frame's jitter, the reflection hit's

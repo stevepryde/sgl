@@ -34,14 +34,14 @@ static INPUTS: Module = Module {
 static DOWNSAMPLE: Module = Module {
     name: "godot_reflections_downsample",
     source: sgl_post_fx::embed_wgsl!("velvet/godot_reflections_downsample.wgsl"),
-    deps: &[],
+    deps: &[&CUTOFF],
 };
 static HIZ: Module = Module {
     name: "godot_reflections_hiz",
     source: sgl_post_fx::embed_wgsl!("velvet/godot_reflections_hiz.wgsl"),
     deps: &[],
 };
-/// The roughness cutoff the trace, the temporal pass and the resolve share.
+/// The roughness cutoff shared by selection, trace, temporal filtering and resolve.
 static CUTOFF: Module = Module {
     name: "godot_reflections_cutoff",
     source: sgl_post_fx::embed_wgsl!("velvet/godot_reflections_cutoff.wgsl"),
@@ -99,10 +99,11 @@ const MAX_STEPS: i32 = 64;
 const FADE_IN: f32 = 0.15;
 const FADE_OUT: f32 = 2.0;
 const DEPTH_TOLERANCE: f32 = 0.5;
-/// Perceptual roughness at which Godot's trace stops (`roughness >= 0.7`),
-/// twin of `ROUGHNESS_CUTOFF` in godot_reflections_cutoff.wgsl, and the width
-/// of the fade below it in its forward pass (0.6 to 0.7).
-pub(crate) const ROUGHNESS_CUTOFF: f32 = 0.7;
+/// DiligentFX Hydrogent's perceptual limit (f26cfe5, HnPostProcessTask.hpp)
+/// with Godot's forward-pass fade width. One mirror ray cannot represent a
+/// broad lobe when a bright source leaves the screen. The WGSL twin lives
+/// in godot_reflections_cutoff.wgsl.
+pub(crate) const ROUGHNESS_CUTOFF: f32 = 0.4;
 pub(crate) const ROUGHNESS_FADE: f32 = 0.1;
 
 pub(crate) struct Inputs<'a> {
@@ -520,6 +521,7 @@ impl Velvet {
             inputs,
             t.full,
         );
+        let receiver_depth = t.receiver_depth_half.as_ref().unwrap_or(&t.hiz_mips[0]);
         if let (Some(normal_roughness_half), Some(motion_half)) =
             (&t.normal_roughness_half, &t.motion_half)
         {
@@ -535,6 +537,7 @@ impl Velvet {
                     (3, view(normal_roughness_half)),
                     (4, view(input.motion)),
                     (5, view(motion_half)),
+                    (6, view(receiver_depth)),
                 ],
                 t.size,
             );
@@ -572,6 +575,7 @@ impl Velvet {
                 (6, self.trace_params.as_entire_binding()),
                 (7, wgpu::BindingResource::Sampler(&self.linear)),
                 (8, view(&t.reprojection)),
+                (9, view(receiver_depth)),
             ],
             t.size,
         );
@@ -585,7 +589,7 @@ impl Velvet {
                 (1, view(&t.history_mips[1 - current][0])),
                 (2, view(&t.reprojection)),
                 (3, view(motion)),
-                (4, view(&t.hiz_mips[0])),
+                (4, view(receiver_depth)),
                 (5, view(&t.depth_history[1 - current])),
                 (6, view(normal_roughness)),
                 (7, wgpu::BindingResource::Sampler(&self.linear)),
@@ -624,7 +628,7 @@ impl Velvet {
                 &[
                     (0, view(input.depth)),
                     (1, view(&t.normal_roughness)),
-                    (2, view(&t.hiz_mips[0])),
+                    (2, view(receiver_depth)),
                     (3, view(normal_roughness_half)),
                     (4, view(ssr)),
                     (5, view(&t.mip_level)),

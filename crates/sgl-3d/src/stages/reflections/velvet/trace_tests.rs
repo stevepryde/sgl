@@ -113,6 +113,7 @@ fn traced(
             (6, velvet.trace_params.as_entire_binding()),
             (7, wgpu::BindingResource::Sampler(&velvet.linear)),
             (8, view(&targets.reprojection)),
+            (9, view(&depth_mips[0])),
         ],
         size,
     );
@@ -184,7 +185,7 @@ fn a_ray_back_along_the_optical_axis_is_a_finite_miss() {
     // the surface the trace bounces off the geometry: both return along the
     // axis. Mirror-smooth, and rough enough to take the blur's cone.
     for normal in [Vec3::Z, Vec3::X] {
-        for roughness in [0., 0.5] {
+        for roughness in [0., 0.375] {
             let result = traced(&device, &queue, false, normal, roughness);
             assert_clean_miss(
                 &format!("perspective, normal {normal}, roughness {roughness}"),
@@ -206,7 +207,7 @@ fn an_orthographic_view_into_a_facing_mirror_is_a_finite_miss() {
     };
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
     let all: Vec<usize> = (0..(SIZE * SIZE) as usize).collect();
-    for roughness in [0., 0.5] {
+    for roughness in [0., 0.375] {
         let result = traced(&device, &queue, true, Vec3::Z, roughness);
         assert_clean_miss(
             &format!("orthographic, roughness {roughness}"),

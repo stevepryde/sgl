@@ -1,4 +1,4 @@
-//! DiligentFX SSR through SGL3D's public Scene and Renderer API.
+//! Crystal and Velvet SSR through SGL3D's public Scene and Renderer API.
 #![cfg(not(target_arch = "wasm32"))]
 use sgl_3d::glam::camera;
 use sgl_3d::{
@@ -1804,4 +1804,110 @@ fn blended_receiver_is_temporally_stable_under_fsr3_and_clears_on_departure() {
         before_luma > after_luma.saturating_add(15),
         "expected reflected wall to clear after departure: before_r={before_luma}, after_r={after_luma}"
     );
+}
+
+// The doorway's virtual image in the side wall x=0.4 is at x=1.43.
+// The corresponding wall point is about 2.2 m from the opening. A five
+// degree turn hides the light source but keeps that wall point visible.
+// Check pre-TAA HDR under real jitter, including the half-resolution
+// representative changes. The glossy lower half must still reflect it.
+#[test]
+fn rough_wall_keeps_its_light_as_a_bright_opening_leaves_the_screen() {
+    let mut rough = material([0.8, 0.8, 0.8, 1.], 0.55, 1.);
+    rough.normal_texture = Some(MaterialTexture::new(0));
+    rough.mr_texture = Some(MaterialTexture::new(1));
+    let mut asset = world(rough, 10.);
+    let wall = |bottom: f32, top: f32, index: usize| {
+        let mut mesh = quad(
+            [(-3., bottom), (-0.2, bottom), (-0.2, top), (-3., top)]
+                .map(|(z, y)| Vec3::new(0.4, y, z)),
+            Vec3::NEG_X,
+            index,
+        );
+        for vertex in &mut mesh.vertices {
+            vertex.tangent = [0., 0., 1., 1.];
+            vertex.uv = [vertex.position[2], vertex.position[1]];
+        }
+        mesh
+    };
+    asset.meshes[0] = wall(0., 1., 0);
+    asset.meshes[1] = quad(
+        [(-0.72, -0.8), (-0.54, -0.8), (-0.54, 0.8), (-0.72, 0.8)]
+            .map(|(x, y)| Vec3::new(x, y, -2.66)),
+        Vec3::Z,
+        1,
+    );
+    asset.meshes.push(wall(-1., 0., 2));
+    asset.materials.push(smooth_metal());
+    let normals = image::RgbaImage::from_fn(64, 64, |x, y| {
+        let tilt = if (x / 8 + y / 8).is_multiple_of(2) {
+            124
+        } else {
+            132
+        };
+        image::Rgba([tilt, 128, 255, 255])
+    });
+    let mr = image::RgbaImage::from_fn(64, 64, |x, y| {
+        // One strip alternates across 0.4 by one 8-bit roughness
+        // level in each direction. The rest spans the old 0.7 boundary.
+        let roughness = if y < 4 {
+            if (x + y).is_multiple_of(2) { 101 } else { 103 }
+        } else if (x / 8 + y / 8).is_multiple_of(2) {
+            158
+        } else {
+            199
+        };
+        image::Rgba([255, roughness, 255, 255])
+    });
+    asset
+        .images
+        .extend([normals, mr].map(sgl_3d::asset::Image::Rgba8));
+    let Some(mut frames) = Frames::new(asset, environment(0.125), true, SIZE) else {
+        return;
+    };
+    frames.settings.screen_space_reflections = settings::ScreenSpaceReflections::Half;
+    frames.settings.antialiasing = settings::Antialiasing::Taa;
+    frames.settings.ambient_occlusion = settings::AmbientOcclusionQuality::Off;
+    for method in METHODS {
+        frames.settings.reflection_method = method;
+        // Track each point separately. Different points deliberately have
+        // different material properties.
+        let mut range = [(f32::INFINITY, 0_f32); 13];
+        let mut gloss = 0_f32;
+        let mut end = 0_f32;
+        for i in 0..48 {
+            let yaw = (23. + 5. * ((i as f32 - 16.) / 8.).clamp(0., 1.)).to_radians();
+            frames.input.camera.eye = Vec3::ZERO;
+            frames.input.camera.view = camera::rh::view::look_at_mat4(
+                Vec3::ZERO,
+                Vec3::new(yaw.sin(), 0., -yaw.cos()),
+                Vec3::Y,
+            );
+            frames.render(1, i == 0);
+            if i < 8 {
+                continue;
+            }
+            let c = frames.composite();
+            let sample = |y| frames.luminance_at(&c, Vec3::new(1.43, y, -2.66));
+            for (index, (low, high)) in range.iter_mut().enumerate() {
+                let luma = sample((index + 1) as f32 * 0.05);
+                *low = low.min(luma);
+                *high = high.max(luma);
+            }
+            if i < 16 {
+                gloss = gloss.max(sample(-0.4));
+            }
+            end = sample(-0.4);
+        }
+        for (low, high) in range {
+            assert!(
+                low > 0. && low >= 0.9 * high,
+                "{method:?} rough wall under jitter and during pan: {low}..{high}"
+            );
+        }
+        assert!(
+            gloss > 1. && end < 0.5 * gloss,
+            "{method:?} bright opening must be reflected by glossy wall before leaving the view: {gloss} -> {end}"
+        );
+    }
 }

@@ -535,7 +535,9 @@ Environment and probe specular always apply. On top of them:
   valid surface history when the reflection's virtual point leaves the previous
   viewport, subject to its depth checks. A moving receiver or reflected
   object reduces the history weight where the earlier pixel no longer covers
-  the reflection.
+  the reflection. Velvet fades the contribution of its single mirror ray
+  between perceptual roughness 0.3 and 0.4. Rougher surfaces keep filtered
+  probe and sky reflections.
 - **World-space reflections**: rays up to 1000 m from the reflecting
   surface where screen-space reflections miss, through a software BVH or,
   with hardware ray tracing, the scene's acceleration structures. They

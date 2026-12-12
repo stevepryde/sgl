@@ -49,6 +49,10 @@ const SCREEN_TRAVEL_MIN: f32 = 0.000001;
 @group(0) @binding(4) var output_mip_level: texture_storage_2d<r32float, write>;
 @group(0) @binding(8) var output_reprojection: texture_storage_2d<r32float, write>;
 
+// The half-resolution receiver may lie behind another sample in the
+// same block. Ray traversal still sees the closest blocker in source_hiz.
+@group(0) @binding(9) var receiver_depth: texture_2d<f32>;
+
 struct SceneData {
 	projection: mat4x4<f32>,
 	inv_projection: mat4x4<f32>,
@@ -104,7 +108,7 @@ fn neighbour_depth(pos: vec2<i32>) -> f32 {
 	if (any(pos < vec2<i32>(0)) || any(pos >= params.screen_size)) {
 		return 0.0;
 	}
-	return textureLoad(source_hiz, pos, 0).x;
+	return textureLoad(receiver_depth, pos, 0).x;
 }
 
 // https://habr.com/ru/articles/744336/
@@ -170,7 +174,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 	var reprojection = 0.0;
 
 	var screen_pos: vec3<f32>;
-	screen_pos = vec3<f32>((vec2<f32>(pixel_pos) + 0.5) / screen_size, textureLoad(source_hiz, pixel_pos, 0).x);
+	screen_pos = vec3<f32>((vec2<f32>(pixel_pos) + 0.5) / screen_size, textureLoad(receiver_depth, pixel_pos, 0).x);
 
 	let should_trace = screen_pos.z != 0.0;
 	if (should_trace) {
@@ -183,8 +187,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 		// flag and 127/255 scale here).
 		let roughness = normal_roughness.w;
 
-		// Do not compute SSR for rough materials to improve
-		// performance at the cost of subtle artifacting.
+		// A broad lobe retains the filtered environment and probe light.
 		if (roughness >= ROUGHNESS_CUTOFF) {
 			textureStore(output_color, pixel_pos, vec4<f32>(0.0));
 			textureStore(output_mip_level, pixel_pos, vec4<f32>(0.0));
@@ -327,7 +330,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
 		// Preserve Godot's near-origin self-intersection test. Shading normals can
 		// face along a grazing ray even when it hits visible target geometry.
-		if (all(abs(screen_ray_dir.xy * t) < 2.0 / screen_size)) {
+		// Only test a hit against its own normal. A nearer rough blocker
+		// can occupy the same block as a different glossy receiver.
+		if (all(abs(screen_ray_dir.xy * t) < 2.0 / screen_size) &&
+				hit_depth == textureLoad(receiver_depth, cur_pixel_pos, 0).x) {
 			let hit_normal = textureLoad(source_normal_roughness, cur_pixel_pos, 0).xyz * 2.0 - 1.0;
 			if (dot(ray_dir, hit_normal) >= 0.0) {
 				validity = 0.0;

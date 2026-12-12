@@ -125,6 +125,9 @@ fn finite_hdr_survives_trace_filter_storage_and_both_resolves() {
             .create_view(&Default::default());
         let output = texture(&device, FULL, wgpu::TextureFormat::Rgba16Float, 1)
             .create_view(&Default::default());
+        let selected = texture(&device, size, wgpu::TextureFormat::R32Float, 1)
+            .create_view(&Default::default());
+        let receiver_depth = if half { &selected } else { &depth_views[0] };
         let full_normal_view = full_normal.create_view(&Default::default());
         // The downsample carries motion the trace does not read.
         let full_motion = texture(&device, FULL, wgpu::TextureFormat::Rgba16Float, 1)
@@ -171,11 +174,11 @@ fn finite_hdr_survives_trace_filter_storage_and_both_resolves() {
             ([32.; 3], [0x5000; 3], 0., Pattern::Uniform),
             ([4096.; 3], [0x6c00; 3], 0., Pattern::Uniform),
             ([65504.; 3], [0x7bff; 3], 0., Pattern::Uniform),
-            ([1.; 3], [0x3c00; 3], 0.5, Pattern::Uniform),
-            ([4.; 3], [0x4400; 3], 0.5, Pattern::Uniform),
-            ([32.; 3], [0x5000; 3], 0.5, Pattern::Uniform),
-            ([4096.; 3], [0x6c00; 3], 0.5, Pattern::Uniform),
-            ([65504.; 3], [0x7bff; 3], 0.5, Pattern::Uniform),
+            ([1.; 3], [0x3c00; 3], 0.375, Pattern::Uniform),
+            ([4.; 3], [0x4400; 3], 0.375, Pattern::Uniform),
+            ([32.; 3], [0x5000; 3], 0.375, Pattern::Uniform),
+            ([4096.; 3], [0x6c00; 3], 0.375, Pattern::Uniform),
+            ([65504.; 3], [0x7bff; 3], 0.375, Pattern::Uniform),
             (
                 [65504., 4096., 32.],
                 [0x7bff, 0x6c00, 0x5000],
@@ -185,17 +188,17 @@ fn finite_hdr_survives_trace_filter_storage_and_both_resolves() {
             (
                 [65504., 4096., 32.],
                 [0x7bff, 0x6c00, 0x5000],
-                0.5,
+                0.375,
                 Pattern::Uniform,
             ),
-            ([4.; 3], [0x4400; 3], 0.5, Pattern::Striped),
+            ([4.; 3], [0x4400; 3], 0.375, Pattern::Striped),
             // +infinity: radiance above binary16's range (#464).
             ([f32::INFINITY; 3], [0x7c00; 3], 0., Pattern::Uniform),
-            ([f32::INFINITY; 3], [0x7c00; 3], 0.5, Pattern::Uniform),
+            ([f32::INFINITY; 3], [0x7c00; 3], 0.375, Pattern::Uniform),
             // White with a texel at binary16's largest value every 16 rows
             // where the rays land: hits of it beside hits of white, and both
             // beside the misses past the reflection's edges.
-            ([1.; 3], [0x3c00; 3], 0.5, Pattern::Fireflies),
+            ([1.; 3], [0x3c00; 3], 0.375, Pattern::Fireflies),
         ] {
             let make_normals = |size: [u32; 2]| -> Vec<[u16; 4]> {
                 (0..size[1])
@@ -206,7 +209,7 @@ fn finite_hdr_survives_trace_filter_storage_and_both_resolves() {
                                     0x3a00,
                                     0x3800,
                                     0x3c00,
-                                    if roughness == 0. { 0 } else { 0x3800 },
+                                    crate::test_support::to_half(roughness),
                                 ]
                             } else {
                                 [0x3800, 0x3800, 0, 0]
@@ -253,6 +256,7 @@ fn finite_hdr_survives_trace_filter_storage_and_both_resolves() {
                         (3, view(&normal_view)),
                         (4, view(&full_motion)),
                         (5, view(&motion)),
+                        (6, view(receiver_depth)),
                     ],
                     size,
                 );
@@ -283,6 +287,7 @@ fn finite_hdr_survives_trace_filter_storage_and_both_resolves() {
                     (6, pipeline.trace_params.as_entire_binding()),
                     (7, wgpu::BindingResource::Sampler(&pipeline.linear)),
                     (8, view(&reprojection)),
+                    (9, view(receiver_depth)),
                 ],
                 size,
             );
@@ -320,7 +325,7 @@ fn finite_hdr_survives_trace_filter_storage_and_both_resolves() {
                 entries.extend([
                     (0, view(&full_depth_view)),
                     (1, view(&full_normal_view)),
-                    (2, view(&depth_views[0])),
+                    (2, view(receiver_depth)),
                     (3, view(&normal_view)),
                 ]);
             }
@@ -496,4 +501,104 @@ fn finite_hdr_survives_trace_filter_storage_and_both_resolves() {
             "roughness filtering must reduce high-frequency contrast"
         );
     }
+}
+
+// At a material boundary an untraced block supplies no evidence, whereas a
+// traced miss must still lower confidence. A rough foreground pixel beside a
+// glossy strip also has to remain a blocker in the depth hierarchy.
+#[test]
+fn half_resolution_retains_a_glossy_strip_beside_a_rough_occluder() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let velvet = Velvet::new(&crate::view::compile::Creator::now(&device)).now();
+    let full = [8, 2];
+    let half = [4, 1];
+    let target = targets::Targets::new(&device, full, true);
+    let depth = crate::test_support::depth_texture(
+        &device,
+        &queue,
+        full,
+        &[0.25, 0.25, 0.25, 0.5, 0.25, 0.25, 0.25, 0.25].repeat(2),
+    );
+    let rgba = |size, data: &[[f32; 4]]| {
+        let tex = texture(&device, size, wgpu::TextureFormat::Rgba16Float, 1);
+        let bits: Vec<_> = data
+            .iter()
+            .copied()
+            .map(|c| c.map(crate::test_support::to_half))
+            .collect();
+        upload(&queue, &tex, bytemuck::cast_slice(&bits), 8);
+        tex.create_view(&Default::default())
+    };
+    // The strip (column 2) and its left neighbour straddle the cutoff.
+    // The last four columns are one smooth mirror.
+    let normals = rgba(
+        full,
+        &[0.41, 0.41, 0.39, 0.41, 0.05, 0.05, 0.05, 0.05]
+            .map(|r| [0.5, 0.5, 1., r])
+            .repeat(2),
+    );
+    let motion = rgba(full, &[[0.; 4]; 16]);
+    let selected = target.receiver_depth_half.as_ref().unwrap();
+    let normal_half = target.normal_roughness_half.as_ref().unwrap();
+    let view = wgpu::BindingResource::TextureView;
+    let mut encoder = device.create_command_encoder(&Default::default());
+    dispatch(
+        &device,
+        &mut encoder,
+        &velvet.downsample,
+        &[
+            (0, view(&depth)),
+            (1, view(&normals)),
+            (2, view(&target.hiz_mips[0])),
+            (3, view(normal_half)),
+            (4, view(&motion)),
+            (5, view(target.motion_half.as_ref().unwrap())),
+            (6, view(selected)),
+        ],
+        half,
+    );
+    // Supply exact encoded unit hits for the strip and the left mirror ray,
+    // no sample at the rough block and a true miss for the right mirror ray.
+    let hits = rgba(half, &[[0.; 4], [0.5; 4], [0.5; 4], [0.; 4]]);
+    let mip = texture(&device, half, wgpu::TextureFormat::R32Float, 1);
+    upload(&queue, &mip, bytemuck::cast_slice(&[0_f32; 4]), 4);
+    dispatch(
+        &device,
+        &mut encoder,
+        &velvet.resolve_half,
+        &[
+            (0, view(&depth)),
+            (1, view(&normals)),
+            (2, view(selected)),
+            (3, view(normal_half)),
+            (4, view(&hits)),
+            (5, view(&mip.create_view(&Default::default()))),
+            (6, view(&target.output)),
+            (7, wgpu::BindingResource::Sampler(&velvet.linear)),
+        ],
+        full,
+    );
+    queue.submit([encoder.finish()]);
+    let blockers = read(&device, &queue, &target.hiz_mips[0], half);
+    let receivers = read(&device, &queue, selected, half);
+    let output = read(&device, &queue, &target.output, full);
+    assert_eq!(blockers[1][0], 0.5, "the foreground still occludes rays");
+    assert_eq!(receivers[1][0], 0.25, "the glossy strip owns the receiver");
+    assert_eq!(
+        output[3], [0.; 4],
+        "rough foreground cannot inherit the hit"
+    );
+    assert!(
+        output[2][3] > 0.99,
+        "untraced neighbour diluted the strip: {:?}",
+        output[2]
+    );
+    // Column 5 is one quarter of the way between the two mirror ray centres.
+    assert!(
+        (output[5][3] - 0.75).abs() < 0.001,
+        "a traced miss must reduce confidence: {:?}",
+        output[5]
+    );
 }

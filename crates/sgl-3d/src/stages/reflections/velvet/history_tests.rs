@@ -274,15 +274,17 @@ fn a_straddling_block_takes_depth_and_motion_from_one_pixel() {
         history_view,
         depth_output,
     ] = &views;
+    let blockers = view(&empty(r32, 4));
     let downsample = group(
         &velvet.downsample,
         &[
             (0, texture_view(&full_depth)),
             (1, texture_view(full_normal_roughness)),
-            (2, texture_view(depth)),
+            (2, texture_view(&blockers)),
             (3, texture_view(normal_roughness)),
             (4, texture_view(full_motion)),
             (5, texture_view(motion)),
+            (6, texture_view(depth)),
         ],
     );
     // The receiver's reflected point is the receiver itself: the hit

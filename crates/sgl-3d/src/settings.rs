@@ -119,7 +119,7 @@ pub enum ReflectionMethod {
     Crystal,
     /// Hierarchical mirror rays, accumulated over frames, then blurred through
     /// a mip chain by a cone that widens with roughness and ray length, below
-    /// perceptual roughness 0.7.
+    /// perceptual roughness 0.4. The reflection fades out from 0.3 to 0.4.
     Velvet,
 }
 
