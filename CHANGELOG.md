@@ -15,6 +15,7 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` preserves the red channel in dynamic GI rays on Apple M5 Metal (#1099). No game-code changes are needed.
 - `sgl-3d` fixes a Metal pipeline compilation failure with contact shadows and world-space reflections enabled together. No game-code changes are needed.
 - `sgl-3d` adds `LightGrid` for game-propagated light. Replace live baseline volumes with `Scene::set_light_grid` and `Scene::write_light_cells` using one RGB and sky visibility per cell.
 - `sgl-3d` shares identical decoded, prepared and compressed material maps across uploads, including their ray data, to fit more streamed geometry within WebGPU limits.

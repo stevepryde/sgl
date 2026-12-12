@@ -328,7 +328,7 @@ fn close(actual: f32, expected: f32, tolerance: f32) -> bool {
 
 // A closed unlit room has the same known radiance along every blend ray.
 // Save submissions in queue order, without waiting between frames. Inspect
-// the raw channels before unpacking or the filter can hide a dropped lane.
+// the raw words before unpacking or the filter can hide a dropped lane.
 #[test]
 fn repeated_traces_preserve_the_rooms_rgb_channels() {
     let Some((device, queue)) = test_support::device() else {
@@ -412,7 +412,17 @@ fn repeated_traces_preserve_the_rooms_rgb_channels() {
             .take(traced)
             .enumerate()
         {
-            let channels = [10, 8, 12].map(|at| test_support::half(&ray[at..at + 2]));
+            // The other packed pairs carry direction and depth. Every unit
+            // ray starts at least two metres inside this closed room. Allow
+            // the 0.9 back-face depth scale and half-precision rounding.
+            let half = |at: usize| test_support::half(&ray[at..at + 2]);
+            let direction = Vec3::from_array([0, 2, 4].map(half));
+            let depth = half(6);
+            assert!(
+                (direction.length() - 1.).abs() < 0.001 && depth >= 1.8 - 0.001,
+                "frame {frame}, ray {i}: {direction:?}, depth {depth}"
+            );
+            let channels = [10, 8, 12].map(half);
             if channels != [0.; 3] {
                 assert_eq!(channels, rgb, "frame {frame}, ray {i}");
                 lit += 1;

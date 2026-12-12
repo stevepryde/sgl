@@ -232,13 +232,14 @@ const DDGI_BACKFACE_DEPTH:f32=.2;
 fn ddgi_ray_keep_depth(ray:DdgiRay)->f32 {
  return select(ray.depth,ray.depth*(DDGI_WICKED_BACKFACE_DEPTH/DDGI_BACKFACE_DEPTH),ray.kind>0.);
 }
-// XY, Z/depth, GR, B/kind. Keep GR in this private format. On M5 Metal
-// packing RG instead lost one channel in groups of 32 rays on a uniform
-// unlit surface (#1087). The unequal RGB room test checks both directions.
+// XY, Z/depth, GR, B/kind. Convert green and red separately. On M5 Metal
+// packing them together in either order can lose the high half for a
+// whole group of rays on a uniform unlit surface (#1087, #1099).
 fn ddgi_pack_ray(ray:DdgiRay)->vec4<u32> {
  let depth=min(ray.depth,DDGI_HALF_MAX);
  let radiance=clamp(ray.radiance,vec3(0.),vec3(DDGI_HALF_MAX));
- return vec4(pack2x16float(ray.direction.xy),pack2x16float(vec2(ray.direction.z,depth)),pack2x16float(radiance.gr),pack2x16float(vec2(radiance.b,ray.kind)));
+ let gr=pack2x16float(vec2(radiance.g,0.))|(pack2x16float(vec2(radiance.r,0.))<<16u);
+ return vec4(pack2x16float(ray.direction.xy),pack2x16float(vec2(ray.direction.z,depth)),gr,pack2x16float(vec2(radiance.b,ray.kind)));
 }
 fn ddgi_unpack_ray(data:vec4<u32>)->DdgiRay {
  let direction_depth=vec4(unpack2x16float(data.x),unpack2x16float(data.y));
