@@ -410,8 +410,11 @@ six by six texels and a border, as Godot's SDFGI probes are), its depth
 the bordered sixteen-by-sixteen map of mean and squared distance both
 revisions keep, each bilinearly filtered through `baked_sampler`; Wicked's
 per-texel multiscale mean estimator, depth blend and probe relocation keep
-them up. G-6 bounds lag in the irradiance estimator by the short mean's
-noise when lighting changes. A texel with no contributing ray keeps its moments or irradiance
+them up. After a scene or lighting edit, active visible probes use spare
+turns immediately, without waiting for measured inconsistency. For a short
+window their new observations can displace obsolete lighting and visibility
+rapidly (G-6, G-8, G-12). Scrolling alone preserves the retained probes'
+filtering. A texel with no contributing ray keeps its moments or irradiance
 estimator unchanged; on a probe's first turn an unobserved depth texel
 starts at the maximum distance and its square, an irradiance texel at zero.
 This departs from Wicked's zero blend (RD-2, #713): its denser rays and
@@ -433,9 +436,7 @@ unit of its diffuse colour, as 95e357f bounces it. The stage runs first
 after prepare ([Frame](frame-stages.md)). Each probe asks for rays as Wicked's
 allocation does: its most rays scaled by its inconsistency, a tenth of
 that outside the camera's frustum, in buckets of four and at least four;
-a probe not yet blended its most, as Wicked serves every probe on the
-first frame after a restart, and a probe that enters by a scroll
-likewise. Its most rays fall with the log2 of its distance from the
+a probe entering by a partial scroll asks for its most. Its most rays fall with the log2 of its distance from the
 camera in the least spacing, from the tier's most within one spacing to
 an eighth of it at 128, as Wicked's surfels' rays fall by their level
 (4323a33c `SURFEL_RAY_BOOST_MAX` to `_MIN`). A frame traces at most the
@@ -478,13 +479,13 @@ probes leave, so it lengthens no other probe's turns; neither Wicked nor
 RTXGI shortens periods (Wicked's inconsistency sets rays per turn, RTXGI
 leaves scheduling to the application), so this is SGL3D's own. Counted
 toward the stride, those turns doubled every probe's period on
-Hyperdrive's course from noise alone; taken from what is left, they keep
-a moved lamp answered as quickly (in the `dynamic_gi` example, 90% within
-about 100 frames at High, against about 160 without them and 50 tracing
-every probe every frame), and the noise threshold keeps a still scene's
-probes from them (#196). And where Wicked starts every probe of a
-restarted volume in one frame, a hitch on a large volume, probes not yet
-blended start at their most rays, the nearest the camera first (a
+Hyperdrive's course from noise alone (#196). After an edit the G-12
+window also lets visible probes use spare turns before inconsistency rises.
+On restart or a full scroll, share the cascade's available budget evenly
+up to each probe's distance cap if it permits both the farthest-probe
+density and at least 36 rays per probe
+(one classification set plus one light bucket, all rotated on the first
+turn). Otherwise unblended probes start at their most rays, nearest first (a
 histogram of their distances in the least spacing), with the budget the
 blended probes leave, at least half of it, all of it after a restart,
 leaving the shortened turns none while they wait; a probe not yet started

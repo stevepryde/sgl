@@ -205,6 +205,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             report["samples"] = json!(samples.iter().map(|s| json!({
                 "frame": s.frame, "rgb": s.rgb.to_array(), "exposure": s.exposure,
+                "wall_mean": s.wall_mean, "wall_deviation": s.wall_deviation,
                 "mirror_red": s.mirror_red, "receiver_mean": s.receiver_mean,
                 "min_visibility": s.least_visibility, "outside": s.outside, "surfaces": s.surfaces,
             })).collect::<Vec<_>>());

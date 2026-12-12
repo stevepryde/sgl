@@ -43,6 +43,7 @@ pub const CLOSE: u32 = 160;
 pub const FRAMES: u32 = 272;
 pub const LIGHT: [f32; 3] = [8., 4., 2.];
 pub const ALBEDO: f32 = 0.6;
+const PROP_SIZE: Vec3 = Vec3::new(0.6, 0.8, 0.6);
 
 pub fn settings() -> Settings {
     Settings {
@@ -268,7 +269,7 @@ impl<'a> Stage<'a> {
                 if route == Route::Demolition {
                     prop = Some(builder.slab(
                         Vec3::ZERO,
-                        Vec3::new(0.6, 0.8, 0.6),
+                        PROP_SIZE,
                         matte([0.2, 0.55, 0.7]),
                         Mobility::Moving,
                     ));

@@ -60,7 +60,8 @@ per camera image (targets, stages, and screen-space histories), and
    repeated positions keep the same probes even at half-spacing ties.
    Fit a box with `DynamicGiVolume::covering` and check placement with
    `Scene::dynamic_gi_coverage`. See the [lighting suite](../../examples/sgl-3d/LIGHTING.md)
-   for scripted game scenes and measurement.
+   for scripted game scenes and measurement. Probes respond to scene and
+   lighting edits within the selected quality's existing ray budget.
 3. **Compile ahead:** call `Renderer::compile(&device, &queue, &mut scene, &mut views)`
    during loading screens and run returned `CompileJob`s on worker threads
    (native) or immediately per frame (WebGPU async pipeline creation) until

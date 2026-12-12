@@ -305,7 +305,7 @@ fn starts_beside(
     (scene, input, settings): (&mut Scene, &FrameInput, &Settings),
     (starting, settled): (usize, usize),
 ) -> Vec<[u32; 2]> {
-    let mut turns = vec![0; 512];
+    let mut turns = vec![0; rays(gpu, renderer, settled).len()];
     let frames: Vec<(usize, [u32; 2])> = (0..PERIOD)
         .map(|frame| {
             render(gpu.0, gpu.1, renderer, scene, input, settings, 1);
@@ -332,7 +332,7 @@ fn starts_beside(
     contested
 }
 
-// Two volumes of 512 probes whose light has settled. Every probe of the
+// Two 1,000-probe volumes that cannot start in a single frame. Every probe of the
 // finer starts afresh, asking for several frames' budgets: each probe of
 // the coarser still takes its turn within the eight frames a settled probe
 // waits at most, and the finer traces more than its own half of the
@@ -345,7 +345,7 @@ fn no_cascade_starves_while_a_finer_one_starts() {
         return;
     };
     let gpu = (&device, &queue);
-    let [fine, coarse] = [1., 4.].map(|spacing| about(Vec3::ZERO, spacing, 8));
+    let [fine, coarse] = [1., 4.].map(|spacing| about(Vec3::ZERO, spacing, 10));
     let (mut scene, input) = open_scene(&device, &queue, &[fine, coarse]);
     let settings = settings(DynamicGiQuality::High);
     let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
@@ -362,7 +362,7 @@ fn no_cascade_starves_while_a_finer_one_starts() {
     settle(&mut renderer, &mut scene);
     // A whole lattice along x: every probe of the volume enters.
     let away = |volume: DynamicGiVolume| DynamicGiVolume {
-        origin: volume.origin + Vec3::X * volume.spacing * 8.,
+        origin: volume.origin + Vec3::X * volume.spacing * volume.probes[0] as f32,
         ..volume
     };
     scene
@@ -513,14 +513,15 @@ fn a_closed_furnace_holds_its_closed_form_across_cascades() {
 fn lit_cascades(device: &wgpu::Device, queue: &wgpu::Queue) -> (Scene, FrameInput) {
     let (mut scene, input) = two_lights(device, queue);
     let coarse = scene.dynamic_gi_volumes().next().unwrap();
-    let fine = about(Vec3::new(0., 0., 0.), 1., 5);
+    // Keep startup contested even with the shared first-frame allocation.
+    let fine = about(Vec3::ZERO, 1., 8);
     scene
         .set_dynamic_gi_volumes(device, &[fine, coarse])
         .unwrap();
     (scene, input)
 }
 
-/// `large_scene` with a finer volume of 512 probes about its camera.
+/// `large_scene` with a finer volume of 320 probes about its camera.
 fn large_cascades(device: &wgpu::Device, queue: &wgpu::Queue) -> (Scene, FrameInput) {
     let (mut scene, input) = large_scene(device, queue);
     let fine = DynamicGiVolume {

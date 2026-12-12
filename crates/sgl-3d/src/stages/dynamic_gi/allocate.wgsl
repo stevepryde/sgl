@@ -43,7 +43,8 @@
 //   choose, so its turns under a stride are among its turns under every
 //   shorter one and a stride that changes from frame to frame never skips
 //   them (Wicked has one period a surfel, so its phases need not nest).
-// - The budget replaces the restart's own (#152): probes not yet blended
+// - A small grid can seed all probes together (G-1). Otherwise the
+//   budget replaces the restart's own (#152): probes not yet blended
 //   start, the nearest the camera first (`rank` and `threshold` choose
 //   them), at the most rays with what the blended probes leave, which is at
 //   least half the budget, and all of it after a restart; a probe not yet
@@ -317,7 +318,18 @@ fn rank(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroups) gro
  let lattice=ddgi_probe_lattice(ddgi_probe_coord(probe_index,volume.probes),volume.probes,volume.scroll);
  let spacings=ddgi_spacings_away(ddgi_probe_position_rest(lattice,volume.origin,volume.spacing));
  if !probe.blended {
-  let starting=ddgi_most_rays(spacings);
+  var starting=ddgi_most_rays(spacings);
+  // Seed every cell together on a cold start or a teleport if the
+  // budget can cover a full classification set plus a light bucket
+  // per cell. Never seed below the tier's farthest-probe density:
+  // sparse seeds miss thin emitters even after many later updates.
+  if volume.frame==0u || any(vec3<u32>(abs(volume.scrolled))>=volume.probes) {
+   let share=ddgi_budget()/max(volume.probe_count,1u);
+   let minimum=max(DDGI_FIXED_RAYS+DDGI_RAY_BUCKET_COUNT,u32(f32(volume.max_rays)*DDGI_FARTHEST_RAYS));
+   if share>=minimum {
+    starting=min(starting,share/DDGI_RAY_BUCKET_COUNT*DDGI_RAY_BUCKET_COUNT);
+   }
+  }
   let bin=ramp_bin(spacings);
   ray_counts[probe_index]=starting|(bin<<16u);
   atomicAdd(&allocation.bins[bin],starting);
@@ -326,13 +338,27 @@ fn rank(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroups) gro
   return;
  }
  let position=ddgi_probe_position(lattice,volume.origin,volume.spacing,probe.offset);
+ let period=ddgi_period(spacings);
  var inconsistency=0.;
  var request=DDGI_RAY_BUCKET_COUNT;
  if ddgi_probe_active(probe) && (probe.surfaced || ddgi_near_moving(position)) {
-  inconsistency=ddgi_inconsistency(probe_index);
-  request=ddgi_request(inconsistency,position,spacings);
+  // Use spare turns immediately after edits, before the old estimator
+  // detects a change. Scale the request to the budget available over
+  // a regular turn, retaining the normal request in crowded volumes.
+  let share=ddgi_budget()*period/max(volume.probe_count,1u);
+  if volume.edit_frames!=0u && share>=DDGI_FIXED_RAYS &&
+     camera_frustum_intersects(position,max(volume.spacing.x,max(volume.spacing.y,volume.spacing.z))*2.) {
+   let most=ddgi_most_rays(spacings);
+   request=min(most,share/DDGI_RAY_BUCKET_COUNT*DDGI_RAY_BUCKET_COUNT);
+   if request<most {
+    request=max(request,ddgi_request(ddgi_inconsistency(probe_index),position,spacings));
+   }
+   inconsistency=1.;
+  } else {
+   inconsistency=ddgi_inconsistency(probe_index);
+   request=ddgi_request(inconsistency,position,spacings);
+  }
  }
- let period=ddgi_period(spacings);
  let shortened=ddgi_shortened_period(period,inconsistency,request);
  ray_counts[probe_index]=request|(period<<16u)|(shortened<<24u);
  let fixed_rays=ddgi_turn_fixed_rays(probe);

@@ -9,6 +9,9 @@ pub struct Sample {
     pub mirror_red: f32,
     pub least_visibility: f32,
     pub receiver_mean: f32,
+    /// Red relative to the unobstructed panel at each interior wall point.
+    pub wall_mean: f32,
+    pub wall_deviation: f32,
     pub outside: usize,
     pub surfaces: usize,
 }
@@ -59,6 +62,14 @@ impl Stage<'_> {
         let mut mirror_count = 0;
         let mut receiver_total = 0.;
         let mut receiver_pixels = 0;
+        let mut wall_samples = 0.;
+        let mut wall_light = 0.;
+        let mut residual = 0.;
+        let mut squares = 0.;
+        let blocker = self
+            .prop
+            .filter(|_| (OPEN..CLOSE).contains(&frame))
+            .map(|id| self.scene.instance(id).unwrap().pose.w_axis.truncate());
         let word = |source: &[u8], offset| {
             u32::from_le_bytes(source[offset..offset + 4].try_into().unwrap())
         };
@@ -88,6 +99,30 @@ impl Stage<'_> {
                 mirror_count += 1;
             }
             if id == receiver {
+                // This entire wall faces the new emitter. A neutral tile
+                // away from the centre exposes an unseeded patch of probes.
+                if self.route == Route::Streaming
+                    && ((frame == 0 && color.x <= color.z)
+                        || (frame == CLOSE && color.z <= color.x))
+                {
+                    return Err(format!(
+                        "Streaming frame {frame} unlit wall at {world:?}: {color:?}"
+                    ));
+                }
+                // Keep half a metre clear of contact occlusion at the edges.
+                if matches!(self.route, Route::Door | Route::Demolition)
+                    && world.y.abs() < 1.
+                    && world.z.abs() < 1.5
+                {
+                    let value = f64::from(color.x) / open_wall_red(world);
+                    // Measure response everywhere. For spatial variation
+                    // subtract the physical shadow as well as panel falloff.
+                    let error = value - blocker.map_or(1., |center| visible_share(world, center));
+                    wall_samples += 1.;
+                    wall_light += value;
+                    residual += error;
+                    squares += error * error;
+                }
                 receiver_total += color.y;
                 receiver_pixels += 1;
                 if (xy - focus).abs().max_element() <= height as f32 / 32. {
@@ -101,6 +136,7 @@ impl Stage<'_> {
             }
         }
         if count == 0
+            || (matches!(self.route, Route::Door | Route::Demolition) && wall_samples == 0.)
             || !exposure.is_finite()
             || exposure <= 0.
             || self.scene.dynamic_gi_coverage(self.point).is_none()
@@ -112,7 +148,10 @@ impl Stage<'_> {
                 self.scene.dynamic_gi_coverage(self.point)
             ));
         }
+        let n = f64::max(wall_samples, 1.);
         Ok(Sample {
+            wall_mean: (wall_light / n) as f32,
+            wall_deviation: (squares / n - (residual / n).powi(2)).max(0.).sqrt() as f32,
             frame,
             rgb: sum / count as f32,
             exposure,
@@ -123,6 +162,65 @@ impl Stage<'_> {
             receiver_mean: receiver_total / receiver_pixels as f32,
         })
     }
+}
+
+// Fraction of direct panel irradiance visible around the moving box.
+// Clip each segment to its x slab, then intersect the remaining segment
+// with y and z. Parallel surfaces give a cos²/r² weight proportional to
+// 1/r⁴. Each midpoint represents a 12.5 cm by 20 cm patch of the panel.
+fn visible_share(point: Vec3, center: Vec3) -> f64 {
+    let lo = (center - PROP_SIZE * 0.5).as_dvec3();
+    let hi = (center + PROP_SIZE * 0.5).as_dvec3();
+    let p = point.as_dvec3();
+    let near = (p.x - hi.x) / 5.;
+    let far = (p.x - lo.x) / 5.;
+    if p.y + (-1. - p.y) * far > hi.y {
+        return 1.;
+    }
+    let mut total = 0.;
+    let mut visible = 0.;
+    for i in 0..16 {
+        let dy = (i as f64 + 0.5) / 8. - 1. - p.y;
+        for j in 0..16 {
+            let dz = (j as f64 + 0.5) / 5. - 1.6 - p.z;
+            let weight = 1. / (25. + dy * dy + dz * dz).powi(2);
+            total += weight;
+            let mut enter = near;
+            let mut exit = far;
+            for (origin, delta, min, max) in [(p.y, dy, lo.y, hi.y), (p.z, dz, lo.z, hi.z)] {
+                if delta == 0. {
+                    if origin < min || origin > max {
+                        exit = -1.;
+                    }
+                } else {
+                    let a = (min - origin) / delta;
+                    let b = (max - origin) / delta;
+                    enter = enter.max(a.min(b));
+                    exit = exit.min(a.max(b));
+                }
+            }
+            if enter > exit {
+                visible += weight;
+            }
+        }
+    }
+    visible / total
+}
+
+// Differential surface to parallel rectangle form factor. Integrate
+// cos(theta)^2 / (pi r^2) over the panel by inclusion-exclusion, so
+// natural falloff toward corners doesn't count as uneven lighting.
+fn open_wall_red(point: Vec3) -> f64 {
+    let corner = |y: f64, z: f64| {
+        let a = (25. + y * y).sqrt();
+        let b = (25. + z * z).sqrt();
+        y / a * (z / a).atan() + z / b * (y / b).atan()
+    };
+    let y = f64::from(point.y);
+    let z = f64::from(point.z);
+    let integral = corner(1. - y, 1.6 - z) - corner(-1. - y, 1.6 - z) - corner(1. - y, -1.6 - z)
+        + corner(-1. - y, -1.6 - z);
+    f64::from(LIGHT[0] * ALBEDO) * integral / std::f64::consts::TAU
 }
 
 // Offline cosine-weighted ray trace. Uniform area on a disk projects to
@@ -175,15 +273,15 @@ pub fn checkpoint(frame: u32) -> bool {
         0 | 1
             | 2
             | 47
+            | 48..=54
             | 64
+            | 70
             | 96
             | 128
             | 136
             | 143
             | 159
-            | 160
-            | 161
-            | 162
+            | 160..=166
             | 168
             | 176
             | 208
@@ -218,15 +316,31 @@ pub fn validate(route: Route, samples: &[Sample]) -> Result<(), String> {
             if ratio.min_element() <= 0.5 || ratio.max_element() >= 2. {
                 return fail(&format!("open room outside one stop of {truth:?}"));
             }
-            // Initial isolation and 90% recovery within the 112-frame
-            // observation window (GI scheduling, moved-light response).
-            if before.rgb.max_element() > truth.x * 0.01
-                || after.rgb.max_element() > lit.rgb.x * 0.1
+            // Allow 100 ms at 60 Hz after the aperture fully opens or
+            // closes. The moving door takes 16 frames to open.
+            let opened = if route == Route::Door { 64 } else { OPEN };
+            let early = at(opened + 6);
+            if at(opened).wall_mean <= 0. || early.wall_mean < 0.9 * lit.wall_mean {
+                return fail(&format!("slow response to opening at {early:?}"));
+            }
+            // Normalise against the panel's spatial falloff. Even if
+            // the centre looks correct, a dark patch raises the spread.
+            for s in samples
+                .iter()
+                .filter(|s| (opened + 6..=143).contains(&s.frame))
+            {
+                if s.wall_deviation > 0.2 * s.wall_mean {
+                    return fail(&format!("uneven open wall at {s:?}"));
+                }
+            }
+            if before.rgb.max_element() > truth.x * 0.01 || after.rgb.max_element() > truth.x * 0.01
             {
                 return fail("light through closed divider");
             }
-            if at(96).rgb.x <= before.rgb.x || at(208).rgb.x >= lit.rgb.x {
-                return fail("no response to an edit within 48 frames");
+            for s in samples.iter().filter(|s| s.frame >= CLOSE + 6) {
+                if s.wall_mean > lit.wall_mean * 0.1 || s.rgb.x > lit.rgb.x * 0.1 {
+                    return fail(&format!("slow response to closing at {s:?}"));
+                }
             }
             for sample in samples.iter().filter(|s| (128..=143).contains(&s.frame)) {
                 if (sample.rgb.x - lit.rgb.x).abs() > lit.rgb.x * 0.1 {
@@ -249,8 +363,7 @@ pub fn validate(route: Route, samples: &[Sample]) -> Result<(), String> {
             }
         }
         Route::Streaming => {
-            // During startup only the neutral fill may be visible. Once
-            // teleported, all non-neutral incident light comes from blue.
+            // After the teleport all coloured light comes from blue.
             for sample in samples {
                 if sample.rgb.min_element() <= 0.
                     || (sample.frame >= CLOSE && sample.rgb.x > sample.rgb.z)
@@ -258,8 +371,9 @@ pub fn validate(route: Route, samples: &[Sample]) -> Result<(), String> {
                     return fail(&format!("blackout or stale red lighting at {sample:?}"));
                 }
             }
-            if before.rgb.x <= 2. * before.rgb.z
-                || at(176).rgb.z <= 2. * at(176).rgb.x
+            if at(0).rgb.x <= 2. * at(0).rgb.z
+                || before.rgb.x <= 2. * before.rgb.z
+                || at(CLOSE).rgb.z <= 2. * at(CLOSE).rgb.x
                 || after.rgb.z <= 2. * after.rgb.x
                 || after.receiver_mean <= 0.
             {

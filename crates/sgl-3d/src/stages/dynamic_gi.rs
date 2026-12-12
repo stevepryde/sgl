@@ -414,10 +414,10 @@ impl DynamicGi {
             ctx,
             (lit, form),
         );
-        let inputs = Inputs::of(ctx, max_rays);
+        let mut inputs = Inputs::of(ctx, max_rays);
         // A stack made for this frame restarts every cascade's convergence:
         // one that starts or leaves changes the light the others' hits take.
-        let changes = inputs.changes(match fresh {
+        let changes = inputs.advance(match fresh {
             None => stack.inputs.as_ref(),
             Some(_) => None,
         });
@@ -459,7 +459,7 @@ impl DynamicGi {
                     budget: budget_part(max_rays, cascade, count),
                     moving_count: moving.bounds.len() as u32,
                     changed: u32::from(changes.any()),
-                    padding_changed: 0,
+                    edit_frames: inputs.edit_frames,
                     scroll,
                     cascade: cascade as u32,
                     scrolled: scrolled.to_array(),

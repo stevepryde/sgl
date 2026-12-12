@@ -27,8 +27,7 @@ pub(super) struct VolumeUniform {
     pub budget: u32,
     pub moving_count: u32,
     pub changed: u32,
-    /// WGSL aligns each `vec3` to 16 bytes.
-    pub padding_changed: u32,
+    pub edit_frames: u32,
     pub scroll: [u32; 3],
     pub cascade: u32,
     pub scrolled: [i32; 3],
@@ -122,6 +121,7 @@ pub(super) const STRIDES: u32 = 7;
 /// The fixed directions that classify a probe, all of which it traces on
 /// its second turn (`DDGI_FIXED_RAYS`).
 const FIXED_RAYS: u32 = 32;
+pub(super) const FIXED_CYCLE: u32 = FIXED_RAYS / crate::shading::dynamic_gi::FIXED_RAYS_PER_FRAME;
 /// A probe traces its other rays in buckets of this many
 /// (`DDGI_RAY_BUCKET_COUNT`).
 const RAY_BUCKET_COUNT: u32 = 4;
@@ -200,6 +200,7 @@ pub(super) fn mirrors() -> Vec<crate::shading::layout_tests::Mirror> {
                 budget,
                 moving_count,
                 changed,
+                edit_frames,
                 scroll,
                 cascade,
                 scrolled,

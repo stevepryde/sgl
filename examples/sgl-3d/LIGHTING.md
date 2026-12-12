@@ -55,11 +55,21 @@ Only the tunnel intentionally extends past the camera's covered region.
 
 | Scene | Independent signal |
 | --- | --- |
-| Door | A CPU ray integral predicts the colour reflected from a rectangular emitter. Initially closed leakage must stay under 1% of open red. Open RGB must be within one stop per channel, with at most 10% red drift over the late open samples. |
-| Demolition | Remove and rebuild a static wall while a prop moves. Both room tests require a response within 48 frames of the edit and at least 90% decay by the end of the 112 closed frames. |
+| Door | A CPU ray integral predicts the colour reflected from a rectangular emitter. Closed leakage must settle below 1% of open red. Open RGB must be within one stop per channel, with at most 10% red drift over the late open samples. |
+| Demolition | Remove and rebuild a static wall while a prop moves. Both rooms must start responding on opening and reach 90% of the late open wall mean within six frames of full opening. At most 10% of the light may remain six frames after closure. |
 | Floors | The dark storey must receive at most 1% of the unobstructed direct red signal. Native controls move the lattice relative to slabs 1–25 cm thick, then remove each slab to prove the lower floor can receive light. |
 | Tunnel | The road brightens as it leaves the roof shadow and exposure falls. Separate controls compare direct light with the Lambertian prediction and isolate the metallic reflection with the sun disabled. |
-| Streaming | Follow two grids, unload a red room, shift the origin by 32,768 m and load a blue room at frame 160. Neutral fill keeps the wall visible during probe startup. Red must disappear immediately and blue must dominate within 16 frames. |
+| Streaming | Follow two grids, unload a red room, shift the origin by 32,768 m and load a blue room at frame 160. The correct colour must reach the wall on the first frame of each room. |
+
+For the two reference rooms, `wall_mean` and `wall_deviation` measure red
+light across the wall interior, leaving half a metre clear of its edges.
+Divide each sample by the exact parallel rectangle form factor times
+albedo and emitted red radiance. A uniform response to the unobstructed
+panel gives a ratio of one. For spatial error, subtract the visible fraction
+of the panel at each point. The demolition scene calculates this by tracing
+16×16 weighted segments against the box. The standard deviation of the
+remaining error must stay below 20% of the measured mean after opening.
+This catches patches even when the centre is correct.
 
 The room reference projects uniform disk samples onto a cosine-weighted
 hemisphere. Rays intersect the full door thickness and emitter in double

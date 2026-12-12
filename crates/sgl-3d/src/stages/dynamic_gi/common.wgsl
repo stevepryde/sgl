@@ -72,6 +72,8 @@ struct DdgiVolume {
  // that ran them: the scene's content, the frame's lights and environment,
  // the cascades' placements or the rays a probe may trace.
  changed:u32,
+ // Submitted frames left in the lighting edit window (G-12).
+ edit_frames:u32,
  // Where the probes are stored (ddgi_probe_stored).
  scroll:vec3<u32>,
  // Its place among the frame's cascades: its layer of the probe texture,
@@ -321,19 +323,34 @@ const DDGI_INCONSISTENCY_NOISE:f32=.2;
 // Wicked's MultiscaleMeanEstimator: the texel's mean follows its samples
 // `y` quickly where they are inconsistent with it and slowly where they
 // agree, with fireflies suppressed.
-fn multiscale_mean_estimator(y_in:vec3<f32>,data:ptr<function,DdgiVariance>,short_window_blend:f32) {
+fn multiscale_mean_estimator(y_in:vec3<f32>,data:ptr<function,DdgiVariance>,confidence:f32,contributors:f32) {
  var y=y_in;
  var mean=(*data).mean;
  var short_mean=(*data).short_mean;
  var vbbr=(*data).vbbr;
  var variance=(*data).variance;
  var inconsistency=(*data).inconsistency;
+ // Large departures after an edit lower hysteresis (RTXGI practice).
+ // Measure RGB distance so a colour swap counts too. At full
+ // confidence replace three quarters for a complete lighting change.
+ var reaction=0.;
+ if confidence>0. {
+  let change=length(y-mean)/max(max(length(y),length(mean)),1e-5);
+  // Broad illumination has many independent hits. Follow even a
+  // partial step there, but retain smoothing for tiny emitters.
+  let broad=smoothstep(f32(DDGI_RAY_BUCKET_COUNT),f32(DDGI_FIXED_RAYS),contributors);
+  reaction=confidence*mix(smoothstep(DDGI_INCONSISTENCY_NOISE,1.,change),smoothstep(0.,.5,change),broad);
+ }
+ let response=mix(DDGI_BLEND_SPEED*confidence,.75,reaction);
+ let short_window_blend=max(DDGI_BLEND_SPEED,response);
  // Suppress fireflies.
  {
   let dev=sqrt(max(vec3(1e-5),variance));
   let high_threshold=.1+short_mean+dev*8.;
   let overflow=max(vec3(0.),y-high_threshold);
-  y-=overflow;
+  // A single bright sample is still a possible firefly. Only remove
+  // the cap as independent contributions corroborate it.
+  y-=overflow*(1.-reaction*saturate(contributors-1.));
  }
  let delta=y-short_mean;
  short_mean=mix(short_mean,y,short_window_blend);
@@ -354,7 +371,7 @@ fn multiscale_mean_estimator(y_in:vec3<f32>,data:ptr<function,DdgiVariance>,shor
  // a large change can stall. An EMA of weight a has variance a/(2-a)
  // times the sample variance. Use AO-11's two-to-three sigma transition
  // to catch up to the filtered signal, never a single raw ray.
- let filtered=mix(mean,y,saturate(catch_up_blend));
+ let filtered=mix(mean,y,max(saturate(catch_up_blend),vec3(response)));
  let departure=saturate(relative_diff*sqrt((2.-short_window_blend)/short_window_blend)-2.);
  let lagging=(filtered-short_mean)*short_diff>vec3(0.);
  mean=select(filtered,mix(filtered,short_mean,departure),lagging);

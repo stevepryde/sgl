@@ -18,6 +18,8 @@ pub(super) struct Inputs {
     environment: (crate::FrameEnvironment, u64),
     max_rays: u32,
     local_lights: bool,
+    /// Remaining frames of faster updates, committed with the probes.
+    pub edit_frames: u32,
 }
 
 /// Which of what the probes' light follows changed since the last frame
@@ -88,19 +90,20 @@ impl Inputs {
             environment: (ctx.input.environment, ctx.environment_revision),
             max_rays,
             local_lights: ctx.effective.local_lights,
+            edit_frames: 0,
         }
     }
 
-    /// What differs from `committed`, the last frame's, or a restart where
-    /// there is none.
-    pub fn changes(&self, committed: Option<&Self>) -> DynamicGiChanges {
+    /// Compare against the last submitted frame and advance the edit
+    /// window. Fresh volumes already seed directly from the current scene.
+    pub fn advance(&mut self, committed: Option<&Self>) -> DynamicGiChanges {
         let Some(committed) = committed else {
             return DynamicGiChanges {
                 restarted: true,
                 ..DynamicGiChanges::default()
             };
         };
-        DynamicGiChanges {
+        let changes = DynamicGiChanges {
             restarted: false,
             scene_edits: self.edits != committed.edits
                 || self.deformation_edits != committed.deformation_edits,
@@ -108,6 +111,19 @@ impl Inputs {
             environment: self.environment != committed.environment,
             quality: self.max_rays != committed.max_rays,
             local_lights: self.local_lights != committed.local_lights,
-        }
+        };
+        // A scroll wakes convergence but retains the lighting of shared cells.
+        let edited_frame = changes.frame && {
+            let mut previous = committed.frame;
+            previous.dynamic_gi_cascades = self.frame.dynamic_gi_cascades;
+            bytemuck::bytes_of(&self.frame) != bytemuck::bytes_of(&previous)
+        };
+        self.edit_frames =
+            if changes.scene_edits || changes.environment || changes.local_lights || edited_frame {
+                super::buffers::FIXED_CYCLE
+            } else {
+                committed.edit_frames.saturating_sub(1)
+            };
+        changes
     }
 }

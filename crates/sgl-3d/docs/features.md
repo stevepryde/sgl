@@ -510,8 +510,9 @@ them through unrefracted. A probe captured on an
   unlit, dormant, or inactive), and the probes record directional sky visibility
   evaluated along each surface's reflection lobe to darken the sky's share of
   unresolved environment specular in shade and enclosed spaces without
-  bleeding below-deck probes onto thin elevated roads. A new volume
-  starts its probes over a few frames, nearest the camera first; one given
+  bleeding below-deck probes onto thin elevated roads. On startup or
+  teleport, a grid that fits the initial ray budget lights all its cells
+  together. Larger grids start nearest the camera first. A volume given
   again at another origin scrolls by whole spacings to the nearest points of
   its lattice, keeping the probes that stay, and its fade to the next volume
   follows the origin given, so it follows a camera without a step. Give the
@@ -525,9 +526,10 @@ them through unrefracted. A probe captured on an
   unobserved texels' light and depth history; fresh depth texels start open, and
   single-sided back faces block sky visibility without darkening active probes'
   radiance.
-  A converged volume pauses until something it sees changes. If the recent
-  mean departs from accumulated lighting beyond ray noise, probes catch
-  up to that recent mean as a room darkens or brightens. After an edit,
+  A converged volume pauses until something it sees changes. After a
+  lighting or geometry edit, visible probes use spare rays immediately
+  and give large changes more weight. Response still depends on coverage,
+  the ray budget and how often probes see the changing light. After an edit,
   even distant dormant probes get time to detect newly arrived surfaces
   before the volume pauses again. A glowing fixture that a scene light
   stands for keeps its own light out of the probes

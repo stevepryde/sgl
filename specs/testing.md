@@ -112,8 +112,10 @@ The lighting suite shares deterministic geometry and frame scripts with the
 `lighting` example and WebGPU. Compare linear radiance on known receivers
 against independent CPU ray intersections, including occlusion, before
 tone mapping. Separate light transport, contact occlusion, direct shadows
-and reflections with matched feature controls. Record transitions as well
-as endpoints. Time the same routes without diagnostic readbacks, comparing
+and reflections with matched feature controls. Measure wall-wide response
+and spatial variation during edits. At High in the small reference rooms
+target 90% removal of old light within 100 ms at 60 Hz, including the
+one-frame rebuild. Time the same routes without diagnostic readbacks, comparing
 like devices and settings only. A missing optional hardware path is not a
 measurement of that path.
 

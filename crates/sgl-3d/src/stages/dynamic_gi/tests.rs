@@ -1876,6 +1876,59 @@ fn floor_scene(
     (scene, input, (instance, state))
 }
 
+// Geometry stays still. Only the sun can illuminate this floor. A channel
+// switch must replace the reflected light, and dimming a diffuse source
+// must scale the bounce even though the surface remains visible.
+#[test]
+fn reflected_light_tracks_a_colour_switch_dimming_and_blackout() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let (mut scene, mut input, _) = floor_scene(&device, &queue);
+    input.environment = crate::FrameEnvironment::default();
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    let queries = [-2., 0., 2.].map(|z| (Vec3::new(-2., -2., z), Vec3::NEG_Y));
+    let mut bounce = |colour, strength, frames| {
+        let sun = input.directional_lights[0].as_mut().unwrap();
+        sun.color = colour;
+        sun.illuminance = strength;
+        render(
+            &device,
+            &queue,
+            &mut renderer,
+            &mut scene,
+            &input,
+            &settings,
+            frames,
+        );
+        let readings = irradiance_seen(
+            &device,
+            &queue,
+            &renderer,
+            &along(&queries),
+            Receiver::Static,
+        );
+        readings.iter().map(|v| Vec3::from_slice(v)).sum::<Vec3>() / readings.len() as f32
+    };
+    let red = bounce([1., 0., 0.], 12., 48);
+    let blue = bounce([0., 0., 1.], 12., 6);
+    let half = bounce([0., 0., 1.], 6., 6);
+    let dark = bounce([0., 0., 1.], 0., 6);
+    assert!(
+        red.x > 0. && blue.x < red.x * 0.1 && (blue.z - red.x).abs() < red.x * 0.1,
+        "colour switch {red:?} -> {blue:?}"
+    );
+    assert!(
+        (half.z - blue.z * 0.5).abs() < blue.z * 0.1,
+        "dimming {blue:?} -> {half:?}"
+    );
+    assert!(
+        dark.max_element() < half.z * 0.1,
+        "blackout {half:?} -> {dark:?}"
+    );
+}
+
 /// An edit to a scene or its frame.
 type Edit<'a> = dyn Fn(&mut Scene, &mut FrameInput) + 'a;
 

@@ -34,7 +34,8 @@
 // denser ray sets, but that erodes the sparse probe's visibility here.
 // Added (D-59): each irradiance texel's sky visibility, the share of its
 // rays that met nothing by the weights its irradiance takes, in the texel's
-// alpha, blended at the depth maps' rate from the estimator's spare half; a
+// alpha, normally blended at the depth maps' rate from the estimator's
+// spare half. Both maps adapt to observed changes during edits (G-8). A
 // probe's first blend takes its turn's share whole, and a texel no ray
 // contributes to keeps what it holds, 1 on a first blend.
 // Added: the scroll pass, which clears the planes
@@ -283,6 +284,8 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
  var total_weight=0.;
  // The weight of the rays that met nothing.
  var sky_weight=0.;
+ var peak=0.;
+ let confidence=select(0.,saturate(f32(ray_count)/f32(DDGI_FIXED_RAYS)),volume.edit_frames!=0u);
  var remaining_rays=ray_count;
  var offset=0u;
  while remaining_rays>0u {
@@ -299,6 +302,9 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
     if weight>DDGI_WEIGHT_EPSILON {
      if !ray.backface {
       result+=ray.radiance*weight;
+      if volume.edit_frames!=0u {
+       peak=max(peak,dot(ray.radiance,ddgi_luminance_weights())*weight);
+      }
       irradiance_weight+=weight;
      }
      total_weight+=weight;
@@ -322,14 +328,19 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
   var previous_mean=data.mean;
   if total_weight>DDGI_WEIGHT_EPSILON {
    let sky=sky_weight/max(total_weight,DDGI_WEIGHT_EPSILON);
-   data.sky_visibility=select(sky,mix(data.sky_visibility,sky,DDGI_DEPTH_BLEND),had_light);
+   let gain=max(DDGI_DEPTH_BLEND,confidence*abs(sky-data.sky_visibility));
+   data.sky_visibility=select(sky,mix(data.sky_visibility,sky,gain),had_light);
   }
   if irradiance_weight>DDGI_WEIGHT_EPSILON {
    if !had_light || data.vbbr<=0. {
     data=DdgiVariance(result,result,1.,vec3(0.),1.,data.sky_visibility);
     previous_mean=result;
    } else {
-    multiscale_mean_estimator(result,&data,DDGI_BLEND_SPEED);
+    let energy=dot(result,ddgi_luminance_weights())*irradiance_weight;
+    // Total divided by the largest single contribution is a lower
+    // bound on how many rays supplied this light.
+    let contributors=energy/max(peak,1e-5);
+    multiscale_mean_estimator(result,&data,confidence,contributors);
    }
   }
   ddgi_store_variance(index,data);
@@ -521,7 +532,10 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
  let history=probe_index*DDGI_DEPTH_RESOLUTION*DDGI_DEPTH_RESOLUTION+thread.x+thread.y*DDGI_DEPTH_RESOLUTION;
  if total_weight>DDGI_WEIGHT_EPSILON {
   if had_light {
-   result=mix(unpack2x16float(depth_history[history]),result,DDGI_DEPTH_BLEND);
+   let previous=unpack2x16float(depth_history[history]);
+   let shift=abs(previous.x-result.x)*depth_unit/max_distance;
+   let gain=select(DDGI_DEPTH_BLEND,max(DDGI_DEPTH_BLEND,saturate(shift)),volume.edit_frames!=0u);
+   result=mix(previous,result,gain);
   }
  } else if probe.blended {
   result=unpack2x16float(depth_history[history]);

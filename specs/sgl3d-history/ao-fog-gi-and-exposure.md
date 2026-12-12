@@ -405,8 +405,10 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
 - **Rule.** When the scene's identity differs from the committed probes', the stage starts fresh
   probes for every volume, all unblended, which light nothing until traced; when an installed
   volume's lattice generation is none of the committed ones, that volume's probes start so and the
-  other volumes keep theirs, in whichever place of the stack they now are. Unblended probes start
-  nearest the camera first within the ray budget.
+  other volumes keep theirs, in whichever place of the stack they now are. On a restart
+  or full scroll, start all probes together if the budget allows at least 36 rays per
+  probe and the tier's farthest-probe density before applying the distance cap.
+  Otherwise start nearest the camera first.
 - **Raised by.** Scene switches; a new lattice (G-2).
 - **Stays triggered while.** As G-2.
 - **Source.** SGL3D's own, after RTXGI's scrolling volume (practice only). Code:
@@ -495,13 +497,20 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   and the reduction at 0.1 per turn. As in AO-11, from two to three standard
   deviations of the short mean, progressively replace lagging history with
   the short mean. This keeps the long mean moving even if the blend reduction
-  reaches its minimum as a room goes dark. A sudden bright change is first held down by the cap.
+  reaches its minimum as a room goes dark. During G-12's edit window, substantial
+  RGB changes shorten both histories together. The new sample's minimum
+  weight rises to 0.75 for complete replacement with 32 or more rays.
+  Total weighted luminance divided by the strongest contribution bounds
+  the number of hits from below. Multiple supporting rays can lift the
+  old brightness cap and speed up partial intensity changes.
 - **Raised by.** Lighting changes and ray noise.
 - **Stays triggered while.** Not a rejection; far probes follow slower because they take turns less often (G-12).
 - **Source.** Wicked Engine `ddgi_updateCS.hlsl` (`MultiscaleMeanEstimator`) with SGL's
-  catch-up bound using the fast mean variance from AO-11. Code:
+  catch-up bound using the fast mean variance from AO-11 and edit response
+  inspired by RTXGI `ProbeBlendingCS.hlsl` (practice only, D-201). Code:
   `src/stages/dynamic_gi/common.wgsl` (`multiscale_mean_estimator`).
-- **Guard.** `sliding_door` and `demolition_and_rebuild` in `scenario_lighting`,
+- **Guard.** `reflected_light_tracks_a_colour_switch_dimming_and_blackout`,
+  `sliding_door` and `demolition_and_rebuild` in `scenario_lighting`,
   `the_bounce_carries_light_between_the_walls_damped` and `scenario_dynamic_gi_emitters`.
 - **Status.** Rule.
 
@@ -515,10 +524,13 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
 - **Guard.** `four_ray_updates_keep_unobserved_depth_and_irradiance_history` (`src/stages/dynamic_gi/update_tests.rs`).
 - **Status.** Rule.
 
-#### G-8 Fixed depth, sky visibility and relocation blends
+#### G-8 Depth, sky visibility and relocation blends
 
-- **Rule.** Depth moments and the sky visibility blend at 0.02 a turn after the first active seed (G-5),
-  and the probe offset moves by `4 / max(ray_count, 16)` of the turn's pushes on its first turn
+- **Rule.** Depth moments and sky visibility normally blend at 0.02 a turn after the first active seed (G-5).
+  During G-12's edit window raise the depth weight to at least the change in mean
+  distance divided by maximum distance. Raise sky weight to at least the absolute
+  change in open fraction scaled by the observed ray count up to 32 rays.
+  The probe offset moves by `4 / max(ray_count, 16)` of the turn's pushes on its first turn
   (`!probe.blended`, stepping full `DDGI_KEEP_DISTANCE` off a coplanar plane without overshooting reach)
   and blends toward the turn's pushes at 0.01 a turn thereafter, clamped to half a spacing; none has a
   rejection. Each ray whose depth, less 0.01, is under 0.1 of the volume's longest ray distance (0.15
@@ -530,11 +542,10 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   front-face hits at 0 as hits to the depth map, sky visibility, relocation and class (G-9) alike
   ([D-197](../decisions.md)).
 - **Raised by.** Every turn.
-- **Stays triggered while.** Not a rejection: geometry changes reach the depth maps and the sky
-  visibility over about 50 turns.
+- **Stays triggered while.** During the edit window, only for observed directions.
 - **Source.** Wicked Engine `ddgi_updateCS.hlsl` and, for a back face's 0.9, `ddgi_raytraceCS.hlsl`,
   modified on the first turn's ray-count-normalized relocation step and coplanar outgoing backface skip
-  ([D-197](../decisions.md)); the sky visibility is SGL3D's own, at the depth blend's rate ([D-59](../decisions.md)).
+  ([D-197](../decisions.md)). Sky visibility and the edit response are SGL3D's own (D-59, D-201).
   Code: `src/stages/dynamic_gi/trace.wgsl` (`ddgi_trace_ray`), `src/stages/dynamic_gi/update.wgsl`
   (`update_irradiance`, `update_depth`), `src/stages/dynamic_gi/common.wgsl` (`ddgi_ray_keep_depth`, `ddgi_ray_hit`).
 - **Guard.** `four_ray_updates_keep_unobserved_depth_and_irradiance_history`
@@ -608,7 +619,10 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   budget still holds less than its probes ask (the boundary bin's starting probes, the shortened
   turns' spare, or the turns at the longest stride), the probes that trace are those whose claims fit
   in a claim order fixed by the frame alone ([D-85](../decisions.md)), so the same frames update the same
-  probes on every run.
+  probes on every run. For one fixed-ray cycle (eight submitted frames)
+  after a scene, light or environment edit, visible active surfaces request
+  denser sampling and extra turns from the spare pool. Scrolling alone
+  or changing the quality does not start this window.
 - **Raised by.** Distance and the ray budget.
 - **Stays triggered while.** Not a rejection: far probes answer a lighting change later.
 - **Source.** Wicked Engine surfel GI ray budget and periods, modified (Wicked reserves rays by

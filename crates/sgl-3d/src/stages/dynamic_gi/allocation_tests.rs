@@ -143,7 +143,7 @@ fn allocate_from(
                 budget: budget(MOST_RAYS),
                 moving_count: 0,
                 changed: 1,
-                padding_changed: 0,
+                edit_frames: 0,
                 scroll: [0; 3],
                 cascade: 0,
                 scrolled: [0; 3],
