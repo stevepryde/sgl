@@ -413,7 +413,9 @@ per-texel multiscale mean estimator, depth blend and probe relocation keep
 them up. After a scene or lighting edit, active visible probes use spare
 turns immediately, without waiting for measured inconsistency. For a short
 window their new observations can displace obsolete lighting and visibility
-rapidly (G-6, G-8, G-12). Scrolling alone preserves the retained probes'
+rapidly (G-6, G-8, G-12). When only a few rays carry the light, partial
+changes need agreement with the recent trend before acceleration.
+Scrolling alone preserves the retained probes'
 filtering. A texel with no contributing ray keeps its moments or irradiance
 estimator unchanged; on a probe's first turn an unobserved depth texel
 starts at the maximum distance and its square, an irradiance texel at zero.

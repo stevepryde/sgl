@@ -147,7 +147,7 @@ fn allocate_from(
                 scroll: [0; 3],
                 cascade: 0,
                 scrolled: [0; 3],
-                padding_scrolled: 0,
+                continuing_edits: 0,
                 settled: [1; 4],
             };
             queue.write_buffer(&volume, 0, bytemuck::bytes_of(&uniform));

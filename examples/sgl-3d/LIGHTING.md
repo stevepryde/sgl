@@ -71,6 +71,15 @@ of the panel at each point. The demolition scene calculates this by tracing
 remaining error must stay below 20% of the measured mean after opening.
 This catches patches even when the centre is correct.
 
+The demolition replay also records `upper_wall`, the normalized red
+brightness in three one-metre strips of the upper wall. The moving box
+cannot shadow them. On frames 72–143 measure every consecutive pair
+before tone mapping. In each strip, allow 1% RMS variation and no single
+jump over 5% of the unobstructed reference. Below these strips the box
+casts a moving shadow. Subtract the expected visible fraction and allow
+at most a 10% jump in the remaining error (`lower_error`). Spatial error
+alone can miss a patch that flickers in place.
+
 The room reference projects uniform disk samples onto a cosine-weighted
 hemisphere. Rays intersect the full door thickness and emitter in double
 precision. The cutaway lining contributes no bounced light. A separate

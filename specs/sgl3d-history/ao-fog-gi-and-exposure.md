@@ -498,8 +498,15 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   deviations of the short mean, progressively replace lagging history with
   the short mean. This keeps the long mean moving even if the blend reduction
   reaches its minimum as a room goes dark. During G-12's edit window, substantial
-  RGB changes shorten both histories together. The new sample's minimum
-  weight rises to 0.75 for complete replacement with 32 or more rays.
+  RGB changes shorten both histories together. Motion can keep the window
+  open even on a steady receiver. For sparse illumination, weight the extra
+  response by how far the short mean and new sample depart from the long
+  mean in the same direction (their RGB dot product divided by total
+  variance, clamped to [0, 1]). Broad support or a nearly complete switch
+  can bypass this wait. With 32 or more rays an isolated edit that completely
+  changes the light takes at least 0.75 of the sample, rising to 0.9 with two
+  supporting hits. During consecutive edits (G-12) halve the switch evidence
+  alone. A shadow can briefly obscure every ray to a small emitter.
   Total weighted luminance divided by the strongest contribution bounds
   the number of hits from below. Multiple supporting rays can lift the
   old brightness cap and speed up partial intensity changes.
@@ -507,7 +514,7 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
 - **Stays triggered while.** Not a rejection; far probes follow slower because they take turns less often (G-12).
 - **Source.** Wicked Engine `ddgi_updateCS.hlsl` (`MultiscaleMeanEstimator`) with SGL's
   catch-up bound using the fast mean variance from AO-11 and edit response
-  inspired by RTXGI `ProbeBlendingCS.hlsl` (practice only, D-201). Code:
+  inspired by RTXGI `ProbeBlendingCS.hlsl` (practice only, D-201, D-202). Code:
   `src/stages/dynamic_gi/common.wgsl` (`multiscale_mean_estimator`).
 - **Guard.** `reflected_light_tracks_a_colour_switch_dimming_and_blackout`,
   `sliding_door` and `demolition_and_rebuild` in `scenario_lighting`,
@@ -592,7 +599,7 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   ignores.
 - **Stays triggered while.** Traffic or any per-frame edit: the volume never pauses (cost only; no history is dropped).
 - **Source.** RTXGI sample's pause (practice only), modified. Code: `src/stages/dynamic_gi/inputs.rs`
-  (`Inputs::changes`), `src/stages/dynamic_gi/allocate.wgsl` (`ddgi_paused`),
+  (`Inputs::advance`), `src/stages/dynamic_gi/allocate.wgsl` (`ddgi_paused`),
   `src/stages/dynamic_gi/update.wgsl` (`settle`).
 - **Guard.** `a_converged_volume_traces_nothing_until_what_its_light_follows_changes`,
   `distant_dormant_probes_find_a_new_floor_before_pausing`,
@@ -622,7 +629,9 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   probes on every run. For one fixed-ray cycle (eight submitted frames)
   after a scene, light or environment edit, visible active surfaces request
   denser sampling and extra turns from the spare pool. Scrolling alone
-  or changing the quality does not start this window.
+  or changing the quality does not start this window. Count scene edits
+  immediately following an edited frame as consecutive unless the static
+  edit revision, environment, frame lighting or local light mode changed.
 - **Raised by.** Distance and the ray budget.
 - **Stays triggered while.** Not a rejection: far probes answer a lighting change later.
 - **Source.** Wicked Engine surfel GI ray budget and periods, modified (Wicked reserves rays by

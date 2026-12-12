@@ -20,9 +20,9 @@ fn run(gpu: &Gpu, route: Route) {
     let mut samples = vec![];
     for frame in 0..FRAMES {
         stage.draw(&mut renderer, frame, None);
-        if checkpoint(frame) || frame % 8 == 0 {
+        if checkpoint(route, frame) || frame % 8 == 0 {
             let sample = pollster::block_on(stage.measure(frame)).unwrap();
-            if checkpoint(frame) {
+            if checkpoint(route, frame) {
                 println!("{route:?} {sample:?}");
             }
             samples.push(sample);

@@ -12,6 +12,10 @@ pub struct Sample {
     /// Red relative to the unobstructed panel at each interior wall point.
     pub wall_mean: f32,
     pub wall_deviation: f32,
+    /// Normalized red in three strips above the box's entire shadow.
+    pub upper_wall: Vec3,
+    /// The corresponding lower strips, minus the visible panel fraction.
+    pub lower_error: Vec3,
     pub outside: usize,
     pub surfaces: usize,
 }
@@ -66,6 +70,10 @@ impl Stage<'_> {
         let mut wall_light = 0.;
         let mut residual = 0.;
         let mut squares = 0.;
+        let mut upper = Vec3::ZERO;
+        let mut upper_counts = Vec3::ZERO;
+        let mut lower = Vec3::ZERO;
+        let mut lower_counts = Vec3::ZERO;
         let blocker = self
             .prop
             .filter(|_| (OPEN..CLOSE).contains(&frame))
@@ -115,9 +123,22 @@ impl Stage<'_> {
                     && world.z.abs() < 1.5
                 {
                     let value = f64::from(color.x) / open_wall_red(world);
+                    // From y >= 0 even a ray to the panel bottom (y = -1)
+                    // reaches the far side of the box by y = -0.44. Its
+                    // top is at -0.7. A moving shadow cannot explain
+                    // changes here. Keep strips separate to catch patches.
+                    let strip = usize::from(world.z >= -0.5) + usize::from(world.z >= 0.5);
+                    if world.y >= 0. {
+                        upper[strip] += value as f32;
+                        upper_counts[strip] += 1.;
+                    }
                     // Measure response everywhere. For spatial variation
                     // subtract the physical shadow as well as panel falloff.
                     let error = value - blocker.map_or(1., |center| visible_share(world, center));
+                    if world.y < 0. {
+                        lower[strip] += error as f32;
+                        lower_counts[strip] += 1.;
+                    }
                     wall_samples += 1.;
                     wall_light += value;
                     residual += error;
@@ -136,7 +157,8 @@ impl Stage<'_> {
             }
         }
         if count == 0
-            || (matches!(self.route, Route::Door | Route::Demolition) && wall_samples == 0.)
+            || (matches!(self.route, Route::Door | Route::Demolition)
+                && upper_counts.min(lower_counts).min_element() == 0.)
             || !exposure.is_finite()
             || exposure <= 0.
             || self.scene.dynamic_gi_coverage(self.point).is_none()
@@ -151,6 +173,8 @@ impl Stage<'_> {
         let n = f64::max(wall_samples, 1.);
         Ok(Sample {
             wall_mean: (wall_light / n) as f32,
+            upper_wall: upper / upper_counts.max(Vec3::ONE),
+            lower_error: lower / lower_counts.max(Vec3::ONE),
             wall_deviation: (squares / n - (residual / n).powi(2)).max(0.).sqrt() as f32,
             frame,
             rgb: sum / count as f32,
@@ -267,7 +291,13 @@ fn panel_radiance(half_height: f64, slide: Option<f64>) -> Vec3 {
     Vec3::from_array(LIGHT) * (ALBEDO * hit as f32 / rays as f32)
 }
 
-pub fn checkpoint(frame: u32) -> bool {
+// After the opening transient, while the box moves across the room.
+const MOVING_BOX: std::ops::Range<u32> = 72..144;
+
+pub fn checkpoint(route: Route, frame: u32) -> bool {
+    if route == Route::Demolition && MOVING_BOX.contains(&frame) {
+        return true;
+    }
     matches!(
         frame,
         0 | 1
@@ -322,6 +352,28 @@ pub fn validate(route: Route, samples: &[Sample]) -> Result<(), String> {
             let early = at(opened + 6);
             if at(opened).wall_mean <= 0. || early.wall_mean < 0.9 * lit.wall_mean {
                 return fail(&format!("slow response to opening at {early:?}"));
+            }
+            if route == Route::Demolition {
+                // Spatial spread within a frame misses a whole patch
+                // flashing. Measure consecutive frames in each strip.
+                let mut squares = Vec3::ZERO;
+                let mut previous = at(MOVING_BOX.start);
+                for frame in MOVING_BOX.skip(1) {
+                    let current = at(frame);
+                    let delta = current.upper_wall - previous.upper_wall;
+                    let shadow = current.lower_error - previous.lower_error;
+                    if delta.abs().max_element() > 0.05 || shadow.abs().max_element() > 0.1 {
+                        return fail(&format!(
+                            "wall flash at frame {frame}: upper {delta:?}, lower error {shadow:?}"
+                        ));
+                    }
+                    squares += delta * delta;
+                    previous = current;
+                }
+                let rms = (squares.max_element() / (MOVING_BOX.len() - 1) as f32).sqrt();
+                if rms > 0.01 {
+                    return fail(&format!("upper wall flicker RMS {rms}"));
+                }
             }
             // Normalise against the panel's spatial falloff. Even if
             // the centre looks correct, a dark patch raises the spread.

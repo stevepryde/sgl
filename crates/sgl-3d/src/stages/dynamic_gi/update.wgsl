@@ -340,7 +340,7 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
     // Total divided by the largest single contribution is a lower
     // bound on how many rays supplied this light.
     let contributors=energy/max(peak,1e-5);
-    multiscale_mean_estimator(result,&data,confidence,contributors);
+    multiscale_mean_estimator(result,&data,confidence,contributors,volume.continuing_edits!=0u);
    }
   }
   ddgi_store_variance(index,data);

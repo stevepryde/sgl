@@ -83,6 +83,8 @@ struct DdgiVolume {
  // it, at most its probes on each axis: the planes that enter, which the
  // scroll pass clears.
  scrolled:vec3<i32>,
+ // Consecutive edits without a static or frame lighting change (G-12).
+ continuing_edits:u32,
  // For each of the frame's other cascades, whether it had settled in the
  // last frame (DdgiAllocation::settled), which copies bring here; 1 for
  // itself and where the frame has no cascade.
@@ -323,7 +325,7 @@ const DDGI_INCONSISTENCY_NOISE:f32=.2;
 // Wicked's MultiscaleMeanEstimator: the texel's mean follows its samples
 // `y` quickly where they are inconsistent with it and slowly where they
 // agree, with fireflies suppressed.
-fn multiscale_mean_estimator(y_in:vec3<f32>,data:ptr<function,DdgiVariance>,confidence:f32,contributors:f32) {
+fn multiscale_mean_estimator(y_in:vec3<f32>,data:ptr<function,DdgiVariance>,confidence:f32,contributors:f32,sustained:bool) {
  var y=y_in;
  var mean=(*data).mean;
  var short_mean=(*data).short_mean;
@@ -331,17 +333,31 @@ fn multiscale_mean_estimator(y_in:vec3<f32>,data:ptr<function,DdgiVariance>,conf
  var variance=(*data).variance;
  var inconsistency=(*data).inconsistency;
  // Large departures after an edit lower hysteresis (RTXGI practice).
- // Measure RGB distance so a colour swap counts too. At full
- // confidence replace three quarters for a complete lighting change.
+ // Measure RGB distance so a colour swap counts too. Moving geometry
+ // can hold the edit window open indefinitely, even on a static wall.
  var reaction=0.;
+ var signal=0.;
  if confidence>0. {
   let change=length(y-mean)/max(max(length(y),length(mean)),1e-5);
   // Broad illumination has many independent hits. Follow even a
   // partial step there, but retain smoothing for tiny emitters.
   let broad=smoothstep(f32(DDGI_RAY_BUCKET_COUNT),f32(DDGI_FIXED_RAYS),contributors);
+  // For sparse lighting require the new sample to continue a shift
+  // already visible in the short mean. Normalize their agreement by
+  // the summed channel variances. Opposing fluctuations get no boost.
+  let trend=saturate(dot(short_mean-mean,y-mean)/max(dot(variance,vec3(1.)),1e-5));
+  // A near-total switch (including lights out) needs no prior trend.
+  // During sustained edits give an isolated switch half weight: a
+  // moving occluder can briefly hide all rays to a small light.
+  let switched=smoothstep(1.-DDGI_INCONSISTENCY_NOISE,1.,change);
+  signal=max(max(broad,switched*select(1.,.5,sustained)),trend);
   reaction=confidence*mix(smoothstep(DDGI_INCONSISTENCY_NOISE,1.,change),smoothstep(0.,.5,change),broad);
  }
- let response=mix(DDGI_BLEND_SPEED*confidence,.75,reaction);
+ // For a corroborated switch retain only the usual short-window
+ // sample weight as history. Keep more history for a possible miss.
+ let support=saturate(contributors-1.);
+ let fast=mix(.75,1.-DDGI_BLEND_SPEED,support);
+ let response=mix(DDGI_BLEND_SPEED*confidence,fast,reaction)*signal;
  let short_window_blend=max(DDGI_BLEND_SPEED,response);
  // Suppress fireflies.
  {
@@ -350,7 +366,7 @@ fn multiscale_mean_estimator(y_in:vec3<f32>,data:ptr<function,DdgiVariance>,conf
   let overflow=max(vec3(0.),y-high_threshold);
   // A single bright sample is still a possible firefly. Only remove
   // the cap as independent contributions corroborate it.
-  y-=overflow*(1.-reaction*saturate(contributors-1.));
+  y-=overflow*(1.-reaction*signal*support);
  }
  let delta=y-short_mean;
  short_mean=mix(short_mean,y,short_window_blend);

@@ -528,7 +528,9 @@ them through unrefracted. A probe captured on an
   radiance.
   A converged volume pauses until something it sees changes. After a
   lighting or geometry edit, visible probes use spare rays immediately
-  and give large changes more weight. Response still depends on coverage,
+  and give large changes more weight. During sustained motion, probes
+  check partial changes from a few bright rays against recent lighting
+  to suppress flicker. Response still depends on coverage,
   the ray budget and how often probes see the changing light. After an edit,
   even distant dormant probes get time to detect newly arrived surfaces
   before the volume pauses again. A glowing fixture that a scene light

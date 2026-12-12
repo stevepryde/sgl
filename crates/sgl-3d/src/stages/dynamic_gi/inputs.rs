@@ -12,6 +12,7 @@ use crate::view::frame::FrameContext;
 #[derive(Clone, Copy)]
 pub(super) struct Inputs {
     edits: u64,
+    static_edits: u64,
     deformation_edits: Option<u64>,
     frame: crate::shading::uniforms::FrameUniform,
     /// The frame's environment and its atlas's revision.
@@ -20,6 +21,8 @@ pub(super) struct Inputs {
     local_lights: bool,
     /// Remaining frames of faster updates, committed with the probes.
     pub edit_frames: u32,
+    /// Consecutive scene edits without a new static or frame lighting edit.
+    pub continuing_edits: bool,
 }
 
 /// Which of what the probes' light follows changed since the last frame
@@ -85,12 +88,14 @@ impl Inputs {
         }
         Self {
             edits: ctx.scene.edits,
+            static_edits: ctx.scene.static_edits.edits(),
             deformation_edits: ctx.hardware_rays.map(|_| ctx.scene.deformation_edits),
             frame,
             environment: (ctx.input.environment, ctx.environment_revision),
             max_rays,
             local_lights: ctx.effective.local_lights,
             edit_frames: 0,
+            continuing_edits: false,
         }
     }
 
@@ -118,12 +123,19 @@ impl Inputs {
             previous.dynamic_gi_cascades = self.frame.dynamic_gi_cascades;
             bytemuck::bytes_of(&self.frame) != bytemuck::bytes_of(&previous)
         };
-        self.edit_frames =
-            if changes.scene_edits || changes.environment || changes.local_lights || edited_frame {
-                super::buffers::FIXED_CYCLE
-            } else {
-                committed.edit_frames.saturating_sub(1)
-            };
+        // Consecutive poses can take an emitter in and out of a probe's
+        // sparse sample set. A rebuilt wall or a change to the frame's
+        // lighting still deserves an immediate response during motion.
+        let lighting_edit = changes.environment || changes.local_lights || edited_frame;
+        self.continuing_edits = committed.edit_frames == super::buffers::FIXED_CYCLE
+            && changes.scene_edits
+            && self.static_edits == committed.static_edits
+            && !lighting_edit;
+        self.edit_frames = if changes.scene_edits || lighting_edit {
+            super::buffers::FIXED_CYCLE
+        } else {
+            committed.edit_frames.saturating_sub(1)
+        };
         changes
     }
 }

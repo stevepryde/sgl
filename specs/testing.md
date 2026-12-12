@@ -115,7 +115,9 @@ tone mapping. Separate light transport, contact occlusion, direct shadows
 and reflections with matched feature controls. Measure wall-wide response
 and spatial variation during edits. At High in the small reference rooms
 target 90% removal of old light within 100 ms at 60 Hz, including the
-one-frame rebuild. Time the same routes without diagnostic readbacks, comparing
+one-frame rebuild. Measure frame-to-frame flicker on the part of the
+demolition wall outside the box's shadow while it moves. Time the same
+routes without diagnostic readbacks, comparing
 like devices and settings only. A missing optional hardware path is not a
 measurement of that path.
 

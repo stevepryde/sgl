@@ -3098,7 +3098,7 @@ async fn lighting_routes(
         let mut samples = Vec::new();
         for frame in 0..lighting::FRAMES {
             stage.draw(&mut renderer, frame, None);
-            if lighting::checkpoint(frame) {
+            if lighting::checkpoint(route, frame) {
                 samples.push(stage.measure(frame).await?);
             }
         }
