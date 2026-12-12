@@ -20,7 +20,6 @@ pub(super) struct VolumeUniform {
     pub max_rays: u32,
     pub probes: [u32; 3],
     pub probe_count: u32,
-    pub rotation: [[f32; 4]; 3],
     pub frustum: [[f32; 4]; 6],
     pub eye: [f32; 3],
     pub frame: u32,
@@ -193,7 +192,6 @@ pub(super) fn mirrors() -> Vec<crate::shading::layout_tests::Mirror> {
                 max_rays,
                 probes,
                 probe_count,
-                rotation,
                 frustum,
                 eye,
                 frame,
@@ -294,6 +292,12 @@ pub(super) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
             "dynamic_gi_allocate",
             "DDGI_MOST_MOVING_BOUNDS",
             naga::Literal::U32(MOST_MOVING_BOUNDS),
+        ),
+        // The shader's address stride must fit the host allocation.
+        Constant::new(
+            "dynamic_gi_update",
+            "DDGI_PHASES",
+            naga::Literal::U32(crate::shading::dynamic_gi::PHASES),
         ),
         Constant::new(
             "dynamic_gi_allocate",

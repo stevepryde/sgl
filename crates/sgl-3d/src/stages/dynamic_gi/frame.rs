@@ -1,11 +1,11 @@
 //! What a frame's passes take from the scene and the camera beside the
-//! volume's placement: the moving instances' bounds about its probes, the
-//! rotation of every probe's rays and the camera's frustum.
+//! volume's placement: the moving instances' bounds about its probes, and
+//! the camera's frustum.
 use super::buffers::{BoundsUniform, MOST_MOVING_BOUNDS};
 use crate::Scene;
 use crate::content::dynamic_gi::DynamicGiVolume;
 use crate::content::identity::Identity;
-use glam::{Mat3, Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec3, Vec4};
 
 /// A frame's moving bounds (`moving_bounds`), and the instances it chose
 /// them from by distance, kept from frame to frame so a frame allocates
@@ -66,25 +66,6 @@ pub(super) fn moving_bounds(
                 padding_max: 0.,
             }),
     );
-}
-
-/// Thomas Wang's hash, as Wicked's RNG seeds through it.
-fn hash(seed: u32) -> u32 {
-    let mut seed = (seed ^ 61) ^ (seed >> 16);
-    seed = seed.wrapping_mul(9);
-    seed ^= seed >> 4;
-    seed = seed.wrapping_mul(0x27d4_eb2d);
-    seed ^ (seed >> 15)
-}
-
-/// Frame `frame`'s rotation of every probe's rays: a random angle about a
-/// random axis, as `wiRenderer::DDGI` draws its `g_xTransform` each frame
-/// (df44c3d wiRenderer.cpp 12520–12528).
-pub(super) fn rotation(frame: u32) -> Mat3 {
-    let random = |index: u32| hash(frame.wrapping_mul(4).wrapping_add(index)) as f32 / 4294967296.;
-    let angle = random(0) * std::f32::consts::TAU;
-    let axis = Vec3::new(random(1), random(2), random(3)) * 2. - 1.;
-    Mat3::from_axis_angle(axis.try_normalize().unwrap_or(Vec3::Y), angle)
 }
 
 /// The planes of `clip_from_world`'s clip volume, each normalised with the

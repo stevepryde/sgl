@@ -488,28 +488,33 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   (`src/stages/dynamic_gi/update_tests.rs`).
 - **Status.** Rule.
 
-#### G-6 Multiscale mean estimator
+#### G-6 Irradiance history
 
-- **Rule.** Each traced irradiance texel caps its sample at `0.1 + short mean + 8σ` and moves its
-  long mean towards the sample by
-  `clamp(smoothstep(0, 1, relative difference · max(0.02, inconsistency − 0.2)), 1/256, 1)` scaled by
-  its variance-based reduction, with the short mean at 0.1, variance at 0.05, inconsistency at 0.08
-  and the reduction at 0.1 per turn. As in AO-11, from two to three standard
-  deviations of the short mean, progressively replace lagging history with
-  the short mean. This keeps the long mean moving even if the blend reduction
-  reaches its minimum as a room goes dark. During G-12's edit window, substantial
-  RGB changes shorten both histories together. Motion can keep the window
-  open even on a steady receiver. One bright hit contributes to the average but cannot by itself
-  accelerate a rise. Geometry changes can abruptly expose or hide a panel.
-  For local and frame lighting edits alone, sparse illumination requires the short
-  mean to depart from history beyond sampling noise in the same direction
-  as the observation. A complete loss of light is strong evidence only
-  where the old signal itself stood above noise. Use the same two to three
-  standard deviation transition as the ordinary catch-up path. For scene
-  edits that may change occlusion, keep the variance-normalized agreement
-  of the sample and the short mean with respect to the long mean, allowing
-  an immediate near-total switch and halving that switch evidence during
-  consecutive motion.
+- **Rule.** A probe advances one phase per actual turn. Revisit the same direction and
+  lighting random sample at each of twelve phases (D-203). The long mean is the average of the most recent cycle of valid
+  texel estimates. In the edit window a supported change on corresponding
+  paths above the 0.2 relative noise threshold shortens the window to four
+  turns. Each new observation then grows it by one. The multiscale estimator
+  still measures inconsistency for scheduling and supplies the first estimate
+  after a gap. With two or more observations the cycle average replaces
+  that fallback. Only the support and relative change tests above shorten
+  the cycle. A rise needs at least two effective hits, a loss needs none.
+- **Cap and fallback.** The multiscale filter caps each observation at
+  `0.1 + short mean + 8σ` before it enters the cycle. Its fallback moves
+  towards the sample by
+  `clamp(smoothstep(0, 1, relative difference · max(0.02, inconsistency − 0.2)), 1/256, 1)`
+  scaled by its variance-based reduction, with the short mean at 0.1,
+  variance at 0.05, inconsistency at 0.08 and reduction at 0.1 per turn.
+  As in AO-11, from two to three standard deviations of the short mean,
+  progressively replace lagging fallback history with the short mean.
+  During G-12's edit window, the cap and fallback can respond faster.
+  For local and frame lighting edits alone, sparse illumination needs
+  the short mean to depart from history in the observed direction or a
+  loss of signal above noise, using the same two to three standard
+  deviation transition. For edits that may change occlusion, use the
+  variance-normalized agreement of the sample and the short mean with
+  respect to the long mean, allowing an immediate near-total switch and
+  halving that switch evidence during consecutive motion.
   Total weighted luminance divided by the strongest contribution bounds
   the number of hits from below. Multiple supporting rays can lift the
   old brightness cap and speed up partial intensity changes.
@@ -519,7 +524,8 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   catch-up bound using the fast mean variance from AO-11 and edit response
   inspired by RTXGI `ProbeBlendingCS.hlsl` (practice only, D-201, D-202). Code:
   `src/stages/dynamic_gi/common.wgsl` (`multiscale_mean_estimator`).
-- **Guard.** `reflected_light_tracks_a_colour_switch_dimming_and_blackout`,
+- **Guard.** `a_single_bright_hit_does_not_get_a_panels_edit_response`,
+  `reflected_light_tracks_a_colour_switch_dimming_and_blackout`,
   `sliding_door` and `demolition_and_rebuild` in `scenario_lighting`,
   `the_bounce_carries_light_between_the_walls_damped` and `scenario_dynamic_gi_emitters`.
 - **Status.** Rule.
@@ -528,6 +534,8 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
 
 - **Rule.** A texel to which no ray contributes (weight at most 1e-4) keeps its estimator, sky
   visibility or depth moments unchanged, where Wicked and RTXGI blend zero.
+  A missing irradiance observation breaks the phase history for
+  that texel so a future dense update cannot include a stale slot.
 - **Raised by.** Few rays on dormant or inactive probes.
 - **Stays triggered while.** Not a rejection.
 - **Source.** SGL3D's own. Code: `src/stages/dynamic_gi/update.wgsl` (`update_irradiance`, `update_depth`).
@@ -536,7 +544,9 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
 
 #### G-8 Depth, sky visibility and relocation blends
 
-- **Rule.** Depth moments and sky visibility normally blend at 0.02 a turn after the first active seed (G-5).
+- **Rule.** Depth moments and sky visibility blend at the reciprocal of the turn number
+  during the first cycle on turns with at least 32 light rays (G-5).
+  Sparse and later turns normally blend at 0.02.
   During G-12's geometry edit window raise the depth weight to at least the change in mean
   distance divided by maximum distance. Raise sky weight to at least the absolute
   change in open fraction scaled by the observed ray count up to 32 rays.
@@ -573,12 +583,15 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
 - **Rule.** A probe is inactive (weighs nothing) when more than 0.25 of its rays meet back faces,
   and dormant (lights moving receivers alone) when no fixed ray meets a front face within its cell;
   the class is set from its first turn's rays, then from its 32 fixed rays over each cycle of 8 turns.
+  During a geometry edit, an inactive probe past its startup rest checks the complete
+  fixed set in a single turn and discards partial counts from earlier poses.
   A class change switches the probe's whole contribution; its state stays warm.
 - **Raised by.** Geometry about the probe.
 - **Stays triggered while.** A probe whose backface share sits near 0.25 can change class once per cycle.
 - **Source.** RTXGI `ProbeClassificationCS.hlsl` (practice only), modified. Code:
   `src/stages/dynamic_gi/update.wgsl` (`update_depth`), `src/stages/dynamic_gi/common.wgsl` (`ddgi_probe_active`).
-- **Guard.** `a_probes_class_holds_still_while_what_it_sees_does` (`src/stages/dynamic_gi/tests.rs`);
+- **Guard.** `opening_a_door_restores_sky_light_before_the_shadow_can_pop`,
+  `a_probes_class_holds_still_while_what_it_sees_does` (`src/stages/dynamic_gi/tests.rs`);
   `a_ray_that_meets_a_surface_at_no_distance_is_a_hit_to_every_rule`
   (`src/stages/dynamic_gi/update_tests.rs`), for a front face at the probe itself.
 - **Status.** Rule.
@@ -630,9 +643,11 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   budget still holds less than its probes ask (the boundary bin's starting probes, the shortened
   turns' spare, or the turns at the longest stride), the probes that trace are those whose claims fit
   in a claim order fixed by the frame alone ([D-85](../decisions.md)), so the same frames update the same
-  probes on every run. For one fixed-ray cycle (eight submitted frames)
+  probes on every run. Surfaced active probes with nonzero inconsistency
+  choose their density from the cascade budget, distance and period, keeping
+  corresponding paths stable across edits. For one fixed-ray cycle (eight submitted frames)
   after a scene, light or environment edit, visible active surfaces request
-  denser sampling and extra turns from the spare pool. Frame lighting and
+  extra turns from the spare pool when their budget permits. Frame lighting and
   local light revisions alone change radiance. Other ray-visible scene
   edits, including material and irradiance writes, start an independent
   eight-frame window for potential occluder changes. Scrolling alone

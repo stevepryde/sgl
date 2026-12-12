@@ -831,13 +831,26 @@ fn a_lamp_out_of_reach_does_not_make_a_still_wall_flash() {
     );
     let mut peak = 0f64;
     let mut squares = [0.; 4];
-    for frame in 0..STILL_FRAMES {
+    // A patch can drift over seconds while strip averages barely change.
+    // Track every visible wall pixel across multiple cycles of the remote
+    // light. Its range reaches no receiver, so the same steady-wall limit
+    // as the constant scene applies, even though GI keeps waking up.
+    const FRAMES: u32 = 4 * STILL_FRAMES;
+    let mut ranges = vec![(f64::INFINITY, 0f64, 0f64); region.len()];
+    for frame in 0..FRAMES {
         if frame % 16 == 0 {
-            lamp.intensity = if frame == 0 { 0. } else { 10. };
+            lamp.intensity = if frame % 32 == 0 { 0. } else { 10. };
             rig.scene.set_light(&gpu.queue, id, lamp).unwrap();
         }
         rig.render(SETTLE + frame);
-        let current = strips(rig.read(DiagnosticTarget::Composite));
+        let image = rig.read(DiagnosticTarget::Composite);
+        for (pixel, (lo, hi, sum)) in region.iter().zip(&mut ranges) {
+            let v = light(&image, pixel);
+            *lo = lo.min(v);
+            *hi = hi.max(v);
+            *sum += v;
+        }
+        let current = strips(image);
         for i in 0..4 {
             let jump = (current[i] - previous[i]) / reference[i];
             squares[i] += jump * jump;
@@ -845,8 +858,14 @@ fn a_lamp_out_of_reach_does_not_make_a_still_wall_flash() {
         }
         previous = current;
     }
+    let swing = ranges
+        .into_iter()
+        .map(|(lo, hi, sum)| (hi - lo) * f64::from(FRAMES) / sum.max(f64::EPSILON))
+        .fold(0., f64::max);
+    eprintln!("largest wall pixel excursion {swing:.5}");
+    assert!(swing <= MOST_SWING, "wall pixel excursion {swing}");
     // The same temporal limits as the steady wall in scenario_lighting.
-    let rms = (squares.into_iter().fold(0., f64::max) / f64::from(STILL_FRAMES)).sqrt();
+    let rms = (squares.into_iter().fold(0., f64::max) / f64::from(FRAMES)).sqrt();
     eprintln!("peak {peak:.5}, rms {rms:.5}");
     assert!(peak <= 0.05 && rms <= 0.01, "peak {peak}, rms {rms}");
 }

@@ -6,6 +6,7 @@ mod scenario;
 
 use lighting::*;
 use scenario::rig::{Gpu, gpu};
+use sgl_3d::settings::{Antialiasing, FsrQuality};
 use sgl_3d::{Renderer, glam::Vec3, graphics_device::BindingTier};
 
 fn run(gpu: &Gpu, route: Route) {
@@ -229,13 +230,29 @@ fn procedural_slabs_isolate_storeys_at_different_lattice_phases() {
 
 #[test]
 fn temporal_aa_keeps_lighting_across_resize_and_discards_it_on_teleport() {
-    let Some(gpu) = gpu() else { return };
+    temporal_lighting(Antialiasing::Taa);
+}
+
+#[test]
+fn fsr_keeps_lighting_across_resize_and_discards_it_on_teleport() {
+    temporal_lighting(Antialiasing::Fsr3);
+}
+
+fn temporal_lighting(method: Antialiasing) {
+    use sgl_3d::diagnostics::DiagnosticTarget;
+    let Some(gpu) = scenario::temporal::device(method) else {
+        return;
+    };
     let mut renderer = Renderer::new(&gpu.device);
     if renderer.binding_tier() == BindingTier::Basic {
         return;
     }
+    // Exercise DDGI with full SSR and high AO on the same wall. Check
+    // both the scene and the temporal output so history cannot hide a
+    // lighting discontinuity, or retain the old room after a cut.
     let mut config = settings();
-    config.antialiasing = sgl_3d::settings::Antialiasing::Taa;
+    config.antialiasing = method;
+    config.fsr_quality = FsrQuality::Quality;
     let mut stage = Stage::new(
         &gpu.device,
         &gpu.queue,
@@ -249,12 +266,9 @@ fn temporal_aa_keeps_lighting_across_resize_and_discards_it_on_teleport() {
     }
     // The centre of the image stays on the same opaque wall. Sample after
     // temporal resolve, so a surviving red history is visible to the test.
-    let centre = |stage: &Stage<'_>| {
-        use sgl_3d::diagnostics::{self, DiagnosticTarget};
-        let target = stage
-            .view
-            .diagnostic_target(DiagnosticTarget::Antialiased)
-            .unwrap();
+    let centre = |stage: &Stage<'_>, target| {
+        use sgl_3d::diagnostics;
+        let target = stage.view.diagnostic_target(target).unwrap();
         let surface = target.texture();
         let data = diagnostics::read(&gpu.device, &gpu.queue, surface, 8);
         let offset = (surface.height() / 2 * surface.width() + surface.width() / 2) as usize * 8;
@@ -262,30 +276,36 @@ fn temporal_aa_keeps_lighting_across_resize_and_discards_it_on_teleport() {
             diagnostics::half(&data[offset + 2 * i..])
         }))
     };
-    let first = centre(&stage);
+    let read = |stage: &Stage<'_>| {
+        [DiagnosticTarget::Composite, DiagnosticTarget::Antialiased].map(|t| centre(stage, t))
+    };
+    let first = read(&stage);
     stage.resize([131, 87]);
     stage.draw(&mut renderer, 46, None);
-    let next = centre(&stage);
-    assert!(
-        first.min_element() > 0.
-            && next.x > 2. * next.z
-            && ((next - first) / first).abs().max_element() < 0.1,
-        "resize changed stable receiver {first:?} -> {next:?}"
-    );
+    let resized = read(&stage);
     stage.draw(&mut renderer, CLOSE, None);
-    let cut = centre(&stage);
-    assert!(
-        cut.min_element() > 0. && cut.x <= cut.z,
-        "previous room survived cut {cut:?}"
-    );
+    let cut = read(&stage);
     for frame in CLOSE + 1..=CLOSE + 16 {
         stage.draw(&mut renderer, frame, None);
     }
-    let blue = centre(&stage);
-    assert!(
-        blue.z > 2. * blue.x,
-        "missing blue light after cut {blue:?}"
-    );
+    let blue = read(&stage);
+    for i in 0..2 {
+        let (first, next, cut, blue) = (first[i], resized[i], cut[i], blue[i]);
+        assert!(
+            first.min_element() > 0.
+                && next.x > 2. * next.z
+                && ((next - first) / first).abs().max_element() < 0.1,
+            "{method:?} target {i} resize changed stable receiver {first:?} -> {next:?}"
+        );
+        assert!(
+            cut.min_element() > 0. && cut.x <= cut.z,
+            "{method:?} target {i} previous room survived cut {cut:?}"
+        );
+        assert!(
+            blue.z > 2. * blue.x,
+            "{method:?} target {i} missing blue light after cut {blue:?}"
+        );
+    }
 }
 
 #[test]

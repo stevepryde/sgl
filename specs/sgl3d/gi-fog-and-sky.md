@@ -408,16 +408,27 @@ Wicked stored before it moved to spherical harmonics (revision 95e357f:
 `DDGI_COLOR_TEXELS`, `DDGI_COLOR_BORDER_OFFSETS`, `ddgi_probe_color_uv`,
 six by six texels and a border, as Godot's SDFGI probes are), its depth
 the bordered sixteen-by-sixteen map of mean and squared distance both
-revisions keep, each bilinearly filtered through `baked_sampler`; Wicked's
-per-texel multiscale mean estimator, depth blend and probe relocation keep
-them up. After a scene or lighting edit, active visible probes use spare
-turns immediately, without waiting for measured inconsistency. For a short
-window their new observations can displace obsolete lighting and visibility
-rapidly (G-6, G-8, G-12). A single bright ray enters the ordinary
-average but cannot accelerate a rise. After a change to local lights or frame
-lighting alone, sparse samples need a shift in recent illumination beyond the estimator's
-noise. A stable bright signal can still turn off immediately. Depth and
-sky visibility accelerate only after a potential change to occlusion.
+revisions keep, each bilinearly filtered through `baked_sampler`; each probe advances
+through twelve interleaved groups of Fibonacci rays on its actual turns.
+Following Godot b13043816a `sdfgi_integrate.glsl` 180–192 and 323–345, each
+group replaces its own prior observation. SGL traces scene triangles,
+retains directional texels and repeats both the orientation and light
+sampling for a given group. A pause or a skipped turn advances nothing.
+The first cycle averages depth and sky from the start on turns with
+at least 32 light rays so a grazing miss cannot dominate a new cell for
+seconds. Sparse depth estimates keep the ordinary slow blend.
+
+Keep twelve RGB half samples per
+directional texel with their valid lengths (3,456 extra bytes per probe).
+Average the valid group estimates in float precision. After an edit, a
+supported change exceeding the noise threshold on corresponding paths
+shortens the average to the last four turns, then it grows back toward
+twelve. This preserves multiple observations during a switch (G-6, G-8,
+G-12). Rising energy needs at least two contributors to speed up.
+An unobserved texel keeps its light and ends the consecutive run.
+The first observation after a gap uses the multiscale estimate. Restarted and newly
+scrolled probes start with no history. The estimator still drives scheduling.
+Depth and sky visibility accelerate only after a potential change to occlusion.
 Other scene edits, including material and irradiance writes, conservatively
 count as potential occluder changes.
 Scrolling alone preserves the retained probes'
@@ -440,10 +451,13 @@ relocation follows the ray depths alone). Wicked's 0.95 damping of the
 bounce is kept, without df44c3d's further division by π, which dims every
 bounce by π: the colour map holds irradiance / π, what a hit reflects per
 unit of its diffuse colour, as 95e357f bounces it. The stage runs first
-after prepare ([Frame](frame-stages.md)). Each probe asks for rays as Wicked's
-allocation does: its most rays scaled by its inconsistency, a tenth of
-that outside the camera's frustum, in buckets of four and at least four;
-a probe entering by a partial scroll asks for its most. Its most rays fall with the log2 of its distance from the
+after prepare ([Frame](frame-stages.md)). A surfaced active probe with nonzero inconsistency
+asks for its share of the cascade's own budget over its period, rounded
+down in buckets of four, at least 32 and capped at its distance maximum.
+Inconsistency changes cadence so a light edit need not change the
+directions. Other requests retain Wicked's scaling by inconsistency
+and frustum, with at least one bucket. A probe entering by a partial
+scroll asks for its most. Its most rays fall with the log2 of its distance from the
 camera in the least spacing, from the tier's most within one spacing to
 an eighth of it at 128, as Wicked's surfels' rays fall by their level
 (4323a33c `SURFEL_RAY_BOOST_MAX` to `_MIN`). A frame traces at most the
@@ -564,8 +578,7 @@ so leaves the light under it sunlit for the probes as for the camera
 as the local atlas does,
 as Wicked's `ddgi_raytraceCS` samples one light per hit with one shadow
 ray, and never a shadow map, the light and its point drawn by Wicked's
-random numbers, seeded by the ray's probe and its index among the probe's
-rays, where Wicked's seed is the ray's place in the frame's list, which
+random numbers, seeded by the ray's probe, index and sample group, where Wicked's seed is the ray's place in the frame's list, which
 its atomic allocation orders differently on every run
 ([D-85](../decisions.md)); that visibility takes the light's shadow
 opacity through `shadow_opacity_visibility`, and at or below
@@ -675,7 +688,11 @@ share), then it traces four each turn after its others and is
 classified again from all of them once a cycle of eight turns (the share
 of each frame's rotated rays, even blended over frames, wandered across
 the threshold, and a far probe's first turn traces as few as 32, whose
-class it had kept for its whole first cycle). Its second phase finds
+class it had kept for its whole first cycle). During geometry edits an
+inactive probe past its initial rest takes all 32 fixed rays on its turn and discards
+any partial count. A moving door can uncover a probe in one turn, and
+counting back faces from earlier poses then delays the new shadow.
+These rays share the same frame budget. Its second phase finds
 whether a fixed ray met a front face within the probe's cell, the
 spacing about it on each axis. Improved on RTXGI
 (RD-2), which deactivates a probe without one for every receiver,
@@ -853,7 +870,7 @@ memory of each (RD-6). Each probe also records the sky's visibility: in
 the alpha of each irradiance texel, the share of its rays about that
 direction that met nothing, by the weights its irradiance takes, so a
 texel under open sky holds 1 and one in a closed room 0. It blends as the
-depth moments do, at their fixed rate, from history the texel's estimator
+depth moments do, from history the texel's estimator
 words hold in their spare half; a probe's first blend takes its turn's
 share whole, and a texel no ray contributes to keeps what it holds, 1 on
 a first blend. Sky visibility starts with the irradiance weights. At

@@ -62,7 +62,7 @@ use buffers::{
     ALLOCATION_BLEND_GROUPS, ALLOCATION_SETTLED, CLAIM_THREADS, CONVERGENCE_SUMS, UNIFORM_SETTLED,
     VolumeUniform, budget_part, dispatch,
 };
-use frame::{MovingBounds, frustum, moving_bounds, rotation};
+use frame::{MovingBounds, frustum, moving_bounds};
 use glam::{I64Vec3, IVec3};
 #[cfg(feature = "diagnostics")]
 pub use inputs::DynamicGiChanges;
@@ -449,10 +449,6 @@ impl DynamicGi {
                     max_rays,
                     probes: placement.probes,
                     probe_count: volume::probe_count(placement.probes) as u32,
-                    rotation: rotation(volume.frame).to_cols_array_2d().map(|column| {
-                        let [x, y, z] = column;
-                        [x, y, z, 0.]
-                    }),
                     frustum: frustum(camera.projection * camera.view),
                     eye: camera.eye.to_array(),
                     frame: volume.frame,
@@ -728,7 +724,7 @@ impl DynamicGi {
         vec![
             ("probe texture", bytemuck::pod_collect_to_vec(probes)),
             ("irradiance estimators", words(&buffers.variance)),
-            ("depth moments", words(&buffers.depth_history)),
+            ("depth and light history", words(&buffers.depth_history)),
             ("probe states", words(&buffers.probe_states)),
             ("ray counts", words(&buffers.ray_counts)),
             ("ray results", bytemuck::pod_collect_to_vec(&results)),

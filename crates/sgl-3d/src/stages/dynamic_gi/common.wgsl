@@ -53,14 +53,11 @@ struct DdgiVolume {
  max_rays:u32,
  probes:vec3<u32>,
  probe_count:u32,
- // Wicked's random_orientation: this frame's rotation of every probe's
- // spherical Fibonacci rays.
- rotation:mat3x3<f32>,
  // The camera's frustum, each plane normalised with the inside where
  // dot(xyz, p) + w >= 0, for Wicked's tenth of the rays outside it.
  frustum:array<vec4<f32>,DDGI_FRUSTUM_PLANES>,
  eye:vec3<f32>,
- // Frames since the volume restarted: the rays' random numbers.
+ // Frames since the volume restarted, for scheduling.
  frame:u32,
  // Its own part of the most rays the frame's cascades trace, fixed rays
  // included (buffers.rs's budget_part).
@@ -133,6 +130,10 @@ struct DdgiBounds {
 }
 // The most moving instances' bounds a frame takes.
 const DDGI_MOST_MOVING_BOUNDS:u32=256u;
+// Interleave a sphere over twelve actual turns of each probe (#1087).
+// Independent of the frame, which may skip turns or repeat just one
+// phase for a distant probe. Four bits of the ray entry carry the phase.
+const DDGI_PHASES:u32=12u;
 // A ray of the frame's ray list: its probe, its index among the probe's
 // rays (past `rays`, its fixed rays), the rays the probe traces beside its
 // fixed rays, and which of its cycle's fixed rays it traces (the probe's
@@ -143,12 +144,13 @@ struct DdgiRayEntry {
  ray:u32,
  rays:u32,
  cycle:u32,
+ phase:u32,
 }
 fn ddgi_pack_ray_entry(entry:DdgiRayEntry)->vec2<u32> {
- return vec2(entry.probe,entry.ray|(entry.cycle<<12u)|(entry.rays<<16u));
+ return vec2(entry.probe,entry.ray|(entry.cycle<<12u)|(entry.rays<<16u)|(entry.phase<<28u));
 }
 fn ddgi_unpack_ray_entry(words:vec2<u32>)->DdgiRayEntry {
- return DdgiRayEntry(words.x,words.y&0xfffu,words.y>>16u,(words.y>>12u)&0xfu);
+ return DdgiRayEntry(words.x,words.y&0xfffu,(words.y>>16u)&0xfffu,(words.y>>12u)&0xfu,words.y>>28u);
 }
 // The words of the allocation's buffer (allocate.wgsl's DdgiAllocation)
 // that hold the rays the frame traces and the probes that trace them, which
@@ -205,15 +207,19 @@ const DDGI_BACKFACE_DEPTH:f32=.2;
 fn ddgi_ray_keep_depth(ray:DdgiRay)->f32 {
  return select(ray.depth,ray.depth*(DDGI_WICKED_BACKFACE_DEPTH/DDGI_BACKFACE_DEPTH),ray.backface);
 }
+// Keep GR together in this private format. On M5 Metal we observed
+// entire groups of 32 rays lose a colour channel before the blend on
+// a uniform unlit surface (#1087). Exercise this layout end to end
+// with unequal RGB, including the channel order on unpack.
 fn ddgi_pack_ray(ray:DdgiRay)->vec4<u32> {
  let depth=min(ray.depth,DDGI_HALF_MAX);
  let radiance=clamp(ray.radiance,vec3(0.),vec3(DDGI_HALF_MAX));
- return vec4(pack2x16float(ray.direction.xy),pack2x16float(vec2(ray.direction.z,depth)),pack2x16float(radiance.rg),pack2x16float(vec2(radiance.b,select(0.,1.,ray.backface))));
+ return vec4(pack2x16float(ray.direction.xy),pack2x16float(vec2(ray.direction.z,depth)),pack2x16float(radiance.gr),pack2x16float(vec2(radiance.b,select(0.,1.,ray.backface))));
 }
 fn ddgi_unpack_ray(data:vec4<u32>)->DdgiRay {
  let direction_depth=vec4(unpack2x16float(data.x),unpack2x16float(data.y));
  let radiance=vec4(unpack2x16float(data.z),unpack2x16float(data.w));
- return DdgiRay(direction_depth.xyz,direction_depth.w,radiance.rgb,radiance.w>0.);
+ return DdgiRay(direction_depth.xyz,direction_depth.w,radiance.grb,radiance.w>0.);
 }
 // One irradiance texel's estimator: Wicked's DDGIVarianceData, and the
 // texel's sky visibility, which the estimator leaves alone: the share of the
@@ -268,18 +274,21 @@ struct DdgiProbe {
  fixed_nearby:u32,
  fixed_frames:u32,
  fixed_rest:u32,
+ // Number of samples so far, wrapping into [PHASES,2*PHASES) after
+ // the first cycle. Stored as 1 + cursor in the blended flag's half.
+ cursor:u32,
 }
 fn ddgi_pack_probe(probe:DdgiProbe)->vec4<u32> {
  let counts=probe.fixed_backfaces|(probe.fixed_nearby<<8u)|(probe.fixed_frames<<16u)|(select(0u,1u,probe.surfaced)<<24u)|(probe.fixed_rest<<25u);
- return vec4(ddgi_pack_half2(probe.offset.x,probe.offset.y),ddgi_pack_half2(probe.offset.z,select(0.,1.,probe.blended)),bitcast<u32>(probe.backfaces),counts);
+ return vec4(ddgi_pack_half2(probe.offset.x,probe.offset.y),ddgi_pack_half2(probe.offset.z,select(0.,1.+f32(probe.cursor),probe.blended)),bitcast<u32>(probe.backfaces),counts);
 }
 fn ddgi_unpack_probe(words:vec4<u32>)->DdgiProbe {
  let offset=vec4(unpack2x16float(words.x),unpack2x16float(words.y));
- return DdgiProbe(offset.xyz,offset.w>0.,bitcast<f32>(words.z),((words.w>>24u)&1u)!=0u,words.w&0xffu,(words.w>>8u)&0xffu,(words.w>>16u)&0xffu,(words.w>>25u)&0xfu);
+ return DdgiProbe(offset.xyz,offset.w>0.,bitcast<f32>(words.z),((words.w>>24u)&1u)!=0u,words.w&0xffu,(words.w>>8u)&0xffu,(words.w>>16u)&0xffu,(words.w>>25u)&0xfu,u32(max(0.,offset.w-1.)));
 }
 // A probe not yet blended, at rest, as a restart or a scroll starts one.
 fn ddgi_fresh_probe()->DdgiProbe {
- return DdgiProbe(vec3(0.),false,0.,false,0u,0u,0u,0u);
+ return DdgiProbe(vec3(0.),false,0.,false,0u,0u,0u,0u,0u);
 }
 // The fixed rays a probe traces on its turn after its others: none on its
 // first, which its other rays classify; all DDGI_FIXED_RAYS on its second
@@ -290,7 +299,10 @@ fn ddgi_turn_fixed_rays(probe:DdgiProbe)->u32 {
  if !probe.blended {
   return 0u;
  }
- if probe.fixed_rest==DDGI_FIXED_CYCLE {
+ // An occluder may just have cleared an inactive probe. Recheck it
+ // in one turn, as RTXGI does, instead of publishing a classification
+ // assembled from poses on either side of a moving door.
+ if probe.fixed_rest==DDGI_FIXED_CYCLE || (volume.edit_kind!=0u && probe.fixed_rest==0u && !ddgi_probe_active(probe)) {
   return DDGI_FIXED_RAYS;
  }
  return select(DDGI_FIXED_RAYS_PER_FRAME,0u,probe.fixed_rest>0u);
@@ -325,7 +337,7 @@ const DDGI_INCONSISTENCY_NOISE:f32=.2;
 // Wicked's MultiscaleMeanEstimator: the texel's mean follows its samples
 // `y` quickly where they are inconsistent with it and slowly where they
 // agree, with fireflies suppressed.
-fn multiscale_mean_estimator(y_in:vec3<f32>,data:ptr<function,DdgiVariance>,confidence:f32,contributors:f32,edit_kind:u32) {
+fn multiscale_mean_estimator(y_in:vec3<f32>,data:ptr<function,DdgiVariance>,confidence:f32,contributors:f32,edit_kind:u32)->vec3<f32> {
  var y=y_in;
  var mean=(*data).mean;
  var short_mean=(*data).short_mean;
@@ -408,4 +420,5 @@ fn multiscale_mean_estimator(y_in:vec3<f32>,data:ptr<function,DdgiVariance>,conf
  (*data).vbbr=vbbr;
  (*data).variance=variance;
  (*data).inconsistency=inconsistency;
+ return y;
 }

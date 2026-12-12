@@ -124,22 +124,39 @@ const DDGI_MOST_COPLANAR_SKIPS:u32=2u;
 fn ddgi_trace_ray(id:u32)->DdgiTraced {
  let entry=ddgi_unpack_ray_entry(textureLoad(ray_list,ddgi_ray_texel(id),0).xy);
  let probe_index=entry.probe;
+ let phase=entry.phase;
  let ray_index=entry.ray;
  let ray_count=entry.rays;
  let stored=ddgi_probe_coord(probe_index,volume.probes);
  let probe_data=textureLoad(dynamic_gi_probes,ddgi_probe_data_pixel(stored,volume.probes),volume.cascade,0);
  let lattice=ddgi_probe_lattice(stored,volume.probes,volume.scroll);
  let probe_pos=ddgi_probe_position(lattice,volume.origin,volume.spacing,probe_data.rgb);
- var rng=ddgi_rng_init(vec2(0u,ddgi_ray_seed(probe_index,ray_index,volume.max_rays)),volume.frame);
  // Past its rays, its fixed rays, unrotated, which classify it and bring
  // no light: this turn's of its cycle, or all of them where the turn
  // traces a whole cycle's (DDGI_FIXED_CYCLE).
  let fixed=ray_index>=ray_count;
- var direction=normalize(volume.rotation*ddgi_spherical_fibonacci(f32(ray_index),f32(ray_count)));
+ var direction:vec3<f32>;
  if fixed {
   let first=entry.cycle>=DDGI_FIXED_CYCLE;
   let ray=select(entry.cycle*DDGI_FIXED_RAYS_PER_FRAME,0u,first)+ray_index-ray_count;
   direction=ddgi_spherical_fibonacci(f32(ray),f32(DDGI_FIXED_RAYS));
+ } else {
+  // Godot b13043816a, shaders/environment/sdfgi_integrate.glsl
+  // 180–192 (MIT, LICENSE-godot.txt): a probe-specific orientation
+  // and interleaved directions. Split each equal-area latitude band
+  // into phases along the Fibonacci spiral. A single turn still spans
+  // the sphere, even when the probe gets only four rays.
+  // Replay light selection and shadow samples with the phase too.
+  let i=f32(ray_index)+(f32(phase)+.5)/f32(DDGI_PHASES)-.5;
+  let d=ddgi_spherical_fibonacci(i,f32(ray_count));
+  var seed=ddgi_rng_init(vec2(probe_index,volume.cascade),0u);
+  // A unit quaternion sampled uniformly on S3 gives every probe an
+  // unbiased orientation, including poles and rolls about the axis.
+  let u=ddgi_rng_next_float(&seed);
+  let a=ddgi_rng_next_float(&seed)*6.2831853;
+  let b=ddgi_rng_next_float(&seed)*6.2831853;
+  let q=vec4(sqrt(1.-u)*vec2(sin(a),cos(a)),sqrt(u)*vec2(sin(b),cos(b)));
+  direction=normalize(d+2.*cross(q.xyz,cross(q.xyz,d)+q.w*d));
  }
  var ray=DdgiRay(direction,-1.,vec3(0.),false);
  var nearest=scene_ray_walks;
@@ -188,6 +205,7 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
    if fixed {
     break;
    }
+   var rng=ddgi_rng_init(vec2(0u,ddgi_ray_seed(probe_index,ray_index,volume.max_rays)),phase);
    let random=vec3(ddgi_rng_next_float(&rng),ddgi_rng_next_float(&rng),ddgi_rng_next_float(&rng));
    plan=shade_probe_hit_plan(hit,-direction,random,ddgi_ray_cone_spread(ray_count));
    if plan.needs_ray {

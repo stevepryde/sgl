@@ -331,8 +331,11 @@ impl Volume {
             "dynamic GI irradiance estimators",
             count * irradiance_texels * 6 * 4,
         );
-        let depth_history =
-            storage_buffer(device, "dynamic GI depth moments", count * depth_texels * 4);
+        let depth_history = storage_buffer(
+            device,
+            "dynamic GI depth and light history",
+            count * (depth_texels + u64::from(layout::PHASE_WORDS)) * 4,
+        );
         let probe_states = storage_buffer(device, "dynamic GI probe states", count * 16);
         let ray_counts = storage_buffer(device, "dynamic GI ray counts", count * 4);
         let traced_probes = storage_buffer(device, "dynamic GI traced probes", count * 8);

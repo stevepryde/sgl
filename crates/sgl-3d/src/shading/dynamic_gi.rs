@@ -61,12 +61,18 @@ pub(crate) const FIXED_RAYS_PER_FRAME: u32 = 4;
 /// Texels to a row of the ray list and ray results (`DDGI_RAY_ROW`), which
 /// hold the frame's rays one after another, each probe's together.
 pub(crate) const RAY_ROW: u32 = 2048;
+/// Interleaved turns per probe. Two words hold RGB and a length per texel.
+pub(crate) const PHASES: u32 = 12;
+pub(crate) const PHASE_WORDS: u32 = COLOR_RESOLUTION * COLOR_RESOLUTION * PHASES * 2;
 /// The bytes each probe's blend history takes in the dynamic GI stage's
 /// buffers: its irradiance estimator (six words per irradiance texel), its
-/// depth moments (a word per depth texel) and its offset and state (four
+/// depth moments, interleaved light history and its offset and state (four
 /// words).
 pub(crate) const HISTORY_BYTES: u64 = 4
-    * (6 * (COLOR_RESOLUTION * COLOR_RESOLUTION) + DEPTH_RESOLUTION * DEPTH_RESOLUTION + 4) as u64;
+    * (6 * (COLOR_RESOLUTION * COLOR_RESOLUTION)
+        + DEPTH_RESOLUTION * DEPTH_RESOLUTION
+        + PHASE_WORDS
+        + 4) as u64;
 
 /// The most rays a probe traces a frame at `max_rays`: its rays and its
 /// fixed rays. Every tier's `max_rays` leaves room for the turn that traces

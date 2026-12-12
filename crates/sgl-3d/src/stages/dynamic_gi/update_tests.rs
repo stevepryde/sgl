@@ -73,7 +73,15 @@ impl State {
             | (self.fixed_rest << 25);
         [
             0,
-            half2(0., if self.blended { 1. } else { 0. }),
+            // Blended fixtures represent settled history past warm-up.
+            half2(
+                0.,
+                if self.blended {
+                    1. + shading::dynamic_gi::PHASES as f32
+                } else {
+                    0.
+                },
+            ),
             self.backfaces.to_bits(),
             counts,
         ]
@@ -162,6 +170,7 @@ impl Turn {
 
 /// The production blends' pipelines.
 struct Blends {
+    edit_frames: u32,
     layouts: Layouts,
     irradiance: wgpu::ComputePipeline,
     depth: wgpu::ComputePipeline,
@@ -190,6 +199,7 @@ impl Blends {
             })
         };
         Self {
+            edit_frames: 0,
             irradiance: pipeline("update_irradiance"),
             depth: pipeline("update_depth"),
             layouts,
@@ -259,6 +269,7 @@ impl Blends {
             )
             .create_view(&Default::default());
         let uniform = VolumeUniform {
+            edit_frames: self.edit_frames,
             max_distance: 1.5,
             spacing: [1.; 3],
             max_rays: ray_count.max(MOST_RAYS),
@@ -279,7 +290,12 @@ impl Blends {
         allocation[(super::buffers::ALLOCATION_TRACED / 4) as usize] = 1;
         let allocation = storage(bytemuck::cast_slice(&allocation));
         let convergence = storage(&[0; std::mem::size_of::<Convergence>()]);
-        let depths = storage(bytemuck::cast_slice(old_depths));
+        let mut history = old_depths.to_vec();
+        history.resize(
+            16 * 16 + crate::shading::dynamic_gi::PHASE_WORDS as usize,
+            0,
+        );
+        let depths = storage(bytemuck::cast_slice(&history));
         let variance = storage(bytemuck::cast_slice(old_variance));
         let states = storage(bytemuck::cast_slice(&state.pack()));
         let output = texture(
@@ -346,6 +362,56 @@ fn turn(
         },
     };
     Blends::new(device).turn(device, queue, &probe)
+}
+
+/// A single hot pixel and a newly opened luminous panel return the
+/// same total energy here. An edit must not give the outlier the fast
+/// response of the panel. Read the texel a receiver actually samples.
+#[test]
+fn a_single_bright_hit_does_not_get_a_panels_edit_response() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut blends = Blends::new(&device);
+    blends.edit_frames = 1;
+    let mut history = vec![half2(1., 1.); 16 * 16];
+    // A complete cycle of prior observations of black.
+    let phases = shading::dynamic_gi::PHASES;
+    for _ in 0..36 * phases {
+        history.extend([0, half2(0., phases as f32)]);
+    }
+    let variance = [0, 0, 0, 0, half2(0., 1.), 0].repeat(36);
+    let response = |hits: u32| {
+        let rays: Vec<_> = (0..32)
+            .map(|i| {
+                ray(
+                    [0., 0., 1.],
+                    0.5,
+                    if i < hits { 32. / hits as f32 } else { 0. },
+                    false,
+                )
+            })
+            .collect();
+        let turn = blends.turn_with_history(
+            &device,
+            &queue,
+            &rays,
+            32,
+            &history,
+            &variance,
+            State {
+                blended: true,
+                fixed_rest: 1,
+                ..State::fresh()
+            },
+        );
+        turn.value(3, 21, 0)
+    };
+    let (single, panel) = (response(1), response(32));
+    assert!(
+        single > 0. && single < 0.1 * panel && panel > 0.1,
+        "isolated {single}, panel {panel}"
+    );
 }
 
 /// Every irradiance texel's estimator before the turn: 1 throughout, the

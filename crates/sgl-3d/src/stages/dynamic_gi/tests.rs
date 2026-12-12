@@ -4440,3 +4440,74 @@ fn coplanar_probes_on_a_backed_surface_relocate_and_light_without_dark_discs() {
         }
     }
 }
+
+// A sliding slab initially encloses the probes beside a doorway. Once it
+// clears them, the floor sees a uniform white sky. Waiting for a staggered
+// classification cycle leaves the old shadow for dozens of frames, then
+// changes the wall after the door has stopped. G-6 allows six frames.
+#[test]
+fn opening_a_door_restores_sky_light_before_the_shadow_can_pop() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let mut input = input(Vec3::new(0., 1., 6.));
+    input.environment =
+        crate::FrameEnvironment::Map(uniform_environment(&device, &queue, &mut scene, [1.; 3]));
+    scene
+        .set_dynamic_gi_volumes(
+            &device,
+            &[DynamicGiVolume {
+                origin: Vec3::new(-0.5, 0.5, -0.5),
+                spacing: Vec3::ONE,
+                probes: [2; 3],
+            }],
+        )
+        .unwrap();
+    add_cube(
+        &device,
+        &queue,
+        &mut scene,
+        Mat4::from_translation(-Vec3::Y * 0.5) * Mat4::from_scale(Vec3::new(16., 1., 16.)),
+        Mobility::Static,
+        |material| material.base = [0., 0., 0., 1.],
+    );
+    let mut slab = test_support::cube();
+    slab.materials[0].double_sided = false;
+    let model = scene.add_asset(&device, &queue, slab).unwrap().model;
+    let mut state = InstanceState::new(model);
+    state.pose = Mat4::from_translation(Vec3::Y) * Mat4::from_scale(Vec3::splat(2.));
+    let door = scene
+        .add_instance(&device, &queue, state, Mobility::Moving)
+        .unwrap();
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    let mut light = |scene: &mut Scene, frames| {
+        render(
+            &device,
+            &queue,
+            &mut renderer,
+            scene,
+            &input,
+            &settings,
+            frames,
+        );
+        let sample = irradiance_seen(
+            &device,
+            &queue,
+            &renderer,
+            &[(Vec3::new(0., 0.5, 0.), Vec3::Y, Vec3::Y)],
+            Receiver::Static,
+        )[0];
+        sample[0] * sample[3]
+    };
+    let closed = light(&mut scene, 48);
+    state.pose = Mat4::from_translation(Vec3::X * 8.) * state.pose;
+    scene.set_instance(&queue, door, state).unwrap();
+    let open = light(&mut scene, 6);
+    let settled = light(&mut scene, 48);
+    assert!(
+        closed < 0.01 && settled > 0.8 && (open - settled).abs() < 0.1,
+        "door closed {closed}, after six frames {open}, settled {settled}"
+    );
+}

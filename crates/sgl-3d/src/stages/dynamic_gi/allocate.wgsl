@@ -342,20 +342,21 @@ fn rank(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroups) gro
  var inconsistency=0.;
  var request=DDGI_RAY_BUCKET_COUNT;
  if ddgi_probe_active(probe) && (probe.surfaced || ddgi_near_moving(position)) {
-  // Use spare turns immediately after edits, before the old estimator
-  // detects a change. Scale the request to the budget available over
-  // a regular turn, retaining the normal request in crowded volumes.
-  let share=ddgi_budget()*period/max(volume.probe_count,1u);
-  if volume.edit_frames!=0u && share>=DDGI_FIXED_RAYS &&
-     camera_frustum_intersects(position,max(volume.spacing.x,max(volume.spacing.y,volume.spacing.z))*2.) {
-   let most=ddgi_most_rays(spacings);
-   request=min(most,share/DDGI_RAY_BUCKET_COUNT*DDGI_RAY_BUCKET_COUNT);
-   if request<most {
-    request=max(request,ddgi_request(ddgi_inconsistency(probe_index),position,spacings));
-   }
+  // A phase must revisit the same directions. Let inconsistency vary
+  // the period, not the angular density of a surfaced probe. Base the
+  // latter on this cascade's own budget, independent of spare rays
+  // left by a busier or quieter neighbour.
+  let share=volume.budget*period/max(volume.probe_count,1u);
+  let boost=volume.edit_frames!=0u && share>=DDGI_FIXED_RAYS &&
+     camera_frustum_intersects(position,max(volume.spacing.x,max(volume.spacing.y,volume.spacing.z))*2.);
+  inconsistency=ddgi_inconsistency(probe_index);
+  if boost {
    inconsistency=1.;
+  }
+  if probe.surfaced && inconsistency>0. {
+   let buckets=share/DDGI_RAY_BUCKET_COUNT;
+   request=min(ddgi_most_rays(spacings),max(DDGI_FIXED_RAYS,buckets*DDGI_RAY_BUCKET_COUNT));
   } else {
-   inconsistency=ddgi_inconsistency(probe_index);
    request=ddgi_request(inconsistency,position,spacings);
   }
  }
@@ -704,7 +705,7 @@ fn list_rays(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_in
   if ray>=listed {
    break;
   }
-  textureStore(ray_list,ddgi_ray_texel(traced.first+ray),vec4(ddgi_pack_ray_entry(DdgiRayEntry(traced.probe,ray,blended,cycle)),0u,0u));
+  textureStore(ray_list,ddgi_ray_texel(traced.first+ray),vec4(ddgi_pack_ray_entry(DdgiRayEntry(traced.probe,ray,blended,cycle,probe.cursor%DDGI_PHASES)),0u,0u));
  }
 }
 // The trace's indirect dispatch, a workgroup for each DDGI_TRACE_THREADS

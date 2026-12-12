@@ -10,7 +10,7 @@ use super::buffers::{
     Allocation, CLAIM_THREADS, Convergence, STRIDES, VolumeUniform, allocation_bytes, budget,
     dispatch,
 };
-use super::frame::{frustum, rotation};
+use super::frame::frustum;
 use super::pipelines::{ALLOCATE, Pipelines};
 use crate::shading::dynamic_gi as layout;
 use crate::{DynamicGiVolume, test_support};
@@ -134,9 +134,6 @@ fn allocate_from(
                 max_rays: MOST_RAYS,
                 probes: placement.probes,
                 probe_count: count,
-                rotation: rotation(frame)
-                    .to_cols_array_2d()
-                    .map(|[x, y, z]| [x, y, z, 0.]),
                 frustum: frustum(projection * view),
                 eye: eye.to_array(),
                 frame,

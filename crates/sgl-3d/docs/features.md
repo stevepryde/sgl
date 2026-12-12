@@ -530,8 +530,11 @@ them through unrefracted. A probe captured on an
   radiance.
   A converged volume pauses until something it sees changes. After a
   lighting or geometry edit, visible probes use spare rays immediately
-  and give corroborated changes more weight. An isolated bright ray
-  contributes to the filtered average without replacing the history.
+  and compare repeated groups of rays to detect lighting changes.
+  Each probe keeps twelve groups of lighting samples (3,456 extra bytes
+  per probe). The multiscale filter rejects outliers. A geometry
+  edit lets blocked probes recheck their classification in one turn,
+  so a moving door can uncover them promptly within the ray budget.
   Frame lighting and local lamp edits alone retain normal depth and sky
   filtering. Reflection probe refreshes leave diffuse GI alone. Response still depends on coverage,
   the ray budget and how often probes see the changing light. After an edit,
