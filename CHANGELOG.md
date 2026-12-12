@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` keeps indirect light steady on movable objects held still away from walls. No game changes needed.
+
 - `sgl-3d` dynamic GI now repeats ray samples to reduce stationary flicker and rechecks occlusion as doors open. Probe history grows by 3,456 bytes per probe. Large grids that previously fit can exceed the device binding limit. If `Scene::set_dynamic_gi_volumes` rejects one, reduce its probe count and increase spacing to retain coverage.
 
 - `sgl-3d` dynamic GI reduces sky reflections leaking through closed wall edges. No game-code changes are needed.

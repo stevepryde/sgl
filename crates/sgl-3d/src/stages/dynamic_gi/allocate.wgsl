@@ -281,20 +281,6 @@ fn ddgi_inconsistency(probe_index:u32)->f32 {
  }
  return inconsistency;
 }
-// A blended probe's request (Wicked's allocation): its most rays scaled by
-// its most inconsistent texel, a tenth outside the camera's frustum, in
-// buckets, at least one; the fewest where it is inactive, or dormant with
-// no moving instance about it.
-fn ddgi_request(inconsistency:f32,position:vec3<f32>,spacings:f32)->u32 {
- let most_rays=ddgi_most_rays(spacings);
- var ray_count=u32(saturate(inconsistency)*f32(most_rays));
- let spacing=volume.spacing;
- if !camera_frustum_intersects(position,max(spacing.x,max(spacing.y,spacing.z))*2.) {
-  ray_count=u32(f32(ray_count)*.1);
- }
- ray_count=(ray_count+DDGI_RAY_BUCKET_COUNT-1u)/DDGI_RAY_BUCKET_COUNT*DDGI_RAY_BUCKET_COUNT;
- return clamp(ray_count,DDGI_RAY_BUCKET_COUNT,most_rays);
-}
 // The period of a blended probe's shortened turns: its distance's `period`
 // shortened toward 1 as its inconsistency rises from the estimator's noise
 // to 1; its distance's where it requests the fewest rays.
@@ -342,10 +328,10 @@ fn rank(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroups) gro
  var inconsistency=0.;
  var request=DDGI_RAY_BUCKET_COUNT;
  if ddgi_probe_active(probe) && (probe.surfaced || ddgi_near_moving(position)) {
-  // A phase must revisit the same directions. Let inconsistency vary
-  // the period, not the angular density of a surfaced probe. Base the
-  // latter on this cascade's own budget, independent of spare rays
-  // left by a busier or quieter neighbour.
+  // A dormant probe beside a moving receiver also supplies light.
+  // Changing its ray count with inconsistency changes the directions
+  // at the same phase and makes a stationary object flicker. Vary
+  // cadence and keep the same density as for a surfaced probe.
   let share=volume.budget*period/max(volume.probe_count,1u);
   let boost=volume.edit_frames!=0u && share>=DDGI_FIXED_RAYS &&
      camera_frustum_intersects(position,max(volume.spacing.x,max(volume.spacing.y,volume.spacing.z))*2.);
@@ -353,11 +339,9 @@ fn rank(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroups) gro
   if boost {
    inconsistency=1.;
   }
-  if probe.surfaced && inconsistency>0. {
+  if inconsistency>0. {
    let buckets=share/DDGI_RAY_BUCKET_COUNT;
    request=min(ddgi_most_rays(spacings),max(DDGI_FIXED_RAYS,buckets*DDGI_RAY_BUCKET_COUNT));
-  } else {
-   request=ddgi_request(inconsistency,position,spacings);
   }
  }
  let shortened=ddgi_shortened_period(period,inconsistency,request);

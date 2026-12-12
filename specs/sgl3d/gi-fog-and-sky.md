@@ -451,13 +451,13 @@ relocation follows the ray depths alone). Wicked's 0.95 damping of the
 bounce is kept, without df44c3d's further division by π, which dims every
 bounce by π: the colour map holds irradiance / π, what a hit reflects per
 unit of its diffuse colour, as 95e357f bounces it. The stage runs first
-after prepare ([Frame](frame-stages.md)). A surfaced active probe with nonzero inconsistency
-asks for its share of the cascade's own budget over its period, rounded
+after prepare ([Frame](frame-stages.md)). An active probe with nonzero
+inconsistency that is surfaced or near a visible moving instance asks
+for its share of the cascade's own budget over its period, rounded
 down in buckets of four, at least 32 and capped at its distance maximum.
 Inconsistency changes cadence so a light edit need not change the
-directions. Other requests retain Wicked's scaling by inconsistency
-and frustum, with at least one bucket. A probe entering by a partial
-scroll asks for its most. Its most rays fall with the log2 of its distance from the
+directions. Other blended probes request a single bucket. A probe
+entering by a partial scroll asks for its most. Its most rays fall with the log2 of its distance from the
 camera in the least spacing, from the tier's most within one spacing to
 an eighth of it at 128, as Wicked's surfels' rays fall by their level
 (4323a33c `SURFEL_RAY_BOOST_MAX` to `_MIN`). A frame traces at most the

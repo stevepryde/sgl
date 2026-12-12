@@ -869,3 +869,47 @@ fn a_lamp_out_of_reach_does_not_make_a_still_wall_flash() {
     eprintln!("peak {peak:.5}, rms {rms:.5}");
     assert!(peak <= 0.05 && rms <= 0.01, "peak {peak}, rms {rms}");
 }
+
+/// A carried object receives indirect light without appearing in probe
+/// rays. Its cell is clear of the floor and wall. With the object held
+/// still, only sampling error can change the light on its face.
+#[test]
+fn a_moving_receiver_held_still_in_open_space_does_not_flash() {
+    let Some(gpu) = gpu() else { return };
+    let (mut rig, _) = rig(&gpu, DynamicGiQuality::High, Emitter::Fissures);
+    let panel = slab(
+        Vec3::new(0., EYE.y, 1.),
+        Vec3::new(0.6, 0.6, 0.1),
+        WALL_ALBEDO,
+    );
+    let model = rig
+        .scene
+        .add_asset(&gpu.device, &gpu.queue, panel)
+        .unwrap()
+        .model;
+    rig.scene
+        .add_instance(
+            &gpu.device,
+            &gpu.queue,
+            InstanceState {
+                capture_visible: false,
+                ..InstanceState::new(model)
+            },
+            Mobility::Moving,
+        )
+        .unwrap();
+    settle(&mut rig);
+    let mut lo = f64::INFINITY;
+    let mut hi = 0f64;
+    for frame in SETTLE..SETTLE + 4 * STILL_FRAMES {
+        rig.render(frame);
+        let image = rig.read(DiagnosticTarget::Composite);
+        let value = light(&image, LENS.size.map(|s| s / 2));
+        lo = lo.min(value);
+        hi = hi.max(value);
+    }
+    assert!(
+        lo > 0. && hi - lo <= MOST_SWING * lo,
+        "stationary panel {lo}..{hi}"
+    );
+}
