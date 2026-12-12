@@ -15,38 +15,30 @@ docs and specs the entry links.
 
 ## Unreleased
 
-- `sgl-3d` preserves the red channel in dynamic GI rays on Apple M5 Metal (#1099). No game-code changes are needed.
-- `sgl-3d` fixes a Metal pipeline compilation failure with contact shadows and world-space reflections enabled together. No game-code changes are needed.
-- `sgl-3d` adds `LightGrid` for game-propagated light. Replace live baseline volumes with `Scene::set_light_grid` and `Scene::write_light_cells` using one RGB and sky visibility per cell.
-- `sgl-3d` shares identical decoded, prepared and compressed material maps across uploads, including their ray data, to fit more streamed geometry within WebGPU limits.
-- `sgl-3d` exposes `View::sky_environment_pending()` for scheduling live reflection refreshes. Existing callers need no changes.
-- **Breaking** — `sgl-3d` adds `MaterialOverride::emits_into_gi`. Add `emits_into_gi: true` to exhaustive literals or use `..Default::default()`. Set false for a fixture already represented by an analytic light.
+## 0.19.0 — 2026-12-12
+
+Move every SGL crate to `0.19.0` together and commit the updated `Cargo.lock`.
+Games using SGL3D baked diffuse lighting or irradiance volumes must migrate
+to live lighting. Rebuild prepared meshes and update exhaustive
+`MaterialOverride` literals and `SceneError` matches. On Basic, check
+`Settings::dynamic_gi` if the scene provides ray data. Other crates need no
+game-code, data or settings changes.
+
+- `sgl-3d` removes baked diffuse lighting. Drop `FrameInput::baked_lighting`, `DisabledLayers::baked_lighting`, `Light::baked`, lightmaps, irradiance atlases and ambient cubes. Remove `asset::Vertex` fields `lightmap_uv` and `lightmap_bounds` and rebuild prepared meshes. Keep material UV1 and both baked and live specular probes.
+- `sgl-3d` replaces irradiance volumes with a live `LightGrid` for game-propagated lighting. Use `Scene::set_light_grid`, then upload `PreparedLightRegion` updates through `Scene::write_light_cells` with one RGB irradiance and one sky visibility per `LightCell`.
+- `sgl-3d::SceneError` drops `StaticInstance` and the baked lighting and irradiance errors. Update exhaustive matches to handle `InvalidLightGrid`, `InvalidLightRegion` and `LightRegionOutside`.
+- `sgl-3d` adds `MaterialOverride::emits_into_gi`. Add `emits_into_gi: true` to exhaustive literals or use `..Default::default()`. Set it to false for fixtures already represented by an analytic light.
 - `sgl-3d` honours `Settings::dynamic_gi` on Basic with scene ray data. Set `DynamicGiQuality::Off` to keep it off.
+- `sgl-3d` adds `DynamicGiVolume::covering` to fit a region and `Scene::dynamic_gi_coverage` to find the finest enclosing grid. Oversized grids now return `DeviceLimit`. No game-code changes are needed.
+- `sgl-3d` preserves the red channel in dynamic GI rays on Apple M5 Metal (#1099). No game-code changes are needed.
+- `sgl-3d` dynamic GI settles small grids together on load or teleport, prioritizes local edits and shares the ray budget with small emitters. Probe placement and lighting stay steadier during movement, light changes and reflection refreshes. Occluded and waking probes leak less light through walls (#1083, #1084). No game-code changes are needed.
+- `sgl-3d` directional cascades and ray-traced directional shadows now block light on both sides of single-sided casters and reduce leaks at thin junctions. Use `Material::casts_directional_shadow` to opt out. No game-code changes are needed.
+- `sgl-3d` reclaims local shadow slots under pressure and uses a separate shadow atlas for live reflections. Unplaced casters keep only the light allowed through a full shadow. No game-code changes are needed.
+- `sgl-3d` adds `View::sky_environment_pending()` for scheduling live reflection refreshes. No game-code changes are needed.
 - `sgl-3d` limits Velvet mirror reflections to roughness below 0.4, fading from 0.3. No game-code changes are needed.
-- `sgl-3d` reclaims local shadow slots under pressure. Live reflections share a dedicated shadow atlas so off-camera rooms retain shadowed lights. Unplaced shadow casters retain only the light allowed through a full shadow. No game-code changes are needed.
-- `sgl-3d` keeps screen-space AO out of indirect light sampling and narrows the bloom halo. No game-code changes are needed.
-- `sgl-3d` allocates GI rays among active probes, preserves sample directions across grant changes and replaces twelve stored sample groups with one estimate. Local edits no longer accelerate blending everywhere. New probes gain influence as they settle. Small emitters share the existing ray budget. No game-code changes are needed.
-
-- **Breaking** — `sgl-3d` removes baked diffuse lighting. Drop `FrameInput::baked_lighting`, `DisabledLayers::baked_lighting`, `Light::baked`, vertex lightmap fields, lightmaps, irradiance atlases, ambient cubes and irradiance volumes. All lights now shade eligible surfaces live. Keep material UV1 and both baked and live specular reflection probes. Rebuild consumers and prepared meshes.
-
-- `sgl-3d` keeps indirect light steady on movable objects held still away from walls. No game changes needed.
-
-- `sgl-3d` dynamic GI reduces sky reflections leaking through closed wall edges. No game-code changes are needed.
-
-- `sgl-3d` dynamic GI filters isolated bright samples after light changes and ignores reflection probe refreshes. No game-code changes are needed.
-
-- `sgl-3d` dynamic GI filters sparse lighting fluctuations while objects move. No game-code changes are needed.
-
-- `sgl-3d` dynamic GI now prioritizes lighting and geometry changes and starts small grids together on load or teleport. No game-code changes are needed.
-
-- `sgl-3d` dynamic GI now follows sustained lighting changes faster as rooms darken. Use `DynamicGiVolume::covering` to fit a region and `Scene::dynamic_gi_coverage` to find the finest enclosing grid. No game-code changes are needed.
-
-- `sgl-3d` `Settings::ambient_occlusion` now prioritizes isolated surfaces, rejects stale shading at depth corners, and keeps history across equivalent clamped radii. No game-code changes are needed.
-
-- `sgl-3d` dynamic GI (`Scene::set_dynamic_gi_volumes`): repeated half-step placements no longer scroll, distant receivers keep their local cells, dormant probes can rediscover surfaces before pausing, and oversized grids return `DeviceLimit` instead of overflowing. No game-code changes are needed.
-
-- `sgl-3d` directional shadows (`DirectionalShadow`, `Settings::ray_traced_shadows`): directional cascades and directional ray-traced shadow rays now occlude on both sides of single-sided casters (matching DDGI; local lights retain single-sided culling, and `Material::casts_directional_shadow` still opts out) and scale the receiver normal offset along the geometry normal by sin θ to prevent thin-junction sunlight leaks while preserving coarse-cascade slope clearance. No game-code changes are needed.
-- `sgl-3d` dynamic GI (`Scene::set_dynamic_gi_volumes`): cells whose surviving probes are all Chebyshev-occluded behind walls now separate accumulated active coverage from visible-light capacity across cascades, allowing visible coarser cascades to light the receiver while blocking open-sky and bounce leaks even when coarser cascades are occluded, unlit, dormant, or inactive; probes coinciding with single-sided surfaces or waking from inactive cells now step outgoing rays past coplanar backfaces, skip backface hits in radiance blending, relocate to keep distance on Turn 1, re-seed active light/depth history on waking, and evaluate back-plane openness before trilinear flooring (#1083, #1084, [D-197](specs/decisions.md)). No game-code changes are needed.
+- `sgl-3d` fixes a Metal pipeline compilation failure when contact shadows and world-space reflections run together. No game-code changes are needed.
+- `sgl-3d` keeps screen-space ambient occlusion out of indirect light sampling, preserves isolated surfaces, rejects stale shading at depth corners and keeps history across equivalent clamped radii. Bloom has a narrower halo. No game-code changes are needed.
+- `sgl-3d` shares identical decoded, prepared and compressed material maps and their ray data across uploads so more streamed geometry fits within WebGPU limits. No game-code changes are needed.
 
 ## 0.18.0 — 2026-12-11
 
