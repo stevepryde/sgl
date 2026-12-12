@@ -2645,6 +2645,7 @@ version = "0.18.0"
 dependencies = [
  "bcdec_rs",
  "bevy_mikktspace",
+ "blake3",
  "bytemuck",
  "glam",
  "gltf",

@@ -52,7 +52,13 @@ removed later is no longer outlined.
 
 ### Material
 
-Surface values and the textures they sample. Materials added together share their textures;
+Surface values and the textures they sample. Materials added together share their textures.
+Share immutable material textures and ray records across scene uploads
+when dimensions, representation, content and colour/data uses match.
+Prepared RGBA8 chains are deterministic from level zero. For compressed
+images include every stored level, format and any decoded ray companion.
+Browser handles have no CPU content key.
+Removing a material releases only its own references. In particular,
 a texture lives as long as a material that uses it. An image is decoded RGBA8, whose mip
 chain the GPU builds before any draw samples it ([Material mip
 chains](../sgl3d-architecture.md#designs-that-span-stages)), an immutable caller-prepared RGBA8 colour/data mip

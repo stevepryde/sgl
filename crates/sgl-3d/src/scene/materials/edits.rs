@@ -7,7 +7,8 @@ use crate::content::material::SurfaceMaterial;
 
 impl Scene {
     /// Adds `materials`, whose texture indices index `images`. Materials
-    /// added together share the textures they use; a texture lives while a
+    /// share decoded RGBA8 maps of the same size, content and colour/data
+    /// uses even across uploads. A texture lives while a
     /// material uses it. A decoded image's mips are filtered here; a
     /// compressed one's are uploaded as stored. Returns their identities in
     /// order.

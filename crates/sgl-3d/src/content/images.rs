@@ -56,7 +56,7 @@ impl BrowserImage {
 }
 
 /// A block-compressed image's encoding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CompressedFormat {
     /// BC7: 16 bytes per block of 4x4 RGBA texels.
     Bc7,

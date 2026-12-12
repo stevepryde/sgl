@@ -403,6 +403,56 @@ pub(crate) fn validate_cpu_texels(image: &Image) -> Result<(), SceneError> {
     Ok(())
 }
 
+/// Immutable CPU-backed uploads. Keep GPU-generated and worker-prepared
+/// mip chains distinct so their upload and readiness contracts stay intact.
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct MapKey {
+    size: [u32; 2],
+    uses: [bool; 2],
+    representation: Representation,
+    digest: blake3::Hash,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum Representation {
+    Decoded,
+    Prepared,
+    Compressed(CompressedFormat),
+}
+
+impl MapKey {
+    fn of(image: &Image, uses: [bool; 2]) -> Option<Self> {
+        let (representation, digest) = match image {
+            Image::Rgba8(pixels) => (Representation::Decoded, blake3::hash(pixels.as_raw())),
+            // Rgba8MipChain has one constructor and no mutation API.
+            Image::Rgba8Mips(chain) => (
+                Representation::Prepared,
+                blake3::hash(chain.levels(false)[0].as_raw()),
+            ),
+            Image::Compressed(chain) => {
+                let mut hash = blake3::Hasher::new();
+                hash.update(&(chain.levels.len() as u64).to_le_bytes());
+                for level in &chain.levels {
+                    hash.update(&(level.len() as u64).to_le_bytes());
+                    hash.update(level);
+                }
+                if let Some(decoded) = &chain.decoded_level_0 {
+                    hash.update(decoded.as_raw());
+                }
+                (Representation::Compressed(chain.format), hash.finalize())
+            }
+            #[cfg(target_arch = "wasm32")]
+            Image::Browser(_) => return None,
+        };
+        Some(Self {
+            size: image.size(),
+            uses,
+            representation,
+            digest,
+        })
+    }
+}
+
 /// One image as its materials sample it.
 pub(crate) struct Texture {
     /// Sampled as sRGB colour, when a material uses it for colour.
@@ -413,11 +463,13 @@ pub(crate) struct Texture {
     pub ray: Range<u32>,
     /// Materials using it.
     users: usize,
+    key: Option<MapKey>,
 }
 
 #[derive(Default)]
 pub(crate) struct Textures {
     entries: Vec<Option<Texture>>,
+    shared: rustc_hash::FxHashMap<MapKey, usize>,
     free: Vec<usize>,
     /// Those of them whose mip chains are not built yet.
     pub chains: Chains,
@@ -425,7 +477,7 @@ pub(crate) struct Textures {
 
 impl Textures {
     /// `image`, as colour and data where `color` and `data` ask, with no
-    /// users yet.
+    /// additional users yet. Materials take references once bound.
     pub fn add(
         &mut self,
         device: &wgpu::Device,
@@ -434,6 +486,10 @@ impl Textures {
         image: &Image,
         [color, data]: [bool; 2],
     ) -> Result<usize, SceneError> {
+        let key = MapKey::of(image, [color, data]);
+        if let Some(index) = key.and_then(|k| self.shared.get(&k)) {
+            return Ok(*index);
+        }
         let (ray, [color, data]) = match image {
             Image::Rgba8(texels) => {
                 let ray = rays.add_image(device, queue, image, [color, data])?;
@@ -494,8 +550,9 @@ impl Textures {
             data,
             ray,
             users: 0,
+            key,
         };
-        Ok(match self.free.pop() {
+        let index = match self.free.pop() {
             Some(index) => {
                 self.entries[index] = Some(texture);
                 index
@@ -504,7 +561,11 @@ impl Textures {
                 self.entries.push(Some(texture));
                 self.entries.len() - 1
             }
-        })
+        };
+        if let Some(key) = key {
+            self.shared.insert(key, index);
+        }
+        Ok(index)
     }
 
     pub fn get(&self, index: usize) -> &Texture {
@@ -537,6 +598,9 @@ impl Textures {
             .is_some_and(|texture| texture.users == 0)
         {
             let texture = self.entries[index].take().unwrap();
+            if let Some(key) = texture.key {
+                self.shared.remove(&key);
+            }
             rays.free(texture.ray);
             for view in [&texture.color, &texture.data].into_iter().flatten() {
                 self.chains.forget(view.texture());

@@ -678,3 +678,88 @@ fn prepared_rgba_chains_upload_their_distinct_colour_and_data_levels() {
     assert!((data[0] - 128. / 255.).abs() < 1e-3);
     assert!((color[3] - data[3]).abs() < 1e-6);
 }
+
+/// Streaming another chunk with the same maps must cost no additional
+/// ray-image range. Evict its neighbour and force a different upload to
+/// catch dangling entries and slot reuse while the original is still lit.
+#[test]
+fn separate_uploads_share_immutable_maps_until_last_eviction() {
+    use crate::shading::bind::group2::MaterialMap;
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    for prepared in [false, true] {
+        let mut scene = Scene::new(&device, &queue);
+        let add = |scene: &mut Scene, red: u8| {
+            let mut material = test_support::cube().materials[0].clone();
+            material.base_texture = Some(crate::asset::MaterialTexture::new(0));
+            let pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([red, 0, 0, 255]));
+            let image = if prepared {
+                Image::Rgba8Mips(crate::asset::Rgba8MipChain::new(pixels).unwrap())
+            } else {
+                Image::Rgba8(pixels)
+            };
+            scene
+                .add_materials(&device, &queue, &[material], &[image])
+                .unwrap()[0]
+        };
+        let map = |scene: &Scene, id| {
+            let (texture, range) = scene
+                .materials
+                .map_texture(id, MaterialMap::Base)
+                .unwrap()
+                .unwrap();
+            (texture.clone(), range)
+        };
+        let a = add(&mut scene, 255);
+        let b = add(&mut scene, 255);
+        let original = map(&scene, a);
+        assert!(!original.1.is_empty());
+        assert_eq!(original, map(&scene, b));
+        scene.remove_material(a).unwrap();
+        let c = add(&mut scene, 0);
+        assert_ne!(map(&scene, c).1, map(&scene, b).1);
+        scene.remove_material(b).unwrap();
+        let d = add(&mut scene, 255);
+        let read = |id| {
+            let view = map(&scene, id).0.create_view(&Default::default());
+            gpu_texels(&device, &queue, &view, 0, [2, 2])[0][0]
+        };
+        assert!(read(c) < 0.01 && read(d) > 0.99);
+    }
+}
+
+#[test]
+fn sharing_compressed_maps_preserves_distinct_authored_mips() {
+    use crate::shading::bind::group2::MaterialMap;
+    let Some((device, queue)) = bc_device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let mut material = test_support::cube().materials[0].clone();
+    material.base_texture = Some(crate::asset::MaterialTexture::new(0));
+    let mut add = |seed: u64| {
+        let image = Image::Compressed(CompressedImage {
+            width: 4,
+            height: 4,
+            format: crate::asset::CompressedFormat::Bc7,
+            levels: vec![
+                random_bc7_blocks(1, &mut 1),
+                random_bc7_blocks(1, &mut { seed }),
+            ],
+            decoded_level_0: None,
+        });
+        let id = scene
+            .add_materials(&device, &queue, std::slice::from_ref(&material), &[image])
+            .unwrap()[0];
+        let (texture, ray) = scene
+            .materials
+            .map_texture(id, MaterialMap::Base)
+            .unwrap()
+            .unwrap();
+        (texture.clone(), ray)
+    };
+    let original = add(2);
+    assert_eq!(original, add(2));
+    assert_ne!(original.0, add(3).0);
+}
