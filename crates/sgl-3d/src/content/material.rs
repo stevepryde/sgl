@@ -67,7 +67,7 @@ impl Default for NormalLayer {
 
 /// What one instance changes of the materials its model draws with
 /// ([`Scene::set_instance_material_override`](crate::Scene::set_instance_material_override)):
-/// a tint, an alpha and added emission, kept in the instance's own record,
+/// a tint, alpha and emission controls, kept in the instance's own record,
 /// so the materials, the model and its other instances stay as they are and
 /// overridden instances still share their draws. The camera, shadow casters
 /// and rays all take it.
@@ -86,6 +86,10 @@ pub struct MaterialOverride {
     /// material's emission and emission map. Each channel must be finite and
     /// nonnegative.
     pub emissive: [f32; 3],
+    /// Whether the instance may contribute its own emission to diffuse GI.
+    /// Set false on fixtures backed by an analytic light. The camera and
+    /// reflections retain the glow. True respects each material's choice.
+    pub emits_into_gi: bool,
 }
 
 impl Default for MaterialOverride {
@@ -94,6 +98,7 @@ impl Default for MaterialOverride {
             tint: [1.0; 3],
             alpha: 1.0,
             emissive: [0.0; 3],
+            emits_into_gi: true,
         }
     }
 }
@@ -105,7 +110,10 @@ impl MaterialOverride {
     /// Whether this override leaves every base material unchanged.
     #[must_use]
     pub fn is_identity(&self) -> bool {
-        self.tint == [1.0; 3] && self.alpha == 1.0 && self.emissive == [0.0; 3]
+        self.tint == [1.0; 3]
+            && self.alpha == 1.0
+            && self.emissive == [0.0; 3]
+            && self.emits_into_gi
     }
 
     /// Whether its factors are finite and nonnegative (with `alpha` finite).

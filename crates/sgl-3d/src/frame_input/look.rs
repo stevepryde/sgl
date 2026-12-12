@@ -139,8 +139,8 @@ impl MeteringMask {
 
 /// Bevy's energy-conserving bloom: the scene downsampled through a mip
 /// chain and upsampled back, each level blended into the next finer one,
-/// and the result blended into the scene. SGL3D shapes the halo as Bevy's
-/// `Bloom::NATURAL` does.
+/// and the result blended into the scene. The scattering angle is limited
+/// to keep bright features from washing over distant parts of the image.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BloomParameters {
     /// 0..=1: how likely light is to scatter; 0 is no bloom.

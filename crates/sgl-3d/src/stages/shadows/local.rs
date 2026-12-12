@@ -3,7 +3,7 @@
 //!
 //! Lights that cast a shadow and reach the camera's view are placed in the
 //! atlas by screen coverage (`atlas`, Godot's shadow atlas); lights it has
-//! no room for are lit without a shadow. A point light has six cube faces,
+//! no room for keep only their unshadowed share. A point light has six cube faces,
 //! laid out as Wicked Engine lays them; a spot light one face, or the cube
 //! faces its cone reaches when it is wider than a face (`shape`).
 //!
@@ -41,7 +41,7 @@
 //! (`FrameViews::instances`), the frame atlas and the static atlas, and the
 //! lights' shadow records, which group 0 binds.
 //! Honours: the effective local lights.
-//! Timing groups: `local shadow layers`, `local shadows`.
+//! Timing groups: `local shadow layers`, `local shadows`, `probe refresh shadows`.
 pub(crate) mod atlas;
 mod cache;
 mod plan;
@@ -49,9 +49,9 @@ mod shape;
 mod textures;
 
 use crate::Scene;
-use crate::shading::lights::{LOCAL_SHADOW_NONE, LocalShadowRecord};
+use crate::shading::lights::LocalShadowRecord;
 use crate::timing::GpuTiming;
-use crate::view::bindings::FrameBindings;
+use crate::view::bindings::{FrameBindings, RefreshGroups};
 use crate::view::compile::{Compiled, Compiler, Creation, Creator, SharedModule};
 use crate::view::draw_list::DrawInstances;
 use crate::view::frame::FrameContext;
@@ -59,6 +59,7 @@ use crate::view::pipelines::{GeometryPass, GeometryPipelines};
 use glam::{Mat4, Vec3};
 pub(crate) use plan::ShadowFrame;
 use plan::{Face, Work};
+use std::sync::{Arc, Weak};
 use textures::Atlases;
 
 /// The last rendered frame's local-light shadows
@@ -68,7 +69,8 @@ pub struct LocalShadowStats {
     /// Lights that cast a shadow, reach the camera's view and have one.
     pub shadowed: usize,
     /// Lights that cast a shadow and reach the camera's view, but for which
-    /// the atlas had no room: they are lit without a shadow.
+    /// the atlas had no room. Map receivers keep only the part of each
+    /// light exempt from shadows (`1 - shadow_opacity`).
     pub unshadowed: usize,
     /// Faces whose static layer was drawn.
     pub layers_drawn: usize,
@@ -80,7 +82,7 @@ pub struct LocalShadowStats {
 
 /// The planned faces' view uniforms, in one buffer a face a `stride`, and
 /// the shadow group 0 of each, which binds its uniform with the frame's. A
-/// frame uploads every face's in one write (`LocalShadows::upload_views`),
+/// frame uploads every face's in one write (`FaceViews::upload`),
 /// where a buffer a face took a write each; the buffer and groups grow to
 /// the most faces a frame has planned.
 struct FaceViews {
@@ -92,6 +94,62 @@ struct FaceViews {
 }
 
 impl FaceViews {
+    fn new(device: &wgpu::Device) -> Self {
+        Self {
+            buffer: None,
+            stride: (std::mem::size_of::<crate::shading::uniforms::ViewUniform>() as u64)
+                .next_multiple_of(u64::from(
+                    device.limits().min_uniform_buffer_offset_alignment,
+                )),
+            groups: Vec::new(),
+            staging: Vec::new(),
+        }
+    }
+
+    /// Uploads the planned faces' views, in one write.
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bindings: &FrameBindings,
+        frame: &wgpu::Buffer,
+        faces: &[Face],
+    ) {
+        if faces.is_empty() {
+            return;
+        }
+        if self.groups.len() < faces.len() {
+            let capacity = faces.len().next_power_of_two();
+            let buffer = crate::counters::buffer(
+                device,
+                &wgpu::BufferDescriptor {
+                    label: Some("local light shadow faces"),
+                    size: capacity as u64 * self.stride,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            );
+            self.groups = (0..capacity)
+                .map(|index| {
+                    bindings.shadow_group_at(
+                        device,
+                        FaceViews::binding(&buffer, self.stride, index),
+                        frame,
+                    )
+                })
+                .collect();
+            self.buffer = Some(buffer);
+        }
+        let stride = self.stride as usize;
+        self.staging.clear();
+        self.staging.resize(faces.len() * stride, 0);
+        for (face, bytes) in faces.iter().zip(self.staging.chunks_mut(stride)) {
+            let uniform = bytemuck::bytes_of(&face.view.uniform);
+            bytes[..uniform.len()].copy_from_slice(uniform);
+        }
+        crate::counters::write_buffer(queue, self.buffer.as_ref().unwrap(), 0, &self.staging);
+    }
+
     /// Face `index`'s uniform in `buffer`.
     fn binding(buffer: &wgpu::Buffer, stride: u64, index: usize) -> wgpu::BufferBinding<'_> {
         wgpu::BufferBinding {
@@ -113,22 +171,144 @@ pub(crate) struct CaptureShadows {
     groups: Vec<wgpu::BindGroup>,
 }
 
-/// A live probe refresh's copy of a frame's shadow records
-/// (`Local::refresh_records`), which what refreshes the probes keeps from
-/// call to call.
-#[derive(Default)]
-pub(crate) struct RefreshRecords {
-    buffer: Option<wgpu::Buffer>,
-    /// What `buffer` holds once the writes queued so far land.
-    records: Vec<LocalShadowRecord>,
+/// One atlas shared by all the renderer's live probes. A changed face
+/// draws all its casters at once, so no second static atlas is needed.
+pub(crate) struct RefreshShadows {
+    borrowers: Vec<Weak<RefreshGroups>>,
+    size: u32,
+    atlas: Option<textures::Atlas>,
+    plan: plan::Plan,
+    views: FaceViews,
+    records: wgpu::Buffer,
+    written: Vec<LocalShadowRecord>,
 }
 
-impl RefreshRecords {
-    /// The records, as `Local::refresh_records` last wrote them.
-    pub fn buffer(&self) -> &wgpu::Buffer {
-        self.buffer
-            .as_ref()
-            .expect("refresh_records fills it before it is bound")
+impl Drop for RefreshShadows {
+    fn drop(&mut self) {
+        self.invalidate_bindings();
+    }
+}
+
+impl RefreshShadows {
+    fn invalidate_bindings(&mut self) {
+        for groups in self.borrowers.drain(..).filter_map(|weak| weak.upgrade()) {
+            for group in groups.lock().unwrap().iter_mut().flatten() {
+                group.forget();
+            }
+        }
+    }
+
+    pub fn new(device: &wgpu::Device, size: u32) -> Self {
+        Self {
+            borrowers: Vec::new(),
+            size,
+            atlas: None,
+            plan: plan::Plan::refresh(size),
+            views: FaceViews::new(device),
+            records: records_buffer(device, 1),
+            written: vec![LocalShadowRecord::NONE],
+        }
+    }
+
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    pub fn resize(&mut self, size: u32) {
+        if self.size != size {
+            self.invalidate_bindings();
+            self.plan = plan::Plan::refresh(size);
+            self.atlas = None;
+            self.size = size;
+        }
+    }
+
+    /// Place lights for the probe even before the camera's first frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        &mut self,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        bindings: &FrameBindings,
+        (scene, drawn): (&Scene, &mut DrawInstances),
+        (center, uniform): (Vec3, &wgpu::Buffer),
+        frame: ShadowFrame,
+        enabled: bool,
+        size: u32,
+    ) {
+        self.resize(size);
+        self.borrowers.retain(|weak| weak.strong_count() != 0);
+        let groups = Arc::downgrade(&bindings.refresh);
+        if !self.borrowers.iter().any(|weak| weak.ptr_eq(&groups)) {
+            self.borrowers.push(groups);
+        }
+        self.plan.place_capture(scene, center, enabled);
+        self.plan.prepare(drawn, scene, frame, true);
+        if self.atlas.is_none() && !self.plan.faces().is_empty() {
+            self.atlas = Some(textures::Atlas::new(
+                device,
+                "probe refresh local shadows",
+                size,
+            ));
+        }
+        self.views
+            .upload(device, queue, bindings, uniform, self.plan.faces());
+        let records = self.plan.records();
+        if self.written.len() < records.len() {
+            self.records = records_buffer(device, records.len());
+            self.written = vec![LocalShadowRecord::NONE; records.len()];
+        }
+        write_changed(queue, &self.records, &mut self.written, records);
+    }
+
+    /// The refresh borrows only the view's clear pipeline, never its maps.
+    pub fn encode(
+        &self,
+        local: &mut Local,
+        compiler: &Compiler,
+        encoder: &mut wgpu::CommandEncoder,
+        (scene, pipelines, drawn): (&Scene, &mut GeometryPipelines, &DrawInstances),
+        timing: Option<&GpuTiming>,
+    ) {
+        if self.plan.faces().is_empty() {
+            return;
+        }
+        let atlas = self.atlas.as_ref().expect("a placed refresh shadow");
+        let clear = local.clear_pipeline(compiler);
+        let mut pass = begin(
+            encoder,
+            timing,
+            &atlas.target,
+            super::directional::CAPTURE_TIMING,
+        );
+        for (index, face) in self.plan.faces().iter().enumerate() {
+            limit(&mut pass, face);
+            if let Some(clear) = &clear {
+                pass.set_pipeline(clear);
+                pass.draw(0..3, 0..1);
+            }
+            pass.set_bind_group(0, &self.views.groups[index], &[]);
+            face.casters.draw(
+                scene,
+                pipelines,
+                drawn,
+                &mut pass,
+                GeometryPass::LocalShadow,
+            );
+        }
+    }
+
+    pub fn bindings<'a>(&'a self, local: &'a Local) -> crate::view::bindings::LocalShadows<'a> {
+        crate::view::bindings::LocalShadows {
+            atlas: self
+                .atlas
+                .as_ref()
+                .map_or(&local.stand_in, |atlas| &atlas.sampled),
+            records: &self.records,
+        }
+    }
+
+    pub fn finish(&mut self) {
+        self.plan.finish();
     }
 }
 
@@ -144,10 +324,6 @@ pub(crate) struct Local {
     pub records: wgpu::Buffer,
     /// What `records` holds once the writes queued so far land.
     written: Vec<LocalShadowRecord>,
-    /// The scene, and its render origin, of the frame those records and the
-    /// frame atlas were last prepared for; none before a frame and after
-    /// the atlases are released.
-    placed: Option<(u64, glam::DVec3)>,
     face_shader: SharedModule,
     clear: Compiled<wgpu::RenderPipeline>,
     copy: Compiled<wgpu::RenderPipeline>,
@@ -255,22 +431,31 @@ impl Local {
             stand_in: textures::stand_in(device),
             records: records_buffer(device, 1),
             written: vec![LocalShadowRecord::NONE],
-            placed: None,
             face_shader: SharedModule::composed("local light shadow copy", &COPY),
             clear: Compiled::default(),
             copy: Compiled::default(),
             copy_layout,
             plan: plan::Plan::new(size),
-            views: FaceViews {
-                buffer: None,
-                stride: (std::mem::size_of::<crate::shading::uniforms::ViewUniform>() as u64)
-                    .next_multiple_of(u64::from(
-                        device.limits().min_uniform_buffer_offset_alignment,
-                    )),
-                groups: Vec::new(),
-                staging: Vec::new(),
-            },
+            views: FaceViews::new(device),
         }
+    }
+
+    fn clear_pipeline(&mut self, compiler: &Compiler) -> Option<wgpu::RenderPipeline> {
+        let shader = &self.face_shader;
+        self.clear
+            .get(compiler, "local shadow clear", || {
+                let shader = shader.clone();
+                move |creator: &Creator<'_>| {
+                    face_pipeline(
+                        creator,
+                        "local light shadow face clear",
+                        shader.get(creator.device()),
+                        &[],
+                        None,
+                    )
+                }
+            })
+            .cloned()
     }
 
     /// The pipelines the planned faces draw with before their casters:
@@ -282,23 +467,8 @@ impl Local {
         let faces = self.plan.faces();
         let clears = faces.iter().any(|face| face.work != Work::Moving);
         let copies = faces.iter().any(|face| face.work != Work::Full);
+        let clear = clears.then(|| self.clear_pipeline(compiler)).flatten();
         let shader = &self.face_shader;
-        let clear = clears
-            .then(|| {
-                self.clear.get(compiler, "local shadow clear", || {
-                    let shader = shader.clone();
-                    move |creator: &Creator<'_>| {
-                        face_pipeline(
-                            creator,
-                            "local light shadow face clear",
-                            shader.get(creator.device()),
-                            &[],
-                            None,
-                        )
-                    }
-                })
-            })
-            .flatten();
         let copy_layout = &self.copy_layout;
         let copy = copies
             .then(|| {
@@ -317,7 +487,7 @@ impl Local {
             })
             .flatten();
         FacePipelines {
-            clear: clear.map(|pipeline| pipeline.clone()),
+            clear,
             copy: copy.map(|pipeline| pipeline.clone()),
         }
     }
@@ -333,7 +503,6 @@ impl Local {
         self.size = size;
         self.atlases = None;
         self.plan = plan::Plan::new(size);
-        self.placed = None;
     }
 
     /// Releases the atlases and forgets every placement and static layer,
@@ -342,19 +511,12 @@ impl Local {
     pub fn release(&mut self) {
         self.atlases = None;
         self.plan = plan::Plan::new(self.size);
-        self.placed = None;
     }
 
     /// Creates the atlases once the plan places a shadow: before a face is
     /// drawn or a record that places one is written.
     fn create_when_placed(&mut self, device: &wgpu::Device) {
-        if self.atlases.is_none()
-            && self
-                .plan
-                .records()
-                .iter()
-                .any(|record| record.kind != LOCAL_SHADOW_NONE)
-        {
+        if self.atlases.is_none() && self.plan.records().iter().any(LocalShadowRecord::placed) {
             self.atlases = Some(Atlases::new(device, &self.copy_layout, self.size));
         }
     }
@@ -414,9 +576,9 @@ impl Local {
         draw: bool,
     ) {
         self.plan.prepare(drawn, scene, frame, draw);
-        self.placed = Some((scene.id, scene.origin()));
         self.create_when_placed(device);
-        self.upload_views(device, queue, bindings);
+        self.views
+            .upload(device, queue, bindings, &bindings.frame, self.plan.faces());
         let records = self.plan.records();
         if self.written.len() < records.len() {
             // A new buffer holds zeros: every light without a shadow.
@@ -424,53 +586,6 @@ impl Local {
             self.written = vec![LocalShadowRecord::NONE; records.len()];
         }
         write_changed(queue, &self.records, &mut self.written, records);
-    }
-
-    /// Writes into `held` the shadow records a live probe's refresh of
-    /// `scene` binds with the frame's atlas (`atlas`): the last prepared
-    /// frame's, each placed shadow marked as held, since the frame atlas
-    /// holds every caster of every light it places, a moved light's too,
-    /// whose static layers hold nothing (the register's S-31). No shadow
-    /// where the atlas was last prepared for another scene or render
-    /// origin, or not at all. The refresh places and draws nothing, and
-    /// `held`'s buffer is written only when the records changed and made
-    /// anew only to grow.
-    pub fn refresh_records(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        scene: &Scene,
-        held: &mut RefreshRecords,
-    ) {
-        let placed = self.placed == Some((scene.id, scene.origin()));
-        let records = if placed { &self.written[..] } else { &[] };
-        let room = held.records.len();
-        if held.buffer.is_none() || room < records.len() {
-            let room = records.len().max(1).next_power_of_two();
-            held.buffer = Some(records_buffer(device, room));
-            // A new buffer holds zeros: every light without a shadow.
-            held.records = vec![LocalShadowRecord::NONE; room];
-        }
-        // Past the frame's records, lights without a shadow.
-        let mut changed = false;
-        for (index, slot) in held.records.iter_mut().enumerate() {
-            let record = records
-                .get(index)
-                .map_or(LocalShadowRecord::NONE, |record| LocalShadowRecord {
-                    layers: u32::from(record.kind != LOCAL_SHADOW_NONE),
-                    ..*record
-                });
-            changed |= bytemuck::bytes_of(&record) != bytemuck::bytes_of(slot);
-            *slot = record;
-        }
-        if changed {
-            crate::counters::write_buffer(
-                queue,
-                held.buffer.as_ref().unwrap(),
-                0,
-                bytemuck::cast_slice(&held.records),
-            );
-        }
     }
 
     /// Places the static layers a probe capture at `center` of `scene`
@@ -494,7 +609,8 @@ impl Local {
         self.plan
             .prepare_capture(drawn, scene, center, frame, enabled);
         self.create_when_placed(device);
-        self.upload_views(device, queue, bindings);
+        self.views
+            .upload(device, queue, bindings, &bindings.frame, self.plan.faces());
         let faces = self.plan.faces().len();
         CaptureShadows {
             records: crate::scene::buffer(
@@ -539,50 +655,6 @@ impl Local {
     /// Commits the last capture, once submitted.
     pub fn finish_capture(&mut self) {
         self.plan.finish();
-    }
-
-    /// Uploads the planned faces' views, in one write.
-    fn upload_views(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        bindings: &FrameBindings,
-    ) {
-        let faces = self.plan.faces();
-        if faces.is_empty() {
-            return;
-        }
-        let views = &mut self.views;
-        if views.groups.len() < faces.len() {
-            let capacity = faces.len().next_power_of_two();
-            let buffer = crate::counters::buffer(
-                device,
-                &wgpu::BufferDescriptor {
-                    label: Some("local light shadow faces"),
-                    size: capacity as u64 * views.stride,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            );
-            views.groups = (0..capacity)
-                .map(|index| {
-                    bindings.shadow_group_at(
-                        device,
-                        FaceViews::binding(&buffer, views.stride, index),
-                        &bindings.frame,
-                    )
-                })
-                .collect();
-            views.buffer = Some(buffer);
-        }
-        let stride = views.stride as usize;
-        views.staging.clear();
-        views.staging.resize(faces.len() * stride, 0);
-        for (face, bytes) in faces.iter().zip(views.staging.chunks_mut(stride)) {
-            let uniform = bytemuck::bytes_of(&face.view.uniform);
-            bytes[..uniform.len()].copy_from_slice(uniform);
-        }
-        crate::counters::write_buffer(queue, views.buffer.as_ref().unwrap(), 0, &views.staging);
     }
 
     /// Draws the faces whose content changed: static layers first, then the

@@ -430,19 +430,11 @@ fn the_deferred_resolve_lights_every_surface_as_its_fragment_would() {
     );
 }
 
-/// Plausible defect: completion's deferred light occludes the light it gathers
-/// along a bent normal, which source completion occludes again, or loses
-/// it where ambient occlusion has no bent normal to give: an occluded
-/// corner then takes less light than the open floor from a sky that is the
-/// same in every direction. The fixture: a corner of a floor and two walls
-/// under a uniform sky fill and no other light, ambient occlusion at High,
-/// beyond a volume of probes, so every pixel's light is the frame's
-/// ambient gathered along its bent normal. Furnace oracle: completion
-/// gives every surface it lights the same light, to 1e-4 of it, in the
-/// open and deep in the corner; ambient occlusion bends the normals there,
-/// so the comparison is not vacuous.
+/// In a corner under directional fill, a bent lookup normal would mix
+/// different amounts of sky and ground before applying contact shading.
+/// Compare pre-occlusion light and final output with AO disabled.
 #[test]
-fn a_uniform_sky_lights_every_bent_normal_alike() {
+fn directional_fill_is_occluded_only_after_the_world_lookup() {
     let Some(gpu) = gpu() else { return };
     let lens = View {
         size: [96, 96],
@@ -450,18 +442,22 @@ fn a_uniform_sky_lights_every_bent_normal_alike() {
         near: 0.05,
     };
     let mut rig = Rig::new(&gpu, lens, Antialiasing::Off, 0.);
+    rig.add_view(lens, Antialiasing::Off);
     for view in &mut rig.views {
         view.settings.dynamic_gi = settings::DynamicGiQuality::High;
-        view.settings.ambient_occlusion = settings::AmbientOcclusionQuality::High;
         view.settings.diagnostics.capture_dynamic_gi_light = true;
         view.input.diffuse_environment.intensity = 0.;
         view.input.hemisphere_light = HemisphereLight {
             sky_color: [0.4; 3],
-            ground_color: [0.4; 3],
+            ground_color: [0.04; 3],
             intensity: 1.,
         };
     }
-    rig.look(Pose::at(Vec3::new(1.2, 1.2, 1.8)));
+    rig.views[0].settings.ambient_occlusion = settings::AmbientOcclusionQuality::High;
+    rig.views[1].settings.ambient_occlusion = settings::AmbientOcclusionQuality::Off;
+    for i in 0..2 {
+        rig.look_view(i, Pose::at(Vec3::new(1.2, 1.2, 1.8)));
+    }
     // The probes stand twenty metres away.
     rig.scene
         .set_dynamic_gi_volumes(&rig.gpu.device, &[about(Vec3::splat(20.), 1., 4)])
@@ -476,40 +472,29 @@ fn a_uniform_sky_lights_every_bent_normal_alike() {
     for frame in 0..32 {
         rig.render(frame);
     }
-    let occlusion = rig.read(DiagnosticTarget::AmbientOcclusion);
-    let light = rig.read(DiagnosticTarget::DynamicGiLight);
-    let lit: Vec<_> = pixels(light.size)
-        .filter(|&pixel| light.at(pixel)[0] > 0.)
-        .collect();
-    let bent = lit
-        .iter()
-        .filter(|&&pixel| {
-            let [visibility, x, y, z] = occlusion.at(pixel);
-            visibility < 0.8 && Vec3::new(x, y, z).length() > 0.5
-        })
-        .count();
-    let mean = lit.iter().map(|&pixel| light.at(pixel)[0]).sum::<f32>() / lit.len() as f32;
-    let most = lit
-        .iter()
-        .map(|&pixel| {
-            let [r, g, b, _] = light.at(pixel);
-            [r, g, b]
-                .iter()
-                .map(|&c| (c / mean - 1.).abs())
-                .fold(0., f32::max)
-        })
-        .fold(0., f32::max);
-    eprintln!(
-        "{} pixels deferred, {bent} of them occluded and bent; light {mean}, departing by at most {most}",
-        lit.len()
-    );
-    assert!(
-        lit.len() > 96 * 96 / 2,
-        "completion lit {} pixels",
-        lit.len()
-    );
-    assert!(bent > 100, "ambient occlusion bent {bent} normals");
-    assert!(most <= 1e-4, "the light departs from its mean by {most}");
+    let [ao_light, light] = [0, 1].map(|i| rig.read_view(i, DiagnosticTarget::DynamicGiLight));
+    let [ao_scene, scene] = [0, 1].map(|i| rig.read_view(i, DiagnosticTarget::Composite));
+    let mut corners = 0;
+    let mut minimum = f32::MAX;
+    let mut maximum = 0f32;
+    for pixel in pixels(light.size) {
+        let level = light.at(pixel)[0];
+        if level <= 0. {
+            continue;
+        }
+        minimum = minimum.min(level);
+        maximum = maximum.max(level);
+        assert_eq!(
+            ao_light.at(pixel),
+            light.at(pixel),
+            "lookup changed at {pixel:?}"
+        );
+        if ao_scene.at(pixel)[0] < 0.8 * scene.at(pixel)[0] {
+            corners += 1;
+        }
+    }
+    assert!(maximum > minimum * 1.1, "uniform fill {minimum}..{maximum}");
+    assert!(corners > 100, "only {corners} contact pixels darkened");
 }
 
 /// A room whose six inward-facing single-sided walls lie directly on interior
@@ -796,10 +781,14 @@ fn the_deferred_resolve_matches_inline_with_ambient_floor() {
     };
     let mut rig = Rig::new(&gpu, lens, Antialiasing::Off, 0.);
     rig.add_view(lens, Antialiasing::Off);
+    rig.add_view(lens, Antialiasing::Off);
     for (index, view) in rig.views.iter_mut().enumerate() {
         view.settings.dynamic_gi = settings::DynamicGiQuality::High;
         view.settings.diagnostics.disable.deferred_gi = index == 1;
         view.settings.diagnostics.capture_dynamic_gi_light = true;
+        if index == 2 {
+            view.settings.ambient_occlusion = settings::AmbientOcclusionQuality::High;
+        }
         view.input.hemisphere_light = HemisphereLight {
             sky_color: [0.3, 0.35, 0.5],
             ground_color: [0.1, 0.08, 0.06],
@@ -807,7 +796,7 @@ fn the_deferred_resolve_matches_inline_with_ambient_floor() {
         };
         view.input.ambient_floor = floor;
     }
-    for index in 0..2 {
+    for index in 0..3 {
         rig.look_view(index, Pose::at(eye));
     }
     // DDGI covers the left half; fade crosses the middle.
@@ -889,9 +878,20 @@ fn the_deferred_resolve_matches_inline_with_ambient_floor() {
         .filter(|&pixel| resolved.at(pixel)[..3].iter().any(|&c| c > 0.))
         .count();
     let [deferred, inline] = [0, 1].map(|index| rig.read_view(index, DiagnosticTarget::Composite));
+    // The same open indirect radiance must reach both deferred views.
+    // Corners must still darken in the final image when AO is applied.
+    let ao_light = rig.read_view(2, DiagnosticTarget::DynamicGiLight);
+    let occluded = rig.read_view(2, DiagnosticTarget::Composite);
+    let mut darkened = false;
     let mut most = (0f32, [0; 2]);
     for pixel in pixels(deferred.size) {
         let [d, i] = [deferred.at(pixel), inline.at(pixel)];
+        assert_eq!(
+            resolved.at(pixel),
+            ao_light.at(pixel),
+            "AO moved GI at {pixel:?}"
+        );
+        darkened |= occluded.at(pixel)[0] < d[0] * (1. - PARITY);
         for c in 0..3 {
             let departure = (d[c] - i[c]).abs() / i[c].abs().max(1e-3);
             if departure > most.0 {
@@ -899,6 +899,7 @@ fn the_deferred_resolve_matches_inline_with_ambient_floor() {
             }
         }
     }
+    assert!(darkened, "no surface showed contact occlusion");
     eprintln!(
         "AmbientFloor parity: {lit} pixels deferred; max departure {} at {:?} \
          (deferred {:?}, inline {:?}, resolved {:?})",

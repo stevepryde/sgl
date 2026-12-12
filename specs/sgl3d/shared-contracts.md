@@ -64,18 +64,18 @@ and the change that adds another states the floor it needs in S3D-1 or folds two
 into one (the probe collection holds its world grid; the decals' indices share the clusters'
 lists). Sampled textures follow the binding tiers ([Binding
 tiers](../sgl3d-architecture.md#designs-that-span-stages)): Basic below 48 sampled textures a stage and Extended at
-48 or more. Lit group 0 binds eight sampled textures for fragments on Extended
-and seven on Basic. Only Extended binds the dynamic GI probe texture and its
-`linear_sampler`. Group 2 binds 19 and four material textures respectively.
-Blended draws add seven and two in group 3 (below), for totals of 34 and 13.
-Compute sees seven and six textures in lit group 0, since only fragments read fog.
-The world-space trace binds 13 and 12 to its compute stage (with the receivers'
+48 or more. Lit group 0 binds eight sampled textures for fragments on both tiers, including
+the dynamic GI probe texture, filtered with its
+`linear_sampler`. Group 2 binds 19 material textures on Extended and four on Basic.
+Blended draws add seven and two in group 3 (below), for totals of 34 and 14.
+Compute sees seven textures in lit group 0, since only fragments read fog.
+The world-space trace binds 13 to its compute stage (with the receivers'
 depth, normals, material and anisotropy/environment scale, their source identities and its ray list) and 3 storage
 textures (its targets), and its classification, a pass of its own, 4 storage textures (the
 trace's targets and the ray list), wgpu's default `max_storage_textures_per_shader_stage` ,
-and 1 storage buffer (the rays' count). The dynamic GI trace, on Extended alone,
+and 1 storage buffer (the rays' count). The dynamic GI trace
 binds eight sampled textures (lit group 0 and its ray list). The ray-traced shadow
-trace binds ten and nine (lit group 0 and the G-buffer's depth, normals and F0).
+trace binds ten (lit group 0 and the G-buffer's depth, normals and F0).
 `graphics_device::limits` requests the adapter's, and the change that adds another states
 the tier that binds it, with its fallback below that tier, or folds two textures into one
 (one lookup-table texture holds the rectangle lights' fit and the DFG table, the sheen's
@@ -97,8 +97,8 @@ declares and `shading::bind::tlas_entry` builds (COMPUTE visible: every pass tha
 a compute pass), lent by the renderer from the scene as the ray-hit group is; group 1 is
 unchanged ([Hardware ray tracing](../sgl3d-architecture.md#designs-that-span-stages)). The opaque stage's lighting
 pass, in its two-pass form while ray-traced shadows run, binds the ray-traced shadow stage's
-mask and slot table at its group 3 (`bind_shadow_mask.wgsl`), one sampled texture more, 15
-on Basic and 33 on Extended; every other lit composition binds none, the opaque stage's
+mask and slot table at its group 3 (`bind_shadow_mask.wgsl`), one sampled texture more, 13
+on Basic and 28 on Extended; every other lit composition binds none, the opaque stage's
 lighting part binding the contact mask there instead while contact shadows run ([Ray-traced
 shadows](../sgl3d-architecture.md#designs-that-span-stages)). On Metal, wgpu 30 caps a stage's buffers of every kind
 (storage, uniform, vertex) and acceleration structures together at 29
@@ -467,7 +467,12 @@ atlas bound the same frame: a light's edit writes it from the layout the next up
 and the upload that packs the atlas anew rewrites every cookied light's record with the
 decals'. A light's shadow record, at the same index in a buffer the shadow stage writes when
 a light's record changes (its copy follows the queued writes, which an abandoned frame does
-not undo), places its faces in the local-light atlas; a light without one is unshadowed. One
+not undo), places its faces in the local-light atlas. The record distinguishes
+a light with no shadow requested from an unavailable map. The former has
+full visibility. For overflow or a casting light culled outside the camera,
+map consumers (both surface sides, fog, captures and reflected hits) take
+zero visibility before shadow opacity. Real visibility queries by GI
+rays are independent of map admission. One
 sampling function per shadow kind, and one set of filters and receiver bias for every 2D
 shadow map, in `shading::shadow_sampling` : Bevy's Castano '13 kernel, its Jimenez '14
 spiral where temporal antialiasing resolves it, its one hardware 2×2 tap for the camera's
@@ -698,7 +703,9 @@ reads records of the size it always did, as Godot keeps instance uniforms apart 
 instance records ([Programmable surfaces](../sgl3d-architecture.md#designs-that-span-stages)). An instance's
 material override (`Scene::set_instance_material_override`, [D-109](../decisions.md) ) is its
 record's too: the tint with the alpha as applied (clamped to 0..1), the added emission, and
-two flags, `OBJECT_HAS_OVERRIDE` , without which no reader takes the fields, so a zeroed
+three flags. `OBJECT_NO_GI_EMISSION` suppresses an instance’s own emission only at probe
+hits, preserving camera and reflection emission and never enabling emission on a material
+which has disabled it. The other two are `OBJECT_HAS_OVERRIDE` , without which no reader takes the fields, so a zeroed
 record is a plain instance's, and `OBJECT_OVERRIDE_BLENDED` , set where the alpha is under
 0.999: a fade. One module reads them, `shading/object_override.wgsl` , and every reader of a
 material's base colour, alpha or emission takes them through it, at one point each: raster's
@@ -1150,10 +1157,10 @@ the same halves when a frame is rendered again.
 
 The renderer resolves requested settings into one effective configuration per frame. Stages
 read only that, and report why a choice could not run. `Settings::dynamic_gi`
-(`DynamicGiQuality`: `Off` , `Low` , `High` ; `High` by default) is the dynamic GI volume's
+(`DynamicGiQuality`: `Off`, `Low`, `High`, `Ultra`, `High` by default) is the dynamic GI volume's
 quality tier: the most rays a probe traces a frame, Wicked's 256 at High; the volume's
 placement is content, and everything else about it is SGL3D's (S3D-6); it resolves to `Off`
-on a device of the Basic binding tier, reported by `Renderer::dynamic_gi_in_effect`
+when the scene has ray data disabled, reported by `Renderer::dynamic_gi_in_effect`
 ([Binding tiers](../sgl3d-architecture.md#designs-that-span-stages)). `Settings::hardware_ray_tracing` (`bool`,
 `false` : off by default and in every preset, the game opts in, the owner's decision,
 [D-28](../decisions.md) ) traces every scene ray through the device's acceleration structures

@@ -45,8 +45,8 @@
 //   them (Wicked has one period a surfel, so its phases need not nest).
 // - A small grid can seed all probes together (G-1). Otherwise the
 //   budget replaces the restart's own (#152): probes not yet blended
-//   start, the nearest the camera first (`rank` and `threshold` choose
-//   them), at the most rays with what the blended probes leave, which is at
+//   start, visible cells first by distance (`rank` and `threshold` choose
+//   them), with what the blended probes leave, which is at
 //   least half the budget, and all of it after a restart; a probe not yet
 //   started traces nothing and weighs nothing in the sample, so its
 //   receivers keep their fallback. The blends run over the probes that
@@ -76,12 +76,11 @@
 // RTXGI's every update does, tripled the probes waiting to start in motion
 // at High and multiplied them about 6.7 times at Low on Hyperdrive's course
 // (#196), as the budget leaves starting probes their
-// share. Changed: an inactive probe (ddgi_probe_active) traces the fewest
-// others, a bucket, beside its fixed rays, and still blends them, where
-// RTXGI's inactive probes trace their fixed rays alone and blend nothing:
-// its depth and irradiance stay warm, so it lights rightly the turn it
-// becomes active again. A dormant probe, with no
-// surface in its cell, traces the fewest too, staying warm for the moving
+// share. Changed: an inactive probe (ddgi_probe_active) normally traces
+// a bucket beside its fixed rays, where RTXGI's inactive probes trace
+// fixed rays alone. A geometry change gives it a fresh sphere in case
+// it wakes. A confirmed dormant probe, with no surface in its cell,
+// traces the fewest too, staying warm for the moving
 // receivers it lights, unless a moving instance's bounds reach into its
 // cell: then it traces as an active probe does, so the light about the
 // instance keeps up with it. A volume that has converged while what its
@@ -106,7 +105,7 @@
 // rays a probe passed the largest texture on a large lattice (D-169).
 @group(0) @binding(0) var<uniform> volume:DdgiVolume;
 @group(0) @binding(1) var<storage,read> variance:array<u32>;
-@group(0) @binding(2) var<storage,read> probe_states:array<vec4<u32>>;
+@group(0) @binding(2) var<storage,read_write> probe_states:array<vec4<u32>>;
 // Each blended probe's request and periods, and each probe not yet
 // blended's starting rays and bin (`rank`), which the claim reads so that
 // every pass agrees on them; then the rays it traces this frame beside its
@@ -152,8 +151,36 @@ fn ddgi_near_moving(position:vec3<f32>)->bool {
  }
  return false;
 }
+// Each rank lane stamps its cell. Only the depth update consumes a
+// turn, so a probe denied a grant keeps its pending edit (G-12).
+fn ddgi_local_edits(index:u32,position:vec3<f32>,previous:DdgiProbe)->DdgiProbe {
+ let count=min(volume.edit_count,DDGI_MOST_MOVING_BOUNDS);
+ if count==0u {
+  return previous;
+ }
+ var probe=previous;
+ for (var i=0u;i<count;i++) {
+  let bounds=moving_bounds[min(volume.moving_count,DDGI_MOST_MOVING_BOUNDS)+i];
+  let nearby=all(bounds.min<=position) && all(bounds.max>=position);
+  if bounds.kind==2u {
+   if nearby {
+    probe.geometry_turns=4u;
+   }
+   let center=.5*bounds.min+.5*bounds.max;
+   if nearby || distance(position,center)<=bounds.sky_reach {
+    probe.sky_turns=3u;
+   }
+  } else if nearby {
+   probe.light_turns=4u;
+  }
+ }
+ if probe.light_turns!=previous.light_turns || probe.geometry_turns!=previous.geometry_turns || probe.sky_turns!=previous.sky_turns {
+  probe_states[index]=ddgi_pack_probe(probe);
+ }
+ return probe;
+}
 // The rays the probes not yet blended start with, by their distance from
-// the camera in spacings, which start nearest first.
+// the camera in spacings, nearest first within each frustum group.
 const RAMP_BINS:u32=1024u;
 // The lengthenings of every period the allocation weighs: by 1, 2, 4 and
 // so on to 64.
@@ -254,14 +281,14 @@ fn ddgi_turn(index:u32,period:u32,stride:u32,frame:u32)->bool {
  let periods=(hash>>24u)&((1u<<stride)-1u);
  return (frame+within+periods*period)%(period<<stride)==0u;
 }
-// The rays a probe that far away traces beside its fixed rays at most this
-// frame: the tier's most within a spacing, falling over DDGI_PERIOD_LEVELS
-// levels to DDGI_FARTHEST_RAYS of it (Wicked's ray_boost), in buckets.
-fn ddgi_most_rays(spacings:f32)->u32 {
- let most=f32(min(volume.max_rays,DDGI_MOST_RAYS));
- let rays=most*mix(1.,DDGI_FARTHEST_RAYS,saturate(ddgi_level(spacings)/DDGI_PERIOD_LEVELS));
+// Quantise Wicked's ray_boost at the same distance levels as the
+// period. Camera motion within a band changes neither cadence nor count.
+fn ddgi_most_rays(period:u32)->u32 {
+ let most=min(volume.max_rays,DDGI_MOST_RAYS);
+ let level=min(f32(period),DDGI_PERIOD_MAX)-1.;
+ let rays=f32(most)*mix(1.,DDGI_FARTHEST_RAYS,level/DDGI_PERIOD_LEVELS);
  let buckets=u32(round(rays/f32(DDGI_RAY_BUCKET_COUNT)));
- return clamp(buckets*DDGI_RAY_BUCKET_COUNT,DDGI_RAY_BUCKET_COUNT,u32(most));
+ return clamp(buckets*DDGI_RAY_BUCKET_COUNT,DDGI_RAY_BUCKET_COUNT,most);
 }
 // The rays a probe traces on its turn beside `fixed_rays` fixed rays, of
 // `rays` it asks for: within the most rays a probe traces a turn, its most
@@ -300,23 +327,32 @@ fn rank(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroups) gro
  if probe_index>=volume.probe_count || ddgi_paused() {
   return;
  }
- let probe=ddgi_unpack_probe(probe_states[probe_index]);
+ let old=ddgi_unpack_probe(probe_states[probe_index]);
  let lattice=ddgi_probe_lattice(ddgi_probe_coord(probe_index,volume.probes),volume.probes,volume.scroll);
- let spacings=ddgi_spacings_away(ddgi_probe_position_rest(lattice,volume.origin,volume.spacing));
+ let rest=ddgi_probe_position_rest(lattice,volume.origin,volume.spacing);
+ let probe=ddgi_local_edits(probe_index,rest,old);
+ let spacings=ddgi_spacings_away(rest);
+ let distance_period=ddgi_period(spacings);
+ // Keep up with a visible moving occluder. Its distant projected shadow
+ // still receives the edit but does not force the whole stack to slow.
+ let nearby_edit=probe.geometry_turns>0u && ddgi_near_moving(rest) && camera_frustum_intersects(rest,length(volume.spacing));
+ let period=select(distance_period,1u,nearby_edit);
+ // The first classification and a possible wake need 32 sphere rays
+ // even after emitter draws. The split grants eight emitter rays for
+ // either a 32- or a 40-ray batch, so one adjustment suffices.
+ let classification=DDGI_FIXED_RAYS+ddgi_area_count(DDGI_FIXED_RAYS,volume.emitter_info.x);
+ let most=ddgi_most_rays(distance_period);
  if !probe.blended {
-  var starting=ddgi_most_rays(spacings);
-  // Seed every cell together on a cold start or a teleport if the
-  // budget can cover a full classification set plus a light bucket
-  // per cell. Never seed below the tier's farthest-probe density:
-  // sparse seeds miss thin emitters even after many later updates.
-  if volume.frame==0u || any(vec3<u32>(abs(volume.scrolled))>=volume.probes) {
-   let share=ddgi_budget()/max(volume.probe_count,1u);
-   let minimum=max(DDGI_FIXED_RAYS+DDGI_RAY_BUCKET_COUNT,u32(f32(volume.max_rays)*DDGI_FARTHEST_RAYS));
-   if share>=minimum {
-    starting=min(starting,share/DDGI_RAY_BUCKET_COUNT*DDGI_RAY_BUCKET_COUNT);
-   }
-  }
-  let bin=ramp_bin(spacings);
+  // A lattice fitting one full-density standalone frame (BUDGET_PROBES)
+  // starts at that density, even when sharing the frame with a stack.
+  // A cold seed must not depend on the ledger's changing remainder.
+  let seed=max(classification,u32(f32(volume.max_rays)*DDGI_FARTHEST_RAYS));
+  let partial=any(volume.scrolled!=vec3(0)) && all(vec3<u32>(abs(volume.scrolled))<volume.probes);
+  let density=select(min(most,seed),most,partial);
+  let starting=select(max(classification,density),volume.max_rays,volume.probe_count<=128u);
+  let in_view=camera_frustum_intersects(rest,length(volume.spacing));
+  let half=RAMP_BINS/2u;
+  let bin=min(ramp_bin(spacings),half-1u)+select(half,0u,in_view);
   ray_counts[probe_index]=starting|(bin<<16u);
   atomicAdd(&allocation.bins[bin],starting);
   atomicAdd(&allocation.unblended,1u);
@@ -324,25 +360,30 @@ fn rank(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroups) gro
   return;
  }
  let position=ddgi_probe_position(lattice,volume.origin,volume.spacing,probe.offset);
- let period=ddgi_period(spacings);
  var inconsistency=0.;
  var request=DDGI_RAY_BUCKET_COUNT;
- if ddgi_probe_active(probe) && (probe.surfaced || ddgi_near_moving(position)) {
-  // A dormant probe beside a moving receiver also supplies light.
-  // Changing its ray count with inconsistency changes the directions
-  // at the same phase and makes a stationary object flicker. Vary
-  // cadence and keep the same density as for a surfaced probe.
-  let share=volume.budget*period/max(volume.probe_count,1u);
-  let boost=volume.edit_frames!=0u && share>=DDGI_FIXED_RAYS &&
-     camera_frustum_intersects(position,max(volume.spacing.x,max(volume.spacing.y,volume.spacing.z))*2.);
-  inconsistency=ddgi_inconsistency(probe_index);
-  if boost {
-   inconsistency=1.;
+ if ddgi_probe_active(probe) {
+  let moving=ddgi_near_moving(position);
+  if probe.surfaced || moving {
+   // Secondary views and bounce paths can see changes behind the
+   // camera. Limit only settled maintenance by the primary frustum.
+   let edited=ddgi_edit_frames(probe)!=0u;
+   inconsistency=select(ddgi_inconsistency(probe_index),1.,edited);
+   if moving || period==1u || probe.confirmed<DDGI_CONFIRMED_TURNS || inconsistency>DDGI_INCONSISTENCY_NOISE {
+    request=max(most,classification);
+   } else {
+    let visible=camera_frustum_intersects(position,max(volume.spacing.x,max(volume.spacing.y,volume.spacing.z))*2.);
+    request=select(DDGI_EMITTER_BATCH/2u,DDGI_EMITTER_BATCH,visible);
+   }
+  } else if probe.confirmed==0u {
+   // No surface at rest does not preclude one after relocation.
+   request=classification;
   }
-  if inconsistency>0. {
-   let buckets=share/DDGI_RAY_BUCKET_COUNT;
-   request=min(ddgi_most_rays(spacings),max(DDGI_FIXED_RAYS,buckets*DDGI_RAY_BUCKET_COUNT));
-  }
+ } else if ddgi_geometry_edited(probe) {
+  // Fixed directions classify the wake but cannot seed irradiance
+  // or depth. Reserve a complete sphere for that same observation.
+  request=classification;
+  inconsistency=1.;
  }
  let shortened=ddgi_shortened_period(period,inconsistency,request);
  ray_counts[probe_index]=request|(period<<16u)|(shortened<<24u);
@@ -680,6 +721,7 @@ fn list_rays(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_in
  let traced=traced_probes[place];
  let blended=ray_counts[traced.probe];
  let listed=ddgi_listed_rays(traced.probe,blended);
+ let sphere=blended-ddgi_area_count(blended,volume.emitter_info.x);
  let probe=ddgi_unpack_probe(probe_states[traced.probe]);
  // Which of its cycle's fixed rays it traces, a whole cycle's marked
  // DDGI_FIXED_CYCLE.
@@ -689,7 +731,8 @@ fn list_rays(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_in
   if ray>=listed {
    break;
   }
-  textureStore(ray_list,ddgi_ray_texel(traced.first+ray),vec4(ddgi_pack_ray_entry(DdgiRayEntry(traced.probe,ray,blended,cycle,probe.cursor%DDGI_PHASES)),0u,0u));
+  let bucket=select(probe.buckets.x,probe.buckets.y,ray>=sphere);
+  textureStore(ray_list,ddgi_ray_texel(traced.first+ray),vec4(ddgi_pack_ray_entry(DdgiRayEntry(traced.probe,ray,blended,cycle,bucket)),0u,0u));
  }
 }
 // The trace's indirect dispatch, a workgroup for each DDGI_TRACE_THREADS

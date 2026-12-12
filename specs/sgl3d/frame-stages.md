@@ -261,7 +261,7 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    with neighbours. Alternate equal candidates. Reconstruct skipped pixels only along
    connected edges, leaving unsupported pixels open. Completion
    reads it from the half of the history the frame wrote, for cone-based specular occlusion
-   and deferred dynamic GI alike, so no target repeats it
+   and scalar diffuse occlusion after the GI lookup, so no target repeats it
    ([D-110](../decisions.md), [D-178](../decisions.md), [D-186](../decisions.md)). Jitter is
    removed for motion reprojection and the previous jitter restored; depth
    rejection uses the receiver's previous-minus-current view-depth motion,
@@ -618,7 +618,12 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    and Wicked Engine run it after TAA. Its tile and neighbourhood maximum
    passes are the shared `motion_tiles` module (`shading`, run by
    `view::motion_tiles`).
-15. **Post**: bloom's chain, then the selected tone mapping, which mixes the
+15. **Post**: bloom uses Bevy's energy-conserving chain with its natural
+   low-frequency boost and the narrower one-third frequency cutoff from
+   its screen-blur preset. Keep the original eight-level weight coordinate
+   and omit the last three levels whose contributions are zero. A bright
+   strip retains a local halo without lifting black half a frame away.
+   The chain feeds the selected tone mapping, which mixes the
    chain into the scene as it reads it ([D-175](../decisions.md)), with
    exposure and colour grading, dithered to the output. Between bloom and the tone map, while
    `FrameInput::local_exposure` asks for it, post computes the frame's local
@@ -778,13 +783,15 @@ face draws its own list, culled to its view as the camera's blended
 surfaces are, and leaves out the materials of the probe's `hidden_groups`,
 which still cast into its cascades; each face renders at the probe's face
 size. Its directional cascades are its own, about its centre, with moving
-casters. Its local-light shadows are the borrowed view's frame atlas with
-the records of that view's last prepared frame, read and not placed or
-drawn, so it changes no shadow cache: a refresh binds a copy of those
-records that marks every placed shadow as held, since the frame atlas holds
-a moved light's casters where its static layers do not (the register's
-S-31), and no shadow at all where that frame was of another scene or render
-origin; a light the frame gave no shadow casts none in the probe. A
+casters. For local lights the renderer keeps one depth atlas for live
+refreshes, allocated on first placement at the selected shadow quality.
+Each call drawing faces ranks lights by coverage about the probe, as a
+bake does, even before the first camera frame. A changed face draws its
+static and moving casters together at the capture time. The refresh reuses
+unchanged faces only after submission and invalidates them on any intervening
+static edit, including edits retired by a camera frame. It neither reads
+nor replaces the camera's local shadow cache. A light that cannot fit
+keeps only its unshadowed share (S-33). A
 procedural sky is the view's, as its last frame computed it for its camera:
 a refresh computes none. Its surfaces take the installed probes' specular,
 the probe's own last cube among them, so a refresh holds one more bounce of
@@ -802,9 +809,12 @@ a live probe's first publication its influence is empty in the collection,
 and receivers take the other probes and the sky. The renderer holds the
 staging (the face target, the cube the faces resolve into and the
 prefiltered cube) and the capture's views (its frame, face and cascade
-uniforms, light list, draw instances and lists, and its copy of the shadow
+uniforms, light list, draw instances and lists, and its local shadow atlas and
 records) from its first refresh until a frame of a scene without live
-probes; the filter's programs are one `Compiled` slot it holds for every
+probes or a change of scene. Release the faces' bind groups with those resources.
+When a frame no longer uses the refresh atlas's shadow quality, release it
+and its bindings in every borrowing view, including views omitted from the
+frame, without waiting for another refresh. The filter's programs are one `Compiled` slot it holds for every
 capture, a bake's too, and keeps. Each call writes those buffers and makes one anew only to grow
 it, so a refresh of a warmed probe creates no buffer, texture, layout or
 pipeline: each face's lit and unlit group 0 alone, which bind what may

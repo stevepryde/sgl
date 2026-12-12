@@ -15,6 +15,7 @@ pub(crate) mod environments;
 pub(crate) mod error;
 pub(crate) mod footprints;
 pub(crate) mod geometry;
+pub(crate) mod gi_edits;
 pub(crate) mod hdr_effects;
 pub(crate) mod instances;
 pub(crate) mod lights;
@@ -143,12 +144,13 @@ pub struct Scene {
     pub(crate) resources: u64,
     /// Changes with every edit to the content the dynamic GI volume's rays
     /// see and light (`Scene::edited`): each public edit that changes
-    /// something except local lights (tracked by Lights::revision), specular
+    /// something except local lights and moving poses (gi_edits), specular
     /// probes, transient effects and a deforming instance's
     /// pose and deformation, which the portable path's rays do not see
     /// (`deformation_edits`). A converged volume pauses while it holds
     /// still.
     pub(crate) edits: u64,
+    pub(crate) gi_edits: gi_edits::GiEdits,
     /// Changes with every edit of a capture-visible deforming instance's
     /// pose or deformation, which rays see while the hardware path traces
     /// them, so the dynamic GI volume's pause counts them then.
@@ -253,6 +255,7 @@ impl Scene {
             id: next_generation(),
             resources: next_generation(),
             edits: 0,
+            gi_edits: gi_edits::GiEdits::default(),
             deformation_edits: 0,
             transient: Box::new(transient::Transient::new(device)),
             sprites: Box::default(),

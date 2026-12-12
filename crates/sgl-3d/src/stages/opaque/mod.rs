@@ -14,8 +14,9 @@
 //! cascades light records its response to their light in its place, which
 //! source completion lights by sampling the cascades once a visible pixel
 //! (D-169, D-178). Ambient occlusion computes its bent normals in every view
-//! where it runs, feeding both cone specular occlusion (`SpecularAO_Cones`,
-//! D-186) in source completion/composition and deferred dynamic GI.
+//! where it runs, feeding cone specular occlusion (`SpecularAO_Cones`,
+//! D-186) in source completion/composition. Diffuse GI always uses
+//! the material normal, independently of screen visibility (D-206).
 //!
 //! The renderer encodes it in the stage order's named parts: the depth
 //! (`encode_gbuffer`), per phase of the camera's draw list, which leaves

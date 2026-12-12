@@ -1,8 +1,9 @@
-//! Dynamic GI at `DynamicGiQuality::Ultra` lighting a wall from emitters
+//! Dynamic GI at Ultra and High lighting a wall from emitters
 //! that only its world rays see, in the scenario harness (`specs/testing.md`,
 //! "SGL3D scenario harness"): a floor of thin bright fissures on black
-//! basalt, and a narrow untextured strip. What the wall shows against an f64
-//! quadrature of the emitters' light, in a pan, after a cut and at rest.
+//! basalt, a narrow untextured strip and a distant panel. Compare the wall
+//! against f64 quadrature and polygon integrals in motion, after a cut and
+//! at rest.
 //! Each test runs alone by name.
 //!
 //! Nothing lights these scenes but the emitter: no lamp, no fill, a black
@@ -908,4 +909,431 @@ fn a_moving_receiver_held_still_in_open_space_does_not_flash() {
         lo > 0. && hi - lo <= MOST_SWING * lo,
         "stationary panel {lo}..{hi}"
     );
+}
+
+/// #1090. Same view, different paths to it. Only rays that see the small
+/// panel behind the camera can light the wall. Lambert's polygon integral
+/// fixes the absolute signal, so two black or equally biased runs cannot
+/// pass just because their images agree.
+#[test]
+#[ignore = "long: four scrolling volumes, three paths and a moving shutter, about 30s"]
+fn long_a_distant_panel_keeps_its_light_as_cascades_scroll_and_stop() {
+    let Some(gpu) = gpu() else { return };
+    rolling_panel(&gpu, false);
+}
+
+#[test]
+#[ignore = "long: the same three paths using hardware ray queries where supported, about 30s"]
+fn long_a_distant_panel_keeps_its_light_with_hardware_ray_queries() {
+    let Some(gpu) = scenario::rig::ray_gpu() else {
+        return;
+    };
+    if gpu
+        .device
+        .features()
+        .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+    {
+        rolling_panel(&gpu, true);
+    } else {
+        eprintln!("unsupported: hardware ray queries");
+    }
+}
+
+fn rolling_panel(gpu: &Gpu, hardware: bool) {
+    const START: Vec3 = Vec3::new(34.605, 1.605, -38.514);
+    const STOP: Vec3 = Vec3::new(35.248, 1.605, -27.673);
+    const PANEL: [Vec3; 4] = [
+        Vec3::new(37.5, 1., -40.833),
+        Vec3::new(39.167, 1., -40.833),
+        Vec3::new(39.167, 2.75, -40.833),
+        Vec3::new(37.5, 2.75, -40.833),
+    ];
+    const SOURCE: [f32; 3] = [4.2, 3.864, 3.024];
+    const POINTS: [Vec3; 3] = [
+        Vec3::new(36.6, 0.5, -22.5),
+        Vec3::new(35.5, 1.2, -22.5),
+        Vec3::new(34.5, 2.3, -22.5),
+    ];
+    const LENS: View = View {
+        size: [128, 96],
+        fov_y: 1.2,
+        near: 0.05,
+    };
+    let expected =
+        POINTS.map(|p| form_factor(p.as_dvec3(), DVec3::NEG_Z, &PANEL.map(|v| v.as_dvec3())));
+    let volumes = |eye| {
+        let following = |xz, y| {
+            let spacing = Vec3::new(xz, y, xz);
+            DynamicGiVolume {
+                origin: eye - spacing * Vec3::new(9.5, 3.5, 9.5),
+                spacing,
+                probes: [20, 8, 20],
+            }
+        };
+        [
+            following(0.4, 0.4),
+            following(0.9, 0.7),
+            following(1.5, 1.15),
+            DynamicGiVolume {
+                origin: Vec3::new(25., -3., -45.),
+                spacing: Vec3::new(2., 1.5, 2.),
+                probes: [11, 7, 15],
+            },
+        ]
+    };
+    let mut stops = Vec::new();
+    for (start, walk) in [
+        (START, true),
+        (START, false),
+        (START + Vec3::splat(0.17), true),
+    ] {
+        let mut rig = Rig::new(gpu, LENS, Antialiasing::Off, 0.);
+        let view = &mut rig.views[0];
+        view.settings.dynamic_gi = DynamicGiQuality::High;
+        view.settings.hardware_ray_tracing = hardware;
+        // The shifted walk also measures the allocation and blend work.
+        // Keep both matching-lattice histories on the normal trace path.
+        let observe = start != START && !hardware;
+        view.settings.diagnostics.dynamic_gi = observe;
+        view.input.hemisphere_light = HemisphereLight {
+            sky_color: [0.; 3],
+            ground_color: [0.; 3],
+            intensity: 0.,
+        };
+        place(
+            &mut rig,
+            slab(
+                Vec3::new(36., 2., -22.4),
+                Vec3::new(14., 8., 0.2),
+                WALL_ALBEDO,
+            ),
+        );
+        place(
+            &mut rig,
+            quad(
+                PANEL,
+                [[0.; 2]; 4],
+                Material {
+                    emissive: SOURCE,
+                    ..stone([0.; 3])
+                },
+                Vec::new(),
+            ),
+        );
+        // Move a persistent blocker. Recreating a static slab would
+        // exercise a global reset and hide stale local visibility.
+        let shutter = if walk {
+            None
+        } else {
+            let asset = slab(Vec3::new(38., 1.8, -40.5), Vec3::new(5., 6., 0.1), [0.; 3]);
+            let model = rig
+                .scene
+                .add_asset(&gpu.device, &gpu.queue, asset)
+                .unwrap()
+                .model;
+            let mut open = InstanceState::new(model);
+            open.pose = sgl_3d::glam::Mat4::from_translation(10. * Vec3::X);
+            let id = rig
+                .scene
+                .add_instance(&gpu.device, &gpu.queue, open, Mobility::Moving)
+                .unwrap();
+            Some((id, open))
+        };
+        let mut frame = 0;
+        let mut advance = |rig: &mut Rig, eye: Vec3, count: u32| {
+            let pose = Pose {
+                position: eye,
+                yaw: std::f32::consts::PI,
+            };
+            rig.look(pose);
+            rig.scene
+                .set_dynamic_gi_volumes(&gpu.device, &volumes(eye))
+                .unwrap();
+            for _ in 0..count {
+                rig.render(frame);
+                frame += 1;
+            }
+            let image = rig.read(DiagnosticTarget::Composite);
+            let camera = LENS.camera(pose);
+            std::array::from_fn::<_, 3, _>(|i| {
+                let (p, _) = LENS.project(&camera, POINTS[i]).unwrap();
+                // Interpolate at the projected world point. Nearest-pixel
+                // sampling would quantize a moving camera into visible steps.
+                let q = p - 0.5;
+                let [x, y] = q.floor().as_uvec2().to_array();
+                let d = q - q.floor();
+                let row = |y| {
+                    let pixel = |x| Vec3::from_array(image.at([x, y])[..3].try_into().unwrap());
+                    pixel(x).lerp(pixel(x + 1), d.x)
+                };
+                let rgb = row(y).lerp(row(y + 1), d.y);
+                let scale = Vec3::from_array(SOURCE) * Vec3::from_array(WALL_ALBEDO);
+                f64::from((rgb / scale).element_sum()) / (3. * expected[i])
+            })
+        };
+        let mut last = advance(&mut rig, start, if walk { 480 } else { 1 });
+        assert_eq!(
+            rig.renderer
+                .ray_tracing_in_effect(&rig.views[0].settings, &rig.scene),
+            hardware
+        );
+        let mut peak = 0f64;
+        let mut drift = 0f64;
+        let mut error = 0f64;
+        let mut arrived = [0.; 3];
+        let mut work = [0_u64; 4];
+        if observe {
+            // Discard warm-up reports before measuring the approach.
+            let _ = rig.renderer.take_dynamic_gi_reports(&gpu.device);
+        }
+        for tick in 1..=490 {
+            let eye = if walk && tick < 125 {
+                start.lerp(STOP, tick as f32 / 125.)
+            } else {
+                STOP
+            };
+            let now = advance(&mut rig, eye, 1);
+            if observe && tick <= 125 {
+                for report in rig.renderer.take_dynamic_gi_reports(&gpu.device) {
+                    work[0] += u64::from(report.blended_requests);
+                    work[1] += u64::from(report.rays);
+                    work[2] += u64::from(report.fixed_rays);
+                    work[3] += u64::from(report.traced_probes);
+                }
+            }
+            if tick == 125 {
+                arrived = now;
+            }
+            if walk || tick > 365 {
+                for i in 0..3 {
+                    peak = peak.max((now[i] - last[i]).abs());
+                    error = error.max((now[i] - 1.).abs());
+                    if tick >= 125 {
+                        drift = drift.max((now[i] - arrived[i]).abs());
+                    }
+                }
+            }
+            last = now;
+        }
+        stops.push(last);
+        if observe {
+            eprintln!(
+                "approach per frame [ray requests, light rays, fixed rays, probe blends] {:?}",
+                work.map(|n| n as f64 / 125.)
+            );
+        }
+        eprintln!(
+            "panel {start} walk={walk} arrival {arrived:?}, stop {last:?}, largest step {peak:.3}, drift {drift:.3}, error {error:.3}"
+        );
+        // With 2 m between coarse probes and 18 m to the source, one
+        // whole spacing in depth changes the inverse-square signal by
+        // less than 30%. An approach must not lose the light, or settle
+        // again by even half that much once the camera stops.
+        assert!(error < 0.3 && peak < MOST_MOTION && drift < 0.15);
+        if walk {
+            for tick in 1..=125 {
+                let back = advance(&mut rig, STOP.lerp(start, tick as f32 / 125.), 1);
+                assert!(
+                    back.iter().all(|v| (v - 1.).abs() < 0.3),
+                    "return frame {tick}: {back:?}"
+                );
+            }
+        } else {
+            let (id, open) = shutter.unwrap();
+            rig.scene
+                .set_instance(&gpu.queue, id, InstanceState::new(open.model))
+                .unwrap();
+            let blocked = advance(&mut rig, STOP, 365);
+            rig.scene.set_instance(&gpu.queue, id, open).unwrap();
+            let reopened = advance(&mut rig, STOP, 365);
+            assert!(
+                blocked.iter().all(|v| *v < 0.05) && reopened.iter().all(|v| (v - 1.).abs() < 0.3),
+                "shutter closed {blocked:?}, reopened {reopened:?}"
+            );
+        }
+    }
+    for pair in stops.windows(2) {
+        for (a, b) in pair[0].iter().zip(pair[1]) {
+            assert!(
+                (a - b).abs() < 0.15,
+                "different histories at rest: {stops:?}"
+            );
+        }
+    }
+}
+
+/// #1088. A cold stack fills from the eye outward. A broad source behind
+/// the camera lights a near pillar and the back wall, partly screened by a
+/// black hanging baffle. Both patches have constant, nonzero form factors.
+/// In either patch a late classification change must not replay startup.
+#[test]
+fn a_cold_stack_fills_a_shadowed_wall_without_a_late_step() {
+    let Some(gpu) = gpu() else { return };
+    let lens = View {
+        size: [96, 64],
+        fov_y: 1.,
+        near: 0.05,
+    };
+    let mut rig = Rig::new(&gpu, lens, Antialiasing::Off, 0.);
+    rig.views[0].settings.dynamic_gi = DynamicGiQuality::High;
+    rig.views[0].settings.diagnostics.dynamic_gi = true;
+    rig.views[0].input.hemisphere_light = HemisphereLight {
+        sky_color: [0.; 3],
+        ground_color: [0.; 3],
+        intensity: 0.,
+    };
+    let volumes = [0.4, 0.9, 1.5].map(|spacing| DynamicGiVolume {
+        origin: -Vec3::new(9.5, 3.5, 9.5) * spacing,
+        spacing: Vec3::splat(spacing),
+        probes: [20, 8, 20],
+    });
+    rig.scene
+        .set_dynamic_gi_volumes(&gpu.device, &volumes)
+        .unwrap();
+    place(
+        &mut rig,
+        slab(
+            Vec3::new(0., 0., -12.1),
+            Vec3::new(16., 10., 0.2),
+            WALL_ALBEDO,
+        ),
+    );
+    place(
+        &mut rig,
+        slab(
+            Vec3::new(-1., 0., -2.1),
+            Vec3::new(0.8, 3., 0.2),
+            WALL_ALBEDO,
+        ),
+    );
+    place(
+        &mut rig,
+        slab(Vec3::new(0., 2.6, -9.), Vec3::new(16., 4., 0.2), [0.; 3]),
+    );
+    let corners = [(-8., -6.), (-8., 6.), (8., 6.), (8., -6.)].map(|(x, y)| Vec3::new(x, y, 2.));
+    place(
+        &mut rig,
+        quad(
+            corners,
+            [[0.; 2]; 4],
+            Material {
+                emissive: [1.; 3],
+                ..stone([0.; 3])
+            },
+            Vec::new(),
+        ),
+    );
+    let mut history = Vec::new();
+    for frame in 0..480 {
+        rig.render(frame);
+        let image = rig.read(DiagnosticTarget::Composite);
+        let patch = |x| -> f32 {
+            (30..34)
+                .flat_map(|y| (x..x + 4).map(move |x| [x, y]))
+                .map(|p| image.value(p))
+                .sum::<f32>()
+                / 16.
+        };
+        let mut fixed = [0; 3];
+        for report in rig.renderer.take_dynamic_gi_reports(&gpu.device) {
+            fixed[report.cascade as usize] = report.fixed_rays;
+        }
+        history.push(([patch(17), patch(58)], fixed));
+    }
+    for (i, name) in ["near", "far"].into_iter().enumerate() {
+        let settled = history[420..].iter().map(|h| h.0[i]).sum::<f32>() / 60.;
+        let (step, frame) = (128..history.len())
+            .map(|f| ((history[f].0[i] - history[f - 1].0[i]).abs(), f))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap();
+        let (level, fixed) = history[frame];
+        eprintln!(
+            "{name} settled {settled}, peak {step} at {frame}: {level:?}, fixed rays {fixed:?}"
+        );
+        // The same five-percent peak criterion used for steady walls.
+        assert!(
+            settled > 0.001 && step < 0.05 * settled,
+            "{name} jumped at {frame}: {step} of {settled}"
+        );
+    }
+}
+
+/// A square as wide as twice its distance has comparable proposal
+/// densities at its centre. Dropping either branch, or adding the full
+/// emission twice, disagrees with the polygon integral. Then veto just
+/// its GI contribution while keeping its geometry registered.
+#[test]
+fn overlapping_area_and_sphere_samples_count_a_panel_once() {
+    let Some(gpu) = gpu() else { return };
+    let mut rig = Rig::new(
+        &gpu,
+        View {
+            size: [48, 48],
+            fov_y: 0.5,
+            near: 0.05,
+        },
+        Antialiasing::Off,
+        0.,
+    );
+    rig.look(Pose::at(Vec3::ZERO));
+    rig.views[0].settings.dynamic_gi = DynamicGiQuality::High;
+    rig.views[0].input.hemisphere_light = HemisphereLight {
+        sky_color: [0.; 3],
+        ground_color: [0.; 3],
+        intensity: 0.,
+    };
+    let point = Vec3::new(0., 0., -2.);
+    rig.scene
+        .set_dynamic_gi_volumes(
+            &gpu.device,
+            &[DynamicGiVolume {
+                origin: point - Vec3::splat(0.35),
+                spacing: Vec3::splat(0.1),
+                probes: [8; 3],
+            }],
+        )
+        .unwrap();
+    place(
+        &mut rig,
+        slab(Vec3::new(0., 0., -2.1), Vec3::new(4., 4., 0.2), WALL_ALBEDO),
+    );
+    let corners = [(-3., -3.), (-3., 3.), (3., 3.), (3., -3.)].map(|(x, y)| Vec3::new(x, y, 1.));
+    let panel = place(
+        &mut rig,
+        quad(
+            corners,
+            [[0.; 2]; 4],
+            Material {
+                emissive: EMISSIVE,
+                ..stone([0.; 3])
+            },
+            Vec::new(),
+        ),
+    );
+    let expected = form_factor(point.as_dvec3(), DVec3::Z, &corners.map(|v| v.as_dvec3()));
+    let sample = |rig: &mut Rig, from| {
+        for frame in from..from + 160 {
+            rig.render(frame);
+        }
+        let image = rig.read(DiagnosticTarget::Composite);
+        (22..26)
+            .flat_map(|y| (22..26).map(move |x| [x, y]))
+            .map(|pixel| light(&image, pixel))
+            .sum::<f64>()
+            / 16.
+    };
+    let lit = sample(&mut rig, 0);
+    rig.scene
+        .set_instance_material_override(
+            &gpu.queue,
+            panel,
+            Some(sgl_3d::MaterialOverride {
+                emits_into_gi: false,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let dark = sample(&mut rig, 160);
+    eprintln!("panel expected {expected}, lit {lit}, excluded {dark}");
+    assert!((lit / expected - 1.).abs() < 0.1 && dark < 0.01 * expected);
 }

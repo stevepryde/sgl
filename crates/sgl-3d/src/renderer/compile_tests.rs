@@ -1497,8 +1497,7 @@ fn compiles_in_jobs(stages: &Stages) {
             |level| level.render(input),
         );
     }
-    // The live probe's first refresh, after the frames whose shadows and
-    // sky it takes.
+    // The live probe's first refresh, after the frames whose sky it takes.
     for probe in level.probes.clone() {
         level.creates_nothing(&format!("{name}: the probe's first refresh"), |level| {
             level.refresh(probe, &inputs[2]);

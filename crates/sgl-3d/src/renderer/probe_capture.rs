@@ -20,7 +20,7 @@ use crate::stages::prepare::CaptureViews;
 use crate::stages::probe_prefilter::{
     ProbePrefilter, Programs, capture_size, validate_readback_size,
 };
-use crate::stages::shadows::local::RefreshRecords;
+use crate::stages::shadows::local::RefreshShadows;
 use crate::view::pipelines::LayerConstants;
 use crate::view::population::Casters;
 use crate::view::targets::CaptureFace;
@@ -36,12 +36,10 @@ enum Capture<'a> {
     Bake,
     /// A live probe's refresh: the moving instances too, each face culled
     /// to its view and without the materials of the visibility groups
-    /// `hidden`, lit by the borrowed view's local-light shadows and under
-    /// its sky as its last frame left them, by the copy of that frame's
-    /// shadow records `records` keeps.
+    /// `hidden`, with its own local shadows under the borrowed view's sky.
     Refresh {
         hidden: u32,
-        records: &'a mut RefreshRecords,
+        shadows: &'a mut RefreshShadows,
     },
 }
 
@@ -210,8 +208,8 @@ impl Renderer {
     }
 
     /// Encodes a capture at `center`, a bake or a live refresh
-    /// (`capture`): its directional cascades, a bake's static local-light
-    /// layers, and its faces `faces` (of 0..6), each rendered into the
+    /// (`capture`): its directional cascades, its local-light
+    /// shadows, and its faces `faces` (of 0..6), each rendered into the
     /// face target `face` under a procedural sky's views `sky` (its
     /// sky-view table and environment atlas) and handed to `face_done`
     /// with its index, which resolves it. It fills `views`, the capture's
@@ -240,8 +238,7 @@ impl Renderer {
         let dynamic_gi = self
             .shared
             .dynamic_gi
-            .as_ref()
-            .and_then(|dynamic_gi| dynamic_gi.lights(scene))
+            .lights(scene)
             .filter(|_| self.dynamic_gi_in_effect(settings, scene).rays().is_some());
         self.shared.prepare.capture(
             device,
@@ -258,36 +255,45 @@ impl Renderer {
             &dynamic_gi.map_or(Default::default(), |(cascades, _)| cascades),
             views,
         );
-        // A bake's lights' shadows sample static layers placed for the
-        // capture. They draw at the capture's time, from its frame uniform.
-        let local = matches!(capture, Capture::Bake).then(|| {
-            view.shadows.local.plan_capture(
+        let frame = crate::stages::shadows::local::ShadowFrame {
+            mask: input.visibility_mask,
+            time: input.elapsed_seconds,
+            layers: LayerConstants::new(&settings.diagnostics_in_effect().disable),
+        };
+        enum Shadows<'a> {
+            Bake(crate::stages::shadows::local::CaptureShadows),
+            Live(&'a RefreshShadows),
+        }
+        let local = match capture {
+            Capture::Bake => Shadows::Bake(view.shadows.local.plan_capture(
                 device,
                 queue,
                 &view.bindings,
                 (scene, &mut views.instances),
                 (center, &views.frame),
-                crate::stages::shadows::local::ShadowFrame {
-                    mask: input.visibility_mask,
-                    time: input.elapsed_seconds,
-                    layers: LayerConstants::new(&settings.diagnostics_in_effect().disable),
-                },
+                frame,
                 local_lights,
-            )
-        });
-        // A live refresh's lights' shadows are the view's, as its last
-        // frame left them: it places and draws none.
-        let frame_records = match capture {
-            Capture::Bake => None,
-            Capture::Refresh { records, .. } => {
-                view.shadows
-                    .local
-                    .refresh_records(device, queue, scene, records);
-                Some(records.buffer())
+            )),
+            Capture::Refresh { shadows, .. } => {
+                shadows.prepare(
+                    (device, queue),
+                    &view.bindings,
+                    (scene, &mut views.instances),
+                    (center, &views.frame),
+                    frame,
+                    local_lights,
+                    settings.shadow_quality.atlas_size(),
+                );
+                Shadows::Live(shadows)
             }
         };
         // Placing a bake's created the local atlases where none were.
-        view.bindings.shadow_maps = view.shadows.maps();
+        let maps = view.shadows.maps();
+        if view.bindings.shadow_maps.directional != maps.directional {
+            view.bindings.release_shadow_maps(maps);
+        } else {
+            view.bindings.shadow_maps = maps;
+        }
         // Every list the capture draws is built.
         views.instances.upload(device, queue);
         views.ready_cascade_groups(|cascade, frame| {
@@ -301,14 +307,21 @@ impl Renderer {
             views.cascade_groups(),
             timing,
         );
-        if let Some(local) = &local {
-            view.shadows.local.encode_capture(
+        match &local {
+            Shadows::Live(shadows) => shadows.encode(
+                &mut view.shadows.local,
+                &self.shared.compiler,
+                encoder,
+                (scene, &mut self.shared.pipelines, &views.instances),
+                timing,
+            ),
+            Shadows::Bake(local) => view.shadows.local.encode_capture(
                 &self.shared.compiler,
                 encoder,
                 local,
                 (scene, &mut self.shared.pipelines),
                 &views.instances,
-            );
+            ),
         }
         let environment = crate::view::bindings::EnvironmentViews::resolve(
             &scene.environments,
@@ -316,59 +329,48 @@ impl Renderer {
             sky.as_ref().map(|[sky_view, atlas]| [sky_view, atlas]),
         );
         // Surfaces here sample the installed probes (surface.wgsl).
-        let dynamic_gi = dynamic_gi.map(|(_, probes)| probes).or_else(|| {
-            self.shared
-                .dynamic_gi
-                .as_ref()
-                .map(crate::stages::dynamic_gi::DynamicGi::stand_in)
-        });
+        let dynamic_gi =
+            dynamic_gi.map_or_else(|| self.shared.dynamic_gi.stand_in(), |(_, probes)| probes);
         for face in &views.faces {
             let buffers = [views.face_view(*face), &views.frame];
             // A live refresh keeps each face's groups across its calls; a
             // bake's and a planning capture's views are their own, so their
             // groups are too.
-            let made;
             let probes = || {
                 scene
                     .specular_probes()
                     .unwrap_or(&view.bindings.empty_probes)
             };
-            let [lit, unlit] = match (&local, &frame_records) {
-                (None, Some(records)) => view.bindings.refresh_groups(
+            let [lit, unlit] = match &local {
+                Shadows::Live(shadows) => view.bindings.refresh_groups(
                     device,
                     face.face as usize,
                     scene,
                     &environment,
                     buffers,
                     views.clusters.buffer(),
-                    records,
+                    shadows.bindings(&view.shadows.local),
                     dynamic_gi,
                 ),
-                _ => {
-                    made = [
-                        view.bindings.lit_group(
-                            device,
-                            scene,
-                            &environment,
-                            buffers,
-                            probes(),
-                            views.clusters.buffer(),
-                            match &local {
-                                Some(local) => view.bindings.static_local_shadows(&local.records),
-                                None => view.bindings.local_shadows(),
-                            },
-                            dynamic_gi,
-                        ),
-                        view.bindings.unlit_group(
-                            device,
-                            scene,
-                            &environment,
-                            views.face_view(*face),
-                            &views.frame,
-                        ),
-                    ];
-                    [&made[0], &made[1]]
-                }
+                Shadows::Bake(local) => [
+                    view.bindings.lit_group(
+                        device,
+                        scene,
+                        &environment,
+                        buffers,
+                        probes(),
+                        views.clusters.buffer(),
+                        view.bindings.static_local_shadows(&local.records),
+                        dynamic_gi,
+                    ),
+                    view.bindings.unlit_group(
+                        device,
+                        scene,
+                        &environment,
+                        views.face_view(*face),
+                        &views.frame,
+                    ),
+                ],
             };
             view.opaque.encode_capture(
                 &self.shared.compiler,
@@ -377,8 +379,8 @@ impl Renderer {
                 &mut self.shared.pipelines,
                 (&views.lists[face.list], &views.instances),
                 target,
-                unlit,
-                lit,
+                &unlit,
+                &lit,
                 timing,
             );
             face_done(encoder, face.face);

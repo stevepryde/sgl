@@ -80,8 +80,8 @@ pub(crate) fn composition_targets() -> [Option<wgpu::ColorTargetState>; 2] {
 /// R32Uint word a pixel (shading/ambient_visibility.wgsl), the visibility, 0
 /// to 1, in 16 bits and XeGTAO's world-space unit bent normal, octahedral,
 /// in the other 16, or none where it has none (sky, skipped pixel,
-/// degenerate sum; D-178, D-186). `occlusion_bent_normal` and
-/// `specular_occlusion_bent` (shading/occlusion.wgsl) read it
+/// degenerate sum; D-178, D-186). `specular_occlusion_bent`
+/// (shading/occlusion.wgsl) reads it
 /// decoded. A target the stage did not write holds `AMBIENT_VISIBILITY_OPEN`.
 /// It is the half its history pair wrote this frame, which no copy repeats.
 pub(crate) const AMBIENT_VISIBILITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;

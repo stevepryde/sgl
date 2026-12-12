@@ -133,7 +133,6 @@ pub(super) fn observe(device: &wgpu::Device, queue: &wgpu::Queue, probe: &Probe)
                     &shading::CONTACT_SHADOW_NONE,
                     &shading::tiers::MATERIAL_MAPS_EXTENDED,
                     &shading::tiers::MATERIAL_OCCLUSION_SPECULAR_NONE,
-                    &shading::tiers::LIT_BASIC,
                     &shading::shader::SHADER_DEFAULT,
                     &shading::shader::SHADER_INPUTS_NONE,
                     &shading::shader::SHADER_SCENE_DEPTH_NONE,

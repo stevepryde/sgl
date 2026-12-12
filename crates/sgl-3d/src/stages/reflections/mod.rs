@@ -519,12 +519,9 @@ fn deferred_gi<'p>(
     bindings: &'p crate::view::bindings::FrameBindings,
     scene: &'p crate::Scene,
 ) -> Option<source::DeferredGi<'p>> {
-    let probes = bindings
-        .dynamic_gi_probes()
-        .filter(|_| effective.deferred_gi)?;
-    Some(source::DeferredGi {
+    effective.deferred_gi.then_some(source::DeferredGi {
         frame: &bindings.frame,
-        probes,
+        probes: bindings.dynamic_gi_probes(),
         sampler: &scene.gi_sampler,
     })
 }

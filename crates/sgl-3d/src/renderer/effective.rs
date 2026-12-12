@@ -72,9 +72,6 @@ pub(super) struct MapReaders {
     /// (`Counts::holds_diffuse_transmission`): a camera surface's other
     /// side takes its shadow from the maps.
     pub transmission: bool,
-    /// The scene holds a live probe, whose refresh samples the frame's
-    /// local-light atlas as the frame left it (`Local::refresh_records`).
-    pub live_probes: bool,
     /// A planning pass, which plans the maps' programs for the frames that
     /// read them.
     pub planning: bool,
@@ -87,8 +84,8 @@ pub(super) struct MapReaders {
 /// holds every light the camera's opaque surfaces take from it and nothing
 /// else reads it this frame: no fog (for the cascades, none that takes
 /// their light, `MapReaders::fog_cascades`), no world-space ray hits, no
-/// blended surface, no surface that passes diffuse light through, and, for
-/// the local-light atlas, no live probe. The cascades are the directional slot's
+/// blended surface, no surface that passes diffuse light through. Live probes
+/// draw their own shadows. The cascades are the directional slot's
 /// light's; the atlas's faces are the local lights it places, which the
 /// slots hold while they number no more than the local slots. A light the
 /// atlas places at or below the shadow-opacity cutoff has no slot, and no
@@ -112,11 +109,7 @@ pub(super) fn shadow_maps(
                 || lights.directional.is_none()
                 || read
                 || (fog && readers.fog_cascades),
-            local: !masked
-                || lights.local.len() > local_slots
-                || read
-                || fog
-                || readers.live_probes,
+            local: !masked || lights.local.len() > local_slots || read || fog,
         },
         ..effective
     }
@@ -299,24 +292,15 @@ pub(super) struct Device {
     /// It traces rays in hardware, in this form
     /// (`scene::rays::acceleration::supported`, `DeviceRayForm::form`).
     pub ray_queries: Option<RayQueryForm>,
-    /// Its binding tier, `Extended` alone binding the dynamic GI volume's
-    /// probes.
+    /// Device tier for the blended volume layers.
     pub tier: BindingTier,
 }
 
-/// `Settings::dynamic_gi` on a device of `tier`: the setting on the
-/// Extended binding tier, else `Off`. The saved choice is unchanged.
-pub(super) fn dynamic_gi(
-    settings: &Settings,
-    tier: BindingTier,
-    ray_data: RayData,
-) -> DynamicGiQuality {
-    if ray_data == RayData::Disabled {
-        return DynamicGiQuality::Off;
-    }
-    match tier {
-        BindingTier::Extended => settings.dynamic_gi,
-        BindingTier::Basic => DynamicGiQuality::Off,
+/// Both binding tiers honour dynamic GI when the scene supplies ray data.
+pub(super) fn dynamic_gi(settings: &Settings, ray_data: RayData) -> DynamicGiQuality {
+    match ray_data {
+        RayData::Disabled => DynamicGiQuality::Off,
+        RayData::Enabled => settings.dynamic_gi,
     }
 }
 
@@ -487,7 +471,7 @@ pub(super) fn resolve(
     // narrows it to whether the stage runs (`shadow_stages`).
     let contact_shadows =
         Some(settings.contact_shadows).filter(|&level| level != ContactShadows::Off && perspective);
-    let dynamic_gi = dynamic_gi(settings, tier, content.ray_data);
+    let dynamic_gi = dynamic_gi(settings, content.ray_data);
     let world_space = world_space(settings, content.ray_data, screen_space.is_some());
     let source_id = world_space != WorldSpaceReflections::Off
         || diagnostics.frame_probe

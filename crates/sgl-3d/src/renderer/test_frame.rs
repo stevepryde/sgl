@@ -314,9 +314,10 @@ impl TestRenderer {
             (effective.fog, effective.aerial_perspective),
             view.sizes.render,
         );
-        if let Some(dynamic_gi) = self.renderer.shared.dynamic_gi.as_mut() {
-            dynamic_gi.prepare(device, scene, &effective);
-        }
+        self.renderer
+            .shared
+            .dynamic_gi
+            .prepare(device, scene, &effective);
         let Self { renderer, view } = self;
         let shared = &renderer.shared;
         let effective = narrowed;
@@ -340,10 +341,7 @@ impl TestRenderer {
             &view.views,
             view.shadows.maps(),
             view.fog.volume(),
-            shared
-                .dynamic_gi
-                .as_ref()
-                .map(crate::stages::dynamic_gi::DynamicGi::probes),
+            shared.dynamic_gi.probes(),
         );
         let frame = TestFrame {
             effective,
@@ -555,10 +553,7 @@ impl TestRenderer {
     }
 
     pub(crate) fn test_dynamic_gi(&self) -> &crate::stages::dynamic_gi::DynamicGi {
-        self.shared
-            .dynamic_gi
-            .as_ref()
-            .expect("the dynamic GI stage, on the Extended binding tier")
+        &self.shared.dynamic_gi
     }
 
     pub(crate) fn test_lit_layout(&self) -> &wgpu::BindGroupLayout {

@@ -3128,6 +3128,7 @@ fn material_override_flash_and_tint_resolve_at_rest(method: Antialiasing) {
                 Some(MaterialOverride {
                     tint: [1., 1., 1.],
                     alpha: 1.0,
+                    emits_into_gi: true,
                     emissive: [1.5, 1.5, 1.5],
                 }),
             )
@@ -3166,6 +3167,7 @@ fn material_override_flash_and_tint_resolve_at_rest(method: Antialiasing) {
                 Some(MaterialOverride {
                     tint: [1.0, 0.1, 0.1],
                     alpha: 1.0,
+                    emits_into_gi: true,
                     emissive: [0.; 3],
                 }),
             )
@@ -3183,6 +3185,7 @@ fn material_override_flash_and_tint_resolve_at_rest(method: Antialiasing) {
                 Some(MaterialOverride {
                     tint: [0.1, 0.34, 0.34],
                     alpha: 1.0,
+                    emits_into_gi: true,
                     emissive: [0.; 3],
                 }),
             )
@@ -3226,6 +3229,7 @@ fn material_override_flash_and_tint_resolve_at_rest(method: Antialiasing) {
                 Some(MaterialOverride {
                     tint: [0.5, 0.5, 0.5],
                     alpha: 1.0,
+                    emits_into_gi: true,
                     emissive: [0.; 3],
                 }),
             )
@@ -3245,6 +3249,7 @@ fn material_override_flash_and_tint_resolve_at_rest(method: Antialiasing) {
                 Some(MaterialOverride {
                     tint: [0.5, 0.5, 0.5],
                     alpha: 1.0,
+                    emits_into_gi: true,
                     emissive: [0.; 3],
                 }),
             )

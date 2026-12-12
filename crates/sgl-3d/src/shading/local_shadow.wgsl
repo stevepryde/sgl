@@ -665,6 +665,11 @@ fn local_shadow_visibility(index:u32,light_position:vec3<f32>,light_radius:f32,r
   return 1.;
  }
  let shadow=local_shadows[index];
+ // Never turn a missing map into visibility through a blocker. The
+ // caller still applies the light's shadow opacity, including in fog.
+ if shadow.kind==LOCAL_SHADOW_UNAVAILABLE {
+  return 0.;
+ }
  if shadow.kind==LOCAL_SHADOW_NONE || (receiver==SHADOW_RECEIVER_CAPTURE && shadow.layers==0u) {
   return 1.;
  }

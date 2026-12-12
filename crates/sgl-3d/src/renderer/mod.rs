@@ -157,6 +157,17 @@ impl Renderer {
             .is_some_and(|refresh| !refresh.serves(scene))
         {
             self.refresh = None;
+        } else if let Some(refresh) = &mut self.refresh {
+            // A secondary view may still use the current quality. Keep
+            // its atlas until no view requests that size.
+            if !views
+                .iter()
+                .any(|frame| frame.settings.shadow_quality.atlas_size() == refresh.shadows.size())
+            {
+                refresh
+                    .shadows
+                    .resize(views[0].settings.shadow_quality.atlas_size());
+            }
         }
         // This render supersedes the last one's frame attempt.
         self.rendered = None;
@@ -204,9 +215,8 @@ impl Renderer {
     /// scene holds live probes, the pass then runs a refresh's own capture
     /// for each, at its centre now, into the same encoder, with views and a
     /// face target of its own: it changes nothing a refresh keeps (its
-    /// staging, the refresh in flight and its latched centre, its buffers).
-    /// The pass is still the view's last prepared frame, whose local-light
-    /// shadow records a refresh takes.
+    /// staging, the refresh in flight and its latched centre, its buffers
+    /// and its local shadow cache).
     ///
     /// The pass creates no shader module and no pipeline: every one the
     /// frame needs is a job, returned once, and again if it was dropped
@@ -311,16 +321,13 @@ impl Renderer {
             let Some((_, finished)) = self.rendered.take() else {
                 return;
             };
-            if let Some(dynamic_gi) = &mut self.shared.dynamic_gi {
-                dynamic_gi.finish_frame();
-            }
+            self.shared.dynamic_gi.finish_frame();
             finished.store(true, Ordering::Release);
         }
     }
 
     /// The device's binding tier: `Extended` where it binds 48 or more
-    /// sampled textures per shader stage, else `Basic`, on which dynamic GI is off
-    /// (`dynamic_gi_in_effect`), no volume path is measured
+    /// sampled textures per shader stage, else `Basic`, on which no volume path is measured
     /// (`volume_paths_in_effect`) and a material's anisotropy map gives way
     /// to its factors. Fixed for the device; `graphics_device::limits` requests
     /// the adapter's.
@@ -329,11 +336,11 @@ impl Renderer {
     }
 
     /// The dynamic GI quality that runs for the primary view's `settings`
-    /// where the scene holds a volume: their choice on the Extended binding
-    /// tier with ray data, `Off` on Basic or a scene created with
+    /// where the scene holds a volume: their choice on both binding
+    /// tiers with ray data, `Off` on a scene created with
     /// `RayData::Disabled`. The saved choice is unchanged.
     pub fn dynamic_gi_in_effect(&self, settings: &Settings, scene: &Scene) -> DynamicGiQuality {
-        effective::dynamic_gi(settings, self.binding_tier(), scene.ray_data())
+        effective::dynamic_gi(settings, scene.ray_data())
     }
 
     /// The world-space reflection choice for this scene, while a view's

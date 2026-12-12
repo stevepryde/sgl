@@ -1170,17 +1170,12 @@ fn a_frame_after_a_refresh_renders_as_without_it() {
     );
 }
 
-// A refresh's scene lights take the shadows the view's last frame drew,
-// from its frame atlas, and place or draw none of their own: a floor below
-// the probe under an occluder is lit before the view has drawn the light's
-// shadow, dark once a frame has, dark still when the light moved in that
-// frame (its static layers then hold nothing, the register's S-31, but the
-// frame atlas holds its every caster), and lit again once the scene's
-// render origin has moved and no frame has placed the shadows there.
-// Defects: a refresh bound to no shadows or to the static layers, records
-// of another origin sampled as the scene's. Oracle: the geometry.
+// A camera-dependent capture leaks through a blocker before the first
+// frame and loses even an unobstructed lamp when the camera looks away.
+// Read the actual refreshed floor in both cases. Moving the blocker with
+// no intervening camera draw also exposes stale cached shadow depths.
 #[test]
-fn a_refresh_takes_the_scene_lights_shadows_the_views_last_frame_drew() {
+fn a_refresh_shadows_its_room_independently_of_the_camera() {
     use crate::{Light, LightShape};
     let Some(mut fixture) = Fixture::new() else {
         return;
@@ -1192,12 +1187,20 @@ fn a_refresh_takes_the_scene_lights_shadows_the_views_last_frame_drew() {
         Vec3::new(12., 0.1, 12.),
         Mobility::Static,
     );
-    slab(
+    let blocker = slab(
         &mut fixture,
         CENTER + Vec3::Y * 1.5,
         Vec3::new(2., 0.1, 2.),
-        Mobility::Static,
+        Mobility::Moving,
     );
+    let blocked = *fixture.scene.instance(blocker).unwrap();
+    let set_blocker = |fixture: &mut Fixture, aside: f32| {
+        let pose = Mat4::from_translation(Vec3::X * aside) * blocked.pose;
+        fixture
+            .scene
+            .set_instance(&fixture.queue, blocker, InstanceState { pose, ..blocked })
+            .unwrap();
+    };
     let light = Light {
         position: CENTER + Vec3::Y * 3.,
         shape: LightShape::Point {
@@ -1227,7 +1230,7 @@ fn a_refresh_takes_the_scene_lights_shadows_the_views_last_frame_drew() {
         fixture.refresh(fixture.probe, ProbeRefreshPace::Whole);
         face_centres(&fixture.cube(fixture.probe), 0)[stored_face(Vec3::NEG_Y)]
     };
-    let frame = |fixture: &mut Fixture| {
+    let frame = |fixture: &mut Fixture, camera: Camera| {
         fixture.input.camera = camera;
         let mut encoder = fixture.device.create_command_encoder(&Default::default());
         fixture.renderer.render(
@@ -1243,8 +1246,53 @@ fn a_refresh_takes_the_scene_lights_shadows_the_views_last_frame_drew() {
         fixture.queue.submit([encoder.finish()]);
         fixture.renderer.finish_frame(&mut fixture.scene);
     };
-    let unplaced = floor(&mut fixture);
-    frame(&mut fixture);
+    let before = floor(&mut fixture);
+    set_blocker(&mut fixture, 6.);
+    let open = floor(&mut fixture);
+    assert!(
+        open > 0.05 && before < 0.02 * open,
+        "before first frame, blocked {before}, clear {open}"
+    );
+    // The refresh still sees the floor even when the borrowed camera's
+    // frustum misses the light. No map was requested by the camera.
+    let away = eye + Vec3::X * 100.;
+    frame(
+        &mut fixture,
+        Camera {
+            view: glam::camera::rh::view::look_at_mat4(away, CENTER + Vec3::X * 100., Vec3::Y),
+            eye: away,
+            ..camera
+        },
+    );
+    assert_eq!(fixture.renderer.view.local_shadow_stats().shadowed, 0);
+    let outside = floor(&mut fixture);
+    set_blocker(&mut fixture, 0.);
+    let occluded = floor(&mut fixture);
+    assert!(
+        outside > 0.9 * open && occluded < 0.02 * open,
+        "off camera, clear {outside}, blocked {occluded}, control {open}"
+    );
+    // Each camera frame retires the edit before the next refresh sees
+    // it. A refresh that tracks only pending bounds misses both changes.
+    set_blocker(&mut fixture, 6.);
+    let clear = floor(&mut fixture);
+    let ceiling = slab(
+        &mut fixture,
+        CENTER + Vec3::Y * 1.5,
+        Vec3::new(2., 0.1, 2.),
+        Mobility::Static,
+    );
+    frame(&mut fixture, camera);
+    let closed = floor(&mut fixture);
+    fixture.scene.remove_instance(ceiling).unwrap();
+    frame(&mut fixture, camera);
+    let reopened = floor(&mut fixture);
+    assert!(
+        clear > 0.9 * open && closed < 0.02 * open && reopened > 0.9 * open,
+        "retired edits, clear {clear}, closed {closed}, reopened {reopened}"
+    );
+    set_blocker(&mut fixture, 0.);
+    frame(&mut fixture, camera);
     let shadowed = floor(&mut fixture);
     // The light moves a little, still above the occluder.
     fixture
@@ -1258,7 +1306,7 @@ fn a_refresh_takes_the_scene_lights_shadows_the_views_last_frame_drew() {
             },
         )
         .unwrap();
-    frame(&mut fixture);
+    frame(&mut fixture, camera);
     assert_eq!(fixture.renderer.view.local_shadow_stats().layers_drawn, 0);
     let moved = floor(&mut fixture);
     fixture
@@ -1267,12 +1315,8 @@ fn a_refresh_takes_the_scene_lights_shadows_the_views_last_frame_drew() {
         .unwrap();
     let elsewhere = floor(&mut fixture);
     assert!(
-        unplaced > 0.05
-            && shadowed < 0.02 * unplaced
-            && moved < 0.02 * unplaced
-            && elsewhere > 0.5 * unplaced,
-        "the floor below the probe is {unplaced} before a frame placed the shadow, \
-         {shadowed} after, {moved} with the light moving and {elsewhere} after an origin move"
+        shadowed < 0.02 * open && moved < 0.02 * open && elsewhere < 0.02 * open,
+        "blocked {shadowed}, moved light {moved}, rebased {elsewhere}, clear {open}"
     );
 }
 
@@ -1612,7 +1656,7 @@ fn a_refresh_beside_a_frame_compiled_ahead_publishes_the_same_cube() {
 
 // A `compile` in the middle of a refresh changes nothing the refresh keeps:
 // its staging, the refresh in flight and the centre it latched, its views'
-// buffers and its copy of the shadow records. A refresh spread a face a
+// buffers and its local shadow atlas and records. A refresh spread a face a
 // call, with `compile` run to ready (its jobs run) after the third face,
 // once the emitter and the probe have moved, holds the scene's cube at
 // every call as the same sequence without the `compile` holds it, bit for
@@ -1865,4 +1909,54 @@ fn refreshes_read_nothing_back_and_upload_no_texels() {
     assert!(count(read, "CopyTextureToBuffer") > 0 && read.contains("MAP_READ"));
     drop(fixture);
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// A second view may change the shared atlas without ever drawing the
+/// first view again. Its cached groups would otherwise pin the old maps.
+#[test]
+fn resizing_refresh_shadows_releases_the_absent_views_bindings() {
+    let Some(mut f) = Fixture::new() else {
+        return;
+    };
+    f.settings.shadow_quality = crate::settings::ShadowQuality::High;
+    f.refresh(f.probe, ProbeRefreshPace::Whole);
+    let cached = |view: &crate::View| {
+        view.bindings
+            .refresh
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .any(|group| group.cached().is_some())
+    };
+    assert!(cached(&f.renderer.view));
+    f.settings.shadow_quality = crate::settings::ShadowQuality::Low;
+    let mut second = crate::View::new(
+        &f.renderer.renderer,
+        &f.device,
+        &f.queue,
+        crate::shading::gbuffer::COLOR,
+        [64, 64],
+        1.,
+        &f.settings,
+    )
+    .unwrap();
+    std::mem::swap(&mut f.renderer.view, &mut second);
+    f.refresh(f.probe, ProbeRefreshPace::Whole);
+    assert!(
+        !cached(&second),
+        "the absent high-quality view kept refresh bindings"
+    );
+    assert!(cached(&f.renderer.view));
+    let mut next = Scene::new(&f.device, &f.queue);
+    let probe = next
+        .add_live_specular_probe(&f.device, &f.queue, probe())
+        .unwrap();
+    std::mem::swap(&mut f.renderer.view, &mut second);
+    f.scene = next;
+    f.refresh(probe, ProbeRefreshPace::Whole);
+    assert!(
+        !cached(&second),
+        "a new scene retained the previous scene's bindings"
+    );
 }

@@ -16,13 +16,17 @@ docs and specs the entry links.
 ## Unreleased
 
 - `sgl-3d` shares identical decoded, prepared and compressed material maps across uploads, including their ray data, to fit more streamed geometry within WebGPU limits.
+- `sgl-3d` exposes `View::sky_environment_pending()` for scheduling live reflection refreshes. Existing callers need no changes.
+- **Breaking** — `sgl-3d` adds `MaterialOverride::emits_into_gi`. Add `emits_into_gi: true` to exhaustive literals or use `..Default::default()`. Set false for a fixture already represented by an analytic light.
+- `sgl-3d` honours `Settings::dynamic_gi` on Basic with scene ray data. Set `DynamicGiQuality::Off` to keep it off.
 - `sgl-3d` limits Velvet mirror reflections to roughness below 0.4, fading from 0.3. No game-code changes are needed.
+- `sgl-3d` reclaims local shadow slots under pressure. Live reflections share a dedicated shadow atlas so off-camera rooms retain shadowed lights. Unplaced shadow casters retain only the light allowed through a full shadow. No game-code changes are needed.
+- `sgl-3d` keeps screen-space AO out of indirect light sampling and narrows the bloom halo. No game-code changes are needed.
+- `sgl-3d` allocates GI rays among active probes, preserves sample directions across grant changes and replaces twelve stored sample groups with one estimate. Local edits no longer accelerate blending everywhere. New probes gain influence as they settle. Small emitters share the existing ray budget. No game-code changes are needed.
 
 - **Breaking** — `sgl-3d` removes baked diffuse lighting. Drop `FrameInput::baked_lighting`, `DisabledLayers::baked_lighting`, `Light::baked`, vertex lightmap fields, lightmaps, irradiance atlases, ambient cubes and irradiance volumes. All lights now shade eligible surfaces live. Keep material UV1 and both baked and live specular reflection probes. Rebuild consumers and prepared meshes.
 
 - `sgl-3d` keeps indirect light steady on movable objects held still away from walls. No game changes needed.
-
-- `sgl-3d` dynamic GI now repeats ray samples to reduce stationary flicker and rechecks occlusion as doors open. Probe history grows by 3,456 bytes per probe. Large grids that previously fit can exceed the device binding limit. If `Scene::set_dynamic_gi_volumes` rejects one, reduce its probe count and increase spacing to retain coverage.
 
 - `sgl-3d` dynamic GI reduces sky reflections leaking through closed wall edges. No game-code changes are needed.
 

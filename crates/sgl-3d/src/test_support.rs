@@ -247,7 +247,6 @@ pub(crate) fn observe_surface(
             &crate::shading::SURFACE,
             &crate::shading::SHADOW_MASK_NONE,
             &crate::shading::CONTACT_SHADOW_NONE,
-            &crate::shading::tiers::LIT_BASIC,
         ]),
         observation
     );

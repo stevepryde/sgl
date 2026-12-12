@@ -459,6 +459,9 @@ pub(crate) struct Sky {
     held: Held,
     /// The environment atlas's cycle.
     cycle: AtlasCycle,
+    /// Sky requested but its pipelines or a changed sky-view table have
+    /// yet to reach a finished frame. The atlas cycle owns filtering.
+    waiting_for_sky: bool,
     /// The aerial volume's pipeline, compiled on its first frame.
     aerial_pipeline: Compiled<AerialPipeline>,
     /// The aerial volume, while aerial perspective is in effect.
@@ -468,6 +471,10 @@ pub(crate) struct Sky {
 }
 
 impl Sky {
+    pub fn environment_pending(&self) -> bool {
+        self.waiting_for_sky || (self.tables.is_some() && self.cycle.pending())
+    }
+
     /// Readies the stage for a frame of `input` seen from `eye`, and plans
     /// it: with a sky, its pipelines and tables, made once, the tables whose
     /// inputs differ from what they hold, the atlas's steps, all of them on
@@ -487,6 +494,7 @@ impl Sky {
     ) {
         self.plan = None;
         let FrameEnvironment::Sky(sky) = &input.environment else {
+            self.waiting_for_sky = false;
             self.aerial = None;
             if self.tables.take().is_some() {
                 self.held = Held::default();
@@ -496,6 +504,7 @@ impl Sky {
         };
         // Both sets are asked for before a planning pass that lacks one
         // leaves the frame's sky unplanned.
+        self.waiting_for_sky = true;
         let pipelines = self.pipelines.get(compiler, "sky", || Pipelines::new);
         let aerial_pipeline = match aerial {
             true => {
@@ -544,6 +553,7 @@ impl Sky {
         }
         let inputs = SkyUniform::of(sky, input, eye);
         let computed = self.held.computes(&inputs);
+        self.waiting_for_sky = computed.sky_view;
         self.held.leave(inputs, computed);
         let steps = self.cycle.plan(computed.sky_view, input.camera_cut);
         self.plan = Some(Plan {
@@ -568,8 +578,8 @@ impl Sky {
             .map(|tables| [&tables.sky_view_view, &tables.environment.view])
     }
 
-    /// The environment atlas's revision as the frame being rendered leaves
-    /// it: it changes whenever a frame writes the atlas; 0 without one.
+    /// The revision of the sharp sky captured for environment misses
+    /// as this frame leaves it, or zero without a procedural sky.
     pub fn environment_revision(&self) -> u64 {
         self.tables.as_ref().map_or(0, |_| self.cycle.revision())
     }
@@ -654,6 +664,9 @@ impl Sky {
     pub fn settle(&mut self, finished: bool) {
         self.held.settle(finished);
         self.cycle.settle(finished);
+        if finished && self.plan.is_some() {
+            self.waiting_for_sky = false;
+        }
     }
 
     /// The tables the last frame computed.

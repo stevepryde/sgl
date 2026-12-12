@@ -92,7 +92,7 @@ struct Harness {
     output: wgpu::TextureView,
     /// Observers of the camera's view and of ray hits', for each `Side` in
     /// turn.
-    observers: [wgpu::ComputePipeline; 6],
+    observers: [wgpu::ComputePipeline; 7],
 }
 
 /// Which side of a receiver an observation takes the light on.
@@ -113,6 +113,8 @@ enum Seen {
     Camera,
     /// World-space ray hits, through theirs and the static layers.
     RayHit,
+    /// Fog reads the frame atlas with its medium filter.
+    Fog,
 }
 
 impl Harness {
@@ -157,7 +159,7 @@ impl Harness {
             source: wgpu::ShaderSource::Wgsl(
                 format!(
                     r#"{}
-override camera:bool=true;
+override receiver_kind:u32=SHADOW_RECEIVER_CAMERA;
 // Whether the receiver passes diffuse light through, and whether the
 // observation takes the visibility of its other side, which takes the light
 // behind it.
@@ -178,7 +180,7 @@ override other_side:bool=false;
   }}
   let packed=bitcast<u32>(queries[2u*id.x+1u].w);
   let pixel=vec2(f32(packed&0xffffu),f32(packed>>16u));
-  let sample=scene_light_sample(index,receiver,normal,normal,normal,pixel,select(SHADOW_RECEIVER_CAPTURE,SHADOW_RECEIVER_CAMERA,camera),transmits,receiver,0.,vec3(0.),vec3(0.));
+  let sample=scene_light_sample(index,receiver,normal,normal,normal,pixel,receiver_kind,transmits,receiver,0.,vec3(0.),vec3(0.));
   output[id.x]=select(sample.visibility,sample.transmitted_visibility,other_side);
  }}
 }}
@@ -219,8 +221,9 @@ override other_side:bool=false;
             (0., 1., 0.),
             (1., 1., 1.),
             (0., 1., 1.),
+            (2., 0., 0.),
         ]
-        .map(|(camera, transmits, other_side)| {
+        .map(|(receiver, transmits, other_side)| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("local shadow observer"),
                 layout: Some(&layout),
@@ -228,7 +231,7 @@ override other_side:bool=false;
                 entry_point: Some("observe"),
                 compilation_options: wgpu::PipelineCompilationOptions {
                     constants: &[
-                        ("camera", camera),
+                        ("receiver_kind", receiver),
                         ("transmits", transmits),
                         ("other_side", other_side),
                     ],
@@ -372,6 +375,7 @@ override other_side:bool=false;
             let (observer, lit) = match seen {
                 Seen::Camera => (&self.observers[side], self.renderer.test_camera_lit()),
                 Seen::RayHit => (&self.observers[side + 1], self.renderer.test_ray_hit_lit()),
+                Seen::Fog => (&self.observers[6], self.renderer.test_camera_lit()),
             };
             pass.set_pipeline(observer);
             pass.set_bind_group(0, lit, &[]);
@@ -730,6 +734,7 @@ fn an_instance_its_override_fades_casts_no_shadow_from_its_next_frame() {
         Some(crate::MaterialOverride {
             tint: [1., 0.3, 0.3],
             alpha,
+            emits_into_gi: true,
             emissive: [0.; 3],
         })
     };
@@ -1383,13 +1388,12 @@ fn rect_lights_shadow_their_half_space_from_their_centres() {
     );
 }
 
-// Plausible defects: lights beyond the atlas's room dropped from lighting
-// rather than lit unshadowed, the atlas filled in index or arbitrary order
-// rather than by screen coverage, or the count not reported. The oracles are
-// each light's visibility behind its own blocker and the lights' distances
-// from the camera.
+// A missing map used to let the far light shine through its own blocker.
+// Compare opposite receivers of that light and of the nearest light, then
+// move past enough competitors to bring the far light back into the atlas.
+// This distinguishes a closed fallback from permanently suppressing lights.
 #[test]
-fn lights_beyond_the_atlas_are_lit_unshadowed_and_counted() {
+fn atlas_overflow_withholds_shadowed_light_and_recovers() {
     let Some(mut harness) = Harness::new() else {
         return;
     };
@@ -1411,21 +1415,114 @@ fn lights_beyond_the_atlas_are_lit_unshadowed_and_counted() {
                 .unwrap()
         })
         .collect();
-    let input = FrameInput::new(Camera {
-        view: Mat4::IDENTITY,
-        projection: crate::perspective(1., 1., 0.1),
-        eye: Vec3::ZERO,
-    });
-    let stats = harness.frame(&mut scene, &input);
+    // The second-farthest light deliberately keeps part of its output.
+    scene
+        .set_light(
+            &queue,
+            lights[1],
+            Light {
+                shadow_opacity: 0.75,
+                ..point(position(1), 1.5)
+            },
+        )
+        .unwrap();
+    let input = |eye: Vec3| {
+        FrameInput::new(Camera {
+            view: Mat4::from_translation(-eye),
+            projection: crate::perspective(1., 1., 0.1),
+            eye,
+        })
+    };
+    let stats = harness.frame(&mut scene, &input(Vec3::ZERO));
     assert_eq!(stats.shadowed + stats.unshadowed, count, "{stats:?}");
-    assert!(stats.unshadowed > 0, "{stats:?}");
+    assert!(stats.unshadowed >= 2, "{stats:?}");
     let behind = |i: usize| position(i) + Vec3::X;
-    harness.expect(
-        lights[count - 1],
-        &[(behind(count - 1), 0.)],
-        "the nearest light",
+    let open = |i: usize| position(i) - Vec3::X;
+    for seen in [Seen::Camera, Seen::RayHit, Seen::Fog] {
+        harness.expect_seen(
+            lights[count - 1],
+            &[(behind(count - 1), 0.), (open(count - 1), 1.)],
+            seen,
+            "nearest",
+        );
+        harness.expect_seen(
+            lights[0],
+            &[(behind(0), 0.), (open(0), 0.)],
+            seen,
+            "overflow",
+        );
+        harness.expect_seen(lights[1], &[(behind(1), 0.25)], seen, "partial opacity");
+    }
+    let back = [(behind(0), Vec3::X), (open(0), Vec3::NEG_X)];
+    let transmitted = harness.side_visibility(lights[0], &back, Seen::Camera, Side::Other);
+    assert!(transmitted.iter().all(|v| *v < 0.01), "{transmitted:?}");
+
+    let recovered = harness.frame(&mut scene, &input(Vec3::NEG_Z * 48.));
+    assert_eq!(recovered.unshadowed, 0, "{recovered:?}");
+    for seen in [Seen::Camera, Seen::RayHit, Seen::Fog] {
+        harness.expect_seen(
+            lights[0],
+            &[(behind(0), 0.), (open(0), 1.)],
+            seen,
+            "readmitted",
+        );
+    }
+    let transmitted = harness.side_visibility(lights[0], &back, Seen::Camera, Side::Other);
+    assert!(
+        transmitted[0] < 0.01 && transmitted[1] > 0.99,
+        "{transmitted:?}"
     );
-    harness.expect(lights[0], &[(behind(0), 1.)], "the farthest light");
+}
+
+// A reflection can see the wall even when the camera sees no point in
+// this light's range. A missing map must not make the wall transparent.
+// An explicitly unshadowed light is the positive off-camera control.
+#[test]
+fn off_camera_shadow_requests_do_not_leak_into_reflected_hits() {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    let (mut scene, light, _, _) = cached_scene(&mut harness);
+    let queue = harness.queue.clone();
+    let away = input_from(Vec3::X * 100.);
+    for (casts_shadow, shadow_opacity, expected) in [
+        (true, 1., 0.),
+        (true, 0.75, 0.25),
+        (false, 1., 1.),
+        (true, 0., 1.),
+    ] {
+        scene
+            .set_light(
+                &queue,
+                light,
+                Light {
+                    casts_shadow,
+                    shadow_opacity,
+                    ..point(Vec3::ZERO, 9.)
+                },
+            )
+            .unwrap();
+        let stats = harness.frame(&mut scene, &away);
+        assert_eq!(stats.shadowed + stats.unshadowed, 0, "{stats:?}");
+        harness.expect_seen(
+            light,
+            &[(BEHIND_STATIC, expected)],
+            Seen::RayHit,
+            "outside camera",
+        );
+    }
+    scene
+        .set_light(&queue, light, point(Vec3::ZERO, 9.))
+        .unwrap();
+    harness.frame(&mut scene, &input());
+    harness.expect_seen(
+        light,
+        &[(BEHIND_STATIC, 0.), (-BEHIND_STATIC, 1.)],
+        Seen::RayHit,
+        "map available",
+    );
+    harness.frame(&mut scene, &away);
+    harness.expect_seen(light, &[(BEHIND_STATIC, 0.)], Seen::RayHit, "culled again");
 }
 
 // Probe captures and ray hits show static content: they sample the static
@@ -1501,7 +1598,7 @@ fn lit_surfaces_do_not_shadow_themselves() {
                 outer_angle: 0.7,
                 radius: LightShape::DEFAULT_RADIUS,
             },
-            position: Vec3::new(0., 0., 30.),
+            position: Vec3::new(0., 0., 0.5),
             ..point(Vec3::ZERO, 9.)
         },
     ]
@@ -1524,7 +1621,7 @@ fn lit_surfaces_do_not_shadow_themselves() {
     point_receivers.push((Vec3::new(3., -0.5, -2.98), Vec3::ZERO));
     let spot_receivers: Vec<_> = [0.5, 0.8, 1., 1.3, 1.6]
         .into_iter()
-        .map(|x| (Vec3::new(x, -1., 30.), Vec3::Y))
+        .map(|x| (Vec3::new(x, -1., 0.5), Vec3::Y))
         .collect();
     for (light, receivers, label) in [
         (lights[0], point_receivers, "point light"),
@@ -3023,41 +3120,6 @@ fn a_receiver_offset_past_the_range_keeps_the_shadow_at_the_range() {
     }
 }
 
-// Releasing the atlases forgets what they were prepared for (#947), as a
-// change of size does. Plausible defect: a release that keeps the frame it
-// was last prepared for, so a live probe refresh before the next frame binds
-// the last frame's records, which place shadows in atlases that no longer
-// exist. The oracle is the records a refresh binds: the light's shadow
-// before the release, none after it, and the shadow again once a frame
-// places it anew.
-#[test]
-fn released_atlases_leave_a_refresh_no_shadows() {
-    let Some(mut harness) = Harness::new() else {
-        return;
-    };
-    let (mut scene, ..) = cached_scene(&mut harness);
-    let (device, queue) = (harness.device.clone(), harness.queue.clone());
-    let refreshed = |harness: &Harness, scene: &Scene| {
-        let mut held = super::RefreshRecords::default();
-        harness
-            .renderer
-            .view
-            .shadows
-            .local
-            .refresh_records(&device, &queue, scene, &mut held);
-        held.records
-            .iter()
-            .filter(|record| record.kind != shading::lights::LOCAL_SHADOW_NONE)
-            .count()
-    };
-    harness.frame(&mut scene, &input());
-    assert_eq!(refreshed(&harness, &scene), 1, "the frame's shadow");
-    harness.renderer.view.shadows.release(&device);
-    assert_eq!(refreshed(&harness, &scene), 0, "after the release");
-    harness.frame(&mut scene, &input());
-    assert_eq!(refreshed(&harness, &scene), 1, "placed again");
-}
-
 /// A narrow casting spot light at `position` shining down, one face in the
 /// atlas, that reaches the identity camera's view.
 fn narrow_spot(position: Vec3) -> Light {
@@ -3073,8 +3135,8 @@ fn narrow_spot(position: Vec3) -> Light {
 }
 
 // Plausible defects: the atlas's faces skipped while something still reads
-// them (a blended surface, a live probe's refresh, which samples the frame
-// atlas, a light the ray-traced slots cannot hold, a surface that passes
+// them (a blended surface, a light the ray-traced slots cannot hold, a
+// surface that passes
 // diffuse light through), or drawn while the slots hold every light the
 // atlas places and nothing else reads it (the cost the skip removes); and a
 // cache that records faces it skipped as drawn, or forgets what the atlas
@@ -3141,8 +3203,8 @@ fn the_local_atlas_is_drawn_only_while_something_reads_it() {
         &[(BEHIND_STATIC, 0.), (BEHIND_MOVING, 0.)],
         "a blended surface",
     );
-    // Unread again while the moving blocker leaves; a live probe's refresh
-    // then reads the atlas, which must show it gone.
+    // A live probe has its own atlas. The camera still needs none while
+    // the blocker leaves. The sixteenth light below makes it read again.
     scene.remove_instance(glass).unwrap();
     skips(
         harness.frame(&mut scene, &input),
@@ -3175,13 +3237,7 @@ fn the_local_atlas_is_drawn_only_while_something_reads_it() {
             },
         )
         .unwrap();
-    let read = harness.frame(&mut scene, &input);
-    assert!(read.faces_drawn > 0, "a live probe: {read:?}");
-    harness.expect(
-        light,
-        &[(BEHIND_STATIC, 0.), (BEHIND_MOVING, 1.)],
-        "a live probe",
-    );
+    skips(harness.frame(&mut scene, &input), 1, "a live probe");
     scene
         .remove_live_specular_probe(&device, &queue, probe)
         .unwrap();

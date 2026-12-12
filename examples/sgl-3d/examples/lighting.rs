@@ -76,9 +76,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut failed = false;
     for route in routes {
         let mut renderer = Renderer::new(&device);
-        if renderer.binding_tier() == graphics_device::BindingTier::Basic {
-            return Err("DDGI requires the Extended tier".into());
-        }
         let label = format!("{route:?}").to_lowercase();
         let mut config = settings();
         config.hardware_ray_tracing = hardware;

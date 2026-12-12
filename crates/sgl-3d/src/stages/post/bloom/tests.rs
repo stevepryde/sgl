@@ -139,7 +139,7 @@ fn conserves(device: &wgpu::Device, queue: &wgpu::Queue) {
             bloom.format
         );
         // With the Karis average's share, RGBA16F's 10-bit mantissas lose
-        // under 1% over the chain's 15 writes (measured 0.4% on the M5 when
+        // under 1% over the chain (measured 0.4% on the M5 when
         // all light scatters); Rg11b10Ufloat's 6- and 5-bit ones, as Bevy
         // chose for bandwidth, lose up to 5% then (measured 4.5%).
         let bound = if bloom.format == HDR { 0.01 } else { 0.05 };
@@ -342,14 +342,15 @@ impl Rig {
 
     /// The scene holding `texel(x, y)`.
     fn scene(&self, texel: impl Fn(u32, u32) -> [f32; 3]) -> wgpu::TextureView {
-        let texels: Vec<_> = (0..SCENE[1])
-            .flat_map(|y| (0..SCENE[0]).map(move |x| (x, y)))
+        let size = self.bloom.scene_size;
+        let texels: Vec<_> = (0..size[1])
+            .flat_map(|y| (0..size[0]).map(move |x| (x, y)))
             .map(|(x, y)| {
                 let [r, g, b] = texel(x, y);
                 [r, g, b, 1.]
             })
             .collect();
-        hdr_texture(&self.device, &self.queue, SCENE, &texels)
+        hdr_texture(&self.device, &self.queue, size, &texels)
     }
 
     /// Bloom of the scene holding `texel(x, y)`, in a frame the tone map
@@ -464,6 +465,32 @@ impl Rig {
 /// it: two steps of Rg11b10Ufloat's 6-bit mantissa, which a backend may
 /// round to nearest or toward zero; RGBA16F's are 16 times finer.
 const STORED: f64 = 2. / 64.;
+
+/// An aperture at the edge used to lift black in the middle of the image.
+/// Keep a visible halo just outside the aperture while the middle remains
+/// within one linear 8-bit display step near black (sRGB's linear segment).
+#[test]
+fn a_bright_strip_retains_a_local_halo_without_washing_out_the_frame() {
+    for mut rig in Rig::each() {
+        for size in [SCENE, [960, 600], [320, 200]] {
+            rig.bloom.resize(&rig.device, size, true);
+            let strip = size[1] / 16;
+            let black = rig.encode(|_, _| [0.; 3], 1., None);
+            let lit = rig.encode(|_, y| if y < strip { [10.; 3] } else { [0.; 3] }, 1., None);
+            let [black, lit] = [black, lit].map(|v| read(&rig.device, &rig.queue, v.texture(), 8));
+            let gain = |row: u32| {
+                let i = (row * size[0] + size[0] / 2) as usize;
+                chain_luminance(&lit, HDR, i) - chain_luminance(&black, HDR, i)
+            };
+            let step = 1. / (255. * 12.92);
+            assert!(
+                gain(strip + size[1] / 128) > step,
+                "lost the halo at {size:?}"
+            );
+            assert!(gain(size[1] / 2).abs() < step, "raised black at {size:?}");
+        }
+    }
+}
 
 // Plausible defect: a first downsample that weighs light by Karis weights
 // and does not divide by the weights it applied, as Bevy 9d12036's and

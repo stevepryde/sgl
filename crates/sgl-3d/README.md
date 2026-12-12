@@ -55,8 +55,8 @@ per camera image (targets, stages, and screen-space histories), and
    world-space ray features are used) between frames via `asset::load*`,
    `PreparedModel::new`, and `add_*` / `set_*` / `remove_*`.
    For dynamic GI, install one to four `DynamicGiVolume`s with
-   `Scene::set_dynamic_gi_volumes` (finest first). On the Extended tier,
-   the default is High. Pass unsnapped origins for camera-following volumes;
+   `Scene::set_dynamic_gi_volumes` (finest first). Both tiers default to High
+   with scene ray data. Pass unsnapped origins for camera-following volumes;
    repeated positions keep the same probes even at half-spacing ties.
    Fit a box with `DynamicGiVolume::covering` and check placement with
    `Scene::dynamic_gi_coverage`. See the [lighting suite](../../examples/sgl-3d/LIGHTING.md)
@@ -205,8 +205,8 @@ with `Renderer::ray_tracing_in_effect`, `ray_tracing_error`, and
 `Renderer::binding_tier` selects `BindingTier::Extended` when the adapter
 offers `>= 48` sampled textures per shader stage, and `BindingTier::Basic`
 below that down to WebGPU's 16-texture floor. `Basic` keeps baked and live
-specular probes. Dynamic GI and volume paths are off. Refracted transmission
-copies, separate occlusion maps and extension maps fall back to the
+specular probes and dynamic GI with scene ray data. Volume paths are off.
+Refracted transmission copies, separate occlusion maps and extension maps fall back to the
 Basic shading defaults. Query
 `Renderer::dynamic_gi_in_effect` and `volume_paths_in_effect`
 ([details](docs/features.md#platforms)).

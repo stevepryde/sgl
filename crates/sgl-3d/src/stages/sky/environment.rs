@@ -16,7 +16,7 @@
 //! does not hold. The atlas is the world's sky, not the view's picture: a
 //! resize, or any other restart of the view's history, leaves the cycle as it
 //! is, and so does a cut under a sky the atlas already holds (D-179). The
-//! step and the atlas's revision advance when a frame is finished, so a frame
+//! step and the capture revision advance when a frame is finished, so a frame
 //! rendered again runs the same step. Bevy refilters its whole cube every
 //! frame; Three filters once; Godot's `Sky.PROCESS_MODE_INCREMENTAL` updates
 //! its radiance map a roughness layer a frame, as this does (D-62).
@@ -109,7 +109,7 @@ pub(crate) struct AtlasCycle {
     /// None where the atlas holds nothing a finished frame completed: a new
     /// atlas, until a frame that ran its whole cycle is finished.
     committed: Option<Cycle>,
-    /// The atlas's revision as the last finished frame left it.
+    /// The sharp capture revision as the last finished frame left it.
     revision: u64,
     /// The frame being rendered's cycle and revision, and whether it is a
     /// cut's.
@@ -120,6 +120,11 @@ pub(crate) struct AtlasCycle {
 }
 
 impl AtlasCycle {
+    pub fn pending(&self) -> bool {
+        self.committed
+            .is_none_or(|cycle| cycle.next.is_some() || cycle.stale)
+    }
+
     /// The steps a frame runs and leaves as its own: all of them where the
     /// atlas holds nothing a finished frame completed, or where the game
     /// cuts the camera (`cut`) and the atlas is behind the sky, a cycle
@@ -151,14 +156,15 @@ impl AtlasCycle {
                 }
             }
         };
-        let revision = self.revision + u64::from(!steps.is_empty());
+        // Dynamic GI misses sample level zero. The following fifteen
+        // roughness passes affect specular filtering only.
+        let revision = self.revision + u64::from(steps.contains(&0));
         self.rendered = Some((cycle, revision, cut));
         steps
     }
 
-    /// The atlas's revision as the frame being rendered leaves it, else as
-    /// the last finished frame did: it changes whenever a frame writes the
-    /// atlas.
+    /// The sharp capture revision as the frame being rendered leaves it, else as
+    /// the last finished frame did: it changes only on a new capture.
     pub fn revision(&self) -> u64 {
         self.rendered
             .map_or(self.revision, |(_, revision, _)| revision)

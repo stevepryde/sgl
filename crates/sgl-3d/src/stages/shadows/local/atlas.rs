@@ -10,12 +10,16 @@
 //! takes free slots, or the least recently seen ones of lights not yet seen
 //! this frame, searching from the largest size that fits down. It keeps its
 //! slots until it wants another size, and then moves only once it has held
-//! them for `REALLOCATION_FRAMES`, nor loses them to another light before
-//! then. A light takes as many consecutive slots of one quadrant as it has
+//! them for `REALLOCATION_FRAMES` unless the pass would lose a shadow.
+//! A light takes as many consecutive slots of one quadrant as it has
 //! faces: Godot's omni lights take two, one per paraboloid; a cube takes six,
 //! one per face, as Wicked Engine lays a point light's faces side by side.
 //!
 //! Divergences from Godot:
+//! - Admit the pass as a whole, so the allocator knows all visible owners
+//!   before it considers eviction. Under pressure reclaim absent lights
+//!   immediately, then try larger slots and repack only if the remaining
+//!   runs are fragmented (S-33).
 //! - Godot's ticks are wall-clock milliseconds; these are the stage's
 //!   frames, and the tolerance is Godot's 500 ms at 60 frames per second, so
 //!   it lasts longer in time at a lower frame rate. SGL3D reads no clock it
@@ -34,8 +38,7 @@ use std::collections::HashMap;
 /// 2048-texel one (`ShadowQuality::atlas_size`), as Godot's slots follow its
 /// atlas size.
 const SUBDIVISIONS: [u32; 4] = [4, 8, 16, 32];
-/// Frames a light holds its slots before it may move to another size, and
-/// before another light may take them.
+/// Frames a light normally holds its slots before resize or eviction.
 const REALLOCATION_FRAMES: u64 = 30;
 // Every quadrant holds a cube's six faces.
 const _: () = assert!(SUBDIVISIONS[0] * SUBDIVISIONS[0] >= 6);
@@ -123,46 +126,106 @@ impl Atlas {
         }
     }
 
-    /// The placement of `light`'s `faces` slots for its screen `coverage`
-    /// (its screen diameter over the view's half extents, as Godot's) at
-    /// `frame`, marking it seen; `None` when the atlas has no room for it.
-    /// A light the atlas places again at another size or place loses what
-    /// it drew.
-    pub fn update(
+    /// Allocate all candidates in coverage order before emitting any draw.
+    /// A slot belonging to a light still to come in this pass is occupied,
+    /// even when the light hasn't been visited in the placement loop yet.
+    pub fn place(
         &mut self,
-        light: LightId,
-        coverage: f32,
-        faces: usize,
+        candidates: impl Iterator<Item = (LightId, f32, usize)> + Clone,
         frame: u64,
-    ) -> Option<Placement> {
-        self.seen.insert(light, frame);
-        let quadrant_size = self.size >> 1;
-        let smallest_subdivision = *SUBDIVISIONS.iter().min().unwrap();
-        // Capped at the largest slot before rounding up, which a light at or
-        // behind the camera would otherwise overflow.
-        let largest = quadrant_size / smallest_subdivision;
-        let wanted = (quadrant_size as f32 * coverage.max(0.)).min(largest as f32) as u32;
-        let desired_fit = wanted.next_power_of_two().min(largest);
-        // The quadrants it fits, and the best size among them: at most the
-        // four, on the stack (AR-14).
-        let mut quadrants = [0; 4];
-        let mut fits = 0;
-        let mut best_size = None;
-        let mut best_subdivision = None;
-        for &quadrant in &self.size_order {
-            let subdivision = SUBDIVISIONS[quadrant];
-            let max_fit = quadrant_size / subdivision;
-            if best_size.is_some_and(|best| max_fit > best) {
+    ) {
+        let mut faces_left = cell_count();
+        // A cube needs six consecutive slots in a single quadrant. Spots
+        // can use the remainders. These two limits completely characterize
+        // what fits when the runs are packed.
+        let cube_capacity: usize = self.quadrants.iter().map(|q| q.len() / 6).sum();
+        let mut cubes = 0;
+        for (light, _, faces) in candidates.clone() {
+            if faces > faces_left || (faces == 6 && cubes == cube_capacity) {
+                self.invalidate(light);
+                continue;
+            }
+            faces_left -= faces;
+            cubes += usize::from(faces == 6);
+            self.seen.insert(light, frame);
+        }
+        for (light, coverage, faces) in candidates.clone() {
+            if self.seen.get(&light) == Some(&frame) && !self.update(light, coverage, faces, frame)
+            {
+                self.repack(candidates, cubes, frame);
                 break;
             }
-            quadrants[fits] = quadrant;
-            fits += 1;
-            best_subdivision = Some(subdivision);
-            if max_fit >= desired_fit {
-                best_size = Some(max_fit);
-            }
         }
-        let best_subdivision = best_subdivision?;
+    }
+
+    pub fn placed(&self, light: LightId) -> Option<Placement> {
+        self.owners.get(&light).map(|&held| self.placement(held))
+    }
+
+    /// Compact once when incremental placement fails. Keep each quadrant's
+    /// remaining space contiguous. A spot may break a free cube run only
+    /// if every remaining cube still has room. Prefer the wanted size or
+    /// smaller and use a larger slot only to avoid losing coverage.
+    fn repack(
+        &mut self,
+        candidates: impl Iterator<Item = (LightId, f32, usize)>,
+        mut cubes: usize,
+        frame: u64,
+    ) {
+        self.owners.clear();
+        for quadrant in &mut self.quadrants {
+            quadrant.fill(Slot::default());
+        }
+        let mut free = self.quadrants.each_ref().map(Vec::len);
+        for (light, coverage, count) in candidates {
+            if self.seen.get(&light) != Some(&frame) {
+                continue;
+            }
+            let wanted = self.desired_size(coverage);
+            let runs: usize = free.iter().map(|n| n / 6).sum();
+            let quadrant = (0..free.len())
+                .filter(|&q| free[q] >= count)
+                .filter(|&q| count == 6 || runs > cubes || !free[q].is_multiple_of(6))
+                .min_by_key(|&q| {
+                    let size = (self.size >> 1) / SUBDIVISIONS[q];
+                    (size > wanted, size.abs_diff(wanted))
+                })
+                .expect("admitted faces fit a compact atlas");
+            let first = self.quadrants[quadrant].len() - free[quadrant];
+            free[quadrant] -= count;
+            cubes -= usize::from(count == 6);
+            self.assign(
+                light,
+                Allocation {
+                    quadrant,
+                    first,
+                    count,
+                },
+                frame,
+            );
+        }
+    }
+
+    fn desired_size(&self, coverage: f32) -> u32 {
+        let quadrant_size = self.size >> 1;
+        let largest = quadrant_size / SUBDIVISIONS.iter().min().unwrap();
+        // Cap before rounding: coverage at or behind the camera may overflow.
+        let wanted = (quadrant_size as f32 * coverage.max(0.)).min(largest as f32) as u32;
+        wanted.next_power_of_two().min(largest)
+    }
+
+    /// Try placing the admitted light in the existing layout. When even
+    /// early eviction cannot fit it, the caller compacts the whole pass.
+    fn update(&mut self, light: LightId, coverage: f32, faces: usize, frame: u64) -> bool {
+        let quadrant_size = self.size >> 1;
+        let desired_fit = self.desired_size(coverage);
+        let best = self
+            .size_order
+            .iter()
+            .position(|&q| quadrant_size / SUBDIVISIONS[q] >= desired_fit)
+            .expect("the desired size is capped at the largest slot");
+        let best_subdivision = SUBDIVISIONS[self.size_order[best]];
+        let (preferred, larger) = self.size_order.split_at(best + 1);
         let old = self.owners.get(&light).copied();
         let mut old_subdivision = None;
         if let Some(old) = old {
@@ -170,22 +233,31 @@ impl Atlas {
             let realloc = old.count != faces
                 || (SUBDIVISIONS[old.quadrant] != best_subdivision && held > REALLOCATION_FRAMES);
             if !realloc {
-                return Some(self.placement(old));
+                return true;
             }
             if old.count == faces {
                 old_subdivision = Some(SUBDIVISIONS[old.quadrant]);
             }
         }
-        let Some((quadrant, first)) = self.find(&quadrants[..fits], faces, old_subdivision, frame)
-        else {
-            return match old {
-                Some(old) if old.count == faces => Some(self.placement(old)),
-                Some(old) => {
-                    self.release(light, old);
-                    None
+        let Some((quadrant, first)) = self
+            .find(preferred.iter().rev(), faces, old_subdivision, frame, true)
+            .or_else(|| {
+                // A size change alone never justifies early eviction.
+                if old_subdivision.is_some() {
+                    return None;
                 }
-                None => None,
-            };
+                // Exhaust the preferred range, then try the nearest larger
+                // runs before a repack that could displace cached faces.
+                self.find(
+                    preferred.iter().rev().chain(larger),
+                    faces,
+                    None,
+                    frame,
+                    false,
+                )
+            })
+        else {
+            return old.is_some_and(|held| held.count == faces);
         };
         if let Some(old) = old {
             self.release(light, old);
@@ -195,19 +267,26 @@ impl Atlas {
                 self.invalidate(owner);
             }
         }
-        for slot in &mut self.quadrants[quadrant][first..first + faces] {
-            *slot = Slot {
-                owner: Some(light),
-                allocated: frame,
-            };
-        }
         let allocation = Allocation {
             quadrant,
             first,
             count: faces,
         };
+        self.assign(light, allocation, frame);
+        true
+    }
+
+    fn assign(&mut self, light: LightId, allocation: Allocation, frame: u64) {
+        let Allocation {
+            quadrant,
+            first,
+            count,
+        } = allocation;
+        self.quadrants[quadrant][first..first + count].fill(Slot {
+            owner: Some(light),
+            allocated: frame,
+        });
         self.owners.insert(light, allocation);
-        Some(self.placement(allocation))
     }
 
     /// Forgets the lights `live` rejects, lights the scene removed, and
@@ -239,19 +318,20 @@ impl Atlas {
         }
     }
 
-    /// `faces` consecutive slots in one of `quadrants`, searched from the
-    /// last (largest) down, stopping at a quadrant of the light's current
+    /// `faces` consecutive slots in one of `quadrants`, searched in order
+    /// of preference, stopping at a quadrant of the light's current
     /// size (`current`): free ones first, else those whose owners were seen
-    /// least recently, among owners not seen at `frame` and holding their
-    /// slots for longer than `REALLOCATION_FRAMES`.
-    fn find(
+    /// least recently, among absent owners. The first attempt honours
+    /// `REALLOCATION_FRAMES` even for absent lights.
+    fn find<'a>(
         &self,
-        quadrants: &[usize],
+        quadrants: impl Iterator<Item = &'a usize>,
         faces: usize,
         current: Option<u32>,
         frame: u64,
+        keep_recent: bool,
     ) -> Option<(usize, usize)> {
-        for &quadrant in quadrants.iter().rev() {
+        for &quadrant in quadrants {
             if current == Some(SUBDIVISIONS[quadrant]) {
                 return None;
             }
@@ -265,7 +345,10 @@ impl Atlas {
                         continue;
                     };
                     let seen = self.seen.get(&owner).copied().unwrap_or(0);
-                    if seen == frame || frame.saturating_sub(slot.allocated) < REALLOCATION_FRAMES {
+                    if seen == frame
+                        || (keep_recent
+                            && frame.saturating_sub(slot.allocated) < REALLOCATION_FRAMES)
+                    {
                         continue 'window;
                     }
                     pass += seen + 1;

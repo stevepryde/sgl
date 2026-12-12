@@ -94,6 +94,15 @@ impl Material {
         self.bound.samplers.shader_sampled()
     }
 
+    /// Whether the ray material samples an emission image. Other maps
+    /// do not vary a lit surface's emitted radiance on a GI hit.
+    pub fn has_emission_map(&self) -> bool {
+        self.bound
+            .maps
+            .get(crate::shading::bind::group2::MaterialMap::Emission)
+            .is_some()
+    }
+
     /// Whether an occlusion map of its own or a specular or specular colour
     /// map is in effect (`Variant::occlusion_specular`).
     pub fn occlusion_specular(&self) -> bool {

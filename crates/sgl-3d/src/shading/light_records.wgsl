@@ -75,7 +75,7 @@ struct LocalShadow {
  near:f32,
  // World metres per atlas texel at a metre along a face's axis.
  texel_scale:f32,
- // LOCAL_SHADOW_NONE, LOCAL_SHADOW_CUBE or LOCAL_SHADOW_SPOT.
+ // LOCAL_SHADOW_NONE, LOCAL_SHADOW_CUBE, LOCAL_SHADOW_SPOT or LOCAL_SHADOW_UNAVAILABLE.
  kind:u32,
  // 1 while its static layers hold its static casters; 0 for a light that
  // moved this frame, whose faces hold every caster.
@@ -99,3 +99,5 @@ const LIGHT_CASTS_SHADOW:u32=1u;
 const LOCAL_SHADOW_NONE:u32=0u;
 const LOCAL_SHADOW_CUBE:u32=1u;
 const LOCAL_SHADOW_SPOT:u32=2u;
+// A requested shadow map outside the view or beyond atlas capacity.
+const LOCAL_SHADOW_UNAVAILABLE:u32=3u;

@@ -1,7 +1,6 @@
 // Group 0 of lit scene geometry: view and frame data, lights, decals,
 // shadows, environment, probes, lookup tables and fog.
-// The Extended tier's own bindings are bind_lit_extended.wgsl's. Rust layout:
-// shading::bind::lit.
+// Rust layout in shading::bind::lit.
 @group(0) @binding(0) var<uniform> view:View;
 @group(0) @binding(1) var<uniform> frame:Frame;
 @group(0) @binding(2) var shadow_sampler:sampler_comparison;
@@ -35,3 +34,6 @@
 // The frame's fog volume (frame_fog.wgsl) and its sampler.
 @group(0) @binding(27) var fog_volume:texture_3d<f32>;
 @group(0) @binding(28) var fog_sampler:sampler;
+// Dynamic GI atlas, or a stand-in when no cascades are active.
+@group(0) @binding(20) var linear_sampler:sampler;
+@group(0) @binding(29) var dynamic_gi_probes:texture_2d_array<f32>;

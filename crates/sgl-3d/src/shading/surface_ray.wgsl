@@ -888,16 +888,22 @@ fn probe_hit_light_reflecting(s:Surface,reflectance:SurfaceReflectance,list:Clus
  return probe_hit_light_finish(plan,visible);
 }
 
+// A light may represent the emission of one fixture while another
+// instance of that same model supplies its own. Both still block rays.
+fn ray_emits_into_gi(material_flags:u32,instance_flags:u32)->bool {
+ return (material_flags&MATERIAL_EMITS_INTO_GI)!=0u && (instance_flags&OBJECT_NO_GI_EMISSION)==0u;
+}
+
 // Shades a dynamic GI probe hit without casting its visibility ray, returning
 // the ray to trace so the caller can share one `scene_trace` call site for
 // both the probe ray and its direct-light visibility ray.
-fn shade_probe_hit_plan(hit:SceneHit,outgoing:vec3<f32>,random:vec3<f32>,cone_spread:f32)->ProbeHitShaded {
+fn shade_probe_hit_plan(hit:SceneHit,outgoing:vec3<f32>,random:vec3<f32>,cone_spread:f32,emission_weight:f32)->ProbeHitShaded {
  var empty=ProbeHitShaded(
   vec3(0.),vec3(0.),SceneRay(vec4(0.),vec4(0.)),SCENE_SIDES_BOTH,0.,false,
  );
  let material=scene_material(hit.material_word);
  let cone=ray_cone(hit,outgoing,cone_spread);
- let own_light=(material.values.flags&MATERIAL_EMITS_INTO_GI)!=0u;
+ let own_light=ray_emits_into_gi(material.values.flags,hit.instance_flags);
  let unlit=(material.values.flags&MATERIAL_UNLIT)!=0u;
  if unlit && !own_light {
   return empty;
@@ -906,7 +912,7 @@ fn shade_probe_hit_plan(hit:SceneHit,outgoing:vec3<f32>,random:vec3<f32>,cone_sp
  let base=material.values.base*hit.color*fetched.base*object_override_tint(hit.instance_id);
  var emission=vec3(0.);
  if own_light {
-  emission=material.values.emission*fetched.emission+object_override_emission(hit.instance_id);
+  emission=(material.values.emission*fetched.emission+object_override_emission(hit.instance_id))*emission_weight;
   if !instance_emission_enabled && (hit.instance_flags&OBJECT_STATIC)==0u {
    emission=vec3(0.);
   }
@@ -952,7 +958,7 @@ fn shade_ray_hit(hit:SceneHit,outgoing:vec3<f32>,receiver:u32,random:vec3<f32>,c
  let material=scene_material(hit.material_word);
  let cone=ray_cone(hit,outgoing,cone_spread);
  let probe_hit=receiver==SHADOW_RECEIVER_PROBE_HIT;
- let own_light=!probe_hit || (material.values.flags&MATERIAL_EMITS_INTO_GI)!=0u;
+ let own_light=!probe_hit || ray_emits_into_gi(material.values.flags,hit.instance_flags);
  let unlit=(material.values.flags&MATERIAL_UNLIT)!=0u;
  if unlit && !own_light {
   return vec3(0.);

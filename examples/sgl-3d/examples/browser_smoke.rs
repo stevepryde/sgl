@@ -2977,10 +2977,6 @@ async fn lighting_routes(
     report: &mut String,
 ) -> Result<(), String> {
     let mut renderer = Renderer::new(device);
-    if renderer.binding_tier() == sgl_3d::graphics_device::BindingTier::Basic {
-        let _ = writeln!(report, "Basic tier, no dynamic GI routes");
-        return Ok(());
-    }
     let mut config = lighting::settings();
     lighting::instrument(&mut config);
     for route in lighting::ROUTES {

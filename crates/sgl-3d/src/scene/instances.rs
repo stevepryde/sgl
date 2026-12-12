@@ -15,8 +15,8 @@ use crate::content::identity::{Identity, InstanceId, ModelId};
 use crate::content::instance::{InstanceState, Mobility};
 use crate::content::material::{AlphaMode, MaterialOverride, SurfaceMaterial};
 use crate::shading::uniforms::{
-    OBJECT_CAPTURE_VISIBLE, OBJECT_DEFORMING, OBJECT_HAS_OVERRIDE, OBJECT_OVERRIDE_BLENDED,
-    OBJECT_STATIC, OBJECT_VISIBLE, ObjectUniform, object_mirrored,
+    OBJECT_CAPTURE_VISIBLE, OBJECT_DEFORMING, OBJECT_HAS_OVERRIDE, OBJECT_NO_GI_EMISSION,
+    OBJECT_OVERRIDE_BLENDED, OBJECT_STATIC, OBJECT_VISIBLE, ObjectUniform, object_mirrored,
 };
 use glam::{Mat4, Vec3};
 
@@ -108,6 +108,11 @@ impl Instance {
             | bit(self.deformation.is_some(), OBJECT_DEFORMING)
             | bit(self.material_override.is_some(), OBJECT_HAS_OVERRIDE)
             | bit(self.fades(), OBJECT_OVERRIDE_BLENDED)
+            | bit(
+                self.material_override
+                    .is_some_and(|over| !over.emits_into_gi),
+                OBJECT_NO_GI_EMISSION,
+            )
             | object_mirrored(self.state.pose)
     }
 
@@ -276,6 +281,9 @@ pub(crate) struct Instances {
     /// instance finds them, which a traced frame bounds and the local
     /// lights' shadows test every frame.
     pub moving: Vec<InstanceId>,
+    /// Changes to the set of rigid area sources. Motion alone leaves
+    /// the indices valid because the shader follows the current pose.
+    pub emitter_revision: u64,
     /// Each model's live instances in index order, so that what walks a
     /// model's instances every frame (`Scene::named_surfaces`) walks only
     /// those.
@@ -307,6 +315,7 @@ impl Instances {
             active: Vec::new(),
             active_rendered: 0,
             moving: Vec::new(),
+            emitter_revision: 0,
             of_model: std::collections::HashMap::new(),
         }
     }
@@ -598,7 +607,6 @@ impl Scene {
         state: InstanceState,
         mobility: Mobility,
     ) -> Result<InstanceId, SceneError> {
-        self.edited();
         let deforms = self.models.get(state.model)?.deformation.is_some();
         validate_pose(state.pose)?;
         if deforms && mobility == Mobility::Static {
@@ -641,6 +649,16 @@ impl Scene {
             return Err(error);
         }
         let shaded = self.shaded_bounds(self.models.get(state.model)?);
+        if state.capture_visible {
+            self.instances.emitter_revision += 1;
+            if deforms {
+                self.deformation_edited();
+            } else if mobility == Mobility::Moving {
+                self.gi_edits.record(posed_bounds(shaded, state.pose), true);
+            } else {
+                self.edited();
+            }
+        }
         let model = self.models.get_mut(state.model)?;
         model.instances += 1;
         if mobility == Mobility::Static {
@@ -704,17 +722,7 @@ impl Scene {
     ) -> Result<(), SceneError> {
         let previous = self.instances.get(id)?.state.model;
         let deforms = self.models.get(state.model)?.deformation.is_some();
-        // A game may set every pose each frame: only a change rays see is
-        // an edit, a deforming instance's only while the hardware path
-        // traces it.
         let old = self.instances.get(id)?.state;
-        if old != state && (old.capture_visible || state.capture_visible) {
-            if deforms {
-                self.deformation_edited();
-            } else {
-                self.edited();
-            }
-        }
         validate_pose(state.pose)?;
         if previous != state.model && (deforms || self.instances.get(id)?.deformation.is_some()) {
             return Err(SceneError::DeformingModel);
@@ -744,13 +752,34 @@ impl Scene {
         }
         let before = self.shaded_bounds(self.models.get(previous)?);
         let after = self.shaded_bounds(self.models.get(state.model)?);
+        // Record only accepted edits, and only when a ray can see a change.
+        // Switching the model can change materials as well as geometry.
+        if old.capture_visible != state.capture_visible || previous != state.model {
+            self.instances.emitter_revision += 1;
+        }
+        let placed = old.pose != state.pose || previous != state.model;
+        if old.capture_visible != state.capture_visible || (state.capture_visible && placed) {
+            if deforms {
+                self.deformation_edited();
+            } else if previous == state.model
+                && self.instances.get(id)?.mobility == Mobility::Moving
+            {
+                let from = posed_bounds(before, old.pose);
+                let to = posed_bounds(after, state.pose);
+                self.gi_edits.mover(
+                    if old.capture_visible { from } else { to },
+                    if state.capture_visible { to } else { from },
+                );
+            } else {
+                self.edited();
+            }
+        }
         let instance = self.instances.slots.get_mut(id).unwrap();
         if instance.mobility == Mobility::Static && instance.state != state {
             self.static_edits
                 .record(posed_bounds(before, instance.state.pose));
             self.static_edits.record(posed_bounds(after, state.pose));
         }
-        let placed = instance.state.pose != state.pose || previous != state.model;
         // A moving instance whose last submitted pose applies to the new
         // state writes its move as motion, which TAA follows per pixel; any
         // other change has no motion vector and marks where the live instance
@@ -777,7 +806,6 @@ impl Scene {
 
     /// Removes an instance. Its index is reused under a new identity.
     pub fn remove_instance(&mut self, id: InstanceId) -> Result<(), SceneError> {
-        self.edited();
         self.instances.get(id)?;
         self.footprints.remove(id);
         let mut instance = self
@@ -786,10 +814,22 @@ impl Scene {
             .remove(id)
             .ok_or(SceneError::UnknownInstance)?;
         self.candidates.remove(id.index());
+        let deforms = instance.deformation.is_some();
         if let Some(deformation) = instance.deformation.take() {
             deformation.free(&mut self.rays);
         }
         let shaded = self.shaded_bounds(self.drawn_model(instance.state.model));
+        if instance.state.capture_visible {
+            self.instances.emitter_revision += 1;
+            if deforms {
+                self.deformation_edited();
+            } else if instance.mobility == Mobility::Moving {
+                self.gi_edits
+                    .record(posed_bounds(shaded, instance.state.pose), true);
+            } else {
+                self.edited();
+            }
+        }
         let model = self
             .models
             .get_mut(instance.state.model)
@@ -869,13 +909,21 @@ impl Scene {
         instance.material_override = desired;
         let instance = self.instances.get(id)?;
         let owner = self.drawn_model(model);
-        if instance.mobility == Mobility::Static && instance.cast_override(owner) != cast {
+        let bounds = posed_bounds(self.shaded_bounds(owner), instance.state.pose);
+        // Masked geometry can change coverage without crossing the
+        // override fade threshold. Rays and shadow maps see the same cutout.
+        let coverage_changed = instance.cast_override(owner) != cast;
+        if instance.mobility == Mobility::Static && coverage_changed {
             // Its local-light shadow caches hold what it cast.
-            self.static_edits
-                .record(posed_bounds(self.shaded_bounds(owner), instance.state.pose));
+            self.static_edits.record(bounds);
         }
         if seen_by_rays {
-            self.edited();
+            if instance.deformation.is_some() {
+                self.deformation_edited();
+            } else {
+                self.gi_edits.record(bounds, coverage_changed);
+            }
+            self.instances.emitter_revision += 1;
         }
         self.instances.write(id);
         // Its shading changed where it stands still (M-23).

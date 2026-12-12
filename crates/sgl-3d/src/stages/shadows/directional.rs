@@ -16,7 +16,7 @@ const TIMING: [&str; MAX_SHADOW_CASCADES] = [
 ];
 
 /// The timing group of a live probe refresh's cascades.
-const CAPTURE_TIMING: &str = "probe refresh shadows";
+pub(super) const CAPTURE_TIMING: &str = "probe refresh shadows";
 
 pub(crate) struct Directional {
     /// Every cascade's layer, as lit group 0 samples them.

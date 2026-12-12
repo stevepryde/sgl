@@ -13,9 +13,9 @@
 // DDGI_COLOR_BORDER_OFFSETS), MIT (src/LICENSE-wicked.txt). Not taken: the
 // voxel grid's nudge in relocation (195–204), as SGL3D has no voxel grid,
 // and the colour map's BC6H compression (248), as the sample reads what the
-// blend writes. Changed (G-5, D-197): a probe not yet blended or waking from
-// inactive starts its irradiance estimator (with vbbr = 1 on observed texels,
-// and re-seeding vbbr == 0 texels on their first non-backface observation) and
+// blend writes. Changed (G-5, D-197): a probe with no confirmed estimate
+// at its sampled pose starts its irradiance estimator (with nonzero weight on observed texels,
+// and re-seeding observations == 0 texels on their first non-backface observation) and
 // depth moments afresh, where Wicked starts every probe on its first frame;
 // each map's history is the stage's buffers, which the blend writes on into
 // the probe texture. Changed (D-197): `update_irradiance` skips single-sided
@@ -242,7 +242,7 @@ fn ddgi_load_ray(first:u32,ray:u32)->DdgiRay {
 }
 fn ddgi_load_variance(index:u32)->DdgiVariance {
  let at=index*DDGI_VARIANCE_WORDS;
- return ddgi_unpack_variance(array<u32,6>(variance[at],variance[at+1u],variance[at+2u],variance[at+3u],variance[at+4u],variance[at+5u]));
+ return ddgi_unpack_variance(array<u32,8>(variance[at],variance[at+1u],variance[at+2u],variance[at+3u],variance[at+4u],variance[at+5u],variance[at+6u],variance[at+7u]));
 }
 fn ddgi_store_variance(index:u32,data:DdgiVariance) {
  let at=index*DDGI_VARIANCE_WORDS;
@@ -256,55 +256,7 @@ const IRRADIANCE_CACHE:u32=IRRADIANCE_THREADS*IRRADIANCE_THREADS;
 // Seed sky and depth with the mean of the first cycle. Starting the
 // slow blend at turn two lets one grazing miss dominate for seconds.
 fn ddgi_visibility_gain(probe:DdgiProbe)->f32 {
- return select(DDGI_DEPTH_BLEND,1./f32(probe.cursor+1u),probe.cursor<DDGI_PHASES);
-}
-// Godot b13043816a, shaders/environment/sdfgi_integrate.glsl:323–345
-// (MIT, LICENSE-godot.txt). Replace the corresponding phase, rather
-// than continually changing the weight of each direction. Keep RGB at
-// each octahedral texel instead of SH. Re-sum the short ring in f32 to
-// avoid drift from adding and subtracting rounded half floats.
-//
-// Append the samples to the depth buffer to stay within the binding
-// budget. A fresh or scrolled probe never reads an old occupant's light.
-// The fourth half is the number of consecutive observations to use.
-fn ddgi_phase_address(index:u32,phase:u32)->u32 {
- let base=volume.probe_count*DDGI_DEPTH_RESOLUTION*DDGI_DEPTH_RESOLUTION+index*DDGI_PHASES*2u;
- return base+2u*(phase%DDGI_PHASES);
-}
-fn ddgi_phase_mean(probe:DdgiProbe,index:u32,result:vec3<f32>,previous:vec3<f32>,had_light:bool,contributors:f32,fallback:vec3<f32>)->vec3<f32> {
- let at=ddgi_phase_address(index,probe.cursor);
- var count=1u;
- if had_light && probe.cursor>0u {
-  let before=ddgi_phase_address(index,probe.cursor+DDGI_PHASES-1u);
-  count=min(DDGI_PHASES,1u+u32(unpack2x16float(depth_history[before+1u]).y));
-  if volume.edit_frames!=0u && probe.cursor>=DDGI_PHASES {
-   // A change on matching paths is evidence of a real lighting edit.
-   // Retain four turns to reject isolated hits while meeting G-6's
-   // six-frame response for a door or a light switch.
-   let prior=vec3(unpack2x16float(depth_history[at]),unpack2x16float(depth_history[at+1u]).x);
-   let scale=max(1e-5,max(length(previous),max(length(result),length(prior))));
-   // A single new hit must not gain weight by shortening its own
-   // history. A loss of energy can have no surviving contributors.
-   let supported=length(result)<=length(previous) || contributors>=2.;
-   if supported && length(result-prior)>DDGI_INCONSISTENCY_NOISE*scale {
-    count=min(count,4u);
-   }
-  }
- }
- depth_history[at]=ddgi_pack_half2(result.x,result.y);
- depth_history[at+1u]=ddgi_pack_half2(result.z,f32(count));
- // With no continuous history a lone observation following a gap
- // must not replace the last reliable estimate. On first light the
- // estimator itself is seeded from the current observation.
- if count==1u {
-  return fallback;
- }
- var sum=result;
- for (var i=1u;i<count;i++) {
-  let j=ddgi_phase_address(index,probe.cursor+DDGI_PHASES-i);
-  sum+=vec3(unpack2x16float(depth_history[j]),unpack2x16float(depth_history[j+1u]).x);
- }
- return sum/f32(count);
+ return select(DDGI_DEPTH_BLEND,1./f32(probe.cursor+1u),probe.cursor<DDGI_VISIBILITY_WARMUP);
 }
 var<workgroup> irradiance_ray_count:u32;
 var<workgroup> irradiance_cache:array<DdgiRay,IRRADIANCE_CACHE>;
@@ -327,19 +279,27 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
  }
  let probe_coord=ddgi_probe_coord(probe_index,volume.probes);
  let probe=ddgi_unpack_probe(probe_states[probe_index]);
- let had_light=probe.blended && ddgi_probe_active(probe);
+ let had_light=probe.confirmed>0u;
  let warm=select(DDGI_DEPTH_BLEND,ddgi_visibility_gain(probe),ray_count>=DDGI_FIXED_RAYS);
  // The 6×6 lanes that blend a texel; the 28 about them load rays into the
  // cache and copy the border, but walk none.
  let interior=all(thread.xy<vec2(DDGI_COLOR_RESOLUTION));
  let texel_direction=ddgi_decode_oct(((vec2<f32>(thread.xy)+.5)/f32(DDGI_COLOR_RESOLUTION))*2.-1.);
  var result=vec3(0.);
+ let sphere_count=ray_count-ddgi_area_count(ray_count,volume.emitter_info.x);
+ var panel_hits=vec3(0.);
+ var emitter_light=vec3(0.);
+ var emitter_second=vec3(0.);
  var irradiance_weight=0.;
  var total_weight=0.;
  // The weight of the rays that met nothing.
  var sky_weight=0.;
- var peak=0.;
- let confidence=select(0.,saturate(f32(ray_count)/f32(DDGI_FIXED_RAYS)),volume.edit_frames!=0u);
+ var sky_weight_sq=0.;
+ var weighted_sum=vec3(0.);
+ var contributors=0.;
+ var second=vec3(0.);
+ var squared_weight=0.;
+ let confidence=select(0.,saturate(f32(ray_count)/f32(DDGI_FIXED_RAYS)),ddgi_edit_frames(probe)!=0u);
  var remaining_rays=ray_count;
  var offset=0u;
  while remaining_rays>0u {
@@ -353,15 +313,23 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
    for (var r=0u;r<num_rays;r++) {
     let ray=irradiance_cache[r];
     let weight=saturate(dot(texel_direction,ray.direction));
-    if weight>DDGI_WEIGHT_EPSILON {
-     if !ray.backface {
-      result+=ray.radiance*weight;
-      if volume.edit_frames!=0u {
-       peak=max(peak,dot(ray.radiance,ddgi_luminance_weights())*weight);
-      }
+    if offset+r>=sphere_count {
+     let contribution=weight*ray.radiance;
+     emitter_light+=contribution;
+     emitter_second+=contribution*contribution;
+    } else if weight>DDGI_WEIGHT_EPSILON {
+     if ray.kind<=0. {
+      let weighted=ray.radiance*weight;
+      result+=weighted;
+      if ray.kind<0. { panel_hits+=weighted; }
+      weighted_sum+=weight*weighted;
+      second+=weighted*weighted;
+      contributors+=1.;
+      squared_weight+=weight*weight;
       irradiance_weight+=weight;
      }
      total_weight+=weight;
+     sky_weight_sq+=weight*weight;
      sky_weight+=select(weight,0.,ddgi_ray_hit(ray));
     }
    }
@@ -376,35 +344,43 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
  if interior {
   let index=probe_index*DDGI_COLOR_RESOLUTION*DDGI_COLOR_RESOLUTION+thread.x+thread.y*DDGI_COLOR_RESOLUTION;
   var data=ddgi_load_variance(index);
-  if !probe.blended {
-   data=DdgiVariance(vec3(0.),vec3(0.),0.,vec3(0.),1.,1.);
+  // G-5. A full estimate at the new pose supersedes the private seed,
+  // even in texels with no facing rays at the new location.
+  if !probe.blended || (!had_light && sphere_count>=DDGI_FIXED_RAYS) {
+   data=DdgiVariance(vec3(0.),vec3(0.),0.,vec3(0.),1.,1.,0.,false);
   }
   var previous_mean=data.mean;
-  var sample=result;
-  var contributors=0.;
   if total_weight>DDGI_WEIGHT_EPSILON {
    let sky=sky_weight/max(total_weight,DDGI_WEIGHT_EPSILON);
-   let gain=max(warm,select(0.,confidence,volume.edit_kind!=0u)*abs(sky-data.sky_visibility));
+   // Only an edited blocker large enough to change this probe's
+   // visible sky opens the short response window. Give a sparse
+   // observation four samples of prior weight. A partial opening
+   // converges at the same rate as a whole one.
+   let n=total_weight*total_weight/max(sky_weight_sq,DDGI_WEIGHT_EPSILON);
+   let observed=select(0.,min(.5,n/(n+4.)),probe.sky_turns!=0u);
+   let local=select(0.,confidence*abs(sky-data.sky_visibility),ddgi_geometry_edited(probe));
+   let gain=max(warm,max(observed,local));
    data.sky_visibility=select(sky,mix(data.sky_visibility,sky,gain),had_light);
   }
+  let area=f32(ray_count-sphere_count);
+  // A directed sample cannot stand in for an unobserved hemisphere.
+  // Commit both parts of the estimate together, or retain the last one.
   if irradiance_weight>DDGI_WEIGHT_EPSILON {
-   if !had_light || data.vbbr<=0. {
-    data=DdgiVariance(result,result,1.,vec3(0.),1.,data.sky_visibility);
-    previous_mean=result;
-   } else {
-    let energy=dot(result,ddgi_luminance_weights())*irradiance_weight;
-    // Total divided by the largest single contribution is a lower
-    // bound on how many rays supplied this light.
-    contributors=energy/max(peak,1e-5);
-    sample=multiscale_mean_estimator(result,&data,confidence,contributors,volume.edit_kind);
+   var noise=ddgi_mean_variance(result,weighted_sum,second,irradiance_weight,squared_weight,contributors);
+   // Both estimators must use the same solid angle. Do not extend
+   // selected panel hits into the unobserved back-facing hemisphere.
+   if area>0. {
+    result=max(vec3(0.),result+panel_hits*(1./total_weight-1./irradiance_weight));
+    let panel=emitter_light/area;
+    noise+=max(vec3(0.),emitter_second/area-panel*panel)/(area-1.);
+    result+=panel;
    }
-   data.mean=ddgi_phase_mean(probe,index,sample,previous_mean,had_light,contributors,data.mean);
-  } else {
-   // Break the run without discarding the displayed estimate. The
-   // next observation must not include an old occupant's phase.
-   let at=ddgi_phase_address(index,probe.cursor);
-   depth_history[at]=0u;
-   depth_history[at+1u]=0u;
+   let seed=!had_light || data.observations<=0.;
+   let effective=max(1.,irradiance_weight*irradiance_weight/max(squared_weight,DDGI_WEIGHT_EPSILON*DDGI_WEIGHT_EPSILON));
+   multiscale_mean_estimator(result,noise,&data,confidence,effective,seed);
+   if seed {
+    previous_mean=data.mean;
+   }
   }
   ddgi_store_variance(index,data);
   // RTXGI's coefficient of variation of the texel (ProbeBlendingCS.hlsl
@@ -442,12 +418,19 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
 // stride included, is longest (`rank` and `threshold`).
 @compute @workgroup_size(1)
 fn settle() {
- if volume.changed!=0u {
+ // A distant edit can change an indirect path. Reopen a paused
+ // window, but do not continually reset a running one.
+ if volume.changed==1u || (volume.changed==2u && convergence.converged!=0u) {
   convergence.window_sum=0.;
   convergence.window_updates=0.;
   convergence.window_turns=0.;
   convergence.previous=-1.;
   convergence.converged=0u;
+ }
+ // A distant edit can raise variability. Never compare that rise to
+ // the old quiet window and mistake the transition for convergence.
+ if volume.changed==2u {
+  convergence.previous=-1.;
  }
  let longest=atomicLoad(&convergence.longest);
  if longest==0u {
@@ -466,6 +449,11 @@ fn settle() {
  convergence.window_sum+=average*share;
  convergence.window_updates+=share;
  convergence.window_turns+=1./f32(longest);
+ // Even on the final frame of an existing window, a distant edit must
+ // leave time for every scheduled probe to revisit its paths.
+ if volume.changed==2u {
+  convergence.window_turns=min(convergence.window_turns,DDGI_CONVERGENCE_WINDOW-1.);
+ }
  if convergence.window_turns>=DDGI_CONVERGENCE_WINDOW && convergence.window_updates>0. {
   let mean=convergence.window_sum/convergence.window_updates;
   let previous=convergence.previous;
@@ -481,7 +469,7 @@ fn settle() {
 fn ddgi_in_cell(ray:DdgiRay)->bool {
  let reach_axes=volume.spacing/max(abs(ray.direction),vec3(.000001));
  let reach=min(reach_axes.x,min(reach_axes.y,reach_axes.z));
- return !ray.backface && ddgi_ray_hit(ray) && ray.depth<=reach;
+ return ray.kind<=0. && ddgi_ray_hit(ray) && ray.depth<=reach;
 }
 // The cosine at or below which a ray's depth weight, the cosine to the 64th
 // power, is under DDGI_WEIGHT_EPSILON: 1e-4^(1/64) is 0.86596, and 0.865^64
@@ -517,7 +505,7 @@ var<workgroup> shared_depths:array<vec2<f32>,DEPTH_CACHE>;
 var<workgroup> class_backfaces:atomic<u32>;
 var<workgroup> class_nearby:atomic<u32>;
 fn ddgi_count_class(ray:DdgiRay) {
- if ray.backface {
+ if ray.kind>0. {
   atomicAdd(&class_backfaces,1u);
  }
  if ddgi_in_cell(ray) {
@@ -542,7 +530,7 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
  }
  let probe_coord=ddgi_probe_coord(probe_index,volume.probes);
  let probe=ddgi_unpack_probe(probe_states[probe_index]);
- let had_light=probe.blended && ddgi_probe_active(probe);
+ let had_light=probe.confirmed>0u;
  let warm=select(DDGI_DEPTH_BLEND,ddgi_visibility_gain(probe),ray_count>=DDGI_FIXED_RAYS);
  let max_distance=volume.max_distance;
  let probe_limit=volume.spacing*.5;
@@ -552,7 +540,9 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
  let depth_unit=ddgi_depth_unit(volume.spacing);
  var result=vec2(0.);
  var total_weight=0.;
- var remaining_rays=ray_count;
+ // Directed emitter samples have no part in geometry or classification.
+ let sphere_count=ray_count-ddgi_area_count(ray_count,volume.emitter_info.x);
+ var remaining_rays=sphere_count;
  var offset=0u;
  while remaining_rays>0u {
   let num_rays=min(DEPTH_CACHE,remaining_rays);
@@ -598,10 +588,10 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
   if had_light {
    let previous=unpack2x16float(depth_history[history]);
    let shift=abs(previous.x-result.x)*depth_unit/max_distance;
-   let gain=select(warm,max(warm,saturate(shift)),volume.edit_kind!=0u);
+   let gain=select(warm,max(warm,saturate(shift)),ddgi_geometry_edited(probe));
    result=mix(previous,result,gain);
   }
- } else if probe.blended {
+ } else if probe.blended && (had_light || sphere_count<DDGI_FIXED_RAYS) {
   result=unpack2x16float(depth_history[history]);
  } else {
   let moment=max_distance/depth_unit;
@@ -627,7 +617,7 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
  if group_index==0u {
   var probe_offset:vec3<f32>;
   if !probe.blended {
-   probe_offset=probe_offset_new*(4./f32(max(ray_count,16u)));
+   probe_offset=probe_offset_new*(4./f32(max(sphere_count,16u)));
   } else {
    probe_offset=mix(probe.offset*probe_limit,probe_offset_new,.01);
   }
@@ -655,13 +645,12 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
   } else {
    blended=ddgi_fresh_probe();
    blended.offset=probe_offset;
-   blended.backfaces=f32(backfaces)/f32(ray_count);
+   blended.backfaces=f32(backfaces)/f32(sphere_count);
    blended.surfaced=nearby>0u;
    blended.fixed_rest=DDGI_FIXED_CYCLE;
   }
   blended.blended=true;
-  let advanced=probe.cursor+1u;
-  blended.cursor=select(advanced,DDGI_PHASES+(advanced%DDGI_PHASES),advanced>=DDGI_PHASES);
+  blended.buckets=ddgi_advance_buckets(probe.buckets,ray_count,volume.emitter_info.x);
   blended.fixed_frames+=fixed_rays/DDGI_FIXED_RAYS_PER_FRAME;
   if blended.fixed_frames>=DDGI_FIXED_CYCLE {
    blended.backfaces=f32(blended.fixed_backfaces)/f32(DDGI_FIXED_RAYS);
@@ -670,9 +659,31 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
    blended.fixed_nearby=0u;
    blended.fixed_frames=0u;
   }
+  // Only confirmed observations can age visibility history. A full
+  // sphere grant after relocation or a wake starts both counters afresh.
+  // Keep established dormant probes warm for moving receivers.
+  let eligible=ddgi_probe_active(blended);
+  let full=sphere_count>=DDGI_FIXED_RAYS;
+  let fresh=volume.frame==0u || any(vec3<u32>(abs(volume.scrolled))>=volume.probes);
+  let together=fresh && ddgi_traced()==volume.probe_count;
+  // With no backfaces or relocation, the sampled pose is already valid.
+  // Start at partial readiness instead of sweeping a black ring over
+  // unbacked open-air cells during staggered initialization.
+  let settled_pose=backfaces==0u && all(probe_offset==vec3(0.));
+  let ready=eligible && (had_light || (full && (probe.blended || together || settled_pose)));
+  blended.cursor=select(0u,min(select(0u,probe.cursor,had_light)+1u,DDGI_VISIBILITY_WARMUP),ready);
+  blended.confirmed=select(0u,min(probe.confirmed+1u,DDGI_CONFIRMED_TURNS),ready);
+  if ready && together && !probe.blended {
+   blended.confirmed=DDGI_CONFIRMED_TURNS;
+  }
+  // The allocation only stamps local work. Consume it on a real turn.
+  blended.light_turns=max(1u,probe.light_turns)-1u;
+  blended.geometry_turns=select(max(1u,probe.geometry_turns)-1u,0u,!eligible && fixed_rays==DDGI_FIXED_RAYS);
+  blended.sky_turns=max(1u,probe.sky_turns)-1u;
   probe_states[probe_index]=ddgi_pack_probe(blended);
-  // 1 lights every receiver, 0.5 moving ones alone, 0 none.
-  let lights=select(0.,select(.5,1.,blended.surfaced),ddgi_probe_active(blended));
+  let readiness=f32(blended.confirmed)/f32(DDGI_CONFIRMED_TURNS);
+  let base=select(DDGI_READY_RANGE,DDGI_SURFACED,blended.surfaced);
+  let lights=select(0.,base+DDGI_READY_RANGE*readiness,eligible);
   textureStore(probes_out,ddgi_probe_data_pixel(probe_coord,volume.probes),vec4(probe_offset,lights));
  }
 }

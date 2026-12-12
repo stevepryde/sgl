@@ -41,15 +41,15 @@ pub(crate) const UPSAMPLE_ENTRY: &str = "upsample";
 
 /// Bevy's default `max_mip_dimension`: mip 0's height.
 const MAX_MIP_DIMENSION: u32 = 512;
-/// Bevy's mip count for it, `ilog2(max_mip_dimension).max(2) - 1`.
-const MIP_COUNT: u32 = MAX_MIP_DIMENSION.ilog2() - 1;
-/// Bevy's `Bloom::NATURAL` shape of the halo
-/// (`crates/bevy_post_process/src/bloom/settings.rs`): how much more the
-/// widest scattering contributes, how far that boost reaches toward
-/// narrower scattering, and the widest scattering angle, 1 being 90°.
+/// Index in Bevy's original chain. Truncating it must not stretch the filter.
+const LAST_MIP: u32 = MAX_MIP_DIMENSION.ilog2() - 2;
+/// Bevy 9d12036 `crates/bevy_post_process/src/bloom/settings.rs`:
+/// NATURAL boost with SCREEN_BLUR's narrower scattering angle. The high
+/// pass reaches zero at twice the cutoff. Omit those mips and their passes.
 const LOW_FREQUENCY_BOOST: f32 = 0.7;
 const LOW_FREQUENCY_BOOST_CURVATURE: f32 = 0.95;
-const HIGH_PASS_FREQUENCY: f32 = 1.;
+const HIGH_PASS_FREQUENCY: f32 = 1. / 3.;
+const MIP_COUNT: u32 = (2. * HIGH_PASS_FREQUENCY * LAST_MIP as f32).ceil() as u32;
 
 /// `BloomSettings` in `inputs.wgsl`: what the tone map's composite and
 /// local exposure's build read. The default is a frame without bloom.
@@ -65,7 +65,7 @@ pub(crate) struct BloomSettings {
 /// The settings uniform for the frame's `bloom`.
 pub(crate) fn settings(bloom: &BloomParameters) -> BloomSettings {
     BloomSettings {
-        composite_blend: blend_factor(bloom, 0, MIP_COUNT - 1),
+        composite_blend: blend_factor(bloom, 0),
     }
 }
 
@@ -92,9 +92,9 @@ pub(crate) fn mirrors() -> Vec<crate::shading::layout_tests::Mirror> {
 
 /// Bevy's `compute_blend_factor` for its energy-conserving composite: the
 /// blend of mip `mip` into the next finer level (the scene for mip 0), of
-/// `max_mip`. A nonfinite intensity blends nothing.
-fn blend_factor(bloom: &BloomParameters, mip: u32, max_mip: u32) -> f32 {
-    let mip = mip as f32 / max_mip as f32;
+/// `LAST_MIP`. A nonfinite intensity blends nothing.
+fn blend_factor(bloom: &BloomParameters, mip: u32) -> f32 {
+    let mip = mip as f32 / LAST_MIP as f32;
     let mut lf_boost =
         (1. - (1. - mip).powf(1. / (1. - LOW_FREQUENCY_BOOST_CURVATURE))) * LOW_FREQUENCY_BOOST;
     let high_pass_lq = 1. - ((mip - HIGH_PASS_FREQUENCY) / HIGH_PASS_FREQUENCY).clamp(0., 1.);
@@ -360,7 +360,6 @@ impl Bloom {
                 None,
             );
         }
-        let max_mip = t.mips.len() as u32 - 1;
         for mip in (1..t.mips.len()).rev() {
             let group = inputs.group(device, &t.mips[mip], &t.mips[mip]);
             draw(
@@ -368,7 +367,7 @@ impl Bloom {
                 &pipelines.upsample,
                 &[&group],
                 &t.mips[mip - 1],
-                Some(blend_factor(bloom, mip as u32, max_mip)),
+                Some(blend_factor(bloom, mip as u32)),
             );
         }
     }

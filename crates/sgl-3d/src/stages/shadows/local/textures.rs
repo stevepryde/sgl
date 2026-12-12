@@ -33,7 +33,7 @@ pub(super) struct Atlas {
 
 impl Atlas {
     /// An atlas of `size` texels a side.
-    fn new(device: &wgpu::Device, label: &str, size: u32) -> Self {
+    pub(super) fn new(device: &wgpu::Device, label: &str, size: u32) -> Self {
         let texture = depth_texture(device, label, size);
         Self {
             target: texture.create_view(&wgpu::TextureViewDescriptor {

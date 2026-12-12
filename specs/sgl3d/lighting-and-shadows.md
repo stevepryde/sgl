@@ -58,8 +58,19 @@ Unlit materials take no decals.
 
 Local lights share one 2D depth atlas. The casting lights
 that reach the camera's view are placed by screen coverage, as Godot's
-quadrant atlas places them; lights without room are unshadowed and
-counted. A point light and a spot wider than a cube face have six cube
+quadrant atlas places them. Admission considers the full pass before
+eviction, including lights lower in the ranking. Under pressure, reclaim
+absent lights' slots without waiting for their grace period. Use a free
+larger slot before repacking genuinely fragmented runs (S-33). When even
+a packed atlas cannot hold a light, count it in `LocalShadowStats::unshadowed`
+and withhold the part of its contribution that requires a visibility
+test. This can dim an open receiver under real overflow, but a missing
+map cannot make light cross an opaque wall. A casting light outside the
+camera frustum also lacks a map for secondary receivers. Withhold the
+same share from reflected ray hits without counting the light as overflow.
+Live probe captures place their own maps by coverage about the probe,
+independently of the camera, with the same overflow rule. A point light and a spot wider
+than a cube face have six cube
 faces, of which a spot draws those its cone reaches; a narrower spot one.
 A rectangle has a point shadow from its centre, as Godot shadows area
 lights, drawn in the cube faces that see the half-space in front of it. Each face caches its static instances in a
@@ -167,8 +178,7 @@ draws each map only while something in it reads it
 holds the directional light and the frame has no fog, no world-space ray
 hits, no blended surface in the camera's list and no material that passes
 diffuse light through; the local atlas's faces on the same terms, where
-the slots hold every light the atlas places (fifteen at most) and the
-scene holds no live probe, whose refresh samples the frame's atlas. A
+the slots hold every light the atlas places (fifteen at most). A
 frame that leaves the atlas unread still places and ranks its lights,
 which the slots follow, but draws no face and places no shadow in its
 records, and the atlas's cache keeps what the atlas holds (the history

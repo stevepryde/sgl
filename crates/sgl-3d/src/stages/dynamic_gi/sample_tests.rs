@@ -43,6 +43,10 @@ pub(super) enum Class {
     Unlit,
     /// No surface in its cell: it lights moving receivers alone.
     Dormant,
+    /// A fresh probe seeds light but has not been classified yet.
+    Provisional,
+    /// A classified probe part-way through its first observations.
+    HalfReady,
     Active,
 }
 
@@ -127,6 +131,8 @@ fn probe_texture(
                     let lights = match class {
                         Class::Unlit => 0.,
                         Class::Dormant => 0.5,
+                        Class::Provisional => 0.75,
+                        Class::HalfReady => 0.875,
                         Class::Active => 1.,
                     };
                     put(

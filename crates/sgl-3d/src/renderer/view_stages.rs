@@ -241,7 +241,6 @@ pub(super) fn begin_view(
                 .is_some_and(|light| light.fog_energy > crate::stages::fog::ENERGY_CUTOFF),
             blended: !views.blended.is_empty(),
             transmission: scene.materials.counts.holds_diffuse_transmission(),
-            live_probes: scene.has_live_probes(),
             planning: compiler.planning(),
         },
     );
@@ -272,7 +271,7 @@ pub(super) fn begin_view(
         (effective.fog, effective.aerial_perspective),
         sizes.render,
     );
-    if let Some(dynamic_gi) = dynamic_gi.as_mut().filter(|_| primary) {
+    if primary {
         dynamic_gi.prepare(device, scene, &effective);
     }
     let effective = narrowed;
@@ -299,9 +298,7 @@ pub(super) fn begin_view(
         views,
         shadows.maps(),
         fog.volume(),
-        dynamic_gi
-            .as_ref()
-            .map(crate::stages::dynamic_gi::DynamicGi::probes),
+        dynamic_gi.probes(),
     );
     let environment_revision = sky.environment_revision();
     let mut ctx = FrameContext {
@@ -342,7 +339,7 @@ pub(super) fn begin_view(
     // draws the environment reads.
     sky.encode(&mut ctx);
     // Then dynamic GI: every pass that shades reads the probes.
-    if let Some(dynamic_gi) = dynamic_gi.as_mut().filter(|_| primary) {
+    if primary {
         dynamic_gi.encode(&mut ctx);
     }
     Begun {

@@ -21,8 +21,8 @@ const EXTENDED_SAMPLED_TEXTURES: u32 = 48;
 // states, so a device that offers just those (a browser's default WebGPU
 // adapter, Chromium before 149) fails to create a pipeline though the spec,
 // the README and the docs promise it runs SGL3D; or the device takes the
-// wrong binding tier, composes an Extended binding below 48, or runs the
-// dynamic GI stage there. The oracle is wgpu's `Limits::default()`, which
+// wrong binding tier or composes an Extended binding despite the limit.
+// The oracle is wgpu's `Limits::default()`, which
 // wgpu sets to WebGPU's, and wgpu's validation of every pipeline layout,
 // pipeline, bind group and pass against the device's limits, which wgpu
 // runs before any backend: frames that build the heaviest pipelines
@@ -31,15 +31,16 @@ const EXTENDED_SAMPLED_TEXTURES: u32 = 48;
 // that reads the scene depth, a masked wall through the same shader,
 // world-space reflections, ambient occlusion, fog under a procedural sky with
 // aerial perspective, contact shadows from a shadowed sun, whose lighting
-// pass binds the contact mask, and TAA, over an
+// pass binds the contact mask, and TAA, over a
 // dynamic GI volume) on a device of
 // those limits and no optional feature raise no validation error, the
-// device reports the Basic tier, and dynamic GI is reported off.
+// device reports the Basic tier. The rendered GI check on a real device
+// lives in webgpu_floor_receivers_take_indirect_light_from_the_room.
 #[test]
 fn a_device_at_webgpus_default_limits_runs_every_pipeline() {
     let (tier, dynamic_gi) = heaviest_frame(wgpu::Limits::default(), wgpu::Trace::Off);
     assert_eq!(tier, BindingTier::Basic);
-    assert_eq!(dynamic_gi, DynamicGiQuality::Off);
+    assert_eq!(dynamic_gi, DynamicGiQuality::High);
 }
 
 // Plausible defects: the tier is chosen from the wrong limit, with `>` for
@@ -262,16 +263,12 @@ fn heaviest_frame(limits: wgpu::Limits, trace: wgpu::Trace) -> (BindingTier, Dyn
             )
             .unwrap();
     }
-    scene
-        .set_dynamic_gi_volumes(
-            &device,
-            &[DynamicGiVolume {
-                origin: Vec3::splat(-3.),
-                spacing: Vec3::splat(2.),
-                probes: [4, 4, 4],
-            }],
-        )
-        .unwrap();
+    let volumes = [DynamicGiVolume {
+        origin: Vec3::splat(-3.),
+        spacing: Vec3::splat(2.),
+        probes: [4, 4, 4],
+    }];
+    scene.set_dynamic_gi_volumes(&device, &volumes).unwrap();
     // A masked and a blended sprite batch in view, whose pipelines bind the
     // unlit group 0, their batch's group and a blended batch's order.
     let sprite_image = scene
@@ -325,13 +322,29 @@ fn heaviest_frame(limits: wgpu::Limits, trace: wgpu::Trace) -> (BindingTier, Dyn
         queue.submit([encoder.finish()]);
         renderer.finish_frame(&mut scene);
     }
+    // The public report can regress independently of the actual pipeline.
+    // A submitted probe atlas must be available to subsequent captures.
+    // The same device and settings must report no GI without scene ray data.
+    let reported = renderer.dynamic_gi_in_effect(&settings, &scene);
+    assert!(renderer.test_dynamic_gi().lights(&scene).is_some());
+    let mut raster_only = Scene::with_options(
+        &device,
+        &queue,
+        crate::SceneOptions {
+            ray_data: crate::RayData::Disabled,
+        },
+    );
+    raster_only
+        .set_dynamic_gi_volumes(&device, &volumes)
+        .unwrap();
+    assert_eq!(
+        renderer.dynamic_gi_in_effect(&settings, &raster_only),
+        DynamicGiQuality::Off,
+    );
     if let Some(error) = pollster::block_on(validation.pop()) {
         panic!("{error}");
     }
-    (
-        renderer.binding_tier(),
-        renderer.dynamic_gi_in_effect(&settings, &scene),
-    )
+    (renderer.binding_tier(), reported)
 }
 
 /// A transmissive, dispersive blended receiver of screen-space reflections

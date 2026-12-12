@@ -91,7 +91,7 @@ impl GeometryForm {
 }
 
 /// Scene geometry's camera and probe-capture passes. A program composes it
-/// with one shadow-mask provider, one contact provider, one lit provider,
+/// with one shadow-mask provider, one contact provider,
 /// one material-map provider and one transmission provider
 /// (`geometry_program`).
 pub(crate) static GEOMETRY: Module = Module {
@@ -141,7 +141,7 @@ pub(crate) const VOLUME_SECOND_EXIT_FS_ENTRY: &str = "volume_second_exit_fs";
 /// `GEOMETRY` with the shadow mask's provider for a camera form with the
 /// shadow mask, else with the provider that holds no slot; the contact
 /// provider for a camera form with the contact mask, else the one that
-/// leaves the maps alone; the tier's lit, material-map and transmission
+/// leaves the maps alone; the tier's material-map and transmission
 /// providers; the occlusion and specular provider that samples those maps
 /// where `occlusion_specular` (`view::pipelines::Variant::occlusion_specular`),
 /// else their fallbacks'; and the scene depth provider of a game's shader's
@@ -176,7 +176,6 @@ pub(crate) fn geometry_program(
             &GEOMETRY,
             mask,
             contact,
-            super::lit_provider(tier),
             super::material_provider(tier),
             super::occlusion_specular_provider(tier, occlusion_specular),
             super::transmission_provider(tier),

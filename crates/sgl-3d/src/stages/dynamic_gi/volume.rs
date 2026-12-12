@@ -77,7 +77,7 @@ impl Layouts {
                 &[
                     uniform(0),
                     storage(1, true),
-                    storage(2, true),
+                    storage(2, false),
                     storage(3, false),
                     storage(4, false),
                     written(5, wgpu::TextureFormat::Rg32Uint),
@@ -321,7 +321,7 @@ impl Volume {
             device,
             &wgpu::BufferDescriptor {
                 label: Some("dynamic GI moving bounds"),
-                size: MOST_MOVING_BOUNDS as u64 * std::mem::size_of::<BoundsUniform>() as u64,
+                size: 2 * MOST_MOVING_BOUNDS as u64 * std::mem::size_of::<BoundsUniform>() as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             },
@@ -329,13 +329,10 @@ impl Volume {
         let variance = storage_buffer(
             device,
             "dynamic GI irradiance estimators",
-            count * irradiance_texels * 6 * 4,
+            count * irradiance_texels * layout::VARIANCE_WORDS as u64 * 4,
         );
-        let depth_history = storage_buffer(
-            device,
-            "dynamic GI depth and light history",
-            count * (depth_texels + u64::from(layout::PHASE_WORDS)) * 4,
-        );
+        let depth_history =
+            storage_buffer(device, "dynamic GI depth history", count * depth_texels * 4);
         let probe_states = storage_buffer(device, "dynamic GI probe states", count * 16);
         let ray_counts = storage_buffer(device, "dynamic GI ray counts", count * 4);
         let traced_probes = storage_buffer(device, "dynamic GI traced probes", count * 8);

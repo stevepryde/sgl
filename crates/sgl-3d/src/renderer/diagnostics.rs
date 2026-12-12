@@ -126,10 +126,7 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
     ) -> Vec<crate::diagnostics::DynamicGiReport> {
-        self.shared
-            .dynamic_gi
-            .as_mut()
-            .map_or_else(Vec::new, |dynamic_gi| dynamic_gi.take_reports(device))
+        self.shared.dynamic_gi.take_reports(device)
     }
 }
 

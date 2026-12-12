@@ -55,9 +55,7 @@ pub(crate) static OCCLUSION: Module = Module {
     source: sgl_post_fx::embed_wgsl!("occlusion.wgsl"),
     deps: &[&SPECULAR_LOBES, &LUMINANCE],
 };
-/// One `Surface` and its shading for every view. Reads the lit bindings, and
-/// the Extended tier's through the lit provider the program composes
-/// (`lit_provider`).
+/// One surface shading model with the same dynamic GI sampling on both tiers.
 pub(crate) static SURFACE: Module = Module {
     name: "surface",
     source: sgl_post_fx::embed_wgsl!("surface.wgsl"),
@@ -74,6 +72,7 @@ pub(crate) static SURFACE: Module = Module {
         &RECT_LIGHT,
         &ENVIRONMENT,
         &PROBE_GRID,
+        &DYNAMIC_GI_SAMPLE,
         &DIRECTIONAL_SHADOW,
         &LIGHTS,
         &DECALS,

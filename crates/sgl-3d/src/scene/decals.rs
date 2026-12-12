@@ -387,13 +387,11 @@ impl Scene {
                 .ok_or(SceneError::MissingDecodedImage)?
                 .into_owned(),
         };
-        self.edited();
         Ok(self.decals.images.insert(DecalImage { texels, users: 0 }))
     }
 
     /// Removes a decal image no decal or light uses.
     pub fn remove_decal_image(&mut self, id: DecalImageId) -> Result<(), SceneError> {
-        self.edited();
         let image = self
             .decals
             .images
@@ -415,7 +413,6 @@ impl Scene {
         queue: &wgpu::Queue,
         decal: Decal,
     ) -> Result<DecalId, SceneError> {
-        self.edited();
         self.decals.validate(&decal)?;
         let room = self
             .decals
@@ -428,6 +425,7 @@ impl Scene {
             self.resources = super::next_generation();
         }
         decals.repack(layout);
+        self.gi_edits.decal(&decal);
         let id = decals.slots.insert(decal);
         decals.count_users(&decal, true);
         decals.write(queue, id.index(), &decal);
@@ -448,9 +446,6 @@ impl Scene {
         id: DecalId,
         decal: Decal,
     ) -> Result<(), SceneError> {
-        if *self.decals.get(id)? != decal {
-            self.edited();
-        }
         let old = *self.decals.get(id)?;
         self.decals.validate(&decal)?;
         let layout = self.place_atlas(keys(&decal).as_slice(), Some(id), None)?;
@@ -458,6 +453,15 @@ impl Scene {
         decals.repack(layout);
         decals.count_users(&old, false);
         decals.count_users(&decal, true);
+        if old != decal {
+            self.gi_edits.decal(&old);
+            if old.position != decal.position
+                || old.size != decal.size
+                || old.rotation != decal.rotation
+            {
+                self.gi_edits.decal(&decal);
+            }
+        }
         *decals.slots.get_mut(id).unwrap() = decal;
         decals.write(queue, id.index(), &decal);
         Ok(())
@@ -465,12 +469,12 @@ impl Scene {
 
     /// Removes a decal. Its index is reused under a new identity.
     pub fn remove_decal(&mut self, id: DecalId) -> Result<(), SceneError> {
-        self.edited();
         let decal = self
             .decals
             .slots
             .remove(id)
             .ok_or(SceneError::UnknownDecal)?;
+        self.gi_edits.decal(&decal);
         self.decals.count_users(&decal, false);
         Ok(())
     }

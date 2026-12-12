@@ -29,14 +29,14 @@ pub(crate) const CLAIM_ENTRY: &str = "claim";
 pub(crate) const LIST_ENTRY: &str = "list";
 pub(crate) const LIST_RAYS_ENTRY: &str = "list_rays";
 pub(crate) const PREPARE_TRACE_ENTRY: &str = "prepare_trace";
-/// The trace: the volume's lit group 0 of the Extended binding tier, whose
+/// The trace: the volume's lit group 0, whose
 /// probe texture it samples for the bounce, the scene's group 1 and the
 /// stage's own group 3.
 pub(crate) static TRACE: shading::Module = shading::Module {
     name: "dynamic_gi_trace",
     source: sgl_post_fx::embed_wgsl!("trace.wgsl"),
     deps: &[
-        &shading::tiers::BIND_LIT_EXTENDED,
+        &shading::BIND_LIT,
         &shading::SURFACE_RAY,
         &shading::SHADOW_MASK_NONE,
         &shading::CONTACT_SHADOW_NONE,
@@ -285,11 +285,7 @@ mod specialisation_tests {
         let Some((device, _queue)) = crate::test_support::device() else {
             return;
         };
-        if device.limits().max_sampled_textures_per_shader_stage < 48 {
-            eprintln!("unsupported: dynamic GI needs Extended bindings");
-            return;
-        }
-        let lit = shading::bind::lit(&device, shading::bind::BindingTier::Extended);
+        let lit = shading::bind::lit(&device, shading::bind::BindingTier::of(&device.limits()));
         let scene = shading::bind::scene(&device);
         let compiler = Compiler::new(&device);
         let gpu = (&device, &compiler);

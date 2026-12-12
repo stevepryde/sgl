@@ -68,7 +68,7 @@ pub(crate) fn posed_grown(posed: [Vec3; 2], pose: Mat4, by: f32) -> [Vec3; 2] {
 }
 
 /// The `f32` box that holds the `f64` box from `min` to `max`.
-fn outward(min: DVec3, max: DVec3) -> [Vec3; 2] {
+pub(super) fn outward(min: DVec3, max: DVec3) -> [Vec3; 2] {
     let down = |v: f64| {
         let rounded = v as f32;
         if f64::from(rounded) > v {

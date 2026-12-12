@@ -13,7 +13,7 @@
 //! lights, the shadow maps the frame reads (`Effective::shadow_maps`) and
 //! the shadow quality's map sizes.
 //! Timing groups: `directional shadow cascade 0` to `3`, `local shadow
-//! layers`, `local shadows`.
+//! layers`, `local shadows`, `probe refresh shadows`.
 pub(crate) mod contact;
 pub(crate) mod directional;
 pub(crate) mod local;

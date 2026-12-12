@@ -14,6 +14,11 @@ use crate::shading::bind::{LitLayout, group0};
 use crate::view::cached_group::CachedGroup;
 use crate::{Scene, shading::uniforms::FrameUniform};
 use bytemuck::Zeroable;
+use std::sync::{Arc, Mutex};
+
+/// A view owns its face bindings. The refresh atlas can invalidate them
+/// even while this view is omitted from the render list.
+pub(crate) type RefreshGroups = Mutex<[[CachedGroup; 2]; 6]>;
 
 /// The shadow maps, local-light shadow records and comparison sampler lit
 /// group 0 binds, which the shadow stage draws.
@@ -100,9 +105,8 @@ struct SceneGroups {
     shadow_maps: [wgpu::TextureView; 3],
     /// The fog volume they bind.
     fog: wgpu::TextureView,
-    /// The dynamic GI volume's probes they bind, on the Extended binding
-    /// tier.
-    dynamic_gi: Option<wgpu::TextureView>,
+    /// The dynamic GI volume's probes or their stand-in.
+    dynamic_gi: wgpu::TextureView,
     /// The camera's lit group, with the installed probes, which its
     /// blended surfaces sample: source completion adds opaque surfaces'
     /// probe specular from the G-buffer, but blended surfaces write none.
@@ -182,16 +186,15 @@ pub(crate) struct FrameBindings {
     /// The fog volume every group 0 binds and its sampler, which the fog
     /// stage writes.
     fog: (wgpu::TextureView, wgpu::Sampler),
-    /// The dynamic GI volume's probes every lit group 0 binds on the
-    /// Extended binding tier, which the dynamic GI stage writes; none on
-    /// Basic, which has no such stage.
-    dynamic_gi: Option<wgpu::TextureView>,
+    /// The probe atlas or the stage's neutral stand-in.
+    dynamic_gi: wgpu::TextureView,
     camera_view: wgpu::Buffer,
     cascades: [wgpu::BindGroup; super::cascades::MAX_SHADOW_CASCADES],
     groups: Option<SceneGroups>,
     /// Each live probe refresh face's lit and unlit groups
     /// (`refresh_groups`).
-    refresh: [[CachedGroup; 2]; 6],
+    pub(crate) refresh: Arc<RefreshGroups>,
+    refresh_scene: Option<u64>,
 }
 
 impl FrameBindings {
@@ -204,7 +207,7 @@ impl FrameBindings {
         views: &FrameViews,
         shadow_maps: ShadowMaps,
         fog: FogVolume<'_>,
-        dynamic_gi: Option<&wgpu::TextureView>,
+        dynamic_gi: &wgpu::TextureView,
     ) -> Self {
         let shadow = layouts.shadow.clone();
         let frame = crate::scene::buffer(
@@ -235,16 +238,17 @@ impl FrameBindings {
             empty_probes: UploadedProbes::empty(device),
             shadow_maps,
             fog: (fog.view.clone(), fog.sampler.clone()),
-            dynamic_gi: dynamic_gi.cloned(),
+            dynamic_gi: dynamic_gi.clone(),
             camera_view: views.camera.buffer.clone(),
             cascades,
             groups: None,
-            refresh: std::array::from_fn(|_| {
+            refresh_scene: None,
+            refresh: Arc::new(Mutex::new(std::array::from_fn(|_| {
                 [
                     CachedGroup::new(layouts.lit.layout.clone()),
                     CachedGroup::new(layouts.unlit.clone()),
                 ]
-            }),
+            }))),
         }
     }
 
@@ -258,10 +262,9 @@ impl FrameBindings {
         self.forget_refresh_groups();
     }
 
-    /// The dynamic GI volume's probes lit groups 0 bind, on the Extended
-    /// binding tier.
-    pub fn dynamic_gi_probes(&self) -> Option<&wgpu::TextureView> {
-        self.dynamic_gi.as_ref()
+    /// The same GI atlas used by inline lighting and source completion.
+    pub fn dynamic_gi_probes(&self) -> &wgpu::TextureView {
+        &self.dynamic_gi
     }
 
     /// Rebuilds the camera's groups when `scene` is another scene, has
@@ -279,11 +282,18 @@ impl FrameBindings {
         views: &FrameViews,
         shadows: ShadowMaps,
         fog: FogVolume<'_>,
-        dynamic_gi: Option<&wgpu::TextureView>,
+        dynamic_gi: &wgpu::TextureView,
     ) {
+        if self.refresh_scene.is_some_and(|id| {
+            id != scene.id
+                || !scene.has_live_probes()
+                || self.shadow_maps.directional != shadows.directional
+        }) {
+            self.forget_refresh_groups();
+        }
         self.shadow_maps = shadows;
         self.fog = (fog.view.clone(), fog.sampler.clone());
-        self.dynamic_gi = dynamic_gi.cloned();
+        self.dynamic_gi = dynamic_gi.clone();
         let clusters = [
             views.clusters.buffer().clone(),
             views.ray_lists.buffer().clone(),
@@ -316,7 +326,7 @@ impl FrameBindings {
             probes,
             &clusters[0],
             self.local_shadows(),
-            self.dynamic_gi.as_ref(),
+            &self.dynamic_gi,
         );
         let ray_hit_lit = self.lit_group(
             device,
@@ -326,7 +336,7 @@ impl FrameBindings {
             probes,
             &clusters[1],
             self.static_local_shadows(&self.shadow_maps.local_records),
-            self.dynamic_gi.as_ref(),
+            &self.dynamic_gi,
         );
         let volume_lit = self.lit_group(
             device,
@@ -336,7 +346,7 @@ impl FrameBindings {
             probes,
             &clusters[2],
             self.static_local_shadows(&self.shadow_maps.local_records),
-            self.dynamic_gi.as_ref(),
+            &self.dynamic_gi,
         );
         let camera_unlit =
             self.unlit_group(device, scene, &environment, &self.camera_view, &self.frame);
@@ -413,11 +423,10 @@ impl FrameBindings {
         }
     }
 
-    /// A lit group 0 of the lit layout's binding tier: `view` and `frame`,
+    /// A lit group 0: `view` and `frame`,
     /// the scene's lighting, decals and `environment`'s
     /// atlas, `probes`, the view's `clusters`, the `local` shadows its lights take,
-    /// the fog volume and the `dynamic_gi` volume's probes, of which it
-    /// binds those its tier binds (`group0::tier`).
+    /// the fog volume and the `dynamic_gi` volume's probes.
     #[allow(clippy::too_many_arguments)]
     pub fn lit_group(
         &self,
@@ -428,16 +437,14 @@ impl FrameBindings {
         probes: &UploadedProbes,
         clusters: &wgpu::Buffer,
         local: LocalShadows<'_>,
-        dynamic_gi: Option<&wgpu::TextureView>,
+        dynamic_gi: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         let entries = lit_entries(
             (&self.shadow_maps, &self.fog),
             (scene, environment, buffers, probes),
             (clusters, local, dynamic_gi),
         );
-        let entries: Vec<_> = present(&entries, self.lit.tier)
-            .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
-            .collect();
+        let entries = entries.map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource });
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(LIT_LABEL),
             layout: &self.lit.layout,
@@ -466,8 +473,7 @@ impl FrameBindings {
     /// Live probe refresh face `face`'s lit and unlit groups, as
     /// `lit_group` and `unlit_group` make them over the face's `buffers`
     /// (its view, then the frame), with the scene's installed probes and
-    /// the frame's local-light shadow atlas placed by the refresh's
-    /// `records`: kept while they bind the
+    /// the refresh's own local-light shadows: kept while they bind the
     /// same resources, so a warmed refresh makes none (AR-14).
     #[allow(clippy::too_many_arguments)]
     pub fn refresh_groups(
@@ -478,26 +484,21 @@ impl FrameBindings {
         environment: &EnvironmentViews,
         buffers: [&wgpu::Buffer; 2],
         clusters: &wgpu::Buffer,
-        records: &wgpu::Buffer,
-        dynamic_gi: Option<&wgpu::TextureView>,
-    ) -> [&wgpu::BindGroup; 2] {
+        local: LocalShadows<'_>,
+        dynamic_gi: &wgpu::TextureView,
+    ) -> [wgpu::BindGroup; 2] {
         let probes = scene.specular_probes().unwrap_or(&self.empty_probes);
-        // The frame's local-light shadows as `records` place them
-        // (`shadows::local::Local::refresh_records`).
-        let local = LocalShadows {
-            atlas: &self.shadow_maps.local_atlas,
-            records,
-        };
         let lit = lit_entries(
             (&self.shadow_maps, &self.fog),
             (scene, environment, buffers, probes),
             (clusters, local, dynamic_gi),
         );
         let unlit = unlit_entries(&self.fog, scene, environment, buffers);
-        let [lit_group, unlit_group] = &mut self.refresh[face];
+        self.refresh_scene = Some(scene.id);
+        let [lit_group, unlit_group] = &mut self.refresh.lock().unwrap()[face];
         [
-            lit_group.get_from(device, LIT_LABEL, present(&lit, self.lit.tier), None),
-            unlit_group.get(device, UNLIT_LABEL, &unlit),
+            lit_group.get(device, LIT_LABEL, &lit).clone(),
+            unlit_group.get(device, UNLIT_LABEL, &unlit).clone(),
         ]
     }
 
@@ -505,7 +506,8 @@ impl FrameBindings {
     /// so that the targets and maps a resize or release replaced live no
     /// longer (#1007); the next refresh makes them again.
     pub fn forget_refresh_groups(&mut self) {
-        for groups in &mut self.refresh {
+        self.refresh_scene = None;
+        for groups in &mut *self.refresh.lock().unwrap() {
             for group in groups {
                 group.forget();
             }
@@ -549,11 +551,8 @@ const LIT_LABEL: &str = "scene lighting and local environment";
 /// Unlit group 0's label.
 const UNLIT_LABEL: &str = "sky and transient frame";
 
-/// Every entry a lit group 0 may bind, a tier's or not, the dynamic GI
-/// probes where given: the shadow maps and fog volume, `scene`'s
-/// lighting, decals, `environment`'s atlas, the
-/// `buffers` (the view, then the frame), `probes`, `clusters`, the `local`
-/// shadows and the `dynamic_gi` probes. `present` gives those a tier binds.
+/// Lit resources in the same order for both tiers, including the
+/// probe atlas or the stand-in when no cascades are active.
 fn lit_entries<'a>(
     (shadow_maps, fog): (&'a ShadowMaps, &'a (wgpu::TextureView, wgpu::Sampler)),
     (scene, environment, [view, frame], probes): (
@@ -562,16 +561,12 @@ fn lit_entries<'a>(
         [&'a wgpu::Buffer; 2],
         &'a UploadedProbes,
     ),
-    (clusters, local, dynamic_gi): (
-        &'a wgpu::Buffer,
-        LocalShadows<'a>,
-        Option<&'a wgpu::TextureView>,
-    ),
-) -> [Option<(u32, wgpu::BindingResource<'a>)>; 20] {
+    (clusters, local, dynamic_gi): (&'a wgpu::Buffer, LocalShadows<'a>, &'a wgpu::TextureView),
+) -> [(u32, wgpu::BindingResource<'a>); 20] {
     let environments = &scene.environments;
-    let texture = |binding, view| Some((binding, wgpu::BindingResource::TextureView(view)));
-    let sampler = |binding, sampler| Some((binding, wgpu::BindingResource::Sampler(sampler)));
-    let buffer = |binding, buffer: &'a wgpu::Buffer| Some((binding, buffer.as_entire_binding()));
+    let texture = |binding, view| (binding, wgpu::BindingResource::TextureView(view));
+    let sampler = |binding, sampler| (binding, wgpu::BindingResource::Sampler(sampler));
+    let buffer = |binding, buffer: &'a wgpu::Buffer| (binding, buffer.as_entire_binding());
     [
         buffer(group0::VIEW, view),
         buffer(group0::FRAME, frame),
@@ -592,20 +587,8 @@ fn lit_entries<'a>(
         buffer(group0::COLLECTION, &probes.metadata),
         texture(group0::FOG_VOLUME, &fog.0),
         sampler(group0::FOG_SAMPLER, &fog.1),
-        dynamic_gi.and_then(|view| texture(group0::DYNAMIC_GI_PROBES, view)),
+        texture(group0::DYNAMIC_GI_PROBES, dynamic_gi),
     ]
-}
-
-/// The entries of `entries` a lit group 0 of `tier` binds (`group0::tier`).
-fn present<'s, 'a: 's>(
-    entries: &'s [Option<(u32, wgpu::BindingResource<'a>)>],
-    tier: shading::bind::BindingTier,
-) -> impl Iterator<Item = (u32, wgpu::BindingResource<'a>)> + Clone + 's {
-    entries
-        .iter()
-        .flatten()
-        .filter(move |(binding, _)| group0::tier(*binding) <= tier)
-        .cloned()
 }
 
 /// An unlit group 0's entries: the `buffers` (the view, then the frame)

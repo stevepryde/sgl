@@ -188,6 +188,8 @@ pub(crate) const LOCAL_SHADOW_NONE: u32 = 0;
 pub(crate) const LOCAL_SHADOW_CUBE: u32 = 1;
 /// `LocalShadow::kind`: one spot face.
 pub(crate) const LOCAL_SHADOW_SPOT: u32 = 2;
+/// A requested shadow map outside the view or beyond atlas capacity.
+pub(crate) const LOCAL_SHADOW_UNAVAILABLE: u32 = 3;
 
 /// A scene light's shadow in the local-light shadow atlas (`LocalShadow` in
 /// light_records.wgsl), at its identity's index in group 0's
@@ -216,6 +218,15 @@ pub(crate) struct LocalShadowRecord {
 }
 
 impl LocalShadowRecord {
+    pub fn placed(&self) -> bool {
+        matches!(self.kind, LOCAL_SHADOW_CUBE | LOCAL_SHADOW_SPOT)
+    }
+
+    pub const UNAVAILABLE: Self = Self {
+        kind: LOCAL_SHADOW_UNAVAILABLE,
+        ..Self::NONE
+    };
+
     /// A light without a shadow.
     pub const NONE: Self = Self {
         clip_from_world: [[0.; 4]; 4],
@@ -231,7 +242,7 @@ impl LocalShadowRecord {
 }
 
 #[cfg(test)]
-pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 7] {
+pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 8] {
     use crate::shading::layout_tests::Constant;
     use naga::Literal::U32;
     [
@@ -246,6 +257,11 @@ pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 7] {
         Constant::new("geometry", "LOCAL_SHADOW_NONE", U32(LOCAL_SHADOW_NONE)),
         Constant::new("geometry", "LOCAL_SHADOW_CUBE", U32(LOCAL_SHADOW_CUBE)),
         Constant::new("geometry", "LOCAL_SHADOW_SPOT", U32(LOCAL_SHADOW_SPOT)),
+        Constant::new(
+            "geometry",
+            "LOCAL_SHADOW_UNAVAILABLE",
+            U32(LOCAL_SHADOW_UNAVAILABLE),
+        ),
     ]
 }
 

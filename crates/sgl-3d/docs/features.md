@@ -24,8 +24,8 @@ later, DX12, Chrome's upper tier), `Basic` below, down to WebGPU's default
 16 (a browser's default adapter, iOS GPUs older than Apple4 at 23); a
 Vulkan driver lands in either, by its `maxPerStageResources`.
 `Renderer::binding_tier` reports it. Both tiers support baked and live
-specular probes. On `Basic`, dynamic GI is off
-(`Renderer::dynamic_gi_in_effect`), as are volume paths
+specular probes and dynamic GI when scene ray data is enabled
+(`Renderer::dynamic_gi_in_effect`). On `Basic`, volume paths are off
 (`Renderer::volume_paths_in_effect`), a material's anisotropy, clearcoat,
 iridescence, transmission, thickness, sheen, diffuse transmission, specular
 and specular colour maps give way to their factors (a clearcoat normal map
@@ -409,8 +409,10 @@ them through unrefracted. A probe captured on an
   and in the fog, whatever its shadow. The lit pipelines sample cookies
   only while the scene holds one.
 - **Local-light shadows**: lights with `casts_shadow` share one shadow atlas,
-  sized and chosen by screen coverage; lights beyond its room are lit without
-  a shadow (`View::local_shadow_stats` counts them). Each view has its own
+  sized and chosen by screen coverage. Under pressure SGL reclaims absent
+  lights' slots and compacts the atlas. Any remaining overflow lights retain
+  only their unshadowed fraction (one minus shadow opacity) on map receivers.
+  `View::local_shadow_stats` counts these as unshadowed. Each view has its own
   atlas, placed for its camera and created when it first places a shadow. A closed or unrepresentably
   narrow spot cone remains valid scene content and releases its shadow slots
   until its projection is finite. Static casters are
@@ -441,7 +443,7 @@ them through unrefracted. A probe captured on an
   `FrameInput::atmosphere` is on; not in probe captures or ray hits.
   `Sky` scales the air's densities, sets the ground's height and albedo and
   the discs.
-- **Dynamic diffuse GI** (on the `Extended` binding tier): up to four
+- **Dynamic diffuse GI** (both tiers with scene ray data): up to four
   volumes of probes the game places, finest first
   (`Scene::set_dynamic_gi_volumes`, `DynamicGiVolume`): a surface takes the
   finest that reaches it and fades to the next over its outermost cells.
@@ -486,22 +488,23 @@ them through unrefracted. A probe captured on an
   unobserved texels' light and depth history; fresh depth texels start open, and
   single-sided back faces block sky visibility without darkening active probes'
   radiance.
-  A converged volume pauses until something it sees changes. After a
-  lighting or geometry edit, visible probes use spare rays immediately
-  and compare repeated groups of rays to detect lighting changes.
-  Each probe keeps twelve groups of lighting samples (3,456 extra bytes
-  per probe). The multiscale filter rejects outliers. A geometry
-  edit lets blocked probes recheck their classification in one turn,
-  so a moving door can uncover them promptly within the ray budget.
-  Frame lighting and local lamp edits alone retain normal depth and sky
-  filtering. Reflection probe refreshes leave diffuse GI alone. Response still depends on coverage,
-  the ray budget and how often probes see the changing light. After an edit,
-  even distant dormant probes get time to detect newly arrived surfaces
-  before the volume pauses again. A glowing fixture that a scene light
-  stands for keeps its own light out of the probes
-  (`asset::Material::emits_into_gi`, `SurfaceMaterial::emits_into_gi`
-  false), so it lights surfaces once, through the light; it still blocks
-  the probes' rays and shows in reflections.
+  A converged volume pauses until something it sees changes. A moved
+  blocker or edited lamp gives nearby probes priority. Changes to distant
+  light paths can still take several turns to reach a surface. Global
+  changes such as a new sky affect the whole field. Each cell retains
+  its angular sequence across different ray grants and uses one irradiance
+  estimate. Screen-space AO modulates diffuse light after sampling and
+  its bent normal guides specular occlusion. Reflection probe refreshes
+  leave diffuse GI alone.
+  New or reawakened probes take over from settled neighbours over four
+  confirmed turns. Simple, opaque meshes with constant emission can
+  receive direct area samples within the ray budget. Up to 32 triangles
+  share this path across the stack. Ordinary rays still see every
+  eligible source, including textured emitters.
+  An analytic light can represent a luminous fixture. Set `emits_into_gi`
+  to false on the material or on the matching instance's `MaterialOverride`
+  to keep the fixture from contributing twice. The mesh stays visible in
+  reflections and still blocks light.
   `Settings::dynamic_gi` sets its rays and budget.
 - **Baked specular probes**: parallax-corrected reflection cubes with blended
   influence boxes (`Scene::set_baked_specular_probes`), captured offline or
@@ -517,7 +520,9 @@ them through unrefracted. A probe captured on an
   calls, and the probe shows its last whole cube until the next is
   complete. A refresh shows moving instances and leaves out the probe's
   `hidden_groups` (the reflecting object's), which still cast shadows in
-  it. Up to 16, sharing the baked probes' face size, which must then be
+  it. Refreshes share a separate local shadow atlas, allocated on first
+  use, so lamps behind the camera still illuminate the room. Up to 16
+  probes, sharing the baked probes' face size, which must then be
   uncompressed.
 
 ## Reflections
@@ -568,7 +573,7 @@ Environment and probe specular always apply. On top of them:
   surfaces and reflections keep the maps, and without hardware ray tracing
   the maps shadow everything. A frame in which nothing else reads a map
   draws none: no cascades, and no local shadow faces while the rays hold
-  every shadowed local light and the scene has no live probe. Meshes with
+  every shadowed local light. Live probes draw their own maps during refresh. Meshes with
   levels of detail draw at full
   detail while they are in effect.
   `Renderer::ray_traced_shadows_in_effect` reports it.

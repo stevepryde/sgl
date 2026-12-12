@@ -17,8 +17,9 @@
 //  tile at column ((z % 2) nx ny + x + y nx) 8 and row 18 nz + (z / 2) 8;
 // data: one texel per probe, eighteen slabs to a row: its relocated offset
 //  in half spacings in rgb, and in a 0 until it has been blended or while it
-//  is inactive, 1 while it is active and 0.5 while it is dormant, lighting
-//  moving receivers alone (stages/dynamic_gi/common.wgsl's
+//  is inactive. A surfaced probe encodes increasing readiness from 0.75
+//  to 1, a dormant probe from 0.25 to 0.5, lighting moving receivers
+//  alone (stages/dynamic_gi/common.wgsl's
 //  ddgi_probe_active and DdgiProbe::surfaced), at column
 //  (z % 18) nx ny + x + y nx and row 18 nz + 8 ceil(nz / 2) + z / 18.
 //
@@ -50,6 +51,11 @@
 // The most cascades a frame holds, which bounds every loop over them
 // whatever the frame says.
 const DDGI_MAX_CASCADES:u32=4u;
+// The top quarter of each half of the data alpha encodes readiness.
+// The endpoints are exact in RGBA16F, including zero readiness for
+// provisionally covered cells. Only zero alpha means no coverage.
+const DDGI_READY_RANGE:f32=.25;
+const DDGI_SURFACED:f32=.75;
 // One cascade of the frame's (shading::dynamic_gi::CascadeUniform): its
 // first probe's position, the spacing of its probes, their count along each
 // axis, its scroll, where they are stored (ddgi_probe_stored), and its fade:

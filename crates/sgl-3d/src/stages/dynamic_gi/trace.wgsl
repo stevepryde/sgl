@@ -7,7 +7,7 @@
 //
 // Ports Wicked Engine df44c3db4c4927492bc9c791eac715d98d7ed091,
 // WickedEngine/shaders/ddgi_raytraceCS.hlsl (spherical Fibonacci directions
-// 22–31 under the frame's random rotation 51–52, the trace 228–251 culling
+// 22–31 for classification, the trace 228–251 culling
 // no side, the miss to the sky 253–279, the hit 283–326 with its depth
 // pushed inwards on a back face, its light 329–490 and bounce 492–500 in
 // shade_ray_hit, the store 505–511) and globals.hlsli's RNG (1131–1190), MIT
@@ -32,8 +32,8 @@
 // `t = 0`, positive-distance backfaces (`t > 0`, genuinely behind a surface),
 // and adjacent walls intact. The fifth is the depth map's alone: the relocation takes
 // such a hit at Wicked's 0.9 (common.wgsl's ddgi_ray_keep_depth, #954).
-// Changed: each ray's random numbers are seeded by its probe and its index
-// among the probe's rays (ddgi_ray_seed), where Wicked seeds them by the
+// Changed: each light ray's random numbers are seeded by the lattice cell,
+// progressive sample index (ddgi_light_sample), where Wicked seeds them by the
 // ray's place in the frame's list (`rng.init(DTid.xx, ...)`, 4323a33 47),
 // which its atomic allocation orders differently on every run, so the same
 // frames lit the probes differently (D-85). Changed: a ray's result is at
@@ -48,12 +48,6 @@
 // (DDGI_ALLOCATION_RAYS = 3), bound as a uniform so the trace stays within
 // S3D-1's eight storage buffers.
 @group(3) @binding(3) var<uniform> ray_allocation:vec4<u32>;
-// A number no other ray of the frame's shares, which seeds its random
-// numbers: ray `ray` of probe `probe`, each probe's `max_rays` and its
-// fixed rays apart, whatever its place in the frame's list.
-fn ddgi_ray_seed(probe:u32,ray:u32,max_rays:u32)->u32 {
- return probe*(max_rays+DDGI_FIXED_RAYS_PER_FRAME)+ray;
-}
 // Wicked's RNG: xoroshiro64*, seeded through Thomas Wang's hash.
 struct DdgiRng {
  s:vec2<u32>,
@@ -78,15 +72,15 @@ fn ddgi_rng_hash(seed_in:u32)->u32 {
  seed=seed^(seed>>15u);
  return seed;
 }
-fn ddgi_rng_init(id:vec2<u32>,frame_index:u32)->DdgiRng {
- var rng=DdgiRng(vec2(ddgi_rng_hash((id.x<<16u)|id.y),ddgi_rng_hash(frame_index)));
+fn ddgi_rng_init(id:u32,sample_index:u32)->DdgiRng {
+ var rng=DdgiRng(vec2(ddgi_rng_hash(id),ddgi_rng_hash(sample_index)));
  ddgi_rng_next(&rng);
  return rng;
 }
 fn ddgi_rng_next_float(rng:ptr<function,DdgiRng>)->f32 {
  return bitcast<f32>(0x3f800000u|(ddgi_rng_next(rng)>>9u))-1.;
 }
-// Ray `i` of `n` spread evenly over the sphere.
+// Keep Wicked's Fibonacci set for fixed classification rays only.
 fn ddgi_spherical_fibonacci(i:f32,n:f32)->vec3<f32> {
  let golden=sqrt(5.)*.5+.5;
  let phi=6.28318530718*fract(i*(golden-1.));
@@ -94,15 +88,78 @@ fn ddgi_spherical_fibonacci(i:f32,n:f32)->vec3<f32> {
  let sin_theta=sqrt(clamp(1.-cos_theta*cos_theta,0.,1.));
  return vec3(cos(phi)*sin_theta,sin(phi)*sin_theta,cos_theta);
 }
-// The angle a probe's ray spreads by, one of `rays` over the sphere: the
-// side of the solid angle each covers, 4 pi / rays, so the cone's footprint
-// at a hit is that share of the sphere seen from the probe, and the hit's
-// textures are read at the level of detail the probe's whole set of rays
-// resolves (surface_ray.wgsl, ray_cone), as Ray Tracing Gems ch. 20's ray
-// cones (Akenine-Möller et al., 2019) give a ray its spread.
-const DDGI_RAY_SPHERE:f32=12.566370614359172;
-fn ddgi_ray_cone_spread(rays:u32)->f32 {
- return sqrt(DDGI_RAY_SPHERE/f32(max(rays,1u)));
+// The same (0,2) Sobol net as view::sequence::sobol2, with the four
+// samples of each bucket in natural order. Dimension two's direction
+// numbers follow v ^= v >> 1. Their binary Pascal transform factors
+// into these xor steps (Lucas's theorem), then the bit reversal. A digital
+// shift preserves the net: every aligned four occupy all 2x2 quadrants,
+// each power-of-two prefix spans the whole domain.
+fn ddgi_sobol(i:u32,shift:vec2<u32>)->vec2<f32> {
+ var y=i;
+ y^=(y&0xaaaaaaaau)>>1u;
+ y^=(y&0xccccccccu)>>2u;
+ y^=(y&0xf0f0f0f0u)>>4u;
+ y^=(y&0xff00ff00u)>>8u;
+ y^=y>>16u;
+ let bits=reverseBits(vec2(i,y))^shift;
+ return (vec2<f32>(bits>>vec2(9u))+.5)/8388608.;
+}
+
+fn ddgi_sample_index(entry:DdgiRayEntry,first:u32)->u32 {
+ // A grant may straddle the counter wrap. Split or whole grants
+ // must still use identical indices.
+ return (entry.bucket*DDGI_RAY_BUCKET_COUNT+entry.ray-first)&(DDGI_BUCKET_PERIOD*DDGI_RAY_BUCKET_COUNT-1u);
+}
+struct DdgiLightSample {
+ direction:vec3<f32>,
+ spread:f32,
+ seed:u32,
+}
+// The unwrapped coordinate preserves both the orientation and the light
+// samples of an overlapping cell across scrolls and origin moves. A new
+// occupant of the same slot gets its own sequence. A smaller grant
+// takes a shorter prefix and leaves the next sample for the next turn.
+fn ddgi_light_sample(entry:DdgiRayEntry,lattice:vec3<u32>,sampling_origin:vec4<u32>,density:u32)->DdgiLightSample {
+ let cell=sampling_origin.xyz+lattice;
+ let key=ddgi_rng_hash(cell.x^ddgi_rng_hash(cell.y^ddgi_rng_hash(cell.z^sampling_origin.w)));
+ var seed=ddgi_rng_init(key,0u);
+ // Sample a unit quaternion uniformly on S3 to avoid favouring the poles.
+ let u=ddgi_rng_next_float(&seed);
+ let a=ddgi_rng_next_float(&seed)*6.2831853;
+ let b=ddgi_rng_next_float(&seed)*6.2831853;
+ let q=vec4(sqrt(1.-u)*vec2(sin(a),cos(a)),sqrt(u)*vec2(sin(b),cos(b)));
+ let shift=vec2(ddgi_rng_hash(key),ddgi_rng_hash(~key));
+ let uv=ddgi_sobol(ddgi_sample_index(entry,0u),shift);
+ let z=1.-2.*uv.x;
+ let phi=6.2831853*uv.y;
+ let d=vec3(vec2(cos(phi),sin(phi))*sqrt(max(0.,1.-z*z)),z);
+ let direction=normalize(d+2.*cross(q.xyz,cross(q.xyz,d)+q.w*d));
+ // Ray Tracing Gems ch. 20: use the solid angle at the tier's nominal
+ // density. The same path must read the same mip under a smaller grant.
+ let spread=sqrt(12.566370614359172/f32(max(density,1u)));
+ return DdgiLightSample(direction,spread,key);
+}
+// Multiple importance sampling, balance heuristic (Veach & Guibas 1995).
+// For a visible triangle sample, dω/dA = |n·ω|/r². Written in terms
+// of the solid angle Jacobian times triangle count to avoid division by
+// zero at grazing angles. The probe stores irradiance / PI.
+
+fn ddgi_area_weight(vertices:array<vec3<f32>,3>,direction:vec3<f32>,distance_sq:f32,sphere:u32,area:u32)->vec2<f32> {
+ let twice=cross(vertices[1]-vertices[0],vertices[2]-vertices[0]);
+ let measure=.5*abs(dot(twice,direction))*f32(volume.emitter_info.x);
+ let uniform=f32(sphere)*measure;
+ let denominator=uniform+12.566370614359172*f32(area)*distance_sq;
+ if denominator<=0. { return vec2(1.,0.); }
+ return vec2(uniform,4.*f32(area)*measure)/denominator;
+}
+fn ddgi_triangle(id:vec3<u32>)->array<vec3<f32>,3> {
+ let mesh=scene_instances[id.x].mesh_word+id.y*SCENE_MESH_WORDS;
+ let v=scene_vertex_words(mesh,id.z);
+ let pose=objects[id.x].model;
+ return array<vec3<f32>,3>(
+  (pose*vec4(scene_vertex_position(v.x),1.)).xyz,
+  (pose*vec4(scene_vertex_position(v.y),1.)).xyz,
+  (pose*vec4(scene_vertex_position(v.z),1.)).xyz);
 }
 // A traced ray: the result, and with ray observation what its walks cost
 // (ddgi_trace_ray).
@@ -123,7 +180,6 @@ const DDGI_MOST_COPLANAR_SKIPS:u32=2u;
 fn ddgi_trace_ray(id:u32)->DdgiTraced {
  let entry=ddgi_unpack_ray_entry(textureLoad(ray_list,ddgi_ray_texel(id),0).xy);
  let probe_index=entry.probe;
- let phase=entry.phase;
  let ray_index=entry.ray;
  let ray_count=entry.rays;
  let stored=ddgi_probe_coord(probe_index,volume.probes);
@@ -135,29 +191,36 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
  // traces a whole cycle's (DDGI_FIXED_CYCLE).
  let fixed=ray_index>=ray_count;
  var direction:vec3<f32>;
+ var light_sample:DdgiLightSample;
  if fixed {
   let first=entry.cycle>=DDGI_FIXED_CYCLE;
   let ray=select(entry.cycle*DDGI_FIXED_RAYS_PER_FRAME,0u,first)+ray_index-ray_count;
   direction=ddgi_spherical_fibonacci(f32(ray),f32(DDGI_FIXED_RAYS));
  } else {
-  // Godot b13043816a, shaders/environment/sdfgi_integrate.glsl
-  // 180–192 (MIT, LICENSE-godot.txt): a probe-specific orientation
-  // and interleaved directions. Split each equal-area latitude band
-  // into phases along the Fibonacci spiral. A single turn still spans
-  // the sphere, even when the probe gets only four rays.
-  // Replay light selection and shadow samples with the phase too.
-  let i=f32(ray_index)+(f32(phase)+.5)/f32(DDGI_PHASES)-.5;
-  let d=ddgi_spherical_fibonacci(i,f32(ray_count));
-  var seed=ddgi_rng_init(vec2(probe_index,volume.cascade),0u);
-  // A unit quaternion sampled uniformly on S3 gives every probe an
-  // unbiased orientation, including poles and rolls about the axis.
-  let u=ddgi_rng_next_float(&seed);
-  let a=ddgi_rng_next_float(&seed)*6.2831853;
-  let b=ddgi_rng_next_float(&seed)*6.2831853;
-  let q=vec4(sqrt(1.-u)*vec2(sin(a),cos(a)),sqrt(u)*vec2(sin(b),cos(b)));
-  direction=normalize(d+2.*cross(q.xyz,cross(q.xyz,d)+q.w*d));
+  light_sample=ddgi_light_sample(entry,lattice,volume.sampling_origin,volume.max_rays);
+  direction=light_sample.direction;
  }
- var ray=DdgiRay(direction,-1.,vec3(0.),false);
+ let area=ddgi_area_count(ray_count,volume.emitter_info.x);
+ let sphere=ray_count-area;
+ let directed=!fixed && ray_index>=sphere;
+ var chosen=vec3(0u);
+ var factor=0.;
+ if directed {
+  let i=ddgi_sample_index(entry,sphere);
+  let count=volume.emitter_info.x;
+  let scramble=ddgi_rng_hash(light_sample.seed);
+  chosen=volume.emitters[(i+scramble%count)%count].xyz;
+  let vertices=ddgi_triangle(chosen);
+  let uv=ddgi_sobol(i/count,vec2(ddgi_rng_hash(scramble^chosen.z),ddgi_rng_hash(scramble^0x9e3779b9u)));
+  let root=sqrt(uv.x);
+  let to_light=vertices[0]-probe_pos+root*mix(vertices[1]-vertices[0],vertices[2]-vertices[0],uv.y);
+  let d2=dot(to_light,to_light);
+  if d2>0. {
+   direction=to_light*inverseSqrt(d2);
+   factor=ddgi_area_weight(vertices,direction,d2,sphere,area).y;
+  }
+ }
+ var ray=DdgiRay(direction,-1.,vec3(0.),0.);
  var nearest=scene_ray_walks;
  // One `scene_trace` call site for both the primary probe ray (including up to
  // DDGI_MOST_COPLANAR_SKIPS coplanar outgoing backface escapes) and its hit's
@@ -174,7 +237,7 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
   if primary {
    nearest=scene_ray_walks;
    if raw.intersection.x==0u {
-    if !fixed {
+    if !fixed && !directed {
      ray.radiance=sample_environment(direction,0.)+pbr_hemisphere_radiance(direction,frame.hemisphere_sky_color,frame.hemisphere_ground_color,frame.hemisphere_intensity);
     }
     break;
@@ -188,10 +251,19 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
      continue;
     }
     ray.depth=hit.distance*DDGI_BACKFACE_DEPTH;
-    ray.backface=true;
+    ray.kind=1.;
     break;
    }
    ray.depth=hit.distance;
+   let id3=vec3(hit.instance_id,hit.mesh_id,hit.primitive_id);
+   if directed {
+    // The normal query already enforces the visibility mask, alpha and sides.
+    // A closer blocker or an adjacent triangle cannot contribute this sample.
+    if all(id3==chosen) && (instance_emission_enabled || (hit.instance_flags&OBJECT_STATIC)!=0u) {
+     ray.radiance=(scene_material(hit.material_word).values.emission+object_override_emission(hit.instance_id))*factor;
+    }
+    break;
+   }
    if !hit.front_face {
     // Pushed inwards, which helps keep light inside from leaking out.
     ray.depth*=DDGI_WICKED_BACKFACE_DEPTH;
@@ -199,9 +271,20 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
    if fixed {
     break;
    }
-   var rng=ddgi_rng_init(vec2(0u,ddgi_ray_seed(probe_index,ray_index,volume.max_rays)),phase);
+   var rng=ddgi_rng_init(light_sample.seed,ddgi_sample_index(entry,0u));
    let random=vec3(ddgi_rng_next_float(&rng),ddgi_rng_next_float(&rng),ddgi_rng_next_float(&rng));
-   plan=shade_probe_hit_plan(hit,-direction,random,ddgi_ray_cone_spread(ray_count));
+   var own_weight=1.;
+   if area>0u && any(scene_material(hit.material_word).values.emission+object_override_emission(hit.instance_id)!=vec3(0.)) {
+    for (var i=0u;i<DDGI_EMITTER_LIMIT;i++) {
+     if i>=volume.emitter_info.x { break; }
+     if all(volume.emitters[i].xyz==id3) {
+      ray.kind=-1.;
+      own_weight=ddgi_area_weight(ddgi_triangle(id3),direction,hit.distance*hit.distance,sphere,area).x;
+      break;
+     }
+    }
+   }
+   plan=shade_probe_hit_plan(hit,-direction,random,light_sample.spread,own_weight);
    if plan.needs_ray {
     trace_ray=plan.ray;
     any_hit=true;

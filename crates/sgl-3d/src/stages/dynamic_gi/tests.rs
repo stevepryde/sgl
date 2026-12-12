@@ -326,6 +326,107 @@ fn close(actual: f32, expected: f32, tolerance: f32) -> bool {
     (actual - expected).abs() <= tolerance
 }
 
+// A closed unlit room has the same known radiance along every blend ray.
+// Save submissions in queue order, without waiting between frames. Inspect
+// the raw channels before unpacking or the filter can hide a dropped lane.
+#[test]
+fn repeated_traces_preserve_the_rooms_rgb_channels() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let rgb = [0.5, 0.25, 0.125];
+    add_cube(
+        &device,
+        &queue,
+        &mut scene,
+        Mat4::from_scale(Vec3::splat(10.)),
+        Mobility::Static,
+        |material| {
+            material.unlit = true;
+            material.base = [rgb[0], rgb[1], rgb[2], 1.];
+        },
+    );
+    scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
+    let input = input(Vec3::new(0., 0., 4.));
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    let mut frames = Vec::new();
+    for _ in 0..16 {
+        render(
+            &device,
+            &queue,
+            &mut renderer,
+            &mut scene,
+            &input,
+            &settings,
+            1,
+        );
+        let volume = renderer.test_dynamic_gi().test_volume(0).unwrap();
+        let rays = volume.rays.results.texture();
+        let size = rays.size();
+        let bytes = u64::from(size.width * size.height * 16);
+        let counts = super::volume::probe_count(VOLUME.probes) * 4;
+        let snapshot = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("raw probe rays and counts"),
+            size: bytes + 4 + counts,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            rays.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &snapshot,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size.width * 16),
+                    rows_per_image: None,
+                },
+            },
+            size,
+        );
+        encoder.copy_buffer_to_buffer(
+            &volume.buffers.allocation,
+            super::buffers::ALLOCATION_RAYS,
+            &snapshot,
+            bytes,
+            4,
+        );
+        encoder.copy_buffer_to_buffer(&volume.buffers.ray_counts, 0, &snapshot, bytes + 4, counts);
+        queue.submit([encoder.finish()]);
+        frames.push((snapshot, bytes as usize / 4));
+    }
+    let mut submissions = 0;
+    for (frame, (snapshot, offset)) in frames.iter().enumerate() {
+        let words = test_support::read_words(&device, &queue, snapshot);
+        let (results, counts) = words.split_at(*offset);
+        let traced = counts[0] as usize;
+        let blended = counts[1..].iter().sum::<u32>();
+        if blended == 0 {
+            continue;
+        }
+        let mut lit = 0;
+        for (i, ray) in bytemuck::cast_slice::<u32, u8>(results)
+            .chunks_exact(16)
+            .take(traced)
+            .enumerate()
+        {
+            let channels = [10, 8, 12].map(|at| test_support::half(&ray[at..at + 2]));
+            if channels != [0.; 3] {
+                assert_eq!(channels, rgb, "frame {frame}, ray {i}");
+                lit += 1;
+            }
+        }
+        assert_eq!(lit, blended, "frame {frame} lost a whole RGB result");
+        submissions += 1;
+    }
+    assert!(
+        submissions > 1,
+        "only observed {submissions} trace submissions"
+    );
+}
+
 // Nothing to hit: every ray takes the environment's radiance, which a
 // cosine-weighted mean over any hemisphere leaves as it is, so the volume
 // holds that radiance as its irradiance / PI everywhere, in every direction,
@@ -2443,6 +2544,35 @@ fn a_receiver_the_volume_lights_takes_it_in_place_of_the_frames_ambient() {
     let Some((device, queue)) = test_support::device() else {
         return;
     };
+    check_room_light((device, queue), Mobility::Moving);
+}
+
+fn webgpu_floor_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let adapter = test_support::adapter()?;
+    Some(
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits::default(),
+            required_features: wgpu::Features::empty(),
+            ..Default::default()
+        }))
+        .unwrap(),
+    )
+}
+
+// Layout validation alone misses a Basic shader that quietly samples no
+// probes. At the WebGPU floor, the same enclosed room must light both a
+// moving receiver (inline) and a static one (deferred), and go dark with
+// GI off. The native adapter may offer more, but this device cannot use it.
+#[test]
+fn webgpu_floor_receivers_take_indirect_light_from_the_room() {
+    let Some(gpu) = webgpu_floor_device() else {
+        return;
+    };
+    check_room_light(gpu.clone(), Mobility::Moving);
+    check_room_light(gpu, Mobility::Static);
+}
+
+fn check_room_light((device, queue): (wgpu::Device, wgpu::Queue), mobility: Mobility) {
     let mut pixels = Vec::new();
     for (quality, fill) in [
         (DynamicGiQuality::High, 0.),
@@ -2467,7 +2597,7 @@ fn a_receiver_the_volume_lights_takes_it_in_place_of_the_frames_ambient() {
             &queue,
             &mut scene,
             Mat4::IDENTITY,
-            Mobility::Moving,
+            mobility,
             |material| {
                 material.base = [1.; 4];
                 material.metallic = 0.;
@@ -2520,18 +2650,18 @@ fn a_receiver_the_volume_lights_takes_it_in_place_of_the_frames_ambient() {
     assert!(without[0] < 1e-3, "{without:?}");
 }
 
-/// A volume of 16 by 4 by 16 probes two metres apart: more than a frame
+/// A volume of 16 by 4 by 24 probes two metres apart: more than a frame
 /// starts.
 pub(super) const LARGE: DynamicGiVolume = DynamicGiVolume {
-    origin: Vec3::new(-15., -3., -15.),
+    origin: Vec3::new(-15., -3., -31.),
     spacing: Vec3::splat(2.),
-    probes: [16, 4, 16],
+    probes: [16, 4, 24],
 };
 /// The camera's position, within `LARGE`.
 pub(super) const EYE: Vec3 = Vec3::new(0., 0., 14.);
 /// Near the camera, and at the volume's far corner.
 const NEAR: Vec3 = Vec3::new(0.3, 0.2, 12.9);
-const FAR: Vec3 = Vec3::new(-14.1, 0.2, -14.3);
+const FAR: Vec3 = Vec3::new(-14.1, 0.2, -30.3);
 
 /// An open scene of uniform radiance holding `LARGE`, seen from `EYE`.
 pub(super) fn large_scene(device: &wgpu::Device, queue: &wgpu::Queue) -> (Scene, FrameInput) {
@@ -2568,11 +2698,11 @@ fn least_started() -> usize {
 
 /// The frames that start every probe of `LARGE` at High, with a margin.
 fn ramp_frames() -> usize {
-    1024usize.div_ceil(least_started()) + 2
+    (LARGE.probes.into_iter().product::<u32>() as usize).div_ceil(least_started()) + 2
 }
 
 // A restart starts no more probes in a frame than its budget of rays holds
-// at the most rays, the nearest the camera first, where Wicked starts every
+// at the most rays, the nearest visible cells first, where Wicked starts every
 // probe in the first frame; a probe not yet started weighs nothing, so a
 // receiver among such probes keeps its fallback, until later frames start
 // them all.
@@ -2593,9 +2723,9 @@ fn a_restart_starts_the_probes_nearest_the_camera_first() {
         &settings,
         1,
     );
-    // Nothing else asks for rays, so the probes nearest the camera that
-    // the frame's budget holds start: at least half of it at the most rays,
-    // never more than all of it, and none farther than one that waits.
+    // This view has more visible cells than one frame can start. A
+    // probe centred on screen must not wait behind a more distant cell.
+    // Nearby offscreen cells can wait until the visible ones start.
     let rays = renderer
         .test_dynamic_gi()
         .test_probe_rays(&device, &queue, 0);
@@ -2603,27 +2733,37 @@ fn a_restart_starts_the_probes_nearest_the_camera_first() {
         .test_dynamic_gi()
         .test_traced_rays(&device, &queue, 0);
     assert!(traced <= BUDGET_PROBES * MOST_RAYS, "{traced} rays");
-    let distance = |index: usize| {
+    let position = |index: usize| {
         let [x, y] = [LARGE.probes[0] as usize, LARGE.probes[1] as usize];
         let lattice = Vec3::new(
             (index % x) as f32,
             (index / x % y) as f32,
             (index / (x * y)) as f32,
         );
-        (LARGE.origin + lattice * LARGE.spacing).distance(EYE)
+        LARGE.origin + lattice * LARGE.spacing
+    };
+    let distance = |index| position(index).distance(EYE);
+    let camera = &input.camera;
+    let visible = |index| {
+        let clip = camera.projection * camera.view * position(index).extend(1.);
+        clip.x.abs().max(clip.y.abs()) < clip.w
     };
     let started: Vec<f32> = (0..rays.len())
         .filter(|&index| rays[index] > 0)
         .map(distance)
         .collect();
     let waiting: Vec<f32> = (0..rays.len())
-        .filter(|&index| rays[index] == 0)
+        .filter(|&index| rays[index] == 0 && visible(index))
         .map(distance)
         .collect();
     assert!(
         started.len() >= least_started(),
         "{} started",
         started.len()
+    );
+    assert!(
+        !waiting.is_empty(),
+        "fixture must oversubscribe the visible region"
     );
     let farthest = started.iter().copied().fold(0., f32::max);
     let nearest_waiting = waiting.iter().copied().fold(f32::INFINITY, f32::min);
@@ -2739,7 +2879,8 @@ fn the_probes_restart_only_for_another_placement_or_scene_or_a_frame_without_the
     assert!(!restarted(&renderer), "an origin between lattice points");
     // Another placement: another spacing.
     let moved = DynamicGiVolume {
-        spacing: Vec3::splat(2.5),
+        // Change height without moving the far corner inside the first wave.
+        spacing: Vec3::new(2., 2.5, 2.),
         ..LARGE
     };
     scene.set_dynamic_gi_volumes(&device, &[moved]).unwrap();
@@ -3387,9 +3528,23 @@ fn capture_sum(
 // box.
 #[test]
 fn a_capture_takes_the_submitted_probes_not_an_abandoned_frames() {
-    let Some((device, queue)) = test_support::device() else {
+    let Some(gpu) = test_support::device() else {
         return;
     };
+    check_capture_history(gpu);
+}
+
+// Capture uses a separate lit group. A floor-only binding error could give
+// its six faces the neutral stand-in even while camera GI works.
+#[test]
+fn webgpu_floor_capture_uses_the_submitted_indirect_light() {
+    let Some(gpu) = webgpu_floor_device() else {
+        return;
+    };
+    check_capture_history(gpu);
+}
+
+fn check_capture_history((device, queue): (wgpu::Device, wgpu::Queue)) {
     let mut scene = Scene::new(&device, &queue);
     add_cube(
         &device,
@@ -3533,6 +3688,70 @@ fn room_probes(
     let answers = irradiance(device, queue, &renderer, &queries());
     assert!(answers.iter().all(|answer| answer[3] == 1.), "{answers:?}");
     answers
+}
+
+// Two closed rooms share a model. One room represents a fixture with an
+// analytic light switched off. Its surfaces must still occlude the brighter
+// environment. The unpaired instance alone supplies its own emission.
+#[test]
+fn a_fixture_override_keeps_the_other_instances_emission() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let mut cube = test_support::cube();
+    cube.materials[0].base = [0., 0., 0., 1.];
+    cube.materials[0].metallic = 0.;
+    cube.materials[0].emissive = [0.4, 0.2, 0.1];
+    let model = scene.add_asset(&device, &queue, cube).unwrap().model;
+    let centers = [Vec3::X * -6., Vec3::X * 6.];
+    let [paired, _] = centers.map(|center| {
+        let mut instance = InstanceState::new(model);
+        instance.pose = Mat4::from_translation(center) * Mat4::from_scale(Vec3::splat(10.));
+        scene
+            .add_instance(&device, &queue, instance, Mobility::Static)
+            .unwrap()
+    });
+    scene
+        .set_instance_material_override(
+            &queue,
+            paired,
+            Some(crate::MaterialOverride {
+                emits_into_gi: false,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let volume = DynamicGiVolume {
+        origin: Vec3::new(-9., -3., -3.),
+        probes: [10, 4, 4],
+        ..VOLUME
+    };
+    scene.set_dynamic_gi_volumes(&device, &[volume]).unwrap();
+    let mut input = input(Vec3::new(0., 0., 4.));
+    input.environment =
+        crate::FrameEnvironment::Map(uniform_environment(&device, &queue, &mut scene, [4.; 3]));
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    render(
+        &device,
+        &queue,
+        &mut renderer,
+        &mut scene,
+        &input,
+        &settings,
+        12,
+    );
+    let samples = irradiance(&device, &queue, &renderer, &centers.map(|p| (p, Vec3::Y)));
+    for (sample, expected) in samples.iter().zip([[0.; 3], [0.4, 0.2, 0.1]]) {
+        assert!(sample[3] > 0.99, "missing coverage {sample:?}");
+        for (actual, channel) in sample.iter().zip(expected) {
+            assert!(
+                close(*actual, channel, 0.004),
+                "room emission {sample:?}, expected {expected:?}"
+            );
+        }
+    }
 }
 
 // A fixture that a scene light stands for keeps its own light out of the
@@ -3790,17 +4009,9 @@ fn the_clock_changes_the_probes_inputs_only_where_a_surface_moves() {
     assert_eq!(changes, expected);
 }
 
-// Plausible defects: a procedural sky's environment atlas changing under a
-// converged volume without the volume seeing it, because `Inputs::of` does
-// not take the frame's atlas revision or the renderer does not lend it: the
-// frame's data hold still while the atlas refreshes over the rest of its
-// cycle, so the volume would count those frames as unchanged and could
-// settle and pause on a sky its misses no longer see. The fixture: a cube
-// and a volume under a procedural sky, the sun moved once and then held.
-// The oracle is the contract (X-5, G-10): the frame of the move changes the
-// frame's data and the environment (its atlas's capture); each of the next
-// fifteen, which run the cycle's other steps, changes the environment and
-// nothing else; the frame after the cycle changes nothing.
+// A GI miss samples the sharp sky only. A sun move invalidates its
+// capture once. The remaining fifteen steps filter rough specular alone,
+// so treating them as environment changes keeps diffuse response hot.
 #[cfg(feature = "diagnostics")]
 #[test]
 fn a_sky_atlas_refreshing_under_held_lights_changes_the_probes_environment() {
@@ -3842,10 +4053,6 @@ fn a_sky_atlas_refreshing_under_held_lights_changes_the_probes_environment() {
     }
     assert_eq!(reports.len(), 19);
     let held = DynamicGiChanges::default();
-    let environment = DynamicGiChanges {
-        environment: true,
-        ..held
-    };
     let moved = DynamicGiChanges {
         frame: true,
         environment: true,
@@ -3853,8 +4060,7 @@ fn a_sky_atlas_refreshing_under_held_lights_changes_the_probes_environment() {
     };
     let changes: Vec<_> = reports[1..].iter().map(|report| report.changes).collect();
     let mut expected = vec![held, moved];
-    expected.extend([environment; 15]);
-    expected.push(held);
+    expected.extend([held; 16]);
     assert_eq!(changes, expected);
 }
 
@@ -4100,8 +4306,8 @@ fn coplanar_probes_on_a_backed_surface_relocate_and_light_without_dark_discs() {
                 for (label, j, expected_sign) in [("floor", 1u32, 1f32), ("ceiling", 4u32, -1f32)] {
                     let idx = probe_index(i, j, k);
                     let words = &probe_states[idx * 4..(idx + 1) * 4];
-                    let blended = words[1] >> 16 != 0;
-                    let backfaces = f32::from_bits(words[2]);
+                    let blended = (words[1] >> 16) & 15 != 0;
+                    let backfaces = (words[1] >> 20) as f32 / 1024.;
                     let surfaced = (words[3] >> 24) & 1 != 0;
                     let lights = if blended && backfaces <= 0.25 {
                         if surfaced { 1.0 } else { 0.5 }
@@ -4309,5 +4515,310 @@ fn opening_a_door_restores_sky_light_before_the_shadow_can_pop() {
     assert!(
         closed < 0.01 && settled > 0.8 && (open - settled).abs() < 0.1,
         "door closed {closed}, after six frames {open}, settled {settled}"
+    );
+}
+
+// A moving shadow caster behind the room and a changing light whose
+// range never reaches it must not change either the wall's irradiance or
+// the cost of maintaining probes buried in its divider. A global edit
+// window forces those probes to trace 32 fixed rays instead of four and
+// makes unchanged depth estimates chase individual samples. Compare with
+// the same submitted frames in a second run with the prop and lamp held.
+#[test]
+fn distant_motion_and_light_edits_leave_a_sealed_rooms_history_alone() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let run = |moving: bool| {
+        let mut scene = Scene::new(&device, &queue);
+        add_cube(
+            &device,
+            &queue,
+            &mut scene,
+            Mat4::from_scale(Vec3::splat(4.)),
+            Mobility::Static,
+            |m| {
+                m.base = [0.15, 0.15, 0.15, 1.];
+                m.metallic = 0.;
+                m.double_sided = true;
+            },
+        );
+        add_cube(
+            &device,
+            &queue,
+            &mut scene,
+            Mat4::from_translation(Vec3::X * -1.5) * Mat4::from_scale(Vec3::new(0.8, 3.5, 3.5)),
+            Mobility::Static,
+            |m| m.double_sided = false,
+        );
+        add_cube(
+            &device,
+            &queue,
+            &mut scene,
+            Mat4::from_translation(Vec3::X * 1.85) * Mat4::from_scale(Vec3::new(0.1, 3., 0.5)),
+            Mobility::Static,
+            |m| m.emissive = [8., 5., 2.],
+        );
+        let mut lamp = crate::Light {
+            position: Vec3::X * 30.,
+            intensity: 500.,
+            range: 3.,
+            ..Default::default()
+        };
+        let light = scene.add_light(&device, &queue, lamp).unwrap();
+        let model = scene
+            .add_asset(&device, &queue, test_support::cube())
+            .unwrap()
+            .model;
+        let mut state = InstanceState {
+            pose: Mat4::from_translation(lamp.position),
+            visible: false,
+            ..InstanceState::new(model)
+        };
+        let prop = scene
+            .add_instance(&device, &queue, state, Mobility::Moving)
+            .unwrap();
+        scene
+            .set_dynamic_gi_volumes(
+                &device,
+                &[DynamicGiVolume {
+                    origin: Vec3::new(-1.5, -1., -1.),
+                    spacing: Vec3::ONE,
+                    probes: [4, 3, 3],
+                }],
+            )
+            .unwrap();
+        // At this distance the control stays on ordinary turns throughout
+        // both runs, so a pause cannot account for any difference.
+        let input = input(Vec3::Z * 56.);
+        let settings = settings(DynamicGiQuality::High);
+        let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+        render(
+            &device,
+            &queue,
+            &mut renderer,
+            &mut scene,
+            &input,
+            &settings,
+            80,
+        );
+        let mut wall = Vec::new();
+        let mut fixed = 0;
+        let mut turns = 0;
+        for frame in 0..120 {
+            if moving {
+                let t = frame as f32 * 0.1;
+                state.pose = Mat4::from_translation(lamp.position + Vec3::Y * t.sin())
+                    * Mat4::from_rotation_y(t);
+                scene.set_instance(&queue, prop, state).unwrap();
+                lamp.intensity += 1.;
+                scene.set_light(&queue, light, lamp).unwrap();
+            }
+            render(
+                &device,
+                &queue,
+                &mut renderer,
+                &mut scene,
+                &input,
+                &settings,
+                1,
+            );
+            if frame % 12 == 11 {
+                let sample = irradiance(&device, &queue, &renderer, &[(Vec3::X * 0.5, Vec3::X)])[0];
+                wall.push(sample[0] * sample[3]);
+            }
+            if frame >= 108 {
+                let stage = renderer.test_dynamic_gi();
+                let rays = stage.test_probe_rays(&device, &queue, 0);
+                turns += rays.iter().filter(|&&r| r > 0).count();
+                fixed += stage.test_traced_rays(&device, &queue, 0) - rays.iter().sum::<u32>();
+            }
+        }
+        let stage = renderer.test_dynamic_gi();
+        let shares = stage.test_backface_shares(&device, &queue, 0);
+        assert!(
+            shares.iter().any(|&s| s > 0.95),
+            "no probe in divider: {shares:?}"
+        );
+        assert!(
+            turns > 0 && wall.iter().all(|&v| v > 0.01),
+            "no lit wall: {wall:?}"
+        );
+        let depth = test_support::read_words(
+            &device,
+            &queue,
+            &stage.test_volume(0).unwrap().buffers.depth_history,
+        );
+        (wall, depth, turns, fixed)
+    };
+    let (reference, depth, _, _) = run(false);
+    let (wall, observed, turns, fixed) = run(true);
+    assert_eq!(
+        fixed as usize,
+        4 * turns,
+        "{fixed} fixed rays over {turns} turns"
+    );
+    assert!(observed == depth, "a distant edit changed depth history");
+    for (&actual, expected) in wall.iter().zip(reference) {
+        assert!(
+            (actual - expected).abs() < 0.005 * expected,
+            "wall {actual}, still {expected}"
+        );
+    }
+}
+
+// A door opens between submissions, before a rebase and the addition of
+// another cascade. The retained probes are inside a solid before and in
+// empty space after. Missing the cursor or failing to translate the swept
+// bounds lets old back faces survive the first complete rescan.
+#[test]
+fn a_retained_cascade_rechecks_a_door_that_moved_before_a_rebase() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let mut slab = test_support::cube();
+    slab.materials[0].double_sided = false;
+    let model = scene.add_asset(&device, &queue, slab).unwrap().model;
+    let mut door = InstanceState {
+        visible: false,
+        pose: Mat4::from_scale(Vec3::splat(3.)),
+        ..InstanceState::new(model)
+    };
+    let id = scene
+        .add_instance(&device, &queue, door, Mobility::Moving)
+        .unwrap();
+    let mut coarse = DynamicGiVolume {
+        origin: Vec3::splat(-0.5),
+        spacing: Vec3::ONE,
+        probes: [2; 3],
+    };
+    scene.set_dynamic_gi_volumes(&device, &[coarse]).unwrap();
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    render(
+        &device,
+        &queue,
+        &mut renderer,
+        &mut scene,
+        &input(Vec3::ZERO),
+        &settings,
+        48,
+    );
+    let closed = renderer
+        .test_dynamic_gi()
+        .test_backface_shares(&device, &queue, 0);
+    assert!(
+        closed.iter().all(|&s| s > 0.95),
+        "expected probes inside the blocker: {closed:?}"
+    );
+    door.pose = Mat4::from_translation(Vec3::X * 8.) * door.pose;
+    scene.set_instance(&queue, id, door).unwrap();
+    let to = Vec3::new(512., -64., 16.);
+    scene.move_origin(&device, &queue, to).unwrap();
+    coarse.origin -= to;
+    let fine = DynamicGiVolume {
+        origin: -to - Vec3::splat(0.5),
+        spacing: Vec3::splat(0.25),
+        probes: [5; 3],
+    };
+    scene
+        .set_dynamic_gi_volumes(&device, &[fine, coarse])
+        .unwrap();
+    render(
+        &device,
+        &queue,
+        &mut renderer,
+        &mut scene,
+        &input(-to),
+        &settings,
+        1,
+    );
+    let stage = renderer.test_dynamic_gi();
+    let opened = stage.test_backface_shares(&device, &queue, 1);
+    assert!(
+        opened.iter().all(|&s| s == 0.),
+        "stale closed-door occupancy after rebase: {opened:?}"
+    );
+    let rotated = stage
+        .test_probe_rays(&device, &queue, 1)
+        .iter()
+        .sum::<u32>();
+    let fixed = stage.test_traced_rays(&device, &queue, 1) - rotated;
+    assert_eq!(
+        fixed,
+        8 * 32,
+        "all eight retained probes must recheck the open path, not restart"
+    );
+}
+
+// A shutter well beyond the stored depth exposes half the sky. An
+// all-or-nothing threshold on the change of the open fraction stalls
+// part way to the new value, even with ample samples. Compare the light
+// a receiver gets after each change with the half-open geometric limit.
+#[test]
+fn a_distant_shutter_exposes_half_the_sky_without_a_long_tail() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let roof = Mat4::from_translation(Vec3::Y * 6.) * Mat4::from_scale(Vec3::new(200., 0.2, 200.));
+    let model = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap()
+        .model;
+    let mut shutter = InstanceState {
+        pose: roof,
+        ..InstanceState::new(model)
+    };
+    let id = scene
+        .add_instance(&device, &queue, shutter, Mobility::Moving)
+        .unwrap();
+    add_cube(
+        &device,
+        &queue,
+        &mut scene,
+        Mat4::from_translation(Vec3::Y * -0.1) * Mat4::from_scale(Vec3::new(200., 0.2, 200.)),
+        Mobility::Static,
+        |_| {},
+    );
+    scene
+        .set_dynamic_gi_volumes(
+            &device,
+            &[DynamicGiVolume {
+                origin: Vec3::new(-0.5, 0.5, -0.5),
+                spacing: Vec3::ONE,
+                probes: [2; 3],
+            }],
+        )
+        .unwrap();
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    let input = input(Vec3::Y);
+    let mut observe = |scene: &mut Scene, frames| {
+        render(
+            &device,
+            &queue,
+            &mut renderer,
+            scene,
+            &input,
+            &settings,
+            frames,
+        );
+        let [sky, share] =
+            sky_visibility(&device, &queue, &renderer, &[(Vec3::Y * 0.5, Vec3::Y)])[0];
+        assert!(share > 0.99, "the receiver lost probe coverage: {share}");
+        sky
+    };
+    let before = observe(&mut scene, 48);
+    shutter.pose = Mat4::from_translation(Vec3::X * 100.) * roof;
+    scene.set_instance(&queue, id, shutter).unwrap();
+    let half = observe(&mut scene, 6);
+    shutter.pose = roof;
+    scene.set_instance(&queue, id, shutter).unwrap();
+    let after = observe(&mut scene, 6);
+    assert!(
+        before < 0.04 && (half - 0.5).abs() < 0.15 && after < 0.14,
+        "closed {before}, half open {half}, closed {after}"
     );
 }

@@ -55,19 +55,19 @@ fn the_cycle_writes_every_face_of_every_level_once_after_the_level_before() {
 
 // Plausible defects: the atlas refreshed every frame (the cost the cycle
 // exists to avoid), a changed sky never captured, a change during a cycle
-// lost when it ends, or a revision that does not follow the atlas's writes.
+// lost when it ends, or a revision that changes on a roughness filter step.
 // The oracle is the contract (X-5): a new atlas runs the whole cycle; then
 // a cycle starts when the sky-view table has been computed since the last
 // capture, runs one step a finished frame, and ends idle; a change during a
 // cycle starts another when it ends; the revision changes exactly when a
-// frame writes the atlas.
+// frame captures the sky.
 #[wasm_bindgen_test(unsupported = test)]
 fn a_cycle_starts_when_the_sky_view_changes_and_idles_after() {
     let mut cycle = AtlasCycle::default();
     let frame = |cycle: &mut AtlasCycle, view_computed: bool| {
         let before = cycle.revision();
         let steps = cycle.plan(view_computed, false);
-        assert_eq!(cycle.revision() != before, !steps.is_empty());
+        assert_eq!(cycle.revision() != before, steps.contains(&0));
         cycle.settle(true);
         steps
     };
@@ -78,6 +78,10 @@ fn a_cycle_starts_when_the_sky_view_changes_and_idles_after() {
         // The sky changes once during the cycle.
         assert_eq!(frame(&mut cycle, step == 5), step..step + 1);
     }
+    assert!(
+        cycle.pending(),
+        "a newer sky is still waiting to be filtered"
+    );
     assert_eq!(
         frame(&mut cycle, false),
         0..1,
@@ -86,6 +90,7 @@ fn a_cycle_starts_when_the_sky_view_changes_and_idles_after() {
     for step in 1..STEPS {
         assert_eq!(frame(&mut cycle, false), step..step + 1);
     }
+    assert!(!cycle.pending(), "the latest sky was captured");
     assert_eq!(frame(&mut cycle, false), 0..0, "idle once it is captured");
 }
 
@@ -111,6 +116,7 @@ fn an_unfinished_frame_runs_its_step_again() {
     cycle.forget();
     assert_eq!(cycle.plan(false, false), 0..STEPS, "a new atlas");
     cycle.settle(false);
+    assert!(cycle.pending(), "an abandoned atlas has no usable capture");
     assert_eq!(cycle.plan(false, false), 0..STEPS, "until it is finished");
 }
 
@@ -128,7 +134,7 @@ fn a_cut_runs_the_whole_cycle_only_where_the_atlas_is_behind_the_sky() {
     let frame = |cycle: &mut AtlasCycle, view_computed: bool, cut: bool, finished: bool| {
         let before = cycle.revision();
         let steps = cycle.plan(view_computed, cut);
-        assert_eq!(cycle.revision() != before, !steps.is_empty());
+        assert_eq!(cycle.revision() != before, steps.contains(&0));
         cycle.settle(finished);
         steps
     };

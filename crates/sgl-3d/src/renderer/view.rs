@@ -276,10 +276,7 @@ impl View {
                 &views,
                 shadows.maps(),
                 fog.volume(),
-                shared
-                    .dynamic_gi
-                    .as_ref()
-                    .map(crate::stages::dynamic_gi::DynamicGi::probes),
+                shared.dynamic_gi.probes(),
             )
         });
         let targets = boxed(|| SharedTargets::new(device, queue, render, false));
@@ -471,6 +468,14 @@ impl View {
     ) -> Result<(), crate::ReadbackError> {
         let frame = self.read_output(device, queue, texture)?;
         crate::readback::save_output_png(&frame, path)
+    }
+
+    /// Whether a requested procedural sky is waiting for its pipelines,
+    /// a finished capture or further filtering. False without a sky.
+    /// A live probe can wait for this to clear before a sky-driven refresh.
+    pub fn sky_environment_pending(&mut self) -> bool {
+        self.settle(false);
+        self.sky.environment_pending()
     }
 
     /// The antialiasing that runs for `settings`: their choice resolved for

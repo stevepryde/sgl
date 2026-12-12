@@ -17,7 +17,7 @@ use crate::renderer::{Renderer, View};
 use crate::settings::Settings;
 use crate::stages::prepare::CaptureViews;
 use crate::stages::probe_prefilter::{ProbePrefilter, planning_face};
-use crate::stages::shadows::local::RefreshRecords;
+use crate::stages::shadows::local::RefreshShadows;
 use crate::timing::GpuTiming;
 use crate::{FrameInput, Scene};
 use glam::{DVec3, Vec3};
@@ -34,9 +34,8 @@ pub(crate) struct LiveRefresh {
     /// The refreshes' capture views and what they draw, whose buffers each
     /// call writes: a refresh creates none once they have grown to it.
     views: CaptureViews,
-    /// The refreshes' copy of the view's frame's local-light shadow
-    /// records.
-    records: RefreshRecords,
+    /// The independent atlas and light records shared by these probes.
+    pub(in crate::renderer) shadows: RefreshShadows,
     flight: Option<Flight>,
 }
 
@@ -81,8 +80,8 @@ impl Renderer {
     /// Each face renders at the probe's face size. Its surfaces take
     /// `input`'s lights with the directional shadow in cascades about the
     /// probe's centre, moving casters included; the scene's lights with
-    /// the shadows `view`'s last frame drew for them, so a light that
-    /// frame gave no shadow casts none in the probe; a procedural sky as
+    /// shadows placed about this probe in a separate atlas, even before
+    /// the camera's first frame, and a procedural sky as
     /// `view`'s last frame computed it, black before its first; and the
     /// installed probes, this one's last cube among them, so each refresh
     /// adds a bounce of the last.
@@ -94,7 +93,7 @@ impl Renderer {
     /// nothing, so finish one probe's refresh before starting another's. A
     /// refresh left unfinished ends when its probe is removed.
     ///
-    /// Like a bake it borrows `view`'s shadow maps and its opaque stage, so
+    /// Like a bake it borrows `view`'s directional maps and its opaque stage, so
     /// call it between frames, not between `render` and `finish_frame`, and
     /// with the settings `view`'s frames use: another shadow quality
     /// reallocates the maps. It is not a frame: it takes nothing from, and
@@ -144,6 +143,7 @@ impl Renderer {
             .take()
             .filter(|state| state.scene == scene.id && state.prefilter.face_size() == face_size)
             .unwrap_or_else(|| {
+                view.bindings.forget_refresh_groups();
                 Box::new(LiveRefresh {
                     scene: scene.id,
                     prefilter: ProbePrefilter::new(
@@ -153,7 +153,7 @@ impl Renderer {
                         face_size,
                     ),
                     views: CaptureViews::new(device),
-                    records: RefreshRecords::default(),
+                    shadows: RefreshShadows::new(device, settings.shadow_quality.atlas_size()),
                     flight: None,
                 })
             });
@@ -188,7 +188,8 @@ impl Renderer {
         // The filter follows the sixth face: in its call, or the next.
         let filter = pace == ProbeRefreshPace::Whole || flight.faces == 6;
         flight.faces = faces.end;
-        if !faces.is_empty() {
+        let draws = !faces.is_empty();
+        if draws {
             // A procedural sky is the view's, as its last frame computed
             // it for its camera: the refresh computes none.
             let sky = view.sky.views().map(|views| views.map(Clone::clone));
@@ -201,7 +202,7 @@ impl Renderer {
                     center,
                     Capture::Refresh {
                         hidden: cube.probe.hidden_groups,
-                        records: &mut state.records,
+                        shadows: &mut state.shadows,
                     },
                 ),
                 &mut state.views,
@@ -219,6 +220,9 @@ impl Renderer {
                 .publish(&mut encoder, &cube.texture, cube.cube);
         }
         queue.submit([encoder.finish()]);
+        if draws {
+            state.shadows.finish();
+        }
         if filter {
             scene.publish_live_probe(queue, probe, center);
             state.flight = None;
@@ -237,7 +241,7 @@ impl Renderer {
     /// faces), through the primary view `view` with its `input` and `settings`,
     /// into the pass's `encoder`, which is dropped, and a request for the
     /// filter's programs. So the pass queues what a first refresh would
-    /// create. It fills capture views, a shadow-record copy and a face
+    /// create. It fills capture views, a local shadow atlas and a face
     /// target of its own, made here and dropped, and leaves what a refresh
     /// keeps (`Renderer::refresh`) alone. Nothing for a scene without live
     /// probes.
@@ -260,7 +264,7 @@ impl Renderer {
         self.ready_capture(device, queue, scene, view, (settings, None));
         let face = planning_face(device, face_size);
         let mut views = CaptureViews::new(device);
-        let mut records = RefreshRecords::default();
+        let mut shadows = RefreshShadows::new(device, settings.shadow_quality.atlas_size());
         let sky = view.sky.views().map(|views| views.map(Clone::clone));
         for probe in probes {
             self.encode_capture(
@@ -272,7 +276,7 @@ impl Renderer {
                     probe.center,
                     Capture::Refresh {
                         hidden: probe.hidden_groups,
-                        records: &mut records,
+                        shadows: &mut shadows,
                     },
                 ),
                 &mut views,

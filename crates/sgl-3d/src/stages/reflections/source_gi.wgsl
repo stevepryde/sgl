@@ -6,9 +6,8 @@
 // (frame_ambient) in the share they leave, as surface_irradiance would have
 // lit it inline (rgb); and its sky visibility, the cascades' by their share
 // and 1 in the rest (a). Irradiance is gathered along its mapped base normal
-// turned toward XeGTAO's bent normal as far as ambient occlusion occludes
-// it (occlusion_bent_normal), so the light it takes is the light of the
-// directions left open to it; with no ambient occlusion, along the normal.
+// just as it is for moving receivers. Screen-space visibility modulates
+// diffuse after lookup and the bent normal still guides specular occlusion.
 // Sky visibility is gathered along the primary specular lobe's dominant
 // reflection direction (specular_dominant_sky_direction, #1049).
 // Completion multiplies the response the lit pass recorded by it
@@ -27,21 +26,20 @@
 override source_gi_light_enabled:bool=false;
 
 // The deferred light of a lit pixel at reconstructed `world` with decoded
-// `base` and `geometry_normal`, view vector `v`, `material`, ambient
-// visibility `occlusion`, decoded `aniso`, `environment_scale`, seen from
+// `base` and `geometry_normal`, view vector `v`, `material`,
+// decoded `aniso`, `environment_scale`, seen from
 // `camera`.
-fn source_deferred_light(world:vec3<f32>,base:vec3<f32>,geometry_normal:vec3<f32>,v:vec3<f32>,material:GBufferMaterial,occlusion:vec4<f32>,aniso:vec4<f32>,environment_scale:f32,camera:SourceCamera)->vec4<f32> {
- let normal=occlusion_bent_normal(occlusion,base);
+fn source_deferred_light(world:vec3<f32>,base:vec3<f32>,geometry_normal:vec3<f32>,v:vec3<f32>,material:GBufferMaterial,aniso:vec4<f32>,environment_scale:f32,camera:SourceCamera)->vec4<f32> {
  let sky=specular_dominant_sky_direction(base,geometry_normal,geometry_normal,v,material.roughness,material.coat,material.coat_roughness,aniso);
- let gi=dynamic_gi_irradiance_sky(world,geometry_normal,normal,sky.xyz,sky.w,v,0.,false,false);
+ let gi=dynamic_gi_irradiance_sky(world,geometry_normal,base,sky.xyz,sky.w,v,0.,false,false);
  let rest=1.-gi.share;
  var light=gi.light*gi.share;
  // Where the cascades take the whole of it, the frame's ambient takes none.
  if rest>0. {
-  light+=frame_ambient(normal,environment_scale)*rest;
+  light+=frame_ambient(base,environment_scale)*rest;
  }
  let sky_vis=min(gi.sky_visibility*gi.share+rest,1.);
- light+=frame_ambient_floor(world,camera.eye.xyz,normal,sky_vis);
+ light+=frame_ambient_floor(world,camera.eye.xyz,base,sky_vis);
  return vec4(light,sky_vis);
 }
 // Keeps pixel `p`'s deferred light `light` (0 where it has none) for

@@ -71,6 +71,7 @@ use pipelines::{Pipelines, Trace};
 use volume::{Layouts, Volume, ledger, probe_texture};
 
 mod buffers;
+mod emitters;
 mod frame;
 mod inputs;
 #[cfg(feature = "diagnostics")]
@@ -192,6 +193,7 @@ pub(crate) struct DynamicGi {
     trace: Option<Trace>,
     /// The bounds a frame writes to each cascade's moving bounds.
     moving: MovingBounds,
+    sources: emitters::Cache,
     stand_in: wgpu::TextureView,
     /// The probes of the last submitted frame that ran the stage.
     committed: Option<Stack>,
@@ -236,6 +238,7 @@ impl DynamicGi {
             pipelines: Compiled::default(),
             trace: None,
             moving: MovingBounds::default(),
+            sources: Default::default(),
             stand_in: probe_texture(device, "no dynamic GI probes", std::iter::empty(), 1),
             layouts,
             committed: None,
@@ -414,15 +417,33 @@ impl DynamicGi {
             ctx,
             (lit, form),
         );
-        let mut inputs = Inputs::of(ctx, max_rays);
+        let sources = self.sources.sources(ctx.scene, ctx.input.visibility_mask);
+        let mut inputs = Inputs::of(ctx, max_rays, sources);
         // A stack made for this frame restarts every cascade's convergence:
         // one that starts or leaves changes the light the others' hits take.
-        let changes = inputs.advance(match fresh {
+        // A replacement stack may keep a subset of the old lattices.
+        // Preserve the submitted cursor when any of its probes survive.
+        let last = match fresh {
             None => stack.inputs.as_ref(),
+            Some(fresh) if fresh.1.iter().any(Option::is_some) => {
+                committed.as_ref().and_then(|stack| stack.inputs.as_ref())
+            }
             Some(_) => None,
-        });
+        };
+        let mut changes = inputs.advance(last);
+        changes.restarted |= fresh.is_some();
+        let revision = last.map_or(inputs.local_revision, |old| old.local_revision);
+        // Distinguish a local event from a full content/lighting change.
+        let changed = if inputs.global_change(last, changes) {
+            1
+        } else if changes.scene_edits {
+            2
+        } else {
+            0
+        };
         *rendered_inputs = Some(inputs);
         let camera = ctx.input.camera;
+
         let count = installed.iter().flatten().count();
         // Each cascade the frame runs: its volume, its uniform and its
         // trace's group 3.
@@ -442,7 +463,7 @@ impl DynamicGi {
                     .clamp(-probes, probes)
                     .as_ivec3();
                 moving_bounds(ctx.scene, &placement, camera.eye, moving);
-                let uniform = VolumeUniform {
+                let mut uniform = VolumeUniform {
                     origin: placement.origin.to_array(),
                     max_distance: placement.spacing.max_element() * MAX_DISTANCE_SPACINGS,
                     spacing: placement.spacing.to_array(),
@@ -454,20 +475,38 @@ impl DynamicGi {
                     frame: volume.frame,
                     budget: budget_part(max_rays, cascade, count),
                     moving_count: moving.bounds.len() as u32,
-                    changed: u32::from(changes.any()),
+                    changed,
                     edit_frames: inputs.edit_frames,
                     scroll,
                     cascade: cascade as u32,
                     scrolled: scrolled.to_array(),
-                    edit_kind: if inputs.geometry_frames == 0 {
-                        0
-                    } else if inputs.continuing_edits {
-                        2
-                    } else {
-                        1
-                    },
+                    geometry_frames: inputs.geometry_frames,
+                    edit_count: 0,
+                    padding_edit_count: 0,
+                    padding_edits: [0; 2],
                     settled: [1; DYNAMIC_GI_MAX_CASCADES],
+                    // Keep the unwrapped lattice cell when the render origin
+                    // moves or a cascade changes layers. Only a full 2^32
+                    // cells repeat the hash input along a given axis.
+                    emitter_info: sources.info,
+                    emitters: sources.triangles,
+                    sampling_origin: [
+                        installed.scroll.x as u32,
+                        installed.scroll.y as u32,
+                        installed.scroll.z as u32,
+                        placement.spacing.x.to_bits()
+                            ^ placement.spacing.y.to_bits().rotate_left(11)
+                            ^ placement.spacing.z.to_bits().rotate_left(22),
+                    ],
                 };
+                frame::local_edits(
+                    ctx.scene,
+                    &sources,
+                    &ctx.values.frame.directional_lights,
+                    revision,
+                    &mut uniform,
+                    &mut moving.bounds,
+                );
                 let buffers = &volume.buffers;
                 if !moving.bounds.is_empty() {
                     crate::counters::write_buffer(
@@ -724,7 +763,7 @@ impl DynamicGi {
         vec![
             ("probe texture", bytemuck::pod_collect_to_vec(probes)),
             ("irradiance estimators", words(&buffers.variance)),
-            ("depth and light history", words(&buffers.depth_history)),
+            ("depth history", words(&buffers.depth_history)),
             ("probe states", words(&buffers.probe_states)),
             ("ray counts", words(&buffers.ray_counts)),
             ("ray results", bytemuck::pod_collect_to_vec(&results)),
@@ -745,7 +784,7 @@ impl DynamicGi {
         };
         crate::test_support::read_words(device, queue, &volume.buffers.probe_states)
             .chunks_exact(4)
-            .map(|state| f32::from_bits(state[2]))
+            .map(|state| (state[1] >> 20) as f32 / 1024.)
             .collect()
     }
 

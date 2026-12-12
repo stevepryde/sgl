@@ -2,6 +2,8 @@
 //! `allocate.wgsl`, tied by the layout test), the constants it shares with
 //! them, and the frame's ray budget.
 
+pub(super) const MOST_EMITTERS: usize = 32;
+
 /// Workgroups to a row of a two-dimensional dispatch (`DDGI_GROUP_ROW`).
 pub(super) const GROUP_ROW: u32 = 32768;
 
@@ -30,8 +32,15 @@ pub(super) struct VolumeUniform {
     pub scroll: [u32; 3],
     pub cascade: u32,
     pub scrolled: [i32; 3],
-    pub edit_kind: u32,
+    pub geometry_frames: u32,
     pub settled: [u32; crate::DYNAMIC_GI_MAX_CASCADES],
+    /// Unwrapped cell coordinates modulo 2^32, and the lattice's spacing key.
+    pub sampling_origin: [u32; 4],
+    pub edit_count: u32,
+    pub padding_edit_count: u32,
+    pub padding_edits: [u32; 2],
+    pub emitter_info: [u32; 4],
+    pub emitters: [[u32; 4]; MOST_EMITTERS],
 }
 
 /// `DdgiBounds` in common.wgsl.
@@ -39,9 +48,9 @@ pub(super) struct VolumeUniform {
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct BoundsUniform {
     pub min: [f32; 3],
-    pub padding_min: f32,
+    pub kind: u32,
     pub max: [f32; 3],
-    pub padding_max: f32,
+    pub sky_reach: f32,
 }
 /// The most moving instances' bounds a frame takes, the nearest the camera
 /// (`DDGI_MOST_MOVING_BOUNDS`): the cap on the allocation's walk over them
@@ -119,7 +128,7 @@ pub(super) const RAMP_BINS: u32 = 1024;
 pub(super) const STRIDES: u32 = 7;
 /// The fixed directions that classify a probe, all of which it traces on
 /// its second turn (`DDGI_FIXED_RAYS`).
-const FIXED_RAYS: u32 = 32;
+pub(super) const FIXED_RAYS: u32 = 32;
 pub(super) const FIXED_CYCLE: u32 = FIXED_RAYS / crate::shading::dynamic_gi::FIXED_RAYS_PER_FRAME;
 /// A probe traces its other rays in buckets of this many
 /// (`DDGI_RAY_BUCKET_COUNT`).
@@ -147,10 +156,9 @@ const _: () = {
 /// most: 65,536 at Ultra, 32,768 at High, 16,384 at Low. Wicked's surfel GI traces at most
 /// 100,000 a frame (4323a33c `SURFEL_RAY_BUDGET`) on hardware ray tracing;
 /// on SGL3D's portable walk this many cost Hyperdrive's 3,179-probe course
-/// about 3.4 ms a frame in motion on an Apple M5 (#196). A restart starts
-/// as many probes as the budget holds at their starting rays, nearest
-/// first: 128 a frame within a spacing of the camera, at the tier's most
-/// rays, and more farther out, where a probe starts with fewer.
+/// about 3.4 ms a frame in motion on an Apple M5 (#196). A lattice this
+/// size or smaller requests full-density seeds even in a stack. Larger
+/// lattices start nearest first with at least 32 sphere rays per cell.
 pub(super) const BUDGET_PROBES: u32 = 128;
 
 /// The frame's most rays, fixed rays included, at the tier's `max_rays`,
@@ -202,8 +210,14 @@ pub(super) fn mirrors() -> Vec<crate::shading::layout_tests::Mirror> {
                 scroll,
                 cascade,
                 scrolled,
-                edit_kind,
+                geometry_frames,
                 settled,
+                sampling_origin,
+                edit_count,
+                padding_edit_count,
+                padding_edits,
+                emitter_info,
+                emitters,
             ]
         ),
         mirror!(
@@ -226,7 +240,7 @@ pub(super) fn mirrors() -> Vec<crate::shading::layout_tests::Mirror> {
             "dynamic_gi_allocate",
             "DdgiBounds",
             BoundsUniform,
-            [min, max]
+            [min, kind, max, sky_reach]
         ),
         mirror!(
             "dynamic_gi_allocate",
@@ -293,11 +307,11 @@ pub(super) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
             "DDGI_MOST_MOVING_BOUNDS",
             naga::Literal::U32(MOST_MOVING_BOUNDS),
         ),
-        // The shader's address stride must fit the host allocation.
+        // The fixture's packed cursor must place it past visibility warmup.
         Constant::new(
             "dynamic_gi_update",
-            "DDGI_PHASES",
-            naga::Literal::U32(crate::shading::dynamic_gi::PHASES),
+            "DDGI_VISIBILITY_WARMUP",
+            naga::Literal::U32(crate::shading::dynamic_gi::VISIBILITY_WARMUP),
         ),
         Constant::new(
             "dynamic_gi_allocate",

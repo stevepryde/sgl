@@ -43,6 +43,8 @@ pub(crate) const OBJECT_OVERRIDE_BLENDED: u32 = 32;
 /// and tangent and a fragment's side read the bit, so neither stage takes
 /// the pose's determinant (D-180).
 pub(crate) const OBJECT_MIRRORED: u32 = 64;
+/// An analytic light supplies this instance's glow to diffuse GI.
+pub(crate) const OBJECT_NO_GI_EMISSION: u32 = 128;
 
 /// `OBJECT_MIRRORED` where `pose` mirrors, else 0: the one test of a pose's
 /// mirroring that its object record and its pipeline variant share.

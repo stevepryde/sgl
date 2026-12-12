@@ -1,6 +1,6 @@
 # Lighting regression suite
 
-Run from the workspace root on an Extended-tier GPU. All five scenes use
+Run from the workspace root on either binding tier. All five scenes use
 the same geometry, camera motion and edits in [native tests](../../tests/sgl-3d/tests/scenario_lighting.rs),
 [WebGPU](examples/browser_smoke.rs) and [replay](examples/lighting.rs).
 Each scene runs 272 frames at a fixed 60 Hz. No game assets are needed.
@@ -12,8 +12,7 @@ bun scripts/tasks.ts check-browser
 
 Native scenarios sample checkpoints and every eighth frame. WebGPU samples
 checkpoints including both sides of the world swap. The browser report names
-each completed route. Basic devices skip the DDGI routes. Use the native
-replay for a required Extended-tier run with every frame measured.
+each completed route. Use native replay to measure every frame.
 
 ## Reproduce a failure
 

@@ -928,7 +928,7 @@ sprites sample their atlas regions of its image through its own sampler
 and take no UV set or transform.
 ## Binding tiers
 
-What lit group 0 and a material bind depends on the
+What a material and the blended pass bind depends on the
 device's sampled textures per stage, in two tiers ([D-31](../decisions.md)):
 a low minimum at S3D-1's floor, WebGPU's default limits, and a raised
 ceiling.
@@ -941,7 +941,7 @@ see, through one crate-private function beside group 2's layout, and
 `Renderer::binding_tier` reports it, the one report of it; the renderer
 holds it with lit group 0's layout (`shading::bind::LitLayout`), so
 every pipeline and program built over that layout takes its tier from
-it. It is no setting (S3D-6): what the lights and a material bind is
+it. It is no setting (S3D-6): what a material and the blended pass bind is
 content and the device's capacity, not a trade-off. It is a stage
 specialised (AR-3): one stage order and one program per pass, writing
 the same targets under the same contract, the tier choosing which
@@ -954,8 +954,8 @@ the browser, so the tier is chosen when the device is.
 **The tier table.** Each tiered binding's tier is declared once, beside
 its number in `shading::bind`; the layout builder and the group builder
 both filter by it, so a layout and the groups bound to it never
-disagree. Lit group 0 adds the dynamic GI probe texture and `linear_sampler`
-on `Extended` (`group0::tier`). Group 2's map bindings are one table beside
+disagree. Lit group 0 always binds the dynamic GI atlas and `linear_sampler`,
+using a stand-in when there are no probes. Group 2's map bindings are one table beside
 group 2's layout: each binding's number, whether it is sampled as sRGB
 colour, and its tier. The anisotropy map's binding (8), the transmission
 and thickness maps' (9–10) and the clearcoat, clearcoat roughness,
@@ -1004,10 +1004,10 @@ ray-source texture words (zero, which a ray reads as white) and the
 record's `maps` bits, so raster, probe captures and ray hits all shade a
 dropped map's factor alone (S3D-5), as glTF defines a material without
 that texture.
-**Fallbacks and reports.** On `Basic`, `Settings::dynamic_gi`
-resolves to `Off`, the renderer builds no dynamic GI stage and
-`Renderer::dynamic_gi_in_effect` reports it, the saved choice unchanged
-(S3D-6); and the Extended maps give way to their factors, the clearcoat
+**Fallbacks and reports.** Both tiers honour `Settings::dynamic_gi` with scene ray data.
+`Renderer::dynamic_gi_in_effect` reports `Off` when ray data is disabled,
+leaving the saved choice unchanged (S3D-6). On `Basic` the Extended maps
+give way to their factors, the clearcoat
 normal map to the geometry normal, the iridescence thickness map to
 the thickest thickness, a separate occlusion map to none (occlusion 1:
 ambient and environment light un-occluded and no
@@ -1026,13 +1026,10 @@ even when installed on a lower tier.
 wgpu checks the bindings an entry point reaches before override
 constants apply, so a binding under any branch must be in the layout,
 and the tier is a choice of composition, not a constant. Each tiered
-group declares its `Basic` bindings in its bind module (`bind_lit.wgsl`,
-`bind_material.wgsl`) and its `Extended` ones in a module of their own
-(`bind_lit_extended.wgsl`, `bind_material_extended.wgsl`); two provider
-modules a group, composed roots as the shadow-mask pair is (a program
-composes exactly one), define the same functions. `lit_extended.wgsl`
-reads the dynamic GI volume's irradiance through `dynamic_gi_sample.wgsl`.
-`lit_basic.wgsl` returns a volume that lights nothing. `material_maps_extended.wgsl`
+group declares its `Basic` bindings in its bind module and the additional
+`Extended` ones separately. Each program takes one provider per tiered
+group. All surfaces sample dynamic GI through `dynamic_gi_sample.wgsl`
+with the same group 0 bindings from `bind_lit.wgsl`. `material_maps_extended.wgsl`
 samples the Extended maps and `material_maps_basic.wgsl` returns white,
 the texel an absent map reads. `transmission_extended.wgsl` reads the
 transmission copy where the draw's group holds it
@@ -1047,22 +1044,16 @@ fallbacks (the metallic-roughness texel for occlusion, white for the
 specular maps) and references none of their bindings, so the programs of
 every other material are those it had before the maps existed
 ([D-87](../decisions.md)); `view::pipelines` keeps a program set for each.
-One function a group chooses a program's
-provider for the tier (`shading::lit_provider`,
-`shading::material_provider`): every program that composes `SURFACE`
-composes the lit one, the geometry program
-(`geometry_program(shadow_mask, tier)`) and the tracing stages' programs
-(`TracePaths`, over the lit layout and its tier) among them, and the
-geometry program the material and transmission ones too
-(`shading::transmission_provider`). The dynamic GI trace binds the
-probes itself and runs on `Extended` alone. `MATERIAL_SURFACE_RASTER`
+The geometry program chooses `shading::material_provider` and
+`shading::transmission_provider` by tier. Tracing programs share
+the same shaders and layouts across tiers. `MATERIAL_SURFACE_RASTER`
 owns raster material evaluation, composed by camera geometry and custom
 masked casters with their tier's material provider. Plain casters retain
 base-colour-only sampling. White is the neutral of a
 multiplicative map; a map whose white texel is not its neutral (a
 normal-type map, the anisotropy direction) is gated by its bit on both
 the raster and ray paths, which the factor-alone fallback depends on.
-The layout test checks each tier's lit group 0 and group 2 layouts
+The layout test checks lit group 0 and each tier's group 2 layout
 against their composed bind modules and validates every composed
 program, the geometry program and the world-space and ray-traced shadow
 traces on each tier.
@@ -1075,8 +1066,8 @@ be, keys pipelines as `Variant` does; an array map counts one sampled
 texture, as a 2D map does, so the tiers hold.
 **Budgets.** wgpu sums a stage's sampled textures over a pipeline
 layout's groups, and the [Bind groups](shared-contracts.md) row counts
-each layout on each tier. The blended layout uses 13 sampled textures on
-`Basic` (seven in lit group 0, four material maps and two in group 3), within
+each layout on each tier. The blended layout uses 14 sampled textures on
+`Basic` (eight in lit group 0, four material maps and two in group 3), within
 S3D-1's floor of 16. `Extended` binds 34 of 48, including lit group
 0's eight, nineteen map bindings and group 3's seven (the method's result,
 the surface depth, the transmission copy, the opaque depth and the three
@@ -1095,10 +1086,15 @@ test's materials.
 **Tests.** Each writes its limits as its own literals, from S3D-1, or
 takes `wgpu::Limits::default()`, which wgpu sets to WebGPU's. The floor
 test runs every pipeline on a device of WebGPU's default limits and no
-optional feature and asserts `Basic` and dynamic GI off: it catches a
+optional feature and exercises dynamic GI on `Basic`: it catches a
 binding, storage buffer, storage texture or attachment byte past the
-floor, a misselection, or an `Extended` binding composed below 48. The
-ceiling test runs them on a device of those limits but exactly 48
+floor, a misselection, or an `Extended` binding composed below 48.
+The reported mode must agree with the submitted probes and fall back to
+`Off` for an identical volume in a scene without ray data. At those same
+limits on a real GPU, an emissive room lights moving and static receivers
+and a specular capture. The capture must keep the committed lighting when
+a subsequent frame is abandoned.
+The ceiling test runs them on a device of those limits but exactly 48
 sampled textures a stage, as Chrome's upper tier offers, asserts
 `Extended` and dynamic GI at the setting, and draws blended receivers
 that between them carry every map (a bump map apart from the normal

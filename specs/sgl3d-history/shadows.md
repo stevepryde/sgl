@@ -81,11 +81,12 @@ and the uniform-tile resets of moving penumbrae (S-23).
   frame, it frees its slot at once; a light without a slot takes the lowest free slot, sets that
   slot's restart bit and its lane starts with a denoiser first frame (S-16).
   A light returning after a frame away is such a light: it takes its own slot again where no lower
-  slot is free. A held light leaves the ranking only when its range sphere no longer reaches the
+  slot is free. A held light leaves the ranking when its range sphere no longer reaches the
   camera's frustum, or by a change of the game's: it stops casting or is turned off, its range falls
-  to the local shadow near plane or its shadow opacity to 0.001. Room does not take it out: the atlas
-  keeps a placed light's placement when it finds no other (S-33). The restart on return discards
-  nothing the light could use. A light whose range does not reach the view lights no pixel on
+  to the local shadow near plane or its shadow opacity to 0.001. A light also
+  leaves the ranking if higher-ranked lights exhaust the available faces
+  (S-33). In this case the restart discards any stale mask on readmission.
+  A light whose range does not reach the view lights no pixel on
   screen, so every pixel it lights on its return was off screen or hidden the frame before, and its
   slot's history there, whether the slot was left empty or kept tracing it while it was away, is
   another surface's or the screen edge's; after a change of the game's, it records other lighting.
@@ -515,8 +516,9 @@ These rules redraw a cached face exactly; they cost time, not history.
 - **Rule.** When a light's `LightView` differs at all from the last finished frame's, every face
   draws every caster into the frame atlas, no static layer is kept, and its shadow record carries
   `layers` 0. A reflection ray hit reads static layers and gets no local shadow
-  from that light. A live specular probe refresh borrows the frame atlas and
-  marks its placed shadows held (`Local::refresh_records`). A baked specular
+  from that light. A live specular probe refresh draws both kinds of caster
+  into its own atlas and marks each placed face held. Static edits stale
+  that cache by edit count, including those retired between refreshes. A baked specular
   probe capture plans its own static layers (`Plan::prepare_capture`), independent
   of the frame's moving-light rule. The frame restores a static layer after the
   light stops moving.
@@ -543,15 +545,32 @@ These rules redraw a cached face exactly; they cost time, not history.
 
 #### S-33 Atlas reallocation and eviction
 
-- **Rule.** A light that wants another slot size moves once it has held its slots for more than 30
-  frames (`REALLOCATION_FRAMES`); a change of face count moves it at once; a slot held 30 frames by a
-  light not seen this frame may go to another light; without room a light is unshadowed. A moved light
-  redraws its layers; a light that loses its placement leaves the ranking (S-6).
-- **Raised by.** Screen coverage changing across a power-of-two size; many casting lights.
-- **Stays triggered while.** Coverage oscillates about a size boundary: one move per 30 frames (cost only).
-- **Source.** Godot `light_storage.cpp` shadow atlas, faithful but counted in frames, not milliseconds.
-  Code: `src/stages/shadows/local/atlas.rs` (`Atlas::update`).
-- **Guard.** `lights_beyond_the_atlas_are_lit_unshadowed_and_counted` (`src/stages/shadows/local/tests.rs`).
+- **Rule.** Admit candidates for the whole pass in descending coverage order,
+  ties by light index. Count both total faces and complete six-face runs in
+  the four quadrants. Protect all admitted lights during eviction. A slot
+  size change waits more than 30 frames (`REALLOCATION_FRAMES`) and a
+  face-count change is immediate. When placement would fail, reclaim
+  absent lights' slots even inside the grace period. Search larger slots
+  in increasing size order before displacing any admitted light. Only
+  when no suitable run remains, repack in rank order, reserving room for
+  the remaining cubes. Cache validity follows the face held at each slot.
+  Lights beyond capacity leave the ranking (S-6) and maps withhold their
+  shadow-dependent light until readmitted. The same holds for eligible
+  lights culled outside the camera when a secondary view borrows its maps.
+- **Raised by.** Screen coverage crossing a power-of-two boundary, rapid
+  camera moves, fragmented cube slots and many casting lights.
+- **Stays triggered while.** Normal resize hysteresis applies outside pressure.
+  Actual overflow lasts only while the ranked faces cannot fit.
+- **Source.** Godot `light_storage.cpp` shadow atlas, with SGL's frame-based
+  grace period, pass-wide admission and pressure recovery.
+  Code: `src/stages/shadows/local/atlas.rs` (`Atlas::place`).
+- **Guard.** `pressure_reclaims_only_absent_lights`, `fragmented_slots_fit_all_admitted_faces`,
+  `spill_into_a_larger_quadrant_preserves_resident_faces`
+  (`src/stages/shadows/local/atlas/tests.rs`), `atlas_overflow_withholds_shadowed_light_and_recovers`,
+  `off_camera_shadow_requests_do_not_leak_into_reflected_hits`
+  (`src/stages/shadows/local/tests.rs`) and
+  `a_refresh_shadows_its_room_independently_of_the_camera`
+  (`src/renderer/probe_capture/refresh/tests.rs`).
 - **Status.** Rule.
 
 #### S-34 Atlas resize forgets everything
@@ -582,7 +601,7 @@ These rules redraw a cached face exactly; they cost time, not history.
   (S-29, S-30), everything of a light still moving (S-31). Its static edits are examined and their
   slots cleared, as in any frame (S-32).
 - **Raised by.** Ray-traced shadows over an opaque frame with no fog, world-space reflections,
-  blended surface, diffuse-transmitting material or live probe, and at most fifteen placed lights.
+  blended surface or diffuse-transmitting material, and at most fifteen placed lights.
 - **Stays triggered while.** Those hold (cost saved, not history lost).
 - **Source.** SGL3D's own. Code: `src/stages/shadows/local/plan.rs` (`Plan::prepare`).
 - **Guard.** `the_local_atlas_is_drawn_only_while_something_reads_it`

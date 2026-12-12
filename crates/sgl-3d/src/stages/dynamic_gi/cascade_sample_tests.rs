@@ -654,3 +654,103 @@ fn a_scroll_step_moves_no_receivers_light() {
     }
     assert!(blended >= 60, "{blended} receivers blend the two cascades");
 }
+
+/// A newly uncovered fine cell has a large outlier and a wrong view of
+/// the sky. During relocation a covered cell keeps the trusted coarse
+/// illumination. Without a coarse estimate it must stay dark, including
+/// in the feedback used by the next bounce. Once confirmed, its estimate
+/// competes with visible coarse light, and keeps its full strength when
+/// the coarse estimate is missing or occluded.
+#[test]
+fn provisional_light_waits_for_classification_without_admitting_sky() {
+    let placements = &placements()[..2];
+    let receivers: Vec<_> = [false, true]
+        .into_iter()
+        .flat_map(|moving| {
+            [false, true].map(move |probe_hit| Receiver {
+                moving,
+                probe_hit,
+                ..receiver(Vec3::new(2.5, 1., 6.), Vec3::Y)
+            })
+        })
+        .collect();
+    let provisional = Probe {
+        class: Class::Provisional,
+        ..lit(16., 1.)
+    };
+    let confirming = Probe {
+        class: Class::HalfReady,
+        ..lit(1., 1.)
+    };
+    let coarse = lit(0.25, 0.);
+    let hidden = Probe {
+        depth: 0.03125,
+        ..lit(16., 1.)
+    };
+    let warming_hidden = Probe {
+        class: Class::HalfReady,
+        ..hidden
+    };
+    for (probes, expected, sky) in [
+        ([provisional, coarse], 0.25, 0.),
+        ([provisional, UNLIT], 0., 0.),
+        ([confirming, coarse], 0.625, 0.5),
+        ([confirming, UNLIT], 1., 1.),
+        ([confirming, hidden], 1., 1.),
+        ([hidden, confirming], 1., 1.),
+        ([confirming, confirming], 1., 1.),
+        ([warming_hidden, UNLIT], 0., 0.),
+        ([warming_hidden, hidden], 0., 0.),
+        ([lit(1., 1.), coarse], 1., 1.),
+    ] {
+        let Some(samples) = sample_stack(&uniform(placements, &probes), &receivers) else {
+            return;
+        };
+        for sample in samples {
+            assert!(
+                sample.share == 1.
+                    && (sample.light - expected).abs() < 1e-5
+                    && (sample.sky - sky).abs() < 1e-5,
+                "{sample:?}: expected {expected}, sky {sky}"
+            );
+        }
+    }
+}
+
+/// At the X midpoint between two probe planes, a receiver facing up
+/// sees a left/right mirror pair with identical geometry. A half-ready
+/// bright neighbour should supply one third of the mixture with a settled
+/// dark neighbour. With no competing estimate, the same visible light
+/// should retain full intensity, including on a secondary bounce.
+#[test]
+fn a_warming_neighbour_changes_the_mix_without_dimming_an_isolated_cell() {
+    let placement = placements()[0];
+    let receivers = [false, true].map(|probe_hit| Receiver {
+        probe_hit,
+        ..receiver(Vec3::new(2.5, 1., 6.), Vec3::Y)
+    });
+    for (neighbour, expected) in [(lit(0., 0.), 1. / 3.), (UNLIT, 1.)] {
+        let layer = Cascade {
+            placement,
+            probe: &|[x, _, _]| {
+                if x < 3 {
+                    neighbour
+                } else {
+                    Probe {
+                        class: Class::HalfReady,
+                        ..lit(1., 1.)
+                    }
+                }
+            },
+        };
+        let Some(samples) = sample_stack(&[layer], &receivers) else {
+            return;
+        };
+        for sample in samples {
+            assert!(
+                (sample.light - expected).abs() < 1e-5 && (sample.sky - expected).abs() < 1e-5,
+                "{sample:?}: expected {expected} for light and sky"
+            );
+        }
+    }
+}

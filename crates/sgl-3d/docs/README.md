@@ -51,8 +51,8 @@ captures on the same renderer reuse the cached pipelines.
    ([sgl-webgpu](../../sgl-webgpu/README.md)); any device at WebGPU's default
    limits runs SGL3D.
    `Renderer::binding_tier` reports the device's binding tier: `Extended`
-   at 48 or more sampled textures per stage, else `Basic`, where dynamic GI is off
-   (`Renderer::dynamic_gi_in_effect`), so are volume paths
+   at 48 or more sampled textures per stage, else `Basic`. Both tiers run dynamic GI
+   with scene ray data (`Renderer::dynamic_gi_in_effect`). On Basic, volume paths are off
    (`Renderer::volume_paths_in_effect`), the anisotropy, clearcoat,
    iridescence, transmission, thickness, sheen and diffuse transmission maps
    give way to their factors and transmission is blended through unrefracted

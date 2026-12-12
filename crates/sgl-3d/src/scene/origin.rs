@@ -32,7 +32,6 @@ impl Scene {
         queue: &wgpu::Queue,
         to: Vec3,
     ) -> Result<(), SceneError> {
-        self.edited();
         if !to.is_finite() || !self.moves_finitely(to) {
             return Err(SceneError::InvalidOrigin);
         }
@@ -46,6 +45,7 @@ impl Scene {
             .move_origin(to, &self.models, &mut self.ray_instances);
         self.ray_instances.rebuild_statics();
         self.static_edits.move_origin(to);
+        self.gi_edits.move_origin(to);
         let decals = &self.decals;
         self.lights
             .move_origin(queue, to, &super::lights::cookie_rects(decals));

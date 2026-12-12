@@ -40,7 +40,7 @@ pub(crate) struct FrameContext<'a> {
     /// The camera history every stage continues or restarts with.
     pub history: HistoryFrame,
     /// The revision of the frame environment's atlas as this frame leaves
-    /// it: a procedural sky's changes whenever its sky stage writes it
+    /// it: a procedural sky's changes when its sky stage captures level zero
     /// (X-5); 0 otherwise.
     pub environment_revision: u64,
     /// The hardware path the frame's rays trace, if any.

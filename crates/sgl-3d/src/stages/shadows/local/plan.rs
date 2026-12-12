@@ -19,12 +19,14 @@
 //! finished frame has no reusable layer and draws every caster at once.
 use super::LocalShadowStats;
 use super::atlas::{self, Atlas, Placement};
-use super::cache::{Cache, FaceKey, MovingCaster, Shading, Slot};
+use super::cache::{Cache, FaceKey, MovingCaster, Revision, Shading, Slot};
 use super::shape::{LightView, Shape};
 use crate::content::identity::{Identity, LightId};
 use crate::content::light::Light;
 use crate::scene::static_edits::posed_bounds;
-use crate::shading::lights::{LOCAL_SHADOW_CUBE, LOCAL_SHADOW_SPOT, LocalShadowRecord};
+use crate::shading::lights::{
+    LOCAL_SHADOW_CUBE, LOCAL_SHADOW_SPOT, LocalShadowRecord, SHADOW_OPACITY_CUTOFF,
+};
 use crate::view::clusters::ViewVolume;
 use crate::view::culling::clip_intersects;
 use crate::view::draw_list::{DrawInstances, DrawList, moving_caster_draws};
@@ -56,7 +58,7 @@ pub(crate) struct ShadowFrame {
 /// What a face draws this frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Work {
-    /// Every caster, into the frame atlas: its light moved.
+    /// Every caster, for a moved light or a live probe refresh.
     Full,
     /// The static layer, then a copy of it and the moving casters.
     Layer,
@@ -78,6 +80,8 @@ pub(super) struct Face {
 }
 
 pub(super) struct Plan {
+    /// Live probes keep just the complete face, without a static layer.
+    refresh: bool,
     allocation: Atlas,
     cache: Cache,
     /// Frames prepared.
@@ -125,6 +129,7 @@ impl Plan {
     /// Nothing placed or drawn yet in an atlas of `size` texels a side.
     pub fn new(size: u32) -> Self {
         Self {
+            refresh: false,
             allocation: Atlas::new(size),
             cache: Cache::default(),
             frame: 0,
@@ -138,6 +143,14 @@ impl Plan {
             ranking: Vec::new(),
             placements: Vec::new(),
             scratch: Scratch::default(),
+        }
+    }
+
+    /// One independent atlas shared by all the renderer's live probes.
+    pub fn refresh(size: u32) -> Self {
+        Self {
+            refresh: true,
+            ..Self::new(size)
         }
     }
 
@@ -172,18 +185,23 @@ impl Plan {
         gather_candidates(
             scene,
             enabled,
-            |light, shadow| {
-                volume
-                    .reaches(light)
-                    .then(|| shadow.coverage(view, projection))
+            |id, light, shadow| {
+                if volume.reaches(light) {
+                    Some(shadow.coverage(view, projection))
+                } else {
+                    // Reflected hits can see outside this
+                    // camera's frustum. Such a light requested a shadow
+                    // but has no map to certify a clear path.
+                    self.records[id.index()] = LocalShadowRecord::UNAVAILABLE;
+                    None
+                }
             },
             &mut candidates,
         );
-        for &(id, shadow, coverage) in &candidates {
-            let Some(placement) = self
-                .allocation
-                .update(id, coverage, shadow.slots(), self.frame)
-            else {
+        self.allocate(&candidates);
+        for &(id, shadow, _) in &candidates {
+            let Some(placement) = self.allocation.placed(id) else {
+                self.records[id.index()] = LocalShadowRecord::UNAVAILABLE;
                 self.stats.unshadowed += 1;
                 continue;
             };
@@ -197,7 +215,7 @@ impl Plan {
     /// Plans `frame` of `scene` for the lights `place_lights` placed: where
     /// `draw`, the faces whose content changed and each light's shadow
     /// record; else, where nothing in the frame reads the atlas, no face and
-    /// no record, every light without a shadow, and each light's view as
+    /// no atlas placement in the records, and each light's view as
     /// the frame saw it, as a light is seen in a frame that draws it, so a
     /// light that moves while the atlas goes unread still draws everything
     /// at once when it is read again (S-31). The faces it would have drawn
@@ -275,11 +293,35 @@ impl Plan {
                 (id, shadow, placement),
                 frame,
             );
-            self.records[id.index()] = record(shadow, placement, layered);
+            self.records[id.index()] = record(shadow, placement, self.refresh || layered);
         }
         self.placements = placements;
         self.scratch.shaded = shaded;
         self.scratch.moving = moving;
+    }
+
+    /// Both kinds of capture place lights about the probe, including ones
+    /// the camera cannot see. Live captures then call `prepare` to include
+    /// moving casters, while bakes plan only the static layers below.
+    pub fn place_capture(&mut self, scene: &Scene, center: Vec3, enabled: bool) {
+        self.begin(scene);
+        self.placements.clear();
+        let mut candidates = std::mem::take(&mut self.scratch.candidates);
+        gather_candidates(
+            scene,
+            enabled,
+            |_, _, shadow| Some(shadow.capture_coverage(center)),
+            &mut candidates,
+        );
+        self.allocate(&candidates);
+        for &(id, shadow, _) in &candidates {
+            if let Some(placement) = self.allocation.placed(id) {
+                self.placements.push((id, shadow, placement));
+            } else {
+                self.records[id.index()] = LocalShadowRecord::UNAVAILABLE;
+            }
+        }
+        self.scratch.candidates = candidates;
     }
 
     /// Plans a probe capture at `center` of `scene` for `frame`: the static
@@ -295,35 +337,33 @@ impl Plan {
         frame: ShadowFrame,
         enabled: bool,
     ) {
-        self.begin(scene);
+        self.place_capture(scene, center, enabled);
+        let placements = std::mem::take(&mut self.placements);
         let mut shaded = std::mem::take(&mut self.scratch.shaded);
         shaded_statics(scene, frame.time, &mut shaded);
         let stats = self.stats;
-        let mut candidates = std::mem::take(&mut self.scratch.candidates);
-        gather_candidates(
-            scene,
-            enabled,
-            |_, shadow| Some(shadow.capture_coverage(center)),
-            &mut candidates,
-        );
-        for &(id, shadow, coverage) in &candidates {
-            if let Some(placement) =
-                self.allocation
-                    .update(id, coverage, shadow.slots(), self.frame)
-            {
-                self.place(
-                    drawn,
-                    scene,
-                    (None, &shaded),
-                    (id, shadow, placement),
-                    frame,
-                );
-                self.records[id.index()] = record(shadow, placement, true);
-            }
+        for &(id, shadow, placement) in &placements {
+            self.place(
+                drawn,
+                scene,
+                (None, &shaded),
+                (id, shadow, placement),
+                frame,
+            );
+            self.records[id.index()] = record(shadow, placement, true);
         }
+        self.placements = placements;
         self.stats = stats;
         self.scratch.shaded = shaded;
-        self.scratch.candidates = candidates;
+    }
+
+    fn allocate(&mut self, candidates: &[(LightId, LightView, f32)]) {
+        self.allocation.place(
+            candidates
+                .iter()
+                .map(|&(id, shadow, coverage)| (id, coverage, shadow.slots())),
+            self.frame,
+        );
     }
 
     /// Starts planning a frame or capture of `scene`: no faces drawn yet,
@@ -336,7 +376,11 @@ impl Plan {
         self.cache.begin(
             scene.id,
             atlas::cell_count(),
-            edits.finished(),
+            if self.refresh {
+                Revision::Edits(edits.edits())
+            } else {
+                Revision::Frames(edits.finished())
+            },
             scene.origin(),
         );
         self.allocation.retain(|id| {
@@ -345,7 +389,9 @@ impl Plan {
                 .get(id)
                 .is_ok_and(|light| LightView::new(light).is_some())
         });
-        self.mark_static_edits(scene);
+        if !self.refresh {
+            self.mark_static_edits(scene);
+        }
         self.records.clear();
         self.records
             .resize(scene.lights.capacity(), LocalShadowRecord::NONE);
@@ -479,16 +525,17 @@ impl Plan {
                     .map(|(caster, _, _)| *caster),
             );
             let held = self.cache.slot(slot);
-            let work = if moved {
+            let changed = held
+                .face
+                .as_ref()
+                .is_none_or(|(face, drawn)| *face != key || *drawn != face_moving);
+            let work = if moved || (self.refresh && changed) {
                 Work::Full
+            } else if self.refresh {
+                continue;
             } else if held.layer != Some(key) {
                 Work::Layer
-            } else if !capture
-                && held
-                    .face
-                    .as_ref()
-                    .is_none_or(|(face, drawn)| *face != key || *drawn != face_moving)
-            {
+            } else if !capture && changed {
                 Work::Moving
             } else {
                 continue;
@@ -616,7 +663,7 @@ fn shaded_statics(scene: &Scene, time: f64, shaded: &mut Vec<Shaded>) {
 fn gather_candidates(
     scene: &Scene,
     enabled: bool,
-    coverage: impl Fn(&Light, &LightView) -> Option<f32>,
+    mut coverage: impl FnMut(LightId, &Light, &LightView) -> Option<f32>,
     candidates: &mut Vec<(LightId, LightView, f32)>,
 ) {
     candidates.clear();
@@ -624,10 +671,15 @@ fn gather_candidates(
         scene
             .lights
             .on()
-            .filter(|(_, light)| enabled && light.casts_shadow && light.range > LOCAL_SHADOW_NEAR)
+            .filter(|(_, light)| {
+                enabled
+                    && light.casts_shadow
+                    && light.shadow_opacity > SHADOW_OPACITY_CUTOFF
+                    && light.range > LOCAL_SHADOW_NEAR
+            })
             .filter_map(|(id, light)| {
                 let shadow = LightView::new(light)?;
-                coverage(light, &shadow).map(|coverage| (id, shadow, coverage))
+                coverage(id, light, &shadow).map(|coverage| (id, shadow, coverage))
             }),
     );
     // Each light once: its index settles equal coverages.
@@ -693,7 +745,7 @@ mod dimension_tests {
         let mut plan = Plan::new(2048);
         for angle in [0., f32::from_bits(1), 1e-40] {
             scene.set_light(&queue, light, spot(0.4)).unwrap();
-            plan.allocation.update(light, 1., 1, plan.frame).unwrap();
+            plan.allocate(&gathered(&scene));
             assert!(plan.allocation.holds(light));
             scene.set_light(&queue, light, spot(angle)).unwrap();
             plan.begin(&scene);
@@ -716,7 +768,7 @@ mod dimension_tests {
     /// The scene's casting lights, each at coverage 1.
     fn gathered(scene: &Scene) -> Vec<(LightId, LightView, f32)> {
         let mut candidates = Vec::new();
-        gather_candidates(scene, true, |_, _| Some(1.), &mut candidates);
+        gather_candidates(scene, true, |_, _, _| Some(1.), &mut candidates);
         candidates
     }
 }
@@ -806,6 +858,7 @@ mod moving_tests {
             Some(MaterialOverride {
                 tint: [1.; 3],
                 alpha,
+                emits_into_gi: true,
                 emissive: [0.; 3],
             })
         };

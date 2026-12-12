@@ -64,11 +64,10 @@ the rest of the frame asks for exactly what it would have. Where the scene holds
 probes, the pass then runs a **planning capture** for each: a refresh's own code
 (`encode_capture`) through the primary view, with its input and settings, at the probe's
 centre now and leaving out its hidden groups, all six faces, into the same dropped encoder,
-and a request for the probe prefilter's programs. It fills capture views, a shadow-record
-copy and a face target of its own, made for the call and dropped, and changes none of what a
-refresh keeps (its staging, the refresh in flight and its latched centre, its views'
-buffers, its copy of the shadow records); the planning frame before it is the view's last
-prepared frame, as any planning pass is, whose local-light shadow records a refresh copies.
+and a request for the probe prefilter's programs. It fills capture views, a local shadow
+atlas and a face target of its own, made for the call and dropped. It changes none of
+what a refresh keeps (its staging, the refresh in flight and its latched centre, its
+views' buffers and its local shadow cache).
 A scene without live probes has none. `compile` returns the jobs queued (`CompileJob`: on
 native the game runs them on threads of its choosing; in the browser each starts the
 browser's asynchronous creation and returns; the Program compilation contract), how many

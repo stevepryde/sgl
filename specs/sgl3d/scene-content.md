@@ -96,7 +96,7 @@ every frame that deforms it ([Hardware ray tracing](../sgl3d-architecture.md#des
 A model placed in the world: an `InstanceState` , and whether it is static or moving, chosen
 when it is added; an instance of a deforming model also has its deformation, its joint
 matrices and morph weights. It may have a material override (`MaterialOverride`: a tint, an
-alpha and added emission over the materials its model draws with), its own alone ([Scene
+alpha, added emission and permission to emit into GI for the materials its model draws with), its own alone ([Scene
 records](shared-contracts.md)).
 
 - **`set_…` replaces:** Its state; its deformation (`set_instance_deformation`); its material override (`set_instance_material_override`).

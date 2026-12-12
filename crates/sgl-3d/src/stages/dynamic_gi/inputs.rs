@@ -12,18 +12,16 @@ use crate::view::frame::FrameContext;
 #[derive(Clone, Copy)]
 pub(super) struct Inputs {
     edits: u64,
-    lights: u64,
-    static_edits: u64,
+    sources: super::emitters::Emitters,
+    pub local_revision: u64,
     deformation_edits: Option<u64>,
     frame: crate::shading::uniforms::FrameUniform,
-    /// The frame's environment and its atlas's revision.
+    /// The frame's environment and its sharp capture revision.
     environment: (crate::FrameEnvironment, u64),
     max_rays: u32,
     local_lights: bool,
     /// Remaining frames of faster updates, committed with the probes.
     pub edit_frames: u32,
-    /// Consecutive scene edits without a new static or frame lighting edit.
-    pub continuing_edits: bool,
     /// Remaining frames of a change to potential occluders.
     pub geometry_frames: u32,
 }
@@ -63,7 +61,7 @@ impl DynamicGiChanges {
 }
 
 impl Inputs {
-    pub fn of(ctx: &FrameContext<'_>, max_rays: u32) -> Self {
+    pub fn of(ctx: &FrameContext<'_>, max_rays: u32, sources: super::emitters::Emitters) -> Self {
         let mut frame = ctx.values.frame;
         // The camera's cascades, which probe hits do not use, and the
         // clock, but for the phase of an opaque or masked surface whose
@@ -91,17 +89,27 @@ impl Inputs {
         }
         Self {
             edits: ctx.scene.edits,
-            lights: ctx.scene.lights.revision,
-            static_edits: ctx.scene.static_edits.edits(),
+            sources,
+            local_revision: ctx.scene.gi_edits.revision(),
             deformation_edits: ctx.hardware_rays.map(|_| ctx.scene.deformation_edits),
             frame,
             environment: (ctx.input.environment, ctx.environment_revision),
             max_rays,
             local_lights: ctx.effective.local_lights,
             edit_frames: 0,
-            continuing_edits: false,
             geometry_frames: 0,
         }
+    }
+
+    pub fn global_change(&self, committed: Option<&Self>, changes: DynamicGiChanges) -> bool {
+        let global = committed.is_none_or(|old| {
+            self.edits != old.edits || self.deformation_edits != old.deformation_edits
+        });
+        DynamicGiChanges {
+            scene_edits: global,
+            ..changes
+        }
+        .any()
     }
 
     /// Compare against the last submitted frame and advance the edit
@@ -122,7 +130,7 @@ impl Inputs {
         };
         let changes = DynamicGiChanges {
             restarted: false,
-            scene_edits: geometry || self.lights != committed.lights,
+            scene_edits: geometry || self.local_revision != committed.local_revision,
             frame: bytemuck::bytes_of(&self.frame) != bytemuck::bytes_of(&committed.frame),
             environment: self.environment != committed.environment,
             quality: self.max_rays != committed.max_rays,
@@ -132,17 +140,15 @@ impl Inputs {
         let edited_frame = changes.frame && {
             let mut previous = committed.frame;
             previous.dynamic_gi_cascades = self.frame.dynamic_gi_cascades;
+            previous.dynamic_gi_cascade_count = self.frame.dynamic_gi_cascade_count;
             bytemuck::bytes_of(&self.frame) != bytemuck::bytes_of(&previous)
         };
-        // Consecutive poses can take an emitter in and out of a probe's
-        // sparse sample set. A rebuilt wall or a change to the frame's
-        // lighting still deserves an immediate response during motion.
-        let lighting_edit = changes.environment || changes.local_lights || edited_frame;
-        self.continuing_edits = committed.geometry_frames == super::buffers::FIXED_CYCLE
-            && geometry
-            && self.static_edits == committed.static_edits
-            && !lighting_edit;
-        self.edit_frames = if changes.scene_edits || lighting_edit {
+        // A registered source can illuminate a wall beyond the probe depth range.
+        let lighting_edit = self.sources != committed.sources
+            || changes.environment
+            || changes.local_lights
+            || edited_frame;
+        self.edit_frames = if geometry || lighting_edit {
             super::buffers::FIXED_CYCLE
         } else {
             committed.edit_frames.saturating_sub(1)

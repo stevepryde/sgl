@@ -103,8 +103,10 @@ pub struct Light {
     pub fog_energy: f32,
     /// Casts a shadow, in the local-light shadow atlas, while its range
     /// reaches the camera's view and the atlas has room for it: the lights
-    /// that cover most of the screen take the room first, and the rest are
-    /// lit without a shadow. A rectangle has a point shadow from its centre
+    /// that cover most of the screen take the room first. Map receivers
+    /// keep just the unshadowed fraction (`1 - shadow_opacity`) when
+    /// the atlas is full or a secondary view sees a light outside the
+    /// camera frustum. A rectangle has a point shadow from its centre
     /// over the half-space it lights, as Godot shadows its area lights.
     pub casts_shadow: bool,
     /// How dark its shadow is, 0..=1 (Godot's `shadow_opacity`), on surfaces

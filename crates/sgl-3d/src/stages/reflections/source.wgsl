@@ -271,7 +271,7 @@ struct CompletionOutput {
    // The cascades' light the camera's lighting left here, times the
    // response it recorded, joins the beauty whole, before completion
    // occludes it with the rest.
-   deferred=source_deferred_light(world,base_normal,coat_normal,view,material,occlusion,aniso,environment_scale,source_camera);
+   deferred=source_deferred_light(world,base_normal,coat_normal,view,material,aniso,environment_scale,source_camera);
    ambient=gbuffer_deferred_ambient(stored,c.a,deferred);
    scene+=ambient.diffuse+ambient.multi;
   } else {

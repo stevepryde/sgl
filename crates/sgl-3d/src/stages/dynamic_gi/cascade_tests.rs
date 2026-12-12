@@ -253,7 +253,7 @@ fn adding_or_removing_a_cascade_keeps_the_others_probes() {
 /// The frame's budget of rays at High, which a scene's volumes share.
 const BUDGET: u32 = BUDGET_PROBES * MOST_RAYS;
 
-// Three volumes of 512 probes start together, asking for many times the
+// Three volumes of 1000 probes start together, asking for many times the
 // frame's budget. Over the frames that start them, the three together never
 // trace more than the one budget a single volume has, each frame that all
 // three are starting uses at least half of it, and each volume traces in
@@ -264,7 +264,7 @@ fn the_stacks_rays_never_pass_the_budget() {
         return;
     };
     let gpu = (&device, &queue);
-    let volumes = [2., 4., 8.].map(|spacing| about(Vec3::ZERO, spacing, 8));
+    let volumes = [2., 4., 8.].map(|spacing| about(Vec3::ZERO, spacing, 10));
     let (mut scene, input) = open_scene(&device, &queue, &volumes);
     let settings = settings(DynamicGiQuality::High);
     let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);

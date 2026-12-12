@@ -30,8 +30,8 @@ pub(super) struct Shared {
     /// Builds the mip chains of the decoded images added since it last ran.
     pub mip_chains: MipChains,
     pub deform: Deform,
-    /// The dynamic GI stage, on the Extended binding tier alone.
-    pub dynamic_gi: Option<DynamicGi>,
+    /// The dynamic GI stage, shared by every view.
+    pub dynamic_gi: DynamicGi,
     /// The device traces rays in hardware, in this form.
     pub ray_form: Option<DeviceRayForm>,
     /// SMAA's lookup tables, from the first frame a view may run SMAA
@@ -48,8 +48,7 @@ impl Shared {
     /// The resources shared by every view on this device.
     pub fn new(device: &wgpu::Device) -> Self {
         let layouts = Layouts::new(device);
-        let dynamic_gi = (layouts.lit.tier == crate::shading::bind::BindingTier::Extended)
-            .then(|| DynamicGi::new(device));
+        let dynamic_gi = DynamicGi::new(device);
         let compiler = Compiler::new(device);
         let pipelines = GeometryPipelines::new(
             device,

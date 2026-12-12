@@ -49,9 +49,7 @@ fn held_faces_never_overlap() {
             }
         }
         lights.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (id, coverage, faces) in lights {
-            atlas.update(id, coverage, faces, frame);
-        }
+        atlas.place(lights.into_iter(), frame);
         let rects = rects(&atlas);
         for (i, (light, a)) in rects.iter().enumerate() {
             assert!(a[2] <= SIZE && a[3] <= SIZE, "{light:?} {a:?}");
@@ -73,14 +71,15 @@ fn held_faces_never_overlap() {
 #[wasm_bindgen_test(unsupported = test)]
 fn a_light_moves_to_its_wanted_size_only_after_holding_its_slots() {
     let mut atlas = Atlas::new(SIZE);
-    let small = atlas.update(light(0), 0., 1, 1).unwrap();
+    atlas.place(std::iter::once((light(0), 0., 1)), 1);
+    let small = atlas.placed(light(0)).unwrap();
     assert_eq!(small.size, 64);
     for frame in 2..=1 + REALLOCATION_FRAMES {
-        assert_eq!(atlas.update(light(0), 1., 1, frame), Some(small));
+        atlas.place(std::iter::once((light(0), 1., 1)), frame);
+        assert_eq!(atlas.placed(light(0)), Some(small));
     }
-    let large = atlas
-        .update(light(0), 1., 1, 2 + REALLOCATION_FRAMES)
-        .unwrap();
+    atlas.place(std::iter::once((light(0), 1., 1)), 2 + REALLOCATION_FRAMES);
+    let large = atlas.placed(light(0)).unwrap();
     assert_eq!(large.size, 512);
 }
 
@@ -92,46 +91,103 @@ fn a_light_moves_to_its_wanted_size_only_after_holding_its_slots() {
 #[wasm_bindgen_test(unsupported = test)]
 fn a_huge_coverage_takes_the_largest_slot() {
     let mut atlas = Atlas::new(SIZE);
-    assert_eq!(atlas.update(light(0), 1e9, 1, 1).unwrap().size, 512);
+    atlas.place(std::iter::once((light(0), 1e9, 1)), 1);
+    assert_eq!(atlas.placed(light(0)).unwrap().size, 512);
 }
 
 /// Fills the 64-texel quadrant with one-slot lights 0..1024 seen at frame 1,
 /// except `stale`, last seen at frame `stale_frame`.
 fn full(stale: usize, stale_frame: u64) -> Atlas {
     let mut atlas = Atlas::new(SIZE);
-    for index in 0..1024 {
-        atlas.update(light(index), 0., 1, 1).unwrap();
-    }
+    atlas.place((0..1024).map(|i| (light(i), 0., 1)), 1);
     for frame in 2..=stale_frame {
-        atlas.update(light(stale), 0., 1, frame).unwrap();
+        atlas.place(std::iter::once((light(stale), 0., 1)), frame);
     }
     atlas
 }
 
-// Plausible defects: evicting a light seen more recently than another, a
-// light seen this frame, or a light within its first REALLOCATION_FRAMES.
-// The oracle is Godot's eviction rule: a light without room takes the slots
-// of the least recently seen light not seen this frame that has held them
-// long enough, and none when there is none.
+// An older, absent light should be evicted first. A light in the pass
+// must never lose its placement to one processed later.
 #[wasm_bindgen_test(unsupported = test)]
 fn a_full_quadrant_gives_up_the_least_recently_seen_light() {
     // Light 7 was seen more recently than every other: light 0, the first
     // of the least recently seen, loses its slot to light 2000.
     let mut atlas = full(7, 5);
     let frame = 2 + REALLOCATION_FRAMES;
-    let taken = atlas.update(light(2000), 0., 1, frame).unwrap();
+    atlas.place(std::iter::once((light(2000), 0., 1)), frame);
+    let taken = atlas.placed(light(2000)).unwrap();
     assert_eq!(taken.origin(0), [2048, 2048]);
     assert!(!atlas.owners.contains_key(&light(0)));
     assert!(atlas.owners.contains_key(&light(7)));
-    // Lights within their first REALLOCATION_FRAMES keep their slots.
-    let mut atlas = full(7, 5);
-    assert_eq!(atlas.update(light(2000), 0., 1, REALLOCATION_FRAMES), None);
-    // So do lights seen this frame.
-    let mut atlas = full(7, 5);
-    for index in 0..1024 {
-        atlas.update(light(index), 0., 1, frame).unwrap();
+}
+
+// Touching the new light first used to leave it unshadowed while an
+// absent owner waited out its grace period. Simply lifting that period
+// would take the first slot from a light still needed later in the pass.
+#[wasm_bindgen_test(unsupported = test)]
+fn pressure_reclaims_only_absent_lights() {
+    let mut atlas = full(7, 1);
+    let kept = atlas.placed(light(0)).unwrap();
+    let absent = atlas.placed(light(7)).unwrap();
+    let candidates = std::iter::once(2000)
+        .chain((0..1024).filter(|&i| i != 7))
+        .map(|i| (light(i), 0., 1));
+    atlas.place(candidates, 2);
+    assert_eq!(atlas.placed(light(0)), Some(kept));
+    assert_eq!(atlas.placed(light(2000)), Some(absent));
+    assert!(atlas.placed(light(7)).is_none());
+}
+
+// Introducing a slightly higher-ranked cube used to shift all 170
+// resident cubes by six faces. Every cached face would have been redrawn
+// even though a complete, larger run was available in the next quadrant.
+#[wasm_bindgen_test(unsupported = test)]
+fn spill_into_a_larger_quadrant_preserves_resident_faces() {
+    let mut atlas = Atlas::new(SIZE);
+    let resident = (0..170).map(|i| (light(i), 0.01, 6));
+    atlas.place(resident.clone(), 1);
+    let previous = rects(&atlas);
+    let newcomer = light(170);
+    atlas.place(std::iter::once((newcomer, 0.02, 6)).chain(resident), 2);
+    let spill = atlas.placed(newcomer).unwrap();
+    assert!(spill.size > atlas.placed(light(0)).unwrap().size);
+    let current = rects(&atlas);
+    for face in previous {
+        assert!(current.contains(&face), "displaced {face:?}");
     }
-    assert_eq!(atlas.update(light(2000), 0., 1, frame), None);
+}
+
+// With 224 six-face lights and 16 spots, an exact packing exists: each
+// quadrant holds four single faces alongside its cube runs. If a group of
+// spots splits a run, one cube disappears despite six free faces.
+#[wasm_bindgen_test(unsupported = test)]
+fn fragmented_slots_fit_all_admitted_faces() {
+    let mut atlas = Atlas::new(SIZE);
+    let candidates = (0..240).map(|i| (light(i), 0., if i < 16 { 1 } else { 6 }));
+    atlas.place(candidates.clone(), 1);
+    // Every 64 × 64 tile of the physical texture belongs to exactly
+    // one face in a full pack, independently of the allocator's bookkeeping.
+    let mut covered = [[false; 64]; 64];
+    for (id, _, count) in candidates.clone() {
+        let place = atlas.placed(id).unwrap();
+        let width = place.size as usize / 64;
+        for face in 0..count {
+            let [x, y] = place.origin(face).map(|v| v as usize / 64);
+            for row in &mut covered[y..y + width] {
+                for tile in &mut row[x..x + width] {
+                    assert!(!*tile, "overlap at {id:?} face {face}");
+                    *tile = true;
+                }
+            }
+        }
+    }
+    assert!(covered.iter().flatten().all(|tile| *tile));
+    let previous = atlas.owners.clone();
+    atlas.place(candidates, 2);
+    assert_eq!(
+        atlas.owners, previous,
+        "a full stationary pass must reuse its faces"
+    );
 }
 
 // Plausible defects: a cube's faces spread over two quadrants, or placed
@@ -140,7 +196,8 @@ fn a_full_quadrant_gives_up_the_least_recently_seen_light() {
 #[wasm_bindgen_test(unsupported = test)]
 fn a_cube_takes_six_consecutive_slots_of_one_quadrant() {
     let mut atlas = Atlas::new(SIZE);
-    let cube = atlas.update(light(0), 10., 6, 1).unwrap();
+    atlas.place(std::iter::once((light(0), 10., 6)), 1);
+    let cube = atlas.placed(light(0)).unwrap();
     assert_eq!(cube.size, 512);
     let quadrants: Vec<_> = (0..6)
         .map(|face| cube.origin(face).map(|texel| texel / (SIZE / 2)))
@@ -157,16 +214,19 @@ fn a_cube_takes_six_consecutive_slots_of_one_quadrant() {
 #[wasm_bindgen_test(unsupported = test)]
 fn removed_lights_are_forgotten() {
     let mut atlas = Atlas::new(SIZE);
-    // Cubes fill the 64-texel quadrant, all seen every frame.
-    let resident: Vec<_> = (0..170).map(light).collect();
+    // Fill every cube run and alternate admitting and rejecting the new light.
+    let resident: Vec<_> = (0..224).map(light).collect();
     let mut churned = Vec::new();
     for frame in 1..200 {
-        for &id in &resident {
-            atlas.update(id, 0., 6, frame);
-        }
-        // Each frame a new light, which finds no room, replaces the last.
         let id = LightId::issue(1000, 1000 + frame);
-        assert_eq!(atlas.update(id, 0., 6, frame), None);
+        let priority = frame % 2 == 0;
+        let candidates = std::iter::once(id)
+            .filter(|_| priority)
+            .chain(resident.iter().copied())
+            .chain(std::iter::once(id).filter(|_| !priority))
+            .map(|id| (id, 0., 6));
+        atlas.place(candidates, frame);
+        assert_eq!(atlas.placed(id).is_some(), priority);
         churned.push(id);
         atlas.retain(|light| resident.contains(&light) || light == id);
     }
@@ -197,11 +257,14 @@ fn evicting_a_placed_light_allocates_nothing_once_warm() {
         let shown = |id: LightId| {
             (lights.iter().position(|&l| l == id).unwrap() as u64 + frame).is_multiple_of(2)
         };
-        for &id in &lights {
-            if shown(id) {
-                assert!(atlas.update(id, 0.5, 6, frame).is_some());
-            }
-        }
+        atlas.place(
+            lights
+                .iter()
+                .copied()
+                .filter(|&id| shown(id))
+                .map(|id| (id, 0.5, 6)),
+            frame,
+        );
         atlas.retain(shown);
     };
     for index in 1..4 {

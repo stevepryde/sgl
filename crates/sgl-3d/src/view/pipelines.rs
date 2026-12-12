@@ -13,10 +13,8 @@
 //! (`shading::CONTACT_SHADOW`) and binds the contact mask there instead;
 //! every other pass composes the one that leaves the maps alone
 //! (`shading::CONTACT_SHADOW_NONE`). Every program
-//! composes the lit and material-map providers of the device's binding tier
-//! (`shading::lit_provider`, `shading::material_provider`), and every
-//! pipeline layout takes group 0's and group 2's layouts of that tier, fixed
-//! for the device, so no key holds it.
+//! composes the device tier's material-map provider. Lit group 0 is
+//! shared by both tiers. No pipeline key holds the tier.
 use crate::Scene;
 use crate::content::identity::ShaderId;
 use crate::shading::bind::{BindingTier, LitLayout};

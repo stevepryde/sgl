@@ -178,6 +178,56 @@ fn with_every_light_off_the_sky_view_table_and_the_backdrop_are_black() {
     );
 }
 
+// A live probe must not sample an uninitialized atlas or the previous
+// sky when preparation stopped for missing jobs. A planning pass cannot
+// publish a sky even when its jobs finish. Only a finished frame can.
+#[test]
+fn probe_readiness_waits_for_pipelines_and_a_finished_sky() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let compiler = crate::view::compile::Compiler::new(&device);
+    let mut sky = Sky::default();
+    let eye = Vec3::new(0., 2., 0.);
+    let first = sky_input(SkyLook::default(), eye, 0.5);
+    let changed = FrameInput {
+        camera_cut: true,
+        ..sky_input(SkyLook::default(), eye, 0.2)
+    };
+    for (input, aerial) in [(&first, false), (&changed, true)] {
+        // First the sky pipeline is absent. Later the sky exists but a
+        // newly requested aerial pipeline prevents updating its tables.
+        let (jobs, _) = compiler.plan(|| sky.prepare((&device, &compiler), input, eye, aerial));
+        assert!(
+            !jobs.is_empty(),
+            "the planning pass must be missing a pipeline"
+        );
+        sky.settle(false);
+        assert!(sky.environment_pending(), "a pipeline is missing");
+        for job in jobs {
+            job.run();
+        }
+        sky.prepare((&device, &compiler), input, eye, aerial);
+        sky.settle(false);
+        assert!(sky.environment_pending(), "the new sky was never submitted");
+
+        sky.prepare((&device, &compiler), input, eye, aerial);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        sky.encode_planned((&queue, &mut encoder), None);
+        queue.submit([encoder.finish()]);
+        assert!(sky.environment_pending(), "the sky frame is unfinished");
+        sky.settle(true);
+        assert!(!sky.environment_pending(), "the full cycle finished");
+    }
+    sky.prepare(
+        (&device, &compiler),
+        &FrameInput::new(camera(eye)),
+        eye,
+        false,
+    );
+    assert!(!sky.environment_pending(), "no sky to wait for");
+}
+
 // Plausible defects: tables computed every frame (the cost the stage exists
 // to avoid), a changed input that leaves a stale table, the sky view not
 // following the lights or the camera's height, the medium's tables not

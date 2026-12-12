@@ -1,9 +1,8 @@
 //! A tracing stage's programs for the paths a frame's rays take (the
 //! architecture's Hardware ray tracing, *Bindings and composition*): its
 //! shader composed with the portable function set, or with the query
-//! module of the hardware form in effect (`shading::ray_trace_root`), and
-//! with the lit provider of the device's binding tier
-//! (`shading::lit_provider`), each with its pipeline layout and its group 3, the stage's own bindings and,
+//! module of the hardware form in effect (shading::ray_trace_root).
+//! Each has its pipeline layout and group 3, the stage's own bindings and,
 //! on the hardware path, the scene's TLAS at the one entry
 //! `shading::bind::tlas_entry` declares. A path's program is made when a
 //! frame first takes it. The candidate form's programs and pipelines are
@@ -11,7 +10,7 @@
 //! baseline form for good (`DeviceRayForm`).
 use super::cached_group::CachedGroup;
 use super::frame::HardwareRays;
-use crate::shading::bind::{BindingTier, LitLayout};
+use crate::shading::bind::LitLayout;
 use crate::shading::{self, Module, RayQueryForm};
 use crate::view::compile::{Compiled, Compiler, Creation, Creator, SharedModule};
 use std::collections::HashMap;
@@ -82,8 +81,6 @@ pub(crate) type TracePipelines<K, P = wgpu::ComputePipeline> =
 pub(crate) struct TracePaths {
     label: &'static str,
     root: &'static Module,
-    /// The device's binding tier, whose lit provider each program composes.
-    tier: BindingTier,
     /// The stage's group 3 bindings.
     entries: Vec<wgpu::BindGroupLayoutEntry>,
     /// Its groups 0 and 1: the lit layout and the scene's.
@@ -127,8 +124,7 @@ impl TracePaths {
     }
 
     /// The programs of the stage whose shader's root is `root`, which binds
-    /// `lit` at group 0, `scene` at group 1 and `entries` at group 3, and
-    /// composes the lit provider of `lit`'s binding tier.
+    /// `lit` at group 0, `scene` at group 1 and `entries` at group 3.
     pub fn new(
         label: &'static str,
         root: &'static Module,
@@ -139,7 +135,6 @@ impl TracePaths {
         Self {
             label,
             root,
-            tier: lit.tier,
             entries: entries.to_vec(),
             layouts: [lit.layout.clone(), scene.clone()],
             paths: Vec::new(),
@@ -166,13 +161,9 @@ impl TracePaths {
                     bind_group_layouts: &[Some(lit), Some(scene), None, Some(&group)],
                     immediate_size: 0,
                 });
-                let (root, tier) = (self.root, self.tier);
+                let root = self.root;
                 let shader = SharedModule::new(self.label, move || {
-                    shading::compose(&[
-                        root,
-                        shading::ray_trace_root(form),
-                        shading::lit_provider(tier),
-                    ])
+                    shading::compose(&[root, shading::ray_trace_root(form)])
                 });
                 self.paths.push((
                     form,
@@ -315,7 +306,8 @@ impl TracePaths {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::{BindingTier, DeviceRayForm, TracePaths};
+    use super::{DeviceRayForm, TracePaths};
+    use crate::shading::bind::BindingTier;
     use crate::shading::{Module, RayQueryForm};
     use crate::test_support;
     use crate::view::compile::{Compiled, Compiler, Creator};

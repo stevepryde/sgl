@@ -99,6 +99,14 @@ pub(super) struct Slot {
     pub face: Option<(FaceKey, Vec<MovingCaster>)>,
 }
 
+/// A camera examines static edit bounds every frame. A refresh may skip
+/// any number of frames, including one that retired edits it never saw.
+#[derive(Clone, Copy)]
+pub(super) enum Revision {
+    Frames(u64),
+    Edits(u64),
+}
+
 /// The atlas's slots and shadowed lights as of the last finished frame, and
 /// what the frame being rendered changes.
 #[derive(Default)]
@@ -106,9 +114,8 @@ pub(super) struct Cache {
     slots: Vec<Slot>,
     /// Each shadowed light's view in the last finished frame.
     lights: HashMap<LightId, LightView>,
-    /// The scene's finished frames when the last finished frame examined its
-    /// static edits.
-    examined: Option<u64>,
+    /// The last submission's static edit revision.
+    examined: Option<Revision>,
     /// The scene the slots show.
     scene: Option<u64>,
     /// The scene's render origin what the slots and lights record is in.
@@ -124,17 +131,17 @@ pub(super) struct Cache {
 struct Pending {
     slots: Vec<(usize, Slot)>,
     lights: HashMap<LightId, LightView>,
-    examined: Option<u64>,
+    examined: Option<Revision>,
 }
 
 impl Cache {
     /// Starts a frame of scene `scene` with `slots` slots, whose static
-    /// edits have `finished` frames behind them, at render origin `origin`:
+    /// edits are at `revision`, at render origin `origin`:
     /// the previous frame's changes are dropped unless it finished,
     /// everything is stale for another scene or when a finished frame's
     /// edits went unexamined, and what is kept is translated into the
     /// origin's render frame.
-    pub fn begin(&mut self, scene: u64, slots: usize, finished: u64, origin: DVec3) {
+    pub fn begin(&mut self, scene: u64, slots: usize, revision: Revision, origin: DVec3) {
         // Emptied in place, so its lists keep their room (AR-14).
         for (_, content) in self.pending.slots.drain(..) {
             if let Some((_, mut casters)) = content.face {
@@ -143,13 +150,21 @@ impl Cache {
             }
         }
         self.pending.lights.clear();
-        self.pending.examined = Some(finished);
+        self.pending.examined = Some(revision);
         let current = self.scene == Some(scene)
-            && self
-                .examined
-                .is_some_and(|examined| examined + 1 >= finished);
+            && match (self.examined, revision) {
+                (Some(Revision::Frames(previous)), Revision::Frames(now)) => previous + 1 >= now,
+                (Some(Revision::Edits(previous)), Revision::Edits(now)) => previous == now,
+                _ => false,
+            };
         if !current || self.slots.len() != slots {
-            self.slots = vec![Slot::default(); slots];
+            for slot in self.slots.drain(..) {
+                if let Some((_, mut casters)) = slot.face {
+                    casters.clear();
+                    self.spare.push(casters);
+                }
+            }
+            self.slots.resize_with(slots, Slot::default);
             self.lights.clear();
         } else if origin != self.origin {
             self.move_origin((origin - self.origin).as_vec3());

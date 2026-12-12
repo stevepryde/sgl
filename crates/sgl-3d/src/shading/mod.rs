@@ -43,9 +43,7 @@ pub(crate) mod pmrem_filter;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod probe_hit_light_tests;
 pub(crate) mod tiers;
-pub(crate) use tiers::{
-    lit_provider, material_provider, occlusion_specular_provider, transmission_provider,
-};
+pub(crate) use tiers::{material_provider, occlusion_specular_provider, transmission_provider};
 // Wired into the ray source and its readers with #135's prepared models.
 pub(crate) mod map_uvs;
 pub(crate) mod packed_vertex;
@@ -638,7 +636,7 @@ pub(crate) static VERTEX_PULL: Module = Module {
 };
 
 /// The lit shading library with scene ray queries, for compute fixtures on
-/// a device of the Extended binding tier: group 0 is the lit layout, group
+/// either binding tier: group 0 is the lit layout, group
 /// 1 the scene's object records and ray buffers. A fixture appends its entry
 /// point and its own bindings at group 3.
 #[cfg(test)]
@@ -649,6 +647,5 @@ pub(crate) fn lit_compute_library() -> String {
         &SHADOW_MASK_NONE,
         &CONTACT_SHADOW_NONE,
         &SCENE_RAYS_PORTABLE,
-        &tiers::LIT_EXTENDED,
     ])
 }

@@ -12,6 +12,7 @@ use super::buffers::{Convergence, VolumeUniform};
 use super::pipelines::UPDATE;
 use super::volume::{Layouts, texture};
 use crate::settings::DynamicGiQuality;
+use crate::shading::dynamic_gi::VARIANCE_WORDS;
 /// The most rays a probe traces at High, which these blends take.
 const MOST_RAYS: u32 = match DynamicGiQuality::High.rays() {
     Some(rays) => rays,
@@ -56,9 +57,11 @@ const MISS: f32 = -1.;
 #[derive(Clone, Copy)]
 struct State {
     blended: bool,
+    cursor: u32,
     backfaces: f32,
     fixed_backfaces: u32,
     fixed_nearby: u32,
+    confirmed: u32,
     fixed_frames: u32,
     surfaced: bool,
     fixed_rest: u32,
@@ -68,32 +71,28 @@ impl State {
     fn pack(self) -> [u32; 4] {
         let counts = self.fixed_backfaces
             | (self.fixed_nearby << 8)
+            | (self.confirmed << 13)
             | (self.fixed_frames << 16)
             | (u32::from(self.surfaced) << 24)
             | (self.fixed_rest << 25);
         [
             0,
-            // Blended fixtures represent settled history past warm-up.
-            half2(
-                0.,
-                if self.blended {
-                    1. + shading::dynamic_gi::PHASES as f32
-                } else {
-                    0.
-                },
-            ),
-            self.backfaces.to_bits(),
+            ((u32::from(self.blended) * (1 + self.cursor)) << 16)
+                | (((self.backfaces * 1024.).round() as u32) << 20),
+            0,
             counts,
         ]
     }
 
     fn unpack(words: &[u32]) -> Self {
         Self {
-            blended: words[1] >> 16 != 0,
-            backfaces: f32::from_bits(words[2]),
+            blended: (words[1] >> 16) & 15 != 0,
+            cursor: ((words[1] >> 16) & 15).saturating_sub(1),
+            backfaces: (words[1] >> 20) as f32 / 1024.,
             fixed_backfaces: words[3] & 0xff,
-            fixed_nearby: (words[3] >> 8) & 0xff,
-            fixed_frames: (words[3] >> 16) & 0xff,
+            fixed_nearby: (words[3] >> 8) & 0x1f,
+            confirmed: (words[3] >> 13) & 7,
+            fixed_frames: (words[3] >> 16) & 7,
             surfaced: (words[3] >> 24) & 1 != 0,
             fixed_rest: (words[3] >> 25) & 0xf,
         }
@@ -103,9 +102,11 @@ impl State {
     fn fresh() -> Self {
         Self {
             blended: false,
+            cursor: shading::dynamic_gi::VISIBILITY_WARMUP,
             backfaces: 0.,
             fixed_backfaces: 0,
             fixed_nearby: 0,
+            confirmed: 0,
             fixed_frames: 0,
             surfaced: false,
             fixed_rest: 0,
@@ -122,7 +123,7 @@ struct Probe {
     rays: Vec<[u32; 4]>,
     ray_count: u32,
     old_depth: u32,
-    old_variance: [u32; 6],
+    old_variance: [u32; VARIANCE_WORDS],
     state: State,
 }
 
@@ -130,7 +131,7 @@ struct Probe {
 struct Turn {
     /// Its depth moments' history, a word a texel.
     depths: Vec<u32>,
-    /// Its irradiance estimators, six words a texel.
+    /// Its irradiance estimators, eight words a texel.
     variance: Vec<u32>,
     /// Its state.
     state: State,
@@ -155,21 +156,22 @@ impl Turn {
     }
 
     /// The probe's data texel, under its depth map and its irradiance map:
-    /// its offset in half spacings, and 1 where it lights every receiver,
-    /// 0.5 moving ones alone and 0 none.
+    /// offset in half spacings and class with readiness. Provisional
+    /// surfaced probes start at 0.75, dormant ones at 0.25.
     fn data(&self) -> [f32; 4] {
         std::array::from_fn(|channel| self.value(0, 26, channel))
     }
 
     /// Half of word `word` of the irradiance texel `texel`'s estimator.
     fn estimator(&self, texel: usize, word: usize, high: bool) -> f32 {
-        let bits = self.variance[texel * 6 + word] >> if high { 16 } else { 0 };
+        let bits = self.variance[texel * VARIANCE_WORDS + word] >> if high { 16 } else { 0 };
         test_support::half(&(bits as u16).to_le_bytes())
     }
 }
 
 /// The production blends' pipelines.
 struct Blends {
+    emitters: u32,
     edit_frames: u32,
     layouts: Layouts,
     irradiance: wgpu::ComputePipeline,
@@ -199,6 +201,7 @@ impl Blends {
             })
         };
         Self {
+            emitters: 0,
             edit_frames: 0,
             irradiance: pipeline("update_irradiance"),
             depth: pipeline("update_depth"),
@@ -213,7 +216,7 @@ impl Blends {
             .old_variance
             .into_iter()
             .cycle()
-            .take(6 * 6 * 6)
+            .take(6 * 6 * VARIANCE_WORDS)
             .collect();
         self.turn_with_history(
             device,
@@ -269,7 +272,11 @@ impl Blends {
             )
             .create_view(&Default::default());
         let uniform = VolumeUniform {
+            // Model a probe entering an existing lattice, not synchronous
+            // initialization of the entire volume on frame zero.
+            frame: 1,
             edit_frames: self.edit_frames,
+            emitter_info: [self.emitters, 0, 0, 0],
             max_distance: 1.5,
             spacing: [1.; 3],
             max_rays: ray_count.max(MOST_RAYS),
@@ -290,12 +297,7 @@ impl Blends {
         allocation[(super::buffers::ALLOCATION_TRACED / 4) as usize] = 1;
         let allocation = storage(bytemuck::cast_slice(&allocation));
         let convergence = storage(&[0; std::mem::size_of::<Convergence>()]);
-        let mut history = old_depths.to_vec();
-        history.resize(
-            16 * 16 + crate::shading::dynamic_gi::PHASE_WORDS as usize,
-            0,
-        );
-        let depths = storage(bytemuck::cast_slice(&history));
+        let depths = storage(bytemuck::cast_slice(old_depths));
         let variance = storage(bytemuck::cast_slice(old_variance));
         let states = storage(bytemuck::cast_slice(&state.pack()));
         let output = texture(
@@ -347,7 +349,7 @@ fn turn(
     queue: &wgpu::Queue,
     ray: [u32; 4],
     old_depth: u32,
-    old_variance: [u32; 6],
+    old_variance: [u32; VARIANCE_WORDS],
     blended: bool,
 ) -> Turn {
     let probe = Probe {
@@ -357,6 +359,7 @@ fn turn(
         old_variance,
         state: State {
             blended,
+            confirmed: if blended { 4 } else { 0 },
             fixed_rest: 1,
             ..State::fresh()
         },
@@ -374,51 +377,207 @@ fn a_single_bright_hit_does_not_get_a_panels_edit_response() {
     };
     let mut blends = Blends::new(&device);
     blends.edit_frames = 1;
-    let mut history = vec![half2(1., 1.); 16 * 16];
-    // A complete cycle of prior observations of black.
-    let phases = shading::dynamic_gi::PHASES;
-    for _ in 0..36 * phases {
-        history.extend([0, half2(0., phases as f32)]);
-    }
-    let variance = [0, 0, 0, 0, half2(0., 1.), 0].repeat(36);
-    let response = |hits: u32| {
-        let rays: Vec<_> = (0..32)
-            .map(|i| {
-                ray(
-                    [0., 0., 1.],
-                    0.5,
-                    if i < hits { 32. / hits as f32 } else { 0. },
-                    false,
-                )
-            })
-            .collect();
+    let history = [half2(1., 1.); 16 * 16];
+    let response = |rays: &[[u32; 4]], observations| {
+        let variance = estimate(0., observations, 0.).repeat(36);
         let turn = blends.turn_with_history(
             &device,
             &queue,
-            &rays,
-            32,
+            rays,
+            rays.len() as u32,
             &history,
             &variance,
             State {
                 blended: true,
+                confirmed: 4,
                 fixed_rest: 1,
                 ..State::fresh()
             },
         );
         turn.value(3, 21, 0)
     };
-    let (single, panel) = (response(1), response(32));
+    let mut spike = vec![ray([0., 0., 1.], 0.5, 0., false); 32];
+    spike[0] = ray([0., 0., 1.], 0.5, 32., false);
+    // Both batches estimate the same radiance from one hot ray. After
+    // a recent edit the shorter grant must still carry less evidence.
+    let mut sparse = spike[..8].to_vec();
+    sparse[0] = ray([0., 0., 1.], 0.5, 8., false);
+    let short = response(&sparse, 1.);
+    let full = response(&spike, 1.);
+    assert!(short > 0. && short < full, "short {short}, full {full}");
+    let single = response(&spike, 64.);
+    let panel = response(&[ray([0., 0., 1.], 0.5, 1., false); 32], 64.);
+    // One near-normal return among many nearly grazing dark returns.
+    // Treating their cosines and radiance as independent overstates the
+    // evidence of a change. Exercise both early and settled light.
+    let mut grazing = vec![ray([0.95, 0., 0.31225], 0.5, 0., false); 80];
+    grazing.push(ray([0., 0., 1.], 0.5, 7., false));
+    for observations in [1., 64.] {
+        let outlier = response(&grazing, observations);
+        assert!(
+            outlier > 0. && outlier < 0.1 * panel,
+            "grazing {outlier}, panel {panel}"
+        );
+    }
     assert!(
         single > 0. && single < 0.1 * panel && panel > 0.1,
         "isolated {single}, panel {panel}"
     );
 }
 
+/// A steady, low-contrast increase in a noisy room can be less than
+/// half an atlas step per turn. It must still reach the receiver. On a
+/// blackout, yesterday's wide distribution cannot keep the room glowing.
+#[test]
+fn sub_texel_changes_accumulate_and_repeated_darkness_extinguishes_a_noisy_light() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut blends = Blends::new(&device);
+    for (light, deviation, turns, edit_frames) in [
+        (1.0625, 1., 6, 0),
+        (0., 8., 3, 1),
+        (0., 8., 3, 0),
+        (4., 1., 1, 0),
+    ] {
+        let mut state = State {
+            blended: true,
+            confirmed: 4,
+            fixed_rest: 7,
+            ..State::fresh()
+        };
+        let mut variance = estimate(1., 256., deviation).repeat(36);
+        let mut depths = vec![half2(1., 1.); 16 * 16];
+        blends.edit_frames = edit_frames;
+        let rays: [_; 32] = std::array::from_fn(|i| {
+            let direction = if light == 0. {
+                fibonacci(i, 32)
+            } else {
+                [0., 0., 1.]
+            };
+            ray(direction, 0.5, light, false)
+        });
+        let mut wall = 1.;
+        for _ in 0..turns {
+            let turn =
+                blends.turn_with_history(&device, &queue, &rays, 32, &depths, &variance, state);
+            wall = turn.value(3, 21, 0);
+            variance = turn.variance;
+            depths = turn.depths;
+            state = turn.state;
+        }
+        if light == 4. {
+            // A distant indirect pulse has no edit flag. The first turn
+            // must leave enough evidence to leave maintenance cadence.
+            let at = (2 * 6 + 2) * VARIANCE_WORDS + 5;
+            let inconsistency = test_support::half(&variance[at].to_le_bytes()[..2]);
+            assert!(
+                inconsistency > 0.2,
+                "unexpected change stayed at maintenance cadence: {inconsistency}"
+            );
+        } else if light > 0. {
+            assert!(
+                wall > 1. && wall <= light,
+                "sub-texel rise was lost: {wall}"
+            );
+        } else {
+            assert!(
+                wall < 0.05,
+                "blackout with edit_frames={edit_frames} left {wall}"
+            );
+        }
+    }
+}
+
+/// Neither a missing hemisphere nor sparse samples after it are a lighting
+/// change. Reuse the GPU's history and the receiver-facing atlas, including
+/// after an observation gap. A two-turn restart would jump to 0.25 here.
+#[test]
+fn backface_gaps_preserve_a_converged_estimate_across_sparse_turns() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let blends = Blends::new(&device);
+    let mut state = State {
+        blended: true,
+        confirmed: 4,
+        fixed_rest: 7,
+        ..State::fresh()
+    };
+    let mut depths = vec![half2(1., 1.); 16 * 16];
+    // Four rays per earlier observation. The next grant of eight cannot
+    // retroactively reduce the uncertainty of those four-ray turns.
+    let mut variance = estimate(0.2, 128., 0.).repeat(36);
+    for (count, light, backface) in [(4, 0., true), (4, 0.05, false), (8, 0.45, false)] {
+        let rays = vec![ray([0., 0., 1.], 1., light, backface); count];
+        let turn = blends.turn_with_history(
+            &device,
+            &queue,
+            &rays,
+            count as u32,
+            &depths,
+            &variance,
+            state,
+        );
+        let actual = turn.value(3, 21, 0);
+        // Same 2% settled-wall excursion budget as the emitter scenario.
+        assert!(
+            (actual - 0.2).abs() <= 0.004,
+            "input {light}, wall {actual}"
+        );
+        state = turn.state;
+        depths = turn.depths;
+        variance = turn.variance;
+    }
+}
+
+// A steady four-ray grant (fast mean variance multiplier 1/76).
+fn estimate(mean: f32, observations: f32, deviation: f32) -> [u32; VARIANCE_WORDS] {
+    [
+        mean.to_bits(),
+        mean.to_bits(),
+        mean.to_bits(),
+        half2(mean, mean),
+        half2(mean, observations),
+        0,
+        half2(deviation, deviation),
+        half2(deviation, 1. / 76.),
+    ]
+}
+
 /// Every irradiance texel's estimator before the turn: 1 throughout, the
 /// inconsistency too, and a sky visibility of 0.25 in the spare half.
-fn old_variance() -> [u32; 6] {
-    let ones = half2(1., 1.);
-    [ones, ones, ones, ones, ones, half2(1., 0.25)]
+fn old_variance() -> [u32; VARIANCE_WORDS] {
+    let mut words = estimate(1., 1., 1.);
+    words[5] = half2(1., 0.25);
+    words
+}
+
+#[test]
+fn panel_samples_do_not_erase_an_unobserved_hemisphere() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut blends = Blends::new(&device);
+    blends.emitters = 1;
+    // Four sphere rays and four directed rays, all facing +Z. The last
+    // observation of -Z is still valid. Treating the panel allocation as
+    // an observation of that hemisphere would incorporate a black sample.
+    let probe = Probe {
+        rays: vec![ray([0., 0., 1.], 0.5, 2., false); 8],
+        ray_count: 8,
+        old_depth: half2(1., 1.),
+        old_variance: old_variance(),
+        state: State {
+            blended: true,
+            confirmed: 4,
+            fixed_rest: 1,
+            ..State::fresh()
+        },
+    };
+    let result = blends.turn(&device, &queue, &probe);
+    assert_eq!(&result.variance[..VARIANCE_WORDS], &probe.old_variance);
+    assert!(result.value(3, 21, 0) > 1.);
 }
 
 #[test]
@@ -446,7 +605,7 @@ fn four_ray_updates_keep_unobserved_depth_and_irradiance_history() {
             );
         }
         for index in [0, 5, 30, 35] {
-            let words = &variance[index * 6..(index + 1) * 6];
+            let words = &variance[index * VARIANCE_WORDS..(index + 1) * VARIANCE_WORDS];
             if blended {
                 assert_eq!(
                     words, old_variance,
@@ -490,7 +649,7 @@ fn four_ray_updates_keep_unobserved_depth_and_irradiance_history() {
         // visibility toward the fresh probe's hits is 0, and a blended
         // probe's falls from 0.25 at the depth maps' rate, 0.02 a turn.
         assert_ne!(depths[7 * 16 + 7], old_depth);
-        let central = (2 * 6 + 2) * 6;
+        let central = (2 * 6 + 2) * VARIANCE_WORDS;
         assert_ne!(variance[central], old_variance[0]);
         let sky = test_support::half(&(variance[central + 5] >> 16).to_le_bytes()[..2]);
         let expected = if blended { 0.25 * 0.98 } else { 0. };
@@ -511,7 +670,7 @@ fn four_ray_updates_keep_unobserved_depth_and_irradiance_history() {
 /// distance (a hit nearer than a half float's least value is stored as 0)
 /// is a hit to every rule: the depth map holds the surface at the probe,
 /// not the longest ray's distance; the sky visibility holds none; the probe
-/// has a surface in its cell, so it lights every receiver (G-9); and the
+/// has a surface in its cell, so it provisionally covers static receivers (G-9); and the
 /// relocation moves it back along the rays (G-8).
 #[test]
 fn a_ray_that_meets_a_surface_at_no_distance_is_a_hit_to_every_rule() {
@@ -529,21 +688,21 @@ fn a_ray_that_meets_a_surface_at_no_distance_is_a_hit_to_every_rule() {
         "the depth moments toward the surface"
     );
     // The irradiance texel about +Z sees no sky.
-    let central = (2 * 6 + 2) * 6;
+    let central = (2 * 6 + 2) * VARIANCE_WORDS;
     assert_eq!(
         turn.variance[central + 5] >> 16,
         u32::from(test_support::to_half(0.)),
         "the sky visibility toward the surface"
     );
     // The probe's data texel, under its depth map and its irradiance map:
-    // its offset in half spacings, and 1 where it lights every receiver
-    // (0.5 where no front face lies in its cell).
+    // its offset in half spacings and provisional surface class. A
+    // first-turn estimate must not yet contribute to incident light.
     let [_, _, offset, lights] = turn
         .texel(0, 26)
         .map(|half| test_support::half(&half.to_le_bytes()));
     assert_eq!(
-        lights, 1.,
-        "a front face in the probe's cell makes it light static receivers"
+        lights, 0.75,
+        "a front face in the probe's cell covers static receivers pending classification"
     );
     // Each of the four rays pushes the probe back by the 0.15 it keeps
     // from surfaces (a tenth of the longest ray), the first turn takes
@@ -605,7 +764,7 @@ fn every_texel_takes_the_rays_border_lanes_load() {
             facing += 1;
             let texel = x + y * 6;
             let held = [
-                turn.estimator(texel, 0, false),
+                f32::from_bits(turn.variance[texel * VARIANCE_WORDS]),
                 turn.estimator(texel, 5, true),
             ];
             let stored = [0, 3].map(|channel| turn.value(1 + x, 19 + y, channel));
@@ -728,8 +887,12 @@ fn a_first_turn_classifies_and_moves_a_probe_by_every_ray_it_blends() {
             .map(|quality| quality.rays().unwrap())
             .into_iter()
             .flat_map(|most| {
-                [(0., 0, 1., true), (0., 1, 0., true), (1.25, 0, 0.5, false)]
-                    .map(|case| (most, case))
+                [
+                    (0., 0, 0.75, true),
+                    (0., 1, 0., true),
+                    (1.25, 0, 0.25, false),
+                ]
+                .map(|case| (most, case))
             })
     {
         let backfaces = most as usize / 4 + quarter;
@@ -829,9 +992,9 @@ fn a_blended_probe_is_classified_by_its_fixed_rays_alone() {
         }
     };
     let cases = [
-        second(8, 1, 1.),
+        second(8, 1, 0.75),
         second(9, 1, 0.),
-        second(8, 0, 0.5),
+        second(8, 0, 0.25),
         // Mid-cycle: the counts grow, the class holds.
         Case {
             before: State {
@@ -862,7 +1025,7 @@ fn a_blended_probe_is_classified_by_its_fixed_rays_alone() {
                 surfaced: true,
                 ..earlier
             },
-            lights: 1.,
+            lights: 0.75,
         },
     ];
     for (index, case) in cases.into_iter().enumerate() {
@@ -906,9 +1069,9 @@ fn a_blended_probe_is_classified_by_its_fixed_rays_alone() {
 }
 
 /// An inactive probe waking to active (G-5, D-197) re-seeds its irradiance
-/// estimator (`vbbr = 1`, without self-filtering) and depth moments directly
+/// estimator (with the new sample weight, without self-filtering) and depth moments directly
 /// from the waking turn's rays instead of blending against dark/zero-depth
-/// inactive history; a previously unobserved (`vbbr == 0`) texel on an active
+/// inactive history; a previously unobserved (`observations == 0`) texel on an active
 /// probe likewise seeds directly on its first non-backface ray; and
 /// single-sided backface rays are skipped in the irradiance radiance blend
 /// while still occluding `sky_visibility` (D-59).
@@ -947,19 +1110,12 @@ fn inactive_probes_reseed_light_and_depth_on_waking_and_skip_backface_radiance()
     assert_eq!(turn_a.data()[3], 0., "Turn A classifies INACTIVE");
     assert_eq!(turn_a.depths[7 * 16 + 7], half2(0., 0.));
 
-    // Turn B: waking probe traces 16 blended rays (<= 25% backfaces) plus its
-    // 32 second-turn fixed rays (0 backfaces, 1 near front face -> ACTIVE).
-    // +Z receives 6 bright front hits + 2 backfaces (no misses) and -Z receives
-    // 4 sky misses + 4 backfaces; wait: keep +Z depth uncontaminated by near
-    // backfaces so +Z verifies direct depth seeding (~1.19) while -Z verifies
-    // backface exclusion from radiance + sky occlusion, and a second case tests
-    // bright front hits + backfaces with 0 sky visibility.
-    let mut turn_b_rays = Vec::with_capacity(16 + 32);
-    // 8 bright front hits along +Z (depth 1.2 -> clamped 1.19, radiance 2.0).
-    turn_b_rays.extend(std::iter::repeat_n(front_bright([0., 0., 1.]), 8));
-    // 4 sky misses + 4 single-sided backfaces along -Z (4/16 = 25% backfaces).
-    turn_b_rays.extend(std::iter::repeat_n(sky_bright([0., 0., -1.]), 4));
-    turn_b_rays.extend(std::iter::repeat_n(back_near([0., 0., -1.]), 4));
+    // Turn B: a full waking observation after many inactive turns.
+    // 16 front hits on +Z and 8 sky misses plus 8 backfaces on -Z.
+    let mut turn_b_rays = Vec::with_capacity(32 + 32);
+    turn_b_rays.extend(std::iter::repeat_n(front_bright([0., 0., 1.]), 16));
+    turn_b_rays.extend(std::iter::repeat_n(sky_bright([0., 0., -1.]), 8));
+    turn_b_rays.extend(std::iter::repeat_n(back_near([0., 0., -1.]), 8));
     // 32 fixed rays: 1 near front face (surfaced) + 31 sky misses (0 backfaces).
     turn_b_rays.push(ray([1., 0., 0.], 0.5, 0., false));
     turn_b_rays.extend(std::iter::repeat_n(ray([0., 1., 0.], MISS, 0., false), 31));
@@ -967,28 +1123,32 @@ fn inactive_probes_reseed_light_and_depth_on_waking_and_skip_backface_radiance()
         &device,
         &queue,
         &turn_b_rays,
-        16,
+        32,
         &turn_a.depths,
         &turn_a.variance,
-        turn_a.state,
+        State {
+            cursor: shading::dynamic_gi::VISIBILITY_WARMUP,
+            ..turn_a.state
+        },
     );
-    assert_eq!(turn_b.data()[3], 1., "Turn B wakes to ACTIVE");
+    assert_eq!(
+        turn_b.state.cursor, 1,
+        "a wake inherited the old visibility age"
+    );
+    assert!(
+        turn_b.data()[3] > 0.75 && turn_b.data()[3] < 1.,
+        "full fixed-ray wake must contribute immediately, with partial readiness"
+    );
 
-    // +Z central texel (2, 2): wakes directly to radiance 2.0 (not vbbr-frozen
-    // black), vbbr = 1.0, sky = 0.0, and depth (7, 7) wakes directly to 1.19
+    // +Z central texel (2, 2): wakes directly to radiance 2.0 (not stale
+    // black), sky = 0.0, and depth (7, 7) wakes directly to 1.19
     // (not 0.02 * 1.19 blended from Turn A's zero depth).
-    let plus_z_texel = 2 * 6 + 2;
     let plus_z_mean = turn_b.value(1 + 2, 19 + 2, 0);
     let plus_z_sky = turn_b.value(1 + 2, 19 + 2, 3);
-    let plus_z_vbbr = turn_b.estimator(plus_z_texel, 4, true);
     let plus_z_depth = turn_b.value(1 + 7, 1 + 7, 0);
     assert!(
         (plus_z_mean - 2.).abs() <= 1e-2,
         "waking +Z radiance should seed to 2.0, got {plus_z_mean}"
-    );
-    assert!(
-        (plus_z_vbbr - 1.).abs() <= 1e-3,
-        "waking +Z vbbr should seed to 1.0, got {plus_z_vbbr}"
     );
     assert!(
         plus_z_sky <= 1e-3,
@@ -1013,7 +1173,7 @@ fn inactive_probes_reseed_light_and_depth_on_waking_and_skip_backface_radiance()
         "backface hits must still occlude -Z sky visibility: expected ~0.5, got {minus_z_sky}"
     );
 
-    // Active probe whose -Z texel only saw backfaces on Turn 1 (`vbbr == 0`)
+    // Active probe whose -Z texel only saw backfaces on Turn 1 (`observations == 0`)
     // must seed directly on Turn 2's first non-backface hits, with backfaces
     // still keeping sky_visibility == 0.0 and not diluting radiance.
     let front_in_cell = |dir: [f32; 3]| ray(dir, 0.5, 2., false);
@@ -1031,11 +1191,15 @@ fn inactive_probes_reseed_light_and_depth_on_waking_and_skip_backface_radiance()
             state: State::fresh(),
         },
     );
-    assert_eq!(active_t1.data()[3], 1., "Turn 1 active with 25% backfaces");
+    assert_eq!(
+        active_t1.data()[3],
+        0.75,
+        "Turn 1 active with 25% backfaces"
+    );
     assert_eq!(
         active_t1.estimator(0, 4, true),
         0.,
-        "backface-only -Z texel starts with vbbr == 0"
+        "backface-only -Z texel starts with observations == 0"
     );
     assert_eq!(
         active_t1.value(1, 19, 3),
@@ -1059,14 +1223,9 @@ fn inactive_probes_reseed_light_and_depth_on_waking_and_skip_backface_radiance()
     );
     let seeded_mean = active_t2.value(1, 19, 0);
     let seeded_sky = active_t2.value(1, 19, 3);
-    let seeded_vbbr = active_t2.estimator(0, 4, true);
     assert!(
         (seeded_mean - 2.).abs() <= 1e-2,
-        "vbbr == 0 texel must seed directly to ~2.0 without backface dilution, got {seeded_mean}"
-    );
-    assert!(
-        (seeded_vbbr - 1.).abs() <= 1e-3,
-        "vbbr == 0 texel must seed vbbr to 1.0, got {seeded_vbbr}"
+        "observations == 0 texel must seed directly to ~2.0 without backface dilution, got {seeded_mean}"
     );
     assert!(
         seeded_sky <= 1e-3,
@@ -1114,7 +1273,11 @@ fn inactive_probes_reseed_light_and_depth_on_waking_and_skip_backface_radiance()
         &sparse_t1.variance,
         sparse_t1.state,
     );
-    assert_eq!(sparse_woken.data()[3], 1., "sparse Turn 2 wakes to ACTIVE");
+    assert_eq!(
+        sparse_woken.data()[3],
+        0.75,
+        "classification alone exposed a four-ray wake with stale depth"
+    );
     assert!(
         (sparse_woken.value(1 + 2, 19 + 2, 0) - 2.).abs() <= 1e-2
             && (sparse_woken.value(1 + 7, 1 + 7, 0) - 1.19).abs() <= 2e-2,
@@ -1135,4 +1298,80 @@ fn inactive_probes_reseed_light_and_depth_on_waking_and_skip_backface_radiance()
             sparse_woken.value(x, y, 3)
         );
     }
+}
+
+/// A just-seeded, bright panel must not arrive at full weight in one
+/// transfer. Drive the actual packed state across its relocation and
+/// fixed-ray classification, then until it earns its whole contribution.
+#[test]
+fn a_new_probe_becomes_ready_only_after_its_fixed_classification() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let blends = Blends::new(&device);
+    let hit = ray([0., 0., 1.], 0., 1., false);
+    let first = Probe {
+        rays: vec![hit; 32],
+        ray_count: 32,
+        old_depth: 0,
+        old_variance: [0; VARIANCE_WORDS],
+        state: State::fresh(),
+    };
+    let mut turn = blends.turn(&device, &queue, &first);
+    let mut alpha = turn.data()[3];
+    assert!(
+        turn.value(3, 21, 0) > 0.99 && alpha == 0.75,
+        "seed must stay private before fixed rays: {alpha}"
+    );
+    // The seed at the wall pushed away from it. From the new pose
+    // the first sample sees a dark surface at 0.75. No light or depth
+    // measured at the unrelocated position can survive this turn.
+    assert!(turn.data()[2] < 0.);
+    let dark = ray([0., 0., 1.], 0.75, 0., false);
+    for observation in 1..=4 {
+        let rays = [dark; 64];
+        turn = blends.turn_with_history(
+            &device,
+            &queue,
+            &rays[..if observation == 1 { 64 } else { 32 }],
+            32,
+            &turn.depths,
+            &turn.variance,
+            turn.state,
+        );
+        if observation == 1 {
+            assert!(turn.value(3, 21, 0) < 1e-4, "private seed leaked light");
+            assert!(
+                (turn.value(8, 8, 0) - 0.74).abs() < 0.002,
+                "stale depth after relocation"
+            );
+        }
+        let ready = turn.data()[3];
+        assert!(
+            ready > alpha && (observation == 4 || ready < 1.),
+            "confirmed observation {observation}: {alpha} → {ready}"
+        );
+        alpha = ready;
+    }
+    assert_eq!(alpha, 1., "a classified probe never reached full strength");
+
+    // A complete open-air observation needs no relocation. Blocking the
+    // sky for another turn would create a dark band during staggered startup.
+    let open = blends.turn(
+        &device,
+        &queue,
+        &Probe {
+            rays: vec![ray([0., 0., 1.], MISS, 1., false); 32],
+            ..first
+        },
+    );
+    // Normalizing cosine weights can round down one half-float step.
+    assert!(
+        open.data()[3] > 0.25
+            && open.data()[3] <= 0.5
+            && (open.value(3, 21, 3) - 1.).abs() <= 1. / 2048.,
+        "open air probe {:?} sky {}",
+        open.data(),
+        open.value(3, 21, 3)
+    );
 }

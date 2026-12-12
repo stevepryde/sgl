@@ -152,11 +152,16 @@ under way, or the sky-view table computed in that frame). The atlas is
 the world's sky, not the view's picture: a resize or any other restart
 of the view's history leaves its cycle as it is, and so does a cut under
 the sky it holds ([D-179](../decisions.md)). The
-step and the atlas's revision advance when a frame is finished. The dynamic
-GI volume takes a changed revision as a changed environment (D-62: one
+step advances when a frame is finished. Only a capture of the sharp level
+changes the environment revision used by dynamic GI misses (D-62: one
 environment format and a bounded step a frame, not Bevy's second cube format
 refiltered whole every frame). Its aerial perspective, the air's haze over
 distance, joins the frame's one fog volume ([Fog](../sgl3d-architecture.md#designs-that-span-stages)).
+`View::sky_environment_pending()` reports whether the last submitted frame
+left sky filtering unfinished or a newer sky queued behind the current
+cycle. Live reflection captures that borrow the filtered sky can refresh
+when that work finishes. A view without procedural sky has no pending work.
+
 ## Temporal
 
 Geometry writes unjittered motion. Jitter is applied to the
@@ -214,6 +219,27 @@ occlusion and XeGTAO.
 
 ## Dynamic diffuse GI
 
+**Sampling small area emitters (#1090).** A bounded list of up to 32 rigid,
+opaque triangles with constant emission shares the existing volume uniform.
+Target individual triangle and quad fixtures in stable order. The smallest
+directed batch has four rays, enough for two samples per triangle of a
+single panel. Retain ordinary directional integration for closed emissive
+meshes and more complex shapes. Sampling their separate, frequently hidden
+faces by area increases variance even in a constant radiance enclosure. Allocate one of four equal groups of a full light batch to area
+sampling, retaining the smallest sphere batch and every classification ray. When eight or twelve rays are available, reserve one four-ray batch for panels. Preserve the full angular measure on paths to selected emitters even where back faces cause other bounce samples to be renormalised. Normalize area samples after transport to the blend. Reuse the panel list across frames until scene membership, materials or visibility groups change.
+A change in emitted radiance on a registered panel invalidates its light even
+outside the local edit radius. If the sphere batch misses a texel's entire
+front hemisphere, retain its history. The panel batch alone cannot estimate
+the other paths or determine their weighting.
+An area sample contributes only its own emitted light and only if a nearest
+hit returns its selected triangle. Its density in solid angle is distance
+squared divided by projected area and the triangle count. Use the
+[balance heuristic](https://www.pbr-book.org/4ed/Monte_Carlo_Integration/Improving_Efficiency)
+between that density and the uniform sphere, including actual sample counts,
+on emission alone. Include the sampling variance of the area sum in the estimate of uncertainty. Only sphere samples estimate sky, distance, relocation
+or backface fractions. Use the same nearest query on both backends. There
+is no extra traversal, binding, history or setting.
+
 Coloured bounce light from the frame's lights, the
 scene's lights, emitters and the sky on static and moving surfaces, from
 the volumes of probes the game places, up to four cascades
@@ -221,37 +247,65 @@ the volumes of probes the game places, up to four cascades
 by rays through the scene's ray source each frame within a budget: a
 port of Wicked Engine's DDGI (`ddgi_rayallocationCS`, `ddgi_raytraceCS`,
 `ddgi_updateCS`, `ddgi_updateCS_depth`, `ShaderInterop_DDGI.h`, after
-Majercik et al. 2019 and 2021). It runs on the Extended binding tier
-alone, whose lit group 0 binds its probes; on Basic the renderer builds
-none of it and `Settings::dynamic_gi` resolves to `Off`
+Majercik et al. 2019 and 2021). Both binding tiers sample the same probe atlas in lit group 0.
+Without scene ray data `Settings::dynamic_gi` resolves to `Off`
 ([Binding tiers](../sgl3d-architecture.md#designs-that-span-stages)). Each probe's irradiance is the bordered octahedral colour map
 Wicked stored before it moved to spherical harmonics (revision 95e357f:
 `DDGI_COLOR_TEXELS`, `DDGI_COLOR_BORDER_OFFSETS`, `ddgi_probe_color_uv`,
 six by six texels and a border, as Godot's SDFGI probes are), its depth
 the bordered sixteen-by-sixteen map of mean and squared distance both
-revisions keep, each bilinearly filtered through `linear_sampler`. Each probe advances
-through twelve interleaved groups of Fibonacci rays on its actual turns.
-Following Godot b13043816a `sdfgi_integrate.glsl` 180–192 and 323–345, each
-group replaces its own prior observation. SGL traces scene triangles,
-retains directional texels and repeats both the orientation and light
-sampling for a given group. A pause or a skipped turn advances nothing.
-The first cycle averages depth and sky from the start on turns with
+revisions keep, each bilinearly filtered through `linear_sampler`.
+Following Godot b13043816a `sdfgi_integrate.glsl` 180–192 each probe
+has its own orientation. A digitally shifted two-dimensional Sobol net
+(as in SGL's traced shadows) maps azimuth and cosine to the sphere. Each
+aligned group of four spans all four equal-area quadrants before rotation.
+A cell counts its actual sphere and emitter draws independently, in groups
+of four modulo 65,536. A skipped turn advances neither sequence. The
+lattice coordinate and spacing seed the rotation and digital shift.
+The sphere sample index also selects the light reservoir's random draws.
+The ray cone uses the tier's nominal density so a shorter batch reads
+the same mips on the directions it retains. Fixed classification rays
+keep their unrotated Fibonacci set and consume neither sequence.
+For the first twelve turns depth and sky use a running mean on turns with
 at least 32 light rays so a grazing miss cannot dominate a new cell for
 seconds. Sparse depth estimates keep the ordinary slow blend.
 
-Keep twelve RGB half samples per
-directional texel with their valid lengths (3,456 extra bytes per probe).
-Average the valid group estimates in float precision. After an edit, a
-supported change exceeding the noise threshold on corresponding paths
-shortens the average to the last four turns, then it grows back toward
-twelve. This preserves multiple observations during a switch (G-6, G-8,
-G-12). Rising energy needs at least two contributors to speed up.
-An unobserved texel keeps its light and ends the consecutive run.
-The first observation after a gap uses the multiscale estimate. Restarted and newly
-scrolled probes start with no history. The estimator still drives scheduling.
+Each directional texel stores one multiscale estimate in eight words,
+including a full-precision RGB mean, half-precision per-ray standard
+deviation and sky visibility. Its observation age grows only on valid
+observations. The dispersion of the rays contributing to each estimate
+and the probe's accumulated noise govern the response to a change in
+either direction (G-6). Angular groups carry no private colour history.
+An unseen direction preserves its estimate (G-7). Restarted and newly
+scrolled probes start with no history. The estimator drives scheduling.
 Depth and sky visibility accelerate only after a potential change to occlusion.
 Other scene edits, including material and irradiance writes, conservatively
 count as potential occluder changes.
+For moving rigid instances record the union of the old and new ray-visible
+bounds, including appearance and disappearance. Track changes to a decal
+or per-instance material in its affected bounds as radiance changes unless
+the instance's ray coverage changes. Translate pending bounds with the
+render origin. A pure rebase is not a lighting edit. Record old and new
+light reach for a light edit. A bounded scene
+journal holds the last 256 events, with independent submitted cursors per
+renderer. Continued cascades retain the cursor through changes to the stack.
+Its overflow conservatively wakes all probes. Near a moving
+blocker accelerate geometry response within the depth ray reach and
+radiance response over intersecting shadow-casting lights' ranges and
+the portion of the cascade downstream of a directional shadow caster.
+For each registered area source, intersect the cone from its bounds
+through the moving blocker with the cascade's reach. Changes to the set
+of sources itself affect radiance even beyond these bounds.
+A blocker large enough to affect the sky can accelerate sky response
+beyond the depth reach for three observed turns (G-8). Local light changes
+affect radiance only. An affected cascade carries up
+to 256 such regions in its existing bounds binding alongside the moving
+receivers. Overflow falls back to the full cascade for the affected kind.
+Receiver proximity still follows draw visibility. Geometry edits follow
+ray visibility. A probe retains a local edit until it traces. Its response lasts four
+traced turns, ending earlier for an inactive probe that remains blocked
+after a full classification.
+Distant rays still recheck indirect paths on normal turns (G-10).
 Scrolling alone preserves the retained probes'
 filtering. A texel with no contributing ray keeps its moments or irradiance
 estimator unchanged; on a probe's first turn an unobserved depth texel
@@ -272,14 +326,19 @@ relocation follows the ray depths alone). Wicked's 0.95 damping of the
 bounce is kept, without df44c3d's further division by π, which dims every
 bounce by π: the colour map holds irradiance / π, what a hit reflects per
 unit of its diffuse colour, as 95e357f bounces it. The stage runs first
-after prepare ([Frame](frame-stages.md)). An active probe with nonzero
-inconsistency that is surfaced or near a visible moving instance asks
-for its share of the cascade's own budget over its period, rounded
-down in buckets of four, at least 32 and capped at its distance maximum.
-Inconsistency changes cadence so a light edit need not change the
-directions. Other blended probes request a single bucket. A probe
-entering by a partial scroll asks for its most. Its most rays fall with the log2 of its distance from the
-camera in the least spacing, from the tier's most within one spacing to
+after prepare ([Frame](frame-stages.md)).
+Active surfaces request their distance band's density during warmup,
+edits and inconsistent lighting, and within the closest band. Cells about
+moving receivers also request full density. Settled surfaces elsewhere
+take sixteen rays in view or eight outside. Provisional active cells and
+inactive cells affected by geometry edits get at least 32 sphere rays.
+Idle probes take four. For a local geometry edit beside a moving instance
+in view, schedule the distance band's rays every stride. That way the door
+and its lighting move together without pushing every probe in a distant
+shadow volume to the same cadence. Edits and inconsistency can shorten a period
+even outside the view to keep secondary views and bounce light current.
+The most rays fall by whole levels of the distance period, from the tier's
+most within one spacing to
 an eighth of it at 128, as Wicked's surfels' rays fall by their level
 (4323a33c `SURFEL_RAY_BOOST_MAX` to `_MIN`). A frame traces at most the
 tier's budget of rays, its fixed rays included: 128 probes at the tier's
@@ -322,13 +381,15 @@ RTXGI shortens periods (Wicked's inconsistency sets rays per turn, RTXGI
 leaves scheduling to the application), so this is SGL3D's own. Counted
 toward the stride, those turns doubled every probe's period on
 Hyperdrive's course from noise alone (#196). After an edit the G-12
-window also lets visible probes use spare turns before inconsistency rises.
-On restart or a full scroll, share the cascade's available budget evenly
-up to each probe's distance cap if it permits both the farthest-probe
-density and at least 36 rays per probe
-(one classification set plus one light bucket, all rotated on the first
-turn). Otherwise unblended probes start at their most rays, nearest first (a
-histogram of their distances in the least spacing), with the budget the
+window also lets affected probes use spare turns before inconsistency rises.
+Give identical lattices the same first observation regardless of cascade
+budget. A lattice small enough for full density in a standalone frame
+(128 probes) requests it. On larger lattices a cold start or full scroll
+uses the larger of the farthest tier density and the classification grant, up to the distance
+cap. New cells on a partial scroll request their full distance band. In
+all cases preserve at least 32 sphere rays, raising the minimum to 40 total
+when the batch also samples emitters. Start probes in cells reaching the camera frustum first, then
+the rest, nearest first in each set (a histogram of distance in least spacings), with the budget the
 blended probes leave, at least half of it, all of it after a restart,
 leaving the shortened turns none while they wait; a probe not yet started
 traces nothing and weighs nothing, so its receivers keep their fallback,
@@ -415,7 +476,8 @@ indirect diffuse by the one determination
 ([Surface shading](shared-contracts.md)), which gives a hit the
 volume's own last frame, damped, and so bounces without end; and its
 emission. A material that does not emit into GI (`emits_into_gi` false,
-`MATERIAL_EMITS_INTO_GI` clear: a glowing fixture a scene light stands
+`MATERIAL_EMITS_INTO_GI` clear) or a placement with `MaterialOverride::emits_into_gi`
+false (`OBJECT_NO_GI_EMISSION` set, for a glowing fixture a scene light stands
 for, which the probes would otherwise take twice, from the fixture their
 rays meet and through the light) gives a probe hit none of the light it
 gives off itself, its emission and an unlit material's whole colour; the
@@ -450,8 +512,8 @@ three regions, the irradiance maps, the depth maps (each texel's mean
 and mean square ray distance in units of the volume's longest spacing,
 where Wicked's are in world units, whose square half precision cannot
 hold past a spacing of about 170 m) and one texel per probe of probe
-data (its relocated offset as three halves and whether it has been
-blended and is active or dormant, RTXGI's probe data), a layer of one
+data (its relocated offset as three halves and a fourth encoding its class
+and readiness, extending RTXGI's probe data), a layer of one
 array texture to each cascade, each layer sized for the largest,
 and lent through lit group 0 to every view that shades, so the camera's
 surfaces, blended surfaces, probe captures, world-space ray hits and the
@@ -492,7 +554,7 @@ a nearby wall or inactive ([D-186](../decisions.md), [D-197](../decisions.md)). 
 as RTXGI classifies its probes (practice only): one more than a quarter
 of whose fixed rays meet single-sided surfaces from behind, inside
 geometry or beyond a wall, is inactive, weighs nothing in the sample and
-traces the fewest rays. Its fixed rays are RTXGI's 32 directions spread
+traces the fewest rays outside geometry edits. Its fixed rays are RTXGI's 32 directions spread
 evenly and never rotated, unshaded and not blended, as RTXGI blends none,
 so its class holds still while what it sees does; where RTXGI traces all
 of them every update, a probe's first turn is classified from the share
@@ -505,8 +567,8 @@ classified again from all of them once a cycle of eight turns (the share
 of each frame's rotated rays, even blended over frames, wandered across
 the threshold, and a far probe's first turn traces as few as 32, whose
 class it had kept for its whole first cycle). During geometry edits an
-inactive probe past its initial rest takes all 32 fixed rays on its turn and discards
-any partial count. A moving door can uncover a probe in one turn, and
+inactive probe takes all 32 fixed rays on its turn, discards any partial
+count, and gets at least 32 sphere rays to seed depth and light if it wakes. A moving door can uncover a probe in one turn, and
 counting back faces from earlier poses then delays the new shadow.
 These rays share the same frame budget. Its second phase finds
 whether a fixed ray met a front face within the probe's cell, the
@@ -515,9 +577,8 @@ spacing about it on each axis. Improved on RTXGI
 such a probe is dormant: static receivers skip it, so a probe diagonally
 beyond the edge or corner of a room of single-sided walls, which sees few
 of their backs and so passes the first phase, lights no wall; moving
-receivers keep it, so a moving instance in open space is lit from its
-first frame, where RTXGI's probes about it wait for their fixed rays to
-find it; and it traces the fewest rays, but one whose cell the world
+receivers keep it, so a moving instance in open space receives light
+once the probe has classified, even if its fixed rays never find the instance; and it traces the fewest rays, but one whose cell the world
 bounds of a drawn moving instance reach into traces as an active probe, so
 the light about the instance keeps up with it. The renderer gives the
 stage those bounds each frame, at most `DDGI_MOST_MOVING_BOUNDS` (256) of
@@ -576,22 +637,34 @@ is the volume's, whole within its extent and fading over the spacing
 past each face. One a coarser cascade follows hands over inside its
 extent: its share is whole from a spacing and a half within each face
 and nothing from half a spacing within it, so the planes a scroll brings
-in, which light nothing until traced, lie where it has no share, and it
+in, which light nothing until classified, lie where it has no share, and it
 needs five probes on an axis to have a cell that is whole. A cascade
 none of whose probes about a receiver weighs takes nothing, and the next
-takes what it would have. To keep a cell whose surviving probes are all
-Chebyshev-occluded behind walls from renormalizing their `1e-6` weight floor
-back to `1.0` and leaking exterior irradiance and sky visibility into sealed
-interiors, each cascade tracks the highest raw Chebyshev visibility (before the
-floor) among probes surviving `DDGI_LEAST_PROBE_SHARE` selection and maps it
-through `smoothstep(0, DDGI_WEIGHT_CRUSH_THRESHOLD, max_visibility)` (`0.2`),
-preserving full brightness whenever at least one well-visible probe survives
-(including behind-plane room probes preserved by D-186): each active cascade
-advances accumulated anti-fallback coverage `covered += (1 - covered) * share`
-separately from remaining visible-light capacity `left -= left * share * visibility`,
-so a wall-occluded fine cell still allows a visible coarser cascade to light the
-receiver while keeping open-sky fallback out even when coarser cascades are
-unlit, dormant, or inactive. The light and sky visibility are the mean over
+takes what it would have. A lattice that fits a complete classification
+budget for every probe in its first frame can publish that first estimate
+together. An unpushed first estimate without backfaces can start at
+initial readiness with at least 32 sphere rays, even during staggered
+starts. Otherwise the first full observation after relocation or waking
+replaces the private seed and restarts visibility history. Only sphere
+rays count toward this requirement. A confirmed probe's influence grows
+(G-5). Apply readiness to each probe before normalizing. For each survivor of
+`DDGI_LEAST_PROBE_SHARE` selection, visibility is
+`smoothstep(0, DDGI_WEIGHT_CRUSH_THRESHOLD, raw_visibility)` (threshold
+`0.2`, Chebyshev visibility before its `1e-6` floor). Take two maxima over
+survivors, visibility and visibility times readiness. A hidden probe can
+supply neither, even when mature. This preserves behind-plane room probes
+(D-186) without renormalizing a hidden cell's floor to full brightness.
+
+Accumulate each cascade's placement share of what remains independently
+for active coverage, visible light and assigned light. Coverage advances
+even for provisional active cells to keep open-sky fallback out. Visible
+light uses the share times the first maximum. Assigned light uses the
+share times the second, so a warming fine cell can defer to a more reliable
+coarse estimate. Scale the assigned irradiance and sky sums by visible
+over assigned light when any was assigned, for both camera surfaces and
+bounce rays. Thus a lone classified estimate retains its brightness, even
+if all coarser probes are missing or blocked, while the fraction occluded
+by walls stays dark. The light and sky visibility are the mean over
 `covered`, and the returned share is `covered`; a probe ray's hit takes the
 share their placement gives (`reach`) whatever their probes hold, and the
 stack's own zero, under a whole sky, only over the uncovered part `reach - covered`
@@ -635,8 +708,11 @@ inline): it writes the fragment's
 diffuse response under any coat to the ambient texel and marks the lit
 alpha negative. The reflection stage's completion then samples the
 volumes once for each such visible pixel, from the depth, the G-buffer's
-normal and environment scale. It samples along ambient occlusion's bent
-normal and fills the remaining share with frame ambient. It multiplies the
+normal and environment scale. Like inline shading, it samples along the mapped base
+normal and fills the remaining share with frame ambient. A screen-space
+occluder must not move a receiver's world-space probe lookup. Completion
+uses the bent normal for specular occlusion and the scalar visibility for
+diffuse occlusion. It multiplies the
 result by the response, adds and occludes as it does the ambient, so
 a fragment the depth test later hides costs no sample
 ([D-169](../decisions.md)), and no pass or target lies between the sample
@@ -652,7 +728,7 @@ without re-evaluating probes, sky, AO, or fog; `DiagnosticTarget::DynamicGiLight
 completion writes only under `Diagnostics::capture_dynamic_gi_light`. The
 sample finds every probe's weight before it fetches any irradiance and
 fetches none for a probe whose weight is under 10⁻⁵ of the cell's. Every other receiver samples inline in
-`shade_lit` as before: the Basic tier, probe captures, ray hits,
+`shade_lit` including probe captures, ray hits,
 transparent and moving surfaces (a planar reflection's view defers as
 the camera's does, at the plain normal, since it runs no ambient
 occlusion); a scenario test

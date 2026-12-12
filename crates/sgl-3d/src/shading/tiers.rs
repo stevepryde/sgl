@@ -1,38 +1,5 @@
-//! The WGSL modules of the binding tiers: lit group 0's, group 2's and the
-//! blended group 3's bindings of the Extended tier, and each group's two
-//! providers, of which a program composes the one of the device's tier
-//! (`lit_provider`, `material_provider`, `transmission_provider`).
-use super::{
-    BIND_BLENDED, BIND_LIT, BIND_MATERIAL, DYNAMIC_GI_SAMPLE, Module, VIEW_DEPTH, VOLUME_SHARE,
-    bind::BindingTier,
-};
-
-/// Lit group 0's bindings of the Extended binding tier alone.
-pub(crate) static BIND_LIT_EXTENDED: Module = Module {
-    name: "bind_lit_extended",
-    source: sgl_post_fx::embed_wgsl!("bind_lit_extended.wgsl"),
-    deps: &[&BIND_LIT],
-};
-/// The Extended tier samples the dynamic GI volume.
-pub(crate) static LIT_EXTENDED: Module = Module {
-    name: "lit_extended",
-    source: "",
-    deps: &[&BIND_LIT_EXTENDED, &DYNAMIC_GI_SAMPLE],
-};
-/// The lit provider of the Basic binding tier: no dynamic GI.
-pub(crate) static LIT_BASIC: Module = Module {
-    name: "lit_basic",
-    source: sgl_post_fx::embed_wgsl!("lit_basic.wgsl"),
-    deps: &[&VOLUME_SHARE],
-};
-/// The lit provider a program that composes `SURFACE` composes on a device
-/// of `tier`.
-pub(crate) fn lit_provider(tier: BindingTier) -> &'static Module {
-    match tier {
-        BindingTier::Basic => &LIT_BASIC,
-        BindingTier::Extended => &LIT_EXTENDED,
-    }
-}
+//! The tiered material and transmission providers for groups 2 and 3.
+use super::{BIND_BLENDED, BIND_LIT, BIND_MATERIAL, Module, VIEW_DEPTH, bind::BindingTier};
 
 /// Group 2's maps of the Extended binding tier alone.
 pub(crate) static BIND_MATERIAL_EXTENDED: Module = Module {

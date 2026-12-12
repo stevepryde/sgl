@@ -20,8 +20,6 @@ const RECORD: u64 = std::mem::size_of::<LightRecord>() as u64;
 
 pub(crate) struct Lights {
     pub slots: Slots<LightId, Light>,
-    /// Light-only changes wake GI without invalidating geometric visibility.
-    pub revision: u64,
     buffer: wgpu::Buffer,
     /// How many of `slots` are rectangles.
     rects: usize,
@@ -36,7 +34,6 @@ impl Lights {
     pub fn new(device: &wgpu::Device) -> Self {
         Self {
             slots: Slots::default(),
-            revision: 0,
             buffer: light_buffer(device, 1),
             rects: 0,
             spots: 0,
@@ -338,7 +335,7 @@ impl Scene {
         }
         self.decals.repack(layout);
         let id = self.lights.slots.insert(light);
-        self.lights.revision = self.lights.revision.wrapping_add(1);
+        self.gi_edits.light(&light);
         self.count_light(&light, true);
         let decals = &self.decals;
         self.lights
@@ -362,7 +359,10 @@ impl Scene {
         let old = *self.lights.get(id)?;
         let layout = self.light_layout(&light, Some(id))?;
         if old != light {
-            self.lights.revision = self.lights.revision.wrapping_add(1);
+            if old.position != light.position || old.range != light.range {
+                self.gi_edits.light(&old);
+            }
+            self.gi_edits.light(&light);
         }
         self.decals.repack(layout);
         self.count_light(&old, false);
@@ -381,7 +381,7 @@ impl Scene {
             .slots
             .remove(id)
             .ok_or(SceneError::UnknownLight)?;
-        self.lights.revision = self.lights.revision.wrapping_add(1);
+        self.gi_edits.light(&light);
         self.count_light(&light, false);
         Ok(())
     }

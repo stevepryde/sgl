@@ -151,6 +151,7 @@ fn a_hundred_overridden_instances_share_one_draw_each_in_its_own_colour() {
             0.5,
         ],
         alpha: 1.,
+        emits_into_gi: true,
         emissive: [0., 0., (index % 4) as f32 * 0.25],
     };
     for (index, &(instance, position)) in placed.iter().enumerate() {
@@ -209,11 +210,13 @@ fn rays_take_an_instances_material_override() {
     let lit = MaterialOverride {
         tint: [0.5, 0.25, 1.],
         alpha: 1.,
+        emits_into_gi: true,
         emissive: [0., 0.3, 0.6],
     };
     let nearly = MaterialOverride {
         tint: [1., 0.5, 1.],
         alpha: 0.999,
+        emits_into_gi: true,
         emissive: [0.; 3],
     };
     // Each column's front square's model and override, and its back
@@ -340,6 +343,7 @@ fn a_faded_instance_blends_over_what_is_behind_it_and_writes_no_depth() {
     let over = MaterialOverride {
         tint: [0.5, 1., 1.],
         alpha: 0.25,
+        emits_into_gi: true,
         emissive: [0., 0., 0.2],
     };
     let (input, settings) = (input(), settings());
@@ -571,6 +575,7 @@ fn an_override_is_validated_whole_and_stays_its_instances() {
     let kept = MaterialOverride {
         tint: [0.25, 0.5, 2.],
         alpha: 0.4,
+        emits_into_gi: true,
         emissive: [3., 0., 0.],
     };
     scene

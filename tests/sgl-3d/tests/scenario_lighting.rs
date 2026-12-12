@@ -7,14 +7,10 @@ mod scenario;
 use lighting::*;
 use scenario::rig::{Gpu, gpu};
 use sgl_3d::settings::{Antialiasing, FsrQuality};
-use sgl_3d::{Renderer, glam::Vec3, graphics_device::BindingTier};
+use sgl_3d::{Renderer, glam::Vec3};
 
 fn run(gpu: &Gpu, route: Route) {
     let mut renderer = Renderer::new(&gpu.device);
-    if renderer.binding_tier() == BindingTier::Basic {
-        eprintln!("Basic binding tier has no DDGI");
-        return;
-    }
     let mut config = settings();
     instrument(&mut config);
     let mut stage = Stage::new(&gpu.device, &gpu.queue, &renderer, route, SIZE, config);
@@ -189,9 +185,6 @@ fn covered_box_survives_snapping_and_rebasing() {
 fn procedural_slabs_isolate_storeys_at_different_lattice_phases() {
     let Some(gpu) = gpu() else { return };
     let mut renderer = Renderer::new(&gpu.device);
-    if renderer.binding_tier() == BindingTier::Basic {
-        return;
-    }
     let mut config = settings();
     config.ambient_occlusion = Ao::Off;
     config.screen_space_reflections = Ssr::Off;
@@ -244,9 +237,6 @@ fn temporal_lighting(method: Antialiasing) {
         return;
     };
     let mut renderer = Renderer::new(&gpu.device);
-    if renderer.binding_tier() == BindingTier::Basic {
-        return;
-    }
     // Exercise DDGI with full SSR and high AO on the same wall. Check
     // both the scene and the temporal output so history cannot hide a
     // lighting discontinuity, or retain the old room after a cut.
@@ -314,9 +304,6 @@ fn a_partial_opening_matches_cosine_weighted_rays() {
         return;
     };
     let mut renderer = Renderer::new(&gpu.device);
-    if renderer.binding_tier() == BindingTier::Basic {
-        return;
-    }
     let mut config = settings();
     config.ambient_occlusion = Ao::Off;
     config.screen_space_reflections = Ssr::Off;
