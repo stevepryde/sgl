@@ -29,8 +29,6 @@ fn sphere(latitude: u32, longitude: u32) -> crate::asset::Asset {
                 tangent: [0.; 4],
                 uv: [0.; 2],
                 color: [1.; 4],
-                lightmap_uv: [0.; 2],
-                lightmap_bounds: [0., 0., 1., 1.],
             });
         }
     }
@@ -123,8 +121,6 @@ fn plane(centre: Vec3, direction: Vec3, inverse: Mat4) -> CpuMesh {
                 tangent: [0.; 4],
                 uv: [0.; 2],
                 color: [1.; 4],
-                lightmap_uv: [0.; 2],
-                lightmap_bounds: [0., 0., 1., 1.],
             })
             .to_vec(),
         indices: vec![0, 1, 2, 0, 2, 3],

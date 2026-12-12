@@ -424,9 +424,6 @@ fn read_primitives(
                     Semantic::Positions => (&[F32, I8, U8, I16, U16], &[Dimensions::Vec3]),
                     Semantic::Normals => (DIRECTION_TYPES, &[Dimensions::Vec3]),
                     Semantic::Tangents => (DIRECTION_TYPES, &[Vec4]),
-                    // TEXCOORD_1 is the lightmap UV (`Vertex::lightmap_uv`)
-                    // and, where a map of the material samples it, the
-                    // second UV set (`Vertex::uv1`).
                     Semantic::TexCoords(0 | 1) => (&[F32, I8, U8, I16, U16], &[Vec2]),
                     Semantic::Colors(0) => (&[F32, U8, U16], &[Dimensions::Vec3, Vec4]),
                     Semantic::Joints(0) => (&[U8, U16], &[Vec4]),
@@ -499,26 +496,8 @@ fn read_primitives(
             let tangents: Option<Vec<[f32; 4]>> =
                 attribute(&primitive, Semantic::Tangents, buffers);
             let uvs: Option<Vec<[f32; 2]>> = attribute(&primitive, Semantic::TexCoords(0), buffers);
-            let lightmap_uvs: Option<Vec<[f32; 2]>> =
-                attribute(&primitive, Semantic::TexCoords(1), buffers);
-            // A primitive without TANGENT whose material takes a vertex
-            // frame gets MikkTSpace's on the frame's set: the normal map's,
-            // the first without one (glTF 2.0 3.7.2.1).
-            let frame_set = material.frame_set();
-            let frame_uvs = match frame_set {
-                UvSet::Uv0 => uvs.as_deref(),
-                UvSet::Uv1 => lightmap_uvs.as_deref(),
-            };
-            let generate = tangents.is_none()
-                && frames == TangentFrames::Generate
-                && material.takes_vertex_frame()
-                && frame_uvs.is_some();
-            if material.anisotropy_strength > 0.0 && tangents.is_none() && !generate {
-                return Err(format!("{label}: anisotropic material {} requires TANGENT; export tangents, or load with LoadOptions::tangents Generate and texture coordinates on its frame's set", material.name).into());
-            }
-            // Each UV set a map SGL3D samples names must be the
-            // primitive's (glTF 2.0 3.9.2); an occlusion map it leaves out
-            // asks for none.
+            // Each sampled map requires its named set (glTF 2.0 3.9.2).
+            // Retain a second UV set only for maps that sample it.
             let samples = |set: UvSet| {
                 material
                     .sampled_textures()
@@ -527,23 +506,39 @@ fn read_primitives(
             if samples(UvSet::Uv0) && uvs.is_none() {
                 return Err(format!("{label}: textured primitive is missing TEXCOORD_0").into());
             }
-            // The second set is kept only where a map samples it.
-            let second = samples(UvSet::Uv1);
-            if second && lightmap_uvs.is_none() {
-                return Err(format!(
-                    "{label}: material {} samples TEXCOORD_1, which the primitive lacks",
-                    material.name
+            let uvs1: Option<Vec<[f32; 2]>> = if samples(UvSet::Uv1) {
+                Some(
+                    attribute(&primitive, Semantic::TexCoords(1), buffers).ok_or_else(|| {
+                        format!(
+                            "{label}: material {} samples TEXCOORD_1, which the primitive lacks",
+                            material.name
+                        )
+                    })?,
                 )
-                .into());
+            } else {
+                None
+            };
+            // A primitive without TANGENT whose material takes a vertex
+            // frame gets MikkTSpace's on the frame's set: the normal map's,
+            // the first without one (glTF 2.0 3.7.2.1).
+            let frame_set = material.frame_set();
+            let frame_uvs = match frame_set {
+                UvSet::Uv0 => uvs.as_deref(),
+                UvSet::Uv1 => uvs1.as_deref(),
+            };
+            let generate = tangents.is_none()
+                && frames == TangentFrames::Generate
+                && material.takes_vertex_frame()
+                && frame_uvs.is_some();
+            if material.anisotropy_strength > 0.0 && tangents.is_none() && !generate {
+                return Err(format!("{label}: anisotropic material {} requires TANGENT; export tangents, or load with LoadOptions::tangents Generate and texture coordinates on its frame's set", material.name).into());
             }
             if normals.len() != positions.len()
                 || tangents
                     .as_ref()
                     .is_some_and(|t| t.len() != positions.len())
                 || uvs.as_ref().is_some_and(|uv| uv.len() != positions.len())
-                || lightmap_uvs
-                    .as_ref()
-                    .is_some_and(|uv| uv.len() != positions.len())
+                || uvs1.as_ref().is_some_and(|uv| uv.len() != positions.len())
             {
                 return Err(format!("{label}: attribute counts differ").into());
             }
@@ -598,15 +593,10 @@ fn read_primitives(
                     }).transpose()?.unwrap_or([0.0; 4]);
                     Ok(Vertex {
                         tangent,
-                        lightmap_bounds: [0., 0., 1., 1.],
-                        lightmap_uv: lightmap_uvs.as_ref().map_or([0.; 2], |uv| uv[i]),
                         position: position.to_array(),
                         normal: normal.to_array(),
                         uv: uvs.as_ref().map_or([0.0; 2], |uv| uv[i]),
-                        uv1: match &lightmap_uvs {
-                            Some(uv) if second => uv[i],
-                            _ => [0.0; 2],
-                        },
+                        uv1: uvs1.as_ref().map_or([0.0; 2], |uv| uv[i]),
                         color: colors.as_ref().map_or([1.0; 4], |colors| colors[i]),
                     })
                 })

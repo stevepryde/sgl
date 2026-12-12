@@ -26,8 +26,6 @@ fn camera_surfaces_exclude_specular_ibl_and_keep_diffuse_and_emission() {
             .map(|[x, y]| Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_uv: [0.; 2],
-                lightmap_bounds: [0., 0., 1., 1.],
                 position: [x, y, 0.],
                 normal: [0., 0., -1.],
                 uv: [0.5; 2],
@@ -157,12 +155,11 @@ fn camera_surfaces_exclude_specular_ibl_and_keep_diffuse_and_emission() {
 }
 
 // Defects: a capture shades without the scene's lights (its list empty or
-// unbound), or takes a baked light where an atlas chart's bake already holds
-// it. The oracle is the captured radiance of a scene whose only light is the
+// unbound). The only source of radiance here is the
 // scene light: a black sky and no frame lights, so without the light the
 // capture holds nothing but the black floor.
 #[test]
-fn captures_shade_scene_lights_by_the_ownership_rule() {
+fn captures_shade_scene_lights() {
     use crate::asset::{CpuMesh, Vertex};
     use crate::baked_specular_probe::SpecularProbeTexels;
     use crate::settings::Settings;
@@ -177,8 +174,6 @@ fn captures_shade_scene_lights_by_the_ownership_rule() {
             .map(|[x, z]| Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_uv: [0.5; 2],
-                lightmap_bounds: [0., 0., 1., 1.],
                 position: [x, -1., z],
                 normal: [0., 1., 0.],
                 uv: [0.5; 2],
@@ -192,20 +187,6 @@ fn captures_shade_scene_lights_by_the_ownership_rule() {
     floor.materials[0].metallic = 0.;
     let mut scene = Scene::new(&device, &queue);
     crate::test_support::add_static(&device, &queue, &mut scene, floor);
-    // A black atlas whose chart covers the floor.
-    scene
-        .set_static_irradiance_atlas(
-            &device,
-            &queue,
-            &crate::static_lighting::IrradianceAtlas {
-                size: [1, 1],
-                irradiance: vec![[0.; 3]],
-                back_irradiance: vec![[0.; 3]],
-                directionality: Vec::new(),
-                back_directionality: Vec::new(),
-            },
-        )
-        .unwrap();
     let input = FrameInput::new(Camera {
         view: Mat4::IDENTITY,
         projection: Mat4::IDENTITY,
@@ -238,31 +219,15 @@ fn captures_shade_scene_lights_by_the_ownership_rule() {
         color: [1.; 3],
         intensity: 4.,
         range: 3.,
-        baked: false,
         specular: 1.,
         casts_shadow: false,
         ..Default::default()
     };
-    let id = scene.add_light(&device, &queue, light).unwrap();
+    scene.add_light(&device, &queue, light).unwrap();
     let live = captured(&mut scene);
     assert!(
         live > dark + 1.,
         "a live light did not reach the capture: {live} vs {dark}"
-    );
-    scene
-        .set_light(
-            &queue,
-            id,
-            Light {
-                baked: true,
-                ..light
-            },
-        )
-        .unwrap();
-    assert_eq!(
-        captured(&mut scene),
-        dark,
-        "a baked light lit a capture's surface that a chart covers"
     );
 }
 
@@ -633,7 +598,6 @@ fn a_capture_shadows_scene_lights_from_static_layers_it_places() {
                 color: [1.; 3],
                 intensity: 20.,
                 range: 10.,
-                baked: false,
                 specular: 1.,
                 casts_shadow: true,
                 ..Default::default()
@@ -754,7 +718,6 @@ fn a_capture_shadows_scene_lights_from_casters_at_its_own_time() {
                 color: [1.; 3],
                 intensity: 20.,
                 range: 10.,
-                baked: false,
                 specular: 1.,
                 casts_shadow: true,
                 ..Default::default()
@@ -846,8 +809,6 @@ fn captured_floor<const N: usize>(
             .map(|[x, z]| Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_uv: [0.; 2],
-                lightmap_bounds: [0., 0., 1., 1.],
                 position: [x, -1., z],
                 normal: [0., 1., 0.],
                 uv: [0.5; 2],
@@ -1018,8 +979,6 @@ fn a_capture_stores_a_sub_texel_emitter_at_its_solid_angle() {
             .map(|[x, y]| Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_uv: [0.; 2],
-                lightmap_bounds: [0., 0., 1., 1.],
                 position: [x as f32, y as f32, -1.],
                 normal: [0., 0., 1.],
                 uv: [0.5; 2],
@@ -1160,8 +1119,6 @@ fn captured_minified_floor(image: crate::asset::Image) -> Option<f32> {
             .map(|[x, z]| Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_uv: [0.; 2],
-                lightmap_bounds: [0., 0., 1., 1.],
                 position: [x, -1., z],
                 normal: [0., 1., 0.],
                 uv: [(x + 2.) * 256., (z + 2.) * 256.],
@@ -1275,7 +1232,6 @@ fn a_capture_reads_a_map_where_its_slot_samples() {
                     uv: [0.1, 0.5],
                     uv1: [0.4, 0.5],
                     color: [1.; 4],
-                    lightmap_bounds: [0., 0., 1., 1.],
                     ..bytemuck::Zeroable::zeroed()
                 })
                 .to_vec(),

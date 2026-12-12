@@ -1,5 +1,5 @@
 //! What the views' draw lists cost on an example's route (#24), measured by
-//! the `streaming`, `browser_streaming` and `irradiance_volume` examples:
+//! the `streaming` and `browser_streaming` examples:
 //! the CPU time each GPU-built view's draw list takes to build (preparing
 //! its cull and encoding it) and record, and the GPU time of each pass
 //! group, the cull stage's among them. `--split` runs the opaque stage's

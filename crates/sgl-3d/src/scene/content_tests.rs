@@ -15,8 +15,6 @@ fn plane(z: f32, slope: [f32; 2], half: f32, reversed: bool) -> asset::CpuMesh {
             .map(|(x, y)| asset::Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.0; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [x, y, z + slope[0] * x + slope[1] * y],
                 normal: Vec3::new(-slope[0], -slope[1], 1.).normalize().to_array(),
                 uv: [0.; 2],
@@ -123,12 +121,11 @@ fn dispatch(
 }
 
 /// An instance's uploaded record as vertex shading reads it: the world
-/// position of its model origin, the motion of that point (current minus
-/// previous) and the +X entry of its ambient cube.
+/// position of its model origin and the motion of that point (current minus
+/// previous).
 pub(super) struct Record {
     pub position: [f32; 3],
     pub motion: [f32; 3],
-    pub cube: [f32; 3],
 }
 
 pub(super) fn uploaded_record(
@@ -147,18 +144,17 @@ pub(super) fn uploaded_record(
         queue,
         crate::shading::compose(&[&crate::shading::UNIFORMS]),
         &r#"
-@group(0) @binding(0) var<storage,read_write> result:array<vec4<f32>,3>;
+@group(0) @binding(0) var<storage,read_write> result:array<vec4<f32>,2>;
 @group(1) @binding(0) var<storage,read> objects:array<Object>;
 @compute @workgroup_size(1) fn observe() {
  let object=objects[INDEX];
  let p=vec4(0.,0.,0.,1.);
  result[0]=object.model*p;
  result[1]=object.model*p-object.previous_model*p;
- result[2]=object.baked_irradiance[0];
 }
 "#
         .replace("INDEX", &format!("{}u", id.index())),
-        3,
+        2,
         |pipeline| {
             Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
@@ -174,14 +170,13 @@ pub(super) fn uploaded_record(
     Record {
         position: xyz(values[0]),
         motion: xyz(values[1]),
-        cube: xyz(values[2]),
     }
 }
 
 /// The scene's nearest hit of the ray from `origin` down -Z, after updating
-/// its rays: [distance, the hit material's base red, its lightmap
-/// eligibility, the instance's index], or zeros for a miss.
-fn trace(device: &wgpu::Device, queue: &wgpu::Queue, scene: &mut Scene, origin: Vec3) -> [f32; 4] {
+/// its rays: [distance, the hit material's base red, the instance's
+/// index], or zeros for a miss.
+fn trace(device: &wgpu::Device, queue: &wgpu::Queue, scene: &mut Scene, origin: Vec3) -> [f32; 3] {
     let body = format!(
         r#"
 @group(0) @binding(0) var<storage,read_write> result:array<vec4<f32>,1>;
@@ -191,13 +186,14 @@ fn trace(device: &wgpu::Device, queue: &wgpu::Queue, scene: &mut Scene, origin: 
  let hit=scene_decode_hit(scene_trace_nearest(SceneRay(vec4(origin,0.),vec4(direction,100.)),SCENE_SIDES_AS_RASTER),origin,direction);
  if hit.hit {{
   let material=scene_material(hit.material_word);
-  result[0]=vec4(hit.distance,material.values.base.x,f32(material.flags&MATERIAL_BINDING_BAKED),f32(hit.instance_id));
+  result[0]=vec4(hit.distance,material.values.base.x,f32(hit.instance_id),0.);
  }}
 }}
 "#,
         origin.x, origin.y, origin.z
     );
-    ray_dispatch(device, queue, scene, &body, 1)[0]
+    let [distance, red, instance, _] = ray_dispatch(device, queue, scene, &body);
+    [distance, red, instance]
 }
 
 /// Whether the segment from `origin` down -Z to `length` metres meets none
@@ -220,10 +216,10 @@ fn segment_visible(
 "#,
         origin.x, origin.y, origin.z
     );
-    ray_dispatch(device, queue, scene, &body, 1)[0][0] == 1.
+    ray_dispatch(device, queue, scene, &body)[0] == 1.
 }
 
-/// `body`'s `count` results, run over the scene's ray buffers after updating
+/// `body`'s result, run over the scene's ray buffers after updating
 /// them for a traced frame, and over its object records, which every
 /// traversal reads (an instance's material override, `scene_accepts_triangle`).
 fn ray_dispatch(
@@ -231,19 +227,15 @@ fn ray_dispatch(
     queue: &wgpu::Queue,
     scene: &mut Scene,
     body: &str,
-    count: usize,
-) -> Vec<[f32; 4]> {
+) -> [f32; 4] {
     scene.update_rays(queue, 0, false);
     let scene = &*scene;
     dispatch(
         device,
         queue,
-        crate::shading::compose(&[
-            &crate::shading::SCENE_RAYS_PORTABLE,
-            &crate::shading::VERTEX_PULL,
-        ]),
+        crate::shading::compose(&[&crate::shading::SCENE_RAYS_PORTABLE]),
         body,
-        count,
+        1,
         |pipeline| {
             // Group 1 as the scene binds it, with an auto layout.
             let entries = [
@@ -269,7 +261,7 @@ fn ray_dispatch(
                 entries: &entries,
             }))
         },
-    )
+    )[0]
 }
 
 // Plausible defects: rays hit a masked material's cut-out texels (no
@@ -324,125 +316,6 @@ fn rays_pass_through_cut_out_texels_and_blended_surfaces() {
             distance > 3.,
             "the any-hit visibility of 3 m from x = {x}"
         );
-    }
-}
-
-// Plausible defects: a model whose meshes together name more than 65,536
-// lightmap charts refused, as when a model kept one chart table (#182); or
-// a mesh's lookups reading another mesh's table or charts past the 16-bit
-// index aliased, as when its record names the wrong table, or a table
-// start the model's placement did not rebase, so the raster passes'
-// pulled vertices or a ray hit take another surface's chart. The oracle is
-// the content given: each triangle of each mesh names its own chart bounds,
-// which every corner pulled at the mesh word the draw lists name, and a
-// ray's hit on the triangle, must decode exactly, since bounds are stored
-// as given. Hyperdrive's courses name over 100,000 charts across meshes,
-// one a triangle.
-#[test]
-fn a_model_names_more_lightmap_charts_across_its_meshes_than_one_mesh_may() {
-    let Some((device, queue)) = test_support::device() else {
-        return;
-    };
-    // Two meshes of a chart a triangle: 66,000 charts, the second mesh's
-    // from its triangle 32,536 past the 65,536 one table can index.
-    const TRIANGLES: u32 = 33_000;
-    let cell = |mesh: u32, triangle: u32| {
-        let at = mesh * TRIANGLES + triangle;
-        Vec3::new((at % 512) as f32, (at / 512) as f32, 0.)
-    };
-    let bounds = |mesh: u32, triangle: u32| {
-        let at = (mesh * TRIANGLES + triangle) as f32;
-        [at / 131_072., 0.25, (at + 1.) / 131_072., 0.75]
-    };
-    let mut asset = test_support::cube();
-    asset.meshes = (0..2)
-        .map(|mesh| asset::CpuMesh {
-            vertices: (0..TRIANGLES)
-                .flat_map(|triangle| {
-                    [[0.1, 0.1], [0.9, 0.1], [0.5, 0.9]].map(|[x, y]| asset::Vertex {
-                        position: (cell(mesh, triangle) + Vec3::new(x, y, 0.)).to_array(),
-                        normal: [0., 0., 1.],
-                        lightmap_bounds: bounds(mesh, triangle),
-                        ..bytemuck::Zeroable::zeroed()
-                    })
-                })
-                .collect(),
-            indices: (0..3 * TRIANGLES).collect(),
-            material: 0,
-            deformation: Default::default(),
-        })
-        .collect();
-    let mut scene = Scene::new(&device, &queue);
-    let (ids, instance) = test_support::add_static(&device, &queue, &mut scene, asset);
-    let model = scene.drawn_model(ids.model).ray;
-    // Each mesh's first, middle and last triangles, and the second mesh's
-    // whose charts are the model's 65,536th and 65,537th (and the first
-    // mesh's alike).
-    let samples: Vec<(u32, u32)> = (0..2)
-        .flat_map(|mesh| {
-            [
-                0,
-                1,
-                TRIANGLES / 2,
-                65_535 - TRIANGLES,
-                65_536 - TRIANGLES,
-                TRIANGLES - 1,
-            ]
-            .map(|triangle| (mesh, triangle))
-        })
-        .collect();
-    let calls: String = samples
-        .iter()
-        .enumerate()
-        .map(|(index, &(mesh, triangle))| {
-            let origin = cell(mesh, triangle) + Vec3::new(0.5, 0.4, 1.);
-            format!(
-                " sample({}u,{}u,{triangle}u,vec3<f32>({},{},{}));\n",
-                index * 5,
-                model.mesh_word(mesh as usize),
-                origin.x,
-                origin.y,
-                origin.z
-            )
-        })
-        .collect();
-    // Per sample: the hit's chart bounds; whether it hit, its mesh and its
-    // triangle; and each corner's chart bounds as raster pulls it.
-    let body = format!(
-        r#"
-@group(0) @binding(0) var<storage,read_write> result:array<vec4<f32>>;
-fn sample(at:u32,mesh:u32,triangle:u32,origin:vec3<f32>) {{
- let direction=vec3(0.,0.,-1.);
- let hit=scene_decode_hit(scene_trace_nearest(SceneRay(vec4(origin,0.),vec4(direction,2.)),SCENE_SIDES_AS_RASTER),origin,direction);
- result[at]=hit.lightmap_bounds;
- result[at+1u]=vec4(select(0.,1.,hit.hit),f32(hit.mesh_id),f32(hit.primitive_id),0.);
- for(var corner=0u;corner<3u;corner++) {{
-  result[at+2u+corner]=scene_v4(scene_source_vertex({object}u,mesh,triangle*3u+corner,true).lightmap_chart);
- }}
-}}
-@compute @workgroup_size(1) fn observe() {{
-{calls}}}
-"#,
-        object = instance.index()
-    );
-    let results = ray_dispatch(&device, &queue, &mut scene, &body, samples.len() * 5);
-    for (&(mesh, triangle), result) in samples.iter().zip(results.chunks_exact(5)) {
-        let expected = bounds(mesh, triangle);
-        assert_eq!(
-            result[1],
-            [1., mesh as f32, triangle as f32, 0.],
-            "the ray at mesh {mesh}'s triangle {triangle} hit elsewhere"
-        );
-        assert_eq!(
-            result[0], expected,
-            "a ray hit's chart on mesh {mesh}'s triangle {triangle}"
-        );
-        for (corner, pulled) in result[2..].iter().enumerate() {
-            assert_eq!(
-                *pulled, expected,
-                "raster's chart at corner {corner} of mesh {mesh}'s triangle {triangle}"
-            );
-        }
     }
 }
 
@@ -739,21 +612,6 @@ fn static_instances_write_no_motion_and_moving_ones_measure_from_the_last_submit
         [0.; 3],
         "a static instance moved"
     );
-    // A static instance takes baked light from charts, never a cube.
-    assert!(matches!(
-        scene.set_instance_baked_irradiance(
-            &queue,
-            fixed,
-            static_lighting::AmbientCube {
-                irradiance: [[1.; 3]; 6]
-            }
-        ),
-        Err(SceneError::StaticInstance)
-    ));
-    assert_eq!(
-        uploaded_record(&device, &queue, &mut scene, fixed).cube,
-        [0.; 3]
-    );
     assert_eq!(motion(&mut scene, moving), [3., 0., 0.]);
     // Submitted, then not posed again: the next frame shows it still.
     scene.test_frame(&device, &queue);
@@ -856,23 +714,12 @@ fn ended_and_foreign_identities_are_refused_and_change_nothing() {
             Err(SceneError::UnknownInstance)
         ));
         assert!(matches!(
-            scene.set_instance_baked_irradiance(
-                &queue,
-                id,
-                static_lighting::AmbientCube {
-                    irradiance: [[5.; 3]; 6]
-                }
-            ),
-            Err(SceneError::UnknownInstance)
-        ));
-        assert!(matches!(
             scene.remove_instance(id),
             Err(SceneError::UnknownInstance)
         ));
     }
     let record = uploaded_record(&device, &queue, &mut scene, current);
     assert_eq!(record.position, [2., 0., 0.]);
-    assert_eq!(record.cube, [0.; 3]);
     assert_eq!(
         scene.instance(current).unwrap().pose,
         at(ids.model, 2.).pose
@@ -894,9 +741,8 @@ fn ended_and_foreign_identities_are_refused_and_change_nothing() {
 }
 
 // Plausible defects: content added at a removed index shows the removed
-// content's geometry, ray record, lightmap eligibility, motion or ambient
-// cube. The oracles: a ray's hit distance and material record, and the
-// uploaded object record.
+// content's geometry, ray record or motion. The oracles are a ray's hit
+// distance and material record, and the uploaded object record.
 #[test]
 fn reused_indices_show_no_earlier_geometry_record_or_motion() {
     let Some((device, queue)) = test_support::device() else {
@@ -907,36 +753,14 @@ fn reused_indices_show_no_earlier_geometry_record_or_motion() {
     near.materials[0].base = [0.25, 0., 0., 1.];
     near.materials[0].double_sided = true;
     let near = scene.add_asset(&device, &queue, near).unwrap();
-    scene
-        .set_lightmap(
-            &device,
-            &queue,
-            &static_lighting::Lightmap {
-                size: [1, 1],
-                uv_scale_offset: [1., 1., 0., 0.],
-                irradiance: vec![[1.; 3]],
-                directionality: vec![],
-            },
-            &near.materials,
-        )
-        .unwrap();
     let at = |model, x: f32| state(model, Mat4::from_translation(Vec3::X * x));
     let first = scene
         .add_instance(&device, &queue, at(near.model, 0.), Mobility::Moving)
         .unwrap();
-    scene
-        .set_instance_baked_irradiance(
-            &queue,
-            first,
-            static_lighting::AmbientCube {
-                irradiance: [[3.; 3]; 6],
-            },
-        )
-        .unwrap();
     scene.test_frame(&device, &queue);
     assert_eq!(
         trace(&device, &queue, &mut scene, Vec3::ZERO),
-        [2., 0.25, 1., 0.]
+        [2., 0.25, 0.]
     );
     scene.remove_instance(first).unwrap();
     scene.remove_model(near.model).unwrap();
@@ -958,12 +782,8 @@ fn reused_indices_show_no_earlier_geometry_record_or_motion() {
         "the new instance moved from the old one's pose"
     );
     assert_eq!(
-        record.cube, [0.; 3],
-        "the new instance took the old one's ambient cube"
-    );
-    assert_eq!(
         trace(&device, &queue, &mut scene, Vec3::X * 4.),
-        [5., 0.75, 0., 0.],
+        [5., 0.75, 0.],
         "the reused index hit the old geometry or material record"
     );
 }
@@ -1418,7 +1238,7 @@ fn content_survives_buffer_growth() {
     let before = observe(&mut scene);
     let owner = u32::from_le_bytes(before.0[..4].try_into().unwrap());
     assert_eq!(owner, diagnostics::source_id(instance));
-    assert_eq!(before.2, [2., 0.78, 0., 0.]);
+    assert_eq!(before.2, [2., 0.78, 0.]);
     // Hidden content: more records, textures, materials and geometry.
     let mut textured = quad.clone();
     textured.images = vec![crate::asset::Image::Rgba8(image::RgbaImage::from_pixel(
@@ -1829,8 +1649,6 @@ fn anisotropic_filtering_keeps_a_receding_textures_detail() {
             .map(|(x, z)| asset::Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [x, 0., z],
                 normal: [0., 1., 0.],
                 uv: [x / 2., z / 2.],
@@ -1913,70 +1731,6 @@ fn anisotropic_filtering_keeps_a_receding_textures_detail() {
     );
 }
 
-// The setter must reject every invalid irradiance channel before replacing
-// either the retained cube or the GPU object record. The irradiance contract
-// supplies the bounds; counters expose writes even if CPU state is restored.
-#[test]
-fn baked_irradiance_rejects_invalid_channels_without_replacing_the_cube() {
-    let Some((device, queue)) = test_support::device() else {
-        return;
-    };
-    let mut scene = Scene::new(&device, &queue);
-    let model = scene
-        .add_asset(&device, &queue, test_support::cube())
-        .unwrap()
-        .model;
-    let id = scene
-        .add_instance(
-            &device,
-            &queue,
-            state(model, Mat4::IDENTITY),
-            Mobility::Moving,
-        )
-        .unwrap();
-    let cube = static_lighting::AmbientCube {
-        irradiance: [[0., 0.25, 65504.]; 6],
-    };
-    scene
-        .set_instance_baked_irradiance(&queue, id, cube)
-        .unwrap();
-    for face in 0..6 {
-        for channel in 0..3 {
-            for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 65505.] {
-                let mut invalid = cube;
-                invalid.irradiance[face][channel] = value;
-                let uploads = crate::counters::snapshot();
-                assert!(
-                    matches!(
-                        scene.set_instance_baked_irradiance(&queue, id, invalid),
-                        Err(SceneError::InvalidIrradiance)
-                    ),
-                    "face {face}, channel {channel}, {value}"
-                );
-                assert_eq!(
-                    scene
-                        .instances
-                        .slots
-                        .get(id)
-                        .unwrap()
-                        .baked_irradiance
-                        .irradiance,
-                    cube.irradiance
-                );
-                assert_eq!(
-                    crate::counters::snapshot().since(&uploads).uploaded_bytes(),
-                    0,
-                    "a rejected cube reached the GPU"
-                );
-            }
-        }
-    }
-    assert_eq!(
-        uploaded_record(&device, &queue, &mut scene, id).cube,
-        cube.irradiance[0]
-    );
-}
-
 // The same core validator serves authored uploads and edits. Non-finite
 // normal/bump scales must fail both routes without overwriting a material or
 // uploading shading records, while finite signed scales remain usable.
@@ -2039,75 +1793,6 @@ fn material_normal_scales_reject_nonfinite_values_without_replacing_the_material
             )
             .unwrap();
     }
-}
-
-// A rejected chart must preserve the texture, chart and eligibility of the
-// previous lightmap. Real ray hits read material eligibility from GPU records,
-// so accidentally changing the selected materials cannot hide in CPU state.
-#[test]
-fn lightmap_rejects_nonfinite_charts_without_replacing_the_bake() {
-    let Some((device, queue)) = test_support::device() else {
-        return;
-    };
-    let mut scene = Scene::new(&device, &queue);
-    let first = scene
-        .add_asset(&device, &queue, asset_of(plane(0., [0.; 2], 1., false)))
-        .unwrap();
-    let second = scene
-        .add_asset(&device, &queue, asset_of(plane(0., [0.; 2], 1., false)))
-        .unwrap();
-    for (asset, x) in [(&first, 0.), (&second, 4.)] {
-        scene
-            .add_instance(
-                &device,
-                &queue,
-                state(asset.model, Mat4::from_translation(Vec3::X * x)),
-                Mobility::Static,
-            )
-            .unwrap();
-    }
-    let map = static_lighting::Lightmap {
-        size: [1, 1],
-        uv_scale_offset: [-2., 0., 0.25, -0.5],
-        irradiance: vec![[0.5, 1., 2.]],
-        directionality: vec![],
-    };
-    scene
-        .set_lightmap(&device, &queue, &map, &first.materials)
-        .unwrap();
-    let texture = scene.static_lighting.lightmap.irradiance.clone();
-    for coordinate in 0..4 {
-        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let mut invalid = map.clone();
-            invalid.uv_scale_offset[coordinate] = value;
-            invalid.irradiance = vec![[10.; 3]];
-            let uploads = crate::counters::snapshot();
-            assert!(
-                matches!(
-                    scene.set_lightmap(&device, &queue, &invalid, &second.materials),
-                    Err(SceneError::InvalidLightmap)
-                ),
-                "coordinate {coordinate}, {value}"
-            );
-            assert_eq!(scene.static_lighting.lightmap_chart, map.uv_scale_offset);
-            assert_eq!(scene.static_lighting.lightmap.irradiance, texture);
-            assert_eq!(
-                crate::counters::snapshot().since(&uploads).uploaded_bytes(),
-                0,
-                "a rejected lightmap reached the GPU"
-            );
-        }
-    }
-    assert_eq!(
-        trace(&device, &queue, &mut scene, Vec3::new(0., 0., 2.))[2],
-        1.,
-        "the previous material lost lightmap eligibility"
-    );
-    assert_eq!(
-        trace(&device, &queue, &mut scene, Vec3::new(4., 0., 2.))[2],
-        0.,
-        "the rejected map changed material eligibility"
-    );
 }
 
 /// What the GPU holds of an instance's shader data and its material's

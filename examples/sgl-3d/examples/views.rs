@@ -51,8 +51,6 @@ fn cuboid(center: Vec3, size: Vec3, material: usize) -> CpuMesh {
                 uv: [(s + 1.) * 0.5, (t + 1.) * 0.5],
                 color: [1.; 4],
                 tangent: [u.x, u.y, u.z, 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
             });
         }
         mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| start + i));

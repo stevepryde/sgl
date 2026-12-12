@@ -60,13 +60,9 @@ pub enum SceneError {
     CompressedImageViews,
     /// A mesh index names no vertex of its mesh.
     IndexOutOfRange,
-    /// A vertex position, UV or lightmap UV is not finite, a mesh's UVs span
+    /// A vertex position or UV is not finite, a mesh's UVs span
     /// more than `f32` holds, or a vertex normal is zero or not finite.
     NonFiniteGeometry,
-    /// A mesh's vertices name more than 65,536 distinct lightmap chart
-    /// bounds (`Vertex::lightmap_bounds`). `mesh` is its index among the
-    /// model's meshes, an asset's mesh index through `Scene::add_asset`.
-    TooManyLightmapCharts { mesh: usize },
     /// A pose is not finite or not invertible.
     InvalidPose,
     /// A material's metallic, roughness, clearcoat, clearcoat roughness or
@@ -117,9 +113,6 @@ pub enum SceneError {
     /// A level of detail names a mesh of the model it details, which draws
     /// all its meshes.
     LodInSameModel,
-    /// An ambient cube was given to a static instance, which takes baked
-    /// diffuse light from lightmap charts and the irradiance atlas.
-    StaticInstance,
     /// A light's position, colour, intensity, range or specular scale is
     /// not finite, or not positive where it must be, its shadow opacity is
     /// outside 0..=1, a spot's direction is zero or its angles are not
@@ -132,19 +125,6 @@ pub enum SceneError {
     InvalidDecal,
     /// A PMREM atlas's texels do not match its dimensions.
     InvalidEnvironmentMap,
-    /// A lightmap's texels do not match its size, or its UV scale/offset is
-    /// not finite.
-    InvalidLightmap,
-    /// Directionality neither is empty nor matches its chart with finite
-    /// [0, 1] lobes, or it holds a lobe that rounds to the reserved all-zero
-    /// RGBA8 lobe.
-    InvalidDirectionality,
-    /// An irradiance atlas's layers do not match its size (for a compressed
-    /// atlas, nonzero multiples of 4).
-    InvalidIrradianceAtlas,
-    /// Irradiance outside the finite nonnegative RGBA16F range, or a
-    /// compressed atlas's scale that is not finite and nonnegative.
-    InvalidIrradiance,
     /// The device lacks the image format’s BC, ETC2 or ASTC compression feature.
     CompressionUnsupported,
     /// Heat geometry is not a triangle list of at most
@@ -174,17 +154,6 @@ pub enum SceneError {
     /// A dynamic GI volume's origin or spacing is not finite, its spacing
     /// not positive, or it has fewer than two probes along an axis.
     InvalidDynamicGiVolume,
-    /// An irradiance volume's origin or cell size is not finite, its cell
-    /// size not positive, or it has no cell along an axis.
-    InvalidIrradianceVolume,
-    /// A prepared irradiance region's corner is not finite, it has no cell
-    /// along an axis, its values are not one per cell, or a value's light is
-    /// not finite, nonnegative and within RGBA16F range or its sky
-    /// visibility not within 0..=1.
-    InvalidIrradianceRegion,
-    /// No irradiance volume is installed, or an irradiance region's corner
-    /// is off its lattice or the region not wholly within it.
-    IrradianceRegionOutside,
     /// The shader was removed, or another scene issued its identity; or a
     /// material names such a shader.
     UnknownShader,
@@ -270,13 +239,7 @@ impl std::fmt::Display for SceneError {
             }
             Self::IndexOutOfRange => "a mesh index names no vertex",
             Self::NonFiniteGeometry => {
-                "vertex positions, UVs and lightmap UVs must be finite, a mesh's UVs span a finite extent, and normals finite and not zero"
-            }
-            Self::TooManyLightmapCharts { mesh } => {
-                return write!(
-                    f,
-                    "mesh {mesh}'s vertices may name at most 65536 distinct lightmap chart bounds"
-                );
+                "vertex positions and UVs must be finite, a mesh's UVs span a finite extent, and normals finite and not zero"
             }
             Self::InvalidPose => "a pose must be finite and invertible",
             Self::InvalidMaterialFactors => {
@@ -310,9 +273,6 @@ impl std::fmt::Display for SceneError {
             Self::TooManyLods => "a mesh takes at most 8 levels of detail",
             Self::TooManySections => "a mesh holds at most 65,536 sections of 128 triangles",
             Self::LodInSameModel => "a level of detail must be a mesh of another model",
-            Self::StaticInstance => {
-                "a static instance takes baked light from charts, not an ambient cube"
-            }
             Self::InvalidLight => {
                 "a light needs a finite position, nonnegative colour, intensity and specular scale, a shadow opacity in 0..=1, a positive range, a spot a nonzero direction with 0 <= inner <= outer < pi/2, and a cookie a spot of positive outer angle and an up not parallel to its direction"
             }
@@ -321,16 +281,6 @@ impl std::fmt::Display for SceneError {
             }
             Self::InvalidEnvironmentMap => {
                 "PMREM atlas dimensions do not match its RGBA16F data"
-            }
-            Self::InvalidLightmap => "static lightmap dimensions do not match its texels or its UV scale/offset is not finite",
-            Self::InvalidDirectionality => {
-                "directionality must be empty or match the chart with finite [0,1] lobes; a lobe that rounds to all-zero RGBA8 is reserved"
-            }
-            Self::InvalidIrradianceAtlas => {
-                "irradiance atlas layers do not match its size; compressed sizes are nonzero multiples of 4"
-            }
-            Self::InvalidIrradiance => {
-                "irradiance and its scale must be finite, nonnegative and within RGBA16F range"
             }
             Self::CompressionUnsupported => {
                 "compressed content needs its matching BC, ETC2 or ASTC device feature"
@@ -356,15 +306,6 @@ impl std::fmt::Display for SceneError {
             Self::InvalidOrigin => "a render origin must be finite and keep every position the scene holds finite",
             Self::InvalidDynamicGiVolume => {
                 "a dynamic GI volume needs a finite origin, a finite positive spacing and at least two probes along each axis"
-            }
-            Self::InvalidIrradianceVolume => {
-                "an irradiance volume needs a finite origin, a finite positive cell size and at least one cell along each axis"
-            }
-            Self::InvalidIrradianceRegion => {
-                "an irradiance region needs a finite corner, at least one cell along each axis and one valid cell value per cell: finite nonnegative light within RGBA16F range and sky visibility in 0..=1"
-            }
-            Self::IrradianceRegionOutside => {
-                "an irradiance region must lie on the installed irradiance volume's lattice and wholly within it"
             }
             Self::UnknownShader => "the shader is not in this scene",
             Self::ShaderInUse => "a material names the shader",

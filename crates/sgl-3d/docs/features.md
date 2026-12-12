@@ -23,9 +23,9 @@ which `graphics_device::limits` requests from the adapter:
 later, DX12, Chrome's upper tier), `Basic` below, down to WebGPU's default
 16 (a browser's default adapter, iOS GPUs older than Apple4 at 23); a
 Vulkan driver lands in either, by its `maxPerStageResources`.
-`Renderer::binding_tier` reports it. On `Basic` baked light from a
-lightmap or irradiance atlas is non-directional, dynamic GI is off
-(`Renderer::dynamic_gi_in_effect`), so are volume paths
+`Renderer::binding_tier` reports it. Both tiers support baked and live
+specular probes. On `Basic`, dynamic GI is off
+(`Renderer::dynamic_gi_in_effect`), as are volume paths
 (`Renderer::volume_paths_in_effect`), a material's anisotropy, clearcoat,
 iridescence, transmission, thickness, sheen, diffuse transmission, specular
 and specular colour maps give way to their factors (a clearcoat normal map
@@ -73,8 +73,7 @@ them through unrefracted. A probe captured on an
   the second set or transformed draws with pipelines of its own, a second
   set costs its meshes 4 bytes a vertex, and first-set content pays nothing
   ([Material textures](../README.md#material-textures)). `TEXCOORD_1`
-  also loads as `Vertex::lightmap_uv`, the static irradiance atlas chart,
-  whatever the maps sample.
+  loads as `Vertex::uv1`.
   `asset::load` (a file), `load_slice` (bytes), `load_slice_in_browser`
   (bytes; the browser's way, its images decoded by the browser off the
   page's thread into `Image::Browser`, which decals cannot take),
@@ -171,8 +170,9 @@ them through unrefracted. A probe captured on an
   A model arrives as a `PreparedModel`, built from its meshes with
   `PreparedModel::new` on any thread, so geometry made at run time is
   prepared on the game's workers and the scene only places and copies it.
-  Each vertex packs into 32 bytes: exact positions, normals and tangents
-  within 0.01°, 16-bit UVs across each mesh's UV rectangle, vertex colours
+  Each vertex packs into 28 bytes with one UV set. It keeps exact positions,
+  normals and tangents within 0.01°, 16-bit UVs across each mesh's UV
+  rectangle, and vertex colours
   as 8-bit sRGB clamped to 0..1
   ([limits](../README.md#asset-and-environment-limits)).
   Buffers grow as content is added; content in use cannot be removed.
@@ -220,10 +220,10 @@ them through unrefracted. A probe captured on an
   `examples/planar_reflections.rs`.
 - **Instances**: model placements (`InstanceState`; `InstanceState::new(model)`
   is at the origin and shown in every view), static or moving. Static
-  instances are what bakes and probe captures contain and write no motion;
-  moving ones are posed each frame with `Scene::set_instance` (and
-  `set_instance_deformation` when their model deforms) and write motion from
-  the last submitted frame.
+  instances write no motion. Baked specular probes capture static instances.
+  Live refreshes also show moving instances. Pose them each frame with
+  `Scene::set_instance` and, for deforming models, `set_instance_deformation`.
+  They write motion from the last submitted frame.
 - **Render origin**: positions are `f32` in the scene's render frame, which
   `Scene::move_origin` moves by an exact delta, so a large or streamed world
   renders near the origin. Motion, shadow caches and histories carry across
@@ -368,7 +368,7 @@ them through unrefracted. A probe captured on an
   (`FrameInput::ambient_floor`, `AmbientFloor`, off by default): weighted by
   `saturate(1 - sky_visibility)` and attenuating smoothly from `near_distance`
   down to `far_scale` at `far_distance`, applied solely in camera views
-  (excluded from DDGI probe hits and static probe captures) before material
+  (excluded from DDGI probe hits and specular probe captures) before material
   occlusion and XeGTAO across inline and deferred GI.
 - **Authored glTF lights** (`KHR_lights_punctual`): `Asset::lights` holds
   each light a file defines and each node that places it. `PunctualLight::place`
@@ -379,10 +379,8 @@ them through unrefracted. A probe captured on an
   `Light`, `LightShape`), culled on the GPU into 32-pixel screen tiles
   over the opaque depth each frame so each pixel pays only for the lights
   that reach it, up to 8,192 lights and decals in view (a probe capture's cluster is the whole scene, a ray hit's the
-  view, a dynamic GI probe ray's the volume). A `baked` light lights only
-  receivers without baked lighting (moving instances, and static ones with
-  no lightmap or assigned atlas chart), leaving the rest to the game's bake,
-  and casts ray-traced shadow rays only at those receivers; `specular` scales its
+  view, a dynamic GI probe ray's the volume). Lights affect static and
+  moving receivers. Each light's `specular` scales its
   highlights (0 for a fixture already reflected as an emitter, which also
   lights the base whole beneath a coat or sheen), and
   `fog_energy` its light in the volumetric fog (at most 0.001 leaves it out
@@ -408,9 +406,8 @@ them through unrefracted. A probe captured on an
   gobo) from the decal atlas over the square twice its outer angle across,
   its top toward `up`, multiplying the light by the image's colour times
   its alpha (sampled as sRGB) on surfaces, reflections' and GI's ray hits
-  and in the fog, whatever its shadow; a `baked` light's pattern belongs in
-  the game's bake. The lit pipelines sample cookies only while the scene
-  holds one.
+  and in the fog, whatever its shadow. The lit pipelines sample cookies
+  only while the scene holds one.
 - **Local-light shadows**: lights with `casts_shadow` share one shadow atlas,
   sized and chosen by screen coverage; lights beyond its room are lit without
   a shadow (`View::local_shadow_stats` counts them). Each view has its own
@@ -444,46 +441,6 @@ them through unrefracted. A probe captured on an
   `FrameInput::atmosphere` is on; not in probe captures or ray hits.
   `Sky` scales the air's densities, sets the ground's height and albedo and
   the discs.
-- **Baked diffuse**, authored and baked by the game: a lightmap for chosen
-  materials of static instances (`Scene::set_lightmap`) and a static
-  irradiance atlas, BC6H/BC7-compressed for shipping
-  (`set_compressed_static_irradiance_atlas`), both textures with optional
-  directionality that the hardware filters (on the `Extended` binding tier;
-  `Basic` reads none), and ambient cubes for moving
-  instances (`set_instance_baked_irradiance`). A fixture in the bake can also
-  be a baked scene light, which lights moving instances live; its light then
-  stays out of their ambient cubes. Every indirect source (the environment,
-  the hemisphere fill, these and both volumes) lights a material alike.
-  Baked light adds to the frame's ambient (the environment's diffuse light
-  and the hemisphere fill), which only the two volumes below replace: bake
-  without the sky and the fill, or lower `FrameInput::hemisphere_light` and
-  `diffuse_environment` where the bake holds them.
-  While an atlas is installed, a static instance's vertex with a
-  `lightmap_uv` (a glTF's `TEXCOORD_1`) samples it and takes no baked
-  lights: set `lightmap_uv` to `[0, 0]` on models the bake does not chart,
-  such as one exported with a second UV map for AO.
-- **Irradiance volume**: diffuse light the game computes over a lattice of
-  cells (`Scene::set_irradiance_volume`, `IrradianceVolume`,
-  `IrradianceVolumeRole`; a port of
-  Bevy's irradiance volume), such as a voxel world's propagated sky and
-  block light at a metre, each cell an ambient cube of its own light and the
-  sky's visibility from each face (`IrradianceCell`), written by region from a box prepared on any thread
-  (`PreparedIrradianceRegion`, `Scene::write_irradiance_cells`) with no
-  geometry or bake replaced, and scrolled with the camera by installing it
-  at a new origin (same-lattice installs also update `role` and `step` in place
-  without reallocating the 3D texture, and placement or cell edits wake a
-  converged dynamic GI stack). `IrradianceVolume::step` (`0.0..=1.0`, `0.0` by
-  default) continuously shapes intra-cell sampling from standard hardware
-  trilinear filtering (`0.0`) toward sharp cell-edge plateaus (`1.0`). Under
-  `IrradianceVolumeRole::Override` (default), static and moving surfaces
-  without a chart take the volume in place of the dynamic GI volume, ambient
-  cubes and the frame's ambient, which its sky visibility lets through; under
-  `IrradianceVolumeRole::Baseline`, dynamic GI cascades run above the volume
-  (flooring active GI at the volume's light and capping its sky visibility,
-  handing over to the volume outside cascades or in occluded probe cells in
-  both inline shading and deferred GI, and gating directional sunlight and
-  escaped DDGI probe rays by the volume's sky visibility); the visibility
-  darkens the sky's share of environment specular too.
 - **Dynamic diffuse GI** (on the `Extended` binding tier): up to four
   volumes of probes the game places, finest first
   (`Scene::set_dynamic_gi_volumes`, `DynamicGiVolume`): a surface takes the
@@ -500,9 +457,10 @@ them through unrefracted. A probe captured on an
   through the scene (Wicked Engine's DDGI), near probes every frame and far
   ones in turn, within a per-frame budget of rays: coloured bounce light
   from the frame's and the scene's lights, emitters and the sky, shadowed
-  by rays where the lights cast shadows, on static surfaces without a bake
-  and on moving instances in place of their ambient cubes and the frame's
-  ambient, fading out over one spacing past the volume. Probes strictly behind
+  by rays where the lights cast shadows. Both static and moving surfaces
+  receive this light in place of the environment's diffuse light and the
+  hemisphere fill. The frame's ambient light returns over one probe spacing
+  beyond the volume and applies in full with GI off. Probes strictly behind
   a surface's geometric tangent plane are suppressed when open front-side
   probes exist in its cell, cells whose surviving probes are all wall-occluded
   leave visible-light capacity for coarser cascades while keeping accumulated

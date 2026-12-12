@@ -7,8 +7,7 @@ use crate::renderer::test_frame::TestRenderer;
 use crate::settings::{self, DynamicGiQuality, Settings};
 use crate::shading::gbuffer;
 use crate::{
-    AlphaMode, Camera, DynamicGiVolume, FrameInput, InstanceState, IrradianceVolume, Mobility,
-    Scene, test_support,
+    AlphaMode, Camera, DynamicGiVolume, FrameInput, InstanceState, Mobility, Scene, test_support,
 };
 use glam::{Mat4, Vec3};
 
@@ -33,7 +32,7 @@ const EXTENDED_SAMPLED_TEXTURES: u32 = 48;
 // world-space reflections, ambient occlusion, fog under a procedural sky with
 // aerial perspective, contact shadows from a shadowed sun, whose lighting
 // pass binds the contact mask, and TAA, over an
-// irradiance volume and a dynamic GI volume) on a device of
+// dynamic GI volume) on a device of
 // those limits and no optional feature raise no validation error, the
 // device reports the Basic tier, and dynamic GI is reported off.
 #[test]
@@ -271,18 +270,6 @@ fn heaviest_frame(limits: wgpu::Limits, trace: wgpu::Trace) -> (BindingTier, Dyn
                 spacing: Vec3::splat(2.),
                 probes: [4, 4, 4],
             }],
-        )
-        .unwrap();
-    scene
-        .set_irradiance_volume(
-            &device,
-            &queue,
-            Some(IrradianceVolume {
-                origin: Vec3::splat(-4.),
-                cell_size: Vec3::ONE,
-                cells: [8, 8, 8],
-                ..IrradianceVolume::DEFAULT
-            }),
         )
         .unwrap();
     // A masked and a blended sprite batch in view, whose pipelines bind the

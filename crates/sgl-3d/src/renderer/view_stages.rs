@@ -225,13 +225,7 @@ pub(super) fn begin_view(
     // the local lights the atlas placed. The frame then draws the shadow
     // maps something reads.
     let mut slot_lights = traced_shadows.take_slot_lights();
-    slot_lights.fill(
-        input,
-        &values,
-        scene,
-        shadows.local.ranking(),
-        effective.layers.baked_lighting,
-    );
+    slot_lights.fill(input, &values, scene, shadows.local.ranking());
     let narrowed =
         super::effective::shadow_stages(effective, prepare.hardware_rays(), &slot_lights);
     let traced =

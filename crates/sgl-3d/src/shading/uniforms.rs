@@ -8,28 +8,18 @@ pub(crate) const DIRECTIONAL_LIGHT_SHADOW: u32 = 1;
 /// `Frame::flags`: the frame has a fog volume to sample (its volumetric fog
 /// or its sky's aerial perspective ran); draws fog themselves from it.
 pub(crate) const FRAME_FOG: u32 = 1;
-/// `Frame::flags`: baked (fixed) lighting is on.
-pub(crate) const FRAME_BAKED_LIGHTING: u32 = 2;
-/// `Frame::flags`: an irradiance atlas is installed.
-pub(crate) const FRAME_IRRADIANCE_ATLAS: u32 = 4;
 /// `Frame::flags`: the backdrop is `backdrop_color`, not the panorama.
 pub(crate) const FRAME_BACKDROP_COLOR: u32 = 8;
 /// `Frame::flags`: the camera's shadows take one hardware 2×2 tap.
 pub(crate) const FRAME_HARDWARE_SHADOW_FILTER: u32 = 32;
 /// `Frame::flags`: the dynamic GI volume lights the frame.
 pub(crate) const FRAME_DYNAMIC_GI: u32 = 64;
-/// `Frame::flags`: the irradiance volume lights the frame.
-pub(crate) const FRAME_IRRADIANCE_VOLUME: u32 = 128;
 /// `Frame::flags`: the backdrop is the procedural sky (`FrameEnvironment::Sky`):
 /// the sky-view table and the lights' discs.
 pub(crate) const FRAME_BACKDROP_SKY: u32 = 256;
 /// `Frame::flags`: the camera's shadows take the frame-independent soft
 /// (PCSS) filter (`Settings::soft_shadows`).
 pub(crate) const FRAME_SOFT_SHADOW_FILTER: u32 = 512;
-/// `Frame::flags`: the irradiance volume sits beneath dynamic GI cascades
-/// (`IrradianceVolumeRole::Baseline`), gating directional sunlight and
-/// escaped DDGI probe rays by sky visibility.
-pub(crate) const FRAME_IRRADIANCE_VOLUME_BASELINE: u32 = 1024;
 /// `Frame::flags`: the viewer-distance-attenuated ambient floor for
 /// sky-occluded interiors is active (`FrameInput::ambient_floor`).
 pub(crate) const FRAME_AMBIENT_FLOOR: u32 = 2048;
@@ -146,7 +136,6 @@ pub(crate) struct FrameUniform {
     pub reflection_yaw: f32,
     pub reflection_intensity: f32,
     pub elapsed_seconds: f32,
-    pub fixed_irradiance_scale: f32,
     pub visibility_mask: u32,
     /// `FRAME_*` bits.
     pub flags: u32,
@@ -157,26 +146,16 @@ pub(crate) struct FrameUniform {
     pub animation_phase: f32,
     /// `FrameInput::shadow_softness`, sanitized to finite and nonnegative.
     pub shadow_softness: f32,
-    /// WGSL aligns `lightmap_chart` to 16 bytes.
-    pub padding_chart: f32,
-    pub lightmap_chart: [f32; 4],
+    /// Align the array of cascade records to 16 bytes.
+    pub padding_cascades: [u32; 2],
     /// With `FRAME_DYNAMIC_GI`, the scene's dynamic GI cascades, finest
     /// first, and how many of them the frame holds.
     pub dynamic_gi_cascades:
         [crate::shading::dynamic_gi::CascadeUniform; crate::DYNAMIC_GI_MAX_CASCADES],
     pub dynamic_gi_cascade_count: u32,
-    /// WGSL aligns each `vec3` to 16 bytes.
-    pub padding_cascades: [u32; 3],
-    /// With `FRAME_IRRADIANCE_VOLUME`, the scene's irradiance volume: its
-    /// first cell's least corner, plateau stepping factor (`0.0..=1.0`), its
-    /// cells' size and their count on each axis.
-    pub irradiance_volume_origin: [f32; 3],
-    pub irradiance_volume_step: f32,
-    pub irradiance_volume_cell_size: [f32; 3],
     /// With `FRAME_AMBIENT_FLOOR`, residual share (`0.0..=1.0`) retained at
     /// and beyond `ambient_floor_far`.
     pub ambient_floor_far_scale: f32,
-    pub irradiance_volume_cells: [u32; 3],
     /// The last submitted frame's `elapsed_seconds` and `animation_phase`,
     /// which a material's vertex function evaluates motion at; this
     /// frame's after history restarts.
@@ -189,7 +168,7 @@ pub(crate) struct FrameUniform {
     /// With `FRAME_BACKDROP_SKY`, the camera's distance from the planet's
     /// centre, metres.
     pub sky_camera_radius: f32,
-    pub padding_sky: f32,
+    pub padding_sky: [u32; 2],
     /// With `FRAME_AMBIENT_FLOOR`, viewer-distance-attenuated ambient fill for
     /// sky-occluded interiors (`FrameInput::ambient_floor`): sky and ground
     /// irradiance / PI (pre-multiplied by `intensity / PI`) and near/far
@@ -214,7 +193,6 @@ pub(crate) struct FrameUniform {
 pub(crate) struct ObjectUniform {
     pub model: [[f32; 4]; 4],
     pub previous_model: [[f32; 4]; 4],
-    pub baked_irradiance: [[f32; 4]; 6],
     /// `OBJECT_*` bits.
     pub flags: u32,
     /// A deforming instance's vertices in the scene source: its positions

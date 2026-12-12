@@ -43,16 +43,12 @@ pub(crate) mod targets;
 pub(crate) mod trace_paths;
 
 use crate::FrameInput;
-use crate::content::irradiance_volume::{IrradianceVolume, IrradianceVolumeRole};
 use crate::content::lighting::{Backdrop, DirectionalLight, DirectionalShadow, FrameEnvironment};
 use crate::scene::dynamic_gi::ProbePlacement;
-use crate::scene::static_lighting::StaticLighting;
 use crate::shading::uniforms::{
     DIRECTIONAL_LIGHT_SHADOW, DirectionalLightUniform, FRAME_AMBIENT_FLOOR, FRAME_BACKDROP_COLOR,
-    FRAME_BACKDROP_SKY, FRAME_BAKED_LIGHTING, FRAME_DYNAMIC_GI, FRAME_FOG,
-    FRAME_HARDWARE_SHADOW_FILTER, FRAME_IRRADIANCE_ATLAS, FRAME_IRRADIANCE_VOLUME,
-    FRAME_IRRADIANCE_VOLUME_BASELINE, FRAME_SOFT_SHADOW_FILTER, FrameUniform, ShadowCascadeUniform,
-    VIEW_PROBE_CAPTURE, ViewUniform,
+    FRAME_BACKDROP_SKY, FRAME_DYNAMIC_GI, FRAME_FOG, FRAME_HARDWARE_SHADOW_FILTER,
+    FRAME_SOFT_SHADOW_FILTER, FrameUniform, ShadowCascadeUniform, VIEW_PROBE_CAPTURE, ViewUniform,
 };
 use bytemuck::Zeroable;
 use cascades::{Cascades, MAX_SHADOW_CASCADES};
@@ -309,9 +305,8 @@ pub(super) fn pack_ambient_floor(
     }
 }
 
-/// The frame data of `input` seen from `eye` for a scene with `baked`
-/// diffuse lighting and `irradiance_volume`, which lights the frame with
-/// baked lighting, with the directional `shadow`; `fog` is the layout of
+/// The frame data of `input` seen from `eye` with the directional
+/// `shadow`. The `fog` argument describes the layout of
 /// the frame's fog volume while it has one (its fog or its sky's aerial
 /// perspective ran), from which draws then fog, and
 /// `dynamic_gi` the dynamic GI cascades whose probes group 0 binds, which
@@ -320,12 +315,10 @@ pub(super) fn pack_ambient_floor(
 pub(crate) fn frame_uniform(
     input: &FrameInput,
     eye: Vec3,
-    (baked, irradiance_volume): (&StaticLighting, Option<IrradianceVolume>),
     shadow: &FrameShadow,
     fog: Option<crate::shading::fog::FogLayout>,
     dynamic_gi: &crate::content::dynamic_gi::Cascades<ProbePlacement>,
 ) -> FrameUniform {
-    let irradiance_volume = irradiance_volume.filter(|_| input.baked_lighting);
     let cascades = shadow.cascades.as_slice();
     let directional_lights = std::array::from_fn(|index| {
         directional_light(input, index, eye).map_or(DirectionalLightUniform::zeroed(), |light| {
@@ -396,18 +389,13 @@ pub(crate) fn frame_uniform(
         reflection_yaw: environment_yaw(input.reflection_environment.yaw),
         reflection_intensity: input.reflection_environment.intensity,
         elapsed_seconds: input.elapsed_seconds as f32,
-        fixed_irradiance_scale: baked.atlas_scale,
         visibility_mask: input.visibility_mask,
         shadow_softness: if input.shadow_softness.is_finite() {
             input.shadow_softness.max(0.)
         } else {
             1.
         },
-        padding_chart: 0.,
-        lightmap_chart: baked.lightmap_chart,
         flags: flag(fog.is_some(), FRAME_FOG)
-            | flag(input.baked_lighting, FRAME_BAKED_LIGHTING)
-            | flag(baked.atlas_installed, FRAME_IRRADIANCE_ATLAS)
             | flag(
                 matches!(input.backdrop, Backdrop::Color(_)),
                 FRAME_BACKDROP_COLOR,
@@ -425,37 +413,25 @@ pub(crate) fn frame_uniform(
                 FRAME_HARDWARE_SHADOW_FILTER,
             )
             | flag(dynamic_gi[0].is_some(), FRAME_DYNAMIC_GI)
-            | flag(irradiance_volume.is_some(), FRAME_IRRADIANCE_VOLUME)
-            | flag(
-                irradiance_volume
-                    .is_some_and(|volume| volume.role == IrradianceVolumeRole::Baseline),
-                FRAME_IRRADIANCE_VOLUME_BASELINE,
-            )
             | flag(floor.active, FRAME_AMBIENT_FLOOR),
         shadow_cascade_count: cascades.len() as u32,
         frame_count: shadow.frame_count,
         animation_phase: crate::shading::material::animation_phase(input.elapsed_seconds),
+        padding_cascades: [0; 2],
         dynamic_gi_cascades: dynamic_gi.map(|placement| {
             placement.map_or(bytemuck::Zeroable::zeroed(), |placement| {
                 placement.uniform()
             })
         }),
         dynamic_gi_cascade_count: dynamic_gi.iter().flatten().count() as u32,
-        padding_cascades: [0; 3],
-        irradiance_volume_origin: irradiance_volume
-            .map_or([0.; 3], |volume| volume.origin.to_array()),
-        irradiance_volume_step: irradiance_volume.map_or(0., |volume| volume.step),
-        irradiance_volume_cell_size: irradiance_volume
-            .map_or([0.; 3], |volume| volume.cell_size.to_array()),
         ambient_floor_far_scale: floor.far_scale,
-        irradiance_volume_cells: irradiance_volume.map_or([0; 3], |volume| volume.cells),
         // A frame without history evaluates its motion at its own time.
         previous_elapsed_seconds: input.elapsed_seconds as f32,
         previous_animation_phase: crate::shading::material::animation_phase(input.elapsed_seconds),
         // Nor has its sky turned.
         previous_backdrop_yaw: backdrop_yaw,
         sky_camera_radius,
-        padding_sky: 0.,
+        padding_sky: [0; 2],
         ambient_floor_sky: floor.sky,
         ambient_floor_near: floor.near,
         ambient_floor_ground: floor.ground,

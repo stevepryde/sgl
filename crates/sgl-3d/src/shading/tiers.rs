@@ -13,14 +13,13 @@ pub(crate) static BIND_LIT_EXTENDED: Module = Module {
     source: sgl_post_fx::embed_wgsl!("bind_lit_extended.wgsl"),
     deps: &[&BIND_LIT],
 };
-/// The lit provider of the Extended binding tier: the baked maps'
-/// directional lobes and the dynamic GI volume's irradiance.
+/// The Extended tier samples the dynamic GI volume.
 pub(crate) static LIT_EXTENDED: Module = Module {
     name: "lit_extended",
-    source: sgl_post_fx::embed_wgsl!("lit_extended.wgsl"),
+    source: "",
     deps: &[&BIND_LIT_EXTENDED, &DYNAMIC_GI_SAMPLE],
 };
-/// The lit provider of the Basic binding tier: no lobe and no dynamic GI.
+/// The lit provider of the Basic binding tier: no dynamic GI.
 pub(crate) static LIT_BASIC: Module = Module {
     name: "lit_basic",
     source: sgl_post_fx::embed_wgsl!("lit_basic.wgsl"),

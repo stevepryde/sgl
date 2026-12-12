@@ -96,8 +96,6 @@ pub fn quad(mesh: &mut CpuMesh, corner: Vec3, u: Vec3, v: Vec3, shade: f32) {
         mesh.vertices.push(Vertex {
             uv1: [0.0; 2],
             tangent: u.normalize().extend(1.).to_array(),
-            lightmap_bounds: [0., 0., 1., 1.],
-            lightmap_uv: [0.; 2],
             position: (corner + u * s + v * t).to_array(),
             normal: normal.to_array(),
             uv: [s, t],
@@ -192,8 +190,6 @@ pub fn mesh_chunk(world: &World, chunk: IVec3, seconds: f32) -> (Vec<CpuMesh>, C
                     water.vertices.push(Vertex {
                         uv1: [0.0; 2],
                         tangent: [1., 0., 0., 1.],
-                        lightmap_bounds: [0., 0., 1., 1.],
-                        lightmap_uv: [0.; 2],
                         position: (at(SEA - 1) + Vec3::new(s, 0.9, 1. - t)).to_array(),
                         normal: tilt.to_array(),
                         uv: [s, t],

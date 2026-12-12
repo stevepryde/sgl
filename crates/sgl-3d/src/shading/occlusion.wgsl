@@ -3,9 +3,8 @@
 // scattering its indirect light carries, and each specular lobe's
 // environment; and the micro-shadowing its material's occlusion casts on
 // its direct light (occlusion_micro_shadow). Emission is not occluded, and
-// the frame's ambient occlusion occludes no direct light. Baked light takes
-// the material's occlusion alone, in lit shading (surface.wgsl). Occluded
-// diffuse light bounces between the surfaces that hide it
+// the frame's ambient occlusion occludes no direct light.
+// Occluded diffuse light bounces between the surfaces that hide it
 // (occlusion_diffuse, D-110).
 // Screen-space and world-space hits are visible surfaces and stay
 // unoccluded, as in Filament. Source completion occludes the camera's

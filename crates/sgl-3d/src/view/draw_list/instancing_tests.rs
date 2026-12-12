@@ -1,11 +1,10 @@
 //! One instanced draw, read back: each of its instances at its own pose,
-//! with its own motion, source identity and baked light.
+//! with its own motion, source identity and emission.
 use crate::asset::{CpuMesh, Vertex};
 use crate::settings::{Antialiasing, Settings};
-use crate::static_lighting::AmbientCube;
 use crate::{
-    Backdrop, Camera, FrameInput, InstanceState, Mobility, Scene, TestRenderer, diagnostics,
-    test_support,
+    Backdrop, Camera, FrameInput, InstanceState, MaterialOverride, Mobility, Scene, TestRenderer,
+    diagnostics, test_support,
 };
 use glam::{Mat4, Vec2, Vec3, Vec4Swizzles};
 
@@ -28,10 +27,8 @@ fn screen(clip_from_world: Mat4, point: Vec3) -> Vec2 {
 // instance's authored poses through the camera independently of the
 // renderer: at the pixel where its quad's centre lands, depth is the quad's
 // plane there, motion is the screen offset back to the same point at its
-// previous pose, and the source identity is the instance's own. Its colour,
-// which only baked diffuse light reaches, is its own ambient cube's single
-// primary for a moving instance, and black for a static one, which takes
-// none.
+// previous pose, and the source identity is the instance's own.
+// Each moving instance emits one primary colour. Static ones stay black.
 #[test]
 fn one_instanced_draw_renders_each_instance_at_its_own_pose() {
     let Some((device, queue)) = test_support::device() else {
@@ -46,8 +43,6 @@ fn one_instanced_draw_renders_each_instance_at_its_own_pose() {
             .map(|(x, y)| Vertex {
                 uv1: [0.0; 2],
                 tangent: [1., 0., 0., 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [x, y, 0.],
                 normal: [0., 0., 1.],
                 uv: [0.; 2],
@@ -60,8 +55,8 @@ fn one_instanced_draw_renders_each_instance_at_its_own_pose() {
     }];
     let mut scene = Scene::new(&device, &queue);
     let model = scene.add_asset(&device, &queue, asset).unwrap().model;
-    // Moving and static instances alternate; moving ones have an ambient
-    // cube of one primary (red, green or blue) and move by their own offsets
+    // Moving and static instances alternate. The moving ones emit one
+    // primary (red, green or blue) and move by their own offsets
     // between the frames. One is mirrored, which a double-sided material
     // draws with the same pipeline. Each is at its own depth.
     let moving = |offset, mirrored, primary| Some((offset, mirrored, primary));
@@ -122,15 +117,16 @@ fn one_instanced_draw_renders_each_instance_at_its_own_pose() {
                 .add_instance(&device, &queue, state, mobility)
                 .unwrap();
             if let Some((_, _, primary)) = motion {
-                let mut irradiance = [0.; 3];
-                irradiance[primary] = 1.;
+                let mut emissive = [0.; 3];
+                emissive[primary] = 1.;
                 scene
-                    .set_instance_baked_irradiance(
+                    .set_instance_material_override(
                         &queue,
                         instance,
-                        AmbientCube {
-                            irradiance: [irradiance; 6],
-                        },
+                        Some(MaterialOverride {
+                            emissive,
+                            ..Default::default()
+                        }),
                     )
                     .unwrap();
             }
@@ -152,7 +148,7 @@ fn one_instanced_draw_renders_each_instance_at_its_own_pose() {
         eye: Vec3::ZERO,
     };
     let clip_from_world = camera.projection * camera.view;
-    // Baked diffuse light is the only light.
+    // The moving instances' emission is the only light.
     let mut input = FrameInput::new(camera);
     input.diffuse_environment.intensity = 0.;
     input.backdrop = Backdrop::Color([0.; 3]);

@@ -1,12 +1,10 @@
 //! The scene layer: [`Scene`], the retained content a game adds, edits and
 //! removes (shaders, materials, models, instances, selections, lights,
-//! decals, environments,
-//! baked lighting, probes, the irradiance volume, the dynamic GI volume's
-//! placement and transient geometry), with the GPU buffers that mirror it
-//! and the ray-query structures built from its geometry. Nothing here
-//! depends on a camera, an output size or a quality setting, but the
-//! hardware path's acceleration structures, which a frame asks the scene to
-//! build while hardware ray tracing is in effect, nearest its camera first
+//! decals, environments, probes, dynamic GI volumes and transient geometry),
+//! with the GPU buffers that mirror it and the ray-query structures built
+//! from its geometry. Only the hardware path's acceleration structures
+//! depend on a camera or quality setting. When hardware ray tracing is in
+//! effect, a frame asks the scene to build them nearest its camera first
 //! (`rays::acceleration`).
 pub(crate) mod candidates;
 mod decal_atlas;
@@ -19,8 +17,6 @@ pub(crate) mod footprints;
 pub(crate) mod geometry;
 pub(crate) mod hdr_effects;
 pub(crate) mod instances;
-pub(crate) mod irradiance_volume;
-mod lattice;
 pub(crate) mod lights;
 pub(crate) mod lod;
 pub(crate) mod lookup_tables;
@@ -44,7 +40,6 @@ pub(crate) mod shadow_clusters;
 mod slots;
 pub(crate) mod sprites;
 pub(crate) mod static_edits;
-pub(crate) mod static_lighting;
 pub(crate) mod textures;
 pub(crate) mod transient;
 
@@ -133,11 +128,10 @@ pub struct Scene {
     /// The buffers `scene_group` binds: objects, ray source, ray instances.
     bound: [wgpu::Buffer; 4],
     scene_layout: wgpu::BindGroupLayout,
-    pub(crate) static_lighting: Box<static_lighting::StaticLighting>,
     /// The specular probe collection: the baked probes and the live ones.
     probes: Option<probes::UploadedProbes>,
-    /// The irradiance volume (`Scene::set_irradiance_volume`).
-    pub(crate) irradiance_cells: Box<irradiance_volume::IrradianceCells>,
+    /// Bilinear sampling for the dynamic GI probe atlas.
+    pub(crate) gi_sampler: wgpu::Sampler,
     /// The dynamic GI volumes' placements, finest first
     /// (`Scene::set_dynamic_gi_volumes`).
     pub(crate) dynamic_gi: crate::content::dynamic_gi::Cascades<dynamic_gi::InstalledVolume>,
@@ -145,8 +139,7 @@ pub struct Scene {
     /// restarts its history.
     pub(crate) id: u64,
     /// Changes whenever a resource renderers bind in group 0 is replaced
-    /// (lights, decals, the decal atlas, lightmap, irradiance atlas,
-    /// specular probes, the irradiance volume's texture).
+    /// (lights, decals, the decal atlas and specular probes).
     pub(crate) resources: u64,
     /// Changes with every edit to the content the dynamic GI volume's rays
     /// see and light (`Scene::edited`): each public edit that changes
@@ -249,9 +242,13 @@ impl Scene {
             instances,
             rays,
             geometry: geometry::GeometryBuffers::new(device),
-            static_lighting: Box::new(static_lighting::StaticLighting::empty(device, queue)),
             probes: None,
-            irradiance_cells: Box::new(irradiance_volume::IrradianceCells::new(device)),
+            gi_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("dynamic GI probe atlas"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
             dynamic_gi: [None; crate::DYNAMIC_GI_MAX_CASCADES],
             id: next_generation(),
             resources: next_generation(),

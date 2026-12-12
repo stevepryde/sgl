@@ -25,8 +25,6 @@ fn square(half: f32, material: Material) -> Asset {
             .map(|(x, y)| Vertex {
                 uv1: [0.; 2],
                 tangent: [1., 0., 0., 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [x * half, y * half, 0.],
                 normal: [0., 0., 1.],
                 uv: [(x + 1.) / 2., (1. - y) / 2.],

@@ -497,7 +497,6 @@ fn point_light_scattering_matches_a_single_scattering_integral() {
                 color: [1.; 3],
                 intensity,
                 range,
-                baked: false,
                 specular: 1.,
                 casts_shadow: false,
                 ..Default::default()
@@ -644,7 +643,6 @@ fn a_still_point_light_holds_its_froxel_steady_over_the_jitter_cycle() {
                     color: [1.; 3],
                     intensity: 10.,
                     range: 25.,
-                    baked: false,
                     specular: 1.,
                     casts_shadow: false,
                     ..Default::default()
@@ -735,7 +733,6 @@ fn a_light_holds_the_same_fog_on_either_side_of_the_screen() {
                     color: [1.; 3],
                     intensity: 10.,
                     range: 25.,
-                    baked: false,
                     specular: 1.,
                     casts_shadow: false,
                     ..Default::default()
@@ -800,7 +797,6 @@ fn froxels_far_smaller_than_their_distance_to_a_light_keep_its_falloff() {
                 color: [1.; 3],
                 intensity,
                 range,
-                baked: false,
                 specular: 1.,
                 casts_shadow: false,
                 ..Default::default()
@@ -893,7 +889,6 @@ fn the_filter_blurs_each_slice_by_godots_gaussian_and_leaves_the_history_unfilte
                 color: [1.; 3],
                 intensity: 40.,
                 range: 25.,
-                baked: false,
                 specular: 1.,
                 casts_shadow: false,
                 ..Default::default()
@@ -1055,7 +1050,6 @@ fn slab_shadows(cases: &[(&str, bool, bool)]) {
                         color: [1.; 3],
                         intensity: 100.,
                         range: 15.,
-                        baked: false,
                         specular: 1.,
                         casts_shadow: true,
                         ..Default::default()
@@ -1428,8 +1422,6 @@ fn a_blended_surface_is_fogged_at_its_depth() {
             .map(|(x, y)| crate::asset::Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [x * 4., y * 4., -depth],
                 normal: [0., 0., 1.],
                 uv: [(x + 1.) / 2., (1. - y) / 2.],
@@ -1499,8 +1491,6 @@ fn a_blended_surface_covers_its_fog_by_its_alpha() {
             .map(|(x, y)| crate::asset::Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [x * 4., y * 4., -depth],
                 normal: [0., 0., 1.],
                 uv: [(x + 1.) / 2., (1. - y) / 2.],
@@ -1901,8 +1891,6 @@ fn unlit_square(centre: Vec3, half: f32, colour: [f32; 4]) -> crate::asset::Asse
             .map(|(x, y)| crate::asset::Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: (centre + Vec3::new(x, y, 0.) * half).to_array(),
                 normal: [0., 0., 1.],
                 uv: [(x + 1.) / 2., (1. - y) / 2.],

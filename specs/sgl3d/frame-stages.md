@@ -244,7 +244,7 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
 4. **Shadows**: the local-light atlas and the directional cascades, each
    while something in the frame reads it
    ([Ray-traced shadows](../sgl3d-architecture.md#designs-that-span-stages)).
-5. **Opaque**: the sky, the G-buffer and lit colour (direct, baked, emitted and
+5. **Opaque**: the sky, the G-buffer and lit colour (direct, emitted and
    ambient light, the ambient light also recorded apart, unoccluded), then
    ambient occlusion over the G-buffer's depth and normals. Its opaque-stage
    owner temporally filters XeGTAO's spatially denoised visibility before

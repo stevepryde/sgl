@@ -43,9 +43,9 @@ pub(crate) const CLUSTER_TILES: u32 = 1;
 /// point outside (`CLUSTER_WORLD`).
 pub(crate) const CLUSTER_WORLD: u32 = 2;
 
-/// A cluster's header in `Clusters::data`: its first item, then its live
-/// lights', baked lights' and decals' counts.
-pub(crate) const CLUSTER_HEADER_WORDS: usize = 4;
+/// A cluster's header in `Clusters::data`: its first item, light count
+/// and decal count.
+pub(crate) const CLUSTER_HEADER_WORDS: usize = 3;
 /// The most lights and decals one cluster lists (`CLUSTER_MOST_ITEMS`,
 /// AR-12): the top of Godot's `rendering/limits/cluster_builder/
 /// max_clustered_elements` range, the most elements its cluster builder
@@ -56,8 +56,7 @@ pub(crate) const CLUSTER_HEADER_WORDS: usize = 4;
 /// outside the cascades' box every one reaching it, so this is a scene's
 /// limit there; a camera's candidates, every light and decal its frustum
 /// may hold, number no more, and so neither does a tile's list.
-/// Past it a cluster keeps its live lights, then its baked lights, then its
-/// decals, in the scene's order.
+/// Past it a cluster keeps its lights, then its decals, in scene order.
 pub(crate) const CLUSTER_MOST_ITEMS: usize = 8192;
 /// A camera's tiles' side in pixels (`CLUSTER_TILE_SIZE`): Wicked Engine
 /// 4323a33's (`TILED_CULLING_BLOCKSIZE`), one light culling workgroup a
@@ -66,8 +65,8 @@ pub(crate) const CLUSTER_MOST_ITEMS: usize = 8192;
 pub(crate) const CLUSTER_TILE_SIZE: u32 = 32;
 /// The words of a camera's tile (`CLUSTER_TILE_WORDS`): its depth-masked
 /// list's header, its frustum list's header, where its slices begin, the
-/// slices per metre, its occupied slices, and one spare.
-pub(crate) const CLUSTER_TILE_WORDS: usize = 12;
+/// slices per metre and its occupied slices.
+pub(crate) const CLUSTER_TILE_WORDS: usize = 2 * CLUSTER_HEADER_WORDS + 3;
 
 #[cfg(test)]
 pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 7] {

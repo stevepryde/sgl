@@ -83,8 +83,8 @@ render textures, and planar mirrors/water, and [features.md](docs/features.md)
 for soft additive `Glow` intersections (GPU Gems 3 §23.4 metric fade over
 reversed-Z primary depth, supporting perspective, orthographic, and oblique
 planar-reflector projections), world-space sprites, bounded heat shimmer,
-cascaded `DynamicGiVolume`, `IrradianceVolume` (`IrradianceVolumeRole::{Override, Baseline}`
-with plateau cell `step` filtering), and viewer-distance-attenuated `AmbientFloor`
+cascaded `DynamicGiVolume`, baked and live specular reflection probes,
+and viewer-distance-attenuated `AmbientFloor`
 (`FrameInput::ambient_floor`) for sky-occluded interiors.
 
 ## Programmable surfaces
@@ -156,13 +156,14 @@ holds no targets. Example: [`outline.rs`](../../examples/sgl-3d/examples/outline
   atlas capped at `8 GiB` native / `2 GiB` browser; up to `8,192` lights and
   decals in view; up to `65,536` 128-triangle sections per mesh and
   `lod::MAX_MESH_LODS` (8) spatial LODs (`Scene::set_mesh_lods`). Vertices pack
-  into 32 bytes (`f32` positions, unit-quaternion normal/tangent frames within
+  into 28 bytes (`f32` positions, unit-quaternion normal/tangent frames within
   `0.01°`, 16-bit UVs over each mesh's UV rect, RGBA8 sRGB vertex colour).
+  A second UV set adds four bytes per vertex and a 16-byte rectangle per mesh.
 
 ### Material textures
 
-Materials support `TEXCOORD_0` and `TEXCOORD_1` (`KHR_texture_transform` per
-map on both binding tiers; `TEXCOORD_1` also feeds `Vertex::lightmap_uv`).
+Materials support `TEXCOORD_0` and `TEXCOORD_1` (`Vertex::uv` and `Vertex::uv1`)
+with `KHR_texture_transform` per map on both binding tiers.
 Primitives lacking `TANGENT` on normal-mapped, clearcoat-normal, or anisotropic
 materials generate MikkTSpace tangents at load by default
 (`LoadOptions::tangents = TangentFrames::Generate`, `mikktspace` Cargo feature).
@@ -203,9 +204,10 @@ with `Renderer::ray_tracing_in_effect`, `ray_tracing_error`, and
 
 `Renderer::binding_tier` selects `BindingTier::Extended` when the adapter
 offers `>= 48` sampled textures per shader stage, and `BindingTier::Basic`
-below that down to WebGPU's 16-texture floor. On `Basic`, directional lightmap
-bands, dynamic GI, volume paths, refracted transmission copies, separate
-occlusion maps, and extension maps fall back cleanly; query
+below that down to WebGPU's 16-texture floor. `Basic` keeps baked and live
+specular probes. Dynamic GI and volume paths are off. Refracted transmission
+copies, separate occlusion maps and extension maps fall back to the
+Basic shading defaults. Query
 `Renderer::dynamic_gi_in_effect` and `volume_paths_in_effect`
 ([details](docs/features.md#platforms)).
 

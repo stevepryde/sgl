@@ -276,21 +276,19 @@ fn glb(document: &serde_json::Value, bin: &[u8]) -> Vec<u8> {
 
 // Plausible defects: a file that requires the extension refused; the second
 // set not reaching the vertices a map samples it on, or reaching every
-// mesh (so content that only lightmaps on TEXCOORD_1 pays for a set no map
-// reads); the lightmap UV changed by any of it; or a map on a set its
+// mesh even when no map reads it; or a map on a set its
 // primitive lacks loading with zeros. The oracle is the buffer's values.
 #[test]
 fn texcoord_1_fills_the_second_set_only_where_a_map_samples_it() {
     let second = [[0.25, 0.5], [0.75, 0.5], [0.25, 0.75]];
-    let uvs = |asset: &Asset| -> Vec<([f32; 2], [f32; 2], [f32; 2])> {
+    let uvs = |asset: &Asset| -> Vec<([f32; 2], [f32; 2])> {
         asset.meshes[0]
             .vertices
             .iter()
-            .map(|vertex| (vertex.uv, vertex.uv1, vertex.lightmap_uv))
+            .map(|vertex| (vertex.uv, vertex.uv1))
             .collect()
     };
-    // The emission map on TEXCOORD_1: the second set is the buffer's, and
-    // the lightmap UV still is too.
+    // The emission map on TEXCOORD_1: the second set is the buffer's.
     let sampled = load_triangle(
         serde_json::json!({
             "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
@@ -300,20 +298,14 @@ fn texcoord_1_fills_the_second_set_only_where_a_map_samples_it() {
     )
     .unwrap_or_else(|error| panic!("{error}"));
     let first = [[0., 0.], [1., 0.], [0., 1.]];
-    assert_eq!(
-        uvs(&sampled),
-        [0, 1, 2].map(|i| (first[i], second[i], second[i]))
-    );
-    // No map on it: no second set, the lightmap UV as before.
+    assert_eq!(uvs(&sampled), [0, 1, 2].map(|i| (first[i], second[i])));
+    // No map on it: no second set.
     let unsampled = load_triangle(
         serde_json::json!({"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}),
         true,
     )
     .unwrap();
-    assert_eq!(
-        uvs(&unsampled),
-        [0, 1, 2].map(|i| (first[i], [0.; 2], second[i]))
-    );
+    assert_eq!(uvs(&unsampled), [0, 1, 2].map(|i| (first[i], [0.; 2])));
     // An occlusion map on TEXCOORD_1 that is not the metallic-roughness
     // map samples the second set as any map does.
     let occluded = load_triangle(
@@ -324,10 +316,7 @@ fn texcoord_1_fills_the_second_set_only_where_a_map_samples_it() {
         true,
     )
     .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(
-        uvs(&occluded),
-        [0, 1, 2].map(|i| (first[i], second[i], second[i]))
-    );
+    assert_eq!(uvs(&occluded), [0, 1, 2].map(|i| (first[i], second[i])));
     // One on TEXCOORD_2, which SGL3D leaves out, asks for no second set.
     let ignored = load_triangle(
         serde_json::json!({

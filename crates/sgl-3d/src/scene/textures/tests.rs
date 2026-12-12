@@ -511,8 +511,6 @@ fn rays_pass_the_cut_out_texels_of_a_compressed_masked_material() {
                 normal: [0., 0., 1.],
                 uv: [x, y],
                 color: [1.; 4],
-                lightmap_uv: [0.; 2],
-                lightmap_bounds: [0.; 4],
                 tangent: [0.; 4],
             })
             .to_vec(),

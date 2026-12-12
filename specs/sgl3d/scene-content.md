@@ -98,7 +98,7 @@ records](shared-contracts.md)).
 ### Light
 
 A point, spot or rectangle light: position, shape (a spot's direction and cone, a
-rectangle's facing, width axis and size), colour, intensity, range, whether it is baked, its
+rectangle's facing, width axis and size), colour, intensity, range, its
 specular scale, whether it casts a shadow and, for a spot, the decal image it projects (its
 cookie) with the direction of the image's top.
 
@@ -192,8 +192,8 @@ cannot fit a u32 draw/index. Glow grows geometrically only up to the device's
 buffer limit; mist and fog grow to the requested record count. The scene keeps
 the mist as given; each view's transparent stage orders it back to front from
 its own eye and uploads it to a buffer of its own in each frame it draws it.
-Baked lighting and probes are installed whole and
-stay the game's to bake again when its static content changes. The dynamic
+The game installs baked specular probes as a collection and recaptures
+those probes when its static content changes. The dynamic
 GI volumes' placements (`DynamicGiVolume`: its origin, the first probe's
 position; its probe spacing on each axis, in metres; and its probe counts,
 at least two on each axis) are installed whole too
@@ -227,56 +227,6 @@ returns the index of the finest snapped lattice enclosing a point, or none.
 This measures geometric coverage only. It cannot establish probe activity,
 visibility through walls or a surface's final share.
 
-The irradiance volume is game-authored diffuse light the game keeps up by
-regions ([Irradiance volume](../sgl3d-architecture.md#designs-that-span-stages)). Its placement
-(`IrradianceVolume`: its origin, the least corner of its first cell; its
-cell size on each axis, in metres; its cell counts, at least one on each
-axis; its `role`, `IrradianceVolumeRole::Override` by default or
-`IrradianceVolumeRole::Baseline`; and `step`, a finite plateau-filtering
-factor in `0.0..=1.0`, `0.0` by default, provided by `IrradianceVolume::DEFAULT`
-and `Default`) is installed whole (`Scene::set_irradiance_volume`; `None` removes
-it), and refused with `SceneError::InvalidIrradianceVolume` when its lattice is
-invalid or `step` is non-finite or outside `0.0..=1.0`, or with
-`SceneError::DeviceLimit` when its texture, Bevy's layout of the
-six faces (twice the cells on y, three times on z), would exceed the device's
-3D texture limit (under WebGPU's default `maxTextureDimension3D` of 2048:
-2048 cells on x, 1024 on y, 682 on z); a scene holds one, and a game that installs none pays nothing
-for it. Its cells are content the game writes by region
-(`Scene::write_irradiance_cells`): a box of cells named by the position of
-its least corner, on the lattice within a small tolerance of the cell size,
-and its cell counts, with one `IrradianceCell` per cell (its six faces' own
-light as an `AmbientCube`, irradiance / PI, finite and nonnegative, and the
-sky's visibility toward each face, 0 to 1, both in the cube's face order
-+X, −X, +Y, −Y, +Z, −Z, which the type documents), x fastest, then y, then
-z; a box that is not on the lattice, lies partly outside the volume or
-brings the wrong count or an invalid cell is refused and writes nothing.
-The write takes the region prepared: a pure `Send` step
-(`PreparedIrradianceRegion`, as `PreparedModel` prepares a model's
-geometry, [Prepared geometry](scene-content.md))
-validates and packs the cells' faces without a device on whichever thread
-the game chooses, and the write only copies them to the queue, so a
-relight's packing stays off the render-critical thread. A cell the game has not written reads as the frame's
-ambient whole with no light of its own: under `IrradianceVolumeRole::Override`,
-where a receiver's fallback is the frame's ambient nothing changes, and where
-the dynamic GI volume or an ambient cube would light it the volume covers them
-with that ambient, since authored light wins across its extent and a game that
-wants the dynamic GI volume or its cubes in a region leaves that region
-uncovered; under `IrradianceVolumeRole::Baseline`, dynamic GI runs above the
-volume where probes are active and hands over to the volume elsewhere.
-The scene keeps the lattice the volume was installed on: installing it again
-with the same cell size and counts moves its origin by the whole number of
-cells nearest the move, updates `role` and `step` in place (including on a
-zero-cell shift without reallocating the 3D texture), and scrolls it when the
-shift is nonzero, the cells that stay keeping their
-content at their new texels and the ones that enter reading as the fallback
-until written, as RTXGI's infinite scrolling volume keeps its probes and
-Godot's SDFGI scrolls its cascades; a residual beyond a small
-tolerance of the cell size, or another cell size or count, is another
-placement, whose cells all read as the fallback. A region write is an edit
-under the rule below and not a static edit: it records no bounds, makes no
-cache stale and cuts no history; a specular probe capture that showed the
-old light is the game's to capture again, as any bake. Placement, `role`, `step`, and cell changes record a scene edit (`Scene::edited`), while no-op and rejected calls do not, so a converged dynamic GI stack wakes only when the field actually changes.
-
 **Identities.** Adding content returns its identity: a typed value
 (`ShaderId`, `MaterialId`, `ModelId`, `InstanceId`, `LightId`, `DecalImageId`,
 `DecalId`, `EnvironmentId`, `SpriteImageId`, `SpriteBatchId`) holding an
@@ -297,8 +247,8 @@ replaced: the operation fails and changes nothing. Replacing a model's
 geometry clears the levels of detail registered on it. A loaded `Asset` is
 added whole and returns the identities of its materials and of its model;
 procedural geometry is added as a model whose meshes name materials already in
-the scene. An asset's own indices do not outlive that call: material edits,
-levels of detail, lightmap charts and ambient cubes name content by identity.
+the scene. An asset's own indices do not outlive that call. Material edits
+and levels of detail name content by identity.
 Every `Scene` operation that can fail returns the scene's typed error, never a
 string or a boxed error. `Scene::set_shader_parameters` replaces a
 material's shader parameter block, of its shader's `ShaderParams` size,
@@ -315,16 +265,16 @@ and a triangle across all its meshes. `PreparedModel::new(meshes)` is a pure ste
 no device and no scene and returns a `Send` value, so the game runs it on
 whichever thread it chooses (S3D-1); SGL3D starts no thread. It does every
 part of building a model that depends only on its meshes: it validates them
-(indices name vertices, positions, UVs and lightmap UVs are finite, the
-UVs span a finite rectangle, normals are finite and not zero, a deformation
+(indices name vertices, positions and both UV sets are finite, each UV set
+spans a finite rectangle, normals are finite and not zero, a deformation
 fits its vertices), records whether each has authored tangent frames,
 builds each mesh's culling hierarchy and local-light caster clusters and
 the model's BVH, and packs the model's ray-source words (its
-mesh records, each mesh's chart table, vertices ([Vertex encoding](shared-contracts.md)),
+mesh records, section tables, vertices ([Vertex encoding](shared-contracts.md)),
 indices and BVH, and a deforming model's influences and morph targets) and raster
 geometry, addressed from zero, each mesh's vertex block starting at a
-whole number of eight words, since a BLAS addresses its vertices in whole
-32-byte strides ([Hardware ray tracing](../sgl3d-architecture.md#designs-that-span-stages)).
+multiple of seven words, since a BLAS addresses its vertices in whole
+28-byte strides ([Hardware ray tracing](../sgl3d-architecture.md#designs-that-span-stages)).
 `PreparedModel::with_shader_data` prepares alike, each mesh with the data
 its material's shader reads per vertex, four `f32` a vertex, packed beside
 its indices only where it is given ([Vertex encoding](shared-contracts.md));
@@ -332,8 +282,8 @@ its indices only where it is given ([Vertex encoding](shared-contracts.md));
 the device: check what the prepared model names against the scene (its
 materials, an anisotropic material's need for tangents, a deforming model's
 static instances) and the device's limits, place its ranges in the ray
-source (a model's range at an eight-word boundary, so its vertex blocks
-keep theirs) and the geometry buffers ([Raster geometry](shared-contracts.md)), add
+source (aligned to preserve the vertex blocks' seven-word stride
+and BVH node alignment) and the geometry buffers ([Raster geometry](shared-contracts.md)), add
 each range's start to the words that address it, and copy the result to the
 queue; where the device traces rays in hardware, a model that does not
 deform is then pending a BLAS, which the scene builds before a
@@ -343,30 +293,21 @@ it wants another try. `add_asset` prepares the asset's meshes itself once
 its materials have identities, as one model, and each of its instanced
 meshes (`EXT_mesh_gpu_instancing`, S3D-2) as a model of its own with the
 same materials, whose placements the game adds as instances. A prepared model is the only way geometry
-enters the scene, and the irradiance volume's cells arrive the same way
-([Irradiance volume](../sgl3d-architecture.md#designs-that-span-stages)): a pure `Send` value built
-by `new` from plain content data, which the scene operation takes and only
-places and copies.
+enters the scene.
 
 **Instances.** `InstanceState` is one plain struct with named fields: the
 model, the pose, `visible` (the main camera draws it) and `capture_visible`
-(the other views show it: the shadow views of every light, rays and, for a
-static instance, probe captures). `add_instance` and `set_instance` take it
+(the other views show it in shadows, ray hits and live probe refreshes.
+Static instances also appear in baked specular probes). `add_instance` and `set_instance` take it
 and reading an instance returns it; the scene's motion history is private. An
 instance is static or moving, and nothing else distinguishes one piece of
 placed geometry from another:
 
-- A **static** instance is expected to stay as it was added. It is what bakes
-  and probe captures contain and what shadow slots cache; it takes baked
-  diffuse light from its lightmap charts, and where it has none its indirect
-  diffuse light from the irradiance volume, else the dynamic GI volume,
-  where one lights it, and writes no motion. Changing it in any way is a static edit.
-- A **moving** instance is expected to be posed every frame. Nothing caches
-  it: a view that shows it draws it every frame. It takes its indirect
-  diffuse light from the irradiance volume, else the dynamic GI volume,
-  where one lights it, else from the ambient cube the game sets for it, and
-  writes motion from its
-  pose in the last submitted frame. It has no motion in a frame where that pose
+- A **static** instance is expected to stay as it was added. Static shadow
+  layers cache it and it writes no motion. Changing it in any way is a static edit.
+- A **moving** instance is expected to be posed every frame. A view that
+  shows it draws it every frame. It writes motion from its pose in the last
+  submitted frame. It has no motion in a frame where that pose
   does not apply: it is new, its state names a different model, or it was not
   `visible` in the last submitted frame. There is no caller key that cuts
   motion; an instance that must not carry it across a change is removed and
@@ -521,15 +462,13 @@ and the culling hierarchy, the object records, the ray source's instances
 and whatever is built over them (the instance BVHs, and the hardware
 path's TLAS at its next build), lights, decals, planar reflectors' planes, fog volumes, transient
 geometry, the installed probes with their grid, the dynamic GI volume's
-origin, the irradiance volume's origin, and the pending static-edit bounds.
+origin and the pending static-edit bounds.
 A move that would carry any of them past `f32`'s range fails with
 `InvalidOrigin` before anything changes: each owner checks what its move
 translates, with the move's own arithmetic.
 Geometry, deformed vertices and joint matrices are model-local, and an
 instance's shader data is the game's, which anchors an effect where the
-game puts it and is no position the scene translates; lightmaps,
-irradiance atlases and ambient cubes have no position; the irradiance
-volume's cells are about its origin; a specular probe's
+game puts it. The scene leaves those values alone. A specular probe's
 capture, and a dynamic GI probe's irradiance, depth and offset, are about
 its centre: none changes, and a move is not a scroll. An inverse transform (a probe's
 `world_to_local`, a shadow face's view) is rebuilt from its translated

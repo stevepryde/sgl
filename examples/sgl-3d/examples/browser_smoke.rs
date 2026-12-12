@@ -12,19 +12,16 @@
 //! transform; a box that shades part of it from a
 //! shadowed sun, its occlusion and specular maps in an image of their own;
 //! a masked grate and a blended pane that receives
-//! screen-space reflections; a skinned and morphed box
-//! with an ambient cube; a box lit by a static irradiance atlas; point, spot
-//! and rectangle lights; a decal; a baked specular probe; a dynamic GI volume
-//! over the ground, part of it covered by an irradiance volume written by
-//! region; glow, heat shimmer and mist; a fog volume; a glass pane whose
+//! screen-space reflections; a skinned and morphed box; point, spot and
+//! rectangle lights; a decal; a baked specular probe; a dynamic GI volume
+//! over the ground; glow, heat shimmer and mist; a fog volume; a glass pane whose
 //! thickness varies across it through a game's shader
 //! (`support/glass.wgsl`, composed and validated through naga in the
 //! browser); a closed glass box whose shader reads its volume path
 //! (`support/volume_glass.wgsl`), so the volume layers draw where the tier
 //! is `Extended`; and an environment. Where the device has BC, the
-//! grate's image, the probe and the atlas are block-compressed, as a game
-//! ships them. Each
-//! configuration reports `ok` or `FAIL`: WebGPU validation, out-of-memory and
+//! grate's image and the probe are block-compressed, as a game ships them.
+//! Each configuration reports `ok` or `FAIL`: WebGPU validation, out-of-memory and
 //! internal errors fail it, and so does a ground pixel in the box's shadow
 //! that is not clearly darker than one the sun reaches. That expectation comes
 //! from the geometry alone: the box stands between the sun and the shadowed
@@ -70,10 +67,9 @@ use sgl_3d::glam::camera;
 use sgl_3d::{
     AlphaMode, Backdrop, BakedSpecularProbe, Camera, Decal, DirectionalLight, DirectionalShadow,
     DynamicGiVolume, EnvironmentId, Fog, FogVolume, FrameInput, HemisphereLight, InstanceId,
-    InstanceState, IrradianceCell, IrradianceVolume, Light, LightShape, MaterialShader, Mist,
-    Mobility, ModelMesh, Outline, PreparedIrradianceRegion, PreparedModel, RenderTexture, Renderer,
-    Scene, ShaderSource, SpecularProbeBox, SpecularProbeRadiance, SpecularProbeTexels,
-    SurfaceMaterial, View, ViewFrame, ViewOutput,
+    InstanceState, Light, LightShape, MaterialShader, Mist, Mobility, ModelMesh, Outline,
+    PreparedModel, RenderTexture, Renderer, Scene, ShaderSource, SpecularProbeBox,
+    SpecularProbeRadiance, SpecularProbeTexels, SurfaceMaterial, View, ViewFrame, ViewOutput,
     asset::{
         Asset, CompressedImage, CpuMesh, Image, Material, MaterialTexture, Sampler, TextureFilter,
         TextureWrap, UvSet, UvTransform, Vertex,
@@ -91,7 +87,6 @@ use sgl_3d::{
         FsrQuality, MotionBlur, ReflectionMethod, RenderPreset, ScreenSpaceReflections, Settings,
         WorldSpaceReflections,
     },
-    static_lighting::{AmbientCube, CompressedIrradianceAtlas, IrradianceAtlas},
     timing::GpuTiming,
 };
 use std::fmt::Write as _;
@@ -142,8 +137,6 @@ fn cuboid(center: Vec3, size: Vec3, material: usize) -> CpuMesh {
                 // (`world`).
                 uv1: [(t + 1.) * 0.5, (s + 1.) * 0.5],
                 tangent: [u.x, u.y, u.z, 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: (center + (normal + u * s + v * t) * half).to_array(),
                 normal: normal.to_array(),
                 uv: [(s + 1.) * 0.5, (t + 1.) * 0.5],
@@ -163,8 +156,6 @@ fn panel(center: Vec3, u: Vec3, v: Vec3, material: usize) -> CpuMesh {
             .map(|[s, t]| Vertex {
                 uv1: [0.0; 2],
                 tangent: [u.x, u.y, u.z, 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: (center + u * s + v * t).to_array(),
                 normal: normal.to_array(),
                 uv: [(s + 1.) * 0.5, (1. - t) * 0.5],
@@ -323,65 +314,6 @@ fn probe(bc: bool) -> BakedSpecularProbe {
     }
 }
 
-/// A small static box whose vertices sample a static irradiance atlas (UV
-/// 0.5, 0.5); the other surfaces' UV (0, 0) takes no baked lighting.
-fn baked_box() -> Asset {
-    let mut mesh = cuboid(Vec3::new(3.5, 0.25, -2.5), Vec3::splat(0.5), 0);
-    for vertex in &mut mesh.vertices {
-        vertex.lightmap_uv = [0.5; 2];
-    }
-    Asset {
-        meshes: vec![mesh],
-        materials: vec![material([0.5, 0.5, 0.6, 1.], 0., 0.6)],
-        images: Vec::new(),
-        rig: Default::default(),
-        ignored: Vec::new(),
-        lights: Default::default(),
-        instanced: Vec::new(),
-    }
-}
-
-/// Installs the static irradiance atlas: one 4×4 BC6H block per layer with a
-/// BC7 upward lobe where the device has BC, else an RGBA16F texel.
-fn install_atlas(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    scene: &mut Scene,
-    bc: bool,
-) -> Result<(), String> {
-    if bc {
-        // BC7 mode 6 with endpoints (128, 160, 128, 0): w along +Y.
-        let lobe = [128u128, 128, 160, 160, 128, 128, 0, 0]
-            .iter()
-            .enumerate()
-            .fold(1u128 << 6, |block, (i, &c)| block | (c >> 1) << (7 + 7 * i))
-            .to_le_bytes();
-        scene.set_compressed_static_irradiance_atlas(
-            device,
-            queue,
-            &CompressedIrradianceAtlas {
-                size: [4, 4],
-                irradiance: bc6h_block(400).repeat(2),
-                directionality: lobe.repeat(2),
-                scale: 0.5,
-            },
-        )
-    } else {
-        scene.set_static_irradiance_atlas(
-            device,
-            queue,
-            &IrradianceAtlas {
-                size: [1, 1],
-                irradiance: vec![[0.07; 3]],
-                back_irradiance: vec![[0.07; 3]],
-                directionality: Vec::new(),
-                back_directionality: Vec::new(),
-            },
-        )
-    }
-    .map_err(|e| format!("static irradiance atlas: {e}"))
-}
-
 /// A box skinned to one joint, with one morph target that lifts its top
 /// face, away from the measured points.
 fn deforming() -> Asset {
@@ -510,8 +442,6 @@ fn add_glass(device: &wgpu::Device, queue: &wgpu::Queue, scene: &mut Scene) -> R
             .map(|(x, y)| Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [x - 1.2, y, 3.5],
                 normal: [0., 0., 1.],
                 uv: [0.; 2],
@@ -619,7 +549,7 @@ fn add_content(
     let bc = device
         .features()
         .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
-    for asset in [world(), alpha_content(bc)?, baked_box()] {
+    for asset in [world(), alpha_content(bc)?] {
         let model = scene
             .add_asset(device, queue, asset)
             .map_err(|e| format!("add_asset: {e}"))?
@@ -638,7 +568,6 @@ fn add_content(
             color: [0.4, 0.6, 1.],
             intensity: 2.,
             range: 6.,
-            baked: false,
             specular: 1.,
             casts_shadow: true,
             ..Default::default()
@@ -654,7 +583,6 @@ fn add_content(
             color: [1., 0.8, 0.6],
             intensity: 10.,
             range: 5.,
-            baked: false,
             specular: 1.,
             casts_shadow: true,
             ..Default::default()
@@ -670,7 +598,6 @@ fn add_content(
             color: [0.7, 0.9, 1.],
             intensity: 3.,
             range: 4.,
-            baked: false,
             specular: 1.,
             casts_shadow: false,
             ..Default::default()
@@ -716,15 +643,6 @@ fn add_content(
             Mobility::Moving,
         )
         .map_err(|e| format!("add_instance: {e}"))?;
-    scene
-        .set_instance_baked_irradiance(
-            queue,
-            deforming,
-            AmbientCube {
-                irradiance: [[0.05; 3]; 6],
-            },
-        )
-        .map_err(|e| format!("set_instance_baked_irradiance: {e}"))?;
     let glow = |position: [f32; 3]| Glow {
         position,
         color: [1., 0.5, 0.2, 0.8],
@@ -776,9 +694,7 @@ fn add_content(
     scene
         .set_baked_specular_probes(device, queue, &[probe(bc)])
         .map_err(|e| format!("set_baked_specular_probes: {e}"))?;
-    install_atlas(device, queue, scene, bc)?;
-    // Probes a metre apart over the ground about the box, which the
-    // deforming box's ambient cube lies beneath.
+    // Probes a metre apart over the ground around the box.
     scene
         .set_dynamic_gi_volumes(
             device,
@@ -789,31 +705,6 @@ fn add_content(
             }],
         )
         .map_err(|e| format!("set_dynamic_gi_volumes: {e}"))?;
-    // An irradiance volume over the -x half of the ground, away from the
-    // shadow check's points, written by region: a warm own light, and the
-    // sky half hidden from its lower cells.
-    let field = IrradianceVolume {
-        origin: Vec3::new(-4., 0., -4.),
-        cell_size: Vec3::ONE,
-        cells: [4, 2, 8],
-        ..IrradianceVolume::DEFAULT
-    };
-    scene
-        .set_irradiance_volume(device, queue, Some(field))
-        .map_err(|e| format!("set_irradiance_volume: {e}"))?;
-    let cells: Vec<_> = (0..64)
-        .map(|index| IrradianceCell {
-            irradiance: AmbientCube {
-                irradiance: [[0.3, 0.2, 0.1]; 6],
-            },
-            sky_visibility: [if (index / 4) % 2 == 0 { 0.5 } else { 1. }; 6],
-        })
-        .collect();
-    let region = PreparedIrradianceRegion::new(field.origin, field.cells, &cells)
-        .map_err(|e| format!("PreparedIrradianceRegion: {e}"))?;
-    scene
-        .write_irradiance_cells(queue, &region)
-        .map_err(|e| format!("write_irradiance_cells: {e}"))?;
     let environment = scene
         .add_environment(device, queue, &environment())
         .map_err(|e| format!("add_environment: {e}"))?;

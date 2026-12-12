@@ -6,10 +6,9 @@
 //! production shading on the GPU and integrates or compares in f64.
 use crate::renderer::test_frame::TestRenderer;
 use crate::settings::{self, Settings};
-use crate::static_lighting::{IrradianceAtlas, Lightmap};
 use crate::{
-    Backdrop, Camera, DirectionalLight, FrameInput, HemisphereLight, IrradianceCell,
-    IrradianceVolume, Light, LightShape, Scene, asset, test_support,
+    Backdrop, Camera, DirectionalLight, FrameInput, HemisphereLight, Light, LightShape, Scene,
+    test_support,
 };
 use glam::{DVec3, Mat4, Vec3};
 use std::f64::consts::{FRAC_PI_2, PI};
@@ -72,7 +71,6 @@ fn case_surface(view:vec3<f32>,rough:f32,base:vec3<f32>,metallic:f32)->Surface {
  s.specular=1.;
  s.environment_scale=1.;
  s.occlusion=1.;
- s.front=true;
  return s;
 }}
 fn case_reflectance(s:Surface)->SurfaceReflectance {{
@@ -378,7 +376,6 @@ fn a_probe_ray_s_hit_takes_no_coat() {
  let context=ShadeContext(vec2(0.),SHADOW_RECEIVER_PROBE_HIT,false,true,cluster_range(vec3(0.),vec2(0.)),untraced_reflection(),vec3(0.),vec3(0.));
  for (var coat=0u;coat<2u;coat++) {{
   var s=case_surface(normalize(vec3(-.6,0.,.8)),.5,vec3(.8),0.);
-  s.lightmap_uv=vec2(-1.);
   s.coat=f32(coat);
   s.coat_roughness=.3;
   s.emission=vec3(.25);
@@ -510,7 +507,7 @@ fn direct_light_and_the_environment_reflect_alike() {
 }
 
 /// A camera at the origin looking down -Z, with no light, fill or
-/// environment, and baked lighting on.
+/// environment.
 pub(super) fn dark_input() -> FrameInput {
     let mut input = FrameInput::new(Camera {
         view: Mat4::IDENTITY,
@@ -523,7 +520,6 @@ pub(super) fn dark_input() -> FrameInput {
         ground_color: [0.; 3],
         intensity: 0.,
     };
-    input.baked_lighting = true;
     input
 }
 
@@ -539,94 +535,19 @@ pub(super) fn quiet_settings() -> Settings {
     }
 }
 
-/// The irradiance / PI every source holds in `one_rule_for_every_indirect_source`.
-const IRRADIANCE: f32 = 0.5;
-
-// Plausible defects: a source of indirect irradiance weights a material's
-// diffuse by its own rule (lightmaps and atlas charts by 1 - F0 without
-// multiple scattering, the hemisphere fill by 1, against the environment's
-// and volumes' 1 - E plus multiple scattering), or leaves the metal's
-// multiple scattering out. The oracle is the Surface shading contract: a
-// surface reflects the same irradiance alike whatever holds it. A grey
-// dielectric and a rough gold, seen at N.V 0.3 where 1 - F0 and 1 - E part
-// by 6%, take irradiance / PI of 0.5 from the environment, the hemisphere
-// fill, the irradiance volume, a lightmap, an irradiance atlas chart and a
-// moving instance's ambient cube in turn; all match the environment's
-// within binary16 storage and the environment's filtering, 0.5%.
+// A hemisphere fill that ignores multiple scattering or uses a different
+// diffuse weight would disagree with a uniform environment. Compare a grey
+// dielectric and a rough gold at N.V 0.3, where 1 - F0 and 1 - E part by 6%.
+// Allow 0.5% for binary16 storage and environment filtering.
 #[test]
 fn one_rule_for_every_indirect_source() {
+    const IRRADIANCE: f32 = 0.5;
     let Some((device, queue)) = test_support::device() else {
         return;
     };
     let settings = quiet_settings();
     let mut renderer = TestRenderer::for_test(&device, &queue, [16, 16], &settings);
     let mut scene = Scene::new(&device, &queue);
-    // A static square whose material takes the lightmap, and the chart the
-    // atlas lights.
-    let mut model = test_support::cube();
-    model.meshes[0].vertices = [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)]
-        .map(|(x, z)| asset::Vertex {
-            uv1: [0.0; 2],
-            tangent: [0.; 4],
-            position: [x, -50., z],
-            normal: [0., 1., 0.],
-            uv: [0.5; 2],
-            color: [1.; 4],
-            lightmap_uv: [0.5; 2],
-            lightmap_bounds: [0., 0., 1., 1.],
-        })
-        .to_vec();
-    model.meshes[0].indices = vec![0, 1, 2, 0, 2, 3];
-    let (world, _) = test_support::add_static(&device, &queue, &mut scene, model);
-    let irradiance = [IRRADIANCE; 3];
-    scene
-        .set_lightmap(
-            &device,
-            &queue,
-            &Lightmap {
-                size: [2, 2],
-                uv_scale_offset: [1., 1., 0., 0.],
-                irradiance: vec![irradiance; 4],
-                directionality: vec![],
-            },
-            &world.materials,
-        )
-        .unwrap();
-    scene
-        .set_static_irradiance_atlas(
-            &device,
-            &queue,
-            &IrradianceAtlas {
-                size: [4, 4],
-                irradiance: vec![irradiance; 16],
-                back_irradiance: vec![irradiance; 16],
-                directionality: vec![],
-                back_directionality: vec![],
-            },
-        )
-        .unwrap();
-    // A volume about the receiver at (0, 0, 10), away from the others at the
-    // origin.
-    let volume = IrradianceVolume {
-        origin: Vec3::new(-2., -2., 8.),
-        cell_size: Vec3::splat(1.),
-        cells: [4, 4, 4],
-        ..IrradianceVolume::DEFAULT
-    };
-    scene
-        .set_irradiance_volume(&device, &queue, Some(volume))
-        .unwrap();
-    let cells = vec![
-        IrradianceCell {
-            irradiance: crate::static_lighting::AmbientCube {
-                irradiance: [irradiance; 6],
-            },
-            sky_visibility: [0.; 6],
-        };
-        64
-    ];
-    let region = crate::PreparedIrradianceRegion::new(volume.origin, volume.cells, &cells).unwrap();
-    scene.write_irradiance_cells(&queue, &region).unwrap();
     let texel: Vec<u8> = [IRRADIANCE, IRRADIANCE, IRRADIANCE, 1.]
         .iter()
         .flat_map(|&value| test_support::to_half(value).to_le_bytes())
@@ -638,56 +559,16 @@ fn one_rule_for_every_indirect_source() {
             &test_support::environment([255; 4], &texel),
         )
         .unwrap();
-    // Each source: what the frame lights and how the receiver takes it.
-    // (name, environment, hemisphere fill, receiver position, lightmapped,
-    // charted, moving)
-    let sources = [
-        ("environment", true, false, Vec3::ZERO, false, false, false),
-        (
-            "hemisphere fill",
-            false,
-            true,
-            Vec3::ZERO,
-            false,
-            false,
-            false,
-        ),
-        (
-            "irradiance volume",
-            false,
-            false,
-            Vec3::new(0., 0., 10.),
-            false,
-            false,
-            false,
-        ),
-        ("lightmap", false, false, Vec3::ZERO, true, false, false),
-        (
-            "irradiance atlas",
-            false,
-            false,
-            Vec3::ZERO,
-            false,
-            true,
-            false,
-        ),
-        ("ambient cube", false, false, Vec3::ZERO, false, false, true),
-    ];
-    let mut observed = Vec::new();
-    for (name, lit_by_environment, filled, position, lightmapped, charted, moving) in sources {
-        let mut input = dark_input();
-        if lit_by_environment {
-            input.environment = crate::FrameEnvironment::Map(environment);
-        }
-        if filled {
-            input.hemisphere_light = HemisphereLight {
-                sky_color: [1.; 3],
-                ground_color: [1.; 3],
-                intensity: IRRADIANCE * std::f32::consts::PI,
-            };
-        }
-        let observation = format!(
-            r#"{}
+    let mut map = dark_input();
+    map.environment = crate::FrameEnvironment::Map(environment);
+    let mut fill = dark_input();
+    fill.hemisphere_light = HemisphereLight {
+        sky_color: [1.; 3],
+        ground_color: [1.; 3],
+        intensity: IRRADIANCE * std::f32::consts::PI,
+    };
+    let observation = format!(
+        r#"{}
 @group(3) @binding(0) var<storage,read_write> output:array<vec4<f32>>;
 @compute @workgroup_size(1) fn observe() {{
  let view=normalize(vec3(.95394,.3,0.));
@@ -697,49 +578,37 @@ fn one_rule_for_every_indirect_source() {
   s.normal=vec3(0.,1.,0.);
   s.geometry_normal=s.normal;
   s.coat_normal=s.normal;
-  s.position=vec3({:?},{:?},{:?});
-  s.baked={lightmapped};
-  s.moving={moving};
-  s.lightmap_uv=select(vec2(-1.),vec2(.5),{lightmapped}||{charted});
-  s.lightmap_bounds=vec4(0.,0.,1.,1.);
-  for (var face=0u;face<6u;face++) {{
-   s.baked_irradiance[face]=vec4({IRRADIANCE:?});
-  }}
   let context=ShadeContext(vec2(0.),SHADOW_RECEIVER_CAMERA,false,false,cluster_range(s.position,vec2(0.)),untraced_reflection(),vec3(0.),vec3(0.));
   output[metal]=vec4(shade_lit(s,context).color,0.);
  }}
 }}
 "#,
-            grid_wgsl(),
-            position.x,
-            position.y,
-            position.z,
-        );
-        let rows = test_support::observe_ray_hits(
+        grid_wgsl(),
+    );
+    let mut observe = |input| {
+        test_support::observe_ray_hits(
             &device,
             &queue,
             &mut renderer,
             &mut scene,
-            &input,
+            input,
             &settings,
             &observation,
             2,
-        );
-        observed.push((name, rows));
-    }
-    let (_, reference) = &observed[0];
+        )
+    };
+    let reference = observe(&map);
+    let observed = observe(&fill);
     assert!(reference.iter().all(|c| c[0] > 0.01), "{reference:?}");
-    for (name, rows) in &observed[1..] {
-        for (material, (row, expected)) in ["grey dielectric", "rough gold"]
-            .iter()
-            .zip(rows.iter().zip(reference))
-        {
-            for channel in 0..3 {
-                assert!(
-                    (row[channel] - expected[channel]).abs() <= 0.005 * expected[channel],
-                    "{material} under the {name}: {row:?}, under the environment {expected:?}"
-                );
-            }
+    for (material, (row, expected)) in ["grey dielectric", "rough gold"]
+        .iter()
+        .zip(observed.iter().zip(&reference))
+    {
+        for channel in 0..3 {
+            assert!(
+                (row[channel] - expected[channel]).abs() <= 0.005 * expected[channel],
+                "{material} under the hemisphere fill: {row:?}, under the environment {expected:?}"
+            );
         }
     }
 }
@@ -876,7 +745,6 @@ fn a_sized_light_spreads_its_highlight_over_its_sphere_or_disc() {
                         color: [1.; 3],
                         intensity: 1.,
                         range: 1000.,
-                        baked: false,
                         specular: 1.,
                         casts_shadow: false,
                         ..Default::default()
@@ -1172,7 +1040,6 @@ fn layered(c:Layered)->Surface {{
  s.volume_thickness=c.volume_thickness;
  s.volume_attenuation=c.attenuation;
  s.occlusion=c.occlusion;
- s.lightmap_uv=vec2(-1.);
  return s;
 }}
 @compute @workgroup_size({THREADS}) fn observe(@builtin(local_invocation_index) thread:u32) {{

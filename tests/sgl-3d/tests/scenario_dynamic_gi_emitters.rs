@@ -77,8 +77,6 @@ fn quad(
             uv: uv[corner],
             color: [1.; 4],
             tangent: [tangent.x, tangent.y, tangent.z, 1.],
-            lightmap_bounds: [0., 0., 1., 1.],
-            lightmap_uv: [0.; 2],
         })
         .collect();
     Asset {
@@ -121,8 +119,6 @@ fn slab(centre: Vec3, size: Vec3, albedo: [f32; 3]) -> Asset {
                 uv: [0.; 2],
                 color: [1.; 4],
                 tangent: [1., 0., 0., 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
             });
         }
         indices.extend([0, 1, 2, 0, 2, 3].map(|corner| first + corner));

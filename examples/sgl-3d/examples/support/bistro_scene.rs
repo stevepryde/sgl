@@ -1281,7 +1281,6 @@ pub fn frame_metadata(frame: &FrameInput) -> Value {
         "backdrop":backdrop,"exposure_stops":frame.exposure.stops,
         "local_exposure":{"highlight_contrast":frame.local_exposure.highlight_contrast,"shadow_contrast":frame.local_exposure.shadow_contrast},
         "ambient_occlusion_radius_m":frame.ambient_occlusion_radius,
-        "baked_lighting":frame.baked_lighting,
         "visibility_mask":frame.visibility_mask,"elapsed_seconds":frame.elapsed_seconds,"frame_time_ms":frame.frame_time_ms})
 }
 
@@ -1302,7 +1301,7 @@ pub fn fixture() -> Value {
         "environment":{"metadata":"environment.json","panorama":"panorama.png","pmrem":"pmrem.rgba16"},
         "source_metadata":"asset-stats.json","cameras":cameras,"settings":baseline,
         "default_camera":"street","size":[1280,720],"warmup_frames":60,"exposure_stops":0.,
-        "lighting":"Supplied San Giuseppe Bridge HDRI via Three WebGPU PMREM; authored directional sun; no imported scene lights or baked GI",
+        "lighting":"Supplied San Giuseppe Bridge HDRI via Three WebGPU PMREM; authored directional sun; no imported scene lights",
         "provenance":{"title":"Amazon Lumberyard Bistro","creator":"Amazon Lumberyard","license":"CC BY 4.0",
             "source":"https://developer.nvidia.com/orca/amazon-lumberyard-bistro",
             "conversion":"https://github.com/qian-o/GLTF-Assets/tree/816a1d6533c55787b3fabc9b75660c0d0c57ebc6/Bistro",

@@ -24,30 +24,19 @@ pub(crate) mod group0 {
     pub(crate) const LOCAL_SHADOW_ATLAS: u32 = 15;
     pub(crate) const LOCAL_SHADOWS: u32 = 16;
     pub(crate) const DIRECTIONAL_SHADOW_MAP: u32 = 17;
-    pub(crate) const STATIC_LIGHTMAP: u32 = 18;
-    pub(crate) const STATIC_LIGHTMAP_DIRECTION: u32 = 19;
-    pub(crate) const BAKED_SAMPLER: u32 = 20;
-    pub(crate) const STATIC_IRRADIANCE_ATLAS: u32 = 21;
+    pub(crate) const LINEAR_SAMPLER: u32 = 20;
     pub(crate) const LOOKUP_TABLES: u32 = 22;
     pub(crate) const DECAL_ATLAS: u32 = 23;
     pub(crate) const DECAL_SAMPLER: u32 = 24;
     pub(crate) const DECALS: u32 = 25;
-    pub(crate) const STATIC_DIRECTION_ATLAS: u32 = 26;
     pub(crate) const FOG_VOLUME: u32 = 27;
     pub(crate) const FOG_SAMPLER: u32 = 28;
     pub(crate) const DYNAMIC_GI_PROBES: u32 = 29;
-    pub(crate) const IRRADIANCE_VOLUME: u32 = 30;
 
-    /// The least binding tier that binds `binding`, the one declaration of
-    /// each one's: the lightmap's and the irradiance atlas's
-    /// directionality and the dynamic GI volume's probes are `Extended`'s
-    /// alone, which fall back to non-directional baked light and to no
-    /// dynamic GI below it.
+    /// Dynamic GI is available on the Extended tier.
     pub(crate) fn tier(binding: u32) -> BindingTier {
         match binding {
-            STATIC_LIGHTMAP_DIRECTION | STATIC_DIRECTION_ATLAS | DYNAMIC_GI_PROBES => {
-                BindingTier::Extended
-            }
+            LINEAR_SAMPLER | DYNAMIC_GI_PROBES => BindingTier::Extended,
             _ => BindingTier::Basic,
         }
     }
@@ -262,41 +251,16 @@ fn entries() -> Vec<wgpu::BindGroupLayoutEntry> {
                 wgpu::TextureSampleType::Depth,
                 wgpu::TextureViewDimension::D2Array,
             ),
-            texture(
-                STATIC_LIGHTMAP,
-                filterable,
-                wgpu::TextureViewDimension::D2Array,
-            ),
-            texture(
-                STATIC_LIGHTMAP_DIRECTION,
-                filterable,
-                wgpu::TextureViewDimension::D2Array,
-            ),
             wgpu::BindGroupLayoutEntry {
-                binding: BAKED_SAMPLER,
+                binding: LINEAR_SAMPLER,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
             texture(
-                STATIC_IRRADIANCE_ATLAS,
-                filterable,
-                wgpu::TextureViewDimension::D2Array,
-            ),
-            texture(
-                STATIC_DIRECTION_ATLAS,
-                filterable,
-                wgpu::TextureViewDimension::D2Array,
-            ),
-            texture(
                 DYNAMIC_GI_PROBES,
                 filterable,
                 wgpu::TextureViewDimension::D2Array,
-            ),
-            texture(
-                IRRADIANCE_VOLUME,
-                filterable,
-                wgpu::TextureViewDimension::D3,
             ),
         ])
         .map(|mut entry| {
@@ -421,12 +385,10 @@ pub(crate) fn scene(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     layout(device, "scene objects and rays", &scene_entries())
 }
 
-/// Group 1's entries: geometry passes read the object records; ray queries
-/// and ray hits, which also run in compute, read the ray buffers and, for a
-/// hit's pose, flags and ambient cube, the object records; a game's
-/// shader's vertex stage reads the instances' shader data, which no
-/// fragment stage sees, so a fragment stage still binds S3D-1's floor of
-/// storage buffers.
+/// Geometry passes read the group 1 object records. Ray queries and hits
+/// also run in compute and read the ray buffers and each hit's pose and
+/// flags from the object records. Only the vertex stage reads per-instance
+/// shader data, keeping the fragment stage within S3D-1's storage buffer limit.
 pub(crate) fn scene_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
     let storage = |binding, visibility| wgpu::BindGroupLayoutEntry {
         binding,

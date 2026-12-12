@@ -36,8 +36,6 @@ fn quad(half: f32, double_sided: bool) -> Asset {
             .map(|(x, z)| Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [x * half, 0., z * half],
                 normal: [0., 1., 0.],
                 uv: [0.; 2],
@@ -2485,16 +2483,13 @@ fn top_texels(observed: &Observed, camera: &Camera, block: Block) -> Vec<([u32; 
 
 /// Asserts that the trace's hits of `slot` in `observed` hold, at each of
 /// `texels` the oracle decides, `light`'s visibility past `blocks`: clear
-/// where unoccluded, not where occluded or not reached, where `fill` (the
-/// texels a baked light is not traced at) holds clear wherever the light
-/// reaches. Returns how many texels the light reaches unoccluded and
-/// occluded.
+/// where unoccluded, dark where occluded or out of range. Returns how
+/// many texels the light reaches unoccluded and occluded.
 fn assert_slot(
     observed: &Observed,
     slot: usize,
     texels: &[([u32; 2], DVec3)],
     (light, blocks): (&Light, &[Block]),
-    fill: bool,
     label: &str,
 ) -> [usize; 2] {
     let mut decided = [0; 2];
@@ -2504,7 +2499,6 @@ fn assert_slot(
         };
         let expected = match visible {
             None => false,
-            Some(_) if fill => true,
             Some(visible) => {
                 decided[usize::from(!visible)] += 1;
                 visible
@@ -2519,29 +2513,11 @@ fn assert_slot(
     decided
 }
 
-// A baked light (`Light::baked`) lights only the receivers that take baked
-// lights, the moving instances and static ones without baked lighting, so
-// the trace casts no ray toward it at a receiver with baked lighting, and
-// its slot holds 1 there wherever it reaches (#227). A lightmapped floor
-// takes no baked lights; a moving block over it, and an unlightmapped
-// static slab above that, do, each under a smaller slab that shadows part
-// of it from the baked light; a live light shadows the floor too.
-// Plausible defects, each with the check that fails on it: rays still
-// traced toward the baked light at the lightmapped floor (the floor's
-// texels the oracle shadows hold 0, not the fill); the G-buffer's flag
-// written wrong or never, so receivers that take baked lights are skipped
-// too (the moving block's and the slab's shadowed texels hold the fill);
-// the slot's baked bit ignored, so the live light is skipped at the floor
-// too (its shadowed floor texels hold the fill); the flag taken from
-// whether an instance moves alone (the unlightmapped static slab skipped);
-// and the flag not following the frame's baked lighting, off in a second
-// frame, when the floor takes baked lights again (its shadowed texels hold
-// the fill). The oracle is the boxes' geometry in f64, the slab test from
-// each texel's position toward each light, beside its reach, against the
-// trace's own hits; a camera cut starts each frame, and decoys put both
-// lights beyond the slot table's first word.
+// Test the same point light on moving and static surfaces, with both
+// watched lights beyond the first word of the slot table. Compare the
+// trace's hits with ray-box intersections from each texel in f64.
 #[test]
-fn a_baked_light_casts_no_ray_at_a_receiver_with_baked_lighting() {
+fn later_slots_trace_point_lights_on_static_and_moving_receivers() {
     let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
         return;
     };
@@ -2562,16 +2538,15 @@ fn a_baked_light_casts_no_ray_at_a_receiver_with_baked_lighting() {
         Mobility::Static,
     );
     let blocks = [moving, slab, shade];
-    let baked = Light {
+    let above = Light {
         position: Vec3::new(0., 6., 0.),
         shape: LightShape::Point { radius: 0. },
         intensity: 40.,
         range: 8.,
-        baked: true,
         casts_shadow: true,
         ..Light::default()
     };
-    let live = Light {
+    let side = Light {
         position: Vec3::new(-3., 5., 2.),
         shape: LightShape::Point { radius: 0. },
         intensity: 40.,
@@ -2581,129 +2556,53 @@ fn a_baked_light_casts_no_ray_at_a_receiver_with_baked_lighting() {
     };
     let eye = Vec3::new(0., 10., 8.);
     let decoys = decoys(eye);
-    let mut scene = Scene::new(&device, &queue);
-    let (floor, _) = test_support::add_static(&device, &queue, &mut scene, quad(6., false));
-    scene
-        .set_lightmap(
-            &device,
-            &queue,
-            &crate::static_lighting::Lightmap {
-                directionality: vec![],
-                size: [2, 2],
-                uv_scale_offset: [1., 1., 0., 0.],
-                irradiance: vec![[0.; 3]; 4],
-            },
-            &floor.materials,
-        )
-        .unwrap();
-    let cube = scene
-        .add_asset(&device, &queue, test_support::cube())
-        .unwrap()
-        .model;
-    for block in blocks {
-        let state = InstanceState {
-            pose: Mat4::from_scale_rotation_translation(
-                block.half * 2.,
-                Quat::IDENTITY,
-                block.centre,
-            ),
-            ..InstanceState::new(cube)
-        };
-        scene
-            .add_instance(&device, &queue, state, block.mobility)
-            .unwrap();
-    }
-    for light in decoys {
-        scene.add_light(&device, &queue, light).unwrap();
-    }
-    let [baked_id, live_id] =
-        [baked, live].map(|light| scene.add_light(&device, &queue, light).unwrap());
+    let lights: Vec<_> = decoys.iter().copied().chain([above, side]).collect();
+    let (mut scene, ids) = scene(gpu, 6., &blocks, &lights);
     let size = [256, 192];
     let camera = camera(eye, Vec3::new(0., 0., -0.5), size);
     let settings = settings(true);
     let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
     let mut input = input(camera, None);
-    for baked_lighting in [true, false] {
-        let label = |what: &str| format!("baked lighting {baked_lighting}: {what}");
-        input.baked_lighting = baked_lighting;
-        input.camera_cut = true;
-        let observed = render(gpu, &mut renderer, &mut scene, &input, &settings);
-        let [baked_slot, live_slot] =
-            [baked_id, live_id].map(|id| observed.slot(id.index() as u32));
+    input.camera_cut = true;
+    let observed = render(gpu, &mut renderer, &mut scene, &input, &settings);
+    let [above_slot, side_slot] =
+        [0, 1].map(|i| observed.slot(ids[decoys.len() + i].index() as u32));
+    assert!(
+        above_slot >= 4 && side_slot >= 4,
+        "the decoys outrank the watched lights: {above_slot}, {side_slot}"
+    );
+    let floor = floor_texels(&observed, &camera);
+    let unreached = floor
+        .iter()
+        .filter(|(_, position)| local_visibility(&above, *position, &blocks) == Some(None))
+        .count();
+    assert!(
+        unreached > 20,
+        "{unreached} floor texels beyond the overhead light's range"
+    );
+    let checks = [
+        ("floor overhead", above_slot, &floor, &above),
+        ("floor from the side", side_slot, &floor, &side),
+        (
+            "moving block",
+            above_slot,
+            &top_texels(&observed, &camera, moving),
+            &above,
+        ),
+        (
+            "static slab",
+            above_slot,
+            &top_texels(&observed, &camera, slab),
+            &above,
+        ),
+    ];
+    for (what, slot, texels, light) in checks {
+        let [lit, shadowed] = assert_slot(&observed, slot, texels, (light, &blocks), what);
         assert!(
-            baked_slot >= 4 && live_slot >= 4,
-            "the decoys outrank the watched lights: {baked_slot}, {live_slot}"
+            lit > 10 && shadowed > 10,
+            "{what}: only {lit} lit and {shadowed} shadowed texels decided of {}",
+            texels.len()
         );
-        let floor = floor_texels(&observed, &camera);
-        let unreached = floor
-            .iter()
-            .filter(|(_, position)| local_visibility(&baked, *position, &blocks) == Some(None))
-            .count();
-        assert!(
-            unreached > 20,
-            "{unreached} floor texels beyond the baked light's range"
-        );
-        let checks = [
-            (
-                "the floor and the baked light",
-                baked_slot,
-                &floor,
-                &baked,
-                baked_lighting,
-            ),
-            (
-                "the floor and the live light",
-                live_slot,
-                &floor,
-                &live,
-                false,
-            ),
-            (
-                "the moving block and the baked light",
-                baked_slot,
-                &top_texels(&observed, &camera, moving),
-                &baked,
-                false,
-            ),
-            (
-                "the static slab and the baked light",
-                baked_slot,
-                &top_texels(&observed, &camera, slab),
-                &baked,
-                false,
-            ),
-        ];
-        for (what, slot, texels, light, fill) in checks {
-            let [lit, shadowed] = assert_slot(
-                &observed,
-                slot,
-                texels,
-                (light, &blocks),
-                fill,
-                &label(what),
-            );
-            if !fill {
-                assert!(
-                    lit > 10 && shadowed > 10,
-                    "{}: only {lit} lit and {shadowed} shadowed texels decided of {}",
-                    label(what),
-                    texels.len()
-                );
-            }
-        }
-        if baked_lighting {
-            // The fill differs from a ray where the oracle shadows the floor.
-            let filled = floor
-                .iter()
-                .filter(|(_, position)| {
-                    local_visibility(&baked, *position, &blocks) == Some(Some(false))
-                })
-                .count();
-            assert!(
-                filled > 20,
-                "only {filled} shadowed floor texels hold the fill"
-            );
-        }
     }
 }
 
@@ -3187,8 +3086,6 @@ fn tilted_plane(coat: bool) -> Asset {
             .map(|(x, z)| Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [x * half, TILTED_HEIGHT, z * half],
                 normal: [0., 1., 0.],
                 uv: [(1. - x) / 2., (z + 1.) / 2.],

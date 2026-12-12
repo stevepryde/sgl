@@ -87,8 +87,6 @@ fn card(width: f32, height: f32, floor: bool, base: [f32; 4]) -> Asset {
             tangent: [1., 0., 0., 1.],
             uv: [u, 1. - v],
             color: [1.; 4],
-            lightmap_uv: [0.; 2],
-            lightmap_bounds: [0., 0., 1., 1.],
         }
     };
     Asset {

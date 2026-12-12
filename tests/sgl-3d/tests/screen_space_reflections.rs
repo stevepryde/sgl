@@ -10,7 +10,6 @@ use sgl_3d::{
     glam::{Mat4, Vec2, Vec3},
     perspective,
     settings::{self, Settings},
-    static_lighting::IrradianceAtlas,
 };
 
 // DiligentFX's hit validation (ValidateHit, SSR_ComputeIntersection.fx)
@@ -141,8 +140,6 @@ fn quad(corners: [Vec3; 4], normal: Vec3, material: usize) -> CpuMesh {
             .map(|position| Vertex {
                 uv1: [0.0; 2],
                 tangent: [1., 0., 0., 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: position.to_array(),
                 normal: normal.to_array(),
                 uv: [(position.x + 6.) / 12., (position.z + 20.) / 24.],
@@ -1160,17 +1157,6 @@ fn switching_off_discards_history() {
     );
 }
 
-/// A black baked irradiance atlas.
-fn black_atlas() -> IrradianceAtlas {
-    IrradianceAtlas {
-        size: [4, 4],
-        irradiance: vec![[0.; 3]; 16],
-        back_irradiance: vec![[0.; 3]; 16],
-        directionality: Vec::new(),
-        back_directionality: Vec::new(),
-    }
-}
-
 /// A named edit of a running frame sequence.
 type Edit = (&'static str, fn(&mut Frames));
 
@@ -1186,10 +1172,6 @@ fn content_edits_keep_history() {
         let start = || {
             let mut frames = Frames::new(world(smooth_metal(), 4.), environment(0.25), true, SIZE)?;
             frames.settings.reflection_method = method;
-            frames
-                .scene
-                .set_static_irradiance_atlas(&frames.device, &frames.queue, &black_atlas())
-                .unwrap();
             frames.render(FRAMES, true);
             Some(frames)
         };
@@ -1197,17 +1179,11 @@ fn content_edits_keep_history() {
             return;
         };
         let mut edited = start().unwrap();
-        let edits: [Edit; 3] = [
+        let edits: [Edit; 2] = [
             ("registering no LODs", |frames| {
                 frames
                     .scene
                     .set_mesh_lods(frames.world, 0, Vec::new())
-                    .unwrap()
-            }),
-            ("installing the same baked atlas", |frames| {
-                frames
-                    .scene
-                    .set_static_irradiance_atlas(&frames.device, &frames.queue, &black_atlas())
                     .unwrap()
             }),
             ("adding a light that is off", |frames| {
@@ -1224,7 +1200,6 @@ fn content_edits_keep_history() {
                             color: [1.; 3],
                             intensity: 0.,
                             range: 10.,
-                            baked: false,
                             specular: 1.,
                             casts_shadow: true,
                             ..Default::default()

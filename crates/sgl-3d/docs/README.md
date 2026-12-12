@@ -38,7 +38,7 @@ captures on the same renderer reuse the cached pipelines.
 1. Device: request `graphics_device::limits(&adapter)`,
    `graphics_device::features(&adapter)` and
    `graphics_device::fsr_features(&adapter)`, plus `TEXTURE_COMPRESSION_BC`
-   for compressed bakes and material textures and `TIMESTAMP_QUERY` for GPU timing.
+   for compressed specular probes and material textures and `TIMESTAMP_QUERY` for GPU timing.
    Hardware ray tracing is optional and opt-in: a game that takes it, so
    that the scene's rays trace its acceleration structures, also requests
    `graphics_device::ray_tracing_features(&adapter)` with
@@ -51,8 +51,7 @@ captures on the same renderer reuse the cached pipelines.
    ([sgl-webgpu](../../sgl-webgpu/README.md)); any device at WebGPU's default
    limits runs SGL3D.
    `Renderer::binding_tier` reports the device's binding tier: `Extended`
-   at 48 or more sampled textures per stage, else `Basic`, where baked
-   light is non-directional, dynamic GI is off
+   at 48 or more sampled textures per stage, else `Basic`, where dynamic GI is off
    (`Renderer::dynamic_gi_in_effect`), so are volume paths
    (`Renderer::volume_paths_in_effect`), the anisotropy, clearcoat,
    iridescence, transmission, thickness, sheen and diffuse transmission maps
@@ -70,9 +69,8 @@ captures on the same renderer reuse the cached pipelines.
    lights, `Asset::lights`, placed with `PunctualLight::place`; its suns go
    in the frame's directional slots, which the game picks), decals with
    `add_decal_image` and `add_decal`, environments with
-   `add_environment`, an irradiance volume with `set_irradiance_volume`
-   (its cells written by region with `write_irradiance_cells`), and a
-   dynamic GI volumes with `set_dynamic_gi_volumes`. `Renderer::new` takes the
+   `add_environment`, and dynamic GI volumes with `set_dynamic_gi_volumes`.
+   `Renderer::new` takes the
    device; `View::new` takes the renderer, the output format, the output size
    in physical pixels, the window's scale factor and the settings. Float
    composition textures stay linear on both platforms. Use `View::new_surface`
@@ -272,15 +270,13 @@ shader and glass whose thickness varies across it,
 over each view ray's path inside it, seen from outside and inside,
 [`examples/streaming.rs`](../../../examples/sgl-3d/examples/streaming.rs) a block world streamed
 in 16 m chunks about a moving camera, edited and remeshed, with the render
-origin following it, and what each scene operation costs, and
+origin following it, and what each scene operation costs,
 [`examples/dynamic_gi.rs`](../../../examples/sgl-3d/examples/dynamic_gi.rs) a room lit by a dynamic
-GI volume, [the lighting suite](../../../examples/sgl-3d/LIGHTING.md)
-five scripted scenes with numerical checks and video replay, and
-[`examples/irradiance_volume.rs`](../../../examples/sgl-3d/examples/irradiance_volume.rs) a block
-world's cave lit by the game's own light field, relit by region.
+GI volume, and [the lighting suite](../../../examples/sgl-3d/LIGHTING.md)
+five scripted scenes with numerical checks and video replay.
 [`examples/browser_smoke.rs`](../../../examples/sgl-3d/examples/browser_smoke.rs) is the
-browser's version: a WebGPU device, procedural content with block-compressed
-bakes (a specular probe and an irradiance atlas), frames under several settings
+browser's version with a WebGPU device, procedural content, a specular
+probe and material texture with optional block compression, frames under several settings
 and an asynchronous readback.
 [Browser](../README.md#browser-wasm--webgpu) lists what differs there.
 
@@ -290,7 +286,7 @@ and an asynchronous readback.
 | --- | --- |
 | Units, axes, glam version, poses, history | [Conventions](../README.md#dependencies-and-data-conventions), [3D development](../../../docs/3d-development.md) |
 | Frame lifecycle in detail | [Retained scene and frame lifecycle](../README.md#retained-scene-and-frame-lifecycle) |
-| Lightmaps, irradiance atlases, irradiance volumes, dynamic GI, and sky | [Lighting and shadows](features.md#lighting-and-shadows) |
+| Scene lights, shadows, dynamic GI, reflection probes and sky | [Lighting and shadows](features.md#lighting-and-shadows) |
 | A look over the whole lit scene before the tone map (underwater, a tint by distance) | [HDR effects](../README.md#hdr-effects) |
 | Highlight a targeted block, entity or interactable, through walls too | [Outlines](../README.md#outlines) |
 | Asset, KTX2 compression, and platform limits | [Features](features.md), [package README](../README.md#asset-and-environment-limits) |
@@ -325,15 +321,13 @@ and an asynchronous readback.
   Check a map, a texture directory or a glTF/GLB's normal maps with
   `cargo run --release -p sgl-3d-examples --example normal_convention -- PATH...`
   ([source](../../../examples/sgl-3d/examples/normal_convention.rs)).
-- Supply finite material normal/bump scales and lightmap chart scales/offsets,
-  and ambient-cube channels in finite `0..=65504`; scene setters reject
-  invalid values and retain the previous content (see the package README).
+- Supply finite material normal and bump scales. Scene setters reject
+  invalid values and retain the previous content.
 - Give SGL3D final presentation poses after the game's own interpolation;
   it keeps motion history itself.
-- Treat lightmaps, irradiance atlases and specular probes as content. The
-  game bakes them with explicit export commands and installs them at load;
-  SGL3D never writes files. Rebake only when lighting content or a bake format
-  changes, never for dependency or code updates.
+- Treat baked specular probes as content. The game captures them on demand
+  and installs them with `Scene::set_baked_specular_probes`. SGL3D never
+  writes files. Recapture when the lighting, static content or probe format changes.
 - Refresh a live specular probe only where something it shows moves, and
   only as often as the game can afford: nothing refreshes one unless the
   game calls `Renderer::refresh_specular_probe`, and `ProbeRefreshPace`

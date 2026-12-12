@@ -25,8 +25,6 @@ fn chunk(quads: usize, seed: u64, material: MaterialId) -> PreparedModel {
             mesh.vertices.push(Vertex {
                 uv1: [0.0; 2],
                 tangent: [1., 0., 0., 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: (at + corner).to_array(),
                 normal: [0., 1., 0.],
                 uv: [corner.x, corner.z],
@@ -58,15 +56,14 @@ fn retained(scene: &Scene) -> [u64; 4] {
 
 /// The slots chunks stream through.
 const SLOTS: usize = 48;
-/// The most words the ray source holds for a quad of a chunk: its four
-/// packed vertices (8 words each), six indices, and for each of its two
-/// triangles at most a BVH node (12 words) and a leaf record (2).
-const QUAD_WORDS: usize = 4 * 8 + 6 + 2 * (12 + 2);
-/// The most words a slot's chunk holds besides its quads: its model's mesh
-/// record (9), its chart table of one chart (4), and its instance's share
-/// of the instance BVHs, whose ranges keep room for twice their instances,
-/// at most a node and a leaf record for each.
-const SLOT_WORDS: usize = 9 + 4 + 2 * (12 + 2);
+/// Four seven-word vertices and six indices. Each triangle has an
+/// eleven-word inline record. A BVH with no unary nodes holds at most one
+/// sixteen-word interior node and one leaf count per triangle.
+const QUAD_WORDS: usize = 4 * 7 + 6 + 2 * (11 + 16 + 1);
+/// A mesh record, at most ten sections of 64 quads for these 600-quad
+/// chunks, and padding before the vertices and BVH. The instance BVH
+/// reserves up to twice its population, with a one-word leaf record.
+const SLOT_WORDS: usize = 12 + 10 * 8 + 6 + 15 + 2 * (16 + 1 + 1);
 
 // Plausible defects: removed or replaced content's ranges or records never
 // freed or reused, so each insert grows a buffer; or freed ranges left so

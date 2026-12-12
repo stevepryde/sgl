@@ -70,7 +70,7 @@ support (`D-51`); add no promises or process for outside users.
   self dev-dependencies path-only; keep integration tests and examples in
   unpublished `tests/<crate>` and `examples/<crate>` packages. Do not duplicate
   current dependency versions in prose.
-- **Baked assets:** lightmaps, probe captures, and prepared exports are explicit
+- **Prepared assets:** reflection probe captures and prepared exports are explicit
   content. Never add source/lockfile hashes, fingerprints, or automatic
   staleness rejection; runtime checks stop at format version and structural
   compatibility.

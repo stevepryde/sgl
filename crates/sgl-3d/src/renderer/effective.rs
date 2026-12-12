@@ -92,10 +92,7 @@ pub(super) struct MapReaders {
 /// light's; the atlas's faces are the local lights it places, which the
 /// slots hold while they number no more than the local slots. A light the
 /// atlas places at or below the shadow-opacity cutoff has no slot, and no
-/// receiver reads its map; nor does a baked light `lights` leaves out for
-/// reaching no receiver the camera may draw an opaque surface of
-/// (`SlotLights::fill`), whose map the camera's opaque surfaces, the mask's
-/// only readers, then never look up.
+/// receiver reads its map.
 pub(super) fn shadow_maps(
     effective: Effective,
     traced: bool,
@@ -898,7 +895,7 @@ mod sharpening_tests {
 #[cfg(test)]
 mod contact_shadow_tests {
     use super::*;
-    use crate::stages::shadows::traced::slots::{SlotLight, SlotLights};
+    use crate::stages::shadows::traced::slots::SlotLights;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     // Defects: the stage runs with the setting off, under an orthographic
@@ -932,11 +929,7 @@ mod contact_shadow_tests {
             ..Default::default()
         };
         let lamp = SlotLights {
-            directional: None,
-            local: vec![SlotLight {
-                id: <crate::LightId as crate::content::identity::Identity>::issue(0, 1),
-                baked: false,
-            }],
+            local: vec![<crate::LightId as crate::content::identity::Identity>::issue(0, 1)],
             ..Default::default()
         };
         // The setting, the projection, the frame's shadowed lights,

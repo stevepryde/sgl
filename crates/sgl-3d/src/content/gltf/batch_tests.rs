@@ -16,8 +16,6 @@ fn triangle(material: usize, z: f32, set: UvSet, uvs: [[f32; 2]; 3]) -> (BatchKe
             tangent: [0.; 4],
             uv: if set == UvSet::Uv0 { uv } else { [0.; 2] },
             uv1: if set == UvSet::Uv1 { uv } else { [0.; 2] },
-            lightmap_uv: [0.; 2],
-            lightmap_bounds: [0., 0., 1., 1.],
             color: [1.; 4],
         })
         .collect();

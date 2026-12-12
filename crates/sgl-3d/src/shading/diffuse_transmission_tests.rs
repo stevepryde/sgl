@@ -279,8 +279,6 @@ fn a_probe_ray_s_hit_takes_the_light_behind_it_through() {
             normal: [0., 0., 1.],
             uv: [0.; 2],
             color: [1.; 4],
-            lightmap_uv: [0.; 2],
-            lightmap_bounds: [0., 0., 1., 1.],
             tangent: [0.; 4],
         })
         .to_vec();
@@ -304,7 +302,7 @@ fn a_probe_ray_s_hit_takes_the_light_behind_it_through() {
  var s=case_surface(normalize(vec3(-.4,0.,1.)),.5,vec3(1.),0.);
  s.diffuse_transmission=1.;
  s.diffuse_transmission_color=vec3(1.);
- s.lightmap_uv=vec2(-1.);
+
  let light=frame.directional_lights[0];
  let l=normalize(light.direction_to_light);
  output[0]=vec4(surface_direct_light(s,case_reflectance(s),LightSample(l,light.color*light.illuminance,0.,1.,0.,NO_RECT_LIGHT,0.)),0.);

@@ -31,8 +31,6 @@ fn asset(texel: [u8; 4], mapped: bool, tangent: u32) -> Asset {
                 [0.; 4]
             },
             color: [1.; 4],
-            lightmap_uv: [0.; 2],
-            lightmap_bounds: [0., 0., 1., 1.],
         })
         .to_vec();
     Asset {

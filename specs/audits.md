@@ -267,3 +267,11 @@ scrolls (G-2), overflow on oversized grids, world-coordinate bias selecting
 the wrong cell, and pausing before dormant probes found new geometry (G-10).
 Regression cases exercise repeated placement, device refusal, a translated
 room and a newly added floor. Depth blending reuses per-ray work (D-198).
+
+## 2026-12-12 — Diffuse lighting ownership
+
+Base `c9947060`. [#1091](https://github.com/stevepryde/sgl/issues/1091)
+retires the precomputed diffuse path (D-204), including receiver-specific
+light lists, geometry charts and fallback volume data. GPU scenarios cover
+dynamic lighting, material occlusion, and captures of live lights. Specular
+probe storage and capture remain independent.

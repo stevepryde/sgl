@@ -155,7 +155,7 @@ For Git dependencies, use the same full commit `rev` for all SGL crates.
    `Unreleased` only when targeting an unreleased Git revision.
 3. Update the SGL requirements (or Git `rev`) together, apply the listed code and data
    migrations, and consult the target version's package guides and examples.
-   Regenerate baked content only when a documented input or format change
+   Regenerate baked specular probes only when a documented input or format change
    requires it.
 4. Build and test the game on its supported targets, then exercise the affected
    gameplay, rendering, input, networking, or persistence workflow. Compilation
@@ -175,7 +175,7 @@ For Git dependencies, use the same full commit `rev` for all SGL crates.
 - Headless servers can use `sgl-core`, `sgl-physics`, `sgl-net`, and
   `sgl-audio` (`--no-default-features` or headless mode) without graphics or
   windowing. Browser 3D requires WebGPU; WebGL2 is unsupported. Controller
-  support and native bake/readback operations have their own platform limits.
+  support and blocking probe capture and readback have their own platform limits.
 
 ## Work from a concrete example
 

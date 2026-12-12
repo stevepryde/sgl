@@ -229,8 +229,6 @@ mod bench {
             uv,
             color: [1.0; 4],
             tangent: [tangent.x, tangent.y, tangent.z, 1.0],
-            lightmap_bounds: [0.0, 0.0, 1.0, 1.0],
-            lightmap_uv: [0.0; 2],
         }
     }
 

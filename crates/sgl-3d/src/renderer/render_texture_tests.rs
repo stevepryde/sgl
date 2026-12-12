@@ -42,8 +42,6 @@ fn screen() -> Asset {
             .map(|(x, y): (f32, f32)| crate::asset::Vertex {
                 uv1: [0.0; 2],
                 tangent: [1., 0., 0., 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [x * 0.4, y * 0.4, -3.],
                 normal: [0., 0., 1.],
                 uv: [(x + 1.) / 2., (1. - y) / 2.],

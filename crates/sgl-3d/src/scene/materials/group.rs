@@ -1,7 +1,7 @@
 //! A material's raster group 2: its values buffer and its bindings buffer
-//! (lightmap eligibility and each map binding's transform), the views of its maps in effect (white for the rest of the map
-//! bindings the device's binding tier binds; the render texture it names
-//! in its emission map's) and the sampler of their bound state at the
+//! (flags and each map binding's transform), the views of its maps in
+//! effect (white for unused bindings and the render texture where named
+//! for emission), and the sampler of their bound state at the
 //! scene's anisotropic filtering, shared by every material of that state
 //! (specs/sgl3d-architecture.md, Material samplers).
 use super::maps::InEffect;

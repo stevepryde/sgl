@@ -2,7 +2,7 @@
 use wgpu::TextureFormat;
 
 /// Lit colour, linear HDR; at a lit pixel its alpha holds the split of the
-/// ambient light and the volumes' sky visibility
+/// ambient light and the cascades' sky visibility
 /// (`gbuffer_encode_ambient_split`), which source completion and composition
 /// read.
 pub(crate) const COLOR: TextureFormat = TextureFormat::Rgba16Float;
@@ -77,8 +77,7 @@ pub(crate) fn material_format(coated: bool) -> TextureFormat {
     }
 }
 
-/// F0, with whether the surface is lit and takes baked scene lights and its
-/// material occlusion, one 8-bit code (`gbuffer_encode_f0`).
+/// F0, with the lit flag and material occlusion in one 8-bit code (`gbuffer_encode_f0`).
 pub(crate) const F0: TextureFormat = TextureFormat::Rgba8Unorm;
 /// World anisotropy tangent, signed octahedral, its strength and the
 /// environment scale.

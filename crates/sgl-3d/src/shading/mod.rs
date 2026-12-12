@@ -308,20 +308,6 @@ pub(crate) static ENVIRONMENT: Module = Module {
     source: sgl_post_fx::embed_wgsl!("environment.wgsl"),
     deps: &[&PROBE_SAMPLING, &PBR],
 };
-/// Valve's ambient cube blending and the `baked_lighting_enabled` override,
-/// with no lightmap or atlas bindings so deferred GI can compose
-/// `IRRADIANCE_VOLUME` without pulling lit group 0's baked maps.
-pub(crate) static AMBIENT_CUBE: Module = Module {
-    name: "ambient_cube",
-    source: sgl_post_fx::embed_wgsl!("ambient_cube.wgsl"),
-    deps: &[],
-};
-/// Reads `frame`, the lightmap, the irradiance atlas and `baked_sampler`.
-pub(crate) static BAKED_LIGHTING: Module = Module {
-    name: "baked_lighting",
-    source: sgl_post_fx::embed_wgsl!("baked_lighting.wgsl"),
-    deps: &[&AMBIENT_CUBE],
-};
 /// The dynamic GI cascades' probes: each cascade as the frame holds it,
 /// where each probe lies and where its maps and data are in the probe
 /// texture.
@@ -331,26 +317,18 @@ pub(crate) static DYNAMIC_GI: Module = Module {
     deps: &[],
 };
 /// A volume's share of a receiver by where it lies on its lattice, and the
-/// light it gives the receiver: the dynamic GI volume's and the irradiance
-/// volume's.
+/// light the dynamic GI volume gives the receiver.
 pub(crate) static VOLUME_SHARE: Module = Module {
     name: "volume_share",
     source: sgl_post_fx::embed_wgsl!("volume_share.wgsl"),
     deps: &[],
 };
 /// The dynamic GI cascades' irradiance at a receiver. Reads `frame`,
-/// `dynamic_gi_probes` and `baked_sampler`.
+/// `dynamic_gi_probes` and `linear_sampler`.
 pub(crate) static DYNAMIC_GI_SAMPLE: Module = Module {
     name: "dynamic_gi_sample",
     source: sgl_post_fx::embed_wgsl!("dynamic_gi_sample.wgsl"),
     deps: &[&DYNAMIC_GI, &VOLUME_SHARE],
-};
-/// The irradiance volume's light at a receiver. Reads `frame`,
-/// `irradiance_volume` and `baked_sampler`.
-pub(crate) static IRRADIANCE_VOLUME: Module = Module {
-    name: "irradiance_volume",
-    source: sgl_post_fx::embed_wgsl!("irradiance_volume.wgsl"),
-    deps: &[&AMBIENT_CUBE, &VOLUME_SHARE],
 };
 /// The volumetric fog's froxel volume: its slices, where a point samples it
 /// and how it fogs a colour.

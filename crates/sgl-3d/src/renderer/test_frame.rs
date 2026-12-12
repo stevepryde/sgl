@@ -289,13 +289,7 @@ impl TestRenderer {
             effective.local_lights,
         );
         let mut slot_lights = crate::stages::shadows::traced::slots::SlotLights::default();
-        slot_lights.fill(
-            &input,
-            &values,
-            scene,
-            view.shadows.local.ranking(),
-            effective.layers.baked_lighting,
-        );
+        slot_lights.fill(&input, &values, scene, view.shadows.local.ranking());
         let narrowed = super::effective::shadow_stages(
             effective,
             renderer.shared.prepare.hardware_rays(),

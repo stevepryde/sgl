@@ -48,8 +48,8 @@ library boundary to its governing contract.
 ## Features
 
 - **3D rendering:** glTF PBR materials, skinning and morph targets, instancing,
-  mesh LOD, decals, clustered lights, cascaded and local shadows, baked diffuse
-  lighting, reflection probes, and screen-space and software-ray reflections.
+  mesh LOD, decals, clustered lights, cascaded and local shadows, dynamic
+  diffuse GI, baked and live reflection probes, screen-space and software-ray reflections.
 - **Image quality:** TAA, SMAA, FSR3 upscaling, XeGTAO ambient occlusion,
   volumetric fog, depth of field, motion blur, bloom, automatic exposure,
   Khronos PBR Neutral,

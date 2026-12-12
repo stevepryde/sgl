@@ -32,9 +32,6 @@ pub(crate) struct Mesh {
     pub lods: Vec<MeshLod>,
     /// Every vertex has an authored tangent frame.
     pub tangents: bool,
-    /// Every vertex carries a non-zero, non-negative irradiance-atlas UV
-    /// (`baked_lighting.wgsl` `BAKED_ATLAS`).
-    pub atlas_charted: bool,
     /// Every section's triangles pair (`scene::rays::paired`).
     pub pairs: bool,
     /// None without triangles.
@@ -329,7 +326,6 @@ impl Models {
                 pairs: mesh.pairs,
                 lods: Vec::new(),
                 tangents: mesh.tangents,
-                atlas_charted: mesh.atlas_charted,
                 clusters: mesh
                     .clusters
                     .zip(placed.clusters)

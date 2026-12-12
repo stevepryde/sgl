@@ -217,8 +217,6 @@ fn floor() -> crate::asset::Asset {
             .map(|(x, z)| Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [x * 50., 0., z * 50.],
                 normal: [0., 1., 0.],
                 uv: [0.; 2],
@@ -644,8 +642,6 @@ fn plane(
         .map(|(x, z)| Vertex {
             uv1: [0.0; 2],
             tangent: [0.; 4],
-            lightmap_bounds: [0., 0., 1., 1.],
-            lightmap_uv: [0.; 2],
             position: [x, y, z],
             normal: [0., 1., 0.],
             uv: [0.; 2],

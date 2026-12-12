@@ -13,7 +13,6 @@ use crate::shading::bind::group2;
 pub(crate) struct LayerConstants {
     pub normal_maps: bool,
     pub bump_maps: bool,
-    pub baked_lighting: bool,
     pub instance_emission: bool,
 }
 
@@ -21,7 +20,6 @@ impl LayerConstants {
     pub const ALL: Self = Self {
         normal_maps: true,
         bump_maps: true,
-        baked_lighting: true,
         instance_emission: true,
     };
 
@@ -30,7 +28,6 @@ impl LayerConstants {
         Self {
             normal_maps: !disable.normal_maps,
             bump_maps: !disable.bump_maps,
-            baked_lighting: !disable.baked_lighting,
             instance_emission: !disable.instance_emission,
         }
     }
@@ -54,16 +51,10 @@ impl LayerConstants {
     fn constants(self) -> Vec<(&'static str, f64)> {
         self.map_constants()
             .into_iter()
-            .chain([
-                (
-                    "baked_lighting_enabled",
-                    f64::from(u8::from(self.baked_lighting)),
-                ),
-                (
-                    "instance_emission_enabled",
-                    f64::from(u8::from(self.instance_emission)),
-                ),
-            ])
+            .chain([(
+                "instance_emission_enabled",
+                f64::from(u8::from(self.instance_emission)),
+            )])
             .collect()
     }
 }
@@ -270,10 +261,7 @@ impl PipelineKey {
             layers: if pass.caster() && shaded_mask {
                 layers.material_maps()
             } else if pass == GeometryPass::Depth && shaded_mask {
-                LayerConstants {
-                    baked_lighting: true,
-                    ..layers
-                }
+                LayerConstants { ..layers }
             } else if constant {
                 LayerConstants::ALL
             } else {

@@ -29,11 +29,7 @@
 // normal, a coatless surface's geometry normal (traced_visible), faces any
 // of its sphere; a rectangle the
 // half-space before its face), a directional light where either faces any
-// of its disc (light_faces); a baked light casts no ray at a
-// receiver that takes no baked lights, which the lighting never gives
-// them (the slot table's baked bits, the G-buffer's F0 flag), its slot
-// holding 1 there wherever the light reaches (traced_visible), where
-// Wicked traces no static light live at all; the depth and normals the
+// of its disc (light_faces); the depth and normals the
 // passes after take are the G-buffer's at the full-resolution pixel tracing
 // pixel q stands for (traced_block_choice), where Wicked samples depth
 // linearly between four and its normals at pixel 2q, and the rays leave
@@ -216,7 +212,7 @@ fn traced_low_discrepancy(q:vec2<u32>)->vec2<f32> {
 // normal.BA: the coat's mapped normal, else the geometry normal), along a
 // ray toward the point of the light `random` draws (light_surface.wgsl);
 // false where the light does not reach the surface.
-fn traced_visible(key:u32,untraced:bool,position:vec3<f32>,normal:vec3<f32>,coat_normal:vec3<f32>,random:vec2<f32>)->bool {
+fn traced_visible(key:u32,position:vec3<f32>,normal:vec3<f32>,coat_normal:vec3<f32>,random:vec2<f32>)->bool {
  var direction:vec3<f32>;
  var t_max:f32;
  var sides:u32;
@@ -240,9 +236,6 @@ fn traced_visible(key:u32,untraced:bool,position:vec3<f32>,normal:vec3<f32>,coat
   var light=lights[key];
   if light_reach(light,position,normal,coat_normal,false,0.).attenuation<=0. {
    return false;
-  }
-  if untraced {
-   return true;
   }
   // The sphere's radius scaled as the directional light's disc is and as
   // the maps' penumbrae are (local_shadow.wgsl).
@@ -309,20 +302,18 @@ const TRACED_BLOCK_TURN=array<u32,TRACED_BLOCK_PIXELS>(0u,3u,1u,2u);
 
 // What tracing pixel `q`'s rays leave from, where it holds a receiver
 // (`lit`): the world position and the base and coat normals of the pixel
-// of its block whose turn it is, and the slots whose light, baked, casts
-// no ray at it (`untraced`). Under trace_directional_only no slot's loop
-// follows, and `bits` is the pixel's visibility bitmask already.
+// of its block whose turn it is. Under trace_directional_only no slot
+// loop follows, and `bits` is the pixel's visibility bitmask already.
 struct TracedReceiver {
  lit:bool,
  bits:u32,
  position:vec3<f32>,
  normal:vec3<f32>,
  coat_normal:vec3<f32>,
- untraced:u32,
 }
 // A pixel that casts nothing, with visibility bitmask `bits`.
 fn traced_unlit(bits:u32)->TracedReceiver {
- return TracedReceiver(false,bits,vec3(0.),vec3(0.),vec3(0.),0u);
+ return TracedReceiver(false,bits,vec3(0.),vec3(0.),vec3(0.));
 }
 // Tracing pixel `q`'s receiver (TracedReceiver), and its record, which it
 // stores: the linear depth and the packed shading normal of the pixel of
@@ -358,16 +349,12 @@ fn traced_pixel(q:vec2<u32>)->TracedReceiver {
  var ds=vec4(TRACED_SKY_DEPTH);
  var f0_mask=0u;
  var lit_mask=0u;
- var baked_mask=0u;
  if z0>0. {
   ds.x=traced_depth_to_linear(even_pixel,z0);
   let f0=textureLoad(traced_f0,even_pixel,0);
   f0_mask=1u;
   if gbuffer_lit(f0) {
    lit_mask=1u;
-  }
-  if !trace_directional_only && gbuffer_takes_baked_lights(f0) {
-   baked_mask=1u;
   }
  }
  let lit0=lit_mask!=0u;
@@ -400,9 +387,6 @@ fn traced_pixel(q:vec2<u32>)->TracedReceiver {
   let is_lit=gbuffer_lit(f0);
   if is_lit {
    lit_mask|=bit;
-  }
-  if !trace_directional_only && gbuffer_takes_baked_lights(f0) {
-   baked_mask|=bit;
   }
   if !is_lit || (lit0 && !traced_missed(q,offset,d,even)) {
    continue;
@@ -441,9 +425,6 @@ fn traced_pixel(q:vec2<u32>)->TracedReceiver {
     if gbuffer_lit(f0) {
      lit_mask|=bit;
     }
-    if !trace_directional_only && gbuffer_takes_baked_lights(f0) {
-     baked_mask|=bit;
-    }
    }
    if (lit_mask&bit)!=0u {
     turn_index=idx;
@@ -481,8 +462,7 @@ fn traced_pixel(q:vec2<u32>)->TracedReceiver {
   return traced_unlit(u32(scene_segment_visible(origin,direction,TRACED_T_MIN,TRACED_FAR,SCENE_SIDES_DIRECTIONAL_BOTH)));
  }
  let position=traced_position((vec2<f32>(turn_pixel)+.5)*traced.full.zw,zs[turn_index]);
- let untraced=select(shadow_mask_slots.baked,0u,(baked_mask&(1u<<turn_index))!=0u);
- return TracedReceiver(true,0u,position,normal,coat_normal,untraced);
+ return TracedReceiver(true,0u,position,normal,coat_normal);
 }
 // The visibility bitmask of tracing pixel `q`'s receiver over the slots of
 // `slots` (bit s set where slot s's ray is clear): its tile's
@@ -498,7 +478,7 @@ fn traced_slot_bits(q:vec2<u32>,receiver:TracedReceiver,slots:u32)->u32 {
   let slot=countTrailingZeros(slot_mask);
   slot_mask&=slot_mask-1u;
   let key=shadow_mask_slot_key(slot);
-  if traced_visible(key,((receiver.untraced>>slot)&1u)!=0u,receiver.position,receiver.normal,receiver.coat_normal,random) {
+  if traced_visible(key,receiver.position,receiver.normal,receiver.coat_normal,random) {
    bits|=1u<<slot;
   }
  }

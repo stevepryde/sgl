@@ -22,8 +22,6 @@ fn square(z: f32, half: f32, material: crate::asset::Material) -> crate::asset::
             .map(|(x, y)| crate::asset::Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [x * half, y * half, z],
                 normal: [0., 0., 1.],
                 uv: [(x + 1.) / 2., (1. - y) / 2.],
@@ -211,8 +209,6 @@ fn quad(origin: Vec3, u: Vec3, v: Vec3, material: crate::asset::Material) -> cra
             .map(|(s, t)| crate::asset::Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: (origin + u * s + v * t).to_array(),
                 normal,
                 uv: [s, 1. - t],

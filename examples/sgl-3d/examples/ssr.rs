@@ -77,8 +77,6 @@ fn cuboid(center: Vec3, size: Vec3, material: usize) -> CpuMesh {
             mesh.vertices.push(Vertex {
                 uv1: [0.0; 2],
                 tangent: [u.x, u.y, u.z, 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: (center + (normal + u * s + v * t) * half).to_array(),
                 normal: normal.to_array(),
                 uv: [(s + 1.) * 0.5, (t + 1.) * 0.5],

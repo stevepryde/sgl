@@ -25,7 +25,6 @@ use crate::shading::packed_vertex::PackedVertex;
 
 pub(crate) mod acceleration;
 mod bvh;
-mod charts;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod hardware_tests;
 pub(crate) mod instances;
@@ -186,9 +185,8 @@ pub(crate) struct ChainCopy {
 
 /// A material's record in the source: its values (its maps' sampler states
 /// among them), its textures, its binding flags (`MATERIAL_BINDING_*`:
-/// whether lightmap charts light it, whether a mesh drawing it lacks a
-/// vertex frame, whether it casts no directional shadow) and each map
-/// binding's transform.
+/// whether every mesh drawing it has a vertex frame, whether it casts no
+/// directional shadow) and each map binding's transform.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct MaterialRecord {
@@ -679,8 +677,7 @@ impl SceneRays {
     }
 
     /// A material's record with binding flags `flags`
-    /// (`MATERIAL_BINDING_*`), which lightmap charts do not light; its word
-    /// starts the range.
+    /// (`MATERIAL_BINDING_*`). Its word starts the range.
     pub fn add_material(
         &mut self,
         device: &wgpu::Device,
@@ -726,7 +723,12 @@ impl SceneRays {
         model: &mut PreparedRayModel,
         materials: &[u32],
     ) -> Result<RayModelWords, SceneError> {
-        let align = VERTEX_WORDS.max(bvh::NODE_WORDS as u32);
+        // Seven-word BLAS vertex strides and sixteen-word BVH nodes are
+        // coprime, so only a multiple of both keeps both aligned.
+        let align = match self.ray_data {
+            RayData::Enabled => VERTEX_WORDS * bvh::NODE_WORDS as u32,
+            RayData::Disabled => VERTEX_WORDS,
+        };
         let range = self.allocate_aligned(device, queue, model.len(), align)?;
         let (ray, meshes) = model.rebase(range.start, materials);
         Ok(RayModelWords { ray, range, meshes })

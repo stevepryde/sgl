@@ -12,9 +12,8 @@
 //! grid about its cascades (`sdfgi_preprocess.glsl`'s light process; practice
 //! only), each cell listing the lights whose range reaches it and the
 //! decals whose box overlaps it, and one more cell after them listing every
-//! one that reaches the box, for a hit outside it. Every list holds its live
-//! lights before its baked ones, so a receiver with baked lighting stops
-//! after the live ones, and its decals after both.
+//! one that reaches the box, for a hit outside it. Every list holds its
+//! lights first, then its decals.
 //!
 //! Culling by range and box is in `volumes`.
 mod volumes;
@@ -31,26 +30,15 @@ use crate::shading::clusters::{
 use glam::{Mat4, UVec3, Vec3};
 pub(crate) use volumes::{BoxVolume, ViewVolume};
 
-/// Marks a baked light's index in a (cluster, item) pair.
-const BAKED: u32 = 1 << 31;
 /// Marks a decal's index in a (cluster, item) pair.
-const DECAL: u32 = 1 << 30;
-const KIND: u32 = BAKED | DECAL;
+const DECAL: u32 = 1 << 31;
 
 /// The lights and decals a view may list: its lights that are on, when
-/// `lights_enabled`, live ones first, then every decal; each light's or
-/// decal's index marked with its kind.
+/// `lights_enabled`, then every decal, marked with `DECAL`.
 fn clusterables(lights: &Lights, lights_enabled: bool, decals: &Decals, out: &mut Vec<u32>) {
     out.clear();
     if lights_enabled {
-        for baked in [false, true] {
-            out.extend(
-                lights
-                    .on()
-                    .filter(|(_, light)| light.baked == baked)
-                    .map(|(id, _)| id.index() as u32 | if baked { BAKED } else { 0 }),
-            );
-        }
+        out.extend(lights.on().map(|(id, _)| id.index() as u32));
     }
     out.extend(decals.iter().map(|(id, _)| id.index() as u32 | DECAL));
 }
@@ -59,47 +47,39 @@ fn clusterables(lights: &Lights, lights_enabled: bool, decals: &Decals, out: &mu
 const GRID_WORDS: usize = std::mem::size_of::<ClusterGrid>() / 4;
 
 /// Writes clusters.wgsl's `Clusters` for `cluster_count` clusters from
-/// (cluster, item) `pairs`, which hold every live light's pair before any
-/// baked light's (marked `BAKED`), and those before any decal's (marked
-/// `DECAL`): `GRID_WORDS` for the grid, which `Clusters::upload` fills, then
-/// `Clusters::data`, each cluster's header (its first item in `data`, then
-/// its live lights', baked lights' and decals' counts), then the clusters'
-/// items, live lights then baked lights then decals, at most
-/// `CLUSTER_MOST_ITEMS` a cluster: its first pairs. A stable counting sort;
-/// `cursor` is its scratch.
+/// (cluster, item) `pairs`, with lights before decals (marked `DECAL`).
+/// After the grid, which `Clusters::upload` fills, come the headers
+/// (first item, light count and decal count) and then the lists. A stable
+/// counting sort with `cursor` as scratch keeps the first
+/// `CLUSTER_MOST_ITEMS` pairs per cluster.
 fn pack(cluster_count: usize, pairs: &[(u32, u32)], cursor: &mut Vec<u32>, words: &mut Vec<u32>) {
     words.clear();
     words.resize(GRID_WORDS + cluster_count * CLUSTER_HEADER_WORDS, 0);
     let data = &mut words[GRID_WORDS..];
     for &(cluster, item) in pairs {
         let header = &mut data[cluster as usize * CLUSTER_HEADER_WORDS..][..CLUSTER_HEADER_WORDS];
-        if (header[1] + header[2] + header[3]) as usize == CLUSTER_MOST_ITEMS {
+        if (header[1] + header[2]) as usize == CLUSTER_MOST_ITEMS {
             continue;
         }
-        let count = match item & KIND {
-            0 => 1,
-            BAKED => 2,
-            _ => 3,
-        };
-        header[count] += 1;
+        header[1 + usize::from(item & DECAL != 0)] += 1;
     }
     cursor.clear();
     let mut offset = data.len() as u32;
     for cluster in data.chunks_exact_mut(CLUSTER_HEADER_WORDS) {
         cluster[0] = offset;
         cursor.push(offset);
-        offset += cluster[1] + cluster[2] + cluster[3];
+        offset += cluster[1] + cluster[2];
     }
     words.resize(GRID_WORDS + offset as usize, 0);
     let data = &mut words[GRID_WORDS..];
     for &(cluster, item) in pairs {
         let header = &data[cluster as usize * CLUSTER_HEADER_WORDS..][..CLUSTER_HEADER_WORDS];
-        let end = header[0] + header[1] + header[2] + header[3];
+        let end = header[0] + header[1] + header[2];
         let at = &mut cursor[cluster as usize];
         if *at == end {
             continue;
         }
-        data[*at as usize] = item & !KIND;
+        data[*at as usize] = item & !DECAL;
         *at += 1;
     }
 }
@@ -174,8 +154,8 @@ impl Clusters {
 
     /// Lists as the camera's candidates the scene's lights, when
     /// `lights_enabled`, and its decals whose bounds reach the clip volume
-    /// of `view` and the unjittered, unclipped `projection`, live lights,
-    /// then baked lights, then decals, at most `CLUSTER_MOST_ITEMS`; lays
+    /// of `view` and the unjittered, unclipped `projection`, lights
+    /// then decals, at most `CLUSTER_MOST_ITEMS`; lays
     /// out the tiles of a render of `screen` pixels, with room for each
     /// tile's two lists of the candidates whose bounds reach it on screen,
     /// and uploads the candidates. The light culling stage fills the tiles
@@ -198,7 +178,7 @@ impl Clusters {
         clusterables(lights, lights_enabled, decals, &mut self.objects);
         self.words.clear();
         self.words.resize(GRID_WORDS + CLUSTER_HEADER_WORDS, 0);
-        let mut counts = [0u32; 3];
+        let mut counts = [0u32; 2];
         // The tiles' items, both lists, at most: each candidate in both of
         // every tile its bounds reach on screen.
         let mut room = 0u64;
@@ -206,7 +186,7 @@ impl Clusters {
             if self.words.len() - GRID_WORDS - CLUSTER_HEADER_WORDS == CLUSTER_MOST_ITEMS {
                 break;
             }
-            let index = (object & !KIND) as usize;
+            let index = (object & !DECAL) as usize;
             let reach = if object & DECAL == 0 {
                 frame.light_tiles(lights.slots.at(index).unwrap())
             } else {
@@ -216,17 +196,13 @@ impl Clusters {
                 continue;
             };
             room += 2 * u64::from(reach);
-            counts[match object & KIND {
-                0 => 0,
-                BAKED => 1,
-                _ => 2,
-            }] += 1;
-            self.words.push(object & !KIND);
+            counts[usize::from(object & DECAL != 0)] += 1;
+            self.words.push(object & !DECAL);
         }
         let candidates = counts.iter().sum::<u32>();
         let data = &mut self.words[GRID_WORDS..];
         data[0] = CLUSTER_HEADER_WORDS as u32;
-        data[1..4].copy_from_slice(&counts);
+        data[1..CLUSTER_HEADER_WORDS].copy_from_slice(&counts);
         let (grid, total) = if candidates == 0 {
             (ClusterGrid::LIST, self.words.len() as u64)
         } else {
@@ -257,7 +233,7 @@ impl Clusters {
         clusterables(lights, lights_enabled, decals, &mut self.objects);
         self.pairs.clear();
         for &object in &self.objects {
-            let index = (object & !KIND) as usize;
+            let index = (object & !DECAL) as usize;
             let keep = if object & DECAL == 0 {
                 keep_light(lights.slots.at(index).unwrap())
             } else {
@@ -292,7 +268,7 @@ impl Clusters {
         clusterables(lights, lights_enabled, decals, &mut self.objects);
         self.pairs.clear();
         for &object in &self.objects {
-            let index = (object & !KIND) as usize;
+            let index = (object & !DECAL) as usize;
             let reach = if object & DECAL == 0 {
                 Reach::Light(lights.slots.at(index).unwrap())
             } else {

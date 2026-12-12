@@ -412,8 +412,6 @@ fn ground() -> Asset {
                 normal: [0., 1., 0.],
                 uv: [0.; 2],
                 color: [1.; 4],
-                lightmap_uv: [0.; 2],
-                lightmap_bounds: [0., 0., 1., 1.],
                 tangent: [0.; 4],
             })
             .to_vec(),

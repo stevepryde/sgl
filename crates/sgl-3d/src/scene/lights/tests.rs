@@ -10,16 +10,13 @@ use glam::{Mat4, Vec3};
 
 const SIZE: [u32; 2] = [64, 32];
 
-/// A quad facing +Z at `center`, 1.2 by 1 metres, charted at the middle of
-/// a 1×1 atlas.
+/// A quad facing +Z at `center`, 1.2 by 1 metres.
 fn quad(center: Vec3) -> CpuMesh {
     CpuMesh {
         vertices: [(-0.6, -0.5), (0.6, -0.5), (0.6, 0.5), (-0.6, 0.5)]
             .map(|(x, y)| Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.5; 2],
                 position: (center + Vec3::new(x, y, 0.)).to_array(),
                 normal: [0., 0., 1.],
                 uv: [0.; 2],
@@ -41,24 +38,17 @@ fn light(position: Vec3) -> Light {
         color: [1.; 3],
         intensity: 2.,
         range: 3.,
-        baked: false,
         specular: 1.,
         casts_shadow: false,
         ..Default::default()
     }
 }
 
-// Plausible defects: a baked light lights static receivers whose chart's
-// bake already holds it, including the black outside a cropped chart's
-// bounds, or misses moving ones or static ones without baked lighting (no
-// chart assigned, or baked lighting off), as when the live and baked ranges
-// are swapped or the rule follows mobility or chart bounds alone; the
-// specular scale is not applied, or applied to
+// Plausible defects: the specular scale is not applied, or applied to
 // diffuse light; a replaced, removed or refused light keeps lighting; the
 // light buffer's growth loses records. The oracle is each receiver's lit
-// colour against the same frame without the light: black receivers, a
-// black environment and no other light, so a light that does not reach a
-// receiver leaves it exactly as it was.
+// colour against the same frame without the light. No other scene light
+// illuminates the receivers.
 #[test]
 fn scene_lights_light_what_they_own() {
     let Some((device, queue)) = test_support::device() else {
@@ -66,10 +56,6 @@ fn scene_lights_light_what_they_own() {
     };
     let diffuse = [Vec3::new(-0.8, 0.6, -3.), Vec3::new(0.8, 0.6, -3.)];
     let mirror = Vec3::new(0., -0.7, -3.);
-    // A static receiver without a chart (the unassigned UV (0,0)), and one
-    // outside its cropped chart's bounds.
-    let uncharted = Vec3::new(1.5, -0.7, -3.);
-    let cropped = Vec3::new(-1.5, -0.7, -3.);
     let asset = |center, metallic: f32| {
         let mut asset = test_support::cube();
         asset.meshes = vec![quad(center)];
@@ -94,30 +80,6 @@ fn scene_lights_light_what_they_own() {
     place(&mut scene, asset(diffuse[0], 0.), Mobility::Static);
     place(&mut scene, asset(diffuse[1], 0.), Mobility::Moving);
     place(&mut scene, asset(mirror, 1.), Mobility::Static);
-    let mut unassigned = asset(uncharted, 0.);
-    for vertex in &mut unassigned.meshes[0].vertices {
-        vertex.lightmap_uv = [0.; 2];
-    }
-    place(&mut scene, unassigned, Mobility::Static);
-    let mut outside = asset(cropped, 0.);
-    for vertex in &mut outside.meshes[0].vertices {
-        vertex.lightmap_bounds = [0.75, 0.75, 1., 1.];
-    }
-    place(&mut scene, outside, Mobility::Static);
-    // A black atlas: a chart holds every static receiver but `unassigned`.
-    scene
-        .set_static_irradiance_atlas(
-            &device,
-            &queue,
-            &crate::static_lighting::IrradianceAtlas {
-                size: [1, 1],
-                irradiance: vec![[0.; 3]],
-                back_irradiance: vec![[0.; 3]],
-                directionality: Vec::new(),
-                back_directionality: Vec::new(),
-            },
-        )
-        .unwrap();
     let camera = Camera {
         view: Mat4::IDENTITY,
         projection: crate::perspective(1., SIZE[0] as f32 / SIZE[1] as f32, 0.1),
@@ -145,10 +107,9 @@ fn scene_lights_light_what_they_own() {
         let y = (0.5 - clip.y / clip.w * 0.5) * SIZE[1] as f32;
         (y as usize * SIZE[0] as usize + x as usize) * 8
     };
-    let receivers = [diffuse[0], diffuse[1], mirror, uncharted, cropped].map(pixel);
-    // The lit colour's red channel at the static, moving, mirror, uncharted
-    // and cropped static receivers.
-    let mut observe = |scene: &mut Scene, input: &FrameInput| -> [f32; 5] {
+    let receivers = [diffuse[0], diffuse[1], mirror].map(pixel);
+    // The lit colour's red channel at the static, moving and metal receivers.
+    let mut observe = |scene: &mut Scene, input: &FrameInput| -> [f32; 3] {
         let mut encoder = device.create_command_encoder(&Default::default());
         renderer.render(
             &device,
@@ -168,46 +129,11 @@ fn scene_lights_light_what_they_own() {
     let dark = observe(&mut scene, &input);
     let lit = |now: f32, before: f32| now > before + 0.01;
 
-    // A live light reaches every receiver; a baked one only the moving one.
+    // Both static and moving receivers take the light.
     let above = Vec3::new(0., 0.6, -2.);
     let id = scene.add_light(&device, &queue, light(above)).unwrap();
     let live = observe(&mut scene, &input);
-    assert!(
-        [0, 1, 3, 4].iter().all(|&at| lit(live[at], dark[at])),
-        "{live:?}"
-    );
-    let baked = Light {
-        baked: true,
-        ..light(above)
-    };
-    scene.set_light(&queue, id, baked).unwrap();
-    assert_eq!(scene.light(id).unwrap(), &baked);
-    let owned = observe(&mut scene, &input);
-    assert_eq!(
-        owned[0], dark[0],
-        "a baked light lit a charted static receiver"
-    );
-    assert!(
-        lit(owned[1], dark[1]),
-        "a baked light missed a moving receiver"
-    );
-    assert!(
-        lit(owned[3], dark[3]),
-        "a baked light missed a static receiver without a chart"
-    );
-    assert_eq!(
-        owned[4], dark[4],
-        "a baked light lit the black outside a cropped chart"
-    );
-    let unbaked = FrameInput {
-        baked_lighting: false,
-        ..input
-    };
-    assert!(
-        lit(observe(&mut scene, &unbaked)[0], dark[0]),
-        "a baked light missed a static receiver while baked lighting is off"
-    );
-
+    assert!([0, 1].iter().all(|&at| lit(live[at], dark[at])), "{live:?}");
     // A metal has no diffuse colour: a diffuse-only light leaves it dark.
     let ahead = Vec3::new(0., -0.7, -1.8);
     scene
@@ -241,7 +167,7 @@ fn scene_lights_light_what_they_own() {
     scene.set_light(&queue, id, panel(Vec3::NEG_Z)).unwrap();
     let facing = observe(&mut scene, &input);
     assert!(
-        [0, 1, 3, 4].iter().all(|&at| lit(facing[at], dark[at])),
+        [0, 1].iter().all(|&at| lit(facing[at], dark[at])),
         "{facing:?}"
     );
     scene.set_light(&queue, id, panel(Vec3::Z)).unwrap();

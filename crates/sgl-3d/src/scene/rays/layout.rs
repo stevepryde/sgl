@@ -1,6 +1,5 @@
 //! The WGSL twins of the ray source's layouts, which the layout test
 //! compares with `scene_source.wgsl` and `scene_rays.wgsl`.
-use super::charts::Chart;
 use super::instances::{InstanceEntry, InstanceLeaf};
 use super::model::{MeshRecord, SectionRecord};
 use super::{
@@ -11,7 +10,7 @@ use crate::shading::map_uvs::MapUv;
 use crate::shading::material::{MaterialUniform, NormalLayerUniform};
 
 /// The WGSL twins of the source's record layouts, in words: `SourceHeader`,
-/// `ImageHeader` and its formats, `MeshRecord` and a chart table entry,
+/// `ImageHeader` and its formats, `MeshRecord`,
 /// `MaterialRecord` with its normal layers, the BVH's node and leaf
 /// primitive and an instance BVH's leaf. The packed vertex's are
 /// `shading::packed_vertex`'s.
@@ -49,7 +48,6 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
             "SCENE_MESH_FIRST_VERTEX",
             offset_of!(MeshRecord, first_vertex),
         ),
-        ("SCENE_MESH_CHARTS", offset_of!(MeshRecord, charts)),
         ("SCENE_MESH_UV_RECT", offset_of!(MeshRecord, uv_rect)),
         ("SCENE_MESH_SECTIONS", offset_of!(MeshRecord, sections)),
         (
@@ -75,7 +73,6 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
             "SCENE_SECTION_TRIANGLES",
             offset_of!(SectionRecord, triangles),
         ),
-        ("SCENE_CHART_WORDS", size_of::<Chart>()),
         (
             "SCENE_MATERIAL_BASE",
             material(offset_of!(MaterialUniform, base)),

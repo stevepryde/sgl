@@ -57,8 +57,6 @@ fn quad(center: Vec3, half: Vec2) -> CpuMesh {
                 uv: [(x + 1.) / 2., (1. - y) / 2.],
                 color: [1.; 4],
                 tangent: [1., 0., 0., 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
             })
             .to_vec(),
         indices: vec![0, 1, 2, 0, 2, 3],

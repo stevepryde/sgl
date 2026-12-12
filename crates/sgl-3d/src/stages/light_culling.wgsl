@@ -13,8 +13,8 @@
 // (Wicked's opaque list).
 //
 // Where it differs from Wicked, and why:
-// - Each tile writes lists of indices, in clusters.wgsl's contract (live
-//   lights, baked lights, then decals), where Wicked writes a bit for each
+// - Each tile writes lists of indices, in clusters.wgsl's contract
+//   (lights then decals), where Wicked writes a bit for each
 //   of the frame's at most 256 entities: a scene's candidates number up to
 //   CLUSTER_MOST_ITEMS. The bits are kept in the workgroup, counted word by
 //   word and written in the candidates' order where one atomic add
@@ -271,13 +271,11 @@ fn cull_before(frustum:bool,at:u32,count:u32,total:u32)->u32 {
  let sum=select(masked_sums[word],frustum_sums[word],frustum);
  return sum+countOneBits(bits&((1u<<(at%32u))-1u));
 }
-// The header of a list starting at `first`, from the bits before each of
-// its kinds' ends (`ends`: the live lights', the lights', every candidate's).
-fn cull_header(at:u32,first:u32,ends:vec3<u32>) {
+// Write the first item and counts of lights and decals in the list.
+fn cull_header(at:u32,first:u32,light_count:u32,total:u32) {
  clusters.data[at]=first;
- clusters.data[at+1u]=ends.x;
- clusters.data[at+2u]=ends.y-ends.x;
- clusters.data[at+3u]=ends.z-ends.y;
+ clusters.data[at+1u]=light_count;
+ clusters.data[at+2u]=total-light_count;
 }
 // The items of a tile's word `word` of `bits`, from `at` on.
 fn cull_write(candidates:u32,word:u32,bits:u32,at:u32) {
@@ -369,8 +367,7 @@ fn cull(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) loc
  tile.occupancy=atomicLoad(&occupied);
  // Each invocation tests every CULL_THREADS-th candidate.
  let candidates=cluster_header_range(0u);
- let live_end=candidates.live;
- let lights_end=live_end+candidates.baked;
+ let lights_end=candidates.lights;
  let count=lights_end+candidates.decals;
  for(var round=0u;round<CULL_ROUNDS;round++) {
   let at=round*CULL_THREADS+index;
@@ -427,18 +424,16 @@ fn cull(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) loc
   if header<length && length-header>=CLUSTER_TILE_WORDS {
    if start==CULL_UNPLACED {
     // No room: the candidates for both lists, and no slice occupied.
-    let ends=vec3(live_end,lights_end,count);
-    cull_header(header,candidates.first,ends);
-    cull_header(header+CLUSTER_HEADER_WORDS,candidates.first,ends);
+    cull_header(header,candidates.first,lights_end,count);
+    cull_header(header+CLUSTER_HEADER_WORDS,candidates.first,lights_end,count);
     clusters.data[header+CLUSTER_TILE_OCCUPANCY]=0u;
    } else {
-    cull_header(header,start,vec3(cull_before(false,live_end,count,masked_count),cull_before(false,lights_end,count,masked_count),masked_count));
-    cull_header(header+CLUSTER_HEADER_WORDS,start+masked_count,vec3(cull_before(true,live_end,count,frustum_count),cull_before(true,lights_end,count,frustum_count),frustum_count));
+    cull_header(header,start,cull_before(false,lights_end,count,masked_count),masked_count);
+    cull_header(header+CLUSTER_HEADER_WORDS,start+masked_count,cull_before(true,lights_end,count,frustum_count),frustum_count);
     clusters.data[header+CLUSTER_TILE_OCCUPANCY]=tile.occupancy;
    }
    clusters.data[header+CLUSTER_TILE_SLICE_START]=bitcast<u32>(tile.near);
    clusters.data[header+CLUSTER_TILE_SLICE_SCALE]=bitcast<u32>(tile.scale);
-   clusters.data[header+CLUSTER_TILE_SPARE]=0u;
   }
  }
  workgroupBarrier();

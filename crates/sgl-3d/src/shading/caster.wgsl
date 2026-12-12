@@ -51,7 +51,7 @@ fn indexed_caster_clip(position:vec3<f32>,drawn:DrawInstance,index:u32)->vec4<f3
 // A GPU-built cascade's caster's vertex `vertex_index` of the mesh `drawn`
 // names: its position in its positions slab, 12 bytes a vertex, as a
 // CPU-built caster list's vertex buffer reads it, rather than from the scene
-// source's 32-byte vertex records, which cost the depth-only cascades their
+// source's 28-byte vertex records, which cost the depth-only cascades their
 // bandwidth (#192); a deforming instance's deformed position, or a mesh's
 // without slab positions from the scene source.
 fn pulled_caster_position(drawn:DrawInstance,vertex_index:u32)->vec3<f32> {

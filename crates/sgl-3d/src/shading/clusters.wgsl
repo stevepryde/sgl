@@ -40,13 +40,12 @@ const CLUSTER_TILES:u32=1u;
 const CLUSTER_WORLD:u32=2u;
 // A view's clusters. `data` holds, for a list or a world grid, each
 // cluster's header of CLUSTER_HEADER_WORDS in grid order: the offset in
-// `data` of its first item, then its live lights', baked lights' and
-// decals' counts; then the clusters' items, each cluster's live lights,
-// its baked lights, then its decals.
+// `data` of its first item, its light count and its decal count. The
+// clusters' items follow, each cluster's lights then its decals.
 //
 // A camera's tiles hold, from data's start: the header of the view's
-// candidates, every light and decal its frustum may hold (live lights,
-// baked lights, then decals), whose first item is CLUSTER_HEADER_WORDS; the
+// candidates, every light and decal its frustum may hold (lights then
+// decals), whose first item is CLUSTER_HEADER_WORDS; the
 // candidates; each tile's CLUSTER_TILE_WORDS, row by row: the header of
 // its depth-masked list, the header of its frustum list, the view depth
 // where its slices begin, the slices per metre (both as f32 bits) and the
@@ -56,7 +55,7 @@ struct Clusters {
  grid:ClusterGrid,
  data:array<u32>,
 }
-const CLUSTER_HEADER_WORDS:u32=4u;
+const CLUSTER_HEADER_WORDS:u32=3u;
 // The most lights and decals a cluster lists (shading::clusters::
 // CLUSTER_MOST_ITEMS), which view::clusters packs no more than, and a
 // camera's candidates number no more than.
@@ -64,21 +63,16 @@ const CLUSTER_MOST_ITEMS:u32=8192u;
 // A camera's tiles' side in pixels (shading::clusters::CLUSTER_TILE_SIZE).
 const CLUSTER_TILE_SIZE:u32=32u;
 // The words of a camera's tile in Clusters::data.
-const CLUSTER_TILE_WORDS:u32=12u;
-const CLUSTER_TILE_SLICE_START:u32=8u;
-const CLUSTER_TILE_SLICE_SCALE:u32=9u;
-const CLUSTER_TILE_OCCUPANCY:u32=10u;
-const CLUSTER_TILE_SPARE:u32=11u;
+const CLUSTER_TILE_SLICE_START:u32=2u*CLUSTER_HEADER_WORDS;
+const CLUSTER_TILE_SLICE_SCALE:u32=CLUSTER_TILE_SLICE_START+1u;
+const CLUSTER_TILE_OCCUPANCY:u32=CLUSTER_TILE_SLICE_SCALE+1u;
+const CLUSTER_TILE_WORDS:u32=CLUSTER_TILE_OCCUPANCY+1u;
 // The depth slices of a camera's tile, the bits of its occupancy word.
 const CLUSTER_TILE_SLICES:u32=32u;
-// What reaches one cluster: items `first` onwards in clusters.data, `live`
-// lights that every receiver takes, then `baked` lights that only receivers
-// without baked lighting take (takes_baked_lights in baked_lighting.wgsl),
-// as Godot's BAKE_STATIC lights skip lightmapped instances, then `decals`.
+// Items from `first` in clusters.data, lights followed by decals.
 struct ClusterRange {
  first:u32,
- live:u32,
- baked:u32,
+ lights:u32,
  decals:u32,
 }
 // The cluster of a world grid that holds a point at `position`: its cell,
@@ -99,18 +93,17 @@ fn cluster_world_index(position:vec3<f32>)->u32 {
 fn cluster_header_range(at:u32)->ClusterRange {
  let length=arrayLength(&clusters.data);
  if at>=length || length-at<CLUSTER_HEADER_WORDS {
-  return ClusterRange(0u,0u,0u,0u);
+  return ClusterRange(0u,0u,0u);
  }
  let first=min(clusters.data[at],length);
  let room=min(length-first,CLUSTER_MOST_ITEMS);
- let live=min(clusters.data[at+1u],room);
- let baked=min(clusters.data[at+2u],room-live);
- return ClusterRange(first,live,baked,min(clusters.data[at+3u],room-live-baked));
+ let light_count=min(clusters.data[at+1u],room);
+ return ClusterRange(first,light_count,min(clusters.data[at+2u],room-light_count));
 }
 // Where a camera's tiles' words begin: after the candidates.
 fn cluster_tiles_start()->u32 {
  let candidates=cluster_header_range(0u);
- return candidates.first+candidates.live+candidates.baked+candidates.decals;
+ return candidates.first+candidates.lights+candidates.decals;
 }
 // The lights and decals that reach a point at `position`, seen at a
 // camera's `pixel`: its tile's depth-masked list where its view depth falls
@@ -121,7 +114,7 @@ fn cluster_tile_range(position:vec3<f32>,pixel:vec2<f32>)->ClusterRange {
  let at=cluster_tiles_start()+(tile.y*grid.dimensions.x+tile.x)*CLUSTER_TILE_WORDS;
  let length=arrayLength(&clusters.data);
  if at>=length || length-at<CLUSTER_TILE_WORDS {
-  return ClusterRange(0u,0u,0u,0u);
+  return ClusterRange(0u,0u,0u);
  }
  let depth=-(view.view*vec4(position,1.)).z;
  let slice=(depth-bitcast<f32>(clusters.data[at+CLUSTER_TILE_SLICE_START]))*bitcast<f32>(clusters.data[at+CLUSTER_TILE_SLICE_SCALE]);

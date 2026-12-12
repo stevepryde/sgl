@@ -1,4 +1,4 @@
-//! Opaque: the G-buffer and lit colour (direct, baked, emitted and ambient
+//! Opaque: the G-buffer and lit colour (direct, emitted and ambient
 //! light) over one depth, the sky where no surface is, and ambient occlusion
 //! over the G-buffer's depth and normals. Where the device has the colour
 //! attachments for it and ray-traced shadows do not run, the stage takes its

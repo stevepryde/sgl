@@ -17,8 +17,6 @@ fn triangles(centre: Vec3, triangles: u32) -> CpuMesh {
             Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: (centre + Vec3::new(corner[0], corner[1], layer)).to_array(),
                 normal: [0., 0., 1.],
                 uv: [0.; 2],

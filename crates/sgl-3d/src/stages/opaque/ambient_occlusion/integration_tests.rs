@@ -1,10 +1,8 @@
-//! The real frame path must attenuate only missing ambient visibility. These
-//! checks catch whole-image AO, baked-visibility duplication, stale AO after
-//! disabling it, and completion skipping or misapplying the occlusion. The
-//! independent hemisphere oracle lives in the algorithm tests.
+//! Frame tests catch AO darkening the whole image, lingering after it is
+//! disabled, or missing from source completion. The independent hemisphere
+//! oracle lives in the algorithm tests.
 use crate::renderer::test_frame::TestRenderer;
 use crate::settings::Settings;
-use crate::static_lighting::IrradianceAtlas;
 use crate::{
     test_support::{self, half, multi_bounce, read},
     *,
@@ -124,11 +122,6 @@ fn box_on_floor(
         v.position[1] += 0.5;
     }
     world.meshes.push(floor);
-    for mesh in &mut world.meshes {
-        for v in &mut mesh.vertices {
-            v.lightmap_uv = [0.5; 2];
-        }
-    }
     world.materials[0].base = [0.5, 0.5, 0.5, 1.];
     world.materials[0].metallic = 0.;
     world.materials[0].roughness = 0.7;
@@ -195,19 +188,11 @@ fn gtao_primary_lighting_ownership_and_disable_restore() {
         SIZE,
         wgpu::TextureFormat::Rgba8Unorm,
     );
-    let irradiance = |color| IrradianceAtlas {
-        size: [1, 1],
-        irradiance: vec![color],
-        back_irradiance: vec![color],
-        directionality: vec![],
-        back_directionality: vec![],
-    };
     for layer in [
         "hemisphere",
         "sky diffuse",
         "direct",
         "emissive",
-        "fixed",
         "metal multi",
     ] {
         input.diffuse_environment.intensity =
@@ -232,17 +217,6 @@ fn gtao_primary_lighting_ownership_and_disable_restore() {
             [0.; 3]
         };
         scene.set_material(&queue, material, values).unwrap();
-        scene
-            .set_static_irradiance_atlas(
-                &device,
-                &queue,
-                &irradiance(if layer == "fixed" {
-                    [1., 0., 0.]
-                } else {
-                    [0.; 3]
-                }),
-            )
-            .unwrap();
         let mut frame = |quality| {
             render(
                 &device,
@@ -365,7 +339,6 @@ fn completion_occludes_ambient_diffuse_by_the_frames_visibility() {
         ground_color: [0.6, 0.8, 1.],
         intensity: 1.,
     };
-    input.baked_lighting = false;
     let settings = Settings {
         scene_resolution: settings::SceneResolution::Full,
         antialiasing: settings::Antialiasing::Off,
@@ -510,12 +483,10 @@ fn a_radius_outside_its_range_occludes_as_its_nearer_end() {
 // ignores its strength, applies only while ambient occlusion runs or only
 // while it does not, multiplies the frame's ambient occlusion rather than
 // taking the lesser of the two, or is left out of a blended surface's
-// forward shading; or the G-buffer's F0 code misreads it in either half,
-// receivers that take baked scene lights (128-254, without baked lighting)
-// and those an atlas chart lights (1-127, with a black atlas). Under the
+// forward shading, or the G-buffer's F0 code loses it. Under the
 // hemisphere fill alone a receiver's lit colour is all ambient diffuse, so
 // its completed radiance is its unoccluded colour times what its visibility
-// lets through: glTF 2.0's lerp(1, red, strength), recorded to 1/126, taken
+// lets through: glTF 2.0's lerp(1, red, strength), recorded to 1/254, taken
 // with XeGTAO's visibility read back from the frame as Filament and Bevy
 // take them, the lesser, and bounced on the fixture's grey 0.5 by GTAO's
 // published fit, as Filament bounces the lesser of the two (D-110). A
@@ -549,81 +520,60 @@ fn a_packed_occlusion_map_occludes_ambient_diffuse() {
         std::array::from_fn(|c| half(&bytes[pixel * 8 + c * 2..]))
     };
     let occlusion = |strength: f32| 1. + strength * (f32::from(RED) / 255. - 1.);
-    for charted in [false, true] {
-        input.baked_lighting = charted;
-        if charted {
-            let black = IrradianceAtlas {
-                size: [1, 1],
-                irradiance: vec![[0.; 3]],
-                back_irradiance: vec![[0.; 3]],
-                directionality: vec![],
-                back_directionality: vec![],
-            };
-            scene
-                .set_static_irradiance_atlas(&device, &queue, &black)
-                .unwrap();
-        }
-        for strength in [1., 0.5] {
-            let mut values = scene.material(material).unwrap();
-            values.occlusion_strength = strength;
-            scene.set_material(&queue, material, values).unwrap();
-            for quality in [Quality::Off, Quality::Medium] {
-                let frame = render(
-                    &device,
-                    &queue,
-                    &mut scene,
-                    &mut renderer,
-                    &settings,
-                    &input,
-                    &output,
-                    quality,
-                );
-                let pixels = SIZE[0] as usize * SIZE[1] as usize;
-                let ambient =
-                    visibility(&device, &queue, &renderer).unwrap_or_else(|| vec![1.; pixels]);
-                let depth: Vec<f32> = frame.geometry[0]
-                    .chunks_exact(4)
-                    .map(|texel| f32::from_le_bytes(texel.try_into().unwrap()))
-                    .collect();
-                let mut lit = 0;
-                let mut both = 0;
-                for pixel in (0..pixels).filter(|&pixel| depth[pixel] > 0.) {
-                    // The fixture covers the half of the F0 code it names.
-                    let code = frame.geometry[3][pixel * 4 + 3];
-                    assert_eq!(code >= 128, !charted, "pixel {pixel}: F0 code {code}");
-                    let (color, composite) =
-                        (rgb(&frame.color, pixel), rgb(&frame.composite, pixel));
-                    let visibility = occlusion(strength).min(ambient[pixel]);
-                    lit += 1;
-                    if ambient[pixel] < 0.9 {
-                        both += 1;
-                    }
-                    for c in 0..3 {
-                        let expected = color[c] * multi_bounce(visibility, 0.5);
-                        let ambient_step = if c == 2 { 1. / 64. } else { 1. / 128. };
-                        let tolerance = color[c]
-                            * (multi_bounce_slope(0.5) * 0.5 / 126.
-                                + 0.39 * 0.5 / 18.
-                                + ambient_step)
-                            + 1e-5;
-                        assert!(
-                            (composite[c] - expected).abs() <= tolerance,
-                            "charted {charted}, {quality:?}, strength {strength}, pixel {pixel} channel {c}: composite {} for colour {} at visibility {visibility}",
-                            composite[c],
-                            color[c]
-                        );
-                    }
+    for strength in [1., 0.5] {
+        let mut values = scene.material(material).unwrap();
+        values.occlusion_strength = strength;
+        scene.set_material(&queue, material, values).unwrap();
+        for quality in [Quality::Off, Quality::Medium] {
+            let frame = render(
+                &device,
+                &queue,
+                &mut scene,
+                &mut renderer,
+                &settings,
+                &input,
+                &output,
+                quality,
+            );
+            let pixels = SIZE[0] as usize * SIZE[1] as usize;
+            let ambient =
+                visibility(&device, &queue, &renderer).unwrap_or_else(|| vec![1.; pixels]);
+            let depth: Vec<f32> = frame.geometry[0]
+                .chunks_exact(4)
+                .map(|texel| f32::from_le_bytes(texel.try_into().unwrap()))
+                .collect();
+            let mut lit = 0;
+            let mut both = 0;
+            for pixel in (0..pixels).filter(|&pixel| depth[pixel] > 0.) {
+                let (color, composite) = (rgb(&frame.color, pixel), rgb(&frame.composite, pixel));
+                let visibility = occlusion(strength).min(ambient[pixel]);
+                lit += 1;
+                if ambient[pixel] < 0.9 {
+                    both += 1;
                 }
-                assert!(
-                    lit > 100,
-                    "the box and floor must cover the frame: {lit} pixels"
-                );
-                if quality == Quality::Medium {
+                for c in 0..3 {
+                    let expected = color[c] * multi_bounce(visibility, 0.5);
+                    let ambient_step = if c == 2 { 1. / 64. } else { 1. / 128. };
+                    let tolerance = color[c]
+                        * (multi_bounce_slope(0.5) * 0.5 / 254. + 0.39 * 0.5 / 18. + ambient_step)
+                        + 1e-5;
                     assert!(
-                        both >= 8,
-                        "the box must occlude the floor at its contact: {both} pixels"
+                        (composite[c] - expected).abs() <= tolerance,
+                        "{quality:?}, strength {strength}, pixel {pixel} channel {c}: composite {} for colour {} at visibility {visibility}",
+                        composite[c],
+                        color[c]
                     );
                 }
+            }
+            assert!(
+                lit > 100,
+                "the box and floor must cover the frame: {lit} pixels"
+            );
+            if quality == Quality::Medium {
+                assert!(
+                    both >= 8,
+                    "the box must occlude the floor at its contact: {both} pixels"
+                );
             }
         }
     }
@@ -731,103 +681,22 @@ fn a_packed_occlusion_map_occludes_environment_specular() {
     );
 }
 
-// Defects: a material's occlusion leaves a lightmapped receiver's baked
-// diffuse whole, occludes it only in some views, or lets the frame's
-// ambient occlusion occlude it too. The oracle is glTF 2.0's occlusion of
-// indirect light, lerp(1, red, strength), which three.js and Godot apply to
-// a light map, bounced on the fixture's grey 0.5 by GTAO's published fit as
-// every occluded diffuse light is (D-110): lit by a uniform lightmap alone,
-// a box and floor packing an occlusion map of red 64 complete to that
-// bounce of 64/255, 0.419 by hand, of their radiance at strength 0, with
-// ambient occlusion off and on, for a bake holds its own occlusion.
-#[test]
-fn a_packed_occlusion_map_occludes_lightmapped_diffuse() {
-    let Some((device, queue)) = test_support::device() else {
-        return;
-    };
-    const RED: u8 = 64;
-    let (mut scene, material, mut input) = box_on_floor(&device, &queue, Some(RED));
-    scene
-        .set_lightmap(
-            &device,
-            &queue,
-            &crate::static_lighting::Lightmap {
-                size: [2, 2],
-                uv_scale_offset: [1., 1., 0., 0.],
-                irradiance: vec![[0.3, 0.2, 0.1]; 4],
-                directionality: vec![],
-            },
-            &[material],
-        )
-        .unwrap();
-    input.baked_lighting = true;
-    let settings = Settings {
-        scene_resolution: settings::SceneResolution::Full,
-        antialiasing: settings::Antialiasing::Off,
-        screen_space_reflections: settings::ScreenSpaceReflections::Off,
-        atmosphere: false,
-        bloom: settings::Bloom::Off,
-        ..Settings::default()
-    };
-    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
-    let output = view::targets::target(&device, "AO output", SIZE, shading::gbuffer::COLOR);
-    let mut composite = |strength: f32, quality| -> Vec<f32> {
-        let mut values = scene.material(material).unwrap();
-        values.occlusion_strength = strength;
-        scene.set_material(&queue, material, values).unwrap();
-        render(
-            &device,
-            &queue,
-            &mut scene,
-            &mut renderer,
-            &settings,
-            &input,
-            &output,
-            quality,
-        )
-        .composite
-        .chunks_exact(8)
-        .flat_map(|texel| (0..3).map(|c| half(&texel[c * 2..])))
-        .collect()
-    };
-    for quality in [Quality::Off, Quality::Medium] {
-        let unoccluded = composite(0., quality);
-        assert!(
-            unoccluded.iter().filter(|&&value| value > 0.01).count() > 300,
-            "the lightmap must light the box and floor"
-        );
-        let occluded = composite(1., quality);
-        for (channel, (&before, &after)) in unoccluded.iter().zip(&occluded).enumerate() {
-            let expected = before * multi_bounce(f32::from(RED) / 255., 0.5);
-            assert!(
-                (after - expected).abs() <= before / 256. + 1e-5,
-                "{quality:?}, channel {channel}: {after} for {before} unoccluded"
-            );
-        }
-    }
-}
-
 /// The visibilities `occluded_metal` renders a material of red 0 at: its
 /// strengths 0, 0.5 and 1 give glTF's lerp(1, 0, strength) of 1, 0.5 and 0.
 const METAL_STRENGTHS: [f32; 3] = [0., 0.5, 1.];
 
 /// A rough white metal (roughness 0.8), whose indirect light is all
 /// specular multiple scattering, packing an occlusion map of red 0, lit by
-/// what `light` gives `input` and `scene` alone under a black sky: its
-/// composite at each of METAL_STRENGTHS, at ambient occlusion `quality`.
-fn occluded_metal(
-    light: impl Fn(&wgpu::Device, &wgpu::Queue, &mut Scene, MaterialId, &mut FrameInput),
-    quality: Quality,
-) -> Option<[Vec<f32>; 3]> {
+/// the hemisphere fill alone. Returns its composite at each of
+/// METAL_STRENGTHS, at ambient occlusion `quality`.
+fn occluded_metal(quality: Quality) -> Option<[Vec<f32>; 3]> {
     let (device, queue) = test_support::device()?;
     let (mut scene, material, mut input) = box_on_floor(&device, &queue, Some(0));
     input.hemisphere_light = HemisphereLight {
-        sky_color: [0.; 3],
-        ground_color: [0.; 3],
-        intensity: 0.,
+        sky_color: [1.; 3],
+        ground_color: [1.; 3],
+        intensity: 1.,
     };
-    input.baked_lighting = false;
-    light(&device, &queue, &mut scene, material, &mut input);
     let settings = Settings {
         scene_resolution: settings::SceneResolution::Full,
         antialiasing: settings::Antialiasing::Off,
@@ -908,24 +777,13 @@ fn assert_specular_occlusion(name: &str, [full, half_visible, none]: &[Vec<f32>;
 // occlusion, which takes the lesser of the two.
 #[test]
 fn a_packed_occlusion_map_occludes_multiple_scattered_specular() {
-    let fill = |_: &wgpu::Device,
-                _: &wgpu::Queue,
-                _: &mut Scene,
-                _: MaterialId,
-                input: &mut FrameInput| {
-        input.hemisphere_light = HemisphereLight {
-            sky_color: [1.; 3],
-            ground_color: [1.; 3],
-            intensity: 1.,
-        };
-    };
-    let Some(off) = occluded_metal(fill, Quality::Off) else {
+    let Some(off) = occluded_metal(Quality::Off) else {
         return;
     };
     assert_specular_occlusion("ambient occlusion off", &off);
     // With the frame's ambient occlusion the metal is still black where its
     // material hides all of its ambient light.
-    let medium = occluded_metal(fill, Quality::Medium).unwrap();
+    let medium = occluded_metal(Quality::Medium).unwrap();
     for (index, (&full, &none)) in medium[0].iter().zip(&medium[2]).enumerate() {
         let ambient_step = if index % 3 == 2 { 1. / 32. } else { 1. / 64. };
         assert!(
@@ -933,38 +791,6 @@ fn a_packed_occlusion_map_occludes_multiple_scattered_specular() {
             "ambient occlusion Medium, value {index}: {none} of {full} at visibility 0"
         );
     }
-}
-
-// Defects: a lightmapped metal's specular multiple scattering takes its
-// material's occlusion linearly, as its diffuse share does, or not at all.
-// The oracle is as for the frame's ambient light (assert_specular_occlusion):
-// a rough white metal lit by a uniform lightmap alone.
-#[test]
-fn a_packed_occlusion_map_occludes_lightmapped_multiple_scattering() {
-    let lightmap = |device: &wgpu::Device,
-                    queue: &wgpu::Queue,
-                    scene: &mut Scene,
-                    material: MaterialId,
-                    input: &mut FrameInput| {
-        scene
-            .set_lightmap(
-                device,
-                queue,
-                &crate::static_lighting::Lightmap {
-                    size: [2, 2],
-                    uv_scale_offset: [1., 1., 0., 0.],
-                    irradiance: vec![[0.3; 3]; 4],
-                    directionality: vec![],
-                },
-                &[material],
-            )
-            .unwrap();
-        input.baked_lighting = true;
-    };
-    let Some(composites) = occluded_metal(lightmap, Quality::Off) else {
-        return;
-    };
-    assert_specular_occlusion("lightmap", &composites);
 }
 
 // Camera cuts must discard AO history and reproduce the first visibility
@@ -1239,7 +1065,6 @@ fn a_still_floor_follows_a_box_that_came_or_went() {
         let mut cube = test_support::cube();
         for v in &mut cube.meshes[0].vertices {
             v.position[1] += 0.5;
-            v.lightmap_uv = [0.5; 2];
         }
         let model = scene.add_asset(&device, &queue, cube).unwrap().model;
         let state = |visible| InstanceState {

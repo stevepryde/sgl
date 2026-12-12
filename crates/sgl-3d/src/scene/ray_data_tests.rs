@@ -63,7 +63,6 @@ fn textured_grid() -> Asset {
                 normal: [0., 0., 1.],
                 uv: [x as f32 / side as f32, y as f32 / side as f32],
                 color: [1.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
                 ..bytemuck::Zeroable::zeroed()
             })
         })
@@ -218,7 +217,6 @@ fn masked_skin() -> Asset {
                 normal: [0., 0., 1.],
                 uv: [(x + 1.) * 0.5, (1. - y) * 0.5],
                 color: [1.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
                 tangent: [1., 0., 0., 1.],
                 ..bytemuck::Zeroable::zeroed()
             })

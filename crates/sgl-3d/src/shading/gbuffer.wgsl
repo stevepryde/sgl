@@ -14,12 +14,7 @@
 // f0: the base lobe's specular reflectance at normal incidence, as F90
 //  holds it; in alpha, one 8-bit code:
 //  0 where nothing lit was drawn (unlit materials and the clear); on a lit
-//  surface, its material's occlusion in 126ths, plus 1, and 127 more where
-//  it takes the baked scene lights (takes_baked_lights in
-//  baked_lighting.wgsl): 1-127 and 128-254, decoded at the midpoints
-//  (gbuffer_lit, gbuffer_takes_baked_lights, gbuffer_occlusion), as Godot
-//  b130438 packs a flag beside 7-bit roughness in one 8-bit channel, its
-//  halves apart (scene_forward_clustered.glsl, normal_roughness_output_buffer).
+//  surface, 1 plus its material's occlusion in 254ths (gbuffer_occlusion).
 // anisotropy: RG the world anisotropy tangent, signed octahedral as normal
 //  holds one (0 without anisotropy), B its strength, A the environment
 //  scale, a material value the anisotropy pass of a device that cannot
@@ -35,7 +30,7 @@
 //  ambient light within lit colour (Shaded in surface.wgsl) before occlusion,
 //  its diffuse share and the specular multiple scattering it carries together;
 //  lit colour's alpha holds the multiple scattering's share of it, the albedo
-//  its occluded diffuse share bounces on and the volumes' sky visibility a(n)
+//  its occluded diffuse share bounces on and the cascades' sky visibility a(n)
 //  at the pixel, three codes in the 30,720 finite normal positive half floats
 //  0x0400..=0x7bff (gbuffer_encode_ambient, gbuffer_encode_ambient_split,
 //  gbuffer_decode_ambient_split, gbuffer_ambient), which source completion
@@ -152,33 +147,18 @@ fn gbuffer_surface_lobe(surface_depth:f32,opaque_depth:f32,receiver:vec4<f32>,no
  return gbuffer_traced_lobe(normals,material,f0);
 }
 
-// F0 with whether the surface is `lit`, whether it takes the baked scene
-// lights (`takes_baked`), which the ray-traced shadow trace reads to cast no
-// ray toward a baked light at a receiver that never takes it, and its
-// material's `occlusion` (material_occlusion), which source completion
-// takes with the frame's ambient occlusion. An unlit surface records 0
-// whatever it would take.
-const GBUFFER_OCCLUSION_STEPS:f32=126.;
-fn gbuffer_encode_f0(f0:vec3<f32>,lit:bool,takes_baked:bool,occlusion:f32)->vec4<f32> {
- var code=0.;
- if lit {
-  code=1.+round(saturate(occlusion)*GBUFFER_OCCLUSION_STEPS)+select(0.,127.,takes_baked);
- }
- return vec4(f0,code/255.);
+// Source completion combines the lit surface's material occlusion with
+// the frame's ambient occlusion. Code 0 is reserved for unlit pixels.
+const GBUFFER_OCCLUSION_STEPS:f32=254.;
+fn gbuffer_encode_f0(f0:vec3<f32>,lit:bool,occlusion:f32)->vec4<f32> {
+ let code=1.+round(saturate(occlusion)*GBUFFER_OCCLUSION_STEPS);
+ return vec4(f0,select(0.,code/255.,lit));
 }
 fn gbuffer_lit(packed:vec4<f32>)->bool {
  return packed.a*255.>=.5;
 }
-// Whether a lit surface takes baked scene lights (Light::baked), as the
-// lighting pass decides it for the surface's fragment.
-fn gbuffer_takes_baked_lights(packed:vec4<f32>)->bool {
- return packed.a*255.>=127.5;
-}
-// A lit surface's material occlusion, to 1/126.
 fn gbuffer_occlusion(packed:vec4<f32>)->f32 {
- let code=round(packed.a*255.);
- let steps=code-select(1.,128.,gbuffer_takes_baked_lights(packed));
- return saturate(steps/GBUFFER_OCCLUSION_STEPS);
+ return saturate((round(packed.a*255.)-1.)/GBUFFER_OCCLUSION_STEPS);
 }
 
 // The motion of a point from its unjittered clip positions in this frame and
@@ -244,7 +224,7 @@ fn gbuffer_multiscatter_share(diffuse:vec3<f32>,multi:vec3<f32>)->f32 {
 // sky visibility: the multiple scattering's share of it in 23rds (24 steps,
 // 0..=23), the albedo its occluded diffuse share bounces on (occlusion_albedo)
 // in 18ths (20 states: 0 for a negative albedo such as OCCLUSION_NO_BOUNCE, or
-// 1..=19 for 0..=18), and the volumes' sky visibility in 63rds (64 steps,
+// 1..=19 for 0..=18), and the cascades' sky visibility in 63rds (64 steps,
 // 0..=63). 24 * 20 * 64 = 30,720 codes fill the finite, normal positive half
 // floats 0x0400..=0x7bff exactly, each stored and loaded unchanged without
 // subnormals, infinities or NaNs, and untouched by transparent receivers.
@@ -303,7 +283,7 @@ fn gbuffer_ambient(ambient:vec4<f32>,split:f32)->GBufferAmbient {
  let multi=light*decoded.share;
  return GBufferAmbient(light-multi,multi,decoded.sky_visibility,decoded.albedo);
 }
-// The volumes' sky visibility a(n) a lit pixel's `split` (lit colour's alpha)
+// The cascades' sky visibility a(n) a lit pixel's `split` (lit colour's alpha)
 // holds.
 fn gbuffer_sky_visibility(split:f32)->f32 {
  return gbuffer_decode_ambient_split(split).sky_visibility;

@@ -23,7 +23,7 @@ frequently cited by specs:
 | `D-28`, `D-30` | Hardware ray tracing and ray-traced shadows are always opt-in; every RT feature has a portable software fallback (shadow maps for RT shadows). |
 | `D-31` | SGL3D adapts bindings across `Basic` (`< 48` sampled textures/stage, down to WebGPU's 16) and `Extended` (`>= 48`) tiers. |
 | `D-35`, `D-41` | Programmable WGSL surface shaders and `volume_paths` are game-authored content composed into SGL3D passes; SGL3D ships no built-in water/wind/glass looks. |
-| `D-45`, `D-46`, `D-56`, `D-66` | Bump scale is per-pixel in raster and per-metre on rays; auto-exposure excludes near-black samples from lowering the mean; baked diffuse adds to frame ambient; AO maps also micro-shadow direct light. |
+| `D-45`, `D-46`, `D-66` | Bump scale is per-pixel in raster and per-metre on rays; auto-exposure excludes near-black samples from lowering the mean; AO maps also micro-shadow direct light. |
 | `D-47`, `D-49`, `D-76` | Any capability reusable in principle may join SGL as a library crate if a game would plausibly use it and it adds something SGL lacks. |
 | `D-50` | SGL and consuming games are written and maintained solely by AI coding agents; never assume human steps, interactive tools, or eyeball-only checks. |
 | `D-51` | SGL is public with exact upstream attribution and offered as-is with no warranty, maintenance promise, or outside-user support. |
@@ -1102,3 +1102,7 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
 - **D-203 — Repeat probe paths and integrate matching observations (2026-12-12, #1087).**
   A lamp beyond the receiver's range woke the volume and exposed a 76.55% peak-to-peak change on a still wall. Locking a single ray set undersampled narrow emitters. Godot b13043816a `sdfgi_integrate.glsl` interleaves directions and replaces the corresponding lighting history. Use that approach with SGL's triangle tracing so moving doors participate in occlusion. Twelve groups restored the narrow strip at the existing ray budget, at 3,456 bytes per probe. The filter caps isolated hits before accumulation. Confirmed edits retain four turns to preserve the measured door and blackout response. See G-6 to G-9 and G-12.
   A second failure was a late change in probe classification. A moving slab exposed a white sky but the uncovered receiver still read zero after six frames. During occluder edits recheck inactive probes in one fixed set after their startup rest. Each test still counts against the frame budget.
+- **D-204 — One diffuse lighting path for static and moving surfaces (2026-12-12).**
+  Baked diffuse lighting required separate geometry, scene data, light lists and shadow eligibility across raster and ray shading.
+  Retire lightmaps, irradiance atlases, ambient cubes and both roles of the authored irradiance volume (superseding D-56 and D-188). All scene lights can reach both kinds of surface. Use frame ambient and optional dynamic GI for indirect diffuse light. Keep the camera ambient floor, both material UV sets and baked and live specular probes.
+  Games must replace authored diffuse data and can no longer supply texel-level indirect lighting. The related shadow history rules S-7 and S-39 are retired.

@@ -429,7 +429,7 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
 - **Stays triggered while.** The game re-installs a volume of another spacing every frame: its
   probes restart every frame and never light anything.
 - **Source.** SGL3D's own (RTXGI's scroll anchor practice). Code: `src/scene/dynamic_gi.rs`
-  (`Scene::set_dynamic_gi_volumes`), `src/scene/lattice.rs` (`nearest`).
+  (`Scene::set_dynamic_gi_volumes`, `InstalledVolume::scrolled_to`).
 - **Guard.** `the_probes_restart_only_for_another_placement_or_scene_or_a_frame_without_them`,
   `repeated_half_spacing_placements_keep_the_same_probe_planes`,
   `the_scene_refuses_a_stack_that_is_not_ordered_or_does_not_fit` (`src/stages/dynamic_gi/tests.rs`),

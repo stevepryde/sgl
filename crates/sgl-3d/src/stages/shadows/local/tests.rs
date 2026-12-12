@@ -20,8 +20,6 @@ fn plane(center: Vec3, u: Vec3, v: Vec3) -> asset::CpuMesh {
             .map(|(x, y)| Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.0; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: (center + u * x + v * y).to_array(),
                 normal: u.cross(v).normalize().to_array(),
                 uv: [0.; 2],
@@ -56,7 +54,6 @@ fn point(position: Vec3, range: f32) -> Light {
         color: [1.; 3],
         intensity: 8.,
         range,
-        baked: false,
         specular: 1.,
         casts_shadow: true,
         ..Default::default()

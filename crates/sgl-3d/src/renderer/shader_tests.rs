@@ -195,7 +195,6 @@ fn ground(x: [f32; 2], z: [f32; 2], slope: f32) -> (Vec<Vertex>, Vec<[f32; 4]>) 
             position: [x, 0., z],
             normal: [0., 1., 0.],
             color: [1.; 4],
-            lightmap_bounds: [0., 0., 1., 1.],
             ..bytemuck::Zeroable::zeroed()
         })
         .to_vec();
@@ -211,7 +210,6 @@ pub(super) fn wall(x: [f32; 2], y: [f32; 2], z: f32) -> (Vec<Vertex>, Vec<[f32; 
             position: [x, y, z],
             normal: [0., 0., 1.],
             color: [1.; 4],
-            lightmap_bounds: [0., 0., 1., 1.],
             ..bytemuck::Zeroable::zeroed()
         })
         .to_vec();
@@ -254,7 +252,7 @@ pub(super) fn frame(camera: Camera, time: f64) -> FrameInput {
     let mut input = FrameInput::new(camera);
     input.elapsed_seconds = time;
     input.backdrop = crate::Backdrop::Color([0.; 3]);
-    input.baked_lighting = false;
+
     input
 }
 

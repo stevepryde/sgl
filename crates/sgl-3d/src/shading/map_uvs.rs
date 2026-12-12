@@ -125,10 +125,9 @@ impl Default for MapUvs {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct MaterialBindings {
-    /// `MATERIAL_BINDING_*` bits: whether lightmap charts light it,
-    /// whether every mesh drawing it has a vertex frame, and whether it
-    /// casts no directional shadow; the ray record's binding flags word
-    /// too.
+    /// `MATERIAL_BINDING_*` bits: whether every mesh drawing it has a
+    /// vertex frame and whether it casts no directional shadow. Shared
+    /// with the ray record's binding flags word.
     pub flags: u32,
     /// The map bindings past the record's sixteen
     /// (`shading::material::more_maps`).
@@ -137,20 +136,17 @@ pub(crate) struct MaterialBindings {
     pub map_uvs: [MapUv; MAP_BINDINGS.len()],
 }
 
-/// A material's binding flags (`MaterialBindings::flags`, the ray record's
-/// `flags`): lightmap charts light it.
-pub(crate) const MATERIAL_BINDING_BAKED: u32 = 1;
 /// Every mesh drawing it has a vertex tangent frame, so its relief maps
 /// take it (specs/sgl3d-architecture.md, Material map coordinates); clear,
 /// they take the derivative and triangle frames. The scene sets it from
 /// its count of meshes without one before anything draws the material, so
 /// a record it has not reached yet takes the frames every mesh has.
-pub(crate) const MATERIAL_BINDING_VERTEX_FRAMES: u32 = 2;
+pub(crate) const MATERIAL_BINDING_VERTEX_FRAMES: u32 = 1;
 /// It casts no directional shadow (`asset::Material::casts_directional_shadow`
 /// off), set when it is added: a directional light's shadow ray passes its
 /// triangles (scene_rays_predicate.wgsl), as the cascades' lists leave its
 /// meshes out (`scene::materials::Material::casts_directional_shadow`).
-pub(crate) const MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW: u32 = 4;
+pub(crate) const MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW: u32 = 2;
 
 /// The WGSL twins of the encoding.
 #[cfg(test)]
@@ -160,7 +156,6 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
     [
         ("MAP_UV_TRANSFORMED_SHIFT", TRANSFORMED_SHIFT),
         ("MATERIAL_SLOTS", MAP_BINDINGS.len() as u32),
-        ("MATERIAL_BINDING_BAKED", MATERIAL_BINDING_BAKED),
         (
             "MATERIAL_BINDING_VERTEX_FRAMES",
             MATERIAL_BINDING_VERTEX_FRAMES,

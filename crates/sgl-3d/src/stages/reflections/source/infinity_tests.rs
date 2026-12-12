@@ -65,8 +65,8 @@ fn infinite_lit_colour_completes_as_the_scene_colour_bound() {
     };
     let size = [LIT.len() as u32, 1];
     let texture = |texels: &[[f32; 4]]| hdr_texture(&device, &queue, size, texels);
-    // A rough dielectric facing the camera, lit, without baked lights:
-    // material occlusion 1 (code 127) or 0.5 (code 64).
+    // A rough dielectric facing the camera, lit, with
+    // material occlusion 1 (code 255) or 0.5 (code 128).
     let f0 = |code: u8| {
         device
             .create_texture_with_data(
@@ -90,8 +90,8 @@ fn infinite_lit_colour_completes_as_the_scene_colour_bound() {
             )
             .create_view(&Default::default())
     };
-    let open = f0(127);
-    let occluded = f0(64);
+    let open = f0(255);
+    let occluded = f0(128);
     let normal = texture(&[[0.; 4]; LIT.len()]);
     let material =
         texture(&[crate::shading::gbuffer::encode_material(0.5, 0.5, 0., 1.); LIT.len()]);
@@ -151,7 +151,6 @@ fn infinite_lit_colour_completes_as_the_scene_colour_bound() {
             composition: true,
             deferred_gi: false,
             capture_light: false,
-            baked_lighting: false,
         },
     );
     let output = ReflectionSource::target(&device, size, "complete opaque beauty");

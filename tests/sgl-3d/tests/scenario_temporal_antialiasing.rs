@@ -2382,8 +2382,6 @@ fn scrolling_plane(repeats: f32, velocity: f32) -> sgl_3d::asset::Asset {
             uv: [(x + 1.) / 2., (1. - y) / 2.],
             color: [1.; 4],
             tangent: [1., 0., 0., 1.],
-            lightmap_bounds: [0., 0., 1., 1.],
-            lightmap_uv: [0.; 2],
         })
         .to_vec();
     Asset {
@@ -3310,8 +3308,6 @@ fn a_flickering_light_over_a_high_contrast_floor_at_rest_never_inverts_grout_and
             uv1: [0.; 2],
             color: [1.; 4],
             tangent: [1., 0., 0., 1.],
-            lightmap_bounds: [0., 0., 1., 1.],
-            lightmap_uv: [0.; 2],
         };
         CpuMesh {
             vertices: vec![

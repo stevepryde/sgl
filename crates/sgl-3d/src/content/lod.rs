@@ -9,7 +9,7 @@ pub struct MeshLod {
     pub model: ModelId,
     pub mesh: usize,
     /// Maximum displacement in the base mesh's local metres. The caller must
-    /// also preserve material, UV, normals, tangent frames, color and baked-light interpolation.
+    /// also preserve material, UV, normals, tangent frames and color interpolation.
     /// Empty replacements require a bound on the entire disappearing feature.
     pub max_error: f32,
 }

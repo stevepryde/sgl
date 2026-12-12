@@ -278,12 +278,12 @@ evidence beside `SCENE_MOST_HARDWARE_STEPS`.
 *Structures.* A model that does not deform owns one BLAS, one geometry
 per mesh, over the packed vertices' `f32` positions and the mesh indices
 where they lie in the ray source, whose buffer gains `BLAS_INPUT`
-(`Float32x3`, which needs no extended format, at the 32-byte stride;
+(`Float32x3`, which needs no extended format, at the 28-byte stride;
 `Uint32` indices), as Bevy builds one BLAS per mesh from its mesh
 allocator's slices (`scene/blas.rs` 55–102, 144–171) and Wicked one per
 mesh LOD (`wiScene_Components.cpp` 1372–1421). `first_vertex` counts
-whole strides, so a mesh's vertex block and a model's range start at an
-eight-word boundary ([Prepared geometry](scene-content.md); `scene::ranges`
+whole strides, so a mesh's vertex block and a model's range start at a
+seven-word boundary ([Prepared geometry](scene-content.md); `scene::ranges`
 allocates aligned), which moves the portable path's words and nothing
 else. Flags `PREFER_FAST_TRACE | ALLOW_COMPACTION`, Bevy's (161–162): a
 game changes a rigid model's geometry by replacement, never by refit. A
@@ -725,7 +725,7 @@ draw, so a section a command would cost a call each and compaction the
 36–39 MB a view #192 refused ([D-180](../decisions.md)).
 The depth-only cascades are bound by the bytes their vertices fetch and
 then by their vertex invocations: a slab position is 12 bytes, a ray
-source vertex record 32, and a section's 384 pulled vertices are half as
+source vertex record 28, and a section's 384 pulled vertices are half as
 many again as an indexed draw shades of its quads (#192, below). Per-pass GPU time and the encode time per
 view on Metal and Chrome are measured against the CPU builder's at #19's
 scale before the CPU builder's camera and cascade populations are deleted,
@@ -743,8 +743,7 @@ section cost 0.02–0.06 ms, so commands bucketed by fill would save about
 dense positions alone 0.13–0.38 ms, and both together 0.20–0.65 ms. The
 routes' meshers emit only paired quads, so every section there pairs.
 As shipped, against main: the walk 0.76 → 0.56–0.57 ms (before #190
-0.50–0.53), headroom 1.88–1.94 → 1.31–1.32 (1.32–1.33), the
-`irradiance_volume` cave 0.32 → 0.26; in Chrome the walk window 0.79 →
+0.50–0.53), headroom 1.88–1.94 → 1.31–1.32 (1.32–1.33). In Chrome the walk window 0.79 →
 0.59, the headroom window 2.62–2.69 → 1.84–1.90 (#190 measured 0.59 and
 2.03 before it); every final frame identical, bit for bit. On such
 content that restores the CPU builder's cost; on shared-vertex content

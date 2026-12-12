@@ -38,7 +38,7 @@ fn stable_material_lobe(s:Surface,lobe:SurfaceBaseLobe)->StableMaterial {
  // (surface_environment_lobe).
  var o:StableMaterial;
  o.normal=gbuffer_encode_normals(s.normal,select(s.geometry_normal,s.coat_normal,material.coat>0.));
- o.f0=gbuffer_encode_f0(lobe.f0,!s.unlit,takes_baked_lights(s.baked,s.lightmap_uv,s.moving),s.occlusion);
+ o.f0=gbuffer_encode_f0(lobe.f0,!s.unlit,s.occlusion);
  o.material=gbuffer_encode_material(s.coat_roughness,s.roughness,s.coat,lobe.f90);
  o.anisotropy=gbuffer_encode_anisotropy(s.anisotropy,s.environment_scale);
  return o;
@@ -203,26 +203,15 @@ struct LegacyStableOutput {
 // Each instance of a draw reads its own object record (DrawInstance); a
 // GPU-built draw's instance is a section, whose vertices past its triangles
 // are dummies.
-// Whether a vertex of the instance whose object record is at index `object`
-// reaches the irradiance atlas: a static instance's, while the frame has
-// baked lighting and an atlas, the only case in which shading reads its
-// lightmap UV and chart bounds (baked_diffuse_source: a moving receiver
-// takes its ambient cube, and without the atlas none takes it). Others
-// read zero in their place, which shades alike, so their vertices skip the
-// chart table's lookup in the scene source (D-180).
-fn scene_vertex_takes_atlas(object:u32)->bool {
- let atlas=FRAME_BAKED_LIGHTING|FRAME_IRRADIANCE_ATLAS;
- return (frame.flags&atlas)==atlas && (objects[object].flags&OBJECT_STATIC)!=0u;
-}
 @vertex fn source_vs(@builtin(vertex_index) draw_vertex:u32,drawn:DrawInstance)->Fragment {
  if drawn_dummy(drawn,draw_vertex) {
   var dummy:Fragment;
   dummy.clip=SCENE_DUMMY_CLIP;
   return dummy;
  }
- let v=scene_source_vertex(drawn.object,drawn.mesh,drawn_index(drawn,draw_vertex),scene_vertex_takes_atlas(drawn.object));
+ let v=scene_source_vertex(drawn.object,drawn.mesh,drawn_index(drawn,draw_vertex));
  let rest=MaterialVertex(v.position,v.normal,v.tangent,v.uv,v.color,v.shader_data,vec4(0.));
- var o=vertex(drawn.object,rest,v.uv1,v.lightmap_uv,v.lightmap_chart,v.previous_position);
+ var o=vertex(drawn.object,rest,v.uv1,v.previous_position);
  o.source_id=v.source_id;
  return o;
 }
@@ -248,7 +237,7 @@ override depth_has_shader:bool=false;
  let index=drawn_index(drawn,draw_vertex);
  var position:vec3<f32>;
  if depth_has_shader {
-  let v=scene_source_vertex(drawn.object,drawn.mesh,index,false);
+  let v=scene_source_vertex(drawn.object,drawn.mesh,index);
   let rest=MaterialVertex(v.position,v.normal,v.tangent,v.uv,v.color,v.shader_data,vec4(0.));
   position=material_shaded_vertex(drawn.object,rest,false).position;
  } else {

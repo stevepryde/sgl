@@ -39,12 +39,10 @@ struct Fragment {
  @location(4) current_clip:vec3<f32>,
  @location(5) previous_clip:vec3<f32>,
  @location(6) @interpolate(flat) source_id:vec2<u32>,
- @location(7) lightmap_uv:vec2<f32>,
- @location(8) @interpolate(flat) lightmap_chart:u32,
- @location(9) tangent:vec4<f32>,
- @location(10) uv1:vec2<f32>,
- @location(11) custom:vec4<f32>,
- @location(12) @interpolate(flat) instance:vec4<f32>,
+ @location(7) tangent:vec4<f32>,
+ @location(8) uv1:vec2<f32>,
+ @location(9) custom:vec4<f32>,
+ @location(10) @interpolate(flat) instance:vec4<f32>,
 }
 fn fragment_custom(i:Fragment)->vec4<f32> {
  return i.custom;

@@ -234,8 +234,6 @@ fn ground() -> Asset {
                 normal: [0., 1., 0.],
                 uv: [0.; 2],
                 color: [1.; 4],
-                lightmap_uv: [0.; 2],
-                lightmap_bounds: [0., 0., 1., 1.],
                 tangent: [0.; 4],
             })
             .to_vec(),
@@ -294,7 +292,6 @@ async fn run(output_path: std::path::PathBuf, frames: u32) -> Result<(), Box<dyn
             color: [1., 0.85, 0.7],
             intensity: 12.,
             range: 8.,
-            baked: false,
             specular: 1.,
             casts_shadow: true,
             ..Default::default()

@@ -1,6 +1,6 @@
 //! Prepare: the frame's uploads and views. It turns the frame's input into
 //! the camera's view data and the frame's data (the directional shadow's
-//! cascades, fit from the camera, baked lighting and fog, the
+//! cascades, fit from the camera, fog, the
 //! jitter antialiasing chose), uploads them, ends the motion of moving
 //! instances not posed since the last submitted frame, updates the scene's
 //! ray instances on frames that trace them (world-space reflections,
@@ -26,7 +26,7 @@
 //! clusters), the frame uniform, the scene's stale object records, draw
 //! candidates, ray instances and acceleration structures.
 //! Honours: the effective local lights, temporal antialiasing (the shadow
-//! filter), atmosphere, baked lighting, culling, world-space reflections,
+//! filter), atmosphere, culling, world-space reflections,
 //! dynamic GI, hardware ray tracing and ray-traced shadows.
 //! Timing groups: none.
 use crate::content::dynamic_gi::Cascades;
@@ -80,7 +80,7 @@ pub(crate) struct CaptureViews {
     /// shadow layers'.
     pub instances: DrawInstances,
     /// The scene lights and decals its surfaces take: every light that is
-    /// on, baked ones taken only by receivers without baked lighting, and
+    /// on and
     /// every decal.
     pub clusters: Clusters,
 }
@@ -326,7 +326,6 @@ impl Prepare {
         let mut frame = frame_uniform(
             input,
             camera.eye,
-            (&scene.static_lighting, scene.irradiance_volume()),
             &shadow,
             effective.fog_layout(input),
             &cascades,
@@ -532,14 +531,7 @@ impl Prepare {
         views: &mut CaptureViews,
     ) {
         let shadow = FrameShadow::capture(input, center, cascade_size, scene.origin());
-        let frame = frame_uniform(
-            input,
-            center,
-            (&scene.static_lighting, scene.irradiance_volume()),
-            &shadow,
-            None,
-            dynamic_gi,
-        );
+        let frame = frame_uniform(input, center, &shadow, None, dynamic_gi);
         let write = |buffer: &wgpu::Buffer, bytes: &[u8]| {
             crate::counters::write_buffer(queue, buffer, 0, bytes);
         };

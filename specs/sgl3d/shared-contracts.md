@@ -16,10 +16,8 @@ viewer-distance-attenuated ambient floor for sky-occluded interiors (`FRAME_AMBI
 `ambient_floor_sky`, `ambient_floor_ground`, `ambient_floor_near`, `ambient_floor_far`,
 `ambient_floor_far_scale`), the
 environment's diffuse lighting, reflection sky and backdrop, the fog volume's layout
-(`FogLayout`) and whether the frame has a fog volume, mist, the visibility mask, the scene's
-baked-lighting constants: the atlas scale and the lightmap's chart transform, the irradiance volume's placement, plateau step (`irradiance_volume_step`),
-whether it lights the frame (`FRAME_IRRADIANCE_VOLUME`), and whether its role is
-`Baseline` (`FRAME_IRRADIANCE_VOLUME_BASELINE`), and the dynamic GI volume's placement,
+(`FogLayout`) and whether the frame has a fog volume, mist, the visibility mask,
+and the dynamic GI volume's placement,
 its scroll and whether it lights the frame), declared with their flag bits in
 `shading::uniforms` . Named fields; flags are integers with named bits. The renderer packs
 `Frame` from `FrameInput` 's typed values; no GPU layout is public. The phase is where
@@ -43,8 +41,8 @@ through the sky's air (`view::directional_light`).
 
 For pipelines that draw scene geometry through the shading library. Group 0 has three
 layouts: lit (view and frame data, lights, decals and the atlas their images and spot
-lights' cookies are packed in, clusters, shadows, environment, probes, the irradiance
-volume's cells, the dynamic GI volume's probe texture, lookup tables and the fog volume),
+lights' cookies are packed in, clusters, shadows, environment, specular probes,
+the dynamic GI volume's probe texture, lookup tables and the fog volume),
 unlit (view and frame data, the frame's environment with its backdrop and the fog volume,
 for the sky, additive effects and mist) and shadow (view and frame data). The fog volume and
 its sampler are visible to fragment stages only. A view that renders into one of those binds
@@ -66,23 +64,18 @@ and the change that adds another states the floor it needs in S3D-1 or folds two
 into one (the probe collection holds its world grid; the decals' indices share the clusters'
 lists). Sampled textures follow the binding tiers ([Binding
 tiers](../sgl3d-architecture.md#designs-that-span-stages)): Basic below 48 sampled textures a stage and Extended at
-48 or more, where lit group 0's bindings and group 2's map bindings each have a tier. Lit
-group 0 binds 13 sampled textures to a fragment stage on Extended (the irradiance volume's
-cells, the dynamic GI volume's probes and the lightmap's and irradiance atlas's
-directionality among them) and 10 on Basic, a material's map bindings 19 and 4 (the sheen,
-diffuse transmission and specular maps and an occlusion map of its own among the Extended
-tier's), and the blended pipelines' group 3 (the screen-space method's result and the
-surface depth, and on Extended the transmission copy) three and two more: 35 of the 48 on
-Extended, and 16 on Basic, S3D-1's floor, so a binding Basic gains displaces another. A
-compute stage sees lit group 0's twelve on Extended and nine on Basic, the fog volume not
-among them: the world-space trace binds 18 and 15 to its compute stage (with the receivers'
+48 or more. Lit group 0 binds eight sampled textures for fragments on Extended
+and seven on Basic. Only Extended binds the dynamic GI probe texture and its
+`linear_sampler`. Group 2 binds 19 and four material textures respectively.
+Blended draws add seven and two in group 3 (below), for totals of 34 and 13.
+Compute sees seven and six textures in lit group 0, since only fragments read fog.
+The world-space trace binds 13 and 12 to its compute stage (with the receivers'
 depth, normals, material and anisotropy/environment scale, their source identities and its ray list) and 3 storage
 textures (its targets), and its classification, a pass of its own, 4 storage textures (the
 trace's targets and the ray list), wgpu's default `max_storage_textures_per_shader_stage` ,
-and 1 storage buffer (the rays' count); the dynamic GI trace, on Extended alone, binds 13
-(lit group 0's twelve, the irradiance volume's cells, which its hits sample, and the probe
-texture it samples for the bounce among them, and its ray list), and the ray-traced shadow
-trace 15 and 12 (lit group 0's and the G-buffer's depth, normals and F0).
+and 1 storage buffer (the rays' count). The dynamic GI trace, on Extended alone,
+binds eight sampled textures (lit group 0 and its ray list). The ray-traced shadow
+trace binds ten and nine (lit group 0 and the G-buffer's depth, normals and F0).
 `graphics_device::limits` requests the adapter's, and the change that adds another states
 the tier that binds it, with its fallback below that tier, or folds two textures into one
 (one lookup-table texture holds the rectangle lights' fit and the DFG table, the sheen's
@@ -121,11 +114,11 @@ view where the material names one (`SurfaceMaterial::emission_render_texture`), 
 its emission image's or the white fallback's: the same binding, sampler and shading on both
 tiers, and no binding more. The picture is sampled in the emission binding's state
 ([Material samplers](../sgl3d-architecture.md#designs-that-span-stages)), its authored emission map's, else the
-material's bound state. On the Extended tier the blended pipelines' group 3 also binds the
-opaque depth (binding 4), which those draws test read-only, as the glow samples it, and a
-game's shader reads through `shader_scene_depth.wgsl` , and the three volume layers
-(bindings 5–7), which the same provider reads where `BlendedTrace::volumes` says they hold
-the frame's: four more, 39 of the 48 sampled textures in all; Basic binds none, still 16.
+material's bound state. Both tiers bind the screen-space result and surface depth
+in blended group 3. Extended adds the transmission copy, opaque depth (binding 4)
+and three volume layers (5–7). A game's shader reads the opaque depth through
+`shader_scene_depth.wgsl` and the volume layers where `BlendedTrace::volumes`
+says they hold the frame's data.
 
 ## Layout mirroring
 
@@ -136,9 +129,9 @@ inputs of the vertex entry points that read it.
 
 ## Vertex encoding
 
-A game gives vertices as `asset::Vertex` , 96 bytes of `f32` ; the ray source keeps each in
-eight words (32 bytes), packed where its model is prepared ([Prepared
-geometry](scene-content.md)). Its UV, colour and lightmap UV follow Godot's attribute
+A game gives vertices as `asset::Vertex`, 72 bytes of `f32`. The ray source keeps each in
+seven words (28 bytes), packed where its model is prepared ([Prepared
+geometry](scene-content.md)). Its UV and colour follow Godot's attribute
 compression (b130438 `servers/rendering/rendering_server.cpp` , `_surface_set_data` under
 `ARRAY_FLAG_COMPRESS_ATTRIBUTES` ; decoded by `_unpack_vertex_attributes` in
 `forward_clustered/scene_forward_clustered.glsl` ), extended to SGL3D's attributes; its
@@ -152,14 +145,11 @@ of the rotation that takes x to the tangent and z to the normal, so bitangent = 
 tangent, signed so its largest component is positive (q and −q are one rotation): the other
 three, each within ±1/√2, as 15-bit unorms (choosing the surrounding lattice corner whose
 decoded frame lies closest), two in word 3 with the largest's index in its top two bits and
-the third in the low half of word 4, whose top bit is the handedness; the decoder restores
+the third in bits 0–14 of word 4, with handedness in bit 15. The decoder restores
 the largest as √(1 − the others' squares) and rebuilds the normal and tangent with
-`toTangentFrame` 's products, with no trigonometry (`packed_vertex_frame`); its lightmap
-chart as a 16-bit index into its mesh's table of distinct chart bounds (high half of word
-4), since a chart's bounds repeat on every vertex of it; its UV as two 16-bit unorms across
-its mesh's UV rectangle (word 5); its colour as RGBA8, the colour sRGB-encoded and the alpha
-linear, clamped to 0..1 as glTF's `COLOR_0` is (word 6); and its lightmap UV as two 16-bit
-unorms, a negative one packed as (0, 0), which means unassigned alike (word 7). Each element
+`toTangentFrame`'s products, with no trigonometry (`packed_vertex_frame`). Word 5
+holds UV as two 16-bit unorms across the mesh's UV rectangle. Word 6 holds RGBA8
+colour with sRGB-encoded RGB and linear alpha, clamped to 0..1 as glTF's `COLOR_0` is. Each element
 is a whole number of words, as the geometry buffers' allocator requires ([Raster
 geometry](shared-contracts.md)). The frame is made orthonormal before it is encoded: the
 tangent is projected onto the normal's plane and normalised, as `pbr_tangent_frame` does at
@@ -179,17 +169,9 @@ Godot's own frame, an octahedral axis and a 16-bit angle (`axis_angle_to_tbn`), 
 kept before, takes a sine, a cosine and an octahedral decode a vertex; the three smallest
 components fill the same 48 bits, take a square root, and keep every frame within 0.01°
 ([D-180](../decisions.md)). A normal that is zero or not finite has no frame, and its mesh is
-refused with the typed error, as a position, UV or lightmap UV that is not finite is, and
-UVs whose rectangle's extent is not finite, which would collapse every UV onto its corner;
-so is a mesh with more than 65 536 distinct chart bounds, the error naming the mesh's index.
-Each mesh keeps its own chart table, as it keeps its own UV rectangle, so a model names any
-number of charts across its meshes, and a chart two meshes name is stored in each, 16 bytes
-a mesh: one table a model (#136's) refused Hyperdrive's courses, which name over 100 000
-charts across their meshes, one a triangle, and at most 18 432 in a mesh (#182); a
-model-wide table that stores each chart once, each mesh indexing it from its own start,
-would save only those 16 bytes a shared chart and would need every chart a mesh names to lie
-within 65 536 entries of that mesh's start; and a wider index would grow the vertex or take
-its bits from the frame or the lightmap UV. Positions are SGL3D's departure from Godot,
+refused with a typed error. The same applies to non-finite positions or UVs and to a
+non-finite extent on either UV set, which would collapse the coordinates onto a corner.
+Positions are SGL3D's departure from Godot,
 which packs them as 16-bit unorms within each surface's box and splits nothing: they stay
 `f32` , as Bevy keeps them (9d12036 `crates/bevy_mesh/src/mesh.rs` , `ATTRIBUTE_POSITION` as
 `Float32x3` ), because on Hyperdrive's content a 16-bit grid errs by up to 6.25 cm across
@@ -199,32 +181,33 @@ therefore keeps exact positions for intersection and for what the scene builds o
 the casters' vertex buffers keep their `f32` positions, and the hardware path (#23) builds
 its BLAS from them. Every 15-, 16- and 8-bit value is rounded to the nearest step, where
 Godot's casts truncate (`(uint16_t)CLAMP(v * 65535, 0, 65535)`), an RD-2 improvement:
-truncation errs by up to a whole step, which puts a normal or tangent 0.0146° off and a UV,
-colour or lightmap UV a full step off. Tolerances, which the round trip holds: a normal or
+truncation errs by up to a whole step, which puts a normal or tangent 0.0146° off and a UV
+or colour a full step off. Tolerances, which the round trip holds: a normal or
 tangent within 0.01°; a UV within its rectangle's extent over 131 070 per axis, so a mesh
 tiled across many repeats loses precision with its extent; a colour within half an 8-bit
-step of its sRGB encoding; a lightmap UV within 1/131 070. Every reader decodes through
+step of its sRGB encoding. Every reader decodes through
 `packed_vertex.wgsl` : the pulled raster passes (G-buffer, lighting, receiver, blended and
 probe capture faces) and the GPU-built cascades' pulled casters, a masked material's UV and
 colour and the positions of a mesh without slab positions ([GPU draw
 lists](../sgl3d-architecture.md#designs-that-span-stages)); a masked caster's UV and colour; the deform stage's rest
 normal and tangent, which need nothing of the mesh, so its dispatch is unchanged; the
 portable traversal's leaf test, for a cut-out's UV and colour; and hit decoding for
-world-space reflections and dynamic GI probe rays and their visibility rays. A mesh's record
-in the ray source carries its UV rectangle, the word where its own chart table starts, its
-bounds, and its section table, each leaf of its range hierarchy's bounds, mesh-relative
-first index and triangle count, with a bit of the count's word (`SECTION_PAIRED`) where its
+world-space reflections and dynamic GI probe rays and their visibility rays. A mesh's
+12-word record holds vertex and index addresses, a material address, first vertex,
+UV rectangle, section table address and count, and shader data and UV1 addresses.
+Each section records the leaf's bounds, mesh-relative first index and triangle count,
+with a bit of the count's word (`SECTION_PAIRED`) where its
 triangles pair, in the model's range, which the GPU draw lists cull by ([GPU draw
 lists](../sgl3d-architecture.md#designs-that-span-stages)). Deformed vertices, which the deform stage writes each
 frame, and morph targets' displacements stay `f32` . A mesh's shader data
 (`PreparedModel::with_shader_data`), four `f32` words a vertex, follows its indices in its
-model's range, and its mesh record's twelfth word (`SCENE_MESH_SHADER_DATA`) names where it
+model's range, and its mesh record's eleventh word (`SCENE_MESH_SHADER_DATA`) names where it
 starts, 0 for a mesh without any, whose vertices read zero (`scene_vertex_shader_data`); a
 model without any adds only that word a mesh. A mesh whose vertices carry a second UV set
 (`asset::Vertex::uv1`, any of them not zero) keeps it as a stream after its shader data: its
 rectangle (`UvRect`, four `f32` words), then one word a vertex, two 16-bit unorms across
 that rectangle, encoded and decoded as its first set is (`packed_vertex::pack_uv`,
-`packed_vertex_uv` ); its mesh record's thirteenth word (`SCENE_MESH_UV1`) names the
+`packed_vertex_uv`). Its mesh record's twelfth word (`SCENE_MESH_UV1`) names the
 rectangle's word, 0 for a mesh without, whose vertices read zero (`scene_vertex_uv1`). The
 packed vertex is unchanged, so a mesh with one set pays that word a mesh ([Material map
 coordinates](../sgl3d-architecture.md#designs-that-span-stages)).
@@ -243,15 +226,11 @@ receivers have written theirs; other temporal stages read XY as before. This fol
 records for later stages, including the ambient light within lit colour before occlusion. F0
 (`F0`, Rgba8Unorm) records the surface's reflectance at normal incidence, its dielectric F0
 mixed toward its base by metallic, each under its iridescent film at the camera's view where
-it has one (`surface_f0`), in rgb, and in alpha one 8-bit code `gbuffer_encode_f0` alone
-writes: 0 where nothing lit was drawn; on a lit surface, 1 plus its material's occlusion in
-126ths (1–127), plus 127 more where it takes the baked scene lights (128–254), as the
-lighting pass decides it (`takes_baked_lights`), decoded at the midpoints between the two
-halves and the 0 (`gbuffer_lit`, `gbuffer_takes_baked_lights` , `gbuffer_occlusion` ), as
-Godot b130438 packs a flag beside 7-bit roughness in one 8-bit channel
-(`scene_forward_clustered.glsl`, `normal_roughness_output_buffer` ). The ray-traced shadow
-trace reads the flags ([Ray-traced shadows](../sgl3d-architecture.md#designs-that-span-stages)) and source
-completion the occlusion. The normal target (`NORMAL`, Rgba16Float) records the mapped base
+it has one (`surface_f0`), in rgb. `gbuffer_encode_f0` writes alpha code 0 for unlit
+pixels and `1 + round(254 × occlusion)` for lit pixels (1–255). The ray-traced shadow
+trace tests `gbuffer_lit`. Source completion reads material occlusion through
+`gbuffer_occlusion`, so even a fully occluded lit surface remains distinct from an
+unlit one. The normal target (`NORMAL`, Rgba16Float) records the mapped base
 normal in RG and the coat normal in BA (its clearcoat normal map's, else the geometry
 normal), both signed octahedral. The material target (`MATERIAL_BASE`, Rg8Unorm while no
 material in the scene has a clearcoat, else `MATERIAL_COATED`, Rgba8Unorm) records the
@@ -284,8 +263,8 @@ the multiple scattering's share of that light by luminance in 23rds (24 steps), 
 completion parts the two, each of the light's colour; the albedo its occluded diffuse light
 bounces on (`occlusion_albedo`, [D-110](../decisions.md) ), 0 where it takes no multi-bounce
 else 1 plus the albedo in 18ths (20 states); and the sky visibility a(n) at the pixel in
-63rds (64 steps), the irradiance volume's and the dynamic GI volume's each by its share and 1
-in the share neither takes, which completion's occlusion of the sky's specular reads ([Irradiance volume](../sgl3d-architecture.md#designs-that-span-stages)); no backend rounds a
+63rds (64 steps), with dynamic GI's visibility weighted by its share and 1 in the
+remainder. Completion uses this to occlude sky specular. No backend rounds a
 normal half float, a cleared texel's 0 decodes to share 0, no albedo and sky visibility 1
 (`gbuffer_encode_ambient`, `gbuffer_multiscatter_share` , `gbuffer_decode_ambient_split` ,
 `gbuffer_ambient` , `gbuffer_sky_visibility` ), and completion writes alpha 1 into the
@@ -328,7 +307,7 @@ transparent stage's depth tests and the diagnostics read the opaque depth.
 
 ## Surface shading
 
-One evaluated `Surface` and one set of functions for direct, environment and baked light,
+One evaluated `Surface` and one set of functions for direct, environment and dynamic GI light,
 and one for the decals that change a lit surface before it is lit. Raster shading, probe
 captures and ray hits call the same functions (S3D-5). A raster surface's view vector, and
 source completion's, has one owner, `pbr_view` : toward the eye under a perspective
@@ -383,36 +362,20 @@ average and its coat's at the coat normal's (`rect_light_cosine`, the middle of 
 vector form factor's sphere shows above that normal's horizon), so a lobe a light reaches is
 whole as the occlusion reaches 1; the transmitted lobe, lit from the other side, takes none
 ([D-66](../decisions.md), [D-125](../decisions.md) ). One determination gives a receiver its
-indirect diffuse light, its baked light added to the frame's ambient (the environment's
-diffuse light and the hemisphere fill), which only the volumes replace
-([D-56](../decisions.md)): a charted receiver (its lightmap, else its irradiance atlas chart)
-takes its chart and the frame's ambient whole, and no volume; any other takes the irradiance
-volume where it lights the frame and reaches the receiver under
-`IrradianceVolumeRole::Override` (the default), by its share, in which a(n) of
-the frame's ambient comes through, then, in the share that leaves, the dynamic GI volume
-where it lights the frame, reaches the receiver and has a blended, active probe about it (a
-moving receiver also a dormant one, with no surface in its cell; a dynamic GI probe ray's
-hit wherever the volume reaches it, at the volume's own light), by its share, and, in the
-share both leave, the frame's ambient with a moving instance's ambient cube added to it;
-under `IrradianceVolumeRole::Baseline`, the dynamic GI volume leads (`s_gi = gi.share`),
-flooring active GI irradiance at `field.light * field.share` (after `DYNAMIC_GI_BOUNCE` at a
-probe hit) and capping its sky visibility at `mix(1, field.sky_visibility, field.share)`, while
-the irradiance volume takes `(1 - s_gi) * field.share` and `frame_ambient` (with a moving
-instance's cube) takes `(1 - s_gi) * (1 - field.share)`; deferred opaque pixels evaluate the
-identical formula in `stages/reflections/source_gi.wgsl` (which binds `irradiance_volume` at
-group 1 binding 4); each volume also gives its sky visibility a(n) by its share, 1 in the share neither takes;
-so a bake holds neither the sky nor the fill. In camera views (`!probe_hit && (view.flags & VIEW_PROBE_CAPTURE) == 0u`),
+indirect diffuse light ([D-204](../decisions.md)). Dynamic GI contributes
+`gi.light * gi.share` and `frame_ambient` (environment diffuse and hemisphere fill)
+contributes the remaining share. At DDGI probe hits the GI term is damped by
+`DYNAMIC_GI_BOUNCE`. Moving receivers can also draw on dormant probes. Sky
+visibility is `mix(1, gi.sky_visibility, gi.share)`. With no GI coverage the receiver
+gets full frame ambient and sky visibility 1. Deferred opaque pixels use the same
+blend in `stages/reflections/source_gi.wgsl`.
+In camera views (`!probe_hit && (view.flags & VIEW_PROBE_CAPTURE) == 0u`),
 when `FRAME_AMBIENT_FLOOR` is set, `frame_ambient_floor` (`shading/environment.wgsl`) adds a
 viewer-distance-attenuated hemisphere fill weighted by `saturate(1 - sky_visibility)` (full at
 `d <= near_distance`, smoothly attenuating to `far_scale` at `d >= far_distance`) into the open
 indirect irradiance before material occlusion and XeGTAO, identically in inline `surface_irradiance`
-(under coat) and deferred `source_deferred_light` (excluded from DDGI probe hits and static probe
-captures, [D-190](../decisions.md)). Under `Baseline`, directional lights with positive
-shadow or ray visibility are further scaled by `mix(1, smoothstep(0, 0.15, v.sky_visibility), v.share)`
-from `irradiance_volume_light(origin, geometry_normal, toward_light)` across raster, blended,
-capture, reflection-ray and DDGI probe-hit shading ([D-188](../decisions.md)). The light loop's baked lights and the ambient
-occlusion's ambient diffuse follow it ([Irradiance volume](../sgl3d-architecture.md#designs-that-span-stages),
-[Dynamic diffuse GI](../sgl3d-architecture.md#designs-that-span-stages) ). Its lighting model is
+(under coat) and deferred `source_deferred_light` (excluded from DDGI probe hits and
+specular probe captures, [D-190](../decisions.md)). The lighting model is
 [D-32](../decisions.md) 's hybrid of references, each port naming its reference in its source
 header: glTF 2.0 and its KHR extensions, with Khronos's glTF Sample Renderer, define what a
 material's values mean (F0, F90, layering order and extension semantics); Filament, ported
@@ -425,8 +388,8 @@ directional light's size spreads its highlight by Karis's representative point
 aspect ratio α_b/α_t, nearest the plain mirror ray, and the rest of the light's cone as
 widening of both its roughnesses, normalised by the widened areas' ratio
 ([D-130](../decisions.md)). Every indirect irradiance source (the environment's diffuse light,
-the hemisphere fill, a lightmap, an irradiance atlas chart, an ambient cube and both
-volumes) lights a surface by one rule, so a material reflects the same irradiance alike
+the hemisphere fill, the ambient floor and dynamic GI) lights a surface by one rule,
+so a material reflects the same irradiance alike
 whatever holds it. A `Surface` holds `transmission` , the share of its diffuse lobes
 (direct, `surface_reflectance` , and indirect, `pbr_ibl_weights` through
 `surface_ibl_weights` ) that light transmitted from behind it replaces, which only the
@@ -453,7 +416,7 @@ specular lobes (the base's, the sheen's and the coat's), and up to 1 the sheen's
 coat's dimming of the base beneath them (`surface_layer_weight`), on both lobes of the base
 and for every light shape, so a diffuse-only light (0) lights the base whole beneath both
 layers, in raster and ray hits alike, and a weight above 1 only brightens the lobes, as
-Godot's `light_specular` scales specular alone. Baked maps and the volumes stay beneath the
+Godot's `light_specular` scales specular alone. Indirect diffuse light stays beneath the
 coat and the sheen. The dielectric's coupling of its diffuse light to its specular takes no
 weight: it is the core material's own split between its diffuse and specular (glTF 2.0
 Appendix B), over which the KHR extension layers lie, and `Light::specular` weights only
@@ -472,8 +435,10 @@ pixel in render-size coordinates, a pass on a target of another size scaling its
 and takes the tile's depth-masked list where the point's view depth falls in a slice of the
 tile that holds an opaque pixel, its frustum list (unbounded in depth) anywhere else.
 `view::clusters` alone lays out every view's clusters and packs the lists of the others, and
-the light culling stage alone writes the camera's tiles; each list holds its live lights,
-then its baked ones, then its decals. The record has eight rows: a point or spot light's
+the light culling stage alone writes the camera's tiles. Each list holds lights then
+decals. Its three-word header gives the first item offset, light count and decal count.
+Each tile stores nine words for the depth-masked and frustum headers, slice start,
+slices per metre and occupancy mask. A light record has eight rows. A point or spot light's
 shading reads its first four and, for its shadow, its sixth (its shadow opacity, and whether
 it casts a shadow, a flag a dynamic GI probe hit reads); a rectangle's reads the first six,
 and `surface_direct_light` integrates its face by linearly transformed cosines, from lit
@@ -666,8 +631,8 @@ before them. The ray source holds the same record, then its maps' nineteen textu
 surface; the thickness map's for a ray hit's diffusely transmitted lobe; the occlusion and
 specular maps' last, which a hit reads only where their bits are set,
 `scene_material_texture` , the first sixteen with every hit), its binding flags
-(`MATERIAL_BINDING_*`: whether lightmap charts light it, and whether a mesh drawing it lacks
-a vertex frame, [Material map coordinates](../sgl3d-architecture.md#designs-that-span-stages) ), the word of the map
+(`MATERIAL_BINDING_VERTEX_FRAMES` for vertex frames and
+`MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW` for the casting opt-out), the word of the map
 bindings past the sixteen, and its map bindings' nineteen transforms (`MapUv`, eight words
 each): 233 words a material. A hit decodes its second UV set where one of the first sixteen
 bindings samples it; a binding past them on that set takes it from the hit's triangle
@@ -686,7 +651,7 @@ moves per animation period, rounded from the velocity and scale and at most 2^24
 `f32` holds exactly, so the frame's phase places it and nothing is uploaded per frame; how
 they move and blend is SGL3D's. A layer's time is the frame's, so a material moves in every
 view of a frame alike; nothing it changes is static content a cache holds (shadow layers
-hold depth, and bakes and probe captures stay the game's to take again), so it is no static
+hold depth, and specular probe captures stay the game's to take again), so it is no static
 edit. The sheen's row holds KHR_materials_sheen's colour and perceptual roughness and the
 diffuse transmission's its colour and share; neither takes a flag, the shading branching on
 a sheen colour or share above 0. A material's shader (`SurfaceMaterial::shader`) is no part
@@ -748,7 +713,7 @@ the CPU), have no draw candidate, cast no shadow, stop no ray and show no planar
 picture (a blended material names none), while its masked meshes stay masked, cut out where
 their alpha times the override's is under their cutoff. No material, parameter block, set or
 pipeline is made for an override: overridden instances share their draws, and whatever edits
-or names a material (`set_material`, `set_shader_parameters` , `set_lightmap` ,
+or names a material (`set_material`, `set_shader_parameters`,
 `Scene::shading_changes` ) reaches them as it reaches plain ones. An edit of one rewrites
 its record, re-places its candidates only where a fade begins or ends, and marks its own
 pixels and shadow caches (the history register's M-23, S-30 and S-32); `set_instance` ,
@@ -805,36 +770,29 @@ encoding](shared-contracts.md)), indices and BVH; a deforming model's influences
 targets), and each deforming instance its joint matrices, morph weights and deformed
 vertices (`shading::deformation`), written when it is added or replaced and freed for reuse
 when it is removed. A model's words arrive prepared and addressed from zero ([Prepared
-geometry](scene-content.md)): placing them names each mesh's material record in its mesh
-record and adds the range's start to every word that addresses the source (its mesh records'
-vertex and index words, and the words where each one's chart table and section table start,
-whose section entries' first indices are mesh-relative and need none; its BVH nodes' escape
-words, walked in their depth-first order, a zero root, a model without triangles, staying
-zero; and where a deforming model's influences and morph targets start), the rebase split
-among the owners of each layout (the mesh records' in `scene::rays` , the nodes' in the BVH
-builder's module beside the builder, a deformation's starts in `scene::deformation` ), so no
+geometry](scene-content.md)). Placement sets each mesh's material record address and
+rebases its vertex, index, section table and optional shader data and UV1 addresses.
+A section's first index stays mesh-relative. The BVH builder rebases child and escape
+addresses, and `scene::deformation` rebases the influence and morph target starts. No
 model BVH is built on the thread that places it. Each BVH level is built as Wicked Engine
 builds its acceleration structures, its TLAS to build fast and a static BLAS to trace fast
 (4323a33c `wiScene.cpp` 487, `wiScene_Components.cpp` 1392): a model's, built once where it
 is prepared, by the binned surface area heuristic (Wald 2007), a node of four or fewer a
 leaf as Embree's Triangle4 builder makes one (Godot b130438's bundled Embree; practice), and
 the instance BVHs, rebuilt on the render thread, by an equal-counts median split; a leaf
-names at most four records (`SCENE_BVH_LEAF_PRIMITIVES`). A node is eight words, its bounds,
-its escape (the word after its subtree) and its shape, a leaf's record count in the low byte
-and above it the axis an interior node split along; an interior node's first child, the side
-lower along that axis, follows it, and a leaf's records follow the leaf, so a node stores
-neither (`scene::rays::bvh`, its WGSL twins tied by `shading::layout_tests` ). The walk
+names at most four records (`SCENE_BVH_LEAF_PRIMITIVES`). Each interior node occupies
+16 words aligned to 16 words. A model with ray data therefore starts on a 112-word
+boundary to preserve both node and seven-word vertex alignment. Without ray data only
+vertex alignment is required. Each interior node stores quantized bounds and references
+for up to four children and an escape link past its interior subtree. Leaves follow
+the interior nodes and store the record count before the records (`scene::rays::bvh`). The walk
 tests a box by the ray's reciprocal direction, made once a walk, as Wicked Engine's software
 traversal and PBRT do (2ff1d9e `raytracingHF.hlsli` ; 4e §6.8.2): the interval's end is
 widened so no rounding WGSL allows hides a box the exact slabs meet, and along an axis whose
 direction is zero, of either sign, or below the least normal float, the box is tested by
-where the ray lies instead of by a quotient. A nearest-hit walk takes each interior node's
-nearer child first, by the sign of the ray's direction along the node's split axis as PBRT
-orders them (4e §7.3.5), and puts off the other on a list of `SCENE_BVH_MOST_DEFERRED`
-stretches that a ray's instance walk and the model walks inside it share; what it puts off
-is tested against the nearest hit when reached, and a full list costs only the order, that
-node's children taken as the escape links give them, so a tree of any depth loses no hit. An
-any-hit walk keeps the links' order, which needs no list (D-122). Above the model BVHs the
+where the ray lies instead of by a quotient. The instance and model walks share a
+bounded stack of node references. On overflow the walk follows escape links through
+the subtree, preserving hits. Above the model BVHs the
 source is two-level, as DXR and Vulkan acceleration structures, Bevy's ray-traced scene and
 Wicked Engine's hardware path are (Wald et al. 2003; Meister et al. 2021, §5.3.3). Each
 instance has one entry in the instance list at its identity's index, holding what its object
@@ -843,7 +801,7 @@ changes (its pose, its model or that model's geometry); a deforming instance's i
 any other's though only the hardware path reads it, whose predicate and hit decode take its
 positions, normals and tangents through the object record's deformed slot. The list is never
 rebuilt for a frame, and a hit names the index raster names, whose object record holds its
-pose, flags and ambient cube. Two instance BVHs, static and moving, bound the
+pose, flags and material override. Two instance BVHs, static and moving, bound the
 capture-visible instances of each kind that do not deform by their posed model bounds, on a
 hardware-traced frame those the TLAS does not hold alone ([Hardware ray
 tracing](../sgl3d-architecture.md#designs-that-span-stages)); a leaf names entries. A traversal walks the BVH of the

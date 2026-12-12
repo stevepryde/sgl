@@ -1,4 +1,4 @@
-//! Instances: each one's state, mobility, ambient cube, private motion
+//! Instances: each one's state, mobility, private motion
 //! history and deformation, its object record and its ray entry, with the
 //! `Scene` operations that add, read, change and remove them.
 use super::candidates::Taken;
@@ -18,13 +18,11 @@ use crate::shading::uniforms::{
     OBJECT_CAPTURE_VISIBLE, OBJECT_DEFORMING, OBJECT_HAS_OVERRIDE, OBJECT_OVERRIDE_BLENDED,
     OBJECT_STATIC, OBJECT_VISIBLE, ObjectUniform, object_mirrored,
 };
-use crate::static_lighting::AmbientCube;
 use glam::{Mat4, Vec3};
 
 pub(crate) struct Instance {
     pub state: InstanceState,
     pub mobility: Mobility,
-    pub baked_irradiance: AmbientCube,
     /// A static instance's caster clusters' and groups' world bounds, in
     /// its model's mesh order, which local-light shadow faces test; empty
     /// for a moving instance, which they test whole.
@@ -75,7 +73,6 @@ impl Instance {
         let mut instance = Self {
             state,
             mobility,
-            baked_irradiance: AmbientCube::default(),
             casters: Vec::new(),
             drawn: None,
             stale: false,
@@ -178,7 +175,6 @@ impl Instance {
         ObjectUniform {
             model: self.state.pose.to_cols_array_2d(),
             previous_model: self.previous_pose().to_cols_array_2d(),
-            baked_irradiance: self.baked_irradiance.packed(),
             flags: self.flags(),
             deformed_positions,
             previous_positions,
@@ -697,10 +693,9 @@ impl Scene {
         Ok(&self.instances.get(id)?.state)
     }
 
-    /// Replaces an instance's state. A state naming another model clears its
-    /// ambient cube, and a moving instance then has no motion until a frame
-    /// shows it; its material override stays, on the new model's materials. A deforming instance keeps its model, as does one of a
-    /// rigid model with a deforming one: remove and add it instead.
+    /// Replaces an instance's state. Changing the model resets motion until
+    /// a frame shows it and keeps the material override on the new model.
+    /// To switch to or from a deforming model, remove and add the instance.
     pub fn set_instance(
         &mut self,
         _queue: &wgpu::Queue,
@@ -750,9 +745,6 @@ impl Scene {
         let before = self.shaded_bounds(self.models.get(previous)?);
         let after = self.shaded_bounds(self.models.get(state.model)?);
         let instance = self.instances.slots.get_mut(id).unwrap();
-        if previous != state.model {
-            instance.baked_irradiance = AmbientCube::default();
-        }
         if instance.mobility == Mobility::Static && instance.state != state {
             self.static_edits
                 .record(posed_bounds(before, instance.state.pose));
@@ -812,37 +804,6 @@ impl Scene {
             self.static_edits
                 .record(posed_bounds(shaded, instance.state.pose));
         }
-        Ok(())
-    }
-
-    /// Supplies a moving instance's interpolated baked field, in world axes.
-    /// A state naming another model clears it. A static instance takes baked
-    /// diffuse light from lightmap charts and the irradiance atlas instead,
-    /// and is refused.
-    /// Returns `SceneError::InvalidIrradiance` for any channel outside the
-    /// finite `0..=65504` range, retaining the instance's previous cube.
-    pub fn set_instance_baked_irradiance(
-        &mut self,
-        _queue: &wgpu::Queue,
-        id: InstanceId,
-        cube: AmbientCube,
-    ) -> Result<(), SceneError> {
-        self.edited();
-        let instance = self
-            .instances
-            .slots
-            .get_mut(id)
-            .ok_or(SceneError::UnknownInstance)?;
-        if instance.mobility == Mobility::Static {
-            return Err(SceneError::StaticInstance);
-        }
-        if !crate::static_lighting::valid_irradiance(&cube.irradiance) {
-            return Err(SceneError::InvalidIrradiance);
-        }
-        instance.baked_irradiance = cube;
-        self.instances
-            .objects
-            .set_baked_irradiance(id.index(), cube);
         Ok(())
     }
 

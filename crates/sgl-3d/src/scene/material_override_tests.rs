@@ -24,8 +24,6 @@ fn quad(half: f32, base: [f32; 4], emissive: [f32; 3]) -> Asset {
             .map(|(x, y)| Vertex {
                 uv1: [0.; 2],
                 tangent: [1., 0., 0., 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [x * half, y * half, 0.],
                 normal: [0., 0., 1.],
                 uv: [0.; 2],

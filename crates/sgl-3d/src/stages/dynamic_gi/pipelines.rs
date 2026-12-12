@@ -37,7 +37,6 @@ pub(crate) static TRACE: shading::Module = shading::Module {
     source: sgl_post_fx::embed_wgsl!("trace.wgsl"),
     deps: &[
         &shading::tiers::BIND_LIT_EXTENDED,
-        &shading::IRRADIANCE_VOLUME,
         &shading::SURFACE_RAY,
         &shading::SHADOW_MASK_NONE,
         &shading::CONTACT_SHADOW_NONE,

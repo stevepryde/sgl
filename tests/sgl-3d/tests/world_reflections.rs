@@ -106,8 +106,6 @@ fn quad(corners: [Vec3; 4], normal: Vec3, material: usize) -> CpuMesh {
             .map(|position| Vertex {
                 uv1: [0.0; 2],
                 tangent: [1., 0., 0., 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: position.to_array(),
                 normal: normal.to_array(),
                 uv: [(position.x + 6.) / 12., (position.z + 20.) / 24.],
@@ -434,7 +432,7 @@ fn half(bytes: &[u8]) -> f32 {
 }
 
 // Defect: world-space ray hits shade without the scene's lights (their list
-// empty or unbound). Independent signal: a diffuse-only baked light adds
+// empty or unbound). Independent signal: a diffuse-only point light adds
 // nothing to the metal mirror itself, so it can reach the composite only
 // through the mirror's ray hits on the moving offscreen model that only
 // reflections show.
@@ -459,7 +457,6 @@ fn ray_hits_on_a_moving_instance_take_scene_lights() {
                 color: [1.; 3],
                 intensity: 20.,
                 range: 4.,
-                baked: true,
                 specular: 0.,
                 casts_shadow: false,
                 ..Default::default()

@@ -41,9 +41,6 @@ pub(super) struct PreparedMesh {
     pub material: MaterialId,
     /// Every vertex has an authored tangent frame.
     pub tangents: bool,
-    /// Every vertex carries a non-zero, non-negative irradiance-atlas UV
-    /// (`baked_lighting.wgsl` `BAKED_ATLAS`).
-    pub atlas_charted: bool,
     /// Its shadow casters' positions; none when its model deforms, whose
     /// instances' casters read their deformed positions from the ray source.
     pub positions: Vec<CasterVertex>,
@@ -55,8 +52,8 @@ pub(super) struct PreparedMesh {
     pub clusters: Option<ClusteredIndices>,
 }
 
-/// `vertices` and `indices` as a mesh: indices name vertices, positions,
-/// UVs and lightmap UVs are finite, the UVs' rectangle has a finite extent,
+/// `vertices` and `indices` as a mesh: indices name vertices, positions
+/// and both UV sets are finite, each UV rectangle has a finite extent,
 /// and normals are finite and not zero, as a packed vertex needs
 /// (`shading::packed_vertex`): its frame a normal, and its UVs fractions of
 /// their mesh's rectangle, which an infinite extent collapses onto its
@@ -72,7 +69,6 @@ pub(super) fn validate_geometry(vertices: &[Vertex], indices: &[u32]) -> Result<
         (vertex.position.iter())
             .chain(&vertex.uv)
             .chain(&vertex.uv1)
-            .chain(&vertex.lightmap_uv)
             .all(|x| x.is_finite())
             && Vec3::from_array(vertex.normal)
                 .as_dvec3()
@@ -256,7 +252,6 @@ impl PreparedModel {
                 })
                 .collect::<Vec<_>>(),
         );
-        let rays = rays?;
         let meshes = meshes
             .into_iter()
             .zip(tangents)
@@ -278,14 +273,9 @@ impl PreparedModel {
                 let pairs = ranges.sections().all(|(_, section)| {
                     rays::paired(&mesh.indices[section.start as usize..section.end as usize])
                 });
-                let atlas_charted = !mesh.vertices.is_empty()
-                    && mesh.vertices.iter().all(|v| {
-                        crate::shading::packed_vertex::pack_lightmap_uv(v.lightmap_uv) != 0
-                    });
                 PreparedMesh {
                     material: mesh.material,
                     tangents,
-                    atlas_charted,
                     positions,
                     ranges,
                     pairs,
@@ -322,7 +312,6 @@ mod tests {
                     (i % 3 == 2) as u8 as f32,
                 ],
                 normal: [0., 0., 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
                 ..bytemuck::Zeroable::zeroed()
             })
             .collect();
@@ -365,23 +354,12 @@ mod tests {
 
     /// One mesh of triangles at `vertices`, three to a triangle.
     fn model(vertices: Vec<Vertex>) -> Result<PreparedModel, SceneError> {
-        meshes(vec![vertices])
-    }
-
-    /// A mesh of triangles at each of `meshes`' vertices, three to a
-    /// triangle.
-    fn meshes(meshes: Vec<Vec<Vertex>>) -> Result<PreparedModel, SceneError> {
-        PreparedModel::new(
-            meshes
-                .into_iter()
-                .map(|vertices| ModelMesh {
-                    material: MaterialId::issue(0, 0),
-                    indices: (0..vertices.len() as u32).collect(),
-                    vertices,
-                    deformation: Default::default(),
-                })
-                .collect(),
-        )
+        PreparedModel::new(vec![ModelMesh {
+            material: MaterialId::issue(0, 0),
+            indices: (0..vertices.len() as u32).collect(),
+            vertices,
+            deformation: Default::default(),
+        }])
     }
 
     // Individually finite weights can still overflow their f32 sum. The
@@ -391,7 +369,7 @@ mod tests {
         use crate::deformation::{Influence, MeshDeformation};
         let mut mesh = ModelMesh {
             material: MaterialId::issue(0, 0),
-            vertices: vec![vertex([0., 0., 1.], [0., 0., 1., 1.])],
+            vertices: vec![vertex([0., 0., 1.])],
             indices: Vec::new(),
             deformation: MeshDeformation {
                 influences: vec![Influence {
@@ -409,94 +387,58 @@ mod tests {
         assert!(deformation::validate(&[mesh]).is_ok());
     }
 
-    fn vertex(normal: [f32; 3], lightmap_bounds: [f32; 4]) -> Vertex {
+    fn vertex(normal: [f32; 3]) -> Vertex {
         Vertex {
             position: [0.; 3],
             normal,
-            lightmap_bounds,
             ..bytemuck::Zeroable::zeroed()
         }
     }
 
     // Plausible defects: a vertex whose normal has no frame reaching the
-    // encoder, which cannot pack it; a non-finite UV or lightmap UV
-    // accepted, where one infinite UV collapses its whole mesh's packed UVs
-    // onto one texel (#584); a mesh past what a packed vertex's 16-bit chart
-    // index can name accepted, aliasing charts, or one at the limit refused
-    // (an off-by-one); the limit counted across a model's meshes rather than
-    // within each, which refused Hyperdrive's courses (#182); or the refusal
-    // naming another mesh. The oracle is the Vertex encoding's contract: a
-    // zero or non-finite normal, or a non-finite UV or lightmap UV, refuses
-    // the mesh as a non-finite position does, and each mesh may name up to
-    // 65,536 distinct chart bounds, a refusal naming the mesh's index. CPU
-    // only.
+    // encoder, which cannot pack it, or a non-finite UV in either set
+    // collapsing its whole mesh's packed UVs onto one texel (#584).
+    // The vertex encoding contract rejects either as non-finite geometry.
     #[wasm_bindgen_test(unsupported = test)]
     fn unpackable_vertices_are_refused() {
         let unit = [0., 0., 1.];
-        assert!(model(vec![vertex(unit, [0.; 4]); 3]).is_ok());
+        assert!(model(vec![vertex(unit); 3]).is_ok());
         for normal in [[0.; 3], [f32::NAN, 0., 1.], [f32::INFINITY, 0., 0.]] {
             assert!(matches!(
-                model(vec![
-                    vertex(unit, [0.; 4]),
-                    vertex(normal, [0.; 4]),
-                    vertex(unit, [0.; 4])
-                ]),
+                model(vec![vertex(unit), vertex(normal), vertex(unit)]),
                 Err(SceneError::NonFiniteGeometry)
             ));
         }
-        let with = |uv: [f32; 2], lightmap_uv: [f32; 2]| {
-            let mut vertices = vec![vertex(unit, [0.; 4]); 3];
+        let with = |uv: [f32; 2], uv1: [f32; 2]| {
+            let mut vertices = vec![vertex(unit); 3];
             vertices[1].uv = uv;
-            vertices[1].lightmap_uv = lightmap_uv;
+            vertices[1].uv1 = uv1;
             model(vertices)
         };
         assert!(with([-1e30, 1e30], [-1., 2.]).is_ok());
         // Finite UVs whose rectangle's extent overflows f32 collapse as an
         // infinite one does.
-        let mut spanning = vec![vertex(unit, [0.; 4]); 3];
+        let mut spanning = vec![vertex(unit); 3];
         spanning[0].uv = [-3e38, 0.];
         spanning[1].uv = [3e38, 0.];
         assert!(matches!(
             model(spanning),
             Err(SceneError::NonFiniteGeometry)
         ));
-        for (uv, lightmap_uv) in [
+        for (uv, uv1) in [
             ([f32::INFINITY, 0.], [0.; 2]),
             ([0., f32::NAN], [0.; 2]),
             ([0.; 2], [f32::NEG_INFINITY, 0.]),
             ([0.; 2], [0., f32::NAN]),
         ] {
-            assert!(matches!(
-                with(uv, lightmap_uv),
-                Err(SceneError::NonFiniteGeometry)
-            ));
+            assert!(matches!(with(uv, uv1), Err(SceneError::NonFiniteGeometry)));
         }
-        // `count` distinct chart bounds, offset by `first` so that no two
-        // meshes name the same one.
-        let charts = |first: usize, count: usize| {
-            (0..count.div_ceil(3) * 3)
-                .map(|index| {
-                    let chart = first + index.min(count - 1);
-                    vertex(unit, [chart as f32, 0., 1., 1.])
-                })
-                .collect::<Vec<_>>()
-        };
-        assert!(model(charts(0, 1 << 16)).is_ok());
-        assert!(matches!(
-            model(charts(0, (1 << 16) + 1)),
-            Err(SceneError::TooManyLightmapCharts { mesh: 0 })
-        ));
-        assert!(meshes(vec![charts(0, 40_000), charts(40_000, 40_000)]).is_ok());
-        assert!(matches!(
-            meshes(vec![charts(0, 3), charts(3, (1 << 16) + 1)]),
-            Err(SceneError::TooManyLightmapCharts { mesh: 1 })
-        ));
     }
 
     // The packed vertex does not grow for a second UV set: a mesh keeps
     // one only where a vertex's `uv1` is not zero, as a stream after its
     // geometry (its rectangle, then a word a vertex), which its record's
-    // thirteenth word names. Plausible defects: every mesh paying for the
+    // twelfth word names. Plausible defects: every mesh paying for the
     // stream, the record naming it wrongly, or the set packed across the
     // first set's rectangle. Oracle, by hand: `uv1` (2, 10), (4, 10) and
     // (2, 30) span the rectangle from (2, 10) over (2, 20), so they pack
@@ -513,7 +455,6 @@ mod tests {
                     uv: [x * 7., y * 9.],
                     uv1,
                     color: [1.; 4],
-                    lightmap_bounds: [0., 0., 1., 1.],
                     ..bytemuck::Zeroable::zeroed()
                 })
                 .collect(),
@@ -533,13 +474,13 @@ mod tests {
         };
         let plain = words([[0.; 2]; 3]);
         let second = words([[2., 10.], [4., 10.], [2., 30.]]);
-        // Its record's thirteenth word: none, and where the stream starts.
-        assert_eq!(plain[12], 0);
+        // Its record's twelfth word: none, and where the stream starts.
+        assert_eq!(plain[11], 0);
         assert_eq!(second.len(), plain.len() + 4 + 3);
         let stream = second.len() - 7;
-        assert_eq!(second[12] as usize, stream);
-        assert_eq!(second[..12], plain[..12]);
-        assert_eq!(second[13..stream], plain[13..]);
+        assert_eq!(second[11] as usize, stream);
+        assert_eq!(second[..11], plain[..11]);
+        assert_eq!(second[12..stream], plain[12..]);
         let rectangle: &[f32] = bytemuck::cast_slice(&second[stream..stream + 4]);
         assert_eq!(rectangle, [2., 10., 2., 20.]);
         assert_eq!(second[stream + 4..], [0, 0xffff, 0xffff << 16]);

@@ -7,12 +7,10 @@
 //! the backs of single-sided walls keep the sky out of a room seen from
 //! within and an inside-out box's light in; a back face moves a probe only
 //! from within Wicked's reach, and as far as Wicked's does; the probes
-//! record the share of their rays that reach the sky; a material that does
-//! not emit
-//! into GI gives the probes none of its own light, yet blocks their rays and
-//! reflects a lamp's light; its share fades over the spacing past its
-//! extent; the one determination puts it below charts and above ambient
-//! cubes, and in place of the frame's ambient; the probes continue across
+//! record the share of their rays that reach the sky. A material that does
+//! not emit into GI still blocks probe rays and reflects a lamp's light.
+//! Dynamic GI replaces frame ambient inside the volume and fades back to
+//! ambient over one probe spacing beyond it. The probes continue across
 //! renderer resets, abandoned frames and render origin moves, light probe
 //! captures as the last submitted frame left them, and restart for another
 //! lattice or scene or after a frame that did not run them, while an origin
@@ -24,8 +22,7 @@ use crate::settings::{self, DynamicGiQuality, Settings};
 use crate::shading::gbuffer;
 use crate::{
     Backdrop, Camera, DynamicGiVolume, EnvironmentId, FrameInput, HemisphereLight, InstanceState,
-    IrradianceCell, IrradianceVolume, IrradianceVolumeRole, Mobility, PreparedIrradianceRegion,
-    Scene, test_support,
+    Mobility, Scene, test_support,
 };
 use glam::{Mat4, Vec3};
 
@@ -294,20 +291,6 @@ fn light_of(light:VolumeLight)->vec4<f32> {
 }
 fn sky_of(light:VolumeLight)->vec4<f32> {
  return vec4(light.sky_visibility,light.share,0.,0.);
-}
-fn indirect_of(position:vec3<f32>,moving:bool,lightmapped:bool)->vec4<f32> {
- var s:Surface;
- s.position=position;
- s.normal=vec3(0.,1.,0.);
- s.view=s.normal;
- s.moving=moving;
- s.baked=lightmapped;
- s.front=true;
- for (var face=0u;face<6u;face++) {
-  s.baked_irradiance[face]=vec4(.25);
- }
- let indirect=surface_indirect_diffuse(s,s.normal,false,false);
- return select(vec4(indirect.baked,0.),indirect.dynamic_gi,indirect.dynamic_gi.a>0.);
 }
 "#;
 
@@ -2451,103 +2434,6 @@ fn the_volumes_share_fades_over_the_spacing_past_its_extent() {
     }
 }
 
-/// `surface_indirect_diffuse` of a surface at `position` facing +Y: moving
-/// with an ambient cube of 0.25 or static and, where `lightmapped`, of a
-/// lightmapped material, as the last frame's camera group 0 shades it.
-fn indirect(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    renderer: &TestRenderer,
-    surfaces: &[(Vec3, bool, bool)],
-) -> Vec<[f32; 4]> {
-    surfaces
-        .iter()
-        .flat_map(|&(position, moving, lightmapped)| {
-            let expression =
-                format!("indirect_of(queries[id.x].position.xyz,{moving},{lightmapped})");
-            observe(
-                device,
-                queue,
-                renderer,
-                &[(position, Vec3::Y, Vec3::Y)],
-                &expression,
-            )
-        })
-        .collect()
-}
-
-// The one determination: a lightmapped receiver keeps its bake and takes
-// nothing of the volume while baked lighting is on; a moving one takes the
-// volume over its ambient cube where the volume lights it, and its cube
-// beyond; a static receiver with no chart takes the volume whether or not
-// baked lighting is on. A floor below the receivers gives the probes about
-// them a surface, as a static receiver's own surface gives its probes.
-#[test]
-fn the_volume_lights_receivers_below_charts_and_above_ambient_cubes() {
-    let Some((device, queue)) = test_support::device() else {
-        return;
-    };
-    let mut scene = Scene::new(&device, &queue);
-    let environment = uniform_environment(&device, &queue, &mut scene, [0.5; 3]);
-    // Its top at y = -1.5, half a metre below the probes at y = -1.
-    add_cube(
-        &device,
-        &queue,
-        &mut scene,
-        Mat4::from_translation(Vec3::new(0., -2., 0.)) * Mat4::from_scale(Vec3::new(20., 1., 20.)),
-        Mobility::Static,
-        |material| {
-            material.base = [0.5, 0.5, 0.5, 1.];
-            material.metallic = 0.;
-        },
-    );
-    scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
-    let settings = settings(DynamicGiQuality::High);
-    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
-    let inside = Vec3::new(0.3, -0.7, 1.1);
-    let beyond = Vec3::new(0., 0., 6.);
-    for baked_lighting in [true, false] {
-        let mut input = input(Vec3::new(0., 0., 8.));
-        input.environment = crate::FrameEnvironment::Map(environment);
-        input.baked_lighting = baked_lighting;
-        render(
-            &device,
-            &queue,
-            &mut renderer,
-            &mut scene,
-            &input,
-            &settings,
-            1,
-        );
-        let answers = indirect(
-            &device,
-            &queue,
-            &renderer,
-            &[
-                (inside, false, true),
-                (inside, true, false),
-                (beyond, true, false),
-                (inside, false, false),
-            ],
-        );
-        let [charted, moving, moving_beyond, unbaked] = answers.try_into().unwrap();
-        // a: the volume's share; rgb: the volume's irradiance where it has a
-        // share, else the bake or cube. With baked lighting off nothing is
-        // charted, and the volume lights the lightmapped receiver too.
-        let charted_share = if baked_lighting { 0. } else { 1. };
-        assert_eq!(charted[3], charted_share, "{baked_lighting}: {charted:?}");
-        assert_eq!(moving[3], 1., "{baked_lighting}: {moving:?}");
-        assert!(close(moving[0], 0.5, 0.005), "{moving:?}");
-        assert_eq!(moving_beyond[3], 0., "{moving_beyond:?}");
-        let cube = if baked_lighting { 0.25 } else { 0. };
-        assert!(
-            close(moving_beyond[0], cube, 1e-6),
-            "{baked_lighting}: {moving_beyond:?}"
-        );
-        assert_eq!(unbaked[3], 1., "{baked_lighting}: {unbaked:?}");
-    }
-}
-
 // Inside a closed room whose black walls emit, a white receiver takes its
 // diffuse light from the volume in place of the frame's ambient: the
 // hemisphere fill, which the walls hide, changes nothing of it; without the
@@ -4092,92 +3978,6 @@ fn two_renderers_given_the_same_frames_hold_the_same_probes_tracing_in_hardware(
         ..settings(DynamicGiQuality::Low)
     };
     two_renderers_hold_the_same_probes((&device, &queue), &settings);
-}
-
-#[test]
-fn irradiance_volume_edits_wake_a_converged_dynamic_gi_volume() {
-    let Some((device, queue)) = test_support::device() else {
-        return;
-    };
-    let gpu = (&device, &queue);
-    let (mut scene, input, _) = floor_scene(&device, &queue);
-    let volume = IrradianceVolume {
-        origin: Vec3::new(-4., -4., -4.),
-        cell_size: Vec3::splat(2.),
-        cells: [4, 4, 4],
-        role: IrradianceVolumeRole::Baseline,
-        step: 0.,
-    };
-    scene
-        .set_irradiance_volume(&device, &queue, Some(volume))
-        .unwrap();
-    let settings = settings(DynamicGiQuality::High);
-    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
-    let settled = render_until_paused(gpu, &mut renderer, &mut scene, &input, &settings, 400);
-    assert!(settled.is_some(), "volume never converged initially");
-
-    // Re-installing the exact same volume must keep it paused.
-    scene
-        .set_irradiance_volume(&device, &queue, Some(volume))
-        .unwrap();
-    render(
-        &device,
-        &queue,
-        &mut renderer,
-        &mut scene,
-        &input,
-        &settings,
-        1,
-    );
-    assert!(
-        renderer.test_dynamic_gi().test_paused(&device, &queue, 0),
-        "no-op set_irradiance_volume should not wake converged DDGI"
-    );
-
-    // Changing step in place wakes DDGI.
-    let stepped = IrradianceVolume {
-        step: 0.5,
-        ..volume
-    };
-    scene
-        .set_irradiance_volume(&device, &queue, Some(stepped))
-        .unwrap();
-    render(
-        &device,
-        &queue,
-        &mut renderer,
-        &mut scene,
-        &input,
-        &settings,
-        1,
-    );
-    assert!(
-        !renderer.test_dynamic_gi().test_paused(&device, &queue, 0),
-        "step change must wake converged DDGI"
-    );
-    assert!(
-        render_until_paused(gpu, &mut renderer, &mut scene, &input, &settings, 400).is_some(),
-        "did not re-converge after step change"
-    );
-
-    // Writing irradiance cells wakes DDGI.
-    let region =
-        PreparedIrradianceRegion::new(stepped.origin, [1, 1, 1], &[IrradianceCell::default()])
-            .unwrap();
-    scene.write_irradiance_cells(&queue, &region).unwrap();
-    render(
-        &device,
-        &queue,
-        &mut renderer,
-        &mut scene,
-        &input,
-        &settings,
-        1,
-    );
-    assert!(
-        !renderer.test_dynamic_gi().test_paused(&device, &queue, 0),
-        "write_irradiance_cells must wake converged DDGI"
-    );
 }
 
 // A lit room whose floor (y = 0.0) and ceiling (y = 2.25) lie bit-exact on

@@ -1,8 +1,8 @@
 //! The scene's packed vertex (the architecture's Vertex encoding): how the ray
-//! source keeps a game's `asset::Vertex` in eight words. This module encodes;
+//! source keeps a game's `asset::Vertex` in seven words. This module encodes;
 //! `packed_vertex.wgsl`, its twin, decodes.
 //!
-//! The UVs, colour and lightmap UV follow Godot b130438's attribute
+//! The UVs and colour follow Godot b130438's attribute
 //! compression (`servers/rendering/rendering_server.cpp`, `_surface_set_data`
 //! under `ARRAY_FLAG_COMPRESS_ATTRIBUTES`; MIT, see LICENSE-godot.txt), with
 //! these departures: positions stay `f32`; every value rounds to the nearest
@@ -35,15 +35,12 @@ pub(crate) struct PackedVertex {
     /// (bits 30-31).
     pub frame: u32,
     /// Its third kept component (bits 0-14) and the bitangent's handedness
-    /// (bit 15, set for +1), and the lightmap chart's index in its mesh's
-    /// table (high half).
-    pub frame_chart: u32,
+    /// (bit 15, set for +1).
+    pub frame_handed: u32,
     /// The UV across its mesh's rectangle (`UvRect`), as two unorm16s.
     pub uv: u32,
     /// RGBA8: the colour sRGB-encoded, the alpha linear.
     pub color: u32,
-    /// The lightmap UV, as two unorm16s; (0, 0) is unassigned.
-    pub lightmap_uv: u32,
 }
 
 /// The rectangle a mesh's UVs span, which its packed UVs are fractions of:
@@ -153,7 +150,7 @@ fn quantize_frame(normal: DVec3, tangent: DVec3, match_tangent: bool) -> (usize,
     (largest, best.0, best.1)
 }
 
-/// The `frame` and `frame_chart` words (`chart` aside) of a vertex's frame:
+/// The `frame` and `frame_handed` words of a vertex's frame:
 /// the unit quaternion of the rotation whose columns are its tangent, its
 /// bitangent, the normal × tangent, and its normal (Filament's tangent
 /// frame), its largest component made positive and left out, the three
@@ -197,34 +194,21 @@ pub(crate) fn pack_uv(uv: [f32; 2], rect: &UvRect) -> u32 {
     ))
 }
 
-/// `uv` packed as the shader's 16-bit unorm irradiance-atlas coordinate
-/// (`baked_lighting.wgsl` `BAKED_ATLAS`): `0` where either component is
-/// negative or both round to zero (unassigned).
-pub(crate) fn pack_lightmap_uv(uv: [f32; 2]) -> u32 {
-    let lightmap = Vec2::from_array(uv);
-    if lightmap.cmplt(Vec2::ZERO).any() {
-        0
-    } else {
-        unorm16_pair(lightmap.as_dvec2())
-    }
-}
-
 /// `vertex`, whose normal is finite and not zero, packed with its UV across
-/// `uv` and its lightmap chart `chart` in its mesh's table.
-pub(crate) fn pack(vertex: &Vertex, uv: &UvRect, chart: u16) -> PackedVertex {
-    let (frame, handed) = frame(vertex);
+/// `uv`.
+pub(crate) fn pack(vertex: &Vertex, uv: &UvRect) -> PackedVertex {
+    let (frame, frame_handed) = frame(vertex);
     let [r, g, b, a] = vertex.color.map(|channel| channel.clamp(0., 1.));
     let srgb = |value: f32| f64::from(super::srgb::from_linear(value));
     PackedVertex {
         position: vertex.position,
         frame,
-        frame_chart: handed | u32::from(chart) << 16,
+        frame_handed,
         uv: pack_uv(vertex.uv, uv),
         color: unorm(srgb(r), 255.)
             | unorm(srgb(g), 255.) << 8
             | unorm(srgb(b), 255.) << 16
             | unorm(f64::from(a), 255.) << 24,
-        lightmap_uv: pack_lightmap_uv(vertex.lightmap_uv),
     }
 }
 
@@ -238,15 +222,11 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
         ("PACKED_VERTEX_POSITION", offset_of!(PackedVertex, position)),
         ("PACKED_VERTEX_FRAME", offset_of!(PackedVertex, frame)),
         (
-            "PACKED_VERTEX_FRAME_CHART",
-            offset_of!(PackedVertex, frame_chart),
+            "PACKED_VERTEX_FRAME_HANDED",
+            offset_of!(PackedVertex, frame_handed),
         ),
         ("PACKED_VERTEX_UV", offset_of!(PackedVertex, uv)),
         ("PACKED_VERTEX_COLOR", offset_of!(PackedVertex, color)),
-        (
-            "PACKED_VERTEX_LIGHTMAP_UV",
-            offset_of!(PackedVertex, lightmap_uv),
-        ),
     ]
     .into_iter()
     .map(|(name, bytes)| {

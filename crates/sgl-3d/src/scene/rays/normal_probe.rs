@@ -145,9 +145,7 @@ struct FixtureVertex {
  @location(1) normal:vec3<f32>,
  @location(2) uv:vec2<f32>,
  @location(3) color:vec4<f32>,
- @location(4) lightmap_uv:vec2<f32>,
- @location(5) lightmap_bounds:vec4<f32>,
- @location(6) tangent:vec4<f32>,
+ @location(4) tangent:vec4<f32>,
 }
 @fragment fn fixture_fs(i:Fragment,@builtin(front_facing) raster_front:bool)->@location(0) vec4<f32> {
  let front=fixture_front(raster_front);
@@ -162,20 +160,9 @@ struct FixtureVertex {
             .into(),
         ),
     });
-    // The fixture reads every field from a vertex buffer, unlike the
-    // renderer's passes (`shading::vertex::VERTEX_LAYOUT`).
-    const FIXTURE_LAYOUT: shading::vertex::VertexLayout = shading::vertex::vertex_layout!(
-        Vertex,
-        [
-            position,
-            normal,
-            uv,
-            color,
-            lightmap_uv,
-            lightmap_bounds,
-            tangent,
-        ]
-    );
+    // The fixture reads a vertex buffer directly. The renderer pulls packed vertices.
+    const FIXTURE_LAYOUT: shading::vertex::VertexLayout =
+        shading::vertex::vertex_layout!(Vertex, [position, normal, uv, color, tangent]);
     let raster = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("normal probe raster"),
         layout: None,

@@ -30,7 +30,6 @@ pub use content::identity::{
     SpriteImageId,
 };
 pub use content::instance::{InstanceState, Mobility};
-pub use content::irradiance_volume::{IrradianceCell, IrradianceVolume, IrradianceVolumeRole};
 pub use content::light::{Light, LightCookie, LightShape};
 pub use content::lighting::{
     AmbientFloor, Backdrop, DirectionalLight, DirectionalShadow, EnvironmentLight,
@@ -46,7 +45,6 @@ pub use content::shader::{MaterialShader, ShaderSource};
 pub use content::transient::FogVolume;
 pub use content::{
     animation, asset, baked_specular_probe, deformation, environment, geometry, spring_bones,
-    static_lighting,
 };
 pub use frame_input::{
     AgxLook, AutoExposure, BloomParameters, Camera, ColorGrading, ColorGradingGlobal,
@@ -63,7 +61,6 @@ pub use renderer::{
     Compilation, CompileError, CompileJob, PlanarReflectionStats, Renderer, View, ViewError,
     ViewFrame, ViewOutput,
 };
-pub use scene::irradiance_volume::PreparedIrradianceRegion;
 pub use scene::rays::acceleration::RayTracingStats;
 pub use scene::{PreparedModel, PreparedModelOptions, RayData, Scene, SceneError, SceneOptions};
 pub use settings::ToneMapping;

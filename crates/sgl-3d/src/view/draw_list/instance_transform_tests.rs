@@ -61,8 +61,6 @@ fn scaled_and_mirrored_instances_preserve_normals_and_material_sides() {
                     .map(|(x, y)| Vertex {
                         uv1: [0.0; 2],
                         tangent: [0.0; 4],
-                        lightmap_uv: [0.; 2],
-                        lightmap_bounds: [0., 0., 1., 1.],
                         position: [x, y, 0.2 * x],
                         normal: Vec3::new(-0.2, 0., 1.).normalize().to_array(),
                         uv: [0.; 2],
@@ -170,7 +168,7 @@ fn scaled_and_mirrored_instances_preserve_normals_and_material_sides() {
                             shadow: None,
                             ..Default::default()
                         });
-                        input.baked_lighting = false;
+
                         input.atmosphere = false;
                         let prepared = renderer.prepare_test_frame(
                             &device,

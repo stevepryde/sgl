@@ -236,7 +236,7 @@ impl SharedTargets {
             anisotropy_stand_in,
             layout: gbuffer::GBufferTargets::default(),
             f0: gbuffer_target(
-                "stable material F0, lit and baked-light flags and material occlusion",
+                "stable material F0, lit flag and material occlusion",
                 gbuffer::F0,
             ),
             motion: gbuffer_target("stable rigid motion", gbuffer::MOTION),

@@ -37,7 +37,6 @@ pub(crate) static DEFERRED_GI: shading::Module = shading::Module {
     deps: &[
         &shading::UNIFORMS,
         &shading::DYNAMIC_GI_SAMPLE,
-        &shading::IRRADIANCE_VOLUME,
         &shading::ENVIRONMENT,
         &shading::GBUFFER,
         &shading::SPECULAR_LOBES,
@@ -143,14 +142,12 @@ pub(crate) struct Inputs<'a> {
 }
 
 /// What completion's deferred dynamic GI light reads beside its own group:
-/// lit group 0's frame uniform, dynamic GI probes, irradiance volume and baked
-/// sampler.
+/// lit group 0's frame uniform, dynamic GI probes and linear sampler.
 #[derive(Clone, Copy)]
 pub(crate) struct DeferredGi<'a> {
     pub frame: &'a wgpu::Buffer,
     pub probes: &'a wgpu::TextureView,
     pub sampler: &'a wgpu::Sampler,
-    pub irradiance_volume: &'a wgpu::TextureView,
 }
 
 /// Source completion's camera; matches `SourceCamera` in source.wgsl.
@@ -228,9 +225,6 @@ pub(crate) struct Variant {
     /// Completion keeps the deferred light for diagnostics
     /// (`Effective::capture_dynamic_gi_light`), where it defers it.
     pub capture_light: bool,
-    /// Whether baked lighting (including the baseline irradiance volume) is
-    /// enabled in deferred GI (`DisabledLayers::baked_lighting` clear).
-    pub baked_lighting: bool,
 }
 
 /// Source completion compiled for one variant, with its groups.
@@ -261,10 +255,7 @@ fn variant_constants(variant: Variant) -> Vec<(&'static str, f64)> {
     let mut constants = vec![("application_environment_enabled", flag(variant.environment))];
     // The deferred light's provider alone declares these.
     if variant.deferred_gi {
-        constants.extend([
-            ("source_gi_light_enabled", flag(variant.capture_light)),
-            ("baked_lighting_enabled", flag(variant.baked_lighting)),
-        ]);
+        constants.push(("source_gi_light_enabled", flag(variant.capture_light)));
     }
     constants
 }
@@ -641,7 +632,6 @@ impl ReflectionSource {
                     (1, texture(gi.probes)),
                     (2, wgpu::BindingResource::Sampler(gi.sampler)),
                     (3, texture(&self.deferred_light)),
-                    (4, texture(gi.irradiance_volume)),
                 ],
             )
         });

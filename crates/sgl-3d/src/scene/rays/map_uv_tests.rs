@@ -23,7 +23,6 @@ fn square(second: ([f32; 2], [f32; 2])) -> CpuMesh {
                 uv1: [0, 1]
                     .map(|axis| second.0[axis] + share[axis] * (second.1[axis] - second.0[axis])),
                 color: [1.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
                 ..bytemuck::Zeroable::zeroed()
             }
         })

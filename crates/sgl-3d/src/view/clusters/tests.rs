@@ -67,7 +67,6 @@ fn random_light(random: &mut Random, center: Vec3, extent: Vec3) -> Light {
         color: [1.; 3],
         intensity: 1.,
         range: random.range(0.3, 30.),
-        baked: random.unit() < 0.3,
         specular: 1.,
         casts_shadow: false,
         ..Default::default()
@@ -262,18 +261,17 @@ fn look_up(
     camera: &Camera,
     clusters: &wgpu::Buffer,
     samples: &[(Vec3, [f32; 2])],
-) -> Vec<[u32; 4]> {
+) -> Vec<[u32; 3]> {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("cluster lookup"),
         source: wgpu::ShaderSource::Wgsl(
             format!(
                 r#"{}
 @group(0) @binding(3) var<storage,read> samples:array<vec4<f32>>;
-@group(0) @binding(4) var<storage,read_write> ranges:array<vec4<u32>>;
+@group(0) @binding(4) var<storage,read_write> ranges:array<ClusterRange>;
 @compute @workgroup_size(64) fn observe(@builtin(global_invocation_id) id:vec3<u32>) {{
  if id.x<arrayLength(&ranges) {{
-  let range=cluster_range(samples[id.x*2u].xyz,samples[id.x*2u+1u].xy);
-  ranges[id.x]=vec4(range.first,range.live,range.baked,range.decals);
+  ranges[id.x]=cluster_range(samples[id.x*2u].xyz,samples[id.x*2u+1u].xy);
  }}
 }}
 "#,
@@ -308,7 +306,7 @@ fn look_up(
     );
     let ranges = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: (samples.len() * 16) as u64,
+        size: (samples.len() * std::mem::size_of::<[u32; 3]>()) as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
@@ -343,8 +341,8 @@ fn look_up(
     }
     queue.submit([encoder.finish()]);
     crate::test_support::read_words(device, queue, &ranges)
-        .chunks_exact(4)
-        .map(|range| [range[0], range[1], range[2], range[3]])
+        .chunks_exact(3)
+        .map(|range| [range[0], range[1], range[2]])
         .collect()
 }
 
@@ -600,27 +598,19 @@ fn judge_samples(
     let data = &words[GRID_WORDS..];
     let (mut reached, mut covered) = (0, 0);
     let mut listed = Vec::with_capacity(samples.len());
-    // Each sample's listed lights (marked live or baked) and decals, by
-    // index in the scene, cleared after it.
-    let mut light_marks = vec![0u8; ids.iter().map(|id| id.index() + 1).max().unwrap_or(0)];
+    // Mark each sample's listed lights and decals by scene index, then clear them.
+    let mut light_marks = vec![false; ids.iter().map(|id| id.index() + 1).max().unwrap_or(0)];
     let mut decal_marks = vec![false; decal_ids.iter().map(|id| id.index() + 1).max().unwrap_or(0)];
-    for ((point, pixel), [first, live, baked, decal_count]) in samples.iter().zip(ranges) {
+    for ((point, pixel), [first, light_count, decal_count]) in samples.iter().zip(ranges) {
         let first = first as usize;
-        let live_end = first + live as usize;
-        let baked_end = live_end + baked as usize;
-        let decals_end = baked_end + decal_count as usize;
-        let mark = |marks: &mut [u8], at: usize, value: u8| {
-            if let Some(mark) = marks.get_mut(data[at] as usize) {
-                *mark |= value;
+        let lights_end = first + light_count as usize;
+        let decals_end = lights_end + decal_count as usize;
+        for &item in &data[first..lights_end] {
+            if let Some(mark) = light_marks.get_mut(item as usize) {
+                *mark = true;
             }
-        };
-        for at in first..live_end {
-            mark(&mut light_marks, at, 1);
         }
-        for at in live_end..baked_end {
-            mark(&mut light_marks, at, 2);
-        }
-        for &decal in &data[baked_end..decals_end] {
+        for &decal in &data[lights_end..decals_end] {
             if let Some(mark) = decal_marks.get_mut(decal as usize) {
                 *mark = true;
             }
@@ -628,7 +618,7 @@ fn judge_samples(
         let outside = beyond.filter(|bounds| point.clamp(bounds.min, bounds.max) != *point);
         let mut sample_lights = Vec::new();
         for (index, (light, id)) in lights.iter().zip(&ids).enumerate() {
-            let found = light_marks[id.index()] & if light.baked { 2 } else { 1 } != 0;
+            let found = light_marks[id.index()];
             if found {
                 sample_lights.push(index);
             }
@@ -638,9 +628,8 @@ fn judge_samples(
             reached += 1;
             assert!(
                 found,
-                "{}: {light:?} reaches {point} (pixel {pixel:?}) but is not in its cluster's {} lights",
+                "{}: {light:?} reaches {point} (pixel {pixel:?}) but is not in its cluster's lights",
                 camera.label,
-                if light.baked { "baked" } else { "live" },
             );
         }
         let mut sample_decals = Vec::new();
@@ -660,12 +649,12 @@ fn judge_samples(
                 camera.label,
             );
         }
-        for &item in &data[first..baked_end] {
+        for &item in &data[first..lights_end] {
             if let Some(mark) = light_marks.get_mut(item as usize) {
-                *mark = 0;
+                *mark = false;
             }
         }
-        for &decal in &data[baked_end..decals_end] {
+        for &decal in &data[lights_end..decals_end] {
             if let Some(mark) = decal_marks.get_mut(decal as usize) {
                 *mark = false;
             }
@@ -805,7 +794,6 @@ fn every_light_and_decal_reaching_a_point_is_in_its_tile() {
                 color: [1.; 3],
                 intensity: 1.,
                 range: random.range(8., 25.),
-                baked: station % 3 != 0,
                 specular: 1.,
                 casts_shadow: false,
                 ..Default::default()
@@ -820,7 +808,6 @@ fn every_light_and_decal_reaching_a_point_is_in_its_tile() {
         color: [1.; 3],
         intensity: 1.,
         range: 9.,
-        baked: false,
         specular: 1.,
         casts_shadow: true,
         ..Default::default()
@@ -1004,7 +991,6 @@ fn light(position: Vec3, shape: LightShape, range: f32) -> Light {
         color: [1.; 3],
         intensity: 1.,
         range,
-        baked: false,
         specular: 1.,
         casts_shadow: false,
         ..Default::default()
@@ -1192,27 +1178,25 @@ fn a_tile_without_room_takes_every_candidate() {
     );
 }
 
-// A cluster past CLUSTER_MOST_ITEMS keeps its first items, live lights
-// before baked lights before decals, as the shader's cluster_range reads
-// no more; the next cluster's list is unchanged.
+// A cluster past CLUSTER_MOST_ITEMS keeps its first items, lights
+// before decals. The next cluster's list is unchanged.
 #[test]
-fn a_full_cluster_keeps_its_live_lights_then_its_baked_lights() {
+fn a_full_cluster_keeps_its_lights_then_the_decals_that_fit() {
     let most = CLUSTER_MOST_ITEMS as u32;
     let mut pairs: Vec<(u32, u32)> = (0..most - 2).map(|light| (0, light)).collect();
     pairs.push((1, 7));
-    pairs.extend((0..3).map(|light| (0, (most + light) | BAKED)));
-    pairs.extend((0..2).map(|decal| (0, decal | DECAL)));
+    pairs.extend((11..14).map(|decal| (0, decal | DECAL)));
     pairs.push((1, 9 | DECAL));
     let (mut cursor, mut words) = (Vec::new(), Vec::new());
     pack(2, &pairs, &mut cursor, &mut words);
     let data = &words[GRID_WORDS..];
     let header = |cluster: usize| &data[cluster * CLUSTER_HEADER_WORDS..][..CLUSTER_HEADER_WORDS];
-    assert_eq!(header(0)[1..], [most - 2, 2, 0]);
-    assert_eq!(header(1)[1..], [1, 0, 1]);
+    assert_eq!(header(0)[1..], [most - 2, 2]);
+    assert_eq!(header(1)[1..], [1, 1]);
     let first = header(0)[0] as usize;
-    let live: Vec<u32> = (0..most - 2).collect();
-    assert_eq!(data[first..first + live.len()], live);
-    assert_eq!(data[first + live.len()..][..2], [most, most + 1]);
+    let lights: Vec<u32> = (0..most - 2).collect();
+    assert_eq!(data[first..first + lights.len()], lights);
+    assert_eq!(data[first + lights.len()..][..2], [11, 12]);
     let next = header(1)[0] as usize;
     assert_eq!(next, first + CLUSTER_MOST_ITEMS);
     assert_eq!(data[next..], [7, 9]);

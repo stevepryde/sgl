@@ -42,12 +42,11 @@ fn material_shaded_vertex(object:u32,rest:MaterialVertex,previous:bool)->Materia
  return shaded;
 }
 // The fragment of vertex `rest` of the instance whose object record is at
-// index `object`, with its lightmap UV and its chart's word in the scene
-// source. Motion is
+// index `object`, with its second UV set. Motion is
 // measured from `previous_position` at the instance's previous pose, where
 // the pipeline writes motion as the material's vertex function places it
 // at the last submitted frame, with this frame's normal and tangent.
-fn vertex(object:u32,rest:MaterialVertex,uv1:vec2<f32>,lightmap_uv:vec2<f32>,lightmap_chart:u32,previous_position:vec3<f32>)->Fragment {
+fn vertex(object:u32,rest:MaterialVertex,uv1:vec2<f32>,previous_position:vec3<f32>)->Fragment {
  var o:Fragment;
  let model=objects[object].model;
  let v=material_shaded_vertex(object,rest,false);
@@ -61,8 +60,6 @@ fn vertex(object:u32,rest:MaterialVertex,uv1:vec2<f32>,lightmap_uv:vec2<f32>,lig
  o.uv1=uv1;
  o.color=v.color;
  fragment_set_shader_inputs(&o,v.custom,material_instance(object,false));
- o.lightmap_uv=lightmap_uv;
- o.lightmap_chart=lightmap_chart;
  let current=view.stable_view_projection*p;
  o.current_clip=current.xyw;
  var previous=rest;

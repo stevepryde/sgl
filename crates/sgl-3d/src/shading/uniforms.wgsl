@@ -94,8 +94,6 @@ struct Frame {
  reflection_yaw:f32,
  reflection_intensity:f32,
  elapsed_seconds:f32,
- // Multiplies the irradiance atlas (scene::static_lighting).
- fixed_irradiance_scale:f32,
  visibility_mask:u32,
  flags:u32,
  shadow_cascade_count:u32,
@@ -108,22 +106,13 @@ struct Frame {
  animation_phase:f32,
  // Multiplies shadow filter blur radius and PCSS penumbra width (FrameInput::shadow_softness).
  shadow_softness:f32,
- // The lightmap's chart transform: chart UV = material UV * xy + zw.
- lightmap_chart:vec4<f32>,
  // With FRAME_DYNAMIC_GI, the scene's dynamic GI cascades (dynamic_gi.wgsl),
  // finest first, and how many of them the frame holds.
  dynamic_gi_cascades:array<DdgiCascade,DDGI_MAX_CASCADES>,
  dynamic_gi_cascade_count:u32,
- // With FRAME_IRRADIANCE_VOLUME, the scene's irradiance volume
- // (irradiance_volume.wgsl): its first cell's least corner, plateau stepping
- // factor (0..=1), the size of its cells and their count along each axis.
- irradiance_volume_origin:vec3<f32>,
- irradiance_volume_step:f32,
- irradiance_volume_cell_size:vec3<f32>,
  // With FRAME_AMBIENT_FLOOR, residual share (0..=1) retained at and beyond
  // ambient_floor_far.
  ambient_floor_far_scale:f32,
- irradiance_volume_cells:vec3<u32>,
  // The last submitted frame's elapsed_seconds and animation_phase, which a
  // material's vertex function evaluates the motion it writes at
  // (material_shader.wgsl); this frame's after history restarts.
@@ -152,28 +141,18 @@ struct Frame {
 // The frame has a fog volume to sample (its volumetric fog or its sky's
 // aerial perspective ran): draws fog themselves from it.
 const FRAME_FOG:u32=1u;
-const FRAME_BAKED_LIGHTING:u32=2u;
-// An irradiance atlas is installed (Scene::set_static_irradiance_atlas).
-const FRAME_IRRADIANCE_ATLAS:u32=4u;
 const FRAME_BACKDROP_COLOR:u32=8u;
 // The camera's shadows take one hardware 2x2 tap (the Low shadow quality).
 const FRAME_HARDWARE_SHADOW_FILTER:u32=32u;
 // The dynamic GI cascades light the frame: the scene holds one at least and
 // Settings::dynamic_gi runs them, and group 0 binds their probes.
 const FRAME_DYNAMIC_GI:u32=64u;
-// The irradiance volume lights the frame: the scene holds one and baked
-// lighting is on, and group 0 binds its cells.
-const FRAME_IRRADIANCE_VOLUME:u32=128u;
 // The backdrop is the procedural sky (FrameEnvironment::Sky): the sky-view
 // table, which unlit group 0's backdrop_map holds, and the lights' discs.
 const FRAME_BACKDROP_SKY:u32=256u;
 // The camera's shadows take the frame-independent soft (PCSS) filter
 // (Settings::soft_shadows).
 const FRAME_SOFT_SHADOW_FILTER:u32=512u;
-// The irradiance volume sits beneath dynamic GI cascades
-// (IrradianceVolumeRole::Baseline), gating directional sunlight and escaped
-// DDGI probe rays by sky visibility.
-const FRAME_IRRADIANCE_VOLUME_BASELINE:u32=1024u;
 // The viewer-distance-attenuated ambient floor for sky-occluded interiors is
 // active (FrameInput::ambient_floor).
 const FRAME_AMBIENT_FLOOR:u32=2048u;
@@ -182,7 +161,6 @@ const FRAME_AMBIENT_FLOOR:u32=2048u;
 struct Object {
  model:mat4x4<f32>,
  previous_model:mat4x4<f32>,
- baked_irradiance:array<vec4<f32>,6>,
  flags:u32,
  // A deforming instance's vertices in the scene source (deformation.wgsl):
  // its positions this frame and in the last submitted frame, and its

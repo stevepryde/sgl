@@ -489,7 +489,6 @@ fn source_variant(effective: &Effective) -> source::Variant {
         composition: effective.trace.is_some(),
         deferred_gi: effective.deferred_gi,
         capture_light: effective.capture_dynamic_gi_light,
-        baked_lighting: effective.deferred_gi && effective.layers.baked_lighting,
     }
 }
 
@@ -526,8 +525,7 @@ fn deferred_gi<'p>(
     Some(source::DeferredGi {
         frame: &bindings.frame,
         probes,
-        sampler: &scene.static_lighting.sampler,
-        irradiance_volume: scene.irradiance_cells.view(),
+        sampler: &scene.gi_sampler,
     })
 }
 

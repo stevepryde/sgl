@@ -147,9 +147,6 @@ pub struct FrameInput {
     /// lobe takes `reflection_environment`.
     pub diffuse_environment: EnvironmentLight,
     pub backdrop: Backdrop,
-    /// Baked (fixed) lighting: lightmaps, irradiance atlases, instances'
-    /// baked irradiance and the irradiance volume.
-    pub baked_lighting: bool,
     /// The volumetric fog and mist, while `Settings::atmosphere` is on too.
     /// Off by default, as Godot's `volumetric_fog_enabled` and
     /// `fog_enabled`: a game turns it on where it wants fog or mist.
@@ -195,7 +192,7 @@ pub struct FrameInput {
 impl FrameInput {
     /// `camera` with no lights, fog medium, mist, visibility groups
     /// or environment; the environment's diffuse lighting, reflections and
-    /// backdrop unturned at intensity 1; baked lighting on and atmosphere
+    /// backdrop unturned at intensity 1; atmosphere
     /// off; a 60 Hz frame time; a fixed exposure of 0 stops and no local
     /// exposure; no HDR effect or outline; and the default bloom, lens, motion blur and colour grading, and an
     /// ambient occlusion radius of 0.5 m.
@@ -215,7 +212,6 @@ impl FrameInput {
                 yaw: 0.,
                 brightness: 1.,
             },
-            baked_lighting: true,
             atmosphere: false,
             fog: Fog::default(),
             mist: Mist::default(),

@@ -66,8 +66,6 @@ fn plane_asset(has_normal_map: bool, stretched: bool) -> Asset {
             vertices.push(Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.0; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [center + x, y, 0.],
                 normal: [0., 0., 1.],
                 uv: [if case % 2 == 0 { u } else { 1. - u }, v],

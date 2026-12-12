@@ -29,8 +29,6 @@ fn vertex(position: Vec3, normal: Vec3, alpha: f32) -> Vertex {
     Vertex {
         uv1: [0.0; 2],
         tangent: [0.; 4],
-        lightmap_bounds: [0., 0., 1., 1.],
-        lightmap_uv: [0.; 2],
         position: position.to_array(),
         normal: normal.to_array(),
         uv: [0.; 2],

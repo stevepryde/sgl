@@ -19,8 +19,6 @@ fn quad(center: Vec3, half: f32) -> CpuMesh {
             .map(|(x, y)| Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: (center + Vec3::new(x, y, 0.) * half).to_array(),
                 normal: [0., 0., 1.],
                 uv: [0.; 2],
@@ -99,7 +97,6 @@ fn the_first_directional_light_that_casts_takes_the_shadow() {
     };
     let mut input = FrameInput::new(camera);
     input.backdrop = Backdrop::Color([0.; 3]);
-    input.baked_lighting = false;
     let settings = Settings {
         antialiasing: settings::Antialiasing::Off,
         bloom: settings::Bloom::Off,
@@ -310,7 +307,6 @@ fn frame(light: DirectionalLight) -> FrameInput {
         eye: Vec3::ZERO,
     });
     input.backdrop = Backdrop::Color([0.; 3]);
-    input.baked_lighting = false;
     input.directional_lights[0] = Some(light);
     input
 }
@@ -2652,8 +2648,6 @@ fn oriented_quad(corners: [Vec3; 4], normal: Vec3) -> CpuMesh {
             .map(|position| Vertex {
                 uv1: [0.; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: position.to_array(),
                 normal: normal.to_array(),
                 uv: [0.; 2],
@@ -2706,7 +2700,6 @@ fn an_inward_facing_single_sided_caster_blocks_the_sun() {
     };
     let mut input = FrameInput::new(camera);
     input.backdrop = Backdrop::Color([0.; 3]);
-    input.baked_lighting = false;
     input.directional_lights[0] = Some(DirectionalLight {
         direction: sun_dir,
         color: [1.; 3],
@@ -2875,7 +2868,6 @@ fn coarse_cascades_do_not_self_shadow_sunlit_planes() {
 
             let mut input = FrameInput::new(camera);
             input.backdrop = Backdrop::Color([0.; 3]);
-            input.baked_lighting = false;
             input.directional_lights[0] = Some(DirectionalLight {
                 direction: sun_direction,
                 color: [1.; 3],

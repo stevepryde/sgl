@@ -152,8 +152,6 @@ fn sphere(latitude: u32, longitude: u32) -> Asset {
             vertices.push(Vertex {
                 uv1: [0.; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: p.to_array(),
                 normal: p.to_array(),
                 uv: [0.; 2],
@@ -433,8 +431,6 @@ fn a_single_sided_inward_caster_blocks_the_sun_but_not_local_lights() {
             .map(|(x, z)| Vertex {
                 uv1: [0.; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [x * half, y, z * half],
                 normal: [0., -1., 0.],
                 uv: [0.; 2],

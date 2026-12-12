@@ -35,8 +35,6 @@ fn rectangle(min: [f32; 2], max: [f32; 2], material: Material) -> Asset {
             .map(|(x, y)| Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [[min[0], max[0]][x], [min[1], max[1]][y], 0.],
                 normal: [0., 0., 1.],
                 uv: [x as f32, 1. - y as f32],

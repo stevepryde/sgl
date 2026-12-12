@@ -123,7 +123,7 @@ matched-sample estimator from the separate area-light comparison experiment.
 
 This is a geometry/material workload with reproducible chosen lighting, not
 an exact recreation of the original Falcor scene. There is no imported
-analytic-light setup, baked GI, camera path or reference-renderer parity claim.
+analytic-light setup, camera path or reference-renderer parity claim.
 The default uses TAA, bloom, high shadow maps with contact-hardening soft
 shadows, and environment reflections.
 Ambient occlusion, screen-space reflections, world-space reflections and
@@ -177,9 +177,9 @@ controlled single-feature comparisons without changing production defaults.
 
 Fog, heat shimmer and motion blur remain off: they require authored content
 or motion and are not a universal quality increase. Tone mapping and exposure
-stay unchanged for comparisons. No baked lightmaps or reflection probes are
-invented. LTC is already the normal production rectangle-light shading path;
-the experimental matched estimator is not enabled by this bundle.
+stay unchanged for comparisons. The bundle adds no reflection probes.
+Rectangle lights use the production LTC shading path. The experimental
+matched estimator stays off.
 
 ## Browser WebGPU benchmark
 

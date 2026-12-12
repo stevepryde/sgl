@@ -41,7 +41,7 @@ pub(crate) const SPECULAR_COLOR_MAP: u32 = 24;
 
 /// Which bindings SGL3D binds on a device, by its sampled textures per
 /// shader stage: `Basic` from S3D-1's floor up to 47, where the bindings
-/// of `Extended` alone (lit group 0's directionality and dynamic GI probes,
+/// of `Extended` alone (lit group 0's dynamic GI probes,
 /// the anisotropy, clearcoat, iridescence, transmission, thickness, sheen,
 /// diffuse transmission and specular maps, an occlusion map in its own
 /// image, and the transparent stage's copy of the frame) give way to their
@@ -290,7 +290,7 @@ impl MaterialMap {
 }
 
 /// Group 2, a material, on a device of `tier`: bind_material.wgsl's values,
-/// its maps and sampler and its baked-lighting eligibility, its shader's
+/// its maps and sampler, its shader's
 /// parameter blocks (shader_inputs_bound.wgsl), and on `Extended`
 /// bind_material_extended.wgsl's maps.
 pub(crate) fn material(device: &wgpu::Device, tier: BindingTier) -> wgpu::BindGroupLayout {

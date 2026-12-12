@@ -889,8 +889,6 @@ fn tilted_mirror(rig: &mut Rig, reflector: PlanarReflectorId, tilt: f32) -> Inst
         uv: [0.; 2],
         color: [1.; 4],
         tangent: [1., 0., 0., 1.],
-        lightmap_bounds: [0., 0., 1., 1.],
-        lightmap_uv: [0.; 2],
     };
     let asset = Asset {
         meshes: vec![Mesh {
@@ -1022,8 +1020,6 @@ fn a_floor_under_a_moving_viewer_reflects() {
         uv: [0.; 2],
         color: [1.; 4],
         tangent: [1., 0., 0., 1.],
-        lightmap_bounds: [0., 0., 1., 1.],
-        lightmap_uv: [0.; 2],
     };
     let asset = Asset {
         meshes: vec![Mesh {

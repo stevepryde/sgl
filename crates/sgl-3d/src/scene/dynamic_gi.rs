@@ -91,7 +91,8 @@ impl InstalledVolume {
     /// It scrolled to the point of its lattice nearest `given`, an origin in
     /// the frame the scene was created in (RTXGI's scroll anchor).
     fn scrolled_to(&self, given: DVec3) -> Self {
-        let steps = super::lattice::nearest(self.origin, self.spacing, given);
+        let steps = (given - self.origin) / self.spacing.as_dvec3();
+        let steps = (steps + 0.5).floor().as_i64vec3();
         Self {
             origin: self.origin + steps.as_dvec3() * self.spacing.as_dvec3(),
             scroll: self.scroll + steps,
@@ -227,3 +228,7 @@ impl Scene {
             .map(|volume| volume.map(|volume| volume.placement(self.origin())))
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "dynamic_gi_tests.rs"]
+mod tests;

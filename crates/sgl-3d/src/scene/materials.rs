@@ -1,5 +1,5 @@
 //! The scene's materials: each one's values, raster group 2 (values, maps,
-//! sampler, lightmap eligibility and map coordinates) and record in the ray
+//! sampler and map coordinates) and record in the ray
 //! source, and the textures they share. A material's own state is
 //! `material`'s, the features they hold `counts`', the checks they pass
 //! `validate`'s, and the `Scene` operations that add, read, edit and remove
@@ -17,8 +17,7 @@ use crate::content::material::SurfaceMaterial;
 #[cfg(any(test, feature = "diagnostics"))]
 use crate::shading::bind::group2::MaterialMap;
 use crate::shading::map_uvs::{
-    MATERIAL_BINDING_BAKED, MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW, MATERIAL_BINDING_VERTEX_FRAMES,
-    MaterialBindings,
+    MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW, MATERIAL_BINDING_VERTEX_FRAMES, MaterialBindings,
 };
 use crate::shading::material::MaterialUniform;
 pub(crate) use counts::Counts;
@@ -461,23 +460,6 @@ impl Materials {
         Ok(())
     }
 
-    /// Whether lightmap charts light the material.
-    pub fn set_baked(
-        &mut self,
-        queue: &wgpu::Queue,
-        rays: &SceneRays,
-        id: MaterialId,
-        baked: bool,
-    ) {
-        let material = self.slots.get_mut(id).expect("a live material");
-        let flags = if baked {
-            material.flags | MATERIAL_BINDING_BAKED
-        } else {
-            material.flags & !MATERIAL_BINDING_BAKED
-        };
-        material.write_flags(queue, rays, flags);
-    }
-
     pub fn remove(&mut self, rays: &mut SceneRays, id: MaterialId) -> Result<(), SceneError> {
         if !self.get(id)?.users.is_empty() {
             return Err(SceneError::MaterialInUse);
@@ -516,6 +498,8 @@ mod normal_layer_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod occlusion_specular_tests;
 mod params;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod raster_ray_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod sheen_transmission_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]

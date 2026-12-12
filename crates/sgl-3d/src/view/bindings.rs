@@ -414,7 +414,7 @@ impl FrameBindings {
     }
 
     /// A lit group 0 of the lit layout's binding tier: `view` and `frame`,
-    /// the scene's lighting, decals, irradiance volume and `environment`'s
+    /// the scene's lighting, decals and `environment`'s
     /// atlas, `probes`, the view's `clusters`, the `local` shadows its lights take,
     /// the fog volume and the `dynamic_gi` volume's probes, of which it
     /// binds those its tier binds (`group0::tier`).
@@ -551,7 +551,7 @@ const UNLIT_LABEL: &str = "sky and transient frame";
 
 /// Every entry a lit group 0 may bind, a tier's or not, the dynamic GI
 /// probes where given: the shadow maps and fog volume, `scene`'s
-/// lighting, decals and irradiance volume, `environment`'s atlas, the
+/// lighting, decals, `environment`'s atlas, the
 /// `buffers` (the view, then the frame), `probes`, `clusters`, the `local`
 /// shadows and the `dynamic_gi` probes. `present` gives those a tier binds.
 fn lit_entries<'a>(
@@ -567,20 +567,15 @@ fn lit_entries<'a>(
         LocalShadows<'a>,
         Option<&'a wgpu::TextureView>,
     ),
-) -> [Option<(u32, wgpu::BindingResource<'a>)>; 25] {
+) -> [Option<(u32, wgpu::BindingResource<'a>)>; 20] {
     let environments = &scene.environments;
-    let baked = &scene.static_lighting;
     let texture = |binding, view| Some((binding, wgpu::BindingResource::TextureView(view)));
     let sampler = |binding, sampler| Some((binding, wgpu::BindingResource::Sampler(sampler)));
     let buffer = |binding, buffer: &'a wgpu::Buffer| Some((binding, buffer.as_entire_binding()));
     [
         buffer(group0::VIEW, view),
         buffer(group0::FRAME, frame),
-        texture(group0::STATIC_IRRADIANCE_ATLAS, &baked.atlas.irradiance),
-        texture(group0::STATIC_DIRECTION_ATLAS, &baked.atlas.direction),
-        texture(group0::STATIC_LIGHTMAP, &baked.lightmap.irradiance),
-        texture(group0::STATIC_LIGHTMAP_DIRECTION, &baked.lightmap.direction),
-        sampler(group0::BAKED_SAMPLER, &baked.sampler),
+        sampler(group0::LINEAR_SAMPLER, &scene.gi_sampler),
         texture(group0::DIRECTIONAL_SHADOW_MAP, &shadow_maps.directional),
         texture(group0::LOCAL_SHADOW_ATLAS, local.atlas),
         buffer(group0::LOCAL_SHADOWS, local.records),
@@ -597,7 +592,6 @@ fn lit_entries<'a>(
         buffer(group0::COLLECTION, &probes.metadata),
         texture(group0::FOG_VOLUME, &fog.0),
         sampler(group0::FOG_SAMPLER, &fog.1),
-        texture(group0::IRRADIANCE_VOLUME, scene.irradiance_cells.view()),
         dynamic_gi.and_then(|view| texture(group0::DYNAMIC_GI_PROBES, view)),
     ]
 }

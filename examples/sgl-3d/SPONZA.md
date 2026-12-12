@@ -85,7 +85,7 @@ exposure (`local_exposure`) draws both toward middle grey: shadow contrast
 highlight contrast 0.75 brings the sunlit paving down so its detail stays
 readable rather than overexposed. Scene
 resolution is full, with no upscaling. There are no added fill or practical
-lights, baked lightmaps, fake volumetric shafts or reflection probes. The
+lights, fake volumetric shafts or reflection probes. The
 1024-pixel export keeps all 5.74 million triangles and uses about 320 MiB of
 level-zero decoded images before GPU mips; use 512-pixel assets with the same
 recipe on smaller devices. Explicit texture export replaces prepared textures
@@ -194,8 +194,8 @@ claimed as a usable source lighting rig.
 The generated environment is a uniform neutral linear radiance of 0.125,
 with an exact constant PMREM and matching display panorama. This reproducible
 fill needs no HDR download, GPU bake or unrelated Bistro files. It is not a
-physical outdoor sky or Intel reference-renderer calibration. No baked GI or
-local reflection probes are invented.
+physical outdoor sky or Intel reference-renderer calibration. The fixture adds no
+local reflection probes.
 
 ```sh
 # Native: 60 warm-up + 60 measured frames per camera.

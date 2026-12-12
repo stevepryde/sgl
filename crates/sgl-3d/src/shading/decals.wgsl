@@ -60,7 +60,7 @@ fn decal_surface(surface:DecalSurface,range:ClusterRange,position:vec3<f32>,geom
   return surface;
  }
  var result=surface;
- let first=range.first+range.live+range.baked;
+ let first=range.first+range.lights;
  for (var at=first;at<first+range.decals;at++) {
   let decal=decals[cluster_item(at)];
   let local=(decal.decal_from_world*vec4(position,1.)).xyz;

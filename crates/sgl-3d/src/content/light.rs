@@ -90,17 +90,6 @@ pub struct Light {
     pub intensity: f32,
     /// Metres, positive: nothing farther away is lit.
     pub range: f32,
-    /// The game's bake already holds this light: it lights only receivers
-    /// without baked lighting, as Godot's `BAKE_STATIC` lights skip only
-    /// lightmapped meshes. Those are the moving instances, and static
-    /// receivers with no baked map: baked lighting is off
-    /// (`FrameInput::baked_lighting`), or their material is not lightmapped
-    /// and either no irradiance atlas is installed or their lightmap UV is
-    /// unassigned ((0,0) or negative). A chart's black outside its cropped
-    /// bounds is part of its bake. Static receivers with a baked map keep
-    /// it, and a baked light's moving casters do not shadow them. A light
-    /// that must is live (not baked) and left out of the game's bake.
-    pub baked: bool,
     /// Scales its specular highlights, nonnegative: 1 is physical, 0 a
     /// diffuse-only light (Godot's `light_specular`), for a fixture already
     /// visible as an emitter in reflections and probes.
@@ -110,7 +99,7 @@ pub struct Light {
     /// it, and at most 0.001 (Godot's cutoff) leaves the light out of the
     /// fog, which then skips its attenuation and shadow lookup. Surfaces
     /// take the light alike whatever its value, and its shadow is still
-    /// drawn for them. A `baked` light lights the fog too.
+    /// drawn for them.
     pub fog_energy: f32,
     /// Casts a shadow, in the local-light shadow atlas, while its range
     /// reaches the camera's view and the atlas has room for it: the lights
@@ -124,8 +113,7 @@ pub struct Light {
     /// cutoff) draws no shadow and skips the lookup.
     pub shadow_opacity: f32,
     /// The image a spot light projects (`LightCookie`); a point or
-    /// rectangle light takes none. A `baked` light's pattern must be in the
-    /// game's bake too, which holds that light.
+    /// rectangle light takes none.
     pub cookie: Option<LightCookie>,
 }
 
@@ -133,7 +121,7 @@ impl Default for Light {
     /// Godot's `Light3D` defaults, with Wicked Engine's radius: a white
     /// point light of 2.5 cm (`LightShape::DEFAULT_RADIUS`) at the origin, of
     /// π candela (its light energy of 1, which its renderer scales by π),
-    /// reaching 5 metres, live, physical specular (its `light_specular` of
+    /// reaching 5 metres, physical specular (its `light_specular` of
     /// 0.5, which its renderer doubles), fog energy 1, no shadow, at
     /// opacity 1 when cast, and no cookie. Set what differs and take the
     /// rest with `..Default::default()`.
@@ -146,7 +134,6 @@ impl Default for Light {
             color: [1.; 3],
             intensity: std::f32::consts::PI,
             range: 5.,
-            baked: false,
             specular: 1.,
             fog_energy: 1.,
             casts_shadow: false,

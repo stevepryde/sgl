@@ -679,13 +679,7 @@ fn ray_surface_from_maps(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emis
  s.environment_scale=material.values.environment_scale;
  s.occlusion=material_occlusion(material.values,occlusion);
  s.unlit=unlit;
- s.front=hit.front_face;
  s.moving=(hit.instance_flags&OBJECT_STATIC)==0u;
- s.baked=(material.flags&MATERIAL_BINDING_BAKED)!=0u;
- s.uv=hit.uv;
- s.lightmap_uv=hit.lightmap_uv;
- s.lightmap_bounds=hit.lightmap_bounds;
- s.baked_irradiance=objects[hit.instance_id].baked_irradiance;
  if films_enabled && material.values.iridescence>0. {
   let strength=material_iridescence(material.values,fetched.iridescence);
   let thickness=material_iridescence_thickness(material.values,fetched.iridescence_thickness);
@@ -793,13 +787,9 @@ fn probe_hit_light_plan(base_color:vec3<f32>,s:Surface,reflectance:SurfaceReflec
  var total=0.;
  var pick=ProbeHitPick(vec3(0.),0.,vec3(0.),0u,false);
  var draw=min(random.x,PROBE_HIT_DRAW_MOST);
- var scene_count=list.live;
- if takes_baked_lights(s.baked,s.lightmap_uv,s.moving) {
-  scene_count+=list.baked;
- }
  // The directional lights, then the cluster's, in their lists' order: at
  // most FRAME_DIRECTIONAL_LIGHTS and CLUSTER_MOST_ITEMS (cluster_range).
- for (var at=0u;at<FRAME_DIRECTIONAL_LIGHTS+scene_count;at++) {
+ for (var at=0u;at<FRAME_DIRECTIONAL_LIGHTS+list.lights;at++) {
   var sample:LightSample;
   var index=at;
   let directional=at<FRAME_DIRECTIONAL_LIGHTS;
@@ -813,16 +803,7 @@ fn probe_hit_light_plan(base_color:vec3<f32>,s:Surface,reflectance:SurfaceReflec
    if behind && !transmits {
     continue;
    }
-   // Apply the irradiance volume's sun visibility before reservoir weighting
-   // and shadow-ray scheduling so occluded indoor hits skip both the sun draw
-   // and its hardware visibility ray with identical expectation and lower variance.
-   let sun_origin=select(s.position,back,behind);
-   let sun_geom_n=select(s.geometry_normal,-s.geometry_normal,behind);
-   let sun_vis=irradiance_volume_sun_visibility(sun_origin,sun_geom_n,direction);
-   if !(sun_vis>0.) {
-    continue;
-   }
-   sample=LightSample(direction,light.color*light.illuminance,select(sun_vis,0.,behind),select(0.,sun_vis,behind),0.,NO_RECT_LIGHT,0.);
+   sample=LightSample(direction,light.color*light.illuminance,select(1.,0.,behind),select(0.,1.,behind),0.,NO_RECT_LIGHT,0.);
   } else {
    index=cluster_item(list.first+at-FRAME_DIRECTIONAL_LIGHTS);
    // A probe hit takes diffuse light alone, which its base normal bounds.

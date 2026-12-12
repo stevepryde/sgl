@@ -9,9 +9,8 @@ a light, the AMD denoiser's moments and filter history ([D-101](../decisions.md)
 local-light atlas keeps a cache of shadow faces, which it redraws exactly when what a face shows
 changes, so its rules cost time rather than history. Shadow-map filtering keeps no history but
 relies on the antialiasing to resolve its per-frame rotation. In a continuously running game,
-the rules tripped most are the slot restarts of local lights at the frustum's edge (S-6) and of
-baked lights a receiver comes within reach of (S-39), which discard nothing a returning light could
-use, and the uniform-tile resets of moving penumbrae (S-23).
+the rules tripped most are the slot restarts of local lights at the frustum's edge (S-6)
+and the uniform-tile resets of moving penumbrae (S-23).
 
 ### Ray-traced shadows: stage and slot restarts
 
@@ -71,7 +70,7 @@ use, and the uniform-tile resets of moving penumbrae (S-23).
 - **Stays triggered while.** Nothing, unless the game rebuilds its directional light list in a
   varying order every frame.
 - **Source.** SGL3D's own; Wicked's slot is a light's index in its sorted entity array.
-  Code: `src/stages/shadows/traced/slots.rs` (`Slots::assign`, `SlotLights::of`).
+  Code: `src/stages/shadows/traced/slots.rs` (`Slots::assign`, `SlotLights::fill`).
 - **Guard.** `a_light_keeps_its_slot_while_placed_and_a_freed_slot_goes_to_the_best_ranked`
   (`src/stages/shadows/traced/slots.rs`).
 - **Status.** Rule.
@@ -113,48 +112,7 @@ use, and the uniform-tile resets of moving penumbrae (S-23).
   `a_denoised_slot_keeps_its_light_s_history_and_restarts_alone` (`src/stages/shadows/traced/tests.rs`).
 - **Status.** Rule. Settled from B-11 (2026-11-18): the restart it described loses no usable history.
 
-#### S-7 Baked-flag flip restarts a slot
-
-- **Rule.** When a held light's `Light::baked` changes, its slot sets its restart bit, since its
-  history then records another set of receivers' rays. Recovery as S-1 for that slot.
-- **Raised by.** The game toggling `Light::baked`.
-- **Stays triggered while.** Nothing: it lasts one frame.
-- **Source.** SGL3D's own. Code: `src/stages/shadows/traced/slots.rs` (`Slots::assign`).
-- **Guard.** `each_held_slot_says_whether_its_light_is_baked_this_frame` (`src/stages/shadows/traced/slots.rs`).
-- **Status.** Rule.
-
-#### S-39 A baked light out of reach of every receiver in view frees its slot
-
-- **Rule.** A baked light (`Light::baked`) the atlas ranks is offered a slot only while its range
-  reaches the posed bounds of a visible instance that the camera may draw a lit opaque or masked
-  surface of that takes baked lights (`baked_lighting.wgsl` `takes_baked_lights`), where those
-  bounds reach the view's clip volume. While baked lighting is enabled in both the frame and
-  diagnostic layers (`FRAME_BAKED_LIGHTING` and `effective.layers.baked_lighting`), static meshes
-  whose material is lightmapped (`Material::is_lightmapped`) or whose vertices (and all LODs) carry
-  non-zero packed irradiance-atlas UVs when an atlas is installed (`Mesh::atlas_charted`,
-  `FRAME_IRRADIANCE_ATLAS`) are excluded, so baked lights reaching only baked static geometry free
-  their slots; moving instances and unbaked static meshes keep them. While a baked light reaches no
-  such receiver it is absent from the slots' lights exactly as a light absent from the ranking is
-  (S-6): it frees its slot at once and returns to the lowest free slot with its restart bit. Only a
-  camera opaque surface that takes baked lights reads a baked light's slot, so nothing reads it
-  while the light is away, and the frame draws no map for it on that account
-  ([D-132](../decisions.md)). The restart on return is not seen: the receiver that brings the light
-  back is at its range, where its light is nothing. Where leaving baked lights out would leave no
-  slot a light, the best-ranked light keeps its own, so the stage runs in the frames it would with
-  every baked light and S-2 is not raised.
-- **Raised by.** A moving instance entering or leaving a baked light's range; the camera turning so
-  the receivers within a baked light's range leave or enter the view; toggling baked lighting.
-- **Stays triggered while.** A receiver crossing a baked light's range back and forth: each
-  re-entry restarts the light's slot, at the edge of its range, where it lights nothing.
-- **Source.** SGL3D's own (#1079). Code: `src/stages/shadows/traced/slots.rs` (`SlotLights::fill`,
-  `SlotLights::reach`), `src/scene/materials/material.rs`, `src/scene/prepared.rs`,
-  `src/scene/models.rs`.
-- **Guard.** `a_baked_light_takes_a_slot_only_within_reach_of_a_receiver_in_view`,
-  `a_receiver_coming_within_a_baked_lights_reach_gives_it_a_slot_that_restarts`,
-  `the_sphere_about_a_receiver_holds_its_posed_bounds`,
-  `slot_lights_fill_prunes_baked_lights_reaching_only_baked_static_receivers`
-  (`src/stages/shadows/traced/slots.rs`).
-- **Status.** Rule.
+S-7 and S-39 were retired by [D-204](../decisions.md).
 
 #### S-8 A word's shape change keeps its first slot
 
@@ -186,7 +144,7 @@ use, and the uniform-tile resets of moving penumbrae (S-23).
 - **Rule.** When the stage's frame count is 0 or the lane's slot has its restart bit, the tile
   classification reads that lane's previous moments as zero and takes its current value as its
   reprojected history. Recovery as S-22.
-- **Raised by.** S-1 to S-7.
+- **Raised by.** S-1 to S-6.
 - **Stays triggered while.** Nothing: one frame.
 - **Source.** Modified: Wicked Engine clears its resources on its first frame; SGL3D restarts per lane.
   Code: `src/stages/shadows/traced/traced_denoise_tileclassification.wgsl`
@@ -430,7 +388,7 @@ use, and the uniform-tile resets of moving penumbrae (S-23).
   its block's mean. The history is reprojected from the texel's centre, the block's centre, as
   AMD's classification reprojects it, and the upsample places each texel there (2q + 0.5 in
   pixels: pixel p takes texels (p + 1) / 2 − 1 and the next at 3/4 and 1/4 for an even p, 1/4
-  and 3/4 for an odd one). A restart (S-1 to S-7, frame count 0) casts from the pixel each texel
+  and 3/4 for an odd one). A restart (S-1 to S-6, frame count 0) casts from the pixel each texel
   stands for; a slot restarted alone in a frame whose count is not a multiple of 4 starts from
   another pixel of the turn. A hard edge across a block flickers by the history's blend of each
   frame's ray at the 0.05 floor (S-22), clamped (S-20): settled and still, a pixel's mask moves
@@ -556,14 +514,15 @@ These rules redraw a cached face exactly; they cost time, not history.
 
 - **Rule.** When a light's `LightView` differs at all from the last finished frame's, every face
   draws every caster into the frame atlas, no static layer is kept, and its shadow record carries
-  `layers` 0, so a bake's capture and ray hits, which sample the static layers, take no
-  shadow from it; a live probe's refresh samples the frame atlas, which holds its casters,
-  with records that mark it held (`Local::refresh_records`). A static layer is drawn the
-  frame after the
+  `layers` 0. A reflection ray hit reads static layers and gets no local shadow
+  from that light. A live specular probe refresh borrows the frame atlas and
+  marks its placed shadows held (`Local::refresh_records`). A baked specular
+  probe capture plans its own static layers (`Plan::prepare_capture`), independent
+  of the frame's moving-light rule. The frame restores a static layer after the
   light stops moving.
 - **Raised by.** Lights attached to moving objects; any per-frame rewrite of a light that changes a
   bit of its position, range or direction.
-- **Stays triggered while.** The light moves (cost every frame; captures lose its shadow).
+- **Stays triggered while.** The light moves. It costs a redraw every frame.
 - **Source.** SGL3D's own. Code: `src/stages/shadows/local/plan.rs` (`Plan::place`, `record`),
   `src/shading/local_shadow.wgsl`.
 - **Guard.** `ray_hits_sample_the_static_layers` (`src/stages/shadows/local/tests.rs`), partly.

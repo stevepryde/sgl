@@ -1,7 +1,6 @@
 // Group 0 of lit scene geometry: view and frame data, lights, decals,
-// shadows, environment, probes, baked diffuse, the irradiance volume's
-// cells, lookup tables and the fog volume, on every binding tier; the
-// Extended tier's own bindings are bind_lit_extended.wgsl's. Rust layout:
+// shadows, environment, probes, lookup tables and fog.
+// The Extended tier's own bindings are bind_lit_extended.wgsl's. Rust layout:
 // shading::bind::lit.
 @group(0) @binding(0) var<uniform> view:View;
 @group(0) @binding(1) var<uniform> frame:Frame;
@@ -33,15 +32,6 @@
 @group(0) @binding(15) var local_shadow_atlas:texture_depth_2d_array;
 @group(0) @binding(16) var<storage,read> local_shadows:array<LocalShadow>;
 @group(0) @binding(17) var directional_shadow_map:texture_depth_2d_array;
-// Baked diffuse (baked_lighting.wgsl): the lightmap and the irradiance
-// atlas's front and back layers, each irradiance / PI, and the sampler
-// that filters both.
-@group(0) @binding(18) var static_lightmap:texture_2d_array<f32>;
-@group(0) @binding(20) var baked_sampler:sampler;
-@group(0) @binding(21) var static_irradiance_atlas:texture_2d_array<f32>;
-// The irradiance volume's cells (irradiance_volume.wgsl), filtered through
-// `baked_sampler`; a stand-in in frames FRAME_IRRADIANCE_VOLUME leaves clear.
-@group(0) @binding(30) var irradiance_volume:texture_3d<f32>;
 // The frame's fog volume (frame_fog.wgsl) and its sampler.
 @group(0) @binding(27) var fog_volume:texture_3d<f32>;
 @group(0) @binding(28) var fog_sampler:sampler;

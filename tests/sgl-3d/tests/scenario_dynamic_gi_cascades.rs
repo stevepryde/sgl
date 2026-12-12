@@ -17,11 +17,7 @@ use sgl_3d::asset::{Asset, CpuMesh, Material, Vertex};
 use sgl_3d::diagnostics::DiagnosticTarget;
 use sgl_3d::glam::{Vec2, Vec3};
 use sgl_3d::settings::{self, Antialiasing};
-use sgl_3d::static_lighting::AmbientCube;
-use sgl_3d::{
-    AmbientFloor, DirectionalLight, DynamicGiVolume, HemisphereLight, InstanceState,
-    IrradianceCell, IrradianceVolume, IrradianceVolumeRole, Mobility, PreparedIrradianceRegion,
-};
+use sgl_3d::{AmbientFloor, DynamicGiVolume, HemisphereLight, InstanceState, Mobility};
 
 /// A closed box about `centre`, `size` metres across, grey and rough, its
 /// faces seen from outside.
@@ -63,8 +59,6 @@ fn slab_of(centre: Vec3, size: Vec3, material: Material) -> Asset {
                 uv: [0.; 2],
                 color: [1.; 4],
                 tangent: [1., 0., 0., 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
             });
         }
         indices.extend([0, 1, 2, 0, 2, 3].map(|corner| first + corner));
@@ -288,11 +282,11 @@ const PARITY: f32 = 1. / 32. + 2. / 1024.;
 /// otherwise than its own fragment would: the cascades sampled at another
 /// point or normal, the frame's ambient missing or counted twice in the
 /// share they leave, a coat's or metal's response lost, or a surface that
-/// keeps its own light (unlit, emissive, an irradiance volume's) lit again
+/// keeps its own light (unlit or emissive) lit again
 /// by completion. The fixture: under a sky fill, a lamp lights a floor
 /// and a wall half inside a volume of probes and half beyond it, through
 /// its fade, with a metal, a coated, an unlit and an emissive block on the
-/// floor and an irradiance volume about one of them. Comparative oracle:
+/// floor. Comparative oracle:
 /// two views of the same frame from the same eye, one deferring and one
 /// with the deferral switched off (`DisabledLayers::deferred_gi`), so that
 /// every fragment samples the cascades itself, agree to `PARITY` of each
@@ -331,19 +325,6 @@ fn the_deferred_resolve_lights_every_surface_as_its_fragment_would() {
     rig.scene
         .set_dynamic_gi_volumes(&rig.gpu.device, &[volume])
         .expect("the volume");
-    let Gpu { device, queue } = &rig.gpu;
-    rig.scene
-        .set_irradiance_volume(
-            device,
-            queue,
-            Some(IrradianceVolume {
-                origin: Vec3::new(1., 0., -1.5),
-                cell_size: Vec3::splat(0.5),
-                cells: [2, 2, 2],
-                ..IrradianceVolume::DEFAULT
-            }),
-        )
-        .expect("the irradiance volume");
     let grey = |base: f32| Material {
         name: "parity fixture".into(),
         base: [base, base, base, 1.],
@@ -574,8 +555,6 @@ fn panning_across_walls_coincident_with_interior_probe_planes_produces_no_black_
                 uv: [(u + 1.) * 0.5, (v + 1.) * 0.5],
                 color: [1.; 4],
                 tangent: [right.x, right.y, right.z, 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
             });
         }
         indices.extend([0, 1, 2, 0, 2, 3].map(|c| first + c));
@@ -660,23 +639,6 @@ fn panning_across_walls_coincident_with_interior_probe_planes_produces_no_black_
     }
 }
 
-/// Writes `value` to every cell of `volume`.
-fn fill_irradiance_volume(
-    rig: &mut Rig,
-    volume: IrradianceVolume,
-    value: impl Fn([u32; 3]) -> IrradianceCell,
-) {
-    let [nx, ny, nz] = volume.cells;
-    let cells: Vec<_> = (0..nz)
-        .flat_map(|z| (0..ny).flat_map(move |y| (0..nx).map(move |x| [x, y, z])))
-        .map(value)
-        .collect();
-    let region = PreparedIrradianceRegion::new(volume.origin, volume.cells, &cells).unwrap();
-    rig.scene
-        .write_irradiance_cells(&rig.gpu.queue, &region)
-        .unwrap();
-}
-
 /// Mean RGB over the pixels matching `includes`.
 fn mean_rgb(image: &Image, includes: impl Fn([u32; 2]) -> bool) -> [f32; 3] {
     let mut sum = [0f32; 3];
@@ -692,420 +654,8 @@ fn mean_rgb(image: &Image, includes: impl Fn([u32; 2]) -> bool) -> [f32; 3] {
     sum.map(|v| v / count as f32)
 }
 
-/// Under `IrradianceVolumeRole::Baseline`, DDGI runs above the volume (bouncing
-/// coloured emission inside active cascades), floors dark interiors at
-/// `field.light`, and hands over to the irradiance volume (never open sky) both
-/// outside DDGI cascades and inside rock-occluded probe cells (`taken == 0`).
-#[test]
-fn baseline_irradiance_volume_bounces_ddgi_floors_interiors_and_hands_over_outside_and_in_occluded_cells()
- {
-    let Some(gpu) = gpu() else { return };
-    let lens = View {
-        size: [64, 64],
-        fov_y: 0.7,
-        near: 0.05,
-    };
-    let ddgi = DynamicGiVolume {
-        origin: Vec3::new(-6., -3., -3.),
-        spacing: Vec3::splat(2.),
-        probes: [7, 4, 4],
-    };
-    let mut rig = rig(&gpu, lens, Vec3::new(-4., 0., 1.2), &[ddgi]);
-    // Bright blue open sky so any open-sky fallback leaks unmistakable blue.
-    for view in &mut rig.views {
-        view.input.hemisphere_light = HemisphereLight {
-            sky_color: [0.6, 0.8, 1.6],
-            ground_color: [0.6, 0.8, 1.6],
-            intensity: 2.,
-        };
-    }
-    // Broad Baseline volume with zero sky visibility and warm amber floor.
-    let field = IrradianceVolume {
-        origin: Vec3::new(-16., -4., -8.),
-        cell_size: Vec3::splat(2.),
-        cells: [16, 6, 8],
-        role: IrradianceVolumeRole::Baseline,
-        step: 0.,
-    };
-    rig.scene
-        .set_irradiance_volume(&rig.gpu.device, &rig.gpu.queue, Some(field))
-        .unwrap();
-    let amber = [0.35_f32, 0.12, 0.02];
-    fill_irradiance_volume(&mut rig, field, |_| IrradianceCell {
-        irradiance: AmbientCube {
-            irradiance: [amber; 6],
-        },
-        sky_visibility: [0.; 6],
-    });
-
-    // Helper: a sealed room around `cx` with interior `3.6 x 3.6 x 3.6 m`.
-    let add_room = |rig: &mut Rig, cx: f32| {
-        for (centre, size) in [
-            (Vec3::new(cx, 0., -2.0), Vec3::new(4.4, 4.4, 0.4)),
-            (Vec3::new(cx, 0., 2.0), Vec3::new(4.4, 4.4, 0.4)),
-            (Vec3::new(cx - 2.0, 0., 0.), Vec3::new(0.4, 4.4, 4.4)),
-            (Vec3::new(cx + 2.0, 0., 0.), Vec3::new(0.4, 4.4, 4.4)),
-            (Vec3::new(cx, 2.0, 0.), Vec3::new(4.4, 0.4, 4.4)),
-            (Vec3::new(cx, -2.0, 0.), Vec3::new(4.4, 0.4, 4.4)),
-        ] {
-            place(rig, slab(centre, size));
-        }
-    };
-
-    // Region A (cx = -4): active DDGI room with vivid green emissive card.
-    add_room(&mut rig, -4.);
-    rig.add_emissive(
-        Vec2::splat(1.4),
-        [0., 16., 0.],
-        Pose {
-            position: Vec3::new(-5.7, 0., -0.2),
-            yaw: std::f32::consts::FRAC_PI_2,
-        },
-    );
-
-    // Region B (cx = 0): dark sealed DDGI room (no emitter -> floored at amber).
-    add_room(&mut rig, 0.);
-
-    // Region C (cx = 5): tiny cavity (0.8^3 m) inside solid rock blocks that swallow
-    // all 8 surrounding DDGI probes at x in {4,6}, y in {-1,1}, z in {-1,1} -> taken == 0.
-    for (centre, size) in [
-        (Vec3::new(5., 0., -1.4), Vec3::new(4.4, 4.4, 2.0)),
-        (Vec3::new(5., 0., 1.4), Vec3::new(4.4, 4.4, 2.0)),
-        (Vec3::new(3.6, 0., 0.), Vec3::new(2.0, 4.4, 4.4)),
-        (Vec3::new(6.4, 0., 0.), Vec3::new(2.0, 4.4, 4.4)),
-        (Vec3::new(5., 1.4, 0.), Vec3::new(4.4, 2.0, 4.4)),
-        (Vec3::new(5., -1.4, 0.), Vec3::new(4.4, 2.0, 4.4)),
-    ] {
-        place(&mut rig, slab(centre, size));
-    }
-
-    // Region D (cx = 12): wall strictly outside DDGI (ends at x = 8), inside Baseline volume.
-    place(
-        &mut rig,
-        slab(Vec3::new(12., 0., -2.), Vec3::new(4., 4., 0.4)),
-    );
-
-    // Settle probes once.
-    for frame in 0..140 {
-        rig.render(frame);
-    }
-
-    let mid = |[x, y]: [u32; 2]| (22..42).contains(&x) && (22..42).contains(&y);
-    let mut sample_at = |eye: Vec3, frame: u32| -> [f32; 3] {
-        rig.look(Pose::at(eye));
-        rig.render(frame);
-        mean_rgb(&rig.read(DiagnosticTarget::Composite), mid)
-    };
-
-    let bounce = sample_at(Vec3::new(-4., 0., 1.0), 140);
-    let dark_floor = sample_at(Vec3::new(0., 0., 1.0), 141);
-    let occluded = sample_at(Vec3::new(5., 0., 0.25), 142);
-    let outside = sample_at(Vec3::new(12., 0., 0.5), 143);
-    eprintln!(
-        "Baseline regions: bounce={bounce:?}, dark_floor={dark_floor:?}, occluded={occluded:?}, outside={outside:?}"
-    );
-
-    // 1. DDGI bounces vivid green emission above Baseline.
-    assert!(
-        bounce[1] > bounce[0] * 1.5 && bounce[1] > 0.25,
-        "DDGI green bounce suppressed under Baseline: {bounce:?}"
-    );
-    // 2. Dark interior inside DDGI stays floored at amber field.light (no black dropout, no sky leak).
-    assert!(
-        dark_floor[0] > 0.18 && dark_floor[0] > dark_floor[2] * 5. && dark_floor[2] < 0.05,
-        "dark DDGI interior failed amber floor: {dark_floor:?}"
-    );
-    // 3. Rock-occluded cavity (taken == 0) hands over to amber volume, never bright blue open sky.
-    assert!(
-        occluded[0] > 0.18 && occluded[0] > occluded[2] * 5. && occluded[2] < 0.05,
-        "occluded probe cell leaked sky instead of Baseline volume: {occluded:?}"
-    );
-    // 4. Outside DDGI cascade hands over to amber volume, never bright blue open sky.
-    assert!(
-        outside[0] > 0.18 && outside[0] > outside[2] * 5. && outside[2] < 0.05,
-        "outside DDGI cascade leaked sky instead of Baseline volume: {outside:?}"
-    );
-}
-
-/// Deferred (`source_gi.wgsl`) vs inline (`DisabledLayers::deferred_gi`) parity
-/// under `IrradianceVolumeRole::Baseline` within 3 half-float roundings (AO off).
-#[test]
-fn the_deferred_resolve_matches_inline_under_baseline_irradiance_volume() {
-    let Some(gpu) = gpu() else { return };
-    let lens = View {
-        size: [128, 96],
-        fov_y: 1.,
-        near: 0.05,
-    };
-    let eye = Vec3::new(0., 1.6, 3.);
-    let mut rig = Rig::new(&gpu, lens, Antialiasing::Off, 0.);
-    rig.add_view(lens, Antialiasing::Off);
-    for (index, view) in rig.views.iter_mut().enumerate() {
-        view.settings.dynamic_gi = settings::DynamicGiQuality::High;
-        view.settings.diagnostics.disable.deferred_gi = index == 1;
-        view.settings.diagnostics.capture_dynamic_gi_light = true;
-        view.input.hemisphere_light = HemisphereLight {
-            sky_color: [0.3, 0.35, 0.5],
-            ground_color: [0.1, 0.08, 0.06],
-            intensity: 1.,
-        };
-    }
-    for index in 0..2 {
-        rig.look_view(index, Pose::at(eye));
-    }
-    // DDGI covers the left half; fade crosses the middle.
-    let ddgi = DynamicGiVolume {
-        origin: Vec3::new(-4., -0.5, -3.),
-        spacing: Vec3::splat(0.5),
-        probes: [9, 8, 9],
-    };
-    rig.scene
-        .set_dynamic_gi_volumes(&rig.gpu.device, &[ddgi])
-        .unwrap();
-    // Baseline irradiance volume spans both inside and outside DDGI with varied cells and plateau step.
-    let field = IrradianceVolume {
-        origin: Vec3::new(-4., -1.0, -4.),
-        cell_size: Vec3::ONE,
-        cells: [8, 4, 6],
-        role: IrradianceVolumeRole::Baseline,
-        step: 0.0,
-    };
-    rig.scene
-        .set_irradiance_volume(&rig.gpu.device, &rig.gpu.queue, Some(field))
-        .unwrap();
-    fill_irradiance_volume(&mut rig, field, |[x, y, _]| {
-        let sky = match x {
-            0..=1 => 0.0,
-            2 => 0.25,
-            3 => 0.5,
-            4 => 0.75,
-            _ => 1.0,
-        };
-        let own = [
-            0.18 + 0.02 * x as f32,
-            0.14 + 0.02 * y as f32,
-            0.12 + 0.01 * x as f32,
-        ];
-        IrradianceCell {
-            irradiance: AmbientCube {
-                irradiance: [own; 6],
-            },
-            sky_visibility: [sky; 6],
-        }
-    });
-
-    let grey = |base: f32| Material {
-        name: "baseline parity".into(),
-        base: [base, base, base, 1.],
-        roughness: 0.8,
-        ..Material::default()
-    };
-    place(
-        &mut rig,
-        slab_of(Vec3::new(0., -0.1, -1.), Vec3::new(8., 0.2, 6.), grey(0.6)),
-    );
-    place(
-        &mut rig,
-        slab_of(Vec3::new(0., 2., -3.1), Vec3::new(8., 4., 0.2), grey(0.5)),
-    );
-    for (x, material) in [
-        (
-            -2.2,
-            Material {
-                metallic: 1.,
-                roughness: 0.4,
-                ..grey(0.9)
-            },
-        ),
-        (
-            -0.8,
-            Material {
-                clearcoat: 1.,
-                coat_roughness: 0.1,
-                base: [0.7, 0.2, 0.1, 1.],
-                ..grey(0.)
-            },
-        ),
-        (
-            0.4,
-            Material {
-                unlit: true,
-                ..grey(0.4)
-            },
-        ),
-        (
-            1.5,
-            Material {
-                emissive: [1.5, 0.8, 0.2],
-                ..grey(0.3)
-            },
-        ),
-    ] {
-        place(
-            &mut rig,
-            slab_of(Vec3::new(x, 0.4, -1.2), Vec3::splat(0.8), material),
-        );
-    }
-    rig.add_emissive(
-        Vec2::splat(1.),
-        [6.; 3],
-        Pose {
-            position: Vec3::new(-3.5, 1.5, -1.),
-            yaw: std::f32::consts::FRAC_PI_2,
-        },
-    );
-
-    for frame in 0..140 {
-        rig.render(frame);
-    }
-    let resolved = rig.read_view(0, DiagnosticTarget::DynamicGiLight);
-    let lit = pixels(resolved.size)
-        .filter(|&pixel| resolved.at(pixel)[..3].iter().any(|&c| c > 0.))
-        .count();
-    let [deferred, inline] = [0, 1].map(|index| rig.read_view(index, DiagnosticTarget::Composite));
-    let mut most = (0f32, [0; 2]);
-    for pixel in pixels(deferred.size) {
-        let [d, i] = [deferred.at(pixel), inline.at(pixel)];
-        for c in 0..3 {
-            let departure = (d[c] - i[c]).abs() / i[c].abs().max(1e-3);
-            if departure > most.0 {
-                most = (departure, pixel);
-            }
-        }
-    }
-    eprintln!(
-        "Baseline parity: {lit} pixels deferred; max departure {} at {:?} (deferred {:?}, inline {:?}, resolved {:?})",
-        most.0,
-        most.1,
-        deferred.at(most.1),
-        inline.at(most.1),
-        resolved.at(most.1)
-    );
-    assert!(
-        lit > (lens.size[0] * lens.size[1] / 4) as usize,
-        "Baseline must still defer opaque pixels (deferred {lit})"
-    );
-    assert!(
-        most.0 <= PARITY,
-        "Baseline deferred vs inline departed by {} at {:?}",
-        most.0,
-        most.1
-    );
-}
-
-/// Under `IrradianceVolumeRole::Baseline`, unoccluded directional sunlight and
-/// escaped DDGI sky-miss rays are suppressed where `sky_visibility == 0` and
-/// preserved where `sky_visibility == 1` even with no roof geometry present.
-#[test]
-fn baseline_gates_directional_sunlight_and_ddgi_sky_misses_by_sky_visibility() {
-    let Some(gpu) = gpu() else { return };
-    let lens = View {
-        size: [64, 48],
-        fov_y: 0.7,
-        near: 0.05,
-    };
-    let ddgi = DynamicGiVolume {
-        origin: Vec3::new(-7., 0.5, -3.),
-        spacing: Vec3::splat(2.),
-        probes: [8, 3, 4],
-    };
-    let mut rig = rig(&gpu, lens, Vec3::new(-4., 1.2, 2.5), &[ddgi]);
-    for view in &mut rig.views {
-        view.input.hemisphere_light = HemisphereLight {
-            sky_color: [0.6, 0.8, 1.4],
-            ground_color: [0.6, 0.8, 1.4],
-            intensity: 2.,
-        };
-        view.input.directional_lights[0] = Some(DirectionalLight {
-            direction: Vec3::NEG_Y,
-            color: [1.; 3],
-            illuminance: 6.,
-            ..DirectionalLight::default()
-        });
-    }
-    // Sharp split at x = 0: left half (x < 0) sky_visibility = 0, right half (x >= 0) = 1.
-    let field = IrradianceVolume {
-        origin: Vec3::new(-12., -2., -8.),
-        cell_size: Vec3::splat(2.),
-        cells: [12, 5, 8],
-        role: IrradianceVolumeRole::Baseline,
-        step: 1.,
-    };
-    rig.scene
-        .set_irradiance_volume(&rig.gpu.device, &rig.gpu.queue, Some(field))
-        .unwrap();
-    fill_irradiance_volume(&mut rig, field, |[x, _, _]| {
-        let sky = if x < 6 { 0.0 } else { 1.0 };
-        IrradianceCell {
-            irradiance: AmbientCube::default(),
-            sky_visibility: [sky; 6],
-        }
-    });
-
-    // Open floor (no roof!) and two vertical walls facing +Z (perpendicular to -Y sun, so
-    // they receive zero direct sun and only DDGI sky-miss + floor-bounce indirect light).
-    place(
-        &mut rig,
-        slab(Vec3::new(0., -0.1, 0.), Vec3::new(20., 0.2, 12.)),
-    );
-    place(
-        &mut rig,
-        slab(Vec3::new(-4., 1.5, -2.5), Vec3::new(2.5, 3., 0.3)),
-    );
-    place(
-        &mut rig,
-        slab(Vec3::new(4., 1.5, -2.5), Vec3::new(2.5, 3., 0.3)),
-    );
-
-    for frame in 0..100 {
-        rig.render(frame);
-    }
-
-    // From y = 1.2, z = 2.2 looking -Z with wall at z = -2.5 (dz = 4.7), floor covers
-    // the lower rows (y in 40..46) and the vertical wall covers y in 10..22.
-    let floor_roi = |[x, y]: [u32; 2]| (20..44).contains(&x) && (40..46).contains(&y);
-    let wall_roi = |[x, y]: [u32; 2]| (22..42).contains(&x) && (10..22).contains(&y);
-
-    rig.look(Pose::at(Vec3::new(-4., 1.2, 2.2)));
-    rig.render(100);
-    let dark_img = rig.read(DiagnosticTarget::Composite);
-    let dark_floor = mean_rgb(&dark_img, floor_roi);
-    let dark_wall = mean_rgb(&dark_img, wall_roi);
-
-    rig.look(Pose::at(Vec3::new(4., 1.2, 2.2)));
-    rig.render(101);
-    let lit_img = rig.read(DiagnosticTarget::Composite);
-    let lit_floor = mean_rgb(&lit_img, floor_roi);
-    let lit_wall = mean_rgb(&lit_img, wall_roi);
-
-    eprintln!(
-        "Sky-gate: dark_floor={dark_floor:?}, dark_wall={dark_wall:?}, lit_floor={lit_floor:?}, lit_wall={lit_wall:?}"
-    );
-    let max_ch = |c: [f32; 3]| c[0].max(c[1]).max(c[2]);
-    assert!(
-        max_ch(dark_floor) < 0.03,
-        "sky_visibility=0 floor leaked directional sun or DDGI sky: {dark_floor:?}"
-    );
-    // `dark_wall` sits in open air with unobstructed line-of-sight to the
-    // adjacent `x >= 0` sunlit floor (`lit_floor ≈ 1.73`), so it legitimately
-    // receives ~0.030 of horizontal floor bounce (still >20x below `lit_wall`).
-    assert!(
-        max_ch(dark_wall) < 0.04,
-        "sky_visibility=0 wall leaked DDGI sky-miss or sun bounce: {dark_wall:?}"
-    );
-    assert!(
-        max_ch(lit_floor) > 1.0,
-        "sky_visibility=1 floor lost directional sunlight: {lit_floor:?}"
-    );
-    assert!(
-        max_ch(lit_wall) > 0.4,
-        "sky_visibility=1 wall lost DDGI sky/sun bounce: {lit_wall:?}"
-    );
-}
-
-/// Under `IrradianceVolumeRole::Baseline` with `sky_visibility == 0` and zero
-/// cell `irradiance`, `FrameInput::ambient_floor` illuminates near surfaces,
-/// darkens monotonically with camera distance from `near_distance` toward
+/// Dynamic GI probes inside a sealed corridor see no sky. The ambient floor
+/// lights the wall there, darkens with distance from `near_distance` toward
 /// `far_scale` at `far_distance`, adds zero where `sky_visibility == 1`, and
 /// injects zero bounce energy into DDGI probes.
 #[test]
@@ -1130,43 +680,9 @@ fn ambient_floor_attenuates_with_distance_respects_sky_visibility_and_injects_no
         spacing: Vec3::splat(2.),
         probes: [4, 4, 5],
     };
-    // View 0: DynamicGiQuality::High; View 1: DynamicGiQuality::Off.
     let mut rig = rig(&gpu, lens, Vec3::new(-8., 0., -26.6), &[ddgi]);
-    rig.add_view(lens, Antialiasing::Off);
-    for (index, view) in rig.views.iter_mut().enumerate() {
-        view.settings.dynamic_gi = if index == 0 {
-            settings::DynamicGiQuality::High
-        } else {
-            settings::DynamicGiQuality::Off
-        };
-        view.input.hemisphere_light = HemisphereLight {
-            sky_color: [0.; 3],
-            ground_color: [0.; 3],
-            intensity: 0.,
-        };
-        view.input.diffuse_environment.intensity = 0.;
-        view.input.ambient_floor = floor;
-    }
-
-    // Baseline irradiance volume: x < 0 has sky_visibility = 0, x >= 0 has sky_visibility = 1;
-    // all cell irradiance is strictly zero.
-    let field = IrradianceVolume {
-        origin: Vec3::new(-16., -4., -36.),
-        cell_size: Vec3::splat(2.),
-        cells: [16, 6, 22],
-        role: IrradianceVolumeRole::Baseline,
-        step: 1.,
-    };
-    rig.scene
-        .set_irradiance_volume(&rig.gpu.device, &rig.gpu.queue, Some(field))
-        .unwrap();
-    fill_irradiance_volume(&mut rig, field, |[x, _, _]| {
-        let sky = if x < 8 { 0. } else { 1. };
-        IrradianceCell {
-            irradiance: AmbientCube::default(),
-            sky_visibility: [sky; 6],
-        }
-    });
+    rig.views[0].input.diffuse_environment.intensity = 0.;
+    rig.views[0].input.ambient_floor = floor;
 
     // Sealed corridor along Z at x = -8, interior x in [-11, -5], y in [-3, 3], z in [-29.6, 1.6].
     for (centre, size) in [
@@ -1179,56 +695,41 @@ fn ambient_floor_attenuates_with_distance_respects_sky_visibility_and_injects_no
     ] {
         place(&mut rig, slab(centre, size));
     }
-    // Identical matte wall in the open-sky half (x = +8), front face at z = -9.8.
+    // Identical matte wall outside DDGI coverage, with unobstructed sky.
     place(
         &mut rig,
         slab(Vec3::new(8., 0., -10.), Vec3::new(6., 6., 0.4)),
     );
 
-    let look_both = |rig: &mut Rig, eye: Vec3| {
-        for index in 0..2 {
-            rig.look_view(index, Pose::at(eye));
-        }
-    };
-    let center_roi = |[x, y]: [u32; 2]| (30..34).contains(&x) && (22..26).contains(&y);
-
-    // Settle DDGI probes for 60 frames with AmbientFloor active.
-    look_both(&mut rig, Vec3::new(-8., 0., -26.6));
     for frame in 0..60 {
         rig.render(frame);
     }
-
-    // Measure cave back wall (z = -29.6) at d = 3, 8, 14, 24 m across both views.
-    let sample_views = |rig: &mut Rig, eye: Vec3, frame: u32| -> ([f32; 3], [f32; 3]) {
-        look_both(rig, eye);
+    let sample = |rig: &mut Rig, eye: Vec3, frame| {
+        rig.look(Pose::at(eye));
         rig.render(frame);
-        let high = mean_rgb(&rig.read_view(0, DiagnosticTarget::Composite), center_roi);
-        let off = mean_rgb(&rig.read_view(1, DiagnosticTarget::Composite), center_roi);
-        (high, off)
+        mean_rgb(&rig.read(DiagnosticTarget::Composite), |[x, y]| {
+            (30..34).contains(&x) && (22..26).contains(&y)
+        })
     };
-    let (near_high, near_off) = sample_views(&mut rig, Vec3::new(-8., 0., -26.6), 60); // d = 3 m <= 4
-    let (mid1_high, mid1_off) = sample_views(&mut rig, Vec3::new(-8., 0., -21.6), 61); // d = 8 m -> reach 0.875
-    let (mid2_high, mid2_off) = sample_views(&mut rig, Vec3::new(-8., 0., -15.6), 62); // d = 14 m -> reach 0.453125
-    let (far_high, far_off) = sample_views(&mut rig, Vec3::new(-8., 0., -5.6), 63); // d = 24 m >= 20 -> reach 0.2
-    let (open_high, open_off) = sample_views(&mut rig, Vec3::new(8., 0., -6.8), 64); // sky_visibility = 1, d = 3 m
-
-    // Disable AmbientFloor on frame 65 (without resetting settled DDGI probes) to prove
-    // DDGI probes accumulated zero radiance from 60+ frames of active AmbientFloor.
-    for view in &mut rig.views {
-        view.input.ambient_floor = AmbientFloor::DEFAULT;
-    }
-    let (probes_only_high, probes_only_off) = sample_views(&mut rig, Vec3::new(-8., 0., -26.6), 65);
-
-    eprintln!(
-        "AmbientFloor: near=({near_high:?}/{near_off:?}), mid1=({mid1_high:?}/{mid1_off:?}), \
-         mid2=({mid2_high:?}/{mid2_off:?}), far=({far_high:?}/{far_off:?}), \
-         open=({open_high:?}/{open_off:?}), probes_only=({probes_only_high:?}/{probes_only_off:?})"
-    );
+    let eye = |distance: f32| Vec3::new(-8., 0., -29.6 + distance);
+    let near_high = sample(&mut rig, eye(3.), 60);
+    let mid1_high = sample(&mut rig, eye(8.), 61);
+    let mid2_high = sample(&mut rig, eye(14.), 62);
+    let far_high = sample(&mut rig, eye(24.), 63);
+    let open_high = sample(&mut rig, Vec3::new(8., 0., -6.8), 64);
+    // The floor must not feed back into the probes during the warmup.
+    rig.views[0].input.ambient_floor = AmbientFloor::DEFAULT;
+    let probes_only = sample(&mut rig, eye(3.), 65);
+    // All views share the same GI field. Disable it on the primary view
+    // for a separate frame to measure the fallback at the same wall.
+    rig.views[0].input.ambient_floor = floor;
+    rig.views[0].settings.dynamic_gi = settings::DynamicGiQuality::Off;
+    let near_off = sample(&mut rig, eye(3.), 66);
 
     let max_ch = |c: [f32; 3]| c[0].max(c[1]).max(c[2]);
-    // 1. Near occluded cave wall is clearly illuminated.
+    // 1. Only the view with dynamic GI can see that the sky is occluded.
     assert!(
-        near_high[2] > 0.10 && near_off[2] > 0.10,
+        near_high[2] > 0.10,
         "near occluded wall was not illuminated by AmbientFloor: high={near_high:?}, off={near_off:?}"
     );
     // 2. Monotonic distance attenuation matching smoothstep(4, 20, d) down to far_scale = 0.2.
@@ -1262,38 +763,22 @@ fn ambient_floor_attenuates_with_distance_respects_sky_visibility_and_injects_no
             floor.far_scale
         );
     }
-    // 3. Zero contribution where sky_visibility == 1.
-    assert!(
-        max_ch(open_high) < 1e-5 && max_ch(open_off) < 1e-5,
-        "AmbientFloor leaked onto sky_visibility=1 surface: high={open_high:?}, off={open_off:?}"
-    );
-    // 4. Zero DDGI bounce injection: High matches Off across distances and probes hold zero energy.
-    for (label, high, off) in [
-        ("near", near_high, near_off),
-        ("mid1", mid1_high, mid1_off),
-        ("mid2", mid2_high, mid2_off),
-        ("far", far_high, far_off),
+    for (name, rgb) in [
+        ("open sky", open_high),
+        ("no GI field", near_off),
+        ("probes alone", probes_only),
     ] {
-        for c in 0..3 {
-            let rel = (high[c] - off[c]).abs() / off[c].max(1e-3);
-            assert!(
-                rel <= PARITY,
-                "{label} ch {c}: DDGI High ({}) diverged from Off ({}) by {rel} under AmbientFloor",
-                high[c],
-                off[c]
-            );
-        }
+        assert!(
+            max_ch(rgb) < 1e-5,
+            "unexpected ambient light with {name}: {rgb:?}"
+        );
     }
-    assert!(
-        max_ch(probes_only_high) < 1e-4 && max_ch(probes_only_off) < 1e-5,
-        "DDGI probes accumulated non-zero bounce from AmbientFloor: high={probes_only_high:?}, off={probes_only_off:?}"
-    );
 }
 
 /// Deferred (`source_gi.wgsl`) vs inline (`DisabledLayers::deferred_gi`) parity
-/// under `IrradianceVolumeRole::Baseline` + active `AmbientFloor` within `PARITY` (AO off).
+/// with active `AmbientFloor` within `PARITY` (AO off).
 #[test]
-fn the_deferred_resolve_matches_inline_under_baseline_with_ambient_floor() {
+fn the_deferred_resolve_matches_inline_with_ambient_floor() {
     let Some(gpu) = gpu() else { return };
     let lens = View {
         size: [128, 96],
@@ -1334,32 +819,6 @@ fn the_deferred_resolve_matches_inline_under_baseline_with_ambient_floor() {
     rig.scene
         .set_dynamic_gi_volumes(&rig.gpu.device, &[ddgi])
         .unwrap();
-    // Baseline irradiance volume spans both inside and outside DDGI with varied sky visibility
-    // (0.0 -> 1.0) and zero own irradiance in the dark cells so AmbientFloor dominates there.
-    let field = IrradianceVolume {
-        origin: Vec3::new(-4., -1.0, -4.),
-        cell_size: Vec3::ONE,
-        cells: [8, 4, 6],
-        role: IrradianceVolumeRole::Baseline,
-        step: 0.0,
-    };
-    rig.scene
-        .set_irradiance_volume(&rig.gpu.device, &rig.gpu.queue, Some(field))
-        .unwrap();
-    fill_irradiance_volume(&mut rig, field, |[x, _, _]| {
-        let sky = match x {
-            0..=1 => 0.0,
-            2 => 0.25,
-            3 => 0.5,
-            4 => 0.75,
-            _ => 1.0,
-        };
-        IrradianceCell {
-            irradiance: AmbientCube::default(),
-            sky_visibility: [sky; 6],
-        }
-    });
-
     let grey = |base: f32| Material {
         name: "ambient floor parity".into(),
         base: [base, base, base, 1.],
@@ -1441,7 +900,7 @@ fn the_deferred_resolve_matches_inline_under_baseline_with_ambient_floor() {
         }
     }
     eprintln!(
-        "Baseline + AmbientFloor parity: {lit} pixels deferred; max departure {} at {:?} \
+        "AmbientFloor parity: {lit} pixels deferred; max departure {} at {:?} \
          (deferred {:?}, inline {:?}, resolved {:?})",
         most.0,
         most.1,
@@ -1451,11 +910,11 @@ fn the_deferred_resolve_matches_inline_under_baseline_with_ambient_floor() {
     );
     assert!(
         lit > (lens.size[0] * lens.size[1] / 4) as usize,
-        "Baseline + AmbientFloor must defer opaque pixels (deferred {lit})"
+        "AmbientFloor must defer opaque pixels (deferred {lit})"
     );
     assert!(
         most.0 <= PARITY,
-        "Baseline + AmbientFloor deferred vs inline departed by {} at {:?}",
+        "AmbientFloor deferred vs inline departed by {} at {:?}",
         most.0,
         most.1
     );

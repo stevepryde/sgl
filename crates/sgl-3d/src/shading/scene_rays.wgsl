@@ -4,7 +4,7 @@
 // (scene::rays::instances): what the record lacks for a ray, the inverse of
 // its pose, which takes a world ray into its model's space, and its model's
 // first mesh record and BVH root (zero when it has no triangles). A hit
-// reads its pose, flags and ambient cube from its object record.
+// reads its pose and flags from its object record.
 struct SceneRayInstance {
  inverse_world:mat4x4<f32>,
  mesh_word:u32,
@@ -22,14 +22,13 @@ struct SceneHit {
  geometric_normal:vec3<f32>, front_face:bool, uv:vec2<f32>, color:vec4<f32>,
  instance_id:u32, instance_flags:u32, mesh_id:u32, primitive_id:u32,
  material_word:u32, barycentrics:vec2<f32>,
- tangent:vec3<f32>, bitangent:vec3<f32>, lightmap_uv:vec2<f32>, lightmap_bounds:vec4<f32>, authored_tangent:vec4<f32>,
+ tangent:vec3<f32>, bitangent:vec3<f32>, authored_tangent:vec4<f32>,
  uv1:vec2<f32>, tangent1:vec3<f32>, bitangent1:vec3<f32>,
 }
 // A material's record: its values, textures and binding flags
-// (MATERIAL_BINDING_*: lightmap eligibility, derivative frames, casting
-// no directional shadow), and the
-// word it starts at, where its map bindings' transforms are read
-// (scene_map_uv).
+// (MATERIAL_BINDING_*: vertex frames, casting no directional shadow),
+// and the word it starts at, where its map bindings' transforms are
+// read (scene_map_uv).
 struct SceneMaterial {
  values:Material,
  textures:array<u32,SCENE_TEXTURES>, flags:u32, word:u32,
@@ -374,16 +373,13 @@ fn scene_vertex_position(at:u32)->vec3<f32> {
  return scene_v3(at+PACKED_VERTEX_POSITION);
 }
 fn scene_vertex_frame(at:u32)->PackedFrame {
- return packed_vertex_frame(scene_source[at+PACKED_VERTEX_FRAME],scene_source[at+PACKED_VERTEX_FRAME_CHART]);
+ return packed_vertex_frame(scene_source[at+PACKED_VERTEX_FRAME],scene_source[at+PACKED_VERTEX_FRAME_HANDED]);
 }
 fn scene_vertex_uv(at:u32,rect:vec4<f32>)->vec2<f32> {
  return packed_vertex_uv(scene_source[at+PACKED_VERTEX_UV],rect);
 }
 fn scene_vertex_color(at:u32)->vec4<f32> {
  return packed_vertex_color(scene_source[at+PACKED_VERTEX_COLOR]);
-}
-fn scene_vertex_lightmap_uv(at:u32)->vec2<f32> {
- return packed_vertex_lightmap_uv(scene_source[at+PACKED_VERTEX_LIGHTMAP_UV]);
 }
 // Vertex `vertex`'s second UV set of the mesh whose record is at `mesh`:
 // zero for a mesh without one.
@@ -393,16 +389,6 @@ fn scene_vertex_uv1(mesh:u32,vertex:u32)->vec2<f32> {
   return vec2(0.);
  }
  return packed_vertex_uv(scene_source[at+SCENE_UV1_VERTICES+vertex],scene_v4(at+SCENE_UV1_RECT));
-}
-// The word where its lightmap chart's bounds lie, in the chart table of the
-// mesh whose record is at `mesh`: never 0, which the source's header holds.
-fn scene_vertex_lightmap_chart(mesh:u32,at:u32)->u32 {
- let chart=packed_vertex_chart(scene_source[at+PACKED_VERTEX_FRAME_CHART]);
- return scene_source[mesh+SCENE_MESH_CHARTS]+chart*SCENE_CHART_WORDS;
-}
-// Its lightmap chart's bounds.
-fn scene_vertex_lightmap_bounds(mesh:u32,at:u32)->vec4<f32> {
- return scene_v4(scene_vertex_lightmap_chart(mesh,at));
 }
 // Vertex `vertex`'s shader data of the mesh whose record is at `mesh`: zero
 // for a mesh without any.
@@ -443,8 +429,7 @@ fn scene_deformed_frame(normals:u32,mesh:u32,vertex:u32)->PackedFrame {
 // Vertex `vertex` of the mesh whose record is at `mesh` as instance `index`
 // shows it this frame, as the pulled passes read it: deformed when the
 // instance deforms (its object record's deformed slot), else its packed
-// rest position and frame. Its UV, colour and lightmap UV are its packed
-// ones either way, which deformation leaves.
+// rest position and frame. Deformation leaves its UVs and colour unchanged.
 fn scene_shown_position(index:u32,mesh:u32,vertex:u32)->vec3<f32> {
  let deformed=objects[index].deformed_positions;
  if deformed!=0u {
@@ -558,8 +543,6 @@ fn scene_decode_hit(raw:RawSceneHit,origin:vec3<f32>,direction:vec3<f32>)->Scene
  }
  result.uv=uv0*b.x+uv1*b.y+uv2*b.z;
  result.color=scene_interpolated_color(vertices,b);
- result.lightmap_uv=scene_vertex_lightmap_uv(vertices.x)*b.x+scene_vertex_lightmap_uv(vertices.y)*b.y+scene_vertex_lightmap_uv(vertices.z)*b.z;
- result.lightmap_bounds=scene_vertex_lightmap_bounds(mesh,vertices.x);
  result.instance_id=index;
  result.instance_flags=objects[index].flags;
  result.mesh_id=raw.intersection.z;

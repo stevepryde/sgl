@@ -188,11 +188,8 @@ settings SGL3D has today.
    weights whose f32 sum is finite and positive before normalization.
    Games keep authored sources, export recipes and gameplay RON.
    Scene input validation rejects non-finite material `normal_scale`,
-   `coat_normal_scale` and `bump_scale` with `InvalidMaterialFactors`,
-   non-finite lightmap `uv_scale_offset` with `InvalidLightmap`, and baked
-   ambient-cube channels outside finite `0..=65504` with `InvalidIrradiance`.
-   Rejected setters retain the previous content; finite signed scales and
-   chart offsets remain valid.
+   `coat_normal_scale` and `bump_scale` with `InvalidMaterialFactors`.
+   Rejected setters retain the previous content. Finite signed scales remain valid.
    A game's material shaders (`Scene::add_shader`: WGSL vertex and surface
    functions SGL3D composes into its own programs) are its content, never
    SGL3D's built-in look: SGL3D ships no water, wind or glass equations,
@@ -484,9 +481,8 @@ current capabilities and limits.
   frame ([#833](https://github.com/stevepryde/sgl/issues/833))
   ([Sky](sgl3d-architecture.md#designs-that-span-stages)).
 - **Dynamic diffuse GI (11,
-  [#21](https://github.com/stevepryde/sgl/issues/21)):** a volume of probes
-  the game places lights surfaces with bounce light alongside game-authored
-  lightmaps, irradiance atlases and ambient cubes
+  [#21](https://github.com/stevepryde/sgl/issues/21)):** a game-placed volume of
+  probes lights static and moving surfaces with bounce light
   ([dynamic GI](../crates/sgl-3d/docs/features.md#lighting-and-shadows)), scrolled
   with the player by whole spacings.
 - **Hardware ray-traced reflections and shadows (13,

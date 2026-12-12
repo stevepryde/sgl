@@ -33,8 +33,6 @@ fn floor(half: f32) -> Asset {
             .map(|(x, z)| Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [x * half, 0., z * half],
                 normal: [0., 1., 0.],
                 uv: [0.; 2],

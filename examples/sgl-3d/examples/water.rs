@@ -216,8 +216,6 @@ fn cuboid(center: Vec3, size: Vec3, rotation: Quat, material: usize) -> CpuMesh 
             mesh.vertices.push(Vertex {
                 uv1: [0.0; 2],
                 tangent: [tangent.x, tangent.y, tangent.z, 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: (center + rotation * local).to_array(),
                 normal: (rotation * normal).to_array(),
                 uv: [(s + 1.) * 0.5, (t + 1.) * 0.5],
@@ -239,8 +237,6 @@ fn quad(origin: Vec3, u: Vec3, v: Vec3, material: usize) -> CpuMesh {
             .map(|[s, t]| Vertex {
                 uv1: [0.0; 2],
                 tangent: [tangent.x, tangent.y, tangent.z, 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: (origin + u * s + v * t).to_array(),
                 normal,
                 uv: [s, t],
@@ -552,8 +548,6 @@ fn chunk(origin: Vec3, material: MaterialId, morph: bool) -> (ModelMesh, Vec<[f3
             vertices.push(Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [x, 0., z],
                 normal: [0., 1., 0.],
                 uv: [world.x / TILE, -world.z / TILE],
@@ -727,8 +721,6 @@ fn lake(seconds: f32, material: MaterialId) -> ModelMesh {
             vertices.push(Vertex {
                 uv1: [0.0; 2],
                 tangent: [1., 0., 0., 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [x, 0., z],
                 normal: normal.to_array(),
                 uv: [s, t],

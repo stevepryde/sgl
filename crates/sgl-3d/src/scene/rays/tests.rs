@@ -125,7 +125,7 @@ impl Fixture {
                     [min.min(p), max.max(p)]
                 },
             );
-            let mut prepared = super::prepare_model(&meshes, crate::RayData::Enabled).unwrap();
+            let mut prepared = super::prepare_model(&meshes, crate::RayData::Enabled);
             let placed = rays
                 .place_model(device, queue, &mut prepared, &material_words)
                 .unwrap();
@@ -212,8 +212,6 @@ pub(super) fn triangle(x: f32, z: f32, back: bool, material: usize) -> CpuMesh {
     .map(|(p, uv)| Vertex {
         uv1: [0.0; 2],
         tangent: [0.0; 4],
-        lightmap_bounds: [0., 0., 1., 1.],
-        lightmap_uv: [0.; 2],
         position: [p[0] + x, p[1], p[2] + z],
         normal: [0., 0., 1.],
         uv,

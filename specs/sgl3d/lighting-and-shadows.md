@@ -6,15 +6,7 @@ Part of [SGL3D architecture](../sgl3d-architecture.md#designs-that-span-stages).
 
 The `Scene` holds point, spot and rectangle lights as
 [scene content](scene-content.md); directional lights and the hemisphere fill
-are typed frame input. Each scene light says whether it is baked, in which case it
-lights only receivers without baked lighting, as Godot's `BAKE_STATIC`
-lights skip only lightmapped meshes: moving instances, and static receivers
-with no baked map because baked lighting is off, or their material is not
-lightmapped and either no irradiance atlas is installed or their lightmap
-UV is unassigned ((0,0) or negative). A chart's black outside its cropped
-bounds is part of its bake. Baked diffuse makes that determination once,
-per receiver and never from where a fragment falls in its chart, and the
-light loop and any shadow that follows a baked light use it. Each scene
+are typed frame input. Scene lights reach static and moving receivers alike. Each scene
 light carries a specular scale so a fixture already visible as an emitter
 is not highlighted twice. The camera's lights and decals are culled on
 the GPU into its screen's tiles of 32 pixels by the light culling stage,
@@ -162,8 +154,8 @@ resolutions, which the renderer may unify later), and writes the
 `Rgba8Unorm` storage array of four layers, one 8-bit visibility per
 slot, `RT_SHADOW_LIGHTS` (16, Wicked's `MAX_RTSHADOWS`) slots in all (a
 core storage format, where Wicked's `R8_UNORM` array is not one in
-wgpu 30), and the **slot table**, a uniform naming each slot's light,
-whether its history restarts and whether its light is baked, both lent
+wgpu 30), and the **slot table**, a uniform naming each slot's light
+and whether its history restarts. The stage lends both
 to the lighting pass at its group
 3 ([Bind groups](shared-contracts.md)); the lighting pass's camera surfaces
 take a light's slot visibility in place of its map through the one
@@ -184,9 +176,7 @@ register's S-36). A planning pass draws both, so their programs are ready
 for a frame that reads them; a probe capture draws its own. Slot 0 is
 the directional light with the frame's cascades; slots 1 to 15 go to the
 casting local lights that reach the camera's view in the local atlas's
-own ranking (excluding baked lights whose range reaches no visible
-opaque or masked receiver that takes baked lights, `SlotLights::fill`,
-S-39, keeping the best-ranked light when pruning would empty every slot),
+own ranking, subject to the shadow opacity cutoff. The ranking is
 a value the renderer passes from the atlas's plan, so a
 light with a slot is one the atlas places too, and a light keeps its slot
 while it is seen, as it keeps its atlas slots, so the slot's history is
@@ -202,8 +192,7 @@ parallel against light range and rectangle half-space
 (`traced_group_reached`, #1079), then casts,
 per pixel and per surviving slot whose light reaches the surface (a point or spot
 within its range, a spot within its cone, every light on the lit side;
-97–210) and, for a baked light (`Light::baked`), whose surface takes
-baked lights, one visibility ray from the surface position with Wicked's
+97–210), one visibility ray from the surface position with Wicked's
 `TMin` of 0.01 to the light (a directional light to infinity, 117), with
 no receiver exclusion, since the two-pass form writes the source identity
 in the lighting pass, after the trace, and Wicked uses none (its `TMin`
@@ -236,38 +225,8 @@ a surface with a clearcoat normal map may still lie inside it, where both
 lobes' light is near none) (#771), and the `TMin` keeps it
 from the rest of its receiver, as in Wicked. A pixel the G-buffer drew nothing lit at (an unlit material)
 casts no ray and is the sky to the passes that follow, which keeps its
-zero visibility out of its lit neighbours' upsample. A baked light lights
-only the surfaces that take baked lights, the moving instances and the
-static ones without baked lighting (`takes_baked_lights`, which the
-lighting pass and the dynamic GI volume's probe hits apply), so the
-trace casts no ray toward it at a surface with baked lighting, which on
-the consumer's tunnels was most of the rays (#227): the G-buffer records
-whether a lit surface takes baked lights ([G-buffer](shared-contracts.md)),
-from the lighting pass's own function on the same surface, and the slot
-table a bit for each slot whose light is baked, which the slots set each
-frame from the scene's light, a slot whose light turns baked or live
-restarting. Such a slot holds 1 there wherever the light reaches, the
-stage's decision (RD-2): Wicked traces no static light live (every
-static light, directional, point, spot or rectangle, gets a zeroed
-culling sphere, 4323a33 `wiRenderer.cpp` 4785, 4884–4889, 4969 and
-5051, so light culling never lists it, `lightCullingCS.hlsl` 384, and
-its upsample skips static lights, `rtshadow_upsampleCS.hlsl` 91), and
-none of the engines checked (Wicked, Godot) skips a light per receiver
-inside a denoised mask. No lighting at the pixel reads the value, but the
-upsample, which weighs a texel by depth alone, and the denoiser, whose
-tile classification clamps history to a neighbourhood that ignores depth
-and whose filters weigh a similar depth and normal fully, carry it onto
-receivers beside it that do take the light, a moving instance's edges
-over a lightmapped floor or one a few pixels across: 1 there is what most
-of that floor's rays found under the light, where 0 would darken those
-edges and take the light from a small receiver, and a 1 carried onto a
-pixel the light does not reach is multiplied by a lighting term of 0. The
-unlit pixel's treatment, the sky's depth for the passes after, cannot
-serve: depth is one per pixel, and the pixel still takes the directional
-light's and the live lights' slots. Should captures show the fill
-carried visibly, the alternative is to exclude a receiver per slot, its
-flag carried to the upsample and a lane's `IsShadowReciever` in the denoiser's
-port. The end of the ray is drawn on the light (Wicked
+zero visibility out of its lit neighbours' upsample. The end of the ray
+is drawn on the light (Wicked
 104–106, 124–127, 153–159, 186–188): a point on the disc of the light's
 radius (`LightShape::Point` and `Spot` gain `radius`, metres; Wicked's
 `LightComponent::radius`, 0.025) about a point or spot light, the disc

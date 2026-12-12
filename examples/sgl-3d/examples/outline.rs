@@ -45,8 +45,6 @@ fn block(size: Vec3, base: [f32; 4]) -> Asset {
                     tangent: (u.extend(1.)).to_array(),
                     uv: [(x + 1.) * 0.5, (y + 1.) * 0.5],
                     color: [1.; 4],
-                    lightmap_uv: [0.; 2],
-                    lightmap_bounds: [0., 0., 1., 1.],
                 });
             }
             indices.extend([0, 1, 2, 0, 2, 3].map(|index| start + index));

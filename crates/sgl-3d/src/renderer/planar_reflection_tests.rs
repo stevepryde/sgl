@@ -49,8 +49,6 @@ fn quad(corners: [(Vec3, Vec3); 4], material: crate::asset::Material) -> Asset {
             .map(|(position, normal)| crate::asset::Vertex {
                 uv1: [0.0; 2],
                 tangent: [1., 0., 0., 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: position.to_array(),
                 normal: normal.to_array(),
                 uv: [0.; 2],
@@ -727,7 +725,6 @@ fn a_map_on_the_second_set_through_a_transform_holds_in_a_mirror() {
                 uv: [0.9, 0.5],
                 uv1: [(1. - x) * 0.5, 0.5],
                 color: [1.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
                 ..bytemuck::Zeroable::zeroed()
             })
             .to_vec(),

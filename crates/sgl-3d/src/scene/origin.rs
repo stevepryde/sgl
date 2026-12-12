@@ -39,10 +39,8 @@ impl Scene {
         if to == Vec3::ZERO {
             return Ok(());
         }
-        // The dynamic GI volumes' and the irradiance volume's origins are
-        // kept in the frame the scene was created in (`dynamic_gi`,
-        // `irradiance_volume`), so they translate with the sum; the
-        // irradiance volume's cells are about its origin.
+        // Dynamic GI origins stay in the frame the scene was created in,
+        // so they translate with the sum.
         self.origin += to.as_dvec3();
         self.instances
             .move_origin(to, &self.models, &mut self.ray_instances);

@@ -230,7 +230,7 @@ pub(super) fn sample_stack(
                 r#"{library}
 @group(0) @binding(0) var<uniform> frame:Frame;
 @group(0) @binding(1) var dynamic_gi_probes:texture_2d_array<f32>;
-@group(0) @binding(2) var baked_sampler:sampler;
+@group(0) @binding(2) var linear_sampler:sampler;
 struct Query {{ position:vec4<f32>, geometry_normal:vec4<f32>, normal:vec4<f32>, view:vec4<f32>, answer:vec4<f32> }}
 @group(0) @binding(3) var<storage,read_write> queries:array<Query>;
 @compute @workgroup_size(1) fn observe(@builtin(global_invocation_id) id:vec3<u32>) {{
@@ -709,7 +709,7 @@ fn a_wall_on_an_interior_lattice_plane_with_void_behind_it_takes_its_interior_ce
                 r#"{library}
 @group(0) @binding(0) var<uniform> frame:Frame;
 @group(0) @binding(1) var dynamic_gi_probes:texture_2d_array<f32>;
-@group(0) @binding(2) var baked_sampler:sampler;
+@group(0) @binding(2) var linear_sampler:sampler;
 struct Query {{ position:vec4<f32>, geometry_normal:vec4<f32>, normal:vec4<f32>, view:vec4<f32>, answer:vec4<f32> }}
 @group(0) @binding(3) var<storage,read_write> queries:array<Query>;
 @compute @workgroup_size(1) fn observe(@builtin(global_invocation_id) id:vec3<u32>) {{

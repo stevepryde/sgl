@@ -1,13 +1,12 @@
 //! A model's words in the ray source, prepared without the source
-//! (`prepare_model`): its mesh records, chart table, section tables, packed
+//! (`prepare_model`): its mesh records, section tables, packed
 //! vertices, indices and BVH, addressed from zero, which
 //! `SceneRays::place_model` places and rebases.
-use super::charts::{CHART_WORDS, ChartTables, chart_tables};
 use super::{RayMeshWords, RayModel, VERTEX_WORDS, bvh, words};
 use crate::asset::Vertex;
 use crate::counters::{BuildStep, step};
+use crate::scene::RayData;
 use crate::scene::mesh_ranges::MeshRanges;
-use crate::scene::{RayData, SceneError};
 use crate::shading::packed_vertex::{self, PackedVertex, UvRect};
 use glam::Vec3;
 use std::ops::Range;
@@ -37,28 +36,18 @@ pub(crate) struct PreparedRayModel {
 }
 
 /// `meshes`' words, addressed from zero, which `SceneRays::place_model`
-/// places: its mesh records, each mesh's chart table, each mesh's section
-/// table, each mesh's packed vertices (`shading::packed_vertex`), from a
-/// multiple of `VERTEX_WORDS`, indices and shader data, where it has any,
-/// and its BVH. The geometry is
-/// validated: indices name vertices, positions, UVs and lightmap UVs are
-/// finite and normals are finite and not zero. Refuses a mesh whose vertices name more than 65,536
-/// distinct lightmap chart bounds.
+/// places: its mesh records and section tables, each mesh's packed
+/// vertices (`shading::packed_vertex`) aligned to `VERTEX_WORDS`, indices,
+/// and optional shader data and second UV stream,
+/// and its BVH. The geometry has already been validated: indices name
+/// vertices, positions and UVs are finite and normals are finite and nonzero.
 /// Shared raster/ray geometry stays in one source, as NVIDIA recommends
 /// (Practical Tips for Optimizing Ray Tracing, developer.nvidia.com/blog/?p=58067).
 /// The immutable opt-out omits only the BVH appended after that geometry.
-pub(crate) fn prepare_model(
-    meshes: &[RayMesh<'_>],
-    ray_data: RayData,
-) -> Result<PreparedRayModel, SceneError> {
+pub(crate) fn prepare_model(meshes: &[RayMesh<'_>], ray_data: RayData) -> PreparedRayModel {
     let table_word = meshes.len() * MESH_WORDS;
     let vertex_block = |word: usize| word.next_multiple_of(VERTEX_WORDS as usize);
     let (mut words, mesh_words, len) = step(BuildStep::Pack, || {
-        let ChartTables {
-            entries: table,
-            starts,
-            indices: charts,
-        } = chart_tables(meshes)?;
         let sections: Vec<Vec<SectionRecord>> = meshes
             .iter()
             .map(|mesh| {
@@ -72,19 +61,15 @@ pub(crate) fn prepare_model(
             .iter()
             .map(|table| table.len() * SECTION_WORDS)
             .sum();
-        let len = meshes.iter().fold(
-            table_word + table.len() * CHART_WORDS + section_words,
-            |len, mesh| {
-                vertex_block(len)
-                    + mesh.vertices.len() * words::<PackedVertex>()
-                    + mesh.indices.len()
-                    + mesh.shader_data.len() * words::<[f32; 4]>()
-                    + uv1_words(mesh.vertices)
-            },
-        );
+        let len = meshes.iter().fold(table_word + section_words, |len, mesh| {
+            vertex_block(len)
+                + mesh.vertices.len() * words::<PackedVertex>()
+                + mesh.indices.len()
+                + mesh.shader_data.len() * words::<[f32; 4]>()
+                + uv1_words(mesh.vertices)
+        });
         let mut words = vec![0u32; table_word];
         words.reserve(len - words.len());
-        words.extend_from_slice(bytemuck::cast_slice(&table));
         let mut section_tables = Vec::with_capacity(meshes.len());
         for table in &sections {
             section_tables.push(words.len() as u32);
@@ -92,14 +77,12 @@ pub(crate) fn prepare_model(
         }
         let mut first_vertex = 0;
         let mut mesh_words = Vec::with_capacity(meshes.len());
-        for (index, (mesh, charts)) in meshes.iter().zip(&charts).enumerate() {
+        for (index, mesh) in meshes.iter().enumerate() {
             let uv = UvRect::of(mesh.vertices.iter().map(|vertex| vertex.uv));
             words.resize(vertex_block(words.len()), 0);
             let vertices = words.len() as u32;
-            for (vertex, &chart) in mesh.vertices.iter().zip(charts) {
-                words.extend_from_slice(bytemuck::cast_slice(&[packed_vertex::pack(
-                    vertex, &uv, chart,
-                )]));
+            for vertex in mesh.vertices {
+                words.extend_from_slice(bytemuck::cast_slice(&[packed_vertex::pack(vertex, &uv)]));
             }
             let indices = words.len() as u32;
             words.extend_from_slice(mesh.indices);
@@ -135,7 +118,6 @@ pub(crate) fn prepare_model(
                 indices,
                 material_word: 0,
                 first_vertex,
-                charts: (table_word + starts[index] * CHART_WORDS) as u32,
                 uv_rect: uv.words(),
                 sections: section_tables[index],
                 section_count: sections[index].len() as u32,
@@ -144,8 +126,8 @@ pub(crate) fn prepare_model(
             }]));
             first_vertex += mesh.vertices.len() as u32;
         }
-        Ok::<_, SceneError>((words, mesh_words, len))
-    })?;
+        (words, mesh_words, len)
+    });
     debug_assert_eq!(words.len(), len, "a model's geometry fills its words");
     // Align the BVH start to 16 words (64 bytes = one GPU cache line) so every
     // interior node stays inside one cache line once placed at a 16-word base.
@@ -164,13 +146,13 @@ pub(crate) fn prepare_model(
             },
         ),
     };
-    Ok(PreparedRayModel {
+    PreparedRayModel {
         words,
         meshes: meshes.len(),
         bvh,
         built_bvh: built,
         mesh_words,
-    })
+    }
 }
 
 /// The words `vertices`' second UV set takes after its mesh's shader data:
@@ -186,8 +168,8 @@ fn uv1_words(vertices: &[Vertex]) -> usize {
 
 /// Names each mesh's material record in the mesh records `records` holds,
 /// one material word per record, and adds `base` to the words where each
-/// record's vertices, indices, chart table, section table, shader data and
-/// second UV set (where it has any) start; a section's first index is relative to its
+/// record's vertices, indices, section table, shader data and second UV set
+/// (where it has any) start. A section's first index is relative to its
 /// mesh's indices and needs none.
 fn rebase_records(records: &mut [u32], base: u32, materials: &[u32]) {
     let records: &mut [MeshRecord] = bytemuck::cast_slice_mut(records);
@@ -199,7 +181,6 @@ fn rebase_records(records: &mut [u32], base: u32, materials: &[u32]) {
     for (record, &material_word) in records.iter_mut().zip(materials) {
         record.vertices += base;
         record.indices += base;
-        record.charts += base;
         record.sections += base;
         if record.shader_data != 0 {
             record.shader_data += base;
@@ -251,8 +232,8 @@ impl PreparedRayModel {
 }
 
 /// A mesh's record in the source: where its packed vertices and indices
-/// start, its material's record, its first vertex among its model's, where
-/// its own chart table starts, the rectangle its packed UVs span
+/// start, its material's record, its first vertex among its model's,
+/// the rectangle its packed UVs span
 /// (`UvRect::words`), where its section table starts, with its sections,
 /// which the GPU draw lists cull by, where its shader data starts, 0
 /// without any, and where its second UV set starts, 0 without one.
@@ -263,7 +244,6 @@ pub(super) struct MeshRecord {
     pub indices: u32,
     pub material_word: u32,
     pub first_vertex: u32,
-    pub charts: u32,
     pub uv_rect: [f32; 4],
     pub sections: u32,
     pub section_count: u32,
@@ -326,7 +306,7 @@ pub(super) const MESH_WORDS: usize = std::mem::size_of::<MeshRecord>() / 4;
 #[cfg(test)]
 mod record_tests {
     use super::{
-        CHART_WORDS, MESH_WORDS, MeshRecord, RayMesh, SECTION_PAIRED, SECTION_WORDS, SectionRecord,
+        MESH_WORDS, MeshRecord, RayMesh, SECTION_PAIRED, SECTION_WORDS, SectionRecord,
         VERTEX_WORDS, prepare_model, rebase_records,
     };
     use crate::asset::Vertex;
@@ -336,17 +316,15 @@ mod record_tests {
     use wasm_bindgen_test::wasm_bindgen_test;
 
     // Plausible defects: a rebased mesh record that names another mesh's
-    // vertices, indices or chart table, or the block's first words, so a
+    // vertices or indices, or the block's first words, so a
     // ray or pulled pass reads the wrong geometry (as when the base is added
-    // to the wrong field, or a record is skipped); a chart that several
-    // meshes name indexed in only the first one's table; a material word
+    // to the wrong field, or a record is skipped); a material word
     // given to the wrong mesh; or a section table that is not the mesh's own, or
     // whose sections skip, repeat or misbound its triangles, so a GPU-built
     // list draws another mesh's triangles or culls one it shows. The oracle
     // is the test's own meshes: each rebased record, less the base, must
     // start at its mesh's own vertices (their positions, which pack as
-    // given) and indices in the prepared words, name through its vertices'
-    // chart indices its mesh's own lightmap bounds in its chart table, carry
+    // given) and indices in the prepared words, carry
     // its mesh's material word, and name a section table whose sections of at
     // most 128 triangles each take up the mesh's indices in order, once,
     // each bounding its own triangles' positions. A BLAS reads
@@ -356,19 +334,12 @@ mod record_tests {
     // a BLAS must be the record's. CPU only.
     #[wasm_bindgen_test(unsupported = test)]
     fn rebased_records_address_their_own_geometry() {
-        // Each mesh's vertices, indices and chart bounds differ from every
-        // other's from their first word; its odd vertices name a chart every
-        // mesh names.
+        // Each mesh has distinct first vertex and index words.
         let mesh = |count: u32, salt: f32| -> (Vec<Vertex>, Vec<u32>) {
             let vertices = (0..count)
                 .map(|index| Vertex {
                     position: [salt, index as f32, -salt],
                     normal: [0., 0., 1.],
-                    lightmap_bounds: if index % 2 == 1 {
-                        [0., 0., 1., 1.]
-                    } else {
-                        [salt, 0., salt + 0.5, 1.]
-                    },
                     ..bytemuck::Zeroable::zeroed()
                 })
                 .collect();
@@ -393,7 +364,7 @@ mod record_tests {
                 shader_data: &[],
             })
             .collect();
-        let mut prepared = prepare_model(&rays, crate::RayData::Enabled).unwrap();
+        let mut prepared = prepare_model(&rays, crate::RayData::Enabled);
         // A model's range starts at a multiple of the stride.
         let (base, materials) = (8_750 * VERTEX_WORDS, [11, 22, 33, 44]);
         rebase_records(
@@ -420,17 +391,11 @@ mod record_tests {
                 [vertices.len(), indices.len()].map(|count| count as u32)
             );
             let first = (record.vertices - base) as usize;
-            let charts = (record.charts - base) as usize;
             for (index, vertex) in vertices.iter().enumerate() {
                 let packed: &PackedVertex = bytemuck::from_bytes(bytemuck::cast_slice(
                     &prepared.words[first + index * packed_words..][..packed_words],
                 ));
                 assert_eq!(packed.position, vertex.position);
-                let chart = (packed.frame_chart >> 16) as usize;
-                let bounds: &[f32] = bytemuck::cast_slice(
-                    &prepared.words[charts + chart * CHART_WORDS..][..CHART_WORDS],
-                );
-                assert_eq!(bounds, vertex.lightmap_bounds);
             }
             let at = (record.indices - base) as usize;
             assert_eq!(&prepared.words[at..at + indices.len()], &indices[..]);

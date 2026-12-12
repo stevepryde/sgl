@@ -58,7 +58,7 @@ fn source_lobes(normals:vec4<f32>,material:GBufferMaterial,f0:vec4<f32>,anisotro
 // A lobe's environment and probe specular at `world` along `lobe`, occluded
 // (occlusion_environment_bent): the probes' by `material_occlusion` and the
 // frame's `ambient_occlusion` bent-normal cone, the sky's by those with the
-// volumes' directional `sky_visibility`.
+// cascades' directional `sky_visibility`.
 fn source_occluded_environment(world:vec3<f32>,lobe:SpecularLobe,coat:bool,environment_scale:f32,tile:u32,material_occlusion:f32,ambient_occlusion:vec4<f32>,sky_visibility:f32,f0:vec3<f32>)->vec3<f32> {
  let environment=source_environment(world,lobe.direction,lobe.roughness,environment_scale,tile);
  return occlusion_environment_bent(lobe,coat,environment.probes,environment.sky,material_occlusion,ambient_occlusion,sky_visibility,f0);
@@ -116,7 +116,7 @@ struct CompletedSource {
 // transparent stage draws into the incident radiance before composition
 // runs. Incident radiance includes both lobes so another receiver
 // sees the fully lit source, independently of tracing. The ambient light's
-// `sky_visibility` is the volumes' a(n) at it. An opaque
+// `sky_visibility` is the cascades' a(n) at it. An opaque
 // receiver's alpha is 1, as glTF's OPAQUE and MASK modes ignore its
 // material's, where lit colour's alpha held its multiple scattering's share;
 // the sky keeps `alpha`.

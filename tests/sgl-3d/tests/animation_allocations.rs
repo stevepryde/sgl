@@ -237,8 +237,6 @@ mod gpu {
             uv: [0.; 2],
             tangent: [1., 0., 0., 1.],
             color: [1.; 4],
-            lightmap_uv: [0.; 2],
-            lightmap_bounds: [0., 0., 1., 1.],
         };
         Asset {
             meshes: vec![CpuMesh {

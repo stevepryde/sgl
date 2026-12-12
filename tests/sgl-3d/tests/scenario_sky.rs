@@ -147,8 +147,6 @@ fn square(centre: Vec3, normal: Vec3, size: f32, (metallic, roughness): (f32, f3
                     uv: [0.; 2],
                     color: [1.; 4],
                     tangent,
-                    lightmap_bounds: [0., 0., 1., 1.],
-                    lightmap_uv: [0.; 2],
                 })
                 .to_vec(),
             indices: vec![0, 1, 2, 0, 2, 3],

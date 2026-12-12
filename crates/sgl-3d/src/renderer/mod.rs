@@ -319,8 +319,7 @@ impl Renderer {
     }
 
     /// The device's binding tier: `Extended` where it binds 48 or more
-    /// sampled textures per shader stage, else `Basic`, on which baked
-    /// light is non-directional, dynamic GI is off
+    /// sampled textures per shader stage, else `Basic`, on which dynamic GI is off
     /// (`dynamic_gi_in_effect`), no volume path is measured
     /// (`volume_paths_in_effect`) and a material's anisotropy map gives way
     /// to its factors. Fixed for the device; `graphics_device::limits` requests

@@ -29,8 +29,6 @@ fn grid(cells: u32, side: f32, seed: u32, material: usize) -> CpuMesh {
             vertices.push(Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [at(column), hash as f32 * 1e-3, at(row)],
                 normal: [0., 1., 0.],
                 uv: [column as f32 / cells as f32, row as f32 / cells as f32],

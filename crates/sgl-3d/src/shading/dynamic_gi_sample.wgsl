@@ -1,6 +1,6 @@
 // The dynamic GI cascades' irradiance and sky visibility at a receiver,
 // which the one determination of indirect diffuse light takes
-// (surface.wgsl). Reads `frame`, `dynamic_gi_probes` and `baked_sampler`.
+// (surface.wgsl). Reads `frame`, `dynamic_gi_probes` and `linear_sampler`.
 //
 // Ports Wicked Engine df44c3db4c4927492bc9c791eac715d98d7ed091's
 // ddgi_sample_irradiance (WickedEngine/shaders/ShaderInterop_DDGI.h
@@ -28,7 +28,7 @@
 // fallback; the volume's share fades to
 // nothing over the one spacing past its extent, as RTXGI's volume blend
 // weight fades (volume_share.wgsl); f32 in place of half; the sampler is
-// `baked_sampler`; a probe's texels are where the volume's scroll stores
+// `linear_sampler`; a probe's texels are where the volume's scroll stores
 // them (ddgi_probe_stored).
 // Changed, the weights, to those NVIDIA RTXGI's DDGIGetVolumeIrradiance
 // takes (practice only; its code is not copied): the whole wrap-shading weight
@@ -278,7 +278,7 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
    let depth_at=vec2<f32>(ddgi_probe_depth_pixel(stored,probes))+ddgi_probe_oct_texels(DDGI_DEPTH_RESOLUTION,probe_to_point*inverse_distance);
    // In the depth moments' unit.
    let dist_to_probe=probe_distance_sq*inverse_distance*inv_depth_unit;
-   let moments=textureSampleLevel(dynamic_gi_probes,baked_sampler,depth_at*inv_size,layer,0.).xy;
+   let moments=textureSampleLevel(dynamic_gi_probes,linear_sampler,depth_at*inv_size,layer,0.).xy;
    let mean=moments.x;
    let variance=abs(mean*mean-moments.y);
    let behind=dist_to_probe-mean;
@@ -342,10 +342,10 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
   max_visibility=max(max_visibility,visibilities[i]);
   let stored=select(stored0,stored1,ddgi_cell_offset(i)!=vec3(0u));
   let base_pixel=vec2<f32>(ddgi_probe_color_pixel(stored,probes));
-  let probe_irradiance=textureSampleLevel(dynamic_gi_probes,baked_sampler,(base_pixel+normal_texels)*inv_size,layer,0.);
+  let probe_irradiance=textureSampleLevel(dynamic_gi_probes,linear_sampler,(base_pixel+normal_texels)*inv_size,layer,0.);
   var probe_sky=probe_irradiance.a;
   if separate_sky {
-   probe_sky=textureSampleLevel(dynamic_gi_probes,baked_sampler,(base_pixel+sky_texels)*inv_size,layer,0.).a;
+   probe_sky=textureSampleLevel(dynamic_gi_probes,linear_sampler,(base_pixel+sky_texels)*inv_size,layer,0.).a;
   }
   sum_irradiance+=weight*probe_irradiance.rgb;
   // Downweight uncertain sky, retaining at least the occluded share of

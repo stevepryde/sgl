@@ -6,9 +6,8 @@ use super::{
     SCENE_SOURCE, SRGB,
 };
 
-/// The scene's geometry and materials for ray queries, at group 1, and the
-/// object records a hit reads its instance's pose, flags and ambient cube
-/// from.
+/// Group 1 supplies scene geometry and materials for ray queries.
+/// Ray hits read the instance pose and flags from the object records.
 pub(crate) static SCENE_RAYS: Module = Module {
     name: "scene_rays",
     source: sgl_post_fx::embed_wgsl!("scene_rays.wgsl"),

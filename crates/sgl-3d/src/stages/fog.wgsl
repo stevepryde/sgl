@@ -60,7 +60,7 @@
 // - No GI injection: Godot injects VoxelGI and SDFGI, which SGL3D lacks.
 // - The lights are SGL3D's, in its units and falloff: the frame's two
 //   directional lights, one with cascades, and the camera's clustered point,
-//   spot and rectangle lights, baked ones too, through their records.
+//   spot and rectangle lights through their records.
 // - The cascades take Godot's fog tap (directional_shadow.wgsl) without its
 //   fade to unshadowed toward the shadow distance: beyond the last cascade
 //   the medium is unshadowed, as surfaces are, whose cascades have no fade.
@@ -570,7 +570,7 @@ var<workgroup> fog_ambient_light:vec3<f32>;
   let froxel_dx=(froxels.world_from_view*vec4(extent.x,0.,0.,0.)).xyz;
   let froxel_dy=(froxels.world_from_view*vec4(0.,extent.y,0.,0.)).xyz;
   let range=cluster_range(position,pixel);
-  let end=range.first+range.live+range.baked;
+  let end=range.first+range.lights;
   for(var at=range.first;at<end;at++) {
    light+=fog_scene_light(cluster_item(at),position,view_ray,pixel,froxel_square,froxel_dx,froxel_dy);
   }

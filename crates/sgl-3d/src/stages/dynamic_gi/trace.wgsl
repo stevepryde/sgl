@@ -12,8 +12,7 @@
 // pushed inwards on a back face, its light 329–490 and bounce 492–500 in
 // shade_ray_hit, the store 505–511) and globals.hlsli's RNG (1131–1190), MIT
 // (src/LICENSE-wicked.txt). Not taken: the direct light Wicked gathers from
-// one static light at the probe itself (54–226): SGL3D's baked lights reach
-// every receiver without baked lighting in the forward pass, and a light
+// one static light at the probe itself (54–226). In SGL3D a light
 // enters the probes through the hits it lights. Changed: the miss takes the
 // diffuse environment's radiance along the ray (its yaw and intensity) and
 // the hemisphere fill as the radiance whose irradiance it is; a ray that
@@ -176,12 +175,7 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
    nearest=scene_ray_walks;
    if raw.intersection.x==0u {
     if !fixed {
-     var miss=sample_environment(direction,0.)+pbr_hemisphere_radiance(direction,frame.hemisphere_sky_color,frame.hemisphere_ground_color,frame.hemisphere_intensity);
-     if (frame.flags&FRAME_IRRADIANCE_VOLUME_BASELINE)!=0u {
-      let probe_field=irradiance_volume_light(probe_pos,vec3(0.),direction);
-      miss=miss*mix(1.,probe_field.sky_visibility,probe_field.share)+probe_field.light*probe_field.share;
-     }
-     ray.radiance=miss;
+     ray.radiance=sample_environment(direction,0.)+pbr_hemisphere_radiance(direction,frame.hemisphere_sky_color,frame.hemisphere_ground_color,frame.hemisphere_intensity);
     }
     break;
    }

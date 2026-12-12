@@ -178,17 +178,17 @@ fn explicit_load_budgets_also_apply_to_file_sources() {
             },
         )
     };
-    let error = load(source - 1, 300).err().unwrap().to_string();
+    let error = load(source - 1, 228).err().unwrap().to_string();
     assert!(
         error.contains("source load budget") && error.contains("fixture.bin"),
         "{error}"
     );
-    let error = load(source, 275).err().unwrap().to_string();
+    let error = load(source, 227).err().unwrap().to_string();
     assert!(
-        error.contains("decoded load budget") && error.contains("limit 275 bytes"),
+        error.contains("decoded load budget") && error.contains("limit 227 bytes"),
         "{error}"
     );
-    let asset = load(source, 300).unwrap();
+    let asset = load(source, 228).unwrap();
     assert_eq!(asset.meshes[0].indices, [0, 1, 2]);
 }
 
@@ -1114,7 +1114,7 @@ fn occlusion_and_specular_maps_load_as_authored() {
 }
 
 // Defects: an occlusion map in an image of its own loses its UV set (its
-// TEXCOORD_1 not kept as the second set, or no longer as the lightmap UV)
+// TEXCOORD_1 not kept as the second set)
 // or its sampler; or one on a third set, which SGL3D leaves out, still
 // constrains the primitive's attributes. The oracle is the authored values
 // and the documented fallback (a left-out map is listed in
@@ -1123,9 +1123,9 @@ fn occlusion_and_specular_maps_load_as_authored() {
 fn an_occlusion_maps_own_uv_set_and_sampler_load_as_authored() {
     let uv0 = [0., 0., 1., 0., 0., 1.];
     let uv1 = [0.25, 0.5, 0.75, 0.5, 0.25, 0.75];
-    let load_triangle = |occlusion: serde_json::Value, nearest: usize, lightmap_uv: bool| {
+    let load_triangle = |occlusion: serde_json::Value, nearest: usize, has_uv1: bool| {
         let mut attributes = serde_json::json!({"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2});
-        if lightmap_uv {
+        if has_uv1 {
             attributes["TEXCOORD_1"] = 3.into();
         }
         let mut document = serde_json::json!({
@@ -1172,17 +1172,15 @@ fn an_occlusion_maps_own_uv_set_and_sampler_load_as_authored() {
         )
     };
     // On TEXCOORD_1, which the mesh carries, and sampled nearest: its UVs
-    // are the second set and still the lightmap UVs.
+    // are the second set.
     let asset = load_triangle(serde_json::json!({"index": 1, "texCoord": 1}), 1, true)
         .unwrap_or_else(|error| panic!("{error}"));
     assert!(asset.ignored.is_empty(), "{:?}", asset.ignored);
     let vertices = &asset.meshes[0].vertices;
     let uvs: Vec<[f32; 2]> = vertices.iter().map(|vertex| vertex.uv).collect();
     let second: Vec<[f32; 2]> = vertices.iter().map(|vertex| vertex.uv1).collect();
-    let lightmap_uvs: Vec<[f32; 2]> = vertices.iter().map(|vertex| vertex.lightmap_uv).collect();
     assert_eq!(uvs.concat(), uv0);
     assert_eq!(second.concat(), uv1);
-    assert_eq!(lightmap_uvs.concat(), uv1);
     let occlusion = asset.materials[0].occlusion_texture.unwrap();
     assert_eq!(
         (
@@ -2010,7 +2008,7 @@ fn oversized_png_and_jpeg_headers_fail_before_pixels_with_image_index() {
 }
 
 // Defect: image bytes receive a fresh budget instead of sharing the scene's
-// budget. Published layout: 42,949,671 unskinned vertices and implicit indices
+// budget. Published layout: 56,512,725 unskinned vertices and implicit indices
 // take 4,294,967,100 bytes, leaving 196 bytes of the native 4 GiB cap; this
 // 64x1 image requires another 256 RGBA bytes. Its tiny mesh buffer cannot
 // satisfy the accessor: the combined-budget error must occur before that
@@ -2027,7 +2025,7 @@ fn decoded_images_and_scene_data_share_the_load_budget() {
         .save(fixture.directory.join("budget.png"))
         .unwrap();
     change_document(&fixture, |document| {
-        document["accessors"][0]["count"] = 42_949_671.into();
+        document["accessors"][0]["count"] = 56_512_725.into();
     });
     let error = load(&fixture.path()).err().unwrap().to_string();
     assert!(

@@ -70,7 +70,7 @@ fn incident_environment_is_complete_without_doubling_primary() {
         };
         let scene = color("no direct light or emission", [0.; 4], false);
         let zero = color("zero emission", [0.; 4], false);
-        // No ambient diffuse, and no irradiance volume: its sky visibility 1.
+        // No ambient diffuse. Sky visibility is 1.
         let ambient = color("no ambient, open sky", [0., 0., 0., 1.], false);
         let normal = color("toward camera", [0.; 4], false);
         let f0 = color("metal source", [1., 1., 1., 1.], false);
@@ -106,7 +106,6 @@ fn incident_environment_is_complete_without_doubling_primary() {
                 composition: true,
                 deferred_gi: false,
                 capture_light: false,
-                baked_lighting: false,
             },
         );
         let output = ReflectionSource::target(&device, size, "complete opaque beauty");

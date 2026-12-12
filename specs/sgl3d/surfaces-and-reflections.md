@@ -4,13 +4,13 @@ Part of [SGL3D architecture](../sgl3d-architecture.md#designs-that-span-stages).
 
 ## Opaque and masked surfaces
 
-Direct, baked and ambient light are computed
-in the forward pass, never from the G-buffer; environment specular and
-reflections are computed from it. Ambient occlusion is applied after the
-forward pass, by source completion, to the ambient light (environment
-diffuse and the hemisphere fill, or the irradiance volume's or the
-dynamic GI volume's irradiance where it stands in for them) that the pass
-records apart: its diffuse share by the multi-bounce of the visibility
+The forward pass computes direct light and records ambient light separately.
+Where [dynamic GI](gi-fog-and-sky.md#dynamic-diffuse-gi) is deferred, it records
+the surface response for source completion to light instead. Completion adds
+environment specular and reflections from the G-buffer. It applies ambient
+occlusion to the ambient light (environment diffuse, hemisphere fill,
+dynamic GI and the ambient floor), weighting its diffuse share by the
+multi-bounce of the visibility
 (below), and the specular multiple
 scattering it carries by the base lobe's specular occlusion, as Filament
 ef1a133 occludes its energy-compensated specular
@@ -20,15 +20,7 @@ lesser of the frame's ambient occlusion and the material's occlusion map,
 which the G-buffer's F0 records ([G-buffer](shared-contracts.md)), as
 Filament ef1a133 (`surface_light_indirect.fs` evaluateIBL), Bevy 9d12036
 (`deferred_lighting.wesl`) and Godot b130438 take `min(ao, ssao)`; a
-frame without ambient occlusion takes the material's alone. The baked
-diffuse light of a lightmap, an atlas chart or a moving instance's
-ambient cube, which the pass adds to the ambient light but records apart from it
-([D-56](../decisions.md)), the material's occlusion occludes in the pass itself, in
-every view, its multiple scattering by specular occlusion, as three.js 0.185.1 (`NodeMaterial.setupLightMap`,
-`PhysicalLightingModel.ambientOcclusion`) and Godot b130438
-(`scene_forward_clustered.glsl`) occlude a light map by the occlusion map;
-the frame's ambient occlusion does not, a bake holding its own, as Bevy
-9d12036 adds its lightmap unoccluded (`pbr_functions.wesl`). Bevy, Godot, Filament and Wicked
+frame without ambient occlusion takes the material's alone. Bevy, Godot, Filament and Wicked
 occlude only indirect light by default (Bevy 9d12036
 `pbr_fragment.wesl:538-548`, Godot b130438
 `scene_forward_clustered.glsl:2100-2267`, Filament ef1a133
@@ -38,7 +30,7 @@ equals occluding it in shading; Bevy's deferred path does it in a screen
 pass over its G-buffer (`deferred_lighting.wesl:65-77`). Their forward paths
 occlude while shading, after a depth prepass; SGL3D draws none, since on the
 consumer's route a prepass costs more than it saves (#393). Occluded
-ambient diffuse light, the baked diffuse light included, bounces between
+ambient diffuse light bounces between
 the surfaces that hide it: it takes GTAO's multi-bounce of its visibility
 on the surface's diffuse colour (Jimenez et al. 2016; Filament ef1a133
 `surface_light_indirect.fs:811`, `multiBounceAO(diffuseAO,
@@ -290,8 +282,7 @@ cell's baked probes, then the live probes, at most `MAX_LIVE_PROBES`
 (AR-12): the world grid covers baked probes only, so moving a live probe
 writes its record and rebuilds nothing. With a live probe the array is
 `Rgba16Float`, which the renderer can write, so compressed baked probes
-and live ones are refused together, and no binding is added: `Basic`
-keeps its 16 sampled textures.
+and live ones are refused together. Both share a single binding.
 Completion first takes the share of each surface's ambient light that
 its visibility, the lesser of its material's occlusion and the frame's
 ambient occlusion, hides out of the opaque colour (the diffuse share
@@ -315,12 +306,10 @@ blended surfaces) use `SpecularAO_Lagarde`, with GTAO's `f0` multi-bounce on
 the base lobe ([D-186](../decisions.md), [D-189](../decisions.md)); full visibility occludes
 nothing. Captures, ray hits and blended surfaces have no ambient
 occlusion: `shade_lit` occludes their ambient light and environment
-specular by their material's occlusion alone. Where the irradiance volume or the dynamic GI volume lights a surface, its sky
-visibility multiplies the non-directional visibility that specular occlusion
-takes on the sky's share alone, in completion's and lit shading's
-environment specular alike, so captures and ray hits take the sky's
-visibility alone
-([Irradiance volume](../sgl3d-architecture.md#designs-that-span-stages)). A
+specular by their material's occlusion. Where dynamic GI lights a surface, its
+sky visibility also multiplies the non-directional visibility for the sky's
+share alone, in completion and inline shading alike
+([Dynamic diffuse GI](gi-fog-and-sky.md#dynamic-diffuse-gi)). A
 screen-space method traces the surface ([Surface](shared-contracts.md)),
 converted at its adapter, and returns premultiplied radiance and
 confidence ([D-17](../decisions.md)); world-space rays, from the opaque
@@ -926,10 +915,6 @@ in every view that draws materials, reflected views and probe captures,
 live ones included, among them. A sprite batch is not a material: its
 sprites sample their atlas regions of its image through its own sampler
 and take no UV set or transform.
-The lightmap chart is not a material UV set: `Vertex::lightmap_uv` and its
-bounds, and for a lightmapped material the first set through the
-lightmap's chart transform, select it, whatever `uv1` holds or the maps
-sample.
 ## Binding tiers
 
 What lit group 0 and a material bind depends on the
@@ -958,9 +943,8 @@ the browser, so the tier is chosen when the device is.
 **The tier table.** Each tiered binding's tier is declared once, beside
 its number in `shading::bind`; the layout builder and the group builder
 both filter by it, so a layout and the groups bound to it never
-disagree. Lit group 0's bindings are `Basic` but the lightmap's and
-the irradiance atlas's directionality and the dynamic GI volume's probe
-texture (`group0::tier`). Group 2's map bindings are one table beside
+disagree. Lit group 0 adds the dynamic GI probe texture and `linear_sampler`
+on `Extended` (`group0::tier`). Group 2's map bindings are one table beside
 group 2's layout: each binding's number, whether it is sampled as sRGB
 colour, and its tier. The anisotropy map's binding (8), the transmission
 and thickness maps' (9–10) and the clearcoat, clearcoat roughness,
@@ -1009,17 +993,13 @@ ray-source texture words (zero, which a ray reads as white) and the
 record's `maps` bits, so raster, probe captures and ray hits all shade a
 dropped map's factor alone (S3D-5), as glTF defines a material without
 that texture.
-**Fallbacks and reports.** On `Basic`: baked light from the lightmap and
-the irradiance atlas is non-directional, the all-zero lobe
-`baked_map_irradiance` already reads as a layer without one, and the
-scene validates a map's directionality but uploads that sentinel in its
-place (`static_lighting`, by its binding's tier); `Settings::dynamic_gi`
+**Fallbacks and reports.** On `Basic`, `Settings::dynamic_gi`
 resolves to `Off`, the renderer builds no dynamic GI stage and
 `Renderer::dynamic_gi_in_effect` reports it, the saved choice unchanged
 (S3D-6); and the Extended maps give way to their factors, the clearcoat
 normal map to the geometry normal, the iridescence thickness map to
 the thickest thickness, a separate occlusion map to none (occlusion 1:
-ambient, baked and environment light un-occluded and no
+ambient and environment light un-occluded and no
 micro-shadowing), packed occlusion still shading, and the specular and
 specular colour maps to `specular` and `specular_color` alone, as glTF
 defines a material without them; and
@@ -1027,12 +1007,10 @@ transmissive surfaces blend the light behind them through, unrefracted
 (no copy is bound).
 `Renderer::binding_tier` reports the tier, and the package docs list what
 each binds. `Basic` keeps the shadows, fog, decals, specular probes,
-lightmaps and the irradiance atlas, the irradiance volume, every
-reflection method, and the base, metallic-roughness (with packed
+every reflection method, and the base, metallic-roughness (with packed
 occlusion), emission, normal and bump maps in four map bindings. Probe
-captures and other bakes are content: one taken on an `Extended` device
-carries what its maps and lights did there, which a `Basic` device's own
-shading lacks, and nothing checks it.
+captures retain the lighting and maps available on the capturing device,
+even when installed on a lower tier.
 **Providers.** WGSL names a binding only where its tier is in effect:
 wgpu checks the bindings an entry point reaches before override
 constants apply, so a binding under any branch must be in the layout,
@@ -1042,9 +1020,8 @@ group declares its `Basic` bindings in its bind module (`bind_lit.wgsl`,
 (`bind_lit_extended.wgsl`, `bind_material_extended.wgsl`); two provider
 modules a group, composed roots as the shadow-mask pair is (a program
 composes exactly one), define the same functions. `lit_extended.wgsl`
-reads the baked maps' lobes and, through `dynamic_gi_sample.wgsl`, the
-dynamic GI volume's irradiance; `lit_basic.wgsl` returns the all-zero
-lobe and a volume that lights nothing. `material_maps_extended.wgsl`
+reads the dynamic GI volume's irradiance through `dynamic_gi_sample.wgsl`.
+`lit_basic.wgsl` returns a volume that lights nothing. `material_maps_extended.wgsl`
 samples the Extended maps and `material_maps_basic.wgsl` returns white,
 the texel an absent map reads. `transmission_extended.wgsl` reads the
 transmission copy where the draw's group holds it
@@ -1087,10 +1064,10 @@ be, keys pipelines as `Variant` does; an array map counts one sampled
 texture, as a 2D map does, so the tiers hold.
 **Budgets.** wgpu sums a stage's sampled textures over a pipeline
 layout's groups, and the [Bind groups](shared-contracts.md) row counts
-each layout on each tier. `Basic`'s layouts stay within S3D-1's floor,
-its blended layout at it, and `Extended`'s within 48, which the floor
-and ceiling tests hold. `Extended`'s blended layout binds 39: lit group
-0's 13, nineteen map bindings and group 3's seven (the method's result,
+each layout on each tier. The blended layout uses 13 sampled textures on
+`Basic` (seven in lit group 0, four material maps and two in group 3), within
+S3D-1's floor of 16. `Extended` binds 34 of 48, including lit group
+0's eight, nineteen map bindings and group 3's seven (the method's result,
 the surface depth, the transmission copy, the opaque depth and the three
 volume layers).
 **Adding a map** (the recipe #242–#245 follow): its binding in the
@@ -1123,18 +1100,11 @@ of the same material without it, and one added with a normal and a bump
 map writes those of the material with the normal map alone; it catches
 a ray word or `maps` bit not dropped, a threshold below 48, and both
 relief maps kept in effect.
-**Not taken**, each for a reason: a third tier at 21 that kept today's
-look on devices with 21 to 47 ([D-31](../decisions.md)); a ceiling of 31,
-which no backend offers as a tier and which would hold ten new maps
-against #242–#245's fourteen; packing the lightmap's directionality
-with its irradiance (RGBA8 or BC7 against RGBA16F or BC6H,
-`scene/static_lighting.rs`) or the lightmap with the irradiance atlas
-(their pages' sizes differ); the directional cascades in the
-local-light atlas, as Wicked Engine draws them, a larger rework than
-`Basic` needs, at the atlas's resolution; dropping on `Basic` the
-irradiance volume, the game's authored content, the emission map, or
-the blended surfaces' screen-space reflections, each more visible than
-dynamic GI, an optional quality setting already; repacking a material's
+**Alternatives.** SGL3D keeps two tiers to match WebGPU device limits
+([D-31](../decisions.md)). Other options considered were combining directional
+cascades with the local-light atlas as Wicked Engine does, at the atlas's
+resolution, dropping emission maps or blended surfaces' screen-space reflections
+on `Basic`, repacking a material's
 images at load, which costs time and memory and needs matching sizes
 and UVs; and bindless binding arrays, a native specialisation of their
 own that nothing needs yet.

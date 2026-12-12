@@ -25,8 +25,6 @@ fn quad(min: [f32; 2], max: [f32; 2], z: f32) -> CpuMesh {
             .map(|[s, t]| Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: [
                     min[0] + (max[0] - min[0]) * s,
                     min[1] + (max[1] - min[1]) * t,
@@ -128,7 +126,6 @@ fn visibility(gpu: (&wgpu::Device, &wgpu::Queue), tilted: bool, shining: Shining
         eye: Vec3::ZERO,
     });
     input.backdrop = Backdrop::Color([0.; 3]);
-    input.baked_lighting = false;
     let occluder = match shining {
         Shining::Directional => {
             input.directional_lights[0] = Some(DirectionalLight {

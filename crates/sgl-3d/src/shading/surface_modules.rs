@@ -74,8 +74,6 @@ pub(crate) static SURFACE: Module = Module {
         &RECT_LIGHT,
         &ENVIRONMENT,
         &PROBE_GRID,
-        &BAKED_LIGHTING,
-        &IRRADIANCE_VOLUME,
         &DIRECTIONAL_SHADOW,
         &LIGHTS,
         &DECALS,
@@ -107,8 +105,7 @@ pub(crate) static MATERIAL_SURFACE_RASTER: Module = Module {
     ],
 };
 /// A rasterized fragment's `Surface`. Reads `view`, `object`, the
-/// material, the scene source for its lightmap chart's bounds where the
-/// irradiance atlas lights it, and the Extended tier's maps through the material-map provider
+/// material and the Extended tier's maps through the material-map provider
 /// the program composes (`material_provider`) and the occlusion and
 /// specular maps through its occlusion and specular provider
 /// (`occlusion_specular_provider`).
@@ -116,7 +113,6 @@ pub(crate) static SURFACE_RASTER: Module = Module {
     name: "surface_raster",
     source: sgl_post_fx::embed_wgsl!("surface_raster.wgsl"),
     deps: &[
-        &SCENE_RAYS,
         &VERTEX,
         &PBR,
         &ANISOTROPY,
@@ -136,7 +132,6 @@ pub(crate) static SURFACE_RAY: Module = Module {
         &SCENE_RAYS,
         &SCENE_RAYS_PREDICATE,
         &ANISOTROPY,
-        &BAKED_LIGHTING,
         &SURFACE,
         &LIGHT_SURFACE,
         &LUMINANCE,

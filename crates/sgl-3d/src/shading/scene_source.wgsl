@@ -1,7 +1,7 @@
 // The scene source's layout: a header, then the ranges content owns
 // (scene::rays): each image's levels, each material's record, each model's
-// consecutive mesh records, each mesh's chart table, each mesh's section
-// table, each mesh's packed vertices (packed_vertex.wgsl) and indices, and
+// consecutive mesh records, each mesh's section table, packed vertices
+// (packed_vertex.wgsl) and indices, and
 // its BVH (`scene_rays_portable.wgsl`), a deforming model's influences and morph
 // targets, a deforming instance's joint matrices, morph weights and
 // deformed vertices (deformation.wgsl), and the static and moving instance
@@ -34,23 +34,21 @@ const SCENE_IMAGE_BC7:u32=1u;
 const SCENE_IMAGE_MOST_LEVELS:u32=15u;
 // A mesh record's: its packed vertices', indices' and material record's
 // words; its first vertex among its model's, where a deforming instance's
-// vertices of it start (deformation.wgsl); the word where its own chart
-// table starts; the rectangle its packed UVs span (min in xy, extent in
-// zw); the word where its section table starts, with its sections; the
-// word where its shader data starts (PreparedModel::with_shader_data), 0
-// for a mesh without, whose vertices' data read zero; and the word where
-// its second UV set starts, 0 for a mesh without, whose vertices' read zero.
-const SCENE_MESH_WORDS:u32=13u;
+// vertices of it start (deformation.wgsl); the rectangle its packed
+// UVs span (min in xy, extent in zw); its section table's first word
+// and section count; the first words of its shader data
+// (PreparedModel::with_shader_data) and second UV set. An absent stream
+// has offset zero and its vertices read zero.
+const SCENE_MESH_WORDS:u32=12u;
 const SCENE_MESH_VERTICES:u32=0u;
 const SCENE_MESH_INDICES:u32=1u;
 const SCENE_MESH_MATERIAL_WORD:u32=2u;
 const SCENE_MESH_FIRST_VERTEX:u32=3u;
-const SCENE_MESH_CHARTS:u32=4u;
-const SCENE_MESH_UV_RECT:u32=5u;
-const SCENE_MESH_SECTIONS:u32=9u;
-const SCENE_MESH_SECTION_COUNT:u32=10u;
-const SCENE_MESH_SHADER_DATA:u32=11u;
-const SCENE_MESH_UV1:u32=12u;
+const SCENE_MESH_UV_RECT:u32=4u;
+const SCENE_MESH_SECTIONS:u32=8u;
+const SCENE_MESH_SECTION_COUNT:u32=9u;
+const SCENE_MESH_SHADER_DATA:u32=10u;
+const SCENE_MESH_UV1:u32=11u;
 // A mesh's second UV set: the rectangle its packed UVs span (min in xy,
 // extent in zw), then a word a vertex, packed as its first set's is
 // (packed_vertex_uv).
@@ -69,12 +67,9 @@ const SCENE_SECTION_MAX:u32=3u;
 const SCENE_SECTION_FIRST_INDEX:u32=6u;
 const SCENE_SECTION_TRIANGLES:u32=7u;
 const SCENE_SECTION_PAIRED:u32=2147483648u;
-// A chart table entry's: a lightmap chart's normalized atlas bounds, min
-// then max.
-const SCENE_CHART_WORDS:u32=4u;
 // A material record's: its values (material.wgsl's Material, each member's
 // word, its maps' sampler states among them), then its textures' image words,
-// whether lightmap charts light it, the word of its map bindings past the
+// its binding flags, the word of its map bindings past the
 // record's sixteen (material_more_map_*) and each map binding's transform
 // (map_uv.wgsl's MapUv, SCENE_MAP_UV_WORDS each, its rows' words).
 const SCENE_MATERIAL_BASE:u32=0u;

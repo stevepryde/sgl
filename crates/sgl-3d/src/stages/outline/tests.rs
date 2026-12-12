@@ -82,8 +82,6 @@ fn quad(rect: Rect, z: f32, mirrored: bool) -> CpuMesh {
                     normal: [0., 0., 1.],
                     uv,
                     color: [1.; 4],
-                    lightmap_uv: [0.; 2],
-                    lightmap_bounds: [0., 0., 1., 1.],
                     tangent: [1., 0., 0., 1.],
                 }
             })

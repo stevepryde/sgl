@@ -50,8 +50,6 @@ fn vertex(position: Vec3, normal: Vec3, uv: [f32; 2], tangent: Vec3) -> Vertex {
         uv,
         color: [1.; 4],
         tangent: [tangent.x, tangent.y, tangent.z, 1.],
-        lightmap_bounds: [0., 0., 1., 1.],
-        lightmap_uv: [0.; 2],
     }
 }
 

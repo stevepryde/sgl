@@ -1,7 +1,7 @@
 // One evaluated surface and the shading every view gives it: rasterized
 // fragments (main view and probe captures, surface_raster.wgsl) and
 // world-space ray hits (surface_ray.wgsl). The builders evaluate materials;
-// direct, baked, environment and emitted light are computed here. Reads the
+// direct, indirect and emitted light are computed here. Reads the
 // lit bindings (bind_lit.wgsl).
 // Whether the scene holds an iridescent film (LitConstants::films): where
 // it does not, surface_f0s compiles its evaluation out.
@@ -21,10 +21,9 @@ override occlusion_specular_maps_enabled:bool=true;
 // Whether the pass leaves the dynamic GI cascades' light to reflection
 // source completion: the camera's opaque lighting under
 // `Effective::deferred_gi` (GeometryPass's `deferred_gi`,
-// stages/reflections/source_gi.wgsl). shade_lit then leaves out the open
-// indirect diffuse light of a surface that the cascades and the frame's
-// ambient light whole (IndirectDiffuse.deferred) and returns its response
-// to that light in its place (Shaded.deferred), which completion
+// stages/reflections/source_gi.wgsl). Where source completion can sample
+// the cascades (SurfaceIrradiance.deferred), shade_lit returns the surface's
+// response to indirect diffuse light (Shaded.deferred), which completion
 // multiplies by the light it samples there, so the cascades are sampled
 // once a visible pixel and not at every fragment drawn (D-169, D-178).
 override deferred_gi_enabled:bool=false;
@@ -105,18 +104,11 @@ struct Surface {
  // transmissive surface, so it is 0 there.
  transmission:f32,
  unlit:bool,
- front:bool,
- // A moving instance's: it takes its ambient cube, not baked charts.
+ // Moving receivers also weigh dormant probes in the dynamic GI cascades.
  moving:bool,
- // Its material is lightmapped (`Scene::set_lightmap`).
- baked:bool,
  // Its clearcoat samples a clearcoat normal map, replacing the G-buffer's
  // geometry normal slot with the mapped coat normal.
  coat_normal_mapped:bool,
- uv:vec2<f32>,
- lightmap_uv:vec2<f32>,
- lightmap_bounds:vec4<f32>,
- baked_irradiance:array<vec4<f32>,6>,
 }
 // What the view supplies beyond the surface.
 struct ShadeContext {
@@ -156,12 +148,12 @@ struct ShadeContext {
 }
 // A shaded surface's outgoing radiance; the ambient light within it before
 // any occlusion, from the environment's diffuse light and the hemisphere
-// fill, or a volume's irradiance in their place: its diffuse share
+// fill, or dynamic GI in their place: its diffuse share
 // (`ambient`), with its sheen's lobe, and the specular multiple scattering
 // it carries (`multi`), but not its transmitted lobe's light, which no
 // occlusion occludes (surface_transmitted_ambient);
-// and the volumes' sky visibility a(n) at it, each volume's by its share, 1
-// in the share neither takes. Source completion occludes the main view's
+// and the cascades' sky visibility, 1 outside their coverage.
+// Source completion occludes the main view's
 // ambient light by its visibility, the diffuse share by the visibility's
 // multi-bounce on `albedo` (occlusion_diffuse; OCCLUSION_NO_BOUNCE where
 // nothing is lit) and the multiple
@@ -203,7 +195,7 @@ fn shade_unlit(s:Surface)->Shaded {
 // interreflection; a ray hit ends its path in them, as Unreal's and HDRP's
 // ray-traced reflections take reflection probes at the last bounce. The
 // probes' and the sky's shares come apart (EnvironmentSpecular), for the
-// volumes' sky visibility occludes the sky's alone.
+// cascades' sky visibility occludes the sky's alone.
 fn probe_environment(world:vec3<f32>,direction:vec3<f32>,rough:f32)->EnvironmentSpecular {
  let rotation=frame.reflection_yaw;
  let strength=frame.reflection_intensity;
@@ -306,7 +298,7 @@ fn surface_f90(surface:Surface)->f32 {
 // lookup at the view, the gain that restores the base lobe's multiply
 // scattered energy (pbr_multiscatter_gain, from that lookup), the coat's
 // Fresnel toward the view, weighted by the coat (pbr_coat_fresnel), which
-// also attenuates shade_lit's ambient, environment, baked and emitted light,
+// also attenuates shade_lit's ambient, environment and emitted light,
 // and its sheen's directional albedo at the view with what the sheen leaves
 // of the base beneath it (sheen_scaling), 0 and 1 without a sheen.
 struct SurfaceReflectance {
@@ -688,182 +680,59 @@ fn directional_light_sample(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_n
  let disc=frame.directional_lights[index].disc_radius;
  var shadow=0.;
  if light_faces(normal,coat_normal,l,disc) {
-  let sun_vis=irradiance_volume_sun_visibility(position,geometry_normal,l);
-  if sun_vis>0. {
-   shadow=directional_light_shadow(index,position,geometry_normal,context.pixel,context.receiver,true)*sun_vis;
-  }
+  shadow=directional_light_shadow(index,position,geometry_normal,context.pixel,context.receiver,true);
  }
  var transmitted=0.;
  if transmits && dot(normal,l)<0. {
-  let sun_vis=irradiance_volume_sun_visibility(back,-geometry_normal,l);
-  if sun_vis>0. {
-   transmitted=directional_light_shadow(index,back,-geometry_normal,context.pixel,context.receiver,false)*sun_vis;
-  }
+  transmitted=directional_light_shadow(index,back,-geometry_normal,context.pixel,context.receiver,false);
  }
  return LightSample(l,radiance,shadow,transmitted,1.,NO_RECT_LIGHT,disc);
-}
-// A receiver's indirect diffuse light along `normal`, by the one
-// determination, in which baked light adds to the frame's ambient (the
-// environment's diffuse light and the hemisphere fill) and only the volumes
-// replace it (D-56). A charted receiver, by its lightmap or irradiance atlas
-// chart (baked_diffuse_source), takes its chart and the frame's ambient
-// whole, as no volume lights it. Any other takes the irradiance volume where
-// it lights the frame and reaches the receiver (irradiance_volume_light),
-// with its sky visibility of the frame's ambient, then, in the share it
-// leaves, the dynamic GI volume where it lights the frame, reaches the
-// receiver and has a blended, active probe about it (dynamic_gi_irradiance;
-// a moving receiver also weighs dormant probes, those with no surface in
-// their cell; for a probe ray's hit, wherever it reaches the hit, its light
-// zero where no probe about the hit weighs), and in the share both leave
-// the frame's ambient, to which a moving instance adds its ambient cube.
-// Each volume takes its share and leaves the rest to what follows it, so a
-// receiver hands over at its border without a seam. Its sky visibility is
-// each volume's a(n) by its share and 1 in the share neither takes (D-59);
-// a charted receiver's is 1, as a chart holds no sky (D-56). Where the
-// pass leaves the cascades' light to source completion (`deferred`), a
-// static receiver with no chart that the irradiance volume does not reach
-// takes from the dynamic GI cascades and the frame's ambient alone, the
-// light completion gives it once a pixel (source_deferred_light,
-// stages/reflections/source_gi.wgsl): it takes none here and `deferred`
-// says so.
-struct IndirectDiffuse {
- // The chart's irradiance / PI, or the cube's times the share the volumes
- // leave it.
- baked:vec3<f32>,
- // The irradiance volume's own light rgb(n) times its share.
- field:vec3<f32>,
- // The dynamic GI volume's irradiance / PI in rgb, and in a its share: of
- // what the irradiance volume leaves.
- dynamic_gi:vec4<f32>,
- // The share of the frame's ambient the receiver takes: a(n) of the
- // irradiance volume's share, and whatever neither volume takes.
- ambient:f32,
- // The volumes' sky visibility a(n), each's by its share, 1 in the share
- // neither takes.
- sky_visibility:f32,
- // The resolve lights the receiver's open light: it takes none here.
- deferred:bool,
-}
-fn surface_indirect_diffuse(s:Surface,normal:vec3<f32>,probe_hit:bool,deferred:bool)->IndirectDiffuse {
- let source=baked_diffuse_source(s.baked,s.lightmap_uv,s.moving);
- let baked=surface_fixed_irradiance(s.baked,s.uv,s.lightmap_uv,s.lightmap_bounds,normal,s.front,s.moving,s.baked_irradiance);
- var indirect=IndirectDiffuse(baked,vec3(0.),vec4(0.),1.,1.,false);
- if source==BAKED_LIGHTMAP || source==BAKED_ATLAS {
-  return indirect;
- }
- let baseline=(frame.flags&FRAME_IRRADIANCE_VOLUME_BASELINE)!=0u;
- // Under Baseline, deferred camera pixels leave both dynamic GI and the
- // irradiance volume to source completion without sampling the 3D texture here.
- if deferred && baseline && source==BAKED_NONE && !s.moving && !s.coat_normal_mapped {
-  return IndirectDiffuse(vec3(0.),vec3(0.),vec4(0.),0.,1.,true);
- }
- // The irradiance volume steps half a cell along the geometry normal.
- let field=irradiance_volume_light(s.position,s.geometry_normal,normal);
- if !baseline {
-  let rest=1.-field.share;
-  // A moving receiver weighs dormant probes and may take its ambient cube,
-  // and a clearcoat normal map replaces the G-buffer's geometry normal slot
-  // with the coat's mapped normal, which the resolve does not see: each keeps
-  // its own sample.
-  if deferred && field.share<=0. && source==BAKED_NONE && !s.moving && !s.coat_normal_mapped {
-   indirect.baked=vec3(0.);
-   indirect.ambient=0.;
-   indirect.deferred=true;
-   return indirect;
-  }
-  var dynamic_gi=VolumeLight(vec3(0.),1.,0.);
-  if rest>0. {
-   var sky_dir=normal;
-   var sky_alpha=1.;
-   if !probe_hit && dot(normal,s.normal)>=0. {
-    let sky=specular_dominant_sky_direction(normal,s.coat_normal,s.geometry_normal,s.view,s.roughness,s.coat,s.coat_roughness,s.anisotropy);
-    sky_dir=sky.xyz;
-    sky_alpha=sky.w;
-   }
-   dynamic_gi=dynamic_gi_irradiance_sky(s.position,s.geometry_normal,normal,sky_dir,sky_alpha,s.view,s.viewer,probe_hit,s.moving);
-   dynamic_gi.share*=rest;
-  }
-  let fallback=rest-dynamic_gi.share;
-  indirect.baked=baked*fallback;
-  indirect.field=field.light*field.share;
-  indirect.dynamic_gi=vec4(dynamic_gi.light,dynamic_gi.share);
-  indirect.ambient=field.sky_visibility*field.share+fallback;
-  // Clamped: the sum of the three shares can round one ulp below 1 under open
-  // sky, which occlusion_environment's full-visibility early-out must still take.
-  indirect.sky_visibility=min(field.sky_visibility*field.share+dynamic_gi.sky_visibility*dynamic_gi.share+fallback,1.);
-  return indirect;
- }
- var dynamic_gi=VolumeLight(vec3(0.),1.,0.);
- if !probe_hit && dot(normal,s.normal)>=0. {
-  let sky=specular_dominant_sky_direction(normal,s.coat_normal,s.geometry_normal,s.view,s.roughness,s.coat,s.coat_roughness,s.anisotropy);
-  dynamic_gi=dynamic_gi_irradiance_sky(s.position,s.geometry_normal,normal,sky.xyz,sky.w,s.view,s.viewer,false,s.moving);
- } else {
-  dynamic_gi=dynamic_gi_irradiance(s.position,s.geometry_normal,normal,s.view,s.viewer,probe_hit,s.moving);
- }
- let s_gi=dynamic_gi.share;
- let after_gi=1.-s_gi;
- let s_field=after_gi*field.share;
- let fallback=after_gi*(1.-field.share);
- let floor_light=field.light*field.share;
- let sky_cap=mix(1.,field.sky_visibility,field.share);
- let bounced_gi=select(dynamic_gi.light,dynamic_gi.light*DYNAMIC_GI_BOUNCE,probe_hit);
- let gi_clamped=max(bounced_gi,floor_light);
- let gi_sky=min(dynamic_gi.sky_visibility,sky_cap);
- indirect.baked=baked*fallback;
- indirect.field=field.light*s_field;
- indirect.dynamic_gi=vec4(gi_clamped,s_gi);
- indirect.ambient=field.sky_visibility*s_field+fallback;
- indirect.sky_visibility=min(gi_sky*s_gi+field.sky_visibility*s_field+fallback,1.);
- return indirect;
 }
 // The share of the dynamic GI volume's last frame a probe hit reflects
 // again, so the bounces it carries converge: Wicked's energy_conservation
 // (95e357f ddgi_raytraceCS.hlsl 270–275, MIT, src/LICENSE-wicked.txt). The
 // volume holds irradiance / PI, the radiance a hit reflects per unit of its
 // diffuse colour, so nothing else scales it; df44c3d's further division by
-// PI (492–498) dims every bounce by a further PI and is not taken. A hit
-// takes the irradiance volume, the game's own field, whole.
+// PI (492–498) dims every bounce by a further PI and is not taken.
 const DYNAMIC_GI_BOUNCE:f32=.95;
-// What a surface takes along `normal` from every source of indirect
-// irradiance by the one determination (surface_indirect_diffuse), as
-// irradiance / PI beneath its coat (`coat_fresnel`): the environment's and
-// hemisphere fill's, and the volumes' in their place, in `open`, which
-// ambient occlusion occludes; its baked chart's or ambient cube's in
-// `baked`, which its material's occlusion alone does; and the volumes' sky
-// visibility a(n). A probe hit takes the dynamic GI volume's
-// last frame damped, as Wicked's bounce is, and no coat: it takes diffuse
-// light alone, beneath neither layer, as it takes no sheen. Neither
-// volume's irradiance takes environment_scale. `deferred`: the pass leaves
-// the open light to source completion (IndirectDiffuse.deferred),
-// and `open` holds none of it.
+// Irradiance / PI beneath the coat. The dynamic GI cascades supply their
+// share, with the frame's ambient light and full sky visibility in the
+// rest. Probe hits take the previous frame's GI damped, with no coat.
 struct SurfaceIrradiance {
- open:vec3<f32>,
- baked:vec3<f32>,
+ light:vec3<f32>,
  sky_visibility:f32,
  deferred:bool,
 }
 fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,probe_hit:bool,deferred:bool)->SurfaceIrradiance {
- let indirect=surface_indirect_diffuse(s,normal,probe_hit,deferred);
- let under_coat=select(1.-coat_fresnel,1.,probe_hit);
- let fallback=frame_ambient(normal,s.environment_scale)*(indirect.ambient*under_coat);
- let dynamic_gi=indirect.dynamic_gi;
- let baseline=(frame.flags&FRAME_IRRADIANCE_VOLUME_BASELINE)!=0u;
- let bounce=select(1.,DYNAMIC_GI_BOUNCE,probe_hit && !baseline);
- let volumes=(indirect.field+dynamic_gi.rgb*dynamic_gi.a*bounce)*under_coat;
- var floor_light=vec3(0.);
- if !indirect.deferred && !probe_hit && (view.flags&VIEW_PROBE_CAPTURE)==0u {
-  floor_light=frame_ambient_floor(s.position,view.eye,normal,indirect.sky_visibility)*under_coat;
+ // Moving receivers weigh dormant probes. A mapped coat replaces the
+ // geometry normal in the G-buffer. Both need their own sample here.
+ if deferred && !s.moving && !s.coat_normal_mapped {
+  return SurfaceIrradiance(vec3(0.),1.,true);
  }
- return SurfaceIrradiance(fallback+volumes+floor_light,indirect.baked*under_coat,indirect.sky_visibility,indirect.deferred);
+ var sky=vec4(normal,1.);
+ if !probe_hit && dot(normal,s.normal)>=0. {
+  sky=specular_dominant_sky_direction(normal,s.coat_normal,s.geometry_normal,s.view,s.roughness,s.coat,s.coat_roughness,s.anisotropy);
+ }
+ let gi=dynamic_gi_irradiance_sky(s.position,s.geometry_normal,normal,sky.xyz,sky.w,s.view,s.viewer,probe_hit,s.moving);
+ let rest=1.-gi.share;
+ let sky_visibility=min(gi.sky_visibility*gi.share+rest,1.);
+ let under_coat=select(1.-coat_fresnel,1.,probe_hit);
+ let bounce=select(1.,DYNAMIC_GI_BOUNCE,probe_hit);
+ var light=gi.light*gi.share*bounce*under_coat;
+ if rest>0. {
+  light+=frame_ambient(normal,s.environment_scale)*(rest*under_coat);
+ }
+ if !probe_hit && (view.flags&VIEW_PROBE_CAPTURE)==0u {
+  light+=frame_ambient_floor(s.position,view.eye,normal,sky_visibility)*under_coat;
+ }
+ return SurfaceIrradiance(light,sky_visibility,false);
 }
 // The indirect light a surface's transmitted lobe takes
 // (surface_transmitted_brdf): the irradiance on its other side by the same
 // determination (surface_irradiance), along the reversed normal, with its
-// geometry normal, view and side reversed, so the volumes step to that
-// side and an irradiance atlas chart gives that side's layer, as Bevy
-// 9d12036 lights its second Lambertian lobe by the ambient and environment
-// light along -N (pbr_functions.wesl 672–681, 812–813). A lightmap holds
-// one side's light, which this reads along the reversed normal. Weighted
+// geometry normal and view reversed, so the cascades sample that side,
+// as Bevy 9d12036 lights its second Lambertian lobe by the ambient and
+// environment light along -N (pbr_functions.wesl 672–681, 812–813). Weighted
 // as the base's diffuse is, by what the dielectric keeps (`kept`,
 // PbrIblWeights), in SurfaceReflectance.transmitted, beneath the sheen
 // (`base_share`, what it leaves of the base: sheen_scaling). No occlusion
@@ -876,11 +745,9 @@ fn surface_transmitted_ambient(s:Surface,reflectance:SurfaceReflectance,kept:vec
  back.position=surface_transmitted_point(s);
  back.geometry_normal=-s.geometry_normal;
  back.view=-s.view;
- back.front=!s.front;
- // The other side lies outside the pixel the resolve lights: it takes the
- // volumes here.
+ // The other side lies outside the pixel that source completion lights.
  let irradiance=surface_irradiance(back,-s.normal,reflectance.coat_fresnel,probe_hit,false);
- return s.diffuse_transmission_color*s.diffuse_transmission*surface_volume_transmittance(s)*kept*base_share*(irradiance.open+irradiance.baked);
+ return s.diffuse_transmission_color*s.diffuse_transmission*surface_volume_transmittance(s)*kept*base_share*irradiance.light;
 }
 fn shade_lit(s:Surface,context:ShadeContext)->Shaded {
  return shade_lit_reflecting(s,context,surface_reflectance(s,surface_dfg(specular_nv(s.normal,s.view),s.roughness)));
@@ -905,9 +772,8 @@ fn shade_lit_reflecting(s:Surface,context:ShadeContext,reflectance:SurfaceReflec
  // (D-32): its irradiance / PI times the environment's diffuse weight and
  // multiple scattering (pbr_ibl_weights), three.js 0.185.1's
  // PhysicalLightingModel.indirect for its environment. The retained cosine
- // convolution, the hemisphere fill over PI, the volumes and the baked
- // charts and cubes all hold irradiance / PI, already a lighting integral,
- // so neither a second PI nor a brightness fudge belongs here.
+ // convolution, the hemisphere fill over PI and dynamic GI all hold
+ // irradiance / PI, so the result needs no further division by PI.
  var ibl=surface_ibl_weights(s,reflectance);
  // Transmitted light takes the share of the diffuse light its transmission
  // gives it, as three.js r185 mixes the total diffuse toward its backdrop
@@ -916,7 +782,7 @@ fn shade_lit_reflecting(s:Surface,context:ShadeContext,reflectance:SurfaceReflec
  ibl.diffuse*=1.-s.transmission;
  ibl.kept*=1.-s.transmission;
  // The sheen (sheen.wgsl) dims the base, its diffuse light and multiple
- // scattering, its baked light and its environment specular by its scaling
+ // scattering and its environment specular by its scaling
  // at the view, as Filament ef1a133 dims the base's indirect light
  // (surface_light_indirect.fs 393–394), and adds its own lobe, its albedo
  // at the view times the irradiance, as three.js r185 lights it
@@ -940,33 +806,15 @@ fn shade_lit_reflecting(s:Surface,context:ShadeContext,reflectance:SurfaceReflec
  // surfaces that hide it (occlusion_diffuse), Filament's pixel.diffuseColor
  // (ef1a133 shaders/src/surface_shading_lit.fs getCommonPixelParams).
  let albedo=saturate(base.rgb*(1.-metallic));
- var color=response*irradiance.open;
+ var color=response*irradiance.light;
  // The ambient light that ambient occlusion occludes: the environment's and
- // hemisphere fill's, or the volumes' irradiance in their place, its
+ // hemisphere fill's, or dynamic GI in their place, its
  // diffuse share and its multiple scattering apart (occlusion_ambient).
- var ambient=diffuse*irradiance.open;
- var ambient_multi=multi*irradiance.open;
+ var ambient=diffuse*irradiance.light;
+ var ambient_multi=multi*irradiance.light;
  // The base lobe the environment, probes and reflections light
  // (surface_environment_lobe), whose F0 its occlusion also reads.
  let base_lobe=surface_environment_lobe(f0,reflectance.f90,base_share);
- // Baked diffuse lies beneath the coat as live light does: Three.js 0.185.1's
- // node path adds a light map to the irradiance its finish dims
- // (NodeMaterial.setupLightMap, PhysicalLightingModel.finish), Godot b130438
- // adds lightmaps to the ambient light its clearcoat then attenuates
- // (scene_forward_clustered.glsl), and Filament ef1a133 dims all indirect
- // diffuse (surface_light_indirect.fs evaluateClearCoatIBL). Bevy 9d12036
- // adds its lightmap undimmed (pbr_functions.wesl). The material's
- // occlusion occludes it in every view, the camera's included, as Three.js
- // 0.185.1 occludes a light map by its AO map (setupLightMap's irradiance,
- // PhysicalLightingModel.ambientOcclusion) and Godot b130438 its lightmaps
- // by its AO (scene_forward_clustered.glsl ambient_light *= ao); the
- // frame's ambient occlusion does not, for a bake holds its own (Bevy 9d12036
- // likewise adds its lightmap unoccluded, pbr_functions.wesl): its diffuse
- // share by the occlusion's multi-bounce (occlusion_diffuse), its multiple
- // scattering by its specular occlusion (occlusion_multiscatter), as every
- // view's ambient light.
- let baked_multi=multi*occlusion_multiscatter(specular_nv(n,v),rough,s.occlusion,base_lobe.f0);
- color+=(diffuse*occlusion_diffuse(s.occlusion,albedo)+baked_multi)*irradiance.baked;
  // A surface that passes diffuse light to its other side takes that side's
  // indirect light too (surface_transmitted_ambient).
  let transmits=surface_transmits(s);
@@ -983,17 +831,12 @@ fn shade_lit_reflecting(s:Surface,context:ShadeContext,reflectance:SurfaceReflec
     color+=surface_direct_light(s,reflectance,directional_light_sample(dir_i,s.position,n,coat_n,s.geometry_normal,context,transmits,back));
    }
   }
-  // The scene lights that reach the surface: live ones, then baked ones
-  // where no baked map already holds their light.
-  let lights=context.clusters;
-  var end=lights.first+lights.live;
-  if takes_baked_lights(s.baked,s.lightmap_uv,s.moving) {
-   end+=lights.baked;
-  }
-  if lights.first<end {
+  let cluster=context.clusters;
+  let end=cluster.first+cluster.lights;
+  if cluster.first<end {
    // What the lights' shadow lookups share at this pixel, found once.
    let shadow_pixel=local_shadow_pixel(context.pixel,context.receiver);
-   for (var at=lights.first;at<end;at++) {
+   for (var at=cluster.first;at<end;at++) {
     let light=scene_light_sample_at(cluster_item(at),s.position,n,coat_n,s.geometry_normal,context.pixel,context.receiver,transmits,back,0.,context.position_dx,context.position_dy,shadow_pixel);
     if light.visibility>0. || light.transmitted_visibility>0. {
      color+=surface_direct_light(s,reflectance,light);
@@ -1009,7 +852,7 @@ fn shade_lit_reflecting(s:Surface,context:ShadeContext,reflectance:SurfaceReflec
     continue;
    }
    // The material's occlusion occludes the probes' and the sky's shares,
-   // the volumes' sky visibility the sky's alone
+   // the cascades' sky visibility the sky's alone
    // (occlusion_environment).
    let resolved=probe_environment(s.position,lobes[lobe].direction,lobes[lobe].roughness);
    let occluded=occlusion_environment(lobes[lobe],lobe==SPECULAR_COAT,resolved.probes,resolved.sky,visibility,irradiance.sky_visibility,base_lobe.f0);

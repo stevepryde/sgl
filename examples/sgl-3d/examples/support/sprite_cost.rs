@@ -135,8 +135,6 @@ fn quads(case: Case, sprites: &[Sprite], view: &Mat4, material: sgl_3d::Material
                 uv: [u, v],
                 color: sprite.tint,
                 tangent: [0.; 4],
-                lightmap_uv: [0.; 2],
-                lightmap_bounds: [0., 0., 1., 1.],
             });
         }
         indices.extend([first, first + 1, first + 2, first, first + 2, first + 3]);
@@ -157,8 +155,6 @@ fn ground() -> Asset {
         uv: [0.; 2],
         color: [1.; 4],
         tangent: [0.; 4],
-        lightmap_uv: [0.; 2],
-        lightmap_bounds: [0., 0., 1., 1.],
     };
     Asset {
         meshes: vec![CpuMesh {

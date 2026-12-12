@@ -57,8 +57,8 @@ impl Capture<'_> {
 
 impl Renderer {
     /// Captures the scene's static capture-visible instances and the
-    /// reflection sky of `input`'s environment from `center` with the
-    /// installed fixed irradiance atlases, `input`'s lights, the directional
+    /// reflection sky of `input`'s environment from `center` with
+    /// `input`'s lights, the directional
     /// shadow in cascades about `center`, and the scene's lights with the
     /// static casters' shadows, then GGX-prefilters it. As in the frame,
     /// only materials whose visibility group the input's `visibility_mask`
@@ -67,7 +67,7 @@ impl Renderer {
     /// `ReflectionProbe.cull_mask`, Unity's culling mask). Surfaces'
     /// environment specular comes from the installed collection, so
     /// capturing again with a first pass's probes installed bakes one more
-    /// bounce. Baked lights light only surfaces without baked lighting. Moving
+    /// bounce. Moving
     /// instances, effects and atmospheric post are excluded; the camera is
     /// unused. It borrows `view`'s shadow views and maps and its opaque
     /// stage, so call it between frames, not between `render` and

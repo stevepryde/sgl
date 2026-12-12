@@ -11,8 +11,8 @@ impl Scene {
     /// detailed to coarse. Selection chooses the last admissible entry,
     /// conservatively bounded to half a primary pixel.
     /// Empty lists restore full detail. No geometry is generated or modified.
-    /// Alternatives use the base mesh's transform and material binding, so
-    /// lightmapped materials stay lightmapped. Their vertices must share its space.
+    /// Alternatives use the base mesh's transform and material binding.
+    /// Their vertices must share its space.
     /// Primary beauty, depth and reflection source raster use the same selection.
     /// While effective world-space reflections run or ray-traced shadows are
     /// in effect, primary raster retains full detail too, so receivers are the

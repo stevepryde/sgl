@@ -27,8 +27,8 @@ pub(crate) struct Material {
     /// What group 2 binds besides its buffers: its maps in effect.
     pub(super) bound: Bound,
     pub(super) buffer: wgpu::Buffer,
-    /// Group 2's `material_bindings`: its binding flags, which `set_baked`
-    /// and `sync_frames` write, and its map bindings' transforms.
+    /// Group 2's `material_bindings`: its binding flags, which `sync_frames`
+    /// writes, and its map bindings' transforms.
     pub(super) bindings: wgpu::Buffer,
     /// Its binding flags as last written (`MATERIAL_BINDING_*`), in group
     /// 2's `material_bindings` and its ray record alike.
@@ -68,12 +68,6 @@ impl Material {
     /// its visibility group.
     pub fn enabled(&self, mask: Option<u32>) -> bool {
         group_enabled(self.values.visibility_group, mask)
-    }
-
-    /// Whether the material currently uses the scene's lightmap
-    /// (`MATERIAL_BINDING_BAKED`).
-    pub fn is_lightmapped(&self) -> bool {
-        self.flags & crate::shading::map_uvs::MATERIAL_BINDING_BAKED != 0
     }
 
     /// Its values as the shaders read them, with its maps in effect.

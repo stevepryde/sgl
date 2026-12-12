@@ -16,7 +16,6 @@
 //! added; growing rewrites every record.
 use super::SceneError;
 use crate::shading::uniforms::ObjectUniform;
-use crate::static_lighting::AmbientCube;
 
 /// The bytes between consecutive records, `array<Object>`'s stride.
 const STRIDE: u64 = std::mem::size_of::<ObjectUniform>() as u64;
@@ -170,13 +169,6 @@ impl Objects {
     /// Sets the shader data of the instance at `index`.
     pub fn set_shader_data(&mut self, index: usize, data: &ShaderData) {
         self.shader.set(index, *data);
-    }
-
-    /// Sets the ambient cube of the record at `index`.
-    pub fn set_baked_irradiance(&mut self, index: usize, cube: AmbientCube) {
-        let mut record = *self.records.at(index);
-        record.baked_irradiance = cube.packed();
-        self.records.set(index, record);
     }
 
     /// Uploads the records and shader data set since the last upload

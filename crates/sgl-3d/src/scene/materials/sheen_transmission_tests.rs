@@ -20,8 +20,6 @@ fn square() -> CpuMesh {
                 normal: [0., 0., 1.],
                 uv: [(x + 1.) / 2., (1. - y) / 2.],
                 color: [1.; 4],
-                lightmap_uv: [0.; 2],
-                lightmap_bounds: [0., 0., 1., 1.],
                 tangent: [0.; 4],
             })
             .to_vec(),
@@ -126,7 +124,6 @@ fn input() -> FrameInput {
         eye: Vec3::ZERO,
     });
     input.backdrop = Backdrop::Color([0.; 3]);
-    input.baked_lighting = false;
     input.hemisphere_light.intensity = 0.;
     input.directional_lights[0] = Some(DirectionalLight {
         direction: Vec3::Z,

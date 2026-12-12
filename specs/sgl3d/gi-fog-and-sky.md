@@ -15,7 +15,7 @@ r = width / mean side) leaves its froxels about 8% wider than tall at
 16:9 and its height unbounded as the frame narrows, an RD-2 departure.
 The fog stage lights each froxel through the shared lighting: the
 directional lights with the shared cascade sampling, the camera's
-clustered lights (baked ones too) through their records and the shared
+clustered lights through their records and the shared
 local-shadow sampling, each froxel a shadow receiver with no side,
 each light scaled by its fog energy and skipped at or below 0.001
 (Godot's `volumetric_fog_energy` and cutoff) and its shadow taken at the
@@ -189,186 +189,6 @@ exposure follows a fixed one; that switch remains pending until
 near-black samples (below 2^-8 after authored stops) in the 10-90%
 percentile positions, but excludes their bin from the average. An empty
 average takes the minimum log2 luminance, -8 ([D-46](../decisions.md)).
-## Irradiance volume
-
-Diffuse light the game computes over a lattice of
-cells and keeps up by region (a voxel world's propagated sky and block
-light at a metre, a level's bake), which every receiver within the lattice
-samples by its position: a port of Bevy's irradiance volume (revision
-9d12036: `crates/bevy_pbr/src/light_probe/irradiance_volume.rs`, the voxel
-texture and its bindings, its layout at 36-57 and its case for ambient
-cubes over spherical harmonics at 71-114; `irradiance_volume.wesl`, the
-sample, 51-74; `light_probe.wesl`, the containing test and the border
-weight, 126-141; `render/pbr_functions.wesl` 683-711, the lightmap, else
-the volume, else the environment's diffuse, which SGL3D follows for the
-volume, whose share replaces the environment's diffuse, but not for
-charts, which add to it where Bevy's lightmap drops it
-([D-56](../decisions.md)); `bevy_light/src/probe.rs`
-338-363, `IrradianceVolume`). Each cell is an ambient cube, Valve's six
-colours along +X, −X, +Y, −Y, +Z and −Z (Mitchell 2006, as Bevy cites
-it), the `AmbientCube` a moving instance carries, and a receiver takes the
-three faces its normal points to, weighted by the normal's squared
-components, as Bevy samples (irradiance_volume.wesl 59-73) and as
-`ambient_cube_irradiance` already blends an instance's cube: one formula,
-one owner. Taken: Bevy's one 3D texture of the six faces, (Rx, 2Ry, 3Rz),
-the negative faces below the positive and the X, Y and Z faces in turn
-along z (36-57), filtered by three hardware trilinear taps, which Bevy
-chose its cells for over the fetches that packed spherical harmonics need
-(84-95); the sample clamped to the edge cells' centres (54-57), so any
-filtering sampler serves and `baked_sampler` does; values in irradiance /
-PI on the directional lights' scale; and the volume's place between the
-charts and the environment's diffuse. Changed, each a decision beside the
-port's provenance: a face is one RGBA16F texel, not Bevy's RGB9E5: its rgb
-the face's own light (irradiance / PI from the world's emitters, and
-whatever bounce the game's field carries) and its a the sky's occlusion
-toward that face, one less the share of the frame's ambient (the
-environment's diffuse light and the hemisphere fill) that reaches the cell
-from that side, so a zero texel is the fallback. The sky changes with the
-frame, and a cell that holds it baked, as Bevy's do, rewrites every cell
-when it does (78.6 MB over 160 × 128 × 160 m at 1 m in Bevy's format)
-where a visibility rewrites none, as Frostbite's baker outputs sky
-visibility beside its lightmaps and irradiance volumes (O'Donnell,
-Precomputed Global Illumination in Frostbite, GDC 2018, p. 4) and
-Unreal's stationary sky light bakes its occlusion as a bent normal so its
-colour changes at runtime; the sky-specular occlusion below needs the
-visibility apart from the colour; and RGB9E5 has no fourth channel, so a
-visibility beside it costs a second texture and binding and either a
-second set of taps (a face's visibility, 30 bytes a cell) or its direction
-(a cell's, 25 bytes). RGBA16F holds both in one texture at three taps, 48
-bytes a cell against Bevy's 24 (157 MB against 79 MB for that volume,
-5.3 MB against 2.7 MB for a relight of 27 chunks of 16³), the encoding
-every baked irradiance source shares (`irradiance_half`), its 10-bit
-mantissa above RGB9E5's 9. RGBA8 in an sRGB encoding under a maximum the
-game declares for the volume, Bevy's 24 bytes a cell, keeps the dark
-values, the curve spending its codes on them, about two and a half
-decades below that maximum; its cost is the maximum itself, a field of
-the placement the game must choose and above which light clips, and the
-range beneath it, so it is not taken while memory allows and is the
-measured fallback should the consumer's route prove memory the limit
-(Bevy's case against LDR cells, 84-95, is against a scale per cell, which
-breaks the hardware's filter, not against one for the volume). A game
-whose bake holds the sky,
-as Bevy's Blender bakes do, writes it into rgb at an occlusion of 1 and
-has Bevy's volume at a static sky. One volume, an axis-aligned lattice in
-the render frame as the dynamic GI volume is, in place of Bevy's eight
-transformed cubes blended per fragment: no consumer needs several or a
-rotated one, and the determination has one place for it. A scroll
-([Scene content](scene-content.md)) copies the cells that stay to their new
-texels in place, through a stripe a chunk (16 cells) thick across the
-axis, and clears the ones that enter, as Godot's SDFGI scrolls its
-cascades' textures and probe history by a copy when its camera crosses a
-cell (sdfgi_preprocess.glsl `MODE_SCROLL` 174-183, gi.cpp 2121-2175), in
-one command buffer the scene submits at once, so the region writes the
-game makes next land on the moved field; the faces share one texture,
-whose filter cannot wrap within a slab, so the cells are not stored
-toroidally as the dynamic GI volume's probes are, and Bevy's clamp stands.
-Considered and not taken: stacking the six faces along y alone, (Rx, 6Ry,
-Rz), whose x and z a sampler could repeat so a horizontal scroll moved no
-cell; it is taken up only if the example's measurements show the scroll
-copy hitching. The volume's share is 1 within the extent, fading to 0 over the one cell
-past each face, as the dynamic GI volume's share fades past its edge,
-through the one fade function (AR-2), so a receiver hands over to its
-fallback without a seam; Bevy's falloff is not taken: its default is 0 and
-its ramp lies inside the cube. Before the clamp the position is offset
-along the receiver's geometry normal (when nonzero), not its shading normal, by half a
-cell, the offset that lands a receiver on a cell face at the adjacent
-cell's centre, so a voxel face reads the air cell before it, never the
-solid one behind it, and the hardware filter smooths it across the face's
-corners; the precedent is Godot's SDFGI `normal_bias` (gi.glsl 195; 1.1
-cells by default, environment.h 161), while its VoxelGI's (gi.glsl 538)
-defaults to 0 (voxel_gi.h 53). After clamping `stp` to `[0.5, resolution - 0.5]`,
-`IrradianceVolume::step` (`0.0..=1.0`, packed in `Frame::irradiance_volume_step`)
-continuously shapes the intra-cell coordinate through a smoothstep plateau remap
-(following Quilez's smooth bilinear texel remap): `0.0` leaves `stp` bit-identical
-to hardware trilinear filtering, intermediate values widen flat plateaus around
-each cell centre while smoothing across cell boundaries, and `1.0` sharpens to
-cell-edge plateaus without bleeding outside the clamped slab. The faces are blended by the shading
-normal, as Bevy's `N` and an instance's cube are. Not taken: Bevy's
-`intensity` and `affects_lightmapped_meshes` (a charted receiver keeps its
-bake, as with the dynamic GI volume) and its per-view clustering of
-volumes. A receiver the volume lights takes a(n) × ambient(n) + rgb(n),
-the blended visibility (one less the blended occlusion) and the blended
-own light, in place of the environment's diffuse light and the hemisphere
-fill, through the one path the dynamic GI volume's irradiance takes,
-recorded apart as the ambient that ambient occlusion weights: a(n) scales
-both terms of the ambient, of which the environment's keeps the surface's
-`environment_scale` and the hemisphere fill has none, and rgb(n) takes no
-`environment_scale`, as the dynamic GI volume's irradiance takes none; at
-a dynamic GI probe's hit the field is taken whole, `DYNAMIC_GI_BOUNCE`
-damping the dynamic GI volume's own share alone. The field holds the
-metres-scale visibility of caves and overhangs, the screen-space occlusion
-the sub-metre, as Godot occludes its VoxelGI's and SDFGI's ambient by its
-AO (scene_forward_clustered.glsl 2141); the rest of its share, at its
-border, comes from what follows it in the determination. Under
-`IrradianceVolumeRole::Override` (the default), across its extent it covers
-the dynamic GI volume and the ambient cubes: authored light wins, an unwritten
-cell reading as the frame's ambient whole, and a game that wants the dynamic GI
-volume or its cubes in a region leaves that region uncovered. Under
-`IrradianceVolumeRole::Baseline` (`FRAME_IRRADIANCE_VOLUME_BASELINE`,
-[D-188](../decisions.md)), the irradiance volume sits beneath dynamic GI:
-active dynamic GI cascades take share `s_gi = gi.share`, the irradiance volume
-takes `s_field = (1 - s_gi) * field.share` (so receivers outside cascades or in
-rock-occluded cells with `gi.share == 0` hand over to the volume rather than open
-sky), and the remaining `fallback = (1 - s_gi) * (1 - field.share)` falls back
-to `frame_ambient` (and a moving instance's ambient cube). Within active GI,
-diffuse irradiance is floored at `floor_light = field.light * field.share`
-(`max(gi.light, floor_light)`, or `max(gi.light * DYNAMIC_GI_BOUNCE, floor_light)`
-at a probe hit so `DYNAMIC_GI_BOUNCE` is not applied twice) and sky visibility is
-capped by `sky_cap = mix(1, field.sky_visibility, field.share)`
-(`min(gi.sky_visibility, sky_cap)`). Under `Baseline`, directional lights are
-also gated by the volume's sky visibility whenever their shadow or ray
-visibility is positive across raster, blended, capture, reflection-ray and DDGI
-probe-hit shading: `mix(1, smoothstep(0, 0.15, v.sky_visibility), v.share)` for
-`v = irradiance_volume_light(origin, geometry_normal, toward_light)`, blocking
-sunlight underground when distant shadow casters unload while preserving open
-sky. Under `Baseline`, escaped DDGI probe rays (`trace.wgsl`) likewise gate
-their open-sky and hemisphere miss radiance at the probe via
-`probe_field = irradiance_volume_light(probe_pos, vec3(0), direction)`:
-`miss * mix(1, probe_field.sky_visibility, probe_field.share) + probe_field.light * probe_field.share`. The sky's visibility occludes the sky's specular too, as
-Frostbite's sky visibility and Unreal's baked sky occlusion occlude their
-sky light (O'Donnell p. 4; Unreal's Sky Lights), where Bevy's volume
-touches no specular: where the volume lights a receiver, a(n), the
-visibility blended at its normal, multiplies the visibility from which
-Lagarde's occlusion is derived (Lagarde and de Rousiers 2014; Filament's
-`SpecularAO_Lagarde`, `specular_occlusion` in
-`shading/occlusion.wgsl`, the one owner of their occlusion, so
-completion and `shade_lit` call one function, AR-1), for the sky's share
-of a lobe's environment specular alone: a probe captured in the cave
-already shows the cave, as Unreal's sky occlusion occludes its sky light
-and not its reflection captures, so probe specular keeps the occlusion
-completion derives from the ambient visibility. It applies in completion
-for the camera's opaque surfaces, which read a(n) from the alpha of the
-ambient target ([G-buffer](shared-contracts.md)), in `shade_lit`'s
-environment specular for probe captures, world-space ray hits and blended
-surfaces, and in the sky's share of a receiver's traced lobe's fallback; a
-surface without ambient occlusion (a capture, a hit) takes the sky's
-visibility times its material's occlusion. It does not touch what a trace returned (the
-screen-space method's radiance, a world-space ray's hit), which the scene
-itself occludes, nor direct light from any light, nor emission. It is no
-chart: a receiver it lights still takes baked scene lights, so a fixture
-the game writes into the field is not also a scene light, or the game
-leaves the field's share of it out, as for ambient cubes; and it is
-game-authored lighting, which `FrameInput::baked_lighting` turns off with
-the charts and cubes. It has no pass and takes no place in the stage
-order: region writes go through the queue when the game makes them,
-prepare uploads nothing for it, and lit group 0 lends its texture to
-every view that shades, so the camera's opaque, masked and blended
-surfaces (receivers included), probe captures, world-space ray hits and
-the dynamic GI probes' hits sample one field. The fog's ambient share
-does not sample it; Godot's volumetric fog takes its VoxelGI and SDFGI
-(volumetric_fog_process.glsl 705-760), the practice to follow in a change
-of its own. The game owns the field's values, lattice and extent, when it
-scrolls and which regions it writes and when; SGL3D owns storage,
-encoding, layout, upload, sampling and composition, and nothing about it
-is a setting (S3D-6). It costs 48 bytes a cell, three 3D taps per
-fragment it lights, each region write's six faces once through the queue
-(one write per face slab, packed before the write on the game's thread)
-and, on a scroll, two copies of the cells that stay (into the stripe and
-out of it), a clear of the ones that enter, and the stripe and a stripe
-of zeros, kept once for each axis scrolled along; a frame uploads
-nothing. A filtered RGBA16F 3D texture written and copied by region is core WebGPU,
-so the browser runs the same volume within its `maxTextureDimension3D`.
-
 ## Ambient floor
 
 A viewer-distance-attenuated perceptual ambient fill for sky-occluded interiors
@@ -386,11 +206,12 @@ times a smooth camera-distance attenuation from `1` at and within
 `near_distance` (`smoothstep(near_distance, far_distance, d)`) down to
 `far_scale` at and beyond `far_distance`. It applies solely to camera views
 (`!probe_hit && (view.flags & VIEW_PROBE_CAPTURE) == 0u`), excluding DDGI probe
-ray hits and static reflection probe captures so no non-physical bounce energy
+ray hits and reflection probe captures so no non-physical bounce energy
 enters probes, and runs identically across inline shading (`surface.wgsl`'s
 `surface_irradiance`, under coat) and deferred GI resolve
-(`stages/reflections/source_gi.wgsl`'s `source_deferred_light`, in both the
-`Baseline` and non-`Baseline` branches) before material occlusion and XeGTAO.
+(`stages/reflections/source_gi.wgsl`'s `source_deferred_light`) before material
+occlusion and XeGTAO.
+
 ## Dynamic diffuse GI
 
 Coloured bounce light from the frame's lights, the
@@ -408,7 +229,7 @@ Wicked stored before it moved to spherical harmonics (revision 95e357f:
 `DDGI_COLOR_TEXELS`, `DDGI_COLOR_BORDER_OFFSETS`, `ddgi_probe_color_uv`,
 six by six texels and a border, as Godot's SDFGI probes are), its depth
 the bordered sixteen-by-sixteen map of mean and squared distance both
-revisions keep, each bilinearly filtered through `baked_sampler`; each probe advances
+revisions keep, each bilinearly filtered through `linear_sampler`. Each probe advances
 through twelve interleaved groups of Fibonacci rays on its actual turns.
 Following Godot b13043816a `sdfgi_integrate.glsl` 180–192 and 323–345, each
 group replaces its own prior observation. SGL traces scene triangles,
@@ -444,8 +265,8 @@ storage and its dominant-light specular (the specular would count the sky
 a second time beside the environment specular, S3D-5); the colour map's
 BC6H compression (the sample reads what the blend writes); the direct
 light Wicked's rays gather from one static light at the probe itself
-(SGL3D's baked lights reach every receiver without baked lighting in the
-forward pass, and a light enters the probes through the hits it lights);
+(SGL3D evaluates direct light on the receiver, and a light enters the
+probes through the hits it lights);
 and the voxel-grid nudge in relocation (SGL3D has no voxel grid;
 relocation follows the ray depths alone). Wicked's 0.95 damping of the
 bounce is kept, without df44c3d's further division by π, which dims every
@@ -591,7 +412,7 @@ shadow, so a casting light the camera's atlas has no room for, or that
 lies outside the camera's view or its cascades, shadows a hit as any
 other and nothing it lights leaks through walls into the probes; its
 indirect diffuse by the one determination
-([Surface shading](shared-contracts.md)), which gives an unbaked hit the
+([Surface shading](shared-contracts.md)), which gives a hit the
 volume's own last frame, damped, and so bounces without end; and its
 emission. A material that does not emit into GI (`emits_into_gi` false,
 `MATERIAL_EMITS_INTO_GI` clear: a glowing fixture a scene light stands
@@ -620,12 +441,7 @@ fixture glowing. A miss takes the environment's radiance along the ray as the
 diffuse environment turns and scales it, plus the hemisphere fill as the
 radiance field whose irradiance it is (its sky colour above the horizon
 and its ground colour below, times its intensity over π), so a receiver
-nothing occludes takes from the volume what the ambient gave it; under
-`IrradianceVolumeRole::Baseline`, that miss radiance is scaled by
-`mix(1, probe_field.sky_visibility, probe_field.share)` and summed with
-`probe_field.light * probe_field.share` from
-`irradiance_volume_light(probe_pos, vec3(0), direction)`, so escaped underground
-rays do not inject open sky. The
+nothing occludes takes from the volume what the ambient gave it. The
 blends then write the probes. The trace binds the volume's lit group 0
 and group 1 and takes its ray list and writes its ray results as textures
 ([Bind groups](shared-contracts.md)); the allocation and the blends bind the
@@ -721,8 +537,7 @@ variation of the active probes' irradiance texels) has settled
 1629-1637 and DDGI_D3D12.cpp 1239-1246, practice only): it traces
 nothing and its probes hold their light while what that light follows
 holds still. The volume follows changes to scene content visible to probe
-rays, local lights, the irradiance volume (placement, `role`, `step` and
-cell writes), and frame lighting. Specular probe changes, including live
+rays, local lights and frame lighting. Specular probe changes, including live
 cube publication, do not count because diffuse probe hits skip specular.
 Transient effects and unchanged values do not count either. Deforming
 instances' poses and deformations count only on the hardware path, whose
@@ -813,26 +628,22 @@ fading to nothing over the one probe spacing past its edge, as RTXGI's
 volume blend weight fades, so no seam shows there. Where a view defers
 the sample (`Effective::deferred_gi`: dynamic GI in effect, a volume in
 the scene and `DisabledLayers::deferred_gi` clear), the opaque lighting
-pass leaves it out at each fragment that no bake or chart lights (and under
-`Override`, no irradiance volume share lights; under `Baseline`, every unbaked
-static fragment defers without sampling the irradiance volume in the opaque
-pass), that is not moving, and whose clearcoat does not map
+pass leaves it out at each static fragment whose clearcoat does not map
 its own normal (a clearcoat normal map occupies the G-buffer's second normal
 slot in place of the unmapped geometry normal, so those fragments sample
 inline): it writes the fragment's
 diffuse response under any coat to the ambient texel and marks the lit
 alpha negative. The reflection stage's completion then samples the
 volumes once for each such visible pixel, from the depth, the G-buffer's
-normal and environment scale, with the hemisphere fill for the share the
-volumes leave (and under `Baseline`, sampling the irradiance volume with the
-same floor, sky-visibility cap, and handover formula), at ambient occlusion's bent normal, in registers that it
-multiplies by the response, adds and occludes as it does the ambient, so
+normal and environment scale. It samples along ambient occlusion's bent
+normal and fills the remaining share with frame ambient. It multiplies the
+result by the response, adds and occludes as it does the ambient, so
 a fragment the depth test later hides costs no sample
 ([D-169](../decisions.md)), and no pass or target lies between the sample
 and its use ([D-178](../decisions.md)). Its program composes one of two providers
 (`stages/reflections/source_gi.wgsl`, whose group 1 binds the frame
-uniform, the probes, the baked sampler, the deferred diagnostic output,
-and the `irradiance_volume` 3D texture at binding 4, and `source_gi_none.wgsl`), so
+uniform, the probes, `linear_sampler` and the deferred diagnostic output,
+and `source_gi_none.wgsl`), so
 a view that defers nothing binds none of them. Completion writes the
 traced lobe's fogged environment fallback (including sky-visibility
 occlusion) into an `Rgba16Float` `traced_fallback` target only while a
@@ -849,25 +660,10 @@ holds the two paths within three half-float roundings with ambient
 occlusion off. `DynamicGiQuality::Ultra` is `High` with up to
 `DDGI_MOST_RAYS` (512) rays a probe and 65,536 a frame; the ray list and
 results hold the frame's rays one after another, at most its budget, so
-every lattice that `fits` takes 512 ([D-177](../decisions.md)). Lightmapped and
-atlas-charted static receivers keep their bake and the ambient as before,
-and a receiver the irradiance volume lights keeps it ([Irradiance
-volume](../sgl3d-architecture.md#designs-that-span-stages));
-moving instances and other unbaked receivers take the volume where it
-lights them. Ambient cubes stay as
-the fallback beneath it: the volume takes precedence where it lights a
-receiver, and a moving instance's cube covers it elsewhere (no volume,
-the setting `Off`, beyond the volume's fade), as Wicked, Godot and Bevy
-keep a baked dynamic-object path (Wicked's lightmapped and ambient
-surfaces, the tetrahedral set of probes Godot's LightmapGI bakes, Bevy's
-irradiance volumes) beside their runtime GI; retiring them is revisited
-only with evidence from the consumer's route. Lightmaps and irradiance
-atlases stay too: the volume
-lights at probe spacing and cannot hold a bake's texel detail; whether a
-consumer's atlas still earns its place is settled on its route by the
-owner's look (RD-5) against the volume alone and by the per-pass cost and
-memory of each (RD-6). Each probe also records the sky's visibility: in
-the alpha of each irradiance texel, the share of its rays about that
+every lattice that `fits` takes 512 ([D-177](../decisions.md)).
+
+Each probe also records sky visibility in the alpha of each irradiance
+texel, the share of its rays about that
 direction that met nothing, by the weights its irradiance takes, so a
 texel under open sky holds 1 and one in a closed room 0. It blends as the
 depth moments do, from history the texel's estimator
@@ -894,24 +690,19 @@ clamped above the geometric tangent plane's horizon so grazing normal-mapped
 reflections never dip into below-plane ground texels) and normalize by the
 upper-half-space cosine horizon factor `mix(0.5 + 0.5 * saturate(dot(sky_dir, plane_normal)), 1.0, alpha)`
 ([D-186](../decisions.md)). A receiver the volume lights takes that sky
-visibility by the volume's share, through the one path the
-irradiance volume's takes ([Irradiance
-volume](../sgl3d-architecture.md#designs-that-span-stages)): it multiplies the non-directional visibility from
+visibility by the volume's share. It multiplies the non-directional visibility from
 which Lagarde's occlusion of the sky's share of environment specular is
 derived, in completion, composition and lit shading alike, and touches neither
 probe specular nor what a trace returned (including `WorldSpaceReflections::All`
 sky escapes). The volume adds no specular
 term of its own. Recording it is SGL3D's own ([D-59](../decisions.md)):
 Wicked's DDGI adds a dominant-direction specular and leaves environment
-specular unoccluded (4323a33 `shadingHF.hlsli` 180–192), Bevy's volume
-and lightmaps replace the environment's diffuse light alone (9d12036
-`pbr_functions.wesl` 692–738), and Godot occludes specular by the
+specular unoccluded (4323a33 `shadingHF.hlsli` 180–192), Bevy replaces
+the environment's diffuse light alone (9d12036 `pbr_functions.wesl`
+692–738), and Godot occludes specular by the
 luminance of the ambient light a surface receives (b130438
 `scene_forward_clustered.glsl` 2260–2267), a threshold in its
-exposure-normalised units. A chart or an ambient cube holds no sky
-([D-56](../decisions.md)), so a charted receiver's sky specular keeps its
-ambient visibility alone, as its sky diffuse does. The volume is
-not a cache of static content: a static edit (#19) marks nothing stale,
+exposure-normalised units. A static edit (#19) leaves the probes valid,
 and the estimator re-converges the probes the change reaches, as its
 upstream does; a render origin move translates the placement and nothing
 in the probes. Every pass is core WebGPU (compute, indirect dispatch,

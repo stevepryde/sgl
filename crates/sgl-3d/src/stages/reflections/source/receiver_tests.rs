@@ -56,7 +56,7 @@ fn opaque_surfaces_under_a_receiver_keep_their_environment_specular_once() {
     let size = [2, 1];
     let texture = |texel: [f32; 4]| hdr_texture(&device, &queue, size, &[texel; 2]);
     let black = texture([0.; 4]);
-    // No ambient diffuse, and no irradiance volume: its sky visibility 1.
+    // No ambient diffuse. Sky visibility is 1.
     let ambient = texture([0., 0., 0., 1.]);
     // An almost smooth (0.05) white metal facing the camera, lit.
     let normal = texture([0.; 4]);
@@ -114,7 +114,6 @@ fn opaque_surfaces_under_a_receiver_keep_their_environment_specular_once() {
             composition: true,
             deferred_gi: false,
             capture_light: false,
-            baked_lighting: false,
         },
     );
     let output = ReflectionSource::target(&device, size, "complete opaque beauty");

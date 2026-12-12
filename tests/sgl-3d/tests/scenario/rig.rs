@@ -271,8 +271,6 @@ impl Shape {
                         uv: [0.; 2],
                         color: [1.; 4],
                         tangent: [1., 0., 0., 1.],
-                        lightmap_bounds: [0., 0., 1., 1.],
-                        lightmap_uv: [0.; 2],
                     })
                     .to_vec(),
                 indices: vec![0, 1, 2, 0, 2, 3],
@@ -456,8 +454,6 @@ impl Rig {
             uv: [u, v],
             color: [1.; 4],
             tangent: [1., 0., 0., 1.],
-            lightmap_bounds: [0., 0., 1., 1.],
-            lightmap_uv: [0.; 2],
         };
         let asset = Asset {
             meshes: vec![CpuMesh {
@@ -557,8 +553,6 @@ impl Rig {
             uv: [u, v],
             color: [1.; 4],
             tangent: [1., 0., 0., 1.],
-            lightmap_bounds: [0., 0., 1., 1.],
-            lightmap_uv: [0.; 2],
         };
         let asset = Asset {
             meshes: vec![CpuMesh {

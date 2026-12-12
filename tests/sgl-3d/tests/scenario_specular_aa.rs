@@ -88,8 +88,6 @@ fn quad_asset(material: Material, images: Vec<Image>, uv_tile: f32) -> Asset {
             uv: [u * uv_tile, (1. - v) * uv_tile],
             uv1: [0., 0.],
             color: [1.; 4],
-            lightmap_uv: [0.; 2],
-            lightmap_bounds: [0., 0., 1., 1.],
         })
         .to_vec();
     Asset {

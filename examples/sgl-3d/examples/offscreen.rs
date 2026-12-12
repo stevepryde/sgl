@@ -152,8 +152,6 @@ fn cuboid(center: Vec3, size: Vec3, material: usize) -> CpuMesh {
             mesh.vertices.push(Vertex {
                 uv1: [0.0; 2],
                 tangent: [u.x, u.y, u.z, 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: (center + (normal + u * s + v * t) * half).to_array(),
                 normal: normal.to_array(),
                 uv: [(s + 1.) * 0.5, (t + 1.) * 0.5],
@@ -174,8 +172,6 @@ fn panel(center: Vec3, u: Vec3, v: Vec3, material: usize) -> CpuMesh {
             .map(|[s, t]| Vertex {
                 uv1: [0.0; 2],
                 tangent: [u.x, u.y, u.z, 1.],
-                lightmap_bounds: [0., 0., 1., 1.],
-                lightmap_uv: [0.; 2],
                 position: (center + u * s + v * t).to_array(),
                 normal: normal.to_array(),
                 uv: [(s + 1.) * 0.5, (1. - t) * 0.5],
@@ -424,7 +420,6 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
             color: [0.1, 0.55, 1.],
             intensity: 2. * options.emission,
             range: 8.,
-            baked: false,
             specular: 1.,
             casts_shadow: true,
             ..Default::default()
@@ -444,7 +439,6 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
             color: [1., 0.8, 0.6],
             intensity: 40.,
             range: 6.,
-            baked: false,
             specular: 1.,
             casts_shadow: true,
             cookie,
@@ -465,7 +459,6 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
             color: [0.7, 0.9, 1.],
             intensity: 12.,
             range: 7.,
-            baked: false,
             specular: 1.,
             casts_shadow: false,
             ..Default::default()

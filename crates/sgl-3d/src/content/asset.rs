@@ -40,7 +40,7 @@ pub use super::material_texture::{
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// Interleaved vertex input used by the renderer, in the asset's coordinate system.
-/// The scene packs each into 32 bytes when its model is prepared, and its
+/// The scene packs each into 28 bytes when its model is prepared, and its
 /// second UV set into 4 more where its mesh has one
 /// (`PreparedModel::new`; the README's asset limits give the precision).
 #[repr(C)]
@@ -65,17 +65,6 @@ pub struct Vertex {
     /// Linear vertex color multiplier, including alpha. Clamped to 0..=1 and
     /// kept as 8-bit sRGB with 8-bit linear alpha.
     pub color: [f32; 4],
-    /// Normalized UV into the caller-baked static irradiance atlas, which
-    /// the glTF loader reads from `TEXCOORD_1`; it and `lightmap_bounds`
-    /// alone select the lightmap chart, whatever `uv1` holds.
-    /// (0, 0) or a negative UV marks a surface without an atlas chart: it has no
-    /// baked lighting, so baked scene lights light it. Kept as 16-bit fractions.
-    /// Finite, or the mesh is refused.
-    pub lightmap_uv: [f32; 2],
-    /// Normalized atlas min/max for a conservatively cropped triangle chart.
-    /// Supply the same bounds on all triangle vertices; outside is black.
-    /// A mesh's vertices may name at most 65,536 distinct bounds.
-    pub lightmap_bounds: [f32; 4],
     /// Unit tangent XYZ and bitangent handedness W after node transforms:
     /// glTF's frame of the normal map's UV set (T along increasing U,
     /// B = (N × T)·W toward decreasing V). Zero means absent, as does a
@@ -225,8 +214,7 @@ pub struct Material {
     pub mr_texture: Option<MaterialTexture>,
     /// Occlusion map (glTF's `occlusionTexture`), sampled as linear data:
     /// its red channel is the share of ambient light that reaches the
-    /// surface, which occludes its ambient light, its baked light
-    /// (lightmap, atlas chart or ambient cube) and its environment
+    /// surface, which occludes its ambient light and environment
     /// specular, and shadows its direct light's cavities (micro-shadowing).
     /// Where it is `mr_texture`, image, sampler, UV set and transform (ORM
     /// packing: occlusion, roughness and metallic in red, green and blue),

@@ -161,7 +161,6 @@ fn draws(lamps: &[Lamp], block: Option<&Block>, seed: u32) -> Option<Vec<DVec3>>
 @compute @workgroup_size(64) fn observe(@builtin(local_invocation_index) thread:u32) {{
  var s=case_surface(vec3({:?},{:?},{:?}),.5,vec3({BASE:?}),0.);
  s.position=vec3({:?},{:?},{:?});
- s.lightmap_uv=vec2(-1.);
  let list=cluster_range(s.position,vec2(0.));
  for (var draw=0u;draw<64u;draw++) {{
   let random=hash33_unit(vec3(draw,thread,{seed}u^0x9e3779b9u));

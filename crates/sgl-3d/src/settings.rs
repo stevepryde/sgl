@@ -710,7 +710,7 @@ mod diagnostics {
         pub dynamic_gi: bool,
     }
 
-    /// Layers switched off, each named after what it removes. The first five
+    /// Layers switched off, each named after what it removes. The first four
     /// are pipeline constants: changing them rebuilds the geometry or source
     /// completion pipelines on the next frame. The rest apply per frame.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -719,9 +719,6 @@ mod diagnostics {
         pub normal_maps: bool,
         /// Material bump maps of raster geometry.
         pub bump_maps: bool,
-        /// Baked lighting of raster geometry: lightmaps, irradiance
-        /// atlases, instances' baked irradiance and the irradiance volume.
-        pub baked_lighting: bool,
         /// Material emission of moving instances in raster geometry.
         pub instance_emission: bool,
         /// Environment and probe specular added by source completion and

@@ -29,8 +29,6 @@ fn sphere() -> crate::asset::Asset {
                 normal: normal.to_array(),
                 uv: [u * 4., v * 4.],
                 color: [1.; 4],
-                lightmap_uv: [0.; 2],
-                lightmap_bounds: [0., 0., 1., 1.],
                 tangent: [0.; 4],
             });
         }
@@ -168,8 +166,6 @@ fn square(z: f32, half: f32) -> CpuMesh {
                 normal: [0., 0., 1.],
                 uv: [(x + 1.) / 2., (1. - y) / 2.],
                 color: [1.; 4],
-                lightmap_uv: [0.; 2],
-                lightmap_bounds: [0., 0., 1., 1.],
                 tangent: [0.; 4],
             })
             .to_vec(),
@@ -304,7 +300,6 @@ fn specular_antialiasing_filters_base_and_coat_by_the_geometry_normals_variance(
                     .to_array(),
                 uv: [(x + 1.) / 2., (1. - y) / 2.],
                 color: [1.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
                 ..bytemuck::Zeroable::zeroed()
             })
             .to_vec(),

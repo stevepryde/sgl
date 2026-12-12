@@ -308,7 +308,6 @@ fn square(size: f32) -> CpuMesh {
         position: [x * size, y * size, 0.],
         normal: [0., 0., 1.],
         tangent: [1., 0., 0., 1.],
-        lightmap_bounds: [0., 0., 1., 1.],
         color: [1.; 4],
         ..Zeroable::zeroed()
     };

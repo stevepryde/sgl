@@ -16,20 +16,18 @@ struct Decoded {
     tangent: DVec3,
     handedness: f64,
     uv: [f64; 2],
-    lightmap_uv: [f64; 2],
     color: [f64; 4],
-    chart: u32,
 }
 
-/// `vertices`, each packed with its UV across `rect` and chart `chart`, as
+/// `vertices`, each packed with its UV across `rect`, as
 /// packed_vertex.wgsl decodes them.
-fn round_trip(vertices: &[(Vertex, UvRect, u16)]) -> Option<Vec<Decoded>> {
+fn round_trip(vertices: &[(Vertex, UvRect)]) -> Option<Vec<Decoded>> {
     let (device, queue) = test_support::device()?;
     let packed: Vec<PackedVertex> = vertices
         .iter()
-        .map(|(vertex, rect, chart)| pack(vertex, rect, *chart))
+        .map(|(vertex, rect)| pack(vertex, rect))
         .collect();
-    let rects: Vec<[f32; 4]> = vertices.iter().map(|(_, rect, _)| rect.words()).collect();
+    let rects: Vec<[f32; 4]> = vertices.iter().map(|(_, rect)| rect.words()).collect();
     let storage = |label, contents: &[u8], usage| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
@@ -63,11 +61,11 @@ fn round_trip(vertices: &[(Vertex, UvRect, u16)]) -> Option<Vec<Decoded>> {
   return;
  }
  let at=i*PACKED_VERTEX_WORDS;
- let frame_chart=vertices[at+PACKED_VERTEX_FRAME_CHART];
- let frame=packed_vertex_frame(vertices[at+PACKED_VERTEX_FRAME],frame_chart);
- decoded[i*4u]=vec4(frame.normal,f32(packed_vertex_chart(frame_chart)));
+ let frame_handed=vertices[at+PACKED_VERTEX_FRAME_HANDED];
+ let frame=packed_vertex_frame(vertices[at+PACKED_VERTEX_FRAME],frame_handed);
+ decoded[i*4u]=vec4(frame.normal,0.);
  decoded[i*4u+1u]=frame.tangent;
- decoded[i*4u+2u]=vec4(packed_vertex_uv(vertices[at+PACKED_VERTEX_UV],rects[i]),packed_vertex_lightmap_uv(vertices[at+PACKED_VERTEX_LIGHTMAP_UV]));
+ decoded[i*4u+2u]=vec4(packed_vertex_uv(vertices[at+PACKED_VERTEX_UV],rects[i]),vec2(0.));
  decoded[i*4u+3u]=packed_vertex_color(vertices[at+PACKED_VERTEX_COLOR]);
 }
 "#;
@@ -112,11 +110,9 @@ fn round_trip(vertices: &[(Vertex, UvRect, u16)]) -> Option<Vec<Decoded>> {
                 let d = |x: f32| f64::from(x);
                 Decoded {
                     normal: DVec3::new(d(v[0][0]), d(v[0][1]), d(v[0][2])),
-                    chart: v[0][3] as u32,
                     tangent: DVec3::new(d(v[1][0]), d(v[1][1]), d(v[1][2])),
                     handedness: d(v[1][3]),
                     uv: [d(v[2][0]), d(v[2][1])],
-                    lightmap_uv: [d(v[2][2]), d(v[2][3])],
                     color: v[3].map(d),
                 }
             })
@@ -132,8 +128,6 @@ fn framed(normal: DVec3, tangent: [f64; 4]) -> Vertex {
         normal: normal.as_vec3().to_array(),
         uv: [0.; 2],
         color: [1.; 4],
-        lightmap_uv: [0.; 2],
-        lightmap_bounds: [0., 0., 1., 1.],
         tangent: tangent.map(|value| value as f32),
     }
 }
@@ -240,13 +234,13 @@ fn frames_decode_within_their_tolerance_at_every_rotation() {
     }
     let cases: Vec<_> = vertices
         .into_iter()
-        .map(|vertex| (vertex, UvRect::default(), 0))
+        .map(|vertex| (vertex, UvRect::default()))
         .collect();
     let Some(decoded) = round_trip(&cases) else {
         return;
     };
     let (mut normal_error, mut tangent_error) = (0f64, 0f64);
-    for ((vertex, _, _), decoded) in cases.iter().zip(&decoded) {
+    for ((vertex, _), decoded) in cases.iter().zip(&decoded) {
         let normal = Vec3::from_array(vertex.normal).as_dvec3().normalize();
         let given = Vec3::from_slice(&vertex.tangent[..3]).as_dvec3();
         let tangent = given - normal * normal.dot(given);
@@ -290,7 +284,7 @@ fn absent_and_oblique_tangents_decode_in_the_normals_plane() {
         .iter()
         .map(|&(normal, tangent)| framed(normal, tangent))
         .chain([oblique])
-        .map(|vertex| (vertex, UvRect::default(), 0))
+        .map(|vertex| (vertex, UvRect::default()))
         .collect();
     let Some(decoded) = round_trip(&cases) else {
         return;
@@ -328,16 +322,12 @@ fn srgb(value: f64) -> f64 {
     }
 }
 
-// Plausible defects: a UV, colour or lightmap UV quantised by truncation, or
-// across a rectangle other than its mesh's; a colour stored linear, or not
-// clamped; a negative lightmap UV kept, or a chart index lost to its
-// neighbouring half-word. The oracle is each value given and the declared
-// tolerances: a UV within its rectangle's extent over 131 070, a lightmap UV
-// within 1/131 070, a colour within half an 8-bit step of its sRGB encoding
-// once clamped to 0..1, a negative lightmap UV as (0, 0), and the chart as
-// given.
+// Plausible defects: a UV or colour quantised by truncation, a UV packed
+// across the wrong rectangle, or a colour stored linear or unclamped.
+// The tolerances are each UV rectangle's extent over 131 070 and half
+// an 8-bit step of sRGB colour once clamped to 0..1.
 #[test]
-fn uvs_colours_and_charts_decode_within_their_tolerances() {
+fn uvs_and_colours_decode_within_their_tolerances() {
     let uvs = [
         [-37.5, 3.],
         [112.25, 3.],
@@ -358,22 +348,13 @@ fn uvs_colours_and_charts_decode_within_their_tolerances() {
         [0.04, 0.2, 0.5, 0.99],
         [1., 1.7, 0.73, 0.5],
     ];
-    let lightmaps = [[0.123456, 0.987654], [-0.5, 0.3], [0., -1.], [1., 0.5]];
-    let charts = [0, 1, 7, 65535];
-    let mut cases: Vec<_> = mesh.into_iter().map(|vertex| (vertex, rect, 0)).collect();
+    let mut cases: Vec<_> = mesh.into_iter().map(|vertex| (vertex, rect)).collect();
     cases.extend(colors.iter().map(|&color| {
         let vertex = Vertex {
             color,
             ..framed(DVec3::Z, [0.; 4])
         };
-        (vertex, UvRect::default(), 0)
-    }));
-    cases.extend(lightmaps.iter().zip(charts).map(|(&lightmap_uv, chart)| {
-        let vertex = Vertex {
-            lightmap_uv,
-            ..framed(DVec3::Z, [0.; 4])
-        };
-        (vertex, UvRect::default(), chart)
+        (vertex, UvRect::default())
     }));
     let Some(decoded) = round_trip(&cases) else {
         return;
@@ -407,21 +388,5 @@ fn uvs_colours_and_charts_decode_within_their_tolerances() {
                 decoded.color[channel]
             );
         }
-    }
-    for (i, (lightmap, chart)) in lightmaps.iter().zip(charts).enumerate() {
-        let decoded = &decoded[uvs.len() + colors.len() + i];
-        let expected = if lightmap.iter().any(|&value| value < 0.) {
-            [0., 0.]
-        } else {
-            lightmap.map(f64::from)
-        };
-        for (actual, expected) in decoded.lightmap_uv.iter().zip(expected) {
-            assert!(
-                (actual - expected).abs() <= 1. / 131070. + 1e-7,
-                "lightmap UV {lightmap:?}: {:?}",
-                decoded.lightmap_uv
-            );
-        }
-        assert_eq!(decoded.chart, u32::from(chart), "chart");
     }
 }

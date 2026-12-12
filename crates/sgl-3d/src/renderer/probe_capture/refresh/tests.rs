@@ -37,8 +37,6 @@ fn square(emission: f32, group: u32) -> crate::asset::Asset {
             .map(|[x, y]| Vertex {
                 uv1: [0.0; 2],
                 tangent: [0.; 4],
-                lightmap_uv: [0.; 2],
-                lightmap_bounds: [0., 0., 1., 1.],
                 position: [x, y, 0.],
                 normal: [0., 0., 1.],
                 uv: [0.5; 2],

@@ -34,12 +34,10 @@ impl InstanceState {
 /// Whether an instance moves, chosen when it is added.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mobility {
-    /// Expected to stay as it was added: bakes and probe captures contain it,
-    /// it takes baked diffuse light from lightmap charts and the irradiance
-    /// atlas, and it writes no motion.
+    /// Expected to stay as it was added. Probe captures include it and
+    /// it writes no motion.
     Static,
-    /// Expected to be posed every frame: it takes baked diffuse light from
-    /// its ambient cube and writes motion from its pose in the last
-    /// submitted frame.
+    /// Expected to be posed every frame. Writes motion from its pose in
+    /// the last submitted frame.
     Moving,
 }

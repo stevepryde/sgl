@@ -24,7 +24,6 @@ fn square() -> CpuMesh {
                 normal: [0., 0., 1.],
                 uv: [(x + 1.) / 2., (1. - y) / 2.],
                 color: [1.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
                 ..bytemuck::Zeroable::zeroed()
             })
             .to_vec(),
@@ -169,7 +168,6 @@ fn input() -> FrameInput {
         eye: Vec3::ZERO,
     });
     input.backdrop = Backdrop::Color([0.; 3]);
-    input.baked_lighting = false;
     input.hemisphere_light.intensity = 0.;
     input.directional_lights[0] = Some(DirectionalLight {
         direction: Vec3::new(0.8, 0., -0.6),
@@ -269,9 +267,8 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
             Probe {
                 f0: [0, 1, 2].map(|c| f32::from(f0[p * 4 + c]) / 255.),
                 f90: f32::from(material[p * material_bpp as usize + 1]) / 255.,
-                // gbuffer.wgsl's code: 1 + occlusion in 126ths, and 127
-                // more where the surface takes baked scene lights.
-                occlusion: (code - if code >= 128. { 128. } else { 1. }) / 126.,
+                // Code 0 is reserved for unlit pixels.
+                occlusion: (code - 1.) / 254.,
                 lit: [0, 1, 2].map(|c| test_support::half(&color[p * 8 + c * 2..])),
             }
         })
@@ -301,8 +298,8 @@ fn basic_device() -> Option<(wgpu::Device, wgpu::Queue)> {
 
 /// The F0 code's tolerance: half an 8-bit step and rounding.
 const F0_STEP: f32 = 0.5 / 255. + 1e-4;
-/// The occlusion code's: half a 126th.
-const OCCLUSION_STEP: f32 = 0.5 / 126. + 1e-4;
+/// The occlusion code's: half a 254th.
+const OCCLUSION_STEP: f32 = 0.5 / 254. + 1e-4;
 
 // Plausible defects: a map read from another channel (the strength from
 // red, the occlusion from alpha), the colour map read as linear data, a

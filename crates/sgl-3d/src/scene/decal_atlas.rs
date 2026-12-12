@@ -26,7 +26,45 @@
 //! texture size; and an atlas without images is one transparent texel.
 use super::SceneError;
 use crate::content::identity::{DecalImageId, Identity};
-use crate::content::static_lighting::{half_value, irradiance_half};
+
+// Nonnegative finite binary32 to binary16, round-to-nearest-even. Input is bounded
+// by the decal image format, including subnormal and underflow values.
+fn to_half(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let exponent = ((bits >> 23) & 255) as i32 - 127;
+    if exponent < -25 {
+        return 0;
+    }
+    let significand = (bits & 0x7fffff) | 0x800000;
+    let shift = if exponent < -14 {
+        (-exponent - 1) as u32
+    } else {
+        13
+    };
+    let retained = significand >> shift;
+    let remainder = significand & ((1u32 << shift) - 1);
+    let halfway = 1u32 << (shift - 1);
+    let rounded =
+        retained + u32::from(remainder > halfway || (remainder == halfway && retained & 1 != 0));
+    if exponent < -14 {
+        rounded as u16
+    } else {
+        (((exponent + 14) as u32) * 1024 + rounded) as u16
+    }
+}
+
+// Finite nonnegative binary16, as `to_half` writes it, to binary32:
+// exact, as every binary16 value is a binary32 one.
+fn half_value(bits: u16) -> f32 {
+    let exponent = u32::from(bits >> 10 & 31);
+    let fraction = u32::from(bits & 1023);
+    if exponent == 0 {
+        // Subnormal: the fraction in units of 2^-24.
+        fraction as f32 * f32::from_bits((127 - 24) << 23)
+    } else {
+        f32::from_bits((exponent + 127 - 15) << 23 | fraction << 13)
+    }
+}
 
 /// The atlas's mips, Godot's `DecalAtlas::mipmaps`.
 const MIPS: u32 = 5;
@@ -251,8 +289,7 @@ fn levels<'a>(
                         } else {
                             value
                         };
-                        row[at + channel * 2..][..2]
-                            .copy_from_slice(&irradiance_half(value).to_le_bytes());
+                        row[at + channel * 2..][..2].copy_from_slice(&to_half(value).to_le_bytes());
                     }
                 }
                 let first = inside;
@@ -285,7 +322,7 @@ fn levels<'a>(
                             + texel(x, y + 1, channel)
                             + texel(x + 1, y + 1, channel))
                             / 4.;
-                        halved.extend_from_slice(&irradiance_half(mean).to_le_bytes());
+                        halved.extend_from_slice(&to_half(mean).to_le_bytes());
                     }
                 }
             }

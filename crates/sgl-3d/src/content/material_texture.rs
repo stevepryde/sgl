@@ -45,9 +45,7 @@ pub enum UvSet {
     #[default]
     Uv0,
     /// [`Vertex::uv1`](crate::asset::Vertex::uv1), glTF's `TEXCOORD_1`. A
-    /// mesh without one reads zero. It is not the lightmap chart, which
-    /// [`Vertex::lightmap_uv`](crate::asset::Vertex::lightmap_uv) alone
-    /// selects.
+    /// mesh without one reads zero.
     Uv1,
 }
 

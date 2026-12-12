@@ -165,8 +165,8 @@ fn material_map_sampler(samplers:vec4<u32>,slot:u32)->u32 {
 // MATERIAL_MORE_MAPS_TRANSFORMED_SHIFT for a transform and its sampler
 // state's byte from MATERIAL_MORE_MAPS_SAMPLER_SHIFT. Rust owner:
 // shading::material::more_maps. Group 2's material_bindings.more_maps and
-// the ray record's word after baked hold it, which only those maps' samples
-// read, so the record is what it was before them.
+// the ray record's SCENE_MATERIAL_MORE_MAPS hold it. Only those maps'
+// samples read it.
 const MATERIAL_FIRST_MORE_SLOT:u32=16u;
 const MATERIAL_MORE_MAPS_TRANSFORMED_SHIFT:u32=3u;
 const MATERIAL_MORE_MAPS_SAMPLER_SHIFT:u32=8u;

@@ -81,7 +81,6 @@ fn quad(material: MaterialId, x: [f32; 2], (from, to): ([f32; 2], [f32; 2])) -> 
             normal: [0., 0., 1.],
             uv,
             color: [1.; 4],
-            lightmap_bounds: [0., 0., 1., 1.],
             ..bytemuck::Zeroable::zeroed()
         })
         .to_vec();

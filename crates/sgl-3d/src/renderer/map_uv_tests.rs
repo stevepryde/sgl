@@ -46,9 +46,7 @@ fn quad(material: MaterialId, first: Span, second: Span, tangent: [f32; 4]) -> M
                 uv: at(first, share),
                 uv1: at(second, share),
                 color: [1.; 4],
-                lightmap_bounds: [0., 0., 1., 1.],
                 tangent,
-                ..bytemuck::Zeroable::zeroed()
             })
             .to_vec(),
         indices: vec![0, 1, 2, 0, 2, 3],
