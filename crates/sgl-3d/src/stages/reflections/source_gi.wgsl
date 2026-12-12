@@ -31,7 +31,7 @@ override source_gi_light_enabled:bool=false;
 fn source_deferred_light(world:vec3<f32>,base:vec3<f32>,geometry_normal:vec3<f32>,v:vec3<f32>,material:GBufferMaterial,aniso:vec4<f32>,environment_scale:f32,camera:SourceCamera)->vec4<f32> {
  let sky=specular_dominant_sky_direction(base,geometry_normal,geometry_normal,v,material.roughness,material.coat,material.coat_roughness,aniso);
  let gi=dynamic_gi_irradiance_sky(world,geometry_normal,base,sky.xyz,sky.w,v,0.,false,false);
- let indirect=grid_indirect(world,geometry_normal,base,environment_scale,gi,1.);
+ let indirect=grid_indirect(grid_sample(world,geometry_normal),base,environment_scale,gi,1.);
  let floor_light=frame_ambient_floor(world,camera.eye.xyz,base,indirect.a);
  return vec4(indirect.rgb+floor_light,indirect.a);
 }

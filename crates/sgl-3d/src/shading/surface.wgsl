@@ -674,17 +674,17 @@ fn surface_rect_light_transmitted(surface:Surface,reflectance:SurfaceReflectance
 // (surface_transmitted_point), offset along the reversed geometry normal,
 // as Bevy 9d12036 shadows its transmitted lobe (pbr_functions.wesl
 // 621–640).
-fn directional_light_sample(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_normal:vec3<f32>,geometry_normal:vec3<f32>,context:ShadeContext,transmits:bool,back:vec3<f32>)->LightSample {
+fn directional_light_sample(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_normal:vec3<f32>,geometry_normal:vec3<f32>,context:ShadeContext,transmits:bool,back:vec3<f32>,sun:vec2<f32>)->LightSample {
  let l=normalize(frame.directional_lights[index].direction_to_light);
  let radiance=frame.directional_lights[index].color*frame.directional_lights[index].illuminance;
  let disc=frame.directional_lights[index].disc_radius;
  var shadow=0.;
  if light_faces(normal,coat_normal,l,disc) {
-  shadow=grid_sun(position,geometry_normal)*directional_light_shadow(index,position,geometry_normal,context.pixel,context.receiver,true);
+  shadow=sun.x*directional_light_shadow(index,position,geometry_normal,context.pixel,context.receiver,true);
  }
  var transmitted=0.;
  if transmits && dot(normal,l)<0. {
-  transmitted=grid_sun(back,-geometry_normal)*directional_light_shadow(index,back,-geometry_normal,context.pixel,context.receiver,false);
+  transmitted=sun.y*directional_light_shadow(index,back,-geometry_normal,context.pixel,context.receiver,false);
  }
  return LightSample(l,radiance,shadow,transmitted,1.,NO_RECT_LIGHT,disc);
 }
@@ -702,7 +702,7 @@ struct SurfaceIrradiance {
  sky_visibility:f32,
  deferred:bool,
 }
-fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,probe_hit:bool,deferred:bool)->SurfaceIrradiance {
+fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,probe_hit:bool,deferred:bool,field:vec4<f32>)->SurfaceIrradiance {
  // Moving receivers weigh dormant probes. A mapped coat replaces the
  // geometry normal in the G-buffer. Both need their own sample here.
  if deferred && !s.moving && !s.coat_normal_mapped {
@@ -715,7 +715,7 @@ fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,probe_hit:bool
  let gi=dynamic_gi_irradiance_sky(s.position,s.geometry_normal,normal,sky.xyz,sky.w,s.view,s.viewer,probe_hit,s.moving);
  let under_coat=select(1.-coat_fresnel,1.,probe_hit);
  let bounce=select(1.,DYNAMIC_GI_BOUNCE,probe_hit);
- let indirect=grid_indirect(s.position,s.geometry_normal,normal,s.environment_scale,gi,bounce);
+ let indirect=grid_indirect(field,normal,s.environment_scale,gi,bounce);
  let sky_visibility=indirect.a;
  var light=indirect.rgb*under_coat;
  if !probe_hit && (view.flags&VIEW_PROBE_CAPTURE)==0u {
@@ -736,13 +736,13 @@ fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,probe_hit:bool
 // (diffuse occlusion 1), so it lies outside Shaded.ambient. The Khronos
 // glTF Sample Renderer 0686eb2 occludes it by the occlusion map with the
 // rest of its image-based light (pbr.frag 276–280); SGL3D does not (D-32).
-fn surface_transmitted_ambient(s:Surface,reflectance:SurfaceReflectance,kept:vec3<f32>,base_share:f32,probe_hit:bool)->vec3<f32> {
+fn surface_transmitted_ambient(s:Surface,reflectance:SurfaceReflectance,kept:vec3<f32>,base_share:f32,probe_hit:bool,point:vec3<f32>,field:vec4<f32>)->vec3<f32> {
  var back=s;
- back.position=surface_transmitted_point(s);
+ back.position=point;
  back.geometry_normal=-s.geometry_normal;
  back.view=-s.view;
  // The other side lies outside the pixel that source completion lights.
- let irradiance=surface_irradiance(back,-s.normal,reflectance.coat_fresnel,probe_hit,false);
+ let irradiance=surface_irradiance(back,-s.normal,reflectance.coat_fresnel,probe_hit,false,field);
  return s.diffuse_transmission_color*s.diffuse_transmission*surface_volume_transmittance(s)*kept*base_share*irradiance.light;
 }
 fn shade_lit(s:Surface,context:ShadeContext)->Shaded {
@@ -794,7 +794,11 @@ fn shade_lit_reflecting(s:Surface,context:ShadeContext,reflectance:SurfaceReflec
  let multi=select(ibl.multi*base_share,vec3(0.),probe_hit);
  let diffuse=ibl.diffuse*base_share+sheen;
  let response=diffuse+multi;
- let irradiance=surface_irradiance(s,n,reflectance.coat_fresnel,probe_hit,deferred_gi_enabled && !probe_hit);
+ // Grid visibility belongs to the receiver, independent of light direction.
+ // Sample once per side for both indirect lighting and every sun. Keeping
+ // the grid lookup out of the shadow loop also bounds Metal register pressure.
+ let field=grid_sample(s.position,s.geometry_normal);
+ let irradiance=surface_irradiance(s,n,reflectance.coat_fresnel,probe_hit,deferred_gi_enabled && !probe_hit,field);
  // What the material's occlusion lets reach the surface, where this view
  // occludes by it (ShadeContext.material_occlusion).
  let visibility=select(1.,s.occlusion,context.material_occlusion);
@@ -814,17 +818,20 @@ fn shade_lit_reflecting(s:Surface,context:ShadeContext,reflectance:SurfaceReflec
  // A surface that passes diffuse light to its other side takes that side's
  // indirect light too (surface_transmitted_ambient).
  let transmits=surface_transmits(s);
+ let back=surface_transmitted_point(s);
+ var sun=vec2(grid_sun(field),0.);
  if transmits {
-  color+=surface_transmitted_ambient(s,reflectance,ibl.kept,base_share,probe_hit);
+  let other=grid_sample(back,-s.geometry_normal);
+  sun.y=grid_sun(other);
+  color+=surface_transmitted_ambient(s,reflectance,ibl.kept,base_share,probe_hit,back,other);
  }
  if !probe_hit {
   // The transmitted lobe takes each light's shadow at its own point; the
   // light's direction and fall-off are the surface's.
-  let back=surface_transmitted_point(s);
   let dir_count=select(select(0u,1u,frame.directional_lights[0].illuminance>0.),FRAME_DIRECTIONAL_LIGHTS,frame.directional_lights[1].illuminance>0.);
   for (var dir_i=0u;dir_i<dir_count;dir_i++) {
    if frame.directional_lights[dir_i].illuminance>0. {
-    color+=surface_direct_light(s,reflectance,directional_light_sample(dir_i,s.position,n,coat_n,s.geometry_normal,context,transmits,back));
+    color+=surface_direct_light(s,reflectance,directional_light_sample(dir_i,s.position,n,coat_n,s.geometry_normal,context,transmits,back,sun));
    }
   }
   let cluster=context.clusters;

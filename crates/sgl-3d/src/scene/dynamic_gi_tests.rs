@@ -241,21 +241,30 @@ fn light_grid_blocks_sun_and_relights_static_and_moving_receivers() {
     };
     let gpu = (&device, &queue);
     let mut input = input();
-    input.directional_lights[0] = Some(crate::DirectionalLight {
-        direction: Vec3::NEG_Z,
-        illuminance: 4.,
-        shadow: None,
-        ..Default::default()
-    });
     let output = crate::view::targets::target(&device, "frame", SIZE, gbuffer::COLOR);
     for (mobility, quality) in [
         (Mobility::Moving, DynamicGiQuality::Off),
         (Mobility::Static, DynamicGiQuality::High),
+        (Mobility::Static, DynamicGiQuality::Ultra),
     ] {
-        let settings = Settings {
+        let mut settings = Settings {
             dynamic_gi: quality,
             ..settings()
         };
+        // Exercise the fused lighting variant with a contact mask and
+        // world-space reflections. Its Metal compiler failed on Apple GPUs.
+        let combined = quality == DynamicGiQuality::Ultra;
+        if combined {
+            settings.contact_shadows = settings::ContactShadows::Medium;
+            settings.screen_space_reflections = settings::ScreenSpaceReflections::Full;
+            settings.world_space_reflections = settings::WorldSpaceReflections::Moving;
+        }
+        input.directional_lights[0] = Some(crate::DirectionalLight {
+            direction: Vec3::NEG_Z,
+            illuminance: 4.,
+            shadow: combined.then_some(crate::DirectionalShadow::DEFAULT),
+            ..Default::default()
+        });
         let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
         let mut scene = Scene::new(&device, &queue);
         let mut wall = test_support::cube();

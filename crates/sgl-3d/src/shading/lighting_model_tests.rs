@@ -798,7 +798,7 @@ fn a_sized_light_spreads_its_highlight_over_its_sphere_or_disc() {
                 &input,
                 rough,
                 mirror,
-                "directional_light_sample(0u,s.position,s.normal,s.coat_normal,s.geometry_normal,ShadeContext(vec2(0.),SHADOW_RECEIVER_CAPTURE,false,false,cluster_range(s.position,vec2(0.)),untraced_reflection(),vec3(0.),vec3(0.)),false,s.position)",
+                "directional_light_sample(0u,s.position,s.normal,s.coat_normal,s.geometry_normal,ShadeContext(vec2(0.),SHADOW_RECEIVER_CAPTURE,false,false,cluster_range(s.position,vec2(0.)),untraced_reflection(),vec3(0.),vec3(0.)),false,s.position,vec2(1.))",
             );
             let angular = 0.05f64;
             let expected = disc_reference(
@@ -881,7 +881,7 @@ fn the_directional_light_s_front_skips_no_light_it_gives() {
    s.coat_roughness=.3;
    let reflectance=case_reflectance(s);
    let context=ShadeContext(vec2(0.),SHADOW_RECEIVER_CAPTURE,false,false,cluster_range(s.position,vec2(0.)),untraced_reflection(),vec3(0.),vec3(0.));
-   let sampled=surface_direct_light(s,reflectance,directional_light_sample(0u,s.position,s.normal,s.coat_normal,s.geometry_normal,context,false,s.position));
+   let sampled=surface_direct_light(s,reflectance,directional_light_sample(0u,s.position,s.normal,s.coat_normal,s.geometry_normal,context,false,s.position,vec2(1.)));
    let full=surface_direct_light(s,reflectance,LightSample(l,light.color*light.illuminance,1.,0.,1.,NO_RECT_LIGHT,light.disc_radius));
    if any(abs(sampled-full)>full*1e-4+1e-12) {{
     mismatched+=1.;

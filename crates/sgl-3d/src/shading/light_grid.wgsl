@@ -25,13 +25,12 @@ fn grid_sample(position:vec3<f32>,geometry_normal:vec3<f32>)->vec4<f32> {
 }
 // The horizon of the former live baseline (D-188). Even a partially
 // sky-lit surface keeps full sun once it clears the horizon.
-fn grid_sun(position:vec3<f32>,geometry_normal:vec3<f32>)->f32 {
- return smoothstep(0.,.15,1.-grid_sample(position,geometry_normal).a);
+fn grid_sun(field:vec4<f32>)->f32 {
+ return smoothstep(0.,.15,1.-field.a);
 }
 // One rule for forward surfaces, ray hits and deferred completion. The
 // game field supplies a floor under GI, never a second copy of its light.
-fn grid_indirect(position:vec3<f32>,geometry_normal:vec3<f32>,normal:vec3<f32>,environment_scale:f32,gi:VolumeLight,bounce:f32)->vec4<f32> {
- let field=grid_sample(position,geometry_normal);
+fn grid_indirect(field:vec4<f32>,normal:vec3<f32>,environment_scale:f32,gi:VolumeLight,bounce:f32)->vec4<f32> {
  let sky=1.-field.a;
  let rest=1.-gi.share;
  var light=max(gi.light*bounce,field.rgb)*gi.share;

@@ -803,7 +803,7 @@ fn probe_hit_light_plan(base_color:vec3<f32>,s:Surface,reflectance:SurfaceReflec
    if behind && !transmits {
     continue;
    }
-   let sun=grid_sun(select(s.position,back,behind),select(s.geometry_normal,-s.geometry_normal,behind));
+   let sun=grid_sun(grid_sample(select(s.position,back,behind),select(s.geometry_normal,-s.geometry_normal,behind)));
    sample=LightSample(direction,light.color*light.illuminance*sun,select(1.,0.,behind),select(0.,1.,behind),0.,NO_RECT_LIGHT,0.);
   } else {
    index=cluster_item(list.first+at-FRAME_DIRECTIONAL_LIGHTS);
