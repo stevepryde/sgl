@@ -1962,6 +1962,11 @@ fn a_converged_volume_traces_nothing_until_what_its_light_follows_changes() {
     };
     let gpu = (&device, &queue);
     let (mut scene, mut input, (instance, state)) = floor_scene(&device, &queue);
+    // Keep the lamp on across the edit. Its intensity alone must wake
+    // the stopped volume, without a change to the light list or geometry.
+    let lamp = scene
+        .add_light(&device, &queue, crate::Light::default())
+        .unwrap();
     let settings = settings(DynamicGiQuality::High);
     let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
     let first = render_until_paused(gpu, &mut renderer, &mut scene, &input, &settings, 400);
@@ -1996,7 +2001,12 @@ fn a_converged_volume_traces_nothing_until_what_its_light_follows_changes() {
         );
     }
     assert_eq!(irradiance(&device, &queue, &renderer, &queries), paused);
-    let edits: [(&str, &Edit<'_>); 4] = [
+    let edits: [(&str, &Edit<'_>); 5] = [
+        ("a point light brightened", &|scene, _| {
+            let mut brighter = *scene.light(lamp).unwrap();
+            brighter.intensity *= 4.;
+            scene.set_light(&queue, lamp, brighter).unwrap();
+        }),
         ("an instance moved", &|scene, _| {
             let moved = InstanceState {
                 pose: Mat4::from_translation(Vec3::new(-1., -2.5, 0.5)),

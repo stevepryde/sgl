@@ -20,6 +20,8 @@ const RECORD: u64 = std::mem::size_of::<LightRecord>() as u64;
 
 pub(crate) struct Lights {
     pub slots: Slots<LightId, Light>,
+    /// Light-only changes wake GI without invalidating geometric visibility.
+    pub revision: u64,
     buffer: wgpu::Buffer,
     /// How many of `slots` are rectangles.
     rects: usize,
@@ -34,6 +36,7 @@ impl Lights {
     pub fn new(device: &wgpu::Device) -> Self {
         Self {
             slots: Slots::default(),
+            revision: 0,
             buffer: light_buffer(device, 1),
             rects: 0,
             spots: 0,
@@ -324,7 +327,6 @@ impl Scene {
         queue: &wgpu::Queue,
         light: Light,
     ) -> Result<LightId, SceneError> {
-        self.edited();
         let layout = self.light_layout(&light, None)?;
         let count = self.lights.slots.next_index() + 1;
         let decals = &self.decals;
@@ -336,6 +338,7 @@ impl Scene {
         }
         self.decals.repack(layout);
         let id = self.lights.slots.insert(light);
+        self.lights.revision = self.lights.revision.wrapping_add(1);
         self.count_light(&light, true);
         let decals = &self.decals;
         self.lights
@@ -357,10 +360,10 @@ impl Scene {
         light: Light,
     ) -> Result<(), SceneError> {
         let old = *self.lights.get(id)?;
-        if old != light {
-            self.edited();
-        }
         let layout = self.light_layout(&light, Some(id))?;
+        if old != light {
+            self.lights.revision = self.lights.revision.wrapping_add(1);
+        }
         self.decals.repack(layout);
         self.count_light(&old, false);
         self.count_light(&light, true);
@@ -373,12 +376,12 @@ impl Scene {
 
     /// Removes a light. Its index is reused under a new identity.
     pub fn remove_light(&mut self, id: LightId) -> Result<(), SceneError> {
-        self.edited();
         let light = self
             .lights
             .slots
             .remove(id)
             .ok_or(SceneError::UnknownLight)?;
+        self.lights.revision = self.lights.revision.wrapping_add(1);
         self.count_light(&light, false);
         Ok(())
     }

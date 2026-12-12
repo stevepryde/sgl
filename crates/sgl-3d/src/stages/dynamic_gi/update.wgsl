@@ -328,7 +328,7 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
   var previous_mean=data.mean;
   if total_weight>DDGI_WEIGHT_EPSILON {
    let sky=sky_weight/max(total_weight,DDGI_WEIGHT_EPSILON);
-   let gain=max(DDGI_DEPTH_BLEND,confidence*abs(sky-data.sky_visibility));
+   let gain=max(DDGI_DEPTH_BLEND,select(0.,confidence,volume.edit_kind!=0u)*abs(sky-data.sky_visibility));
    data.sky_visibility=select(sky,mix(data.sky_visibility,sky,gain),had_light);
   }
   if irradiance_weight>DDGI_WEIGHT_EPSILON {
@@ -340,7 +340,7 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
     // Total divided by the largest single contribution is a lower
     // bound on how many rays supplied this light.
     let contributors=energy/max(peak,1e-5);
-    multiscale_mean_estimator(result,&data,confidence,contributors,volume.continuing_edits!=0u);
+    multiscale_mean_estimator(result,&data,confidence,contributors,volume.edit_kind);
    }
   }
   ddgi_store_variance(index,data);
@@ -534,7 +534,7 @@ fn update_depth(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
   if had_light {
    let previous=unpack2x16float(depth_history[history]);
    let shift=abs(previous.x-result.x)*depth_unit/max_distance;
-   let gain=select(DDGI_DEPTH_BLEND,max(DDGI_DEPTH_BLEND,saturate(shift)),volume.edit_frames!=0u);
+   let gain=select(DDGI_DEPTH_BLEND,max(DDGI_DEPTH_BLEND,saturate(shift)),volume.edit_kind!=0u);
    result=mix(previous,result,gain);
   }
  } else if probe.blended {

@@ -83,8 +83,8 @@ struct DdgiVolume {
  // it, at most its probes on each axis: the planes that enter, which the
  // scroll pass clears.
  scrolled:vec3<i32>,
- // Consecutive edits without a static or frame lighting change (G-12).
- continuing_edits:u32,
+ // Lighting alone (0), changed geometry (1), or continuing motion (2).
+ edit_kind:u32,
  // For each of the frame's other cascades, whether it had settled in the
  // last frame (DdgiAllocation::settled), which copies bring here; 1 for
  // itself and where the frame has no cascade.
@@ -325,7 +325,7 @@ const DDGI_INCONSISTENCY_NOISE:f32=.2;
 // Wicked's MultiscaleMeanEstimator: the texel's mean follows its samples
 // `y` quickly where they are inconsistent with it and slowly where they
 // agree, with fireflies suppressed.
-fn multiscale_mean_estimator(y_in:vec3<f32>,data:ptr<function,DdgiVariance>,confidence:f32,contributors:f32,sustained:bool) {
+fn multiscale_mean_estimator(y_in:vec3<f32>,data:ptr<function,DdgiVariance>,confidence:f32,contributors:f32,edit_kind:u32) {
  var y=y_in;
  var mean=(*data).mean;
  var short_mean=(*data).short_mean;
@@ -335,27 +335,39 @@ fn multiscale_mean_estimator(y_in:vec3<f32>,data:ptr<function,DdgiVariance>,conf
  // Large departures after an edit lower hysteresis (RTXGI practice).
  // Measure RGB distance so a colour swap counts too. Moving geometry
  // can hold the edit window open indefinitely, even on a static wall.
+ let support=saturate(contributors-1.);
  var reaction=0.;
  var signal=0.;
  if confidence>0. {
-  let change=length(y-mean)/max(max(length(y),length(mean)),1e-5);
-  // Broad illumination has many independent hits. Follow even a
-  // partial step there, but retain smoothing for tiny emitters.
+  let delta=y-mean;
+  let change=length(delta)/max(max(length(y),length(mean)),1e-5);
   let broad=smoothstep(f32(DDGI_RAY_BUCKET_COUNT),f32(DDGI_FIXED_RAYS),contributors);
-  // For sparse lighting require the new sample to continue a shift
-  // already visible in the short mean. Normalize their agreement by
-  // the summed channel variances. Opposing fluctuations get no boost.
-  let trend=saturate(dot(short_mean-mean,y-mean)/max(dot(variance,vec3(1.)),1e-5));
-  // A near-total switch (including lights out) needs no prior trend.
-  // During sustained edits give an isolated switch half weight: a
-  // moving occluder can briefly hide all rays to a small light.
   let switched=smoothstep(1.-DDGI_INCONSISTENCY_NOISE,1.,change);
-  signal=max(max(broad,switched*select(1.,.5,sustained)),trend);
+  // A single bright ray still contributes to the ordinary mean. Only
+  // energy supported by other rays can accelerate a rise.
+  let corroboration=select(1.,support,length(y)>length(mean));
+  let noise_sq=max(dot(variance,vec3(1.)),1e-5);
+  let agreement=dot(short_mean-mean,delta);
+  if edit_kind==0u {
+   // A lighting edit cannot reveal a previously hidden surface. Project
+   // the short mean's shift onto this observation and measure it in
+   // standard deviations of that EMA, as in the catch-up below. A real
+   // blackout has no bright rays to count, so test the lost signal itself.
+   let noise=sqrt(noise_sq);
+   let along=agreement/max(length(delta),1e-5);
+   let sigma=along*sqrt((2.-DDGI_BLEND_SPEED)/DDGI_BLEND_SPEED)/noise;
+   let loss=max(0.,length(mean)-length(y));
+   signal=max(broad,max(switched*smoothstep(2.,3.,loss/noise),smoothstep(2.,3.,sigma)*corroboration));
+  } else {
+   // A moving occluder can cover an entire emitter. For continuing
+   // motion discount a single switch until the short mean follows it.
+   let trend=saturate(agreement/noise_sq);
+   signal=max(broad,max(switched*select(1.,.5,edit_kind==2u),trend)*corroboration);
+  }
   reaction=confidence*mix(smoothstep(DDGI_INCONSISTENCY_NOISE,1.,change),smoothstep(0.,.5,change),broad);
  }
  // For a corroborated switch retain only the usual short-window
  // sample weight as history. Keep more history for a possible miss.
- let support=saturate(contributors-1.);
  let fast=mix(.75,1.-DDGI_BLEND_SPEED,support);
  let response=mix(DDGI_BLEND_SPEED*confidence,fast,reaction)*signal;
  let short_window_blend=max(DDGI_BLEND_SPEED,response);

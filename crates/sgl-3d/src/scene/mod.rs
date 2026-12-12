@@ -150,7 +150,8 @@ pub struct Scene {
     pub(crate) resources: u64,
     /// Changes with every edit to the content the dynamic GI volume's rays
     /// see and light (`Scene::edited`): each public edit that changes
-    /// something, but the transient effects' and a deforming instance's
+    /// something except local lights (tracked by Lights::revision), specular
+    /// probes, transient effects and a deforming instance's
     /// pose and deformation, which the portable path's rays do not see
     /// (`deformation_edits`). A converged volume pauses while it holds
     /// still.

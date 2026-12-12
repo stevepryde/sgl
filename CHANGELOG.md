@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` dynamic GI filters isolated bright samples after light changes and ignores reflection probe refreshes. No game-code changes are needed.
+
 - `sgl-3d` dynamic GI filters sparse lighting fluctuations while objects move. No game-code changes are needed.
 
 - `sgl-3d` dynamic GI now prioritizes lighting and geometry changes and starts small grids together on load or teleport. No game-code changes are needed.

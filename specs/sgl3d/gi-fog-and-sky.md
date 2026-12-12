@@ -413,8 +413,13 @@ per-texel multiscale mean estimator, depth blend and probe relocation keep
 them up. After a scene or lighting edit, active visible probes use spare
 turns immediately, without waiting for measured inconsistency. For a short
 window their new observations can displace obsolete lighting and visibility
-rapidly (G-6, G-8, G-12). When only a few rays carry the light, partial
-changes need agreement with the recent trend before acceleration.
+rapidly (G-6, G-8, G-12). A single bright ray enters the ordinary
+average but cannot accelerate a rise. After a change to local lights or frame
+lighting alone, sparse samples need a shift in recent illumination beyond the estimator's
+noise. A stable bright signal can still turn off immediately. Depth and
+sky visibility accelerate only after a potential change to occlusion.
+Other scene edits, including material and irradiance writes, conservatively
+count as potential occluder changes.
 Scrolling alone preserves the retained probes'
 filtering. A texel with no contributing ray keeps its moments or irradiance
 estimator unchanged; on a probe's first turn an unobserved depth texel
@@ -698,12 +703,13 @@ variation of the active probes' irradiance texels) has settled
 (RTXGI-DDGI f33e496, samples/test-harness/src/graphics/DDGI_VK.cpp
 1629-1637 and DDGI_D3D12.cpp 1239-1246, practice only): it traces
 nothing and its probes hold their light while what that light follows
-holds still. That is the scene's edits that change what the rays see or
-light (the scene counts them; the transient effects and a value set to
-what it was are none, and a deforming instance's pose and deformation
-are none on the portable path, which never sees it, and edits while
-hardware ray tracing is in effect, whose rays do), the irradiance volume's
-revision (placement, `role`, `step`, and cell writes), the frame's data but for the camera's cascades and
+holds still. The volume follows changes to scene content visible to probe
+rays, local lights, the irradiance volume (placement, `role`, `step` and
+cell writes), and frame lighting. Specular probe changes, including live
+cube publication, do not count because diffuse probe hits skip specular.
+Transient effects and unchanged values do not count either. Deforming
+instances' poses and deformations count only on the hardware path, whose
+rays see them. The other inputs are the frame's data but for the camera's cascades and
 the clock (whose animation phase counts while an opaque or masked
 material's record moves, `Material::record_moves`, which the scene's
 materials count; the rays pass through blended ones), the

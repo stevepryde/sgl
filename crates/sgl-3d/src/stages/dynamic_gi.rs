@@ -463,7 +463,13 @@ impl DynamicGi {
                     scroll,
                     cascade: cascade as u32,
                     scrolled: scrolled.to_array(),
-                    continuing_edits: u32::from(inputs.continuing_edits),
+                    edit_kind: if inputs.geometry_frames == 0 {
+                        0
+                    } else if inputs.continuing_edits {
+                        2
+                    } else {
+                        1
+                    },
                     settled: [1; DYNAMIC_GI_MAX_CASCADES],
                 };
                 let buffers = &volume.buffers;

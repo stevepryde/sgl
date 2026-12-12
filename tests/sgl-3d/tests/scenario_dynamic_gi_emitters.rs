@@ -691,17 +691,59 @@ const MEAN_DEVIATION: f64 = 0.002;
 /// `MOST_SWING` of its mean, the wall's pixels deviate from their means by
 /// `MEAN_DEVIATION` on average, and the frames' mean errs from the truth by
 /// no more, in root mean square, than the lattice's parallax.
-fn still_without_boiling(emitter: Emitter) {
+fn still_without_boiling(emitter: Emitter, refresh: bool) {
     let Some(gpu) = gpu() else { return };
     let truth = Truth::new(emitter);
     let (mut rig, wall) = rig(&gpu, DynamicGiQuality::Ultra, emitter);
     settle(&mut rig);
+    // Capture near the observer. The wall lies outside the reflection box,
+    // so a published cube cannot change the wall's reflected or diffuse light.
+    let probe = refresh.then(|| {
+        let probe = sgl_3d::LiveSpecularProbe {
+            center: EYE,
+            world_to_local: sgl_3d::glam::Mat4::from_translation(-EYE),
+            influence: sgl_3d::baked_specular_probe::SpecularProbeBox {
+                min: Vec3::splat(-1.),
+                max: Vec3::splat(1.),
+            },
+            blend: Vec3::ZERO,
+            proxy: None,
+            face_size: 64,
+            hidden_groups: 0,
+        };
+        rig.scene
+            .add_live_specular_probe(&rig.gpu.device, &rig.gpu.queue, probe)
+            .unwrap()
+    });
+    let mut published = false;
     let frames: Vec<Image> = (SETTLE..SETTLE + STILL_FRAMES)
         .map(|frame| {
+            if let Some(id) = probe {
+                let view = &mut rig.views[0];
+                let progress = rig
+                    .renderer
+                    .refresh_specular_probe(
+                        &rig.gpu.device,
+                        &rig.gpu.queue,
+                        &mut rig.scene,
+                        &mut view.view,
+                        &view.input,
+                        &view.settings,
+                        None,
+                        id,
+                        sgl_3d::ProbeRefreshPace::FacePerCall,
+                    )
+                    .unwrap();
+                published |= matches!(progress, sgl_3d::ProbeRefresh::Published);
+            }
             rig.render(frame);
             rig.read(DiagnosticTarget::Composite)
         })
         .collect();
+    assert!(
+        !refresh || published,
+        "no live reflection reached the scene"
+    );
     let region = compared(&rig, wall, EYE);
     let (mut most_swing, mut deviations, mut mean_error) = (0f64, 0f64, 0f64);
     for pixel in region.iter() {
@@ -739,7 +781,7 @@ fn a_fissured_floor_lights_a_wall_steadily_in_a_pan_and_a_cut() {
 
 #[test]
 fn a_fissured_floor_lights_a_still_wall_without_boiling() {
-    still_without_boiling(Emitter::Fissures);
+    still_without_boiling(Emitter::Fissures, false);
 }
 
 #[test]
@@ -749,5 +791,62 @@ fn a_narrow_strip_lights_a_wall_steadily_in_a_pan_and_a_cut() {
 
 #[test]
 fn a_narrow_strip_lights_a_still_wall_without_boiling() {
-    still_without_boiling(Emitter::Strip);
+    still_without_boiling(Emitter::Strip, false);
+}
+
+/// Refreshing a reflection cube can spuriously accelerate diffuse GI as
+/// though a lamp switched, amplifying individual hits on the strip.
+#[test]
+fn a_still_wall_stays_steady_as_live_reflections_refresh() {
+    still_without_boiling(Emitter::Strip, true);
+}
+
+/// A pulsing lamp inside the grid reaches neither the strip nor the wall.
+/// A global edit may wake the probes, but it cannot alter the wall's light.
+/// Measure adjacent strips separately so equal and opposite flashes count.
+#[test]
+fn a_lamp_out_of_reach_does_not_make_a_still_wall_flash() {
+    let Some(gpu) = gpu() else { return };
+    let (mut rig, wall) = rig(&gpu, DynamicGiQuality::High, Emitter::Strip);
+    let mut lamp = sgl_3d::Light {
+        position: Vec3::new(0., 2., 1.),
+        range: 1.,
+        ..Default::default()
+    };
+    let id = rig.scene.add_light(&gpu.device, &gpu.queue, lamp).unwrap();
+    settle(&mut rig);
+    let region = compared(&rig, wall, EYE);
+    let strips = |image: Image| {
+        let mut sums = [0.; 4];
+        for pixel in region.iter() {
+            sums[(pixel[0] * 4 / LENS.size[0]) as usize] += light(&image, pixel);
+        }
+        sums
+    };
+    let mut previous = strips(rig.read(DiagnosticTarget::Composite));
+    let reference = previous;
+    assert!(
+        reference.iter().all(|&v| v > 0.),
+        "unlit wall {reference:?}"
+    );
+    let mut peak = 0f64;
+    let mut squares = [0.; 4];
+    for frame in 0..STILL_FRAMES {
+        if frame % 16 == 0 {
+            lamp.intensity = if frame == 0 { 0. } else { 10. };
+            rig.scene.set_light(&gpu.queue, id, lamp).unwrap();
+        }
+        rig.render(SETTLE + frame);
+        let current = strips(rig.read(DiagnosticTarget::Composite));
+        for i in 0..4 {
+            let jump = (current[i] - previous[i]) / reference[i];
+            squares[i] += jump * jump;
+            peak = peak.max(jump.abs());
+        }
+        previous = current;
+    }
+    // The same temporal limits as the steady wall in scenario_lighting.
+    let rms = (squares.into_iter().fold(0., f64::max) / f64::from(STILL_FRAMES)).sqrt();
+    eprintln!("peak {peak:.5}, rms {rms:.5}");
+    assert!(peak <= 0.05 && rms <= 0.01, "peak {peak}, rms {rms}");
 }

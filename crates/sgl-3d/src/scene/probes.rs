@@ -475,8 +475,9 @@ impl Scene {
         live: Vec<Live>,
     ) -> Result<(), super::SceneError> {
         self.probes = UploadedProbes::assemble(device, queue, baked, live, self.probes.as_ref())?;
-        self.edited();
-        // World-space ray hits bind the collection in a renderer's group 0.
+        // World-space reflection hits bind the collection in group 0.
+        // Diffuse GI hits skip specular, so neither changing this collection
+        // nor refreshing its live cubes is a lighting edit for them.
         self.resources = super::next_generation();
         Ok(())
     }

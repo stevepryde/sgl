@@ -207,7 +207,5 @@ impl Scene {
             offset as u64,
             bytemuck::bytes_of(&record),
         );
-        // Ray hits and the dynamic GI volume's hits take probe specular.
-        self.edited();
     }
 }

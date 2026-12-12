@@ -499,14 +499,17 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   the short mean. This keeps the long mean moving even if the blend reduction
   reaches its minimum as a room goes dark. During G-12's edit window, substantial
   RGB changes shorten both histories together. Motion can keep the window
-  open even on a steady receiver. For sparse illumination, weight the extra
-  response by how far the short mean and new sample depart from the long
-  mean in the same direction (their RGB dot product divided by total
-  variance, clamped to [0, 1]). Broad support or a nearly complete switch
-  can bypass this wait. With 32 or more rays an isolated edit that completely
-  changes the light takes at least 0.75 of the sample, rising to 0.9 with two
-  supporting hits. During consecutive edits (G-12) halve the switch evidence
-  alone. A shadow can briefly obscure every ray to a small emitter.
+  open even on a steady receiver. One bright hit contributes to the average but cannot by itself
+  accelerate a rise. Geometry changes can abruptly expose or hide a panel.
+  For local and frame lighting edits alone, sparse illumination requires the short
+  mean to depart from history beyond sampling noise in the same direction
+  as the observation. A complete loss of light is strong evidence only
+  where the old signal itself stood above noise. Use the same two to three
+  standard deviation transition as the ordinary catch-up path. For scene
+  edits that may change occlusion, keep the variance-normalized agreement
+  of the sample and the short mean with respect to the long mean, allowing
+  an immediate near-total switch and halving that switch evidence during
+  consecutive motion.
   Total weighted luminance divided by the strongest contribution bounds
   the number of hits from below. Multiple supporting rays can lift the
   old brightness cap and speed up partial intensity changes.
@@ -534,7 +537,7 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
 #### G-8 Depth, sky visibility and relocation blends
 
 - **Rule.** Depth moments and sky visibility normally blend at 0.02 a turn after the first active seed (G-5).
-  During G-12's edit window raise the depth weight to at least the change in mean
+  During G-12's geometry edit window raise the depth weight to at least the change in mean
   distance divided by maximum distance. Raise sky weight to at least the absolute
   change in open fraction scaled by the observed ray count up to 32 rays.
   The probe offset moves by `4 / max(ray_count, 16)` of the turn's pushes on its first turn
@@ -587,13 +590,14 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   the last window's, every probe has started and nothing changed, and every other volume of the
   scene had settled so too, since its hits take their light. Windows start after ramp-up,
   count time between scheduled turns, and include dormant and inactive probes in the
-  longest period so classification can catch up after edits. Any change in the scene's edit count,
+  longest period so classification can catch up after edits. Any change in the scene's content or local light revisions,
   deformation edits on the hardware path, the frame data other than the shadow cascades, the clock
   and the volumes' fades, the bound environment, a procedural sky's environment atlas revision
   (X-5), the ray budget or the local-lights switch, or a restart, resets the window. A scroll
   changes a volume's placement in the frame data and resets it; a fade, which moves with a camera
   every frame between scrolls, does not.
-- **Raised by.** Any content edit, including any moving instance's pose; under a procedural sky,
+- **Raised by.** A ray-visible content edit, including a moving instance's pose.
+  Publishing or moving a specular probe leaves diffuse hits unchanged. Under a procedural sky,
   every frame that writes its environment atlas (X-5), including the cycle a change of the camera's
   height starts, whose own backdrop values in the frame data (`Inputs::of` zeroes them) the window
   ignores.
@@ -628,8 +632,13 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   in a claim order fixed by the frame alone ([D-85](../decisions.md)), so the same frames update the same
   probes on every run. For one fixed-ray cycle (eight submitted frames)
   after a scene, light or environment edit, visible active surfaces request
-  denser sampling and extra turns from the spare pool. Scrolling alone
-  or changing the quality does not start this window. Count scene edits
+  denser sampling and extra turns from the spare pool. Frame lighting and
+  local light revisions alone change radiance. Other ray-visible scene
+  edits, including material and irradiance writes, start an independent
+  eight-frame window for potential occluder changes. Scrolling alone
+  or changing the quality starts neither window. Specular probe
+  changes leave diffuse probe hits unchanged and never start this window
+  (`a_still_wall_stays_steady_as_live_reflections_refresh`). Count scene edits
   immediately following an edited frame as consecutive unless the static
   edit revision, environment, frame lighting or local light mode changed.
 - **Raised by.** Distance and the ray budget.

@@ -31,7 +31,7 @@ pub(super) struct VolumeUniform {
     pub scroll: [u32; 3],
     pub cascade: u32,
     pub scrolled: [i32; 3],
-    pub continuing_edits: u32,
+    pub edit_kind: u32,
     pub settled: [u32; crate::DYNAMIC_GI_MAX_CASCADES],
 }
 
@@ -204,7 +204,7 @@ pub(super) fn mirrors() -> Vec<crate::shading::layout_tests::Mirror> {
                 scroll,
                 cascade,
                 scrolled,
-                continuing_edits,
+                edit_kind,
                 settled,
             ]
         ),
