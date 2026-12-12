@@ -856,8 +856,20 @@ texel under open sky holds 1 and one in a closed room 0. It blends as the
 depth moments do, at their fixed rate, from history the texel's estimator
 words hold in their spare half; a probe's first blend takes its turn's
 share whole, and a texel no ray contributes to keeps what it holds, 1 on
-a first blend. The sample blends it by the weights that blend the
-irradiance: diffuse-only and probe-hit queries evaluate `a(n)` at the
+a first blend. Sky visibility starts with the irradiance weights. At
+silhouettes the depth filter can include both a wall and distant misses.
+Their large variance makes the exterior appear visible through the wall.
+For sky only, SGL3D discounts that evidence using the existing distance
+moments. Use one depth-map texel in units of the largest probe spacing
+as the footprint. Combine that width and the measured standard deviation
+in quadrature, then shift the mean closer by the increase over the
+footprint. Apply the cubed Chebyshev falloff beyond that point with
+the original footprint as its width. Scale the sky contribution by that confidence.
+Normalize with the greater of the confidence and the blocked fraction
+along the normal, so an uncertain exterior sample cannot outweigh
+evidence of enclosure and an open deck can still reflect the sky.
+This correction changes neither diffuse interpolation nor cascade coverage.
+Diffuse-only and probe-hit queries evaluate `a(n)` at the
 shading normal, while camera and inline lit surfaces evaluate sky-specular
 visibility along the primary specular lobe's roughness-weighted dominant
 reflection direction (`normalize(mix(lobe_dir, lobe_normal, alpha))`,

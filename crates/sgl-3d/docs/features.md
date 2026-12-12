@@ -510,7 +510,9 @@ them through unrefracted. A probe captured on an
   unlit, dormant, or inactive), and the probes record directional sky visibility
   evaluated along each surface's reflection lobe to darken the sky's share of
   unresolved environment specular in shade and enclosed spaces without
-  bleeding below-deck probes onto thin elevated roads. On startup or
+  bleeding below-deck probes onto thin elevated roads. Near wall edges,
+  mixed depths reduce the influence of exterior probes on sky reflections
+  without dimming the room's diffuse bounce. On startup or
   teleport, a grid that fits the initial ray budget lights all its cells
   together. Larger grids start nearest the camera first. A volume given
   again at another origin scrolls by whole spacings to the nearest points of

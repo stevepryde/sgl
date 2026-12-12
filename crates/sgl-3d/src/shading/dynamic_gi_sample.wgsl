@@ -11,7 +11,13 @@
 // revision 95e357f73f28d24e70ce7a1ab8f9fb954de457e4's colour map (251–257)
 // in place of its spherical harmonics, MIT (src/LICENSE-wicked.txt).
 // Added: the colour tap's alpha, the probe's sky visibility, blended by the
-// weights that blend its irradiance (D-59).
+// weights that blend its irradiance (D-59), with an additional confidence
+// for sky at depth discontinuities (#1086, SGL3D). A view of a thin shell
+// against the sky mixes near hits and far misses in one filtered depth
+// footprint. Both the mean and variance then grow, so Chebyshev alone can
+// admit the outdoor probe at full weight just inside the shell. Test sky
+// against the near side of that spread too. This uses the same moments and
+// leaves diffuse weights, bounce and cascade coverage unchanged.
 // Changed: a probe not yet blended weighs nothing, nor does an inactive one,
 // as NVIDIA RTXGI's sample skips its inactive probes (RTXGI-DDGI
 // f33e496ca31b3f0eec1c4e2cbaa8bb620e337fa6, rtxgi-sdk/shaders/ddgi/
@@ -231,6 +237,7 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
  var weights:array<f32,DDGI_CELL_PROBES>;
  var plane_shares:array<f32,DDGI_CELL_PROBES>;
  var visibilities:array<f32,DDGI_CELL_PROBES>;
+ var sky_confidences:array<f32,DDGI_CELL_PROBES>;
  var total_raw=0.;
  var front_raw=0.;
  for (var i=0u;i<DDGI_CELL_PROBES;i++) {
@@ -263,6 +270,7 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
   // Moment visibility test, which a probe at the visibility point
   // passes: no depth is nearer than it.
   var raw_visibility=1.;
+  sky_confidences[i]=1.;
   let probe_distance_sq=dot(probe_to_point,probe_to_point);
   if probe_distance_sq>0. {
    // One reciprocal root gives both the direction and the distance.
@@ -272,13 +280,23 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
    let dist_to_probe=probe_distance_sq*inverse_distance*inv_depth_unit;
    let moments=textureSampleLevel(dynamic_gi_probes,baked_sampler,depth_at*inv_size,layer,0.).xy;
    let mean=moments.x;
-   if dist_to_probe>mean {
-    let variance=abs(mean*mean-moments.y);
-    let behind=dist_to_probe-mean;
+   let variance=abs(mean*mean-moments.y);
+   let behind=dist_to_probe-mean;
+   if behind>0. {
     let chebyshev_weight=variance/(variance+behind*behind);
     raw_visibility=chebyshev_weight*chebyshev_weight*chebyshev_weight;
     weight*=raw_visibility;
    }
+   // Combine the measured spread and one depth texel in quadrature.
+   // Move the sky test toward the near side by the extra spread. This
+   // grows smoothly from zero so small depth reconstruction differences
+   // do not abruptly change ambient fill. Keep the cubed falloff one
+   // texel wide so a distant miss cannot also widen the test.
+   let footprint=1./f32(DDGI_DEPTH_RESOLUTION);
+   let excess=sqrt(variance+footprint*footprint)-footprint;
+   let delta=max(behind+excess,0.);
+   let confidence=footprint*footprint/(footprint*footprint+delta*delta);
+   sky_confidences[i]=confidence*confidence*confidence;
   }
   // Avoid zero weight.
   weight=max(.000001,weight);
@@ -313,6 +331,7 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
  let least=total*DDGI_LEAST_PROBE_SHARE;
  var sum_irradiance=vec3(0.);
  var sum_sky_visibility=0.;
+ var sky_weight=0.;
  var sum_weight=0.;
  var max_visibility=0.;
  for (var i=0u;i<DDGI_CELL_PROBES;i++) {
@@ -329,20 +348,26 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
    probe_sky=textureSampleLevel(dynamic_gi_probes,baked_sampler,(base_pixel+sky_texels)*inv_size,layer,0.).a;
   }
   sum_irradiance+=weight*probe_irradiance.rgb;
-  sum_sky_visibility+=weight*probe_sky;
+  // Downweight uncertain sky, retaining at least the occluded share of
+  // the hemisphere over the receiver in the denominator. Normalizing by
+  // confidence alone restores a leak when all probes are uncertain, while
+  // using full weights darkens a completely exposed deck at grazing angles.
+  let confidence=sky_confidences[i];
+  sum_sky_visibility+=weight*confidence*probe_sky;
+  sky_weight+=weight*max(confidence,1.-probe_irradiance.a);
   sum_weight+=weight;
  }
- if sum_weight>0. {
+ if sky_weight>0. {
   let horizon=mix(.5+.5*saturate(dot(sky_dir,plane_normal)),1.,saturate(sky_alpha));
-  sum_sky_visibility=min(sum_sky_visibility/horizon,sum_weight);
+  sum_sky_visibility=saturate(sum_sky_visibility/(sky_weight*horizon))*sum_weight;
  }
  let cell_visibility=smoothstep(0.,DDGI_WEIGHT_CRUSH_THRESHOLD,max_visibility);
  return DdgiCascadeLight(sum_irradiance,sum_sky_visibility,sum_weight,cell_visibility);
 }
 // The cascades' light at `position` along `normal`, seen from `view` (toward
 // the viewer): their irradiance / PI; their sky visibility a(n), the alpha
-// of the irradiance tap blended by the weights that blend the irradiance
-// (D-59), 1 where they have no share; and their share of the receiver's
+// of the irradiance tap blended with sky confidence, 1 where they have
+// no share; and their share of the receiver's
 // indirect diffuse: 0 where no cascade lights the frame.
 //
 // The cascades are taken finest first. Each active cascade advances the

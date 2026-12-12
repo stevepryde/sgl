@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` dynamic GI reduces sky reflections leaking through closed wall edges. No game-code changes are needed.
+
 - `sgl-3d` dynamic GI filters isolated bright samples after light changes and ignores reflection probe refreshes. No game-code changes are needed.
 
 - `sgl-3d` dynamic GI filters sparse lighting fluctuations while objects move. No game-code changes are needed.

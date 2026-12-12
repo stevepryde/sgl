@@ -3,9 +3,9 @@
 //! scenario harness"): what a finer volume inside a coarser one is for, and
 //! what it must not cost. Each test runs alone by name.
 //!
-//! Nothing lights these scenes but an emitting card, whose light reaches a
-//! lit surface through the probes alone: no sun, no fill, a black sky. The
-//! frames are read from the linear scene before tone mapping
+//! Unless otherwise stated, an emitting card lights a receiver through the
+//! probes alone, with no sun, no fill and a black sky. Frames are read from
+//! the linear scene before tone mapping
 //! (`DiagnosticTarget::Composite`).
 #![cfg(not(target_arch = "wasm32"))]
 mod scenario;
@@ -1459,4 +1459,139 @@ fn the_deferred_resolve_matches_inline_under_baseline_with_ambient_floor() {
         most.0,
         most.1
     );
+}
+
+/// At grazing angles a probe outside a thin shell can see both the wall and
+/// the sky beyond its silhouette in one depth footprint. The closed room has
+/// no light path to the sky. Remove one wall and the same floor strip's
+/// reflected rays go straight through the opening. Only the environment's
+/// specular lobe carries blue. This isolates a settled camera at High.
+#[test]
+fn a_sealed_corner_reflects_the_sky_only_with_an_open_wall() {
+    use sgl_3d::environment::{EnvironmentMap, PmremAtlas};
+
+    let Some(gpu) = gpu() else { return };
+    let lens = View {
+        size: [160, 100],
+        fov_y: 1.,
+        near: 0.05,
+    };
+    let eye = Vec3::new(-1.08, 1.6, -3.36);
+    let pose = Pose {
+        position: eye,
+        yaw: 1.47,
+    };
+    let camera = lens.camera(pose);
+    let spacing = Vec3::new(1.9, 1.15, 1.9);
+    let env = EnvironmentMap {
+        panorama: image::RgbaImage::from_pixel(4, 2, image::Rgba([0, 0, 255, 255])),
+        filtered: PmremAtlas {
+            width: 336,
+            height: 64,
+            rgba16: [0u16, 0, 0x3c00, 0x3c00]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .cycle()
+                .take(336 * 64 * 8)
+                .collect(),
+        },
+    };
+    let mat = Material {
+        name: "neutral".into(),
+        base: [0.5, 0.5, 0.5, 1.],
+        metallic: 0.,
+        roughness: 0.42,
+        double_sided: false,
+        ..Material::default()
+    };
+    // Project the same strip on both sides of the comparison. From y=1.6,
+    // the reflection rises <0.22 m before crossing the missing wall at z=-1.67.
+    let strip: Vec<_> = pixels(lens.size)
+        .filter(|&p| {
+            let ray = lens.ray(&camera, scenario::image::centre(p));
+            if ray.y >= 0. {
+                return false;
+            }
+            let floor = eye - ray * (eye.y / ray.y);
+            (-9.0..-5.8).contains(&floor.x)
+                && (-1.87..-1.67).contains(&floor.z)
+                && floor.x + (-1.67 - floor.z) * ray.x / ray.z > -10.
+        })
+        .collect();
+    let measure = |phase: f32, opening: bool| {
+        let volume = DynamicGiVolume {
+            origin: (Vec3::new(-6., -1., -5.) + Vec3::splat(phase)) * spacing,
+            spacing,
+            probes: [8, 5, 7],
+        };
+        let mut r = rig(&gpu, lens, eye, &[volume]);
+        let sky = r
+            .scene
+            .add_environment(&gpu.device, &gpu.queue, &env)
+            .unwrap();
+        let view = &mut r.views[0];
+        view.input.environment = sgl_3d::FrameEnvironment::Map(sky);
+        view.input.diffuse_environment.intensity = 0.;
+        view.input.reflection_environment.intensity = 1.;
+        view.settings.diagnostics.capture_dynamic_gi_light = true;
+        let mut slab = |centre, size| place(&mut r, slab_of(centre, size, mat.clone()));
+        for y in [-0.12, 2.37] {
+            slab(Vec3::new(-5., y, -4.17), Vec3::new(10.28, 0.24, 5.28));
+        }
+        for x in [-10.07, 0.07] {
+            slab(Vec3::new(x, 1.125, -4.17), Vec3::new(0.14, 2.25, 5.));
+        }
+        slab(Vec3::new(-5., 1.125, -6.74), Vec3::new(10.28, 2.25, 0.14));
+        if !opening {
+            slab(Vec3::new(-5., 1.125, -1.6), Vec3::new(10.28, 2.25, 0.14));
+        }
+        r.look(pose);
+        for i in 0..72 {
+            r.render(i);
+        }
+        let sky = r.read(DiagnosticTarget::DynamicGiLight);
+        let frame = r.read(DiagnosticTarget::Composite);
+        let peak = |image: &Image, channel: usize| {
+            strip
+                .iter()
+                .map(|&p| image.at(p)[channel])
+                .fold(0f32, f32::max)
+        };
+        // An enclosed room also has no path to the sky at the wall ends
+        // or along the ceiling. Include those edges in the rendered result.
+        let blue = if opening {
+            // The open reflection spans the strip. A lone bright pixel
+            // must not pass even if it is brighter than the sealed room.
+            let lit = strip.iter().filter(|&&p| frame.at(p)[2] > 0.).count();
+            assert!(
+                lit > strip.len() / 2,
+                "only {lit}/{} open pixels reflect the sky at phase {phase}",
+                strip.len()
+            );
+            peak(&frame, 2)
+        } else {
+            pixels(lens.size)
+                .map(|p| frame.at(p)[2])
+                .fold(0f32, f32::max)
+        };
+        (peak(&sky, 3), blue)
+    };
+    for phase in [0., 0.5] {
+        let closed = measure(phase, false);
+        let open = measure(phase, true);
+        eprintln!(
+            "Phase {phase}: sky visibility and reflected blue closed={closed:?}, open={open:?}"
+        );
+
+        // The same 1% open-sky leak budget as the inward-facing room.
+        // Require real reflected light through the aperture independently.
+        assert!(
+            open.0 > 0. && open.1 > 0.,
+            "no sky through the opening: {open:?}"
+        );
+        assert!(
+            closed.0 < 0.01 * open.0 && closed.1 < 0.01 * open.1,
+            "floor seam at phase {phase}: closed={closed:?}, open={open:?}"
+        );
+    }
 }
