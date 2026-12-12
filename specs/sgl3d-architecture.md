@@ -11,7 +11,8 @@ this spec owns the shape of the code.
 Games use three objects.
 
 - **`Scene`** is retained content: geometry, materials, shaders, textures, instances,
-  lights, decals, environments, planar reflectors, baked and live specular probes
+  lights, decals, environments, planar reflectors, baked and live specular probes,
+  the optional runtime `LightGrid`
   and the dynamic GI volumes' placements, with stable identities
   ([Scene content](#scene-content)). It holds the CPU state and the GPU buffers
   that mirror it, and nothing that depends on a camera, an output size or a
@@ -196,7 +197,7 @@ Load only the subsystem file your change touches:
 | --- | --- | --- |
 | Lighting, decals, and shadows | Clustered lights, decals, local shadow atlas, ray-traced shadows, contact shadows | [sgl3d/lighting-and-shadows.md](sgl3d/lighting-and-shadows.md) |
 | Surfaces, materials, reflections, and tiers | Opaque/masked, blended, receivers, Crystal/Velvet/world reflections, deformation, programmable surfaces, mip chains, samplers, UV transforms, Basic/Extended binding tiers | [sgl3d/surfaces-and-reflections.md](sgl3d/surfaces-and-reflections.md) |
-| Fog, sky, exposure, and diffuse GI | Volumetric fog, procedural sky, temporal jitter/motion conventions, exposure, cascaded dynamic diffuse GI | [sgl3d/gi-fog-and-sky.md](sgl3d/gi-fog-and-sky.md) |
+| Fog, sky, exposure, and diffuse GI | Volumetric fog, procedural sky, temporal jitter/motion conventions, exposure, runtime light grid, cascaded dynamic diffuse GI | [sgl3d/gi-fog-and-sky.md](sgl3d/gi-fog-and-sky.md) |
 | Ray tracing and GPU culling | Hardware ray tracing (BLAS/TLAS, baseline vs candidate), GPU draw lists, two-phase occlusion culling | [sgl3d/rays-and-culling.md](sgl3d/rays-and-culling.md) |
 
 ## Rules

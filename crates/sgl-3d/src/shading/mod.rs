@@ -321,6 +321,12 @@ pub(crate) static VOLUME_SHARE: Module = Module {
     source: sgl_post_fx::embed_wgsl!("volume_share.wgsl"),
     deps: &[],
 };
+/// Shared live light field for inline and deferred lighting.
+pub(crate) static LIGHT_GRID: Module = Module {
+    name: "light_grid",
+    source: sgl_post_fx::embed_wgsl!("light_grid.wgsl"),
+    deps: &[&VOLUME_SHARE, &ENVIRONMENT],
+};
 /// The dynamic GI cascades' irradiance at a receiver. Reads `frame`,
 /// `dynamic_gi_probes` and `linear_sampler`.
 pub(crate) static DYNAMIC_GI_SAMPLE: Module = Module {

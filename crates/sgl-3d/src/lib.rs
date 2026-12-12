@@ -31,6 +31,7 @@ pub use content::identity::{
 };
 pub use content::instance::{InstanceState, Mobility};
 pub use content::light::{Light, LightCookie, LightShape};
+pub use content::light_grid::{LightCell, LightGrid};
 pub use content::lighting::{
     AmbientFloor, Backdrop, DirectionalLight, DirectionalShadow, EnvironmentLight,
     FrameEnvironment, HemisphereLight, Mist, Sky,
@@ -61,6 +62,7 @@ pub use renderer::{
     Compilation, CompileError, CompileJob, PlanarReflectionStats, Renderer, View, ViewError,
     ViewFrame, ViewOutput,
 };
+pub use scene::light_grid::PreparedLightRegion;
 pub use scene::rays::acceleration::RayTracingStats;
 pub use scene::{PreparedModel, PreparedModelOptions, RayData, Scene, SceneError, SceneOptions};
 pub use settings::ToneMapping;

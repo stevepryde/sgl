@@ -36,6 +36,7 @@ pub(crate) static DEFERRED_GI: shading::Module = shading::Module {
     source: sgl_post_fx::embed_wgsl!("source_gi.wgsl"),
     deps: &[
         &shading::UNIFORMS,
+        &shading::LIGHT_GRID,
         &shading::DYNAMIC_GI_SAMPLE,
         &shading::ENVIRONMENT,
         &shading::GBUFFER,
@@ -146,6 +147,7 @@ pub(crate) struct Inputs<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct DeferredGi<'a> {
     pub frame: &'a wgpu::Buffer,
+    pub grid: &'a wgpu::TextureView,
     pub probes: &'a wgpu::TextureView,
     pub sampler: &'a wgpu::Sampler,
 }
@@ -631,6 +633,7 @@ impl ReflectionSource {
                     (0, gi.frame.as_entire_binding()),
                     (1, texture(gi.probes)),
                     (2, wgpu::BindingResource::Sampler(gi.sampler)),
+                    (4, texture(gi.grid)),
                     (3, texture(&self.deferred_light)),
                 ],
             )

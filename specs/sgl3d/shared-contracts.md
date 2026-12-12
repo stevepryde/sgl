@@ -17,7 +17,7 @@ viewer-distance-attenuated ambient floor for sky-occluded interiors (`FRAME_AMBI
 `ambient_floor_far_scale`), the
 environment's diffuse lighting, reflection sky and backdrop, the fog volume's layout
 (`FogLayout`) and whether the frame has a fog volume, mist, the visibility mask,
-and the dynamic GI volume's placement,
+the runtime light grid's placement and the dynamic GI volume's placement,
 its scroll and whether it lights the frame), declared with their flag bits in
 `shading::uniforms` . Named fields; flags are integers with named bits. The renderer packs
 `Frame` from `FrameInput` 's typed values; no GPU layout is public. The phase is where
@@ -42,7 +42,7 @@ through the sky's air (`view::directional_light`).
 For pipelines that draw scene geometry through the shading library. Group 0 has three
 layouts: lit (view and frame data, lights, decals and the atlas their images and spot
 lights' cookies are packed in, clusters, shadows, environment, specular probes,
-the dynamic GI volume's probe texture, lookup tables and the fog volume),
+the runtime light grid, dynamic GI probe texture, lookup tables and fog volume),
 unlit (view and frame data, the frame's environment with its backdrop and the fog volume,
 for the sky, additive effects and mist) and shadow (view and frame data). The fog volume and
 its sampler are visible to fragment stages only. A view that renders into one of those binds
@@ -64,18 +64,18 @@ and the change that adds another states the floor it needs in S3D-1 or folds two
 into one (the probe collection holds its world grid; the decals' indices share the clusters'
 lists). Sampled textures follow the binding tiers ([Binding
 tiers](../sgl3d-architecture.md#designs-that-span-stages)): Basic below 48 sampled textures a stage and Extended at
-48 or more. Lit group 0 binds eight sampled textures for fragments on both tiers, including
-the dynamic GI probe texture, filtered with its
+48 or more. Lit group 0 binds nine sampled textures for fragments on both tiers, including
+the runtime light grid and dynamic GI probe texture, filtered with its
 `linear_sampler`. Group 2 binds 19 material textures on Extended and four on Basic.
-Blended draws add seven and two in group 3 (below), for totals of 34 and 14.
-Compute sees seven textures in lit group 0, since only fragments read fog.
-The world-space trace binds 13 to its compute stage (with the receivers'
+Blended draws add seven and two in group 3 (below), for totals of 35 and 15.
+Compute sees eight textures in lit group 0, since only fragments read fog.
+The world-space trace binds 14 to its compute stage (with the receivers'
 depth, normals, material and anisotropy/environment scale, their source identities and its ray list) and 3 storage
 textures (its targets), and its classification, a pass of its own, 4 storage textures (the
 trace's targets and the ray list), wgpu's default `max_storage_textures_per_shader_stage` ,
 and 1 storage buffer (the rays' count). The dynamic GI trace
-binds eight sampled textures (lit group 0 and its ray list). The ray-traced shadow
-trace binds ten (lit group 0 and the G-buffer's depth, normals and F0).
+binds nine sampled textures (lit group 0 and its ray list). The ray-traced shadow
+trace binds eleven (lit group 0 and the G-buffer's depth, normals and F0).
 `graphics_device::limits` requests the adapter's, and the change that adds another states
 the tier that binds it, with its fallback below that tier, or folds two textures into one
 (one lookup-table texture holds the rectangle lights' fit and the DFG table, the sheen's
@@ -97,8 +97,8 @@ declares and `shading::bind::tlas_entry` builds (COMPUTE visible: every pass tha
 a compute pass), lent by the renderer from the scene as the ray-hit group is; group 1 is
 unchanged ([Hardware ray tracing](../sgl3d-architecture.md#designs-that-span-stages)). The opaque stage's lighting
 pass, in its two-pass form while ray-traced shadows run, binds the ray-traced shadow stage's
-mask and slot table at its group 3 (`bind_shadow_mask.wgsl`), one sampled texture more, 13
-on Basic and 28 on Extended; every other lit composition binds none, the opaque stage's
+mask and slot table at its group 3 (`bind_shadow_mask.wgsl`), one sampled texture more, 14
+on Basic and 29 on Extended; every other lit composition binds none, the opaque stage's
 lighting part binding the contact mask there instead while contact shadows run ([Ray-traced
 shadows](../sgl3d-architecture.md#designs-that-span-stages)). On Metal, wgpu 30 caps a stage's buffers of every kind
 (storage, uniform, vertex) and acceleration structures together at 29
@@ -362,13 +362,16 @@ average and its coat's at the coat normal's (`rect_light_cosine`, the middle of 
 vector form factor's sphere shows above that normal's horizon), so a lobe a light reaches is
 whole as the occlusion reaches 1; the transmitted lobe, lit from the other side, takes none
 ([D-66](../decisions.md), [D-125](../decisions.md) ). One determination gives a receiver its
-indirect diffuse light ([D-204](../decisions.md)). Dynamic GI contributes
-`gi.light * gi.share` and `frame_ambient` (environment diffuse and hemisphere fill)
-contributes the remaining share. At DDGI probe hits the GI term is damped by
-`DYNAMIC_GI_BOUNCE`. Moving receivers can also draw on dormant probes. Sky
-visibility is `mix(1, gi.sky_visibility, gi.share)`. With no GI coverage the receiver
-gets full frame ambient and sky visibility 1. Deferred opaque pixels use the same
-blend in `stages/reflections/source_gi.wgsl`.
+indirect diffuse light ([D-204](../decisions.md), [D-211](../decisions.md)).
+Inline shading and deferred opaque completion both call `grid_indirect`.
+In the dynamic GI share, use the greater of each bounced channel and the
+[runtime grid](gi-fog-and-sky.md#runtime-light-grid-d-211) channel. Probe
+hits damp the bounce by `DYNAMIC_GI_BOUNCE` before this comparison. Moving
+receivers may draw on dormant probes. In the remaining share use grid light
+plus `frame_ambient` multiplied by grid sky visibility. The sky visibility
+for specular and camera fill blends from grid visibility to the lesser of
+grid and GI visibility by GI share. Without a grid, use zero local light
+and full grid visibility.
 In camera views (`!probe_hit && (view.flags & VIEW_PROBE_CAPTURE) == 0u`),
 when `FRAME_AMBIENT_FLOOR` is set, `frame_ambient_floor` (`shading/environment.wgsl`) adds a
 viewer-distance-attenuated hemisphere fill weighted by `saturate(1 - sky_visibility)` (full at
@@ -388,7 +391,7 @@ directional light's size spreads its highlight by Karis's representative point
 aspect ratio α_b/α_t, nearest the plain mirror ray, and the rest of the light's cone as
 widening of both its roughnesses, normalised by the widened areas' ratio
 ([D-130](../decisions.md)). Every indirect irradiance source (the environment's diffuse light,
-the hemisphere fill, the ambient floor and dynamic GI) lights a surface by one rule,
+the hemisphere fill, the ambient floor, the runtime light grid and dynamic GI) lights a surface by one rule,
 so a material reflects the same irradiance alike
 whatever holds it. A `Surface` holds `transmission` , the share of its diffuse lobes
 (direct, `surface_reflectance` , and indirect, `pbr_ibl_weights` through

@@ -317,6 +317,7 @@ pub(crate) fn frame_uniform(
     eye: Vec3,
     shadow: &FrameShadow,
     fog: Option<crate::shading::fog::FogLayout>,
+    grid: Option<crate::LightGrid>,
     dynamic_gi: &crate::content::dynamic_gi::Cascades<ProbePlacement>,
 ) -> FrameUniform {
     let cascades = shadow.cascades.as_slice();
@@ -418,6 +419,10 @@ pub(crate) fn frame_uniform(
         frame_count: shadow.frame_count,
         animation_phase: crate::shading::material::animation_phase(input.elapsed_seconds),
         padding_cascades: [0; 2],
+        grid_origin: grid.map_or([0.; 3], |g| g.origin.to_array()),
+        grid_step: grid.map_or(0., |g| g.step),
+        grid_cell_size: grid.map_or([0.; 3], |g| g.cell_size.to_array()),
+        grid_padding: 0,
         dynamic_gi_cascades: dynamic_gi.map(|placement| {
             placement.map_or(bytemuck::Zeroable::zeroed(), |placement| {
                 placement.uniform()

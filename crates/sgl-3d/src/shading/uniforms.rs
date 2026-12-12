@@ -150,6 +150,11 @@ pub(crate) struct FrameUniform {
     pub shadow_softness: f32,
     /// Align the array of cascade records to 16 bytes.
     pub padding_cascades: [u32; 2],
+    /// Runtime light grid. A zero cell size disables sampling.
+    pub grid_origin: [f32; 3],
+    pub grid_step: f32,
+    pub grid_cell_size: [f32; 3],
+    pub grid_padding: u32,
     /// With `FRAME_DYNAMIC_GI`, the scene's dynamic GI cascades, finest
     /// first, and how many of them the frame holds.
     pub dynamic_gi_cascades:

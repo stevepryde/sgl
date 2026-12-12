@@ -106,6 +106,9 @@ struct Frame {
  animation_phase:f32,
  // Multiplies shadow filter blur radius and PCSS penumbra width (FrameInput::shadow_softness).
  shadow_softness:f32,
+ grid_origin:vec3<f32>,
+ grid_step:f32,
+ grid_cell_size:vec3<f32>,
  // With FRAME_DYNAMIC_GI, the scene's dynamic GI cascades (dynamic_gi.wgsl),
  // finest first, and how many of them the frame holds.
  dynamic_gi_cascades:array<DdgiCascade,DDGI_MAX_CASCADES>,

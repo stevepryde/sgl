@@ -27,31 +27,7 @@
 use super::SceneError;
 use crate::content::identity::{DecalImageId, Identity};
 
-// Nonnegative finite binary32 to binary16, round-to-nearest-even. Input is bounded
-// by the decal image format, including subnormal and underflow values.
-fn to_half(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let exponent = ((bits >> 23) & 255) as i32 - 127;
-    if exponent < -25 {
-        return 0;
-    }
-    let significand = (bits & 0x7fffff) | 0x800000;
-    let shift = if exponent < -14 {
-        (-exponent - 1) as u32
-    } else {
-        13
-    };
-    let retained = significand >> shift;
-    let remainder = significand & ((1u32 << shift) - 1);
-    let halfway = 1u32 << (shift - 1);
-    let rounded =
-        retained + u32::from(remainder > halfway || (remainder == halfway && retained & 1 != 0));
-    if exponent < -14 {
-        rounded as u16
-    } else {
-        (((exponent + 14) as u32) * 1024 + rounded) as u16
-    }
-}
+use super::to_half;
 
 // Finite nonnegative binary16, as `to_half` writes it, to binary32:
 // exact, as every binary16 value is a binary32 one.

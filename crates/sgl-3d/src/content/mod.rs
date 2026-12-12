@@ -20,6 +20,7 @@ pub(crate) mod identity;
 pub(crate) mod images;
 pub(crate) mod instance;
 pub(crate) mod light;
+pub(crate) mod light_grid;
 pub(crate) mod lighting;
 pub(crate) mod live_specular_probe;
 pub(crate) mod load_budget;

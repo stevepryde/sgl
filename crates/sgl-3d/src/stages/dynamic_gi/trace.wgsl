@@ -239,6 +239,8 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
    if raw.intersection.x==0u {
     if !fixed && !directed {
      ray.radiance=sample_environment(direction,0.)+pbr_hemisphere_radiance(direction,frame.hemisphere_sky_color,frame.hemisphere_ground_color,frame.hemisphere_intensity);
+     let field=grid_sample(probe_pos,vec3(0.));
+     ray.radiance=field.rgb+ray.radiance*(1.-field.a);
     }
     break;
    }

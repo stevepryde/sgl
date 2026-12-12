@@ -68,6 +68,11 @@ impl Inputs {
         // record's shading it moves (`Material::record_moves`; rays see no
         // shader); the rays pass through blended ones.
         frame.shadow_cascades = bytemuck::Zeroable::zeroed();
+        // Grid changes are local radiance edits in the scene journal.
+        // A render-origin shift translates the grid without changing its light.
+        frame.grid_origin = [0.; 3];
+        frame.grid_cell_size = [0.; 3];
+        frame.grid_step = 0.;
         frame.elapsed_seconds = 0.;
         frame.previous_elapsed_seconds = 0.;
         frame.frame_count = 0;

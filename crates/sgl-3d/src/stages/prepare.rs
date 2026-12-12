@@ -328,6 +328,7 @@ impl Prepare {
             camera.eye,
             &shadow,
             effective.fog_layout(input),
+            scene.light_grid(),
             &cascades,
         );
         // The last submitted frame's time, at which materials' vertex
@@ -531,7 +532,7 @@ impl Prepare {
         views: &mut CaptureViews,
     ) {
         let shadow = FrameShadow::capture(input, center, cascade_size, scene.origin());
-        let frame = frame_uniform(input, center, &shadow, None, dynamic_gi);
+        let frame = frame_uniform(input, center, &shadow, None, scene.light_grid(), dynamic_gi);
         let write = |buffer: &wgpu::Buffer, bytes: &[u8]| {
             crate::counters::write_buffer(queue, buffer, 0, bytes);
         };

@@ -27,6 +27,7 @@ pub(crate) mod group0 {
     pub(crate) const DECALS: u32 = 25;
     pub(crate) const FOG_VOLUME: u32 = 27;
     pub(crate) const FOG_SAMPLER: u32 = 28;
+    pub(crate) const LIGHT_GRID: u32 = 30;
     pub(crate) const DYNAMIC_GI_PROBES: u32 = 29;
 }
 
@@ -245,6 +246,7 @@ fn entries() -> Vec<wgpu::BindGroupLayoutEntry> {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            texture(LIGHT_GRID, filterable, wgpu::TextureViewDimension::D3),
             texture(
                 DYNAMIC_GI_PROBES,
                 filterable,

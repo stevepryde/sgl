@@ -72,6 +72,7 @@ pub(crate) static SURFACE: Module = Module {
         &RECT_LIGHT,
         &ENVIRONMENT,
         &PROBE_GRID,
+        &LIGHT_GRID,
         &DYNAMIC_GI_SAMPLE,
         &DIRECTIONAL_SHADOW,
         &LIGHTS,

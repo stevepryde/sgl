@@ -562,7 +562,7 @@ fn lit_entries<'a>(
         &'a UploadedProbes,
     ),
     (clusters, local, dynamic_gi): (&'a wgpu::Buffer, LocalShadows<'a>, &'a wgpu::TextureView),
-) -> [(u32, wgpu::BindingResource<'a>); 20] {
+) -> [(u32, wgpu::BindingResource<'a>); 21] {
     let environments = &scene.environments;
     let texture = |binding, view| (binding, wgpu::BindingResource::TextureView(view));
     let sampler = |binding, sampler| (binding, wgpu::BindingResource::Sampler(sampler));
@@ -587,6 +587,7 @@ fn lit_entries<'a>(
         buffer(group0::COLLECTION, &probes.metadata),
         texture(group0::FOG_VOLUME, &fog.0),
         sampler(group0::FOG_SAMPLER, &fog.1),
+        texture(group0::LIGHT_GRID, scene.light_grid.view()),
         texture(group0::DYNAMIC_GI_PROBES, dynamic_gi),
     ]
 }

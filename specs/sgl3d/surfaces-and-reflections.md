@@ -9,7 +9,7 @@ Where [dynamic GI](gi-fog-and-sky.md#dynamic-diffuse-gi) is deferred, it records
 the surface response for source completion to light instead. Completion adds
 environment specular and reflections from the G-buffer. It applies ambient
 occlusion to the ambient light (environment diffuse, hemisphere fill,
-dynamic GI and the ambient floor), weighting its diffuse share by the
+the runtime light grid, dynamic GI and the ambient floor), weighting its diffuse share by the
 multi-bounce of the visibility
 (below), and the specular multiple
 scattering it carries by the base lobe's specular occlusion, as Filament
@@ -1066,10 +1066,10 @@ be, keys pipelines as `Variant` does; an array map counts one sampled
 texture, as a 2D map does, so the tiers hold.
 **Budgets.** wgpu sums a stage's sampled textures over a pipeline
 layout's groups, and the [Bind groups](shared-contracts.md) row counts
-each layout on each tier. The blended layout uses 14 sampled textures on
-`Basic` (eight in lit group 0, four material maps and two in group 3), within
-S3D-1's floor of 16. `Extended` binds 34 of 48, including lit group
-0's eight, nineteen map bindings and group 3's seven (the method's result,
+each layout on each tier. The blended layout uses 15 sampled textures on
+`Basic` (nine in lit group 0, four material maps and two in group 3), within
+S3D-1's floor of 16. `Extended` binds 35 of 48, including lit group
+0's nine, nineteen map bindings and group 3's seven (the method's result,
 the surface depth, the transmission copy, the opaque depth and the three
 volume layers).
 **Adding a map** (the recipe #242–#245 follow): its binding in the

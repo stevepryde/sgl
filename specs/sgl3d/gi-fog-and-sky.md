@@ -784,3 +784,22 @@ upstream does; a render origin move translates the placement and nothing
 in the probes. Every pass is core WebGPU (compute, indirect dispatch,
 storage textures, workgroup reductions in place of wave intrinsics, packed
 halves in place of `f16`), so the browser and native run the same volume.
+
+## Runtime light grid (D-211)
+
+A scene may hold one game-updated `LightGrid`. Content defines its axis-aligned
+placement and cells. Scene packs x-fastest boxes off-device and writes them
+into one RGBA16F 3D texture (linear irradiance / PI, one minus sky visibility).
+Zero means open sky and no local light. Whole-cell moves retain overlap and
+clear entering cells. A render-origin move only translates the placement.
+Box edits wake nearby GI probes and leave geometry and shadows intact.
+
+Lit group 0 and deferred source completion read the same texture with the
+existing linear sampler on both tiers. No new pass. Shading samples half a
+cell along the geometry normal, with optional plateaus and a one-cell fade
+beyond the edge. The field supplies a componentwise minimum for bounced
+diffuse light. In uncovered space it supplies local light plus sky-scaled
+ambient. It caps environment sky visibility and attenuates directional
+light smoothly below 15% visibility. Probe misses sample at the probe and
+take local light plus sky-scaled environment. Camera fill remains separate.
+No grid leaves the existing lighting unchanged.

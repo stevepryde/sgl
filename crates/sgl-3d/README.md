@@ -54,6 +54,9 @@ per camera image (targets, stages, and screen-space histories), and
    `Scene::with_options(SceneOptions { ray_data: RayData::Disabled })` when no
    world-space ray features are used) between frames via `asset::load*`,
    `PreparedModel::new`, and `add_*` / `set_*` / `remove_*`.
+   For game-propagated lighting, install a `LightGrid` with `Scene::set_light_grid`
+   and upload changed boxes with `Scene::write_light_cells`. It works on both
+   tiers with or without dynamic GI.
    For dynamic GI, install one to four `DynamicGiVolume`s with
    `Scene::set_dynamic_gi_volumes` (finest first). Both tiers default to High
    with scene ray data. Pass unsnapped origins for camera-following volumes;

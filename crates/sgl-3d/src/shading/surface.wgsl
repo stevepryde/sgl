@@ -680,11 +680,11 @@ fn directional_light_sample(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_n
  let disc=frame.directional_lights[index].disc_radius;
  var shadow=0.;
  if light_faces(normal,coat_normal,l,disc) {
-  shadow=directional_light_shadow(index,position,geometry_normal,context.pixel,context.receiver,true);
+  shadow=grid_sun(position,geometry_normal)*directional_light_shadow(index,position,geometry_normal,context.pixel,context.receiver,true);
  }
  var transmitted=0.;
  if transmits && dot(normal,l)<0. {
-  transmitted=directional_light_shadow(index,back,-geometry_normal,context.pixel,context.receiver,false);
+  transmitted=grid_sun(back,-geometry_normal)*directional_light_shadow(index,back,-geometry_normal,context.pixel,context.receiver,false);
  }
  return LightSample(l,radiance,shadow,transmitted,1.,NO_RECT_LIGHT,disc);
 }
@@ -695,9 +695,8 @@ fn directional_light_sample(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_n
 // diffuse colour, so nothing else scales it; df44c3d's further division by
 // PI (492–498) dims every bounce by a further PI and is not taken.
 const DYNAMIC_GI_BOUNCE:f32=.95;
-// Irradiance / PI beneath the coat. The dynamic GI cascades supply their
-// share, with the frame's ambient light and full sky visibility in the
-// rest. Probe hits take the previous frame's GI damped, with no coat.
+// Irradiance / PI beneath the coat. grid_indirect combines the cascades,
+// runtime light grid and ambient. Probe hits take damped GI with no coat.
 struct SurfaceIrradiance {
  light:vec3<f32>,
  sky_visibility:f32,
@@ -714,14 +713,11 @@ fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,probe_hit:bool
   sky=specular_dominant_sky_direction(normal,s.coat_normal,s.geometry_normal,s.view,s.roughness,s.coat,s.coat_roughness,s.anisotropy);
  }
  let gi=dynamic_gi_irradiance_sky(s.position,s.geometry_normal,normal,sky.xyz,sky.w,s.view,s.viewer,probe_hit,s.moving);
- let rest=1.-gi.share;
- let sky_visibility=min(gi.sky_visibility*gi.share+rest,1.);
  let under_coat=select(1.-coat_fresnel,1.,probe_hit);
  let bounce=select(1.,DYNAMIC_GI_BOUNCE,probe_hit);
- var light=gi.light*gi.share*bounce*under_coat;
- if rest>0. {
-  light+=frame_ambient(normal,s.environment_scale)*(rest*under_coat);
- }
+ let indirect=grid_indirect(s.position,s.geometry_normal,normal,s.environment_scale,gi,bounce);
+ let sky_visibility=indirect.a;
+ var light=indirect.rgb*under_coat;
  if !probe_hit && (view.flags&VIEW_PROBE_CAPTURE)==0u {
   light+=frame_ambient_floor(s.position,view.eye,normal,sky_visibility)*under_coat;
  }

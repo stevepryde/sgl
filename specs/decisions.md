@@ -1118,3 +1118,9 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   Supersede D-203's phase ring. The mean, observation count, faster mean and noise estimate govern a single blend. Missing observations do not age the estimate. Store standard deviations in half precision so dim sources retain their uncertainty. Keep placement, active coverage and readiness distinct. New neighbours can take over as their relocated estimates mature. Keep the synchronous start for grids that fit. See G-1 and G-5 through G-12.
 - **D-210 — Sample narrow emitters explicitly (2026-12-12, #1090).**
   A small bright panel can go unseen for many batches. Spend part of the existing ray budget sampling simple emissive triangles. Combine both distributions on emitted light using the balance heuristic. A blocker must still win the nearest-hit query. Keep general ray hits for every source outside the bounded list. A fixture paired with an analytic light may opt out per instance while remaining visible and reflective.
+- **D-211 — Accept a live light grid independently of diffuse bakes (2026-12-12).**
+  D-204 also removed the path for games propagating light as terrain changes.
+  Keep the bake removal. Accept one isotropic RGB irradiance / PI and sky
+  visibility per cell beneath dynamic GI. A single filtered RGBA16F texel
+  replaces six identical faces for this use. Games own propagation. SGL
+  samples the same field for moving and static surfaces, even without rays.

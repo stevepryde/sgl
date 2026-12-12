@@ -34,6 +34,7 @@
 // The frame's fog volume (frame_fog.wgsl) and its sampler.
 @group(0) @binding(27) var fog_volume:texture_3d<f32>;
 @group(0) @binding(28) var fog_sampler:sampler;
+@group(0) @binding(30) var light_grid:texture_3d<f32>;
 // Dynamic GI atlas, or a stand-in when no cascades are active.
 @group(0) @binding(20) var linear_sampler:sampler;
 @group(0) @binding(29) var dynamic_gi_probes:texture_2d_array<f32>;

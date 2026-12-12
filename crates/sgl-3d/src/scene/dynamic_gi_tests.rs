@@ -229,3 +229,112 @@ fn completion_occludes_the_skys_specular_by_the_visibility_the_dynamic_gi_volume
         );
     }
 }
+
+// An unshadowed sun would light a sealed cave if either shading path
+// skipped the grid. Light just the air in front of the wall, then move
+// the same model into open air. Read linear HDR before tone mapping.
+#[test]
+fn light_grid_blocks_sun_and_relights_static_and_moving_receivers() {
+    use crate::{LightCell, LightGrid, PreparedLightRegion};
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let mut input = input();
+    input.directional_lights[0] = Some(crate::DirectionalLight {
+        direction: Vec3::NEG_Z,
+        illuminance: 4.,
+        shadow: None,
+        ..Default::default()
+    });
+    let output = crate::view::targets::target(&device, "frame", SIZE, gbuffer::COLOR);
+    for (mobility, quality) in [
+        (Mobility::Moving, DynamicGiQuality::Off),
+        (Mobility::Static, DynamicGiQuality::High),
+    ] {
+        let settings = Settings {
+            dynamic_gi: quality,
+            ..settings()
+        };
+        let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+        let mut scene = Scene::new(&device, &queue);
+        let mut wall = test_support::cube();
+        wall.materials[0].base = [0.8, 0.8, 0.8, 1.];
+        wall.materials[0].metallic = 0.;
+        let model = scene.add_asset(&device, &queue, wall).unwrap().model;
+        let state = |z| InstanceState {
+            model,
+            pose: Mat4::from_translation(Vec3::Z * z) * Mat4::from_scale(Vec3::new(4., 4., 1.)),
+            visible: true,
+            capture_visible: true,
+        };
+        let id = scene
+            .add_instance(&device, &queue, state(-2.5), mobility)
+            .unwrap();
+        if quality != DynamicGiQuality::Off {
+            // Keep the receiver outside probe coverage to isolate the
+            // fallback supplied by deferred source completion.
+            scene
+                .set_dynamic_gi_volumes(
+                    &device,
+                    &[DynamicGiVolume {
+                        origin: Vec3::splat(20.),
+                        spacing: Vec3::ONE,
+                        probes: [2; 3],
+                    }],
+                )
+                .unwrap();
+        }
+        let mut draw = |scene: &mut Scene| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.render(
+                &device,
+                &queue,
+                &mut encoder,
+                scene,
+                &input,
+                &settings,
+                &output,
+                None,
+            );
+            queue.submit([encoder.finish()]);
+            renderer.finish_frame(scene);
+            centre(gpu, &renderer)
+        };
+        let open = draw(&mut scene);
+        let corner = Vec3::new(-1., -1., -2.);
+        scene
+            .set_light_grid(
+                &device,
+                &queue,
+                Some(LightGrid {
+                    origin: corner,
+                    cell_size: Vec3::ONE,
+                    cells: [2, 2, 2],
+                    step: 0.,
+                }),
+            )
+            .unwrap();
+        let fill = |scene: &mut Scene, irradiance| {
+            let cell = LightCell {
+                irradiance,
+                sky_visibility: 0.,
+            };
+            let region = PreparedLightRegion::new(corner, [2, 2, 1], &[cell; 4]).unwrap();
+            scene.write_light_cells(&queue, &region).unwrap();
+        };
+        fill(&mut scene, [0.; 3]);
+        let dark = draw(&mut scene);
+        fill(&mut scene, [1., 0., 0.]);
+        let lit = draw(&mut scene);
+        assert!(
+            open[1] > 0.1 && dark[0] < 0.001 && dark[3] < 0.001 && lit[0] > 0.1 && lit[1] < 0.001,
+            "{mobility:?}: {open:?} {dark:?} {lit:?}"
+        );
+        if mobility == Mobility::Moving {
+            scene.set_instance(&queue, id, state(-1.5)).unwrap();
+            let moved = draw(&mut scene);
+            assert!(moved[1] > 0.1 && moved[3] > 0.99, "{moved:?}");
+        }
+    }
+}

@@ -198,6 +198,11 @@ cannot fit a u32 draw/index. Glow grows geometrically only up to the device's
 buffer limit; mist and fog grow to the requested record count. The scene keeps
 the mist as given; each view's transparent stage orders it back to front from
 its own eye and uploads it to a buffer of its own in each frame it draws it.
+The scene owns one optional [runtime light grid](gi-fog-and-sky.md#runtime-light-grid-d-211).
+The game installs its placement with `Scene::set_light_grid`, packs changed
+boxes off-thread with `PreparedLightRegion::new` and uploads them with
+`Scene::write_light_cells`. Grid edits affect radiance within the changed
+bounds and filter footprint. Whole-cell scrolls retain the overlap.
 The game installs baked specular probes as a collection and recaptures
 those probes when its static content changes. The dynamic
 GI volumes' placements (`DynamicGiVolume`: its origin, the first probe's
@@ -467,8 +472,9 @@ each instance's pose and the pose its motion is measured from, its bounds
 and the culling hierarchy, the object records, the ray source's instances
 and whatever is built over them (the instance BVHs, and the hardware
 path's TLAS at its next build), lights, decals, planar reflectors' planes, fog volumes, transient
-geometry, the installed probes with their grid, the dynamic GI volume's
-origin and the pending static-edit bounds.
+geometry, the installed probes with their grid, `LightGrid::origin`, the dynamic GI
+volume's origin and pending static and local GI edit bounds. The light grid's
+texels stay in place when the render origin moves.
 A move that would carry any of them past `f32`'s range fails with
 `InvalidOrigin` before anything changes: each owner checks what its move
 translates, with the move's own arithmetic.

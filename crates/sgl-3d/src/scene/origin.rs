@@ -38,7 +38,7 @@ impl Scene {
         if to == Vec3::ZERO {
             return Ok(());
         }
-        // Dynamic GI origins stay in the frame the scene was created in,
+        // Light grid and dynamic GI origins stay in the frame the scene was created in,
         // so they translate with the sum.
         self.origin += to.as_dvec3();
         self.instances
@@ -65,7 +65,9 @@ impl Scene {
     /// translates finite: each owner checks what its `move_origin`
     /// translates, with its own arithmetic, before any of them changes.
     fn moves_finitely(&self, to: Vec3) -> bool {
-        self.instances.moves_finitely(to)
+        self.light_grid()
+            .is_none_or(|grid| (grid.origin - to).is_finite())
+            && self.instances.moves_finitely(to)
             && self.static_edits.moves_finitely(to)
             && self.lights.moves_finitely(to)
             && self.decals.moves_finitely(to)

@@ -154,6 +154,12 @@ pub enum SceneError {
     /// A dynamic GI volume's origin or spacing is not finite, its spacing
     /// not positive, or it has fewer than two probes along an axis.
     InvalidDynamicGiVolume,
+    /// Invalid placement, cell dimensions, counts or plateau strength.
+    InvalidLightGrid,
+    /// Invalid box, number of cells or light values.
+    InvalidLightRegion,
+    /// No grid installed, or the region is outside or off its lattice.
+    LightRegionOutside,
     /// The shader was removed, or another scene issued its identity; or a
     /// material names such a shader.
     UnknownShader,
@@ -304,6 +310,9 @@ impl std::fmt::Display for SceneError {
                 "a deforming model's instances move and keep their model, and it takes no part in levels of detail"
             }
             Self::InvalidOrigin => "a render origin must be finite and keep every position the scene holds finite",
+            Self::InvalidLightGrid => "invalid light grid placement or step",
+            Self::InvalidLightRegion => "invalid light region extent or cell data",
+            Self::LightRegionOutside => "light region does not fit the installed grid",
             Self::InvalidDynamicGiVolume => {
                 "a dynamic GI volume needs a finite origin, a finite positive spacing and at least two probes along each axis"
             }

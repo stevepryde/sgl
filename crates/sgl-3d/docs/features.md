@@ -443,6 +443,17 @@ them through unrefracted. A probe captured on an
   `FrameInput::atmosphere` is on; not in probe captures or ray hits.
   `Sky` scales the air's densities, sets the ground's height and albedo and
   the discs.
+- **Runtime light grid** (both tiers, independent of ray data). Games that
+  propagate light during play install one `LightGrid` with `Scene::set_light_grid`.
+  Prepare changed boxes with `PreparedLightRegion::new(corner, cells, values)`
+  on any thread. Supply `LightCell` values in x-fastest order, then y, then z,
+  with linear RGB irradiance / PI and sky visibility from zero to one. Call
+  `Scene::write_light_cells` before rendering. Each cell costs eight bytes.
+  Use whole-cell origin changes to retain overlap. Newly exposed cells and
+  `LightCell::default()` give open sky and no local light. The grid limits sun
+  and sky and sets a floor for indirect light on static and moving objects.
+  Keep direct fixture highlights separate from propagated diffuse light.
+  Pass `None` to remove the grid.
 - **Dynamic diffuse GI** (both tiers with scene ray data): up to four
   volumes of probes the game places, finest first
   (`Scene::set_dynamic_gi_volumes`, `DynamicGiVolume`): a surface takes the
@@ -462,7 +473,8 @@ them through unrefracted. A probe captured on an
   by rays where the lights cast shadows. Both static and moving surfaces
   receive this light in place of the environment's diffuse light and the
   hemisphere fill. The frame's ambient light returns over one probe spacing
-  beyond the volume and applies in full with GI off. Probes strictly behind
+  beyond the volume. The runtime grid still gates sky light with GI off.
+  Probes strictly behind
   a surface's geometric tangent plane are suppressed when open front-side
   probes exist in its cell, cells whose surviving probes are all wall-occluded
   leave visible-light capacity for coarser cascades while keeping accumulated

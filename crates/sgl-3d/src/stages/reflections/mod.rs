@@ -522,6 +522,7 @@ fn deferred_gi<'p>(
     effective.deferred_gi.then_some(source::DeferredGi {
         frame: &bindings.frame,
         probes: bindings.dynamic_gi_probes(),
+        grid: scene.light_grid.view(),
         sampler: &scene.gi_sampler,
     })
 }

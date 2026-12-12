@@ -669,7 +669,10 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   and the volumes' fades, the bound environment, a procedural sky's sharp capture revision
   (X-5), the ray budget or the local-lights switch, or a restart, reset the window. A scroll
   changes a volume's placement in the frame data and resets it; a fade, which moves with a camera
-  every frame between scrolls, does not. Rigid mover and light edits outside the
+  every frame between scrolls, does not. Runtime grid changes reach the
+  convergence check through local radiance edits. Ignore the grid placement
+  in the global frame comparison so rebasing alone never changes lighting.
+  Rigid mover and light edits outside the
   cascade's reach leave its running window intact. Since probe rays can also meet
   distant surfaces, wake a paused cascade for ordinary revalidation on such an
   edit. Keep at least one slowest-probe period for rechecks after the last
@@ -687,6 +690,7 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   `src/stages/dynamic_gi/update.wgsl` (`settle`).
 - **Guard.** `a_converged_volume_traces_nothing_until_what_its_light_follows_changes`,
   `distant_motion_and_light_edits_leave_a_sealed_rooms_history_alone`,
+  `a_render_origin_move_translates_the_volume_and_keeps_its_probes`,
   `distant_dormant_probes_find_a_new_floor_before_pausing`,
   `the_clock_changes_the_probes_inputs_only_where_a_surface_moves`,
   `a_sky_atlas_refreshing_under_held_lights_changes_the_probes_environment`
@@ -732,6 +736,10 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   depth and classification reach. Also update radiance throughout the
   ranges of shadowed lights intersecting the sweep and along the
   directional shadow. A lamp or decal affects its old and new bounds.
+  Runtime grid writes raise only local `light_turns` in the written box plus
+  its sampling footprint. A grid scroll affects only departing and entering
+  slabs. Replacement or a change of filtering affects the old and new bounds.
+  None of these changes starts a geometry or global lighting edit window.
   Local overrides update radiance and also geometry if coverage changes.
   Structural changes, shared material writes and traced deformation retain
   the volume-wide geometry response. A quality change, a scroll or a

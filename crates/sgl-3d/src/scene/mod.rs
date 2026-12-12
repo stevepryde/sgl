@@ -18,6 +18,7 @@ pub(crate) mod geometry;
 pub(crate) mod gi_edits;
 pub(crate) mod hdr_effects;
 pub(crate) mod instances;
+pub(crate) mod light_grid;
 pub(crate) mod lights;
 pub(crate) mod lod;
 pub(crate) mod lookup_tables;
@@ -131,8 +132,9 @@ pub struct Scene {
     scene_layout: wgpu::BindGroupLayout,
     /// The specular probe collection: the baked probes and the live ones.
     probes: Option<probes::UploadedProbes>,
-    /// Bilinear sampling for the dynamic GI probe atlas.
+    /// Linear sampling for GI probes and the runtime light grid.
     pub(crate) gi_sampler: wgpu::Sampler,
+    pub(crate) light_grid: Box<light_grid::GridTexture>,
     /// The dynamic GI volumes' placements, finest first
     /// (`Scene::set_dynamic_gi_volumes`).
     pub(crate) dynamic_gi: crate::content::dynamic_gi::Cascades<dynamic_gi::InstalledVolume>,
@@ -140,11 +142,11 @@ pub struct Scene {
     /// restarts its history.
     pub(crate) id: u64,
     /// Changes whenever a resource renderers bind in group 0 is replaced
-    /// (lights, decals, the decal atlas and specular probes).
+    /// (lights, decals, the decal atlas, light grid and specular probes).
     pub(crate) resources: u64,
     /// Changes with every edit to the content the dynamic GI volume's rays
     /// see and light (`Scene::edited`): each public edit that changes
-    /// something except local lights and moving poses (gi_edits), specular
+    /// something except local lights, grid writes and moving poses (gi_edits), specular
     /// probes, transient effects and a deforming instance's
     /// pose and deformation, which the portable path's rays do not see
     /// (`deformation_edits`). A converged volume pauses while it holds
@@ -245,6 +247,7 @@ impl Scene {
             rays,
             geometry: geometry::GeometryBuffers::new(device),
             probes: None,
+            light_grid: Box::new(light_grid::GridTexture::new(device)),
             gi_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("dynamic GI probe atlas"),
                 mag_filter: wgpu::FilterMode::Linear,
@@ -730,6 +733,32 @@ impl Scene {
 /// take one write. The ray instance entries, the object records and
 /// shader data, and the draw candidates, sets and chains upload so.
 pub(crate) const UPLOAD_GAP: u32 = 16;
+
+// Nonnegative finite binary32 to binary16, round-to-nearest-even. Input is bounded
+// to the finite binary16 range, including subnormal and underflow values.
+pub(super) fn to_half(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let exponent = ((bits >> 23) & 255) as i32 - 127;
+    if exponent < -25 {
+        return 0;
+    }
+    let significand = (bits & 0x7fffff) | 0x800000;
+    let shift = if exponent < -14 {
+        (-exponent - 1) as u32
+    } else {
+        13
+    };
+    let retained = significand >> shift;
+    let remainder = significand & ((1u32 << shift) - 1);
+    let halfway = 1u32 << (shift - 1);
+    let rounded =
+        retained + u32::from(remainder > halfway || (remainder == halfway && retained & 1 != 0));
+    if exponent < -14 {
+        rounded as u16
+    } else {
+        (((exponent + 14) as u32) * 1024 + rounded) as u16
+    }
+}
 
 /// A value no other scene, resource or identity generation has.
 pub(crate) fn next_generation() -> u64 {

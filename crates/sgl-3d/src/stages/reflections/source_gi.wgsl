@@ -1,11 +1,9 @@
 // Source completion's deferred dynamic GI light (D-169, D-178), where the
 // view defers its dynamic GI sample (Effective::deferred_gi): at each lit
 // opaque pixel whose lit pass left its open indirect light to completion
-// (gbuffer_deferred), the dynamic GI cascades' irradiance / PI at the world
-// point its depth reconstructs, in their share, and the frame's ambient
-// (frame_ambient) in the share they leave, as surface_irradiance would have
-// lit it inline (rgb); and its sky visibility, the cascades' by their share
-// and 1 in the rest (a). Irradiance is gathered along its mapped base normal
+// (gbuffer_deferred), reconstruct the world point from depth and use
+// grid_indirect for the same irradiance and sky visibility as inline
+// shading. Irradiance is gathered along the mapped base normal
 // just as it is for moving receivers. Screen-space visibility modulates
 // diffuse after lookup and the bent normal still guides specular occlusion.
 // Sky visibility is gathered along the primary specular lobe's dominant
@@ -15,10 +13,11 @@
 // that defers none composes source_gi_none.wgsl.
 //
 // Group 1 of completion's pass alone: lit group 0's frame, dynamic GI
-// probes and linear sampler, which the cascades' sample reads, and the
+// probes, runtime light grid, shared linear sampler and the
 // target the light is kept in for diagnostics.
 @group(1) @binding(0) var<uniform> frame:Frame;
 @group(1) @binding(1) var dynamic_gi_probes:texture_2d_array<f32>;
+@group(1) @binding(4) var light_grid:texture_3d<f32>;
 @group(1) @binding(2) var linear_sampler:sampler;
 // The light, 0 at every other pixel, for DiagnosticTarget::DynamicGiLight
 // while source_gi_light_enabled; a stand-in otherwise.
@@ -32,15 +31,9 @@ override source_gi_light_enabled:bool=false;
 fn source_deferred_light(world:vec3<f32>,base:vec3<f32>,geometry_normal:vec3<f32>,v:vec3<f32>,material:GBufferMaterial,aniso:vec4<f32>,environment_scale:f32,camera:SourceCamera)->vec4<f32> {
  let sky=specular_dominant_sky_direction(base,geometry_normal,geometry_normal,v,material.roughness,material.coat,material.coat_roughness,aniso);
  let gi=dynamic_gi_irradiance_sky(world,geometry_normal,base,sky.xyz,sky.w,v,0.,false,false);
- let rest=1.-gi.share;
- var light=gi.light*gi.share;
- // Where the cascades take the whole of it, the frame's ambient takes none.
- if rest>0. {
-  light+=frame_ambient(base,environment_scale)*rest;
- }
- let sky_vis=min(gi.sky_visibility*gi.share+rest,1.);
- light+=frame_ambient_floor(world,camera.eye.xyz,base,sky_vis);
- return vec4(light,sky_vis);
+ let indirect=grid_indirect(world,geometry_normal,base,environment_scale,gi,1.);
+ let floor_light=frame_ambient_floor(world,camera.eye.xyz,base,indirect.a);
+ return vec4(indirect.rgb+floor_light,indirect.a);
 }
 // Keeps pixel `p`'s deferred light `light` (0 where it has none) for
 // diagnostics.

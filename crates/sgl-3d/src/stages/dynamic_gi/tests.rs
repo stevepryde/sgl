@@ -471,6 +471,56 @@ fn an_open_volume_holds_a_uniform_environments_radiance() {
     }
 }
 
+// No geometry can intercept these rays. Read the probe irradiance
+// directly, before surface shading can mask an escaped sky contribution.
+#[test]
+fn light_grid_replaces_escaped_sky_with_local_light_at_the_probe() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let environment = uniform_environment(&device, &queue, &mut scene, [0., 4., 0.]);
+    scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
+    let corner = Vec3::splat(-4.);
+    scene
+        .set_light_grid(
+            &device,
+            &queue,
+            Some(crate::LightGrid {
+                origin: corner,
+                cells: [1; 3],
+                cell_size: Vec3::splat(8.),
+                step: 0.,
+            }),
+        )
+        .unwrap();
+    let cell = crate::LightCell {
+        irradiance: [0.5, 0., 0.],
+        sky_visibility: 0.,
+    };
+    let region = crate::PreparedLightRegion::new(corner, [1; 3], &[cell]).unwrap();
+    scene.write_light_cells(&queue, &region).unwrap();
+    let mut input = input(Vec3::new(0., 0., 8.));
+    input.environment = crate::FrameEnvironment::Map(environment);
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    render(
+        &device,
+        &queue,
+        &mut renderer,
+        &mut scene,
+        &input,
+        &settings,
+        1,
+    );
+    for answer in irradiance(&device, &queue, &renderer, &queries()) {
+        assert!(
+            close(answer[0], 0.5, 0.005) && answer[1] < 0.001,
+            "{answer:?}"
+        );
+    }
+}
+
 // The same open volume with probes 200 m apart, whose misses lie at 300 m,
 // beyond what half precision holds squared (65504): every ray misses, so
 // each depth texel holds one depth, its mean square the square of its
@@ -3449,6 +3499,18 @@ fn a_render_origin_move_translates_the_volume_and_keeps_its_probes() {
     };
     let settings = settings(DynamicGiQuality::High);
     let (mut scene, mut input) = large_scene(&device, &queue);
+    scene
+        .set_light_grid(
+            &device,
+            &queue,
+            Some(crate::LightGrid {
+                origin: Vec3::splat(-16.),
+                cell_size: Vec3::ONE,
+                cells: [32; 3],
+                step: 0.,
+            }),
+        )
+        .unwrap();
     let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
     render(
         &device,
@@ -3475,6 +3537,11 @@ fn a_render_origin_move_translates_the_volume_and_keeps_its_probes() {
         &settings,
         1,
     );
+    // A changed render-local grid origin must not trigger faster blending
+    // across the cascade when the world lighting stayed still.
+    let stage = renderer.test_dynamic_gi();
+    let inputs = stage.committed.as_ref().unwrap().inputs.as_ref().unwrap();
+    assert_eq!(inputs.edit_frames, 0, "rebase started a lighting edit");
     assert_eq!(shares(&device, &queue, &renderer, -to), [1., 1.]);
     // The probes light the points they lit, in the new frame.
     let answer = irradiance(
@@ -4588,6 +4655,15 @@ fn distant_motion_and_light_edits_leave_a_sealed_rooms_history_alone() {
                 }],
             )
             .unwrap();
+        // The grid covers the room. Only distant edge cells enter or
+        // leave, so an edit across the whole grid would disturb the control.
+        let mut grid = crate::LightGrid {
+            origin: Vec3::new(-32., -4., -4.),
+            cells: [64, 8, 8],
+            cell_size: Vec3::ONE,
+            step: 0.,
+        };
+        scene.set_light_grid(&device, &queue, Some(grid)).unwrap();
         // At this distance the control stays on ordinary turns throughout
         // both runs, so a pause cannot account for any difference.
         let input = input(Vec3::Z * 56.);
@@ -4607,6 +4683,8 @@ fn distant_motion_and_light_edits_leave_a_sealed_rooms_history_alone() {
         let mut turns = 0;
         for frame in 0..120 {
             if moving {
+                grid.origin.x = if frame % 2 == 0 { -31. } else { -32. };
+                scene.set_light_grid(&device, &queue, Some(grid)).unwrap();
                 let t = frame as f32 * 0.1;
                 state.pose = Mat4::from_translation(lamp.position + Vec3::Y * t.sin())
                     * Mat4::from_rotation_y(t);
@@ -4649,16 +4727,36 @@ fn distant_motion_and_light_edits_leave_a_sealed_rooms_history_alone() {
             &queue,
             &stage.test_volume(0).unwrap().buffers.depth_history,
         );
-        (wall, depth, turns, fixed)
+        (wall, depth, turns, fixed, shares)
     };
-    let (reference, depth, _, _) = run(false);
-    let (wall, observed, turns, fixed) = run(true);
+    let (reference, depth, reference_turns, _, reference_shares) = run(false);
+    let (wall, observed, turns, fixed, shares) = run(true);
+    assert_eq!(
+        turns, reference_turns,
+        "a distant edit changed scheduled turns"
+    );
+    assert_eq!(
+        shares, reference_shares,
+        "a distant edit changed probe classification"
+    );
     assert_eq!(
         fixed as usize,
         4 * turns,
         "{fixed} fixed rays over {turns} turns"
     );
-    assert!(observed == depth, "a distant edit changed depth history");
+    // Even two stationary control runs can differ in unused depth
+    // moments inside the solid divider. These fully back-facing probes
+    // never contribute light (G-9). Compare all other histories exactly.
+    let texels = crate::shading::dynamic_gi::DEPTH_RESOLUTION.pow(2) as usize;
+    for (i, &backfaces) in shares.iter().enumerate() {
+        if backfaces < 1. {
+            let range = i * texels..(i + 1) * texels;
+            assert!(
+                observed[range.clone()] == depth[range],
+                "a distant edit changed probe {i}'s depth history"
+            );
+        }
+    }
     for (&actual, expected) in wall.iter().zip(reference) {
         assert!(
             (actual - expected).abs() < 0.005 * expected,
