@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` dynamic GI now follows sustained lighting changes faster as rooms darken. Use `DynamicGiVolume::covering` to fit a region and `Scene::dynamic_gi_coverage` to find the finest enclosing grid. No game-code changes are needed.
+
 - `sgl-3d` `Settings::ambient_occlusion` now prioritizes isolated surfaces, rejects stale shading at depth corners, and keeps history across equivalent clamped radii. No game-code changes are needed.
 
 - `sgl-3d` dynamic GI (`Scene::set_dynamic_gi_volumes`): repeated half-step placements no longer scroll, distant receivers keep their local cells, dormant probes can rediscover surfaces before pausing, and oversized grids return `DeviceLimit` instead of overflowing. No game-code changes are needed.

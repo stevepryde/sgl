@@ -218,6 +218,15 @@ back (`Scene::dynamic_gi_volumes`). Another spacing or count is another
 lattice, whose probes all start afresh while the other volumes keep theirs
 ([Dynamic diffuse GI](../sgl3d-architecture.md#designs-that-span-stages), [D-166](../decisions.md)).
 
+`DynamicGiVolume::covering(center, half_extent, spacing)` fits an isotropic
+grid around a render-space box, reserving half a cell for snapping and one
+for the fade on each side. Positive finite sizes and spacing are required.
+The count is independent of the centre, so following a camera retains the
+lattice. Installation still enforces device limits. `Scene::dynamic_gi_coverage`
+returns the index of the finest snapped lattice enclosing a point, or none.
+This measures geometric coverage only. It cannot establish probe activity,
+visibility through walls or a surface's final share.
+
 The irradiance volume is game-authored diffuse light the game keeps up by
 regions ([Irradiance volume](../sgl3d-architecture.md#designs-that-span-stages)). Its placement
 (`IrradianceVolume`: its origin, the least corner of its first cell; its

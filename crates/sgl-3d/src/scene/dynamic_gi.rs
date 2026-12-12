@@ -210,6 +210,17 @@ impl Scene {
             .map(|volume| volume.expect("a filled slot").given(self.origin()))
     }
 
+    /// Index of the finest installed probe grid enclosing `point` in render
+    /// coordinates, accounting for lattice snapping. None outside every
+    /// grid. This measures placement only, regardless of occlusion, probe
+    /// activity, cascade fading or whether a view runs dynamic GI.
+    pub fn dynamic_gi_coverage(&self, point: Vec3) -> Option<usize> {
+        self.dynamic_gi.iter().flatten().position(|installed| {
+            let grid = installed.placement(self.origin()).volume;
+            point.cmpge(grid.origin).all() && point.cmple(grid.end()).all()
+        })
+    }
+
     /// The installed dynamic GI volumes as a frame packs them.
     pub(crate) fn dynamic_gi_placements(&self) -> Cascades<ProbePlacement> {
         self.dynamic_gi

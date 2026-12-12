@@ -63,6 +63,8 @@
 
 #[path = "support/browser_images.rs"]
 mod browser_images;
+#[path = "support/lighting/mod.rs"]
+mod lighting;
 
 use sgl_3d::glam::camera;
 use sgl_3d::{
@@ -3078,6 +3080,38 @@ pub async fn run() -> String {
     report
 }
 
+async fn lighting_routes(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    report: &mut String,
+) -> Result<(), String> {
+    let mut renderer = Renderer::new(device);
+    if renderer.binding_tier() == sgl_3d::graphics_device::BindingTier::Basic {
+        let _ = writeln!(report, "Basic tier, no dynamic GI routes");
+        return Ok(());
+    }
+    let mut config = lighting::settings();
+    lighting::instrument(&mut config);
+    for route in lighting::ROUTES {
+        let mut stage =
+            lighting::Stage::new(device, queue, &renderer, route, lighting::SIZE, config);
+        let mut samples = Vec::new();
+        for frame in 0..lighting::FRAMES {
+            stage.draw(&mut renderer, frame, None);
+            if lighting::checkpoint(frame) {
+                samples.push(stage.measure(frame).await?);
+            }
+        }
+        lighting::validate(route, &samples)?;
+        let _ = writeln!(
+            report,
+            "ok lighting {route:?}, final receiver {:?}",
+            samples.last().unwrap().rgb
+        );
+    }
+    Ok(())
+}
+
 async fn smoke(report: &mut String) -> Result<(), String> {
     let adapter = sgl_webgpu::instance(&wgpu::InstanceDescriptor::new_without_display_handle())
         .request_adapter(&Default::default())
@@ -3223,6 +3257,7 @@ async fn smoke(report: &mut String) -> Result<(), String> {
             let _ = writeln!(report, "FAIL planar reflection: {error}");
         }
     }
+    Box::pin(lighting_routes(&device, &queue, report)).await?;
     let mut timing = GpuTiming::new(&device, &queue);
     let mut scene = Scene::new(&device, &queue);
     let content = add_content(&device, &queue, &mut scene)?;

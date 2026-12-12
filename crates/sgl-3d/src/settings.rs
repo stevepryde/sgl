@@ -702,7 +702,7 @@ mod diagnostics {
         /// world-space reflections nor `frame_probe` needs it. The image is
         /// identical.
         pub capture_source_id: bool,
-        /// Each frame that runs the dynamic GI volume counts its probes,
+        /// Each software-traced dynamic GI frame counts its probes,
         /// its rays and the BVH walks they and their visibility rays make,
         /// read back without blocking: `Renderer::take_dynamic_gi_reports`.
         /// The observed frame's trace writes each ray's costs, which a pass

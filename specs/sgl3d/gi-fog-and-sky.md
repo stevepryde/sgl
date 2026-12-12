@@ -410,7 +410,8 @@ six by six texels and a border, as Godot's SDFGI probes are), its depth
 the bordered sixteen-by-sixteen map of mean and squared distance both
 revisions keep, each bilinearly filtered through `baked_sampler`; Wicked's
 per-texel multiscale mean estimator, depth blend and probe relocation keep
-them up. A texel with no contributing ray keeps its moments or irradiance
+them up. G-6 bounds lag in the irradiance estimator by the short mean's
+noise when lighting changes. A texel with no contributing ray keeps its moments or irradiance
 estimator unchanged; on a probe's first turn an unobserved depth texel
 starts at the maximum distance and its square, an irradiance texel at zero.
 This departs from Wicked's zero blend (RD-2, #713): its denser rays and

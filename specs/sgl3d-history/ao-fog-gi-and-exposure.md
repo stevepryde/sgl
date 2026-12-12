@@ -492,13 +492,17 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   long mean towards the sample by
   `clamp(smoothstep(0, 1, relative difference · max(0.02, inconsistency − 0.2)), 1/256, 1)` scaled by
   its variance-based reduction, with the short mean at 0.1, variance at 0.05, inconsistency at 0.08
-  and the reduction at 0.1 per turn. A change beyond the noise is followed within a few turns; a
-  sudden bright change is first held down by the cap.
+  and the reduction at 0.1 per turn. As in AO-11, from two to three standard
+  deviations of the short mean, progressively replace lagging history with
+  the short mean. This keeps the long mean moving even if the blend reduction
+  reaches its minimum as a room goes dark. A sudden bright change is first held down by the cap.
 - **Raised by.** Lighting changes and ray noise.
 - **Stays triggered while.** Not a rejection; far probes follow slower because they take turns less often (G-12).
-- **Source.** Wicked Engine `ddgi_updateCS.hlsl` (`MultiscaleMeanEstimator`), faithful. Code:
+- **Source.** Wicked Engine `ddgi_updateCS.hlsl` (`MultiscaleMeanEstimator`) with SGL's
+  catch-up bound using the fast mean variance from AO-11. Code:
   `src/stages/dynamic_gi/common.wgsl` (`multiscale_mean_estimator`).
-- **Guard.** `the_bounce_carries_light_between_the_walls_damped` (`src/stages/dynamic_gi/tests.rs`), indirectly.
+- **Guard.** `sliding_door` and `demolition_and_rebuild` in `scenario_lighting`,
+  `the_bounce_carries_light_between_the_walls_damped` and `scenario_dynamic_gi_emitters`.
 - **Status.** Rule.
 
 #### G-7 An unobserved texel keeps its history

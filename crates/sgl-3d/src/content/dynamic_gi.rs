@@ -45,6 +45,35 @@ pub struct DynamicGiVolume {
 }
 
 impl DynamicGiVolume {
+    /// Fits a grid to a box in metres about `center`. Each face has room
+    /// for scrolling by half a cell and fading to the next cascade over
+    /// one cell. Keep the half extents and spacing fixed to follow a camera.
+    ///
+    /// Returns none for nonfinite positions, nonpositive or nonfinite sizes,
+    /// or an unrepresentable grid. Installation checks the device's limits.
+    pub fn covering(center: Vec3, half_extent: Vec3, spacing: f32) -> Option<Self> {
+        if !center.is_finite()
+            || !half_extent.is_finite()
+            || half_extent.min_element() <= 0.
+            || !spacing.is_finite()
+            || spacing <= 0.
+        {
+            return None;
+        }
+        let cells = (half_extent.as_dvec3() * (2. / f64::from(spacing))).ceil() + 3.;
+        if cells.max_element() >= f64::from(u32::MAX) {
+            return None;
+        }
+        let volume = Self {
+            origin: (center.as_dvec3() - cells * (0.5 * f64::from(spacing))).as_vec3(),
+            spacing: Vec3::splat(spacing),
+            probes: cells.to_array().map(|n| n as u32 + 1),
+        };
+        let end = volume.end();
+        (volume.valid() && volume.origin.cmplt(center).all() && end.cmpgt(center).all())
+            .then_some(volume)
+    }
+
     /// The lattice's corner opposite `origin`: its last probe's position.
     pub(crate) fn end(&self) -> Vec3 {
         self.origin + self.spacing * (Vec3::from_array(self.probes.map(|n| n as f32)) - 1.)

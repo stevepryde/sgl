@@ -350,7 +350,14 @@ fn multiscale_mean_estimator(y_in:vec3<f32>,data:ptr<function,DdgiVariance>,shor
  var catch_up_blend=clamp(vec3(smoothstep(0.,1.,relative_diff*max(.02,inconsistency-DDGI_INCONSISTENCY_NOISE))),vec3(1./256.),vec3(1.));
  catch_up_blend*=vbbr;
  vbbr=mix(vbbr,variance_based_blend_reduction,.1);
- mean=mix(mean,y,saturate(catch_up_blend));
+ // G-6: as light disappears vbbr shrinks with the short mean, so even
+ // a large change can stall. An EMA of weight a has variance a/(2-a)
+ // times the sample variance. Use AO-11's two-to-three sigma transition
+ // to catch up to the filtered signal, never a single raw ray.
+ let filtered=mix(mean,y,saturate(catch_up_blend));
+ let departure=saturate(relative_diff*sqrt((2.-short_window_blend)/short_window_blend)-2.);
+ let lagging=(filtered-short_mean)*short_diff>vec3(0.);
+ mean=select(filtered,mix(filtered,short_mean,departure),lagging);
  (*data).mean=mean;
  (*data).short_mean=short_mean;
  (*data).vbbr=vbbr;

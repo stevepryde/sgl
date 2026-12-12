@@ -488,7 +488,15 @@ them through unrefracted. A probe captured on an
   volumes of probes the game places, finest first
   (`Scene::set_dynamic_gi_volumes`, `DynamicGiVolume`): a surface takes the
   finest that reaches it and fades to the next over its outermost cells.
-  They are kept up by rays
+  For automatic placement, pass the camera or room centre, the box's half
+  extents in metres and the desired spacing to
+  `DynamicGiVolume::covering(center, half_extent, spacing)`. It reserves space
+  for snapping and fading on all six faces. Keep size and spacing fixed as
+  the camera moves. `None` means invalid dimensions or an unrepresentable
+  grid. Installation can still return `DeviceLimit`. Query
+  `Scene::dynamic_gi_coverage(point)` for the finest enclosing grid index
+  after snapping, or `None` outside. Geometry can still block its light.
+  The probes are kept up by rays
   through the scene (Wicked Engine's DDGI), near probes every frame and far
   ones in turn, within a per-frame budget of rays: coloured bounce light
   from the frame's and the scene's lights, emitters and the sky, shadowed
@@ -517,7 +525,9 @@ them through unrefracted. A probe captured on an
   unobserved texels' light and depth history; fresh depth texels start open, and
   single-sided back faces block sky visibility without darkening active probes'
   radiance.
-  A converged volume pauses until something it sees changes. After an edit,
+  A converged volume pauses until something it sees changes. If the recent
+  mean departs from accumulated lighting beyond ray noise, probes catch
+  up to that recent mean as a room darkens or brightens. After an edit,
   even distant dormant probes get time to detect newly arrived surfaces
   before the volume pauses again. A glowing fixture that a scene light
   stands for keeps its own light out of the probes

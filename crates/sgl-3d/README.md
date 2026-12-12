@@ -58,6 +58,9 @@ per camera image (targets, stages, and screen-space histories), and
    `Scene::set_dynamic_gi_volumes` (finest first). On the Extended tier,
    the default is High. Pass unsnapped origins for camera-following volumes;
    repeated positions keep the same probes even at half-spacing ties.
+   Fit a box with `DynamicGiVolume::covering` and check placement with
+   `Scene::dynamic_gi_coverage`. See the [lighting suite](../../examples/sgl-3d/LIGHTING.md)
+   for scripted game scenes and measurement.
 3. **Compile ahead:** call `Renderer::compile(&device, &queue, &mut scene, &mut views)`
    during loading screens and run returned `CompileJob`s on worker threads
    (native) or immediately per frame (WebGPU async pipeline creation) until

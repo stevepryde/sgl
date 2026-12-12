@@ -1268,6 +1268,7 @@ returns each observed frame's probes, rays, visits, budget stride and what kept 
 awake, numbered by the frames the renderer finished before it, read back without blocking;
 at most 8 readbacks wait, and the next report counts the observed frames skipped past them.
 Off, the stage runs its plain trace program and counts nothing.
+Hardware ray queries expose no software BVH walk and produce no such reports.
 
 ## Shader contract
 

@@ -108,6 +108,15 @@ by hand. With `SGL_SCENARIO_DUMP` naming a directory (for example
 suite names, write their frames as PNG and their metrics as JSON under
 `<dir>/<scenario>/`.
 
+The lighting suite shares deterministic geometry and frame scripts with the
+`lighting` example and WebGPU. Compare linear radiance on known receivers
+against independent CPU ray intersections, including occlusion, before
+tone mapping. Separate light transport, contact occlusion, direct shadows
+and reflections with matched feature controls. Record transitions as well
+as endpoints. Time the same routes without diagnostic readbacks, comparing
+like devices and settings only. A missing optional hardware path is not a
+measurement of that path.
+
 ## Mathematical and signal-processing oracles
 
 Whole-frame visual checks and end-to-end screenshots are brittle: coupled passes
