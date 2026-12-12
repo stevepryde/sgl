@@ -45,13 +45,13 @@ fn trace_numerical_boundaries() {
                 .into(),
         ),
     });
-    let entries: Vec<_> = (0..9)
+    let entries: Vec<_> = (0..=9)
         .map(|binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
             count: None,
             ty: match binding {
-                0..=2 => wgpu::BindingType::Texture {
+                0..=2 | 9 => wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float {
                         filterable: binding == 0,
                     },
@@ -185,6 +185,11 @@ fn trace_numerical_boundaries() {
         wgpu::BindGroupEntry {
             binding: 8,
             resource: wgpu::BindingResource::TextureView(&reprojection),
+        },
+        // One surface per pixel, so the receiver is the level-zero depth.
+        wgpu::BindGroupEntry {
+            binding: 9,
+            resource: wgpu::BindingResource::TextureView(&views[1]),
         },
     ]);
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
