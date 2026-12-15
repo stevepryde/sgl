@@ -30,6 +30,20 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
             "SCENE_HEADER_MOVING_ROOT",
             offset_of!(SourceHeader, moving_root),
         ),
+        ("SCENE_INSTANCE_WORDS", size_of::<InstanceEntry>()),
+        (
+            "SCENE_INSTANCE_INVERSE",
+            offset_of!(InstanceEntry, inverse_world),
+        ),
+        ("SCENE_INSTANCE_MESH", offset_of!(InstanceEntry, mesh_word)),
+        (
+            "SCENE_INSTANCE_BVH_ROOT",
+            offset_of!(InstanceEntry, bvh_root),
+        ),
+        (
+            "SCENE_INSTANCE_GEOMETRY_MAP",
+            offset_of!(InstanceEntry, geometry_map),
+        ),
         ("SCENE_IMAGE_WIDTH", offset_of!(ImageHeader, width)),
         ("SCENE_IMAGE_HEIGHT", offset_of!(ImageHeader, height)),
         ("SCENE_IMAGE_FORMAT", offset_of!(ImageHeader, format)),
@@ -363,14 +377,4 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
             }),
         )
         .collect()
-}
-
-/// An instance's entry, `InstanceEntry`.
-pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 1] {
-    [crate::shading::layout_tests::mirror!(
-        "world_reflections",
-        "SceneRayInstance",
-        InstanceEntry,
-        [inverse_world, mesh_word, bvh_root, geometry_map]
-    )]
 }

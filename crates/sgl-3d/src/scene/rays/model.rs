@@ -1,7 +1,5 @@
-//! A model's words in the ray source, prepared without the source
-//! (`prepare_model`): its mesh records, section tables, packed
-//! vertices, indices and optional portable BVH, addressed from zero, which
-//! `SceneRays::place_model` places and rebases.
+//! Off-thread preparation of a model's shared geometry and optional
+//! portable BVH. `SceneRays::place_model` rebases them independently.
 use super::{RayMeshWords, RayModel, VERTEX_WORDS, bvh, words};
 use crate::asset::Vertex;
 use crate::counters::{BuildStep, step};
@@ -27,8 +25,8 @@ pub(crate) struct RayMesh<'a> {
 pub(crate) struct PreparedRayModel {
     words: Vec<u32>,
     meshes: usize,
-    /// Where its BVH starts in `words`, and its built root/interior-word count.
-    bvh: usize,
+    /// Portable acceleration words, addressed independently from zero.
+    pub(super) bvh: Vec<u32>,
     built_bvh: bvh::BuiltBvh,
     /// Where each mesh's vertices and indices lie in `words`.
     mesh_words: Vec<RayMeshWords>,
@@ -37,7 +35,7 @@ pub(crate) struct PreparedRayModel {
 /// `meshes`' words, addressed from zero, which `SceneRays::place_model`
 /// places: its mesh records and section tables, each mesh's packed
 /// vertices (`shading::packed_vertex`) aligned to `VERTEX_WORDS`, indices,
-/// optional shader data and second UV stream, then the portable BVH if
+/// optional shader data and second UV stream, plus a separate portable BVH if
 /// requested. The geometry has already been validated: indices name
 /// vertices, positions and UVs are finite and normals are finite and nonzero.
 /// Shared raster/ray geometry stays in one source, as NVIDIA recommends
@@ -45,7 +43,7 @@ pub(crate) struct PreparedRayModel {
 pub(crate) fn prepare_model(meshes: &[RayMesh<'_>], build_bvh: bool) -> PreparedRayModel {
     let table_word = meshes.len() * MESH_WORDS;
     let vertex_block = |word: usize| word.next_multiple_of(VERTEX_WORDS as usize);
-    let (mut words, mesh_words, len) = step(BuildStep::Pack, || {
+    let (words, mesh_words, len) = step(BuildStep::Pack, || {
         let sections: Vec<Vec<SectionRecord>> = meshes
             .iter()
             .map(|mesh| {
@@ -127,21 +125,14 @@ pub(crate) fn prepare_model(meshes: &[RayMesh<'_>], build_bvh: bool) -> Prepared
         (words, mesh_words, len)
     });
     debug_assert_eq!(words.len(), len, "a model's geometry fills its words");
-    // Align the BVH start to 16 words (64 bytes = one GPU cache line) so every
-    // interior node stays inside one cache line once placed at a 16-word base.
-    let (bvh, built) = if build_bvh {
-        words.resize(words.len().next_multiple_of(bvh::NODE_WORDS), 0);
-        let bvh = words.len();
-        let built = step(BuildStep::RayBvh, || bvh::append(meshes, &mut words, 0));
-        (bvh, built)
+    let mut bvh = Vec::new();
+    let built = if build_bvh {
+        step(BuildStep::RayBvh, || bvh::append(meshes, &mut bvh, 0))
     } else {
-        (
-            words.len(),
-            bvh::BuiltBvh {
-                root: None,
-                interior_words: 0,
-            },
-        )
+        bvh::BuiltBvh {
+            root: None,
+            interior_words: 0,
+        }
     };
     PreparedRayModel {
         words,
@@ -196,25 +187,22 @@ impl PreparedRayModel {
         &self.words
     }
 
-    /// Its words' length.
-    pub(super) fn len(&self) -> usize {
-        self.words.len()
-    }
-
-    /// Readies its words to write at `base`: names each mesh's material
-    /// record (`materials`, in mesh order) and adds `base` to every word
-    /// that addresses the source. Returns what rays read of it and where
-    /// each mesh's vertices and indices lie.
-    pub(super) fn rebase(&mut self, base: u32, materials: &[u32]) -> (RayModel, Vec<RayMeshWords>) {
+    /// Rebase shared mesh records and portable links in their own bindings.
+    pub(super) fn rebase(
+        &mut self,
+        ranges: &super::ModelRanges,
+        materials: &[u32],
+    ) -> (RayModel, Vec<RayMeshWords>) {
+        let base = ranges.geometry.start;
         rebase_records(&mut self.words[..self.meshes * MESH_WORDS], base, materials);
         bvh::rebase(
-            &mut self.words[self.bvh..self.bvh + self.built_bvh.interior_words],
-            base,
+            &mut self.bvh[..self.built_bvh.interior_words],
+            ranges.bvh.start,
         );
         let ray = RayModel {
             mesh_word: base,
             geometry_table: 0,
-            bvh_root: self.built_bvh.rebased_root(base),
+            bvh_root: self.built_bvh.rebased_root(ranges.bvh.start),
         };
         let meshes = self
             .mesh_words

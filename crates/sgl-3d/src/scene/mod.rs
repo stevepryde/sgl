@@ -220,10 +220,9 @@ impl Scene {
         let instances = Box::new(instances::Instances::new(device));
         let rays = rays::SceneRays::with_ray_data(device, options.ray_data);
         let ray_instances = Box::new(rays::instances::RayInstances::with_ray_data(
-            device,
             options.ray_data,
         ));
-        let bound = Self::buffers(&instances, &rays, &ray_instances);
+        let bound = Self::buffers(&instances, &rays);
         Self {
             ray_data: options.ray_data,
             shaders: shaders::Shaders::default(),
@@ -286,22 +285,18 @@ impl Scene {
         self.deformation_edits = self.deformation_edits.wrapping_add(1);
     }
 
-    fn buffers(
-        instances: &instances::Instances,
-        rays: &rays::SceneRays,
-        ray_instances: &rays::instances::RayInstances,
-    ) -> [wgpu::Buffer; 4] {
+    fn buffers(instances: &instances::Instances, rays: &rays::SceneRays) -> [wgpu::Buffer; 4] {
         [
             instances.objects.buffer().clone(),
             rays.source().clone(),
-            ray_instances.buffer().clone(),
+            rays.instance_buffer().clone(),
             instances.objects.shader_data().clone(),
         ]
     }
 
     /// Rebuilds group 1 after content growth replaced a buffer it binds.
     fn refresh_scene_group(&mut self, device: &wgpu::Device) {
-        let buffers = Self::buffers(&self.instances, &self.rays, &self.ray_instances);
+        let buffers = Self::buffers(&self.instances, &self.rays);
         if buffers != self.bound {
             self.scene_group = scene_group(device, &self.scene_layout, &buffers);
             self.bound = buffers;
@@ -664,12 +659,13 @@ impl Scene {
 #[cfg(any(test, feature = "diagnostics"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SceneResources {
-    /// The ray source buffer's bytes, the bytes up to the last word content
-    /// holds, and the bytes content holds.
+    /// Geometry, materials and BVHs across both ray buffers, excluding the
+    /// separately reported instance entries. Allocated, used through the
+    /// last occupied word and live bytes.
     pub ray_source: u64,
     pub ray_source_used: u64,
     pub ray_source_live: u64,
-    /// The object records', instance entries' and light records' buffers.
+    /// Bytes reserved for object records, instance entries and light records.
     pub object_records: u64,
     pub instance_entries: u64,
     pub light_records: u64,
@@ -700,6 +696,7 @@ impl Scene {
     /// The GPU memory the scene's content holds.
     pub fn diagnostic_resources(&self) -> SceneResources {
         let (ray_source_used, ray_source_live) = self.rays.words_in_use();
+        let instance_entries = self.ray_instances.entry_bytes();
         let [geometry, geometry_live, geometry_buffers] = self.geometry.sizes();
         let (blases, blas_triangles) = self
             .acceleration
@@ -707,11 +704,11 @@ impl Scene {
             .map_or((0, 0), |acceleration| acceleration.held());
         let [draw_candidates, draw_sets, level_chains] = self.candidates.bytes();
         SceneResources {
-            ray_source: self.rays.source().size(),
-            ray_source_used: ray_source_used * 4,
-            ray_source_live: ray_source_live * 4,
+            ray_source: self.rays.allocated_bytes() - instance_entries,
+            ray_source_used: ray_source_used * 4 - instance_entries,
+            ray_source_live: ray_source_live * 4 - instance_entries,
             object_records: self.instances.objects.buffer().size(),
-            instance_entries: self.ray_instances.buffer().size(),
+            instance_entries,
             light_records: self.lights.buffer().size(),
             geometry,
             geometry_live,

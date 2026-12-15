@@ -1,11 +1,10 @@
 // The scene source's layout: a header, then the ranges content owns
 // (scene::rays): each image's levels, each material's record, each model's
 // consecutive mesh records, each mesh's section table, packed vertices
-// (packed_vertex.wgsl) and indices, and
-// its BVH (`scene_rays_portable.wgsl`), a deforming model's influences and morph
+// (packed_vertex.wgsl) and indices, a deforming model's influences and morph
 // targets, a deforming instance's joint matrices, morph weights and
-// deformed vertices (deformation.wgsl), and the static and moving instance
-// BVHs (scene::rays::instances). Every address is a word of the source.
+// deformed vertices (deformation.wgsl). The BVH roots alone address
+// scene_instances, where both levels of the portable hierarchy live.
 // Word 0 starts no record, so a zero image or BVH root word means none.
 // The header's words: the enabled material visibility groups and the
 // instance BVHs' roots.

@@ -18,7 +18,7 @@
 //! write a cluster rather than one each, and no command encoder or
 //! submission of their own (AR-14). The BVHs are
 //! built on the CPU with the model BVHs' builder and node record (`bvh`),
-//! each into its own range of the source, kept until it outgrows it: the
+//! each into a range beside the entries, kept until it outgrows it: the
 //! moving one on every traced frame and the static one on the first traced
 //! frame after a static edit or a change of the static instances it covers
 //! (a model's ray class, a pending BLAS built, an instance left out, the
@@ -101,7 +101,7 @@ pub(crate) fn bounded(index: usize, bounds: [Vec3; 2], pose: Mat4) -> Bounded {
     )
 }
 
-/// One instance BVH: its range of the source and its root, zero when it
+/// One instance BVH: its range beside the entries and its root, zero when it
 /// bounds nothing.
 #[derive(Default)]
 struct InstanceBvh {
@@ -125,13 +125,8 @@ impl InstanceBvh {
             return Ok(false);
         }
         let capacity = instances.max(self.capacity * 2);
-        let range = rays.allocate_aligned(
-            device,
-            queue,
-            bvh::words::<InstanceLeaf>(capacity),
-            bvh::NODE_WORDS as u32,
-        )?;
-        rays.free(std::mem::replace(&mut self.range, range));
+        let range = rays.allocate_bvh(device, queue, bvh::words::<InstanceLeaf>(capacity))?;
+        rays.free_bvh(std::mem::replace(&mut self.range, range));
         self.capacity = capacity;
         self.root = 0;
         Ok(true)
@@ -157,15 +152,15 @@ impl InstanceBvh {
         );
         self.root = built.rebased_root(0);
         debug_assert!(words.len() <= self.range.len(), "a BVH fits its range");
-        rays.write(queue, self.range.start, words);
+        rays.write_bvh(queue, self.range.start, words);
     }
 }
 
 pub(crate) struct RayInstances {
     ray_data: crate::scene::RayData,
     /// Group 1's entries, at their instances' indices.
-    buffer: wgpu::Buffer,
-    /// The entries as last set, which `buffer` mirrors once uploaded.
+    range: Range<u32>,
+    /// The entries as last set, mirrored in `range` once uploaded.
     entries: Vec<InstanceEntry>,
     /// Whether each entry was set since the last upload.
     dirty: Vec<bool>,
@@ -187,11 +182,11 @@ pub(crate) struct RayInstances {
 }
 
 impl RayInstances {
-    /// No entries, room for one binding stand-in, and empty BVHs.
-    pub fn with_ray_data(device: &wgpu::Device, ray_data: crate::scene::RayData) -> Self {
+    /// No entries and empty BVHs.
+    pub fn with_ray_data(ray_data: crate::scene::RayData) -> Self {
         Self {
             ray_data,
-            buffer: entry_buffer(device, 1),
+            range: 0..0,
             entries: Vec::new(),
             dirty: Vec::new(),
             written: Vec::new(),
@@ -205,20 +200,18 @@ impl RayInstances {
         }
     }
 
-    /// Group 1's entry buffer.
-    pub fn buffer(&self) -> &wgpu::Buffer {
-        &self.buffer
-    }
-
-    /// The entries the entry buffer holds, which the hardware path's TLAS
-    /// grows with.
+    /// The TLAS grows with the entries, independently of BVH allocations.
     pub fn capacity(&self) -> usize {
-        (self.buffer.size() / std::mem::size_of::<InstanceEntry>() as u64) as usize
+        self.range.len() / super::words::<InstanceEntry>()
     }
 
-    /// Room for entries below index `count`, and for `kind`'s BVH over
-    /// `instances` of it in `rays`' source. A grown entry buffer replaces
-    /// the one group 1 binds, and every entry is uploaded to it again.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub fn entry_bytes(&self) -> u64 {
+        self.range.len() as u64 * 4
+    }
+
+    /// Reserve slot-indexed entries and enough space for a full portable
+    /// walk, even while the TLAS covers every instance.
     pub fn reserve(
         &mut self,
         device: &wgpu::Device,
@@ -231,18 +224,15 @@ impl RayInstances {
         if self.ray_data == crate::scene::RayData::Disabled {
             return Ok(());
         }
-        let stride = std::mem::size_of::<InstanceEntry>() as u64;
-        let capacity = self.buffer.size() / stride;
-        if count as u64 > capacity {
-            let limits = device.limits();
-            let limit = limits
-                .max_storage_buffer_binding_size
-                .min(limits.max_buffer_size)
-                / stride;
-            if count as u64 > limit {
-                return Err(SceneError::DeviceLimit);
-            }
-            self.buffer = entry_buffer(device, (count as u64).max(capacity * 2).min(limit));
+        if count > self.capacity() {
+            let store = rays.instances.as_mut().expect("enabled ray data");
+            let capacity = count.max(self.capacity() * 2);
+            let words = capacity
+                .checked_mul(super::words::<InstanceEntry>())
+                .ok_or(SceneError::DeviceLimit)?;
+            let range = store.allocate(device, queue, words, 4)?;
+            store.write(queue, 0, &[range.start]);
+            store.free(std::mem::replace(&mut self.range, range));
             for index in 0..self.entries.len() {
                 self.mark(index);
             }
@@ -331,7 +321,7 @@ impl RayInstances {
         if self.ray_data == crate::scene::RayData::Disabled {
             return;
         }
-        self.upload_entries(queue);
+        self.upload_entries(queue, rays);
         if let Some(statics) = statics {
             step(BuildStep::StaticInstanceBvh, || {
                 self.statics.build(
@@ -359,7 +349,7 @@ impl RayInstances {
     /// each run of them in index order, from the CPU copy, a run going on
     /// over fewer than `UPLOAD_GAP` unchanged entries, which it writes as
     /// they are.
-    fn upload_entries(&mut self, queue: &wgpu::Queue) {
+    fn upload_entries(&mut self, queue: &wgpu::Queue, rays: &SceneRays) {
         if self.written.is_empty() {
             return;
         }
@@ -375,23 +365,11 @@ impl RayInstances {
             let (first, last) = (run[0] as usize, run[run.len() - 1] as usize);
             crate::counters::write_buffer(
                 queue,
-                &self.buffer,
-                first as u64 * stride,
+                rays.instance_buffer(),
+                u64::from(self.range.start) * 4 + first as u64 * stride,
                 bytemuck::cast_slice(&self.entries[first..=last]),
             );
         }
         self.written.clear();
     }
-}
-
-fn entry_buffer(device: &wgpu::Device, capacity: u64) -> wgpu::Buffer {
-    crate::counters::buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some("scene ray instance entries"),
-            size: capacity * std::mem::size_of::<InstanceEntry>() as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
-    )
 }

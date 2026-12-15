@@ -49,16 +49,20 @@ its sampler are visible to fragment stages only. A view that renders into one of
 a neutral stand-in for it; ray hits bind the lit layout with their light and decal lists,
 the local-light atlas's static layers and, as probe captures do, the installed probes; the
 dynamic GI probe rays' hits bind it with the volume's lists. Group 1: the object records,
-one storage buffer bound whole that geometry passes read, the geometry buffers ray queries
-read, and the instances' shader data, which only a game's shader's vertex stage sees
-(`shader_inputs_bound.wgsl`), so a vertex stage binds 5 storage buffers at most (with a
-GPU-built cascade's positions slab) and a fragment stage still 8. Group 2: material. Group
+the shared geometry and materials, the ray instance buffer for fragment and compute queries, and
+the instances' shader data, which only a game's shader's vertex stage sees
+(`shader_inputs_bound.wgsl`). A vertex stage binds at most four storage buffers
+(with a GPU-built cascade's positions slab). Group 2: material. Group
 3: the stage's own, or a group the scene lends (a GPU-built cascade's casters: their set's
 positions slab's, which `scene::geometry` builds over `shading::bind::caster_positions` ).
 Ports, full-screen passes, the deform stage and the cull stage lay out their own. Four
 groups is the limit. Unlit group 0's backdrop binding holds the environment's panorama or,
-with `FRAME_BACKDROP_SKY` , the view's sky-view table. Lit group 0 and group 1 bind 8
-storage buffers to a fragment stage, wgpu's default limit and S3D-1's floor:
+with `FRAME_BACKDROP_SKY` , the view's sky-view table. On both tiers, lit group 0 binds five storage buffers.
+Group 1 adds three for both lit fragments and the dynamic GI, world
+reflection and traced shadow compute passes. The total is eight, wgpu's
+default limit and S3D-1's floor. The TLAS counts separately. A dedicated ninth
+buffer for the portable walk would exceed that floor. Both levels of the
+portable BVH share the ray instance buffer.
 `graphics_device::limits` requests the adapter's `max_storage_buffers_per_shader_stage` ,
 and the change that adds another states the floor it needs in S3D-1 or folds two buffers
 into one (the probe collection holds its world grid; the decals' indices share the clusters'
@@ -802,9 +806,15 @@ is prepared, by the binned surface area heuristic (Wald 2007), a node of four or
 leaf as Embree's Triangle4 builder makes one (Godot b130438's bundled Embree; practice), and
 the instance BVHs, rebuilt on the render thread, by an equal-counts median split; a leaf
 names at most four records (`SCENE_BVH_LEAF_PRIMITIVES`). Each interior node occupies
-16 words aligned to 16 words. A model with ray data therefore starts on a 112-word
-boundary to preserve both node and seven-word vertex alignment. Without ray data only
-vertex alignment is required. Each interior node stores quantized bounds and references
+16 words aligned to 16 words. Group 1 binding 1 (`scene_source`) keeps
+seven-word vertex alignment. Binding 2 (`scene_instances`) has its own
+allocator and device binding limit. Word zero names the start of the
+slot-indexed instance entries. Other ranges hold model and instance BVHs,
+whose absolute word addresses reserve bit 31 for the leaf tag and zero for
+an empty root. Only the portable and hybrid walks read those ranges.
+The two roots in the source header and the model root in each entry
+address binding 2. Mesh and hardware geometry tables stay in binding 1.
+Each interior node stores quantized bounds and references
 for up to four children and an escape link past its interior subtree. Leaves follow
 the interior nodes and store the record count before the records (`scene::rays::bvh`). The walk
 tests a box by the ray's reciprocal direction, made once a walk, as Wicked Engine's software
@@ -841,7 +851,7 @@ directional light also passing a material that casts no directional shadow
 lights and `SCENE_SIDES_DIRECTIONAL_BOTH` toward a directional light ([Ray-traced
 shadows](../sgl3d-architecture.md#designs-that-span-stages)); the side policy is given beside the receiver. The
 scene builds both BVHs on the CPU with the model BVHs' builder and node record, into ranges
-of the source whose roots the header names, each kept by its BVH and reallocated only when
+of the ray instance buffer whose roots the source header names, each kept by its BVH and reallocated only when
 it outgrows it: the moving BVH on every traced frame and the static one on the first traced
 frame after a static edit or a change of the static instances it covers ([Portable
 coverage](../sgl3d-architecture.md#designs-that-span-stages)), rebuilt rather than refitted, as Bevy and Wicked

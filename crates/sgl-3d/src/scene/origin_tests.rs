@@ -249,7 +249,7 @@ fn a_move_holds_what_the_game_would_give_in_the_new_frame() {
             scene.decals.buffer(),
             &scene.transient.fog_volumes,
             &scene.specular_probes().unwrap().metadata,
-            scene.ray_instances.buffer(),
+            scene.rays.instance_buffer(),
         ]
         .map(|buffer| test_support::storage_words(&device, &queue, buffer))
     };
@@ -259,7 +259,7 @@ fn a_move_holds_what_the_game_would_give_in_the_new_frame() {
         "decals",
         "fog volumes",
         "probes and their grid",
-        "ray entries",
+        "ray entries and BVHs",
     ];
     for ((label, moved), given) in labels.iter().zip(storage(&moved)).zip(storage(&given)) {
         assert_eq!(moved, given, "{label}");
@@ -272,7 +272,7 @@ fn a_move_holds_what_the_game_would_give_in_the_new_frame() {
         ]
         .map(|buffer| test_support::read_words(&device, &queue, buffer))
     };
-    let labels = ["the ray source and its instance BVHs", "glow", "heat"];
+    let labels = ["the ray source", "glow", "heat"];
     for ((label, moved), given) in labels.iter().zip(copied(&moved)).zip(copied(&given)) {
         assert_eq!(moved, given, "{label}");
     }
@@ -561,7 +561,7 @@ fn an_overflowing_move_fails_and_changes_nothing() {
             scene.decals.buffer(),
             &scene.transient.fog_volumes,
             &scene.specular_probes().unwrap().metadata,
-            scene.ray_instances.buffer(),
+            scene.rays.instance_buffer(),
         ]
         .map(|buffer| test_support::storage_words(&device, &queue, buffer));
         let copied = [&scene.transient.glow, &scene.transient.heat]

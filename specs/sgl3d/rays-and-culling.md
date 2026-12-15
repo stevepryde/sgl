@@ -282,8 +282,15 @@ allocator's slices (`scene/blas.rs` 55–102, 144–171) and Wicked one per
 mesh LOD (`wiScene_Components.cpp` 1372–1421). `first_vertex` counts
 whole strides, so a mesh's vertex block and a model's range start at a
 seven-word boundary ([Prepared geometry](scene-content.md); `scene::ranges`
-allocates aligned), which moves the portable path's words and nothing
-else. Flags `PREFER_FAST_TRACE | ALLOW_COMPACTION`, Bevy's (161–162): a
+allocates aligned). Neither level of the portable BVH occupies any of the
+4 GiB index-offset space. Ray-enabled scenes retain each rigid model's
+prepared BVH on the GPU and reserve instance BVH space as instances are
+added. Exceeding either binding limit returns a device-limit error before
+replacing live content. No CPU copy or restoration upload is needed for ramp-in,
+capacity eviction, a material edit, candidate fallback or turning hardware
+tracing off. The scene updates both instance trees for the required
+coverage before tracing, even after a frame with a complete TLAS.
+Flags `PREFER_FAST_TRACE | ALLOW_COMPACTION`, Bevy's (161–162): a
 game changes a rigid model's geometry by replacement, never by refit. A
 deforming instance owns a BLAS of its own over its deformed positions
 (`DEFORMED_POSITION_WORDS`, a 12-byte stride, its range, which its

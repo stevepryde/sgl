@@ -371,10 +371,9 @@ pub(crate) fn scene(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     layout(device, "scene objects and rays", &scene_entries())
 }
 
-/// Geometry passes read the group 1 object records. Ray queries and hits
-/// also run in compute and read the ray buffers and each hit's pose and
-/// flags from the object records. Only the vertex stage reads per-instance
-/// shader data, keeping the fragment stage within S3D-1's storage buffer limit.
+/// Geometry and ray queries share object records and the scene source.
+/// Only fragment and compute queries need the ray entries and portable
+/// BVHs. Vertex-only shader data keeps lit fragments at S3D-1's limit.
 pub(crate) fn scene_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
     let storage = |binding, visibility| wgpu::BindGroupLayoutEntry {
         binding,
@@ -390,7 +389,10 @@ pub(crate) fn scene_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
     [
         storage(group1::OBJECTS, rays),
         storage(group1::SCENE_SOURCE, rays),
-        storage(group1::SCENE_INSTANCES, rays),
+        storage(
+            group1::SCENE_INSTANCES,
+            wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+        ),
         storage(group1::OBJECT_SHADER_DATA, wgpu::ShaderStages::VERTEX),
     ]
 }

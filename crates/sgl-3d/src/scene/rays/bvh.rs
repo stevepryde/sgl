@@ -9,9 +9,9 @@
 //! subtree so a GPU walk whose fixed stack fills on an arbitrarily deep tree
 //! falls back to an exact escape walk without losing a hit. Each primitive
 //! occurs in exactly one leaf, whose first word is its primitive count
-//! followed by its records. Addresses in the source are absolute: a model's
+//! followed by its records. Addresses in the ray instance buffer are absolute: a model's
 //! BVH is built from zero when prepared and rebased where it is placed
-//! (`rebase`). One builder and node record serve both levels of the source: a
+//! (`rebase`). One builder and node record serve both levels: a
 //! model's BVH, whose leaf records name its triangles, and the instance BVHs
 //! (`instances`), whose leaf records name instance entries.
 //!
@@ -270,8 +270,8 @@ fn split_surface_area<T>(primitives: &mut [Primitive<T>], bounds: &Bounds) -> Op
 }
 
 /// Adds `by` to every word of the interior nodes in `interior_words` that
-/// addresses the source: each active `children[i]` and `escape`. Unused child
-/// slots (`0`) remain `0`. Because `LEAF_BIT` sits in bit 31 and source
+/// addresses the ray instance buffer: each active `children[i]` and `escape`. Unused child
+/// slots (`0`) remain `0`. Because `LEAF_BIT` sits in bit 31 and BVH
 /// addresses fit below it, adding `by` preserves the leaf tag on leaf child
 /// references as well.
 pub(super) fn rebase(interior_words: &mut [u32], by: u32) {
@@ -287,7 +287,7 @@ pub(super) fn rebase(interior_words: &mut [u32], by: u32) {
     }
 }
 
-/// A leaf triangle's inline record in the source: precomputed `(v0, e1, e2)`
+/// A leaf triangle's inline record in the ray instance buffer: precomputed `(v0, e1, e2)`
 /// in model space plus its `(mesh, triangle)` identity (11 words = 44 bytes).
 /// Storing positions inline eliminates dependent `mesh -> indices -> PackedVertex`
 /// pointer chases during software BVH traversal.
@@ -331,7 +331,7 @@ impl<T> Primitive<T> {
 }
 
 /// Appends the QBVH4 of `meshes`' triangles to `words` by the surface area
-/// heuristic, whose first word is stored at source word `base`, and returns
+/// heuristic, whose first word is stored at BVH word `base`, and returns
 /// its root reference and interior-node word count (zero when there are no
 /// triangles). The scene validated the geometry: indices name vertices and
 /// positions are finite.
@@ -380,7 +380,7 @@ pub(super) fn append(meshes: &[RayMesh<'_>], words: &mut Vec<u32>, base: u32) ->
 
 /// Appends the QBVH4 of `primitives`, split as `split` says, to `words`,
 /// reusing `leaf_scratch` for leaf records before appending them after the
-/// interior nodes (AR-14). `words`'s first word is stored at source word
+/// interior nodes (AR-14). `words`'s first word is stored at BVH word
 /// `base`. Returns the root reference (`None` when empty) and the
 /// interior-node word count. Their bounds are finite.
 pub(super) fn append_primitives<T: bytemuck::Pod>(

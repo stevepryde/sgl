@@ -1,27 +1,28 @@
 //! The ray source: the scene's geometry and materials for shader ray queries,
 //! through portable BVHs that need no hardware ray-tracing features. Each
 //! texture, material and model owns ranges of the source buffer (its level
-//! 0; its record; its mesh records, section tables, vertices, indices and
-//! BVH (`model`); a deforming
-//! model's influences and morph targets), and each deforming instance its
+//! 0; its record; its mesh records, section tables, vertices and indices
+//! (`model`); a deforming model's influences and morph targets), and each
+//! deforming instance its
 //! joint matrices, morph weights and deformed vertices
 //! (`scene::deformation`), written when it is added or replaced and freed
 //! for reuse when it is removed; the buffer grows when they do not fit.
 //! Pulled raster passes read vertices from it too, so it is always current,
 //! and shadow casters read a deforming instance's positions from it as a
-//! vertex buffer. Above the model BVHs, the instances' entries and the
+//! vertex buffer. A second binding holds both BVH levels and ray entries.
+//! Above the model BVHs, the instances' entries and the
 //! instance BVHs built over them are `instances`'; the hardware path's
 //! acceleration structures, built over the same geometry and entries where
 //! the device traces rays in hardware, are `acceleration`'s.
 use std::ops::Range;
 
-use super::ranges::Ranges;
 use super::{RayData, SceneError};
 use crate::asset::{CompressedFormat, Image};
 use crate::shading::bind::group2::MAP_BINDINGS;
 use crate::shading::map_uvs::{MapUv, MapUvs};
 use crate::shading::material::MaterialUniform;
 use crate::shading::packed_vertex::PackedVertex;
+use storage::Storage;
 
 pub(crate) mod acceleration;
 mod bvh;
@@ -31,8 +32,9 @@ pub(crate) mod instances;
 #[cfg(test)]
 mod layout;
 mod model;
+mod storage;
 #[cfg(test)]
-pub(crate) use layout::{constants, mirrors};
+pub(crate) use layout::constants;
 pub(crate) use model::{PreparedRayModel, RayMesh, paired, prepare_model};
 #[cfg(test)]
 mod query;
@@ -52,12 +54,18 @@ pub(crate) struct RayModel {
     pub geometry_table: u32,
 }
 
-/// A model's words in the source: what rays read, its range, and where each
+/// A model's words in the two bindings: what rays read, its ranges and where each
 /// mesh's vertices and indices lie.
 pub(crate) struct RayModelWords {
     pub ray: RayModel,
-    pub range: Range<u32>,
+    pub ranges: ModelRanges,
     pub meshes: Vec<RayMeshWords>,
+}
+
+/// Both placements move and are released together, including on rollback.
+pub(crate) struct ModelRanges {
+    geometry: Range<u32>,
+    bvh: Range<u32>,
 }
 
 /// Where a mesh's packed vertices and its indices lie in the source, which a
@@ -239,10 +247,9 @@ fn words<T>() -> usize {
 
 pub(crate) struct SceneRays {
     ray_data: RayData,
-    source: wgpu::Buffer,
-    words: Ranges,
-    /// The largest source the device binds, in words.
-    word_limit: u64,
+    source: Storage,
+    /// Binding 2. Word zero locates the slot-indexed instance entries.
+    instances: Option<Storage>,
     visibility_mask: u32,
 }
 
@@ -263,15 +270,33 @@ impl SceneRays {
     /// A shared source holding only its header, with immutable ray capability.
     pub fn with_ray_data(device: &wgpu::Device, ray_data: RayData) -> Self {
         let limits = device.limits();
-        let header = words::<SourceHeader>();
+        let limit = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+            / 4;
+        let mut usage = wgpu::BufferUsages::VERTEX;
+        if ray_data == RayData::Enabled && acceleration::supported(device) {
+            usage |= wgpu::BufferUsages::BLAS_INPUT;
+        }
         Self {
             ray_data,
-            source: source_buffer(device, header as u64, ray_data),
-            words: Ranges::new(header as u32),
-            word_limit: limits
-                .max_storage_buffer_binding_size
-                .min(limits.max_buffer_size)
-                / 4,
+            source: Storage::new(
+                device,
+                "scene geometry and materials",
+                words::<SourceHeader>() as u32,
+                usage,
+                limit,
+            ),
+            instances: (ray_data == RayData::Enabled).then(|| {
+                Storage::new(
+                    device,
+                    "scene ray entries and portable BVHs",
+                    1,
+                    wgpu::BufferUsages::empty(),
+                    // Leaf addresses carry the tag in bit 31.
+                    limit.min(u64::from(bvh::LEAF_BIT)),
+                )
+            }),
             visibility_mask: 0,
         }
     }
@@ -282,7 +307,37 @@ impl SceneRays {
 
     /// The source buffer, which group 1 binds and the deform stage writes.
     pub fn source(&self) -> &wgpu::Buffer {
-        &self.source
+        &self.source.buffer
+    }
+
+    /// A disabled scene binds its existing source as the unused stand-in.
+    pub fn instance_buffer(&self) -> &wgpu::Buffer {
+        self.instances
+            .as_ref()
+            .map_or(self.source(), |store| &store.buffer)
+    }
+
+    fn allocate_bvh(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        len: usize,
+    ) -> Result<Range<u32>, SceneError> {
+        if len == 0 {
+            return Ok(0..0);
+        }
+        self.instances.as_mut().expect("enabled ray data").allocate(
+            device,
+            queue,
+            len,
+            bvh::NODE_WORDS as u32,
+        )
+    }
+
+    fn write_bvh(&self, queue: &wgpu::Queue, word: u32, values: &[u32]) {
+        if let Some(store) = &self.instances {
+            store.write(queue, word, values);
+        }
     }
 
     /// `len` words, growing the source to hold them. Content already written
@@ -304,59 +359,37 @@ impl SceneRays {
         len: usize,
         align: u32,
     ) -> Result<Range<u32>, SceneError> {
-        let len = u32::try_from(len).map_err(|_| SceneError::DeviceLimit)?;
-        let range = self
-            .words
-            .allocate_aligned(len, align)
-            .ok_or(SceneError::DeviceLimit)?;
-        let needed = u64::from(self.words.end());
-        if needed > self.word_limit {
-            self.words.free(range);
-            return Err(SceneError::DeviceLimit);
-        }
-        let capacity = self.source.size() / 4;
-        if needed > capacity {
-            crate::counters::ray_source_growth();
-            let grown = source_buffer(
-                device,
-                needed.max(capacity * 2).min(self.word_limit),
-                self.ray_data,
-            );
-            // Through the queue, never a frame's encoder: an abandoned frame
-            // loses no content.
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("grow scene ray source"),
-            });
-            encoder.copy_buffer_to_buffer(&self.source, 0, &grown, 0, self.source.size());
-            queue.submit([encoder.finish()]);
-            self.source = grown;
-        }
-        Ok(range)
+        self.source.allocate(device, queue, len, align)
     }
 
-    /// The words up to the last one content holds, and the words content
-    /// holds.
+    /// End and live words across both bindings, including instance entries.
     #[cfg(any(test, feature = "diagnostics"))]
     pub fn words_in_use(&self) -> (u64, u64) {
-        let end = u64::from(self.words.end());
-        (end, end - self.words.free_units())
+        let (end, live) = self.source.words_in_use();
+        let (extra, held) = self
+            .instances
+            .as_ref()
+            .map_or((0, 0), Storage::words_in_use);
+        (end + extra, live + held)
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub fn allocated_bytes(&self) -> u64 {
+        self.source().size()
+            + self
+                .instances
+                .as_ref()
+                .map_or(0, |store| store.buffer.size())
     }
 
     /// Frees words for reuse.
     pub fn free(&mut self, range: Range<u32>) {
-        self.words.free(range);
+        self.source.free(range);
     }
 
     /// Writes `values` at `word`.
     pub fn write(&self, queue: &wgpu::Queue, word: u32, values: &[u32]) {
-        if !values.is_empty() {
-            crate::counters::write_buffer(
-                queue,
-                &self.source,
-                u64::from(word) * 4,
-                bytemuck::cast_slice(values),
-            );
-        }
+        self.source.write(queue, word, values);
     }
 
     /// An image's record, its level 0 and its chains for `uses`
@@ -612,7 +645,7 @@ impl SceneRays {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: padded.as_ref().unwrap_or(&self.source),
+                buffer: padded.as_ref().unwrap_or(self.source()),
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: if padded.is_some() { 0 } else { start },
                     bytes_per_row: Some(pitch),
@@ -630,7 +663,7 @@ impl SceneRays {
                 encoder.copy_buffer_to_buffer(
                     &padded,
                     y * u64::from(pitch),
-                    &self.source,
+                    self.source(),
                     start + y * u64::from(row),
                     u64::from(row),
                 );
@@ -713,11 +746,8 @@ impl SceneRays {
         self.write(queue, word + field as u32, &[flags]);
     }
 
-    /// Places prepared `model`: allocates its range at a multiple of
-    /// `VERTEX_WORDS`, so its vertex blocks keep theirs, names each mesh's
-    /// material record (`materials`, in mesh order) and adds the range's
-    /// start to every word that addresses the source, so its words are
-    /// ready to write at the range's start.
+    /// Place geometry and portable acceleration independently. Rebase each
+    /// only after both ranges fit and name the mesh materials in order.
     pub fn place_model(
         &mut self,
         device: &wgpu::Device,
@@ -725,34 +755,68 @@ impl SceneRays {
         model: &mut PreparedRayModel,
         materials: &[u32],
     ) -> Result<RayModelWords, SceneError> {
-        // Seven-word BLAS vertex strides and sixteen-word BVH nodes are
-        // coprime, so only a multiple of both keeps both aligned.
-        let align = match self.ray_data {
-            RayData::Enabled => VERTEX_WORDS * bvh::NODE_WORDS as u32,
-            RayData::Disabled => VERTEX_WORDS,
-        };
         // Material edits can introduce gaps in any multi-mesh model. Reserve
         // the table after its prepared words, keeping all geometry aligned.
         let table = if materials.len() > 1
-            && self.source.usage().contains(wgpu::BufferUsages::BLAS_INPUT)
+            && self
+                .source()
+                .usage()
+                .contains(wgpu::BufferUsages::BLAS_INPUT)
         {
             materials.len()
         } else {
             0
         };
-        let range = self.allocate_aligned(device, queue, model.len() + table, align)?;
-        let (mut ray, meshes) = model.rebase(range.start, materials);
+        let geometry = self
+            .source
+            .reserve(model.words().len() + table, VERTEX_WORDS)?;
+        let bvh = match self.allocate_bvh(device, queue, model.bvh.len()) {
+            Ok(range) => range,
+            Err(error) => {
+                self.free(geometry);
+                return Err(error);
+            }
+        };
+        let geometry = match self.source.grow(device, queue, geometry) {
+            Ok(range) => range,
+            Err(error) => {
+                self.free_bvh(bvh);
+                return Err(error);
+            }
+        };
+        let ranges = ModelRanges { geometry, bvh };
+        let (mut ray, meshes) = model.rebase(&ranges, materials);
         if table != 0 {
-            ray.geometry_table = range.end - table as u32;
+            ray.geometry_table = ranges.geometry.end - table as u32;
         }
-        Ok(RayModelWords { ray, range, meshes })
+        Ok(RayModelWords {
+            ray,
+            ranges,
+            meshes,
+        })
+    }
+
+    pub fn write_model(&self, queue: &wgpu::Queue, ranges: &ModelRanges, model: &PreparedRayModel) {
+        self.write(queue, ranges.geometry.start, model.words());
+        self.write_bvh(queue, ranges.bvh.start, &model.bvh);
+    }
+
+    pub fn free_model(&mut self, ranges: ModelRanges) {
+        self.free(ranges.geometry);
+        self.free_bvh(ranges.bvh);
+    }
+
+    fn free_bvh(&mut self, range: Range<u32>) {
+        if let Some(store) = &mut self.instances {
+            store.free(range);
+        }
     }
 
     /// Names the static and moving instance BVHs' roots in the header.
     pub fn set_instance_roots(&self, queue: &wgpu::Queue, roots: [u32; 2]) {
         crate::counters::write_buffer(
             queue,
-            &self.source,
+            self.source(),
             std::mem::offset_of!(SourceHeader, static_root) as u64,
             bytemuck::cast_slice(&roots),
         );
@@ -763,36 +827,13 @@ impl SceneRays {
         if self.visibility_mask != mask {
             crate::counters::write_buffer(
                 queue,
-                &self.source,
+                self.source(),
                 std::mem::offset_of!(SourceHeader, visibility_mask) as u64,
                 bytemuck::bytes_of(&mask),
             );
             self.visibility_mask = mask;
         }
     }
-}
-
-/// A source of `words`. Where the device traces rays in hardware, BLASes
-/// read their positions and indices from it (`BLAS_INPUT`).
-fn source_buffer(device: &wgpu::Device, words: u64, ray_data: RayData) -> wgpu::Buffer {
-    let blas_input = if ray_data == RayData::Enabled && acceleration::supported(device) {
-        wgpu::BufferUsages::BLAS_INPUT
-    } else {
-        wgpu::BufferUsages::empty()
-    };
-    crate::counters::buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some("scene ray source geometry and materials"),
-            size: words * 4,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::VERTEX
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC
-                | blas_input,
-            mapped_at_creation: false,
-        },
-    )
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

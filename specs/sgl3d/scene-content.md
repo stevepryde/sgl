@@ -285,7 +285,7 @@ indices, and a deforming model's influences and morph targets) and raster
 geometry, addressed from zero, each mesh's vertex block starting at a
 multiple of seven words, since a BLAS addresses its vertices in whole
 28-byte strides ([Hardware ray tracing](../sgl3d-architecture.md#designs-that-span-stages)).
-Preparation builds and appends a portable QBVH4 only for a rigid model
+Preparation builds a separate, zero-based portable QBVH4 only for a rigid model
 with `RayData::Enabled`. If any mesh deforms, portable rays skip the whole
 model. Its ray-data capability still has to match the scene's.
 `PreparedModel::with_shader_data` prepares alike, each mesh with the data
@@ -294,14 +294,14 @@ its indices only where it is given ([Vertex encoding](shared-contracts.md));
 `add_asset`'s meshes carry none. `add_model` and `set_model` then do only what needs the scene or
 the device: check what the prepared model names against the scene (its
 materials, an anisotropic material's need for tangents, a deforming model's
-static instances) and the device's limits, place its ranges in the ray
-source (aligned to preserve the vertex blocks' seven-word stride
-and BVH node alignment) and the geometry buffers ([Raster geometry](shared-contracts.md)), add
+static instances) and the device's limits, place its shared geometry on a seven-word boundary in the ray source,
+its optional BVH on a sixteen-word boundary in the ray instance buffer,
+and its raster ranges in the geometry buffers ([Raster geometry](shared-contracts.md)), add
 each range's start to the words that address it, and copy the result to the
 queue; where the device traces rays in hardware, a model that does not
 deform is then pending a BLAS, which the scene builds before a
 hardware-traced frame. An operation consumes the prepared model; one that fails places
-nothing and returns the scene's typed error, and the game prepares again if
+nothing in either address space and returns the scene's typed error. The game prepares again if
 it wants another try. `add_asset` prepares the asset's meshes itself once
 its materials have identities, as one model, and each of its instanced
 meshes (`EXT_mesh_gpu_instancing`, S3D-2) as a model of its own with the

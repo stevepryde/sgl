@@ -44,12 +44,12 @@ fn chunk(quads: usize, seed: u64, material: MaterialId) -> PreparedModel {
 }
 
 /// The sizes of the buffers content grows: the ray source, the object
-/// records, the ray entries and the geometry buffers.
+/// records, the ray entries with both BVH levels and the geometry buffers.
 fn retained(scene: &Scene) -> [u64; 4] {
     [
         scene.rays.source().size(),
         scene.instances.objects.buffer().size(),
-        scene.ray_instances.buffer().size(),
+        scene.rays.instance_buffer().size(),
         scene.geometry.sizes()[0],
     ]
 }
@@ -63,7 +63,8 @@ const QUAD_WORDS: usize = 4 * 7 + 6 + 2 * (11 + 16 + 1);
 /// A mesh record, at most ten sections of 64 quads for these 600-quad
 /// chunks, and padding before the vertices and BVH. The instance BVH
 /// reserves up to twice its population, with a one-word leaf record.
-const SLOT_WORDS: usize = 12 + 10 * 8 + 6 + 15 + 2 * (16 + 1 + 1);
+/// The ray entries reserve up to twice the slots at 20 words each.
+const SLOT_WORDS: usize = 12 + 10 * 8 + 6 + 15 + 2 * (16 + 1 + 1 + 20);
 
 // Plausible defects: removed or replaced content's ranges or records never
 // freed or reused, so each insert grows a buffer; or freed ranges left so

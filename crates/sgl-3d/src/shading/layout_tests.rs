@@ -990,7 +990,6 @@ fn rust_mirrors_match_wgsl_layouts() {
     .chain(super::culling::mirrors())
     .chain(super::decals::mirrors())
     .chain(super::sprite::mirrors())
-    .chain(crate::scene::rays::mirrors())
     .chain(crate::shading::deformation::mirrors())
     .chain(crate::scene::probes::mirrors())
     .chain(crate::stages::reflections::source::mirrors())

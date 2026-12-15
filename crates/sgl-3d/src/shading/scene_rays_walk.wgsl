@@ -13,7 +13,7 @@
 // on a frame it traces.
 // Only the portable and hybrid programs compose this walk.
 //
-// An interior QBVH4 node's words in the source (`scene::rays::bvh::Node`):
+// An interior QBVH4 node's words in binding 2 (`scene::rays::bvh::Node`):
 // 16 words (64 bytes, one GPU cache line) holding `base_min` (words 0..3),
 // packed power-of-2 axis exponents (word 3), quantized child min bounds
 // (words 4..7), `escape` (word 7), quantized child max bounds (words 8..11),
@@ -56,6 +56,10 @@ const SCENE_BVH_MOST_VISITS:u32=65536u;
 const SCENE_BVH_STACK_SIZE:u32=32u;
 const SCENE_BVH_MISS_T:f32=3.402823466e+38;
 
+fn scene_bvh_v3(at:u32)->vec3<f32> {
+ return bitcast<vec3<f32>>(vec3(scene_instances[at],scene_instances[at+1u],scene_instances[at+2u]));
+}
+
 // Counts one more node visit of a ray's `visits`, false once the ray has
 // made SCENE_BVH_MOST_VISITS, after which it stays exhausted.
 fn scene_bvh_visit(visits:ptr<function,u32>)->bool {
@@ -81,16 +85,16 @@ fn scene_observe_walks(visits:u32) {
 }
 
 // Leaf `leaf_ref`'s first record and how many of `words` each its count word
-// names, clamped to SCENE_BVH_LEAF_PRIMITIVES and the source length.
+// names, clamped to SCENE_BVH_LEAF_PRIMITIVES and the ray instance buffer length.
 fn scene_bvh_leaf(leaf_ref:u32,words:u32)->vec2<u32> {
  let addr=leaf_ref&(~SCENE_BVH_LEAF_BIT);
- let length=arrayLength(&scene_source);
+ let length=arrayLength(&scene_instances);
  if addr==0u || addr>=length {
   return vec2(0u,0u);
  }
  let first=addr+1u;
  let room=select(0u,(length-first)/words,first<length);
- return vec2(first,min(min(scene_source[addr],SCENE_BVH_LEAF_PRIMITIVES),room));
+ return vec2(first,min(min(scene_instances[addr],SCENE_BVH_LEAF_PRIMITIVES),room));
 }
 
 fn scene_bvh_leaf_valid(leaf_ref:u32,length:u32)->bool {
@@ -128,19 +132,19 @@ struct SceneNode4Hits {
  t_near:vec4<f32>,
 }
 fn scene_node4_intersect(node:u32,ray:SceneSlabRay,minimum:f32,maximum:f32)->SceneNode4Hits {
- let base_rel=scene_v3(node+SCENE_BVH_NODE_BASE_MIN)-ray.origin;
- let exp_word=scene_source[node+SCENE_BVH_NODE_EXPONENTS];
+ let base_rel=scene_bvh_v3(node+SCENE_BVH_NODE_BASE_MIN)-ray.origin;
+ let exp_word=scene_instances[node+SCENE_BVH_NODE_EXPONENTS];
  let scale=vec3<f32>(
   bitcast<f32>((exp_word&0xffu)<<23u),
   bitcast<f32>(((exp_word>>8u)&0xffu)<<23u),
   bitcast<f32>(((exp_word>>16u)&0xffu)<<23u),
  );
- let qmin_x=unpack4x8unorm(scene_source[node+SCENE_BVH_NODE_QMIN]);
- let qmax_x=unpack4x8unorm(scene_source[node+SCENE_BVH_NODE_QMAX]);
- let qmin_y=unpack4x8unorm(scene_source[node+SCENE_BVH_NODE_QMIN+1u]);
- let qmax_y=unpack4x8unorm(scene_source[node+SCENE_BVH_NODE_QMAX+1u]);
- let qmin_z=unpack4x8unorm(scene_source[node+SCENE_BVH_NODE_QMIN+2u]);
- let qmax_z=unpack4x8unorm(scene_source[node+SCENE_BVH_NODE_QMAX+2u]);
+ let qmin_x=unpack4x8unorm(scene_instances[node+SCENE_BVH_NODE_QMIN]);
+ let qmax_x=unpack4x8unorm(scene_instances[node+SCENE_BVH_NODE_QMAX]);
+ let qmin_y=unpack4x8unorm(scene_instances[node+SCENE_BVH_NODE_QMIN+1u]);
+ let qmax_y=unpack4x8unorm(scene_instances[node+SCENE_BVH_NODE_QMAX+1u]);
+ let qmin_z=unpack4x8unorm(scene_instances[node+SCENE_BVH_NODE_QMIN+2u]);
+ let qmax_z=unpack4x8unorm(scene_instances[node+SCENE_BVH_NODE_QMAX+2u]);
  let o_inv=base_rel*ray.inv_dir;
  let s_inv=scale*ray.inv_dir;
  let tx0=qmin_x*s_inv.x+o_inv.x;
@@ -187,10 +191,10 @@ fn scene_node4_intersect(node:u32,ray:SceneSlabRay,minimum:f32,maximum:f32)->Sce
  let t_near=max(max(vec4(minimum),tmin_x),max(tmin_y,tmin_z));
  let t_far=min(min(vec4(maximum),tmax_x),min(tmax_y,tmax_z));
  let c=vec4<u32>(
-  scene_source[node+SCENE_BVH_NODE_CHILDREN],
-  scene_source[node+SCENE_BVH_NODE_CHILDREN+1u],
-  scene_source[node+SCENE_BVH_NODE_CHILDREN+2u],
-  scene_source[node+SCENE_BVH_NODE_CHILDREN+3u],
+  scene_instances[node+SCENE_BVH_NODE_CHILDREN],
+  scene_instances[node+SCENE_BVH_NODE_CHILDREN+1u],
+  scene_instances[node+SCENE_BVH_NODE_CHILDREN+2u],
+  scene_instances[node+SCENE_BVH_NODE_CHILDREN+3u],
  );
  let hit=alive&(c!=vec4(0u))&(t_near*SCENE_SLAB_INV_WIDENING<=t_far);
  let mask=select(0u,1u,hit.x)|select(0u,2u,hit.y)|select(0u,4u,hit.z)|select(0u,8u,hit.w);
@@ -223,7 +227,7 @@ fn scene_bvh_overflow_step(
  if (*ov).leaf_mask!=0u {
   let slot=countTrailingZeros((*ov).leaf_mask);
   (*ov).leaf_mask&=(*ov).leaf_mask-1u;
-  let leaf=scene_source[(*ov).leaf_node+SCENE_BVH_NODE_CHILDREN+slot];
+  let leaf=scene_instances[(*ov).leaf_node+SCENE_BVH_NODE_CHILDREN+slot];
   if !scene_bvh_leaf_valid(leaf,length) {
    *visits=SCENE_BVH_MOST_VISITS+1u;
    return 0u;
@@ -239,7 +243,7 @@ fn scene_bvh_overflow_step(
   *visits=SCENE_BVH_MOST_VISITS+1u;
   return 0u;
  }
- let escape_o=scene_source[o+SCENE_BVH_NODE_ESCAPE];
+ let escape_o=scene_instances[o+SCENE_BVH_NODE_ESCAPE];
  if escape_o<o+SCENE_BVH_NODE_WORDS || escape_o>stop {
   *visits=SCENE_BVH_MOST_VISITS+1u;
   return 0u;
@@ -320,7 +324,7 @@ fn scene_bvh_push_many(
   }
   return c0;
  }
- let escape=scene_source[node+SCENE_BVH_NODE_ESCAPE];
+ let escape=scene_instances[node+SCENE_BVH_NODE_ESCAPE];
  if escape<node+SCENE_BVH_NODE_WORDS || escape>length {
   *visits=SCENE_BVH_MOST_VISITS+1u;
   return 0u;
@@ -347,14 +351,15 @@ fn scene_trace_model(
  stack:ptr<function,SceneBvhStack>,
 )->RawSceneHit {
  var closest=RawSceneHit(vec4(0u),vec4(0.));
- let instance=scene_instances[index];
- if instance.bvh_root==0u {
+ let root=scene_instances[scene_instance_word(index)+SCENE_INSTANCE_BVH_ROOT];
+ if root==0u {
   return closest;
  }
  // Do not normalize the transformed direction: retaining its magnitude
  // preserves WORLD t under arbitrary scale.
- let origin=(instance.inverse_world*vec4(ray.origin.xyz,1.)).xyz;
- let direction=(instance.inverse_world*vec4(ray.direction.xyz,0.)).xyz;
+ let inverse_world=scene_instance_inverse(index);
+ let origin=(inverse_world*vec4(ray.origin.xyz,1.)).xyz;
+ let direction=(inverse_world*vec4(ray.direction.xyz,0.)).xyz;
  if !all_finite(vec4(origin,0.)) || !all_finite(vec4(direction,0.)) {
   return closest;
  }
@@ -363,9 +368,9 @@ fn scene_trace_model(
  let t_max=ray.direction.w;
  let slabs=scene_slab_ray(origin,direction);
  let base=(*stack).top;
- let length=arrayLength(&scene_source);
- let mesh_word=instance.mesh_word;
- var curr=instance.bvh_root;
+ let length=arrayLength(&scene_instances);
+ let mesh_word=scene_instance_mesh(index);
+ var curr=root;
  var ov=SceneBvhOverflow(0u,0u,0u,0u);
 
  for(var turns=0u;turns<SCENE_BVH_MOST_VISITS;turns++) {
@@ -443,7 +448,7 @@ fn scene_trace_model(
        (*stack).top+=1u;
        next_child=near_c;
       } else {
-       let escape=scene_source[curr+SCENE_BVH_NODE_ESCAPE];
+       let escape=scene_instances[curr+SCENE_BVH_NODE_ESCAPE];
        if escape<curr+SCENE_BVH_NODE_WORDS || escape>length {
         *visits=SCENE_BVH_MOST_VISITS+1u;
         break;
@@ -482,9 +487,9 @@ fn scene_trace_model(
   let leaf_count=min(leaf_records.y,SCENE_BVH_LEAF_PRIMITIVES);
   for(var primitive=0u;primitive<leaf_count;primitive++) {
    let leaf=leaf_records.x+primitive*SCENE_BVH_PRIMITIVE_WORDS;
-   let a=scene_v3(leaf+SCENE_BVH_PRIMITIVE_V0);
-   let e1=scene_v3(leaf+SCENE_BVH_PRIMITIVE_E1);
-   let e2=scene_v3(leaf+SCENE_BVH_PRIMITIVE_E2);
+   let a=scene_bvh_v3(leaf+SCENE_BVH_PRIMITIVE_V0);
+   let e1=scene_bvh_v3(leaf+SCENE_BVH_PRIMITIVE_E1);
+   let e2=scene_bvh_v3(leaf+SCENE_BVH_PRIMITIVE_E2);
    let pvec=cross(direction,e2);
    let det=dot(e1,pvec);
    // No grazing-angle epsilon: a small nonzero determinant is a valid solve.
@@ -507,8 +512,8 @@ fn scene_trace_model(
    if !finite(t) || t<t_min || t>maximum || (open_end && t>=t_max) {
     continue;
    }
-   let mesh_id=scene_source[leaf+SCENE_BVH_PRIMITIVE_MESH];
-   let primitive_id=scene_source[leaf+SCENE_BVH_PRIMITIVE_TRIANGLE];
+   let mesh_id=scene_instances[leaf+SCENE_BVH_PRIMITIVE_MESH];
+   let primitive_id=scene_instances[leaf+SCENE_BVH_PRIMITIVE_TRIANGLE];
    let mesh=mesh_word+mesh_id*SCENE_MESH_WORDS;
    if !scene_accepts_triangle(index,mesh,primitive_id,receiver) {
     continue;
@@ -553,7 +558,7 @@ fn scene_trace_instances(
   return closest;
  }
  var maximum=select(ray.direction.w,nearest.coords.x,nearest.intersection.x!=0u);
- let length=arrayLength(&scene_source);
+ let length=arrayLength(&scene_instances);
  let slabs=scene_slab_ray(ray.origin.xyz,ray.direction.xyz);
  let base=(*stack).top;
  var curr=root;
@@ -629,7 +634,7 @@ fn scene_trace_instances(
   let leaf_records=scene_bvh_leaf(leaf_ref,SCENE_BVH_INSTANCE_WORDS);
   let leaf_count=min(leaf_records.y,SCENE_BVH_LEAF_PRIMITIVES);
   for(var leaf=0u;leaf<leaf_count;leaf++) {
-   let index=scene_source[leaf_records.x+leaf*SCENE_BVH_INSTANCE_WORDS];
+   let index=scene_instances[leaf_records.x+leaf*SCENE_BVH_INSTANCE_WORDS];
    let hit=scene_trace_model(index,ray,any_hit,receiver,sides,open_end,maximum,visits,stack);
    if hit.intersection.x==0u {
     continue;

@@ -802,10 +802,10 @@ fn portable_walk_of_a_tree_deeper_than_its_deferred_list_loses_no_hit() {
     };
     check("the model's build", &through(&mut scene));
     let len = chain(&triangles, 0).len();
-    let range = scene.rays.allocate(&device, &queue, len).unwrap();
+    let range = scene.rays.allocate_bvh(&device, &queue, len).unwrap();
     scene
         .rays
-        .write(&queue, range.start, &chain(&triangles, range.start));
+        .write_bvh(&queue, range.start, &chain(&triangles, range.start));
     scene.set_bvh_root(0, range.start);
     check("the chain", &through(&mut scene));
 }
@@ -834,7 +834,7 @@ fn portable_walk_corrupt_links_fail_safe_as_miss() {
         [0.25, 0.25, 3., 0., 0., 0., -1., 10.],
         [0.25, 0.25, -3., 0., 0., 0., 1., 10.],
     ];
-    let range = scene.rays.allocate(&device, &queue, 16).unwrap();
+    let range = scene.rays.allocate_bvh(&device, &queue, 16).unwrap();
     let base = range.start;
     let corrupt_cases = [
         // Self-cycle interior child.
@@ -862,7 +862,7 @@ fn portable_walk_corrupt_links_fail_safe_as_miss() {
         ),
     ];
     for (name, words) in corrupt_cases {
-        scene.rays.write(&queue, base, &words);
+        scene.rays.write_bvh(&queue, base, &words);
         scene.set_bvh_root(0, base);
         let nearest = query_through(
             &device,

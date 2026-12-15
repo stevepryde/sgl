@@ -129,13 +129,13 @@ impl Fixture {
             let placed = rays
                 .place_model(device, queue, &mut prepared, &material_words)
                 .unwrap();
-            rays.write(queue, placed.range.start, prepared.words());
+            rays.write_model(queue, &placed.ranges, &prepared);
             models.push((placed.ray, bounds));
             materials.push(words);
         }
         Self {
             rays,
-            instances: RayInstances::with_ray_data(device, crate::RayData::Enabled),
+            instances: RayInstances::with_ray_data(crate::RayData::Enabled),
             models,
             materials,
             objects: Objects::new(device),
@@ -196,7 +196,7 @@ impl Fixture {
             &[
                 self.objects.buffer().clone(),
                 self.rays.source().clone(),
-                self.instances.buffer().clone(),
+                self.rays.instance_buffer().clone(),
                 self.objects.shader_data().clone(),
             ],
         )

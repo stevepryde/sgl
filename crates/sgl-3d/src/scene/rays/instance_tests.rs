@@ -38,7 +38,7 @@ fn test_receiver(receiver:vec4<u32>)->vec2<u32> {
  if receiver.x==0u {
   return vec2(0u);
  }
- let mesh=scene_instances[receiver.x-1u].mesh_word+receiver.y*SCENE_MESH_WORDS;
+ let mesh=scene_instance_mesh(receiver.x-1u)+receiver.y*SCENE_MESH_WORDS;
  return vec2(receiver.x,scene_source[mesh+SCENE_MESH_INDICES]+receiver.z*3u);
 }
 @compute @workgroup_size(64) fn observe(@builtin(global_invocation_id) id:vec3<u32>) {

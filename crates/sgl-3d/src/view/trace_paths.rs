@@ -548,5 +548,6 @@ mod tests {
         frame(&mut scene, Some(2.), true, 1);
         assert!(device_form.failure().is_some());
         frame(&mut scene, Some(2.), true, 0);
+        frame(&mut scene, None, true, 0);
     }
 }

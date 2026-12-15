@@ -176,7 +176,12 @@ pub(super) fn uploaded_record(
 /// The scene's nearest hit of the ray from `origin` down -Z, after updating
 /// its rays: [distance, the hit material's base red, the instance's
 /// index], or zeros for a miss.
-fn trace(device: &wgpu::Device, queue: &wgpu::Queue, scene: &mut Scene, origin: Vec3) -> [f32; 3] {
+pub(super) fn trace(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &mut Scene,
+    origin: Vec3,
+) -> [f32; 3] {
     let body = format!(
         r#"
 @group(0) @binding(0) var<storage,read_write> result:array<vec4<f32>,1>;
@@ -249,7 +254,7 @@ fn ray_dispatch(
                 ),
                 (
                     crate::shading::bind::group1::SCENE_INSTANCES,
-                    scene.ray_instances.buffer().as_entire_binding(),
+                    scene.rays.instance_buffer().as_entire_binding(),
                 ),
             ]
             .into_iter()

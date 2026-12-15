@@ -81,7 +81,7 @@ const SCENE_HARDWARE_ACCEPTED:u32=2u;
 // Compact BLAS geometries keep the mesh's primitive order. Restore the
 // original mesh before confirmation, receiver exclusion and hit decoding.
 fn scene_hardware_triangle(index:u32,geometry:u32,primitive:u32)->vec3<u32> {
- let table=scene_instances[index].geometry_map;
+ let table=scene_instances[scene_instance_word(index)+SCENE_INSTANCE_GEOMETRY_MAP];
  var mesh=geometry;
  if table!=0u {
   mesh=scene_source[table+geometry];
@@ -99,7 +99,7 @@ fn scene_hardware_accepts(ray:SceneRay,hit:RawSceneHit,receiver:vec2<u32>,sides:
  let index=hit.intersection.y;
  let mesh_id=hit.intersection.z;
  let primitive_id=hit.intersection.w;
- let mesh=scene_instances[index].mesh_word+mesh_id*SCENE_MESH_WORDS;
+ let mesh=scene_instance_mesh(index)+mesh_id*SCENE_MESH_WORDS;
  if !scene_accepts_triangle(index,mesh,primitive_id,receiver) {
   return false;
  }

@@ -200,10 +200,8 @@ fn distance(eye: Vec3, [min, max]: [Vec3; 2]) -> f32 {
 
 /// `create`'s result, unless the device ran out of memory making it: an
 /// out-of-memory error scope around it, which native wgpu reports when it
-/// is popped. Only a device that traces rays in hardware creates
-/// acceleration structures, and no browser does, so the scope's future is
-/// ready at once.
-fn allocated<T>(device: &wgpu::Device, create: impl FnOnce() -> T) -> Option<T> {
+/// is popped. Used for hardware structures and native ray buffer growth.
+pub(super) fn allocated<T>(device: &wgpu::Device, create: impl FnOnce() -> T) -> Option<T> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let created = create();
     let mut error = std::pin::pin!(scope.pop());

@@ -90,6 +90,65 @@ fn textured_grid() -> Asset {
     asset
 }
 
+// Neither the grid's shared geometry nor its portable tree reaches 128 KiB,
+// but together they exceed it. A second grid fits only the geometry binding.
+// Its failed replacement must release those words and leave the old plane
+// hittable. Replacing with a small cube then frees room for another grid.
+#[test]
+fn portable_tree_and_geometry_fit_independent_binding_limits() {
+    let Some(adapter) = test_support::adapter() else {
+        return;
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: wgpu::Limits {
+            max_storage_buffer_binding_size: 128 * 1024,
+            ..wgpu::Limits::default()
+        },
+        ..Default::default()
+    }))
+    .unwrap();
+    let mut scene = Scene::new(&device, &queue);
+    let mut grid = textured_grid();
+    grid.images.clear();
+    grid.materials[0].base_texture = None;
+    let (ids, _) = test_support::add_static(&device, &queue, &mut scene, grid.clone());
+    let prepare = |asset: Asset| {
+        PreparedModel::new(
+            asset
+                .meshes
+                .into_iter()
+                .map(|mesh| crate::ModelMesh {
+                    vertices: mesh.vertices,
+                    indices: mesh.indices,
+                    material: ids.materials[0],
+                    deformation: mesh.deformation,
+                })
+                .collect(),
+        )
+        .unwrap()
+    };
+    let hit = |scene: &mut Scene| {
+        scene.instances.objects.upload(&queue);
+        super::content_tests::trace(&device, &queue, scene, Vec3::new(0.25, 0.125, 1.))[0]
+    };
+    assert_eq!(hit(&mut scene), 3.);
+    let before = scene.diagnostic_resources();
+    assert!(matches!(
+        scene.set_model(&device, &queue, ids.model, prepare(grid.clone())),
+        Err(SceneError::DeviceLimit)
+    ));
+    assert_eq!(scene.diagnostic_resources(), before);
+    assert_eq!(hit(&mut scene), 3.);
+    scene
+        .set_model(&device, &queue, ids.model, prepare(test_support::cube()))
+        .unwrap();
+    assert_eq!(hit(&mut scene), 0.5);
+    scene
+        .set_model(&device, &queue, ids.model, prepare(grid))
+        .unwrap();
+    assert_eq!(hit(&mut scene), 3.);
+}
+
 // A triangle-rich textured fixture must save real source/instance allocation,
 // not only skip dispatch. Raster geometry and candidate records still exist.
 #[test]
@@ -127,7 +186,8 @@ fn disabled_scene_omits_image_bvh_and_instance_source_allocation() {
         "source allocation {off:?} vs {on:?}"
     );
     assert!(off.ray_source_live < on.ray_source_live / 2);
-    assert!(off.instance_entries < on.instance_entries / 32);
+    assert_eq!(off.instance_entries, 0);
+    assert!(on.instance_entries > 0);
     assert_eq!(off.geometry_live, on.geometry_live);
     assert_eq!(off.draw_candidates, on.draw_candidates);
     assert_eq!(disabled.drawn_model(disabled_ids.model).ray.bvh_root, 0);

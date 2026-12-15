@@ -344,8 +344,7 @@ mod tests {
         assert_eq!(delta.step(BuildStep::RayBvh).calls, 0);
         assert!(delta.step(BuildStep::Ranges).calls > 0);
         assert!(delta.step(BuildStep::Clusters).calls > 0);
-        assert!(enabled.rays.words().starts_with(disabled.rays.words()));
-        assert!(enabled.rays.words().len() > disabled.rays.words().len());
+        assert_eq!(enabled.rays.words(), disabled.rays.words());
         assert_eq!(
             enabled.meshes[0].positions.len(),
             disabled.meshes[0].positions.len()

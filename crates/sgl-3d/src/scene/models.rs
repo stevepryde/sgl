@@ -9,7 +9,7 @@ use super::materials::Materials;
 use super::mesh_ranges::MeshRanges;
 use super::prepared::{PreparedMesh, PreparedModel, PreparedModelOptions};
 use super::ray_class::RayClass;
-use super::rays::{RayMeshWords, RayModel, SceneRays};
+use super::rays::{ModelRanges, RayMeshWords, RayModel, SceneRays};
 use super::shadow_clusters::{MeshClusters, PosedClusters};
 use super::slots::Slots;
 use super::static_edits::posed_bounds;
@@ -20,7 +20,6 @@ use crate::content::model::{AssetIds, ModelMesh};
 use crate::counters::{BuildStep, step};
 use crate::lod::MeshLod;
 use glam::Vec3;
-use std::ops::Range;
 
 pub(crate) struct Mesh {
     /// Its vertices' positions, which shadow casters read, and its indices.
@@ -58,7 +57,7 @@ pub(crate) struct Model {
     /// Changes when its geometry is replaced.
     pub geometry: u64,
     pub ray: RayModel,
-    ray_range: Range<u32>,
+    ray_ranges: ModelRanges,
     /// Where each mesh's vertices and indices lie in the ray source.
     pub ray_meshes: Vec<RayMeshWords>,
     /// What rays see of it, from its meshes' alpha modes, kept through its
@@ -286,7 +285,7 @@ impl Models {
                 }) {
                     Some(Ok(placed)) => Some(placed),
                     Some(Err(error)) => {
-                        rays.free(words.range);
+                        rays.free_model(words.ranges);
                         return Err(error);
                     }
                     None => None,
@@ -302,7 +301,7 @@ impl Models {
                         if let Some((deformation, _)) = deformation {
                             deformation.free(rays);
                         }
-                        rays.free(words.range);
+                        rays.free_model(words.ranges);
                         return Err(error);
                     }
                 }
@@ -310,7 +309,7 @@ impl Models {
             Ok((words, deformation, placed))
         })?;
         step(BuildStep::Write, || {
-            rays.write(queue, words.range.start, model.rays.words());
+            rays.write_model(queue, &words.ranges, &model.rays);
             if let Some((deformation, words)) = &deformation {
                 rays.write(queue, deformation.word(), words);
             }
@@ -347,7 +346,7 @@ impl Models {
             meshes,
             geometry: super::next_generation(),
             ray: words.ray,
-            ray_range: words.range,
+            ray_ranges: words.ranges,
             ray_meshes: words.meshes,
             ray_class: RayClass::None,
             ray_directional_caster: false,
@@ -366,9 +365,9 @@ impl Models {
     fn free(
         rays: &mut SceneRays,
         geometry: &mut GeometryBuffers,
-        (range, deformation, meshes): (Range<u32>, Option<ModelDeformation>, &[Mesh]),
+        (range, deformation, meshes): (ModelRanges, Option<ModelDeformation>, &[Mesh]),
     ) {
-        rays.free(range);
+        rays.free_model(range);
         if let Some(deformation) = deformation {
             deformation.free(rays);
         }
@@ -460,7 +459,7 @@ impl Scene {
                 Models::free(
                     &mut self.rays,
                     &mut self.geometry,
-                    (built.ray_range, built.deformation, &built.meshes),
+                    (built.ray_ranges, built.deformation, &built.meshes),
                 );
                 return Err(SceneError::DeviceLimit);
             }
@@ -481,7 +480,7 @@ impl Scene {
                             Models::free(
                                 &mut self.rays,
                                 &mut self.geometry,
-                                (built.ray_range, built.deformation, &built.meshes),
+                                (built.ray_ranges, built.deformation, &built.meshes),
                             );
                             return Err(error);
                         }
@@ -521,7 +520,7 @@ impl Scene {
         model.ray_directional_caster = built.ray_directional_caster;
         model.blas_meshes = built.blas_meshes;
         model.blas_revision = built.blas_revision;
-        let previous_range = std::mem::replace(&mut model.ray_range, built.ray_range);
+        let previous_range = std::mem::replace(&mut model.ray_ranges, built.ray_ranges);
         let previous_deformation = std::mem::replace(&mut model.deformation, built.deformation);
         self.models.release(&mut self.materials, id, &previous);
         Models::free(
@@ -561,7 +560,7 @@ impl Scene {
         Models::free(
             &mut self.rays,
             &mut self.geometry,
-            (model.ray_range, model.deformation, &model.meshes),
+            (model.ray_ranges, model.deformation, &model.meshes),
         );
         Ok(())
     }

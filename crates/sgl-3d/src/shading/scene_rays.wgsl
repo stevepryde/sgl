@@ -1,18 +1,28 @@
 // The scene source's bindings and its readers, for ray queries and pulled
 // vertices; its layout is scene_source.wgsl's.
-// An instance's entry, at its index, as its object record is
-// (scene::rays::instances): what the record lacks for a ray, the inverse of
-// its pose, which takes a world ray into its model's space, and its model's
-// first mesh record, BVH root and optional hardware geometry map. A zero
-// map keeps geometry indices unchanged. The object record gives pose and flags.
-struct SceneRayInstance {
- inverse_world:mat4x4<f32>,
- mesh_word:u32,
- bvh_root:u32,
- geometry_map:u32,
-}
 @group(1) @binding(1) var<storage,read> scene_source:array<u32>;
-@group(1) @binding(2) var<storage,read> scene_instances:array<SceneRayInstance>;
+// Binding 2 holds ray entries and both portable BVH levels. Only the walk
+// reads the trees. Entry zero starts at the word named by the first word.
+@group(1) @binding(2) var<storage,read> scene_instances:array<u32>;
+const SCENE_INSTANCE_WORDS:u32=20u;
+const SCENE_INSTANCE_INVERSE:u32=0u;
+const SCENE_INSTANCE_MESH:u32=16u;
+const SCENE_INSTANCE_BVH_ROOT:u32=17u;
+const SCENE_INSTANCE_GEOMETRY_MAP:u32=18u;
+
+fn scene_instance_word(index:u32)->u32 {
+ return scene_instances[0]+index*SCENE_INSTANCE_WORDS;
+}
+fn scene_instance_mesh(index:u32)->u32 {
+ return scene_instances[scene_instance_word(index)+SCENE_INSTANCE_MESH];
+}
+fn scene_instance_column(at:u32)->vec4<f32> {
+ return bitcast<vec4<f32>>(vec4(scene_instances[at],scene_instances[at+1u],scene_instances[at+2u],scene_instances[at+3u]));
+}
+fn scene_instance_inverse(index:u32)->mat4x4<f32> {
+ let at=scene_instance_word(index)+SCENE_INSTANCE_INVERSE;
+ return mat4x4(scene_instance_column(at),scene_instance_column(at+4u),scene_instance_column(at+8u),scene_instance_column(at+12u));
+}
 
 // `tangent` and `bitangent` are its position's derivatives along U and V of
 // its first UV set. `uv1`, with `tangent1` and `bitangent1` along it, is its
@@ -313,7 +323,7 @@ fn scene_map_uv(material:SceneMaterial,slot:u32,uv:vec2<f32>,uv1:vec2<f32>)->vec
 // leaves zero where none of the record's first sixteen map bindings samples
 // it, for a map binding past them that does.
 fn scene_hit_uv1(hit:SceneHit)->vec2<f32> {
- let mesh=scene_instances[hit.instance_id].mesh_word+hit.mesh_id*SCENE_MESH_WORDS;
+ let mesh=scene_instance_mesh(hit.instance_id)+hit.mesh_id*SCENE_MESH_WORDS;
  let triangle=scene_triangle(mesh,hit.primitive_id);
  let b=vec3(1.-hit.barycentrics.x-hit.barycentrics.y,hit.barycentrics);
  return scene_vertex_uv1(mesh,triangle.x)*b.x+scene_vertex_uv1(mesh,triangle.y)*b.y+scene_vertex_uv1(mesh,triangle.z)*b.z;
@@ -503,9 +513,8 @@ struct SceneHitGeometry {
 fn scene_hit_geometry(raw:RawSceneHit,direction:vec3<f32>)->SceneHitGeometry {
  let id=raw.intersection.yzw;
  let index=id.x;
- let instance=scene_instances[index];
- let normal_matrix=transpose(instance.inverse_world);
- let mesh=instance.mesh_word+id.y*SCENE_MESH_WORDS;
+ let normal_matrix=transpose(scene_instance_inverse(index));
+ let mesh=scene_instance_mesh(index)+id.y*SCENE_MESH_WORDS;
  let triangle=scene_triangle(mesh,id.z);
  let vbase=scene_source[mesh+SCENE_MESH_VERTICES];
  let vertices=vec3(vbase+triangle.x*PACKED_VERTEX_WORDS,vbase+triangle.y*PACKED_VERTEX_WORDS,vbase+triangle.z*PACKED_VERTEX_WORDS);

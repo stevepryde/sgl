@@ -124,7 +124,7 @@ fn scene_accepts_hit(ray:SceneRay,candidate:SceneCandidate,mesh:u32,maximum:f32,
    let a=scene_shown_position(index,mesh,triangle.x);
    let e1=scene_shown_position(index,mesh,triangle.y)-a;
    let e2=scene_shown_position(index,mesh,triangle.z)-a;
-   let direction=(scene_instances[index].inverse_world*vec4(ray.direction.xyz,0.)).xyz;
+   let direction=(scene_instance_inverse(index)*vec4(ray.direction.xyz,0.)).xyz;
    winding=scene_winding(e1,e2,direction);
   }
   // A triangle met edge-on (zero winding) has neither side.

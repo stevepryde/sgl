@@ -153,7 +153,7 @@ fn ddgi_area_weight(vertices:array<vec3<f32>,3>,direction:vec3<f32>,distance_sq:
  return vec2(uniform,4.*f32(area)*measure)/denominator;
 }
 fn ddgi_triangle(id:vec3<u32>)->array<vec3<f32>,3> {
- let mesh=scene_instances[id.x].mesh_word+id.y*SCENE_MESH_WORDS;
+ let mesh=scene_instance_mesh(id.x)+id.y*SCENE_MESH_WORDS;
  let v=scene_vertex_words(mesh,id.z);
  let pose=objects[id.x].model;
  return array<vec3<f32>,3>(
