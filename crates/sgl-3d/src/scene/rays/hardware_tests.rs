@@ -93,8 +93,8 @@ fn blended() -> Material {
     )
 }
 
-fn masked() -> Material {
-    material(AlphaMode::Mask { cutoff: 0.5 }, false, 0)
+fn masked(double_sided: bool) -> Material {
+    material(AlphaMode::Mask { cutoff: 0.5 }, double_sided, 0)
 }
 
 /// An opaque material that casts no directional shadow, sided as
@@ -635,9 +635,9 @@ fn closed_box(centre: Vec3, half: f32) -> Vec<CpuMesh> {
 /// square seen from its back and a double-sided one seen from its back; a
 /// model whose blended square hides an opaque
 /// one; an all-blended square; a hidden group's square before an opaque
-/// one; a masked square (a predicate instance under the baseline form, in
-/// the TLAS under the candidate form); a mirrored moving square; a
-/// moving square; two instances of one square at one pose (a tie both
+/// one; single- and double-sided masked squares (one predicate instance
+/// under the baseline form, in the TLAS under the candidate form); two
+/// moving squares, one mirrored; two instances of one square at one pose (a tie both
 /// accept); one model's two coplanar squares wound opposite ways (a tie a
 /// single-sided rule splits); a model whose two squares that cast no
 /// directional shadow, a double-sided one and a single-sided one seen from
@@ -698,8 +698,12 @@ fn oracle_scene(gpu: (&wgpu::Device, &wgpu::Queue), scene: &mut Scene) -> Vec<Pl
     );
     add(
         asset(
-            vec![square(Vec3::ZERO, 2.5, Vec3::Z, 0, gradient)],
-            vec![masked()],
+            vec![
+                square(Vec3::ZERO, 2.5, Vec3::Z, 0, gradient),
+                // Its back still cuts out where alpha fails, even without a side test.
+                square(Vec3::new(0., 3., 0.), 2.5, Vec3::NEG_Z, 1, gradient),
+            ],
+            vec![masked(false), masked(true)],
         ),
         at(Vec3::new(4., 3., 0.5)),
         Mobility::Static,
@@ -777,7 +781,7 @@ fn oracle_scene(gpu: (&wgpu::Device, &wgpu::Queue), scene: &mut Scene) -> Vec<Pl
                 solid(Vec3::ZERO, 2., Vec3::Y, 0),
                 square(Vec3::new(2.2, 0., 0.), 2., Vec3::Y, 1, gradient),
             ],
-            vec![opaque(), masked()],
+            vec![opaque(), masked(false)],
         ),
         at(Vec3::new(5., 0.5, 4.)),
         Mobility::Moving,

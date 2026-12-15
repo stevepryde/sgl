@@ -55,7 +55,7 @@ fn scene_winding(e1:vec3<f32>,e2:vec3<f32>,direction:vec3<f32>)->f32 {
 
 // A triangle a ray found: instance `index`'s triangle `primitive_id` of its
 // mesh `mesh_id`, at distance `t` and barycentrics (those of its second and
-// third vertices), met on the side its `winding` gives (scene_winding).
+// third vertices). Only the portable solve supplies `winding`.
 struct SceneCandidate {
  index:u32,
  mesh_id:u32,
@@ -97,9 +97,9 @@ fn scene_accepts_triangle(index:u32,mesh:u32,primitive_id:u32,receiver:vec2<u32>
 // material's cut-out texel. A rejected candidate never narrows the
 // interval.
 fn scene_accepts_solved(ray:SceneRay,candidate:SceneCandidate,mesh:u32,maximum:f32,sides:u32,open_end:bool)->bool {
- return scene_accepts_solved_masked(ray,candidate,mesh,maximum,sides,open_end,true);
+ return scene_accepts_hit(ray,candidate,mesh,maximum,sides,open_end,true,false);
 }
-fn scene_accepts_solved_masked(ray:SceneRay,candidate:SceneCandidate,mesh:u32,maximum:f32,sides:u32,open_end:bool,check_mask:bool)->bool {
+fn scene_accepts_hit(ray:SceneRay,candidate:SceneCandidate,mesh:u32,maximum:f32,sides:u32,open_end:bool,check_mask:bool,from_query:bool)->bool {
  if candidate.t<ray.origin.w || candidate.t>maximum {
   return false;
  }
@@ -113,13 +113,22 @@ fn scene_accepts_solved_masked(ray:SceneRay,candidate:SceneCandidate,mesh:u32,ma
  if sides==SCENE_SIDES_DIRECTIONAL_BOTH && (scene_source[material_word+SCENE_MATERIAL_BINDING_FLAGS]&MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW)!=0u {
   return false;
  }
- // Object-space winding preserves authored sides even under mirrored poses.
- // A triangle met edge-on (zero winding) has neither side.
- if (flags&MATERIAL_DOUBLE_SIDED)==0u {
-  if candidate.winding<=0. && sides==SCENE_SIDES_AS_RASTER {
-   return false;
+ // Only single-sided raster and local-shadow hits need the authored side.
+ // A hardware query reconstructs it here from the shown positions so both
+ // GI and directional rays skip the geometry and inverse pose (#1118).
+ if (sides==SCENE_SIDES_AS_RASTER || sides==SCENE_SIDES_SHADOW) && (flags&MATERIAL_DOUBLE_SIDED)==0u {
+  var winding=candidate.winding;
+  if from_query {
+   let index=candidate.index;
+   let triangle=scene_triangle(mesh,candidate.primitive_id);
+   let a=scene_shown_position(index,mesh,triangle.x);
+   let e1=scene_shown_position(index,mesh,triangle.y)-a;
+   let e2=scene_shown_position(index,mesh,triangle.z)-a;
+   let direction=(scene_instances[index].inverse_world*vec4(ray.direction.xyz,0.)).xyz;
+   winding=scene_winding(e1,e2,direction);
   }
-  if candidate.winding>=0. && sides==SCENE_SIDES_SHADOW {
+  // A triangle met edge-on (zero winding) has neither side.
+  if select(winding>=0.,winding<=0.,sides==SCENE_SIDES_AS_RASTER) {
    return false;
   }
  }

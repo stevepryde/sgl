@@ -83,7 +83,7 @@ fn scene_hardware_exhausted(steps:u32)->bool {
 const SCENE_HARDWARE_COMMITTED:u32=1u;
 const SCENE_HARDWARE_ACCEPTED:u32=2u;
 
-// Whether the shared predicate accepts the committed hit `hit` of a ray
+// Whether the shared predicate accepts a candidate or committed hit of a ray
 // leaving `receiver`, accepting `sides`, over its whole interval, whose end
 // `open_end` excludes. The side comes from the triangle's winding in its
 // model's space, from the positions the instance shows (deformed where it
@@ -93,18 +93,12 @@ fn scene_hardware_accepts(ray:SceneRay,hit:RawSceneHit,receiver:vec2<u32>,sides:
  let index=hit.intersection.y;
  let mesh_id=hit.intersection.z;
  let primitive_id=hit.intersection.w;
- let instance=scene_instances[index];
- let mesh=instance.mesh_word+mesh_id*SCENE_MESH_WORDS;
+ let mesh=scene_instances[index].mesh_word+mesh_id*SCENE_MESH_WORDS;
  if !scene_accepts_triangle(index,mesh,primitive_id,receiver) {
   return false;
  }
- let triangle=scene_triangle(mesh,primitive_id);
- let a=scene_shown_position(index,mesh,triangle.x);
- let e1=scene_shown_position(index,mesh,triangle.y)-a;
- let e2=scene_shown_position(index,mesh,triangle.z)-a;
- let direction=(instance.inverse_world*vec4(ray.direction.xyz,0.)).xyz;
- let candidate=SceneCandidate(index,mesh_id,primitive_id,hit.coords.x,hit.coords.yz,scene_winding(e1,e2,direction));
- return scene_accepts_solved_masked(ray,candidate,mesh,ray.direction.w,sides,open_end,check_mask);
+ let candidate=SceneCandidate(index,mesh_id,primitive_id,hit.coords.x,hit.coords.yz,0.);
+ return scene_accepts_hit(ray,candidate,mesh,ray.direction.w,sides,open_end,check_mask,true);
 }
 
 // The nearest hit of valid `ray` in the TLAS's instances of kinds `mask`
